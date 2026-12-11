@@ -70,13 +70,41 @@ WIP_SLOT_MIN_RECENT_SECS = 24.0 * 3600.0
 _JOB_SCRIPT_EXTENSIONS = ('.sh', '.bash', '.py')
 _JOB_SCRIPT_MAX_BYTES = 65536
 _JOB_SCRIPT_MAX_FILES = 8
-_PRIOR_ITEM_JOBS_LIMIT = 24
+_JOB_SCRIPT_MAX_HOPS = 3
+_REPO_DRIVER_REL_PATHS = frozenset({
+    'wip.sh',
+    'build.sh',
+    'run.sh',
+    'stop.sh',
+    'scripts/bench/wip-cards.py',
+    'scripts/bench/golden-run.py',
+    'scripts/lib/release-common.sh',
+    'scripts/lib/wip_aot_scopes.py',
+    'scripts/lib/wip_export_memory.py',
+    'scripts/build/assert-build-filesystem.py',
+    'scripts/build/wip-slot-reuse.py',
+    'scripts/build/build-process.py',
+    'scripts/build/build-wip-artifacts.sh',
+    'scripts/build/compiler-cache.sh',
+    'scripts/build/cuteafd-dev.sh',
+    'scripts/build/verify-sparkinfer-source.py',
+    'scripts/build/compare-sm-exports.py',
+    'scripts/build/export-placement-inputs.py',
+})
+_REPO_DRIVER_DIR_PREFIXES = (
+    'scripts/build/',
+    'scripts/bench/',
+    'scripts/lib/',
+    'scripts/dev/',
+    'scripts/tests/',
+    'tests/',
+)
 _WIP_TOKEN_NOISE = frozenset({
     'tmp', 'default', 'all', 'local', 'none', 'null', 'auto', 'off', 'on',
     'true', 'false', 'yes', 'no', 'head', 'base', 'main', 'dev',
 })
 _WIP_SCRIPT_ASSIGN_RE = re.compile(
-    r'\b(?:WIP_INSTANCE|CUTEAFD_WIP_INSTANCE|WIP_SLOT|CUTEAFD_WIP_SLOT|WIP_ROOT|CUTEAFD_WIP_ROOT|instance|slot)'
+    r'\b(?:WIP_INSTANCE|CUTEAFD_WIP_INSTANCE|WIP_SLOT|CUTEAFD_WIP_SLOT|WIP_ROOT|CUTEAFD_WIP_ROOT|WIP|SLOT|instance|slot)'
     r'\s*=\s*["\']?([A-Za-z0-9][A-Za-z0-9._/-]*)["\']?'
 )
 _WIP_SCRIPT_FLAG_RE = re.compile(
@@ -85,7 +113,17 @@ _WIP_SCRIPT_FLAG_RE = re.compile(
 _WIP_SCRIPT_ARM_RE = re.compile(
     r'--arm(?:\s+|=)["\']?[A-Za-z0-9_.-]+=([A-Za-z0-9][A-Za-z0-9._-]*):([A-Za-z0-9][A-Za-z0-9._-]*)["\']?'
 )
-_SIBLING_SCRIPT_NAME_RE = re.compile(r'(?<![A-Za-z0-9_.-])([A-Za-z0-9][A-Za-z0-9._-]*\.(?:sh|bash|py))(?![A-Za-z0-9_.-])')
+_SCRIPT_DIR_VAR_RE = re.compile(
+    r'(?:^|[;\s])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=["\']?'
+    r'((?:/|\$\{[A-Za-z_][A-Za-z0-9_]*\}/|\$[A-Za-z_][A-Za-z0-9_]*/)[^"\'\s$`|;&<>()]*)["\']?'
+)
+_SCRIPT_VAR_PREFIX_RE = re.compile(r'^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/(.+)$')
+_SCRIPT_REF_TOKEN_RE = re.compile(
+    r'(?<![A-Za-z0-9_./$}-])'
+    r'((?:\$\{[A-Za-z_][A-Za-z0-9_]*\}/|\$[A-Za-z_][A-Za-z0-9_]*/)?'
+    r'(?:/|\./|\.\./)?(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9][A-Za-z0-9._-]*\.(?:sh|bash|py))'
+    r'(?![A-Za-z0-9_.-])'
+)
 LEASE_READY_TIMEOUT_SECS = 25.0
 LEASE_MAX_RUN_MARGIN_SECS = 300
 PRESSURE_CHECK_WAIT_SECS = 8
@@ -184,6 +222,7 @@ class PeerswarmLiveness:
     active_jobs_count: int = 0
     active_item_ids: set[int] = field(default_factory=set)
     active_job_workdirs: set[str] = field(default_factory=set)
+    script_scan_failures: list[dict] = field(default_factory=list)
 
 
 def validate_session_id(raw: str | None) -> str | None:
@@ -799,28 +838,46 @@ def _extract_wip_refs_from_text(text: str) -> tuple[list[str], list[str]]:
     return tokens, paths
 
 
-def _read_bounded_regular_script(path: Path, max_bytes: int = _JOB_SCRIPT_MAX_BYTES) -> str:
-    """Read at most max_bytes from a regular local script file without blocking on FIFOs/devices."""
+def _read_bounded_regular_script(
+    path: Path,
+    max_bytes: int = _JOB_SCRIPT_MAX_BYTES,
+) -> tuple[str, str, str, tuple[int, int] | None]:
+    """Read at most max_bytes from a regular local script file without blocking on FIFOs/devices.
+
+    Returns ``(text, status, detail, inode_id)`` where ``status`` is one of
+    ``'ok'``, ``'truncated'``, ``'missing'``, ``'non_regular'``, or ``'unreadable'``.
+    """
     flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
     try:
         fd = os.open(path, flags)
-    except OSError:
-        return ''
+    except FileNotFoundError:
+        return '', 'missing', f'script not found: {path}', None
+    except OSError as error:
+        return '', 'unreadable', f'cannot open script {path}: {error}', None
     try:
         st = os.fstat(fd)
+        inode_id = (st.st_dev, st.st_ino)
         if not stat.S_ISREG(st.st_mode):
-            return ''
+            return '', 'non_regular', f'non-regular script file (mode={oct(st.st_mode)}): {path}', inode_id
         chunks: list[bytes] = []
-        remaining = max_bytes
+        remaining = max_bytes + 1
         while remaining > 0:
             chunk = os.read(fd, min(16384, remaining))
             if not chunk:
                 break
             chunks.append(chunk)
             remaining -= len(chunk)
-        return b''.join(chunks).decode('utf-8', errors='replace')
-    except OSError:
-        return ''
+        raw = b''.join(chunks)
+        if len(raw) > max_bytes:
+            return (
+                raw[:max_bytes].decode('utf-8', errors='replace'),
+                'truncated',
+                f'script exceeds {max_bytes} byte scan limit ({st.st_size} bytes): {path}',
+                inode_id,
+            )
+        return raw.decode('utf-8', errors='replace'), 'ok', '', inode_id
+    except OSError as error:
+        return '', 'unreadable', f'cannot read script {path}: {error}', None
     finally:
         os.close(fd)
 
@@ -835,17 +892,98 @@ def _path_within_roots(candidate: Path, allowed_roots: tuple[Path, ...]) -> bool
     return False
 
 
+def _is_known_engine_driver(raw_tok: str, resolved_path: Path | None) -> bool:
+    """Return True for tracked CuteAFD engine CLI drivers (which never hardcode per-job WIP slots)."""
+    norm_tok = raw_tok
+    while norm_tok.startswith('./'):
+        norm_tok = norm_tok[2:]
+    if norm_tok in _REPO_DRIVER_REL_PATHS or norm_tok.startswith(_REPO_DRIVER_DIR_PREFIXES):
+        return True
+    if raw_tok.startswith('/wip/source/'):
+        tail = raw_tok[len('/wip/source/'):]
+        if tail in _REPO_DRIVER_REL_PATHS or tail.startswith(_REPO_DRIVER_DIR_PREFIXES):
+            return True
+    check_path = resolved_path if resolved_path is not None else (Path(raw_tok) if raw_tok.startswith('/') else None)
+    if check_path is not None:
+        p_posix = check_path.as_posix()
+        for rel in _REPO_DRIVER_REL_PATHS:
+            if '/' in rel and p_posix.endswith('/' + rel):
+                return True
+        for prefix in _REPO_DRIVER_DIR_PREFIXES:
+            marker = '/' + prefix
+            pos = p_posix.rfind(marker)
+            if pos > 0:
+                repo_cand = Path(p_posix[:pos])
+                if (repo_cand / 'Cargo.toml').is_file() or (repo_cand / 'scripts/lib/release-common.sh').is_file():
+                    return True
+        if check_path.name in ('wip.sh', 'build.sh', 'run.sh', 'stop.sh'):
+            if (check_path.parent / 'Cargo.toml').is_file() or (check_path.parent / 'scripts/lib/release-common.sh').is_file():
+                return True
+    return False
+
+
+def _extract_script_dir_vars(text: str) -> dict[str, str]:
+    """Extract literal and single-chained absolute shell directory variables (e.g. D=/abs/path, T=$S/sub)."""
+    dir_vars: dict[str, str] = {}
+    for line in text.splitlines():
+        if line.lstrip().startswith('#'):
+            continue
+        for match in _SCRIPT_DIR_VAR_RE.finditer(line):
+            vname, raw_val = match.group(1), match.group(2)
+            vm = _SCRIPT_VAR_PREFIX_RE.match(raw_val)
+            if vm is not None:
+                ref_var = vm.group(1) or vm.group(2)
+                if ref_var in dir_vars:
+                    raw_val = dir_vars[ref_var].rstrip('/') + '/' + vm.group(3)
+            if raw_val.startswith('/'):
+                dir_vars[vname] = raw_val
+    return dir_vars
+
+
+def _wip_liveness_block_reasons(failures: list[dict]) -> list[str]:
+    """Build deterministic fail-closed WIP protection reasons from script scan failures."""
+    reasons: list[str] = []
+    seen: set[str] = set()
+    for item in failures:
+        src = str(item.get('source') or 'active_job')
+        reason = str(item.get('reason') or 'scan_failed')
+        script_name = Path(str(item.get('script') or 'script')).name or 'script'
+        entry = f'wip_liveness_incomplete:{src}({reason}:{script_name})'
+        if entry not in seen:
+            seen.add(entry)
+            reasons.append(entry)
+    return reasons
+
+
 def _extract_wip_tokens_and_paths_from_job(
     command: str,
     workdir: str,
     base_allowed_roots: tuple[Path, ...],
-) -> tuple[list[str], list[str]]:
-    """Extract WIP tokens/paths from a job command AND bounded local wrapper scripts it invokes."""
+) -> tuple[list[str], list[str], list[dict]]:
+    """Extract WIP tokens/paths from a job command AND bounded local wrapper scripts it invokes.
+
+    Traverses up to ``_JOB_SCRIPT_MAX_HOPS`` (3) levels deep with absolute-path preservation,
+    dual relative resolution against both the invoking script's parent dir and the job's workdir,
+    visited path+inode cycle guards, and explicit failure reporting for unreadable, non-regular,
+    missing, out-of-root, truncated (> 64 KiB), or cap-exceeded scripts.
+    """
     tokens, paths = _extract_wip_refs_from_text(command)
     seen_toks = set(tokens)
     seen_paths = set(paths)
+    scan_failures: list[dict] = []
+    seen_failures: set[tuple[str, str]] = set()
     if not command:
-        return tokens, paths
+        return tokens, paths, scan_failures
+
+    def record_failure(script_str: str, reason: str, detail: str) -> None:
+        key = (script_str, reason)
+        if key not in seen_failures:
+            seen_failures.add(key)
+            scan_failures.append({
+                'script': script_str,
+                'reason': reason,
+                'detail': detail,
+            })
 
     allowed_roots = list(base_allowed_roots)
     wd_path: Path | None = None
@@ -866,40 +1004,160 @@ def _extract_wip_tokens_and_paths_from_job(
 
     candidate_scripts: list[tuple[Path, int]] = []
     seen_scripts: set[Path] = set()
+    seen_inodes: set[tuple[int, int]] = set()
 
-    def queue_script(raw_tok: str, *, base_dir: Path | None = None, hop: int = 0) -> None:
-        if len(candidate_scripts) >= _JOB_SCRIPT_MAX_FILES:
-            return
+    def queue_script(
+        raw_tok: str,
+        *,
+        base_dir: Path | None = None,
+        hop: int = 0,
+        from_command: bool = False,
+        dir_vars: dict[str, str] | None = None,
+    ) -> None:
         tok = raw_tok.strip().strip('"\'`,;:')
-        if not tok or tok.startswith('-') or '://' in tok or '$' in tok or '*' in tok:
+        if (
+            not tok
+            or tok.startswith('-')
+            or tok.startswith('//')
+            or '://' in tok
+            or any(ch in tok for ch in '*?[]')
+        ):
             return
-        if '=' in tok and not tok.startswith('/'):
+        if from_command and '=' in tok and not tok.startswith('/'):
             tok = tok.split('=', 1)[1].strip().strip('"\'')
-        if not tok.endswith(_JOB_SCRIPT_EXTENSIONS):
-            return
-        p = Path(tok)
-        if not p.is_absolute():
-            anchor = base_dir if base_dir is not None else wd_path
-            if anchor is None:
+        var_fallback = False
+        vm = _SCRIPT_VAR_PREFIX_RE.match(tok)
+        if vm is not None:
+            vname = vm.group(1) or vm.group(2)
+            rest = vm.group(3)
+            if '$' in rest:
                 return
-            p = anchor / p
-        try:
-            real_p = Path(os.path.realpath(p))
-        except OSError:
+            if dir_vars and vname in dir_vars:
+                tok = dir_vars[vname].rstrip('/') + '/' + rest
+            else:
+                tok = rest
+                var_fallback = True
+        if '$' in tok or not tok.endswith(_JOB_SCRIPT_EXTENSIONS):
             return
-        if real_p in seen_scripts or not _path_within_roots(real_p, allowed_tuple):
+        if _is_known_engine_driver(tok, None):
+            return
+
+        p = Path(tok)
+        real_p: Path | None = None
+        ino_key: tuple[int, int] | None = None
+        if p.is_absolute():
+            try:
+                real_p = Path(os.path.realpath(p))
+            except OSError as error:
+                record_failure(tok, 'realpath_error', f'realpath failed for {tok}: {error}')
+                return
+            if _is_known_engine_driver(tok, real_p):
+                return
+            if real_p in seen_scripts:
+                return
+            if not _path_within_roots(real_p, allowed_tuple):
+                record_failure(str(real_p), 'outside_allowed_roots', f'script outside allowed roots: {real_p}')
+                return
+            try:
+                st = os.lstat(real_p)
+            except FileNotFoundError:
+                record_failure(str(real_p), 'missing', f'script not found: {real_p}')
+                return
+            except OSError as error:
+                record_failure(str(real_p), 'unreadable', f'cannot stat script {real_p}: {error}')
+                return
+            ino_key = (st.st_dev, st.st_ino)
+            if ino_key in seen_inodes:
+                seen_scripts.add(real_p)
+                return
+        else:
+            search_dirs: list[Path] = []
+            for d in (base_dir, wd_path):
+                if d is not None and d not in search_dirs:
+                    search_dirs.append(d)
+            if not search_dirs:
+                record_failure(tok, 'unresolved_relative', f'cannot resolve relative script without workdir: {tok}')
+                return
+            outside_hit: Path | None = None
+            stat_err: tuple[str, str] | None = None
+            for anchor in search_dirs:
+                cand_p = anchor / p
+                try:
+                    real_cand = Path(os.path.realpath(cand_p))
+                except OSError as error:
+                    stat_err = ('realpath_error', f'realpath failed for {cand_p}: {error}')
+                    continue
+                if _is_known_engine_driver(tok, real_cand):
+                    return
+                if real_cand in seen_scripts:
+                    return
+                try:
+                    st_cand = os.lstat(real_cand)
+                except FileNotFoundError:
+                    continue
+                except OSError as error:
+                    stat_err = ('unreadable', f'cannot stat script {real_cand}: {error}')
+                    continue
+                if not _path_within_roots(real_cand, allowed_tuple):
+                    outside_hit = real_cand
+                    continue
+                real_p = real_cand
+                ino_key = (st_cand.st_dev, st_cand.st_ino)
+                break
+            if real_p is None:
+                if outside_hit is not None:
+                    record_failure(str(outside_hit), 'outside_allowed_roots', f'script outside allowed roots: {outside_hit}')
+                elif stat_err is not None:
+                    record_failure(tok, stat_err[0], stat_err[1])
+                elif var_fallback:
+                    cleaned_raw = raw_tok.strip().strip('"\'`,;:')
+                    record_failure(
+                        cleaned_raw,
+                        'unresolved_relative',
+                        f'variable-prefixed script {cleaned_raw} not found under {[str(d) for d in search_dirs]}',
+                    )
+                else:
+                    record_failure(
+                        str(search_dirs[0] / p),
+                        'missing',
+                        f'relative script {tok} not found under {[str(d) for d in search_dirs]}',
+                    )
+                return
+            if ino_key is not None and ino_key in seen_inodes:
+                seen_scripts.add(real_p)
+                return
+
+        if hop > _JOB_SCRIPT_MAX_HOPS:
+            record_failure(
+                str(real_p),
+                'max_depth_exceeded',
+                f'script exceeds max traversal depth ({_JOB_SCRIPT_MAX_HOPS} hops): {real_p}',
+            )
+            return
+        if len(candidate_scripts) >= _JOB_SCRIPT_MAX_FILES:
+            record_failure(
+                str(real_p),
+                'file_cap_exceeded',
+                f'job exceeds max script scan cap ({_JOB_SCRIPT_MAX_FILES} files): {real_p}',
+            )
             return
         seen_scripts.add(real_p)
+        if ino_key is not None:
+            seen_inodes.add(ino_key)
         candidate_scripts.append((real_p, hop))
 
     for part in raw_parts:
-        queue_script(part, hop=0)
+        queue_script(part, hop=0, from_command=True)
 
     idx = 0
     while idx < len(candidate_scripts):
         script_path, hop = candidate_scripts[idx]
         idx += 1
-        text = _read_bounded_regular_script(script_path)
+        text, r_status, r_detail, r_ino = _read_bounded_regular_script(script_path)
+        if r_ino is not None:
+            seen_inodes.add(r_ino)
+        if r_status != 'ok':
+            record_failure(str(script_path), r_status, r_detail)
         if not text:
             continue
         s_toks, s_paths = _extract_wip_refs_from_text(text)
@@ -911,14 +1169,20 @@ def _extract_wip_tokens_and_paths_from_job(
             if sp not in seen_paths:
                 seen_paths.add(sp)
                 paths.append(sp)
-        # Follow strictly 1-hop sibling helper scripts referenced inside a wrapper (e.g. `bash "$D/hw.sh"`).
-        if hop == 0:
-            for sib in _SIBLING_SCRIPT_NAME_RE.findall(text):
-                if len(candidate_scripts) >= _JOB_SCRIPT_MAX_FILES:
-                    break
-                queue_script(sib, base_dir=script_path.parent, hop=1)
+        child_dir_vars = _extract_script_dir_vars(text)
+        for line in text.splitlines():
+            if line.lstrip().startswith('#'):
+                continue
+            for ref_tok in _SCRIPT_REF_TOKEN_RE.findall(line):
+                queue_script(
+                    ref_tok,
+                    base_dir=script_path.parent,
+                    hop=hop + 1,
+                    from_command=False,
+                    dir_vars=child_dir_vars,
+                )
 
-    return tokens, paths
+    return tokens, paths, scan_failures
 
 
 def load_peerswarm_liveness(
@@ -990,6 +1254,33 @@ def load_peerswarm_liveness(
             for h in hosts:
                 liveness.active_refs_by_host.setdefault(h, []).append(ref)
 
+        seen_scan_failures: set[tuple[str, str]] = set()
+
+        def record_liveness_scan_failures(
+            failures: list[dict],
+            *,
+            source: str,
+            job_id: int | None = None,
+            job_name: str = '',
+            ticket_seq: int | None = None,
+        ) -> None:
+            for item in failures:
+                script_val = str(item.get('script') or '')
+                reason_val = str(item.get('reason') or 'scan_failed')
+                dedup_key = (script_val, reason_val)
+                if dedup_key in seen_scan_failures:
+                    continue
+                seen_scan_failures.add(dedup_key)
+                liveness.script_scan_failures.append({
+                    'source': source,
+                    'job_id': job_id,
+                    'job_name': job_name,
+                    'ticket_seq': ticket_seq,
+                    'script': script_val,
+                    'reason': reason_val,
+                    'detail': str(item.get('detail') or ''),
+                })
+
         # 1. Active jobs (running / staging / dispatching / queued) + lookup map for fenced tickets
         #    and same-item_id prior slot build linkage.
         base_script_roots: tuple[Path, ...] = tuple(dict.fromkeys(
@@ -1059,9 +1350,16 @@ def load_peerswarm_liveness(
                     if h not in hosts:
                         hosts.append(h)
                 liveness.active_jobs_by_host.setdefault(jhost, []).append(job_entry)
-            script_tokens, script_paths = _extract_wip_tokens_and_paths_from_job(
+            script_tokens, script_paths, script_failures = _extract_wip_tokens_and_paths_from_job(
                 jcmd, jworkdir, base_script_roots,
             )
+            if script_failures:
+                record_liveness_scan_failures(
+                    script_failures,
+                    source=f'#{jid}',
+                    job_id=jid,
+                    job_name=jname,
+                )
             ref_paths = list(dict.fromkeys(([jworkdir] if jworkdir else []) + script_paths))
             ref_tokens = list(dict.fromkeys(([jname] if jname else []) + script_tokens))
             ref = {
@@ -1086,8 +1384,8 @@ def load_peerswarm_liveness(
                 prior_by_item.setdefault(p_item, []).append(pj)
             for p_item, p_list in prior_by_item.items():
                 p_list.sort(key=lambda item: item['id'], reverse=True)
-                for pj in p_list[:_PRIOR_ITEM_JOBS_LIMIT]:
-                    p_tokens, p_paths = _extract_wip_tokens_and_paths_from_job(
+                for pj in p_list:
+                    p_tokens, p_paths, _p_failures = _extract_wip_tokens_and_paths_from_job(
                         pj['command'], pj['workdir'], base_script_roots,
                     )
                     if pj['workdir'] and pj['workdir'] not in p_paths:
@@ -1187,26 +1485,48 @@ def load_peerswarm_liveness(
             paths: list[str] = []
             tokens: list[str] = [t for t in (task, branch) if t]
             extra_text = [command]
-            t_script_tokens, t_script_paths = _extract_wip_tokens_and_paths_from_job(
-                command, '', base_script_roots,
-            )
-            tokens.extend(t for t in t_script_tokens if t not in tokens)
-            paths.extend(p for p in t_script_paths if p not in paths)
+            linked_jobs: list[dict] = []
             for jkey in ('job_id', 'fenced_job_id'):
                 jid_val = rec.get(jkey)
                 if jid_val is not None and int(jid_val) in all_jobs_by_id:
                     linked = all_jobs_by_id[int(jid_val)]
-                    if linked['workdir']:
-                        paths.append(linked['workdir'])
-                    if linked['name']:
-                        tokens.append(linked['name'])
-                    if linked['command']:
-                        extra_text.append(linked['command'])
-                        l_toks, l_paths = _extract_wip_tokens_and_paths_from_job(
-                            linked['command'], linked['workdir'], base_script_roots,
+                    if linked not in linked_jobs:
+                        linked_jobs.append(linked)
+            ticket_workdir = next((lj['workdir'] for lj in linked_jobs if lj.get('workdir')), '')
+            t_script_tokens, t_script_paths, t_script_failures = _extract_wip_tokens_and_paths_from_job(
+                command, ticket_workdir, base_script_roots,
+            )
+            if t_script_failures:
+                first_linked = linked_jobs[0] if linked_jobs else None
+                record_liveness_scan_failures(
+                    t_script_failures,
+                    source=f"#{first_linked['id']}" if first_linked else f'lease#{seq}',
+                    job_id=first_linked['id'] if first_linked else None,
+                    job_name=first_linked['name'] if first_linked else task,
+                    ticket_seq=seq,
+                )
+            tokens.extend(t for t in t_script_tokens if t not in tokens)
+            paths.extend(p for p in t_script_paths if p not in paths)
+            for linked in linked_jobs:
+                if linked['workdir']:
+                    paths.append(linked['workdir'])
+                if linked['name']:
+                    tokens.append(linked['name'])
+                if linked['command']:
+                    extra_text.append(linked['command'])
+                    l_toks, l_paths, l_failures = _extract_wip_tokens_and_paths_from_job(
+                        linked['command'], linked['workdir'], base_script_roots,
+                    )
+                    if l_failures and linked['status'] in ('running', 'staging', 'dispatching', 'queued'):
+                        record_liveness_scan_failures(
+                            l_failures,
+                            source=f"#{linked['id']}",
+                            job_id=linked['id'],
+                            job_name=linked['name'],
+                            ticket_seq=seq,
                         )
-                        tokens.extend(t for t in l_toks if t not in tokens)
-                        paths.extend(p for p in l_paths if p not in paths)
+                    tokens.extend(t for t in l_toks if t not in tokens)
+                    paths.extend(p for p in l_paths if p not in paths)
             ref = {
                 'label': f'active_lease:#{seq}({state},res={",".join(res_list)})',
                 'paths': list(dict.fromkeys(paths)),
@@ -1699,7 +2019,14 @@ def _load_wip_slots_state(
     recent_instances: set[str] = set()
     active_instances: set[str] = set()
     slot_recent_cutoff = min(cutoff, now_ts - WIP_SLOT_MIN_RECENT_SECS) if now_ts is not None else cutoff
-    norm_active_workdirs = {os.path.normpath(w) for w in active_workdirs if w}
+    norm_active_workdirs: set[str] = set()
+    for w in active_workdirs:
+        if w:
+            norm_active_workdirs.add(os.path.normpath(w))
+            try:
+                norm_active_workdirs.add(os.path.realpath(w))
+            except OSError:
+                pass
     slots_dir = cache_root / 'wip-slots'
     try:
         st_slots = os.lstat(slots_dir)
@@ -1763,10 +2090,20 @@ def _load_wip_slots_state(
             active_instances.add(inst)
         for wd_key in ('workdir', 'worktree', 'worktree_path'):
             wd_val = str(data.get(wd_key) or '').strip()
-            if wd_val and os.path.normpath(wd_val) in norm_active_workdirs:
-                active_instances.add(inst)
+            if wd_val:
+                wd_cands = {os.path.normpath(wd_val)}
+                try:
+                    wd_cands.add(os.path.realpath(wd_val))
+                except OSError:
+                    pass
+                if wd_cands & norm_active_workdirs:
+                    active_instances.add(inst)
         branch_val = str(data.get('branch') or '').strip()
-        if branch_val and host_agent._active_ref_reasons(active_refs, tokens=(branch_val,)):
+        if (
+            branch_val
+            and branch_val.lower() not in _WIP_TOKEN_NOISE
+            and host_agent._active_ref_reasons(active_refs, tokens=(branch_val,))
+        ):
             active_instances.add(inst)
 
     pin_rels = {str(p.get('rel', '')) for p in coordinator_pins}
@@ -2723,6 +3060,18 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
         f"Coordinator pins: active={pins_str} | "
         f"open_pr_check={'ok (' + str(report['open_pr_commits_count']) + ' commits)' if report['open_pr_commits_count'] is not None else 'UNAVAILABLE (placement publications fail-closed kept)'}"
     )
+    scan_failures = liveness_info.get('script_scan_failures') or []
+    if scan_failures:
+        lines.append(
+            f"WARNING: active script scan incomplete ({len(scan_failures)} failure(s); "
+            f"WIP containers, wip_root, and wip_run removal BLOCKED fail-closed):"
+        )
+        for sf in scan_failures[:12]:
+            lines.append(
+                f"  - {sf.get('source', '?')} [{sf.get('reason', '?')}] {sf.get('script', '?')}: {sf.get('detail', '')}"
+            )
+        if len(scan_failures) > 12:
+            lines.append(f"  ... and {len(scan_failures) - 12} more script scan failures")
 
     for h in report['hosts']:
         t = h.get('totals') or _empty_host_totals()
@@ -2812,6 +3161,8 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                             'in_use_by_process', 'live_driver_process', 'hard_protected',
                             'invalid_current_symlink', 'crosses_filesystem_mount', 'unreadable_user_procs',
                             'noatime_mount_cannot_verify_usage', 'mount_options_unreadable',
+                            'wip_liveness_incomplete', 'container_removed_this_run',
+                            'active_script_scan_incomplete',
                         ))
                         for r in rs
                     ):
@@ -2922,7 +3273,7 @@ def run_multihost_gc(
         *,
         coordinator_pins_active: int | None,
         open_pr_commits_count: int | None,
-        liveness_summary: dict[str, int | list[str] | None],
+        liveness_summary: dict[str, object],
     ) -> tuple[int, dict]:
         # Aggregate cluster totals & fail-closed exit code.
         totals = {
@@ -3088,6 +3439,26 @@ def run_multihost_gc(
 
     # Fail closed on unreadable/corrupt PeerSwarm SQLite BEFORE touching any host!
     liveness = load_full_liveness()
+    observed_scan_failures_lock = threading.Lock()
+    observed_scan_failures: list[dict] = []
+    observed_scan_failure_keys: set[tuple[str, str, str]] = set()
+
+    def _record_observed_scan_failures(liv: PeerswarmLiveness) -> None:
+        if not liv.script_scan_failures:
+            return
+        with observed_scan_failures_lock:
+            for sf in liv.script_scan_failures:
+                key = (str(sf.get('source') or ''), str(sf.get('script') or ''), str(sf.get('reason') or ''))
+                if key not in observed_scan_failure_keys:
+                    observed_scan_failure_keys.add(key)
+                    observed_scan_failures.append(dict(sf))
+
+    _record_observed_scan_failures(liveness)
+    if liveness.script_scan_failures:
+        host_agent.log(
+            f'active script scan incomplete ({len(liveness.script_scan_failures)} failure(s)); '
+            f'blocking WIP container/wip_root/wip_run removal fail-closed'
+        )
 
     # Validate coordinator evidence-pins.json BEFORE touching any host!
     host_agent.real.cache_clear()
@@ -3207,11 +3578,13 @@ def run_multihost_gc(
                     'text': '',
                 })
         host_cache_root = str(cache_root) if spec.is_local else None
+        _record_observed_scan_failures(cur_liveness)
         bc_blocks = (
             _build_cache_host_block_reasons(spec, cur_liveness)
             if cleanup_class in ('build-caches', 'all') and not allow_busy
             else []
         )
+        wip_blocks = _wip_liveness_block_reasons(cur_liveness.script_scan_failures)
         return {
             'host': spec.name,
             'role': spec.role,
@@ -3236,6 +3609,8 @@ def run_multihost_gc(
             'wip_slots_map': wip_slots_map,
             'active_refs': refs,
             'build_cache_host_block_reasons': bc_blocks,
+            'wip_liveness_block_reasons': wip_blocks,
+            'script_scan_failures': list(cur_liveness.script_scan_failures),
             'active_sparkinfer_revs': sorted(active_sparkinfer_revs),
             'current_pmul_shas': current_pmul_shas,
             'open_pr_commits': open_pr_commits,
@@ -3619,5 +3994,7 @@ def run_multihost_gc(
             'active_jobs': liveness.active_jobs_count,
             'active_tickets': liveness.active_tickets_count,
             'exclusive_hosts': sorted(liveness.exclusive_hosts.keys()),
+            'script_scan_failures': observed_scan_failures,
+            'wip_slot_removal_blocked': bool(observed_scan_failures),
         },
     )

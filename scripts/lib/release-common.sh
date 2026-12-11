@@ -278,17 +278,36 @@ release_wip_serving_layout() {
 
 release_record_wip_slot() {
   release_validate_wip_instance
-  python3 - "$(cuteafd_cache_root)/wip-slots" "$1" "${WIP_INSTANCE:-}" <<'PYMETA'
+  local item_id="${PEERSWARM_ITEM_ID:-${PEERSWARM_ITEM:-}}"
+  local workdir="${repo_root:-$PWD}"
+  local branch=""
+  if [[ -n "$workdir" && -d "$workdir" ]]; then
+    branch="$(git -C "$workdir" symbolic-ref --short HEAD 2>/dev/null || true)"
+  fi
+  python3 - "$(cuteafd_cache_root)/wip-slots" "$1" "${WIP_INSTANCE:-}" "$item_id" "$workdir" "$branch" <<'PYMETA'
 import json, os, pathlib, sys, tempfile
 root = pathlib.Path(sys.argv[1]); root.mkdir(parents=True, exist_ok=True)
+payload = {'slot': sys.argv[2], 'wip_instance': sys.argv[3]}
+raw_item = sys.argv[4].strip()
+if raw_item.isdigit():
+    payload['item_id'] = int(raw_item)
+raw_workdir = sys.argv[5].strip()
+if raw_workdir:
+    try:
+        payload['workdir'] = os.path.realpath(raw_workdir)
+    except OSError:
+        payload['workdir'] = raw_workdir
+raw_branch = sys.argv[6].strip()
+if raw_branch:
+    payload['branch'] = raw_branch
 with tempfile.NamedTemporaryFile(mode='w', dir=root, delete=False) as f:
-    json.dump({'slot': sys.argv[2], 'wip_instance': sys.argv[3]}, f)
+    json.dump(payload, f)
     name = f.name
 os.replace(name, root / (sys.argv[2] + '.json'))
 if sys.argv[3]:
     instance_root = root / sys.argv[3]; instance_root.mkdir(exist_ok=True)
     with tempfile.NamedTemporaryFile(mode='w', dir=instance_root, delete=False) as f:
-        json.dump({'slot': sys.argv[2], 'wip_instance': sys.argv[3]}, f)
+        json.dump(payload, f)
         name = f.name
     os.replace(name, instance_root / (sys.argv[2] + '.json'))
 PYMETA

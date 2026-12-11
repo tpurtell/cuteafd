@@ -1498,10 +1498,21 @@ def test_single_host_prune_empty_preserves_empty_dirs_inside_kept_wip_layouts(tm
     monkeypatch.setattr(gc, 'docker_mounts', lambda: [gc.real(kept_mounted)])
     monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
     monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
+    seen_protected: list[Path] = []
+    real_prune_empty = gc.prune_empty
+
+    def _spy_prune_empty(*args, **kwargs):
+        seen_protected.extend(kwargs.get('protected_paths') or ())
+        return real_prune_empty(*args, **kwargs)
+
+    monkeypatch.setattr(gc, 'prune_empty', _spy_prune_empty)
 
     args = type('Args', (), {'days': 1.0, 'dry_run': False, 'no_docker_prune': True})()
     rc = gc.collect(root, args)
     assert rc == 0
+    # Review #1902 N4: grace-window layouts (not just `kept`) must also appear in protected_paths!
+    assert kept_recent in seen_protected, seen_protected
+    assert kept_mounted in seen_protected, seen_protected
 
     # Expired layouts are removed; solo emptied ancestor chain is pruned; shared ancestor stays.
     assert not expired_sibling.exists()

@@ -207,7 +207,7 @@ _WIP_PATH_SEGMENT_RE = re.compile(
 )
 _SSHD_SESSION_RE = re.compile(
     rb'sshd(?:-session)?:\s+[^@\s]+(?:'
-    rb'@(?:notty|pts/[0-9]+|internal-sftp)(?:,(?:notty|pts/[0-9]+|internal-sftp))*'
+    rb'@(?:notty|pts/[0-9]+)(?:,(?:notty|pts/[0-9]+))*'
     rb'|\s+\[(?:priv|net|accepted)\])'
 )
 _SNAP_CONFINE_BIN_RE = re.compile(
@@ -1186,13 +1186,16 @@ def _known_non_dumpable_infra_proc(
     _st, direct_ppid = _read_proc_state_and_ppid(proc)
 
     # OpenSSH privilege-separated user worker (`sshd` / `sshd-session`): before channel open and during
-    # disconnect teardown (`session_proctitle` -> `sshd: <user>`), cmdline lacks `@notty`/`@pts/N`.
-    # Kernel-verify a genuine privsep worker by checking that its direct parent is root-owned `sshd`/`sshd-session`.
+    # disconnect teardown (`session_proctitle` -> `sshd: <user>`), cmdline lacks any `@<channel>` suffix.
+    # Kernel-verify a genuine privsep worker by checking that its direct parent is root-owned `sshd`/`sshd-session`,
+    # while explicitly refusing active non-tty/pts channels such as `@internal-sftp` (which can write files).
     if comm in ('sshd-session', 'sshd') and direct_ppid and direct_ppid > 1:
-        parent_proc = proc_root / str(direct_ppid)
-        if _proc_owner_uid(parent_proc) == 0:
-            if _read_parent_comm(direct_ppid, proc_root, comm_cache) in ('sshd', 'sshd-session'):
-                return True
+        title0 = nonempty[0].strip() if nonempty else b''
+        if b'internal-sftp' not in title0 and b'@' not in title0:
+            parent_proc = proc_root / str(direct_ppid)
+            if _proc_owner_uid(parent_proc) == 0:
+                if _read_parent_comm(direct_ppid, proc_root, comm_cache) in ('sshd', 'sshd-session'):
+                    return True
 
     # Ubuntu snapd confinement helpers (`snap-confine`, `snap-update-ns`) run non-dumpable via file
     # capabilities (`cap_sys_admin`/`cap_setuid` on Ubuntu 24.04+) or setuid while setting up the mount
@@ -4535,6 +4538,7 @@ def collect(root, args, *, now_utc=None) -> int:
         chosen, kept = plan(root, args.days, now, env)
         before = free_bytes(root)
         deleted, deleted_allocated, errors, emptied_inodes = 0, 0, [], set()
+        deleted_wip_paths: set[Path] = set()
         for candidate in chosen:
             age = (now - candidate.newest) / 86400
             line = f'{candidate.kind:8} {gib(candidate.allocated):>10}  idle {age:5.1f} d  {candidate.path}'
@@ -4617,6 +4621,8 @@ def collect(root, args, *, now_utc=None) -> int:
                 deleted += 1
                 deleted_allocated += candidate.allocated
                 emptied_inodes.update(ancestor_inodes)
+                if candidate.kind == 'wip-run':
+                    deleted_wip_paths.add(candidate.path)
                 print('deleted ' + line)
             except _ReusedDuringDelete as reused:
                 kept.append(Candidate(candidate.path, candidate.kind, reason=str(reused)))
@@ -4653,9 +4659,13 @@ def collect(root, args, *, now_utc=None) -> int:
                             dry_run=args.dry_run, before=before, deleted=deleted, total=len(chosen),
                             deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors), now_utc=reread_dt,
                         )
-                    protected_wip_paths = [c.path for c in kept if c.kind == 'wip-run']
+                    wip_run_root = root / 'wip-run'
+                    protected_wip_paths = sorted(
+                        {p for p in layouts(wip_run_root) if p not in deleted_wip_paths}
+                        | {c.path for c in kept if c.kind == 'wip-run'}
+                    )
                     prune_empty(
-                        root / 'wip-run', cutoff, pins=active_pins,
+                        wip_run_root, cutoff, pins=active_pins,
                         root=root, root_fd=root_fd, dir_fd=wip_fd,
                         emptied_inodes=emptied_inodes,
                         protected_paths=protected_wip_paths,
@@ -4878,10 +4888,14 @@ def _evaluate_wip_container(
     docker_bin: str,
     scan_cache: dict[Path, tuple[float, int, set[int], str]] | None = None,
     unknown_partial_procs: list[dict] | None = None,
+    wip_liveness_block_reasons: list[str] | None = None,
 ) -> tuple[list[str], set[int]]:
     """Return (protection_reasons, verified_idle_pids) for a WIP container (empty reasons => reclaimable)."""
     reasons: list[str] = []
     idle_pids: set[int] = set()
+
+    if wip_liveness_block_reasons:
+        reasons.extend(wip_liveness_block_reasons)
 
     if c.paused or c.restarting:
         reasons.append(f'container_state:{c.status}')
@@ -4974,6 +4988,33 @@ def _mount_protection_reason(
     return ''
 
 
+def _deferred_container_reason(
+    target: Path,
+    kind: str,
+    wip_instance: str,
+    deferred_wip_instances: dict[str, list[str]] | None,
+    deferred_wip_mounts: dict[Path, list[str]] | None,
+    *,
+    store_only_parent: Path | None = None,
+) -> str:
+    """Defer removing a WIP build root, wip-run layout, or mounted path in the same run its container is removed."""
+    cnames: set[str] = set()
+    if wip_instance and kind in ('wip_root', 'wip_run') and deferred_wip_instances:
+        cnames.update(deferred_wip_instances.get(wip_instance) or ())
+    if deferred_wip_mounts:
+        for src, names in deferred_wip_mounts.items():
+            matched = (
+                (src == store_only_parent or inside(src, target))
+                if store_only_parent is not None
+                else related(target, src)
+            )
+            if matched:
+                cnames.update(names)
+    if cnames:
+        return f'container_removed_this_run_defer_root:{",".join(sorted(cnames))}'
+    return ''
+
+
 def _plan_host_filesystem(
     cache_root: Path,
     *,
@@ -4985,6 +5026,8 @@ def _plan_host_filesystem(
     pins: list[PinEntry],
     surviving_mounts: list[tuple[Path, str]],
     reclaimable_wip_mounts: dict[Path, list[str]],
+    deferred_wip_instances: dict[str, list[str]] | None = None,
+    deferred_wip_mounts: dict[Path, list[str]] | None = None,
     busy_paths: dict[Path, set[int]],
     ignore_busy_pids: set[int] | None = None,
     held_inodes: set[int],
@@ -4996,6 +5039,7 @@ def _plan_host_filesystem(
     current_pmul_shas: dict[str, str],
     scan_cache: dict[Path, tuple[float, int, set[int], str]] | None = None,
     unknown_partial_procs: list[dict] | None = None,
+    wip_liveness_block_reasons: list[str] | None = None,
 ) -> tuple[list[FsCandidate], list[FsCandidate], dict[str, dict], list[str]]:
     """Scan cache_root and classify every filesystem candidate into (reclaimable, kept, placement_current, warnings)."""
     reclaimable: list[FsCandidate] = []
@@ -5021,6 +5065,9 @@ def _plan_host_filesystem(
         sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in unknown_partial_procs[:4])
         partial_block_reason = f'unreadable_user_procs_fail_closed:{sample}'
         warnings.append(partial_block_reason)
+    if wip_liveness_block_reasons:
+        for blk_r in wip_liveness_block_reasons:
+            warnings.append(f'active_script_scan_incomplete:{blk_r}')
 
     def _entry_inode(entry: Path) -> tuple[int, int] | None:
         try:
@@ -5135,6 +5182,12 @@ def _plan_host_filesystem(
                 mnt_r = _mount_protection_reason(entry, surviving_mounts, store_only_parent=real_store)
                 if mnt_r:
                     cand.reasons.append(mnt_r)
+                defer_r = _deferred_container_reason(
+                    entry, 'placement_staging', '', deferred_wip_instances, deferred_wip_mounts,
+                    store_only_parent=real_store,
+                )
+                if defer_r:
+                    cand.reasons.append(defer_r)
                 bpath = _find_busy_path(entry, busy_paths, ignore_pids=ignore_busy_pids)
                 if bpath is not None:
                     cand.reasons.append(f'in_use_by_process:{bpath}')
@@ -5202,6 +5255,12 @@ def _plan_host_filesystem(
                 mnt_r = _mount_protection_reason(entry, surviving_mounts, store_only_parent=real_store)
                 if mnt_r:
                     cand.reasons.append(mnt_r)
+                defer_r = _deferred_container_reason(
+                    entry, 'placement_publication', '', deferred_wip_instances, deferred_wip_mounts,
+                    store_only_parent=real_store,
+                )
+                if defer_r:
+                    cand.reasons.append(defer_r)
                 bpath = _find_busy_path(entry, busy_paths, ignore_pids=ignore_busy_pids)
                 if bpath is not None:
                     cand.reasons.append(f'in_use_by_process:{bpath}')
@@ -5235,6 +5294,10 @@ def _plan_host_filesystem(
             return cand
         if partial_block_reason:
             cand.reasons.append(partial_block_reason)
+        if wip_liveness_block_reasons and (
+            kind in ('wip_root', 'wip_run') or (kind == 'build' and entry.name == 'wip')
+        ):
+            cand.reasons.extend(wip_liveness_block_reasons)
         pin_r = _pin_reason_for_path(entry, pins)
         if pin_r:
             cand.reasons.append(pin_r)
@@ -5245,6 +5308,11 @@ def _plan_host_filesystem(
                 cand.reasons.append(f'active_wip_slot:{wip_instance}')
             if entry in reclaimable_wip_mounts:
                 cand.meta['mounted_by_reclaimable_wip_containers'] = list(reclaimable_wip_mounts[entry])
+        defer_r = _deferred_container_reason(
+            entry, kind, wip_instance, deferred_wip_instances, deferred_wip_mounts,
+        )
+        if defer_r:
+            cand.reasons.append(defer_r)
         mnt_r = _mount_protection_reason(entry, surviving_mounts)
         if mnt_r:
             cand.reasons.append(mnt_r)
@@ -5890,6 +5958,7 @@ def run_host_agent(payload: dict) -> dict:
     include_build_caches = cleanup_class in ('build-caches', 'all')
     no_kache = bool(payload.get('no_kache', False))
     build_cache_block_reasons = list(payload.get('build_cache_host_block_reasons') or [])
+    wip_liveness_block_reasons = list(payload.get('wip_liveness_block_reasons') or [])
     explicit_kache_bin = payload.get('kache_bin')
 
     raw_cache_root = payload.get('cache_root')
@@ -5991,6 +6060,9 @@ def run_host_agent(payload: dict) -> dict:
     protected_serving: list[dict] = []
     surviving_mounts: list[tuple[Path, str]] = []
     reclaimable_wip_mounts: dict[Path, list[str]] = {}
+    planned_removed_instances: dict[str, list[str]] = {}
+    planned_removed_mounts: dict[Path, list[str]] = {}
+    reclaimable_container_mounts_by_id: dict[str, list[Path]] = {}
     reclaimable_containers: list[dict] = []
     reclaimable_idle_pids: set[int] = set()
     kept_containers: list[dict] = []
@@ -6025,6 +6097,7 @@ def run_host_agent(payload: dict) -> dict:
             docker_bin=docker_bin,
             scan_cache=scan_cache if mode == 'plan' else None,
             unknown_partial_procs=unknown_partial_procs,
+            wip_liveness_block_reasons=wip_liveness_block_reasons,
         )
         activity_ts = max(c.created_ts, c.started_ts, c.finished_ts)
         age_hours = round(max(0.0, (now - activity_ts) / 3600.0), 2) if activity_ts > 0 else 0.0
@@ -6050,8 +6123,18 @@ def run_host_agent(payload: dict) -> dict:
             entry['reason'] = 'verified_idle_sleep_wip_container' if c.running else 'exited_wip_container_idle'
             reclaimable_containers.append(entry)
             reclaimable_idle_pids.update(c_idle_pids)
+            if c.wip_instance:
+                planned_removed_instances.setdefault(c.wip_instance, []).append(c.name)
+            c_mount_srcs: list[Path] = []
             if c.wip_mount is not None:
                 reclaimable_wip_mounts.setdefault(c.wip_mount, []).append(c.name)
+                planned_removed_mounts.setdefault(c.wip_mount, []).append(c.name)
+                c_mount_srcs.append(c.wip_mount)
+            for src, _dst in c.mounts:
+                if src not in c_mount_srcs:
+                    planned_removed_mounts.setdefault(src, []).append(c.name)
+                    c_mount_srcs.append(src)
+            reclaimable_container_mounts_by_id[c.container_id] = c_mount_srcs
 
     # -------------------- PLAN MODE (STRICTLY READ-ONLY) --------------------
     if mode == 'plan':
@@ -6071,6 +6154,8 @@ def run_host_agent(payload: dict) -> dict:
                     pins=pins,
                     surviving_mounts=surviving_mounts,
                     reclaimable_wip_mounts=reclaimable_wip_mounts,
+                    deferred_wip_instances=planned_removed_instances,
+                    deferred_wip_mounts=planned_removed_mounts,
                     busy_paths=busy_paths,
                     ignore_busy_pids=reclaimable_idle_pids,
                     held_inodes=held_inodes,
@@ -6082,6 +6167,7 @@ def run_host_agent(payload: dict) -> dict:
                     current_pmul_shas=current_pmul_shas,
                     scan_cache=scan_cache,
                     unknown_partial_procs=unknown_partial_procs,
+                    wip_liveness_block_reasons=wip_liveness_block_reasons,
                 )
             except LivenessError as error:
                 return {
@@ -6355,6 +6441,26 @@ def run_host_agent(payload: dict) -> dict:
     try:
         # Phase 1: Remove verified-idle WIP containers using CHEAP targeted per-container re-verify (I1).
         approved_cids = set(approved_container_ids) if approved_container_ids is not None else None
+        removed_container_instances: dict[str, list[str]] = {}
+        removed_container_mounts: dict[Path, list[str]] = {}
+
+        def _record_deferred_container(
+            cname: str,
+            wip_inst: str,
+            mounts_iter,
+        ) -> None:
+            if wip_inst:
+                lst = removed_container_instances.setdefault(wip_inst, [])
+                if cname not in lst:
+                    lst.append(cname)
+            for m_path in mounts_iter:
+                if m_path is None:
+                    continue
+                rm = real(m_path)
+                mlst = removed_container_mounts.setdefault(rm, [])
+                if cname not in mlst:
+                    mlst.append(cname)
+
         for idx_c, entry in enumerate(reclaimable_containers, start=1):
             cid = entry['id']
             if approved_cids is not None and cid not in approved_cids:
@@ -6373,6 +6479,11 @@ def run_host_agent(payload: dict) -> dict:
             # I1: Targeted single-container inspect (NOT full-host inspect of all containers!).
             fresh_match, inspect_err = _inspect_single_container(cid, docker_bin=docker_bin)
             if inspect_err == 'gone':
+                _record_deferred_container(
+                    entry['target'],
+                    str(entry.get('wip_instance') or ''),
+                    reclaimable_container_mounts_by_id.get(cid, ()),
+                )
                 continue
             if fresh_match is None:
                 return _abort_result(f'docker_unavailable_mid_run: {inspect_err}')
@@ -6520,6 +6631,15 @@ def run_host_agent(payload: dict) -> dict:
             if result_status == 'removed':
                 removed_containers += 1
                 removed.append({**entry, 'result': 'removed'})
+                rm_mounts = list(reclaimable_container_mounts_by_id.get(cid, ()))
+                if fresh_match.wip_mount is not None:
+                    rm_mounts.append(fresh_match.wip_mount)
+                rm_mounts.extend(src for src, _dst in fresh_match.mounts)
+                _record_deferred_container(
+                    fresh_match.name or entry['target'],
+                    fresh_match.wip_instance or str(entry.get('wip_instance') or ''),
+                    rm_mounts,
+                )
             else:
                 errors.append(result_error)
             if idx_c % 10 == 0 or idx_c == len(reclaimable_containers):
@@ -6570,6 +6690,8 @@ def run_host_agent(payload: dict) -> dict:
                     pins=pins,
                     surviving_mounts=live_mounts,
                     reclaimable_wip_mounts={},
+                    deferred_wip_instances=removed_container_instances,
+                    deferred_wip_mounts=removed_container_mounts,
                     busy_paths=busy_paths,
                     held_inodes=held_inodes,
                     recent_wip_instances=recent_wip_instances,
@@ -6579,6 +6701,7 @@ def run_host_agent(payload: dict) -> dict:
                     active_sparkinfer_revs=active_sparkinfer_revs,
                     current_pmul_shas=current_pmul_shas,
                     scan_cache=scan_cache,
+                    wip_liveness_block_reasons=wip_liveness_block_reasons,
                 )
             except LivenessError as error:
                 return _abort_result(f'liveness_metadata_error before fs phase: {error}')
