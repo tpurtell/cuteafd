@@ -911,6 +911,18 @@ fn qwen4_moe_has_legacy_pilot(value: &Value) -> bool {
 }
 
 const QWEN4_HOSTED_SCHEMA: &str = "cuteafd.qwen4_moe.hosted-own-text/1";
+const QWEN4_HOSTED_CONTEXT_SCHEMA: &str = "cuteafd.qwen4_moe.hosted-own-text/2";
+const QWEN4_HOSTED_CONTEXT_FIELDS: &[&str] = &[
+    "hosted_fixture_inventory_sha256", "hosted_fixture_adapter_sha256",
+    "hosted_fixture_tool_policy", "hosted_context_turn_limit",
+];
+const QWEN4_HOSTED_CONTEXT_RECEIPTS: &[&str] = &[
+    "hosted_context_used_count", "hosted_visible_used_count",
+];
+fn qwen4_hosted_schema(value: &Value) -> bool {
+    matches!(value.as_str(), Some(QWEN4_HOSTED_SCHEMA | QWEN4_HOSTED_CONTEXT_SCHEMA))
+}
+
 const QWEN4_HOSTED_FIELDS: &[&str] = &[
     "generation_identity_schema", "generation_route", "hosted_policy_sha256",
     "hosted_adapter_sha256", "hosted_reconstruction", "hosted_usage_matching", "hosted_model",
@@ -923,14 +935,28 @@ const QWEN4_HOSTED_RECEIPTS: &[&str] = &[
 fn qwen4_hosted_generation_sources(source: &Value, gates: &Value) -> bool {
     let sha256 = |v: &Value| v.as_str().is_some_and(|s| s.len() == 64
         && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
-    QWEN4_HOSTED_FIELDS.iter().chain(QWEN4_HOSTED_RECEIPTS.iter())
+    let context = gates["generation_identity_schema"] == QWEN4_HOSTED_CONTEXT_SCHEMA;
+    let context_fields = QWEN4_HOSTED_CONTEXT_FIELDS.iter().chain(QWEN4_HOSTED_CONTEXT_RECEIPTS.iter());
+    let context_valid = if context {
+        context_fields.clone().all(|k| source.get(*k).is_some() && source[*k] == gates[*k])
+            && gates["generation_route"] == "openrouter-visible-text-native-local-render-with-public-fixture-context"
+            && gates["hosted_usage_matching"] == "exact-visible-and-structured-public-fixture-context-only"
+            && ["hosted_fixture_inventory_sha256", "hosted_fixture_adapter_sha256"].iter().all(|k| sha256(&gates[*k]))
+            && gates["hosted_fixture_tool_policy"] == "read-file-list-dir-only-single-call"
+            && gates["hosted_context_turn_limit"] == 1
+            && gates["hosted_context_used_count"].as_u64().zip(gates["hosted_visible_used_count"].as_u64())
+                .is_some_and(|(c, v)| v > 0 && c <= v && c.checked_add(v) == gates["hosted_used_count"].as_u64())
+    } else {
+        context_fields.clone().all(|k| source.get(*k).is_none() && gates.get(*k).is_none())
+            && gates["generation_identity_schema"] == QWEN4_HOSTED_SCHEMA
+            && gates["generation_route"] == "openrouter-visible-text-native-local-render"
+            && matches!(gates["hosted_usage_matching"].as_str(),
+                Some("exact-local-prompt-completion-visible-reasoning"
+                    | "exact-local-prompt-completion-visible-reasoning-or-structural-length-reasoning-prefix"))
+    };
+    context_valid && QWEN4_HOSTED_FIELDS.iter().chain(QWEN4_HOSTED_RECEIPTS.iter())
         .all(|k| source.get(*k).is_some() && source[*k] == gates[*k])
-        && gates["generation_identity_schema"] == QWEN4_HOSTED_SCHEMA
-        && gates["generation_route"] == "openrouter-visible-text-native-local-render"
         && gates["hosted_reconstruction"] == "local-visible-text-only"
-        && matches!(gates["hosted_usage_matching"].as_str(),
-            Some("exact-local-prompt-completion-visible-reasoning"
-                | "exact-local-prompt-completion-visible-reasoning-or-structural-length-reasoning-prefix"))
         && gates["hosted_precision"] == "unknown" && gates["hosted_revision"] == "unknown"
         && ["hosted_policy_sha256", "hosted_adapter_sha256", "hosted_policy_file_sha256", "hosted_receipts_sha256"]
             .iter().all(|k| sha256(&gates[*k]))
@@ -947,7 +973,7 @@ fn qwen4_hosted_generation_sources(source: &Value, gates: &Value) -> bool {
 
 fn qwen4_generation_panel_matches(source: &Value, panel: &Value) -> bool {
     let arm = &panel["generation_arm"];
-    if source["generation_identity_schema"] == QWEN4_HOSTED_SCHEMA {
+    if qwen4_hosted_schema(&source["generation_identity_schema"]) {
         panel["checkpoint"] == QWEN4_MOE_ROOT && arm["checkpoint"] == QWEN4_MOE_ROOT
             && panel["text_source_declaration"] == json!({
                 "scored_checkpoint":QWEN4_MOE_ROOT, "text_checkpoint":QWEN4_MOE_ROOT,
@@ -960,11 +986,18 @@ fn qwen4_generation_panel_matches(source: &Value, panel: &Value) -> bool {
             && arm["text_source"] == "api" && arm["endpoint"] == "https://openrouter.ai/api/v1/chat/completions"
             && arm["model_id"] == arm["hosted_model"] && arm["wire_order"] == "request"
             && QWEN4_HOSTED_FIELDS.iter().all(|k| source.get(*k).is_some() && source[*k] == arm[*k])
+            && (if source["generation_identity_schema"] == QWEN4_HOSTED_CONTEXT_SCHEMA {
+                QWEN4_HOSTED_CONTEXT_FIELDS.iter().all(|k| source.get(*k).is_some() && source[*k] == arm[*k])
+            } else {
+                QWEN4_HOSTED_CONTEXT_FIELDS.iter().all(|k| arm.get(*k).is_none())
+            })
+            && QWEN4_HOSTED_CONTEXT_RECEIPTS.iter().all(|k| arm.get(*k).is_none())
             && ["generation_identity_sha256", "dtype", "device", "source_pin", "do_sample",
                 "in_request_cache", "attention_q256_sha256", "attention_qtile", "attention_qtile_min_context"]
                 .iter().all(|k| arm.get(*k).is_none())
     } else {
-        arm["generation_identity_schema"] != QWEN4_HOSTED_SCHEMA
+        !qwen4_hosted_schema(&arm["generation_identity_schema"])
+            && !QWEN4_HOSTED_CONTEXT_FIELDS.iter().chain(QWEN4_HOSTED_CONTEXT_RECEIPTS.iter()).any(|k| arm.get(*k).is_some())
             && !QWEN4_HOSTED_FIELDS.iter().skip(2).any(|k| arm.get(*k).is_some())
             && !QWEN4_HOSTED_RECEIPTS.iter().any(|k| arm.get(*k).is_some())
             && arm["text_source"] != "api"
@@ -972,10 +1005,11 @@ fn qwen4_generation_panel_matches(source: &Value, panel: &Value) -> bool {
 }
 
 fn qwen4_moe_generation_identity_sources(source: &Value, gates: &Value) -> bool {
-    if gates["generation_identity_schema"] == QWEN4_HOSTED_SCHEMA {
+    if qwen4_hosted_schema(&gates["generation_identity_schema"]) {
         return qwen4_hosted_generation_sources(source, gates);
     }
     if QWEN4_HOSTED_FIELDS.iter().skip(2).chain(QWEN4_HOSTED_RECEIPTS.iter())
+        .chain(QWEN4_HOSTED_CONTEXT_FIELDS.iter()).chain(QWEN4_HOSTED_CONTEXT_RECEIPTS.iter())
         .any(|k| source.get(*k).is_some() || gates.get(*k).is_some()) {
         return false;
     }
@@ -1078,7 +1112,7 @@ fn qwen4_moe_reference_sources(provenance: &Value, manifest: &Value, qualificati
         && gates["probe_compute_capability"] == provenance["runtime"]["compute_capability"]
         && gates["payload_verified"] == true && gates["payload_shards"] == 33
         && qwen4_moe_generation_identity_sources(source, gates)
-        && (gates["generation_identity_schema"] == QWEN4_HOSTED_SCHEMA
+        && (qwen4_hosted_schema(&gates["generation_identity_schema"])
             || ["generation_adapter_sha256", "native_text_adapter_sha256"].iter().all(|k| sha256(&source[*k])))
         && gates["cast_trace"]["layers"] == 40 && gates["cast_trace"]["all_floating_dtype"] == "float32"
         && gates["cast_trace"]["observations"].as_u64().is_some_and(|n| n > 0)
@@ -1308,6 +1342,40 @@ mod tests {
         length_panel["text_source_declaration"]["evidence"]["hosted_usage_matching"] = length["hosted_usage_matching"].clone();
         assert!(super::qwen4_generation_panel_matches(&length,&length_panel));
         assert!(!super::qwen4_generation_panel_matches(&hosted,&length_panel));
+        let mut context = hosted.clone();
+        context["generation_identity_schema"] = json!(super::QWEN4_HOSTED_CONTEXT_SCHEMA);
+        context["generation_route"] = json!("openrouter-visible-text-native-local-render-with-public-fixture-context");
+        context["hosted_usage_matching"] = json!("exact-visible-and-structured-public-fixture-context-only");
+        context["hosted_fixture_inventory_sha256"] = json!("e".repeat(64));
+        context["hosted_fixture_adapter_sha256"] = json!("f".repeat(64));
+        context["hosted_fixture_tool_policy"] = json!("read-file-list-dir-only-single-call");
+        context["hosted_context_turn_limit"] = json!(1);
+        context["hosted_context_used_count"] = json!(1);
+        context["hosted_visible_used_count"] = json!(52);
+        assert!(super::qwen4_moe_generation_identity_sources(&context,&context));
+        assert!(!super::qwen4_moe_generation_identity_sources(&length,&context));
+        assert!(!super::qwen4_generation_panel_matches(&context,&length_panel));
+        let mut context_panel = panel.clone();
+        for field in ["generation_identity_schema","generation_route","hosted_usage_matching"]
+            .iter().chain(super::QWEN4_HOSTED_CONTEXT_FIELDS.iter()) {
+            context_panel["generation_arm"][*field] = context[*field].clone();
+        }
+        context_panel["text_source_declaration"]["evidence"]["hosted_usage_matching"] = context["hosted_usage_matching"].clone();
+        assert!(super::qwen4_generation_panel_matches(&context,&context_panel));
+        assert!(!super::qwen4_generation_panel_matches(&hosted,&context_panel));
+        for (field,value) in [
+            ("hosted_visible_used_count",json!(0)), ("hosted_context_used_count",json!(53)),
+            ("hosted_context_turn_limit",json!(2)), ("hosted_fixture_adapter_sha256",json!("invalid")),
+            ("hosted_usage_matching",length["hosted_usage_matching"].clone()),
+            ("generation_route",hosted["generation_route"].clone()),
+        ] {
+            let mut bad = context.clone();
+            bad[field] = value;
+            assert!(!super::qwen4_moe_generation_identity_sources(&bad,&bad));
+            assert!(!super::qwen4_moe_generation_identity_sources(&context,&bad));
+        }
+        context_panel["generation_arm"]["hosted_fixture_inventory_sha256"] = json!("0".repeat(64));
+        assert!(!super::qwen4_generation_panel_matches(&context,&context_panel));
         for (field, value) in [
             ("hosted_receipts_sha256",serde_json::json!("z".repeat(64))),
             ("hosted_precision",serde_json::json!("bfloat16")),

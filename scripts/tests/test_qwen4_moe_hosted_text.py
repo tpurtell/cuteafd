@@ -623,5 +623,143 @@ class HostedProtocolTests(unittest.TestCase):
         self.assertEqual(ht.sha(wire),actual["response_sha256"])
 
 
+
+
+def tool_context_policy(pol=None):
+    return {**(pol or policy()), "schema": ht.CONTEXT_POLICY_SCHEMA,
+            "usage_matching": ht.CONTEXT_USAGE, "fixture": ht.fixture_identity(),
+            "approval": "offline protocol/diagnostic only; no acquisition"}
+
+
+class HostedContextProtocolTests(unittest.TestCase):
+    def test_context_schema_fixture_and_read_only_tool_contract(self):
+        pol = tool_context_policy()
+        ht.validate_policy(pol)
+        ident, files, _ = ht.fixture_inventory()
+        self.assertEqual(pol["fixture"], ident)
+        arm = {**q.IDENTITY, **ht.policy_identity(pol), "endpoint": ht.ENDPOINT,
+               "model_id": pol["model_id"], "text_source": "api", "wire_order": "request",
+               "template_kwargs": {"preserve_thinking": True}}
+        self.assertTrue(ht.valid_arm(arm))
+        self.assertFalse(gi.valid_arm(arm))
+        self.assertEqual(q.stage2_schema({"generation_arm": arm}), "cuteafd.qwen4_moe.stage2-hosted-evidence/2")
+        self.assertEqual(ht.evidence_schema(pol), ht.CONTEXT_EVIDENCE_SCHEMA)
+        self.assertFalse(ht.valid_arm({**arm, "generation_identity_schema": ht.SCHEMA}))
+        self.assertFalse(ht.valid_arm({**arm, "hosted_context_turn_limit": True}))
+        for bad in ({**pol, "usage_matching": ht.LENGTH_USAGE}, {**pol, "schema": ht.POLICY_SCHEMA},
+                    {**pol, "fixture": {**ident, "inventory_sha256": "a"*64}},
+                    {**pol, "fixture": {**ident, "max_context_turns": 2}}):
+            with self.assertRaises(ValueError): ht.validate_policy(bad)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("fixture_contract", ht.fixture_inventory()[2])
+        m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+        req = ht.resolved_request({**body(), "tools": m.TOOLS, "tool_choice": "auto"}, pol)
+
+        def msg(name, arguments):
+            return {"role": "assistant", "content": "", "reasoning_content": "",
+                    "tool_calls": [{"type": "function", "id": "contract-1", "index": 0,
+                                    "function": {"name": name, "arguments": arguments}}]}
+        file = next(path for path in sorted(files) if path.endswith(".py"))
+        good = msg("read_file", json.dumps({"path": file, "start_line": 1, "end_line": 1}))
+        with patch.object(m.Workspace, "execute", side_effect=AssertionError("never generic execute")), \
+                patch.object(ht.importlib.util, "module_from_spec", return_value=m), \
+                patch.object(spec.loader, "exec_module", return_value=None), \
+                patch.object(ht.importlib.util, "spec_from_file_location", return_value=spec):
+            assistant, result = ht.fixture_result(req, good, pol)
+        self.assertNotIn("index", assistant["tool_calls"][0])
+        self.assertEqual(result["content"], m.Workspace(files).read_file(file, 1, 1))
+        self.assertEqual(ht.fixture_result(req, msg("list_dir", '{"path":"."}'), pol)[1]["content"],
+                         m.Workspace(files).list_dir("."))
+        for name, args in (("grep", '{"pattern":"x"}'), ("run_tests", '{}'), ("edit", '{}'),
+                           ("write_file", '{}'), ("read_file", '{"path":"../README.md"}'),
+                           ("read_file", '{"path":"/etc/passwd"}'), ("read_file", '{"path":"./README.md"}'),
+                           ("read_file", '{"path":"README.md","path":"README.md"}'),
+                           ("read_file", '{"path":"README.md","start_line":true}'),
+                           ("read_file", '{"path":"README.md","end_line":999999}'),
+                           ("read_file", '{"path":"README.md","other":1}'),
+                           ("list_dir", '{"path":"no-such-directory"}')):
+            with self.subTest(name=name, arguments=args), self.assertRaises(ValueError):
+                ht.fixture_result(req, msg(name, args), pol)
+        for invalid in ({**good, "tool_calls": good["tool_calls"]*2},
+                        msg("read_file", {"path": file}), msg("read_file", "[]")):
+            with self.assertRaises(ValueError): ht.fixture_result(req, invalid, pol)
+        for invalid in ({**req, "tools": []}, {**req, "tools": req["tools"]*2},
+                        {**req, "messages": req["messages"]+[{"role":"tool", "tool_call_id":"contract-1", "content":"x"}]}):
+            with self.assertRaises(ValueError): ht.fixture_result(invalid, good, pol)
+
+    def test_context_ledger_binds_successor_and_stops(self):
+        pol = {**tool_context_policy(), "max_requests": 4, "max_total_completion_tokens": 4096,
+               "max_total_prompt_tokens": 80000, "max_total_microusd": 40}
+        req = ht.resolved_request(body(), pol)
+        following = ht.resolved_request({**body(), "messages": [{"role":"user", "content":"second"}]}, pol)
+        unrelated = ht.resolved_request({**body(), "messages": [{"role":"user", "content":"third"}]}, pol)
+        k2 = ht.sha(ht.ordered(following))
+        context = ([1], [2], ["ctx"], {}, "tool_calls",
+                   {"mode":"structured-tool-context-only", "fixture_continuation":{"next_wire_sha256":k2}})
+        visible = ([1,2,3], [4], ["gen"], {}, "stop", {"mode":"full-native-completion"})
+
+        def row(request, i, status):
+            a = ht.attempt_record(ht.ordered(request), pol, i)
+            raw = response(); raw["id"] = str(i)
+            r = ht.response_record(a, ht.ordered(raw))
+            return {"attempt":a,"response":r,"resolution":None,"status":status,"accounted":[20,12,1]}
+        first, second = row(req,0,"context-only"), row(following,1,"usable")
+        with patch.object(ht,"reconstruct",side_effect=lambda renderer, req, *unused: context if req==ht.resolved_request(body(), pol) else visible):
+            index,_ = ht.validate_ledger([first], pol, None, requested=True, next_request=following)
+            self.assertEqual(len(index),1)
+            with self.assertRaisesRegex(ValueError,"continuation wire"):
+                ht.validate_ledger([first],pol,None,requested=True,next_request=unrelated)
+            with self.assertRaisesRegex(ValueError,"continuation wire"):
+                ht.validate_ledger([first,row(unrelated,1,"usable")],pol,None)
+            self.assertEqual(len(ht.validate_ledger([first,second],pol,None)[0]),2)
+            bad = copy.deepcopy(first); bad["status"] = "usable"
+            with self.assertRaisesRegex(ValueError,"classification differs"): ht.validate_ledger([bad],pol,None)
+        with patch.object(ht,"reconstruct",return_value=context):
+            with self.assertRaisesRegex(ValueError,"turn limit"):
+                ht.validate_ledger([first,row(following,1,"context-only")],pol,None)
+        with patch.object(ht,"reconstruct",side_effect=ValueError("rejection")):
+            rejected = row(req,0,"rejected")
+            with self.assertRaisesRegex(ValueError,"stopped"):
+                ht.validate_ledger([rejected],pol,None,requested=True,next_request=following)
+
+    @unittest.skipUnless(os.getenv("QWEN4_MOE_TEST_HOSTED_TOOL_REJECTED_RECEIPT") and os.getenv("QWEN4_MOE_TEST_SNAPSHOT"),
+                         "actual private A01 diagnostic optional")
+    def test_actual_saved_tool_context_diagnostic(self):
+        from checkpoint_tokenizer import load_tokenizer
+        snapshot = Path(os.environ["QWEN4_MOE_TEST_SNAPSHOT"])
+        sources.verify_metadata(snapshot)
+        renderer = ChatRenderer(load_tokenizer(snapshot, chat=True))
+        cache = Path(os.environ["QWEN4_MOE_TEST_HOSTED_TOOL_REJECTED_RECEIPT"])
+        old = ht.read_json(cache/"policy.json")
+        receipt = ht.read_json(cache/"796be75c60febc577331312d3bc9dea56dc617786f4bc4cd304bbcf1a376cb1e.response.json")
+        self.assertEqual(receipt["response_sha256"],"5326f05a5a2db53f695614bed4f98f8936ed4d3d770990db9e51efee75407ac5")
+        req, raw = ht.decode_record(receipt, old)
+        with self.assertRaisesRegex(ValueError,"provider/local token usage differs"):
+            ht.reconstruct(renderer,req,raw,old)
+        pol = tool_context_policy(old)
+        # Never rebind the paid receipt: direct isolated reconstruction
+        # diagnostic only, with no ledger record/seal/new receipt.
+        with self.assertRaisesRegex(ValueError,"record binding differs"):
+            ht.decode_record(receipt,pol)
+        p, ids, roles, msg, finish, proof = ht.reconstruct(renderer,req,raw,pol)
+        self.assertEqual((len(p),len(ids),finish),(2047,29,"tool_calls"))
+        self.assertEqual(roles,["ctx"]*29)
+        self.assertEqual(proof["provider_reported_completion_tokens"],28)
+        self.assertEqual(proof["local_context_tokens"],29)
+        following, expected = ht.context_continuation(renderer,req,msg,pol,p+ids)
+        self.assertEqual(proof["fixture_continuation"],expected)
+        self.assertEqual(renderer.prompt(following)[:len(p)+len(ids)],p+ids)
+        self.assertEqual(expected["next_wire_sha256"],ht.sha(ht.ordered(following)))
+        for mutate, why in (
+            (lambda r:r["choices"][0].update(finish_reason="stop"),"finish/tool envelope"),
+            (lambda r:r["usage"].update(prompt_tokens=2048),"provider/local token usage"),
+            (lambda r:r["choices"][0]["message"]["tool_calls"][0]["function"].update(arguments='{"path":"../README.md"}'),"canonical and relative"),
+            (lambda r:r["choices"][0]["message"]["tool_calls"][0]["function"].update(arguments='{"path":"README.md","path":"README.md"}'),"ambiguous hosted JSON key"),
+            (lambda r:r["choices"][0]["message"]["tool_calls"][0]["function"].update(name="run_tests",arguments="{}"),"supported structured read-only")):
+            bad=copy.deepcopy(raw); mutate(bad)
+            with self.subTest(reason=why), self.assertRaisesRegex(ValueError,why):
+                ht.reconstruct(renderer,req,bad,pol)
+
+
 if __name__=="__main__":
     unittest.main()

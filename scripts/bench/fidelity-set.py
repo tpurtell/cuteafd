@@ -280,6 +280,9 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
             raise ValueError("unrecognized generation role mask")
         return ["gen"] * len(generated)
 
+    tool_context = (family == "qwen4_moe" and
+                    hosted_text.context_arm(getattr(probe, "identity", {})))
+
     def generate(name, block, messages, target, tools=None, extra=None, executor=None, history=None):
         # Size by rendered IDs, never truncate a chat template or original history.
         base = copy.deepcopy(messages)
@@ -317,6 +320,8 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
         chat = probe(body)
         json_mode = None
         if recipe == "v2" and body.get("response_format") and provider_prompt_offset(chat):
+            if tool_context:
+                raise ValueError("hosted context policy disallows replacement requests")
             # The provider's JSON mode injects text our checkpoint render lacks; the window's
             # own prompt already asks for JSON, so ask again without the provider switch.
             json_mode = {"dropped_response_format": body.pop("response_format"),
@@ -403,6 +408,28 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
         """v2: answer tool calls in-window and ask again until 512 generated rows."""
         info = {"ended_with_tool_calls": False, "earlier_turns_ctx": 0, "tool_errors": 0}
         opening = turns[0]["prompt_tokens"]
+        if tool_context:
+            # Separate bounded route: never call the generic executor, never
+            # rerun a failed window, and never score a context-only receipt.
+            if chat["generation_provenance"]["receipt_status"] == "context-only":
+                following = probe.fixture_continuation(body, chat, tokens)
+                sample = probe.prompt(following)
+                size = len(sample["probe"]["prompt_ids"])
+                if size + 1024 > MAX_TOKENS or size + 1024 - 512 > limit:
+                    raise ValueError(f"{name}: hosted context continuation outside scheduled stratum")
+                next_chat = probe(following)
+                prompt, generated = next_chat["probe"]["prompt_ids"], next_chat["probe"]["generated"]
+                if (prompt != sample["probe"]["prompt_ids"] or prompt[:len(tokens)] != tokens
+                        or next_chat["generation_provenance"]["receipt_status"] != "usable"
+                        or next_chat.get("tool_calls")):
+                    raise ValueError(f"{name}: hosted context continuation not a visible exact successor")
+                roles = roles + ["ctx"] * (len(prompt) - len(tokens)) + generated_roles(next_chat, generated)
+                tokens, chat, body = prompt + generated, next_chat, following
+                turns.append(turn_record(chat))
+            if chat.get("tool_calls") or "gen" not in roles[opening:]:
+                raise ValueError(f"{name}: hosted context policy has no visible generation")
+            info.update(scored_end_turn=len(turns), turns_generated=len(turns))
+            return tokens, roles, chat, body, turns, info, chat
         snapshots = [(tokens, roles, chat, body, len(turns))]
         # Scored rows are the window's last 512 positions; tool results there are ctx.
         while roles[-512:].count("gen") < 512 and chat.get("tool_calls") and len(turns) < V2_MAX_TURNS:
@@ -504,6 +531,8 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
         try:
             chat = generate(f"a{i:02d}", "A", messages, target, tools, **agentic_turn(workspace, messages))
         except (BucketMismatch, ContextCap) as error:
+            if tool_context:
+                raise
             if isinstance(error, ContextCap) and windows:
                 windows[-1]["provenance"]["ended_at_context_cap"] = True
             if snapshots:
@@ -512,7 +541,11 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
             # Start the next deterministic fixture task instead of truncating it.
             workspace, messages = fresh_task(i)
             chat = generate(f"a{i:02d}", "A", messages, target, tools, **agentic_turn(workspace, messages))
-        if not snapshots:
+        if tool_context:
+            if chat.get("tool_calls"):
+                raise ValueError("hosted context route cannot execute generic tools")
+            messages = None
+        elif not snapshots:
             malformed = 0
             for recovery in range(3):
                 calls = chat.get("tool_calls", [])
