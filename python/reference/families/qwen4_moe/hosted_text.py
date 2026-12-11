@@ -655,6 +655,16 @@ def classify_receipt(renderer, attempt, record, resolution, policy):
     return status, (result, raw), amounts
 
 
+def validate_context_opening(request):
+    """Fresh public fixture/user inputs only; a tool history needs its receipt."""
+    messages = request["messages"]
+    if (not all(isinstance(m, dict) and set(m) == {"role", "content"}
+                and m["role"] in ("system", "user") and isinstance(m["content"], str)
+                for m in messages)
+            or not any(m["role"] == "user" for m in messages)):
+        raise ValueError("hosted context opening cannot supply unreceipted assistant/tool history")
+
+
 def validate_ledger(rows, policy, renderer, *, requested=False, allow_unresolved=False, next_request=None):
     seen, responses, index = set(), set(), {}
     limits_per_call = [policy["max_call_prompt_tokens"], 1024, policy["max_call_microusd"]]
@@ -669,6 +679,8 @@ def validate_ledger(rows, policy, renderer, *, requested=False, allow_unresolved
         if context_policy(policy):
             if stopped or (pending is not None and a["request_sha256"] != pending):
                 raise ValueError("hosted context ledger stopped or continuation wire differs")
+            if pending is None:
+                validate_context_opening(attempt_body(a, policy))
         seen.add(a["request_sha256"])
         status, usable, amounts = classify_receipt(renderer, a, row["response"], row["resolution"], policy)
         if (row["status"] != status or row["accounted"] != amounts
@@ -697,9 +709,11 @@ def validate_ledger(rows, policy, renderer, *, requested=False, allow_unresolved
         if usable is not None:
             index[a["request_sha256"]] = (*usable, row["response"])
         spent = [x+y for x,y in zip(spent, amounts)]
-    if context_policy(policy) and requested and (
-            stopped or (pending is not None and (next_request is None or sha(ordered(next_request)) != pending))):
-        raise ValueError("hosted context ledger stopped or continuation wire differs")
+    if context_policy(policy) and requested:
+        if stopped or next_request is None or (pending is not None and sha(ordered(next_request)) != pending):
+            raise ValueError("hosted context ledger stopped or continuation wire differs")
+        if pending is None:
+            validate_context_opening(next_request)
     extra = [policy["max_call_prompt_tokens"], 1024, policy["max_call_microusd"]] if requested else [0,0,0]
     limits = [policy["max_total_prompt_tokens"], policy["max_total_completion_tokens"], policy["max_total_microusd"]]
     if (len(rows)+int(requested) > policy["max_requests"]
@@ -736,6 +750,7 @@ class HostedClient(APIClient):
             key_file=key_file or self.directory/".no-live-key", timeout=timeout, retries=0,
             identity={**identity, **policy_identity(policy)}, wire_order="request")
         self.used = set()
+        self._context_live_wire = None
 
     def resolved_request(self, body):
         return resolved_request(body, self.policy), None
@@ -775,6 +790,10 @@ class HostedClient(APIClient):
             raise ValueError("hosted replay-only mode")
         validate_request(body, self.policy)
         wire = self.public_wire(body)
+        if context_policy(self.policy):
+            if self._context_live_wire != sha(wire):
+                raise ValueError("hosted context transport requires once-only durable attempt")
+            self._context_live_wire = None
         if stat.S_IMODE(self.key_file.stat().st_mode) != 0o600:
             raise ValueError("hosted API key file must have mode 0600")
         key = self.key_file.read_text().strip()
@@ -865,7 +884,12 @@ class HostedClient(APIClient):
             self.check_usage(requested=True, next_request=request)
             a = attempt_record(wire, self.policy, len(self.records()))
             _write(attempt_path, a)
-            raw = self.request(request)
+            if context_policy(self.policy):
+                self._context_live_wire = key
+            try:
+                raw = self.request(request)
+            finally:
+                self._context_live_wire = None
             _write(self.directory/(key+".response.json"), response_record(a, raw))
         index, _ = self.check_usage()
         if key not in index:

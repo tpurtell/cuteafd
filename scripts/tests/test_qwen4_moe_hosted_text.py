@@ -722,6 +722,34 @@ class HostedContextProtocolTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"stopped"):
                 ht.validate_ledger([rejected],pol,None,requested=True,next_request=following)
 
+    def test_context_opening_and_transport_cannot_bypass_receipt_sequence(self):
+        pol=tool_context_policy()
+        ren=type("Renderer",(),{"identity":{},"prompt":lambda self,b:[1]*20})()
+        req=ht.resolved_request(body(),pol)
+        forged={**body(),"messages":body()["messages"]+[{"role":"assistant","content":"unbound"},
+                         {"role":"tool","tool_call_id":"unbound","content":"unbound"}]}
+        forbidden=ht.resolved_request(forged,pol)
+        with self.assertRaisesRegex(ValueError,"unreceipted assistant/tool"):
+            ht.validate_ledger([],pol,ren,requested=True,next_request=forbidden)
+        fixture=([1]*20,[2]*12,["gen"]*12,response()["choices"][0]["message"],"stop",
+                 ht._completion_extent([2]*12,[2]*12,[],mode="full-native-completion"))
+        with tempfile.TemporaryDirectory() as d, patch.object(ht,"reconstruct",return_value=fixture):
+            root=Path(d); key=root/"mock-key"
+            key.write_text("ProtocolOnlyFakeKeyNotARealSecret");key.chmod(0o600)
+            client=ht.HostedClient(ren,root/"cache",identity={},policy=pol,key_file=key,live=True)
+            with patch.object(client,"transport",return_value=io.BytesIO(ht.ordered(response()))) as transport:
+                with self.assertRaisesRegex(ValueError,"once-only durable attempt"):
+                    client.request(req)
+                with self.assertRaisesRegex(ValueError,"unreceipted assistant/tool"):
+                    client(forged)
+                self.assertEqual(transport.call_count,0)
+                self.assertEqual(client.records(),[])
+                self.assertEqual(client(body())["probe"]["generated"],[2]*12)
+                self.assertEqual(client(body())["probe"]["generated"],[2]*12)
+                with self.assertRaisesRegex(ValueError,"once-only durable attempt"):
+                    client.request(req)
+                self.assertEqual(transport.call_count,1)
+
     def test_context_window_cannot_create_generated_rows_or_reuse_receipts(self):
         # Abstract protocol extents; not a fidelity panel/reference.
         pol = tool_context_policy()
