@@ -493,9 +493,9 @@ _PEERSWARM_GC_VALUE_OPTS = frozenset({
     '--root', '--host', '--kinds', '--older-than-hours',
     '--actor', '--session', '--out', '--request',
 })
-_PEERSWARM_GC_BOOL_OPTS = frozenset({'--apply', '--plan', '--json'})
+_PEERSWARM_GC_BOOL_OPTS = frozenset({'--apply', '--plan', '--json', '--allow-busy'})
 _PEERSWARM_DISK_VALUE_OPTS = frozenset({'--root', '--scan-out', '--host'})
-_PEERSWARM_DISK_BOOL_OPTS = frozenset({'--json'})
+_PEERSWARM_DISK_BOOL_OPTS = frozenset({'--json', '--allow-busy'})
 
 
 def _normalize_peerswarm_host(raw: str | None, coordinator_host: str) -> str:
@@ -618,6 +618,7 @@ def _parse_peerswarm_remote_driver_targets(
     has_scan_out = False
     has_request = False
     has_out = False
+    has_allow_busy = False
 
     while idx < len(argv):
         tok = argv[idx]
@@ -637,6 +638,10 @@ def _parse_peerswarm_remote_driver_targets(
                 if has_plan:
                     return None
                 has_plan = True
+            elif tok == '--allow-busy':
+                if has_allow_busy:
+                    return None
+                has_allow_busy = True
             idx += 1
             continue
         elif tok in value_opts:
@@ -1663,6 +1668,7 @@ def load_and_validate_plan_in(
     max_age_minutes: float = DEFAULT_PLAN_MAX_AGE_MINUTES,
     cleanup_class: str = 'scraps',
     no_kache: bool = False,
+    allow_busy: bool = False,
 ) -> dict[str, dict]:
     """Load & strictly validate a reviewed --plan JSON artifact for --apply --plan-in FILE (I8)."""
     if max_age_minutes <= 0:
@@ -1689,6 +1695,16 @@ def load_and_validate_plan_in(
         raise ConfigError(
             f'--plan-in --no-kache mismatch: plan had no_kache={bool(data.get("no_kache", False))} '
             f'but --apply requested no_kache={bool(no_kache)} ({plan_path})'
+        )
+    raw_plan_allow_busy = data.get('allow_busy', False)
+    if not isinstance(raw_plan_allow_busy, bool):
+        raise ConfigError(
+            f'--plan-in invalid allow_busy value {raw_plan_allow_busy!r} (expected boolean): {plan_path}'
+        )
+    if raw_plan_allow_busy != bool(allow_busy):
+        raise ConfigError(
+            f'--plan-in --allow-busy mismatch: plan had allow_busy={raw_plan_allow_busy} '
+            f'but --apply requested allow_busy={bool(allow_busy)} ({plan_path})'
         )
 
     raw_ts = data.get('generated_at_utc')
@@ -2278,6 +2294,7 @@ def _append_host_audit_fsync(
     is_local: bool,
     session_id: str | None = None,
     cleanup_class: str = 'scraps',
+    allow_busy: bool = False,
 ) -> None:
     """Immediately append + fsync one host's apply audit rows on the coordinator (B1)."""
     if not cache_root.is_dir():
@@ -2299,6 +2316,7 @@ def _append_host_audit_fsync(
             'actor': actor,
             'actor_source': actor_source,
             'cleanup_class': item.get('cleanup_class', cleanup_class),
+            'allow_busy': bool(allow_busy),
             'host': host_res['host'],
             'kind': item.get('kind', ''),
             'target': item.get('target', ''),
@@ -2318,6 +2336,7 @@ def _append_host_audit_fsync(
         'actor': actor,
         'actor_source': actor_source,
         'cleanup_class': cleanup_class,
+        'allow_busy': bool(allow_busy),
         'host': host_res['host'],
         'status': host_res.get('status', ''),
         'skip_reason': host_res.get('skip_reason'),
@@ -2377,8 +2396,9 @@ def _append_apply_summary_log(cache_root: Path, report: dict) -> None:
     actor = report['actor']
     totals = report['totals']
     sess = f" session={report['session']}" if report.get('session') else ''
+    allow_busy_tok = ' allow_busy=true' if report.get('allow_busy') else ''
     summary = (
-        f"{ts} multihost-apply actor={actor}{sess} class={report.get('cleanup_class', 'scraps')} "
+        f"{ts} multihost-apply actor={actor}{sess} class={report.get('cleanup_class', 'scraps')}{allow_busy_tok} "
         f"hosts={','.join(report['hosts_requested'])} "
         f"removed_containers={totals['removed_containers']} removed_paths={totals['removed_paths']} "
         f"removed_build_caches={totals.get('removed_build_caches', 0)} "
@@ -2400,20 +2420,30 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
     mode_label = 'PLAN (read-only; pass --apply to remove)' if report['mode'] == 'plan' else 'APPLY'
     lines.append(f"=== CuteAFD Multi-Host cache-gc [{mode_label}] ===")
     sess_label = f" | session={report['session']}" if report.get('session') else ''
+    allow_busy_label = ' | allow_busy=true' if report.get('allow_busy') else ''
     lines.append(
         f"UTC: {report['generated_at_utc']} | actor={report['actor']}{sess_label} | "
-        f"class={report.get('cleanup_class', 'scraps')} | "
+        f"class={report.get('cleanup_class', 'scraps')}{allow_busy_label} | "
         f"older_than={report['older_than_hours']:g}h | keep_newest_placements={report['keep_newest_placements']}"
     )
     if report.get('plan_in'):
         lines.append(f"Reviewed plan (--plan-in): {report['plan_in']}")
-    lines.append(
-        f"Hosts ({len(report['hosts_requested'])}): {', '.join(report['hosts_requested'])} | "
-        f"PeerSwarm DB: {report['peerswarm_db']} "
-        f"(active_jobs={report['liveness']['active_jobs']}, active_tickets={report['liveness']['active_tickets']})"
+    liveness_info = report.get('liveness') or {}
+    active_jobs_val = liveness_info.get('active_jobs')
+    active_tickets_val = liveness_info.get('active_tickets')
+    liveness_str = (
+        f"(active_jobs={active_jobs_val}, active_tickets={active_tickets_val})"
+        if active_jobs_val is not None or active_tickets_val is not None
+        else '(not inspected)'
     )
     lines.append(
-        f"Coordinator pins: active={report['coordinator_pins_active']} | "
+        f"Hosts ({len(report['hosts_requested'])}): {', '.join(report['hosts_requested'])} | "
+        f"PeerSwarm DB: {report['peerswarm_db']} {liveness_str}"
+    )
+    pins_active = report.get('coordinator_pins_active')
+    pins_str = str(pins_active) if pins_active is not None else 'not inspected'
+    lines.append(
+        f"Coordinator pins: active={pins_str} | "
         f"open_pr_check={'ok (' + str(report['open_pr_commits_count']) + ' commits)' if report['open_pr_commits_count'] is not None else 'UNAVAILABLE (placement publications fail-closed kept)'}"
     )
 
@@ -2497,10 +2527,11 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                         key = r.split(':', 1)[0].split(' ', 1)[0]
                         reason_counts[key] = reason_counts.get(key, 0) + 1
                     if any(
-                        r.startswith((
+                        r.removeprefix('rechecked:').startswith((
                             'evidence_pin', 'current_symlink_target', 'active_container_processes',
                             'active_gpu_process', 'referenced_by_', 'active_sparkinfer_revision',
                             'referenced_by_current_placement_pmul', 'locked_', 'locked by active cpu-gate',
+                            'locked by active wip build', 'cargo_package_cache_locked',
                             'in_use_by_process', 'live_driver_process', 'hard_protected',
                             'invalid_current_symlink', 'crosses_filesystem_mount', 'unreadable_user_procs',
                             'noatime_mount_cannot_verify_usage', 'mount_options_unreadable',
@@ -2555,6 +2586,7 @@ def run_multihost_gc(
     actor: str | None = None,
     cleanup_class: str = 'scraps',
     no_kache: bool = False,
+    allow_busy: bool = False,
     session_id: str | None = None,
     no_placement_prune: bool = False,
     peerswarm_db: Path | None = None,
@@ -2594,6 +2626,7 @@ def run_multihost_gc(
             f'--apply with --class {cleanup_class!r} requires --plan-in FILE '
             '(generate and review a plan first with --plan --plan-out FILE)'
         )
+    allow_busy = bool(allow_busy)
     validated_session = validate_session_id(session_id)
     required_locks = parse_required_locks(os.environ.get(REQUIRED_LOCKS_ENV))
 
@@ -2607,6 +2640,135 @@ def run_multihost_gc(
     target_hosts = resolve_hosts(inventory, hosts_spec)
     db_path = peerswarm_db if peerswarm_db is not None else (inventory.state_dir / 'work' / 'peerswarm.db')
 
+    def _finalize_report(
+        final_host_results: list[dict],
+        *,
+        coordinator_pins_active: int | None,
+        open_pr_commits_count: int | None,
+        liveness_summary: dict[str, int | list[str] | None],
+    ) -> tuple[int, dict]:
+        # Aggregate cluster totals & fail-closed exit code.
+        totals = {
+            'hosts_ok': 0,
+            'hosts_skipped': 0,
+            'hosts_lock_busy': 0,
+            'hosts_unreachable': 0,
+            'hosts_error': 0,
+            'reclaimable_containers': 0,
+            'reclaimable_paths': 0,
+            'reclaimable_build_caches': 0,
+            'reclaimable_bytes': 0,
+            'removed_containers': 0,
+            'removed_paths': 0,
+            'removed_build_caches': 0,
+            'reclaimed_bytes_allocated': 0,
+            'reclaimed_bytes_df': 0,
+        }
+        worst_exit = 0
+        for h in final_host_results:
+            st = h.get('status', 'error')
+            ec = int(h.get('exit_code', 0))
+            if st == 'ok':
+                totals['hosts_ok'] += 1
+            elif st == 'skipped':
+                totals['hosts_skipped'] += 1
+            elif st == 'lock_busy':
+                totals['hosts_lock_busy'] += 1
+            elif st == 'unreachable':
+                totals['hosts_unreachable'] += 1
+                worst_exit = max(worst_exit, 1)
+            elif st == 'partial_error':
+                totals['hosts_error'] += 1
+                worst_exit = max(worst_exit, 1)
+            elif st == 'apply_timeout_deletions_unknown':
+                totals['hosts_error'] += 1
+                worst_exit = max(worst_exit, 2)
+            else:
+                totals['hosts_error'] += 1
+                worst_exit = max(worst_exit, 2 if ec >= 2 else 1)
+            if ec >= 2:
+                worst_exit = max(worst_exit, 2)
+            elif ec == 1:
+                worst_exit = max(worst_exit, 1)
+
+            ht = h.get('totals') or {}
+            totals['reclaimable_containers'] += int(ht.get('reclaimable_containers', 0))
+            totals['reclaimable_paths'] += int(ht.get('reclaimable_paths', 0))
+            totals['reclaimable_build_caches'] += int(ht.get('reclaimable_build_caches', 0))
+            totals['reclaimable_bytes'] += int(ht.get('reclaimable_bytes', 0))
+            totals['removed_containers'] += int(ht.get('removed_containers', 0))
+            totals['removed_paths'] += int(ht.get('removed_paths', 0))
+            totals['removed_build_caches'] += int(ht.get('removed_build_caches', 0))
+            totals['reclaimed_bytes_allocated'] += int(ht.get('reclaimed_bytes_allocated', 0))
+            totals['reclaimed_bytes_df'] += int(ht.get('reclaimed_bytes_df', 0))
+
+        report = {
+            'schema': 1,
+            'mode': 'apply' if apply else 'plan',
+            'cleanup_class': cleanup_class,
+            'class': cleanup_class,
+            'no_kache': no_kache,
+            'allow_busy': allow_busy,
+            'run_id': run_id,
+            'session': validated_session,
+            'session_id': validated_session,
+            'generated_at_utc': now_iso,
+            'actor': actor_name,
+            'actor_source': actor_source,
+            'older_than_hours': older_than_hours,
+            'keep_newest_placements': keep_newest_placements,
+            'plan_in': str(plan_in) if plan_in is not None else None,
+            'hosts_requested': [s.name for s in target_hosts],
+            'peerswarm_db': str(db_path.resolve()),
+            'coordinator_pins_active': coordinator_pins_active,
+            'open_pr_commits_count': open_pr_commits_count,
+            'liveness': liveness_summary,
+            'totals': totals,
+            'hosts': final_host_results,
+        }
+
+        if plan_out is not None:
+            _write_atomic(plan_out, json.dumps(report, indent=2) + '\n')
+
+        if apply:
+            _append_apply_summary_log(cache_root, report)
+
+        if json_output:
+            print(json.dumps(report, indent=2))
+        else:
+            sys.stdout.write(format_human_report(report, verbose=verbose))
+
+        return worst_exit, report
+
+    # Fail closed immediately BEFORE touching PeerSwarm/hosts if --allow-busy conflicts with CACHE_GC_REQUIRED_LOCKS.
+    if allow_busy and required_locks is not None:
+        conflict_grant = LeaseGrant(
+            acquired=False,
+            lock='',
+            exclusive=False,
+            status='error',
+            skip_reason='allow_busy_conflicts_required_locks',
+            detail=(
+                f'--allow-busy conflicts with {REQUIRED_LOCKS_ENV}={",".join(required_locks)}: '
+                '--allow-busy bypasses PeerSwarm host leases and cannot satisfy required locks'
+            ),
+        )
+        conflict_results = [_lease_unavailable_host_report(spec, conflict_grant) for spec in target_hosts]
+        if apply:
+            for spec, res in zip(target_hosts, conflict_results):
+                _append_host_audit_fsync(
+                    cache_root, res, ts=now_iso, run_id=run_id,
+                    actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
+                    session_id=validated_session, cleanup_class=cleanup_class,
+                    allow_busy=allow_busy,
+                )
+        return _finalize_report(
+            conflict_results,
+            coordinator_pins_active=None,
+            open_pr_commits_count=None,
+            liveness_summary={'active_jobs': None, 'active_tickets': None, 'exclusive_hosts': None},
+        )
+
     # I8: Validate reviewed --plan-in BEFORE touching PeerSwarm/hosts!
     reviewed_plan_by_host: dict[str, dict] | None = None
     if plan_in is not None:
@@ -2618,6 +2780,7 @@ def run_multihost_gc(
             max_age_minutes=plan_max_age_minutes,
             cleanup_class=cleanup_class,
             no_kache=no_kache,
+            allow_busy=allow_busy,
         )
 
     # I4 + N5: Helper to load PeerSwarm DB + optional exclusive-hosts API + live drivers + systemd user units.
@@ -2633,14 +2796,15 @@ def run_multihost_gc(
             ignore_ticket_seqs=ignore_ticket_seqs,
             peerswarm_bin=peerswarm_bin,
         )
-        api_excl = query_peerswarm_exclusive_hosts(
-            inventory,
-            ignore_ticket_seqs=ignore_ticket_seqs,
-            ignore_job_ids=own_job_ids,
-            peerswarm_bin=peerswarm_bin,
-        )
-        if api_excl is not None:
-            _merge_exclusive_hosts_api(liv, api_excl)
+        if not allow_busy:
+            api_excl = query_peerswarm_exclusive_hosts(
+                inventory,
+                ignore_ticket_seqs=ignore_ticket_seqs,
+                ignore_job_ids=own_job_ids,
+                peerswarm_bin=peerswarm_bin,
+            )
+            if api_excl is not None:
+                _merge_exclusive_hosts_api(liv, api_excl)
         liv.global_active_refs.extend(_load_drivers())
         liv.global_active_refs.extend(_load_systemd())
         return liv
@@ -2755,7 +2919,7 @@ def run_multihost_gc(
         host_cache_root = str(cache_root) if spec.is_local else None
         bc_blocks = (
             _build_cache_host_block_reasons(spec, cur_liveness)
-            if cleanup_class in ('build-caches', 'all')
+            if cleanup_class in ('build-caches', 'all') and not allow_busy
             else []
         )
         return {
@@ -2799,18 +2963,36 @@ def run_multihost_gc(
     if reviewed_plan_by_host is None:
         # Group non-exclusive hosts by shared PeerSwarm lock so hosts sharing one lock (e.g. sparks)
         # run sequentially without self-contention while distinct locks run concurrently (I7).
+        # Under --allow-busy, host leases and host-level exclusive skips are bypassed, so each host
+        # plans independently while still reading PeerSwarm DB for per-entry/per-store protection.
         groups_by_lock: dict[str, list[tuple[int, HostSpec]]] = {}
         for idx, spec in enumerate(target_hosts):
-            excl = liveness.exclusive_hosts.get(spec.name)
-            if excl:
-                planned_by_idx[idx] = _skipped_exclusive_host_report(spec, excl)
-                continue
-            lock_key = inventory.host_shared_lock.get(spec.name, f'__unmapped_{spec.name}')
+            if not allow_busy:
+                excl = liveness.exclusive_hosts.get(spec.name)
+                if excl:
+                    planned_by_idx[idx] = _skipped_exclusive_host_report(spec, excl)
+                    continue
+            lock_key = (
+                f'__allow_busy_{spec.name}'
+                if allow_busy
+                else inventory.host_shared_lock.get(spec.name, f'__unmapped_{spec.name}')
+            )
             groups_by_lock.setdefault(lock_key, []).append((idx, spec))
 
         def _run_plan_group(group: list[tuple[int, HostSpec]]) -> list[tuple[int, dict]]:
             results: list[tuple[int, dict]] = []
             for idx, spec in group:
+                if allow_busy:
+                    post_liv = load_full_liveness()
+                    payload = build_host_payload(spec, 'plan', post_liv)
+                    if spec.is_local:
+                        res = exec_local(payload, plan_timeout)
+                    else:
+                        res = exec_remote(spec.name, payload, plan_timeout)
+                    res['active_peerswarm_jobs'] = post_liv.active_jobs_by_host.get(spec.name, [])
+                    res['host_lease'] = {'skipped_allow_busy': True}
+                    results.append((idx, res))
+                    continue
                 with _acquire_lease(
                     spec, mode='plan', max_run_secs=plan_timeout + LEASE_MAX_RUN_MARGIN_SECS,
                 ) as grant:
@@ -2851,6 +3033,56 @@ def run_multihost_gc(
             host_results.append(planned_by_idx[idx])
     else:
         completed_hosts: list[str] = []
+
+        def _execute_host_apply(
+            spec: HostSpec,
+            fresh_liveness: PeerswarmLiveness,
+            *,
+            approved_cids: list[str],
+            approved_paths: list[str],
+            approved_inodes: dict[str, list[int]],
+            expected_cr: str | None,
+            lease_info: dict,
+            lease_log_label: str,
+        ) -> None:
+            nonlocal wip_slots_map, recent_wip_instances, active_wip_instances
+            # Refresh wip-slots with live drivers right before apply on this host.
+            fresh_all_refs = list(fresh_liveness.global_active_refs)
+            for h_refs in fresh_liveness.active_refs_by_host.values():
+                fresh_all_refs.extend(h_refs)
+            wip_slots_map, recent_wip_instances, active_wip_instances = _load_wip_slots_state(
+                cache_root, cutoff, fresh_all_refs, coordinator_pins_payload,
+            )
+
+            apply_payload = build_host_payload(
+                spec, 'apply', fresh_liveness,
+                approved_cids=approved_cids,
+                approved_paths=approved_paths,
+                approved_inodes=approved_inodes,
+                expected_cache_root=expected_cr,
+            )
+            if not json_output:
+                host_agent.log(
+                    f'[apply] host={spec.name} starting '
+                    f'(approved_containers={len(approved_cids)}, approved_paths={len(approved_paths)}, '
+                    f'{lease_log_label}, timeout={apply_timeout}s)'
+                )
+            if spec.is_local:
+                apply_res = exec_local(apply_payload, apply_timeout)
+            else:
+                apply_res = exec_remote(spec.name, apply_payload, apply_timeout)
+            apply_res['active_peerswarm_jobs'] = fresh_liveness.active_jobs_by_host.get(spec.name, [])
+            apply_res['host_lease'] = lease_info
+            host_results.append(apply_res)
+            # B1: Immediately flush + fsync this host's audit rows BEFORE moving to the next host!
+            _append_host_audit_fsync(
+                cache_root, apply_res, ts=now_iso, run_id=run_id,
+                actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
+                session_id=validated_session, cleanup_class=cleanup_class,
+                allow_busy=allow_busy,
+            )
+            completed_hosts.append(spec.name)
+
         prev_sigterm = None
         installed_sigterm = False
         if threading.current_thread() is threading.main_thread():
@@ -2880,6 +3112,7 @@ def run_multihost_gc(
                             cache_root, res, ts=now_iso, run_id=run_id,
                             actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
                             session_id=validated_session, cleanup_class=cleanup_class,
+                            allow_busy=allow_busy,
                         )
                         completed_hosts.append(spec.name)
                         continue
@@ -2898,6 +3131,7 @@ def run_multihost_gc(
                             cache_root, res, ts=now_iso, run_id=run_id,
                             actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
                             session_id=validated_session, cleanup_class=cleanup_class,
+                            allow_busy=allow_busy,
                         )
                         completed_hosts.append(spec.name)
                         continue
@@ -2909,6 +3143,7 @@ def run_multihost_gc(
                             cache_root, plan_res, ts=now_iso, run_id=run_id,
                             actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
                             session_id=validated_session, cleanup_class=cleanup_class,
+                            allow_busy=allow_busy,
                         )
                         completed_hosts.append(spec.name)
                         continue
@@ -2920,6 +3155,7 @@ def run_multihost_gc(
                             cache_root, res, ts=now_iso, run_id=run_id,
                             actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
                             session_id=validated_session, cleanup_class=cleanup_class,
+                            allow_busy=allow_busy,
                         )
                         completed_hosts.append(spec.name)
                         continue
@@ -2931,6 +3167,22 @@ def run_multihost_gc(
                         if c.get('kind') != 'wip_container' and c.get('target') and isinstance(c.get('inode'), dict)
                     }
                     expected_cr = plan_res.get('cache_root')
+
+                if allow_busy:
+                    # Operator Decision #18543: bypass host-level busy skips & PeerSwarm host leases
+                    # while refreshing live PeerSwarm jobs/tickets/drivers/systemd for per-entry guards.
+                    fresh_liveness = load_full_liveness()
+                    _execute_host_apply(
+                        spec,
+                        fresh_liveness,
+                        approved_cids=approved_cids,
+                        approved_paths=approved_paths,
+                        approved_inodes=approved_inodes,
+                        expected_cr=expected_cr,
+                        lease_info={'skipped_allow_busy': True},
+                        lease_log_label='allow_busy=True',
+                    )
+                    continue
 
                 # Acquire PeerSwarm host lease for the entire apply session on this host:
                 # shared build slot for scraps (I7), exclusive host build lock(s) for build-caches/all (I-B).
@@ -2947,6 +3199,7 @@ def run_multihost_gc(
                             cache_root, res, ts=now_iso, run_id=run_id,
                             actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
                             session_id=validated_session, cleanup_class=cleanup_class,
+                            allow_busy=allow_busy,
                         )
                         completed_hosts.append(spec.name)
                         continue
@@ -2961,6 +3214,7 @@ def run_multihost_gc(
                         cache_root, res, ts=now_iso, run_id=run_id,
                         actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
                         session_id=validated_session, cleanup_class=cleanup_class,
+                        allow_busy=allow_busy,
                     )
                     completed_hosts.append(spec.name)
                     continue
@@ -2979,6 +3233,7 @@ def run_multihost_gc(
                             cache_root, res, ts=now_iso, run_id=run_id,
                             actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
                             session_id=validated_session, cleanup_class=cleanup_class,
+                            allow_busy=allow_busy,
                         )
                         completed_hosts.append(spec.name)
                         continue
@@ -3010,6 +3265,7 @@ def run_multihost_gc(
                                 cache_root, res, ts=now_iso, run_id=run_id,
                                 actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
                                 session_id=validated_session, cleanup_class=cleanup_class,
+                                allow_busy=allow_busy,
                             )
                             completed_hosts.append(spec.name)
                             continue
@@ -3025,50 +3281,26 @@ def run_multihost_gc(
                             cache_root, res, ts=now_iso, run_id=run_id,
                             actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
                             session_id=validated_session, cleanup_class=cleanup_class,
+                            allow_busy=allow_busy,
                         )
                         completed_hosts.append(spec.name)
                         continue
 
-                    # Refresh wip-slots with live drivers right before apply on this host.
-                    fresh_all_refs = list(fresh_liveness.global_active_refs)
-                    for h_refs in fresh_liveness.active_refs_by_host.values():
-                        fresh_all_refs.extend(h_refs)
-                    wip_slots_map, recent_wip_instances, active_wip_instances = _load_wip_slots_state(
-                        cache_root, cutoff, fresh_all_refs, coordinator_pins_payload,
-                    )
-
-                    apply_payload = build_host_payload(
-                        spec, 'apply', fresh_liveness,
+                    excl_note = ', exclusive=True' if grant.exclusive else ''
+                    _execute_host_apply(
+                        spec,
+                        fresh_liveness,
                         approved_cids=approved_cids,
                         approved_paths=approved_paths,
                         approved_inodes=approved_inodes,
-                        expected_cache_root=expected_cr,
+                        expected_cr=expected_cr,
+                        lease_info={
+                            'lock': grant.lock,
+                            'ticket_seq': grant.ticket_seq,
+                            'exclusive': grant.exclusive,
+                        },
+                        lease_log_label=f'lock={grant.lock}{excl_note}',
                     )
-                    if not json_output:
-                        excl_note = ', exclusive=True' if grant.exclusive else ''
-                        host_agent.log(
-                            f'[apply] host={spec.name} starting '
-                            f'(approved_containers={len(approved_cids)}, approved_paths={len(approved_paths)}, '
-                            f'lock={grant.lock}{excl_note}, timeout={apply_timeout}s)'
-                        )
-                    if spec.is_local:
-                        apply_res = exec_local(apply_payload, apply_timeout)
-                    else:
-                        apply_res = exec_remote(spec.name, apply_payload, apply_timeout)
-                    apply_res['active_peerswarm_jobs'] = fresh_liveness.active_jobs_by_host.get(spec.name, [])
-                    apply_res['host_lease'] = {
-                        'lock': grant.lock,
-                        'ticket_seq': grant.ticket_seq,
-                        'exclusive': grant.exclusive,
-                    }
-                    host_results.append(apply_res)
-                    # B1: Immediately flush + fsync this host's audit rows BEFORE moving to the next host!
-                    _append_host_audit_fsync(
-                        cache_root, apply_res, ts=now_iso, run_id=run_id,
-                        actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
-                        session_id=validated_session, cleanup_class=cleanup_class,
-                    )
-                    completed_hosts.append(spec.name)
         except (KeyboardInterrupt, LivenessError, host_agent.PinError, OSError) as exc:
             pending_hosts = [s.name for s in target_hosts if s.name not in completed_hosts]
             _append_abort_audit_fsync(
@@ -3086,98 +3318,13 @@ def run_multihost_gc(
             if installed_sigterm and prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
 
-    # Aggregate cluster totals & fail-closed exit code.
-    totals = {
-        'hosts_ok': 0,
-        'hosts_skipped': 0,
-        'hosts_lock_busy': 0,
-        'hosts_unreachable': 0,
-        'hosts_error': 0,
-        'reclaimable_containers': 0,
-        'reclaimable_paths': 0,
-        'reclaimable_build_caches': 0,
-        'reclaimable_bytes': 0,
-        'removed_containers': 0,
-        'removed_paths': 0,
-        'removed_build_caches': 0,
-        'reclaimed_bytes_allocated': 0,
-        'reclaimed_bytes_df': 0,
-    }
-    worst_exit = 0
-    for h in host_results:
-        st = h.get('status', 'error')
-        ec = int(h.get('exit_code', 0))
-        if st == 'ok':
-            totals['hosts_ok'] += 1
-        elif st == 'skipped':
-            totals['hosts_skipped'] += 1
-        elif st == 'lock_busy':
-            totals['hosts_lock_busy'] += 1
-        elif st == 'unreachable':
-            totals['hosts_unreachable'] += 1
-            worst_exit = max(worst_exit, 1)
-        elif st == 'partial_error':
-            totals['hosts_error'] += 1
-            worst_exit = max(worst_exit, 1)
-        elif st == 'apply_timeout_deletions_unknown':
-            totals['hosts_error'] += 1
-            worst_exit = max(worst_exit, 2)
-        else:
-            totals['hosts_error'] += 1
-            worst_exit = max(worst_exit, 2 if ec >= 2 else 1)
-        if ec >= 2:
-            worst_exit = max(worst_exit, 2)
-        elif ec == 1:
-            worst_exit = max(worst_exit, 1)
-
-        ht = h.get('totals') or {}
-        totals['reclaimable_containers'] += int(ht.get('reclaimable_containers', 0))
-        totals['reclaimable_paths'] += int(ht.get('reclaimable_paths', 0))
-        totals['reclaimable_build_caches'] += int(ht.get('reclaimable_build_caches', 0))
-        totals['reclaimable_bytes'] += int(ht.get('reclaimable_bytes', 0))
-        totals['removed_containers'] += int(ht.get('removed_containers', 0))
-        totals['removed_paths'] += int(ht.get('removed_paths', 0))
-        totals['removed_build_caches'] += int(ht.get('removed_build_caches', 0))
-        totals['reclaimed_bytes_allocated'] += int(ht.get('reclaimed_bytes_allocated', 0))
-        totals['reclaimed_bytes_df'] += int(ht.get('reclaimed_bytes_df', 0))
-
-    report = {
-        'schema': 1,
-        'mode': 'apply' if apply else 'plan',
-        'cleanup_class': cleanup_class,
-        'class': cleanup_class,
-        'no_kache': no_kache,
-        'run_id': run_id,
-        'session': validated_session,
-        'session_id': validated_session,
-        'generated_at_utc': now_iso,
-        'actor': actor_name,
-        'actor_source': actor_source,
-        'older_than_hours': older_than_hours,
-        'keep_newest_placements': keep_newest_placements,
-        'plan_in': str(plan_in) if plan_in is not None else None,
-        'hosts_requested': [s.name for s in target_hosts],
-        'peerswarm_db': str(db_path.resolve()),
-        'coordinator_pins_active': len(coordinator_pins_payload),
-        'open_pr_commits_count': None if open_pr_commits is None else len(open_pr_commits),
-        'liveness': {
+    return _finalize_report(
+        host_results,
+        coordinator_pins_active=len(coordinator_pins_payload),
+        open_pr_commits_count=None if open_pr_commits is None else len(open_pr_commits),
+        liveness_summary={
             'active_jobs': liveness.active_jobs_count,
             'active_tickets': liveness.active_tickets_count,
             'exclusive_hosts': sorted(liveness.exclusive_hosts.keys()),
         },
-        'totals': totals,
-        'hosts': host_results,
-    }
-
-    if plan_out is not None:
-        _write_atomic(plan_out, json.dumps(report, indent=2) + '\n')
-
-    if apply:
-        _append_apply_summary_log(cache_root, report)
-
-    if json_output:
-        print(json.dumps(report, indent=2))
-    else:
-        sys.stdout.write(format_human_report(report, verbose=verbose))
-
-    return worst_exit, report
+    )

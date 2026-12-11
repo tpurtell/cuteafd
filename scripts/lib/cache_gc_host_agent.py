@@ -138,6 +138,11 @@ TARGET_CONTAINERS = ('targets', 'cargo-targets', 'cargo-target')
 MULTIHOST_ALLOWED_TOP_DIRS = frozenset({'builds', 'wip-run', 'targets', 'cargo-targets', 'cargo-target', 'tmp'})
 CLEANUP_CLASSES = ('scraps', 'build-caches', 'all')
 BUILD_CACHE_DIR_NAMES = ('sccache', 'jit', 'cargo-home', 'cargo-home-x86_64', 'export-cache')
+CARGO_PACKAGE_CACHE_LOCKS = ('.package-cache', '.package-cache-mutate')
+CARGO_HOME_ARCH_DIRS = frozenset({'x86_64', 'aarch64', 'arm64'})
+CARGO_HOME_CONTENT_DIRS = frozenset({'registry', 'git'})
+GC_TRASH_PREFIX = '.gc-trash-'
+GC_TRASH_SWEEP_AGE_SECS = 1800.0
 LAYOUT_CHILDREN = ('bin', 'lib', 'share')
 
 CPU_GATE_TASK_LOCK = '.cpu-gate.lock'
@@ -2783,6 +2788,732 @@ def _clear_dir_fd(dir_fd: int, me: int, *, expected_dev: int | None = None) -> N
 _DEFAULT_CLEAR_DIR_FD = _clear_dir_fd
 
 
+def _is_cargo_home_store(bc_name: str) -> bool:
+    return bc_name == 'cargo-home' or bc_name.startswith('cargo-home-')
+
+
+def _is_preserved_cargo_arch_dir(name: str, sub_names: list[str] | tuple[str, ...]) -> bool:
+    """Return True when a direct non-symlink subdir of cargo-home* is an <arch>/ dir that must stay in place."""
+    if name in CARGO_HOME_ARCH_DIRS:
+        return True
+    if name in CARGO_HOME_CONTENT_DIRS or name == 'bin':
+        return False
+    sub_set = set(sub_names)
+    return bool(sub_set & set(CARGO_PACKAGE_CACHE_LOCKS)) or bool(sub_set & CARGO_HOME_CONTENT_DIRS)
+
+
+def _store_has_clearable_entries(bc_fd: int, bc_name: str, *, expected_dev: int) -> bool:
+    """Return True if a build-cache store has any clearable entries (ignoring preserved Cargo locks/arch dirs and .gc-trash-*)."""
+    names = [n for n in os.listdir(bc_fd) if not n.startswith(GC_TRASH_PREFIX)]
+    if not names:
+        return False
+    if not _is_cargo_home_store(bc_name):
+        return True
+    for name in names:
+        if name in CARGO_PACKAGE_CACHE_LOCKS:
+            continue
+        try:
+            child_st = os.lstat(name, dir_fd=bc_fd)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(child_st.st_mode):
+            return True
+        if child_st.st_dev != expected_dev:
+            return True
+        try:
+            sub_fd = _open_dir_nofollow(bc_fd, name, context='cargo_home_subdir', noatime=True)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        try:
+            sub_stat = os.fstat(sub_fd)
+            if sub_stat.st_dev != expected_dev:
+                return True
+            sub_names = os.listdir(sub_fd)
+            if not _is_preserved_cargo_arch_dir(name, sub_names):
+                return True
+            for sub_child in sub_names:
+                if sub_child not in CARGO_PACKAGE_CACHE_LOCKS and not sub_child.startswith(GC_TRASH_PREFIX):
+                    return True
+        finally:
+            os.close(sub_fd)
+    return False
+
+
+def _acquire_cargo_package_cache_locks(
+    bc_fd: int,
+    bc_name: str,
+    *,
+    expected_dev: int | None = None,
+    hold: bool = True,
+) -> tuple[list[int], set[int], str]:
+    """Non-blocking LOCK_EX probe/acquire on Cargo .package-cache lock files in a cargo-home* store.
+
+    Checks both top-level ``<store>/.package-cache*`` and direct non-symlink subdirectories
+    (e.g. ``<store>/x86_64/.package-cache``, ``<store>/aarch64/.package-cache``) using
+    descriptor-relative O_NOFOLLOW operations without disturbing directory atime.
+
+    Returns ``(lock_fds, locked_inodes, reason)``. When ``reason`` is non-empty, all acquired
+    descriptors have already been closed and the caller must keep the store untouched.
+    """
+    if not _is_cargo_home_store(bc_name):
+        return [], set(), ''
+
+    try:
+        bc_stat = os.fstat(bc_fd)
+    except OSError as error:
+        return [], set(), f'unreadable: {bc_name} ({error})'
+    dev = bc_stat.st_dev if expected_dev is None else expected_dev
+    if bc_stat.st_dev != dev:
+        return [], set(), f'crosses_filesystem_mount:{bc_name}'
+
+    lock_fds: list[int] = []
+    locked_inodes: set[int] = set()
+
+    def _close_all() -> None:
+        while lock_fds:
+            lfd = lock_fds.pop()
+            try:
+                os.close(lfd)
+            except OSError:
+                pass
+        locked_inodes.clear()
+
+    def _try_lock_file(parent_fd: int, lock_name: str, rel_label: str) -> str:
+        try:
+            fd = _open_existing_lock_at(parent_fd, lock_name)
+        except FileNotFoundError:
+            return ''
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                return f'refusing symlink lock file: {rel_label}'
+            if error.errno == errno.EISDIR:
+                return f'non-regular lock file: {rel_label}'
+            return f'unreadable lock file: {rel_label} ({error})'
+        kept_fd = False
+        try:
+            info = os.fstat(fd)
+            if info.st_dev != dev:
+                return f'crosses_filesystem_mount:{rel_label}'
+            if not stat.S_ISREG(info.st_mode):
+                return f'non-regular lock file: {rel_label}'
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return f'cargo_package_cache_locked:{rel_label}'
+            except OSError as error:
+                if error.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    return f'cargo_package_cache_locked:{rel_label}'
+                return f'cannot lock file: {rel_label} ({error})'
+            if hold:
+                lock_fds.append(fd)
+                locked_inodes.add(info.st_ino)
+                kept_fd = True
+            return ''
+        finally:
+            if not kept_fd:
+                os.close(fd)
+
+    try:
+        # 1. Top-level <store>/.package-cache*
+        for lock_name in CARGO_PACKAGE_CACHE_LOCKS:
+            reason = _try_lock_file(bc_fd, lock_name, f'{bc_name}/{lock_name}')
+            if reason:
+                _close_all()
+                return [], set(), reason
+
+        # 2. Direct non-symlink subdirectories <store>/<arch>/.package-cache*
+        try:
+            names = sorted(os.listdir(bc_fd))
+        except OSError as error:
+            _close_all()
+            return [], set(), f'unreadable: {bc_name} ({error})'
+
+        for child in names:
+            if child in CARGO_PACKAGE_CACHE_LOCKS or child.startswith(GC_TRASH_PREFIX):
+                continue
+            try:
+                child_st = os.lstat(child, dir_fd=bc_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                _close_all()
+                return [], set(), f'unreadable: {bc_name}/{child} ({error})'
+            if not stat.S_ISDIR(child_st.st_mode):
+                continue
+            if child_st.st_dev != dev:
+                _close_all()
+                return [], set(), f'crosses_filesystem_mount:{bc_name}/{child}'
+            try:
+                sub_fd = _open_dir_nofollow(bc_fd, child, context='cargo_home_subdir', noatime=True)
+            except FileNotFoundError:
+                continue
+            except PermissionError as error:
+                _close_all()
+                if str(error).startswith('refusing symlink'):
+                    return [], set(), str(error)
+                return [], set(), f'unreadable: {bc_name}/{child} ({error})'
+            except OSError as error:
+                _close_all()
+                return [], set(), f'unreadable: {bc_name}/{child} ({error})'
+            try:
+                sub_stat = os.fstat(sub_fd)
+                if sub_stat.st_dev != dev:
+                    _close_all()
+                    return [], set(), f'crosses_filesystem_mount:{bc_name}/{child}'
+                for lock_name in CARGO_PACKAGE_CACHE_LOCKS:
+                    reason = _try_lock_file(sub_fd, lock_name, f'{bc_name}/{child}/{lock_name}')
+                    if reason:
+                        _close_all()
+                        return [], set(), reason
+            finally:
+                os.close(sub_fd)
+
+        return lock_fds, locked_inodes, ''
+    except BaseException:
+        _close_all()
+        raise
+
+
+def _create_gc_trash_dir(
+    parent_fd: int,
+    label: str,
+    *,
+    me: int,
+    expected_dev: int,
+) -> tuple[str, int, os.stat_result]:
+    """Create a private mode-0700 .gc-trash-* directory inside parent_fd using O_NOFOLLOW."""
+    safe_label = re.sub(r'[^A-Za-z0-9._-]+', '_', label).strip('._-') or 'store'
+    pid = os.getpid()
+    for _ in range(64):
+        trash_name = f'{GC_TRASH_PREFIX}{safe_label}-{pid}-{os.urandom(6).hex()}'
+        try:
+            os.mkdir(trash_name, 0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            continue
+        trash_fd = _open_dir_nofollow(parent_fd, trash_name, context='gc_trash')
+        try:
+            trash_stat = os.fstat(trash_fd)
+            if trash_stat.st_dev != expected_dev:
+                raise PermissionError(
+                    f'refusing to cross filesystem mount creating trash dir {trash_name!r} '
+                    f'(dev {trash_stat.st_dev} != {expected_dev})'
+                )
+            if trash_stat.st_uid != me:
+                raise PermissionError(f'unexpected owner uid {trash_stat.st_uid} on trash dir {trash_name!r}')
+        except BaseException:
+            os.close(trash_fd)
+            raise
+        return trash_name, trash_fd, trash_stat
+    raise OSError(errno.EEXIST, f'unable to allocate unique {GC_TRASH_PREFIX}* directory')
+
+
+def _clear_build_cache_dir_atomic(
+    root_fd: int,
+    root_stat: os.stat_result,
+    store_fd: int,
+    store_stat: os.stat_result,
+    store_name: str,
+    me: int,
+    *,
+    release_locks: list[int] | None = None,
+) -> None:
+    """Atomically move clearable children of store_fd into a same-FS .gc-trash-* dir, then delete the trash dir.
+
+    Preserves the store root directory inode intact so mounts/handles stay valid and any newly
+    starting build immediately observes a clean store instead of a half-deleted tree.
+    For ``cargo-home*`` stores:
+    - Never renames/moves or unlinks ``.package-cache`` / ``.package-cache-mutate`` lock files
+      (preserving their exact inodes so concurrent Cargo processes can never split locks).
+    - Never moves direct non-symlink ``<arch>/`` subdirectories (e.g. ``x86_64/``, ``aarch64/``,
+      or any direct subdir containing ``.package-cache*`` or ``registry``/``git``); instead opens
+      each via ``O_NOFOLLOW`` and atomically renames aside only its other children while holding
+      the ``.package-cache*`` flocks.
+    If moving into a sibling ``cache_root/.gc-trash-*`` hits ``EXDEV`` (e.g. same-device bind
+    mount), falls back cleanly to an in-store ``.gc-trash-*`` inside ``store_fd`` (and for a
+    bind-mounted ``<arch>/`` subdir, an in-subdir ``.gc-trash-*``) so clearing completes cleanly.
+    Held Cargo ``.package-cache`` flock fds (``release_locks``) remain held until all renames
+    have completed, then are closed before detached trash directories are unlinked.
+    """
+    dev = store_stat.st_dev
+    is_cargo = _is_cargo_home_store(store_name)
+    if store_stat.st_uid == me and (stat.S_IMODE(store_stat.st_mode) & stat.S_IRWXU) != stat.S_IRWXU:
+        os.fchmod(store_fd, stat.S_IMODE(store_stat.st_mode) | stat.S_IRWXU)
+
+    def _release_held_locks() -> None:
+        if not release_locks:
+            return
+        while release_locks:
+            lfd = release_locks.pop()
+            try:
+                os.close(lfd)
+            except OSError:
+                pass
+
+    names = sorted(os.listdir(store_fd))
+    if not names:
+        _release_held_locks()
+        return
+
+    # Prefer a sibling .gc-trash-* under cache_root so the store becomes clean at once.
+    # If the store is its own mountpoint (different st_dev) or hits EXDEV on a same-device
+    # bind mount, stage inside store_fd (and for a bind-mounted <arch>/ subdir, inside <arch>/).
+    use_instore = (root_stat.st_dev != dev)
+    sibling_trash: tuple[str, int, os.stat_result] | None = None
+    instore_trash: tuple[str, int, os.stat_result] | None = None
+    # Each entry: (parent_fd, trash_name, trash_fd, trash_stat, owns_parent_fd)
+    trash_entries: list[tuple[int, str, int, os.stat_result, bool]] = []
+    trash_sub_fds: dict[tuple[int, str], int] = {}
+
+    def _ensure_active_trash() -> int:
+        nonlocal sibling_trash, instore_trash
+        if not use_instore:
+            if sibling_trash is None:
+                tname, tfd, tstat = _create_gc_trash_dir(
+                    root_fd, store_name, me=me, expected_dev=dev,
+                )
+                sibling_trash = (tname, tfd, tstat)
+                trash_entries.append((root_fd, tname, tfd, tstat, False))
+            return sibling_trash[1]
+        if instore_trash is None:
+            tname, tfd, tstat = _create_gc_trash_dir(
+                store_fd, store_name, me=me, expected_dev=dev,
+            )
+            instore_trash = (tname, tfd, tstat)
+            trash_entries.append((store_fd, tname, tfd, tstat, False))
+        return instore_trash[1]
+
+    def _ensure_trash_subdir(base_trash_fd: int, sub_name: str) -> int:
+        key = (base_trash_fd, sub_name)
+        existing = trash_sub_fds.get(key)
+        if existing is not None:
+            return existing
+        try:
+            os.mkdir(sub_name, 0o700, dir_fd=base_trash_fd)
+        except FileExistsError:
+            pass
+        sfd = _open_dir_nofollow(base_trash_fd, sub_name, context='gc_trash_subdir')
+        try:
+            sstat = os.fstat(sfd)
+            if sstat.st_dev != dev:
+                raise PermissionError(
+                    f'refusing to cross filesystem mount creating trash subdir {sub_name!r} '
+                    f'(dev {sstat.st_dev} != {dev})'
+                )
+        except BaseException:
+            os.close(sfd)
+            raise
+        trash_sub_fds[key] = sfd
+        return sfd
+
+    def _move_entry(
+        src_fd: int,
+        entry_name: str,
+        *,
+        sub_name: str | None = None,
+        sub_trash_holder: list[int | None] | None = None,
+    ) -> None:
+        nonlocal use_instore
+        try:
+            child_info = os.lstat(entry_name, dir_fd=src_fd)
+        except FileNotFoundError:
+            return
+        if child_info.st_dev != dev:
+            label = f'{sub_name}/{entry_name}' if sub_name else entry_name
+            raise PermissionError(
+                f'refusing to cross filesystem mount at {label!r} (dev {child_info.st_dev} != {dev})'
+            )
+
+        if sub_name is None:
+            dst_fd = _ensure_active_trash()
+            try:
+                os.rename(entry_name, entry_name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+                return
+            except FileNotFoundError:
+                return
+            except OSError as error:
+                if error.errno != errno.EXDEV or use_instore:
+                    raise
+            use_instore = True
+            dst_fd = _ensure_active_trash()
+            try:
+                os.rename(entry_name, entry_name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+            except FileNotFoundError:
+                return
+            return
+
+        if sub_trash_holder is not None and sub_trash_holder[0] is not None:
+            try:
+                os.rename(entry_name, entry_name, src_dir_fd=src_fd, dst_dir_fd=sub_trash_holder[0])
+            except FileNotFoundError:
+                return
+            return
+
+        dst_fd = _ensure_trash_subdir(_ensure_active_trash(), sub_name)
+        try:
+            os.rename(entry_name, entry_name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            if error.errno != errno.EXDEV:
+                raise
+            if not use_instore:
+                use_instore = True
+                dst_fd = _ensure_trash_subdir(_ensure_active_trash(), sub_name)
+                try:
+                    os.rename(entry_name, entry_name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+                    return
+                except FileNotFoundError:
+                    return
+                except OSError as error2:
+                    if error2.errno != errno.EXDEV:
+                        raise
+            dup_sub_fd = os.dup(src_fd)
+            try:
+                tname, tfd, tstat = _create_gc_trash_dir(
+                    dup_sub_fd, f'{store_name}-{sub_name}', me=me, expected_dev=dev,
+                )
+            except BaseException:
+                os.close(dup_sub_fd)
+                raise
+            trash_entries.append((dup_sub_fd, tname, tfd, tstat, True))
+            if sub_trash_holder is not None:
+                sub_trash_holder[0] = tfd
+            try:
+                os.rename(entry_name, entry_name, src_dir_fd=src_fd, dst_dir_fd=tfd)
+            except FileNotFoundError:
+                return
+
+    rename_err: OSError | None = None
+    cleanup_err: OSError | None = None
+    try:
+        try:
+            for name in names:
+                if name.startswith(GC_TRASH_PREFIX):
+                    continue
+                if is_cargo and name in CARGO_PACKAGE_CACHE_LOCKS:
+                    # Keep top-level Cargo .package-cache* lock inodes intact in place.
+                    continue
+                try:
+                    child_info = os.lstat(name, dir_fd=store_fd)
+                except FileNotFoundError:
+                    continue
+                if child_info.st_dev != dev:
+                    rename_err = PermissionError(
+                        f'refusing to cross filesystem mount at {name!r} (dev {child_info.st_dev} != {dev})'
+                    )
+                    break
+
+                if is_cargo and stat.S_ISDIR(child_info.st_mode):
+                    try:
+                        sub_fd = _open_dir_nofollow(store_fd, name, context='cargo_home_subdir', noatime=True)
+                    except FileNotFoundError:
+                        continue
+                    except OSError as error:
+                        rename_err = error
+                        break
+                    preserved_arch = False
+                    try:
+                        sub_stat = os.fstat(sub_fd)
+                        if sub_stat.st_dev != dev:
+                            rename_err = PermissionError(
+                                f'refusing to cross filesystem mount at {name!r} (dev {sub_stat.st_dev} != {dev})'
+                            )
+                            break
+                        sub_names = sorted(os.listdir(sub_fd))
+                        preserved_arch = _is_preserved_cargo_arch_dir(name, sub_names)
+                        if preserved_arch:
+                            movable_sub = [
+                                c for c in sub_names
+                                if c not in CARGO_PACKAGE_CACHE_LOCKS and not c.startswith(GC_TRASH_PREFIX)
+                            ]
+                            if movable_sub:
+                                if (
+                                    sub_stat.st_uid == me
+                                    and (stat.S_IMODE(sub_stat.st_mode) & stat.S_IRWXU) != stat.S_IRWXU
+                                ):
+                                    os.fchmod(sub_fd, stat.S_IMODE(sub_stat.st_mode) | stat.S_IRWXU)
+                                sub_trash_holder: list[int | None] = [None]
+                                for sub_child in movable_sub:
+                                    try:
+                                        _move_entry(
+                                            sub_fd,
+                                            sub_child,
+                                            sub_name=name,
+                                            sub_trash_holder=sub_trash_holder,
+                                        )
+                                    except OSError as error:
+                                        rename_err = error
+                                        break
+                    finally:
+                        os.close(sub_fd)
+                    if rename_err is not None:
+                        break
+                    if preserved_arch:
+                        continue
+
+                try:
+                    _move_entry(store_fd, name)
+                except OSError as error:
+                    rename_err = error
+                    break
+        finally:
+            for sfd in trash_sub_fds.values():
+                try:
+                    os.close(sfd)
+                except OSError:
+                    pass
+            trash_sub_fds.clear()
+            # All renames are complete (or aborted); release Cargo flocks before
+            # running recursive deletion on detached trash directories.
+            _release_held_locks()
+
+        # Drain and remove every created .gc-trash-* directory (innermost first), even if
+        # rename_err aborted partway or a sibling trash dir went unused after EXDEV fallback.
+        # Refresh directory offset snapshot first: on Linux 6.6+ tmpfs (simple_offset),
+        # entries moved into an already-open empty dir_fd stay hidden from getdents64 until lseek(0).
+        while trash_entries:
+            t_parent_fd, t_name, t_fd, t_stat, owns_parent_fd = trash_entries.pop()
+            try:
+                os.lseek(t_fd, 0, os.SEEK_SET)
+                if os.listdir(t_fd):
+                    os.lseek(t_fd, 0, os.SEEK_SET)
+                    if _clear_dir_fd is _DEFAULT_CLEAR_DIR_FD:
+                        _clear_dir_fd(t_fd, me, expected_dev=dev)
+                    else:
+                        _clear_dir_fd(t_fd, me)
+                cur_trash = os.lstat(t_name, dir_fd=t_parent_fd)
+                if not stat.S_ISDIR(cur_trash.st_mode) or not _same_inode(cur_trash, t_stat):
+                    raise PermissionError(f'trash directory replaced during removal: {t_name!r}')
+                os.rmdir(t_name, dir_fd=t_parent_fd)
+            except OSError as error:
+                if cleanup_err is None:
+                    cleanup_err = error
+            finally:
+                try:
+                    os.close(t_fd)
+                except OSError:
+                    pass
+                if owns_parent_fd:
+                    try:
+                        os.close(t_parent_fd)
+                    except OSError:
+                        pass
+    finally:
+        for sfd in trash_sub_fds.values():
+            try:
+                os.close(sfd)
+            except OSError:
+                pass
+        trash_sub_fds.clear()
+        _release_held_locks()
+        while trash_entries:
+            t_parent_fd, _t_name, t_fd, _t_stat, owns_parent_fd = trash_entries.pop()
+            try:
+                os.close(t_fd)
+            except OSError:
+                pass
+            if owns_parent_fd:
+                try:
+                    os.close(t_parent_fd)
+                except OSError:
+                    pass
+
+    if rename_err is not None:
+        raise rename_err
+    if cleanup_err is not None:
+        raise cleanup_err
+
+
+def _iter_gc_trash_parents(root_fd: int, real_root: Path):
+    """Yield (parent_fd, parent_path, parent_stat, parent_rel) for cache_root and build-cache store dirs.
+
+    Uses O_NOFOLLOW + O_NOATIME so inspecting for crash-leftover .gc-trash-* dirs never follows
+    symlinks or disturbs directory atime. Caller must NOT close yielded fds (closed here).
+    """
+    yield root_fd, real_root, os.fstat(root_fd), ''
+    for bc_name in BUILD_CACHE_DIR_NAMES:
+        try:
+            bc_fd = _open_dir_nofollow(root_fd, bc_name, context='build_cache', noatime=True)
+        except OSError:
+            continue
+        try:
+            bc_stat = os.fstat(bc_fd)
+            bc_path = real_root / bc_name
+            yield bc_fd, bc_path, bc_stat, bc_name
+            if _is_cargo_home_store(bc_name):
+                try:
+                    sub_entries = sorted(os.listdir(bc_fd))
+                except OSError:
+                    sub_entries = []
+                for sub in sub_entries:
+                    if (
+                        sub in CARGO_PACKAGE_CACHE_LOCKS
+                        or sub.startswith(GC_TRASH_PREFIX)
+                        or sub in CARGO_HOME_CONTENT_DIRS
+                        or sub == 'bin'
+                    ):
+                        continue
+                    try:
+                        st_sub = os.lstat(sub, dir_fd=bc_fd)
+                    except OSError:
+                        continue
+                    if not stat.S_ISDIR(st_sub.st_mode):
+                        continue
+                    try:
+                        sub_fd = _open_dir_nofollow(bc_fd, sub, context='cargo_home_subdir', noatime=True)
+                    except OSError:
+                        continue
+                    try:
+                        sub_stat = os.fstat(sub_fd)
+                        yield sub_fd, bc_path / sub, sub_stat, f'{bc_name}/{sub}'
+                    finally:
+                        os.close(sub_fd)
+        finally:
+            os.close(bc_fd)
+
+
+def _plan_orphaned_gc_trash(
+    cache_root: Path,
+    *,
+    now: float,
+    trash_cutoff: float,
+    cleanup_class: str,
+    surviving_mounts: list[tuple[Path, str]],
+    busy_paths: dict[Path, set[int]],
+    ignore_busy_pids: set[int] | None,
+    held_inodes: set[int],
+    unknown_partial_procs: list[dict] | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Read-only plan for crash-leftover .gc-trash-* directories under cache_root and build-cache stores."""
+    reclaimable: list[dict] = []
+    kept: list[dict] = []
+    if not cache_root.is_dir():
+        return reclaimable, kept
+    real_root = real(cache_root)
+    me = os.geteuid()
+    partial_reason = ''
+    if unknown_partial_procs:
+        sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in unknown_partial_procs[:4])
+        partial_reason = f'unreadable_user_procs_fail_closed:{sample}'
+
+    try:
+        open_flags = _ROOT_OPEN_FLAGS | (_O_NOATIME if _O_NOATIME else 0)
+        try:
+            root_fd = os.open(real_root, open_flags)
+        except OSError as error:
+            if _O_NOATIME and error.errno == errno.EPERM:
+                root_fd = os.open(real_root, _ROOT_OPEN_FLAGS)
+            else:
+                raise
+    except OSError:
+        return reclaimable, kept
+
+    try:
+        for parent_fd, parent_path, parent_stat, parent_rel in _iter_gc_trash_parents(root_fd, real_root):
+            try:
+                trash_names = sorted(n for n in os.listdir(parent_fd) if n.startswith(GC_TRASH_PREFIX))
+            except OSError:
+                continue
+            for name in trash_names:
+                trash_rel = f'{parent_rel}/{name}' if parent_rel else name
+                trash_path = parent_path / name
+                try:
+                    lstat_info = os.lstat(name, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    continue
+                except OSError as error:
+                    kept.append({
+                        'kind': 'gc_trash',
+                        'cleanup_class': cleanup_class,
+                        'target': str(trash_path),
+                        'rel': trash_rel,
+                        'bytes': 0,
+                        'age_hours': 0.0,
+                        'reasons': [f'unreadable: {trash_rel} ({error})'],
+                        'meta': {'parent_rel': parent_rel},
+                    })
+                    continue
+
+                reasons: list[str] = []
+                if partial_reason:
+                    reasons.append(partial_reason)
+                if stat.S_ISLNK(lstat_info.st_mode):
+                    reasons.append(f'refusing symlink gc_trash at {trash_rel}')
+                elif not stat.S_ISDIR(lstat_info.st_mode):
+                    reasons.append(f'non_directory_gc_trash:{trash_rel}')
+                else:
+                    if lstat_info.st_dev != parent_stat.st_dev:
+                        reasons.append(f'crosses_filesystem_mount:{trash_rel}')
+                    if lstat_info.st_uid != me:
+                        reasons.append(f'different_owner_uid:{lstat_info.st_uid}')
+                mnt_r = _mount_protection_reason(trash_path, surviving_mounts)
+                if mnt_r:
+                    reasons.append(mnt_r)
+                bpath = _find_busy_path(trash_path, busy_paths, ignore_pids=ignore_busy_pids)
+                if bpath is not None:
+                    reasons.append(f'in_use_by_process:{bpath}')
+
+                newest = lstat_info.st_mtime
+                allocated = 0
+                ino_dict = {'dev': lstat_info.st_dev, 'ino': lstat_info.st_ino}
+                if not reasons:
+                    try:
+                        trash_fd = _open_dir_nofollow(parent_fd, name, context='gc_trash', noatime=True)
+                    except FileNotFoundError:
+                        continue
+                    except OSError as error:
+                        reasons.append(f'unreadable: {trash_rel} ({error})')
+                    else:
+                        try:
+                            trash_stat = os.fstat(trash_fd)
+                            ino_dict = {'dev': trash_stat.st_dev, 'ino': trash_stat.st_ino}
+                            if trash_stat.st_dev != parent_stat.st_dev:
+                                reasons.append(f'crosses_filesystem_mount:{trash_rel}')
+                            elif trash_stat.st_uid != me:
+                                reasons.append(f'different_owner_uid:{trash_stat.st_uid}')
+                            elif not _same_inode(trash_stat, lstat_info):
+                                reasons.append(f'entry_replaced_during_scan:{trash_rel}')
+                            else:
+                                cand = Candidate(trash_path, 'gc_trash')
+                                scan_fd(
+                                    cand, trash_cutoff,
+                                    target_fd=trash_fd, target_stat=trash_stat,
+                                    stop_early=True, use_atime=False,
+                                )
+                                newest, allocated = cand.newest, cand.allocated
+                                if cand.reason:
+                                    reasons.append(cand.reason)
+                                elif cand.newest >= trash_cutoff:
+                                    reasons.append('within_gc_trash_grace_window')
+                                if cand.inodes & held_inodes:
+                                    reasons.append('holds_locked_file')
+                        finally:
+                            os.close(trash_fd)
+
+                item = {
+                    'kind': 'gc_trash',
+                    'cleanup_class': cleanup_class,
+                    'target': str(trash_path),
+                    'rel': trash_rel,
+                    'bytes': allocated,
+                    'age_hours': round(max(0.0, (now - newest) / 3600.0), 2) if newest > 0 else 0.0,
+                    'inode': ino_dict,
+                    'meta': {'parent_rel': parent_rel},
+                }
+                if reasons:
+                    item['reasons'] = reasons
+                    kept.append(item)
+                else:
+                    item['reason'] = 'aged_orphaned_gc_trash'
+                    reclaimable.append(item)
+    finally:
+        os.close(root_fd)
+    return reclaimable, kept
+
+
 def _remove_opened_entry(
     parent_fd: int,
     name: str,
@@ -4371,7 +5102,7 @@ def _plan_host_filesystem(
     except OSError:
         top_entries = []
     for child in top_entries:
-        if not WIP_HELPER_RE.fullmatch(child.name):
+        if child.name.startswith('.') or not WIP_HELPER_RE.fullmatch(child.name):
             continue
         cmode = _lstat_mode(child)
         if cmode is None or stat.S_ISLNK(cmode) or not stat.S_ISDIR(cmode):
@@ -4737,6 +5468,22 @@ def _plan_host_build_caches(
                         has_children = False
                     if not bc_reasons and not has_children:
                         bc_reasons.append('already_empty')
+                    if not bc_reasons and _is_cargo_home_store(bc_name):
+                        _, _, cargo_lock_reason = _acquire_cargo_package_cache_locks(
+                            bc_fd, bc_name, expected_dev=bc_stat.st_dev, hold=False,
+                        )
+                        if cargo_lock_reason:
+                            bc_reasons.append(cargo_lock_reason)
+                    if not bc_reasons:
+                        try:
+                            has_clearable = _store_has_clearable_entries(
+                                bc_fd, bc_name, expected_dev=bc_stat.st_dev,
+                            )
+                        except OSError as error:
+                            bc_reasons.append(f'unreadable: {bc_dir} ({error})')
+                            has_clearable = False
+                        if not bc_reasons and not has_clearable:
+                            bc_reasons.append('already_empty')
                     if not bc_reasons:
                         cand_bc = Candidate(bc_dir, 'build_cache')
                         scan_fd(
@@ -4815,6 +5562,11 @@ def run_host_agent(payload: dict) -> dict:
     now = now_dt.timestamp()
     older_hours = float(payload.get('older_than_hours', 24.0))
     cutoff = now - older_hours * 3600.0
+    raw_trash_age = payload.get('gc_trash_max_age_secs')
+    gc_trash_max_age_secs = (
+        float(raw_trash_age) if raw_trash_age is not None and float(raw_trash_age) > 0 else GC_TRASH_SWEEP_AGE_SECS
+    )
+    trash_cutoff = now - gc_trash_max_age_secs
     keep_newest = int(payload.get('keep_newest_placements', 10))
     no_placement_prune = bool(payload.get('no_placement_prune', False))
     docker_bin = str(payload.get('docker_bin', 'docker'))
@@ -5073,6 +5825,18 @@ def run_host_agent(payload: dict) -> dict:
             )
             warnings.extend(bc_warnings)
 
+        trash_reclaimable, trash_kept = _plan_orphaned_gc_trash(
+            cache_root,
+            now=now,
+            trash_cutoff=trash_cutoff,
+            cleanup_class=cleanup_class,
+            surviving_mounts=surviving_mounts,
+            busy_paths=busy_paths,
+            ignore_busy_pids=reclaimable_idle_pids,
+            held_inodes=held_inodes,
+            unknown_partial_procs=unknown_partial_procs,
+        )
+
         candidates_out = list(reclaimable_containers)
         for c in fs_reclaimable:
             item = {
@@ -5089,6 +5853,7 @@ def run_host_agent(payload: dict) -> dict:
                 item['inode'] = {'dev': c.inode_id[0], 'ino': c.inode_id[1]}
             candidates_out.append(item)
         candidates_out.extend(bc_reclaimable)
+        candidates_out.extend(trash_reclaimable)
 
         kept_out = list(kept_containers)
         for c in fs_kept:
@@ -5103,10 +5868,12 @@ def run_host_agent(payload: dict) -> dict:
                 'meta': c.meta,
             })
         kept_out.extend(bc_kept)
+        kept_out.extend(trash_kept)
 
         reclaimable_bytes = (
             sum(c.allocated for c in fs_reclaimable)
             + sum(int(b.get('bytes', 0)) for b in bc_reclaimable)
+            + sum(int(t.get('bytes', 0)) for t in trash_reclaimable)
         )
         return {
             'host': host,
@@ -5130,11 +5897,11 @@ def run_host_agent(payload: dict) -> dict:
             'errors': [],
             'totals': {
                 'reclaimable_containers': len(reclaimable_containers),
-                'reclaimable_paths': len(fs_reclaimable) + len(bc_reclaimable),
+                'reclaimable_paths': len(fs_reclaimable) + len(bc_reclaimable) + len(trash_reclaimable),
                 'reclaimable_build_caches': len(bc_reclaimable),
                 'reclaimable_bytes': reclaimable_bytes,
                 'kept_containers': len(kept_containers),
-                'kept_paths': len(fs_kept) + len(bc_kept),
+                'kept_paths': len(fs_kept) + len(bc_kept) + len(trash_kept),
                 'removed_containers': 0,
                 'removed_paths': 0,
                 'removed_build_caches': 0,
@@ -5784,6 +6551,222 @@ def run_host_agent(payload: dict) -> dict:
             finally:
                 os.close(root_fd)
 
+        # Sweep aged crash-leftover .gc-trash-* directories (under cache-gc.lock so no concurrent
+        # cache-gc on this host can own an active .gc-trash-*; requires O_NOFOLLOW real dir, owned
+        # by os.geteuid(), same st_dev as parent, age >= gc_trash_max_age_secs, unmounted, no /proc refs).
+        trash_reclaimable_count = 0
+        trash_reclaimable_bytes = 0
+        trash_kept_count = 0
+        if cache_root.is_dir():
+            real_root = real(cache_root)
+            me_euid = os.geteuid()
+            try:
+                sw_flags = _ROOT_OPEN_FLAGS | (_O_NOATIME if _O_NOATIME else 0)
+                try:
+                    sweep_root_fd = os.open(real_root, sw_flags)
+                except OSError as error:
+                    if _O_NOATIME and error.errno == errno.EPERM:
+                        sweep_root_fd = os.open(real_root, _ROOT_OPEN_FLAGS)
+                    else:
+                        raise
+                sweep_root_stat = os.fstat(sweep_root_fd)
+            except OSError as error:
+                return _abort_result(f'cannot open cache root for gc_trash sweep ({real_root}): {error}')
+            try:
+                for parent_fd, parent_path, parent_stat, parent_rel in _iter_gc_trash_parents(sweep_root_fd, real_root):
+                    try:
+                        trash_names = sorted(n for n in os.listdir(parent_fd) if n.startswith(GC_TRASH_PREFIX))
+                    except OSError:
+                        continue
+                    for tname in trash_names:
+                        trash_rel = f'{parent_rel}/{tname}' if parent_rel else tname
+                        trash_path = parent_path / tname
+                        try:
+                            _verify_root_identity(cache_root, sweep_root_fd, sweep_root_stat)
+                        except OSError as error:
+                            return _abort_result(f'cache root identity changed during gc_trash sweep: {error}')
+
+                        def _record_trash_kept(reasons: list[str], *, bytes_val: int = 0, newest_ts: float = 0.0) -> None:
+                            nonlocal trash_kept_count
+                            trash_kept_count += 1
+                            kept_out.append({
+                                'kind': 'gc_trash',
+                                'cleanup_class': cleanup_class,
+                                'target': str(trash_path),
+                                'rel': trash_rel,
+                                'bytes': bytes_val,
+                                'age_hours': round(max(0.0, (now - newest_ts) / 3600.0), 2) if newest_ts > 0 else 0.0,
+                                'reasons': reasons,
+                                'meta': {'parent_rel': parent_rel},
+                            })
+
+                        if approved_path_set is not None and str(trash_path) not in approved_path_set:
+                            _record_trash_kept(['not_in_approved_plan'])
+                            continue
+
+                        try:
+                            lstat_tr = os.lstat(tname, dir_fd=parent_fd)
+                        except FileNotFoundError:
+                            continue
+                        except OSError as error:
+                            _record_trash_kept([f'unreadable: {trash_rel} ({error})'])
+                            continue
+                        if stat.S_ISLNK(lstat_tr.st_mode):
+                            _record_trash_kept([f'refusing symlink gc_trash at {trash_rel}'], newest_ts=lstat_tr.st_mtime)
+                            continue
+                        if not stat.S_ISDIR(lstat_tr.st_mode):
+                            _record_trash_kept([f'non_directory_gc_trash:{trash_rel}'], newest_ts=lstat_tr.st_mtime)
+                            continue
+                        if lstat_tr.st_dev != parent_stat.st_dev:
+                            _record_trash_kept([f'crosses_filesystem_mount:{trash_rel}'], newest_ts=lstat_tr.st_mtime)
+                            continue
+                        if lstat_tr.st_uid != me_euid:
+                            _record_trash_kept([f'different_owner_uid:{lstat_tr.st_uid}'], newest_ts=lstat_tr.st_mtime)
+                            continue
+                        try:
+                            trash_fd = _open_dir_nofollow(parent_fd, tname, context='gc_trash', noatime=True)
+                        except FileNotFoundError:
+                            continue
+                        except OSError as error:
+                            _record_trash_kept([f'unreadable: {trash_rel} ({error})'], newest_ts=lstat_tr.st_mtime)
+                            continue
+                        try:
+                            trash_stat = os.fstat(trash_fd)
+                            if trash_stat.st_dev != parent_stat.st_dev:
+                                _record_trash_kept([f'crosses_filesystem_mount:{trash_rel}'], newest_ts=trash_stat.st_mtime)
+                                continue
+                            if trash_stat.st_uid != me_euid:
+                                _record_trash_kept([f'different_owner_uid:{trash_stat.st_uid}'], newest_ts=trash_stat.st_mtime)
+                                continue
+                            if not _same_inode(trash_stat, lstat_tr):
+                                _record_trash_kept(['rechecked:entry_replaced_before_deletion'], newest_ts=trash_stat.st_mtime)
+                                continue
+                            expected_ino = approved_inodes.get(str(trash_path))
+                            if expected_ino is not None and (trash_stat.st_dev, trash_stat.st_ino) != expected_ino:
+                                _record_trash_kept(['rechecked:inode_changed_since_plan'], newest_ts=trash_stat.st_mtime)
+                                continue
+
+                            fresh_tr = Candidate(trash_path, 'gc_trash')
+                            scan_fd(
+                                fresh_tr, trash_cutoff,
+                                target_fd=trash_fd, target_stat=trash_stat,
+                                stop_early=True, use_atime=False,
+                            )
+                            if fresh_tr.reason:
+                                _record_trash_kept([f'rechecked:{fresh_tr.reason}'], bytes_val=fresh_tr.allocated, newest_ts=fresh_tr.newest)
+                                continue
+                            if fresh_tr.newest >= trash_cutoff:
+                                _record_trash_kept(['within_gc_trash_grace_window'], bytes_val=fresh_tr.allocated, newest_ts=fresh_tr.newest)
+                                continue
+                            if fresh_tr.inodes & held_lock_inodes():
+                                _record_trash_kept(['rechecked:holds_locked_file'], bytes_val=fresh_tr.allocated, newest_ts=fresh_tr.newest)
+                                continue
+
+                            real.cache_clear()
+                            cur_mounts_tr, mnt_err_tr = _query_live_docker_mounts(
+                                docker_bin=docker_bin, require_docker=require_docker,
+                            )
+                            if cur_mounts_tr is None:
+                                return _abort_result(f'docker_unavailable_mid_gc_trash_sweep: {mnt_err_tr}')
+                            mnt_r_tr = _mount_protection_reason(trash_path, cur_mounts_tr)
+                            if mnt_r_tr:
+                                _record_trash_kept([f'rechecked:{mnt_r_tr}'], bytes_val=fresh_tr.allocated, newest_ts=fresh_tr.newest)
+                                continue
+                            proc_busy_tr, proc_unknown_tr = _proc_check_target(
+                                trash_path, cache_root=real_root, ignore_pids=None,
+                            )
+                            if proc_unknown_tr:
+                                sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in proc_unknown_tr[:4])
+                                return _abort_result(f'unreadable_user_processes_mid_gc_trash_sweep: {sample}')
+                            if proc_busy_tr:
+                                _record_trash_kept([f'rechecked:{proc_busy_tr}'], bytes_val=fresh_tr.allocated, newest_ts=fresh_tr.newest)
+                                continue
+
+                            cur_tr = os.lstat(tname, dir_fd=parent_fd)
+                            if not stat.S_ISDIR(cur_tr.st_mode) or not _same_inode(cur_tr, trash_stat):
+                                _record_trash_kept(['rechecked:entry_replaced_before_deletion'], bytes_val=fresh_tr.allocated, newest_ts=fresh_tr.newest)
+                                continue
+
+                            trash_reclaimable_count += 1
+                            trash_reclaimable_bytes += fresh_tr.allocated
+                            intent_row = {
+                                'timestamp_utc': utc_stamp(),
+                                'run_id': run_id,
+                                'event': 'gc.delete_intent',
+                                'phase': 'gc_trash_sweep',
+                                'actor': actor,
+                                'actor_source': actor_source,
+                                'host': host,
+                                'kind': 'gc_trash',
+                                'target': str(trash_path),
+                                'rel': trash_rel,
+                                'bytes': fresh_tr.allocated,
+                                'inode': {'dev': trash_stat.st_dev, 'ino': trash_stat.st_ino},
+                                'reason': 'aged_orphaned_gc_trash',
+                            }
+                            try:
+                                _write_host_audit(intent_row)
+                            except OSError as error:
+                                return _abort_result(f'failed writing durable gc_trash intent audit: {error}')
+
+                            tr_status = 'removed'
+                            tr_err = ''
+                            try:
+                                os.lseek(trash_fd, 0, os.SEEK_SET)
+                                if _clear_dir_fd is _DEFAULT_CLEAR_DIR_FD:
+                                    _clear_dir_fd(trash_fd, me_euid, expected_dev=parent_stat.st_dev)
+                                else:
+                                    _clear_dir_fd(trash_fd, me_euid)
+                                cur_after = os.lstat(tname, dir_fd=parent_fd)
+                                if not stat.S_ISDIR(cur_after.st_mode) or not _same_inode(cur_after, trash_stat):
+                                    raise PermissionError(f'trash directory replaced during removal: {tname!r}')
+                                os.rmdir(tname, dir_fd=parent_fd)
+                            except OSError as error:
+                                tr_status = 'error'
+                                tr_err = f'{trash_path}: {error}'
+
+                            result_row = {
+                                'timestamp_utc': utc_stamp(),
+                                'run_id': run_id,
+                                'event': 'gc.delete_result',
+                                'phase': 'gc_trash_sweep',
+                                'actor': actor,
+                                'actor_source': actor_source,
+                                'host': host,
+                                'kind': 'gc_trash',
+                                'target': str(trash_path),
+                                'rel': trash_rel,
+                                'bytes': fresh_tr.allocated if tr_status == 'removed' else 0,
+                                'reason': 'aged_orphaned_gc_trash',
+                                'result': tr_status,
+                            }
+                            if tr_err:
+                                result_row['error'] = tr_err
+                            try:
+                                _write_host_audit(result_row)
+                            except OSError as error:
+                                return _abort_result(f'failed writing durable gc_trash result audit: {error}')
+
+                            if tr_status == 'removed':
+                                removed_paths += 1
+                                reclaimed_alloc += fresh_tr.allocated
+                                removed.append({
+                                    'kind': 'gc_trash',
+                                    'cleanup_class': cleanup_class,
+                                    'target': str(trash_path),
+                                    'rel': trash_rel,
+                                    'bytes': fresh_tr.allocated,
+                                    'reason': 'aged_orphaned_gc_trash',
+                                    'meta': {'parent_rel': parent_rel},
+                                    'result': 'removed',
+                                })
+                            else:
+                                errors.append(tr_err)
+                        finally:
+                            os.close(trash_fd)
+            finally:
+                os.close(sweep_root_fd)
+
         # Phase 3 (OPT-IN ONLY: --class build-caches | all): Evict kache via CLI and clear idle build caches.
         # Under --class all, Phase 1 + Phase 2 (scraps) ALWAYS finish BEFORE Phase 3 so unlinked build
         # targets drop hardlinks into kache before kache stats/gc runs.
@@ -5993,7 +6976,8 @@ def run_host_agent(payload: dict) -> dict:
                         continue
 
                     # Directory build cache (sccache, jit, cargo-home, cargo-home-x86_64, export-cache):
-                    # Descriptor-bound clear of directory contents while keeping the user-owned top dir intact.
+                    # Descriptor-bound clear of directory contents via atomic rename-aside while keeping
+                    # the user-owned top dir inode intact (and holding Cargo .package-cache flocks for cargo-home*).
                     bc_name = bc_item['rel']
                     if bc_name not in BUILD_CACHE_DIR_NAMES:
                         errors.append(f'refusing unexpected build_cache name: {bc_name!r}')
@@ -6003,6 +6987,7 @@ def run_host_agent(payload: dict) -> dict:
                     except OSError as error:
                         errors.append(f'{bc_target}: {error}')
                         continue
+                    cargo_lock_fds: list[int] = []
                     try:
                         bc_stat = os.fstat(bc_fd)
                         expected_ino = approved_inodes.get(str(bc_target))
@@ -6015,6 +7000,16 @@ def run_host_agent(payload: dict) -> dict:
                         if atime_err:
                             kept_out.append({**bc_item, 'reasons': [f'rechecked:{atime_err}']})
                             continue
+                        own_cargo_lock_inodes: set[int] = set()
+                        if _is_cargo_home_store(bc_name):
+                            cargo_lock_fds, own_cargo_lock_inodes, cargo_lock_reason = (
+                                _acquire_cargo_package_cache_locks(
+                                    bc_fd, bc_name, expected_dev=bc_stat.st_dev, hold=True,
+                                )
+                            )
+                            if cargo_lock_reason:
+                                kept_out.append({**bc_item, 'reasons': [f'rechecked:{cargo_lock_reason}']})
+                                continue
                         fresh_bc = Candidate(bc_target, 'build_cache')
                         scan_fd(
                             fresh_bc, cutoff,
@@ -6030,8 +7025,38 @@ def run_host_agent(payload: dict) -> dict:
                         ):
                             kept_out.append({**bc_item, 'reasons': ['rechecked:used_again']})
                             continue
-                        if fresh_bc.inodes & held_lock_inodes():
+                        if (fresh_bc.inodes & held_lock_inodes()) - own_cargo_lock_inodes:
                             kept_out.append({**bc_item, 'reasons': ['rechecked:holds_locked_file']})
+                            continue
+
+                        # Final pre-rename Docker mount + /proc re-check right AFTER Cargo locks and
+                        # scan_fd (which can take seconds on a large idle store) and immediately BEFORE
+                        # creating any trash dir or performing the very first rename-aside.
+                        real.cache_clear()
+                        pre_rename_mounts, prm_err = _query_live_docker_mounts(
+                            docker_bin=docker_bin, require_docker=require_docker,
+                        )
+                        if pre_rename_mounts is None:
+                            return _abort_result(f'docker_unavailable_mid_build_caches: {prm_err}')
+                        prm_r = _mount_protection_reason(bc_target, pre_rename_mounts)
+                        if prm_r:
+                            kept_out.append({**bc_item, 'reasons': [f'rechecked:{prm_r}']})
+                            continue
+                        pre_rename_proc_busy, pre_rename_proc_unknown = _proc_check_target(
+                            bc_target, cache_root=real_root, ignore_pids=None,
+                        )
+                        if pre_rename_proc_unknown:
+                            sample = ', '.join(
+                                f'{p["pid"]}:{p["comm"]}' for p in pre_rename_proc_unknown[:4]
+                            )
+                            return _abort_result(f'unreadable_user_processes_mid_build_caches: {sample}')
+                        if pre_rename_proc_busy:
+                            kept_out.append({**bc_item, 'reasons': [f'rechecked:{pre_rename_proc_busy}']})
+                            continue
+
+                        cur_bc = os.lstat(bc_name, dir_fd=bc_root_fd)
+                        if not stat.S_ISDIR(cur_bc.st_mode) or not _same_inode(cur_bc, bc_stat):
+                            kept_out.append({**bc_item, 'reasons': ['rechecked:entry_replaced_before_deletion']})
                             continue
 
                         intent_row = {
@@ -6057,7 +7082,15 @@ def run_host_agent(payload: dict) -> dict:
                         bc_status = 'removed'
                         bc_err = ''
                         try:
-                            _clear_dir_fd(bc_fd, os.getuid(), expected_dev=bc_stat.st_dev)
+                            _clear_build_cache_dir_atomic(
+                                bc_root_fd,
+                                bc_root_stat,
+                                bc_fd,
+                                bc_stat,
+                                bc_name,
+                                os.getuid(),
+                                release_locks=cargo_lock_fds,
+                            )
                         except OSError as error:
                             bc_status = 'error'
                             bc_err = f'{bc_target}: {error}'
@@ -6101,6 +7134,12 @@ def run_host_agent(payload: dict) -> dict:
                         else:
                             errors.append(bc_err)
                     finally:
+                        while cargo_lock_fds:
+                            lfd = cargo_lock_fds.pop()
+                            try:
+                                os.close(lfd)
+                            except OSError:
+                                pass
                         os.close(bc_fd)
             finally:
                 os.close(bc_root_fd)
@@ -6130,14 +7169,15 @@ def run_host_agent(payload: dict) -> dict:
             'host_audit_rows': host_audit_rows,
             'totals': {
                 'reclaimable_containers': len(reclaimable_containers),
-                'reclaimable_paths': len(fs_reclaimable) + len(bc_reclaimable),
+                'reclaimable_paths': len(fs_reclaimable) + len(bc_reclaimable) + trash_reclaimable_count,
                 'reclaimable_build_caches': len(bc_reclaimable),
                 'reclaimable_bytes': (
                     sum(c.allocated for c in fs_reclaimable)
                     + sum(int(b.get('bytes', 0)) for b in bc_reclaimable)
+                    + trash_reclaimable_bytes
                 ),
                 'kept_containers': len(kept_containers),
-                'kept_paths': len(fs_kept) + len(bc_kept),
+                'kept_paths': len(fs_kept) + len(bc_kept) + trash_kept_count,
                 'removed_containers': removed_containers,
                 'removed_paths': removed_paths,
                 'removed_build_caches': removed_build_caches,
