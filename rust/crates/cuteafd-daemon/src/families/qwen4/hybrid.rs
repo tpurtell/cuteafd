@@ -273,9 +273,9 @@ impl Opened {
         let whole_package = |args: &EngineArgs, catalog: &OfficialV41Catalog| if moe {
             cuteafd_loader::placement::rtx_onboard::exl3_rank_package(catalog, Some(&args.manifest), 1)
         } else { whole_package(args, catalog) };
-        // Native MTP and Spark ranks are refused for MC EXL3 experts at admission (#610 follow-ups).
-        ensure!(!moe || (admitted.draft_budget == 0 && args.mtp == 0),
-            "Qwen4 MoE native MTP is not run with MC EXL3 routed experts");
+        // MC native MTP (#615): the admitted whole owner on rank 0 exactly when --mtp asks for it.
+        ensure!(!moe || (admitted.draft_budget > 0) == (args.mtp > 0),
+            "Qwen4 MoE MC MTP admission ({} B) disagrees with --mtp {}", admitted.draft_budget, args.mtp);
         let gpus = devices.len();
         ensure!((1..=2).contains(&gpus) && streams.len() == gpus, "Qwen hybrid device/stream owners differ");
         let source = args.experts_snapshot.as_deref().unwrap_or(&args.snapshot);
@@ -289,7 +289,7 @@ impl Opened {
                 None => None,
             }
         } else { None };
-        let serial = if gpus == 1 && catalog.exl3().is_some() && admitted.draft_budget > 0 {
+        let serial = if !moe && gpus == 1 && catalog.exl3().is_some() && admitted.draft_budget > 0 {
             let package = whole_package(args, catalog)?;
             let directories = cuteafd_core::Exl3RowPolicy::for_geometry(cuteafd_core::ExpertGeometry::QWEN4)
                 .capacities(rows)?.into_iter().map(|capacity| package.join(format!("m{capacity}"))).collect::<Vec<_>>();
@@ -373,7 +373,19 @@ impl Opened {
                 ranks, pair, self.cfg.hidden, self.cfg.topk, rows, decode_rows,
                 catalog.exl3().is_some() && !geometry.exl3_bf16_input(), if moe { "qwen4moe" } else { "qwen4" })?)))
         };
-        let mtp = if let Some(serial) = serial {
+        let mtp = if moe && admitted.draft_budget > 0 {
+            // The MTP layer's K4 experts (draft stage 0) run whole on rank 0 at every topology,
+            // as the FP8 MTP set does: their own arena and A16 workspace over the full-width
+            // rtx-tp1 exports, on the owner-zero stream the engine runs MTP on.
+            let package = whole_package(args, catalog)?;
+            let weights = rtx::exl3::Exl3Tp2Weights::draft(devices[0], catalog, &package, 0, rows,
+                admitted.draft_budget, None)?;
+            ensure!(weights.layers() == [self.cfg.layers], "Qwen4 MoE MTP experts must bind layer {}", self.cfg.layers);
+            use cuteafd_loader::plan::family::Family;
+            Some(engine::MtpExperts::Whole(rtx::pair::Whole::with_combine(&self.library, devices[0].id,
+                Box::new(weights.execution()?), self.cfg.hidden, rows,
+                cuteafd_loader::plan::families::qwen4_moe::QWEN4_MOE.whole_expert_combine())?))
+        } else if let Some(serial) = serial {
             let package = whole_package(args, catalog)?;
             let draft_weight = catalog.exl3().context("Qwen EXL3 draft headers")?
                 .residency(cuteafd_loader::V41Exl3Layer::Dspark(0), 1, 0)?.device_arena_layout()?.1;

@@ -299,7 +299,7 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
             Publication::Fp8 => recipe,
             Publication::Exl3 => recipe.with_exl3_experts(Exl3Experts::read(input.expert_catalog()?,
                 opts.workspace_manifest.as_deref(), cfg.layers, gpus, shape.prefill_rows.max(shape.decode_rows),
-                opts.fitq_prefill)?)?,
+                opts.fitq_prefill, shape.mtp)?)?,
         };
         let recipe = match &drafter_config {
             Some(config) => {

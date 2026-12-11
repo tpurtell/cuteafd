@@ -132,8 +132,10 @@ impl Family for Qwen4Moe {
                     run per-expert EXL3 K4 (MCG, MUL1 or FITQ) on the exl3-qwen4moe packages.")
             ),
             Component::Speculator | Component::SpeculatorExpert => (
-                "native MTP layer (layer-0 BF16 core + 256 FP8 E4M3 128x128 FP32-scaled routed experts) outside the official contract".to_string(),
-                format!("Qwen4 MoE native MTP accepts the 29 BF16 layer-0 dense tensors and 256 {PACKAGE} routed experts on mtp.layers.0."),
+                "native MTP layer (layer-0 BF16 core + 256 routed experts in the publication's expert storage) \
+                    outside the official or MC contract".to_string(),
+                format!("Qwen4 MoE native MTP accepts the 29 BF16 layer-0 dense tensors and 256 routed experts on \
+                    mtp.layers.0: {PACKAGE} in the official FP8 release, the target's EXL3 K4 codebook in an MC quant."),
             ),
             Component::Vision => (
                 "Qwen resident BF16 ViT with native-id M-RoPE".to_string(),
@@ -241,8 +243,6 @@ impl FamilyModel for Model {
                 require(operand.is_plain(&[Encoding::Bf16]) && operand.logical == shape, ||
                     format!("{stem} needs BF16 {shape:?}, found {}", describe(operand)))
             }
-            Component::SpeculatorExpert if self.publication == Publication::Exl3 => Err(
-                "Qwen4 MoE native MTP is not run with MC EXL3 routed experts yet; speculate with DFlash2".into()),
             Component::SpeculatorExpert => {
                 if self.cfg.mtp_layers != 1 {
                     return Err(format!("Qwen4 MoE native MTP requires exactly 1 MTP layer, found {}", self.cfg.mtp_layers));
@@ -250,8 +250,12 @@ impl FamilyModel for Model {
                 let shape = mtp_expert_shape(&self.cfg, stem)
                     .ok_or_else(|| format!("{stem} is not a Qwen4 MoE layer-0 native MTP routed expert"))?;
                 require(operand.logical == shape, || format!("MTP experts are {shape:?}, found {}", describe(operand)))?;
-                require(operand.is_fp8_block(128, &[ScaleEncoding::F32]), ||
-                    format!("{PACKAGE} MTP runs E4M3 with FP32 128x128 scales; found {}", describe(operand)))
+                match self.publication {
+                    Publication::Fp8 => require(operand.is_fp8_block(128, &[ScaleEncoding::F32]), ||
+                        format!("{PACKAGE} MTP runs E4M3 with FP32 128x128 scales; found {}", describe(operand))),
+                    // The MTP layer's experts run whole on RTX rank 0 from the target's package (#615).
+                    Publication::Exl3 => mc_routed_tiers(operand, "MC native MTP experts"),
+                }
             }
             Component::Vision => {
                 let shape = vision_shape(stem, self.cfg.hidden)
@@ -266,14 +270,7 @@ impl FamilyModel for Model {
                 match self.publication {
                     Publication::Fp8 => require(operand.is_fp8_block(128, &[ScaleEncoding::F32]), ||
                         format!("{PACKAGE} runs E4M3 with FP32 128x128 scales; found {}", describe(operand))),
-                    Publication::Exl3 => {
-                        use crate::formats::exl3_storage::Exl3Codebook::Fitq;
-                        // The routed tiers the qwen4moe packages decode: k45 (MCG, MUL1), k46 (FITQ).
-                        require(matches!(operand.exl3_codebook(), Some((4 | 5, codebook)) if codebook != Fitq)
-                            || matches!(operand.exl3_codebook(), Some((4 | 6, Fitq))), || format!(
-                            "MC routed experts run EXL3 K4/K5 MCG or MUL1 (qwen4moe:exl3-k45[-mul1]) or K4/K6 \
-                             FITQ (qwen4moe:exl3-k46-fitq); found {}", describe(operand)))
-                    }
+                    Publication::Exl3 => mc_routed_tiers(operand, "MC routed experts"),
                 }
             }
             // Compact core views store trellis projections the BF16 coordinator programs cannot run.
@@ -372,6 +369,15 @@ fn mtp_dense_shape(cfg: &Qwen4Config, stem: &str) -> Option<Vec<usize>> {
 }
 
 /// Exact shapes for layer-0 native MTP routed experts (`mtp.layers.0.mlp.experts.{e}.{gate,up,down}_proj`).
+/// The routed tiers the qwen4moe packages decode: k45 (MCG, MUL1), k46 (FITQ).
+fn mc_routed_tiers(operand: &QuantOperand, what: &str) -> Result<(), String> {
+    use crate::formats::exl3_storage::Exl3Codebook::Fitq;
+    require(matches!(operand.exl3_codebook(), Some((4 | 5, codebook)) if codebook != Fitq)
+        || matches!(operand.exl3_codebook(), Some((4 | 6, Fitq))), || format!(
+        "{what} run EXL3 K4/K5 MCG or MUL1 (qwen4moe:exl3-k45[-mul1]) or K4/K6 FITQ (qwen4moe:exl3-k46-fitq); \
+         found {}", describe(operand)))
+}
+
 fn mtp_expert_shape(cfg: &Qwen4Config, stem: &str) -> Option<[usize; 2]> {
     let rest = stem.strip_prefix("mtp.layers.0.mlp.experts.")?;
     let (expert_str, proj) = rest.split_once('.')?;

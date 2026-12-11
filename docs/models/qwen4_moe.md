@@ -103,9 +103,14 @@ with `ATTENTION_PLACEMENT=layers`, all experts local, no Sparks
 [max](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-max.config),
 [FITQ](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-max.config)).
-Native MTP does not run with EXL3 experts yet: use the default external
-DFlash2 drafter or `SPECULATOR=off`. `k8-compact` and `k6-compact` core views
-are milestone 2 and are refused at startup until then.
+The default speculator stays the external DFlash2 drafter (on the FP8
+release it beats native MTP: C1 509 vs 372 tok/s). `SPECULATOR=mtp` runs
+native MTP (#615): the BF16 MTP core plus the MTP layer's K4 experts
+(`mtp.layers.0.mlp.experts.*`, the target's codebook) as one whole EXL3 owner
+on RTX 0 at both layouts, over the package's `rtx-tp1` exports with its own
+A16 workspace. A quant without EXL3 MTP experts serves only DFlash2 or
+`SPECULATOR=off`. `k8-compact` and `k6-compact` core views are milestone 2
+and are refused at startup until then.
 
 ## Changelog
 

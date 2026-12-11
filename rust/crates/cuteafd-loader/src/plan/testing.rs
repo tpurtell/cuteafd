@@ -2677,11 +2677,19 @@ pub fn exl3_codebook(name: &str, n: usize, k: usize, bits: usize, codebook: &str
 /// trellis over the keep-list). Headers only: payloads are sparse holes.
 pub fn write_qwen4_moe_mc_snapshot(dir: &Path, codebook: &'static str) {
     header_templates::snapshot(dir, &format!("qwen4-moe-mc-{codebook}-v1"), |dir| {
-        write_qwen4_moe_mc_snapshot_uncached(dir, codebook)
+        write_qwen4_moe_mc_snapshot_uncached(dir, codebook, true)
     });
 }
 
-fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str) {
+/// [`write_qwen4_moe_mc_snapshot`] without the native MTP layer's routed experts (its BF16
+/// dense core stays): a quant that can serve only SPECULATOR=off or DFlash2 (#615).
+pub fn write_qwen4_moe_mc_snapshot_without_mtp_experts(dir: &Path, codebook: &'static str) {
+    header_templates::snapshot(dir, &format!("qwen4-moe-mc-{codebook}-no-mtp-experts-v1"), |dir| {
+        write_qwen4_moe_mc_snapshot_uncached(dir, codebook, false)
+    });
+}
+
+fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, mtp_experts: bool) {
     use crate::families::qwen4::{Qwen4Attention, Qwen4Config};
     let config = qwen4_moe_mc_config(codebook);
     let cfg = Qwen4Config::from_moe_hf(&config).expect("qwen4_moe geometry");
@@ -2730,7 +2738,7 @@ fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str) {
                 }
                 tensors.push(t(name, "BF16", &shape));
             }
-            for expert in 0..cfg.experts {
+            for expert in (0..cfg.experts).filter(|_| mtp_experts || root != "mtp") {
                 for (proj, n, k) in [("gate", i, h), ("up", i, h), ("down", h, i)] {
                     tensors.extend(exl3_codebook(&format!("{stem}.mlp.experts.{expert}.{proj}_proj"), n, k, 4, codebook));
                 }

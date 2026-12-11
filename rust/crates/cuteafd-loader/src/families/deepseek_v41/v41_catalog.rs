@@ -1506,7 +1506,8 @@ fn read_qwen4_expert_catalog(snapshot: &Path, config: &serde_json::Value,
 /// Qwen4-35B-A3B (qwen4_moe) MC quants' routed experts (#610): 40 layers of 256 per-expert
 /// EXL3 projections (`model.language_model.layers.{L}.mlp.experts.{E}.{gate,up,down}_proj`),
 /// uniform K4 MCG or MUL1 (`qwen4moe:exl3-k45[-mul1]`) or FITQ (`qwen4moe:exl3-k46-fitq`).
-/// The native MTP layer's experts are not a routed owner. The official FP8 release's
+/// The native MTP layer's experts (`mtp.layers.0.mlp.experts.*`, same codebook) are draft
+/// stage 0, run whole on RTX rank 0 (#615). The official FP8 release's
 /// experts are the unit-major `qwen4moe:fp8` sets (`moe_experts::mount::ExpertSources`).
 fn read_qwen4_moe_expert_catalog(snapshot: &Path, config: &serde_json::Value,
     checkpoint: Option<&crate::plan::Checkpoint>) -> Result<OfficialV41Catalog> {

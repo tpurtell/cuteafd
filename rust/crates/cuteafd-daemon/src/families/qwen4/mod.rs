@@ -1366,8 +1366,6 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
                     ensure!(args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original,
                         "CORE_VIEW={} is not executed for Qwen4 MoE MC quants yet (#610 milestone 2); serve \
                          CORE_VIEW=original", args.core_view.name());
-                    ensure!(args.mtp == 0, "Qwen4 MoE native MTP is not run with MC EXL3 routed experts; set \
-                        SPECULATOR=off or DFlash2");
                     (cuteafd_core::ExpertGeometry::QWEN4_MOE, None)
                 }
             }
@@ -1923,7 +1921,7 @@ impl Opened {
         let recipe = match &self.experts {
             Some(catalog) => recipe.with_exl3_experts(moe_plan::Exl3Experts::read(catalog, Some(&args.manifest),
                 self.cfg.layers, devices.len(), plan.shape.prefill_rows.max(plan.shape.decode_rows),
-                args.fitq_prefill)?)?,
+                args.fitq_prefill, plan.shape.mtp)?)?,
             None => recipe,
         };
         let recipe = match &draft_config {
@@ -2231,7 +2229,8 @@ impl Opened {
             moe_layers: exec.exl3.is_none().then(|| onboard_layers.to_vec()),
             moe_experts: exec.exl3.is_none().then(|| admitted_experts.clone()),
             spark_sessions: spark_sessions.map(|sessions| sessions.to_vec()),
-            draft_budget: 0,
+            // An MC checkpoint's native MTP routed owner (arena plus workspace) on rank 0.
+            draft_budget: exec.exl3_mtp.as_ref().map_or(Ok(0), |mtp| usize::try_from(mtp.budget))?,
         };
         let raw_streams: Vec<_> = streams.iter().map(|s| s.raw).collect();
         let program_refs: Vec<_> = programs.iter().collect();

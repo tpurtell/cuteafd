@@ -241,8 +241,9 @@ impl Qwen4MoeFp8 {
 /// stores them (the PLE table as 128 unscaled E4M3 shards with one BF16 scale, the only
 /// layout `qwen4moe_ple_fp8` reads), plus K4 EXL3 routed experts per expert and projection
 /// (`model.language_model.layers.{L}.mlp.experts.{E}.{gate,up,down}_proj.*`). The routed
-/// trellis storage itself is validated by the expert catalog; the native MTP layer's own
-/// routed experts are inventoried but not run (#610 follow-up).
+/// trellis storage itself is validated by the expert catalog. The native MTP layer's own
+/// routed experts (`mtp.layers.0.mlp.experts.*`) take the same per-expert EXL3 check and run
+/// whole on RTX rank 0 from the target's package (#615).
 #[derive(Debug)]
 pub struct Qwen4MoeMc {
     pub geometry: Qwen4Config,
@@ -510,7 +511,11 @@ impl Headers<'_> {
     fn experts(&mut self, root: &str, cfg: &Qwen4Config, mtp: bool) -> Result<u64, InventoryError> {
         match self.routed {
             Publication::Fp8 => self.fp8_experts(root, cfg),
-            Publication::Exl3 if mtp => Ok(self.consume_prefix(&format!("{root}.mlp.experts."))),
+            // The MTP layer's experts run on the target's EXL3 package when stored as EXL3 (the
+            // MC contract, #615); other storage stays readable for SPECULATOR=off or DFlash2,
+            // and the plan's SpeculatorExpert contract refuses native MTP over it.
+            Publication::Exl3 if mtp && self.checkpoint.header(&format!("{root}.mlp.experts.0.gate_proj.trellis"))
+                .is_none() => Ok(self.consume_prefix(&format!("{root}.mlp.experts."))),
             Publication::Exl3 => self.exl3_experts(root, cfg),
         }
     }
@@ -558,7 +563,7 @@ impl Headers<'_> {
         Ok(bytes)
     }
 
-    /// Consume every header under `prefix` (the MTP layer's routed experts, not run).
+    /// Consume every header under `prefix` (MTP routed experts outside EXL3, never run).
     fn consume_prefix(&mut self, prefix: &str) -> u64 {
         let checkpoint = self.checkpoint;
         let mut bytes = 0;
