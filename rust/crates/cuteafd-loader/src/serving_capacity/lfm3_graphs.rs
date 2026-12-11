@@ -3,6 +3,7 @@ use super::decode_graph_buckets::{BucketReason, BucketsMode};
 use crate::families::lfm3::{cache::KvFormats, programs};
 use crate::placement::graph_reserve::{self, Error, GraphFamily, Resolved, WorkingSet};
 use crate::placement::inventory::ProgramEntry;
+use crate::placement::planner::Refusal;
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -82,25 +83,34 @@ impl Selection {
         !self.live_programs.is_empty()
     }
 
-    /// Auto retries below the calibrated context using the ordinary mode.
+    /// Auto retries with padded graphs on a capacity refusal or short pool.
     /// The caller rebuilds admission inputs that depend on the selection.
     pub fn solve<T>(
         self,
         launch: &Launch,
         mut solve: impl FnMut(&Self) -> Result<(u64, T)>,
     ) -> Result<(Self, T)> {
-        let (pool, plan) = solve(&self)?;
-        if self.live() && pool < launch.context {
-            ensure!(
-                launch.requested != BucketsMode::On,
-                "LFM3 live decode requires a KV pool for the measured context"
-            );
-            let padded = padded(launch)?;
-            let (_, plan) = solve(&padded)?;
-            return Ok((padded, plan));
+        let auto_live = self.live() && launch.requested == BucketsMode::Auto;
+        match solve(&self) {
+            Ok((pool, plan)) if !self.live() || pool >= launch.context => return Ok((self, plan)),
+            Ok(_) if !auto_live => anyhow::bail!("LFM3 live decode requires a KV pool for the measured context"),
+            Err(error) if !auto_live || !capacity_refusal(&error) => return Err(error),
+            _ => {}
         }
-        Ok((self, plan))
+        let padded = padded(launch)?;
+        let (_, plan) = solve(&padded)?;
+        Ok((padded, plan))
     }
+}
+
+fn capacity_refusal(error: &anyhow::Error) -> bool {
+    // The planner emits FullContextShortfall for a memory-derived pool floor
+    // or a typed capacity limit. PoolBelowContext describes an invalid pin.
+    matches!(
+        error.downcast_ref::<Refusal>(),
+        Some(Refusal::Capacity { .. } | Refusal::PoolExceedsMemoryBound { .. }
+            | Refusal::FullContextShortfall { .. })
+    )
 }
 
 fn shape_reason(launch: &Launch) -> Option<BucketReason> {
@@ -238,19 +248,22 @@ mod tests {
         }
     }
 
+    fn measured_selection() -> Selection {
+        Selection {
+            reserves: (0..2)
+                .map(|rank| graph_reserve::current_working_set(rank, live_working_set(rank)).unwrap())
+                .collect(),
+            live_programs: vec!["lfm3_tp2_ffn_live".into()],
+        }
+    }
+
     #[test]
     fn short_measured_pool_retries_auto_once_and_refuses_explicit_live() {
         cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
             for mode in [BucketsMode::Auto, BucketsMode::On] {
                 let launch = measured_launch(mode);
-                let live = Selection {
-                    reserves: (0..2)
-                        .map(|rank| graph_reserve::current_working_set(rank, live_working_set(rank)).unwrap())
-                        .collect(),
-                    live_programs: vec!["lfm3_tp2_ffn_live".into()],
-                };
                 let mut attempts = Vec::new();
-                let plan = live.solve(&launch, |candidate| {
+                let plan = measured_selection().solve(&launch, |candidate| {
                     let reserve = candidate.reserves.iter().map(|rank| rank.bytes / MIB).collect::<Vec<_>>();
                     attempts.push((candidate.live(), reserve));
                     let pool = if candidate.live() { 32_768 } else { 65_536 };
@@ -266,6 +279,78 @@ mod tests {
                     assert_eq!(pool, 65_536);
                     assert_eq!(attempts, [(true, vec![218, 214]), (false, vec![130, 130])]);
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn auto_retries_typed_fit_refusals_once_and_keeps_errors_typed() {
+        use crate::placement::planner::{ContextRequirement, Phase};
+        cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
+            let capacity = Refusal::Capacity {
+                budget: "rtx0".into(), phase: Phase::Growth, required: 218, available: 200, owners: vec![],
+            };
+            let pool = Refusal::PoolExceedsMemoryBound { requested: CONTEXT, bound: 65_536 };
+            let shortfall = Refusal::FullContextShortfall {
+                context: CONTEXT, requirement: ContextRequirement::DefaultKvMin, tokens: 65_536,
+                limiting: Box::new(capacity.clone()),
+            };
+            for refusal in [capacity, pool, shortfall] {
+                for mode in [BucketsMode::Auto, BucketsMode::On] {
+                    let mut attempts = Vec::new();
+                    let plan = measured_selection().solve(&measured_launch(mode), |candidate| {
+                        attempts.push(candidate.live());
+                        if candidate.live() {
+                            return Err(anyhow::Error::from(refusal.clone()).context("admission"));
+                        }
+                        assert!(candidate.live_programs.is_empty());
+                        assert!(candidate.reserves.iter().all(|rank| rank.bytes == 130 * MIB));
+                        Ok((CONTEXT, ()))
+                    });
+                    if mode == BucketsMode::Auto {
+                        assert!(!plan.unwrap().0.live());
+                        assert_eq!(attempts, [true, false]);
+                    } else {
+                        assert_eq!(plan.err().unwrap().downcast_ref::<Refusal>(), Some(&refusal));
+                        assert_eq!(attempts, [true]);
+                    }
+                }
+            }
+
+            let mut attempts = Vec::new();
+            let result = measured_selection().solve::<()>(&measured_launch(BucketsMode::Auto), |candidate| {
+                attempts.push(candidate.live());
+                Err(Refusal::PoolExceedsMemoryBound { requested: CONTEXT, bound: 65_536 }.into())
+            });
+            assert_eq!(attempts, [true, false]);
+            assert!(result.err().unwrap().is::<Refusal>());
+        });
+    }
+
+    #[test]
+    fn auto_does_not_retry_invalid_or_unclassified_admission_errors() {
+        cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
+            let launch = measured_launch(BucketsMode::Auto);
+            let errors: [anyhow::Error; 7] = [
+                Refusal::InvalidFact("duplicate owner".into()).into(),
+                Refusal::InvalidPin("unsupported layout").into(),
+                Refusal::PoolBelowContext { tokens: 32_768, context: CONTEXT }.into(),
+                Refusal::MisalignedPool { tokens: 65_535, page_rows: 64 }.into(),
+                Refusal::Reconciliation(vec![]).into(),
+                Refusal::MissingExport {
+                    export: "lfm3_tp2_ffn_live".into(), geometry: "TP2".into(),
+                    context: CONTEXT, detail: "absent".into(),
+                }.into(),
+                anyhow::anyhow!("out of memory"),
+            ];
+            for expected in errors {
+                let message = expected.to_string();
+                let mut error = Some(expected);
+                let result = measured_selection().solve::<()>(&launch, |candidate| {
+                    assert!(candidate.live());
+                    Err(error.take().expect("invalid admission was retried"))
+                });
+                assert_eq!(result.err().unwrap().to_string(), message);
             }
         });
     }

@@ -250,8 +250,6 @@ fn capture_cycle(cycle: Cycle) -> bool {
     matches!(cycle, Cycle::Decode)
 }
 
-/// Opt-in peer diagnostics bake host issue ordinals and fault hooks fire on
-/// host pushes: both keep TP2 steps eager so neither goes stale in a replay.
 pub(super) fn reserve(ranks: usize, decode_graphs: bool) -> Result<Vec<Resolved>> {
     Ok((0..ranks)
         .map(|index| {
@@ -955,6 +953,30 @@ mod tests {
         assert_eq!(live_rows::live_count(), None);
 
         Ok(())
+    }
+
+    #[test]
+    fn decode_step_scopes_before_split_and_widens_after_tp1_replay() {
+        let (_, step) = include_str!("engine.rs").split_once("fn verify_and_head_with(").unwrap();
+        let (step, _) = step.split_once("fn run_phases(").unwrap();
+        let pos = |name| step.find(name).unwrap_or_else(|| panic!("missing {name}"));
+        let split = pos("self.exchange.as_ref()");
+        let header = pos("DecodeStepHeader::new(");
+        let scope = pos("live_rows::upload_then_scope(");
+        let upload = pos(".upload_header(");
+        assert!(header < scope && scope < upload && upload < split);
+        for call in ["DecodeStepHeader::new(", "live_rows::upload_then_scope(", ".upload_header("] {
+            assert_eq!(step.matches(call).count(), 1, "{call}");
+        }
+        assert!(!step.contains("live_rows::scope("));
+
+        let tp1 = pos("bank.run(");
+        let widen = pos(".live_widen(");
+        let tp1_end = pos("return Ok(out)");
+        let tp2 = pos("bank.run_pair(");
+        assert!(split < tp1 && tp1 < widen && widen < tp1_end && tp1_end < tp2);
+        assert_eq!(step.matches(".live_widen(").count(), 1);
+        assert!(!step[tp1_end..].contains("self.widen("));
     }
 
     /// A failed recording body fails the step (terminal submission) without

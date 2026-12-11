@@ -22,7 +22,8 @@ fn drop_peer_push_fault_armed_with(read: impl FnOnce() -> Option<String>) -> boo
         && read().and_then(|value| value.parse::<u32>().ok()).is_some_and(|nth| nth > 0)
 }
 
-/// Host-side peer hooks make the ordinary TP2 graph path ineligible.
+/// TP2 stays eager under host-side peer hooks. Graph replay would reuse baked
+/// diagnostic issue ordinals and bypass fault injection on host pushes.
 pub fn peer_graph_host_hooks() -> bool {
     peer_wait_diagnostics() || drop_peer_push_fault_armed()
 }
