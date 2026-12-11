@@ -250,6 +250,10 @@ def expert_targets(codecs):
     return tuple(codec if isinstance(codec, ExpertTarget) else ExpertTarget(codec.name, codec) for codec in codecs)
 
 
+def _stopped(stop):
+    return stop is not None and stop.is_set()
+
+
 def _empty_fit(experts, targets):
     return {expert: ({target.name: {} for target in targets}, {target.name: {} for target in targets}, {})
             for expert in experts}
@@ -259,13 +263,13 @@ def _empty_fit(experts, targets):
 def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffers, workspace, stop=None):
     """The raw Hessian of one stage of each expert, through the source weights of the stages before it.
 
-    Returns ``{expert: raw}`` (FP32 ``width**2`` each), or None once ``stop`` is set (checked between
-    experts)."""
+    Returns ``{expert: raw}`` (FP32 ``width**2`` each), or None once ``stop`` is set (checked before
+    each expert and after the last)."""
     from .calibrate import raw_hessian
     device = bank.inputs.device
     raws = {}
     for expert in experts:
-        if stop is not None and stop.is_set():
+        if _stopped(stop):
             return None
         if not set(parts) <= weights[expert].keys():
             raise ValueError("expert source weights differ from the declared stages")
@@ -282,18 +286,18 @@ def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffe
             raise ValueError(f"routed expert Hessian needs at least {contract.min_expert_rows} effective rows")
         raws[expert] = raw
         del raw
-    return raws
+    return None if _stopped(stop) else raws
 
 
 @torch.inference_mode()
 def encode_stage(experts, weights, raws, parts, fitted, *, spec, math, targets, device, stop=None):
     """Encode one stage of a group for every target, one ``encode_many`` call per target, so same-shape
     projections reach the fork together. Fills ``fitted`` and empties ``raws``. Returns False once
-    ``stop`` is set (checked between targets)."""
+    ``stop`` is set (checked before each target and after the last)."""
     jobs = [(expert, part) for expert in experts for part in parts]
     try:
         for target in targets:
-            if stop is not None and stop.is_set():
+            if _stopped(stop):
                 return False
             bits = spec.bits if target.bits is None else target.bits
             if not target.codec.supports(bits):
@@ -307,7 +311,7 @@ def encode_stage(experts, weights, raws, parts, fitted, *, spec, math, targets, 
                                           packed, record)
                 fitted[expert][0][target.name][part], fitted[expert][1][target.name][part] = packed, record
             del encoded
-        return True
+        return not _stopped(stop)
     finally:
         raws.clear()
 
@@ -328,13 +332,14 @@ def fit_group(bank, experts, weights, *, spec, math, codecs, contract, buffers, 
     and released, so at most one stage's Hessians are held: ``len(experts) * width**2 * 4`` bytes
     for the widest stage input. Returns, in expert order,
     ``[(expert, (packed by target and part, metrics by target and part, Hessian witnesses))]``,
-    or None once ``stop`` is set (checked between experts, stages and targets).
+    or None once ``stop`` is set (checked on entry, between experts, stages and targets, and before
+    returning).
     """
+    if _stopped(stop):
+        return None
     targets = expert_targets(codecs)
     fitted = _empty_fit(experts, targets)
-    if not targets:
-        return [(expert, fitted[expert]) for expert in experts]
-    for stage, parts in enumerate(spec.stages):
+    for stage, parts in enumerate(spec.stages if targets else ()):
         raws = capture_stage(bank, experts, weights, stage, parts, math=math, contract=contract, buffers=buffers,
                              workspace=workspace, stop=stop)
         if raws is None:
@@ -344,7 +349,7 @@ def fit_group(bank, experts, weights, *, spec, math, codecs, contract, buffers, 
         if not encode_stage(experts, weights, raws, parts, fitted, spec=spec, math=math, targets=targets,
                             device=bank.inputs.device, stop=stop):
             return None
-    return [(expert, fitted[expert]) for expert in experts]
+    return None if _stopped(stop) else [(expert, fitted[expert]) for expert in experts]
 
 
 @torch.inference_mode()
@@ -358,7 +363,7 @@ def replay_expert(bank, expert, weights, *, math, buffers, workspace):
 
 
 def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers, commit, reducer, device,
-               witness=False, progress=None):
+               witness=False, progress=None, stop=None):
     """Fit expert groups on ``workers`` slot threads; commit and replay them strictly in order.
 
     ``units`` are the read units of the groups, in order (one unit per group of
@@ -366,7 +371,8 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
     releases it once its weights are on the device. ``commit(group, results)``
     receives ``[(expert, (packed, metrics, witnesses))]`` with packed and metrics by codebook;
     the committer then replays the group's source experts into ``reducer``. With no codecs
-    nothing is fit and the groups are only replayed.
+    nothing is fit and the groups are only replayed. ``stop`` (an Event, also set by any failure)
+    cancels the pass: once it is set no group is dispatched, published or committed.
     """
     groups = [list(range(start, min(start + spec.group_size, spec.count)))
               for start in range(0, spec.count, spec.group_size)]
@@ -374,7 +380,8 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
         raise ValueError("the read plan has a different number of expert groups than the layer")
     workers = max(1, min(int(workers), len(groups)))
     device = torch.device(device)
-    done, failure, stop = queue.Queue(), [], threading.Event()
+    done, failure = queue.Queue(), []
+    stop = threading.Event() if stop is None else stop
     free_slots = queue.Queue()
     for slot in range(workers):
         free_slots.put(slot)
@@ -391,7 +398,7 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
                                     targets=targets, device=device, stop=stop)
             # On the device the encode runs on this thread's quant stream, after the capture's event.
             finished = _on_stream(device, ready, run) if device.type == "cuda" else run()
-            if finished and final:
+            if finished and final and not stop.is_set():
                 done.put((index, [(expert, fitted[expert], native.pop(expert)) for expert in groups[index]]))
         except BaseException as error:
             failure.append(error)
@@ -415,6 +422,8 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
                                   for part, value in math.weights(lease.tensors, expert).items()}
             lease.release(after=h2d_event(device))
             lease = None
+            if stop.is_set():
+                return
             fitted = _empty_fit(groups[index], targets)
             if not targets:
                 done.put((index, [(expert, fitted[expert], native.pop(expert)) for expert in groups[index]]))
@@ -458,6 +467,8 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
                     return
                 pending[item[0]] = item[1]
                 while expected in pending:
+                    if stop.is_set():
+                        return
                     results = pending.pop(expected)
                     commit(expected, [(expert, fitted) for expert, fitted, _ in results])
                     if buffers is None:
@@ -484,7 +495,7 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
                     slot = free_slots.get(timeout=0.05)
                 except queue.Empty:
                     pass
-            if slot is None:
+            if slot is None or stop.is_set():
                 break
             try:
                 lease = prefetcher.take(unit.id)

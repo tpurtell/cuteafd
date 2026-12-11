@@ -331,7 +331,7 @@ def traced_group(log, on_capture=None, stop=None, codecs=None):
     weights = {expert: math.weights(tensors, expert) for expert in experts}
     math.owners = weights
     buffers, workspace = encode.GatherBuffers.allocate(spec, "cpu"), math.workspace("cpu")
-    return encode.fit_group(bank, experts, weights, spec=spec, math=math, codecs=codecs or (synthetic.Codec(),),
+    return encode.fit_group(bank, experts, weights, spec=spec, math=math, codecs=(synthetic.Codec(),) if codecs is None else codecs,
                             contract=contract, buffers=buffers, workspace=workspace, stop=stop), experts
 
 
@@ -358,6 +358,37 @@ def test_a_set_stop_ends_a_group_between_expert_captures():
     stop.set()
     log.clear()
     assert traced_group(log, stop=stop)[0] is None and log == []
+
+
+def test_a_group_with_no_targets_honours_a_set_stop():
+    log, stop = [], threading.Event()
+    assert traced_group(log, codecs=())[0] is not None
+    stop.set()
+    for codecs in ((), (synthetic.Codec(),)):
+        assert traced_group(log, stop=stop, codecs=codecs)[0] is None
+    assert log == []
+
+
+@pytest.mark.parametrize("codecs", [(), (synthetic.Codec(),)], ids=["replay-only", "encode"])
+def test_a_cancelled_pass_publishes_and_commits_nothing(codecs):
+    """A stop set while the first group's weights are read (after its lease is taken): no group is
+    published, committed or replayed, with or without codecs, and every lease taken is returned."""
+    bank, math, tensors, spec, units = routed_layer()
+    stop, commits = threading.Event(), []
+    original = math.weights
+
+    def weights(leased, expert):
+        stop.set()
+        return original(leased, expert)
+    math.weights = weights
+    leases, reducer = Leases(tensors), bank.reducer()
+    encode.fit_groups(bank, spec, math, units, leases, codecs=codecs,
+                      contract=calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10",
+                                                         min_expert_rows=64),
+                      workers=2, commit=lambda group, results: commits.append(group), reducer=reducer,
+                      device="cpu", stop=stop)
+    # A second slot may already hold the next lease when the stop is set; every lease taken is returned.
+    assert commits == [] and leases.taken[0] == "g0" and sorted(leases.released) == sorted(leases.taken)
 
 
 def test_the_next_group_is_captured_while_the_last_stage_of_a_group_encodes(monkeypatch):
