@@ -106,8 +106,13 @@ with `ATTENTION_PLACEMENT=layers`, all experts local, no Sparks
 [max](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-max.config),
 [FITQ](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-max.config)).
-Native MTP does not run with EXL3 experts yet: use the default external
-DFlash2 drafter or `SPECULATOR=off`. `k8-compact` and `k6-compact` store the
+The default speculator stays the external DFlash2 drafter (on the FP8
+release it beats native MTP: C1 509 vs 372 tok/s). `SPECULATOR=mtp` runs
+native MTP (#615) at `CORE_VIEW=original`: the BF16 MTP core plus the MTP
+layer's K4 experts (`mtp.layers.0.mlp.experts.*`, the target's codebook) as one
+whole EXL3 owner on RTX 0 at both layouts, over the package's `rtx-tp1` exports
+with its own A16 workspace. A quant without EXL3 MTP experts, or whose routed
+package does not decode their width, serves only DFlash2 or `SPECULATOR=off`. `k8-compact` and `k6-compact` store the
 whole core keep-list (`lm_head`; GDN `in_proj_qkv`/`in_proj_z`/`out_proj`;
 attention `q`/`k`/`v`/`index_qk`/`o_proj`; shared-expert `gate`/`up`/`down_proj`)
 as K8 or K6 trellis in the experts' codebook. Both views serve on 1 and 2 RTX
@@ -145,7 +150,8 @@ The second MCQ pass (#619) adds 2-bit quants of every codebook and one 3-bit
 FITQ point: `wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K2-MC`, `-MUL1-K2-MC`,
 `-FITQ-K2-MC` and `-FITQ-K3-MC`. Their target layers' routed experts are K2
 (MCG, MUL1) or FITQ SyAv t2/t3; the MTP layer's experts stay K4 and do not
-select the package. The routed packages are `exl3-qwen4moe-k23`,
+select the package, so native MTP over these quants is refused by name
+(the K2/K3 packages do not decode K4). The routed packages are `exl3-qwen4moe-k23`,
 `exl3-qwen4moe-k23-mul1` and `exl3-qwen4moe-k23-fitq` (one package for FITQ
 K2 and K3). FITQ SyAv decodes in the cooperative kernel and prefills on the
 warp-specialized kernel, with the same `m<capacity>-a8` siblings as FITQ K4, so

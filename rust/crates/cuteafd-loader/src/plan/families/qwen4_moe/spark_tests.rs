@@ -120,7 +120,7 @@ fn mc_spark_layouts_use_each_quants_own_package() -> anyhow::Result<()> {
         let (manifest, _) = build_union_program_kit(kit.path(), false)?;
         testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, tiers);
         let catalog = crate::read_expert_catalog_view(&CheckpointView::select(dir.path(), CoreView::Original)?)?;
-        let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2048, Default::default())?;
+        let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2048, Default::default(), false)?;
         assert_eq!((experts.package(), experts.tiers.as_slice()), (package.to_string(), &tiers[..]), "{label}");
         for sparks in [1usize, 2, 4] {
             let report = input.plan(&options(1, sparks, Some(0), &manifest))?;

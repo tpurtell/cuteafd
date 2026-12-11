@@ -1367,11 +1367,14 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
                 // fp8-compact converts the original BF16 keep-list to block FP8 at load and runs
                 // it through the shared native FP8 programs between the same stages (#613).
                 cuteafd_loader::families::qwen4::moe_fp8::Publication::Exl3 => {
-                    ensure!(args.mtp == 0, "Qwen4 MoE native MTP is not run with MC EXL3 routed experts; set \
-                        SPECULATOR=off or DFlash2");
+                    // Native MTP (#615) runs the MTP layer's EXL3 experts beside the BF16 original
+                    // core; the compact views' stage programs carry no MTP layer.
+                    ensure!(args.mtp == 0 || args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original,
+                        "Qwen4 MoE native MTP runs at CORE_VIEW=original only; CORE_VIEW={} serves DFlash2 or \
+                         SPECULATOR=off", args.core_view.name());
                     checkpoint = cuteafd_loader::plan::files::open_role_view(&view,
                         cuteafd_loader::plan::files::ReadRole::Coordinator { local_experts: args.local_experts,
-                            speculator: false })?;
+                            speculator: args.mtp > 0 })?;
                     (cuteafd_core::ExpertGeometry::QWEN4_MOE, None)
                 }
             }
@@ -1939,7 +1942,7 @@ impl Opened {
         let recipe = match &self.experts {
             Some(catalog) => recipe.with_exl3_experts(moe_plan::Exl3Experts::read(catalog, Some(&args.manifest),
                 self.cfg.layers, devices.len(), plan.shape.prefill_rows.max(plan.shape.decode_rows),
-                args.fitq_prefill)?)?,
+                args.fitq_prefill, plan.shape.mtp)?)?,
             None => recipe,
         };
         let recipe = match compact {
@@ -2259,7 +2262,8 @@ impl Opened {
             moe_layers: exec.exl3.is_none().then(|| onboard_layers.to_vec()),
             moe_experts: exec.exl3.is_none().then(|| admitted_experts.clone()),
             spark_sessions: spark_sessions.map(|sessions| sessions.to_vec()),
-            draft_budget: 0,
+            // An MC checkpoint's native MTP routed owner (arena plus workspace) on rank 0.
+            draft_budget: exec.exl3_mtp.as_ref().map_or(Ok(0), |mtp| usize::try_from(mtp.budget))?,
         };
         let raw_streams: Vec<_> = streams.iter().map(|s| s.raw).collect();
         let program_refs: Vec<_> = programs.iter().collect();

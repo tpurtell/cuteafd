@@ -9,7 +9,7 @@ mod expert;
 
 pub use self::core::CorePrograms;
 pub use self::compact::{draft_head_rows, CompactCore};
-pub use self::exl3::{Exl3Experts, Exl3Rank};
+pub use self::exl3::{Exl3Experts, Exl3MtpOwner, Exl3Rank};
 pub use self::expert::{ExpertPrograms, RoleIdentity};
 
 /// Device byte size of Qwen4 MoE's deferred MTP draft token buffer (`64 * decode_rows * 4`).
@@ -229,6 +229,7 @@ struct MoeLoadGeometry {
     onboard_layers: Vec<usize>,
     experts: AdmittedMoeExperts,
     exl3: Option<super::experts::ExpertCandidate>,
+    exl3_mtp: Option<Exl3MtpOwner>,
 }
 
 /// Admitted execution descriptor derived mechanically from an admitted `QwenMoe` `ResolvedPlan`.
@@ -239,6 +240,8 @@ pub struct MoeExecution {
     pub experts: AdmittedMoeExperts,
     /// An MC checkpoint's admitted EXL3 routed owners (its FP8 `experts` sets are empty).
     pub exl3: Option<super::experts::ExpertCandidate>,
+    /// An MC checkpoint's admitted native MTP routed owner (whole on RTX rank 0, #615).
+    pub exl3_mtp: Option<Exl3MtpOwner>,
     pub host: QwenHost,
     pub mapped_placement: crate::formats::mapped_preload::MappedPlacement,
     pub embedding_home: EmbeddingHome,
@@ -1346,7 +1349,7 @@ impl<'a> QwenMoe<'a> {
     /// Price an MC checkpoint's routed experts as the shared EXL3 executor's owners (#610):
     /// the onboarded prefix on the 1 or 2 RTX coordinators (whole, or TP2 halves) and, with
     /// Spark ranks (#614), the rest on the Spark workers at an even world (1, 2 or 4: no compact
-    /// storage), with no native MTP (its EXL3 experts are not run yet).
+    /// storage); native MTP adds rank 0's whole MTP routed owner (#615).
     pub fn with_exl3_experts(mut self, experts: Exl3Experts) -> Result<Self> {
         let s = self.shape;
         ensure!(self.model.publication() == Publication::Exl3,
@@ -1360,7 +1363,8 @@ impl<'a> QwenMoe<'a> {
             // The K4 recipes exist (#614), but this contract charges no Spark-side owner yet.
             return Err(Exl3SparkUnpriced { package, sparks: s.sparks }.into());
         }
-        ensure!(!s.mtp, "Qwen4 MoE native MTP is not run with MC EXL3 routed experts; set SPECULATOR=off or DFlash2");
+        ensure!(experts.mtp.is_some() == s.mtp,
+            "Qwen4 MoE EXL3 MTP owner ({}) disagrees with the shape's native MTP ({})", experts.mtp.is_some(), s.mtp);
         ensure!(experts.ranks.len() == s.rtx && experts.layers == self.model.geometry().layers
             && experts.rows == s.prefill_rows.max(s.decode_rows),
             "Qwen4 MoE EXL3 owners differ from the admitted shape ({} ranks, {} layers, {} rows)",
@@ -1372,6 +1376,9 @@ impl<'a> QwenMoe<'a> {
     /// Price a split MC view's core owners ([`CompactCore`]: compact trellis #610, fp8-compact #613).
     pub fn with_compact_core(mut self, compact: CompactCore) -> Result<Self> {
         ensure!(self.model.split_core().is_some(), "split core owners need a compact or fp8-compact MC core view");
+        // The compact stage programs carry no MTP layer; native MTP (#615) runs at CORE_VIEW=original.
+        ensure!(!self.shape.mtp, "Qwen4 MoE compact core views run without native MTP; serve CORE_VIEW=original \
+            for SPECULATOR=mtp, or DFlash2");
         self.compact = Some(compact);
         Ok(self)
     }
@@ -2138,15 +2145,26 @@ impl<'a> QwenMoe<'a> {
             }
         }
         let experts = self.admitted_coordinator_experts(solved, local.len())?;
-        let exl3 = self.exl3.as_ref().map(|exl3| exl3.admitted(solved, local.len())).transpose()?;
+        let (exl3, exl3_mtp) = match &self.exl3 {
+            Some(exl3) => { let (target, mtp) = exl3.admitted(solved, local.len())?; (Some(target), mtp) }
+            None => (None, None),
+        };
+        // Native MTP's routed owner, whole on rank 0: the FP8 unit-major set, or the MC EXL3
+        // draft-stage arena (its residency identity stands in for a unit map).
         let draft_experts = experts.mtp.as_ref().map(|mtp| DraftExpertPlacement {
             mode: LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner },
             experts: ExecExpertHome::RtxWhole { gpu: 0 },
             layers: mtp.layers.clone(),
             arena_bytes: mtp.arena_bytes,
             unit_map_fingerprints: mtp.unit_map_fingerprints.clone(),
-        });
-        let movables = if experts.mtp.is_some() {
+        }).or_else(|| exl3_mtp.as_ref().map(|mtp| DraftExpertPlacement {
+            mode: LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner },
+            experts: ExecExpertHome::RtxWhole { gpu: 0 },
+            layers: vec![cfg.layers],
+            arena_bytes: mtp.arena.bytes() as u64,
+            unit_map_fingerprints: vec![mtp.arena.id().to_owned()],
+        }));
+        let movables = if draft_experts.is_some() {
             vec![(MovableId::Drafter, 0)]
         } else {
             Vec::new()
@@ -2191,7 +2209,7 @@ impl<'a> QwenMoe<'a> {
             items,
         };
         crate::placement::families::QWEN4_MOE.check(&placement)?;
-        Ok(MoeLoadGeometry { placement, owners, onboard_layers: local, experts, exl3 })
+        Ok(MoeLoadGeometry { placement, owners, onboard_layers: local, experts, exl3, exl3_mtp })
     }
 
     /// Extract and fail-closed verify every coordinator routed-expert owner (target
@@ -2345,7 +2363,8 @@ impl<'a> QwenMoe<'a> {
         }
 
         // Fail closed on any unexpected, missing, or foreign-rank MTP or coordinator expert arena.
-        ensure!(mtp.is_some() == s.mtp, "Qwen4 MoE MTP expert admission disagrees with shape.mtp");
+        // An MC checkpoint's MTP experts are the EXL3 owner `Exl3Experts::admitted` verifies.
+        ensure!(mtp.is_some() == (s.mtp && self.exl3.is_none()), "Qwen4 MoE MTP expert admission disagrees with shape.mtp");
         let actual_arenas: BTreeSet<(Location, String)> = solved
             .facts
             .allocations
@@ -2424,7 +2443,8 @@ impl<'a> QwenMoe<'a> {
     /// graph reserves are the same per-rank reserves `contract` charged before KV sizing.
     pub fn execution(&self, solved: &ResolvedPlan) -> Result<MoeExecution> {
         let s = self.shape;
-        let MoeLoadGeometry { placement, owners, onboard_layers: local, experts, exl3 } = self.load_geometry(solved)?;
+        let MoeLoadGeometry { placement, owners, onboard_layers: local, experts, exl3, exl3_mtp } =
+            self.load_geometry(solved)?;
         let cfg = &self.model.model.geometry;
         let table = &self.mapped_placement;
         let embedding_bytes = self.embedding_bytes;
@@ -2484,6 +2504,7 @@ impl<'a> QwenMoe<'a> {
             onboard_layers: local,
             experts,
             exl3,
+            exl3_mtp,
             host,
             mapped_placement: table.clone(),
             embedding_home: s.embedding_home,

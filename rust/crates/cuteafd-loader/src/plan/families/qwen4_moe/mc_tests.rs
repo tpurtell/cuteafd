@@ -2,7 +2,8 @@
 //! MUL1 and FITQ K4 experts (#610), MCG and MUL1 K2 and FITQ SyAv K2/K3 (#619), each with
 //! K4 MTP-layer experts. The loader, catalog, plan and the QwenMoe recipe's EXL3 routed
 //! owners at CORE_VIEW=original on 1 and 2 RTX, the K8/K6 compact trellis core views'
-//! header inventory and plan acceptance, and fp8-compact's block-FP8 keep-list (#613).
+//! header inventory and plan acceptance, fp8-compact's block-FP8 keep-list (#613), and
+//! native MTP over the MTP layer's K4 experts (#615).
 use super::*;
 use crate::families::qwen4::moe_fp8::{InventoryError, Publication, Qwen4MoeMc};
 use crate::plan::checkpoint::{CheckpointView, CoreView};
@@ -79,6 +80,17 @@ fn mc_original_view_inventory_accepts_the_contract_and_refuses_breaks() -> anyho
         broken.tensors.retain(|t| t.meta.name != trellis);
         broken.weight_map.remove(trellis);
         assert!(matches!(Qwen4MoeMc::from_checkpoint(&broken), Err(InventoryError::Missing(n)) if n == trellis));
+        // EXL3 MTP experts take the same per-expert check (#615); a quant without them stays
+        // readable for SPECULATOR=off or DFlash2.
+        let trellis = "mtp.layers.0.mlp.experts.9.up_proj.trellis";
+        let mut broken = open()?;
+        broken.tensors.retain(|t| t.meta.name != trellis);
+        broken.weight_map.remove(trellis);
+        assert!(matches!(Qwen4MoeMc::from_checkpoint(&broken), Err(InventoryError::Missing(n)) if n == trellis));
+        let mut no_mtp_experts = open()?;
+        no_mtp_experts.tensors.retain(|t| !t.meta.name.starts_with("mtp.layers.0.mlp.experts."));
+        no_mtp_experts.weight_map.retain(|name, _| !name.starts_with("mtp.layers.0.mlp.experts."));
+        assert_eq!(Qwen4MoeMc::from_checkpoint(&no_mtp_experts)?.source_bytes.mtp_experts, 0);
         let stray = "model.language_model.layers.7.mlp.experts.200.down_proj.weight";
         let mut broken = open()?;
         let mut extra = broken.tensors[0].clone();
@@ -205,9 +217,9 @@ fn mc_views_plan_with_every_tensor_classified() -> anyhow::Result<()> {
             let head = report.components.iter().find(|c| c.component == Component::LmHead)
                 .unwrap_or_else(|| panic!("{codebook} {view:?}: no lm_head component"));
             assert_eq!(head.rejected, 0, "{codebook} {view:?}: {:?}", head.rejections);
-            // Native MTP experts are refused with EXL3 routed experts (DFlash2 speculates).
+            // Native MTP experts classify too (#615).
             let rejected = report.components.iter()
-                .filter(|c| c.rejected > 0 && c.component != Component::SpeculatorExpert)
+                .filter(|c| c.rejected > 0)
                 .map(|c| (c.component, c.rejections.first())).collect::<Vec<_>>();
             assert!(rejected.is_empty(), "{codebook} {view:?}: {rejected:?}");
         }
@@ -226,6 +238,17 @@ fn mc_expert_catalog_selects_the_qwen4moe_package_per_quant() -> anyhow::Result<
         let exl3 = catalog.exl3().expect("EXL3 routed catalog");
         assert_eq!((exl3.codebook().marker(), exl3.decoder_tiers()), (codebook, &quant.tiers[..]), "{codebook} K{bits}");
         assert_eq!(exl3.package_name("qwen4moe"), quant.package.replace("qwen4moe:exl3-", "exl3-qwen4moe-"));
+        // The MTP layer's experts are draft stage 0: 256 full-width K4 experts in the same
+        // codebook. The K4 quants' draft arena matches a target layer's; the K2/K3 packages'
+        // decoder tiers do not cover K4, so they hold no MTP residency (#615).
+        let draft = exl3.residency(crate::V41Exl3Layer::Dspark(0), 1, 0);
+        if bits == 4 {
+            let target = exl3.residency(crate::V41Exl3Layer::Backbone(39), 1, 0)?;
+            assert_eq!(draft?.device_arena_layout()?.1, target.device_arena_layout()?.1, "{codebook} K{bits}");
+        } else {
+            assert!(draft.is_err(), "{codebook} K{bits}");
+        }
+        assert!(exl3.residency(crate::V41Exl3Layer::Dspark(1), 1, 0).is_err());
         let shape = catalog.routed_experts();
         assert_eq!((shape.layers, shape.first_layer, shape.experts, shape.topk, shape.hidden, shape.intermediate),
             (40, 0, 256, 8, 2048, 512));
@@ -274,17 +297,18 @@ fn mc_plan_routes_experts_to_the_quant_package_and_accepts_compact_views() -> an
         assert!(contract.spark_worlds == worlds && contract.local.is_ok(), "{codebook} K{bits}: {contract:?}");
         let routed = report.components.iter().find(|c| c.component == Component::RoutedExpert).unwrap();
         assert_eq!(routed.rejected, 0, "{codebook} K{bits}: {:?}", routed.rejections);
-        // The native MTP layer's EXL3 experts are not run (optional; DFlash2 speculates).
+        // The native MTP layer's K4 EXL3 experts take a qwen4moe package width (#615); whether
+        // the target's package decodes them is the layout's check.
         let mtp = report.components.iter().find(|c| c.component == Component::SpeculatorExpert).unwrap();
-        assert!(mtp.rejections.iter().any(|r| r.reason.contains("DFlash2")), "{:?}", mtp.rejections);
-        // Compact views: every keep-list trellis module is accepted at every routed width; only
-        // the native MTP experts (optional, not run) are rejected, exactly as at the original view.
+        assert!(mtp.rejected == 0 && mtp.bytes > 0, "{codebook} K{bits}: {:?}", mtp.rejections);
+        // Compact views: every keep-list trellis module is accepted at every routed width, and
+        // the native MTP experts classify as at the original view.
         for compact in [CoreView::K8Compact, CoreView::K6Compact] {
             let view = CheckpointView::select(dir.path(), compact)?;
             let report = PlanInput::open_view(&view)?.plan(&PlanOptions::default())?;
             assert_eq!(report.experts.as_ref().map(|c| c.package.as_str()), Some(quant.package), "{codebook} K{bits} {compact}");
             for component in &report.components {
-                assert!(component.component == Component::SpeculatorExpert || component.rejected == 0,
+                assert!(component.rejected == 0,
                     "{codebook} {compact} {:?}: {:?}", component.component, component.rejections);
             }
         }
@@ -457,7 +481,7 @@ fn mc_routed_owners_bind_128_decode_rows_on_a16() -> anyhow::Result<()> {
         let (manifest, _) = build_union_program_kit(kit.path(), false)?;
         testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
         for gpus in [1, 2] {
-            let read = |rows, policy| Exl3Experts::read(&catalog, Some(&manifest), 40, gpus, rows, policy);
+            let read = |rows, policy| Exl3Experts::read(&catalog, Some(&manifest), 40, gpus, rows, policy, false);
             let decode = read(128, Policy::Int8)?;
             assert_eq!(decode.ranks, read(128, Policy::Exact)?.ranks, "{codebook} {gpus} RTX");
             assert!(decode.ranks.iter().all(|rank| rank.workspace.iter().any(|(_, bytes)| *bytes > 0)));
@@ -517,7 +541,7 @@ fn mc_routed_int8_prefill_follows_the_package_a8_programs() -> anyhow::Result<()
         testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, quant.tiers);
         let package = manifest.parent().unwrap().join("exl3")
             .join(quant.package.replace("qwen4moe:exl3-", "exl3-qwen4moe-"));
-        let read = |gpus, policy| Exl3Experts::read(&catalog, Some(&manifest), 40, gpus, 2048, policy);
+        let read = |gpus, policy| Exl3Experts::read(&catalog, Some(&manifest), 40, gpus, 2048, policy, false);
         for gpus in [1usize, 2] {
             let root = package.join(format!("rtx-tp{gpus}"));
             assert_eq!(package_ships_a8(&root)?, codebook == "fitq", "{codebook} K{bits} {gpus} RTX");
@@ -783,6 +807,146 @@ fn installed_mc_snapshots_plan_fp8_compact() -> anyhow::Result<()> {
         assert!(rejected.is_empty(), "{path}: {rejected:?}");
         let model = crate::placement::families::qwen4::moe_plan::Model::open_view(snapshot, CoreView::Fp8Compact)?;
         assert_eq!(model.fp8_core().map(|core| core.len()), Some(261), "{path}");
+    }
+    Ok(())
+}
+
+/// The offline `--layout` options of the native MTP tests: local experts on `rtx` RTX PROs
+/// over `manifest`'s kit, with or without native MTP.
+fn mtp_layout_options(rtx: usize, manifest: &std::path::Path, fitq: crate::plan::fitq_prefill::Policy, mtp: bool)
+    -> PlanOptions {
+    use crate::plan::{layout::LayoutOptions, spec::DraftOwnership, MediaMode};
+    let mut layout = LayoutOptions::default();
+    layout.rtx_bytes = vec![crate::placement::inventory::PRO_TOTAL_BYTES; rtx];
+    layout.head_split = rtx == 2;
+    layout.host_memory = Some(testing::SimulatedHost::raptor().host_ram);
+    layout.native_mtp_layers = usize::from(mtp);
+    layout.concurrency = 16;
+    layout.prefill_rows = 2048;
+    layout.decode_graphs = false;
+    layout.workspace_manifest = Some(manifest.to_path_buf());
+    layout.fitq_prefill = fitq;
+    PlanOptions { placement: crate::plan::ExpertPlacement::Local, vision: MediaMode::Off, audio: MediaMode::Off,
+        draft_ownership: Some(if mtp { DraftOwnership::NativeMtp } else { DraftOwnership::None }),
+        layout: Some(layout), ..Default::default() }
+}
+
+fn hints(report: &crate::plan::PlanReport) -> Vec<(&String, &String)> {
+    report.hints.iter().map(|h| (&h.what, &h.how)).collect()
+}
+
+/// Native MTP over a K4 MC quant (#615): the offline `--layout` plan prices the MTP layer's
+/// K4 experts as one whole EXL3 owner on RTX rank 0 at 1 and 2 RTX (a draft-stage arena and
+/// the full-width rtx-tp1 A16 workspace, whatever FITQ_PREFILL is), never on rank 1.
+#[test]
+fn mc_layout_admits_the_native_mtp_owner_on_rank_zero() -> anyhow::Result<()> {
+    use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit;
+    use cuteafd_core::memory_layout::Category;
+    let group = |device: &cuteafd_core::memory_layout::DeviceLayout, name: &str| device.items.iter()
+        .filter(|item| item.group == name).map(|item| item.bytes).sum::<u64>();
+    // Drafter weight arenas: the BF16 MTP core and, with MC experts, the EXL3 MTP arena.
+    let drafter_arena = |device: &cuteafd_core::memory_layout::DeviceLayout| device.items.iter()
+        .filter(|item| item.group == "weight arena" && item.category == Category::Drafter)
+        .map(|item| item.bytes).sum::<u64>();
+    for codebook in CODEBOOKS {
+        let dir = snapshot(codebook, 4);
+        let input = PlanInput::open(dir.path())?;
+        let draft_bytes = input.expert_catalog()?.exl3().unwrap()
+            .residency(crate::V41Exl3Layer::Dspark(0), 1, 0)?.device_arena_layout()?.1 as u64;
+        let kit = tempfile::tempdir()?;
+        let (manifest, _) = build_union_program_kit(kit.path(), false)?;
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
+        let mut mtp_workspace = Vec::new();
+        for policy in [crate::plan::fitq_prefill::Policy::Int8, crate::plan::fitq_prefill::Policy::Exact] {
+            for rtx in [1usize, 2] {
+                let off = input.plan(&mtp_layout_options(rtx, &manifest, policy, false))?;
+                let on = input.plan(&mtp_layout_options(rtx, &manifest, policy, true))?;
+                assert!(on.fits && on.placement_supported && on.native_serving_admitted,
+                    "{codebook} {rtx} RTX {policy}: {:?}", hints(&on));
+                assert_eq!(on.onboard_layers, Some(40));
+                let (off, on) = (off.memory_layout.as_ref().unwrap(), on.memory_layout.as_ref().unwrap());
+                assert!(drafter_arena(&on.devices[0]) > draft_bytes, "{codebook} {rtx} RTX");
+                assert_eq!(drafter_arena(&off.devices[0]), 0);
+                let workspace = group(&on.devices[0], "EXL3 MTP workspace");
+                assert!(workspace > 0 && group(&off.devices[0], "EXL3 MTP workspace") == 0, "{codebook} {rtx} RTX");
+                // The target owners are unchanged by MTP; rank 1 never holds an MTP owner.
+                for (a, b) in off.devices.iter().zip(&on.devices) {
+                    assert_eq!(group(a, "EXL3 routed workspace"), group(b, "EXL3 routed workspace"));
+                }
+                if rtx == 2 {
+                    assert_eq!((drafter_arena(&on.devices[1]), group(&on.devices[1], "EXL3 MTP workspace")), (0, 0));
+                }
+                mtp_workspace.push(workspace);
+            }
+        }
+        // One full-width A16 workspace at every topology and FITQ_PREFILL.
+        assert!(mtp_workspace.windows(2).all(|w| w[0] == w[1]), "{codebook}: {mtp_workspace:?}");
+    }
+    Ok(())
+}
+
+/// A quant whose MTP layer carries no EXL3 experts still serves the target (SPECULATOR=off or
+/// DFlash2), and native MTP over it is refused by name (#615).
+#[test]
+fn mc_native_mtp_needs_exl3_mtp_experts() -> anyhow::Result<()> {
+    use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit;
+    let dir = tempfile::tempdir()?;
+    testing::write_qwen4_moe_mc_snapshot_without_mtp_experts(dir.path(), "mcg");
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    assert_eq!(Qwen4MoeMc::from_checkpoint(&Checkpoint::open_view(&view)?)?.source_bytes.mtp_experts, 0);
+    let catalog = crate::read_expert_catalog_view(&view)?;
+    assert!(catalog.exl3().unwrap().residency(crate::V41Exl3Layer::Dspark(0), 1, 0).is_err());
+    let kit = tempfile::tempdir()?;
+    let (manifest, _) = build_union_program_kit(kit.path(), false)?;
+    testing::install_qwen4_moe_exl3_rtx_package(&manifest, "mcg", k4_tiers("mcg"));
+    let input = PlanInput::open(dir.path())?;
+    let off = input.plan(&mtp_layout_options(1, &manifest, Default::default(), false))?;
+    assert!(off.fits && off.native_serving_admitted, "{:?}", hints(&off));
+    let on = input.plan(&mtp_layout_options(1, &manifest, Default::default(), true))?;
+    assert!(!on.native_serving_admitted);
+    assert!(on.hints.iter().any(|h| h.what.contains("mtp.layers.0") || h.how.contains("mtp.layers.0")),
+        "{:?}", hints(&on));
+    Ok(())
+}
+
+/// Native MTP is refused by name where its experts cannot run (#615): the K2/K3 quants' K4
+/// MTP experts are outside their k23 routed package (the draft stage never selects the
+/// package, #619/#631), and the compact core views' stage programs carry no MTP layer. Both
+/// still serve without native MTP.
+#[test]
+fn mc_native_mtp_is_refused_where_its_experts_cannot_run() -> anyhow::Result<()> {
+    use crate::placement::families::qwen4::moe_plan::{tests::build_union_program_kit_with, Model};
+    use crate::plan::fitq_prefill::Policy;
+    for quant in QUANTS.iter().filter(|quant| quant.bits != 4) {
+        let (codebook, bits) = (quant.codebook, quant.bits);
+        let dir = snapshot(codebook, bits);
+        let input = PlanInput::open(dir.path())?;
+        let kit = tempfile::tempdir()?;
+        let (manifest, _) = build_union_program_kit_with(kit.path(), false, None)?;
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, quant.tiers);
+        let off = input.plan(&mtp_layout_options(1, &manifest, Policy::Exact, false))?;
+        assert!(off.fits && off.native_serving_admitted, "{codebook} K{bits}: {:?}", hints(&off));
+        let on = input.plan(&mtp_layout_options(1, &manifest, Policy::Exact, true))?;
+        let export = quant.package.replace("qwen4moe:exl3-", "exl3-qwen4moe-");
+        assert!(!on.native_serving_admitted && on.hints.iter().any(|h| (h.what.contains("does not decode")
+            || h.how.contains("does not decode")) && (h.what.contains(&export) || h.how.contains(&export))),
+            "{codebook} K{bits}: {:?}", hints(&on));
+    }
+    for codebook in CODEBOOKS {
+        let dir = snapshot(codebook, 4);
+        let view = CoreView::K8Compact;
+        let input = PlanInput::open_view(&CheckpointView::select(dir.path(), view)?)?;
+        let model = Model::open_view(dir.path(), view)?;
+        let dense = model.compact_core().map(testing::qwen4_moe_compact_programs);
+        let kit = tempfile::tempdir()?;
+        let (manifest, _) = build_union_program_kit_with(kit.path(), false, dense.as_ref())?;
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
+        let off = input.plan(&mtp_layout_options(1, &manifest, Policy::Exact, false))?;
+        assert!(off.fits && off.native_serving_admitted, "{codebook} {view}: {:?}", hints(&off));
+        let on = input.plan(&mtp_layout_options(1, &manifest, Policy::Exact, true))?;
+        assert!(!on.native_serving_admitted && on.hints.iter()
+            .any(|h| h.what.contains("without native MTP") || h.how.contains("without native MTP")),
+            "{codebook} {view}: {:?}", hints(&on));
     }
     Ok(())
 }
