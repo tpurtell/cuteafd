@@ -1662,7 +1662,8 @@ impl Opened {
         let bucket_reason = if graph_census_trial_cap.is_none() {
             model.resolve_live_core(&mut plan.shape, args.decode_graph_buckets.into(),
                 args.prefill_packing == crate::shared::prefill_packing::PackingMode::Exact,
-                args.requested_vision_off && plan.encoder.is_none(), &expert_programs, &core_programs)?
+                args.requested_vision_off && plan.encoder.is_none(), args.draft.is_some(),
+                &expert_programs, &core_programs)?
         } else {
             // Golden trials are isolated diagnostic owners, never serving qualification.
             use crate::shared::decode_graph::BucketReason;

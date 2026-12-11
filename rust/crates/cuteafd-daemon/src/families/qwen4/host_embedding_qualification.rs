@@ -248,7 +248,8 @@ fn host_embedding_qualification_dry_run() -> Result<()> {
     let args = parse(&ticket)?;
     let (model, mut plan, _) = prepare(&args, &ticket)?;
     let (expert, core) = verify_kit(&args.engine, &ticket, &plan, false)?;
-    model.resolve_live_core(&mut plan.shape, args.engine.decode_graph_buckets.into(), true, true, &expert, &core)?;
+    model.resolve_live_core(&mut plan.shape, args.engine.decode_graph_buckets.into(), true, true,
+        args.engine.draft.is_some(), &expert, &core)?;
     require_dry_budgets(&ticket.dry_budgets, plan.shape.rtx, plan.shape.sparks)?;
     let arch = ArchContext::for_device("sm_120", PRO_TOTAL_BYTES);
     let code = (0..plan.shape.rtx).map(|rank| {

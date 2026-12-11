@@ -806,22 +806,12 @@ impl<'a> Engine<'a> {
         self.drain()
     }
 
-    pub fn forward_mode(
-        &self,
-        tables: &Tables,
-        tokens: &[u32],
-        segments: &[UnitSegment],
-        cycle: Option<Cycle>,
-    ) -> Result<()> {
-        let phase = match cycle {
-            Some(Cycle::Verify) => "verify",
-            Some(Cycle::Decode) => "decode",
-            _ => "prefill",
-        };
+    /// One ungraphed unit of at most `capacity` rows: every caller chunks to it.
+    pub fn forward(&self, tables: &Tables, tokens: &[u32], segments: &[UnitSegment]) -> Result<()> {
         let _step = self
             .graph_coverage
-            .step(phase, segments.len().max(1), tokens.len());
-        self.execute(|| self.forward_inner(tables, tokens, segments, cycle, false))
+            .step("prefill", segments.len().max(1), tokens.len());
+        self.execute(|| self.forward_inner(tables, tokens, segments))
     }
 
     /// A callback may submit copies or token selection on the head stream.
@@ -836,7 +826,7 @@ impl<'a> Engine<'a> {
     ) -> Result<Vec<Result<()>>> {
         let _step = self.graph_coverage.step("prefill", segments.len().max(1), tokens.len());
         self.execute(|| {
-            self.forward_inner(tables, tokens, segments, None, false)?;
+            self.forward_inner(tables, tokens, segments)?;
             crate::shared::prefill_packing::finish_members(
                 segments.len(),
                 |i| {
@@ -907,7 +897,7 @@ impl<'a> Engine<'a> {
                 lead.work.head_rows,
             );
             let Some(((bank, cycle), rows)) = self.graphs.as_ref().zip(cycle).zip(full) else {
-                self.forward_inner(tables, tokens, segments, None, false)?;
+                self.forward_inner(tables, tokens, segments)?;
                 return self.head_inner(head_rows, head_live);
             };
             // A bucketed step reads its live count on device from each rank's
@@ -936,7 +926,7 @@ impl<'a> Engine<'a> {
                 // upload, nested graph or host-state change; one last finish and,
                 // unless bucketed, the widen.
                 let body = || {
-                    self.run_single_unit(tables, tokens, &unit, true)?;
+                    self.run_single_unit(tables, &unit, true)?;
                     let logits = lead.finish_block_and_logits(layers - 1, rows, lead.work.delta)?;
                     match live {
                         Some(_) => Ok(()),
@@ -1035,63 +1025,27 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    fn forward_inner(
-        &self,
-        tables: &Tables,
-        tokens: &[u32],
-        segments: &[UnitSegment],
-        cycle: Option<Cycle>,
-        defer_last_finish: bool,
-    ) -> Result<()> {
+    /// The upload refuses more rows than the admitted unit `capacity`.
+    fn forward_inner(&self, tables: &Tables, tokens: &[u32], segments: &[UnitSegment]) -> Result<()> {
         ensure!(
             self.ranks.iter().all(|r| r.programs.bms_full.is_none()),
             "LFM3 BMS requires explicit candidate eager runner"
         );
         let layers = self.ranks[0].weights.blocks.len();
-        let unit_rows = self.ranks[0].work.capacity;
         ensure!(
             tokens.len() == tables.positions.len() && !tokens.is_empty(),
             "LFM3 token/table length mismatch"
         );
-        if tokens.len() > unit_rows {
-            ensure!(
-                cycle.is_none() && segments.len() <= 1,
-                "LFM3 multi-unit prefill requires ungraphed single-sequence input"
-            );
-            let units = prefill_pipeline::sequence_units(tokens.len(), unit_rows, 1, layers)?;
-            let mut step = Step {
-                engine: self,
-                tables,
-                unit_tables: None,
-                tokens,
-                upload_each_unit: true,
-                defer_last_finish,
-            };
-            return prefill_pipeline::run_prefill_units(&mut step, &units, 1);
-        }
         for r in &self.ranks {
             r.work.upload(&r.stream, tables, tokens)?;
         }
         let unit = step_unit(segments, tokens.len(), layers);
         // Only `verify_and_head_with` graphs, and only a whole decode step.
-        self.run_single_unit(tables, tokens, &unit, defer_last_finish)
+        self.run_single_unit(tables, &unit, false)
     }
 
-    fn run_single_unit(
-        &self,
-        tables: &Tables,
-        tokens: &[u32],
-        unit: &Unit,
-        defer_last_finish: bool,
-    ) -> Result<()> {
-        let mut step = Step {
-            engine: self,
-            tables,
-            unit_tables: None,
-            tokens,
-            upload_each_unit: false,
-            defer_last_finish,
-        };
+    fn run_single_unit(&self, tables: &Tables, unit: &Unit, defer_last_finish: bool) -> Result<()> {
+        let mut step = Step { engine: self, tables, defer_last_finish };
         prefill_pipeline::run_prefill_units(&mut step, std::slice::from_ref(unit), 1)
     }
 
@@ -1479,16 +1433,7 @@ fn step_unit(segments: &[UnitSegment], rows: usize, layers: usize) -> Unit {
 struct Step<'e, 'a> {
     engine: &'e Engine<'a>,
     tables: &'e Tables,
-    unit_tables: Option<Tables>,
-    tokens: &'e [u32],
-    upload_each_unit: bool,
     defer_last_finish: bool,
-}
-
-impl Step<'_, '_> {
-    fn active_tables(&self) -> &Tables {
-        self.unit_tables.as_ref().unwrap_or(self.tables)
-    }
 }
 
 impl PrefillHooks for Step<'_, '_> {
@@ -1497,14 +1442,6 @@ impl PrefillHooks for Step<'_, '_> {
         FfnRoute::Local
     }
     fn begin_unit(&mut self, unit: &Unit) -> Result<()> {
-        if self.upload_each_unit {
-            let sliced = self.tables.slice(unit.rows.clone())?;
-            let unit_tokens = &self.tokens[unit.rows.clone()];
-            for rank in &self.engine.ranks {
-                rank.work.upload(&rank.stream, &sliced, unit_tokens)?;
-            }
-            self.unit_tables = Some(sliced);
-        }
         let e = self.engine;
         let rows = unit.rows.len();
         for rank in &e.ranks {
@@ -1523,7 +1460,7 @@ impl PrefillHooks for Step<'_, '_> {
         let e = self.engine;
         let rows = unit.rows.len();
         let prev_ffn = layer > unit.layers.start;
-        let tables = self.active_tables();
+        let tables = self.tables;
         for rank in &e.ranks {
             let sum = if e.exchange.is_some() {
                 rank.work.norm
