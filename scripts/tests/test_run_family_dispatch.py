@@ -2275,6 +2275,22 @@ def test_mimo_invalid_kv_cache_fails_before_launch(tmp_path, setting):
     assert "docker run -d" not in result.stderr
 
 
+@pytest.mark.parametrize("declared", ["qwen4", "glm5"])
+def test_the_declared_build_family_launches_only_when_it_matches(tmp_path, declared):
+    # Draft configs name FAMILY so wip.sh can scope a build before the checkpoint's
+    # metadata is local (wip_aot_scopes); the launcher must accept the same config
+    # (it refused it as "unused configuration key: FAMILY") and check it at launch.
+    result = _family_launch_result(
+        tmp_path, SPLIT_CONFIGS["qwen4"], "test/model", f"SPECULATOR=off\nVISION=off\nAUDIO=off\nFAMILY={declared}\n")
+    assert "unused configuration key" not in result.stderr
+    if declared == "qwen4":
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 2, result.stderr
+        assert "FAMILY=glm5 does not match the checkpoint (qwen4)" in result.stderr
+        assert "docker run -d" not in result.stderr
+
+
 def test_the_wip_slot_root_a_card_config_names_launches_every_family(tmp_path):
     # The card harness launches each card from a generated config that names the
     # WIP root it staged, and the shared `--wip` staging hands that root to every
