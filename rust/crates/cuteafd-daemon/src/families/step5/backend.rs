@@ -134,9 +134,8 @@ pub(super) struct Step5Backend<'e, 'a> {
     profile: RefCell<[f64; 2]>,
     rows: usize,
     // The boot scheduler's exact row limit and the compiled envelope are
-    // distinct. The stock constructor still derives its M64 budget from
-    // admitted input rows. A future private wide constructor must supply
-    // the separately admitted shape and matching retained owner receipts.
+    // distinct. Public startup passes the exact budget already priced by
+    // admission. Wide activation requires separate qualified owners.
     decode: cuteafd_loader::plan::families::step5::decode::DecodeShape,
     context: usize,
     sequences: usize,
@@ -165,7 +164,8 @@ enum Call {
 
 impl<'e, 'a> Step5Backend<'e, 'a> {
     pub(super) fn new(execution: &'e Execution<'e, 'a>, ranks: Vec<&'e RefCell<CacheRank<'a>>>,
-        embedding: &'e TokenEmbedding<'a>, inputs: &'e Inputs<'a>) -> Result<Self> {
+        embedding: &'e TokenEmbedding<'a>, inputs: &'e Inputs<'a>,
+        decode: cuteafd_loader::plan::families::step5::decode::DecodeShape) -> Result<Self> {
         execution.require_live()?;
         ensure!(ranks.len() == execution.ownership().ranks(), "Step-5 backend owner inventory");
         let first = ranks.first().context("Step-5 backend missing cache")?.borrow();
@@ -176,8 +176,7 @@ impl<'e, 'a> Step5Backend<'e, 'a> {
         ensure!(sequences <= i32::MAX as usize && embedding.vocab() == V && embedding.hidden() == H,
             "Step-5 scheduler slots or embedding geometry differ from admission");
         let rows = inputs.rows;
-        let decode = cuteafd_loader::plan::families::step5::decode::DecodeShape::for_rows(
-            super::live_rows::decode_rows(rows))?;
+        decode.validate_public_extent(sequences, rows)?;
         let entry = execution.ownership().execution().spec().entry_gpu as usize;
         let entry_device = ranks[entry].borrow().stream.device;
         ensure!(embedding.placement() == crate::shared::token_io::EmbedPlacement::Gpu
@@ -555,7 +554,10 @@ impl<'e, 'a> Backend<'a> for Step5Backend<'e, 'a> {
         ensure!(args.prefix_partial == Toggle::Off, "Step-5 supports exact prefix frontiers only");
         let family = Step5Prefix::with_pending(self.ranks.clone(), self.state.pending.clone())?;
         let shape = self.geometry();
-        let args = args.with_scoring(shape.decode_rows, shape.decode_rows, V)?;
+        // Streamed prefill scoring uses the full native head extent even
+        // when the live scheduler has a smaller explicit verify budget.
+        let scoring_rows = super::live_rows::decode_rows(self.rows);
+        let args = args.with_scoring(scoring_rows, scoring_rows, V)?;
         let layout = family.layout();
         let config = match self.admitted_host {
             Some((0, _)) => None,
@@ -701,6 +703,9 @@ impl<'e, 'a> Backend<'a> for Step5Backend<'e, 'a> {
 
     fn verify_device(&self, sequences: &mut [(&mut Placement, &[u32])], speculative: bool,
         pool: &RefPagePool) -> Result<Option<DeviceLogits>> {
+        let rows = sequences.iter().try_fold(0usize, |sum, (_, tokens)| sum.checked_add(tokens.len()))
+            .context("Step-5 verify row count overflow")?;
+        ensure!(rows > 0 && rows <= self.decode.rows(), "Step-5 verify rows exceed admitted budget");
         self.state.verify(|| self.execute(sequences, pool, verify_kind(speculative), Call::Append, None)).map(Some)
     }
     /// Teacher-forced rows reach the Sparks as prefill-shaped scoring rows.

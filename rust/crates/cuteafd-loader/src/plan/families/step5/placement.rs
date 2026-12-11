@@ -174,6 +174,7 @@ pub(super) fn layout(
                 full_format: opts.step5_kv.full, kv_format: opts.step5_kv.sliding, bf16_target_head: opts.bf16_target_head,
         inventory,
         rows: usize::try_from(shape.span_rows)?,
+        decode: super::decode::DecodeShape::for_rows(opts.decode_rows as usize)?,
         waves,
         unit: checked_rows,
         sequences,

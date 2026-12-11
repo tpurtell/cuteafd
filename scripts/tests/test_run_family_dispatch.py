@@ -2641,6 +2641,23 @@ def test_console_assets_rejects_unknown_value(tmp_path: Path) -> None:
     assert "CONSOLE_ASSETS must be on or off" in result.stderr
 
 
+@pytest.mark.parametrize("rtx", [1, 2])
+@pytest.mark.parametrize("rows,concurrency", [("auto", 16), ("1", 1), ("16", 16), ("32", 32), ("64", 16)])
+def test_step5_decode_rows_are_forwarded_without_changing_default(tmp_path, rtx, rows, concurrency):
+    config = {"model_type": "step5_vl", "text_config": {
+        "model_type": "step5", "num_hidden_layers": 92, "moe_layer_list": list(range(3, 91))}}
+    result = _family_launch_result(tmp_path, config, "test/step5",
+        f"RTX_GPUS={rtx}\nSPECULATOR=off\nCONCURRENCY={concurrency}\nDECODE_ROWS={rows}\n")
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    launch = next(line for line in lines if "cuteafd serve-step5" in line)
+    if rows == "auto":
+        assert "--decode-rows" not in launch, launch
+    else:
+        assert f"--decode-rows {rows}" in launch and launch.count("--decode-rows") == 1, launch
+    assert not any("--decode-rows" in line for line in lines if "cuteafd expertd-native" in line)
+
+
 def capture_step5_real_planner_launch(snapshot: Path, example: Path, binary: Path,
                                       programs: Path, hf_home: Path, temporary: Path) -> None:
     """Exercise shipped config -> real launcher argv -> real CPU Recipe admission."""
