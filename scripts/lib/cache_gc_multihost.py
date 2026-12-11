@@ -2527,7 +2527,7 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                         key = r.split(':', 1)[0].split(' ', 1)[0]
                         reason_counts[key] = reason_counts.get(key, 0) + 1
                     if any(
-                        r.startswith((
+                        r.removeprefix('rechecked:').startswith((
                             'evidence_pin', 'current_symlink_target', 'active_container_processes',
                             'active_gpu_process', 'referenced_by_', 'active_sparkinfer_revision',
                             'referenced_by_current_placement_pmul', 'locked_', 'locked by active cpu-gate',
@@ -2535,7 +2535,6 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                             'in_use_by_process', 'live_driver_process', 'hard_protected',
                             'invalid_current_symlink', 'crosses_filesystem_mount', 'unreadable_user_procs',
                             'noatime_mount_cannot_verify_usage', 'mount_options_unreadable',
-                            'rechecked:',
                         ))
                         for r in rs
                     ):
