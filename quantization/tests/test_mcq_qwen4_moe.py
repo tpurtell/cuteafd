@@ -209,13 +209,13 @@ else:
         assert list(extras) == [name] and torch.equal(extras[name], scale) and extras[name].dtype == torch.bfloat16
         assert adapter.extras("layer-00") == {} and adapter.extras("head") == {}
         assert adapter.pins()["ple_scale"] == dict(
-            repo="Qwen/Qwen4-35B-A3B-FP8", revision="7e689cc8aa1658cac9c3186dacd502852f312385",
+            repo="Qwen/Qwen4-35B-A3B-FP8", revision="96ea0a8503cae69ab63ba4710bce595e50d2998e",
             file="model-00001-of-00001.safetensors", tensor=name, value=tiny.SCALE, bf16="a83b")
         # Fail closed without the pinned FP8 sibling beside the source.
         lonely = tmp_path / "lonely/hub"
         shutil.copytree(snapshot.parents[1], lonely / snapshot.parents[1].name, symlinks=True)
         other = qwen4_moe.Adapter(sourcing.SnapshotSource(lonely / snapshot.relative_to(snapshot.parents[2])), [])
-        with pytest.raises(ValueError, match="needs the pinned Qwen/Qwen4-35B-A3B-FP8@7e689cc"):
+        with pytest.raises(ValueError, match="needs the pinned Qwen/Qwen4-35B-A3B-FP8@96ea0a85"):
             other.extras("layer-01")
 
     def test_the_identity_records_which_gdn_kernels_the_vendor_layer_dispatches_to(adapter):
