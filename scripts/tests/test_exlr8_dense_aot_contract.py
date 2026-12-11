@@ -987,34 +987,52 @@ def test_routed_fitq_markers_select_the_glm_flash_k46_fitq_package(tmp_path, mon
         scopes('glm5_flash', 'test/GLM-5.3-Flash-dense', {'language_model.lm_head.fitq': 's0.safetensors'})
 
 
-def test_qwen4_moe_mc_markers_select_the_qwen4moe_coordinator_packages(tmp_path, monkeypatch):
-    """Qwen4 MoE K4 MC checkpoints (#610) select exl3-qwen4moe-k45[-mul1] or -k46-fitq on the
-    coordinator only; the FP8 release adds no package, and an MC Spark layout fails closed."""
+def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tmp_path, monkeypatch):
+    """Qwen4 MoE MC quants (#610, #614) scope their exl3-qwen4moe package on the coordinator and,
+    with Sparks, on the Spark workers at that card's even world (1, 2 or 4; no compact storage).
+    The declared routed width picks the package: K2 MCG/MUL1 and FITQ SyAv K2/K3 run the
+    K2/K3 packages (#619), RTX-only until they have Spark layouts (#630)."""
     import json
     import pytest
     monkeypatch.setenv('HF_HOME', str(tmp_path))
     routed = 'model.language_model.layers.1.mlp.experts.0.gate_proj'
 
-    def scopes(model, markers, quant=None, sparks=0):
+    def scopes(codebook, sparks, bits=4):
+        model = f'test/Qwen4-35B-A3B-{codebook.upper()}-K{bits}-MC'
         snap = tmp_path / ('hub/models--' + model.replace('/', '--') + '/snapshots/rev')
         snap.mkdir(parents=True, exist_ok=True)
-        (snap / 'config.json').write_text(json.dumps({'quantization_config': quant or {'quant_method': 'exl3'}}))
-        weight_map = {f'{routed}.{suffix}': 's1.safetensors' for suffix in ('trellis', *markers)}
-        (snap / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': weight_map}))
+        (snap / 'config.json').write_text(json.dumps(
+            {'quantization_config': {'quant_method': 'exl3', 'codebook': codebook, 'bits': bits}}))
+        markers = ('trellis', codebook) + (('fitq_srow',) if codebook == 'fitq' else ())
+        (snap / 'model.safetensors.index.json').write_text(json.dumps(
+            {'weight_map': {f'{routed}.{suffix}': 's1.safetensors' for suffix in markers}}))
         values = dict(MODEL_ID=model, MODEL_REVISION='rev', SPARK_COUNT=str(sparks), RTX_GPUS='1')
         return aot.family_scopes([dict(family='qwen4_moe', name='card', config=None)], lambda _: values)
 
-    for model, markers, package in [('test/Qwen4-35B-A3B-MCG-K4-MC', ('mcg',), 'qwen4moe:exl3-k45'),
-                                    ('test/Qwen4-35B-A3B-MUL1-K4-MC', ('mul1',), 'qwen4moe:exl3-k45-mul1'),
-                                    ('test/Qwen4-35B-A3B-FITQ-K4-MC', ('fitq', 'fitq_srow'), 'qwen4moe:exl3-k46-fitq')]:
-        env = scopes(model, markers)
-        assert env['CUTEAFD_WIP_QWEN4_MOE_AOT'] == 'ON'
-        assert env['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == package
-        assert env['CUTEAFD_WIP_EXPERT_FAMILIES'] == ''
-    fp8 = scopes('test/Qwen4-35B-A3B-FP8', (), quant={'quant_method': 'fp8'})
-    assert fp8['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == ''
-    with pytest.raises(ValueError, match='no Spark layout'):
-        scopes('test/Qwen4-35B-A3B-MCG-K4-MC', ('mcg',), sparks=2)
+    for codebook, package in (('mcg', 'qwen4moe:exl3-k45'), ('mul1', 'qwen4moe:exl3-k45-mul1'),
+                              ('fitq', 'qwen4moe:exl3-k46-fitq')):
+        local = scopes(codebook, 0)
+        assert local['CUTEAFD_WIP_QWEN4_MOE_AOT'] == 'ON'
+        assert local['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == package
+        assert local['CUTEAFD_WIP_EXPERT_FAMILIES'] == '' and local['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == ''
+        for sparks in (1, 2, 4):
+            spark = scopes(codebook, sparks)
+            assert spark['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == package
+            assert spark['CUTEAFD_WIP_EXPERT_FAMILIES'] == package
+            assert spark['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == f'qwen4moe={sparks}'
+        for sparks in (3, 6):
+            with pytest.raises(ValueError, match='need 1, 2 or 4 Sparks'):
+                scopes(codebook, sparks)
+    for codebook, bits, package in (('mcg', 2, 'qwen4moe:exl3-k23'), ('mul1', 2, 'qwen4moe:exl3-k23-mul1'),
+                                    ('fitq', 2, 'qwen4moe:exl3-k23-fitq'), ('fitq', 3, 'qwen4moe:exl3-k23-fitq')):
+        local = scopes(codebook, 0, bits)
+        assert local['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == package
+        assert local['CUTEAFD_WIP_EXPERT_FAMILIES'] == '' and local['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == ''
+        with pytest.raises(ValueError, match='no Spark layout yet'):
+            scopes(codebook, 2, bits)
+    for codebook in ('mcg', 'mul1'):
+        with pytest.raises(ValueError, match='FITQ only'):
+            scopes(codebook, 0, 3)
 
 
 def test_ling_fp8_once0_is_explicit_abi7_byte6_not_legacy_post_clamp():

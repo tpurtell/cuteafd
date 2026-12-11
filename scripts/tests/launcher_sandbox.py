@@ -385,6 +385,10 @@ def seed_checkpoint_metadata(hf):
                  "quantization_config": {"quant_method": "exl3"}}
     for codebook in ("MCG", "MUL1", "FITQ"):
         aliases[f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K4-MC"] = qwen4_moe
+    # The K2/K3 pass (#619) declares its routed width, which picks the exl3-qwen4moe package.
+    for codebook, bits in (("MCG", 2), ("MUL1", 2), ("FITQ", 2), ("FITQ", 3)):
+        aliases[f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K{bits}-MC"] = {
+            **qwen4_moe, "quantization_config": {"quant_method": "exl3", "bits": bits}}
     # The ERNIE build scope validates the published K4 metadata and native
     # target-backbone tensor marker, not a model-name quantization guess.
     repo = Path(__file__).resolve().parents[2]

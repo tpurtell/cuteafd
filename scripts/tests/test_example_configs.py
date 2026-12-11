@@ -35,7 +35,7 @@ QUALIFICATION = {"lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
                  "qwen4-35b-a3b-fp8-min.config", "qwen4-35b-a3b-fp8-max.config",
                  "qwen4-35b-a3b-fp8-1rtx-6spark.config",
                  *(f"qwen4-35b-a3b-exl3-k4-mc{codebook}-{size}.config"
-                   for codebook in ("", "-mul1", "-fitq") for size in ("min", "max")),
+                   for codebook in ("", "-mul1", "-fitq") for size in ("min", "max", "1rtx-2spark", "2rtx-4spark")),
                  *(f"qwen4-35b-a3b-{quant}-mc-{size}.config"
                    for quant in ("mcg-k2", "mul1-k2", "fitq-k2", "fitq-k3") for size in ("min", "max")),
                  "inkling2-mxfp8-min.config", "inkling2-mxfp8-max.config",
@@ -1608,6 +1608,55 @@ def test_qwen4_moe_mc_k2_k3_draft_configs_match_the_k4_drafts(codebook, bits, fa
     expected = keys(EXAMPLES / f"qwen4-35b-a3b-exl3-k4-mc-{size}.config")
     expected["MODEL_ID"] = f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K{bits}-MC"
     assert keys(path) == expected
+
+
+@pytest.mark.parametrize("codebook,revision", [("MCG", "f86f1377ddc8a1c36a42da29f93126f7bd1867aa"),
+                                               ("MUL1", "037120cc1c8e7da51d4e30f6d0073008990ee775"),
+                                               ("FITQ", "a2e24cd3cd95bc9d732c015948a6495860947d7d")])
+@pytest.mark.parametrize("rtx,gpus,sparks", [("1", "0", 2), ("2", "0,1", 4)])
+def test_qwen4_moe_mc_spark_configs_put_every_routed_layer_on_an_even_spark_world(codebook, revision, rtx, gpus,
+                                                                                  sparks) -> None:
+    # #614: the published MC quants (pinned) with every routed layer on 2 (min) or 4 (max) Sparks,
+    # the even worlds of the exl3-qwen4moe Spark package. Not in the published matrix.
+    suffix = "" if codebook == "MCG" else f"-{codebook.lower()}"
+    name = f"qwen4-35b-a3b-exl3-k4-mc{suffix}-{rtx}rtx-{sparks}spark.config"
+    path = EXAMPLES / name
+    text = path.read_text()
+    assert name in QUALIFICATION
+    readme = (EXAMPLES / "README.md").read_text()
+    assert f"({name})" in readme.split("## Families under qualification", 1)[1]
+    assert f"../../examples/configs/{name}" in (ROOT / "docs/models/qwen4_moe.md").read_text()
+    for token in PRIVATE:
+        assert token not in text.lower(), (name, token)
+    release = keys(ROOT / "cuteafd.config")
+    expected = {
+        "MODEL_ID": f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K4-MC",
+        "MODEL_REVISION": revision,
+        "CORE_VIEW": "original",
+        "SPECULATOR": "off",
+        "GQA_KV_CACHE": "fp8",
+        "DECODE_GRAPHS": "off",
+        "VISION": "off",
+        "AUDIO": "off",
+        "EMBEDDING": "gpu",
+        "POOL_TOKENS": "auto",
+        "HOST_CACHE_BYTES": "auto",
+        "EXPERT_BACKEND": "spark",
+        "RTX_EXPERT_LAYERS": "0",
+        "RTX_GPUS": rtx,
+        "COORDINATOR_GPUS": gpus,
+        "SPARK_COUNT": str(sparks),
+        "COORDINATOR_DOCKER_INFERENCE": release["COORDINATOR_DOCKER_INFERENCE"],
+        "SPARK_EXPERT_DOCKER_INFERENCE": release["SPARK_EXPERT_DOCKER_INFERENCE"],
+        **{f"SPARK_{rank}_HOST": f"REPLACE-ME-spark-{rank}" for rank in range(sparks)},
+        **{f"SPARK_{rank}_LANE_A": f"192.0.2.{rank + 1}" for rank in range(sparks)},
+    }
+    if rtx == "2":
+        expected["ATTENTION_PLACEMENT"] = "layers"
+    assert keys(path) == expected
+    revisions = {entry["model"]: entry["revision"] for entry in json.loads(
+        (ROOT / "scripts/build/spark-package-ranges.json").read_text())["entries"]["qwen4moe:exl3"]["checkpoints"]}
+    assert revisions[expected["MODEL_ID"]] == revision
 
 
 @pytest.mark.parametrize("config,count", [

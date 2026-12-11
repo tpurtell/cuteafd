@@ -35,7 +35,8 @@ LFM3_RELEASES = ('LiquidAI/LFM3-1.7B-NVFP4',)
 # Official and draft Ergo checkpoints, for offline scope derivation without local config.json.
 ERGO_RELEASES = ('Amazon-FMR/Ergo', 'wrldsuksgo2mars/Ergo-EXL3-K4-MC')
 # Official Qwen4-35B-A3B-FP8 release, for offline scope derivation without local config.json.
-QWEN4_MOE_RELEASES = ('Qwen/Qwen4-35B-A3B-FP8',)
+QWEN4_MOE_RELEASES = ('Qwen/Qwen4-35B-A3B-FP8', 'wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K4-MC',
+                      'wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC', 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC')
 PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm5_flash='GLMF', mimo_v2='MIMO', qwen4='QWEN4',
                         qwen4_moe='QWEN4_MOE', qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3',
                         muse_spark='MUSE', mistral_large4='ML4', minimax_m3='MINIMAX',
@@ -610,6 +611,29 @@ def model_id_format(model):
     return None
 
 
+def qwen4_moe_exl3_bits(values):
+    """Routed width a Qwen4 MoE MC checkpoint declares (`quantization_config.bits`):
+    4 (#610), or 2/3 from the K2/K3 pass (#619)."""
+    config = checkpoint_config(values, default_model='') or {}
+    quant = config.get('quantization_config') or (config.get('text_config') or {}).get('quantization_config') or {}
+    bits = quant.get('bits', 4)
+    if bits not in (2, 3, 4):
+        raise ValueError(f'Qwen4 MoE MC EXL3 experts are K2, K3 or K4, not bits={bits!r}')
+    return bits
+
+
+def qwen4_moe_exl3_package(values, suffix):
+    """The exl3-qwen4moe package of a Qwen4 MoE MC checkpoint: K4 on the two-tier K4/K5
+    MCG or MUL1 package or FITQ t4/t6 (#610); K2 MCG or MUL1 on the K2/K3 package, and FITQ
+    SyAv K2 or K3 on the t2/t3 one (#619). MCG/MUL1 K3 has no package."""
+    bits = qwen4_moe_exl3_bits(values)
+    if bits == 4:
+        return 'qwen4moe:exl3-k46-fitq' if suffix == '-fitq' else 'qwen4moe:exl3-k45' + suffix
+    if bits == 3 and suffix != '-fitq':
+        raise ValueError('Qwen4 MoE MC K3 routed experts ship for FITQ only (qwen4moe:exl3-k23-fitq)')
+    return 'qwen4moe:exl3-k23' + suffix
+
+
 def expert_format(family, values):
     model = str(values.get('MODEL_ID') or values.get('MODEL') or '').strip()
     config = checkpoint_config(values, default_model='')
@@ -806,17 +830,23 @@ def family_scopes(cards, config_reader):
             # Qwen4-35B-A3B-FP8 coordinator (46 BF16 core templates + 32 widened SM120
             # routed W8A8 programs) and Spark (32 widened SM121 routed W8A8 programs)
             # live in the union PROGRAMS.json table, with no external fp8/ or exl3/
-            # expert packages.
+            # expert packages. MC EXL3 quants (#610, #614) add their routed
+            # exl3-qwen4moe package: K4 on the two-tier K4/K5 MCG or MUL1 package, or
+            # FITQ t4/t6, on the coordinator and, at an even Spark world (1, 2 or 4:
+            # no compact storage), on the Spark workers. The K2/K3 pass (#619) runs the
+            # K2/K3 packages on the coordinator only (no Spark layouts yet, #630).
             if not 0 <= count <= 8:
                 raise ValueError(f'invalid Spark TP {count}')
             env['CUTEAFD_WIP_QWEN4_MOE_AOT'] = 'ON'
             if expert_format(family, values) == 'exl3':
-                # Qwen4-35B-A3B K4 MC (#610): the shared EXL3 executor's coordinator package,
-                # MCG/MUL1 at K4/K5 or FITQ at its t4/t6 tiers. MC layouts are RTX-only.
-                if count:
-                    raise ValueError(f'Qwen4 MoE MC EXL3 experts have no Spark layout (Spark TP {count})')
                 suffix = exl3_codebook_suffix(family, values)
-                scopes.add('qwen4moe:exl3-k46-fitq' if suffix == '-fitq' else 'qwen4moe:exl3-k45' + suffix)
+                scopes.add(qwen4_moe_exl3_package(values, suffix))
+                if count:
+                    if qwen4_moe_exl3_bits(values) != 4:
+                        raise ValueError(f'Qwen4 MoE MC K2/K3 EXL3 experts have no Spark layout yet (#630; Spark TP {count})')
+                    if count not in (1, 2, 4):
+                        raise ValueError(f'Qwen4 MoE MC EXL3 Spark experts need 1, 2 or 4 Sparks, not {count}')
+                    counts.add(f'qwen4moe={count}')
         # EXLR8 v2 checkpoints retain family coordinator programs without expert packages;
         # Kimi EXLR8 v4 uses PMUL programs (CUTEAFD_WIP_REQUIRES_PMUL), not GLM EXLR8 v2 AOT.
         exlr8 = bool(values.get('EXLR8_MANIFEST')) and family != 'kimi_k3'
