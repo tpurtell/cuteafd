@@ -8,6 +8,7 @@ exit. --channel ties a remote or Docker exec to its client's open stdin;
 import argparse
 import contextlib
 import ctypes
+import math
 import os
 from pathlib import Path
 import selectors
@@ -20,13 +21,19 @@ PR_SET_CHILD_SUBREAPER = 36
 SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
 
 
+def format_duration(seconds):
+    if isinstance(seconds, int) or (isinstance(seconds, float) and seconds.is_integer()):
+        return str(int(seconds))
+    return f'{seconds:g}'
+
+
 def children():
     # The supervisor is single-threaded. Only its direct children are signalled
     # individually; their own orphaned children are reparented here, not to PID 1.
     return [int(pid) for pid in Path(f'/proc/self/task/{os.getpid()}/children').read_text().split()]
 
 
-def supervise(command, *, channel=False, pipe=False, timeout=None, grace=5):
+def supervise(command, *, channel=False, pipe=False, timeout=None, grace=5, label='build process'):
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0):
         raise OSError(ctypes.get_errno(), 'cannot supervise build descendants')
@@ -53,20 +60,25 @@ def supervise(command, *, channel=False, pipe=False, timeout=None, grace=5):
         deadline = None if timeout is None else time.monotonic() + timeout
         expired = False
         while stopped is None and process.poll() is None:
-            if deadline is not None and time.monotonic() >= deadline:
-                expired = True
-                stop(signal.SIGTERM)
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                if stopped is None:
+                    expired = True
+                    stop(signal.SIGTERM)
                 break
+            wait = 0.1 if remaining is None else min(0.1, remaining)
             if channel:
-                if selector.select(0.1) and not os.read(sys.stdin.fileno(), 4096):
+                if selector.select(wait) and not os.read(sys.stdin.fileno(), 4096):
                     stop(signal.SIGTERM)
             else:
                 try:
-                    process.wait(timeout=0.1)
+                    process.wait(timeout=wait)
                 except subprocess.TimeoutExpired:
                     pass
-        if stopped is not None:
-            print(f'build process terminated (exit {128 + stopped})', file=sys.stderr)
+        if expired:
+            print(f'{label} timed out after {format_duration(timeout)} s', file=sys.stderr, flush=True)
+        elif stopped is not None:
+            print(f'{label} terminated (exit {128 + stopped})', file=sys.stderr, flush=True)
         if process.stdin is not None:
             process.stdin.close()
         if stopped is not None or children():
@@ -118,13 +130,16 @@ def main():
     parser.add_argument('--pipe', action='store_true')
     parser.add_argument('--timeout', type=float)
     parser.add_argument('--grace', type=float, default=5)
+    parser.add_argument('--label', default='build process')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
+        parser.error('--timeout must be positive')
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
     if not command:
         parser.error('missing command')
     return supervise(command, channel=args.channel, pipe=args.pipe, timeout=args.timeout,
-                     grace=args.grace)
+                     grace=args.grace, label=args.label)
 
 
 if __name__ == '__main__':
