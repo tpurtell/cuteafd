@@ -2000,7 +2000,17 @@ mod tests {
                 let wide_json = wide_manifest(kv, gpus, context_split, draft_tp);
                 let wide_path = dir.path().join(format!("wide-g{gpus}-{}.json", kv.program_tag()));
                 std::fs::write(&wide_path, wide_json.to_string())?;
-                super::validate_serve_kv_launch(kv, gpus, "auto", dfly2, tp2_dflash, 128, &wide_path)?;
+                for rows in [65usize, 96, 128] {
+                    let planned = cuteafd_loader::plan::resolve_decode_rows("hy4",
+                        cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+                            requested: Some(rows as u32), concurrency: 32, decode_lanes: 1,
+                            rtx_gpus: gpus, draft_length: None,
+                        })?;
+                    assert_eq!(planned as usize, rows);
+                    super::validate_serve_kv_launch(kv, gpus, "auto", dfly2, tp2_dflash, rows, &wide_path)?;
+                    assert!(super::validate_serve_kv_launch(kv, gpus, "auto", dfly2, tp2_dflash, rows, &narrow_path).is_err(),
+                        "gpus={gpus} rows={rows}");
+                }
 
                 // Dropping index_topk_decode_m128 (and scored on ContextSplit) refuses 128.
                 let mut drop_syms = vec![format!("{prefix}_index_topk_decode_m128")];
