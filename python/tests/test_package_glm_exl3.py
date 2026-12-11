@@ -3,6 +3,8 @@ import importlib.util
 from pathlib import Path
 import unittest
 
+import pytest
+
 spec = importlib.util.spec_from_file_location(
     'exl3_package_glm', Path(__file__).resolve().parents[1] / 'tools/aot/package_exl3_aot.py')
 tool = importlib.util.module_from_spec(spec)
@@ -41,8 +43,11 @@ class GlmExl3PackageTest(unittest.TestCase):
         self.assertEqual(coordinator["rtx-tp1"], (3072, 896, 16, "fp32", ["rtx-tp1"]))
         self.assertEqual(coordinator["rtx-tp2"], (1536, 896, 16, "fp32", ["rtx-tp2"]))
         self.assertEqual(tool.activation("step5"), "silu_post_clamp")
-        for geometry in set(tool.GEOMETRIES) - {"kimik3", "step5"}:
-            self.assertEqual(tool.activation(geometry), "silu")
+        situ_geometries = {"kimik3", "inkling2", "ernie55f"}
+        for geometry in situ_geometries:
+            self.assertEqual(tool.activation(geometry), "situ", geometry)
+        for geometry in set(tool.GEOMETRIES) - situ_geometries - {"step5"}:
+            self.assertEqual(tool.activation(geometry), "silu", geometry)
 
     def test_kimi_capacity_set(self):
         # Kimi drops only m16 (K128 tiles drift against M1 decode; rows 2..16
@@ -110,6 +115,8 @@ class GlmExl3PackageTest(unittest.TestCase):
                 call()
 
     def test_fp8_moe_m128_inkling2_mini_stays_decode_and_saves_scratch(self):
+        pytest.importorskip("torch")
+        pytest.importorskip("cutlass")
         from b12x._lib.aot_target import describe_target
         describe_target((12, 0))
         from b12x.integration.cuteafd import fp8_moe as b12x_fp8

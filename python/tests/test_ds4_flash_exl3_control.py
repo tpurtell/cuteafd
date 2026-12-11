@@ -5,7 +5,8 @@ from pathlib import Path
 import sys
 
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"

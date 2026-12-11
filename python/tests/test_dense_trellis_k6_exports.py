@@ -128,13 +128,17 @@ def test_k8_is_shipped_and_names_do_not_collide(monkeypatch):
     fake = ModuleType("b12x.integration.cuteafd.trellis_linear")
     fake.compile_trellis_linear_aot = lambda **params: params
     fake.compile_trellis_linear_fused_aot = lambda **params: params
+    fake.compile_trellis_linear_static_aot = lambda **params: params
     monkeypatch.setitem(sys.modules, fake.__name__, fake)
     transforms = ModuleType("b12x.integration.cuteafd.trellis_transform")
     transforms.compile_trellis_input_aot = lambda **params: params
     transforms.compile_trellis_output_aot = lambda **params: params
     monkeypatch.setitem(sys.modules, transforms.__name__, transforms)
-    shipping = module["programs"](families=tuple(module["FAMILY_SHAPES"]))
+    with pytest.raises(ValueError, match="Ergo static compact core requires BF16 ingress"):
+        module["programs"](families=tuple(module["FAMILY_SHAPES"]))
+    shipping = module["programs"](families=tuple(module["FAMILY_SHAPES"]), input_dtype="bf16")
     assert {params["bits"] for _, op, params, _ in shipping if op == "trellis_linear"} == {4, 6, 8}
+    assert {params["bits"] for _, op, params, _ in shipping if op == "trellis_linear_static"} == {6, 8}
     assert all(params["bits"] == 6 for name, op, params, _ in shipping
                if op == "trellis_linear" and name.startswith("trellis_ml4_"))
     # Every full program name (including glmf fused K8 *_live exports) must fit in
@@ -272,7 +276,7 @@ def test_glm_static_table_matches_installed_published_checkpoint_headers(monkeyp
     home = Path(os.environ.get("HF_HOME", "/mnt/sparknest/hf-home"))
     snapshot = (home / "hub/models--wrldsuksgo2mars--GLM-5.3-EXL3-K4-Core-K6/snapshots"
                 / "5a4e83a09a11f3145332ed632d28a9894ea88225")
-    if not (snapshot / "model.safetensors.index.json").is_file():
+    if not (snapshot / "model.safetensors.index.json").is_file() or not any(snapshot.glob("*.safetensors")):
         pytest.skip("published GLM Core-K6 checkpoint is not installed")
     config = json.loads((snapshot / "config.json").read_text())
     h, heads = config["hidden_size"], config["num_attention_heads"]
