@@ -318,8 +318,10 @@ mod tests {
     fn installed_coordinator_arena_inventory() -> Result<()> {
         let hub = std::env::var_os("HF_HOME").map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from("/mnt/sparknest/hf-home"));
-        let snapshot = hub.join("hub/models--wrldsuksgo2mars--Muse-Spark-Open-EXL3-K4-Core-K6/snapshots/89998fb177acd9a862ac8bd4fb79bfd50e940c97");
-        let checkpoint = crate::plan::Checkpoint::inventory(&snapshot)?;
+        // The retired standalone Core-K6 checkpoint is the MC checkpoint's k6-compact view.
+        let snapshot = hub.join("hub/models--wrldsuksgo2mars--Muse-Spark-Open-EXL3-K4-MC/snapshots/cc5dc2537083177e3f02ea0b2d9dfc179d40425c");
+        let view = crate::plan::checkpoint::CheckpointView::select(&snapshot, crate::plan::checkpoint::CoreView::K6Compact)?;
+        let checkpoint = crate::plan::Checkpoint::inventory_view(&view)?;
         let cfg = MuseSparkConfig::from_hf(&checkpoint.config)?;
         let core = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
         let global = GlobalLayout::new(&cfg, &core)?;

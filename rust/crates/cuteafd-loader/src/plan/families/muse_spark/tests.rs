@@ -343,8 +343,10 @@ fn check_target_arena_report(input: &testing::BudgetedPlanInput, report: &PlanRe
 fn installed_target_admission_matches_runtime_arenas() {
     let hub = std::env::var_os("HF_HOME").map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("/mnt/sparknest/hf-home"));
-    let snapshot = hub.join("hub/models--wrldsuksgo2mars--Muse-Spark-Open-EXL3-K4-Core-K6/snapshots/89998fb177acd9a862ac8bd4fb79bfd50e940c97");
-    let input = testing::BudgetedPlanInput::open(&snapshot).unwrap();
+    // The retired standalone Core-K6 checkpoint is the MC checkpoint's k6-compact view.
+    let snapshot = hub.join("hub/models--wrldsuksgo2mars--Muse-Spark-Open-EXL3-K4-MC/snapshots/cc5dc2537083177e3f02ea0b2d9dfc179d40425c");
+    let view = plan::checkpoint::CheckpointView::select(&snapshot, plan::checkpoint::CoreView::K6Compact).unwrap();
+    let input = testing::BudgetedPlanInput::open_view(&view).unwrap();
     check_target_arena_admission(&input);
 }
 

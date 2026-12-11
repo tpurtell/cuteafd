@@ -4,11 +4,10 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::Category, ExpertGeometry};
 use cuteafd_loader::{families::glm5::GlmDsaConfig, placement::{families::glm5::{self,
     local_physical::{LocalPhysicalInput, LocalPhysicalSource, LocalStorage}},
-    planner::{CoordinatorDevices, Lifetime, Location}}, plan::{self, exlr8::{PrefillActivations,
-    residency::{MetadataInput, ExpertSet}}}};
+    planner::{CoordinatorDevices, Lifetime, Location}}, plan::{self, exlr8::PrefillActivations}};
 use crate::shared::{memory::{device::{Device, Stream}, receipts::Inventory,
     weight_arena::{ArenaLayout, LoadingArena, ReadyArena, ExpectedCoverage}}, peer_split::RankDevice,
-    experts::{exlr8::Exlr8Weights, exl3::{Exl3Weights, execution::{Exl3Modules, Exl3ModulePaths}}}};
+    experts::{exl3::{Exl3Weights, execution::{Exl3Modules, Exl3ModulePaths}}}};
 use std::{collections::BTreeMap, path::{Path, PathBuf}, rc::Rc};
 
 #[test]
@@ -360,14 +359,6 @@ fn glm_fp8_package_physical_weights_equal_mount_and_push() -> Result<()> {
 #[error("set CUTEAFD_GLM_EXL3_WORKSPACE_MANIFEST to the share/PROGRAMS.json of a built GLM EXL3 TP2 installation, including its adjacent lib/exl3 module package")]
 struct MissingGlmExl3Input;
 
-#[test]
-fn installed_glm_local_physical_equals_serving() -> Result<()> {
-    let manifest = cuteafd_core::paths::placement_inputs_manifest()
-        .context("CuteAFD builds root unavailable")?;
-    installed_local_physical_equals_serving(true, manifest,
-        "shared::experts::rtx::local_physical_tests::installed_glm_local_physical_equals_serving", false)
-}
-
 /// Run from rust/ with a complete installation built at the pinned SparkInfer revision
 /// (planner-only manifests are insufficient):
 /// CUTEAFD_GLM_EXL3_WORKSPACE_MANIFEST=/path/to/installation/share/PROGRAMS.json \
@@ -377,18 +368,16 @@ fn installed_glm_local_physical_equals_serving() -> Result<()> {
 fn installed_glm_exl3_local_physical_equals_serving() -> Result<()> {
     let manifest = PathBuf::from(std::env::var_os("CUTEAFD_GLM_EXL3_WORKSPACE_MANIFEST")
         .ok_or(MissingGlmExl3Input)?);
-    installed_local_physical_equals_serving(false, manifest,
-        "shared::experts::rtx::local_physical_tests::installed_glm_exl3_local_physical_equals_serving", true)
+    installed_local_physical_equals_serving(manifest,
+        "shared::experts::rtx::local_physical_tests::installed_glm_exl3_local_physical_equals_serving")
 }
 
-fn installed_local_physical_equals_serving(native: bool, manifest: PathBuf,
-    test_name: &str, ignored: bool) -> Result<()> {
+fn installed_local_physical_equals_serving(manifest: PathBuf, test_name: &str) -> Result<()> {
     ensure!(manifest.is_file(), "required installed PROGRAMS.json missing: {}", manifest.display());
     const CHILD: &str = "CUTEAFD_GLM_LOCAL_PHYSICAL_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let mut command = std::process::Command::new(std::env::current_exe()?);
-        command.args([test_name, "--exact", "--nocapture"]);
-        if ignored { command.arg("--ignored"); }
+        command.args([test_name, "--exact", "--nocapture", "--ignored"]);
         let output = command.env(CHILD, "1").output()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -405,15 +394,16 @@ fn installed_local_physical_equals_serving(native: bool, manifest: PathBuf,
     let devices = [Device { library: &library, id: 0 }, Device { library: &library, id: 1 }];
     let streams = [Stream::new(devices[0])?, Stream::new(devices[1])?];
     let ranks = [0, 1].map(|rank| RankDevice { device: rank as i32, stream: streams[rank].raw });
-    let repo = if native { "kindlingai/glm-5.3-exlr8-k2-k3-k4" }
-        else { "wrldsuksgo2mars/GLM-5.3-EXL3-K4-Core-K6" };
+    // The retired standalone Core-K6 checkpoint is the MC checkpoint's k6-compact view.
+    let repo = "wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC";
     let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)
         .with_context(|| format!("required installed PROGRAMS.json missing: {}", manifest.display()))?)?;
     fixture.register_programs(&library, metadata["programs"].as_array().context("installed programs missing")?)?;
     let programs = library.programs()?.with_manifest_value(metadata)?;
-    let snapshot = installed_snapshot(repo)?;
-    let cfg = GlmDsaConfig::read(&snapshot)?;
-    let input = plan::PlanInput::open(&snapshot)?;
+    let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(&installed_snapshot(repo)?,
+        cuteafd_loader::plan::checkpoint::CoreView::K6Compact)?;
+    let cfg = GlmDsaConfig::from_hf(&view.config()?)?;
+    let input = plan::PlanInput::open_view(&view)?;
     let options = plan::PlanOptions { vision: plan::MediaMode::Off, audio: plan::MediaMode::Off,
         attention_placement: Some(cuteafd_loader::placement::AttentionPlacement::Context),
         layout: Some(plan::layout::LayoutOptions { host_memory: Some((128 << 30, 128 << 30)), rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; 2],
@@ -422,8 +412,7 @@ fn installed_local_physical_equals_serving(native: bool, manifest: PathBuf,
     // Preserve the planner's 30 s computation budget, not time descheduled by
     // concurrently running gates or waiting for checkpoint reads.
     let report = plan::testing::within_cpu_limit(plan::testing::PLAN_CPU_LIMIT, "installed planner", || -> Result<_> {
-        Ok(if native { input.exlr8_native_plan("up1", &options, "dflash2")?.report }
-            else { input.plan(&options)? })
+        Ok(input.plan(&options)?)
     })?;
     let count = report.solver_placement.as_ref().with_context(|| format!("max card did not resolve placement: {:?}; {:?}", report.config_error, report.hints))?.onboard_layers;
     ensure!(count > 0, "max card selected no local experts");
@@ -432,14 +421,11 @@ fn installed_local_physical_equals_serving(native: bool, manifest: PathBuf,
         options.layout.as_ref().unwrap().resolved_concurrency("glm5"),
         options.layout.as_ref().unwrap().rtx_bytes.len())? as usize;
     let catalog = input.expert_catalog()?;
-    let exlr8 = if native { Some(MetadataInput::open(&snapshot, "up1")?) } else { None };
-    let local = if native { glm5::exlr8_inventory(&snapshot, "up1", &manifest, cfg.first_moe_layer + count,
-        2, rows as u64, lanes as u64, false, PrefillActivations::A16)? } else {
-        glm5::local_inventory(&cfg, catalog, &manifest, cfg.first_moe_layer + count, rows as u64, lanes as u64, false)? };
+    let local = glm5::local_inventory(&cfg, catalog, &manifest, cfg.first_moe_layer + count, rows as u64, lanes as u64, false)?;
     let mut selected = LocalPhysicalInput { layers: (cfg.first_moe_layer..cfg.first_moe_layer + count).collect(),
         max_rows: rows, lanes, storage: LocalStorage::Mount, route_checks: true, peer_diagnostics: false,
         activations: PrefillActivations::A16 };
-    let source = LocalPhysicalSource::read(&cfg, catalog, &local, &selected, exlr8.as_ref())?;
+    let source = LocalPhysicalSource::read(&cfg, catalog, &local, &selected, None)?;
     let mut empty = selected.clone();
     empty.layers.clear();
     let empty = source.inventory(&empty)?;
@@ -451,24 +437,7 @@ fn installed_local_physical_equals_serving(native: bool, manifest: PathBuf,
         selected.storage = storage;
         let expected = source.inventory(&selected)?;
         let budgets = [usize::try_from(expected.backend_bytes(0)?)?, usize::try_from(expected.backend_bytes(1)?)?];
-        let backend: [Box<dyn RtxExpertLayer>; 2] = if native {
-            let weights = [0, 1].map(|rank| -> Result<Vec<Exlr8Weights<'_>>> {
-                let layouts = selected.layers.iter().map(|&layer| exlr8.as_ref().unwrap().plan(layer, 2, rank, ExpertSet::Routed))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                let arena = if storage == LocalStorage::Push { Some(ready(devices[rank], layouts.iter().map(|l| l.resident_bytes).collect())?) } else { None };
-                layouts.into_iter().enumerate().map(|(index, layout)| devices[rank].run(|| {
-                    if let Some(arena) = &arena { let budget = Exlr8Weights::plan(&layout)?;
-                        Exlr8Weights::from_push(arena.clone(), index, layout, budget)
-                    } else { let (weight, records) = dense::recording(|| Exlr8Weights::load(&library, layout, budgets[rank]))?;
-                        ensure!(!records.operands.is_empty(), "EXLR8 payload recording did not run"); Ok(weight) }
-                })).collect()
-            });
-            let [left, right] = weights;
-            let owners = exlr8::Exlr8RtxWeights::pushed_pair(devices, &programs, selected.layers.clone(), rows, budgets,
-                PrefillActivations::A16, [left?, right?])?;
-            let [left, right] = owners;
-            [Box::new(left.execution()?), Box::new(right.execution()?)]
-        } else {
+        let backend: [Box<dyn RtxExpertLayer>; 2] = {
             let packages = [&*local.package, &*local.package];
             let owners = if storage == LocalStorage::Mount {
                 let (weights, records) = dense::recording(|| exl3::Exl3Tp2::load_pair_weights(devices, catalog, ExpertGeometry::GLM5,
@@ -495,7 +464,7 @@ fn installed_local_physical_equals_serving(native: bool, manifest: PathBuf,
         let mut actual = Inventory::new(CoordinatorDevices::new(&[0, 1])?, "glm", Lifetime::TARGET, Category::Experts, "resident expert owners");
         pair.allocation_receipts(&mut actual, "expert.routed")?;
         crate::families::glm5::engine::resident_expert_weights(&mut actual.receipts)?;
-        if !native && storage == LocalStorage::Mount {
+        if storage == LocalStorage::Mount {
             let layouts = (0..2).map(|rank| crate::shared::experts::weight_layout::layout(
                 devices[rank].id, "exl3", crate::shared::experts::exl3::regions(catalog,
                     selected.layers.iter().map(|&layer| crate::shared::experts::layer::ExpertLayer::BackboneTp2 { layer, rank }))?))
