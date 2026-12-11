@@ -1674,9 +1674,10 @@ def test_placement_worker_setup_resolves_real_worktree_submodule(tmp_path, monke
         monkeypatch.setenv("CUTEAFD_SPARKINFER_LOCK_FILE", str(lock_path if source_env == "wrapper" else tree.candidate_lock))
     publisher = compare_sm.load_file("placement_alias", tree.alias / "scripts/build/export-placement-inputs.py")
     assert publisher.ROOT == publisher.compare.ROOT == tree.real
+    monkeypatch.setattr(publisher, "PROGRAM_BATCH_MAX_GROUPS", 1)
     calls = placement_probe(publisher, tree.real, tree.source, lock_path, monkeypatch)
-    # Catalog is inline before packages are submitted; shards and SM170 use the
-    # admitted executor. W1 never creates a pool.
+    # Catalog is inline before packages are submitted; W1 runs all batches inline
+    # without a pool, while W2 runs primary and SM170 batches in the admitted executor.
     import threading
     worker_threads = []
     probe_run = publisher.WorkerRuns.run
@@ -1685,27 +1686,213 @@ def test_placement_worker_setup_resolves_real_worktree_submodule(tmp_path, monke
             worker_threads.append(threading.current_thread().name)
         return probe_run(self, command, **kwargs)
     monkeypatch.setattr(publisher.WorkerRuns, "run", track_run)
-    job = ("programs", "export_b12x_dsv4_aot.py", [])
-    serial = publisher.compile_job(job, tmp_path / "serial", None, tree.lock, 10)
+    main_thread = threading.current_thread().name
+    serial_job = ("programs", "export_b12x_dsv4_aot.py", [])
+    serial = publisher.compile_job(serial_job, tmp_path / "serial", None, tree.lock, 10)
     assert serial["sparkinfer_revision"] == tree.lock["revision"]
     assert serial["execution_stats"]["sm170_programs"] == 2
-    assert [p["sms"] for p in calls] == [188, 170]
+    assert serial["execution_stats"]["sm170_batches"] == 2
+    assert [p["sms"] for p in calls] == [188, 170, 170]
+    assert worker_threads == [main_thread] * 3
 
+    batched_job = ("programs", "export_b12x_dsv4_aot.py", ["--geometry", "test"])
+    w1_start = len(calls)
+    w1_batched = publisher.compile_job(batched_job, tmp_path / "w1", None, tree.lock, 10)
+    assert w1_batched["execution_stats"]["shards"] == 2
+    assert w1_batched["execution_stats"]["sm170_programs"] == 2
+    assert w1_batched["execution_stats"]["sm170_batches"] == 2
+    assert calls[w1_start]["catalog_only"]
+    assert [tuple(p["selected_objects"]) for p in calls[w1_start + 1:w1_start + 3]] == [("a",), ("b",)]
+    assert [tuple(p["selected_objects"]) for p in calls[w1_start + 3:w1_start + 5]] == [("a",), ("b",)]
+    assert all(p["sms"] == 170 for p in calls[w1_start + 3:w1_start + 5])
+    assert worker_threads[w1_start:] == [main_thread] * 5
+
+    w2_start = len(calls)
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix="admitted-placement") as pool:
-        sharded = publisher.compile_job(job, tmp_path / "sharded", None, tree.lock, 10,
+        sharded = publisher.compile_job(batched_job, tmp_path / "sharded", None, tree.lock, 10,
                                         program_pool=pool, workers=2)
     assert sharded["execution_stats"]["shards"] == 2
     assert sharded["execution_stats"]["sm170_programs"] == 2
-    assert calls[2]["catalog_only"]
-    assert {tuple(p["selected_objects"]) for p in calls[3:5]} == {("a",), ("b",)}
-    assert calls[5]["sms"] == 170
-    assert worker_threads[:3] == [threading.current_thread().name] * 3
-    assert len(worker_threads[3:]) == 3
-    assert all(thread.startswith("admitted-placement") for thread in worker_threads[3:])
-    for path in (tmp_path / "serial", tmp_path / "sharded"):
+    assert sharded["execution_stats"]["sm170_batches"] == 2
+    assert calls[w2_start]["catalog_only"]
+    assert {tuple(p["selected_objects"]) for p in calls[w2_start + 1:w2_start + 3]} == {("a",), ("b",)}
+    assert {tuple(p["selected_objects"]) for p in calls[w2_start + 3:w2_start + 5]} == {("a",), ("b",)}
+    assert all(p["sms"] == 170 for p in calls[w2_start + 3:w2_start + 5])
+    assert worker_threads[w2_start] == main_thread
+    assert len(worker_threads[w2_start + 1:]) == 4
+    assert all(thread.startswith("admitted-placement") for thread in worker_threads[w2_start + 1:])
+    for path in (tmp_path / "serial", tmp_path / "w1", tmp_path / "sharded"):
+        assert sorted(p.name for p in (path / ".sm170/programs").iterdir()) == ["0", "1"]
         records = json.loads((path / "programs/program-records.json").read_text())
         assert set(records) == {"a.o", "b.o"}
         assert all(record["sm170_object_sha256"] == record["object_sha256"] for record in records.values())
+
+
+def test_batched_primary_and_sm170_parity_changed_only_union_and_stage0_replay(tmp_path, monkeypatch, placement_worktree):
+    from concurrent.futures import ThreadPoolExecutor
+
+    tree = placement_worktree
+    publisher = compare_sm.load_file("placement_batched_parity", tree.real / "scripts/build/export-placement-inputs.py")
+    monkeypatch.setattr(publisher, "PROGRAM_BATCH_MAX_GROUPS", 2)
+    manifest = {"schema": 1, "capability": [12, 0], "programs": []}
+    catalog_groups = [
+        {"name": "a", "labels": ["a_sm170", "a_sm188"]},
+        {"name": "b", "labels": ["b"]},
+        {"name": "c", "labels": ["c"]},
+        {"name": "d", "labels": ["d"]},
+        {"name": "e", "labels": ["e"]},
+    ]
+    all_labels = [label for g in catalog_groups for label in g["labels"]]
+    source_file = tree.real / "identity.txt"
+    source_digest = compare_sm.sha(source_file.read_bytes())
+
+    def fake_stage0_inputs(root, payload, capability):
+        return {"exporter": payload["exporter"], "args": payload["args"], "sms": payload["sms"],
+                "capability": list(capability)}
+
+    monkeypatch.setattr(publisher.kernel_records, "stage0_inputs", fake_stage0_inputs)
+
+    version_map = {label: "v1-" + label for label in all_labels}
+    sm170_fault = {"mode": None}
+    recorded_calls = []
+
+    def fake_run_worker(payload, staging, timeout, env, log, runs):
+        output = Path(payload["output"])
+        recorded_calls.append((payload["sms"], payload.get("catalog_only", False),
+                               output.relative_to(staging).as_posix(),
+                               list(payload["selected_objects"]) if "selected_objects" in payload else None,
+                               list(payload["args"])))
+        stage0 = fake_stage0_inputs(publisher.ROOT, payload, (12, 0))
+        context = dict(sparkinfer_revision=tree.lock["revision"],
+                       source_tree_sha256=tree.lock["source_tree_sha256"],
+                       cuda_initialized=False, capability=[12, 0], exporter=payload["exporter"],
+                       args=payload["args"], seconds=1, stage0_inputs=stage0,
+                       source_reads_sha256={"identity.txt": source_digest})
+        (output / "comparison-context.json").write_text(json.dumps(context, indent=2) + "\n")
+        if payload.get("catalog_only"):
+            (output / "program-catalog.json").write_text(json.dumps({
+                "manifest": manifest, "programs": catalog_groups}, indent=2) + "\n")
+            return
+        labels = list(payload.get("selected_objects", all_labels))
+        if payload["sms"] == 170:
+            if sm170_fault["mode"] == "error" and "c" in labels:
+                raise RuntimeError("simulated SM170 batch failure")
+            sm_records = {lbl + ".o": {"object_sha256": version_map[lbl]} for lbl in labels}
+            if sm170_fault["mode"] == "extra" and "c" in labels:
+                sm_records["stray.o"] = {"object_sha256": "stray"}
+            elif sm170_fault["mode"] == "missing" and "c" in labels:
+                sm_records.pop("c.o")
+            (output / "program-records.json").write_text(json.dumps(sm_records, indent=2, sort_keys=True) + "\n")
+            # Emit partial secondary manifest to verify primary never merges or re-splits card plans.
+            (output / "dsv4_programs.json").write_text(json.dumps({"partial_secondary": labels}) + "\n")
+            return
+        selected_groups = [g for g in catalog_groups if set(g["labels"]) <= set(labels)]
+        programs = []
+        for g in selected_groups:
+            if len(g["labels"]) > 1:
+                programs.append({
+                    "name": g["name"], "capacity_rows": 1, "family": "test",
+                    "card_plans": [{"label": lbl, "object_sha256": version_map[lbl]} for lbl in g["labels"]],
+                })
+            else:
+                lbl = g["labels"][0]
+                programs.append({"name": g["name"], "capacity_rows": 1, "family": "test",
+                                 "object_sha256": version_map[lbl]})
+        (output / "dsv4_programs.json").write_text(json.dumps({**manifest, "programs": programs}, indent=2) + "\n")
+        (output / "program-records.json").write_text(json.dumps({
+            lbl + ".o": {"object_sha256": version_map[lbl], "ir_sha256": "ir-" + version_map[lbl]}
+            for lbl in labels}, indent=2, sort_keys=True) + "\n")
+        (output / "comparison-plans.json").write_text(json.dumps({lbl: {"geometry": {}} for lbl in labels}, indent=2) + "\n")
+        (output / "dsv4_programs.h").write_text("\n".join([
+            "#pragma once",
+            *(f'#include "{lbl}.h"' for lbl in labels),
+            "#define CUTEAFD_DSV4_CC_MINOR 0",
+            "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join('{"' + g["name"] + '", entry}' for g in selected_groups),
+            "",
+        ]))
+        for lbl in labels:
+            (output / (lbl + ".o")).write_bytes(version_map[lbl].encode())
+            (output / (lbl + ".h")).write_text("hdr-" + lbl)
+
+    monkeypatch.setattr(publisher, "run_worker", fake_run_worker)
+
+    # 1. Byte-identical parity across monolithic serial, W1 batched inline, and W2 batched executor.
+    serial_job = ("programs", "export_b12x_dsv4_aot.py", ["--max-context", "1048576"])
+    batched_job = ("programs", "export_b12x_dsv4_aot.py", ["--geometry", "test", "--max-context", "1048576"])
+    publisher.compile_job(serial_job, tmp_path / "serial", None, tree.lock, 10)
+    w1 = publisher.compile_job(batched_job, tmp_path / "w1", None, tree.lock, 10)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        w2 = publisher.compile_job(batched_job, tmp_path / "w2", None, tree.lock, 10,
+                                   program_pool=pool, workers=2)
+    assert w1["execution_stats"]["shards"] == w2["execution_stats"]["shards"] == 3
+    assert w1["execution_stats"]["sm170_batches"] == w2["execution_stats"]["sm170_batches"] == 3
+    for filename in ("dsv4_programs.json", "dsv4_programs.h", "comparison-plans.json", "program-records.json",
+                     *(lbl + ext for lbl in all_labels for ext in (".o", ".h"))):
+        expected_bytes = (tmp_path / "serial/programs" / filename).read_bytes()
+        assert (tmp_path / "w1/programs" / filename).read_bytes() == expected_bytes
+        assert (tmp_path / "w2/programs" / filename).read_bytes() == expected_bytes
+    # Full original args and stage0_inputs preserved in merged comparison-context.json.
+    w1_ctx = json.loads((tmp_path / "w1/programs/comparison-context.json").read_text())
+    w2_ctx = json.loads((tmp_path / "w2/programs/comparison-context.json").read_text())
+    assert w1_ctx["args"] == w2_ctx["args"] == batched_job[2]
+    assert w1_ctx["stage0_inputs"] == w2_ctx["stage0_inputs"] == fake_stage0_inputs(
+        publisher.ROOT, {"exporter": batched_job[1], "args": batched_job[2], "sms": 188}, (12, 0))
+
+    # 2. Build a previous publication from w1 for incremental changed-only SM170 and stage0 replay.
+    previous = tmp_path / "previous"
+    publisher.copy_replay_metadata(tmp_path / "w1", previous, [batched_job])
+    prev_records = publisher.publication_records(tmp_path / "w1", [batched_job])
+    # Mark distinct prior sm170 hashes on unchanged objects to prove prior pairs are preserved verbatim.
+    for unchanged in ("a_sm188.o", "b.o", "d.o"):
+        prev_records["programs/" + unchanged]["sm170_object_sha256"] = "prior-sm170-" + unchanged
+    files = {str(p.relative_to(previous)): compare_sm.sha(p.read_bytes())
+             for p in sorted(previous.rglob("*.json"))}
+    (previous / "INPUTS.json").write_text(json.dumps({
+        "files": files, "program_records": prev_records}, indent=2) + "\n")
+
+    # 3. Stage-0 replay with unchanged inputs skips compilation completely (0 worker calls).
+    recorded_calls.clear()
+    replayed = publisher.compile_job(batched_job, tmp_path / "replay", previous, tree.lock, 10, replay=True)
+    assert replayed["execution_stats"]["stage0_skipped"] is True
+    assert recorded_calls == []
+
+    # 4. Incremental changed-only SM170 batching: change ONLY a_sm170, c, e (keep a_sm188, b, d unchanged).
+    for changed in ("a_sm170", "c", "e"):
+        version_map[changed] = "v2-" + changed
+    recorded_calls.clear()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        inc = publisher.compile_job(batched_job, tmp_path / "incremental", previous, tree.lock, 10,
+                                    program_pool=pool, workers=2, replay=False)
+    assert inc["execution_stats"]["sm170_programs"] == 3
+    assert inc["execution_stats"]["sm170_batches"] == 2
+    sm170_calls = [(rel, sel) for sms, cat, rel, sel, _ in recorded_calls if sms == 170]
+    assert sorted(sm170_calls) == [
+        (".sm170/programs/0", ["a_sm170", "e"]),
+        (".sm170/programs/1", ["c"]),
+    ]
+    inc_records = json.loads((tmp_path / "incremental/programs/program-records.json").read_text())
+    for unchanged in ("a_sm188.o", "b.o", "d.o"):
+        assert inc_records[unchanged]["sm170_object_sha256"] == "prior-sm170-" + unchanged
+    for changed in ("a_sm170", "c", "e"):
+        assert inc_records[changed + ".o"]["sm170_object_sha256"] == "v2-" + changed
+    # Primary card plans remain intact (a still carries both a_sm170 and a_sm188).
+    inc_manifest = json.loads((tmp_path / "incremental/programs/dsv4_programs.json").read_text())
+    assert [p["label"] for p in inc_manifest["programs"][0]["card_plans"]] == ["a_sm170", "a_sm188"]
+
+    # 5. Failed or mismatched SM170 batch leaves original primary records untouched on disk.
+    for mode, exc_type, pattern in (
+        ("error", RuntimeError, "simulated SM170 batch failure"),
+        ("extra", ValueError, "differ from requested labels"),
+        ("missing", ValueError, "differ from requested labels"),
+    ):
+        sm170_fault["mode"] = mode
+        stage_fail = tmp_path / f"fail-{mode}"
+        with pytest.raises(exc_type, match=pattern):
+            publisher.compile_job(batched_job, stage_fail, previous, tree.lock, 10, replay=False)
+        untouched = json.loads((stage_fail / "programs/program-records.json").read_text())
+        assert all("sm170_object_sha256" not in rec for rec in untouched.values())
+        assert set(untouched) == {lbl + ".o" for lbl in all_labels}
+    sm170_fault["mode"] = None
 
 
 def test_placement_fingerprints_honor_explicit_alias_and_restore_environment(monkeypatch, placement_worktree):
