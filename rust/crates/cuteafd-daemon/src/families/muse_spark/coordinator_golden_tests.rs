@@ -279,7 +279,7 @@ fn dump_max_group_plan_from_installed_headers() -> Result<()> {
     }
     let sidecar_file = std::io::BufWriter::new(std::fs::File::create(&sidecar)?);
     serde_json::to_writer(sidecar_file, &serde_json::json!({
-        "model": "wrldsuksgo2mars/Muse-Spark-Open-EXL3-K4-Core-K6",
+        "model": "wrldsuksgo2mars/Muse-Spark-Open-EXL3-K4-MC",
         "layout": "2 RTX + 6 Sparks, EXL3 K4/K5 TP6, 0 onboarded RTX expert layers",
         "world": SPARKS + GPUS,
         "sparks": SPARKS,

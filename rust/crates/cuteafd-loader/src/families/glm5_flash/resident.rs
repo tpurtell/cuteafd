@@ -462,24 +462,34 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "reads the installed GLM Flash MC and official checkpoint headers"]
     fn real_exl3_and_fp8_headers_match_rc3_uploaded_operands() {
         let home = std::env::var_os("HF_HOME").map(std::path::PathBuf::from)
             .unwrap_or_else(|| "/mnt/sparknest/hf-home".into());
-        for model in ["wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-Core-FP8", "zai-org/GLM-5.3-Flash"] {
-            let Ok(resolved) = crate::resolve_snapshot_at_revision(model, Some(&home), None) else { continue };
-            let Some(path) = resolved.snapshot_path else { continue };
-            let checkpoint = Checkpoint::open(&path).unwrap();
+        // The retired standalone Core-FP8 checkpoint is the MC checkpoint's fp8-compact view.
+        // Expected: (single-rank, TP2 rank-0, TP2 rank-1 before the router replica, single-rank packed head).
+        // Measured: packing the head leaves the fp8-compact total unchanged.
+        for (model, revision, view, expected) in [
+            ("wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC", "175fb98fab962a07f9ec77d51c0f7505eb0091b6",
+                crate::plan::checkpoint::CoreView::Fp8Compact,
+                (8_838_194_176, 5_021_134_848, 4_287_444_480, 8_838_194_176)),
+            ("zai-org/GLM-5.3-Flash", "", crate::plan::checkpoint::CoreView::Original,
+                (14_034_716_416, 7_936_512_768, 6_568_588_800, 14_034_716_416 - 1_268_776_960 + 956_074_752))] {
+            let resolved = crate::resolve_snapshot_at_revision(model, Some(&home),
+                Some(revision).filter(|r| !r.is_empty())).unwrap();
+            let path = resolved.snapshot_path.unwrap_or_else(|| panic!("required checkpoint {model} missing"));
+            let view = crate::plan::checkpoint::CheckpointView::select(&path, view).unwrap();
+            let checkpoint = Checkpoint::open_view(&view).unwrap();
             let cfg = GlmNextConfig::from_hf(&checkpoint.config).unwrap();
-            // Original retains all BF16 KDA projections and the BF16 shared head.
             let single = resident_weights(&checkpoint, &cfg, cfg.layers, 1, Default::default()).unwrap();
-            assert_eq!((single[0].embedding, single[0].weights),
-                (1_268_776_960, 14_034_716_416), "{model}");
             let packed = GlmfRepresentation { head: GlmfHeadFormat::Packed, ..Default::default() };
             let packed = resident_weights(&checkpoint, &cfg, cfg.layers, 1, packed).unwrap();
-            assert_eq!(packed[0].weights, 14_034_716_416 - 1_268_776_960 + 956_074_752, "{model}");
             let split = resident_weights(&checkpoint, &cfg, cfg.layers, 2, Default::default()).unwrap();
-            assert_eq!((split[0].weights, split[1].weights),
-                (7_936_512_768, 6_568_588_800 + router_replica_bytes(&checkpoint, &cfg, cfg.layers).unwrap()), "{model}");
+            let router = router_replica_bytes(&checkpoint, &cfg, cfg.layers).unwrap();
+            assert_eq!(single[0].embedding, 1_268_776_960, "{model}");
+            assert_eq!(single[0].weights, expected.0, "{model}");
+            assert_eq!(packed[0].weights, expected.3, "{model}");
+            assert_eq!((split[0].weights, split[1].weights), (expected.1, expected.2 + router), "{model}");
             assert_eq!(split[1].embedding, 0);
         }
     }
