@@ -1390,4 +1390,32 @@ mod family_tests {
         }
         Ok(())
     }
+
+    /// The pinned Ergo EXL3 K4 MC revision carries the family's reply-ref sidecar (#573): every
+    /// view exposes the entry, bound to the package's BF16 source, and the file is the stored one.
+    #[test]
+    fn installed_ergo_mc_reply_ref_sidecar_at_pinned_revision() -> Result<()> {
+        const REVISION: &str = "d3406adb334406347a1360670d5501c3f89fb84d";
+        const SHA256: &str = "844b46e3dcfefb99f8fa943a82debb0c70936e69b7b4a850d30d26ff2f6e43cd";
+        let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/configs");
+        for profile in ["min", "max"] {
+            let config = std::fs::read_to_string(examples.join(format!("ergo-exl3-k4-mc-{profile}.config")))?;
+            assert!(config.lines().any(|line| line == format!("MODEL_REVISION={REVISION}")), "{profile} pin");
+        }
+        let home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").context("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required")?;
+        let snapshot = crate::model_cache_dir(Path::new(&home), "wrldsuksgo2mars/Ergo-EXL3-K4-MC")
+            .join("snapshots").join(REVISION);
+        for mode in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact, CoreView::Fp8Compact] {
+            let view = CheckpointView::select(&snapshot, mode)?;
+            let reply_ref = view.reply_ref().with_context(|| format!("{mode}: no reply_ref"))?;
+            assert_eq!((reply_ref.file.as_str(), reply_ref.sha256.as_str()), (REPLY_REF_FILE, SHA256), "{mode}");
+            assert_eq!((reply_ref.source.repo.as_str(), reply_ref.source.revision.as_str()),
+                ("Amazon-FMR/Ergo-bf16", "f47e685ec4b5095a0880e05cc514a4026859f9ed"), "{mode}");
+            assert_eq!(reply_ref.layers, (1..=63).collect::<Vec<_>>(), "{mode}");
+            assert_eq!((reply_ref.experts, reply_ref.intermediate, reply_ref.min_rows), (256, 4096, 8), "{mode}");
+        }
+        let bytes = std::fs::read(snapshot.join(REPLY_REF_FILE))?;
+        assert_eq!((bytes.len(), format!("{:x}", Sha256::digest(&bytes))), (264_320_816, SHA256.to_owned()));
+        Ok(())
+    }
 }

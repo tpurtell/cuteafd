@@ -296,6 +296,8 @@ MERGE_INSTALLED_PLANNERS = (
     # Ling-3.2-flash official release headers (and the plain K4 package synthesized from them).
     'plan::families::ling3::tests::installed_ling3_min_and_max_layouts_from_bound_owners',
     'plan::families::ling3::tests::installed_ling3_k4_package_min_and_max_layouts',
+    # The pinned Ergo EXL3 K4 MC revision's reply-ref sidecar (#573).
+    'plan::checkpoint::mc::family_tests::installed_ergo_mc_reply_ref_sidecar_at_pinned_revision',
 )
 INSTALLED_INPUT_TESTS = (
     *MERGE_INSTALLED_PLANNERS,
