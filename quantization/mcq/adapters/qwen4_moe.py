@@ -110,6 +110,7 @@ def _cells(function):
 def _dispatch(function):
     """The function a hub-kernel wrapper calls: Transformers wraps each one in a ``Func`` module whose
     ``forward`` closes over ``func``, which closes over the chosen ``implementation``."""
+    start = function
     for _ in range(4):
         if not hasattr(function, "__code__"):
             function = type(function).forward
@@ -119,7 +120,9 @@ def _dispatch(function):
         if "func" not in cells:
             break
         function = cells["func"]
-    raise ValueError(f"cannot tell which implementation {function!r} dispatches to")
+    if hasattr(start, "__code__"):          # a plain function set in place of the wrapper: itself
+        return start
+    raise ValueError(f"cannot tell which implementation {start!r} dispatches to")
 
 
 def gdn_kernels():
