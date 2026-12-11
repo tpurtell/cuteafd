@@ -343,9 +343,13 @@ impl Inventory {
         Self { geometry: model.geometry, source_bytes: model.source_bytes, publication: Publication::Fp8, mapped }
     }
 
-    fn mc(model: Qwen4MoeMc) -> Self {
+    /// The recipe prices the BF16 original core only: a compact view's trellis core arenas,
+    /// projection scratch and stage programs are not part of it yet.
+    fn mc(model: Qwen4MoeMc) -> Result<Self> {
+        ensure!(model.core.is_empty(), "the Qwen4 MoE recipe prices the BF16 original core; CORE_VIEW={} trellis \
+            core owners and stage programs are not priced yet", model.core_view.name());
         let mapped = model.mapped_placement();
-        Self { geometry: model.geometry, source_bytes: model.source_bytes, publication: Publication::Exl3, mapped }
+        Ok(Self { geometry: model.geometry, source_bytes: model.source_bytes, publication: Publication::Exl3, mapped })
     }
 
     /// The unit-major FP8 sets one physical rank holds (official FP8 publication only).
@@ -613,7 +617,7 @@ impl Model {
     pub fn from_checkpoint(headers: Checkpoint) -> Result<Self> {
         let model = match Qwen4MoeFp8::publication(&headers.config)? {
             Publication::Fp8 => Inventory::fp8(Qwen4MoeFp8::from_checkpoint(&headers)?),
-            Publication::Exl3 => Inventory::mc(Qwen4MoeMc::from_checkpoint(&headers)?),
+            Publication::Exl3 => Inventory::mc(Qwen4MoeMc::from_checkpoint(&headers)?)?,
         };
         let max_context = headers.text_config()["max_position_embeddings"].as_u64().context("max context")?;
         Ok(Self { headers, model, max_context })

@@ -1361,10 +1361,13 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
                     (cuteafd_core::ExpertGeometry::QWEN4_MOE, Some(std::sync::Arc::new(sources)))
                 }
                 // MC EXL3 quants (#610): the routed experts are an EXL3 catalog on the shared
-                // executor; the BF16 original core is the only executed view so far.
+                // executor. The loader inventories the K8/K6 compact trellis cores, but the
+                // engine runs the fused BF16 core programs only: a trellis core needs the
+                // projection-free GDN/attention/shared-expert stage programs and their dispatch.
                 cuteafd_loader::families::qwen4::moe_fp8::Publication::Exl3 => {
                     ensure!(args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original,
-                        "CORE_VIEW={} is not executed for Qwen4 MoE MC quants yet (#610 milestone 2); serve \
+                        "CORE_VIEW={} is not executed for Qwen4 MoE MC quants yet: the engine runs the fused BF16 \
+                         core programs, and a trellis core needs projection-free stage programs; serve \
                          CORE_VIEW=original", args.core_view.name());
                     ensure!(args.mtp == 0, "Qwen4 MoE native MTP is not run with MC EXL3 routed experts; set \
                         SPECULATOR=off or DFlash2");

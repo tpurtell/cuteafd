@@ -1,11 +1,14 @@
 //! Header-only inventories of the Qwen4-35B-A3B publications: the official FP8 release
-//! and the MC EXL3 quants (BF16 original core, K4 routed experts; #610). The native
-//! program registry and placement solver admit serving separately.
+//! and the MC EXL3 quants (K4 routed experts beside a BF16 original core or a K8/K6
+//! compact trellis core; #610). The native program registry and placement solver admit
+//! serving separately.
 use super::config::{Qwen4Architecture, Qwen4Attention, Qwen4Config};
 use super::NgramHasher;
-use crate::plan::checkpoint::{Checkpoint, ModuleNumerics};
+use crate::formats::exl3_storage::Exl3Codebook;
+use crate::formats::trellis_core::CoreProjection;
+use crate::plan::checkpoint::{Checkpoint, CoreView, ModuleNumerics};
 use cuteafd_core::DType;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -82,7 +85,7 @@ impl Qwen4MoeFp8 {
     /// admission, even when the other (non-PLE) headers have not been opened.
     pub(crate) fn mapped_ple_headers(checkpoint: &Checkpoint, cfg: &Qwen4Config)
         -> Result<crate::formats::mapped_preload::MappedPlacement, InventoryError> {
-        let mut headers = Headers { checkpoint, consumed: BTreeSet::new(), excluded: None, routed: Publication::Fp8 };
+        let mut headers = Headers { checkpoint, consumed: BTreeSet::new(), excluded: None, routed: Publication::Fp8, core: &EMPTY_CORE };
         let (_, payload, _) = headers.ple_table(cfg)?;
         Ok(mapped_ple_placement(payload))
     }
@@ -196,14 +199,20 @@ impl Qwen4MoeFp8 {
                 }
                 Ok(Publication::Fp8)
             }
-            Some("exl3") => match quant.get("codebook").map(serde_json::Value::as_str) {
-                None | Some(Some("mcg" | "mul1" | "fitq")) => Ok(Publication::Exl3),
-                Some(other) => Err(InventoryError::Config(format!("unsupported MC EXL3 codebook {other:?}"))),
-            },
+            Some("exl3") => Self::mc_codebook(config).map(|_| Publication::Exl3),
             other => Err(InventoryError::Config(format!(
                 "quant_method {other:?}: expected the official dynamic block FP8 publication or an MC EXL3 \
                  checkpoint (quant_method exl3)"))),
         }
+    }
+
+    /// The EXL3 codebook an MC checkpoint's `quantization_config` declares (`codebook`:
+    /// mcg, mul1 or fitq; MCG when omitted). Routed experts and the compact trellis core
+    /// share it.
+    pub fn mc_codebook(config: &serde_json::Value) -> Result<Exl3Codebook, InventoryError> {
+        let Some(declared) = config["quantization_config"].get("codebook") else { return Ok(Exl3Codebook::Mcg) };
+        declared.as_str().and_then(Exl3Codebook::from_marker)
+            .ok_or_else(|| InventoryError::Config(format!("unsupported MC EXL3 codebook {declared}")))
     }
 
     pub(crate) fn from_checkpoint(checkpoint: &Checkpoint) -> Result<Self, InventoryError> {
@@ -223,7 +232,7 @@ impl Qwen4MoeFp8 {
             let module = module.as_str().ok_or_else(|| Config("non-string modules_to_not_convert entry".into()))?;
             excluded.insert(module);
         }
-        let mut headers = Headers { checkpoint, consumed: BTreeSet::new(), excluded: Some(excluded), routed: Publication::Fp8 };
+        let mut headers = Headers { checkpoint, consumed: BTreeSet::new(), excluded: Some(excluded), routed: Publication::Fp8, core: &EMPTY_CORE };
         let (bytes, ple_table_rows, ple_table_bytes) = headers.publication(&cfg)?;
         const PUBLICATION_TENSORS: usize = 64_361;
         if checkpoint.tensors.len() != PUBLICATION_TENSORS {
@@ -240,12 +249,18 @@ impl Qwen4MoeFp8 {
 /// the BF16 original core and every non-expert tensor exactly as the official publication
 /// stores them (the PLE table as 128 unscaled E4M3 shards with one BF16 scale, the only
 /// layout `qwen4moe_ple_fp8` reads), plus K4 EXL3 routed experts per expert and projection
-/// (`model.language_model.layers.{L}.mlp.experts.{E}.{gate,up,down}_proj.*`). The routed
-/// trellis storage itself is validated by the expert catalog; the native MTP layer's own
-/// routed experts are inventoried but not run (#610 follow-up).
+/// (`model.language_model.layers.{L}.mlp.experts.{E}.{gate,up,down}_proj.*`). A compact
+/// view (`k8-compact`, `k6-compact`) stores the whole core keep-list
+/// ([`super::core::compact_core_shape`]) as trellis at the view's width in the routed
+/// codebook instead of BF16. The routed trellis storage itself is validated by the expert
+/// catalog; the native MTP layer's own routed experts are inventoried but not run (#615).
 #[derive(Debug)]
 pub struct Qwen4MoeMc {
     pub geometry: Qwen4Config,
+    pub codebook: Exl3Codebook,
+    pub core_view: CoreView,
+    /// The compact view's trellis core by stem (empty at the original view).
+    pub core: BTreeMap<String, CoreProjection>,
     pub source_bytes: SourceBytes,
     pub ple_table_rows: usize,
     /// Header-validated stored rows, excluding the layer-owned BF16 scale.
@@ -257,24 +272,32 @@ impl Qwen4MoeMc {
         mapped_ple_placement(self.ple_table_bytes)
     }
 
-    /// The selected view's indexed headers. Compact views carry trellis core tensors the
-    /// BF16 coordinator programs cannot run: they are refused until compact Qwen4 MoE cores
-    /// execute (#610 milestone 2).
+    /// The selected view's indexed headers: at a compact view, the whole keep-list as one
+    /// trellis module per projection (the view's width, the routed codebook) and every other
+    /// core tensor BF16, exactly as at the original view.
     pub fn from_checkpoint(checkpoint: &Checkpoint) -> Result<Self, InventoryError> {
         use InventoryError::Config;
         let cfg = Qwen4MoeFp8::geometry(&checkpoint.config)?;
         if Qwen4MoeFp8::publication(&checkpoint.config)? != Publication::Exl3 {
             return Err(Config("expected an MC EXL3 checkpoint (quant_method exl3)".into()));
         }
-        if let Some(view) = checkpoint.view.as_ref().filter(|view| view.mode() != crate::plan::checkpoint::CoreView::Original) {
-            return Err(Config(format!("CORE_VIEW={} is not executed for Qwen4 MoE yet; serve CORE_VIEW=original",
-                view.mode())));
-        }
-        let mut headers = Headers { checkpoint, consumed: BTreeSet::new(), excluded: None, routed: Publication::Exl3 };
+        let codebook = Qwen4MoeFp8::mc_codebook(&checkpoint.config)?;
+        let core_view = checkpoint.core_view();
+        let core = match core_view {
+            CoreView::Original => BTreeMap::new(),
+            CoreView::K8Compact | CoreView::K6Compact => super::core::compact_projections(&cfg, checkpoint, codebook)
+                .map_err(|e| Config(format!("{e:#}")))?,
+            CoreView::Fp8Compact => return Err(Config("CORE_VIEW=fp8-compact is not supported for Qwen4 MoE MC quants \
+                yet; serve original, k8-compact or k6-compact".into())),
+        };
+        let mut headers = Headers { checkpoint, consumed: BTreeSet::new(), excluded: None, routed: Publication::Exl3,
+            core: &core };
         let (bytes, ple_table_rows, ple_table_bytes) = headers.publication(&cfg)?;
-        Ok(Self { geometry: cfg, source_bytes: bytes, ple_table_rows, ple_table_bytes })
+        Ok(Self { geometry: cfg, codebook, core_view, core, source_bytes: bytes, ple_table_rows, ple_table_bytes })
     }
 }
+
+static EMPTY_CORE: BTreeMap<String, CoreProjection> = BTreeMap::new();
 
 struct Headers<'a> {
     checkpoint: &'a Checkpoint,
@@ -283,6 +306,8 @@ struct Headers<'a> {
     /// MC checkpoints carry no such list.
     excluded: Option<BTreeSet<&'a str>>,
     routed: Publication,
+    /// A compact MC view's trellis core: these keep-list matrices are not BF16.
+    core: &'a BTreeMap<String, CoreProjection>,
 }
 
 impl Headers<'_> {
@@ -402,6 +427,10 @@ impl Headers<'_> {
     }
 
     fn check(&mut self, name: &str, dtype: DType, shape: &[usize]) -> Result<u64, InventoryError> {
+        if let Some(projection) = name.strip_suffix(".weight").and_then(|stem| self.core.get(stem))
+            .filter(|projection| dtype == DType::Bf16 && projection.shape[..] == *shape) {
+            return Ok(self.trellis_core(projection));
+        }
         let t = self.checkpoint.header(name).ok_or_else(|| InventoryError::Missing(name.to_owned()))?;
         if t.dtype != dtype || t.shape != shape {
             return Err(InventoryError::Header {
@@ -428,6 +457,17 @@ impl Headers<'_> {
         }
         self.consumed.insert(&t.name);
         Ok(t.byte_length)
+    }
+
+    /// Consume one compact-view keep-list projection's EXL3 headers (validated by
+    /// [`super::core::compact_projections`]); stray companions stay unconsumed and fail.
+    fn trellis_core(&mut self, projection: &CoreProjection) -> u64 {
+        for suffix in crate::formats::exl3_storage::EXL3_SUFFIXES {
+            if let Some(t) = self.checkpoint.header(&format!("{}.{suffix}", projection.stem)) {
+                self.consumed.insert(&t.name);
+            }
+        }
+        projection.source_bytes
     }
 
     fn bf16(&mut self, root: &str, tensors: &[(&str, &[usize])]) -> Result<u64, InventoryError> {

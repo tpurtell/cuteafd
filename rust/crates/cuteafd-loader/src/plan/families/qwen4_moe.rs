@@ -1,8 +1,8 @@
 //! Qwen4-35B-A3B (qwen4_moe): the hybrid Qwen backbone (Gated DeltaNet with a QSA
 //! full-attention layer every fourth, hyper-connections, PLE) with 256 per-expert routed
 //! experts top-8: the official FP8 release (unit-major `qwen4moe:fp8` W8A8), or an MC EXL3
-//! quant (MCG, MUL1 or FITQ K4 experts on the shared EXL3 executor) at its BF16 original
-//! core view (#610). Placement is the shared `QwenMoe` recipe; serving admission stays
+//! quant (MCG, MUL1 or FITQ K4 experts on the shared EXL3 executor) with a BF16 original
+//! or K8/K6 compact trellis core view (#610). Placement is the shared `QwenMoe` recipe; serving admission stays
 //! refused until its device-measured owners qualify.
 use super::qwen::{classify, vision_shape};
 use super::{bf16, bf16_or_f32, describe, leaf, require};
@@ -79,6 +79,8 @@ impl Family for Qwen4Moe {
     fn open(&self, checkpoint: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {
         let cfg = Qwen4MoeFp8::geometry(&checkpoint.config).map_err(|e| ConfigError(e.to_string()))?;
         let publication = Qwen4MoeFp8::publication(&checkpoint.config).map_err(|e| ConfigError(e.to_string()))?;
+        let codebook = (publication == Publication::Exl3).then(|| Qwen4MoeFp8::mc_codebook(&checkpoint.config))
+            .transpose().map_err(|e| ConfigError(e.to_string()))?;
         let layers = (0..cfg.layers)
             .map(|layer| match cfg.attention[layer] {
                 Qwen4Attention::Gdn => LayerSpec { attention: AttentionKind::GatedDeltaNet, ffn: FfnKind::Moe, rope: None },
@@ -116,7 +118,7 @@ impl Family for Qwen4Moe {
                 }
             )],
         };
-        Ok(Box::new(Model { cfg, spec, publication }))
+        Ok(Box::new(Model { cfg, spec, publication, codebook }))
     }
 
     fn classify(&self, _spec: &ModelSpec, name: &str) -> Option<TensorRole> {
@@ -157,6 +159,8 @@ struct Model {
     cfg: Qwen4Config,
     spec: ModelSpec,
     publication: Publication,
+    /// An MC checkpoint's EXL3 codebook (routed experts and compact core share it).
+    codebook: Option<crate::formats::exl3_storage::Exl3Codebook>,
 }
 
 impl FamilyModel for Model {
@@ -276,14 +280,22 @@ impl FamilyModel for Model {
                     }
                 }
             }
-            // Compact core views store trellis projections the BF16 coordinator programs cannot run.
-            _ if operand.exl3_codebook().is_some() => Err(
-                if crate::families::qwen4::core::compact_core_shape(&self.cfg, stem).is_some() {
-                    format!("{stem}: Qwen4 MoE compact core views (k8-compact, k6-compact) are not executed yet \
-                        (#610 milestone 2); serve CORE_VIEW=original")
-                } else {
-                    format!("{stem}: outside the Qwen4 MoE trellis core keep-list")
-                }),
+            // Compact core views (k8-compact, k6-compact): every keep-list projection is one whole
+            // EXL3 trellis module at K6 or K8 in the routed experts' codebook.
+            _ if operand.exl3_codebook().is_some() => {
+                use crate::families::qwen4::core::{compact_core_shape, COMPACT_CORE_WIDTHS};
+                let (bits, codebook) = operand.exl3_codebook().expect("trellis operand");
+                let shape = compact_core_shape(&self.cfg, stem)
+                    .ok_or_else(|| format!("{stem}: outside the Qwen4 MoE trellis core keep-list"))?;
+                let declared = self.codebook.ok_or_else(|| format!(
+                    "{stem}: a trellis core needs an MC EXL3 checkpoint (the official FP8 core is BF16)"))?;
+                require(COMPACT_CORE_WIDTHS.contains(&bits), || format!(
+                    "{stem}: Qwen4 MoE compact cores store K6 or K8 trellis; found K{bits}"))?;
+                require(codebook == declared, || format!("{stem}: trellis core codebook {}, the checkpoint \
+                    declares {}", codebook.marker(), declared.marker()))?;
+                require(operand.logical == shape, || format!("{stem}: trellis core is {shape:?}, found {}",
+                    describe(operand)))
+            }
             // Unscaled E4M3 table shards with one BF16 scale, and the integer hash parameters.
             Component::MappedTable => require(
                 operand.is_plain(&[Encoding::E4m3, Encoding::Bf16]) || matches!(operand.encoding, Encoding::Int { .. }),
