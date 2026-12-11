@@ -173,6 +173,15 @@ const EXL3_RANK_POINTERS: &[&str] = &[
 ];
 const EXL3_ROUTE_POINTERS: &[&str] = &["source", "slots", "output"];
 const EXL3_PARTIAL_POINTERS: &[&str] = &["fc2", "svh", "ids", "expert_map", "row_map", "out"];
+pub const EXL3_ROT_PARTIAL_POINTERS: &[&str] = &[
+    "fc2",
+    "svh",
+    "ids",
+    "expert_map",
+    "row_map",
+    "out",
+    "nonfinite_flag",
+];
 
 /// Partial reply wire format emitted by an expert rank (`PartialWriter(8192, format)`).
 /// `Nvfp4` is the row-scaled record (`cuteafd_core::nvfp4_row`, SparkInfer `nvfp4r`):
@@ -2058,6 +2067,175 @@ impl<'a> Exl3Partial<'a> {
     }
 }
 
+/// Batch arguments for [`Exl3RotPartial::launch`].
+#[derive(Debug, Clone, Copy)]
+pub struct Exl3RotPartialBatch {
+    pub region_rows: usize,
+    pub rows: usize,
+    pub local_experts: usize,
+    pub fc2: Buffer,
+    pub svh: Buffer,
+    pub ids: Buffer,
+    pub expert_map: Buffer,
+    pub row_map: Buffer,
+    pub out: Buffer,
+    pub nonfinite_flag: Buffer,
+}
+
+/// Bound 7-pointer checked rotated `ergo_exl3_rot_partial_{bf16,nvfp4,fp8,i8}`
+/// program consuming grouped BF16 rotated FC2 (`[rows, 8, 8192]`) and writing
+/// unweighted partial replies plus a device `u32` non-finite completion flag.
+pub struct Exl3RotPartial<'a> {
+    program: Program<'a>,
+    format: PartialFormat,
+    max_region_rows: usize,
+}
+
+impl<'a> Exl3RotPartial<'a> {
+    pub fn program_name(format: PartialFormat) -> String {
+        format!("ergo_exl3_rot_partial_{}", format.label())
+    }
+
+    pub fn load(programs: &'a Programs<'a>, format: PartialFormat) -> Result<Self> {
+        let name = Self::program_name(format);
+        let program = programs.program(&name, EXL3_ROT_PARTIAL_POINTERS)?;
+        let max_region_rows = Self::validate_manifest(program.spec(), format)?;
+        Ok(Self { program, format, max_region_rows })
+    }
+
+    pub fn validate_exports(programs: &Programs<'_>, formats: &[PartialFormat]) -> Result<()> {
+        for &format in formats {
+            let name = Self::program_name(format);
+            let spec = programs.spec(&name).with_context(|| {
+                format!("Ergo Spark grouped EXL3 requires checked rotated partial program {name}")
+            })?;
+            Self::validate_manifest(spec, format)?;
+        }
+        Ok(())
+    }
+
+    pub fn format(&self) -> PartialFormat { self.format }
+    pub fn max_region_rows(&self) -> usize { self.max_region_rows }
+
+    pub fn validate_manifest(spec: &ProgramSpec, format: PartialFormat) -> Result<usize> {
+        let name = Self::program_name(format);
+        check_program_abi(spec, &name, EXL3_ROT_PARTIAL_POINTERS, b"iiii")?;
+        let g = &spec.geometry;
+        let max_region_rows = g["max_region_rows"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0 && v <= i32::MAX as usize)
+            .with_context(|| format!("{name}: geometry max_region_rows must be a positive i32"))?;
+        ensure!(
+            g["width"].as_u64() == Some(HIDDEN as u64)
+                && g["topk"].as_u64() == Some(TOPK as u64)
+                && g["format"].as_str() == Some(format.record())
+                && g["rotated"].as_bool() == Some(true)
+                && g["row_bytes"].as_u64() == Some(format.row_bytes() as u64)
+                && g["fc2_dtype"].as_str() == Some("bf16")
+                && g["check_nonfinite"].as_bool() == Some(true)
+                && spec.scratch.is_empty(),
+            "{name}: checked rotated partial geometry/scratch mismatch"
+        );
+        Ok(max_region_rows)
+    }
+
+    pub fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<usize> {
+        let fmt = spec.geometry["format"]
+            .as_str()
+            .with_context(|| format!("{}: missing format", spec.name))?;
+        let format = parse_partial_format(fmt)?;
+        let max_region_rows = Self::validate_manifest(spec, format)?;
+        let name = Self::program_name(format);
+        let out_dtype = if format == PartialFormat::Bf16 { "bfloat16" } else { "uint8" };
+        let out_shape = format!(
+            "[region_rows,{TOPK},{}]",
+            if format == PartialFormat::Bf16 { HIDDEN } else { format.row_bytes() }
+        );
+        let expected_pointers = [
+            ("fc2", "bfloat16", format!("[rows,{TOPK},{HIDDEN}]"), "in"),
+            ("svh", "float16", format!("[local_experts,{HIDDEN}]"), "in"),
+            ("ids", "int32", format!("[rows,{TOPK}]"), "in"),
+            ("expert_map", "int32", "[experts]".to_owned(), "in"),
+            ("row_map", "uint32", "[region_rows]".to_owned(), "in"),
+            ("out", out_dtype, out_shape, "out"),
+            ("nonfinite_flag", "uint32", "[1]".to_owned(), "inout"),
+        ];
+        let pointers = entry["pointers"]
+            .as_array()
+            .with_context(|| format!("{name}: missing pointers manifest"))?;
+        ensure!(
+            pointers.len() == expected_pointers.len()
+                && pointers.iter().zip(&expected_pointers).all(|(p, (pname, dtype, shape, role))| {
+                    p["name"] == *pname
+                        && p["dtype"] == *dtype
+                        && p["shape"] == shape.as_str()
+                        && p["role"] == *role
+                }),
+            "{name}: checked rotated partial pointer dtypes, shapes, or roles differ from native ABI"
+        );
+        let expected_scalars = ["region_rows", "rows", "local_experts", "experts"];
+        let scalars = entry["scalars"]
+            .as_array()
+            .with_context(|| format!("{name}: missing scalars manifest"))?;
+        ensure!(
+            scalars.len() == expected_scalars.len()
+                && scalars.iter().zip(&expected_scalars).all(|(s, sname)| {
+                    s["name"] == *sname && s["type"] == "int32"
+                }),
+            "{name}: checked rotated partial scalar names or types differ from native ABI"
+        );
+        Ok(max_region_rows)
+    }
+
+    fn validate_launch(&self, b: &Exl3RotPartialBatch) -> Result<()> {
+        ensure!(
+            (1..=MAX_ROWS).contains(&b.rows)
+                && b.region_rows <= b.rows
+                && b.region_rows <= self.max_region_rows
+                && b.local_experts <= EXPERTS
+                && (b.region_rows == 0 || b.local_experts > 0),
+            "ergo_exl3_rot_partial: rows={} region_rows={} max_region_rows={} local_experts={} invalid",
+            b.rows, b.region_rows, self.max_region_rows, b.local_experts
+        );
+        let ops = [
+            OperandCheck::read(b.fc2, b.rows * TOPK * HIDDEN * 2, 16),
+            OperandCheck::read(b.svh, b.local_experts * HIDDEN * 2, 16),
+            OperandCheck::read(b.ids, b.rows * TOPK * 4, 4),
+            OperandCheck::read(b.expert_map, EXPERTS * 4, 4),
+            OperandCheck::read(b.row_map, b.region_rows * 4, 4),
+            OperandCheck::write(b.out, b.region_rows * TOPK * self.format.row_bytes(), 16).allow_mapped_output(),
+            OperandCheck::inout(b.nonfinite_flag, 4, 4),
+        ];
+        validate_program_operands(&self.program, "ergo_exl3_rot_partial", &ops)
+    }
+
+    /// # Safety
+    /// - Every buffer in `b` and `stream` must belong to the CUDA device where
+    ///   `self` was loaded (and active at launch), and remain live and unmodified
+    ///   until `stream` completes.
+    /// - Caller must zero `b.nonfinite_flag` on `stream` before the first region
+    ///   launch of a unit and read it back via stream-ordered D2H before publishing.
+    /// - `row_map[0..b.region_rows]` (`u32`) entries must address valid rows `< b.rows`.
+    /// - `ids[0..b.rows, 0..TOPK]` (`i32`) and `expert_map[0..EXPERTS]` (`i32`)
+    ///   must remain in range or carry out-of-range sentinels when unmapped.
+    pub unsafe fn launch(&self, b: &Exl3RotPartialBatch, stream: *mut c_void) -> Result<()> {
+        self.validate_launch(b)?;
+        let ptrs = [
+            b.fc2.ptr, b.svh.ptr, b.ids.ptr,
+            b.expert_map.ptr, b.row_map.ptr, b.out.ptr, b.nonfinite_flag.ptr,
+        ];
+        let scalars = [
+            Scalar::I32(b.region_rows as i32),
+            Scalar::I32(b.rows as i32),
+            Scalar::I32(b.local_experts as i32),
+            Scalar::I32(EXPERTS as i32),
+        ];
+        // SAFETY: validated all 7 operand extents, alignments, device id, and pairwise writer disjointness.
+        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+    }
+}
+
 /// The partial format of a manifest geometry's record name (`PartialFormat::record`).
 fn parse_partial_format(record: &str) -> Result<PartialFormat> {
     match record {
@@ -2219,6 +2397,10 @@ pub(crate) fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> R
                 .as_str()
                 .with_context(|| format!("{}: missing format", spec.name))?;
             Exl3Partial::validate_manifest(spec, parse_partial_format(fmt)?, cap)
+        }
+        "ergo_exl3_rot_partial" => {
+            Exl3RotPartial::validate_entry(spec, entry)?;
+            Ok(())
         }
         other => anyhow::bail!("{}: unsupported Ergo op {other}", spec.name),
     }
@@ -3144,6 +3326,97 @@ mod tests {
         let switched_err = norm.validate_launch(&batch0).unwrap_err().to_string();
         assert!(switched_err.contains("active CUDA device is 1"), "{switched_err}");
         library.cuda_set_device(0)?;
+        Ok(())
+    }
+
+    #[test]
+    fn exl3_rot_partial_validates_7ptr_checked_abi_and_rejects_drifted_manifests() -> Result<()> {
+        let make_entry = |format: PartialFormat| {
+            let out_dtype = if format == PartialFormat::Bf16 { "bfloat16" } else { "uint8" };
+            let out_shape = format!(
+                "[region_rows,{TOPK},{}]",
+                if format == PartialFormat::Bf16 { HIDDEN } else { format.row_bytes() }
+            );
+            serde_json::json!({
+                "name": Exl3RotPartial::program_name(format),
+                "op": "ergo_exl3_rot_partial",
+                "pointers": [
+                    {"name": "fc2", "dtype": "bfloat16", "shape": format!("[rows,{TOPK},{HIDDEN}]"), "role": "in"},
+                    {"name": "svh", "dtype": "float16", "shape": format!("[local_experts,{HIDDEN}]"), "role": "in"},
+                    {"name": "ids", "dtype": "int32", "shape": format!("[rows,{TOPK}]"), "role": "in"},
+                    {"name": "expert_map", "dtype": "int32", "shape": "[experts]", "role": "in"},
+                    {"name": "row_map", "dtype": "uint32", "shape": "[region_rows]", "role": "in"},
+                    {"name": "out", "dtype": out_dtype, "shape": out_shape, "role": "out"},
+                    {"name": "nonfinite_flag", "dtype": "uint32", "shape": "[1]", "role": "inout"},
+                ],
+                "scalars": [
+                    {"name": "region_rows", "type": "int32"},
+                    {"name": "rows", "type": "int32"},
+                    {"name": "local_experts", "type": "int32"},
+                    {"name": "experts", "type": "int32"},
+                ],
+                "scratch_bytes_at_capacity": {},
+                "capacity_rows": 4096,
+                "geometry": {
+                    "width": HIDDEN,
+                    "topk": TOPK,
+                    "format": format.record(),
+                    "rotated": true,
+                    "row_bytes": format.row_bytes(),
+                    "fc2_dtype": "bf16",
+                    "check_nonfinite": true,
+                    "max_region_rows": 4096,
+                },
+            })
+        };
+
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 20)?;
+        library.cuda_set_device(0)?;
+        let entries: Vec<_> = PartialFormat::ALL.into_iter().map(&make_entry).collect();
+        fixture.register_programs(&library, &entries)?;
+        let programs = library.programs()?.with_manifest_value(serde_json::json!({
+            "programs": entries
+        }))?;
+        Exl3RotPartial::validate_exports(&programs, &PartialFormat::ALL)?;
+        for format in PartialFormat::ALL {
+            let bound = Exl3RotPartial::load(&programs, format)?;
+            assert_eq!(bound.format(), format);
+            assert_eq!(bound.max_region_rows(), 4096);
+        }
+
+        // Negative manifest mutations must all fail closed.
+        let base = make_entry(PartialFormat::Bf16);
+        let spec_from = |entry: &serde_json::Value| ProgramSpec {
+            name: entry["name"].as_str().unwrap().into(),
+            pointers: entry["pointers"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().into()).collect(),
+            scalar_kinds: b"iiii".to_vec(),
+            scratch: entry["scratch_bytes_at_capacity"].as_object().unwrap().iter()
+                .map(|(k, v)| (k.clone(), v.as_u64().unwrap())).collect(),
+            capacity_rows: entry["capacity_rows"].as_u64().unwrap() as u32,
+            geometry: entry["geometry"].clone(),
+        };
+        assert_eq!(Exl3RotPartial::validate_entry(&spec_from(&base), &base)?, 4096);
+
+        let mutations: Vec<(&str, serde_json::Value)> = vec![
+            ("6-ptr", { let mut v = base.clone(); v["pointers"].as_array_mut().unwrap().pop(); v }),
+            ("fc2_fp16", { let mut v = base.clone(); v["geometry"]["fc2_dtype"] = "fp16".into(); v }),
+            ("unrotated", { let mut v = base.clone(); v["geometry"]["rotated"] = false.into(); v }),
+            ("unchecked", { let mut v = base.clone(); v["geometry"]["check_nonfinite"] = false.into(); v }),
+            ("zero_max_rows", { let mut v = base.clone(); v["geometry"]["max_region_rows"] = 0.into(); v }),
+            ("bad_row_bytes", { let mut v = base.clone(); v["geometry"]["row_bytes"] = 16.into(); v }),
+            ("fc2_ptr_dtype", { let mut v = base.clone(); v["pointers"][0]["dtype"] = "float16".into(); v }),
+            ("flag_role_out", { let mut v = base.clone(); v["pointers"][6]["role"] = "out".into(); v }),
+            ("bad_scalar_name", { let mut v = base.clone(); v["scalars"][0]["name"] = "m".into(); v }),
+            ("nonempty_scratch", { let mut v = base.clone(); v["scratch_bytes_at_capacity"] = serde_json::json!({"tmp": 64}); v }),
+        ];
+        for (label, mutated) in mutations {
+            assert!(
+                Exl3RotPartial::validate_entry(&spec_from(&mutated), &mutated).is_err(),
+                "expected refusal for mutation {label}"
+            );
+        }
         Ok(())
     }
 }

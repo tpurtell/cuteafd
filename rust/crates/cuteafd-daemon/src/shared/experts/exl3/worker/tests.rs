@@ -35,7 +35,7 @@ fn exl3_worker_rank_bounds_include_tp1() -> Result<()> {
 
 fn sparse_layout(layer: cuteafd_loader::V41Exl3Layer) -> cuteafd_loader::V41Exl3Residency {
     cuteafd_loader::V41Exl3Residency {
-        layer, world: 4, rank: 3, codebook: cuteafd_loader::Exl3Codebook::Mcg, ergo_unit_major:false,
+        layer, world: 4, rank: 3, codebook: cuteafd_loader::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false,
         ling_slice: None, intermediate_start: 1536, experts: 256, intermediate: 512, tiers: vec![4],
         projection_counts: vec![[256; 3]], unit_map: None, buffers: vec![], loads: vec![],
     }
@@ -350,7 +350,11 @@ fn deferred_exl3_requests_publish_their_timing_at_completion() {
     assert!(early.contains("self.pending.record((request.request_id(), request.layer(), request.rows(), executor_id), self.stream.raw)?"));
     let complete = &source[source.find("pub(crate) fn complete(&mut self)").unwrap()..];
     let complete = &complete[..complete.find("\n    }\n").unwrap()];
-    assert!(complete.contains("self.pending.pop()?") && complete.contains("timing.publish("));
+    assert!(
+        complete.contains("self.pending.pop_with_slot()?")
+            && complete.contains("epilogue.check_completed_slot(slot, request_id, layer, rows)?")
+            && complete.contains("timing.publish(")
+    );
     assert!(source.contains("pub(crate) fn unit_ready(&self) -> Result<bool> { self.pending.ready() }"));
     let backend = include_str!("../../service/backend.rs");
     assert!(backend.contains("Self::Exl3(execution) => execution.complete(),"));
@@ -523,6 +527,151 @@ fn exl3_worker_reply_dtype_matches_native_or_compressed_plane() -> Result<()> {
     }
     for dtype in [F16, Fp8Debug, Fp8E4m3RowScaled, Nvfp4E2m1E4m3K16Amax] {
         assert!(Exl3Worker::validate_reply_dtype(dtype).is_err(), "{dtype:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow_prefill() -> Result<()> {
+    use crate::shared::experts::exl3::partial::PartialEpilogue;
+    use cuteafd_core::{
+        spark_reply::{SparkReplyFormat, SparkReplyFormats},
+        ExecutionOwner,
+    };
+    use cuteafd_ffi::{
+        ergo::{Exl3RotPartial, PartialFormat, HIDDEN as ERGO_HIDDEN, TOPK as ERGO_TOPK},
+        native_library_lifetime_fixture::Fixture,
+    };
+    use cuteafd_loader::families::ergo::{replies::ErgoPartialPolicy, NativeSparkFormat};
+
+    let make_entry = |format: PartialFormat| {
+        let out_dtype = if format == PartialFormat::Bf16 { "bfloat16" } else { "uint8" };
+        let out_shape = format!(
+            "[region_rows,{ERGO_TOPK},{}]",
+            if format == PartialFormat::Bf16 { ERGO_HIDDEN } else { format.row_bytes() }
+        );
+        serde_json::json!({
+            "name": Exl3RotPartial::program_name(format),
+            "op": "ergo_exl3_rot_partial",
+            "pointers": [
+                {"name": "fc2", "dtype": "bfloat16", "shape": format!("[rows,{ERGO_TOPK},{ERGO_HIDDEN}]"), "role": "in"},
+                {"name": "svh", "dtype": "float16", "shape": format!("[local_experts,{ERGO_HIDDEN}]"), "role": "in"},
+                {"name": "ids", "dtype": "int32", "shape": format!("[rows,{ERGO_TOPK}]"), "role": "in"},
+                {"name": "expert_map", "dtype": "int32", "shape": "[experts]", "role": "in"},
+                {"name": "row_map", "dtype": "uint32", "shape": "[region_rows]", "role": "in"},
+                {"name": "out", "dtype": out_dtype, "shape": out_shape, "role": "out"},
+                {"name": "nonfinite_flag", "dtype": "uint32", "shape": "[1]", "role": "inout"},
+            ],
+            "scalars": [
+                {"name": "region_rows", "type": "int32"},
+                {"name": "rows", "type": "int32"},
+                {"name": "local_experts", "type": "int32"},
+                {"name": "experts", "type": "int32"},
+            ],
+            "scratch_bytes_at_capacity": {},
+            "capacity_rows": 64,
+            "geometry": {
+                "width": ERGO_HIDDEN,
+                "topk": ERGO_TOPK,
+                "format": format.record(),
+                "rotated": true,
+                "row_bytes": format.row_bytes(),
+                "fc2_dtype": "bf16",
+                "check_nonfinite": true,
+                "max_region_rows": 64,
+            },
+        })
+    };
+
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 256 << 20)?;
+    fixture.configure_device_flags(&library, 0)?;
+    fixture.immediate_copies(&library)?;
+    library.cuda_set_device(0)?;
+    let entries: Vec<_> = PartialFormat::ALL.into_iter().map(make_entry).collect();
+    fixture.register_programs(&library, &entries)?;
+    let programs = library.programs()?.with_manifest_value(serde_json::json!({
+        "programs": entries,
+    }))?;
+
+    let plan_dir = tempfile::tempdir()?;
+    let m1 = plan_dir.path().join("m1");
+    std::fs::create_dir_all(&m1)?;
+    std::fs::write(
+        m1.join("v41_exl3.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "capacity": 1,
+            "decode_capacity": true,
+            "tile": [64, 128, 64, 128],
+            "direct": false,
+        }))?,
+    )?;
+    let make_worker = |units: usize, owner: ExecutionOwner| -> Result<Exl3Worker<'_>> {
+        let mut worker = Exl3Worker {
+            stream: LoadStream { library: &library, raw: library.cuda_stream_create()? },
+            timing: None,
+            worker_timing: None,
+            executions: Vec::new(),
+            row_policy: Exl3RowPolicy::Nearest,
+            input_format: Exl3InputFormat::Fp8K32,
+            reduction_plan: Exl3ReductionPlan::new(std::slice::from_ref(&m1))?,
+            capacity: 16,
+            inputs: [
+                DeviceAllocation::new(&library, 64, crate::shared::memory::TEST)?,
+                DeviceAllocation::new(&library, 64, crate::shared::memory::TEST)?,
+                DeviceAllocation::new(&library, 64, crate::shared::memory::TEST)?,
+            ],
+            staging: vec![HostAllocation::new(&library, 128, crate::shared::memory::TEST)?],
+            weights_offset: 64,
+            host_path: HostPath::Async,
+            route_dump: None,
+            library: &library,
+            layer_ids: vec![1],
+            layer: 0,
+            executor_id: 1,
+            deferred: false,
+            pending: crate::shared::experts::execution::timing::PendingUnits::new(&library, 1)?,
+            partial: None,
+            reply_fused: None,
+            weights: Rc::new(Vec::new()),
+            segments_directory: None,
+            waves: None,
+            segments: None,
+            staged_plane: None,
+            timing_units: Default::default(),
+        };
+        worker.defer(units, 16, owner)?;
+        Ok(worker)
+    };
+
+    let policy = ErgoPartialPolicy::from_formats(
+        SparkReplyFormats {
+            prefill: Some(SparkReplyFormat::I8),
+            decode: Some(SparkReplyFormat::Bf16),
+        },
+        NativeSparkFormat::Exl3,
+    );
+    let decode_reply = crate::families::ergo::operators::Reply::spark(policy, false);
+    let prefill_reply = crate::families::ergo::operators::Reply::spark(policy, true);
+
+    // Decode-depth (capacity 1) worker installs a 1-slot checked epilogue and rejects mismatched depths.
+    let mut decode_worker = make_worker(1, ExecutionOwner::Decode(0))?;
+    assert_eq!(decode_worker.pending.slots(), 1);
+    let wrong_decode = PartialEpilogue::load_ergo(&library, &programs, 16, 4, decode_reply)?;
+    assert!(decode_worker.install_partial_epilogue(wrong_decode).is_err());
+    let ok_decode = PartialEpilogue::load_ergo(&library, &programs, 16, 1, decode_reply)?;
+    decode_worker.install_partial_epilogue(ok_decode)?;
+    assert!(decode_worker.defer(2, 16, ExecutionOwner::Prefill).is_err());
+
+    // Shallower prefill (capacity 2) and full prefill (capacity 4) queues accept only exact matches.
+    for (depth, wrong_depth) in [(2usize, 4usize), (4usize, 2usize)] {
+        let mut prefill_worker = make_worker(depth, ExecutionOwner::Prefill)?;
+        assert_eq!(prefill_worker.pending.slots(), depth);
+        let wrong = PartialEpilogue::load_ergo(&library, &programs, 16, wrong_depth, prefill_reply)?;
+        assert!(prefill_worker.install_partial_epilogue(wrong).is_err());
+        let ok = PartialEpilogue::load_ergo(&library, &programs, 16, depth, prefill_reply)?;
+        prefill_worker.install_partial_epilogue(ok)?;
     }
     Ok(())
 }

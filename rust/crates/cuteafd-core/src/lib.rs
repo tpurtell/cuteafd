@@ -33,7 +33,7 @@ pub mod spark_reply;
 pub use spark_reply::SparkReplyFormat;
 pub use spark_executions::{covering_export, DecodeExecution, ExecutionAdmissionError, ExecutionOwner,
     OwnerBytes, OwnerExtent, PrefillExecution, SparkExecutions, MAX_BUFFERED_PREFILL_UNITS, MAX_SPARK_DECODE_LANES};
-pub use expert_geometry::{expert_geometry, set_expert_geometry, spark_worker_intake_row_bytes, ExpertActivation, ExpertGeometry, Exl3RowPolicy, EXL3_CAPACITIES,
+pub use expert_geometry::{ergo_spark_exl3_mode, expert_geometry, set_ergo_spark_exl3_mode, set_expert_geometry, spark_worker_intake_row_bytes, ErgoSparkExl3Mode, ExpertActivation, ExpertGeometry, Exl3RowPolicy, EXL3_CAPACITIES,
     NATIVE_EXPERT_HIDDEN_SIZES,
     ModelAdmissionResponse, RemoteEngramAdmissionOutcome, RuntimeSample, SparkEndpoint, SparkIngress, SparkRings, SparkRuntimeInventory, SparkSlice, RoutedSparkSlice,
     nvfp4_wire_row_bytes};

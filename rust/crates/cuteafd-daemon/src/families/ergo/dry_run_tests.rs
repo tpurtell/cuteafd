@@ -336,7 +336,13 @@ fn dry_run(package: Package, onboard: usize) -> Result<()> {
         std::env::set_var("CUTEAFD_NATIVE_LIB", base.module_path());
         // serve-ergo's PreWeight RuntimeInventory preloads native modules long before open_spark.
         crate::shared::inventory::preload_native_modules(&library)?;
-        let link = super::link_spark(&library, prepared, &peers).context("Spark link bootstrap")?;
+        let link = super::link_spark_for_backend(
+            &library,
+            prepared,
+            &peers,
+            matches!(package, Package::Exl3K4Mc),
+        )
+        .context("Spark link bootstrap")?;
         drop(link);
         let peak = peak_rss("self")?;
         ensure!(peak <= PEAK_RSS_BYTES, "coordinator peak RSS {peak} bytes exceeds {PEAK_RSS_BYTES}");

@@ -2160,6 +2160,12 @@ impl<'a> SparkLink<'a> {
         Ok(())
     }
 
+    /// Override whether the admitted Spark backend publishes an installed expert
+    /// grouping during bootstrap (must be called before [`Self::bootstrap`]).
+    pub(crate) fn set_expect_installed_grouping(&mut self, expected: bool) -> Result<()> {
+        self.idle_transport()?.set_expect_installed_grouping(expected)
+    }
+
     /// Terminal teardown, step 1: closes the exchange (releasing every queued
     /// wait), takes its transport back and quiesces the QPs (#784: the
     /// exchange owns the transport once started).

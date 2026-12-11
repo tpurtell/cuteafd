@@ -65,6 +65,7 @@ enum Completion<'a> {
 pub(crate) struct PendingUnits<'a> {
     library: &'a NativeLibrary,
     completion: Completion<'a>,
+    slots: usize,
     free: std::collections::VecDeque<usize>,
     reserved: [bool; cuteafd_core::spark_executions::MAX_BUFFERED_PREFILL_UNITS as usize],
     queued: std::collections::VecDeque<(usize, (u64, u32, u32, u64))>,
@@ -82,7 +83,10 @@ impl<'a> PendingUnits<'a> {
     /// A queue whose prefill idle gaps follow `clock` (one per owner stream).
     pub(crate) fn with_clock(library: &'a NativeLibrary, capacity: usize, owner: cuteafd_core::ExecutionOwner,
         clock: PaceClock<'a>) -> Result<Self> {
-        anyhow::ensure!((1..=4).contains(&capacity), "invalid expert unit queue capacity");
+        anyhow::ensure!(
+            (1..=cuteafd_core::spark_executions::MAX_BUFFERED_PREFILL_UNITS as usize).contains(&capacity),
+            "invalid expert unit queue capacity"
+        );
         let completion = match owner {
             cuteafd_core::ExecutionOwner::Decode(_) => {
                 anyhow::ensure!(capacity == 1, "decode completion requires a single retained unit");
@@ -93,7 +97,7 @@ impl<'a> PendingUnits<'a> {
                     .collect::<Result<_>>()?,
                 spare: std::rc::Rc::new(Event::new(library)?), arrived: None, clock }),
         };
-        Ok(Self { library, completion,
+        Ok(Self { library, completion, slots: capacity,
             free: (0..capacity).collect(), reserved: [false; cuteafd_core::spark_executions::MAX_BUFFERED_PREFILL_UNITS as usize], queued: std::collections::VecDeque::with_capacity(capacity) })
     }
     /// The staging slot the next unit uses.
@@ -141,6 +145,15 @@ impl<'a> PendingUnits<'a> {
     }
     pub(crate) fn is_empty(&self) -> bool { self.queued.is_empty() && !self.reserved.contains(&true) }
     pub(crate) fn len(&self) -> usize { self.queued.len() }
+    pub(crate) fn slots(&self) -> usize {
+        debug_assert_eq!(
+            self.slots,
+            self.free.len()
+                + self.queued.len()
+                + self.reserved.iter().filter(|&&reserved| reserved).count()
+        );
+        self.slots
+    }
     /// Marks the next prefill unit's arrival on `stream`, before its input
     /// copies (decode: nothing).
     /// # Safety
@@ -183,8 +196,10 @@ impl<'a> PendingUnits<'a> {
             Completion::UnitEvents(units) => self.library.cuda_event_query(units.events[*slot].1.raw),
         } }
     }
-    /// The oldest unit's identity and measured pace (decode: zero), once its fence completed.
-    pub(crate) fn pop(&mut self) -> Result<Option<((u64, u32, u32, u64), UnitPace)>> {
+    /// The oldest unit's FIFO slot, identity, and measured pace (decode: zero),
+    /// once its fence completed. Callers with per-slot completion state (such as
+    /// checked partial-epilogue readback) inspect the returned slot before publishing.
+    pub(crate) fn pop_with_slot(&mut self) -> Result<Option<(usize, (u64, u32, u32, u64), UnitPace)>> {
         anyhow::ensure!(self.ready()?, "expert unit completed before its fence");
         let Some((slot, identity)) = self.queued.pop_front() else { return Ok(None) };
         let pace = match &self.completion {
@@ -207,7 +222,11 @@ impl<'a> PendingUnits<'a> {
             }
         };
         self.free.push_back(slot);
-        Ok(Some((identity, pace)))
+        Ok(Some((slot, identity, pace)))
+    }
+    /// The oldest unit's identity and measured pace (decode: zero), once its fence completed.
+    pub(crate) fn pop(&mut self) -> Result<Option<((u64, u32, u32, u64), UnitPace)>> {
+        Ok(self.pop_with_slot()?.map(|(_, identity, pace)| (identity, pace)))
     }
 }
 
@@ -543,6 +562,87 @@ mod worker_tests {
         assert_eq!(super::safe_host("ostrich"), "ostrich");
         assert_eq!(super::safe_host("../host/a"), "___host_a");
         assert_eq!(super::safe_host(""), "unknown");
+    }
+
+    #[test]
+    fn pending_units_slots_matches_configured_capacity_across_transitions() -> anyhow::Result<()> {
+        use super::*;
+        use cuteafd_core::ExecutionOwner;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.quiet_events(&library, true)?;
+        library.cuda_set_device(0)?;
+        fixture.configure_memory(&library, 0, 1 << 20)?;
+        fixture.queued_experts(&library)?;
+        let stream = crate::shared::memory::LoadStream { library: &library, raw: library.cuda_stream_create()? };
+        let allocation = crate::shared::memory::DeviceAllocation::new(&library, 1, crate::shared::memory::TEST)?;
+        let input = [7u8; 1];
+
+        // Decode-depth (capacity 1) queue reports 1 across record/pop.
+        let mut decode = PendingUnits::for_owner(&library, 1, ExecutionOwner::Decode(0))?;
+        assert_eq!(decode.slots(), 1);
+        // SAFETY: fixture allocation and stream survive completion below.
+        unsafe {
+            library.copy_h2d_async(allocation.buffer, &input, stream.raw)?;
+            decode.record((1, 1, 1, 0), stream.raw)?;
+        }
+        assert_eq!(decode.slots(), 1);
+        fixture.advance_queued_experts(&library, 1)?;
+        assert_eq!(decode.pop_with_slot()?.unwrap().0, 0);
+        assert_eq!(decode.slots(), 1);
+
+        // Prefill queues of capacity 1, 2, and 4 report their exact configured capacity
+        // across reserve, cancel_reserved, record_reserved, arrive/record, and pop transitions.
+        for capacity in [1usize, 2, 4] {
+            let mut pending = PendingUnits::new(&library, capacity)?;
+            assert_eq!(pending.slots(), capacity);
+
+            let first = pending.reserve()?;
+            assert_eq!(pending.slots(), capacity);
+            pending.cancel_reserved(first)?;
+            assert_eq!(pending.slots(), capacity);
+
+            let mut reserved = Vec::with_capacity(capacity);
+            for _ in 0..capacity {
+                reserved.push(pending.reserve()?);
+                assert_eq!(pending.slots(), capacity);
+            }
+            assert!(pending.reserve().is_err());
+            assert_eq!(pending.slots(), capacity);
+
+            // SAFETY: fixture allocation and stream outlive every queued unit below.
+            unsafe {
+                for &slot in &reserved {
+                    pending.arrive_reserved(slot, stream.raw)?;
+                }
+                library.copy_h2d_async(allocation.buffer, &input, stream.raw)?;
+                for (idx, &slot) in reserved.iter().enumerate() {
+                    pending.record_reserved(slot, (100 + idx as u64, 1, 8, 0), stream.raw)?;
+                    assert_eq!(pending.slots(), capacity);
+                }
+            }
+            fixture.advance_queued_experts(&library, 1)?;
+            for (idx, &slot) in reserved.iter().enumerate() {
+                let (popped_slot, identity, _) = pending.pop_with_slot()?.unwrap();
+                assert_eq!(popped_slot, slot);
+                assert_eq!(identity.0, 100 + idx as u64);
+                assert_eq!(pending.slots(), capacity);
+            }
+
+            // Also verify direct arrive -> record -> pop preserves configured slot capacity.
+            // SAFETY: fixture allocation and stream outlive every queued unit below.
+            unsafe {
+                pending.arrive(stream.raw)?;
+                library.copy_h2d_async(allocation.buffer, &input, stream.raw)?;
+                pending.record((200, 1, 8, 0), stream.raw)?;
+            }
+            assert_eq!(pending.slots(), capacity);
+            fixture.advance_queued_experts(&library, 1)?;
+            assert_eq!(pending.pop()?.unwrap().0.0, 200);
+            assert_eq!(pending.slots(), capacity);
+        }
+        Ok(())
     }
 }
 

@@ -221,8 +221,16 @@ fn mapped_reply_fits(dtype: ExpertV2Dtype, device_response: bool, capacity: Opti
 
 impl<'a> Exl3Worker<'a> {
     /// Serve flagged partial-reply requests with `epilogue` (resolved at startup).
-    pub(crate) fn install_partial_epilogue(&mut self, epilogue: super::partial::PartialEpilogue<'a>) {
+    pub(crate) fn install_partial_epilogue(&mut self, epilogue: super::partial::PartialEpilogue<'a>) -> Result<()> {
+        if let Some(slots) = epilogue.checked_slots() {
+            ensure!(
+                slots == self.pending.slots(),
+                "checked partial epilogue slot count ({slots}) differs from worker queue ({})",
+                self.pending.slots()
+            );
+        }
         self.partial = Some(epilogue);
+        Ok(())
     }
 
     fn capacities(capacity: u32) -> Result<Vec<u32>> {
@@ -454,6 +462,12 @@ impl<'a> Exl3Worker<'a> {
     pub(crate) fn defer(&mut self, units: usize, staging_rows: usize, owner: cuteafd_core::ExecutionOwner) -> Result<()> {
         ensure!(self.pending.is_empty(), "cannot resize an active EXL3 queue");
         ensure!(staging_rows > 0 && staging_rows <= self.capacity, "EXL3 staging exceeds owner rows");
+        if let Some(slots) = self.partial.as_ref().and_then(|p| p.checked_slots()) {
+            ensure!(
+                slots == units,
+                "EXL3 deferred queue depth ({units}) differs from checked partial epilogue slots ({slots})"
+            );
+        }
         self.pending = super::super::execution::timing::PendingUnits::for_owner(self.library, units, owner)?;
         self.weights_offset = staging_rows.checked_mul(Self::topk() * 4)
             .context("EXL3 route staging overflow")?;
@@ -467,9 +481,14 @@ impl<'a> Exl3Worker<'a> {
     }
 
     /// Publish the oldest unit's timing after its own fence completes, even
-    /// while later units remain queued on the same stream.
+    /// while later units remain queued on the same stream. Checked Ergo partial
+    /// epilogues inspect this slot's readback status here and fail closed before
+    /// the service publishes the reply.
     pub(crate) fn complete(&mut self) -> Result<Option<super::super::execution::timing::UnitPace>> {
-        let Some(((request_id, layer, rows, executor_id), pace)) = self.pending.pop()? else { return Ok(None) };
+        let Some((slot, (request_id, layer, rows, executor_id), pace)) = self.pending.pop_with_slot()? else { return Ok(None) };
+        if let Some(epilogue) = &mut self.partial {
+            epilogue.check_completed_slot(slot, request_id, layer, rows)?;
+        }
         let timed = self.timing_units.pop_front().unwrap_or(true);
         if let Some(timing) = self.worker_timing.as_mut().filter(|_| timed) {
             // SAFETY: the unit's completed fence follows both timing records.
@@ -719,9 +738,24 @@ impl<'a> Exl3Worker<'a> {
         let required = self.row_policy.required_capacity(request.rows() as usize);
         let selected = self.reduction_plan.execution_index(request.rows() as usize, required,
             self.executions.iter().map(|e| e.capacity()))?;
-        // Refused before any copy or launch is staged on the stream.
+        let partial = request.partial_plan()?;
+        let partial_reference = request.partial_reference();
+        // Refused before any copy, arrive, or launch is staged on the stream.
         if self.executions[selected].fitq_ws_a8() {
-            fitq_ws_a8_reply(request.output_dtype(), request.partial_plan()?.is_some())?;
+            fitq_ws_a8_reply(request.output_dtype(), partial.is_some())?;
+        }
+        if let Some(plan) = &partial {
+            ensure!(destination.is_some(), "partial-reply requests are served into a mapped reply slot only");
+            let epilogue = self.partial.as_ref()
+                .context("partial-reply request reached a worker without the epilogue")?;
+            epilogue.validate_request_before_launch(
+                plan,
+                request.rows() as usize,
+                partial_reference,
+                self.executions[selected].fc2_dtype(),
+            )?;
+        } else if self.partial.as_ref().is_some_and(|epilogue| epilogue.requires_partial_requests()) {
+            anyhow::bail!("Ergo checked rotated partial worker serves partial-reply requests only");
         }
         let decodes = self.executions[selected].decodes_wire_rows();
         let device = self.inputs[0].buffer.device_id;
@@ -781,7 +815,6 @@ impl<'a> Exl3Worker<'a> {
         if let Some(timing) = &self.worker_timing {
             unsafe { timing.record(0, self.stream.raw)?; }
         }
-        let partial = request.partial_plan()?;
         let compressed = partial.is_none() && matches!(request.output_dtype(),
             ExpertV2Dtype::Fp8E4m3Ue8m0K32 | ExpertV2Dtype::Nvfp4E2m1Fp8E4m3);
         ensure!(request.output_dtype() != ExpertV2Dtype::F32 || destination.is_some(),
@@ -800,8 +833,18 @@ impl<'a> Exl3Worker<'a> {
                         .context("partial-reply request reached a worker without the epilogue")?;
                     let sources = execution.launch_layer_core(self.layer, inputs, request.rows() as usize, self.stream.raw)?;
                     let geometry = cuteafd_core::expert_geometry();
-                    epilogue.launch(plan, request.rows() as usize, geometry.topk as usize, geometry.hidden as usize,
-                        sources, inputs[1], output, self.stream.raw)?;
+                    epilogue.launch_slot(
+                        slot,
+                        plan,
+                        request.rows() as usize,
+                        geometry.topk as usize,
+                        geometry.hidden as usize,
+                        partial_reference,
+                        sources,
+                        inputs[1],
+                        output,
+                        self.stream.raw,
+                    )?;
                     output
                 }
                 (None, Some(_)) => anyhow::bail!("partial-reply requests are served into a mapped reply slot only"),
@@ -845,6 +888,11 @@ impl<'a> Exl3Worker<'a> {
                 std::hint::spin_loop();
             },
             HostPath::Blocking => unsafe { self.library.cuda_stream_synchronize(self.stream.raw)? },
+        }
+        if partial.is_some() {
+            if let Some(epilogue) = &mut self.partial {
+                epilogue.check_completed_slot(slot, request.request_id(), request.layer(), request.rows())?;
+            }
         }
         if let Some(timing) = &mut self.worker_timing {
             // SAFETY: the existing worker completion finished both event records.

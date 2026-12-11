@@ -353,7 +353,7 @@ pub(crate) fn exl3_owner_bytes(family: &str, geometry: cuteafd_core::ExpertGeome
 /// worlds (whole 128-row blocks split evenly over `world`) with `hidden % 512 == 0`
 /// and the weighted-sum epilogue (Muse replies per-expert partials and never merges).
 pub(crate) fn exl3_segment_width(family: &str, geometry: cuteafd_core::ExpertGeometry, world: usize) -> Option<u32> {
-    if family == "muse_spark" || world == 0 || geometry.hidden % 512 != 0 || geometry.intermediate % 128 != 0 {
+    if family == "muse_spark" || geometry.partial_replies() || world == 0 || geometry.hidden % 512 != 0 || geometry.intermediate % 128 != 0 {
         return None;
     }
     ((geometry.intermediate / 128) % world as u32 == 0).then(|| geometry.intermediate / world as u32)

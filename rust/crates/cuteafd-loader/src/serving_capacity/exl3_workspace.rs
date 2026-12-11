@@ -284,6 +284,125 @@ impl Exl3WorkspaceLayout {
 
 
 
+/// Exact physical device and pinned host owners of the checked rotated
+/// Ergo partial-reply epilogue (`ergo_exl3_rot_partial_*`) for one Spark
+/// execution owner (`capacity` rows, `buffered_units` queued FIFO slots).
+///
+/// Every allocation has one named owner charged once — zero `other_bytes`,
+/// zero arbitrary margins, and exact per-slot independence across decode
+/// and prefill phases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErgoPartialOwners {
+    pub capacity: u32,
+    pub buffered_units: u8,
+    /// Device row maps (`[3, capacity]` u32, written stream-ordered before each launch).
+    pub row_maps_bytes: u64,
+    /// Device per-FIFO-slot `u32` non-finite completion flags (`max(buffered_units * 4, 16)`).
+    pub nonfinite_flags_bytes: u64,
+    /// Immutable zeroed device word (`16` bytes) for stream-ordered D2D flag reset.
+    pub nonfinite_zero_bytes: u64,
+    /// Per-queued-unit pinned row-map staging (`3 * capacity * 4` bytes per FIFO slot).
+    pub row_map_staging_per_unit_bytes: u64,
+    /// Per-queued-unit pinned host non-finite completion status (`4` bytes per FIFO slot).
+    pub nonfinite_status_per_unit_bytes: u64,
+}
+
+impl ErgoPartialOwners {
+    pub fn new(capacity: u32, buffered_units: u8) -> Result<Self, CacheGeometryError> {
+        if capacity == 0 || capacity > 4096 {
+            return Err(invalid("ergo_partial.capacity", "capacity must be in 1..=4096"));
+        }
+        if !(1..=cuteafd_core::MAX_BUFFERED_PREFILL_UNITS).contains(&buffered_units) {
+            return Err(invalid(
+                "ergo_partial.buffered_units",
+                "buffered_units must be in 1..=MAX_BUFFERED_PREFILL_UNITS",
+            ));
+        }
+        let row_maps_bytes = product("Ergo partial row_maps", &[3, u64::from(capacity), 4])?;
+        let nonfinite_flags_bytes =
+            product("Ergo partial nonfinite_flags", &[u64::from(buffered_units), 4])?.max(16);
+        Ok(Self {
+            capacity,
+            buffered_units,
+            row_maps_bytes,
+            nonfinite_flags_bytes,
+            nonfinite_zero_bytes: 16,
+            row_map_staging_per_unit_bytes: row_maps_bytes,
+            nonfinite_status_per_unit_bytes: 4,
+        })
+    }
+
+    pub fn device_bytes(&self) -> Result<u64, CacheGeometryError> {
+        sum(
+            "Ergo partial device owners",
+            &[
+                self.row_maps_bytes,
+                self.nonfinite_flags_bytes,
+                self.nonfinite_zero_bytes,
+            ],
+        )
+    }
+
+    pub fn pinned_bytes_per_unit(&self) -> Result<u64, CacheGeometryError> {
+        sum(
+            "Ergo partial pinned per-unit owners",
+            &[
+                self.row_map_staging_per_unit_bytes,
+                self.nonfinite_status_per_unit_bytes,
+            ],
+        )
+    }
+
+    pub fn row_map_staging_total_bytes(&self) -> Result<u64, CacheGeometryError> {
+        product(
+            "Ergo partial row_map_staging",
+            &[self.row_map_staging_per_unit_bytes, u64::from(self.buffered_units)],
+        )
+    }
+
+    pub fn nonfinite_status_total_bytes(&self) -> Result<u64, CacheGeometryError> {
+        product(
+            "Ergo partial nonfinite_status",
+            &[self.nonfinite_status_per_unit_bytes, u64::from(self.buffered_units)],
+        )
+    }
+
+    pub fn pinned_bytes_total(&self) -> Result<u64, CacheGeometryError> {
+        product(
+            "Ergo partial pinned owners",
+            &[self.pinned_bytes_per_unit()?, u64::from(self.buffered_units)],
+        )
+    }
+
+    pub fn allocations(
+        &self,
+        prefix: &str,
+        device: crate::placement::planner::Location,
+        pinned: crate::placement::planner::Location,
+        lifetime: crate::placement::planner::Lifetime,
+    ) -> Result<Vec<crate::placement::planner::Allocation>, CacheGeometryError> {
+        use crate::placement::planner::Allocation;
+        use cuteafd_core::memory_layout::Category;
+        let alloc = |name: &str, location, bytes| {
+            Allocation::buffer(
+                format!("{prefix}.{name}"),
+                location,
+                bytes,
+                lifetime,
+                Category::Workspace,
+                "Ergo checked rotated partial-reply epilogue",
+            )
+        };
+        Ok(vec![
+            alloc("partial_row_maps", device, self.row_maps_bytes),
+            alloc("partial_nonfinite_flags", device, self.nonfinite_flags_bytes),
+            alloc("partial_nonfinite_zero", device, self.nonfinite_zero_bytes),
+            alloc("partial_row_map_staging", pinned, self.row_map_staging_total_bytes()?),
+            alloc("partial_nonfinite_status", pinned, self.nonfinite_status_total_bytes()?),
+        ])
+    }
+}
+
 /// The routed-expert epilogue a family's runtime executes after the EXL3 core.
 ///
 /// The weighted top-k sum is its own native object; it reads the executor's
@@ -536,5 +655,75 @@ mod layout_tests {
         let mut bad = originals.clone();
         bad[0]["input_format"] = json!("unknown");
         refuses(&bad);
+    }
+
+    #[test]
+    fn ergo_bf16_fc2_aliases_fp16_rotation_gate_with_single_physical_owner() {
+        let ergo_manifest = |rows: u64, rot_bytes: u64| json!({
+            "capacity": rows,
+            "hidden": 8192,
+            "trellis_lut": {"bytes": 16},
+            "buffers": {
+                "rotation_gate": {"bytes": rot_bytes, "allocation": "rotation_gate", "dtype": "torch.float16", "zero_on_create": false},
+                "fc2": {"bytes": rot_bytes, "allocation": "rotation_gate", "dtype": "torch.bfloat16", "zero_on_create": false},
+                "output": {"bytes": rows * 8192 * 2, "allocation": "output", "dtype": "torch.bfloat16", "zero_on_create": false},
+                "workspace": {"bytes": 64, "allocation": "workspace", "dtype": "torch.int32", "zero_on_create": true}
+            }
+        });
+        let manifests = [ergo_manifest(1, 131_072), ergo_manifest(80, 10_485_760)];
+        let layout = Exl3WorkspaceLayout::from_manifests(&manifests, true, Exl3Epilogue::PartialReplies).unwrap();
+        // Zero double-charge of fc2 -> rotation_gate and output is omitted!
+        assert!(layout.owners.iter().all(|o| o.name != "shared.fc2" && o.name != "shared.output"));
+        assert_eq!(layout.owners.iter().filter(|o| o.name == "shared.rotation_gate").count(), 1);
+        assert_eq!(
+            layout.bindings.iter().filter(|b| b.name.ends_with(".view.fc2") && b.backing == "shared.rotation_gate").count(),
+            2
+        );
+        let expected_bytes = 10_485_760 + 2 * (64 + 16) + (1 + 80) * 8192 * 2;
+        assert_eq!(layout.bytes().unwrap(), expected_bytes);
+
+        // Owner dtype conflict across capacities still fails closed.
+        let mut conflict = manifests.clone();
+        conflict[1]["buffers"]["rotation_gate"]["dtype"] = json!("torch.bfloat16");
+        assert!(Exl3WorkspaceLayout::from_manifests(&conflict, true, Exl3Epilogue::PartialReplies).is_err());
+
+        // Oversized fc2 alias fails closed.
+        let mut oversized = manifests.clone();
+        oversized[1]["buffers"]["fc2"]["bytes"] = json!(10_485_761);
+        assert!(Exl3WorkspaceLayout::from_manifests(&oversized, true, Exl3Epilogue::PartialReplies).is_err());
+    }
+
+    #[test]
+    fn ergo_partial_owners_track_slot_and_phase_independence_with_zero_other_bytes() {
+        let decode = ErgoPartialOwners::new(64, 1).unwrap();
+        let prefill = ErgoPartialOwners::new(2752, 3).unwrap();
+        assert_eq!(decode.row_maps_bytes, 3 * 64 * 4);
+        assert_eq!(decode.nonfinite_flags_bytes, 16);
+        assert_eq!(decode.nonfinite_zero_bytes, 16);
+        assert_eq!(decode.device_bytes().unwrap(), 3 * 64 * 4 + 32);
+        assert_eq!(decode.pinned_bytes_per_unit().unwrap(), 3 * 64 * 4 + 4);
+        assert_eq!(decode.pinned_bytes_total().unwrap(), 3 * 64 * 4 + 4);
+
+        assert_eq!(prefill.row_maps_bytes, 3 * 2752 * 4);
+        assert_eq!(prefill.nonfinite_flags_bytes, 16);
+        assert_eq!(prefill.nonfinite_zero_bytes, 16);
+        assert_eq!(prefill.device_bytes().unwrap(), 3 * 2752 * 4 + 32);
+        assert_eq!(prefill.pinned_bytes_per_unit().unwrap(), 3 * 2752 * 4 + 4);
+        assert_eq!(prefill.pinned_bytes_total().unwrap(), 3 * (3 * 2752 * 4 + 4));
+
+        let dev_loc = crate::placement::planner::Location {
+            device: crate::placement::planner::Device::Spark(0),
+            domain: crate::placement::planner::Domain::Managed,
+        };
+        let pin_loc = crate::placement::planner::Location::PINNED;
+        let allocs = prefill.allocations("spark0.prefill", dev_loc, pin_loc, crate::placement::planner::Lifetime::RESIDENT).unwrap();
+        assert_eq!(allocs.len(), 5);
+        assert_eq!(allocs.iter().filter(|a| a.location == dev_loc).map(|a| a.bytes).sum::<u64>(), prefill.device_bytes().unwrap());
+        assert_eq!(allocs.iter().filter(|a| a.location == pin_loc).map(|a| a.bytes).sum::<u64>(), prefill.pinned_bytes_total().unwrap());
+
+        assert!(ErgoPartialOwners::new(0, 1).is_err());
+        assert!(ErgoPartialOwners::new(4097, 1).is_err());
+        assert!(ErgoPartialOwners::new(64, 0).is_err());
+        assert!(ErgoPartialOwners::new(64, cuteafd_core::MAX_BUFFERED_PREFILL_UNITS + 1).is_err());
     }
 }

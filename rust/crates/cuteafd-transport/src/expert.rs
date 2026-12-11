@@ -251,6 +251,10 @@ impl<'a> BackboneRequest<'a> {
     pub fn partial_plan(&self) -> Result<Option<crate::PartialReplyPlan>> {
         self.view.partial_plan()
     }
+    /// Referenced partial replies (`EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE`).
+    pub fn partial_reference(&self) -> bool {
+        self.view.partial_reference()
+    }
     /// Fill caller-owned GPU-upload arrays without reordering or rounding routes.
     pub fn copy_routes_into(&self, ids: &mut [i32], weights: &mut [f32]) -> Result<()> {
         let count = self.view.header.route_count as usize;

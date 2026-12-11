@@ -9,6 +9,10 @@ pub(crate) struct LocalTp4Client {
     sessions: Vec<Option<VerbsHostProtocolV2PersistentClientSession>>,
     /// Bootstrap seals survive a QP reconnect and are never queried per request.
     expert_grouping: Vec<Option<crate::worker_selection::InstalledExpertGrouping>>,
+    /// Whether this client's admitted Spark backend publishes an installed
+    /// expert grouping during bootstrap (defaults to family policy; explicit
+    /// backend overrides such as Ergo Spark grouped EXL3 set it before bootstrap).
+    expect_installed_grouping: bool,
     /// Retired control streams awaiting the worker's ring-release EOF, with
     /// the peer each was connected to (a released socket no longer has one).
     retired: Vec<(TcpStream, SocketAddr)>,
@@ -51,6 +55,7 @@ impl LocalTp4Client {
             execution_lane,
             sessions: (0..world).map(|_| None).collect(),
             expert_grouping: vec![None; world],
+            expect_installed_grouping: cuteafd_core::expert_geometry().publishes_installed_grouping(),
             retired: Vec::new(),
             retirement_error: None,
             capacity: None,
@@ -70,6 +75,16 @@ impl LocalTp4Client {
     pub(crate) fn execution_lane(&self) -> u32 { self.execution_lane }
     pub(crate) fn peers(&self) -> &[SocketAddr] { &self.peers }
     pub(crate) fn set_capacity(&mut self, capacity: u32) { self.capacity = Some(capacity); }
+    pub(crate) fn set_expect_installed_grouping(&mut self, expected: bool) -> Result<()> {
+        anyhow::ensure!(
+            self.sessions.iter().all(Option::is_none)
+                && self.expert_grouping.iter().all(Option::is_none)
+                && self.waves.is_empty(),
+            "installed-grouping expectation must be set before bootstrap or dispatch"
+        );
+        self.expect_installed_grouping = expected;
+        Ok(())
+    }
     pub(crate) fn bind_model_endpoint(&mut self, endpoint: u32) -> Result<()> {
         anyhow::ensure!(endpoint < 8, "ModelAdmission endpoint index must be below eight");
         anyhow::ensure!(self.model_endpoint.is_none(), "ModelAdmission endpoint already bound");
@@ -139,7 +154,7 @@ impl LocalTp4Client {
                 self.open_session(rank, shape, self.landing[rank], true)?;
             }
         }
-        if cuteafd_core::expert_geometry().publishes_installed_grouping() {
+        if self.expect_installed_grouping {
             self.installed_grouping()?;
         }
         Ok(())
@@ -166,7 +181,7 @@ impl LocalTp4Client {
     fn retain_grouping(&mut self, rank: usize) -> Result<()> {
         let current = self.sessions[rank].as_ref().and_then(|session| session.expert_grouping.as_ref());
         let geometry = cuteafd_core::expert_geometry();
-        anyhow::ensure!(current.is_none() || geometry.publishes_installed_grouping(),
+        anyhow::ensure!(current.is_none() || self.expect_installed_grouping,
             "worker rank {rank} reported an installed expert grouping, but {} workers publish none",
             geometry.family().unwrap_or("this family's"));
         if let Some(previous) = &self.expert_grouping[rank] {

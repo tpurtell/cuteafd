@@ -194,6 +194,11 @@ pub(crate) struct Cli {
     /// Spark worker read the same key.
     #[arg(long, global = true, env = "CUTEAFD_ERGO_EXPERT_ACTIVATIONS")]
     pub(crate) ergo_expert_activations: Option<cuteafd_ffi::ergo::ExpertActivations>,
+    /// Ergo EXL3 Spark backend (`ERGO_SPARK_EXL3`): `rank` (default; legacy unit-major
+    /// K4 `ergo_exl3_rank_*`) or `grouped` (opt-in TP6 K45 MUL1 grouped package +
+    /// checked rotated BF16 partials). Coordinator and Spark workers read the same key.
+    #[arg(long, global = true, env = "CUTEAFD_ERGO_SPARK_EXL3")]
+    pub(crate) ergo_spark_exl3: Option<cuteafd_core::ErgoSparkExl3Mode>,
     /// Reference transform on compressed Spark partial replies (off, mean, svd; default off).
     /// Everything but off is refused until the referenced reply kernels are bound.
     #[arg(long, global = true, env = "CUTEAFD_SPARK_REPLY_TRANSFORM")]

@@ -882,6 +882,35 @@
         "coverage_unit_columns": 128,
         "legacy_unit_columns": 128
       }
+    },
+    "ergo:exl3": {
+      "intermediate": 4096,
+      "minimum": 5,
+      "maximum": 8,
+      "basis": "lower_bound",
+      "worlds": [
+        1,
+        2,
+        4,
+        6,
+        7,
+        8
+      ],
+      "checkpoints": [
+        {
+          "model": "wrldsuksgo2mars/Ergo-EXL3-K4-MC",
+          "revision": "d3406adb334406347a1360670d5501c3f89fb84d",
+          "routed_expert_bytes": 541956331008
+        }
+      ],
+      "provenance_note": "Published safetensors headers at d3406adb334406347a1360670d5501c3f89fb84d: 63 routed layers (1..63) x 256 experts x two ungated 8192x4096 K4 MUL1 projections (32,256 .mul1 tensors, zero .mcg; 541,956,331,008 bytes). Retains Ergo's existing supported EXL3 worlds [1,2,4,6,7,8] without inventing TP3/TP5.",
+      "native_layout": {
+        "unit_columns": 128,
+        "storage_alignment": 1,
+        "exact_worlds": [],
+        "coverage_unit_columns": 128,
+        "legacy_unit_columns": 128
+      }
     }
   },
   "provenance_notes": {

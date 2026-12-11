@@ -43,9 +43,9 @@ class GlmExl3PackageTest(unittest.TestCase):
         self.assertEqual(coordinator["rtx-tp1"], (3072, 896, 16, "fp32", ["rtx-tp1"]))
         self.assertEqual(coordinator["rtx-tp2"], (1536, 896, 16, "fp32", ["rtx-tp2"]))
         # Keep each shipped family exception explicit. Inkling and ERNIE
-        # use Situ; treating them as default SiLU would change numerics.
+        # use Situ; Ergo uses ReLU^2; treating them as default SiLU would change numerics.
         expected = {"kimik3": "situ", "step5": "silu_post_clamp",
-                    "inkling2": "situ", "ernie55f": "situ"}
+                    "inkling2": "situ", "ernie55f": "situ", "ergo": "relu2"}
         self.assertLessEqual(set(expected), set(tool.GEOMETRIES))
         for geometry in sorted(tool.GEOMETRIES):
             with self.subTest(geometry=geometry):

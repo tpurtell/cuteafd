@@ -316,6 +316,8 @@ for phase in prefill decode; do
 done
 ergo_expert_activations="$(get ERGO_EXPERT_ACTIVATIONS "")"
 case "$ergo_expert_activations" in ""|a4|a8) ;; *) release_die "ERGO_EXPERT_ACTIVATIONS must be a4 or a8" ;; esac
+ergo_spark_exl3="$(get ERGO_SPARK_EXL3 "")"
+case "$ergo_spark_exl3" in ""|rank|grouped) ;; *) release_die "ERGO_SPARK_EXL3 must be rank or grouped" ;; esac
 # The reference transform on compressed partial replies; checked before any container below.
 spark_reply_transform="$(get SPARK_REPLY_TRANSFORM "")"
 attention_plan_rows="$(get ATTENTION_PLAN_ROWS auto)"
@@ -341,6 +343,9 @@ if [[ $attention_plan_rows != auto ]]; then
 fi
 if [[ -n $ergo_expert_activations ]]; then
   shared_env_args+=(-e "CUTEAFD_ERGO_EXPERT_ACTIVATIONS=$ergo_expert_activations")
+fi
+if [[ -n $ergo_spark_exl3 ]]; then
+  shared_env_args+=(-e "CUTEAFD_ERGO_SPARK_EXL3=$ergo_spark_exl3")
 fi
 if [[ -n "${CUTEAFD_PUSH_SOCKET:-}" ]]; then
   shared_env_args+=(-e "CUTEAFD_PUSH_SOCKET=$CUTEAFD_PUSH_SOCKET")
@@ -371,6 +376,9 @@ fi
 # Ergo Spark expert ranks bind the coordinator's MXFP4 activation programs.
 if [[ -n $ergo_expert_activations ]]; then
   shared_worker_env_args+=(-e "CUTEAFD_ERGO_EXPERT_ACTIVATIONS=$ergo_expert_activations")
+fi
+if [[ -n $ergo_spark_exl3 ]]; then
+  shared_worker_env_args+=(-e "CUTEAFD_ERGO_SPARK_EXL3=$ergo_spark_exl3")
 fi
 if [[ -n $spark_reply_transform ]]; then
   shared_worker_env_args+=(-e "CUTEAFD_SPARK_REPLY_TRANSFORM=$spark_reply_transform")
