@@ -628,6 +628,13 @@ impl ExpertGeometry {
         Self { layers: other.layers, ..*self } == *other
     }
 
+    /// Whether the coordinator's RTX EXL3 routed packages take BF16 token rows (ERNIE's
+    /// latent experts, Qwen4 MoE's experts beside its BF16 router input) rather than
+    /// the FP8 K32 wire rows the shared executor reconstructs BF16 from.
+    pub fn exl3_bf16_input(&self) -> bool {
+        self.same_shape(&Self::ERNIE55_FLASH) || self.same_shape(&Self::QWEN4_MOE)
+    }
+
     /// A short stable key for artifact and symbol names.
     pub fn key(&self) -> String {
         format!("h{}e{}k{}i{}l{}", self.hidden, self.experts, self.topk, self.intermediate, self.layers)

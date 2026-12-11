@@ -296,8 +296,9 @@ impl<'a> Exl3Tp2<'a> {
     /// Preserve the native/V4.1 input quantization; missing manifest input_format
     /// means the package reconstructs BF16 from these FP8 K32 wire rows.
     pub(crate) fn input_format_for(geometry: ExpertGeometry) -> Exl3InputFormat {
-        if geometry == ExpertGeometry::ERNIE55_FLASH {
-            // Target latent projection is BF16, and the routed sum must remain FP32.
+        if geometry.exl3_bf16_input() {
+            // ERNIE's target latent projection and Qwen4 MoE's routed block take BF16
+            // token rows (no FP8 wire program), and the routed sum stays FP32.
             Exl3InputFormat::Bf16
         } else {
             Exl3InputFormat::Fp8K32
@@ -687,7 +688,28 @@ impl<'a> Exl3Tp2<'a> {
         package: &Path, layers: Vec<usize>, max_rows: usize, budget: usize,
         selection: RtxSelectionPolicy,
     ) -> Result<Exl3Tp2Weights<'a>> {
-        Self::whole_weights(device, catalog, package, layers, max_rows, budget, selection, None)
+        Self::whole_weights(device, catalog, package, layers, max_rows, budget, selection, Exl3Prefill::A16, None)
+    }
+
+    /// [`Self::load_whole_weights`] with a FITQ checkpoint's prefill precision (A8 binds the
+    /// `m<capacity>-a8` siblings above the decode capacities; see `Exl3Prefill::for_checkpoint`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_whole_weights_with_prefill(
+        device: Device<'a>, catalog: &cuteafd_loader::OfficialV41Catalog,
+        package: &Path, layers: Vec<usize>, max_rows: usize, budget: usize,
+        selection: RtxSelectionPolicy, prefill: Exl3Prefill,
+    ) -> Result<Exl3Tp2Weights<'a>> {
+        Self::whole_weights(device, catalog, package, layers, max_rows, budget, selection, prefill, None)
+    }
+
+    /// [`Self::pushed_whole_weights`] with a FITQ checkpoint's prefill precision.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pushed_whole_weights_with_prefill(
+        device: Device<'a>, catalog: &cuteafd_loader::OfficialV41Catalog,
+        package: &Path, layers: Vec<usize>, max_rows: usize, budget: usize,
+        selection: RtxSelectionPolicy, prefill: Exl3Prefill, pushed: Vec<Exl3Weights<'a>>,
+    ) -> Result<Exl3Tp2Weights<'a>> {
+        Self::whole_weights(device, catalog, package, layers, max_rows, budget, selection, prefill, Some(pushed))
     }
 
     /// Binds committed whole-layer payloads with the mount path's package and admission checks.
@@ -697,21 +719,22 @@ impl<'a> Exl3Tp2<'a> {
         package: &Path, layers: Vec<usize>, max_rows: usize, budget: usize,
         selection: RtxSelectionPolicy, pushed: Vec<Exl3Weights<'a>>,
     ) -> Result<Exl3Tp2Weights<'a>> {
-        Self::whole_weights(device, catalog, package, layers, max_rows, budget, selection, Some(pushed))
+        Self::whole_weights(device, catalog, package, layers, max_rows, budget, selection, Exl3Prefill::A16,
+            Some(pushed))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn whole_weights(
         device: Device<'a>, catalog: &cuteafd_loader::OfficialV41Catalog,
         package: &Path, layers: Vec<usize>, max_rows: usize, budget: usize,
-        selection: RtxSelectionPolicy, pushed: Option<Vec<Exl3Weights<'a>>>,
+        selection: RtxSelectionPolicy, prefill: Exl3Prefill, pushed: Option<Vec<Exl3Weights<'a>>>,
     ) -> Result<Exl3Tp2Weights<'a>> {
         validate_layers(&layers, 0)?;
         let geometry = expert_geometry();
         let row_policy = Exl3RowPolicy::for_geometry(geometry);
         let workspace_bytes = Self::workspace_bytes_for_selection(package,
             geometry.hidden as usize, max_rows, row_policy, selection, Self::input_format_for(geometry),
-            Exl3Prefill::A16)?;
+            prefill)?;
         validate_whole_package(package, max_rows, row_policy, selection, geometry)?;
         let plans = layers.iter().map(|&layer| Exl3Weights::plan(catalog,
             ExpertLayer::BackboneFull { layer })).collect::<Result<Vec<_>>>()?;
@@ -750,7 +773,7 @@ impl<'a> Exl3Tp2<'a> {
             Ok(Rc::new(weights))
         })?;
         Ok(Exl3Tp2Weights { device, rank: 0, shard: RtxShard::Whole, layers, geometry,
-            row_policy, selection, package: package.to_path_buf(), prefill: Exl3Prefill::A16, max_rows,
+            row_policy, selection, package: package.to_path_buf(), prefill, max_rows,
             workspace_bytes, weights: Rc::new(weights) })
     }
 
@@ -1066,8 +1089,9 @@ mod tests {
     #[test]
     fn ernie_latent_experts_keep_bf16_inputs_for_fp32_token_sum() {
         assert!(Exl3Tp2::input_format_for(ExpertGeometry::ERNIE55_FLASH) == Exl3InputFormat::Bf16);
+        assert!(Exl3Tp2::input_format_for(ExpertGeometry::QWEN4_MOE) == Exl3InputFormat::Bf16);
         for geometry in [ExpertGeometry::DEEPSEEK_V41, ExpertGeometry::GLM5_FLASH,
-            ExpertGeometry::STEP5, ExpertGeometry::HY4, ExpertGeometry::MUSE_SPARK] {
+            ExpertGeometry::STEP5, ExpertGeometry::HY4, ExpertGeometry::MUSE_SPARK, ExpertGeometry::QWEN4] {
             assert!(Exl3Tp2::input_format_for(geometry) == Exl3InputFormat::Fp8K32);
         }
     }
