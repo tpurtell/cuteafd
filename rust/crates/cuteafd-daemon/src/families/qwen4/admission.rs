@@ -53,6 +53,13 @@ pub(super) fn moe_spark_model(rows: usize, waves: u64, decode_rows: usize)
     family_spark_model("qwen4_moe", capacities, rows, waves, decode_rows, true)
 }
 
+/// Qwen4 MoE MC EXL3 Spark ranks (#614): BF16 rows in, owners over the EXL3 backend's
+/// exported capacities at the coordinator's bound capacity `rows`.
+pub(super) fn moe_exl3_spark_model(backend: cuteafd_loader::plan::spark_executions::SparkBackend, rows: usize,
+    waves: u64, decode_rows: usize) -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
+    family_spark_model("qwen4_moe", &backend.exports(), rows, waves, decode_rows, true)
+}
+
 fn family_spark_model(family: &str, exports: &[u32], rows: usize, waves: u64, decode_rows: usize, bf16: bool)
     -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
     let capacity = u32::try_from(rows)?;

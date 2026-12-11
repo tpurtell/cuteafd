@@ -273,7 +273,7 @@ impl Opened {
         let whole_package = |args: &EngineArgs, catalog: &OfficialV41Catalog| if moe {
             cuteafd_loader::placement::rtx_onboard::exl3_rank_package(catalog, Some(&args.manifest), 1)
         } else { whole_package(args, catalog) };
-        // Native MTP and Spark ranks are refused for MC EXL3 experts at admission (#610 follow-ups).
+        // Native MTP is refused for MC EXL3 experts at admission (#610 follow-up).
         ensure!(!moe || (admitted.draft_budget == 0 && args.mtp == 0),
             "Qwen4 MoE native MTP is not run with MC EXL3 routed experts");
         let gpus = devices.len();
@@ -393,18 +393,37 @@ impl Opened {
         let remote = admitted.placement.layers.iter().enumerate().filter_map(|(layer, assignment)|
             (assignment.experts == cuteafd_loader::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
         let mut transport = Vec::new();
-        ensure!(!moe || remote.is_empty(), "Qwen4 MoE MC EXL3 experts have no Spark layout yet");
         if !remote.is_empty() {
             let peers = parse_peers(args)?;
             let working = cuteafd_loader::placement::SparkWorkingSet { rtx_layers: layers.clone(), spark_layers: remote,
                 spark_ranks: peers.len(), prefill_lanes: 1 };
-            let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(source,
-                cuteafd_loader::plan::checkpoint::CoreView::Original)?;
-            crate::shared::placement::SparkAdmission::plan_view(&view, cuteafd_core::ExpertGeometry::QWEN4,
-                Some(catalog), &working, peers.len(), super::admission::spark_model(
-                    cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(catalog)?,
-                    args.prefill_wave_rows(), args.resolved_prefill()?.waves,
-                    decode_rows, self.spark_bf16())?, None)?.select(&peers)?;
+            let backend = cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
+            let admission = if moe {
+                // Qwen4 MoE MC EXL3 Spark ranks (#614): the routed suffix of the selected view's
+                // catalog on the exl3-qwen4moe Spark package (even worlds), BF16 rows in, owners at
+                // the coordinator's one bound capacity, bound to the probed worker sessions.
+                let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(source, args.core_view)?;
+                let prefill = args.resolved_prefill_for(self.cfg.architecture)?;
+                let admission = crate::shared::placement::SparkAdmission::plan_view(&view, geometry, Some(catalog),
+                    &working, peers.len(), super::admission::moe_exl3_spark_model(backend, rows, prefill.waves,
+                        decode_rows)?, None)?;
+                match &admitted.spark_sessions {
+                    Some(sessions) => {
+                        ensure!(sessions.len() == peers.len(), "Qwen4 MoE probed Spark session count ({}) differs \
+                            from peer count ({})", sessions.len(), peers.len());
+                        admission.with_expected_worker_sessions(sessions.clone())?
+                    }
+                    None => admission,
+                }
+            } else {
+                let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(source,
+                    cuteafd_loader::plan::checkpoint::CoreView::Original)?;
+                crate::shared::placement::SparkAdmission::plan_view(&view, cuteafd_core::ExpertGeometry::QWEN4,
+                    Some(catalog), &working, peers.len(), super::admission::spark_model(backend,
+                        args.prefill_wave_rows(), args.resolved_prefill()?.waves,
+                        decode_rows, self.spark_bf16())?, None)?
+            };
+            admission.select(&peers)?;
             let link = devices[0].run(|| self.spark_link(args, &peers))?;
             transport.push(RefCell::new(link));
         }

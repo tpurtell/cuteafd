@@ -1683,8 +1683,9 @@ impl Opened {
                 args.manifest.with_file_name(ProgramKit::DIRECTORY).display()
             )
         })?;
+        // MC EXL3 Spark ranks run the exl3-qwen4moe package, not the kit's FP8 Spark role (#614).
         let (expert_programs, core_programs) =
-            kit.open_with_native_lib(plan.shape.sparks > 0, Some(&args.native_lib))?;
+            kit.open_with_native_lib(plan.shape.sparks > 0 && self.moe.is_some(), Some(&args.native_lib))?;
         let model = moe_plan::Model::open_view(&args.snapshot, args.core_view)?;
         let bucket_reason = if graph_census_trial_cap.is_none() {
             model.resolve_live_core(&mut plan.shape, args.decode_graph_buckets.into(),
