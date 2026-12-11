@@ -958,7 +958,7 @@ mod tests {
                             workspace_manifest: Some(manifest_path.clone()), ..Default::default() }),
                         ..Default::default() };
                     let report = plan::plan(&snapshot, &options)?;
-                    ensure!(report.fits && report.native_serving_admitted, "{model}/{ranks}/{setting}: {:?}", report.hints);
+                    ensure!(report.fits && report.executable(), "{model}/{ranks}/{setting}: {:?}", report.hints);
                     assert_eq!(report.decode_rows as usize, decode.rows());
                     assert_eq!(report.host_budget_bytes, 0);
                     let host = report.host_ledger.as_ref().context("host ledger")?;
