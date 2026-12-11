@@ -184,7 +184,7 @@ def test_one_pass_writes_one_named_package_per_codebook(triple, snapshot):
         directory = output / NAMES[codebook]
         for view in mc_package.mc_manifest.FILES.values():
             metadata = json.loads((directory / view[2]).read_text())
-            assert metadata["meta"]["provenance"] == dict(provenance, codebook=codebook)
+            assert metadata["meta"]["provenance"] == dict(provenance, codebook=codebook, expert_bits=4)
 
 
 def test_every_package_is_a_complete_valid_mc_package(triple, snapshot):
@@ -298,8 +298,8 @@ def test_each_package_is_what_a_single_codebook_run_writes(triple, singles):
         for name in PROVENANCE_FILES:
             single, both = json.loads(ours[name]), json.loads(theirs[name])
             if name != "cuteafd-mc.json":
-                assert single["meta"]["provenance"] == dict(single_provenance, codebook=codebook)
-                assert both["meta"]["provenance"] == dict(joint_provenance, codebook=codebook)
+                assert single["meta"]["provenance"] == dict(single_provenance, codebook=codebook, expert_bits=4)
+                assert both["meta"]["provenance"] == dict(joint_provenance, codebook=codebook, expert_bits=4)
             assert normalized(single, files=differing) == normalized(both, files=differing), name
         # One calibration: the same Hessians, routes and boundaries; this codebook's encodes alone.
         for path in sorted((root / "journal/layers").iterdir()):
@@ -328,7 +328,7 @@ def test_verify_checks_the_package_its_codebook_names(triple, singles, monkeypat
     tiny.prepare(root, monkeypatch.setattr)
     monkeypatch.setattr(encode.fork, "codebook", Decode)
     for codebook in (None, "mul2", "MUL1", ""):
-        with pytest.raises(ValueError, match="name one of the recipe's codebooks with --codebook"):
+        with pytest.raises(ValueError, match="name one of the recipe's packages with --codebook"):
             cli.verify(recipe, root, device="cpu", codebook=codebook)
     assert not (root / "packages").exists() and not (root / "verification.json").exists()
     for codebook in CODEBOOKS:
@@ -351,7 +351,7 @@ def test_verify_checks_the_package_its_codebook_names(triple, singles, monkeypat
     single_recipe, single_root, _, _, _ = singles["mul1"]
     tiny.prepare(single_root, monkeypatch.setattr)
     monkeypatch.setattr(encode.fork, "codebook", Decode)
-    with pytest.raises(ValueError, match="name one of the recipe's codebooks"):
+    with pytest.raises(ValueError, match="name one of the recipe's packages"):
         cli.verify(single_recipe, single_root, device="cpu", codebook="mcg")
     assert cli.verify(single_recipe, single_root, device="cpu", codebook="mul1")["codebook"] == "mul1"
 
@@ -408,3 +408,95 @@ def test_tool_commit_records_git_or_the_stated_commit(monkeypatch):
     assert cli.tool_commit() is None
     monkeypatch.setenv("MCQ_TOOL_COMMIT", TOOL_COMMIT)
     assert cli.tool_commit() == dict(commit=TOOL_COMMIT, dirty=None, recorded_by="MCQ_TOOL_COMMIT")
+
+
+# Packages of one codebook at two routed-expert widths (a K3 package beside a K4 one): one pass,
+# every core encode shared, the experts encoded once per width. The stand-in codec supports 4, 6
+# and 8, so the second width here is 8.
+
+WIDTHS = ("mul1", {"codebook": "mul1", "expert_bits": 8})
+WIDE = "glm5-flash-tiny-MUL1-K8-MC"
+
+
+def test_a_recipe_entry_may_name_its_own_expert_width(snapshot, tmp_path):
+    path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebooks=list(WIDTHS))
+    recipe = cli.Recipe.load(path)
+    assert recipe.variants() == [("mul1", 4), ("mul1", 8)]
+    assert recipe.identity()["codebooks"] == ["mul1", {"codebook": "mul1", "expert_bits": 8}]
+    rows = cli.packages(recipe, sourcing.SnapshotSource(snapshot), tmp_path / "root")
+    assert [(row.codebook, row.expert_bits, row.name) for row in rows] == [
+        ("mul1", 4, NAMES["mul1"]), ("mul1", 8, WIDE)]
+    text = path.read_text()
+    line = 'codebooks = ["mul1", {codebook = "mul1", expert_bits = 8}]\n'
+    assert line in text
+    for replacement in ('codebooks = ["mul1", {codebook = "mul1", expert_bits = 4}]\n',   # the same package twice
+                        'codebooks = [{codebook = "mul1"}]\n',
+                        'codebooks = [{expert_bits = 8}]\n',
+                        'codebooks = [{codebook = "mul1", expert_bits = 8, extra = 1}]\n',
+                        'codebooks = [{codebook = "mul1", expert_bits = true}]\n',
+                        'codebooks = [{codebook = "mul1", expert_bits = "8"}]\n',
+                        'codebooks = [{codebook = "", expert_bits = 8}]\n'):
+        path.write_text(text.replace(line, replacement))
+        with pytest.raises(ValueError, match="invalid recipe field types"):
+            cli.Recipe.load(path)
+
+
+@pytest.fixture(scope="module")
+def widths(snapshot, tmp_path_factory):
+    return complete(tmp_path_factory.mktemp("widths"), snapshot, WIDTHS, workers=2)
+
+
+def test_one_pass_writes_a_package_per_expert_width(widths, singles, snapshot):
+    recipe, root, output, result, _ = widths
+    assert list(result["packages"]) == [NAMES["mul1"], WIDE]
+    assert [(row["codebook"], row["expert_bits"]) for row in result["packages"].values()] == [("mul1", 4), ("mul1", 8)]
+    narrow, wide = output / NAMES["mul1"], output / WIDE
+    for directory, bits in ((narrow, 4), (wide, 8)):
+        manifest = json.loads((directory / "cuteafd-mc.json").read_text())
+        assert mc_package.mc_manifest.validate(manifest, directory) == manifest
+        for view in mc_package.mc_manifest.FILES.values():
+            metadata = json.loads((directory / view[2]).read_text())
+            assert metadata["meta"]["provenance"]["expert_bits"] == bits
+    # The K4 package is the single MUL1 run's, byte for byte outside the provenance metadata.
+    _, _, single_output, _, _ = singles["mul1"]
+    ours, theirs = files(single_output / NAMES["mul1"]), files(narrow)
+    assert ours.keys() == theirs.keys()
+    assert {name for name in ours if ours[name] != theirs[name]} <= PROVENANCE_FILES
+    # Every core encode and native byte is shared; only the routed experts differ, at their width.
+    adapter = glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), [], expert_bits=8)
+    plans = {4: plan_of(snapshot, "mul1")[1], 8: writer.Plan(adapter, tiny.Codebook("mul1"))}
+    assert plans[4].entries.keys() == plans[8].entries.keys()
+    experts = 0
+    for key, entry in plans[4].entries.items():
+        other = plans[8].entries[key]
+        a, b = stored_bytes(narrow, plans[4], entry), stored_bytes(wide, plans[8], other)
+        module = plans[4].modules.get(key[1].rsplit(".", 1)[0])
+        if module is not None and module.expert:
+            if key[1].endswith(".trellis"):      # the codes; sign and scale vectors may coincide
+                experts += 1
+                assert a != b and len(a) < len(b), key
+        else:
+            assert a == b, key
+    assert experts
+    # One calibration: one Hessian per capture; each width's encodes under its own key.
+    for path in sorted((root / "journal/layers").iterdir()):
+        modules = json.loads(path.read_text())["evidence"]["modules"]
+        assert {key.split(":")[0] for key in modules} <= {"mul1", "mul1-k8"}
+        for key, value in modules.items():
+            if key.startswith("mul1:") and ".experts." not in key:
+                assert modules["mul1-k8:" + key[5:]] == value, key
+
+
+def test_verify_takes_a_package_name_when_a_codebook_has_two(widths, monkeypatch):
+    recipe, root, output, _, _ = widths
+    tiny.prepare(root, monkeypatch.setattr)
+    monkeypatch.setattr(encode.fork, "codebook", Decode)
+    with pytest.raises(ValueError, match="name one of the recipe's packages"):
+        cli.verify(recipe, root, device="cpu", codebook="mul1")
+    for name, bits in ((NAMES["mul1"], 4), (WIDE, 8)):
+        report = cli.verify(recipe, root, device="cpu", codebook=name)
+        assert report["status"] == "loader-pending" and report["expert_bits"] == bits
+        assert report["output"] == str(output / name)
+        assert [(row["module"].rsplit(".", 1)[1], row["bits"]) for row in report["golden_decode"]] == [
+            ("q_proj", 8), ("q_proj", 6), ("gate_proj", bits)]
+        assert json.loads((root / "packages" / name / "verification.json").read_text()) == report

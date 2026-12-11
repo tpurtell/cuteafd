@@ -180,7 +180,7 @@ def test_metadata_matches_the_mul1_recipe_and_the_manifest_validates(reference, 
         "experts", "k6-compact", "k8-compact", "native", "original"]
     # The same declarations the replaced GLM Flash MUL1 writer produced for this inventory.
     # Each package's provenance is the run's with its own codebook.
-    provenance = dict(json.loads((root / "run.json").read_text())["provenance"], codebook="mul1")
+    provenance = dict(json.loads((root / "run.json").read_text())["provenance"], codebook="mul1", expert_bits=4)
     source = json.loads((snapshot / "config.json").read_text())
     for view in plan.views:
         index, config, quantize, bits = VIEW_FILES[view]

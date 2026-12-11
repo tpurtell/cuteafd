@@ -421,9 +421,17 @@ class Sink(Protocol):
 
 @dataclass(frozen=True)
 class Output:
-    """One codebook's encoder and the sink that writes its package."""
+    """One package: its codebook's encoder, the sink that writes it, the routed-expert width (None:
+    the adapter's) and its key in the unit evidence (None: the codebook's name). Packages of one
+    codebook share every core encode; only their experts differ."""
     codec: Any
     sink: Sink
+    expert_bits: int | None = None
+    name: str | None = None
+
+    @property
+    def key(self):
+        return self.codec.name if self.name is None else self.name
 
 
 def h2d_event(device):
@@ -450,10 +458,13 @@ class CausalPass:
                  workers=None, cache=None, witness=False, hooks=None):
         self.adapter, self.prefetcher, self.journal = adapter, prefetcher, journal
         self.outputs = tuple(outputs)
-        names = [output.codec.name for output in self.outputs]
+        names = [output.key for output in self.outputs]
         if len(set(names)) != len(names):
-            raise ValueError(f"one output per codebook: {names}")
-        self.codecs = tuple(output.codec for output in self.outputs)
+            raise ValueError(f"one output per key; name outputs that share a codebook: {names}")
+        # The core is encoded once per codebook; the routed experts once per output (its width).
+        self.codecs = tuple({output.codec.name: output.codec for output in self.outputs}.values())
+        self.targets = tuple(encoding.ExpertTarget(output.key, output.codec, output.expert_bits)
+                             for output in self.outputs)
         self.contract, self.profile = contract, profile
         self.device = torch.device(device)
         self.workers = profile.workers if workers is None else workers
@@ -523,7 +534,7 @@ class CausalPass:
             for name in names:
                 for output in self.outputs:
                     result = encoded[output.codec.name][name]
-                    self._record(evidence, output.codec.name, name,
+                    self._record(evidence, output.key, name,
                                  {f"k{bits}.{key}": value for bits, tensors in result.packed.items()
                                   for key, value in tensors.items()})
                     output.sink.core(unit, name, result.packed, result.metrics)
@@ -547,7 +558,7 @@ class CausalPass:
 
             def commit(group, results):
                 for output in self.outputs:
-                    codebook = output.codec.name
+                    codebook = output.key
                     packed = {math.name(expert, part): tensors
                               for expert, (parts, _, _) in results for part, tensors in parts[codebook].items()}
                     for name, tensors in packed.items():
@@ -559,7 +570,7 @@ class CausalPass:
                     for expert, (_, _, witnesses) in results:
                         evidence["hessians"].update(witnesses)
 
-            encoding.fit_groups(bank, spec, math, groups, self.prefetcher, codecs=self.codecs,
+            encoding.fit_groups(bank, spec, math, groups, self.prefetcher, codecs=self.targets,
                                 contract=self.contract, workers=self.workers, commit=commit, reducer=reducer,
                                 witness=self.witness, device=self.device,
                                 progress=lambda done: (journal.progress(groups_done=done),

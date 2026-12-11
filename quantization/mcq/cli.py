@@ -58,23 +58,34 @@ class Recipe:
                              f"got {', '.join(sorted(document))}")
         widths, bits, numerics = document["core_widths"], document["expert_bits"], document["numerics"]
         codebooks = document["codebooks"]
+        # An entry is a codebook name (routed experts at ``expert_bits``) or a table
+        # {codebook = NAME, expert_bits = K} for a package whose experts take another width.
+        valid = isinstance(codebooks, list) and bool(codebooks) and all(
+            (isinstance(entry, str) and entry) or (
+                isinstance(entry, dict) and entry.keys() == {"codebook", "expert_bits"}
+                and isinstance(entry["codebook"], str) and entry["codebook"] and type(entry["expert_bits"]) is int)
+            for entry in codebooks)
+        variants = [_variant(entry, bits) for entry in codebooks] if valid else []
         if (not isinstance(widths, list) or any(type(width) is not int for width in widths)
                 or len(set(widths)) != len(widths) or type(bits) is not int
-                or not isinstance(codebooks, list) or not codebooks
-                or any(not isinstance(name, str) or not name for name in codebooks)
-                or len(set(codebooks)) != len(codebooks)
+                or not valid or len(set(variants)) != len(variants)
                 or not all(isinstance(document[key], str) and document[key]
                            for key in ("adapter", "source", "panel_revision", "output"))):
             raise ValueError("invalid recipe field types")
         allowed = {field.name for field in fields(NumericContract)}
         if not isinstance(numerics, dict) or not {"covariance", "host_class"} <= numerics.keys() <= allowed:
             raise ValueError(f"[numerics] pins covariance and host_class, and may pin {sorted(allowed)}")
-        return cls(document["adapter"], Path(document["source"]), tuple(codebooks), bits, tuple(widths),
+        return cls(document["adapter"], Path(document["source"]),
+                   tuple(entry if isinstance(entry, str) else dict(entry) for entry in codebooks), bits, tuple(widths),
                    document["panel_revision"], dict(numerics), Path(document["output"]))
 
     def contract(self):
         from .calibrate import NumericContract
         return NumericContract(**self.numerics)
+
+    def variants(self):
+        """(codebook, expert width) of each package, in recipe order."""
+        return [_variant(entry, self.expert_bits) for entry in self.codebooks]
 
     def identity(self):
         """The recipe as the numeric identity sees it: no locations."""
@@ -83,10 +94,15 @@ class Recipe:
                     core_widths=list(self.core_widths), panel_revision=self.panel_revision, activations=ACTIVATIONS)
 
 
+def _variant(entry, bits):
+    return (entry, bits) if isinstance(entry, str) else (entry["codebook"], entry["expert_bits"])
+
+
 @dataclass(frozen=True)
 class Package:
-    """One codebook's package of a pass: its name, directory and receipt root."""
+    """One package of a pass: its codebook, routed-expert width, name, directory and receipt root."""
     codebook: str
+    expert_bits: int
     name: str
     output: Path
     receipts: Path
@@ -100,21 +116,24 @@ def packages(recipe, source, root):
     """The pass's packages, in recipe order."""
     mc = bool(recipe.core_widths)
     rows = []
-    for codebook in recipe.codebooks:
-        name = naming.package_name(source.repo, codebook, recipe.expert_bits, mc=mc)
-        rows.append(Package(codebook, name, recipe.output / name, Path(root) / "packages" / name))
+    for codebook, bits in recipe.variants():
+        name = naming.package_name(source.repo, codebook, bits, mc=mc)
+        rows.append(Package(codebook, bits, name, recipe.output / name, Path(root) / "packages" / name))
     return rows
 
 
 def _package(recipe, source, root, codebook):
-    """The one package ``verify`` checks: named by ``--codebook``, or the recipe's only one."""
+    """The one package ``verify`` checks: named by ``--codebook`` (a codebook with one package in
+    the recipe, or a package name), or the recipe's only one."""
     rows = packages(recipe, source, root)
     if codebook is None and len(rows) == 1:
         return rows[0]
-    for row in rows:
-        if row.codebook == codebook:
-            return row
-    raise ValueError(f"name one of the recipe's codebooks with --codebook: {list(recipe.codebooks)}")
+    named = [row for row in rows if row.name == codebook]
+    by_codebook = [row for row in rows if row.codebook == codebook]
+    if named or len(by_codebook) == 1:
+        return (named or by_codebook)[0]
+    raise ValueError(f"name one of the recipe's packages with --codebook (a codebook with one package, or a "
+                     f"package name): {[row.name for row in rows]}")
 
 
 def tool_commit():
@@ -150,8 +169,9 @@ def _records(root, recipe, split):
     return panel_corpus.load_token_records(corpus, split, full=True), manifest
 
 
-def _options(recipe):
-    return dict(core_widths=recipe.core_widths, expert_bits=recipe.expert_bits)
+def _options(recipe, expert_bits=None):
+    return dict(core_widths=recipe.core_widths,
+                expert_bits=recipe.expert_bits if expert_bits is None else expert_bits)
 
 
 def _pilot(adapter_class, source, recipe, layers):
@@ -164,6 +184,22 @@ def _pilot(adapter_class, source, recipe, layers):
         raise ValueError(f"--layers must be between 1 and {adapter.layers - 1}: a pilot is shorter than "
                          f"the {adapter.layers}-layer decoder")
     return adapter.units()[:1 + layers]
+
+
+def _output_key(recipe, package):
+    """The package's key in the journal's per-unit evidence: its codebook, with the expert width
+    when that differs from the recipe's (two packages of one codebook)."""
+    if package.expert_bits == recipe.expert_bits:
+        return package.codebook
+    return f"{package.codebook}-k{package.expert_bits}"
+
+
+def _planned(adapter_class, source, recipe, adapter, units, bits):
+    """The adapter a package's file plan comes from: the pass's own, or for a package whose experts
+    take another width the same units at that width (the plan reads geometry only)."""
+    if bits == recipe.expert_bits:
+        return adapter
+    return adapter_class(source, [], units=units, **_options(recipe, bits))
 
 
 def _plan(recipe, adapter, codebook):
@@ -230,17 +266,20 @@ def audit(recipe, root, *, layers=None):
     prompts = []
     if (Path(root) / "corpus/manifest.json").exists():
         prompts = [torch.tensor(row["input_ids"]) for row in _records(root, recipe, "calibration")[0]]
-    adapter = adapter_class(source, prompts, units=_pilot(adapter_class, source, recipe, layers), **_options(recipe))
+    scope = _pilot(adapter_class, source, recipe, layers)
+    adapter = adapter_class(source, prompts, units=scope, **_options(recipe))
     report = adapter.audit()
     rows = {}
     for package in packages(recipe, source, root):
-        plan = _plan(recipe, adapter, encode.ForkCodec(package.codebook).codebook)
+        plan = _plan(recipe, _planned(adapter_class, source, recipe, adapter, scope, package.expert_bits),
+                     encode.ForkCodec(package.codebook).codebook)
         stacks = {}
         for filename in plan.files:
             row = stacks.setdefault(plan.stacks[filename], dict(files=0, bytes=0))
             row["files"] += 1
             row["bytes"] += plan.sizes[filename]
-        rows[package.name] = dict(codebook=package.codebook, output=str(package.output), repo=package.repo,
+        rows[package.name] = dict(codebook=package.codebook, expert_bits=package.expert_bits,
+                                  output=str(package.output), repo=package.repo,
                                   output_bytes=plan.total_bytes, stacks=stacks)
     report.update(kind="plain" if plan.plain else "mc", views=list(plan.views), packages=rows,
                   output_bytes=sum(row["output_bytes"] for row in rows.values()),
@@ -318,8 +357,9 @@ def run(recipe, root, *, device, layers=None, workers=None, witness=False, budge
     root = Path(root).resolve()
     adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
     records, manifest = _records(root, recipe, "calibration")
-    adapter = adapter_class(source, [torch.tensor(row["input_ids"]) for row in records],
-                            units=_pilot(adapter_class, source, recipe, layers), **_options(recipe))
+    scope = _pilot(adapter_class, source, recipe, layers)
+    adapter = adapter_class(source, [torch.tensor(row["input_ids"]) for row in records], units=scope,
+                            **_options(recipe))
     _require_preflight(root, journaling.digest(_identity(recipe, root, source, adapter)), adapter.preflight_units(),
                        adapter.units())
     adapter.audit()
@@ -327,9 +367,10 @@ def run(recipe, root, *, device, layers=None, workers=None, witness=False, budge
     profile = profiles.profile(contract.host_class)
     rows = packages(recipe, source, root)
     codecs = {row.codebook: encode.ForkCodec(row.codebook) for row in rows}
-    plans = {row.codebook: _plan(recipe, adapter, codecs[row.codebook].codebook) for row in rows}
+    plans = {row.name: _plan(recipe, _planned(adapter_class, source, recipe, adapter, scope, row.expert_bits),
+                             codecs[row.codebook].codebook) for row in rows}
     reply = None
-    if adapter.complete and not plans[rows[0].codebook].plain:
+    if adapter.complete and not plans[rows[0].name].plain:
         reply = _reply_ref(adapter_class, source, records, manifest, root, device=device, store=reply_ref_store)
     identity = _identity(recipe, root, source, adapter, units=adapter.units())
     provenance = dict(schema="cuteafd-mcq-v1", identity=journaling.digest(identity),
@@ -338,11 +379,12 @@ def run(recipe, root, *, device, layers=None, workers=None, witness=False, budge
                       components=manifest["components"], corpus_manifest_xxh3_128=identity["corpus"],
                       activations=calibrate.ACTIVATIONS, tool=tool_commit())
     recipe.output.mkdir(parents=True, exist_ok=True)
-    files = [f"{row.name}/{filename}" for row in rows for filename in plans[row.codebook].files]
+    files = [f"{row.name}/{filename}" for row in rows for filename in plans[row.name].files]
     journal = journaling.Journal(root / "journal", recipe.output, identity, files)
-    sinks = {row.codebook: writer.Writer(journal, plans[row.codebook], adapter, codecs[row.codebook].codebook,
-                                         directory=row.name, provenance=dict(provenance, codebook=row.codebook),
-                                         reply_ref=reply)
+    sinks = {row.name: writer.Writer(journal, plans[row.name], adapter, codecs[row.codebook].codebook,
+                                     directory=row.name,
+                                     provenance=dict(provenance, codebook=row.codebook, expert_bits=row.expert_bits),
+                                     reply_ref=reply)
              for row in rows}
     read_plan = [group for unit in adapter.units() if unit not in journal.sealed for group in adapter.read_plan(unit)]
     workers = profile.workers if workers is None else workers
@@ -362,14 +404,18 @@ def run(recipe, root, *, device, layers=None, workers=None, witness=False, budge
                 lambda progress: (journal.event("stop", **progress), _thread.interrupt_main()))
             with source.open(read_plan, root / "prefetch", pin=profile.pin) as prefetcher:
                 calibrate.CausalPass(adapter, prefetcher, journal,
-                                     [calibrate.Output(codecs[row.codebook], sinks[row.codebook]) for row in rows],
+                                     [calibrate.Output(codecs[row.codebook], sinks[row.name],
+                                                       expert_bits=row.expert_bits, name=_output_key(recipe, row))
+                                      for row in rows],
                                      contract=contract, profile=profile, device=device, workers=workers,
                                      witness=witness, hooks=dict(hooks or {}, seal=seal)).run()
         result = dict(status="pilot", units=journal.sealed, output=str(recipe.output),
-                      packages={row.name: dict(codebook=row.codebook, output=str(row.output)) for row in rows})
+                      packages={row.name: dict(codebook=row.codebook, expert_bits=row.expert_bits,
+                                               output=str(row.output)) for row in rows})
         if adapter.complete:
             result = dict(status="complete", output=str(recipe.output),
-                          packages={row.name: dict(sinks[row.codebook].finalize(), codebook=row.codebook,
+                          packages={row.name: dict(sinks[row.name].finalize(), codebook=row.codebook,
+                                                   expert_bits=row.expert_bits,
                                                    repo=row.repo, receipts=str(row.receipts))
                                     for row in rows})
         journaling.atomic_json(root / "run.json", dict(result, identity=journal.key, provenance=provenance))
@@ -392,15 +438,17 @@ def verify(recipe, root, *, device, layers=None, codebook=None, planner=None, pl
     adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
     package = _package(recipe, source, root, codebook)
     codec = encode.ForkCodec(package.codebook)
-    subject = adapter_class(source, [], units=_pilot(adapter_class, source, recipe, layers), **_options(recipe))
+    options = _options(recipe, package.expert_bits)
+    subject = adapter_class(source, [], units=_pilot(adapter_class, source, recipe, layers), **options)
     plan = _plan(recipe, subject, codec.codebook)
     _require_preflight(root, journaling.digest(_identity(recipe, root, source, subject)), subject.preflight_units(),
                        subject.units())
     records, _ = _records(root, recipe, "heldout")
     probes = [torch.as_tensor(ids) for ids in subject.probes(records)]
-    probe = adapter_class(source, probes, units=subject.preflight_units(), **_options(recipe))
+    probe = adapter_class(source, probes, units=subject.preflight_units(), **options)
     output = package.output
-    report = dict(status="pilot-passed", output=str(output), codebook=package.codebook, repo=package.repo,
+    report = dict(status="pilot-passed", output=str(output), codebook=package.codebook,
+                  expert_bits=package.expert_bits, repo=package.repo,
                   source=source.identity(), loader="not run",
                   heldout=verifying.heldout(probe, plan, codec, output, root, device=device))
     if subject.complete:

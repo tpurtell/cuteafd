@@ -15,7 +15,7 @@ from dataclasses import dataclass
 import math
 import queue
 import threading
-from typing import Protocol
+from typing import Any, Protocol
 
 import torch
 
@@ -215,18 +215,34 @@ class GatherBuffers:
         return cls(gather, native)
 
 
+@dataclass(frozen=True)
+class ExpertTarget:
+    """One package's routed-expert encode: its key, codebook and width (None: the layer's)."""
+    name: str
+    codec: Any
+    bits: int | None = None
+
+
+def expert_targets(codecs):
+    """Targets from codecs or targets: a bare codec encodes at the layer's width under its own name."""
+    return tuple(codec if isinstance(codec, ExpertTarget) else ExpertTarget(codec.name, codec) for codec in codecs)
+
+
 @torch.inference_mode()
 def fit_expert(bank, expert, weights, *, spec, math, codecs, contract, buffers, workspace, witness=False):
-    """Encode one expert from its selected observations, stage by stage, in every codebook.
+    """Encode one expert from its selected observations, stage by stage, for every target.
 
-    Each stage's Hessian is captured through the source weights of the stages before it.
-    Returns (packed by codebook and part, metrics by codebook and part, Hessian witnesses).
+    ``codecs`` are codecs or ``ExpertTarget``s (a codebook at a width other than ``spec.bits``).
+    Each stage's Hessian is captured once, through the source weights of the stages before it,
+    and encoded for every target. Returns (packed by target and part, metrics by target and part,
+    Hessian witnesses).
     """
     from .calibrate import hessian_witness, raw_hessian
-    packed = {codec.name: {} for codec in codecs}
-    metrics = {codec.name: {} for codec in codecs}
+    targets = expert_targets(codecs)
+    packed = {target.name: {} for target in targets}
+    metrics = {target.name: {} for target in targets}
     witnesses = {}
-    if not codecs:
+    if not targets:
         return packed, metrics, witnesses
     rows, gamma, _, identity = bank.selection(expert)
     device = bank.inputs.device
@@ -245,13 +261,15 @@ def fit_expert(bank, expert, weights, *, spec, math, codecs, contract, buffers, 
             raise ValueError(f"routed expert Hessian needs at least {contract.min_expert_rows} effective rows")
         if witness:
             witnesses[math.name(expert, "+".join(parts))] = hessian_witness(raw)
-        encoded = encode_projections({math.name(expert, part): weights[part] for part in parts}, raw, device,
-                                     codecs=codecs, widths=(spec.bits,), parallel=False)
-        for codebook, results in encoded.items():
+        modules = {math.name(expert, part): weights[part] for part in parts}
+        for target in targets:
+            bits = spec.bits if target.bits is None else target.bits
+            results = encode_projections(modules, raw, device, codecs=(target.codec,), widths=(bits,),
+                                         parallel=False)[target.codec.name]
             for part in parts:
                 result = results[math.name(expert, part)]
-                packed[codebook][part], metrics[codebook][part] = result.packed[spec.bits], result.metrics[spec.bits]
-        del raw, encoded
+                packed[target.name][part], metrics[target.name][part] = result.packed[bits], result.metrics[bits]
+        del raw
     return packed, metrics, witnesses
 
 
