@@ -206,7 +206,18 @@ _WIP_PATH_SEGMENT_RE = re.compile(
     r'/(?:builds/wip-([A-Za-z0-9][A-Za-z0-9._-]*)|wip-run/([A-Za-z0-9][A-Za-z0-9._-]*)|kache-helper-([A-Za-z0-9][A-Za-z0-9._-]*))(?:/|$)'
 )
 _SSHD_SESSION_RE = re.compile(
-    rb'sshd(?:-session)?:\s+[^@\s]+(?:@(?:notty|pts/[0-9]+)|\s+\[(?:priv|net|accepted)\])'
+    rb'sshd(?:-session)?:\s+[^@\s]+(?:'
+    rb'@(?:notty|pts/[0-9]+|internal-sftp)(?:,(?:notty|pts/[0-9]+|internal-sftp))*'
+    rb'|\s+\[(?:priv|net|accepted)\])'
+)
+_SNAP_CONFINE_BIN_RE = re.compile(
+    rb'^(?:/snap/(?:snapd|core)/(?:current|[0-9]+))?/usr/(?:lib|libexec)/snapd/snap-confine$'
+)
+_SNAP_UPDATE_NS_BIN_RE = re.compile(
+    rb'^(?:(?:/snap/(?:snapd|core)/(?:current|[0-9]+))?/usr/(?:lib|libexec)/snapd/)?snap-update-ns$'
+)
+_SNAP_CGROUP_RE = re.compile(
+    r'/snap\.[A-Za-z0-9][A-Za-z0-9._-]*\.(?:service|scope)(?:\s|$)'
 )
 _DOCKER_CGROUP_RE = re.compile(r'/(?:docker-[0-9a-f]{64}\.scope|docker/[0-9a-f]{64})')
 REASON_KEY_RE = re.compile(r'^[a-z][a-z0-9_]{0,63}$')
@@ -1051,6 +1062,77 @@ def _read_proc_state_and_ppid(proc: Path) -> tuple[str, int | None]:
     return state, ppid
 
 
+def _proc_owner_uid(proc: Path) -> int | None:
+    try:
+        return proc.stat().st_uid
+    except OSError:
+        return None
+
+
+def _read_proc_status_uids_and_caps(
+    proc: Path,
+) -> tuple[tuple[int, int, int, int] | None, int | None]:
+    """Read (Uid=(ruid, euid, suid, fsuid), CapPrm) from /proc/<pid>/status."""
+    try:
+        text = (proc / 'status').read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return None, None
+    uids: tuple[int, int, int, int] | None = None
+    cap_prm: int | None = None
+    for line in text.splitlines():
+        if line.startswith('Uid:'):
+            parts = line.split()[1:]
+            if len(parts) >= 4 and all(p.isdigit() for p in parts[:4]):
+                uids = (int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3]))
+        elif line.startswith('CapPrm:'):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    cap_prm = int(parts[1], 16)
+                except ValueError:
+                    pass
+        if uids is not None and cap_prm is not None:
+            break
+    return uids, cap_prm
+
+
+def _is_non_same_euid_proc(proc: Path, my_uid: int) -> bool:
+    """True when /proc/<pid> owner or status effective UID differs from my_uid (e.g. setuid-root)."""
+    owner_uid = _proc_owner_uid(proc)
+    if owner_uid is not None and owner_uid != my_uid:
+        return True
+    uids, _cap_prm = _read_proc_status_uids_and_caps(proc)
+    if uids is not None and uids[1] != my_uid:
+        return True
+    return False
+
+
+def _has_elevated_status_creds(proc: Path) -> bool:
+    """True when /proc/<pid>/status shows root euid/suid or non-zero permitted capabilities."""
+    uids, cap_prm = _read_proc_status_uids_and_caps(proc)
+    if uids is not None and (uids[1] == 0 or uids[2] == 0):
+        return True
+    if cap_prm is not None and cap_prm != 0:
+        return True
+    return False
+
+
+def _read_parent_comm(
+    ppid: int,
+    proc_root: Path,
+    comm_cache: dict[int, str],
+) -> str:
+    pcomm = comm_cache.get(ppid)
+    if pcomm is None:
+        try:
+            pcomm = (proc_root / str(ppid) / 'comm').read_text(encoding='utf-8', errors='replace').strip()
+        except OSError:
+            pcomm = ''
+        if pcomm:
+            comm_cache[ppid] = pcomm
+    return pcomm
+
+
 def _known_non_dumpable_infra_proc(
     proc: Path,
     comm: str,
@@ -1093,28 +1175,136 @@ def _known_non_dumpable_infra_proc(
     # Processes inside Docker container cgroups (docker-<64hex>.scope) often run non-dumpable after
     # `docker exec` privilege drop; their host visibility is strictly bounded by container bind mounts
     # and active processes which are already fail-closed governed by `docker inspect` + `docker top`.
+    cg_text = ''
     try:
         cg_text = (proc / 'cgroup').read_text(encoding='utf-8', errors='replace')
         if 'sparknestd' in cg_text or _DOCKER_CGROUP_RE.search(cg_text) is not None:
             return True
     except OSError:
         pass
-    cur_proc = proc
+    in_snap_cgroup = _SNAP_CGROUP_RE.search(cg_text) is not None
+    _st, direct_ppid = _read_proc_state_and_ppid(proc)
+
+    # OpenSSH privilege-separated user worker (`sshd` / `sshd-session`): before channel open and during
+    # disconnect teardown (`session_proctitle` -> `sshd: <user>`), cmdline lacks `@notty`/`@pts/N`.
+    # Kernel-verify a genuine privsep worker by checking that its direct parent is root-owned `sshd`/`sshd-session`.
+    if comm in ('sshd-session', 'sshd') and direct_ppid and direct_ppid > 1:
+        parent_proc = proc_root / str(direct_ppid)
+        if _proc_owner_uid(parent_proc) == 0:
+            if _read_parent_comm(direct_ppid, proc_root, comm_cache) in ('sshd', 'sshd-session'):
+                return True
+
+    # Ubuntu snapd confinement helpers (`snap-confine`, `snap-update-ns`) run non-dumpable via file
+    # capabilities (`cap_sys_admin`/`cap_setuid` on Ubuntu 24.04+) or setuid while setting up the mount
+    # namespace; once exec'd into the snap application itself, the app is dumpable/readable and inspected normally.
+    if comm == 'snap-confine' and nonempty and _SNAP_CONFINE_BIN_RE.fullmatch(nonempty[0]) is not None:
+        if _has_elevated_status_creds(proc):
+            return True
+        if in_snap_cgroup and any(a.startswith(b'snap.') for a in nonempty[1:]):
+            return True
+    if (comm == 'snap-update-ns' and nonempty
+            and _SNAP_UPDATE_NS_BIN_RE.fullmatch(nonempty[0]) is not None
+            and (b'--from-snap-confine' in nonempty[1:] or b'--user-mounts' in nonempty[1:])):
+        if _has_elevated_status_creds(proc) or in_snap_cgroup:
+            return True
+        if direct_ppid and direct_ppid > 1:
+            parent_proc = proc_root / str(direct_ppid)
+            if _read_parent_comm(direct_ppid, proc_root, comm_cache) == 'snap-confine':
+                if _proc_owner_uid(parent_proc) == 0 or _has_elevated_status_creds(parent_proc):
+                    return True
+                try:
+                    p_argv = [a for a in (parent_proc / 'cmdline').read_bytes().split(b'\0') if a]
+                except OSError:
+                    p_argv = []
+                if p_argv and _SNAP_CONFINE_BIN_RE.fullmatch(p_argv[0]) is not None:
+                    try:
+                        p_cg = (parent_proc / 'cgroup').read_text(encoding='utf-8', errors='replace')
+                    except OSError:
+                        p_cg = ''
+                    if _SNAP_CGROUP_RE.search(p_cg) is not None:
+                        return True
+
+    ppid = direct_ppid
     for _ in range(6):
-        _st, ppid = _read_proc_state_and_ppid(cur_proc)
         if not ppid or ppid <= 1:
             break
-        pcomm = comm_cache.get(ppid)
-        if pcomm is None:
-            try:
-                pcomm = (proc_root / str(ppid) / 'comm').read_text(encoding='utf-8', errors='replace').strip()
-            except OSError:
-                pcomm = ''
-            comm_cache[ppid] = pcomm
+        pcomm = _read_parent_comm(ppid, proc_root, comm_cache)
         if pcomm == 'sparknestd':
             return True
-        cur_proc = proc_root / str(ppid)
+        _st, ppid = _read_proc_state_and_ppid(proc_root / str(ppid))
     return False
+
+
+def _classify_unreadable_proc(
+    proc: Path,
+    pid: int,
+    comm: str,
+    raw_cmd: bytes,
+    proc_root: Path,
+    comm_cache: dict[int, str],
+    *,
+    my_uid: int | None = None,
+) -> tuple[bool, dict | None]:
+    """Classify an unreadable /proc/<pid> as (is_partial, unknown_entry_or_none).
+
+    Filters transient do_exit()/execve()/setproctitle() EACCES races and non-same-euid
+    (e.g. setuid-root) processes while failing closed on any genuine unknown same-euid process.
+    """
+    uid = os.getuid() if my_uid is None else my_uid
+    pstate, _ = _read_proc_state_and_ppid(proc)
+    if pstate in ('', 'Z', 'X', 'x'):
+        return False, None
+    if _is_non_same_euid_proc(proc, uid):
+        return False, None
+    cur_comm = comm
+    cur_raw_cmd = raw_cmd
+    argv_b = cur_raw_cmd.split(b'\0') if cur_raw_cmd else []
+    if _known_non_dumpable_infra_proc(proc, cur_comm, argv_b, proc_root, comm_cache):
+        return True, None
+    # Linux do_exit() tears down mm/files before setting EXIT_ZOMBIE, causing transient EACCES on
+    # short-lived build processes (kache/rustc/cc1/sh); similarly `sshd` setproctitle() and
+    # `snap` -> `snap-confine` execve() can race with our initial comm/cmdline read.
+    # Re-probe after 10ms (with at most 1 extra 10ms retry if comm/cmdline just changed).
+    for _attempt in range(2):
+        time.sleep(0.01)
+        pstate2, _ = _read_proc_state_and_ppid(proc)
+        if pstate2 in ('', 'Z', 'X', 'x'):
+            return False, None
+        if _is_non_same_euid_proc(proc, uid):
+            return False, None
+        try:
+            fresh_comm = (proc / 'comm').read_text(encoding='utf-8', errors='replace').strip()
+        except FileNotFoundError:
+            return False, None
+        except OSError:
+            fresh_comm = cur_comm
+        try:
+            fresh_raw_cmd = (proc / 'cmdline').read_bytes()
+        except FileNotFoundError:
+            return False, None
+        except OSError:
+            fresh_raw_cmd = cur_raw_cmd
+        changed = (fresh_comm != cur_comm) or (fresh_raw_cmd != cur_raw_cmd)
+        cur_comm = fresh_comm
+        cur_raw_cmd = fresh_raw_cmd
+        fresh_argv = cur_raw_cmd.split(b'\0') if cur_raw_cmd else []
+        if _known_non_dumpable_infra_proc(proc, cur_comm, fresh_argv, proc_root, comm_cache):
+            return True, None
+        try:
+            os.readlink(proc / 'cwd')
+            (proc / 'environ').read_bytes()
+            return False, None
+        except FileNotFoundError:
+            return False, None
+        except PermissionError:
+            pass
+        except OSError:
+            return False, None
+        if not changed:
+            break
+    argv_f = cur_raw_cmd.split(b'\0') if cur_raw_cmd else []
+    preview = ' '.join(a.decode('utf-8', errors='replace') for a in argv_f if a)[:120]
+    return True, {'pid': pid, 'comm': cur_comm, 'cmdline': preview}
 
 
 def _confirm_unknown_unreadable_proc(
@@ -1123,31 +1313,15 @@ def _confirm_unknown_unreadable_proc(
     raw_cmd: bytes,
     proc_root: Path,
     comm_cache: dict[int, str],
+    *,
+    my_uid: int | None = None,
 ) -> tuple[bool, bool]:
     """Return (is_partial, is_unknown_unreadable) while filtering transient do_exit()/execve() EACCES races."""
-    pstate, _ = _read_proc_state_and_ppid(proc)
-    if pstate in ('', 'Z', 'X', 'x'):
-        return False, False
-    argv_b = raw_cmd.split(b'\0') if raw_cmd else []
-    if _known_non_dumpable_infra_proc(proc, comm, argv_b, proc_root, comm_cache):
-        return True, False
-    # Linux do_exit() tears down mm/files before setting EXIT_ZOMBIE, causing transient EACCES on
-    # short-lived build processes (kache/rustc/cc1/sh). Re-probe once after 10ms before failing closed.
-    time.sleep(0.01)
-    pstate2, _ = _read_proc_state_and_ppid(proc)
-    if pstate2 in ('', 'Z', 'X', 'x'):
-        return False, False
-    try:
-        os.readlink(proc / 'cwd')
-        (proc / 'environ').read_bytes()
-        return False, False
-    except FileNotFoundError:
-        return False, False
-    except PermissionError:
-        pass
-    except OSError:
-        return False, False
-    return True, True
+    pid = int(proc.name) if proc.name.isdigit() else 0
+    is_partial, unknown_entry = _classify_unreadable_proc(
+        proc, pid, comm, raw_cmd, proc_root, comm_cache, my_uid=my_uid,
+    )
+    return is_partial, (unknown_entry is not None)
 
 
 def _scan_processes_detailed(
@@ -1259,13 +1433,13 @@ def _scan_processes_detailed(
                 comm = (proc / 'comm').read_text(encoding='utf-8', errors='replace').strip()
             except OSError:
                 comm = ''
-            is_partial, is_unknown = _confirm_unknown_unreadable_proc(proc, comm, raw_cmdline, proc_root, comm_cache)
+            is_partial, unknown_entry = _classify_unreadable_proc(
+                proc, pid, comm, raw_cmdline, proc_root, comm_cache, my_uid=my_uid,
+            )
             if is_partial:
                 partial_total += 1
-            if is_unknown:
-                argv = raw_cmdline.split(b'\0') if raw_cmdline else []
-                preview = ' '.join(a.decode('utf-8', errors='replace') for a in argv if a)[:120]
-                unknown_partial.append({'pid': pid, 'comm': comm, 'cmdline': preview})
+            if unknown_entry is not None:
+                unknown_partial.append(unknown_entry)
     return found, partial_total, unknown_partial
 
 
@@ -1599,11 +1773,11 @@ def _proc_check_target(
             pass
 
         if perm_denied:
-            _is_partial, is_unknown = _confirm_unknown_unreadable_proc(proc, comm, raw_cmd, proc_root, comm_cache)
-            if is_unknown:
-                argv_b = raw_cmd.split(b'\0') if raw_cmd else []
-                preview = ' '.join(a.decode('utf-8', errors='replace') for a in argv_b if a)[:120]
-                unknown_partial.append({'pid': pid, 'comm': comm, 'cmdline': preview})
+            _is_partial, unknown_entry = _classify_unreadable_proc(
+                proc, pid, comm, raw_cmd, proc_root, comm_cache, my_uid=my_uid,
+            )
+            if unknown_entry is not None:
+                unknown_partial.append(unknown_entry)
 
     return '', unknown_partial
 
@@ -3912,6 +4086,26 @@ def _open_candidate_fd(
         raise
 
 
+def _is_atomic_wip_layout_dir_fd(child_fd: int, name: str, expected_dev: int) -> bool:
+    """True when child_fd is an atomic staged WIP layout (*.tmp, has bin/lib/share/source dir, or holds files)."""
+    if name.endswith('.tmp'):
+        return True
+    try:
+        entries = os.listdir(child_fd)
+    except OSError:
+        return True
+    for entry in entries:
+        try:
+            st = os.lstat(entry, dir_fd=child_fd)
+        except OSError:
+            return True
+        if not stat.S_ISDIR(st.st_mode):
+            return True
+        if entry in (*LAYOUT_CHILDREN, 'source') and st.st_dev == expected_dev:
+            return True
+    return False
+
+
 def _prune_empty_fd(
     dir_fd: int,
     logical_path: Path,
@@ -3922,7 +4116,17 @@ def _prune_empty_fd(
     pins,
     *,
     expected_dev: int | None = None,
+    protected_paths=(),
+    only_emptied: bool = False,
+    depth: int = 0,
+    max_depth: int = 2,
+    on_intent=None,
+    on_result=None,
 ) -> int:
+    if only_emptied and not emptied_inodes and not emptied_paths:
+        return 0
+    if depth > max_depth:
+        return 0
     removed = 0
     try:
         parent_stat = os.fstat(dir_fd)
@@ -3931,6 +4135,8 @@ def _prune_empty_fd(
     except OSError:
         return 0
     for name in names:
+        if name.endswith('.tmp'):
+            continue
         try:
             info = os.lstat(name, dir_fd=dir_fd)
         except OSError:
@@ -3939,43 +4145,99 @@ def _prune_empty_fd(
             continue
         child_logical = logical_path / name
         child_canonical = canonical_path / name
+        if protected_paths and any(
+            inside(child_canonical, prot) or inside(child_logical, prot)
+            for prot in protected_paths
+        ):
+            continue
+        if pins and any(
+            inside(child_canonical, protected) or inside(child_logical, protected)
+            for pin in pins
+            for protected in pin.protected_paths
+        ):
+            continue
         try:
             child_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=dir_fd)
         except OSError:
             continue
         try:
-            pre_stat = os.fstat(child_fd)
+            try:
+                pre_stat = os.fstat(child_fd)
+            except OSError:
+                continue
             if pre_stat.st_dev != dev:
                 continue
-            removed_below = _prune_empty_fd(
-                child_fd, child_logical, child_canonical, cutoff, emptied_inodes, emptied_paths, pins,
-                expected_dev=dev,
-            )
+            pre_inode = (pre_stat.st_dev, pre_stat.st_ino)
+            if only_emptied:
+                in_emptied = (
+                    pre_inode in emptied_inodes
+                    or (emptied_paths and (child_logical in emptied_paths or child_canonical in emptied_paths))
+                )
+                if not in_emptied:
+                    continue
+            # Never descend into or prune inside an atomic staged WIP layout (e.g. bin/lib/share/source
+            # containing empty V41_EXPERT_WORKSPACES / bin-variants / lib-variants hashed by tree digest).
+            if _is_atomic_wip_layout_dir_fd(child_fd, name, dev):
+                continue
+            removed_below = 0
+            if depth < max_depth:
+                removed_below = _prune_empty_fd(
+                    child_fd, child_logical, child_canonical, cutoff, emptied_inodes, emptied_paths, pins,
+                    expected_dev=dev,
+                    protected_paths=protected_paths,
+                    only_emptied=only_emptied,
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                    on_intent=on_intent,
+                    on_result=on_result,
+                )
             removed += removed_below
+            if protected_paths and any(
+                related(child_canonical, prot) or related(child_logical, prot)
+                for prot in protected_paths
+            ):
+                continue
             if pins and any(
                 related(child_canonical, protected) or related(child_logical, protected)
                 for pin in pins
                 for protected in pin.protected_paths
             ):
                 continue
-            if os.listdir(child_fd):
+            try:
+                if os.listdir(child_fd):
+                    continue
+                cur_stat = os.fstat(child_fd)
+            except OSError:
                 continue
-            cur_stat = os.fstat(child_fd)
             child_inode = (cur_stat.st_dev, cur_stat.st_ino)
             was_emptied = (
                 child_inode in emptied_inodes
-                or (removed_below > 0 and pre_stat.st_mtime < cutoff)
+                or (not only_emptied and removed_below > 0 and pre_stat.st_mtime < cutoff)
                 or (emptied_paths and (child_logical in emptied_paths or child_canonical in emptied_paths))
             )
-            if not (cur_stat.st_mtime < cutoff or was_emptied):
+            if only_emptied:
+                if not was_emptied:
+                    continue
+            elif not (cur_stat.st_mtime < cutoff or was_emptied):
                 continue
-            cur_entry = os.lstat(name, dir_fd=dir_fd)
+            try:
+                cur_entry = os.lstat(name, dir_fd=dir_fd)
+            except OSError:
+                continue
             if not stat.S_ISDIR(cur_entry.st_mode) or not _same_inode(cur_entry, cur_stat):
                 continue
-            os.rmdir(name, dir_fd=dir_fd)
-            removed += 1
-        except OSError:
-            continue
+            if on_intent is not None:
+                on_intent(child_canonical, cur_stat)
+            rm_status = 'removed'
+            rm_err = ''
+            try:
+                os.rmdir(name, dir_fd=dir_fd)
+                removed += 1
+            except OSError as error:
+                rm_err = str(error)
+                rm_status = 'skipped' if error.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT) else 'error'
+            if on_result is not None:
+                on_result(child_canonical, cur_stat, rm_status, rm_err)
         finally:
             os.close(child_fd)
     return removed
@@ -3991,8 +4253,17 @@ def prune_empty(
     root_fd=None,
     dir_fd=None,
     emptied_inodes=(),
+    protected_paths=(),
+    only_emptied: bool = False,
+    on_intent=None,
+    on_result=None,
 ) -> int:
-    """Remove empty directories under wip-run exclusively via O_NOFOLLOW descriptors."""
+    """Remove empty parent container directories under wip-run exclusively via O_NOFOLLOW descriptors.
+
+    Never enters or removes atomic staged WIP layouts (`bin`/`lib`/`share`/`source`, `*.tmp`, or
+    directories containing files). When `only_emptied=True`, restricts pruning strictly to ancestor
+    directories recorded in `emptied_inodes` / `emptied`.
+    """
     directory = Path(directory)
     inode_set = set(emptied_inodes)
     path_set = set()
@@ -4001,6 +4272,7 @@ def prune_empty(
             inode_set.add(item)
         else:
             path_set.add(item)
+    prot_tuple = tuple(Path(p) for p in protected_paths)
     if dir_fd is not None:
         canonical_base = None
         if root is not None:
@@ -4014,7 +4286,11 @@ def prune_empty(
                     continue
         if canonical_base is None:
             canonical_base = Path(os.path.realpath(directory.parent)) / directory.name
-        return _prune_empty_fd(dir_fd, directory, canonical_base, cutoff, inode_set, path_set, pins)
+        return _prune_empty_fd(
+            dir_fd, directory, canonical_base, cutoff, inode_set, path_set, pins,
+            protected_paths=prot_tuple, only_emptied=only_emptied,
+            on_intent=on_intent, on_result=on_result,
+        )
     if root is not None:
         root = Path(root)
         real_root = Path(os.path.realpath(root))
@@ -4040,7 +4316,11 @@ def prune_empty(
             except OSError:
                 return 0
             try:
-                return _prune_empty_fd(base_fd, directory, canonical_base, cutoff, inode_set, path_set, pins)
+                return _prune_empty_fd(
+                    base_fd, directory, canonical_base, cutoff, inode_set, path_set, pins,
+                    protected_paths=prot_tuple, only_emptied=only_emptied,
+                    on_intent=on_intent, on_result=on_result,
+                )
             finally:
                 os.close(base_fd)
         finally:
@@ -4061,7 +4341,11 @@ def prune_empty(
         except OSError:
             return 0
         try:
-            return _prune_empty_fd(base_fd, directory, canonical_base, cutoff, inode_set, path_set, pins)
+            return _prune_empty_fd(
+                base_fd, directory, canonical_base, cutoff, inode_set, path_set, pins,
+                protected_paths=prot_tuple, only_emptied=only_emptied,
+                on_intent=on_intent, on_result=on_result,
+            )
         finally:
             os.close(base_fd)
     finally:
@@ -4369,9 +4653,19 @@ def collect(root, args, *, now_utc=None) -> int:
                             dry_run=args.dry_run, before=before, deleted=deleted, total=len(chosen),
                             deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors), now_utc=reread_dt,
                         )
-                    prune_empty(root / 'wip-run', cutoff, pins=active_pins,
-                                root=root, root_fd=root_fd, dir_fd=wip_fd,
-                                emptied_inodes=emptied_inodes)
+                    protected_wip_paths = [c.path for c in kept if c.kind == 'wip-run']
+                    prune_empty(
+                        root / 'wip-run', cutoff, pins=active_pins,
+                        root=root, root_fd=root_fd, dir_fd=wip_fd,
+                        emptied_inodes=emptied_inodes,
+                        protected_paths=protected_wip_paths,
+                        only_emptied=True,
+                        on_result=(
+                            lambda p, _st, status, _err: (
+                                print(f'pruned   wip-run  {p}') if status == 'removed' else None
+                            )
+                        ),
+                    )
                 finally:
                     os.close(wip_fd)
     finally:
@@ -6025,8 +6319,8 @@ def run_host_agent(payload: dict) -> dict:
         append_jsonl_fsync(audit_file, [row])
         host_audit_rows.append(row)
 
-    def _abort_result(err_msg: str) -> dict:
-        return {
+    def _abort_result(err_msg: str, *, unreadable_user_procs: list[dict] | None = None) -> dict:
+        out = {
             'host': host,
             'role': role,
             'status': 'error',
@@ -6054,6 +6348,9 @@ def run_host_agent(payload: dict) -> dict:
                 'reclaimed_bytes_df': max(0, _free_bytes_safe(cache_root) - free_before) if cache_root.is_dir() else 0,
             },
         }
+        if unreadable_user_procs is not None:
+            out['unreadable_user_procs'] = unreadable_user_procs
+        return out
 
     try:
         # Phase 1: Remove verified-idle WIP containers using CHEAP targeted per-container re-verify (I1).
@@ -6115,7 +6412,10 @@ def run_host_agent(payload: dict) -> dict:
             )
             if proc_unknown:
                 sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in proc_unknown[:4])
-                return _abort_result(f'unreadable_user_processes_mid_run: {sample}')
+                return _abort_result(
+                    f'unreadable_user_processes_mid_run: {sample}',
+                    unreadable_user_procs=proc_unknown,
+                )
             if proc_busy:
                 recheck_reasons.append(proc_busy)
 
@@ -6242,7 +6542,10 @@ def run_host_agent(payload: dict) -> dict:
             unknown_partial_procs = []
         if unknown_partial_procs:
             sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in unknown_partial_procs[:6])
-            return _abort_result(f'unreadable_user_processes_before_fs_phase: {sample}')
+            return _abort_result(
+                f'unreadable_user_processes_before_fs_phase: {sample}',
+                unreadable_user_procs=unknown_partial_procs,
+            )
         local_driver_refs = scan_live_driver_refs()
         combined_active_refs = active_refs + local_driver_refs
         held_inodes = held_lock_inodes()
@@ -6382,7 +6685,10 @@ def run_host_agent(payload: dict) -> dict:
                         )
                         if proc_unknown:
                             sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in proc_unknown[:4])
-                            return _abort_result(f'unreadable_user_processes_mid_fs_phase: {sample}')
+                            return _abort_result(
+                                f'unreadable_user_processes_mid_fs_phase: {sample}',
+                                unreadable_user_procs=proc_unknown,
+                            )
                         if proc_busy:
                             kept_out.append({
                                 'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
@@ -6525,7 +6831,7 @@ def run_host_agent(payload: dict) -> dict:
                     if idx_p % 25 == 0 or idx_p == len(fs_reclaimable):
                         log(f'[{host}] phase2 paths {idx_p}/{len(fs_reclaimable)} (removed={removed_paths}, errors={len(errors)})')
 
-                # Prune emptied wip-run parent directories using exact inode identity via shared prune_empty.
+                # Prune emptied wip-run parent directories strictly along removed ancestor chains.
                 if emptied_wip_inodes:
                     wip_fd = None
                     try:
@@ -6541,11 +6847,73 @@ def run_host_agent(payload: dict) -> dict:
                                 _verify_root_identity(cache_root, root_fd, root_stat)
                             except (PinError, OSError) as error:
                                 return _abort_result(f'invalid evidence pin manifest before wip-run prune: {error}')
-                            prune_empty(
-                                real_root / 'wip-run', cutoff, pins=pins,
-                                root=real_root, root_fd=root_fd, dir_fd=wip_fd,
-                                emptied_inodes=emptied_wip_inodes,
-                            )
+
+                            protected_wip_paths = [
+                                c.path for c in fs_kept if c.kind == 'wip_run'
+                            ]
+                            for k_item in kept_out:
+                                if isinstance(k_item, dict) and k_item.get('kind') == 'wip_run' and k_item.get('target'):
+                                    protected_wip_paths.append(Path(k_item['target']))
+
+                            def _wip_empty_rel(path: Path) -> str:
+                                try:
+                                    return str(path.relative_to(real_root))
+                                except ValueError:
+                                    return str(path)
+
+                            def _on_wip_empty_intent(path: Path, st: os.stat_result) -> None:
+                                _write_host_audit({
+                                    'timestamp_utc': utc_stamp(),
+                                    'run_id': run_id,
+                                    'event': 'gc.delete_intent',
+                                    'phase': 'filesystem',
+                                    'actor': actor,
+                                    'actor_source': actor_source,
+                                    'host': host,
+                                    'kind': 'wip_run_empty_parent',
+                                    'target': str(path),
+                                    'rel': _wip_empty_rel(path),
+                                    'bytes': 0,
+                                    'inode': {'dev': st.st_dev, 'ino': st.st_ino},
+                                    'reason': 'emptied_wip_run_parent',
+                                })
+
+                            def _on_wip_empty_result(
+                                path: Path, st: os.stat_result, status: str, err_text: str,
+                            ) -> None:
+                                row = {
+                                    'timestamp_utc': utc_stamp(),
+                                    'run_id': run_id,
+                                    'event': 'gc.delete_result',
+                                    'phase': 'filesystem',
+                                    'actor': actor,
+                                    'actor_source': actor_source,
+                                    'host': host,
+                                    'kind': 'wip_run_empty_parent',
+                                    'target': str(path),
+                                    'rel': _wip_empty_rel(path),
+                                    'bytes': 0,
+                                    'reason': 'emptied_wip_run_parent',
+                                    'result': status,
+                                }
+                                if err_text:
+                                    row['error'] = err_text
+                                _write_host_audit(row)
+
+                            try:
+                                prune_empty(
+                                    real_root / 'wip-run', cutoff, pins=pins,
+                                    root=real_root, root_fd=root_fd, dir_fd=wip_fd,
+                                    emptied_inodes=emptied_wip_inodes,
+                                    protected_paths=protected_wip_paths,
+                                    only_emptied=True,
+                                    on_intent=_on_wip_empty_intent,
+                                    on_result=_on_wip_empty_result,
+                                )
+                            except OSError as error:
+                                return _abort_result(
+                                    f'failed writing durable wip-run empty parent audit: {error}'
+                                )
                         finally:
                             os.close(wip_fd)
             finally:
@@ -6677,7 +7045,10 @@ def run_host_agent(payload: dict) -> dict:
                             )
                             if proc_unknown_tr:
                                 sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in proc_unknown_tr[:4])
-                                return _abort_result(f'unreadable_user_processes_mid_gc_trash_sweep: {sample}')
+                                return _abort_result(
+                                    f'unreadable_user_processes_mid_gc_trash_sweep: {sample}',
+                                    unreadable_user_procs=proc_unknown_tr,
+                                )
                             if proc_busy_tr:
                                 _record_trash_kept([f'rechecked:{proc_busy_tr}'], bytes_val=fresh_tr.allocated, newest_ts=fresh_tr.newest)
                                 continue
@@ -6787,7 +7158,10 @@ def run_host_agent(payload: dict) -> dict:
                 unknown_bc = []
             if unknown_bc:
                 sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in unknown_bc[:6])
-                return _abort_result(f'unreadable_user_processes_before_build_caches_phase: {sample}')
+                return _abort_result(
+                    f'unreadable_user_processes_before_build_caches_phase: {sample}',
+                    unreadable_user_procs=unknown_bc,
+                )
             try:
                 pins = load_host_pins(cache_root, now_dt, coordinator_pins)
             except (PinError, OSError) as error:
@@ -6849,7 +7223,10 @@ def run_host_agent(payload: dict) -> dict:
                     )
                     if proc_unknown:
                         sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in proc_unknown[:4])
-                        return _abort_result(f'unreadable_user_processes_mid_build_caches: {sample}')
+                        return _abort_result(
+                            f'unreadable_user_processes_mid_build_caches: {sample}',
+                            unreadable_user_procs=proc_unknown,
+                        )
                     if proc_busy:
                         kept_out.append({**bc_item, 'reasons': [f'rechecked:{proc_busy}']})
                         continue
@@ -7049,7 +7426,10 @@ def run_host_agent(payload: dict) -> dict:
                             sample = ', '.join(
                                 f'{p["pid"]}:{p["comm"]}' for p in pre_rename_proc_unknown[:4]
                             )
-                            return _abort_result(f'unreadable_user_processes_mid_build_caches: {sample}')
+                            return _abort_result(
+                                f'unreadable_user_processes_mid_build_caches: {sample}',
+                                unreadable_user_procs=pre_rename_proc_unknown,
+                            )
                         if pre_rename_proc_busy:
                             kept_out.append({**bc_item, 'reasons': [f'rechecked:{pre_rename_proc_busy}']})
                             continue
