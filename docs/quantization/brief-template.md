@@ -28,16 +28,16 @@ One TOML file decides the output. It has exactly these keys; anything else is re
 |---|---|
 | `adapter` | The family adapter, a file in `quantization/mcq/adapters/` |
 | `source` | Absolute path of the source snapshot directory |
-| `codebook` | One registered EXL3 codebook: `mcg`, `mul1` or `fitq`. One per run |
+| `codebooks` | Registered EXL3 codebooks (`mcg`, `mul1`, `fitq`): one package each, all from one pass |
 | `expert_bits` | Width of the routed experts (K4 unless the addendum says otherwise) |
 | `core_widths` | `[8, 6]` for an MC package; `[]` for a plain package (below) |
 | `panel_revision` | The calibration panel revision; new quants use agentic-quant-panel-v3 `e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99` |
-| `output` | The package directory |
+| `output` | The directory that holds the packages, one per codebook, each named by `mcq/naming.py`: `<Model>-<CODEBOOK>-K<bits>-MC` (MC) or `<Model>-<CODEBOOK>-K<bits>` (plain), the same name as its Hub repository |
 | `[numerics]` | `covariance` and `host_class` are required. `covariance = "fp32-products-k128-fp64-sum-fp32-storage-v1"`; `host_class` is `gb10` or `rtx` |
 
 The MC contract the recipe selects:
 
-- **MC package** (`core_widths = [8, 6]`): schema `cuteafd-mc-v1`. Routed experts are encoded once and shared by every view. Each core module is encoded at K8 and K6 **from one Hessian**; downstream layers, experts and the drafter see the K8 reconstruction. `original` keeps the source core byte for byte. Every MC family serves `original`, `k8-compact`, `k6-compact` and the load-derived `fp8-compact`.
+- **MC package** (`core_widths = [8, 6]`): schema `cuteafd-mc-v1`. Routed experts are encoded once and shared by every view. Each core module is encoded at K8 and K6, in every codebook, **from one Hessian**. Every capture, expert stage and boundary is the source model's own forward (`calibrate.ACTIVATIONS = "original"`): no encode feeds back, so one pass writes every codebook's package. `original` keeps the source core byte for byte. Every MC family serves `original`, `k8-compact`, `k6-compact` and the load-derived `fp8-compact`.
 - **Plain package** (`core_widths = []`): routed experts in EXL3, every other tensor the source's own bytes, no MC views. This is the form for an FP8-origin source, which never gets a quantized core. Start from a BF16 original whenever one exists.
 - **Kept native in every view:** what the adapter's audit assigns the `native` role: embeddings, routers, norms, sinks, indexers, the absorbed MLA `kv_b_proj`, recurrent pieces, towers, lookup tables. **MLA `q_b_proj` is a core module and is quantized.**
 - **Bundled drafter** (MTP and similar): calibrated in the same pass from the K8 target's hidden states, packed in the compact views, native in `original`.
@@ -50,7 +50,7 @@ A brief does not restate these. Each is enforced by code and by the MCQ test sui
 | Area | Guarantee | Where |
 |---|---|---|
 | Streaming | Weights are read once as byte extents; the next layer is prefetched to local disk under a disk cap and a RAM cap; no source file is mapped; experts come into memory a group at a time | `source.py` |
-| Calibration order | One causal pass. A capture's rows see the serialized reconstruction (packed bytes decoded), never the search's raw weight [1] | `calibrate.py`, `encode.py` |
+| Calibration order | One causal pass over the original model's activations: every capture's rows, expert stage and next boundary come from the source weights; no K8 or encoded forward feeds back. Each Hessian is accumulated once and encoded once per codebook [1] | `calibrate.py`, `encode.py` |
 | Corpus | The pinned panel, all three components, rendered with the checkpoint's own tokenizer and template; long-context records as 2,048-token windows; held-out never enters calibration | `panel_corpus.py`, `cli.py corpus` |
 | Low-row recovery | Every routed expert reaches 1,024 effective rows: natural rows, then rank k+1..2k candidates with renormalized gamma, then the identity deficit on the raw XᵀX. Per-expert provenance is recorded [2] | `calibrate.py` `ExpertBank`, `grouped.py` |
 | Numerics | The covariance contract, row order, sum order and math flags are pinned recipe fields inside the numeric identity; TF32 off and refused if the environment overrides it [3]; non-finite values and a K6 training error above 1e-3 stop the run | `calibrate.py` `NumericContract`, `encode.py` |
@@ -63,7 +63,7 @@ A brief does not restate these. Each is enforced by code and by the MCQ test sui
 | Verification | Held-out bars from packed bytes, format and index checks, native bytes against the source, golden decode against the engine's reference, the real loader on every view | `verify.py` |
 | Publishing | Verified, resumable HTTP LFS with a receipt; refuses an unverified package or one that changed after its verification; then the hard-link stage and no-copy SparkNest import. Loader readiness gates serving, not publishing (§0) | `publish.py`, `postpublish_inputs.py`, `mc_postpublish.py` |
 
-[1] The raw `weight_q` differed from the serialized weight by 6.2e-4. [2] Hy4 stopped at layer 26 on an expert with no natural rows. [3] Muse's FP32 outer sum gave an indefinite Hessian; NGC images set TF32 overrides. [4] Hy4's unsummed spool wrote and re-read 100.5 GiB per routed layer and hung maxq. [5] Inkling resumed twice after SparkNest EIO; a scatter-written memmap cost 107 s per expert. [6] Ergo K4-MC shipped 2,299 files and overflowed a SparkNest manifest.
+[1] TJ #18963 (2026-12-11): calibrate every layer on the BF16 model's real inputs, with no error propagation and no K8 rerun, which also lets MCG, MUL1 and FITQ share one pass. [2] Hy4 stopped at layer 26 on an expert with no natural rows. [3] Muse's FP32 outer sum gave an indefinite Hessian; NGC images set TF32 overrides. [4] Hy4's unsummed spool wrote and re-read 100.5 GiB per routed layer and hung maxq. [5] Inkling resumed twice after SparkNest EIO; a scatter-written memmap cost 107 s per expert. [6] Ergo K4-MC shipped 2,299 files and overflowed a SparkNest manifest.
 
 ## 3. Preflight, pilot and bars
 

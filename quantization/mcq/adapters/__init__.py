@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import importlib
+from typing import Callable
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,16 @@ class Module:
     @property
     def stored_out_features(self):
         return (self.out_features + 127) // 128 * 128
+
+
+@dataclass(frozen=True)
+class Stored:
+    """How the package stores one native source tensor when not byte for byte (``Adapter.stored``):
+    its stored dtype and shape, and the conversion from the source tensor. The conversion is
+    part of the package format, not of calibration (which always reads the source tensor)."""
+    dtype: str
+    shape: tuple
+    convert: Callable
 
 
 def load(name):

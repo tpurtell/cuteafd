@@ -56,31 +56,19 @@ def stub_fork(monkeypatch, errors=None):
     return calls
 
 
-def legacy_mul1_encode(name, weight, raw, widths, evaluate=None):
-    """The GLM Flash MUL1 encode (glm5_flash/mul1_mc/numerics.py at f7d709ce88) over the installed fork.
-
-    Each width calls the fork with seed 787 and sigma 0.025; the first width's serialized
-    reconstruction is the causal one; records carry the MUL1 multiplier and the bar of each width.
-    """
-    bars = {8: 1e-4, 6: 1e-3, 4: 1e-2}
+def legacy_mul1_encode(name, weight, raw, widths):
+    """The GLM Flash MUL1 encode (glm5_flash/mul1_mc/numerics.py at f7d709ce88) over the installed fork:
+    each width calls the fork with seed 787 and sigma 0.025; records carry the MUL1 multiplier."""
     quantize = fork.fork_module("utils.glm5_core").quantize_projection
-    reconstruct = fork.fork_module("utils.kimi_k3_core_format").reconstruct_core_projection
-    packed_by_width, records, causal = {}, {}, None
+    packed_by_width, records = {}, {}
     for width in widths:
         packed, metrics, evidence = quantize(weight, raw, bits=width, seed=787, sigma=.025, device="cpu",
                                              codebook="mul1")
         size = sum(value.numel() * value.element_size() for value in packed.values())
         record = dict(evidence | metrics, module=name, bits=width, side=1, codebook="mul1", multiplier=0x83DCD12D,
                       effective_bits_per_weight=8 * size / weight.numel())
-        restored = reconstruct(packed, weight.shape, device="cpu", dtype=torch.bfloat16, codebook="mul1")
-        if width == widths[0]:
-            causal = restored
-        if evaluate is not None:
-            heldout = float(evaluate(width, restored))
-            assert math.isfinite(heldout)
-            record.update(heldout_nmse=heldout, heldout_bar=bars[width])
         packed_by_width[width], records[width] = packed, record
-    return SimpleNamespace(packed=packed_by_width, metrics=records, reconstruction=causal)
+    return SimpleNamespace(packed=packed_by_width, metrics=records)
 
 
 @pytest.mark.parametrize("name", ["mcg", "mul1", "fitq"])
@@ -89,13 +77,34 @@ def test_fork_codec_is_generic_over_registered_codebooks(monkeypatch, name):
     codec = encode.ForkCodec(name)
     weight = torch.randn(8, 128, generator=torch.Generator().manual_seed(2)).to(torch.bfloat16)
     raw = raw_hessian(128)
-    result = encode.encode_core("m", weight, raw, "cpu", codec=codec)
+    result = encode.encode_capture({"m": weight}, raw, "cpu", codecs=(codec,))[name]["m"]
     assert [call[:5] for call in calls] == [(8, 787, .025, "cpu", name), (6, 787, .025, "cpu", name)]
     assert calls[0][5] == calls[1][5] == id(raw)                     # both widths from one Hessian
     assert ("fitq_srow" in result.packed[8]) == (name == "fitq")     # extra tensors pass through untouched
     record = result.metrics[6]
     assert (record["codebook"], record["code"], record["bits"], record["module"]) == (name, f"{name}_t6", 6, "m")
     assert record.get("marker") == (None if MARKERS[name] is None else {MARKERS[name][0][1:]: MARKERS[name][1]})
+
+
+def test_one_hessian_feeds_every_codebook_module_and_width(monkeypatch):
+    calls = stub_fork(monkeypatch)
+    codecs = tuple(encode.ForkCodec(name) for name in ("mcg", "mul1", "fitq"))
+    g = torch.Generator().manual_seed(3)
+    modules = {name: torch.randn(8, 128, generator=g).to(torch.bfloat16) for name in ("q", "k")}
+    raw = raw_hessian(128)
+    result = encode.encode_capture(modules, raw, "cpu", codecs=codecs, parallel=False)
+    assert [call[4] for call in calls] == ["mcg"] * 4 + ["mul1"] * 4 + ["fitq"] * 4
+    assert [call[0] for call in calls] == [8, 6] * 6 and {call[5] for call in calls} == {id(raw)}
+    assert {codebook: {name: sorted(entry.packed) for name, entry in rows.items()}
+            for codebook, rows in result.items()} == {name: dict(q=[6, 8], k=[6, 8]) for name in ("mcg", "mul1", "fitq")}
+    # Each codebook's result is the one it gets alone.
+    for codec in codecs:
+        alone = encode.encode_capture(modules, raw, "cpu", codecs=(codec,), parallel=False)[codec.name]
+        for name in modules:
+            for bits in (8, 6):
+                assert all(same_bits(alone[name].packed[bits][k], result[codec.name][name].packed[bits][k])
+                           for k in alone[name].packed[bits])
+                assert alone[name].metrics[bits] == result[codec.name][name].metrics[bits]
 
 
 def test_missing_registry_is_reported_as_the_pin(monkeypatch):
@@ -111,12 +120,10 @@ def test_core_and_expert_encodes_match_the_glm_flash_mul1_encode(monkeypatch):
     codec = encode.ForkCodec("mul1")
     weight = torch.randn(8, 128, generator=torch.Generator().manual_seed(4)).to(torch.bfloat16)
     raw = raw_hessian(128)
-    evaluate = lambda bits, restored: 1e-5
     # Exact on any host: both sides call the same stub fork on the same tensors in this runtime, so this
     # checks the wrapping (seed, sigma, widths, serialization, records), not FP arithmetic across hosts.
-    ours = encode.encode_core("m", weight, raw, "cpu", codec=codec, evaluate=evaluate)
-    theirs = legacy_mul1_encode("m", weight, raw, (8, 6), evaluate)
-    assert same_bits(ours.reconstruction, theirs.reconstruction)
+    ours = encode.encode_capture({"m": weight}, raw, "cpu", codecs=(codec,))["mul1"]["m"]
+    theirs = legacy_mul1_encode("m", weight, raw, (8, 6))
     for bits in (8, 6):
         assert ours.packed[bits].keys() == theirs.packed[bits].keys()
         assert all(same_bits(ours.packed[bits][k], theirs.packed[bits][k]) for k in ours.packed[bits])
@@ -124,10 +131,9 @@ def test_core_and_expert_encodes_match_the_glm_flash_mul1_encode(monkeypatch):
         assert {k: ours.metrics[bits][k] for k in shared} == {k: theirs.metrics[bits][k] for k in shared}
         assert ours.metrics[bits]["marker"] == dict(mul1=theirs.metrics[bits]["multiplier"])
     raw4 = calibrate.raw_hessian(SimpleNamespace(count=200, snapshot=lambda: raw["H"].clone()), 824)
-    mine = encode.encode_expert("e", weight, raw4, "cpu", codec=codec)
+    mine = encode.encode_projections({"e": weight}, raw4, "cpu", codecs=(codec,), widths=(4,), parallel=False)
     old = legacy_mul1_encode("e", weight, raw4, (4,))
-    assert same_bits(mine.packed[4]["trellis"], old.packed[4]["trellis"])
-    assert same_bits(mine.reconstruction, old.reconstruction)
+    assert same_bits(mine["mul1"]["e"].packed[4]["trellis"], old.packed[4]["trellis"])
 
 
 def test_contract_bars_are_enforced(monkeypatch):
@@ -136,31 +142,31 @@ def test_contract_bars_are_enforced(monkeypatch):
     weight = torch.randn(4, 128, generator=torch.Generator().manual_seed(4)).to(torch.bfloat16)
     raw = raw_hessian(128)
     with pytest.raises(ValueError, match="K6 training error"):
-        encode.encode_core("m", weight, raw, "cpu", codec=codec)
+        encode.encode_capture({"m": weight}, raw, "cpu", codecs=(codec,))
     stub_fork(monkeypatch)
-    with pytest.raises(ValueError, match="heldout NMSE"):
-        encode.encode_core("m", weight, raw, "cpu", codec=codec, evaluate=lambda bits, restored: 5e-4)
     with pytest.raises(ValueError, match="recovery rows"):
-        encode.encode_core("m", weight, dict(raw, identity_rows=1), "cpu", codec=codec)
-    with pytest.raises(ValueError, match="at least 1024"):
-        encode.encode_expert("e", weight, raw, "cpu", codec=codec)
+        encode.encode_capture({"m": weight}, dict(raw, identity_rows=1), "cpu", codecs=(codec,))
     with pytest.raises(ValueError, match="does not support"):
-        encode.encode_core("m", weight, raw, "cpu", codec=codec, widths=(5,))
+        encode.encode_capture({"m": weight}, raw, "cpu", codecs=(codec,), widths=(5,))
 
 
-def test_two_width_streams_are_bit_exact_with_serial():
-    codec = synthetic.Codec()
-    weight = (torch.randn(24, 32, generator=torch.Generator().manual_seed(6)) / 5).to(torch.bfloat16)
+def test_two_streams_are_bit_exact_with_serial():
+    codecs = (synthetic.Codec(), synthetic.Codec("other", -0.3))
+    g = torch.Generator().manual_seed(6)
+    modules = {name: (torch.randn(24, 32, generator=g) / 5).to(torch.bfloat16) for name in ("a", "b")}
     raw = raw_hessian(32)
-    serial = encode.encode_core("m", weight, raw, "cpu", codec=codec, parallel=False)
+    serial = encode.encode_capture(modules, raw, "cpu", codecs=codecs, parallel=False)
     threads = set()
-    original = codec.encode
-    codec.encode = lambda *a: (threads.add(threading.current_thread().name), original(*a))[1]
-    parallel = encode.encode_core("m", weight, raw, "cpu", codec=codec, parallel=True)
+    for codec in codecs:
+        original = codec.encode
+        codec.encode = lambda *a, original=original: (threads.add(threading.current_thread().name), original(*a))[1]
+    parallel = encode.encode_capture(modules, raw, "cpu", codecs=codecs, parallel=True)
     assert threads == {"mcq-slot-0", "mcq-slot-1"}
-    assert torch.equal(serial.reconstruction, parallel.reconstruction)
-    for bits in (8, 6):
-        assert all(torch.equal(serial.packed[bits][k], parallel.packed[bits][k]) for k in serial.packed[bits])
+    for codec in codecs:
+        for name in modules:
+            for bits in (8, 6):
+                assert all(torch.equal(serial[codec.name][name].packed[bits][k], parallel[codec.name][name].packed[bits][k])
+                           for k in serial[codec.name][name].packed[bits])
 
 
 class Leases:
@@ -196,13 +202,12 @@ def routed_layer():
     return bank, math, tensors, spec, units
 
 
-def fit_layer(workers, codec=None, commit=None):
+def fit_layer(workers, codecs=None, commit=None):
     bank, math, tensors, spec, units = routed_layer()
     leases, order, reducer = Leases(tensors), [], bank.reducer()
     def default_commit(group, results):
         order.append((group, [expert for expert, _ in results]))
-        return {}
-    encode.fit_groups(bank, spec, math, units, leases, codec=codec or synthetic.Codec(),
+    encode.fit_groups(bank, spec, math, units, leases, codecs=(synthetic.Codec(),) if codecs is None else codecs,
                       contract=calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64),
                       workers=workers, commit=commit or default_commit, reducer=reducer, device="cpu")
     return reducer.finish(), order, leases
@@ -217,6 +222,34 @@ def test_expert_pool_commits_in_order_and_is_independent_of_worker_count():
         assert parallel_order == order and torch.equal(combined, serial)
 
 
+def test_the_routed_sum_is_the_source_experts():
+    """Replay runs the source experts: the same sum for any codebooks, and with none at all."""
+    reference, _, _ = fit_layer(2)
+    for codecs in ((synthetic.Codec("other", -0.4),), synthetic.TRIPLE, ()):
+        combined, _, _ = fit_layer(3, codecs=codecs)
+        assert torch.equal(combined, reference)
+    bank, math, tensors, spec, _ = routed_layer()
+    expected = bank.combine(lambda expert, rows: [math.forward(bank.inputs[rows], math.weights(tensors, expert), None)]
+                            if len(rows) else [])
+    assert (reference - expected).abs().max() <= 1e-6 * expected.abs().max()
+
+
+def test_each_expert_is_fit_once_per_codebook_from_one_hessian_per_stage():
+    found = []
+
+    def commit(group, results):
+        for expert, (packed, metrics, _) in results:
+            assert packed.keys() == metrics.keys() == {codec.name for codec in synthetic.TRIPLE}
+            for codebook in packed:
+                assert packed[codebook].keys() == {"up", "down"}
+                found.append((codebook, expert, metrics[codebook]["down"]["count"]))
+    fit_layer(2, codecs=synthetic.TRIPLE, commit=commit)
+    by_expert = {}
+    for codebook, expert, count in found:
+        by_expert.setdefault(expert, set()).add(count)
+    assert len(found) == 3 * synthetic.EXPERTS and all(len(counts) == 1 for counts in by_expert.values())
+
+
 def test_expert_pool_surfaces_worker_and_commit_errors_and_releases_leases():
     class Broken(synthetic.Codec):
         def encode(self, weight, raw, bits, device):
@@ -224,17 +257,16 @@ def test_expert_pool_surfaces_worker_and_commit_errors_and_releases_leases():
                 raise RuntimeError("encoder failed")
             return super().encode(weight, raw, bits, device)
     with pytest.raises(RuntimeError, match="encoder failed"):
-        fit_layer(2, codec=Broken())
+        fit_layer(2, codecs=(Broken(),))
 
     def commit(group, results):
         if group == 2:
             raise OSError("disk full")
-        return {}
     with pytest.raises(OSError, match="disk full"):
         fit_layer(3, commit=commit)
     bank, math, tensors, spec, units = routed_layer()
     with pytest.raises(ValueError, match="different number of expert groups"):
-        encode.fit_groups(bank, spec, math, units[:-1], Leases(tensors), codec=synthetic.Codec(), contract=None,
+        encode.fit_groups(bank, spec, math, units[:-1], Leases(tensors), codecs=(synthetic.Codec(),), contract=None,
                           workers=1, commit=None, reducer=None, device="cpu")
 
 
@@ -252,10 +284,10 @@ def test_a_failed_group_releases_its_lease_behind_the_queued_h2d_copies(monkeypa
     math.weights = weights
     leases = Leases(tensors)
     with pytest.raises(RuntimeError, match="bad expert tensor"):
-        encode.fit_groups(bank, spec, math, units, leases, codec=synthetic.Codec(), workers=1,
+        encode.fit_groups(bank, spec, math, units, leases, codecs=(synthetic.Codec(),), workers=1,
                           contract=calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10",
                                                              min_expert_rows=64),
-                          commit=lambda group, results: {}, reducer=bank.reducer(), device="cpu")
+                          commit=lambda group, results: None, reducer=bank.reducer(), device="cpu")
     # A group dispatched before the failure was seen may also be taken; every lease is returned once.
     assert leases.released[0] == "g0" and sorted(leases.released) == leases.taken
     assert leases.events["g0"] is events[0] and all(leases.events[unit] in events for unit in leases.released)

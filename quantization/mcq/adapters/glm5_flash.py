@@ -98,11 +98,11 @@ class _Workspace:
         self.outputs = bank(width, torch.bfloat16)
         self._owner = self._gate_up = None
 
-    def activate(self, chunk, restored, limit):
-        if self._owner is not restored["gate_proj"]:
+    def activate(self, chunk, weights, limit):
+        if self._owner is not weights["gate_proj"]:
             # One fused GEMM per chunk, as the native expert module computes it.
-            self._gate_up = torch.cat((restored["gate_proj"], restored["up_proj"]), dim=0)
-            self._owner = restored["gate_proj"]
+            self._gate_up = torch.cat((weights["gate_proj"], weights["up_proj"]), dim=0)
+            self._owner = weights["gate_proj"]
         count = len(chunk)
         inputs, fused = self.inputs[:count], self.fused[:count]
         inputs.copy_(chunk)
@@ -129,26 +129,26 @@ class _Experts:
     def weights(self, tensors, expert):
         return {part: tensors[self.name(expert, part) + ".weight"] for part in PARTS}
 
-    def capture(self, stage, chunk, restored, gamma, workspace):
+    def capture(self, stage, chunk, weights, gamma, workspace):
         if stage == 0:
             return chunk
         # The linear down output is route weighted. Its Hessian observations carry the same
         # weight, including the hypothetical candidate routes of low-row recovery.
-        activation = workspace.activate(chunk, restored, self.limit)
+        activation = workspace.activate(chunk, weights, self.limit)
         scaled = workspace.scaled[:len(chunk)]
         torch.mul(activation, gamma[:, None], out=scaled)
         return scaled
 
-    def down_input(self, chunk, restored, workspace):
-        return workspace.activate(chunk, restored, self.limit)
+    def down_input(self, chunk, weights, workspace):
+        return workspace.activate(chunk, weights, self.limit)
 
-    def down(self, activation, restored, workspace):
+    def down(self, activation, weights, workspace):
         out = workspace.outputs[:len(activation)]
-        torch.mm(activation, restored["down_proj"].T, out=out)
+        torch.mm(activation, weights["down_proj"].T, out=out)
         return out
 
-    def forward(self, chunk, restored, workspace):
-        return self.down(self.down_input(chunk, restored, workspace), restored, workspace)
+    def forward(self, chunk, weights, workspace):
+        return self.down(self.down_input(chunk, weights, workspace), weights, workspace)
 
 
 class Adapter:
@@ -422,7 +422,7 @@ class Adapter:
             return
         if unit == "head":
             yield calibrate.Capture(
-                modules={"lm_head": module.head}, widths=self.core_widths, install=lambda name, restored: None,
+                modules={"lm_head": module.head}, widths=self.core_widths,
                 rows=lambda: (module.norm(record["hidden"].mean(2)) for _, record in context.edge("hidden")))
             return
         block, prefix = module, self._layer_prefix(self._index(unit))
@@ -430,8 +430,7 @@ class Adapter:
 
         def capture(leaves, rows):
             weights = {prefix + leaf: flash.module(block, leaf).weight for leaf in leaves}
-            return calibrate.Capture(modules=weights, rows=rows, widths=self.core_widths,
-                                     install=lambda name, restored: weights[name].copy_(restored))
+            return calibrate.Capture(modules=weights, rows=rows, widths=self.core_widths)
 
         def rows(store, key, transform=lambda value: value):
             return lambda: (transform(record[key]) for _, record in store.records(key, device=device))

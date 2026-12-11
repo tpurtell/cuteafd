@@ -25,6 +25,10 @@ ROW_ORDER = "natural-corpus-then-rank-major-candidates-v1"
 SUM_ORDER = "expert-ascending-index-add-fp32-v1"
 CANDIDATE_GAMMA_CONTRACT = "native-last-ranked-topk-substitution-renormalized-v1"
 IDENTITY_CONTRACT = "raw-XTX-missing-times-I-equivalent-to-normalized-2I"
+# Every unit is calibrated on the original (source) model's activations: the boundary a unit
+# passes on is its source forward, never a forward through encoded weights. Recorded in the
+# numeric identity and in every package's provenance.
+ACTIVATIONS = "original"
 
 
 def _k128(width, device):
@@ -359,17 +363,12 @@ class Capture:
     """Modules that share one captured input, in causal order.
 
     ``rows()`` yields the input rows ``[*, in_features]`` in the pinned corpus
-    order, computed from the module as it stands (earlier captures already
-    hold their serialized reconstruction). ``install(name, weight)`` puts a
-    module's serialized reconstruction back before the next capture is drawn.
-    ``evaluate(name, bits, restored)`` returns held-out NMSE from the packed
-    bytes, or is None.
+    order, computed from the source module: activations are the original
+    model's (``ACTIVATIONS``), so no capture depends on another one's encode.
     """
     modules: dict[str, torch.Tensor]
     rows: Callable[[], Iterable[torch.Tensor]]
-    install: Callable[[str, torch.Tensor], None]
     widths: tuple[int, ...] = (8, 6)
-    evaluate: Callable[[str, int, torch.Tensor], float] | None = None
 
 
 @dataclass(frozen=True)
@@ -386,7 +385,7 @@ class ExpertSpec:
 
 
 class ExpertMath(Protocol):
-    """One family's expert arithmetic, shared by fitting and replay.
+    """One family's expert arithmetic, shared by fitting and replay, always over source weights.
 
     ``forward`` is ``down(down_input(...))``. ``down_input`` is the unweighted down_proj input
     (the activated intermediate, ``[rows, intermediate]``) that the reply-reference mean
@@ -396,10 +395,10 @@ class ExpertMath(Protocol):
     def workspace(self, device) -> Any: ...
     def weights(self, tensors: dict[str, torch.Tensor], expert: int) -> dict[str, torch.Tensor]: ...
     def name(self, expert: int, part: str) -> str: ...
-    def capture(self, stage: int, chunk, restored: dict[str, torch.Tensor], gamma, workspace) -> torch.Tensor: ...
-    def down_input(self, chunk, restored: dict[str, torch.Tensor], workspace) -> torch.Tensor: ...
-    def down(self, activation, restored: dict[str, torch.Tensor], workspace) -> torch.Tensor: ...
-    def forward(self, chunk, restored: dict[str, torch.Tensor], workspace) -> torch.Tensor: ...
+    def capture(self, stage: int, chunk, weights: dict[str, torch.Tensor], gamma, workspace) -> torch.Tensor: ...
+    def down_input(self, chunk, weights: dict[str, torch.Tensor], workspace) -> torch.Tensor: ...
+    def down(self, activation, weights: dict[str, torch.Tensor], workspace) -> torch.Tensor: ...
+    def forward(self, chunk, weights: dict[str, torch.Tensor], workspace) -> torch.Tensor: ...
 
 
 @dataclass
@@ -413,10 +412,18 @@ class UnitContext:
 
 
 class Sink(Protocol):
-    """The writer (W4). Calls arrive in a deterministic order; bytes go through ``Journal.file``."""
+    """One package's writer (W4). Calls arrive in a deterministic order; bytes go through ``Journal.file``.
+    The pass drives one sink per codebook from the same calibration."""
     def original(self, unit: str, lease) -> None: ...
     def core(self, unit: str, name: str, packed: dict[int, dict[str, torch.Tensor]], metrics: dict) -> None: ...
     def experts(self, unit: str, group: int, packed: dict[str, dict[str, torch.Tensor]], metrics: list) -> None: ...
+
+
+@dataclass(frozen=True)
+class Output:
+    """One codebook's encoder and the sink that writes its package."""
+    codec: Any
+    sink: Sink
 
 
 def h2d_event(device):
@@ -430,12 +437,24 @@ def h2d_event(device):
 
 
 class CausalPass:
-    """One unit at a time: core stage by stage, routes, expert groups, replay, next edge, seal."""
+    """One unit at a time: core captures, routes, expert groups, replay, next edge, seal.
 
-    def __init__(self, adapter, prefetcher, journal, sink, *, codec, contract, profile, device,
+    Activations are the original model's (``ACTIVATIONS``): every capture is drawn from the
+    source weights, the routed sum is replayed from the source experts and the next boundary is
+    the source forward. No encode feeds back into the pass, so one pass calibrates every output:
+    each Hessian is accumulated once and encoded once per codebook. With no outputs the pass is
+    the source forward alone (the preflight): no Hessian is accumulated and nothing is encoded.
+    """
+
+    def __init__(self, adapter, prefetcher, journal, outputs, *, contract, profile, device,
                  workers=None, cache=None, witness=False, hooks=None):
-        self.adapter, self.prefetcher, self.journal, self.sink = adapter, prefetcher, journal, sink
-        self.codec, self.contract, self.profile = codec, contract, profile
+        self.adapter, self.prefetcher, self.journal = adapter, prefetcher, journal
+        self.outputs = tuple(outputs)
+        names = [output.codec.name for output in self.outputs]
+        if len(set(names)) != len(names):
+            raise ValueError(f"one output per codebook: {names}")
+        self.codecs = tuple(output.codec for output in self.outputs)
+        self.contract, self.profile = contract, profile
         self.device = torch.device(device)
         self.workers = profile.workers if workers is None else workers
         self.cache, self.witness, self.hooks = cache, witness, hooks or {}
@@ -453,22 +472,38 @@ class CausalPass:
                 continue
             self.unit(unit)
 
+    def _record(self, evidence, codec, name, tensors):
+        evidence["modules"][f"{codec}:{name}"] = self.journal.packed(f"{codec}:{name}", tensors)
+
     @torch.inference_mode()
     def unit(self, unit):
         journal, adapter = self.journal, self.adapter
         plan = adapter.read_plan(unit)
+        natives = [read for read in plan[1:] if read.native]
+        groups = [read for read in plan[1:] if not read.native]
         evidence = dict(hessians={}, modules={}, prefetch={})
         context = UnitContext(unit, self.device,
                               (lambda *keys, start=0: journal.edge().records(*keys, start=start, device=self.device)),
                               lambda name: journal.scratch(unit, name))
-        journal.progress(phase="core", unit=unit, groups_done=0, groups=max(0, len(plan) - 1))
+        journal.progress(phase="core", unit=unit, groups_done=0, groups=len(groups))
         module = None
         if plan:
             lease = self.prefetcher.take(plan[0].id)
-            self.sink.original(unit, lease)
+            for output in self.outputs:
+                output.sink.original(unit, lease)
             module = adapter.build(unit, lease.tensors, context)
             lease.release(after=h2d_event(self.device))
+        for read in natives:
+            # Native tensors too large for the core lease (an embedding table): written as they
+            # are, and shown to the adapter once for whatever its arithmetic needs of them.
+            lease = self.prefetcher.take(read.id)
+            for output in self.outputs:
+                output.sink.original(unit, lease)
+            adapter.gather(module, lease.tensors, context)
+            lease.release(after=h2d_event(self.device))
         for capture in adapter.stages(module, context):
+            if not self.outputs:
+                continue
             names = list(capture.modules)
             width = next(iter(capture.modules.values())).shape[1]
             key = journal.upstream_key("+".join(names))
@@ -483,25 +518,24 @@ class CausalPass:
                     self.cache.put(key, raw)
             if self.witness:
                 evidence["hessians"]["+".join(names)] = hessian_witness(raw)
-            for name, weight in capture.modules.items():
-                evaluate = None if capture.evaluate is None else (
-                    lambda bits, restored, name=name: capture.evaluate(name, bits, restored))
-                result = encoding.encode_core(name, weight, raw, self.device, codec=self.codec,
-                                              widths=capture.widths, evaluate=evaluate)
-                evidence["modules"][name] = journal.packed(
-                    name, {f"k{bits}.{key}": value for bits, tensors in result.packed.items()
-                           for key, value in tensors.items()})
-                self.sink.core(unit, name, result.packed, result.metrics)
-                capture.install(name, result.reconstruction)
-                del result
-            del raw
+            encoded = encoding.encode_capture(capture.modules, raw, self.device, codecs=self.codecs,
+                                              widths=capture.widths)
+            for name in names:
+                for output in self.outputs:
+                    result = encoded[output.codec.name][name]
+                    self._record(evidence, output.codec.name, name,
+                                 {f"k{bits}.{key}": value for bits, tensors in result.packed.items()
+                                  for key, value in tensors.items()})
+                    output.sink.core(unit, name, result.packed, result.metrics)
+            del raw, encoded
         spec = adapter.expert_groups(unit)
         combined = bank = None
         if spec is not None:
             journal.progress(phase="routes")
             bank = ExpertBank(adapter.routes(module, context), tokens=adapter.tokens(unit), width=spec.width,
                               experts=spec.count, top_k=spec.top_k, device=self.device,
-                              input_dtype=spec.input_dtype, minimum=self.contract.min_expert_rows)
+                              input_dtype=spec.input_dtype,
+                              minimum=self.contract.min_expert_rows if self.outputs else 0)
             receipts = list(bank.receipts())
             evidence["routes"] = xxhash.xxh3_128_hexdigest(
                 "".join(row["selection_xxh3_128"] for row in receipts).encode())
@@ -512,18 +546,20 @@ class CausalPass:
             math = adapter.expert_math(module, context)
 
             def commit(group, results):
-                packed = {math.name(expert, part): tensors
-                          for expert, (parts, _, _) in results for part, tensors in parts.items()}
-                for name, tensors in packed.items():
-                    evidence["modules"][name] = journal.packed(name, tensors)
-                metrics = [dict(row, **receipts[expert]) for expert, (_, rows, _) in results for row in rows.values()]
-                self.sink.experts(unit, group, packed, metrics)
+                for output in self.outputs:
+                    codebook = output.codec.name
+                    packed = {math.name(expert, part): tensors
+                              for expert, (parts, _, _) in results for part, tensors in parts[codebook].items()}
+                    for name, tensors in packed.items():
+                        self._record(evidence, codebook, name, tensors)
+                    metrics = [dict(row, **receipts[expert]) for expert, (_, rows, _) in results
+                               for row in rows[codebook].values()]
+                    output.sink.experts(unit, group, packed, metrics)
                 if self.witness:
                     for expert, (_, _, witnesses) in results:
                         evidence["hessians"].update(witnesses)
-                return packed
 
-            encoding.fit_groups(bank, spec, math, plan[1:], self.prefetcher, codec=self.codec,
+            encoding.fit_groups(bank, spec, math, groups, self.prefetcher, codecs=self.codecs,
                                 contract=self.contract, workers=self.workers, commit=commit, reducer=reducer,
                                 witness=self.witness, device=self.device,
                                 progress=lambda done: (journal.progress(groups_done=done),

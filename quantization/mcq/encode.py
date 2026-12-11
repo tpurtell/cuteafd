@@ -1,5 +1,9 @@
-"""Encoding: one codebook per run from the fork's registry, core widths from one Hessian,
-routed experts on slot workers with ordered commit and pipelined replay.
+"""Encoding: codebooks from the fork's registry, every core width from one Hessian, routed
+experts on slot workers with ordered commit and replay.
+
+Activations are the original model's (``calibrate.ACTIVATIONS``): no encode feeds back into
+calibration, so every Hessian is encoded once per codebook of the pass (``encode_projections``,
+the seam for a many-projection encoder) and the routed sum is replayed from the source experts.
 
 Worker count, group size and scheduling are orchestration: every expert is fit
 from the same read-only bank and committed and reduced in ascending order, so
@@ -68,27 +72,17 @@ class ForkCodec:
 class ProjectionEncoding:
     packed: dict[int, dict[str, torch.Tensor]]
     metrics: dict[int, dict]
-    reconstruction: torch.Tensor      # serialized reconstruction of the first width: the causal path
 
 
-def _encode_width(name, weight, raw, device, codec, width, causal, evaluate):
+def _encode_width(name, weight, raw, device, codec, width):
     if not codec.supports(width):
         raise ValueError(f"codebook {codec.name} does not support K{width}")
     packed, record = codec.encode(weight, raw, width, device)
     error = record["hessian_weighted_relative_error"]
     if not math.isfinite(error) or error < 0 or (width == 6 and error > ERROR_BARS[6]):
-        raise ValueError(f"{name} K{width} training error outside contract: {error}")
+        raise ValueError(f"{name} {codec.name} K{width} training error outside contract: {error}")
     size = sum(value.numel() * value.element_size() for value in packed.values())
-    record = dict(record, module=name, bits=width, effective_bits_per_weight=8 * size / weight.numel())
-    restored = None
-    if causal or evaluate is not None:
-        restored = codec.reconstruct(packed, weight.shape, device)
-        if evaluate is not None:
-            heldout = float(evaluate(width, restored))
-            if not math.isfinite(heldout) or not 0 <= heldout <= ERROR_BARS[width]:
-                raise ValueError(f"{name} K{width} heldout NMSE {heldout} exceeds {ERROR_BARS[width]}")
-            record.update(heldout_nmse=heldout, heldout_bar=ERROR_BARS[width])
-    return packed, record, restored if causal else None
+    return packed, dict(record, module=name, bits=width, effective_bits_per_weight=8 * size / weight.numel())
 
 
 class _SlotWorker:
@@ -134,11 +128,14 @@ def wait_slot(handle):
     return box.get("result")
 
 
-def _two_streams(weight, widths, device):
-    """Both widths at once only when the device holds two encodes; otherwise serial."""
-    if device.type != "cuda" or len(widths) != 2 or weight.device.type != "cuda" or weight.shape[1] > 16384:
+def _two_streams(weights, device):
+    """Two encodes at once only when the device holds two of the largest; otherwise serial."""
+    if device.type != "cuda" or any(weight.device.type != "cuda" for weight in weights):
         return False
-    outputs, inputs = weight.shape
+    widest = max(weights, key=lambda weight: weight.shape[1] * ((weight.shape[0] + 127) // 128 * 128))
+    outputs, inputs = widest.shape
+    if inputs > 16384:
+        return False
     stored = (outputs + 127) // 128 * 128
     # Per stream: FP32 working transpose and projection/error matrix, plus four
     # FP64 input-square buffers during the Hessian congruence.
@@ -159,25 +156,27 @@ def _on_stream(device, ready, function, *arguments):
 
 
 @torch.inference_mode()
-def encode_core(name, weight, raw, device, *, codec, widths=(8, 6), evaluate=None, parallel=None):
-    """Encode every width from one raw Hessian; the first width is the causal reconstruction.
+def encode_projections(modules, raw, device, *, codecs, widths, parallel=None):
+    """Every projection of one capture, at every width, in every codebook, from one raw Hessian.
 
-    Two CUDA streams when the device admits them, bit-exact with serial.
+    ``modules`` maps names to source weights that share the Hessian's input. Returns
+    ``{codebook: {name: ProjectionEncoding}}``. The encodes are independent of each other, so
+    on a device that admits two at once they run on two CUDA streams, bit-exact with serial.
+    Called from a slot worker (routed experts), ``parallel`` must be False.
     """
-    if raw.get("identity_rows", 0) != 0:
-        raise ValueError("core projections cannot use expert recovery rows")
     device = torch.device(device)
+    jobs = [(name, weight, raw, device, codec, width)
+            for codec in codecs for name, weight in modules.items() for width in widths]
     if parallel is None:
-        parallel = _two_streams(weight, widths, device)
-    jobs = [(name, weight, raw, device, codec, width, width == widths[0], evaluate) for width in widths]
-    if parallel and len(widths) > 1:
+        parallel = len(jobs) > 1 and _two_streams(list(modules.values()), device)
+    if parallel and len(jobs) > 1:
         if device.type == "cuda":
             ready = torch.cuda.Event()
             ready.record(torch.cuda.current_stream(device))
-            handles = [run_on_slot(slot, _on_stream, device, ready, _encode_width, *job)
-                       for slot, job in enumerate(jobs)]
+            handles = [run_on_slot(index % 2, _on_stream, device, ready, _encode_width, *job)
+                       for index, job in enumerate(jobs)]
         else:
-            handles = [run_on_slot(slot, _encode_width, *job) for slot, job in enumerate(jobs)]
+            handles = [run_on_slot(index % 2, _encode_width, *job) for index, job in enumerate(jobs)]
         results, first = [], None
         for handle in handles:
             try:
@@ -188,15 +187,18 @@ def encode_core(name, weight, raw, device, *, codec, widths=(8, 6), evaluate=Non
             raise first
     else:
         results = [_encode_width(*job) for job in jobs]
-    return ProjectionEncoding({width: packed for width, (packed, _, _) in zip(widths, results)},
-                              {width: record for width, (_, record, _) in zip(widths, results)}, results[0][2])
+    encoded = {codec.name: {name: ProjectionEncoding({}, {}) for name in modules} for codec in codecs}
+    for (name, _, _, _, codec, width), (packed, record) in zip(jobs, results, strict=True):
+        encoded[codec.name][name].packed[width] = packed
+        encoded[codec.name][name].metrics[width] = record
+    return encoded
 
 
-def encode_expert(name, weight, raw, device, *, codec, bits=4, minimum=1024, evaluate=None):
-    if raw["count"] < minimum:
-        raise ValueError(f"routed expert Hessian needs at least {minimum} effective rows")
-    packed, record, restored = _encode_width(name, weight, raw, torch.device(device), codec, bits, True, evaluate)
-    return ProjectionEncoding({bits: packed}, {bits: record}, restored)
+def encode_capture(modules, raw, device, *, codecs, widths=(8, 6), parallel=None):
+    """A core capture: every width of every module and codebook from one raw Hessian."""
+    if raw.get("identity_rows", 0) != 0:
+        raise ValueError("core projections cannot use expert recovery rows")
+    return encode_projections(modules, raw, device, codecs=codecs, widths=tuple(widths), parallel=parallel)
 
 
 @dataclass
@@ -214,16 +216,20 @@ class GatherBuffers:
 
 
 @torch.inference_mode()
-def fit_expert(bank, expert, weights, *, spec, math, codec, contract, buffers, workspace, witness=False):
-    """Encode one expert from its selected observations, stage by stage.
+def fit_expert(bank, expert, weights, *, spec, math, codecs, contract, buffers, workspace, witness=False):
+    """Encode one expert from its selected observations, stage by stage, in every codebook.
 
-    Each stage's Hessian is captured from the serialized reconstruction of the
-    stages before it. Returns (packed by part, metrics by part, Hessian witnesses).
+    Each stage's Hessian is captured through the source weights of the stages before it.
+    Returns (packed by codebook and part, metrics by codebook and part, Hessian witnesses).
     """
     from .calibrate import hessian_witness, raw_hessian
+    packed = {codec.name: {} for codec in codecs}
+    metrics = {codec.name: {} for codec in codecs}
+    witnesses = {}
+    if not codecs:
+        return packed, metrics, witnesses
     rows, gamma, _, identity = bank.selection(expert)
     device = bank.inputs.device
-    packed, metrics, restored, witnesses = {}, {}, {}, {}
     for stage, parts in enumerate(spec.stages):
         if not set(parts) <= weights.keys():
             raise ValueError("expert source weights differ from the declared stages")
@@ -231,42 +237,44 @@ def fit_expert(bank, expert, weights, *, spec, math, codec, contract, buffers, w
         offset = 0
         for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
             count = len(chunk)
-            accumulator.add(math.capture(stage, chunk, restored, gamma[offset:offset + count], workspace))
+            accumulator.add(math.capture(stage, chunk, weights, gamma[offset:offset + count], workspace))
             offset += count
         raw = raw_hessian(accumulator, identity_rows=identity)
         del accumulator
+        if raw["count"] < contract.min_expert_rows:
+            raise ValueError(f"routed expert Hessian needs at least {contract.min_expert_rows} effective rows")
         if witness:
             witnesses[math.name(expert, "+".join(parts))] = hessian_witness(raw)
-        for part in parts:
-            result = encode_expert(math.name(expert, part), weights[part].to(device), raw, device,
-                                   codec=codec, bits=spec.bits, minimum=contract.min_expert_rows)
-            packed[part], metrics[part] = result.packed[spec.bits], result.metrics[spec.bits]
-            restored[part] = result.reconstruction
-        del raw
+        encoded = encode_projections({math.name(expert, part): weights[part] for part in parts}, raw, device,
+                                     codecs=codecs, widths=(spec.bits,), parallel=False)
+        for codebook, results in encoded.items():
+            for part in parts:
+                result = results[math.name(expert, part)]
+                packed[codebook][part], metrics[codebook][part] = result.packed[spec.bits], result.metrics[spec.bits]
+        del raw, encoded
     return packed, metrics, witnesses
 
 
 @torch.inference_mode()
-def replay_expert(bank, expert, packed, shapes, *, math, codec, buffers, workspace):
-    """Reconstruct the serialized expert and yield its outputs for the ordered natural-route sum."""
+def replay_expert(bank, expert, weights, *, math, buffers, workspace):
+    """The source expert's outputs on its natural rows, for the ordered routed sum."""
     rows, _ = bank.natural(expert)
     if not len(rows):
         return
-    device = bank.inputs.device
-    restored = {part: codec.reconstruct(tensors, shapes[part], device) for part, tensors in packed.items()}
     for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
-        yield math.forward(chunk, restored, workspace)
+        yield math.forward(chunk, weights, workspace)
 
 
-def fit_groups(bank, spec, math, units, prefetcher, *, codec, contract, workers, commit, reducer, device,
+def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers, commit, reducer, device,
                witness=False, progress=None):
     """Fit expert groups on ``workers`` slot threads; commit and replay them strictly in order.
 
     ``units`` are the read units of the groups, in order (one unit per group of
     ``spec.group_size`` experts). The dispatcher takes each lease and the worker
     releases it once its weights are on the device. ``commit(group, results)``
-    returns the group's packed tensors by module name; the committer then
-    replays those serialized experts into ``reducer``.
+    receives ``[(expert, (packed, metrics, witnesses))]`` with packed and metrics by codebook;
+    the committer then replays the group's source experts into ``reducer``. With no codecs
+    nothing is fit and the groups are only replayed.
     """
     groups = [list(range(start, min(start + spec.group_size, spec.count)))
               for start in range(0, spec.count, spec.group_size)]
@@ -297,10 +305,9 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codec, contract, workers,
                 if stop.is_set():
                     return
                 weights = native.pop(expert)
-                shapes = {part: tuple(value.shape) for part, value in weights.items()}
-                results.append((expert, fit_expert(bank, expert, weights, spec=spec, math=math, codec=codec,
+                results.append((expert, fit_expert(bank, expert, weights, spec=spec, math=math, codecs=codecs,
                                                    contract=contract, buffers=buffers, workspace=workspace,
-                                                   witness=witness), shapes))
+                                                   witness=witness), weights))
             done.put((index, results))
         except BaseException as error:
             if lease is not None:
@@ -323,13 +330,13 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codec, contract, workers,
                 pending[item[0]] = item[1]
                 while expected in pending:
                     results = pending.pop(expected)
-                    packed = commit(expected, [(expert, fitted) for expert, fitted, _ in results])
+                    commit(expected, [(expert, fitted) for expert, fitted, _ in results])
                     if buffers is None:
                         buffers, workspace = GatherBuffers.allocate(spec, device), math.workspace(device)
-                    for expert, (parts, _, _), shapes in results:
-                        reducer.add(expert, replay_expert(bank, expert, parts, shapes, math=math, codec=codec,
+                    for expert, _, weights in results:
+                        reducer.add(expert, replay_expert(bank, expert, weights, math=math,
                                                           buffers=buffers, workspace=workspace))
-                    del results, packed
+                    del results
                     expected += 1
                     if progress is not None:
                         progress(expected)

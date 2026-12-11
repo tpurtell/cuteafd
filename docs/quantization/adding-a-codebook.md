@@ -1,6 +1,6 @@
 # Adding an EXL3 codebook
 
-MCQ encodes with exactly one codebook per run, chosen by the recipe's `codebook` key from the GPTQModel fork's registry (`third_party/gptqmodel/gptqmodel/exllamav3/modules/quant/exl3_lib/codebooks/`). `mcg`, `mul1` and `fitq` are registered today. Nothing in `quantization/mcq/` names a particular codebook: the marker, the code name at a width and any extra tensors come from the registry entry (`encode.py` `ForkCodec`, `writer.py` `packed_specs`).
+MCQ encodes with the codebooks the recipe's `codebooks` key lists (one package each, from one pass), from the GPTQModel fork's registry (`third_party/gptqmodel/gptqmodel/exllamav3/modules/quant/exl3_lib/codebooks/`). `mcg`, `mul1` and `fitq` are registered today. Nothing in `quantization/mcq/` names a particular codebook: the marker, the code name at a width and any extra tensors come from the registry entry (`encode.py` `ForkCodec`, `writer.py` `packed_specs`).
 
 A codebook is three pieces of work, in this order. Each is its own reviewed change; none of them is part of a quant brief.
 
