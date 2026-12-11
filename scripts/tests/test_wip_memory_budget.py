@@ -1006,6 +1006,59 @@ def test_wip_dry_run_resolves_peerswarm_item_id_from_worktree(tmp_path: Path):
     )
     assert res_outside.returncode == 0, res_outside.stderr
     assert "  PeerSwarm item: <unset>\n" in res_outside.stdout, res_outside.stdout
+
+    # 5. Nested workspace inside `<outer>/peerswarm.state/caches/builds/...` (cpu-gate layout)
+    #    with outer decoy DB and leaked outer PEERSWARM_ROOT / PEERSWARM_STATE_DIR -> resolves inner 617!
+    outer_root = tmp_path / "outer-repo"
+    outer_state = outer_root / "peerswarm.state"
+    outer_db = outer_state / "work" / "peerswarm.db"
+    outer_db.parent.mkdir(parents=True, exist_ok=True)
+    (outer_root / "peerswarm.toml").write_text(
+        '[project]\nname = "cuteafd"\nstate_dir = "peerswarm.state"\n',
+        encoding="utf-8",
+    )
+    nested_ws = outer_state / "caches" / "builds" / "wave68-land" / "head" / "tmp" / "ws-nested"
+    nested_state = nested_ws / "peerswarm.state"
+    nested_db = nested_state / "work" / "peerswarm.db"
+    nested_db.parent.mkdir(parents=True, exist_ok=True)
+    (nested_ws / "peerswarm.toml").write_text(
+        '[project]\nname = "cuteafd"\nstate_dir = "peerswarm.state"\n',
+        encoding="utf-8",
+    )
+    nested_wt = nested_state / "peers" / "agy" / "tasks" / "cachegc-617"
+    wip_nested = _stage_checkout(nested_wt)
+
+    for db_file, item_val in ((outer_db, 888), (nested_db, 617)):
+        c = sqlite3.connect(str(db_file))
+        c.execute(
+            "CREATE TABLE worktrees ("
+            "path TEXT PRIMARY KEY, peer_id TEXT NOT NULL, task_slug TEXT NOT NULL, "
+            "branch TEXT NOT NULL, item_id INTEGER, created_at TEXT NOT NULL)"
+        )
+        c.execute(
+            "INSERT INTO worktrees (path, peer_id, task_slug, branch, item_id, created_at) "
+            "VALUES (?, 'agy', 'cachegc-617', 'work/agy/cachegc-617', ?, '2026-12-11T00:00:00Z')",
+            (os.path.realpath(nested_wt), item_val),
+        )
+        c.commit()
+        c.close()
+
+    for leaked_env in (
+        {},
+        {"PEERSWARM_ROOT": str(outer_root)},
+        {"PEERSWARM_STATE_DIR": str(outer_state)},
+        {"PEERSWARM_ROOT": str(outer_root), "PEERSWARM_STATE_DIR": str(outer_state)},
+    ):
+        res_nested = subprocess.run(
+            ["bash", str(wip_nested), "--slot", "item617-dry", "--role", "coordinator", "--config", str(cfg), "--dry-run"],
+            cwd=nested_wt,
+            env={**base_env, **leaked_env},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert res_nested.returncode == 0, (leaked_env, res_nested.stderr)
+        assert "  PeerSwarm item: 617\n" in res_nested.stdout, (leaked_env, res_nested.stdout)
     assert not marker.exists()
 
 

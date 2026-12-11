@@ -9543,3 +9543,133 @@ def test_wip_sh_resolves_and_exports_peerswarm_item_id_from_worktree(tmp_path):
     c_no_wt = _init_peerswarm_db(db_path)
     c_no_wt.close()
     assert run_resolve(wt_617)['PEERSWARM_ITEM_ID'] is None
+
+
+def test_peerswarm_worktree_item_id_innermost_nested_and_leaked_env_isolation(tmp_path):
+    """Regression for cpu-gate #11029: peerswarm_worktree_item_id must pick the innermost
+    owning workspace/state-dir for workdir even when nested inside another
+    `<outer>/peerswarm.state/caches/builds/...` (or `<outer>/peerswarm.state/peers/...`) tree
+    and even when outer PEERSWARM_ROOT / PEERSWARM_STATE_DIR env vars are inherited."""
+    outer_root = tmp_path / 'outer'
+    outer_state = outer_root / 'peerswarm.state'
+    outer_db = outer_state / 'work' / 'peerswarm.db'
+    (outer_state / 'caches').mkdir(parents=True)
+    (outer_root / 'peerswarm.toml').write_text(
+        '[project]\nname = "cuteafd"\nstate_dir = "peerswarm.state"\n',
+        encoding='utf-8',
+    )
+
+    nested_tmp = outer_state / 'caches' / 'builds' / 'wave68-land' / 'head' / 'tmp'
+    inner_ws = nested_tmp / 'ws'
+    inner_state = inner_ws / 'peerswarm.state'
+    inner_db = inner_state / 'work' / 'peerswarm.db'
+    inner_wt = inner_state / 'peers' / 'agy' / 'tasks' / 'cachegc-617'
+    inner_wt_sym = nested_tmp / 'sym-cachegc-617'
+    outer_outside = nested_tmp / 'outside-checkout'
+    inner_wt.mkdir(parents=True)
+    outer_outside.mkdir(parents=True)
+    inner_wt_sym.symlink_to(inner_wt)
+    (inner_ws / 'peerswarm.toml').write_text(
+        '[project]\nname = "cuteafd"\nstate_dir = "peerswarm.state"\n',
+        encoding='utf-8',
+    )
+    # Real git worktrees carry a tracked peerswarm.toml inside the worktree itself.
+    (inner_wt / 'peerswarm.toml').write_text(
+        '[project]\nname = "cuteafd"\nstate_dir = "peerswarm.state"\n',
+        encoding='utf-8',
+    )
+
+    # Also nest a workspace inside `<outer>/peerswarm.state/peers/...` to prove innermost wins
+    # even when both inner and outer ancestors contain `workdir` under `peers/`.
+    peer_nested_ws = outer_state / 'peers' / 'agy' / 'tasks' / 'outer-task' / 'tmp' / 'ws'
+    peer_nested_state = peer_nested_ws / 'peerswarm.state'
+    peer_nested_db = peer_nested_state / 'work' / 'peerswarm.db'
+    peer_nested_wt = peer_nested_state / 'peers' / 'agy' / 'tasks' / 'nested-618'
+    peer_nested_wt.mkdir(parents=True)
+    (peer_nested_ws / 'peerswarm.toml').write_text(
+        '[project]\nname = "cuteafd"\nstate_dir = "peerswarm.state"\n',
+        encoding='utf-8',
+    )
+
+    # Standalone state_dir (no sibling peerswarm.toml, only work/peerswarm.db).
+    standalone_state = nested_tmp / 'standalone-state'
+    standalone_db = standalone_state / 'work' / 'peerswarm.db'
+    standalone_wt = standalone_state / 'peers' / 'agy' / 'tasks' / 'standalone-619'
+    standalone_wt.mkdir(parents=True)
+
+    def _seed_wt_db(db_file: Path, entries: list[tuple[str, str, int | None]]) -> None:
+        conn = _init_peerswarm_db(db_file)
+        conn.execute("""
+            CREATE TABLE worktrees (
+                path TEXT PRIMARY KEY,
+                peer_id TEXT NOT NULL,
+                task_slug TEXT NOT NULL,
+                branch TEXT NOT NULL,
+                item_id INTEGER,
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.executemany(
+            "INSERT INTO worktrees (path, peer_id, task_slug, branch, item_id, created_at) "
+            "VALUES (?, 'agy', ?, 'b', ?, '2026-12-11T00:00:00Z')",
+            entries,
+        )
+        conn.commit()
+        conn.close()
+
+    # Outer DB deliberately holds conflicting decoy item_ids for the nested paths so any escape
+    # to the outer workspace fails loudly instead of silently returning None.
+    _seed_wt_db(outer_db, [
+        (os.path.realpath(inner_wt), 'decoy-inner', 888),
+        (os.path.realpath(inner_ws), 'decoy-inner-main', 887),
+        (os.path.realpath(peer_nested_wt), 'decoy-peer-nested', 886),
+        (os.path.realpath(standalone_wt), 'decoy-standalone', 885),
+    ])
+    _seed_wt_db(inner_db, [
+        (os.path.realpath(inner_wt), 'cachegc-617', 617),
+        (os.path.realpath(inner_ws), 'main', 999),
+    ])
+    _seed_wt_db(peer_nested_db, [
+        (os.path.realpath(peer_nested_wt), 'nested-618', 618),
+    ])
+    _seed_wt_db(standalone_db, [
+        (os.path.realpath(standalone_wt), 'standalone-619', 619),
+    ])
+
+    peerswarm_sh = ROOT / 'scripts/lib/peerswarm.sh'
+
+    def resolve_item(workdir: Path, extra_env: dict[str, str]) -> str:
+        env = {
+            k: v for k, v in os.environ.items()
+            if k not in ('PEERSWARM_ITEM_ID', 'PEERSWARM_ITEM', 'PEERSWARM_ROOT', 'PEERSWARM_STATE_DIR')
+        }
+        env.update(extra_env)
+        res = subprocess.run(
+            ['bash', '-c', f'set -euo pipefail; source "{peerswarm_sh}"; peerswarm_worktree_item_id "$1"', '_', str(workdir)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return res.stdout.strip()
+
+    env_cases = [
+        {},
+        {'PEERSWARM_ROOT': str(outer_root)},
+        {'PEERSWARM_STATE_DIR': str(outer_state)},
+        {'PEERSWARM_ROOT': str(outer_root), 'PEERSWARM_STATE_DIR': str(outer_state)},
+    ]
+    for extra in env_cases:
+        assert resolve_item(inner_wt, extra) == '617', extra
+        assert resolve_item(inner_wt_sym, extra) == '617', extra
+        assert resolve_item(peer_nested_wt, extra) == '618', extra
+        assert resolve_item(standalone_wt, extra) == '619', extra
+        # Main checkout and non-worktree directory must stay empty even with decoy outer rows.
+        assert resolve_item(inner_ws, extra) == '', extra
+        assert resolve_item(outer_outside, extra) == '', extra
+
+    # If the owning inner DB is missing, fail closed (empty) — never fall through to outer decoy 888!
+    inner_db.unlink()
+    for extra in env_cases:
+        assert resolve_item(inner_wt, extra) == '', extra
+        assert resolve_item(inner_wt_sym, extra) == '', extra

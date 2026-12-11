@@ -79,9 +79,7 @@ peerswarm_worktree_item_id() {
   local workdir="${1:-${repo_root:-$PWD}}"
   [[ -n "$workdir" ]] || return 0
   command -v python3 >/dev/null 2>&1 || return 0
-  local fallback_root=""
-  fallback_root="$(peerswarm_repo_root 2>/dev/null || true)"
-  python3 - "$workdir" "$fallback_root" <<'PYITEM' 2>/dev/null || true
+  python3 - "$workdir" <<'PYITEM' 2>/dev/null || true
 import os
 import pathlib
 import sqlite3
@@ -112,7 +110,7 @@ def norm_abs_keys(raw):
     return keys
 
 
-def read_state_dir(ps_root):
+def read_state_dirs(ps_root):
     cfg = ps_root / "peerswarm.toml"
     if not cfg.is_file():
         return None
@@ -122,57 +120,105 @@ def read_state_dir(ps_root):
         return None
     project = data.get("project") if isinstance(data, dict) else None
     state_rel = str((project or {}).get("state_dir") or "peerswarm.state")
-    return (ps_root / state_rel).resolve()
+    raw_state = pathlib.Path(os.path.normpath(str(ps_root / state_rel)))
+    return raw_state, (ps_root / state_rel).resolve()
 
 
-def find_workspace(workdir_path, fallback_root):
-    explicit = (os.environ.get("PEERSWARM_ROOT") or "").strip()
-    if explicit:
-        root = pathlib.Path(explicit).expanduser().resolve()
-        state_dir = read_state_dir(root)
-        if state_dir is not None:
-            return root, state_dir
-        return None, None
+def is_inside_peers_dir(start, state_dir):
+    peers_dir = state_dir / "peers"
+    try:
+        return start != peers_dir and start.is_relative_to(peers_dir)
+    except ValueError:
+        return False
 
+
+def find_enclosing_workspace(start):
+    """Walk upward from `start` to locate the innermost workspace/state_dir owning it."""
+    for probe in (start, *start.parents):
+        # If `start` itself is a workspace root with its own DB, stop immediately so a
+        # main checkout never attributes (even when nested inside another workspace).
+        if probe == start:
+            state_pair = read_state_dirs(probe)
+            if state_pair is not None and (state_pair[1] / "work" / "peerswarm.db").is_file():
+                return probe.resolve(), state_pair[1]
+            continue
+
+        resolved_probe = probe.resolve()
+        if (resolved_probe / "work" / "peerswarm.db").is_file() and (
+            is_inside_peers_dir(start, probe) or is_inside_peers_dir(start, resolved_probe)
+        ):
+            ps_root = None
+            for anc in probe.parents:
+                anc_pair = read_state_dirs(anc)
+                if anc_pair is not None and anc_pair[1] == resolved_probe:
+                    ps_root = anc.resolve()
+                    break
+            return ps_root, resolved_probe
+
+        state_pair = read_state_dirs(probe)
+        if state_pair is not None:
+            raw_state, resolved_state = state_pair
+            if is_inside_peers_dir(start, raw_state) or is_inside_peers_dir(start, resolved_state):
+                return probe.resolve(), resolved_state
+
+    return None, None
+
+
+def find_workspace(workdir_path):
     seen_starts = []
-    for raw in (os.path.normpath(workdir_path), os.path.realpath(workdir_path)):
+    for raw in (os.path.realpath(workdir_path), os.path.normpath(workdir_path)):
         p = pathlib.Path(raw)
         if p not in seen_starts:
             seen_starts.append(p)
-    for start in seen_starts:
-        outer = None
-        for probe in (start, *start.parents):
-            state_dir = read_state_dir(probe)
-            if state_dir is None:
-                continue
-            try:
-                if start != state_dir and start.is_relative_to(state_dir):
-                    outer = (probe.resolve(), state_dir)
-            except ValueError:
-                pass
-        if outer is not None:
-            return outer
 
-    if fallback_root:
-        root = pathlib.Path(fallback_root).expanduser().resolve()
-        state_dir = read_state_dir(root)
+    # Prefer the innermost (deepest state_dir) enclosing workspace for `workdir`,
+    # breaking ties in favor of realpath over normpath.
+    best = None
+    best_depth = -1
+    for start in seen_starts:
+        ps_root, state_dir = find_enclosing_workspace(start)
         if state_dir is not None:
-            return root, state_dir
+            depth = len(state_dir.parts)
+            if depth > best_depth:
+                best = (ps_root, state_dir)
+                best_depth = depth
+    if best is not None:
+        return best
+
+    # Only when `workdir` does not reside inside any enclosing workspace on disk,
+    # fall back to explicit PEERSWARM_STATE_DIR / PEERSWARM_ROOT.
+    explicit_root = (os.environ.get("PEERSWARM_ROOT") or "").strip()
+    explicit_state = (os.environ.get("PEERSWARM_STATE_DIR") or "").strip()
+    ps_root = None
+    if explicit_root:
+        cand_root = pathlib.Path(explicit_root).expanduser().resolve()
+        if (cand_root / "peerswarm.toml").is_file():
+            ps_root = cand_root
+    if explicit_state:
+        state_path = pathlib.Path(explicit_state).expanduser()
+        if not state_path.is_absolute() and ps_root is not None:
+            state_dir = (ps_root / state_path).resolve()
+        else:
+            state_dir = state_path.resolve()
+        return ps_root, state_dir
+    if ps_root is not None:
+        state_pair = read_state_dirs(ps_root)
+        if state_pair is not None:
+            return ps_root, state_pair[1]
     return None, None
 
 
 try:
     raw_workdir = sys.argv[1].strip()
-    fallback_root = sys.argv[2].strip() if len(sys.argv) > 2 else ""
     wd_keys = norm_abs_keys(raw_workdir)
     if not wd_keys:
         sys.exit(0)
 
-    ps_root, state_dir = find_workspace(raw_workdir, fallback_root)
-    if ps_root is None or state_dir is None:
+    ps_root, state_dir = find_workspace(raw_workdir)
+    if state_dir is None:
         sys.exit(0)
 
-    if wd_keys & norm_abs_keys(str(ps_root)):
+    if ps_root is not None and (wd_keys & norm_abs_keys(str(ps_root))):
         sys.exit(0)
 
     db_path = state_dir / "work" / "peerswarm.db"
