@@ -177,8 +177,7 @@ impl CorePrograms {
 
     /// Match the names and object digests actually selected by the measured coordinator.
     /// PROGRAMS.json is bound to both the core and routed receipts when the kit opens.
-    pub(super) fn has_measured_live_selection(&self, selected: &crate::placement::ProgramSet) -> bool {
-        const MEASURED_SELECTION: &str = "cbf41c0b9b9828c5cd6472ec5415281a0964bd4519a1f6249f7203a63acd48d4";
+    pub(super) fn matches_selection(&self, selected: &crate::placement::ProgramSet, expected: &str) -> bool {
         let mut digest = Sha256::new();
         for name in &selected.names {
             let Some(object) = self.object_digests.get(name) else { return false };
@@ -187,7 +186,7 @@ impl CorePrograms {
             digest.update(object.as_bytes());
             digest.update(b"\n");
         }
-        self.live && format!("{:x}", digest.finalize()) == MEASURED_SELECTION
+        format!("{:x}", digest.finalize()) == expected
     }
 
     pub(super) fn contains(&self, name: &str) -> bool {

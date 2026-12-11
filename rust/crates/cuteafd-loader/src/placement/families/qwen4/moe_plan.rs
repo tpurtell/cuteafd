@@ -542,6 +542,7 @@ fn apply_live_core_resolution(
             BucketReason::VisionNotOff => "Qwen4 MoE live decode requires explicit vision off",
             BucketReason::HostEmbedding => "Qwen4 MoE host embedding has no qualified live graph owner",
             BucketReason::BmsUnqualified => "Qwen BMS live decode is unqualified",
+            BucketReason::PrefillPackingNotExact => "Qwen4 MoE B15 live decode requires exact prefill packing",
             BucketReason::UnsupportedShape => "Qwen4 MoE decode-graph working set is uncalibrated (T1): unsupported shape",
             BucketReason::UnmeasuredSelection => "Qwen4 MoE decode-graph working set is uncalibrated (T1): selected objects differ",
             BucketReason::CheckpointMismatch => "Qwen4 MoE decode-graph working set is uncalibrated (T1): checkpoint differs",
@@ -580,11 +581,58 @@ impl Model {
         expert: &ExpertPrograms,
         core: &CorePrograms,
     ) -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason> {
+        use crate::serving_capacity::decode_graph_buckets::{BucketReason, BucketsMode};
+        use crate::serving_capacity::qwen_graphs::{qwen4_moe_b15_resolve_reserve, qwen4_moe_live_resolve_reserve};
+        let b15 = self.b15_graph_shape(shape);
         apply_live_core_resolution(
             shape, mode, exact_packing, vision_off, core.live,
-            |candidate| self.measured_live_reason(candidate, expert, core),
-            |key, rank| Ok(crate::serving_capacity::qwen_graphs::qwen4_moe_live_resolve_reserve(key, rank)?.bytes),
+            |candidate| {
+                if b15 {
+                    if mode == BucketsMode::Auto { return Ok(BucketReason::FamilyUnqualified); }
+                    if !exact_packing { return Ok(BucketReason::PrefillPackingNotExact); }
+                    self.b15_graph_selection(candidate, expert, core)
+                } else {
+                    self.measured_live_reason(candidate, expert, core)
+                }
+            },
+            |key, rank| Ok(if b15 {
+                qwen4_moe_b15_resolve_reserve(key, rank, true)?.bytes
+            } else {
+                qwen4_moe_live_resolve_reserve(key, rank)?.bytes
+            }),
         )
+    }
+
+    fn b15_graph_shape(&self, shape: &Shape) -> bool {
+        shape.embedding_home == EmbeddingHome::Device(0) && shape.rtx == 1 && shape.sparks == 0
+            && self.geometry().layers == 40 && shape.onboard.is_none_or(|layers| layers == 40)
+            && shape.graphs && !shape.mtp && !shape.mtp_on_sparks && shape.decode_rows == DECODE_ROWS
+            && shape.separate_prefill_slot && shape.prefill_rows == 128 && shape.prefill_waves == 1
+            && shape.kv_format == GqaRowServingLayout::Fp8 && shape.sequences == 16
+            && shape.context_pin == Some(8192) && shape.pool_pin == Some(65_536)
+            && self.headers.view.as_ref().is_none_or(|v| v.mode() == crate::plan::checkpoint::CoreView::Original)
+    }
+
+    fn b15_graph_selection(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms)
+        -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason> {
+        use crate::serving_capacity::decode_graph_buckets::BucketReason;
+        // #11181 binds the coordinator library, SparkInfer pin, manifest and routed records.
+        const ROLE: &str = "346f73000324ae0c841578696a21815236f860e3ff83fe6ec2385658833221b7";
+        const CORE: &str = "96d5f05d20eb0882e0313e1c6e71193f02d35e94fd0755e86330b113637b91e8";
+        const EXACT: &str = "8b58a956433b451526564b41dc576dc9fb3b15a81f71998a9a1b29ab15386a9f";
+        const LIVE: &str = "03a6af05743ecb3e260d031ee8fcba42bdb5d7de8a5ab76915e241e13044c1ce";
+        if expert.coordinator_identity().receipt_sha256 != ROLE || core.receipt_sha256() != CORE
+            || !core.matches_selection(&self.selected_programs(shape, expert, core, 0)?,
+                if shape.live_core { LIVE } else { EXACT })
+        {
+            return Ok(BucketReason::UnmeasuredSelection);
+        }
+        if self.headers.snapshot.file_name().and_then(|name| name.to_str())
+            != Some("96ea0a8503cae69ab63ba4710bce595e50d2998e")
+        {
+            return Ok(BucketReason::CheckpointMismatch);
+        }
+        self.measured_checkpoint_reason()
     }
 
     fn measured_live_reason(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms)
@@ -599,7 +647,15 @@ impl Model {
             return Ok(BucketReason::UnsupportedShape);
         }
         let selected = self.selected_programs(shape, expert, core, 0)?;
-        if !core.has_measured_live_selection(&selected) { return Ok(BucketReason::UnmeasuredSelection); }
+        const LIVE: &str = "cbf41c0b9b9828c5cd6472ec5415281a0964bd4519a1f6249f7203a63acd48d4";
+        if !core.live || !core.matches_selection(&selected, LIVE) {
+            return Ok(BucketReason::UnmeasuredSelection);
+        }
+        self.measured_checkpoint_reason()
+    }
+
+    fn measured_checkpoint_reason(&self) -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason> {
+        use crate::serving_capacity::decode_graph_buckets::BucketReason;
         let config = fs::read(self.headers.snapshot.join("config.json")).context("live census checkpoint config")?;
         let parsed: serde_json::Value = serde_json::from_slice(&config)?;
         Ok(if format!("{:x}", Sha256::digest(&config)) == "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f"
@@ -848,6 +904,8 @@ pub type GraphCensus = fn(QwenGraphShapeKey, usize) -> std::result::Result<graph
 enum GraphReserveSource {
     /// Checked-in cut-aware calibrated working-set table (`qwen4_moe_resolve_reserve_for_cut`).
     Default,
+    /// Both arms of the single-rank B15 census, with the selected objects bound.
+    MeasuredB15,
     /// Explicit census callback injected via `with_graph_census` (tests).
     Census(GraphCensus),
     /// Sealed golden-only diagnostic trial cap (`0 < cap_bytes <= 4 GiB` per coordinator
@@ -1140,7 +1198,11 @@ impl<'a> QwenMoe<'a> {
         ensure!(pool.ceiling() / UNIT > 0, "no complete QSA allocation unit fits the physical budgets");
         Ok(Self { model, shape, embedding_bytes, mapped_placement: model.mapped_placement(), expert, core, budgets, pending_code, blas_head,
             encoders: QwenEncoders::default(),
-            graph_census: if s.live_core && model.measured_live_owner(s, expert, core)? {
+            graph_census: if model.b15_graph_shape(s) && model.b15_graph_selection(s, expert, core)?
+                == crate::serving_capacity::decode_graph_buckets::BucketReason::Qualified
+            {
+                GraphReserveSource::MeasuredB15
+            } else if s.live_core && model.measured_live_owner(s, expert, core)? {
                 GraphReserveSource::Census(crate::serving_capacity::qwen_graphs::qwen4_moe_live_resolve_reserve)
             } else if s.live_core {
                 GraphReserveSource::Census(|key, rank| Err(GraphCensusError::Uncalibrated { key, rank }))
@@ -1160,6 +1222,10 @@ impl<'a> QwenMoe<'a> {
     /// first RTX coordinator (one RTX, or the head owner of a whole-layer 2 RTX split).
     pub fn with_drafter(mut self, drafter: MoeDrafter) -> Result<Self> {
         let s = self.shape;
+        if matches!(self.graph_census, GraphReserveSource::MeasuredB15) {
+            ensure!(!s.live_core, "Qwen4 MoE B15 live buckets require the measured target without an external drafter");
+            self.graph_census = GraphReserveSource::Default;
+        }
         ensure!((1..=2).contains(&s.rtx) && !s.mtp && s.kv_format.bms_layout().is_none(),
             "Qwen4 MoE DFlash2 needs one or two RTX coordinators without native MTP or BMS KV");
         ensure!(drafter.context_slots >= s.sequences as usize && drafter.sequences >= 1,
@@ -1270,7 +1336,10 @@ impl<'a> QwenMoe<'a> {
         -> std::result::Result<graph_reserve::Resolved, GraphCensusError>
     {
         match self.graph_census {
-            GraphReserveSource::Default => {
+            GraphReserveSource::MeasuredB15 if !self.has_active_vision_candidate() => {
+                crate::serving_capacity::qwen_graphs::qwen4_moe_b15_resolve_reserve(key, rank, self.shape.live_core)
+            }
+            GraphReserveSource::Default | GraphReserveSource::MeasuredB15 => {
                 crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve_for_cut(key, rank, dual_cut)
             }
             GraphReserveSource::Census(census) => census(key, rank),
@@ -3443,6 +3512,41 @@ pub(crate) mod tests {
             retained_marks: 4, pool_pin: None, resident_weight_limit: None, host_cache_bytes: Some(0),
             mount_mode: MountMode::PushGroup, kv_format,
         }
+    }
+
+    #[test]
+    #[ignore = "needs the published Qwen4 FP8 checkpoint and sealed B15 coordinator kit"]
+    fn qwen4_moe_b15_binds_both_measured_graph_owners() -> Result<()> {
+        use crate::serving_capacity::decode_graph_buckets::{BucketReason, BucketsMode};
+        let snapshot = std::env::var_os("CUTEAFD_TEST_QWEN4_B15_SNAPSHOT").context("B15 checkpoint")?;
+        let manifest = std::env::var_os("CUTEAFD_TEST_QWEN4_B15_MANIFEST").context("B15 manifest")?;
+        let manifest = Path::new(&manifest);
+        let lib = manifest.with_file_name("libcuteafd_native.so");
+        let (expert, core) = ProgramKit::beside(manifest).context("B15 kit")?
+            .open_with_native_lib(false, Some(&lib))?;
+        let model = Model::open(Path::new(&snapshot))?;
+        let mut shape = text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+        shape.graphs = true;
+        shape.sequences = 16;
+        shape.context_pin = Some(8192);
+        shape.pool_pin = Some(65_536);
+
+        for (mode, reason, live, reserve_mib) in [
+            (BucketsMode::Off, BucketReason::ExplicitOff, false, 186),
+            (BucketsMode::Auto, BucketReason::FamilyUnqualified, false, 186),
+            (BucketsMode::On, BucketReason::Qualified, true, 122),
+        ] {
+            assert_eq!(model.resolve_live_core(&mut shape, mode, true, true, &expert, &core)?, reason);
+            assert_eq!(shape.live_core, live);
+            let recipe = recipe(&model, &shape, sampled_budgets(&shape), &expert, &core)?;
+            let plan = recipe.admit()?;
+            let execution = recipe.execution(&plan)?;
+            assert_eq!(execution.graph_reserves[0].bytes, reserve_mib << 20);
+        }
+        assert!(model.resolve_live_core(&mut shape, BucketsMode::On, false, true, &expert, &core).is_err());
+        shape.pool_pin = Some(65_792);
+        assert!(model.resolve_live_core(&mut shape, BucketsMode::On, true, true, &expert, &core).is_err());
+        Ok(())
     }
 
 
