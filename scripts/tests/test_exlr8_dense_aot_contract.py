@@ -823,7 +823,8 @@ def test_inkling2_dispatch_package_codes_cmake_and_placement_scopes_agree(monkey
     packager = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(packager)
     assert packager.STORAGE == {"fp8": 1, "mxfp4": 2, "nvfp4a4": 4, "bf16": 5, "mxfp8": 6, "nvfp4dyn": 7}
-    assert packager.ACTIVATION == {"silu_bf16_product": 1, "silu_post_clamp_fp32_product": 2, "swigluoai": 3, "situ": 4}
+    assert packager.ACTIVATION == {"silu_bf16_product": 1, "silu_post_clamp_fp32_product": 2, "swigluoai": 3, "situ": 4,
+                                  "silu_fp32_once": 6}
     # W8A8: FP8 K32 wire rows on every role, including the coordinator.
     assert packager.input_kind("coordinator", "mxfp8") == packager.input_kind("spark", "mxfp8") == "wire"
     with pytest.raises(ValueError, match="wire"):
@@ -953,3 +954,27 @@ def test_routed_fitq_markers_select_the_glm_flash_k46_fitq_package(tmp_path, mon
         scopes('glm5_flash', 'test/GLM-5.3-Flash-mixed', {**fitq, 'model.layers.1.mlp.experts.1.up_proj.mul1': 's1.safetensors'})
     with pytest.raises(ValueError, match=r'no routed \.mcg, \.mul1 or \.fitq markers'):
         scopes('glm5_flash', 'test/GLM-5.3-Flash-dense', {'language_model.lm_head.fitq': 's0.safetensors'})
+
+
+def test_ling_fp8_once0_is_explicit_abi7_byte6_not_legacy_post_clamp():
+    import pytest
+
+    spec = importlib.util.spec_from_file_location("ling_fp8_package", ROOT / "python/tools/aot/package_fp8_moe_aot.py")
+    packager = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(packager)
+    g = types.SimpleNamespace(kind="fp8", weights="fp8", activation="silu_fp32_once", projection="bf16",
+                              swiglu_limit=0.0, hidden=4096, slice=640, experts=512, top_k=8,
+                              intermediate=1280, tp=2)
+    words = packager.info_words(g, [1, 64], False)
+    assert words[0] == 7 | 1 << 8 | 6 << 16 | 1 << 24 and words[8] == 0
+    for limit in (-0.0, 1e-100, 10.0, float("nan")):
+        g.swiglu_limit = limit
+        with pytest.raises(ValueError):
+            packager.info_words(g, [1, 64], False)
+    g.swiglu_limit = 0.0
+    g.weights = "bf16"
+    with pytest.raises(ValueError):
+        packager.info_words(g, [1, 64], False)
+    g.weights = "fp8"
+    g.activation = "silu_post_clamp_fp32_product"
+    assert packager.info_words(g, [1, 64], False)[0] == 7 | 1 << 8 | 2 << 16 | 1 << 24

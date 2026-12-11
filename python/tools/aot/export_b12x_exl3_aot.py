@@ -109,6 +109,19 @@ def write_bridge(output: Path, manifest: dict) -> None:
         'if (!out || words != 16) return int(cudaErrorInvalidValue);',
         'const uint32_t info[16] = {' + ','.join(map(str, info)) + '};',
         'for (int i = 0; i < 16; ++i) out[i] = info[i]; return 0; }']
+    if 'ling_class' in manifest:
+        from ling3_decode_package import LingDecodeIdentity, validate_export_descriptor
+        descriptor = manifest['ling_class']
+        identity = LingDecodeIdentity(**{k: descriptor[k] for k in
+            ('format', 'role', 'world', 'width', 'activation_class')})
+        validate_export_descriptor(identity, manifest)
+        words = identity.native_words()
+        if identity.format != 'exl3-k45-mul1':
+            raise ValueError('not a Ling EXL3 bridge class')
+        lines += ['extern "C" int cuteafd_exl3_class_info_v1(uint32_t* out, uint32_t words) {',
+            'if (!out || words != 8) return int(cudaErrorInvalidValue);',
+            'const uint32_t info[8] = {' + ','.join(map(str, words)) + '};',
+            'for (int i = 0; i < 8; ++i) out[i] = info[i]; return 0; }']
     (output / 'v41_exl3_bridge.cc').write_text('\n'.join(lines) + '\n')
 
 
@@ -186,7 +199,20 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
            ws_dynamic_tiles: bool = False, decode_schedule: str | None = None,
            compile_only: bool = False, activation: str = "silu",
            compact_weights: bool = False, row_addresses: bool = False,
-           codebook: str = "mcg", activations: str = "a16") -> dict:
+           codebook: str = "mcg", activations: str = "a16", ling_identity=None) -> dict:
+    if ling_identity is not None:
+        from ling3_decode_package import LingDecodeIdentity
+        if not isinstance(ling_identity, LingDecodeIdentity):
+            raise ValueError("Ling EXL3 requires a typed decode identity")
+        actual = dict(hidden=hidden, intermediate=intermediate, experts=experts, topk=topk,
+                      bits=bits, capacity=capacity, routing=routing, route_block=route_block,
+                      output_dtype=output_dtype, tile=tile, activation=activation,
+                      swiglu_limit=swiglu_limit, codebook=codebook)
+        if (actual != ling_identity.exl3_options() or activations != "a16" or any((token_major_rotation,
+                warp_specialized, wire_input, ws_dynamic_tiles, compact_weights, row_addresses))
+                or ws_input_stages is not None or decode_schedule is not None
+                or blocks_per_sm is not None):
+            raise ValueError("Ling FIXED64 decode options differ from explicit class")
     if codebook not in ("mcg", "mul1", "fitq"):
         raise ValueError("EXL3 codebook must be mcg, mul1 or fitq")
     # FITQ WS A8 (#490): INT8 activations into the fused direct-reduce FC2, for
@@ -264,6 +290,9 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         raise ValueError("a decode schedule applies to cooperative exports only")
     # Disk-loaded B12x executors omit the compiler IR required by export_to_c.
     os.environ["B12X_COMPILE_DISK_CACHE"] = "0"
+    if ling_identity is not None:
+        from b12x._lib.aot_target import describe_target
+        props = describe_target(tuple(ling_identity.compute))
     import torch
     from b12x.moe._shared.kernels.w4a16.host import route_pack_capacity
     from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
@@ -284,9 +313,15 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     # Whole H128 rotation blocks on both projection axes.
     if hidden < 128 or hidden % 128 or intermediate < 128 or intermediate % 128:
         raise ValueError("EXL3 hidden and intermediate must be positive multiples of 128")
-    props = torch.cuda.get_device_properties(0)
+    if ling_identity is None:
+        props = torch.cuda.get_device_properties(0)
+    elif torch.cuda.is_initialized():
+        # The opt-in target is already configured before native imports.
+        raise RuntimeError("Ling EXL3 offline target has initialized CUDA")
     if (props.major, props.minor) not in ((12, 0), (12, 1)):
         raise ValueError("V4.1 export requires native SM120 or SM121")
+    if ling_identity is not None and [props.major, props.minor] != ling_identity.compute:
+        raise ValueError("Ling EXL3 target does not match package role")
     workspace_sms = EXL3_AOT_MAX_SMS[(props.major, props.minor)]
     if props.multi_processor_count > workspace_sms:
         raise ValueError("EXL3 device exceeds the declared AOT workspace SM capacity")
@@ -310,6 +345,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         route_ids_dtype=torch.int32)
     if activation != "silu":
         options["activation"] = activation
+    if ling_identity is not None:
+        options["ling_fixed64"] = True
     rotation = {"token_major_rotation": True} if token_major_rotation and not direct else {}
     if warp_specialized and not direct:
         rotation = {"warp_specialized": True}
@@ -426,6 +463,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         manifest["token_major_rotation"] = True
     if getattr(launch, "decode_schedule", None) is not None:
         manifest["decode_schedule"] = launch.decode_schedule
+    if ling_identity is not None:
+        manifest["ling_class"] = ling_identity.identity()
     write_bridge(output, manifest)
     if row_addresses:
         bindings = {'rotation_input_ptr': 'input', 'output_ptr': 'output', 'fc2_ptr': 'fc2'}

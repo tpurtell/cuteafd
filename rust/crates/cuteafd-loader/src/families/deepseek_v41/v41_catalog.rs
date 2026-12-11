@@ -1211,9 +1211,14 @@ fn read_ling3_expert_catalog(snapshot: &Path, checkpoint: Option<&crate::plan::C
             Ok(catalog)
         }
         RoutedCatalogFormat::Exl3K4 => {
-            let catalog = exl3_catalog_or_read(snapshot, shape, &[4, 5], Some(cp))?;
-            ensure!(catalog.exl3().is_some_and(|m| m.codebook() == crate::Exl3Codebook::Mul1),
-                "Ling EXL3 routed experts require the MUL1 codebook");
+            let mut catalog = exl3_catalog_or_read(snapshot, shape, &[4, 5], Some(cp))?;
+            let manifest = catalog.exl3.as_mut().context("missing Ling EXL3 manifest")?;
+            ensure!(manifest.codebook() == crate::Exl3Codebook::Mul1
+                && manifest.decoder_tiers() == [4, 5]
+                && manifest.projections.values().all(|p| p.bits == 4),
+                "Ling EXL3 routed experts require uniform K4 MUL1 with an empty K5 tier");
+            ensure!(manifest.ling3.is_none(), "Ling EXL3 manifest already bound to a config");
+            manifest.ling3 = Some(crate::families::ling3::Ling3Config::from_hf(&cp.config)?);
             Ok(catalog)
         }
     }
@@ -2428,6 +2433,7 @@ mod tests {
                         bits: 4, input_features: 128, output_features: 128 })
                 }).collect(), decoder_tiers: vec![4],
                 storage: crate::formats::exl3_storage::Exl3StorageSource::Headers,
+                ling3: None,
                 resident_bytes: Default::default(),
             }), nvfp4: None, fp8: None,
         };

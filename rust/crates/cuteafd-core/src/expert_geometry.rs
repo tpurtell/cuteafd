@@ -679,6 +679,33 @@ impl Exl3RowPolicy {
     }
 }
 
+/// Ling's explicit logical decode plan is separate from the legacy nearest
+/// capacity selector until the class-bank consumer is installed. Both formats
+/// use ordered physical bricks, never a live-row selected arithmetic route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LingFixed64 { rows: usize }
+
+impl LingFixed64 {
+    pub const LOGICAL_ROWS: usize = 128;
+    pub const BRICK_ROWS: usize = 64;
+    pub const EXL3_CAPACITY: usize = 80;
+    pub const FP8_CAPACITY: usize = 64;
+
+    pub fn new(rows: usize) -> Result<Self, crate::serving_capacity::CapacityError> {
+        if !(1..=Self::LOGICAL_ROWS).contains(&rows) {
+            return Err(crate::serving_capacity::CapacityError::Invalid("Ling decode rows must be 1..128"));
+        }
+        Ok(Self { rows })
+    }
+
+    /// Host-guarded exact slices. A second physical launch exists only when
+    /// rows > 64; neither native wrapper accepts a zero-row launch.
+    pub fn stripes(self) -> impl Iterator<Item = std::ops::Range<usize>> {
+        (0..self.rows).step_by(Self::BRICK_ROWS)
+            .map(move |start| start..self.rows.min(start + Self::BRICK_ROWS))
+    }
+}
+
 static GEOMETRY: OnceLock<ExpertGeometry> = OnceLock::new();
 
 /// Fixes the process geometry. Allowed once, before first use; setting the
@@ -703,6 +730,20 @@ fn expert_geometry_or_v41(selection: &OnceLock<ExpertGeometry>) -> ExpertGeometr
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ling_fixed_decode_bricks_cover_every_row_without_empty_launch() {
+        use super::LingFixed64;
+        assert_eq!((LingFixed64::EXL3_CAPACITY, LingFixed64::FP8_CAPACITY), (80, 64));
+        for rows in 1..=128 {
+            let stripes = LingFixed64::new(rows).unwrap().stripes().collect::<Vec<_>>();
+            assert_eq!(stripes.len(), if rows <= 64 { 1 } else { 2 });
+            assert!(stripes.iter().all(|span| (1..=64).contains(&span.len())));
+            assert_eq!(stripes.into_iter().flatten().collect::<Vec<_>>(), (0..rows).collect::<Vec<_>>());
+        }
+        assert!(LingFixed64::new(0).is_err());
+        assert!(LingFixed64::new(129).is_err());
+    }
+
     #[test]
     fn only_ergo_workers_publish_no_installed_grouping() {
         for (geometry, family) in super::ExpertGeometry::FAMILIES {

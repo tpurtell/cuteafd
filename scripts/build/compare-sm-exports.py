@@ -805,6 +805,17 @@ def require_routed_fitq_pin(checkout_root: Path) -> None:
         )
 
 
+def exl3_cpu_lut_scope():
+    import torch
+    from b12x.moe._shared import trellis_codebooks
+    from b12x.moe._shared.kernels.w4a16 import mixed_trellis
+    luts = [mixed_trellis]
+    if getattr(trellis_codebooks, "MUL1", None) == "mul1":
+        from b12x.moe._shared.kernels.w4a16 import mixed_trellis4
+        luts.append(mixed_trellis4)
+    return cpu_trellis_luts(tuple(luts), torch.device("cpu"))
+
+
 def export_exl3(extra, output):
     """Follow production coordinator profiles and tuning, but allocate no CUDA buffers."""
     if "--codebook" in extra:
@@ -814,14 +825,18 @@ def export_exl3(extra, output):
         elif requested_cb == "fitq":
             require_routed_fitq_pin(ROOT)
     import torch
-    from b12x.moe._shared import trellis_codebooks
-    from b12x.moe._shared.kernels.w4a16 import mixed_trellis
-    luts = [mixed_trellis]
-    if getattr(trellis_codebooks, "MUL1", None) == "mul1":
-        from b12x.moe._shared.kernels.w4a16 import mixed_trellis4
-        luts.append(mixed_trellis4)
-    with cpu_trellis_luts(tuple(luts), torch.device("cpu")):
+    with exl3_cpu_lut_scope():
         _export_exl3(extra, output, tuple(torch.cuda.get_device_capability()))
+
+
+def export_ling_decode(ling, identity, output):
+    """Apply the same runtime LUT CPU scope as the existing EXL3 capture."""
+    if identity.format == ling.FORMATS[0]:
+        require_routed_mul1_pin(ROOT)
+        with exl3_cpu_lut_scope():
+            recorded_construction(ling.export_exl3_decode, identity, output)
+    else:
+        recorded_construction(ling.export_fp8_decode, identity, output)
 
 
 def _export_exl3(extra, output, compute=None):
@@ -960,7 +975,30 @@ def comparison_job_args(exporter, extra, role):
     return extra
 
 
+def ling_decode_source():
+    """Planning must read the selected checkout, not a cached exporter from
+    another worker or the script's default checkout."""
+    path = ROOT / "python/tools/aot/ling3_decode_package.py"
+    name = "_comparison_ling_decode_source"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    # dataclass uses its declaring module while constructing the type.
+    previous = sys.modules.get(name)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        if previous is None:
+            del sys.modules[name]
+        else:
+            sys.modules[name] = previous
+    return module
+
+
 def worker_capability(payload):
+    if payload["exporter"] == "ling3_decode_package.py":
+        identity, _, _ = ling_decode_source().validate_worker_payload(payload)
+        return tuple(identity.compute)
     extra = payload["args"]
     native_spark = (payload["exporter"] == "export_b12x_slices_aot.py"
                     and any(role.startswith("spark") for role in extra))
@@ -979,6 +1017,13 @@ def worker_capability(payload):
 def worker(payload):
     global PROGRAM_RECORDER, PROGRAM_PLANS
     output = Path(payload["output"])
+    ling_decode = payload["exporter"] == "ling3_decode_package.py"
+    if ling_decode:
+        ling = ling_decode_source()
+        identity, revision, tree = ling.validate_worker_payload(payload)
+        ling.require_candidate_source(ROOT, identity, revision, tree)
+        load_file("ling_decode_filesystem", ROOT / "scripts/build/assert-build-filesystem.py").check_path(str(output))
+        output.mkdir(parents=True, exist_ok=False)
     os.environ["TRITON_CACHE_DIR"] = str(output.parent / f".triton-cache-{payload['sms']}")
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ["B12X_COMPILE_DISK_CACHE"] = "0"
@@ -1032,7 +1077,16 @@ def worker(payload):
         # runpy exporters receive a worker-local hook, not a serving dependency.
     start = time.monotonic()
     path = ROOT / "python/tools/aot" / payload["exporter"]
-    if payload["exporter"] == "package_fp8_moe_aot.py":
+    if ling_decode:
+        # Import from the verified worker path so the exporter and its class
+        # identity are the same Python type, not the planning-only module.
+        import ling3_decode_package as ling
+        identity, revision, tree = ling.validate_worker_payload(payload)
+        if (_pinned_sparkinfer.REVISION != revision
+                or _pinned_sparkinfer.LOCK_DATA["source_tree_sha256"] != tree):
+            raise ValueError("verified Ling worker pin/tree differs from capture")
+        export_ling_decode(ling, identity, output / "raw")
+    elif payload["exporter"] == "package_fp8_moe_aot.py":
         export_routed(payload["args"], output, payload.get("selected_objects"))
     elif payload["exporter"] == "package_exl3_aot.py":
         export_exl3(payload["args"], output)
@@ -1473,8 +1527,31 @@ def main():
                         help="JSON list of export job groups expected to change; requires --previous")
     parser.add_argument("--backend-cache", type=Path, help="content-addressed lowered-MLIR cache")
     parser.add_argument("--verify-skips", action="store_true", help="run skipped frontends and reject IR drift")
+    parser.add_argument("--ling3-routed-decode", action="store_true",
+                        help="list explicit Ling class capture worker payloads; never a default export group")
+    parser.add_argument("--ling-format", choices=("exl3-k45-mul1", "fp8"))
+    parser.add_argument("--ling-role", choices=("spark", "rtx"))
+    parser.add_argument("--ling-world", type=int)
+    parser.add_argument("--ling-width", type=int)
+    parser.add_argument("--ling-class", choices=("once0-v1", "post10-v1"))
     parser.add_argument("--_worker", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    filters = dict(format=args.ling_format, role=args.ling_role, world=args.ling_world,
+                   width=args.ling_width, activation_class=args.ling_class)
+    if args.ling3_routed_decode:
+        if (not args.list or args.groups or args._worker or args.v4_placement_inputs
+                or args.baseline_source or args.compare_only or args.previous or args.expect):
+            parser.error("Ling routed decode is an explicit candidate --list plan, not a default comparison/publication")
+        lock = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text())
+        try:
+            payloads = ling_decode_source().candidate_worklist(args.output_dir, lock["revision"],
+                                                                lock["source_tree_sha256"], **filters)
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(json.dumps(payloads, indent=2))
+        return 0
+    if any(value is not None for value in filters.values()):
+        parser.error("Ling filter requires --ling3-routed-decode --list")
     if args._worker:
         payload = json.loads(args._worker)
         if payload.get("host_admission"):

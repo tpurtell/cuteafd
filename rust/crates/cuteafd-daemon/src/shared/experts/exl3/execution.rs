@@ -1556,7 +1556,7 @@ mod tests {
             let mut layout = V41Exl3Residency {
                 layer: V41Exl3Layer::Backbone(3), world: 6, rank: 0,
                 codebook: cuteafd_loader::Exl3Codebook::Mcg, ergo_unit_major:false,
-                intermediate_start: 0, experts: geometry.experts as usize, intermediate: 384,
+                ling_slice: None, intermediate_start: 0, experts: geometry.experts as usize, intermediate: 384,
                 tiers: vec![4, 5], projection_counts: vec![], loads: vec![],
                 unit_map: compact.then(|| RankUnits::new(UnitRule::Rotated,
                     geometry.experts as usize, geometry.intermediate as usize, 128, 3, 6, 0)).transpose()?,
@@ -1699,7 +1699,7 @@ mod tests {
             world: 6,
             rank: 0,
             codebook: cuteafd_loader::Exl3Codebook::Mul1, ergo_unit_major:false,
-            intermediate_start: 0,
+            ling_slice: None, intermediate_start: 0,
             experts: geometry.experts as usize,
             intermediate: 384,
             tiers: tiers.to_vec(),

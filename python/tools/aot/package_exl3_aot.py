@@ -1115,6 +1115,22 @@ def init_variant_worker():
     os.setsid()
 
 
+def variant_link_commands(args, raw: Path, destination: Path, requires_routes: bool):
+    """Existing core/sum and packed-route link recipe, shared by opt-in Ling."""
+    commands = [[args.cxx, '-shared', '-fPIC', '-std=c++17',
+        f'-I{args.cuda_include}', str(raw / 'v41_exl3_bridge.cc'),
+        str(raw / 'v41_exl3_core.o'), str(raw / 'v41_exl3_sum.o'),
+        f'-L{args.cuda_libdir}', '-lcudart', f'-L{args.runtime.parent}',
+        '-lcute_dsl_runtime', '-Wl,-z,defs',
+        '-o', str(destination / 'libcuteafd_exl3.so')]]
+    if requires_routes:
+        commands.append([args.cxx, '-shared', '-fPIC', '-std=c++17',
+            f'-I{args.cuda_include}', str(raw / 'routes/v41_exl3_routes.cc'),
+            str(args.cuda_driver), '-Wl,-z,defs',
+            '-o', str(destination / 'routes/libv41_exl3_routes.so')])
+    return commands
+
+
 def compile_variant(payload):
     args, target_compute, raw, width, experts, capacity, topk, dtype, run_options = payload
     _pinned_sparkinfer_module()
@@ -1132,20 +1148,10 @@ def compile_variant(payload):
             raise ValueError('EXL3 worker exported the wrong compute target')
         for label in ('v41_exl3_core', 'v41_exl3_sum'):
             verify_object_target(raw / f'{label}.o', target_compute)
-        core = raw / 'libcuteafd_exl3.so'
-        subprocess.run([args.cxx, '-shared', '-fPIC', '-std=c++17',
-            f'-I{args.cuda_include}', str(raw / 'v41_exl3_bridge.cc'),
-            str(raw / 'v41_exl3_core.o'), str(raw / 'v41_exl3_sum.o'),
-            f'-L{args.cuda_libdir}', '-lcudart', f'-L{args.runtime.parent}',
-            '-lcute_dsl_runtime', '-Wl,-z,defs',
-            '-o', str(core)], check=True)
+        for command in variant_link_commands(args, raw, raw, meta['requires_route_preparation']):
+            subprocess.run(command, check=True)
         runtime_files = ['v41_exl3.json', 'trellis_lut.bin', 'libcuteafd_exl3.so']
         if meta['requires_route_preparation']:
-            routes = raw / 'routes'
-            subprocess.run([args.cxx, '-shared', '-fPIC', '-std=c++17',
-                f'-I{args.cuda_include}', str(routes / 'v41_exl3_routes.cc'),
-                str(args.cuda_driver), '-Wl,-z,defs',
-                '-o', str(routes / 'libv41_exl3_routes.so')], check=True)
             runtime_files += ['routes/v41_exl3_routes.json', 'routes/libv41_exl3_routes.so']
         for name in runtime_files:
             if name.endswith('.so'):

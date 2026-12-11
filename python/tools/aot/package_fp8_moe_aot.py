@@ -27,7 +27,8 @@ Library ABI (``native/shared/include/cuteafd_fp8_moe.h``)::
         words: [0] bytes [version=7, storage, activation, projection]. Storage:
         1 FP8 block128, 2 MXFP4, 4 NVFP4 W4A4, 5 BF16 (no scales).
         Activation: 1 pre-SiLU clamp/BF16 intermediate, 2 post-SiLU clamp/FP32
-        product. Projection: 1 BF16 gate/up and down. All bytes are mandatory.
+        product, 6 unclamped FP32-once product (native FP8, exact +0.0 limit).
+        Projection: 1 BF16 gate/up and down. All bytes are mandatory.
         [1] hidden, [2] slice, [3] experts, [4] top-k,
         [5] intermediate, [6] tp, [7] input dtype (7 = FP8 K32 wire rows, 1 = BF16 rows,
         8 = pre-quantized NVFP4 rows: E2M1 [H/2], E4M3 [H/16], F32 amax, 12 zero bytes),
@@ -77,7 +78,8 @@ ROLE_LAYOUTS = {"coordinator": ("tp1", "tp2")}
 ABI_VERSION = 7
 STORAGE = {"fp8": 1, "mxfp4": 2, "nvfp4a4": 4, "bf16": 5, "mxfp8": 6, "nvfp4dyn": 7}
 REPLY_LAYOUT_STORAGES = (1, 2, 4, 5, 6)
-ACTIVATION = {"silu_bf16_product": 1, "silu_post_clamp_fp32_product": 2, "swigluoai": 3, "situ": 4}
+ACTIVATION = {"silu_bf16_product": 1, "silu_post_clamp_fp32_product": 2, "swigluoai": 3, "situ": 4,
+              "silu_fp32_once": 6}
 PROJECTION = {"bf16": 1}
 ROLE_COMPUTE = {"spark": (12, 1), "coordinator": (12, 0)}
 # Spark ranks take the FP8 K32 wire rows of the expert protocol; coordinator
@@ -543,6 +545,8 @@ def activation_params(activation, weights, alpha, beta, limit) -> tuple[float, f
 
     if not math.isfinite(limit) or limit < 0:
         raise ValueError("SwiGLU limit must be finite and nonnegative")
+    if activation == "silu_fp32_once" and (weights != "fp8" or limit != 0.0 or math.copysign(1.0, limit) != 1.0):
+        raise ValueError("FP32-once requires native FP8 and explicit +0.0 limit")
     # SiTU is the Inkling contract: MXFP8 W8A8 always, NVFP4 only as its dynamic-amax W4A4.
     if (activation == "situ" and weights not in ("mxfp8", "nvfp4")) or (weights == "mxfp8" and activation != "situ"):
         raise ValueError("SiTU is the Inkling expert activation: MXFP8 W8A8 or dynamic-amax NVFP4 W4A4")
@@ -572,6 +576,8 @@ def info_words(g, capacities: list[int], wire: bool, nvfp4_input: bool = False) 
         raise ValueError("SwiGLU limit must be finite and nonnegative")
     if g.kind not in STORAGE or g.activation not in ACTIVATION or g.projection not in PROJECTION:
         raise ValueError("unknown expert storage/activation/projection contract")
+    if g.activation == "silu_fp32_once" and (g.kind != "fp8" or limit != 0):
+        raise ValueError("FP32-once ABI7 requires native FP8 storage and raw +0.0 limit")
     if g.kind == "mxfp4" and g.activation != "silu_bf16_product":
         raise ValueError("MXFP4 supports only the pre-SiLU activation contract")
     if wire and g.weights in ("nvfp4", "bf16"):
@@ -592,6 +598,14 @@ def info_words(g, capacities: list[int], wire: bool, nvfp4_input: bool = False) 
         raise ValueError(f"at most {MAX_CAPACITIES} capacities per package")
     params = [struct.unpack("<I", struct.pack("<f", value))[0] for value in (alpha, beta)]
     return words + [0] * (10 + MAX_CAPACITIES - len(words)) + params
+
+
+def variant_link_command(args, raw: Path, object_root: Path, target: Path, stems):
+    """Existing FP8 bridge/object linker recipe, including exact class decode."""
+    return [args.cxx, "-shared", "-fPIC", "-std=c++17", f"-I{args.cuda_include}", f"-I{object_root}",
+            str(raw / "fp8moe_bridge.cc"), *[str(object_root / f"{stem}.o") for stem in stems],
+            f"-L{args.cuda_libdir}", "-lcudart", f"-L{args.runtime.parent}", "-lcute_dsl_runtime",
+            "-Wl,-z,defs", "-o", str(target)]
 
 
 def build(args: argparse.Namespace) -> None:
@@ -740,10 +754,8 @@ def build(args: argparse.Namespace) -> None:
             (raw / "fp8moe_bridge.cc").write_text(bridge_source(programs, info_words(g, capacities, wire, nvfp4_input)))
             target = stage / layout / LIBRARY
             target.parent.mkdir(parents=True)
-            subprocess.run([args.cxx, "-shared", "-fPIC", "-std=c++17", f"-I{args.cuda_include}", f"-I{object_root}",
-                            str(raw / "fp8moe_bridge.cc"), *[str(object_root / f"{p['stem']}.o") for p in programs],
-                            f"-L{args.cuda_libdir}", "-lcudart", f"-L{args.runtime.parent}", "-lcute_dsl_runtime",
-                            "-Wl,-z,defs", "-o", str(target)], check=True)
+            subprocess.run(variant_link_command(args, raw, object_root, target,
+                            [p["stem"] for p in programs]), check=True)
             manifest["layouts"][layout] = {
                 "tp": tp, "hidden": g.hidden, "slice": g.slice, "experts": g.experts, "top_k": g.top_k,
                 "intermediate": g.intermediate, "swiglu_limit": g.swiglu_limit, "input": kind,

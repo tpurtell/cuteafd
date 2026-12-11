@@ -1058,3 +1058,48 @@ mod tests {
         assert_eq!(stored_slice(2048, 16, 6), Some(384));
     }
 }
+
+/// Exact Ling per-layer/rank bank recipe. This deliberately does not enter
+/// SparkRecipe's legacy installed/serving registry: class attestation and
+/// runtime owners must be implemented before it can authorize launches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LingLayerBankRecipe {
+    pub rule: cuteafd_core::tp_units::UnitRule,
+    pub world: usize,
+    pub layers: Vec<Vec<crate::families::ling3::routed::LingLayerSlice>>,
+    pub rank_layouts: Vec<std::collections::BTreeSet<String>>,
+}
+
+pub fn checkpoint_ling_bank_recipe(checkpoint: &super::Checkpoint, world: usize,
+    layers: &[usize], role: crate::families::ling3::routed::LingRoutedRole)
+    -> anyhow::Result<LingLayerBankRecipe> {
+    use crate::families::ling3::{Ling3Config, routed::*};
+    use super::families::ling3::{routed_catalog_contract, RoutedCatalogFormat};
+    let (_, format, _) = routed_catalog_contract(checkpoint)?;
+    let format = match format {
+        RoutedCatalogFormat::Fp8 => LingRoutedFormat::Fp8,
+        RoutedCatalogFormat::Exl3K4 => LingRoutedFormat::Exl3K45Mul1,
+    };
+    let cfg = Ling3Config::from_hf(&checkpoint.config)?;
+    ling_bank_recipe(&cfg, world, layers, role, format)
+}
+
+fn ling_bank_recipe(cfg: &crate::families::ling3::Ling3Config, world: usize,
+    layers: &[usize], role: crate::families::ling3::routed::LingRoutedRole,
+    format: crate::families::ling3::routed::LingRoutedFormat) -> anyhow::Result<LingLayerBankRecipe> {
+    use anyhow::ensure;
+    use crate::families::ling3::routed::*;
+    ensure!((1..=8).contains(&world) && (role != LingRoutedRole::Rtx || world <= 2)
+        && !layers.is_empty() && layers.windows(2).all(|pair| pair[0] < pair[1]),
+        "invalid Ling hosted layer/role/world");
+    let mut rank_layouts = vec![std::collections::BTreeSet::new(); world];
+    let layer_slices = layers.iter().map(|&layer| {
+        (0..world).map(|rank| {
+            let slice = LingLayerSlice::new(cfg, layer, world, rank)?;
+            rank_layouts[rank].insert(LingBankKey::new(slice, role, format).directory());
+            Ok(slice)
+        }).collect::<anyhow::Result<Vec<_>>>()
+    }).collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(LingLayerBankRecipe { rule: cuteafd_core::tp_units::layer_rule(cfg.moe_intermediate / 128, world),
+        world, layers: layer_slices, rank_layouts })
+}
