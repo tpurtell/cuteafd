@@ -107,6 +107,31 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 meta.get('activation') != 'situ' or meta.get('experts') != 512
                 or meta.get('top_k') != 10 or 4 not in meta['bits'] or meta.get('output_dtype') != 'fp32'):
             raise ValueError(f'ERNIE target EXL3 variant must preserve K4 SiTU and routing geometry: {directory}')
+        variant_fc2 = variant.get('fc2_dtype', 'fp16')
+        meta_fc2 = meta.get('fc2_dtype', 'fp16')
+        if (variant.get('fc2_dtype') == 'fp16' or meta.get('fc2_dtype') == 'fp16'
+                or variant_fc2 != meta_fc2 or meta_fc2 not in ('fp16', 'bf16')):
+            raise ValueError(f'EXL3 variant fc2_dtype mismatch: {directory}')
+        if manifest['geometry'] == 'ergo':
+            if (meta.get('activation') != 'relu2' or meta.get('codebook') != 'mul1'
+                    or meta.get('swiglu_limit') is not None or meta.get('experts') != 256
+                    or meta.get('top_k') != 8 or 4 not in meta['bits']
+                    or meta_fc2 != 'bf16' or meta.get('direct') is not False
+                    or meta.get('input_format', 'bf16') != 'bf16'
+                    or meta.get('activations', 'a16') != 'a16'
+                    or meta.get('row_addresses', False)):
+                raise ValueError(f'Ergo EXL3 variant must preserve ungated packed K4 MUL1 ReLU^2 BF16-FC2 contract: {directory}')
+            buffers = meta.get('buffers')
+            if isinstance(buffers, dict) and buffers:
+                rot = buffers.get('rotation_gate')
+                fc2 = buffers.get('fc2')
+                if (not isinstance(rot, dict) or not isinstance(fc2, dict)
+                        or rot.get('allocation') != 'rotation_gate' or rot.get('dtype') != 'torch.float16'
+                        or fc2.get('allocation') != 'rotation_gate' or fc2.get('dtype') != 'torch.bfloat16'
+                        or fc2.get('bytes', 0) > rot.get('bytes', 0)):
+                    raise ValueError(f'Ergo EXL3 variant must alias BF16 fc2 onto FP16 rotation_gate: {directory}')
+        elif meta_fc2 != 'fp16' or meta.get('activation') == 'relu2':
+            raise ValueError(f'non-Ergo EXL3 variant cannot carry Ergo relu2/bf16 fc2_dtype: {directory}')
         for key in ('capacity', 'intermediate', 'experts', 'top_k', 'output_dtype', 'bits'):
             if meta[key] != variant[key]:
                 raise ValueError(f'EXL3 variant metadata mismatch: {directory}/{key}')
@@ -339,9 +364,11 @@ GEOMETRIES = {
     'hy4': (6144, 2048, 256, 8),
     # ERNIE target latent MoE, K4 MUL1 and SiTU(4,25).
     'ernie55f': (2048, 2048, 512, 10),
+    # Ergo ungated ReLU^2 MoE, K4 MUL1 (empty K5 tier) and BF16 rotated FC2.
+    'ergo': (8192, 4096, 256, 8),
 }
 # Geometries whose published checkpoints ship MUL1 routed experts only (no MCG).
-MUL1_ONLY_GEOMETRIES = frozenset({'hy4f', 'hy4', 'ernie55f'})
+MUL1_ONLY_GEOMETRIES = frozenset({'hy4f', 'hy4', 'ernie55f', 'ergo'})
 CODEBOOKS = ('mcg', 'mul1', 'fitq')
 # MC-FITQ routed experts (K4 t4 / K6 t6 tiers): the GLM 5.3 Flash coordinator
 # and Spark layouts. The kernels run A16 over resident per-expert weights, so
@@ -368,17 +395,24 @@ def even_world(geometry: str, world: int) -> bool:
     return GEOMETRIES[geometry][1] // 128 % world == 0
 # Geometries whose routed experts reply per-expert partials (per-expert output
 # norm): partial replies never merge waves (`Exl3Worker::segments_directory`).
-PARTIAL_REPLY_GEOMETRIES = frozenset({'muse'})
+PARTIAL_REPLY_GEOMETRIES = frozenset({'muse', 'ergo'})
 FP32_REPLY_GEOMETRIES = frozenset({'ernie55f'})
 # SwiGLU clamp per geometry; None is the unclamped SwiGLU (b12x const-expr
 # elides the clamp). DeepSeek clamps at 10.
-SWIGLU_LIMITS = {'glm': None, 'qwen4': None, 'kimik3': None, 'step5': 7.0, 'muse': None, 'ml4': None, 'inkling2': None, 'ernie55f': None}
+SWIGLU_LIMITS = {'glm': None, 'qwen4': None, 'kimik3': None, 'step5': 7.0, 'muse': None, 'ml4': None, 'inkling2': None, 'ernie55f': None, 'ergo': None}
 # Activation per geometry, mirroring cuteafd_core::ExpertGeometry::activation.
-ACTIVATIONS = {'kimik3': 'situ', 'step5': 'silu_post_clamp', 'inkling2': 'situ', 'ernie55f': 'situ'}
+ACTIVATIONS = {'kimik3': 'situ', 'step5': 'silu_post_clamp', 'inkling2': 'situ', 'ernie55f': 'situ', 'ergo': 'relu2'}
+# Rotated FC2 intermediate buffer dtype; omitted when default ('fp16') so
+# non-Ergo manifests stay byte-identical.
+FC2_DTYPES = {'ergo': 'bf16'}
 
 
 def activation(geometry: str) -> str:
     return ACTIVATIONS.get(geometry, 'silu')
+
+
+def fc2_dtype(geometry: str) -> str:
+    return FC2_DTYPES.get(geometry, 'fp16')
 
 
 def swiglu_limit(geometry: str) -> float | None:
@@ -659,6 +693,14 @@ COMPACT_WS_CELLS = {
     # 13.928, m2752 14.319 -> 11.093 / 10.848, m1024 6.792 -> 5.645 / 5.405);
     # m256 keeps 32-row N128 (4.804 -> 4.140 vs 4.136).
     ('glmf', 768): {256: (32, 128), 1024: (64, 192), 2048: (64, 192), 2752: (64, 192), 4096: (64, 192)},
+    # Ergo K4/empty-K5 MUL1 TP6 compact width 768 (appended after existing
+    # width-768 peers so GLM/other fallback lookups remain unchanged): keep
+    # N128 at adverse m1024 (N192 loses ~6.06% uniform: 7.9466 -> 8.4278 ms)
+    # and measured controls at m256 (all-640 N128 6.1795 vs N192 6.4397) and
+    # m2048 (uniform tie 11.7398 vs 11.7368); take firm N192 wins at m2752
+    # (14.9955/15.0115 -> 14.332/14.442) and m4096 (19.7761/20.0246 ->
+    # 19.1403/19.3848).
+    ('ergo', 768): {256: (64, 128), 1024: (64, 128), 2048: (64, 128), 2752: (64, 192), 4096: (64, 192)},
 
 }
 def compact_warp_specialized(geometry: str, role: str, width: int, capacity: int) -> bool:
@@ -896,13 +938,16 @@ SPARK_DECODE_CELLS = {
                                                   tile=(64, 128, 64, 128), blocks_per_sm=2),
     ('step5', 'tp6-width256', (4, 6)): dict(decode_schedule=PURE_EVICT_FIRST,
                                            tile=(64, 128, 64, 128), blocks_per_sm=2),
+    ('ergo', 'tp6-compact-width768', (4, 5)): dict(decode_schedule=PURE_EVICT_FIRST,
+                                                   tile=(64, 128, 64, 128), blocks_per_sm=2),
 }
 
 
 def spark_decode_cell(geometry: str, role: str, profile: str, capacity: int,
                       bits: list[int]) -> dict | None:
     """Measured default decode recipe of a Spark TP6 cell; None keeps the control."""
-    if role != 'spark' or capacity not in (1, 80, 128):
+    valid_capacities = (1, 16, 80, 128) if geometry == 'ergo' else (1, 80, 128)
+    if role != 'spark' or capacity not in valid_capacities:
         return None
     return SPARK_DECODE_CELLS.get((geometry, profile, tuple(bits)))
 
@@ -1115,6 +1160,22 @@ def init_variant_worker():
     os.setsid()
 
 
+def variant_link_commands(args, raw: Path, destination: Path, requires_routes: bool):
+    """Existing core/sum and packed-route link recipe, shared by opt-in Ling."""
+    commands = [[args.cxx, '-shared', '-fPIC', '-std=c++17',
+        f'-I{args.cuda_include}', str(raw / 'v41_exl3_bridge.cc'),
+        str(raw / 'v41_exl3_core.o'), str(raw / 'v41_exl3_sum.o'),
+        f'-L{args.cuda_libdir}', '-lcudart', f'-L{args.runtime.parent}',
+        '-lcute_dsl_runtime', '-Wl,-z,defs',
+        '-o', str(destination / 'libcuteafd_exl3.so')]]
+    if requires_routes:
+        commands.append([args.cxx, '-shared', '-fPIC', '-std=c++17',
+            f'-I{args.cuda_include}', str(raw / 'routes/v41_exl3_routes.cc'),
+            str(args.cuda_driver), '-Wl,-z,defs',
+            '-o', str(destination / 'routes/libv41_exl3_routes.so')])
+    return commands
+
+
 def compile_variant(payload):
     args, target_compute, raw, width, experts, capacity, topk, dtype, run_options = payload
     _pinned_sparkinfer_module()
@@ -1127,25 +1188,17 @@ def compile_variant(payload):
     with export_slot():
         if torch.cuda.get_device_capability(0) != tuple(target_compute):
             raise ValueError(f'EXL3 worker cannot target {target_compute}')
-        meta = export(raw, width, experts, capacity, tuple(args.bits), 'auto', topk, dtype, **run_options)
+        export_options = dict(run_options)
+        routing = export_options.pop('routing', 'auto')
+        meta = export(raw, width, experts, capacity, tuple(args.bits), routing, topk, dtype, **export_options)
         if meta['compute'] != list(target_compute):
             raise ValueError('EXL3 worker exported the wrong compute target')
         for label in ('v41_exl3_core', 'v41_exl3_sum'):
             verify_object_target(raw / f'{label}.o', target_compute)
-        core = raw / 'libcuteafd_exl3.so'
-        subprocess.run([args.cxx, '-shared', '-fPIC', '-std=c++17',
-            f'-I{args.cuda_include}', str(raw / 'v41_exl3_bridge.cc'),
-            str(raw / 'v41_exl3_core.o'), str(raw / 'v41_exl3_sum.o'),
-            f'-L{args.cuda_libdir}', '-lcudart', f'-L{args.runtime.parent}',
-            '-lcute_dsl_runtime', '-Wl,-z,defs',
-            '-o', str(core)], check=True)
+        for command in variant_link_commands(args, raw, raw, meta['requires_route_preparation']):
+            subprocess.run(command, check=True)
         runtime_files = ['v41_exl3.json', 'trellis_lut.bin', 'libcuteafd_exl3.so']
         if meta['requires_route_preparation']:
-            routes = raw / 'routes'
-            subprocess.run([args.cxx, '-shared', '-fPIC', '-std=c++17',
-                f'-I{args.cuda_include}', str(routes / 'v41_exl3_routes.cc'),
-                str(args.cuda_driver), '-Wl,-z,defs',
-                '-o', str(routes / 'libv41_exl3_routes.so')], check=True)
             runtime_files += ['routes/v41_exl3_routes.json', 'routes/libv41_exl3_routes.so']
         for name in runtime_files:
             if name.endswith('.so'):
@@ -1319,6 +1372,10 @@ def build(args: argparse.Namespace) -> None:
                     options['codebook'] = codebook
                 if activation(geometry) != 'silu':
                     options['activation'] = activation(geometry)
+                if fc2_dtype(geometry) != 'fp16':
+                    options['fc2_dtype'] = fc2_dtype(geometry)
+                if geometry == 'ergo':
+                    options['routing'] = 'packed'
                 if tile is not None:
                     options['tile'] = tile
                 options['hidden'] = hidden
@@ -1403,7 +1460,7 @@ def build(args: argparse.Namespace) -> None:
                     shutil.copy2(source / name, target)
                 variant = {'directory': directory, **{key: meta[key] for key in
                     ('capacity', 'intermediate', 'experts', 'top_k', 'output_dtype', 'bits', 'blocks_per_sm')}}
-                for key in ('descriptor_rows', 'native_info_version', 'codebook'):
+                for key in ('descriptor_rows', 'native_info_version', 'codebook', 'fc2_dtype'):
                     if key in meta:
                         variant[key] = meta[key]
                 if 'tile' in meta:

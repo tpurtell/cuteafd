@@ -109,6 +109,19 @@ def write_bridge(output: Path, manifest: dict) -> None:
         'if (!out || words != 16) return int(cudaErrorInvalidValue);',
         'const uint32_t info[16] = {' + ','.join(map(str, info)) + '};',
         'for (int i = 0; i < 16; ++i) out[i] = info[i]; return 0; }']
+    if 'ling_class' in manifest:
+        from ling3_decode_package import LingDecodeIdentity, validate_export_descriptor
+        descriptor = manifest['ling_class']
+        identity = LingDecodeIdentity(**{k: descriptor[k] for k in
+            ('format', 'role', 'world', 'width', 'activation_class')})
+        validate_export_descriptor(identity, manifest)
+        words = identity.native_words()
+        if identity.format != 'exl3-k45-mul1':
+            raise ValueError('not a Ling EXL3 bridge class')
+        lines += ['extern "C" int cuteafd_exl3_class_info_v1(uint32_t* out, uint32_t words) {',
+            'if (!out || words != 8) return int(cudaErrorInvalidValue);',
+            'const uint32_t info[8] = {' + ','.join(map(str, words)) + '};',
+            'for (int i = 0; i < 8; ++i) out[i] = info[i]; return 0; }']
     (output / 'v41_exl3_bridge.cc').write_text('\n'.join(lines) + '\n')
 
 
@@ -176,6 +189,78 @@ def segment_buffer_layouts(geometry: dict) -> tuple[dict, list[dict], int]:
     return layouts, regions, offset
 
 
+def collect_buffer_layouts(buffers, *, fc2_dtype: str = "fp16") -> dict:
+    """Serialize MixedTrellisBuffers fields and validate explicit allocation_owners aliases.
+
+    Consumes the optional ``allocation_owners`` property (used when a view such as
+    BF16 ``fc2`` shares a differently typed direct owner such as FP16
+    ``rotation_gate``) while preserving object-id aliasing for same-object views.
+    """
+    explicit_owners = getattr(buffers, "allocation_owners", None)
+    if explicit_owners is None:
+        explicit_owners = {}
+    elif not isinstance(explicit_owners, dict):
+        raise ValueError("MixedTrellisBuffers.allocation_owners must be a dict or None")
+    raw_fields = [field for field in fields(buffers) if field.name != "ws_a8_contract"]
+    field_names = {field.name for field in raw_fields}
+    unknown = sorted(set(explicit_owners) - field_names)
+    if unknown:
+        raise ValueError(f"allocation_owners names unknown buffer field(s): {unknown}")
+    layouts = {}
+    owners = {}
+    for field in raw_fields:
+        value = getattr(buffers, field.name)
+        byte_size = value.numel() * value.element_size()
+        if field.name in explicit_owners:
+            owner = explicit_owners[field.name]
+            if not isinstance(owner, str) or owner not in layouts:
+                raise ValueError(
+                    f"allocation_owners[{field.name!r}]={owner!r} must reference an already-registered owner"
+                )
+            owner_spec = layouts[owner]
+            if owner_spec["allocation"] != owner:
+                raise ValueError(
+                    f"allocation_owners[{field.name!r}]={owner!r} must name a direct allocation owner"
+                )
+            if owner_spec["zero_on_create"]:
+                raise ValueError(
+                    f"allocation_owners[{field.name!r}]={owner!r} cannot alias a zero_on_create owner"
+                )
+            if byte_size > owner_spec["bytes"]:
+                raise ValueError(
+                    f"aliased buffer {field.name!r} ({byte_size} B) exceeds owner {owner!r} ({owner_spec['bytes']} B)"
+                )
+        else:
+            owner = owners.setdefault(id(value), field.name)
+        layouts[field.name] = {
+            "shape": list(value.shape),
+            "dtype": str(value.dtype),
+            "bytes": byte_size,
+            "allocation": owner,
+            "zero_on_create": field.name == "workspace",
+        }
+    if fc2_dtype == "bf16":
+        rot = layouts.get("rotation_gate")
+        fc2 = layouts.get("fc2")
+        if rot is None or fc2 is None:
+            raise ValueError("fc2_dtype='bf16' requires rotation_gate and fc2 buffers")
+        if rot["allocation"] != "rotation_gate" or rot["dtype"] != "torch.float16":
+            raise ValueError(
+                f"fc2_dtype='bf16' requires FP16 direct owner rotation_gate, got {rot!r}"
+            )
+        if fc2["dtype"] != "torch.bfloat16" or fc2["allocation"] != "rotation_gate":
+            raise ValueError(
+                f"fc2_dtype='bf16' requires BF16 fc2 aliased to rotation_gate, got {fc2!r}"
+            )
+        if fc2["bytes"] > rot["bytes"]:
+            raise ValueError(
+                f"fc2_dtype='bf16' fc2 ({fc2['bytes']} B) exceeds rotation_gate ({rot['bytes']} B)"
+            )
+    elif fc2_dtype != "fp16":
+        raise ValueError(f"unsupported EXL3 fc2_dtype: {fc2_dtype!r}")
+    return layouts
+
+
 def export(output: Path, intermediate: int, experts: int, capacity: int,
            bits: tuple[int, ...], routing: str, topk: int = 6, output_dtype: str = "bf16",
            blocks_per_sm: int | None = None,
@@ -186,7 +271,21 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
            ws_dynamic_tiles: bool = False, decode_schedule: str | None = None,
            compile_only: bool = False, activation: str = "silu",
            compact_weights: bool = False, row_addresses: bool = False,
-           codebook: str = "mcg", activations: str = "a16") -> dict:
+           codebook: str = "mcg", activations: str = "a16",
+           ling_identity=None, fc2_dtype: str = "fp16") -> dict:
+    if ling_identity is not None:
+        from ling3_decode_package import LingDecodeIdentity
+        if not isinstance(ling_identity, LingDecodeIdentity):
+            raise ValueError("Ling EXL3 requires a typed decode identity")
+        actual = dict(hidden=hidden, intermediate=intermediate, experts=experts, topk=topk,
+                      bits=bits, capacity=capacity, routing=routing, route_block=route_block,
+                      output_dtype=output_dtype, tile=tile, activation=activation,
+                      swiglu_limit=swiglu_limit, codebook=codebook)
+        if (actual != ling_identity.exl3_options() or activations != "a16" or fc2_dtype != "fp16" or any((token_major_rotation,
+                warp_specialized, wire_input, ws_dynamic_tiles, compact_weights, row_addresses))
+                or ws_input_stages is not None or decode_schedule is not None
+                or blocks_per_sm is not None):
+            raise ValueError("Ling FIXED64 decode options differ from explicit class")
     if codebook not in ("mcg", "mul1", "fitq"):
         raise ValueError("EXL3 codebook must be mcg, mul1 or fitq")
     # FITQ WS A8 (#490): INT8 activations into the fused direct-reduce FC2, for
@@ -221,12 +320,25 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     # decode over more rows once many rows share an expert (large prefill).
     if compact_weights and len(bits) != 2:
         raise ValueError("compact weights require a disjoint two-tier export")
-    if activation not in ("silu", "situ", "silu_post_clamp"):
-        raise ValueError("EXL3 activation must be silu, situ or silu_post_clamp")
+    if activation not in ("silu", "situ", "silu_post_clamp", "relu2"):
+        raise ValueError("EXL3 activation must be silu, situ, silu_post_clamp or relu2")
     if activation == "situ" and swiglu_limit is not None:
         raise ValueError("Situ does not use a SwiGLU clamp")
     if activation == "silu_post_clamp" and swiglu_limit is None:
         raise ValueError("silu_post_clamp bounds SiLU at a positive SwiGLU limit")
+    if activation == "relu2":
+        if swiglu_limit is not None:
+            raise ValueError("relu2 does not use a SwiGLU clamp")
+        if codebook not in ("mcg", "mul1"):
+            raise ValueError("relu2 EXL3 exports require mcg or mul1 codebook")
+        if activations != "a16" or row_addresses or wire_input or routing == "direct" or token_major_rotation:
+            raise ValueError("relu2 EXL3 exports require packed A16 BF16-input routing without row_addresses, wire_input or token_major_rotation")
+    if fc2_dtype not in ("fp16", "bf16"):
+        raise ValueError("EXL3 fc2_dtype must be fp16 or bf16")
+    if fc2_dtype == "bf16":
+        if (activation != "relu2" or activations != "a16" or row_addresses or wire_input
+                or routing == "direct" or codebook not in ("mcg", "mul1")):
+            raise ValueError("EXL3 fc2_dtype='bf16' requires packed A16 BF16-input relu2 exports with mcg or mul1 codebook")
     if route_block not in (8, 16, 32, 64):
         raise ValueError("EXL3 route block must be 8, 16, 32 or 64 rows")
     # Token-major input rotation reads each token's input block once for all of
@@ -264,6 +376,9 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         raise ValueError("a decode schedule applies to cooperative exports only")
     # Disk-loaded B12x executors omit the compiler IR required by export_to_c.
     os.environ["B12X_COMPILE_DISK_CACHE"] = "0"
+    if ling_identity is not None:
+        from b12x._lib.aot_target import describe_target
+        props = describe_target(tuple(ling_identity.compute))
     import torch
     from b12x.moe._shared.kernels.w4a16.host import route_pack_capacity
     from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
@@ -284,9 +399,15 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     # Whole H128 rotation blocks on both projection axes.
     if hidden < 128 or hidden % 128 or intermediate < 128 or intermediate % 128:
         raise ValueError("EXL3 hidden and intermediate must be positive multiples of 128")
-    props = torch.cuda.get_device_properties(0)
+    if ling_identity is None:
+        props = torch.cuda.get_device_properties(0)
+    elif torch.cuda.is_initialized():
+        # The opt-in target is already configured before native imports.
+        raise RuntimeError("Ling EXL3 offline target has initialized CUDA")
     if (props.major, props.minor) not in ((12, 0), (12, 1)):
         raise ValueError("V4.1 export requires native SM120 or SM121")
+    if ling_identity is not None and [props.major, props.minor] != ling_identity.compute:
+        raise ValueError("Ling EXL3 target does not match package role")
     workspace_sms = EXL3_AOT_MAX_SMS[(props.major, props.minor)]
     if props.multi_processor_count > workspace_sms:
         raise ValueError("EXL3 device exceeds the declared AOT workspace SM capacity")
@@ -295,6 +416,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         direct = routing == "direct"
     if row_addresses:
         direct = False
+    if activation == "relu2" and direct:
+        raise ValueError("relu2 EXL3 exports forbid direct top-k routing; use packed routing")
     block_m = 8 if direct else route_block
     route_slots = capacity * topk if direct else route_pack_capacity(capacity * topk, block_m, experts, topk=topk)[1]
     route_blocks = route_slots if direct else (route_slots + block_m - 1) // block_m
@@ -310,6 +433,10 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         route_ids_dtype=torch.int32)
     if activation != "silu":
         options["activation"] = activation
+    if ling_identity is not None:
+        options["ling_fixed64"] = True
+    if fc2_dtype != "fp16":
+        options["fc2_dtype"] = fc2_dtype
     rotation = {"token_major_rotation": True} if token_major_rotation and not direct else {}
     if warp_specialized and not direct:
         rotation = {"warp_specialized": True}
@@ -350,24 +477,13 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         launch, device=torch.device("meta"), sms=workspace_sms)
     lut_bytes = launch.trellis_lut.contiguous().view(torch.uint8).cpu().numpy().tobytes()
     (output / 'trellis_lut.bin').write_bytes(lut_bytes)
-    layouts = {}
-    owners = {}
     segment_geometry = dict(rows=capacity, maximum=capacity, hidden=hidden,
                             intermediate=intermediate, topk=topk, experts=experts,
                             block=block_m, max_m_blocks=route_blocks, sms=workspace_sms)
     if row_addresses:
         layouts, segment_regions, segment_bytes = segment_buffer_layouts(segment_geometry)
-    for field in (() if row_addresses else fields(buffers)):
-        # ws_a8_contract is host-only FITQ WS A8 metadata, not a device tensor;
-        # keep every other field strict so an unexpected None still fails closed.
-        if field.name == "ws_a8_contract":
-            continue
-        value = getattr(buffers, field.name)
-        address = id(value)
-        owner = owners.setdefault(address, field.name)
-        layouts[field.name] = {"shape": list(value.shape), "dtype": str(value.dtype),
-            "bytes": value.numel() * value.element_size(), "allocation": owner,
-            "zero_on_create": field.name == "workspace"}
+    else:
+        layouts = collect_buffer_layouts(buffers, fc2_dtype=fc2_dtype)
     # The mixed executor's Python buffers cover exact live-capacity routes,
     # while the precompiled route packer rounds token capacity to its bucket.
     # Its initialization kernels write that entire bucket, including padding.
@@ -409,6 +525,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         manifest["fitq_ws_a8"] = fitq_ws_a8_record(launch, buffers, layouts)
     if activation != "silu":
         manifest["activation"] = activation
+    if fc2_dtype != "fp16":
+        manifest["fc2_dtype"] = fc2_dtype
     if experts > 512:
         manifest["descriptor_bits"] = 10
     if block_m != 8:
@@ -426,6 +544,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         manifest["token_major_rotation"] = True
     if getattr(launch, "decode_schedule", None) is not None:
         manifest["decode_schedule"] = launch.decode_schedule
+    if ling_identity is not None:
+        manifest["ling_class"] = ling_identity.identity()
     write_bridge(output, manifest)
     if row_addresses:
         bindings = {'rotation_input_ptr': 'input', 'output_ptr': 'output', 'fc2_ptr': 'fc2'}
@@ -458,7 +578,9 @@ def main() -> None:
     parser.add_argument("--topk", type=int, choices=range(1, 17), metavar="1..16", default=6)
     parser.add_argument("--swiglu-limit", default="10",
                         help="SwiGLU clamp limit, or none for an unclamped SwiGLU (GLM)")
-    parser.add_argument("--activation", choices=("silu", "situ", "silu_post_clamp"), default="silu")
+    parser.add_argument("--activation", choices=("silu", "situ", "silu_post_clamp", "relu2"), default="silu")
+    parser.add_argument("--fc2-dtype", choices=("fp16", "bf16"), default="fp16",
+                        help="Rotated FC2 intermediate buffer dtype (default: fp16; bf16 for ungated relu2 partial-reply exports)")
     parser.add_argument("--output-dtype", choices=("bf16", "fp32"), default="bf16")
     parser.add_argument("--blocks-per-sm", type=int, choices=(1, 2), help="Offline residency override; default uses B12x policy")
     parser.add_argument("--route-block", type=int, choices=(8, 16, 32, 64), default=8,
@@ -503,7 +625,7 @@ def main() -> None:
            activation=args.activation,
            decode_schedule=args.decode_schedule, compact_weights=args.compact_weights,
            row_addresses=args.row_addresses, codebook=args.codebook,
-           activations=args.activations)
+           activations=args.activations, fc2_dtype=args.fc2_dtype)
     if torch.cuda.is_initialized():
         raise RuntimeError("offline EXL3 export initialized CUDA")
 

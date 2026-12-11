@@ -223,7 +223,7 @@ def main():
     parser.add_argument('--repeats', type=int, default=5)
     parser.add_argument('--nonce-seed', type=int, default=2026090801, help='glmrt v9 used 2026090801')
     parser.add_argument('--tokenizer', type=Path, help='tokenizer.json for the nonces (default: the model in HF_HOME)')
-    parser.add_argument('--tokenizer-model', default='wrldsuksgo2mars/GLM-5.3-EXL3-K4-v1')
+    parser.add_argument('--tokenizer-model', default='wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC')
     parser.add_argument('--timing', choices=['stream', 'server'], default='stream')
     parser.add_argument('--case', action='append', choices=[c[0] for c in CASES], help='run only these cases')
     parser.add_argument('--warmup', type=int, default=0, help='untimed requests (hello) before the corpus')

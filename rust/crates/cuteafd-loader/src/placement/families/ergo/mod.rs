@@ -633,6 +633,209 @@ pub fn owner_bytes(
     })
 }
 
+fn validate_grouped_exl3_manifests(
+    manifests: &[serde_json::Value],
+    extent: cuteafd_core::OwnerExtent,
+) -> Result<()> {
+    let geometry = cuteafd_core::ExpertGeometry::ERGO;
+    let expected = cuteafd_core::Exl3RowPolicy::for_geometry(geometry)
+        .capacities(extent.capacity as usize)?;
+    ensure!(
+        manifests.len() == expected.len(),
+        "Ergo grouped EXL3 owner requires {} capacity manifests ({expected:?}), got {}",
+        expected.len(),
+        manifests.len()
+    );
+    let mut width = None;
+    for (manifest, &cap) in manifests.iter().zip(&expected) {
+        let intermediate = manifest["intermediate"]
+            .as_u64()
+            .context("Ergo grouped EXL3 manifest lacks intermediate")?;
+        ensure!(
+            manifest["schema"] == "cuteafd.v41-exl3-aot.v1"
+                && manifest["output_dtype"] == "bf16"
+                && manifest["hidden"] == u64::from(geometry.hidden)
+                && manifest["experts"] == u64::from(geometry.experts)
+                && manifest["top_k"] == u64::from(geometry.topk)
+                && manifest["capacity"] == u64::from(cap)
+                && manifest["activation"] == "relu2"
+                && manifest["fc2_dtype"] == "bf16"
+                && manifest["codebook"] == "mul1"
+                && manifest["bits"] == serde_json::json!([4, 5])
+                && manifest["direct"] == false
+                && manifest.get("row_addresses").is_none_or(|v| v == false)
+                && manifest.get("input_format").is_none_or(|v| v == "bf16")
+                && manifest["descriptor_rows"] == 7
+                && manifest["native_info_version"] == 3
+                && intermediate > 0
+                && intermediate <= u64::from(geometry.intermediate)
+                && intermediate % 128 == 0
+                && width.is_none_or(|w| w == intermediate),
+            "Ergo grouped EXL3 manifest does not match packed ReLU^2 BF16-FC2 K45 MUL1 contract"
+        );
+        let expected_fc2 = u64::from(cap)
+            .checked_mul(u64::from(geometry.topk))
+            .and_then(|slots| slots.checked_mul(u64::from(geometry.hidden)))
+            .and_then(|elems| elems.checked_mul(2))
+            .context("Ergo grouped EXL3 fc2 size overflow")?;
+        let fc2 = manifest["buffers"]
+            .get("fc2")
+            .context("Ergo grouped EXL3 manifest lacks fc2 buffer")?;
+        let rot = manifest["buffers"]
+            .get("rotation_gate")
+            .context("Ergo grouped EXL3 manifest lacks rotation_gate owner")?;
+        let fc2_bytes = fc2["bytes"]
+            .as_u64()
+            .context("Ergo grouped EXL3 manifest fc2 lacks bytes")?;
+        let rot_bytes = rot["bytes"]
+            .as_u64()
+            .context("Ergo grouped EXL3 manifest rotation_gate lacks bytes")?;
+        ensure!(
+            fc2["dtype"] == "torch.bfloat16"
+                && fc2["allocation"] == "rotation_gate"
+                && fc2["zero_on_create"] == false
+                && rot["dtype"] == "torch.float16"
+                && rot["allocation"] == "rotation_gate"
+                && rot["zero_on_create"] == false
+                && fc2_bytes == expected_fc2
+                && fc2_bytes <= rot_bytes,
+            "Ergo grouped EXL3 manifest requires BF16 fc2 aliasing direct FP16 rotation_gate owner"
+        );
+        width = Some(intermediate);
+    }
+    Ok(())
+}
+
+/// Manifest-driven physical owner bytes for Ergo Spark grouped EXL3 (`ERGO_SPARK_EXL3=grouped`).
+///
+/// Charges `Exl3WorkspaceLayout::from_manifests(..., fp8_k32=true, PartialReplies)` once
+/// (zero double-charge of BF16 `fc2` aliasing FP16 `rotation_gate`, omits unused `output`),
+/// exact EXL3 device I/O (`hidden` FP8-K32 + `ids` + `weights`), exact checked rotated
+/// partial epilogue device/pinned owners ([`crate::serving_capacity::ErgoPartialOwners`]),
+/// and exact per-queued-unit route staging — zero `other_bytes`, zero arbitrary margins.
+pub fn grouped_exl3_owner_bytes(
+    manifests: &[serde_json::Value],
+    extent: cuteafd_core::OwnerExtent,
+) -> Result<cuteafd_core::OwnerBytes> {
+    validate_grouped_exl3_manifests(manifests, extent)?;
+    let geometry = cuteafd_core::ExpertGeometry::ERGO;
+    let layout = crate::serving_capacity::Exl3WorkspaceLayout::from_manifests(
+        manifests,
+        true,
+        crate::serving_capacity::Exl3Epilogue::PartialReplies,
+    )?;
+    let scratch = layout.bytes()?;
+    let partial = crate::serving_capacity::ErgoPartialOwners::new(
+        extent.capacity,
+        extent.buffered_units,
+    )?;
+    let wire_row = cuteafd_core::SparkIngress::Fp8K32.request_row_bytes(geometry.hidden as usize) as u64;
+    let route_row = u64::from(geometry.topk) * 8;
+    let io_planes = u64::from(extent.capacity)
+        .checked_mul(wire_row + route_row)
+        .and_then(|bytes| bytes.checked_add(partial.device_bytes().ok()?))
+        .context("Ergo grouped EXL3 owner I/O overflow")?;
+    let pinned_staging = u64::from(extent.staging_rows)
+        .checked_mul(route_row)
+        .and_then(|bytes| bytes.checked_add(partial.pinned_bytes_per_unit().ok()?))
+        .context("Ergo grouped EXL3 owner pinned staging overflow")?;
+    Ok(cuteafd_core::OwnerBytes {
+        scratch,
+        io: io_planes,
+        pinned_staging,
+    })
+}
+
+/// Complete named physical allocations (and non-owning alias views) for one Ergo
+/// Spark grouped EXL3 execution owner (decode lane or prefill owner).
+pub fn grouped_exl3_allocations(
+    prefix: &str,
+    manifests: &[serde_json::Value],
+    extent: cuteafd_core::OwnerExtent,
+    device: crate::placement::planner::Location,
+    pinned: crate::placement::planner::Location,
+    lifetime: crate::placement::planner::Lifetime,
+) -> Result<Vec<crate::placement::planner::Allocation>> {
+    use crate::placement::planner::Allocation;
+    validate_grouped_exl3_manifests(manifests, extent)?;
+    let geometry = cuteafd_core::ExpertGeometry::ERGO;
+    let layout = crate::serving_capacity::Exl3WorkspaceLayout::from_manifests(
+        manifests,
+        true,
+        crate::serving_capacity::Exl3Epilogue::PartialReplies,
+    )?;
+    let partial = crate::serving_capacity::ErgoPartialOwners::new(
+        extent.capacity,
+        extent.buffered_units,
+    )?;
+    let wire_row = cuteafd_core::SparkIngress::Fp8K32.request_row_bytes(geometry.hidden as usize) as u64;
+    let route_row = u64::from(geometry.topk) * 8;
+    let mut allocations = layout.allocations(prefix, device, lifetime);
+    allocations.extend(partial.allocations(prefix, device, pinned, lifetime)?);
+    let own = |name: &str, location, bytes| {
+        Allocation::buffer(
+            format!("{prefix}.{name}"),
+            location,
+            bytes,
+            lifetime,
+            Category::Workspace,
+            "Ergo grouped EXL3 Spark owner I/O",
+        )
+    };
+    allocations.push(own("expert_hidden", device, u64::from(extent.capacity) * wire_row));
+    allocations.push(own("expert_routes", device, u64::from(extent.capacity) * route_row));
+    allocations.push(own(
+        "expert_route_staging",
+        pinned,
+        u64::from(extent.staging_rows) * u64::from(extent.buffered_units) * route_row,
+    ));
+    Ok(allocations)
+}
+
+/// Manifest-driven Ergo Spark grouped owner bytes from a provided SM121
+/// package census slice, if present for `world`.
+pub fn grouped_exl3_census_owner_bytes_from(
+    census: &[serde_json::Value],
+    world: usize,
+    extent: cuteafd_core::OwnerExtent,
+) -> Result<Option<cuteafd_core::OwnerBytes>> {
+    let geometry = cuteafd_core::ExpertGeometry::ERGO;
+    let expected = cuteafd_core::Exl3RowPolicy::for_geometry(geometry)
+        .capacities(extent.capacity as usize)?;
+    let Some(row) = census.iter().find(|row| {
+        row["family"] == "ergo" && row["world"].as_u64() == Some(world as u64)
+    }) else {
+        return Ok(None);
+    };
+    let all = row["manifests"]
+        .as_array()
+        .context("Ergo EXL3 census row lacks manifests")?;
+    let selected = expected
+        .iter()
+        .map(|&cap| {
+            all.iter()
+                .find(|m| m["capacity"].as_u64() == Some(u64::from(cap)))
+                .cloned()
+                .with_context(|| format!("Ergo EXL3 census lacks capacity m{cap}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(grouped_exl3_owner_bytes(&selected, extent)?))
+}
+
+/// Manifest-driven Ergo Spark grouped owner bytes from the committed SM121
+/// package census, if present for `world` (`None` until the Batch #15 export
+/// populates `spark_slot_census.json`).
+pub fn grouped_exl3_census_owner_bytes(
+    world: usize,
+    extent: cuteafd_core::OwnerExtent,
+) -> Result<Option<cuteafd_core::OwnerBytes>> {
+    grouped_exl3_census_owner_bytes_from(
+        crate::plan::layout::spark_slots::exl3_census(),
+        world,
+        extent,
+    )
+}
+
 #[cfg(test)]
 mod runtime_geometry_tests {
     use super::*;
@@ -685,6 +888,91 @@ mod runtime_geometry_tests {
             compiled:2752,staging_rows:2752,buffered_units:1};
         assert_eq!(io.intake,owner_bytes(false,4,extent)?.io);
         assert_eq!(io.intake,2752*(8192*33/32+8*4+4));
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_exl3_owner_bytes_and_allocations_match_single_owner_contract() -> Result<()> {
+        let make_manifest = |cap: u32| {
+            let rot = u64::from(cap) * 8 * 8192 * 2;
+            serde_json::json!({
+                "schema": "cuteafd.v41-exl3-aot.v1",
+                "output_dtype": "bf16",
+                "sparkinfer_revision": "test",
+                "hidden": 8192,
+                "intermediate": 768,
+                "experts": 256,
+                "capacity": cap,
+                "top_k": 8,
+                "bits": [4, 5],
+                "codebook": "mul1",
+                "activation": "relu2",
+                "fc2_dtype": "bf16",
+                "direct": false,
+                "sms": 48,
+                "blocks_per_sm": 2,
+                "descriptor_rows": 7,
+                "native_info_version": 3,
+                "trellis_lut": {"bytes": 16},
+                "buffers": {
+                    "rotation_gate": {"bytes": rot, "allocation": "rotation_gate", "dtype": "torch.float16", "zero_on_create": false},
+                    "fc2": {"bytes": rot, "allocation": "rotation_gate", "dtype": "torch.bfloat16", "zero_on_create": false},
+                    "output": {"bytes": u64::from(cap) * 8192 * 2, "allocation": "output", "dtype": "torch.bfloat16", "zero_on_create": false}
+                }
+            })
+        };
+        let decode_extent = cuteafd_core::OwnerExtent {
+            owner: cuteafd_core::ExecutionOwner::Decode(0),
+            capacity: 64,
+            compiled: 80,
+            staging_rows: 64,
+            buffered_units: 1,
+        };
+        let decode_manifests = [1, 16, 80].map(make_manifest);
+        let decode_bytes = grouped_exl3_owner_bytes(&decode_manifests, decode_extent)?;
+        let dev_loc = crate::placement::planner::Location {
+            device: crate::placement::planner::Device::Spark(0),
+            domain: crate::placement::planner::Domain::Managed,
+        };
+        let pin_loc = crate::placement::planner::Location::PINNED;
+        let decode_allocs = grouped_exl3_allocations(
+            "spark0.decode", &decode_manifests, decode_extent, dev_loc, pin_loc,
+            crate::placement::planner::Lifetime::RESIDENT,
+        )?;
+        let owned_dev: u64 = decode_allocs.iter().filter(|a| a.view.is_none() && a.location == dev_loc).map(|a| a.bytes).sum();
+        let owned_pin: u64 = decode_allocs.iter().filter(|a| a.view.is_none() && a.location == pin_loc).map(|a| a.bytes).sum();
+        assert_eq!(owned_dev, decode_bytes.scratch + decode_bytes.io);
+        assert_eq!(owned_pin, decode_bytes.pinned_staging * u64::from(decode_extent.buffered_units));
+        // fc2 is a non-owning view of shared.rotation_gate, never double-charged; output omitted.
+        assert!(decode_allocs.iter().any(|a| a.id.ends_with(".view.fc2") && a.view.as_ref().is_some_and(|v| v.backing == "spark0.decode.shared.rotation_gate")));
+        assert!(decode_allocs.iter().all(|a| !a.id.contains("output")));
+
+        // Prefill phase (3 buffered units) has independent per-slot status/staging.
+        let prefill_extent = cuteafd_core::OwnerExtent {
+            owner: cuteafd_core::ExecutionOwner::Prefill,
+            capacity: 2752,
+            compiled: 2752,
+            staging_rows: 2752,
+            buffered_units: 3,
+        };
+        let prefill_manifests = [1, 16, 80, 128, 256, 1024, 2048, 2752].map(make_manifest);
+        let prefill_bytes = grouped_exl3_owner_bytes(&prefill_manifests, prefill_extent)?;
+        let prefill_allocs = grouped_exl3_allocations(
+            "spark0.prefill", &prefill_manifests, prefill_extent, dev_loc, pin_loc,
+            crate::placement::planner::Lifetime::RESIDENT,
+        )?;
+        let prefill_dev: u64 = prefill_allocs.iter().filter(|a| a.view.is_none() && a.location == dev_loc).map(|a| a.bytes).sum();
+        let prefill_pin: u64 = prefill_allocs.iter().filter(|a| a.view.is_none() && a.location == pin_loc).map(|a| a.bytes).sum();
+        assert_eq!(prefill_dev, prefill_bytes.scratch + prefill_bytes.io);
+        assert_eq!(prefill_pin, prefill_bytes.pinned_staging * u64::from(prefill_extent.buffered_units));
+
+        // Missing fc2_dtype or empty buffers refused.
+        let mut bad = decode_manifests.clone();
+        bad[0].as_object_mut().unwrap().remove("fc2_dtype");
+        assert!(grouped_exl3_owner_bytes(&bad, decode_extent).is_err());
+        let mut empty_bufs = decode_manifests.clone();
+        empty_bufs[0]["buffers"] = serde_json::json!({});
+        assert!(grouped_exl3_owner_bytes(&empty_bufs, decode_extent).is_err());
         Ok(())
     }
 }

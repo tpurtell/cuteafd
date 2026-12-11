@@ -93,31 +93,41 @@ def test_cancel_drains_mock_subprocess_descendant(tmp_path):
                 runs.run([sys.executable,"-c","raise AssertionError"],env={},log=log,timeout=1)
 
 
-@pytest.mark.parametrize("workers", [1,2])
+@pytest.mark.parametrize("workers", [1, 2])
 def test_publish_scheduler_orders_catalog_and_bounds_workers(tmp_path, monkeypatch, workers):
-    jobs = [("programs","main.py",["--geometry","x"]),("other","package.py",[])]
-    monkeypatch.setattr(publisher,"admitted_placement_workers",lambda requested: workers)
-    monkeypatch.setattr(publisher,"source_hashes",lambda *args:{})
-    monkeypatch.setattr(publisher,"require_job_specs",lambda: None)
-    monkeypatch.setattr(publisher,"export_jobs",lambda: jobs)
-    monkeypatch.setattr(publisher,"pmul_inputs",lambda:{})
+    jobs = [("programs", "export_b12x_dsv4_aot.py", ["--geometry", "x"]),
+            ("other", "package.py", []), ("extra", "package.py", [])]
+    monkeypatch.setattr(publisher, "PROGRAM_BATCH_MAX_GROUPS", 2)
+    monkeypatch.setattr(publisher, "admitted_placement_workers", lambda requested: workers)
+    monkeypatch.setattr(publisher, "source_hashes", lambda *args: {})
+    monkeypatch.setattr(publisher, "require_job_specs", lambda: None)
+    monkeypatch.setattr(publisher, "export_jobs", lambda: jobs)
+    monkeypatch.setattr(publisher, "pmul_inputs", lambda: {})
     original_load = publisher.compare.load_file
     def load(name, path):
         if name == "placement_filesystem":
             from types import SimpleNamespace
             return SimpleNamespace(check_path=lambda _: None)
-        return original_load(name,path)
-    monkeypatch.setattr(publisher.compare,"load_file",load)
+        return original_load(name, path)
+    monkeypatch.setattr(publisher.compare, "load_file", load)
+    manifest = {"schema": 1, "capability": [12, 0], "programs": []}
+    catalog_groups = [
+        {"name": "a", "labels": ["a_sm170", "a_sm188"]},
+        *[{"name": name, "labels": [name]} for name in "bcde"],
+    ]
     order = []
+    primary_batches = []
+    sm170_batches = []
+    sm170_outputs = []
     active = 0
     max_active = 0
     lock = threading.Lock()
     def work(name):
-        nonlocal active,max_active
+        nonlocal active, max_active
         with lock:
             order.append(name)
             active += 1
-            max_active = max(active,max_active)
+            max_active = max(active, max_active)
         time.sleep(.03)
         with lock:
             active -= 1
@@ -125,27 +135,66 @@ def test_publish_scheduler_orders_catalog_and_bounds_workers(tmp_path, monkeypat
         output = Path(payload["output"])
         if payload.get("catalog_only"):
             work("catalog")
-            (output/"program-catalog.json").write_text(json.dumps({"programs":[{"name": x,"labels":[x]} for x in "ab"]}))
-        else:
+            (output / "program-catalog.json").write_text(json.dumps({
+                "manifest": manifest, "programs": catalog_groups}))
+            return
+        labels = list(payload["selected_objects"])
+        if payload["sms"] == 188:
+            with lock:
+                primary_batches.append(labels)
             work("shard")
-    monkeypatch.setattr(publisher,"run_worker",fake_worker)
-    monkeypatch.setattr(publisher,"merge_program_shards",lambda *args: {})
-    monkeypatch.setattr(publisher,"check_job_sm170",lambda *args,**kwargs: work("sm170") or {})
+            group_objs = [
+                {"name": g["name"], "capacity_rows": 1, "family": "test",
+                 **({"card_plans": [{"label": lbl} for lbl in g["labels"]]} if len(g["labels"]) > 1 else {})}
+                for g in catalog_groups if set(g["labels"]) <= set(labels)
+            ]
+            (output / "dsv4_programs.json").write_text(json.dumps({**manifest, "programs": group_objs}))
+            (output / "program-records.json").write_text(json.dumps({
+                lbl + ".o": {"object_sha256": "sha-" + lbl} for lbl in labels}, sort_keys=True))
+            (output / "comparison-plans.json").write_text(json.dumps({lbl: {} for lbl in labels}))
+            (output / "comparison-context.json").write_text(json.dumps({"seconds": 1, "source_reads_sha256": {}}))
+            (output / "dsv4_programs.h").write_text("\n".join([
+                "#pragma once",
+                *(f'#include "{lbl}.h"' for lbl in labels),
+                "#define CUTEAFD_DSV4_CC_MINOR 0",
+                "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join('{"' + g["name"] + '", entry}' for g in group_objs),
+                "",
+            ]))
+            for lbl in labels:
+                (output / (lbl + ".o")).write_bytes(lbl.encode())
+                (output / (lbl + ".h")).write_text(lbl)
+        else:
+            with lock:
+                sm170_batches.append(labels)
+                sm170_outputs.append(output.relative_to(staging).as_posix())
+            work("sm170")
+            (output / "program-records.json").write_text(json.dumps({
+                lbl + ".o": {"object_sha256": "sha-" + lbl} for lbl in labels}, sort_keys=True))
+    monkeypatch.setattr(publisher, "run_worker", fake_worker)
     actual_compile = publisher.compile_job
-    def compile_job(job, staging, previous, lock, timeout, backend_cache, verify_skips, **kwargs):
-        if job[0]=="programs" and workers>1:
-            return actual_compile(job,staging,previous,lock,timeout,backend_cache,verify_skips,**kwargs)
+    def compile_job(job, staging, previous, lock_data, timeout, backend_cache, verify_skips, **kwargs):
+        if job[0] == "programs":
+            return actual_compile(job, staging, previous, lock_data, timeout, backend_cache, verify_skips, **kwargs)
         work(job[0])
         return {}
-    monkeypatch.setattr(publisher,"compile_job",compile_job)
-    monkeypatch.setattr(publisher,"publish_compiled", lambda *args, **kwargs: order.append("seal"))
-    if workers==1:
-        monkeypatch.setattr(publisher,"ThreadPoolExecutor",lambda **kw: pytest.fail("W1 must run inline"))
-    publisher.publish(tmp_path/"out",tmp_path/"stage",1,workers)
-    assert order[0] == ("catalog" if workers==2 else "programs")
-    assert order[-1]=="seal" and max_active<=workers
-    if workers==2:
-        assert order.count("shard")==2 and order.count("sm170")==1
+    monkeypatch.setattr(publisher, "compile_job", compile_job)
+    monkeypatch.setattr(publisher, "publish_compiled", lambda *args, **kwargs: order.append("seal"))
+    if workers == 1:
+        monkeypatch.setattr(publisher, "ThreadPoolExecutor", lambda **kw: pytest.fail("W1 must run inline"))
+    publisher.publish(tmp_path / "out", tmp_path / "stage", 1, workers)
+    expected_primary = [["a_sm170", "a_sm188", "d"], ["b", "e"], ["c"]]
+    expected_sm170 = [["a_sm170", "c"], ["a_sm188", "d"], ["b", "e"]]
+    assert order[0] == "catalog"
+    assert order[-1] == "seal" and max_active <= workers
+    assert order.count("shard") == 3 and order.count("sm170") == 3
+    assert sorted(primary_batches) == sorted(expected_primary)
+    assert sorted(sm170_batches) == sorted(expected_sm170)
+    assert sorted(sm170_outputs) == [".sm170/programs/0", ".sm170/programs/1", ".sm170/programs/2"]
+    if workers == 1:
+        # W1 runs every batch and package inline without creating an executor.
+        assert primary_batches == expected_primary
+        assert sm170_batches == expected_sm170
+        assert max_active == 1
 
 
 @pytest.mark.parametrize("missing", ["role", "generation", "ticket", "build", "export-mem", "name"])
@@ -304,20 +353,103 @@ def test_cgroup_private_root_and_refusals(tmp_path, membership, limit, swap, val
             publisher.placement_container_limits(member, root)
 
 
-@pytest.mark.parametrize("catalog,workers", [
+@pytest.mark.parametrize("catalog,max_groups", [
     ({}, 2), (None, 2), ({"programs":{}}, 2), ({"programs":[]}, 2),
     ({"programs":[None]}, 2), ({"programs":[{"name":"../x","labels":["x"]}]}, 2),
     ({"programs":[{"name":"x","labels":[]}]}, 2),
     ({"programs":[{"name":"x","labels":["../x"]}]}, 2),
     ({"programs":[{"name":"x","labels":["x"]}]}, 0),
+    ({"programs":[{"name":"x","labels":["x"]}]}, -1),
 ])
-def test_malformed_shard_catalog_fails(catalog, workers):
+def test_malformed_shard_catalog_fails(catalog, max_groups):
     with pytest.raises(ValueError):
-        publisher.program_shards(catalog,workers)
+        publisher.program_shards(catalog, max_groups)
 
 
-def test_one_group_no_empty_shards():
-    assert publisher.program_shards({"programs":[{"name":"a","labels":["a170","a188"]}]},2) == [["a170","a188"]]
+def test_one_group_no_empty_shards_and_live_scale_bound():
+    assert publisher.program_shards({"programs":[{"name":"a","labels":["a170","a188"]}]}, 2) == [["a170","a188"]]
+    # Live scale: 5,212 groups (156 dual-plan + 5,056 single-plan) at default bound (160).
+    groups = [
+        {"name": f"g{i}", "labels": [f"g{i}_sm170", f"g{i}_sm188"] if i < 156 else [f"g{i}"]}
+        for i in range(5212)
+    ]
+    batches = publisher.program_shards({"programs": groups})
+    assert len(batches) == 33
+    assert all(batches)
+    assert sum(len(batch) for batch in batches) == 5368
+    assert max(len(batch) for batch in batches) <= 167
+    # Whole dual-plan groups never split across batches.
+    for i in range(156):
+        owners = [idx for idx, batch in enumerate(batches)
+                  if f"g{i}_sm170" in batch or f"g{i}_sm188" in batch]
+        assert len(owners) == 1 and f"g{i}_sm170" in batches[owners[0]] and f"g{i}_sm188" in batches[owners[0]]
+
+
+def test_w2_work_stealing_drains_fast_chunks_while_slow_chunk_runs(tmp_path, monkeypatch):
+    """At W2, a fast worker dynamically pulls remaining primary and SM170 chunks while a slow chunk runs."""
+    from types import SimpleNamespace
+
+    jobs = [("programs", "export_b12x_dsv4_aot.py", ["--geometry", "x"])]
+    monkeypatch.setattr(publisher, "PROGRAM_BATCH_MAX_GROUPS", 1)
+    monkeypatch.setattr(publisher, "admitted_placement_workers", lambda _: 2)
+    monkeypatch.setattr(publisher, "source_hashes", lambda *_: {})
+    monkeypatch.setattr(publisher, "require_job_specs", lambda: None)
+    monkeypatch.setattr(publisher, "export_jobs", lambda: jobs)
+    monkeypatch.setattr(publisher, "pmul_inputs", lambda: {})
+    monkeypatch.setattr(publisher.compare, "load_file", lambda *args: SimpleNamespace(check_path=lambda _: None))
+    monkeypatch.setattr(publisher, "publish_compiled", lambda *args, **kwargs: None)
+
+    manifest = {"schema": 1, "capability": [12, 0], "programs": []}
+    catalog_groups = [{"name": name, "labels": [name]} for name in "abcd"]
+    primary_fast_done = threading.Event()
+    sm170_fast_done = threading.Event()
+    lock = threading.Lock()
+    primary_completed = []
+    sm170_completed = []
+
+    def fake_worker(payload, staging, timeout, env, log, runs):
+        output = Path(payload["output"])
+        if payload.get("catalog_only"):
+            (output / "program-catalog.json").write_text(json.dumps({
+                "manifest": manifest, "programs": catalog_groups}))
+            return
+        labels = list(payload["selected_objects"])
+        if payload["sms"] == 188:
+            if labels == ["a"]:
+                # Hold worker 0 until worker 1 dynamically steals and completes b, c, d.
+                assert primary_fast_done.wait(timeout=5), "W2 did not steal remaining primary chunks"
+            group_objs = [{"name": lbl, "capacity_rows": 1, "family": "test"} for lbl in labels]
+            (output / "dsv4_programs.json").write_text(json.dumps({**manifest, "programs": group_objs}))
+            (output / "program-records.json").write_text(json.dumps({
+                lbl + ".o": {"object_sha256": "sha-" + lbl} for lbl in labels}, sort_keys=True))
+            (output / "comparison-plans.json").write_text(json.dumps({lbl: {} for lbl in labels}))
+            (output / "comparison-context.json").write_text(json.dumps({"seconds": 1, "source_reads_sha256": {}}))
+            (output / "dsv4_programs.h").write_text("\n".join([
+                "#pragma once", *(f'#include "{lbl}.h"' for lbl in labels),
+                "#define CUTEAFD_DSV4_CC_MINOR 0",
+                "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join('{"' + lbl + '", entry}' for lbl in labels), ""]))
+            for lbl in labels:
+                (output / (lbl + ".o")).write_bytes(lbl.encode())
+                (output / (lbl + ".h")).write_text(lbl)
+            with lock:
+                primary_completed.append(labels[0])
+                if {"b", "c", "d"} <= set(primary_completed):
+                    primary_fast_done.set()
+        else:
+            if labels == ["a"]:
+                # Hold worker 0 until worker 1 dynamically steals and completes SM170 b, c, d.
+                assert sm170_fast_done.wait(timeout=5), "W2 did not steal remaining SM170 chunks"
+            (output / "program-records.json").write_text(json.dumps({
+                lbl + ".o": {"object_sha256": "sha-" + lbl} for lbl in labels}, sort_keys=True))
+            with lock:
+                sm170_completed.append(labels[0])
+                if {"b", "c", "d"} <= set(sm170_completed):
+                    sm170_fast_done.set()
+
+    monkeypatch.setattr(publisher, "run_worker", fake_worker)
+    publisher.publish(tmp_path / "out", tmp_path / "stage", 20, 2)
+    assert primary_completed[-1] == "a" and set(primary_completed[:3]) == {"b", "c", "d"}
+    assert sm170_completed[-1] == "a" and set(sm170_completed[:3]) == {"b", "c", "d"}
 
 
 def test_admission_cli_reports_oserror(monkeypatch, capsys):
@@ -341,7 +473,8 @@ def test_publish_failure_drains_sibling_and_never_seals(tmp_path, monkeypatch, f
     jobs = [("programs","main.py",["--geometry","x"])]
     if fault in ("shard", "package"):
         jobs += [("package","package.py",[]), ("queued","package.py",[])]
-    groups = "ab" if fault == "shard" else "a"
+    groups = "abcd" if fault == "shard" else "a"
+    monkeypatch.setattr(publisher, "PROGRAM_BATCH_MAX_GROUPS", 1)
     if fault == "shard":
         # Deliver the cancelled sibling result first, not the failing shard.
         # Preserve the first cause even when future observation order differs.
@@ -372,8 +505,10 @@ def test_publish_failure_drains_sibling_and_never_seals(tmp_path, monkeypatch, f
         elif payload["selected_objects"]==["a"]:
             runs.run([sys.executable,"-c",child,str(pidfile)],env=env,log=log,
                      timeout=1 if fault=="timeout" else 15)
-        else:
+        elif payload["selected_objects"]==["b"]:
             fail()
+        else:
+            pytest.fail(f"queued batch {payload['selected_objects']} ran after cancellation")
     monkeypatch.setattr(publisher,"run_worker",fake_worker)
     actual_compile = publisher.compile_job
     package_calls = []
@@ -425,3 +560,95 @@ def test_publish_failure_drains_sibling_and_never_seals(tmp_path, monkeypatch, f
     assert len(terminations)==len(set(terminations))
     assert len(terminations)==(0 if fault=="timeout" else 1)
     assert not (tmp_path/"output/INPUTS.json").exists()
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize("stage", ["primary", "sm170"])
+def test_batch_failure_across_more_than_two_batches_blocks_seal_and_retains_records(tmp_path, monkeypatch, workers, stage):
+    from types import SimpleNamespace
+
+    class BatchError(RuntimeError):
+        pass
+
+    jobs = [("programs", "export_b12x_dsv4_aot.py", ["--geometry", "x"]),
+            ("pkg", "package.py", [])]
+    monkeypatch.setattr(publisher, "PROGRAM_BATCH_MAX_GROUPS", 1)
+    monkeypatch.setattr(publisher, "admitted_placement_workers", lambda _: workers)
+    monkeypatch.setattr(publisher, "source_hashes", lambda *_: {})
+    monkeypatch.setattr(publisher, "require_job_specs", lambda: None)
+    monkeypatch.setattr(publisher, "export_jobs", lambda: jobs)
+    monkeypatch.setattr(publisher, "pmul_inputs", lambda: {})
+    monkeypatch.setattr(publisher.compare, "load_file", lambda *args: SimpleNamespace(check_path=lambda _: None))
+    monkeypatch.setattr(publisher, "publish_compiled", lambda *args, **kwargs: pytest.fail("failed publication sealed"))
+    if workers == 1:
+        monkeypatch.setattr(publisher, "ThreadPoolExecutor", lambda **kw: pytest.fail("W1 must run inline"))
+    manifest = {"schema": 1, "capability": [12, 0], "programs": []}
+    catalog_groups = [{"name": name, "labels": [name]} for name in "abcd"]
+    seen_primary = []
+    seen_sm170 = []
+    seen_packages = []
+    gate = threading.Event()
+    def fake_worker(payload, staging, timeout, env, log, runs):
+        output = Path(payload["output"])
+        if payload.get("catalog_only"):
+            (output / "program-catalog.json").write_text(json.dumps({
+                "manifest": manifest, "programs": catalog_groups}))
+            return
+        labels = list(payload["selected_objects"])
+        if payload["sms"] == 188:
+            seen_primary.append(labels)
+            if stage == "primary" and labels == ["b"]:
+                if workers == 2:
+                    gate.wait(timeout=5)
+                raise BatchError("primary batch b failed")
+            if stage == "primary" and labels == ["a"] and workers == 2:
+                gate.set()
+                time.sleep(0.05)
+            group_objs = [{"name": lbl, "capacity_rows": 1, "family": "test"} for lbl in labels]
+            (output / "dsv4_programs.json").write_text(json.dumps({**manifest, "programs": group_objs}))
+            (output / "program-records.json").write_text(json.dumps({
+                lbl + ".o": {"object_sha256": "primary-" + lbl} for lbl in labels}, sort_keys=True))
+            (output / "comparison-plans.json").write_text(json.dumps({lbl: {} for lbl in labels}))
+            (output / "comparison-context.json").write_text(json.dumps({"seconds": 1, "source_reads_sha256": {}}))
+            (output / "dsv4_programs.h").write_text("\n".join([
+                "#pragma once", *(f'#include "{lbl}.h"' for lbl in labels),
+                "#define CUTEAFD_DSV4_CC_MINOR 0",
+                "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join('{"' + lbl + '", entry}' for lbl in labels), ""]))
+            for lbl in labels:
+                (output / (lbl + ".o")).write_bytes(lbl.encode())
+                (output / (lbl + ".h")).write_text(lbl)
+        else:
+            seen_sm170.append(labels)
+            if stage == "sm170" and labels == ["b"]:
+                if workers == 2:
+                    gate.wait(timeout=5)
+                raise BatchError("sm170 batch b failed")
+            if stage == "sm170" and labels == ["a"] and workers == 2:
+                gate.set()
+                time.sleep(0.05)
+            (output / "program-records.json").write_text(json.dumps({
+                lbl + ".o": {"object_sha256": "sm170-" + lbl} for lbl in labels}, sort_keys=True))
+    monkeypatch.setattr(publisher, "run_worker", fake_worker)
+    actual_compile = publisher.compile_job
+    def compile_job(job, *args, **kwargs):
+        if job[0] == "programs":
+            return actual_compile(job, *args, **kwargs)
+        seen_packages.append(job[0])
+        return {}
+    monkeypatch.setattr(publisher, "compile_job", compile_job)
+    with pytest.raises(BatchError):
+        publisher.publish(tmp_path / "out", tmp_path / "stage", 20, workers)
+    assert not (tmp_path / "out/INPUTS.json").exists()
+    if stage == "primary":
+        assert not seen_sm170
+        if workers == 1:
+            assert seen_primary == [["a"], ["b"]]
+            assert not seen_packages
+    else:
+        assert len(seen_primary) == 4
+        if workers == 1:
+            assert seen_sm170 == [["a"], ["b"]]
+            assert not seen_packages
+        # Original primary records remain untouched on disk after SM170 batch failure.
+        primary_records = json.loads((tmp_path / "stage/programs/program-records.json").read_text())
+        assert primary_records == {f"{name}.o": {"object_sha256": f"primary-{name}"} for name in "abcd"}

@@ -26,6 +26,7 @@ Sparks ``ostrich`` .. ``moa``) with:
 """
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -176,6 +177,7 @@ class PeerswarmLiveness:
     active_jobs_count: int = 0
     active_item_ids: set[int] = field(default_factory=set)
     active_job_workdirs: set[str] = field(default_factory=set)
+    worktree_item_ids: dict[str, int | None] = field(default_factory=dict)
     script_scan_failures: list[dict] = field(default_factory=list)
     remote_script_jobs_by_host: dict[str, list[dict]] = field(default_factory=dict)
 
@@ -1395,6 +1397,19 @@ def load_peerswarm_liveness(
                     liveness.global_active_refs.append({
                         'label': f'active_subagent:#{sid}', 'paths': [str(wp)], 'tokens': [], 'text': '',
                     })
+
+        if 'worktrees' in tables:
+            wcols = _table_columns(conn, 'worktrees')
+            req_w = {'path', 'item_id'}
+            if not req_w.issubset(wcols):
+                raise LivenessError(
+                    f'PeerSwarm worktrees table missing required columns {sorted(req_w - wcols)}: {db_path}'
+                )
+            try:
+                w_rows = conn.execute('SELECT path, item_id FROM worktrees').fetchall()
+            except sqlite3.Error as error:
+                raise LivenessError(f'failed querying worktrees table: {error}') from error
+            liveness.worktree_item_ids = _build_worktree_item_map(w_rows)
     finally:
         conn.close()
 
@@ -1777,6 +1792,83 @@ def _read_repo_sparkinfer_revision(repo_root: Path) -> str | None:
     return None
 
 
+def _parse_positive_item_id(raw: object) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    text = str(raw).strip()
+    if text.isdigit():
+        val = int(text)
+        if val > 0:
+            return val
+    return None
+
+
+def _normalized_abs_path_keys(raw: str) -> set[str]:
+    cleaned = raw.strip()
+    if not cleaned or not os.path.isabs(cleaned):
+        return set()
+    keys = {os.path.normpath(cleaned)}
+    try:
+        keys.add(os.path.realpath(cleaned))
+    except OSError:
+        pass
+    return keys
+
+
+def _build_worktree_item_map(rows: Iterable[tuple[object, object]]) -> dict[str, int | None]:
+    """Map normalized/canonical absolute worktree paths to an unambiguous item_id or None.
+
+    A path maps to ``None`` (fail-closed) when its ``worktrees.item_id`` is NULL/invalid or when
+    multiple rows normalize/resolve to the same path with conflicting values.
+    """
+    raw_vals: dict[str, set[int | None]] = {}
+    for raw_path, raw_item in rows:
+        if not isinstance(raw_path, str):
+            continue
+        keys = _normalized_abs_path_keys(raw_path)
+        if not keys:
+            continue
+        item_val = _parse_positive_item_id(raw_item)
+        for key in keys:
+            raw_vals.setdefault(key, set()).add(item_val)
+    resolved: dict[str, int | None] = {}
+    for key, vals in raw_vals.items():
+        if len(vals) == 1:
+            resolved[key] = next(iter(vals))
+        else:
+            resolved[key] = None
+    return resolved
+
+
+def _resolve_worktree_item_id(
+    workdir_cand_sets: list[set[str]],
+    norm_worktree_items: Mapping[str, int | None],
+    norm_ignored_workdirs: set[str],
+) -> int | None:
+    """Resolve an item-less wip-slots record's workdir strictly against worktrees.item_id.
+
+    Returns an unambiguous positive ``item_id`` ONLY when every recorded workdir path resolves
+    canonically to a matching ``worktrees`` row with the same non-NULL ``item_id`` and does not
+    alias an ignored root (e.g. main checkout). Otherwise returns ``None`` (fail closed).
+    """
+    if not workdir_cand_sets or not norm_worktree_items:
+        return None
+    resolved_items: set[int] = set()
+    for cand_set in workdir_cand_sets:
+        if not cand_set or (cand_set & norm_ignored_workdirs):
+            return None
+        matched_vals = {norm_worktree_items[c] for c in cand_set if c in norm_worktree_items}
+        if len(matched_vals) != 1:
+            return None
+        only = next(iter(matched_vals))
+        if only is None:
+            return None
+        resolved_items.add(only)
+    if len(resolved_items) == 1:
+        return next(iter(resolved_items))
+    return None
+
+
 def _load_wip_slots_state(
     cache_root: Path,
     cutoff: float,
@@ -1787,6 +1879,7 @@ def _load_wip_slots_state(
     active_item_ids: set[int] | frozenset[int] = frozenset(),
     active_workdirs: set[str] | frozenset[str] = frozenset(),
     ignore_workdirs: set[str] | frozenset[str] = frozenset(),
+    worktree_item_ids: Mapping[str, int | None] | None = None,
 ) -> tuple[dict[str, list[str]], set[str], set[str], dict[str, list[int]]]:
     """Inspect ROOT/wip-slots (fail closed on unreadable dir or malformed JSON: I5).
 
@@ -1795,9 +1888,11 @@ def _load_wip_slots_state(
     multi-day unreferenced slots (>24h, closed items) to be reclaimed cleanly.
 
     Returns ``(slots_map, recent_instances, active_instances, slot_item_ids)``, where
-    ``slot_item_ids[inst]`` lists all recorded ``item_id`` values ONLY when every ``wip-slots``
-    record for ``inst`` carries explicit ``item_id`` attribution (legacy/unattributed slots are
-    omitted so scoped fail-closed blocking keeps them protected conservatively).
+    ``slot_item_ids[inst]`` lists all attributed ``item_id`` values ONLY when every ``wip-slots``
+    record for ``inst`` carries an explicit valid ``item_id`` or (when ``item_id`` is absent,
+    null, or empty) an unambiguous ``workdir -> worktrees.item_id`` match. Legacy records without
+    a matching ``worktrees`` row or with ``worktrees.item_id IS NULL`` stay untagged so scoped
+    fail-closed blocking keeps them protected conservatively.
     """
     slots_map: dict[str, list[str]] = {}
     recent_instances: set[str] = set()
@@ -1805,6 +1900,7 @@ def _load_wip_slots_state(
     raw_slot_items: dict[str, set[int]] = {}
     unattributed_instances: set[str] = set()
     slot_recent_cutoff = min(cutoff, now_ts - WIP_SLOT_MIN_RECENT_SECS) if now_ts is not None else cutoff
+    norm_worktree_items = _build_worktree_item_map(worktree_item_ids.items()) if worktree_item_ids else {}
     norm_ignored_workdirs: set[str] = set()
     for iw in ignore_workdirs:
         if iw:
@@ -1883,24 +1979,43 @@ def _load_wip_slots_state(
                 slots_map[inst].append(slot)
         if st.st_mtime >= slot_recent_cutoff:
             recent_instances.add(inst)
-        slot_item = data.get('item_id')
-        if slot_item is not None and str(slot_item).strip().isdigit():
-            slot_item_int = int(str(slot_item).strip())
+        raw_slot_item = data.get('item_id')
+        has_explicit_item = (
+            raw_slot_item is not None
+            and (not isinstance(raw_slot_item, str) or raw_slot_item.strip() != '')
+        )
+        slot_item_int: int | None = _parse_positive_item_id(raw_slot_item) if has_explicit_item else None
+        record_workdir_cands: list[set[str]] = []
+        for wd_key in ('workdir', 'worktree', 'worktree_path'):
+            raw_wd = data.get(wd_key)
+            if raw_wd is None:
+                continue
+            if not isinstance(raw_wd, str):
+                record_workdir_cands.append(set())
+                continue
+            wd_val = raw_wd.strip()
+            if not wd_val:
+                continue
+            wd_cands = {os.path.normpath(wd_val)}
+            try:
+                wd_cands.add(os.path.realpath(wd_val))
+            except OSError:
+                pass
+            if not (wd_cands & norm_ignored_workdirs) and (wd_cands & norm_active_workdirs):
+                active_instances.add(inst)
+            record_workdir_cands.append(_normalized_abs_path_keys(wd_val))
+        if not has_explicit_item and norm_worktree_items and record_workdir_cands:
+            slot_item_int = _resolve_worktree_item_id(
+                record_workdir_cands,
+                norm_worktree_items,
+                norm_ignored_workdirs,
+            )
+        if slot_item_int is not None:
             raw_slot_items.setdefault(inst, set()).add(slot_item_int)
             if slot_item_int in active_item_ids:
                 active_instances.add(inst)
         else:
             unattributed_instances.add(inst)
-        for wd_key in ('workdir', 'worktree', 'worktree_path'):
-            wd_val = str(data.get(wd_key) or '').strip()
-            if wd_val:
-                wd_cands = {os.path.normpath(wd_val)}
-                try:
-                    wd_cands.add(os.path.realpath(wd_val))
-                except OSError:
-                    pass
-                if not (wd_cands & norm_ignored_workdirs) and (wd_cands & norm_active_workdirs):
-                    active_instances.add(inst)
         branch_val = str(data.get('branch') or '').strip()
         if (
             branch_val
@@ -3328,6 +3443,7 @@ def run_multihost_gc(
         active_item_ids=liveness.active_item_ids,
         active_workdirs=liveness.active_job_workdirs,
         ignore_workdirs={str(inventory.repo_root)},
+        worktree_item_ids=liveness.worktree_item_ids,
     )
     remote_script_allowed_roots = [
         str(p) for p in dict.fromkeys(
@@ -3583,6 +3699,7 @@ def run_multihost_gc(
                 active_item_ids=fresh_liveness.active_item_ids,
                 active_workdirs=fresh_liveness.active_job_workdirs,
                 ignore_workdirs={str(inventory.repo_root)},
+                worktree_item_ids=fresh_liveness.worktree_item_ids,
             )
 
             apply_payload = build_host_payload(

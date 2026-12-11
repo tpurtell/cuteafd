@@ -274,11 +274,13 @@ def test_adding_glm_preserves_every_kimi_compile_input_and_order(monkeypatch):
 def test_glm_static_table_matches_installed_published_checkpoint_headers(monkeypatch):
     module = load_exporter(monkeypatch)
     home = Path(os.environ.get("HF_HOME", "/mnt/sparknest/hf-home"))
-    snapshot = (home / "hub/models--wrldsuksgo2mars--GLM-5.3-EXL3-K4-Core-K6/snapshots"
-                / "5a4e83a09a11f3145332ed632d28a9894ea88225")
-    if not (snapshot / "model.safetensors.index.json").is_file() or not any(snapshot.glob("*.safetensors")):
-        pytest.skip("published GLM Core-K6 checkpoint is not installed")
-    config = json.loads((snapshot / "config.json").read_text())
+    # The MC checkpoint's k6-compact view carries the K6 core the retired
+    # standalone Core-K6 repo published (#637).
+    snapshot = (home / "hub/models--wrldsuksgo2mars--GLM-5.3-EXL3-K4-MC/snapshots"
+                / "2e42b53e61f0f59f664c915fe2424ce9c9fa5f8e")
+    if not (snapshot / "model.k6.safetensors.index.json").is_file() or not any(snapshot.glob("*.safetensors")):
+        pytest.skip("published GLM K4 MC checkpoint is not installed")
+    config = json.loads((snapshot / "config.k6.json").read_text())
     h, heads = config["hidden_size"], config["num_attention_heads"]
     expected = {"lm_head": (config["vocab_size"], h, "whole")}
     for layer in range(config["num_hidden_layers"]):
@@ -296,14 +298,14 @@ def test_glm_static_table_matches_installed_published_checkpoint_headers(monkeyp
         for leaf, n, k, split in (("gate_proj", inter, h, "output"), ("up_proj", inter, h, "output"),
                                   ("down_proj", h, inter, "input")):
             expected[f"{root}.{mlp}.{leaf}"] = (n, k, split)
-    index = json.loads((snapshot / "model.safetensors.index.json").read_text())["weight_map"]
+    index = json.loads((snapshot / "model.k6.safetensors.index.json").read_text())["weight_map"]
     wanted = {f"{stem}.{suffix}" for stem in expected for suffix in ("trellis", "suh", "svh", "mcg")}
     assert wanted <= index.keys()
     headers = {}
     for shard in sorted({index[name] for name in wanted}):
         path = snapshot / shard
         if not path.is_file():
-            pytest.skip(f"published GLM Core-K6 shard is not installed: {shard}")
+            pytest.skip(f"published GLM K4 MC shard is not installed: {shard}")
         with path.open("rb") as stream:
             size, = struct.unpack("<Q", stream.read(8))
             assert 0 < size <= 64 * 1024 * 1024

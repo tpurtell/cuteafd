@@ -178,11 +178,13 @@ class PackageProfileTests(unittest.TestCase):
         struct.pack_into('<I', image, 48, (10 * compute[0] + compute[1]) << 8)
 
         def export(raw, width, experts, capacity, tiers, routing, topk, dtype, **options):
-            key = (width, experts, capacity, topk, dtype, json.dumps(options, sort_keys=True))
+            expected_routing = 'packed' if geometry == 'ergo' else 'auto'
+            self.assertEqual(routing, expected_routing)
+            key_options = {**options, 'routing': routing} if routing != 'auto' else options
+            key = (width, experts, capacity, topk, dtype, json.dumps(key_options, sort_keys=True))
             identity = json.dumps([geometry, role, list(bits), tuple(compute), key], sort_keys=True)
             expected = root / 'build' / f'width{width}-{hashlib.sha256(identity.encode()).hexdigest()[:20]}' / f'm{capacity}'
             self.assertEqual(raw, expected)
-            self.assertEqual(routing, 'auto')
             raw.mkdir(parents=True)
             meta = dict(capacity=capacity, intermediate=width, experts=experts,
                         top_k=topk, output_dtype=dtype, bits=list(tiers),
@@ -191,14 +193,19 @@ class PackageProfileTests(unittest.TestCase):
             for label in ('v41_exl3_core', 'v41_exl3_sum'):
                 (raw / f'{label}.o').write_bytes(image)
             # Preserve the policy's options in the fake export record.
-            self.assertLessEqual(set(options), {'tile', 'blocks_per_sm', 'route_block',
-                                                'hidden', 'swiglu_limit', 'decode_schedule',
-                                                'compact_weights', 'token_major_rotation', 'warp_specialized',
-                                                'wire_input', 'ws_input_stages', 'ws_dynamic_tiles', 'activation',
-                                                'row_addresses', 'codebook', 'activations'},
+            allowed = {'tile', 'blocks_per_sm', 'route_block',
+                       'hidden', 'swiglu_limit', 'decode_schedule',
+                       'compact_weights', 'token_major_rotation', 'warp_specialized',
+                       'wire_input', 'ws_input_stages', 'ws_dynamic_tiles', 'activation',
+                       'row_addresses', 'codebook', 'activations'}
+            if geometry == 'ergo':
+                allowed.add('fc2_dtype')
+            self.assertLessEqual(set(options), allowed,
                                  'unexpected option consumed by the fake export')
             if 'activation' in options:
                 meta['activation'] = options['activation']
+            if 'fc2_dtype' in options:
+                meta['fc2_dtype'] = options['fc2_dtype']
             if 'codebook' in options:
                 self.assertIn(options['codebook'], ('mul1', 'fitq'))
                 meta['codebook'] = options['codebook']
@@ -235,7 +242,7 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertEqual(options.get('swiglu_limit', 10.0), package.swiglu_limit(geometry))
             # Same derivation as the exporter: direct vs packed routing decides the
             # route bridge, so m1 needs it too whenever routing is packed.
-            direct = (False if DIRECT_ROUTES is None else bool(DIRECT_ROUTES(
+            direct = (False if routing == 'packed' or DIRECT_ROUTES is None else bool(DIRECT_ROUTES(
                 capacity, topk, direct_exl3=len(tiers) == 2)))
             meta['direct'] = direct
             meta['requires_route_preparation'] = not direct
@@ -1169,6 +1176,10 @@ class PackageProfileTests(unittest.TestCase):
                                   codebook='mul1' if geometry in package.MUL1_ONLY_GEOMETRIES else 'mcg')
                     if geometry == 'ernie55f' and 4 not in bits:
                         with self.assertRaisesRegex(ValueError, 'must preserve K4 SiTU'):
+                            self.build_fixture(Path(temporary), 'coordinator', bits, **kwargs)
+                        continue
+                    if geometry == 'ergo' and 4 not in bits:
+                        with self.assertRaisesRegex(ValueError, 'must preserve ungated packed K4 MUL1'):
                             self.build_fixture(Path(temporary), 'coordinator', bits, **kwargs)
                         continue
                     _, _, calls, _ = self.build_fixture(Path(temporary), 'coordinator', bits, **kwargs)

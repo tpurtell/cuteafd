@@ -956,9 +956,19 @@ def test_program_shards_keep_card_plans_together_and_reject_duplicates():
     catalog = {"programs": [{"name": "a", "labels": ["a_sm170", "a_sm188"]},
                             {"name": "b", "labels": ["b"]}, {"name": "c", "labels": ["c"]}]}
     assert publisher.program_shards(catalog, 2) == [["a_sm170", "a_sm188", "c"], ["b"]]
+    five = {"programs": [*catalog["programs"], {"name": "d", "labels": ["d"]}, {"name": "e", "labels": ["e"]}]}
+    assert publisher.program_shards(five, 2) == [["a_sm170", "a_sm188", "d"], ["b", "e"], ["c"]]
+    assert publisher.program_shards(five, 10) == [["a_sm170", "a_sm188", "b", "c", "d", "e"]]
     catalog["programs"].append(catalog["programs"][0])
     with pytest.raises(ValueError, match="duplicate"):
         publisher.program_shards(catalog, 2)
+    assert publisher.label_batches([], 2) == []
+    assert publisher.label_batches(["e.o", "b.o", "a.o", "d.o", "c.o"], 2) == [
+        ["a.o", "d.o"], ["b.o", "e.o"], ["c.o"]]
+    with pytest.raises(ValueError, match="duplicate"):
+        publisher.label_batches(["a.o", "a.o"], 2)
+    with pytest.raises(ValueError, match="positive"):
+        publisher.label_batches(["a.o"], 0)
 
 
 def test_shared_executor_keeps_kernel_inputs_for_every_family(tmp_path, fake_cutlass):
@@ -993,7 +1003,7 @@ def test_shared_executor_keeps_kernel_inputs_for_every_family(tmp_path, fake_cut
     assert all(snapshots[0][name]["kernel.py"] != snapshots[1][name]["kernel.py"] for name in ("a", "b"))
 
 
-@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+@pytest.mark.parametrize("order", [(0, 1, 2), (2, 0, 1), (1, 2, 0)])
 @pytest.mark.parametrize("layout", ["contiguous", "stride"])
 def test_program_merge_matches_serial_bytes_and_checksums(tmp_path, order, layout):
     spec = importlib.util.spec_from_file_location("merge_publisher", ROOT / "scripts/build/export-placement-inputs.py")
@@ -1002,7 +1012,8 @@ def test_program_merge_matches_serial_bytes_and_checksums(tmp_path, order, layou
     manifest = {"schema": 1, "families": {"x": {}}, "capability": [12, 0], "programs": []}
     catalog = {"manifest": manifest, "programs": [
         {"name": "a", "labels": ["a_sm170", "a_sm188"]}, {"name": "b", "labels": ["b"]},
-        {"name": "c", "labels": ["c"]}, {"name": "d", "labels": ["d"]}]}
+        {"name": "c", "labels": ["c"]}, {"name": "d", "labels": ["d"]},
+        {"name": "e", "labels": ["e"]}]}
     def write_part(directory, groups):
         directory.mkdir()
         labels = [label for group in groups for label in group["labels"]]
@@ -1022,14 +1033,15 @@ def test_program_merge_matches_serial_bytes_and_checksums(tmp_path, order, layou
             (directory / (label + ".h")).write_text("header " + label)
     serial, merged = tmp_path / "serial", tmp_path / "merged"
     write_part(serial, catalog["programs"])
-    parts = [tmp_path / str(index) for index in range(2)]
+    contiguous_groups = [catalog["programs"][:2], catalog["programs"][2:4], catalog["programs"][4:]]
+    parts = [tmp_path / str(index) for index in range(3)]
     for index, part in enumerate(parts):
-        groups = (catalog["programs"][index::2] if layout == "stride"
-                  else catalog["programs"][2*index:2*index+2])
+        groups = (catalog["programs"][index::3] if layout == "stride" else contiguous_groups[index])
         write_part(part, groups)
     merged.mkdir()
     requested = (publisher.program_shards(catalog, 2) if layout == "stride"
-                 else [["a_sm170", "a_sm188", "b"], ["c", "d"]])
+                 else [[label for group in groups for label in group["labels"]] for groups in contiguous_groups])
+    assert len(requested) == 3
     merged_context = publisher.merge_program_shards(catalog, [parts[index] for index in order], merged,
                                                      [requested[index] for index in order])
     serial_context = json.loads((serial / "comparison-context.json").read_text())
@@ -1041,7 +1053,20 @@ def test_program_merge_matches_serial_bytes_and_checksums(tmp_path, order, layou
     with pytest.raises(ValueError, match="cover catalog"):
         missing = tmp_path / "missing"
         missing.mkdir()
-        publisher.merge_program_shards(catalog, parts[:1], missing)
+        publisher.merge_program_shards(catalog, parts[:2], missing)
+    with pytest.raises(ValueError, match="missing requested shard"):
+        short_dirs = tmp_path / "short-dirs"
+        short_dirs.mkdir()
+        publisher.merge_program_shards(catalog, parts[:2], short_dirs, requested)
+    with pytest.raises(ValueError, match="requested shards do not cover catalog"):
+        dup_expected = tmp_path / "dup-expected"
+        dup_expected.mkdir()
+        publisher.merge_program_shards(catalog, parts, dup_expected, [requested[0], requested[0], requested[2]])
+    with pytest.raises(ValueError, match="splits a catalog plan group"):
+        split_group = tmp_path / "split-group"
+        split_group.mkdir()
+        publisher.merge_program_shards(catalog, parts, split_group,
+                                       [["a_sm170", "b"], ["a_sm188", "c"], ["d", "e"]])
     # The release / --verify-skips consumer compares raw record attribution
     # after existing metadata normalization, not just IR/artifact identities.
     publisher.verify_job_metadata(serial, merged, {}, "programs")
@@ -1057,6 +1082,18 @@ def test_program_merge_matches_serial_bytes_and_checksums(tmp_path, order, layou
     mismatch.mkdir()
     with pytest.raises(ValueError, match="requested labels"):
         publisher.merge_program_shards(catalog, parts, mismatch, list(reversed(requested)))
+    # Reject swapped dsv4_programs.json entries even when artifacts stay per-shard.
+    json0 = parts[0] / "dsv4_programs.json"
+    json1 = parts[1] / "dsv4_programs.json"
+    orig_json0, orig_json1 = json0.read_text(), json1.read_text()
+    json0.write_text(orig_json1)
+    json1.write_text(orig_json0)
+    swapped = tmp_path / "swapped-programs"
+    swapped.mkdir()
+    with pytest.raises(ValueError, match="shard programs differ from requested labels"):
+        publisher.merge_program_shards(catalog, parts, swapped, requested)
+    json0.write_text(orig_json0)
+    json1.write_text(orig_json1)
     header = parts[0] / "dsv4_programs.h"
     original = header.read_text()
     include = next(line for line in original.splitlines() if line.startswith("#include"))
@@ -1080,6 +1117,50 @@ def test_program_merge_matches_serial_bytes_and_checksums(tmp_path, order, layou
     conflict.mkdir()
     with pytest.raises(ValueError, match="conflicting shard source read"):
         publisher.merge_program_shards(catalog, parts, conflict)
+
+
+def test_collect_sm170_batches_validates_exact_union_and_rejects_defects(tmp_path):
+    publisher = _publisher("sm170_collect")
+    selected = {"a_sm170.o", "b.o", "c.o", "d.o", "e.o"}
+    batches = publisher.label_batches(selected, 2)
+    assert len(batches) == 3
+    dirs = []
+    for index, batch in enumerate(batches):
+        d = tmp_path / str(index)
+        d.mkdir()
+        (d / "program-records.json").write_text(json.dumps(
+            {path: {"object_sha256": "sha-" + path} for path in batch}, indent=2, sort_keys=True))
+        dirs.append(d)
+    # Out-of-order paired batch/directory lists still produce the exact union.
+    order = (2, 0, 1)
+    collected = publisher.collect_sm170_batches(
+        [batches[i] for i in order], [dirs[i] for i in order], selected)
+    assert collected == {path: "sha-" + path for path in selected}
+    # Missing directory
+    with pytest.raises(ValueError, match="missing SM170 batch"):
+        publisher.collect_sm170_batches(batches, dirs[:2], selected)
+    # Incomplete union
+    with pytest.raises(ValueError, match="do not cover selected labels"):
+        publisher.collect_sm170_batches(batches[:2], dirs[:2], selected)
+    # Duplicate across batches
+    with pytest.raises(ValueError, match="duplicate SM170 batch record"):
+        publisher.collect_sm170_batches([batches[0], batches[0]], [dirs[0], dirs[0]], selected)
+    # Extra unexpected record in a batch
+    orig = (dirs[0] / "program-records.json").read_text()
+    extra = {**json.loads(orig), "stray.o": {"object_sha256": "sha-stray"}}
+    (dirs[0] / "program-records.json").write_text(json.dumps(extra))
+    with pytest.raises(ValueError, match="differ from requested labels"):
+        publisher.collect_sm170_batches(batches, dirs, selected)
+    # Missing record in a batch
+    (dirs[0] / "program-records.json").write_text(json.dumps({batches[0][0]: {"object_sha256": "sha"}}))
+    with pytest.raises(ValueError, match="differ from requested labels"):
+        publisher.collect_sm170_batches(batches, dirs, selected)
+    # Empty object_sha256
+    bad_sha = {path: {"object_sha256": ""} for path in batches[0]}
+    (dirs[0] / "program-records.json").write_text(json.dumps(bad_sha))
+    with pytest.raises(ValueError, match="missing object_sha256"):
+        publisher.collect_sm170_batches(batches, dirs, selected)
+    (dirs[0] / "program-records.json").write_text(orig)
 
 
 def test_static_import_closure_is_independent_of_import_execution(tmp_path):

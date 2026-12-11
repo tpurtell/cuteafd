@@ -344,9 +344,10 @@ mod tests {
                 ("ml4", _) => testing::write_mistral_large4_snapshot(&snapshot, None, true),
                 ("hy4", _) => write_hy4_exl3_snapshot(&snapshot)?,
                 ("ernie55f", "exl3") => write_ernie55_exl3_snapshot(&snapshot, &source)?,
+                ("ergo", "exl3") => testing::write_ergo_mc_snapshot(&snapshot),
                 _ => anyhow::bail!("missing full launch fixture for covered {key}"),
             }
-            if !matches!(family, "v41" | "kimik3" | "muse" | "ml4" | "minimax" | "inkling2" | "hy4" | "ernie55f") {
+            if !matches!(family, "v41" | "kimik3" | "muse" | "ml4" | "minimax" | "inkling2" | "hy4" | "ernie55f" | "ergo") {
                 expand_eight_rank_fixture(&snapshot)?;
             }
             // All serving families validate the real Spark catalog.
@@ -505,6 +506,12 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
                     assert_eq!(a.prefill_waves, Some(deployment.prefill_waves as _),
                         "{key}: launch must preserve the admitted prefill wave count");
                     assert_eq!(a.prefill_waves, Some(1), "{key}: fixture requests one prefill lane");
+                    a.peers.len()
+                }
+                Commands::ServeErgo(a) => {
+                    assert_eq!(family, "ergo", "{key}: wrong Ergo dispatch");
+                    assert_eq!(a.prefill_waves, Some(deployment.prefill_waves as _),
+                        "{key}: launch must preserve the admitted prefill wave count");
                     a.peers.len()
                 }
                 other => anyhow::bail!("{key}: wrong dispatch {other:?}"),

@@ -469,6 +469,7 @@ impl Builder {
         offsets: &[usize],
         destination: Destination,
     ) -> Result<()> {
+        residency.validate_ling_catalog_binding(catalog)?;
         if offsets.len() != residency.buffers.len() {
             return Err(invalid("EXL3 buffer offset count mismatch"));
         }
@@ -490,7 +491,11 @@ impl Builder {
                 (gather.rows, gather.source_row_bytes, gather.columns.iter()
                     .map(|r| r.start as u64..r.end as u64).collect::<Vec<_>>())
             } else {
-                let slice = catalog.exl3_tensor_slice_metadata(&tensor.metadata, residency.world, residency.rank)?;
+                let slice = if let Some(bound) = residency.ling_slice {
+                    catalog.exl3_tensor_slice_for_ling_metadata(&tensor.metadata, bound)?
+                } else {
+                    catalog.exl3_tensor_slice_metadata(&tensor.metadata, residency.world, residency.rank)?
+                };
                 let start = slice.column_start_bytes as u64;
                 (slice.rows, slice.source_row_bytes, vec![start..add(start, slice.selected_row_bytes as u64)?])
             };

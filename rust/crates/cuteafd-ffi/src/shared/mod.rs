@@ -5,6 +5,7 @@
 pub(crate) mod fp8_gemv;
 pub(crate) mod packed_head;
 pub mod fp8_moe;
+pub(crate) mod ling_class_attestation;
 pub mod expert_usage;
 pub mod decode_step;
 pub mod programs;

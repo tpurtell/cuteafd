@@ -232,7 +232,10 @@ impl Exl3ReductionPlan {
             let mut result = vec![meta["tile"].clone(), serde_json::Value::Array(threads),
                 route_block.into(),
                 meta["input_format"].as_str().unwrap_or("bf16").into(),
-                codebook.into()];
+                codebook.into(),
+                meta.get("activation").and_then(|v| v.as_str()).unwrap_or("silu").into(),
+                meta.get("fc2_dtype").and_then(|v| v.as_str()).unwrap_or("fp16").into(),
+                meta.get("descriptor_rows").and_then(|v| v.as_u64()).unwrap_or(3).into()];
             for key in ["direct", "warp_specialized", "fused_input_rotation", "token_major_rotation"] {
                 result.push(meta[key].as_bool().unwrap_or(false).into());
             }
@@ -303,9 +306,12 @@ struct Manifest {
     codebook: Option<String>,
     /// `null` for an unclamped SwiGLU (GLM).
     swiglu_limit: Option<f32>,
-    /// Absent for SiLU; otherwise the family's expert arithmetic (`situ`, `silu_post_clamp`).
+    /// Absent for SiLU; otherwise the family's expert arithmetic (`situ`, `silu_post_clamp`, `relu2`).
     #[serde(default)]
     activation: Option<String>,
+    /// Absent for default FP16 FC2 workspace; `"bf16"` for ungated Ergo rotated BF16 FC2.
+    #[serde(default)]
+    fc2_dtype: Option<String>,
     direct: bool,
     #[serde(default = "default_route_block")]
     route_block: usize,
@@ -406,6 +412,49 @@ impl Manifest {
     fn is_gated(&self) -> bool {
         self.activation.as_deref() != Some("relu2")
     }
+    fn fc2_dtype(&self) -> Result<PartialFc2Dtype> {
+        match self.fc2_dtype.as_deref() {
+            None => Ok(PartialFc2Dtype::Fp16),
+            Some("bf16") => {
+                ensure!(
+                    !self.is_gated()
+                        && matches!(
+                            self.codebook()?,
+                            cuteafd_loader::Exl3Codebook::Mcg | cuteafd_loader::Exl3Codebook::Mul1
+                        )
+                        && !self.direct
+                        && !self.row_addresses
+                        && !self.wire_input()?
+                        && self.activations.as_deref() != Some("a8"),
+                    "EXL3 fc2_dtype=bf16 requires ungated packed A16 MCG/MUL1 export"
+                );
+                let fc2 = self.buffers.get("fc2")
+                    .context("EXL3 fc2_dtype=bf16 manifest lacks fc2 buffer")?;
+                let owner = self.buffers.get("rotation_gate")
+                    .context("EXL3 fc2_dtype=bf16 manifest lacks rotation_gate owner")?;
+                let expected_fc2_bytes = self.capacity
+                    .checked_mul(self.top_k)
+                    .and_then(|slots| slots.checked_mul(self.hidden))
+                    .and_then(|elems| elems.checked_mul(2))
+                    .context("EXL3 fc2_dtype=bf16 buffer size overflow")?;
+                ensure!(
+                    expected_fc2_bytes > 0
+                        && fc2.dtype == "torch.bfloat16"
+                        && fc2.allocation == "rotation_gate"
+                        && !fc2.zero_on_create
+                        && owner.dtype == "torch.float16"
+                        && owner.allocation == "rotation_gate"
+                        && !owner.zero_on_create
+                        && fc2.bytes == expected_fc2_bytes
+                        && fc2.bytes <= owner.bytes,
+                    "EXL3 fc2_dtype=bf16 requires BF16 fc2 aliasing direct FP16 rotation_gate owner"
+                );
+                Ok(PartialFc2Dtype::Bf16)
+            }
+            Some("fp16") => anyhow::bail!("EXL3 export must omit default fp16 fc2_dtype"),
+            Some(other) => anyhow::bail!("unknown EXL3 fc2_dtype {other}"),
+        }
+    }
     /// The FITQ WS A8 scratch contract of an `a8` export, validated against its
     /// own buffers; `None` for A16.
     fn fitq_ws_a8(&self) -> Result<Option<&super::fitq_ws_a8::Contract>> {
@@ -429,6 +478,7 @@ impl Manifest {
     fn validate_native_contract(&self) -> Result<()> {
         self.codebook()?;
         self.fitq_ws_a8()?;
+        self.fc2_dtype()?;
         let legacy = self.descriptor_rows.is_none_or(|rows| rows == 3)
             && self.native_info_version.is_none_or(|version| version == 2);
         let compact = self.descriptor_rows == Some(7) && self.native_info_version == Some(3)
@@ -440,6 +490,32 @@ impl Manifest {
         geometry: cuteafd_core::ExpertGeometry) -> Result<()> {
         ensure!(!layout.ergo_unit_major, "Ergo exact unit-major weights require the Ergo rank program, not the legacy EXL3 executor");
         self.validate_native_contract()?;
+        let fc2_dtype = self.fc2_dtype()?;
+        if geometry.family() == Some("ergo") {
+            ensure!(
+                layout.ergo_spark_grouped
+                    && layout.codebook == cuteafd_loader::Exl3Codebook::Mul1
+                    && layout.tiers == [4, 5]
+                    && layout.projection_counts == vec![[0, layout.experts, layout.experts], [0, 0, 0]]
+                    && fc2_dtype == PartialFc2Dtype::Bf16
+                    && !self.direct
+                    && !self.row_addresses
+                    && !self.wire_input()?
+                    && self.descriptor_rows == Some(7)
+                    && self.native_info_version == Some(3)
+                    && layout.unit_map.is_some(),
+                "Ergo EXL3 Spark grouped execution requires typed Ergo Spark grouped K4/MUL1 BF16-FC2 compact residency"
+            );
+        } else {
+            ensure!(
+                !layout.ergo_spark_grouped,
+                "non-Ergo EXL3 execution refuses Ergo Spark grouped residency"
+            );
+            ensure!(
+                fc2_dtype == PartialFc2Dtype::Fp16,
+                "non-Ergo EXL3 execution requires default fp16 fc2_dtype"
+            );
+        }
         if geometry.fp32_combined_reply() {
             ensure!(self.output_dtype == "fp32" && !self.wire_input()? && !self.row_addresses,
                 "ERNIE EXL3 requires ordinary BF16 input and native FP32 output");
@@ -747,11 +823,20 @@ struct LayerBinding {
     local_experts: usize,
 }
 
+/// Element dtype of the core's rotated FC2 buffer consumed by a partial epilogue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PartialFc2Dtype {
+    Fp16,
+    Bf16,
+}
+
 /// What the per-expert partial-reply epilogue reads after the core ran:
-/// the rotated FC2 rows, the layer's svh, and the global-to-local expert map.
+/// the rotated FC2 rows, their element dtype, the layer's svh, and the
+/// global-to-local expert map.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PartialSources {
     pub fc2: CuteafdDeviceBuffer,
+    pub fc2_dtype: PartialFc2Dtype,
     pub svh: CuteafdDeviceBuffer,
     pub expert_map: CuteafdDeviceBuffer,
     pub local_experts: usize,
@@ -899,6 +984,7 @@ pub(crate) struct Exl3Execution<'a> {
     /// The weighted sum's token output; absent for partial-reply families.
     output: Option<CuteafdDeviceBuffer>,
     output_element_bytes: usize,
+    fc2_dtype: PartialFc2Dtype,
     device: i32,
     hidden: usize,
     capacity: usize,
@@ -1052,6 +1138,11 @@ impl<'a> Exl3Execution<'a> {
             "EXL3 execution requires resident layers"
         );
         meta.validate_native_contract()?;
+        let fc2_dtype = meta.fc2_dtype()?;
+        ensure!(
+            fc2_dtype == PartialFc2Dtype::Fp16 || epilogue == Exl3Epilogue::PartialReplies,
+            "EXL3 fc2_dtype=bf16 exports serve partial-reply epilogues only"
+        );
         // The fused direct-reduce owns a zeroed accumulator that every launch
         // returns to zero: one private zero-on-create allocation per execution
         // (never a shared or segment arena), driven by the token-sum epilogue.
@@ -1287,6 +1378,7 @@ impl<'a> Exl3Execution<'a> {
             return Ok(Self {
                 wire, wire_rows: true, _storage: storage, _shared_workspace: None, _weights: weights, layers,
                 route_pointers, route_bytes, output_element_bytes: info.output_element_bytes,
+                fc2_dtype,
                 output: pointers.get("output").copied(), device, hidden: meta.hidden, capacity: rows,
                 group_rows, topk: meta.top_k, modules, library, row_addresses: true,
             });
@@ -1302,6 +1394,7 @@ impl<'a> Exl3Execution<'a> {
             route_pointers,
             route_bytes,
             output_element_bytes: info.output_element_bytes,
+            fc2_dtype,
             output: pointers.get("output").copied(),
             device,
             hidden: meta.hidden,
@@ -1327,6 +1420,9 @@ impl<'a> Exl3Execution<'a> {
     }
     pub(crate) fn output_element_bytes(&self) -> usize {
         self.output_element_bytes
+    }
+    pub(crate) fn fc2_dtype(&self) -> PartialFc2Dtype {
+        self.fc2_dtype
     }
     /// Whether this execution reads its FP8 wire rows only through its own
     /// decode pass (one read of each row), rather than in the core.
@@ -1520,7 +1616,7 @@ impl<'a> Exl3Execution<'a> {
         }
         binding.core.bind(&inputs, rows);
         self.modules.owner.kernel.launch_core(&binding.core.pointers, &binding.core.scalars, stream)?;
-        Ok(PartialSources { fc2: binding.fc2, svh: binding.svh, expert_map: binding.expert_map,
+        Ok(PartialSources { fc2: binding.fc2, fc2_dtype: self.fc2_dtype, svh: binding.svh, expert_map: binding.expert_map,
             local_experts: binding.local_experts, experts: binding.expert_map.bytes / 4 })
     }
 }
@@ -1555,8 +1651,8 @@ mod tests {
             let rows = if compact { 7 } else { 3 };
             let mut layout = V41Exl3Residency {
                 layer: V41Exl3Layer::Backbone(3), world: 6, rank: 0,
-                codebook: cuteafd_loader::Exl3Codebook::Mcg, ergo_unit_major:false,
-                intermediate_start: 0, experts: geometry.experts as usize, intermediate: 384,
+                codebook: cuteafd_loader::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false,
+                ling_slice: None, intermediate_start: 0, experts: geometry.experts as usize, intermediate: 384,
                 tiers: vec![4, 5], projection_counts: vec![], loads: vec![],
                 unit_map: compact.then(|| RankUnits::new(UnitRule::Rotated,
                     geometry.experts as usize, geometry.intermediate as usize, 128, 3, 6, 0)).transpose()?,
@@ -1698,8 +1794,8 @@ mod tests {
             layer: V41Exl3Layer::Backbone(3),
             world: 6,
             rank: 0,
-            codebook: cuteafd_loader::Exl3Codebook::Mul1, ergo_unit_major:false,
-            intermediate_start: 0,
+            codebook: cuteafd_loader::Exl3Codebook::Mul1, ergo_unit_major:false, ergo_spark_grouped:false,
+            ling_slice: None, intermediate_start: 0,
             experts: geometry.experts as usize,
             intermediate: 384,
             tiers: tiers.to_vec(),
@@ -2073,4 +2169,141 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn ergo_spark_grouped_manifest_validates_fc2_dtype_alias_and_reduction_signature() -> Result<()> {
+        use cuteafd_loader::{plan::testing::write_ergo_mc_snapshot, V41Exl3Layer};
+        let dir = tempfile::tempdir()?;
+        write_ergo_mc_snapshot(dir.path());
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let ergo = cuteafd_core::ExpertGeometry::ERGO;
+        let grouped = catalog.exl3().unwrap().balanced_residency_with_mode(
+            V41Exl3Layer::Backbone(1), 6, 0, cuteafd_core::ErgoSparkExl3Mode::Grouped,
+        )?;
+        assert!(grouped.ergo_spark_grouped && !grouped.ergo_unit_major);
+
+        let make_meta = |cap: usize, fc2_dtype: Option<&str>, activation: &str| {
+            let rot_bytes = cap * 8 * 8192 * 2;
+            let mut v = serde_json::json!({
+                "schema": "cuteafd.v41-exl3-aot.v1",
+                "output_dtype": "bf16",
+                "sparkinfer_revision": "test",
+                "hidden": ergo.hidden,
+                "intermediate": grouped.intermediate,
+                "experts": ergo.experts,
+                "capacity": cap,
+                "decode_capacity": cap <= 128,
+                "top_k": ergo.topk,
+                "bits": [4, 5],
+                "codebook": "mul1",
+                "swiglu_limit": serde_json::Value::Null,
+                "activation": activation,
+                "direct": false,
+                "route_block": 8,
+                "sms": 48,
+                "blocks_per_sm": 2,
+                "tile": [64, 128, 64, 128],
+                "descriptor_rows": 7,
+                "native_info_version": 3,
+                "buffers": {
+                    "rotation_gate": {"bytes": rot_bytes, "dtype": "torch.float16", "allocation": "rotation_gate", "zero_on_create": false},
+                    "fc2": {"bytes": rot_bytes, "dtype": "torch.bfloat16", "allocation": "rotation_gate", "zero_on_create": false}
+                },
+                "objects": [{
+                    "label": "v41_exl3_core",
+                    "pointer_slots": ["gate_suh_ptr", "up_suh_ptr", "svh_ptr"],
+                    "scalar_slots": ["active_m"]
+                }],
+                "trellis_lut": {"file": "lut", "bytes": 16, "sha256": "test"}
+            });
+            if let Some(dt) = fc2_dtype {
+                v["fc2_dtype"] = serde_json::json!(dt);
+            }
+            v
+        };
+
+        let valid: Manifest = serde_json::from_value(make_meta(80, Some("bf16"), "relu2"))?;
+        assert_eq!(valid.fc2_dtype()?, PartialFc2Dtype::Bf16);
+        valid.validate_residency(&grouped, ergo)?;
+
+        // Legacy unit-major Ergo residency is refused by grouped executor.
+        let legacy = catalog.exl3().unwrap().balanced_residency_with_mode(
+            V41Exl3Layer::Backbone(1), 6, 0, cuteafd_core::ErgoSparkExl3Mode::Rank,
+        )?;
+        assert!(valid.validate_residency(&legacy, ergo).is_err());
+
+        // Non-Ergo geometry refuses Ergo grouped residency and bf16 fc2_dtype.
+        assert!(valid.validate_residency(&grouped, cuteafd_core::ExpertGeometry::GLM5).is_err());
+
+        // Explicit default fp16 is refused (zero non-Ergo manifest drift).
+        let explicit_fp16: Manifest = serde_json::from_value(make_meta(80, Some("fp16"), "relu2"))?;
+        assert!(explicit_fp16.validate_native_contract().is_err());
+
+        // Unaliased fc2 buffer is refused for fc2_dtype=bf16.
+        let mut bad_alias = make_meta(80, Some("bf16"), "relu2");
+        bad_alias["buffers"]["fc2"]["allocation"] = serde_json::json!("fc2");
+        assert!(serde_json::from_value::<Manifest>(bad_alias)?.validate_native_contract().is_err());
+
+        // Empty buffers map, missing fc2/rotation_gate, wrong dtype, zero_on_create, or wrong size
+        // are unconditionally refused by validate_native_contract() and Exl3Execution::validate_artifact().
+        let mut empty_buffers = make_meta(80, Some("bf16"), "relu2");
+        empty_buffers["buffers"] = serde_json::json!({});
+        assert!(
+            serde_json::from_value::<Manifest>(empty_buffers.clone())?
+                .validate_native_contract()
+                .unwrap_err()
+                .to_string()
+                .contains("lacks fc2 buffer")
+        );
+        let empty_dir = dir.path().join("empty_buffers");
+        std::fs::create_dir_all(&empty_dir)?;
+        std::fs::write(empty_dir.join("v41_exl3.json"), serde_json::to_vec(&empty_buffers)?)?;
+        assert!(Exl3Execution::validate_artifact(&empty_dir).is_err());
+
+        let mut missing_owner = make_meta(80, Some("bf16"), "relu2");
+        missing_owner["buffers"].as_object_mut().unwrap().remove("rotation_gate");
+        assert!(
+            serde_json::from_value::<Manifest>(missing_owner)?
+                .validate_native_contract()
+                .unwrap_err()
+                .to_string()
+                .contains("lacks rotation_gate owner")
+        );
+
+        let mut wrong_fc2_dtype = make_meta(80, Some("bf16"), "relu2");
+        wrong_fc2_dtype["buffers"]["fc2"]["dtype"] = serde_json::json!("torch.float16");
+        assert!(serde_json::from_value::<Manifest>(wrong_fc2_dtype)?.validate_native_contract().is_err());
+
+        let mut wrong_owner_dtype = make_meta(80, Some("bf16"), "relu2");
+        wrong_owner_dtype["buffers"]["rotation_gate"]["dtype"] = serde_json::json!("torch.bfloat16");
+        assert!(serde_json::from_value::<Manifest>(wrong_owner_dtype)?.validate_native_contract().is_err());
+
+        let mut zero_owner = make_meta(80, Some("bf16"), "relu2");
+        zero_owner["buffers"]["rotation_gate"]["zero_on_create"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<Manifest>(zero_owner)?.validate_native_contract().is_err());
+
+        let mut undersized_fc2 = make_meta(80, Some("bf16"), "relu2");
+        undersized_fc2["buffers"]["fc2"]["bytes"] = serde_json::json!(16);
+        assert!(serde_json::from_value::<Manifest>(undersized_fc2)?.validate_native_contract().is_err());
+
+        let mut undersized_owner = make_meta(80, Some("bf16"), "relu2");
+        undersized_owner["buffers"]["rotation_gate"]["bytes"] = serde_json::json!(16);
+        assert!(serde_json::from_value::<Manifest>(undersized_owner)?.validate_native_contract().is_err());
+
+        // Exl3ReductionPlan checks activation, fc2_dtype, and descriptor_rows across decode capacities.
+        let pkg_root = dir.path().join("pkg");
+        let dirs: Vec<_> = [1, 16, 80].into_iter().map(|cap| pkg_root.join(format!("m{cap}"))).collect();
+        for (cap, d) in [1, 16, 80].into_iter().zip(&dirs) {
+            std::fs::create_dir_all(d)?;
+            std::fs::write(d.join("v41_exl3.json"), serde_json::to_vec(&make_meta(cap, Some("bf16"), "relu2"))?)?;
+        }
+        Exl3ReductionPlan::new(&dirs)?;
+
+        // Mismatched fc2_dtype at m80 fails reduction plan.
+        std::fs::write(dirs[2].join("v41_exl3.json"), serde_json::to_vec(&make_meta(80, None, "relu2"))?)?;
+        assert!(Exl3ReductionPlan::new(&dirs).is_err());
+        // Mismatched activation at m80 fails reduction plan.
+        std::fs::write(dirs[2].join("v41_exl3.json"), serde_json::to_vec(&make_meta(80, Some("bf16"), "silu"))?)?;
+        assert!(Exl3ReductionPlan::new(&dirs).is_err());
+        Ok(())
+    }
 }

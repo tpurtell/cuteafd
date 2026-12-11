@@ -517,7 +517,7 @@ mod tests {
     fn ergo_pre_export_policy_stays_explicit_and_shared_without_claiming_exported_registry() {
         use crate::formats::fp8_experts::Slicing;
         assert!(!has_exported_spark_package("ergo:mxfp4"));
-        assert!(!has_exported_spark_package("ergo:exl3-k45-mul1"));
+        assert!(has_exported_spark_package("ergo:exl3-k45-mul1"));
         assert!(has_exported_spark_package("muse:exl3-k45"));
         let muse = spark_recipe("muse:exl3-k45", 4096, 4).unwrap();
         assert!(muse.exported);
@@ -546,42 +546,53 @@ mod tests {
                 spark_recipe("ergo:exl3-k45-mul1", 4096, world),
                 Err(SparkRecipeRefusal::MissingPackage { .. })
             ));
+            assert!(matches!(
+                spark_serving_recipe("ergo:exl3-k45-mul1", 4096, world),
+                Err(SparkRecipeRefusal::MissingPackage { .. })
+            ));
         }
         let exported_widths = [512, 640, 768, 1024, 2048, 4096];
         for world in exl3_worlds {
             assert!(exl3_policy.exact_storage(world));
             let recipe = spark_recipe("ergo:exl3-k45-mul1", 4096, world).unwrap();
             assert_eq!(recipe.slicing, Slicing::Blocks(128));
-            assert!(!recipe.exported);
-            assert!(matches!(
-                spark_serving_recipe("ergo:exl3-k45-mul1", 4096, world),
-                Err(SparkRecipeRefusal::MissingPackage { .. })
-            ));
+            assert!(recipe.exported);
+            assert_eq!(
+                spark_serving_recipe("ergo:exl3-k45-mul1", 4096, world).unwrap(),
+                recipe
+            );
             assert!(recipe.widths.iter().all(|w| exported_widths.contains(w)));
             assert!(recipe.stored_widths.iter().all(|w| exported_widths.contains(w)));
         }
 
-        // Checkpoint/worker serving admission must also reject unexported Ergo packages.
-        for (is_exl3, world, pkg) in [
-            (false, 4, "ergo:mxfp4"),
-            (true, 6, "ergo:exl3-k45-mul1"),
-        ] {
+        // Checkpoint/worker serving admission still rejects unexported MXFP4
+        // while admitting the exported EXL3 K45 MUL1 package at TP6.
+        {
             let dir = tempfile::tempdir().unwrap();
-            if is_exl3 {
-                crate::plan::testing::write_ergo_mc_snapshot(dir.path());
-            } else {
-                crate::plan::testing::write_ergo_mxfp4_snapshot(dir.path());
-            }
+            crate::plan::testing::write_ergo_mxfp4_snapshot(dir.path());
             let headers = crate::plan::files::open_role(
                 dir.path(),
-                crate::plan::files::ReadRole::Spark { rank: 0, world },
+                crate::plan::files::ReadRole::Spark { rank: 0, world: 4 },
             )
             .unwrap();
             let err = format!(
                 "{:#}",
-                super::checkpoint_spark_recipe(&headers, world, &[1]).unwrap_err()
+                super::checkpoint_spark_recipe(&headers, 4, &[1]).unwrap_err()
             );
-            assert!(err.contains(pkg), "expected {pkg} refusal, got {err}");
+            assert!(err.contains("ergo:mxfp4"), "expected ergo:mxfp4 refusal, got {err}");
+        }
+        {
+            let dir = tempfile::tempdir().unwrap();
+            crate::plan::testing::write_ergo_mc_snapshot(dir.path());
+            let headers = crate::plan::files::open_role(
+                dir.path(),
+                crate::plan::files::ReadRole::Spark { rank: 0, world: 6 },
+            )
+            .unwrap();
+            let recipe = super::checkpoint_spark_recipe(&headers, 6, &[1]).unwrap();
+            assert!(recipe.exported);
+            assert_eq!(recipe.widths, vec![768; 6]);
+            assert_eq!(recipe.rule, cuteafd_core::tp_units::UnitRule::Rotated);
         }
     }
 
@@ -1057,4 +1068,49 @@ mod tests {
         assert_eq!(stored_slice(640, 16, 6), Some(128));
         assert_eq!(stored_slice(2048, 16, 6), Some(384));
     }
+}
+
+/// Exact Ling per-layer/rank bank recipe. This deliberately does not enter
+/// SparkRecipe's legacy installed/serving registry: class attestation and
+/// runtime owners must be implemented before it can authorize launches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LingLayerBankRecipe {
+    pub rule: cuteafd_core::tp_units::UnitRule,
+    pub world: usize,
+    pub layers: Vec<Vec<crate::families::ling3::routed::LingLayerSlice>>,
+    pub rank_layouts: Vec<std::collections::BTreeSet<String>>,
+}
+
+pub fn checkpoint_ling_bank_recipe(checkpoint: &super::Checkpoint, world: usize,
+    layers: &[usize], role: crate::families::ling3::routed::LingRoutedRole)
+    -> anyhow::Result<LingLayerBankRecipe> {
+    use crate::families::ling3::{Ling3Config, routed::*};
+    use super::families::ling3::{routed_catalog_contract, RoutedCatalogFormat};
+    let (_, format, _) = routed_catalog_contract(checkpoint)?;
+    let format = match format {
+        RoutedCatalogFormat::Fp8 => LingRoutedFormat::Fp8,
+        RoutedCatalogFormat::Exl3K4 => LingRoutedFormat::Exl3K45Mul1,
+    };
+    let cfg = Ling3Config::from_hf(&checkpoint.config)?;
+    ling_bank_recipe(&cfg, world, layers, role, format)
+}
+
+fn ling_bank_recipe(cfg: &crate::families::ling3::Ling3Config, world: usize,
+    layers: &[usize], role: crate::families::ling3::routed::LingRoutedRole,
+    format: crate::families::ling3::routed::LingRoutedFormat) -> anyhow::Result<LingLayerBankRecipe> {
+    use anyhow::ensure;
+    use crate::families::ling3::routed::*;
+    ensure!((1..=8).contains(&world) && (role != LingRoutedRole::Rtx || world <= 2)
+        && !layers.is_empty() && layers.windows(2).all(|pair| pair[0] < pair[1]),
+        "invalid Ling hosted layer/role/world");
+    let mut rank_layouts = vec![std::collections::BTreeSet::new(); world];
+    let layer_slices = layers.iter().map(|&layer| {
+        (0..world).map(|rank| {
+            let slice = LingLayerSlice::new(cfg, layer, world, rank)?;
+            rank_layouts[rank].insert(LingBankKey::new(slice, role, format).directory());
+            Ok(slice)
+        }).collect::<anyhow::Result<Vec<_>>>()
+    }).collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(LingLayerBankRecipe { rule: cuteafd_core::tp_units::layer_rule(cfg.moe_intermediate / 128, world),
+        world, layers: layer_slices, rank_layouts })
 }

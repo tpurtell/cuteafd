@@ -19,6 +19,7 @@ import argparse
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -450,7 +451,7 @@ class WorkerRuns:
     def run(self, command, *, env, log, timeout):
         self.check()
         wrapped = [sys.executable, str(ROOT / "scripts/build/build-process.py"),
-                   "--grace", "20", "--timeout", str(timeout), "--", *command]
+                   "--grace", "20", "--timeout", str(timeout), "--label", "compile job", "--", *command]
         # The supervisor owns its descendants even if export-cache.py exited
         # first. Do not apply subprocess.run(timeout) to the cache launcher.
         with self.lock:
@@ -469,7 +470,13 @@ class WorkerRuns:
                         status = process.wait()
                         break
             if status:
-                raise subprocess.CalledProcessError(status, command)
+                if hasattr(log, "flush"):
+                    log.flush()
+                log_path = getattr(log, "name", "<worker-log>")
+                state = "cancelled" if (self.signal_requested or self.cancelled.is_set()) else "failed"
+                detail = f"Placement compile worker {state}: exit={status}, timeout_limit={timeout}s, log={log_path}"
+                print(detail, file=sys.stderr, flush=True)
+                raise subprocess.CalledProcessError(status, command, stderr=detail)
             self.check()
         except BaseException as error:
             self.cancel(error)
@@ -521,25 +528,70 @@ def catalog_groups(catalog):
     return programs, names, labels
 
 
-def program_shards(catalog, workers):
+# Measured against cand-agy-batch14 (5,212 catalog groups / 5,368 labels,
+# 9,049 s with cached backend; #10636 hit 7,200 s cold after 2,122 rows because
+# deciles 0-1 hold 70% of total frontend work). Strided interleaving at <=160
+# whole catalog groups yields 33 balanced chunks (157-158 groups / 159-167
+# labels; 169-435 s cached, ~870 s 2x cold max vs 7,200 s per-invocation limit)
+# with ~297 s aggregate startup overhead (~9 s/chunk), fine-grained W2 dynamic
+# work-stealing (~2 s W2 tail imbalance with packages), and periodic RSS resets
+# between subprocesses, independent of admitted worker count.
+PROGRAM_BATCH_MAX_GROUPS = 160
+SELECTABLE_SM170_EXPORTERS = ("export_b12x_dsv4_aot.py", "package_fp8_moe_aot.py")
+
+
+def program_shards(catalog, max_groups=None):
     programs, _, _ = catalog_groups(catalog)
-    count = min(positive(workers, "shard worker count"), len(programs))
-    # Interleave entire catalog groups, not individual SM170/188 plan labels.
+    limit = positive(PROGRAM_BATCH_MAX_GROUPS if max_groups is None else max_groups, "program batch limit")
+    count = math.ceil(len(programs) / limit)
+    # Interleave entire catalog groups, not individual SM170/188 plan labels, so
+    # heavy attention/dense families spread evenly across bounded batches
+    # independent of admitted worker count.
     return [[label for program in programs[index::count] for label in program["labels"]]
             for index in range(count)]
 
 
+def label_batches(labels, max_labels=None):
+    ordered = sorted(labels)
+    if not ordered:
+        return []
+    if len(set(ordered)) != len(ordered):
+        raise ValueError("duplicate selected labels")
+    limit = positive(PROGRAM_BATCH_MAX_GROUPS if max_labels is None else max_labels, "label batch limit")
+    count = math.ceil(len(ordered) / limit)
+    # Stride sorted labels so adjacent heavy families spread evenly across
+    # bounded SM170 batches independent of admitted worker count.
+    return [ordered[index::count] for index in range(count)]
+
+
 def merge_program_shards(catalog, directories, output, expected_shards=None):
-    _, names, labels = catalog_groups(catalog)
+    groups, names, labels = catalog_groups(catalog)
+    label_to_group = {label: group["name"] for group in groups for label in group["labels"]}
+    group_labels = {group["name"]: set(group["labels"]) for group in groups}
     manifest = catalog["manifest"]
     programs, records, plans = {}, {}, {}
     headers, includes = {}, {}
     contexts = []
-    if expected_shards is not None and len(directories) != len(expected_shards):
-        raise ValueError("missing requested shard")
+    if not directories:
+        raise ValueError("missing program shards")
+    if expected_shards is not None:
+        if len(directories) != len(expected_shards):
+            raise ValueError("missing requested shard")
+        if any(not shard for shard in expected_shards):
+            raise ValueError("empty requested shard")
+        flat = [label for shard in expected_shards for label in shard]
+        if len(set(flat)) != len(flat) or set(flat) != set(labels):
+            raise ValueError("requested shards do not cover catalog exactly")
     for index, directory in enumerate(directories):
+        if directory is None:
+            raise ValueError("missing shard directory")
+        expected_groups = None
         if expected_shards is not None:
-            expected_artifacts = {label + suffix for label in expected_shards[index] for suffix in (".o", ".h")}
+            shard_labels = set(expected_shards[index])
+            expected_groups = {label_to_group[label] for label in shard_labels}
+            if any(not group_labels[group_name] <= shard_labels for group_name in expected_groups):
+                raise ValueError("requested shard splits a catalog plan group")
+            expected_artifacts = {label + suffix for label in shard_labels for suffix in (".o", ".h")}
             actual_artifacts = {path.name for path in directory.iterdir()
                                 if path.suffix in (".o", ".h") and path.name != "dsv4_programs.h"}
             if actual_artifacts != expected_artifacts:
@@ -547,11 +599,15 @@ def merge_program_shards(catalog, directories, output, expected_shards=None):
         part = json.loads((directory / "dsv4_programs.json").read_text())
         if {key: value for key, value in part.items() if key != "programs"} != {key: value for key, value in manifest.items() if key != "programs"}:
             raise ValueError("shard manifest differs from catalog")
+        part_names = set()
         for program in part["programs"]:
             key = program["object_file"].removesuffix(".o") if "object_file" in program else program["name"]
             if key in programs:
                 raise ValueError("duplicate shard program")
             programs[key] = program
+            part_names.add(key)
+        if expected_groups is not None and part_names != expected_groups:
+            raise ValueError("shard programs differ from requested labels")
         for name, target in (("program-records.json", records), ("comparison-plans.json", plans)):
             data = json.loads((directory / name).read_text())
             if expected_shards is not None:
@@ -623,12 +679,13 @@ def pinned_worker_env():
     return env
 
 
-def compile_program_shards(job, staging, previous, lock, timeout, backend_cache, verify_skips, pool, workers, runs, start_packages):
+def compile_program_shards(job, staging, previous, lock, timeout, backend_cache, verify_skips,
+                           pool, runs, start_packages, skipped=False, verify=None):
     name, exporter, extra = job
     output = staging / name
     output.mkdir(parents=True, exist_ok=True)
-    scratch = staging / ".program-shards"
-    scratch.mkdir()
+    scratch = staging / ".program-shards" / name
+    scratch.mkdir(parents=True)
     catalog_dir = scratch / "catalog"
     catalog_dir.mkdir()
     payload = dict(sms=188, exporter=exporter, args=extra, program_records=True)
@@ -640,7 +697,7 @@ def compile_program_shards(job, staging, previous, lock, timeout, backend_cache,
         run_worker({**payload, "output": str(catalog_dir), "catalog_only": True}, staging, timeout, env, log, runs)
     catalog = json.loads((catalog_dir / "program-catalog.json").read_text())
     setup = time.monotonic() - started
-    shards = program_shards(catalog, workers)
+    shards = program_shards(catalog)
 
     def compile_shard(item):
         index, labels = item
@@ -650,18 +707,35 @@ def compile_program_shards(job, staging, previous, lock, timeout, backend_cache,
             run_worker({**payload, "output": str(directory), "selected_objects": labels}, staging, timeout, env, log, runs)
         return directory
 
-    pending = {pool.submit(runs.call, compile_shard, (index, labels)): index
-               for index, labels in enumerate(shards)}
-    start_packages()
-    directories = [None] * len(shards)
-    for future in as_completed(pending):
-        directories[pending[future]] = future.result()
-    summary = merge_program_shards(catalog, directories, output, shards)
-    # Existing FIFO scheduling: all package submissions precede SM170 here.
-    # Measure its queue wait separately before considering Step B.
-    sm170 = pool.submit(runs.call, check_job_sm170, job, staging, previous, timeout, env,
-                        verify_all=verify_skips, runs=runs).result()
-    summary["execution_stats"] = {"stage0_skipped": False, "verified_skip": False,
+    if pool is None:
+        directories = [runs.call(compile_shard, (index, labels)) for index, labels in enumerate(shards)]
+        summary = merge_program_shards(catalog, directories, output, shards)
+        if verify is not None:
+            verify()
+        sm170 = check_job_sm170(job, staging, previous, timeout, env, verify_all=verify_skips, runs=runs)
+    else:
+        pending = {pool.submit(runs.call, compile_shard, (index, labels)): index
+                   for index, labels in enumerate(shards)}
+        start_packages()
+        directories = [None] * len(shards)
+        try:
+            for future in as_completed(pending):
+                directories[pending[future]] = future.result()
+        except BaseException as error:
+            runs.cancel(error)
+            for future in pending:
+                future.cancel()
+            raise
+        summary = merge_program_shards(catalog, directories, output, shards)
+        if verify is not None:
+            verify()
+        # Existing FIFO scheduling: package submissions precede SM170 batches here;
+        # submitting each SM170 batch to pool keeps worker concurrency bounded without deadlock.
+        sm170 = check_job_sm170(job, staging, previous, timeout, env, verify_all=verify_skips,
+                                runs=runs, pool=pool)
+    reuse = summary.get("backend_reuse", {})
+    summary["execution_stats"] = {"stage0_skipped": skipped, "verified_skip": skipped and verify_skips,
+                                  "backend_hits": reuse.get("hits", 0), "backend_misses": reuse.get("misses", 0),
                                   "catalog_seconds": setup, "shards": len(shards),
                                   "wall_seconds": time.monotonic() - started, **sm170}
     return summary
@@ -757,15 +831,47 @@ def verify_job_metadata(previous, current, lock, name, prior_records=None):
         raise ValueError(f"--verify-skips changed IR or placement metadata in skipped job {name}: {changed}")
 
 
-def check_job_sm170(job, staging, previous, timeout, env, verify_all=False, runs=None):
+def _extract_sm170_hashes(directory, expected_paths=None):
+    data = json.loads((directory / "program-records.json").read_text())
+    if not isinstance(data, dict):
+        raise ValueError("malformed SM170 program-records.json")
+    if expected_paths is not None and set(data) != set(expected_paths):
+        raise ValueError("SM170 batch records differ from requested labels")
+    hashes = {}
+    for path in (expected_paths if expected_paths is not None else data):
+        record = data.get(path)
+        digest = record.get("object_sha256") if isinstance(record, dict) else None
+        if not isinstance(digest, str) or not digest:
+            raise ValueError(f"SM170 record missing object_sha256: {path}")
+        hashes[path] = digest
+    return hashes
+
+
+def collect_sm170_batches(batches, directories, selected):
+    if len(directories) != len(batches):
+        raise ValueError("missing SM170 batch directory")
+    secondary = {}
+    for batch_paths, batch_dir in zip(batches, directories):
+        if batch_dir is None:
+            raise ValueError("missing SM170 batch directory")
+        part = _extract_sm170_hashes(batch_dir, batch_paths)
+        if secondary.keys() & part.keys():
+            raise ValueError("duplicate SM170 batch record")
+        secondary.update(part)
+    if set(secondary) != set(selected):
+        raise ValueError("SM170 batches do not cover selected labels exactly")
+    return secondary
+
+
+def check_job_sm170(job, staging, previous, timeout, env, verify_all=False, runs=None, pool=None):
     if runs is None:
         with WorkerRuns() as local:
-            return check_job_sm170(job, staging, previous, timeout, env, verify_all, local)
+            return check_job_sm170(job, staging, previous, timeout, env, verify_all, local, pool=pool)
     name, exporter, extra = job
     directory = staging / name
     records_path = directory / "program-records.json"
     if not records_path.exists():
-        return {"sm170_seconds": 0, "sm170_programs": 0}
+        return {"sm170_seconds": 0, "sm170_programs": 0, "sm170_batches": 0}
     records = json.loads(records_path.read_text())
     current = publication_records(staging, [job])
     prior_records = json.loads((previous / "INPUTS.json").read_text())["program_records"] if previous else {}
@@ -775,27 +881,87 @@ def check_job_sm170(job, staging, previous, timeout, env, verify_all=False, runs
                 for category in ("added", "changed") for entry in report[category]}
     if verify_all:
         selected = set(records)
-    for path, record in records.items():
+    updated = {path: dict(record) for path, record in records.items()}
+    for path, record in updated.items():
         prior = old.get(name + "/" + path, {})
         if path not in selected and prior.get("object_sha256") == record["object_sha256"]:
             if "sm170_object_sha256" in prior:
                 record["sm170_object_sha256"] = prior["sm170_object_sha256"]
     started = time.monotonic()
+    batch_count = 0
     if selected:
-        output = staging / ".sm170" / name
-        output.mkdir(parents=True)
-        payload = dict(sms=170, exporter=exporter, args=extra, output=str(output), program_records=True)
-        if exporter in ("export_b12x_dsv4_aot.py", "package_fp8_moe_aot.py"):
-            payload["selected_objects"] = sorted(Path(path).stem for path in selected)
-        # EXL3 exports multiple objects within one fork call: recompile its whole
-        # touched job, but only compare and publish the requested changed records.
-        with (output / "export.log").open("w") as log:
-            run_worker(payload, staging, timeout, env, log, runs)
-        secondary = json.loads((output / "program-records.json").read_text())
-        for path in selected:
-            records[path]["sm170_object_sha256"] = secondary[path]["object_sha256"]
-    records_path.write_text(json.dumps(records, indent=2, sort_keys=True) + "\n")
-    return {"sm170_seconds": round(time.monotonic() - started, 3), "sm170_programs": len(selected)}
+        if exporter in SELECTABLE_SM170_EXPORTERS:
+            selected_paths = sorted(selected)
+            if any(not path.endswith(".o") or Path(path).name != path for path in selected_paths):
+                raise ValueError(f"invalid selectable SM170 record path in {name}")
+            if len({Path(path).stem for path in selected_paths}) != len(selected_paths):
+                raise ValueError(f"duplicate SM170 label stem in {name}")
+            batches = label_batches(selected_paths)
+            batch_count = len(batches)
+            sm170_root = staging / ".sm170" / name
+            sm170_root.mkdir(parents=True)
+
+            def compile_sm170_batch(item):
+                index, batch_paths = item
+                batch_dir = sm170_root / str(index)
+                batch_dir.mkdir()
+                payload = dict(sms=170, exporter=exporter, args=extra, output=str(batch_dir),
+                               program_records=True,
+                               selected_objects=[Path(path).stem for path in batch_paths])
+                with (batch_dir / "export.log").open("w") as log:
+                    run_worker(payload, staging, timeout, env, log, runs)
+                return batch_dir
+
+            if pool is None:
+                batch_dirs = [runs.call(compile_sm170_batch, (index, batch_paths))
+                              for index, batch_paths in enumerate(batches)]
+            else:
+                pending = {pool.submit(runs.call, compile_sm170_batch, (index, batch_paths)): index
+                           for index, batch_paths in enumerate(batches)}
+                batch_dirs = [None] * len(batches)
+                try:
+                    for future in as_completed(pending):
+                        batch_dirs[pending[future]] = future.result()
+                except BaseException as error:
+                    runs.cancel(error)
+                    for future in pending:
+                        future.cancel()
+                    raise
+            secondary = collect_sm170_batches(batches, batch_dirs, selected)
+            for path in selected_paths:
+                updated[path]["sm170_object_sha256"] = secondary[path]
+        else:
+            batch_count = 1
+            output = staging / ".sm170" / name
+            output.mkdir(parents=True)
+            payload = dict(sms=170, exporter=exporter, args=extra, output=str(output), program_records=True)
+            # EXL3 exports multiple objects within one fork call: recompile its whole
+            # touched job, but only compare and publish the requested changed records.
+            def compile_whole_sm170():
+                with (output / "export.log").open("w") as log:
+                    run_worker(payload, staging, timeout, env, log, runs)
+
+            if pool is None:
+                runs.call(compile_whole_sm170)
+            else:
+                pool.submit(runs.call, compile_whole_sm170).result()
+            data = json.loads((output / "program-records.json").read_text())
+            if not isinstance(data, dict):
+                raise ValueError("malformed SM170 program-records.json")
+            missing = sorted(path for path in selected if path not in data)
+            if missing:
+                raise ValueError(f"SM170 output missing selected records: {missing}")
+            for path in sorted(selected):
+                record = data[path]
+                digest = record.get("object_sha256") if isinstance(record, dict) else None
+                if not isinstance(digest, str) or not digest:
+                    raise ValueError(f"SM170 record missing object_sha256: {path}")
+                updated[path]["sm170_object_sha256"] = digest
+    # Retain original primary records on disk until every secondary batch
+    # succeeds and exact union validation passes.
+    records_path.write_text(json.dumps(updated, indent=2, sort_keys=True) + "\n")
+    return {"sm170_seconds": round(time.monotonic() - started, 3),
+            "sm170_programs": len(selected), "sm170_batches": batch_count}
 
 
 def compile_job(job, staging, previous, lock, timeout, backend_cache=None, verify_skips=False,
@@ -831,12 +997,11 @@ def compile_job(job, staging, previous, lock, timeout, backend_cache=None, verif
             summary["execution_stats"] = {"stage0_skipped": True, "verified_skip": False,
                                           "backend_hits": 0, "backend_misses": 0}
             return summary
-    if program_pool is not None and workers > 1:
-        summary = compile_program_shards(job, staging, previous, lock, timeout, backend_cache,
-                                         verify_skips, program_pool, workers, runs, start_packages)
-        if skipped:
-            verify_job_metadata(prior_directory, output, lock, name, prior_records)
-        return summary
+    if program_pool is not None or (name == "programs" and "--geometry" in extra):
+        verify = (lambda: verify_job_metadata(prior_directory, output, lock, name, prior_records)) if skipped else None
+        return compile_program_shards(job, staging, previous, lock, timeout, backend_cache,
+                                      verify_skips, program_pool, runs, start_packages,
+                                      skipped=skipped, verify=verify)
     env = pinned_worker_env()
     print(f"Placement export {name}: {extra}", flush=True)
     with (output / "export.log").open("w") as log:
@@ -1286,7 +1451,9 @@ def main():
     parser.add_argument("--ernie55f-target", action="store_true",
                         help="stage only ERNIE target placement jobs using separate source/lock overrides; "
                              "requires --staging, never writes a publishable INPUTS.json")
-    parser.add_argument("--timeout", type=int, default=7200)
+    parser.add_argument("--timeout", type=int, default=7200,
+                        help="seconds per compile worker invocation (catalog, program batch, SM170 batch, "
+                             "or package job); outer durable-job timeout must cover aggregate runtime")
     parser.add_argument("--workers", type=int, default=None,
                         help="CPU export worker upper limit (full publications use admitted 1–2 worker cap; "
                         "V4 and ERNIE target-only retain 30 GiB per-worker admission)")

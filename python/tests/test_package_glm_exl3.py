@@ -42,12 +42,14 @@ class GlmExl3PackageTest(unittest.TestCase):
         self.assertEqual(set(coordinator), {"rtx-tp1", "rtx-tp2"})
         self.assertEqual(coordinator["rtx-tp1"], (3072, 896, 16, "fp32", ["rtx-tp1"]))
         self.assertEqual(coordinator["rtx-tp2"], (1536, 896, 16, "fp32", ["rtx-tp2"]))
-        self.assertEqual(tool.activation("step5"), "silu_post_clamp")
-        situ_geometries = {"kimik3", "inkling2", "ernie55f"}
-        for geometry in situ_geometries:
-            self.assertEqual(tool.activation(geometry), "situ", geometry)
-        for geometry in set(tool.GEOMETRIES) - situ_geometries - {"step5"}:
-            self.assertEqual(tool.activation(geometry), "silu", geometry)
+        # Keep each shipped family exception explicit. Inkling and ERNIE
+        # use Situ; Ergo uses ReLU^2; treating them as default SiLU would change numerics.
+        expected = {"kimik3": "situ", "step5": "silu_post_clamp",
+                    "inkling2": "situ", "ernie55f": "situ", "ergo": "relu2"}
+        self.assertLessEqual(set(expected), set(tool.GEOMETRIES))
+        for geometry in sorted(tool.GEOMETRIES):
+            with self.subTest(geometry=geometry):
+                self.assertEqual(tool.activation(geometry), expected.get(geometry, "silu"))
 
     def test_kimi_capacity_set(self):
         # Kimi drops only m16 (K128 tiles drift against M1 decode; rows 2..16

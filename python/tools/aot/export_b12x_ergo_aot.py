@@ -8,10 +8,10 @@ import _pinned_sparkinfer
 
 FORMATS = ("bf16", "nvfp4", "fp8", "i8")
 # Ergo normalizes each expert after the reply, so its NVFP4 reply is SparkInfer's row-scaled
-# record. The tiled MXFP4 epilogue cannot write it (no row maximum) or the i8 record (no
-# whole group of 64): MXFP4 experts reply in BF16 or FP8.
+# record. The tiled MXFP4 epilogue cannot write it (no row maximum): MXFP4 experts reply in
+# BF16, FP8 or i8. Only the Spark (SM121) worker replies in i8; RTX onboarding binds BF16.
 RECORDS = {"bf16": "bf16", "nvfp4": "nvfp4r", "fp8": "fp8", "i8": "i8"}
-MXFP4_FORMATS = ("bf16", "fp8")
+MXFP4_FORMATS = {120: ("bf16", "fp8"), 121: ("bf16", "fp8", "i8")}
 FAMILIES = ("ergo_attention", "ergo_exl3", "ergo_mxfp4", "ergo_tp")
 HEAD_MAX_ROWS = 128
 
@@ -87,7 +87,8 @@ def _wire_quantizer():
 
 def _exl3(max_rows):
     from b12x.integration.cuteafd.ergo_exl3_rank import (
-        WIDTHS, compile_ergo_exl3_partial_aot, compile_ergo_exl3_rank_aot, compile_ergo_exl3_route_rows_aot,
+        WIDTHS, compile_ergo_exl3_partial_aot, compile_ergo_exl3_rank_aot,
+        compile_ergo_exl3_rot_partial_aot, compile_ergo_exl3_route_rows_aot,
     )
 
     entries = [(f"rank_{width}", "ergo_exl3_rank", {"max_rows": max_rows, "width": width},
@@ -98,6 +99,10 @@ def _exl3(max_rows):
     for fmt in FORMATS:
         entries.append((f"partial_{fmt}", "ergo_exl3_partial", {"max_rows": max_rows, "format": fmt},
                         partial(compile_ergo_exl3_partial_aot, format=RECORDS[fmt])))
+    for fmt in FORMATS:
+        entries.append((f"rot_partial_{fmt}", "ergo_exl3_rot_partial",
+                        {"max_rows": max_rows, "format": fmt, "fc2_dtype": "bf16"},
+                        partial(compile_ergo_exl3_rot_partial_aot, format=RECORDS[fmt], fc2_dtype="bf16")))
     return entries
 
 
@@ -143,4 +148,4 @@ def programs(family, capability, max_rows):
              {"max_rows": max_rows, "slice": width, "input_format": input_format, "partial_format": format,
               "activations": activations},
              partial(compile, slice_width=width, input_format=input_format, format=format, max_rows=max_rows))
-            for prefix, activations, compile in sets for width in widths for format in MXFP4_FORMATS]
+            for prefix, activations, compile in sets for width in widths for format in MXFP4_FORMATS[capability]]

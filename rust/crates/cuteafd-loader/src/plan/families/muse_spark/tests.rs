@@ -155,7 +155,7 @@ fn core_contract_follows_header_width_and_charges_native_payload() {
     assert_eq!(resident[1] - resident[0], payload_elements / 4);
 }
 
-/// The min card's declared serving context (examples/configs/muse-spark-exl3-min.config):
+/// The retired Core-K6 min card's declared serving context (its config left with the checkpoint, #637):
 /// one RTX PRO 6000 cannot hold the checkpoint's compiled 1M pool together
 /// with DFlash2 and the onboarding needed to keep both bundled towers on Sparks.
 const MIN_CARD_CONTEXT: u64 = 634_304;

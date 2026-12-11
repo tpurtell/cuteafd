@@ -536,6 +536,12 @@ def test_optional_levers_are_default_off_and_documented():
                 ]
                 assert default == "auto"
                 assert "`DECODE_ROWS=128`" in lever["enable"]
+            elif key == "ERGO_SPARK_EXL3":
+                assert lever["families"] == ["Ergo"]
+                assert default == "rank"
+                assert "`ERGO_SPARK_EXL3=grouped`" in lever["enable"]
+                assert 'ergo_spark_exl3="$(get ERGO_SPARK_EXL3 "")"' in (
+                    ROOT / "scripts/launch/run-family.sh").read_text()
             else:
                 assert default.startswith(("off", "unset")), \
                     f"lever {key} default is {default!r}, not off/unset"

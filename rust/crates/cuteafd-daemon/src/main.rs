@@ -700,6 +700,9 @@ async fn run() -> Result<()> {
                 if let Some(Err(error)) = cli.ergo_expert_activations.map(cuteafd_ffi::ergo::set_expert_activations) {
                     clap::Error::raw(clap::error::ErrorKind::ValueValidation, format!("{error:#}")).exit();
                 }
+                if let Some(Err(error)) = cli.ergo_spark_exl3.map(cuteafd_core::set_ergo_spark_exl3_mode) {
+                    clap::Error::raw(clap::error::ErrorKind::ValueValidation, error).exit();
+                }
                 if let Commands::Plan(args) = &mut cli.command {
                     args.spark_memory_samples = cli.spark_memory_samples.clone();
                     if let Some((_, options)) = matches.subcommand() {

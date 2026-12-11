@@ -1144,8 +1144,29 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 let super::backend::Execution::Exl3(worker) = &mut execution else {
                     anyhow::bail!("partial replies are served by the EXL3 worker only");
                 };
-                worker.install_partial_epilogue(crate::shared::experts::exl3::partial::PartialEpilogue::load(
-                    &library, programs, extent.capacity as usize)?);
+                let _memory_scope = cuteafd_ffi::memory_ledger::scope(
+                    if index < owners.decode.len() { "experts/workspace/decode" } else { "experts/workspace/prefill" });
+                let epilogue = if geometry.family() == Some("ergo") {
+                    let policy = cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
+                        cuteafd_core::spark_reply::requested(),
+                        cuteafd_loader::families::ergo::NativeSparkFormat::Exl3,
+                    );
+                    let reply = crate::families::ergo::operators::Reply::spark(
+                        policy,
+                        matches!(extent.owner, cuteafd_core::ExecutionOwner::Prefill),
+                    );
+                    crate::shared::experts::exl3::partial::PartialEpilogue::load_ergo(
+                        &library,
+                        programs,
+                        extent.capacity as usize,
+                        usize::from(extent.buffered_units),
+                        reply,
+                    )?
+                } else {
+                    crate::shared::experts::exl3::partial::PartialEpilogue::load(
+                        &library, programs, extent.capacity as usize)?
+                };
+                worker.install_partial_epilogue(epilogue)?;
             }
             let used = cuteafd_ffi::memory_ledger::snapshot().total(cuteafd_ffi::memory_ledger::Space::Device, device)
                 .saturating_sub(before);
@@ -1325,8 +1346,22 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     ensure!(weights.len() == resident.len(), "worker loaded range differs from grouping report");
     let loaded = worker_selection.selection().clone();
     let expert_grouping = executions[owners.decode.len()].installed_grouping(loaded, worker_rank)?;
-    ensure!(expert_grouping.is_some() == cuteafd_core::expert_geometry().publishes_installed_grouping(),
-        "worker execution's installed grouping report differs from its family's handshake contract");
+    let is_exl3 = matches!(&experts, super::Experts::Catalog(catalog) if catalog.exl3().is_some());
+    let expected_grouping = !matches!(
+        &executions[owners.decode.len()],
+        super::backend::Execution::ErgoExl3(_) | super::backend::Execution::ErgoMxfp4(_)
+    );
+    ensure!(
+        expected_grouping
+            == geometry.publishes_installed_grouping_for(
+                is_exl3,
+                config.world,
+                cuteafd_core::ergo_spark_exl3_mode(),
+            ),
+        "worker execution's installed grouping contract disagrees with admitted Spark backend"
+    );
+    ensure!(expert_grouping.is_some() == expected_grouping,
+        "worker execution's installed grouping report differs from its backend handshake contract");
     let worker_selection = Arc::new(worker_selection);
     let expert_grouping = Arc::new(expert_grouping);
     let counters = WorkerAcceptCounters::new();

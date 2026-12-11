@@ -877,6 +877,10 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
         // an explicit --ergo-expert-activations that differs is refused.
         cuteafd_ffi::ergo::set_expert_activations(value.parse().context("ERGO_EXPERT_ACTIVATIONS")?)?;
     }
+    if let Some(value) = get("ERGO_SPARK_EXL3") {
+        cuteafd_core::set_ergo_spark_exl3_mode(value.parse().map_err(anyhow::Error::msg).context("ERGO_SPARK_EXL3")?)
+            .map_err(anyhow::Error::msg)?;
+    }
     if args.exlr8_manifest.is_none() { args.exlr8_manifest = get("EXLR8_MANIFEST").cloned(); }
     if args.exlr8_prefill_activations.is_none() { args.exlr8_prefill_activations = get("EXLR8_PREFILL_ACTIVATIONS").map(|v| v.parse().context("EXLR8_PREFILL_ACTIVATIONS")).transpose()?; }
     if args.chat_template_from.is_none() { args.chat_template_from = get("CHAT_TEMPLATE_FROM").cloned(); }
@@ -2566,8 +2570,10 @@ mod tests {
 
     fn configured_context(flags: &[&str]) -> cuteafd_loader::placement::planner::Context {
         use clap::Parser;
-        let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../examples/configs/muse-spark-exl3-min.config");
+        // The retired Muse Core-K6 min recipe's declared serving context (#637).
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("muse-min.config");
+        std::fs::write(&config, "MAX_CONTEXT_TOKENS=634304\n").unwrap();
         let argv = [vec!["cuteafd", "plan", "model", "--layout", "--config", config.to_str().unwrap()],
             flags.to_vec()].concat();
         let crate::cli::Commands::Plan(mut request) = crate::cli::Cli::try_parse_from(argv).unwrap().command
@@ -2690,13 +2696,13 @@ mod tests {
     }
 
     #[test]
-    fn plan_config_uses_installed_muse_context_pin() {
+    fn plan_config_uses_configured_muse_context_pin() {
         use cuteafd_loader::placement::planner::{Context, Pin};
         assert_eq!(configured_context(&[]), Context { maximum: 1048576, pin: Pin::Exact(634304) });
     }
 
     #[test]
-    fn plan_context_cli_overrides_installed_muse_config() {
+    fn plan_context_cli_overrides_configured_muse_context() {
         use cuteafd_loader::placement::planner::{Context, Pin};
         assert_eq!(configured_context(&["--max-context-tokens", "131072"]),
             Context { maximum: 1048576, pin: Pin::Exact(131072) });
