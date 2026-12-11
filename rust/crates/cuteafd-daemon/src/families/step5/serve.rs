@@ -177,13 +177,15 @@ impl ServeArgs {
 
     fn decode_shape(&self) -> Result<cuteafd_loader::plan::families::step5::decode::DecodeShape> {
         use cuteafd_loader::plan::{decode_rows::DecodeRowsRequest, families::step5::decode::DecodeShape};
-        Ok(DecodeShape::resolve_public(DecodeRowsRequest {
+        let decode = DecodeShape::resolve_public(DecodeRowsRequest {
             requested: self.decode_rows.as_option(),
             concurrency: u64::from(self.max_sequences),
             decode_lanes: 1,
             rtx_gpus: if self.split_device.is_some() { 2 } else { 1 },
             draft_length: self.draft_length.draft_length.map(u32::try_from).transpose()?,
-        })?)
+        })?;
+        cuteafd_bench::context::set_resolved("decode-rows", &decode.rows().to_string());
+        Ok(decode)
     }
 
     fn validate(&self) -> Result<()> {
@@ -331,7 +333,6 @@ fn with_backend<T>(args: &ServeArgs,
     let args = &resolved;
     let decode = args.decode_shape()?;
     args.validate_shape(shape, decode)?;
-    cuteafd_bench::context::set_resolved("decode-rows", &decode.rows().to_string());
     let startup = std::time::Instant::now();
     let view = args.attention.selected_view.clone().map(Ok)
         .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
@@ -1673,6 +1674,7 @@ mod tests {
                 &["max-context-tokens", "pool-tokens", "rtx-expert-layers"], || {
                     args.prefix.resolve_entries(args.max_sequences as usize);
                     let shape = args.shape()?;
+                    assert_eq!(args.decode_shape()?.rows(), 64);
                     args.prefill_rows = unit as u32;
                     let exports = [1, 16, 80, 256, 1024, 4096];
                     let model = spark_model(&exports, args.endpoint(SparkIngress::Native), waves, 2, TcpTransportConfig::default().max_frame_bytes)?;
