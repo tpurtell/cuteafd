@@ -6435,6 +6435,9 @@ def test_aged_gc_trash_sweep_default_and_allow_busy_and_guards(relatime_cluster,
             '.gc-trash-export-888-111111',
             'jit/.gc-trash-jit-999-222222',
         }
+        # Review #1889 I1: An aged .gc-trash-* appearing AFTER --plan MUST NOT be deleted by --apply --plan-in!
+        aged_unapproved = _make_file(root / '.gc-trash-unapproved-777-444444/keep_me.bin', age=aged_ts).parent
+        _backdate_tree(aged_unapproved, age=aged_ts)
         ec_aab, rep_aab = mh.run_multihost_gc(
             cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
             cleanup_class='build-caches', no_kache=True, allow_busy=True, apply=True,
@@ -6445,6 +6448,9 @@ def test_aged_gc_trash_sweep_default_and_allow_busy_and_guards(relatime_cluster,
         assert ec_aab == 0, rep_aab
         assert not aged_ab_sib.exists()
         assert not aged_ab_jit.exists()
+        assert (aged_unapproved / 'keep_me.bin').is_file()
+        kept_unapproved = {k['rel']: k['reason_keys'] for k in rep_aab['hosts'][0]['kept'] if k['kind'] == 'gc_trash'}
+        assert 'not_in_approved_plan' in kept_unapproved['.gc-trash-unapproved-777-444444']
         # Protected entries STILL intact!
         assert (fresh_trash / 'old_payload.bin').is_file()
         assert sym_trash.is_symlink() and outside_sentinel.read_bytes() == b'do-not-delete'

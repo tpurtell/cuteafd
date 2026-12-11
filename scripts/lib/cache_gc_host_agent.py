@@ -6600,6 +6600,10 @@ def run_host_agent(payload: dict) -> dict:
                                 'meta': {'parent_rel': parent_rel},
                             })
 
+                        if approved_path_set is not None and str(trash_path) not in approved_path_set:
+                            _record_trash_kept(['not_in_approved_plan'])
+                            continue
+
                         try:
                             lstat_tr = os.lstat(tname, dir_fd=parent_fd)
                         except FileNotFoundError:
