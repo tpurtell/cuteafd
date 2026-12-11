@@ -92,12 +92,24 @@ impl KvCacheAllocator {
         tokens: usize,
     ) -> Result<u64, CuteafdError> {
         let resident_tokens = self.resident_tokens();
-        if resident_tokens + tokens > self.config.max_tokens {
+        let requested_total = resident_tokens.checked_add(tokens).ok_or(
+            CuteafdError::KvCapacityExceeded {
+                requested_tokens: tokens,
+                available_tokens: self.config.max_tokens.saturating_sub(resident_tokens),
+            },
+        )?;
+        if requested_total > self.config.max_tokens {
             return Err(CuteafdError::KvCapacityExceeded {
                 requested_tokens: tokens,
                 available_tokens: self.config.max_tokens.saturating_sub(resident_tokens),
             });
         }
+        let bytes = tokens
+            .checked_mul(self.config.bytes_per_token())
+            .ok_or(CuteafdError::KvCapacityExceeded {
+                requested_tokens: tokens,
+                available_tokens: self.config.max_tokens.saturating_sub(resident_tokens),
+            })?;
         let id = self.next_id;
         self.next_id += 1;
         self.reservations.insert(
@@ -106,7 +118,7 @@ impl KvCacheAllocator {
                 id,
                 sequence_id: sequence_id.into(),
                 tokens,
-                bytes: tokens * self.config.bytes_per_token(),
+                bytes,
                 state: KvReservationState::Active,
             },
         );

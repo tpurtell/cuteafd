@@ -293,3 +293,11 @@ fn kv_cache_capacity_is_enforced() {
         }
     ));
 }
+
+#[test]
+fn kv_cache_reserve_rejects_token_count_overflow() {
+    let mut allocator = KvCacheAllocator::new(KvCacheConfig::glm52_phase0(10));
+    allocator.reserve("seq-a", 10).unwrap();
+    let err = allocator.reserve("seq-b", usize::MAX - 9).unwrap_err();
+    assert!(matches!(err, CuteafdError::KvCapacityExceeded { .. }));
+}
