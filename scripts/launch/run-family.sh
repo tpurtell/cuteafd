@@ -356,7 +356,7 @@ if [[ -n $idle_park ]]; then
   wait_env_args+=(-e "CUTEAFD_IDLE_PARK_SECONDS=$idle_park")
 fi
 shared_env_args+=("${wait_env_args[@]}")
-shared_worker_env_args=(-e "HF_HOME=$container_hf_home" -e "CUTEAFD_FP8_PREFILL=$fp8_prefill" -e "CUTEAFD_THERMAL=$(get THERMAL on)"
+shared_worker_env_args=(-e "HF_HOME=$container_hf_home" -e "CUTEAFD_FP8_PREFILL=$fp8_prefill" -e "CUTEAFD_FITQ_PREFILL=$fitq_prefill" -e "CUTEAFD_THERMAL=$(get THERMAL on)"
   "${wait_env_args[@]}")
 # A Spark worker binds its reply kernels from the same selection as the coordinator's plan.
 if [[ -n $spark_prefill_reply_format ]]; then

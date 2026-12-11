@@ -2427,6 +2427,24 @@ def test_glmf_decode_rows_reject_unsupported_layouts_before_launch(tmp_path, key
     assert result.returncode != 0 and message in result.stderr, result.stderr
 
 
+@pytest.mark.parametrize("value", [None, "int8", "exact"])
+def test_glmf_fitq_prefill_reaches_the_coordinator_and_every_spark_worker(tmp_path, value):
+    # Spark expert workers read CUTEAFD_FITQ_PREFILL for their routed FITQ prefill units (#587);
+    # without it FITQ_PREFILL=exact left the Sparks on the int8 default.
+    keys = "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+    if value is not None:
+        keys += f"FITQ_PREFILL={value}\n"
+    result = _family_launch_result(tmp_path, GLMF_CONFIG, "test/glmf", keys)
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    workers = [line for line in lines if "cuteafd expertd-native" in line]
+    serve = next(line for line in lines if "cuteafd serve-glmf" in line)
+    assert len(workers) == 2, result.stderr
+    expected = [f"CUTEAFD_FITQ_PREFILL={value or 'int8'}"]
+    for launch in [serve, *workers]:
+        assert [word for word in launch.replace("\\", "").split() if "CUTEAFD_FITQ_PREFILL=" in word] == expected, launch
+
+
 ML4_CONFIG = {"architectures": ["MistralLarge4ForConditionalGeneration"], "model_type": "mistral_large4",
               "text_config": {"model_type": "mistral_large4_text", "num_hidden_layers": 4, "first_k_dense_replace": 1}}
 ML4_KEYS = "SPECULATOR=dspark\nAUDIO=off\nVISION=off\n"
