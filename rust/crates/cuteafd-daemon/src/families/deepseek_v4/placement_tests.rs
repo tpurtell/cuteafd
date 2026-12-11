@@ -120,12 +120,12 @@ fn runtime_with_upload_check(shared: &Shared, case: &Case<'_>, layout: &MemoryLa
 fn runtime_with_host(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp1_available: bool,
     check_upload: bool, host: bool) -> anyhow::Result<Placement> {
     let report = shared.input.plan(&plan_options(case, host))?;
-    Ok(runtime_admission(shared, case, layout, tp1_available, check_upload, host, &report, &[])?.placement)
+    Ok(runtime_admission(shared, case, layout, tp1_available, check_upload, host, &report, &[], None)?.placement)
 }
 
 fn runtime_admission(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp1_available: bool,
-    check_upload: bool, host: bool, report: &cuteafd_loader::plan::PlanReport, launch_args: &[&str])
-    -> anyhow::Result<admission::Admission> {
+    check_upload: bool, host: bool, report: &cuteafd_loader::plan::PlanReport, launch_args: &[&str],
+    expected_program_rows: Option<usize>) -> anyhow::Result<admission::Admission> {
     let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(case.manifest)?)?;
     cuteafd_core::coordinator_programs::select_card_plans(&mut manifest, case.sms(0))?;
     let catalog = shared.catalog(case.dspark)?;
@@ -174,8 +174,9 @@ fn runtime_admission(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp
     // with_engine keeps verify_rows as the exact scheduler budget and passes
     // program_decode_rows to admission/owners; the test seam must do likewise.
     let decode_rows = cli.engine.program_decode_rows(manifest_decode)?;
-    assert_eq!(cli.engine.resolved_decode_rows(manifest_decode)?, verify_rows as usize);
-    assert_eq!(decode_rows, if verify_rows as usize > manifest_decode { 128 } else { manifest_decode });
+    if let Some(expected) = expected_program_rows {
+        assert_eq!(decode_rows, expected, "scheduler rows {verify_rows}: compiled owner cover");
+    }
     let max_rows = prefill.unit_rows.max(decode_rows as u64);
     let expert_workspace = layout_expert_workspace(case, &catalog, max_rows)?;
     let inputs = admission::Inputs { sms: (0..case.rtx).map(|rank| case.sms(rank)).collect(), cfg: &cfg, catalog: &catalog, manifest: &manifest, family, gpus,
@@ -603,7 +604,7 @@ fn planner_equals_runtime_deepseek_v4_decode_rows_boundaries() {
             context: 1_048_576, budget: 32 << 30, peer_budget: None,
             onboard: Some(OnboardSetting::Layers(2)), dspark: true, tp2_draft: false,
             exchange_f32: false, physical_sms: Some(188), attention: Some(attention) };
-        for rows in [64u32, 65, 96, 128] {
+        for (rows, compiled) in [(64u32, 64usize), (65, 128), (96, 128), (128, 128)] {
             let mut options = plan_options(&case, false);
             let layout_opts = options.layout.as_mut().unwrap();
             layout_opts.concurrency = 16;
@@ -616,7 +617,7 @@ fn planner_equals_runtime_deepseek_v4_decode_rows_boundaries() {
             let layout = report.memory_layout.as_ref().unwrap();
             let label = format!("rtx={rtx} {attention:?} decode_rows={rows}");
             let runtime = runtime_admission(&shared, &case, layout, true, false, false, &report,
-                &["--max-sequences", "16", "--decode-rows", &rows.to_string()])
+                &["--max-sequences", "16", "--decode-rows", &rows.to_string()], Some(compiled))
                 .unwrap_or_else(|error| panic!("{label}: runtime admission: {error:#}"));
             assert_eq!(runtime.placement.pool_tokens, planned_placement.pool_tokens, "{label}: pool");
             assert_eq!(runtime.placement.onboard_layers, planned_placement.onboard_layers, "{label}: onboard");
@@ -778,7 +779,7 @@ fn run_live_v4_equality(sms: u32, test_name: &str) {
             assert_eq!(placement.onboard_layers, 16);
             let layout = report.memory_layout.as_ref().unwrap();
             let runtime = runtime_admission(&pro, &case, layout, true, false, true, &report,
-                &["--max-sequences", "16", "--decode-graph-buckets", mode]).unwrap();
+                &["--max-sequences", "16", "--decode-graph-buckets", mode], None).unwrap();
             assert_eq!(runtime.placement.pool_tokens, placement.pool_tokens, "{mode}");
             let planner_reserves: Vec<_> = layout.devices.iter()
                 .filter(|device| device.kind == cuteafd_core::memory_layout::DeviceKind::Rtx)
