@@ -827,3 +827,702 @@ def test_current_card_reports_skips_missing_files_and_noncurrent_cells(tmp_path)
     assert list(cards.current_card_reports(tmp_path, models={'other'})) == []
     (benchmarks / 'current-matrix.json').write_text('invalid')
     assert list(cards.current_card_reports(tmp_path)) == []
+
+
+# #624: Right-sized perf A/Bs (1-pair default, per-repeat notifications, guarded --early-stop).
+def _ab_row(arm, repeat, *, card='c', c1=100.0, c8=None, prefill_8k=None, status='pass',
+            simulated=False, prompt_sha='p1', output_sha='o1', trace=None, stage_timings_us=None,
+            verify_shapes=None, throttle=None, window_health=None, ab_verdict='eligible',
+            extra_metrics=None):
+    row = dict(
+        card=card, arm=arm, repeat=repeat, status=status, simulated=simulated,
+        ab_verdict=ab_verdict,
+        prompt_identity={}, output_identity={},
+    )
+    if c1 is not None:
+        row['C1'] = c1
+        if prompt_sha is not None:
+            row['prompt_identity']['C1'] = prompt_sha
+        if output_sha is not None:
+            row['output_identity']['C1'] = output_sha
+    if c8 is not None:
+        row['C8'] = c8
+        if prompt_sha is not None:
+            row['prompt_identity']['C8'] = prompt_sha + '-c8'
+        if output_sha is not None:
+            row['output_identity']['C8'] = output_sha + '-c8'
+    if prefill_8k is not None:
+        row['8K'] = prefill_8k
+    if extra_metrics:
+        for k, v in extra_metrics.items():
+            row[k] = v
+            if cards.decode_metric(k):
+                if prompt_sha is not None:
+                    row['prompt_identity'][k] = f'{prompt_sha}-{k}'
+                if output_sha is not None:
+                    row['output_identity'][k] = f'{output_sha}-{k}'
+    if trace is not None:
+        row['trace'] = trace
+    if stage_timings_us is not None:
+        row['stage_timings_us'] = stage_timings_us
+    if verify_shapes is not None:
+        row['verify_shapes'] = verify_shapes
+    if throttle is not None:
+        row['throttle'] = throttle
+    if window_health is not None:
+        row['window_health'] = window_health
+    return row
+
+
+def _make_fake_kit(tmp_path):
+    kit = tmp_path / 'kit'
+    (kit / 'cfg').mkdir(parents=True)
+    cfg = kit / 'cfg' / 'tiny.config'
+    cfg.write_text('MODEL_ID=org/model\nMODEL_REVISION=rev1\nSPARK_COUNT=0\nGPU_IDS=1\n')
+    matrix = {
+        'entries': [{
+            'name': 'tiny-card',
+            'family': 'qwen4',
+            'config': 'cfg/tiny.config',
+            'gpus': [1],
+            'sparks': [],
+            'profile': 'smoke',
+            'set': {},
+            'timeout_s': 600,
+            'run_timeout_s': 600,
+        }]
+    }
+    (kit / 'matrix-tiny.json').write_text(json.dumps(matrix))
+    return kit
+
+
+def _patch_main_for_cli(monkeypatch, tmp_path, *, execute_outcomes=None):
+    """Minimal CPU-only patches so `cards.main()` runs dry-run or mocked-execution loops."""
+    from contextlib import contextmanager
+    import subprocess as _sp
+
+    kit = _make_fake_kit(tmp_path)
+    fake_repo = tmp_path / 'repo'
+    fake_repo.mkdir(exist_ok=True)
+    monkeypatch.setattr(cards, 'check_launcher_submodules', lambda *a, **kw: None)
+    monkeypatch.setattr(cards, 'build_arms', lambda *a, **kw: None)
+    monkeypatch.setattr(cards, 'adopt_roots', lambda *a, **kw: None)
+    monkeypatch.setattr(cards, 'dry_run_deployments', lambda *a, **kw: None)
+    monkeypatch.setattr(cards, 'requested_panels', lambda *a, **kw: {'baseline'})
+    monkeypatch.setattr(cards, 'binary_supports', lambda *a, **kw: None)
+    monkeypatch.setattr(cards, 'install_stop_handlers', lambda: None)
+    monkeypatch.setattr(cards, 'current_card_reports', lambda *a, **kw: [])
+    monkeypatch.setattr(cards, 'panel_binary', lambda *a, **kw: '/fake/cuteafd')
+    monkeypatch.setattr(cards, 'resolve_binary', lambda *a, **kw: '/fake/cuteafd')
+
+    def fake_resolve_launchers(arms, *a, **kw):
+        for arm in arms.values():
+            arm['repo'] = str(fake_repo)
+            arm['repo_commit'] = 'deadbeef'
+    monkeypatch.setattr(cards, 'resolve_launchers', fake_resolve_launchers)
+    monkeypatch.setattr(cards, 'slot_needs', lambda card: {})
+    monkeypatch.setattr(cards, 'preflight_job', lambda job, arm: {'raptor': {'slot': arm['slot'], 'seal_sha256': 's-' + arm['slot']}})
+    monkeypatch.setattr(cards, 'assert_absent', lambda job: None)
+
+    @contextmanager
+    def fake_turn(jobs, env, wait, budget):
+        yield
+    monkeypatch.setattr(cards, 'serving_turn', fake_turn)
+
+    executed = []
+    if execute_outcomes is not None:
+        def fake_detached(cmd, log, exit_file, env):
+            exit_file.write_text('0\n')
+            return object()
+        monkeypatch.setattr(cards, 'detached', fake_detached)
+        monkeypatch.setattr(cards, 'wait_detached', lambda proc: 0)
+
+        def fake_summarize(job, code):
+            executed.append((job['repeat'], job['arm'], job['card']))
+            row = execute_outcomes(job)
+            cards.save(Path(job['state']) / 'result.json', row)
+            return row
+        monkeypatch.setattr(cards, 'summarize_job', fake_summarize)
+
+    mail_calls = []
+    def fake_send_run(cmd, **kwargs):
+        body_idx = cmd.index('--body-file') + 1
+        body_text = Path(cmd[body_idx]).read_text()
+        mail_calls.append(dict(cmd=list(cmd), body=body_text))
+        return _sp.CompletedProcess(cmd, 0, stdout='ok', stderr='')
+    return kit, executed, mail_calls, fake_send_run
+
+
+def test_interleave_defaults_to_one_repeat_and_explicit_repeats_still_works(tmp_path, monkeypatch):
+    import sys as _sys
+    kit, _, _, _ = _patch_main_for_cli(monkeypatch, tmp_path)
+
+    # Default --interleave (no --repeats) -> 1 repeat (2 launches).
+    state1 = tmp_path / 'run-default'
+    monkeypatch.setattr(_sys, 'argv', [
+        'wip-cards', '--kit', str(kit), '--cards', 'tiny-card',
+        '--interleave', '--arm', 'off=inst1:slotA', '--arm', 'on=inst2:slotB',
+        '--state', str(state1), '--dry-run',
+    ])
+    assert cards.main() == 0
+    plan1 = json.loads((state1 / 'plan.json').read_text())
+    assert plan1['repeats'] == 1
+    assert len(plan1['jobs']) == 2
+    assert [(j['repeat'], j['arm']) for j in plan1['jobs']] == [(1, 'off'), (1, 'on')]
+
+    # Explicit --repeats 3 -> 3 repeats (6 alternating launches).
+    state3 = tmp_path / 'run-r3'
+    monkeypatch.setattr(_sys, 'argv', [
+        'wip-cards', '--kit', str(kit), '--cards', 'tiny-card',
+        '--interleave', '--repeats', '3',
+        '--arm', 'off=inst1:slotA', '--arm', 'on=inst2:slotB',
+        '--state', str(state3), '--dry-run',
+    ])
+    assert cards.main() == 0
+    plan3 = json.loads((state3 / 'plan.json').read_text())
+    assert plan3['repeats'] == 3
+    assert len(plan3['jobs']) == 6
+    assert [(j['repeat'], j['arm']) for j in plan3['jobs']] == [
+        (1, 'off'), (1, 'on'), (2, 'on'), (2, 'off'), (3, 'off'), (3, 'on'),
+    ]
+
+    # --adaptive-bar without --repeats still plans up to 3 pairs.
+    state_ad = tmp_path / 'run-adaptive'
+    monkeypatch.setattr(_sys, 'argv', [
+        'wip-cards', '--kit', str(kit), '--cards', 'tiny-card',
+        '--interleave', '--matched-prompts', '--adaptive-bar', '0.98', '--levels', '1,8',
+        '--arm', 'off=inst1:slotA', '--arm', 'on=inst2:slotB',
+        '--state', str(state_ad), '--dry-run',
+    ])
+    assert cards.main() == 0
+    plan_ad = json.loads((state_ad / 'plan.json').read_text())
+    assert plan_ad['repeats'] == 3 and plan_ad['max_pairs'] == 3
+    assert len(plan_ad['jobs']) == 6
+
+
+@pytest.mark.parametrize('bad_args', [
+    ['--matrix', '--early-stop', '--arm', 'a=i1:s1', '--arm', 'b=i2:s2'],
+    ['--interleave', '--early-stop', '--adaptive-bar', '0.98', '--matched-prompts', '--levels', '1,8',
+     '--arm', 'a=i1:s1', '--arm', 'b=i2:s2'],
+    ['--interleave', '--notify-item', 'not-an-id', '--arm', 'a=i1:s1', '--arm', 'b=i2:s2'],
+    ['--interleave', '--primary-metric', '', '--arm', 'a=i1:s1', '--arm', 'b=i2:s2'],
+])
+def test_early_stop_and_notify_cli_validation(monkeypatch, bad_args):
+    import sys as _sys
+    monkeypatch.setattr(_sys, 'argv', ['wip-cards', *bad_args])
+    with pytest.raises(SystemExit) as exc:
+        cards.main()
+    assert exc.value.code == 2
+
+
+def test_repeat_summary_and_notification_formatting_clean_text_diff_confounded_aa_and_timers():
+    # Clean win with A/A arm + trace & kernel timers across repeats 1..2.
+    rows = [
+        _ab_row('off', 1, c1=100.0, c8=500.0,
+                trace={'draft_ms_median': 6.47, 'verify_ms_median': 12.0, 'cycle_ms_median': 18.5},
+                stage_timings_us={'draft': {'samples': 10, 'median': 6470.0, 'max': 7000.0}}),
+        _ab_row('on', 1, c1=108.2, c8=530.0,
+                trace={'draft_ms_median': 4.84, 'verify_ms_median': 12.0, 'cycle_ms_median': 16.9},
+                stage_timings_us={'draft': {'samples': 10, 'median': 4840.0, 'max': 5200.0}}),
+        _ab_row('aa', 1, c1=100.3, c8=501.0,
+                trace={'draft_ms_median': 6.48, 'verify_ms_median': 12.0, 'cycle_ms_median': 18.5}),
+        _ab_row('off', 2, c1=100.0, c8=500.0,
+                trace={'draft_ms_median': 6.46, 'verify_ms_median': 12.1, 'cycle_ms_median': 18.6},
+                stage_timings_us={'draft': {'samples': 10, 'median': 6460.0, 'max': 7000.0}}),
+        _ab_row('on', 2, c1=108.0, c8=528.0,
+                trace={'draft_ms_median': 4.85, 'verify_ms_median': 12.0, 'cycle_ms_median': 16.9},
+                stage_timings_us={'draft': {'samples': 10, 'median': 4850.0, 'max': 5200.0}}),
+        _ab_row('aa', 2, c1=99.8, c8=499.0,
+                trace={'draft_ms_median': 6.46, 'verify_ms_median': 12.1, 'cycle_ms_median': 18.6}),
+    ]
+    summary = cards.build_repeat_summary(rows, ['off', 'on', 'aa'], 2, 3, elapsed_s=600.0, eta_s=300.0)
+    assert summary['text_diff'] == []
+    assert summary['confounded'] == []
+    assert summary['aa_spread'][('c', 'C1')] == pytest.approx(0.5)
+    assert summary['treatment_pairs'] == [('on', 'off')]
+    assert summary['aa_pairs'] == [('aa', 'off')]
+    subj, body, prio = cards.format_repeat_notification('ergo-ab', summary)
+    assert prio is None
+    assert 'wip-cards ergo-ab: r2/3' in subj
+    assert 'TEXT-DIFF' not in subj and 'CONFOUNDED' not in subj
+    assert 'Elapsed: 10m 00s | Remaining ETA: 5m 00s' in body
+    assert '## Observed A/A Spread' in body
+    assert '## Trace / Kernel Timer Medians' in body
+    assert 'trace draft_ms' in body and 'stage draft' in body
+    assert '+8.00%' in body and '+8.10%' in body
+
+    # TEXT-DIFF flag on repeat 1.
+    diff_rows = [
+        _ab_row('off', 1, c1=100.0, output_sha='out-a'),
+        _ab_row('on', 1, c1=108.0, output_sha='out-b'),
+    ]
+    diff_summary = cards.build_repeat_summary(diff_rows, ['off', 'on'], 1, 3, elapsed_s=120.0, eta_s=240.0)
+    assert len(diff_summary['text_diff']) == 1
+    subj_td, body_td, prio_td = cards.format_repeat_notification('td-ab', diff_summary)
+    assert '[TEXT-DIFF]' in subj_td and prio_td == 'high'
+    assert '**TEXT-DIFF**' in body_td and 'not like for like' in body_td.lower()
+
+    # CONFOUNDED flag (throttle + failed arm) on repeat 1.
+    conf_rows = [
+        _ab_row('off', 1, c1=100.0, throttle={'C1': {'verdict': 'throttled', 'reasons': ['sw_power_cap']}}),
+        _ab_row('on', 1, c1=108.0),
+    ]
+    conf_summary = cards.build_repeat_summary(conf_rows, ['off', 'on'], 1, 3, elapsed_s=90.0, eta_s=180.0)
+    assert any(c['kind'] == 'throttle_excluded_repeats' for c in conf_summary['confounded'])
+    subj_cf, body_cf, prio_cf = cards.format_repeat_notification('cf-ab', conf_summary)
+    assert '[CONFOUNDED]' in subj_cf and prio_cf == 'high'
+    assert '**CONFOUNDED**' in body_cf and 'throttle_excluded_repeats' in body_cf
+
+
+def test_send_repeat_notification_nonfatal_on_failure_and_missing_binary(tmp_path, capsys):
+    import subprocess as _sp
+
+    # Non-zero exit logs a warning and returns False without raising.
+    def failing_run(cmd, **kwargs):
+        return _sp.CompletedProcess(cmd, 1, stdout='', stderr='db locked')
+    ok = cards.send_repeat_notification(
+        'agy', 'wip-cards t: r1/3', 'body text',
+        notify_item='624', state=tmp_path, repeat=1, run_fn=failing_run,
+    )
+    assert ok is False
+    assert 'warning: repeat notification mail failed (rc=1)' in capsys.readouterr().err
+    assert (tmp_path / 'repeat-1-notify.md').read_text() == 'body text'
+
+    # Missing peerswarm binary (FileNotFoundError) logs warning and returns False.
+    def missing_run(cmd, **kwargs):
+        raise FileNotFoundError('peerswarm not found')
+    ok2 = cards.send_repeat_notification(
+        'agy', 'wip-cards t: r2/3', 'body 2', state=tmp_path, repeat=2, run_fn=missing_run,
+    )
+    assert ok2 is False
+    assert 'peerswarm not found' in capsys.readouterr().err
+
+    # Empty notify_peer does nothing and returns False.
+    called = []
+    assert cards.send_repeat_notification(None, 'subj', 'body', run_fn=lambda *a, **kw: called.append(a)) is False
+    assert called == []
+
+
+def test_summarize_job_extracts_trace_medians_from_speculation_trace(tmp_path):
+    dest = tmp_path / 'job'
+    (dest / 'smoke').mkdir(parents=True)
+    trace_file = dest / 'speculation-trace.jsonl'
+    trace_file.write_text('\n'.join([
+        json.dumps({'depths': [3], 'draft_ms': 4.80, 'verify_ms': 11.2, 'cycle_ms': 16.0}),
+        json.dumps({'depths': [4], 'draft_ms': 4.90, 'verify_ms': 11.4, 'cycle_ms': 16.3}),
+        json.dumps({'depths': [3], 'draft_ms': 4.84, 'verify_ms': 11.3, 'cycle_ms': 16.14}),
+        json.dumps({'type': 'draft_round', 'draft_us': 99000, 'verify_us': 99000, 'round_us': 198000, 'requests': [{'proposed': 3}]}),
+    ]) + '\n')
+    job = dict(
+        card='c', arm='on', repeat=1, simulated=False, state=str(dest), trace=True,
+        planned_speculator='dflash2',
+        entry=dict(name='on', profile='panels:', baseline=False, set={'SPECULATION_TRACE': str(trace_file), 'SPECULATOR': 'dflash2'}),
+    )
+    cards.save(dest / 'smoke' / 'state.json', {'on': {'status': 'done'}})
+    cards.save(dest / 'precheck.json', {'speculator': 'dflash2'})
+    row = cards.summarize_job(job, 0)
+    assert row['status'] == 'pass'
+    assert row['trace']['draft_ms_median'] == pytest.approx(4.84)
+    assert row['trace']['verify_ms_median'] == pytest.approx(11.3)
+    assert row['trace']['cycle_ms_median'] == pytest.approx(16.14)
+    assert row[cards.DRAFTER_MS_METRIC] == pytest.approx(4.84)
+
+    # Also verify draft_round-only fallback (e.g. MiMo/GLM trace records without cycle_ms).
+    dest2 = tmp_path / 'job2'
+    (dest2 / 'smoke').mkdir(parents=True)
+    trace2 = dest2 / 'speculation-trace.jsonl'
+    trace2.write_text('\n'.join([
+        json.dumps({'type': 'draft_round', 'draft_us': 5100, 'verify_us': 12000, 'round_us': 17100, 'requests': [{'proposed': 3}]}),
+        json.dumps({'type': 'draft_round', 'draft_us': 5300, 'verify_us': 12200, 'round_us': 17500, 'requests': [{'proposed': 4}]}),
+    ]) + '\n')
+    job2 = dict(job, state=str(dest2), entry=dict(job['entry'], set={'SPECULATION_TRACE': str(trace2), 'SPECULATOR': 'dflash2'}))
+    cards.save(dest2 / 'smoke' / 'state.json', {'on': {'status': 'done'}})
+    cards.save(dest2 / 'precheck.json', {'speculator': 'dflash2'})
+    row2 = cards.summarize_job(job2, 0)
+    assert row2['trace']['draft_ms_median'] == pytest.approx(5.2)
+    assert row2[cards.DRAFTER_MS_METRIC] == pytest.approx(5.2)
+
+
+def test_early_stop_never_fires_on_repeat_1():
+    rows = [
+        _ab_row('off', 1, c1=100.0),
+        _ab_row('on', 1, c1=120.0),  # huge +20% win on r1 still must NOT stop on r1!
+    ]
+    res = cards.evaluate_early_stop(rows, ['off', 'on'], 1, 3)
+    assert res['decided_early'] is False
+    assert 'repeat 1' in res['reason']
+
+
+def test_early_stop_fires_on_repeat_2_for_clean_win_regression_and_lower_is_better_trace():
+    # Clean strong same-sign win (+8.2%, +8.0%).
+    win_rows = [
+        _ab_row('off', 1, c1=100.0), _ab_row('on', 1, c1=108.2),
+        _ab_row('off', 2, c1=100.0), _ab_row('on', 2, c1=108.0),
+    ]
+    win = cards.evaluate_early_stop(win_rows, ['off', 'on'], 2, 3)
+    assert win['decided_early'] is True and win['status'] == 'DECIDED-EARLY'
+    assert win['direction'] == 'win'
+    assert (win['completed_repeats'], win['planned_repeats'], win['skipped_repeats']) == (2, 3, 1)
+    assert win['primary_metrics'][0]['noise_floor_percent'] == pytest.approx(0.5)
+    assert win['primary_metrics'][0]['threshold_percent'] == pytest.approx(2.0)
+
+    # Clear same-sign regression (-6.5%, -6.2%).
+    reg_rows = [
+        _ab_row('off', 1, c1=100.0), _ab_row('on', 1, c1=93.5),
+        _ab_row('off', 2, c1=100.0), _ab_row('on', 2, c1=93.8),
+    ]
+    reg = cards.evaluate_early_stop(reg_rows, ['off', 'on'], 2, 3)
+    assert reg['decided_early'] is True and reg['status'] == 'DECIDED-EARLY'
+    assert reg['direction'] == 'regression'
+    assert reg['skipped_repeats'] == 1
+
+    # Combined tok/s win (+8%) + lower-is-better drafter ms/cycle drop (-25%).
+    trace_rows = [
+        _ab_row('off', 1, c1=100.0, trace={'draft_ms_median': 6.40}),
+        _ab_row('on', 1, c1=108.0, trace={'draft_ms_median': 4.80}),
+        _ab_row('off', 2, c1=100.0, trace={'draft_ms_median': 6.40}),
+        _ab_row('on', 2, c1=107.8, trace={'draft_ms_median': 4.82}),
+    ]
+    tr = cards.evaluate_early_stop(trace_rows, ['off', 'on'], 2, 3)
+    assert tr['decided_early'] is True and tr['direction'] == 'win'
+    assert {m['metric'] for m in tr['primary_metrics']} == {'C1', cards.DRAFTER_MS_METRIC}
+
+
+def test_early_stop_blocks_on_sign_disagreement_spread_floor_and_aa_spread():
+    # Repeat 1 and 2 disagree in sign (+8.0%, -2.5%).
+    sign_rows = [
+        _ab_row('off', 1, c1=100.0), _ab_row('on', 1, c1=108.0),
+        _ab_row('off', 2, c1=100.0), _ab_row('on', 2, c1=97.5),
+    ]
+    res_sign = cards.evaluate_early_stop(sign_rows, ['off', 'on'], 2, 3)
+    assert res_sign['decided_early'] is False
+    assert 'signs disagree' in res_sign['reason']
+
+    # Primary metrics disagree in direction (C1 +8% win, C8 -5% regression).
+    mixed_prim = [
+        _ab_row('off', 1, c1=100.0, c8=500.0), _ab_row('on', 1, c1=108.0, c8=475.0),
+        _ab_row('off', 2, c1=100.0, c8=500.0), _ab_row('on', 2, c1=108.2, c8=474.0),
+    ]
+    res_mixed = cards.evaluate_early_stop(mixed_prim, ['off', 'on'], 2, 3)
+    assert res_mixed['decided_early'] is False
+    assert 'primary metrics disagree in direction' in res_mixed['reason']
+
+    # Spread |d1 - d2| makes 3 * noise_floor >= min(|d1|, |d2|): +3.5% and +0.8%.
+    spread_rows = [
+        _ab_row('off', 1, c1=100.0), _ab_row('on', 1, c1=103.5),
+        _ab_row('off', 2, c1=100.0), _ab_row('on', 2, c1=100.8),
+    ]
+    res_spread = cards.evaluate_early_stop(spread_rows, ['off', 'on'], 2, 3)
+    assert res_spread['decided_early'] is False
+    assert res_spread['primary_metrics'][0]['noise_floor_percent'] == pytest.approx(2.7)
+
+    # Even when min > 2.0%, spread 2.5% -> threshold 7.5% >= 3.5% blocks.
+    spread_rows2 = [
+        _ab_row('off', 1, c1=100.0), _ab_row('on', 1, c1=106.0),
+        _ab_row('off', 2, c1=100.0), _ab_row('on', 2, c1=103.5),
+    ]
+    res_spread2 = cards.evaluate_early_stop(spread_rows2, ['off', 'on'], 2, 3)
+    assert res_spread2['decided_early'] is False
+    assert res_spread2['primary_metrics'][0]['threshold_percent'] == pytest.approx(7.5)
+
+    # Below 2.0% effect floor even with 0 spread (+1.9%, +1.9%).
+    small_rows = [
+        _ab_row('off', 1, c1=100.0), _ab_row('on', 1, c1=101.9),
+        _ab_row('off', 2, c1=100.0), _ab_row('on', 2, c1=101.9),
+    ]
+    assert cards.evaluate_early_stop(small_rows, ['off', 'on'], 2, 3)['decided_early'] is False
+
+    # A/A spread makes 3 * aa_spread >= min(|d1|, |d2|): candidate +4.0%/+4.1%, A/A +1.5%/+1.4% (3*1.5=4.5 >= 4.0).
+    aa_rows = [
+        _ab_row('off', 1, c1=100.0), _ab_row('on', 1, c1=104.0), _ab_row('aa', 1, c1=101.5),
+        _ab_row('off', 2, c1=100.0), _ab_row('on', 2, c1=104.1), _ab_row('aa', 2, c1=101.4),
+    ]
+    res_aa = cards.evaluate_early_stop(aa_rows, ['off', 'on', 'aa'], 2, 3)
+    assert res_aa['decided_early'] is False
+    assert res_aa['primary_metrics'][0]['aa_spread_percent'] == pytest.approx(1.5)
+    assert res_aa['primary_metrics'][0]['threshold_percent'] == pytest.approx(4.5)
+
+    # Same candidate deltas with tight A/A (+0.2%/-0.1%) -> noise_floor=0.5%, threshold=2.0% < 4.0% -> fires!
+    tight_aa = [
+        _ab_row('off', 1, c1=100.0), _ab_row('on', 1, c1=104.0), _ab_row('aa', 1, c1=100.2),
+        _ab_row('off', 2, c1=100.0), _ab_row('on', 2, c1=104.1), _ab_row('aa', 2, c1=99.9),
+    ]
+    assert cards.evaluate_early_stop(tight_aa, ['off', 'on', 'aa'], 2, 3)['decided_early'] is True
+
+
+@pytest.mark.parametrize('confound_case', [
+    'text_diff',
+    'throttled',
+    'unmatched_prompt',
+    'unverifiable_prompt',
+    'contaminated',
+    'asymmetric_retry',
+    'empty_clean_window',
+    'window_count_mismatch',
+    'failed_arm',
+    'incomplete_arm',
+    'ab_verdict_rerun',
+])
+def test_early_stop_blocks_on_any_text_diff_or_confounding_flag(confound_case):
+    if confound_case == 'asymmetric_retry':
+        rows = [
+            _retry_row('off', 1, [(0, 100.0)]), _retry_row('on', 1, [(0, 110.0)]),
+            _retry_row('off', 2, [(1, 100.0)]), _retry_row('on', 2, [(0, 110.0)]),
+        ]
+    elif confound_case == 'empty_clean_window':
+        rows = [
+            _k_window_row('off', 1, [(100.0, False, 0, 'p1', 'o1'), (110.0, True, 0, 'p2', 'o2')], card='c'),
+            _k_window_row('on', 1, [(110.0, True, 0, 'p1', 'o1'), (120.0, False, 0, 'p2', 'o2')], card='c'),
+            _k_window_row('off', 2, [(100.0, False, 0, 'p1', 'o1'), (110.0, False, 0, 'p2', 'o2')], card='c'),
+            _k_window_row('on', 2, [(110.0, False, 0, 'p1', 'o1'), (120.0, False, 0, 'p2', 'o2')], card='c'),
+        ]
+    elif confound_case == 'window_count_mismatch':
+        rows = [
+            _k_window_row('off', 1, [(100.0, False, 0, 'p1', 'o1')], card='c'),
+            _k_window_row('on', 1, [(110.0, False, 0, 'p1', 'o1'), (112.0, False, 0, 'p2', 'o2')], card='c'),
+            _k_window_row('off', 2, [(100.0, False, 0, 'p1', 'o1')], card='c'),
+            _k_window_row('on', 2, [(110.0, False, 0, 'p1', 'o1')], card='c'),
+        ]
+    else:
+        rows = [
+            _ab_row('off', 1, c1=100.0), _ab_row('on', 1, c1=110.0),
+            _ab_row('off', 2, c1=100.0), _ab_row('on', 2, c1=110.0),
+        ]
+        if confound_case == 'text_diff':
+            rows[1]['output_identity']['C1'] = 'diverged-output'
+        elif confound_case == 'throttled':
+            rows[2]['throttle'] = {'C1': {'verdict': 'throttled', 'reasons': ['sw_power_cap']}}
+        elif confound_case == 'unmatched_prompt':
+            rows[1]['prompt_identity']['C1'] = 'different-prompt'
+        elif confound_case == 'unverifiable_prompt':
+            rows[0]['prompt_identity'] = {}
+            rows[1]['prompt_identity'] = {}
+        elif confound_case == 'contaminated':
+            rows[0]['window_health'] = {'C1': {'contaminated': True}}
+        elif confound_case == 'failed_arm':
+            rows[3]['status'] = 'failed'
+        elif confound_case == 'incomplete_arm':
+            rows.pop()
+        elif confound_case == 'ab_verdict_rerun':
+            rows[0]['ab_verdict'] = 'rerun'
+
+    res = cards.evaluate_early_stop(rows, ['off', 'on'], 2, 3, cards=['c'])
+    assert res['decided_early'] is False
+    if confound_case == 'text_diff':
+        assert res['text_diff'] and 'TEXT-DIFF' in res['reason']
+    else:
+        assert res['confounding'] and 'CONFOUNDED' in res['reason']
+
+
+def test_early_stop_secondary_tok_s_regression_guardrail_and_missing_primary():
+    # Primary C1 wins (+8.0%, +8.2%), secondary C8 regresses -1.5% (> 1%) -> blocked!
+    rows_sec_reg = [
+        _ab_row('off', 1, c1=100.0, c8=500.0), _ab_row('on', 1, c1=108.0, c8=492.5),
+        _ab_row('off', 2, c1=100.0, c8=500.0), _ab_row('on', 2, c1=108.2, c8=492.5),
+    ]
+    res_block = cards.evaluate_early_stop(rows_sec_reg, ['off', 'on'], 2, 3, primary_metrics=['C1'])
+    assert res_block['decided_early'] is False
+    assert 'secondary regression' in res_block['reason']
+
+    # Primary C1 wins (+8.0%, +8.2%), secondary C8 flat/minor dip (-0.5% within 1% guardrail) -> fires!
+    rows_sec_ok = [
+        _ab_row('off', 1, c1=100.0, c8=500.0), _ab_row('on', 1, c1=108.0, c8=497.5),
+        _ab_row('off', 2, c1=100.0, c8=500.0), _ab_row('on', 2, c1=108.2, c8=497.5),
+    ]
+    res_ok = cards.evaluate_early_stop(rows_sec_ok, ['off', 'on'], 2, 3, primary_metrics=['C1'])
+    assert res_ok['decided_early'] is True and res_ok['direction'] == 'win'
+
+    # Primary C1 regresses (-6.5%, -6.2%), secondary C8 improves +2.0% -> mixed tradeoff -> blocked!
+    rows_reg_tradeoff = [
+        _ab_row('off', 1, c1=100.0, c8=500.0), _ab_row('on', 1, c1=93.5, c8=510.0),
+        _ab_row('off', 2, c1=100.0, c8=500.0), _ab_row('on', 2, c1=93.8, c8=510.0),
+    ]
+    res_tradeoff = cards.evaluate_early_stop(rows_reg_tradeoff, ['off', 'on'], 2, 3, primary_metrics=['C1'])
+    assert res_tradeoff['decided_early'] is False
+    assert 'contradicts regression' in res_tradeoff['reason']
+
+    # Primary C1 regresses (-6.5%, -6.2%), secondary C8 also regresses (-3.0%) -> unambiguous regression -> fires!
+    rows_reg_both = [
+        _ab_row('off', 1, c1=100.0, c8=500.0), _ab_row('on', 1, c1=93.5, c8=485.0),
+        _ab_row('off', 2, c1=100.0, c8=500.0), _ab_row('on', 2, c1=93.8, c8=485.0),
+    ]
+    res_reg_both = cards.evaluate_early_stop(rows_reg_both, ['off', 'on'], 2, 3, primary_metrics=['C1'])
+    assert res_reg_both['decided_early'] is True and res_reg_both['direction'] == 'regression'
+
+    # Missing explicitly requested primary metric -> blocked!
+    res_missing = cards.evaluate_early_stop(rows_sec_ok, ['off', 'on'], 2, 3, primary_metrics=['C1', 'prefill 32768'])
+    assert res_missing['decided_early'] is False
+    assert 'missing declared primary metric' in res_missing['reason']
+
+
+def test_end_to_end_wip_cards_loop_early_stop_skips_repeat_3_and_stamps_report(tmp_path, monkeypatch):
+    import sys as _sys
+
+    def make_outcome(job):
+        c1 = 100.0 if job['arm'] == 'off' else (108.2 if job['repeat'] == 1 else 108.0)
+        return _ab_row(job['arm'], job['repeat'], card=job['card'], c1=c1, c8=500.0 if job['arm'] == 'off' else 525.0)
+
+    kit, executed, mail_calls, fake_send_run = _patch_main_for_cli(
+        monkeypatch, tmp_path, execute_outcomes=make_outcome,
+    )
+    monkeypatch.setattr(cards.subprocess, 'run', fake_send_run)
+    monkeypatch.delenv('PEERSWARM_PEER', raising=False)
+    monkeypatch.delenv('PEERSWARM_ITEM_ID', raising=False)
+
+    state = tmp_path / 'e2e-early-stop'
+    monkeypatch.setattr(_sys, 'argv', [
+        'wip-cards', '--kit', str(kit), '--cards', 'tiny-card',
+        '--interleave', '--repeats', '3', '--early-stop',
+        '--notify-peer', 'agy', '--notify-item', '624',
+        '--arm', 'off=inst1:slotA', '--arm', 'on=inst2:slotB',
+        '--task', 'ab624', '--state', str(state),
+    ])
+    assert cards.main() == 0
+
+    # Repeat 3 must NEVER be executed: only repeats 1 and 2 (4 jobs total).
+    assert executed == [(1, 'off', 'tiny-card'), (1, 'on', 'tiny-card'), (2, 'on', 'tiny-card'), (2, 'off', 'tiny-card')]
+
+    # summary.json and summary.md stamp DECIDED-EARLY + completed/planned repeats.
+    summary = json.loads((state / 'summary.json').read_text())
+    assert summary['decided_early'] is True
+    assert summary['completed_repeats'] == 2
+    assert summary['planned_repeats'] == 3
+    assert summary['early_stop']['status'] == 'DECIDED-EARLY'
+    assert summary['early_stop']['skipped_repeats'] == 1
+    assert len(summary['rows']) == 4
+    md = (state / 'summary.md').read_text()
+    assert '## DECIDED-EARLY' in md
+    assert 'repeat 2/3' in md
+    assert json.loads((state / 'early-stop.json').read_text())['decided_early'] is True
+
+    # Two owner notifications sent: r1 progress + r2 DECIDED-EARLY final.
+    assert len(mail_calls) == 2
+    for call in mail_calls:
+        assert call['cmd'][:7] == ['peerswarm', 'mail', 'send', '--from', 'agy', '--to', 'agy']
+        assert '--item' in call['cmd'] and call['cmd'][call['cmd'].index('--item') + 1] == '624'
+        assert '--kind' in call['cmd'] and call['cmd'][call['cmd'].index('--kind') + 1] == 'status'
+    assert 'r1/3' in mail_calls[0]['cmd'][mail_calls[0]['cmd'].index('--subject') + 1]
+    assert '[DECIDED-EARLY]' in mail_calls[1]['cmd'][mail_calls[1]['cmd'].index('--subject') + 1]
+    assert 'DECIDED-EARLY' in mail_calls[1]['body']
+
+
+def test_end_to_end_no_notify_suppresses_mail_and_default_1_repeat_sends_no_mail(tmp_path, monkeypatch):
+    import sys as _sys
+
+    def make_outcome(job):
+        c1 = 100.0 if job['arm'] == 'off' else 108.0
+        return _ab_row(job['arm'], job['repeat'], card=job['card'], c1=c1)
+
+    kit, executed, mail_calls, fake_send_run = _patch_main_for_cli(
+        monkeypatch, tmp_path, execute_outcomes=make_outcome,
+    )
+    monkeypatch.setattr(cards.subprocess, 'run', fake_send_run)
+    monkeypatch.setenv('PEERSWARM_PEER', 'agy')
+    monkeypatch.setenv('PEERSWARM_ITEM_ID', '624')
+
+    # --no-notify suppresses mail even when PEERSWARM_PEER is set, while --early-stop still skips r3.
+    state_quiet = tmp_path / 'e2e-no-notify'
+    monkeypatch.setattr(_sys, 'argv', [
+        'wip-cards', '--kit', str(kit), '--cards', 'tiny-card',
+        '--interleave', '--repeats', '3', '--early-stop', '--no-notify',
+        '--arm', 'off=inst1:slotA', '--arm', 'on=inst2:slotB',
+        '--task', 'ab624-quiet', '--state', str(state_quiet),
+    ])
+    assert cards.main() == 0
+    assert len(executed) == 4
+    assert mail_calls == []
+    assert json.loads((state_quiet / 'summary.json').read_text())['decided_early'] is True
+
+    # Default --interleave (repeats == 1) executes 2 jobs and sends no per-repeat mail.
+    executed.clear()
+    state_r1 = tmp_path / 'e2e-default-r1'
+    monkeypatch.setattr(_sys, 'argv', [
+        'wip-cards', '--kit', str(kit), '--cards', 'tiny-card',
+        '--interleave',
+        '--arm', 'off=inst1:slotA', '--arm', 'on=inst2:slotB',
+        '--task', 'ab624-r1', '--state', str(state_r1),
+    ])
+    assert cards.main() == 0
+    assert executed == [(1, 'off', 'tiny-card'), (1, 'on', 'tiny-card')]
+    assert mail_calls == []
+    assert 'decided_early' not in json.loads((state_r1 / 'summary.json').read_text())
+
+
+def test_end_to_end_early_stop_continues_when_noisy_picks_up_env_vars_and_survives_mail_failure(tmp_path, monkeypatch):
+    import subprocess as _sp
+    import sys as _sys
+
+    # Noisy repeats (+3.5% on r1, +0.8% on r2, +2.0% on r3) -> must NOT early-stop, must run all 6 jobs.
+    def make_noisy_outcome(job):
+        deltas = {1: 103.5, 2: 100.8, 3: 102.0}
+        c1 = 100.0 if job['arm'] == 'off' else deltas[job['repeat']]
+        return _ab_row(job['arm'], job['repeat'], card=job['card'], c1=c1,
+                       verify_shapes=[{'shape': '4x8', 'verify_ms': 4.0 if job['arm'] == 'off' else 3.6}])
+
+    kit, executed, mail_calls, _ = _patch_main_for_cli(
+        monkeypatch, tmp_path, execute_outcomes=make_noisy_outcome,
+    )
+
+    def flaky_mail_run(cmd, **kwargs):
+        body_text = Path(cmd[cmd.index('--body-file') + 1]).read_text()
+        mail_calls.append(dict(cmd=list(cmd), body=body_text))
+        # Fail mail subprocess on every call to prove non-fatal delivery.
+        return _sp.CompletedProcess(cmd, 1, stdout='', stderr='mail unavailable')
+
+    monkeypatch.setattr(cards.subprocess, 'run', flaky_mail_run)
+    monkeypatch.setenv('PEERSWARM_PEER', 'claude')
+    monkeypatch.setenv('PEERSWARM_ITEM_ID', '777')
+
+    state = tmp_path / 'e2e-noisy'
+    monkeypatch.setattr(_sys, 'argv', [
+        'wip-cards', '--kit', str(kit), '--cards', 'tiny-card',
+        '--interleave', '--repeats', '3', '--early-stop',
+        '--arm', 'off=inst1:slotA', '--arm', 'on=inst2:slotB',
+        '--task', 'ab624-noisy', '--state', str(state),
+    ])
+    assert cards.main() == 0
+    assert len(executed) == 6
+    summary = json.loads((state / 'summary.json').read_text())
+    assert 'decided_early' not in summary
+    assert len(summary['rows']) == 6
+    # Intermediate r1 & r2 notifications picked up PEERSWARM_PEER/PEERSWARM_ITEM_ID and included verify timer.
+    assert len(mail_calls) == 2
+    for call in mail_calls:
+        assert call['cmd'][call['cmd'].index('--from') + 1] == 'claude'
+        assert call['cmd'][call['cmd'].index('--to') + 1] == 'claude'
+        assert call['cmd'][call['cmd'].index('--item') + 1] == '777'
+        assert 'verify 4x8' in call['body']
+    assert 'Early-stop status: continuing' in mail_calls[1]['body']
+
+
+def test_early_stop_one_sided_trace_and_sweep_primary_alias():
+    # When baseline has SPECULATOR=off (no trace draft_ms) and candidate has dflash2,
+    # one-sided drafter ms/cycle must not block early-stop on clean tok/s win.
+    rows_one_sided = [
+        _ab_row('off', 1, c1=100.0), _ab_row('on', 1, c1=145.0, trace={'draft_ms_median': 4.8}),
+        _ab_row('off', 2, c1=100.0), _ab_row('on', 2, c1=144.0, trace={'draft_ms_median': 4.8}),
+    ]
+    res = cards.evaluate_early_stop(rows_one_sided, ['off', 'on'], 2, 3)
+    assert res['decided_early'] is True and [m['metric'] for m in res['primary_metrics']] == ['C1']
+
+    # --primary-metric C1 resolves to 'sweep C1' when only sweep levels are present,
+    # keeping 'sweep C8' as the secondary tok/s regression guardrail.
+    sweep_rows = [
+        _ab_row('off', 1, c1=None, extra_metrics={'sweep C1': 100.0, 'sweep C8': 500.0}),
+        _ab_row('on', 1, c1=None, extra_metrics={'sweep C1': 108.0, 'sweep C8': 490.0}),
+        _ab_row('off', 2, c1=None, extra_metrics={'sweep C1': 100.0, 'sweep C8': 500.0}),
+        _ab_row('on', 2, c1=None, extra_metrics={'sweep C1': 108.2, 'sweep C8': 490.0}),
+    ]
+    res_sweep = cards.evaluate_early_stop(sweep_rows, ['off', 'on'], 2, 3, primary_metrics=['C1'])
+    assert res_sweep['decided_early'] is False
+    assert 'secondary regression' in res_sweep['reason']
+    assert res_sweep['primary_metrics'][0]['metric'] == 'sweep C1'
+    assert res_sweep['secondary_metrics'][0]['metric'] == 'sweep C8'
+
+    # Explicit aa_spread_override also raises noise_floor and blocks early-stop.
+    clean_rows = [
+        _ab_row('off', 1, c1=100.0), _ab_row('on', 1, c1=104.0),
+        _ab_row('off', 2, c1=100.0), _ab_row('on', 2, c1=104.2),
+    ]
+    assert cards.evaluate_early_stop(clean_rows, ['off', 'on'], 2, 3, aa_spread_override={'C1': 1.5})['decided_early'] is False
+    assert cards.evaluate_early_stop(clean_rows, ['off', 'on'], 2, 3, aa_spread_override={'C1': 0.4})['decided_early'] is True

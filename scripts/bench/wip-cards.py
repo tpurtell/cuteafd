@@ -86,15 +86,62 @@ DEFAULT_SEED = 'auto'
 CORRECTNESS = {'sim-5090', 'fidelity', 'cache', 'image', 'no-fit', 'packed-check'}
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*\Z')
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
+DRAFTER_MS_METRIC = 'drafter ms/cycle'
 METRICS = ('C1', 'C8', '8K', 'kl', 'top1', 'pool', 'readiness_s')
 # Before -> after table: baseline card metrics, then the client sweep's levels
 # (sweep C<n>) and post-load C1, which are separate measurements.
-SUMMARY_METRICS = ('C1', 'C8', 'sweep C1', 'sweep C4', 'sweep C8', 'sweep C16', 'sustained C1', 'sustained C4', 'sustained C8', 'sustained C16', 'post-load C1', '8K', '8K w/tail', 'kl', 'top1', 'pool', 'readiness_s')
+SUMMARY_METRICS = ('C1', 'C8', 'sweep C1', 'sweep C4', 'sweep C8', 'sweep C16', 'sustained C1', 'sustained C4', 'sustained C8', 'sustained C16', 'post-load C1', '8K', '8K w/tail', DRAFTER_MS_METRIC, 'kl', 'top1', 'pool', 'readiness_s')
 FIDELITY_PANELS = {'fidelity', 'fidelity_full'}
 IMAGE_PREFIX_PROBES = {'image-prefix', 'image-prefix-partial'}
 IMAGE_PROBES = {'image'} | IMAGE_PREFIX_PROBES
 SCOPED_PANELS = {'hardware', 'configuration', 'decode_content', 'concurrency', 'spec_lossless_set'}
-LOWER_IS_BETTER = {'kl', 'readiness_s'}  # also every 'prefill N TTFT s'
+LOWER_IS_BETTER = {'kl', 'readiness_s', DRAFTER_MS_METRIC}  # also every 'prefill N TTFT s'
+EARLY_STOP_MIN_REPEATS = 2
+EARLY_STOP_NOISE_FLOOR_MIN_PCT = 0.5
+EARLY_STOP_EFFECT_FLOOR_PCT = 2.0
+EARLY_STOP_NOISE_MULTIPLIER = 3.0
+EARLY_STOP_SECONDARY_REGRESSION_PCT = 1.0
+CONFOUNDING_PAIR_FIELDS = (
+    'unmatched_prompt_repeats',
+    'unverifiable_prompt_repeats',
+    'contaminated_repeats',
+    'asymmetric_retry_repeats',
+    'throttle_excluded_repeats',
+    'empty_clean_window_repeats',
+    'window_count_mismatch_repeats',
+)
+
+
+def is_lower_is_better(metric):
+    """Whether smaller numeric values represent an improvement for `metric`."""
+    return metric in LOWER_IS_BETTER or metric.endswith((' TTFT s', ' ms/cycle', '_ms', '_us'))
+
+
+def is_tok_s_metric(metric):
+    """Delivered throughput (tok/s) metrics: decode levels, sustained levels, and prefill points."""
+    if decode_metric(metric):
+        return True
+    if metric in ('8K', '8K w/tail'):
+        return True
+    if metric.startswith('prefill ') and not metric.endswith(' TTFT s'):
+        return True
+    return False
+
+
+def _metric_raw_value(row, metric):
+    """Numeric value for `metric` from `row`, falling back to trace medians for drafter ms/cycle."""
+    if not isinstance(row, dict):
+        return None
+    val = row.get(metric)
+    if val is None and metric == DRAFTER_MS_METRIC:
+        trace = row.get('trace') or {}
+        if isinstance(trace, dict):
+            val = trace.get('draft_ms_median')
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val <= 0:
+                val = None
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return val
+    return None
 
 
 def prompt_identity(row, metric):
@@ -530,8 +577,8 @@ def record_throttle(row, metric, record):
 
 def metric_value(row, metric):
     """A row's numeric metric, or None when absent, throttled or throttle-unknown."""
-    value = row.get(metric)
-    return value if isinstance(value, (int, float)) and not throttled(row, metric) else None
+    value = _metric_raw_value(row, metric)
+    return value if value is not None and not throttled(row, metric) else None
 
 
 FAILURE = re.compile(r'(?i)(\berror\b|\bpanicked\b|\bfatal\b|\bfailed\b|undefined symbol|no such file|refus|exited:|timed out|out of memory|traceback)')
@@ -3348,6 +3395,8 @@ def summarize_job(job, exit_code):
     if trace_path and job.get('trace'):
         path = Path(trace_path)
         records, proposed, cycles = 0, 0, 0
+        cycle_draft_ms, cycle_verify_ms, cycle_total_ms = [], [], []
+        round_draft_ms, round_verify_ms, round_total_ms = [], [], []
         if path.is_file():
             for line in path.open(errors='replace'):
                 if not line.strip():
@@ -3360,11 +3409,31 @@ def summarize_job(job, exit_code):
                 if 'depths' in observation and 'cycle_ms' in observation:
                     cycles += 1
                     proposed += sum(max(0, n) for n in observation['depths'])
+                    for key, bucket in (('draft_ms', cycle_draft_ms), ('verify_ms', cycle_verify_ms), ('cycle_ms', cycle_total_ms)):
+                        val = observation.get(key)
+                        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                            bucket.append(float(val))
                 elif observation.get('type') == 'draft_round':
                     proposed += sum(r.get('proposed', 0) for r in observation.get('requests', []))
+                    for key, bucket in (('draft_us', round_draft_ms), ('verify_us', round_verify_ms), ('round_us', round_total_ms)):
+                        val = observation.get(key)
+                        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                            bucket.append(float(val) / 1000.0)
         expected = speculating(job['entry']['set']) or job.get('planned_speculator', 'off') != 'off'
-        row['trace'] = {'path': trace_path, 'bytes': path.stat().st_size if path.is_file() else 0, 'records': records,
-                        'expected': expected, 'proposal_evidence_rows': proposed, 'cycles': cycles}
+        draft_samples = cycle_draft_ms or round_draft_ms
+        verify_samples = cycle_verify_ms or round_verify_ms
+        cycle_samples = cycle_total_ms or round_total_ms
+        trace_info = {'path': trace_path, 'bytes': path.stat().st_size if path.is_file() else 0, 'records': records,
+                      'expected': expected, 'proposal_evidence_rows': proposed, 'cycles': cycles}
+        if draft_samples:
+            trace_info['draft_ms_median'] = statistics.median(draft_samples)
+            if trace_info['draft_ms_median'] > 0:
+                row[DRAFTER_MS_METRIC] = trace_info['draft_ms_median']
+        if verify_samples:
+            trace_info['verify_ms_median'] = statistics.median(verify_samples)
+        if cycle_samples:
+            trace_info['cycle_ms_median'] = statistics.median(cycle_samples)
+        row['trace'] = trace_info
         if expected and not records:
             fail(row, 'speculation trace is empty after the run (' + trace_path + ')', 'measurement')
         elif expected and cycles >= 8 and not proposed:
@@ -3878,20 +3947,20 @@ def summary_math(rows, arm_names, metrics=METRICS):
             group = [r for r in rows if r['card'] == card and r['arm'] == arm and r['status'] == 'pass' and not r['simulated']]
             # A cell measured throttled (or unknown) is left out of its arm's median and its pairs.
             values = {m: [v for v in (metric_value(r, m) for r in group) if v is not None] for m in metrics}
-            excluded = {m: n for m in metrics if (n := sum(1 for r in group if isinstance(r.get(m), (float, int)) and throttled(r, m)))}
+            excluded = {m: n for m in metrics if (n := sum(1 for r in group if _metric_raw_value(r, m) is not None and throttled(r, m)))}
             medians.append(dict(card=card, arm=arm, **{m: statistics.median(values[m]) if values[m] else None for m in metrics},
                                 **({'throttled': excluded} if excluded else {})))
         for candidate, baseline in arm_pairs(arm_names):
             for m in metrics:
                 decode = decode_metric(m)
-                deltas, percentages, unmatched, unverifiable, throttled_pairs = [], [], [], [], []
+                deltas, percentages, repeat_percents, unmatched, unverifiable, throttled_pairs = [], [], {}, [], [], []
                 output_differs, contaminated_pairs, asymmetric, rematched = [], [], [], {}
                 clean_subset_repeats, empty_clean_repeats, count_mismatch_repeats, clean_subsets = [], [], [], {}
                 clean_ratios, window_subset_adjusted = [], False
                 for repeat in sorted({r['repeat'] for r in rows}):
                     pair = {r['arm']: r for r in rows if r['card'] == card and r['repeat'] == repeat and r['status'] == 'pass' and not r['simulated']}
-                    a, b = pair.get(baseline, {}).get(m), pair.get(candidate, {}).get(m)
-                    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+                    a, b = _metric_raw_value(pair.get(baseline), m), _metric_raw_value(pair.get(candidate), m)
+                    if a is not None and b is not None:
                         # Either arm's cell ran throttled: the pair compares power caps, not builds.
                         if throttled(pair[baseline], m) or throttled(pair[candidate], m):
                             throttled_pairs.append(repeat)
@@ -3925,7 +3994,9 @@ def summary_math(rows, arm_names, metrics=METRICS):
                                 contaminated_pairs.append(repeat)
                             deltas.append(b - a)
                             if a:
-                                percentages.append(100 * (b - a) / a)
+                                pct = 100 * (b - a) / a
+                                percentages.append(pct)
+                                repeat_percents[repeat] = pct
                                 clean_ratios.append(b / a)
                             continue
                         if wp['window_count_mismatch']:
@@ -3964,7 +4035,9 @@ def summary_math(rows, arm_names, metrics=METRICS):
                                 and len(wp['clean_intersection']) == wp['total_windows']):
                             deltas.append(b - a)
                             if a:
-                                percentages.append(100 * (b - a) / a)
+                                pct = 100 * (b - a) / a
+                                percentages.append(pct)
+                                repeat_percents[repeat] = pct
                                 clean_ratios.append(b / a)
                             continue
                         if wp['clean_ratio'] is not None:
@@ -3972,6 +4045,7 @@ def summary_math(rows, arm_names, metrics=METRICS):
                         deltas.append(wp['matched_delta'])
                         if wp['matched_percent'] is not None:
                             percentages.append(wp['matched_percent'])
+                            repeat_percents[repeat] = wp['matched_percent']
                 extra = {}
                 if decode:
                     # The arms' medians also include unpaired repeats: their ratio
@@ -3990,7 +4064,7 @@ def summary_math(rows, arm_names, metrics=METRICS):
                     # the clean prompt-matched window intersections (None: none exist).
                     extra['matched_ratio'] = statistics.median(clean_ratios) if clean_ratios else None
                 elif throttled_pairs or any(throttled(r, m) for r in rows if r['card'] == card and r['arm'] in (baseline, candidate)
-                                          and r['status'] == 'pass' and not r['simulated'] and isinstance(r.get(m), (int, float))):
+                                          and r['status'] == 'pass' and not r['simulated'] and _metric_raw_value(r, m) is not None):
                     # Exclusions left the arms' medians on different repeats: the
                     # Ratio uses only repeats eligible in both arms (None: none are).
                     base_values, cand_values = eligible(rows, card, baseline, m), eligible(rows, card, candidate, m)
@@ -3999,6 +4073,7 @@ def summary_math(rows, arm_names, metrics=METRICS):
                     extra['matched_ratio'] = (statistics.median([cand_values[r] for r in common]) / base_median
                                               if base_median else None)
                 paired.append(dict(card=card, baseline=baseline, candidate=candidate, metric=m, pairs=len(deltas), median_delta=statistics.median(deltas) if deltas else None, median_percent=statistics.median(percentages) if percentages else None,
+                                   **({'repeat_percents': {str(r): v for r, v in repeat_percents.items()}} if repeat_percents else {}),
                                    **({'unmatched_prompt_repeats': unmatched} if unmatched else {}),
                                    **({'unverifiable_prompt_repeats': unverifiable} if unverifiable else {}),
                                    **({'output_differs_repeats': output_differs} if output_differs else {}),
@@ -4045,13 +4120,805 @@ def drafter_differences(rows, arms):
     return differences
 
 
-def write_summary(state, rows, arms):
+def parse_primary_metrics(items):
+    """Parse repeatable --primary-metric values (supports comma-separated or repeated flags)."""
+    metrics = []
+    for item in items or ():
+        parts = [part.strip() for part in str(item).split(',')]
+        if not any(parts):
+            raise ValueError('--primary-metric must be non-empty')
+        for name in parts:
+            if not name:
+                raise ValueError('--primary-metric must not contain empty entries')
+            if name not in metrics:
+                metrics.append(name)
+    return metrics
+
+
+def _arm_fingerprints(jobs):
+    """Per-arm configuration/artifact fingerprints for detecting opt-in A/A replicate arms."""
+    ignore_keys = {'WIP_INSTANCE', 'SPECULATION_TRACE', 'PROFILE_DIR', 'ADDR', 'EXPERT_PORT'}
+    by_arm = {}
+    for job in jobs:
+        if job.get('repeat', 1) != 1:
+            continue
+        card_set = {k: v for k, v in (job.get('entry', {}).get('set') or {}).items() if k not in ignore_keys}
+        sig = (
+            job.get('card'),
+            json.dumps(job.get('artifacts') or {}, sort_keys=True),
+            json.dumps((job.get('launcher') or {}).get('commit'), sort_keys=True),
+            json.dumps(card_set, sort_keys=True),
+            json.dumps(job.get('arm_env') or {}, sort_keys=True),
+            tuple(sorted(job.get('probes') or ())),
+        )
+        by_arm.setdefault(job['arm'], []).append(sig)
+    return {arm: tuple(sorted(sigs)) for arm, sigs in by_arm.items()}
+
+
+def _is_aa_arm(candidate, baseline, arm_names, arm_fingerprints=None):
+    """Whether `candidate` is an opt-in A/A replicate of `baseline`."""
+    c, b = candidate.lower(), baseline.lower()
+    if c in ('aa', 'a_a', 'a-a') or c.startswith(('aa_', 'aa-')) or c.endswith(('_aa', '-aa')):
+        return True
+    if len(arm_names) >= 3:
+        if c in (f'{b}2', f'{b}_2', f'{b}-2', f'{b}_copy', f'{b}-copy', f'{b}_ctrl', f'{b}-ctrl'):
+            if arm_fingerprints is None or arm_fingerprints.get(candidate) == arm_fingerprints.get(baseline):
+                return True
+        if (arm_fingerprints is not None and candidate in arm_fingerprints and baseline in arm_fingerprints
+                and arm_fingerprints[candidate] == arm_fingerprints[baseline]):
+            return True
+    return False
+
+
+def split_ab_and_aa_pairs(arm_names, arm_fingerprints=None):
+    """Partition `arm_pairs(arm_names)` into `(treatment_pairs, aa_pairs)`."""
+    treatment, aa = [], []
+    for candidate, baseline in arm_pairs(arm_names):
+        if _is_aa_arm(candidate, baseline, arm_names, arm_fingerprints):
+            aa.append((candidate, baseline))
+        else:
+            treatment.append((candidate, baseline))
+    return treatment, aa
+
+
+def discover_ab_metrics(rows, extra_requested=()):
+    """Discover all numeric metrics present across `rows` in deterministic order."""
+    found = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for key, value in row.items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+                if key in SUMMARY_METRICS or is_tok_s_metric(key) or key.startswith('prefill '):
+                    found.add(key)
+        if _metric_raw_value(row, DRAFTER_MS_METRIC) is not None:
+            found.add(DRAFTER_MS_METRIC)
+        for req in extra_requested or ():
+            if _metric_raw_value(row, req) is not None:
+                found.add(req)
+
+    def _c_num(prefix, name):
+        tail = name[len(prefix):]
+        return (int(tail), name) if tail.isdigit() else (10**9, name)
+
+    def _prefill_key(name):
+        parts = name.split()
+        num = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 10**9
+        return (num, name)
+
+    ordered = []
+    def _add(items):
+        for m in items:
+            if m in found and m not in ordered:
+                ordered.append(m)
+
+    _add(['C1', 'C8'])
+    _add(sorted((m for m in found if m.startswith('sweep C')), key=lambda m: _c_num('sweep C', m)))
+    _add(sorted((m for m in found if m.startswith('sustained C')), key=lambda m: _c_num('sustained C', m)))
+    _add(['post-load C1', '8K', '8K w/tail'])
+    _add(sorted((m for m in found if m.startswith('prefill ') and not m.endswith(' TTFT s')), key=_prefill_key))
+    _add([DRAFTER_MS_METRIC])
+    _add(sorted((m for m in found if m.startswith('prefill ') and m.endswith(' TTFT s')), key=_prefill_key))
+    _add([m for m in SUMMARY_METRICS if m not in ordered])
+    _add(sorted(m for m in found if m not in ordered))
+    return ordered
+
+
+def resolve_primary_metrics(available_metrics, requested_primary=None, *, base_rows=None, cand_rows=None):
+    """Resolve `(primary, secondary_tok_s, missing_requested)` metrics for an A/B pair."""
+    available_set = set(available_metrics)
+    if not requested_primary:
+        primary = [m for m in available_metrics if is_tok_s_metric(m)]
+        if DRAFTER_MS_METRIC in available_set:
+            if base_rows is None or cand_rows is None:
+                include_drafter = True
+            else:
+                include_drafter = (
+                    any(_metric_raw_value(r, DRAFTER_MS_METRIC) is not None for r in base_rows)
+                    and any(_metric_raw_value(r, DRAFTER_MS_METRIC) is not None for r in cand_rows)
+                )
+            if include_drafter and DRAFTER_MS_METRIC not in primary:
+                primary.append(DRAFTER_MS_METRIC)
+        return primary, [], []
+
+    primary, missing = [], []
+    for req in requested_primary:
+        resolved = None
+        if req in available_set:
+            resolved = req
+        elif re.fullmatch(r'C\d+', req) and f'sweep {req}' in available_set:
+            resolved = f'sweep {req}'
+        elif req.lower() in ('draft_ms', 'drafter_ms', 'drafter ms/cycle', 'draft ms/cycle') and DRAFTER_MS_METRIC in available_set:
+            resolved = DRAFTER_MS_METRIC
+        if resolved is None:
+            missing.append(req)
+        elif resolved not in primary:
+            primary.append(resolved)
+    secondary = [m for m in available_metrics if is_tok_s_metric(m) and m not in primary]
+    return primary, secondary, missing
+
+
+def _extract_trace_and_kernel_timers(rows, card, baseline, candidate, completed_repeat):
+    """Collect per-repeat paired trace & kernel timer medians across repeats `1..completed_repeat`."""
+    timers = []
+    by_rep = {}
+    for row in rows:
+        rep = row.get('repeat')
+        if (row.get('card') == card and row.get('arm') in (baseline, candidate)
+                and isinstance(rep, int) and 1 <= rep <= completed_repeat
+                and row.get('status') == 'pass' and not row.get('simulated')):
+            by_rep.setdefault(rep, {})[row['arm']] = row
+
+    def _add_timer(label, unit, getter):
+        base_vals, cand_vals, pcts = [], [], []
+        for rep in range(1, completed_repeat + 1):
+            pair = by_rep.get(rep) or {}
+            a = getter(pair.get(baseline))
+            b = getter(pair.get(candidate))
+            if isinstance(a, (int, float)) and not isinstance(a, bool) and math.isfinite(a):
+                base_vals.append(float(a))
+            if isinstance(b, (int, float)) and not isinstance(b, bool) and math.isfinite(b):
+                cand_vals.append(float(b))
+            if (isinstance(a, (int, float)) and not isinstance(a, bool) and math.isfinite(a)
+                    and isinstance(b, (int, float)) and not isinstance(b, bool) and math.isfinite(b) and a != 0):
+                pcts.append(100.0 * (b - a) / a)
+        if base_vals or cand_vals:
+            timers.append(dict(
+                card=card, baseline=baseline, candidate=candidate, name=label, unit=unit,
+                baseline_median=statistics.median(base_vals) if base_vals else None,
+                candidate_median=statistics.median(cand_vals) if cand_vals else None,
+                median_percent=statistics.median(pcts) if pcts else None,
+                pairs=len(pcts),
+            ))
+
+    for key, label in (('draft_ms_median', 'trace draft_ms'), ('verify_ms_median', 'trace verify_ms'),
+                       ('cycle_ms_median', 'trace cycle_ms')):
+        _add_timer(label, 'ms', lambda r, k=key: ((r or {}).get('trace') or {}).get(k))
+
+    stages = sorted({
+        stage
+        for pair in by_rep.values()
+        for r in pair.values()
+        for stage in ((r.get('stage_timings_us') or {}).keys())
+    })
+    for stage in stages:
+        _add_timer(f'stage {stage}', 'us', lambda r, s=stage: (((r or {}).get('stage_timings_us') or {}).get(s) or {}).get('median'))
+
+    shapes = sorted({
+        entry.get('shape')
+        for pair in by_rep.values()
+        for r in pair.values()
+        for entry in (r.get('verify_shapes') or [])
+        if isinstance(entry, dict) and entry.get('shape')
+    })
+    for shape in shapes:
+        def _shape_ms(r, sh=shape):
+            for entry in ((r or {}).get('verify_shapes') or []):
+                if isinstance(entry, dict) and entry.get('shape') == sh:
+                    return entry.get('verify_ms')
+            return None
+        _add_timer(f'verify {shape}', 'ms', _shape_ms)
+
+    return timers
+
+
+def build_repeat_summary(
+    rows,
+    arm_names,
+    completed_repeat,
+    planned_repeats,
+    *,
+    cards=None,
+    primary_metrics=None,
+    elapsed_s=None,
+    eta_s=None,
+    arm_fingerprints=None,
+    aa_spread_override=None,
+):
+    """Build running paired summary across completed repeats `1..completed_repeat`."""
+    arm_names = list(arm_names)
+    rows_so_far = [r for r in rows if isinstance(r.get('repeat'), int) and 1 <= r['repeat'] <= completed_repeat]
+    card_list = list(cards) if cards is not None else sorted({r['card'] for r in rows_so_far})
+    requested_primary = list(primary_metrics or ())
+    all_metrics = discover_ab_metrics(rows_so_far, extra_requested=requested_primary)
+    medians, paired = summary_math(rows_so_far, arm_names, all_metrics or list(METRICS))
+    paired_by_key = {(p['card'], p['candidate'], p['baseline'], p['metric']): p for p in paired}
+    treatment_pairs, aa_pairs = split_ab_and_aa_pairs(arm_names, arm_fingerprints)
+
+    text_diff = []
+    seen_text_diff = set()
+    confounded = []
+
+    def _add_text_diff(card, cand, base, metric, repeats):
+        key = (card, cand, base, metric, tuple(repeats))
+        if key not in seen_text_diff:
+            seen_text_diff.add(key)
+            text_diff.append(dict(card=card, candidate=cand, baseline=base, metric=metric, repeats=list(repeats)))
+
+    # Row completeness and health across 1..completed_repeat.
+    row_index = {}
+    for row in rows_so_far:
+        row_index.setdefault((row['card'], row['arm'], row['repeat']), []).append(row)
+    for card in card_list:
+        for rep in range(1, completed_repeat + 1):
+            for arm in arm_names:
+                matches = row_index.get((card, arm, rep), [])
+                if len(matches) != 1:
+                    confounded.append(dict(
+                        kind='incomplete_arm' if not matches else 'duplicate_arm',
+                        card=card, arm=arm, repeat=rep,
+                        detail=f"{card}/{arm}/r{rep}: expected 1 row, found {len(matches)}",
+                    ))
+                    continue
+                r = matches[0]
+                if r.get('status') != 'pass':
+                    confounded.append(dict(
+                        kind='failed_arm', card=card, arm=arm, repeat=rep,
+                        detail=f"{card}/{arm}/r{rep}: status={r.get('status')} ({r.get('error') or 'failed'})",
+                    ))
+                if r.get('simulated'):
+                    confounded.append(dict(
+                        kind='simulated', card=card, arm=arm, repeat=rep,
+                        detail=f"{card}/{arm}/r{rep}: simulated run",
+                    ))
+                if (r.get('ab_verdict') == 'rerun' or fabric_rerun_reasons(r.get('fabric', []))
+                        or r.get('table_contaminated')):
+                    confounded.append(dict(
+                        kind='ab_verdict_rerun', card=card, arm=arm, repeat=rep,
+                        detail=f"{card}/{arm}/r{rep}: ab_verdict=rerun (fabric/table contamination)",
+                    ))
+                if (r.get('matched_pair') or {}).get('status') == 'unverifiable':
+                    confounded.append(dict(
+                        kind='matched_pair_unverifiable', card=card, arm=arm, repeat=rep,
+                        detail=f"{card}/{arm}/r{rep}: matched_pair unverifiable ({r['matched_pair'].get('reason', '')})",
+                    ))
+
+    # Pair-level confounding and TEXT-DIFF flags across ALL paired metrics (treatment + A/A).
+    for p in paired:
+        if p.get('output_differs_repeats'):
+            _add_text_diff(p['card'], p['candidate'], p['baseline'], p['metric'], p['output_differs_repeats'])
+        for field in CONFOUNDING_PAIR_FIELDS:
+            if p.get(field):
+                confounded.append(dict(
+                    kind=field, card=p['card'], candidate=p['candidate'], baseline=p['baseline'],
+                    metric=p['metric'], repeats=list(p[field]),
+                    detail=f"{p['card']} {p['metric']} {p['candidate']}/{p['baseline']}: {field}=r{'/r'.join(map(str, p[field]))}",
+                ))
+
+    # Direct output_identity check so TEXT-DIFF is still flagged even when a repeat was excluded for another reason.
+    for card in card_list:
+        for cand, base in arm_pairs(arm_names):
+            diff_by_metric = {}
+            for rep in range(1, completed_repeat + 1):
+                b_rows = row_index.get((card, base, rep), [])
+                c_rows = row_index.get((card, cand, rep), [])
+                if len(b_rows) != 1 or len(c_rows) != 1:
+                    continue
+                b_out = b_rows[0].get('output_identity') or {}
+                c_out = c_rows[0].get('output_identity') or {}
+                for metric in sorted(set(b_out) & set(c_out)):
+                    if b_out[metric] is not None and c_out[metric] is not None and b_out[metric] != c_out[metric]:
+                        diff_by_metric.setdefault(metric, []).append(rep)
+            for metric, reps in diff_by_metric.items():
+                already = any(
+                    td['card'] == card and td['candidate'] == cand and td['baseline'] == base
+                    and td['metric'] == metric and set(reps).issubset(set(td['repeats']))
+                    for td in text_diff
+                )
+                if not already:
+                    _add_text_diff(card, cand, base, metric, reps)
+
+    # Compute observed A/A spread per (card, metric).
+    aa_spread = {}
+    aa_entries = []
+    for card in card_list:
+        for aa_cand, aa_base in aa_pairs:
+            for metric in all_metrics:
+                p = paired_by_key.get((card, aa_cand, aa_base, metric))
+                if not p:
+                    continue
+                rp = p.get('repeat_percents') or {}
+                vals = [rp[str(rep)] for rep in range(1, completed_repeat + 1) if str(rep) in rp]
+                if not vals:
+                    continue
+                spread = max(max(abs(v) for v in vals), max(vals) - min(vals))
+                prev = aa_spread.get((card, metric))
+                aa_spread[(card, metric)] = spread if prev is None else max(prev, spread)
+                aa_entries.append(dict(
+                    card=card, baseline=aa_base, candidate=aa_cand, metric=metric,
+                    repeat_deltas=vals,
+                    repeat_r_percent=rp.get(str(completed_repeat)),
+                    median_percent=p.get('median_percent'),
+                    spread_percent=spread,
+                ))
+    if aa_spread_override:
+        for key, value in aa_spread_override.items():
+            if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+                continue
+            val = abs(float(value))
+            if isinstance(key, tuple) and len(key) == 2:
+                prev = aa_spread.get(key)
+                aa_spread[key] = val if prev is None else max(prev, val)
+            else:
+                for card in card_list:
+                    prev = aa_spread.get((card, key))
+                    aa_spread[(card, key)] = val if prev is None else max(prev, val)
+
+    # Assemble per-pair metric breakdown and trace/kernel timers.
+    pair_summaries = []
+    timers = []
+    report_pairs = treatment_pairs if treatment_pairs else aa_pairs
+    for card in card_list:
+        for cand, base in report_pairs:
+            base_rows = [r for r in rows_so_far if r['card'] == card and r['arm'] == base]
+            cand_rows = [r for r in rows_so_far if r['card'] == card and r['arm'] == cand]
+            pair_available = discover_ab_metrics(base_rows + cand_rows, extra_requested=requested_primary)
+            primaries, secondaries, missing_requested = resolve_primary_metrics(
+                pair_available, requested_primary, base_rows=base_rows, cand_rows=cand_rows
+            )
+            metrics_out = []
+            for role, metric_list in (('primary', primaries), ('secondary', secondaries)):
+                for m in metric_list:
+                    p = paired_by_key.get((card, cand, base, m)) or {}
+                    rp = p.get('repeat_percents') or {}
+                    deltas = [rp[str(rep)] for rep in range(1, completed_repeat + 1) if str(rep) in rp]
+                    r_pct = rp.get(str(completed_repeat))
+                    med_pct = statistics.median(deltas) if deltas else None
+                    mean_pct = statistics.mean(deltas) if deltas else None
+                    pairwise_spread = (max(deltas) - min(deltas)) if len(deltas) >= 2 else 0.0
+                    aa_sp = aa_spread.get((card, m))
+                    noise_floor = max(aa_sp or 0.0, pairwise_spread, EARLY_STOP_NOISE_FLOOR_MIN_PCT)
+                    metrics_out.append(dict(
+                        card=card, baseline=base, candidate=cand, metric=m, role=role,
+                        lower_is_better=is_lower_is_better(m),
+                        repeat_percents={str(rep): rp[str(rep)] for rep in range(1, completed_repeat + 1) if str(rep) in rp},
+                        deltas_percent=deltas,
+                        repeat_r_percent=r_pct,
+                        median_percent=med_pct,
+                        mean_percent=mean_pct,
+                        pairwise_spread_percent=pairwise_spread,
+                        aa_spread_percent=aa_sp,
+                        noise_floor_percent=noise_floor,
+                        pairs=len(deltas),
+                    ))
+            pair_summaries.append(dict(
+                card=card, baseline=base, candidate=cand,
+                is_aa=(cand, base) in aa_pairs,
+                primary_metrics=primaries,
+                secondary_metrics=secondaries,
+                missing_primary_metrics=missing_requested,
+                metrics=metrics_out,
+            ))
+            timers.extend(_extract_trace_and_kernel_timers(rows_so_far, card, base, cand, completed_repeat))
+
+    return dict(
+        completed_repeat=completed_repeat,
+        planned_repeats=planned_repeats,
+        cards=card_list,
+        arms=arm_names,
+        treatment_pairs=treatment_pairs,
+        aa_pairs=aa_pairs,
+        pair_summaries=pair_summaries,
+        aa_spread=aa_spread,
+        aa_entries=aa_entries,
+        timers=timers,
+        text_diff=text_diff,
+        confounded=confounded,
+        elapsed_s=elapsed_s,
+        eta_s=eta_s,
+        medians=medians,
+        paired_deltas=paired,
+    )
+
+
+def evaluate_early_stop(
+    rows,
+    arm_names,
+    completed_repeat,
+    planned_repeats,
+    *,
+    cards=None,
+    primary_metrics=None,
+    arm_fingerprints=None,
+    aa_spread_override=None,
+    repeat_summary=None,
+):
+    """Guarded repeat-2+ early-stop decision (`DECIDED-EARLY`).
+
+    Never auto-stops on repeat 1 (`completed_repeat < 2`) or once all planned
+    repeats are done (`completed_repeat >= planned_repeats`). Fires only when:
+      1. Zero TEXT-DIFF or CONFOUNDED flags across ALL paired metrics in repeats 1..r,
+      2. Every treatment pair has >= 1 declared primary metric (none missing) and EVERY
+         primary metric agrees in strict improvement-aligned sign across all repeats 1..r,
+      3. Every primary metric satisfies
+         `min(|delta_1|, ..., |delta_r|) > max(3.0 * noise_floor, 2.0)` (in %),
+         where `noise_floor = max(aa_spread_if_present, max_pairwise_spread, 0.5%)`,
+      4. No secondary tok/s metric regresses worse than -1.0% (or symmetrically contradicts
+         an unambiguous regression by > +1.0%) in median or mean.
+    """
+    summary = repeat_summary or build_repeat_summary(
+        rows, arm_names, completed_repeat, planned_repeats,
+        cards=cards, primary_metrics=primary_metrics,
+        arm_fingerprints=arm_fingerprints, aa_spread_override=aa_spread_override,
+    )
+    blocking = []
+    if completed_repeat < EARLY_STOP_MIN_REPEATS:
+        blocking.append(f'repeat {completed_repeat} cannot auto-stop (requires >= {EARLY_STOP_MIN_REPEATS} completed repeats)')
+    if completed_repeat >= planned_repeats:
+        blocking.append(f'all {planned_repeats} planned repeats already completed')
+    if not summary['cards'] or not summary['treatment_pairs']:
+        blocking.append('no treatment A/B pair to decide')
+    if summary['text_diff']:
+        blocking.append('TEXT-DIFF: ' + '; '.join(
+            f"{td['card']} {td['metric']} {td['candidate']}/{td['baseline']} r{'/r'.join(map(str, td['repeats']))}"
+            for td in summary['text_diff']
+        ))
+    if summary['confounded']:
+        blocking.append('CONFOUNDED: ' + '; '.join(c['detail'] for c in summary['confounded'][:6]))
+
+    evaluated_primary = []
+    evaluated_secondary = []
+    directions = set()
+    aa_pairs = summary['aa_pairs']
+    paired_by_key = {(p['card'], p['candidate'], p['baseline'], p['metric']): p for p in summary['paired_deltas']}
+
+    for ps in summary['pair_summaries']:
+        if ps['is_aa']:
+            continue
+        card, cand, base = ps['card'], ps['candidate'], ps['baseline']
+        if ps['missing_primary_metrics']:
+            blocking.append(
+                f"{card} {cand}/{base}: missing declared primary metric(s): {', '.join(ps['missing_primary_metrics'])}"
+            )
+        prim_items = [m for m in ps['metrics'] if m['role'] == 'primary']
+        sec_items = [m for m in ps['metrics'] if m['role'] == 'secondary']
+        if not prim_items:
+            blocking.append(f"{card} {cand}/{base}: no primary metrics present")
+            continue
+
+        pair_directions = set()
+        for item in prim_items:
+            m = item['metric']
+            deltas = item['deltas_percent']
+            aa_sp = item['aa_spread_percent']
+            # When an A/A arm is present in the run, require complete A/A coverage for primary metrics.
+            if aa_pairs and aa_sp is None:
+                blocking.append(f"{card} {m}: missing A/A baseline coverage")
+            elif aa_pairs:
+                for aa_cand, aa_base in aa_pairs:
+                    aa_p = paired_by_key.get((card, aa_cand, aa_base, m)) or {}
+                    aa_rp = aa_p.get('repeat_percents') or {}
+                    if sum(1 for rep in range(1, completed_repeat + 1) if str(rep) in aa_rp) < completed_repeat:
+                        blocking.append(f"{card} {m}: incomplete A/A repeats for {aa_cand}/{aa_base}")
+            if len(deltas) < completed_repeat or any(not math.isfinite(d) for d in deltas):
+                blocking.append(f"{card} {m} {cand}/{base}: incomplete repeats ({len(deltas)}/{completed_repeat})")
+                continue
+            oriented = [-d if item['lower_is_better'] else d for d in deltas]
+            if all(v > 0 for v in oriented):
+                metric_dir = 1
+            elif all(v < 0 for v in oriented):
+                metric_dir = -1
+            else:
+                metric_dir = 0
+                blocking.append(
+                    f"{card} {m} {cand}/{base}: repeat signs disagree ({', '.join(f'{d:+.2f}%' for d in deltas)})"
+                )
+            if metric_dir:
+                pair_directions.add(metric_dir)
+            min_abs = min(abs(d) for d in deltas)
+            noise_floor = item['noise_floor_percent']
+            threshold = max(EARLY_STOP_NOISE_MULTIPLIER * noise_floor, EARLY_STOP_EFFECT_FLOOR_PCT)
+            if not (min_abs > threshold):
+                blocking.append(
+                    f"{card} {m} {cand}/{base}: min|delta| {min_abs:.2f}% <= threshold {threshold:.2f}% "
+                    f"(noise_floor {noise_floor:.2f}%, spread {item['pairwise_spread_percent']:.2f}%"
+                    + (f", aa_spread {aa_sp:.2f}%" if aa_sp is not None else '') + ')'
+                )
+            evaluated_primary.append(dict(
+                card=card, baseline=base, candidate=cand, metric=m,
+                lower_is_better=item['lower_is_better'],
+                deltas_percent=deltas,
+                median_percent=item['median_percent'],
+                min_abs_percent=min_abs,
+                pairwise_spread_percent=item['pairwise_spread_percent'],
+                aa_spread_percent=aa_sp,
+                noise_floor_percent=noise_floor,
+                threshold_percent=threshold,
+                direction='win' if metric_dir == 1 else ('regression' if metric_dir == -1 else 'mixed'),
+            ))
+
+        if len(pair_directions) > 1:
+            blocking.append(f"{card} {cand}/{base}: primary metrics disagree in direction (mixed win/regression)")
+        pair_dir = next(iter(pair_directions)) if len(pair_directions) == 1 else 0
+        if pair_dir:
+            directions.add(pair_dir)
+
+        for item in sec_items:
+            m = item['metric']
+            deltas = item['deltas_percent']
+            if len(deltas) < completed_repeat or any(not math.isfinite(d) for d in deltas):
+                blocking.append(f"{card} {m} {cand}/{base}: incomplete secondary repeats ({len(deltas)}/{completed_repeat})")
+                continue
+            med = item['median_percent']
+            mean = item['mean_percent']
+            evaluated_secondary.append(dict(
+                card=card, baseline=base, candidate=cand, metric=m,
+                deltas_percent=deltas, median_percent=med, mean_percent=mean,
+            ))
+            if pair_dir and (pair_dir * med < -EARLY_STOP_SECONDARY_REGRESSION_PCT
+                             or pair_dir * mean < -EARLY_STOP_SECONDARY_REGRESSION_PCT):
+                if pair_dir == 1:
+                    blocking.append(
+                        f"{card} {m} {cand}/{base}: secondary regression {med:+.2f}% median / {mean:+.2f}% mean "
+                        f"(worse than -{EARLY_STOP_SECONDARY_REGRESSION_PCT:.1f}%)"
+                    )
+                else:
+                    blocking.append(
+                        f"{card} {m} {cand}/{base}: secondary improvement {med:+.2f}% median / {mean:+.2f}% mean "
+                        f"contradicts regression (> +{EARLY_STOP_SECONDARY_REGRESSION_PCT:.1f}%)"
+                    )
+
+    decided = not blocking
+    if not directions:
+        overall_direction = 'undecided'
+    elif directions == {1}:
+        overall_direction = 'win'
+    elif directions == {-1}:
+        overall_direction = 'regression'
+    else:
+        overall_direction = 'mixed'
+
+    if decided:
+        highlights = ', '.join(
+            f"{p['metric']} {p['median_percent']:+.2f}% (min|d|={p['min_abs_percent']:.2f}% > {p['threshold_percent']:.2f}%, nf={p['noise_floor_percent']:.2f}%)"
+            for p in evaluated_primary[:4]
+        )
+        reason = (
+            f"DECIDED-EARLY ({overall_direction}) after repeat {completed_repeat}/{planned_repeats}: "
+            f"unconfounded, strict same-sign primary metrics clear threshold ({highlights})"
+        )
+    else:
+        reason = '; '.join(blocking)
+
+    return dict(
+        decided_early=decided,
+        status='DECIDED-EARLY' if decided else ('final' if completed_repeat >= planned_repeats else 'continue'),
+        completed_repeats=completed_repeat,
+        planned_repeats=planned_repeats,
+        skipped_repeats=(planned_repeats - completed_repeat) if decided else 0,
+        direction=overall_direction,
+        reason=reason,
+        blocking_reasons=blocking,
+        primary_metrics=evaluated_primary,
+        secondary_metrics=evaluated_secondary,
+        text_diff=summary['text_diff'],
+        confounding=summary['confounded'],
+    )
+
+
+def format_duration(seconds):
+    """Compact human-readable duration like `12m 30s` or `1h 05m`."""
+    if seconds is None or not math.isfinite(seconds) or seconds < 0:
+        return 'unknown'
+    total = int(round(seconds))
+    hours, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours:
+        return f'{hours}h {mins:02d}m'
+    if mins:
+        return f'{mins}m {secs:02d}s'
+    return f'{secs}s'
+
+
+def format_repeat_notification(task, repeat_summary, early_stop_result=None):
+    """Format `(subject, body, priority)` for a per-repeat owner notification."""
+    r = repeat_summary['completed_repeat']
+    planned = repeat_summary['planned_repeats']
+    has_text_diff = bool(repeat_summary.get('text_diff'))
+    has_confounded = bool(repeat_summary.get('confounded'))
+    decided_early = bool(early_stop_result and early_stop_result.get('decided_early'))
+
+    tags = []
+    if decided_early:
+        tags.append('[DECIDED-EARLY]')
+    if has_text_diff:
+        tags.append('[TEXT-DIFF]')
+    if has_confounded:
+        tags.append('[CONFOUNDED]')
+
+    headline_parts = []
+    for ps in repeat_summary.get('pair_summaries', []):
+        for item in ps.get('metrics', []):
+            if item['role'] != 'primary':
+                continue
+            r_pct = item.get('repeat_r_percent')
+            med_pct = item.get('median_percent')
+            if r_pct is not None:
+                part = f"{item['metric']} {r_pct:+.1f}%"
+                if r >= 2 and med_pct is not None:
+                    part += f" (med {med_pct:+.1f}%)"
+                headline_parts.append(part)
+            if len(headline_parts) >= 3:
+                break
+        if len(headline_parts) >= 3:
+            break
+
+    clean_task = str(task).replace('`', '').replace('$', '')
+    tag_str = (' ' + ' '.join(tags)) if tags else ''
+    headline = (' ' + ', '.join(headline_parts)) if headline_parts else ''
+    subject = f"wip-cards {clean_task}: r{r}/{planned}{tag_str}{headline}"
+    subject = subject.replace('`', '').replace('$', '')[:140]
+    priority = 'high' if (has_text_diff or has_confounded) else None
+
+    lines = [f"# wip-cards {clean_task}: repeat {r}/{planned}", '']
+    if decided_early:
+        lines.append(
+            f"**DECIDED-EARLY** ({early_stop_result['direction']}): stopped after repeat {r}/{planned} "
+            f"({early_stop_result['skipped_repeats']} repeat(s) skipped)."
+        )
+        lines.append(f"Reason: {early_stop_result['reason']}")
+        lines.append('')
+    if has_text_diff:
+        lines.append('**TEXT-DIFF**: Output text differed between matched arms (decode speed is NOT like for like):')
+        for td in repeat_summary['text_diff']:
+            lines.append(
+                f"- {td['card']} {td['metric']} ({td['candidate']}/{td['baseline']}): "
+                f"r{'/r'.join(map(str, td['repeats']))}"
+            )
+        lines.append('')
+    if has_confounded:
+        lines.append(f"**CONFOUNDED**: Confounding flags detected across repeats 1..{r}:")
+        for c in repeat_summary['confounded']:
+            lines.append(f"- {c['detail']}")
+        lines.append('')
+
+    elapsed_str = format_duration(repeat_summary.get('elapsed_s'))
+    eta_str = '0s (early-stopped)' if decided_early else format_duration(repeat_summary.get('eta_s'))
+    lines.append(f"Elapsed: {elapsed_str} | Remaining ETA: {eta_str}")
+    lines.append('')
+
+    metric_rows = [item for ps in repeat_summary.get('pair_summaries', []) for item in ps.get('metrics', [])]
+    if metric_rows:
+        lines.append(f"## Running Paired Deltas (repeats 1..{r})")
+        lines.append('')
+        lines.append(f"| Card | Pair | Metric | Role | r{r} % | Median 1..{r} % | Deltas | A/A Spread | Noise Floor |")
+        lines.append('| --- | --- | --- | --- | ---: | ---: | --- | ---: | ---: |')
+        for item in metric_rows:
+            r_str = f"{item['repeat_r_percent']:+.2f}%" if item.get('repeat_r_percent') is not None else 'n/a'
+            med_str = f"{item['median_percent']:+.2f}%" if item.get('median_percent') is not None else 'n/a'
+            d_str = ', '.join(f"{d:+.2f}%" for d in item.get('deltas_percent', [])) or 'n/a'
+            aa_str = f"{item['aa_spread_percent']:.2f}%" if item.get('aa_spread_percent') is not None else '-'
+            nf_str = f"{item['noise_floor_percent']:.2f}%" if item.get('noise_floor_percent') is not None else '-'
+            lines.append(
+                f"| {item['card']} | {item['candidate']}/{item['baseline']} | {item['metric']} | {item['role']} | "
+                f"{r_str} | {med_str} | {d_str} | {aa_str} | {nf_str} |"
+            )
+        lines.append('')
+
+    if repeat_summary.get('aa_entries'):
+        lines.append('## Observed A/A Spread')
+        lines.append('')
+        lines.append(f"| Card | A/A Pair | Metric | r{r} % | Median % | Spread % |")
+        lines.append('| --- | --- | --- | ---: | ---: | ---: |')
+        for entry in repeat_summary['aa_entries']:
+            r_str = f"{entry['repeat_r_percent']:+.2f}%" if entry.get('repeat_r_percent') is not None else 'n/a'
+            med_str = f"{entry['median_percent']:+.2f}%" if entry.get('median_percent') is not None else 'n/a'
+            lines.append(
+                f"| {entry['card']} | {entry['candidate']}/{entry['baseline']} | {entry['metric']} | "
+                f"{r_str} | {med_str} | {entry['spread_percent']:.2f}% |"
+            )
+        lines.append('')
+
+    if repeat_summary.get('timers'):
+        lines.append('## Trace / Kernel Timer Medians')
+        lines.append('')
+        lines.append('| Card | Pair | Timer | Baseline | Candidate | Paired % | Pairs |')
+        lines.append('| --- | --- | --- | ---: | ---: | ---: | ---: |')
+        for t in repeat_summary['timers']:
+            b_str = f"{t['baseline_median']:.4g} {t['unit']}" if t.get('baseline_median') is not None else 'n/a'
+            c_str = f"{t['candidate_median']:.4g} {t['unit']}" if t.get('candidate_median') is not None else 'n/a'
+            p_str = f"{t['median_percent']:+.2f}%" if t.get('median_percent') is not None else 'n/a'
+            lines.append(
+                f"| {t['card']} | {t['candidate']}/{t['baseline']} | {t['name']} | {b_str} | {c_str} | {p_str} | {t['pairs']} |"
+            )
+        lines.append('')
+
+    if early_stop_result and not decided_early:
+        lines.append(f"Early-stop status: continuing ({early_stop_result['reason']}).")
+        lines.append('')
+    if r < planned and not decided_early:
+        lines.append(f'To stop manually: cancel the job and log "stopped after repeat {r}: <reason>" on the item.')
+        lines.append('')
+
+    return subject, '\n'.join(lines), priority
+
+
+def send_repeat_notification(
+    notify_peer,
+    subject,
+    body,
+    *,
+    notify_item=None,
+    priority=None,
+    state=None,
+    repeat=None,
+    run_fn=None,
+):
+    """Send a per-repeat status notification via `peerswarm mail send` (strictly non-fatal)."""
+    if not notify_peer:
+        return False
+    runner = run_fn or subprocess.run
+    tmp_dir = None
+    try:
+        if state is not None:
+            body_path = Path(state) / f"repeat-{repeat if repeat is not None else 'final'}-notify.md"
+            body_path.parent.mkdir(parents=True, exist_ok=True)
+            body_path.write_text(body)
+        else:
+            import tempfile
+            tmp_dir = tempfile.TemporaryDirectory(prefix='wip-cards-notify-')
+            body_path = Path(tmp_dir.name) / 'notify.md'
+            body_path.write_text(body)
+        cmd = [
+            'peerswarm', 'mail', 'send',
+            '--from', str(notify_peer),
+            '--to', str(notify_peer),
+        ]
+        if notify_item is not None and str(notify_item).strip():
+            cmd.extend(['--item', str(notify_item).strip()])
+        cmd.extend(['--kind', 'status'])
+        if priority:
+            cmd.extend(['--priority', str(priority)])
+        cmd.extend(['--subject', subject, '--body-file', str(body_path)])
+        proc = runner(cmd, capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or '').strip()[:200]
+            print(
+                f"wip-cards: warning: repeat notification mail failed (rc={proc.returncode}): {detail}",
+                file=sys.stderr,
+            )
+            return False
+        return True
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"wip-cards: warning: repeat notification mail failed: {error}", file=sys.stderr)
+        return False
+    finally:
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
+
+
+def write_summary(state, rows, arms, early_stop=None):
     validate_matched_pairs(rows, list(arms))
     names = list(arms)
     drafter_changes = drafter_differences(rows, names)
+    extra_sweeps = sorted(
+        {k for r in rows for k in r if k.startswith(('sweep C', 'sustained C')) and k not in SUMMARY_METRICS
+         and isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool)},
+        key=lambda k: (0 if k.startswith('sweep C') else 1, int(k.split('C', 1)[1]) if k.split('C', 1)[1].isdigit() else 10**9, k),
+    )
     extra = sorted({k for r in rows for k in r if k.startswith('prefill ') and isinstance(r.get(k), (int, float))},
                    key=lambda k: (int(k.split()[1]), k))
-    present = [m for m in (*SUMMARY_METRICS, *extra) if any(isinstance(r.get(m), (int, float)) for r in rows)]
+    present = [m for m in (*SUMMARY_METRICS, *extra_sweeps, *extra) if any(_metric_raw_value(r, m) is not None for r in rows)]
     medians, paired = summary_math(rows, names, present or METRICS)
     for row in rows:
         row['fabric_caveats'] = fabric_assessment(row.get('fabric', []))
@@ -4087,8 +4954,17 @@ def write_summary(state, rows, arms):
             retries_used=sum(w.get('retries_used', 0) for _r, w in all_windows),
             contaminated=contaminated_entries,
         )
+    early_stop_meta = {}
+    if isinstance(early_stop, dict) and early_stop.get('decided_early'):
+        early_stop_meta = dict(
+            decided_early=True,
+            completed_repeats=early_stop['completed_repeats'],
+            planned_repeats=early_stop['planned_repeats'],
+            early_stop=early_stop,
+        )
     save(state / 'summary.json', dict(rows=rows, medians=medians, paired_deltas=paired,
                                     ab_verdict='rerun' if rerun else 'eligible', caveats=caveats, drafter_differences=drafter_changes,
+                                    **early_stop_meta,
                                     **({'passes': passes} if passes else {}),
                                     **({'window_health_summary': window_health_summary} if window_health_summary else {}),
                                     **({'unverifiable_pairs': unverifiable} if unverifiable else {})))
@@ -4101,6 +4977,26 @@ def write_summary(state, rows, arms):
     text = f'# wip-cards summary: {state.name}\n\n'
     failed = [r for r in rows if r['status'] != 'pass']
     text += f'{len(rows) - len(failed)} of {len(rows)} jobs passed.\n\n'
+    if early_stop_meta:
+        es = early_stop
+        text += (
+            f"## DECIDED-EARLY\n\n"
+            f"Stopped after repeat {es['completed_repeats']}/{es['planned_repeats']} "
+            f"({es['skipped_repeats']} repeat(s) skipped): {es['reason']}.\n\n"
+        )
+        if es.get('primary_metrics'):
+            text += (
+                '| Card | Pair | Primary Metric | Repeat Deltas | Median % | Min |Delta| % | Noise Floor % | Threshold % |\n'
+                '| --- | --- | --- | --- | ---: | ---: | ---: | ---: |\n'
+            )
+            for pm in es['primary_metrics']:
+                d_str = ', '.join(f"{d:+.2f}%" for d in pm.get('deltas_percent', []))
+                text += (
+                    f"| {pm['card']} | {pm['candidate']}/{pm['baseline']} | {pm['metric']} | {d_str} | "
+                    f"{pm['median_percent']:+.2f}% | {pm['min_abs_percent']:.2f}% | "
+                    f"{pm['noise_floor_percent']:.2f}% | {pm['threshold_percent']:.2f}% |\n"
+                )
+            text += '\n'
     if unverifiable:
         text += ('Matched pairs unverifiable (the other arm produced no prompt token hashes; these arms\' own results stand, '
                  'unpaired): ' + ', '.join(f"{u['card']}/{u['arm']}/r{u['repeat']} ({u['reason']})" for u in unverifiable) + '.\n\n')
@@ -4234,7 +5130,7 @@ def write_summary(state, rows, arms):
                         notes.append(f'+{count_mis} window-count-mismatch')
                     count = f"{pair.get('pairs', 0)}" + (f" ({', '.join(notes)})" if notes else '')
                     cells.append(f"{shown} | {cell(pair.get('median_percent'))} | {count}")
-                note = ' (lower is better)' if metric in LOWER_IS_BETTER or metric.endswith('TTFT s') else ''
+                note = ' (lower is better)' if is_lower_is_better(metric) else ''
                 text += f"| {card} | {metric}{note} | " + ' | '.join(cell(v) for v in values) + ' | ' + ' | '.join(cells) + ' |\n'
         text += '\n'
     else:
@@ -5179,10 +6075,38 @@ def parse_panel_config(text):
     return panel, value
 
 
-def record_outcomes(state, rows, arms, outcomes, qualification=None):
-    """Persist rows as they finish; an adaptive decision is made only after
-    every card and both arms of the current round have finished and torn down."""
+def record_outcomes(
+    state,
+    rows,
+    arms,
+    outcomes,
+    qualification=None,
+    *,
+    task=None,
+    cards=None,
+    planned_repeats=1,
+    early_stop=False,
+    primary_metrics=None,
+    notify_peer=None,
+    notify_item=None,
+    arm_fingerprints=None,
+    kept_states=None,
+    notify_fn=None,
+    clock_fn=None,
+):
+    """Persist rows as they finish; an adaptive or guarded early-stop decision is
+    made only after every card and arm of the current round have finished and torn down."""
     verdict = None
+    arm_names = list(arms)
+    expected_cards = list(cards) if cards is not None else None
+    multi_repeat_ab = (not qualification) and planned_repeats >= 2 and len(arm_names) >= 2
+    clock = clock_fn or time.monotonic
+    started_s = clock()
+    fresh_repeats = 0
+    handled_repeats = set()
+    kept_set = set(kept_states or ())
+    notifier = notify_fn or send_repeat_notification
+
     for row in outcomes:
         rows.append(row)
         write_summary(state, rows, arms)
@@ -5195,6 +6119,69 @@ def record_outcomes(state, rows, arms, outcomes, qualification=None):
                 print(f"  {level['card']} C{level['level']}: median={level['median']} (n={level['n']})")
             if verdict['early_pass'] and STOP['signal'] is None:
                 break  # sequential map: no later arm has started
+        elif multi_repeat_ab and STOP['signal'] is None:
+            rep = row.get('repeat')
+            if not isinstance(rep, int) or rep < 1 or rep in handled_repeats:
+                continue
+            card_names = expected_cards if expected_cards is not None else sorted({r['card'] for r in rows})
+            rep_rows = [r for r in rows if r.get('repeat') == rep]
+            present_pairs = {(r['card'], r['arm']) for r in rep_rows}
+            expected_pairs = {(c, a) for c in card_names for a in arm_names}
+            if not expected_pairs or not expected_pairs.issubset(present_pairs):
+                continue
+            handled_repeats.add(rep)
+            was_kept = bool(kept_set) and all(r.get('state') in kept_set for r in rep_rows)
+            if not was_kept:
+                fresh_repeats += 1
+            elapsed_s = max(0.0, clock() - started_s)
+            remaining = max(0, planned_repeats - rep)
+            eta_s = (elapsed_s / fresh_repeats) * remaining if (fresh_repeats > 0 and remaining > 0) else 0.0
+            repeat_summary = build_repeat_summary(
+                rows, arm_names, rep, planned_repeats,
+                cards=card_names, primary_metrics=primary_metrics,
+                elapsed_s=elapsed_s, eta_s=eta_s,
+                arm_fingerprints=arm_fingerprints,
+            )
+            es_result = None
+            if early_stop:
+                es_result = evaluate_early_stop(
+                    rows, arm_names, rep, planned_repeats,
+                    cards=card_names, primary_metrics=primary_metrics,
+                    arm_fingerprints=arm_fingerprints,
+                    repeat_summary=repeat_summary,
+                )
+                save(state / 'early-stop.json', es_result)
+                if es_result['decided_early']:
+                    write_summary(state, rows, arms, es_result)
+                    print(f"wip-cards: {es_result['reason']}")
+                    if notify_peer:
+                        subj, body, prio = format_repeat_notification(
+                            task or state.name, repeat_summary, es_result,
+                        )
+                        notifier(
+                            notify_peer, subj, body,
+                            notify_item=notify_item, priority=prio, state=state, repeat=rep,
+                        )
+                    break  # sequential map: remaining repeats are never started
+            if rep < planned_repeats and not was_kept:
+                flags = []
+                if repeat_summary['text_diff']:
+                    flags.append('TEXT-DIFF')
+                if repeat_summary['confounded']:
+                    flags.append('CONFOUNDED')
+                flag_note = f" [{' '.join(flags)}]" if flags else ''
+                print(
+                    f"wip-cards: completed repeat {rep}/{planned_repeats}{flag_note} "
+                    f"(elapsed {format_duration(elapsed_s)}, ETA {format_duration(eta_s)})"
+                )
+                if notify_peer:
+                    subj, body, prio = format_repeat_notification(
+                        task or state.name, repeat_summary, es_result,
+                    )
+                    notifier(
+                        notify_peer, subj, body,
+                        notify_item=notify_item, priority=prio, state=state, repeat=rep,
+                    )
     if qualification:
         return stopped_code() or int(verdict is None or verdict['decision'] != 'pass')
     return stopped_code() or int(any(r['status'] != 'pass' for r in rows))
@@ -5212,7 +6199,21 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--interleave', action='store_true')
     mode.add_argument('--matrix', action='store_true')
-    parser.add_argument('--repeats', type=int, help='fixed interleaved repeat count (default 3)')
+    parser.add_argument('--repeats', type=int, help='fixed interleaved repeat count (default 1; --adaptive-bar plans up to 3 pairs)')
+    parser.add_argument('--early-stop', action='store_true',
+                        help='opt-in guarded repeat-2+ early-stop (DECIDED-EARLY) on --interleave --repeats >= 2; '
+                             'never stops on repeat 1 and forbidden on published card runs')
+    parser.add_argument('--primary-metric', action='append', default=[], metavar='METRIC',
+                        help='repeatable primary metric filter for per-repeat notifications and --early-stop '
+                             '(default: all measured delivered tok/s metrics plus drafter ms/cycle if present in trace)')
+    parser.add_argument('--notify-peer', metavar='PEER',
+                        help='PeerSwarm peer to mail after each completed repeat on --repeats >= 2 '
+                             '(default: PEERSWARM_PEER env var; empty disables)')
+    parser.add_argument('--notify-item', metavar='ID',
+                        help='PeerSwarm item ID to thread per-repeat notifications under '
+                             '(default: PEERSWARM_ITEM_ID env var)')
+    parser.add_argument('--no-notify', action='store_true',
+                        help='disable per-repeat owner notifications even if PEERSWARM_PEER or --notify-peer is set')
     parser.add_argument('--adaptive-bar', type=float, help='qualify all requested decode levels; stop after one clean pair '
                         'if every candidate/baseline ratio clears bar plus margin, else require three paired ratios')
     parser.add_argument('--adaptive-margin', type=float, help='nonnegative one-pair margin (default 0.03)')
@@ -5358,7 +6359,27 @@ def main():
         parser.error('--adaptive-bar and fixed --repeats are mutually exclusive')
     if args.adaptive_bar is None and (args.adaptive_margin is not None or args.adaptive_baseline is not None):
         parser.error('--adaptive-margin and --adaptive-baseline require --adaptive-bar')
-    args.repeats = args.repeats if args.repeats is not None else 3
+    if args.early_stop and args.adaptive_bar is not None:
+        parser.error('--early-stop and --adaptive-bar are mutually exclusive')
+    args.repeats = args.repeats if args.repeats is not None else (3 if args.adaptive_bar is not None else 1)
+    try:
+        primary_metrics = parse_primary_metrics(args.primary_metric)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.no_notify:
+        notify_peer = None
+    elif args.notify_peer is not None:
+        notify_peer = args.notify_peer.strip() or None
+    else:
+        notify_peer = os.environ.get('PEERSWARM_PEER', '').strip() or None
+    if args.notify_item is not None:
+        raw_item = str(args.notify_item).strip().lstrip('#')
+        if not raw_item.isdigit() or int(raw_item) < 1:
+            parser.error('--notify-item must be a positive integer item ID')
+        notify_item = raw_item
+    else:
+        raw_env_item = os.environ.get('PEERSWARM_ITEM_ID', '').strip().lstrip('#')
+        notify_item = raw_env_item if (raw_env_item.isdigit() and int(raw_env_item) >= 1) else None
     if not NAME.fullmatch(args.task) or args.parallel < 1 or args.repeats < 1:
         parser.error('invalid task, repeats or parallelism')
     if args.build_only and (not args.build or args.cleanup):
@@ -5373,6 +6394,8 @@ def main():
         parser.error('at least one --arm or --arm-release is required')
     if args.matched_prompts and not args.interleave:
         parser.error('--matched-prompts requires --interleave')
+    if args.early_stop and not args.interleave:
+        parser.error('--early-stop requires --interleave')
     if args.interleave and (len(arms) < 2 or args.parallel != 1):
         parser.error('interleave needs two or more arms and --parallel 1')
     if args.adaptive_bar is not None:
@@ -5722,11 +6745,18 @@ def main():
                                                        for job in jobs}))
     budget = turn_budget(jobs, args.max_run, expected_duration, timing_reports)
     plan = {'task': args.task, 'arms': arms, 'jobs': [{**j, 'probes': sorted(j['probes'])} for j in jobs],
-            'serving_budget': budget, **({'qualification': qualification, 'max_pairs': 3} if qualification else {})}
+            'repeats': args.repeats if args.interleave else 1,
+            'serving_budget': budget,
+            **({'early_stop': True} if args.early_stop else {}),
+            **({'primary_metrics': primary_metrics} if primary_metrics else {}),
+            **({'notify_peer': notify_peer, **({'notify_item': notify_item} if notify_item else {})} if notify_peer else {}),
+            **({'qualification': qualification, 'max_pairs': 3} if qualification else {})}
     save(state / 'plan.json', plan)
     if args.dry_run:
         if qualification:
             print('# adaptive qualification: run pair 1 first; all listed later pairs are conditional')
+        if args.early_stop:
+            print(f'# guarded early-stop enabled (DECIDED-EARLY eligible at repeat >= 2 of {args.repeats}; never stops on repeat 1)')
         dry_run_deployments(jobs, arms)
         print('# single serving turn after all builds/seals: hwlock --locks ' +
               ','.join(serving_locks(jobs)) + ' --wait ' + str(args.wait) +
@@ -5942,7 +6972,18 @@ def main():
                     outcomes = executor.map(execute, jobs)
                 else:
                     outcomes = map(execute, jobs)
-                return record_outcomes(state, rows, arms, outcomes, qualification)
+                return record_outcomes(
+                    state, rows, arms, outcomes, qualification,
+                    task=args.task,
+                    cards=[c['name'] for c in cards],
+                    planned_repeats=args.repeats if args.interleave else 1,
+                    early_stop=args.early_stop,
+                    primary_metrics=primary_metrics,
+                    notify_peer=notify_peer,
+                    notify_item=notify_item,
+                    arm_fingerprints=_arm_fingerprints(jobs),
+                    kept_states=set(kept),
+                )
     except hwlock.Cancelled:
         return stopped_code() or 1
 

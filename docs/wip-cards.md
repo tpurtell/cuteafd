@@ -121,7 +121,8 @@ the ordinary whole-run hash contract and still needs the server endpoint.
 
 For a matched decode-level **qualification**, add `--adaptive-bar 0.98
 --adaptive-margin 0.03 --levels 1,5,8,16,40 --matched-prompts` to a two-arm
-`--interleave` run (omit `--repeats`). The first arm is the baseline unless
+`--interleave` run (omit `--repeats`; adaptive mode plans up to 3 pairs, whereas
+plain `--interleave` defaults to `--repeats 1`). The first arm is the baseline unless
 `--adaptive-baseline ARM` names it. A single pair passes only if every card
 and requested level has complete clean evidence, no retries, captures or
 evictions, identical input/output hashes, clean thermal/power limits and
@@ -135,6 +136,19 @@ up front, but the successful one-pair path exits before any later launch.
 the ordinary `summary.json` remains the descriptive report, not a bar verdict.
 Explicit fixed `--repeats` runs are unchanged. Adaptive mode refuses `--resume`
 and fixed `--nonce-seed` to avoid stale or reused pairs.
+
+For fixed multi-repeat interleaved A/Bs (`--interleave --repeats N` with `N >= 2`),
+each completed intermediate repeat mails the owner (`--notify-peer`, default
+`PEERSWARM_PEER`; `--notify-item`, default `PEERSWARM_ITEM_ID`; disable with
+`--no-notify`) with per-repeat and running median deltas, optional A/A spread,
+trace/kernel timer medians, elapsed/ETA, and immediate `TEXT-DIFF` / `CONFOUNDED`
+flags. Add opt-in `--early-stop` (with optional repeatable `--primary-metric`) to
+stop remaining repeats after repeat `r >= 2` (`DECIDED-EARLY` in `summary.json`,
+`summary.md`, and `early-stop.json`) only when repeats `1..r` are completely
+unconfounded, every primary metric agrees in strict sign on every repeat with
+`min(|delta|) > max(3 * noise_floor, 2.0%)` (`noise_floor = max(aa_spread,
+pairwise_spread, 0.5%)`), and no secondary tok/s metric regresses worse than
+`-1.0%` (never stops on repeat 1; never used on published card cuts).
 
 A chain that runs a separate matched `--repeats 1` per pair can use the same
 CPU-only verdict with `python3 -I scripts/lib/card_qualification.py --bar 0.98
