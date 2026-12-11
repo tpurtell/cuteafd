@@ -411,6 +411,24 @@ class HostedProtocolTests(unittest.TestCase):
                             r["choices"][0]["message"][field]="\ufffd"
                         with self.subTest(policy=p["usage_matching"],finish=finish,field=field):
                             reject("hosted visible text contains ambiguous replacement character",replacement,policy_arg=p)
+                        def surrogate(ren,r):
+                            r["choices"][0]["finish_reason"]=finish
+                            r["choices"][0]["message"][field]="\ud83d"
+                            # Even if the other field is valid, neither may be
+                            # tokenized until both pass strict UTF-8 checks.
+                            def unexpected(*_a,**_k):
+                                raise AssertionError("invalid visible Unicode reached tokenizer")
+                            ren.tokenizer.tokenize_segment=unexpected
+                        with self.subTest(policy=p["usage_matching"],finish=finish,surrogate_field=field):
+                            reject("hosted visible text is not strictly UTF-8 encodable",surrogate,policy_arg=p)
+
+            # Realistic cap-truncated replacement: all 1024 visible IDs would
+            # round-trip and all counts match if not for the ambiguity guard.
+            def realistic_replacement(ren,r):
+                text="x"*1023+"\ufffd"
+                r["choices"][0]["message"]["reasoning"]=text
+                ren.tokenizer.parts[1].text=text
+            reject("hosted visible text contains ambiguous replacement character",realistic_replacement)
 
             # Segment zero must itself be exact visible ordinary data.
             for field,value in (("tag","asst/content"),("allow_special",True),
@@ -449,6 +467,18 @@ class HostedProtocolTests(unittest.TestCase):
                    for s in renderer.tokenizer.parts[1:]]
             with self.assertRaisesRegex(ValueError,"^hosted length closure is not an exact native suffix$"):
                 ht._length_reasoning_prefix(renderer.tokenizer,encoder,message,raw["usage"],req,full+[0],spans)
+            # Isolate the no-trim geometry invariant: a protocol stub whose
+            # raw trailing whitespace round-trips with all counts intact would
+            # otherwise satisfy every other structural helper check.
+            ws="x"*1023+" "
+            ws_message={**message,"reasoning_content":ws}
+            ws_spans=copy.deepcopy(spans)
+            ws_spans[0][0].text=ws
+            ws_spans[0]=(ws_spans[0][0],renderer.tokenizer.tokenize_segment(ws,allow_special=False))
+            ws_full=[token for _,tokens in ws_spans for token in tokens]
+            with self.assertRaisesRegex(ValueError,"^hosted length reasoning-prefix geometry differs$"):
+                ht._length_reasoning_prefix(renderer.tokenizer,encoder,ws_message,raw["usage"],req,
+                                            ws_full,ws_spans)
 
     @unittest.skipUnless(os.environ.get("QWEN4_MOE_TEST_SNAPSHOT"),"actual pinned native tokenizer optional")
     def test_pinned_native_reconstruction_replay_and_role_refusal(self):

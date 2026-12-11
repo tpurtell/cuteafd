@@ -269,16 +269,24 @@ def reconstruct(renderer, request, response, policy):
     tokenizer = renderer.tokenizer
     if not qwen4_native(tokenizer):
         raise ValueError("hosted reconstruction requires pinned native tokenizer")
-    module = sys.modules[type(tokenizer).__module__]
-    encoder = module.Qwen4ChatEncoder(tokenizer)
-    for text in (message["reasoning_content"], message["content"]):
+    visible_texts = (message["reasoning_content"], message["content"])
+    for text in visible_texts:
+        # Python JSON can represent lone UTF-16 surrogates; some tokenizers
+        # replace them before encoding. Refuse before either field is tokenized.
+        try:
+            text.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            raise ValueError("hosted visible text is not strictly UTF-8 encodable") from None
         # Lossy provider detokenization at a partial UTF-8 boundary can
         # fabricate a replacement-character token with the same token count.
         if "\ufffd" in text:
             raise ValueError("hosted visible text contains ambiguous replacement character")
+    for text in visible_texts:
         if (list(tokenizer.tokenize_segment(text, allow_special=True)) !=
                 list(tokenizer.tokenize_segment(text, allow_special=False))):
             raise ValueError("hosted visible text contains literal special markers")
+    module = sys.modules[type(tokenizer).__module__]
+    encoder = module.Qwen4ChatEncoder(tokenizer)
     prompt = renderer.prompt(request)
     full = renderer.completion(request, message)
     reasoning_count = len(tokenizer.tokenize_segment(message["reasoning_content"].strip(), allow_special=False))
