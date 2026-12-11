@@ -221,10 +221,40 @@ class WireFreeProtocolTests(unittest.TestCase):
                     if failure=="semantic-only":
                         with self.assertRaisesRegex(ValueError,"semantically invalid receipt"):
                             client.check_usage()
+                        offline=ht.HostedClient(renderer,client.directory,identity=q.IDENTITY,policy=p)
+                        audit=offline.audit_captured(manifest,bodies)
+                        self.assertTrue(audit["complete"])
+                        self.assertFalse(audit["qualifies"])
+                        self.assertEqual(len(audit["rows"]),53)
+                        self.assertTrue(all(r["status"]=="rejected" for r in audit["rows"]))
+                        bad=copy.deepcopy(manifest);bad["cases"][0]["bucket"]="2-8K"
+                        with self.assertRaises(ValueError):offline.audit_captured(bad,bodies)
+                        bad_bodies=copy.deepcopy(bodies);bad_bodies[0]["messages"][0]["content"]="not the plan"
+                        with self.assertRaisesRegex(ValueError,"planned bodies differ"):
+                            offline.audit_captured(manifest,bad_bodies)
                     if failure=="transport":
                         self.assertEqual(result["accounted"],[20000,1024,47000])
                     if failure=="cost":
                         self.assertEqual(result["accounted"][2],1000000)
+
+    def test_deviation_panel_version_and_recipe_binding(self):
+        renderer,p,manifest,bodies=self.capture_fixture()
+        version=ht.wire_free_recipe_version(ht.digest(manifest))
+        panel={"version":"protocol"+ht.WIRE_FREE_VERSION_SUFFIX,"recipe":{"version":version,"deviation_manifest":manifest}}
+        self.assertEqual(ht.validate_wire_free_panel_identity(panel,p),manifest)
+        for bad in ({**panel,"version":"old-standard"},
+                    {**panel,"recipe":{**panel["recipe"],"version":{**version,"sha256":"b"*64}}},
+                    {**panel,"recipe":{**panel["recipe"],"version":{**version,"id":"own-text-v2"}}}):
+            with self.assertRaises(ValueError):ht.validate_wire_free_panel_identity(bad,p)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);key=root/"protocol-key";key.write_text("protocol-only-key");key.chmod(0o600)
+            client=ht.HostedClient(renderer,root/"cache",identity=q.IDENTITY,policy=p,key_file=key,live=True)
+            changed=copy.deepcopy(bodies);changed[-1]["messages"][0]["content"]="changed"
+            with patch.object(client,"transport") as mocked:
+                with self.assertRaisesRegex(ValueError,"generic body differs"):
+                    client.capture_precommitted(manifest,changed)
+                mocked.assert_not_called()
+            self.assertFalse(list(client.directory.glob("*.attempt")))
 
     @unittest.skipUnless(os.getenv("QWEN4_MOE_TEST_SNAPSHOT") and os.getenv("QWEN4_MOE_TEST_HOSTED_OBS_STOP"),
                          "authentic private stop observation optional")
