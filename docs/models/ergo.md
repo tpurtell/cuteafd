@@ -6,9 +6,12 @@ Amazon Ergo (`ergo`) runs from two checkpoints:
   `746d7568105afa62f08e88f7632cef007897e1be`), served as published: W4A4
   MXFP4 routed experts and FP8 KV;
 - `wrldsuksgo2mars/Ergo-EXL3-K4-MC` (pinned revision
-  `2f920e7ecf3759b894cce2a074237237c92552d8`), EXL3 K4 MUL1 routed experts
+  `d3406adb334406347a1360670d5501c3f89fb84d`), EXL3 K4 MUL1 routed experts
   (W4A16) with four multi-core dense views (`original`, `k8-compact`,
-  `k6-compact` and load-time `fp8-compact`).
+  `k6-compact` and load-time `fp8-compact`). It carries the reply-reference
+  sidecar (`reply-ref-00001-of-00001.safetensors`, see
+  [MC checkpoints](../mc-checkpoints.md#reply-reference-sidecar)), computed
+  once from `Amazon-FMR/Ergo-bf16`. The vendor MXFP4 release has none.
 
 Ergo is a WIP family: launch it from an Ergo-capable `./wip.sh` slot
 (`--wip SLOT`). The planner keeps it `Planned`, so a release image refuses it.
