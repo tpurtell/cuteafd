@@ -215,10 +215,11 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
         from families.qwen4_moe import sources as qmoe
         from families.qwen4_moe.legacy import validate_scored_legacy
         from families.qwen4_moe.generation_identity import valid_arm
+        from families.qwen4_moe import hosted_text
         binding = getattr(probe, "identity", {})
         if (checkpoint != qmoe.CHECKPOINT or model != checkpoint or recipe != "v2"
-                or binding.get("checkpoint") != checkpoint or binding.get("text_source") != "hf"
-                or not valid_arm(binding)
+                or binding.get("checkpoint") != checkpoint
+                or not (valid_arm(binding) or hosted_text.valid_arm(binding))
                 or topup_b < 0 or topup_b % 2):
             raise ValueError("Qwen4 MoE requires original-root native generation identity and reviewed even topup plan")
         validate_scored_legacy(legacy_reference or {}, binding)
@@ -255,9 +256,26 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
         prompt, generated = chat["probe"]["prompt_ids"], chat["probe"]["generated"]
         record = {"generated_tokens": len(generated), "prompt_tokens": len(prompt)}
         if family == "qwen4_moe":
-            from families.qwen4_moe.qualification import turn_evidence
-            record.update(turn_evidence(prompt, generated, chat["generation_provenance"]))
+            if chat["probe"].get("engine") == "api":
+                from families.qwen4_moe.hosted_text import turn_evidence
+                record.update(turn_evidence(chat))
+            else:
+                from families.qwen4_moe.qualification import turn_evidence
+                record.update(turn_evidence(prompt, generated, chat["generation_provenance"]))
         return record
+
+    def generated_roles(chat, generated):
+        # Only the separate validated hosted route may mark reconstructed
+        # template/control/normalized tool syntax as context.
+        from families.qwen4_moe import hosted_text
+        if family == "qwen4_moe" and hosted_text.valid_arm(getattr(probe, "identity", {})):
+            roles = chat["probe"].get("generated_roles")
+            if not isinstance(roles, list) or len(roles) != len(generated) or any(r not in ("ctx", "gen") for r in roles):
+                raise ValueError("hosted generation lacks exact local role mask")
+            return roles
+        if "generated_roles" in chat["probe"]:
+            raise ValueError("unrecognized generation role mask")
+        return ["gen"] * len(generated)
 
     def generate(name, block, messages, target, tools=None, extra=None, executor=None, history=None):
         # Size by rendered IDs, never truncate a chat template or original history.
@@ -319,7 +337,7 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
         if len(prompt) + len(generated) > MAX_TOKENS:
             raise ContextCap(f"{name}: reconstructed assistant span exceeds 16K cap")
         tokens = prompt + generated
-        roles = ["ctx"] * len(prompt) + ["gen"] * len(generated)
+        roles = ["ctx"] * len(prompt) + generated_roles(chat, generated)
         turns = [turn_record(chat)]
         continuation, final_chat = {}, None
         if recipe == "v2":
@@ -421,7 +439,7 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
             else:
                 carried = ["ctx"] * len(prompt)
                 info["earlier_turns_ctx"] += 1
-            tokens, roles = prompt + generated, carried + ["gen"] * len(generated)
+            tokens, roles = prompt + generated, carried + generated_roles(next_chat, generated)
             if history is not None:
                 history += [assistant, *results]
             body, chat = following, next_chat
@@ -1076,6 +1094,11 @@ def main(argv=None):
         p.add_argument("--qwen4-moe-" + name)
     p.add_argument("--qwen4-moe-device", choices=("cuda", "cpu"))
     p.add_argument("--qwen4-moe-generation-dtype", choices=("bfloat16","float32"))
+    p.add_argument("--qwen4-moe-hosted-policy", type=pathlib.Path)
+    p.add_argument("--qwen4-moe-hosted-policy-sha256")
+    p.add_argument("--qwen4-moe-hosted-evidence", type=pathlib.Path)
+    p.add_argument("--qwen4-moe-hosted-live", action="store_true",
+                   help="explicitly approved paid acquisition; otherwise exact receipt replay only")
     p.add_argument("--qwen4-moe-attention-route", choices=("eager","q256"),
                    help="explicit reviewed Q256 BF16 long-prefill route or original eager")
     auth = p.add_mutually_exclusive_group()
@@ -1094,22 +1117,38 @@ def main(argv=None):
     qwen4_moe_args = (a.qwen4_moe_lfs_lock, a.qwen4_moe_lfs_sha, a.qwen4_moe_runtime_lock,
                       a.qwen4_moe_runtime_sha, a.qwen4_moe_generation_identity, a.qwen4_moe_generation_identity_sha,
                       a.qwen4_moe_legacy_sha, a.qwen4_moe_device, a.qwen4_moe_generation_dtype)
+    hosted_args = (a.qwen4_moe_hosted_policy, a.qwen4_moe_hosted_policy_sha256, a.qwen4_moe_hosted_evidence)
+    hosted = a.family == "qwen4_moe" and a.backend == "api"
     if a.family == "qwen4_moe":
         from families.qwen4_moe import sources as qmoe
         from families.qwen4_moe.legacy import validate_scored_legacy
         from families.qwen4_moe.generation_identity import identity_contract
-        if (a.backend != "hf" or a.recipe != "v2" or a.model != qmoe.CHECKPOINT or a.checkpoint != qmoe.CHECKPOINT
-                or not a.snapshot or not a.legacy_reference or not all(qwen4_moe_args)
-                or a.qwen4_moe_device != "cuda" or a.pinned_text or a.retokenize_text
+        if (a.recipe != "v2" or a.model != qmoe.CHECKPOINT or a.checkpoint != qmoe.CHECKPOINT
+                or not a.snapshot or not a.legacy_reference or a.pinned_text or a.retokenize_text
                 or a.recording or a.media_fixtures or a.topup_b < 0 or a.topup_b % 2):
-            p.error("Qwen4 MoE requires original BF16-root HF own-text v2, explicit generation dtype, reviewed locks/identity/legacy, CUDA venue and even B topups")
-        try:
-            identity_contract(a.qwen4_moe_generation_dtype, a.qwen4_moe_attention_route or "eager")
-        except ValueError as error:
-            p.error(str(error))
+            p.error("Qwen4 MoE requires original root recipe v2 and reviewed even B topups")
+        if hosted:
+            from families.qwen4_moe import hosted_text
+            if (not all(hosted_args) or not a.qwen4_moe_legacy_sha or a.api_options or a.api_wire_order != "request"
+                    or any(qwen4_moe_args[:6]) or a.qwen4_moe_device or a.qwen4_moe_generation_dtype
+                    or a.qwen4_moe_attention_route is not None or a.template_date
+                    or a.api_base or a.api_model or (a.qwen4_moe_hosted_live != bool(a.api_key_file))):
+                p.error("hosted Qwen4 requires exact reviewed provider policy and raw evidence destination; no HF identity or generic API route")
+            policy = hosted_text.validate_policy(qmoe.sealed_json(a.qwen4_moe_hosted_policy,
+                                                                   a.qwen4_moe_hosted_policy_sha256))
+            if a.qwen4_moe_hosted_evidence.exists():
+                p.error("hosted raw evidence destination must be new")
+        else:
+            if (a.backend != "hf" or not all(qwen4_moe_args) or a.qwen4_moe_device != "cuda"
+                    or any(hosted_args) or a.qwen4_moe_hosted_live):
+                p.error("Qwen4 MoE requires original BF16-root HF own-text v2, explicit generation dtype, reviewed locks/identity/legacy, CUDA venue and even B topups")
+            try:
+                identity_contract(a.qwen4_moe_generation_dtype, a.qwen4_moe_attention_route or "eager")
+            except ValueError as error:
+                p.error(str(error))
         pin = qmoe.verify_metadata(a.snapshot)
         validate_scored_legacy(qmoe.sealed_json(a.legacy_reference, a.qwen4_moe_legacy_sha), pin)
-    elif any(qwen4_moe_args) or a.qwen4_moe_attention_route is not None:
+    elif any(qwen4_moe_args) or any(hosted_args) or a.qwen4_moe_hosted_live or a.qwen4_moe_attention_route is not None:
         p.error("Qwen4 MoE lock arguments require its exact family")
     a.bench_token = probe_token(a.bench_token, a.bench_token_file)
     if not a.version or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in a.version):
@@ -1192,7 +1231,11 @@ def main(argv=None):
                         "config_sha256": hashlib.sha256((snapshot / "config.json").read_bytes()).hexdigest(),
                         "snapshot_revision": snapshot.name,
                         "generator_sha256": hashlib.sha256((ROOT / "python/reference/fidelity_generation.py").read_bytes()).hexdigest()}
-            if a.backend == "api":
+            if hosted:
+                from families.qwen4_moe.hosted_text import HostedClient
+                probe = HostedClient(renderer, a.response_cache, identity=identity, policy=policy,
+                    key_file=a.api_key_file, live=a.qwen4_moe_hosted_live, timeout=a.timeout)
+            elif a.backend == "api":
                 if not all((a.api_base, a.api_model, a.api_key_file)):
                     p.error("API backend requires --api-base, --api-model and --api-key-file")
                 client_class = APIClient
@@ -1239,6 +1282,8 @@ def main(argv=None):
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(canonical(manifest) + b"\n")
     count = len(manifest["windows"])
+    if hosted:
+        probe.seal(a.qwen4_moe_hosted_evidence, manifest, a.snapshot)
     if a.family == "qwen4_moe":
         from fidelity_split import standard_half
         counts = {half: sum(w["roles"][w["score_from"]:].count("gen") for w in manifest["windows"]

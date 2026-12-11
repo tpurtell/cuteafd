@@ -466,7 +466,10 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     if panel.get('checkpoint') in ('Qwen/Qwen4-35B-A3B','Qwen/Qwen4-35B-A3B-FP8') and panel.get('family') != 'qwen4_moe':
         raise ValueError('Qwen4 MoE root cannot use another family validator')
     validate_text_source(panel)
-    text_description = text_source_note(panel, text_source_description)
+    qwen_hosted = (panel.get("family") == "qwen4_moe" and
+                   panel.get("generation_arm", {}).get("generation_identity_schema") ==
+                   "cuteafd.qwen4_moe.hosted-own-text/1")
+    text_description = None if qwen_hosted else text_source_note(panel, text_source_description)
     validation, seal, full_seal = read('reference-validation.json'), read('golden-seal.json'), read('full.sha256.json')
     rows = read('full/rows.json')
     set_id = panel['set_sha256']
@@ -494,6 +497,13 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
         if expected_source_pins is not None and expected_source_pins != expected:
             raise ValueError('Qwen4 MoE source provider differs')
         expected_source_pins = expected
+        if qwen_hosted:
+            text_description = (f'Hosted model text: OpenRouter model `{expected["hosted_model"]}`, '
+                                f'provider `{expected["hosted_provider"]}`, returned model `{expected["hosted_response_model"]}`. '
+                                'High reasoning effort requested; actual hosted checkpoint revision and precision unknown. '
+                                'Observable text reconstructed using the pinned local BF16-root native tokenizer; '
+                                'not provider-native generated token IDs. Reference arithmetic remains separate F32.\n')
+            validate_public_text(text_description, scored_text=True)
         if digest(license_path) != qsrc.METADATA['LICENSE']:
             raise ValueError('Qwen4 MoE original LICENSE differs')
         # Also recompute the exact prefix proof here for callers using the
@@ -634,7 +644,10 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     manifest['reference_sha256'] = hashlib.sha256(canonical(manifest)).hexdigest()
     validate_public_metadata(manifest)
     (destination / 'manifest.json').write_bytes(canonical(manifest) + b'\n')
-    panel_description = ('Own-model text: fixed prompts, checkpoint chat template, and real fixture tool execution.\n'
+    panel_description = ('Hosted own-model visible text: fixed prompts, local checkpoint-native reconstruction, '
+                         'provider receipts, and real fixture tool execution; synthetic template/control and '
+                         'normalized tool syntax are context rows.\n' if qwen_hosted else
+                         'Own-model text: fixed prompts, checkpoint chat template, and real fixture tool execution.\n'
                          if own_text(panel) else
                          'Provisional foreign-text panel: chat windows use the target chat template; all 64 windows were retokenized with character-span roles.\n'
                          if panel.get('retokenized_text_source') else

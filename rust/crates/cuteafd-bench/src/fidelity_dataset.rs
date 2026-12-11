@@ -505,6 +505,10 @@ pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
     ensure!(panel["set_sha256"] == manifest["set_sha256"] && qualification["set_sha256"] == manifest["set_sha256"]
         && qualification["qualifies"] == true, "unqualified or mismatched dataset set");
     qualification_label(&qualification, manifest)?;
+    if manifest["family"] == "qwen4_moe" {
+        ensure!(qwen4_generation_panel_matches(&qualification["reference_provenance"]["source_pin"],
+            &panel["generation_arm"]), "Qwen4 generation panel provenance differs");
+    }
     if matches!(qualification["kind"].as_str(), Some("reference" | "reference_only")) {
         ensure!(panel["checkpoint"] == manifest["checkpoint"]
             && manifest["checkpoint"] == manifest["root_checkpoint"]["id"],
@@ -906,7 +910,62 @@ fn qwen4_moe_has_legacy_pilot(value: &Value) -> bool {
     }
 }
 
+const QWEN4_HOSTED_SCHEMA: &str = "cuteafd.qwen4_moe.hosted-own-text/1";
+const QWEN4_HOSTED_FIELDS: &[&str] = &[
+    "generation_identity_schema", "generation_route", "hosted_policy_sha256",
+    "hosted_adapter_sha256", "hosted_reconstruction", "hosted_model",
+    "hosted_provider", "hosted_response_model", "hosted_revision", "hosted_precision",
+];
+const QWEN4_HOSTED_RECEIPTS: &[&str] = &[
+    "hosted_policy_file_sha256", "hosted_receipts_sha256", "hosted_receipt_count", "hosted_used_count",
+];
+
+fn qwen4_hosted_generation_sources(source: &Value, gates: &Value) -> bool {
+    let sha256 = |v: &Value| v.as_str().is_some_and(|s| s.len() == 64
+        && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    QWEN4_HOSTED_FIELDS.iter().chain(QWEN4_HOSTED_RECEIPTS.iter())
+        .all(|k| source.get(*k).is_some() && source[*k] == gates[*k])
+        && gates["generation_identity_schema"] == QWEN4_HOSTED_SCHEMA
+        && gates["generation_route"] == "openrouter-visible-text-native-local-render"
+        && gates["hosted_reconstruction"] == "local-visible-text-only"
+        && gates["hosted_precision"] == "unknown" && gates["hosted_revision"] == "unknown"
+        && ["hosted_policy_sha256", "hosted_adapter_sha256", "hosted_policy_file_sha256", "hosted_receipts_sha256"]
+            .iter().all(|k| sha256(&gates[*k]))
+        && ["hosted_model", "hosted_provider", "hosted_response_model"].iter()
+            .all(|k| gates[*k].as_str().is_some_and(|v| !v.trim().is_empty()))
+        && gates["hosted_receipt_count"].as_u64().is_some_and(|n| n > 0
+            && gates["hosted_used_count"].as_u64().is_some_and(|u| u > 0 && u <= n))
+        && !qwen4_moe_has_legacy_pilot(source) && !qwen4_moe_has_legacy_pilot(gates)
+        && ["generation_identity_sha256", "generation_prompts_sha256", "generation_dtype",
+            "generation_adapter_sha256", "native_text_adapter_sha256", "attention_q256_sha256",
+            "attention_qtile", "attention_qtile_min_context"]
+            .iter().all(|k| source.get(*k).is_none() && gates.get(*k).is_none())
+}
+
+fn qwen4_generation_panel_matches(source: &Value, arm: &Value) -> bool {
+    if source["generation_identity_schema"] == QWEN4_HOSTED_SCHEMA {
+        arm["text_source"] == "api" && arm["endpoint"] == "https://openrouter.ai/api/v1/chat/completions"
+            && arm["model_id"] == arm["hosted_model"] && arm["wire_order"] == "request"
+            && QWEN4_HOSTED_FIELDS.iter().all(|k| source.get(*k).is_some() && source[*k] == arm[*k])
+            && ["generation_identity_sha256", "dtype", "device", "source_pin", "do_sample",
+                "in_request_cache", "attention_q256_sha256", "attention_qtile", "attention_qtile_min_context"]
+                .iter().all(|k| arm.get(*k).is_none())
+    } else {
+        arm["generation_identity_schema"] != QWEN4_HOSTED_SCHEMA
+            && !QWEN4_HOSTED_FIELDS.iter().skip(2).any(|k| arm.get(*k).is_some())
+            && !QWEN4_HOSTED_RECEIPTS.iter().any(|k| arm.get(*k).is_some())
+            && arm["text_source"] != "api"
+    }
+}
+
 fn qwen4_moe_generation_identity_sources(source: &Value, gates: &Value) -> bool {
+    if gates["generation_identity_schema"] == QWEN4_HOSTED_SCHEMA {
+        return qwen4_hosted_generation_sources(source, gates);
+    }
+    if QWEN4_HOSTED_FIELDS.iter().skip(2).chain(QWEN4_HOSTED_RECEIPTS.iter())
+        .any(|k| source.get(*k).is_some() || gates.get(*k).is_some()) {
+        return false;
+    }
     let sha256 = |v: &Value| v.as_str().is_some_and(|s| s.len() == 64
         && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
     let q256_fields = ["attention_q256_sha256", "attention_qtile", "attention_qtile_min_context"];
@@ -991,7 +1050,7 @@ fn qwen4_moe_reference_sources(provenance: &Value, manifest: &Value, qualificati
         && source["modeling_qwen4_moe_sha256"] == "c9631783e2a1ed9719a325a7a681f19b4e53b3763eaf943bc18d40e5ee0ed164"
         && source["configuration_qwen4_moe_sha256"] == "5d714f2a1eed524da9b0d74daf425641733fb5028efb2868760b60660fd7334a"
         && ["lfs_lock_sha256","runtime_lock_sha256","payload_inventory_sha256","payload_receipt_sha256",
-            "generation_identity_sha256","generation_prompts_sha256","generation_adapter_sha256","native_text_adapter_sha256","sparse_receipt_sha256","cast_trace_sha256","evidence_manifest_sha256","legacy_reference_sha256",
+            "sparse_receipt_sha256","cast_trace_sha256","evidence_manifest_sha256","legacy_reference_sha256",
             "qualification_source_sha256","masking_utils_sha256","reference_adapter_sha256","layer_major_sha256",
             "golden_sha256","sources_sha256","shape_invariant_sha256","cast_ledger_sha256"]
             .iter().all(|key| sha256(&source[*key]))
@@ -1006,6 +1065,8 @@ fn qwen4_moe_reference_sources(provenance: &Value, manifest: &Value, qualificati
         && gates["probe_compute_capability"] == provenance["runtime"]["compute_capability"]
         && gates["payload_verified"] == true && gates["payload_shards"] == 33
         && qwen4_moe_generation_identity_sources(source, gates)
+        && (gates["generation_identity_schema"] == QWEN4_HOSTED_SCHEMA
+            || ["generation_adapter_sha256", "native_text_adapter_sha256"].iter().all(|k| sha256(&source[*k])))
         && gates["cast_trace"]["layers"] == 40 && gates["cast_trace"]["all_floating_dtype"] == "float32"
         && gates["cast_trace"]["observations"].as_u64().is_some_and(|n| n > 0)
         && *arithmetic == json!({"dtype":"float32","matmul_precision":"highest","torch_matmul_tf32":false,
@@ -1192,6 +1253,47 @@ fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'stat
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn qwen4_hosted_generation_receipts_are_disjoint() {
+        // Metadata protocol shape only, not a reference or native-output proof.
+        let hosted = serde_json::json!({
+            "generation_identity_schema":super::QWEN4_HOSTED_SCHEMA,
+            "generation_route":"openrouter-visible-text-native-local-render",
+            "hosted_policy_sha256":"a".repeat(64), "hosted_adapter_sha256":"b".repeat(64),
+            "hosted_policy_file_sha256":"c".repeat(64), "hosted_receipts_sha256":"d".repeat(64),
+            "hosted_reconstruction":"local-visible-text-only", "hosted_model":"fixture/model",
+            "hosted_provider":"Fixture", "hosted_response_model":"fixture/response",
+            "hosted_revision":"unknown", "hosted_precision":"unknown",
+            "hosted_receipt_count":53, "hosted_used_count":53
+        });
+        assert!(super::qwen4_moe_generation_identity_sources(&hosted,&hosted));
+        let mut arm = hosted.clone();
+        for field in super::QWEN4_HOSTED_RECEIPTS {
+            arm.as_object_mut().unwrap().remove(*field);
+        }
+        arm["text_source"] = serde_json::json!("api");
+        arm["endpoint"] = serde_json::json!("https://openrouter.ai/api/v1/chat/completions");
+        arm["model_id"] = serde_json::json!("fixture/model");
+        arm["wire_order"] = serde_json::json!("request");
+        assert!(super::qwen4_generation_panel_matches(&hosted,&arm));
+        for (field, value) in [
+            ("hosted_receipts_sha256",serde_json::json!("z".repeat(64))),
+            ("hosted_precision",serde_json::json!("bfloat16")),
+            ("hosted_revision",serde_json::json!("fake revision")),
+            ("generation_identity_sha256",serde_json::json!("f".repeat(64))),
+            ("generation_dtype",serde_json::json!("float32")),
+            ("hosted_used_count",serde_json::json!(54)),
+            ("hosted_provider",serde_json::json!("")),
+        ] {
+            let mut bad = hosted.clone();
+            bad[field] = value;
+            assert!(!super::qwen4_moe_generation_identity_sources(&bad,&bad));
+            assert!(!super::qwen4_moe_generation_identity_sources(&hosted,&bad));
+        }
+        arm["hosted_provider"] = serde_json::json!("wrong");
+        assert!(!super::qwen4_generation_panel_matches(&hosted,&arm));
+    }
+
     #[test]
     fn qwen4_moe_generation_q256_version_geometry_is_explicit() {
         let q256 = serde_json::json!({

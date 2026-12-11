@@ -328,21 +328,27 @@ class APIClient(TextGenerator):
                          identity={**(identity or {}), "text_source": "api", "endpoint": self.endpoint, "model_id": model,
                                    **({"wire_order": wire_order} if wire_order != "sorted" else {})})
 
+    def wire_bytes(self, body):
+        # Providers render tools/messages in the order received; send what we render.
+        return (canonical(body) if self.wire_order == "sorted"
+                else json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode())
+
+    def decode_response(self, response):
+        return json.load(response)
+
     def request(self, body):
         if stat.S_IMODE(self.key_file.stat().st_mode) != 0o600:
             raise ValueError("API key file must have mode 0600")
         key = self.key_file.read_text().strip()
         if not key:
             raise ValueError("empty API key file")
-        # Providers render tools/messages in the order received; send what we render.
-        payload = (canonical(body) if self.wire_order == "sorted"
-                   else json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode())
+        payload = self.wire_bytes(body)
         request = urllib.request.Request(self.endpoint, payload,
             {"Content-Type": "application/json", "Authorization": "Bearer " + key})
         for attempt in range(self.retries + 1):
             try:
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                    return json.load(response)
+                    return self.decode_response(response)
             except urllib.error.HTTPError as error:
                 error.close()
                 if error.code not in (429, 500, 502, 503, 504) or attempt == self.retries:

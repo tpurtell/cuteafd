@@ -247,7 +247,7 @@ def seal_bundle(root,panel):
     """Seal actual evidence inventory; no approval or passing result invented."""
     directory=root/"golden/evidence"
     path=directory/"evidence-manifest.json"
-    missing=[name for name in qualification.FILES.values() if not (directory/name).is_file()]
+    missing=[name for name in qualification.stage2_files(panel).values() if not (directory/name).is_file()]
     if missing:
         raise ValueError(f"actual Stage2 evidence files missing: {missing}")
     files=[]
@@ -256,7 +256,7 @@ def seal_bundle(root,panel):
             if item.is_symlink() or not item.resolve().is_relative_to(directory.resolve()):
                 raise ValueError("unsafe evidence path")
             files.append({"path":str(item.relative_to(directory)),"bytes":item.stat().st_size,"sha256":sources.sha256(item)})
-    write_json(path,{"schema":"cuteafd.qwen4_moe.stage2-evidence/2","set_sha256":panel["set_sha256"],"files":files})
+    write_json(path,{"schema":qualification.stage2_schema(panel),"set_sha256":panel["set_sha256"],"files":files})
     qualification.stage2_evidence(root,panel)
     print("Locally validated evidence manifest; independently review before full scorer:",sources.sha256(path))
 
