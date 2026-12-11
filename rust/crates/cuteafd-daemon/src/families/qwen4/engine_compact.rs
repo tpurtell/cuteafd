@@ -268,8 +268,9 @@ impl<'a> Qwen4Engine<'a> {
         -> Result<()> {
         let core = self.compact_core()?;
         let (h, vocab) = (self.cfg.hidden, self.cfg.vocab_size);
-        // The head's scratch is admitted for `head_rows` (decode and draft widths, not prefill: one
-        // F32 vocabulary row is ~1 MB); any row count runs as spans of at most that many rows.
+        // The target head's own scratch is admitted for `head_rows` (the decode width; not prefill:
+        // one F32 vocabulary row is ~1 MB), separate from the drafter's head scratch; the program
+        // is validated for the widest of the two. Any row count runs as spans of at most that many.
         for span in compact_head_spans(rows, core.head_rows)? {
             let (first, n) = (span.start, span.len());
             let input = self.buffer(x.cast::<u8>().wrapping_add(first * h * 2).cast(), n * h * 2);
