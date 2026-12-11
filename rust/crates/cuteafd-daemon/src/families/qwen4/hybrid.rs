@@ -315,11 +315,11 @@ impl Opened {
                         ensure!(ranks.next().is_none(), "Qwen extra TP2 rank");
                         Exl3Tp2::pushed_pair_weights(pair_devices, catalog, cuteafd_core::ExpertGeometry::QWEN4,
                             packages.each_ref().map(|path| path.as_path()), layers.clone(), rows, budgets,
-                            RtxSelectionPolicy::CanonicalDecode, payloads)?
+                            RtxSelectionPolicy::CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16, payloads)?
                     }
                     None => Exl3Tp2::load_pair_weights(pair_devices, catalog, cuteafd_core::ExpertGeometry::QWEN4,
                         packages.each_ref().map(|path| path.as_path()), layers.clone(), rows, budgets,
-                        RtxSelectionPolicy::CanonicalDecode)?,
+                        RtxSelectionPolicy::CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16)?,
                 };
                 [Box::new(owners[0].execution()?), Box::new(owners[1].execution()?)]
             } else {

@@ -387,6 +387,9 @@ pub struct MiniMaxInputs {
     pub graph_reserve: Vec<u64>,
     pub head: serving::BlasHead,
     pub host_prefix: serving::HostPrefixOwners,
+    /// BMS open-page prefix mark slots (`0` without BMS pages or prefix marks; when a drafter is
+    /// active, equals `drafter.native.marks`).
+    pub bms_marks: usize,
     pub device_sampling: bool,
     pub expert_usage: Option<cuteafd_core::expert_usage::Geometry>,
     pub resident_weight_limit: Option<ResidentWeights>,
@@ -514,6 +517,22 @@ fn with(mut components: Vec<Component>, activation: &Activation) -> Vec<Componen
 impl MiniMaxInputs {
     pub fn maximum_pages(&self) -> u64 { self.pool.maximum_tokens().div_ceil(PAGE_ROWS) }
 
+    /// BMS open-page prefix mark slots across every coordinator rank (`0` without BMS pages).
+    pub fn bms_marks(&self) -> Result<usize, Refusal> {
+        if self.kv_layout.bms().is_none() {
+            if self.bms_marks != 0 {
+                return Err(invalid("non-BMS layout cannot carry BMS mark slots"));
+            }
+            return Ok(0);
+        }
+        if let Some(draft) = &self.drafter {
+            if self.bms_marks != draft.native.marks {
+                return Err(invalid("MiniMax BMS mark slots differ from drafter marks"));
+            }
+        }
+        Ok(self.bms_marks)
+    }
+
     pub fn request_capacity(&self) -> Result<RequestCapacity, Refusal> {
         let cap = if self.decode_rows == 0 { 64 } else { self.decode_rows };
         if cap > MAX_DECODE_ROWS {
@@ -597,10 +616,29 @@ impl MiniMaxInputs {
         Ok(())
     }
 
+    fn check_kv_layout(&self, allow_rotated_i4mr: bool) -> Result<(), Refusal> {
+        if allow_rotated_i4mr
+            && self.kv_layout == cuteafd_ffi::minimax_m3::KvLayout::Bms(cuteafd_core::GqaBmsKvLayout::I4mr)
+        {
+            return Ok(());
+        }
+        self.kv_layout.require_serving().map_err(invalid)
+    }
+
     pub fn admit_serving(&self, request: Request) -> Result<AdmittedMiniMax, ServingRefusal> {
         self.validate_attention()?;
         if self.split() && self.split_wire.is_none() { return Err(ServingRefusal::SplitWireNotQualified); }
         Ok(self.admit(request)?)
+    }
+
+    /// Private BMS candidate serving admission unlocking MiniMax `i4mr` while keeping public
+    /// [`Self::admit_serving`] fail-closed and keeping `i8:i4mr` refused everywhere.
+    #[cfg(any(test, feature = "bms-rht128-candidate"))]
+    #[doc(hidden)]
+    pub fn admit_serving_bms_candidate(&self, request: Request) -> Result<AdmittedMiniMax, ServingRefusal> {
+        self.validate_attention()?;
+        if self.split() && self.split_wire.is_none() { return Err(ServingRefusal::SplitWireNotQualified); }
+        Ok(self.admit_bms_candidate(request)?)
     }
 
     fn head_gpu(&self) -> u8 { (self.gpus - 1) as u8 }
@@ -622,6 +660,27 @@ impl MiniMaxInputs {
         Ok(AdmittedMiniMax { kv_layout: self.kv_layout, placement, onboard, expert_backings: self.expert_backings[onboard].clone(),
             draft_home: solved.decisions.draft_home,
             encoder: solved.decisions.encoder, solved })
+    }
+
+    /// Private BMS candidate admission unlocking MiniMax `i4mr` while keeping public
+    /// [`Self::admit`] fail-closed and keeping `i8:i4mr` refused everywhere.
+    #[cfg(any(test, feature = "bms-rht128-candidate"))]
+    #[doc(hidden)]
+    pub fn admit_bms_candidate(&self, request: Request) -> Result<AdmittedMiniMax, Refusal> {
+        let candidate = CandidateMiniMax(self);
+        let solved = solve_prepared(request, self.budgets.clone(), &candidate, &self.pool)?;
+        let placement = self.execution(&solved)?;
+        let onboard = placement.onboard_layers;
+        Ok(AdmittedMiniMax { kv_layout: self.kv_layout, placement, onboard, expert_backings: self.expert_backings[onboard].clone(),
+            draft_home: solved.decisions.draft_home,
+            encoder: solved.decisions.encoder, solved })
+    }
+
+    /// Private BMS candidate contract preparation matching [`Self::admit_bms_candidate`].
+    #[cfg(any(test, feature = "bms-rht128-candidate"))]
+    #[doc(hidden)]
+    pub fn prepare_bms_candidate(&self, request: &Request) -> Result<Contract, Refusal> {
+        self.prepare_inner(request, true)
     }
 
     /// Mechanical executor output from the solved decisions; never a re-solve.
@@ -683,6 +742,19 @@ impl MiniMaxInputs {
     /// finalization. Target/head weights, expert choices and transport stay with
     /// their own constructors; `prepare` finalizes the combined set once.
     pub fn execution_components(&self) -> Result<Vec<Component>, Refusal> {
+        self.execution_components_inner(false)
+    }
+
+    /// Private BMS candidate execution inventory unlocking MiniMax `i4mr` while keeping
+    /// [`Self::execution_components`] fail-closed and keeping `i8:i4mr` refused everywhere.
+    #[cfg(any(test, feature = "bms-rht128-candidate"))]
+    #[doc(hidden)]
+    pub fn execution_components_bms_candidate(&self) -> Result<Vec<Component>, Refusal> {
+        self.execution_components_inner(true)
+    }
+
+    fn execution_components_inner(&self, allow_rotated_i4mr: bool) -> Result<Vec<Component>, Refusal> {
+        self.check_kv_layout(allow_rotated_i4mr)?;
         let maximum = self.maximum_pages();
         if !(1..=2).contains(&self.gpus) || maximum == 0 || maximum == u64::MAX
             || self.targets.len() != self.gpus
@@ -773,10 +845,10 @@ impl MiniMaxInputs {
                 Category::Kv, "MSA page tables", maximum));
         }
         // Design B BMS pages: this rank's open-page staging, seal list and launch rows
-        // (and its exact marks' open-page segments), each a named KV owner.
+        // (and its positional marks' open-page segments), each a named KV owner.
         let rank_layers = if self.heads() { cfg.layers }
             else { self.owners.iter().filter(|&&owner| usize::from(owner) == gpu).count() };
-        let marks = self.drafter.as_ref().map_or(0, |draft| draft.native.marks);
+        let marks = self.bms_marks()?;
         let bms = MsaBms::new(&cache, u32::try_from(rank_layers).map_err(|_| Refusal::Overflow("MiniMax layers"))?,
             decode_rows, capacity.execution_rows(), u32::try_from(marks).map_err(|_| Refusal::Overflow("MiniMax marks"))?)?;
         if let Some(bms) = bms {
@@ -789,6 +861,21 @@ impl MiniMaxInputs {
             for (kind, bytes) in [("prefill", banks.prefill_bytes), ("commit", banks.commit_bytes)] {
                 out.extend(buffer(format!("{id}.bms.seal_list.{kind}.upload"), Location::PINNED, bytes,
                     Lifetime::TARGET, Category::Staging, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER, maximum));
+            }
+            let owned_layers: Vec<usize> = if self.heads() {
+                (0..cfg.layers).collect()
+            } else {
+                (0..cfg.layers).filter(|&layer| usize::from(self.owners[layer]) == gpu).collect()
+            };
+            let rht_plan = MsaBms::rht128_table_plan(cfg.layers, owned_layers, self.kv_layout)?;
+            if rht_plan.total_bytes() > 0 {
+                let rht_bytes = u64::try_from(rht_plan.total_bytes())
+                    .map_err(|_| Refusal::Overflow("MiniMax RHT_128 sign tables"))?;
+                out.extend(buffer(format!("{id}.bms.rht128_signs"), location, rht_bytes,
+                    Lifetime::TARGET, Category::Tables, cuteafd_core::RHT128_SIGN_TABLES_OWNER, maximum));
+                out.extend(buffer(format!("staging/rht128-upload.{gpu}"), Location::PINNED, rht_bytes,
+                    Lifetime { first: Phase::Load, last: Phase::Load }, Category::Staging,
+                    "shared/rht128-upload", maximum));
             }
         }
         // Compact decode tables have their own retained full-table upload,
@@ -877,9 +964,25 @@ impl MiniMaxInputs {
     }
 }
 
+#[cfg(any(test, feature = "bms-rht128-candidate"))]
+struct CandidateMiniMax<'a>(&'a MiniMaxInputs);
+
+#[cfg(any(test, feature = "bms-rht128-candidate"))]
+impl Recipe for CandidateMiniMax<'_> {
+    fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
+        self.0.prepare_inner(request, true)
+    }
+}
+
 impl Recipe for MiniMaxInputs {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
-        self.kv_layout.require_serving().map_err(invalid)?;
+        self.prepare_inner(request, false)
+    }
+}
+
+impl MiniMaxInputs {
+    fn prepare_inner(&self, request: &Request, allow_rotated_i4mr: bool) -> Result<Contract, Refusal> {
+        self.check_kv_layout(allow_rotated_i4mr)?;
         let cfg = &self.cfg;
         let maximum = self.maximum_pages();
         if !(1..=2).contains(&self.gpus) || self.spark_ranks > 8 || maximum == 0 || maximum == u64::MAX
@@ -922,7 +1025,7 @@ impl Recipe for MiniMaxInputs {
         let decode_rows = capacity.decode.rows;
         let pair = self.gpus == 2;
         let head = self.head_gpu();
-        let mut components = self.execution_components()?;
+        let mut components = self.execution_components_inner(allow_rotated_i4mr)?;
         for gpu in 0..self.gpus {
             components.extend(self.targets[gpu].weight_components(maximum)?);
             if !self.push_required {

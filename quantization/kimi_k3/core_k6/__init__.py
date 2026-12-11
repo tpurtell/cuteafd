@@ -1,1 +1,1 @@
-"""Incremental Kimi K3 core quantization over the published routed K2 model."""
+"""Kimi K3 core stage store (see ``kimi_k3/__init__.py``, item #588)."""

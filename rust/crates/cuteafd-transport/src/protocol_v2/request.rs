@@ -39,6 +39,7 @@ impl ExpertProtocolV2Request {
             cuteafd_core::SparkReplyFormat::Bf16 => 0,
             cuteafd_core::SparkReplyFormat::Fp8 => super::EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32,
             cuteafd_core::SparkReplyFormat::Nvfp4 => EXPERT_PROTOCOL_V2_FLAG_RESPONSE_NVFP4_E2M1_FP8_E4M3,
+            cuteafd_core::SparkReplyFormat::I8 => anyhow::bail!("a combined Spark reply has no i8 format"),
         };
         self.validate()?;
         Ok(decision)
@@ -254,6 +255,25 @@ impl ExpertProtocolV2Request {
         self.partial = Some(plan);
         self.validate()?;
         Ok(self)
+    }
+
+    /// Referenced partial replies (`EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE`): every
+    /// compressed record carries its gain. Set after `with_partial_replies`.
+    pub fn with_partial_reference(mut self) -> Result<Self> {
+        self.header.flags |= super::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE;
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn partial_reference(&self) -> bool {
+        self.header.flags & super::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE != 0
+    }
+
+    /// The partial reply payload this request asks for, trailers included under the
+    /// reference flag; `None` without partial replies.
+    pub fn partial_payload_bytes(&self, topk: usize, width: usize) -> Result<Option<usize>> {
+        self.partial.as_ref().map(|plan| Ok(plan.layout_with(topk, width, self.partial_reference())?.total))
+            .transpose()
     }
 
     pub fn with_debug_checksum(mut self) -> Self {
@@ -580,6 +600,10 @@ impl ExpertProtocolV2Request {
             (Some(plan), true) => plan.validate(self.rows.len())?,
             (None, false) => {}
             _ => bail!("ExpertProtocolV2 partial reply flag and plan disagree"),
+        }
+        if let Some(plan) = &self.partial {
+            super::partial_region_records(plan.wide, plan.used_regions(), self.header.hidden_dim as usize,
+                self.partial_reference())?;
         }
         let stream_plan = self.stream_plan_enabled();
         let stream_data = self.stream_data_enabled();

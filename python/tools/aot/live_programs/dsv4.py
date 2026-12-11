@@ -98,8 +98,17 @@ def live_compile(op: str, params: dict, g, decode_rows: int):
                            live_rows=True)
         return partial(comp.compile_dsv4_compressor_continuation_aot, g, ratio=params["ratio"], live_rows=True)
     if op == "index_topk" and params.get("mode") == "decode" and decode:
-        return partial(idx.compile_dsv4_index_topk_aot, g, max_rows=rows, max_pages=params["max_pages"],
-                       mode="decode", live_rows=True)
+        import _dsa_topk_guard
+        return partial(
+            _dsa_topk_guard.guarded_dsa_topk_compile,
+            idx.compile_dsv4_index_topk_aot,
+            g,
+            stem=f"index_topk_decode_m{rows}_live",
+            max_rows=rows,
+            max_pages=params["max_pages"],
+            mode="decode",
+            live_rows=True,
+        )
     if op == "sparse_mla" and params.get("route") == "decode" and decode:
         if params.get("plan_capacity_rows") == 64:
             return partial(_shared.compile_dsv4_sparse_mla_decode_m128, g,
@@ -109,8 +118,18 @@ def live_compile(op: str, params: dict, g, decode_rows: int):
                        indexed_width=params["indexed_width"], indexed_page_rows=params["indexed_page_rows"],
                        precision=precision, live_rows=True)
     if op == "scored_index_topk" and params.get("mode") == "decode" and decode:
-        return partial(split.compile_scored_index_topk_aot, g, max_rows=rows, max_pages=params["max_pages"],
-                       mode="decode", live_rows=True)
+        import _dsa_topk_guard
+        return partial(
+            _dsa_topk_guard.guarded_dsa_topk_compile,
+            split.compile_scored_index_topk_aot,
+            g,
+            stem=f"scored_index_topk_decode_m{rows}_live",
+            scored_logical=True,
+            max_rows=rows,
+            max_pages=params["max_pages"],
+            mode="decode",
+            live_rows=True,
+        )
     if op == "dsa_candidate_merge":
         return partial(split.compile_dsa_candidate_merge_aot, topk=params["topk"], live_rows=True)
     if op == "lse_combine2":

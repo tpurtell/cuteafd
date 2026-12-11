@@ -266,7 +266,8 @@ def plain_metadata(document, codebook, *, bits, tensor_storage, retained, proven
 class Writer:
     """The causal pass's sink, and the package's metadata once every unit has sealed."""
 
-    def __init__(self, journal, plan, adapter, codebook, *, provenance):
+    def __init__(self, journal, plan, adapter, codebook, *, provenance, reply_ref=None):
+        """``reply_ref`` is ``(manifest entry, sidecar path)`` from the source pre-stage, or None."""
         if journal.planned != plan.files:
             raise ValueError("the journal was opened with a different file plan")
         source = adapter.source
@@ -277,6 +278,9 @@ class Writer:
         self.metrics_dir = journal.root / "metrics"
         self.metrics_dir.mkdir(exist_ok=True)
         self._rows = {}
+        if reply_ref is not None and plan.plain:
+            raise ValueError("a plain package has no cuteafd-mc.json to carry a reply_ref sidecar")
+        self.reply_ref = reply_ref
         # Built now, from the plan alone: an unsupported codebook or feature stops before layer 0.
         self._metadata = self._build_metadata()
 
@@ -425,6 +429,8 @@ class Writer:
             manifest["required_features"] = features
         if multiplier is not None:
             manifest["exl3_codebook"] = dict(name=name, multiplier=multiplier)
+        if self.reply_ref is not None:
+            manifest["reply_ref"] = self.reply_ref[0]
         if self.adapter.complete:
             package.mc_manifest.validate(manifest)
         files[MANIFEST] = (canonical(manifest) + "\n").encode()
@@ -458,6 +464,10 @@ class Writer:
         last = PLAIN_CONFIG if plan.plain else MANIFEST
         discovery = documents.pop(last)
         documents[ERROR_CSV] = self._error_csv()
+        if self.reply_ref is not None:
+            # The family's source sidecar, outside every index (RFC #573 R2 section 4).
+            entry, sidecar = self.reply_ref
+            documents[entry["file"]] = Path(sidecar).read_bytes()
         for asset in self.adapter.assets:
             if asset in documents or asset == last:
                 raise ValueError(f"a source asset would replace package metadata: {asset}")

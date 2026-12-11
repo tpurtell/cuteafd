@@ -168,10 +168,26 @@ pub(crate) fn prepare_pass(
         .with_context(|| format!("create SparkNest push group for Remote Engram {:?} pass", pass.kind))
 }
 
+/// Settled outcome of driving SparkNest host-arena push passes across all Spark ranks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EngramHostPushOutcome {
+    /// Every pass committed across all ranks.
+    Committed(EngramHostPushReport),
+    /// A pass declined or aborted cleanly across the whole push group (workers dropped/unmapped
+    /// their host arenas and stay alive to acknowledge `ModelAdmissionResponse::Declined`).
+    Declined {
+        pass_index: usize,
+        total_passes: usize,
+        kind: EngramPushPassKind,
+        group: Option<u64>,
+        reason: String,
+    },
+}
+
 /// Drives every SparkNest host-arena push pass in `plan` (`[Interleaved]` or `[Weights, Scales]`)
-/// sequentially across all `world` Spark ranks, failing closed immediately if any pass declines
-/// or aborts so partial arenas are never published.
-pub(crate) fn drive_spark_host_push(
+/// sequentially across all `world` Spark ranks, settling cleanly on `Outcome::Fallback` without
+/// aborting the admission stream so every worker can send `ModelAdmissionResponse::Declined`.
+pub(crate) fn drive_spark_host_push_outcome(
     client: &PushClient,
     plan: &EngramHostPushPlan,
     world: usize,
@@ -179,7 +195,7 @@ pub(crate) fn drive_spark_host_push(
         EngramPushPassKind,
         &mut dyn FnMut(&[Offer]) -> Result<PushGroup>,
     ) -> Result<Outcome>,
-) -> Result<EngramHostPushReport> {
+) -> Result<EngramHostPushOutcome> {
     ensure!(
         !plan.passes.is_empty(),
         "Remote Engram host-push plan has zero passes"
@@ -223,23 +239,56 @@ pub(crate) fn drive_spark_host_push(
                     })
                     .collect::<Vec<_>>()
                     .join("; ");
-                bail!(
-                    "Remote Engram SparkNest host-push pass {}/{} ({:?}, group={group:?}) failed/aborted; refusing partial publication: {summary}",
+                let reason = format!(
+                    "Remote Engram SparkNest host-push pass {}/{} ({:?}, group={group:?}) declined/aborted; refusing partial publication: {summary}",
                     idx + 1,
                     plan.passes.len(),
                     pass.kind
                 );
+                tracing::warn!(
+                    group,
+                    pass = idx + 1,
+                    total_passes = plan.passes.len(),
+                    kind = ?pass.kind,
+                    %summary,
+                    "Remote Engram SparkNest host-arena push group settled as declined"
+                );
+                return Ok(EngramHostPushOutcome::Declined {
+                    pass_index: idx + 1,
+                    total_passes: plan.passes.len(),
+                    kind: pass.kind,
+                    group,
+                    reason,
+                });
             }
         }
     }
     let per_rank_bytes = (0..world).map(|r| plan.rank_total_bytes(r)).collect();
-    Ok(EngramHostPushReport {
+    Ok(EngramHostPushOutcome::Committed(EngramHostPushReport {
         encoding: plan.encoding,
         interleaved: plan.interleaved,
         passes_committed,
         total_bytes: plan.total_bytes(),
         per_rank_bytes,
-    })
+    }))
+}
+
+/// Drives every SparkNest host-arena push pass in `plan` (`[Interleaved]` or `[Weights, Scales]`)
+/// sequentially across all `world` Spark ranks, failing closed immediately if any pass declines
+/// or aborts so partial arenas are never published.
+pub(crate) fn drive_spark_host_push(
+    client: &PushClient,
+    plan: &EngramHostPushPlan,
+    world: usize,
+    run_pass: impl FnMut(
+        EngramPushPassKind,
+        &mut dyn FnMut(&[Offer]) -> Result<PushGroup>,
+    ) -> Result<Outcome>,
+) -> Result<EngramHostPushReport> {
+    match drive_spark_host_push_outcome(client, plan, world, run_pass)? {
+        EngramHostPushOutcome::Committed(report) => Ok(report),
+        EngramHostPushOutcome::Declined { reason, .. } => bail!("{reason}"),
+    }
 }
 
 /// Production Remote Engram fill dispatcher:
@@ -303,7 +352,8 @@ pub(crate) fn execute_engram_fill<B: RemoteArenaBackend>(
 mod tests {
     use super::*;
     use crate::shared::experts::service::push::{
-        PublishedRemoteEngramArena, receive_remote_engram_host_arena_passes,
+        PublishedRemoteEngramArena, RemoteEngramPushOutcome,
+        receive_remote_engram_host_arena_passes,
     };
     use crate::shared::memory::push_host_arena::HostArenaBacking;
     use cuteafd_core::DType;
@@ -733,7 +783,7 @@ mod tests {
                                 0xA5u8;
                                 map.per_rank_arena_bytes()
                             ]);
-                            receive_remote_engram_host_arena_passes(
+                            match receive_remote_engram_host_arena_passes(
                                 lib,
                                 sub,
                                 Ok((sub.clone(), format!("spark{rank}"))),
@@ -746,7 +796,12 @@ mod tests {
                                 &mut stream,
                                 slots,
                                 slot_bytes,
-                            )
+                            )? {
+                                RemoteEngramPushOutcome::Accepted { arena, .. } => Ok(arena),
+                                RemoteEngramPushOutcome::Declined { reason } => {
+                                    bail!("unexpected decline on happy path: {reason}")
+                                }
+                            }
                         })
                     })
                     .collect();
@@ -799,7 +854,8 @@ mod tests {
         }
 
         // 2. Fail-closed paired pass 2 abort: Pass 1 (Weights) commits, Pass 2 (Scales) aborts
-        //    -> coordinator fails closed AND workers return Err without publishing partial arenas!
+        //    -> push group settles as Declined on coordinator AND EVERY worker drops its arena
+        //    and returns Declined (zero partial publication, zero worker kill)!
         {
             let sub = dir.path().join("pass2_abort");
             std::fs::create_dir_all(&sub)?;
@@ -837,7 +893,7 @@ mod tests {
                         let map = &map;
                         let sources = &sources;
                         let socket = socket.clone();
-                        scope.spawn(move || -> Result<PublishedRemoteEngramArena> {
+                        scope.spawn(move || -> Result<RemoteEngramPushOutcome<PublishedRemoteEngramArena>> {
                             let client = PushClient::at(socket, Duration::from_secs(5))?;
                             let backing = HostArenaBacking::from_owned(vec![
                                 0u8;
@@ -879,9 +935,10 @@ mod tests {
                     "{err:#}"
                 );
                 for w in workers {
+                    let outcome = w.join().expect("worker panicked")?;
                     assert!(
-                        w.join().expect("worker panicked").is_err(),
-                        "worker must fail closed without publishing when Scales pass aborts"
+                        matches!(outcome, RemoteEngramPushOutcome::Declined { .. }),
+                        "worker must settle cleanly as Declined (arena unmapped) when Scales pass aborts"
                     );
                 }
                 Ok(())
@@ -971,6 +1028,521 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// RFC #570 PR 1b named test #1 (`#1712 B1`):
+    /// 1. Pre-offer THP allocation failure on 1 of 4 ranks declines the SparkNest push group
+    ///    cleanly so EVERY accepting sibling immediately drops/unmaps its 2 MiB `ThpHostArena`
+    ///    (`unregistered_thp_bytes()` returns to baseline; `0` bytes retained, zero worker kill).
+    /// 2. 2-pass non-strided `Weights` + `Scales` pass-2 abort unmaps EVERY rank's already-filled
+    ///    pass-1 `ThpHostArena` (`unregistered_thp_bytes()` returns to baseline, all ranks settle
+    ///    cleanly as `Declined`).
+    #[test]
+    fn sparknest_push_single_rank_decline_unmaps_all_sibling_arenas() -> Result<()> {
+        use crate::shared::experts::service::push::{
+            allocate_remote_engram_host_arena_with_system,
+            receive_remote_engram_host_arena_passes_with,
+        };
+        use cuteafd_ffi::thp_arena::{unregistered_thp_bytes, ThpHostArena};
+        use cuteafd_transport::remote_arena::control::test_fabric::{
+            RefusingThpSystem, SyntheticThpSystem,
+        };
+
+        let _lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let dir = tempfile::tempdir()?;
+        let slots = 8usize;
+        let slot_bytes = 64 * 1024usize;
+        let thp_before = unregistered_thp_bytes();
+
+        // --- Part 1: 4-rank pre-offer THP allocation refusal on rank 1 ---
+        {
+            let sub = dir.path().join("single_rank_oom_decline");
+            std::fs::create_dir_all(&sub)?;
+            let cols: [&[u64]; 2] = [&[4, 4, 4, 4], &[4, 4, 4, 4]];
+            let (_tables, sources) =
+                build_synthetic_tables(&sub, &cols, EngramEncoding::Fp8, true)?;
+            let map = EngramColumnMap::from_layer_columns(&cols, ENGRAM_FP8_ROW_BYTES, 4)?;
+            let plan = EngramFillCoordinatorPlan::with_route_probe(
+                &sub,
+                map.clone(),
+                &sources,
+                Ok((sub.clone(), "coord".into())),
+                |_| true,
+            )?;
+            let mut coord_streams = Vec::with_capacity(4);
+            let mut worker_streams = Vec::with_capacity(4);
+            for _ in 0..4 {
+                let (c, w) = control_pair()?;
+                coord_streams.push(c);
+                worker_streams.push(w);
+            }
+
+            let worker_outcomes: Vec<RemoteEngramPushOutcome<ThpHostArena>> =
+                std::thread::scope(|scope| -> Result<_> {
+                    let workers: Vec<_> = worker_streams
+                        .into_iter()
+                        .enumerate()
+                        .map(|(rank, mut stream)| {
+                            let lib = &library;
+                            let sub = &sub;
+                            let map = &map;
+                            let sources = &sources;
+                            scope.spawn(move || -> Result<RemoteEngramPushOutcome<ThpHostArena>> {
+                                let client = PushClient::default();
+                                receive_remote_engram_host_arena_passes_with(
+                                    lib,
+                                    sub,
+                                    Ok((sub.clone(), format!("spark{rank}"))),
+                                    |_| true,
+                                    map,
+                                    sources,
+                                    rank,
+                                    move |bytes| {
+                                        if rank == 1 {
+                                            allocate_remote_engram_host_arena_with_system(
+                                                bytes,
+                                                &RefusingThpSystem,
+                                            )
+                                        } else {
+                                            allocate_remote_engram_host_arena_with_system(
+                                                bytes,
+                                                &SyntheticThpSystem,
+                                            )
+                                        }
+                                    },
+                                    HostArenaBacking::into_thp,
+                                    &client,
+                                    &mut stream,
+                                    slots,
+                                    slot_bytes,
+                                )
+                            })
+                        })
+                        .collect();
+
+                    let coord_result = plan.push_plan().and_then(|push_plan| {
+                        drive_spark_host_push_outcome(
+                            &PushClient::default(),
+                            push_plan,
+                            4,
+                            |_kind, prepare| coordinate_outcome(&mut coord_streams, prepare),
+                        )
+                    });
+                    drop(coord_streams);
+                    let worker_results: Vec<_> = workers
+                        .into_iter()
+                        .map(|w| w.join().expect("worker panicked"))
+                        .collect();
+                    match coord_result? {
+                        EngramHostPushOutcome::Declined { reason, .. } => {
+                            assert!(
+                                reason.contains("rank 1") && reason.contains("allocate 2 MiB THP"),
+                                "expected rank 1 THP refusal in group decline reason: {reason}"
+                            );
+                        }
+                        EngramHostPushOutcome::Committed(_) => {
+                            bail!("expected group decline when rank 1 THP allocation fails");
+                        }
+                    }
+                    worker_results.into_iter().collect::<Result<Vec<_>>>()
+                })?;
+
+            for (rank, outcome) in worker_outcomes.into_iter().enumerate() {
+                match outcome {
+                    RemoteEngramPushOutcome::Declined { reason } => {
+                        assert!(
+                            reason.contains("rank 1"),
+                            "rank {rank} decline reason should cite rank 1 cause: {reason}"
+                        );
+                    }
+                    RemoteEngramPushOutcome::Accepted { .. } => {
+                        bail!("rank {rank} must not accept arena when sibling rank 1 declined");
+                    }
+                }
+            }
+            assert_eq!(
+                unregistered_thp_bytes(),
+                thp_before,
+                "ALL accepting sibling ranks (0, 2, 3) must unmap their ThpHostArenas immediately on decline"
+            );
+        }
+
+        // --- Part 2: 2-pass non-strided pass-2 abort unmaps real ThpHostArenas on ALL ranks ---
+        {
+            let sub = dir.path().join("pass2_abort_thp_unmap");
+            std::fs::create_dir_all(&sub)?;
+            let cols: [&[u64]; 2] = [&[4, 5], &[3, 6]];
+            let (_tables, sources) =
+                build_synthetic_tables(&sub, &cols, EngramEncoding::Fp8, false)?;
+            let map = EngramColumnMap::from_layer_columns(&cols, ENGRAM_FP8_ROW_BYTES, 2)?;
+            let plan = EngramFillCoordinatorPlan::with_route_probe(
+                &sub,
+                map.clone(),
+                &sources,
+                Ok((sub.clone(), "coord".into())),
+                |_| true,
+            )?;
+            let socket = format!(
+                "@cuteafd-engram-test-{}-pass2-thp-unmap",
+                std::process::id()
+            );
+            let hub = spawn_fake_hub(socket.clone(), sub.clone(), 2, Some(1))?;
+            let mut coord_streams = Vec::new();
+            let mut worker_streams = Vec::new();
+            for _ in 0..2 {
+                let (c, w) = control_pair()?;
+                coord_streams.push(c);
+                worker_streams.push(w);
+            }
+
+            let worker_outcomes: Vec<RemoteEngramPushOutcome<ThpHostArena>> =
+                std::thread::scope(|scope| -> Result<_> {
+                    let workers: Vec<_> = worker_streams
+                        .into_iter()
+                        .enumerate()
+                        .map(|(rank, mut stream)| {
+                            let lib = &library;
+                            let sub = &sub;
+                            let map = &map;
+                            let sources = &sources;
+                            let socket = socket.clone();
+                            scope.spawn(move || -> Result<RemoteEngramPushOutcome<ThpHostArena>> {
+                                let client = PushClient::at(socket, Duration::from_secs(5))?;
+                                receive_remote_engram_host_arena_passes_with(
+                                    lib,
+                                    sub,
+                                    Ok((sub.clone(), format!("spark{rank}"))),
+                                    |_| true,
+                                    map,
+                                    sources,
+                                    rank,
+                                    |bytes| {
+                                        allocate_remote_engram_host_arena_with_system(
+                                            bytes,
+                                            &SyntheticThpSystem,
+                                        )
+                                    },
+                                    HostArenaBacking::into_thp,
+                                    &client,
+                                    &mut stream,
+                                    slots,
+                                    slot_bytes,
+                                )
+                            })
+                        })
+                        .collect();
+
+                    let coord_result = (|| -> Result<_> {
+                        let coord_client = PushClient::at(socket.clone(), Duration::from_secs(5))?;
+                        drive_spark_host_push_outcome(
+                            &coord_client,
+                            plan.push_plan()?,
+                            2,
+                            |_kind, prepare| coordinate_outcome(&mut coord_streams, prepare),
+                        )
+                    })();
+                    drop(coord_streams);
+                    let worker_results: Vec<_> = workers
+                        .into_iter()
+                        .map(|w| w.join().expect("worker panicked"))
+                        .collect();
+                    let coord_outcome = coord_result?;
+                    assert!(
+                        matches!(
+                            coord_outcome,
+                            EngramHostPushOutcome::Declined {
+                                kind: EngramPushPassKind::Scales,
+                                ..
+                            }
+                        ),
+                        "expected pass-2 Scales group decline, got {coord_outcome:?}"
+                    );
+                    worker_results.into_iter().collect::<Result<Vec<_>>>()
+                })?;
+            hub.join().expect("hub panicked")?;
+
+            assert!(worker_outcomes
+                .iter()
+                .all(|o| matches!(o, RemoteEngramPushOutcome::Declined { .. })));
+            assert_eq!(
+                unregistered_thp_bytes(),
+                thp_before,
+                "both ranks must unmap pass-1 ThpHostArenas when pass 2 aborts"
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Review #1714 (1) named test #2a: failures inside the final pass (THP conversion failure
+    /// AND delivered-byte verification mismatch) run BEFORE `Frame::Completed`, so the coordinator
+    /// sends `Commit { success: false }` to every rank, every rank drops/unmaps its `ThpHostArena`
+    /// before `Drained`, and all ranks settle cleanly as `Declined` (`0` bytes retained).
+    #[test]
+    fn sparknest_push_final_pass_failure_unmaps_all_ranks_before_ack() -> Result<()> {
+        use crate::shared::experts::service::push::{
+            allocate_remote_engram_host_arena_with_system,
+            receive_host_arena_with_ring_and_finalize,
+            receive_remote_engram_host_arena_passes_with, HostArenaPassOutcome,
+        };
+        use crate::shared::memory::weight_arena::ExpectedCoverage;
+        use cuteafd_ffi::thp_arena::{unregistered_thp_bytes, ThpHostArena};
+        use cuteafd_transport::remote_arena::control::test_fabric::SyntheticThpSystem;
+
+        let _lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let dir = tempfile::tempdir()?;
+        let slots = 8usize;
+        let slot_bytes = 64 * 1024usize;
+        let thp_before = unregistered_thp_bytes();
+
+        // --- Subcase A: `into_thp_arena` fails on rank 1 inside the final pass (before Completed) ---
+        {
+            let sub = dir.path().join("final_pass_thp_fail");
+            std::fs::create_dir_all(&sub)?;
+            let cols: [&[u64]; 2] = [&[4, 4], &[4, 4]];
+            let (_tables, sources) =
+                build_synthetic_tables(&sub, &cols, EngramEncoding::Fp8, false)?;
+            let map = EngramColumnMap::from_layer_columns(&cols, ENGRAM_FP8_ROW_BYTES, 2)?;
+            let plan = EngramFillCoordinatorPlan::with_route_probe(
+                &sub,
+                map.clone(),
+                &sources,
+                Ok((sub.clone(), "coord".into())),
+                |_| true,
+            )?;
+            let socket = format!(
+                "@cuteafd-engram-test-{}-final-pass-thp-fail",
+                std::process::id()
+            );
+            let hub = spawn_fake_hub(socket.clone(), sub.clone(), 2, None)?;
+            let mut coord_streams = Vec::new();
+            let mut worker_streams = Vec::new();
+            for _ in 0..2 {
+                let (c, w) = control_pair()?;
+                coord_streams.push(c);
+                worker_streams.push(w);
+            }
+
+            let outcomes: Vec<RemoteEngramPushOutcome<ThpHostArena>> =
+                std::thread::scope(|scope| -> Result<_> {
+                    let workers: Vec<_> = worker_streams
+                        .into_iter()
+                        .enumerate()
+                        .map(|(rank, mut stream)| {
+                            let lib = &library;
+                            let sub = &sub;
+                            let map = &map;
+                            let sources = &sources;
+                            let socket = socket.clone();
+                            scope.spawn(move || -> Result<RemoteEngramPushOutcome<ThpHostArena>> {
+                                let client = PushClient::at(socket, Duration::from_secs(5))?;
+                                receive_remote_engram_host_arena_passes_with(
+                                    lib,
+                                    sub,
+                                    Ok((sub.clone(), format!("spark{rank}"))),
+                                    |_| true,
+                                    map,
+                                    sources,
+                                    rank,
+                                    move |bytes| {
+                                        if rank == 1 {
+                                            // Non-THP backing causes `into_thp()` to fail inside
+                                            // the final Scales pass BEFORE `Frame::Completed`!
+                                            Ok(HostArenaBacking::from_owned(vec![0u8; bytes]))
+                                        } else {
+                                            allocate_remote_engram_host_arena_with_system(
+                                                bytes,
+                                                &SyntheticThpSystem,
+                                            )
+                                        }
+                                    },
+                                    HostArenaBacking::into_thp,
+                                    &client,
+                                    &mut stream,
+                                    slots,
+                                    slot_bytes,
+                                )
+                            })
+                        })
+                        .collect();
+
+                    let coord_result = (|| -> Result<_> {
+                        let coord_client = PushClient::at(socket.clone(), Duration::from_secs(5))?;
+                        drive_spark_host_push_outcome(
+                            &coord_client,
+                            plan.push_plan()?,
+                            2,
+                            |_kind, prepare| coordinate_outcome(&mut coord_streams, prepare),
+                        )
+                    })();
+                    drop(coord_streams);
+                    let worker_results: Vec<_> = workers
+                        .into_iter()
+                        .map(|w| w.join().expect("worker panicked"))
+                        .collect();
+                    match coord_result? {
+                        EngramHostPushOutcome::Declined { kind, reason, .. } => {
+                            assert_eq!(kind, EngramPushPassKind::Scales);
+                            assert!(
+                                reason.contains("rank 1") && reason.contains("not a ThpHostArena"),
+                                "expected rank 1 final-pass into_thp error: {reason}"
+                            );
+                        }
+                        EngramHostPushOutcome::Committed(_) => {
+                            bail!("final-pass into_thp failure must abort the push group");
+                        }
+                    }
+                    worker_results.into_iter().collect::<Result<Vec<_>>>()
+                })?;
+            hub.join().expect("hub panicked")?;
+
+            assert!(outcomes
+                .iter()
+                .all(|o| matches!(o, RemoteEngramPushOutcome::Declined { .. })));
+            assert_eq!(
+                unregistered_thp_bytes(),
+                thp_before,
+                "rank 0 real ThpHostArena must be unmapped before Drained when rank 1 fails into_thp in final pass"
+            );
+        }
+
+        // --- Subcase B: delivered byte-count mismatch on rank 1 inside the final pass ---
+        {
+            let sub = dir.path().join("final_pass_byte_mismatch");
+            std::fs::create_dir_all(&sub)?;
+            let cols: [&[u64]; 2] = [&[4, 4], &[4, 4]];
+            let (_tables, sources) =
+                build_synthetic_tables(&sub, &cols, EngramEncoding::Fp8, true)?;
+            let map = EngramColumnMap::from_layer_columns(&cols, ENGRAM_FP8_ROW_BYTES, 2)?;
+            let plan = EngramFillCoordinatorPlan::with_route_probe(
+                &sub,
+                map.clone(),
+                &sources,
+                Ok((sub.clone(), "coord".into())),
+                |_| true,
+            )?;
+            let socket = format!(
+                "@cuteafd-engram-test-{}-final-pass-byte-mismatch",
+                std::process::id()
+            );
+            let hub = spawn_fake_hub(socket.clone(), sub.clone(), 1, None)?;
+            let mut coord_streams = Vec::new();
+            let mut worker_streams = Vec::new();
+            for _ in 0..2 {
+                let (c, w) = control_pair()?;
+                coord_streams.push(c);
+                worker_streams.push(w);
+            }
+            let pass = &plan.push_plan()?.passes[0];
+            let arena_bytes = map.per_rank_arena_bytes();
+
+            std::thread::scope(|scope| -> Result<()> {
+                let workers: Vec<_> = worker_streams
+                    .into_iter()
+                    .enumerate()
+                    .map(|(rank, mut stream)| {
+                        let lib = &library;
+                        let socket = socket.clone();
+                        let expected = ExpectedCoverage::from_plan(&pass.plan, rank as u32).unwrap();
+                        let rank_used = map.rank_used_bytes(rank).unwrap();
+                        scope.spawn(move || -> Result<HostArenaPassOutcome<ThpHostArena>> {
+                            let client = PushClient::at(socket, Duration::from_secs(5))?;
+                            let backing = allocate_remote_engram_host_arena_with_system(
+                                arena_bytes,
+                                &SyntheticThpSystem,
+                            )?;
+                            let offer = Offer {
+                                rank,
+                                host: format!("spark{rank}"),
+                                arena_bytes: arena_bytes as u64,
+                                placement: Vec::new(),
+                            };
+                            let cuteafd_transport::worker_selection::push::Begin::Join(creds) =
+                                cuteafd_transport::worker_selection::push::offer_with(
+                                    &mut stream,
+                                    Ok(offer),
+                                )?
+                            else {
+                                bail!("unexpected offer decline in byte-mismatch test");
+                            };
+                            receive_host_arena_with_ring_and_finalize(
+                                lib,
+                                backing,
+                                expected,
+                                rank,
+                                &client,
+                                &mut stream,
+                                creds,
+                                slots,
+                                slot_bytes,
+                                move |delivered| {
+                                    // Perturb rank 1's expected delivered byte count by one FP8 row
+                                    // (any nonzero delta triggers the final-pass verification mismatch).
+                                    const MISMATCH_DELTA_BYTES: u64 = ENGRAM_FP8_ROW_BYTES as u64;
+                                    let expected_bytes = if rank == 1 {
+                                        rank_used + MISMATCH_DELTA_BYTES
+                                    } else {
+                                        rank_used
+                                    };
+                                    ensure!(
+                                        delivered.delivered_bytes() == expected_bytes,
+                                        "Spark rank {rank} Remote Engram delivered {} B differs from planned {expected_bytes} B",
+                                        delivered.delivered_bytes()
+                                    );
+                                    delivered.into_backing().into_thp()
+                                },
+                            )
+                        })
+                    })
+                    .collect();
+
+                let coord_result = (|| -> Result<_> {
+                    let coord_client = PushClient::at(socket.clone(), Duration::from_secs(5))?;
+                    drive_spark_host_push_outcome(
+                        &coord_client,
+                        plan.push_plan()?,
+                        2,
+                        |_kind, prepare| coordinate_outcome(&mut coord_streams, prepare),
+                    )
+                })();
+                drop(coord_streams);
+                let worker_results: Vec<_> = workers
+                    .into_iter()
+                    .map(|w| w.join().expect("worker panicked"))
+                    .collect();
+                match coord_result? {
+                    EngramHostPushOutcome::Declined { reason, .. } => {
+                        assert!(
+                            reason.contains("rank 1") && reason.contains("differs from planned"),
+                            "expected rank 1 delivered-byte mismatch reason: {reason}"
+                        );
+                    }
+                    EngramHostPushOutcome::Committed(_) => {
+                        bail!("final-pass delivered-byte mismatch must abort the push group");
+                    }
+                }
+                for outcome in worker_results {
+                    let outcome = outcome?;
+                    assert!(
+                        matches!(outcome, HostArenaPassOutcome::Aborted { .. }),
+                        "every rank must abort and drop its ThpHostArena when rank 1 fails final-pass byte verification"
+                    );
+                }
+                Ok(())
+            })?;
+            hub.join().expect("hub panicked")?;
+            assert_eq!(
+                unregistered_thp_bytes(),
+                thp_before,
+                "both ranks must unmap their ThpHostArenas on final-pass byte-count mismatch"
+            );
+        }
+
         Ok(())
     }
 }

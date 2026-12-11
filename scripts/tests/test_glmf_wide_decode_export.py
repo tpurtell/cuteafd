@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import functools
+import hashlib
 import importlib.util
 import json
 import re
@@ -840,6 +841,8 @@ def test_kimi_context_exports_native_partial_ranges_and_shared_primitives(export
             assert params["head_begin"] in (0, 48) and params["head_count"] == 48
             assert params["num_splits"] == 16
             assert params["device_splits"] is True
+            assert params["per_row_splits"] is True
+            assert result.geometry["per_row_splits"] is True
         else:
             assert module == "context_split"
             assert fn == f"compile_{op}_aot"
@@ -855,6 +858,8 @@ def test_kimi_context_integer_base_exports_constant_t8_both_objects(exporter, ca
     for stem, op, params, thunk in programs:
         result = thunk()
         assert result.geometry["context_heads_per_tile"] == [8] * cap
+        assert params["per_row_splits"] is True
+        assert result.geometry["per_row_splits"] is True
         assert result.geometry["heads_per_tile"] == params["heads_per_tile"]
         assert f'_t{params["heads_per_tile"]}_' in stem
     assert {params["heads_per_tile"] for _, _, params, _ in programs} == {8, 16}
@@ -1434,6 +1439,63 @@ def test_kimi_k31_dspark_exports_checkpoint_native_gqa_projections(exporter):
     assert {shape for shape, families in shapes.items() if "dspark-kimi-k31-tp2" in families} == split
 
 
+def test_ergo_dspark_exports_checkpoint_native_gqa_projections(exporter):
+    """Amazon-FMR/Ergo-dspark: H8192, 64/8 heads x 128, I16384, 5 taps (#530)."""
+    shapes = exporter.draft_bf16_shapes()
+    expected = {(40960, 8192), (8192, 10240), (8192, 2048),
+                (8192, 8192), (8192, 32768), (16384, 8192)}
+    assert {shape for shape, families in shapes.items() if "dspark-ergo" in families} == expected
+    shared = {shape for shape, families in shapes.items() if set(families) - {"dspark-ergo"}}
+    assert expected - shared == {(8192, 32768), (16384, 8192)}
+    work = exporter.shared_draft_bf16_work(ergo=True)
+    rows = {suffix: params["max_rows"] for _, suffix, _, params, _ in work}
+    assert rows["k8192_n32768"] == rows["k16384_n8192"] == 2048
+    # The Ergo coordinator takes them last, after every existing object, so the
+    # table indices of every other export stay where they were.
+    tree = ast.parse(EXPORTER.read_text())
+    build = next(node for node in tree.body
+                 if isinstance(node, ast.FunctionDef) and node.name == "build_worklist")
+    *_, appended, returned = build.body
+    assert isinstance(returned, ast.Return) and isinstance(appended, ast.If)
+    assert ast.unparse(appended.test) == "'ergo_attention' in geometries and props.minor == 0"
+    assert "shared_draft_bf16_work(ergo=True)" in ast.unparse(appended) and "not in existing" in ast.unparse(appended)
+
+
+def test_shared_draft_exports_keep_their_table_order_and_ergo_appends_last(exporter):
+    """Review #1482 nit: the shared drafter list keeps every pre-#530 shape in sorted order,
+    so union exports keep their table indices; only the Ergo coordinator appends its two
+    shapes, after everything else."""
+    shapes = exporter.draft_bf16_shapes()
+    own = [(8192, 32768), (16384, 8192)]
+    assert exporter.ergo_only_draft_bf16_shapes() == sorted(own)
+    pre_530 = sorted(shape for shape in shapes if shape not in own)
+    suffix = lambda work: [item[1] for item in work]
+    assert suffix(exporter.shared_draft_bf16_work()) == [f"k{k}_n{n}" for k, n in pre_530]
+    assert suffix(exporter.shared_draft_bf16_work(ergo=True)) == (
+        [f"k{k}_n{n}" for k, n in pre_530] + [f"k{k}_n{n}" for k, n in sorted(own)])
+    # The union branch takes the shared list without Ergo's shapes.
+    tree = ast.parse(EXPORTER.read_text())
+    build = next(node for node in tree.body
+                 if isinstance(node, ast.FunctionDef) and node.name == "build_worklist")
+    calls = [ast.unparse(node) for node in ast.walk(build)
+             if isinstance(node, ast.Call) and ast.unparse(node.func) == "shared_draft_bf16_work"]
+    assert sorted(calls) == ["shared_draft_bf16_work()", "shared_draft_bf16_work(ergo=True)"]
+
+
+# sha256 of repr([(suffix, max_rows), ...]) of the shared drafter worklist at dev 93b7944a7b
+# (before #530): 100 projections in table order.
+DEV_BASE_SHARED_DRAFT_WORK = (100, "5d16235f57042947a9dbfadd50bbd2abd0f6ef2ed9e253898170963c87f0bfc9")
+
+
+def test_default_shared_draft_worklist_equals_the_dev_base(exporter):
+    """Review #1489 (2): the default (non-Ergo) worklist is exactly dev's, item for item and
+    in order, so no other export's object indices move; Ergo's shapes join only its own export."""
+    work = [(item[1], item[3]["max_rows"]) for item in exporter.shared_draft_bf16_work()]
+    assert (len(work), hashlib.sha256(repr(work).encode()).hexdigest()) == DEV_BASE_SHARED_DRAFT_WORK
+    ergo = [(item[1], item[3]["max_rows"]) for item in exporter.shared_draft_bf16_work(ergo=True)]
+    assert ergo[:len(work)] == work and [suffix for suffix, _ in ergo[len(work):]] == ["k8192_n32768", "k16384_n8192"]
+
+
 def test_glmf_tp2_drafter_exports_every_rank_local_projection(exporter):
     shapes = exporter.draft_bf16_shapes()
     expected = {(20480, 4096), (4096, 3072), (4096, 1024),
@@ -1531,7 +1593,7 @@ def test_qwen4moe_live_exports_use_native_core_templates(exporter, monkeypatch):
     work = []
     append_live_programs(work, ("qwen4moe",), ctx)
     names = {stem for _, stem, _, _, _ in work}
-    expected = {"hc_pre", "hc_post_pre", "hc_post", "ple_fp8", "index_expand"}
+    expected = {"hc_pre", "hc_post_pre", "hc_post", "hc_normed", "ple_fp8", "index_expand"}
     formats = ("", "_kv_fp8", "_kv_i8", "_kv_i8_i4", "_kv_i4")
     expected.update(f"attn_post{tag}" for tag in formats)
     for cap in (64, 128):
@@ -1660,6 +1722,64 @@ def test_glmf_fused_k8_live_stems_match_multi_family_row_policies(exporter, monk
     # Verify the split glmf live module passes ctx.dense_families into glmf_fused_k8_live_programs.
     glmf_live_src = (ROOT / "python/tools/aot/live_programs/glmf.py").read_text()
     assert "glmf_fused_k8_live_programs(families=ctx.dense_families)" in glmf_live_src
+
+
+def test_glmf_live_work_exports_tp2_trellis_output_live_without_duplicating_union(exporter, monkeypatch):
+    """#571: glmf-only dense live exports MUST emit trellis_output_n4096_bf16_live for TP2 K-split
+    fused K8 egress (`reduce_output_live`), and union exports must not duplicate it."""
+    from types import SimpleNamespace
+    import live_programs
+    import live_programs.glmf as glmf_live
+    import live_programs._shared as shared
+
+    for mod_name in ("trellis_linear", "trellis_transform"):
+        mod = _Compilers(f"b12x.integration.cuteafd.{mod_name}")
+        monkeypatch.setattr(sys.modules["b12x.integration.cuteafd"], mod_name, mod, raising=False)
+        monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    import export_b12x_dense_trellis_k6_aot as dense_aot
+
+    monkeypatch.setattr(glmf_live, "_bootstrap_pinned_sparkinfer", lambda: None)
+    monkeypatch.setattr(shared, "_bootstrap_pinned_sparkinfer", lambda: None)
+
+    work = [("dense_trellis_k6", *item) for item in dense_aot.programs(families=("glmf",), input_dtype="bf16")]
+    ctx = live_programs.LiveExportContext(
+        geometries=("dense_trellis_k6",),
+        decode_rows=64,
+        prefill_rows=4096,
+        max_context=131072,
+        context_split="off",
+        kv_caches={},
+        dense_families=("glmf",),
+        glmf_wide_decode_rows=0,
+        geometry_context=lambda _g, m: m,
+        page_rows=64,
+        args=SimpleNamespace(),
+        props=SimpleNamespace(major=12, minor=0),
+    )
+    glmf_live.append_live_work(work, ctx)
+
+    names = [f"{fam}_{suf}" for fam, suf, *_ in work]
+    assert len(names) == len(set(names)), "glmf.append_live_work emitted duplicate entries"
+    out_live_entries = [e for e in work if (e[0], e[1]) == ("dense_trellis_k6", "trellis_output_n4096_bf16_live")]
+    assert len(out_live_entries) == 1, "TP2 K-split output_live twin must be exported for glmf-only builds"
+    _, _, op, params, factory = out_live_entries[0]
+    assert op == "trellis_output"
+    assert params == {"features": 4096, "output_dtype": "bf16", "max_rows": 4096, "live_rows": True}
+    assert factory.func is shared.compile_trellis_output_live
+    assert factory() == (
+        "trellis_transform",
+        "compile_trellis_output_aot",
+        (),
+        {"features": 4096, "output_dtype": "bf16", "max_rows": 4096, "live_rows": True},
+    )
+    # Non-K-split output widths (e.g. N=8192, N=154880 LM head) stay unexported in glmf-only mode.
+    out_live_all = {suf for fam, suf, op_, *_ in work if fam == "dense_trellis_k6" and op_ == "trellis_output" and suf.endswith("_live")}
+    assert out_live_all == {"trellis_output_n4096_bf16_live"}
+    # Calling append_live_work a second time (simulating union exports where another family already
+    # exported trellis_output_n4096_bf16_live) is idempotent with zero duplicates.
+    before = len(work)
+    glmf_live.append_live_work(work, ctx)
+    assert len(work) == before
 
 
 def test_cmake_live_row_families_scoping_and_default_qualified(tmp_path):
@@ -2010,9 +2130,9 @@ def test_track_a_wide_decode_m128_exports_and_invariance_metadata(exporter):
 
 
 def test_qwen4moe_bms_pages_export_on_a_bms_pin_with_no_live_twins(exporter, monkeypatch):
-    """#412: `qwen4moe_work` exports all 56 core programs (46 base + 10 exact BMS) when
-    `qwen4moe_core.program_inventory` accepts `include_bms=True`, keeps 46 on older pins, and
-    `live_programs/qwen4moe.py` appends only the 28 non-BMS live twins (zero BMS live twins)."""
+    """#412: `qwen4moe_work` exports all 59 core programs (49 base + 10 exact BMS) when
+    `qwen4moe_core.program_inventory` accepts `include_bms=True`, keeps 49 on older pins, and
+    `live_programs/qwen4moe.py` appends only the 29 non-BMS live twins (zero BMS live twins)."""
     import live_programs.qwen4moe as q4m_live
 
     kit_spec = importlib.util.spec_from_file_location(
@@ -2042,10 +2162,10 @@ def test_qwen4moe_bms_pages_export_on_a_bms_pin_with_no_live_twins(exporter, mon
     monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.qwen4moe_w8a8", w8a8_mod)
     monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.qwen4moe_core", core_mod)
 
-    # Pre-BMS pin: neither BMS_KV_SUFFIXES nor gqa_bms_seal exposed -> 46 exact programs cleanly.
+    # Pre-BMS pin: neither BMS_KV_SUFFIXES nor gqa_bms_seal exposed -> 49 exact programs cleanly.
     core_mod.program_inventory = lambda: dict(base_inv)
     old_work = exporter.qwen4moe_work(("qwen4moe",), 120)
-    assert len(old_work) == 46
+    assert len(old_work) == 49
     assert not any("i4m" in row[1] or "bms_seal" in row[1] for row in old_work)
 
     # I3 (#1337): BMS-capable pin missing include_bms parameter fails loudly (no silent fallback).
@@ -2073,14 +2193,14 @@ def test_qwen4moe_bms_pages_export_on_a_bms_pin_with_no_live_twins(exporter, mon
     with pytest.raises(ValueError, match="empty BMS_KV_SUFFIXES"):
         exporter.qwen4moe_work(("qwen4moe",), 120)
 
-    # BMS pin: BMS_KV_SUFFIXES + program_inventory(*, include_bms=False) -> 56 exact programs (46 + 10 BMS).
+    # BMS pin: BMS_KV_SUFFIXES + program_inventory(*, include_bms=False) -> 59 exact programs (49 + 10 BMS).
     core_mod.BMS_KV_SUFFIXES = {"i8:i4m": "_kv_i8_i4m", "i4m": "_kv_i4m"}
     def pin_inventory(*, include_bms: bool = False):
         return {**base_inv, **(bms_inv if include_bms else {})}
 
     core_mod.program_inventory = pin_inventory
     new_work = exporter.qwen4moe_work(("qwen4moe",), 120)
-    assert len(new_work) == 56
+    assert len(new_work) == 59
     stems = {exporter.program_stem(*row[:3]): row for row in new_work}
     assert set(stems) == kit_mod.BMS_CORE_SET
     for name in kit_mod.EXPECTED_BMS_CORE_NAMES:
@@ -2091,7 +2211,7 @@ def test_qwen4moe_bms_pages_export_on_a_bms_pin_with_no_live_twins(exporter, mon
         assert params == {"max_rows": expected_cap}
         assert build() == (name, False)
 
-    # Live rows append exactly 28 non-BMS twins and zero BMS twins (even if inventory returns BMS).
+    # Live rows append exactly 29 non-BMS twins and zero BMS twins (even if inventory returns BMS).
     live_work = list(new_work)
     ctx = types.SimpleNamespace(
         geometries=("qwen4moe",),
@@ -2099,20 +2219,20 @@ def test_qwen4moe_bms_pages_export_on_a_bms_pin_with_no_live_twins(exporter, mon
         props=types.SimpleNamespace(major=12, minor=0),
     )
     q4m_live.append_live_work(live_work, ctx)
-    assert len(live_work) == 84
-    twins = [exporter.program_stem(*row[:3]) for row in live_work[56:]]
-    assert len(twins) == 28 and set(twins) == {f"{name}_live" for name in kit_mod.LIVE_CORE_BASES}
+    assert len(live_work) == 88
+    twins = [exporter.program_stem(*row[:3]) for row in live_work[59:]]
+    assert len(twins) == 29 and set(twins) == {f"{name}_live" for name in kit_mod.LIVE_CORE_BASES}
     assert not any("i4m" in name or "bms_seal" in name for name in twins)
 
     # Defensive guard: even if program_inventory() returned BMS entries by default, zero BMS twins emit.
     core_mod.program_inventory = lambda: {**base_inv, **bms_inv}
     defensive_work = list(new_work)
     q4m_live.append_live_work(defensive_work, ctx)
-    assert len(defensive_work) == 84
-    assert not any("i4m" in row[1] or "bms_seal" in row[1] for row in defensive_work[56:])
+    assert len(defensive_work) == 88
+    assert not any("i4m" in row[1] or "bms_seal" in row[1] for row in defensive_work[59:])
 
-    # #493 PR 1: S1 pin with RHT_BMS_KV_SUFFIXES exports 59 exact programs (46 base + 10 BMS + 3 i4mr),
-    # explicitly filtering out i8:i4mr, and appends still exactly 28 live twins (87 total, zero i4mr_live).
+    # #493 PR 1: S1 pin with RHT_BMS_KV_SUFFIXES exports 62 exact programs (49 base + 10 BMS + 3 i4mr),
+    # explicitly filtering out i8:i4mr, and appends still exactly 29 live twins (91 total, zero i4mr_live).
     rht_inv = {
         name: (64 if name.endswith("_m64") else 4096, lambda n=name: n)
         for name in kit_mod.EXPECTED_RHT128_CORE_NAMES
@@ -2145,7 +2265,7 @@ def test_qwen4moe_bms_pages_export_on_a_bms_pin_with_no_live_twins(exporter, mon
 
     core_mod.program_inventory = rht_pin_inventory
     rht_work = exporter.qwen4moe_work(("qwen4moe",), 120)
-    assert len(rht_work) == 59
+    assert len(rht_work) == 62
     rht_stems = {exporter.program_stem(*row[:3]): row for row in rht_work}
     assert set(rht_stems) == kit_mod.BMS_RHT128_CORE_SET
     assert not any("i8_i4mr" in name for name in rht_stems)
@@ -2159,12 +2279,12 @@ def test_qwen4moe_bms_pages_export_on_a_bms_pin_with_no_live_twins(exporter, mon
 
     live_rht_work = list(rht_work)
     q4m_live.append_live_work(live_rht_work, ctx)
-    assert len(live_rht_work) == 87
-    assert not any("i4m" in row[1] or "bms_seal" in row[1] for row in live_rht_work[59:])
+    assert len(live_rht_work) == 91
+    assert not any("i4m" in row[1] or "bms_seal" in row[1] for row in live_rht_work[62:])
 
 
 def test_qwen4moe_program_kit_accepts_56_and_84_entry_bms_inventories(tmp_path):
-    """`package-qwen4moe-program-kit.py` packages and verifies 56-entry (v2) and 84-entry (v3)
+    """`package-qwen4moe-program-kit.py` packages and verifies 59-entry (v2) and 88-entry (v3)
     BMS coordinator kits and rejects partial BMS or BMS live-twin inventories fail-closed."""
     import hashlib
     import struct
@@ -2259,53 +2379,9 @@ def test_qwen4moe_program_kit_accepts_56_and_84_entry_bms_inventories(tmp_path):
             "object_sha256": hashlib.sha256(obj_bytes).hexdigest(),
         }
 
-    # 1. 56-entry exact+BMS kit (v2 core receipt) packages & verifies.
-    manifest_56 = tmp_path / "PROGRAMS_56.json"
-    entries_56 = [make_core_entry(n) for n in sorted(kit_mod.BMS_CORE_SET)]
-    manifest_56.write_text(json.dumps({"schema": 1, "programs": entries_56 + routed_entries}))
-    kit_56 = kit_mod.package_kit(
-        role="coordinator", manifest_path=manifest_56, native_lib_path=native_lib,
-        output_dir=tmp_path / "kit_56", sparkinfer_lock_path=lock_path, objects_dir=objects_dir,
-    )
-    assert kit_56["core"]["program_count"] == 56
-    kit_mod.verify_kit(role="coordinator", manifest_path=manifest_56, kit_dir=tmp_path / "kit_56",
-                       native_lib_path=native_lib, sparkinfer_lock_path=lock_path)
-
-    # 2. 84-entry live+BMS kit (v3 core receipt) packages & verifies.
-    manifest_84 = tmp_path / "PROGRAMS_84.json"
-    entries_84 = entries_56 + [make_core_entry(f"{n}_live", live=True) for n in sorted(kit_mod.LIVE_CORE_BASES)]
-    manifest_84.write_text(json.dumps({"schema": 1, "programs": entries_84 + routed_entries}))
-    kit_84 = kit_mod.package_kit(
-        role="coordinator", manifest_path=manifest_84, native_lib_path=native_lib,
-        output_dir=tmp_path / "kit_84", sparkinfer_lock_path=lock_path, objects_dir=objects_dir,
-    )
-    assert kit_84["core"]["program_count"] == 84
-    core_doc = json.loads((tmp_path / "kit_84/core/core-receipt.json").read_text())
-    assert core_doc["schema"] == kit_mod.LIVE_CORE_RECEIPT_SCHEMA
-    kit_mod.verify_kit(role="coordinator", manifest_path=manifest_84, kit_dir=tmp_path / "kit_84",
-                       native_lib_path=native_lib, sparkinfer_lock_path=lock_path)
-
-    # 3. Partial BMS sets (55 or 83 entries) and BMS live twins fail closed.
-    with pytest.raises(ValueError, match="incomplete SM120 core inventory"):
-        kit_mod.extract_manifest_qwen4moe(
-            {"programs": [e for e in entries_56 if e["name"] != "qwen4moe_bms_seal_kv_i4m"] + routed_entries},
-            "coordinator",
-        )
-    with pytest.raises(ValueError, match="incomplete SM120 core inventory"):
-        kit_mod.extract_manifest_qwen4moe(
-            {"programs": [e for e in entries_84 if e["name"] != "qwen4moe_bms_seal_kv_i4m"] + routed_entries},
-            "coordinator",
-        )
-    with pytest.raises(ValueError, match="unexpected Qwen4 MoE core program"):
-        kit_mod.extract_manifest_qwen4moe(
-            {"programs": entries_84 + [make_core_entry("qwen4moe_attn_post_kv_i4m_live", live=True)] + routed_entries},
-            "coordinator",
-        )
-
-    # 4. #493 PR 1: 59-entry exact+BMS+i4mr kit (v2) and 87-entry live+BMS+i4mr kit (v3) package & verify;
-    #    partial RHT sets (58/86), duplicate i4mr sealers, and i4mr live twins fail closed.
+    # 1. 59-entry exact+BMS kit (v2 core receipt) packages & verifies.
     manifest_59 = tmp_path / "PROGRAMS_59.json"
-    entries_59 = [make_core_entry(n) for n in sorted(kit_mod.BMS_RHT128_CORE_SET)]
+    entries_59 = [make_core_entry(n) for n in sorted(kit_mod.BMS_CORE_SET)]
     manifest_59.write_text(json.dumps({"schema": 1, "programs": entries_59 + routed_entries}))
     kit_59 = kit_mod.package_kit(
         role="coordinator", manifest_path=manifest_59, native_lib_path=native_lib,
@@ -2315,22 +2391,66 @@ def test_qwen4moe_program_kit_accepts_56_and_84_entry_bms_inventories(tmp_path):
     kit_mod.verify_kit(role="coordinator", manifest_path=manifest_59, kit_dir=tmp_path / "kit_59",
                        native_lib_path=native_lib, sparkinfer_lock_path=lock_path)
 
-    manifest_87 = tmp_path / "PROGRAMS_87.json"
-    entries_87 = entries_59 + [make_core_entry(f"{n}_live", live=True) for n in sorted(kit_mod.LIVE_CORE_BASES)]
-    manifest_87.write_text(json.dumps({"schema": 1, "programs": entries_87 + routed_entries}))
-    kit_87 = kit_mod.package_kit(
-        role="coordinator", manifest_path=manifest_87, native_lib_path=native_lib,
-        output_dir=tmp_path / "kit_87", sparkinfer_lock_path=lock_path, objects_dir=objects_dir,
+    # 2. 88-entry live+BMS kit (v3 core receipt) packages & verifies.
+    manifest_88 = tmp_path / "PROGRAMS_88.json"
+    entries_88 = entries_59 + [make_core_entry(f"{n}_live", live=True) for n in sorted(kit_mod.LIVE_CORE_BASES)]
+    manifest_88.write_text(json.dumps({"schema": 1, "programs": entries_88 + routed_entries}))
+    kit_88 = kit_mod.package_kit(
+        role="coordinator", manifest_path=manifest_88, native_lib_path=native_lib,
+        output_dir=tmp_path / "kit_88", sparkinfer_lock_path=lock_path, objects_dir=objects_dir,
     )
-    assert kit_87["core"]["program_count"] == 87
-    core_doc_87 = json.loads((tmp_path / "kit_87/core/core-receipt.json").read_text())
-    assert core_doc_87["schema"] == kit_mod.LIVE_CORE_RECEIPT_SCHEMA
-    kit_mod.verify_kit(role="coordinator", manifest_path=manifest_87, kit_dir=tmp_path / "kit_87",
+    assert kit_88["core"]["program_count"] == 88
+    core_doc = json.loads((tmp_path / "kit_88/core/core-receipt.json").read_text())
+    assert core_doc["schema"] == kit_mod.LIVE_CORE_RECEIPT_SCHEMA
+    kit_mod.verify_kit(role="coordinator", manifest_path=manifest_88, kit_dir=tmp_path / "kit_88",
+                       native_lib_path=native_lib, sparkinfer_lock_path=lock_path)
+
+    # 3. Partial BMS sets (55 or 83 entries) and BMS live twins fail closed.
+    with pytest.raises(ValueError, match="incomplete SM120 core inventory"):
+        kit_mod.extract_manifest_qwen4moe(
+            {"programs": [e for e in entries_59 if e["name"] != "qwen4moe_bms_seal_kv_i4m"] + routed_entries},
+            "coordinator",
+        )
+    with pytest.raises(ValueError, match="incomplete SM120 core inventory"):
+        kit_mod.extract_manifest_qwen4moe(
+            {"programs": [e for e in entries_88 if e["name"] != "qwen4moe_bms_seal_kv_i4m"] + routed_entries},
+            "coordinator",
+        )
+    with pytest.raises(ValueError, match="unexpected Qwen4 MoE core program"):
+        kit_mod.extract_manifest_qwen4moe(
+            {"programs": entries_88 + [make_core_entry("qwen4moe_attn_post_kv_i4m_live", live=True)] + routed_entries},
+            "coordinator",
+        )
+
+    # 4. #493 PR 1: 62-entry exact+BMS+i4mr kit (v2) and 91-entry live+BMS+i4mr kit (v3) package & verify;
+    #    partial RHT sets (58/86), duplicate i4mr sealers, and i4mr live twins fail closed.
+    manifest_62 = tmp_path / "PROGRAMS_62.json"
+    entries_62 = [make_core_entry(n) for n in sorted(kit_mod.BMS_RHT128_CORE_SET)]
+    manifest_62.write_text(json.dumps({"schema": 1, "programs": entries_62 + routed_entries}))
+    kit_62 = kit_mod.package_kit(
+        role="coordinator", manifest_path=manifest_62, native_lib_path=native_lib,
+        output_dir=tmp_path / "kit_62", sparkinfer_lock_path=lock_path, objects_dir=objects_dir,
+    )
+    assert kit_62["core"]["program_count"] == 62
+    kit_mod.verify_kit(role="coordinator", manifest_path=manifest_62, kit_dir=tmp_path / "kit_62",
+                       native_lib_path=native_lib, sparkinfer_lock_path=lock_path)
+
+    manifest_91 = tmp_path / "PROGRAMS_91.json"
+    entries_91 = entries_62 + [make_core_entry(f"{n}_live", live=True) for n in sorted(kit_mod.LIVE_CORE_BASES)]
+    manifest_91.write_text(json.dumps({"schema": 1, "programs": entries_91 + routed_entries}))
+    kit_91 = kit_mod.package_kit(
+        role="coordinator", manifest_path=manifest_91, native_lib_path=native_lib,
+        output_dir=tmp_path / "kit_91", sparkinfer_lock_path=lock_path, objects_dir=objects_dir,
+    )
+    assert kit_91["core"]["program_count"] == 91
+    core_doc_91 = json.loads((tmp_path / "kit_91/core/core-receipt.json").read_text())
+    assert core_doc_91["schema"] == kit_mod.LIVE_CORE_RECEIPT_SCHEMA
+    kit_mod.verify_kit(role="coordinator", manifest_path=manifest_91, kit_dir=tmp_path / "kit_91",
                        native_lib_path=native_lib, sparkinfer_lock_path=lock_path)
 
     for partial in (
-        [e for e in entries_59 if e["name"] != "qwen4moe_sparse_gqa_kv_i4mr_m64"],
-        [e for e in entries_87 if e["name"] != "qwen4moe_attn_post_kv_i4mr"],
+        [e for e in entries_62 if e["name"] != "qwen4moe_sparse_gqa_kv_i4mr_m64"],
+        [e for e in entries_91 if e["name"] != "qwen4moe_attn_post_kv_i4mr"],
     ):
         with pytest.raises(ValueError, match="incomplete SM120 core inventory"):
             kit_mod.extract_manifest_qwen4moe({"programs": partial + routed_entries}, "coordinator")
@@ -2339,7 +2459,7 @@ def test_qwen4moe_program_kit_accepts_56_and_84_entry_bms_inventories(tmp_path):
         make_core_entry("qwen4moe_bms_seal_kv_i4mr"),
     ):
         with pytest.raises(ValueError, match="unexpected Qwen4 MoE core program"):
-            kit_mod.extract_manifest_qwen4moe({"programs": entries_87 + [forbidden] + routed_entries}, "coordinator")
+            kit_mod.extract_manifest_qwen4moe({"programs": entries_91 + [forbidden] + routed_entries}, "coordinator")
 
 
 def test_pinned_sparkinfer_qwen4_and_dense_qwen_bms_worklist_matches_rust_bindings():
@@ -2480,8 +2600,8 @@ print(json.dumps({
     assert payload["cuda_initialized"] is False
     assert payload["q4_live_bms"] == []
     assert payload["q4m_live_bms"] == []
-    assert payload["q4m_total"] == 59
-    assert payload["q4m_live_total"] == 28
+    assert payload["q4m_total"] == 62
+    assert payload["q4m_live_total"] == 29
     bms = payload["bms"]
     expected = {}
     for tag, fmt in (("i4m", "i4m"), ("i8_i4m", "i8:i4m")):

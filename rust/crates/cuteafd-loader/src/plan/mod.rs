@@ -303,6 +303,37 @@ impl StartupAdmission {
     }
 }
 
+/// Offline planner decision for V4.1 `ENGRAM_PLACEMENT`: explicitly marks Spark selections as
+/// pending live commit (`status = "spark (pending live commit)"`) so offline `cuteafd plan` and
+/// live serving startup cannot silently disagree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlannedEngramPlacement {
+    pub requested: cuteafd_core::remote_arena::EngramPlacementMode,
+    pub resolved: cuteafd_core::remote_arena::ResolvedEngramPlacement,
+    pub pending_live_commit: bool,
+    pub status: String,
+    pub reason: String,
+}
+
+impl PlannedEngramPlacement {
+    pub fn from_decision(decision: &cuteafd_core::remote_arena::EngramPlacementDecision) -> Self {
+        let pending_live_commit =
+            decision.resolved == cuteafd_core::remote_arena::ResolvedEngramPlacement::Spark;
+        let status = if pending_live_commit {
+            "spark (pending live commit)".to_owned()
+        } else {
+            decision.resolved.as_str().to_owned()
+        };
+        Self {
+            requested: decision.requested,
+            resolved: decision.resolved,
+            pending_live_commit,
+            status,
+            reason: decision.reason.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PlanReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -316,6 +347,15 @@ pub struct PlanReport {
     pub pmul_artifact_bytes: BTreeMap<&'static str, cuteafd_ffi::pmul1x::ArtifactBytes>,
     pub fp8_prefill: Vec<fp8_prefill::Resolution>,
     pub mapped_placement: crate::formats::mapped_preload::MappedPlacement,
+    /// Offline V4.1 Engram placement decision (`None` for non-V4.1 or unlaid-out reports).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engram_placement: Option<PlannedEngramPlacement>,
+    /// Offline V4.1 Spark RemoteArena admission plan derived from shared `v41_spark_leftover_bytes`.
+    #[serde(skip)]
+    pub spark_remote_arena_plan: Option<cuteafd_core::remote_arena::SparkRemoteArenaPlan>,
+    /// Per-rank Spark leftover bytes fed into V4.1 RemoteArena planning.
+    #[serde(skip)]
+    pub spark_leftover_bytes: Option<Vec<u64>>,
     /// Coordinator-host admission including estimated owner bounds, separate from mapped-scale preload.
     pub host_budget_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1184,6 +1224,9 @@ pub(crate) fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::
         pmul_artifact_bytes: BTreeMap::new(),
         fp8_prefill: Vec::new(),
         mapped_placement: Default::default(),
+        engram_placement: None,
+        spark_remote_arena_plan: None,
+        spark_leftover_bytes: None,
         host_budget_bytes: 0,
         host_ledger: None,
         phase_ledger: None,
@@ -2123,6 +2166,13 @@ pub fn render(report: &PlanReport) -> String {
         let p = &report.mapped_placement;
         let _ = writeln!(out, "{}; scales {} bytes / cap {} bytes; host preload {} bytes / budget {} bytes ({})",
             p.label(), p.scale_bytes, p.cap_bytes, p.preloaded_bytes, p.host_budget_bytes, p.reason);
+    }
+    if let Some(engram) = &report.engram_placement {
+        let _ = writeln!(
+            out,
+            "engram     {} (requested {}; {})",
+            engram.status, engram.requested, engram.reason
+        );
     }
     if let Some(host) = &report.host_ledger {
         let _ = writeln!(out, "host       cache {} bytes; consumers {} bytes; reserve {} bytes; headroom {} bytes; shortfall {} bytes",

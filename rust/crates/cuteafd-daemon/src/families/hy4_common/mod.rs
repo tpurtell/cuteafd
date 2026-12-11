@@ -15,6 +15,21 @@ pub(crate) mod golden;
 pub(crate) mod native;
 pub(crate) mod weights;
 
+/// Tokens a launch serves: each of the `context_ranks` ranks a ContextSplit launch spreads the
+/// context over holds `max_pages` parity pages; any other placement keeps it on one rank (#483).
+pub(crate) fn served_context_tokens(max_pages: usize, context_ranks: usize) -> usize {
+    max_pages * context_ranks * cuteafd_loader::families::hy4_common::PAGE_ROWS
+}
+
+/// The served context fits the checkpoint and the engine's [`served_context_tokens`].
+pub(crate) fn ensure_served_context(context: usize, max_position: usize, capacity: usize) -> Result<()> {
+    ensure!(
+        context > 0 && context <= max_position && context <= capacity,
+        "Hy4 served context {context} outside admitted pool/checkpoint (capacity {capacity}, checkpoint {max_position})"
+    );
+    Ok(())
+}
+
 /// Loads one of the launch's KV programs, after checking that it was compiled for the record the
 /// launch stores there: a program for another record would read these bytes as its own.
 pub(crate) fn record_program<'a>(
@@ -179,6 +194,24 @@ pub(crate) fn validate_router_spec(spec: &ProgramSpec, hidden: u64, experts: u64
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn served_context_counts_every_context_split_rank() {
+        let p = 2048;
+        // ContextSplit over 2 ranks at max_pages = P serves 2*P*64 tokens.
+        let split = super::served_context_tokens(p, 2);
+        assert_eq!(split, 2 * p * 64);
+        assert!(super::ensure_served_context(split, 1 << 20, split).is_ok());
+        assert!(super::ensure_served_context(split + 1, 1 << 20, split).is_err());
+        // Layers or one rank: unchanged at P*64.
+        let single = super::served_context_tokens(p, 1);
+        assert_eq!(single, p * 64);
+        assert!(super::ensure_served_context(single, 1 << 20, single).is_ok());
+        assert!(super::ensure_served_context(single + 1, 1 << 20, single).is_err());
+        // The checkpoint bound and an empty context still refuse.
+        assert!(super::ensure_served_context(0, 1 << 20, split).is_err());
+        assert!(super::ensure_served_context(split, split - 1, split).is_err());
+    }
+
     use super::*;
     use serde_json::json;
     use std::collections::HashMap;

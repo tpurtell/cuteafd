@@ -654,11 +654,12 @@ fn native_e4m3_head_with_block_scales_classifies_and_admits_fp8_head() {
 #[test]
 fn missing_local_package_restricts_auto_to_zero_onboard_and_refuses_explicit_local() {
     let (dir, _) = mxfp4_snapshot();
-    // Valid PROGRAMS.json (native core programs present) without local Ergo W4A4 exports -> LocalPackage::Missing.
+    // Valid PROGRAMS.json (native core programs present) without local Ergo MXFP4 exports
+    // (neither the a8 nor the a4 set) -> LocalPackage::Missing.
     let empty_share = tempfile::tempdir().unwrap();
     let empty_manifest = testing::write_ergo_installed_inventory(empty_share.path());
     let mut manifest:serde_json::Value = serde_json::from_slice(&std::fs::read(&empty_manifest).unwrap()).unwrap();
-    manifest["programs"].as_array_mut().unwrap().retain(|p|!p["name"].as_str().is_some_and(|n|n.starts_with("ergo_mxfp4_bf16_")));
+    manifest["programs"].as_array_mut().unwrap().retain(|p|!p["name"].as_str().is_some_and(|n|n.starts_with("ergo_mxfp4_bf16_") || n.starts_with("ergo_mxfp4_a8_bf16_")));
     std::fs::write(&empty_manifest,serde_json::to_vec(&manifest).unwrap()).unwrap();
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
 
@@ -920,7 +921,9 @@ fn incompatible_fp8_ergo_manifest_activation_or_weights_is_refused() {
     let (dir, manifest) = mxfp4_snapshot();
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
     let valid: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
-    let name = "ergo_mxfp4_bf16_w2048_partials_bf16";
+    let default_program = cuteafd_ffi::ergo::expert_activations().program_name(
+        cuteafd_ffi::ergo::Mxfp4InputFormat::Bf16, 2048, cuteafd_ffi::ergo::PartialFormat::Bf16);
+    let name = default_program.as_str();
     let mut opts = with_cluster(2, 4, &manifest);
     opts.layout.as_mut().unwrap().context_tokens = 262_144;
     let mut auto_6 = with_cluster(2, 6, &manifest);
@@ -1335,7 +1338,10 @@ fn check_ergo_prefill_4096_rows(
     let (endpoint, rings) = crate::placement::families::ergo::spark_endpoint(
         &cfg,
         prefill,
-        crate::families::ergo::replies::ErgoPartialPolicy::from_formats(SparkReplyFormats::default()),
+        crate::families::ergo::replies::ErgoPartialPolicy::from_formats(
+            SparkReplyFormats::default(),
+            crate::families::ergo::NativeSparkFormat::Mxfp4,
+        ),
         64,
     )
     .unwrap();

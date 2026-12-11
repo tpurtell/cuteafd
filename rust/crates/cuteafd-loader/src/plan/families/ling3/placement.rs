@@ -26,8 +26,10 @@ pub(super) fn inventory(model: &Model, input: &PlanInput, gpus: usize, sparks: u
     let cfg = model.cfg();
     let tensors: Vec<(String, Vec<usize>, u64)> = checkpoint.tensors.iter()
         .map(|t| (t.meta.name.clone(), t.meta.shape.clone(), t.meta.byte_length)).collect();
+    // The runtime's own arena: fused MLA/KDA operands and the kv_b head split included.
     let targets = (0..gpus).map(|gpu| WeightArenaLayout::new(format!("ling3.r{gpu}.weights"),
-        weights::coordinator_tensors(cfg, &tensors, gpu, gpus, weights::target)?)).collect::<Result<Vec<_>>>()?;
+        weights::target_regions(cfg, &tensors, gpu, gpus)?.into_iter().map(|region| (region.name, region.bytes))))
+        .collect::<Result<Vec<_>>>()?;
     let (routed, next) = weights::routed_layers(cfg, &tensors, sparks, model.has_mtp())?;
     let mtp = match next {
         Some(experts) => {

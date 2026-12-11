@@ -575,7 +575,7 @@ fn preflight_shape(
         crate::shared::memory::budget::resident_weight_limit(), cuteafd_core::spark_reply::requested());
     let pushes = crate::shared::experts::rtx::push::PushPolicy::for_snapshot(&opened.checkpoint.snapshot)?
         != crate::shared::experts::rtx::push::PushPolicy::Mount;
-    let mut prepared = ProductionInput {
+    let input = ProductionInput {
         startup_probe_bytes: intake_probe_bytes,
         expert_usage: args.expert_usage_enabled()?,
         blas_head: crate::shared::target_head::TargetHead::configured().blas_head(
@@ -595,7 +595,11 @@ fn preflight_shape(
             headroom: serving.map_or(0, |(prefix, _)| prefix.host_cache_headroom_bytes) },
         spark_reply_formats: cuteafd_core::spark_reply::requested(),
         resident_weights, operation, budgets,
-    }.prepare()?;
+    };
+    #[cfg(feature = "bms-rht128-candidate")]
+    let mut prepared = input.prepare_bms_candidate()?;
+    #[cfg(not(feature = "bms-rht128-candidate"))]
+    let mut prepared = input.prepare()?;
     if pushes { prepared.use_push(); }
     let admitted = prepared.admit(request).with_context(|| format!(
         "MiMo shared placement; configured-Spark reservation contract {report}"))?;

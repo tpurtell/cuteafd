@@ -249,6 +249,138 @@ pub fn target(part: Part) -> bool {
     !matches!(part, Part::Routed { .. } | Part::Mtp | Part::MtpRouted { .. } | Part::Vision)
 }
 
+/// Which bytes of one header tensor a rank keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cut {
+    Whole,
+    /// Rows `rank * n / ranks ..` of the leading axis (KDA heads, FFN neurons).
+    Rows { rank: usize, ranks: usize },
+    /// The same byte window of every row (`o_proj`/`down_proj` K, 1-D vectors).
+    Cols { rank: usize, ranks: usize },
+}
+
+/// How one region of the runtime target arena is filled. Native FP8 bytes and
+/// their FP32 128x128 grids land unchanged; fused operands are adjacent
+/// placements of their members, never host copies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fill {
+    /// A header tensor, or this rank's [`Cut`] of it.
+    Tensor { name: String, cut: Cut },
+    /// MLA `w_qkv_a`: `q_a_proj` rows, `kv_a_proj_with_mqa` rows, then zero rows to
+    /// a whole 128-row block (`[q_lora + pad128(kv_lora + rope), hidden]` E4M3).
+    QkvA { q_a: String, kv_a: String, pad: usize },
+    /// The two FP32 grids of [`Fill::QkvA`], adjacent (`[q_lora/128 + ceil(576/128), hidden/128]`).
+    QkvAScale { q_a: String, kv_a: String },
+    /// KDA q|k|v depthwise taps widened BF16 -> F32 into the core's `[3 x channels, K]`.
+    Conv { members: [String; 3], cut: Cut },
+    /// MLA `kv_b_proj` split per head: `w_uk [H, 512, nope]`, `s_uk [H, 512, nope/64]`,
+    /// `w_uv [H, v, 512]`, `s_uv [H, v, 512/64]` (bytes unchanged, one grid entry per 64-wide tile).
+    KvB { weight: String, scale: String },
+}
+
+/// One named region of a rank's target arena.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Region {
+    pub name: String,
+    pub bytes: usize,
+    pub fill: Fill,
+}
+
+/// The four sub-extents of a [`Fill::KvB`] region, in order (each a 256-byte multiple).
+pub fn kv_b_split_bytes(cfg: &Ling3Config) -> [usize; 4] {
+    let (h, lat, nope, v) = (cfg.heads, cfg.kv_lora_rank, cfg.qk_nope_dim, cfg.v_head_dim);
+    [h * lat * nope, h * lat * (nope / 64) * 4, h * v * lat, h * v * (lat / 64) * 4]
+}
+
+/// Rows of the fused MLA `w_qkv_a` (`q_lora + pad128(kv_lora + rope)`).
+pub fn qkv_a_rows(cfg: &Ling3Config) -> usize {
+    cfg.q_lora_rank + (cfg.kv_lora_rank + cfg.qk_rope_dim).div_ceil(BLOCK) * BLOCK
+}
+
+/// Fused-region names of one layer's attention prefix `a` (`model.layers.{L}.attention`).
+pub fn qkv_a_name(a: &str) -> String { format!("{a}.qkv_a.weight") }
+pub fn qkv_a_scale_name(a: &str) -> String { format!("{a}.qkv_a.weight_scale_inv") }
+pub fn conv_name(a: &str) -> String { format!("{a}.conv.weight") }
+pub fn kv_b_name(a: &str) -> String { format!("{a}.kv_b_proj.split") }
+
+/// The split axis of a TP2-split tensor: output projections split their K (columns), every
+/// other split tensor its leading axis; 1-D vectors split their bytes.
+fn split_cut(name: &str, shape: &[usize], rank: usize, ranks: usize) -> Cut {
+    if shape.len() < 2 || name.contains(".o_proj.") || name.contains(".down_proj.") { Cut::Cols { rank, ranks } }
+    else { Cut::Rows { rank, ranks } }
+}
+
+/// The runtime target arena of coordinator `rank` of `ranks`, in checkpoint order with
+/// every fused operand at the position of its first member. Planned and served from
+/// this one list ([`crate::serving_capacity::WeightArenaLayout`] over `(name, bytes)`).
+pub fn target_regions(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], rank: usize, ranks: usize)
+    -> Result<Vec<Region>> {
+    ensure!(matches!(ranks, 1 | 2) && rank < ranks, "Ling target arena of rank {rank} of {ranks}");
+    let shape_of = |name: &str| tensors.iter().find(|(n, _, _)| n == name).map(|(_, shape, bytes)| (shape, *bytes))
+        .with_context(|| format!("Ling checkpoint lacks {name}"));
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, shape, bytes) in tensors {
+        let Some(part) = part(cfg, name) else { continue };
+        if !target(part) { continue; }
+        let Some(share) = share(cfg, part, name, ranks) else { continue };
+        if rank_bytes(share, *bytes, rank, ranks, name)? == 0 { continue; }
+        let attention = name.rsplit_once(".attention.").map(|(layer, _)| format!("{layer}.attention"));
+        let member = |stem: &str| name.ends_with(&format!(".attention.{stem}"));
+        let region = match (&attention, part) {
+            (Some(a), Part::Attention { .. }) if member("q_a_proj.weight") || member("kv_a_proj_with_mqa.weight") => {
+                let (q_a, kv_a) = (format!("{a}.q_a_proj.weight"), format!("{a}.kv_a_proj_with_mqa.weight"));
+                let (q_shape, _) = shape_of(&q_a)?;
+                let (kv_shape, _) = shape_of(&kv_a)?;
+                ensure!(q_shape[..] == [cfg.q_lora_rank, cfg.hidden]
+                    && kv_shape[..] == [cfg.kv_lora_rank + cfg.qk_rope_dim, cfg.hidden],
+                    "{a}: q_a {q_shape:?} / kv_a {kv_shape:?} differ from the config");
+                let pad = qkv_a_rows(cfg) - cfg.q_lora_rank - kv_shape[0];
+                Region { name: qkv_a_name(a), bytes: qkv_a_rows(cfg) * cfg.hidden, fill: Fill::QkvA { q_a, kv_a, pad } }
+            }
+            (Some(a), Part::Attention { .. })
+                if member("q_a_proj.weight_scale_inv") || member("kv_a_proj_with_mqa.weight_scale_inv") => {
+                let (q_a, kv_a) = (format!("{a}.q_a_proj.weight_scale_inv"), format!("{a}.kv_a_proj_with_mqa.weight_scale_inv"));
+                let bytes = shape_of(&q_a)?.1 + shape_of(&kv_a)?.1;
+                Region { name: qkv_a_scale_name(a), bytes: usize::try_from(bytes)?, fill: Fill::QkvAScale { q_a, kv_a } }
+            }
+            (Some(a), Part::Attention { .. }) if ["q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight"].iter().any(|m| member(m)) => {
+                let members = ["q", "k", "v"].map(|m| format!("{a}.{m}_conv1d.weight"));
+                let mut channels = 0;
+                for member in &members {
+                    let (shape, _) = shape_of(member)?;
+                    ensure!(shape.len() == 3 && shape[1] == 1 && shape[2] == cfg.conv_kernel && shape[0] % ranks == 0,
+                        "{member}: {shape:?} is not a depthwise [channels, 1, {}] filter", cfg.conv_kernel);
+                    channels += shape[0] / ranks;
+                }
+                let cut = if ranks == 1 { Cut::Whole } else { Cut::Rows { rank, ranks } };
+                Region { name: conv_name(a), bytes: channels * cfg.conv_kernel * 4, fill: Fill::Conv { members, cut } }
+            }
+            (Some(a), Part::Attention { .. }) if member("kv_b_proj.weight") || member("kv_b_proj.weight_scale_inv") => {
+                let (weight, scale) = (format!("{a}.kv_b_proj.weight"), format!("{a}.kv_b_proj.weight_scale_inv"));
+                let (shape, _) = shape_of(&weight)?;
+                ensure!(shape[..] == [cfg.heads * (cfg.qk_nope_dim + cfg.v_head_dim), cfg.kv_lora_rank]
+                    && cfg.qk_nope_dim % 64 == 0 && cfg.kv_lora_rank % BLOCK == 0,
+                    "{weight}: {shape:?} differs from the per-head nope|v split");
+                Region { name: kv_b_name(a), bytes: kv_b_split_bytes(cfg).iter().sum(), fill: Fill::KvB { weight, scale } }
+            }
+            _ => {
+                let cut = match share {
+                    Share::Split => split_cut(name, shape, rank, ranks),
+                    Share::Whole(_) | Share::Replicated => Cut::Whole,
+                };
+                if let Cut::Rows { .. } = cut {
+                    ensure!(shape[0] % ranks == 0, "{name}: {shape:?} rows do not split over {ranks} ranks");
+                }
+                Region { name: name.clone(), bytes: usize::try_from(rank_bytes(share, *bytes, rank, ranks, name)?)?,
+                    fill: Fill::Tensor { name: name.clone(), cut } }
+            }
+        };
+        if seen.insert(region.name.clone()) { out.push(region); }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,6 +455,70 @@ mod tests {
             if [1, 2, 5].contains(&world) { assert_eq!(low, high); }
         }
         assert_eq!(cuteafd_core::tp_units::LayerShard::new(1280, BLOCK, 4, 4, 0).unwrap().width, 384);
+    }
+
+    /// Headers of one KDA layer (0) and one MLA layer (7) of the release shapes.
+    fn attention_headers(cfg: &Ling3Config) -> Vec<(String, Vec<usize>, u64)> {
+        let fp8 = |name: &str, n: usize, k: usize| [(format!("{name}.weight"), vec![n, k], (n * k) as u64),
+            (format!("{name}.weight_scale_inv"), vec![n.div_ceil(128), k / 128], (n.div_ceil(128) * (k / 128) * 4) as u64)];
+        let (h, d) = (cfg.hidden, cfg.kda_width());
+        let mut out = vec![];
+        let a = "model.layers.0.attention";
+        for proj in ["q_proj", "k_proj", "v_proj", "f_proj", "g_proj"] { out.extend(fp8(&format!("{a}.{proj}"), d, h)); }
+        out.extend(fp8(&format!("{a}.o_proj"), h, d));
+        for conv in ["q_conv1d", "k_conv1d", "v_conv1d"] { out.push((format!("{a}.{conv}.weight"), vec![d, 1, 4], (d * 8) as u64)); }
+        out.push((format!("{a}.A_log"), vec![64], 256));
+        out.push((format!("{a}.dt_bias"), vec![d], (d * 4) as u64));
+        let m = "model.layers.7.attention";
+        out.extend(fp8(&format!("{m}.kv_a_proj_with_mqa"), 576, h));
+        out.extend(fp8(&format!("{m}.kv_b_proj"), 64 * 256, 512));
+        out.extend(fp8(&format!("{m}.q_a_proj"), 1536, h));
+        out.push((format!("{m}.g_proj.weight"), vec![64, h], (64 * h * 2) as u64));
+        out
+    }
+
+    /// Fused regions sit at their first member and carry the kernels' exact extents;
+    /// the arena extent is the planner's (`WeightArenaLayout` over the same list).
+    #[test]
+    fn target_regions_fuse_qkv_a_conv_and_kv_b_and_split_by_share() {
+        let cfg = cfg();
+        let headers = attention_headers(&cfg);
+        let one = target_regions(&cfg, &headers, 0, 1).unwrap();
+        let names: Vec<&str> = one.iter().map(|r| r.name.as_str()).collect();
+        let conv = conv_name("model.layers.0.attention");
+        let qkv_a = qkv_a_name("model.layers.7.attention");
+        let at = |name: &str| names.iter().position(|n| *n == name).unwrap();
+        // Checkpoint order, fused regions where their first member was.
+        assert!(at("model.layers.0.attention.o_proj.weight_scale_inv") < at(&conv));
+        assert!(at(&conv) < at("model.layers.0.attention.A_log"));
+        // kv_a (the first fused member) precedes kv_b and q_a in these headers.
+        assert!(at(&qkv_a) < at(&qkv_a_scale_name("model.layers.7.attention"))
+            && at(&qkv_a_scale_name("model.layers.7.attention")) < at(&kv_b_name("model.layers.7.attention")));
+        let region = |name: &str| one.iter().find(|r| r.name == name).unwrap();
+        // w_qkv_a [2176, 4096] (q_a 1536 + kv_a 576 + 64 zero rows), grid [17, 32].
+        assert_eq!(region(&qkv_a).bytes, 2176 * 4096);
+        assert_eq!(region(&qkv_a).fill, Fill::QkvA { q_a: "model.layers.7.attention.q_a_proj.weight".into(),
+            kv_a: "model.layers.7.attention.kv_a_proj_with_mqa.weight".into(), pad: 64 });
+        assert_eq!(region(&qkv_a_scale_name("model.layers.7.attention")).bytes, 17 * 32 * 4);
+        // conv F32 [3 x 8192, 4]; kv_b uk|s_uk|uv|s_uv.
+        assert_eq!(region(&conv).bytes, 3 * 8192 * 4 * 4);
+        assert_eq!(kv_b_split_bytes(&cfg), [64 * 512 * 128, 64 * 512 * 2 * 4, 64 * 128 * 512, 64 * 128 * 8 * 4]);
+        assert!(names.iter().all(|n| !n.contains("q_conv1d") && !n.contains("kv_b_proj.weight") && !n.contains("q_a_proj")));
+        // TP2: KDA rows halve, o_proj splits its K bytes, MLA layer 7 stays whole on rank 0.
+        let pair = [target_regions(&cfg, &headers, 0, 2).unwrap(), target_regions(&cfg, &headers, 1, 2).unwrap()];
+        let find = |rank: usize, name: &str| pair[rank].iter().find(|r| r.name == name).cloned();
+        let q = find(1, "model.layers.0.attention.q_proj.weight").unwrap();
+        assert_eq!((q.bytes, q.fill), (4096 * 4096, Fill::Tensor { name: q.name.clone(), cut: Cut::Rows { rank: 1, ranks: 2 } }));
+        assert_eq!(find(0, "model.layers.0.attention.o_proj.weight").unwrap().fill,
+            Fill::Tensor { name: "model.layers.0.attention.o_proj.weight".into(), cut: Cut::Cols { rank: 0, ranks: 2 } });
+        assert_eq!(find(1, "model.layers.0.attention.dt_bias").unwrap().bytes, 4096 * 4);
+        assert_eq!(find(0, &conv).unwrap().bytes, 3 * 4096 * 4 * 4);
+        assert!(find(0, &qkv_a).is_some() && find(1, &qkv_a).is_none());
+        // The extent the planner charges is the extent the runtime mounts.
+        let layout = crate::serving_capacity::WeightArenaLayout::new("t", one.iter().map(|r| (r.name.clone(), r.bytes))).unwrap();
+        let mut packed = Packed::default();
+        for r in &one { packed.push(r.bytes as u64); }
+        assert_eq!(layout.bytes() as u64, packed.bytes());
     }
 
     #[test]

@@ -36,7 +36,7 @@ QUALIFICATION = {"lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
                  "qwen4-35b-a3b-fp8-1rtx-6spark.config",
                  "inkling2-mxfp8-min.config", "inkling2-mxfp8-max.config",
                  "inkling2-nvfp4-min.config", "inkling2-exl3-min.config", "inkling2-exl3-max.config",
-                 "inkling2-mini-1x-rtx.config",
+                 "inkling2-mini-1x-rtx.config", "inkling2-mini-bms-qual.config",
                  "hy4-flash-exl3-k4-mc-min.config", "hy4-flash-exl3-k4-mc-max.config",
                  "hy4-flash-exl3-k4-mc-k8-max.config", "hy4-flash-exl3-k4-mc-k6-max.config",
                  "hy4-flash-exl3-k4-mc-fp8-max.config", "hy4-flash-exl3-k4-mc-1rtx-1spark.config",
@@ -1416,7 +1416,7 @@ def test_qwen4_moe_draft_configs_are_private_v9_and_unlisted_in_matrix() -> None
         assert values["CORE_VIEW"] == "original"
         assert values["GQA_KV_CACHE"] == "fp8"
         assert values["DECODE_GRAPHS"] == "off"
-        # The default path: auto resolves to native MTP when the checkpoint ships MTP layers (#551).
+        # The default path: DFlash2 on the qualified 1 RTX layout, the planner's auto elsewhere (#551).
         assert "SPECULATOR" not in values, name
         assert values["VISION"] == "off" and values["AUDIO"] == "off"
         assert values["EMBEDDING"] == "gpu"

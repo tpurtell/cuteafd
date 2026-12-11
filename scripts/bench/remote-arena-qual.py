@@ -1,10 +1,23 @@
 #!/usr/bin/env python3
-"""Real-model 6-Spark hardware qualification harness for RemoteArena (G2-G4, #407 / RFC #425 R2).
+"""Real-model hardware qualification harness for RemoteArena (G2-G6, #407 / #570 / RFC #425 R2).
 
-Qualifies live serving of Remote Engram (`ENGRAM_PLACEMENT=spark`, SparkNest host-push and
-coordinator RDMA_WRITE fallback) and Spark HostCache (`HOST_CACHE_PLACEMENT=spark`, GPUDirect
-dma-buf spill & exact prefix restore), plus fail-closed placement refusal and unconditional
-container / pinned-RAM teardown hygiene.
+Qualifies live serving of Remote Engram (`ENGRAM_PLACEMENT=spark|auto`, SparkNest host-push and
+coordinator RDMA_WRITE fallback across FP8 and StridedPLE on qualified 1x/2x RTX + 4x Spark
+topologies) and Spark HostCache (`HOST_CACHE_PLACEMENT=spark`, GPUDirect dma-buf spill & exact
+prefix restore), plus:
+  - G2 (`g2-fidelity`): Standard-tier fidelity `verdict()` (KL == 0 vs local), `spec_lossless_set`,
+    `cache_exact`, greedy byte-exactness, and `other_bytes == 0`.
+  - G3 (`g3-perf`): 21-pair balanced ABBA/alternating 8K prefill A/B + 32K A/A power sizing +
+    C1/C8/C16 decode (`>= 0.95x` stop bar, zero steady-state graph captures, mean log difference,
+    paired t 95% CI, explicit `"not settled"` on unclear/confounded windows, text-mismatch refusal).
+  - G4 (`g4-interference`): Concurrent prefill burst + active decode (`<= 50 us/rank` decode READ
+    latency, `< 2%` Spark CPU delta, `<= 5%` MoE TPOT p99 regression, `/v1/thermal` snapshots).
+  - G5 (`g5-fault`): (a) mid-burst Spark kill (`#408` drain `<= 500 ms` + local `MappedTable`
+    failover + zero hung requests); (b) real Spark memory-occupancy refusal under
+    `ENGRAM_PLACEMENT=auto` (`CUTEAFD_WIP_CARGO_FEATURES=dev-engram-auto-candidate`, ZERO test-only
+    refusal hooks) with strict 4-transition `#1715` receipt verification.
+  - G6 (`g6-accounting`): Exact coordinator GPU/host + Spark `other_bytes == 0`, zero retained
+    Engram bytes after shutdown/fallback, and `RemoteArenaTelemetryGuard` owner reconciliation.
 
 Locked G0 hardware defaults (#460):
   - `EngineConfig.max_inflight_write_bytes = unbounded` (`None`)
@@ -15,7 +28,7 @@ Hardware leases are NEVER auto-acquired by this script; wrap real hardware runs 
     peerswarm resource exec --locks <canonical-locks> --max-run 3600 -- \\
         python3 scripts/bench/remote-arena-qual.py \\
             --config cuteafd.config --wip <slot> --nonce-seed <seed> \\
-            --stages g2-engram,g3-hostcache,g4-hygiene --output-dir <dir>
+            --stages g2-g6 --output-dir <dir>
 
 Use `--dry-run` to inspect the exact planned launch commands, env wiring, seed provenance,
 and stage plan without touching Docker, SSH, or GPUs.
@@ -24,25 +37,36 @@ and stage plan without touching Docker, SSH, or GPUs.
 from __future__ import annotations
 
 import argparse
+import codecs
+import concurrent.futures
 from dataclasses import asdict, dataclass, field
 import datetime
+import errno
+import functools
 import hashlib
 import http.client
+import io
 import ipaddress
 import json
 import math
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
+import select
 import shlex
+import shutil
 import signal
+import socket
 import statistics
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import traceback
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -50,13 +74,168 @@ import urllib.request
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 SCHEMA_VERSION = 1
-VALID_STAGES: tuple[str, ...] = ("g2-engram", "g3-hostcache", "g4-hygiene")
+LEGACY_STAGES: tuple[str, ...] = ("g2-engram", "g3-hostcache", "g4-hygiene")
+ENGRAM_QUAL_STAGES: tuple[str, ...] = (
+    "g2-fidelity",
+    "g3-perf",
+    "g4-interference",
+    "g5-fault",
+    "g6-accounting",
+)
+VALID_STAGES: tuple[str, ...] = (*LEGACY_STAGES, *ENGRAM_QUAL_STAGES)
+STAGE_ALIASES: dict[str, tuple[str, ...]] = {
+    "all": LEGACY_STAGES,
+    "g2-g6": ENGRAM_QUAL_STAGES,
+    "engram-qual": ENGRAM_QUAL_STAGES,
+    "full": VALID_STAGES,
+}
 VALID_ENGRAM_FILLS: tuple[str, ...] = ("sparknest", "rdma", "both")
+VALID_ENGRAM_ENCODINGS: tuple[str, ...] = ("fp8", "strided-ple")
 VALID_PLACEMENT_MODES: tuple[str, ...] = ("auto", "local", "spark")
+G3_PERF_ATOMIC_MODES: tuple[str, ...] = ("ab-8k", "aa-32k", "ab-32k", "decode")
+VALID_G3_PERF_MODES: tuple[str, ...] = (*G3_PERF_ATOMIC_MODES, "all")
+VALID_G3_PAIR_ORDERS: tuple[str, ...] = ("abba", "alternating")
+VALID_G5_SUBTESTS: tuple[str, ...] = ("kill", "memory-refusal", "both")
+
+DEV_ENGRAM_AUTO_CANDIDATE_FEATURE = "dev-engram-auto-candidate"
+WIP_CARGO_FEATURE_RE = re.compile(r"^(?:jemalloc|dev-[a-z0-9-]+)$")
+
+# Forbidden test-only refusal hooks / fault-injection switches that MUST NEVER be used for G5(b).
+FORBIDDEN_SYNTHETIC_REFUSAL_HOOKS: tuple[str, ...] = (
+    "dev-fault-hooks",
+    "CUTEAFD_TEST_FORCE_ENGRAM_DECLINE",
+    "CUTEAFD_INJECT_ENGRAM_DECLINE",
+    "CUTEAFD_FAULT_INJECT",
+    "CUTEAFD_MOCK_ENGRAM_REFUSAL",
+    "force_engram_decline",
+    "inject_engram_refusal",
+)
+
+# Qualified (rtx_count, spark_count) cells for Item #570 RFC #425 G2-G6 qualification.
+QUALIFIED_ENGRAM_TOPOLOGIES: tuple[tuple[int, int], ...] = (
+    (1, 4),
+    (2, 4),
+)
 
 OWNER_REMOTE_ARENA_ENGRAM = "remote-arena/engram"
 OWNER_REMOTE_ARENA_KV = "remote-arena/kv"
 OWNER_REMOTE_ARENA_REGISTRATION = "remote-arena/registration"
+OWNER_V41_ENGRAM_ROW_CACHE = "v41/engram-row-cache"
+OWNER_V41_ENGRAM_UNCACHED_SCRATCH = "v41/engram-uncached-scratch"
+
+ENGRAM_FP8_ROW_BYTES = 264  # rust/crates/cuteafd-core/src/remote_arena.rs: 256 weight + 8 UE8M0 scale
+ENGRAM_NVFP4_ROW_BYTES = 144  # rust/crates/cuteafd-core/src/remote_arena.rs: 128 weight + 16 E4M3 scale
+# Verified against:
+#   - rust/crates/cuteafd-core/src/remote_arena.rs (ENGRAM_FP8_ROW_BYTES=264, ENGRAM_NVFP4_ROW_BYTES=144)
+#   - rust/crates/cuteafd-loader/src/families/deepseek_v41/v41_config.rs (fp8_row_interleaved_v1: 256+8=264)
+#   - rust/crates/cuteafd-loader/src/families/deepseek_v41/v41_catalog.rs (engram_row_bytes -> 264 for strided)
+#   - rust/crates/cuteafd-loader/src/families/deepseek_v41/engram_prefetch.rs (EngramTable::new_strided -> 264)
+#   - rust/crates/cuteafd-loader/src/push_load/builder/engram.rs (strided=[rows,264], fp8=(256,8), nvfp4=(128,16))
+# Full known row-byte table across all V4.1 encodings; CLI/qualification gates intentionally
+# restrict to VALID_ENGRAM_ENCODINGS (the RFC #425 qualified subset; nvfp4 stays Local/unqualified).
+ENGRAM_ENCODING_ROW_BYTES: dict[str, int] = {
+    "fp8": ENGRAM_FP8_ROW_BYTES,
+    "strided-ple": ENGRAM_FP8_ROW_BYTES,
+    "nvfp4": ENGRAM_NVFP4_ROW_BYTES,
+}
+assert set(VALID_ENGRAM_ENCODINGS).issubset(ENGRAM_ENCODING_ROW_BYTES)
+REMOTE_ARENA_THP_BYTES = 2 * 1024 * 1024
+
+# RFC #425 R2 / Item #570 G2-G6 budget constants.
+G3_DEFAULT_8K_PAIRS = 21  # per 2026-11-30 A/A power analysis (95% upper bound for 5% effect, 80% power)
+G3_DEFAULT_32K_AA_LAUNCHES = 9
+G3_DEFAULT_DECODE_CONCURRENCIES: tuple[int, ...] = (1, 8, 16)
+G3_STOP_BAR_RATIO = 0.95  # spark / local >= 0.95x on settled cells
+G4_MAX_DECODE_READ_US_PER_RANK = 50.0  # <= 50 us/rank under prefill burst
+G4_MAX_SPARK_CPU_DELTA_PCT = 2.0  # strict < 2% Spark worker CPU delta
+G4_MAX_MOE_TPOT_P99_REGRESSION_PCT = 5.0  # <= 5% MoE decode TPOT p99 regression
+G5_MAX_DRAIN_MS = 500.0  # #408 drain <= 500 ms
+G5_DEFAULT_OCCUPY_GIB = 80.0
+G5_DEFAULT_OCCUPY_SAFETY_FLOOR_GIB = 16.0
+G5_MIN_OCCUPY_SAFETY_FLOOR_GIB = 8.0
+G5_DEFAULT_PRE_STAGE_HEADROOM_GIB = 74.0  # preserves >= 74 GiB before routed-expert admit_worker_peak on 128 GiB Sparks
+G5_DEFAULT_OCCUPY_TTL_S = 600
+G5_MAX_OCCUPY_TTL_S = 1800
+G5_OCCUPIER_READY_TIMEOUT_S = 60.0  # base readiness timeout; scaled by occupy_gib via g5_occupier_ready_timeout_s()
+G5_OCCUPIER_READY_PER_GIB_S = 2.0  # additional readiness allowance per GiB faulted on Spark hardware
+G5B_POST_PROBE_BARRIER_ENV = "CUTEAFD_TEST_POST_PROBE_BARRIER_DIR"
+G5B_POST_PROBE_BARRIER_MARKER = "== waiting for post-probe barrier acknowledgment =="
+G5B_WORKER_START_MARKERS: tuple[str, ...] = (
+    "== starting native Spark experts ==",
+    "== starting native RTX coordinator ==",
+)
+G5B_POST_PROBE_LAUNCH_TRIGGERS: tuple[str, ...] = (
+    G5B_POST_PROBE_BARRIER_MARKER,
+    *G5B_WORKER_START_MARKERS,
+)
+G5B_WORKER_EXPERT_LOAD_MARKERS: tuple[str, ...] = (
+    "Spark native push rank joined",
+    "Spark native push committed; publishing ready rank arena",
+    "Spark native planes push rank joining load group",
+    "Spark native planes push committed; publishing ready rank arena",
+    "Spark push rank joining load group",
+    "Qwen4 MoE Spark push rank joining load group",
+    "FP8 expert layer resident",
+    "native expert layer loaded",
+    "compressed EXL3 expert layer loaded",
+    "released load-time pinned upload staging",
+)
+G6_DEFAULT_CENSUS_TOLERANCE_MIB = 16.0  # <= 16 MiB census tolerance
+
+# Families whose prefix-cache partial/fresh-continuation restore uses documented bounded-replay
+# approximation (AGENTS.md: DeepSeek V4.1 Encoder SWA Bounded Replay §3.2.2) and whose `baseline.rs`
+# `cache_exact` check therefore legitimately reports `status="info"` when whole-prompt and whole-turn
+# restores pass byte-identically (`exact(2)`) and ONLY `continuation_covered` is False.
+# Exact families MUST continue to require `status="pass"`.
+APPROXIMATE_PREFIX_REPLAY_FAMILIES: frozenset[str] = frozenset({"deepseek_v41"})
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_G5A_EXPLICIT_FAULT_LINE_TOKENS: tuple[str, ...] = (
+    "failing over explicitly to local mappedtable",
+    "spark remotearena engram read failed",
+    "spark remotearena engram read unavailable",
+    "remotearena terminal failure",
+    "remotearena dma quiescence",
+    "remotearena work completion error",
+    "remotearena ib_drain_sq",
+    "fail_and_drain",
+    "drain_qp",
+    "ib_drain_sq",
+    "drain_elapsed",
+    "health::record_failure",
+    "process-terminal",
+    "native target worker stopped",
+    "expert receive failed",
+    "expert waves abandoned",
+    "spark exchange:",
+)
+_G5A_REMOTE_ARENA_FAULT_QUALIFIERS: tuple[str, ...] = (
+    "fail",
+    "error",
+    "terminal",
+    "drain",
+    "quiesc",
+    "timeout",
+    "disconnect",
+    "unavailable",
+    "broken",
+    "mid-burst",
+)
+_G5A_HEALTH_TERMINAL_REASONS: tuple[str, ...] = (
+    "remotearena terminal failure",
+    "health::record_failure",
+    "expert receive failed",
+    "expert waves abandoned",
+    "spark exchange",
+    "scheduler stopped",
+    "native tp roce",
+    "expert dispatch failed",
+    "expert response failed",
+    "expert session teardown failed",
+)
+_G5A_SUBSEC_ISO_TS_RE = re.compile(
+    r"(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3,9}(?:Z|[+-]\d{2}:\d{2}))"
+)
 
 LOCKED_RDMA_DEFAULTS: dict[str, Any] = {
     "max_inflight_write_bytes": "unbounded",
@@ -98,6 +277,11 @@ PRIOR_ARTIFACTS: tuple[str, ...] = (
     "g2-engram.json",
     "g3-hostcache.json",
     "g4-hygiene.json",
+    "g2-fidelity.json",
+    "g3-perf.json",
+    "g4-interference.json",
+    "g5-fault.json",
+    "g6-accounting.json",
     "REPORT.md",
     "SHA256SUMS",
 )
@@ -235,6 +419,8 @@ class ClusterTopology:
     api_key_file: str | None
     host_cache_bytes: str
     spark_override_set_pairs: list[tuple[str, str]] = field(default_factory=list)
+    console_secret_file: str | None = None
+    base_url_overridden: bool = False
 
 
 @dataclass(frozen=True)
@@ -309,6 +495,16 @@ class QualPlan:
     memory_leak_tolerance_bytes: int = 0
     host_cache_placement_supported: bool = False
     host_cache_placement_detail: str = ""
+    engram_encoding: str = "fp8"
+    wip_cargo_features: str | None = None
+    candidate_auto: bool = False
+    topology_summary: dict[str, Any] = field(default_factory=dict)
+    g2_fidelity_arms: list[ArmSpec] = field(default_factory=list)
+    g2_max_kl_delta: float = 0.0
+    g3_perf_plan: dict[str, Any] = field(default_factory=dict)
+    g4_interference_plan: dict[str, Any] = field(default_factory=dict)
+    g5_fault_plan: dict[str, Any] = field(default_factory=dict)
+    g6_accounting_plan: dict[str, Any] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -353,6 +549,64 @@ def normalize_base_url(addr: str) -> str:
     if host in ("0.0.0.0", "", "::", "[::]"):
         host = "127.0.0.1"
     return f"http://{host}:{port}"
+
+
+def _canonical_http_origin(url: str) -> tuple[str, str, int] | None:
+    """Returns `(scheme, canonical_host, port)` for an http(s) URL, or None if malformed."""
+    try:
+        parsed = urllib.parse.urlsplit(url.strip())
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    try:
+        host = str(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    return (scheme, host, port)
+
+
+def is_loopback_base_url(url: str) -> bool:
+    """Returns True strictly when `url` is an http(s) URL targeting a loopback address."""
+    origin = _canonical_http_origin(url)
+    if origin is None:
+        return False
+    _scheme, host, _port = origin
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def is_local_managed_base_url(
+    base_url: str | None,
+    *,
+    managed_base_url: str | None = None,
+    base_url_overridden: bool = False,
+) -> bool:
+    """Returns True strictly when `base_url` targets the known local managed loopback deployment."""
+    if not base_url or base_url_overridden:
+        return False
+    if not is_loopback_base_url(base_url):
+        return False
+    if managed_base_url is not None:
+        if not is_loopback_base_url(managed_base_url):
+            return False
+        if _canonical_http_origin(base_url) != _canonical_http_origin(managed_base_url):
+            return False
+    return True
 
 
 def _validate_ipv4(value: str, *, context: str) -> str:
@@ -421,7 +675,12 @@ def extract_topology(
         raise ValueError(f"MODEL_ID must be a Hugging Face repo ID (`org/model`), got {model_id!r}")
     model_revision = (model_revision_override or config.get("MODEL_REVISION") or "").strip()
     addr = (config.get("ADDR") or "0.0.0.0:8000").strip()
+    local_base_url = normalize_base_url(addr)
     base_url = normalize_base_url(base_url_override or addr)
+    base_url_overridden = (
+        base_url_override is not None
+        and _canonical_http_origin(base_url) != _canonical_http_origin(local_base_url)
+    )
     port_raw = (config.get("EXPERT_PORT") or "19441").strip()
     if not port_raw.isdigit() or not (1 <= int(port_raw) <= 65535):
         raise ValueError(f"invalid EXPERT_PORT {port_raw!r}")
@@ -562,6 +821,7 @@ def extract_topology(
                         spark_override_set_pairs.append((f"SPARK_{idx}_LANE_B", ""))
 
     api_key_file = (config.get("API_KEY_FILE") or "").strip() or None
+    console_secret_file = (config.get("CONSOLE_SECRET_FILE") or "").strip() or None
     host_cache_bytes = (config.get("HOST_CACHE_BYTES") or "auto").strip()
 
     return ClusterTopology(
@@ -580,6 +840,8 @@ def extract_topology(
         api_key_file=api_key_file,
         host_cache_bytes=host_cache_bytes,
         spark_override_set_pairs=spark_override_set_pairs,
+        console_secret_file=console_secret_file,
+        base_url_overridden=base_url_overridden,
     )
 
 
@@ -663,23 +925,476 @@ def check_enclosing_lease(required_locks: Sequence[str], env: Mapping[str, str] 
 
 
 def parse_stages(stages_csv: str) -> list[str]:
-    """Parses and validates `--stages` (`all` or comma-separated subset of g2-engram,g3-hostcache,g4-hygiene)."""
+    """Parses and validates `--stages` (`all`, `g2-g6`, `engram-qual`, `full`, or comma-separated subset)."""
     raw = stages_csv.strip()
     if not raw:
         raise ValueError("--stages cannot be empty")
-    if raw == "all":
-        return list(VALID_STAGES)
+    if raw in STAGE_ALIASES:
+        return list(STAGE_ALIASES[raw])
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     if not parts:
         raise ValueError("--stages must name at least one stage")
-    unknown = [p for p in parts if p not in VALID_STAGES]
-    if unknown:
+    expanded: list[str] = []
+    for part in parts:
+        if part in STAGE_ALIASES:
+            expanded.extend(STAGE_ALIASES[part])
+        elif part in VALID_STAGES:
+            expanded.append(part)
+        else:
+            raise ValueError(
+                f"unknown stage(s) {[part]}; expected one of {sorted(STAGE_ALIASES)} "
+                f"or comma-separated subset of {list(VALID_STAGES)}"
+            )
+    if len(set(expanded)) != len(expanded):
+        raise ValueError(f"duplicate stage(s) in --stages: {expanded}")
+    return expanded
+
+
+def validate_wip_cargo_features(raw: str | None, *, forbid_fault_hooks: bool = False) -> str | None:
+    """Validates CUTEAFD_WIP_CARGO_FEATURES against wip.sh's allowlist (`jemalloc` or `dev-[a-z0-9-]+`)."""
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    tokens = [tok.strip() for tok in cleaned.split(",")]
+    if any(not tok for tok in tokens):
+        raise ValueError(f"invalid --wip-cargo-features {raw!r}: empty feature token")
+    for tok in tokens:
+        if not WIP_CARGO_FEATURE_RE.fullmatch(tok):
+            raise ValueError(
+                f"invalid --wip-cargo-features token {tok!r}; expected 'jemalloc' or 'dev-[a-z0-9-]+'"
+            )
+        if forbid_fault_hooks and tok in FORBIDDEN_SYNTHETIC_REFUSAL_HOOKS:
+            raise ValueError(
+                f"forbidden synthetic refusal hook feature {tok!r}: G5(b) requires real Spark memory pressure"
+            )
+    if len(set(tokens)) != len(tokens):
+        raise ValueError(f"duplicate feature in --wip-cargo-features: {tokens}")
+    return ",".join(tokens)
+
+
+def parse_g3_perf_modes(raw: str) -> list[str]:
+    """Parses `--g3-perf-mode` (`all` or comma-separated subset of ab-8k, aa-32k, ab-32k, decode), deduplicating in order."""
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("--g3-perf-mode cannot be empty")
+    tokens = [tok.strip() for tok in cleaned.split(",")]
+    if any(not tok for tok in tokens):
+        raise ValueError(f"invalid --g3-perf-mode {raw!r}: empty mode token")
+    invalid = [tok for tok in tokens if tok not in VALID_G3_PERF_MODES]
+    if invalid:
         raise ValueError(
-            f"unknown stage(s) {unknown}; expected 'all' or comma-separated subset of {list(VALID_STAGES)}"
+            f"unknown --g3-perf-mode token(s) {invalid}; expected 'all' or comma-separated subset of "
+            f"{list(G3_PERF_ATOMIC_MODES)}"
         )
-    if len(set(parts)) != len(parts):
-        raise ValueError(f"duplicate stage(s) in --stages: {parts}")
-    return parts
+    modes: list[str] = []
+    for tok in tokens:
+        expanded = G3_PERF_ATOMIC_MODES if tok == "all" else (tok,)
+        for item in expanded:
+            if item not in modes:
+                modes.append(item)
+    return modes
+
+
+def parse_decode_concurrencies(raw: str) -> list[int]:
+    """Parses comma-separated decode concurrency widths (e.g. '1,8,16')."""
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("--g3-decode-concurrencies cannot be empty")
+    values: list[int] = []
+    for tok in cleaned.split(","):
+        tok = tok.strip()
+        if not tok.isdigit() or int(tok) < 1:
+            raise ValueError(
+                f"invalid concurrency {tok!r} in --g3-decode-concurrencies={raw!r}; expected positive integers"
+            )
+        val = int(tok)
+        if val in values:
+            raise ValueError(f"duplicate concurrency {val} in --g3-decode-concurrencies={raw!r}")
+        values.append(val)
+    return values
+
+
+@functools.lru_cache(maxsize=32)
+def expected_v41_engram_bytes_per_rank(spark_count: int, encoding: str = "fp8") -> int | None:
+    """Computes exact 2 MiB THP-aligned per-rank Engram arena bytes matching EngramColumnMap::for_v41.
+
+    Row widths follow `cuteafd_core::remote_arena` and `cuteafd_loader::families::deepseek_v41`:
+      - `fp8`: paired FP8 weight (256 B) + UE8M0 scale (8 B) = 264 B/row (`ENGRAM_FP8_ROW_BYTES`)
+      - `strided-ple`: `fp8_row_interleaved_v1` opaque U8 rows `[weight(256)|scale(8)]` = 264 B/row
+      - `nvfp4`: paired NVFP4 weight (128 B) + E4M3 scale (16 B) = 144 B/row (`ENGRAM_NVFP4_ROW_BYTES`)
+    """
+    if spark_count <= 0:
+        return None
+    row_bytes = ENGRAM_ENCODING_ROW_BYTES.get(encoding)
+    if row_bytes is None:
+        raise ValueError(
+            f"unsupported Engram encoding {encoding!r}; expected one of {list(ENGRAM_ENCODING_ROW_BYTES)}"
+        )
+
+    def _is_prime(n: int) -> bool:
+        if n < 2 or n % 2 == 0:
+            return n == 2
+        d = 3
+        while d * d <= n:
+            if n % d == 0:
+                return False
+            d += 2
+        return True
+
+    cand = 16_000_000
+    cols: list[tuple[int, int, int]] = []
+    for layer in range(2):
+        for col in range(24):
+            cand += 1
+            while not _is_prime(cand):
+                cand += 1
+            cols.append((cand * row_bytes, layer, col))
+    # LPT assignment tie-broken deterministically by (layer, col), matching remote_arena.rs.
+    cols.sort(key=lambda item: (-item[0], item[1], item[2]))
+    loads = [0] * spark_count
+    for col_bytes, _, _ in cols:
+        rank = min(range(spark_count), key=lambda r: (loads[r], r))
+        loads[rank] += col_bytes
+    max_load = max(loads)
+    return ((max_load + REMOTE_ARENA_THP_BYTES - 1) // REMOTE_ARENA_THP_BYTES) * REMOTE_ARENA_THP_BYTES
+
+
+def build_topology_summary(topology: ClusterTopology, *, encoding: str = "fp8") -> dict[str, Any]:
+    """Summarizes topology label, RFC #425 qualification eligibility, and per-rank Engram sizing."""
+    rtx_count = len(topology.coordinator_gpus)
+    spark_count = topology.spark_count
+    label = f"{rtx_count}xRTX+{spark_count}xSpark"
+    qualified = (rtx_count, spark_count) in QUALIFIED_ENGRAM_TOPOLOGIES and encoding in VALID_ENGRAM_ENCODINGS
+    per_rank = expected_v41_engram_bytes_per_rank(spark_count, encoding) if spark_count > 0 else None
+    return {
+        "label": label,
+        "rtx_count": rtx_count,
+        "spark_count": spark_count,
+        "encoding": encoding,
+        "qualified_for_engram_auto": qualified,
+        "expected_engram_bytes_per_rank": per_rank,
+        "expected_engram_gib_per_rank": round(per_rank / (1 << 30), 3) if per_rank is not None else None,
+    }
+
+
+def build_balanced_pair_order(pair_count: int, *, mode: str = "abba") -> list[str]:
+    """Generates a balanced AB / BA pair execution schedule (`abba` or `alternating`)."""
+    if pair_count < 1:
+        raise ValueError(f"pair_count must be >= 1, got {pair_count}")
+    if mode not in VALID_G3_PAIR_ORDERS:
+        raise ValueError(f"pair order mode must be one of {list(VALID_G3_PAIR_ORDERS)}, got {mode!r}")
+    if mode == "alternating":
+        return ["AB" if idx % 2 == 0 else "BA" for idx in range(pair_count)]
+    # Repeating ABBA blocks: (AB, BA, BA, AB) cancels both linear drift and pair-order bias.
+    pattern = ("AB", "BA", "BA", "AB")
+    return [pattern[idx % 4] for idx in range(pair_count)]
+
+
+def g5_occupier_ready_timeout_s(occupy_gib: float) -> float:
+    """Computes the G5(b) occupier readiness timeout scaled with target occupy size (GiB)."""
+    size = max(0.0, float(occupy_gib)) if math.isfinite(occupy_gib) else 0.0
+    return G5_OCCUPIER_READY_TIMEOUT_S + size * G5_OCCUPIER_READY_PER_GIB_S
+
+
+def build_spark_memory_occupier_commands(
+    *,
+    host: str,
+    session_id: str,
+    occupy_gib: float = G5_DEFAULT_OCCUPY_GIB,
+    safety_floor_gib: float = G5_DEFAULT_OCCUPY_SAFETY_FLOOR_GIB,
+    ttl_s: int = G5_DEFAULT_OCCUPY_TTL_S,
+    worker_container: str | None = None,
+    pre_stage_headroom_gib: float = G5_DEFAULT_PRE_STAGE_HEADROOM_GIB,
+) -> tuple[list[str], list[str], str]:
+    """Builds a bounded, self-cleaning SSH host-RAM occupier helper for G5(b) real Spark refusal.
+
+    Returns `(launch_cmd, cleanup_cmd, pid_file_template)`. Note that `pid_file_template` is the
+    `mktemp -d` template path; the resolved per-run `run_dir` and `pid_file` are emitted by the
+    remote helper in its readiness JSON line and recorded in the live G5(b) receipt.
+
+    When `worker_container` is supplied, uses a deterministic two-phase occupancy schedule after
+    `run-family.sh`'s `spark-memory-probe.py` has already completed:
+      1. Phase 1 (`pre_stage`): faults host RAM immediately down to `pre_stage_headroom_gib`
+         (default `74 GiB` free on 128 GiB Sparks) so the target Spark's routed-expert
+         `admit_worker_peak` ALWAYS succeeds while already consuming most of the excess headroom.
+      2. Phase 2 (`post_expert_topup`): watches `docker logs -f <worker_container>` for the
+         post-admission routed-expert load markers (plus a live `MemAvailable` drop fallback) and
+         tops up remaining chunks toward `occupy_gib` while strictly honoring `safety_floor_gib`,
+         so `ThpHostArena` genuinely fails with `InsufficientHeadroom` during `SparkNestPush` /
+         `RemoteArenaStart(Engram)` without ever threatening routed-expert admission or OOM.
+
+    Guarantees:
+      - Zero `mlock` and strict OS safety floor (`>= 8 GiB`) so Linux OOM-killer is never triggered.
+      - Self-terminates via `timeout` + internal watchdog TTL (`<= 1800 s`) and `SIGTERM`/`SIGINT` traps.
+      - Paired with an unconditional remote cleanup command registered in `TeardownTracker`.
+      - Zero test-only refusal hooks: induces genuine Linux `MemAvailable` pressure on one target Spark.
+    """
+    if not SPARK_HOST_RE.fullmatch(host):
+        raise ValueError(f"invalid target Spark host {host!r} for memory occupier")
+    if not math.isfinite(occupy_gib) or occupy_gib <= 0.0:
+        raise ValueError(f"--g5-occupy-gib must be > 0, got {occupy_gib!r}")
+    if not math.isfinite(safety_floor_gib) or safety_floor_gib < G5_MIN_OCCUPY_SAFETY_FLOOR_GIB:
+        raise ValueError(
+            f"--g5-occupy-safety-floor-gib must be >= {G5_MIN_OCCUPY_SAFETY_FLOOR_GIB}, got {safety_floor_gib!r}"
+        )
+    if not (10 <= int(ttl_s) <= G5_MAX_OCCUPY_TTL_S):
+        raise ValueError(f"--g5-occupy-ttl-s must be in [10, {G5_MAX_OCCUPY_TTL_S}], got {ttl_s!r}")
+    if not math.isfinite(pre_stage_headroom_gib) or pre_stage_headroom_gib < safety_floor_gib:
+        raise ValueError(
+            f"pre_stage_headroom_gib must be >= safety_floor_gib ({safety_floor_gib}), got {pre_stage_headroom_gib!r}"
+        )
+    if worker_container is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", worker_container):
+        raise ValueError(f"invalid target Spark worker container name {worker_container!r}")
+
+    safe_sess = re.sub(r"[^a-zA-Z0-9_.-]+", "-", session_id).strip(".-")[:48] or "run"
+    run_token = secrets.token_hex(8)
+    marker = f"cuteafd-qual-memocc-{safe_sess}-{run_token}"
+    dir_template = f"/tmp/{marker}.XXXXXX"
+    pid_file_template = f"{dir_template}/occupier.pid"
+    req_bytes = int(occupy_gib * (1 << 30))
+    floor_bytes = int(safety_floor_gib * (1 << 30))
+    pre_stage_headroom_bytes = int(pre_stage_headroom_gib * (1 << 30))
+    ttl_int = int(ttl_s)
+    worker_markers = list(G5B_WORKER_EXPERT_LOAD_MARKERS)
+
+    # Inline self-cleaning Python helper: validates private mode-0700 mktemp dir, writes PID/state
+    # atomically with O_EXCL|O_NOFOLLOW, allocates bounded anonymous mmap chunks without mlock,
+    # touches 4 KiB pages to commit physical RAM, emits readiness JSON, optionally runs Phase 2
+    # post-expert-admission top-up, and cleans up on signal/exit.
+    helper_py = "\n".join(
+        [
+            "import json, mmap, os, pathlib, signal, stat, subprocess, sys, threading, time",
+            f"marker = {marker!r}",
+            f"worker_container = {worker_container!r}",
+            f"worker_markers = {worker_markers!r}",
+            "occ_dir = pathlib.Path(os.environ['CUTEAFD_MEMOCC_DIR'])",
+            "st = os.lstat(occ_dir)",
+            "if (not stat.S_ISDIR(st.st_mode)) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o777) != 0o700:",
+            "  raise RuntimeError(f'unsafe occupier directory: {occ_dir}')",
+            "pid_path = occ_dir / 'occupier.pid'",
+            "state_path = occ_dir / 'state.json'",
+            "state_tmp_path = occ_dir / 'state.json.phase2'",
+            "def _write_excl(p, txt):",
+            "  fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)",
+            "  with os.fdopen(fd, 'w', encoding='utf-8') as fh:",
+            "    fh.write(txt)",
+            f"req_bytes, floor_bytes, pre_stage_headroom_bytes, ttl_s = {req_bytes}, {floor_bytes}, {pre_stage_headroom_bytes}, {ttl_int}",
+            "stop = [False]",
+            "log_proc_ref = [None]",
+            "def _on_sig(_s, _f):",
+            "  stop[0] = True",
+            "signal.signal(signal.SIGTERM, _on_sig)",
+            "signal.signal(signal.SIGINT, _on_sig)",
+            "def _mem_avail():",
+            "  for ln in pathlib.Path('/proc/meminfo').read_text().splitlines():",
+            "    if ln.startswith('MemAvailable:'):",
+            "      return int(ln.split()[1]) * 1024",
+            "  return 0",
+            "def _stop_log_proc():",
+            "  lp = log_proc_ref[0]",
+            "  log_proc_ref[0] = None",
+            "  if lp is not None:",
+            "    try:",
+            "      lp.terminate()",
+            "      lp.wait(timeout=2)",
+            "    except Exception:",
+            "      try:",
+            "        lp.kill()",
+            "      except Exception:",
+            "        pass",
+            "bufs = []",
+            "chunk = 64 * 1024 * 1024",
+            "occ_state = {'occupied': 0}",
+            "def _fault_until(target_bytes, active_floor_bytes):",
+            "  while occ_state['occupied'] < target_bytes and not stop[0]:",
+            "    cur = _mem_avail()",
+            "    avail_for_occ = cur - active_floor_bytes",
+            "    if avail_for_occ < 4096:",
+            "      break",
+            "    sz = min(chunk, target_bytes - occ_state['occupied'], avail_for_occ)",
+            "    sz = (sz // 4096) * 4096",
+            "    if sz <= 0:",
+            "      break",
+            "    m = mmap.mmap(-1, sz, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)",
+            "    mv = memoryview(m)",
+            "    mv[::4096] = b'\\x01' * (sz // 4096)",
+            "    mv.release()",
+            "    bufs.append(m)",
+            "    occ_state['occupied'] += sz",
+            "before = _mem_avail()",
+            "full_target = min(req_bytes, max(0, before - floor_bytes))",
+            "pre_stage_floor = max(floor_bytes, pre_stage_headroom_bytes)",
+            "active_phase1_floor = pre_stage_floor if worker_container else floor_bytes",
+            "insufficient_headroom = (before <= active_phase1_floor)",
+            "if worker_container:",
+            "  phase1_target = 0 if insufficient_headroom else min(req_bytes, max(0, before - pre_stage_floor))",
+            "  two_phase = (not insufficient_headroom) and (phase1_target < full_target)",
+            "else:",
+            "  phase1_target = 0 if insufficient_headroom else full_target",
+            "  two_phase = False",
+            "_write_excl(pid_path, str(os.getpid()) + '\\n')",
+            "def _emit_aborted(after_bytes, err_msg):",
+            "  info = {",
+            "    'status': 'aborted', 'phase': 'aborted_insufficient_starting_headroom',",
+            "    'error': err_msg,",
+            "    'two_phase': bool(worker_container), 'pid': os.getpid(), 'marker': marker,",
+            "    'run_dir': str(occ_dir), 'pid_file': str(pid_path), 'requested_bytes': req_bytes,",
+            "    'safety_floor_bytes': floor_bytes,",
+            "    'occupied_bytes': 0, 'phase1_occupied_bytes': 0,",
+            "    'mem_available_before_bytes': before, 'mem_available_after_bytes': after_bytes, 'ttl_s': ttl_s,",
+            "  }",
+            "  if worker_container:",
+            "    info['worker_container'] = worker_container",
+            "    info['pre_stage_headroom_bytes'] = pre_stage_headroom_bytes",
+            "  _write_excl(state_path, json.dumps(info) + '\\n')",
+            "  print(json.dumps(info), flush=True)",
+            "try:",
+            "  if insufficient_headroom:",
+            "    floor_label = 'pre_stage_headroom' if worker_container else 'safety_floor'",
+            "    _emit_aborted(before, f'insufficient starting MemAvailable ({before / (1 << 30):.2f} GiB <= required {floor_label} {active_phase1_floor / (1 << 30):.2f} GiB)')",
+            "  else:",
+            "    deadline = time.monotonic() + ttl_s",
+            "    _fault_until(phase1_target, active_phase1_floor)",
+            "    phase1_occupied = occ_state['occupied']",
+            "    after = _mem_avail()",
+            "    if phase1_occupied <= 0:",
+            "      floor_label = 'pre_stage_headroom' if worker_container else 'safety_floor'",
+            "      _emit_aborted(after, f'Phase 1 occupied 0 bytes (MemAvailable before={before / (1 << 30):.2f} GiB, after={after / (1 << 30):.2f} GiB, required {floor_label}={active_phase1_floor / (1 << 30):.2f} GiB)')",
+            "    else:",
+            "      if worker_container and phase1_occupied < full_target:",
+            "        two_phase = True",
+            "      info = {",
+            "        'status': 'occupied', 'phase': 'pre_stage' if two_phase else 'complete',",
+            "        'two_phase': two_phase, 'pid': os.getpid(), 'marker': marker,",
+            "        'run_dir': str(occ_dir), 'pid_file': str(pid_path), 'requested_bytes': req_bytes,",
+            "        'safety_floor_bytes': floor_bytes, 'occupied_bytes': phase1_occupied,",
+            "        'phase1_occupied_bytes': phase1_occupied,",
+            "        'mem_available_before_bytes': before, 'mem_available_after_bytes': after, 'ttl_s': ttl_s,",
+            "      }",
+            "      if worker_container:",
+            "        info['worker_container'] = worker_container",
+            "        info['pre_stage_headroom_bytes'] = pre_stage_headroom_bytes",
+            "      _write_excl(state_path, json.dumps(info) + '\\n')",
+            "      print(json.dumps(info), flush=True)",
+            "      if two_phase and worker_container and not stop[0] and time.monotonic() < deadline:",
+            "        phase2_trigger = [None]",
+            "        def _watch_worker_logs():",
+            "          while not stop[0] and time.monotonic() < deadline and phase2_trigger[0] is None:",
+            "            try:",
+            "              chk = subprocess.run(['docker', 'inspect', '-f', '{{.State.Running}}', worker_container], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=False)",
+            "            except Exception:",
+            "              time.sleep(0.25)",
+            "              continue",
+            "            if chk.returncode != 0 or chk.stdout.strip().lower() != 'true':",
+            "              time.sleep(0.25)",
+            "              continue",
+            "            try:",
+            "              lp = subprocess.Popen(['docker', 'logs', '-f', worker_container], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)",
+            "              log_proc_ref[0] = lp",
+            "              if lp.stdout is not None:",
+            "                for ln in lp.stdout:",
+            "                  if stop[0] or time.monotonic() >= deadline:",
+            "                    break",
+            "                  for mk in worker_markers:",
+            "                    if mk in ln:",
+            "                      phase2_trigger[0] = f'log:{mk}'",
+            "                      return",
+            "            except Exception:",
+            "              time.sleep(0.25)",
+            "            finally:",
+            "              _stop_log_proc()",
+            "            if phase2_trigger[0] is None:",
+            "              time.sleep(0.25)",
+            "        wt = threading.Thread(target=_watch_worker_logs, daemon=True)",
+            "        wt.start()",
+            "        while not stop[0] and time.monotonic() < deadline and phase2_trigger[0] is None:",
+            "          if after - _mem_avail() >= (12 << 30):",
+            "            phase2_trigger[0] = 'mem_drop_12gib'",
+            "            break",
+            "          time.sleep(0.1)",
+            "        _stop_log_proc()",
+            "        if phase2_trigger[0] is not None and not stop[0] and time.monotonic() < deadline:",
+            "          if phase2_trigger[0].startswith('log:'):",
+            "            wait_end = min(deadline, time.monotonic() + 1.5)",
+            "            while not stop[0] and time.monotonic() < wait_end and (after - _mem_avail()) < (4 << 30):",
+            "              time.sleep(0.05)",
+            "          _fault_until(req_bytes, floor_bytes)",
+            "          after2 = _mem_avail()",
+            "          info2 = dict(info, phase='post_expert_topup', occupied_bytes=occ_state['occupied'], mem_available_after_bytes=after2, phase2_trigger=phase2_trigger[0])",
+            "          try:",
+            "            state_tmp_path.unlink(missing_ok=True)",
+            "            _write_excl(state_tmp_path, json.dumps(info2) + '\\n')",
+            "            os.replace(state_tmp_path, state_path)",
+            "          except Exception:",
+            "            pass",
+            "          print(json.dumps(info2), flush=True)",
+            "      while not stop[0] and time.monotonic() < deadline:",
+            "        time.sleep(0.25)",
+            "finally:",
+            "  _stop_log_proc()",
+            "  for m in bufs:",
+            "    try:",
+            "      m.close()",
+            "    except Exception:",
+            "      pass",
+            "  for p in (pid_path, state_path, state_tmp_path):",
+            "    try:",
+            "      p.unlink(missing_ok=True)",
+            "    except Exception:",
+            "      pass",
+            "  try:",
+            "    occ_dir.rmdir()",
+            "  except Exception:",
+            "    pass",
+        ]
+    )
+    quoted_marker = shlex.quote(marker)
+    remote_exec = shlex.join(
+        [
+            "timeout",
+            "--signal=TERM",
+            "--kill-after=5s",
+            str(ttl_int + 15),
+            "python3",
+            "-c",
+            helper_py,
+        ]
+    )
+    remote_launch = (
+        f"set -eu; "
+        f"occ_dir=$(mktemp -d {shlex.quote(dir_template)}); "
+        f'chmod 700 "$occ_dir"; '
+        f'exec env CUTEAFD_MEMOCC_DIR="$occ_dir" CUTEAFD_MEMOCC_MARKER={quoted_marker} {remote_exec}'
+    )
+    launch_cmd = [*SSH_COMMON_OPTS, host, remote_launch]
+    cleanup_shell = (
+        "uid=$(id -u); "
+        f"for d in /tmp/{marker}.*; do "
+        'if [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -c \'%u\' "$d" 2>/dev/null || true)" = "$uid" ]; then '
+        'pf="$d/occupier.pid"; '
+        'if [ -f "$pf" ] && [ ! -L "$pf" ] && [ "$(stat -c \'%u\' "$pf" 2>/dev/null || true)" = "$uid" ]; then '
+        'pid=$(cat "$pf" 2>/dev/null || true); '
+        'case "$pid" in \'\'|*[!0-9]*) pid="";; esac; '
+        'if [ -n "$pid" ] && [ -d "/proc/$pid" ] '
+        '&& [ "$(stat -c \'%u\' "/proc/$pid" 2>/dev/null || true)" = "$uid" ] '
+        f'&& tr \'\\0\' \' \' < "/proc/$pid/cmdline" 2>/dev/null | grep -Fq -- {quoted_marker}; then '
+        'kill -TERM "$pid" >/dev/null 2>&1 || true; '
+        "sleep 1; "
+        'if [ -d "/proc/$pid" ] '
+        '&& [ "$(stat -c \'%u\' "/proc/$pid" 2>/dev/null || true)" = "$uid" ] '
+        f'&& tr \'\\0\' \' \' < "/proc/$pid/cmdline" 2>/dev/null | grep -Fq -- {quoted_marker}; then '
+        'kill -KILL "$pid" >/dev/null 2>&1 || true; '
+        "fi; "
+        "fi; "
+        "fi; "
+        'rm -rf -- "$d" >/dev/null 2>&1 || true; '
+        "fi; "
+        "done"
+    )
+    cleanup_cmd = [*SSH_COMMON_OPTS, host, cleanup_shell]
+    return launch_cmd, cleanup_cmd, pid_file_template
 
 
 def resolve_nonce_seed(cli_seed: str | None, env: Mapping[str, str] | None = None) -> str:
@@ -1022,6 +1737,75 @@ def build_qual_plan(
     if getattr(args, "live_fail_closed", False) and getattr(args, "dry_run_fail_closed", False):
         raise ValueError("--live-fail-closed and --dry-run-fail-closed are mutually exclusive")
 
+    engram_encoding = getattr(args, "engram_encoding", "fp8")
+    if engram_encoding not in VALID_ENGRAM_ENCODINGS:
+        raise ValueError(
+            f"--engram-encoding must be one of {list(VALID_ENGRAM_ENCODINGS)}, got {engram_encoding!r}"
+        )
+    g5_subtests = getattr(args, "g5_subtests", "both")
+    if g5_subtests not in VALID_G5_SUBTESTS:
+        raise ValueError(f"--g5-subtests must be one of {list(VALID_G5_SUBTESTS)}, got {g5_subtests!r}")
+    forbid_fault_hooks = "g5-fault" in stages and g5_subtests in ("memory-refusal", "both")
+    candidate_auto = bool(getattr(args, "candidate_auto", False))
+    wip_cargo_features = validate_wip_cargo_features(
+        getattr(args, "wip_cargo_features", None),
+        forbid_fault_hooks=forbid_fault_hooks,
+    )
+    if candidate_auto and wip_cargo_features is None:
+        wip_cargo_features = DEV_ENGRAM_AUTO_CANDIDATE_FEATURE
+
+    g2_max_kl_delta = float(getattr(args, "g2_max_kl_delta", 0.0))
+    if not math.isfinite(g2_max_kl_delta) or g2_max_kl_delta < 0.0:
+        raise ValueError(f"--g2-max-kl-delta must be finite and >= 0.0, got {g2_max_kl_delta!r}")
+
+    g3_perf_modes = parse_g3_perf_modes(str(getattr(args, "g3_perf_mode", "all")))
+    g3_perf_mode = (
+        "all"
+        if len(g3_perf_modes) == len(G3_PERF_ATOMIC_MODES) and set(g3_perf_modes) == set(G3_PERF_ATOMIC_MODES)
+        else ",".join(g3_perf_modes)
+    )
+    g3_8k_pairs = int(getattr(args, "g3_8k_pairs", G3_DEFAULT_8K_PAIRS))
+    if g3_8k_pairs < 1:
+        raise ValueError(f"--g3-8k-pairs must be >= 1, got {g3_8k_pairs}")
+    g3_32k_aa_launches = int(getattr(args, "g3_32k_aa_launches", G3_DEFAULT_32K_AA_LAUNCHES))
+    if g3_32k_aa_launches < 3:
+        raise ValueError(f"--g3-32k-aa-launches must be >= 3, got {g3_32k_aa_launches}")
+    g3_32k_pairs = int(getattr(args, "g3_32k_pairs", G3_DEFAULT_8K_PAIRS))
+    if g3_32k_pairs < 1:
+        raise ValueError(f"--g3-32k-pairs must be >= 1, got {g3_32k_pairs}")
+    g3_pair_order = getattr(args, "g3_pair_order", "abba")
+    if g3_pair_order not in VALID_G3_PAIR_ORDERS:
+        raise ValueError(f"--g3-pair-order must be one of {list(VALID_G3_PAIR_ORDERS)}, got {g3_pair_order!r}")
+    g3_decode_concurrencies = parse_decode_concurrencies(
+        getattr(args, "g3_decode_concurrencies", ",".join(str(c) for c in G3_DEFAULT_DECODE_CONCURRENCIES))
+    )
+    g3_stop_bar_ratio = float(getattr(args, "g3_stop_bar_ratio", G3_STOP_BAR_RATIO))
+    if not math.isfinite(g3_stop_bar_ratio) or not (0.0 < g3_stop_bar_ratio <= 1.0):
+        raise ValueError(f"--g3-stop-bar-ratio must be in (0.0, 1.0], got {g3_stop_bar_ratio!r}")
+
+    g4_max_read_us = float(getattr(args, "g4_max_read_us_per_rank", G4_MAX_DECODE_READ_US_PER_RANK))
+    if not math.isfinite(g4_max_read_us) or g4_max_read_us <= 0.0:
+        raise ValueError(f"--g4-max-read-us-per-rank must be > 0, got {g4_max_read_us!r}")
+    g4_max_cpu_delta = float(getattr(args, "g4_max_spark_cpu_delta_pct", G4_MAX_SPARK_CPU_DELTA_PCT))
+    if not math.isfinite(g4_max_cpu_delta) or g4_max_cpu_delta <= 0.0:
+        raise ValueError(f"--g4-max-spark-cpu-delta-pct must be > 0, got {g4_max_cpu_delta!r}")
+    g4_max_tpot_reg = float(getattr(args, "g4_max_tpot_p99_regression_pct", G4_MAX_MOE_TPOT_P99_REGRESSION_PCT))
+    if not math.isfinite(g4_max_tpot_reg) or g4_max_tpot_reg < 0.0:
+        raise ValueError(f"--g4-max-tpot-p99-regression-pct must be >= 0, got {g4_max_tpot_reg!r}")
+
+    g5_max_drain_ms = float(getattr(args, "g5_max_drain_ms", G5_MAX_DRAIN_MS))
+    if not math.isfinite(g5_max_drain_ms) or g5_max_drain_ms <= 0.0:
+        raise ValueError(f"--g5-max-drain-ms must be > 0, got {g5_max_drain_ms!r}")
+    g5_occupy_gib = float(getattr(args, "g5_occupy_gib", G5_DEFAULT_OCCUPY_GIB))
+    g5_occupy_safety_floor_gib = float(
+        getattr(args, "g5_occupy_safety_floor_gib", G5_DEFAULT_OCCUPY_SAFETY_FLOOR_GIB)
+    )
+    g5_occupy_ttl_s = int(getattr(args, "g5_occupy_ttl_s", G5_DEFAULT_OCCUPY_TTL_S))
+
+    g6_census_tol_mib = float(getattr(args, "g6_census_tolerance_mib", G6_DEFAULT_CENSUS_TOLERANCE_MIB))
+    if not math.isfinite(g6_census_tol_mib) or g6_census_tol_mib < 0.0:
+        raise ValueError(f"--g6-census-tolerance-mib must be >= 0, got {g6_census_tol_mib!r}")
+
     nonce_seed = resolve_nonce_seed(args.nonce_seed, env=env)
     config_path = Path(args.config)
     if not config_path.is_absolute():
@@ -1037,6 +1821,7 @@ def build_qual_plan(
         hosts_override=args.hosts,
         peer_ips_override=args.peer_ips,
     )
+    topo_summary = build_topology_summary(topology, encoding=engram_encoding)
 
     host_cache_bytes = validate_host_cache_bytes(
         args.host_cache_bytes,
@@ -1044,6 +1829,10 @@ def build_qual_plan(
     )
 
     rdma_overrides, rdma_env = _build_rdma_env_overrides(args, topology)
+    candidate_feature_env: dict[str, str] = (
+        {"CUTEAFD_WIP_CARGO_FEATURES": wip_cargo_features} if wip_cargo_features else {}
+    )
+    candidate_engram_mode = "auto" if candidate_auto else "spark"
     engram_fill_modes = ["sparknest", "rdma"] if args.engram_fill == "both" else [args.engram_fill]
     interleave = not args.no_interleave
     explicit_override = (args.instance is not None) or (args.hosts is not None)
@@ -1087,7 +1876,7 @@ def build_qual_plan(
             )
             candidates: list[ArmSpec] = []
             for fill_mode in engram_fill_modes:
-                cand_extra = {**rdma_env, "CUTEAFD_BENCH_NONCE_SEED": pseed}
+                cand_extra = {**rdma_env, **candidate_feature_env, "CUTEAFD_BENCH_NONCE_SEED": pseed}
                 rdma_note: str | None = None
                 if fill_mode == "rdma":
                     cand_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-rdma-fill"
@@ -1104,7 +1893,7 @@ def build_qual_plan(
                     wip_slot=args.wip,
                     topology=topology,
                     set_pairs=[
-                        ("ENGRAM_PLACEMENT", "spark"),
+                        ("ENGRAM_PLACEMENT", candidate_engram_mode),
                         ("ENGRAM_WARM", "off"),
                     ],
                     extra_env=cand_extra,
@@ -1117,8 +1906,8 @@ def build_qual_plan(
                         pair_index=pair_idx,
                         arm_id=f"g2-p{pair_idx}-spark-{fill_mode}",
                         role="candidate",
-                        label=f"ENGRAM_PLACEMENT=spark ({fill_mode})",
-                        engram_placement="spark",
+                        label=f"ENGRAM_PLACEMENT={candidate_engram_mode} ({fill_mode})",
+                        engram_placement=candidate_engram_mode,
                         engram_fill=fill_mode,
                         host_cache_placement=None,
                         host_cache_bytes=None,
@@ -1306,6 +2095,582 @@ def build_qual_plan(
             ),
         ]
 
+    g2_fidelity_arms: list[ArmSpec] = []
+    if "g2-fidelity" in stages:
+        seeds = derive_pair_seeds(nonce_seed, "g2-fidelity", args.repeats)
+        pair_seeds["g2-fidelity"] = seeds
+        for pair_idx, pseed in enumerate(seeds):
+            base_cmd, base_stop, base_env, base_fb = _make_launch_and_stop(
+                repo_root=repo_root,
+                config_path=str(config_path),
+                wip_slot=args.wip,
+                topology=topology,
+                set_pairs=[
+                    ("ENGRAM_PLACEMENT", "local"),
+                    ("ENGRAM_WARM", "off"),
+                    ("ENABLE_BENCH", "on"),
+                ],
+                extra_env={**rdma_env, "CUTEAFD_BENCH_NONCE_SEED": pseed},
+                ready_timeout_s=args.ready_timeout_s,
+                explicit_instance_or_hosts=explicit_override,
+            )
+            base_arm = ArmSpec(
+                stage="g2-fidelity",
+                pair_index=pair_idx,
+                arm_id=f"g2-fidelity-p{pair_idx}-local",
+                role="baseline",
+                label=f"G2 Fidelity local ({topo_summary['label']} {engram_encoding})",
+                engram_placement="local",
+                engram_fill=None,
+                host_cache_placement=None,
+                host_cache_bytes=None,
+                nonce_seed=pseed,
+                config_path=str(config_path),
+                launch_command=base_cmd,
+                stop_command=base_stop,
+                launch_env=base_env,
+                expected_spark_owners=[],
+                fallback_cleanup_commands=base_fb,
+            )
+            fid_cands: list[ArmSpec] = []
+            for fill_mode in engram_fill_modes:
+                cand_extra = {**rdma_env, **candidate_feature_env, "CUTEAFD_BENCH_NONCE_SEED": pseed}
+                rdma_note = None
+                if fill_mode == "rdma":
+                    cand_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-rdma-fill"
+                    if args.rdma_hf_home:
+                        cand_extra["HF_HOME"] = str(Path(args.rdma_hf_home).expanduser())
+                    else:
+                        rdma_note = (
+                            "CUTEAFD_SPARKNEST_RUN_DIR disabled; supply --rdma-hf-home pointing at a "
+                            "non-SparkNest checkpoint mirror on real hardware to guarantee CoordinatorRdmaWrite"
+                        )
+                cand_cmd, cand_stop, cand_env, cand_fb = _make_launch_and_stop(
+                    repo_root=repo_root,
+                    config_path=str(config_path),
+                    wip_slot=args.wip,
+                    topology=topology,
+                    set_pairs=[
+                        ("ENGRAM_PLACEMENT", candidate_engram_mode),
+                        ("ENGRAM_WARM", "off"),
+                        ("ENABLE_BENCH", "on"),
+                    ],
+                    extra_env=cand_extra,
+                    ready_timeout_s=args.ready_timeout_s,
+                    explicit_instance_or_hosts=explicit_override,
+                )
+                fid_cands.append(
+                    ArmSpec(
+                        stage="g2-fidelity",
+                        pair_index=pair_idx,
+                        arm_id=f"g2-fidelity-p{pair_idx}-{candidate_engram_mode}-{fill_mode}",
+                        role="candidate",
+                        label=f"G2 Fidelity {candidate_engram_mode} ({fill_mode}, {topo_summary['label']} {engram_encoding})",
+                        engram_placement=candidate_engram_mode,
+                        engram_fill=fill_mode,
+                        host_cache_placement=None,
+                        host_cache_bytes=None,
+                        nonce_seed=pseed,
+                        config_path=str(config_path),
+                        launch_command=cand_cmd,
+                        stop_command=cand_stop,
+                        launch_env=cand_env,
+                        expected_spark_owners=[OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION],
+                        fallback_cleanup_commands=cand_fb,
+                        rdma_hf_home_note=rdma_note,
+                    )
+                )
+            if interleave and pair_idx % 2 == 1:
+                g2_fidelity_arms.extend(fid_cands)
+                g2_fidelity_arms.append(base_arm)
+            else:
+                g2_fidelity_arms.append(base_arm)
+                g2_fidelity_arms.extend(fid_cands)
+
+    g3_perf_plan: dict[str, Any] = {}
+    if "g3-perf" in stages:
+        primary_fill = engram_fill_modes[0]
+        run_8k = "ab-8k" in g3_perf_modes
+        run_32k_aa = "aa-32k" in g3_perf_modes
+        run_32k_ab = "ab-32k" in g3_perf_modes
+        run_decode = "decode" in g3_perf_modes
+
+        def _build_perf_pair_specs(cell_name: str, n_pairs: int) -> list[dict[str, Any]]:
+            seeds_cell = derive_pair_seeds(nonce_seed, f"g3-perf-{cell_name}", n_pairs)
+            pair_seeds[f"g3-perf:{cell_name}"] = seeds_cell
+            orders = build_balanced_pair_order(n_pairs, mode=g3_pair_order)
+            specs: list[dict[str, Any]] = []
+            for p_idx, (pseed, order) in enumerate(zip(seeds_cell, orders)):
+                base_cmd, base_stop, base_env, base_fb = _make_launch_and_stop(
+                    repo_root=repo_root,
+                    config_path=str(config_path),
+                    wip_slot=args.wip,
+                    topology=topology,
+                    set_pairs=[("ENGRAM_PLACEMENT", "local"), ("ENGRAM_WARM", "off")],
+                    extra_env={**rdma_env, "CUTEAFD_BENCH_NONCE_SEED": pseed},
+                    ready_timeout_s=args.ready_timeout_s,
+                    explicit_instance_or_hosts=explicit_override,
+                )
+                cand_extra = {**rdma_env, **candidate_feature_env, "CUTEAFD_BENCH_NONCE_SEED": pseed}
+                if primary_fill == "rdma":
+                    cand_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-rdma-fill"
+                    if args.rdma_hf_home:
+                        cand_extra["HF_HOME"] = str(Path(args.rdma_hf_home).expanduser())
+                cand_cmd, cand_stop, cand_env, cand_fb = _make_launch_and_stop(
+                    repo_root=repo_root,
+                    config_path=str(config_path),
+                    wip_slot=args.wip,
+                    topology=topology,
+                    set_pairs=[("ENGRAM_PLACEMENT", candidate_engram_mode), ("ENGRAM_WARM", "off")],
+                    extra_env=cand_extra,
+                    ready_timeout_s=args.ready_timeout_s,
+                    explicit_instance_or_hosts=explicit_override,
+                )
+                base_arm = ArmSpec(
+                    stage="g3-perf",
+                    pair_index=p_idx,
+                    arm_id=f"g3-perf-{cell_name}-p{p_idx}-local",
+                    role="baseline",
+                    label=f"G3 {cell_name} local",
+                    engram_placement="local",
+                    engram_fill=None,
+                    host_cache_placement=None,
+                    host_cache_bytes=None,
+                    nonce_seed=pseed,
+                    config_path=str(config_path),
+                    launch_command=base_cmd,
+                    stop_command=base_stop,
+                    launch_env=base_env,
+                    expected_spark_owners=[],
+                    fallback_cleanup_commands=base_fb,
+                )
+                cand_arm = ArmSpec(
+                    stage="g3-perf",
+                    pair_index=p_idx,
+                    arm_id=f"g3-perf-{cell_name}-p{p_idx}-{candidate_engram_mode}-{primary_fill}",
+                    role="candidate",
+                    label=f"G3 {cell_name} {candidate_engram_mode} ({primary_fill})",
+                    engram_placement=candidate_engram_mode,
+                    engram_fill=primary_fill,
+                    host_cache_placement=None,
+                    host_cache_bytes=None,
+                    nonce_seed=pseed,
+                    config_path=str(config_path),
+                    launch_command=cand_cmd,
+                    stop_command=cand_stop,
+                    launch_env=cand_env,
+                    expected_spark_owners=[OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION],
+                    fallback_cleanup_commands=cand_fb,
+                )
+                ordered_arms = [asdict(base_arm), asdict(cand_arm)] if order == "AB" else [asdict(cand_arm), asdict(base_arm)]
+                specs.append(
+                    {
+                        "pair_index": p_idx,
+                        "nonce_seed": pseed,
+                        "order": order,
+                        "arms": ordered_arms,
+                    }
+                )
+            return specs
+
+        aa_32k_launches: list[dict[str, Any]] = []
+        if run_32k_aa:
+            aa_seeds = derive_pair_seeds(nonce_seed, "g3-perf-aa32k", g3_32k_aa_launches)
+            pair_seeds["g3-perf:aa-32k"] = aa_seeds
+            for l_idx, lseed in enumerate(aa_seeds):
+                aa_cmd, aa_stop, aa_env, aa_fb = _make_launch_and_stop(
+                    repo_root=repo_root,
+                    config_path=str(config_path),
+                    wip_slot=args.wip,
+                    topology=topology,
+                    set_pairs=[("ENGRAM_PLACEMENT", "local"), ("ENGRAM_WARM", "off")],
+                    extra_env={**rdma_env, "CUTEAFD_BENCH_NONCE_SEED": lseed},
+                    ready_timeout_s=args.ready_timeout_s,
+                    explicit_instance_or_hosts=explicit_override,
+                )
+                aa_32k_launches.append(
+                    asdict(
+                        ArmSpec(
+                            stage="g3-perf",
+                            pair_index=l_idx,
+                            arm_id=f"g3-perf-aa32k-l{l_idx}-local",
+                            role="baseline",
+                            label=f"G3 32K A/A launch {l_idx}",
+                            engram_placement="local",
+                            engram_fill=None,
+                            host_cache_placement=None,
+                            host_cache_bytes=None,
+                            nonce_seed=lseed,
+                            config_path=str(config_path),
+                            launch_command=aa_cmd,
+                            stop_command=aa_stop,
+                            launch_env=aa_env,
+                            expected_spark_owners=[],
+                            fallback_cleanup_commands=aa_fb,
+                        )
+                    )
+                )
+
+        g3_perf_plan = {
+            "mode": g3_perf_mode,
+            "modes": list(g3_perf_modes),
+            "pair_order": g3_pair_order,
+            "stop_bar_ratio": g3_stop_bar_ratio,
+            "require_zero_steady_state_graph_captures": True,
+            "exclude_warmup_batch_per_concurrency": True,
+            "prefill_8k_pairs_count": g3_8k_pairs if run_8k else 0,
+            "prefill_8k_pairs": _build_perf_pair_specs("prefill-8k", g3_8k_pairs) if run_8k else [],
+            "aa_32k_launch_count": g3_32k_aa_launches if run_32k_aa else 0,
+            "aa_32k_launches": aa_32k_launches,
+            "prefill_32k_pairs_count": g3_32k_pairs if run_32k_ab else 0,
+            "prefill_32k_pairs": _build_perf_pair_specs("prefill-32k", g3_32k_pairs) if run_32k_ab else [],
+            "decode_concurrencies": g3_decode_concurrencies if run_decode else [],
+            "decode_pairs": _build_perf_pair_specs("decode", max(args.repeats, 3)) if run_decode else [],
+        }
+
+    g4_interference_plan: dict[str, Any] = {}
+    if "g4-interference" in stages:
+        primary_fill = engram_fill_modes[0]
+        g4_seed = f"{nonce_seed}-g4-interference"
+        pair_seeds["g4-interference"] = [g4_seed]
+        g4_extra = {**rdma_env, **candidate_feature_env, "CUTEAFD_BENCH_NONCE_SEED": g4_seed}
+        if primary_fill == "rdma":
+            g4_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-rdma-fill"
+            if args.rdma_hf_home:
+                g4_extra["HF_HOME"] = str(Path(args.rdma_hf_home).expanduser())
+        g4_base_cmd, g4_base_stop, g4_base_env, g4_base_fb = _make_launch_and_stop(
+            repo_root=repo_root,
+            config_path=str(config_path),
+            wip_slot=args.wip,
+            topology=topology,
+            set_pairs=[("ENGRAM_PLACEMENT", "local"), ("ENGRAM_WARM", "off")],
+            extra_env=dict(g4_extra),
+            ready_timeout_s=args.ready_timeout_s,
+            explicit_instance_or_hosts=explicit_override,
+        )
+        g4_base_arm = ArmSpec(
+            stage="g4-interference",
+            pair_index=0,
+            arm_id="g4-interference-local",
+            role="baseline",
+            label=f"G4 Interference local baseline ({topo_summary['label']})",
+            engram_placement="local",
+            engram_fill=None,
+            host_cache_placement=None,
+            host_cache_bytes=None,
+            nonce_seed=g4_seed,
+            config_path=str(config_path),
+            launch_command=g4_base_cmd,
+            stop_command=g4_base_stop,
+            launch_env=g4_base_env,
+            expected_spark_owners=[],
+            fallback_cleanup_commands=g4_base_fb,
+        )
+        g4_cmd, g4_stop, g4_env_full, g4_fb = _make_launch_and_stop(
+            repo_root=repo_root,
+            config_path=str(config_path),
+            wip_slot=args.wip,
+            topology=topology,
+            set_pairs=[("ENGRAM_PLACEMENT", candidate_engram_mode), ("ENGRAM_WARM", "off")],
+            extra_env=dict(g4_extra),
+            ready_timeout_s=args.ready_timeout_s,
+            explicit_instance_or_hosts=explicit_override,
+        )
+        g4_arm = ArmSpec(
+            stage="g4-interference",
+            pair_index=0,
+            arm_id=f"g4-interference-{candidate_engram_mode}-{primary_fill}",
+            role="candidate",
+            label=f"G4 Interference {candidate_engram_mode} ({primary_fill}, {topo_summary['label']})",
+            engram_placement=candidate_engram_mode,
+            engram_fill=primary_fill,
+            host_cache_placement=None,
+            host_cache_bytes=None,
+            nonce_seed=g4_seed,
+            config_path=str(config_path),
+            launch_command=g4_cmd,
+            stop_command=g4_stop,
+            launch_env=g4_env_full,
+            expected_spark_owners=[OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION],
+            fallback_cleanup_commands=g4_fb,
+        )
+        g4_interference_plan = {
+            "comparison_mode": "matched_burst_spark_vs_local",
+            "baseline_arm": asdict(g4_base_arm),
+            "arm": asdict(g4_arm),
+            "budgets": {
+                "max_decode_read_us_per_rank": g4_max_read_us,
+                "max_spark_cpu_delta_pct": g4_max_cpu_delta,
+                "max_moe_tpot_p99_regression_pct": g4_max_tpot_reg,
+            },
+            "spark_cpu_probe_commands": {
+                host: [*SSH_COMMON_OPTS, host, "head -n 1 /proc/stat"]
+                for host in topology.spark_hosts
+            },
+        }
+
+    g5_fault_plan: dict[str, Any] = {}
+    if "g5-fault" in stages:
+        if not topology.spark_hosts:
+            raise ValueError("g5-fault requires at least one configured Spark host")
+        target_spark = getattr(args, "g5_target_spark", None) or topology.spark_hosts[-1]
+        if target_spark not in topology.spark_hosts:
+            raise ValueError(
+                f"--g5-target-spark={target_spark!r} must be one of configured Spark hosts {topology.spark_hosts}"
+            )
+        target_rank = topology.spark_hosts.index(target_spark)
+        sibling_sparks = [h for h in topology.spark_hosts if h != target_spark]
+        coord_container = f"cuteafd-coordinator-{topology.instance}" if topology.instance else "cuteafd-coordinator"
+        target_worker_container = f"cuteafd-spark-expert-{target_spark}-{topology.expert_port}"
+        primary_fill = engram_fill_modes[0]
+
+        g5_seed = f"{nonce_seed}-g5-fault"
+        pair_seeds["g5-fault"] = [g5_seed]
+
+        g5a_plan: dict[str, Any] | None = None
+        if g5_subtests in ("kill", "both"):
+            g5a_extra = {**rdma_env, **candidate_feature_env, "CUTEAFD_BENCH_NONCE_SEED": f"{g5_seed}-g5a"}
+            if primary_fill == "rdma":
+                g5a_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-rdma-fill"
+                if args.rdma_hf_home:
+                    g5a_extra["HF_HOME"] = str(Path(args.rdma_hf_home).expanduser())
+            g5a_cmd, g5a_stop, g5a_env, g5a_fb = _make_launch_and_stop(
+                repo_root=repo_root,
+                config_path=str(config_path),
+                wip_slot=args.wip,
+                topology=topology,
+                set_pairs=[("ENGRAM_PLACEMENT", "spark"), ("ENGRAM_WARM", "off")],
+                extra_env=g5a_extra,
+                ready_timeout_s=args.ready_timeout_s,
+                explicit_instance_or_hosts=explicit_override,
+            )
+            g5a_arm = ArmSpec(
+                stage="g5-fault",
+                pair_index=0,
+                arm_id="g5a-mid-burst-kill",
+                role="candidate",
+                label=f"G5(a) Mid-burst Spark kill ({target_spark})",
+                engram_placement="spark",
+                engram_fill=primary_fill,
+                host_cache_placement=None,
+                host_cache_bytes=None,
+                nonce_seed=f"{g5_seed}-g5a",
+                config_path=str(config_path),
+                launch_command=g5a_cmd,
+                stop_command=g5a_stop,
+                launch_env=g5a_env,
+                expected_spark_owners=[OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION],
+                fallback_cleanup_commands=g5a_fb,
+            )
+            g5a_plan = {
+                "arm": asdict(g5a_arm),
+                "target_spark_host": target_spark,
+                "target_spark_rank": target_rank,
+                "target_worker_container": target_worker_container,
+                "coordinator_container": coord_container,
+                "kill_command": [*SSH_COMMON_OPTS, target_spark, f"docker kill {shlex.quote(target_worker_container)}"],
+                "coordinator_logs_command": ["docker", "logs", coord_container],
+                "max_drain_ms": g5_max_drain_ms,
+            }
+
+        g5b_plan: dict[str, Any] | None = None
+        if g5_subtests in ("memory-refusal", "both"):
+            # G5(b) ALWAYS wires the executable default-off dev candidate Cargo feature and NEVER uses synthetic hooks.
+            g5b_features = wip_cargo_features or DEV_ENGRAM_AUTO_CANDIDATE_FEATURE
+            feat_tokens = [t.strip() for t in g5b_features.split(",") if t.strip()]
+            if DEV_ENGRAM_AUTO_CANDIDATE_FEATURE not in feat_tokens:
+                feat_tokens.append(DEV_ENGRAM_AUTO_CANDIDATE_FEATURE)
+            g5b_features_csv = validate_wip_cargo_features(",".join(feat_tokens), forbid_fault_hooks=True)
+            assert g5b_features_csv is not None
+            occ_launch, occ_cleanup, occ_pid_file = build_spark_memory_occupier_commands(
+                host=target_spark,
+                session_id=session_id,
+                occupy_gib=g5_occupy_gib,
+                safety_floor_gib=g5_occupy_safety_floor_gib,
+                ttl_s=g5_occupy_ttl_s,
+                worker_container=target_worker_container,
+            )
+            g5b_extra = {
+                **rdma_env,
+                "CUTEAFD_BENCH_NONCE_SEED": f"{g5_seed}-g5b",
+                "CUTEAFD_WIP_CARGO_FEATURES": g5b_features_csv,
+            }
+            if primary_fill == "rdma":
+                g5b_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-rdma-fill"
+                if args.rdma_hf_home:
+                    g5b_extra["HF_HOME"] = str(Path(args.rdma_hf_home).expanduser())
+            g5b_cmd, g5b_stop, g5b_env, g5b_fb = _make_launch_and_stop(
+                repo_root=repo_root,
+                config_path=str(config_path),
+                wip_slot=args.wip,
+                topology=topology,
+                set_pairs=[
+                    ("ENGRAM_PLACEMENT", "auto"),
+                    ("ENGRAM_WARM", "off"),
+                    ("ENABLE_BENCH", "on"),
+                ],
+                extra_env=g5b_extra,
+                ready_timeout_s=args.ready_timeout_s,
+                explicit_instance_or_hosts=explicit_override,
+            )
+            g5b_arm = ArmSpec(
+                stage="g5-fault",
+                pair_index=1,
+                arm_id="g5b-real-memory-refusal",
+                role="candidate",
+                label=f"G5(b) Real Spark memory refusal ENGRAM_PLACEMENT=auto ({target_spark})",
+                engram_placement="auto",
+                engram_fill=primary_fill,
+                host_cache_placement=None,
+                host_cache_bytes=None,
+                nonce_seed=f"{g5_seed}-g5b",
+                config_path=str(config_path),
+                launch_command=g5b_cmd,
+                stop_command=g5b_stop,
+                launch_env=g5b_env,
+                expected_spark_owners=[],  # Post-fallback must retain 0 B on every Spark rank!
+                fallback_cleanup_commands=g5b_fb,
+            )
+            g5b_plan = {
+                "arm": asdict(g5b_arm),
+                "wip_cargo_features": g5b_features_csv,
+                "wip_build_command": [str(repo_root / "wip.sh"), "--slot", args.wip, "--role", "both"],
+                "wip_build_env": {"CUTEAFD_WIP_CARGO_FEATURES": g5b_features_csv},
+                "synthetic_refusal_hooks_allowed": False,
+                "target_spark_host": target_spark,
+                "target_spark_rank": target_rank,
+                "sibling_spark_hosts": sibling_sparks,
+                "coordinator_container": coord_container,
+                "coordinator_logs_command": ["docker", "logs", coord_container],
+                "occupier": {
+                    "host": target_spark,
+                    "worker_container": target_worker_container,
+                    "trigger_mode": "post_probe_barrier_two_phase",
+                    "barrier_env": G5B_POST_PROBE_BARRIER_ENV,
+                    "barrier_marker": G5B_POST_PROBE_BARRIER_MARKER,
+                    "post_probe_triggers": list(G5B_POST_PROBE_LAUNCH_TRIGGERS),
+                    "pre_stage_headroom_gib": G5_DEFAULT_PRE_STAGE_HEADROOM_GIB,
+                    "occupy_gib": g5_occupy_gib,
+                    "safety_floor_gib": g5_occupy_safety_floor_gib,
+                    "ttl_s": g5_occupy_ttl_s,
+                    "ready_timeout_s": g5_occupier_ready_timeout_s(g5_occupy_gib),
+                    "pid_file_template": occ_pid_file,
+                    "launch_command": occ_launch,
+                    "cleanup_command": occ_cleanup,
+                },
+                "sibling_worker_liveness_commands": {
+                    h: [
+                        *SSH_COMMON_OPTS,
+                        h,
+                        f"docker inspect -f '{{{{.State.Running}}}}' {shlex.quote(f'cuteafd-spark-expert-{h}-{topology.expert_port}')}",
+                    ]
+                    for h in sibling_sparks
+                },
+                "required_transitions": [
+                    "t1_selected_spark_initially",
+                    "t2_target_spark_declined",
+                    "t3_siblings_released_zero_bytes",
+                    "t4_local_fallback_republished_and_served",
+                ],
+            }
+
+        g5_fault_plan = {
+            "subtests": g5_subtests,
+            "g5a_mid_burst_kill": g5a_plan,
+            "g5b_real_memory_refusal": g5b_plan,
+        }
+
+    g6_accounting_plan: dict[str, Any] = {}
+    if "g6-accounting" in stages:
+        primary_fill = engram_fill_modes[0]
+        g6_seed = f"{nonce_seed}-g6-accounting"
+        pair_seeds["g6-accounting"] = [g6_seed]
+        g6_spark_extra = {**rdma_env, **candidate_feature_env, "CUTEAFD_BENCH_NONCE_SEED": g6_seed}
+        if primary_fill == "rdma":
+            g6_spark_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-rdma-fill"
+            if args.rdma_hf_home:
+                g6_spark_extra["HF_HOME"] = str(Path(args.rdma_hf_home).expanduser())
+        s_cmd, s_stop, s_env, s_fb = _make_launch_and_stop(
+            repo_root=repo_root,
+            config_path=str(config_path),
+            wip_slot=args.wip,
+            topology=topology,
+            set_pairs=[
+                ("ENGRAM_PLACEMENT", candidate_engram_mode),
+                ("ENGRAM_WARM", "off"),
+                ("ENABLE_BENCH", "on"),
+            ],
+            extra_env=g6_spark_extra,
+            ready_timeout_s=args.ready_timeout_s,
+            explicit_instance_or_hosts=explicit_override,
+        )
+        l_cmd, l_stop, l_env, l_fb = _make_launch_and_stop(
+            repo_root=repo_root,
+            config_path=str(config_path),
+            wip_slot=args.wip,
+            topology=topology,
+            set_pairs=[
+                ("ENGRAM_PLACEMENT", "local"),
+                ("ENGRAM_WARM", "off"),
+                ("ENABLE_BENCH", "on"),
+            ],
+            extra_env={**rdma_env, "CUTEAFD_BENCH_NONCE_SEED": g6_seed},
+            ready_timeout_s=args.ready_timeout_s,
+            explicit_instance_or_hosts=explicit_override,
+        )
+        g6_accounting_plan = {
+            "active_spark_arm": asdict(
+                ArmSpec(
+                    stage="g6-accounting",
+                    pair_index=0,
+                    arm_id=f"g6-active-{candidate_engram_mode}-{primary_fill}",
+                    role="candidate",
+                    label=f"G6 Active Spark Engram ({primary_fill}, {topo_summary['label']})",
+                    engram_placement=candidate_engram_mode,
+                    engram_fill=primary_fill,
+                    host_cache_placement=None,
+                    host_cache_bytes=None,
+                    nonce_seed=g6_seed,
+                    config_path=str(config_path),
+                    launch_command=s_cmd,
+                    stop_command=s_stop,
+                    launch_env=s_env,
+                    expected_spark_owners=[OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION],
+                    fallback_cleanup_commands=s_fb,
+                )
+            ),
+            "post_restart_local_arm": asdict(
+                ArmSpec(
+                    stage="g6-accounting",
+                    pair_index=1,
+                    arm_id="g6-post-restart-local",
+                    role="baseline",
+                    label=f"G6 Post-restart Local ({topo_summary['label']})",
+                    engram_placement="local",
+                    engram_fill=None,
+                    host_cache_placement=None,
+                    host_cache_bytes=None,
+                    nonce_seed=g6_seed,
+                    config_path=str(config_path),
+                    launch_command=l_cmd,
+                    stop_command=l_stop,
+                    launch_env=l_env,
+                    expected_spark_owners=[],
+                    fallback_cleanup_commands=l_fb,
+                )
+            ),
+            "expected_engram_bytes_per_rank": topo_summary["expected_engram_bytes_per_rank"],
+            "census_tolerance_bytes": int(g6_census_tol_mib * (1 << 20)),
+            "expected_coordinator_spark_owners": [
+                OWNER_V41_ENGRAM_ROW_CACHE,
+                OWNER_V41_ENGRAM_UNCACHED_SCRATCH,
+            ],
+            "expected_spark_owners": [
+                OWNER_REMOTE_ARENA_ENGRAM,
+                OWNER_REMOTE_ARENA_REGISTRATION,
+            ],
+        }
+
     container_probes: dict[str, list[str]] = {}
     container_cleanups: dict[str, list[str]] = {}
     if args.spark_image and topology.spark_hosts:
@@ -1385,6 +2750,16 @@ def build_qual_plan(
         memory_leak_tolerance_bytes=args.memory_leak_tolerance_bytes,
         host_cache_placement_supported=hc_supported,
         host_cache_placement_detail=hc_detail,
+        engram_encoding=engram_encoding,
+        wip_cargo_features=wip_cargo_features,
+        candidate_auto=candidate_auto,
+        topology_summary=topo_summary,
+        g2_fidelity_arms=g2_fidelity_arms,
+        g2_max_kl_delta=g2_max_kl_delta,
+        g3_perf_plan=g3_perf_plan,
+        g4_interference_plan=g4_interference_plan,
+        g5_fault_plan=g5_fault_plan,
+        g6_accounting_plan=g6_accounting_plan,
     )
 
 
@@ -2182,6 +3557,2016 @@ def compute_paired_ratios(
 
 
 # ---------------------------------------------------------------------------
+# G2 Standard-tier fidelity, spec_lossless_set & cache_exact verification
+# ---------------------------------------------------------------------------
+
+
+def _find_bench_panel_result(report: Mapping[str, Any], panel_id: str) -> Mapping[str, Any] | None:
+    """Extracts the latest pass result dict for `panel_id` from a `/v1/bench/runs/:id` report."""
+    if not isinstance(report, Mapping):
+        return None
+    # Allow compact test fixtures passing panel_id directly at top level.
+    direct = report.get(panel_id)
+    if isinstance(direct, Mapping):
+        return direct
+    panels = report.get("panels")
+    if isinstance(panels, list):
+        for panel in panels:
+            if not isinstance(panel, Mapping) or panel.get("id") != panel_id:
+                continue
+            passes = panel.get("passes")
+            if isinstance(passes, list) and passes:
+                last = passes[-1]
+                if isinstance(last, Mapping):
+                    res = last.get("result")
+                    if isinstance(res, Mapping):
+                        return res
+                    return last
+            res = panel.get("result")
+            if isinstance(res, Mapping):
+                return res
+    return None
+
+
+def _as_finite_float(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+        return float(value)
+    return None
+
+
+def extract_bench_fidelity_summary(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Extracts Standard-tier fidelity `verdict()`, KL, and top-1 from a bench report."""
+    panel = _find_bench_panel_result(report, "fidelity")
+    decode_pass: bool | None = None
+    decode_kl: float | None = None
+    decode_top1: float | None = None
+    prefill_pass: bool | None = None
+    prefill_kl: float | None = None
+
+    if isinstance(panel, Mapping):
+        verdict_obj = panel.get("verdict")
+        if isinstance(verdict_obj, Mapping) and isinstance(verdict_obj.get("pass"), bool):
+            decode_pass = verdict_obj["pass"]
+        elif isinstance(panel.get("pass"), bool):
+            decode_pass = panel["pass"]
+
+        decode_obj = panel.get("decode")
+        if isinstance(decode_obj, Mapping):
+            score = decode_obj.get("score") if isinstance(decode_obj.get("score"), Mapping) else decode_obj
+            decode_kl = _as_finite_float(score.get("kl"))
+            decode_top1 = _as_finite_float(score.get("top1"))
+        if decode_kl is None:
+            decode_kl = _as_finite_float(panel.get("kl"))
+        if decode_top1 is None:
+            decode_top1 = _as_finite_float(panel.get("top1"))
+
+        pre_verdict = panel.get("prefill_verdict")
+        if isinstance(pre_verdict, Mapping) and isinstance(pre_verdict.get("pass"), bool):
+            prefill_pass = pre_verdict["pass"]
+        pre_obj = panel.get("prefill")
+        if isinstance(pre_obj, Mapping):
+            pre_score = pre_obj.get("score") if isinstance(pre_obj.get("score"), Mapping) else pre_obj
+            prefill_kl = _as_finite_float(pre_score.get("kl"))
+
+    # Fallback: check baseline.quality.checks["fidelity"] if panel wasn't attached directly.
+    if decode_pass is None or decode_kl is None:
+        baseline = report.get("baseline") if isinstance(report, Mapping) else None
+        quality = baseline.get("quality") if isinstance(baseline, Mapping) else None
+        checks = quality.get("checks") if isinstance(quality, Mapping) else None
+        if isinstance(checks, list):
+            for chk in checks:
+                if isinstance(chk, Mapping) and chk.get("id") == "fidelity":
+                    metrics = chk.get("metrics") if isinstance(chk.get("metrics"), Mapping) else {}
+                    if decode_pass is None:
+                        v = metrics.get("verdict")
+                        if isinstance(v, Mapping) and isinstance(v.get("pass"), bool):
+                            decode_pass = v["pass"]
+                        elif isinstance(chk.get("status"), str):
+                            decode_pass = chk["status"].lower() == "pass"
+                    if decode_kl is None:
+                        decode_kl = _as_finite_float(metrics.get("kl"))
+                    if decode_top1 is None:
+                        decode_top1 = _as_finite_float(metrics.get("top1"))
+
+    return {
+        "present": decode_pass is not None or decode_kl is not None,
+        "decode_verdict_pass": decode_pass,
+        "decode_kl": decode_kl,
+        "decode_top1": decode_top1,
+        "prefill_verdict_pass": prefill_pass,
+        "prefill_kl": prefill_kl,
+    }
+
+
+def extract_spec_lossless_summary(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Extracts `spec_lossless_set` verdict and passed/total counts from a bench report."""
+    panel = _find_bench_panel_result(report, "spec_lossless_set")
+    passed: bool | None = None
+    cases_passed: int | None = None
+    cases_total: int | None = None
+
+    if isinstance(panel, Mapping):
+        if isinstance(panel.get("pass"), bool):
+            passed = panel["pass"]
+        verdicts = panel.get("verdicts") or panel.get("cases")
+        if isinstance(verdicts, list) and verdicts:
+            cases_total = len(verdicts)
+            cases_passed = sum(1 for v in verdicts if isinstance(v, Mapping) and v.get("pass") is True)
+            if passed is None:
+                passed = cases_passed == cases_total
+        else:
+            if _is_nonneg_int(panel.get("passed")):
+                cases_passed = int(panel["passed"])
+            if _is_nonneg_int(panel.get("total")):
+                cases_total = int(panel["total"])
+            if passed is None and cases_passed is not None and cases_total is not None and cases_total > 0:
+                passed = cases_passed == cases_total
+
+    if passed is None:
+        baseline = report.get("baseline") if isinstance(report, Mapping) else None
+        quality = baseline.get("quality") if isinstance(baseline, Mapping) else None
+        checks = quality.get("checks") if isinstance(quality, Mapping) else None
+        if isinstance(checks, list):
+            for chk in checks:
+                if isinstance(chk, Mapping) and chk.get("id") in ("spec_lossless", "spec_lossless_set"):
+                    status = str(chk.get("status") or "").lower()
+                    if status in ("pass", "fail"):
+                        passed = status == "pass"
+
+    return {
+        "present": passed is not None,
+        "pass": passed,
+        "cases_passed": cases_passed,
+        "cases_total": cases_total,
+    }
+
+
+def extract_cache_exact_summary(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Extracts `cache_exact` verification status from a bench report.
+
+    Preserves strict `status == "pass"` requirements for all exact prefix-cache families.
+    For documented bounded-replay families (`APPROXIMATE_PREFIX_REPLAY_FAMILIES`, currently
+    `deepseek_v41`), `cuteafd-bench/src/baseline.rs` downgrades `CheckStatus::Pass` to
+    `CheckStatus::Info` strictly when all whole-prompt and whole-turn restores passed
+    byte-identically (`exact(2)`), ONLY `continuation_covered` is False (`short fresh
+    continuation path not covered`), and `continuation_vs_cold` argmax/KL parity is present
+    and valid. Accept that exact `"info"` shape only when every whole-restore metric,
+    summary invariant, and `continuation_vs_cold` parity check is positively proven.
+    """
+    srv = report.get("server") if isinstance(report, Mapping) else None
+    family = str(srv.get("family") or "").strip().lower() if isinstance(srv, Mapping) else ""
+
+    ce: Mapping[str, Any] | None = None
+    if isinstance(report, Mapping) and isinstance(report.get("cache_exact"), Mapping):
+        ce = report["cache_exact"]
+    if ce is None and isinstance(report, Mapping):
+        baseline = report.get("baseline")
+        quality = baseline.get("quality") if isinstance(baseline, Mapping) else None
+        checks = quality.get("checks") if isinstance(quality, Mapping) else None
+        if isinstance(checks, list):
+            for chk in checks:
+                if isinstance(chk, Mapping) and chk.get("id") in ("cache_exact", "cache"):
+                    ce = chk
+                    break
+    if ce is None and isinstance(report, Mapping):
+        ce = _find_bench_panel_result(report, "cache_exact")
+
+    if not isinstance(ce, Mapping):
+        return {"present": False, "pass": None, "status": "missing", "family": family or None}
+
+    if isinstance(ce.get("pass"), bool):
+        return {
+            "present": True,
+            "pass": ce["pass"],
+            "status": "pass" if ce["pass"] else "fail",
+            "family": family or None,
+        }
+
+    status = str(ce.get("status") or "").strip().lower()
+    summary = str(ce.get("summary") or "")
+    metrics = ce.get("metrics") if isinstance(ce.get("metrics"), Mapping) else {}
+    cvc = metrics.get("continuation_vs_cold")
+    cvc_kl = _as_finite_float(cvc.get("kl")) if isinstance(cvc, Mapping) else None
+
+    if status == "pass":
+        return {
+            "present": True,
+            "pass": True,
+            "status": "pass",
+            "family": family or None,
+            "continuation_vs_cold_kl": cvc_kl,
+        }
+    if status == "fail":
+        return {
+            "present": True,
+            "pass": False,
+            "status": "fail",
+            "family": family or None,
+            "continuation_vs_cold_kl": cvc_kl,
+            "summary": summary or None,
+        }
+    if status == "info":
+        is_approx_family = family in APPROXIMATE_PREFIX_REPLAY_FAMILIES
+        prompt_tokens = metrics.get("prompt_tokens")
+        prompt_restored = metrics.get("prompt_restored")
+        prompt_rows_compared = metrics.get("prompt_rows_compared")
+        turn_tokens = metrics.get("turn_tokens")
+        turn_restored = metrics.get("turn_restored")
+        turn_rows_compared = metrics.get("turn_rows_compared")
+        turn_prompt_rows_compared = metrics.get("turn_prompt_rows_compared")
+        continuation_covered = metrics.get("continuation_covered")
+
+        metrics_exact = (
+            _is_nonneg_int(prompt_tokens)
+            and int(prompt_tokens) > 0
+            and _is_nonneg_int(prompt_restored)
+            and int(prompt_restored) == int(prompt_tokens)
+            and _is_nonneg_int(prompt_rows_compared)
+            and int(prompt_rows_compared) >= 2
+            and _is_nonneg_int(turn_tokens)
+            and int(turn_tokens) > 0
+            and _is_nonneg_int(turn_restored)
+            and int(turn_restored) == int(turn_tokens)
+            and _is_nonneg_int(turn_rows_compared)
+            and int(turn_rows_compared) >= 2
+            and _is_nonneg_int(turn_prompt_rows_compared)
+            and int(turn_prompt_rows_compared) >= 2
+        )
+        continuation_uncovered = continuation_covered is False
+
+        m_prompt = re.search(r"prompt end:\s*(\d+)\s+restored,\s*(\d+)\s+rows byte-identical", summary)
+        m_turn = re.search(r"turn end:\s*(\d+)\s+restored,\s*(\d+)\s+rows byte-identical", summary)
+        summary_has_failure = any(
+            bad in summary
+            for bad in (
+                "DIFFER",
+                "no whole restore",
+                "did not reproduce",
+                "no decode rows recorded",
+                "turn's prompt:",
+            )
+        )
+        summary_exact = (
+            metrics_exact
+            and not summary_has_failure
+            and "short fresh continuation path not covered" in summary
+            and m_prompt is not None
+            and m_turn is not None
+            and int(m_prompt.group(1)) == int(prompt_tokens)
+            and int(m_prompt.group(2)) == int(prompt_rows_compared)
+            and int(m_turn.group(1)) == int(turn_tokens)
+            and int(m_turn.group(2)) == int(turn_rows_compared)
+        )
+        if isinstance(cvc, Mapping):
+            top1_raw = cvc.get("top1")
+            top1_ok = top1_raw is True or (_is_nonneg_int(top1_raw) and int(top1_raw) == 1)
+            warm_arg = cvc.get("warm_argmax")
+            cold_arg = cvc.get("cold_argmax")
+            argmax_ok = (
+                _is_nonneg_int(warm_arg)
+                and _is_nonneg_int(cold_arg)
+                and int(warm_arg) == int(cold_arg)
+            )
+            cvc_ok = cvc_kl is not None and cvc_kl >= 0.0 and top1_ok and argmax_ok
+        else:
+            cvc_ok = False
+
+        whole_restores_exact = bool(metrics_exact and summary_exact)
+        passed = bool(is_approx_family and whole_restores_exact and continuation_uncovered and cvc_ok)
+        if passed:
+            reason = "approximate_replay_exact_whole_restores_continuation_uncovered"
+        elif not is_approx_family:
+            reason = "info_status_disallowed_for_exact_family"
+        elif not continuation_uncovered:
+            reason = "continuation_covered_not_false_under_info_status"
+        elif not isinstance(cvc, Mapping):
+            reason = "continuation_vs_cold_missing"
+        elif not cvc_ok:
+            reason = "continuation_vs_cold_argmax_or_kl_invalid"
+        else:
+            reason = "incomplete_whole_restore_evidence_under_info_status"
+
+        return {
+            "present": True,
+            "pass": passed,
+            "status": "info",
+            "family": family or None,
+            "exact_whole_restores": whole_restores_exact,
+            "continuation_covered": continuation_covered if isinstance(continuation_covered, bool) else None,
+            "continuation_vs_cold_kl": cvc_kl,
+            "approximate_replay_family": is_approx_family,
+            "reason": reason,
+            "summary": summary or None,
+        }
+
+    return {
+        "present": True,
+        "pass": False,
+        "status": status or "unknown",
+        "family": family or None,
+        "continuation_vs_cold_kl": cvc_kl,
+        "summary": summary or None,
+    }
+
+
+def evaluate_g2_fidelity_comparison(
+    baseline_report: Mapping[str, Any],
+    candidate_report: Mapping[str, Any],
+    *,
+    greedy_comparison: Mapping[str, Any] | None = None,
+    baseline_memory: Mapping[str, Any] | None = None,
+    candidate_memory: Mapping[str, Any] | None = None,
+    max_kl_delta: float = 0.0,
+    require_spec_lossless: bool = True,
+    require_cache_exact: bool = True,
+) -> dict[str, Any]:
+    """Evaluates G2 Standard-tier fidelity (`verdict()` & KL delta vs local), `spec_lossless_set`, `cache_exact`, and `other_bytes == 0`."""
+    base_fid = extract_bench_fidelity_summary(baseline_report)
+    cand_fid = extract_bench_fidelity_summary(candidate_report)
+    cand_spec = extract_spec_lossless_summary(candidate_report)
+    base_cache = extract_cache_exact_summary(baseline_report)
+    cand_cache = extract_cache_exact_summary(candidate_report)
+
+    violations: list[str] = []
+    if base_fid["decode_verdict_pass"] is not True:
+        violations.append(f"baseline Standard-tier fidelity verdict did not pass ({base_fid['decode_verdict_pass']!r})")
+    if cand_fid["decode_verdict_pass"] is not True:
+        violations.append(f"candidate Standard-tier fidelity verdict did not pass ({cand_fid['decode_verdict_pass']!r})")
+    if cand_fid["prefill_verdict_pass"] is False:
+        violations.append("candidate Standard-tier prefill fidelity verdict failed")
+
+    kl_delta: float | None = None
+    abs_kl_delta: float | None = None
+    if base_fid["decode_kl"] is None or cand_fid["decode_kl"] is None:
+        violations.append(
+            f"missing Standard-tier KL metric (baseline={base_fid['decode_kl']!r}, candidate={cand_fid['decode_kl']!r})"
+        )
+    else:
+        kl_delta = cand_fid["decode_kl"] - base_fid["decode_kl"]
+        abs_kl_delta = abs(kl_delta)
+        if abs_kl_delta > max_kl_delta + 1e-12:
+            violations.append(
+                f"Standard-tier KL delta vs local |{kl_delta:.8f}| exceeds max_kl_delta={max_kl_delta:.8f}"
+            )
+
+    prefill_kl_delta: float | None = None
+    if base_fid["prefill_kl"] is not None and cand_fid["prefill_kl"] is not None:
+        prefill_kl_delta = cand_fid["prefill_kl"] - base_fid["prefill_kl"]
+        if abs(prefill_kl_delta) > max_kl_delta + 1e-12:
+            violations.append(
+                f"Standard-tier prefill KL delta vs local |{prefill_kl_delta:.8f}| exceeds max_kl_delta={max_kl_delta:.8f}"
+            )
+
+    if require_spec_lossless:
+        if cand_spec["pass"] is not True:
+            violations.append(
+                f"spec_lossless_set failed or missing (pass={cand_spec['pass']!r}, "
+                f"{cand_spec['cases_passed']}/{cand_spec['cases_total']})"
+            )
+    if require_cache_exact:
+        if cand_cache["pass"] is not True:
+            reason_suffix = f", reason={cand_cache['reason']!r}" if cand_cache.get("reason") else ""
+            violations.append(f"cache_exact failed or missing (status={cand_cache['status']!r}{reason_suffix})")
+        else:
+            if base_cache.get("status") == "pass" and cand_cache.get("status") != "pass":
+                violations.append(
+                    f"cache_exact regressed from baseline status='pass' to candidate status={cand_cache['status']!r}"
+                )
+            base_cvc_kl = base_cache.get("continuation_vs_cold_kl")
+            cand_cvc_kl = cand_cache.get("continuation_vs_cold_kl")
+            if base_cvc_kl is not None and cand_cvc_kl is not None:
+                cvc_kl_delta = cand_cvc_kl - base_cvc_kl
+                if abs(cvc_kl_delta) > max_kl_delta + 1e-12:
+                    violations.append(
+                        f"cache_exact continuation_vs_cold KL delta vs local |{cvc_kl_delta:.8f}| "
+                        f"exceeds max_kl_delta={max_kl_delta:.8f}"
+                    )
+
+    if greedy_comparison is not None and not greedy_comparison.get("text_exact"):
+        violations.append(
+            f"greedy byte-exact parity failed ({greedy_comparison.get('confound_reason') or 'mismatch'})"
+        )
+
+    for label, mem in (("baseline", baseline_memory), ("candidate", candidate_memory)):
+        if mem is not None:
+            if not mem.get("ok") or mem.get("other_bytes_total") != 0:
+                violations.append(
+                    f"{label} memory ledger failed (ok={mem.get('ok')!r}, other_bytes_total={mem.get('other_bytes_total')!r})"
+                )
+
+    return {
+        "ok": len(violations) == 0,
+        "verdict": "PASS" if not violations else "FAIL",
+        "baseline_fidelity": base_fid,
+        "candidate_fidelity": cand_fid,
+        "kl_delta": round(kl_delta, 10) if kl_delta is not None else None,
+        "abs_kl_delta": round(abs_kl_delta, 10) if abs_kl_delta is not None else None,
+        "prefill_kl_delta": round(prefill_kl_delta, 10) if prefill_kl_delta is not None else None,
+        "max_kl_delta": max_kl_delta,
+        "spec_lossless_set": cand_spec,
+        "baseline_cache_exact": base_cache,
+        "cache_exact": cand_cache,
+        "violations": violations,
+    }
+
+
+# ---------------------------------------------------------------------------
+# G3 Statistical A/B & 32K A/A power analysis (pure stdlib, per 2026-11-30 A/A)
+# ---------------------------------------------------------------------------
+
+
+def _betainc(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta function I_x(a, b) via Lentz's continued fraction."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    if x > (a + 1.0) / (a + b + 2.0):
+        return 1.0 - _betainc(b, a, 1.0 - x)
+    front = math.exp(
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log1p(-x)
+    ) / a
+
+    def _safe(v: float) -> float:
+        return v if abs(v) > 1e-300 else 1e-300
+
+    c = 1.0
+    d = 1.0 / _safe(1.0 - (a + b) * x / (a + 1.0))
+    h = d
+    for m in range(1, 1000):
+        num1 = m * (b - m) * x / ((a + 2 * m - 1) * (a + 2 * m))
+        d = 1.0 / _safe(1.0 + num1 * d)
+        c = _safe(1.0 + num1 / c)
+        h *= d * c
+        num2 = -(a + m) * (a + b + m) * x / ((a + 2 * m) * (a + 2 * m + 1))
+        d = 1.0 / _safe(1.0 + num2 * d)
+        c = _safe(1.0 + num2 / c)
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 1e-15:
+            return front * h
+    raise ArithmeticError("regularized incomplete beta function did not converge")
+
+
+def _gammainc_lower(a: float, x: float) -> float:
+    """Regularized lower incomplete gamma function P(a, x) supporting any positive real a."""
+    if x <= 0.0:
+        return 0.0
+    log_pref = a * math.log(x) - x - math.lgamma(a)
+    if x < a + 1.0:
+        # Series representation
+        ap = a
+        term = 1.0 / a
+        total = term
+        for _ in range(1, 1000):
+            ap += 1.0
+            term *= x / ap
+            total += term
+            if abs(term) < abs(total) * 1e-15:
+                return min(1.0, max(0.0, total * math.exp(log_pref)))
+        raise ArithmeticError("incomplete gamma series did not converge")
+
+    # Modified Lentz continued fraction for Q(a, x) = 1 - P(a, x)
+    def _safe(v: float) -> float:
+        return v if abs(v) > 1e-300 else 1e-300
+
+    b = x + 1.0 - a
+    c = 1.0 / 1e-300
+    d = 1.0 / _safe(b)
+    h = d
+    for i in range(1, 1000):
+        an = -i * (i - a)
+        b += 2.0
+        d = _safe(an * d + b)
+        c = _safe(b + an / c)
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 1e-15:
+            q = h * math.exp(log_pref)
+            return min(1.0, max(0.0, 1.0 - q))
+    raise ArithmeticError("incomplete gamma continued fraction did not converge")
+
+
+def _bisect_root(func: Callable[[float], float], lo: float, hi: float, steps: int = 160) -> float:
+    """Finds root of a monotone-increasing function on [lo, hi] via bisection."""
+    for _ in range(steps):
+        mid = 0.5 * (lo + hi)
+        if func(mid) < 0.0:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def _f_cdf(x: float, d1: int, d2: int) -> float:
+    return _betainc(d1 / 2.0, d2 / 2.0, (d1 * x) / (d1 * x + d2))
+
+
+def _student_t_critical(df: int, *, alpha: float = 0.05) -> float:
+    """Two-sided critical value t_{df, 1 - alpha/2}."""
+    if df < 1:
+        raise ValueError(f"degrees of freedom must be >= 1, got {df}")
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+    return _bisect_root(lambda t: alpha - _betainc(df / 2.0, 0.5, df / (df + t * t)), 0.0, 1e4)
+
+
+def _chi2_quantile(p: float, df: int) -> float:
+    if df < 1 or not (0.0 < p < 1.0):
+        raise ValueError(f"invalid chi2_quantile args p={p}, df={df}")
+    hi = max(100.0, df * 10.0)
+    while _gammainc_lower(df / 2.0, hi / 2.0) < p:
+        hi *= 2.0
+    return _bisect_root(lambda x: _gammainc_lower(df / 2.0, x / 2.0) - p, 0.0, hi)
+
+
+def _normal_cdf(x: float) -> float:
+    return 0.5 * math.erfc(-x / math.sqrt(2.0))
+
+
+def _paired_t_power(n: int, effect_sd: float, *, alpha: float = 0.05) -> float:
+    """Exact power of a two-sided paired t-test with n pairs for mean diff = effect_sd * pair_sd."""
+    df = n - 1
+    t_crit = _student_t_critical(df, alpha=alpha)
+    shift = effect_sd * math.sqrt(n)
+    steps = 2000
+    top = 10.0
+    log_c = math.log(2.0) + (df / 2.0) * math.log(df / 2.0) - math.lgamma(df / 2.0)
+
+    def _integrand(w: float) -> float:
+        if w <= 0.0:
+            return 0.0
+        return math.exp(log_c + (df - 1) * math.log(w) - df * w * w / 2.0) * (
+            _normal_cdf(shift - t_crit * w) + _normal_cdf(-shift - t_crit * w)
+        )
+
+    h = top / steps
+    total = _integrand(0.0) + _integrand(top)
+    for idx in range(1, steps):
+        total += (4.0 if idx % 2 else 2.0) * _integrand(idx * h)
+    return (h / 3.0) * total
+
+
+def aa_pairs_needed(
+    launch_log_sd: float,
+    *,
+    target_delta_ratio: float = 1.05,
+    power: float = 0.80,
+    alpha: float = 0.05,
+    min_pairs: int = 3,
+    max_pairs: int = 1000,
+) -> int | str:
+    """Fewest pairs (>= min_pairs) for two-sided paired t-test to detect target_delta_ratio with given power."""
+    if launch_log_sd <= 0.0:
+        return min_pairs
+    delta = abs(math.log(target_delta_ratio))
+    effect = delta / (math.sqrt(2.0) * launch_log_sd)
+    if _paired_t_power(min_pairs, effect, alpha=alpha) >= power:
+        return min_pairs
+    lo, hi = min_pairs, max_pairs
+    if _paired_t_power(hi, effect, alpha=alpha) < power:
+        return f"more than {max_pairs}"
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if _paired_t_power(mid, effect, alpha=alpha) >= power:
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
+def compute_aa_power_analysis(
+    launch_ttft_matrix: Sequence[Sequence[float]],
+    *,
+    target_delta_ratio: float = 1.05,
+    power: float = 0.80,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Exact 2026-11-30 A/A launch-effect & noncentral-t pair-sizing analysis (for 32K/8K prefill)."""
+    n_launches = len(launch_ttft_matrix)
+    if n_launches < 3:
+        raise ValueError(f"A/A power analysis requires at least 3 launches, got {n_launches}")
+    n_prompts = len(launch_ttft_matrix[0])
+    if n_prompts < 2:
+        raise ValueError(f"A/A power analysis requires at least 2 timed prompts per launch, got {n_prompts}")
+    for l_idx, row in enumerate(launch_ttft_matrix):
+        if len(row) != n_prompts:
+            raise ValueError(f"launch {l_idx} has {len(row)} prompts, expected {n_prompts}")
+        if any(not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) or v <= 0.0 for v in row):
+            raise ValueError(f"launch {l_idx} contains non-positive or non-finite TTFT sample")
+
+    medians = [statistics.median(row) for row in launch_ttft_matrix]
+    grand_median = statistics.median(medians)
+    y = [[math.log(v) for v in row] for row in launch_ttft_matrix]
+    grand_mean = statistics.fmean(v for row in y for v in row)
+    launch_means = [statistics.fmean(row) for row in y]
+    prompt_means = [statistics.fmean(y[l][p] for l in range(n_launches)) for p in range(n_prompts)]
+
+    df_err = (n_launches - 1) * (n_prompts - 1)
+    ms_e = (
+        sum(
+            (y[l][p] - launch_means[l] - prompt_means[p] + grand_mean) ** 2
+            for l in range(n_launches)
+            for p in range(n_prompts)
+        )
+        / df_err
+    )
+    ms_l = n_prompts * sum((m - grand_mean) ** 2 for m in launch_means) / (n_launches - 1)
+    launch_f = (ms_l / ms_e) if ms_e > 0.0 else float("inf")
+    f_5pct = _bisect_root(lambda x: _f_cdf(x, n_launches - 1, df_err) - 0.95, 0.0, 1e4)
+
+    df_launch = n_launches - 1
+    s_measured = statistics.stdev(math.log(m) for m in medians)
+    upper_80 = s_measured * math.sqrt(df_launch / _chi2_quantile(0.20, df_launch))
+    upper_95 = s_measured * math.sqrt(df_launch / _chi2_quantile(0.05, df_launch))
+    spreads = {
+        "as_measured": s_measured,
+        "upper_80": upper_80,
+        "upper_95": upper_95,
+    }
+    pairs_exact = {
+        k: aa_pairs_needed(v, target_delta_ratio=target_delta_ratio, power=power, alpha=alpha)
+        for k, v in spreads.items()
+    }
+    return {
+        "launches": n_launches,
+        "prompts_per_launch": n_prompts,
+        "launch_median_ttft_s": [round(m, 6) for m in medians],
+        "median_of_launch_medians_s": round(grand_median, 6),
+        "single_request_noise_pct": round(100.0 * math.sqrt(ms_e), 4),
+        "launch_f": round(launch_f, 4) if math.isfinite(launch_f) else None,
+        "f_5pct_point": round(f_5pct, 4),
+        "launch_effect_detected": launch_f > f_5pct,
+        "spread_of_launch_medians_pct": {k: round(100.0 * v, 4) for k, v in spreads.items()},
+        "pairs_for_target_exact": pairs_exact,
+        "recommended_pairs_95pct_upper": pairs_exact["upper_95"],
+        "target_delta_ratio": target_delta_ratio,
+        "power": power,
+        "alpha": alpha,
+    }
+
+
+def analyze_paired_log_diff(
+    pairs: Sequence[Mapping[str, Any]],
+    *,
+    stop_bar_ratio: float = G3_STOP_BAR_RATIO,
+    higher_is_better: bool = True,
+    alpha: float = 0.05,
+    min_settled_pairs: int = 3,
+    require_zero_graph_captures: bool = True,
+) -> dict[str, Any]:
+    """Evaluates matched paired A/B speed metrics using mean log difference `mean(log(cand / base))`.
+
+    Strict fail-closed / statistical discipline (#1712 I8):
+      - Any prompt-hash or output-text mismatch -> `verdict="CONFOUNDED"` (not like-for-like refusal).
+      - Any nonzero steady-state CUDA graph captures -> `verdict="FAIL"`.
+      - Any thermal/clock/power-cap confounding -> `verdict="not settled"`, `confounded=True`.
+      - Insufficient pairs (`n < min_settled_pairs`) -> `verdict="not settled"`.
+      - Entire 95% Student-t CI at/better than stop bar -> `verdict="PASS"`, `settled=True`.
+      - Entire 95% Student-t CI strictly worse than stop bar -> `verdict="FAIL"`, `settled=True`.
+      - 95% CI straddling the stop bar -> `verdict="not settled"`, `settled=False`.
+    """
+    if not (0.0 < stop_bar_ratio <= 1.0):
+        raise ValueError(f"stop_bar_ratio must be in (0, 1], got {stop_bar_ratio}")
+    if not pairs:
+        return {
+            "verdict": "not settled",
+            "classification": "not settled",
+            "settled": False,
+            "confounded": True,
+            "reason": "no_pairs_recorded",
+            "pair_count": 0,
+            "stop_bar_ratio": stop_bar_ratio,
+            "higher_is_better": higher_is_better,
+            "mean_log_diff": None,
+            "stdev_log_diff": None,
+            "se_log_diff": None,
+            "ci_95_log": None,
+            "ci_95_ratio": None,
+            "geom_mean_ratio": None,
+            "paired_median_ratio": None,
+            "order_counts": {"AB": 0, "BA": 0},
+            "order_balanced": False,
+            "confound_reasons": ["no_pairs_recorded"],
+            "graph_capture_violations": [],
+        }
+
+    order_counts = {"AB": 0, "BA": 0}
+    text_mismatches: list[int] = []
+    prompt_mismatches: list[int] = []
+    thermal_confound_reasons: list[str] = []
+    graph_violations: list[str] = []
+    invalid_metric_pairs: list[int] = []
+    ratios: list[float] = []
+    log_diffs: list[float] = []
+
+    for idx, pair in enumerate(pairs):
+        p_idx = int(pair.get("pair_index", idx))
+        order = str(pair.get("order") or ("AB" if idx % 2 == 0 else "BA")).upper()
+        if order in order_counts:
+            order_counts[order] += 1
+
+        if pair.get("prompts_matched") is False:
+            prompt_mismatches.append(p_idx)
+        if pair.get("text_exact") is False:
+            text_mismatches.append(p_idx)
+
+        if pair.get("thermal_confounded"):
+            reasons = pair.get("confound_reasons") or [f"pair_{p_idx}:thermal_confounded"]
+            thermal_confound_reasons.extend(str(r) for r in reasons)
+
+        if require_zero_graph_captures:
+            for side_key in ("baseline_graph_captures_delta", "candidate_graph_captures_delta"):
+                gc = pair.get(side_key)
+                if not _is_nonneg_int(gc):
+                    graph_violations.append(f"pair_{p_idx}:{side_key}_invalid({gc!r})")
+                elif int(gc) > 0:
+                    graph_violations.append(f"pair_{p_idx}:{side_key}={int(gc)}>0")
+
+        base_v = _as_finite_float(pair.get("baseline_value"))
+        cand_v = _as_finite_float(pair.get("candidate_value"))
+        if base_v is None or cand_v is None or base_v <= 0.0 or cand_v <= 0.0:
+            invalid_metric_pairs.append(p_idx)
+            continue
+        ratio = cand_v / base_v
+        ratios.append(ratio)
+        log_diffs.append(math.log(ratio))
+
+    n = len(log_diffs)
+    order_balanced = abs(order_counts["AB"] - order_counts["BA"]) <= 1 and (
+        n < 2 or (order_counts["AB"] > 0 and order_counts["BA"] > 0)
+    )
+
+    mean_log_diff: float | None = statistics.fmean(log_diffs) if n >= 1 else None
+    stdev_log_diff: float | None = statistics.stdev(log_diffs) if n >= 2 else None
+    se_log_diff: float | None = (stdev_log_diff / math.sqrt(n)) if (stdev_log_diff is not None and n >= 2) else None
+    geom_mean_ratio: float | None = math.exp(mean_log_diff) if mean_log_diff is not None else None
+    paired_median_ratio: float | None = statistics.median(ratios) if ratios else None
+
+    ci_95_log: list[float] | None = None
+    ci_95_ratio: list[float] | None = None
+    t_crit: float | None = None
+    if mean_log_diff is not None and se_log_diff is not None and n >= 2:
+        t_crit = _student_t_critical(n - 1, alpha=alpha)
+        half = t_crit * se_log_diff
+        lo_log = mean_log_diff - half
+        hi_log = mean_log_diff + half
+        ci_95_log = [round(lo_log, 6), round(hi_log, 6)]
+        ci_95_ratio = [round(math.exp(lo_log), 4), round(math.exp(hi_log), 4)]
+
+    # Strict decision precedence:
+    # 1. Prompt / generated text mismatch -> CONFOUNDED refusal (not like-for-like; NEVER pass!)
+    # 2. Invalid metrics or nonzero steady-state graph captures -> FAIL
+    # 3. Thermal confounding -> "not settled" (confounded=True)
+    # 4. Too few pairs or missing CI -> "not settled"
+    # 5. Settled PASS / settled FAIL / straddling CI -> "not settled"
+    confound_reasons: list[str] = []
+    if prompt_mismatches:
+        confound_reasons.append(f"prompt_hash_mismatch(pairs={prompt_mismatches})")
+    if text_mismatches:
+        confound_reasons.append(f"generated_text_mismatch_not_like_for_like(pairs={text_mismatches})")
+    confound_reasons.extend(thermal_confound_reasons)
+
+    if prompt_mismatches or text_mismatches:
+        verdict = "CONFOUNDED"
+        classification = "confounded"
+        settled = False
+        confounded = True
+        reason = (
+            "prompt_hash_mismatch" if prompt_mismatches else "generated_text_mismatch_not_like_for_like"
+        )
+    elif invalid_metric_pairs:
+        verdict = "FAIL"
+        classification = "fail"
+        settled = False
+        confounded = False
+        reason = f"invalid_non_positive_metric(pairs={invalid_metric_pairs})"
+    elif graph_violations:
+        verdict = "FAIL"
+        classification = "fail"
+        settled = False
+        confounded = False
+        reason = (
+            "nonzero_steady_state_graph_captures"
+            if any(">0" in v for v in graph_violations)
+            else "missing_or_invalid_graph_captures"
+        )
+    elif thermal_confound_reasons:
+        verdict = "not settled"
+        classification = "not settled"
+        settled = False
+        confounded = True
+        reason = "thermal_or_clock_confounded"
+    elif n < min_settled_pairs or ci_95_log is None:
+        verdict = "not settled"
+        classification = "not settled"
+        settled = False
+        confounded = False
+        reason = f"insufficient_pairs(n={n}<{min_settled_pairs})"
+    else:
+        lo_log, hi_log = mean_log_diff - (t_crit * se_log_diff), mean_log_diff + (t_crit * se_log_diff)  # type: ignore[operator]
+        if higher_is_better:
+            log_bar = math.log(stop_bar_ratio)
+            if lo_log >= log_bar - 1e-12:
+                verdict = "PASS"
+                classification = "pass"
+                settled = True
+                confounded = False
+                reason = "ci_above_stop_bar"
+            elif hi_log < log_bar - 1e-12:
+                verdict = "FAIL"
+                classification = "fail"
+                settled = True
+                confounded = False
+                reason = "ci_below_stop_bar"
+            else:
+                verdict = "not settled"
+                classification = "not settled"
+                settled = False
+                confounded = False
+                reason = "confidence_interval_straddles_stop_bar"
+        else:
+            # Lower is better (TTFT/TPOT latency): throughput >= stop_bar_ratio <=> latency <= 1/stop_bar_ratio.
+            log_bar = math.log(1.0 / stop_bar_ratio)
+            if hi_log <= log_bar + 1e-12:
+                verdict = "PASS"
+                classification = "pass"
+                settled = True
+                confounded = False
+                reason = "ci_within_latency_stop_bar"
+            elif lo_log > log_bar + 1e-12:
+                verdict = "FAIL"
+                classification = "fail"
+                settled = True
+                confounded = False
+                reason = "ci_exceeds_latency_stop_bar"
+            else:
+                verdict = "not settled"
+                classification = "not settled"
+                settled = False
+                confounded = False
+                reason = "confidence_interval_straddles_stop_bar"
+
+    return {
+        "verdict": verdict,
+        "classification": classification,
+        "settled": settled,
+        "confounded": confounded,
+        "reason": reason,
+        "pair_count": n,
+        "stop_bar_ratio": stop_bar_ratio,
+        "higher_is_better": higher_is_better,
+        "mean_log_diff": round(mean_log_diff, 6) if mean_log_diff is not None else None,
+        "stdev_log_diff": round(stdev_log_diff, 6) if stdev_log_diff is not None else None,
+        "se_log_diff": round(se_log_diff, 6) if se_log_diff is not None else None,
+        "t_critical": round(t_crit, 4) if t_crit is not None else None,
+        "ci_95_log": ci_95_log,
+        "ci_95_ratio": ci_95_ratio,
+        "geom_mean_ratio": round(geom_mean_ratio, 4) if geom_mean_ratio is not None else None,
+        "paired_median_ratio": round(paired_median_ratio, 4) if paired_median_ratio is not None else None,
+        "order_counts": order_counts,
+        "order_balanced": order_balanced,
+        "confound_reasons": confound_reasons,
+        "graph_capture_violations": graph_violations,
+    }
+
+
+def build_g3_prefill_prompts(
+    pair_seed: str,
+    *,
+    target_tokens: int,
+    count: int = 4,
+) -> list[dict[str, Any]]:
+    """Builds deterministic cold 8K/32K prefill prompts with per-pair nonces and SHA-256 hashes."""
+    if target_tokens < 64:
+        raise ValueError(f"target_tokens must be >= 64, got {target_tokens}")
+    target_chars = target_tokens * 4
+    prompts: list[dict[str, Any]] = []
+    for idx in range(count):
+        nonce = hashlib.sha256(f"{pair_seed}:prefill-{target_tokens}:{idx}".encode("utf-8")).hexdigest()[:16]
+        blocks = [f"[g3-prefill-{target_tokens}:{nonce}:p{idx}] Cold prefill benchmark corpus.\n"]
+        sec = 1
+        while sum(len(b) for b in blocks) < target_chars:
+            for para in G3_SYSTEM_DOC_PARAGRAPHS:
+                blocks.append(f"[{nonce}:{sec}] " + para.format(idx=sec))
+            sec += 1
+        body = "\n\n".join(blocks)[:target_chars]
+        text = f"{body}\n\nRespond with a single concise sentence summarizing section 1."
+        prompts.append(
+            {
+                "id": f"prefill_{target_tokens}_{idx}",
+                "nonce": nonce,
+                "target_tokens": target_tokens,
+                "prompt": text,
+                "prompt_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            }
+        )
+    return prompts
+
+
+# ---------------------------------------------------------------------------
+# G4 Interference & Telemetry helpers
+# ---------------------------------------------------------------------------
+
+
+def parse_proc_stat_cpu(text: str) -> dict[str, int]:
+    """Parses the aggregate `cpu ...` line of `/proc/stat` into (busy, total) jiffies."""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("cpu "):
+            parts = line.split()
+            nums = [int(x) for x in parts[1:] if x.isdigit()]
+            if len(nums) < 4:
+                raise ValueError(f"malformed /proc/stat cpu line: {line!r}")
+            idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+            total = sum(nums)
+            return {"busy": total - idle, "idle": idle, "total": total}
+    raise ValueError("missing aggregate 'cpu ' line in /proc/stat output")
+
+
+def compute_cpu_utilization_pct(before: Mapping[str, int], after: Mapping[str, int]) -> float | None:
+    """Computes CPU utilization percentage [0, 100] between two `/proc/stat` snapshots."""
+    dt = int(after["total"]) - int(before["total"])
+    db = int(after["busy"]) - int(before["busy"])
+    if dt <= 0 or db < 0:
+        return None
+    return round(100.0 * db / dt, 4)
+
+
+def extract_decode_engram_read_latency_us_per_rank(
+    stats_before: Mapping[str, Any] | None,
+    stats_after: Mapping[str, Any] | None,
+    *,
+    spark_ranks: int,
+    explicit_read_us_per_rank: float | None = None,
+) -> dict[str, Any]:
+    """Extracts decode Engram RDMA READ latency (us/rank) from explicit telemetry or `/v1/stats` deltas."""
+    if explicit_read_us_per_rank is not None:
+        val = _as_finite_float(explicit_read_us_per_rank)
+        return {
+            "us_per_rank": round(val, 3) if val is not None else None,
+            "source": "explicit",
+            "samples": 1 if val is not None else 0,
+        }
+
+    # Preferred: direct remote_arena decode read latency telemetry if emitted by daemon.
+    if isinstance(stats_after, Mapping):
+        ra = stats_after.get("remote_arena")
+        if isinstance(ra, Mapping):
+            direct_us = _as_finite_float(ra.get("decode_engram_read_us_per_rank"))
+            if direct_us is not None:
+                return {
+                    "us_per_rank": round(direct_us, 3),
+                    "source": "stats.remote_arena.decode_engram_read_us_per_rank",
+                    "samples": int(ra.get("decode_engram_reads") or 1),
+                }
+
+    # Fallback: `/v1/stats` mapped_tables cumulative deltas (decode_stall_ns / decode_steps / spark_ranks).
+    def _engram_cum(stats: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+        if not isinstance(stats, Mapping):
+            return None
+        tables = stats.get("mapped_tables")
+        if not isinstance(tables, list) or not tables:
+            return None
+        for tbl in tables:
+            if isinstance(tbl, Mapping) and isinstance(tbl.get("cumulative"), Mapping):
+                return tbl["cumulative"]
+        return None
+
+    b_cum = _engram_cum(stats_before)
+    a_cum = _engram_cum(stats_after)
+    if a_cum is not None:
+        d_steps = int(a_cum.get("decode_steps") or 0) - int((b_cum or {}).get("decode_steps") or 0)
+        d_stall_ns = int(a_cum.get("decode_stall_ns") or 0) - int((b_cum or {}).get("decode_stall_ns") or 0)
+        ranks_div = max(1, int(spark_ranks))
+        if d_steps > 0 and d_stall_ns >= 0:
+            us_per_rank = (d_stall_ns / d_steps / 1000.0) / ranks_div
+            return {
+                "us_per_rank": round(us_per_rank, 3),
+                "source": "stats.mapped_tables.decode_stall_ns_per_step_rank",
+                "samples": d_steps,
+            }
+    return {"us_per_rank": None, "source": "missing", "samples": 0}
+
+
+def evaluate_g4_interference(
+    quiet_metrics: Mapping[str, Any],
+    burst_metrics: Mapping[str, Any],
+    *,
+    baseline_burst_metrics: Mapping[str, Any] | None = None,
+    burst_prompt_parity: Mapping[str, Any] | None = None,
+    max_decode_read_us_per_rank: float = G4_MAX_DECODE_READ_US_PER_RANK,
+    max_spark_cpu_delta_pct: float = G4_MAX_SPARK_CPU_DELTA_PCT,
+    max_moe_tpot_p99_regression_pct: float = G4_MAX_MOE_TPOT_P99_REGRESSION_PCT,
+) -> dict[str, Any]:
+    """Enforces G4 interference budgets at matched burst load (`spark` vs `local`):
+    decode READ <= 50 us/rank, Spark CPU delta (burst - quiet) < 2%, matched-load MoE TPOT p99
+    regression <= 5% (`spark_burst` vs `local_burst`), matched burst prompt/output parity
+    (like-for-like greedy outputs), `other_bytes == 0`, and clean thermal windows.
+    """
+    violations: list[str] = []
+
+    read_us = _as_finite_float(burst_metrics.get("decode_read_latency_us_per_rank"))
+    read_budget_ok = read_us is not None and 0.0 <= read_us <= max_decode_read_us_per_rank
+    if read_us is None:
+        violations.append("missing decode_read_latency_us_per_rank telemetry")
+    elif read_us < 0.0 or read_us > max_decode_read_us_per_rank:
+        violations.append(
+            f"decode Engram RDMA READ latency {read_us:.3f} us/rank exceeds budget <= {max_decode_read_us_per_rank:.3f} us/rank"
+        )
+
+    quiet_cpu = quiet_metrics.get("spark_cpu_pct")
+    burst_cpu = burst_metrics.get("spark_cpu_pct")
+    spark_cpu_deltas: dict[str, float | None] = {}
+    if not isinstance(quiet_cpu, Mapping) or not isinstance(burst_cpu, Mapping) or not burst_cpu:
+        violations.append("missing Spark worker CPU telemetry for quiet/burst windows")
+    else:
+        for host in sorted(set(quiet_cpu) | set(burst_cpu)):
+            qv = _as_finite_float(quiet_cpu.get(host))
+            bv = _as_finite_float(burst_cpu.get(host))
+            if qv is None or bv is None:
+                spark_cpu_deltas[host] = None
+                violations.append(f"{host}: missing quiet/burst Spark CPU percentage")
+            else:
+                delta = round(bv - qv, 4)
+                spark_cpu_deltas[host] = delta
+                # Strictly `< 2%` per RFC #425 R2 §5 G4!
+                if delta >= max_spark_cpu_delta_pct:
+                    violations.append(
+                        f"{host}: Spark CPU delta {delta:.3f}% violates budget < {max_spark_cpu_delta_pct:.3f}%"
+                    )
+
+    # Matched-load spark-burst vs local-burst MoE TPOT p99 comparison (NEVER quiet vs burst!).
+    matched_load_ok = True
+    baseline_p99: float | None = None
+    burst_p99 = _as_finite_float(burst_metrics.get("moe_tpot_p99_ms"))
+    tpot_regression_pct: float | None = None
+
+    if not isinstance(baseline_burst_metrics, Mapping):
+        matched_load_ok = False
+        violations.append(
+            "missing matched-load local baseline burst metrics (refusing unmatched quiet-vs-burst MoE TPOT p99 comparison)"
+        )
+    else:
+        base_lp = baseline_burst_metrics.get("load_profile")
+        cand_lp = burst_metrics.get("load_profile")
+        if base_lp is not None or cand_lp is not None:
+            if not isinstance(base_lp, Mapping) or not isinstance(cand_lp, Mapping) or dict(base_lp) != dict(cand_lp):
+                matched_load_ok = False
+                violations.append(
+                    f"unmatched G4 load_profile between local baseline ({base_lp!r}) and spark burst ({cand_lp!r})"
+                )
+            elif str(cand_lp.get("mode") or "").lower() == "quiet" or (
+                _is_nonneg_int(cand_lp.get("prefill_burst_count")) and int(cand_lp["prefill_burst_count"]) <= 0
+            ):
+                matched_load_ok = False
+                violations.append(
+                    f"invalid G4 burst load_profile (expected concurrent prefill burst, got {dict(cand_lp)!r})"
+                )
+
+        base_conc = baseline_burst_metrics.get("concurrency")
+        cand_conc = burst_metrics.get("concurrency")
+        if base_conc is not None or cand_conc is not None:
+            if not (
+                _is_nonneg_int(base_conc)
+                and _is_nonneg_int(cand_conc)
+                and int(base_conc) > 0
+                and int(base_conc) == int(cand_conc)
+            ):
+                matched_load_ok = False
+                violations.append(
+                    f"unmatched G4 concurrency between local baseline ({base_conc!r}) and spark burst ({cand_conc!r})"
+                )
+
+        for hash_key in ("prompt_sha256s", "prefill_prompt_sha256s"):
+            base_hashes = baseline_burst_metrics.get(hash_key)
+            cand_hashes = burst_metrics.get(hash_key)
+            if base_hashes is not None or cand_hashes is not None:
+                if (
+                    not isinstance(base_hashes, list)
+                    or not isinstance(cand_hashes, list)
+                    or not base_hashes
+                    or base_hashes != cand_hashes
+                ):
+                    matched_load_ok = False
+                    violations.append(
+                        f"unmatched G4 {hash_key} between local baseline and spark burst"
+                    )
+
+        baseline_p99 = _as_finite_float(baseline_burst_metrics.get("moe_tpot_p99_ms"))
+        if baseline_p99 is None or baseline_p99 <= 0.0 or burst_p99 is None or burst_p99 <= 0.0:
+            violations.append(
+                f"missing or non-positive matched-load MoE TPOT p99 telemetry "
+                f"(local_burst={baseline_p99!r}, spark_burst={burst_p99!r})"
+            )
+        else:
+            tpot_regression_pct = round(100.0 * (burst_p99 - baseline_p99) / baseline_p99, 4)
+            if tpot_regression_pct > max_moe_tpot_p99_regression_pct:
+                violations.append(
+                    f"MoE TPOT p99 regression {tpot_regression_pct:.3f}% "
+                    f"(spark={burst_p99:.4f} ms vs local={baseline_p99:.4f} ms) "
+                    f"exceeds budget <= {max_moe_tpot_p99_regression_pct:.3f}%"
+                )
+
+    # Enforce matched-burst prompt & greedy output parity (fail closed when not like-for-like).
+    effective_parity: Mapping[str, Any] | None = None
+    if burst_prompt_parity is not None:
+        effective_parity = burst_prompt_parity
+    elif isinstance(baseline_burst_metrics, Mapping) and (
+        baseline_burst_metrics.get("decode_outputs") is not None
+        or burst_metrics.get("decode_outputs") is not None
+    ):
+        effective_parity = compare_greedy_outputs(
+            baseline_burst_metrics.get("decode_outputs") or [],
+            burst_metrics.get("decode_outputs") or [],
+        )
+
+    burst_prompt_parity_ok: bool = False
+    if effective_parity is None:
+        matched_load_ok = False
+        burst_prompt_parity_ok = False
+        violations.append("missing G4 burst prompt/output parity evidence (fail closed)")
+    elif not isinstance(effective_parity, Mapping):
+        matched_load_ok = False
+        burst_prompt_parity_ok = False
+        violations.append(f"invalid G4 burst_prompt_parity payload: {effective_parity!r}")
+    else:
+        prompts_matched = effective_parity.get("prompts_matched")
+        text_exact = effective_parity.get("text_exact")
+        prompts_checked = effective_parity.get("prompts_checked")
+        if prompts_matched is not True:
+            matched_load_ok = False
+            burst_prompt_parity_ok = False
+            reason = effective_parity.get("confound_reason") or "prompts_matched_false"
+            pm = effective_parity.get("prompt_mismatches") or []
+            violations.append(
+                f"G4 burst prompt parity failed (prompts_matched={prompts_matched!r}, "
+                f"reason={reason}, prompt_mismatches={len(pm) if isinstance(pm, list) else pm!r})"
+            )
+        elif text_exact is not True:
+            matched_load_ok = False
+            burst_prompt_parity_ok = False
+            reason = effective_parity.get("confound_reason") or "generated_text_mismatch_not_like_for_like"
+            om = effective_parity.get("output_mismatches") or []
+            violations.append(
+                f"G4 burst greedy output texts diverged between local and spark arms "
+                f"(not like-for-like: text_exact={text_exact!r}, reason={reason}, "
+                f"output_mismatches={len(om) if isinstance(om, list) else om!r})"
+            )
+        elif prompts_checked is not None and not (_is_nonneg_int(prompts_checked) and int(prompts_checked) > 0):
+            matched_load_ok = False
+            burst_prompt_parity_ok = False
+            violations.append(
+                f"G4 burst prompt parity recorded invalid prompts_checked={prompts_checked!r}"
+            )
+        elif effective_parity.get("confounded") is True:
+            matched_load_ok = False
+            burst_prompt_parity_ok = False
+            reason = effective_parity.get("confound_reason") or "parity_confounded"
+            violations.append(f"G4 burst prompt parity confounded ({reason})")
+        else:
+            burst_prompt_parity_ok = True
+
+    window_records: list[tuple[str, Mapping[str, Any]]] = [("quiet", quiet_metrics), ("burst", burst_metrics)]
+    if isinstance(baseline_burst_metrics, Mapping):
+        window_records.append(("baseline_burst", baseline_burst_metrics))
+
+    # Check memory other_bytes == 0 across all measured windows.
+    for label, rec in window_records:
+        mem = rec.get("memory")
+        if isinstance(mem, Mapping) and (not mem.get("ok") or mem.get("other_bytes_total") != 0):
+            violations.append(
+                f"{label}: memory audit failed (ok={mem.get('ok')!r}, other_bytes_total={mem.get('other_bytes_total')!r})"
+            )
+
+    # Check thermal snapshots on quiet, burst, AND matched local baseline burst windows.
+    thermal_confound_reasons: list[str] = []
+    for label, rec in window_records:
+        th = rec.get("thermal")
+        if not isinstance(th, Mapping):
+            thermal_confound_reasons.append(f"{label}:thermal_snapshot_missing")
+        elif th.get("confounded"):
+            thermal_confound_reasons.extend(f"{label}:{r}" for r in (th.get("reasons") or ["confounded"]))
+
+    thermal_confounded = len(thermal_confound_reasons) > 0
+    if violations:
+        verdict = "FAIL"
+    elif thermal_confounded:
+        verdict = "CONFOUNDED"
+    else:
+        verdict = "PASS"
+
+    return {
+        "ok": verdict == "PASS",
+        "verdict": verdict,
+        "comparison_mode": "matched_burst_spark_vs_local",
+        "matched_load_verified": matched_load_ok,
+        "burst_prompt_parity_ok": burst_prompt_parity_ok,
+        "burst_prompt_parity": dict(effective_parity) if isinstance(effective_parity, Mapping) else None,
+        "decode_read_latency_us_per_rank": read_us,
+        "read_latency_budget_ok": read_budget_ok,
+        "spark_cpu_delta_pct": spark_cpu_deltas,
+        "max_observed_spark_cpu_delta_pct": (
+            max(v for v in spark_cpu_deltas.values() if v is not None)
+            if any(v is not None for v in spark_cpu_deltas.values())
+            else None
+        ),
+        "baseline_moe_tpot_p99_ms": baseline_p99,
+        "candidate_moe_tpot_p99_ms": burst_p99,
+        "moe_tpot_p99_regression_pct": tpot_regression_pct,
+        "budgets": {
+            "max_decode_read_us_per_rank": max_decode_read_us_per_rank,
+            "max_spark_cpu_delta_pct": max_spark_cpu_delta_pct,
+            "max_moe_tpot_p99_regression_pct": max_moe_tpot_p99_regression_pct,
+        },
+        "thermal_confounded": thermal_confounded,
+        "thermal_confound_reasons": thermal_confound_reasons,
+        "violations": violations,
+    }
+
+
+# ---------------------------------------------------------------------------
+# G5 Fault Injection (a: mid-burst Spark kill; b: real memory refusal #1715)
+# ---------------------------------------------------------------------------
+
+
+def _parse_iso_subsec_epoch_s(ts_text: str) -> float | None:
+    """Parses a sub-second ISO-8601 timestamp string into POSIX epoch seconds."""
+    cleaned = ts_text.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    m_frac = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\.(\d+)([+-]\d{2}:\d{2})$", cleaned)
+    if not m_frac:
+        return None
+    frac_us = (m_frac.group(2) + "000000")[:6]
+    normalized = f"{m_frac.group(1)}.{frac_us}{m_frac.group(3)}"
+    try:
+        return datetime.datetime.fromisoformat(normalized).timestamp()
+    except ValueError:
+        return None
+
+
+def parse_g5a_health_response(health_status: int | None, health_detail: str) -> dict[str, Any]:
+    """Parses CuteAFD `/health` HTTP 503 JSON (`{"status":"unavailable","reason":"..."}`).
+
+    `cuteafd_transport::health::record_failure()` stores the process-terminal failure reason in
+    a `OnceLock<String>` surfaced directly by `/health` HTTP 503 JSON without necessarily emitting
+    a `tracing` log line. A bare HTTP 503 (or `None` connection error) without CuteAFD's structured
+    unavailable JSON + recognized terminal reason does NOT satisfy `terminal_health_recorded`.
+    """
+    unhealthy = isinstance(health_status, int) and not isinstance(health_status, bool) and health_status != 200
+    reason: str | None = None
+    remote_arena_terminal = False
+    terminal_recorded = False
+    if health_status == 503 and isinstance(health_detail, str) and health_detail.strip().startswith("{"):
+        try:
+            payload = json.loads(health_detail)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, Mapping) and str(payload.get("status") or "").strip().lower() == "unavailable":
+            raw_reason = payload.get("reason")
+            if isinstance(raw_reason, str) and raw_reason.strip():
+                reason = raw_reason.strip()
+                lowered = reason.lower()
+                remote_arena_terminal = "remotearena terminal failure" in lowered
+                terminal_recorded = any(tok in lowered for tok in _G5A_HEALTH_TERMINAL_REASONS)
+    return {
+        "health_post_kill_unhealthy": unhealthy,
+        "health_reason": reason,
+        "remote_arena_terminal": remote_arena_terminal,
+        "terminal_health_recorded": terminal_recorded,
+    }
+
+
+def parse_g5a_coordinator_logs(log_text: str) -> dict[str, Any]:
+    """Parses real coordinator logs for G5(a) `#408` drain timing, local `MappedTable` failover, and terminal health."""
+    clean = _ANSI_ESCAPE_RE.sub("", log_text or "")
+    lines = clean.splitlines()
+
+    failover_observed = False
+    terminal_health_recorded = False
+    drain_ms_samples: list[float] = []
+    fault_timestamps: list[float] = []
+    fault_log_lines = 0
+
+    for line in lines:
+        lowered = line.lower()
+        is_direct_failover = "failing over explicitly to local mappedtable" in lowered
+        is_lookahead_failover = (
+            ("token-table decode look-ahead read failed; rows load on demand" in lowered
+             or "token-table look-ahead stopped for a request; its rows load on demand" in lowered)
+            and "remotearena" in lowered
+        )
+        if is_direct_failover or is_lookahead_failover:
+            failover_observed = True
+
+        is_terminal_line = (
+            "remotearena terminal failure" in lowered
+            or "health::record_failure" in lowered
+            or "process-terminal" in lowered
+            or "native target worker stopped" in lowered
+        )
+        if is_terminal_line:
+            terminal_health_recorded = True
+
+        # Strictly scope fault-context lines so normal startup INFO lines (e.g.
+        # "V4.1 Spark RemoteArena admission planned") or unrelated debug timing lines
+        # NEVER pollute fault timestamps or drain metrics.
+        is_explicit_fault = any(tok in lowered for tok in _G5A_EXPLICIT_FAULT_LINE_TOKENS)
+        is_qualified_ra_fault = (
+            ("remotearena" in lowered or "mappedtable" in lowered)
+            and any(q in lowered for q in _G5A_REMOTE_ARENA_FAULT_QUALIFIERS)
+        )
+        is_fault_context = is_direct_failover or is_lookahead_failover or is_terminal_line or is_explicit_fault or is_qualified_ra_fault
+        if is_fault_context:
+            fault_log_lines += 1
+            m_ts = _G5A_SUBSEC_ISO_TS_RE.search(line)
+            if m_ts:
+                ts_val = _parse_iso_subsec_epoch_s(m_ts.group("ts"))
+                if ts_val is not None:
+                    fault_timestamps.append(ts_val)
+
+            line_drain: float | None = None
+            m_drain = re.search(r"\bdrain(?:_elapsed)?_ms\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\b", line)
+            if m_drain:
+                line_drain = float(m_drain.group(1))
+            else:
+                m_us = re.search(r"\bdrain(?:_elapsed)?_us\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\b", line)
+                if m_us:
+                    line_drain = float(m_us.group(1)) / 1000.0
+                else:
+                    m_ns = re.search(r"\bdrain(?:_elapsed)?_ns\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\b", line)
+                    if m_ns:
+                        line_drain = float(m_ns.group(1)) / 1_000_000.0
+                    else:
+                        m_dur = re.search(
+                            r"\bdrain(?:_elapsed|_duration)?\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\s*(ms|us|µs|ns|s)\b",
+                            line,
+                        )
+                        if m_dur:
+                            val = float(m_dur.group(1))
+                            unit = m_dur.group(2)
+                            if unit == "ms":
+                                line_drain = val
+                            elif unit in ("us", "µs"):
+                                line_drain = val / 1000.0
+                            elif unit == "ns":
+                                line_drain = val / 1_000_000.0
+                            elif unit == "s":
+                                line_drain = val * 1000.0
+            if line_drain is not None:
+                drain_ms_samples.append(line_drain)
+
+    drain_ms = max(drain_ms_samples) if drain_ms_samples else None
+    log_fault_span_ms: float | None = None
+    if len(fault_timestamps) >= 2:
+        span_s = max(fault_timestamps) - min(fault_timestamps)
+        if span_s > 0.0:
+            log_fault_span_ms = round(span_s * 1000.0, 3)
+
+    return {
+        "local_failover_observed": failover_observed,
+        "terminal_health_recorded": terminal_health_recorded,
+        "log_drain_ms": round(drain_ms, 3) if drain_ms is not None else None,
+        "log_fault_span_ms": log_fault_span_ms,
+        "informational_fault_span_ms": log_fault_span_ms,
+        "fault_log_lines_count": fault_log_lines,
+    }
+
+
+def evaluate_g5a_mid_burst_kill(
+    receipt: Mapping[str, Any],
+    *,
+    max_drain_ms: float = G5_MAX_DRAIN_MS,
+) -> dict[str, Any]:
+    """Validates G5(a) mid-burst Spark kill: `#408` drain <= 500 ms, local MappedTable failover, zero hung requests."""
+    violations: list[str] = []
+    if not receipt.get("kill_executed"):
+        violations.append("target Spark worker kill did not execute cleanly")
+
+    logs_captured = receipt.get("coordinator_logs_captured")
+    if logs_captured is False:
+        violations.append(
+            f"coordinator logs capture failed or empty "
+            f"(rc={receipt.get('coordinator_logs_rc')!r}, container={receipt.get('coordinator_container')!r})"
+        )
+
+    drain_ms = _as_finite_float(receipt.get("drain_ms"))
+    drain_ms_source = str(receipt.get("drain_ms_source") or ("unknown" if drain_ms is not None else "missing"))
+    informational_fault_span_ms = _as_finite_float(
+        receipt.get("informational_fault_span_ms")
+        if receipt.get("informational_fault_span_ms") is not None
+        else receipt.get("log_fault_span_ms")
+    )
+    if drain_ms_source == "coordinator_log_fault_span":
+        violations.append(
+            "disallowed heuristic drain_ms_source='coordinator_log_fault_span' "
+            "(broad fault-line timestamp spans are informational only and cannot satisfy gated #408 drain_ms)"
+        )
+    elif drain_ms is None:
+        diag_notes: list[str] = []
+        if informational_fault_span_ms is not None:
+            diag_notes.append(f"informational_fault_span_ms={informational_fault_span_ms:.3f} ms")
+        kw = _as_finite_float(receipt.get("kill_command_wall_ms"))
+        if kw is not None:
+            diag_notes.append(f"kill_command_wall_ms={kw:.3f} ms")
+        note_str = f" ({', '.join(diag_notes)})" if diag_notes else ""
+        violations.append(f"missing #408 server-side drain_ms measurement{note_str}")
+    elif drain_ms < 0.0 or drain_ms > max_drain_ms:
+        violations.append(
+            f"#408 drain {drain_ms:.3f} ms (source={drain_ms_source}) exceeds budget <= {max_drain_ms:.3f} ms"
+        )
+
+    hung = receipt.get("hung_requests")
+    if not _is_nonneg_int(hung) or int(hung) != 0:
+        violations.append(f"expected zero hung requests during mid-burst kill, got {hung!r}")
+
+    failed = receipt.get("failed_requests")
+    if failed is not None:
+        if not isinstance(failed, list):
+            violations.append(f"invalid failed_requests payload: {failed!r}")
+        elif len(failed) > 0:
+            violations.append(
+                f"expected zero failed requests during mid-burst kill, got {len(failed)}: {failed[:3]!r}"
+            )
+
+    if not receipt.get("local_failover_observed"):
+        violations.append("local MappedTable failover not observed in coordinator telemetry/logs")
+
+    inflight_exact = receipt.get("inflight_exact_ok")
+    if inflight_exact is False:
+        violations.append("in-flight failover response diverged from exact local oracle")
+
+    terminal_ok = bool(receipt.get("terminal_health_recorded"))
+    if not terminal_ok:
+        violations.append("process-terminal health::record_failure not observed in coordinator logs or /health 503 reason")
+
+    health_status = receipt.get("health_post_kill_status")
+    health_unhealthy = (
+        isinstance(health_status, int) and not isinstance(health_status, bool) and health_status != 200
+    )
+
+    return {
+        "ok": len(violations) == 0,
+        "verdict": "PASS" if not violations else "FAIL",
+        "drain_ms": drain_ms,
+        "drain_ms_source": drain_ms_source,
+        "informational_fault_span_ms": informational_fault_span_ms,
+        "kill_command_wall_ms": _as_finite_float(receipt.get("kill_command_wall_ms")),
+        "post_kill_inflight_drain_ms": _as_finite_float(receipt.get("post_kill_inflight_drain_ms")),
+        "teardown_wall_ms": _as_finite_float(receipt.get("teardown_wall_ms")),
+        "coordinator_logs_captured": logs_captured if isinstance(logs_captured, bool) else None,
+        "max_drain_ms": max_drain_ms,
+        "hung_requests": hung,
+        "failed_requests": list(failed) if isinstance(failed, list) else failed,
+        "local_failover_observed": bool(receipt.get("local_failover_observed")),
+        "terminal_health_recorded": terminal_ok,
+        "health_post_kill_unhealthy": health_unhealthy,
+        "violations": violations,
+    }
+
+
+def extract_resolved_setting(payload: Mapping[str, Any] | None, name: str) -> str | None:
+    """Extracts a resolved setting value (e.g. `engram-placement`) from `/v1/bench/status`, bench report, or dict."""
+    if not isinstance(payload, Mapping):
+        return None
+    # Direct flat dict {"engram-placement": "local"} or {"resolved_settings": {"engram-placement": ...}}
+    if isinstance(payload.get(name), str):
+        return str(payload[name])
+    rs = payload.get("resolved_settings")
+    if isinstance(rs, Mapping):
+        val = rs.get(name)
+        if isinstance(val, str):
+            return val
+        if isinstance(val, Mapping) and isinstance(val.get("value"), str):
+            return str(val["value"])
+
+    # Shipped CuteAFD list-of-Setting format in `/v1/bench/status` (`settings: [...]`)
+    # or `report.server.configuration.settings`.
+    candidates: list[Any] = [payload.get("settings")]
+    srv = payload.get("server")
+    if isinstance(srv, Mapping):
+        cfg = srv.get("configuration")
+        if isinstance(cfg, Mapping):
+            candidates.append(cfg.get("settings"))
+    cfg_top = payload.get("configuration")
+    if isinstance(cfg_top, Mapping):
+        candidates.append(cfg_top.get("settings"))
+
+    for settings_list in candidates:
+        if isinstance(settings_list, list):
+            for item in settings_list:
+                if isinstance(item, Mapping) and item.get("name") == name:
+                    val = item.get("value")
+                    if isinstance(val, str):
+                        return val
+        elif isinstance(settings_list, Mapping):
+            val = settings_list.get(name)
+            if isinstance(val, str):
+                return val
+            if isinstance(val, Mapping) and isinstance(val.get("value"), str):
+                return str(val["value"])
+    return None
+
+
+def extract_preloaded_bytes(payload: Mapping[str, Any] | None) -> int | None:
+    """Extracts `mapped_placement.preloaded_bytes` from bench report, `/v1/memory`, or compact dict."""
+    if not isinstance(payload, Mapping):
+        return None
+    if _is_nonneg_int(payload.get("preloaded_bytes")):
+        return int(payload["preloaded_bytes"])
+    mp = payload.get("mapped_placement")
+    if isinstance(mp, Mapping) and _is_nonneg_int(mp.get("preloaded_bytes")):
+        return int(mp["preloaded_bytes"])
+    srv = payload.get("server")
+    if isinstance(srv, Mapping):
+        cfg = srv.get("configuration")
+        if isinstance(cfg, Mapping):
+            cfg_mp = cfg.get("mapped_placement")
+            if isinstance(cfg_mp, Mapping) and _is_nonneg_int(cfg_mp.get("preloaded_bytes")):
+                return int(cfg_mp["preloaded_bytes"])
+    ha = payload.get("host_admission")
+    if isinstance(ha, Mapping):
+        if _is_nonneg_int(ha.get("preloaded_bytes")):
+            return int(ha["preloaded_bytes"])
+        mapped = ha.get("mapped")
+        if isinstance(mapped, Mapping) and _is_nonneg_int(mapped.get("preloaded_bytes")):
+            return int(mapped["preloaded_bytes"])
+    return None
+
+
+def detect_synthetic_refusal_hooks(
+    *,
+    launch_env: Mapping[str, str] | None = None,
+    wip_cargo_features: str | None = None,
+    coordinator_logs: str | None = None,
+) -> list[str]:
+    """Detects any forbidden test-only refusal hook in env, Cargo features, or daemon logs."""
+    found: list[str] = []
+    if launch_env:
+        for k, v in launch_env.items():
+            combined = f"{k}={v}"
+            for needle in FORBIDDEN_SYNTHETIC_REFUSAL_HOOKS:
+                if needle.lower() in combined.lower():
+                    found.append(f"env:{k}({needle})")
+    if wip_cargo_features:
+        for needle in FORBIDDEN_SYNTHETIC_REFUSAL_HOOKS:
+            if needle.lower() in wip_cargo_features.lower():
+                found.append(f"cargo_feature:{needle}")
+    if coordinator_logs:
+        lowered = coordinator_logs.lower()
+        for needle in FORBIDDEN_SYNTHETIC_REFUSAL_HOOKS:
+            if needle.lower() in lowered:
+                found.append(f"log:{needle}")
+    return found
+
+
+def parse_g5b_coordinator_logs(log_text: str) -> dict[str, Any]:
+    """Parses real PR 1b coordinator logs for G5(b) initial Spark selection, decline, and mapped-only fallback."""
+    engram_granted: bool | None = None
+    engram_resolved_initial: str | None = None
+    for line in log_text.splitlines():
+        if "V4.1 Spark RemoteArena admission planned" in line:
+            m_g = re.search(r"engram_granted\s*=\s*(true|false)", line)
+            if m_g:
+                engram_granted = m_g.group(1) == "true"
+            m_r = re.search(r"engram_resolved\s*=\s*\"?([a-zA-Z0-9_-]+)\"?", line)
+            if m_r:
+                engram_resolved_initial = m_r.group(1).lower()
+
+    fallback_line: str | None = None
+    for line in log_text.splitlines():
+        if "ENGRAM_PLACEMENT=auto fell back to mapped-only local after confirmed all-rank Spark" in line:
+            fallback_line = line
+            break
+
+    decline_reason: str | None = None
+    log_preloaded_bytes: int | None = None
+    if fallback_line:
+        m_pre = re.search(r"preloaded_bytes\s*=\s*(\d+)", fallback_line)
+        if m_pre:
+            log_preloaded_bytes = int(m_pre.group(1))
+        m_reason = re.search(r'reason\s*=\s*"([^"]+)"', fallback_line)
+        if m_reason:
+            decline_reason = m_reason.group(1).strip()
+        else:
+            # tracing_subscriber Display formatting (`%reason`) emits unquoted text until the next `key=` field.
+            m_reason2 = re.search(
+                r"\breason\s*=\s*(.+?)(?=\s+[a-z_][a-z0-9_]*\s*=|$)",
+                fallback_line,
+            )
+            if m_reason2:
+                decline_reason = m_reason2.group(1).strip()
+
+    declined_observed = bool(
+        fallback_line
+        or "RemoteEngramAdmissionOutcome::Declined" in log_text
+        or "DeclinedAndReleased" in log_text
+        or "CompletedEngramAdmission::Declined" in log_text
+        or "EngramHostPushOutcome::Declined" in log_text
+    )
+    return {
+        "initial_admission": {
+            "engram_granted": engram_granted,
+            "engram_resolved": engram_resolved_initial,
+        },
+        "declined_observed": declined_observed,
+        "decline_reason": decline_reason,
+        "fallback_logged": fallback_line is not None,
+        "log_preloaded_bytes": log_preloaded_bytes,
+    }
+
+
+def verify_g5b_real_memory_refusal_receipt(
+    receipt: Mapping[str, Any],
+    *,
+    expected_spark_ranks: int,
+    target_spark_host: str | None = None,
+) -> dict[str, Any]:
+    """Strict `#1715` fail-closed verifier for G5(b) real Spark memory refusal under `ENGRAM_PLACEMENT=auto`.
+
+    Asserts ZERO test-only refusal hooks, real bounded Spark memory occupancy + cleanup, AND ALL 4 transitions:
+      1. Candidate actually selected Spark offload initially (FAIL if candidate stayed local initially!).
+      2. Target Spark genuinely declined THP/host-arena allocation/push.
+      3. All sibling Sparks released/unmapped `0 B` retained (zero `remote-arena/engram` or `registration`,
+         workers stayed alive).
+      4. Server republished `ResolvedSettings` (`engram-placement = local` + explicit fallback reason),
+         kept `preloaded_bytes == 0`, preserved `other_bytes == 0`, and passed live serving smoke!
+    """
+    violations: list[str] = []
+    t1_reasons: list[str] = []
+    t2_reasons: list[str] = []
+    t3_reasons: list[str] = []
+    t4_reasons: list[str] = []
+
+    # Optionally enrich missing structured fields from raw coordinator logs.
+    raw_logs = str(receipt.get("coordinator_logs") or "")
+    parsed_logs = parse_g5b_coordinator_logs(raw_logs) if raw_logs else {}
+
+    # Pre-check A: Zero test-only synthetic refusal hooks!
+    hooks_found = detect_synthetic_refusal_hooks(
+        launch_env=receipt.get("launch_env") if isinstance(receipt.get("launch_env"), Mapping) else None,
+        wip_cargo_features=receipt.get("wip_cargo_features"),
+        coordinator_logs=raw_logs or None,
+    )
+    if hooks_found:
+        violations.append(f"forbidden synthetic refusal hook detected: {hooks_found}")
+
+    # Pre-check B: ENGRAM_PLACEMENT=auto + dev-engram-auto-candidate feature + real occupier ran & cleaned up.
+    req_mode = str(receipt.get("engram_placement_requested") or "").lower()
+    if req_mode != "auto":
+        violations.append(f"G5(b) must run ENGRAM_PLACEMENT=auto, got {req_mode!r}")
+
+    feat_str = str(receipt.get("wip_cargo_features") or "")
+    feat_tokens = {tok.strip() for tok in feat_str.split(",") if tok.strip()}
+    if DEV_ENGRAM_AUTO_CANDIDATE_FEATURE not in feat_tokens:
+        violations.append(
+            f"G5(b) requires `{DEV_ENGRAM_AUTO_CANDIDATE_FEATURE}` in wip_cargo_features, got {feat_str!r}"
+        )
+
+    occ = receipt.get("occupier")
+    if not isinstance(occ, Mapping):
+        violations.append("missing real Spark memory occupier telemetry")
+    else:
+        if occ.get("ready_timed_out"):
+            violations.append(
+                f"real Spark memory occupier readiness timed out ({occ.get('error') or 'timeout'})"
+            )
+        if (
+            occ.get("status") == "aborted"
+            or occ.get("phase") == "aborted_insufficient_starting_headroom"
+            or occ.get("aborted") is True
+        ):
+            violations.append(
+                f"real Spark memory occupier aborted before pre-stage ({occ.get('error') or occ.get('phase')})"
+            )
+        elif occ.get("error") and not occ.get("ready_timed_out"):
+            violations.append(f"real Spark memory occupier failed ({occ.get('error')})")
+        occ_bytes = occ.get("occupied_bytes")
+        if not _is_nonneg_int(occ_bytes) or int(occ_bytes) <= 0:
+            violations.append(f"real Spark memory occupier must occupy > 0 bytes, got {occ_bytes!r}")
+        if occ.get("cleaned_up") is not True:
+            violations.append("real Spark memory occupier cleanup was not confirmed (cleaned_up != True)")
+        if target_spark_host and occ.get("host") and occ.get("host") != target_spark_host:
+            violations.append(
+                f"memory occupier ran on {occ.get('host')!r}, expected target_spark_host={target_spark_host!r}"
+            )
+
+    # Transition 1: Candidate ACTUALLY selected Spark offload initially (never stayed local!).
+    init_adm = receipt.get("initial_admission")
+    if not isinstance(init_adm, Mapping):
+        init_adm = parsed_logs.get("initial_admission") if isinstance(parsed_logs.get("initial_admission"), Mapping) else {}
+    init_granted = init_adm.get("engram_granted")
+    init_resolved = str(init_adm.get("engram_resolved") or "").lower()
+    if init_granted is not True:
+        t1_reasons.append(f"initial admission did not grant Spark Engram (engram_granted={init_granted!r})")
+    if init_resolved != "spark":
+        t1_reasons.append(
+            f"candidate did not select Spark offload initially (engram_resolved={init_resolved!r}, expected 'spark')"
+        )
+    t1_ok = len(t1_reasons) == 0
+
+    # Transition 2: Target Spark genuinely declined.
+    decline = receipt.get("target_decline")
+    if isinstance(decline, Mapping):
+        declined_flag = decline.get("declined") is True
+        decline_reason = str(decline.get("reason") or "").strip()
+        decline_synthetic = decline.get("synthetic_hook") is True
+        if decline_synthetic:
+            t2_reasons.append("target decline was generated by a synthetic hook rather than real memory pressure")
+    else:
+        declined_flag = bool(parsed_logs.get("declined_observed"))
+        decline_reason = str(parsed_logs.get("decline_reason") or "").strip()
+    if not declined_flag:
+        t2_reasons.append("target Spark Declined refusal was not observed")
+    if not decline_reason:
+        t2_reasons.append("missing explicit target Spark decline reason")
+    t2_ok = len(t2_reasons) == 0
+
+    # Transition 3: All sibling Sparks released/unmapped 0 B retained (and workers stayed alive).
+    mem_payload = receipt.get("memory_after_fallback")
+    if not isinstance(mem_payload, Mapping):
+        t3_reasons.append("missing post-fallback /v1/memory ledger payload")
+        mem_audit: dict[str, Any] = {"ok": False, "other_bytes_total": None, "spark_ranks_checked": 0, "spark_owners": {}}
+    else:
+        mem_audit = audit_memory_ledger(mem_payload, expected_spark_ranks=0, require_owners=())
+        spark_owners = mem_audit.get("spark_owners") or {}
+        if expected_spark_ranks > 0 and len(spark_owners) < expected_spark_ranks:
+            t3_reasons.append(
+                f"expected {expected_spark_ranks} Spark rank(s) in post-fallback ledger, found {len(spark_owners)}"
+            )
+        for sdev, by_scope in sorted(spark_owners.items()):
+            for forbidden_scope in (OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION):
+                retained = sum(by_scope.get(forbidden_scope, []))
+                if retained != 0:
+                    t3_reasons.append(
+                        f"{sdev}: retained {retained} B under `{forbidden_scope}` after fallback (must be 0 B)"
+                    )
+
+    sibling_liveness = receipt.get("sibling_workers_alive")
+    if isinstance(sibling_liveness, Mapping):
+        dead = [h for h, alive in sorted(sibling_liveness.items()) if alive is not True]
+        if dead:
+            t3_reasons.append(f"sibling Spark worker(s) died instead of staying alive on decline: {dead}")
+    elif sibling_liveness is False:
+        t3_reasons.append("sibling Spark workers did not stay alive on decline")
+    t3_ok = len(t3_reasons) == 0
+
+    # Transition 4: Server republished ResolvedSettings (`engram-placement = local` + reason),
+    # kept `preloaded_bytes == 0`, preserved `other_bytes == 0`, and passed live serving smoke!
+    resolved_payload = receipt.get("resolved_settings")
+    if not isinstance(resolved_payload, Mapping):
+        resolved_payload = receipt.get("bench_status") if isinstance(receipt.get("bench_status"), Mapping) else None
+    effective_placement = extract_resolved_setting(resolved_payload, "engram-placement")
+    if effective_placement is None or effective_placement.lower() != "local":
+        t4_reasons.append(
+            f"ResolvedSettings engram-placement must be 'local' after fallback, got {effective_placement!r}"
+        )
+
+    fallback_reason = str(
+        receipt.get("fallback_reason")
+        or (
+            (receipt.get("mapped_placement") or {}).get("reason")
+            if isinstance(receipt.get("mapped_placement"), Mapping)
+            else ""
+        )
+        or decline_reason
+        or ""
+    ).strip()
+    if not fallback_reason:
+        t4_reasons.append("missing explicit fallback reason after auto -> local transition")
+
+    preloaded = extract_preloaded_bytes(
+        receipt.get("mapped_placement") if isinstance(receipt.get("mapped_placement"), Mapping) else receipt
+    )
+    if preloaded is None:
+        preloaded = parsed_logs.get("log_preloaded_bytes")
+    if preloaded is None:
+        t4_reasons.append("missing mapped_placement.preloaded_bytes telemetry after fallback")
+    elif preloaded != 0:
+        t4_reasons.append(f"fallback must remain mapped-only (preloaded_bytes == 0), got {preloaded}")
+
+    if not mem_audit.get("ok") or mem_audit.get("other_bytes_total") != 0:
+        t4_reasons.append(
+            f"post-fallback memory ledger failed (ok={mem_audit.get('ok')!r}, "
+            f"other_bytes_total={mem_audit.get('other_bytes_total')!r})"
+        )
+
+    smoke = receipt.get("serving_smoke")
+    if not isinstance(smoke, Mapping) or smoke.get("ok") is not True or int(smoke.get("prompts_passed") or 0) < 1:
+        t4_reasons.append(f"post-fallback live serving smoke did not pass ({smoke!r})")
+    t4_ok = len(t4_reasons) == 0
+
+    all_violations = [*violations, *t1_reasons, *t2_reasons, *t3_reasons, *t4_reasons]
+    return {
+        "ok": len(all_violations) == 0,
+        "verdict": "PASS" if not all_violations else "FAIL",
+        "no_synthetic_refusal_hooks": len(hooks_found) == 0,
+        "synthetic_hooks_found": hooks_found,
+        "transitions": {
+            "t1_selected_spark_initially": {"ok": t1_ok, "reasons": t1_reasons},
+            "t2_target_spark_declined": {"ok": t2_ok, "reasons": t2_reasons, "decline_reason": decline_reason or None},
+            "t3_siblings_released_zero_bytes": {"ok": t3_ok, "reasons": t3_reasons},
+            "t4_local_fallback_republished_and_served": {
+                "ok": t4_ok,
+                "reasons": t4_reasons,
+                "effective_engram_placement": effective_placement,
+                "preloaded_bytes": preloaded,
+                "fallback_reason": fallback_reason or None,
+            },
+        },
+        "memory_after_fallback_audit": mem_audit,
+        "violations": all_violations,
+    }
+
+
+# ---------------------------------------------------------------------------
+# G6 Exact Memory Accounting & Leak Verification
+# ---------------------------------------------------------------------------
+
+
+def extract_coordinator_host_owners(payload: Mapping[str, Any]) -> dict[str, int]:
+    """Extracts coordinator pinned/host named owner byte totals (e.g. `v41/engram-row-cache`, `v41/engram-uncached-scratch`)."""
+    owners: dict[str, int] = {}
+    if not isinstance(payload, Mapping):
+        return owners
+    # 1. `/v1/memory` or `/console/memory`: `pinned.scopes` dict
+    pinned = payload.get("pinned")
+    if isinstance(pinned, Mapping):
+        scopes = pinned.get("scopes")
+        if isinstance(scopes, Mapping):
+            for scope, nbytes in scopes.items():
+                if isinstance(scope, str) and _is_nonneg_int(nbytes):
+                    owners[scope] = int(nbytes)
+    # 2. `host_admission.items` / `host_ledger.items` list of {group/owner/scope, bytes}
+    for key in ("host_admission", "host_ledger"):
+        obj = payload.get(key)
+        if isinstance(obj, Mapping):
+            items = obj.get("items") or obj.get("owners")
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, Mapping):
+                        name = item.get("group") or item.get("owner") or item.get("scope") or item.get("name")
+                        nbytes = item.get("bytes")
+                        if isinstance(name, str) and _is_nonneg_int(nbytes):
+                            owners[name] = owners.get(name, 0) + int(nbytes)
+    return owners
+
+
+def audit_g6_memory_accounting(
+    payload: Mapping[str, Any],
+    *,
+    mode: str,
+    expected_spark_ranks: int,
+    expected_engram_bytes_per_rank: int | None = None,
+    census_tolerance_bytes: int = int(G6_DEFAULT_CENSUS_TOLERANCE_MIB * (1 << 20)),
+    mapped_placement: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Audits G6 exact coordinator GPU/host + Spark `RemoteArenaTelemetryGuard` owner accounting."""
+    if mode not in ("spark", "local_fallback", "local"):
+        raise ValueError(f"mode must be 'spark', 'local_fallback', or 'local', got {mode!r}")
+
+    require_spark_owners: tuple[str, ...] = (
+        (OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION) if mode == "spark" else ()
+    )
+    ledger = audit_memory_ledger(
+        payload,
+        expected_spark_ranks=expected_spark_ranks if mode == "spark" else 0,
+        require_owners=require_spark_owners,
+    )
+    violations = list(ledger["violations"])
+    coord_owners = extract_coordinator_host_owners(payload)
+
+    # Check coordinator host_admission / host_ledger other_bytes == 0 if present.
+    for key in ("host_admission", "host_ledger"):
+        obj = payload.get(key)
+        if isinstance(obj, Mapping) and "other_bytes" in obj:
+            hb_other = obj.get("other_bytes")
+            if not _is_nonneg_int(hb_other) or int(hb_other) != 0:
+                violations.append(f"coordinator {key}: forbidden nonzero other_bytes={hb_other!r}")
+
+    preloaded = extract_preloaded_bytes(mapped_placement if mapped_placement is not None else payload)
+    if mode in ("spark", "local_fallback"):
+        if preloaded is not None and preloaded != 0:
+            violations.append(f"mode={mode}: expected preloaded_bytes == 0, got {preloaded}")
+
+    if mode == "spark":
+        if coord_owners:
+            for req in (OWNER_V41_ENGRAM_ROW_CACHE, OWNER_V41_ENGRAM_UNCACHED_SCRATCH):
+                if coord_owners.get(req, 0) <= 0:
+                    violations.append(f"coordinator host ledger missing active Spark owner `{req}`")
+        if expected_engram_bytes_per_rank is not None:
+            for sdev, by_scope in sorted((ledger.get("spark_owners") or {}).items()):
+                hits = by_scope.get(OWNER_REMOTE_ARENA_ENGRAM, [])
+                if len(hits) != 1:
+                    violations.append(
+                        f"{sdev}: expected exactly one `{OWNER_REMOTE_ARENA_ENGRAM}` entry for exact census, got {len(hits)} ({hits})"
+                    )
+                else:
+                    diff = abs(hits[0] - expected_engram_bytes_per_rank)
+                    if diff > census_tolerance_bytes:
+                        violations.append(
+                            f"{sdev}: `{OWNER_REMOTE_ARENA_ENGRAM}`={hits[0]} B differs from expected "
+                            f"{expected_engram_bytes_per_rank} B by {diff} B (tolerance={census_tolerance_bytes} B)"
+                        )
+    else:
+        # Local or post-fallback/restart: ZERO retained Engram/registration bytes on Sparks,
+        # and zero uncached RDMA scratch on coordinator.
+        spark_owners = ledger.get("spark_owners") or {}
+        if expected_spark_ranks > 0 and len(spark_owners) < expected_spark_ranks:
+            violations.append(
+                f"expected {expected_spark_ranks} Spark rank(s) in post-fallback/local ledger, found {len(spark_owners)}"
+            )
+        for sdev, by_scope in sorted(spark_owners.items()):
+            for scope in (OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION):
+                retained = sum(by_scope.get(scope, []))
+                if retained != 0:
+                    violations.append(
+                        f"{sdev}: leaked {retained} B under `{scope}` when Remote Engram is inactive (must be 0 B)"
+                    )
+        if coord_owners.get(OWNER_V41_ENGRAM_UNCACHED_SCRATCH, 0) != 0:
+            violations.append(
+                f"coordinator retained {coord_owners[OWNER_V41_ENGRAM_UNCACHED_SCRATCH]} B under "
+                f"`{OWNER_V41_ENGRAM_UNCACHED_SCRATCH}` while local"
+            )
+
+    return {
+        "ok": len(violations) == 0,
+        "verdict": "PASS" if not violations else "FAIL",
+        "mode": mode,
+        "other_bytes_total": ledger.get("other_bytes_total"),
+        "spark_ranks_checked": ledger.get("spark_ranks_checked"),
+        "coordinator_host_owners": coord_owners,
+        "preloaded_bytes": preloaded,
+        "ledger": ledger,
+        "violations": violations,
+    }
+
+
+def evaluate_g6_accounting_cycle(
+    active_before_payload: Mapping[str, Any],
+    active_after_payload: Mapping[str, Any],
+    post_restart_or_fallback_payload: Mapping[str, Any],
+    *,
+    expected_spark_ranks: int,
+    expected_engram_bytes_per_rank: int | None = None,
+    census_tolerance_bytes: int = int(G6_DEFAULT_CENSUS_TOLERANCE_MIB * (1 << 20)),
+    leak_tolerance_bytes: int = 0,
+    active_mapped_placement: Mapping[str, Any] | None = None,
+    post_mapped_placement: Mapping[str, Any] | None = None,
+    post_run_idle: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verifies G6 end-to-end: active Spark RemoteArena accounting, zero request leak, zero post-shutdown/fallback retention, idle clean."""
+    active_before = audit_g6_memory_accounting(
+        active_before_payload,
+        mode="spark",
+        expected_spark_ranks=expected_spark_ranks,
+        expected_engram_bytes_per_rank=expected_engram_bytes_per_rank,
+        census_tolerance_bytes=census_tolerance_bytes,
+        mapped_placement=active_mapped_placement,
+    )
+    active_after = audit_g6_memory_accounting(
+        active_after_payload,
+        mode="spark",
+        expected_spark_ranks=expected_spark_ranks,
+        expected_engram_bytes_per_rank=expected_engram_bytes_per_rank,
+        census_tolerance_bytes=census_tolerance_bytes,
+        mapped_placement=active_mapped_placement,
+    )
+    active_leak = check_memory_leak(
+        active_before["ledger"],
+        active_after["ledger"],
+        tolerance_bytes=leak_tolerance_bytes,
+    )
+    post_zero = audit_g6_memory_accounting(
+        post_restart_or_fallback_payload,
+        mode="local_fallback",
+        expected_spark_ranks=expected_spark_ranks,
+        mapped_placement=post_mapped_placement,
+    )
+
+    violations: list[str] = []
+    violations.extend(f"active_before: {v}" for v in active_before["violations"])
+    violations.extend(f"active_after: {v}" for v in active_after["violations"])
+    violations.extend(f"active_leak: {v}" for v in active_leak["violations"])
+    violations.extend(f"post_shutdown_or_fallback: {v}" for v in post_zero["violations"])
+    if post_run_idle is not None and not post_run_idle.get("clean"):
+        violations.append(f"post_run_idle not clean: {post_run_idle}")
+
+    return {
+        "ok": len(violations) == 0,
+        "verdict": "PASS" if not violations else "FAIL",
+        "active_before": active_before,
+        "active_after": active_after,
+        "active_leak": active_leak,
+        "post_shutdown_or_fallback": post_zero,
+        "post_run_idle": dict(post_run_idle) if isinstance(post_run_idle, Mapping) else None,
+        "violations": violations,
+    }
+
+
+# ---------------------------------------------------------------------------
 # HTTP client & deployment / teardown management
 # ---------------------------------------------------------------------------
 
@@ -2199,8 +5584,86 @@ def read_api_key(
     return environ.get("CUTEAFD_API_KEY", "").strip()
 
 
+def default_console_secret_file(env: Mapping[str, str] | None = None) -> Path:
+    """Returns CuteAFD's default persistent console secret path provisioned by release-common.sh."""
+    environ = os.environ if env is None else env
+    home_raw = environ.get("HOME")
+    home = Path(home_raw).expanduser() if home_raw else Path.home()
+    return home / ".cache/cuteafd/console/secret"
+
+
+def resolve_console_secret_file(
+    cli_console_secret_file: str | None = None,
+    config_console_secret_file: str | None = None,
+    env: Mapping[str, str] | None = None,
+    *,
+    base_url: str | None = None,
+    managed_base_url: str | None = None,
+    base_url_overridden: bool = False,
+) -> str | None:
+    """Resolves console secret file from explicit CLI/env, or from config/default ONLY for the
+    known local managed loopback deployment.
+
+    Fails closed (returns None) for remote or overridden origins unless explicit console
+    credentials were provided via CLI or environment.
+    """
+    environ = os.environ if env is None else env
+    explicit_candidates: list[str | None] = [
+        cli_console_secret_file,
+        environ.get("CUTEAFD_CONSOLE_SECRET_FILE"),
+        environ.get("CONSOLE_SECRET_FILE"),
+    ]
+    for candidate in explicit_candidates:
+        if candidate and str(candidate).strip():
+            return str(Path(str(candidate).strip()).expanduser())
+    if is_local_managed_base_url(
+        base_url,
+        managed_base_url=managed_base_url,
+        base_url_overridden=base_url_overridden,
+    ):
+        if config_console_secret_file and str(config_console_secret_file).strip():
+            return str(Path(str(config_console_secret_file).strip()).expanduser())
+        return str(default_console_secret_file(env=environ))
+    return None
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevents urllib from following 303 redirects on /console/unlock so Set-Cookie headers are preserved."""
+
+    def redirect_request(self, req: Any, fp: Any, code: Any, msg: Any, headers: Any, newurl: Any) -> Any:
+        return None
+
+
+def _extract_console_cookie_header(headers: Any) -> str | None:
+    """Extracts the `cuteafd_console=...` cookie pair (or first Set-Cookie pair) from HTTP response headers."""
+    if headers is None:
+        return None
+    raw_values: list[str] = []
+    if hasattr(headers, "get_all"):
+        raw_values = [str(v) for v in (headers.get_all("Set-Cookie") or ()) if v]
+    elif hasattr(headers, "get"):
+        single = headers.get("Set-Cookie")
+        if single:
+            raw_values = [str(single)]
+    fallback: str | None = None
+    for raw in raw_values:
+        pair = raw.split(";", 1)[0].strip()
+        if "=" not in pair:
+            continue
+        name, value = pair.split("=", 1)
+        name = name.strip()
+        value = value.strip()
+        if not name or not value:
+            continue
+        if name == "cuteafd_console":
+            return f"{name}={value}"
+        if fallback is None:
+            fallback = f"{name}={value}"
+    return fallback
+
+
 class ServeHttpClient:
-    """Stdlib-only HTTP client for CuteAFD serving endpoints (/health, /v1/models, /v1/stats, /v1/memory, /v1/thermal, /v1/chat/completions)."""
+    """Stdlib-only HTTP client for CuteAFD serving endpoints (/health, /v1/models, /v1/stats, /v1/memory, /v1/thermal, /v1/bench/*, /v1/chat/completions)."""
 
     def __init__(
         self,
@@ -2209,14 +5672,20 @@ class ServeHttpClient:
         api_key: str = "",
         memory_endpoint: str = "/v1/memory",
         console_secret_file: str | None = None,
+        base_url_overridden: bool = False,
         request_timeout_s: float = 300.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.memory_endpoint = memory_endpoint
-        self.console_secret_file = console_secret_file
+        self._base_url_overridden = bool(base_url_overridden)
+        if console_secret_file and str(console_secret_file).strip():
+            self.console_secret_file: str | None = str(Path(str(console_secret_file).strip()).expanduser())
+        else:
+            self.console_secret_file = None
         self.request_timeout_s = request_timeout_s
         self._console_cookie: str | None = None
+        self._last_console_unlock_error: str | None = None
 
     def _headers(self, *, content_type: str | None = None, cookie: str | None = None) -> dict[str, str]:
         hdrs: dict[str, str] = {}
@@ -2232,6 +5701,41 @@ class ServeHttpClient:
         req = urllib.request.Request(self.base_url + path, headers=self._headers(cookie=cookie))
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    def _post_json(
+        self,
+        path: str,
+        payload: Mapping[str, Any],
+        *,
+        timeout: float = 30.0,
+        cookie: str | None = None,
+    ) -> dict[str, Any]:
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=body,
+            headers=self._headers(content_type="application/json", cookie=cookie),
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _format_auth_failure(self, method: str, path: str, exc: urllib.error.HTTPError) -> str:
+        detail = ""
+        try:
+            raw = exc.read()
+            if raw:
+                detail = raw.decode("utf-8", errors="replace").strip()[:300]
+        except Exception:
+            detail = ""
+        unlock_note = self._last_console_unlock_error or "none"
+        secret_note = self.console_secret_file or "<unset>"
+        return (
+            f"{method} {path} rejected with HTTP {exc.code}"
+            + (f" ({detail})" if detail else "")
+            + f"; authentication failed (api_key_configured={bool(self.api_key)}, "
+            + f"console_secret_file={secret_note!r}, console_unlock={unlock_note})"
+        )
 
     def wait_ready(self, timeout_s: float = 900.0, poll_interval_s: float = 1.0) -> None:
         deadline = time.monotonic() + timeout_s
@@ -2258,6 +5762,119 @@ class ServeHttpClient:
     def get_stats(self) -> dict[str, Any]:
         return self.get_json("/v1/stats", timeout=30.0)
 
+    def check_health(self, *, timeout: float = 5.0) -> tuple[int | None, str]:
+        """Single non-retrying `/health` probe returning `(http_status_or_none, detail)`.
+
+        Preserves the HTTP error response body (e.g. CuteAFD's HTTP 503 JSON
+        `{"status":"unavailable","reason":"..."}`) rather than discarding it.
+        """
+        req = urllib.request.Request(self.base_url + "/health", headers=self._headers())
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return int(resp.status), resp.read().decode("utf-8", errors="replace")[:500]
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                raw = exc.read()
+                if raw:
+                    body = raw.decode("utf-8", errors="replace").strip()[:500]
+            except Exception:
+                body = ""
+            return int(exc.code), (body or str(exc))
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+            return None, f"{type(exc).__name__}: {exc}"
+
+    def get_bench_status(self) -> dict[str, Any]:
+        """Reads `/v1/bench/status` (public endpoint exposing live `ResolvedSettings` `settings`)."""
+        return self.get_json("/v1/bench/status", timeout=30.0)
+
+    def run_bench_panels(
+        self,
+        panels: Sequence[str],
+        *,
+        baseline: bool = True,
+        timeout_s: float = 3600.0,
+        poll_interval_s: float = 1.0,
+    ) -> dict[str, Any]:
+        """Starts a `/v1/bench/runs` panel run and polls `/v1/bench/runs/<id>` until completion.
+
+        Authenticates strictly via Bearer `api_key` when configured (never falling back to
+        `/console/unlock` on Bearer 401/403), or unlocks and attaches the CuteAFD console cookie
+        (`GET /console/unlock`) when `api_key` is absent. Retries once with a refreshed console
+        cookie on HTTP 401/403 in keyless cookie mode (e.g. after server restart/cookie expiry),
+        and fails closed with a clear diagnostic if authentication still fails.
+        """
+        payload = {"panels": list(panels), "baseline": bool(baseline)}
+        cookie: str | None = None
+        if self.api_key:
+            try:
+                started = self._post_json("/v1/bench/runs", payload, timeout=30.0)
+            except urllib.error.HTTPError as exc:
+                if exc.code in (401, 403):
+                    raise RuntimeError(self._format_auth_failure("POST", "/v1/bench/runs", exc)) from exc
+                raise
+        else:
+            had_cached = bool(self._console_cookie)
+            cookie = self._unlock_console_cookie()
+            fresh_unlock = (not had_cached) and bool(cookie)
+            try:
+                started = self._post_json("/v1/bench/runs", payload, timeout=30.0, cookie=cookie)
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (401, 403):
+                    raise
+                if not fresh_unlock:
+                    refreshed = self._unlock_console_cookie(force_refresh=True)
+                    if refreshed:
+                        cookie = refreshed
+                        try:
+                            started = self._post_json("/v1/bench/runs", payload, timeout=30.0, cookie=cookie)
+                        except urllib.error.HTTPError as exc2:
+                            if exc2.code in (401, 403):
+                                raise RuntimeError(
+                                    self._format_auth_failure("POST", "/v1/bench/runs", exc2)
+                                ) from exc2
+                            raise
+                    else:
+                        raise RuntimeError(self._format_auth_failure("POST", "/v1/bench/runs", exc)) from exc
+                else:
+                    raise RuntimeError(self._format_auth_failure("POST", "/v1/bench/runs", exc)) from exc
+
+        run_id = started.get("id")
+        if not run_id:
+            raise RuntimeError(f"POST /v1/bench/runs did not return a run id: {started!r}")
+
+        run_path = f"/v1/bench/runs/{urllib.parse.quote(str(run_id))}"
+        deadline = time.monotonic() + timeout_s
+        poll_refreshed = False
+        while time.monotonic() < deadline:
+            try:
+                report = self.get_json(run_path, timeout=30.0, cookie=cookie)
+                if isinstance(report, Mapping) and (
+                    report.get("finished") is True
+                    or report.get("completed_at") is not None
+                    or report.get("panels") is not None
+                ):
+                    status_obj = self.get_bench_status()
+                    active = status_obj.get("active") if isinstance(status_obj, Mapping) else None
+                    if not isinstance(active, Mapping) or active.get("id") != run_id:
+                        return dict(report)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    pass
+                elif exc.code in (401, 403) and (not self.api_key) and not poll_refreshed:
+                    poll_refreshed = True
+                    refreshed = self._unlock_console_cookie(force_refresh=True)
+                    if refreshed:
+                        cookie = refreshed
+                        continue
+                    raise RuntimeError(self._format_auth_failure("GET", run_path, exc)) from exc
+                elif exc.code in (401, 403):
+                    raise RuntimeError(self._format_auth_failure("GET", run_path, exc)) from exc
+                else:
+                    raise
+            time.sleep(min(poll_interval_s, max(0.05, deadline - time.monotonic())))
+        raise TimeoutError(f"bench run {run_id} (panels={list(panels)}) did not complete within {timeout_s:.1f}s")
+
     def get_thermal(self, *, from_s: float | None = None, to_s: float | None = None) -> dict[str, Any]:
         path = "/v1/thermal"
         if from_s is not None:
@@ -2267,38 +5884,87 @@ class ServeHttpClient:
             path = f"{path}?{urllib.parse.urlencode(params)}"
         return self.get_json(path, timeout=30.0)
 
-    def _unlock_console_cookie(self) -> str | None:
+    def _unlock_console_cookie(self, *, force_refresh: bool = False) -> str | None:
+        if force_refresh:
+            self._console_cookie = None
         if self._console_cookie:
             return self._console_cookie
+        self._last_console_unlock_error = None
         if not self.console_secret_file:
+            if self._base_url_overridden or not is_loopback_base_url(self.base_url):
+                self._last_console_unlock_error = (
+                    "local console secret auto-discovery disabled for remote or overridden base_url; "
+                    "pass --console-secret-file or --api-key-file"
+                )
+            else:
+                self._last_console_unlock_error = "console_secret_file is unset"
             return None
         path = Path(self.console_secret_file).expanduser()
         if not path.is_file():
+            self._last_console_unlock_error = f"console secret file not found: {path}"
             return None
-        token = path.read_text(encoding="utf-8").strip()
+        try:
+            token = path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            self._last_console_unlock_error = f"could not read console secret file {path}: {exc}"
+            return None
         if not token:
+            self._last_console_unlock_error = f"console secret file is empty: {path}"
             return None
         url = f"{self.base_url}/console/unlock?{urllib.parse.urlencode({'token': token})}"
         req = urllib.request.Request(url, headers=self._headers())
+        opener = urllib.request.build_opener(_NoRedirectHandler)
+        headers_obj: Any = None
         try:
-            with urllib.request.urlopen(req, timeout=10.0) as resp:
-                raw_cookie = resp.headers.get("Set-Cookie") or ""
-                if raw_cookie:
-                    self._console_cookie = raw_cookie.split(";", 1)[0].strip()
-                    return self._console_cookie
-        except (urllib.error.URLError, http.client.HTTPException, OSError):
+            with opener.open(req, timeout=10.0) as resp:
+                headers_obj = resp.headers
+        except urllib.error.HTTPError as exc:
+            try:
+                if exc.code in (301, 302, 303, 307, 308):
+                    headers_obj = exc.headers
+                else:
+                    self._last_console_unlock_error = f"HTTP {exc.code} from /console/unlock"
+                    return None
+            finally:
+                exc.close()
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+            # Never echo `url` or `token` in diagnostics.
+            self._last_console_unlock_error = f"{type(exc).__name__} contacting /console/unlock"
             return None
+
+        cookie = _extract_console_cookie_header(headers_obj)
+        if cookie:
+            self._console_cookie = cookie
+            self._last_console_unlock_error = None
+            return self._console_cookie
+        self._last_console_unlock_error = "/console/unlock response omitted Set-Cookie header"
         return None
 
     def get_memory_snapshot(self) -> dict[str, Any]:
         """Reads `/v1/memory` (configured memory endpoint), falling back cleanly to `/v1/stats` or `/console/memory`."""
+        mem_cookie = None if self.api_key else self._console_cookie
+        if (not self.api_key) and self.memory_endpoint.startswith("/console/") and not mem_cookie:
+            mem_cookie = self._unlock_console_cookie()
         try:
-            data = self.get_json(self.memory_endpoint, timeout=30.0)
+            data = self.get_json(self.memory_endpoint, timeout=30.0, cookie=mem_cookie)
             devices, _ = _extract_memory_devices(data)
             if devices:
                 return data
         except urllib.error.HTTPError as exc:
-            if exc.code not in (401, 404, 405):
+            if exc.code in (401, 403):
+                if self.api_key:
+                    raise RuntimeError(self._format_auth_failure("GET", self.memory_endpoint, exc)) from exc
+                refreshed = self._unlock_console_cookie(force_refresh=True)
+                if refreshed:
+                    try:
+                        data = self.get_json(self.memory_endpoint, timeout=30.0, cookie=refreshed)
+                        devices, _ = _extract_memory_devices(data)
+                        if devices:
+                            return data
+                    except urllib.error.HTTPError as exc2:
+                        if exc2.code not in (401, 403, 404, 405):
+                            raise
+            elif exc.code not in (404, 405):
                 raise
         except (urllib.error.URLError, http.client.HTTPException, OSError):
             raise
@@ -2308,9 +5974,18 @@ class ServeHttpClient:
         if devices:
             return stats
 
-        cookie = self._unlock_console_cookie()
-        if cookie:
-            return self.get_json("/console/memory", timeout=30.0, cookie=cookie)
+        if not self.api_key:
+            had_cached = bool(self._console_cookie)
+            cookie = self._unlock_console_cookie()
+            if cookie:
+                try:
+                    return self.get_json("/console/memory", timeout=30.0, cookie=cookie)
+                except urllib.error.HTTPError as exc:
+                    if exc.code in (401, 403) and had_cached:
+                        refreshed = self._unlock_console_cookie(force_refresh=True)
+                        if refreshed:
+                            return self.get_json("/console/memory", timeout=30.0, cookie=refreshed)
+                    raise
         return stats
 
     def chat_completion_greedy(
@@ -3269,6 +6944,2228 @@ def run_g4_hygiene_stage(
     }
 
 
+def _arm_from_dict(raw: Mapping[str, Any]) -> ArmSpec:
+    return ArmSpec(
+        stage=str(raw["stage"]),
+        pair_index=int(raw["pair_index"]),
+        arm_id=str(raw["arm_id"]),
+        role=str(raw["role"]),
+        label=str(raw["label"]),
+        engram_placement=raw.get("engram_placement"),
+        engram_fill=raw.get("engram_fill"),
+        host_cache_placement=raw.get("host_cache_placement"),
+        host_cache_bytes=raw.get("host_cache_bytes"),
+        nonce_seed=str(raw["nonce_seed"]),
+        config_path=str(raw["config_path"]),
+        launch_command=[str(x) for x in raw["launch_command"]],
+        stop_command=[str(x) for x in raw["stop_command"]],
+        launch_env={str(k): str(v) for k, v in (raw.get("launch_env") or {}).items()},
+        expected_spark_owners=[str(x) for x in (raw.get("expected_spark_owners") or [])],
+        fallback_cleanup_commands=[[str(y) for y in cmd] for cmd in (raw.get("fallback_cleanup_commands") or [])],
+        rdma_hf_home_note=raw.get("rdma_hf_home_note"),
+    )
+
+
+def _stats_graph_captures(stats: Mapping[str, Any] | None) -> int | None:
+    if isinstance(stats, Mapping) and _is_nonneg_int(stats.get("graph_captures")):
+        return int(stats["graph_captures"])
+    return None
+
+
+def _graph_captures_delta(before: int | None, after: int | None) -> int | None:
+    if before is None or after is None:
+        return None
+    return after - before
+
+
+def _is_timeout_exception(exc: BaseException) -> bool:
+    if isinstance(exc, (concurrent.futures.TimeoutError, TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, (concurrent.futures.TimeoutError, TimeoutError, socket.timeout)):
+            return True
+    return False
+
+
+def _read_line_with_timeout(stream: Any, timeout_s: float) -> tuple[str | None, bool]:
+    """Reads one line from `stream` on a daemon thread within `timeout_s`.
+
+    Returns `(line, timed_out)`. When `timed_out` is True, `line` is `None`.
+    """
+    if stream is None:
+        return "", False
+    result: list[str] = []
+    errors: list[BaseException] = []
+
+    def _reader() -> None:
+        try:
+            result.append(stream.readline())
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    reader.join(timeout=max(float(timeout_s), 0.001))
+    if reader.is_alive():
+        return None, True
+    if errors:
+        raise errors[0]
+    return (result[0] if result else ""), False
+
+
+def run_g2_fidelity_stage(
+    plan: QualPlan,
+    client: ServeHttpClient,
+    tracker: TeardownTracker,
+    *,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, Any]:
+    """Executes G2 (`g2-fidelity`): Standard-tier fidelity verdict (KL == 0 vs local), spec_lossless_set, cache_exact, other_bytes == 0."""
+    arm_receipts: dict[str, dict[str, Any]] = {}
+    prompts_by_pair: dict[int, list[dict[str, str]]] = {
+        idx: build_g2_prompts(seed, plan.g2_prompt_count)
+        for idx, seed in enumerate(plan.pair_seeds.get("g2-fidelity", ()))
+    }
+
+    for arm in plan.g2_fidelity_arms:
+        try:
+            ready_s = _launch_arm(
+                arm,
+                tracker,
+                client,
+                ready_timeout_s=plan.ready_timeout_s,
+                run_subprocess=run_subprocess,
+            )
+            served_model = client.get_model_id()
+            mem_before = client.get_memory_snapshot()
+            mem_before_audit = audit_memory_ledger(
+                mem_before,
+                expected_spark_ranks=plan.topology.spark_count if arm.expected_spark_owners else 0,
+                require_owners=arm.expected_spark_owners,
+            )
+
+            # Untimed warm-up request before greedy exactness + panels.
+            _ = client.chat_completion_greedy(
+                model=served_model,
+                messages=[{"role": "user", "content": f"[warmup:{arm.nonce_seed}] Reply with OK."}],
+                max_tokens=min(16, plan.max_tokens),
+            )
+
+            thermal_start, thermal_start_err = safe_get_thermal(client)
+            t0 = thermal_start.get("now_s") if isinstance(thermal_start, Mapping) else None
+            load_before = sample_host_load()
+
+            prompt_records: list[dict[str, Any]] = []
+            for pspec in prompts_by_pair.get(arm.pair_index, ()):
+                reply = client.chat_completion_greedy(
+                    model=served_model,
+                    messages=[{"role": "user", "content": pspec["prompt"]}],
+                    max_tokens=plan.max_tokens,
+                )
+                prompt_records.append(
+                    {
+                        "id": pspec["id"],
+                        "nonce": pspec["nonce"],
+                        "prompt_sha256": pspec["prompt_sha256"],
+                        **reply,
+                    }
+                )
+
+            # Run Standard-tier fidelity + spec_lossless_set + baseline quick quality (cache_exact).
+            panels = ["configuration", "fidelity", "spec_lossless_set"]
+            bench_report = client.run_bench_panels(
+                panels,
+                baseline=True,
+                timeout_s=max(plan.ready_timeout_s, 3600.0),
+            )
+
+            thermal_end, thermal_end_err = safe_get_thermal(
+                client,
+                from_s=float(t0) if isinstance(t0, (int, float)) and not isinstance(t0, bool) else None,
+            )
+            load_after = sample_host_load()
+            thermal_audit = evaluate_thermal_window(
+                thermal_end,
+                max_throttle_fraction=plan.max_throttle_fraction,
+                strict_zero_power_cap=plan.strict_zero_power_cap,
+                host_load=load_after,
+                max_host_load_ratio=plan.max_host_load_ratio,
+                fetch_error=thermal_end_err,
+            )
+            if thermal_start_err:
+                thermal_audit["start_fetch_error"] = thermal_start_err
+                thermal_audit["confounded"] = True
+                thermal_audit["reasons"].append(f"thermal_start_error({thermal_start_err})")
+
+            mem_after = client.get_memory_snapshot()
+            mem_after_audit = audit_memory_ledger(
+                mem_after,
+                expected_spark_ranks=plan.topology.spark_count if arm.expected_spark_owners else 0,
+                require_owners=arm.expected_spark_owners,
+            )
+            leak_audit = check_memory_leak(
+                mem_before_audit,
+                mem_after_audit,
+                tolerance_bytes=plan.memory_leak_tolerance_bytes,
+            )
+
+            arm_receipts[arm.arm_id] = {
+                "arm": asdict(arm),
+                "served_model": served_model,
+                "ready_s": ready_s,
+                "prompts": prompt_records,
+                "bench_report": bench_report,
+                "fidelity": extract_bench_fidelity_summary(bench_report),
+                "spec_lossless_set": extract_spec_lossless_summary(bench_report),
+                "cache_exact": extract_cache_exact_summary(bench_report),
+                "memory_before": mem_before_audit,
+                "memory_after": mem_after_audit,
+                "memory_leak": leak_audit,
+                "thermal": thermal_audit,
+                "host_load_before": load_before,
+                "host_load_after": load_after,
+            }
+        finally:
+            tracker.teardown_all()
+
+    cand_mode = "auto" if plan.candidate_auto else "spark"
+    comparisons: list[dict[str, Any]] = []
+    for pair_idx in range(plan.repeats):
+        base_id = f"g2-fidelity-p{pair_idx}-local"
+        base_rec = arm_receipts[base_id]
+        for fill_mode in plan.engram_fill_modes:
+            cand_id = f"g2-fidelity-p{pair_idx}-{cand_mode}-{fill_mode}"
+            cand_rec = arm_receipts[cand_id]
+            greedy_cmp = compare_greedy_outputs(base_rec["prompts"], cand_rec["prompts"])
+            fid_eval = evaluate_g2_fidelity_comparison(
+                base_rec["bench_report"],
+                cand_rec["bench_report"],
+                greedy_comparison=greedy_cmp,
+                baseline_memory=base_rec["memory_after"],
+                candidate_memory=cand_rec["memory_after"],
+                max_kl_delta=plan.g2_max_kl_delta,
+                require_spec_lossless=True,
+                require_cache_exact=True,
+            )
+            mem_ok = bool(base_rec["memory_leak"]["ok"] and cand_rec["memory_leak"]["ok"])
+            thermal_confounded = bool(base_rec["thermal"]["confounded"] or cand_rec["thermal"]["confounded"])
+            confound_reasons: list[str] = []
+            if base_rec["thermal"]["confounded"]:
+                confound_reasons.extend(f"baseline:{r}" for r in base_rec["thermal"]["reasons"])
+            if cand_rec["thermal"]["confounded"]:
+                confound_reasons.extend(f"candidate:{r}" for r in cand_rec["thermal"]["reasons"])
+            verdict = (
+                "PASS"
+                if (fid_eval["ok"] and mem_ok and not thermal_confounded)
+                else ("CONFOUNDED" if (fid_eval["ok"] and mem_ok and thermal_confounded) else "FAIL")
+            )
+            comparisons.append(
+                {
+                    "pair_index": pair_idx,
+                    "nonce_seed": base_rec["arm"]["nonce_seed"],
+                    "topology": plan.topology_summary,
+                    "fill_mode": fill_mode,
+                    "baseline_arm_id": base_id,
+                    "candidate_arm_id": cand_id,
+                    "greedy_exactness": greedy_cmp,
+                    "fidelity_evaluation": fid_eval,
+                    "memory_ok": mem_ok,
+                    "thermal_confounded": thermal_confounded,
+                    "confound_reasons": confound_reasons,
+                    "verdict": verdict,
+                }
+            )
+
+    if not comparisons or any(c["verdict"] == "FAIL" for c in comparisons):
+        stage_verdict = "FAIL"
+    elif any(c["verdict"] == "CONFOUNDED" for c in comparisons):
+        stage_verdict = "CONFOUNDED"
+    else:
+        stage_verdict = "PASS"
+    return {
+        "stage": "g2-fidelity",
+        "verdict": stage_verdict,
+        "topology": plan.topology_summary,
+        "engram_encoding": plan.engram_encoding,
+        "engram_fill_modes": list(plan.engram_fill_modes),
+        "arms": arm_receipts,
+        "comparisons": comparisons,
+    }
+
+
+def _run_concurrent_decode_batch(
+    client: ServeHttpClient,
+    *,
+    model: str,
+    prompts: Sequence[Mapping[str, Any]],
+    concurrency: int,
+    max_tokens: int,
+) -> list[dict[str, Any]]:
+    """Executes `concurrency` greedy chat completions concurrently, returning ordered per-prompt records."""
+    if concurrency <= 1:
+        out: list[dict[str, Any]] = []
+        for pspec in prompts[:1]:
+            reply = client.chat_completion_greedy(
+                model=model,
+                messages=[{"role": "user", "content": pspec["prompt"]}],
+                max_tokens=max_tokens,
+            )
+            out.append({"id": pspec["id"], "nonce": pspec["nonce"], "prompt_sha256": pspec["prompt_sha256"], **reply})
+        return out
+
+    batch = [prompts[idx % len(prompts)] for idx in range(concurrency)]
+    results: list[dict[str, Any] | None] = [None] * concurrency
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+        future_map = {
+            pool.submit(
+                client.chat_completion_greedy,
+                model=model,
+                messages=[{"role": "user", "content": pspec["prompt"]}],
+                max_tokens=max_tokens,
+            ): idx
+            for idx, pspec in enumerate(batch)
+        }
+        for fut in concurrent.futures.as_completed(future_map):
+            idx = future_map[fut]
+            pspec = batch[idx]
+            reply = fut.result()
+            results[idx] = {
+                "id": f"{pspec['id']}_c{concurrency}_{idx}",
+                "nonce": pspec["nonce"],
+                "prompt_sha256": pspec["prompt_sha256"],
+                **reply,
+            }
+    return [r for r in results if r is not None]
+
+
+def run_g3_perf_stage(
+    plan: QualPlan,
+    client: ServeHttpClient,
+    tracker: TeardownTracker,
+    *,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, Any]:
+    """Executes G3 (`g3-perf`): 21-pair 8K prefill, 32K A/A power sizing, 32K A/B, and C1/C8/C16 decode."""
+    g3_cfg = plan.g3_perf_plan
+    stop_bar = float(g3_cfg.get("stop_bar_ratio", G3_STOP_BAR_RATIO))
+    cells: dict[str, Any] = {}
+
+    def _run_prefill_cell(cell_name: str, pair_specs: Sequence[Mapping[str, Any]], target_tokens: int) -> dict[str, Any]:
+        pair_records: list[dict[str, Any]] = []
+        for pspec in pair_specs:
+            p_idx = int(pspec["pair_index"])
+            pseed = str(pspec["nonce_seed"])
+            order = str(pspec["order"])
+            prompts = build_g3_prefill_prompts(pseed, target_tokens=target_tokens, count=max(2, plan.g2_prompt_count))
+            arm_data: dict[str, dict[str, Any]] = {}
+            for raw_arm in pspec["arms"]:
+                arm = _arm_from_dict(raw_arm)
+                try:
+                    ready_s = _launch_arm(
+                        arm,
+                        tracker,
+                        client,
+                        ready_timeout_s=plan.ready_timeout_s,
+                        run_subprocess=run_subprocess,
+                    )
+                    served_model = client.get_model_id()
+                    # Untimed warm-up request excluded from timed prefill metrics.
+                    _ = client.chat_completion_greedy(
+                        model=served_model,
+                        messages=[{"role": "user", "content": prompts[0]["prompt"]}],
+                        max_tokens=1,
+                    )
+                    stats_before = client.get_stats()
+                    gc_before = _stats_graph_captures(stats_before)
+                    thermal_start, thermal_start_err = safe_get_thermal(client)
+                    t0 = thermal_start.get("now_s") if isinstance(thermal_start, Mapping) else None
+
+                    timed_records: list[dict[str, Any]] = []
+                    for pr in prompts:
+                        reply = client.chat_completion_greedy(
+                            model=served_model,
+                            messages=[{"role": "user", "content": pr["prompt"]}],
+                            max_tokens=min(16, plan.max_tokens),
+                        )
+                        timed_records.append(
+                            {"id": pr["id"], "nonce": pr["nonce"], "prompt_sha256": pr["prompt_sha256"], **reply}
+                        )
+
+                    stats_after = client.get_stats()
+                    gc_after = _stats_graph_captures(stats_after)
+                    thermal_end, thermal_end_err = safe_get_thermal(
+                        client,
+                        from_s=float(t0) if isinstance(t0, (int, float)) and not isinstance(t0, bool) else None,
+                    )
+                    th_audit = evaluate_thermal_window(
+                        thermal_end,
+                        max_throttle_fraction=plan.max_throttle_fraction,
+                        strict_zero_power_cap=plan.strict_zero_power_cap,
+                        host_load=sample_host_load(),
+                        max_host_load_ratio=plan.max_host_load_ratio,
+                        fetch_error=thermal_end_err,
+                    )
+                    if thermal_start_err:
+                        th_audit["confounded"] = True
+                        th_audit["reasons"].append(f"thermal_start_error({thermal_start_err})")
+                    timing = summarize_prompt_timings(timed_records)
+                    arm_data[arm.role] = {
+                        "arm_id": arm.arm_id,
+                        "ready_s": ready_s,
+                        "prompts": timed_records,
+                        "timing": timing,
+                        "graph_captures_delta": _graph_captures_delta(gc_before, gc_after),
+                        "thermal": th_audit,
+                    }
+                finally:
+                    tracker.teardown_all()
+
+            base = arm_data["baseline"]
+            cand = arm_data["candidate"]
+            exact = compare_greedy_outputs(base["prompts"], cand["prompts"])
+            th_conf = bool(base["thermal"]["confounded"] or cand["thermal"]["confounded"])
+            reasons: list[str] = []
+            if base["thermal"]["confounded"]:
+                reasons.extend(f"baseline:{r}" for r in base["thermal"]["reasons"])
+            if cand["thermal"]["confounded"]:
+                reasons.extend(f"candidate:{r}" for r in cand["thermal"]["reasons"])
+            pair_records.append(
+                {
+                    "pair_index": p_idx,
+                    "nonce_seed": pseed,
+                    "order": order,
+                    "baseline_value": base["timing"].get("prefill_tok_s"),
+                    "candidate_value": cand["timing"].get("prefill_tok_s"),
+                    "baseline_median_ttft_s": base["timing"].get("median_ttft_s"),
+                    "candidate_median_ttft_s": cand["timing"].get("median_ttft_s"),
+                    "prompts_matched": exact["prompts_matched"],
+                    "text_exact": exact["text_exact"],
+                    "exactness": exact,
+                    "thermal_confounded": th_conf,
+                    "confound_reasons": reasons,
+                    "baseline_graph_captures_delta": base["graph_captures_delta"],
+                    "candidate_graph_captures_delta": cand["graph_captures_delta"],
+                }
+            )
+        summary = analyze_paired_log_diff(
+            pair_records,
+            stop_bar_ratio=stop_bar,
+            higher_is_better=True,
+            min_settled_pairs=3,
+        )
+        return {"cell": cell_name, "target_tokens": target_tokens, "pairs": pair_records, "statistics": summary}
+
+    if g3_cfg.get("prefill_8k_pairs"):
+        cells["prefill_8k"] = _run_prefill_cell("prefill_8k", g3_cfg["prefill_8k_pairs"], 8192)
+
+    if g3_cfg.get("aa_32k_launches"):
+        ttft_matrix: list[list[float]] = []
+        aa_prompt_set = build_g3_prefill_prompts(f"{plan.nonce_seed}-aa32k-fixed", target_tokens=32768, count=max(2, plan.g2_prompt_count))
+        for raw_arm in g3_cfg["aa_32k_launches"]:
+            arm = _arm_from_dict(raw_arm)
+            try:
+                _launch_arm(arm, tracker, client, ready_timeout_s=plan.ready_timeout_s, run_subprocess=run_subprocess)
+                served_model = client.get_model_id()
+                _ = client.chat_completion_greedy(
+                    model=served_model,
+                    messages=[{"role": "user", "content": aa_prompt_set[0]["prompt"]}],
+                    max_tokens=1,
+                )
+                row_ttfts: list[float] = []
+                for pr in aa_prompt_set:
+                    reply = client.chat_completion_greedy(
+                        model=served_model,
+                        messages=[{"role": "user", "content": pr["prompt"]}],
+                        max_tokens=1,
+                    )
+                    row_ttfts.append(float(reply["ttft_s"]))
+                ttft_matrix.append(row_ttfts)
+            finally:
+                tracker.teardown_all()
+        cells["aa_32k_power_sizing"] = {
+            "cell": "aa_32k_power_sizing",
+            "verdict": "PASS",
+            "analysis": compute_aa_power_analysis(ttft_matrix),
+        }
+
+    if g3_cfg.get("prefill_32k_pairs"):
+        cells["prefill_32k"] = _run_prefill_cell("prefill_32k", g3_cfg["prefill_32k_pairs"], 32768)
+
+    if g3_cfg.get("decode_pairs") and g3_cfg.get("decode_concurrencies"):
+        concurrencies = [int(c) for c in g3_cfg["decode_concurrencies"]]
+        per_c_pairs: dict[int, list[dict[str, Any]]] = {c: [] for c in concurrencies}
+        for pspec in g3_cfg["decode_pairs"]:
+            p_idx = int(pspec["pair_index"])
+            pseed = str(pspec["nonce_seed"])
+            order = str(pspec["order"])
+            prompts = build_g2_prompts(pseed, max(max(concurrencies), plan.g2_prompt_count))
+            arm_by_c: dict[int, dict[str, dict[str, Any]]] = {c: {} for c in concurrencies}
+            for raw_arm in pspec["arms"]:
+                arm = _arm_from_dict(raw_arm)
+                try:
+                    _launch_arm(arm, tracker, client, ready_timeout_s=plan.ready_timeout_s, run_subprocess=run_subprocess)
+                    served_model = client.get_model_id()
+                    for conc in concurrencies:
+                        # 1 untimed warm-up batch per concurrency level (AGENTS.md).
+                        _ = _run_concurrent_decode_batch(
+                            client,
+                            model=served_model,
+                            prompts=prompts,
+                            concurrency=conc,
+                            max_tokens=min(16, plan.max_tokens),
+                        )
+                        stats_before = client.get_stats()
+                        gc_before = _stats_graph_captures(stats_before)
+                        th_start, th_start_err = safe_get_thermal(client)
+                        t0 = th_start.get("now_s") if isinstance(th_start, Mapping) else None
+
+                        t_wall_0 = time.monotonic()
+                        recs = _run_concurrent_decode_batch(
+                            client,
+                            model=served_model,
+                            prompts=prompts,
+                            concurrency=conc,
+                            max_tokens=plan.max_tokens,
+                        )
+                        wall_s = max(time.monotonic() - t_wall_0, 1e-9)
+                        stats_after = client.get_stats()
+                        gc_after = _stats_graph_captures(stats_after)
+                        th_end, th_end_err = safe_get_thermal(
+                            client,
+                            from_s=float(t0) if isinstance(t0, (int, float)) and not isinstance(t0, bool) else None,
+                        )
+                        th_audit = evaluate_thermal_window(
+                            th_end,
+                            max_throttle_fraction=plan.max_throttle_fraction,
+                            strict_zero_power_cap=plan.strict_zero_power_cap,
+                            host_load=sample_host_load(),
+                            max_host_load_ratio=plan.max_host_load_ratio,
+                            fetch_error=th_end_err,
+                        )
+                        if th_start_err:
+                            th_audit["confounded"] = True
+                            th_audit["reasons"].append(f"thermal_start_error({th_start_err})")
+                        timing = summarize_prompt_timings(recs)
+                        agg_tok_s = round(
+                            sum(max(int(r.get("completion_tokens") or 0), 1) for r in recs) / wall_s, 3
+                        )
+                        arm_by_c[conc][arm.role] = {
+                            "prompts": recs,
+                            "decode_tok_s": timing.get("decode_tok_s") if conc == 1 else agg_tok_s,
+                            "graph_captures_delta": _graph_captures_delta(gc_before, gc_after),
+                            "thermal": th_audit,
+                        }
+                finally:
+                    tracker.teardown_all()
+
+            for conc in concurrencies:
+                base = arm_by_c[conc]["baseline"]
+                cand = arm_by_c[conc]["candidate"]
+                exact = compare_greedy_outputs(base["prompts"], cand["prompts"])
+                th_conf = bool(base["thermal"]["confounded"] or cand["thermal"]["confounded"])
+                reasons = [
+                    *(f"baseline:{r}" for r in (base["thermal"]["reasons"] if base["thermal"]["confounded"] else ())),
+                    *(f"candidate:{r}" for r in (cand["thermal"]["reasons"] if cand["thermal"]["confounded"] else ())),
+                ]
+                per_c_pairs[conc].append(
+                    {
+                        "pair_index": p_idx,
+                        "nonce_seed": pseed,
+                        "order": order,
+                        "baseline_value": base["decode_tok_s"],
+                        "candidate_value": cand["decode_tok_s"],
+                        "prompts_matched": exact["prompts_matched"],
+                        "text_exact": exact["text_exact"],
+                        "exactness": exact,
+                        "thermal_confounded": th_conf,
+                        "confound_reasons": reasons,
+                        "baseline_graph_captures_delta": base["graph_captures_delta"],
+                        "candidate_graph_captures_delta": cand["graph_captures_delta"],
+                    }
+                )
+        for conc in concurrencies:
+            stats_res = analyze_paired_log_diff(
+                per_c_pairs[conc],
+                stop_bar_ratio=stop_bar,
+                higher_is_better=True,
+                min_settled_pairs=3,
+            )
+            cells[f"decode_c{conc}"] = {"cell": f"decode_c{conc}", "concurrency": conc, "pairs": per_c_pairs[conc], "statistics": stats_res}
+
+    cell_verdicts = [
+        (c.get("statistics") or {}).get("verdict", c.get("verdict", "not settled"))
+        for c in cells.values()
+    ]
+    if not cell_verdicts or any(v == "FAIL" for v in cell_verdicts):
+        stage_verdict = "FAIL"
+    elif any(v == "CONFOUNDED" for v in cell_verdicts):
+        stage_verdict = "CONFOUNDED"
+    elif any(v == "not settled" for v in cell_verdicts):
+        stage_verdict = "not settled"
+    else:
+        stage_verdict = "PASS"
+
+    return {
+        "stage": "g3-perf",
+        "verdict": stage_verdict,
+        "topology": plan.topology_summary,
+        "stop_bar_ratio": stop_bar,
+        "cells": cells,
+    }
+
+
+def _sample_spark_proc_stat(
+    probe_commands: Mapping[str, Sequence[str]],
+    *,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, dict[str, int] | None]:
+    samples: dict[str, dict[str, int] | None] = {}
+    for host, cmd in probe_commands.items():
+        try:
+            proc = run_subprocess(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False)
+            if proc.returncode == 0 and proc.stdout.strip():
+                samples[host] = parse_proc_stat_cpu(proc.stdout)
+            else:
+                samples[host] = None
+        except (OSError, subprocess.SubprocessError, ValueError):
+            samples[host] = None
+    return samples
+
+
+def run_g4_interference_stage(
+    plan: QualPlan,
+    client: ServeHttpClient,
+    tracker: TeardownTracker,
+    *,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, Any]:
+    """Executes G4 (`g4-interference`): matched-load concurrent prefill burst + active decode (`spark` vs `local`)."""
+    g4_cfg = plan.g4_interference_plan
+    if not isinstance(g4_cfg.get("baseline_arm"), Mapping):
+        raise ValueError("g4_interference_plan requires `baseline_arm` for matched-load local vs spark TPOT p99 comparison")
+    baseline_arm = _arm_from_dict(g4_cfg["baseline_arm"])
+    arm = _arm_from_dict(g4_cfg["arm"])
+    budgets = g4_cfg["budgets"]
+    cpu_probes = g4_cfg.get("spark_cpu_probe_commands") or {}
+
+    shared_seed = arm.nonce_seed
+    quiet_decode_prompts = build_g2_prompts(f"{shared_seed}-quiet", max(4, plan.g2_prompt_count))
+    burst_decode_prompts = build_g2_prompts(f"{shared_seed}-burst", max(4, plan.g2_prompt_count))
+    prefill_prompts = build_g3_prefill_prompts(shared_seed, target_tokens=8192, count=2)
+
+    def _run_arm_windows(
+        target_arm: ArmSpec,
+        *,
+        probe_spark_cpu: bool,
+        collect_read_latency: bool,
+    ) -> tuple[float, dict[str, Any], dict[str, Any]]:
+        try:
+            ready_s = _launch_arm(
+                target_arm,
+                tracker,
+                client,
+                ready_timeout_s=plan.ready_timeout_s,
+                run_subprocess=run_subprocess,
+            )
+            served_model = client.get_model_id()
+            _ = client.chat_completion_greedy(
+                model=served_model,
+                messages=[{"role": "user", "content": f"[warmup:{target_arm.nonce_seed}] Reply with OK."}],
+                max_tokens=min(16, plan.max_tokens),
+            )
+
+            def _measure_window(with_prefill_burst: bool) -> dict[str, Any]:
+                active_decode_prompts = burst_decode_prompts if with_prefill_burst else quiet_decode_prompts
+                load_profile = {
+                    "mode": "burst" if with_prefill_burst else "quiet",
+                    "decode_concurrency": 1,
+                    "decode_prompt_count": len(active_decode_prompts),
+                    "prefill_burst_count": len(prefill_prompts) if with_prefill_burst else 0,
+                    "prefill_target_tokens": 8192 if with_prefill_burst else 0,
+                    "max_tokens": plan.max_tokens,
+                }
+                mem_snap = client.get_memory_snapshot()
+                mem_audit = audit_memory_ledger(
+                    mem_snap,
+                    expected_spark_ranks=plan.topology.spark_count if target_arm.expected_spark_owners else 0,
+                    require_owners=target_arm.expected_spark_owners,
+                )
+                stats_before = client.get_stats() if collect_read_latency else {}
+                cpu_before = (
+                    _sample_spark_proc_stat(cpu_probes, run_subprocess=run_subprocess)
+                    if probe_spark_cpu
+                    else {}
+                )
+                th_start, th_start_err = safe_get_thermal(client)
+                t0 = th_start.get("now_s") if isinstance(th_start, Mapping) else None
+
+                tpot_ms_samples: list[float] = []
+                decode_outputs: list[dict[str, Any]] = []
+                if with_prefill_burst:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=len(prefill_prompts) + 1) as pool:
+                        burst_futs = [
+                            pool.submit(
+                                client.chat_completion_greedy,
+                                model=served_model,
+                                messages=[{"role": "user", "content": pp["prompt"]}],
+                                max_tokens=4,
+                            )
+                            for pp in prefill_prompts
+                        ]
+                        for dp in active_decode_prompts:
+                            rep = client.chat_completion_greedy(
+                                model=served_model,
+                                messages=[{"role": "user", "content": dp["prompt"]}],
+                                max_tokens=plan.max_tokens,
+                            )
+                            ct = max(int(rep.get("completion_tokens") or 1) - 1, 1)
+                            tpot_ms_samples.append(1000.0 * float(rep["decode_s"]) / ct)
+                            decode_outputs.append(
+                                {
+                                    "id": dp["id"],
+                                    "prompt_sha256": dp["prompt_sha256"],
+                                    "content": rep.get("content", ""),
+                                    "reasoning_content": rep.get("reasoning_content", ""),
+                                    "finish_reason": rep.get("finish_reason"),
+                                    "completion_tokens": rep.get("completion_tokens"),
+                                }
+                            )
+                        for fut in burst_futs:
+                            fut.result()
+                else:
+                    for dp in active_decode_prompts:
+                        rep = client.chat_completion_greedy(
+                            model=served_model,
+                            messages=[{"role": "user", "content": dp["prompt"]}],
+                            max_tokens=plan.max_tokens,
+                        )
+                        ct = max(int(rep.get("completion_tokens") or 1) - 1, 1)
+                        tpot_ms_samples.append(1000.0 * float(rep["decode_s"]) / ct)
+                        decode_outputs.append(
+                            {
+                                "id": dp["id"],
+                                "prompt_sha256": dp["prompt_sha256"],
+                                "content": rep.get("content", ""),
+                                "reasoning_content": rep.get("reasoning_content", ""),
+                                "finish_reason": rep.get("finish_reason"),
+                                "completion_tokens": rep.get("completion_tokens"),
+                            }
+                        )
+
+                cpu_after = (
+                    _sample_spark_proc_stat(cpu_probes, run_subprocess=run_subprocess)
+                    if probe_spark_cpu
+                    else {}
+                )
+                stats_after = client.get_stats() if collect_read_latency else {}
+                th_end, th_end_err = safe_get_thermal(
+                    client,
+                    from_s=float(t0) if isinstance(t0, (int, float)) and not isinstance(t0, bool) else None,
+                )
+                th_audit = evaluate_thermal_window(
+                    th_end,
+                    max_throttle_fraction=plan.max_throttle_fraction,
+                    strict_zero_power_cap=plan.strict_zero_power_cap,
+                    host_load=sample_host_load(),
+                    max_host_load_ratio=plan.max_host_load_ratio,
+                    fetch_error=th_end_err,
+                )
+                if th_start_err:
+                    th_audit["confounded"] = True
+                    th_audit["reasons"].append(f"thermal_start_error({th_start_err})")
+
+                spark_cpu_pct: dict[str, float | None] = {}
+                if probe_spark_cpu:
+                    for host in cpu_probes:
+                        b = cpu_before.get(host)
+                        a = cpu_after.get(host)
+                        spark_cpu_pct[host] = compute_cpu_utilization_pct(b, a) if (b and a) else None
+
+                read_lat = (
+                    extract_decode_engram_read_latency_us_per_rank(
+                        stats_before,
+                        stats_after,
+                        spark_ranks=max(1, plan.topology.spark_count),
+                    )
+                    if collect_read_latency
+                    else {"us_per_rank": None, "source": "not_applicable_local", "samples": 0}
+                )
+                ordered_tpot = sorted(tpot_ms_samples)
+                p99_idx = min(len(ordered_tpot) - 1, max(0, math.ceil(0.99 * len(ordered_tpot)) - 1))
+                return {
+                    "arm_id": target_arm.arm_id,
+                    "engram_placement": target_arm.engram_placement,
+                    "load_profile": load_profile,
+                    "concurrency": load_profile["decode_concurrency"] + load_profile["prefill_burst_count"],
+                    "prompt_sha256s": [dp["prompt_sha256"] for dp in active_decode_prompts],
+                    "prefill_prompt_sha256s": [pp["prompt_sha256"] for pp in prefill_prompts] if with_prefill_burst else [],
+                    "decode_outputs": decode_outputs,
+                    "decode_read_latency_us_per_rank": read_lat["us_per_rank"],
+                    "decode_read_latency_detail": read_lat,
+                    "spark_cpu_pct": spark_cpu_pct,
+                    "moe_tpot_p99_ms": round(ordered_tpot[p99_idx], 4) if ordered_tpot else None,
+                    "moe_tpot_median_ms": round(statistics.median(ordered_tpot), 4) if ordered_tpot else None,
+                    "moe_tpot_samples_ms": [round(v, 4) for v in tpot_ms_samples],
+                    "memory": mem_audit,
+                    "thermal": th_audit,
+                }
+
+            quiet_rec = _measure_window(with_prefill_burst=False)
+            burst_rec = _measure_window(with_prefill_burst=True)
+            return ready_s, quiet_rec, burst_rec
+        finally:
+            tracker.teardown_all()
+
+    baseline_ready_s, baseline_quiet_metrics, baseline_burst_metrics = _run_arm_windows(
+        baseline_arm,
+        probe_spark_cpu=False,
+        collect_read_latency=False,
+    )
+    ready_s, quiet_metrics, burst_metrics = _run_arm_windows(
+        arm,
+        probe_spark_cpu=True,
+        collect_read_latency=True,
+    )
+
+    burst_prompt_parity = compare_greedy_outputs(
+        baseline_burst_metrics.get("decode_outputs") or [],
+        burst_metrics.get("decode_outputs") or [],
+    )
+
+    evaluation = evaluate_g4_interference(
+        quiet_metrics,
+        burst_metrics,
+        baseline_burst_metrics=baseline_burst_metrics,
+        burst_prompt_parity=burst_prompt_parity,
+        max_decode_read_us_per_rank=float(budgets["max_decode_read_us_per_rank"]),
+        max_spark_cpu_delta_pct=float(budgets["max_spark_cpu_delta_pct"]),
+        max_moe_tpot_p99_regression_pct=float(budgets["max_moe_tpot_p99_regression_pct"]),
+    )
+    return {
+        "stage": "g4-interference",
+        "verdict": evaluation["verdict"],
+        "ready_s": ready_s,
+        "baseline_ready_s": baseline_ready_s,
+        "topology": plan.topology_summary,
+        "baseline_quiet": baseline_quiet_metrics,
+        "baseline_burst": baseline_burst_metrics,
+        "quiet": quiet_metrics,
+        "burst": burst_metrics,
+        "burst_prompt_parity": burst_prompt_parity,
+        "evaluation": evaluation,
+    }
+
+
+class _CompletedProcessStreamAdapter:
+    """Adapts a synchronous `subprocess.CompletedProcess` result to a Popen-like stdout stream for mocked tests."""
+
+    def __init__(self, proc: subprocess.CompletedProcess[str]) -> None:
+        combined = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+        self.stdout = io.StringIO(combined)
+        self.returncode: int | None = int(proc.returncode)
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        assert self.returncode is not None
+        return self.returncode
+
+    def terminate(self) -> None:
+        return None
+
+    def kill(self) -> None:
+        return None
+
+
+def _iter_stream_lines(
+    stream: Any,
+    stop_event: threading.Event,
+    *,
+    poll_s: float = 0.05,
+) -> Iterator[str]:
+    """Yields lines from `stream`, stopping promptly when `stop_event` is set.
+
+    For real OS pipe/file descriptors (`fileno()` available), uses `select.select` + `os.read`
+    with incremental UTF-8 decoding so cancellation wakes within `poll_s` without holding
+    `TextIOWrapper` locks even if a descendant still holds the write end open.
+    """
+    if stream is None:
+        return
+    fd: int | None = None
+    try:
+        raw_fd = stream.fileno()
+        if isinstance(raw_fd, int) and raw_fd >= 0:
+            fd = raw_fd
+    except (AttributeError, io.UnsupportedOperation, ValueError, OSError):
+        fd = None
+
+    if fd is None:
+        if hasattr(stream, "readline"):
+            while not stop_event.is_set():
+                raw_ln = stream.readline()
+                if not raw_ln:
+                    break
+                yield raw_ln
+        else:
+            for raw_ln in stream:
+                yield raw_ln
+                if stop_event.is_set():
+                    return
+        return
+
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    buf = ""
+    while not stop_event.is_set():
+        try:
+            ready, _, _ = select.select([fd], [], [], poll_s)
+        except (ValueError, OSError):
+            break
+        if not ready:
+            continue
+        try:
+            chunk = os.read(fd, 4096)
+        except InterruptedError:
+            continue
+        except OSError:
+            break
+        if not chunk:
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                buf += tail
+            if buf:
+                yield buf
+            break
+        buf += decoder.decode(chunk, final=False)
+        while True:
+            nl = buf.find("\n")
+            if nl < 0:
+                break
+            yield buf[: nl + 1]
+            buf = buf[nl + 1 :]
+            if stop_event.is_set():
+                return
+
+
+def _dedicated_pgid(proc: Any) -> int | None:
+    """Returns `proc.pid` when `proc` is a real subprocess.Popen in its own dedicated process group."""
+    if not isinstance(proc, subprocess.Popen):
+        return None
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        own_pgrp = os.getpgrp()
+    except OSError:
+        return None
+    if pid == own_pgrp:
+        return None
+    try:
+        pgid = os.getpgid(pid)
+    except OSError:
+        return None
+    return pgid if pgid == pid and pgid != own_pgrp else None
+
+
+def _pgid_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _pgid_has_live_members(pgid: int, *, exclude_pid: int | None = None) -> bool:
+    """Checks if a process group has any non-zombie members (optionally excluding an unreaped leader PID)."""
+    if not _pgid_alive(pgid):
+        return False
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        try:
+            for entry in os.scandir(proc_root):
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                if exclude_pid is not None and pid == exclude_pid:
+                    continue
+                try:
+                    if os.getpgid(pid) != pgid:
+                        continue
+                except OSError:
+                    continue
+                try:
+                    stat_text = (proc_root / entry.name / "stat").read_text(encoding="utf-8", errors="replace")
+                    rparen = stat_text.rfind(")")
+                    if rparen != -1:
+                        state_fields = stat_text[rparen + 2 :].split()
+                        if state_fields and state_fields[0] == "Z":
+                            continue
+                except OSError:
+                    continue
+                return True
+            return False
+        except OSError:
+            pass
+    return _pgid_alive(pgid)
+
+
+def _wait_pid_exit_without_reap(proc: Any, timeout_s: float) -> bool | None:
+    """Waits for a real subprocess to exit without reaping it (Linux pidfd_open or POSIX waitid WNOWAIT), pinning its PID/PGID.
+
+    Returns True if exited, False if timed out, or None if non-reaping wait is unavailable (e.g. mocks).
+    """
+    pid = getattr(proc, "pid", None)
+    if not isinstance(proc, subprocess.Popen) or not isinstance(pid, int) or pid <= 0:
+        return None
+    if getattr(proc, "returncode", None) is not None:
+        return None
+
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+
+    pidfd_open = getattr(os, "pidfd_open", None)
+    if callable(pidfd_open):
+        pfd = None
+        while True:
+            try:
+                pfd = pidfd_open(pid, 0)
+                break
+            except InterruptedError:
+                if time.monotonic() >= deadline:
+                    return False
+                continue
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    if time.monotonic() >= deadline:
+                        return False
+                    continue
+                pfd = None
+                break
+        if pfd is not None:
+            try:
+                while True:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    try:
+                        ready, _, _ = select.select([pfd], [], [], remaining)
+                        return bool(ready)
+                    except InterruptedError:
+                        if time.monotonic() >= deadline:
+                            return False
+                        continue
+                    except OSError as exc:
+                        if exc.errno == errno.EINTR:
+                            if time.monotonic() >= deadline:
+                                return False
+                            continue
+                        raise
+            finally:
+                try:
+                    os.close(pfd)
+                except OSError:
+                    pass
+
+    waitid = getattr(os, "waitid", None)
+    p_pid = getattr(os, "P_PID", None)
+    wexited = getattr(os, "WEXITED", None)
+    wnowait = getattr(os, "WNOWAIT", None)
+    wnohang = getattr(os, "WNOHANG", None)
+    if callable(waitid) and None not in (p_pid, wexited, wnowait, wnohang):
+        flags = int(wexited) | int(wnowait) | int(wnohang)
+        while True:
+            try:
+                info = waitid(int(p_pid), pid, flags)
+            except InterruptedError:
+                if time.monotonic() >= deadline:
+                    return False
+                continue
+            except ChildProcessError:
+                return None
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    if time.monotonic() >= deadline:
+                        return False
+                    continue
+                if exc.errno in (errno.ENOSYS, errno.EINVAL, errno.EPERM, errno.EACCES, errno.ECHILD):
+                    return None
+                raise
+            if info is not None:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            time.sleep(min(0.02, remaining))
+
+    return None
+
+
+def _terminate_pgid_members_while_pinned(
+    pgid: int,
+    *,
+    exclude_pid: int | None = None,
+    term_timeout_s: float = 5.0,
+    kill_timeout_s: float = 5.0,
+    force_kill: bool = False,
+) -> None:
+    """Stops all non-leader members of a dedicated PGID while the unreaped leader pins that PGID."""
+    try:
+        if pgid <= 0 or pgid == os.getpgrp():
+            return
+    except OSError:
+        return
+    if not _pgid_has_live_members(pgid, exclude_pid=exclude_pid):
+        return
+    if not force_kill:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            return
+        grace_end = time.monotonic() + min(0.5, max(0.0, term_timeout_s))
+        while time.monotonic() < grace_end and _pgid_has_live_members(pgid, exclude_pid=exclude_pid):
+            time.sleep(0.02)
+        if not _pgid_has_live_members(pgid, exclude_pid=exclude_pid):
+            return
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        return
+    grace_end = time.monotonic() + min(0.5, max(0.0, kill_timeout_s))
+    while time.monotonic() < grace_end and _pgid_has_live_members(pgid, exclude_pid=exclude_pid):
+        time.sleep(0.02)
+
+
+def _wait_launch_and_clean_pgid(
+    proc: Any,
+    *,
+    pgid: int | None,
+    timeout_s: float,
+    term_timeout_s: float = 5.0,
+    kill_timeout_s: float = 5.0,
+) -> int:
+    """Waits for the launcher to exit, stops any surviving PGID descendants BEFORE reaping (preventing PGID reuse), then reaps."""
+    safe_pgid: int | None = None
+    if isinstance(pgid, int) and pgid > 0:
+        try:
+            if pgid != os.getpgrp():
+                safe_pgid = pgid
+        except OSError:
+            safe_pgid = None
+
+    pid = getattr(proc, "pid", None) if isinstance(getattr(proc, "pid", None), int) else None
+    exited_unreaped = _wait_pid_exit_without_reap(proc, timeout_s)
+    if exited_unreaped is False:
+        raise subprocess.TimeoutExpired(getattr(proc, "args", []), timeout_s)
+    if exited_unreaped is True:
+        if safe_pgid is not None:
+            _terminate_pgid_members_while_pinned(
+                safe_pgid,
+                exclude_pid=pid,
+                term_timeout_s=term_timeout_s,
+                kill_timeout_s=kill_timeout_s,
+            )
+        return int(proc.wait(timeout=max(1.0, kill_timeout_s)))
+
+    # Without non-reaping wait support (mocks / non-POSIX), never signal a PGID after reaping its leader.
+    return int(proc.wait(timeout=timeout_s))
+
+
+def _stop_process_group(
+    proc: Any,
+    *,
+    pgid: int | None = None,
+    term_timeout_s: float = 5.0,
+    kill_timeout_s: float = 5.0,
+    force_kill: bool = False,
+) -> None:
+    """Stops a subprocess and (when it owns a dedicated process group) every descendant before reaping the leader."""
+    safe_pgid: int | None = None
+    if isinstance(pgid, int) and pgid > 0:
+        try:
+            if pgid != os.getpgrp():
+                safe_pgid = pgid
+        except OSError:
+            safe_pgid = None
+
+    pid = getattr(proc, "pid", None) if isinstance(getattr(proc, "pid", None), int) else None
+    already_reaped = getattr(proc, "returncode", None) is not None
+
+    if already_reaped:
+        # Never signal a potentially recycled PGID after the leader was already reaped.
+        return
+
+    if force_kill:
+        if safe_pgid is not None:
+            try:
+                os.killpg(safe_pgid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        if safe_pgid is not None:
+            _terminate_pgid_members_while_pinned(
+                safe_pgid,
+                exclude_pid=pid,
+                term_timeout_s=0.0,
+                kill_timeout_s=kill_timeout_s,
+                force_kill=True,
+            )
+        try:
+            proc.wait(timeout=kill_timeout_s)
+        except Exception:
+            pass
+        return
+
+    if safe_pgid is not None:
+        try:
+            os.killpg(safe_pgid, signal.SIGTERM)
+        except OSError:
+            pass
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+
+    exited_unreaped = _wait_pid_exit_without_reap(proc, term_timeout_s)
+    if exited_unreaped is True:
+        if safe_pgid is not None:
+            _terminate_pgid_members_while_pinned(
+                safe_pgid,
+                exclude_pid=pid,
+                term_timeout_s=term_timeout_s,
+                kill_timeout_s=kill_timeout_s,
+            )
+        try:
+            proc.wait(timeout=kill_timeout_s)
+        except Exception:
+            pass
+        return
+
+    if exited_unreaped is False:
+        if safe_pgid is not None:
+            try:
+                os.killpg(safe_pgid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        if safe_pgid is not None:
+            _terminate_pgid_members_while_pinned(
+                safe_pgid,
+                exclude_pid=pid,
+                term_timeout_s=0.0,
+                kill_timeout_s=kill_timeout_s,
+                force_kill=True,
+            )
+        try:
+            proc.wait(timeout=kill_timeout_s)
+        except Exception:
+            pass
+        return
+
+    # Fallback for mocks / non-POSIX platforms without pidfd_open or waitid(WNOWAIT):
+    # clean any surviving PGID members strictly BEFORE reaping proc, never after proc.wait().
+    if safe_pgid is not None:
+        _terminate_pgid_members_while_pinned(
+            safe_pgid,
+            exclude_pid=pid,
+            term_timeout_s=term_timeout_s,
+            kill_timeout_s=kill_timeout_s,
+        )
+    wait_failed = False
+    try:
+        proc.wait(timeout=term_timeout_s)
+    except Exception:
+        wait_failed = True
+    if wait_failed:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=kill_timeout_s)
+        except Exception:
+            pass
+
+
+def _start_g5b_launch_proc(
+    command: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    timeout_s: float,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]],
+    launch_popen_factory: Callable[..., Any] | None,
+) -> Any:
+    """Starts G5(b)'s `run.sh` launcher in its own process group so barrier/timeout teardown kills all descendants."""
+    if launch_popen_factory is not None:
+        return launch_popen_factory(
+            list(command),
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+    if run_subprocess is subprocess.run:
+        return subprocess.Popen(
+            list(command),
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+    proc = run_subprocess(
+        list(command),
+        env=dict(env),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    return _CompletedProcessStreamAdapter(proc)
+
+
+def _capture_g5a_coordinator_logs(
+    g5a_cfg: Mapping[str, Any],
+    *,
+    instance: str,
+    output_dir: Path,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, Any]:
+    """Captures coordinator logs strictly BEFORE container stop/removal, resolving container name if needed."""
+    configured_cmd = [str(x) for x in g5a_cfg["coordinator_logs_command"]]
+    coord_container = str(g5a_cfg.get("coordinator_container") or (configured_cmd[-1] if configured_cmd else ""))
+
+    def _run_docker_logs(cmd: Sequence[str]) -> tuple[int, str, str]:
+        proc = run_subprocess(
+            list(cmd),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        stdout = proc.stdout or ""
+        stderr = proc.stderr or ""
+        combined = stdout + (("\n" + stderr) if stderr else "")
+        return int(proc.returncode), combined, stderr.strip()
+
+    rc, log_text, err_text = _run_docker_logs(configured_cmd)
+    resolved_container = coord_container
+
+    # If the configured container name failed or returned empty logs, query `docker ps -a`
+    # to resolve the actual coordinator container for THIS instance (never another instance!).
+    if rc != 0 or not _ANSI_ESCAPE_RE.sub("", log_text).strip():
+        ps_proc = run_subprocess(
+            ["docker", "ps", "-a", "--filter", "name=cuteafd-coordinator", "--format", "{{.Names}}"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if ps_proc.returncode == 0:
+            found_names = [ln.strip() for ln in (ps_proc.stdout or "").splitlines() if ln.strip()]
+            candidate: str | None = None
+            if instance:
+                allowed = [
+                    coord_container,
+                    f"cuteafd-coordinator-{instance}",
+                    f"cuteafd-coordinator-wip-{instance}",
+                ]
+                for name in allowed:
+                    if name and name in found_names:
+                        candidate = name
+                        break
+            else:
+                # Without an explicit instance, only match the exact un-instanced
+                # `cuteafd-coordinator` container; never guess a sole `cuteafd-coordinator-*`
+                # container on a shared host (would attribute another instance's logs).
+                if "cuteafd-coordinator" in found_names:
+                    candidate = "cuteafd-coordinator"
+            if candidate and (candidate != coord_container or rc != 0):
+                alt_rc, alt_text, alt_err = _run_docker_logs(["docker", "logs", candidate])
+                if alt_rc == 0 and (_ANSI_ESCAPE_RE.sub("", alt_text).strip() or rc != 0):
+                    rc, log_text, err_text = alt_rc, alt_text, alt_err
+                    resolved_container = candidate
+
+    clean_text = _ANSI_ESCAPE_RE.sub("", log_text)
+    captured = rc == 0 and bool(clean_text.strip())
+    log_path: str | None = None
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        dest = output_dir / "g5a-coordinator.log"
+        dest.write_text(log_text, encoding="utf-8", errors="replace")
+        log_path = str(dest)
+    except OSError:
+        log_path = None
+
+    error_detail: str | None = None
+    if rc != 0:
+        error_detail = err_text[-400:] if err_text else f"docker logs exited rc={rc}"
+    elif not clean_text.strip():
+        error_detail = "coordinator logs empty"
+
+    return {
+        "container": resolved_container,
+        "returncode": rc,
+        "log_text": log_text,
+        "clean_log_text": clean_text,
+        "bytes": len(log_text.encode("utf-8", errors="replace")),
+        "captured": captured,
+        "path": log_path,
+        "tail": clean_text.strip()[-2000:] if clean_text.strip() else "",
+        "error": error_detail,
+    }
+
+
+def run_g5_fault_stage(
+    plan: QualPlan,
+    client: ServeHttpClient,
+    tracker: TeardownTracker,
+    *,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    popen_factory: Callable[..., Any] | None = None,
+    launch_popen_factory: Callable[..., Any] | None = None,
+    occupier_ready_timeout_s: float | None = None,
+    launch_timeout_override_s: float | None = None,
+    require_post_probe_barrier: bool | None = None,
+) -> dict[str, Any]:
+    """Executes G5 (`g5-fault`): (a) mid-burst Spark kill and (b) real Spark memory refusal under `auto`."""
+    popen_fn = subprocess.Popen if popen_factory is None else popen_factory
+    g5_cfg = plan.g5_fault_plan
+    sub_results: dict[str, Any] = {}
+
+    g5a_cfg = g5_cfg.get("g5a_mid_burst_kill")
+    if isinstance(g5a_cfg, Mapping):
+        arm = _arm_from_dict(g5a_cfg["arm"])
+        prompts = build_g2_prompts(arm.nonce_seed, max(2, plan.g2_prompt_count))
+        g5a_receipt: dict[str, Any] | None = None
+        try:
+            _launch_arm(arm, tracker, client, ready_timeout_s=plan.ready_timeout_s, run_subprocess=run_subprocess)
+            served_model = client.get_model_id()
+            # Capture pre-kill golden responses for the first prompt to verify exact failover.
+            baseline_reply = client.chat_completion_greedy(
+                model=served_model,
+                messages=[{"role": "user", "content": prompts[0]["prompt"]}],
+                max_tokens=min(32, plan.max_tokens),
+            )
+            kill_executed = False
+            hung_requests = 0
+            failed_requests: list[str] = []
+            completed_replies: list[dict[str, Any]] = []
+            t_burst_start = time.monotonic()
+            t_kill_start = t_burst_start
+            t_kill_done = t_burst_start
+            t_burst_done = t_burst_start
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(prompts))
+            try:
+                futs = [
+                    pool.submit(
+                        client.chat_completion_greedy,
+                        model=served_model,
+                        messages=[{"role": "user", "content": pr["prompt"]}],
+                        max_tokens=min(32, plan.max_tokens),
+                    )
+                    for pr in prompts
+                ]
+                t_kill_start = time.monotonic()
+                kill_proc = run_subprocess(
+                    g5a_cfg["kill_command"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                kill_executed = kill_proc.returncode == 0
+                t_kill_done = time.monotonic()
+                deadline = t_kill_done + max(float(plan.request_timeout_s), 0.001)
+                _done_futs, not_done_futs = concurrent.futures.wait(
+                    futs,
+                    timeout=max(0.0, deadline - time.monotonic()),
+                )
+                t_burst_done = time.monotonic()
+                for idx, fut in enumerate(futs):
+                    if fut in not_done_futs:
+                        hung_requests += 1
+                        fut.cancel()
+                        continue
+                    remaining = max(0.0, deadline - time.monotonic())
+                    try:
+                        reply = fut.result(timeout=remaining)
+                        completed_replies.append(
+                            {
+                                "id": prompts[idx]["id"],
+                                "prompt_sha256": prompts[idx]["prompt_sha256"],
+                                **reply,
+                            }
+                        )
+                    except (concurrent.futures.TimeoutError, TimeoutError, socket.timeout):
+                        hung_requests += 1
+                    except Exception as exc:
+                        if _is_timeout_exception(exc):
+                            hung_requests += 1
+                        else:
+                            failed_requests.append(f"{prompts[idx]['id']}: {type(exc).__name__}: {exc}")
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+
+            health_code, health_detail = client.check_health(timeout=5.0)
+            parsed_health = parse_g5a_health_response(health_code, health_detail)
+
+            # Capture coordinator logs strictly BEFORE container stop/removal in finally!
+            captured_logs = _capture_g5a_coordinator_logs(
+                g5a_cfg,
+                instance=plan.topology.instance,
+                output_dir=Path(plan.output_dir),
+                run_subprocess=run_subprocess,
+            )
+            parsed_a = parse_g5a_coordinator_logs(captured_logs["log_text"])
+
+            kill_command_wall_ms = round(max(0.0, (t_kill_done - t_kill_start) * 1000.0), 3)
+            post_kill_inflight_drain_ms = round(max(0.0, (t_burst_done - t_kill_done) * 1000.0), 3)
+            burst_wall_ms = round(max(0.0, (t_burst_done - t_burst_start) * 1000.0), 3)
+
+            # Strictly separate server-side #408 drain timing from outer SSH/kill/teardown wall-clock
+            # and broad heuristic fault-line timestamp spans (`log_fault_span_ms` is informational only).
+            if parsed_a["log_drain_ms"] is not None:
+                measured_drain_ms: float | None = parsed_a["log_drain_ms"]
+                drain_ms_source = "coordinator_log_metric"
+            else:
+                measured_drain_ms = None
+                drain_ms_source = "missing"
+
+            log_terminal = bool(parsed_a["terminal_health_recorded"])
+            health_terminal = bool(parsed_health["terminal_health_recorded"])
+            if log_terminal and health_terminal:
+                terminal_source = "both"
+            elif log_terminal:
+                terminal_source = "coordinator_logs"
+            elif health_terminal:
+                terminal_source = "health_503_reason"
+            else:
+                terminal_source = "none"
+
+            inflight_exact_ok: bool | None = None
+            first_match = next((r for r in completed_replies if r["id"] == prompts[0]["id"]), None)
+            if first_match is not None:
+                cmp_res = compare_greedy_outputs(
+                    [{"id": prompts[0]["id"], "prompt_sha256": prompts[0]["prompt_sha256"], **baseline_reply}],
+                    [first_match],
+                )
+                inflight_exact_ok = bool(cmp_res["text_exact"])
+
+            g5a_receipt = {
+                "target_spark_host": g5a_cfg["target_spark_host"],
+                "coordinator_container": captured_logs["container"],
+                "coordinator_logs_rc": captured_logs["returncode"],
+                "coordinator_logs_bytes": captured_logs["bytes"],
+                "coordinator_logs_captured": captured_logs["captured"],
+                "coordinator_logs_path": captured_logs["path"],
+                "coordinator_logs_tail": captured_logs["tail"],
+                "coordinator_logs_error": captured_logs["error"],
+                "kill_executed": kill_executed,
+                "drain_ms": measured_drain_ms,
+                "drain_ms_source": drain_ms_source,
+                "log_drain_ms": parsed_a["log_drain_ms"],
+                "log_fault_span_ms": parsed_a["log_fault_span_ms"],
+                "informational_fault_span_ms": parsed_a["log_fault_span_ms"],
+                "kill_command_wall_ms": kill_command_wall_ms,
+                "post_kill_inflight_drain_ms": post_kill_inflight_drain_ms,
+                "burst_wall_ms": burst_wall_ms,
+                "hung_requests": hung_requests,
+                "failed_requests": failed_requests,
+                "completed_requests": len(completed_replies),
+                "total_requests": len(prompts),
+                "local_failover_observed": parsed_a["local_failover_observed"],
+                "terminal_health_recorded": bool(log_terminal or health_terminal),
+                "terminal_health_source": terminal_source,
+                "health_post_kill_status": health_code,
+                "health_post_kill_unhealthy": parsed_health["health_post_kill_unhealthy"],
+                "health_post_kill_detail": health_detail,
+                "health_post_kill_reason": parsed_health["health_reason"],
+                "inflight_exact_ok": inflight_exact_ok,
+            }
+        finally:
+            t_td_start = time.monotonic()
+            tracker.teardown_all()
+            teardown_wall_ms = round(max(0.0, (time.monotonic() - t_td_start) * 1000.0), 3)
+            if g5a_receipt is not None:
+                g5a_receipt["teardown_wall_ms"] = teardown_wall_ms
+
+        if g5a_receipt is not None:
+            sub_results["g5a_mid_burst_kill"] = {
+                "receipt": g5a_receipt,
+                "evaluation": evaluate_g5a_mid_burst_kill(
+                    g5a_receipt, max_drain_ms=float(g5a_cfg["max_drain_ms"])
+                ),
+            }
+
+    g5b_cfg = g5_cfg.get("g5b_real_memory_refusal")
+    if isinstance(g5b_cfg, Mapping):
+        arm = _arm_from_dict(g5b_cfg["arm"])
+        occ_cfg = g5b_cfg["occupier"]
+        post_probe_triggers = tuple(
+            str(t) for t in (occ_cfg.get("post_probe_triggers") or G5B_POST_PROBE_LAUNCH_TRIGGERS) if str(t)
+        )
+        # Register unconditional remote occupier cleanup BEFORE launching anything!
+        tracker.register_stop(f"g5b-occupier-cleanup:{occ_cfg['host']}", occ_cfg["cleanup_command"])
+        launch_proc: Any = None
+        launch_pgid: int | None = None
+        launch_log_fh: Any = None
+        launch_reader_thread: threading.Thread | None = None
+        launch_reader_stop = threading.Event()
+        occ_proc: Any = None
+        occ_pgid: int | None = None
+        occ_stderr_fh: Any = None
+        occ_reader_thread: threading.Thread | None = None
+        occ_reader_stop = threading.Event()
+        occ_timed_out = False
+        barrier_dir: Path | None = None
+        barrier_ready_path: Path | None = None
+        barrier_ack_path: Path | None = None
+        barrier_acked = False
+        barrier_engaged = False
+        occ_out_dir = Path(plan.output_dir)
+        occ_out_dir.mkdir(parents=True, exist_ok=True)
+        occ_stderr_path = occ_out_dir / "g5b-occupier-stderr.log"
+        launch_log_path = occ_out_dir / "g5b-launch.log"
+        occ_info_lock = threading.Lock()
+        occ_info: dict[str, Any] = {
+            "host": occ_cfg["host"],
+            "occupied_bytes": 0,
+            "cleaned_up": False,
+            "ready_timed_out": False,
+            "launched_after_probe": False,
+            "barrier_engaged": False,
+            "barrier_acknowledged": False,
+            "stderr_log": str(occ_stderr_path),
+            "launch_log": str(launch_log_path),
+        }
+        mem_after_fallback: dict[str, Any] = {}
+        bench_status: dict[str, Any] = {}
+        mapped_placement: dict[str, Any] | None = None
+        sibling_alive: dict[str, bool] = {}
+        coord_logs = ""
+        smoke_prompts = build_g2_prompts(arm.nonce_seed, 2)
+        smoke_passed = 0
+
+        def _write_barrier_ack(status: str) -> bool:
+            nonlocal barrier_acked
+            if barrier_acked or barrier_dir is None or barrier_ack_path is None or not barrier_dir.is_dir():
+                return False
+            tmp_ack = barrier_dir / f".ack.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+            try:
+                fd = os.open(str(tmp_ack), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(f"{status}\n")
+                os.replace(tmp_ack, barrier_ack_path)
+                barrier_acked = True
+                return True
+            except OSError:
+                try:
+                    tmp_ack.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return False
+
+        def _barrier_ready_exists() -> bool:
+            return (
+                barrier_ready_path is not None
+                and barrier_ready_path.is_file()
+                and not barrier_ready_path.is_symlink()
+            )
+
+        enforce_barrier = (
+            bool(require_post_probe_barrier)
+            if require_post_probe_barrier is not None
+            else ((launch_popen_factory is not None) or (run_subprocess is subprocess.run))
+        )
+
+        try:
+            # 1. Pre-clean prior deployment BEFORE run.sh probes idle Spark memory so
+            #    spark-memory-probe.py observes healthy full RAM and initial admission selects Spark!
+            try:
+                run_subprocess(
+                    arm.stop_command,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                tail = _format_timeout_output(exc)[-1000:]
+                raise RuntimeError(
+                    f"arm {arm.arm_id} pre-launch stop timed out after {exc.timeout}s"
+                    + (f": {tail}" if tail else "")
+                ) from exc
+            tracker.register_stop(f"stop:{arm.arm_id}", arm.stop_command)
+            for idx, fb_cmd in enumerate(arm.fallback_cleanup_commands):
+                tracker.register_stop(f"fallback-cleanup:{arm.arm_id}:{idx}", fb_cmd)
+
+            # 2. Launch run.sh FIRST (zero occupier running yet) with an explicit post-probe
+            #    acknowledgment barrier (`CUTEAFD_TEST_POST_PROBE_BARRIER_DIR`) so `run-family.sh`
+            #    pauses strictly AFTER `spark-memory-probe.py` + `cuteafd plan` and strictly BEFORE
+            #    starting any Spark worker or coordinator container until occupier Phase 1 completes.
+            barrier_dir = Path(tempfile.mkdtemp(prefix="cuteafd-qual-g5b-barrier-"))
+            os.chmod(barrier_dir, 0o700)
+            barrier_ready_path = barrier_dir / "ready"
+            barrier_ack_path = barrier_dir / "ack"
+            merged_env = {**os.environ, **arm.launch_env, G5B_POST_PROBE_BARRIER_ENV: str(barrier_dir)}
+            launch_timeout_s = (
+                max(0.05, float(launch_timeout_override_s))
+                if launch_timeout_override_s is not None
+                else max(120.0, float(plan.ready_timeout_s))
+            )
+            launch_deadline = time.monotonic() + launch_timeout_s
+            launch_log_fh = open(launch_log_path, "w", encoding="utf-8")
+            launch_proc = _start_g5b_launch_proc(
+                arm.launch_command,
+                env=merged_env,
+                timeout_s=launch_timeout_s,
+                run_subprocess=run_subprocess,
+                launch_popen_factory=launch_popen_factory,
+            )
+            launch_pgid = _dedicated_pgid(launch_proc)
+
+            launch_cond = threading.Condition()
+            launch_state: dict[str, Any] = {
+                "trigger_line": None,
+                "barrier_line": None,
+                "worker_start_line": None,
+                "eof": False,
+                "lines": [],
+            }
+
+            def _drain_launch_stdout() -> None:
+                stream = getattr(launch_proc, "stdout", None)
+                try:
+                    for raw_ln in _iter_stream_lines(stream, launch_reader_stop):
+                        try:
+                            launch_log_fh.write(raw_ln)
+                            launch_log_fh.flush()
+                        except Exception:
+                            pass
+                        stripped = raw_ln.strip()
+                        with launch_cond:
+                            launch_state["lines"].append(stripped)
+                            if len(launch_state["lines"]) > 200:
+                                del launch_state["lines"][:100]
+                            notify = False
+                            if (
+                                launch_state["barrier_line"] is None
+                                and G5B_POST_PROBE_BARRIER_MARKER in stripped
+                            ):
+                                launch_state["barrier_line"] = stripped
+                                notify = True
+                            if launch_state["worker_start_line"] is None and any(
+                                mk in stripped for mk in G5B_WORKER_START_MARKERS
+                            ):
+                                launch_state["worker_start_line"] = stripped
+                                notify = True
+                            if launch_state["trigger_line"] is None and any(
+                                mk in stripped for mk in post_probe_triggers
+                            ):
+                                launch_state["trigger_line"] = stripped
+                                notify = True
+                            if notify:
+                                launch_cond.notify_all()
+                finally:
+                    with launch_cond:
+                        launch_state["eof"] = True
+                        launch_cond.notify_all()
+
+            launch_reader_thread = threading.Thread(target=_drain_launch_stdout, daemon=True)
+            launch_reader_thread.start()
+
+            barrier_bypassed = False
+            with launch_cond:
+                while True:
+                    if enforce_barrier:
+                        if _barrier_ready_exists():
+                            barrier_engaged = True
+                            break
+                        if launch_state["worker_start_line"] is not None:
+                            if _barrier_ready_exists():
+                                barrier_engaged = True
+                            else:
+                                barrier_bypassed = True
+                            break
+                        if launch_state["eof"]:
+                            if _barrier_ready_exists():
+                                barrier_engaged = True
+                            break
+                    else:
+                        if launch_state["trigger_line"] is not None or launch_state["eof"]:
+                            barrier_engaged = _barrier_ready_exists()
+                            break
+                    rem = launch_deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    launch_cond.wait(timeout=min(0.05, rem))
+                trigger_line = launch_state["barrier_line"] or launch_state["trigger_line"]
+                worker_start_line = launch_state["worker_start_line"]
+                launch_eof = bool(launch_state["eof"])
+                launch_tail = "\n".join(launch_state["lines"][-25:])[-1000:]
+
+            if barrier_bypassed:
+                _stop_process_group(launch_proc, pgid=launch_pgid, force_kill=True)
+                launch_pgid = None
+                raise RuntimeError(
+                    f"arm {arm.arm_id} launcher bypassed post-probe barrier before starting workers "
+                    f"(saw {worker_start_line!r} without {barrier_ready_path})"
+                )
+
+            ready_for_occupier = barrier_engaged if enforce_barrier else (trigger_line is not None)
+            if not ready_for_occupier:
+                if not launch_eof:
+                    _stop_process_group(launch_proc, pgid=launch_pgid, force_kill=True)
+                    launch_pgid = None
+                    wait_desc = (
+                        f"post-probe barrier ({G5B_POST_PROBE_BARRIER_ENV})"
+                        if enforce_barrier
+                        else f"post-probe trigger ({list(post_probe_triggers)})"
+                    )
+                    raise RuntimeError(
+                        f"arm {arm.arm_id} launch timed out after {launch_timeout_s:.1f}s waiting for {wait_desc}"
+                        + (f": {launch_tail}" if launch_tail else "")
+                    )
+                try:
+                    launch_rc = _wait_launch_and_clean_pgid(
+                        launch_proc,
+                        pgid=launch_pgid,
+                        timeout_s=10.0,
+                        term_timeout_s=5.0,
+                        kill_timeout_s=5.0,
+                    )
+                    launch_pgid = None
+                except Exception:
+                    _stop_process_group(launch_proc, pgid=launch_pgid, force_kill=True)
+                    launch_pgid = None
+                    launch_rc = -1
+                if launch_rc != 0:
+                    raise RuntimeError(
+                        f"arm {arm.arm_id} launch failed before post-probe occupier barrier (rc={launch_rc})"
+                        + (f": {launch_tail}" if launch_tail else "")
+                    )
+                with occ_info_lock:
+                    occ_info["error"] = (
+                        f"launcher exited 0 without engaging post-probe barrier ({G5B_POST_PROBE_BARRIER_ENV})"
+                        if enforce_barrier
+                        else f"launcher exited 0 without emitting a post-probe trigger line ({list(post_probe_triggers)})"
+                    )
+            else:
+                with occ_info_lock:
+                    occ_info["launched_after_probe"] = True
+                    occ_info["barrier_engaged"] = barrier_engaged
+                    occ_info["trigger_line"] = trigger_line or (
+                        G5B_POST_PROBE_BARRIER_MARKER if barrier_engaged else None
+                    )
+
+                # 3. Spawn the real Spark memory occupier strictly AFTER spark-memory-probe.py
+                #    completed while the launcher stays paused at the post-probe barrier.
+                occ_stderr_fh = open(occ_stderr_path, "w", encoding="utf-8")
+                occ_proc = popen_fn(
+                    occ_cfg["launch_command"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=occ_stderr_fh,
+                    text=True,
+                    start_new_session=True,
+                )
+                occ_pgid = _dedicated_pgid(occ_proc)
+                effective_ready_timeout = (
+                    float(occupier_ready_timeout_s)
+                    if occupier_ready_timeout_s is not None
+                    else float(
+                        occ_cfg.get(
+                            "ready_timeout_s",
+                            g5_occupier_ready_timeout_s(float(occ_cfg.get("occupy_gib", G5_DEFAULT_OCCUPY_GIB))),
+                        )
+                    )
+                )
+                ready_timeout_s = max(effective_ready_timeout, 0.001)
+
+                # Single cancellable reader thread owns occ_proc.stdout in strict stream order so
+                # Phase 1 readiness and Phase 2 top-up JSON updates never race or hold stream locks.
+                occ_first_line_q: queue.Queue[tuple[str | None, dict[str, Any] | None]] = queue.Queue(maxsize=1)
+
+                def _drain_occ_stdout() -> None:
+                    first_sent = False
+                    stream = getattr(occ_proc, "stdout", None)
+                    try:
+                        for upd_ln in _iter_stream_lines(stream, occ_reader_stop):
+                            txt = (upd_ln or "").strip()
+                            parsed_obj: dict[str, Any] | None = None
+                            if txt:
+                                try:
+                                    loaded = json.loads(txt)
+                                    if isinstance(loaded, Mapping):
+                                        parsed_obj = dict(loaded)
+                                except json.JSONDecodeError:
+                                    parsed_obj = None
+                            if not first_sent:
+                                first_sent = True
+                                with occ_info_lock:
+                                    if parsed_obj is not None:
+                                        occ_info.update(parsed_obj)
+                                    elif txt:
+                                        occ_info["raw_stdout"] = txt[:300]
+                                occ_first_line_q.put((upd_ln, parsed_obj))
+                                continue
+                            if parsed_obj is not None:
+                                with occ_info_lock:
+                                    occ_info.update(parsed_obj)
+                    except Exception:
+                        pass
+                    finally:
+                        if not first_sent:
+                            first_sent = True
+                            occ_first_line_q.put((None, None))
+
+                occ_reader_thread = threading.Thread(target=_drain_occ_stdout, daemon=True)
+                occ_reader_thread.start()
+
+                ready_line: str | None = None
+                parsed_occ: dict[str, Any] | None = None
+                try:
+                    ready_line, parsed_occ = occ_first_line_q.get(timeout=ready_timeout_s)
+                except queue.Empty:
+                    occ_timed_out = True
+
+                occ_occupied_bytes = (
+                    parsed_occ.get("occupied_bytes") if isinstance(parsed_occ, Mapping) else None
+                )
+                occ_phase1_bytes = (
+                    parsed_occ.get("phase1_occupied_bytes")
+                    if isinstance(parsed_occ, Mapping) and "phase1_occupied_bytes" in parsed_occ
+                    else occ_occupied_bytes
+                )
+                occ_positive_bytes = (
+                    _is_nonneg_int(occ_occupied_bytes)
+                    and int(occ_occupied_bytes) > 0
+                    and _is_nonneg_int(occ_phase1_bytes)
+                    and int(occ_phase1_bytes) > 0
+                )
+
+                if occ_timed_out:
+                    with occ_info_lock:
+                        occ_info["ready_timed_out"] = True
+                        occ_info["error"] = f"occupier readiness timed out after {ready_timeout_s:.3f}s"
+                    _write_barrier_ack("abort")
+                    _stop_process_group(launch_proc, pgid=launch_pgid, term_timeout_s=5.0, kill_timeout_s=5.0)
+                    launch_pgid = None
+                elif isinstance(parsed_occ, Mapping) and (
+                    parsed_occ.get("status") == "aborted"
+                    or parsed_occ.get("phase") == "aborted_insufficient_starting_headroom"
+                ):
+                    with occ_info_lock:
+                        occ_info["aborted"] = True
+                        if not occ_info.get("error"):
+                            occ_info["error"] = str(parsed_occ.get("phase") or "occupier aborted before pre-stage")
+                    _write_barrier_ack("abort")
+                    _stop_process_group(launch_proc, pgid=launch_pgid, term_timeout_s=5.0, kill_timeout_s=5.0)
+                    launch_pgid = None
+                elif (
+                    ready_line is None
+                    or not ready_line.strip()
+                    or not isinstance(parsed_occ, Mapping)
+                    or parsed_occ.get("status") != "occupied"
+                    or not occ_positive_bytes
+                ):
+                    with occ_info_lock:
+                        occ_info["aborted"] = True
+                        if ready_line is None or not ready_line.strip():
+                            occ_info["error"] = "occupier exited before emitting Phase 1 readiness JSON"
+                        elif isinstance(parsed_occ, Mapping) and parsed_occ.get("status") == "occupied":
+                            occ_info["error"] = (
+                                "occupier reported status='occupied' without positive Phase 1 occupied_bytes "
+                                f"(occupied_bytes={occ_occupied_bytes!r}, phase1_occupied_bytes={occ_phase1_bytes!r})"
+                            )
+                        else:
+                            occ_info["error"] = (
+                                f"occupier emitted unexpected readiness payload "
+                                f"(status={parsed_occ.get('status') if isinstance(parsed_occ, Mapping) else None!r})"
+                            )
+                    _write_barrier_ack("abort")
+                    _stop_process_group(launch_proc, pgid=launch_pgid, term_timeout_s=5.0, kill_timeout_s=5.0)
+                    launch_pgid = None
+                else:
+                    # 4. Phase 1 pre-staging is now committed in physical Spark RAM (> 0 bytes):
+                    #    acknowledge the launcher barrier so Spark workers and coordinator start under active pressure!
+                    acked_ok = _write_barrier_ack("ok")
+                    with occ_info_lock:
+                        occ_info["barrier_acknowledged"] = bool(barrier_engaged and acked_ok)
+                    if barrier_engaged and not acked_ok:
+                        _stop_process_group(launch_proc, pgid=launch_pgid, force_kill=True)
+                        launch_pgid = None
+                        raise RuntimeError(f"arm {arm.arm_id} failed to write post-probe barrier ack ({barrier_ack_path})")
+
+                    # 5. Wait for run.sh + coordinator /health readiness (while occupier holds memory pressure!).
+                    #    Clean up any surviving launcher PGID descendants BEFORE reaping launch_proc so its
+                    #    PGID is pinned by the kernel during cleanup and cleared immediately before health/smoke.
+                    remaining_launch_s = max(0.05, launch_deadline - time.monotonic())
+                    try:
+                        launch_rc = _wait_launch_and_clean_pgid(
+                            launch_proc,
+                            pgid=launch_pgid,
+                            timeout_s=remaining_launch_s,
+                            term_timeout_s=5.0,
+                            kill_timeout_s=5.0,
+                        )
+                        launch_pgid = None
+                    except subprocess.TimeoutExpired as exc:
+                        _stop_process_group(launch_proc, pgid=launch_pgid, force_kill=True)
+                        launch_pgid = None
+                        with launch_cond:
+                            tail = "\n".join(launch_state["lines"][-25:])[-1000:]
+                        raise RuntimeError(
+                            f"arm {arm.arm_id} launch timed out after {launch_timeout_s:.1f}s"
+                            + (f": {tail}" if tail else "")
+                        ) from exc
+                    if launch_reader_thread is not None:
+                        launch_reader_thread.join(timeout=2.0)
+                    if launch_rc != 0:
+                        with launch_cond:
+                            tail = "\n".join(launch_state["lines"][-25:])[-1000:]
+                        raise RuntimeError(f"arm {arm.arm_id} launch failed (rc={launch_rc}): {tail}")
+
+                    client.wait_ready(timeout_s=plan.ready_timeout_s)
+                    served_model = client.get_model_id()
+                    mem_after_fallback = client.get_memory_snapshot()
+                    try:
+                        bench_status = client.get_bench_status()
+                    except Exception:
+                        bench_status = {}
+                    try:
+                        cfg_report = client.run_bench_panels(["configuration"], baseline=False, timeout_s=120.0)
+                        srv_cfg = ((cfg_report.get("server") or {}).get("configuration")) or {}
+                        if isinstance(srv_cfg.get("mapped_placement"), Mapping):
+                            mapped_placement = dict(srv_cfg["mapped_placement"])
+                    except Exception:
+                        pass
+
+                    for sp in smoke_prompts:
+                        rep = client.chat_completion_greedy(
+                            model=served_model,
+                            messages=[{"role": "user", "content": sp["prompt"]}],
+                            max_tokens=min(32, plan.max_tokens),
+                        )
+                        if rep.get("content") or rep.get("reasoning_content"):
+                            smoke_passed += 1
+
+                    for host, cmd in (g5b_cfg.get("sibling_worker_liveness_commands") or {}).items():
+                        proc = run_subprocess(
+                            cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False
+                        )
+                        sibling_alive[host] = proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+
+                    logs_proc = run_subprocess(
+                        g5b_cfg["coordinator_logs_command"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    coord_logs = (logs_proc.stdout or "") + "\n" + (logs_proc.stderr or "")
+        finally:
+            # 1. Release any blocked post-probe barrier and cancel stream readers immediately.
+            _write_barrier_ack("abort")
+            launch_reader_stop.set()
+            occ_reader_stop.set()
+
+            # 2. Stop any still-unreaped launcher or occupier process groups (never signaling a reaped PGID).
+            if launch_proc is not None and launch_pgid is not None:
+                _stop_process_group(
+                    launch_proc,
+                    pgid=launch_pgid,
+                    term_timeout_s=5.0,
+                    kill_timeout_s=5.0,
+                )
+                launch_pgid = None
+            elif launch_proc is not None:
+                _stop_process_group(launch_proc, pgid=None, term_timeout_s=5.0, kill_timeout_s=5.0)
+            if occ_proc is not None:
+                _stop_process_group(
+                    occ_proc,
+                    pgid=occ_pgid,
+                    term_timeout_s=5.0,
+                    kill_timeout_s=5.0,
+                    force_kill=occ_timed_out,
+                )
+                occ_pgid = None
+
+            # 3. Run remote occupier cleanup + stop.sh UNCONDITIONALLY — never gated on closing streams!
+            td_events = tracker.teardown_all()
+            occ_td = [
+                ev
+                for ev in td_events
+                if str(ev.get("label", "")).startswith("g5b-occupier-cleanup:")
+            ]
+            cleanup_ok = bool(occ_td) and all(ev.get("ok", False) for ev in occ_td)
+
+            # 4. Bounded join of cancellable readers; only close streams/logs once their readers exited.
+            if launch_reader_thread is not None:
+                launch_reader_thread.join(timeout=2.0)
+            if launch_proc is not None and getattr(launch_proc, "stdout", None) is not None:
+                if launch_reader_thread is None or not launch_reader_thread.is_alive():
+                    try:
+                        launch_proc.stdout.close()
+                    except Exception:
+                        pass
+            if launch_log_fh is not None:
+                if launch_reader_thread is None or not launch_reader_thread.is_alive():
+                    try:
+                        launch_log_fh.close()
+                    except Exception:
+                        pass
+
+            if occ_reader_thread is not None:
+                occ_reader_thread.join(timeout=2.0)
+            if occ_proc is not None and getattr(occ_proc, "stdout", None) is not None:
+                if occ_reader_thread is None or not occ_reader_thread.is_alive():
+                    try:
+                        occ_proc.stdout.close()
+                    except Exception:
+                        pass
+            if occ_stderr_fh is not None:
+                try:
+                    occ_stderr_fh.close()
+                except Exception:
+                    pass
+            try:
+                if occ_stderr_path.is_file():
+                    err_text = occ_stderr_path.read_text(encoding="utf-8", errors="replace").strip()
+                    if err_text:
+                        with occ_info_lock:
+                            occ_info["stderr_tail"] = err_text[-500:]
+            except Exception:
+                pass
+            if barrier_dir is not None:
+                shutil.rmtree(barrier_dir, ignore_errors=True)
+            with occ_info_lock:
+                occ_info["cleaned_up"] = cleanup_ok
+                occ_snapshot = dict(occ_info)
+
+        g5b_receipt = {
+            "engram_placement_requested": arm.engram_placement,
+            "wip_cargo_features": g5b_cfg["wip_cargo_features"],
+            "launch_env": arm.launch_env,
+            "occupier": occ_snapshot,
+            "coordinator_logs": coord_logs,
+            "memory_after_fallback": mem_after_fallback,
+            "bench_status": bench_status,
+            "mapped_placement": mapped_placement,
+            "sibling_workers_alive": sibling_alive,
+            "serving_smoke": {
+                "ok": smoke_passed == len(smoke_prompts) and smoke_passed > 0,
+                "prompts_passed": smoke_passed,
+                "prompts_total": len(smoke_prompts),
+            },
+        }
+        g5b_eval = verify_g5b_real_memory_refusal_receipt(
+            g5b_receipt,
+            expected_spark_ranks=plan.topology.spark_count,
+            target_spark_host=g5b_cfg["target_spark_host"],
+        )
+        sub_results["g5b_real_memory_refusal"] = {
+            "receipt": {k: v for k, v in g5b_receipt.items() if k != "coordinator_logs"},
+            "evaluation": g5b_eval,
+        }
+
+    sub_verdicts = [sr["evaluation"]["verdict"] for sr in sub_results.values()]
+    stage_verdict = "PASS" if (sub_verdicts and all(v == "PASS" for v in sub_verdicts)) else "FAIL"
+    return {
+        "stage": "g5-fault",
+        "verdict": stage_verdict,
+        "topology": plan.topology_summary,
+        "subtests": sub_results,
+    }
+
+
+def run_g6_accounting_stage(
+    plan: QualPlan,
+    client: ServeHttpClient,
+    tracker: TeardownTracker,
+    *,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, Any]:
+    """Executes G6 (`g6-accounting`): full GPU+host+Spark ledger check, leak check, and post-restart zero retention."""
+    g6_cfg = plan.g6_accounting_plan
+    active_arm = _arm_from_dict(g6_cfg["active_spark_arm"])
+    post_arm = _arm_from_dict(g6_cfg["post_restart_local_arm"])
+
+    active_mapped: dict[str, Any] | None = None
+    post_mapped: dict[str, Any] | None = None
+
+    try:
+        _launch_arm(active_arm, tracker, client, ready_timeout_s=plan.ready_timeout_s, run_subprocess=run_subprocess)
+        served_model = client.get_model_id()
+        active_before = client.get_memory_snapshot()
+        try:
+            cfg_rep = client.run_bench_panels(["configuration"], baseline=False, timeout_s=120.0)
+            srv_cfg = ((cfg_rep.get("server") or {}).get("configuration")) or {}
+            if isinstance(srv_cfg.get("mapped_placement"), Mapping):
+                active_mapped = dict(srv_cfg["mapped_placement"])
+        except Exception:
+            pass
+        for pr in build_g2_prompts(active_arm.nonce_seed, 2):
+            _ = client.chat_completion_greedy(
+                model=served_model,
+                messages=[{"role": "user", "content": pr["prompt"]}],
+                max_tokens=min(32, plan.max_tokens),
+            )
+        active_after = client.get_memory_snapshot()
+    finally:
+        tracker.teardown_all()
+
+    try:
+        _launch_arm(post_arm, tracker, client, ready_timeout_s=plan.ready_timeout_s, run_subprocess=run_subprocess)
+        post_snapshot = client.get_memory_snapshot()
+        try:
+            cfg_rep2 = client.run_bench_panels(["configuration"], baseline=False, timeout_s=120.0)
+            srv_cfg2 = ((cfg_rep2.get("server") or {}).get("configuration")) or {}
+            if isinstance(srv_cfg2.get("mapped_placement"), Mapping):
+                post_mapped = dict(srv_cfg2["mapped_placement"])
+        except Exception:
+            pass
+    finally:
+        tracker.teardown_all()
+
+    idle_report = verify_post_run_idle(plan.topology, session_id=plan.session_id, run_subprocess=run_subprocess)
+    evaluation = evaluate_g6_accounting_cycle(
+        active_before,
+        active_after,
+        post_snapshot,
+        expected_spark_ranks=plan.topology.spark_count,
+        expected_engram_bytes_per_rank=g6_cfg.get("expected_engram_bytes_per_rank"),
+        census_tolerance_bytes=int(g6_cfg.get("census_tolerance_bytes", int(G6_DEFAULT_CENSUS_TOLERANCE_MIB * (1 << 20)))),
+        leak_tolerance_bytes=plan.memory_leak_tolerance_bytes,
+        active_mapped_placement=active_mapped,
+        post_mapped_placement=post_mapped,
+        post_run_idle=idle_report,
+    )
+    return {
+        "stage": "g6-accounting",
+        "verdict": evaluation["verdict"],
+        "topology": plan.topology_summary,
+        "evaluation": evaluation,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Artifact rendering & sealing (manifest.json, REPORT.md, SHA256SUMS)
 # ---------------------------------------------------------------------------
@@ -3561,6 +9458,135 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                 f"gpu compute apps=`{idle.get('gpu_leftover_cuteafd_apps')}`)"
             )
 
+    if "g2-fidelity" in stages_data:
+        g2f = stages_data["g2-fidelity"]
+        lines.extend(["", f"## G2 — Exactness & Standard-Tier Fidelity (`{g2f['verdict']}`)"])
+        if not _append_stage_error_lines(lines, g2f):
+            lines.extend(
+                [
+                    "",
+                    "| Pair | Topology | Encoding | Fill | Greedy Exact | KL Delta | `spec_lossless_set` | `cache_exact` | Memory OK | Thermal Confounded | Verdict |",
+                    "|---:|---|---|---|---|---:|---|---|---|---|---|",
+                ]
+            )
+            for comp in g2f.get("comparisons") or []:
+                fe = comp["fidelity_evaluation"]
+                topo_lbl = (comp.get("topology") or {}).get("label", "n/a")
+                enc = (comp.get("topology") or {}).get("encoding", g2f.get("engram_encoding", "n/a"))
+                ce_info = fe.get("cache_exact") or {}
+                if ce_info.get("pass") and ce_info.get("status") == "info":
+                    ce_cell = "PASS (info: exact restores)"
+                elif ce_info.get("pass"):
+                    ce_cell = "PASS"
+                else:
+                    ce_cell = "FAIL"
+                lines.append(
+                    f"| {comp['pair_index']} | `{topo_lbl}` | `{enc}` | `{comp['fill_mode']}` | "
+                    f"{'PASS' if comp['greedy_exactness']['text_exact'] else 'FAIL'} | {_fmt(fe.get('kl_delta'))} | "
+                    f"{'PASS' if (fe.get('spec_lossless_set') or {}).get('pass') else 'FAIL'} | "
+                    f"{ce_cell} | "
+                    f"{'PASS' if comp['memory_ok'] else 'FAIL'} | {'YES' if comp.get('thermal_confounded') else 'NO'} | `{comp['verdict']}` |"
+                )
+                if comp.get("confound_reasons"):
+                    lines.append(
+                        f"  - Pair {comp['pair_index']} notes: {', '.join(comp['confound_reasons'])}"
+                    )
+
+    if "g3-perf" in stages_data:
+        g3p = stages_data["g3-perf"]
+        lines.extend(["", f"## G3 — Matched Interleaved A/B & Statistical Discipline (`{g3p['verdict']}`)"])
+        if not _append_stage_error_lines(lines, g3p):
+            lines.extend(
+                [
+                    "",
+                    "| Cell | Pairs | Order (AB/BA) | Mean Log Diff | Geom Mean Ratio | Paired Median Ratio | 95% CI Ratio | Settled | Verdict |",
+                    "|---|---:|---|---:|---:|---:|---|---|---|",
+                ]
+            )
+            for cell_name, cdata in (g3p.get("cells") or {}).items():
+                if "statistics" in cdata:
+                    st = cdata["statistics"]
+                    oc = st.get("order_counts") or {}
+                    ci_r = st.get("ci_95_ratio")
+                    ci_str = f"[{ci_r[0]:.4f}x, {ci_r[1]:.4f}x]" if isinstance(ci_r, list) and len(ci_r) == 2 else "n/a"
+                    lines.append(
+                        f"| `{cell_name}` | {st.get('pair_count')} | {oc.get('AB', 0)}/{oc.get('BA', 0)} | "
+                        f"{_fmt(st.get('mean_log_diff'))} | {_fmt(st.get('geom_mean_ratio'), 'x')} | "
+                        f"{_fmt(st.get('paired_median_ratio'), 'x')} | `{ci_str}` | `{st.get('settled')}` | `{st.get('verdict')}` |"
+                    )
+                elif "analysis" in cdata:
+                    an = cdata["analysis"]
+                    lines.append(
+                        f"| `{cell_name}` | {an.get('launches')} launches | A/A | n/a | n/a | n/a | "
+                        f"95% upper pairs=`{an.get('recommended_pairs_95pct_upper')}` | `True` | `{cdata.get('verdict')}` |"
+                    )
+
+    if "g4-interference" in stages_data:
+        g4i = stages_data["g4-interference"]
+        lines.extend(["", f"## G4 — Interference & Telemetry (`{g4i['verdict']}`)"])
+        if not _append_stage_error_lines(lines, g4i):
+            ev = g4i.get("evaluation") or {}
+            lines.extend(
+                [
+                    "",
+                    f"- **Decode Engram RDMA READ Latency:** `{_fmt(ev.get('decode_read_latency_us_per_rank'), ' us/rank')}` "
+                    f"(budget `<= {(ev.get('budgets') or {}).get('max_decode_read_us_per_rank')} us/rank`)",
+                    f"- **Max Spark CPU Delta:** `{_fmt(ev.get('max_observed_spark_cpu_delta_pct'), '%')}` "
+                    f"(budget `< {(ev.get('budgets') or {}).get('max_spark_cpu_delta_pct')}%`)",
+                    f"- **MoE TPOT p99 Regression (spark vs local matched burst):** `{_fmt(ev.get('moe_tpot_p99_regression_pct'), '%')}` "
+                    f"(spark=`{_fmt(ev.get('candidate_moe_tpot_p99_ms'), ' ms')}`, "
+                    f"local=`{_fmt(ev.get('baseline_moe_tpot_p99_ms'), ' ms')}`, "
+                    f"budget `<= {(ev.get('budgets') or {}).get('max_moe_tpot_p99_regression_pct')}%`)",
+                    f"- **Burst Prompt/Output Parity:** `{ev.get('burst_prompt_parity_ok')}`",
+                    f"- **Thermal Confounded:** `{ev.get('thermal_confounded')}`",
+                ]
+            )
+
+    if "g5-fault" in stages_data:
+        g5 = stages_data["g5-fault"]
+        lines.extend(["", f"## G5 — Fault Injection & Real Memory-Occupancy Refusal (`{g5['verdict']}`)"])
+        if not _append_stage_error_lines(lines, g5):
+            subs = g5.get("subtests") or {}
+            if "g5a_mid_burst_kill" in subs:
+                ev_a = subs["g5a_mid_burst_kill"]["evaluation"]
+                failed_a = ev_a.get("failed_requests")
+                failed_cnt = len(failed_a) if isinstance(failed_a, list) else failed_a
+                lines.append(
+                    f"- **G5(a) Mid-Burst Spark Kill:** `{ev_a['verdict']}` "
+                    f"(drain=`{_fmt(ev_a.get('drain_ms'), ' ms')}` [{ev_a.get('drain_ms_source') or 'unknown'}], "
+                    f"info_fault_span=`{_fmt(ev_a.get('informational_fault_span_ms'), ' ms')}`, "
+                    f"kill_wall=`{_fmt(ev_a.get('kill_command_wall_ms'), ' ms')}`, "
+                    f"teardown_wall=`{_fmt(ev_a.get('teardown_wall_ms'), ' ms')}`, "
+                    f"logs_captured=`{ev_a.get('coordinator_logs_captured')}`, "
+                    f"hung=`{ev_a.get('hung_requests')}`, failed=`{failed_cnt}`, "
+                    f"local_failover=`{ev_a.get('local_failover_observed')}`, "
+                    f"terminal_health=`{ev_a.get('terminal_health_recorded')}`)"
+                )
+            if "g5b_real_memory_refusal" in subs:
+                ev_b = subs["g5b_real_memory_refusal"]["evaluation"]
+                tr = ev_b.get("transitions") or {}
+                lines.append(
+                    f"- **G5(b) Real Spark Memory Refusal (`ENGRAM_PLACEMENT=auto`):** `{ev_b['verdict']}` "
+                    f"(zero_synthetic_hooks=`{ev_b.get('no_synthetic_refusal_hooks')}`)"
+                )
+                for tname, tval in tr.items():
+                    lines.append(f"  - `{tname}`: `{'PASS' if tval.get('ok') else 'FAIL'}`")
+
+    if "g6-accounting" in stages_data:
+        g6 = stages_data["g6-accounting"]
+        lines.extend(["", f"## G6 — Exact Memory Accounting & Leak Check (`{g6['verdict']}`)"])
+        if not _append_stage_error_lines(lines, g6):
+            ev6 = g6.get("evaluation") or {}
+            lines.extend(
+                [
+                    "",
+                    f"- **Active Spark `other_bytes`:** `{(ev6.get('active_after') or {}).get('other_bytes_total')}`",
+                    f"- **Post-Shutdown/Fallback Zero Engram Retained:** `{(ev6.get('post_shutdown_or_fallback') or {}).get('ok')}`",
+                    f"- **Active Request Leak Check:** `{(ev6.get('active_leak') or {}).get('ok')}`",
+                    f"- **Post-Run Idle Clean:** `{(ev6.get('post_run_idle') or {}).get('clean')}`",
+                ]
+            )
+
     lines.append("")
     return "\n".join(lines)
 
@@ -3574,6 +9600,8 @@ def run_qualification(
     teardown_tracker: TeardownTracker | None = None,
     repo_root: Path = REPO_ROOT,
     run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    popen_factory: Callable[..., Any] | None = None,
+    launch_popen_factory: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Runs all planned stages with unconditional teardown, writes artifacts, and seals SHA256SUMS."""
     output_dir = Path(plan.output_dir)
@@ -3592,11 +9620,20 @@ def run_qualification(
     }
     _atomic_write_text(output_dir / "manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
+    managed_base_url = normalize_base_url(plan.topology.addr)
+    resolved_console_secret = resolve_console_secret_file(
+        console_secret_file,
+        plan.topology.console_secret_file,
+        base_url=plan.topology.base_url,
+        managed_base_url=managed_base_url,
+        base_url_overridden=plan.topology.base_url_overridden,
+    )
     client = http_client or ServeHttpClient(
         plan.topology.base_url,
         api_key=api_key,
         memory_endpoint=plan.memory_endpoint,
-        console_secret_file=console_secret_file,
+        console_secret_file=resolved_console_secret,
+        base_url_overridden=plan.topology.base_url_overridden,
         request_timeout_s=plan.request_timeout_s,
     )
     tracker = teardown_tracker if teardown_tracker is not None else TeardownTracker(run_subprocess=run_subprocess)
@@ -3626,6 +9663,23 @@ def run_qualification(
                         repo_root=repo_root,
                         run_subprocess=run_subprocess,
                     )
+                elif stage == "g2-fidelity":
+                    res = run_g2_fidelity_stage(plan, client, tracker, run_subprocess=run_subprocess)
+                elif stage == "g3-perf":
+                    res = run_g3_perf_stage(plan, client, tracker, run_subprocess=run_subprocess)
+                elif stage == "g4-interference":
+                    res = run_g4_interference_stage(plan, client, tracker, run_subprocess=run_subprocess)
+                elif stage == "g5-fault":
+                    res = run_g5_fault_stage(
+                        plan,
+                        client,
+                        tracker,
+                        run_subprocess=run_subprocess,
+                        popen_factory=popen_factory,
+                        launch_popen_factory=launch_popen_factory,
+                    )
+                elif stage == "g6-accounting":
+                    res = run_g6_accounting_stage(plan, client, tracker, run_subprocess=run_subprocess)
                 else:
                     raise ValueError(f"unsupported stage {stage!r}")
             except BaseException as exc:
@@ -3648,6 +9702,8 @@ def run_qualification(
         overall_verdict = "FAIL"
     elif any(v == "CONFOUNDED" for v in verdicts):
         overall_verdict = "CONFOUNDED"
+    elif any(v == "not settled" for v in verdicts):
+        overall_verdict = "not settled"
     else:
         overall_verdict = "PASS"
 
@@ -3678,7 +9734,7 @@ def run_qualification(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Real-model 6-Spark hardware qualification harness for RemoteArena (G2-G4)."
+        description="Real-model hardware qualification harness for RemoteArena (G2-G6)."
     )
     parser.add_argument(
         "--config",
@@ -3695,13 +9751,134 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--stages",
         default="all",
-        help="Stages to run: 'all' or comma-separated subset of g2-engram,g3-hostcache,g4-hygiene",
+        help="Stages to run: 'all' (M2e G2-G4), 'g2-g6'/'engram-qual' (RFC #425 V4.1 G2-G6), 'full', or comma-separated subset",
     )
     parser.add_argument(
         "--engram-fill",
         default="sparknest",
         choices=VALID_ENGRAM_FILLS,
-        help="G2 Remote Engram fill mode(s): sparknest, rdma, or both (default: sparknest)",
+        help="Remote Engram fill mode(s): sparknest (SparkNestPush), rdma (CoordinatorRdmaWrite), or both (default: sparknest)",
+    )
+    parser.add_argument(
+        "--engram-encoding",
+        default="fp8",
+        choices=VALID_ENGRAM_ENCODINGS,
+        help="Qualified Engram checkpoint encoding metadata: fp8 or strided-ple (default: fp8)",
+    )
+    parser.add_argument(
+        "--wip-cargo-features",
+        default=None,
+        help="Optional CUTEAFD_WIP_CARGO_FEATURES forwarded to candidate runs (e.g. dev-engram-auto-candidate)",
+    )
+    parser.add_argument(
+        "--candidate-auto",
+        action="store_true",
+        help="Launch G2/G3/G4/G6 candidate arms with ENGRAM_PLACEMENT=auto + dev-engram-auto-candidate instead of explicit spark",
+    )
+    parser.add_argument(
+        "--g2-max-kl-delta",
+        type=float,
+        default=0.0,
+        help="Maximum allowed |KL_spark - KL_local| in g2-fidelity Standard-tier comparison (default: 0.0)",
+    )
+    parser.add_argument(
+        "--g3-perf-mode",
+        default="all",
+        help="G3 performance sub-mode(s): 'all' or comma-separated subset of ab-8k, aa-32k, ab-32k, decode (default: all)",
+    )
+    parser.add_argument(
+        "--g3-8k-pairs",
+        type=int,
+        default=G3_DEFAULT_8K_PAIRS,
+        help="Number of balanced seeded A/B pairs for 8K prefill in g3-perf (default: 21 per 2026-11-30 A/A)",
+    )
+    parser.add_argument(
+        "--g3-32k-aa-launches",
+        type=int,
+        default=G3_DEFAULT_32K_AA_LAUNCHES,
+        help="Number of cold 32K A/A launches for power sizing in g3-perf (default: 9)",
+    )
+    parser.add_argument(
+        "--g3-32k-pairs",
+        type=int,
+        default=G3_DEFAULT_8K_PAIRS,
+        help="Number of balanced seeded A/B pairs for 32K prefill in g3-perf (default: 21)",
+    )
+    parser.add_argument(
+        "--g3-pair-order",
+        default="abba",
+        choices=VALID_G3_PAIR_ORDERS,
+        help="Balanced pair order schedule for g3-perf: abba or alternating (default: abba)",
+    )
+    parser.add_argument(
+        "--g3-decode-concurrencies",
+        default=",".join(str(c) for c in G3_DEFAULT_DECODE_CONCURRENCIES),
+        help="Comma-separated decode concurrency levels for g3-perf (default: 1,8,16)",
+    )
+    parser.add_argument(
+        "--g3-stop-bar-ratio",
+        type=float,
+        default=G3_STOP_BAR_RATIO,
+        help="Minimum spark / local stop bar ratio for g3-perf settled PASS (default: 0.95)",
+    )
+    parser.add_argument(
+        "--g4-max-read-us-per-rank",
+        type=float,
+        default=G4_MAX_DECODE_READ_US_PER_RANK,
+        help="Maximum decode Engram RDMA READ latency in us/rank for g4-interference (default: 50.0)",
+    )
+    parser.add_argument(
+        "--g4-max-spark-cpu-delta-pct",
+        type=float,
+        default=G4_MAX_SPARK_CPU_DELTA_PCT,
+        help="Strict upper bound (< X%%) for Spark worker CPU delta in g4-interference (default: 2.0)",
+    )
+    parser.add_argument(
+        "--g4-max-tpot-p99-regression-pct",
+        type=float,
+        default=G4_MAX_MOE_TPOT_P99_REGRESSION_PCT,
+        help="Maximum allowed MoE decode TPOT p99 regression %% in g4-interference (default: 5.0)",
+    )
+    parser.add_argument(
+        "--g5-subtests",
+        default="both",
+        choices=VALID_G5_SUBTESTS,
+        help="G5 fault subtests to run: kill (G5a), memory-refusal (G5b), or both (default: both)",
+    )
+    parser.add_argument(
+        "--g5-target-spark",
+        default=None,
+        help="Target Spark host for G5(a) mid-burst kill and G5(b) real memory occupancy (default: last configured Spark)",
+    )
+    parser.add_argument(
+        "--g5-max-drain-ms",
+        type=float,
+        default=G5_MAX_DRAIN_MS,
+        help="Maximum allowed #408 drain duration in ms for G5(a) mid-burst kill (default: 500.0)",
+    )
+    parser.add_argument(
+        "--g5-occupy-gib",
+        type=float,
+        default=G5_DEFAULT_OCCUPY_GIB,
+        help="Target host RAM in GiB to occupy on --g5-target-spark during G5(b) real memory refusal (default: 80.0)",
+    )
+    parser.add_argument(
+        "--g5-occupy-safety-floor-gib",
+        type=float,
+        default=G5_DEFAULT_OCCUPY_SAFETY_FLOOR_GIB,
+        help="Minimum free host RAM floor in GiB preserved on target Spark during G5(b) occupancy (default: 16.0)",
+    )
+    parser.add_argument(
+        "--g5-occupy-ttl-s",
+        type=int,
+        default=G5_DEFAULT_OCCUPY_TTL_S,
+        help="Hard self-cleaning watchdog TTL in seconds for the G5(b) Spark memory occupier (default: 600)",
+    )
+    parser.add_argument(
+        "--g6-census-tolerance-mib",
+        type=float,
+        default=G6_DEFAULT_CENSUS_TOLERANCE_MIB,
+        help="Spark RemoteArena per-rank census tolerance in MiB for g6-accounting (default: 16.0)",
     )
     parser.add_argument(
         "--rdma-hf-home",
@@ -3752,7 +9929,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Primary memory ledger HTTP path (falls back to /v1/stats and /console/memory on 404/401)",
     )
     parser.add_argument("--api-key-file", default=None, help="Optional API key file for Bearer auth")
-    parser.add_argument("--console-secret-file", default=None, help="Optional console secret file for /console/memory")
+    parser.add_argument(
+        "--console-secret-file",
+        default=None,
+        help="Optional console secret file for /console/unlock (defaults to CONSOLE_SECRET_FILE or CuteAFD's persistent console secret)",
+    )
     parser.add_argument("--model-id", default=None, help="Override MODEL_ID from config")
     parser.add_argument("--model-revision", default=None, help="Override MODEL_REVISION from config")
     parser.add_argument("--instance", default=None, help="Override INSTANCE container namespace from config")
@@ -3861,10 +10042,17 @@ def main(argv: Sequence[str] | None = None, *, repo_root: Path | None = None) ->
     prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
     try:
         api_key = read_api_key(args.api_key_file, plan.topology.api_key_file)
+        console_secret_file = resolve_console_secret_file(
+            args.console_secret_file,
+            plan.topology.console_secret_file,
+            base_url=plan.topology.base_url,
+            managed_base_url=normalize_base_url(plan.topology.addr),
+            base_url_overridden=plan.topology.base_url_overridden,
+        )
         results = run_qualification(
             plan,
             api_key=api_key,
-            console_secret_file=args.console_secret_file,
+            console_secret_file=console_secret_file,
             repo_root=resolved_root,
         )
     finally:

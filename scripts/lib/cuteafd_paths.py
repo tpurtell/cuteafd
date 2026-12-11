@@ -39,6 +39,32 @@ REMOTE_CACHE_ROOT = f'{REMOTE_CHECKOUT}/peerswarm.state/caches'
 LEGACY_REMOTE_CACHE_ROOT = '.cache/cuteafd'
 
 
+def gitdir_from_file(dot_git: Path) -> Path | None:
+    if not dot_git.is_file():
+        return None
+    for line in dot_git.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("gitdir:"):
+            return (dot_git.parent / line.partition(":")[2].strip()).resolve()
+    return None
+
+
+def linked_worktree_root(root: Path) -> Path | None:
+    """Resolve a linked checkout's real path from its superproject gitdir.
+
+    A container bind-mount alias does not preserve the relative paths in
+    submodule gitfiles. The linked worktree metadata carries a backlink to
+    the real checkout, which the dev wrapper also mounts at its host path.
+    Return None when there is no usable backlink (e.g. primary checkout or
+    metadata-free source archive).
+    """
+    gitdir = gitdir_from_file(root / ".git")
+    if gitdir is not None and (gitdir / "gitdir").is_file():
+        worktree_git = (gitdir / (gitdir / "gitdir").read_text(encoding="utf-8").strip()).resolve()
+        if worktree_git.parent.is_dir():
+            return worktree_git.parent
+    return None
+
+
 def _home(env: dict[str, str] | None) -> Path:
     raw = None if env is None else env.get('HOME')
     return (Path(raw) if raw else Path.home()).expanduser().resolve()

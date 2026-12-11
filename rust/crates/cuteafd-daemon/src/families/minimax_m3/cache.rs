@@ -110,7 +110,7 @@ impl<'a> Cache<'a> {
             cache_lengths: metadata.plane("cache_lengths")?, query_offsets: metadata.plane("query_offsets")?,
             key_cache: self.plane(&format!("layer.{layer}.keys"))?,
             value_cache: self.plane(&format!("layer.{layer}.values"))?,
-            index_cache: self.plane(&format!("layer.{layer}.index"))?, bms: None })
+            index_cache: self.plane(&format!("layer.{layer}.index"))?, bms: None, rht_signs: None })
     }
 }
 
@@ -345,7 +345,7 @@ impl<'a> RequestState<'a> {
             let all = std::iter::once(Rc::clone(&readers.decode))
                 .chain(readers.prefill.iter().cloned()).collect();
             let bms = MsaBms::new(&layout, layout.layers, capacity.decode.rows, capacity.execution_rows(), marks)?;
-            if let Some(bms) = bms { bms_owners_admitted(admitted, rank, bms)?; }
+            if let Some(bms) = bms { bms_owners_admitted(admitted, rank, bms, cfg.layers, &range)?; }
             let bank = Rc::new(PageBank::with_bms(all, cfg, capacity, layout, rope, range, bms)?);
             let step_header = Rc::new(StepHeader::new(Rc::clone(&readers.decode))?);
             let decode = Metadata::with_bms(readers.decode, capacity, false, bms.is_some())?;
@@ -402,11 +402,12 @@ pub(crate) struct PageBank<'a> {
     pub bms: Option<BankBms<'a>>,
 }
 
-/// One rank's BMS owners ([`MsaBms`]): open-page staging, seal list, launch rows and the
-/// exact marks' open-page segments.
+/// One rank's BMS owners ([`MsaBms`]): open-page staging, seal list, launch rows, the
+/// exact marks' open-page segments, and (for rotated `i4mr`) the single static RHT-128 sign arena.
 pub(crate) struct BankBms<'a> {
     pub plan: MsaBms,
     owners: BTreeMap<&'static str, Rc<Allocation<'a>>>,
+    pub rht128: crate::shared::rht128::Rht128SignArena<'a>,
 }
 
 impl BankBms<'_> {
@@ -421,6 +422,19 @@ impl BankBms<'_> {
         Ok([view(list, 0, prefill)?, view(list, prefill, commit)?])
     }
     pub fn launch_rows(&self) -> Buffer { self.owner("bms.launch_rows") }
+    /// Per-layer RHT-128 sign-table views for global layer `layer` (`None` for unrotated BMS).
+    pub fn rht_signs(&self, layer: usize, device_id: i32) -> Result<Option<cuteafd_ffi::minimax_m3::RhtSigns>> {
+        if self.plan.layout != cuteafd_core::GqaBmsKvLayout::I4mr {
+            return Ok(None);
+        }
+        let ptrs = self.rht128.layer_ptrs(layer)?;
+        let k_ptr = ptrs.require_k(layer)? as *mut std::ffi::c_void;
+        let v_ptr = ptrs.require_v(layer)? as *mut std::ffi::c_void;
+        Ok(Some(cuteafd_ffi::minimax_m3::RhtSigns {
+            k_signs: Buffer { ptr: k_ptr, bytes: ptrs.k_bytes, device_id, flags: 0 },
+            v_signs: Buffer { ptr: v_ptr, bytes: ptrs.v_bytes, device_id, flags: 0 },
+        }))
+    }
     /// Mark `mark`'s open-page segment (exact marks only).
     pub fn mark(&self, mark: usize) -> Result<Buffer> {
         let marks = self.owners.get("bms.marks").context("MiniMax BMS bank holds no mark segments")?;
@@ -450,7 +464,7 @@ fn bms_owner(group: &str) -> Result<Option<BmsOwner>> {
 
 /// Every BMS owner of rank `gpu` matches its admitted allocation exactly.
 fn bms_owners_admitted(admitted: &cuteafd_loader::placement::families::minimax_m3::AdmittedMiniMax,
-    gpu: usize, bms: MsaBms) -> Result<()> {
+    gpu: usize, bms: MsaBms, model_layers: usize, layers: &Range<usize>) -> Result<()> {
     for (name, bytes, _) in bms.buffers()? {
         let id = format!("{}.{name}", Owner::Cache { gpu }.id());
         let charged = admitted.solved.facts.allocations.iter().filter(|owner| owner.id == id).collect::<Vec<_>>();
@@ -459,7 +473,7 @@ fn bms_owners_admitted(admitted: &cuteafd_loader::placement::families::minimax_m
             && charged[0].lifetime == cuteafd_loader::placement::planner::Lifetime::TARGET,
             "MiniMax BMS owner differs from admission: {id}");
     }
-    use cuteafd_loader::placement::planner::{Lifetime, Location};
+    use cuteafd_loader::placement::planner::{Lifetime, Location, Phase};
     let banks = bms.seal_banks()?;
     for (kind, bytes) in [("prefill", banks.prefill_bytes), ("commit", banks.commit_bytes)] {
         let id = format!("{}.bms.seal_list.{kind}.upload", Owner::Cache { gpu }.id());
@@ -467,6 +481,21 @@ fn bms_owners_admitted(admitted: &cuteafd_loader::placement::families::minimax_m
         ensure!(charged.len() == 1 && charged[0].view.is_none() && charged[0].bytes == bytes
             && charged[0].location == Location::PINNED && charged[0].lifetime == Lifetime::TARGET,
             "MiniMax BMS ordered upload differs from admission: {id}");
+    }
+    let rht_plan = MsaBms::rht128_table_plan(model_layers, layers.clone(), admitted.kv_layout)?;
+    if rht_plan.total_bytes() > 0 {
+        let bytes = u64::try_from(rht_plan.total_bytes())?;
+        let id = format!("{}.bms.rht128_signs", Owner::Cache { gpu }.id());
+        let charged = admitted.solved.facts.allocations.iter().filter(|owner| owner.id == id).collect::<Vec<_>>();
+        ensure!(charged.len() == 1 && charged[0].view.is_none() && charged[0].bytes == bytes
+            && charged[0].location == Location::coordinator(gpu as u8) && charged[0].lifetime == Lifetime::TARGET,
+            "MiniMax RHT_128 sign-table owner differs from admission: {id}");
+        let upload_id = format!("staging/rht128-upload.{gpu}");
+        let upload = admitted.solved.facts.allocations.iter().filter(|owner| owner.id == upload_id).collect::<Vec<_>>();
+        ensure!(upload.len() == 1 && upload[0].view.is_none() && upload[0].bytes == bytes
+            && upload[0].location == Location::PINNED
+            && upload[0].lifetime == Lifetime { first: Phase::Load, last: Phase::Load },
+            "MiniMax RHT_128 upload staging differs from admission: {upload_id}");
     }
     Ok(())
 }
@@ -532,7 +561,9 @@ impl<'a> PageBank<'a> {
                 };
                 Ok((name, Rc::new(allocation)))
             }).collect::<Result<BTreeMap<_, _>>>()?;
-            Ok(BankBms { plan, owners })
+            let rht_plan = MsaBms::rht128_table_plan(cfg.layers, layers.clone(), layout.kv_layout)?;
+            let rht128 = crate::shared::rht128::Rht128SignArena::load_on_stream(device, &stream, rht_plan)?;
+            Ok(BankBms { plan, owners, rht128 })
         }).transpose()?;
         let bank = Self { stream, readers, layout, rope, layers, model_layers: cfg.layers, planes, cos_sin, bms };
         device.run(|| {
@@ -770,6 +801,7 @@ impl<'a> PageBank<'a> {
                     staging_slots: if decode { metadata.plane(BMS_SLOTS)? } else { plane(BMS_SLOTS, row * 4, prepared.rows * 4)? },
                     rows: bms.launch_rows() })
             }).transpose()?,
+            rht_signs: self.bms.as_ref().map(|bms| bms.rht_signs(layer, self.stream.device.id)).transpose()?.flatten(),
         })
     }
     /// Each prepared prefill segment's BMS page seals, in segment order (empty without BMS).
@@ -802,6 +834,7 @@ impl<'a> PageBank<'a> {
         if let Some(bms) = &self.bms {
             let cache = Owner::Cache { gpu: gpu.into() }.inventory_name().unwrap();
             for (name, allocation) in &bms.owners { allocation.inventory(inventory, &format!("{cache}.{name}"))?; }
+            bms.rht128.inventory_as(inventory, &format!("{cache}.bms.rht128_signs"))?;
             // Each of the disjoint bank views has its own reserved ordered upload.
             for (kind, buffer) in ["prefill", "commit"].into_iter().zip(bms.seal_banks()?) {
                 upload_inventory(inventory, &format!("{cache}.bms.seal_list.{kind}.upload"), self.stream.device.library,

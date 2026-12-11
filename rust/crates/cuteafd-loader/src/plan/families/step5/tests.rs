@@ -1526,7 +1526,7 @@ fn step_runs_the_fixed_three_units_and_preserves_explicit_shapes() {
 }
 
 /// The published K4 + Core-K6 recipe as a header-only snapshot
-/// (`quantization/step5/core_k6/recipe.py`): target attention/FFN/lm_head K6,
+/// (`quantization/step5/core_k6/recipe.py` at f7d709ce88): target attention/FFN/lm_head K6,
 /// routed experts per expert K4 (3-87) and K6 (88-90), MTP dense and stage
 /// heads K4, native tensors otherwise. One shard per layer, sparse payloads.
 pub(crate) fn exl3_snapshot() -> tempfile::TempDir {

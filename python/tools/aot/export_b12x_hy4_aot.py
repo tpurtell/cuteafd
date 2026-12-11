@@ -11,6 +11,7 @@ import sys
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import _dsa_topk_guard
 import _pinned_sparkinfer
 
 
@@ -578,22 +579,44 @@ def hy4_builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 
 
         entries = {
             "index_post": lambda: idx.compile_hy4_index_post_aot(idx.HY4_INDEXER),
-            "index_topk_decode": lambda: glm_idx.compile_glm_index_topk_aot(
-                GLM53, max_rows=decode_rows, max_pages=pages, mode="decode"
+            "index_topk_decode": lambda: _dsa_topk_guard.guarded_dsa_topk_compile(
+                glm_idx.compile_glm_index_topk_aot,
+                GLM53,
+                stem="index_topk_decode",
+                max_rows=decode_rows,
+                max_pages=pages,
+                mode="decode",
             ),
-            "index_topk_prefill": lambda: glm_idx.compile_glm_index_topk_aot(
-                GLM53, max_rows=max_rows, max_pages=pages, mode="prefill"
+            "index_topk_prefill": lambda: _dsa_topk_guard.guarded_dsa_topk_compile(
+                glm_idx.compile_glm_index_topk_aot,
+                GLM53,
+                stem="index_topk_prefill",
+                max_rows=max_rows,
+                max_pages=pages,
+                mode="prefill",
             ),
         }
         if tp == 2:
             from b12x.integration.cuteafd import context_split as cs
 
             entries.update({
-                "scored_index_topk_decode": lambda: cs.compile_scored_index_topk_aot(
-                    GLM53, max_rows=decode_rows, max_pages=pages, mode="decode"
+                "scored_index_topk_decode": lambda: _dsa_topk_guard.guarded_dsa_topk_compile(
+                    cs.compile_scored_index_topk_aot,
+                    GLM53,
+                    stem="scored_index_topk_decode",
+                    scored_logical=True,
+                    max_rows=decode_rows,
+                    max_pages=pages,
+                    mode="decode",
                 ),
-                "scored_index_topk_prefill": lambda: cs.compile_scored_index_topk_aot(
-                    GLM53, max_rows=max_rows, max_pages=pages, mode="prefill"
+                "scored_index_topk_prefill": lambda: _dsa_topk_guard.guarded_dsa_topk_compile(
+                    cs.compile_scored_index_topk_aot,
+                    GLM53,
+                    stem="scored_index_topk_prefill",
+                    scored_logical=True,
+                    max_rows=max_rows,
+                    max_pages=pages,
+                    mode="prefill",
                 ),
                 "dsa_candidate_merge": lambda: cs.compile_dsa_candidate_merge_aot(topk=2048, unit_rows=64),
                 "paged_staging_gather_index": lambda: cs.compile_paged_staging_gather_aot(
@@ -764,13 +787,28 @@ def wide_decode_programs(family: str, tp: int, decode_rows: int, wide_rows: int,
     else:
         def index_topk():
             from b12x.integration.cuteafd import GLM53, glm_indexer as glm_idx
-            return glm_idx.compile_glm_index_topk_aot(GLM53, max_rows=r, max_pages=pages, mode="decode")
+            return _dsa_topk_guard.guarded_dsa_topk_compile(
+                glm_idx.compile_glm_index_topk_aot,
+                GLM53,
+                stem=f"index_topk_decode_m{r}",
+                max_rows=r,
+                max_pages=pages,
+                mode="decode",
+            )
 
         out.append((f"index_topk_decode_m{r}", "index_topk_decode", {"max_rows": r}, index_topk))
         if tp == 2:
             def scored_topk():
                 from b12x.integration.cuteafd import GLM53, context_split as cs
-                return cs.compile_scored_index_topk_aot(GLM53, max_rows=r, max_pages=pages, mode="decode")
+                return _dsa_topk_guard.guarded_dsa_topk_compile(
+                    cs.compile_scored_index_topk_aot,
+                    GLM53,
+                    stem=f"scored_index_topk_decode_m{r}",
+                    scored_logical=True,
+                    max_rows=r,
+                    max_pages=pages,
+                    mode="decode",
+                )
 
             out.append((f"scored_index_topk_decode_m{r}", "scored_index_topk_decode", {"max_rows": r}, scored_topk))
     return out
@@ -785,7 +823,40 @@ def main():
     parser.add_argument("--decode-rows", type=int, default=64)
     parser.add_argument("--max-rows", type=int, default=4096)
     parser.add_argument("--max-context", type=int, default=262144)
+    parser.add_argument("--only", help="comma-separated program names within --group (diagnostics)")
+    parser.add_argument(
+        _dsa_topk_guard.ALLOW_NONDETERMINISTIC_FLAG,
+        action="store_true",
+        help="allow non-deterministic arrival-order DSA index_topk / paged_fused exports for non-shipping --only diagnostic A/B runs (#564)",
+    )
     args = parser.parse_args()
+
+    destination = args.output_dir
+    tag = args.family if args.tp == 1 else f"{args.family}2"
+    allow_nondet = bool(args.allow_nondeterministic_dsa_topk)
+    diagnostic_manifest_name = f"{tag}_{args.group}.nondeterministic-diagnostic.json"
+    if allow_nondet:
+        shipping_files = (
+            "PROGRAMS.json",
+            "dsv4_programs.json",
+            "dsv4_programs.h",
+            *(
+                f"{family_tag}_{grp}.json"
+                for family_tag in ("hy4", "hy42", "hy4f", "hy4f2")
+                for grp in GROUPS
+            ),
+        )
+        _dsa_topk_guard.validate_nondeterministic_output_dir(
+            destination,
+            only=args.only,
+            shipping_files=shipping_files,
+            diagnostic_manifest=diagnostic_manifest_name,
+        )
+    selected = None
+    if args.only is not None:
+        selected = {item.strip() for item in args.only.split(",") if item.strip()}
+        if not selected:
+            raise SystemExit("no programs selected")
 
     from b12x._lib.aot_target import describe_target
     import torch
@@ -793,38 +864,62 @@ def main():
     describe_target("sm120")
     from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
 
-    destination = args.output_dir
     destination.mkdir(parents=True, exist_ok=True)
-    tag = args.family if args.tp == 1 else f"{args.family}2"
-    manifest = destination / f"{tag}_{args.group}.json"
+    manifest = destination / (diagnostic_manifest_name if allow_nondet else f"{tag}_{args.group}.json")
     manifest.unlink(missing_ok=True)
     records = []
     builder_fn = hy4_builders if args.family == "hy4" else builders
-    for name, build in builder_fn(
-        args.tp, args.group, decode_rows=args.decode_rows, max_rows=args.max_rows, max_context=args.max_context
-    ).items():
-        label = f"{tag}_{name}"
-        with exportable_compilation():
-            program = build()
-        program.export_to_c(str(destination), label, "cuteafd_" + label)
-        validate_exported_header(program, destination / (label + ".h"), "cuteafd_" + label)
-        artifacts = {
-            label + ext: hashlib.sha256((destination / (label + ext)).read_bytes()).hexdigest()
-            for ext in (".o", ".h")
-        }
-        records.append(
-            dict(
-                label=label,
-                geometry=dict(program.geometry),
-                abi=program.abi,
-                scratch_bytes_per_row=program.scratch_bytes(1),
-                artifacts=artifacts,
+    with _dsa_topk_guard.allow_nondeterministic_dsa_topk(allow_nondet):
+        for name, build in builder_fn(
+            args.tp, args.group, decode_rows=args.decode_rows, max_rows=args.max_rows, max_context=args.max_context
+        ).items():
+            label = f"{tag}_{name}"
+            if selected is not None and name not in selected and label not in selected:
+                continue
+            _dsa_topk_guard.validate_dsa_topk_env(
+                label,
+                op=name,
+                family=tag,
+                allow_nondeterministic=allow_nondet,
             )
+            with exportable_compilation():
+                program = build()
+            _dsa_topk_guard.validate_dsa_topk_program(
+                label,
+                getattr(program, "geometry", None),
+                op=name,
+                family=tag,
+                allow_nondeterministic=allow_nondet,
+            )
+            program.export_to_c(str(destination), label, "cuteafd_" + label)
+            validate_exported_header(program, destination / (label + ".h"), "cuteafd_" + label)
+            artifacts = {
+                label + ext: hashlib.sha256((destination / (label + ext)).read_bytes()).hexdigest()
+                for ext in (".o", ".h")
+            }
+            records.append(
+                dict(
+                    label=label,
+                    geometry=dict(program.geometry),
+                    abi=program.abi,
+                    scratch_bytes_per_row=program.scratch_bytes(1),
+                    artifacts=artifacts,
+                )
+            )
+            print(f"exported {label}", flush=True)
+    if not records:
+        raise SystemExit("no programs selected")
+    if allow_nondet:
+        manifest_payload = dict(
+            diagnostic_schema=1,
+            non_shipping_diagnostic=True,
+            allow_nondeterministic_dsa_topk=True,
+            sparkinfer=_pinned_sparkinfer.LOCK_DATA,
+            programs=records,
         )
-        print(f"exported {label}", flush=True)
-    manifest.write_text(
-        json.dumps(dict(schema=1, sparkinfer=_pinned_sparkinfer.LOCK_DATA, programs=records), indent=2) + "\n"
-    )
+    else:
+        manifest_payload = dict(schema=1, sparkinfer=_pinned_sparkinfer.LOCK_DATA, programs=records)
+    manifest.write_text(json.dumps(manifest_payload, indent=2) + "\n")
     if torch.cuda.is_initialized():
         raise RuntimeError("offline Hy4 export initialized CUDA")
 

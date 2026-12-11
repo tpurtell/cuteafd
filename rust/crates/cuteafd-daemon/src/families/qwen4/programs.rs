@@ -34,6 +34,7 @@ macro_rules! fixed_programs {
 fixed_programs! {
     HcPre => "hc_pre", HcPostPre => "hc_post_pre", HcPost => "hc_post", Head => "head",
     Feedback => "mtp_feedback", Shared => "shared", Add => "add", Scores => "router_scores",
+    AddPostNorm => "add_post_norm", HcNormed => "hc_normed", RouterPartials => "router_partials",
     IndexExpand => "index_expand", PleFp8 => "ple_fp8", GdnCommit => "gdn_commit",
     GdnCommit128 => "gdn_commit_m128", PleCommit => "ple_commit", PleCommit128 => "ple_commit_m128",
 }
@@ -88,6 +89,7 @@ pub(super) fn packed_inventory<'a>(arch: Qwen4Architecture, required: impl IntoI
         let op = name.strip_prefix(prefix(arch)).ok_or_else(|| anyhow::anyhow!("Qwen program prefix"))?;
         let role = match op {
             "hc_pre" | "hc_post_pre" | "hc_post" | "router_scores" | "shared" | "add" | "ple_fp8" => PackedRows,
+            "add_post_norm" | "hc_normed" | "router_partials" if arch == Qwen4Architecture::Moe => PackedRows,
             "ple_bf16" | "expert_input_quant" if arch == Qwen4Architecture::FlashNext => PackedRows,
             "head_fp8" | "ple_fp8_decode" | "ple_bf16_decode" if arch == Qwen4Architecture::FlashNext => SequenceLocal,
             "head" | "mtp_feedback" | "gdn_commit" | "gdn_commit_m128"
@@ -145,11 +147,14 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
     let state_rows = (cfg.ple_conv - 1) * cfg.ngram_size;
     let width = cfg.dense_context().next_multiple_of(64);
     let mut geometry = match stem {
-        "hc_pre" | "hc_post_pre" | "hc_post" | "head" => json!({"hidden":cfg.hidden,
+        "hc_pre" | "hc_post_pre" | "hc_post" | "head" | "add_post_norm" | "hc_normed" => json!({"hidden":cfg.hidden,
             "streams":cfg.hc_count,"lowrank":cfg.hc_lowrank,"eps":cfg.rms_norm_eps}),
         "head_fp8" => json!({"hidden":cfg.hidden,"vocab":cfg.vocab_size,"max_rows":64}),
         "mtp_feedback" => json!({"hidden":cfg.hidden,"streams":cfg.hc_count,"eps":cfg.rms_norm_eps}),
         "router_scores" => json!({"hidden":cfg.hidden,"experts":cfg.experts,"top_k":cfg.topk}),
+        // The fused select folds exactly ROUTER_SPLITS parts (#552 stage 3).
+        "router_partials" if cfg.architecture == Qwen4Architecture::Moe => json!({"hidden":cfg.hidden,
+            "experts":cfg.experts,"top_k":cfg.topk,"splits":super::engine::ROUTER_SPLITS}),
         "shared" => {
             let layout = cuteafd_loader::families::qwen4::weight_layout::SharedGateUpLayout::new(cfg)?;
             json!({"hidden":cfg.hidden,"inter":cfg.shared_intermediate,"rows":layout.rows})

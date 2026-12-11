@@ -66,6 +66,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     args.max_context_tokens = pool.served_context;
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
     cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
+    admission::publish_engram_placement(&pool.host.engram_decision);
     cuteafd_bench::context::set_resolved("kv-pool-size", &pool.global_bytes.to_string());
     let usage = super::expert_usage(&lib, &args, pool.expert_usage.as_ref())?;
     let remote_experts = pool.placement.onboard_layers < catalog.routed_experts().layers;
@@ -493,12 +494,13 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     memory_checkpoint("draft runtime and marks")?;
     let shared: [Rc<Vec<SharedWeights<'_>>>; 2] = shared_owned.map(Rc::new);
     let spark_engram_session = if let Some(pending) = spark_admission {
-        super::complete_spark_engram_admission(
+        let outcome = super::complete_spark_engram_admission(
             std::sync::Arc::clone(&lib),
             &args.peers,
             pending,
             &catalog,
-        )?
+        );
+        super::resolve_live_spark_engram_outcome(&mut pool, outcome)?
     } else {
         None
     };
@@ -555,6 +557,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
     cuteafd_bench::context::set_resolved("kv-pool-size", &pool.global_bytes.to_string());
     cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
+    admission::publish_engram_placement(&pool.host.engram_decision);
     let dmabuf_kv = pool.spark_host_cache_active();
     let cache_bytes: [usize; 2] = pool
         .kv_device_budgets()?

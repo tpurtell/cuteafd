@@ -316,8 +316,18 @@ impl<'a> Rht128SignArena<'a> {
         &self,
         inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
     ) -> Result<()> {
+        self.inventory_as(inventory, RHT128_SIGN_TABLES_OWNER)
+    }
+
+    /// Record this static arena under an explicit family-prefixed receipt name
+    /// (no-op when `self.bytes() == 0`).
+    pub(crate) fn inventory_as(
+        &self,
+        inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
+        name: &str,
+    ) -> Result<()> {
         if let Some(backing) = &self.backing {
-            backing.inventory(inventory, RHT128_SIGN_TABLES_OWNER)?;
+            backing.inventory(inventory, name)?;
         }
         Ok(())
     }

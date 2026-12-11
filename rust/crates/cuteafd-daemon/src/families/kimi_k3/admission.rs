@@ -680,9 +680,11 @@ impl<'a> Admission<'a> {
         let weights = match pushed {
             Some(ranks) => {
                 let pushed = ranks.try_into().map_err(|_| anyhow::anyhow!("Kimi pushed pair rank count"))?;
-                Exl3Tp2::pushed_pair_weights(pair, catalog, geometry, [&package, &package], layers, rows, budgets, selection, pushed)?
+                Exl3Tp2::pushed_pair_weights(pair, catalog, geometry, [&package, &package], layers, rows, budgets, selection,
+                    crate::shared::experts::exl3::execution::Exl3Prefill::A16, pushed)?
             }
-            None => Exl3Tp2::load_pair_weights(pair, catalog, geometry, [&package, &package], layers, rows, budgets, selection)?,
+            None => Exl3Tp2::load_pair_weights(pair, catalog, geometry, [&package, &package], layers, rows, budgets, selection,
+                crate::shared::experts::exl3::execution::Exl3Prefill::A16)?,
         };
         Ok(weights.into_iter().map(|w| Some(ResidentExperts::Exl3(w))).collect())
     }
@@ -1872,10 +1874,12 @@ pub(super) mod tests {
                         "row_bytes":format.record_bytes(),"page_rows":64,"page_bytes":64 * format.record_bytes()}});
                 }
                 let tile = if name.contains("_t8_") { 8 } else { 16 };
-                serde_json::json!({"name": name, "scratch_bytes_at_capacity": {"scratch": scratch},
+                let mut entry = serde_json::json!({"name": name, "scratch_bytes_at_capacity": {"scratch": scratch},
                     "geometry": {"num_splits":16,"runtime_splits":true,"device_splits":true,
                         "fixed_split_grid":16,"lse_base":2,"heads_per_tile":tile,
-                        "context_heads_per_tile": vec![8; 64]}})
+                        "context_heads_per_tile": vec![8; 64]}});
+                if !format.is_bms() { entry["geometry"]["per_row_splits"] = true.into(); }
+                entry
             })
             .collect::<Vec<_>>();
         cuteafd_loader::families::kimi_k3::context::ContextLayout::from_manifest(

@@ -215,7 +215,8 @@ def test_build_worklist_contains_native_kv_for_selected_geometries(modules, monk
     m, exporter, _, formats = modules
     # Only shared projection shape enumerations unrelated to target KV are
     # stubbed; every actual family builder runs, using the mock compiler imports.
-    for name in ("draft_bf16_shapes", "native_attention_bf16_f32_shapes",
+    monkeypatch.setattr(exporter, "draft_bf16_shapes", lambda: {})
+    for name in ("native_attention_bf16_f32_shapes",
                  "native_attention_programs", "native_attention_prefill_programs"):
         monkeypatch.setattr(exporter, name, lambda: [])
     raw = ["--geometry", geometry, "--output-dir", "/unused"]
@@ -583,3 +584,87 @@ def test_qwen_dense_bms_emits_fixed_m64_and_m4096_even_with_non_4096_prefill_row
             assert by_stem[f"{family}_full_gqa_kv_i4mr_m4096"][3] == {"max_rows": 4096, "max_splits": 1, "kv_format": "i4mr"}
             assert by_stem[f"{family}_full_gqa_kv_i4mr_m4096"][-1]() == ("dense_rht_gqa", family, 4096, 1, 0, "i4mr", False)
             assert by_stem[f"{family}_bms_seal_from_kv_i4m"][3]["max_rows"] == 4096
+
+
+def test_minimax_rht128_i4mr_pages_export_only_on_s2_pin_without_duplicate_sealers(modules, monkeypatch):
+    """#493 Wave 2: on an S2-capable pin (`_KvPackBmsRht` + `_AttentionRht` + `live_rows=False`),
+    `minimax` appends +6 exact-row `i4mr` programs across h64/4 and h32/2 (`kv_pack`, `decode`,
+    `extend`), reusing base `i4m` sealers with zero duplicate `bms_seal*_i4mr`, zero `i8_i4mr`,
+    zero `_m128`, and failing closed on partial S2 pins."""
+    m, exporter, _, _ = modules
+    minimax_mod = sys.modules["b12x.integration.cuteafd.minimax"]
+    attn_mod = sys.modules["b12x.integration.cuteafd.minimax_attention"]
+
+    def seals(*, heads):
+        prefix = "minimax_h2" if heads == 2 else "minimax"
+        return {f"{prefix}_{stem}_kv_{tag}": (lambda stem=stem, tag=tag: (heads, stem, tag))
+                for tag in ("i4m", "i8_i4m") for stem in ("bms_seal", "bms_seal_from")}
+
+    monkeypatch.setattr(minimax_mod, "minimax_bms_seal_programs", seals, raising=False)
+
+    # Pre-S2 BMS pin: 0 rotated i4mr programs.
+    pre = m.programs(("minimax",), 64, 4096)
+    assert not any("i4mr" in r[1] for r in pre)
+
+    # Partial S2 pin (only _KvPackBmsRht without _AttentionRht) fails closed.
+    monkeypatch.setattr(minimax_mod, "_KvPackBmsRht", object, raising=False)
+    with pytest.raises(AttributeError, match="incomplete _KvPackBmsRht / _AttentionRht"):
+        m.programs(("minimax",), 64, 4096)
+
+    # Both markers present but compilers lack live_rows=False ABI -> fails closed.
+    monkeypatch.setattr(attn_mod, "_AttentionRht", object, raising=False)
+    with pytest.raises(AttributeError, match="live_rows=False"):
+        m.programs(("minimax",), 64, 4096)
+
+    # Full S2 compilers accepting live_rows=False.
+    def pack_s2(*, heads, kv_format, live_rows=False):
+        return (heads, kv_format, live_rows)
+
+    def attn_s2(*, max_rows, max_batch, mode, query_heads, kv_heads, kv_format, live_rows=False):
+        return (max_rows, max_batch, mode, query_heads, kv_heads, kv_format, live_rows)
+
+    monkeypatch.setattr(minimax_mod, "compile_minimax_kv_pack_aot", pack_s2)
+    monkeypatch.setattr(attn_mod, "compile_minimax_attention_aot", attn_s2)
+
+    for decode_rows in (64, 128):
+        work = m.programs(("minimax",), decode_rows, 4096)
+        rht = {exporter.program_stem(*r[:3]): r for r in work if "i4mr" in r[1]}
+        assert set(rht) == {
+            "minimax_kv_pack_kv_i4mr",
+            "minimax_attention_decode_kv_i4mr",
+            "minimax_attention_extend_kv_i4mr",
+            "minimax_kv_pack_h2_kv_i4mr",
+            "minimax_attention_decode_h32_kv_i4mr",
+            "minimax_attention_extend_h32_kv_i4mr",
+        }
+        assert {k: (r[2], r[3], r[-1]()) for k, r in rht.items()} == {
+            "minimax_kv_pack_kv_i4mr": (
+                "minimax_kv_pack", {"heads": 4, "kv_format": "i4mr", "max_rows": 4096},
+                (4, "i4mr", False)),
+            "minimax_attention_decode_kv_i4mr": (
+                "minimax_attention", {"max_rows": 64, "max_batch": 64, "mode": "decode",
+                                      "query_heads": 64, "kv_heads": 4, "kv_format": "i4mr"},
+                (64, 64, "decode", 64, 4, "i4mr", False)),
+            "minimax_attention_extend_kv_i4mr": (
+                "minimax_attention", {"max_rows": 4096, "max_batch": 64, "mode": "extend",
+                                      "query_heads": 64, "kv_heads": 4, "kv_format": "i4mr"},
+                (4096, 64, "extend", 64, 4, "i4mr", False)),
+            "minimax_kv_pack_h2_kv_i4mr": (
+                "minimax_kv_pack", {"heads": 2, "kv_format": "i4mr", "max_rows": 4096},
+                (2, "i4mr", False)),
+            "minimax_attention_decode_h32_kv_i4mr": (
+                "minimax_attention", {"max_rows": 64, "max_batch": 64, "mode": "decode",
+                                      "query_heads": 32, "kv_heads": 2, "kv_format": "i4mr"},
+                (64, 64, "decode", 32, 2, "i4mr", False)),
+            "minimax_attention_extend_h32_kv_i4mr": (
+                "minimax_attention", {"max_rows": 4096, "max_batch": 64, "mode": "extend",
+                                      "query_heads": 32, "kv_heads": 2, "kv_format": "i4mr"},
+                (4096, 64, "extend", 32, 2, "i4mr", False)),
+        }
+        assert not any("bms_seal" in k and "i4mr" in k for k in rht)
+        assert not any("i8_i4mr" in exporter.program_stem(*r[:3]) for r in work)
+        assert not any(k.endswith("_m128") for k in rht)
+
+    # Zero cross-family leakage.
+    assert not any("i4mr" in r[1] for r in m.programs(("qwen4",), 64, 4096))
+

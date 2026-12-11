@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     families::qwen4::{
-        moe_fp8::Qwen4MoeFp8, resident::Qwen4Representation, weight_layout, Qwen4Attention, Qwen4Config,
+        draft_prefix::{CombinedMarks, WarmRingLayout}, moe_fp8::Qwen4MoeFp8, resident::Qwen4Representation, weight_layout, Qwen4Attention, Qwen4Config,
         StepTableBytes,
     },
     placement::{
@@ -298,7 +298,7 @@ impl ProgramKit {
             let share_lib = parent.parent()?.join("lib/libcuteafd_native.so");
             share_lib.is_file().then_some(share_lib)
         });
-        ensure!(kit["core"]["program_count"] != 74 || discovered_lib.is_some(),
+        ensure!(kit["core"]["program_count"] != crate::placement::families::qwen4::moe_plan::core::LIVE_CORE_PROGRAMS as u64 || discovered_lib.is_some(),
             "live Qwen4 MoE coordinator kit requires the sealed native library");
         let expert = ExpertPrograms::open_union(
             &self.root,
@@ -493,6 +493,66 @@ fn spark_slot_io_bytes(cfg: &Qwen4Config, rows: usize) -> Result<(u64, u64, u64,
     Ok((hidden, output, routes, staging))
 }
 
+/// Pure policy around the unchanged measured-selection predicate. Deliberately keep
+/// the Auto-only exact-packing restriction and all existing shape prerequisites.
+fn live_core_reason(
+    shape: &Shape,
+    mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
+    exact_packing: bool,
+    vision_off: bool,
+    live_exports: bool,
+    measured: impl FnOnce() -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason>,
+    reserve: impl FnOnce() -> Result<u64>,
+) -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason> {
+    use crate::serving_capacity::decode_graph_buckets::{BucketReason, BucketsMode};
+    if mode == BucketsMode::Off { return Ok(BucketReason::ExplicitOff); }
+    if !shape.graphs { return Ok(BucketReason::GraphsDisabled); }
+    if !vision_off { return Ok(BucketReason::VisionNotOff); }
+    if shape.kv_format.bms_layout().is_some() { return Ok(BucketReason::BmsUnqualified); }
+    if shape.embedding_home != EmbeddingHome::Device(0) { return Ok(BucketReason::HostEmbedding); }
+    if mode == BucketsMode::Auto && !exact_packing { return Ok(BucketReason::PrefillPackingNotExact); }
+    if !live_exports { return Ok(BucketReason::MissingLiveExports); }
+    let reason = measured()?;
+    if reason == BucketReason::Qualified && reserve()? == 0 { return Ok(BucketReason::ZeroReserve); }
+    Ok(reason)
+}
+
+/// Apply the same typed decision used by production admission. Inject the
+/// measured predicate and reserve resolver in CPU tests, not a synthetic
+/// manifest or a process-global GPU_GRAPH_RESERVE override.
+fn apply_live_core_resolution(
+    shape: &mut Shape,
+    mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
+    exact_packing: bool,
+    vision_off: bool,
+    live_exports: bool,
+    measured: impl FnOnce(&Shape) -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason>,
+    reserve: impl FnOnce(QwenGraphShapeKey, usize) -> Result<u64>,
+) -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason> {
+    use crate::serving_capacity::decode_graph_buckets::{BucketReason, BucketsMode};
+    let candidate = Shape { live_core: true, ..shape.clone() };
+    let reason = live_core_reason(
+        &candidate, mode, exact_packing, vision_off, live_exports,
+        || measured(&candidate), || reserve(QwenGraphShapeKey::Single0Spark, 0),
+    )?;
+    if mode == BucketsMode::On && reason != BucketReason::Qualified {
+        // Preserve useful family-specific refusal text. The shared public
+        // details are family-neutral and omit internal gate identifiers.
+        let refusal = match reason {
+            BucketReason::VisionNotOff => "Qwen4 MoE live decode requires explicit vision off",
+            BucketReason::HostEmbedding => "Qwen4 MoE host embedding has no qualified live graph owner",
+            BucketReason::BmsUnqualified => "Qwen BMS live decode is unqualified",
+            BucketReason::UnsupportedShape => "Qwen4 MoE decode-graph working set is uncalibrated (T1): unsupported shape",
+            BucketReason::UnmeasuredSelection => "Qwen4 MoE decode-graph working set is uncalibrated (T1): selected objects differ",
+            BucketReason::CheckpointMismatch => "Qwen4 MoE decode-graph working set is uncalibrated (T1): checkpoint differs",
+            _ => reason.detail(),
+        };
+        anyhow::bail!("{refusal}");
+    }
+    shape.live_core = reason == BucketReason::Qualified;
+    Ok(reason)
+}
+
 impl Model {
     pub fn open(snapshot: &Path) -> Result<Self> {
         let headers = Checkpoint::open_complete_headers(snapshot)?;
@@ -511,41 +571,46 @@ impl Model {
 
     /// Only this checkpoint, SM120 selected objects and capture geometry have a live census.
     /// Resolve Auto against the same sealed object set and owner used to price the graph reserve.
-    pub fn resolve_live_core(&self, shape: &mut Shape, mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
-        exact_packing: bool, vision_off: bool, expert: &ExpertPrograms, core: &CorePrograms) -> Result<()> {
-        use crate::serving_capacity::decode_graph_buckets::BucketsMode;
-        shape.live_core = match mode {
-            BucketsMode::Off => false,
-            BucketsMode::On => {
-                ensure!(shape.embedding_home == EmbeddingHome::Device(0),
-                    "Qwen4 MoE host embedding has no qualified live graph owner");
-                ensure!(vision_off, "Qwen4 MoE live decode requires explicit vision off");
-                ensure!(shape.kv_format.bms_layout().is_none(), "Qwen4 MoE BMS live decode is unqualified");
-                true
-            },
-            BucketsMode::Auto if vision_off && exact_packing && core.live => {
-                let candidate = Shape { live_core: true, ..shape.clone() };
-                self.measured_live_owner(&candidate, expert, core)?
-            }
-            BucketsMode::Auto => false,
-        };
-        Ok(())
+    pub fn resolve_live_core(
+        &self,
+        shape: &mut Shape,
+        mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
+        exact_packing: bool,
+        vision_off: bool,
+        expert: &ExpertPrograms,
+        core: &CorePrograms,
+    ) -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason> {
+        apply_live_core_resolution(
+            shape, mode, exact_packing, vision_off, core.live,
+            |candidate| self.measured_live_reason(candidate, expert, core),
+            |key, rank| Ok(crate::serving_capacity::qwen_graphs::qwen4_moe_live_resolve_reserve(key, rank)?.bytes),
+        )
     }
 
-    fn measured_live_owner(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms) -> Result<bool> {
+    fn measured_live_reason(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms)
+        -> Result<crate::serving_capacity::decode_graph_buckets::BucketReason> {
+        use crate::serving_capacity::decode_graph_buckets::BucketReason;
         if shape.embedding_home != EmbeddingHome::Device(0) || shape.rtx != 1 || shape.sparks != 0 || shape.mtp || !shape.graphs
             || shape.decode_rows != DECODE_ROWS || shape.kv_format != GqaRowServingLayout::Fp8
             || !shape.separate_prefill_slot || shape.prefill_rows != 128 || shape.prefill_waves != 1
             || shape.sequences != 8 || shape.context_pin != Some(8192) || shape.pool_pin != Some(32_768)
             || self.headers.view.as_ref().is_some_and(|v| v.mode() != crate::plan::checkpoint::CoreView::Original)
         {
-            return Ok(false);
+            return Ok(BucketReason::UnsupportedShape);
         }
         let selected = self.selected_programs(shape, expert, core, 0)?;
-        if !core.has_measured_live_selection(&selected) { return Ok(false); }
+        if !core.has_measured_live_selection(&selected) { return Ok(BucketReason::UnmeasuredSelection); }
         let config = fs::read(self.headers.snapshot.join("config.json")).context("live census checkpoint config")?;
-        Ok(format!("{:x}", Sha256::digest(&config)) == "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f"
-            && serde_json::from_slice::<serde_json::Value>(&config)? == self.headers.config)
+        let parsed: serde_json::Value = serde_json::from_slice(&config)?;
+        Ok(if format!("{:x}", Sha256::digest(&config)) == "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f"
+            && parsed == self.headers.config {
+            BucketReason::Qualified
+        } else { BucketReason::CheckpointMismatch })
+    }
+
+    fn measured_live_owner(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms) -> Result<bool> {
+        Ok(self.measured_live_reason(shape, expert, core)?
+            == crate::serving_capacity::decode_graph_buckets::BucketReason::Qualified)
     }
 
     pub fn max_context(&self) -> u64 {
@@ -616,6 +681,21 @@ pub fn host_owners(
     context: u64,
     remote: bool,
 ) -> Result<QwenHost> {
+    host_owners_with_warm(cfg, s, table, embedding_bytes, memory, context, remote, None)
+}
+
+/// The same host recipe for admission, stream census and execution. A warm
+/// ring expands the positional mark class, not the separate draft slab.
+pub(crate) fn host_owners_with_warm(
+    cfg: &Qwen4Config,
+    s: &Shape,
+    table: &crate::formats::mapped_preload::MappedPlacement,
+    embedding_bytes: u64,
+    memory: HostMemory,
+    context: u64,
+    remote: bool,
+    warm: Option<WarmRingLayout>,
+) -> Result<QwenHost> {
     let vocab = cfg.vocab_size as u64;
     let mapped = cfg.ple_layers.first().is_some_and(|&layer| layer < cfg.layers);
     ensure!(mapped && table.mapped == 1 && table.table_bytes > 0 && table.preloaded == 0 && table.preloaded_bytes == 0,
@@ -641,8 +721,13 @@ pub fn host_owners(
     let (prefix_quota, prefix_chunk) = if s.host_cache_bytes == Some(0) {
         (0, 0)
     } else {
+        let target = prefix_geometry(cfg, cfg.layers, s.mtp, s.kv_format)?;
+        let geometry = match warm {
+            Some(layout) => layout.host_geometry(target)?,
+            None => target,
+        };
         prefix_quota(
-            prefix_geometry(cfg, cfg.layers, s.mtp, s.kv_format)?,
+            geometry,
             s.host_cache_bytes,
             context,
             s.sequences.into(),
@@ -785,34 +870,73 @@ pub struct MoeDrafter {
     pub context_slots: usize,
     pub sequences: usize,
     pub block: usize,
+    // Not a second allocation. The existing target mark owner carries this raw ring.
+    warm: Option<(WarmRingLayout, CombinedMarks)>,
 }
 
 impl MoeDrafter {
     pub const ARENA: &'static str = "qwen4/dflash2/gpu0";
-    /// FP8 body weights through the shared native FP8 linear (W8A16 rows): the Qwen4 MoE
-    /// program kit carries no drafter BF16 projection programs.
+    /// The checkpoint's own BF16 body, through the kit's `draft_bf16` projection programs.
     pub const REPRESENTATION: crate::families::glm5::draft_representation::GlmDraftRepresentation =
-        crate::families::glm5::draft_representation::GlmDraftRepresentation::Fp8Only;
-    /// `Fp8Rows::W8a16`'s native mode code.
+        crate::families::glm5::draft_representation::GlmDraftRepresentation::Bf16Only;
+    /// `Fp8Rows::W8a16`'s native mode code (the shared layout's unused FP8 row mode).
     pub const FP8_MODE: u8 = 0;
+    /// The program family of [`Self::program_names`].
+    pub const PROGRAM_FAMILY: &'static str = "draft_bf16";
+
+    /// The coordinator programs a drafter of `config` loads beside the target's own.
+    pub fn program_names(config: &crate::families::qwen4::draft_prefix::ParsedDrafter) -> Vec<String> {
+        let draft = config.config();
+        let mut names = draft.projection_shapes().iter().map(|(k, n)| format!("draft_bf16_k{k}_n{n}")).collect::<Vec<_>>();
+        names.sort();
+        names.dedup();
+        names
+    }
 
     /// `config` is the drafter's `config.json`; `slots` its context rings (the target's state
     /// slots), `sequences` a draft step's widest batch, `sms` the coordinator's SM count.
-    pub fn new(cfg: &Qwen4Config, config: &serde_json::Value, slots: usize, sequences: usize, sms: u64,
+    pub fn new(cfg: &Qwen4Config, config: &crate::families::qwen4::draft_prefix::ParsedDrafter, slots: usize, sequences: usize, sms: u64,
         kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<Self> {
-        use crate::families::glm5::{draft_physical::{gqa_arena_requests, GlmDflashConfig, GlmDflashPhysicalLayout},
+        Self::new_with_warm_marks(cfg, config, slots, sequences, sms, kv_cache, None)
+    }
+
+    /// The explicit warm path consumes the validated launch witness; the
+    /// shape must already carry its combined retained mark count.
+    pub fn new_with_prefix(
+        cfg: &Qwen4Config,
+        config: &crate::families::qwen4::draft_prefix::ParsedDrafter,
+        slots: usize, sequences: usize, sms: u64,
+        kv_cache: cuteafd_core::GqaPlaneKvLayout,
+        warm: Option<crate::families::qwen4::draft_prefix::WarmAdmission>,
+    ) -> Result<Self> {
+        if let Some(warm) = warm {
+            ensure!(warm.layout() == WarmRingLayout::new(config.config(), kv_cache)?,
+                "warm DFlash2 admission identity differs from its physical ring");
+        }
+        Self::new_with_warm_marks(cfg, config, slots, sequences, sms, kv_cache, warm.map(|w| w.marks))
+    }
+
+    fn new_with_warm_marks(
+        cfg: &Qwen4Config,
+        config: &crate::families::qwen4::draft_prefix::ParsedDrafter,
+        slots: usize, sequences: usize, sms: u64,
+        kv_cache: cuteafd_core::GqaPlaneKvLayout,
+        marks: Option<CombinedMarks>,
+    ) -> Result<Self> {
+        use crate::families::glm5::{draft_physical::{gqa_arena_requests, GlmDflashPhysicalLayout},
             draft_representation::GlmDraftCapacity};
-        let draft = GlmDflashConfig::from_value(config)?;
-        Self::check_target(&draft, cfg.hidden, cfg.vocab_size, cfg.layers)?;
+        let draft = config.config();
+        Self::check_target(draft, cfg.hidden, cfg.vocab_size, cfg.layers)?;
         let representation = Self::REPRESENTATION;
         let capacity = GlmDraftCapacity::new(slots, sequences, draft.block).map_err(|error| anyhow::anyhow!("{error}"))?;
-        let layout = GlmDflashPhysicalLayout::new(&draft, representation, capacity, usize::try_from(sms)?,
+        let layout = GlmDflashPhysicalLayout::new(draft, representation, capacity, usize::try_from(sms)?,
             Self::FP8_MODE, kv_cache)?;
         let (resident, scratch) = layout.device_requests();
         let arena = crate::serving_capacity::WeightArenaLayout::new(Self::ARENA,
-            gqa_arena_requests(&draft, representation, 0, 1)?)?;
+            gqa_arena_requests(draft, representation, 0, 1)?)?;
+        let warm = marks.map(|marks| Ok::<_, anyhow::Error>((WarmRingLayout::new(draft, kv_cache)?, marks))).transpose()?;
         Ok(Self { arena, resident, scratch, context_slots: capacity.context_slots,
-            sequences: capacity.max_batch_sequences, block: draft.block })
+            sequences: capacity.max_batch_sequences, block: draft.block, warm })
     }
 
     /// The drafter's own config against the target; admission and serving refuse the same drafters.
@@ -839,6 +963,21 @@ impl MoeDrafter {
     pub fn bytes(&self) -> u64 {
         self.owners().iter().flat_map(|(_, _, requests)| requests).sum()
     }
+}
+
+/// Price a positional mark on the actual placed device owner. The warm witness
+/// was checked against the host target geometry; that is only authoritative
+/// for this physical owner when the two target strides agree exactly.
+fn target_mark_stride(
+    rank: usize,
+    ranks: usize,
+    device_bytes: u64,
+    warm: Option<(WarmRingLayout, u64)>,
+) -> Result<u64> {
+    let Some((layout, host_bytes)) = warm else { return Ok(device_bytes); };
+    ensure!(rank == 0 && ranks == 1, "warm DFlash2 requires the sole coordinator mark owner");
+    ensure!(device_bytes == host_bytes, "warm DFlash2 device and host target mark strides differ");
+    device_bytes.checked_add(layout.mark_bytes()).context("Qwen combined prefix mark stride overflow")
 }
 
 /// The Qwen4 MoE recipe over the shared planner. It states the legal attention cuts,
@@ -1017,15 +1156,30 @@ impl<'a> QwenMoe<'a> {
         self
     }
 
-    /// Charge an external DFlash2 drafter beside the target on the one RTX coordinator.
+    /// Charge an external DFlash2 drafter beside the target's embedding and head on the
+    /// first RTX coordinator (one RTX, or the head owner of a whole-layer 2 RTX split).
     pub fn with_drafter(mut self, drafter: MoeDrafter) -> Result<Self> {
         let s = self.shape;
-        ensure!(s.rtx == 1 && !s.mtp && s.kv_format.bms_layout().is_none(),
-            "Qwen4 MoE DFlash2 needs one RTX coordinator without native MTP or BMS KV");
+        ensure!((1..=2).contains(&s.rtx) && !s.mtp && s.kv_format.bms_layout().is_none(),
+            "Qwen4 MoE DFlash2 needs one or two RTX coordinators without native MTP or BMS KV");
         ensure!(drafter.context_slots >= s.sequences as usize && drafter.sequences >= 1,
             "Qwen4 MoE DFlash2 context slots below the admitted sequences");
+        if let Some((layout, marks)) = drafter.warm {
+            // The exact warm ring stays on the sole coordinator mark owner (as `target_mark_stride`
+            // and the daemon require); only the cold drafter takes the 2 RTX head owner.
+            ensure!(s.rtx == 1, "Qwen4 MoE warm DFlash2 requires one RTX coordinator");
+            let target = prefix_geometry(&self.model.model.geometry, self.model.model.geometry.layers, false, s.kv_format)?;
+            let combined = layout.host_geometry(target)?.mark_bytes;
+            ensure!(marks.mark_bytes == combined && marks.slots == u64::from(s.retained_marks)
+                && combined.checked_mul(marks.slots) == Some(marks.owner_bytes),
+                "Qwen4 MoE warm DFlash2 combined mark witness differs from the admitted target geometry or slots");
+        }
         self.drafter = Some(drafter);
         Ok(self)
+    }
+
+    fn warm_mark_layout(&self) -> Option<WarmRingLayout> {
+        self.drafter.as_ref().and_then(|d| d.warm.map(|(layout, _)| layout))
     }
 
     fn has_active_vision_candidate(&self) -> bool {
@@ -1359,7 +1513,7 @@ impl<'a> QwenMoe<'a> {
 
         // Shared Qwen encoder choice (`Variable::Encoder`), coordinator owner0 BF16 head BLAS,
         // per-candidate vision weights/scratch/BLAS/host-media-cache, and retained-worker `Requires`.
-        self.encoders.extend(&mut c.variables, &mut c.components, s.rtx, self.blas_head, max)?;
+        self.encoders.extend(&mut c.variables, &mut c.components, s.rtx, self.blas_head, self.drafter.is_some(), max)?;
         self.encoders.require_spark_worker(&c.variables, &mut c.requires);
 
         if let Some(drafter) = &self.drafter {
@@ -1375,7 +1529,7 @@ impl<'a> QwenMoe<'a> {
         }
 
         let hop_spec = self.hop_spec();
-        let host_cache = host_owners(cfg, s, table, embedding_bytes, memory, context, false)?.prefix_quota > 0;
+        let host_cache = host_owners_with_warm(cfg, s, table, embedding_bytes, memory, context, false, self.warm_mark_layout())?.prefix_quota > 0;
         let ple_layer = cfg.ple_layers.first().copied().filter(|&layer| layer < layers);
         let emb = if s.embedding_home == EmbeddingHome::Device(0) {
             usize::try_from(self.embedding_bytes)?
@@ -1391,6 +1545,7 @@ impl<'a> QwenMoe<'a> {
             let act = Activation::choice(0, choice);
             self.model.core_profile(
                 &mut c, s, &arena_plan, self.prefill_shape, owners, self.core, &act, self.allow_rotated_i4mr,
+                self.warm_mark_layout(),
             )?;
             if s.graphs {
                 let key = QwenGraphShapeKey::resolve(s.rtx, s.sparks > 0);
@@ -1461,7 +1616,7 @@ impl<'a> QwenMoe<'a> {
         for (choice, &prefix) in self.counts.iter().enumerate() {
             let act = Activation::choice(1, choice);
             let remote = s.sparks > 0 && (prefix < layers || s.mtp_on_sparks);
-            for mut component in host_owners(cfg, s, table, embedding_bytes, memory, context, remote)?.components(max)? {
+            for mut component in host_owners_with_warm(cfg, s, table, embedding_bytes, memory, context, remote, self.warm_mark_layout())?.components(max)? {
                 component.activation = act.clone();
                 c.components.push(component);
             }
@@ -2026,7 +2181,7 @@ impl<'a> QwenMoe<'a> {
             Pin::Auto => self.context.maximum,
         };
         let remote = s.sparks > 0 && (local.len() < cfg.layers || s.mtp_on_sparks);
-        let host = host_owners(cfg, s, table, embedding_bytes, memory, context, remote)?;
+        let host = host_owners_with_warm(cfg, s, table, embedding_bytes, memory, context, remote, self.warm_mark_layout())?;
         self.verify_embedding_owners(solved, embedding_bytes)?;
         let emb = if s.embedding_home == EmbeddingHome::Device(0) {
             usize::try_from(embedding_bytes)?
@@ -2106,6 +2261,7 @@ impl Model {
         core: &CorePrograms,
         act: &Activation,
         allow_rotated_i4mr: bool,
+        warm: Option<WarmRingLayout>,
     ) -> Result<()> {
         let cfg = &self.model.geometry;
         let max = c.maximum_pages;
@@ -2134,8 +2290,16 @@ impl Model {
             qwen_cache_geometry_placed_rows(cfg, owners, s.mtp, s.kv_format, s.decode_rows)?
         };
         ensure!(target.logical_unit_rows == UNIT && total.ranks.len() == s.rtx, "unqualified QSA unit geometry");
+        let warm = warm.map(|layout| -> Result<_> {
+            let host = prefix_geometry(cfg, cfg.layers, false, s.kv_format)?;
+            Ok((layout, host.mark_bytes))
+        }).transpose()?;
         for (rank, (a, b)) in target.ranks.iter().zip(&total.ranks).enumerate() {
             let loc = Location::coordinator(rank as u8);
+            // Warm DFlash2 extends the existing target arena only after proving
+            // its placed device stride is exactly the one the host witness uses.
+            // Cold and native MTP owners retain their prior independent strides.
+            let target_mark = target_mark_stride(rank, total.ranks.len(), a.retained_mark_bytes, warm)?;
             // The draft's QSA record, saved hidden rows and prefix marks are separate owners.
             for (scope, life, unit, active, mark, replay, fixed) in [
                 (
@@ -2143,7 +2307,7 @@ impl Model {
                     Lifetime::TARGET,
                     a.persistent_unit_bytes,
                     a.active_state_per_sequence_bytes,
-                    a.retained_mark_bytes,
+                    target_mark,
                     a.speculative_replay_bytes,
                     a.fixed_state_bytes,
                 ),
@@ -2271,7 +2435,7 @@ impl Model {
                 let marks = u64::from(s.retained_marks);
                 let groups = [
                     ("sequence-state", vec![gdn * conv * sequences, gdn * recurrent * sequences, ple * sequences]),
-                    ("prefix-marks", vec![a.retained_mark_bytes * marks]),
+                    ("prefix-marks", vec![target_mark.checked_mul(marks).context("Qwen combined prefix mark arena overflow")?]),
                     ("state-replay", vec![gdn_replay, ple_replay]),
                 ];
                 for (name, mut requests) in groups {
@@ -2821,7 +2985,7 @@ pub(crate) mod fixture {
             "library_sha256": coord_lib_sha,
             "sparkinfer_revision": rev,
             "sparkinfer_source_tree_sha256": tree,
-            "expected_core_programs": 46,
+            "expected_core_programs": crate::placement::families::qwen4::moe_plan::core::EXPECTED_CORE_PROGRAMS,
             "programs": core_bindings,
         }))?;
         fs::write(kit_dir.join("core/core-receipt.json"), &core_receipt_bytes)?;
@@ -2888,7 +3052,7 @@ pub(crate) mod fixture {
             "core": {
                 "receipt": "core/core-receipt.json",
                 "receipt_sha256": core_receipt_sha,
-                "program_count": 46,
+                "program_count": crate::placement::families::qwen4::moe_plan::core::EXPECTED_CORE_PROGRAMS,
             }
         });
         fs::write(kit_dir.join("kit.json"), serde_json::to_vec_pretty(&kit_doc)?)?;
@@ -3431,7 +3595,89 @@ pub(crate) mod tests {
         let exact = model.selected_programs(&s, &expert, &core, 0)?;
         assert!(exact.names.iter().all(|name| !name.ends_with("_live")));
         s.live_core = true;
-        assert!(model.selected_programs(&s, &expert, &core, 0).unwrap_err().to_string().contains("74-entry"));
+        assert!(model.selected_programs(&s, &expert, &core, 0).unwrap_err().to_string().contains("78-entry"));
+        Ok(())
+    }
+
+    #[test]
+    fn bucket_resolution_labels_qwen_admission_and_zero_reserve() -> Result<()> {
+        use crate::serving_capacity::decode_graph_buckets::{BucketReason as R, BucketsMode as M};
+        let (_dir, expert, core, model) = fixture()?;
+        let mut shape = text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+        shape.graphs = true;
+        // Real receipt without live exports, exact-packing gate, and requested vision.
+        for (mode, packing, vision, expected) in [
+            (M::Off, true, true, R::ExplicitOff),
+            (M::Auto, false, true, R::PrefillPackingNotExact),
+            (M::Auto, true, false, R::VisionNotOff),
+            (M::Auto, true, true, R::MissingLiveExports),
+        ] {
+            assert_eq!(model.resolve_live_core(&mut shape, mode, packing, vision, &expert, &core)?, expected);
+            assert!(!shape.live_core);
+        }
+        assert!(model.resolve_live_core(&mut shape, M::On, true, true, &expert, &core).is_err());
+        // Deterministic pure reserve inputs: no process-env mutation, no fabricated
+        // physical census. Only a qualified predicate checks the live reserve.
+        let decide = |reason, bytes| live_core_reason(&shape, M::Auto, true, true, true,
+            || Ok(reason), || Ok(bytes));
+        assert_eq!(decide(R::Qualified, 0)?, R::ZeroReserve);
+        assert_eq!(decide(R::Qualified, 122 << 20)?, R::Qualified);
+        assert_eq!(live_core_reason(&shape, M::Auto, true, true, true,
+            || Ok(R::UnmeasuredSelection), || panic!("stale selection cannot borrow a live reserve"))?, R::UnmeasuredSelection);
+        assert!(live_core_reason(&shape, M::Auto, true, true, true,
+            || anyhow::bail!("bad receipt"), || unreachable!()).is_err());
+        assert!(live_core_reason(&shape, M::Auto, true, true, true,
+            || Ok(R::Qualified), || anyhow::bail!("invalid reserve")).is_err());
+        // ALL is the default legacy layout set, not the opt-in BMS layouts.
+        for layout in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m] {
+            shape.kv_format = layout;
+            assert_eq!(model.resolve_live_core(&mut shape, M::Auto, true, true, &expert, &core)?, R::BmsUnqualified);
+            assert!(model.resolve_live_core(&mut shape, M::On, true, true, &expert, &core).is_err());
+        }
+        shape.graphs = false;
+        assert_eq!(model.resolve_live_core(&mut shape, M::Auto, true, true, &expert, &core)?, R::GraphsDisabled);
+        Ok(())
+    }
+
+    #[test]
+    fn bucket_resolution_apply_wires_qualified_reserve_and_explicit_on() -> Result<()> {
+        use crate::serving_capacity::decode_graph_buckets::{BucketReason as R, BucketsMode as M};
+        let mut shape = text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+        shape.graphs = true;
+        shape.sequences = 8;
+        shape.context_pin = Some(8192);
+        shape.pool_pin = Some(32768);
+        let measured = |candidate: &Shape| {
+            assert!(candidate.live_core, "qualification must inspect the live selection");
+            Ok(R::Qualified)
+        };
+        let reserve = |key, rank| {
+            assert_eq!(key, QwenGraphShapeKey::Single0Spark);
+            assert_eq!(rank, 0);
+            Ok(122 << 20)
+        };
+        for mode in [M::Auto, M::On] {
+            shape.live_core = false;
+            assert_eq!(apply_live_core_resolution(&mut shape, mode, true, true, true, measured, reserve)?, R::Qualified);
+            assert!(shape.live_core);
+            let zero = |key, rank| {
+                assert_eq!((key, rank), (QwenGraphShapeKey::Single0Spark, 0));
+                Ok(0)
+            };
+            let mut fallback = shape.clone();
+            let outcome = apply_live_core_resolution(&mut fallback, mode, true, true, true, measured, zero);
+            if mode == M::Auto {
+                assert_eq!(outcome?, R::ZeroReserve);
+                assert!(!fallback.live_core);
+            } else {
+                assert!(outcome.unwrap_err().to_string().contains("GPU_GRAPH_RESERVE"));
+            }
+        }
+        shape.live_core = false;
+        let refused = apply_live_core_resolution(&mut shape, M::On, true, true, true,
+            |_| Ok(R::UnmeasuredSelection), |_, _| unreachable!()).unwrap_err().to_string();
+        assert!(refused.contains("working set is uncalibrated (T1)"));
+        assert!(!shape.live_core);
         Ok(())
     }
 
@@ -3469,9 +3715,10 @@ pub(crate) mod tests {
                     code.push(live.module_bytes());
                 }
                 use crate::serving_capacity::decode_graph_buckets::BucketsMode;
+                let measured = model.measured_live_owner(&s, &expert, &core)?;
                 for (mode, exact_packing, expected) in [
-                    (BucketsMode::Auto, true, rtx == 1 && layout == GqaRowServingLayout::Fp8),
-                    (BucketsMode::Auto, false, false), (BucketsMode::Off, true, false), (BucketsMode::On, true, true),
+                    (BucketsMode::Auto, true, measured),
+                    (BucketsMode::Auto, false, false), (BucketsMode::Off, true, false),
                 ] {
                     let mut shape = s.clone();
                     model.resolve_live_core(&mut shape, mode, exact_packing, true, &expert, &core)?;
@@ -3480,10 +3727,12 @@ pub(crate) mod tests {
                     assert!(!shape.live_core, "an Auto encoder must not change the exact owner on Off fallback");
                     assert!(model.resolve_live_core(&mut shape, BucketsMode::On, true, false, &expert, &core).is_err());
                 }
+                let mut requested_on = s.clone();
+                assert_eq!(model.resolve_live_core(&mut requested_on, BucketsMode::On, true, true, &expert, &core).is_ok(), measured);
                 let budgets = sampled_budgets(&s);
                 let forecast = QwenMoe::new(&model, &s, forecast_budgets(&budgets), &expert, &core, code.clone(), BlasHead::TensorLt)?;
                 let recipe = QwenMoe::new(&model, &s, budgets, &expert, &core, code, BlasHead::TensorLt)?;
-                if rtx == 1 && layout == GqaRowServingLayout::Fp8 {
+                if measured {
                     let admitted = recipe.admit()?;
                     for plan in [&admitted, &forecast.forecast()?] {
                         let owners: Vec<_> = plan.facts.allowances.iter().filter(|a| graph_reserve::is_source(&a.source)).collect();
@@ -5425,6 +5674,148 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dflash2_warm_mark_stride_refuses_device_host_divergence_or_extra_rank() -> Result<()> {
+        use crate::families::qwen4::draft_prefix::ParsedDrafter;
+        let parsed = ParsedDrafter::from_value(&serde_json::from_str(
+            include_str!("../../../../tests/fixtures/qwen4_dflash2_config.json"))?)?;
+        let cfg = Qwen4Config::from_moe_hf(&serde_json::from_str(
+            include_str!("../../../../tests/fixtures/qwen4_moe_text_config.json"))?)?;
+        let host = prefix_geometry(&cfg, cfg.layers, false, GqaRowServingLayout::Fp8)?;
+        let layout = WarmRingLayout::new(parsed.config(), cuteafd_core::GqaPlaneKvLayout::Fp8)?;
+        let placed = qwen_cache_geometry_placed_rows(&cfg, &vec![0; cfg.layers], false,
+            GqaRowServingLayout::Fp8, DECODE_ROWS)?;
+        let device = placed.ranks[0].retained_mark_bytes;
+        let warm = Some((layout, host.mark_bytes));
+        assert_eq!(target_mark_stride(0, 1, device, warm)?, host.mark_bytes + layout.mark_bytes());
+        assert!(target_mark_stride(0, 1, device + 1, warm).unwrap_err().to_string().contains("strides differ"));
+        assert!(target_mark_stride(0, 2, device, warm).is_err());
+        assert!(target_mark_stride(1, 2, device, warm).is_err());
+        assert!(target_mark_stride(0, 1, u64::MAX, Some((layout, u64::MAX))).is_err());
+        // The normal dual-rank route may have unequal per-rank strides; it
+        // must not acquire the single-rank warm geometry restriction.
+        let mut owners = vec![0; cfg.layers];
+        owners[cfg.layers / 2..].fill(1);
+        let dual = qwen_cache_geometry_placed_rows(&cfg, &owners, false, GqaRowServingLayout::Fp8, DECODE_ROWS)?;
+        for (rank, geometry) in dual.ranks.iter().enumerate() {
+            assert_eq!(target_mark_stride(rank, 2, geometry.retained_mark_bytes, None)?, geometry.retained_mark_bytes);
+        }
+        assert_eq!(target_mark_stride(0, 1, device, None)?, device);
+        Ok(())
+    }
+
+    #[test]
+    fn dflash2_warm_admission_extends_the_same_target_mark_owner_and_host_class() -> Result<()> {
+        use crate::families::qwen4::draft_prefix::ParsedDrafter;
+        use cuteafd_core::GqaPlaneKvLayout::{Bf16, Fp8, I8};
+        let (_dir, expert, core, model) = fixture()?;
+        let cfg = model.geometry();
+        let parsed = ParsedDrafter::from_value(&serde_json::from_str(
+            include_str!("../../../../tests/fixtures/qwen4_dflash2_config.json"))?)?;
+        let owner = "qwen4moe.rtx0.target.prefix-marks";
+        let tail_id = format!("{owner}.tail");
+        for kv in [Fp8, I8, Bf16] {
+            for host in [false, true] {
+                let mut s = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+                s.pool_pin = Some(32_768);
+                s.host_cache_bytes = if host { None } else { Some(0) };
+                let target = prefix_geometry(cfg, cfg.layers, false, s.kv_format)?;
+                let warm = WarmRingLayout::new(parsed.config(), kv)?;
+                let marks = warm.combined_marks(target.mark_bytes, u64::from(s.sequences), 32, 2048 << 20, host, None)?;
+                s.retained_marks = u32::try_from(marks.slots)?;
+                let seq = s.sequences as usize;
+                let cold = MoeDrafter::new(cfg, &parsed, seq, seq, 188, kv)?;
+                let draft = MoeDrafter::new_with_warm_marks(cfg, &parsed, seq, seq, 188, kv, Some(marks))?;
+                assert_eq!(draft.bytes(), cold.bytes(), "warm ring does not add a drafter owner");
+                let cold_recipe = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.with_drafter(cold)?;
+                let warm_recipe = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.with_drafter(draft.clone())?;
+                let cold_plan = cold_recipe.admit()?;
+                let warm_plan = warm_recipe.admit()?;
+                for (plan, bytes) in [(&cold_plan, target.mark_bytes * marks.slots), (&warm_plan, marks.owner_bytes)] {
+                    let allocations = plan.facts.allocations.iter().filter(|a| a.id == owner && a.view.is_none()).collect::<Vec<_>>();
+                    assert_eq!(allocations.len(), 1);
+                    assert_eq!((allocations[0].bytes, allocations[0].category, allocations[0].location),
+                        (bytes, Category::Prefix, Location::coordinator(0)));
+                    let tails = plan.facts.allocation_granularity.iter().filter(|g| g.id == tail_id).collect::<Vec<_>>();
+                    assert_eq!(tails.len(), 1);
+                    assert_eq!(tails[0].requests(), vec![bytes]);
+                    assert_eq!(tails[0].bytes()?, bytes.next_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES) - bytes);
+                    assert!(!plan.facts.allocations.iter().any(|a| a.id.contains(".dflash2.") && a.category == Category::Prefix));
+                }
+                let cold_host = cold_recipe.execution(&cold_plan)?.host;
+                let warm_host = warm_recipe.execution(&warm_plan)?.host;
+                let expected = if host {
+                    prefix_quota(warm.host_geometry(target)?, None, s.context_pin.unwrap(), u64::from(s.sequences),
+                        warm_host.memory.total)?
+                } else { (0, 0) };
+                assert_eq!((warm_host.prefix_quota, warm_host.prefix_chunk), expected);
+                if host {
+                    assert!(warm_host.prefix_quota > cold_host.prefix_quota, "{kv:?}: warm two-mark host quota");
+                    assert_eq!(s.retained_marks, 2, "host has exactly two transfer marks");
+                } else {
+                    assert_eq!(cold_host.prefix_quota, 0);
+                    assert_eq!(s.retained_marks, if kv == Bf16 { 28 } else { 30 });
+                }
+
+                // A stale count or forged owner extent must fail before contract construction.
+                let mut stale = s.clone();
+                stale.retained_marks += 1;
+                assert!(recipe(&model, &stale, sampled_budgets(&stale), &expert, &core)?.with_drafter(draft).is_err());
+                let mut bad = marks;
+                bad.owner_bytes += 1;
+                let invalid = MoeDrafter::new_with_warm_marks(cfg, &parsed, seq, seq, 188, kv, Some(bad))?;
+                assert!(recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.with_drafter(invalid).is_err());
+
+                // 2 RTX admits the cold drafter on its head owner, never the warm ring, even
+                // with a witness consistent with that shape's own geometry and slots.
+                let mut dual = text(2, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+                dual.pool_pin = Some(32_768);
+                dual.host_cache_bytes = s.host_cache_bytes;
+                dual.retained_marks = s.retained_marks;
+                let dual_seq = dual.sequences as usize;
+                let dual_warm = MoeDrafter::new_with_warm_marks(cfg, &parsed, dual_seq, dual_seq, 188, kv, Some(marks))?;
+                let refused = recipe(&model, &dual, sampled_budgets(&dual), &expert, &core)?.with_drafter(dual_warm).err()
+                    .expect("2 RTX warm DFlash2 must be refused");
+                assert!(format!("{refused:#}").contains("warm DFlash2 requires one RTX"), "{refused:#}");
+                let dual_cold = MoeDrafter::new(cfg, &parsed, dual_seq, dual_seq, 188, kv)?;
+                assert!(recipe(&model, &dual, sampled_budgets(&dual), &expert, &core)?.with_drafter(dual_cold).is_ok());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dflash2_gemm_borrower_full_solver() -> Result<()> {
+        use crate::placement::planner::serving::{BLAS_INITIALIZATION_OWNER, CUBLAS_HANDLE_OWNER};
+        let (_dir, expert, core, model) = fixture()?;
+        let parsed = crate::families::qwen4::draft_prefix::ParsedDrafter::from_value(
+            &serde_json::from_str(include_str!("../../../../tests/fixtures/qwen4_dflash2_config.json"))?)?;
+        let mut shape = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+        shape.pool_pin = Some(32_768);
+        let sequences = shape.sequences as usize;
+        let drafter = MoeDrafter::new(model.geometry(), &parsed, sequences, sequences, 188,
+            cuteafd_core::GqaPlaneKvLayout::Fp8)?;
+        for (head, draft) in [(BlasHead::TensorLt, false), (BlasHead::TensorLt, true),
+            (BlasHead::Gemm, false), (BlasHead::Gemm, true)] {
+            let recipe = QwenMoe::new(&model, &shape, sampled_budgets(&shape), &expert, &core, code(&shape), head)?;
+            let solved = if draft { recipe.with_drafter(drafter.clone())? } else { recipe }.admit()?;
+            assert_eq!(solved.pool_tokens, 32_768);
+            for &phase in PhaseOrder::TARGET_THEN_DRAFT.phases() {
+                let items = solved.items_at(Location::coordinator(0), phase)?;
+                let owner_bytes = |prefix: &str| items.iter().filter(|i| i.group.starts_with(prefix))
+                    .map(|i| i.bytes).collect::<Vec<_>>();
+                let target_live = PhaseOrder::TARGET_THEN_DRAFT.at_or_before(Phase::Warmup, phase);
+                let draft_live = draft && PhaseOrder::TARGET_THEN_DRAFT.at_or_before(Phase::DraftLoad, phase);
+                assert_eq!(owner_bytes(BLAS_INITIALIZATION_OWNER), if target_live || draft_live { vec![2 << 20] } else { vec![] });
+                assert_eq!(owner_bytes(CUBLAS_HANDLE_OWNER), if (head.gemm() && target_live) || draft_live { vec![64 << 20] } else { vec![] });
+            }
+        }
+        // Native MTP is an unsupported external-DFlash route; 2 RTX is covered below.
+        let mtp = text(1, 0, Some(40), true, 4096, 1, GqaRowServingLayout::Fp8);
+        assert!(recipe(&model, &mtp, sampled_budgets(&mtp), &expert, &core)?.with_drafter(drafter).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn dflash2_drafter_charges_its_weights_state_and_scratch_on_the_one_coordinator() -> Result<()> {
         let (_dir, expert, core, model) = fixture()?;
         let config: serde_json::Value =
@@ -5432,7 +5823,9 @@ pub(crate) mod tests {
         let mut off = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
         off.pool_pin = Some(32_768);
         let sequences = off.sequences as usize;
-        let drafter = MoeDrafter::new(model.geometry(), &config, sequences, sequences, 188,
+        use crate::families::qwen4::draft_prefix::ParsedDrafter;
+        let parsed = ParsedDrafter::from_value(&config)?;
+        let drafter = MoeDrafter::new(model.geometry(), &parsed, sequences, sequences, 188,
             cuteafd_core::GqaPlaneKvLayout::Fp8)?;
         assert_eq!((drafter.block, drafter.context_slots), (8, sequences));
         assert!(drafter.resident.iter().chain(&drafter.scratch).all(|&bytes| bytes > 0));
@@ -5447,19 +5840,54 @@ pub(crate) mod tests {
         assert!(drafted.facts.allocation_granularity.iter().all(|g| !g.id.contains(".dflash2.") || g.lifetime == DRAFT));
         assert!(!plain.facts.allocations.iter().any(|a| a.id.contains(".dflash2.")));
         assert!(!plain.facts.allocation_granularity.iter().any(|g| g.id.contains(".dflash2.")));
+        // The BF16 body's projections are coordinator programs of their own family, added to the launch's set.
+        let names = MoeDrafter::program_names(&parsed);
+        assert_eq!(names, ["draft_bf16_k10240_n2048", "draft_bf16_k2048_n12288", "draft_bf16_k2048_n2048",
+            "draft_bf16_k2048_n256", "draft_bf16_k2048_n2560", "draft_bf16_k2048_n512", "draft_bf16_k6144_n2048"]);
+        let target = model.selected_programs(&off, &expert, &core, 0)?;
+        let with_draft = target.clone().with_names(&[MoeDrafter::PROGRAM_FAMILY], names.iter().map(String::as_str));
+        assert_eq!(with_draft.names.len(), target.names.len() + names.len());
+        assert!(names.iter().all(|name| with_draft.names.contains(name)) && with_draft.module_bytes() >= target.module_bytes());
+        assert_eq!(with_draft.clone().with_names(&[MoeDrafter::PROGRAM_FAMILY], names.iter().map(String::as_str)), with_draft);
+        // One read serves the programs and the owners; a missing or malformed config names its path.
+        let snapshot = tempfile::tempdir()?;
+        let missing = ParsedDrafter::read(snapshot.path()).unwrap_err();
+        assert!(format!("{missing:#}").contains(&snapshot.path().join("config.json").display().to_string()));
+        fs::write(snapshot.path().join("config.json"), b"{ not json")?;
+        let malformed = format!("{:#}", ParsedDrafter::read(snapshot.path()).unwrap_err());
+        assert!(malformed.contains("parse") && malformed.contains(&snapshot.path().display().to_string()));
+        fs::write(snapshot.path().join("config.json"), serde_json::to_vec(&config)?)?;
+        assert_eq!(MoeDrafter::program_names(&ParsedDrafter::read(snapshot.path())?), names);
         // A wider ring costs the drafter, never the target.
-        let bf16 = MoeDrafter::new(model.geometry(), &config, sequences, sequences, 188,
+        let bf16 = MoeDrafter::new(model.geometry(), &parsed, sequences, sequences, 188,
             cuteafd_core::GqaPlaneKvLayout::Bf16)?;
         assert!(bf16.bytes() > drafter.bytes() && bf16.arena == drafter.arena);
 
-        // Native MTP, a second coordinator, and a drafter of another target are refused.
+        // Two RTX (#551): the same three owners, all on the head owner 0, none on owner 1.
+        let mut dual = text(2, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+        dual.pool_pin = Some(32_768);
+        let dual_drafter = MoeDrafter::new(model.geometry(), &parsed, dual.sequences as usize,
+            dual.sequences as usize, 188, cuteafd_core::GqaPlaneKvLayout::Fp8)?;
+        let dual_plain = recipe(&model, &dual, sampled_budgets(&dual), &expert, &core)?.admit()?;
+        let dual_drafted = recipe(&model, &dual, sampled_budgets(&dual), &expert, &core)?
+            .with_drafter(dual_drafter.clone())?.admit()?;
+        assert_eq!(dual_drafted.pool_tokens, dual_plain.pool_tokens);
+        for (suffix, bytes) in [("weights", dual_drafter.arena.bytes() as u64),
+            ("state", dual_drafter.resident.iter().sum()), ("scratch", dual_drafter.scratch.iter().sum())] {
+            assert_eq!(owner(&dual_drafted, suffix), Some((bytes, Category::Drafter)), "{suffix}");
+        }
+        assert!(dual_drafted.facts.allocations.iter().filter(|a| a.id.contains(".dflash2."))
+            .all(|a| a.location == Location::coordinator(0)));
+        assert!(!dual_plain.facts.allocations.iter().any(|a| a.id.contains(".dflash2.")));
+
+        // Native MTP (one or two RTX) and a drafter of another target are refused.
         let mtp = text(1, 0, Some(40), true, 4096, 1, GqaRowServingLayout::Fp8);
         assert!(recipe(&model, &mtp, sampled_budgets(&mtp), &expert, &core)?.with_drafter(drafter.clone()).is_err());
-        let dual = text(2, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
-        assert!(recipe(&model, &dual, sampled_budgets(&dual), &expert, &core)?.with_drafter(drafter).is_err());
+        let dual_mtp = text(2, 0, Some(40), true, 4096, 1, GqaRowServingLayout::Fp8);
+        assert!(recipe(&model, &dual_mtp, sampled_budgets(&dual_mtp), &expert, &core)?.with_drafter(drafter.clone()).is_err());
         let mut other = config.clone();
         other["hidden_size"] = serde_json::json!(4096);
-        assert!(MoeDrafter::new(model.geometry(), &other, sequences, sequences, 188,
+        assert!(MoeDrafter::new(model.geometry(), &ParsedDrafter::from_value(&other)?, sequences, sequences, 188,
             cuteafd_core::GqaPlaneKvLayout::Fp8).is_err());
         // Taps are bounded by the target without arithmetic on the checkpoint's own numbers.
         for taps in [serde_json::json!([]), serde_json::json!([19, 23, 27, 31, 39]),
@@ -5572,9 +6000,9 @@ pub(crate) mod tests {
         for layout in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m] {
             let want_programs = crate::families::qwen4::bms_programs("qwen4moe", layout);
             let s = text(1, 0, Some(40), false, 4096, 1, layout);
-            // 46-program kit: absent exports are named fail-closed via BmsKernelsNotExported.
+            // 49-program kit: absent exports are named fail-closed via BmsKernelsNotExported.
             let missing_err = recipe(&model, &s, sampled_budgets(&s), &expert, &core).err()
-                .expect("46-program kit must refuse BMS");
+                .expect("49-program kit must refuse BMS");
             let missing_all = missing_err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>()
                 .unwrap_or_else(|| panic!("{layout}: expected BmsKernelsNotExported, got {missing_err:#}"));
             assert_eq!(
@@ -5586,10 +6014,10 @@ pub(crate) mod tests {
             let mtp_err = recipe(&model, &mtp_s, sampled_budgets(&mtp_s), &expert, &core_56).err()
                 .expect("BMS + native MTP must refuse");
             assert!(mtp_err.to_string().contains("refuses native MTP"), "{mtp_err:#}");
-            // 56-program (exact+BMS) and 84-program (live+BMS) kits both admit BMS cleanly and
+            // 59-program (exact+BMS) and 88-program (live+BMS) kits both admit BMS cleanly and
             // charge all four named BMS device owners plus pinned uploads; dropping ANY single BMS
             // export from either kit still refuses fail-closed via BmsKernelsNotExported.
-            for (label, kit_core) in [("56-exact", &core_56), ("84-live", &core_84)] {
+            for (label, kit_core) in [("59-exact", &core_56), ("88-live", &core_84)] {
                 for missing_name in &want_programs {
                     let partial = kit_core.without_export(missing_name);
                     let err = recipe(&model, &s, sampled_budgets(&s), &expert, &partial).err()
@@ -5603,7 +6031,7 @@ pub(crate) mod tests {
                 }
 
                 let mut resolved_shape = s.clone();
-                // DECODE_GRAPH_BUCKETS=auto keeps BMS exact-row even on an 84-program live kit;
+                // DECODE_GRAPH_BUCKETS=auto keeps BMS exact-row even on an 88-program live kit;
                 // explicit DECODE_GRAPH_BUCKETS=on refuses BMS fail-closed.
                 model.resolve_live_core(&mut resolved_shape, BucketsMode::Auto, true, true, &expert, kit_core)?;
                 assert!(!resolved_shape.live_core, "{label} {layout}: auto must keep BMS exact-row");
@@ -5646,7 +6074,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        // Non-BMS layouts still plan cleanly on 56-program and 84-program kits without selecting BMS programs.
+        // Non-BMS layouts still plan cleanly on 59-program and 88-program kits without selecting BMS programs.
         let fp8 = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
         for kit_core in [&core_56, &core_84] {
             assert!(recipe(&model, &fp8, sampled_budgets(&fp8), &expert, kit_core)?.admit().is_ok());
@@ -5663,7 +6091,7 @@ pub(crate) mod tests {
         let core_59 = core.with_bms_rht128_exports();
         let core_87 = core.with_live_and_bms_rht128_exports();
 
-        // 1. Public QwenMoe::new MUST stay fail-closed (NeedsBmsRollout) on i4mr and i8:i4mr even on 59/87 kits.
+        // 1. Public QwenMoe::new MUST stay fail-closed (NeedsBmsRollout) on i4mr and i8:i4mr even on 62/91 kits.
         for rotated in [GqaRowServingLayout::I4mr, GqaRowServingLayout::I8I4mr] {
             let s = text(1, 0, Some(40), false, 4096, 1, rotated);
             let err = recipe(&model, &s, sampled_budgets(&s), &expert, &core_59).err()
@@ -5700,7 +6128,7 @@ pub(crate) mod tests {
             .unwrap_or_else(|| panic!("expected BmsKernelsNotExported, got {missing_err:#}"));
         assert_eq!((missing.family, missing.key, missing.choice), ("qwen4_moe", "GQA_KV_CACHE", "i4mr"));
 
-        // 3. 59-program and 87-program kits admit i4mr privately with exact 5,120 B RHT-128 sign tables,
+        // 3. 62-program and 91-program kits admit i4mr privately with exact 5,120 B RHT-128 sign tables,
         //    other_bytes == 0, load-only pinned staging, and reused base i4m sealers.
         let want_i4mr = crate::families::qwen4::bms_programs("qwen4moe", GqaRowServingLayout::I4mr);
         assert_eq!(want_i4mr, vec![
@@ -5752,7 +6180,7 @@ pub(crate) mod tests {
         }
         assert_eq!(total_signs, 5_120);
 
-        // 5. FP8 on 59/87 kits selects zero i4mr or bms programs and charges 0 B RHT-128.
+        // 5. FP8 on 62/91 kits selects zero i4mr or bms programs and charges 0 B RHT-128.
         let fp8 = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
         for kit_core in [&core_59, &core_87] {
             let solved_fp8 = recipe(&model, &fp8, sampled_budgets(&fp8), &expert, kit_core)?.admit()?;

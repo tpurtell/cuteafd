@@ -12,6 +12,7 @@ use cuteafd_core::GqaPlaneKvLayout;
 use cuteafd_ffi::programs::{VocabularyHead, VOCABULARY_HEAD_WORKSPACE};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader::read_safetensors_metadata;
+use cuteafd_loader::formats::block_dspark::{DraftStorage, DsparkMatrixPolicy, PageScan};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -29,6 +30,7 @@ pub(crate) struct WindowSnapshots<'a> {
     planes: Vec<usize>,
     stride: usize,
     marks: usize,
+    headers_reserved: bool,
 }
 
 impl<'a> WindowSnapshots<'a> {
@@ -55,7 +57,24 @@ impl<'a> WindowSnapshots<'a> {
         ensure!(arena.device.id==reader.device && arena.buffer.bytes==bytes,
             "window mark backing differs from admitted physical owner");
         let copies=crate::shared::prefix::PrefixCopies::new(arena.device.library,vec![vec![reader]])?;
-        Ok(Self { copies,arena,planes,stride,marks })
+        Ok(Self { copies,arena,planes,stride,marks,headers_reserved:false })
+    }
+
+    /// Pre-reserve each destination-keyed 16-byte mark header at startup.
+    /// Mini admits these exact owners; other families keep their current path.
+    pub(crate) fn reserve_headers(&mut self) -> Result<Vec<cuteafd_ffi::CuteafdHostBuffer>> {
+        ensure!(!self.headers_reserved, "window headers already reserved");
+        let receipts = self.copies.ordered(0, |stream| {
+            let library = self.arena.device.library;
+            (0..self.marks).map(|mark| {
+                let dst = CuteafdDeviceBuffer { bytes: 16, ..self.mark(mark)? };
+                // SAFETY: mark header belongs to the live arena on this copy stream.
+                unsafe { library.reserve_h2d_ordered(dst, stream)?; }
+                library.ordered_h2d_staging_buffer(dst, stream)?.context("draft mark header reservation absent")
+            }).collect::<Result<Vec<_>>>()
+        })?;
+        self.headers_reserved = true;
+        Ok(receipts)
     }
 
     pub fn backing(&self) -> Rc<device::Allocation<'a>> { Rc::clone(&self.arena) }
@@ -112,8 +131,14 @@ impl<'a> WindowSnapshots<'a> {
         self.copies.ordered(0, |stream| {
             // SAFETY: the ordered uploader retains its host staging until the
             // copy stream retires; mark storage survives every queued consumer.
-            unsafe { self.arena.device.library.copy_h2d_ordered(
-                CuteafdDeviceBuffer { bytes: 16, ..saved }, &metadata, stream) }
+            unsafe {
+                let dst = CuteafdDeviceBuffer { bytes: 16, ..saved };
+                if self.headers_reserved {
+                    self.arena.device.library.copy_h2d_reserved(dst, &metadata, stream)
+                } else {
+                    self.arena.device.library.copy_h2d_ordered(dst, &metadata, stream)
+                }
+            }
         })?;
         // SAFETY: the caller retains all live planes; parts validated extents.
         unsafe { self.copies.copy_d2d(&copies) }
@@ -286,6 +311,32 @@ impl DsparkConfig {
     pub(crate) fn qkv_width(&self) -> usize {
         self.q_width() + 2 * self.kv_width()
     }
+
+    /// Projections `(k, n)` in the loader's order: fc, qkv, context K/V, o, gate/up, down.
+    pub(crate) fn projection_shapes(&self) -> [(usize, usize); 6] {
+        let h = self.hidden;
+        [(h * self.taps.len(), h), (h, self.qkv_width()), (h, 2 * self.kv_width()), (self.q_width(), h),
+            (h, 2 * self.intermediate), (self.intermediate, h)]
+    }
+}
+
+/// Rows every linked BF16 projection serves: context updates, draft blocks and verify.
+fn projection_rows(block: usize, max_sequences: usize, programs: &cuteafd_ffi::programs::Programs<'_>) -> usize {
+    cuteafd_ffi::draft_projection::batch_rows(TAP_ROWS, block, max_sequences, programs.capacities().decode_rows.unwrap_or(0))
+}
+
+/// Loads, on the current device, exactly the BF16 projection programs a single-rank
+/// Qwen3 drafter of `snapshot` links under `matrices`, as its load links them. A
+/// binding calls this inside its pre-weight sample so their module memory is measured
+/// before admission and a missing or mismatched program fails before any mount.
+pub(crate) fn preload_projections(programs: &cuteafd_ffi::programs::Programs<'_>, snapshot: &Path,
+    matrices: DsparkMatrixPolicy, max_sequences: usize) -> Result<()> {
+    let cfg = DsparkConfig::read(snapshot)?;
+    ensure!(cfg.backbone.is_qwen3(cfg.head_dim), "dSpark projection preload takes the shared Qwen3 backbone");
+    let linked = matrices.select(&cfg.projection_shapes(), GlmDraftRepresentation::Bf16Only);
+    cuteafd_ffi::draft_projection::DraftProjections::load(programs, &linked,
+        projection_rows(cfg.block, max_sequences, programs))?;
+    Ok(())
 }
 
 fn validate_target_taps(taps: &[super::target::HiddenTap], layers: &[usize], hidden: usize,
@@ -555,7 +606,9 @@ pub(crate) struct DsparkDrafter<'a> {
     round: std::cell::RefCell<crate::shared::memory::BlockingWait<'a>>,
     pub slots: usize,
     pub(crate) max_sequences: usize,
+    /// `storage.capacity()`: ring rows or the paged context limit.
     context_capacity: usize,
+    storage: DraftStorage,
     paged: Option<PagedContext<'a>>,
     inv_freq: Option<Dev<'a>>,
     projections: cuteafd_ffi::draft_projection::DraftProjections<'a>,
@@ -598,19 +651,40 @@ fn at(dev: &Dev<'_>, bytes: usize) -> *mut c_void {
     unsafe { dev.buffer.ptr.cast::<u8>().add(bytes) }.cast()
 }
 
+/// One sequence's uploaded page-table row: the committed pages (relative to the
+/// binding origin) from the scan's first page. Fails closed past the table width.
+fn scan_pages(scan: PageScan, committed: &[i32], table_width: usize) -> Result<&[i32]> {
+    let row = committed.get(scan.first_page..).context("block dSpark scan starts past its committed pages")?;
+    ensure!(row.len() <= table_width, "block dSpark page table exceeds context");
+    Ok(row)
+}
+
 fn bytes_of<T: Copy>(values: &[T]) -> &[u8] {
     // SAFETY: plain-old-data slices viewed as bytes for host->device copies.
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
 }
 
 impl<'a> DsparkDrafter<'a> {
+    /// Where this drafter keeps its context K/V.
+    pub fn storage(&self) -> DraftStorage { self.storage }
+
+    /// Today's storage for a load entry point admitted at `context_capacity`, with an
+    /// optional positive `context_window` override: a windowed drafter keeps its ring
+    /// (whose capacity must equal the window), a full-context drafter pages.
+    fn legacy_storage(snapshot: &Path, context_capacity: usize, context_window: usize) -> Result<DraftStorage> {
+        let window = if context_window > 0 { Some(context_window) } else { DsparkConfig::read(snapshot)?.window };
+        ensure!(window.is_none_or(|window| window == context_capacity),
+            "sliding dSpark capacity must equal its checkpoint window");
+        Ok(DraftStorage::legacy(window, context_capacity))
+    }
+
     /// Actual physical CUDA device is supplied by the binding, not inferred from rank.
     /// The loader's request list (`block_dspark_arena_requests`) on one physical device.
-    pub fn arena_requests(snapshot: &Path, representation: GlmDraftRepresentation, device: i32)
+    pub fn arena_requests(snapshot: &Path, matrices: impl Into<DsparkMatrixPolicy>, device: i32)
         -> Result<std::collections::BTreeMap<i32, Vec<(String, usize)>>> {
         ensure!(device >= 0, "negative block dSpark device");
         Ok(std::collections::BTreeMap::from([(device,
-            cuteafd_loader::formats::block_dspark::block_dspark_arena_requests(snapshot, representation)?)]))
+            cuteafd_loader::formats::block_dspark::block_dspark_arena_requests(snapshot, matrices)?)]))
     }
 
     pub(crate) fn allocation_receipts(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
@@ -651,9 +725,9 @@ impl<'a> DsparkDrafter<'a> {
         let cfg=DsparkConfig::read(snapshot)?;
         let window=cfg.window.context("block TP2 requires sliding window")?;
         let mut load=|rank,projection|Self::load_rank_with(library,programs,projection,snapshot,HashMap::new(),
-            exchange.stream(rank),slots,sequences,vec![0;cfg.hidden*2],representation,
-            fp8_linear::Fp8Scales::Amax,fp8_linear::Fp8Rows::W8a16,window,slots*window,kv,None,
-            rank,2,lead,0,&mut allocate);
+            exchange.stream(rank),slots,sequences,vec![0;cfg.hidden*2],representation.into(),
+            fp8_linear::Fp8Scales::Amax,fp8_linear::Fp8Rows::W8a16,DraftStorage::Ring { window },slots*window,kv,None,
+            rank,2,lead,&mut allocate);
         let mut body=load(lead,target_projection)?;
         let peer_device=device::Device { library,id:exchange.device(1-lead) };
         let peer=peer_device.own(||load(1-lead,super::dflash::TargetProjection::Native).map(Box::new))?;
@@ -744,9 +818,25 @@ impl<'a> DsparkDrafter<'a> {
         representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows,
         context_capacity: usize, target_tokens: usize, kv_cache: cuteafd_core::GqaPlaneKvLayout,
         context_window: usize, mut allocate: impl FnMut(i32,&str,usize)->Result<device::Allocation<'a>>) -> Result<Self> {
+        let storage = Self::legacy_storage(snapshot, context_capacity, context_window)?;
         Self::load_rank_with(library,programs,target_projection,snapshot,tensors,stream,slots,max_sequences,
-            mask_row,representation,scales,fp8_rows,context_capacity,target_tokens,kv_cache,None,
-            0,1,0,context_window,&mut allocate)
+            mask_row,representation.into(),scales,fp8_rows,storage,target_tokens,kv_cache,None,
+            0,1,0,&mut allocate)
+    }
+
+    /// Loads under an explicit storage: the binding, never the checkpoint window,
+    /// decides between a ring and shared pages. `target_tokens` sizes the page pool;
+    /// `matrices` how each checkpoint projection is stored.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_storage_with(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>,
+        target_projection: super::dflash::TargetProjection, snapshot: &Path, tensors: HashMap<String, Vec<u8>>,
+        stream: *mut c_void, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
+        matrices: DsparkMatrixPolicy, scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows,
+        target_tokens: usize, kv_cache: cuteafd_core::GqaPlaneKvLayout, storage: DraftStorage,
+        mut allocate: impl FnMut(i32,&str,usize)->Result<device::Allocation<'a>>) -> Result<Self> {
+        Self::load_rank_with(library,programs,target_projection,snapshot,tensors,stream,slots,max_sequences,
+            mask_row,matrices,scales,fp8_rows,storage,target_tokens,kv_cache,None,
+            0,1,0,&mut allocate)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -769,58 +859,56 @@ impl<'a> DsparkDrafter<'a> {
         scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows, context_capacity: usize, target_tokens: usize,
         kv_cache: cuteafd_core::GqaPlaneKvLayout, native_rope: Option<(CuteafdDeviceBuffer,usize)>,
         allocate: &mut WeightAllocator<'a, '_>) -> Result<Self> {
+        let storage = Self::legacy_storage(snapshot, context_capacity, 0)?;
         Self::load_rank_with(library,programs,target_projection,snapshot,tensors,stream,slots,max_sequences,
-            mask_row,representation,scales,fp8_rows,context_capacity,target_tokens,kv_cache,native_rope,
-            0,1,0,0,allocate)
+            mask_row,representation.into(),scales,fp8_rows,storage,target_tokens,kv_cache,native_rope,
+            0,1,0,allocate)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn load_rank_with(library:&'a NativeLibrary,programs:&'a cuteafd_ffi::programs::Programs<'a>,
         target_projection:super::dflash::TargetProjection,snapshot:&Path,tensors:HashMap<String,Vec<u8>>,
-        stream:*mut c_void,slots:usize,max_sequences:usize,mask_row:Vec<u8>,representation:GlmDraftRepresentation,
-        scales:fp8_linear::Fp8Scales,fp8_rows:fp8_linear::Fp8Rows,context_capacity:usize,target_tokens:usize,
+        stream:*mut c_void,slots:usize,max_sequences:usize,mask_row:Vec<u8>,matrices:DsparkMatrixPolicy,
+        scales:fp8_linear::Fp8Scales,fp8_rows:fp8_linear::Fp8Rows,storage:DraftStorage,target_tokens:usize,
         kv_cache:cuteafd_core::GqaPlaneKvLayout,native_rope:Option<(CuteafdDeviceBuffer,usize)>,
-        physical_rank:usize,physical_ranks:usize,lead:usize,context_window:usize,allocate:&mut WeightAllocator<'a,'_>)->Result<Self> {
+        physical_rank:usize,physical_ranks:usize,lead:usize,allocate:&mut WeightAllocator<'a,'_>)->Result<Self> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("drafter");
+        // The body representation; fc follows it except where the binding keeps it BF16.
+        let representation = matrices.body;
         let mut cfg = DsparkConfig::read(snapshot)?;
-        if context_window > 0 { cfg.window=Some(context_window); }
+        let config:serde_json::Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
+        // The storage's window (checkpoint or override) is the mask window; full-context
+        // pages refuse a sliding checkpoint rather than drop its mask.
+        let model = cuteafd_loader::formats::block_dspark::BlockDsparkConfig::from_json(&config)?.with_storage(storage)?;
+        cfg.window = model.window;
+        let context_capacity = storage.capacity();
         ensure!(matches!(physical_ranks,1|2) && physical_rank<physical_ranks && lead<physical_ranks,
             "invalid block physical rank inventory");
         if physical_ranks==2 {
-            ensure!(native_rope.is_none()
-                && cfg.window.is_some() && cfg.heads%2==0 && cfg.kv_heads%2==0 && cfg.intermediate%2==0,
-                "block TP2 requires GQA with divisible heads/neurons");
+            ensure!(native_rope.is_none() && matrices.is_uniform()
+                && matches!(storage, DraftStorage::Ring { .. }) && cfg.heads%2==0 && cfg.kv_heads%2==0 && cfg.intermediate%2==0,
+                "block TP2 requires ring GQA with divisible heads/neurons");
             cfg.heads/=2; cfg.kv_heads/=2; cfg.intermediate/=2;
         }
-        ensure!(cfg.backbone.is_qwen3(cfg.head_dim) == native_rope.is_none(),
+        ensure!(cfg.backbone.is_qwen3(cfg.head_dim) == native_rope.is_none() && (native_rope.is_none() || matrices.is_uniform()),
             "dSpark backbone needs its declared native arithmetic bindings");
         let h = cfg.hidden;
-        let shapes = [(h * cfg.taps.len(), h), (h, cfg.qkv_width()), (h, 2 * cfg.kv_heads * cfg.head_dim),
-            (cfg.q_width(), h), (h, 2 * cfg.intermediate), (cfg.intermediate, h)];
+        let shapes = cfg.projection_shapes();
         let native_bf16 = [(h * cfg.taps.len(), h)];
-        let projections = cuteafd_ffi::draft_projection::DraftProjections::load(programs,
-            if native_rope.is_some() { &native_bf16 } else if representation == GlmDraftRepresentation::Bf16Only { &shapes } else { &[] },
-            cuteafd_ffi::draft_projection::batch_rows(TAP_ROWS, cfg.block, max_sequences,
-                programs.capacities().decode_rows.unwrap_or(0)))?;
+        let linked = if native_rope.is_some() { native_bf16.to_vec() }
+            else { matrices.select(&shapes, GlmDraftRepresentation::Bf16Only) };
+        let projections = cuteafd_ffi::draft_projection::DraftProjections::load(programs, &linked,
+            projection_rows(cfg.block, max_sequences, programs))?;
         ensure!(context_capacity > 0 && slots > 0 && max_sequences <= slots,
             "dSpark requires nonzero admitted context slots and capacity");
-        ensure!(cfg.window.is_none_or(|window| window == context_capacity),
-            "sliding dSpark capacity must equal its checkpoint window");
         ensure!(slots.checked_mul(context_capacity).is_some_and(|rows| rows <= i32::MAX as usize),
             "dSpark context capacity exceeds signed32 native slots");
         ensure!(cfg.hidden.checked_mul(2) == Some(mask_row.len()), "dSpark mask row shape");
-        let mut config:serde_json::Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
-        if context_window > 0 {
-            let c = if config["speculators_model_type"] == "dspark" { &mut config["transformer_layer_config"] } else { &mut config };
-            c["sliding_window"]=serde_json::json!(context_window);
-            c["layer_types"]=serde_json::json!(vec!["sliding_attention";cfg.layers]);
-        }
-        let cache_layout = cuteafd_loader::formats::block_dspark::BlockDsparkConfig::from_json(&config)?
-            .paged_cache_layout(slots, context_capacity, target_tokens, kv_cache)?;
+        let cache_layout = model.paged_cache_layout(storage, slots, target_tokens, kv_cache)?;
         let cache_rows = cache_layout.layer_bytes[0] / cache_layout.record_bytes;
         let residency = cuteafd_loader::families::glm5::draft_representation::block_dspark_paged_resident_bytes(
             &config, slots, max_sequences, library.sm_count()? as u64, representation, fp8_rows.code() as u8,
-            context_capacity, target_tokens, kv_cache)?;
+            storage, target_tokens, kv_cache)?;
         tracing::info!(resident_bytes = residency.owned, scratch_bytes = residency.scratch, kv_cache = %kv_cache, "dSpark shared readiness inventory");
         ensure!((1..=MAX_SEQUENCES).contains(&max_sequences), "dSpark drafts take 1..={MAX_SEQUENCES} sequences");
         let load = if native_rope.is_some() || physical_ranks==2 { Load::open(library, snapshot)? }
@@ -839,7 +927,7 @@ impl<'a> DsparkDrafter<'a> {
             library.cuda_zero_bytes(allocation.buffer, allocation.buffer.bytes)?;
             Ok(allocation)
         };
-        let (h, kv, inter) = (cfg.hidden, cfg.kv_width(), cfg.intermediate);
+        let (h, kv) = (cfg.hidden, cfg.kv_width());
         let weights=if physical_ranks==2 {
             let source=cuteafd_loader::formats::block_dspark::BlockDsparkConfig::read(snapshot)?;
             cuteafd_loader::formats::block_dspark::block_dspark_rank_recipe(&source,physical_rank,physical_ranks,lead,
@@ -858,7 +946,8 @@ impl<'a> DsparkDrafter<'a> {
                     }
                     return super::weights::NativeProjection::load(&load,programs,parts,cols,Rc::clone(workspace)).map(Matrix::Native);
                 }
-                load.matrix(parts, cols, representation == GlmDraftRepresentation::Fp8Only, scales, stream).map(Matrix::Legacy)
+                load.matrix(parts, cols, matrices.matrix(&model, parts) == GlmDraftRepresentation::Fp8Only, scales, stream)
+                    .map(Matrix::Legacy)
             })?;
             cuteafd_loader::formats::block_dspark::BlockDsparkRankWeights { layers:weights.layers,fc:weights.fc,
                 hidden_norm:weights.hidden_norm,norm:weights.norm,
@@ -871,14 +960,10 @@ impl<'a> DsparkDrafter<'a> {
                 v_ring: zeroed(cache_rows * kv_cache.plane_record_bytes(cfg.kv_heads, cfg.head_dim), Tag::drafter_kv("shared/dspark-rings"))? })
         }).collect::<Result<Vec<_>>>()?;
         let taps = cfg.taps.len() * h;
-        let fp8_workspace = match representation {
-            GlmDraftRepresentation::Bf16Only => None,
-            GlmDraftRepresentation::Fp8Only => {
-                let shapes = [(taps, h), (h, cfg.qkv_width()), (h, 2 * kv), (cfg.q_width(), h), (h, 2 * inter),
-                    (inter, h)];
-                Some(fp8_linear::scratch_rows(library, TAP_ROWS.max(max_sequences * cfg.block), &shapes, fp8_rows)?)
-            }
-        };
+        // GEMV scratch for the FP8 projections only (a BF16 fc needs none).
+        let fp8_shapes = matrices.select(&shapes, GlmDraftRepresentation::Fp8Only);
+        let fp8_workspace = (!fp8_shapes.is_empty()).then(|| fp8_linear::scratch_rows(library,
+            TAP_ROWS.max(max_sequences * cfg.block), &fp8_shapes, fp8_rows)).transpose()?;
         let head=weights.head.map(|(w1,w2,confidence_w,confidence_b)|->Result<_> {
             let norms=load.allocation("markov_norms",cfg.vocab*4)?;
             load.row_norms(w2.buffer,norms.buffer,cfg.vocab,cfg.rank,stream)?;
@@ -892,7 +977,8 @@ impl<'a> DsparkDrafter<'a> {
             slots,
             max_sequences,
             context_capacity,
-            paged: if cfg.window.is_none() {
+            storage,
+            paged: if storage.is_paged() {
                 use std::hash::{Hash, Hasher};
                 let mut identity = std::collections::hash_map::DefaultHasher::new();
                 (context_capacity, cfg.hidden, cfg.layers, cfg.kv_heads, cfg.head_dim,
@@ -1312,7 +1398,7 @@ impl<'a> DsparkDrafter<'a> {
         Ok(())
     }
 
-    /// The slot's live draft page reservation (`None` for windowed drafters).
+    /// The slot's live draft page reservation (`None` for ring storage).
     pub(crate) fn reservation(&self, slot: usize) -> Option<cuteafd_engine::reserve::DraftDemand> {
         let context = self.paged.as_ref()?;
         let state = context.state.borrow();
@@ -1341,7 +1427,7 @@ impl<'a> DsparkDrafter<'a> {
 
     pub(crate) fn capture_pages(&self, slot: usize, frontier: usize, write_frontier: usize)
         -> Result<cuteafd_engine::prefix::DraftPageAttachment> {
-        let context = self.paged.as_ref().context("windowed block dSpark has no full-context pages")?;
+        let context = self.paged.as_ref().context("ring block dSpark has no draft pages")?;
         // SAFETY: canonical producers retire before snapshot membership is published.
         unsafe { self.library.cuda_stream_synchronize(self.stream)?; }
         let mut state = context.state.borrow_mut();
@@ -1457,7 +1543,7 @@ impl<'a> DsparkDrafter<'a> {
     /// Slot-local physical planes, including inactive bytes, for exact window
     /// snapshots. No tap replay or weight-dependent reconstruction is involved.
     pub(crate) fn window_planes(&self, slot: usize) -> Result<Vec<CuteafdDeviceBuffer>> {
-        ensure!(self.cfg.window == Some(self.context_capacity) && self.paged.is_none()
+        ensure!(matches!(self.storage, DraftStorage::Ring { .. }) && self.paged.is_none()
             && slot < self.slots, "block dSpark has no admitted window slot");
         let bytes = self.context_capacity.checked_mul(self.kv_cache.plane_record_bytes(
             self.cfg.kv_heads, self.cfg.head_dim)).context("block dSpark window extent overflow")?;
@@ -1596,7 +1682,7 @@ impl<'a> DsparkDrafter<'a> {
         let attention_workspace = {
             let _scope = cuteafd_ffi::memory_ledger::scope("workspace/draft-attention");
             alloc(self.library.block_dspark_attention_workspace(sequences, c.heads, c.kv_heads, c.block,
-                self.context_capacity + c.block, c.head_dim)?)?
+                self.storage.scan_keys(c.block), c.head_dim)?)?
         };
         Ok(Workspace {
             sequences,
@@ -1743,12 +1829,12 @@ impl<'a> DsparkDrafter<'a> {
         let w = slot.as_ref().context("draft workspace")?;
         let mut positions = Vec::with_capacity(rows);
         let mut tables = vec![0i32; 3 * s_count];
-        let table_width = self.context_capacity.div_ceil(64);
+        let table_width = self.storage.table_width();
         let mut pages = vec![0i32; if self.paged.is_some() { s_count * table_width } else { 0 }];
         for (i, seq) in sequences.iter().enumerate() {
             ensure!(seq.slot < self.slots, "ring slot {} of {}", seq.slot, self.slots);
-            ensure!(self.cfg.window.is_some() || seq.position <= self.context_capacity,
-                "full-context dSpark exceeds admitted context");
+            ensure!(!self.storage.is_paged() || seq.position <= self.context_capacity,
+                "paged dSpark exceeds admitted context");
             ensure!(seq.position.checked_add(block).is_some_and(|end| end <= i32::MAX as usize),
                 "dSpark position exceeds native extent");
             positions.extend((seq.position..seq.position + block).map(|p| p as i64));
@@ -1759,13 +1845,15 @@ impl<'a> DsparkDrafter<'a> {
                 let state = context.state.borrow();
                 let binding = state.binding(seq.slot)?;
                 let (origin, frontier) = state.pool.frontier(binding)?;
+                // Windowed scans read absolute pages: a nonzero origin fails closed here.
+                let scan = self.storage.page_scan(origin, seq.valid_from, frontier)?;
                 ensure!(origin == seq.valid_from && frontier == seq.position,
                     "block dSpark draft differs from canonical context frontier");
                 let table = state.pool.committed_page_table(binding)?;
-                ensure!(table.len() <= table_width, "block dSpark page table exceeds context");
-                pages[i * table_width..i * table_width + table.len()].copy_from_slice(&table);
-                tables[s_count + i] = i32::try_from(frontier - origin)?;
-                tables[2 * s_count + i] = i32::try_from(frontier - origin)?;
+                let row = scan_pages(scan, &table, table_width)?;
+                pages[i * table_width..i * table_width + row.len()].copy_from_slice(row);
+                tables[s_count + i] = i32::try_from(scan.keys)?;
+                tables[2 * s_count + i] = i32::try_from(scan.end)?;
             }
         }
         if let Some(context) = &self.paged { self.put(&context.tables, bytes_of(&pages))?; }
@@ -1951,7 +2039,10 @@ impl ReplayDrafter for DsparkDrafter<'_> {
         vec![ReplayMode { name: self.representation.name(), legacy_fp8: None }]
     }
 
-    fn context_window(&self) -> Option<usize> { self.cfg.window }
+    /// Ring context only: shared pages append every canonical row.
+    fn context_window(&self) -> Option<usize> {
+        match self.storage { DraftStorage::Ring { window } => Some(window), DraftStorage::Paged { .. } => None }
+    }
 
     fn context(&self, taps: &[u8], first: usize) -> Result<()> {
         let n = taps.len() / (self.cfg.taps.len() * self.cfg.hidden * 2);
@@ -1980,6 +2071,48 @@ impl ReplayDrafter for DsparkDrafter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PLAN 2.3: each step uploads committed pages from the scan's first page; the
+    /// row fits the storage's table width at every frontier, and a full-context row
+    /// is the whole origin-relative table as before.
+    #[test]
+    fn windowed_scan_uploads_the_rebased_page_row() -> Result<()> {
+        for window in [96, 130, 32768] {
+            let storage = DraftStorage::Paged { context_limit: 3 * window + 200, window: Some(window) };
+            let width = storage.table_width();
+            for frontier in [0, window - 1, window, window + 1, 2 * window + 37, 64 * (window / 64 + 2), 64 * (window / 64 + 2) + 1] {
+                let committed = (0..frontier.div_ceil(64) as i32).map(|page| 1000 + 7 * page).collect::<Vec<_>>();
+                let scan = storage.page_scan(0, 0, frontier)?;
+                let row = scan_pages(scan, &committed, width)?;
+                assert_eq!(row, &committed[scan.first_page..]);
+                assert!(row.len() <= width);
+                // The oldest scanned key sits on the row's first page.
+                if scan.keys > 0 {
+                    assert_eq!(row[(scan.end - scan.keys) / 64], committed[(frontier - scan.keys) / 64]);
+                    assert_eq!(row[(scan.end - 1) / 64], committed[(frontier - 1) / 64]);
+                }
+            }
+        }
+        let full = DraftStorage::Paged { context_limit: 8192, window: None };
+        let committed = (0..20).collect::<Vec<i32>>();
+        let scan = full.page_scan(64, 64, 64 + 1270)?;
+        assert_eq!((scan_pages(scan, &committed, full.table_width())?, scan.keys, scan.end), (&committed[..], 1270, 1270));
+        assert!(scan_pages(scan, &committed, 19).is_err());
+        Ok(())
+    }
+
+    /// PLAN 2.4: windowed paged draft steps refuse a nonzero origin or a request whose
+    /// valid_from differs from the binding origin with the typed storage error.
+    #[test]
+    fn windowed_scan_refuses_nonzero_origin_typed() {
+        use cuteafd_loader::formats::block_dspark::DraftStorageError;
+        let storage = DraftStorage::Paged { context_limit: 1 << 20, window: Some(32768) };
+        for (origin, valid_from) in [(64, 64), (0, 64), (128, 0)] {
+            let error = anyhow::Error::from(storage.page_scan(origin, valid_from, 50000).unwrap_err());
+            assert_eq!(error.downcast_ref::<DraftStorageError>(),
+                Some(&DraftStorageError::WindowedOrigin { origin, valid_from }));
+        }
+    }
     use crate::shared::memory::TEST;
     #[test]
     fn block_tp2_native_rank_arenas_match_physical_owner_receipts()->Result<()> {
@@ -2160,7 +2293,12 @@ mod tests {
         let sizes = [8 * row_bytes, 16 * row_bytes];
         let planes = [Allocation::new(device, sizes[0], TEST)?, Allocation::new(device, sizes[1], TEST)?];
         let live = planes.iter().map(|plane| plane.buffer).collect::<Vec<_>>();
-        let snapshots = WindowSnapshots::new(&stream, sizes.to_vec(), 2)?;
+        let mut snapshots = WindowSnapshots::new(&stream, sizes.to_vec(), 2)?;
+        let headers = snapshots.reserve_headers()?;
+        assert_eq!(headers.len(), 2);
+        assert!(headers.iter().all(|header| header.bytes == 16 && !header.ptr.is_null()));
+        assert_ne!(headers[0].ptr, headers[1].ptr);
+        assert!(snapshots.reserve_headers().is_err());
         let cold = |frontier: usize, bytes: usize| {
             let rows = bytes / row_bytes;
             let mut ring = vec![0u8; bytes];
@@ -2179,6 +2317,14 @@ mod tests {
         // SAFETY: owned disjoint fixture planes survive the ordered copy owner.
         unsafe { snapshots.capture(0, &live, 0, 23)?; }
         snapshots.drain()?;
+        snapshots.copies.ordered(0, |copy_stream| {
+            for (index, original) in headers.iter().enumerate() {
+                let dst = CuteafdDeviceBuffer { bytes: 16, ..snapshots.mark(index)? };
+                let actual = library.ordered_h2d_staging_buffer(dst, copy_stream)?.unwrap();
+                assert_eq!((actual.ptr, actual.bytes), (original.ptr, original.bytes));
+            }
+            Ok(())
+        })?;
         for plane in &live { device.run(|| library.copy_h2d(*plane, &vec![197; plane.bytes]))?; }
         // Another request/snapshot must not overwrite the original mark.
         unsafe { snapshots.capture(1, &live, 23, 31)?; }
@@ -2287,6 +2433,8 @@ mod tests {
                             8,64,GqaPlaneKvLayout::Bf16,&mut allocate)
                     })?;
                     assert_eq!(requested.into_inner(),expected);
+                    assert_eq!(drafter.storage(), cfg.window.map_or(DraftStorage::Paged { context_limit: 8, window: None },
+                        |window| DraftStorage::Ring { window }));
                     device.library.cuda_set_device(0)?;
                     drafter.prepare_workspace()?;
                     assert_eq!(device.library.cuda_get_device()?, 0, "workspace preparation restores caller device");
@@ -2356,6 +2504,91 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Review #1482 I2/I3: Ergo's policy (`SPECULATOR_FP8` body, BF16 fc) loads fc as one
+    /// BF16 matrix and every body projection as FP8 from exactly the loader's arena
+    /// requests, with FP8 scratch for the body; the head-rank preload links the fc
+    /// program alone, and the load links nothing the preload did not.
+    #[test]
+    fn bf16_fc_policy_loads_fc_bf16_and_body_fp8_from_preloaded_programs() -> Result<()> {
+        use crate::shared::memory::{device::Device, weight_arena::DeviceWeightArena};
+        use cuteafd_loader::{plan::testing::{t, write_safetensors}, serving_capacity::WeightArenaLayout};
+        use std::os::unix::fs::FileExt;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 1, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        fixture.quiet_events(&library, true)?;
+        let device = Device { library: &library, id: 1 };
+        let root = tempfile::tempdir_in(fixture.directory())?;
+        let snapshot = root.path().join("draft");
+        std::fs::create_dir_all(&snapshot)?;
+        let config = serde_json::json!({"architectures":["DSparkDraftModel"], "speculators_model_type":"dspark",
+            "aux_hidden_state_layer_ids":[1], "block_size":2, "confidence_head_with_markov":true,
+            "draft_vocab_size":16, "enable_confidence_head":true, "markov_head_type":"vanilla", "markov_rank":256,
+            "mask_token_id":0, "sample_from_anchor":true, "sliding_window_non_causal":true,
+            "transformer_layer_config":{"attention_bias":false, "head_dim":128, "hidden_act":"silu",
+                "hidden_size":256, "intermediate_size":256, "layer_types":["sliding_attention"],
+                "max_position_embeddings":64, "model_type":"qwen3", "num_attention_heads":2, "num_hidden_layers":1,
+                "num_key_value_heads":2, "rms_norm_eps":1e-5, "rope_parameters":{"rope_theta":10000.0,"rope_type":"default"},
+                "sliding_window":8, "vocab_size":16}});
+        std::fs::write(snapshot.join("config.json"), serde_json::to_vec(&config)?)?;
+        let shapes = RefCell::new(Vec::new());
+        weight_recipe(&snapshot, |name, shape| { shapes.borrow_mut().push(t(name,"BF16",shape)); Ok(()) },
+            |parts,cols| { for (name,rows) in parts { shapes.borrow_mut().push(t(*name,"BF16",&[*rows,cols])); } Ok(()) })?;
+        let path = snapshot.join("model.safetensors");
+        write_safetensors(&path, &shapes.into_inner());
+        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        for tensor in read_safetensors_metadata(&path)? {
+            let bytes = (0..tensor.byte_length/2).flat_map(|i| {
+                let value = (i % 127) as f32 * 0.015625 - 0.75;
+                ((value.to_bits() >> 16) as u16).to_le_bytes()
+            }).collect::<Vec<_>>();
+            file.write_all_at(&bytes, tensor.byte_offset)?;
+        }
+        let cfg = DsparkConfig::read(&snapshot)?;
+        let entries = cfg.projection_shapes().into_iter().collect::<std::collections::BTreeSet<_>>().into_iter()
+            .map(|(k,n)| serde_json::json!({"name":format!("draft_bf16_k{k}_n{n}"),
+                "pointers":[{"name":"x"},{"name":"w"},{"name":"out"}], "scalars":[{"type":"int32"}],
+                "capacity_rows":TAP_ROWS, "scratch_bytes_at_capacity":{}, "geometry":{"width":k,"outputs":n,
+                    "output_dtype":"torch.bfloat16", "reduction":"ordered_k16", "tiles_by_rows":[[16,1,4,16,64,6]]}}))
+            .collect::<Vec<_>>();
+        fixture.register_programs(&library, &entries)?;
+        let manifest = snapshot.join("programs.json");
+        std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"programs":entries}))?)?;
+        let programs = library.programs()?.with_manifest(&manifest)?;
+        let matrices = DsparkMatrixPolicy::bf16_fc(GlmDraftRepresentation::Fp8Only);
+        let fc = format!("draft_bf16_k{}_n{}", 256, 256);
+        fixture.record_program_loads(&library)?;
+        device.run(|| preload_projections(&programs, &snapshot, matrices, 1))?;
+        assert_eq!(fixture.loaded_programs(&library, &entries)?, std::collections::BTreeSet::from([fc.clone()]),
+            "the preload links fc alone");
+        let expected = DsparkDrafter::arena_requests(&snapshot, matrices, device.id)?.remove(&device.id).unwrap();
+        let arena = DeviceWeightArena::new(device, WeightArenaLayout::new("test/ergo", expected.clone())?,
+            crate::shared::memory::TEST_ARENA)?;
+        let requested = RefCell::new(Vec::new());
+        fixture.record_program_loads(&library)?;
+        let drafter = device.run(|| {
+            let tensors = prefetch(&snapshot).join().map_err(|_| anyhow::anyhow!("prefetch panic"))??;
+            DsparkDrafter::load_storage_with(&library, &programs, crate::shared::speculation::dflash::TargetProjection::Native,
+                &snapshot, tensors, std::ptr::null_mut(), 1, 1, vec![0; 512], matrices, fp8_linear::Fp8Scales::Amax,
+                fp8_linear::Fp8Rows::W8a16, 64, GqaPlaneKvLayout::Bf16,
+                DraftStorage::Paged { context_limit: 64, window: Some(8) },
+                |id, name, bytes| { assert_eq!(id, device.id); requested.borrow_mut().push((name.to_owned(), bytes));
+                    arena.view(name, bytes) })
+        })?;
+        assert!(fixture.loaded_programs(&library, &entries)?.is_subset(&std::collections::BTreeSet::from([fc])),
+            "the load links nothing the preload did not");
+        assert_eq!(requested.into_inner(), expected, "runtime owners are the admitted requests");
+        assert!(matches!(drafter.fc, Matrix::Legacy(Weight::Bf16(_))), "fc stays BF16");
+        for layer in &drafter.layers {
+            for matrix in [&layer.qkv, &layer.o, &layer.gate_up, &layer.down] {
+                assert!(matches!(matrix, Matrix::Legacy(Weight::Fp8(_))), "body projections are FP8");
+            }
+        }
+        assert!(drafter.fp8_workspace.is_some() && drafter.representation == GlmDraftRepresentation::Fp8Only);
         Ok(())
     }
 

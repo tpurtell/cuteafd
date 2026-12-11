@@ -320,7 +320,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
                     layers,
                     unit.max(decode_rows),
                     [budget, budget],
-                    RtxSelectionPolicy::CanonicalDecode,
+                    RtxSelectionPolicy::CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16,
                 )?;
                 vec![Some(w0.execution()?), Some(w1.execution()?)]
             }

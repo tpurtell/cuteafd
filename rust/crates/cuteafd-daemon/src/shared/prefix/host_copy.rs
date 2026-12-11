@@ -190,6 +190,13 @@ impl PinnedMemory for HostCopyEngine<'_> {
 }
 
 impl CopyEngine for HostCopyEngine<'_> {
+    fn check_registered(&self, ranges: &[DeviceRange]) -> Result<()> {
+        match self {
+            Self::Cuda(engine) => engine.check_registered(ranges),
+            Self::Remote(engine) => engine.check_registered(ranges),
+        }
+    }
+
     fn d2h(&mut self, stream: Stream, src: DeviceRange, dst: HostRange) -> Result<()> {
         match self {
             Self::Cuda(engine) => engine.d2h(stream, src, dst),

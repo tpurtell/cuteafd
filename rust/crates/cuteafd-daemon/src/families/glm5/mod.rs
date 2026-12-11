@@ -2143,7 +2143,7 @@ impl Opened {
             let max_rows = args.prefill_rows.max(decode_rows);
             match local.format {
                 glm::GlmLocalFormat::Exl3 => ensure!(crate::shared::experts::rtx::exl3::Exl3Tp2::workspace_bytes_for(
-                    &local.package, self.cfg.hidden, max_rows)? as u64 == local.backend_workspace,
+                    &local.package, self.cfg.hidden, max_rows, crate::shared::experts::exl3::execution::Exl3Prefill::A16)? as u64 == local.backend_workspace,
                     "GLM EXL3 planner/runtime backend workspace mismatch"),
                 glm::GlmLocalFormat::Exlr8 => ensure!(
                     crate::shared::experts::rtx::exlr8::Exlr8RtxWeights::workspace_bytes_with_limit(
@@ -2457,7 +2457,7 @@ impl Opened {
                 let local = local.as_ref().context("TP2 local inventory")?;
                 let workspace = match local.format {
                     glm::GlmLocalFormat::Exl3 => crate::shared::experts::rtx::exl3::Exl3Tp2::workspace_bytes_for(
-                        &local.package, self.cfg.hidden, max_rows)?,
+                        &local.package, self.cfg.hidden, max_rows, crate::shared::experts::exl3::execution::Exl3Prefill::A16)?,
                     glm::GlmLocalFormat::Nvfp4 { .. } => crate::shared::experts::rtx::fp8moe::Fp8MoeTp2::plan(
                         self.catalog.fp8().context("NVFP4 tensors")?, &local.package, &range.clone().collect::<Vec<_>>(), 0, max_rows)?.workspace_bytes,
                     glm::GlmLocalFormat::Exlr8 => anyhow::bail!("EXLR8 experts require native dense planning"),
@@ -2567,10 +2567,10 @@ impl Opened {
             Ok(match local.format {
                 glm::GlmLocalFormat::Exl3 => crate::shared::experts::rtx::Tp2Weights::Exl3(match pushed {
                     Some(pushed) => Exl3Tp2::pushed_pair_weights(devices, &self.catalog, geometry,
-                        [&local.package; 2], range.collect(), max_rows, budgets, CanonicalDecode, pushed.into_iter().map(|r| r.exl3()).collect::<Result<Vec<_>>>()?
+                        [&local.package; 2], range.collect(), max_rows, budgets, CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16, pushed.into_iter().map(|r| r.exl3()).collect::<Result<Vec<_>>>()?
                             .try_into().map_err(|_| anyhow::anyhow!("two EXL3 coordinator GPUs"))?)?,
                     None => Exl3Tp2::load_pair_weights(devices, &self.catalog, geometry,
-                        [&local.package; 2], range.collect(), max_rows, budgets, CanonicalDecode)?,
+                        [&local.package; 2], range.collect(), max_rows, budgets, CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16)?,
                 }),
                 glm::GlmLocalFormat::Exlr8 => crate::shared::experts::rtx::Tp2Weights::Exlr8(
                     crate::shared::experts::rtx::exlr8::Exlr8RtxWeights::pushed_pair(devices,

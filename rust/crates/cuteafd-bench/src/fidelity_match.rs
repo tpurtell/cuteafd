@@ -33,6 +33,8 @@ pub const PUBLICATIONS: &[Publication] = &[
     Publication { root: dataset::ERGO_ROOT, siblings: &[dataset::ERGO_ROOT, "Amazon-FMR/Ergo"], revision: dataset::ERGO_REVISION, config: dataset::ERGO_CONFIG },
     Publication { root: dataset::INKLING2_MINI_ROOT, siblings: &[dataset::INKLING2_MINI_ROOT], revision: dataset::INKLING2_MINI_REVISION, config: dataset::INKLING2_MINI_CONFIG },
     Publication { root: "thinkingmachines/Inkling-2-Small-MXFP8", siblings: &["thinkingmachines/Inkling-2-Small-MXFP8", "thinkingmachines/Inkling-2-Small"], revision: dataset::INKLING2_REVISION, config: dataset::INKLING2_CONFIG },
+    // Official FP8 block-128 release; inclusionAI publishes no BF16 master.
+    Publication { root: dataset::LING3_ROOT, siblings: &[dataset::LING3_ROOT], revision: dataset::LING3_REVISION, config: dataset::LING3_CONFIG },
     // Official FP8 block-128 release; Mistral publishes no BF16 master.
     Publication { root: "mistralai/Mistral-Large-4-1T-A52B", siblings: &["mistralai/Mistral-Large-4-1T-A52B"], revision: dataset::MISTRAL_LARGE4_REVISION, config: dataset::MISTRAL_LARGE4_CONFIG },
     Publication { root: "stepfun-ai/Step-5-Preview-BF16", siblings: &["stepfun-ai/Step-5-Preview-BF16", "stepfun-ai/Step-5-Preview", "stepfun-ai/Step-5-Preview-NVFP4"], revision: dataset::STEP5_REVISION, config: dataset::STEP5_CONFIG },
@@ -59,6 +61,7 @@ pub const OFFICIAL_ROOTS: &[(&str, &[&str])] = &[
     ("tencent/Hy4", &["tencent/Hy4", "tencent/Hy4-FP8"]),
     (dataset::ERNIE55_FLASH_ROOT, &[dataset::ERNIE55_FLASH_ROOT, "baidu/ERNIE-5.5-Flash-Preview-FP8", "baidu/ERNIE-5.5-Flash-Preview"]),
     (dataset::ERGO_ROOT, &[dataset::ERGO_ROOT, "Amazon-FMR/Ergo"]),
+    (dataset::LING3_ROOT, &[dataset::LING3_ROOT]),
     (dataset::INKLING2_MINI_ROOT, &[dataset::INKLING2_MINI_ROOT]),
     ("thinkingmachines/Inkling-2-Small-MXFP8", &["thinkingmachines/Inkling-2-Small-MXFP8", "thinkingmachines/Inkling-2-Small"]),
 ];
@@ -72,7 +75,7 @@ pub fn official(model: &str) -> Option<&'static Publication> {
     PUBLICATIONS.iter().find(|p| p.siblings.contains(&model))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resolution {
     pub reference_match: String,
     pub reference_root: String,
@@ -325,6 +328,28 @@ mod tests {
         // quantized base_model card must establish ancestry when it exists.
         assert!(resolve_in("wrldsuksgo2mars/Ergo-EXL3-K4-MC", None, tmp.path()).is_err());
         assert!(resolve_in("someone/Ergo-MXFP4", None, tmp.path()).is_err());
+    }
+
+    #[test]
+    fn ling3_pinned_publication_maps_official_root_and_its_quants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dataset::LING3_ROOT;
+        let selection = resolve_in(root, None, tmp.path()).unwrap();
+        assert_eq!(selection.reference_match, "name");
+        assert_eq!((selection.reference_root.as_str(), selection.revision.as_str(), selection.config.as_str()),
+            (root, dataset::LING3_REVISION, dataset::LING3_CONFIG));
+        assert_eq!(official_root(root), Some(root));
+        assert_eq!(dataset::named_publication(root), Some((dataset::LING3_REVISION, dataset::LING3_CONFIG)));
+        let model = "test/ling3-exl3-k4";
+        let quant = add(tmp.path(), model, &format!("base_model: {root}\nbase_model_relation: quantized"));
+        let reference = resolve_in(model, Some(&quant), tmp.path()).unwrap();
+        assert_eq!(reference.reference_match, "base_model");
+        assert_eq!((reference.reference_root.as_str(), reference.revision.as_str(), reference.config.as_str()),
+            (root, dataset::LING3_REVISION, dataset::LING3_CONFIG));
+        assert_eq!(reference.resolved_chain, vec![vec![model.to_string(), root.to_string()]]);
+        // A name alone is not ancestry: an unpublished quant needs its quantized base_model card.
+        assert!(official_root("inclusionAI/Ling-3.2-flash-unverified").is_none());
+        assert!(resolve_in("someone/Ling-3.2-flash-EXL3-K4", None, tmp.path()).is_err());
     }
 
     #[test]

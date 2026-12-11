@@ -276,7 +276,7 @@ fn mini_pre_weight_sample_is_one_owner_and_admits_the_forecast_plan() -> anyhow:
 }
 
 #[test]
-fn inkling_bms_private_full_solver_mini() -> anyhow::Result<()> {
+fn mini_bms_opt_in_full_solver() -> anyhow::Result<()> {
     use crate::families::inkling2::{bms_plan,draft::prefix_mark_slots};
     use crate::families::inkling2_mini::admission::{self, Coordinator, FactsRequest, SelectedWeights};
     use crate::placement::families::inkling2_mini as shared;
@@ -285,7 +285,6 @@ fn inkling_bms_private_full_solver_mini() -> anyhow::Result<()> {
     let (cfg,dir,checkpoint)=mini_test_checkpoint()?;
     let input=PlanInput::open(dir.path())?;
     let manifest=bms_plan::test_manifest()?;
-    let revision=bms_plan::pinned_revision()?;
     let shape=PrefillShape {rows:256,waves:1};
     for global in [L::I4m,L::I8I4m] {
         let request=FactsRequest {
@@ -294,167 +293,276 @@ fn inkling_bms_private_full_solver_mini() -> anyhow::Result<()> {
             drafter:None,dflash:None,manifest_path:None,manifest:Some(manifest.clone()),
             coordinator:Coordinator::Planned {card:crate::placement::CoordinatorCard::planned(96<<30,None)},
             prefill:shape,decode_graphs:false,decode_rows:64,context_tokens:4096,pool_tokens:Some(8192),target_pool_tokens:None,
-            sequences:4,host:(512<<30,480<<30),host_cache_bytes:Some(512<<20),prefix_entries:8,prefix_mark_budget:2<<30,
+            sequences:4,host:(512<<30,480<<30),host_cache_bytes:Some(0),prefix_entries:8,prefix_mark_budget:2<<30,
             head:crate::plan::layout::LayoutOptions::default().bf16_target_head,expert_usage:false,
             resident_weight_limit:crate::placement::ResidentWeights(u64::MAX),
         };
         let weights=||SelectedWeights::new(&checkpoint,&cfg,false);
-        assert!(admission::gather_with_weights(&request,weights()?).is_err());
-        let prepared=admission::gather_bms_with_weights(&request,weights()?,&revision)?;
-        let candidate=prepared.prototype();
-        let geom=cuteafd_core::prefix::HostCacheGeometry {unit_rows:64,page_bytes:candidate.host_page_bytes,
-            mark_bytes:candidate.host_mark_bytes,draft_bytes:0,draft_page_bytes:0};
-        let quota=geom.resolve(request.host_cache_bytes,4096,4,512<<30,geom.chunk_bytes()).unwrap();
-        assert_eq!(prepared.inputs().host_prefix.quota_bytes,quota);
-        assert_eq!(prepared.inputs().prefix_mark_slots,prefix_mark_slots(4,8,candidate.mark_budget_bytes,0,2<<30,true)?);
-        let req=shared::request(prepared.inputs().context,Some(8192),prepared.inputs().routed.len(),shape,
-            Operation::Serving,prepared.inputs().resident_weight_limit);
+        let mut refused = FactsRequest { host_cache_bytes: Some(9*(256<<20)), ..request };
+        assert!(admission::gather_with_weights(&refused,weights()?).is_err());
+        refused.host_cache_bytes = Some(0);
+        refused.decode_graphs = true;
+        assert!(admission::gather_with_weights(&refused,weights()?).is_err());
+        refused.decode_graphs = false;
+        let prepared=admission::gather_with_weights(&refused,weights()?)?;
+        assert_eq!(prepared.host_prefix.quota_bytes,0);
+        let req=shared::request(prepared.context,Some(8192),prepared.routed.len(),shape,
+            Operation::Serving,prepared.resident_weight_limit);
         let contract=prepared.prepare(&req)?;
+        let solved=cuteafd_core::memory_policy::MemoryPolicy { gpu_reserve: Some(0), ..Default::default() }
+            .scoped(|| prepared.admit(req))?;
+        let candidate=solved.bms_candidate().unwrap();
+        assert_eq!(prepared.prefix_mark_slots,prefix_mark_slots(4,8,candidate.mark_budget_bytes,0,2<<30,false)?);
         let page=candidate.ranks[0].bms.geometry.page.stride() as u64;
         let component=contract.components.iter().find(|c|matches!(&c.kind,ComponentKind::Allocation {template,..}
             if template.id=="inkling2_mini.kv.5.0.records")).unwrap();
         assert_eq!(component.bytes.at(97)?,crate::placement::planner::sm120_request_backing(97*page)?);
-        let solved=prepared.admit(req)?;
-        solved.candidate().validate_solved(solved.solved())?;
-        let mut bad=solved.solved().clone();
+        candidate.validate_solved(&solved.solved)?;
+        let plan = &solved.solved;
+        let slabs = plan.facts.allowances.iter().filter(|owner|
+            owner.source.starts_with("inkling2_mini/driver-stream-slabs/gpu0")).collect::<Vec<_>>();
+        assert_eq!(slabs.len(), 1);
+        assert_eq!(slabs[0].bytes, 2 << 20);
+        assert!(slabs[0].source.contains("serve 4"));
+        assert!(!plan.facts.allocations.iter().any(|a| a.id.starts_with("host.prefix.")));
+        assert!(!plan.facts.driver_page_tables.iter().any(|m| m.backing.starts_with("host.prefix.")));
+        cuteafd_core::memory_policy::MemoryPolicy { gpu_reserve: Some(0), ..Default::default() }
+            .scoped(|| crate::placement::reserve::log_plan(plan, "inkling2_mini"));
+        let report = cuteafd_ffi::memory_ledger::fault::inputs();
+        assert_eq!(report["family"], "inkling2_mini");
+        assert_eq!(report["kv_geometry"]["pages"], plan.pool_tokens / 64);
+        assert_eq!(report["kv_geometry"]["tokens_per_page"], 64);
+        let domains = report["memory_dashboard_plan"]["domains"].as_array().unwrap();
+        let items = domains.iter().flat_map(|domain| domain["items"].as_array().unwrap()).collect::<Vec<_>>();
+        assert_eq!(items.iter().filter(|item| item["group"].as_str().is_some_and(|name|
+            name.starts_with("inkling2_mini/driver-stream-slabs/gpu0"))).count(), 1);
+        let mut bad=solved.solved.clone();
         bad.facts.allocations.retain(|a|a.id!="inkling2_mini.cache.0.bms_seal_list.upload");
-        assert!(solved.candidate().validate_solved(&bad).is_err());
-        assert_eq!(solved.solved().pool_tokens,8192);
+        assert!(candidate.validate_solved(&bad).is_err());
+        assert_eq!(solved.solved.pool_tokens,8192);
     }
     Ok(())
 }
 
-/// Private G9 sizing preflight only: actual checkpoint headers and immutable
-/// staged native metadata, fixed budgets, no driver, host allocation or model run.
 #[test]
-#[ignore = "requires CUTEAFD_INKLING_G9_SNAPSHOT and CUTEAFD_INKLING_G9_PROGRAMS"]
-fn inkling_bms_private_actual_mini_host_prefix_owners() -> anyhow::Result<()> {
-    use anyhow::{ensure, Context};
-    use crate::families::inkling2::{bms_plan, draft::prefix_mark_slots};
-    use crate::families::inkling2_mini::admission::{self, Coordinator, FactsRequest, SelectedWeights};
-    use crate::placement::families::inkling2_mini as shared;
-    use crate::placement::planner::{Location, Operation, PrefillShape, ResolvedPlan, serving::{HostPrefixOwners, ServingOwners}};
-    use cuteafd_core::{GqaRowServingLayout as L, prefix::HostCacheGeometry};
-    use sha2::{Digest, Sha256};
+fn mini_opt_in_refusals_are_typed() -> anyhow::Result<()> {
+    use crate::families::inkling2_mini::admission::require_bms_options as check;
+    use crate::placement::planner::PrefillShape;
+    use crate::plan::MediaMode;
+    use cuteafd_core::{GqaRowServingLayout as L,GqaPlaneKvLayout as D,BmsEngineNotWired,BmsError};
+    let p=PrefillShape {rows:64,waves:1};
+    for kv in [L::I4m,L::I8I4m] {
+        assert!(check(kv,L::I8,false,MediaMode::Off,None,false,Some(0),64,p)?.is_some());
+        assert!(check(kv,L::I8,false,MediaMode::Off,Some(D::Fp8),false,Some(0),64,p)?.is_some());
+        for err in [
+            check(kv,L::I8,true,MediaMode::Off,None,false,Some(0),64,p).unwrap_err(),
+            check(kv,L::I8,false,MediaMode::Off,None,false,None,64,p).unwrap_err(),
+            check(kv,L::I8,false,MediaMode::Off,None,true,Some(0),64,p).unwrap_err(),
+            check(kv,L::I8,false,MediaMode::Off,Some(D::Bf16),false,Some(0),64,p).unwrap_err(),
+            check(kv,L::Bf16,false,MediaMode::Off,None,false,Some(0),64,p).unwrap_err(),
+            check(kv,L::I8,false,MediaMode::Off,None,false,Some(0),64,PrefillShape {rows:64,waves:2}).unwrap_err(),
+        ] { assert!(err.downcast_ref::<BmsEngineNotWired>().is_some(),"{err:#}"); }
+        assert_eq!(check(kv,L::I8,false,MediaMode::Off,None,false,Some(0),128,p).unwrap_err()
+            .downcast_ref::<BmsError>(),Some(&BmsError::DecodeRows(128)));
+    }
+    Ok(())
+}
 
-    let path = |name| -> anyhow::Result<std::path::PathBuf> {
-        Ok(std::env::var_os(name).with_context(|| format!("missing {name}"))?.into())
-    };
-    let snapshot = path("CUTEAFD_INKLING_G9_SNAPSHOT")?;
-    let manifest_path = path("CUTEAFD_INKLING_G9_PROGRAMS")?;
-    let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
-    // Immutable Mini own-text native checkpoint identity and Batch3 manifest.
-    assert_eq!(snapshot.file_name().and_then(|n| n.to_str()), Some("7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6"));
-    assert_eq!(digest(&std::fs::read(snapshot.join("config.json"))?), "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2");
-    assert_eq!(digest(&std::fs::read(snapshot.join("tokenizer.json"))?), "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6");
-    let bytes = std::fs::read(manifest_path)?;
-    assert_eq!(digest(&bytes), "451182ad2b52e9da5e68f032bb4a27af2e3e79522d02bba2d3fe76ce5d119886");
-    let manifest = std::sync::Arc::new(serde_json::from_slice::<serde_json::Value>(&bytes)?);
-    let revision = bms_plan::pinned_revision()?;
-    assert_eq!(revision, "32c99937849040ce89c5b7dacd3b4258fbd44c93");
-    assert_eq!(manifest["sparkinfer_revision"].as_str(), Some(revision.as_str()));
+#[test]
+fn mini_ordinary_host_mapping_admission_is_unchanged() -> anyhow::Result<()> {
+    use crate::families::inkling2_mini::admission::{gather,Coordinator,FactsRequest};
+    use crate::placement::families::inkling2_mini as shared;
+    use crate::placement::planner::{Operation,PrefillShape};
+    let (cfg,dir,checkpoint)=mini_test_checkpoint()?;
+    let input=PlanInput::open(dir.path())?;
+    let shape=PrefillShape {rows:256,waves:1};
+    let facts=gather(&FactsRequest {
+        vision:crate::plan::MediaMode::Off,vision_replicas:1,media_cache_bytes:None,
+        checkpoint:&checkpoint,catalog:input.expert_catalog()?,cfg:&cfg,
+        kv_format:cuteafd_core::GqaRowServingLayout::I8,swa_format:cuteafd_core::GqaRowServingLayout::I8,
+        drafter:None,dflash:None,manifest_path:None,manifest:None,
+        coordinator:Coordinator::Planned {card:crate::placement::CoordinatorCard::planned(96<<30,None)},
+        prefill:shape,decode_graphs:false,decode_rows:64,context_tokens:4096,pool_tokens:Some(8192),
+        target_pool_tokens:None,sequences:4,host:(512<<30,480<<30),
+        host_cache_bytes:Some(9*(256<<20)),prefix_entries:8,prefix_mark_budget:2<<30,
+        head:crate::plan::layout::LayoutOptions::default().bf16_target_head,expert_usage:false,
+        resident_weight_limit:crate::placement::ResidentWeights(u64::MAX),
+    })?;
+    let req=shared::request(facts.context,Some(8192),facts.routed.len(),shape,
+        Operation::Serving,facts.resident_weight_limit);
+    let admitted=cuteafd_core::memory_policy::MemoryPolicy {gpu_reserve:Some(0),..Default::default()}
+        .scoped(||facts.admit(req))?;
+    assert!(admitted.bms_candidate().is_none());
+    let plan=&admitted.solved;
+    let prefix:Vec<_>=plan.facts.allocations.iter().filter(|a|a.id.starts_with("host.prefix.")).collect();
+    assert_eq!(prefix.len(),9);
+    let maps:Vec<_>=plan.facts.driver_page_tables.iter().filter(|m|m.backing.starts_with("host.prefix.")).collect();
+    assert_eq!(maps.len(),prefix.len());
+    for backing in prefix {
+        let matched:Vec<_>=maps.iter().filter(|row|row.backing==backing.id).collect();
+        assert_eq!(matched.len(),1);
+        assert_eq!(matched[0].mapped_bytes,backing.bytes);
+        assert_eq!(matched[0].bytes(),(256<<20)/512);
+    }
+    assert_eq!(maps.iter().map(|row|row.bytes()).sum::<u64>(),4_718_592);
+    Ok(())
+}
+
+/// CPU-only actual bundled checkpoint header/manifest, fixed injected budgets.
+/// No DSO, CUDA, payload fetch or private BMS activation.
+#[test]
+#[ignore = "requires CUTEAFD_MINI_G8_SNAPSHOT and CUTEAFD_MINI_G8_PROGRAMS"]
+fn mini_actual_bundled_draft_pinned_uploads_are_admitted_once() -> anyhow::Result<()> {
+    use crate::families::inkling2::draft::Selection;
+    use crate::families::inkling2_mini::admission::{gather, Coordinator, FactsRequest};
+    use crate::formats::block_dspark::recurrent::runtime::ORDERED_UPLOAD_PLANES;
+    use crate::placement::families::inkling2_mini as shared;
+    use crate::placement::planner::{Operation, PrefillShape, Location, Lifetime, Phase};
+    use cuteafd_core::{GqaRowServingLayout, GqaPlaneKvLayout};
+    let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_MINI_G8_SNAPSHOT")?);
+    let manifest_path = std::path::PathBuf::from(std::env::var("CUTEAFD_MINI_G8_PROGRAMS")?);
+    let manifest = std::sync::Arc::new(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&manifest_path)?)?);
+    assert_eq!(manifest["sparkinfer_revision"], crate::families::inkling2::bms_plan::pinned_revision()?);
     let input = PlanInput::open(&snapshot)?;
     let checkpoint = input.checkpoint();
     let cfg = crate::families::inkling2_mini::Inkling2MiniConfig::from_hf(&checkpoint.config)?;
-    let catalog = input.expert_catalog()?;
-    let shape = PrefillShape { rows: 64, waves: 1 };
-
-    // An explicit host cache quota can legally buy zero complete snapshots in
-    // the ordinary planner. This *qualification fixture* refuses such a quota,
-    // and validates the actual selected slab allocations, not just a total.
-    let require_complete_host_snapshot = |geom: HostCacheGeometry, owners: HostPrefixOwners,
-        context: u64, solved: &ResolvedPlan| -> anyhow::Result<()> {
-        ensure!(owners.chunk_bytes > 0 && geom.conversations(owners.quota_bytes, context, owners.chunk_bytes) > 0,
-            "private G9 quota cannot hold one complete prefix snapshot");
-        let expected = owners.allocations("host.prefix", ServingOwners::LIFETIME)?;
-        let selected = solved.facts.allocations.iter().filter(|a| a.id.starts_with("host.prefix.")).collect::<Vec<_>>();
-        ensure!(selected.len() == expected.len(), "private G9 host slab count differs");
-        for e in &expected {
-            let mut entries = selected.iter().filter(|a| a.id == e.id);
-            let got = entries.next().context("private G9 host slab missing")?;
-            ensure!(entries.next().is_none() && got.bytes == e.bytes && got.location == Location::PINNED
-                && got.lifetime == e.lifetime && got.category == e.category && got.view.is_none(),
-                "private G9 host slab differs: {}", e.id);
+    let prefill = PrefillShape { rows: 64, waves: 1 };
+    for global in [GqaRowServingLayout::I8,GqaRowServingLayout::I4m,GqaRowServingLayout::I8I4m] {
+    let facts = gather(&FactsRequest {
+        checkpoint, catalog: input.expert_catalog()?, cfg: &cfg,
+        vision: crate::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None,
+        kv_format: global, swa_format: GqaRowServingLayout::I8,
+        drafter: Some(Selection { kv_cache: GqaPlaneKvLayout::Fp8, sms: 188 }), dflash: None,
+        manifest_path: Some(&manifest_path), manifest: Some(manifest.clone()),
+        coordinator: Coordinator::Planned { card: crate::placement::CoordinatorCard::planned(96<<30,None) },
+        prefill, decode_graphs: false, decode_rows: 64, context_tokens: 2048, pool_tokens: Some(8192),
+        target_pool_tokens: None, sequences: 4, host:(512<<30,480<<30),
+        host_cache_bytes: Some(0), prefix_entries: 8, prefix_mark_budget: 2<<30,
+        head: crate::plan::layout::LayoutOptions::default().bf16_target_head, expert_usage: false,
+        resident_weight_limit: crate::placement::ResidentWeights(u64::MAX),
+    }).map_err(|r| anyhow::anyhow!("{}: {}", r.what,r.how))?;
+    let draft = &facts.drafter.as_ref().unwrap().layout;
+    assert_eq!(draft.config.transformer.block, 8);
+    let rank = &draft.runtime[0];
+    let mut expected = std::collections::BTreeMap::new();
+    for (name, bytes) in &rank.buffers {
+        if ORDERED_UPLOAD_PLANES.contains(&name.as_str()) || name == "rotary.frequencies" {
+            expected.insert(format!("rank.{name}"), *bytes as u64);
         }
-        Ok(())
-    };
+    }
+    assert_eq!(expected.len(), 7);
+    expected.insert("rank.derived.fuse_alpha".into(), 32);
+    expected.insert("verify.table".into(), 64*12);
+    assert!(facts.prefix_mark_slots > 0);
+    for mark in 0..facts.prefix_mark_slots {
+        expected.insert(format!("mark.{mark}.header"), 16);
+    }
+    let req = shared::request(facts.context, Some(8192), facts.routed.len(), prefill, Operation::Serving, facts.resident_weight_limit);
+    let solved = cuteafd_core::memory_policy::MemoryPolicy { gpu_reserve: Some(0), ..Default::default() }
+        .scoped(|| facts.admit(req))?;
+    if let Some(candidate)=solved.bms_candidate() {
+        candidate.validate_solved(&solved.solved)?;
+        let rank=&candidate.ranks[0];
+        let cache=rank.mini_cache_layout(&cfg)?;
+        assert_eq!(cache.global_slots.len(),8);
+        assert_eq!(cache.page_bytes,64*rank.bms.geometry.page.record+4*rank.bms.geometry.page.header);
+        assert_eq!(cache.sequence_bytes,rank.base_mark_bytes+rank.bms.staging.slot_bytes()?);
+    }
+    assert_eq!(solved.bms_candidate().is_some(),global.bms_layout().is_some());
+    let solved=solved.solved;
+    assert_eq!(solved.pool_tokens, 8192);
+    let pins = solved.facts.allocations.iter().filter(|a| a.id.starts_with("inkling2_mini.draft.pinned.")).collect::<Vec<_>>();
+    assert_eq!(pins.len(), expected.len());
+    for pin in pins {
+        let key = pin.id.strip_prefix("inkling2_mini.draft.pinned.").unwrap();
+        assert_eq!(expected.remove(key), Some(pin.bytes));
+        assert_eq!(pin.location, Location::PINNED);
+        assert_eq!(pin.lifetime, Lifetime { first: Phase::DraftLoad, last: Phase::Growth });
+        let mapping = solved.facts.driver_page_tables.iter().filter(|m| m.backing == pin.id).collect::<Vec<_>>();
+        assert_eq!(mapping.len(), 1);
+        assert_eq!(mapping[0].mapped_bytes, pin.bytes);
+    }
+    assert!(expected.is_empty());
+    }
+    Ok(())
+}
 
-    for format in [L::I4m, L::I8I4m] {
-        let request = |quota| FactsRequest {
-            vision: crate::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None,
-            checkpoint, catalog, cfg: &cfg, kv_format: format, swa_format: L::I8,
-            drafter: None, dflash: None, manifest_path: None, manifest: Some(manifest.clone()),
-            coordinator: Coordinator::Planned { card: crate::placement::CoordinatorCard::planned(96<<30,None) },
-            prefill: shape, decode_graphs: false, decode_rows: 64, context_tokens: 8192,
-            pool_tokens: Some(8192), target_pool_tokens: None, sequences: 4,
-            host: (512<<30, 480<<30), host_cache_bytes: quota, prefix_entries: 8, prefix_mark_budget: 2<<30,
-            head: crate::plan::layout::LayoutOptions::default().bf16_target_head, expert_usage: false,
-            resident_weight_limit: crate::placement::ResidentWeights(u64::MAX),
-        };
-        let weights = || SelectedWeights::new(checkpoint, &cfg, false);
-        assert!(admission::gather_with_weights(&request(None), weights()?).is_err());
-        let prepared = admission::gather_bms_with_weights(&request(None), weights()?, &revision)?;
-        let admitted_context = prepared.inputs().context.maximum;
-        assert_eq!(admitted_context, 8192);
-        let host = prepared.inputs().host_prefix;
-        let req = shared::request(prepared.inputs().context, Some(8192), prepared.inputs().routed.len(), shape,
-            Operation::Serving, prepared.inputs().resident_weight_limit);
-        let solved = prepared.admit(req)?;
-        let candidate = solved.candidate();
-        candidate.validate_solved(solved.solved())?;
-        let rank = &candidate.ranks[0];
-        let cache = rank.mini_cache_layout(&cfg)?;
-        assert_eq!(candidate.ranks.len(), 1);
-        assert_eq!(cache.global_slots.len(), 8);
-        let page = rank.bms.geometry.page;
-        assert!(page.header > 0);
-        assert_eq!(page.headers(), 4);
-        assert_eq!(cache.page_bytes, 64 * page.record + 4 * page.header);
-        let page_bytes = (cache.global_slots.len() * cache.page_bytes) as u64;
-        let staging = rank.bms.staging.slot_bytes()?;
-        assert_eq!(cache.sequence_bytes, rank.base_mark_bytes + staging);
-        assert_eq!(rank.mark_offset, rank.base_mark_bytes);
-        assert_eq!(candidate.host_page_bytes, page_bytes);
-        assert_eq!(candidate.host_mark_bytes, cache.sequence_bytes as u64);
-        assert_eq!(candidate.mark_budget_bytes, candidate.host_mark_bytes); // TP1, no replication
-        let geom = HostCacheGeometry { unit_rows: 64, page_bytes,
-            mark_bytes: cache.sequence_bytes as u64, draft_bytes: 0, draft_page_bytes: 0 };
-        assert_eq!(host.quota_bytes, geom.resolve(None, admitted_context, 4, 512<<30, geom.chunk_bytes()).unwrap());
-        assert_eq!(host.chunk_bytes, geom.chunk_bytes());
-        let marks = prefix_mark_slots(4, 8, candidate.mark_budget_bytes, 0, 2<<30, true)?;
-        assert_eq!(rank.shape.mark_slots, marks);
-        let find = |id: &str| -> anyhow::Result<_> {
-            let mut rows = solved.solved().facts.allocations.iter().filter(|a| a.id == id);
-            let a = rows.next().context("private G9 owner missing")?;
-            ensure!(rows.next().is_none() && a.view.is_none(), "private G9 duplicate or aliased owner {id}");
-            Ok(a)
-        };
-        for slot in &cache.global_slots {
-            let a = find(&format!("inkling2_mini.kv.{slot}.0.records"))?;
-            assert_eq!((a.location, a.bytes), (Location::coordinator(0),
-                crate::placement::planner::sm120_request_backing((cache.page_bytes * cache.pool_pages) as u64)?));
+/// Explicit offline replay of real header inventory + installed manifest, with
+/// recorded fixed memory inputs; no live GPU inventory or data/weight load.
+#[test]
+#[ignore = "requires the separately supplied Mini/DFlash2 snapshots and PROGRAMS manifest"]
+fn mini_dflash_real_headers_fixed_budget() -> anyhow::Result<()> {
+    use crate::placement::planner::serving::{BlasHead, BLAS_INITIALIZATION_OWNER, CUBLAS_HANDLE_OWNER};
+    use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
+    use std::path::PathBuf;
+
+    let target = PathBuf::from(std::env::var("CUTEAFD_MINI526_TARGET")?);
+    let draft = PathBuf::from(std::env::var("CUTEAFD_MINI526_DFLASH")?);
+    let manifest = PathBuf::from(std::env::var("CUTEAFD_MINI526_PROGRAMS")?);
+    // Fixed, recorded inputs from the #9968 dry-run (not a live capacity probe).
+    let gpu_bytes = 101_973_491_712;
+    let host = (197_356_064_768, 163_934_642_176);
+    let input = PlanInput::open(&target)?;
+    for (head, dflash) in [
+        (BlasHead::TensorLt, false),
+        (BlasHead::TensorLt, true),
+        (BlasHead::Gemm, true),
+    ] {
+        let mut opts = PlanOptions::default();
+        opts.placement = ExpertPlacement::Local;
+        opts.vision = crate::plan::MediaMode::Off;
+        opts.audio = crate::plan::MediaMode::Off;
+        opts.decode_rows = Some(64);
+        opts.coordinator_gpu_budget_bytes = gpu_bytes;
+        opts.coordinator_budget_bytes = gpu_bytes;
+        opts.inventory_host_memory = Some(host);
+        opts.inventory_workspace_manifest = Some(manifest.clone());
+        opts.mapped_scale_host_budget_bytes = Some(host.1);
+
+        let mut layout = crate::plan::layout::LayoutOptions::default();
+        layout.rtx_bytes = vec![gpu_bytes];
+        layout.physical_sms = Some(188);
+        layout.host_memory = Some(host);
+        layout.concurrency = 64;
+        layout.decode_rows = 64;
+        layout.prefill_rows = 4096;
+        layout.prefill_unit_rows = Some(4096);
+        layout.prefill_waves = 1;
+        layout.context_tokens = 1_048_576;
+        layout.pool_tokens = None;
+        layout.target_pool_tokens = Some(2_097_152);
+        layout.inkling_kv = GqaRowServingLayout::I8;
+        layout.inkling_swa_kv = GqaRowServingLayout::I8;
+        layout.draft_kv_cache = GqaPlaneKvLayout::Fp8;
+        layout.inkling_dspark = false;
+        layout.inkling_mini_dflash = dflash.then(|| draft.clone());
+        layout.decode_graphs = true;
+        layout.workspace_manifest = Some(manifest.clone());
+        layout.bf16_target_head = head;
+        layout.weight_budget_bytes = gpu_bytes;
+        opts.layout = Some(layout);
+
+        let report = input.plan(&opts)?;
+        assert!(report.fits && report.placement_supported, "{head:?} {dflash}: {:?}", report.hints);
+        let layout = report.memory_layout.as_ref().expect("TP1 planner layout");
+        let ledger = report.phase_ledger.as_ref().expect("solved phase ledger");
+        assert_eq!(layout.devices.len(), 1);
+        assert!(layout.pool_tokens >= 2_097_152);
+        let items = &layout.devices[0].items;
+        let init = items.iter().filter(|i| i.group.starts_with(BLAS_INITIALIZATION_OWNER)).collect::<Vec<_>>();
+        let handles = items.iter().filter(|i| i.group.starts_with(CUBLAS_HANDLE_OWNER)).collect::<Vec<_>>();
+        assert_eq!(init.len(), 1);
+        assert_eq!(init[0].bytes, 2 << 20);
+        let expected = usize::from(dflash || head.gemm());
+        assert_eq!(handles.len(), expected);
+        assert_eq!(handles.iter().map(|i| i.bytes).sum::<u64>(), (expected as u64) * (64 << 20));
+        for phase in &ledger.phases {
+            assert!(phase.owned + phase.opaque <= phase.available, "{phase:?}");
         }
-        assert_eq!(find("inkling2_mini.cache.0.marks")?.bytes, (cache.sequence_bytes * marks) as u64);
-        assert_eq!(find("inkling2_mini.cache.0.bms_staging")?.bytes, (staging * rank.shape.sequences) as u64);
-        assert_eq!(find("inkling2_mini.cache.0.bms_seal_list.upload")?.location, Location::PINNED);
-        require_complete_host_snapshot(geom, host, admitted_context, solved.solved())?;
-
-        let mut bad = solved.solved().clone();
-        let slab = bad.facts.allocations.iter_mut().find(|a| a.id == "host.prefix.0").unwrap();
-        slab.bytes -= 1;
-        assert!(require_complete_host_snapshot(geom, host, admitted_context, &bad).unwrap_err().to_string().contains("host slab differs"));
-        let mut bad = solved.solved().clone();
-        let marks = bad.facts.allocations.iter_mut().find(|a| a.id == "inkling2_mini.cache.0.marks").unwrap();
-        marks.bytes -= staging as u64;
-        assert!(candidate.validate_solved(&bad).is_err());
-        let short = admission::gather_bms_with_weights(&request(Some(page_bytes - 1)), weights()?, &revision)?;
-        assert_eq!(geom.conversations(short.inputs().host_prefix.quota_bytes, admitted_context,
-            short.inputs().host_prefix.chunk_bytes), 0);
-        assert!(require_complete_host_snapshot(geom, short.inputs().host_prefix, admitted_context, solved.solved())
-            .unwrap_err().to_string().contains("cannot hold one complete prefix snapshot"));
-        eprintln!("Mini {format:?}: pages={} page={} mark={} staging/slot={} marks={} host quota={} chunk={} complete contexts={}",
-            cache.pool_pages, page_bytes, geom.mark_bytes, staging, rank.shape.mark_slots, host.quota_bytes, host.chunk_bytes,
-            geom.conversations(host.quota_bytes, admitted_context, host.chunk_bytes));
+        println!("CPU_SIMULATED_CAPACITY head={head:?} dflash={dflash} pool={} context={} host={} init={} handles={} min_margin={}",
+            layout.pool_tokens, ledger.served_context_tokens, report.host_budget_bytes,
+            init[0].bytes, handles.iter().map(|i| i.bytes).sum::<u64>(),
+            ledger.phases.iter().map(|p| p.available - p.owned - p.opaque).min().unwrap());
     }
     Ok(())
 }

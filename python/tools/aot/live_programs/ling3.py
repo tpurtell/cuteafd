@@ -12,9 +12,13 @@ already in the worklist from ``export_b12x_ling3_aot``:
   strictly ``m64`` only; ``dense_mla_extend`` stays exact-row);
 - ``ling3_mla_bms_latent`` (64-row cap; ``bms_open_write``/``bms_seal``/``bms_seal_from`` stay
   exact-row);
-- ``{ling3,ling32}_bf16_projection_k4096_n{64,32}`` (KDA ``b_proj`` and MLA/MTP ``g_proj``);
+- ``{ling3,ling32}_bf16_projection_k4096_n{64,32}`` (KDA ``b_proj`` and MLA/MTP ``g_proj``) and
+  ``{ling3,ling32}_bf16_projection_k4096_n512_f32[_comp]`` (F32 router logits);
+- ``{ling3,ling32}_swiglu_split_i*``, ``post_silu_split_w*_c10`` and ``rmsnorm_h4096``
+  (coordinator FFN glue, 128-row twins);
 - Ling's decode-capacity ``native_attention`` block-128 FP8 projections (``m64`` and ``m128``
-  for ``qkv_a``, ``q_b``, ``qkv``, ``fg``, ``o_proj``/``dense``).
+  for ``qkv_a``, ``q_b``, ``qkv``, ``fg``, ``o_proj``/``dense`` and the dense/shared FFN
+  gate, up and down).
 
 A twin keeps the exact program's operands plus a trailing ``live_rows_ptr``, its scalars,
 and geometry plus ``live_rows: true`` while never mutating any existing family's worklist.
@@ -33,7 +37,16 @@ BMS_MAX_DECODE_ROWS = 64
 WIDE_DECODE_ROWS = 128
 
 # Native Ling ops that support a trailing device ``live_rows_ptr``.
-ALWAYS_LIVE_OPS = frozenset({"mla_rank_norm_pack", "mla_bms_latent", "bf16_projection"})
+ALWAYS_LIVE_OPS = frozenset({
+    "mla_rank_norm_pack",
+    "mla_bms_latent",
+    "bf16_projection",
+    "swiglu_split",
+    "post_silu_split",
+    "rmsnorm",
+})
+# Row-agnostic exact programs whose twins serve the wide 128-row decode bucket.
+WIDE_LIVE_OPS = frozenset({"bf16_projection", "swiglu_split", "post_silu_split", "rmsnorm"})
 DECODE_ONLY_OPS = frozenset({
     "kda_core",
     "mla_q_absorb_fp8",
@@ -47,6 +60,7 @@ EXACT_ONLY_OPS = frozenset({
     "mla_bms_open_write",
     "mla_bms_seal",
     "mla_bms_seal_from",
+    "expert_input_quant",
 })
 
 
@@ -76,7 +90,7 @@ def _live_capacity(op: str, params: dict[str, Any]) -> int:
         return BMS_MAX_DECODE_ROWS
     if op == "mla_rank_norm_pack":
         return BMS_MAX_DECODE_ROWS if params.get("bms") else WIDE_DECODE_ROWS
-    if op == "bf16_projection":
+    if op in WIDE_LIVE_OPS:
         return WIDE_DECODE_ROWS
     return int(params["max_rows"])
 

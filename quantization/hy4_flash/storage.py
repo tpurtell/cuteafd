@@ -1,4 +1,8 @@
-"""Sequential Hy4 scratch stages and ordered expert dispatch."""
+"""Sequential Hy4 scratch stages and ordered expert dispatch.
+
+Kept from the legacy quant pipelines only for ``reply_ref.py --family ergo``; item #588 replaces
+it with an MCQ Ergo adapter and deletes the rest.
+"""
 from __future__ import annotations
 
 import fcntl

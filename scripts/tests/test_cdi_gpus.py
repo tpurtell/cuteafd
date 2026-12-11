@@ -97,8 +97,7 @@ def test_no_legacy_gpus_flag_in_launchers():
     for name in ('build.sh', 'run.sh', 'wip.sh', 'scripts/launch/run-family.sh', 'scripts/build/cuteafd-dev.sh',
                  'scripts/bench/wip-cards.py', 'scripts/bench/golden-run.py', 'scripts/bench/ab-spark-intake.sh',
                  'scripts/bench/glm5/ab-glm-weighted.sh', 'scripts/build/verify-nvfp4-modelopt-container.sh',
-                 'scripts/build/configure-docker-nvidia-runtime.sh', 'quantization/deploy_workers.py',
-                 'quantization/launch_quantization.py'):
+                 'scripts/build/configure-docker-nvidia-runtime.sh'):
         text = (ROOT / name).read_text()
         assert not any((' --gpus ' in line and 'hold --gpus' not in line) or "'--gpus'" in line and 'add_argument' not in line
                        for line in text.splitlines() if not line.lstrip().startswith('#')), name

@@ -18,6 +18,9 @@ INTEGER_FORMATS = ("i8", "i8:i4", "i4")
 MINIMAX_FORMATS = (*INTEGER_FORMATS, "bf16")
 # Opt-in BMS page values of MiniMax's planes (`GQA_KV_CACHE=i4m`, `i8:i4m`).
 MINIMAX_BMS_FORMATS = ("i4m", "i8:i4m")
+# Private opt-in rotated BMS page value for MiniMax-M3 (#493 Wave 2: `i4mr` only;
+# `i8:i4mr` has no MiniMax kernels and stays unexported/fail-closed).
+MINIMAX_RHT128_BMS_FORMATS = ("i4mr",)
 # Opt-in unrotated BMS page values of Qwen4 and dense Qwen (`GQA_KV_CACHE=i4m`, `i8:i4m`).
 QWEN_BMS_FORMATS = ("i4m", "i8:i4m")
 # Private opt-in rotated BMS page values for Qwen4 and dense Qwen (#493 PR 1: `i4mr` only;
@@ -166,13 +169,37 @@ def programs(geometries, decode_rows, prefill_rows):
     return work
 
 
+def _supports_minimax_rht128(minimax, pack, attention) -> bool:
+    """Return True when the SparkInfer pin exposes S2 MiniMax RHT_128 `i4mr` compilers.
+
+    Pre-S2 pins and stub fixtures without `_KvPackBmsRht`/`_AttentionRht` return False;
+    a partial pin exposing only one side or missing `live_rows` fails loudly.
+    """
+    has_pack_rht = "_KvPackBmsRht" in vars(minimax)
+    attn_mod = sys.modules.get("b12x.integration.cuteafd.minimax_attention")
+    has_attn_rht = attn_mod is not None and "_AttentionRht" in vars(attn_mod)
+    if not (has_pack_rht or has_attn_rht):
+        return False
+    if not (has_pack_rht and has_attn_rht):
+        raise AttributeError("MiniMax RHT_128 pin has incomplete _KvPackBmsRht / _AttentionRht support")
+    if (
+        "live_rows" not in inspect.signature(pack).parameters
+        or "live_rows" not in inspect.signature(attention).parameters
+    ):
+        raise AttributeError("MiniMax RHT_128 compilers lack S2 live_rows=False ABI")
+    return True
+
+
 def minimax_bms_programs(minimax, pack, attention, decode_rows, prefill_rows):
-    """Opt-in BMS pages (RFC #402): per value and rank geometry (whole layers of 4 KV heads, a
-    TP2 heads rank of 2), the plane writer, the decode and extend readers and both seals,
-    exactly the names the daemon binds (`minimax_m3/bms.rs` `program_names`). BMS caps
-    `DECODE_ROWS` at 64, so there is no `_m128` reader, and the RHT-128 values have no MiniMax
-    kernels. A pin without the MiniMax BMS kernels exports none of them; on a pin that has
-    them a missing seal is an export error."""
+    """Opt-in BMS pages (RFC #402, #493 Wave 2): per unrotated value (`i4m`, `i8:i4m`) and rank
+    geometry (whole layers of 4 KV heads, a TP2 heads rank of 2), the plane writer, the decode
+    and extend readers and both seals, exactly the names the daemon binds (`minimax_m3/bms.rs`
+    `program_names`). On S2 RHT-capable pins, also exports the private rotated `i4mr` exact-row
+    writer and decode/extend readers (+6 programs across h64/4 & h32/2, reusing the base `i4m`
+    sealer cubins with zero duplicate sealers; `i8:i4mr` stays unexported). BMS caps
+    `DECODE_ROWS` at 64, so there is no `_m128` reader and no `*_live` twin. A pin without the
+    MiniMax BMS kernels exports none of them; on a pin that has them a missing seal is an export
+    error."""
     if not hasattr(minimax, "minimax_bms_seal_programs"):
         return []
     work = []
@@ -192,6 +219,20 @@ def minimax_bms_programs(minimax, pack, attention, decode_rows, prefill_rows):
             for stem in ("bms_seal", "bms_seal_from"):
                 name = f"{seal_prefix}{stem}_kv_{tag}"
                 work.append(("minimax", name, stem, dict(heads=kvh, kv_format=fmt), seals[f"minimax_{name}"]))
+    if _supports_minimax_rht128(minimax, pack, attention):
+        bms_decode_rows = min(decode_rows, 64)
+        for qh, kvh, suffix in ((64, 4, ""), (32, 2, "_h32")):
+            pack_suffix = "_h2" if kvh == 2 else ""
+            for fmt in MINIMAX_RHT128_BMS_FORMATS:
+                tag = fmt.replace(":", "_")
+                work.append(("minimax", f"kv_pack{pack_suffix}_kv_{tag}", "minimax_kv_pack",
+                             dict(heads=kvh, kv_format=fmt, max_rows=prefill_rows),
+                             partial(pack, heads=kvh, kv_format=fmt, live_rows=False)))
+                for mode, rows in (("decode", bms_decode_rows), ("extend", prefill_rows)):
+                    params = dict(max_rows=rows, max_batch=bms_decode_rows, mode=mode, query_heads=qh, kv_heads=kvh,
+                                  kv_format=fmt)
+                    work.append(("minimax", f"attention_{mode}{suffix}_kv_{tag}", "minimax_attention", params,
+                                 partial(attention, live_rows=False, **params)))
     return work
 
 

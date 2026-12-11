@@ -18,6 +18,7 @@ pub fn reservation_category(name: &str) -> Category {
         || name == "transport.spark_intake_planes" || name == "state.prefill_kv_wide" { Category::Workspace }
     else if name.starts_with("transport.") { Category::Transport }
     else if name.starts_with("prefix.") { Category::Prefix }
+    else if name == cuteafd_core::RHT128_SIGN_TABLES_OWNER { Category::Tables }
     else if name.starts_with("state.") || name.starts_with("context.") { Category::Kv }
     else if name == "graph reserve" { Category::Runtime }
     else if name == "experts.local_scratch" { Category::Workspace }
@@ -668,5 +669,84 @@ mod tests {
         assert!(matches!(refused, crate::placement::planner::Refusal::Capacity { .. }
             | crate::placement::planner::Refusal::FullContextShortfall { .. }
             | crate::placement::planner::Refusal::Unsupported), "unexpected refusal {refused}");
+    }
+
+    #[test]
+    fn rht128_i8_i4mr_public_prepare_fails_closed_and_candidate_charges_sign_tables_with_zero_other() {
+        use crate::families::mimo_v2::bms::MimoBmsRank;
+        use crate::placement::planner::{Lifetime, Location, Operation, Phase};
+        use cuteafd_core::{GqaBmsKvLayout, MimoKvLayout, MimoServingKvLayout, RHT128_SIGN_TABLES_OWNER};
+
+        for ranks in [1, 2] {
+            let (mut cfg, _, _) = fixture(ranks, 4096);
+            cfg.attention = vec![MimoAttention::Full, MimoAttention::Sliding, MimoAttention::Full, MimoAttention::Sliding];
+            let kv = MimoKvFormats {
+                full: MimoServingKvLayout::Bms(GqaBmsKvLayout::I8I4mr),
+                sliding: MimoKvLayout::I8.into(),
+            };
+            let cache = mimo_cache_geometry(&cfg, 4, ranks, kv, 0).unwrap();
+            let share = cfg.head_split(ranks).unwrap();
+            let bms_rank = MimoBmsRank::new(&share, kv, 4).unwrap();
+            let bms_res = bms_rank.owners(20, 64, 4096, 16384).unwrap();
+            assert_eq!(bms_rank.rht128_bytes, 2 * 256, "2 full layers x 256 B V-only");
+            let profile = CapacityProfile {
+                context: ContextLimits { checkpoint_max_tokens: 1 << 20, compiled_index_max_tokens: None },
+                pool_unit_rows: cache.logical_unit_rows,
+                host_prefix_bytes: 0,
+                devices: cache.ranks.iter().enumerate().map(|(rank, storage)| {
+                    let mut reservations = vec![MemoryReservation { name: format!("state.rank{rank}"), bytes: 64 << 20 }];
+                    reservations.extend(bms_res.clone());
+                    DeviceCosts {
+                        device: rank as u32,
+                        pool_unit_bytes: storage.persistent_unit_bytes + storage.pool_metadata_unit_bytes + 256,
+                        reservations,
+                        reserve_bytes: 0,
+                    }
+                }).collect(),
+            };
+
+            // 1. Public prepare() fails closed on rotated i8:i4mr.
+            let mut public_facts = input(&cfg, &profile, &profile, ranks, 4096);
+            public_facts.kv = kv;
+            let err = public_facts.prepare().err().expect("public MiMo prepare must refuse i8:i4mr").to_string();
+            assert!(err.contains("i8:i4mr") && err.contains("BMS"), "unexpected error: {err}");
+
+            // 2. Permanent i4mr refusal even under candidate prepare_bms_candidate().
+            let mut bad_i4mr = input(&cfg, &profile, &profile, ranks, 4096);
+            bad_i4mr.kv.full = MimoServingKvLayout::Bms(GqaBmsKvLayout::I4mr);
+            assert!(bad_i4mr.prepare_bms_candidate().is_err(), "MiMo i4mr must stay refused everywhere");
+
+            // 3. Candidate prepare_bms_candidate() admits i8:i4mr with named rht128-sign-tables,
+            //    load-only shared/rht128-upload, and zero other_bytes.
+            let mut cand_facts = input(&cfg, &profile, &profile, ranks, 4096);
+            cand_facts.kv = kv;
+            let prepared = cand_facts.prepare_bms_candidate().unwrap();
+            let request = admission::production_request(
+                4096, Some(4096), Onboard::Layers(1), prepared.recipe.prefill,
+                Operation::Serving, ResidentWeights(u64::MAX), Default::default(),
+            );
+            let admitted = prepared.admit(request).unwrap();
+            for rank in 0..ranks {
+                let signs = admitted.placement.items[rank].iter()
+                    .find(|i| i.group == RHT128_SIGN_TABLES_OWNER)
+                    .expect("i8:i4mr must charge rht128-sign-tables");
+                assert_eq!((signs.category, signs.bytes), (Category::Tables, 512));
+                let bd = crate::placement::reserve::breakdown(
+                    format!("rtx{rank}"), cuteafd_core::memory_policy::DeviceKind::Gpu, 96 << 30, 0,
+                    &admitted.placement.items[rank],
+                );
+                assert_eq!(bd.other_bytes, 0, "rht128-sign-tables must not land in other_bytes");
+                assert!(bd.reserve.iter().any(|c| c.name == RHT128_SIGN_TABLES_OWNER && c.bytes == 512));
+            }
+            let uploads: Vec<_> = admitted.solved.facts.allocations.iter()
+                .filter(|a| a.group == "shared/rht128-upload")
+                .collect();
+            assert_eq!(uploads.len(), ranks, "one load-only pinned upload per rank");
+            for u in uploads {
+                assert_eq!(u.location, Location::PINNED);
+                assert_eq!(u.lifetime, Lifetime { first: Phase::Load, last: Phase::Load });
+                assert_eq!(u.bytes, 512);
+            }
+        }
     }
 }

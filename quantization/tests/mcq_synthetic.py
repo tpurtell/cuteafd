@@ -69,6 +69,8 @@ class Codec:
 
 
 class Math:
+    intermediate = INNER
+
     def __init__(self, layer):
         self.layer = layer
 
@@ -86,8 +88,14 @@ class Math:
             return chunk
         return torch.relu(chunk.to(torch.bfloat16) @ restored["up"].T).float() * gamma[:, None]
 
+    def down_input(self, chunk, restored, workspace):
+        return torch.relu(chunk.to(torch.bfloat16) @ restored["up"].T)
+
+    def down(self, activation, restored, workspace):
+        return activation @ restored["down"].T
+
     def forward(self, chunk, restored, workspace):
-        return torch.relu(chunk.to(torch.bfloat16) @ restored["up"].T) @ restored["down"].T
+        return self.down(self.down_input(chunk, restored, workspace), restored, workspace)
 
 
 class Adapter:

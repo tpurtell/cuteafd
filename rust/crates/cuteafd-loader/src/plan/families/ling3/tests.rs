@@ -488,8 +488,7 @@ fn expert_width_aliasing_hidden_is_refused_at_admission() {
 /// dense FFN (only when dense layers exist), split over the coordinator ranks.
 #[test]
 fn step_workspace_budgets_the_widest_shared_or_dense_ffn() {
-    use crate::families::ling3::cache::align;
-    use crate::families::ling3::workspace::RankStep;
+    use crate::families::ling3::workspace::{Phase, RankStep};
     for (shared, dense, first_dense, width) in [(1024, 512, 1, 1024), (256, 512, 1, 512), (256, 4096, 0, 256)] {
         let mut config = tiny_config();
         let text = &mut config["text_config"];
@@ -499,11 +498,11 @@ fn step_workspace_budgets_the_widest_shared_or_dense_ffn() {
         let cfg = Ling3Config::from_hf(&config).unwrap();
         for ranks in [1u64, 2] {
             let kda = KdaLayout::new(&cfg, ranks as usize, KdaState::F32).unwrap();
-            let step = RankStep { cfg: &cfg, kda, ranks, mla: false };
-            let rows = 64;
-            let ffn = align(rows * (2 * 3 * (width / ranks) + 4 * 256));
-            assert_eq!(step.decode_bytes(rows).unwrap(), kda.decode_scratch_bytes(rows).unwrap() + ffn,
-                "shared {shared} dense {dense} first_dense {first_dense} ranks {ranks}");
+            let step = RankStep { cfg: &cfg, kda, ranks, mla: false, context: 65_536, drafter: true };
+            assert_eq!(step.ffn_width(), width / ranks, "shared {shared} dense {dense} first_dense {first_dense}");
+            // The prefill quantizer reads the widest K, the FFN's when it is wider than hidden and KDA.
+            let k = [256, kda.channels(), width / ranks].into_iter().max().unwrap();
+            assert_eq!(step.projection_scratch(Phase::Prefill), 4096 * k + 4096 * (k / 128) * 4);
         }
     }
 }

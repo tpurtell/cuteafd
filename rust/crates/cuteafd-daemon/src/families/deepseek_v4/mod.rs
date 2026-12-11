@@ -602,7 +602,8 @@ pub(crate) fn with_engine<T>(
             let measured = if let Some(manifest) = loaded.catalog.exl3() {
                 let package = crate::shared::experts::exl3::aot_layout_directory_for(&args.native_lib,
                     manifest.decoder_tiers(), manifest.codebook(), "rtx-tp2");
-                Exl3Tp2::workspace_bytes_for(&package, loaded.cfg.dim, max_rows)
+                Exl3Tp2::workspace_bytes_for(&package, loaded.cfg.dim, max_rows,
+                    crate::shared::experts::exl3::execution::Exl3Prefill::A16)
             } else { NativeTp2::workspace_bytes_for(&loaded.library, max_rows) };
             match measured {
                 Ok(bytes) => {
@@ -819,7 +820,7 @@ pub(crate) fn with_engine<T>(
                     let weights = weights.try_into().map_err(|_| anyhow::anyhow!("TP2 pushed rank count differs"))?;
                     let owners = Exl3Tp2::pushed_pair_weights(devices, &loaded.catalog,
                         cuteafd_core::expert_geometry(), [&package; 2], layers.clone(), max_rows, budgets,
-                        RtxSelectionPolicy::CanonicalDecode, weights)?;
+                        RtxSelectionPolicy::CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16, weights)?;
                     [Box::new(owners[0].execution()?), Box::new(owners[1].execution()?)]
                 } else {
                     Exl3Tp2::load_pair(devices, &loaded.catalog, &package, layers.clone(), max_rows, budgets)?

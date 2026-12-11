@@ -7,6 +7,7 @@ use crate::placement::{
 };
 use cuteafd_core::memory_layout::Category;
 use cuteafd_core::{BmsLaunchRows, BmsMarkSegment, BmsPreparedSealBanks, BmsStaging, GqaBmsKvLayout,
+    Rht128ArenaIdentity, Rht128LayerIdentity, Rht128LayerSpec, Rht128TablePlan,
     KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER, KV_BMS_STAGING_OWNER};
 use cuteafd_ffi::{
     minimax_m3::{KvLayout, Layout, Mode},
@@ -781,6 +782,99 @@ impl MsaBms {
     }
     /// A metadata owner's per-row staging-slot table (`metadata.bms_slots`).
     pub fn slot_table_bytes(metadata: UnitMetadata) -> u64 { u64::from(metadata.metadata_rows()) * BMS_SLOT_BYTES }
+
+    /// Static per-rank `RHT_128` sign-table plan over global HF layer indices `owned_layers`.
+    /// Unrotated formats plan to `0` bytes; `i4mr` plans `512 B` per owned layer (`k_signs` +
+    /// `v_signs`, 128-dim each, 256-byte slice aligned); `i8:i4mr` is refused fail-closed.
+    pub fn rht128_table_plan(
+        model_layers: usize,
+        owned_layers: impl IntoIterator<Item = usize>,
+        kv_layout: KvLayout,
+    ) -> Result<Rht128TablePlan, Refusal> {
+        if model_layers == 0 {
+            return Err(Refusal::InvalidFact("MiniMax RHT_128 requires positive model layers".into()));
+        }
+        if kv_layout == KvLayout::Bms(GqaBmsKvLayout::I8I4mr) {
+            return Err(Refusal::InvalidFact("MiniMax does not support i8:i4mr rotated BMS KV".into()));
+        }
+        let bms = kv_layout.bms();
+        let mut owned_set = std::collections::BTreeSet::new();
+        for layer in owned_layers {
+            if layer >= model_layers {
+                return Err(Refusal::InvalidFact(format!(
+                    "MiniMax RHT_128 layer {layer} out of range for {model_layers} layers"
+                )));
+            }
+            if !owned_set.insert(layer) {
+                return Err(Refusal::InvalidFact(format!(
+                    "MiniMax RHT_128 duplicate owned layer {layer}"
+                )));
+            }
+        }
+        let specs: Vec<_> = (0..model_layers)
+            .map(|layer| {
+                if owned_set.contains(&layer) {
+                    Rht128LayerSpec::from_bms_layout(layer, bms, 128, 128)
+                } else {
+                    Rht128LayerSpec::unrotated(layer)
+                }
+            })
+            .collect();
+        Rht128TablePlan::new(&specs).map_err(|error| Refusal::InvalidFact(format!("MiniMax RHT_128 plan: {error}")))
+    }
+
+    /// Canonical per-rank [`Rht128ArenaIdentity`] descriptors covering every global HF layer
+    /// `0..model_layers` across 1×RTX, 2×RTX `Heads` (co-owned layers), or 2×RTX `Layers`.
+    pub fn rht128_arena_identities(
+        model_layers: usize,
+        rank_layers: &[Vec<usize>],
+        heads: bool,
+        kv_layout: KvLayout,
+    ) -> Result<Vec<Rht128ArenaIdentity>, Refusal> {
+        if model_layers == 0 || rank_layers.is_empty() {
+            return Err(Refusal::InvalidFact("MiniMax RHT_128 identity requires positive layers and ranks".into()));
+        }
+        let world_size = rank_layers.len();
+        let kv_heads = if heads { 2usize } else { 4usize };
+        let rotated = kv_layout == KvLayout::Bms(GqaBmsKvLayout::I4mr);
+        let mut arenas = Vec::with_capacity(world_size);
+        for (rank, owned) in rank_layers.iter().enumerate() {
+            let plan = Self::rht128_table_plan(model_layers, owned.iter().copied(), kv_layout)?;
+            let owned_set: std::collections::BTreeSet<usize> = owned.iter().copied().collect();
+            let mut layers = Vec::with_capacity(model_layers);
+            for layer in 0..model_layers {
+                if owned_set.contains(&layer) {
+                    if rotated {
+                        layers.push(Rht128LayerIdentity::owned_rotated(layer, Some(128), Some(128), kv_heads));
+                    } else {
+                        layers.push(Rht128LayerIdentity::owned_unrotated(layer));
+                    }
+                } else {
+                    let owner_rank = rank_layers.iter().position(|r| r.contains(&layer)).ok_or_else(|| {
+                        Refusal::InvalidFact(format!("MiniMax RHT_128 global layer {layer} has no owning rank"))
+                    })?;
+                    layers.push(Rht128LayerIdentity::foreign(layer, owner_rank));
+                }
+            }
+            arenas.push(
+                Rht128ArenaIdentity::from_plan(rank, world_size, model_layers, layers, &plan)
+                    .map_err(|error| Refusal::InvalidFact(format!("MiniMax RHT_128 identity: {error}")))?,
+            );
+        }
+        Ok(arenas)
+    }
+
+    /// Canonical prefix-identity digest over all ranks (`None` for unrotated layouts, `Some` for `i4mr`).
+    pub fn rht128_prefix_digest(
+        model_layers: usize,
+        rank_layers: &[Vec<usize>],
+        heads: bool,
+        kv_layout: KvLayout,
+    ) -> Result<Option<[u8; 32]>, Refusal> {
+        let arenas = Self::rht128_arena_identities(model_layers, rank_layers, heads, kv_layout)?;
+        cuteafd_core::rht128_identity_digest(&arenas)
+            .map_err(|error| Refusal::InvalidFact(format!("MiniMax RHT_128 identity: {error}")))
+    }
 }
 
 fn bms_refusal(error: cuteafd_core::BmsError) -> Refusal {
@@ -1432,6 +1526,51 @@ mod tests {
         for kv in [KvLayout::Fp8, KvLayout::Bf16, KvLayout::Integer(cuteafd_core::GqaPlaneIntKvLayout::I4)] {
             assert!(super::super::admission::bms_mark_segments(&cfg, kv, false, 2).is_empty());
         }
+    }
+
+    #[test]
+    fn msa_bms_rht128_plans_global_layer_tables_and_distinguishes_topologies() {
+        use cuteafd_core::{GqaBmsKvLayout::*, Rht128Role};
+        let all60: Vec<usize> = (0..60).collect();
+        let rank0: Vec<usize> = (0..30).collect();
+        let rank1: Vec<usize> = (30..60).collect();
+
+        // Unrotated formats plan to 0 bytes; i8:i4mr is refused fail-closed.
+        for unrot in [KvLayout::Fp8, KvLayout::Bf16, KvLayout::Bms(I4m), KvLayout::Bms(I8I4m)] {
+            assert_eq!(MsaBms::rht128_table_plan(60, all60.clone(), unrot).unwrap().total_bytes(), 0);
+            assert_eq!(MsaBms::rht128_prefix_digest(60, &[all60.clone()], false, unrot).unwrap(), None);
+        }
+        assert!(MsaBms::rht128_table_plan(60, all60.clone(), KvLayout::Bms(I8I4mr)).is_err());
+
+        // 1xRTX / 2xRTX Heads: 60 layers x (256 B K + 256 B V) = 30,720 B; 2xRTX Layers: 30 layers = 15,360 B/rank.
+        let p_whole = MsaBms::rht128_table_plan(60, all60.clone(), KvLayout::Bms(I4mr)).unwrap();
+        let p_r0 = MsaBms::rht128_table_plan(60, rank0.clone(), KvLayout::Bms(I4mr)).unwrap();
+        let p_r1 = MsaBms::rht128_table_plan(60, rank1.clone(), KvLayout::Bms(I4mr)).unwrap();
+        assert_eq!(p_whole.total_bytes(), 30_720);
+        assert_eq!(p_r0.total_bytes(), 15_360);
+        assert_eq!(p_r1.total_bytes(), 15_360);
+        assert_ne!(p_r0.host_bytes_sha256(), p_r1.host_bytes_sha256(), "rank 1 uses global layers 30..60, not 0..30");
+
+        // Foreign layers on rank 1 (0..30) are explicitly unrotated (0 B) and never resolve K/V pointers.
+        let off5 = p_r1.layer_offsets(5).unwrap();
+        assert_eq!((off5.k_offset, off5.v_offset), (None, None));
+        // Verify global-layer seed immunity on rank 1 layer 35 (matches global layer 35, not local index 5).
+        let img = p_r1.materialize_host_bytes();
+        let off35 = p_r1.layer_offsets(35).unwrap();
+        let read_words = |off: usize| -> Vec<u32> {
+            img[off..off + 16].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+        };
+        assert_eq!(read_words(off35.k_offset.unwrap()), cuteafd_core::rht128_sign_words(35, Rht128Role::K, 128).unwrap());
+        assert_eq!(read_words(off35.v_offset.unwrap()), cuteafd_core::rht128_sign_words(35, Rht128Role::V, 128).unwrap());
+        assert_ne!(read_words(off35.k_offset.unwrap()), cuteafd_core::rht128_sign_words(5, Rht128Role::K, 128).unwrap());
+
+        // Prefix digests are distinct across 1xRTX, 2xRTX Heads, and 2xRTX Layers.
+        let d_single = MsaBms::rht128_prefix_digest(60, &[all60.clone()], false, KvLayout::Bms(I4mr)).unwrap().unwrap();
+        let d_heads = MsaBms::rht128_prefix_digest(60, &[all60.clone(), all60.clone()], true, KvLayout::Bms(I4mr)).unwrap().unwrap();
+        let d_layers = MsaBms::rht128_prefix_digest(60, &[rank0, rank1], false, KvLayout::Bms(I4mr)).unwrap().unwrap();
+        assert_ne!(d_single, d_heads);
+        assert_ne!(d_single, d_layers);
+        assert_ne!(d_heads, d_layers);
     }
 }
 

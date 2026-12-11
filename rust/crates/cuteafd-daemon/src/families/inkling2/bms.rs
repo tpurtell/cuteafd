@@ -36,6 +36,19 @@ pub(crate) struct RankBms<'a> {
     mark_bytes: usize,
 }
 
+/// Rejected verify rows never cross the open page or erase a completing seal.
+pub(crate) fn rejected_staging_rows(start: usize, submitted: usize, kept: usize)
+    -> Result<Option<Range<usize>>> {
+    ensure!(submitted > 0 && kept <= submitted, "invalid BMS accepted row count");
+    let end = start.checked_add(submitted).context("BMS submitted frontier overflow")?;
+    ensure!(start / 64 == (end - 1) / 64, "BMS verify crosses page");
+    if kept == submitted { return Ok(None); }
+    let kept_end = start + kept;
+    ensure!(cuteafd_core::committed_seals(start, kept_end).is_empty(),
+        "rejected BMS tail would overwrite a completed page");
+    Ok(Some(kept_end % 64..(end - 1) % 64 + 1))
+}
+
 impl<'a> RankBms<'a> {
     /// Construct for the exact admitted rank and bind the approved shared
     /// owner-driven sealer. Callers charge these three owners before allocation.
@@ -164,6 +177,24 @@ impl<'a> RankBms<'a> {
 
     pub fn seal_commits(&self, seals: &[BmsSeal]) -> Result<()> {
         seal_commits(&self.sealer,seals)
+    }
+
+    /// Clear only the rejected BF16 rows, on the same stream as the writer.
+    /// A full keep (including a page-completing keep) never touches staging.
+    pub(crate) fn clear_rejected_tail(&self, slot: usize, start: usize, submitted: usize, kept: usize) -> Result<()> {
+        let Some(rows) = rejected_staging_rows(start, submitted, kept)? else { return Ok(()) };
+        let shape = self.plan.staging;
+        let row_bytes = shape.layer_bytes()? / 64;
+        self.stream.device.run(|| {
+            for layer in 0..shape.layers {
+                let offset = shape.offset(slot, layer).context("rejected BMS staging slot")?;
+                let buffer = view(self.staging.buffer, offset + rows.start * row_bytes, rows.len() * row_bytes)?;
+                // SAFETY: the verified request owns this disjoint rejected tail,
+                // and prior writes and later seals are ordered on this stream.
+                unsafe { self.stream.device.library.cuda_zero_bytes_async(buffer, buffer.bytes, self.stream.raw)?; }
+            }
+            Ok(())
+        })
     }
 
     /// # Safety
@@ -530,6 +561,31 @@ mod tests {
         let mut wave=unit(0,0..64);wave.slot=1;
         assert!(CallSchedule::new(&[wave],false,&[0]).is_err());
         assert!(CallSchedule::new(&[unit(0,63..65)],true,&[63]).is_err());
+        Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod rejected_tail_tests {
+    use super::*;
+    #[test]
+    fn mini_rejected_tail_never_erases_completing_page() -> Result<()> {
+        for offset in [0, 47, 62, 63] {
+            let start = 1536 + offset;
+            for submitted in 1..=64-offset {
+                for kept in 0..=submitted {
+                    let range = rejected_staging_rows(start, submitted, kept)?;
+                    if kept == submitted { assert!(range.is_none()); }
+                    else {
+                        assert_eq!(range, Some(offset+kept..offset+submitted));
+                        assert!(cuteafd_core::committed_seals(start, start+kept).is_empty());
+                    }
+                }
+            }
+            assert!(rejected_staging_rows(start, 65-offset, 0).is_err());
+        }
+        assert!(rejected_staging_rows(1535, 1, 2).is_err());
         Ok(())
     }
 }

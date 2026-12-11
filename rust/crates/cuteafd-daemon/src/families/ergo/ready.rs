@@ -350,6 +350,7 @@ mod tests {
             graph_programs: None,
             graph_physical_sms: None,
             target_mount: weight_layout::target_mount_load(cp, 2)?,
+            draft: None,
         }
         .prepare()?;
         let admitted = prepared.admit(fit::production_request(

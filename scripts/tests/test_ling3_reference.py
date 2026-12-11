@@ -642,3 +642,38 @@ def test_recorded_numerics_round_trip_through_golden_meta(tmp_path):
     pin["source_pin"][golden.NUMERICS_PIN] = golden.numerics_digest(sources.Numerics())
     with pytest.raises(ValueError, match="digest"):
         golden.recorded_numerics(pin)
+
+
+@container
+def test_reference_defaults_to_f32_rounding_points_and_says_so(monkeypatch):
+    from fidelity_windows import validate_public_metadata
+    chosen = sources.Numerics.parse(golden.REFERENCE_NUMERICS)
+    assert {n: getattr(chosen, n) for n in golden.ROUNDING_POINTS} == dict.fromkeys(golden.ROUNDING_POINTS, "f32")
+    others = lambda n: {k: v for k, v in n.as_dict().items() if k not in golden.ROUNDING_POINTS}
+    assert others(chosen) == others(sources.Numerics())
+    assert sources.Numerics.parse([*golden.REFERENCE_NUMERICS, "kda_qk_round=bf16"]).kda_qk_round == "bf16"
+    monkeypatch.setenv("CUTEAFD_REFERENCE_HARNESS_COMMIT", "a" * 40)
+    family = golden.Family.__new__(golden.Family)
+    family.numerics = chosen
+    definition = family.golden_meta()["reference_definition"]
+    assert definition["rounding_points"] == dict.fromkeys(golden.ROUNDING_POINTS, "f32")
+    assert definition["tile_geometry"]["linear_rows"] == 128 and definition["harness_commit"] == "a" * 40
+    assert definition["statement"].startswith("Deliberately F32") and "option B" in definition["statement"]
+    validate_public_metadata(definition)
+    assert definition["bf16_rounding_points"] == []
+    kept = golden.reference_definition(sources.Numerics())
+    assert kept["bf16_rounding_points"] == list(golden.ROUNDING_POINTS)
+    assert kept["statement"].startswith("All four official BF16 rounding points kept")
+    mixed = golden.reference_definition(sources.Numerics.parse([*golden.REFERENCE_NUMERICS, "mla_gate_round=bf16"]))
+    assert mixed["bf16_rounding_points"] == ["mla_gate_round"]
+    assert mixed["statement"].startswith("Mixed rounding points: mla_gate_round round to BF16")
+    assert "Deliberately F32" not in mixed["statement"] and "All four" not in mixed["statement"]
+    for value in (kept, mixed):
+        validate_public_metadata(value)
+
+
+@container
+def test_golden_meta_records_the_packager_root_arithmetic():
+    family = golden.Family.__new__(golden.Family)
+    family.numerics = sources.Numerics()
+    assert family.golden_meta()["root_arithmetic"] == sources.ROOT_ARITHMETIC

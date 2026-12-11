@@ -97,6 +97,9 @@ impl<'a> PartialEpilogue<'a> {
         let (wide_program, other_program) = match plan.wide {
             PartialWire::Nvfp4 => (&self.nvfp4, &self.fp8),
             PartialWire::Fp8 => (&self.fp8, &self.nvfp4),
+            PartialWire::Nvfp4Row => anyhow::bail!("this EXL3 partial worker exports no row-scaled NVFP4 epilogue"),
+            PartialWire::I8 => anyhow::bail!("this EXL3 partial worker exports no i8 epilogue"),
+            PartialWire::I6 => anyhow::bail!("this EXL3 partial worker exports no i6 epilogue"),
         };
         for (index, (program, map)) in [&self.bf16, wide_program, other_program].into_iter().zip(region_maps).enumerate() {
             let (offset, bytes) = (layout.offsets[index], layout.bytes[index]);

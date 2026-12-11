@@ -2431,7 +2431,8 @@ mod tests {
 
     #[test]
     fn cache_overrides_cannot_move_the_lock_directory() {
-        // quantization/core_launch.py and glm5/core_k6/launch.py default to the same path.
+        // The deleted legacy quant launchers (quantization/core_launch.py, glm5/core_k6/launch.py at
+        // f7d709ce88, #451) defaulted to the same path.
         let home = PathBuf::from(std::env::var("HOME").unwrap());
         assert_eq!(flock_dir(), home.join("Developer/cuteafd/peerswarm.state/caches"));
         // Set the overrides only in a child: other tests read this process's environment.

@@ -297,6 +297,15 @@ def ernie55_flash_root():
     return ROOT_ARITHMETIC
 
 
+LING3_PRECISION = ('official FP8 block-128 release (BF16 embeddings, routers and head as stored; '
+                   'no vendor BF16 master), computed in F32')
+
+
+def ling3_root():
+    from families.ling3.sources import ROOT_ARITHMETIC
+    return ROOT_ARITHMETIC
+
+
 def inkling2_mini_root():
     from families.inkling2_mini.golden import ROOT_ARITHMETIC
     return ROOT_ARITHMETIC
@@ -312,6 +321,7 @@ ROOT_PRECISIONS = [
     (hy4_full_root, 'BF16 checkpoint (F32 computation)'),
     (ernie55_flash_root, 'BF16 checkpoint (F32 computation)'),
     (lambda: golden_root('mistral_large4'), 'official FP8 block-128 (no vendor BF16 master), computed in F32'),
+    (ling3_root, LING3_PRECISION),
 ]
 
 
@@ -434,6 +444,9 @@ def reference_provenance(meta, panel):
         'native_fp32_parameters', 'checkpoint F32 tensors kept F32; all computation in F32')
     if meta.get('harness_commit'):
         provenance['harness_commit'] = meta['harness_commit']
+    # Geometry and rounding points that define the logits (a family whose tiling changes them).
+    if meta.get('reference_definition') is not None:
+        provenance['reference_definition'] = copy.deepcopy(meta['reference_definition'])
     if meta.get('root_arithmetic') is not None:
         provenance['root_arithmetic'] = meta['root_arithmetic']
         provenance['reference_precision'] = reference_precision(meta, panel)
@@ -444,7 +457,10 @@ def reference_provenance(meta, panel):
 
 def official_forward_note(meta):
     comparison = meta.get('official_forward', {}).get('comparison')
-    return f'Forward qualification: {comparison}.\n' if comparison else ''
+    note = f'Forward qualification: {comparison}.\n' if comparison else ''
+    if meta.get('reference_definition'):
+        note += f"Reference definition: {meta['reference_definition']['statement']}\n"
+    return note
 
 
 def package(source, out, config, tokenizer_path, license_path, identity=None, *, expected_source_pins=None,

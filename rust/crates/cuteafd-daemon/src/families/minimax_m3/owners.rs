@@ -125,6 +125,9 @@ impl<'a> Owners<'a> {
         ensure!(inputs.kv_layout == admitted.kv_layout,
             "MiniMax bound owner and admission target record layouts differ");
         let capacity = inputs.request_capacity()?;
+        #[cfg(feature = "bms-rht128-candidate")]
+        let contract = inputs.prepare_bms_candidate(&admitted.solved.request)?;
+        #[cfg(not(feature = "bms-rht128-candidate"))]
         let contract = inputs.prepare(&admitted.solved.request)?;
         ensure!(admitted.solved.pool_page_rows == contract.page_rows
             && admitted.solved.pool_tokens % contract.page_rows == 0,
@@ -212,8 +215,9 @@ impl<'a> Owners<'a> {
             streams.push(rank.streams);
             ranks.push(Rank { weights: rank.weights, layout, kernels, decode, prefill });
         }
-        // Exact (drafter) marks hold every rank's BMS open-page segments.
-        let marks = inputs.drafter.as_ref().map_or(0, |draft| draft.native.marks);
+        // Positional marks (drafter windows and/or standalone BMS marks) hold every rank's BMS
+        // open-page segments (#493).
+        let marks = inputs.bms_marks()?;
         let requests = RequestState::with_marks(&inputs.cfg, capacity, admitted, streams, u32::try_from(marks)?)?;
         let bms = admitted.kv_layout.bms().map(|_| super::bms::Sealers::bind(programs, &requests.banks(), inputs.heads()))
             .transpose()?;
@@ -823,7 +827,7 @@ pub(super) mod tests {
                 ingress: cuteafd_core::SparkIngress::Bf16, scales: vec![None; cfg.layers] },
             spark_reply_formats: Default::default(), drafter: None, vision: None, code: vec![64 << 20; gpus],
             measured_context: vec![0; gpus], graph_reserve: vec![500 << 20; gpus], head: serving::BlasHead::Gemm,
-            host_prefix: serving::HostPrefixOwners { quota_bytes: 0, chunk_bytes: 0 }, device_sampling: true,
+            host_prefix: serving::HostPrefixOwners { quota_bytes: 0, chunk_bytes: 0 }, bms_marks: 0, device_sampling: true,
             expert_usage: None, resident_weight_limit: None,
             push_required: false,
             mount: match split { Some(split) => split.iter().map(|w| w.mount_load(checkpoint)).collect::<Result<_>>()?,

@@ -449,7 +449,12 @@ impl Hy4RankStateSnapshot {
 
 impl SnapshotOwner for Hy4CacheRank<'_> {
     fn snapshot_buffers(&self) -> Result<Vec<CuteafdDeviceBuffer>> {
-        Ok(vec![self.dsa_kv.buffer, self.dsa_index.buffer])
+        let mut out = vec![self.dsa_kv.buffer, self.dsa_index.buffer];
+        // A BMS launch's marks carry the staged open pages; the host tier copies them (#421).
+        if let Some(marks) = self.bms.as_ref().and_then(|bms| bms.marks.as_ref()) {
+            out.push(marks.buffer);
+        }
+        Ok(out)
     }
 }
 
@@ -1014,6 +1019,88 @@ mod tests {
             assert_eq!(dst[64 * 416..], src[64 * 416..], "headers travel with the tail");
         }
         cache.release(&family, &p0.units)?;
+        cache.release(&family, &p1.units)?;
+        Ok(())
+    }
+
+    /// BMS marks through the host tier (#421): the rank registers its mark arena with the copy
+    /// engine, so a capture stores pages and the staged open page on the host, and after the
+    /// device copies are evicted and zeroed a restore brings back both byte-identically.
+    #[test]
+    fn hy4_bms_marks_round_trip_through_the_host_tier() -> Result<()> {
+        use cuteafd_core::{BmsStaging, KV_BMS_MLA_CHANNELS};
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.configure_memory(&library, 0, 2 << 30)?;
+        let device = Device { library: &library, id: 0 };
+        let reader = Rc::new(Stream::new(device)?);
+        let cfg = tests_cfg()?;
+        let staging = BmsStaging::new(2, cfg.layers, KV_BMS_MLA_CHANNELS, 64)?;
+        let rank = Rc::new(Hy4CacheRank::new(vec![reader], &cfg, MlaKvLayout::I4m, 8, 2, Some((staging, 2)))?);
+        let family = Hy4Prefix::new(vec![rank.clone()], false)?;
+        let layout = family.layout();
+        let segment = layout.mark_bytes;
+        let (marks, _) = rank.bms_mark(0)?;
+        assert!(SnapshotOwner::snapshot_buffers(&*rank)?.iter()
+            .any(|b| b.ptr as u64 <= marks.ptr as u64 && marks.ptr as u64 + marks.bytes as u64 <= b.ptr as u64 + b.bytes as u64),
+            "the mark arena is registered with the copy engine");
+        let copy = CudaCopyEngine::registered_retained(&library, vec![], family.snapshot_owners())?;
+        let chunk = layout.mark_bytes.max(layout.page_bytes) as u64;
+        let host = cuteafd_hostcache::config::Config { bytes: 8 * chunk, chunk_bytes: chunk, min_tokens: 1,
+            max_tokens: 512, copy_budget_ns: 0, restore_budget_ns: 0, ..Default::default() };
+        let mut cache = PrefixCache::new(layout,
+            PrefixConfig { entries: 4, mark_slots: 2, keep_logits: false, min_tokens: 1 }, Some((host, copy)))?;
+
+        let tokens: Vec<u32> = (10..85).collect();
+        let mut p0 = cache.admit(&family, &tokens, 128, false, |units| Hy4Placement::new(units, 0))?.placement;
+        p0.len = tokens.len();
+        let mut pages = Vec::new();
+        for layer in 0..cfg.layers {
+            for &phys in &p0.units {
+                let page = rank.dsa_kv_page(layer, phys as usize)?;
+                let bytes: Vec<u8> = (0..page.bytes).map(|i| ((layer * 31 + phys as usize * 7 + i) % 251 + 1) as u8).collect();
+                library.copy_h2d(page, &bytes)?;
+                pages.push(bytes);
+            }
+        }
+        let (live, _) = crate::families::hy4_common::bms::BmsCache::bms_staging(&*rank).unwrap();
+        let slot0: Vec<u8> = (0..segment).map(|i| (i % 253 + 1) as u8).collect();
+        library.copy_h2d(slice_buf(live, 0, segment)?, &slot0)?;
+        assert!(cache.capture(&family, SnapshotKind::Prompt, &tokens, &p0, After::from_logits(&[1.0, 0.0], true))?);
+        rank.drain()?;
+        cache.tick();
+        cache.release(&family, &p0.units)?;
+        // Only the host copy survives: drop the device snapshot and zero every device byte.
+        cache.clear(&family)?;
+        assert_eq!(cache.pool().free(), layout.pages);
+        for buffer in SnapshotOwner::snapshot_buffers(&*rank)? {
+            library.cuda_zero_bytes(buffer, buffer.bytes)?;
+        }
+        library.cuda_zero_bytes(live, live.bytes)?;
+
+        let mut extended = tokens.clone();
+        extended.push(999);
+        let restored = cache.admit(&family, &extended, 128, false, |units| Hy4Placement::new(units, 1))?;
+        assert_eq!(restored.resume, tokens.len());
+        assert_eq!(cache.stats().host_hits, 1);
+        let p1 = restored.placement;
+        rank.drain()?;
+        let read = |buffer: CuteafdDeviceBuffer| -> Result<Vec<u8>> {
+            let mut out = vec![0u8; buffer.bytes];
+            library.copy_d2h_quiescent(&mut out, buffer)?;
+            Ok(out)
+        };
+        // The sealed first page comes back whole, and slot 1's staging holds slot 0's 11 open rows.
+        for layer in 0..cfg.layers {
+            assert_eq!(read(rank.dsa_kv_page(layer, p1.units[0] as usize)?)?, pages[layer * p0.units.len()], "layer {layer}");
+        }
+        let restored_rows = read(slice_buf(live, segment, segment)?)?;
+        for layer in 0..cfg.layers {
+            let base = layer * 64 * 1024;
+            assert_eq!(restored_rows[base..base + 11 * 1024], slot0[base..base + 11 * 1024], "layer {layer}");
+            assert!(restored_rows[base + 11 * 1024..base + 64 * 1024].iter().all(|&b| b == 0), "layer {layer}");
+        }
         cache.release(&family, &p1.units)?;
         Ok(())
     }

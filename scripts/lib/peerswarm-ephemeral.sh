@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Enroll only newly-created --rm containers in the durable-job cleanup contract.
+# Generic commands, persistent WIP and serving wrappers must not source this.
+# No cleanup authority is inferred from a container name. New job generations
+# are emitted by the PeerSwarm launcher; legacy job ID/unit env alone is inert.
+peerswarm_ephemeral_prepare() {
+  PEERSWARM_EPHEMERAL_ARGS=()
+  [[ -n "${PEERSWARM_JOB_GEN:-}" ]] || return 0
+  if [[ ! "$PEERSWARM_JOB_GEN" =~ ^[0-9a-f]{32}$ ||
+      ! "${PEERSWARM_JOB_WORKSPACE:-}" =~ ^[0-9a-f]{64}$ ||
+      ! "${PEERSWARM_JOB_ID:-}" =~ ^[1-9][0-9]*$ ||
+      ! "${PEERSWARM_JOB_UNIT:-}" =~ ^[a-zA-Z0-9_.-]+-r1-${PEERSWARM_JOB_GEN}\.service$ ]]; then
+    echo 'PeerSwarm ephemeral enrollment: incomplete or invalid job identity' >&2
+    return 2
+  fi
+  # Endpoint is deliberately the host-local Docker socket. Do not enroll a
+  # context whose physical daemon is different from the durable job host.
+  case "${DOCKER_CONTEXT:-}" in ''|default) ;; *) echo 'PeerSwarm ephemeral enrollment requires the local Docker context' >&2; return 2 ;; esac
+  case "${DOCKER_HOST:-}" in ''|unix:///var/run/docker.sock|unix:///run/docker.sock) ;; *) echo 'PeerSwarm ephemeral enrollment requires the local Docker socket' >&2; return 2 ;; esac
+  if [[ -n "${DOCKER_TLS_VERIFY:-}" || -n "${DOCKER_CERT_PATH:-}" ]]; then
+    echo 'PeerSwarm ephemeral enrollment refuses Docker TLS overrides' >&2
+    return 2
+  fi
+  unset DOCKER_CONTEXT
+  export DOCKER_HOST=unix:///var/run/docker.sock
+  PEERSWARM_EPHEMERAL_ARGS=(--restart=no
+    --label io.peerswarm.managed=ephemeral-job
+    --label "io.peerswarm.workspace=$PEERSWARM_JOB_WORKSPACE"
+    --label "io.peerswarm.job_id=$PEERSWARM_JOB_ID"
+    --label "io.peerswarm.unit=$PEERSWARM_JOB_UNIT"
+    --label "io.peerswarm.generation=$PEERSWARM_JOB_GEN")
+  if [[ -n "${PEERSWARM_RESOURCE_TICKET:-}" ]]; then
+    [[ "$PEERSWARM_RESOURCE_TICKET" =~ ^[1-9][0-9]*$ ]] || { echo 'invalid resource ticket for ephemeral enrollment' >&2; return 2; }
+    PEERSWARM_EPHEMERAL_ARGS+=(--label "io.peerswarm.ticket_seq=$PEERSWARM_RESOURCE_TICKET")
+  fi
+}
+
+# Canonical hard cap at launch from MemAvailable. An explicit tighter cap is
+# preserved; a requested cap over measured headroom is refused, never widened.
+# Without an explicit cap use the measured available bytes, not a fabricated
+# constant. This bounds one container only, NOT an aggregate memory reservation.
+# The production caller does not supply the optional meminfo path (fixtures only).
+peerswarm_ephemeral_memory_cap() {
+  local repo_root="$1" requested="${2:-}" meminfo="${3:-/proc/meminfo}"
+  python3 "$repo_root/scripts/lib/peerswarm-ephemeral-memory.py" "$requested" "$meminfo"
+}

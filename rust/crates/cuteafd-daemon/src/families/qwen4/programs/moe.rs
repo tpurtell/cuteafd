@@ -20,7 +20,7 @@ pub(super) fn required(layout: cuteafd_core::GqaRowServingLayout) -> Vec<String>
     use FixedProgram::*;
     let arch = Qwen4Architecture::Moe;
     let mut names: Vec<_> = [HcPre, HcPostPre, HcPost, Head, Feedback, Shared, Add, Scores,
-        IndexExpand, PleFp8, GdnCommit, GdnCommit128, PleCommit, PleCommit128].into_iter()
+        AddPostNorm, HcNormed, RouterPartials, IndexExpand, PleFp8, GdnCommit, GdnCommit128, PleCommit, PleCommit128].into_iter()
         .map(|program| program.name(arch).to_owned()).collect();
     let prefix = prefix(arch);
     let record = layout.program_suffix();
@@ -62,8 +62,14 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
         ("head", None) => ("streams norm w_down w_up out scratch", b"i", 4096),
         ("mtp_feedback", None) => ("hidden hidden_rows embed norm_hidden norm_embed fc_hidden fc_embed streams delta inject scratch", b"i", 4096),
         ("shared", None) => ("x w_gate_up w_down out scratch", b"i", 4096),
-        ("router_scores", None) => ("x w logits", b"i", 4096),
+        // Fixed split-K router: FP32 partials in the step scratch (#552 stage 2).
+        ("router_scores", None) => ("x w logits scratch", b"i", 4096),
         ("add", None) => ("a b out", b"i", 4096),
+        // #552 stage 3 (c1): the MoE output's add, post and norm, then the site's rest from `normed`.
+        ("add_post_norm", None) => ("a b residual inject norm out residual_out normed", b"i", 4096),
+        ("hc_normed", None) => ("normed inject w_di w_up y scratch", b"i", 4096),
+        // Decode router: the split-K parts alone, folded by the fused native select.
+        ("router_partials", None) => ("x w scratch", b"i", 4096),
         ("ple_fp8", None) => ("streams ids table scale w_kv norm_key norm_query norm_conv conv_w conv_state slots seq_first replay scratch", b"ii", 4096),
         ("ple_commit", None | Some(128)) => ("conv_state replay tables", b"i", cap.unwrap_or(64)),
         ("gdn_commit", None | Some(128)) => ("state conv_state replay tables", b"iii", cap.unwrap_or(64)),
@@ -155,7 +161,7 @@ mod tests {
                 .map(String::as_str).collect::<BTreeSet<_>>();
             let required_names = required(layout);
             assert_eq!(selected_names, required_names.iter().map(String::as_str).collect());
-            assert_eq!(selected_names.len(), 30);
+            assert_eq!(selected_names.len(), 33);
             packed_inventory(cfg.architecture, selected_names.iter().copied())?;
             assert!(!selected(cfg.architecture, "qwen4_shared", layout));
             assert!(!selected(Qwen4Architecture::FlashNext, "qwen4moe_shared", layout));
@@ -165,7 +171,7 @@ mod tests {
             union.extend(selected_names);
         }
         assert_eq!(union, specs.keys().map(String::as_str).collect());
-        assert_eq!(union.len(), 46);
+        assert_eq!(union.len(), 49);
         Ok(())
     }
 
@@ -288,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_moe_bms_inventory_refuses_missing_exports_and_binds_complete_56_program_kit() -> Result<()> {
+    fn qwen4_moe_bms_inventory_refuses_missing_exports_and_binds_complete_59_program_kit() -> Result<()> {
         use cuteafd_core::{BmsPageLayout, KV_BMS_BLOCK_ROWS, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS};
         let cfg = config()?;
         let base = exported()?;
@@ -354,13 +360,13 @@ mod tests {
                 ("qwen4_moe", "GQA_KV_CACHE", layout.label())
             );
             assert_eq!(missing_all.missing, super::super::super::bms::programs(cfg.architecture, layout).join(", "));
-            // Complete 56-program inventory validates every BMS writer, reader, and sealer cleanly.
+            // Complete 59-program inventory validates every BMS writer, reader, and sealer cleanly.
             bind(&cfg, layout, &with_bms)?;
             let selected_names = with_bms.keys().filter(|name| selected(cfg.architecture, name, layout))
                 .map(String::as_str).collect::<BTreeSet<_>>();
             let required_names = required(layout);
             assert_eq!(selected_names, required_names.iter().map(String::as_str).collect());
-            assert_eq!(selected_names.len(), 31);
+            assert_eq!(selected_names.len(), 34);
             packed_inventory(cfg.architecture, selected_names.iter().copied())?;
             // Removing any single BMS program refuses with BmsKernelsNotExported.
             for bms_name in super::super::super::bms::programs(cfg.architecture, layout) {
@@ -477,7 +483,7 @@ mod tests {
             .collect();
         let required_names = required(GqaRowServingLayout::I4mr);
         assert_eq!(selected_names, required_names.iter().map(String::as_str).collect());
-        assert_eq!(selected_names.len(), 31);
+        assert_eq!(selected_names.len(), 34);
         assert!(selected_names.contains("qwen4moe_bms_seal_kv_i4m"));
         assert!(selected_names.contains("qwen4moe_bms_seal_from_kv_i4m"));
         assert!(!selected_names.iter().any(|n| n.contains("bms_seal") && n.contains("i4mr")));

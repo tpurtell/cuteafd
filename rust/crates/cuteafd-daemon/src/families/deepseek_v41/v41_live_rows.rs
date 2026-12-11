@@ -29,7 +29,7 @@
 //! or the arithmetic route, which the host still selects from `B`. Every route
 //! threshold therefore sits on a ladder rung, checked by [`check_ladder`].
 use anyhow::Result;
-use crate::shared::decode_graph::{check_bucket_thresholds, resolve_decode_graph_buckets, DecodeGraphState,
+use crate::shared::decode_graph::{check_bucket_thresholds, resolve_decode_graph_buckets_with_preflight, BucketReason, DecodeGraphState,
     zero_waste_row_buckets, BucketedTailCapturePolicy, DecodeGraphBuckets, LiveDecodeRequirements,
     ProjectionThreshold};
 
@@ -130,7 +130,8 @@ pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, graphs: im
         tracing::info!(family = FAMILY, ?requested, "decode graph buckets: auto keeps exact-row graphs on an unqualified build");
     }
     let rungs = ladder(max_rows);
-    let active = resolve_decode_graph_buckets(FAMILY, mode, graphs, &rungs, requirements,
+    let active = resolve_decode_graph_buckets_with_preflight(FAMILY, requested, graphs, &rungs,
+        (mode != requested).then_some(BucketReason::FamilyUnqualified), requirements,
         |buckets| check_bucket_thresholds(buckets, &route_thresholds()))?;
     if active { TAIL_CAPTURE_POLICY.validate("deepseek_v41 head/greedy/dSpark", None)?; }
     Ok(active)

@@ -11,7 +11,10 @@ import pytest
 
 
 AOT = Path(__file__).resolve().parents[2] / "python/tools/aot"
-FORMATS = {"bf16", "fp8", "nvfp4"}
+FORMATS = {"bf16", "fp8", "nvfp4", "i8"}
+# Ergo's NVFP4 reply is the row-scaled record; the MXFP4 epilogue cannot write it.
+RECORDS = {"bf16": "bf16", "fp8": "fp8", "nvfp4": "nvfp4r", "i8": "i8"}
+MXFP4_FORMATS = {"bf16", "fp8"}
 
 
 def test_worklist(monkeypatch):
@@ -19,20 +22,25 @@ def test_worklist(monkeypatch):
     from export_b12x_ergo_aot import programs
 
     for module, symbol in (("ergo_tp", "compile_ergo_tp_combine_aot"),
-                           ("ergo_mxfp4", "compile_ergo_mxfp4_partials_aot")):
+                           ("ergo_mxfp4", "compile_ergo_mxfp4_partials_aot"),
+                           ("ergo_mxfp4_a8", "compile_ergo_mxfp4_a8_partials_aot")):
         mod = ModuleType(f"b12x.integration.cuteafd.{module}")
-        setattr(mod, symbol, lambda **kw: kw)
+        setattr(mod, symbol, lambda _symbol=symbol, **kw: {"symbol": _symbol, **kw})
         monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    symbols = {"a4": "compile_ergo_mxfp4_partials_aot", "a8": "compile_ergo_mxfp4_a8_partials_aot"}
     for sm, role, widths in ((120, "bf16", {2048, 4096}), (121, "fp8", {672, 704, 1024})):
         entries = programs("ergo_mxfp4", sm, 4096)
+        # ERGO_EXPERT_ACTIVATIONS: the W4A4 set and the ``a8_`` W4A8 set on every route.
         assert {name for name, _, _, _ in entries} == {
-            f"{role}_w{w}_partials_{fmt}" for w in widths for fmt in FORMATS}
-        for _, op, params, compile_ in entries:
+            f"{prefix}{role}_w{w}_partials_{fmt}" for prefix in ("", "a8_") for w in widths for fmt in MXFP4_FORMATS}
+        for name, op, params, compile_ in entries:
             assert op == "ergo_mxfp4_partials"
-            assert compile_() == {"input_format": role, "slice_width": params["slice"],
-                                  "format": params["partial_format"], "max_rows": 4096}
-    assert {name for name, _, _, _ in programs("ergo_tp", 120, 4096)} == {
-        f"combine_{fmt}" for fmt in FORMATS}
+            assert params["activations"] == ("a8" if name.startswith("a8_") else "a4")
+            assert compile_() == {"symbol": symbols[params["activations"]], "input_format": role,
+                                  "slice_width": params["slice"], "format": params["partial_format"],
+                                  "max_rows": 4096}
+    assert {name: compile_()["format"] for name, _, _, compile_ in programs("ergo_tp", 120, 4096)} == {
+        f"combine_{fmt}": RECORDS[fmt] for fmt in FORMATS}
     with pytest.raises(ValueError):
         programs("ergo_tp", 121, 4096)
 
@@ -51,9 +59,9 @@ def test_attention_and_exl3_worklists(monkeypatch):
                                                "compile_ergo_swa_commit_aot"),
         "integration.cuteafd.ergo_residual": ("compile_ergo_norm_aot", "compile_ergo_residual_gate_aot"),
         "integration.cuteafd.rope": ("compile_rope_tables_aot",),
-        "integration.cuteafd.ergo_exl3_rank": ("compile_ergo_exl3_rank_aot", "compile_ergo_exl3_route_rows_aot"),
+        "integration.cuteafd.ergo_exl3_rank": ("compile_ergo_exl3_rank_aot", "compile_ergo_exl3_route_rows_aot",
+                                               "compile_ergo_exl3_partial_aot"),
         "integration.cuteafd.ergo_exl3_grouped": ("compile_ergo_exl3_grouped_aot",),
-        "moe._shared.kernels.w4a16.expert_partial": ("compile_expert_partial_aot",),
     }.items():
         mod = ModuleType("b12x." + module)
         mod.WIDTHS = widths
@@ -80,7 +88,7 @@ def test_attention_and_exl3_worklists(monkeypatch):
                 assert attn[f"norm_{mode}"] == ("compile_ergo_norm_aot", dict(op=mode))
             assert attn["residual_gate"] == ("compile_ergo_residual_gate_aot", {})
             exl3 = {label: fn() for label, _, _, fn in programs("ergo_exl3", sm, cap)}
-            assert len(exl3) == (13 if sm == 120 else 11)
+            assert len(exl3) == (14 if sm == 120 else 12)
             if sm == 120:
                 for width in (2048,4096):
                     assert exl3[f"grouped_{width}"] == ("compile_ergo_exl3_grouped_aot",dict(width=width,max_rows=cap))
@@ -89,8 +97,7 @@ def test_attention_and_exl3_worklists(monkeypatch):
             for role, ingress in (("gather", True), ("scatter", False)):
                 assert exl3[role] == ("compile_ergo_exl3_route_rows_aot", dict(ingress=ingress, max_rows=cap))
             for fmt in FORMATS:
-                assert exl3[f"partial_{fmt}"] == (
-                    "compile_expert_partial_aot", dict(format=fmt, rotated=False, topk=8, width=8192))
+                assert exl3[f"partial_{fmt}"] == ("compile_ergo_exl3_partial_aot", dict(format=RECORDS[fmt]))
 
 
 def _attention_abi(p):
@@ -193,7 +200,7 @@ def test_exported_abi():
     if not path:
         pytest.skip("set ERGO_AOT_MANIFEST to a CPU-exported union manifest")
     manifest = json.loads(Path(path).read_text())
-    counts = {"ergo_tp": 3, "ergo_mxfp4": 6 if manifest["capability"] == [12, 0] else 9,
+    counts = {"ergo_tp": 3, "ergo_mxfp4": 2 * (6 if manifest["capability"] == [12, 0] else 9),
               "ergo_attention": 33, "ergo_exl3": 11}
     if manifest["capability"] == [12, 0]:
         names={p["name"] for p in manifest["programs"]}
@@ -232,7 +239,8 @@ def test_exported_abi():
                             ("scratch", "uint8")]
             assert scalars == [(s, "int32") for s in ("region_rows", "rows")]
             assert p["pointers"][5]["shape"] == f"[256,8192,{width//32}]"
-            assert geometry["activations"] == "a4" and geometry["activation"] == "relu2"
+            assert geometry["activation"] == "relu2"
+            assert geometry["activations"] == ("a8" if p["name"].startswith("ergo_mxfp4_a8_") else "a4")
             assert p["scratch_bytes_at_capacity"]["scratch"] > 0
 
 

@@ -196,7 +196,7 @@ def test_publish_sets_xet_off(package, monkeypatch):
     assert os.environ["HF_HUB_DISABLE_XET"] == "1"
 
 
-@pytest.mark.parametrize("status", ["pilot-passed", "loader-pending", None])
+@pytest.mark.parametrize("status", ["pilot-passed", "failed", None])
 def test_unverified_package_is_refused_before_the_hub(package, status):
     path = package.root / "verification.json"
     if status is None:
@@ -205,9 +205,66 @@ def test_unverified_package_is_refused_before_the_hub(package, status):
         path.write_text(json.dumps(dict(status=status, output=str(package.output),
                                         inventory=publish.inventory(package.output, package.baseline))))
     hub = FakeHub()
-    with pytest.raises(ValueError, match="passed verification"):
+    with pytest.raises(ValueError, match="every package check passed"):
         run(package, hub)
     assert hub.created == [] and hub.batches == []
+
+
+def loader_pending(run_package, **changes):
+    """The report ``verify`` writes without ``--planner``: every package check passed, loader not run."""
+    report = dict(status="loader-pending", output=str(run_package.output), loader="not run",
+                  heldout=[dict(module="m", heldout_nmse=1e-3, heldout_bar=1e-2)], package=dict(kind="plain"),
+                  golden_decode=[dict(module="m")], inventory=publish.inventory(run_package.output, run_package.baseline))
+    report.update(changes)
+    (run_package.root / "verification.json").write_text(json.dumps(
+        {name: value for name, value in report.items() if value is not None}))
+
+
+@needs_sdk
+def test_loader_pending_verification_is_accepted_and_recorded(package):
+    loader_pending(package)
+    hub = FakeHub()
+    receipt = run(package, hub)
+    assert receipt["status"] == "passed" and receipt["verification"] == dict(status="loader-pending", loader="not run")
+    assert sum(len(batch) for batch in hub.batches) == 7 and receipt["files"] == 7
+
+
+def test_loader_pending_dry_run_is_accepted_without_the_hub(package):
+    loader_pending(package)
+    args = SimpleNamespace(dry_run=True, root=package.root, output=package.output, baseline=package.baseline,
+                           repo=REPO, private=False, upload_workers=16, upload_batch_files=32)
+    result = publish.main(args)
+    assert result["status"] == "dry-run" and result["verification"]["loader"] == "not run"
+    assert result["private"] is False
+
+
+@pytest.mark.parametrize("changes", [dict(package=None), dict(golden_decode=None), dict(heldout=None),
+                                     dict(heldout=[]), dict(loader="failed: not servable"),
+                                     dict(status="package-failed")],
+                         ids=["no-package-check", "no-golden-decode", "no-heldout", "empty-heldout",
+                              "loader-ran-and-failed", "failed-status"])
+def test_a_failed_or_missing_package_check_is_refused(package, changes):
+    loader_pending(package, **changes)
+    hub = FakeHub()
+    with pytest.raises(ValueError, match="every package check passed|not a complete package verification"):
+        run(package, hub)
+    assert hub.created == [] and hub.batches == []
+
+
+@pytest.mark.parametrize("change", ["weight-size", "add", "no-inventory"])
+def test_loader_pending_inventory_mismatch_is_refused(package, change):
+    loader_pending(package)
+    if change == "weight-size":
+        weight = package.output / "experts-00001.safetensors"
+        weight.write_bytes(weight.read_bytes() + b"x")
+    elif change == "add":
+        (package.output / "extra.json").write_text("{}")
+    else:
+        loader_pending(package, inventory=None)
+    hub = FakeHub()
+    with pytest.raises(ValueError, match="differs from the one verified"):
+        run(package, hub)
+    assert hub.created == []
 
 
 def test_baseline_names_are_normalized_before_duplicate_check(package):

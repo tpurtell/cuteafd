@@ -160,6 +160,20 @@ def supports_routed_fitq(source: Path = SOURCE) -> bool:
     return mixed.is_file() and "def fitq_row_scale_table(" in mixed.read_text(encoding="utf-8")
 
 
+def supports_routed_fitq_ws_a8(source: Path = SOURCE) -> bool:
+    """True when the verified SparkInfer tree compiles the #490 FITQ WS A8 fused
+    direct-reduce routed-expert prefill (typed scratch contract, runtime accum shift)."""
+    mixed = source / "b12x" / "moe" / "_shared" / "kernels" / "w4a16" / "mixed_trellis.py"
+    return mixed.is_file() and "class FitqWsA8ScratchContract" in mixed.read_text(encoding="utf-8")
+
+
+def require_routed_fitq_ws_a8(source: Path = SOURCE, revision: str = REVISION) -> None:
+    if not supports_routed_fitq_ws_a8(source):
+        raise ValueError(
+            f"EXL3 routed-expert FITQ WS A8 requires a newer SparkInfer pin (current revision {revision})"
+        )
+
+
 def require_routed_fitq(source: Path = SOURCE, revision: str = REVISION) -> None:
     if not supports_routed_fitq(source):
         raise ValueError(

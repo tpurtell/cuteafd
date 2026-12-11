@@ -45,7 +45,8 @@ pub use cuteafd_ffi::thp_arena::{
     ThpAllocationPolicy, ThpArenaError, ThpHostArena, ThpSystem, SPARK_COLLAPSE_CHUNK_BYTES,
 };
 pub use control::{
-    configure_control_stream, peek_is_remote_arena_control, read_len_frame, write_len_frame,
+    configure_control_stream, peek_is_remote_arena_control, read_len_frame,
+    release_remote_arena_peers_with_deadline, write_len_frame,
     AttachedEngramFillRank, AttachedEngramServingRank, AttachedKvRank, EngramArenaMode,
     NativeRemoteArenaInitiatorDriver, NativeRemoteArenaResponderDriver, NativeResponderQpSet,
     ReadyQpSets, RemoteArenaClusterClient, RemoteArenaControlError, RemoteArenaControlRequest,

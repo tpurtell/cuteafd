@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import sys
 
@@ -21,6 +22,11 @@ from families import hy4_common
 from families.ling3 import model, sources, vision
 
 NUMERICS_PIN = "numerics_source_sha256"
+# The official BF16 model's four rounding points (sources.NUMERICS_DOC). The published reference sets
+# them to F32 (maintainer decision, ask #193 option B): exact math, independent of tiling.
+ROUNDING_POINTS = ("kda_conv_round", "kda_qk_round", "mla_gate_round", "rope_phase_round")
+# The golden CLI's starting point; --numerics applies on top.
+REFERENCE_NUMERICS = tuple(f"{name}=f32" for name in ROUNDING_POINTS)
 
 
 def arithmetic_files():
@@ -83,6 +89,39 @@ def full_contract(config):
         contract.update(model.tensor_contract(config, index))
     contract.update(vision.contract(config.vision, config.hidden_size))
     return contract
+
+
+def reference_definition(numerics):
+    """Tile geometry and rounding-point arithmetic that define the reference logits."""
+    rounding = {name: getattr(numerics, name) for name in ROUNDING_POINTS}
+    bf16 = [name for name in ROUNDING_POINTS if rounding[name] == "bf16"]
+    if not bf16:
+        statement = (
+            "Deliberately F32 at the four rounding points where the official BF16 runtime rounds to BF16 "
+            "(maintainer decision, ask #193 option B): quantizations are scored against exact F32 math, not "
+            "the official runtime's rounding. Without rounding points the logits do not depend on the tiling: "
+            "the untiled official geometry agrees with the fixed-M128 tiles to F32 noise.")
+    elif len(bf16) == len(ROUNDING_POINTS):
+        statement = ("All four official BF16 rounding points kept: F32 tiling noise crosses BF16 rounding "
+                     "boundaries, so these logits are defined by the fixed-M128 tile geometry.")
+    else:
+        statement = (f"Mixed rounding points: {', '.join(bf16)} round to BF16 as in the official runtime, the "
+                     "others stay F32; F32 tiling noise crosses those BF16 rounding boundaries, so these "
+                     "logits are defined by the fixed-M128 tile geometry.")
+    return {
+        "tile_geometry": {
+            "linear_rows": model.ROWS,
+            "linears": "every projection, the routers and the vocabulary head in fixed 128-row M tiles",
+            "mla_attention": "128-row causal query tiles",
+            "kda": f"{model.KDA_CHUNK}-token chunked WY form",
+        },
+        "rounding_points": rounding,
+        "bf16_rounding_points": bf16,
+        "statement": statement,
+        "harness_commit": os.environ.get("CUTEAFD_REFERENCE_HARNESS_COMMIT", ""),
+        "image": os.environ.get("CUTEAFD_REFERENCE_IMAGE", ""),
+        "image_sha256": os.environ.get("CUTEAFD_REFERENCE_IMAGE_SHA256", ""),
+    }
 
 
 class Family:
@@ -216,6 +255,7 @@ class Family:
                                  "KDA in its 64-token chunk form",
             "open_decisions": {"numerics": self.numerics.as_dict(), NUMERICS_PIN: numerics_digest(self.numerics),
                                "frozen_by": "L1b #514 authentic tensor comparison"},
+            "reference_definition": reference_definition(self.numerics),
         }
 
 
@@ -226,14 +266,16 @@ def main():
     parser.add_argument("--out", type=Path)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--numerics", action="append", default=[], metavar="KEY=VALUE",
-                        help="override one sources.Numerics switch (repeatable), e.g. swiglu_limit=none, kda_beta=bf16")
+                        help="override one sources.Numerics switch (repeatable) on top of REFERENCE_NUMERICS "
+                             "(the four rounding points at f32), e.g. swiglu_limit=none, kda_beta=bf16")
     parser.add_argument("--wait-shards", type=int, default=0, help="seconds to wait for a layer's shards")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-only", action="store_true")
     mode.add_argument("--pilot-layers", type=int, choices=(2,))
     a = parser.parse_args()
 
-    family = Family(a.snapshot, "cpu" if a.check_only else a.device, numerics=sources.Numerics.parse(a.numerics))
+    numerics = sources.Numerics.parse([*REFERENCE_NUMERICS, *a.numerics])
+    family = Family(a.snapshot, "cpu" if a.check_only else a.device, numerics=numerics)
     if a.check_only:
         print(f"Native Ling-3.2-flash headers: {family.check_all()} indexed tensors", flush=True)
         return

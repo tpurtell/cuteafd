@@ -156,8 +156,8 @@ impl<'a> ProgramsForRank<'a> {
 }
 
 /// Host-written metadata planes: reserved for ordered upload at allocation.
-pub(super) const UPLOADED: [&str; 6] = ["step.ids","step.tables","step.positions","cache.tables",
-    "context.positions","context.destinations"];
+pub(super) const UPLOADED: [&str; 6] =
+    cuteafd_loader::formats::block_dspark::recurrent::runtime::ORDERED_UPLOAD_PLANES;
 
 pub(crate) struct Rank<'a> {
     pub weights:Weights<'a>,
@@ -190,6 +190,20 @@ impl<'a> Rank<'a> {
         }
         Ok(Self{weights,stream,config,layout,programs,buffers})
     }
+    /// Actual completion-held pinned metadata and immutable startup upload
+    /// buffers; Mini admits all these before binding (no allocation here).
+    pub(crate) fn mini_upload_receipts(&self) -> Result<Vec<(String, cuteafd_ffi::CuteafdHostBuffer)>> {
+        let mut buffers = UPLOADED.iter().filter_map(|name|
+            self.buffers.get(*name).map(|owner| ((*name).to_owned(), owner.buffer))).collect::<Vec<_>>();
+        buffers.push(("derived.fuse_alpha".into(), self.weights.derived("derived.fuse_alpha")?.buffer));
+        buffers.push(("rotary.frequencies".into(), self.buffer("rotary.frequencies")?));
+        buffers.into_iter().map(|(name, dst)| {
+            let actual = self.stream.device.library.ordered_h2d_staging_buffer(dst, self.stream.raw)?
+                .with_context(|| format!("Mini recurrent upload {name} missing"))?;
+            Ok((format!("rank.{name}"), actual))
+        }).collect()
+    }
+
     /// A host upload into one of this rank's reserved metadata planes.
     ///
     /// # Safety

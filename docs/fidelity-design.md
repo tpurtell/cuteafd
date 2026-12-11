@@ -99,9 +99,12 @@ five test hosts were ostrich/dodo/emu/kiwi/moa (moa replaced documentation rank 
   the candidate's top-1 agreement with the reference may be lower than the
   checkpoint-precision arm's by at most **0.5 point**, and its mean
   full-vocabulary KL(reference ‖ engine) higher by at most **0.005 nat**,
-  both as one-sided 95% upper bounds of the paired difference (McNemar-style
-  discordant pairs for top-1, window-block bootstrap for KL). Scored on
-  assistant-generated positions only.
+  on both measured points (inclusive). Under operator Ask #194, Standard-v2
+  additionally requires the one-sided KL 95% upper bound **strictly** below
+  its margin; its top-1 upper bound is reported, not gated. Full requires
+  **both** one-sided upper bounds strictly below their margins. Both report
+  discordant pairs for top-1 and window-block bootstrap for KL. Scored on
+  assistant-generated positions only; uncertainty alone is inconclusive.
 - **Absolute floor (regime check):** every arm, the BF16 arm included, keeps
   top-1 ≥ 90% and KL ≤ 0.06 nat against the family golden on the new set.
   90% is a floor the set is built to clear by several points, not the
@@ -206,12 +209,14 @@ For arm A (candidate) and B (checkpoint precision) scored on the same set:
 1. **Top-1 non-inferiority.** Let n₁₀ = positions where B agrees with the
    reference and A does not, n₀₁ the reverse, n the scored positions.
    δ̂ = (n₁₀ − n₀₁)/n, SE from a window-block bootstrap (B = 5,000) of the
-   per-window δ_w. Pass when δ̂ + 1.645·SE < 0.005. McNemar's p is printed
-   for the record.
+   per-window δ_w. Both tiers require δ̂ ≤ 0.005. Full additionally requires
+   δ̂ + 1.645·SE < 0.005; Standard-v2 reports this upper bound only (Ask #194).
+   McNemar's p is printed for the record.
 2. **KL non-inferiority.** d_w = mean over window w of KL_A − KL_B (full
    vocabulary, float64 from f16 log-probs on the reference side and the
    engine's f32 rows). Pass when the one-sided 95% percentile-bootstrap
-   upper bound of mean(d_w) is below 0.005 nat.
+   upper bound of mean(d_w) is strictly below 0.005 nat and the measured point
+   is ≤ 0.005 nat in both tiers.
 3. **Absolute floor** on each arm: top-1 ≥ 0.90 and mean KL ≤ 0.06 against
    the golden, over assistant-generated positions, every window within
    [0.80, 1.0] (a single window below 0.80 is a localized failure worth

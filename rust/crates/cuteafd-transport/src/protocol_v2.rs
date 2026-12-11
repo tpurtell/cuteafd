@@ -55,6 +55,10 @@ pub const EXPERT_PROTOCOL_V2_FLAG_SPARK_ROW_SHARDED_REDUCTION: u32 = 1 << 11;
 pub const EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES: u32 = 1 << 20;
 /// Combined native replies: the same E4M3/UE8M0 K32 layout as partial FP8 replies.
 pub const EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32: u32 = 1 << 21;
+/// Referenced partial replies (`cuteafd_core::reply_ref`): every compressed record carries
+/// its rank's gain against a reference direction (`PartialWire::reference_record_bytes`).
+/// Valid only with `EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES`; echoed in responses.
+pub const EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE: u32 = 1 << 22;
 const EXPERT_PROTOCOL_V2_SPARK_COLLECTIVE_PART_COUNT_SHIFT: u32 = 12;
 const EXPERT_PROTOCOL_V2_SPARK_COLLECTIVE_PART_COUNT_MASK: u32 =
     0x0f << EXPERT_PROTOCOL_V2_SPARK_COLLECTIVE_PART_COUNT_SHIFT;
@@ -432,19 +436,75 @@ pub enum PartialWire {
     Nvfp4 = 1,
     /// E4M3 values with a UE8M0 scale per 32 (record `E + E/32` bytes).
     Fp8 = 2,
+    /// Row-scaled NVFP4 (`cuteafd_core::nvfp4_row`): the NVFP4 record plus a 16-byte
+    /// row scale (record `E/2 + E/16 + 16` bytes), for partials normalized after the reply.
+    Nvfp4Row = 3,
+    /// K1 v1 per-64 `i8` groups (`cuteafd_core::i8_row`; record `E + E/32 + E/64` bytes).
+    I8 = 4,
+    /// Row-scaled signed 6-bit codes with an E5M3 scale per 32 (`cuteafd_core::i6_row`;
+    /// record `E * 6/8 + E/32 + 16` bytes with or without a reference).
+    I6 = 5,
 }
 
 impl PartialWire {
     pub fn from_u16(value: u16) -> Result<Self> {
-        match value { 1 => Ok(Self::Nvfp4), 2 => Ok(Self::Fp8),
-            other => bail!("ExpertProtocolV2 partial wide format {other} is neither nvfp4 (1) nor fp8 (2)") }
+        match value { 1 => Ok(Self::Nvfp4), 2 => Ok(Self::Fp8), 3 => Ok(Self::Nvfp4Row), 4 => Ok(Self::I8), 5 => Ok(Self::I6),
+            other => bail!("ExpertProtocolV2 partial wide format {other} is not nvfp4 (1), fp8 (2), row-scaled nvfp4 (3), i8 (4) or i6 (5)") }
     }
     pub fn other(self) -> Self {
-        match self { Self::Nvfp4 => Self::Fp8, Self::Fp8 => Self::Nvfp4 }
+        match self { Self::Nvfp4 | Self::Nvfp4Row | Self::I8 | Self::I6 => Self::Fp8, Self::Fp8 => Self::Nvfp4 }
     }
     pub fn record_bytes(self, width: usize) -> usize {
-        match self { Self::Nvfp4 => width / 2 + width / 16, Self::Fp8 => width + width / 32 }
+        match self { Self::Nvfp4 => width / 2 + width / 16, Self::Fp8 => width + width / 32,
+            Self::Nvfp4Row => width / 2 + width / 16 + cuteafd_core::nvfp4_row::ROW_SCALE_BYTES,
+            Self::I8 => width + width / 32 + width / 64,
+            Self::I6 => width * 6 / 8 + width / 32 + cuteafd_core::i6_row::TRAILER_BYTES }
     }
+    /// The record a reference-capable format writes (`cuteafd_core::reply_ref`); plain
+    /// NVFP4 never carries a reference.
+    pub fn reference_format(self) -> Option<cuteafd_core::reply_ref::ReferenceFormat> {
+        use cuteafd_core::reply_ref::ReferenceFormat;
+        match self { Self::Nvfp4 => None, Self::Fp8 => Some(ReferenceFormat::Fp8),
+            Self::Nvfp4Row => Some(ReferenceFormat::Nvfp4Row), Self::I8 => Some(ReferenceFormat::I8),
+            Self::I6 => Some(ReferenceFormat::I6) }
+    }
+    /// Record bytes under `EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE`: FP8 and `i8` append a
+    /// 16-byte gain trailer; row-scaled NVFP4 and `i6` keep the gain in their own trailer.
+    pub fn reference_record_bytes(self, width: usize) -> Result<usize> {
+        self.checked_record_bytes(width, true)
+    }
+
+    /// Bytes of one record at `width`, with or without the reference, from the codec's own
+    /// geometry (`cuteafd_core`): row-scaled NVFP4, `i8` and `i6` take positive multiples of
+    /// 1024, plain NVFP4 and FP8 multiples of 32, and a referenced record also needs a
+    /// format that carries a reference (`reply_ref::ReferenceFormat::record_bytes`).
+    pub fn checked_record_bytes(self, width: usize, reference: bool) -> Result<usize> {
+        use cuteafd_core::{i6_row, i8_row, nvfp4_row};
+        let bytes = if reference {
+            self.reference_format()
+                .with_context(|| format!("ExpertProtocolV2 {self:?} partial records never carry a reference"))?
+                .record_bytes(width, true)
+        } else {
+            match self {
+                Self::Nvfp4 | Self::Fp8 => (width > 0 && width % 32 == 0).then(|| self.record_bytes(width)),
+                Self::Nvfp4Row => nvfp4_row::record_bytes(width),
+                Self::I8 => i8_row::record_bytes(width),
+                Self::I6 => i6_row::record_bytes(width),
+            }
+        };
+        bytes.with_context(|| format!("ExpertProtocolV2 {self:?} partial records are not written at width {width}"))
+    }
+}
+
+/// Record bytes of the three partial regions (BF16, wide, `wide.other()`) at `width`: the one
+/// capability and geometry check of a partial reply, shared by `ExpertProtocolV2Request::validate`,
+/// the zero-copy `ExpertProtocolV2RequestView` and `PartialReplyPlan::layout_with`. Only a used
+/// compressed region is checked (an unused one sizes 0), so an all-BF16 plan accepts any wide
+/// format and the reference flag; BF16 records never carry a reference.
+pub fn partial_region_records(wide: PartialWire, used: [bool; 3], width: usize, reference: bool) -> Result<[usize; 3]> {
+    let compressed = |wire: PartialWire, used: bool| if used { wire.checked_record_bytes(width, reference) } else { Ok(0) };
+    Ok([width.checked_mul(2).context("partial BF16 record overflow")?,
+        compressed(wide, used[1])?, compressed(wide.other(), used[2])?])
 }
 
 /// Region of every request row (0: BF16, 1: wide, 2: the other compressed format), computed by the coordinator
@@ -486,6 +546,11 @@ pub(crate) fn response_payload_bytes(header: &ExpertProtocolV2ResponseHeader) ->
 pub const EXPERT_PROTOCOL_V2_PARTIAL_REGION_ALIGN: usize = 256;
 
 impl PartialReplyPlan {
+    /// Which of the three regions any row uses.
+    pub fn used_regions(&self) -> [bool; 3] {
+        std::array::from_fn(|region| self.regions.contains(&(region as u8)))
+    }
+
     pub fn validate(&self, rows: usize) -> Result<()> {
         if self.regions.len() != rows {
             bail!("ExpertProtocolV2 partial plan has {} region bits for {rows} rows", self.regions.len());
@@ -499,10 +564,17 @@ impl PartialReplyPlan {
     /// Each non-empty region starts at a 256-byte boundary. Empty regions do
     /// not extend the payload. The format of region 2 is `wide.other()`.
     pub fn layout(&self, topk: usize, width: usize) -> Result<PartialReplyLayout> {
+        self.layout_with(topk, width, false)
+    }
+
+    /// `layout` for a request with or without `EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE`:
+    /// referenced compressed records include their gain; BF16 records never carry one, and a
+    /// non-empty plain NVFP4 region refuses the flag, and a used region refuses a width its
+    /// codec does not write (`partial_region_records`).
+    pub fn layout_with(&self, topk: usize, width: usize, reference: bool) -> Result<PartialReplyLayout> {
         self.validate(self.regions.len())?;
         anyhow::ensure!(topk > 0 && width > 0 && width % 32 == 0, "invalid partial reply geometry");
-        let records = [width.checked_mul(2).context("partial BF16 record overflow")?,
-            self.wide.record_bytes(width), self.wide.other().record_bytes(width)];
+        let records = partial_region_records(self.wide, self.used_regions(), width, reference)?;
         let mut offsets = [0; 3];
         let mut bytes = [0; 3];
         let mut total = 0usize;
@@ -708,6 +780,7 @@ fn validate_flags(flags: u32, label: &str) -> Result<()> {
                 | EXPERT_PROTOCOL_V2_FLAG_SPARK_ROW_SHARDED_REDUCTION
                 | EXPERT_PROTOCOL_V2_SPARK_COLLECTIVE_PART_COUNT_MASK
                 | EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES
+                | EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE
         }
         "response" => {
             EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32
@@ -719,6 +792,7 @@ fn validate_flags(flags: u32, label: &str) -> Result<()> {
                 | EXPERT_PROTOCOL_V2_FLAG_RESPONSE_ROW_INDICES
                 | EXPERT_PROTOCOL_V2_FLAG_RESPONSE_MORE_CHUNKS
                 | EXPERT_PROTOCOL_V2_FLAG_RESPONSE_UNIT_PACE
+                | EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE
         }
         _ => EXPERT_PROTOCOL_V2_FLAG_DEBUG_CHECKSUM,
     };
@@ -731,6 +805,9 @@ fn validate_flags(flags: u32, label: &str) -> Result<()> {
         | EXPERT_PROTOCOL_V2_FLAG_RESPONSE_NVFP4_E2M1_FP8_E4M3);
     if formats.count_ones() > 1 {
         bail!("ExpertProtocolV2 {label} selects multiple low-precision response dtypes");
+    }
+    if flags & EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE != 0 && flags & EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES == 0 {
+        bail!("ExpertProtocolV2 {label} carries a partial reference without partial replies");
     }
     if label == "request" {
         if stream_plan_enabled(flags) && stream_data_enabled(flags) {

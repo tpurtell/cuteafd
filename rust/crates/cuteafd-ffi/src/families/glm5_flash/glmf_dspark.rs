@@ -137,8 +137,9 @@ impl NativeLibrary {
             i32::from(causal), i(head_dim)?, scale, stream) }, "block attention")
     }
 
-    /// Paged full-context attention. I32 page tables are [sequences, table_width],
-    /// with 64 rows per page. Ends are relative to each binding's storage origin.
+    /// Paged attention, full-context (`window == 0`) or windowed. I32 page tables are
+    /// [sequences, table_width], with 64 rows per page. Ends are relative to each
+    /// table row's first page: the binding origin, or a windowed scan's first page.
     ///
     /// # Safety
     /// Buffers satisfy [`Self::block_dspark_attention`]; every visible page ID

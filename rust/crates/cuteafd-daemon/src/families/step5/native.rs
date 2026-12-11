@@ -72,9 +72,17 @@ impl<'a> NativeLinear<'a> {
     /// Live programs a bucketed section launching this projection up to `rows` lacks.
     pub(super) fn missing_live(&self,rows:usize)->Vec<String> {
         match self {
-            Self::Trellis {weights,projection}=>projection.missing_live(match weights.side {
-                TrellisSide::Output=>cuteafd_ffi::dense_trellis::TrellisRoute::Local,
-                TrellisSide::Input=>cuteafd_ffi::dense_trellis::TrellisRoute::Core}, rows),
+            Self::Trellis {weights,projection}=>{
+                let route = match weights.side {
+                    TrellisSide::Output=>cuteafd_ffi::dense_trellis::TrellisRoute::Local,
+                    TrellisSide::Input=>cuteafd_ffi::dense_trellis::TrellisRoute::Core,
+                };
+                let mut missing = projection.missing_live(route, rows);
+                if weights.side == TrellisSide::Input {
+                    missing.extend(projection.program.missing_output_live_for(rows));
+                }
+                missing
+            }
             Self::Fp8 {projection,..}=>projection.missing_live(),
         }
     }
@@ -370,6 +378,116 @@ mod push_tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn k_split_trellis_missing_live_requires_output_live_twin() -> Result<()> {
+        use crate::shared::memory::device::Allocation;
+        use serde_json::json;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+
+        let (k, n, fused_cap) = (128usize, 256usize, 64usize);
+        let fused_scratch = cuteafd_ffi::dense_trellis::fused_scratch_bytes(fused_cap, k, n)?;
+        let ptrs = |names: &[&str]| names.iter().map(|p| json!({"name": p})).collect::<Vec<_>>();
+        let make_programs = |with_output_live: bool| -> Result<Programs<'_>> {
+            let mut entries = vec![
+                json!({
+                    "name": "dense_trellis_k6_in", "capacity_rows": 4096,
+                    "geometry": {"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096},
+                    "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales"]),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}], "scratch_bytes_at_capacity": {},
+                }),
+                json!({
+                    "name": "dense_trellis_k6_core", "capacity_rows": 4096,
+                    "geometry": {
+                        "abi_version": 1, "input_features": k, "output_features": n, "bits": 8,
+                        "codebook": "mul1", "sharded_side": 2, "rotation_count": 1, "max_rows": 4096,
+                        "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4,
+                    },
+                    "pointers": ptrs(&["rotated_inputs", "payload", "input_block_scales", "partial", "output"]),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {"partial": 4096 * n * 4},
+                }),
+                json!({
+                    "name": "dense_trellis_k6_out", "capacity_rows": 4096,
+                    "geometry": {"features": n, "output_dtype": "bf16", "max_rows": 4096},
+                    "pointers": ptrs(&["input", "svh", "output"]),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}], "scratch_bytes_at_capacity": {},
+                }),
+                json!({
+                    "name": "dense_trellis_k6_fused", "capacity_rows": fused_cap,
+                    "geometry": {
+                        "abi_version": 1, "fused_transform": true,
+                        "input_features": k, "output_features": n, "bits": 8, "codebook": "mul1",
+                        "sharded_side": 2, "max_rows": fused_cap, "split_k_blocks": 8, "splits": 1,
+                        "input_dtype": "bf16", "output_dtype": "raw_f32", "ctas_per_sm": 4,
+                        "exact_row_cap": fused_cap, "decode_route_thresholds": [],
+                    },
+                    "pointers": ptrs(&["x", "payload", "suh", "scratch", "output"]),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {"scratch": fused_scratch},
+                }),
+                json!({
+                    "name": "dense_trellis_k6_fused_live", "capacity_rows": fused_cap,
+                    "geometry": {
+                        "abi_version": 1, "fused_transform": true, "live_rows": true,
+                        "input_features": k, "output_features": n, "bits": 8, "codebook": "mul1",
+                        "sharded_side": 2, "max_rows": fused_cap, "split_k_blocks": 8, "splits": 1,
+                        "input_dtype": "bf16", "output_dtype": "raw_f32", "ctas_per_sm": 4,
+                        "exact_row_cap": fused_cap, "decode_route_thresholds": [],
+                    },
+                    "pointers": ptrs(&["x", "payload", "suh", "scratch", "output", "live_rows_ptr"]),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {"scratch": fused_scratch},
+                }),
+            ];
+            if with_output_live {
+                entries.push(json!({
+                    "name": "dense_trellis_k6_out_live", "capacity_rows": 4096,
+                    "geometry": {"features": n, "output_dtype": "bf16", "max_rows": 4096, "live_rows": true},
+                    "pointers": ptrs(&["input", "svh", "output", "live_rows_ptr"]),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}], "scratch_bytes_at_capacity": {},
+                }));
+            }
+            fixture.register_programs(&library, &entries)?;
+            library.programs()?.with_manifest_value(json!({
+                "families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": [{
+                    "shape": "step5_o_tp2", "input_features": k, "output_features": n,
+                    "sharded_side": 2, "bits": 8, "codebook": "mul1",
+                    "native_input": "in", "native_program": "core", "output_program": "out",
+                    "fused_program": "fused",
+                }]}},
+                "programs": entries,
+            }))
+        };
+        let make_weights = || -> Result<CoreWeights<'_>> {
+            Ok(CoreWeights {
+                payload: Allocation::new(device, n * k, crate::shared::memory::TEST)?,
+                suh: Allocation::new(device, k * 2, crate::shared::memory::TEST)?,
+                svh: Allocation::new(device, n * 2, crate::shared::memory::TEST)?,
+                shape: [n, k], side: TrellisSide::Input, bits: 8, codebook: Exl3Codebook::Mul1,
+            })
+        };
+
+        let progs_missing = make_programs(false)?;
+        let linear_missing = NativeLinear::Trellis {
+            weights: make_weights()?,
+            projection: Projection::load_geometry_bits(&progs_missing, k, n, 2, 8, "mul1", 64, TrellisDType::Bf16)?,
+        };
+        assert_eq!(linear_missing.missing_live(64), vec!["dense_trellis_k6_out_live".to_string()]);
+
+        let progs_full = make_programs(true)?;
+        let linear_full = NativeLinear::Trellis {
+            weights: make_weights()?,
+            projection: Projection::load_geometry_bits(&progs_full, k, n, 2, 8, "mul1", 64, TrellisDType::Bf16)?,
+        };
+        assert!(linear_full.missing_live(64).is_empty());
         Ok(())
     }
 }

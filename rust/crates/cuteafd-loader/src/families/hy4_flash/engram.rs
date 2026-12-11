@@ -4,7 +4,8 @@
 //! `formats::mapped_table::lookahead`.
 //!
 //! Matches `python/reference/families/hy4_flash/model.py` (`engram_rows`) and
-//! `quantization/hy4_flash/engram.py` (`decode_rows` / `_codes_and_scale`).
+//! the Hy4-flash quant pipeline's `quantization/hy4_flash/engram.py` (`decode_rows` /
+//! `_codes_and_scale`) at f7d709ce88 (deleted in #451).
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -314,7 +315,7 @@ impl Hy4EngramHasher {
 }
 
 // ---------------------------------------------------------------------------
-// Bitwise-exact OCP E4M3FN -> F32 / BF16 decoder matching quantization/hy4_flash/engram.py
+// Bitwise-exact OCP E4M3FN -> F32 / BF16 decoder matching quantization/hy4_flash/engram.py@f7d709ce88
 // ---------------------------------------------------------------------------
 
 #[inline]
@@ -350,7 +351,8 @@ pub fn e4m3fn_to_f32(code: u8) -> f32 {
 }
 
 /// Decode one 100-byte `fp8_e4m3_f32scale_row_interleaved_v1` row into 96 BF16 elements:
-/// `BF16(F32(code_e4m3) * scale_f32)`. Bitwise identical to `quantization/hy4_flash/engram.py:decode_rows`.
+/// `BF16(F32(code_e4m3) * scale_f32)`. Bitwise identical to `decode_rows` in
+/// `quantization/hy4_flash/engram.py` at f7d709ce88.
 #[inline]
 pub fn decode_fp8_row(packed: &[u8; ENGRAM_FP8_ROW_BYTES], out_bf16: &mut [u16; ENGRAM_EMBED_WIDTH]) {
     let scale = f32::from_le_bytes([packed[96], packed[97], packed[98], packed[99]]);

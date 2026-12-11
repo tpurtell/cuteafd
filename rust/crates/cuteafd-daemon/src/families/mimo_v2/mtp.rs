@@ -16,6 +16,13 @@
 //!
 //! The engine taps every step's last-layer rows into a hidden ring (256
 //! positions per sequence ring) that the stages read.
+//!
+//! **RHT-128 (`GQA_KV_CACHE=i8:i4mr`) invariant (Item #493 Wave 2, Review #1631 I1)**:
+//! Native MTP stages use ONLY their own unrotated SWA rings and target BF16 hidden
+//! history — they never read full-attention BMS KV pages and are explicitly excluded
+//! from `rht128-sign-tables`. Accordingly, `MTP + i8:i4mr` is supported cleanly with
+//! `mimo_swa_rings_mtp_hidden_bf16_v1` schema/geometry unchanged and an additive
+//! `/rht128=<digest>` suffix for the full-attention BMS cache.
 use crate::shared::memory::DeviceAllocation;
 use super::weights::MimoLayer;
 

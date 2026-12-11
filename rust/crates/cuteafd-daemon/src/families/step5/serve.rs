@@ -49,7 +49,8 @@ impl OnboardBudget {
                 let budgets = (0..2).map(|rank| {
                     let workspace = if catalog.exl3().is_some() {
                         Exl3Tp2::workspace_bytes_for_selection(package, ExpertGeometry::STEP5.hidden as usize,
-                            rows, Exl3RowPolicy::for_geometry(ExpertGeometry::STEP5), RtxSelectionPolicy::CanonicalDecode, Exl3Tp2::input_format_for(ExpertGeometry::STEP5))?
+                            rows, Exl3RowPolicy::for_geometry(ExpertGeometry::STEP5), RtxSelectionPolicy::CanonicalDecode, Exl3Tp2::input_format_for(ExpertGeometry::STEP5),
+                            crate::shared::experts::exl3::execution::Exl3Prefill::A16)?
                     } else {
                         Fp8MoeTp2::plan(catalog.fp8().context("Step-5 FP8 expert tensors")?, package, layers, rank, rows)?.workspace_bytes
                     };

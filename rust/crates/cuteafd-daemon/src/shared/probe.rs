@@ -108,12 +108,28 @@ mod first_request_tests {
             super::first_request(&once, completed, || calls.set(calls.get() + 1));
             assert_eq!(calls.get(), usize::from(completed > 0));
         }
-        for source in [include_str!("../families/glm5/serve.rs"),
-            include_str!("../families/glm5_flash/serve.rs"), include_str!("qwen/scheduler.rs")] {
+        for (name, source) in [
+            ("glm5", include_str!("../families/glm5/serve.rs")),
+            ("glm5_flash", include_str!("../families/glm5_flash/serve.rs")),
+            ("qwen", include_str!("qwen/scheduler.rs")),
+        ] {
             let publish = source.split_once("\nfn publish").unwrap().1.split_once("\n}\n").unwrap().0;
-            assert!(publish.contains("first_request(&FIRST, requests"));
-            assert!(!publish.contains("graph_capture_stats"));
-            assert!(source.contains("cache.tick();\n        publish(stats, requests"));
+            assert!(publish.contains("first_request(&FIRST, requests"), "{name}");
+            assert!(!publish.contains("graph_capture_stats"), "{name}");
+            if name == "qwen" {
+                assert!(
+                    source.contains("seen != counts"),
+                    "qwen PublishGate must always fire when completed request count increments"
+                );
+                assert!(
+                    source.contains(
+                        "cache.tick();\n        let idle = active.is_empty() && prefills.is_empty() && stalled.is_empty();\n        if gate.due(idle, [requests, generated_total, active.len() as u64, prefills.len() as u64, stalled.len() as u64],\n            Instant::now()) {\n            publish(stats, requests"
+                    ),
+                    "qwen scheduler loop must gate publish behind PublishGate at the completed-request boundary"
+                );
+            } else {
+                assert!(source.contains("cache.tick();\n        publish(stats, requests"), "{name}");
+            }
         }
     }
 }
@@ -130,6 +146,7 @@ pub(crate) fn graph_capture_stats(stats: &mut serde_json::Value) {
     let tables = cuteafd_loader::mapped_table_stats_with_intervals();
     if !tables.is_empty() { stats["mapped_tables"] = serde_json::json!(tables); }
     stats["graph_cache"] = serde_json::json!(crate::shared::decode_graph::device::snapshots());
+    stats["decode_graph_buckets"] = serde_json::json!(crate::shared::decode_graph::bucket_resolution());
     stats["graph_instantiate_ns"] = crate::shared::decode_graph::stats::GLOBAL.graph_instantiate_ns().into();
     stats["memory_reconciliation"] = crate::shared::memory_report::reconcile::snapshot();
     let sites = cuteafd_ffi::graph_capture_sites();

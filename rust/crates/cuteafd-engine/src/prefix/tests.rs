@@ -1047,6 +1047,44 @@ fn disabled_cache_is_a_plain_allocator() {
     assert_eq!((cache.pool().free(), cache.stats().captures_prompt), (8, 0));
 }
 
+/// A copy engine whose registrations cover none of the family's device memory.
+struct Unregistered(Shared);
+
+impl PinnedMemory for Unregistered {
+    fn allocate_chunk(&mut self, bytes: usize) -> anyhow::Result<HostChunk> { self.0.allocate_chunk(bytes) }
+    fn release_chunk(&mut self, chunk: HostChunk) -> anyhow::Result<()> { self.0.release_chunk(chunk) }
+}
+
+impl CopyEngine for Unregistered {
+    fn check_registered(&self, ranges: &[DeviceRange]) -> anyhow::Result<()> {
+        anyhow::ensure!(ranges.is_empty(), "snapshot copy address is not registered");
+        Ok(())
+    }
+    fn d2h(&mut self, stream: Stream, src: DeviceRange, dst: HostRange) -> anyhow::Result<()> { self.0.d2h(stream, src, dst) }
+    fn h2d(&mut self, stream: Stream, src: HostRange, dst: DeviceRange) -> anyhow::Result<()> { self.0.h2d(stream, src, dst) }
+    fn record(&mut self, stream: Stream) -> anyhow::Result<Event> { self.0.record(stream) }
+    fn completed(&mut self, event: Event) -> anyhow::Result<bool> { self.0.completed(event) }
+    fn wait(&mut self, event: Event, budget_ns: u64) -> anyhow::Result<bool> { self.0.wait(event, budget_ns) }
+    fn now_ns(&self) -> u64 { self.0.now_ns() }
+}
+
+/// #421: a family whose snapshot segments lie outside the copy engine's registered buffers
+/// fails the capture loudly, before any store is issued, instead of counting a failed store.
+#[test]
+fn host_store_refuses_snapshot_segments_outside_registered_buffers() {
+    let fake = Fake::new(24, 4, 8);
+    let host = HostConfig { bytes: 1 << 20, chunk_bytes: 1 << 16, min_tokens: 1, ..HostConfig::default() };
+    let mut cache = PrefixCache::new(fake.layout(), config(8, fake.slots),
+        Some((host, Unregistered(Shared(fake.mem.clone()))))).unwrap();
+    let tokens = seq(100, 16);
+    let mut p = cache.admit_cold(&fake, tokens.len(), tokens.len(), |pages| Placement {
+        pages, ring: 0, len: 0, ring_from: 0 }).unwrap().placement;
+    let logits = fake.forward(&mut p, &tokens).unwrap();
+    let error = cache.capture(&fake, SnapshotKind::Prompt, &tokens, &p, After::from_logits(&logits, true)).unwrap_err();
+    assert!(matches!(&error, PrefixError::Host(message) if message.contains("registered buffers")), "{error}");
+    assert_eq!(cache.stats().host.unwrap().stores_issued, 0);
+}
+
 #[test]
 fn host_tier_restores_evicted_snapshots_exactly_and_shares_identical_prefixes() {
     let fake = Fake::new(24, 4, 8);
@@ -2511,4 +2549,264 @@ fn a_restored_frontier_row_is_byte_identical_to_the_cold_row() {
     fake.forward(&mut restored_placement, &prompt).expect("the restored KV is byte-exact");
     cache.release(&fake, &restored_placement.pages).unwrap();
     cache.clear(&fake).unwrap();
+}
+
+/// #493: a paged-rule family (`ReuseRule::paged(N)`, `approximate_partial() == false`) must still
+/// promote a strictly higher-ranked host snapshot when a shorter device partial hit shares a
+/// common header (e.g. MiniMax's boilerplate system prompt). Equal-rank ties remain on device.
+#[test]
+fn paged_rule_promotes_deeper_host_hit_over_shorter_device_partial_hit() {
+    let seal = cuteafd_core::KV_BMS_SEAL_ROWS;
+    let header = seq(100, 2 * seal);
+    let mut seed = header.clone();
+    seed.extend(seq(10_000, seal + 20)); // 3*seal + 20 = 212 tokens
+    let mut filler = header;
+    filler.extend(seq(20_000, 40)); // shares 2*seal = 128 header tokens
+    for (open_page, want_resume, expect_after) in [
+        (OpenPageRows::CarriedByMark, seed.len(), true),
+        (OpenPageRows::NoBmsPages, seed.len(), true),
+        (OpenPageRows::NotCarried, 3 * seal, false),
+    ] {
+        let mut fake = Fake::new(256, 4, 4);
+        fake.rule = ReuseRule::paged(ROWS);
+        fake.open_page = open_page;
+        let mut cache = cache(&fake, 1, 1 << 22);
+        let settle = |cache: &mut PrefixCache<Shared>| {
+            fake.mem.borrow_mut().advance(10_000_000);
+            cache.tick();
+        };
+        let (resume, _, p) = serve(&mut cache, &fake, 0, &seed, &[], seed.len() + 8);
+        assert_eq!(resume, 0, "{open_page:?}");
+        settle(&mut cache);
+        cache.release(&fake, &p.pages).unwrap();
+        // Filler shares 2*seal header tokens with seed, then evicts seed from the 1-entry Prompt bank.
+        let (filler_resume, _, f) = serve(&mut cache, &fake, 1, &filler, &[], filler.len() + 8);
+        assert_eq!(filler_resume, 2 * seal, "{open_page:?}");
+        settle(&mut cache);
+        cache.release(&fake, &f.pages).unwrap();
+        assert_eq!(cache.stats().evictions, 1, "{open_page:?}: seed evicted to host");
+        // Device now holds only filler (rank 128), while host holds seed (rank 212 or 192).
+        assert_eq!(cache.peek(&seed, false), want_resume, "{open_page:?}: peek picks host seed");
+        let admitted = cache.admit(&fake, &seed, seed.len() + 8, false,
+            |pages| Placement { pages, ring: 2, len: 0, ring_from: 0 }).unwrap();
+        let source = admitted.source.as_ref().expect("promoted host snapshot");
+        assert_eq!(admitted.resume, want_resume, "{open_page:?}");
+        assert!(source.host, "{open_page:?}: must promote seed from host over shorter device hit");
+        assert_eq!(admitted.after.is_some(), expect_after, "{open_page:?}");
+        assert_eq!(cache.stats().host_promotions, 1, "{open_page:?}");
+        if expect_after {
+            let v = u64::from_le_bytes(value(3, &seed));
+            let expected_logits: Vec<f32> = (0..8).map(|i| ((v >> (i * 8)) & 0xff) as f32).collect();
+            assert_eq!(admitted.after.as_ref().unwrap().logits.as_deref(), Some(expected_logits.as_slice()));
+        }
+        let mut p = admitted.placement;
+        let mut next = seed.clone();
+        next.push(99_999);
+        fake.forward(&mut p, &next).unwrap();
+        cache.release(&fake, &p.pages).unwrap();
+        // Equal-rank repeat stays on device without triggering a redundant host promotion.
+        let repeat = cache.admit(&fake, &seed, seed.len() + 8, false,
+            |pages| Placement { pages, ring: 3, len: 0, ring_from: 0 }).unwrap();
+        assert_eq!(repeat.resume, want_resume, "{open_page:?}");
+        assert_eq!(cache.stats().host_promotions, 1, "{open_page:?}: tie stays on device");
+        cache.release(&fake, &repeat.placement.pages).unwrap();
+        cache.clear(&fake).unwrap();
+        assert_eq!((cache.pool().free(), cache.arena().in_use()), (256, 0), "{open_page:?}");
+    }
+}
+
+/// Exact-only families (`ReuseRule::EXACT`) and equal-row exact-ancestor ties promote a strictly
+/// higher-ranked host snapshot over a weaker device hit; equal-rank ties stay on device.
+#[test]
+fn exact_rule_and_ancestor_tiebreak_promote_higher_ranked_host_snapshots() {
+    // Part 1: ReuseRule::EXACT — deeper host ancestor beats shallow device ancestor.
+    {
+        let fake = Fake::new(64, 4, 4);
+        let mut cache = cache(&fake, 1, 1 << 20);
+        let shallow = seq(100, 12);
+        let mut deep = shallow.clone();
+        deep.extend(seq(500, 16));
+        let settle = |cache: &mut PrefixCache<Shared>| {
+            fake.mem.borrow_mut().advance(10_000_000);
+            cache.tick();
+        };
+        let (_, _, p) = serve(&mut cache, &fake, 0, &deep, &[], 32);
+        settle(&mut cache);
+        cache.release(&fake, &p.pages).unwrap();
+        // Capture shallow cold so deep is evicted to host while shallow stays on device.
+        let mut s = cache.admit_cold(&fake, shallow.len(), shallow.len(),
+            |pages| Placement { pages, ring: 1, len: 0, ring_from: 0 }).unwrap().placement;
+        let logits = fake.forward(&mut s, &shallow).unwrap();
+        assert!(cache.capture(&fake, SnapshotKind::Prompt, &shallow, &s,
+            After::from_logits(&logits, true)).unwrap());
+        settle(&mut cache);
+        cache.release(&fake, &s.pages).unwrap();
+        let mut next = deep.clone();
+        next.push(999);
+        assert_eq!(cache.peek(&next, false), deep.len());
+        let admitted = cache.admit(&fake, &next, 32, false,
+            |pages| Placement { pages, ring: 2, len: 0, ring_from: 0 }).unwrap();
+        assert_eq!(admitted.resume, deep.len());
+        assert!(admitted.source.as_ref().unwrap().host);
+        assert_eq!(cache.stats().host_promotions, 1);
+        let mut p = admitted.placement;
+        fake.forward(&mut p, &next).unwrap();
+        cache.release(&fake, &p.pages).unwrap();
+        // Repeat stays on device (tie).
+        let repeat = cache.admit(&fake, &next, 32, false,
+            |pages| Placement { pages, ring: 3, len: 0, ring_from: 0 }).unwrap();
+        assert_eq!(repeat.resume, deep.len());
+        assert_eq!(cache.stats().host_promotions, 1);
+        cache.release(&fake, &repeat.placement.pages).unwrap();
+        cache.clear(&fake).unwrap();
+        assert_eq!((cache.pool().free(), cache.arena().in_use()), (64, 0));
+    }
+    // Part 2: ReuseRule::paged(ROWS) — equal row count, exact host ancestor beats device partial.
+    {
+        let mut fake = Fake::new(64, 4, 4);
+        fake.rule = ReuseRule::paged(ROWS);
+        let mut cache = cache(&fake, 1, 1 << 20);
+        let exact = seq(100, 2 * ROWS);
+        let mut sibling = exact.clone();
+        sibling.extend(seq(900, 2 * ROWS));
+        let settle = |cache: &mut PrefixCache<Shared>| {
+            fake.mem.borrow_mut().advance(10_000_000);
+            cache.tick();
+        };
+        let (_, _, p) = serve(&mut cache, &fake, 0, &exact, &[], 32);
+        settle(&mut cache);
+        cache.release(&fake, &p.pages).unwrap();
+        // Sibling evicts exact to host; device holds sibling (partial match of 2*ROWS for exact+suffix).
+        let (_, _, s) = serve(&mut cache, &fake, 1, &sibling, &[], 32);
+        settle(&mut cache);
+        cache.release(&fake, &s.pages).unwrap();
+        let mut query = exact.clone();
+        query.extend(seq(2000, 3));
+        // Both save 2*ROWS rows, but host `exact` is an exact ancestor (rank (8, true) > (8, false)).
+        let admitted = cache.admit(&fake, &query, 32, false,
+            |pages| Placement { pages, ring: 2, len: 0, ring_from: 0 }).unwrap();
+        let source = admitted.source.as_ref().unwrap();
+        assert_eq!((admitted.resume, source.host, source.partial), (exact.len(), true, false));
+        assert_eq!(cache.stats().host_promotions, 1);
+        let mut p = admitted.placement;
+        fake.forward(&mut p, &query).unwrap();
+        cache.release(&fake, &p.pages).unwrap();
+        cache.clear(&fake).unwrap();
+        assert_eq!((cache.pool().free(), cache.arena().in_use()), (64, 0));
+    }
+}
+
+/// When a strictly better host promotion fails under `ReuseRule::paged(ROWS)`, admission falls back
+/// to the surviving device partial hit if still retained, or to cold if promotion evicted it first.
+#[test]
+fn host_better_promotion_failure_falls_back_cleanly_on_paged_rule() {
+    use cuteafd_hostcache::copy::CopyFault;
+    let header = seq(100, 2 * ROWS); // 8 tokens = 2 pages
+    let mut seed = header.clone();
+    seed.extend(seq(1000, 3 * ROWS)); // 20 tokens = 5 pages
+    let mut filler = header;
+    filler.extend(seq(2000, 2 * ROWS)); // 16 tokens = 4 pages
+    // Plenty of pages (32): filler stays retained when seed promotion fails -> fallback to filler.
+    // Tight pages (7): seed promotion needs 5 pages and must evict filler (4 pages) first -> cold.
+    for (pool_pages, expect_resume) in [(32usize, 2 * ROWS), (7, 0)] {
+        let mut fake = Fake::new(pool_pages, 4, 4);
+        fake.rule = ReuseRule::paged(ROWS);
+        let mut cache = cache(&fake, 1, 1 << 20);
+        let settle = |cache: &mut PrefixCache<Shared>| {
+            fake.mem.borrow_mut().advance(10_000_000);
+            cache.tick();
+        };
+        let (_, _, p) = serve(&mut cache, &fake, 0, &seed, &[], seed.len());
+        settle(&mut cache);
+        cache.release(&fake, &p.pages).unwrap();
+        let (filler_resume, _, f) = serve(&mut cache, &fake, 1, &filler, &[], filler.len());
+        assert_eq!(filler_resume, 2 * ROWS, "pool_pages={pool_pages}");
+        settle(&mut cache);
+        cache.release(&fake, &f.pages).unwrap();
+        fake.mem.borrow_mut().inject(CopyFault::IssueFails(Stream::Restore));
+        let admitted = cache.admit(&fake, &seed, seed.len(), false,
+            |pages| Placement { pages, ring: 2, len: 0, ring_from: 0 }).unwrap();
+        assert_eq!(admitted.resume, expect_resume, "pool_pages={pool_pages}");
+        assert_eq!(cache.stats().host_promotions, 0, "pool_pages={pool_pages}");
+        assert_eq!(cache.stats().restore_failures, 1, "pool_pages={pool_pages}");
+        if expect_resume > 0 {
+            let source = admitted.source.as_ref().expect("device fallback hit");
+            assert!(!source.host && source.partial);
+        } else {
+            assert!(admitted.source.is_none());
+        }
+        let mut p = admitted.placement;
+        fake.forward(&mut p, &seed).unwrap();
+        cache.release(&fake, &p.pages).unwrap();
+        cache.clear(&fake).unwrap();
+        assert_eq!((cache.pool().free(), cache.arena().in_use()), (pool_pages, 0), "pool_pages={pool_pages}");
+    }
+}
+
+/// Under `ReuseRule::paged(ROWS)`, a strict prefix prompt whose length is a page multiple must
+/// never skip its entire prefill or serve the longer snapshot's `after` logits (which belong to
+/// the longer snapshot's frontier, not the prefix's end). Holds on device, host, and media paths.
+#[test]
+fn paged_partial_prefix_matching_whole_prompt_never_serves_longer_snapshots_after() {
+    let mut fake = Fake::new(64, 4, 4);
+    fake.rule = ReuseRule::paged(ROWS);
+    let mut cache = cache(&fake, 4, 1 << 20);
+    let long = seq(100, 4 * ROWS); // 16 tokens
+    let mut p = cache.admit_cold(&fake, long.len(), long.len(),
+        |pages| Placement { pages, ring: 0, len: 0, ring_from: 0 }).unwrap().placement;
+    let long_logits = fake.forward(&mut p, &long).unwrap();
+    assert!(cache.capture(&fake, SnapshotKind::Prompt, &long, &p,
+        After::from_logits(&long_logits, true)).unwrap());
+    fake.mem.borrow_mut().advance(10_000_000);
+    cache.tick();
+    cache.release(&fake, &p.pages).unwrap();
+    let prefix_2pages = &long[..2 * ROWS]; // 8 tokens = 2 pages, strict prefix of 16
+    let prefix_1page = &long[..ROWS]; // 4 tokens = 1 page, backoff leaves 0 pages
+    for host_only in [false, true] {
+        for sampled in [false, true] {
+            if host_only { cache.clear(&fake).unwrap(); }
+            assert_eq!(cache.peek(prefix_2pages, sampled), ROWS, "host_only={host_only} sampled={sampled}");
+            let admitted = cache.admit(&fake, prefix_2pages, prefix_2pages.len(), sampled,
+                |pages| Placement { pages, ring: 1, len: 0, ring_from: 0 }).unwrap();
+            assert_eq!(admitted.resume, ROWS, "host_only={host_only} sampled={sampled}");
+            assert!(admitted.after.is_none(), "must not serve longer snapshot's after logits");
+            let source = admitted.source.as_ref().expect("partial page hit");
+            assert!(source.partial);
+            assert_eq!(source.host, host_only, "host_only={host_only} sampled={sampled}");
+            let mut q = admitted.placement;
+            let prefix_logits = fake.forward(&mut q, prefix_2pages).unwrap();
+            assert_ne!(prefix_logits, long_logits);
+            cache.release(&fake, &q.pages).unwrap();
+            // Single-page strict prefix backs off below 1 full page -> cold prefill.
+            assert_eq!(cache.peek(prefix_1page, sampled), 0, "host_only={host_only} sampled={sampled}");
+            let cold = cache.admit(&fake, prefix_1page, prefix_1page.len(), sampled,
+                |pages| Placement { pages, ring: 2, len: 0, ring_from: 0 }).unwrap();
+            assert_eq!((cold.resume, cold.after.is_none(), cold.source.is_none()), (0, true, true));
+            let mut r = cold.placement;
+            fake.forward(&mut r, prefix_1page).unwrap();
+            cache.release(&fake, &r.pages).unwrap();
+        }
+    }
+    cache.clear(&fake).unwrap();
+    // Media path (`media_resume` on device and host) enforces the same invariant.
+    let image = MediaSpan { start: 0, len: 2, key: ImageKey([5; 32]).into() };
+    let long_media = MediaKeys::new(&long, 5000, &[image]).unwrap();
+    let short_media = MediaKeys::new(prefix_2pages, 5000, &[image]).unwrap();
+    let mp = media_capture(&mut cache, &fake, &long_media, long_media.tokens(), 0);
+    fake.mem.borrow_mut().advance(10_000_000);
+    cache.tick();
+    cache.release(&fake, &mp.pages).unwrap();
+    for host_only in [false, true] {
+        if host_only { cache.clear(&fake).unwrap(); }
+        assert_eq!(cache.peek_media(short_media.tokens(), short_media.spans(), false), ROWS, "media host_only={host_only}");
+        let admitted = cache.admit_media(&fake, short_media.tokens(), short_media.spans(),
+            short_media.tokens().len(), false, |pages| media_place(pages, 1)).unwrap();
+        assert_eq!(admitted.resume, ROWS, "media host_only={host_only}");
+        assert!(admitted.after.is_none(), "media path must not serve longer snapshot's after logits");
+        let mut q = admitted.placement;
+        fake.forward(&mut q, short_media.tokens()).unwrap();
+        cache.release(&fake, &q.pages).unwrap();
+    }
+    cache.clear(&fake).unwrap();
+    assert_eq!((cache.pool().free(), cache.arena().in_use()), (64, 0));
 }

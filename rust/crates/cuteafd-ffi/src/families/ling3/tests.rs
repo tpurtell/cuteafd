@@ -79,6 +79,7 @@ fn rank_norm_pack_fixture(layout: MlaKvLayout, live_rows: bool) -> (ProgramSpec,
         "mrope_section": [8, 12, 12],
         "rope_pairing": "interleaved",
         "rope_phase_round": "bf16",
+        "rope_mscale": "runtime_float32",
         "kv_cache": kv_cache_manifest_str(layout),
         "kv_cache_tag": layout.program_tag(),
         "record_bytes": kv_record_bytes(layout),
@@ -109,9 +110,13 @@ fn rank_norm_pack_fixture(layout: MlaKvLayout, live_rows: bool) -> (ProgramSpec,
             {"name": "rows", "type": "int32"},
             {"name": "staging_slot_stride", "type": "int64"},
             {"name": "launch_rows_stride", "type": "int64"},
+            {"name": "rope_mscale", "type": "float32"},
         ])
     } else {
-        json!([{"name": "rows", "type": "int32"}])
+        json!([
+            {"name": "rows", "type": "int32"},
+            {"name": "rope_mscale", "type": "float32"},
+        ])
     };
     let entry = json!({
         "name": LingMlaRankNormPack::program_name(layout, live_rows),
@@ -218,6 +223,55 @@ fn dense_mla_fixture(
     (spec_from_entry(&entry), entry)
 }
 
+fn bms_latent_fixture(live_rows: bool) -> (ProgramSpec, serde_json::Value) {
+    let cap = if live_rows { 64 } else { 4096 };
+    let bl = BmsLatentLayout {
+        qkv_a_stride: QKV_A_STRIDE,
+        capacity: cap,
+        live_rows,
+    };
+    let ptrs: Vec<_> = bl
+        .expected_pointers()
+        .into_iter()
+        .zip(bl.pointer_contract())
+        .map(|(n, (dt, sh, ro))| json!({"name": n, "dtype": dt, "shape": sh, "role": ro}))
+        .collect();
+    let mut geom = json!({
+        "family": "ling3",
+        "q_lora_rank": 1536,
+        "kv_lora_rank": 512,
+        "qk_rope_dim": 64,
+        "qkv_a_stride": QKV_A_STRIDE,
+        "norm_eps": NORM_EPS,
+        "mla_norm_round": "f32",
+        "mrope_layout": "video_rope",
+        "mrope_section": [8, 12, 12],
+        "rope_pairing": "interleaved",
+        "rope_phase_round": "bf16",
+        "rope_mscale": "runtime_float32",
+        "bms_version": BMS_PAGE_VERSION,
+        "kv_bms_page_version": BMS_PAGE_VERSION,
+        "page_rows": 64,
+        "mode": "latent_prepass",
+    });
+    if live_rows {
+        geom["live_rows"] = json!(true);
+    }
+    let entry = json!({
+        "name": LingMlaBmsLatent::program_name(live_rows),
+        "op": "mla_bms_latent",
+        "capacity_rows": cap,
+        "pointers": ptrs,
+        "scalars": [
+            {"name": "rows", "type": "int32"},
+            {"name": "rope_mscale", "type": "float32"},
+        ],
+        "scratch_bytes_at_capacity": {},
+        "geometry": geom,
+    });
+    (spec_from_entry(&entry), entry)
+}
+
 fn q_absorb_fixture(heads: usize, mode: LingBatchedMode, live_rows: bool) -> (ProgramSpec, serde_json::Value) {
     let cap = match mode {
         LingBatchedMode::Decode => 128,
@@ -243,6 +297,7 @@ fn q_absorb_fixture(heads: usize, mode: LingBatchedMode, live_rows: bool) -> (Pr
         "mrope_section": [8, 12, 12],
         "rope_pairing": "interleaved",
         "rope_phase_round": "bf16",
+        "rope_mscale": "runtime_float32",
     });
     if live_rows {
         geom["live_rows"] = json!(true);
@@ -258,7 +313,10 @@ fn q_absorb_fixture(heads: usize, mode: LingBatchedMode, live_rows: bool) -> (Pr
         "op": "mla_q_absorb_fp8",
         "capacity_rows": cap,
         "pointers": ptrs,
-        "scalars": [{"name": "rows", "type": "int32"}],
+        "scalars": [
+            {"name": "rows", "type": "int32"},
+            {"name": "rope_mscale", "type": "float32"},
+        ],
         "scratch_bytes_at_capacity": {},
         "geometry": geom,
     });
@@ -440,6 +498,7 @@ fn rank_norm_pack_all_8_modes_big_pid_and_negative_checks() {
             let base = RankNormPackBatch {
                 rows: 32,
                 cache_pages: 100_000, // > 2 GiB pool for bf16/fp8/i8/i4/i4m!
+                rope_mscale: 1.0,
                 qkv_a: make_buf(0, 32 * QKV_A_STRIDE * 2),
                 q_norm: make_buf(1, Q_LORA_RANK * 2),
                 kv_norm: make_buf(2, KV_LORA_RANK * 2),
@@ -513,49 +572,22 @@ fn rank_norm_pack_all_8_modes_big_pid_and_negative_checks() {
 #[test]
 fn bms_latent_open_write_and_sealers_validate_positive_and_negative() {
     for live in [false, true] {
-        let cap = if live { 64 } else { 4096 };
-        let bl = BmsLatentLayout {
-            qkv_a_stride: QKV_A_STRIDE,
-            capacity: cap,
-            live_rows: live,
-        };
-        let ptrs: Vec<_> = bl
-            .expected_pointers()
-            .into_iter()
-            .zip(bl.pointer_contract())
-            .map(|(n, (dt, sh, ro))| json!({"name": n, "dtype": dt, "shape": sh, "role": ro}))
-            .collect();
-        let mut geom = json!({
-            "family": "ling3",
-            "q_lora_rank": 1536,
-            "kv_lora_rank": 512,
-            "qk_rope_dim": 64,
-            "qkv_a_stride": QKV_A_STRIDE,
-            "norm_eps": NORM_EPS,
-            "mla_norm_round": "f32",
-            "mrope_layout": "video_rope",
-            "mrope_section": [8, 12, 12],
-            "rope_pairing": "interleaved",
-            "rope_phase_round": "bf16",
-            "bms_version": BMS_PAGE_VERSION,
-            "kv_bms_page_version": BMS_PAGE_VERSION,
-            "page_rows": 64,
-            "mode": "latent_prepass",
-        });
-        if live {
-            geom["live_rows"] = json!(true);
-        }
-        let entry = json!({
-            "name": LingMlaBmsLatent::program_name(live),
-            "op": "mla_bms_latent",
-            "capacity_rows": cap,
-            "pointers": ptrs,
-            "scalars": [{"name": "rows", "type": "int32"}],
-            "scratch_bytes_at_capacity": {},
-            "geometry": geom,
-        });
-        let spec = spec_from_entry(&entry);
+        let (spec, entry) = bms_latent_fixture(live);
+        let bl = validate_bms_latent_entry(&spec, &entry).unwrap();
         validate_entry(&spec, &entry).unwrap();
+        let batch = BmsLatentBatch {
+            rows: 16,
+            rope_mscale: 1.0,
+            qkv_a: make_buf(0, 16 * QKV_A_STRIDE * 2),
+            q_norm: make_buf(1, Q_LORA_RANK * 2),
+            kv_norm: make_buf(2, KV_LORA_RANK * 2),
+            positions: make_buf(3, 16 * 24),
+            inv_freq: make_buf(4, 32 * 4),
+            q_resid: make_buf(5, 16 * Q_LORA_RANK * 2),
+            latent: make_buf(6, 16 * KV_LORA_RANK * 2),
+            rope: make_buf(7, 16 * QK_ROPE_DIM * 2),
+        };
+        assert!(bl.validate_batch(batch).is_ok());
         if live {
             let mut bad = spec.clone();
             bad.capacity_rows = 128;
@@ -661,6 +693,7 @@ fn q_absorb_uv_and_gate_uv_enforce_native_fp8_weights_and_bf16_g_logits() {
                 validate_entry(&qs, &qe).unwrap();
                 let qb = QAbsorbFp8Batch {
                     rows: 16,
+                    rope_mscale: 1.0,
                     q_raw: make_buf(0, 16 * heads * 192 * 2),
                     w_uk: make_buf(1, heads * 512 * 128),
                     s_uk: make_buf(2, heads * 512 * 2 * 4),
@@ -900,8 +933,13 @@ fn programs_attach_validates_ling3_kda_and_mla_and_rejects_corrupt_entries() {
         ],
     });
     let (_, rnp_fp8) = rank_norm_pack_fixture(MlaKvLayout::Fp8, false);
+    let (_, rnp_fp8_live) = rank_norm_pack_fixture(MlaKvLayout::Fp8, true);
     let (_, rnp_i4m) = rank_norm_pack_fixture(MlaKvLayout::I4m, false);
     let (_, rnp_i4m_live) = rank_norm_pack_fixture(MlaKvLayout::I4m, true);
+    let (_, bms_lat) = bms_latent_fixture(false);
+    let (_, bms_lat_live) = bms_latent_fixture(true);
+    let (_, q_abs) = q_absorb_fixture(64, LingBatchedMode::Decode, false);
+    let (_, q_abs_live) = q_absorb_fixture(64, LingBatchedMode::Decode, true);
     let (_, dense_i4m) = dense_mla_fixture(64, MlaKvLayout::I4m, LingMlaMode::Decode, 64, 1_048_576, false);
     let (_, dense_i4m_live) = dense_mla_fixture(64, MlaKvLayout::I4m, LingMlaMode::Decode, 64, 1_048_576, true);
     let (_, gate_uv) = uv_fixture(64, LingBatchedMode::Decode, true, false);
@@ -909,9 +947,14 @@ fn programs_attach_validates_ling3_kda_and_mla_and_rejects_corrupt_entries() {
     let entries = vec![
         kda_core_m64.clone(),
         kda_commit_m128.clone(),
-        rnp_fp8,
+        rnp_fp8.clone(),
+        rnp_fp8_live,
         rnp_i4m.clone(),
         rnp_i4m_live,
+        bms_lat,
+        bms_lat_live,
+        q_abs.clone(),
+        q_abs_live,
         dense_i4m.clone(),
         dense_i4m_live,
         gate_uv,
@@ -928,6 +971,30 @@ fn programs_attach_validates_ling3_kda_and_mla_and_rejects_corrupt_entries() {
         &[],
     )
     .unwrap();
+    crate::validate_live_twin(
+        programs.spec("ling3_mla_rank_norm_pack_fp8").unwrap(),
+        programs.spec("ling3_mla_rank_norm_pack_fp8_live").unwrap(),
+        &["max_rows"],
+    )
+    .unwrap();
+    crate::validate_live_twin(
+        programs.spec("ling3_mla_rank_norm_pack_i4m").unwrap(),
+        programs.spec("ling3_mla_rank_norm_pack_i4m_live").unwrap(),
+        &["max_rows"],
+    )
+    .unwrap();
+    crate::validate_live_twin(
+        programs.spec("ling3_mla_bms_latent").unwrap(),
+        programs.spec("ling3_mla_bms_latent_live").unwrap(),
+        &["max_rows"],
+    )
+    .unwrap();
+    crate::validate_live_twin(
+        programs.spec("ling3_mla_q_absorb_fp8_h64_decode").unwrap(),
+        programs.spec("ling3_mla_q_absorb_fp8_h64_decode_live").unwrap(),
+        &[],
+    )
+    .unwrap();
 
     // Negative: corrupt entries must fail closed inside Programs::attach.
     let try_attach = |entry: serde_json::Value| {
@@ -935,6 +1002,14 @@ fn programs_attach_validates_ling3_kda_and_mla_and_rejects_corrupt_entries() {
         fixture.register_programs(&library, &list).unwrap();
         library.programs().unwrap().with_manifest_value(json!({"programs": list}))
     };
+
+    let mut legacy_rnp = rnp_fp8;
+    legacy_rnp["scalars"] = json!([{"name": "rows", "type": "int32"}]);
+    assert!(try_attach(legacy_rnp).is_err());
+
+    let mut legacy_q_abs = q_abs;
+    legacy_q_abs["scalars"] = json!([{"name": "rows", "type": "int32"}]);
+    assert!(try_attach(legacy_q_abs).is_err());
 
     let mut bad_bms_hdr = rnp_i4m;
     bad_bms_hdr["geometry"]["header_bytes"] = json!(1088);
@@ -1216,4 +1291,373 @@ fn exported_ling3_manifest_validates_end_to_end() {
             && fp8_proj_count > 0
             && live_twin_count > 0
     );
+}
+
+#[test]
+fn rope_mscale_validation_accepts_bounds_and_rejects_invalid_values() {
+    let valid_mscales = [1.0_f32, 1.1386294_f32, f32::MIN_POSITIVE, 4.0_f32];
+    let invalid_mscales = [
+        0.0_f32,
+        -0.0_f32,
+        -1.0_f32,
+        f32::MIN_POSITIVE / 2.0,
+        f32::from_bits(1),
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        4.0001_f32,
+        f32::from_bits(4.0_f32.to_bits() + 1),
+    ];
+
+    for m in valid_mscales {
+        assert!(validate_rope_mscale(m).is_ok(), "expected valid rope_mscale={m:?}");
+    }
+    for m in invalid_mscales {
+        let err = validate_rope_mscale(m).unwrap_err();
+        assert!(
+            matches!(err, LingMlaError::InvalidRopeMscale { .. }),
+            "expected InvalidRopeMscale for {m:?}, got {err:?}"
+        );
+    }
+
+    let rnp_fp8 = RankNormPackLayout {
+        kv_layout: MlaKvLayout::Fp8,
+        qkv_a_stride: QKV_A_STRIDE,
+        capacity: 128,
+        live_rows: false,
+    };
+    let rnp_bms = RankNormPackLayout {
+        kv_layout: MlaKvLayout::I4m,
+        qkv_a_stride: QKV_A_STRIDE,
+        capacity: 64,
+        live_rows: true,
+    };
+    let bms_lat = BmsLatentLayout {
+        qkv_a_stride: QKV_A_STRIDE,
+        capacity: 64,
+        live_rows: false,
+    };
+    let q_abs = QAbsorbFp8Layout {
+        heads: 64,
+        mode: LingBatchedMode::Decode,
+        capacity: 128,
+        live_rows: false,
+    };
+
+    let make_rnp = |kv: MlaKvLayout, rope_mscale: f32| RankNormPackBatch {
+        rows: 16,
+        cache_pages: 4,
+        rope_mscale,
+        qkv_a: make_buf(0, 16 * QKV_A_STRIDE * 2),
+        q_norm: make_buf(1, Q_LORA_RANK * 2),
+        kv_norm: make_buf(2, KV_LORA_RANK * 2),
+        slots: make_buf(3, 16 * 8),
+        positions: make_buf(4, 16 * 24),
+        inv_freq: make_buf(5, 32 * 4),
+        q_resid: make_buf(6, 16 * Q_LORA_RANK * 2),
+        kv_cache: make_buf(7, 4 * kv_page_stride_bytes(kv)),
+    };
+    let make_rnp_bms = |rope_mscale: f32| RankNormPackBmsBatch {
+        base: make_rnp(MlaKvLayout::I4m, rope_mscale),
+        staging: make_buf(8, 2 * (BMS_STAGING_SLOT_ELEMS as usize) * 2),
+        staging_slots: make_buf(9, 16 * 4),
+        launch_rows: make_buf(10, 0),
+        staging_slots_count: 2,
+        staging_slot_stride: BMS_STAGING_SLOT_ELEMS,
+        launch_rows_stride: 0,
+    };
+    let make_lat = |rope_mscale: f32| BmsLatentBatch {
+        rows: 16,
+        rope_mscale,
+        qkv_a: make_buf(0, 16 * QKV_A_STRIDE * 2),
+        q_norm: make_buf(1, Q_LORA_RANK * 2),
+        kv_norm: make_buf(2, KV_LORA_RANK * 2),
+        positions: make_buf(3, 16 * 24),
+        inv_freq: make_buf(4, 32 * 4),
+        q_resid: make_buf(5, 16 * Q_LORA_RANK * 2),
+        latent: make_buf(6, 16 * KV_LORA_RANK * 2),
+        rope: make_buf(7, 16 * QK_ROPE_DIM * 2),
+    };
+    let make_qa = |rope_mscale: f32| QAbsorbFp8Batch {
+        rows: 16,
+        rope_mscale,
+        q_raw: make_buf(0, 16 * 64 * 192 * 2),
+        w_uk: make_buf(1, 64 * 512 * 128),
+        s_uk: make_buf(2, 64 * 512 * 2 * 4),
+        positions: make_buf(3, 16 * 24),
+        inv_freq: make_buf(4, 32 * 4),
+        query: make_buf(5, 16 * 64 * 576 * 2),
+    };
+
+    for m in valid_mscales {
+        assert!(rnp_fp8.validate_non_bms_batch(make_rnp(MlaKvLayout::Fp8, m)).is_ok());
+        assert!(rnp_bms.validate_bms_batch(make_rnp_bms(m)).is_ok());
+        assert!(bms_lat.validate_batch(make_lat(m)).is_ok());
+        assert!(q_abs.validate_batch(make_qa(m)).is_ok());
+    }
+    for m in invalid_mscales {
+        assert!(matches!(
+            rnp_fp8.validate_non_bms_batch(make_rnp(MlaKvLayout::Fp8, m)),
+            Err(LingMlaError::InvalidRopeMscale { .. })
+        ));
+        assert!(matches!(
+            rnp_bms.validate_bms_batch(make_rnp_bms(m)),
+            Err(LingMlaError::InvalidRopeMscale { .. })
+        ));
+        assert!(matches!(
+            bms_lat.validate_batch(make_lat(m)),
+            Err(LingMlaError::InvalidRopeMscale { .. })
+        ));
+        assert!(matches!(
+            q_abs.validate_batch(make_qa(m)),
+            Err(LingMlaError::InvalidRopeMscale { .. })
+        ));
+    }
+}
+
+#[test]
+fn rope_mscale_abi_enforced_on_all_24_rope_programs_and_rejected_on_non_rope() {
+    // All 24 RoPE-computing Ling3 MLA programs:
+    // - 16 rank_norm_pack_* (8 KV formats x {exact, _live})
+    // - 2 bms_latent ({exact, _live})
+    // - 6 q_absorb_fp8 (h{64,32} x {decode, decode_live, prefill})
+    let mut rope_entries: Vec<(ProgramSpec, serde_json::Value)> = Vec::new();
+    for kv in ALL_KV_LAYOUTS {
+        for live in [false, true] {
+            rope_entries.push(rank_norm_pack_fixture(kv, live));
+        }
+    }
+    for live in [false, true] {
+        rope_entries.push(bms_latent_fixture(live));
+    }
+    for heads in [64, 32] {
+        for (mode, live) in [
+            (LingBatchedMode::Decode, false),
+            (LingBatchedMode::Decode, true),
+            (LingBatchedMode::Prefill, false),
+        ] {
+            rope_entries.push(q_absorb_fixture(heads, mode, live));
+        }
+    }
+    assert_eq!(rope_entries.len(), 24);
+
+    for (spec, entry) in &rope_entries {
+        validate_entry(spec, entry).unwrap_or_else(|e| panic!("{}: {e}", spec.name));
+        assert_eq!(spec.scalar_kinds.last(), Some(&b'f'), "{}", spec.name);
+        assert_eq!(spec.geometry["rope_mscale"].as_str(), Some("runtime_float32"), "{}", spec.name);
+
+        // Missing trailing rope_mscale scalar (legacy ABI) must fail closed.
+        let mut legacy = entry.clone();
+        legacy["scalars"].as_array_mut().unwrap().pop();
+        assert!(validate_entry(&spec_from_entry(&legacy), &legacy).is_err(), "{}", spec.name);
+
+        // Wrong rope_mscale scalar type must fail closed.
+        let mut wrong_type = entry.clone();
+        wrong_type["scalars"].as_array_mut().unwrap().last_mut().unwrap()["type"] = json!("int32");
+        assert!(validate_entry(&spec_from_entry(&wrong_type), &wrong_type).is_err(), "{}", spec.name);
+
+        // Reordered scalars (rope_mscale not trailing) must fail closed.
+        let mut swapped = entry.clone();
+        let arr = swapped["scalars"].as_array_mut().unwrap();
+        let last = arr.len() - 1;
+        arr.swap(0, last);
+        assert!(validate_entry(&spec_from_entry(&swapped), &swapped).is_err(), "{}", spec.name);
+
+        // Missing or wrong geometry.rope_mscale must fail closed.
+        let mut bad_geom = entry.clone();
+        bad_geom["geometry"].as_object_mut().unwrap().remove("rope_mscale");
+        assert!(validate_entry(&spec_from_entry(&bad_geom), &bad_geom).is_err(), "{}", spec.name);
+    }
+
+    // Non-RoPE Ling3 MLA programs must stay unchanged and refuse any stray rope_mscale scalar.
+    let (_, dense_dec) = dense_mla_fixture(64, MlaKvLayout::Fp8, LingMlaMode::Decode, 128, MAX_CONTEXT, false);
+    let (_, dense_ext) = dense_mla_fixture(64, MlaKvLayout::Fp8, LingMlaMode::Extend, 4096, MAX_CONTEXT, false);
+    let (_, uv_dec) = uv_fixture(64, LingBatchedMode::Decode, false, false);
+    let (_, guv_dec) = uv_fixture(64, LingBatchedMode::Decode, true, false);
+    for non_rope in [dense_dec, dense_ext, uv_dec, guv_dec] {
+        validate_entry(&spec_from_entry(&non_rope), &non_rope).unwrap();
+        let mut stray = non_rope.clone();
+        stray["scalars"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "rope_mscale", "type": "float32"}));
+        assert!(validate_entry(&spec_from_entry(&stray), &stray).is_err());
+    }
+}
+
+#[test]
+fn rope_mscale_ffi_launch_marshals_trailing_f32_bits_and_blocks_invalid_before_launch() {
+    #[repr(align(16))]
+    struct AlignedWord([u32; 4]);
+
+    let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+    let library = fixture.load().unwrap();
+
+    let (_, rnp_fp8) = rank_norm_pack_fixture(MlaKvLayout::Fp8, false);
+    let (_, rnp_fp8_live) = rank_norm_pack_fixture(MlaKvLayout::Fp8, true);
+    let (_, rnp_i4m) = rank_norm_pack_fixture(MlaKvLayout::I4m, false);
+    let (_, rnp_i4m_live) = rank_norm_pack_fixture(MlaKvLayout::I4m, true);
+    let (_, bms_lat) = bms_latent_fixture(false);
+    let (_, bms_lat_live) = bms_latent_fixture(true);
+    let (_, q_abs) = q_absorb_fixture(64, LingBatchedMode::Decode, false);
+    let (_, q_abs_live) = q_absorb_fixture(64, LingBatchedMode::Decode, true);
+
+    let entries = vec![
+        rnp_fp8,
+        rnp_fp8_live,
+        rnp_i4m,
+        rnp_i4m_live,
+        bms_lat,
+        bms_lat_live,
+        q_abs,
+        q_abs_live,
+    ];
+    fixture.register_programs(&library, &entries).unwrap();
+    const READY: u32 = 0x5660_1337;
+    for idx in 0..entries.len() {
+        fixture.register_reply(&library, idx as u32, READY, b'r').unwrap();
+    }
+    let programs = library
+        .programs()
+        .unwrap()
+        .with_manifest_value(json!({"programs": entries}))
+        .unwrap();
+
+    let p_rnp_fp8 = LingMlaRankNormPack::bind(&programs, "ling3_mla_rank_norm_pack_fp8").unwrap();
+    let p_rnp_fp8_live = LingMlaRankNormPack::bind(&programs, "ling3_mla_rank_norm_pack_fp8_live").unwrap();
+    let p_rnp_i4m = LingMlaRankNormPack::bind(&programs, "ling3_mla_rank_norm_pack_i4m").unwrap();
+    let p_rnp_i4m_live = LingMlaRankNormPack::bind(&programs, "ling3_mla_rank_norm_pack_i4m_live").unwrap();
+    let p_bms_lat = LingMlaBmsLatent::bind(&programs, "ling3_mla_bms_latent").unwrap();
+    let p_bms_lat_live = LingMlaBmsLatent::bind(&programs, "ling3_mla_bms_latent_live").unwrap();
+    let p_q_abs = LingMlaQAbsorbFp8::bind(&programs, "ling3_mla_q_absorb_fp8_h64_decode").unwrap();
+    let p_q_abs_live = LingMlaQAbsorbFp8::bind(&programs, "ling3_mla_q_absorb_fp8_h64_decode_live").unwrap();
+
+    // ptrs[0] is checked by the mock C library (`*(uint32_t *)ptrs[0] == READY`).
+    let mut ready_buf = AlignedWord([READY, 0, 0, 0]);
+    let ready_ptr: *mut c_void = ready_buf.0.as_mut_ptr().cast();
+    let live_rows: u32 = 4;
+    let live_ptr: *const u32 = &live_rows;
+    let first_buf = |bytes: usize| Buffer {
+        ptr: ready_ptr,
+        bytes,
+        device_id: 0,
+        flags: 0,
+    };
+
+    let yarn_mscale = 1.1386294_f32;
+    let yarn_bits = yarn_mscale.to_bits() as u64;
+    let rows = 8usize;
+
+    let make_rnp = |kv: MlaKvLayout, rope_mscale: f32| RankNormPackBatch {
+        rows,
+        cache_pages: 4,
+        rope_mscale,
+        qkv_a: first_buf(rows * QKV_A_STRIDE * 2),
+        q_norm: make_buf(1, Q_LORA_RANK * 2),
+        kv_norm: make_buf(2, KV_LORA_RANK * 2),
+        slots: make_buf(3, rows * 8),
+        positions: make_buf(4, rows * 24),
+        inv_freq: make_buf(5, 32 * 4),
+        q_resid: make_buf(6, rows * Q_LORA_RANK * 2),
+        kv_cache: make_buf(7, 4 * kv_page_stride_bytes(kv)),
+    };
+    let make_rnp_bms = |rope_mscale: f32, launch_stride: i64| RankNormPackBmsBatch {
+        base: make_rnp(MlaKvLayout::I4m, rope_mscale),
+        staging: make_buf(8, 2 * (BMS_STAGING_SLOT_ELEMS as usize) * 2),
+        staging_slots: make_buf(9, rows * 4),
+        launch_rows: make_buf(10, if launch_stride > 0 { rows * BMS_STAGING_CHANNELS * 2 } else { 0 }),
+        staging_slots_count: 2,
+        staging_slot_stride: BMS_STAGING_SLOT_ELEMS,
+        launch_rows_stride: launch_stride,
+    };
+    let make_lat = |rope_mscale: f32| BmsLatentBatch {
+        rows,
+        rope_mscale,
+        qkv_a: first_buf(rows * QKV_A_STRIDE * 2),
+        q_norm: make_buf(1, Q_LORA_RANK * 2),
+        kv_norm: make_buf(2, KV_LORA_RANK * 2),
+        positions: make_buf(3, rows * 24),
+        inv_freq: make_buf(4, 32 * 4),
+        q_resid: make_buf(5, rows * Q_LORA_RANK * 2),
+        latent: make_buf(6, rows * KV_LORA_RANK * 2),
+        rope: make_buf(7, rows * QK_ROPE_DIM * 2),
+    };
+    let make_qa = |rope_mscale: f32| QAbsorbFp8Batch {
+        rows,
+        rope_mscale,
+        q_raw: first_buf(rows * 64 * 192 * 2),
+        w_uk: make_buf(1, 64 * 512 * 128),
+        s_uk: make_buf(2, 64 * 512 * 2 * 4),
+        positions: make_buf(3, rows * 24),
+        inv_freq: make_buf(4, 32 * 4),
+        query: make_buf(5, rows * 64 * 576 * 2),
+    };
+
+    fixture.record_program_launches(&library).unwrap();
+    unsafe {
+        p_rnp_fp8.launch(make_rnp(MlaKvLayout::Fp8, yarn_mscale), std::ptr::null_mut()).unwrap();
+        p_rnp_fp8_live.launch_live(make_rnp(MlaKvLayout::Fp8, 1.0), live_ptr, std::ptr::null_mut()).unwrap();
+        p_rnp_i4m.launch_bms(make_rnp_bms(yarn_mscale, BMS_STAGING_CHANNELS as i64), std::ptr::null_mut()).unwrap();
+        p_rnp_i4m_live.launch_bms_live(make_rnp_bms(f32::MIN_POSITIVE, 0), live_ptr, std::ptr::null_mut()).unwrap();
+        p_bms_lat.launch(make_lat(yarn_mscale), std::ptr::null_mut()).unwrap();
+        p_bms_lat_live.launch_live(make_lat(4.0), live_ptr, std::ptr::null_mut()).unwrap();
+        p_q_abs.launch(make_qa(yarn_mscale), std::ptr::null_mut()).unwrap();
+        p_q_abs_live.launch_live(make_qa(1.0), live_ptr, std::ptr::null_mut()).unwrap();
+    }
+    let launches = fixture.program_launches(&library).unwrap();
+    assert_eq!(launches.len(), 8);
+    assert_eq!(launches[0].scalars, vec![rows as u64, yarn_bits]);
+    assert_eq!(launches[1].scalars, vec![rows as u64, 1.0_f32.to_bits() as u64]);
+    assert_eq!(
+        launches[2].scalars,
+        vec![rows as u64, BMS_STAGING_SLOT_ELEMS as u64, BMS_STAGING_CHANNELS as u64, yarn_bits]
+    );
+    assert_eq!(
+        launches[3].scalars,
+        vec![rows as u64, BMS_STAGING_SLOT_ELEMS as u64, 0, f32::MIN_POSITIVE.to_bits() as u64]
+    );
+    assert_eq!(launches[4].scalars, vec![rows as u64, yarn_bits]);
+    assert_eq!(launches[5].scalars, vec![rows as u64, 4.0_f32.to_bits() as u64]);
+    assert_eq!(launches[6].scalars, vec![rows as u64, yarn_bits]);
+    assert_eq!(launches[7].scalars, vec![rows as u64, 1.0_f32.to_bits() as u64]);
+
+    // Invalid rope_mscale must fail closed BEFORE reaching C FFI (zero recorded launches).
+    fixture.record_program_launches(&library).unwrap();
+    for bad in [0.0_f32, -1.0, f32::MIN_POSITIVE / 2.0, f32::NAN, f32::INFINITY, 4.0001] {
+        unsafe {
+            assert!(matches!(
+                p_rnp_fp8.launch(make_rnp(MlaKvLayout::Fp8, bad), std::ptr::null_mut()),
+                Err(LingMlaError::InvalidRopeMscale { .. })
+            ));
+            assert!(matches!(
+                p_rnp_fp8_live.launch_live(make_rnp(MlaKvLayout::Fp8, bad), live_ptr, std::ptr::null_mut()),
+                Err(LingMlaError::InvalidRopeMscale { .. })
+            ));
+            assert!(matches!(
+                p_rnp_i4m.launch_bms(make_rnp_bms(bad, BMS_STAGING_CHANNELS as i64), std::ptr::null_mut()),
+                Err(LingMlaError::InvalidRopeMscale { .. })
+            ));
+            assert!(matches!(
+                p_rnp_i4m_live.launch_bms_live(make_rnp_bms(bad, 0), live_ptr, std::ptr::null_mut()),
+                Err(LingMlaError::InvalidRopeMscale { .. })
+            ));
+            assert!(matches!(
+                p_bms_lat.launch(make_lat(bad), std::ptr::null_mut()),
+                Err(LingMlaError::InvalidRopeMscale { .. })
+            ));
+            assert!(matches!(
+                p_bms_lat_live.launch_live(make_lat(bad), live_ptr, std::ptr::null_mut()),
+                Err(LingMlaError::InvalidRopeMscale { .. })
+            ));
+            assert!(matches!(
+                p_q_abs.launch(make_qa(bad), std::ptr::null_mut()),
+                Err(LingMlaError::InvalidRopeMscale { .. })
+            ));
+            assert!(matches!(
+                p_q_abs_live.launch_live(make_qa(bad), live_ptr, std::ptr::null_mut()),
+                Err(LingMlaError::InvalidRopeMscale { .. })
+            ));
+        }
+    }
+    assert!(fixture.program_launches(&library).unwrap().is_empty());
 }

@@ -91,6 +91,11 @@ impl<'a> Verify<'a> {
             replay_rows * 12,
             Tag::workspace("inkling2_mini/verify-conv-table"),
         )?;
+        // SAFETY: the fresh table is on this rank's owning stream, and its
+        // completion-held upload backing is admitted by Mini before binding.
+        stream.device.run(|| unsafe {
+            stream.device.library.reserve_h2d_ordered(table.buffer, stream.raw)
+        })?;
         let owner = NEXT_OWNER
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| anyhow::anyhow!("Inkling 2 Mini verify owner identity exhausted"))?;
@@ -108,6 +113,11 @@ impl<'a> Verify<'a> {
             generation: Cell::new(0),
             pending: Default::default(),
         })
+    }
+
+    pub(crate) fn upload_receipt(&self) -> Result<cuteafd_ffi::CuteafdHostBuffer> {
+        self.stream.device.library.ordered_h2d_staging_buffer(self.table.buffer, self.stream.raw)?
+            .context("Mini FIR verification table upload reservation absent")
     }
 
     pub fn checkpoint(&self, live: Buffer, slots: &[(usize, usize)]) -> Result<Mark<'a>> {
@@ -213,7 +223,7 @@ impl<'a> Verify<'a> {
             self.stream
                 .device
                 .library
-                .copy_h2d_ordered(self.table.buffer, &bytes, self.stream.raw)?;
+                .copy_h2d_reserved(self.table.buffer, &bytes, self.stream.raw)?;
             commit.launch(
                 self.checkpoint.buffer,
                 self.replay.buffer,

@@ -57,17 +57,35 @@ recipe is a separate wide-TP experiment, not a v9 card target. No
 configuration here bypasses the Planned runtime status or the normal
 readiness/placement checks.
 
-**External DFlash2 drafter (#551, opt-in):** `SPECULATOR=dflash2` on
-1× RTX serves `RadixArk/Qwen4-35B-A3B-Dflash2` (pinned revision
+**External DFlash2 drafter (#551, the default on 1× RTX with no Spark
+experts):** unset or `SPECULATOR=auto` on that layout, or an explicit
+`SPECULATOR=dflash2`, serves `RadixArk/Qwen4-35B-A3B-Dflash2` (pinned revision
 `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8`) beside the target instead of
-native MTP. Its body weights load as FP8 (the Qwen4 MoE program kit has no
-drafter BF16 projections). The drafter reads the mean of the four hyper-connection
-streams after target layers 19, 23, 27, 31 and 35, keeps a 2048-token
+native MTP. Its body runs in the checkpoint's BF16 through seven
+`draft_bf16` projection programs in the Qwen4 MoE coordinator program kit; a
+kit built before them refuses the launch by program name. The drafter reads
+the hidden state the next layer reads (its attention site's mix of the four
+hyper-connection streams) after target layers 19, 23, 27, 31 and 35: in a
+256-token replay that source accepted 4.74 of 7 drafts per block against
+3.35 for the mean of the four streams and under 1.8 for any single stream.
+It keeps a 2048-token
 FP8 context ring per sequence, and proposes seven tokens a block through
 the target's embedding and BF16 head; the target verifies every token. A
 restored prefix starts the drafter's context empty at the restored
-frontier. It is refused with 2× RTX, BMS KV, or native MTP in the same
-launch. `SPECULATOR=auto` does not select it.
+frontier unless the experimental `QWEN4_MOE_PREFIX_DRAFT=on` keeps its
+ring marks; that opt-in follows the resolved speculator, so it works with
+the default here and is refused wherever the launch does not resolve to
+DFlash2. The drafter is refused with 2× RTX, BMS KV, or native MTP in the same
+launch; `SPECULATOR=mtp` or `off` overrides the default, and 2× RTX,
+Spark-expert and BMS KV launches keep the planner's automatic choice.
+Measured on 1× RTX PRO 6000 (three interleaved rounds, 2026-12-10, not a
+quiet-window qualification): a median 390.8 tok/s at C1 and 1392 at C8,
+against 241.4 and 1054 for native MTP and 149.4 and 758.9 with speculation
+off, ahead of MTP in every round.
+With exact-row decode
+graphs, a speculative step keeps every row count up to eight and only
+multiples of four above, dropping the deepest draft rows, so concurrent
+blocks reuse a bounded set of captured graphs.
 
 ## Changelog
 

@@ -8,8 +8,8 @@ use std::{collections::BTreeMap, io::{BufRead, BufReader, Read, Write}, net::{So
 pub mod push;
 
 const CONTROL_LIMIT: usize = 64 * 1024;
-const VERSION: u32 = 9;
-const PMUL1X_VERSION: u32 = 10;
+const VERSION: u32 = 11;
+const PMUL1X_VERSION: u32 = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1131,6 +1131,28 @@ fn validate_admission_response(selection: &WorkerSelection, rank: usize,
                     _ => anyhow::bail!("ModelAdmissionResponse slice codec differs from selected checkpoint"),
                 }
             }
+            if selection.remote_engram().is_some_and(|engram| engram.push_host_arena) {
+                match &report.remote_engram {
+                    cuteafd_core::RemoteEngramAdmissionOutcome::Accepted => {}
+                    cuteafd_core::RemoteEngramAdmissionOutcome::Declined { reason } => {
+                        ensure!(
+                            !reason.trim().is_empty(),
+                            "ModelAdmissionResponse declined Remote Engram without a reason for rank {rank}"
+                        );
+                    }
+                    cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested => {
+                        anyhow::bail!(
+                            "ModelAdmissionResponse reported NotRequested for admitted SparkNest Remote Engram push on rank {rank}"
+                        );
+                    }
+                }
+            } else {
+                ensure!(
+                    report.remote_engram == cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested,
+                    "ModelAdmissionResponse reported unexpected Remote Engram outcome {:?} on rank {rank}",
+                    report.remote_engram
+                );
+            }
             Ok(())
         }
         (None, None) => Ok(()),
@@ -1568,6 +1590,128 @@ fn await_ready(rank: usize, peer: SocketAddr, first: TcpStream, first_sent: usiz
     })
 }
 
+/// One rank's validated `worker_selection_ready` reply captured during admission wait,
+/// preserved even if a sibling rank or push driver fails so callers can release prepopulated
+/// Remote Engram arenas on ranks that already reported `RemoteEngramAdmissionOutcome::Accepted`.
+#[derive(Debug, Clone)]
+pub struct RankAdmissionReply {
+    pub rank: usize,
+    pub peer: SocketAddr,
+    pub report: cuteafd_core::ModelAdmissionResponse,
+    pub worker_session_id: Option<u64>,
+}
+
+fn parse_ready_reply(
+    rank: usize,
+    selection: &WorkerSelection,
+    digest: &str,
+    line: &[u8],
+) -> Result<(Option<cuteafd_core::ModelAdmissionResponse>, Option<u64>)> {
+    let ready: Ready = parse_control(line)?;
+    ensure!(
+        ready.message == "worker_selection_ready"
+            && ready.rank == rank
+            && &ready.selection == selection
+            && ready.digest == digest,
+        "worker loaded-set acknowledgment mismatch for rank {rank}"
+    );
+    if let Some(expected_sessions) = selection.expected_worker_sessions() {
+        let expected = *expected_sessions
+            .get(rank)
+            .context("expected worker session missing for rank")?;
+        ensure!(
+            ready.worker_session_id == Some(expected),
+            "worker_selection_ready session_id mismatch for rank {rank}: expected {expected:#018x}, got {:?}",
+            ready.worker_session_id
+        );
+    }
+    validate_admission_response(selection, rank, ready.admission.as_ref())?;
+    Ok((ready.admission, ready.worker_session_id))
+}
+
+fn probe_one_ready_reply(
+    rank: usize,
+    peer: SocketAddr,
+    selection: &WorkerSelection,
+    digest: &str,
+    deadline: Instant,
+    cancel: &AdmissionCancel,
+) -> Option<RankAdmissionReply> {
+    if cancel.check().is_err() {
+        return None;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+    let timeout_ms = u64::try_from(remaining.as_millis()).ok()?.max(1);
+    let (stream, _) =
+        connect_and_start(peer, rank, selection, remaining, timeout_ms, cancel, None).ok()?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+    stream.set_read_timeout(Some(remaining)).ok()?;
+    let line = read_control_line(&stream, None).ok()?;
+    let (report, worker_session_id) =
+        parse_ready_reply(rank, selection, digest, &line).ok()?;
+    report.map(|report| RankAdmissionReply {
+        rank,
+        peer,
+        report,
+        worker_session_id,
+    })
+}
+
+/// Best-effort bounded single-attempt `worker_selection_start` probe for ranks whose
+/// `worker_selection_ready` reply was not observed before admission failed, used to recover
+/// already-ready ranks holding prepopulated Remote Engram arenas and their `worker_session_id`.
+pub fn probe_ready_replies_bounded(
+    peers: &[SocketAddr],
+    selection: &WorkerSelection,
+    ranks: &[usize],
+    timeout: Duration,
+    cancel: &AdmissionCancel,
+) -> Vec<RankAdmissionReply> {
+    if cancel.check().is_err() || ranks.is_empty() || timeout.is_zero() {
+        return Vec::new();
+    }
+    let Ok(digest) = selection.digest() else {
+        return Vec::new();
+    };
+    let Some(deadline) = Instant::now().checked_add(timeout) else {
+        return Vec::new();
+    };
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = ranks
+            .iter()
+            .copied()
+            .filter_map(|rank| peers.get(rank).copied().map(|peer| (rank, peer)))
+            .map(|(rank, peer)| {
+                let digest = digest.as_str();
+                (
+                    rank,
+                    scope.spawn(move || {
+                        probe_one_ready_reply(rank, peer, selection, digest, deadline, cancel)
+                    }),
+                )
+            })
+            .collect();
+        jobs.into_iter()
+            .filter_map(|(rank, job)| match job.join() {
+                Ok(reply) => reply,
+                Err(_) => {
+                    tracing::warn!(
+                        rank,
+                        "worker selection recovery probe panicked; reply unavailable"
+                    );
+                    None
+                }
+            })
+            .collect()
+    })
+}
+
 impl PendingModelAdmission {
     /// Cancellation handles belong to the admission owner, never a detached
     /// startup thread. Shutting them down wakes every bounded control read.
@@ -1613,66 +1757,214 @@ impl PendingModelAdmission {
         push::coordinate_outcome(&mut streams, prepare)
     }
 
+    /// Best-effort bounded collection of any already-acknowledged `worker_selection_ready` replies
+    /// after an error in a push driver (without cancelling sibling ranks on one rank's EOF/error).
+    pub fn collect_ready_replies_bounded(mut self, timeout: Duration) -> Vec<RankAdmissionReply> {
+        if self.cancel.check().is_err() || timeout.is_zero() {
+            return Vec::new();
+        }
+        let Ok(digest) = self.selection.digest() else {
+            return Vec::new();
+        };
+        let bounded = timeout.min(self.timeout);
+        let Some(deadline) = Instant::now().checked_add(bounded) else {
+            return Vec::new();
+        };
+        let peers = &self.peers;
+        let selection = &self.selection;
+        let cancel = &self.cancel;
+        let streams = std::mem::take(&mut self.streams);
+        let _ = std::mem::take(&mut self.sent);
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = streams
+                .into_iter()
+                .enumerate()
+                .map(|(rank, stream)| {
+                    let peer = peers[rank];
+                    let digest = digest.as_str();
+                    scope.spawn(move || -> Option<RankAdmissionReply> {
+                        if cancel.check().is_err() {
+                            return None;
+                        }
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return None;
+                        }
+                        if stream.set_read_timeout(Some(remaining)).is_ok() {
+                            if let Ok(line) = read_control_line(&stream, None) {
+                                match parse_ready_reply(rank, selection, digest, &line) {
+                                    Ok((Some(report), worker_session_id)) => {
+                                        return Some(RankAdmissionReply {
+                                            rank,
+                                            peer,
+                                            report,
+                                            worker_session_id,
+                                        });
+                                    }
+                                    Ok((None, _)) => return None,
+                                    Err(err) if err.is::<WorkerSelectionRejected>() => return None,
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                        drop(stream);
+                        // If the push driver shut down the initial stream after a worker had
+                        // already acknowledged and entered its serving loop, one bounded reconnect
+                        // probe recovers its `ModelAdmissionResponse` and `worker_session_id`.
+                        probe_one_ready_reply(rank, peer, selection, digest, deadline, cancel)
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .enumerate()
+                .filter_map(|(rank, job)| match job.join() {
+                    Ok(reply) => reply,
+                    Err(_) => {
+                        tracing::warn!(
+                            rank,
+                            "worker selection recovery probe panicked; reply unavailable"
+                        );
+                        None
+                    }
+                })
+                .collect()
+        })
+    }
+
     /// Await rank-ordered measurements and seal validated replies before links open.
-    pub fn wait(mut self) -> Result<Vec<cuteafd_core::ModelAdmissionResponse>> {
+    pub fn wait(self) -> Result<Vec<cuteafd_core::ModelAdmissionResponse>> {
+        self.wait_with_partial_replies().map_err(|(error, _)| error)
+    }
+
+    /// Like [`Self::wait`], but on error also returns every rank's validated `worker_selection_ready`
+    /// reply observed before failure (without publishing any peer seal) so callers can discard
+    /// prepopulated Remote Engram arenas on ranks that reported `Accepted`.
+    pub fn wait_with_partial_replies(
+        mut self,
+    ) -> std::result::Result<
+        Vec<cuteafd_core::ModelAdmissionResponse>,
+        (anyhow::Error, Vec<RankAdmissionReply>),
+    > {
         let peers = &self.peers;
         let selection = &self.selection;
         let (timeout, attempt) = (self.timeout, self.attempt);
         let cancel = &self.cancel;
         let (streams, sent) = (std::mem::take(&mut self.streams), std::mem::take(&mut self.sent));
-        let digest = selection.digest()?;
-        let (reports, session_ids) = std::thread::scope(|scope| -> Result<(Vec<cuteafd_core::ModelAdmissionResponse>, Vec<Option<u64>>)> {
-            let jobs = streams.into_iter().zip(sent).enumerate().map(|(rank, (stream, sent))| scope.spawn(move || cancel.run(|| {
-                let ready = await_ready(rank, peers[rank], stream, sent, selection, timeout, attempt, cancel)?;
-                ensure!(ready.message == "worker_selection_ready" && ready.rank == rank && &ready.selection == selection
-                    && ready.digest == selection.digest()?, "worker loaded-set acknowledgment mismatch for rank {rank}");
-                if let Some(expected_sessions) = selection.expected_worker_sessions() {
-                    let expected = *expected_sessions
-                        .get(rank)
-                        .context("expected worker session missing for rank")?;
-                    ensure!(
-                        ready.worker_session_id == Some(expected),
-                        "worker_selection_ready session_id mismatch for rank {rank}: expected {expected:#018x}, got {:?}",
-                        ready.worker_session_id
-                    );
-                }
-                validate_admission_response(selection, rank, ready.admission.as_ref())?;
-                Ok((ready.admission, ready.worker_session_id))
-            }))).collect::<Vec<_>>();
+        let digest = match selection.digest() {
+            Ok(digest) => digest,
+            Err(error) => return Err((error, Vec::new())),
+        };
+        let (reports, session_ids, partial_replies) = std::thread::scope(|scope| {
+            let jobs = streams
+                .into_iter()
+                .zip(sent)
+                .enumerate()
+                .map(|(rank, (stream, sent))| {
+                    let digest = digest.as_str();
+                    scope.spawn(move || {
+                        cancel.run(|| {
+                            let ready = await_ready(
+                                rank, peers[rank], stream, sent, selection, timeout, attempt,
+                                cancel,
+                            )?;
+                            ensure!(
+                                ready.message == "worker_selection_ready"
+                                    && ready.rank == rank
+                                    && &ready.selection == selection
+                                    && ready.digest == digest,
+                                "worker loaded-set acknowledgment mismatch for rank {rank}"
+                            );
+                            if let Some(expected_sessions) = selection.expected_worker_sessions() {
+                                let expected = *expected_sessions
+                                    .get(rank)
+                                    .context("expected worker session missing for rank")?;
+                                ensure!(
+                                    ready.worker_session_id == Some(expected),
+                                    "worker_selection_ready session_id mismatch for rank {rank}: expected {expected:#018x}, got {:?}",
+                                    ready.worker_session_id
+                                );
+                            }
+                            validate_admission_response(selection, rank, ready.admission.as_ref())?;
+                            Ok((ready.admission, ready.worker_session_id))
+                        })
+                    })
+                })
+                .collect::<Vec<_>>();
             let mut failure = None;
             let mut reports = Vec::new();
             let mut session_ids = Vec::with_capacity(peers.len());
-            for job in jobs {
-                let (result, primary) = job.join().unwrap_or_else(|_| (
-                    Err(anyhow::anyhow!("worker selection thread panicked")), true));
+            let mut partial_replies = Vec::new();
+            for (rank, job) in jobs.into_iter().enumerate() {
+                let (result, primary) = job.join().unwrap_or_else(|_| {
+                    (Err(anyhow::anyhow!("worker selection thread panicked")), true)
+                });
                 match result {
                     Ok((Some(report), session_id)) => {
+                        partial_replies.push(RankAdmissionReply {
+                            rank,
+                            peer: peers[rank],
+                            report: report.clone(),
+                            worker_session_id: session_id,
+                        });
                         reports.push(report);
                         session_ids.push(session_id);
                     }
                     Ok((None, session_id)) => {
                         session_ids.push(session_id);
                     }
-                    Err(error) => if primary || failure.is_none() { failure = Some(error); },
+                    Err(error) => {
+                        if primary || failure.is_none() {
+                            failure = Some(error);
+                        }
+                    }
                 }
             }
-            if let Some(error) = failure { return Err(error); }
-            Ok((reports, session_ids))
+            if let Some(error) = failure {
+                return Err((error, partial_replies));
+            }
+            Ok((reports, session_ids, partial_replies))
         })?;
-        cancel.check()?;
-        let mut seals = seals().lock().map_err(|_| anyhow::anyhow!("worker selection seals poisoned"))?;
-        let candidates = peers.iter().enumerate().map(|(rank, &peer)| (peer, PeerSeal {
-            digest: digest.clone(),
-            admission: reports.get(rank).cloned(),
-            worker_session_id: session_ids.get(rank).copied().flatten(),
-            endpoints: std::sync::Arc::new(EndpointSet { selection: (*selection).clone(), used: std::sync::atomic::AtomicUsize::new(0) }),
-        })).collect::<Vec<_>>();
+        if let Err(error) = cancel.check() {
+            return Err((error, partial_replies));
+        }
+        let mut seals = match seals()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("worker selection seals poisoned"))
+        {
+            Ok(seals) => seals,
+            Err(error) => return Err((error, partial_replies)),
+        };
+        let candidates = peers
+            .iter()
+            .enumerate()
+            .map(|(rank, &peer)| {
+                (
+                    peer,
+                    PeerSeal {
+                        digest: digest.clone(),
+                        admission: reports.get(rank).cloned(),
+                        worker_session_id: session_ids.get(rank).copied().flatten(),
+                        endpoints: std::sync::Arc::new(EndpointSet {
+                            selection: (*selection).clone(),
+                            used: std::sync::atomic::AtomicUsize::new(0),
+                        }),
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
         for (peer, seal) in &candidates {
             if let Some(previous) = seals.get(peer) {
-                ensure!(previous == seal, "worker {peer} changed placement or admission across reconnect");
+                if previous != seal {
+                    return Err((
+                        anyhow::anyhow!("worker {peer} changed placement or admission across reconnect"),
+                        partial_replies,
+                    ));
+                }
             }
         }
-        for (peer, seal) in candidates { seals.entry(peer).or_insert(seal); }
+        for (peer, seal) in candidates {
+            seals.entry(peer).or_insert(seal);
+        }
         crate::traffic::observe_peers(peers);
         Ok(reports)
     }
@@ -2150,7 +2442,15 @@ mod tests {
     }
 
     fn admission_report(selection: &WorkerSelection) -> cuteafd_core::ModelAdmissionResponse {
-        use cuteafd_core::{ModelAdmissionResponse, RuntimeSample, SparkRuntimeInventory, SparkSlice};
+        use cuteafd_core::{
+            ModelAdmissionResponse, RemoteEngramAdmissionOutcome, RuntimeSample,
+            SparkRuntimeInventory, SparkSlice,
+        };
+        let remote_engram = if selection.remote_engram().is_some_and(|e| e.push_host_arena) {
+            RemoteEngramAdmissionOutcome::Accepted
+        } else {
+            RemoteEngramAdmissionOutcome::NotRequested
+        };
         ModelAdmissionResponse { rank: 0, resident_bytes: 1 << 30,
             slices: vec![SparkSlice { unit_map: None, layer: 13, first: 0, width: 2048, stored_width: 2048,
                 tiers: vec![], projection_counts: vec![] }.into()],
@@ -2159,7 +2459,8 @@ mod tests {
                 context_bytes: 1 << 30, module_bytes: 1 << 20 },
                 workspace_bytes: 1 << 28, pinned_workspace_bytes: 0 },
             mapped_ring_bytes: selection.model().unwrap().ring_bytes(selection.geometry()).unwrap() as u64,
-            host_exchange_bytes: 4096 * (6144 * 2 + 8 * 8), row_indices_bytes: 4096 * 4 }
+            host_exchange_bytes: 4096 * (6144 * 2 + 8 * 8), row_indices_bytes: 4096 * 4,
+            remote_engram }
     }
 
     #[test]
@@ -3722,6 +4023,173 @@ mod tests {
         let closed_addr = closed.local_addr()?;
         drop(closed);
         assert!(probe_preweight_memory(&[closed_addr], Duration::from_millis(200)).is_err());
+        Ok(())
+    }
+
+    /// Review #1714 Nit: `ModelAdmissionResponse.remote_engram` is a required typed field with
+    /// zero `#[serde(default)]` compat shim, `#[serde(deny_unknown_fields)]` preserved, bumped
+    /// `VERSION`/`PMUL1X_VERSION`, and strict consistency enforcement against `RemoteEngramSelection`.
+    #[test]
+    fn model_admission_response_requires_remote_engram_and_validates_against_selection() -> Result<()> {
+        use cuteafd_core::{ModelAdmissionResponse, RemoteEngramAdmissionOutcome};
+
+        assert_eq!(VERSION, 11);
+        assert_eq!(PMUL1X_VERSION, 12);
+
+        let base = admission_selection();
+        let base_report = admission_report(&base);
+        validate_admission_response(&base, 0, Some(&base_report))?;
+
+        // Missing `remote_engram` field MUST fail deserialization (no `#[serde(default)]` shim).
+        let mut json = serde_json::to_value(&base_report)?;
+        json.as_object_mut().unwrap().remove("remote_engram");
+        assert!(
+            serde_json::from_value::<ModelAdmissionResponse>(json).is_err(),
+            "ModelAdmissionResponse without required remote_engram must fail JSON decode"
+        );
+
+        // Unknown field on `ModelAdmissionResponse` or `RemoteEngramSelection` fails closed.
+        let mut extra = serde_json::to_value(&base_report)?;
+        extra.as_object_mut().unwrap().insert("optional_fallback".into(), serde_json::json!(true));
+        assert!(serde_json::from_value::<ModelAdmissionResponse>(extra).is_err());
+        assert!(
+            serde_json::from_value::<RemoteEngramSelection>(serde_json::json!({
+                "row_bytes": 264,
+                "push_host_arena": true,
+                "optional_fallback": true,
+            }))
+            .is_err(),
+            "RemoteEngramSelection must refuse unknown optional_fallback field"
+        );
+
+        // Non-push selection (absent or CoordinatorRdmaWrite) requires `NotRequested`.
+        for sel in [
+            base.clone(),
+            base.clone().with_remote_engram(RemoteEngramSelection {
+                row_bytes: 264,
+                push_host_arena: false,
+            })?,
+        ] {
+            let mut ok_report = admission_report(&sel);
+            assert_eq!(ok_report.remote_engram, RemoteEngramAdmissionOutcome::NotRequested);
+            validate_admission_response(&sel, 0, Some(&ok_report))?;
+            ok_report.remote_engram = RemoteEngramAdmissionOutcome::Accepted;
+            assert!(validate_admission_response(&sel, 0, Some(&ok_report)).is_err());
+            ok_report.remote_engram = RemoteEngramAdmissionOutcome::Declined {
+                reason: "unexpected".into(),
+            };
+            assert!(validate_admission_response(&sel, 0, Some(&ok_report)).is_err());
+        }
+
+        // SparkNestPush selection requires `Accepted` or `Declined { non-empty reason }`.
+        let push_sel = base.with_remote_engram(RemoteEngramSelection {
+            row_bytes: 264,
+            push_host_arena: true,
+        })?;
+        let mut push_report = admission_report(&push_sel);
+        assert_eq!(push_report.remote_engram, RemoteEngramAdmissionOutcome::Accepted);
+        validate_admission_response(&push_sel, 0, Some(&push_report))?;
+
+        push_report.remote_engram = RemoteEngramAdmissionOutcome::Declined {
+            reason: "rank 1 THP allocation refused".into(),
+        };
+        validate_admission_response(&push_sel, 0, Some(&push_report))?;
+
+        push_report.remote_engram = RemoteEngramAdmissionOutcome::Declined { reason: "   ".into() };
+        assert!(validate_admission_response(&push_sel, 0, Some(&push_report)).is_err());
+
+        push_report.remote_engram = RemoteEngramAdmissionOutcome::NotRequested;
+        assert!(validate_admission_response(&push_sel, 0, Some(&push_report)).is_err());
+        Ok(())
+    }
+
+    /// Review #1734 Important #2: recovery probes in `probe_ready_replies_bounded` and
+    /// `PendingModelAdmission::collect_ready_replies_bounded` thread the caller/owner
+    /// `AdmissionCancel` so cancellation wakes stalled probe reads immediately instead of waiting
+    /// out the full probe timeout.
+    #[test]
+    fn recovery_probes_honor_admission_cancel_immediately() -> Result<()> {
+        use std::io::Read;
+        use std::sync::mpsc;
+
+        let selection = admission_selection();
+        let long_timeout = Duration::from_secs(30);
+        let prompt = Duration::from_secs(5);
+
+        // 1. Direct `probe_ready_replies_bounded` wakes promptly when `cancel` fires.
+        {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let peer = listener.local_addr()?;
+            let cancel = AdmissionCancel::default();
+            let cancel_trigger = cancel.clone();
+            let (accepted_tx, accepted_rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || -> Result<()> {
+                let (mut stream, _) = listener.accept()?;
+                receive_worker_selection(&stream, 0, long_timeout)?;
+                accepted_tx.send(())?;
+                stream.set_read_timeout(Some(prompt))?;
+                // Keep socket open without replying until cancellation closes it.
+                let _ = stream.read(&mut [0u8; 1]);
+                Ok(())
+            });
+            let canceller = std::thread::spawn(move || {
+                accepted_rx.recv_timeout(prompt).expect("probe reached worker");
+                cancel_trigger.cancel();
+            });
+            let started = Instant::now();
+            let replies = probe_ready_replies_bounded(&[peer], &selection, &[0], long_timeout, &cancel);
+            assert!(replies.is_empty());
+            assert!(
+                started.elapsed() < prompt,
+                "probe_ready_replies_bounded ignored AdmissionCancel and blocked {:?}",
+                started.elapsed()
+            );
+            canceller.join().unwrap();
+            worker.join().unwrap()?;
+        }
+
+        // 2. `PendingModelAdmission::collect_ready_replies_bounded` reconnect probe wakes promptly
+        //    when the owner's `cancellation_handle()` fires.
+        {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let peer = listener.local_addr()?;
+            let (reconnected_tx, reconnected_rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || -> Result<()> {
+                // First connection (from `start_model_admission`): accept, read Start, and close
+                // immediately to force `collect_ready_replies_bounded` into its reconnect probe.
+                let (first, _) = listener.accept()?;
+                receive_worker_selection(&first, 0, long_timeout)?;
+                drop(first);
+
+                // Second connection (the reconnect probe): accept, read Start, hold open silently
+                // until `cancellation_handle().cancel()` shuts it down.
+                let (mut second, _) = listener.accept()?;
+                receive_worker_selection(&second, 0, long_timeout)?;
+                reconnected_tx.send(())?;
+                second.set_read_timeout(Some(prompt))?;
+                let _ = second.read(&mut [0u8; 1]);
+                Ok(())
+            });
+            let pending = start_model_admission(&[peer], &selection, long_timeout)?;
+            let cancel = pending.cancellation_handle();
+            let canceller = std::thread::spawn(move || {
+                reconnected_rx
+                    .recv_timeout(prompt)
+                    .expect("reconnect probe reached worker");
+                cancel.cancel();
+            });
+            let started = Instant::now();
+            let replies = pending.collect_ready_replies_bounded(long_timeout);
+            assert!(replies.is_empty());
+            assert!(
+                started.elapsed() < prompt,
+                "collect_ready_replies_bounded reconnect probe ignored AdmissionCancel and blocked {:?}",
+                started.elapsed()
+            );
+            canceller.join().unwrap();
+            worker.join().unwrap()?;
+        }
+
         Ok(())
     }
 }

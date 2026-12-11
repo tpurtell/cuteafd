@@ -1185,16 +1185,26 @@ class ProgramCache:
     def key(self, identity: dict) -> str:
         return stable({"schema": SCHEMA, "layer": "program", "toolchain": self.toolchain, **identity})
 
-    def lookup(self, identity: dict):
-        """Restore a hit's files into the output directory; return its metadata, else None."""
+    def lookup(self, identity: dict, *, validate_metadata=None):
+        """Restore a hit's files into the output directory; return its metadata, else None.
+
+        When ``validate_metadata`` is supplied, it runs on the cached metadata
+        before any blob is restored into ``self.output``: raising aborts the
+        lookup fail-closed with zero files written; returning ``False`` treats
+        the entry as a cache miss without restoring files.
+        """
         if not self.enabled:
             return None
         key = self.key(identity)
         with paused():
             found = self.store.lookup(key, self.recorder.roots)
-            if found is None:
-                return None
-            entry, checks = found
+        if found is None:
+            return None
+        entry, checks = found
+        metadata = entry["metadata"]
+        if validate_metadata is not None and validate_metadata(metadata) is False:
+            return None
+        with paused():
             for name, item in entry["files"].items():
                 if not self.store.get_blob(item["blob"], self.output / name, item["mode"]):
                     return None
@@ -1206,7 +1216,7 @@ class ProgramCache:
             for check, value in checks.items():
                 self.recorder.checks.setdefault(check, value)
         self.hits += 1
-        return entry["metadata"]
+        return metadata
 
     def scope(self):
         if not self.enabled:

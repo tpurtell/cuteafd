@@ -159,6 +159,7 @@ class PackageProfileTests(unittest.TestCase):
         pinned = ModuleType('_pinned_sparkinfer')
         pinned.REVISION = 'fixture-revision'
         pinned.require_routed_fitq = Mock()
+        pinned.supports_routed_fitq_ws_a8 = Mock(return_value=True)
         exporter = ModuleType('export_b12x_exl3_aot')
         torch = ModuleType('torch')
         compute = [12, 1 if role == 'spark' and not loopback else 0]
@@ -194,13 +195,18 @@ class PackageProfileTests(unittest.TestCase):
                                                 'hidden', 'swiglu_limit', 'decode_schedule',
                                                 'compact_weights', 'token_major_rotation', 'warp_specialized',
                                                 'wire_input', 'ws_input_stages', 'ws_dynamic_tiles', 'activation',
-                                                'row_addresses', 'codebook'},
+                                                'row_addresses', 'codebook', 'activations'},
                                  'unexpected option consumed by the fake export')
             if 'activation' in options:
                 meta['activation'] = options['activation']
             if 'codebook' in options:
                 self.assertIn(options['codebook'], ('mul1', 'fitq'))
                 meta['codebook'] = options['codebook']
+            if options.get('activations') == 'a8':
+                self.assertEqual((options.get('codebook'), options.get('warp_specialized')), ('fitq', True))
+                meta['activations'] = 'a8'
+                meta['fitq_ws_a8'] = dict(abi_version=315, schedule='fused', zero_initialized=True,
+                                          exclusive_owner=True, prefill_only=True)
             if options.get('compact_weights'):
                 self.assertEqual(len(tiers), 2)
                 meta.update(descriptor_rows=7, native_info_version=3)
@@ -1646,7 +1652,24 @@ class PackageProfileTests(unittest.TestCase):
             # Prefill keeps the warp-specialized cells; decode stays cooperative.
             ws = {c.args[3] for c in calls if c.kwargs.get('warp_specialized')}
             self.assertEqual(ws, {256, 1024, 4096})
+            # FITQ_PREFILL=int8 (#491): each TP2 prefill capacity adds its additive A8 sibling;
+            # rtx-tp1 and every decode capacity keep only the A16 export.
+            a8 = {v['directory']: v for v in manifest['variants'] if v.get('activations') == 'a8'}
+            self.assertEqual(set(a8), {f'rtx-tp2/m{c}-a8' for c in (256, 1024, 4096)})
+            self.assertTrue(all(v['schedule'] == 'a8' and v['warp_specialized'] for v in a8.values()))
+            self.assertEqual({v['directory'] for v in manifest['variants'] if 'activations' not in v},
+                             {f'{p}/m{c}' for p in ('rtx-tp1', 'rtx-tp2') for c in capacities})
+            for call in (c for c in calls if c.kwargs.get('activations') == 'a8'):
+                twin = next(c for c in calls if c.args[1:4] == call.args[1:4] and 'activations' not in c.kwargs)
+                self.assertEqual({k: v for k, v in call.kwargs.items() if k != 'activations'}, twin.kwargs)
             self.assertEqual(package.verify(out)['codebook'], 'fitq')
+            for mutate in (lambda v: v.pop('activations'), lambda v: v.update(schedule='gb10'),
+                           lambda v: v.update(activations='a16')):
+                broken = json.loads(json.dumps(manifest))
+                mutate(next(v for v in broken['variants'] if v.get('activations') == 'a8'))
+                (out / 'manifest.json').write_text(json.dumps(broken))
+                with self.assertRaisesRegex(ValueError, 'activations mismatch|FITQ WS A8|decode schedule mismatch|incomplete'):
+                    package.verify(out)
         for role, geometry, bits, profiles in (
                 ('coordinator', 'glm', (4, 6), ('rtx-tp2',)),
                 ('coordinator', 'glmf', (3, 4), ('rtx-tp1',))):

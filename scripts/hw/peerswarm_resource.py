@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 LAN_SEEDS = ('kakapo', 'cassowary')
-ORDER = ('sparks', 'gpu0', 'gpu1', 'rhea', 'moa', *LAN_SEEDS, 'maxq', 'maxq-build', 'build', 'cpu-gate')
+ORDER = ('sparks', 'gpu0', 'gpu1', 'rhea', 'moa', *LAN_SEEDS, 'maxq', 'maxq-build', 'build', 'export-mem', 'cpu-gate')
 STOP_GRACE_S = 80.0
 HARD_STOP_S = STOP_GRACE_S + 5.0
 NESTED_EXIT = 77

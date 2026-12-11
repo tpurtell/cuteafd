@@ -1,0 +1,316 @@
+//! FITQ WS A8 routed-expert prefill (#490/#491): the fused direct-reduce FC2
+//! accumulates each token's routes in a zeroed fixed-point workspace whose
+//! runtime `accum_shift` is certified once per resident layer at bind time.
+//! Ports SparkInfer `b12x/moe/_shared/kernels/w4a16/fitq_ws_a8.py`
+//! (`compute_fitq_w2_scale_bound`, `compute_fitq_ws_a8_accum_shift`) at the
+//! pinned revision; `pinned_constants_match_sparkinfer` guards drift.
+use anyhow::{bail, ensure, Result};
+use serde::Deserialize;
+
+/// `FitqWsA8Kernel.WS_ABI_VERSION` of the pinned fused schedule.
+pub(super) const ABI_VERSION: u32 = 315;
+/// `FITQ_WS_A8_MAX_INTERMEDIATE_SIZE`: the certified K envelope.
+pub(super) const MAX_INTERMEDIATE: usize = 65536;
+const FP32_SAFETY: f64 = 1.001;
+const MIN_ACCUM_SHIFT: i32 = -125;
+const MAX_ACCUM_SHIFT: i32 = 126;
+/// Byte offset of the top-k finalize input inside the workspace when the core
+/// does not finalize in-kernel (`run_bound_mixed_trellis`: workspace + 1536).
+pub(super) const SUM_INPUT_OFFSET: usize = 1536;
+
+/// The exporter's record of the scratch contract (`fitq_ws_a8_record`).
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct Contract {
+    pub abi_version: u32,
+    pub schedule: String,
+    pub accum_bits: u32,
+    pub workspace_words: usize,
+    pub tok_exp_off: usize,
+    pub in_kernel_finalize: bool,
+    pub activated_stride_bytes: usize,
+    pub sum_input: SumInput,
+    pub zero_initialized: bool,
+    pub exclusive_owner: bool,
+    pub prefill_only: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct SumInput {
+    pub buffer: String,
+    pub offset_bytes: usize,
+}
+
+impl Contract {
+    /// The preconditions the native bind upholds: a zero-on-create workspace of
+    /// exactly `workspace_words` int32 that only this execution owns, the
+    /// fused (never retrofit) schedule, and a finalize input inside it.
+    pub(super) fn validate(&self, intermediate: usize, workspace_bytes: Option<(usize, bool, &str)>) -> Result<()> {
+        ensure!(self.abi_version == ABI_VERSION && self.schedule == "fused",
+            "FITQ WS A8 export ABI {} / schedule {} differs from the bound {ABI_VERSION} fused schedule",
+            self.abi_version, self.schedule);
+        ensure!(matches!(self.accum_bits, 32 | 64), "FITQ WS A8 accum_bits {} unsupported", self.accum_bits);
+        ensure!(self.zero_initialized && self.exclusive_owner && self.prefill_only,
+            "FITQ WS A8 export lacks its zeroed, exclusive, prefill-only scratch contract");
+        ensure!(intermediate > 0 && intermediate <= MAX_INTERMEDIATE,
+            "FITQ WS A8 intermediate {intermediate} exceeds the certified K envelope");
+        // Packed INT8 activations plus one F16 scale per K16 group, 16-byte rows.
+        ensure!(self.activated_stride_bytes == (intermediate + intermediate / 16 + 15) & !15,
+            "FITQ WS A8 activated stride {} differs from intermediate {intermediate}", self.activated_stride_bytes);
+        let (bytes, zero, dtype) = workspace_bytes.ok_or_else(|| anyhow::anyhow!("FITQ WS A8 export lacks its workspace"))?;
+        // `tok_exp_off` is the byte offset of the token/expert words past the accumulators.
+        ensure!(zero && dtype == "torch.int32" && Some(bytes) == self.workspace_words.checked_mul(4)
+            && (SUM_INPUT_OFFSET..bytes).contains(&self.tok_exp_off),
+            "FITQ WS A8 workspace ({bytes} bytes) differs from its {}-word zeroed contract", self.workspace_words);
+        let expected = if self.in_kernel_finalize { ("fc2", 0) } else { ("workspace", SUM_INPUT_OFFSET) };
+        ensure!((self.sum_input.buffer.as_str(), self.sum_input.offset_bytes) == expected
+            && self.sum_input.offset_bytes < bytes,
+            "FITQ WS A8 finalize input {}+{} differs from the pinned runtime", self.sum_input.buffer, self.sum_input.offset_bytes);
+        Ok(())
+    }
+}
+
+/// `C_t * u_t`: the centered FITQ code maximum times the FP32 output unit factor.
+fn code_max_magnitude(bits: usize) -> Result<f64> {
+    Ok(match bits {
+        4 => 57.0 * f64::from(f32::from_bits(0x3D76_2ACF)),
+        6 => 225.0 * f64::from(f32::from_bits(0x3C96_A4F8)),
+        _ => bail!("FITQ WS A8 requires tier bits 4 or 6, got {bits}"),
+    })
+}
+
+/// |f16| as an exact f32; `None` for Inf/NaN.
+fn f16_magnitude(bits: u16) -> Option<f32> {
+    let exponent = i32::from((bits >> 10) & 0x1f);
+    let mantissa = f32::from(bits & 0x3ff);
+    match exponent {
+        31 => None,
+        0 => Some(mantissa * f32::powi(2.0, -24)),
+        _ => Some((1024.0 + mantissa) * f32::powi(2.0, exponent - 25)),
+    }
+}
+
+/// Per-row, per-H128-block maxima of |x| over an F16 `[rows, hidden]` table. Only a tier's
+/// FC2 table may be empty: a layer whose experts all sit in the other tier (Python skips it).
+fn block_maxima(table: &[u16], hidden: usize, what: &str, empty: bool) -> Result<(usize, Vec<f32>)> {
+    ensure!((empty || !table.is_empty()) && table.len() % hidden == 0,
+        "FITQ WS A8 {what} element count {} is not a positive multiple of {hidden}", table.len());
+    let blocks = table.chunks_exact(128).map(|block| block.iter().try_fold(0f32, |max, &bits|
+        f16_magnitude(bits).map(|value| max.max(value))))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| anyhow::anyhow!("FITQ WS A8 requires finite w2 row scales and down_svh"))?;
+    Ok((table.len() / hidden, blocks))
+}
+
+/// Host copies of one resident layer's FC2 scale tables, as bound to the kernel.
+pub(super) struct ScaleTables<'s> {
+    pub hidden: usize,
+    pub bits: [usize; 2],
+    /// Each tier's raw F16 `fitq_srow` FC2 table, `[fc2_experts, hidden]`.
+    pub w2_srow: [&'s [u16]; 2],
+    /// F16 `down_svh`, `[svh_rows, hidden]`.
+    pub down_svh: &'s [u16],
+    /// The resident descriptor map's words.
+    pub descriptor: &'s [i32],
+    /// Combined experts (`sum(tier counts)`): descriptor row 2 is `[2T, 3T)`.
+    pub total_experts: usize,
+    pub descriptor_bits: u32,
+}
+
+/// `B_eff = max_t(C_t * u_t * B_w2_t)`, the block-coupled FC2 weight-scale envelope
+/// (`compute_fitq_w2_scale_bound` with `broadcast_svh=False` and a descriptor map).
+pub(super) fn effective_w2_bound(tables: &ScaleTables<'_>) -> Result<f64> {
+    let hidden = tables.hidden;
+    ensure!(hidden > 0 && hidden % 128 == 0, "FITQ WS A8 hidden {hidden} is not a multiple of 128");
+    let magnitudes = [code_max_magnitude(tables.bits[0])?, code_max_magnitude(tables.bits[1])?];
+    let units = hidden / 128;
+    let (svh_rows, svh) = block_maxima(tables.down_svh, hidden, "down_svh", false)?;
+    let srows = [block_maxima(tables.w2_srow[0], hidden, "tier0 w2 row scale", true)?,
+        block_maxima(tables.w2_srow[1], hidden, "tier1 w2 row scale", true)?];
+    let total = tables.total_experts;
+    let row2 = (total > 0).then(|| tables.descriptor.get(2 * total..3 * total)).flatten()
+        .ok_or_else(|| anyhow::anyhow!("FITQ WS A8 descriptor map lacks row 2 of {total} experts"))?;
+    let local_mask = (1i64 << tables.descriptor_bits) - 1;
+    // Stricter than Python, which drops out-of-range words: every routed FC2 descriptor must
+    // name a row of its tier's table, so an empty table is only accepted for an unused tier.
+    for &word in row2.iter().filter(|&&word| word >= 0) {
+        let (tier, local) = ((i64::from(word) >> tables.descriptor_bits) as usize, (i64::from(word) & local_mask) as usize);
+        let rows = srows.get(tier).map(|(rows, _)| *rows);
+        ensure!(rows.is_some_and(|rows| local < rows),
+            "FITQ WS A8 descriptor names tier {tier} FC2 expert {local}, but that tier's w2 row-scale table has {} rows",
+            rows.unwrap_or(0));
+    }
+    let mut bounds = [0f32; 2];
+    for (tier, (fc2_experts, srow)) in srows.iter().enumerate() {
+        if *fc2_experts == 0 { continue; }
+        let selected = row2.iter().enumerate().filter_map(|(combined, &word)| {
+            let word = i64::from(word);
+            let local = word & local_mask;
+            (word >= 0 && word >> tables.descriptor_bits == tier as i64 && (local as usize) < *fc2_experts)
+                .then_some((combined, local as usize))
+        }).collect::<Vec<_>>();
+        let Some(max_combined) = selected.iter().map(|&(combined, _)| combined).max() else { continue };
+        // Python indexes the combined svh row when every selected expert has one,
+        // else couples each block with the all-expert svh maximum.
+        let svh_max = (max_combined >= svh_rows).then(|| (0..units).map(|unit|
+            (0..svh_rows).map(|row| svh[row * units + unit]).fold(0f32, f32::max)).collect::<Vec<_>>());
+        for &(combined, local) in &selected {
+            for unit in 0..units {
+                let v = match &svh_max { Some(max) => max[unit], None => svh[combined * units + unit] };
+                bounds[tier] = bounds[tier].max(srow[local * units + unit] * v);
+            }
+        }
+    }
+    let effective = (magnitudes[0] * f64::from(bounds[0])).max(magnitudes[1] * f64::from(bounds[1]));
+    ensure!(effective.is_finite() && effective >= 0.0, "FITQ WS A8 invalid weight-scale bound {effective}");
+    Ok(effective)
+}
+
+/// The certified fixed-point shift: the largest `s` with
+/// `ldexp(top_k * 2 * sqrt(128) * I * 127 * B_eff * rho(I), s) + top_k` inside the
+/// signed accumulator (`compute_fitq_ws_a8_accum_shift`).
+pub(super) fn accum_shift(intermediate: usize, top_k: usize, accum_bits: u32, effective: f64) -> Result<i32> {
+    ensure!(intermediate > 0 && top_k > 0, "FITQ WS A8 accum_shift needs positive intermediate and top_k");
+    ensure!(intermediate <= MAX_INTERMEDIATE, "FITQ WS A8 intermediate {intermediate} exceeds the certified K envelope");
+    ensure!(effective.is_finite() && effective >= 0.0, "FITQ WS A8 effective weight bound {effective} is invalid");
+    let limit = match accum_bits {
+        32 => f64::from(i32::MAX),
+        64 => f64::from_bits((2f64.powi(63)).to_bits() - 1),
+        _ => bail!("FITQ WS A8 accum_bits {accum_bits} unsupported"),
+    };
+    if effective == 0.0 { return Ok(0); }
+    let (routes, inter) = (top_k as f64, intermediate as f64);
+    let rho = FP32_SAFETY.max(1.0 + 4.0 * (inter + 64.0) * 2f64.powi(-24));
+    let worst = routes * 2.0 * 128f64.sqrt() * inter * 127.0 * effective * rho;
+    ensure!(worst.is_finite() && worst > 0.0, "FITQ WS A8 worst-case envelope overflowed");
+    let budget = limit - routes;
+    ensure!(budget > 0.0, "FITQ WS A8 top_k {top_k} exceeds the {accum_bits}-bit budget");
+    let mut shift = (budget / worst).log2().floor() as i32;
+    while worst * 2f64.powi(shift) + routes > limit { shift -= 1; }
+    ensure!(shift >= MIN_ACCUM_SHIFT, "FITQ WS A8 accum_shift {shift} below the lossless range for B_eff {effective}");
+    Ok(shift.min(MAX_ACCUM_SHIFT))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PINNED: &str = include_str!("../../../../../../../third_party/sparkinfer/b12x/moe/_shared/kernels/w4a16/fitq_ws_a8.py");
+    const FITQ: &str = include_str!("../../../../../../../third_party/sparkinfer/b12x/gemm/trellis_linear/_fitq.py");
+    const MIXED: &str = include_str!("../../../../../../../third_party/sparkinfer/b12x/moe/_shared/kernels/w4a16/mixed_trellis.py");
+
+    #[test]
+    fn pinned_constants_match_sparkinfer() {
+        for needle in [
+            &format!("WS_ABI_VERSION = {ABI_VERSION}"),
+            &format!("FITQ_WS_A8_MAX_INTERMEDIATE_SIZE = {MAX_INTERMEDIATE}"),
+            "FITQ_WS_A8_FP32_SAFETY = 1.001",
+            &format!("FITQ_WS_A8_MIN_ACCUM_SHIFT = {MIN_ACCUM_SHIFT}"),
+            &format!("FITQ_WS_A8_MAX_ACCUM_SHIFT = {MAX_ACCUM_SHIFT}"),
+            "limit_f = float((1 << 31) - 1) if bits == 32 else math.nextafter(float(1 << 63), 0.0)",
+            "fp32_safety = max(FITQ_WS_A8_FP32_SAFETY, 1.0 + 4.0 * float(inter + 64) * (2.0 ** -24))",
+            "d_row2 = (\n            descriptor_map.detach()\n            .reshape(-1)[2 * tot_e : 3 * tot_e]",
+        ] {
+            assert!(PINNED.contains(needle), "pinned fitq_ws_a8.py lacks {needle:?}");
+        }
+        assert!(FITQ.contains("FITQ_CENTRE2 = {FITQ_T4: 57, FITQ_T6: 225}"));
+        assert!(FITQ.contains("FITQ_OUTPUT_UNIT_BITS = {FITQ_T4: 0x3D762ACF, FITQ_T6: 0x3C96A4F8"));
+        assert!(MIXED.contains(&format!("buffers.workspace.data_ptr() + {SUM_INPUT_OFFSET}\n                if fitq_fused\n                and not getattr(launch, \"fitq_ws_a8_in_kernel_finalize\", False)")),
+            "pinned run_bound_mixed_trellis moved the finalize input");
+        assert!(MIXED.contains("topk_sum_extra_args = (Int32(fitq_accum_shift),) if fitq_fused else ()"));
+    }
+
+    fn contract() -> Contract {
+        Contract { abi_version: ABI_VERSION, schedule: "fused".into(), accum_bits: 32, workspace_words: 4_195_712,
+            tok_exp_off: 16_778_752, in_kernel_finalize: false, activated_stride_bytes: 1088,
+            sum_input: SumInput { buffer: "workspace".into(), offset_bytes: SUM_INPUT_OFFSET },
+            zero_initialized: true, exclusive_owner: true, prefill_only: true }
+    }
+
+    #[test]
+    fn contract_requires_its_zeroed_exclusive_workspace_and_pinned_finalize_input() {
+        // The GLM Flash rtx-tp2 m1024 export (#491 trial).
+        let workspace = Some((4_195_712 * 4, true, "torch.int32"));
+        contract().validate(1024, workspace).unwrap();
+        assert!(contract().validate(1024, Some((4_195_712 * 4, false, "torch.int32"))).is_err());
+        assert!(contract().validate(1024, Some((4_195_712 * 4 - 4, true, "torch.int32"))).is_err());
+        assert!(contract().validate(1024, None).is_err());
+        assert!(contract().validate(MAX_INTERMEDIATE + 128, workspace).is_err());
+        assert!(contract().validate(2048, workspace).is_err());
+        for broken in [Contract { exclusive_owner: false, ..contract() }, Contract { zero_initialized: false, ..contract() },
+            Contract { prefill_only: false, ..contract() }, Contract { abi_version: ABI_VERSION + 1, ..contract() },
+            Contract { schedule: "retrofit".into(), ..contract() }, Contract { accum_bits: 16, ..contract() },
+            Contract { in_kernel_finalize: true, ..contract() }, Contract { tok_exp_off: 4_195_712 * 4, ..contract() },
+            Contract { sum_input: SumInput { buffer: "workspace".into(), offset_bytes: 0 }, ..contract() }] {
+            assert!(broken.validate(1024, workspace).is_err(), "{broken:?}");
+        }
+        let finalized = Contract { in_kernel_finalize: true,
+            sum_input: SumInput { buffer: "fc2".into(), offset_bytes: 0 }, ..contract() };
+        finalized.validate(1024, workspace).unwrap();
+    }
+
+    fn f16(value: f32) -> u16 {
+        // Exact for the normal, power-of-two-scaled fixtures below.
+        let bits = value.to_bits();
+        let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+        assert!((1..31).contains(&exponent));
+        (((bits >> 16) & 0x8000) | ((exponent as u32) << 10) | ((bits >> 13) & 0x3ff)) as u16
+    }
+
+    #[test]
+    fn bound_couples_each_selected_expert_with_its_own_svh_block() {
+        let hidden = 256;
+        // Two combined experts per tier (T = 4); tier1's second expert is the outlier
+        // in block 1, but only paired with a small svh block.
+        let mut srow0 = vec![f16(0.5); 2 * hidden];
+        let mut srow1 = vec![f16(0.25); 2 * hidden];
+        srow1[hidden + 200] = f16(-8.0);
+        srow0[3] = f16(1.0);
+        let mut svh = vec![f16(1.0); 4 * hidden];
+        for value in &mut svh[3 * hidden + 128..4 * hidden] { *value = f16(0.125); }
+        // Row 2 = FC2 descriptors: tier << 9 | local; -1 is an absent route.
+        let mut descriptor = vec![0i32; 3 * 4];
+        descriptor[8..12].copy_from_slice(&[0, 1, 1 << 9, (1 << 9) | 1]);
+        let bound = |srow0: &[u16], descriptor: &[i32]| effective_w2_bound(&ScaleTables { hidden, bits: [4, 6],
+            w2_srow: [srow0, &srow1], down_svh: &svh, descriptor, total_experts: 4, descriptor_bits: 9 });
+        let c4 = 57.0 * f64::from(f32::from_bits(0x3D76_2ACF));
+        let c6 = 225.0 * f64::from(f32::from_bits(0x3C96_A4F8));
+        // tier1's -8.0 outlier meets svh 0.125 (1.0); tier0's 1.0 meets svh 1.0.
+        assert_eq!(bound(&srow0, &descriptor).unwrap(), (c4 * 1.0).max(c6 * 1.0));
+        // Excluding tier0's local 0 drops its 1.0 outlier.
+        descriptor[8] = -1;
+        assert_eq!(bound(&srow0, &descriptor).unwrap(), (c4 * 0.5).max(c6 * 1.0));
+        let mut nan = srow0.clone();
+        nan[0] = 0x7e00;
+        assert!(bound(&nan, &descriptor).is_err());
+        // A layer with every FC2 expert in tier1 has an empty tier0 table: that tier is skipped.
+        descriptor[8..10].copy_from_slice(&[-1, -1]);
+        assert_eq!(bound(&[], &descriptor).unwrap(), c6 * 1.0);
+        assert!(bound(&srow0[..hidden - 1], &descriptor).is_err());
+        // An empty table whose tier the descriptor still routes to is refused, as is a local
+        // past the table's rows or a tier the layer does not have.
+        descriptor[8] = 0;
+        let err = bound(&[], &descriptor).unwrap_err().to_string();
+        assert!(err.contains("tier 0 FC2 expert 0") && err.contains("has 0 rows"), "{err}");
+        descriptor[8] = 2;
+        assert!(bound(&srow0, &descriptor).unwrap_err().to_string().contains("tier 0 FC2 expert 2"));
+        descriptor[8] = 2 << 9;
+        assert!(bound(&srow0, &descriptor).unwrap_err().to_string().contains("tier 2"));
+    }
+
+    #[test]
+    fn shift_is_the_largest_certified_power_of_two() {
+        for (intermediate, top_k, bits, effective) in [(1024, 8, 32, 3.0), (2048, 8, 32, 0.0173), (1024, 8, 64, 41.5),
+            (65536, 16, 32, 1e-6), (512, 1, 32, 1e-30)] {
+            let shift = accum_shift(intermediate, top_k, bits, effective).unwrap();
+            let limit = if bits == 32 { f64::from(i32::MAX) } else { f64::from_bits(2f64.powi(63).to_bits() - 1) };
+            let worst = top_k as f64 * 2.0 * 128f64.sqrt() * intermediate as f64 * 127.0 * effective
+                * 1.001f64.max(1.0 + 4.0 * (intermediate as f64 + 64.0) * 2f64.powi(-24));
+            assert!(worst * 2f64.powi(shift) + top_k as f64 <= limit);
+            assert!(shift == MAX_ACCUM_SHIFT || worst * 2f64.powi(shift + 1) + top_k as f64 > limit);
+        }
+        assert_eq!(accum_shift(1024, 8, 32, 0.0).unwrap(), 0);
+        assert!(accum_shift(65537, 8, 32, 1.0).is_err());
+        assert!(accum_shift(1024, 8, 32, 1e40).is_err());
+        assert!(accum_shift(1024, 8, 16, 1.0).is_err());
+    }
+}

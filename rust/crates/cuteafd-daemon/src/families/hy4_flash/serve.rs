@@ -822,7 +822,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                         onboarded_layers.clone(),
                         capacity_rows,
                         [avail[0], avail[1]],
-                        RtxSelectionPolicy::CanonicalDecode,
+                        RtxSelectionPolicy::CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16,
                     )?;
                     vec![Some(w0.execution()?), Some(w1.execution()?)]
                 }

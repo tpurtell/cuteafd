@@ -959,6 +959,7 @@ mod budget_tests {
             }, workspace_bytes: 1, pinned_workspace_bytes: 0 },
             mapped_ring_bytes: selection.model().unwrap().ring_bytes(selection.geometry())? as u64,
             host_exchange_bytes: 0, row_indices_bytes: 0,
+            remote_engram: cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested,
         };
         InstalledModelAdmission::new(0, selection, Some(report))
     }

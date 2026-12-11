@@ -200,11 +200,15 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
     layout = file_layout.require_snapshot_layout(output, what="MC package")
     manifest = json.loads((output / MANIFEST).read_text())
     mc_package.mc_manifest.validate(manifest, output)
+    sidecars = set()
+    if "reply_ref" in manifest:
+        mc_package.mc_manifest.check_reply_ref_file(output, manifest["reply_ref"])
+        sidecars.add(manifest["reply_ref"]["file"])
     if manifest.get("required_features", []) != required_features(codebook):
         raise ValueError("required_features differ from the codebook")
     if [variant["name"] for variant in manifest["variants"]] != sorted(plan.views):
         raise ValueError("manifest variants differ from the planned views")
-    if {path.name for path in output.glob("*.safetensors")} != set(plan.files):
+    if {path.name for path in output.glob("*.safetensors")} - sidecars != set(plan.files):
         raise ValueError("unplanned or missing weight files in the package")
     reader, compared = Package(output, plan), 0
     try:

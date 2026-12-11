@@ -98,7 +98,7 @@ impl F32Add<'_> {
     }
 }
 pub(crate) type Bf16F32AddFn = unsafe extern "C" fn(*const u16, *const u16, *mut f32, usize, i32, *mut c_void) -> i32;
-pub(crate) type Bf16F32AddLiveFn = unsafe extern "C" fn(*const u16, *const u16, *mut f32, u32, u32, i32, *const u32, *mut c_void) -> i32;
+pub type Bf16F32AddLiveFn = unsafe extern "C" fn(*const u16, *const u16, *mut f32, u32, u32, i32, *const u32, *mut c_void) -> i32;
 pub(crate) type NarrowFn = unsafe extern "C" fn(*const c_void, *mut c_void, i64, i32, *mut c_void) -> i32;
 type NarrowLiveFn = unsafe extern "C" fn(*const c_void, *mut c_void, u32, u32, i32, *const u32, *mut c_void) -> i32;
 /// Per-device narrowing launch bound once before capture or hot-path execution.
@@ -149,8 +149,8 @@ impl NativeLibrary {
 impl Bf16F32Add<'_> {
     /// Unit-test hook to attach an instrumented live add spy without exporting
     /// `cuteafd_bf16_f32_add_live_async` from the CPU lifetime fixture DSO.
-    #[cfg(test)]
-    pub(crate) fn with_live_for_test(&mut self, launch_live: Bf16F32AddLiveFn) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_live_for_test(&mut self, launch_live: Bf16F32AddLiveFn) {
         self.launch_live = Some(launch_live);
     }
 

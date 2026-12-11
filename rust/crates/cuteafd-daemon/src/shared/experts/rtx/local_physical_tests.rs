@@ -200,9 +200,9 @@ fn glm_exl3_local_physical_equals_serving() -> Result<()> {
                             budgets[0], RtxSelectionPolicy::CanonicalDecode)? }]
                     } else if let Some(weights) = weights {
                         exl3::Exl3Tp2::pushed_pair_weights(devices, &catalog, geometry, [&package, &package], selected.layers.clone(), rows,
-                            budgets, RtxSelectionPolicy::CanonicalDecode, weights.try_into().map_err(|_| anyhow::anyhow!("rank count"))?)?.into()
+                            budgets, RtxSelectionPolicy::CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16, weights.try_into().map_err(|_| anyhow::anyhow!("rank count"))?)?.into()
                     } else { exl3::Exl3Tp2::load_pair_weights(devices, &catalog, geometry, [&package, &package], selected.layers.clone(), rows,
-                        budgets, RtxSelectionPolicy::CanonicalDecode)?.into() };
+                        budgets, RtxSelectionPolicy::CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16)?.into() };
                     let mut backend = owners.iter().enumerate().map(|(rank, owner)|
                         owner.execution_with_modules(Some(modules(&fixture, devices[rank], &package, rows)?))
                             .map(|execution| Box::new(execution) as Box<dyn RtxExpertLayer>)).collect::<Result<Vec<_>>>()?;
@@ -472,7 +472,7 @@ fn installed_local_physical_equals_serving(native: bool, manifest: PathBuf,
             let packages = [&*local.package, &*local.package];
             let owners = if storage == LocalStorage::Mount {
                 let (weights, records) = dense::recording(|| exl3::Exl3Tp2::load_pair_weights(devices, catalog, ExpertGeometry::GLM5,
-                    packages, selected.layers.clone(), rows, budgets, RtxSelectionPolicy::CanonicalDecode))?;
+                    packages, selected.layers.clone(), rows, budgets, RtxSelectionPolicy::CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16))?;
                 ensure!(!records.operands.is_empty(), "EXL3 payload recording did not run"); weights
             } else {
                 let weights = [0, 1].map(|rank| -> Result<Vec<Exl3Weights<'_>>> {
@@ -485,7 +485,7 @@ fn installed_local_physical_equals_serving(native: bool, manifest: PathBuf,
                 });
                 let [left, right] = weights;
                 exl3::Exl3Tp2::pushed_pair_weights(devices, catalog, ExpertGeometry::GLM5, packages,
-                    selected.layers.clone(), rows, budgets, RtxSelectionPolicy::CanonicalDecode, [left?, right?])?
+                    selected.layers.clone(), rows, budgets, RtxSelectionPolicy::CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16, [left?, right?])?
             };
             [Box::new(owners[0].execution_with_modules(Some(modules(&fixture, devices[0], &local.package, rows)?))?),
                 Box::new(owners[1].execution_with_modules(Some(modules(&fixture, devices[1], &local.package, rows)?))?)]

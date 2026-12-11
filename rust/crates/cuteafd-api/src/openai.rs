@@ -573,6 +573,9 @@ fn collect_stats(state: &NativeState) -> Json<Value> {
     refresh_mapped_tables(&mut value, &state.tables);
     let object = value.as_object_mut().unwrap();
     object.insert("host_heap".into(), HOST_HEAP.read().unwrap_or_else(|e| e.into_inner()).clone());
+    // The family's admitted page geometry, the same planner record `/console/memory` shows: a
+    // pool's token count is `pages x tokens_per_page`, and page sizes differ between families.
+    if let Some(geometry) = memory::kv_geometry() { object.insert("kv_geometry".into(), geometry); }
     object.extend(state.admission.metrics().as_object().unwrap().clone());
     object.insert("expert_usage".into(), state.profile.expert_usage.snapshot());
     object.insert("http_queue_len".into(), json!(state.queue.max_capacity() - state.queue.capacity()));

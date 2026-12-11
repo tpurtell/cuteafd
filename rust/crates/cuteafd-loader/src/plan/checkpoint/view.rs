@@ -1,5 +1,5 @@
 //! One immutable dense-core view, selected before inventory or payload reads.
-use super::{mc::{EngramFp8, Exl3CodebookDeclaration, Manifest, MC_MANIFEST}, CoreView};
+use super::{mc::{EngramFp8, Exl3CodebookDeclaration, Manifest, ReplyRef, MC_MANIFEST}, CoreView};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
@@ -29,6 +29,7 @@ pub struct CheckpointView {
     fp8_tensors: Arc<Vec<String>>,
     engram_fp8: Option<Arc<EngramFp8>>,
     exl3_codebook: Option<Exl3CodebookDeclaration>,
+    reply_ref: Option<Arc<ReplyRef>>,
     pub(super) classification_headers: Arc<Vec<super::CheckpointTensor>>,
 }
 
@@ -278,10 +279,11 @@ impl CheckpointView {
         };
         let engram_fp8 = mc.as_ref().and_then(|(m, _)| m.engram_fp8.clone()).map(Arc::new);
         let exl3_codebook = mc.as_ref().and_then(|(m, _)| m.exl3_codebook.clone());
+        let reply_ref = mc.as_ref().and_then(|(m, _)| m.reply_ref.clone()).map(Arc::new);
         Ok(Self { snapshot: snapshot.into(), hybrid_codec, exlr8_v4_manifest, pmul1x: Arc::default(), dense_checksums: Arc::default(), mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name, index_name,
             quant_names, fingerprint: format!("{:x}", hash.finalize()), config: Arc::new(config),
             quantize_config, weight_map, fp8_tensors: Arc::new(fp8_tensors), engram_fp8, exl3_codebook,
-            metadata_digests, classification_headers: Arc::default() })
+            reply_ref, metadata_digests, classification_headers: Arc::default() })
     }
 
     pub fn hybrid_codec(&self) -> Option<super::Exlr8Codec> { self.hybrid_codec }
@@ -347,6 +349,8 @@ impl CheckpointView {
 
     pub fn engram_fp8(&self) -> Option<&EngramFp8> { self.engram_fp8.as_deref() }
     pub fn exl3_codebook(&self) -> Option<&Exl3CodebookDeclaration> { self.exl3_codebook.as_ref() }
+    /// The optional reply-reference sidecar entry (#573), validated and bound to the source.
+    pub fn reply_ref(&self) -> Option<&ReplyRef> { self.reply_ref.as_deref() }
 
     /// Original core IDs, excluding only family-declared unqualified native MTP.
     pub fn fp8_tensors(&self) -> &[String] { &self.fp8_tensors }
@@ -434,6 +438,7 @@ mod tests {
             fp8_tensors: Arc::default(),
             engram_fp8: None,
             exl3_codebook: None,
+            reply_ref: None,
             classification_headers: Arc::default(),
         };
         let lock = view.dense_checksums.clone();

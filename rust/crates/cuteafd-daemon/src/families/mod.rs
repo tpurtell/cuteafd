@@ -7,6 +7,7 @@ pub(crate) mod glm5;
 pub(crate) mod glm5_flash;
 pub(crate) mod kimi_k3;
 pub(crate) mod lfm3;
+pub(crate) mod ling3;
 pub(crate) mod mimo_v2;
 pub(crate) mod qwen4;
 pub(crate) mod qwen3_5;

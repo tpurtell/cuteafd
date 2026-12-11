@@ -154,6 +154,11 @@ mod tests {
 
 /// Physical rank-local mutable owners. Projections and the target adapter use
 /// the same inventory; full context cache bytes are a pool-dependent curve.
+/// Metadata planes whose complete native extent has completion-held H2D
+/// staging from rank construction, shared by admission and the upload path.
+pub const ORDERED_UPLOAD_PLANES: [&str; 6] = ["step.ids", "step.tables", "step.positions", "cache.tables",
+    "context.positions", "context.destinations"];
+
 #[derive(Debug, Clone)]
 pub struct RecurrentRuntimeLayout {
     pub rank: super::RecurrentRank,

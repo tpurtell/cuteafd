@@ -161,7 +161,7 @@ impl<'a> Execution<'a> {
         tokens: &[&[u32]],
         unit: &Unit,
     ) -> Result<DeviceLogits> {
-        self.decode_inner(placements, tokens, unit, false, true)
+        self.decode_inner(placements, tokens, unit, false, true, true)
     }
 
     pub fn decode_eager(
@@ -170,7 +170,7 @@ impl<'a> Execution<'a> {
         tokens: &[&[u32]],
         unit: &Unit,
     ) -> Result<DeviceLogits> {
-        self.decode_inner(placements, tokens, unit, false, false)
+        self.decode_inner(placements, tokens, unit, false, false, true)
     }
 
     pub fn verify(
@@ -179,7 +179,13 @@ impl<'a> Execution<'a> {
         tokens: &[&[u32]],
         unit: &Unit,
     ) -> Result<DeviceLogits> {
-        self.decode_inner(placements, tokens, unit, true, true)
+        self.decode_inner(placements, tokens, unit, true, true, false)
+    }
+
+    /// Scheduler-owned commits must not seal submitted pages before Accept.
+    pub fn decode_uncommitted(&mut self, placements: &mut [Placement], tokens: &[&[u32]],
+        unit: &Unit) -> Result<DeviceLogits> {
+        self.decode_inner(placements, tokens, unit, false, true, false)
     }
 
     fn decode_inner(
@@ -189,6 +195,7 @@ impl<'a> Execution<'a> {
         unit: &Unit,
         staged: bool,
         use_graphs: bool,
+        seal_committed: bool,
     ) -> Result<DeviceLogits> {
         self.require_live()?;
         ensure!(self.requests.cache.bms().is_none() || self.graphs.is_none(),"Mini BMS candidate requires noncaptured decode");
@@ -252,7 +259,7 @@ impl<'a> Execution<'a> {
                 io: &mut io,
             }
             .run(std::slice::from_ref(unit))?;
-            if !staged && self.requests.cache.bms().is_some() {
+            if seal_committed && self.requests.cache.bms().is_some() {
                 let before=slots.iter().copied().zip(starts.iter().copied()).collect::<Vec<_>>();
                 self.seal_bms_commits(placements,&before)?;
             }
@@ -453,6 +460,10 @@ impl<'a> Execution<'a> {
             self.requests.cache.drain()
         })();
         crate::shared::decode_graph::fatal_drain(drained, "Inkling 2 Mini executor retirement");
+        self.requests.decode.finish_bms_launch();
+        for owner in &self.requests.prefill {
+            owner.finish_bms_launch();
+        }
         if let Some(graphs) = &mut self.graphs {
             graphs.clear_drained();
         }

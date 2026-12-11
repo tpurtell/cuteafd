@@ -211,3 +211,52 @@ def test_pinned_offline_target_attributes_and_export_exception_preservation(tmp_
         ling.export_fp8_decode(identity, tmp_path / "export")
     assert caught.value is original
     assert any("fixture cleanup failed" in note for note in original.__notes__)
+
+
+def test_b13_fitq_a8_and_ling_a16_validation_are_disjoint(tmp_path):
+    """Exercise merged exporter options up to (never through) native setup."""
+    import types
+
+    path = ROOT / "python/tools/aot/export_b12x_exl3_aot.py"
+    node = next(n for n in ast.parse(path.read_text()).body
+                if isinstance(n, ast.FunctionDef) and n.name == "export")
+    called = []
+
+    class BeforeNativeSetup(Exception):
+        pass
+
+    class StopAtNativeSetup:
+        def __setitem__(self, key, value):
+            assert (key, value) == ("B12X_COMPILE_DISK_CACHE", "0")
+            raise BeforeNativeSetup
+
+    namespace = {
+        "Path": Path,
+        "os": types.SimpleNamespace(environ=StopAtNativeSetup()),
+        "_pinned_sparkinfer": types.SimpleNamespace(
+            require_routed_mul1=lambda: called.append("mul1"),
+            require_routed_fitq=lambda: called.append("fitq"),
+            require_routed_fitq_ws_a8=lambda: called.append("fitq-a8")),
+    }
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    export = namespace["export"]
+    i = ling.LingDecodeIdentity("exl3-k45-mul1", "spark", 3, 384, "once0-v1")
+    with pytest.raises(BeforeNativeSetup):
+        export(tmp_path, **i.exl3_options(), ling_identity=i)
+    assert called == ["mul1"]
+    called.clear()
+    with pytest.raises(ValueError, match="Ling FIXED64 decode options"):
+        export(tmp_path, **i.exl3_options(), ling_identity=i, activations="a8")
+    assert called == []
+
+    # Existing non-Ling A8 is still the FITQ WS packed-route path only;
+    # retaining the default A16 must not newly require its A8 pin feature.
+    fitq = dict(intermediate=2048, experts=256, capacity=2048, bits=(4, 6),
+                routing="packed", route_block=16, warp_specialized=True, codebook="fitq")
+    with pytest.raises(BeforeNativeSetup):
+        export(tmp_path, **fitq, activations="a8")
+    assert called == ["fitq-a8", "fitq"]
+    called.clear()
+    with pytest.raises(BeforeNativeSetup):
+        export(tmp_path, **fitq)
+    assert called == ["fitq"]

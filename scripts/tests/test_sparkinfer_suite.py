@@ -43,6 +43,9 @@ def env(tmp_path):
     (repo / "scripts/dev").mkdir(parents=True)
     for name in ("sparkinfer-suite", "sparkinfer-suite-runner.sh"):
         shutil.copy2(ROOT / "scripts/dev" / name, repo / "scripts/dev" / name)
+    (repo / "scripts/lib").mkdir()
+    for name in ("peerswarm-ephemeral.sh", "peerswarm-ephemeral-memory.py"):
+        shutil.copy2(ROOT / "scripts/lib" / name, repo / "scripts/lib" / name)
     (repo / "third_party/transformers/src/transformers").mkdir(parents=True)
     (repo / "third_party/transformers.lock.json").write_text('{"revision": "0000"}\n')
     source = tmp_path / "sparkinfer"
@@ -57,7 +60,11 @@ def env(tmp_path):
     docker = bin_dir / "docker"
     docker.write_text(STUB)
     docker.chmod(docker.stat().st_mode | stat.S_IEXEC)
-    environ = {k: v for k, v in os.environ.items() if not k.startswith(("CUTEAFD_", "B12X_", "FIR_", "STUB_"))}
+    # Ordinary suite fixtures must not enroll into the parent durable gate or
+    # measure its live memory; managed identity/cap tests use fixed fixtures.
+    environ = {k: v for k, v in os.environ.items()
+               if not k.startswith(("CUTEAFD_", "B12X_", "FIR_", "STUB_", "PEERSWARM_JOB_"))}
+    environ.pop("PEERSWARM_RESOURCE_TICKET", None)
     environ["PATH"] = f"{bin_dir}:{environ['PATH']}"
     environ.pop("HF_HOME", None)
     return source, tmp_path / "out", environ, repo

@@ -406,6 +406,21 @@ def test_official_forward_roundtrips_into_reference_provenance(separate_gates):
     assert packager.official_forward_note(without) == ''
 
 
+def test_reference_definition_reaches_provenance_and_card():
+    meta = dict(snapshot_identity={}, source_pin={}, platform={}, tokenizers='test', torch='test',
+                transformers='test', attention='eager', mtp=False, use_cache=False,
+                official_forward=dict(passed=True, comparison='untiled versus fixed-M128'),
+                reference_definition=dict(rounding_points=dict(kda_qk_round='f32'), tile_geometry=dict(linear_rows=128),
+                                          statement='Deliberately F32 at the four rounding points.'))
+    provenance = json.loads(json.dumps(packager.reference_provenance(meta, {})))
+    assert provenance['reference_definition'] == meta['reference_definition']
+    assert packager.official_forward_note(meta) == ('Forward qualification: untiled versus fixed-M128.\n'
+                                                    'Reference definition: Deliberately F32 at the four rounding points.\n')
+    without = {k: v for k, v in meta.items() if k != 'reference_definition'}
+    assert 'reference_definition' not in packager.reference_provenance(without, {})
+    assert packager.official_forward_note(without) == 'Forward qualification: untiled versus fixed-M128.\n'
+
+
 def test_reference_role_metrics_and_card_explain_aggregate_nll():
     validation = dict(nll=3.4, scored_tokens=10, nll_gen=.2, nll_ctx=8.2,
                       gen_top1=.95, scored_tokens_gen=6, scored_tokens_ctx=4)
@@ -435,6 +450,15 @@ def test_reference_role_metrics_without_generated_rows():
 def test_family_golden_roots_map_to_their_precision(family, fragment):
     root = packager.golden_root(family)
     assert fragment in packager.reference_precision(dict(root_arithmetic=root), dict())
+
+
+def test_ling3_root_maps_to_official_fp8_f32():
+    from families.ling3 import sources
+    root = packager.ling3_root()
+    assert root == sources.ROOT_ARITHMETIC
+    assert packager.reference_precision(dict(root_arithmetic=root), dict()) == packager.LING3_PRECISION
+    label = packager.root_description(dict(root_arithmetic=root), dict(family='ling3'))[0]
+    assert label.startswith('root (official FP8 block-128 release') and 'no vendor BF16 master' in label
 
 
 def test_hy4_full_root_maps_to_bf16_f32():

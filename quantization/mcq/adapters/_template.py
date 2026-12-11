@@ -143,7 +143,9 @@ class Adapter:
 
     def expert_math(self, module, context) -> calibrate.ExpertMath:
         """One expert's arithmetic, shared by fitting, replay and held-out rows: ``workspace``,
-        ``name``, ``weights``, ``capture(stage, ...)`` (stage 0 returns the chunk) and ``forward``."""
+        ``name``, ``weights``, ``capture(stage, ...)`` (stage 0 returns the chunk), ``down_input``
+        (the unweighted down_proj input, ``intermediate`` wide), ``down`` and ``forward``
+        (``down(down_input(...))``). The reply-reference pass reads ``down_input`` and ``down``."""
         raise NotImplementedError
 
     def finish(self, module, context, combined, bank):

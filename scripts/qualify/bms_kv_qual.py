@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import datetime
 import hashlib
 import http.client
@@ -186,6 +186,9 @@ class FamilyKvSpec:
     default_bms: str
     supported_bms: tuple[str, ...]
     rotated_refusal_formats: tuple[str, ...]
+    # Private `--allow-rotated-bms` opt-in candidate rotated formats (never unlocked publicly
+    # until live G8-G11 + Standard-v2 verdict() + matched A/B promotion clears).
+    candidate_rotated_bms: tuple[str, ...] = ()
     swa_key: str | None = None
     swa_default: str | None = None
     draft_key: str | None = None
@@ -227,6 +230,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_bms="i4m",
         supported_bms=("i4m", "i8:i4m"),
         rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        candidate_rotated_bms=("i4mr",),
         native_mtp_refused_with_bms=True,
         default_g8_speculator="off",
         reuse_rule="exact",
@@ -244,6 +248,8 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_bms="i4m",
         supported_bms=("i4m", "i8:i4m"),
         rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        candidate_rotated_bms=("i4mr",),
+        draft_key="DRAFT_KV_CACHE",
         native_mtp_refused_with_bms=True,
         default_g8_speculator="off",
         reuse_rule="exact",
@@ -301,6 +307,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_bms="i8:i4m",
         supported_bms=("i8:i4m", "i4m"),
         rotated_refusal_formats=("i8:i4mr", "i4mr"),
+        candidate_rotated_bms=("i4mr",),
         swa_key="SWA_KV_CACHE",
         swa_default="fp8",
         default_g8_speculator="off",
@@ -323,7 +330,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         swa_key="SWA_KV_CACHE",
         swa_default="i8",
         draft_key="DRAFT_KV_CACHE",
-        default_g8_speculator="auto",
+        default_g8_speculator="dflash2",
         reuse_rule="exact",
         golden_family="muse",
     ),
@@ -361,9 +368,10 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         swa_key="SWA_KV_CACHE",
         swa_default="i8",
         draft_key="DRAFT_KV_CACHE",
-        default_g8_speculator="auto",
+        default_g8_speculator="dspark",
         reuse_rule="exact",
         golden_family="inkling2_mini",
+        supports_exact_prefill_packing=False,
     ),
     "mimo_v2": FamilyKvSpec(
         family="mimo_v2",
@@ -377,10 +385,11 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_bms="i4m",
         supported_bms=("i4m", "i8:i4m"),
         rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        candidate_rotated_bms=("i8:i4mr",),
         swa_key="SWA_KV_CACHE",
         swa_default="i8",
         draft_key="DRAFT_KV_CACHE",
-        default_g8_speculator="auto",
+        default_g8_speculator="dflash2",
         reuse_rule="exact",
         golden_family="mimo",
     ),
@@ -396,6 +405,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_bms="i4m",
         supported_bms=("i4m", "i8:i4m"),
         rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        candidate_rotated_bms=("i4mr",),
         draft_key="DRAFT_KV_CACHE",
         default_g8_speculator="auto",
         reuse_rule="paged(64)",
@@ -415,6 +425,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         rotated_refusal_formats=("i4mr", "i8:i4mr"),
         swa_key="SWA_KV_CACHE",
         swa_default="fp8",
+        draft_key="DRAFT_KV_CACHE",
         default_g8_speculator="off",
         reuse_rule="exact",
         golden_family="ergo",
@@ -451,7 +462,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         supported_bms=("i4m", "i4m:i8"),
         rotated_refusal_formats=("i4mr",),
         draft_key="DRAFT_KV_CACHE",
-        default_g8_speculator="auto",
+        default_g8_speculator="dflash2",
         reuse_rule="paged(64)",
         golden_family="glm",
         decode_rows_refusal_patterns=(
@@ -473,7 +484,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         supported_bms=("i4m", "i4m:i8"),
         rotated_refusal_formats=("i4mr",),
         draft_key="DRAFT_KV_CACHE",
-        default_g8_speculator="auto",
+        default_g8_speculator="dspark",
         reuse_rule="paged(64)",
         golden_family="glm",
         decode_rows_refusal_patterns=(
@@ -495,7 +506,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         rotated_refusal_formats=("i4mr",),
         draft_key="DRAFT_KV_CACHE",
         nope=True,
-        default_g8_speculator="auto",
+        default_g8_speculator="dflash2",
         reuse_rule="exact",
         golden_family="glmf",
         decode_rows_refusal_patterns=(
@@ -760,6 +771,8 @@ class BmsQualPlan:
     golden_batch_n: int = 4
     max_tokens: int = 64
     g8_prompt_count: int = 3
+    mini_g8_role_receipt: str | None = None
+    mini_g9_role_receipt: str | None = None
     g9_prefix_chars: int = 12000
     g9_eviction_fillers: int = 4
     g9_filler_chars: int = 65536
@@ -851,7 +864,7 @@ def expected_bms_owners_for_format(kv_format: str, *, is_bms: bool) -> tuple[lis
     """Returns `(required_owners, forbidden_owners)` for `/v1/memory` auditing of `kv_format`."""
     if not is_bms:
         return [], [RHT128_SIGN_TABLES_OWNER]
-    if kv_format == "i4mr":
+    if kv_format in ("i4mr", "i8:i4mr"):
         return [KV_BMS_STAGING_OWNER, RHT128_SIGN_TABLES_OWNER], []
     return [KV_BMS_STAGING_OWNER], [RHT128_SIGN_TABLES_OWNER]
 
@@ -871,13 +884,10 @@ def parse_bms_formats(
     if len(set(parts)) != len(parts):
         raise ValueError(f"duplicate BMS format(s) in --bms-format: {parts}")
     allowed = list(spec.supported_bms)
-    if (
-        allow_rotated_bms
-        and spec.attention_kind == "gqa"
-        and "i4mr" in spec.rotated_refusal_formats
-        and "i4mr" not in allowed
-    ):
-        allowed.append("i4mr")
+    if allow_rotated_bms:
+        for cand_fmt in spec.candidate_rotated_bms:
+            if cand_fmt not in allowed:
+                allowed.append(cand_fmt)
     for fmt in parts:
         if fmt not in allowed:
             raise ValueError(
@@ -2204,8 +2214,16 @@ def build_bms_qual_plan(
                     ("HOST_CACHE_BYTES", "0"),
                     ("PREFILL_PACKING", "exact" if spec.supports_exact_prefill_packing else "unrestricted"),
                 ]
-                if spec.supports_prefill_waves:
-                    ref_pairs.append(("PREFILL_WAVES", "1"))
+                # Keep the cache arm's PREFILL_WAVES (do not force PREFILL_WAVES=1): on Spark
+                # families, forcing PREFILL_WAVES=1 changes prefill unit_rows (4096 vs 2752) and
+                # shifts prefill workspace (~2.82 GiB), which can diverge prefill chunking or
+                # onboard_layers vs the hostcache arm (#493).
+                # The reference keeps the cache arm's pool and context caps: the pool size decides
+                # how many expert layers the plan onboards onto the RTX (#421 Hy4: 0 uncapped vs
+                # 11 at 262144), and that placement changes the expert numerics.
+                if args.g9_pool_tokens is not None:
+                    ref_pairs.append(("POOL_TOKENS", str(args.g9_pool_tokens)))
+                    ref_pairs.append(("MAX_CONTEXT_TOKENS", str(g9_context_tokens(config, args.g9_pool_tokens))))
                 ref_cmd, ref_stop, ref_env, ref_fb = _make_launch_and_stop(
                     repo_root=repo_root,
                     config_path=effective_config_path,
@@ -2610,6 +2628,8 @@ def build_bms_qual_plan(
         golden_batch_n=golden_batch_n,
         max_tokens=args.max_tokens,
         g8_prompt_count=args.g8_prompts,
+        mini_g8_role_receipt=getattr(args, "mini_g8_role_receipt", None),
+        mini_g9_role_receipt=getattr(args, "mini_g9_role_receipt", None),
         g9_prefix_chars=args.g9_prefix_chars,
         g9_eviction_fillers=args.g9_eviction_fillers,
         g9_filler_chars=args.g9_filler_chars,
@@ -3682,30 +3702,51 @@ def check_bms_memory_leak(
     }
 
 
-def extract_kv_pool_capacity(stats: Mapping[str, Any] | None) -> dict[str, int | None]:
-    """Extracts KV pool token/page capacity from `/v1/stats` for G11 VRAM headroom deltas."""
-    if not isinstance(stats, Mapping):
-        return {"pool_tokens": None, "pages": None, "page_rows": None}
+KV_POOL_CAPACITY_UNREPORTED = (
+    "kv_pool_capacity_unreported: /v1/stats published no KV pool token count and no page size "
+    "(kv_geometry.tokens_per_page)"
+)
+
+
+def _positive_int(value: Any) -> int | None:
+    return int(value) if _is_nonneg_int(value) and int(value) > 0 else None
+
+
+def extract_kv_pool_capacity(stats: Mapping[str, Any] | None) -> dict[str, Any]:
+    """KV pool token/page capacity for G11 VRAM headroom deltas, from `/v1/stats` (whose
+    `kv_geometry` is the family's admitted page geometry).
+
+    Page sizes are family-specific (ERNIE pages hold 256 tokens, most families 64), so the token count
+    is either reported (`pool_tokens`/`capacity_tokens`) or `pages x` a page size the server reports
+    (`kv_geometry.tokens_per_page`, `page_rows`). Nothing is guessed: without either, `pool_tokens` is
+    None and `pool_error` names what is missing (G11 fails closed on it)."""
+    stats = stats if isinstance(stats, Mapping) else {}
     pc = stats.get("prefix_cache") if isinstance(stats.get("prefix_cache"), Mapping) else {}
     kv = stats.get("kv_pool") if isinstance(stats.get("kv_pool"), Mapping) else {}
     kv_cache = stats.get("kv_cache") if isinstance(stats.get("kv_cache"), Mapping) else {}
+    geometry = stats.get("kv_geometry") if isinstance(stats.get("kv_geometry"), Mapping) else {}
 
-    pages = pc.get("pages") if _is_nonneg_int(pc.get("pages")) else kv.get("pages")
-    page_rows = pc.get("page_rows") or kv.get("page_rows") or KV_BMS_SEAL_ROWS
-    pool_tokens = (
-        kv.get("pool_tokens")
-        or kv.get("capacity_tokens")
-        or kv_cache.get("pool_tokens")
-        or kv_cache.get("capacity_tokens")
-        or pc.get("pool_tokens")
-        or stats.get("pool_tokens")
+    def first(*values: Any) -> int | None:
+        return next((v for v in map(_positive_int, values) if v is not None), None)
+
+    pages = first(pc.get("pages"), kv.get("pages"), geometry.get("pages"))
+    page_rows = first(geometry.get("tokens_per_page"), pc.get("page_rows"), kv.get("page_rows"))
+    pool_tokens = first(
+        kv.get("pool_tokens"),
+        kv.get("capacity_tokens"),
+        kv_cache.get("pool_tokens"),
+        kv_cache.get("capacity_tokens"),
+        pc.get("pool_tokens"),
+        stats.get("pool_tokens"),
+        geometry.get("capacity_tokens"),
     )
-    if not _is_nonneg_int(pool_tokens) and _is_nonneg_int(pages) and _is_nonneg_int(page_rows):
-        pool_tokens = int(pages) * int(page_rows)
+    if pool_tokens is None and pages is not None and page_rows is not None:
+        pool_tokens = pages * page_rows
     return {
-        "pool_tokens": int(pool_tokens) if _is_nonneg_int(pool_tokens) else None,
-        "pages": int(pages) if _is_nonneg_int(pages) else None,
-        "page_rows": int(page_rows) if _is_nonneg_int(page_rows) else None,
+        "pool_tokens": pool_tokens,
+        "pages": pages,
+        "page_rows": page_rows,
+        "pool_error": None if pool_tokens is not None else KV_POOL_CAPACITY_UNREPORTED,
     }
 
 
@@ -4917,6 +4958,9 @@ class LaunchReport:
 
     concurrency: int
     pool_tokens: int
+    # Routed-expert layers the plan onboards onto the RTX (`report.onboard_layers`; None when the
+    # family's plan has no onboarding). It moves those layers' expert math between devices.
+    onboard_layers: int | None = None
 
 
 def parse_launch_report(text: str) -> LaunchReport:
@@ -4935,15 +4979,19 @@ def parse_launch_report(text: str) -> LaunchReport:
         raise ValueError(f"launch report has no admitted concurrency (report.cache_requirements.concurrency={concurrency!r})")
     if not _is_nonneg_int(pool_tokens) or int(pool_tokens) < 1:
         raise ValueError(f"launch report has no admitted pool (report.memory_layout.pool_tokens={pool_tokens!r})")
-    return LaunchReport(concurrency=int(concurrency), pool_tokens=int(pool_tokens))
+    onboard = report.get("onboard_layers") if isinstance(report, Mapping) else None
+    if onboard is not None and not _is_nonneg_int(onboard):
+        raise ValueError(f"launch report has an invalid onboard count (report.onboard_layers={onboard!r})")
+    return LaunchReport(concurrency=int(concurrency), pool_tokens=int(pool_tokens),
+                        onboard_layers=None if onboard is None else int(onboard))
 
 
-def read_launch_report(
+def _read_launch_report_text(
     arm: ArmSpec,
     *,
     run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-) -> LaunchReport:
-    """Runs the arm's own launch command as `--dry-run` and parses what it admits."""
+) -> str:
+    """Runs the arm's own launch command as `--dry-run` and retains its stdout."""
     cmd = [part for part in arm.launch_command if part != "--restart"] + ["--dry-run"]
     try:
         proc = run_subprocess(
@@ -4960,8 +5008,18 @@ def read_launch_report(
     if proc.returncode != 0:
         tail = output_tails(proc.stderr, proc.stdout, 600)
         raise RuntimeError(f"arm {arm.arm_id} launch report failed (rc={proc.returncode}): {tail}")
+    return proc.stdout or ""
+
+
+
+def read_launch_report(
+    arm: ArmSpec,
+    *,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> LaunchReport:
+    text = _read_launch_report_text(arm, run_subprocess=run_subprocess)
     try:
-        return parse_launch_report(proc.stdout or "")
+        return parse_launch_report(text)
     except ValueError as exc:
         raise RuntimeError(f"arm {arm.arm_id}: {exc}") from exc
 
@@ -5117,6 +5175,273 @@ def _run_concurrent_width(
 # ---------------------------------------------------------------------------
 
 
+def placement_verdict(first: int | None, second: int | None, *, spark_count: int,
+                      names: tuple[str, str]) -> tuple[bool, str | None]:
+    """Two arms compare like for like only when their plans onboard the same known number of
+    expert layers. A topology without Sparks runs every expert locally, so plans that report no
+    onboarding there are one placement; with Sparks a missing count leaves placement unverified."""
+    label = f"onboard_layers {names[0]}={first!r} {names[1]}={second!r}"
+    if first is None and second is None and spark_count == 0:
+        return True, None
+    if first is None or second is None:
+        return False, f"placement unverified: {label}"
+    if first != second:
+        return False, f"placement differs: {label}"
+    return True, None
+
+
+def pin_pair_placement(
+    first: ArmSpec,
+    second: ArmSpec,
+    *,
+    spark_count: int,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> tuple[ArmSpec, ArmSpec, dict[str, Any]]:
+    """Gives two compared arms the same expert placement. A drafter's VRAM can cost the spec arm an
+    onboarded expert layer (#483 Hy4 2 RTX: decode 18, spec 17), and a layer whose experts run on
+    the Sparks in one arm and on the RTX in the other is a different computation. When the plans
+    differ, both arms pin RTX_EXPERT_LAYERS to the smaller count; `matched` is False when the pinned
+    plans still disagree."""
+    names = ("decode", "spec")
+    try:
+        before = (read_launch_report(first, run_subprocess=run_subprocess).onboard_layers,
+                  read_launch_report(second, run_subprocess=run_subprocess).onboard_layers)
+    except Exception as exc:  # a failed preflight leaves placement unverified, never a crash
+        return first, second, {"onboard_layers_before": None, "pinned_rtx_expert_layers": None,
+                               "onboard_layers": None, "matched": False,
+                               "reason": f"placement unverified: launch report failed: {exc}"}
+    matched, reason = placement_verdict(*before, spark_count=spark_count, names=names)
+    info: dict[str, Any] = {"onboard_layers_before": list(before), "pinned_rtx_expert_layers": None,
+                            "onboard_layers": list(before), "matched": matched, "reason": reason}
+    if matched or None in before:
+        return first, second, info
+    pin = min(before)
+
+    def pinned(arm: ArmSpec) -> ArmSpec:
+        return replace(arm, launch_command=[*arm.launch_command, "--set", f"RTX_EXPERT_LAYERS={pin}"])
+
+    pinned_first, pinned_second = pinned(first), pinned(second)
+    info["pinned_rtx_expert_layers"] = pin
+    try:
+        after = (read_launch_report(pinned_first, run_subprocess=run_subprocess).onboard_layers,
+                 read_launch_report(pinned_second, run_subprocess=run_subprocess).onboard_layers)
+    except Exception as exc:
+        # A pin whose plan never verified is never launched: keep the original arms.
+        info.update(pinned_rtx_expert_layers=None, onboard_layers=list(before), matched=False,
+                    reason=f"placement unverified: pinned launch report failed (RTX_EXPERT_LAYERS={pin}): {exc}")
+        return first, second, info
+    matched, reason = placement_verdict(*after, spark_count=spark_count, names=names)
+    if matched and after[0] != pin:
+        matched, reason = False, f"placement differs: RTX_EXPERT_LAYERS={pin} planned onboard_layers={after[0]!r}"
+    info.update(onboard_layers=list(after), matched=matched, reason=reason)
+    return pinned_first, pinned_second, info
+
+
+# Mini's storage-only plan has no CacheRequirements. Do not infer concurrency from its
+# requested config, cache bytes, default, or a successful memory forecast. The ready
+# runtime reconciliation carries the actual admitted sequences and identity.
+MINI_G8_EVIDENCE_PREFIX = "mini-g8-evidence-"
+MINI_G9_EVIDENCE_PREFIX = "mini-g9-evidence-"
+
+
+@dataclass(frozen=True)
+class MiniG8Role:
+    source_commit: str
+    ordinary_sha256: str
+    native_sha256: str
+    programs_sha256: str
+    slot: str
+    wip_instance: str
+
+
+def _read_mini_role_identity(plan: BmsQualPlan, receipt: str | None, scope: str) -> MiniG8Role:
+    if not receipt:
+        raise ValueError(f"live Mini {scope} requires --mini-{scope.lower()}-role-receipt")
+    value = json.loads(Path(receipt).read_text(encoding="utf-8"))
+    if not isinstance(value, dict) or value.get("ordinary_feature") != "none":
+        raise ValueError(f"Mini {scope} requires a sealed ordinary no-feature role receipt")
+    role = MiniG8Role(value.get("source_commit"), value.get("ordinary_executable_sha256"),
+                      value.get("dso_sha256"), value.get("program_manifest_sha256"),
+                      value.get("slot"), value.get("wip_instance"))
+    for key, length in (("source_commit", 40), ("ordinary_sha256", 64),
+                        ("native_sha256", 64), ("programs_sha256", 64)):
+        v = getattr(role, key)
+        if not isinstance(v, str) or not re.fullmatch(f"[0-9a-f]{{{length}}}", v):
+            raise ValueError(f"invalid Mini {scope} role {key}")
+    config = parse_config_file(Path(plan.effective_config_path or plan.topology.config_path))
+    if (role.slot != plan.wip_slot or not isinstance(role.wip_instance, str)
+            or not WIP_SLOT_RE.fullmatch(role.wip_instance)
+            or config.get("WIP_INSTANCE") != role.wip_instance):
+        raise ValueError(f"Mini {scope} WIP slot/instance differs from sealed ordinary role")
+    return role
+
+
+def read_mini_g8_role(plan: BmsQualPlan) -> MiniG8Role:
+    role = _read_mini_role_identity(plan, plan.mini_g8_role_receipt, "G8")
+    config = parse_config_file(Path(plan.effective_config_path or plan.topology.config_path))
+    if (plan.topology.rtx_gpus != "1" or plan.topology.coordinator_gpus != [0]
+            or plan.topology.spark_count != 0 or plan.topology.spark_hosts
+            or plan.batch_widths != [1, 4, 16, 64]
+            or { (a.kv_format, a.speculator) for a in plan.g8_arms }
+               != {(kv, spec) for kv in ("i4m", "i8:i4m") for spec in ("off", "dspark")}
+            or len(plan.g8_arms) != 4):
+        raise ValueError("Mini G8 requires exact TP1 GPU0/C64 four-arm scope")
+    expected = {"CONCURRENCY": "64", "DECODE_ROWS": "64", "PREFILL_ROWS": "64",
+                "PREFILL_WAVES": "1", "SWA_KV_CACHE": "i8", "DRAFT_KV_CACHE": "fp8",
+                "VISION": "off", "AUDIO": "off", "HOST_CACHE_BYTES": "0",
+                "DECODE_GRAPHS": "off", "EXPERT_BACKEND": "local"}
+    if any(config.get(k) != v for k, v in expected.items()):
+        raise ValueError("Mini G8 effective config differs from exact C64 text-only recipe")
+    return role
+
+
+def _mini_g8_positive_int(value: Any) -> bool:
+    return _is_nonneg_int(value) and value > 0
+
+
+def _parse_mini_plan(text: str, topology: ClusterTopology, arm: ArmSpec, *,
+                     host_budget: int, scope: str) -> dict[str, Any]:
+    """Fit/pool/topology only: deliberately does not return a concurrency."""
+    match = re.search(r"(?m)^\{$", text)
+    if match is None:
+        raise ValueError(f"Mini {scope} launch report has no plan JSON")
+    payload, _ = json.JSONDecoder().raw_decode(text[match.start():])
+    if not isinstance(payload, dict):
+        raise ValueError(f"invalid Mini {scope} plan object")
+    report = payload.get("report")
+    if not isinstance(report, dict):
+        raise ValueError(f"Mini {scope} plan lacks report")
+    layout = report.get("memory_layout")
+    devices = layout.get("devices") if isinstance(layout, dict) else None
+    pool = layout.get("pool_tokens") if isinstance(layout, dict) else None
+    snapshot = payload.get("snapshot")
+    expected_suffix = f"/models--{topology.model_id.replace('/', '--')}/snapshots/{topology.model_revision}"
+    valid = (payload.get("family") == "inkling2_mini"
+             and isinstance(snapshot, str) and snapshot.endswith(expected_suffix)
+             and report.get("snapshot") == snapshot
+             and payload.get("executable") is True and payload.get("wip_launchable") is True
+             and report.get("fits") is True and "config_error" in report and report["config_error"] is None
+             and report.get("missing_shards") == [] and report.get("unclassified") == []
+             and type(payload.get("rtx_gpus")) is int and payload["rtx_gpus"] == 1
+             and type(payload.get("spark_ranks")) is int and payload["spark_ranks"] == 0
+             and type(payload.get("spark_expert_world")) is int and payload["spark_expert_world"] == 0
+             and payload.get("peers") == []
+             and payload.get("spark_roles") == []
+             and report.get("placement") == {"kind": "local"}
+             and report.get("onboard_layers") == 24
+             and payload.get("prefill_unit_rows") == 64
+             and type(payload.get("prefill_waves")) is int and payload["prefill_waves"] == 1
+             and payload.get("decode_rows") == 64
+             and report.get("vision") == "off" and report.get("audio") == "off"
+             and type(report.get("host_budget_bytes")) is int and report["host_budget_bytes"] == host_budget
+             and payload.get("speculator") == arm.speculator
+             and _mini_g8_positive_int(pool)
+             and isinstance(devices, list) and len(devices) == 1
+             and isinstance(devices[0], dict) and devices[0].get("kind") == "rtx"
+             and type(devices[0].get("index")) is int and devices[0]["index"] == 0
+             and devices[0].get("kv_tokens") == pool
+             and payload.get("memory_layout") == layout)
+    if not valid:
+        raise ValueError(f"Mini {scope} {arm.arm_id} invalid fit/pool/TP1/recipe plan")
+    return {"pool_tokens": pool, "onboard_layers": report["onboard_layers"], "snapshot": snapshot}
+
+
+def parse_mini_g8_plan(text: str, topology: ClusterTopology, arm: ArmSpec) -> dict[str, Any]:
+    return _parse_mini_plan(text, topology, arm, host_budget=0, scope="G8")
+
+def _parse_mini_ready(stats: Mapping[str, Any], role: MiniG8Role, arm: ArmSpec, *,
+                      sequences: int, host_budget: int, scope: str) -> dict[str, Any]:
+    """Only the server's solved READY witness admits the bound sequence count."""
+    rec = stats.get("memory_reconciliation")
+    ready = rec.get("ready") if isinstance(rec, Mapping) else None
+    rows = ready.get("devices") if isinstance(ready, Mapping) else None
+    if (not isinstance(rec, Mapping) or type(rec.get("schema_version")) is not int
+            or rec["schema_version"] != 1 or "first_request" not in rec
+            or not isinstance(ready, Mapping) or ready.get("stage") != "ready"
+            or rec["first_request"] is not None
+            or not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], Mapping)
+            or rows[0].get("device") != "rtx0"):
+        raise ValueError(f"Mini {scope} requires fresh sole RTX0 READY reconciliation")
+    row = rows[0]
+    prov = row.get("provenance")
+    if not isinstance(prov, Mapping):
+        raise ValueError(f"Mini {scope} missing READY provenance")
+    expected = {"schema_version": 1, "family": "inkling2_mini", "source_commit": role.source_commit,
+                "source_dirty": "0", "native_sha256": role.native_sha256,
+                "programs_sha256": role.programs_sha256, "spark_world": 0,
+                "decode_rows": 64, "sequences": sequences, "host_cache_bytes": host_budget,
+                "gqa_kv_cache": arm.kv_format, "swa_kv_cache": "i8", "decode_graphs": False,
+                "prefill": {"unit_rows": 64, "waves": 1}}
+    for key, value in expected.items():
+        if type(prov.get(key)) is not type(value) or prov[key] != value:
+            raise ValueError(f"Mini {scope} READY {key} differs from admitted role/recipe: {prov.get(key)!r}")
+    devices = prov.get("devices")
+    sample = prov.get("device_sample")
+    if (not isinstance(devices, list) or len(devices) != 1
+            or not isinstance(sample, Mapping) or sample != devices[0]
+            or type(sample.get("device")) is not int or sample["device"] != 0
+            or not _mini_g8_positive_int(row.get("measured_bytes"))):
+        raise ValueError(f"Mini {scope} READY lacks sole measured logical RTX0")
+    pool = prov.get("pool_tokens")
+    geometry = stats.get("kv_geometry")
+    if (not _mini_g8_positive_int(pool) or not _mini_g8_positive_int(prov.get("context_tokens"))
+            or not isinstance(geometry, Mapping) or type(geometry.get("capacity_tokens")) is not int
+            or geometry["capacity_tokens"] != pool
+            or type(geometry.get("tokens_per_page")) is not int or geometry["tokens_per_page"] != 64
+            or not _mini_g8_positive_int(geometry.get("pages")) or geometry["pages"] * 64 != pool):
+        raise ValueError(f"Mini {scope} READY pool disagrees with admitted page geometry")
+    draft = stats.get("drafter")
+    if (not isinstance(draft, Mapping) or draft.get("kind") != ("dspark" if arm.speculator == "dspark" else "none")
+            or (arm.speculator == "dspark" and
+                (draft.get("placement") != "whole" or draft.get("ranks") != [{"cuda_rank": 0}]))
+            or (arm.speculator == "off" and draft.get("ranks") != [])):
+        raise ValueError(f"Mini {scope} READY drafter differs from requested arm")
+    if type(prov["prefill"].get("unit_rows")) is not int or type(prov["prefill"].get("waves")) is not int:
+        raise ValueError(f"Mini {scope} READY invalid prefill shape")
+    return {"concurrency": prov["sequences"], "pool_tokens": pool}
+
+
+def parse_mini_g8_ready(stats: Mapping[str, Any], role: MiniG8Role, arm: ArmSpec) -> dict[str, Any]:
+    return _parse_mini_ready(stats, role, arm, sequences=64, host_budget=0, scope="G8")
+
+def _mini_g8_command(cmd: list[str], run_subprocess: Callable[..., subprocess.CompletedProcess[str]],
+                     scope: str = "G8") -> str:
+    proc = run_subprocess(cmd, capture_output=True, text=True, check=False, timeout=30)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Mini {scope} identity command failed: {cmd!r}: {proc.stderr}")
+    return proc.stdout.strip()
+
+
+def _verify_mini_container(plan: BmsQualPlan, role: MiniG8Role,
+                           run_subprocess: Callable[..., subprocess.CompletedProcess[str]],
+                           scope: str) -> dict[str, Any]:
+    """Same actual stock launcher, then independent device and mounted bytes before prompts."""
+    container = f"cuteafd-coordinator-{plan.topology.instance}"
+    cmd = ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader,nounits"]
+    expected_uuid = _mini_g8_command(["nvidia-smi", "-i", "0", *cmd[1:]], run_subprocess, scope)
+    visible = _mini_g8_command(["docker", "exec", container, *cmd], run_subprocess, scope)
+    if not re.fullmatch(r"GPU-[0-9a-fA-F-]+", expected_uuid) or visible != expected_uuid:
+        raise RuntimeError(f"Mini {scope} actual container GPU UUID differs from sole GPU0")
+    paths = ["/opt/cuteafd/bin/cuteafd", "/opt/cuteafd/lib/libcuteafd_native.so",
+             "/opt/cuteafd/share/PROGRAMS.json"]
+    hashes = _mini_g8_command(["docker", "exec", container, "sha256sum", *paths], run_subprocess, scope)
+    expected = dict(zip(paths, (role.ordinary_sha256, role.native_sha256, role.programs_sha256)))
+    observed = {line.split(maxsplit=1)[1]: line.split(maxsplit=1)[0] for line in hashes.splitlines()
+                if len(line.split(maxsplit=1)) == 2}
+    if len(hashes.splitlines()) != len(paths) or observed != expected:
+        raise RuntimeError(f"Mini {scope} actual loaded role artifact hashes differ")
+    return {"container": container, "gpu_uuid": visible, "artifact_sha256": observed}
+
+
+def verify_mini_g8_container(plan: BmsQualPlan, role: MiniG8Role,
+                             run_subprocess: Callable[..., subprocess.CompletedProcess[str]]) -> dict[str, Any]:
+    return _verify_mini_container(plan, role, run_subprocess, "G8")
+
+def _mini_g8_evidence(plan: BmsQualPlan, arm: ArmSpec, kind: str, value: Any) -> None:
+    path = Path(plan.output_dir) / f"{MINI_G8_EVIDENCE_PREFIX}{arm.arm_id}-{kind}.json"
+    _atomic_write_text(path, json.dumps(value, indent=2, sort_keys=True) + "\n")
+
+
 def run_g8_invariance_stage(
     plan: BmsQualPlan,
     client: ServeHttpClient,
@@ -5138,12 +5463,41 @@ def run_g8_invariance_stage(
     stop_cmd = [str(repo_root / "stop.sh"), "--config", effective_cfg]
 
     try:
+        # 0. Each format's decode and spec arms compare like for like: same expert placement.
+        g8_arms = list(plan.g8_arms)
+        placements: dict[str, dict[str, Any]] = {}
+        mini_role = read_mini_g8_role(plan) if plan.family == "inkling2_mini" else None
+        if mini_role is not None:
+            for arm in g8_arms:
+                text = _read_launch_report_text(arm, run_subprocess=run_subprocess)
+                _mini_g8_evidence(plan, arm, "plan", {"stdout": text})
+                fitted = parse_mini_g8_plan(text, plan.topology, arm)
+                placements[arm.arm_id] = fitted
+            for fmt in plan.bms_formats:
+                prefix = f"g8-{fmt.replace(':', '_')}"
+                pair = [placements[prefix + suffix] for suffix in ("-decode", "-spec")]
+                matched, reason = placement_verdict(*(a["onboard_layers"] for a in pair),
+                                                     spark_count=0, names=("decode", "spec"))
+                if not matched:
+                    raise RuntimeError(f"Mini G8 placement differs: {reason}")
+                placements[fmt] = {"matched": True, "reason": None, "onboard_layers": [24, 24],
+                                   "onboard_layers_before": [24, 24], "pinned_rtx_expert_layers": None}
+        for bms_fmt in ([] if mini_role is not None else plan.bms_formats):
+            safe_fmt = bms_fmt.replace(":", "_")
+            ids = (f"g8-{safe_fmt}-decode", f"g8-{safe_fmt}-spec")
+            idx = [next((i for i, a in enumerate(g8_arms) if a.arm_id == arm_id), None) for arm_id in ids]
+            if None in idx:
+                continue
+            g8_arms[idx[0]], g8_arms[idx[1]], placements[bms_fmt] = pin_pair_placement(
+                g8_arms[idx[0]], g8_arms[idx[1]], spark_count=plan.topology.spark_count,
+                run_subprocess=run_subprocess)
+
         # 1. Execute decode reference + batch widths and optional spec arm per BMS format.
-        for arm in plan.g8_arms:
+        for arm in g8_arms:
             try:
                 admitted: int | None = None
                 widths = list(plan.batch_widths)
-                if arm.role == "decode_ref":
+                if arm.role == "decode_ref" and mini_role is None:
                     admitted = read_launch_report(arm, run_subprocess=run_subprocess).concurrency
                     widths = cap_batch_widths(plan.batch_widths, admitted)
                 ready_s = _launch_arm(
@@ -5153,11 +5507,24 @@ def run_g8_invariance_stage(
                     ready_timeout_s=plan.ready_timeout_s,
                     run_subprocess=run_subprocess,
                 )
+                if mini_role is not None:
+                    raw_ready = client.get_stats()
+                    _mini_g8_evidence(plan, arm, "ready", {"expected_role": asdict(mini_role), "stats": raw_ready})
+                    identity = verify_mini_g8_container(plan, mini_role, run_subprocess)
+                    _mini_g8_evidence(plan, arm, "container", identity)
+                    live = parse_mini_g8_ready(raw_ready, mini_role, arm)
+                    admitted = live["concurrency"] if arm.role == "decode_ref" else None
                 served_model = client.get_model_id()
+                if mini_role is not None and served_model != plan.topology.model_id:
+                    raise RuntimeError(f"Mini G8 unexpected live model: {served_model!r}")
                 mem_before = audit_bms_memory_ledger(
-                    client.get_memory_snapshot(),
+                    raw_ready if mini_role is not None else client.get_memory_snapshot(),
                     require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
                 )
+                if mini_role is not None:
+                    _mini_g8_evidence(plan, arm, "owners", mem_before)
+                    if not mem_before["ok"]:
+                        raise RuntimeError(f"Mini G8 {arm.arm_id} READY BMS owners failed")
                 if arm.role == "decode_ref":
                     by_width: dict[str, list[dict[str, Any]]] = {}
                     for width in widths:
@@ -5168,6 +5535,13 @@ def run_g8_invariance_stage(
                             width=width,
                             max_tokens=plan.max_tokens,
                         )
+                        if mini_role is not None:
+                            records = by_width[str(width)]
+                            _mini_g8_evidence(plan, arm, f"width-{width}", records)
+                            if width != 1:
+                                cmp = compare_greedy_outputs(by_width["1"], records)
+                                if not cmp["text_exact"] or any(r.get("intra_batch_diverged") for r in records):
+                                    raise RuntimeError(f"Mini G8 {arm.arm_id} width {width} diverged")
                     ref_records = by_width["1"]
                     for width in widths:
                         if width == 1:
@@ -5210,6 +5584,13 @@ def run_g8_invariance_stage(
                         spec_stats_after,
                         spec_records,
                     )
+                    if mini_role is not None:
+                        reference = arm_receipts[arm.arm_id.removesuffix("-spec") + "-decode"]["by_width"]["1"]
+                        parity = compare_greedy_outputs(reference, spec_records)
+                        _mini_g8_evidence(plan, arm, "spec", {"comparison": parity, "activity": spec_activity,
+                                                            "records": spec_records})
+                        if not spec_activity.get("active") or not parity["text_exact"]:
+                            raise RuntimeError(f"Mini G8 {arm.arm_id} spec parity/activity failed")
                     arm_receipts[arm.arm_id] = {
                         "arm": asdict(arm),
                         "served_model": served_model,
@@ -5234,7 +5615,16 @@ def run_g8_invariance_stage(
                     "drafted_tokens": 0,
                 }
                 spec_active = bool(spec_activity.get("active", False))
-                cmp_res = compare_greedy_outputs(dec_records, sp_records)
+                placement = placements.get(bms_fmt)
+                if placement is not None and not placement["matched"]:
+                    # A different expert placement is a different computation: never compare the text.
+                    cmp_res = {
+                        "text_exact": False, "confounded": True, "like_for_like": False,
+                        "confound_reason": placement["reason"],
+                        "output_mismatches": [], "prompt_mismatches": [], "prompts_checked": 0, "prompts_matched": False,
+                    }
+                else:
+                    cmp_res = compare_greedy_outputs(dec_records, sp_records)
                 text_exact = bool(cmp_res["text_exact"])
                 if not text_exact:
                     check_status = "FAIL"
@@ -5250,6 +5640,7 @@ def run_g8_invariance_stage(
                         "comparison": cmp_res,
                         "speculation_active": spec_active,
                         "speculation_activity": spec_activity,
+                        "placement": placement,
                         "status": check_status,
                         "passed": check_status == "PASS",
                     }
@@ -5354,6 +5745,235 @@ def run_g8_invariance_stage(
     }
 
 
+# The G9 grant is deliberately one host/cold i4m pair. It is not a general
+# Mini admission fallback, nor an authorization for hybrid, G10/G11 or G8.
+MINI_G9_POOL = 8192
+MINI_G9_CONTEXT = 4096
+MINI_G9_HOST_BYTES = 4 << 30
+
+
+def read_mini_g9_role(plan: BmsQualPlan) -> MiniG8Role:
+    role = _read_mini_role_identity(plan, plan.mini_g9_role_receipt, "G9")
+    config = parse_config_file(Path(plan.effective_config_path or plan.topology.config_path))
+    if (plan.family != "inkling2_mini" or plan.stages != ["g9-prefix-host"]
+            or plan.topology.rtx_gpus != "1" or plan.topology.coordinator_gpus != [0]
+            or plan.topology.spark_count != 0 or plan.topology.spark_hosts
+            or plan.git_dirty or role.source_commit != plan.git_sha
+            or plan.topology.model_id != "thinkingmachines/Inkling-2-Mini"
+            or plan.topology.model_revision != "7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6"
+            or plan.bms_formats != ["i4m"] or len(plan.g9_arms) != 2
+            or not plan.g9_use_chunk1_ref or plan.g9_pool_tokens != MINI_G9_POOL
+            or plan.g9_prefix_entries != 4 or plan.g9_prefix_chars != 4096
+            or plan.g9_filler_chars != 8192 or plan.g9_eviction_fillers != 4
+            or plan.max_tokens != 64 or plan.memory_leak_tolerance_bytes != 0):
+        raise ValueError("Mini G9 requires exact current TP1 GPU0 i4m cold/host pair")
+    expected = {"CONCURRENCY": "4", "DECODE_ROWS": "64", "PREFILL_ROWS": "64",
+                "PREFILL_WAVES": "1", "PREFILL_PACKING": "unrestricted",
+                "MAX_CONTEXT_TOKENS": str(MINI_G9_CONTEXT), "SWA_KV_CACHE": "i8",
+                "DRAFT_KV_CACHE": "fp8", "VISION": "off", "AUDIO": "off",
+                "DECODE_GRAPHS": "off", "GRAPH_PREWARM": "off", "EXPERT_BACKEND": "local"}
+    if any(config.get(k) != v for k, v in expected.items()):
+        raise ValueError("Mini G9 effective config differs from exact bounded recipe")
+    for arm, (kind, suffix, quota, entries) in zip(plan.g9_arms, (
+            ("chunk1_ref", "chunk1-ref", "0", "0"), ("candidate", "hostcache", "4GiB", "4"))):
+        if (arm.stage != "g9-prefix-host" or arm.arm_id != f"g9-i4m-{suffix}"
+                or arm.role != kind or arm.kv_key != "GQA_KV_CACHE" or arm.kv_format != "i4m"
+                or not arm.is_bms or arm.speculator != "off" or arm.decode_rows != 64
+                or arm.host_cache_bytes != quota):
+            raise ValueError("Mini G9 arm differs from exact cold/host pair")
+        # Verify actual command overrides, not just ArmSpec labels. Preserve #493
+        # matching prefill waves and all effective configuration values.
+        overrides = {}
+        for i, value in enumerate(arm.launch_command):
+            if value == "--set":
+                if i + 1 >= len(arm.launch_command) or "=" not in arm.launch_command[i + 1]:
+                    raise ValueError("Mini G9 malformed launch override")
+                key, val = arm.launch_command[i + 1].split("=", 1)
+                if key in overrides:
+                    raise ValueError(f"Mini G9 duplicate launch override {key}")
+                overrides[key] = val
+        settings = {**config, **overrides}
+        bound = {**expected, "GQA_KV_CACHE": "i4m", "SPECULATOR": "off",
+                 "POOL_TOKENS": str(MINI_G9_POOL), "HOST_CACHE_BYTES": quota,
+                 "PREFIX_CACHE_ENTRIES": entries, "MODEL_ID": plan.topology.model_id,
+                 "MODEL_REVISION": plan.topology.model_revision, "INSTANCE": plan.topology.instance,
+                 "WIP_INSTANCE": role.wip_instance, "RTX_GPUS": "1", "COORDINATOR_GPUS": "0",
+                 "SPARK_COUNT": "0"}
+        if any(settings.get(k) != v for k, v in bound.items()):
+            raise ValueError("Mini G9 launch settings differ from exact bounded arm")
+    return role
+
+
+def _mini_g9_host_budget(arm: ArmSpec) -> int:
+    if arm.role == "chunk1_ref" and arm.host_cache_bytes == "0":
+        return 0
+    if arm.role == "candidate" and arm.host_cache_bytes == "4GiB":
+        return MINI_G9_HOST_BYTES
+    raise ValueError("Mini G9 unbound host budget")
+
+
+def parse_mini_g9_plan(text: str, topology: ClusterTopology, arm: ArmSpec) -> dict[str, Any]:
+    fitted = _parse_mini_plan(text, topology, arm, host_budget=_mini_g9_host_budget(arm), scope="G9")
+    if fitted["pool_tokens"] != MINI_G9_POOL:
+        raise ValueError("Mini G9 fixed pool differs from actual fitted pool")
+    # Nothing infers concurrency from the requested configuration or null cache_requirements.
+    return fitted
+
+
+def parse_mini_g9_ready(stats: Mapping[str, Any], role: MiniG8Role, arm: ArmSpec,
+                        fitted: Mapping[str, Any]) -> dict[str, Any]:
+    host_budget = _mini_g9_host_budget(arm)
+    live = _parse_mini_ready(stats, role, arm, sequences=4, host_budget=host_budget, scope="G9")
+    row = stats["memory_reconciliation"]["ready"]["devices"][0]
+    if (live["pool_tokens"] != MINI_G9_POOL or live["pool_tokens"] != fitted["pool_tokens"]
+            or row["provenance"]["context_tokens"] != MINI_G9_CONTEXT
+            or any(not _is_nonneg_int(stats.get(k)) or stats[k] != 0
+                   for k in ("active", "prefilling", "requests", "generated_tokens"))):
+        raise ValueError("Mini G9 READY differs from fixed pool/context or is not fresh/idle")
+    cfg, host = stats.get("host_cache_config"), stats.get("host_cache")
+    if host_budget:
+        if (not isinstance(cfg, Mapping) or not isinstance(host, Mapping) or not host
+                or not _is_nonneg_int(cfg.get("bytes")) or cfg["bytes"] != host_budget
+                or not _mini_g8_positive_int(cfg.get("chunk_bytes"))):
+            raise ValueError("Mini G9 READY lacks the actual configured host tier")
+    elif "host_cache" not in stats or "host_cache_config" not in stats or host is not None or cfg is not None:
+        raise ValueError("Mini G9 cold reference unexpectedly has a host tier")
+    _validate_mini_g9_memory_row(row)
+    return live
+
+
+def _validate_mini_g9_memory_row(row: Mapping[str, Any]) -> None:
+    """Strict measured READY/first-request reconciliation, not an inferred allocation claim."""
+    fields = ("raw_used_bytes", "observer_bytes", "measured_bytes", "charged_bytes", "padding_bytes",
+              "graph_reserve_bytes", "graph_arena_bytes", "graph_reserve_slack", "graph_arena_high_water_bytes")
+    owners = row.get("owners")
+    if (any(not _is_nonneg_int(row.get(k)) for k in fields)
+            or row.get("drift_flag_eligible") is not True or row.get("beyond_half_padding") is not False
+            or any(k not in row or row[k] is not None for k in
+                   ("unavailable_reason", "drift_flag_unavailable_reason", "graph_measurement_unavailable_reason"))
+            or not isinstance(owners, Mapping)
+            or owners.get("device") != "rtx0" or owners.get("reserve_overridden") is not False
+            or any(not _is_nonneg_int(owners.get(k)) for k in
+                   ("other_bytes", "weights_bytes", "workspace_bytes", "kv_bytes"))
+            or owners["other_bytes"] != 0):
+        raise ValueError("Mini G9 measured reconciliation unavailable or drifted")
+    actual_allocs = _collect_device_allocations(row)
+    for name in (KV_BMS_STAGING_OWNER, KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER):
+        sizes = [size for scope, size in actual_allocs if scope == name]
+        if len(sizes) != 1 or sizes[0] <= 0:
+            raise ValueError(f"Mini G9 missing or duplicate BMS owner {name}")
+    if any(name == RHT128_SIGN_TABLES_OWNER for name, _ in actual_allocs):
+        raise ValueError("Mini G9 forbidden RHT128 owner")
+    reserve = owners.get("reserve")
+    if (not isinstance(reserve, list) or any(not isinstance(r, Mapping)
+            or not isinstance(r.get("name"), str) or not r["name"]
+            or not _is_nonneg_int(r.get("bytes")) for r in reserve)
+            or len({r["name"] for r in reserve}) != len(reserve)):
+        raise ValueError("Mini G9 invalid or duplicate named reserve")
+    amounts = {r["name"]: r["bytes"] for r in reserve}
+    delta = row["measured_bytes"] - row["charged_bytes"]
+    if (row["raw_used_bytes"] - row["observer_bytes"] != row["measured_bytes"]
+            or not isinstance(row.get("observer_provenance"), Mapping)
+            or row["observer_provenance"].get("present") is not (row["observer_bytes"] > 0)
+            or amounts.get("release padding") != row["padding_bytes"]
+            or row["padding_bytes"] == 0
+            or any(row[k] != 0 for k in ("graph_reserve_bytes", "graph_arena_bytes",
+                                        "graph_reserve_slack", "graph_arena_high_water_bytes"))
+            or sum(owners[k] for k in ("weights_bytes", "workspace_bytes", "kv_bytes", "other_bytes"))
+               + sum(amounts.values()) - row["padding_bytes"] != row["charged_bytes"]
+            or type(row.get("delta_vs_admitted")) is not int or row["delta_vs_admitted"] != delta
+            or type(row.get("delta_vs_measured")) is not int or row["delta_vs_measured"] != delta
+            or 2 * abs(delta) > row["padding_bytes"]):
+        raise ValueError("Mini G9 measured named-owner reconciliation arithmetic failed")
+
+
+def _validate_mini_g9_after(stats: Mapping[str, Any], ready: Mapping[str, Any]) -> None:
+    rec = stats.get("memory_reconciliation")
+    if (not isinstance(rec, Mapping) or type(rec.get("schema_version")) is not int
+            or rec["schema_version"] != 1):
+        raise ValueError("Mini G9 missing measured reconciliation")
+    initial = ready["memory_reconciliation"]["ready"]["devices"][0]["provenance"]
+    for stage in ("ready", "first_request"):
+        snapshot = rec.get(stage)
+        rows = snapshot.get("devices") if isinstance(snapshot, Mapping) else None
+        if (not isinstance(snapshot, Mapping) or snapshot.get("stage") != stage
+                or not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], Mapping)
+                or rows[0].get("device") != "rtx0" or rows[0].get("provenance") != initial):
+            raise ValueError(f"Mini G9 missing or changed measured {stage} provenance")
+        _validate_mini_g9_memory_row(rows[0])
+
+
+def _mini_g9_evidence(plan: BmsQualPlan, arm: ArmSpec, kind: str, value: Any) -> None:
+    path = Path(plan.output_dir) / f"{MINI_G9_EVIDENCE_PREFIX}{arm.arm_id}-{kind}.json"
+    _atomic_write_text(path, json.dumps(value, indent=2, sort_keys=True) + "\n")
+
+
+def wait_mini_g9_snapshot(
+    fetch: Callable[[float], Any],
+    record: Callable[[Any], None],
+    *,
+    after_request: bool,
+    timeout_s: float = STATS_SETTLE_TIMEOUT_S,
+    poll_s: float = STATS_SETTLE_POLL_S,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Wait only for Mini G9 publication races, retaining the last raw reply.
+
+    /health precedes the first scheduler publication; the stats route can overlay
+    diagnostics onto its initially null value. After a request retires, the
+    scheduler publishes idle counters before capturing first_request outside
+    its stats lock. Neither transient qualifies an arm. A malformed published
+    sample is rejected, not retried into a pass. Other stages are unchanged.
+    """
+    deadline = clock() + timeout_s
+    while True:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        raw = fetch(remaining)
+        record(raw)
+        if clock() > deadline:
+            break
+        counters = ("active", "prefilling", "requests", "generated_tokens")
+        # All absent is the initial unpublished scheduler, including the
+        # diagnostics-only object returned by the API. Partial/malformed
+        # counters are never treated as an unpublished sample.
+        unpublished = not after_request and (
+            raw is None or (isinstance(raw, Mapping) and not any(k in raw for k in counters))
+        )
+        if not unpublished:
+            if not isinstance(raw, Mapping) or any(not _is_nonneg_int(raw.get(k)) for k in counters):
+                raise UnsettledStatsError("Mini G9 malformed scheduler counters")
+            rec = raw.get("memory_reconciliation")
+            if (not isinstance(rec, Mapping) or type(rec.get("schema_version")) is not int
+                    or rec["schema_version"] != 1 or "first_request" not in rec):
+                raise UnsettledStatsError("Mini G9 malformed reconciliation publication")
+            if not after_request and (raw["requests"] != 0 or raw["generated_tokens"] != 0
+                                      or rec["first_request"] is not None):
+                raise UnsettledStatsError("Mini G9 READY is not fresh")
+            if raw["active"] == 0 and raw["prefilling"] == 0:
+                if not after_request or (raw["requests"] >= 1 and rec["first_request"] is not None):
+                    return dict(raw)
+        elif isinstance(raw, Mapping):
+            rec = raw.get("memory_reconciliation")
+            if isinstance(rec, Mapping) and rec.get("first_request") is not None:
+                raise UnsettledStatsError("Mini G9 unpublished READY has stale first_request")
+        if clock() + poll_s >= deadline:
+            break
+        sleep(poll_s)
+    phase = "first_request" if after_request else "READY"
+    raise UnsettledStatsError(f"Mini G9 {phase} publication not settled within {timeout_s:g}s")
+
+
+def _wait_mini_g9_evidence(plan: BmsQualPlan, arm: ArmSpec, client: ServeHttpClient,
+                           role: MiniG8Role, kind: str, *, after_request: bool) -> dict[str, Any]:
+    def record(raw: Any) -> None:
+        value = raw if after_request else {"expected_role": asdict(role), "stats": raw}
+        _mini_g9_evidence(plan, arm, kind, value)
+    return wait_mini_g9_snapshot(client.get_stats, record, after_request=after_request)
+
+
 def run_g9_prefix_host_stage(
     plan: BmsQualPlan,
     client: ServeHttpClient,
@@ -5370,11 +5990,23 @@ def run_g9_prefix_host_stage(
     arm_receipts: dict[str, dict[str, Any]] = {}
 
     try:
+        mini_role = read_mini_g9_role(plan) if plan.family == "inkling2_mini" else None
+        mini_fits = {}
+        if mini_role is not None:
+            for arm in plan.g9_arms:
+                text = _read_launch_report_text(arm, run_subprocess=run_subprocess)
+                _mini_g9_evidence(plan, arm, "plan", {"stdout": text})
+                mini_fits[arm.arm_id] = parse_mini_g9_plan(text, plan.topology, arm)
         for arm in plan.g9_arms:
             try:
-                pool_tokens: int | None = None
-                if arm.role != "chunk1_ref":
-                    pool_tokens = read_launch_report(arm, run_subprocess=run_subprocess).pool_tokens
+                if mini_role is None:
+                    launch_report = read_launch_report(arm, run_subprocess=run_subprocess)
+                    pool_tokens = None if arm.role == "chunk1_ref" else launch_report.pool_tokens
+                    onboard_layers = launch_report.onboard_layers
+                else:
+                    fitted = mini_fits[arm.arm_id]
+                    pool_tokens = None  # supplied only by fresh READY, below
+                    onboard_layers = fitted["onboard_layers"]
                 ready_s = _launch_arm(
                     arm,
                     tracker,
@@ -5382,11 +6014,30 @@ def run_g9_prefix_host_stage(
                     ready_timeout_s=plan.ready_timeout_s,
                     run_subprocess=run_subprocess,
                 )
+                raw_ready = None
+                if mini_role is not None:
+                    raw_ready = _wait_mini_g9_evidence(plan, arm, client, mini_role, "ready", after_request=False)
+                    identity = _verify_mini_container(plan, mini_role, run_subprocess, "G9")
+                    _mini_g9_evidence(plan, arm, "container", identity)
+                    live = parse_mini_g9_ready(raw_ready, mini_role, arm, fitted)
+                    if arm.role != "chunk1_ref":
+                        pool_tokens = live["pool_tokens"]
+                    ready_owners = audit_bms_memory_ledger(
+                        raw_ready, require_bms_owners=arm.expected_bms_owners,
+                        forbid_bms_owners=arm.forbidden_bms_owners,
+                    )
+                    _mini_g9_evidence(plan, arm, "ready-owners", ready_owners)
+                    if not ready_owners["ok"]:
+                        raise RuntimeError(f"Mini G9 {arm.arm_id} READY BMS owners failed")
                 served_model = client.get_model_id()
+                if mini_role is not None and served_model != plan.topology.model_id:
+                    raise RuntimeError(f"Mini G9 unexpected live model: {served_model!r}")
                 mem_before = audit_bms_memory_ledger(
                     client.get_memory_snapshot(),
                     require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
                 )
+                if mini_role is not None and not mem_before["ok"]:
+                    raise RuntimeError(f"Mini G9 {arm.arm_id} READY memory ledger failed")
                 if arm.role == "chunk1_ref":
                     ref_reply = client.chat_completion_greedy(
                         model=served_model,
@@ -5399,6 +6050,9 @@ def run_g9_prefix_host_stage(
                         "prompt_sha256": target["prompt_sha256"],
                         **ref_reply,
                     }
+                    if mini_role is not None:
+                        after = _wait_mini_g9_evidence(plan, arm, client, mini_role, "after", after_request=True)
+                        _validate_mini_g9_after(after, raw_ready)
                     mem_after = audit_bms_memory_ledger(
                         client.get_memory_snapshot(),
                         require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
@@ -5411,13 +6065,14 @@ def run_g9_prefix_host_stage(
                         "served_model": served_model,
                         "ready_s": ready_s,
                         "reference": ref_record,
+                        "onboard_layers": onboard_layers,
                         "memory_before": mem_before,
                         "memory_after": mem_after,
                         "memory_leak": leak_audit,
                     }
                     continue
 
-                stats_before = client.get_settled_stats()
+                stats_before = raw_ready if raw_ready is not None else client.get_settled_stats()
                 # Step A: Seed long target prefix.
                 seed_reply = client.chat_completion_greedy(
                     model=served_model,
@@ -5430,6 +6085,9 @@ def run_g9_prefix_host_stage(
                     "prompt_sha256": target["prompt_sha256"],
                     **seed_reply,
                 }
+                if mini_role is not None:
+                    after_seed = _wait_mini_g9_evidence(plan, arm, client, mini_role, "after-seed", after_request=True)
+                    _validate_mini_g9_after(after_seed, raw_ready)
                 # Step B: Immediate repeat (device prefix hit exactness).
                 device_repeat_reply = client.chat_completion_greedy(
                     model=served_model,
@@ -5502,6 +6160,10 @@ def run_g9_prefix_host_stage(
                 }
 
                 stats_after = client.get_settled_stats()
+                if mini_role is not None:
+                    _mini_g9_evidence(plan, arm, "post-evict", stats_post_evict)
+                    _mini_g9_evidence(plan, arm, "after", stats_after)
+                    _validate_mini_g9_after(stats_after, raw_ready)
                 hc_metrics = compute_hostcache_metrics(
                     stats_before,
                     stats_after,
@@ -5528,6 +6190,7 @@ def run_g9_prefix_host_stage(
                     "arm": asdict(arm),
                     "served_model": served_model,
                     "ready_s": ready_s,
+                    "onboard_layers": onboard_layers,
                     "eviction": {
                         "admitted_pool_tokens": pool_tokens,
                         "target_tokens": eviction_target,
@@ -5564,7 +6227,18 @@ def run_g9_prefix_host_stage(
         ref_rec = arm_receipts.get(ref_id)
         vs_chunk1_exact: dict[str, Any] | None = None
         chunk1_ok = True
-        if ref_rec is not None:
+        placement_ok, placement_reason = (True, None) if ref_rec is None else placement_verdict(
+            ref_rec.get("onboard_layers"), hc_rec.get("onboard_layers"),
+            spark_count=plan.topology.spark_count, names=("reference", "cache arm"))
+        if not placement_ok:
+            # A different or unknown expert placement is a different computation: never compare the text.
+            vs_chunk1_exact = {
+                "text_exact": False, "confounded": True, "like_for_like": False,
+                "confound_reason": placement_reason,
+                "output_mismatches": [], "prompt_mismatches": [], "prompts_checked": 0, "prompts_matched": False,
+            }
+            chunk1_ok = False
+        elif ref_rec is not None:
             vs_chunk1_exact = compare_greedy_outputs([ref_rec["reference"]], [hc_rec["restore"]])
             chunk1_ok = bool(vs_chunk1_exact["text_exact"]) and bool(ref_rec["memory_leak"]["ok"])
 
@@ -6279,7 +6953,12 @@ def run_g11_matched_ab_stage(
             if plan.host_role_provenance.indicative_only:
                 notes.append("host_role=correctness-indicative (timings indicative only; not formal A/B perf claims)")
 
-            if not prompts_matched or not mem_ok or not throughput_ok:
+            capacity_errors = [
+                f"{role}:{rec['vram']['pool_error']}"
+                for role, rec in (("baseline", base_rec), ("candidate", cand_rec))
+                if rec["vram"].get("pool_error")
+            ]
+            if not prompts_matched or not mem_ok or not throughput_ok or capacity_errors:
                 verdict = "FAIL"
             elif thermal_confounded or (plan.strict_like_for_like and not like_for_like):
                 verdict = "CONFOUNDED"
@@ -6305,6 +6984,7 @@ def run_g11_matched_ab_stage(
                     "thermal_confounded": thermal_confounded,
                     "confounded": bool(confound_reasons),
                     "confound_reasons": confound_reasons,
+                    "capacity_errors": capacity_errors,
                     "notes": notes,
                     "baseline_timing": base_rec["timing"],
                     "candidate_timing": cand_rec["timing"],
@@ -6356,7 +7036,8 @@ def invalidate_prior_artifacts(output_dir: Path) -> None:
             p.unlink()
         elif p.exists():
             raise IsADirectoryError(f"expected artifact file {p}, found directory")
-    for p in output_dir.glob("fidelity-*.json"):
+    for p in [*output_dir.glob("fidelity-*.json"), *output_dir.glob(f"{MINI_G8_EVIDENCE_PREFIX}*.json"),
+              *output_dir.glob(f"{MINI_G9_EVIDENCE_PREFIX}*.json")]:
         if p.is_symlink() or p.is_file():
             p.unlink()
 
@@ -6638,6 +7319,10 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                     lines.append(
                         f"  - Pair {comp['pair_index']} confound reasons: {', '.join(comp['confound_reasons'])}"
                     )
+                if comp.get("capacity_errors"):
+                    lines.append(
+                        f"  - Pair {comp['pair_index']} KV pool capacity: {'; '.join(comp['capacity_errors'])}"
+                    )
 
     lines.append("")
     return "\n".join(lines)
@@ -6745,6 +7430,8 @@ def run_qualification(
         _atomic_write_text(output_dir / "REPORT.md", report_md)
         written_files.append("REPORT.md")
 
+        written_files.extend(p.name for p in output_dir.glob(f"{MINI_G8_EVIDENCE_PREFIX}*.json"))
+        written_files.extend(p.name for p in output_dir.glob(f"{MINI_G9_EVIDENCE_PREFIX}*.json"))
         seal_sha256sums(output_dir, written_files)
 
     return results
@@ -6784,7 +7471,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--allow-rotated-bms",
         action="store_true",
-        help="Private qualification opt-in for rotated i4mr on GQA families (keeps i8:i4mr refused and requires rht128-sign-tables owner)",
+        help=(
+            "Private qualification opt-in for candidate rotated BMS formats "
+            "(i4mr on Qwen4/LFM3/MiniMax-M3, V-only i8:i4mr on MiMo-V2; "
+            "keeps unsupported rotated formats refused and requires rht128-sign-tables owner)"
+        ),
     )
     parser.add_argument(
         "--boundary-reasoning-effort",
@@ -6830,6 +7521,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional speculator mode for G8 spec==decode check (default: family-dependent; 'off' disables spec arm)",
     )
     parser.add_argument("--g8-prompts", type=int, default=3, help="Number of greedy prompts per G8 width check")
+    parser.add_argument("--mini-g8-role-receipt", default=None,
+                        help="Sealed ordinary Mini WIP role identity JSON; required for live Mini G8")
+    parser.add_argument("--mini-g9-role-receipt", default=None,
+                        help="Sealed current ordinary Mini WIP role JSON; required for the bounded i4m G9 pair")
     parser.add_argument(
         "--speculator",
         default=None,

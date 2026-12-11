@@ -37,6 +37,19 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
     if !args.layout && args.vision_replicas != 1 {
         return Err(PlanError::InvalidOption { option: "--vision-replicas", reason: "requires --layout to describe replica inventory".into() });
     }
+    let mapped_scale_preload_bytes =
+        cuteafd_loader::plan::mapped_scale_preload_bytes(args.mapped_scale_preload_gib)?;
+    if args.engram_placement.into_mode() == cuteafd_core::remote_arena::EngramPlacementMode::Spark
+        && mapped_scale_preload_bytes > 0
+    {
+        return Err(PlanError::InvalidOption {
+            option: "--mapped-scale-preload-gib",
+            reason: cuteafd_loader::placement::families::deepseek_v41::admission::SparkEngramPreloadConflict {
+                preload_cap_bytes: mapped_scale_preload_bytes,
+            }
+            .to_string(),
+        });
+    }
     let mut options = PlanOptions {
         lfm3_kv: args.kv.lfm3,
         fp8_prefill: args.fp8_prefill.clone(),
@@ -44,7 +57,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
         decode_rows: args.decode_rows.as_option(),
         draft_length: args.draft_length,
         attention_precision: args.attention.attention_precision,
-        mapped_scale_preload_bytes: cuteafd_loader::plan::mapped_scale_preload_bytes(args.mapped_scale_preload_gib)?,
+        mapped_scale_preload_bytes,
         mapped_scale_host_budget_bytes: None,
         draft_ownership: None,
         qwen_auto_mtp: false,
@@ -67,6 +80,8 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                     crate::shared::prefix::HostBudget::Auto => None,
                     crate::shared::prefix::HostBudget::Bytes(bytes) => Some(bytes),
                 },
+                host_cache_placement: args.host_cache_placement.into_mode(),
+                engram_placement: args.engram_placement.into_mode(),
                 media_cache_bytes: args.media_cache_bytes,
                 rtx_bytes: vec![coordinator_bytes(args); args.rtx],
                 spark_allocation_budget_bytes: args.memory.spark_memory_cap,
@@ -151,6 +166,8 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 kimi_drafter_snapshot: None,
                 muse_drafter_snapshot: None,
                 qwen4_moe_drafter_snapshot: None,
+                qwen4_moe_warm_hf_home: args.qwen4_moe_prefix_draft
+                    .then(|| args.hf_home.clone().unwrap_or_else(default_hf_home)),
                 muse_partial_bf16_max_rows: args.expert_partial_bf16_max_rows,
                 dense_qwen_drafter_snapshot: args.drafter_snapshot.clone().filter(|_| args.speculator != "off"),
                 kimi_draft_fp8: args.draft_fp8.unwrap_or(false),
@@ -172,10 +189,10 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 option: "Spark memory inventory", reason: error.to_string() };
             use cuteafd_loader::serving_capacity::spark_memory;
             let expert_ranks = args.spark_ranks.unwrap_or(usize::MAX);
-            layout.spark_rank_bytes = if let Some(samples) = &args.spark_memory_samples {
+            let mut parts = if let Some(samples) = &args.spark_memory_samples {
                 // Ranks past the requested expert world host media only: no
                 // routed-expert arena, so no display-carveout credit (#2546).
-                spark_memory::sample_bytes_for(samples, expert_ranks).map_err(invalid)?
+                spark_memory::sample_parts_for(samples, expert_ranks).map_err(invalid)?
             } else {
                 let cfg = launch_config(args.config.as_deref()).map_err(invalid)?;
                 let hosts = configured_spark_hosts(&cfg).into_iter()
@@ -183,19 +200,29 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 if args.spark_ranks == Some(0) {
                     Vec::new()
                 } else if hosts.iter().any(|host| host.starts_with("REPLACE-ME")) {
-                    spark_memory::serving_bytes_for(expert_ranks)
+                    spark_memory::serving_parts_for(expert_ranks)
                 } else if !hosts.is_empty() {
                     hosts.iter().enumerate().map(|(rank, host)|
-                        spark_memory::measured_bytes_for(host, rank, expert_ranks))
+                        spark_memory::measured_parts_for(host, rank, expert_ranks))
                         .collect::<anyhow::Result<Vec<_>>>().map_err(invalid)?
                 } else if !args.deployment_peers.is_empty() {
                     args.deployment_peers.iter().take(args.spark_ranks.unwrap_or(args.available_sparks))
-                        .enumerate().map(|(rank, peer)| spark_memory::measured_bytes_for(peer, rank, expert_ranks))
+                        .enumerate().map(|(rank, peer)| spark_memory::measured_parts_for(peer, rank, expert_ranks))
                         .collect::<anyhow::Result<Vec<_>>>().map_err(invalid)?
                 } else {
-                    spark_memory::serving_bytes_for(expert_ranks)
+                    spark_memory::serving_parts_for(expert_ranks)
                 }
             };
+            if args.memory.spark_carveout == Some(crate::cli::SparkCarveout::Off) {
+                for (_, carveout) in &mut parts {
+                    *carveout = 0;
+                }
+            }
+            layout.spark_rank_bytes = parts.iter().map(|&(available, carveout)| available.saturating_add(carveout)).collect();
+            layout.spark_rank_parts = parts;
+        } else {
+            // Explicit SPARK_MEMORY_CAP carries zero separate display carveout credit.
+            layout.spark_rank_parts.clear();
         }
     }
     options.apply_spark_budget();
@@ -215,6 +242,37 @@ type ResolvedSettings = std::collections::BTreeMap<String, cuteafd_core::launch_
 
 fn setting<T: serde::Serialize>(value: cuteafd_core::launch_settings::Resolved<T>) -> cuteafd_core::launch_settings::Resolved<serde_json::Value> {
     cuteafd_core::launch_settings::Resolved { value: serde_json::to_value(value.value).expect("setting serialization"), provenance: value.provenance }
+}
+
+/// Mini BMS pre-restart settings-only guard uses the same typed option
+/// and manifest checks as the full admission and actual serving startup.
+fn check_mini_bms_record(args: &PlanArgs, config: &serde_json::Value) -> Result<()> {
+    use cuteafd_loader::families::{inkling2::{bms_admission::CandidateAdmission,bms_plan},
+        inkling2_mini::{admission::require_bms_options,Inkling2MiniConfig}};
+    use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape,PrefillOverrides};
+    use cuteafd_loader::plan::families::inkling2_mini::INKLING2_MINI;
+    use cuteafd_loader::placement::planner::PrefillShape;
+    if args.kv.inkling.bms_layout().is_none() { return Ok(()); }
+    let prefill=prefill_shape(0,cuteafd_loader::plan::Family::prefill_limits(&INKLING2_MINI),
+        PrefillOverrides {unit_rows:(args.prefill_rows!=0).then_some(args.prefill_rows),
+            waves:(args.prefill_waves!=0).then_some(args.prefill_waves), ..Default::default()})?;
+    let prefill=PrefillShape {rows:prefill.unit_rows,waves:prefill.waves};
+    let rows=args.decode_rows.as_option().unwrap_or(64);
+    let layout=require_bms_options(args.kv.inkling,args.kv.inkling_swa,args.decode_graphs!="off",
+        args.vision,(args.speculator=="dspark").then_some(args.draft_kv_cache),
+        args.drafter_snapshot.is_some() || (args.speculator!="off" && args.speculator!="dspark"),
+        match args.host_cache_bytes {
+            crate::shared::prefix::HostBudget::Auto=>None,
+            crate::shared::prefix::HostBudget::Bytes(bytes)=>Some(bytes),
+        },rows,prefill)?.context("Mini BMS format absent")?;
+    let cfg=Inkling2MiniConfig::from_hf(config)?;
+    let candidate=CandidateAdmission::mini(&cfg,layout,args.kv.inkling_swa,
+        bms_plan::shape(args.concurrency.max(1),args.context_tokens.filter(|&v|v>0).unwrap_or(cfg.text.max_position as u64),
+            rows,prefill,0,1)?)?;
+    let path=args.workspace_manifest.as_deref().unwrap_or_else(||std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
+    let manifest:serde_json::Value=cuteafd_loader::read_json_file(path)
+        .with_context(||format!("Mini BMS requires the pinned role manifest {}",path.display()))?;
+    bms_plan::validate_manifest(&candidate,Some(&manifest),&bms_plan::pinned_revision()?)
 }
 
 /// [`check_record_programs`] for a GLM Flash launch.
@@ -601,6 +659,13 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
     if family == "hy4" && args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
         resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.mla.label()), None, "", "")));
     }
+    if family == "ergo" && args.draft_fp8.is_none() {
+        // SPECULATOR_FP8: auto and off keep the drafter's BF16 checkpoint body.
+        args.draft_fp8 = match cfg.get("SPECULATOR_FP8").map(String::as_str) {
+            Some("on") => Some(true), Some("off") | Some("auto") | Some("") | None => Some(false),
+            _ => anyhow::bail!("SPECULATOR_FP8 must be auto, on or off"),
+        };
+    }
     if family == "kimi_k3" {
         if args.draft_fp8.is_none() {
             args.draft_fp8 = match cfg.get("SPECULATOR_FP8").map(String::as_str) {
@@ -758,6 +823,12 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
     configured!(concurrency, "CONCURRENCY");
     configured!(draft_context_window, "DRAFT_CONTEXT_WINDOW");
     configured!(prefill_waves, "PREFILL_WAVES");
+    if !args.explicit_settings.contains("qwen4_moe_prefix_draft") {
+        if let Some(value) = get("QWEN4_MOE_PREFIX_DRAFT") {
+            anyhow::ensure!(matches!(value.as_str(), "on" | "off"), "QWEN4_MOE_PREFIX_DRAFT must be on or off");
+            args.qwen4_moe_prefix_draft = value == "on";
+        }
+    }
     if args.decode_lanes.is_none() {
         args.decode_lanes = get("DECODE_LANES").map(|v| v.parse().context("DECODE_LANES")).transpose()?;
     }
@@ -801,6 +872,11 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
         args.memory.gpu_memory_cap = get("GPU_MEMORY_CAP").map(|v| v.parse::<cuteafd_core::memory_policy::Size>().map(|v| v.0)).transpose()?;
     }
     if args.pool_tokens.is_none() { args.pool_tokens = get("POOL_TOKENS").filter(|v| *v != "auto").map(|v| v.parse().context("POOL_TOKENS")).transpose()?; }
+    if let Some(value) = get("ERGO_EXPERT_ACTIVATIONS") {
+        // The launch key the serve path receives as CUTEAFD_ERGO_EXPERT_ACTIVATIONS;
+        // an explicit --ergo-expert-activations that differs is refused.
+        cuteafd_ffi::ergo::set_expert_activations(value.parse().context("ERGO_EXPERT_ACTIVATIONS")?)?;
+    }
     if args.exlr8_manifest.is_none() { args.exlr8_manifest = get("EXLR8_MANIFEST").cloned(); }
     if args.exlr8_prefill_activations.is_none() { args.exlr8_prefill_activations = get("EXLR8_PREFILL_ACTIVATIONS").map(|v| v.parse().context("EXLR8_PREFILL_ACTIVATIONS")).transpose()?; }
     if args.chat_template_from.is_none() { args.chat_template_from = get("CHAT_TEMPLATE_FROM").cloned(); }
@@ -814,6 +890,18 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
     resolve_plan_audio_config(args, cfg)?;
     if !args.explicit_settings.contains("host_cache_bytes") {
         if let Some(value) = get("HOST_CACHE_BYTES") { args.host_cache_bytes = value.parse().map_err(anyhow::Error::msg)?; }
+    }
+    if !args.explicit_settings.contains("host_cache_placement") {
+        if let Some(value) = get("HOST_CACHE_PLACEMENT") {
+            args.host_cache_placement = clap::ValueEnum::from_str(value, false)
+                .map_err(|_| anyhow::anyhow!("HOST_CACHE_PLACEMENT must be auto, local or spark"))?;
+        }
+    }
+    if !args.explicit_settings.contains("engram_placement") {
+        if let Some(value) = get("ENGRAM_PLACEMENT") {
+            args.engram_placement = clap::ValueEnum::from_str(value, false)
+                .map_err(|_| anyhow::anyhow!("ENGRAM_PLACEMENT must be auto, local or spark"))?;
+        }
     }
     if args.rtx_expert_layers.is_none() { args.rtx_expert_layers = get("RTX_EXPERT_LAYERS").filter(|v| *v != "auto").map(|v| v.parse().map_err(anyhow::Error::msg)).transpose()?; }
     Ok(())
@@ -849,6 +937,7 @@ pub(crate) struct PlanKv {
     pub(crate) inkling: cuteafd_core::GqaRowServingLayout,
     pub(crate) muse: cuteafd_loader::families::muse_spark::cache::MuseKvFormats,
     pub(crate) ergo: cuteafd_loader::families::ergo::cache::ErgoKvFormats,
+    pub(crate) ergo_draft: cuteafd_core::GqaPlaneKvLayout,
     pub(crate) windowed_draft: Option<cuteafd_core::WindowedPlaneKvLayout>,
     pub(crate) mimo_draft: cuteafd_core::WindowedPlaneKvLayout,
     pub(crate) mimo: cuteafd_loader::families::mimo_v2::MimoKvFormats,
@@ -863,6 +952,7 @@ impl Default for PlanKv {
             step5: layout.step5_kv,
             inkling_swa: layout.inkling_swa_kv, inkling: layout.inkling_kv, muse: layout.muse_kv,
             ergo: layout.ergo_kv,
+            ergo_draft: layout.ergo_draft_kv,
             windowed_draft: layout.windowed_draft_kv,
             mimo_draft: layout.mimo_draft_kv,
             mimo: cuteafd_loader::families::mimo_v2::MimoKvFormats { full: layout.mimo_full_kv, sliding: layout.mimo_swa_kv } }
@@ -883,9 +973,10 @@ fn kv_cache_keys(family: &str) -> &'static [&'static str] {
         "glm5" | "glm5_flash" | "mistral_large4" | "kimi_k3" | "ernie55_flash" => &[MLA_KV_CACHE, DRAFT_KV_CACHE],
         "hy4" => &[MLA_KV_CACHE],
         "hy4_flash" => &[MLA_KV_CACHE, SWA_KV_CACHE],
-        "qwen4" | "qwen4_moe" => &[GQA_KV_CACHE],
-        "qwen3_5" | "minimax_m3" => &[GQA_KV_CACHE, DRAFT_KV_CACHE],
-        "step5" | "ergo" | "lfm3" => &[GQA_KV_CACHE, SWA_KV_CACHE],
+        "qwen4" => &[GQA_KV_CACHE],
+        "qwen4_moe" | "qwen3_5" | "minimax_m3" => &[GQA_KV_CACHE, DRAFT_KV_CACHE],
+        "step5" | "lfm3" => &[GQA_KV_CACHE, SWA_KV_CACHE],
+        "ergo" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
         "muse_spark" | "inkling2" | "inkling2_mini" | "mimo_v2" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
         _ => &[],
     }
@@ -961,7 +1052,12 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
     let dense_qwen_public_i4mr = family == "qwen3_5"
         && effective_rtx == 1
         && set.gqa == Some(cuteafd_core::GqaKvFormat::uniform(KvPrecision::I4mr));
-    let p3d_set = if dense_qwen_public_i4mr {
+    #[cfg(feature = "bms-rht128-candidate")]
+    let candidate_minimax_i4mr = family == "minimax_m3"
+        && set.gqa == Some(cuteafd_core::GqaKvFormat::uniform(KvPrecision::I4mr));
+    #[cfg(not(feature = "bms-rht128-candidate"))]
+    let candidate_minimax_i4mr = false;
+    let p3d_set = if dense_qwen_public_i4mr || candidate_minimax_i4mr {
         cuteafd_core::KvFormatSet { gqa: None, ..set }
     } else {
         set
@@ -985,6 +1081,8 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
     } else {
         cfg.get("ATTENTION_PLACEMENT").filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| args.attention_placement.clone())
     };
+    cuteafd_core::spark_reply::requested().require_family(family).map_err(anyhow::Error::msg)?;
+    cuteafd_core::spark_reply::requested_transform().admit(Some(family), cuteafd_core::spark_reply::requested())?;
     let kv = &mut args.kv;
     (|| -> Result<()> {
         match family {
@@ -1050,15 +1148,23 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                     kv.ergo, set.gqa, set.swa)?;
             }
             "inkling2" | "inkling2_mini" => {
-                kv.inkling = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.inkling);
+                kv.inkling = set.gqa.map(|format| if family == "inkling2_mini" {
+                    cuteafd_core::GqaRowServingLayout::resolve_unrotated_bms(format)
+                } else { cuteafd_core::GqaRowServingLayout::resolve(format) }).transpose()?.unwrap_or(kv.inkling);
                 if let Some(precision) = set.swa {
                     kv.inkling_swa = cuteafd_loader::families::inkling2::execution::swa_layout(precision)?;
                 }
             }
-            "mimo_v2" => kv.mimo = cuteafd_loader::families::mimo_v2::MimoKvFormats {
-                full: set.mimo_full(kv.mimo.full)?,
-                sliding: set.mimo_swa(kv.mimo.sliding.legacy().context("MiMo settings default is not legacy")?)?.into(),
-            },
+            "mimo_v2" => {
+                #[cfg(feature = "bms-rht128-candidate")]
+                let full = set.mimo_full(kv.mimo.full)?;
+                #[cfg(not(feature = "bms-rht128-candidate"))]
+                let full = set.mimo_full_unrotated_bms(kv.mimo.full)?;
+                kv.mimo = cuteafd_loader::families::mimo_v2::MimoKvFormats {
+                    full,
+                    sliding: set.mimo_swa(kv.mimo.sliding.legacy().context("MiMo settings default is not legacy")?)?.into(),
+                };
+            }
             _ => {}
         }
         Ok(())
@@ -1123,6 +1229,11 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             }
         }
         "kimi_k3" => resolve_kimi_draft_kv(args, cfg, serving.kimi)?,
+        // Ergo's paged dSpark K/V: fp8 (default), bf16 or i8.
+        "ergo" => {
+            resolve_draft_kv_config(args, family, cfg)?;
+            args.kv.ergo_draft = if draft { args.draft_kv_cache } else { cuteafd_core::GqaPlaneKvLayout::Fp8 };
+        }
         _ if keys.contains(&DRAFT_KV_CACHE) => resolve_draft_kv_config(args, family, cfg)?,
         _ => {}
     }
@@ -1186,7 +1297,20 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
             if let Some(value) = get("PREFILL_SPAN_ROWS") { args.prefill_span_rows = value.parse().context("PREFILL_SPAN_ROWS")?; }
         }
     }
-    if family == "deepseek_v41" { resolve_v41_audio(args, cfg)?; }
+    if family == "deepseek_v41" {
+        resolve_v41_audio(args, cfg)?;
+    } else {
+        anyhow::ensure!(
+            args.host_cache_placement != crate::shared::prefix::HostCachePlacementArg::Spark,
+            "HOST_CACHE_PLACEMENT=spark is only supported for DeepSeek V4.1"
+        );
+        anyhow::ensure!(
+            args.engram_placement == crate::cli::EngramPlacementArg::Auto
+                && !args.explicit_settings.contains("engram_placement")
+                && get("ENGRAM_PLACEMENT").is_none(),
+            "ENGRAM_PLACEMENT is only supported for DeepSeek V4.1"
+        );
+    }
     resolve_kv_config(args, family, cfg)?;
     if family == "inkling2" {
         anyhow::ensure!(!args.draft_fp8.unwrap_or(false)
@@ -1457,6 +1581,12 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     let requested_speculator = args.speculator.clone();
     resolve_speculator(&mut args, &snapshot, family, &cfg)?;
+    if args.qwen4_moe_prefix_draft {
+        anyhow::ensure!(family == "qwen4_moe" && args.speculator == "dflash2"
+            && args.attention.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original
+            && args.kv.qwen.bms_layout().is_none(),
+            "QWEN4_MOE_PREFIX_DRAFT requires the original Qwen4 MoE external DFlash2 non-BMS route");
+    }
     let replay_explicit = args.replay_records;
     let mut settings = resolve_settings(&mut args, family, &cfg)?;
     if family == "glm5_flash" {
@@ -1478,6 +1608,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             if args.no_speculator { Some("off") } else { (requested_speculator != "auto").then_some(requested_speculator.as_str()) },cfg.get("SPECULATOR").map(String::as_str), kimi_qualification(&args, &cfg))?));
     }
     if args.resolve_settings_only {
+        if family == "inkling2_mini" { check_mini_bms_record(&args, &family_config)?; }
         if family == "glm5_flash" { check_flash_record(args.kv.mla, &snapshot, args.workspace_manifest.as_deref())?; }
         if matches!(family, "glm5" | "mistral_large4") {
             let ml4_draft = active_ml4_draft(&args, family)?;
@@ -1617,6 +1748,15 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             let resolved = file_args(args.clone(), &snapshot)?;
             layout.qwen4_moe_drafter_snapshot = Some(resolved.drafter_snapshot
                 .context("Qwen4 MoE DFlash2 planning requires its checkpoint")?);
+        }
+        if family == "ergo" {
+            layout.ergo_draft_kv = args.kv.ergo_draft;
+            layout.ergo_draft_fp8 = args.draft_fp8.unwrap_or(false);
+            if args.speculator != "off" {
+                anyhow::ensure!(args.speculator == "dspark" && args.drafter_snapshot.is_some(),
+                    "Ergo speculation requires --speculator dspark --drafter-snapshot SNAPSHOT");
+                layout.ergo_drafter_snapshot = args.drafter_snapshot.clone();
+            }
         }
         if family == "kimi_k3" && args.speculator != "off" {
             anyhow::ensure!(matches!(args.speculator.as_str(),"dflash2"|"dspark") && args.drafter_snapshot.is_some(),
@@ -2069,7 +2209,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     let enabled = match (family, args.speculator.as_str()) {
         (_, "off") | ("hy4" | "hy4_flash", "dfly2") | ("qwen3_5", "dspark" | "mtp") | ("kimi_k3", "dflash2"|"dspark") | ("muse_spark" | "inkling2_mini", "dflash2") | ("glm5", "dflash2") | ("glm5_flash", "dflash2" | "dspark")
         | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5", "mtp") | ("qwen4_moe", "dflash2")
-        | ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini" | "ernie55_flash", "dspark") => true,
+        | ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini" | "ernie55_flash" | "ergo", "dspark") => true,
         _ => false,
     };
     anyhow::ensure!(enabled, "SPECULATOR={} does not apply to {family}", args.speculator);
@@ -2592,6 +2732,25 @@ mod tests {
         assert_eq!((default.prefill_lanes, default.prefill_waves, default.prefill_span_rows), (0, 1, None));
     }
 
+    /// #530: Ergo drafts only on request (SPECULATOR=dspark); auto and off stay off, and
+    /// other drafter kinds are refused before admission.
+    #[test]
+    fn ergo_speculator_is_opt_in_dspark_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = std::collections::BTreeMap::new();
+        for (selected, expected) in [("dspark", Ok("dspark")), ("auto", Ok("off")), ("off", Ok("off")),
+            ("dflash2", Err("SPECULATOR=dflash2 does not apply to ergo")), ("mtp", Err("SPECULATOR=mtp does not apply to ergo"))] {
+            let mut request = args(dir.path(), 1, false);
+            request.speculator = selected.into();
+            let resolved = resolve_speculator(&mut request, dir.path(), "ergo", &cfg).map(|()| request.speculator.clone());
+            match (resolved, expected) {
+                (Ok(value), Ok(want)) => assert_eq!(value, want, "{selected}"),
+                (Err(error), Err(want)) => assert!(error.to_string().contains(want), "{selected}: {error}"),
+                (got, want) => panic!("{selected}: {got:?} vs {want:?}"),
+            }
+        }
+    }
+
     #[test]
     fn exlr8_native_cli_resolves_default_config_and_opt_out_before_admission() {
         let dir = tempfile::tempdir().unwrap();
@@ -3049,6 +3208,42 @@ mod tests {
     }
 
     #[test]
+    fn mini_bms_resolves_only_unrotated_opt_in_values() {
+        for value in ["i4m","i8:i4m"] {
+            let kv = resolved_kv("inkling2_mini", &[("GQA_KV_CACHE",value)]).unwrap();
+            assert_eq!(kv.inkling.to_string(), value);
+            assert!(resolved_kv("inkling2", &[("GQA_KV_CACHE",value)]).is_err());
+        }
+        for value in ["i4mr","i8:i4mr"] {
+            assert!(resolved_kv("inkling2_mini", &[("GQA_KV_CACHE",value)]).is_err());
+        }
+    }
+
+    #[test]
+    fn mini_bms_pre_restart_checks_real_option_tuple_before_manifest() -> Result<()> {
+        use cuteafd_loader::plan::MediaMode;
+        let mut req = args(std::path::Path::new("/not-read"), 1, false);
+        req.kv.inkling = cuteafd_core::GqaRowServingLayout::I4m;
+        req.speculator = "off".into();
+        req.decode_rows = "128".parse().unwrap();
+        let err = check_mini_bms_record(&req, &serde_json::Value::Null).unwrap_err();
+        assert_eq!(err.downcast_ref::<cuteafd_core::BmsError>(),Some(&cuteafd_core::BmsError::DecodeRows(128)));
+        req.decode_rows = "64".parse().unwrap();
+        req.decode_graphs = "off".into();
+        req.vision = MediaMode::Off;
+        req.host_cache_bytes = crate::shared::prefix::HostBudget::Auto;
+        let err = check_mini_bms_record(&req, &serde_json::Value::Null).unwrap_err();
+        assert!(err.downcast_ref::<cuteafd_core::BmsEngineNotWired>().is_some());
+        assert!(err.to_string().contains("HOST_CACHE_BYTES=0"));
+        req.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(0);
+        req.speculator = "dflash2".into();
+        let err = check_mini_bms_record(&req, &serde_json::Value::Null).unwrap_err();
+        assert!(err.downcast_ref::<cuteafd_core::BmsEngineNotWired>().is_some());
+        assert!(err.to_string().contains("bundled dspark"));
+        Ok(())
+    }
+
+    #[test]
     fn inkling_bundled_speculator_is_explicit_and_preserves_draft_storage() {
         use cuteafd_loader::plan::spec::DraftOwnership;
         use cuteafd_core::GqaPlaneKvLayout;
@@ -3264,7 +3459,24 @@ mod tests {
         for (value, bms) in [("i4m", cuteafd_core::GqaBmsKvLayout::I4m), ("i8:i4m", cuteafd_core::GqaBmsKvLayout::I8I4m)] {
             assert_eq!(resolved_kv("minimax_m3", &[("GQA_KV_CACHE", value)]).unwrap().minimax.bms(), Some(bms), "{value}");
         }
-        assert!(resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i4mr")]).is_err());
+        #[cfg(not(feature = "bms-rht128-candidate"))]
+        {
+            assert!(resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i4mr")]).is_err());
+            assert!(resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8:i4mr")]).is_err());
+        }
+        #[cfg(feature = "bms-rht128-candidate")]
+        {
+            assert_eq!(
+                resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i4mr")]).unwrap().minimax.bms(),
+                Some(cuteafd_core::GqaBmsKvLayout::I4mr),
+            );
+            assert_eq!(
+                resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8:i4mr")]).unwrap().mimo.full.bms_layout(),
+                Some(cuteafd_core::GqaBmsKvLayout::I8I4mr),
+            );
+        }
+        assert!(resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i8:i4mr")]).is_err());
+        assert!(resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i4mr")]).is_err());
         assert_eq!(resolved_kv("mistral_large4", &[("DRAFT_KV_CACHE", "fp8")]).unwrap().ml4_draft, Mla::Fp8);
         // An explicit planner flag wins over the configuration.
         let mut explicit = args(std::path::Path::new("/model"), 6, false);
@@ -3316,7 +3528,7 @@ mod tests {
             ("kimi_k3", "GQA_KV_CACHE"), ("kimi_k3", "SWA_KV_CACHE"), ("hy4", "SWA_KV_CACHE"), ("hy4", "DRAFT_KV_CACHE"),
             ("hy4_flash", "GQA_KV_CACHE"), ("qwen4", "MLA_KV_CACHE"), ("qwen4", "SWA_KV_CACHE"), ("qwen4", "DRAFT_KV_CACHE"),
             ("qwen3_5", "SWA_KV_CACHE"), ("minimax_m3", "SWA_KV_CACHE"), ("minimax_m3", "MLA_KV_CACHE"),
-            ("step5", "MLA_KV_CACHE"), ("step5", "DRAFT_KV_CACHE"), ("ergo", "MLA_KV_CACHE"), ("ergo", "DRAFT_KV_CACHE"), ("muse_spark", "MLA_KV_CACHE"),
+            ("step5", "MLA_KV_CACHE"), ("step5", "DRAFT_KV_CACHE"), ("ergo", "MLA_KV_CACHE"), ("muse_spark", "MLA_KV_CACHE"),
             ("inkling2", "MLA_KV_CACHE"), ("mimo_v2", "MLA_KV_CACHE"), ("deepseek_v4", "MLA_KV_CACHE"),
             ("deepseek_v41", "GQA_KV_CACHE"), ("deepseek_v41", "DRAFT_KV_CACHE")] {
             let error = refused(family, &[(key, "fp8")]);
@@ -4959,7 +5171,7 @@ mod tests {
                     let native_gqa = matches!(family, "qwen4" | "qwen3_5" | "minimax_m3" | "inkling2" | "inkling2_mini")
                         && key == GQA_KV_CACHE && label.parse::<cuteafd_core::GqaRowServingLayout>().is_ok();
                     let inkling_ring = matches!(family, "inkling2" | "inkling2_mini") && key == SWA_KV_CACHE && label == "i8";
-                    let draft_plane = matches!(family, "inkling2" | "inkling2_mini" | "qwen3_5") && key == DRAFT_KV_CACHE && label == "i8";
+                    let draft_plane = matches!(family, "inkling2" | "inkling2_mini" | "qwen3_5" | "ergo") && key == DRAFT_KV_CACHE && label == "i8";
                     if native_gqa || inkling_ring || draft_plane || p3c_selects(family, key, label) {
                         assert!(result.is_ok(), "{family} {key}={label}: {result:?}");
                     } else if k2_selects(family, key, label) {
@@ -5407,10 +5619,13 @@ mod tests {
             mark_lanes: None,
             prefix_slots: None,
             host_cache_bytes: crate::shared::prefix::HostBudget::Auto,
+            host_cache_placement: crate::shared::prefix::HostCachePlacementArg::Auto,
+            engram_placement: crate::cli::EngramPlacementArg::Auto,
             media_cache_bytes: None,
             prefix_cache_entries: None,
             prefix_cache_mark_mib: 2048,
             mimo_prefix_draft: false,
+            qwen4_moe_prefix_draft: false,
             mimo_rings: 0,
             expert_input: crate::families::mimo_v2::engine::ExpertInput::Fp8,
             draft_sequences: None,
@@ -7080,12 +7295,17 @@ mod tests {
         };
         run_cli(&["--gqa-kv-cache", "bf16", "--swa-kv-cache", "i8"]).unwrap();
         run_cli(&["--gqa-kv-cache", "i8", "--swa-kv-cache", "fp8"]).unwrap();
+        // The dSpark ring key applies (fp8 default, bf16, i8); without a drafter it charges nothing.
+        run_cli(&["--draft-kv-cache", "bf16"]).unwrap();
+        run_cli(&["--draft-kv-cache", "i8"]).unwrap();
         for bad in [
             &["--gqa-kv-cache", "i4"][..],
             &["--gqa-kv-cache", "i8:i4"][..],
             &["--swa-kv-cache", "i4"][..],
             &["--mla-kv-cache", "fp8"][..],
-            &["--draft-kv-cache", "fp8"][..],
+            &["--draft-kv-cache", "i4"][..],
+            // Speculation needs the drafter checkpoint the launcher resolves.
+            &["--speculator", "dspark"][..],
         ] {
             assert!(run_cli(bad).is_err(), "Ergo CLI plan should refuse {bad:?}");
         }
@@ -7098,13 +7318,21 @@ mod tests {
             dir.path().join("config.json"),
             include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"),
         ).unwrap();
-        assert_eq!(kv_cache_keys("qwen4_moe"), &[GQA_KV_CACHE]);
+        assert_eq!(kv_cache_keys("qwen4_moe"), &[GQA_KV_CACHE, DRAFT_KV_CACHE]);
+        assert_eq!(kv_cache_keys("qwen4"), &[GQA_KV_CACHE]);
         for choice in ["fp8", "bf16", "i8", "i8:i4", "i4"] {
             assert_eq!(resolved_kv("qwen4_moe", &[("GQA_KV_CACHE", choice)]).unwrap().qwen.to_string(), choice);
         }
-        for foreign in ["MLA_KV_CACHE", "SWA_KV_CACHE", "DRAFT_KV_CACHE"] {
+        for foreign in ["MLA_KV_CACHE", "SWA_KV_CACHE"] {
             assert!(resolved_kv("qwen4_moe", &[(foreign, "fp8")]).is_err(), "qwen4_moe must refuse {foreign}");
         }
+        for (choice, expected) in [("fp8", cuteafd_core::GqaPlaneKvLayout::Fp8),
+            ("i8", cuteafd_core::GqaPlaneKvLayout::I8), ("bf16", cuteafd_core::GqaPlaneKvLayout::Bf16)] {
+            assert_eq!(resolved_kv_with("qwen4_moe", &[("DRAFT_KV_CACHE", choice)], K2Serving::BUILD)
+                .unwrap().draft_kv_cache, expected);
+        }
+        assert!(resolved_kv("qwen4_moe", &[("DRAFT_KV_CACHE", "i4")]).is_err());
+        assert!(resolved_kv("qwen4", &[("DRAFT_KV_CACHE", "fp8")]).is_err());
         let cfg = std::collections::BTreeMap::new();
         let mut auto_req = args(dir.path(), 0, false);
         auto_req.rtx = 1;
@@ -7133,6 +7361,10 @@ mod tests {
 
         // The external DFlash2 drafter is an explicit choice that replaces native MTP.
         let mut draft_req = args(dir.path(), 0, false);
+        assert!(!draft_req.qwen4_moe_prefix_draft);
+        let warm_cfg = [("QWEN4_MOE_PREFIX_DRAFT".to_owned(), "on".to_owned())].into_iter().collect();
+        resolve_config(&mut draft_req, &warm_cfg).unwrap();
+        assert!(draft_req.qwen4_moe_prefix_draft);
         draft_req.speculator = "dflash2".into();
         draft_req.native_mtp_layers = 3;
         resolve_speculator(&mut draft_req, dir.path(), "qwen4_moe", &cfg).unwrap();
@@ -7376,11 +7608,37 @@ mod tests {
                 &format!("{label} i8:i4mr"),
             );
         }
-        for family in ["qwen4", "qwen4_moe", "lfm3", "minimax_m3", "inkling2", "inkling2_mini"] {
+        for family in ["qwen4", "qwen4_moe", "lfm3", "inkling2", "inkling2_mini"] {
             for rotated in ["i4mr", "i8:i4mr"] {
                 let err = resolved_kv(family, &[("GQA_KV_CACHE", rotated), ("RTX_GPUS", "1")]).unwrap_err();
                 assert_needs_bms_rollout(err, &format!("{family} {rotated}"));
             }
+        }
+        assert_needs_bms_rollout(
+            resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i8:i4mr"), ("RTX_GPUS", "1")]).unwrap_err(),
+            "minimax_m3 i8:i4mr",
+        );
+        #[cfg(not(feature = "bms-rht128-candidate"))]
+        {
+            assert_needs_bms_rollout(
+                resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1")]).unwrap_err(),
+                "minimax_m3 i4mr",
+            );
+            assert_needs_bms_rollout(
+                resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8:i4mr"), ("RTX_GPUS", "1")]).unwrap_err(),
+                "mimo_v2 i8:i4mr",
+            );
+        }
+        #[cfg(feature = "bms-rht128-candidate")]
+        {
+            assert_eq!(
+                resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1")]).unwrap().minimax.bms(),
+                Some(cuteafd_core::GqaBmsKvLayout::I4mr),
+            );
+            assert_eq!(
+                resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8:i4mr"), ("RTX_GPUS", "1")]).unwrap().mimo.full,
+                cuteafd_core::MimoServingKvLayout::Bms(cuteafd_core::GqaBmsKvLayout::I8I4mr),
+            );
         }
         for family in ["muse_spark", "step5", "ergo"] {
             for rotated in ["i4mr", "i8:i4mr"] {
@@ -7521,5 +7779,68 @@ mod tests {
             let rows_err = run_cli(&["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "DECODE_ROWS=128"]).unwrap_err();
             assert!(format!("{rows_err:#}").contains("supported up to 64"), "{label}: {rows_err:#}");
         }
+    }
+
+    #[test]
+    fn v41_plan_options_wire_engram_host_cache_carveout_and_refuse_preload_conflict() {
+        use cuteafd_core::remote_arena::{EngramPlacementMode, HostCachePlacementMode};
+
+        let model = std::path::Path::new("/unused");
+        let empty_cfg = std::collections::BTreeMap::new();
+
+        // 1. Default uncapped options carry nonzero carveout parts and forward explicit engram/host-cache modes.
+        let mut a = args(model, 4, false);
+        a.layout = true;
+        a.spark_ranks = Some(4);
+        a.memory.spark_memory_cap = None;
+        a.engram_placement = crate::cli::EngramPlacementArg::Spark;
+        a.host_cache_placement = crate::shared::prefix::HostCachePlacementArg::Spark;
+        a.mapped_scale_preload_gib = 0.0;
+        let opts = options(&a).unwrap();
+        let layout = opts.layout.as_ref().unwrap();
+        assert_eq!(layout.engram_placement, EngramPlacementMode::Spark);
+        assert_eq!(layout.host_cache_placement, HostCachePlacementMode::Spark);
+        assert_eq!(layout.spark_capacity_parts(4).len(), 4);
+        assert!(layout.spark_capacity_parts(4)[1].1 > 0, "dodo census carveout should be nonzero");
+
+        // 2. --spark-carveout off zeroes every rank's carveout without changing available bytes.
+        let mut carveout_off = a.clone();
+        carveout_off.memory.spark_carveout = Some(crate::cli::SparkCarveout::Off);
+        let off_parts = options(&carveout_off).unwrap().layout.unwrap().spark_capacity_parts(4);
+        let on_parts = layout.spark_capacity_parts(4);
+        for rank in 0..4 {
+            assert_eq!(off_parts[rank], (on_parts[rank].0, 0));
+        }
+
+        // 3. Explicit --spark-memory-cap zeroes carveout (zero double credit).
+        let mut capped = a.clone();
+        capped.memory.spark_memory_cap = Some(100u64 << 30);
+        let capped_layout = options(&capped).unwrap().layout.unwrap();
+        assert_eq!(capped_layout.spark_capacity_parts(4), vec![(100u64 << 30, 0); 4]);
+
+        // 4. Explicit --engram-placement spark + nonzero --mapped-scale-preload-gib refuses cleanly.
+        let mut conflict = a.clone();
+        conflict.mapped_scale_preload_gib = 6.0;
+        let err = options(&conflict).unwrap_err();
+        assert!(
+            err.to_string().contains("ENGRAM_PLACEMENT=spark cannot be combined with nonzero MAPPED_SCALE_PRELOAD_GIB"),
+            "{err}"
+        );
+
+        // 5. Config family scope: non-V4.1 rejects ENGRAM_PLACEMENT and HOST_CACHE_PLACEMENT=spark.
+        let mut non_v41 = args(model, 4, false);
+        non_v41.engram_placement = crate::cli::EngramPlacementArg::Spark;
+        let err = resolve_family_config(&mut non_v41, "glm5", &empty_cfg).unwrap_err();
+        assert!(err.to_string().contains("DeepSeek V4.1"), "{err}");
+
+        let mut non_v41_hc = args(model, 4, false);
+        non_v41_hc.host_cache_placement = crate::shared::prefix::HostCachePlacementArg::Spark;
+        let err = resolve_family_config(&mut non_v41_hc, "deepseek_v4", &empty_cfg).unwrap_err();
+        assert!(err.to_string().contains("DeepSeek V4.1"), "{err}");
+
+        let mut v41_ok = args(model, 4, false);
+        v41_ok.engram_placement = crate::cli::EngramPlacementArg::Spark;
+        v41_ok.host_cache_placement = crate::shared::prefix::HostCachePlacementArg::Spark;
+        resolve_family_config(&mut v41_ok, "deepseek_v41", &empty_cfg).unwrap();
     }
 }

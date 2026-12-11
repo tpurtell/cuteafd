@@ -252,24 +252,50 @@ pub fn program_namespace(name: &str) -> Option<&str> {
     name.split_once('_').and_then(|(family, suffix)| (!suffix.is_empty()).then_some(family))
 }
 
-/// Extract the attention role and physical record tag from an exact staged MiMo kernel stem.
-/// The BMS page seals (`bms_seal{tag}`, `bms_seal_from{tag}`) belong to the full-attention pages
-/// they write.
-pub fn mimo_staged_kv_record(stem: &str) -> Option<(&str, &str)> {
+/// Operation role of an exact staged MiMo KV kernel stem.
+///
+/// BMS sealers (`FullBmsSeal`) are value-agnostic and reused across rotated layouts via
+/// `GqaBmsKvLayout::unrotated_sealer_base()`, so sealer-only base mapping MUST match ONLY
+/// `FullBmsSeal` and never alias unrotated writers/readers (`Full`) or nonexistent duplicate
+/// rotated sealer stems (#493 Wave 2, Review #1632 / #16652).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MimoStagedRole {
+    Full,
+    Swa,
+    FullBmsSeal,
+}
+
+/// Extract the operation role and physical record tag from an exact staged MiMo kernel stem.
+pub fn mimo_staged_kv_stem(stem: &str) -> Option<(MimoStagedRole, &str)> {
     let (role, kernel) = stem.split_once('_')?;
+    if role == "bms" {
+        let tag = kernel
+            .strip_prefix("seal_from")
+            .or_else(|| kernel.strip_prefix("seal"))
+            .filter(|tag| MIMO_BMS_TAGS.contains(tag))?;
+        return Some((MimoStagedRole::FullBmsSeal, tag));
+    }
     let (role, tag) = if let Some(tag) = kernel.strip_prefix("qkv_post") {
         (role, tag)
-    } else if role == "bms" {
-        ("full", kernel.strip_prefix("seal_from").or_else(|| kernel.strip_prefix("seal"))
-            .filter(|tag| MIMO_BMS_TAGS.contains(tag))?)
     } else {
         let attention = kernel.strip_prefix("attention")?;
         (role, attention.strip_suffix("_decode_m64").or_else(|| attention.strip_suffix("_prefill_m4096"))?)
     };
     match (role, tag) {
-        ("full", "_kvfp8" | "_kv_i8" | "_kv_i8_i4" | "_kv_i4") | ("swa", "_kv_i8") => Some((role, tag)),
-        ("full", tag) if MIMO_BMS_TAGS.contains(&tag) => Some((role, tag)),
+        ("full", "_kvfp8" | "_kv_i8" | "_kv_i8_i4" | "_kv_i4") => Some((MimoStagedRole::Full, tag)),
+        ("full", tag) if MIMO_BMS_TAGS.contains(&tag) => Some((MimoStagedRole::Full, tag)),
+        ("swa", "_kv_i8") => Some((MimoStagedRole::Swa, tag)),
         _ => None,
+    }
+}
+
+/// Extract the attention role and physical record tag from an exact staged MiMo kernel stem.
+/// The BMS page seals (`bms_seal{tag}`, `bms_seal_from{tag}`) belong to the full-attention pages
+/// they write.
+pub fn mimo_staged_kv_record(stem: &str) -> Option<(&str, &str)> {
+    match mimo_staged_kv_stem(stem)? {
+        (MimoStagedRole::Full | MimoStagedRole::FullBmsSeal, tag) => Some(("full", tag)),
+        (MimoStagedRole::Swa, tag) => Some(("swa", tag)),
     }
 }
 
@@ -632,14 +658,22 @@ mod tests {
                 "bms_seal_from_kv_i4"] {
                 assert!(!p3c_staged_kv_program(&format!("{family}_{dormant}")));
             }
-            // BMS writers, readers and the page seal belong to the full-attention record they serve.
+            // BMS writers, readers and the page seal belong to the full-attention record they serve,
+            // with `mimo_staged_kv_stem` distinguishing sealer stems (`FullBmsSeal`) from writers/readers (`Full`).
             for tag in ["_kv_i4m", "_kv_i8_i4m", "_kv_i8_i4mr"] {
                 for stem in [format!("full_qkv_post{tag}"), format!("full_attention{tag}_decode_m64"),
-                    format!("full_attention{tag}_prefill_m4096"), format!("bms_seal{tag}"), format!("bms_seal_from{tag}")] {
+                    format!("full_attention{tag}_prefill_m4096")] {
                     assert!(p3c_staged_kv_program(&format!("{family}_{stem}")), "{stem}");
                     assert_eq!(mimo_staged_kv_record(&stem), Some(("full", tag)), "{stem}");
+                    assert_eq!(mimo_staged_kv_stem(&stem), Some((MimoStagedRole::Full, tag)), "{stem}");
+                }
+                for stem in [format!("bms_seal{tag}"), format!("bms_seal_from{tag}")] {
+                    assert!(p3c_staged_kv_program(&format!("{family}_{stem}")), "{stem}");
+                    assert_eq!(mimo_staged_kv_record(&stem), Some(("full", tag)), "{stem}");
+                    assert_eq!(mimo_staged_kv_stem(&stem), Some((MimoStagedRole::FullBmsSeal, tag)), "{stem}");
                 }
             }
+            assert_eq!(mimo_staged_kv_stem("swa_qkv_post_kv_i8"), Some((MimoStagedRole::Swa, "_kv_i8")));
         }
         for family in ["step5", "step52"] {
             for stem in ["pack_int_kv_plane_i8", "pack_int_kv_plane_i4",

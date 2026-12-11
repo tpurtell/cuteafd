@@ -53,7 +53,7 @@ impl<'a> CacheBank<'a> {
     }
 
     pub fn new(readers: Vec<Rc<Stream<'a>>>, layout: MiniCacheLayout, mark_slots: usize) -> Result<Self> {
-        ensure!(layout.kv_format.bms_layout().is_none(),"inkling2_mini BMS cache requires the explicit private candidate constructor");
+        ensure!(layout.kv_format.bms_layout().is_none(),"inkling2_mini BMS cache requires the explicit solved candidate constructor");
         Self::allocate(readers,layout,mark_slots)
     }
     fn allocate(readers: Vec<Rc<Stream<'a>>>, layout: MiniCacheLayout, mark_slots: usize) -> Result<Self> {

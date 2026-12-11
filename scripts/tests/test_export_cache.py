@@ -195,3 +195,65 @@ def test_unrecordable_inputs_and_required_hit_miss_fail_closed(tree, tmp_path):
     )
     assert res.returncode == 3 and "required-hit-missed" in res.stdout
     assert not (build / "out/kernel.o").exists()
+
+
+def test_program_cache_lookup_validates_metadata_before_restoring_blobs(monkeypatch, tmp_path):
+    lib_dir = str(ROOT / "python/tools/lib")
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    import _export_cache as cache
+
+    build = tmp_path / "build"
+    store_dir = tmp_path / "store"
+    seed_out = build / "seed"
+    target_out = build / "target"
+    seed_out.mkdir(parents=True)
+    target_out.mkdir(parents=True)
+
+    monkeypatch.setenv("CUTEAFD_EXPORT_CACHE", str(store_dir))
+    monkeypatch.setenv("CUTEAFD_EXPORT_IMAGE_ID", "sha256:" + "0" * 64)
+
+    recorder = cache.Recorder(cache.Roots(ROOT, build))
+    recorder.active = True
+    monkeypatch.setattr(cache, "ACTIVE", recorder)
+
+    seed_cache = cache.ProgramCache(seed_out)
+    lookup_cache = cache.ProgramCache(target_out)
+    try:
+        seed_cache.start()
+        assert seed_cache.enabled
+        (seed_out / "kernel.o").write_bytes(b"cached-object")
+        (seed_out / "kernel.h").write_text("/* cached-header */\n")
+        identity = {"label": "dsv4f_index_topk_decode_m64"}
+        metadata = {"geometry": {"route": "paged_fused", "topk": 512}}
+        seed_cache.store_program(identity, cache.Scope(), ["kernel.o", "kernel.h"], metadata)
+
+        lookup_cache.start()
+        assert lookup_cache.enabled
+
+        # Raising validator aborts fail-closed before any blob is restored to target_out.
+        def _reject(meta):
+            raise ValueError(f"rejected route={meta['geometry']['route']}")
+
+        with pytest.raises(ValueError, match="rejected route=paged_fused"):
+            lookup_cache.lookup(identity, validate_metadata=_reject)
+        assert list(target_out.iterdir()) == []
+        assert lookup_cache.hits == 0
+
+        # Returning False declines the hit without writing any blobs.
+        assert lookup_cache.lookup(identity, validate_metadata=lambda _meta: False) is None
+        assert list(target_out.iterdir()) == []
+        assert lookup_cache.hits == 0
+
+        # Passing validator restores both blobs and records the hit.
+        restored = lookup_cache.lookup(identity, validate_metadata=lambda _meta: True)
+        assert restored == metadata
+        assert sorted(p.name for p in target_out.iterdir()) == ["kernel.h", "kernel.o"]
+        assert (target_out / "kernel.o").read_bytes() == b"cached-object"
+        assert lookup_cache.hits == 1
+    finally:
+        for pc in (seed_cache, lookup_cache):
+            tool = getattr(getattr(pc, "executed", None), "tool", None)
+            if tool is not None:
+                sys.monitoring.set_events(tool, 0)
+                sys.monitoring.free_tool_id(tool)

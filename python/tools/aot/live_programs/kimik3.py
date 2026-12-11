@@ -264,6 +264,7 @@ def kimik3_context_live_programs(decode_rows: int, max_context: int, kv_caches=(
             head_count=48,
             num_splits=16,
             device_splits=True,
+            per_row_splits=True,
             heads_per_tile=tile,
             live_rows=True,
         )
@@ -299,6 +300,7 @@ def kimik3_context_live_programs(decode_rows: int, max_context: int, kv_caches=(
                             "head_count": 48,
                             "num_splits": 16,
                             "device_splits": True,
+                            "per_row_splits": True,
                             "heads_per_tile": tile,
                             "kv_cache": cache,
                             "live_rows": True,
@@ -379,6 +381,7 @@ def kimik31_live_decode_programs(
 ):
     """Zero-waste ``*_live`` decode/verify programs for Kimi K3.1 (``kimik31_*_live``)."""
     _bootstrap_pinned_sparkinfer()
+    import _dsa_topk_guard
     from b12x.integration.cuteafd import context_split, glmf, kimi_dsa, kimi_mla
 
     index = kimi_dsa.KimiDsaGeometry()
@@ -387,8 +390,14 @@ def kimik31_live_decode_programs(
         (kernel, f"_{tag}") for kernel, tag in _kimi_int_records(kv_caches)
     ]
 
-    def selector(compile_topk, params):
-        program = compile_topk(index, **params)
+    def selector(compile_topk, params, *, stem):
+        program = _dsa_topk_guard.guarded_dsa_topk_compile(
+            compile_topk,
+            index,
+            stem=stem,
+            scored_logical=stem.startswith("scored_index_topk"),
+            **params,
+        )
         return dataclasses.replace(program, geometry={**program.geometry, **params})
 
     out = [
@@ -443,7 +452,9 @@ def kimik31_live_decode_programs(
                 f"{stem}_decode_m{rows}_live",
                 stem,
                 params,
-                lambda fn=compile_topk, kw=params: selector(fn, kw),
+                lambda fn=compile_topk, kw=params, label=f"{stem}_decode_m{rows}_live": selector(
+                    fn, kw, stem=label
+                ),
             ))
         for heads in (48, 96):
             suffix = "" if heads == 48 else "_h96"

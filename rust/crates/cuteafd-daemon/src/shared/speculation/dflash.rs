@@ -1108,9 +1108,23 @@ impl<'a> DflashDrafter<'a> {
         mask_row: Vec<u8>, row_window: bool, representation: GlmDraftRepresentation,
         scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows,
         kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>,
+        allocate: impl FnMut(i32, &str, usize) -> Result<Allocation<'a>>) -> Result<Self> {
+        let config = DflashConfig::read(snapshot)?;
+        Self::load_with_config(library, programs, target_projection, snapshot, &config, file, stream, slots,
+            max_sequences, mask_row, row_window, representation, scales, fp8_rows, kv_cache, allocate)
+    }
+
+    /// A caller that already selected its programs and owner budget from this config
+    /// must not reload config.json when installing the actual executor.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_with_config(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>,
+        target_projection: TargetProjection, snapshot: &Path, config: &DflashConfig, file: Vec<u8>,
+        stream: *mut c_void, slots: usize, max_sequences: usize, mask_row: Vec<u8>, row_window: bool,
+        representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows,
+        kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>,
         mut allocate: impl FnMut(i32, &str, usize) -> Result<Allocation<'a>>) -> Result<Self> {
-        Self::load_rank(library, programs, target_projection, snapshot, Some(Rc::new(file)), stream, slots, max_sequences,
-            mask_row, row_window, representation, scales, fp8_rows, kv_cache.into(), 0, 1, &mut allocate)
+        Self::load_rank(library, programs, target_projection, snapshot, config, Some(Rc::new(file)), stream,
+            slots, max_sequences, mask_row, row_window, representation, scales, fp8_rows, kv_cache.into(), 0, 1, &mut allocate)
     }
 
     /// Header-only requests use the same immutable-weight traversal as `load_with`.
@@ -1182,11 +1196,12 @@ impl<'a> DflashDrafter<'a> {
         let kv_cache = kv_cache.into();
         ensure!(head_rank < 2 && library.cuda_get_device()? == exchange.device(head_rank),
             "invalid DFlash head rank or current device");
+        let config = DflashConfig::read(snapshot)?;
         let file = Rc::new(file);
-        let mut lead = Self::load_rank(library, programs, target_projection, snapshot, Some(file.clone()), exchange.stream(head_rank), slots,
+        let mut lead = Self::load_rank(library, programs, target_projection, snapshot, &config, Some(file.clone()), exchange.stream(head_rank), slots,
             max_sequences, mask_row.clone(), row_window, representation, scales, fp8_rows, kv_cache, 0, 2, &mut allocate)?;
         let device = Device { library, id: exchange.device(1 - head_rank) };
-        let peer = device.own(|| Self::load_rank(library, programs, target_projection, snapshot, Some(file), exchange.stream(1 - head_rank), slots,
+        let peer = device.own(|| Self::load_rank(library, programs, target_projection, snapshot, &config, Some(file), exchange.stream(1 - head_rank), slots,
             max_sequences, mask_row, row_window, representation, scales, fp8_rows, kv_cache, 1, 2, &mut allocate).map(Box::new))?;
         let bytes = max_sequences * lead.cfg.block * lead.cfg.hidden * 2;
         lead.head_split = Some(GqaHeadSplit::new(peer,exchange,head_rank,bytes,
@@ -1196,18 +1211,18 @@ impl<'a> DflashDrafter<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn load_rank(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection, snapshot: &Path,
-        file: Option<Rc<Vec<u8>>>, stream: *mut c_void, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
+        config: &DflashConfig, file: Option<Rc<Vec<u8>>>, stream: *mut c_void, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
         row_window: bool, representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
         fp8_rows: fp8_linear::Fp8Rows, kv_cache: cuteafd_core::WindowedPlaneKvLayout,
         rank: usize, ranks: usize, allocate: &mut super::weights::WeightAllocator<'a, '_>) -> Result<Self> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("drafter");
-        let source_cfg = DflashConfig { row_window, ..DflashConfig::read(snapshot)? };
+        let source_cfg = DflashConfig { row_window, ..config.clone() };
         let cfg = source_cfg.for_tp(ranks)?;
         let projections = Self::load_projections(programs, &cfg, representation, false, false, max_sequences)?;
         let capacity = GlmDraftCapacity::new(slots, max_sequences, cfg.block)?;
         let layout = cfg.runtime_layout(representation, capacity)?;
-        let physical = cuteafd_loader::families::glm5::draft_physical::GlmDflashPhysicalLayout::read_tp(
-            snapshot, representation, capacity, library.sm_count()?, fp8_rows.code() as u8, kv_cache, rank, ranks)?;
+        let physical = cuteafd_loader::families::glm5::draft_physical::GlmDflashPhysicalLayout::read_tp_with_config(
+            snapshot, &source_cfg, representation, capacity, library.sm_count()?, fp8_rows.code() as u8, kv_cache, rank, ranks)?;
         tracing::info!(rank, ranks, resident_bytes = physical.owners().iter()
             .map(|owner| owner.bytes).sum::<u64>(), resident_weight_bytes = physical.resident_weights().0,
             kv_cache = kv_cache.label(), "DFlash shared readiness inventory");
@@ -1705,13 +1720,29 @@ impl<'a> DflashDrafter<'a> {
     /// [`Self::tap_streams`] into tap rows `to..to + n`.
     pub fn tap_streams_at(&self, layer: usize, streams: *const c_void, hc: usize, first: usize, n: usize, to: usize)
         -> Result<()> {
+        // SAFETY: the drafter's own stream, on its device.
+        unsafe { self.tap_streams_on(layer, streams, hc, first, n, to, self.stream) }
+    }
+
+    /// [`Self::tap_streams_at`] queued on `stream`, which may belong to a layer owner on
+    /// another GPU than the drafter's (whole-layer splits): the kernel reads `streams`
+    /// there and writes the drafter's tap rows over peer access.
+    ///
+    /// # Safety
+    /// `stream`'s device is current and holds `streams`; when it is not the drafter's
+    /// device, peer access to the drafter's device is enabled, the write is ordered after
+    /// every earlier drafter read of these tap rows, and the drafter's stream joins
+    /// `stream` (a residual hop it lands) before it reads them.
+    pub(crate) unsafe fn tap_streams_on(&self, layer: usize, streams: *const c_void, hc: usize, first: usize, n: usize,
+        to: usize, stream: *mut c_void) -> Result<()> {
         let Some(index) = self.tap_index(layer) else { return Ok(()) };
         let (h, width) = (self.cfg.hidden, self.cfg.taps.len() * self.cfg.hidden);
         ensure!(to + n <= TAP_ROWS, "tap rows {to}..{} exceed {TAP_ROWS}", to + n);
-        // SAFETY: `streams` holds first + n rows of hc streams; the tap buffer TAP_ROWS rows.
+        // SAFETY: `streams` holds first + n rows of hc streams; the tap buffer TAP_ROWS rows;
+        // the caller orders a foreign `stream` against the drafter's.
         unsafe {
             self.library.glm_dflash_tap_mean(streams.cast::<u8>().add(first * hc * h * 2).cast(),
-                self.taps.buffer.ptr.cast::<u8>().add(to * width * 2).cast(), n, h, hc, width, index * h, self.stream)
+                self.taps.buffer.ptr.cast::<u8>().add(to * width * 2).cast(), n, h, hc, width, index * h, stream)
         }
     }
 

@@ -65,7 +65,7 @@ fn fix_geometry() -> Result<()> {
 }
 
 fn validate(options: &Options<'_>, cfg: &MiniMaxM3Config) -> Result<()> {
-    options.kv_layout.require_serving()?;
+    super::require_serving_kv(options.kv_layout)?;
     validate_devices(options.device, options.split_device)?;
     validate_wire(options.split_device, options.split_wire)?;
     cuteafd_core::concurrency::validate("minimax_m3", options.sequences)?;
@@ -213,6 +213,7 @@ pub(crate) fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &
         prefill: options.prefill, decode_rows: decode_cap, context_tokens: options.context_tokens, pool_tokens: options.pool_tokens,
         sequences: options.sequences, host, host_cache_bytes,
         prefix_entries: options.prefix.prefix_cache_entries as u64,
+        prefix_mark_budget: options.prefix.prefix_cache_mark_mib as u64 * (1 << 20),
         drafter: if options.draft { Some(cuteafd_loader::formats::block_dspark::NativeDsparkLayout::new_with_decode_rows(
             &checkpoint.snapshot.join("dspark"),options.sequences as usize,options.prefill.rows as usize,
             options.prefill.waves as usize,library.sm_count()? as usize,options.prefix.prefix_cache_entries,

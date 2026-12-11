@@ -1,5 +1,5 @@
-//! Candidate-only cache/admission payloads for Inkling BMS. This never
-//! resolves a public launch or allocates a CUDA buffer. The private recipe
+//! Cache/admission payloads for Inkling BMS. This never
+//! allocates a CUDA buffer. The exact recipe
 //! substitutes exact named owner curves before the shared solver. Existing K1 layout constructors supply the unchanged state and
 //! unit geometry; each BMS owner is either a replacement of one named
 //! backing or a new backing, never a second charge for an existing arena.
@@ -95,6 +95,7 @@ pub struct RankCandidate {
     pub owners: Vec<OwnerChange>,
 }
 
+#[derive(Clone, Debug)]
 pub struct CandidateAdmission {
     pub ranks: Vec<RankCandidate>,
     /// Target-only physical host snapshot sizes, not host-cache allocations.
@@ -537,8 +538,8 @@ mod tests {
         use cuteafd_ffi::programs::ProgramSpec;
         use serde_json::Value;
         let manifest: Value = serde_json::from_str(include_str!("../../../tests/fixtures/inkling2_bms_records.json"))?;
-        // Actual pinned coordinator exporter and native table receipt (SparkInfer d5caae81; zero Inkling2 BMS/integer source changes since 52f7efb5).
-        let revision = "d5caae8119874a137d6d76e3e5a447f3f28e024f";
+        // Actual pinned coordinator exporter and native table receipt (SparkInfer 32a204f7; zero Inkling2 BMS/integer source changes since 52f7efb5).
+        let revision = "32a204f78fe3c53ac7cd80fb1bc1618f02911879";
         let entries = manifest["programs"].as_array().unwrap();
         let specs: BTreeMap<String,ProgramSpec> = entries.iter().map(|entry| {
             let name = entry["name"].as_str().unwrap().to_owned();

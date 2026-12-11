@@ -299,6 +299,29 @@ pub struct MimoRecipe<'a> {
 
 impl<'a> ProductionInput<'a> {
     pub fn prepare(self) -> Result<PreparedMimo<'a>, Refusal> {
+        self.prepare_inner(false)
+    }
+
+    /// Private BMS candidate preparation unlocking MiMo V-only `i8:i4mr` while keeping public
+    /// [`Self::prepare`] fail-closed and keeping `i4mr` permanently refused everywhere.
+    #[cfg(any(test, feature = "bms-rht128-candidate"))]
+    #[doc(hidden)]
+    pub fn prepare_bms_candidate(self) -> Result<PreparedMimo<'a>, Refusal> {
+        self.prepare_inner(true)
+    }
+
+    fn prepare_inner(self, allow_rotated_bms: bool) -> Result<PreparedMimo<'a>, Refusal> {
+        if let Some(bms) = self.kv.full.bms_layout() {
+            if bms == cuteafd_core::GqaBmsKvLayout::I4mr {
+                return Err(invalid("MiMo rotated BMS i4mr is permanently unsupported (k_dim=192)"));
+            }
+            if bms.rotated() && !allow_rotated_bms {
+                return Err(invalid(cuteafd_core::KvFormatError::NeedsBmsRollout {
+                    cache: "MiMo GQA",
+                    choice: bms.label().into(),
+                }));
+            }
+        }
         let routed = self.experts.iter().enumerate().filter_map(|(layer, cost)| cost.map(|_| layer))
             .collect::<Vec<_>>();
         if !(1..=2).contains(&self.gpus)
@@ -324,12 +347,25 @@ impl<'a> ProductionInput<'a> {
                 .and_then(|banks| banks.bytes()).map_err(invalid)?;
             // Refuse a host mirror plan that differs from the physical device
             // profiles (both local-only and Spark alternatives).
+            let rht_bytes = crate::families::mimo_v2::bms::MimoBmsRank::rht128_table_plan(
+                &self.cfg.attention[..self.layers],
+                self.cfg.v_head_dim,
+                self.kv.full.bms_layout(),
+            )
+            .map_err(invalid)?
+            .total_bytes() as u64;
             for profile in [&self.spark, &self.no_spark] {
                 for device in &profile.steady.devices {
                     let mut owners = device.reservations.iter()
                         .filter(|reservation| reservation.name == cuteafd_core::KV_BMS_SEAL_LIST_OWNER);
                     if owners.next().map(|owner| owner.bytes) != Some(bytes) || owners.next().is_some() {
                         return Err(invalid("MiMo prepared seal bank differs from admitted span/rings"));
+                    }
+                    let mut rht = device.reservations.iter()
+                        .filter(|reservation| reservation.name == cuteafd_core::RHT128_SIGN_TABLES_OWNER);
+                    let expected_rht = (rht_bytes > 0).then_some(rht_bytes);
+                    if rht.next().map(|owner| owner.bytes) != expected_rht || rht.next().is_some() {
+                        return Err(invalid("MiMo RHT_128 sign-table reservation differs from admitted full layers"));
                     }
                 }
             }
@@ -635,6 +671,33 @@ impl Recipe for MimoRecipe<'_> {
             components: vec![],
         };
         contract.components.extend(self.context_owners.iter().cloned());
+        if let Some(bms) = self.kv.full.bms_layout().filter(|bms| bms.rotated()) {
+            let rht_bytes = crate::families::mimo_v2::bms::MimoBmsRank::rht128_table_plan(
+                &self.cfg.attention[..self.layers],
+                self.cfg.v_head_dim,
+                Some(bms),
+            )
+            .map_err(invalid)?
+            .total_bytes() as u64;
+            if rht_bytes > 0 {
+                for rank in 0..self.gpus {
+                    let upload = Allocation::buffer(
+                        format!("rtx{rank}.bms.rht128-upload"),
+                        Location::PINNED,
+                        rht_bytes,
+                        Lifetime { first: Phase::Load, last: Phase::Load },
+                        Category::Staging,
+                        "shared/rht128-upload",
+                    );
+                    contract.components.push(Component::allocation(
+                        upload,
+                        ByteCurve::fixed(rht_bytes, maximum),
+                        false,
+                        maximum,
+                    ));
+                }
+            }
+        }
         if let Some(geometry) = &self.expert_usage {
             contract.components.extend(crate::placement::expert_usage::components(geometry, &[0], maximum)?);
         }

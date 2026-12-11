@@ -15,6 +15,7 @@ fn jobs_per_expert(plan: &V41Exl3Residency) -> usize {
 }
 use cuteafd_loader::EXL3_READ_BANKS as BANKS;
 pub(crate) mod execution;
+mod fitq_ws_a8;
 pub(crate) mod partial;
 #[cfg(test)]
 mod partial_screen;
@@ -105,6 +106,8 @@ pub(crate) struct Exl3Weights<'a> {
     _arena: ArenaOwner<'a>,
     pub(crate) layout: V41Exl3Residency,
     pub(crate) budget: ExpertLoadBudget,
+    /// FITQ WS A8 `B_eff` of these immutable FC2 scales, certified at the first A8 bind.
+    fitq_ws_a8_bound: std::cell::OnceCell<f64>,
 }
 
 enum ArenaOwner<'a> {
@@ -271,7 +274,7 @@ impl<'a> Exl3Weights<'a> {
         budget.device_staging_bytes = 0;
         budget.pinned_host_bytes = 0;
         budget.read_scratch_bytes = 0;
-        Ok(Self { buffers, _arena: ArenaOwner::Push { _rank: rank }, layout, budget })
+        Ok(Self { buffers, _arena: ArenaOwner::Push { _rank: rank }, layout, budget, fitq_ws_a8_bound: Default::default() })
     }
 
     pub(crate) fn plan(
@@ -342,7 +345,8 @@ impl<'a> Exl3Weights<'a> {
                         buffer.bytes = spec.bytes.max(16);
                         WeightBuffer { buffer }
                     }).collect();
-                    weights[rank].push(Self { buffers, _arena: ArenaOwner::Mount(arena), layout: plan, budget });
+                    weights[rank].push(Self { buffers, _arena: ArenaOwner::Mount(arena), layout: plan, budget,
+                        fitq_ws_a8_bound: Default::default() });
                     Ok(())
                 })?;
             }
@@ -659,7 +663,39 @@ impl<'a> Exl3Weights<'a> {
             _arena: ArenaOwner::Mount(arena),
             layout,
             budget,
+            fitq_ws_a8_bound: Default::default(),
         })
+    }
+
+    /// The FITQ WS A8 effective FC2 weight-scale bound of this layer, read once
+    /// from the resident tables (the device's committed load or push work is
+    /// drained first). Precedes every graph capture: it runs at the first A8 bind.
+    pub(crate) fn fitq_ws_a8_bound(&self, library: &NativeLibrary, hidden: usize, bits: &[usize]) -> Result<f64> {
+        if let Some(&bound) = self.fitq_ws_a8_bound.get() { return Ok(bound); }
+        ensure!(self.layout.codebook == cuteafd_loader::Exl3Codebook::Fitq && bits.len() == 2
+            && self.layout.tiers == bits && self.layout.projection_counts.len() == 2,
+            "FITQ WS A8 needs a two-tier FITQ residency");
+        library.cuda_device_synchronize()?;
+        let read = |name: &str| -> Result<Vec<u8>> {
+            let spec = self.layout.buffers.iter().find(|buffer| buffer.name == name)
+                .with_context(|| format!("FITQ WS A8 residency lacks {name}"))?;
+            let mut host = vec![0u8; spec.bytes];
+            if spec.bytes > 0 { library.copy_d2h_quiescent(&mut host, self.buffer(name)?)?; }
+            Ok(host)
+        };
+        let halves = |bytes: Vec<u8>| bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>();
+        let srow = [halves(read("tier0_w2_srow")?), halves(read("tier1_w2_srow")?)];
+        let svh = halves(read("down_svh")?);
+        let descriptor = read("descriptor_map")?.chunks_exact(4)
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<_>>();
+        // Combined experts: every tier binds `experts` route slots (`tier{t}_num_experts`).
+        let total_experts = self.layout.experts * 2;
+        let bound = fitq_ws_a8::effective_w2_bound(&fitq_ws_a8::ScaleTables {
+            hidden, bits: [bits[0], bits[1]], w2_srow: [&srow[0], &srow[1]], down_svh: &svh,
+            descriptor: &descriptor, total_experts,
+            descriptor_bits: if self.layout.experts <= 512 { 9 } else { 10 },
+        })?;
+        Ok(*self.fitq_ws_a8_bound.get_or_init(|| bound))
     }
 }
 

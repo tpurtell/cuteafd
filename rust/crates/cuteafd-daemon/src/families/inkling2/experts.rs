@@ -158,7 +158,7 @@ pub(crate) fn serving_dispatchers<'a>(stream: Rc<Stream<'a>>, peer: Option<Rc<St
                     let dir = native.parent().context("Inkling native directory missing")?
                         .join("exl3").join(stem).join("rtx-tp2");
                     let [left, right] = Exl3Tp2::pushed_pair_weights(devices, catalog, cuteafd_core::ExpertGeometry::INKLING2,
-                        [&dir, &dir], layers.clone(), rows, budgets, RtxSelectionPolicy::CanonicalDecode, [left, right])?;
+                        [&dir, &dir], layers.clone(), rows, budgets, RtxSelectionPolicy::CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16, [left, right])?;
                     [Box::new(left.execution()?), Box::new(right.execution()?)]
                 }
                 _ => anyhow::bail!("Inkling TP2 pushed expert formats differ"),

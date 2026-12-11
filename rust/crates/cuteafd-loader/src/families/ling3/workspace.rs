@@ -1,20 +1,53 @@
-//! Provisional Ling-3.2-flash step workspaces until the ling3 programs publish
-//! their `scratch_bytes_at_capacity` (#503 attention, #505 experts, #506 engine).
+//! Ling-3.2-flash step workspaces: the exact planes one coordinator rank's
+//! decode/verify step or prefill unit carves, planned and served from this one
+//! list ([`RankStep::planes`]).
 //!
-//! Each owner is a closed formula over the step rows and the rank's geometry,
-//! so it scales correctly with `DECODE_ROWS` (64/128), prefill units and the
-//! TP2 head split; L8 replaces each with the measured program inventory and the
-//! planner keeps the owner names. The KDA term is the sparkinfer
-//! `kda_scratch_bytes` decode form (exact for the Prong A pack, see
-//! [`super::cache::KdaLayout::decode_scratch_bytes`]); the rest are BF16
-//! activation rows of each stage, 256-aligned.
-use anyhow::{Context, Result};
+//! Activation and metadata planes are closed forms of the step rows and the
+//! rank's geometry. The program scratch plane is the widest scratch any bound
+//! program of the phase takes at its capacity: native FP8 projections quantize
+//! `[capacity, K]` rows only at the 4096-row prefill stage (`quant_scratch_bytes`),
+//! decode MLA keeps its split-K partials (at most 16 splits, the 1M-context
+//! export), and the chunked prefill KDA core its state windows (provisional
+//! until its manifest publishes `scratch_bytes_at_capacity`, #503). The engine
+//! reads every bound program's scratch from its manifest and refuses, naming the
+//! owner, a program wider than this plane. The KDA decode core's own scratch
+//! is the separate `kda.scratch` owner ([`super::cache::KdaLayout::decode_scratch_bytes`]).
+use anyhow::{ensure, Context, Result};
 
-use super::cache::{align, KdaLayout};
+use super::cache::{align, KdaLayout, PAGE_ROWS};
 use super::config::Ling3Config;
 
 /// Rows of one KDA prefill chunk (the chunked kernel's state window).
 pub const KDA_CHUNK_ROWS: u64 = 64;
+/// Row capacity of every prefill program.
+pub const PREFILL_CAPACITY: u64 = 4096;
+/// Most split-K partials of a decode dense-MLA program (`ling3_attention_layout`).
+pub const MLA_DECODE_SPLITS: u64 = 16;
+/// TP2 receive slots of one lane on each rank of a pair: the attention exchange and the FFN
+/// exchange, each at most one F32 `[rows, hidden]` partial. Roles are static, so a captured
+/// decode section's receive pointers never change (engine `ling3::plan`).
+pub const PEER_SLOTS_PER_LANE: u64 = 2;
+/// Receive slots of a pair: one lane per prefill wave slot and one for the decode step.
+pub fn peer_slots(waves: u64) -> u64 { PEER_SLOTS_PER_LANE * (waves + 1) }
+/// The bucketed decode graphs' `DecodeStepHeader` (`live_rows_ptr` of every `*_live` launch).
+pub const STEP_HEADER_BYTES: u64 = 16;
+/// Fused MLA `qkv_a` row stride and the MLA latent record width.
+const QKV_A_STRIDE: u64 = 2176;
+const LATENT: u64 = 576;
+
+/// Whether a workspace serves decode/verify (capacity `DECODE_ROWS`) or a prefill unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Decode,
+    Prefill,
+}
+
+/// One named plane of a step workspace (each 256-byte aligned when carved).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plane {
+    pub name: &'static str,
+    pub bytes: u64,
+}
 
 /// One coordinator rank's step geometry.
 #[derive(Debug, Clone, Copy)]
@@ -25,44 +58,122 @@ pub struct RankStep<'a> {
     pub ranks: u64,
     /// Whether this rank owns at least one MLA layer (whole heads).
     pub mla: bool,
+    /// Per-request context cap: page-table width.
+    pub context: u64,
+    /// With a drafter the `kda.replay` owner holds verify replay; without one each
+    /// step carries one layer's replay rows the core writes and nothing reads.
+    pub drafter: bool,
 }
 
 impl RankStep<'_> {
     /// The widest dense-or-shared FFN this rank runs: the shared expert of every
-    /// MoE layer (and the NextN layer), and the dense FFN only when dense layers exist.
-    fn ffn_width(&self) -> u64 {
+    /// MoE layer, and the dense FFN only when dense layers exist.
+    pub fn ffn_width(&self) -> u64 {
         let dense = if self.cfg.first_dense > 0 { self.cfg.dense_intermediate } else { 0 };
         (self.cfg.shared_intermediate.max(dense) as u64) / self.ranks
     }
 
-    /// MLA stage rows: q_a, q (nope + rope), absorbed latent queries, the
-    /// attended latent, the per-head value up-projection and the gate (BF16).
-    fn mla_row_bytes(&self) -> u64 {
-        if !self.mla { return 0; }
+    fn mla_heads(&self) -> u64 { if self.mla { self.cfg.heads as u64 } else { 0 } }
+
+    /// The phase's program capacity at `rows` live rows.
+    pub fn capacity(phase: Phase, rows: u64) -> u64 {
+        match phase { Phase::Decode => rows, Phase::Prefill => PREFILL_CAPACITY }
+    }
+
+    /// Native FP8 projection scratch at `capacity`: the prefill stage quantizes its BF16 input
+    /// (`[capacity, K]` E4M3 then `[capacity, K/128]` F32) for the widest K; GEMV decode takes 256.
+    pub fn projection_scratch(&self, phase: Phase) -> u64 {
+        if phase == Phase::Decode { return 256; }
         let c = self.cfg;
-        let heads = c.heads as u64;
-        2 * (c.q_lora_rank as u64 + heads * c.q_head_dim() as u64 + heads * (c.kv_lora_rank + c.qk_rope_dim) as u64
-            + heads * c.kv_lora_rank as u64 + heads * c.v_head_dim as u64 + heads)
+        let widest = [c.hidden as u64, self.kda.channels(), self.ffn_width(), c.q_lora_rank as u64,
+            self.mla_heads() * c.v_head_dim as u64].into_iter().max().unwrap_or(0);
+        (align(PREFILL_CAPACITY * widest) + align(PREFILL_CAPACITY * (widest / 128) * 4)).max(256)
     }
 
-    /// Dense/shared FFN rows: gate|up then the SwiGLU product (BF16) and the F32 residual.
-    fn ffn_row_bytes(&self) -> u64 { 2 * 3 * self.ffn_width() + 4 * self.cfg.hidden as u64 }
-
-    /// The rank's decode/verify workspace at `rows`.
-    pub fn decode_bytes(&self, rows: u64) -> Result<u64> {
-        let kda = self.kda.decode_scratch_bytes(rows)?;
-        [kda, align(rows * self.mla_row_bytes()), align(rows * self.ffn_row_bytes())]
-            .into_iter().try_fold(0u64, |sum, n| sum.checked_add(n)).context("Ling decode workspace overflows")
+    /// Dense MLA scratch: decode split-K partial outputs and LSEs; extend runs one split.
+    pub fn attention_scratch(&self, phase: Phase, rows: u64) -> u64 {
+        let heads = self.mla_heads();
+        if phase == Phase::Prefill || heads == 0 { return 0; }
+        let a = |n: u64| n.div_ceil(1024) * 1024;
+        a(rows * heads * MLA_DECODE_SPLITS * 512 * 2) + a(rows * heads * MLA_DECODE_SPLITS * 4)
     }
 
-    /// One prefill unit's workspace at `rows`: the decode terms at `rows` plus the
-    /// chunked KDA state windows (one 128 x 128 F32 state per head per chunk).
-    pub fn unit_bytes(&self, rows: u64) -> Result<u64> {
-        let chunks = rows.div_ceil(KDA_CHUNK_ROWS);
-        let windows = self.kda.heads.checked_mul(chunks)
+    /// Chunked prefill KDA core scratch: its decode-form pack at capacity plus one
+    /// 128 x 128 F32 state window per head per chunk.
+    pub fn kda_prefill_scratch(&self) -> Result<u64> {
+        let windows = self.kda.heads.checked_mul(PREFILL_CAPACITY / KDA_CHUNK_ROWS)
             .and_then(|n| n.checked_mul(self.kda.head_dim * self.kda.head_dim * 4)).context("Ling KDA chunk windows")?;
-        self.decode_bytes(rows)?.checked_add(align(windows)).context("Ling prefill workspace overflows")
+        self.kda.decode_scratch_bytes(PREFILL_CAPACITY)?.checked_add(windows).context("Ling KDA prefill scratch")
     }
+
+    /// Every plane of one step of `rows` rows. Stage planes (`stage.*`) of the
+    /// KDA, MLA and FFN sub-steps alias one region, the widest of them.
+    pub fn planes(&self, phase: Phase, rows: u64) -> Result<Vec<Plane>> {
+        ensure!(rows > 0 && rows <= PREFILL_CAPACITY, "Ling step of {rows} rows");
+        let h = self.cfg.hidden as u64;
+        let capacity = Self::capacity(phase, rows);
+        let batch = if phase == Phase::Decode { rows } else { 1 };
+        let pages = self.context.div_ceil(PAGE_ROWS);
+        let plane = |name, bytes| Plane { name, bytes };
+        let mut planes = vec![
+            plane("hidden", rows * h * 2), plane("x", rows * h * 2), plane("delta", rows * h * 2),
+            plane("update", rows * h * 2),
+            plane("stage", self.stage_bytes(rows)?),
+            plane("tokens", rows * 4), plane("kda.slots", rows * 4), plane("kda.first", rows * 4),
+            plane("mla.slots", rows * 8), plane("positions", rows * 3 * 8), plane("inv_freq", 32 * 4),
+            plane("page_table", batch * pages * 4), plane("seqlens", batch * 4), plane("cu_seqlens", (batch + 1) * 4),
+        ];
+        if phase == Phase::Decode {
+            planes.push(plane("kda.tables", 3 * rows * 4));
+            planes.push(plane("step_header", STEP_HEADER_BYTES));
+        }
+        if self.ranks == 2 {
+            // A pair's split output projections emit this rank's F32 partial; the reduce adds
+            // both ranks' partials in rank order into `sum` and rounds once to BF16.
+            planes.push(plane("partial", rows * h * 4));
+            planes.push(plane("sum", rows * h * 4));
+        }
+        if phase == Phase::Prefill || !self.drafter {
+            // The core's replay operand: `max(capacity, 64)` rows at decode, one 64-row chunk in prefill.
+            let replay_rows = if phase == Phase::Prefill { KDA_CHUNK_ROWS } else { capacity.max(KDA_CHUNK_ROWS) };
+            planes.push(plane("kda.replay", self.kda.replay_bytes(replay_rows)? / self.kda.layers));
+        }
+        let kda_core = if phase == Phase::Prefill { self.kda_prefill_scratch()? } else { 0 };
+        let scratch = [self.projection_scratch(phase), self.attention_scratch(phase, capacity), kda_core]
+            .into_iter().max().unwrap_or(0);
+        planes.push(plane("scratch", scratch));
+        Ok(planes)
+    }
+
+    /// The aliased stage region: KDA (q, k, v, f, g, out, beta), MLA (qkv_a, q_resid, q,
+    /// query, attn, lse, gate logits, uv) and FFN + router (gate, up, act, shared,
+    /// logits, ids, weights) sub-planes, each 256-aligned.
+    fn stage_bytes(&self, rows: u64) -> Result<u64> {
+        let c = self.cfg;
+        let (h, d, kh, mh, w) = (c.hidden as u64, self.kda.channels(), self.kda.heads, self.mla_heads(), self.ffn_width());
+        let sum = |parts: &[u64]| parts.iter().map(|&bytes| align(bytes)).sum::<u64>();
+        let kda = sum(&[rows * d * 2, rows * d * 2, rows * d * 2, rows * d * 2, rows * d * 2, rows * d * 2, rows * kh * 2]);
+        let mla = if mh == 0 { 0 } else {
+            sum(&[rows * QKV_A_STRIDE * 2, rows * c.q_lora_rank as u64 * 2, rows * mh * c.q_head_dim() as u64 * 2,
+                rows * mh * LATENT * 2, rows * mh * c.kv_lora_rank as u64 * 2, rows * mh * 4, rows * mh * 2,
+                rows * mh * c.v_head_dim as u64 * 2])
+        };
+        let topk = c.topk as u64;
+        let ffn = sum(&[rows * w * 2, rows * w * 2, rows * w * 2, rows * h * 2, rows * c.experts as u64 * 4,
+            rows * topk * 4, rows * topk * 4]);
+        Ok(kda.max(mla).max(ffn))
+    }
+
+    fn total(&self, phase: Phase, rows: u64) -> Result<u64> {
+        self.planes(phase, rows)?.iter().try_fold(0u64, |sum, plane| sum.checked_add(align(plane.bytes)))
+            .context("Ling step workspace overflows")
+    }
+
+    /// The rank's decode/verify workspace at `rows` (`DECODE_ROWS`), the `.decode` owner.
+    pub fn decode_bytes(&self, rows: u64) -> Result<u64> { self.total(Phase::Decode, rows) }
+
+    /// One prefill unit's workspace at `rows`, a `.unit.{w}` owner.
+    pub fn unit_bytes(&self, rows: u64) -> Result<u64> { self.total(Phase::Prefill, rows) }
 }
 
 /// RTX expert workspace for onboarded layers at `rows`: top-k routed rows of
@@ -95,15 +206,62 @@ mod tests {
     use super::*;
     use crate::families::ling3::cache::KdaState;
 
+    fn cfg() -> Ling3Config {
+        Ling3Config::from_hf(&serde_json::from_str(include_str!("fixtures/config.json")).unwrap()).unwrap()
+    }
+
+    fn step(cfg: &Ling3Config, ranks: usize, mla: bool, drafter: bool) -> RankStep<'_> {
+        RankStep { cfg, kda: KdaLayout::new(cfg, ranks, KdaState::F32).unwrap(), ranks: ranks as u64, mla,
+            context: 262_144, drafter }
+    }
+
     #[test]
     fn workspaces_scale_with_rows_and_split_with_heads() {
-        let cfg = Ling3Config::from_hf(&serde_json::from_str(include_str!("fixtures/config.json")).unwrap()).unwrap();
-        let one = RankStep { cfg: &cfg, kda: KdaLayout::new(&cfg, 1, KdaState::F32).unwrap(), ranks: 1, mla: true };
-        let half = RankStep { cfg: &cfg, kda: KdaLayout::new(&cfg, 2, KdaState::F32).unwrap(), ranks: 2, mla: true };
+        let cfg = cfg();
+        let (one, half) = (step(&cfg, 1, true, false), step(&cfg, 2, true, false));
         assert!(one.decode_bytes(128).unwrap() > one.decode_bytes(64).unwrap());
         assert!(half.decode_bytes(64).unwrap() < one.decode_bytes(64).unwrap());
-        // KDA windows: 64 heads x 64 chunks x 64 KiB at 4096 rows.
-        assert_eq!(one.unit_bytes(4096).unwrap() - one.decode_bytes(4096).unwrap(), 64 * 64 * 128 * 128 * 4);
+        assert!(one.unit_bytes(4096).unwrap() > one.unit_bytes(1024).unwrap());
         assert!(spark_execution_bytes(&cfg, 4096, 3, 64, 384) > spark_execution_bytes(&cfg, 4096, 1, 64, 384));
+    }
+
+    /// The planes are the engine's own carve-outs, by name, at the release geometry.
+    #[test]
+    fn planes_are_exact_closed_forms() {
+        let cfg = cfg();
+        let one = step(&cfg, 1, true, false);
+        let planes = one.planes(Phase::Decode, 64).unwrap();
+        let get = |name: &str| planes.iter().find(|p| p.name == name).unwrap().bytes;
+        assert_eq!(get("hidden"), 64 * 4096 * 2);
+        // KDA stage: six [64, 8192] BF16 planes and beta; MLA stage is wider (query 64 x 64 x 576).
+        let mla = [64 * 2176 * 2, 64 * 1536 * 2, 64 * 64 * 192 * 2, 64 * 64 * 576 * 2, 64 * 64 * 512 * 2,
+            64 * 64 * 4, 64 * 64 * 2, 64 * 64 * 128 * 2u64].iter().map(|&b| align(b)).sum::<u64>();
+        assert_eq!(get("stage"), mla.max(6 * 64 * 8192 * 2 + align(64 * 64 * 2)));
+        assert_eq!(get("page_table"), 64 * 4096 * 4);
+        // No drafter: one layer's replay at DECODE_ROWS; decode MLA keeps 16 split partials.
+        assert_eq!(get("kda.replay"), KdaLayout::new(&cfg, 1, KdaState::F32).unwrap().replay_bytes(64).unwrap() / 63);
+        assert_eq!(get("scratch"), 64 * 64 * 16 * 512 * 2 + 64 * 64 * 16 * 4);
+        assert!(step(&cfg, 1, true, true).planes(Phase::Decode, 64).unwrap().iter().all(|p| p.name != "kda.replay"));
+        // Decode carries the bucketed graphs' step header; only a pair carries reduce planes.
+        assert_eq!(get("step_header"), 16);
+        assert!(planes.iter().all(|p| p.name != "partial" && p.name != "sum"));
+        let half = step(&cfg, 2, true, false);
+        for (phase, rows) in [(Phase::Decode, 128u64), (Phase::Prefill, 2752)] {
+            let pair = half.planes(phase, rows).unwrap();
+            for name in ["partial", "sum"] {
+                assert_eq!(pair.iter().find(|p| p.name == name).unwrap().bytes, rows * 4096 * 4, "{name}");
+            }
+        }
+        assert!(one.planes(Phase::Prefill, 2752).unwrap().iter().all(|p| p.name != "step_header"));
+        // Prefill: the chunked KDA core is the widest program scratch; the FP8 quantizer
+        // reads the dense FFN's K of 10240.
+        let unit = one.planes(Phase::Prefill, 2752).unwrap();
+        let scratch = unit.iter().find(|p| p.name == "scratch").unwrap().bytes;
+        assert_eq!(one.projection_scratch(Phase::Prefill), 4096 * 10240 + 4096 * 80 * 4);
+        assert_eq!(scratch, one.kda_prefill_scratch().unwrap().max(one.projection_scratch(Phase::Prefill)));
+        assert_eq!(one.kda_prefill_scratch().unwrap() - one.kda.decode_scratch_bytes(4096).unwrap(),
+            64 * 64 * 128 * 128 * 4);
+        // Totals are the planes, each 256-aligned.
+        assert_eq!(one.unit_bytes(2752).unwrap(), unit.iter().map(|p| align(p.bytes)).sum::<u64>());
     }
 }

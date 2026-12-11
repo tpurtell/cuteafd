@@ -970,7 +970,7 @@ MIMO_LIVE_OPS = frozenset({'norm', 'router_scores', 'expert_input_quant', 'qkv_p
                            'attention', 'o', 'ffn'})
 
 
-MIMO_BMS_KV = frozenset({'i4m', 'i8:i4m'})
+MIMO_BMS_KV = frozenset({'i4m', 'i8:i4m', 'i4mr', 'i8:i4mr'})
 
 
 def mimo_live_manifest_ok(manifest, decode_rows=64):

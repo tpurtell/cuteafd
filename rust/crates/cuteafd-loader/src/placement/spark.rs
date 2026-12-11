@@ -1457,7 +1457,8 @@ mod tests {
                 sample: RuntimeSample { device: 0, total_bytes: 121 << 30, free_bytes: 100 << 30,
                     context_bytes: 1 << 30, module_bytes: 1 << 20, sms: 48,
                     arch: "sm_121".into(), driver: "test".into() },
-                workspace_bytes: 100, pinned_workspace_bytes: 0 } };
+                workspace_bytes: 100, pinned_workspace_bytes: 0 },
+            remote_engram: cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested };
         assignment.validate(&report).unwrap();
         for field in 0..11 {
             let mut invalid = report.clone();

@@ -538,15 +538,26 @@ function tableFor(id, comparedResult = null) {
     const pass = r.partial || r.passes?.[r.passes.length - 1];
     if (!pass) return r.error ? '' : '<p>No scored windows yet</p>';
     const sections = [['decode', pass.verdict, pass.per_window], ['prefill', pass.prefill_verdict, pass.prefill_per_window]];
+    const pairedStatus = (comparison) => {
+      if (comparison.decision == null) return comparison.pass === true ? 'PASS (legacy)' : 'FAIL (legacy)';
+      if (comparison.decision === 'pass' && comparison.pass === true) return 'PASS';
+      if (comparison.pass === false && ['fail', 'inconclusive', 'unqualified'].includes(comparison.decision))
+        return comparison.decision.toUpperCase();
+      return 'UNAVAILABLE';
+    };
+    const pairedPolicy = (comparison) => comparison.paired_policy === 'standard_v2_point_kl_upper95'
+      ? 'Point margins inclusive; KL upper95 strict; top-1 upper95 report-only.'
+      : comparison.paired_policy === 'strict_both_upper95'
+        ? 'Point margins inclusive; both upper95 strict.' : 'Paired policy not recorded';
     const pair = pass.paired;
     const pairedTable = pair?.unavailable ? `<p>Pair unavailable: ${fmt.esc(pair.unavailable)}</p>`
-      : pair?.comparison ? `<h3>Paired decode · ${pair.comparison.pass ? 'PASS' : 'FAIL'}</h3>`
+      : pair?.comparison ? `<h3>Paired decode · path diagnostic: ${pairedStatus(pair.comparison)}</h3><p>${pairedPolicy(pair.comparison)}</p>`
         + tableHtml(['metric', 'delta', 'upper 95%', 'margin'], [
           ['top-1 loss', pair.comparison.top1_loss.toFixed(6), pair.comparison.top1_upper95.toFixed(6), pair.comparison.top1_margin.toFixed(6)],
           ['KL delta (nat)', pair.comparison.kl_delta.toFixed(6), pair.comparison.kl_upper95.toFixed(6), pair.comparison.kl_margin.toFixed(6)]]) : '';
     const prefillPair = pass.paired_prefill;
     const pairedPrefillTable = prefillPair?.unavailable ? `<p>Prefill pair unavailable: ${fmt.esc(prefillPair.unavailable)}</p>`
-      : prefillPair?.comparison ? `<h3>Paired prefill · ${prefillPair.comparison.pass ? 'PASS' : 'FAIL'}</h3>`
+      : prefillPair?.comparison ? `<h3>Paired prefill · path diagnostic: ${pairedStatus(prefillPair.comparison)}</h3><p>${pairedPolicy(prefillPair.comparison)}</p>`
         + tableHtml(['metric', 'delta', 'upper 95%', 'margin'], [
           ['top-1 loss', prefillPair.comparison.top1_loss.toFixed(6), prefillPair.comparison.top1_upper95.toFixed(6), prefillPair.comparison.top1_margin.toFixed(6)],
           ['KL delta (nat)', prefillPair.comparison.kl_delta.toFixed(6), prefillPair.comparison.kl_upper95.toFixed(6), prefillPair.comparison.kl_margin.toFixed(6)]]) : '';

@@ -58,6 +58,7 @@ def ml4_live_decode_programs(
     """
     r = _require_ml4_decode_rows(decode_rows)
     _bootstrap_pinned_sparkinfer()
+    import _dsa_topk_guard
     from b12x.integration.cuteafd import glm_ffn as ffn
     from b12x.integration.cuteafd import glm_indexer as idx
     from b12x.integration.cuteafd import mistral_large4 as ml4
@@ -129,8 +130,14 @@ def ml4_live_decode_programs(
          )),
         (f"index_topk_decode_m{r}_live", "index_topk",
          {"mode": "decode", "max_rows": r, "max_pages": index_pages, "live_rows": True},
-         lambda r=r: idx.compile_glm_index_topk_aot(
-             rope_g, max_rows=r, max_pages=index_pages, mode="decode", live_rows=True
+         lambda r=r: _dsa_topk_guard.guarded_dsa_topk_compile(
+             idx.compile_glm_index_topk_aot,
+             rope_g,
+             stem=f"index_topk_decode_m{r}_live",
+             max_rows=r,
+             max_pages=index_pages,
+             mode="decode",
+             live_rows=True,
          )),
     ]
     variants = []
@@ -201,6 +208,7 @@ def ml4_context_split_live_programs(
     """Zero-waste ``*_live`` context-split Mistral Large 4 decode programs (#310 / #347)."""
     r = _require_ml4_decode_rows(decode_rows)
     _bootstrap_pinned_sparkinfer()
+    import _dsa_topk_guard
     from b12x.integration.cuteafd import context_split as split
     from b12x.integration.cuteafd import mistral_large4 as ml4
 
@@ -210,8 +218,15 @@ def ml4_context_split_live_programs(
     out = [
         (f"scored_index_topk_decode_m{r}_live", "scored_index_topk",
          {"max_rows": r, "max_pages": pages, "mode": "decode", "live_rows": True},
-         lambda r=r: split.compile_scored_index_topk_aot(
-             rope_g, max_rows=r, max_pages=pages, mode="decode", live_rows=True
+         lambda r=r: _dsa_topk_guard.guarded_dsa_topk_compile(
+             split.compile_scored_index_topk_aot,
+             rope_g,
+             stem=f"scored_index_topk_decode_m{r}_live",
+             scored_logical=True,
+             max_rows=r,
+             max_pages=pages,
+             mode="decode",
+             live_rows=True,
          )),
         ("dsa_candidate_merge_live", "dsa_candidate_merge",
          {"topk": g.index_topk, "live_rows": True},
@@ -290,6 +305,7 @@ def ml4_wide_live_decode_programs(
     if r != _shared.WIDE_DECODE_ROWS:
         raise ValueError(f"Mistral Large 4 wide live decode expects {_shared.WIDE_DECODE_ROWS} rows, got {r}")
     _bootstrap_pinned_sparkinfer()
+    import _dsa_topk_guard
     from b12x.integration.cuteafd import glm_indexer as idx
     from b12x.integration.cuteafd import mistral_large4 as ml4
 
@@ -338,8 +354,15 @@ def ml4_wide_live_decode_programs(
          lambda: ml4.compile_layer_norm_aot(width=g.hidden, max_rows=r, eps=g.index_norm_eps, live_rows=True)),
         (f"index_topk_decode_m{r}_live", "index_topk",
          {"mode": "decode", "max_rows": r, "max_pages": index_pages, "live_rows": True},
-         lambda: idx.compile_glm_index_topk_aot(rope_g, max_rows=r, max_pages=index_pages,
-                                                mode="decode", live_rows=True)),
+         lambda: _dsa_topk_guard.guarded_dsa_topk_compile(
+             idx.compile_glm_index_topk_aot,
+             rope_g,
+             stem=f"index_topk_decode_m{r}_live",
+             max_rows=r,
+             max_pages=index_pages,
+             mode="decode",
+             live_rows=True,
+         )),
     ]
     variants = []
     for rope in (True, False):
@@ -415,6 +438,7 @@ def ml4_context_split_wide_live_programs(
         return []
     r = int(wide_rows)
     _bootstrap_pinned_sparkinfer()
+    import _dsa_topk_guard
     from b12x.integration.cuteafd import context_split as split
     from b12x.integration.cuteafd import mistral_large4 as ml4
 
@@ -424,8 +448,16 @@ def ml4_context_split_wide_live_programs(
     out = [
         (f"scored_index_topk_decode_m{r}_live", "scored_index_topk",
          {"max_rows": r, "max_pages": pages, "mode": "decode", "live_rows": True},
-         lambda: split.compile_scored_index_topk_aot(rope_g, max_rows=r, max_pages=pages,
-                                                     mode="decode", live_rows=True)),
+         lambda: _dsa_topk_guard.guarded_dsa_topk_compile(
+             split.compile_scored_index_topk_aot,
+             rope_g,
+             stem=f"scored_index_topk_decode_m{r}_live",
+             scored_logical=True,
+             max_rows=r,
+             max_pages=pages,
+             mode="decode",
+             live_rows=True,
+         )),
     ]
     kv_partials = {True: [], False: []}
     for tag, rope, attention in (("", True, rope_g), ("_nope", False, nope_g)):

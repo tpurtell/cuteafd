@@ -27,27 +27,28 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-import cuteafd_paths  # noqa: E402
 
 
-def _gitdir_from_file(dot_git: Path) -> Path | None:
-    if not dot_git.is_file():
-        return None
-    for line in dot_git.read_text(encoding="utf-8", errors="replace").splitlines():
-        if line.startswith("gitdir:"):
-            return (dot_git.parent / line.partition(":")[2].strip()).resolve()
-    return None
+def load_file(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# Load the helper from the selected checkout, not a module cached by an
+# orchestrator inspecting another checkout (nor the script-only worker copy).
+paths_root = Path(os.environ.get("CUTEAFD_SOURCE_ROOT") or Path(__file__).resolve().parents[2]).expanduser().resolve()
+cuteafd_paths = load_file("comparison_paths", paths_root / "scripts/lib/cuteafd_paths.py")
 
 
 def resolve_source_root(path: Path | str | None = None, env=os.environ) -> Path:
     if path is None and env.get("CUTEAFD_SOURCE_ROOT"):
         return Path(env["CUTEAFD_SOURCE_ROOT"]).expanduser().resolve()
     root = Path(path or Path(__file__).resolve().parents[2]).expanduser().resolve()
-    gitdir = _gitdir_from_file(root / ".git")
-    if gitdir is not None and (gitdir / "gitdir").is_file():
-        worktree_git = (gitdir / (gitdir / "gitdir").read_text(encoding="utf-8").strip()).resolve()
-        if worktree_git.parent.is_dir():
-            return worktree_git.parent
+    worktree = cuteafd_paths.linked_worktree_root(root)
+    if worktree is not None:
+        return worktree
     if path is None and env.get("CUTEAFD_SPARKINFER_SOURCE_DIR"):
         sparkinfer = Path(env["CUTEAFD_SPARKINFER_SOURCE_DIR"]).expanduser().resolve()
         if sparkinfer.name == "sparkinfer" and sparkinfer.parent.name == "third_party" and sparkinfer.parents[1].is_dir():
@@ -118,13 +119,6 @@ ROUTED_GEOMETRIES = ("mimo", "mimop", "mimof", "glm", "glmf", "qwen4",
                      "glm_nvfp4a4", "glmf_nvfp4a4", "qwen4_nvfp4a4", "glmfdense_nvfp4a4",
                      "step5", "step5_nvfp4", "step5_bf16", "minimax_nvfp4a4")
 EXL3_GEOMETRIES = ("dsv4p", "glm", "glmf", "qwen4", "kimik3", "ml4")
-
-
-def load_file(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def sha(data):
@@ -920,6 +914,12 @@ def _export_exl3(extra, output, compute=None):
                 for schedule, schedule_options in package.decode_schedule_variants(geometry, role, profile, rows):
                     recorded_construction(export, output / profile / f"m{rows}-{schedule}", width, experts, rows, bits, "auto", topk,
                            dtype, **{**options, **schedule_options})
+            # FITQ WS A8 prefill siblings (#491), exactly as package_exl3_aot.py exports them;
+            # a baseline package that predates them has no selector.
+            a8 = getattr(package, "fitq_ws_a8_export", None)
+            if a8 is not None and a8(role, profile, codebook, compact, default_options):
+                recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto", topk,
+                       dtype, **{**default_options, "activations": "a8"})
         # Baselines before row-address support must still export ordinary cells.
         if hasattr(package, 'segment_export_options') and 'row_addresses' in inspect.signature(export).parameters:
             options = package.segment_export_options(
@@ -1377,6 +1377,7 @@ def v4_placement_inputs(destination, staging, timeout, workers, previous=None, b
     """Publish compiler-produced planner metadata, never inferred scratch sizes."""
     publisher = load_file("v4_publication_records", ROOT / "scripts/build/export-placement-inputs.py")
     publisher.refuse_current(destination, staging)  # only scripts/dev/land-pr flips current
+    workers = publisher.admit_placement_workers(workers)
     filesystem = load_file("cuteafd_build_filesystem", ROOT / "scripts/build/assert-build-filesystem.py")
     for path in (destination, staging):
         filesystem.check_path(str(path))

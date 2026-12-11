@@ -413,17 +413,19 @@ mod tests {
         for prefill in [
             SparkReplyFormat::Bf16,
             SparkReplyFormat::Nvfp4,
+            SparkReplyFormat::I8,
             SparkReplyFormat::Fp8,
         ] {
             for decode in [
                 SparkReplyFormat::Bf16,
                 SparkReplyFormat::Nvfp4,
+                SparkReplyFormat::I8,
                 SparkReplyFormat::Fp8,
             ] {
                 let policy = ErgoPartialPolicy::from_formats(SparkReplyFormats {
                     prefill: Some(prefill),
                     decode: Some(decode),
-                });
+                }, cuteafd_loader::families::ergo::NativeSparkFormat::Exl3);
                 for (kind, selected) in [
                     (ExpertV2SourceKind::Prefill, prefill),
                     (ExpertV2SourceKind::Decode, decode),
@@ -449,7 +451,7 @@ mod tests {
                     reply.validate_wire(partial, rows)?;
                     assert_eq!(
                         partial.layout(K, H)?.total,
-                        rows * K * selected.row_bytes(H).unwrap()
+                        rows * K * cuteafd_loader::families::ergo::replies::PartialFormat::from(selected).row_bytes(H)
                     );
                     assert_eq!(ExpertProtocolV2Request::decode(&req.encode()?)?, req);
                 }

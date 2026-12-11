@@ -102,6 +102,44 @@ impl Exl3Schedule {
     }
 }
 
+/// Routed FITQ prefill activations of the RTX EXL3 exports (`FITQ_PREFILL`, #491).
+/// `A8` runs the `m<capacity>-a8` FITQ WS A8 fused direct-reduce siblings of the
+/// prefill capacities (above [`Self::DECODE_ROWS`]); decode and verify steps never
+/// exceed those rows, so they always run the A16 exports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Exl3Prefill {
+    #[default]
+    A16,
+    A8,
+}
+
+impl Exl3Prefill {
+    /// The widest decode or verify step (`--decode-rows 128`), the last A16 capacity.
+    pub(crate) const DECODE_ROWS: u32 = 128;
+
+    /// `int8` selects A8 for FITQ checkpoints; other codebooks have no A8 export.
+    pub(crate) fn for_checkpoint(policy: cuteafd_loader::plan::fitq_prefill::Policy,
+        codebook: cuteafd_loader::Exl3Codebook) -> Self {
+        if policy.routed() && codebook == cuteafd_loader::Exl3Codebook::Fitq { Self::A8 } else { Self::A16 }
+    }
+
+    fn a8(self, capacity: u32) -> bool { self == Self::A8 && capacity > Self::DECODE_ROWS }
+
+    /// The export directory a capacity runs.
+    pub(crate) fn directory(self, root: &Path, capacity: u32) -> PathBuf {
+        root.join(if self.a8(capacity) { format!("m{capacity}-a8") } else { format!("m{capacity}") })
+    }
+
+    /// The export at `directory` carries this capacity's activations.
+    pub(crate) fn check_export(self, capacity: u32, manifest: &serde_json::Value) -> Result<()> {
+        let a8 = manifest["activations"].as_str() == Some("a8");
+        ensure!(a8 == self.a8(capacity),
+            "EXL3 m{capacity} export activations ({}) differ from FITQ routed prefill {:?}",
+            if a8 { "a8" } else { "a16" }, self);
+        Ok(())
+    }
+}
+
 /// Frozen at load: all decode widths use the m1 export's reduction geometry.
 /// Capacity and scheduling may differ, but not the products or their grouping.
 #[derive(Debug)]
@@ -246,6 +284,11 @@ struct Manifest {
     segment_geometry: Option<cuteafd_core::spark_executions::Exl3SegmentGeometry>,
     #[serde(default)]
     segment_scratch_regions: Vec<SegmentRegion>,
+    /// Absent for A16; `"a8"` for a FITQ WS A8 fused direct-reduce prefill export.
+    #[serde(default)]
+    activations: Option<String>,
+    #[serde(default)]
+    fitq_ws_a8: Option<super::fitq_ws_a8::Contract>,
 }
 fn default_route_block() -> usize { 8 }
 
@@ -318,8 +361,28 @@ impl Manifest {
     fn is_gated(&self) -> bool {
         self.activation.as_deref() != Some("relu2")
     }
+    /// The FITQ WS A8 scratch contract of an `a8` export, validated against its
+    /// own buffers; `None` for A16.
+    fn fitq_ws_a8(&self) -> Result<Option<&super::fitq_ws_a8::Contract>> {
+        match (self.activations.as_deref(), &self.fitq_ws_a8) {
+            (None | Some("a16"), None) => Ok(None),
+            (Some("a8"), Some(contract)) => {
+                ensure!(self.codebook()? == cuteafd_loader::Exl3Codebook::Fitq && !self.direct
+                    && !self.row_addresses && !self.wire_input()? && self.bits.len() == 2
+                    && self.bits.iter().all(|bits| matches!(bits, 4 | 6)) && self.output_dtype == "fp32",
+                    "FITQ WS A8 export must be a packed-route BF16-input FITQ T4/T6 program with FP32 sums");
+                contract.validate(self.intermediate, self.buffers.get("workspace")
+                    .filter(|buffer| buffer.allocation == "workspace")
+                    .map(|buffer| (buffer.bytes, buffer.zero_on_create, buffer.dtype.as_str())))?;
+                Ok(Some(contract))
+            }
+            (activations, contract) => anyhow::bail!("EXL3 export activations {activations:?} disagree with its \
+                FITQ WS A8 contract (present: {})", contract.is_some()),
+        }
+    }
     fn validate_native_contract(&self) -> Result<()> {
         self.codebook()?;
+        self.fitq_ws_a8()?;
         let legacy = self.descriptor_rows.is_none_or(|rows| rows == 3)
             && self.native_info_version.is_none_or(|version| version == 2);
         let compact = self.descriptor_rows == Some(7) && self.native_info_version == Some(3)
@@ -629,6 +692,8 @@ struct LayerBinding {
     sum: Option<Table>,
     expert_map: CuteafdDeviceBuffer,
     output_slot: Option<usize>,
+    /// FITQ WS A8: the core also writes the token output (per-call binding).
+    core_output_slot: Option<usize>,
     /// The core's FC2 workspace (rotated F16 down outputs) and the layer's
     /// down-projection svh: the partial-reply epilogue's sources.
     fc2: CuteafdDeviceBuffer,
@@ -941,6 +1006,12 @@ impl<'a> Exl3Execution<'a> {
             "EXL3 execution requires resident layers"
         );
         meta.validate_native_contract()?;
+        // The fused direct-reduce owns a zeroed accumulator that every launch
+        // returns to zero: one private zero-on-create allocation per execution
+        // (never a shared or segment arena), driven by the token-sum epilogue.
+        let fitq_ws_a8 = meta.fitq_ws_a8()?.cloned();
+        ensure!(fitq_ws_a8.is_none() || (epilogue == Exl3Epilogue::Sum && matches!(scratch, Scratch::Owned(_))),
+            "FITQ WS A8 exports bind only an owned token-sum execution");
         let device = library.cuda_get_device()?;
         for weight in weights.iter() {
             meta.validate_residency(&weight.layout, cuteafd_core::expert_geometry())?;
@@ -1049,6 +1120,20 @@ impl<'a> Exl3Execution<'a> {
                 weight.buffer("gate_suh").ok(),
             )?;
             let mut pointers = layer_pointers(epilogue, &pointers)?;
+            let mut accum_shift = None;
+            if let Some(contract) = &fitq_ws_a8 {
+                let bound = weight.fitq_ws_a8_bound(library, meta.hidden, &meta.bits)?;
+                accum_shift = Some(super::fitq_ws_a8::accum_shift(meta.intermediate, meta.top_k,
+                    contract.accum_bits, bound)?);
+                pointers.insert("down_svh_ptr".into(), weight.buffer("down_svh")?);
+                if !contract.in_kernel_finalize {
+                    let workspace = *pointers.get("workspace").context("missing FITQ WS A8 workspace")?;
+                    let offset = super::fitq_ws_a8::SUM_INPUT_OFFSET;
+                    pointers.insert("fc2_ptr".into(), CuteafdDeviceBuffer {
+                        ptr: workspace.ptr.cast::<u8>().wrapping_add(offset).cast(),
+                        bytes: workspace.bytes - offset, ..workspace });
+                }
+            }
             let mut values = BTreeMap::from([
                 ("active_m".into(), 1),
                 (
@@ -1064,6 +1149,7 @@ impl<'a> Exl3Execution<'a> {
                     (meta.experts * meta.bits.len()) as i32,
                 ),
             ]);
+            if let Some(shift) = accum_shift { values.insert("accum_shift".into(), shift); }
             for (tier, counts) in weight.layout.projection_counts.iter().enumerate() {
                 // validate_residency matched the export's codebook to this residency's.
                 for (field, source) in tier_weight_sources(weight.layout.codebook, tier) {
@@ -1108,6 +1194,10 @@ impl<'a> Exl3Execution<'a> {
                 fc2: *pointers.get("fc2").context("missing EXL3 FC2 workspace")?,
                 svh: weight.buffer("down_svh")?,
                 local_experts: weight.layout.experts,
+                core_output_slot: if fitq_ws_a8.is_some() {
+                    Some(meta.objects[0].pointer_slots.iter().position(|name| name == "output_ptr")
+                        .context("FITQ WS A8 core lacks its output pointer slot")?)
+                } else { None },
                 output_slot: if epilogue == Exl3Epilogue::Sum {
                     Some(meta.objects[1]
                         .pointer_slots
@@ -1282,6 +1372,7 @@ impl<'a> Exl3Execution<'a> {
             routes.launch(&self.route_pointers, &self.route_bytes, rows as i32, stream)?;
         }
         binding.core.bind(&inputs, rows);
+        if let Some(slot) = binding.core_output_slot { binding.core.pointers[slot] = output.ptr; }
         let output_slot = binding.output_slot.context("EXL3 execution has no weighted sum epilogue")?;
         let sum = binding.sum.as_mut().context("EXL3 execution has no weighted sum epilogue")?;
         sum.bind(&inputs, rows);
@@ -1361,6 +1452,8 @@ impl<'a> Exl3Execution<'a> {
                 "EXL3 input buffer contract mismatch");
         }
         let binding = self.layers.get_mut(layer).context("EXL3 layer is not bound")?;
+        // The fused direct-reduce leaves its accumulator for the finalize.
+        ensure!(binding.core_output_slot.is_none(), "FITQ WS A8 executions launch with their token sum");
         if let Some(decoded) = &self.wire {
             self.modules.owner.wire.as_ref().context("missing retained EXL3 wire decoder")?.decode(inputs[0], decoded.buffer, rows, stream)?;
             inputs[0] = decoded.buffer;

@@ -23,7 +23,6 @@ from safetensors.torch import save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import panel_corpus as pc
-from hy4_flash import prepare_corpus as hy4_flash_corpus
 
 RAW_TRACES_DIR = Path.home() / "Developer/cuteafd/peerswarm.state/caches/builds/long-context-bank/raw_traces"
 
@@ -367,14 +366,16 @@ def test_prepared_loader_order_splits_hashes_and_full_check(tmp_path):
     assert len(pc.load_token_records(dir2, "calibration", contract=contract3, dataset=ds2, full=True)) == 2
 
 
-def test_panel_corpus_two_component_read_matches_frozen_hy4_flash_loader():
+def test_panel_corpus_two_component_read_of_the_frozen_v2_panel():
     base_v2 = _require_snapshot(V2_DIR, V2.revision)
     loaded = pc.read_panel(base_v2, panel_revision=V2.revision)
-    hy4_rows, hy4_prov = hy4_flash_corpus.read_v2(base_v2)
-    assert loaded["dataset"] == hy4_flash_corpus.DATASET
-    assert loaded["agentic_rows"] == hy4_rows
-    assert loaded["agentic_provenance"] == hy4_prov
+    # The dataset pin the frozen Hy4-flash v2 loader recorded (deleted with the legacy pipelines, #451).
+    assert loaded["dataset"] == dict(repo_id="wrldsuksgo2mars/agentic-quant-panel-v2",
+                                     revision="54683731eb01c7c2fa5b801a0888e029a0e1b1c7",
+                                     sha256sums_sha256="23f07f7dbe7b8248a09891b6ae2475371f4653e499a9b8f930e267ff3d5c6d57")
     assert loaded["components"] == ("agentic", "exl3_standard")
+    assert {split: len(rows) for split, rows in loaded["agentic_rows"].items()} == {
+        split: loaded["agentic_provenance"]["splits"][split]["summary"]["records"] for split in pc.SPLITS}
 
 
 # Real traces whose Hy4 tails cover both sides of the tail rule:

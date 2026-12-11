@@ -12,6 +12,21 @@ launch_argv=("$@")
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$repo_root/scripts/lib/release-common.sh"
 source "$repo_root/scripts/lib/cdi-gpus.sh"
+wip_ephemeral_dirs=()
+cleanup_wip_ephemeral_dirs() {
+  local dir
+  if [[ -n "${RELEASE_WIP_ACTIVE_TMP:-}" ]]; then
+    rm -rf "$RELEASE_WIP_ACTIVE_TMP"
+    RELEASE_WIP_ACTIVE_TMP=""
+  fi
+  for dir in ${wip_ephemeral_dirs[@]+"${wip_ephemeral_dirs[@]}"}; do
+    [[ -z "$dir" ]] || rm -rf "$dir"
+  done
+  wip_ephemeral_dirs=()
+}
+trap cleanup_wip_ephemeral_dirs EXIT
+trap 'cleanup_wip_ephemeral_dirs; trap - INT; kill -INT $$' INT
+trap 'cleanup_wip_ephemeral_dirs; trap - TERM; kill -TERM $$' TERM
 # A failed bounded smoke teardown must be resolved before another launch or
 # dry-run preflight can reuse this coordinator/fabric.
 # A marker whose listed containers are all verifiably absent now (a slow
@@ -294,8 +309,12 @@ spark_prefill_reply_format="$(get SPARK_PREFILL_REPLY_FORMAT "")"
 spark_decode_reply_format="$(get SPARK_DECODE_REPLY_FORMAT "")"
 for phase in prefill decode; do
   key="spark_${phase}_reply_format"
-  case "${!key}" in ""|bf16|fp8|nvfp4) ;; *) release_die "SPARK_${phase^^}_REPLY_FORMAT must be bf16, fp8 or nvfp4" ;; esac
+  case "${!key}" in ""|bf16|fp8|nvfp4|i8) ;; *) release_die "SPARK_${phase^^}_REPLY_FORMAT must be bf16, fp8, nvfp4 or i8" ;; esac
 done
+ergo_expert_activations="$(get ERGO_EXPERT_ACTIVATIONS "")"
+case "$ergo_expert_activations" in ""|a4|a8) ;; *) release_die "ERGO_EXPERT_ACTIVATIONS must be a4 or a8" ;; esac
+# The reference transform on compressed partial replies; checked before any container below.
+spark_reply_transform="$(get SPARK_REPLY_TRANSFORM "")"
 attention_plan_rows="$(get ATTENTION_PLAN_ROWS auto)"
 if [[ $attention_plan_rows != auto && ! $attention_plan_rows =~ ^[1-9][0-9]*$ ]]; then
   release_die "ATTENTION_PLAN_ROWS must be auto or a positive integer"
@@ -311,8 +330,14 @@ fi
 if [[ -n $spark_decode_reply_format ]]; then
   shared_env_args+=(-e "CUTEAFD_SPARK_DECODE_REPLY_FORMAT=$spark_decode_reply_format")
 fi
+if [[ -n $spark_reply_transform ]]; then
+  shared_env_args+=(-e "CUTEAFD_SPARK_REPLY_TRANSFORM=$spark_reply_transform")
+fi
 if [[ $attention_plan_rows != auto ]]; then
   shared_env_args+=(-e "CUTEAFD_ATTENTION_PLAN_ROWS=$attention_plan_rows")
+fi
+if [[ -n $ergo_expert_activations ]]; then
+  shared_env_args+=(-e "CUTEAFD_ERGO_EXPERT_ACTIVATIONS=$ergo_expert_activations")
 fi
 if [[ -n "${CUTEAFD_PUSH_SOCKET:-}" ]]; then
   shared_env_args+=(-e "CUTEAFD_PUSH_SOCKET=$CUTEAFD_PUSH_SOCKET")
@@ -339,6 +364,13 @@ if [[ -n $spark_prefill_reply_format ]]; then
 fi
 if [[ -n $spark_decode_reply_format ]]; then
   shared_worker_env_args+=(-e "CUTEAFD_SPARK_DECODE_REPLY_FORMAT=$spark_decode_reply_format")
+fi
+# Ergo Spark expert ranks bind the coordinator's MXFP4 activation programs.
+if [[ -n $ergo_expert_activations ]]; then
+  shared_worker_env_args+=(-e "CUTEAFD_ERGO_EXPERT_ACTIVATIONS=$ergo_expert_activations")
+fi
+if [[ -n $spark_reply_transform ]]; then
+  shared_worker_env_args+=(-e "CUTEAFD_SPARK_REPLY_TRANSFORM=$spark_reply_transform")
 fi
 if [[ -n "${CUTEAFD_PUSH_SOCKET:-}" ]]; then
   shared_worker_env_args+=(-e "CUTEAFD_PUSH_SOCKET=$CUTEAFD_PUSH_SOCKET")
@@ -690,15 +722,18 @@ v41_l2_prefetch="$(get L2_PREFETCH)"
 # tables: a cap that holds every table, rows and scales (about 189 GiB for the official
 # checkpoint), loads them all before readiness, so no row is read from storage again;
 # a smaller cap that holds the scales (about 6 GiB) preloads those alone.
+v41_mapped_scale_preload_gib="$(get MAPPED_SCALE_PRELOAD_GIB 0)"
 v41_engram_warm="$(get ENGRAM_WARM off)"
 case "$v41_engram_warm" in on|off) ;; *) release_die "ENGRAM_WARM must be on or off" ;; esac
 # ENGRAM_PLACEMENT (auto|local|spark; default auto): auto uses Spark RemoteArenas only when
-# local preload leaves Engram bytes un-preloaded and every Spark commits; spark suppresses
-# local preload and refuses ENGRAM_WARM=on (RFC #425 R2 §5).
+# local preload leaves Engram bytes un-preloaded and every Spark commits; spark refuses
+# ENGRAM_WARM=on and nonzero MAPPED_SCALE_PRELOAD_GIB (RFC #425 R2 §5, #1712 I5).
 v41_engram_placement="$(get ENGRAM_PLACEMENT auto)"
 case "$v41_engram_placement" in auto|local|spark) ;; *) release_die "ENGRAM_PLACEMENT must be auto, local or spark" ;; esac
 [[ "$v41_engram_placement" != spark || "$v41_engram_warm" != on ]] ||
   release_die "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"
+[[ "$v41_engram_placement" != spark || "$v41_mapped_scale_preload_gib" =~ ^(0+([.]0*)?|[.]0+)$ ]] ||
+  release_die "ENGRAM_PLACEMENT=spark cannot be combined with nonzero MAPPED_SCALE_PRELOAD_GIB ($v41_mapped_scale_preload_gib); set MAPPED_SCALE_PRELOAD_GIB=0"
 [[ "$v41_engram_placement" != spark || "$SPARK_COUNT" -gt 0 ]] ||
   release_die "ENGRAM_PLACEMENT=spark requires at least one Spark rank"
 case "$RTX_GPUS" in auto|1|2) ;; *) release_die "RTX_GPUS must be auto, 1, or 2" ;; esac
@@ -801,9 +836,17 @@ if [[ -n "$wip_slot" ]]; then
   # falls back to when no container (running or stopped) names its /wip mount.
   wip_remote_wip_root="$(release_remote_wip_root)" || exit 2
   wip_remote_root_default="$(release_remote_cache_root)/builds/$(release_remote_wip_rel)" || exit 2
-  wip_layout="$(cuteafd_cache_root)/wip-run/$WIP_LAYOUT_SLOT"
   release_ensure_dev_image "$COORDINATOR_DOCKER_INFERENCE"
-  release_stage_wip_layout "$wip_coordinator_container" "$wip_slot" coordinator "$wip_layout"
+  if ((dry_run)); then
+    # Dry-run never mutates caches/wip-run/: stage into a private temp dir removed on EXIT.
+    release_stage_wip_ephemeral "$wip_coordinator_container" "$wip_slot" coordinator
+    wip_layout="$RELEASE_WIP_LAYOUT"
+    wip_ephemeral_dirs+=("$wip_layout")
+  else
+    wip_layout_base="$(cuteafd_cache_root)/wip-run/$WIP_LAYOUT_SLOT"
+    release_stage_wip_layout "$wip_coordinator_container" "$wip_slot" coordinator "$wip_layout_base"
+    wip_layout="$RELEASE_WIP_LAYOUT"
+  fi
   engine_commit="wip-$wip_slot-$(sha256sum "$wip_layout/lib/libcuteafd_native.so" | cut -c1-12)"
 else
   engine_commit="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$COORDINATOR_DOCKER_INFERENCE")"
@@ -817,7 +860,9 @@ case "${PREFILL_PACKING:-}" in
   *) release_die "PREFILL_PACKING must be unrestricted or exact" ;;
 esac
 # Select and admit the count before touching any serving container or Spark.
-count_args=(--available-sparks "$RELEASE_AVAILABLE_SPARKS" --mapped-scale-preload-gib "$(get MAPPED_SCALE_PRELOAD_GIB 0)")
+count_args=(--available-sparks "$RELEASE_AVAILABLE_SPARKS" --mapped-scale-preload-gib "$v41_mapped_scale_preload_gib")
+[[ "${v41_host_cache_placement:-auto}" == auto ]] || count_args+=(--host-cache-placement "$v41_host_cache_placement")
+[[ "${v41_engram_placement:-auto}" == auto ]] || count_args+=(--engram-placement "$v41_engram_placement")
 # Pass loader-resolved values: the planner's plain config parser does not parse
 # shell quoting/comments or supply the loader's default Spark inventory.
 count_config_text="$(printf '%s=%s\n' TP2_DSPARK_EXPERTS "$TP2_DSPARK_EXPERTS" SPECULATOR "$SPECULATOR" EXPERT_USAGE "$(get EXPERT_USAGE on)"
@@ -937,9 +982,8 @@ expert_capacity="$(release_v41_expert_capacity "$PREFILL_BATCH_TOKENS")" ||
   release_die "cannot resolve expert row capacity"
 mapfile -t hosts < <(release_spark_values HOST)
 mapfile -t lanes < <(release_spark_values LANE_A)
-for i in "${spark_worker_ranks[@]}"; do
-  host="${hosts[$i]}"
-  spark_manifest="$(release_ssh -o ConnectTimeout=10 "$host" bash -s -- "$SPARK_EXPERT_DOCKER_INFERENCE" "$engine_commit" "$sparkinfer_commit" "$snapshot_rel" "$host" "${wip_slot:-__none__}" "${wip_spark_container:-__none__}" "${WIP_LAYOUT_SLOT:-__none__}" "${wip_remote_wip_root:-__default__}" "${WIP_INSTANCE:-__none__}" "$namespace_root" "$hf_home" "$(release_remote_cache_root)" <<'REMOTE'
+declare -A v41_spark_wip_layout_slot=()
+v41_spark_preflight_script="$(declare -f release_wip_tree_digest release_publish_wip_layout; cat <<'REMOTE'
 set -euo pipefail
 image="$1"; engine="$2"; sparkinfer="$3"; snapshot_rel="$4"; host="$5"
 wip_slot="${6:-__none__}"
@@ -950,6 +994,7 @@ namespace_root="${11:-/mnt/sparknest}"
 hf_home="${12:?missing HF_HOME}"
 # This Spark's canonical cache root, expanded from its own $HOME by the ssh login shell.
 cache_root="${13:?missing remote cache root}"
+dry_run_mode="${14:-0}"
 [[ "$wip_instance_arg" != __none__ ]] || wip_instance_arg=
 [[ "$wip_root_arg" != __default__ ]] || wip_root_arg="$cache_root/builds/wip${wip_instance_arg:+-$wip_instance_arg}"
 wip_cp() { # slot files come from the container when it exists, else from the WIP root
@@ -958,7 +1003,7 @@ wip_cp() { # slot files come from the container when it exists, else from the WI
 }
 # Every failure names the host and the check: this block runs over SSH, so a
 # bare nonzero exit would otherwise surface as an unexplained transport error.
-# Diagnostics go to stderr; stdout stays empty on success.
+# Diagnostics go to stderr; stdout carries only WIP_STAGED_LAYOUT_SLOT when staging.
 die() { echo "spark preflight on $host: $*" >&2; exit 1; }
 docker info >/dev/null 2>&1 || die "the Docker daemon is unavailable"
 if ! docker image inspect "$image" >/dev/null 2>&1; then
@@ -982,31 +1027,62 @@ if find "$hf_home/$snapshot_rel" -xtype l -print -quit | grep -q .; then
   die "model snapshot has dangling links: $snapshot_rel"
 fi
 if [[ "$wip_slot" != __none__ ]]; then
-  layout="$cache_root/wip-run/$wip_layout_slot"
-  rm -rf "$layout.tmp" && mkdir -p "$layout.tmp/raw"
-  wip_cp "slots/$wip_slot/spark-expert/workspace/.cuteafd-wip/." "$layout.tmp/raw/" ||
+  if [[ "$dry_run_mode" == 1 ]]; then
+    # Dry-run verifies into a private ephemeral temp dir and never touches $cache_root/wip-run/.
+    tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/cuteafd-wip-dryrun-XXXXXX")"
+  else
+    layout_base="$cache_root/wip-run/$wip_layout_slot"
+    parent="$(dirname "$layout_base")"
+    base="$(basename "$layout_base")"
+    mkdir -p "$parent"
+    tmp_dir="$(mktemp -d --suffix=.tmp "$parent/.${base}.stage-XXXXXX")"
+  fi
+  chmod 0755 "$tmp_dir"
+  trap '[[ -z "${tmp_dir:-}" ]] || rm -rf "$tmp_dir"' EXIT
+  raw="$tmp_dir/.raw"
+  mkdir -p "$raw" "$tmp_dir/bin" "$tmp_dir/lib" "$tmp_dir/share"
+  wip_cp "slots/$wip_slot/spark-expert/workspace/.cuteafd-wip/." "$raw/" ||
     die "WIP slot $wip_slot has no spark-expert artifacts in $wip_spark_container or $wip_root_arg"
-  wip_cp "slots/$wip_slot/spark-expert/workspace/docker/release-entrypoint.sh" "$layout.tmp/raw/"
-  mkdir -p "$layout.tmp/bin" "$layout.tmp/lib" "$layout.tmp/share"
-  mv "$layout.tmp/raw/cuteafd" "$layout.tmp/bin/cuteafd"
-  mv "$layout.tmp/raw/libcuteafd_native.so" "$layout.tmp/lib/"
-  if [[ -d "$layout.tmp/raw/bin-variants" ]]; then cp -a "$layout.tmp/raw/bin-variants/." "$layout.tmp/bin/"; rm -rf "$layout.tmp/raw/bin-variants"; fi
-  if [[ -d "$layout.tmp/raw/lib-variants" ]]; then cp -a "$layout.tmp/raw/lib-variants/." "$layout.tmp/lib/"; rm -rf "$layout.tmp/raw/lib-variants"; fi
-  [[ ! -d "$layout.tmp/raw/exl3" ]] || mv "$layout.tmp/raw/exl3" "$layout.tmp/lib/exl3"
-  mv "$layout.tmp/raw/"* "$layout.tmp/share/"
-  mkdir -p "$layout.tmp/source/third_party" "$layout.tmp/source/scripts/build"
+  wip_cp "slots/$wip_slot/spark-expert/workspace/docker/release-entrypoint.sh" "$raw/" ||
+    die "WIP slot $wip_slot lacks docker/release-entrypoint.sh"
+  mv "$raw/cuteafd" "$tmp_dir/bin/cuteafd"
+  mv "$raw/libcuteafd_native.so" "$tmp_dir/lib/"
+  if [[ -d "$raw/bin-variants" ]]; then cp -a "$raw/bin-variants/." "$tmp_dir/bin/"; rm -rf "$raw/bin-variants"; fi
+  if [[ -d "$raw/lib-variants" ]]; then cp -a "$raw/lib-variants/." "$tmp_dir/lib/"; rm -rf "$raw/lib-variants"; fi
+  [[ ! -d "$raw/exl3" ]] || mv "$raw/exl3" "$tmp_dir/lib/exl3"
+  [[ ! -d "$raw/fp8" ]] || mv "$raw/fp8" "$tmp_dir/lib/fp8"
+  mv "$raw/"* "$tmp_dir/share/"
+  mkdir -p "$tmp_dir/source/third_party" "$tmp_dir/source/scripts/build"
   slot_source="slots/$wip_slot/spark-expert/workspace"
-  wip_cp "$slot_source/third_party/sparkinfer" "$layout.tmp/source/third_party/"
-  wip_cp "$slot_source/third_party/sparkinfer.lock.json" "$layout.tmp/source/third_party/"
-  wip_cp "$slot_source/scripts/build/verify-sparkinfer-source.py" "$layout.tmp/source/scripts/build/"
-  python3 "$layout.tmp/source/scripts/build/verify-sparkinfer-source.py" \
-    --source "$layout.tmp/source/third_party/sparkinfer" --lock "$layout.tmp/source/third_party/sparkinfer.lock.json" >&2 || die "slot SparkInfer verification failed"
-  rm -rf "$layout.tmp/raw" "$layout" && mv "$layout.tmp" "$layout"
+  wip_cp "$slot_source/third_party/sparkinfer" "$tmp_dir/source/third_party/"
+  wip_cp "$slot_source/third_party/sparkinfer.lock.json" "$tmp_dir/source/third_party/"
+  wip_cp "$slot_source/scripts/build/verify-sparkinfer-source.py" "$tmp_dir/source/scripts/build/"
+  PYTHONDONTWRITEBYTECODE=1 python3 "$tmp_dir/source/scripts/build/verify-sparkinfer-source.py" \
+    --source "$tmp_dir/source/third_party/sparkinfer" --lock "$tmp_dir/source/third_party/sparkinfer.lock.json" >&2 || die "slot SparkInfer verification failed"
+  rm -rf "$raw"
+  if [[ "$dry_run_mode" != 1 ]]; then
+    digest="$(release_wip_tree_digest "$tmp_dir")" || die "failed to hash staged WIP layout"
+    target="${layout_base}@${digest}"
+    release_publish_wip_layout "$tmp_dir" "$target" "$digest" || die "failed to publish staged WIP layout $target"
+    tmp_dir=""
+    printf 'WIP_STAGED_LAYOUT_SLOT=%s\n' "${wip_layout_slot}@${digest}"
+  fi
 fi
-
 REMOTE
-)" || release_die "Spark host preflight failed on $host (see the messages above)"
-
+)"
+for i in "${spark_worker_ranks[@]}"; do
+  host="${hosts[$i]}"
+  spark_manifest="$(release_ssh -o ConnectTimeout=10 "$host" bash -s -- "$SPARK_EXPERT_DOCKER_INFERENCE" "$engine_commit" "$sparkinfer_commit" "$snapshot_rel" "$host" "${wip_slot:-__none__}" "${wip_spark_container:-__none__}" "${WIP_LAYOUT_SLOT:-__none__}" "${wip_remote_wip_root:-__default__}" "${WIP_INSTANCE:-__none__}" "$namespace_root" "$hf_home" "$(release_remote_cache_root)" "$dry_run" <<<"$v41_spark_preflight_script")" || release_die "Spark host preflight failed on $host (see the messages above)"
+  if [[ -n "$wip_slot" && "$dry_run" == 0 ]]; then
+    mapfile -t staged_receipts < <(printf '%s\n' "$spark_manifest" | sed -n 's/^WIP_STAGED_LAYOUT_SLOT=//p')
+    ((${#staged_receipts[@]} == 1)) ||
+      release_die "Spark host preflight on $host did not report a single WIP_STAGED_LAYOUT_SLOT receipt for slot $wip_slot (got ${#staged_receipts[@]})"
+    staged_slot="${staged_receipts[0]}"
+    staged_suffix="${staged_slot#"${WIP_LAYOUT_SLOT}@"}"
+    [[ "$staged_slot" == "${WIP_LAYOUT_SLOT}@"* && "$staged_suffix" =~ ^[0-9a-f]{16}$ ]] ||
+      release_die "unexpected Spark staged layout from $host: $staged_slot"
+    v41_spark_wip_layout_slot[$i]="$staged_slot"
+  fi
 done
 
 # A native Spark TP other than TP4 needs the matching SM121 expert role baked
@@ -1140,6 +1216,7 @@ for i in "${spark_worker_ranks[@]}"; do
 done
 
 cleanup() {
+  cleanup_wip_ephemeral_dirs
   docker rm -f "$coordinator" >/dev/null 2>&1 || true
   for i in "${spark_worker_ranks[@]}"; do release_ssh "${hosts[$i]}" "docker rm -f '${spark_prefix}-${hosts[$i]}-${EXPERT_PORT}' >/dev/null 2>&1 || true" || true; done
 }
@@ -1272,6 +1349,25 @@ docker run -d "${RELEASE_SERVING_ARGS[@]}" --name "$coordinator" --restart no "$
   "${namespace_mount_args[@]}" "$COORDINATOR_DOCKER_INFERENCE" ${profile_wrapper[@]+"${profile_wrapper[@]}"} cuteafd "${graph_policy_args[@]}" "${args[@]}" >/dev/null
 }
 deadline=$((SECONDS + ${CUTEAFD_RELEASE_READY_TIMEOUT_SECONDS:-900}))
+if [[ -n "${CUTEAFD_TEST_POST_PROBE_BARRIER_DIR:-}" ]]; then
+  _barrier_dir="$CUTEAFD_TEST_POST_PROBE_BARRIER_DIR"
+  [[ -d "$_barrier_dir" && ! -L "$_barrier_dir" && -O "$_barrier_dir" ]] ||
+    release_die "CUTEAFD_TEST_POST_PROBE_BARRIER_DIR must be an owned non-symlink directory"
+  [[ "$(stat -c '%a' "$_barrier_dir" 2>/dev/null || true)" == "700" ]] ||
+    release_die "CUTEAFD_TEST_POST_PROBE_BARRIER_DIR must have mode 0700"
+  [[ ! -L "$_barrier_dir/ready" ]] || release_die "post-probe barrier ready path must not be a symlink"
+  printf '%s\n' "$$" > "$_barrier_dir/.ready.$$"
+  mv -f "$_barrier_dir/.ready.$$" "$_barrier_dir/ready"
+  echo "== waiting for post-probe barrier acknowledgment =="
+  while true; do
+    [[ ! -L "$_barrier_dir/ack" ]] || release_die "post-probe barrier ack path must not be a symlink"
+    [[ ! -f "$_barrier_dir/ack" ]] || break
+    ((SECONDS < deadline)) || release_die "post-probe barrier acknowledgment timed out"
+    sleep 0.1
+  done
+  [[ "$(cat "$_barrier_dir/ack" 2>/dev/null || true)" == "ok" ]] ||
+    release_die "post-probe barrier aborted by caller"
+fi
 echo "== starting native Spark experts =="
 pids=()
 for i in "${spark_worker_ranks[@]}"; do
@@ -1279,7 +1375,13 @@ for i in "${spark_worker_ranks[@]}"; do
   # ssh joins its arguments into one remote command line, which drops empty
   # arguments and shifts every later position; quote each one explicitly.
   worker_budget="$(release_spark_role_budget "$count_plan" "$i")" || exit 1
-  remote_args=("$SPARK_EXPERT_DOCKER_INFERENCE" "$remote" "$i" "$worker_budget" "$EXPERT_PORT" "$snapshot_rel" "$fingerprint" "$spark_expert_world" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${RUST_LOG:-info}" "${WIP_LAYOUT_SLOT:-${wip_slot:-__none__}}")
+  v41_worker_layout_slot="__none__"
+  if [[ -n "$wip_slot" ]]; then
+    v41_worker_layout_slot="${v41_spark_wip_layout_slot[$i]:-}"
+    [[ -n "$v41_worker_layout_slot" ]] ||
+      release_die "missing staged WIP layout receipt for Spark rank $i ($host)"
+  fi
+  remote_args=("$SPARK_EXPERT_DOCKER_INFERENCE" "$remote" "$i" "$worker_budget" "$EXPERT_PORT" "$snapshot_rel" "$fingerprint" "$spark_expert_world" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${RUST_LOG:-info}" "$v41_worker_layout_slot")
   worker_encoder_rank=-1
   for vision_rank in "${spark_vision_ranks[@]}"; do
     [[ "$vision_rank" != "$i" ]] || worker_encoder_rank="$i"
@@ -1321,7 +1423,11 @@ wip_args=()
 if [[ "$wip_slot" != __none__ ]]; then
   # This Spark's canonical cache root, expanded from its own $HOME by the ssh login shell.
   layout="${CUTEAFD_REMOTE_CACHE_ROOT:?missing remote cache root}/wip-run/$wip_layout_slot"
-  wip_args=(-v "$layout/bin:/opt/cuteafd/bin:ro" -v "$layout/lib:/opt/cuteafd/lib:ro"
+  wip_leaf="${wip_layout_slot##*/}"
+  wip_serving_instance="${wip_leaf#serve-}"
+  wip_serving_instance="${wip_serving_instance%%@*}"
+  wip_args=(--label "io.cuteafd.serving.instance=$wip_serving_instance"
+    -v "$layout/bin:/opt/cuteafd/bin:ro" -v "$layout/lib:/opt/cuteafd/lib:ro"
     -v "$layout/share:/opt/cuteafd/share:ro"
     -v "$layout/source:/source:ro" -e PYTHONPATH=/source/third_party/sparkinfer
     -e "PATH=/opt/cuteafd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -1385,7 +1491,7 @@ until curl -fsS "$api_url/health" >/dev/null 2>&1 &&
   ((SECONDS < deadline)) || { docker logs --tail 200 "$coordinator" >&2 || true; release_die "native API did not become ready"; }
   sleep 1
 done
-trap - EXIT
+trap cleanup_wip_ephemeral_dirs EXIT
 echo "CUTEAFD native API is ready at $api_url/v1/"
 if ((console_supported)); then release_print_console_link "http://$(hostname):${ADDR##*:}"; fi
 echo "  API model: $RELEASE_NATIVE_API_MODEL_ID"
@@ -1443,6 +1549,14 @@ generic_worker_mounts=("${RELEASE_HUB_MOUNTS[@]}")
 # Family, the serving command and the layers with routed experts.
 described="$(python3 "$repo_root/scripts/lib/checkpoint-family.py" "$root/snapshots/$revision/$selected_config")" || exit 2
 read -r detected model_type first_layer last_layer <<<"$described"
+[[ "$detected" == ergo || "$(get SPARK_PREFILL_REPLY_FORMAT)" != i8 && "$(get SPARK_DECODE_REPLY_FORMAT)" != i8 ]] ||
+  release_die "SPARK_PREFILL_REPLY_FORMAT / SPARK_DECODE_REPLY_FORMAT = i8 is an Ergo reply format"
+# Only off until the referenced reply kernels are bound (docs/options.md).
+case "$(get SPARK_REPLY_TRANSFORM "")" in
+  ""|off) ;;
+  mean|svd) release_die "SPARK_REPLY_TRANSFORM=$(get SPARK_REPLY_TRANSFORM) is refused: the reply-transform kernels are not bound in this build; leave it off" ;;
+  *) release_die "SPARK_REPLY_TRANSFORM must be off, mean or svd" ;;
+esac
 [[ -z "$family" || "$family" == "$detected" ]] ||
   { echo "--family $family does not match the checkpoint ($detected, model_type $model_type)" >&2; exit 2; }
 family="$detected"
@@ -1471,6 +1585,7 @@ release_reject_kv_kinds "$family" "$checkpoint_family"
 # Muse's drafter cache is validated whether or not this launch drafts (SPECULATOR=off still
 # refuses a bad DRAFT_KV_CACHE); it is forwarded only when the DFlash2 drafter is served.
 [[ "$family" != muse_spark ]] || release_kv_cache muse_draft_kv DRAFT_KV_CACHE
+[[ "$family" != qwen4_moe ]] || release_kv_cache qwen4_draft_kv DRAFT_KV_CACHE
 # Refuse retired GLM/ML4 keys before handling their values or staging anything.
 if [[ "$family" == glm5 ]]; then
   for key in CHAT_TEMPLATE_FROM EXPERT_INPUT RTX_EXPERT_PEER PREFILL_BATCH_TOKENS; do
@@ -1653,9 +1768,9 @@ if [[ "$family" == qwen4_moe ]]; then
 fi
 coordinator_image="$(get COORDINATOR_DOCKER_INFERENCE)"
 # --wip SLOT serves a ./wip.sh slot: the development images run its artifacts, staged from
-# the WIP containers into a release-shaped /opt/cuteafd layout per host (as ./run.sh --wip
-# does for DeepSeek V4.1).
-wip_layout="" wip_mount_args=() wip_worker_args=""
+# the WIP containers into an immutable release-shaped /opt/cuteafd layout per host (as ./run.sh --wip
+# does for DeepSeek V4.1). --dry-run stages into a private ephemeral temp dir instead of wip-run/.
+wip_layout="" wip_mount_args=()
 if [[ -n "$wip_slot" ]]; then
   [[ "$wip_slot" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || { echo "invalid WIP slot name: $wip_slot" >&2; exit 2; }
   WIP_INSTANCE="${WIP_INSTANCE:-$(get WIP_INSTANCE)}"
@@ -1673,20 +1788,21 @@ if [[ -n "$wip_slot" ]]; then
   wip_remote_root_default="$(release_remote_cache_root)/builds/$(release_remote_wip_rel)" || exit 2
   coordinator_image="$(get COORDINATOR_DOCKER_DEV cuteafd-coordinator-dev)"
   release_ensure_dev_image "$coordinator_image"
-  wip_layout="$(cuteafd_cache_root)/wip-run/$WIP_LAYOUT_SLOT"
-  release_stage_wip_layout "$wip_coordinator_container" "$wip_slot" coordinator "$wip_layout"
+  if ((dry_run)); then
+    release_stage_wip_ephemeral "$wip_coordinator_container" "$wip_slot" coordinator
+    wip_layout="$RELEASE_WIP_LAYOUT"
+    wip_ephemeral_dirs+=("$wip_layout")
+  else
+    wip_layout_base="$(cuteafd_cache_root)/wip-run/$WIP_LAYOUT_SLOT"
+    release_stage_wip_layout "$wip_coordinator_container" "$wip_slot" coordinator "$wip_layout_base"
+    wip_layout="$RELEASE_WIP_LAYOUT"
+  fi
   wip_mount_args=(-v "$wip_layout/bin:/opt/cuteafd/bin:ro" -v "$wip_layout/lib:/opt/cuteafd/lib:ro"
     -v "$wip_layout/share:/opt/cuteafd/share:ro"
     -v "$wip_layout/source:/source:ro" -e PYTHONPATH=/source/third_party/sparkinfer
     -e "PATH=/opt/cuteafd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     -e CUTEAFD_NATIVE_LIB=/opt/cuteafd/lib/libcuteafd_native.so
     --entrypoint /opt/cuteafd/share/release-entrypoint.sh)
-  wip_worker_args="-v $(release_remote_cache_root)/wip-run/$WIP_LAYOUT_SLOT/bin:/opt/cuteafd/bin:ro \
-    -v $(release_remote_cache_root)/wip-run/$WIP_LAYOUT_SLOT/lib:/opt/cuteafd/lib:ro \
-    -v $(release_remote_cache_root)/wip-run/$WIP_LAYOUT_SLOT/share:/opt/cuteafd/share:ro \
-    -v $(release_remote_cache_root)/wip-run/$WIP_LAYOUT_SLOT/source:/source:ro -e PYTHONPATH=/source/third_party/sparkinfer \
-    -e PATH=/opt/cuteafd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    -e CUTEAFD_NATIVE_LIB=/opt/cuteafd/lib/libcuteafd_native.so --entrypoint /opt/cuteafd/share/release-entrypoint.sh"
 fi
 # Any non-default P3-D record is validated by the actual Rust resolver before
 # restart. The registry supplies defaults; this does not duplicate the serving gate.
@@ -1710,6 +1826,16 @@ if [[ -n "$p3_check_phase" ]]; then
       p3_candidate=1
     fi
   done < <(family_kv_caches "$family" "$checkpoint_family")
+  # Mini's explicit BMS opt-in needs the real launch tuple before any
+  # restart. Plain P3-D record checks remain unchanged.
+  if [[ "$family" == inkling2_mini ]]; then
+    release_kv_cache mini_p3_kv GQA_KV_CACHE
+    if [[ "$mini_p3_kv" == i4m || "$mini_p3_kv" == i8:i4m ]]; then
+      for key in DECODE_ROWS DECODE_GRAPHS PREFILL_ROWS PREFILL_WAVES VISION HOST_CACHE_BYTES; do
+        [[ -z "$(get "$key")" ]] || p3_check_settings+=("$key=$(get "$key")")
+      done
+    fi
+  fi
   if ((p3_check_rtx_needed)); then
     p3_qwen_rtx="$(get RTX_GPUS auto)"
     p3_qwen_split="$(get COORDINATOR_SPLIT auto)"
@@ -1730,6 +1856,9 @@ if ((p3_candidate)); then
   kv_check_config="$(mktemp "$kv_check_dir/${p3_check_phase}-kv-check-XXXXXX.config")"
   printf '%s\n' "${p3_check_settings[@]}" >"$kv_check_config"
   p3_check_speculator=off
+  if [[ "$family" == inkling2_mini && ( "$mini_p3_kv" == i4m || "$mini_p3_kv" == i8:i4m ) ]]; then
+    p3_check_speculator="$(get SPECULATOR auto)"
+  fi
   if [[ "$family" == qwen3_5 && "$(get SPECULATOR)" == mtp ]]; then p3_check_speculator=mtp; fi
   kv_check_rc=0
   docker run --rm --network none -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" \
@@ -1841,6 +1970,8 @@ if [[ "$family" == ernie55_flash && ( -z "$speculator" || "$speculator" == auto 
     speculator=dspark
   fi
 fi
+# Ergo drafts only on request (SPECULATOR=dspark) until hardware qualification (#530);
+# the default flip is the one value on the next line: off -> dspark.
 if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
 if [[ "$family" == inkling2_mini && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dflash2; fi
 if [[ "$family" == lfm3 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
@@ -1863,6 +1994,7 @@ default_drafter=""
 [[ "$family" != muse_spark ]] || default_drafter=nvidia/Muse-Spark-Open-816B-A42B-DFlash2
 [[ "$family" != inkling2_mini ]] || default_drafter=incoai/Inkling-2-Mini-DFlash2
 [[ "$family" != qwen4_moe ]] || default_drafter=RadixArk/Qwen4-35B-A3B-Dflash2
+[[ "$family:$speculator" != ergo:dspark ]] || default_drafter=Amazon-FMR/Ergo-dspark
 
 if [[ -z "$speculator" ]]; then
   speculator=off
@@ -1909,7 +2041,7 @@ case "$family:$speculator" in
   qwen4:mtp|qwen4:auto|qwen4_moe:mtp|qwen4_moe:auto|qwen4_moe:dflash2) ;;
   glm5:dspark) [[ "$checkpoint_family" == mistral_large4 ]] ||
     { echo "SPECULATOR=dspark does not apply to $family" >&2; exit 2; } ;; # The MTP layer's experts stay local even with Spark backbone experts.
-  *:off|qwen3_5:dspark|qwen3_5:mtp|glm5:dflash2|glm5_flash:dflash2|glm5_flash:dspark|mimo_v2:dflash2|mimo_v2:mtp|kimi_k3:dflash2|kimi_k3:dspark|step5:mtp|muse_spark:dflash2|deepseek_v4:dspark) ;;
+  *:off|ergo:dspark|qwen3_5:dspark|qwen3_5:mtp|glm5:dflash2|glm5_flash:dflash2|glm5_flash:dspark|mimo_v2:dflash2|mimo_v2:mtp|kimi_k3:dflash2|kimi_k3:dspark|step5:mtp|muse_spark:dflash2|deepseek_v4:dspark) ;;
   *) echo "SPECULATOR=$speculator does not apply to $family" >&2; exit 2 ;;
 esac
 draft_args=()
@@ -1938,6 +2070,19 @@ if [[ "$family" == ernie55_flash && "$coordinator_gpu_count" == auto && "$explic
   if ((ranks == 0)); then coordinator_gpu_count=2; else coordinator_gpu_count=1; fi
 fi
 release_resolve_coordinator_gpus "$explicit_coordinator_gpus" "$coordinator_gpu_count"
+# With the coordinator cards resolved: Qwen4 MoE's qualified layouts (one or two RTX coordinators, no Spark
+# experts) default to their fastest drafter by delivered tokens, the external DFlash2 (#551; on 2 RTX it
+# drafts beside the head on the first card). It takes no BMS KV pages, so BMS and Spark-expert layouts
+# keep the planner's automatic choice. The count is the coordinators that serve: two resolved
+# cards serve as two whole-layer owners unless COORDINATOR_SPLIT=off keeps the first alone.
+qwen4_moe_coordinators=1
+[[ ${#RELEASE_COORDINATOR_GPU_INDICES[@]} -lt 2 || "$split" == off ]] || qwen4_moe_coordinators=2
+if [[ "$family" == qwen4_moe && "$speculator" == auto && "$ranks" == 0 && "$kv_cache" != *i4m* ]]; then
+  speculator=dflash2
+  echo "note: Qwen4 MoE on $qwen4_moe_coordinators RTX with no Spark experts drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it" >&2
+fi
+[[ "$family:$speculator" != qwen4_moe:dflash2 || "$kv_cache" != *i4m* ]] ||
+  release_die "SPECULATOR=dflash2 needs Qwen4 MoE without BMS GQA_KV_CACHE; use SPECULATOR=mtp or off"
 # Check KEY=VALUE records this build may not serve with the launch plan's own Rust resolver
 # (the settings-only plan, the records in --config, --speculator off unless the caller sets
 # RELEASE_KV_CHECK_SPECULATOR) now, before --restart stops any service; a refusal names the
@@ -2121,6 +2266,9 @@ case "$speculator" in
       if [[ -z "$draft_revision" && $family:$speculator == qwen3_5:dspark && $drafter == RadixArk/Qwen3.8-27B-DSpark ]]; then
         draft_revision=85ef153be924f17ce4bf62726954eeaa4a73e854
       fi
+      if [[ -z "$draft_revision" && $family:$speculator == ergo:dspark && $drafter == Amazon-FMR/Ergo-dspark ]]; then
+        draft_revision=dd6ea892381880c614a3b6167efb37ebd6dc781f
+      fi
       draft_snapshot="$(snapshot_of "$drafter" "$draft_revision")" ||
         { [[ -z "$default_drafter" ]] || echo "download it (hf download $drafter) or set SPECULATOR=off" >&2; exit 1; }
       draft_args=(--draft "$draft_snapshot")
@@ -2136,6 +2284,22 @@ case "$speculator" in
   mtp)
     [[ "$family" == mimo_v2 || "$family" == qwen4 || "$family" == qwen4_moe ]] || family_args+=(--mtp "$(get SPECULATOR_DEPTH "$mtp_depth")") ;;
 esac
+qwen4_warm_prefix=off
+if [[ "$family" == qwen4_moe ]]; then
+  qwen4_warm_prefix="$(get QWEN4_MOE_PREFIX_DRAFT off)"
+  case "$qwen4_warm_prefix" in
+    on)
+      [[ "$speculator" == dflash2 ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires SPECULATOR=dflash2"
+      [[ "$qwen4_moe_coordinators" == 1 ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires one RTX coordinator"
+      family_args+=(--qwen4-moe-prefix-draft)
+      ;;
+    off) ;;
+    *) release_die "QWEN4_MOE_PREFIX_DRAFT must be on or off" ;;
+  esac
+  if [[ "$speculator" == dflash2 ]]; then
+    draft_args+=(--draft-kv-cache "$qwen4_draft_kv")
+  fi
+fi
 draft_model_args=${#draft_args[@]}
 draft_context_window="$(get DRAFT_CONTEXT_WINDOW 0)"
 [[ "$draft_context_window" =~ ^[0-9]+$ ]] || release_die "DRAFT_CONTEXT_WINDOW must be a nonnegative integer"
@@ -2199,7 +2363,7 @@ case $family in
 esac
 # The shared-scheduler families plan PREFIX_CACHE_MARK_MIB below; serve the same budget.
 case $family in
-  minimax_m3|inkling2|inkling2_mini|hy4_flash|ernie55_flash|lfm3|ergo)
+  minimax_m3|inkling2|inkling2_mini|hy4_flash|ernie55_flash|lfm3|ergo|qwen4_moe)
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || family_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)") ;;
 esac
 if [[ $family == mimo_v2 || $family == glm5 ]]; then
@@ -2229,13 +2393,11 @@ case $family in
 esac
 decode_graph_buckets="$(get DECODE_GRAPH_BUCKETS)"
 release_check_decode_graph_buckets "$family" "$decode_graphs" "$decode_graph_buckets"
-# Qwen4 MoE's live census is text-only. Preserve the exact graph owner if
-# encoder Auto later solves to Off; planner and daemon must not price different owners.
-if [[ "$family" == qwen4_moe && "$vision" != off ]]; then
-  case "$decode_graph_buckets" in
-    ""|auto) decode_graph_buckets=off ;;
-    on) release_die "Qwen4 MoE live decode requires VISION=off" ;;
-  esac
+# Keep the original bucket and vision policy. The planner can resolve Auto
+# vision to Off, but Qwen4 MoE's live census still needs explicit VISION=off.
+requested_vision="$vision"
+if [[ "$family" == qwen4_moe && "$vision" != off && "$decode_graph_buckets" == on ]]; then
+  release_die "Qwen4 MoE live decode requires VISION=off"
 fi
 if [[ -n "$decode_graph_buckets" ]] && family_wires_decode_graph_buckets "$family"; then
   family_args+=(--decode-graph-buckets "$decode_graph_buckets")
@@ -2430,8 +2592,16 @@ fi
 if [[ $family == ergo ]]; then
   release_kv_cache ergo_kv GQA_KV_CACHE
   release_kv_cache ergo_swa_kv SWA_KV_CACHE
+  # DRAFT_KV_CACHE (fp8 default, bf16, i8) is the dSpark drafter's paged K/V planes; it is
+  # always validated, and with SPECULATOR=off there is no drafter to send it to.
+  release_kv_cache ergo_draft_kv DRAFT_KV_CACHE
   family_args+=(--gqa-kv-cache "$ergo_kv" --swa-kv-cache "$ergo_swa_kv"
     --rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)" --prefix-partial off)
+  if [[ "$speculator" == dspark ]]; then
+    family_args+=(--draft-kv-cache "$ergo_draft_kv")
+  elif [[ -n "$(get DRAFT_KV_CACHE)" ]]; then
+    echo "note: DRAFT_KV_CACHE=$ergo_draft_kv is ignored with SPECULATOR=off" >&2
+  fi
 fi
 if [[ $family == minimax_m3 ]]; then
   release_kv_cache minimax_kv GQA_KV_CACHE
@@ -2531,6 +2701,13 @@ if [[ $serve != serve-dsv4 ]]; then
       case "$(get SPECULATOR_FP8 auto)" in
         auto|on|off) ;; # Planner resolves this key and emits the sole serve flag below.
         *) release_die "Kimi SPECULATOR_FP8 must be auto, on or off" ;;
+      esac
+    elif [[ $family == ergo ]]; then
+      # auto/off keep the checkpoint BF16 drafter body; on drafts with FP8 body projections.
+      case "$(get SPECULATOR_FP8 auto)" in
+        auto|off) ;;
+        on) family_args+=(--draft-fp8 true) ;;
+        *) release_die "Ergo SPECULATOR_FP8 must be auto, on or off" ;;
       esac
     elif [[ $family == glm5 || $family == glm5_flash ]]; then
       case "$(get SPECULATOR_FP8 auto)" in
@@ -2914,7 +3091,7 @@ audio_encoder_hash=""
   [[ -z "$decode_rows" ]] || plan_draft_args+=(--decode-rows "$decode_rows")
   [[ -z "$decode_rows" || "$decode_rows" == auto || -z "${draft_length:-}" ]] || plan_draft_args+=(--draft-length "$draft_length")
   plan_draft_args+=("${attention_precision_args[@]}")
-  if [[ "$family:$speculator" == qwen3_5:dspark ]] || [[ ( "$family" == glm5 || "$family" == glm5_flash ) && $draft_model_args -gt 0 ]]; then
+  if [[ "$family:$speculator" == qwen3_5:dspark || "$family:$speculator" == ergo:dspark ]] || [[ ( "$family" == glm5 || "$family" == glm5_flash ) && $draft_model_args -gt 0 ]]; then
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
   fi
   if [[ "$family" == kimi_k3 && ( "$speculator" == dflash2 || "$speculator" == dspark ) ]]; then
@@ -2924,7 +3101,8 @@ audio_encoder_hash=""
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
   fi
   if [[ "$family:$speculator" == qwen4_moe:dflash2 ]]; then
-    plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
+    plan_draft_args+=(--drafter-snapshot "$draft_snapshot" --draft-kv-cache "$qwen4_draft_kv")
+    [[ "$qwen4_warm_prefix" != on ]] || plan_draft_args+=(--qwen4-moe-prefix-draft)
   fi
   # Read the effective serve argv, including family modes that enable auto.
   plan_host_cache=0
@@ -2991,6 +3169,7 @@ audio_encoder_hash=""
   fi
   [[ -z "$(get SPARK_PREFILL_REPLY_FORMAT)" ]] || plan_draft_args+=(--spark-prefill-reply-format "$(get SPARK_PREFILL_REPLY_FORMAT)")
   [[ -z "$(get SPARK_DECODE_REPLY_FORMAT)" ]] || plan_draft_args+=(--spark-decode-reply-format "$(get SPARK_DECODE_REPLY_FORMAT)")
+  [[ -z "$(get SPARK_REPLY_TRANSFORM)" ]] || plan_draft_args+=(--spark-reply-transform "$(get SPARK_REPLY_TRANSFORM)")
   if [[ "$family" == inkling2 || "$family" == inkling2_mini ]]; then
     plan_draft_args+=(--gqa-kv-cache "$inkling_kv")
     [[ -z "$(get SWA_KV_CACHE)" ]] || plan_draft_args+=(--swa-kv-cache "$inkling_swa_kv")
@@ -3070,7 +3249,8 @@ audio_encoder_hash=""
     [[ "$(get RTX_EXPERT_LAYERS auto)" == auto ]] || plan_draft_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
   fi
   if [[ "$family" == qwen4_moe ]]; then
-    plan_draft_args+=(--gqa-kv-cache "$kv_cache")
+    plan_draft_args+=(--gqa-kv-cache "$kv_cache" --prefix-cache-entries "$effective_prefix_entries")
+    [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
     [[ "$(get RTX_EXPERT_LAYERS auto)" == auto ]] || plan_draft_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
@@ -3409,6 +3589,11 @@ else: raise ValueError("enabled audio has no launchable admitted owner")
 elif [[ "$vision" == spark* || "$vision" == rtx* || "$audio" != off ]]; then
   release_die "explicit media placement requires a supported bundled vision/audio checkpoint"
 fi
+# The Qwen4 MoE daemon must distinguish an Auto request from explicit Off
+# after the launcher selected a concrete encoder. This is internal plan intent.
+if [[ "$family" == qwen4_moe && "$requested_vision" != "$vision" ]]; then
+  family_args+=(--requested-vision "$requested_vision")
+fi
 # Replace the original policy with the selected placement, without duplicated flags.
 for ((arg = 0; arg < ${#family_args[@]}; arg++)); do
   [[ "${family_args[arg]}" != --vision ]] || family_args[arg+1]="$vision"
@@ -3541,14 +3726,13 @@ if [[ -n "$device_map" ]]; then
   device_map_env="-e CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP=$device_map"
   device_map_args=(-e "CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP=$device_map")
 fi
+declare -A spark_wip_layout_slot=()
 if [[ -n "$wip_slot" ]]; then
   # The slot must exist everywhere before anything starts, and the development images must
   # carry the SparkInfer revision this checkout pins.
   pinned_sparkinfer="$(python3 "$repo_root/scripts/build/verify-sparkinfer-source.py" --source "$repo_root/third_party/sparkinfer" \
     --lock "$repo_root/third_party/sparkinfer.lock.json" --print-revision)"
-  for rank in "${spark_worker_ranks[@]}"; do
-    host="$(get "SPARK_${rank}_HOST")"
-    ssh "$host" bash -s -- "$wip_slot" "$spark_image" "$pinned_sparkinfer" "$wip_spark_container" "$WIP_LAYOUT_SLOT" "$wip_remote_wip_root" "${WIP_INSTANCE:-__none__}" "$(release_remote_cache_root)" <<'STAGE' ||
+  spark_stage_script="$(declare -f release_wip_tree_digest release_publish_wip_layout; cat <<'STAGE'
 set -euo pipefail
 slot="$1" image="$2" pinned="$3"
 container="$4" layout_slot="$5"
@@ -3564,27 +3748,53 @@ wip_cp() { # slot files come from the container when it exists, else from the WI
 if ! docker image inspect "$image" >/dev/null 2>&1; then
   registry="${image%%/*}"
   [[ "$image" == */* && ( "$registry" == *.* || "$registry" == *:* || "$registry" == localhost ) ]] || { echo "missing local dev image $image" >&2; exit 1; }
-  docker pull "$image"
+  docker pull "$image" >&2
 fi
-layout="$cache_root/wip-run/$layout_slot" raw="$cache_root/wip-run/$layout_slot.tmp/raw"
-rm -rf "$layout.tmp" && mkdir -p "$raw" "$layout.tmp/bin" "$layout.tmp/lib" "$layout.tmp/share"
+layout_base="$cache_root/wip-run/$layout_slot"
+parent="$(dirname "$layout_base")"
+base="$(basename "$layout_base")"
+mkdir -p "$parent"
+tmp_dir="$(mktemp -d --suffix=.tmp "$parent/.${base}.stage-XXXXXX")"
+chmod 0755 "$tmp_dir"
+trap '[[ -z "${tmp_dir:-}" ]] || rm -rf "$tmp_dir"' EXIT
+raw="$tmp_dir/.raw"
+mkdir -p "$raw" "$tmp_dir/bin" "$tmp_dir/lib" "$tmp_dir/share"
 wip_cp "slots/$slot/spark-expert/workspace/.cuteafd-wip/." "$raw/"
 wip_cp "slots/$slot/spark-expert/workspace/docker/release-entrypoint.sh" "$raw/"
-mv "$raw/cuteafd" "$layout.tmp/bin/cuteafd"
-mv "$raw/libcuteafd_native.so" "$layout.tmp/lib/"
-[[ ! -d "$raw/exl3" ]] || mv "$raw/exl3" "$layout.tmp/lib/exl3"
-[[ ! -d "$raw/fp8" ]] || mv "$raw/fp8" "$layout.tmp/lib/fp8"
-mv "$raw/"* "$layout.tmp/share/"
-mkdir -p "$layout.tmp/source/third_party" "$layout.tmp/source/scripts/build"
+mv "$raw/cuteafd" "$tmp_dir/bin/cuteafd"
+mv "$raw/libcuteafd_native.so" "$tmp_dir/lib/"
+if [[ -d "$raw/bin-variants" ]]; then cp -a "$raw/bin-variants/." "$tmp_dir/bin/"; rm -rf "$raw/bin-variants"; fi
+if [[ -d "$raw/lib-variants" ]]; then cp -a "$raw/lib-variants/." "$tmp_dir/lib/"; rm -rf "$raw/lib-variants"; fi
+[[ ! -d "$raw/exl3" ]] || mv "$raw/exl3" "$tmp_dir/lib/exl3"
+[[ ! -d "$raw/fp8" ]] || mv "$raw/fp8" "$tmp_dir/lib/fp8"
+mv "$raw/"* "$tmp_dir/share/"
+mkdir -p "$tmp_dir/source/third_party" "$tmp_dir/source/scripts/build"
 slot_source="slots/$slot/spark-expert/workspace"
-wip_cp "$slot_source/third_party/sparkinfer" "$layout.tmp/source/third_party/"
-wip_cp "$slot_source/third_party/sparkinfer.lock.json" "$layout.tmp/source/third_party/"
-wip_cp "$slot_source/scripts/build/verify-sparkinfer-source.py" "$layout.tmp/source/scripts/build/"
-python3 "$layout.tmp/source/scripts/build/verify-sparkinfer-source.py" \
-  --source "$layout.tmp/source/third_party/sparkinfer" --lock "$layout.tmp/source/third_party/sparkinfer.lock.json"
-rm -rf "$raw" "$layout" && mv "$layout.tmp" "$layout"
+wip_cp "$slot_source/third_party/sparkinfer" "$tmp_dir/source/third_party/"
+wip_cp "$slot_source/third_party/sparkinfer.lock.json" "$tmp_dir/source/third_party/"
+wip_cp "$slot_source/scripts/build/verify-sparkinfer-source.py" "$tmp_dir/source/scripts/build/"
+PYTHONDONTWRITEBYTECODE=1 python3 "$tmp_dir/source/scripts/build/verify-sparkinfer-source.py" \
+  --source "$tmp_dir/source/third_party/sparkinfer" --lock "$tmp_dir/source/third_party/sparkinfer.lock.json" >&2
+rm -rf "$raw"
+digest="$(release_wip_tree_digest "$tmp_dir")"
+target="${layout_base}@${digest}"
+release_publish_wip_layout "$tmp_dir" "$target" "$digest"
+tmp_dir=""
+printf 'WIP_STAGED_LAYOUT_SLOT=%s\n' "${layout_slot}@${digest}"
 STAGE
+)"
+  for rank in "${spark_worker_ranks[@]}"; do
+    host="$(get "SPARK_${rank}_HOST")"
+    stage_out="$(ssh "$host" bash -s -- "$wip_slot" "$spark_image" "$pinned_sparkinfer" "$wip_spark_container" "$WIP_LAYOUT_SLOT" "$wip_remote_wip_root" "${WIP_INSTANCE:-__none__}" "$(release_remote_cache_root)" <<<"$spark_stage_script")" ||
       { echo "$host: WIP slot $wip_slot is not staged (build it with ./wip.sh --slot $wip_slot)" >&2; exit 1; }
+    mapfile -t staged_receipts < <(printf '%s\n' "$stage_out" | sed -n 's/^WIP_STAGED_LAYOUT_SLOT=//p')
+    ((${#staged_receipts[@]} == 1)) ||
+      { echo "$host: WIP staging for slot $wip_slot did not report a single WIP_STAGED_LAYOUT_SLOT receipt (got ${#staged_receipts[@]})" >&2; exit 1; }
+    staged_slot="${staged_receipts[0]}"
+    staged_suffix="${staged_slot#"${WIP_LAYOUT_SLOT}@"}"
+    [[ "$staged_slot" == "${WIP_LAYOUT_SLOT}@"* && "$staged_suffix" =~ ^[0-9a-f]{16}$ ]] ||
+      { echo "$host: unexpected WIP staged layout: $staged_slot" >&2; exit 1; }
+    spark_wip_layout_slot[$rank]="$staged_slot"
   done
 fi
 worker_pids=()
@@ -3618,8 +3828,20 @@ for rank in "${spark_worker_ranks[@]}"; do
   ((${#RELEASE_PROFILE_ARGS[@]} == 0)) || worker_profile=" $(printf '%q ' "${RELEASE_PROFILE_ARGS[@]}")"
   ((${#spark_profile_wrapper[@]} == 0)) || worker_wrapper="$(printf '%q ' "${spark_profile_wrapper[@]}")"
   [[ -z "$(get PROFILE_DIR)" ]] || worker_prep="mkdir -p $(printf '%q' "$(get PROFILE_DIR)") && release_require_writable_state $(printf '%q' "$(get PROFILE_DIR)") && "
+  rank_wip_worker_args=""
+  if [[ -n "$wip_slot" ]]; then
+    rank_layout_slot="${spark_wip_layout_slot[$rank]:-}"
+    [[ -n "$rank_layout_slot" ]] || release_die "missing staged WIP layout receipt for Spark rank $rank ($host)"
+    rank_wip_worker_args="--label io.cuteafd.serving.instance=${instance:-default} \
+      -v $(release_remote_cache_root)/wip-run/$rank_layout_slot/bin:/opt/cuteafd/bin:ro \
+      -v $(release_remote_cache_root)/wip-run/$rank_layout_slot/lib:/opt/cuteafd/lib:ro \
+      -v $(release_remote_cache_root)/wip-run/$rank_layout_slot/share:/opt/cuteafd/share:ro \
+      -v $(release_remote_cache_root)/wip-run/$rank_layout_slot/source:/source:ro -e PYTHONPATH=/source/third_party/sparkinfer \
+      -e PATH=/opt/cuteafd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+      -e CUTEAFD_NATIVE_LIB=/opt/cuteafd/lib/libcuteafd_native.so --entrypoint /opt/cuteafd/share/release-entrypoint.sh"
+  fi
   ssh "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); set -euo pipefail; export HF_HOME=$(printf %q "$hf_home"); release_hub_mounts $(printf '%q ' "$namespace_root" "$site_hub" "$hf_home" "$snapshot_rel"); release_serving_docker_args; cuteafd_cdi_gpu_args all || exit 2; ${worker_prep}docker run -d --name cuteafd-spark-expert-$host-$port --restart no \"\${CUTEAFD_CDI_ARGS[@]}\" --network host \
-    --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \"\${RELEASE_SERVING_ARGS[@]}\" -e $(printf '%q' "RUST_LOG=${RUST_LOG:-info}") $(printf '%q ' "${shared_worker_env_args[@]}")$spark_worker_env $wip_worker_args $device_map_env$worker_profile \
+    --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \"\${RELEASE_SERVING_ARGS[@]}\" -e $(printf '%q' "RUST_LOG=${RUST_LOG:-info}") $(printf '%q ' "${shared_worker_env_args[@]}")$spark_worker_env $rank_wip_worker_args $device_map_env$worker_profile \
     \"\${RELEASE_HUB_MOUNTS[@]}\" '$spark_image' \
     ${worker_wrapper}cuteafd ${worker_memory_args}expertd-native --snapshot \"\$RELEASE_HUB_SNAPSHOT\" --native-lib /opt/cuteafd/lib/libcuteafd_native.so \
     $expert_args $encoder_args >/dev/null" &

@@ -80,6 +80,12 @@ pub(crate) struct GoldenArgs {
 }
 
 pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
+    if let Some(layout) = args.kv_format.bms_layout() {
+        return Err(cuteafd_core::BmsEngineNotWired {
+            family: "inkling2_mini", key: "GQA_KV_CACHE", choice: layout.label(),
+            gap: "standalone direct golden does not use the scheduler-owned BMS transaction",
+        }.into());
+    }
     cuteafd_core::require_p3d_row_serving("inkling2_mini", args.kv_format, Some(args.swa_format))?;
     tokio::task::spawn_blocking(move || run(args)).await?
 }
@@ -207,6 +213,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
             vision: &vision,
             decode_graphs: true,
         },
+        super::startup::WholeUse::Golden,
     )?;
 
     let (target, swa) = cache_records(&execution.requests.cache.layout, &cfg);

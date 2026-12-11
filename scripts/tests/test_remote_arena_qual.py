@@ -1,4 +1,4 @@
-"""Fast mocked unit & end-to-end tests for scripts/bench/remote-arena-qual.py (G2-G4 harness)."""
+"""Fast mocked unit & end-to-end tests for scripts/bench/remote-arena-qual.py (G2-G6 harness)."""
 
 from __future__ import annotations
 
@@ -7,15 +7,21 @@ from dataclasses import asdict
 import hashlib
 import http.server
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
+import socket
 import socketserver
+import stat
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
+import urllib.error
 
 import pytest
 
@@ -2323,6 +2329,27 @@ def test_lease_command_preserves_every_non_dry_run_parser_option(tmp_path: Path)
         "wip": ["--wip", "agy-roundtrip-407"],
         "stages": ["--stages", "g2-engram,g3-hostcache,g4-hygiene"],
         "engram_fill": ["--engram-fill", "both"],
+        "engram_encoding": ["--engram-encoding", "strided-ple"],
+        "wip_cargo_features": ["--wip-cargo-features", "dev-engram-auto-candidate"],
+        "candidate_auto": ["--candidate-auto"],
+        "g2_max_kl_delta": ["--g2-max-kl-delta", "0.001"],
+        "g3_perf_mode": ["--g3-perf-mode", "ab-8k"],
+        "g3_8k_pairs": ["--g3-8k-pairs", "15"],
+        "g3_32k_aa_launches": ["--g3-32k-aa-launches", "7"],
+        "g3_32k_pairs": ["--g3-32k-pairs", "13"],
+        "g3_pair_order": ["--g3-pair-order", "alternating"],
+        "g3_decode_concurrencies": ["--g3-decode-concurrencies", "1,4,8"],
+        "g3_stop_bar_ratio": ["--g3-stop-bar-ratio", "0.97"],
+        "g4_max_read_us_per_rank": ["--g4-max-read-us-per-rank", "40.0"],
+        "g4_max_spark_cpu_delta_pct": ["--g4-max-spark-cpu-delta-pct", "1.5"],
+        "g4_max_tpot_p99_regression_pct": ["--g4-max-tpot-p99-regression-pct", "3.5"],
+        "g5_subtests": ["--g5-subtests", "memory-refusal"],
+        "g5_target_spark": ["--g5-target-spark", "spark-a"],
+        "g5_max_drain_ms": ["--g5-max-drain-ms", "400.0"],
+        "g5_occupy_gib": ["--g5-occupy-gib", "72.0"],
+        "g5_occupy_safety_floor_gib": ["--g5-occupy-safety-floor-gib", "20.0"],
+        "g5_occupy_ttl_s": ["--g5-occupy-ttl-s", "420"],
+        "g6_census_tolerance_mib": ["--g6-census-tolerance-mib", "8.0"],
         "rdma_hf_home": ["--rdma-hf-home", str(tmp_path / "hf-mirror")],
         "nonce_seed": ["--nonce-seed", "roundtrip-seed-407"],
         "repeats": ["--repeats", "3"],
@@ -2551,14 +2578,5162 @@ def test_g4_missing_peer_checks_force_vision_off_and_launcher_refuses_spark_coun
         assert ev["matched_pattern"] is not None
 
 
+# ---------------------------------------------------------------------------
+# 6. Item #570 PR 1c: RFC #425 G2-G6 Qualification Harness Extensions
+# ---------------------------------------------------------------------------
+
+
+def _write_topology_config(
+    tmp_path: Path,
+    *,
+    name: str,
+    rtx_gpus: int,
+    spark_count: int,
+    port: int = 8000,
+) -> Path:
+    coord_gpus = ",".join(str(i) for i in range(rtx_gpus))
+    lines = [
+        "MODEL_ID=deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "MODEL_REVISION=1bae0e1088993b9b82de08f59de5be5a34e42170",
+        f"RTX_GPUS={rtx_gpus}",
+        f"COORDINATOR_GPUS={coord_gpus}",
+        f"SPARK_COUNT={spark_count}",
+        f"ADDR=127.0.0.1:{port}",
+        "EXPERT_PORT=19441",
+        "HOST_CACHE_BYTES=4GiB",
+    ]
+    for i in range(spark_count):
+        lines.append(f"SPARK_{i}_HOST=spark-{i}")
+        lines.append(f"SPARK_{i}_LANE_A=192.0.2.{i + 1}")
+    cfg = tmp_path / name
+    cfg.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return cfg
+
+
+def _make_bench_report(
+    *,
+    fidelity_pass: bool = True,
+    kl: float = 0.0123,
+    top1: float = 0.965,
+    prefill_pass: bool | None = True,
+    prefill_kl: float | None = 0.0110,
+    spec_pass: bool = True,
+    spec_passed: int = 10,
+    spec_total: int = 10,
+    cache_exact_status: str = "pass",
+    engram_placement: str = "spark",
+    preloaded_bytes: int = 0,
+    mapped_reason: str = "engram-on-spark",
+) -> dict[str, Any]:
+    fid_result: dict[str, Any] = {
+        "verdict": {"pass": fidelity_pass, "reasons": [] if fidelity_pass else ["kl_above_bar"]},
+        "decode": {"score": {"kl": kl, "top1": top1}},
+    }
+    if prefill_pass is not None:
+        fid_result["prefill_verdict"] = {"pass": prefill_pass, "reasons": [] if prefill_pass else ["prefill_kl_above_bar"]}
+    if prefill_kl is not None:
+        fid_result["prefill"] = {"score": {"kl": prefill_kl, "top1": 0.97}}
+    return {
+        "finished": True,
+        "server": {
+            "configuration": {
+                "settings": [
+                    {"name": "engram-placement", "value": engram_placement, "source": "resolved"},
+                ],
+                "mapped_placement": {
+                    "preloaded_bytes": preloaded_bytes,
+                    "reason": mapped_reason,
+                },
+            }
+        },
+        "baseline": {
+            "quality": {
+                "status": "pass" if (fidelity_pass and cache_exact_status == "pass") else "fail",
+                "checks": [
+                    {"id": "cache_exact", "status": cache_exact_status},
+                ],
+            }
+        },
+        "panels": [
+            {"id": "fidelity", "passes": [{"result": fid_result}]},
+            {
+                "id": "spec_lossless_set",
+                "passes": [{"result": {"pass": spec_pass, "passed": spec_passed, "total": spec_total}}],
+            },
+        ],
+    }
+
+
+def _make_clean_thermal() -> dict[str, Any]:
+    return {
+        "available": True,
+        "confounded": False,
+        "reasons": [],
+        "seconds": 20.0,
+        "gpus": [{"index": 0, "max_temperature_c": 65.0, "power_cap_s": 0.0}],
+    }
+
+
+def test_g2_g6_cli_parsing_and_dry_run_plan_matrix(tmp_path: Path, capsys):
+    """PR 1c: CLI parsing and --dry-run plan generation for G2-G6 across 1x/2x RTX + 4x Spark, FP8/StridedPLE, SparkNestPush/CoordinatorRdmaWrite."""
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+
+    # Stage aliases and individual G2-G6 stage parsing.
+    assert mod.parse_stages("all") == ["g2-engram", "g3-hostcache", "g4-hygiene"]
+    assert mod.parse_stages("g2-g6") == [
+        "g2-fidelity",
+        "g3-perf",
+        "g4-interference",
+        "g5-fault",
+        "g6-accounting",
+    ]
+    assert mod.parse_stages("engram-qual") == mod.parse_stages("g2-g6")
+    assert mod.parse_stages("full") == list(mod.VALID_STAGES)
+    assert mod.parse_stages("g2-fidelity,g5-fault,g6-accounting") == [
+        "g2-fidelity",
+        "g5-fault",
+        "g6-accounting",
+    ]
+
+    # Exact byte-for-byte per-rank EngramColumnMap sizing (matching shipped remote_arena.rs & M2e R3).
+    assert mod.expected_v41_engram_bytes_per_rank(4, "fp8") == 50_690_260_992
+    assert mod.expected_v41_engram_bytes_per_rank(4, "strided-ple") == 50_690_260_992
+    assert mod.expected_v41_engram_bytes_per_rank(6, "fp8") == 33_793_507_328
+
+    # Exercise all combinations: (1x RTX + 4x Spark, 2x RTX + 4x Spark) x (fp8, strided-ple) x (sparknest, rdma, both).
+    for rtx_gpus, expected_locks in ((1, ["sparks", "gpu0"]), (2, ["sparks", "gpu0", "gpu1"])):
+        cfg = _write_topology_config(
+            tmp_path, name=f"v41-{rtx_gpus}x4.config", rtx_gpus=rtx_gpus, spark_count=4
+        )
+        for encoding in ("fp8", "strided-ple"):
+            for fill in ("sparknest", "rdma", "both"):
+                out_dir = tmp_path / f"dry-{rtx_gpus}x4-{encoding}-{fill}"
+                rc = mod.main(
+                    [
+                        "--config",
+                        str(cfg),
+                        "--wip",
+                        "agy-570-cand",
+                        "--stages",
+                        "g2-g6",
+                        "--engram-encoding",
+                        encoding,
+                        "--engram-fill",
+                        fill,
+                        "--wip-cargo-features",
+                        "dev-engram-auto-candidate",
+                        "--nonce-seed",
+                        "seed-570-matrix",
+                        "--output-dir",
+                        str(out_dir),
+                        "--dry-run",
+                    ],
+                    repo_root=fake_repo,
+                )
+                assert rc == 0
+                assert not out_dir.exists()
+                plan = json.loads(capsys.readouterr().out)
+
+                assert plan["required_locks"] == expected_locks
+                assert plan["topology_summary"]["label"] == f"{rtx_gpus}xRTX+4xSpark"
+                assert plan["topology_summary"]["encoding"] == encoding
+                assert plan["topology_summary"]["qualified_for_engram_auto"] is True
+                assert plan["topology_summary"]["expected_engram_bytes_per_rank"] == 50_690_260_992
+                assert plan["wip_cargo_features"] == "dev-engram-auto-candidate"
+
+                # G2 Fidelity arms: local baseline + candidate(s) with ENABLE_BENCH=on and cargo feature wiring.
+                expected_g2_arms = 3 if fill == "both" else 2
+                assert len(plan["g2_fidelity_arms"]) == expected_g2_arms
+                for arm in plan["g2_fidelity_arms"]:
+                    assert "ENABLE_BENCH=on" in arm["launch_command"]
+                    if arm["role"] == "candidate":
+                        assert arm["launch_env"]["CUTEAFD_WIP_CARGO_FEATURES"] == "dev-engram-auto-candidate"
+                        if arm["engram_fill"] == "rdma":
+                            assert arm["launch_env"]["CUTEAFD_SPARKNEST_RUN_DIR"] == "/nonexistent/remote-arena-rdma-fill"
+
+                # G3 Perf plan: 21 balanced ABBA pairs for 8K prefill, 9 32K A/A launches, C1/C8/C16 decode.
+                g3p = plan["g3_perf_plan"]
+                assert g3p["prefill_8k_pairs_count"] == 21
+                assert len(g3p["prefill_8k_pairs"]) == 21
+                orders_8k = [p["order"] for p in g3p["prefill_8k_pairs"]]
+                assert orders_8k.count("AB") == 11 and orders_8k.count("BA") == 10
+                assert len({p["nonce_seed"] for p in g3p["prefill_8k_pairs"]}) == 21
+                for p in g3p["prefill_8k_pairs"]:
+                    assert p["arms"][0]["nonce_seed"] == p["arms"][1]["nonce_seed"] == p["nonce_seed"]
+                assert g3p["aa_32k_launch_count"] == 9
+                assert g3p["decode_concurrencies"] == [1, 8, 16]
+                assert g3p["stop_bar_ratio"] == 0.95
+
+                # G4 Interference budgets, matched local baseline arm & SSH /proc/stat probes.
+                g4i = plan["g4_interference_plan"]
+                assert g4i["comparison_mode"] == "matched_burst_spark_vs_local"
+                assert g4i["baseline_arm"]["role"] == "baseline"
+                assert g4i["baseline_arm"]["engram_placement"] == "local"
+                assert g4i["baseline_arm"]["nonce_seed"] == g4i["arm"]["nonce_seed"]
+                assert g4i["baseline_arm"]["launch_env"] == g4i["arm"]["launch_env"]
+                assert "ENGRAM_PLACEMENT=local" in g4i["baseline_arm"]["launch_command"]
+                assert g4i["budgets"]["max_decode_read_us_per_rank"] == 50.0
+                assert g4i["budgets"]["max_spark_cpu_delta_pct"] == 2.0
+                assert sorted(g4i["spark_cpu_probe_commands"].keys()) == [
+                    "spark-0",
+                    "spark-1",
+                    "spark-2",
+                    "spark-3",
+                ]
+
+                # G5 Fault: G5(a) kill + G5(b) real memory refusal with dev-engram-auto-candidate & ZERO synthetic hooks.
+                g5 = plan["g5_fault_plan"]
+                assert g5["g5a_mid_burst_kill"]["max_drain_ms"] == 500.0
+                assert g5["g5a_mid_burst_kill"]["target_spark_host"] == "spark-3"
+                g5b = g5["g5b_real_memory_refusal"]
+                assert g5b["synthetic_refusal_hooks_allowed"] is False
+                assert g5b["wip_cargo_features"] == "dev-engram-auto-candidate"
+                assert g5b["wip_build_env"]["CUTEAFD_WIP_CARGO_FEATURES"] == "dev-engram-auto-candidate"
+                assert "ENGRAM_PLACEMENT=auto" in g5b["arm"]["launch_command"]
+                assert g5b["arm"]["launch_env"]["CUTEAFD_WIP_CARGO_FEATURES"] == "dev-engram-auto-candidate"
+                assert g5b["occupier"]["host"] == "spark-3"
+                assert "timeout" in g5b["occupier"]["launch_command"][-1]
+                assert "SIGTERM" in g5b["occupier"]["launch_command"][-1]
+                assert "kill -TERM" in g5b["occupier"]["cleanup_command"][-1]
+                assert sorted(g5b["sibling_spark_hosts"]) == ["spark-0", "spark-1", "spark-2"]
+
+                # G6 Accounting plan: active Spark + post-restart local + exact 4-Spark per-rank census bytes.
+                g6 = plan["g6_accounting_plan"]
+                assert g6["expected_engram_bytes_per_rank"] == 50_690_260_992
+                assert g6["census_tolerance_bytes"] == 16 * 1024 * 1024
+
+    # Fail-closed CLI rejections: forbidden synthetic refusal hook feature `dev-fault-hooks` in G5(b)!
+    cfg_1x4 = _write_topology_config(tmp_path, name="v41-bad-hook.config", rtx_gpus=1, spark_count=4)
+    bad_hook_args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg_1x4),
+            "--wip",
+            "agy-570",
+            "--stages",
+            "g5-fault",
+            "--wip-cargo-features",
+            "dev-fault-hooks",
+            "--nonce-seed",
+            "seed-bad-hook",
+            "--output-dir",
+            str(tmp_path / "bad-hook"),
+        ]
+    )
+    with pytest.raises(ValueError, match="forbidden synthetic refusal hook"):
+        mod.build_qual_plan(bad_hook_args, session_id="s-bad-hook", env={}, repo_root=fake_repo)
+
+    # Reject unknown target Spark host, unsafe low safety floor, and invalid Cargo feature spelling.
+    with pytest.raises(ValueError, match="invalid --wip-cargo-features"):
+        mod.validate_wip_cargo_features("arbitrary-feature")
+    with pytest.raises(ValueError, match="--g5-occupy-safety-floor-gib"):
+        mod.build_spark_memory_occupier_commands(host="spark-0", session_id="s1", safety_floor_gib=2.0)
+    with pytest.raises(ValueError, match="--g5-occupy-ttl-s"):
+        mod.build_spark_memory_occupier_commands(host="spark-0", session_id="s1", ttl_s=99999)
+
+
+def test_g2_fidelity_exactness_and_fail_closed_checks():
+    """PR 1c G2: Standard-tier fidelity verdict (KL == 0 vs local), spec_lossless_set, cache_exact, other_bytes == 0."""
+    mod = load_module()
+    base_rep = _make_bench_report(kl=0.0142, engram_placement="local")
+    cand_rep = _make_bench_report(kl=0.0142, engram_placement="spark")
+    exact_greedy = {"prompts_matched": True, "text_exact": True, "confounded": False}
+    clean_mem = mod.audit_memory_ledger(
+        make_reconciliation_payload(spark_count=4, first_request_rtx_other_bytes=0),
+        expected_spark_ranks=4,
+        require_owners=("remote-arena/engram", "remote-arena/registration"),
+    )
+
+    ok = mod.evaluate_g2_fidelity_comparison(
+        base_rep,
+        cand_rep,
+        greedy_comparison=exact_greedy,
+        baseline_memory=clean_mem,
+        candidate_memory=clean_mem,
+        max_kl_delta=0.0,
+    )
+    assert ok["ok"] is True
+    assert ok["verdict"] == "PASS"
+    assert ok["kl_delta"] == 0.0
+    assert ok["spec_lossless_set"]["pass"] is True
+    assert ok["cache_exact"]["pass"] is True
+
+    # Nonzero KL delta fails closed under KL == 0 expectation.
+    drifted = _make_bench_report(kl=0.0143, engram_placement="spark")
+    res_kl = mod.evaluate_g2_fidelity_comparison(base_rep, drifted, max_kl_delta=0.0)
+    assert res_kl["ok"] is False
+    assert res_kl["verdict"] == "FAIL"
+    assert any("KL delta" in v for v in res_kl["violations"])
+
+    # spec_lossless_set failure (9/10) fails closed.
+    bad_spec = _make_bench_report(kl=0.0142, spec_pass=False, spec_passed=9, spec_total=10)
+    res_spec = mod.evaluate_g2_fidelity_comparison(base_rep, bad_spec)
+    assert res_spec["ok"] is False
+    assert any("spec_lossless_set" in v for v in res_spec["violations"])
+
+    # cache_exact failure fails closed.
+    bad_cache = _make_bench_report(kl=0.0142, cache_exact_status="fail")
+    res_cache = mod.evaluate_g2_fidelity_comparison(base_rep, bad_cache)
+    assert res_cache["ok"] is False
+    assert any("cache_exact" in v for v in res_cache["violations"])
+
+    # Nonzero other_bytes fails closed.
+    dirty_mem = mod.audit_memory_ledger(make_reconciliation_payload(spark_count=4, rtx_other_bytes=4096))
+    res_mem = mod.evaluate_g2_fidelity_comparison(base_rep, cand_rep, candidate_memory=dirty_mem)
+    assert res_mem["ok"] is False
+    assert any("candidate memory ledger failed" in v for v in res_mem["violations"])
+
+
+def test_g3_21_pair_log_diff_statistics_and_not_settled_classification():
+    """PR 1c G3: 21-pair balanced log-diff stats: >=0.95x PASS, <0.95x FAIL, unclear CI -> 'not settled', text mismatch -> CONFOUNDED refusal."""
+    mod = load_module()
+    orders_21 = mod.build_balanced_pair_order(21, mode="abba")
+    assert len(orders_21) == 21
+    assert orders_21.count("AB") == 11 and orders_21.count("BA") == 10
+
+    def _make_pairs(ratios: list[float], **overrides: Any) -> list[dict[str, Any]]:
+        pairs: list[dict[str, Any]] = []
+        for idx, ratio in enumerate(ratios):
+            entry: dict[str, Any] = {
+                "pair_index": idx,
+                "order": orders_21[idx % len(orders_21)],
+                "nonce_seed": f"seed-p{idx}",
+                "baseline_value": 100.0,
+                "candidate_value": 100.0 * ratio,
+                "prompts_matched": True,
+                "text_exact": True,
+                "thermal_confounded": False,
+                "confound_reasons": [],
+                "baseline_graph_captures_delta": 0,
+                "candidate_graph_captures_delta": 0,
+            }
+            entry.update(overrides)
+            pairs.append(entry)
+        return pairs
+
+    # 1. >= 0.95x PASS: 21 pairs tightly clustered around 1.01x -> CI well above 0.95x.
+    pass_ratios = [1.01 + (((i % 5) - 2) * 0.004) for i in range(21)]
+    res_pass = mod.analyze_paired_log_diff(_make_pairs(pass_ratios), stop_bar_ratio=0.95, higher_is_better=True)
+    assert res_pass["verdict"] == "PASS"
+    assert res_pass["settled"] is True
+    assert res_pass["confounded"] is False
+    assert res_pass["pair_count"] == 21
+    assert res_pass["order_balanced"] is True
+    assert res_pass["order_counts"] == {"AB": 11, "BA": 10}
+    assert res_pass["mean_log_diff"] > 0.0
+    assert res_pass["ci_95_ratio"][0] >= 0.95
+    assert 1.00 <= res_pass["paired_median_ratio"] <= 1.02
+
+    # 2. < 0.95x FAIL: 21 pairs tightly clustered around 0.90x -> entire CI strictly below 0.95x.
+    fail_ratios = [0.90 + (((i % 5) - 2) * 0.004) for i in range(21)]
+    res_fail = mod.analyze_paired_log_diff(_make_pairs(fail_ratios), stop_bar_ratio=0.95, higher_is_better=True)
+    assert res_fail["verdict"] == "FAIL"
+    assert res_fail["settled"] is True
+    assert res_fail["ci_95_ratio"][1] < 0.95
+    assert res_fail["mean_log_diff"] < 0.0
+
+    # 3. Unclear CI straddling 0.95x -> explicitly "not settled" (NEVER false PASS even if point estimate > 0.95!).
+    noisy_ratios = [0.96 + (0.08 if i % 2 == 0 else -0.08) for i in range(21)]
+    res_unclear = mod.analyze_paired_log_diff(_make_pairs(noisy_ratios), stop_bar_ratio=0.95, higher_is_better=True)
+    assert res_unclear["verdict"] == "not settled"
+    assert res_unclear["classification"] == "not settled"
+    assert res_unclear["settled"] is False
+    assert res_unclear["reason"] == "confidence_interval_straddles_stop_bar"
+    assert res_unclear["ci_95_ratio"][0] < 0.95 <= res_unclear["ci_95_ratio"][1]
+
+    # 4. Mismatched output text -> CONFOUNDED refusal even when speed looks faster!
+    text_bad_pairs = _make_pairs(pass_ratios)
+    text_bad_pairs[7]["text_exact"] = False
+    res_text = mod.analyze_paired_log_diff(text_bad_pairs, stop_bar_ratio=0.95, higher_is_better=True)
+    assert res_text["verdict"] == "CONFOUNDED"
+    assert res_text["settled"] is False
+    assert res_text["confounded"] is True
+    assert res_text["reason"] == "generated_text_mismatch_not_like_for_like"
+
+    # 5. Thermal-confounded pair -> "not settled" (confounded=True), never PASS!
+    th_bad_pairs = _make_pairs(pass_ratios)
+    th_bad_pairs[3]["thermal_confounded"] = True
+    th_bad_pairs[3]["confound_reasons"] = ["candidate:gpu0:throttle_fraction(0.250>=0.100)"]
+    res_th = mod.analyze_paired_log_diff(th_bad_pairs, stop_bar_ratio=0.95, higher_is_better=True)
+    assert res_th["verdict"] == "not settled"
+    assert res_th["settled"] is False
+    assert res_th["confounded"] is True
+
+    # 6. Nonzero steady-state CUDA graph captures -> FAIL!
+    gc_bad_pairs = _make_pairs(pass_ratios)
+    gc_bad_pairs[2]["candidate_graph_captures_delta"] = 1
+    res_gc = mod.analyze_paired_log_diff(gc_bad_pairs, stop_bar_ratio=0.95, higher_is_better=True)
+    assert res_gc["verdict"] == "FAIL"
+    assert res_gc["reason"] == "nonzero_steady_state_graph_captures"
+
+    # 7. Lower-is-better (TTFT latency) mode: 1.01x latency <= 1/0.95 (1.0526x) -> PASS; 1.12x -> FAIL.
+    assert mod.analyze_paired_log_diff(_make_pairs([1.01] * 21), stop_bar_ratio=0.95, higher_is_better=False)["verdict"] == "PASS"
+    assert mod.analyze_paired_log_diff(_make_pairs([1.12] * 21), stop_bar_ratio=0.95, higher_is_better=False)["verdict"] == "FAIL"
+
+
+def test_g3_aa_power_analysis_matches_2026_11_30_oracle():
+    """PR 1c G3: Verify pure-stdlib noncentral-t A/A power sizing reproduces 2026-11-30 8K A/A (9 / 14 / 21 pairs) and handles odd df."""
+    mod = load_module()
+    # Exact 2026-11-30 measured launch-median log-SDs (df=8): 3.1003%, 4.0915% (80% UB), 5.3047% (95% UB) -> 9, 14, 21 pairs.
+    assert mod.aa_pairs_needed(0.031003341469918784) == 9
+    assert mod.aa_pairs_needed(0.04091458561317582) == 14
+    assert mod.aa_pairs_needed(0.0530472092756728) == 21
+
+    # End-to-end 32K A/A launch matrix (including odd df: 8 launches -> df=7).
+    matrix_8x4 = [
+        [6.10 + 0.04 * l_idx + 0.01 * p_idx for p_idx in range(4)]
+        for l_idx in range(8)
+    ]
+    aa = mod.compute_aa_power_analysis(matrix_8x4)
+    assert aa["launches"] == 8
+    assert aa["prompts_per_launch"] == 4
+    assert aa["launch_effect_detected"] is True
+    assert isinstance(aa["recommended_pairs_95pct_upper"], int)
+    assert aa["recommended_pairs_95pct_upper"] >= aa["pairs_for_target_exact"]["as_measured"] >= 3
+
+
+def test_g4_interference_thresholds_and_proc_stat_parsing():
+    """PR 1c G4: Enforce <= 50 us/rank decode READ latency, < 2% Spark CPU delta, <= 5% TPOT p99 regression, and thermal checks."""
+    mod = load_module()
+
+    # /proc/stat CPU parsing & delta computation.
+    before = mod.parse_proc_stat_cpu("cpu  1000 0 200 8800 0 0 0 0 0 0\ncpu0 500 0 100 4400 0 0 0 0 0 0\n")
+    after = mod.parse_proc_stat_cpu("cpu  1015 0 205 9780 0 0 0 0 0 0\n")
+    # delta busy = 20, delta total = 1000 -> 2.0%
+    assert mod.compute_cpu_utilization_pct(before, after) == 2.0
+
+    # mapped_tables decode read latency fallback extraction.
+    st_b = {"mapped_tables": [{"cumulative": {"decode_steps": 100, "decode_stall_ns": 1_000_000}}]}
+    st_a = {"mapped_tables": [{"cumulative": {"decode_steps": 200, "decode_stall_ns": 11_000_000}}]}
+    # delta = 10_000_000 ns / 100 steps = 100 us/step / 4 ranks = 25.0 us/rank
+    lat = mod.extract_decode_engram_read_latency_us_per_rank(st_b, st_a, spark_ranks=4)
+    assert lat["us_per_rank"] == 25.0
+
+    clean_mem = {"ok": True, "other_bytes_total": 0}
+    burst_lp = {
+        "mode": "burst",
+        "decode_concurrency": 1,
+        "decode_prompt_count": 4,
+        "prefill_burst_count": 2,
+        "prefill_target_tokens": 8192,
+        "max_tokens": 64,
+    }
+    quiet = {
+        "decode_read_latency_us_per_rank": 18.0,
+        "spark_cpu_pct": {"spark-0": 1.0, "spark-1": 1.1, "spark-2": 0.9, "spark-3": 1.0},
+        "moe_tpot_p99_ms": 10.0,
+        "memory": clean_mem,
+        "thermal": _make_clean_thermal(),
+    }
+    matched_decode_outputs = [
+        {"id": "p0", "prompt_sha256": "h0", "content": "exact-answer-0", "reasoning_content": ""},
+        {"id": "p1", "prompt_sha256": "h1", "content": "exact-answer-1", "reasoning_content": ""},
+    ]
+    local_burst = {
+        "load_profile": burst_lp,
+        "concurrency": 3,
+        "moe_tpot_p99_ms": 20.0,
+        "decode_outputs": matched_decode_outputs,
+        "memory": clean_mem,
+        "thermal": _make_clean_thermal(),
+    }
+    burst_ok = {
+        "load_profile": burst_lp,
+        "concurrency": 3,
+        "decode_read_latency_us_per_rank": 50.0,  # exact <= 50 us/rank boundary passes
+        "spark_cpu_pct": {"spark-0": 2.9, "spark-1": 2.5, "spark-2": 2.8, "spark-3": 2.99},  # max delta 1.99% < 2.0%
+        "moe_tpot_p99_ms": 21.0,  # exact +5.0% boundary vs matched local_burst (20.0 ms) passes
+        "decode_outputs": [dict(r) for r in matched_decode_outputs],
+        "memory": clean_mem,
+        "thermal": _make_clean_thermal(),
+    }
+    res_ok = mod.evaluate_g4_interference(quiet, burst_ok, baseline_burst_metrics=local_burst)
+    assert res_ok["ok"] is True
+    assert res_ok["verdict"] == "PASS"
+    assert res_ok["matched_load_verified"] is True
+    assert res_ok["burst_prompt_parity_ok"] is True
+    assert res_ok["max_observed_spark_cpu_delta_pct"] == 1.99
+    assert res_ok["moe_tpot_p99_regression_pct"] == 5.0
+    assert res_ok["baseline_moe_tpot_p99_ms"] == 20.0
+    assert res_ok["candidate_moe_tpot_p99_ms"] == 21.0
+
+    # Fail closed: missing burst_prompt_parity AND decode_outputs MUST fail closed!
+    res_no_parity = mod.evaluate_g4_interference(
+        quiet,
+        {k: v for k, v in burst_ok.items() if k != "decode_outputs"},
+        baseline_burst_metrics={k: v for k, v in local_burst.items() if k != "decode_outputs"},
+    )
+    assert res_no_parity["verdict"] == "FAIL"
+    assert res_no_parity["matched_load_verified"] is False
+    assert res_no_parity["burst_prompt_parity_ok"] is False
+    assert "missing G4 burst prompt/output parity evidence (fail closed)" in res_no_parity["violations"]
+
+    # Fail closed: omitting baseline_burst_metrics MUST NOT fall back to quiet-vs-burst comparison!
+    res_no_base = mod.evaluate_g4_interference(quiet, burst_ok)
+    assert res_no_base["verdict"] == "FAIL"
+    assert res_no_base["matched_load_verified"] is False
+    assert any("missing matched-load local baseline burst metrics" in v for v in res_no_base["violations"])
+
+    # Fail: decode READ > 50 us/rank (50.1 us/rank).
+    burst_slow_read = {**burst_ok, "decode_read_latency_us_per_rank": 50.1}
+    res_slow = mod.evaluate_g4_interference(quiet, burst_slow_read, baseline_burst_metrics=local_burst)
+    assert res_slow["verdict"] == "FAIL"
+    assert any("50.100 us/rank" in v for v in res_slow["violations"])
+
+    # Fail: Spark CPU delta == 2.0% violates strict `< 2%` budget!
+    burst_high_cpu = {
+        **burst_ok,
+        "spark_cpu_pct": {**burst_ok["spark_cpu_pct"], "spark-2": 2.9},  # 2.9 - 0.9 = 2.0%
+    }
+    res_cpu = mod.evaluate_g4_interference(quiet, burst_high_cpu, baseline_burst_metrics=local_burst)
+    assert res_cpu["verdict"] == "FAIL"
+    assert any("spark-2: Spark CPU delta 2.000%" in v for v in res_cpu["violations"])
+
+    # Fail: MoE TPOT p99 regression > 5% vs matched local burst (21.1 vs 20.0 = +5.5%).
+    burst_tpot = {**burst_ok, "moe_tpot_p99_ms": 21.1}
+    res_tpot = mod.evaluate_g4_interference(quiet, burst_tpot, baseline_burst_metrics=local_burst)
+    assert res_tpot["verdict"] == "FAIL"
+    assert any("MoE TPOT p99 regression" in v for v in res_tpot["violations"])
+
+    # Confounded: throttled thermal window marks CONFOUNDED when budgets pass.
+    burst_th = {**burst_ok, "thermal": {"available": True, "confounded": True, "reasons": ["gpu0:thermal_slowdown(1.000s)"]}}
+    res_th = mod.evaluate_g4_interference(quiet, burst_th, baseline_burst_metrics=local_burst)
+    assert res_th["verdict"] == "CONFOUNDED"
+    assert res_th["thermal_confounded"] is True
+
+
+def test_g5a_mid_burst_kill_evaluation():
+    """PR 1c G5(a): Mid-burst Spark kill verifies #408 drain <= 500 ms, local MappedTable failover, zero hung requests."""
+    mod = load_module()
+    log_sample = (
+        "2026-12-10T01:00:00Z WARN Spark RemoteArena Engram read failed mid-burst; "
+        "failing over explicitly to local MappedTable drain_ms=142.5\n"
+        "2026-12-10T01:00:00Z ERROR RemoteArena terminal failure: peer rank 3 disconnected\n"
+    )
+    parsed = mod.parse_g5a_coordinator_logs(log_sample)
+    assert parsed["local_failover_observed"] is True
+    assert parsed["terminal_health_recorded"] is True
+    assert parsed["log_drain_ms"] == 142.5
+
+    good = {
+        "kill_executed": True,
+        "drain_ms": parsed["log_drain_ms"],
+        "hung_requests": 0,
+        "local_failover_observed": parsed["local_failover_observed"],
+        "terminal_health_recorded": parsed["terminal_health_recorded"],
+        "inflight_exact_ok": True,
+    }
+    assert mod.evaluate_g5a_mid_burst_kill(good)["verdict"] == "PASS"
+
+    # Fail when drain > 500 ms, hung requests > 0, or local failover missing.
+    assert mod.evaluate_g5a_mid_burst_kill({**good, "drain_ms": 500.5})["verdict"] == "FAIL"
+    assert mod.evaluate_g5a_mid_burst_kill({**good, "hung_requests": 1})["verdict"] == "FAIL"
+    assert mod.evaluate_g5a_mid_burst_kill({**good, "local_failover_observed": False})["verdict"] == "FAIL"
+    assert mod.evaluate_g5a_mid_burst_kill({**good, "terminal_health_recorded": False})["verdict"] == "FAIL"
+
+
+def test_g5b_real_memory_refusal_4_transition_verifier():
+    """PR 1c G5(b) (#1712 I8 & #1715): Strict 4-transition verifier passes iff all 4 transitions hold and fails closed on every violation."""
+    mod = load_module()
+
+    def _clean_post_fallback_mem(spark_count: int = 4, *, leak_rank: int | None = None, rtx_other: int = 0) -> dict[str, Any]:
+        devices: list[dict[str, Any]] = [
+            {
+                "device": "rtx0",
+                "owners": {"device": "rtx0", "weights_bytes": 32 << 30, "workspace_bytes": 2 << 30, "kv_bytes": 48 << 30, "other_bytes": rtx_other},
+            }
+        ]
+        for r in range(spark_count):
+            allocs = (
+                [{"space": "pinned", "scope": "remote-arena/engram", "bytes": 50_690_260_992}]
+                if leak_rank == r
+                else []
+            )
+            devices.append(
+                {
+                    "device": f"spark{r}",
+                    "rank": r,
+                    "owners": {"device": f"spark{r}", "weights_bytes": 60 << 30, "workspace_bytes": 512 << 20, "kv_bytes": 0, "other_bytes": 0},
+                    "provenance": {"owner_ledger": {"rank": r, "runtime": {"detail": {"allocations": allocs}}}},
+                }
+            )
+        return {"memory_reconciliation": {"schema_version": 1, "ready": {"stage": "ready", "devices": devices}}}
+
+    good_logs = (
+        "2026-12-10T02:00:01Z INFO V4.1 Spark RemoteArena admission planned "
+        "engram_granted=true engram_resolved=spark engram_reason=\"auto candidate selected spark\"\n"
+        "2026-12-10T02:00:15Z WARN ENGRAM_PLACEMENT=auto fell back to mapped-only local after confirmed all-rank Spark cleanup "
+        "reason=rank 3 THP host arena allocation ENOMEM preloaded_bytes=0 mapped_reason=spark-engram-declined\n"
+    )
+
+    def _make_good_receipt() -> dict[str, Any]:
+        return {
+            "engram_placement_requested": "auto",
+            "wip_cargo_features": "dev-engram-auto-candidate",
+            "launch_env": {
+                "CUTEAFD_WIP_CARGO_FEATURES": "dev-engram-auto-candidate",
+                "CUTEAFD_BENCH_NONCE_SEED": "seed-g5b",
+            },
+            "occupier": {
+                "host": "spark-3",
+                "occupied_bytes": 80 << 30,
+                "cleaned_up": True,
+            },
+            "coordinator_logs": good_logs,
+            "memory_after_fallback": _clean_post_fallback_mem(4),
+            "bench_status": {
+                "settings": [
+                    {"name": "engram-placement", "value": "local", "source": "resolved"},
+                ]
+            },
+            "mapped_placement": {
+                "preloaded_bytes": 0,
+                "reason": "spark-engram-declined: rank 3 THP ENOMEM",
+            },
+            "sibling_workers_alive": {"spark-0": True, "spark-1": True, "spark-2": True},
+            "serving_smoke": {"ok": True, "prompts_passed": 2, "prompts_total": 2},
+        }
+
+    # 1. PASS: all 4 transitions hold, zero synthetic hooks, real occupier cleaned up.
+    res_ok = mod.verify_g5b_real_memory_refusal_receipt(
+        _make_good_receipt(), expected_spark_ranks=4, target_spark_host="spark-3"
+    )
+    assert res_ok["ok"] is True
+    assert res_ok["verdict"] == "PASS"
+    assert res_ok["no_synthetic_refusal_hooks"] is True
+    for tkey in (
+        "t1_selected_spark_initially",
+        "t2_target_spark_declined",
+        "t3_siblings_released_zero_bytes",
+        "t4_local_fallback_republished_and_served",
+    ):
+        assert res_ok["transitions"][tkey]["ok"] is True, f"{tkey} failed unexpectedly: {res_ok}"
+    assert res_ok["transitions"]["t4_local_fallback_republished_and_served"]["effective_engram_placement"] == "local"
+    assert res_ok["transitions"]["t4_local_fallback_republished_and_served"]["preloaded_bytes"] == 0
+
+    # 2. FAIL CLOSED (#1715): Candidate stayed local initially (never selected Spark!).
+    stayed_local = _make_good_receipt()
+    stayed_local["coordinator_logs"] = (
+        "2026-12-10T02:00:01Z INFO V4.1 Spark RemoteArena admission planned "
+        "engram_granted=false engram_resolved=local engram_reason=\"insufficient spark leftover\"\n"
+    )
+    res_local = mod.verify_g5b_real_memory_refusal_receipt(stayed_local, expected_spark_ranks=4)
+    assert res_local["ok"] is False
+    assert res_local["verdict"] == "FAIL"
+    assert res_local["transitions"]["t1_selected_spark_initially"]["ok"] is False
+
+    # 3. FAIL CLOSED: Sibling Spark retained > 0 bytes (`remote-arena/engram` leaked!).
+    leaked_sibling = _make_good_receipt()
+    leaked_sibling["memory_after_fallback"] = _clean_post_fallback_mem(4, leak_rank=1)
+    res_leak = mod.verify_g5b_real_memory_refusal_receipt(leaked_sibling, expected_spark_ranks=4)
+    assert res_leak["ok"] is False
+    assert res_leak["transitions"]["t3_siblings_released_zero_bytes"]["ok"] is False
+    assert any("spark1: retained 50690260992 B" in r for r in res_leak["transitions"]["t3_siblings_released_zero_bytes"]["reasons"])
+
+    # 4. FAIL CLOSED: Sibling Spark worker died on decline.
+    dead_sibling = _make_good_receipt()
+    dead_sibling["sibling_workers_alive"]["spark-2"] = False
+    res_dead = mod.verify_g5b_real_memory_refusal_receipt(dead_sibling, expected_spark_ranks=4)
+    assert res_dead["ok"] is False
+    assert res_dead["transitions"]["t3_siblings_released_zero_bytes"]["ok"] is False
+
+    # 5. FAIL CLOSED: `preloaded_bytes != 0` (uncharged 5.72 GiB scale preload restored on fallback!).
+    bad_preload = _make_good_receipt()
+    bad_preload["mapped_placement"]["preloaded_bytes"] = 6_141_803_520
+    res_pre = mod.verify_g5b_real_memory_refusal_receipt(bad_preload, expected_spark_ranks=4)
+    assert res_pre["ok"] is False
+    assert res_pre["transitions"]["t4_local_fallback_republished_and_served"]["ok"] is False
+    assert any("preloaded_bytes == 0" in r for r in res_pre["transitions"]["t4_local_fallback_republished_and_served"]["reasons"])
+
+    # 6. FAIL CLOSED: ResolvedSettings still reported `engram-placement = spark`!
+    stale_resolved = _make_good_receipt()
+    stale_resolved["bench_status"]["settings"][0]["value"] = "spark"
+    res_stale = mod.verify_g5b_real_memory_refusal_receipt(stale_resolved, expected_spark_ranks=4)
+    assert res_stale["ok"] is False
+    assert res_stale["transitions"]["t4_local_fallback_republished_and_served"]["ok"] is False
+    assert any("engram-placement must be 'local'" in r for r in res_stale["transitions"]["t4_local_fallback_republished_and_served"]["reasons"])
+
+    # 7. FAIL CLOSED: Nonzero `other_bytes` or failed serving smoke.
+    bad_other = _make_good_receipt()
+    bad_other["memory_after_fallback"] = _clean_post_fallback_mem(4, rtx_other=8192)
+    assert mod.verify_g5b_real_memory_refusal_receipt(bad_other, expected_spark_ranks=4)["ok"] is False
+    bad_smoke = _make_good_receipt()
+    bad_smoke["serving_smoke"] = {"ok": False, "prompts_passed": 0, "prompts_total": 2}
+    assert mod.verify_g5b_real_memory_refusal_receipt(bad_smoke, expected_spark_ranks=4)["ok"] is False
+
+    # 8. FAIL CLOSED: Forbidden test-only synthetic refusal hook present!
+    hook_rec = _make_good_receipt()
+    hook_rec["launch_env"]["CUTEAFD_TEST_FORCE_ENGRAM_DECLINE"] = "1"
+    res_hook = mod.verify_g5b_real_memory_refusal_receipt(hook_rec, expected_spark_ranks=4)
+    assert res_hook["ok"] is False
+    assert res_hook["no_synthetic_refusal_hooks"] is False
+
+    # 9. FAIL CLOSED: Occupier cleanup not confirmed.
+    no_cleanup = _make_good_receipt()
+    no_cleanup["occupier"]["cleaned_up"] = False
+    assert mod.verify_g5b_real_memory_refusal_receipt(no_cleanup, expected_spark_ranks=4)["ok"] is False
+
+
+def test_g6_exact_memory_accounting_and_leak_detector():
+    """PR 1c G6: Exact coordinator GPU/host + Spark other_bytes == 0, RemoteArenaTelemetryGuard census, zero post-shutdown retention, and leak detection."""
+    mod = load_module()
+    expected_4spark = mod.expected_v41_engram_bytes_per_rank(4, "fp8")
+    assert expected_4spark == 50_690_260_992
+
+    def _build_g6_payload(
+        *,
+        active: bool,
+        spark_engram_bytes: int | None = None,
+        rtx_other: int = 0,
+        host_other: int = 0,
+        pinned_tracked: int = 220 << 20,
+        include_scratch: bool | None = None,
+    ) -> dict[str, Any]:
+        use_scratch = active if include_scratch is None else include_scratch
+        allocs = (
+            [
+                {"space": "pinned", "scope": "remote-arena/engram", "bytes": spark_engram_bytes or expected_4spark},
+                {"space": "pinned", "scope": "remote-arena/registration", "bytes": 4 << 20},
+            ]
+            if active
+            else (
+                [{"space": "pinned", "scope": "remote-arena/engram", "bytes": spark_engram_bytes}]
+                if spark_engram_bytes
+                else []
+            )
+        )
+        base = make_reconciliation_payload(
+            spark_count=4,
+            rtx_other_bytes=rtx_other,
+            spark_allocs=allocs,
+            first_request_rtx_other_bytes=rtx_other,
+            pinned_tracked=pinned_tracked,
+        )
+        scopes: dict[str, int] = {"v41/engram-row-cache": 161 << 20}
+        if use_scratch:
+            scopes["v41/engram-uncached-scratch"] = 50 << 20
+        base["pinned"]["scopes"] = scopes
+        base["host_admission"] = {"other_bytes": host_other, "preloaded_bytes": 0}
+        return base
+
+    active_b = _build_g6_payload(active=True)
+    active_a = _build_g6_payload(active=True)
+    post_local = _build_g6_payload(active=False)
+    idle_ok = {"clean": True, "local_leftover_containers": [], "spark_leftover_containers": {}, "gpu_leftover_cuteafd_apps": []}
+
+    ok_cycle = mod.evaluate_g6_accounting_cycle(
+        active_b,
+        active_a,
+        post_local,
+        expected_spark_ranks=4,
+        expected_engram_bytes_per_rank=expected_4spark,
+        active_mapped_placement={"preloaded_bytes": 0},
+        post_mapped_placement={"preloaded_bytes": 0},
+        post_run_idle=idle_ok,
+    )
+    assert ok_cycle["ok"] is True
+    assert ok_cycle["verdict"] == "PASS"
+
+    # Fail: nonzero host_admission other_bytes.
+    bad_host = _build_g6_payload(active=True, host_other=4096)
+    res_host = mod.audit_g6_memory_accounting(bad_host, mode="spark", expected_spark_ranks=4)
+    assert res_host["ok"] is False
+    assert any("host_admission: forbidden nonzero other_bytes=4096" in v for v in res_host["violations"])
+
+    # Fail: census exceeds 16 MiB tolerance.
+    bad_census = _build_g6_payload(active=True, spark_engram_bytes=expected_4spark + (32 << 20))
+    res_census = mod.audit_g6_memory_accounting(
+        bad_census,
+        mode="spark",
+        expected_spark_ranks=4,
+        expected_engram_bytes_per_rank=expected_4spark,
+    )
+    assert res_census["ok"] is False
+    assert any("differs from expected" in v for v in res_census["violations"])
+
+    # Fail: pinned RAM leak across requests.
+    leaked_after = _build_g6_payload(active=True, pinned_tracked=(220 << 20) + 8192)
+    res_leak = mod.evaluate_g6_accounting_cycle(
+        active_b,
+        leaked_after,
+        post_local,
+        expected_spark_ranks=4,
+        expected_engram_bytes_per_rank=expected_4spark,
+        leak_tolerance_bytes=0,
+    )
+    assert res_leak["ok"] is False
+    assert any("pinned host tracked bytes grew" in v for v in res_leak["violations"])
+
+    # Fail: retained Engram bytes on Sparks after shutdown/fallback.
+    retained_post = _build_g6_payload(active=False, spark_engram_bytes=2 << 20)
+    res_ret = mod.evaluate_g6_accounting_cycle(
+        active_b,
+        active_a,
+        retained_post,
+        expected_spark_ranks=4,
+        expected_engram_bytes_per_rank=expected_4spark,
+    )
+    assert res_ret["ok"] is False
+    assert any("leaked 2097152 B" in v for v in res_ret["violations"])
+
+    # Fail: retained coordinator uncached scratch after fallback.
+    scratch_post = _build_g6_payload(active=False, include_scratch=True)
+    res_scratch = mod.audit_g6_memory_accounting(scratch_post, mode="local_fallback", expected_spark_ranks=4)
+    assert res_scratch["ok"] is False
+    assert any("v41/engram-uncached-scratch" in v for v in res_scratch["violations"])
+
+
+def test_e2e_not_settled_verdict_never_exits_zero(tmp_path: Path):
+    """PR 1c: A G3 'not settled' verdict propagates to overall_verdict='not settled' and non-zero CLI exit code."""
+    mod = load_module()
+    cfg = _write_topology_config(tmp_path, name="v41-ns.config", rtx_gpus=1, spark_count=4)
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    out_dir = tmp_path / "ns-out"
+
+    orig_g3 = mod.run_g3_perf_stage
+    orig_gpu_inv = mod.query_gpu_inventory
+
+    def fake_g3_not_settled(plan, client, tracker, **kwargs):
+        return {
+            "stage": "g3-perf",
+            "verdict": "not settled",
+            "topology": plan.topology_summary,
+            "stop_bar_ratio": 0.95,
+            "cells": {
+                "prefill_8k": {
+                    "cell": "prefill_8k",
+                    "statistics": {
+                        "verdict": "not settled",
+                        "settled": False,
+                        "pair_count": 21,
+                        "order_counts": {"AB": 11, "BA": 10},
+                        "mean_log_diff": -0.02,
+                        "geom_mean_ratio": 0.9802,
+                        "paired_median_ratio": 0.9810,
+                        "ci_95_ratio": [0.9210, 1.0432],
+                    },
+                }
+            },
+        }
+
+    mod.run_g3_perf_stage = fake_g3_not_settled
+    mod.query_gpu_inventory = lambda **kwargs: []
+    try:
+        rc = mod.main(
+            [
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-570-ns",
+                "--stages",
+                "g3-perf",
+                "--nonce-seed",
+                "seed-ns-570",
+                "--allow-unleased",
+                "--output-dir",
+                str(out_dir),
+            ],
+            repo_root=fake_repo,
+        )
+    finally:
+        mod.run_g3_perf_stage = orig_g3
+        mod.query_gpu_inventory = orig_gpu_inv
+
+    assert rc == 1
+    res = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+    assert res["overall_verdict"] == "not settled"
+    report = (out_dir / "REPORT.md").read_text(encoding="utf-8")
+    assert "`not settled`" in report
+    assert (out_dir / "SHA256SUMS").is_file()
+
+
+def test_e2e_mocked_g2_fidelity_g5_fault_and_g6_accounting_with_occupier_cleanup(tmp_path: Path):
+    """PR 1c E2E: Exercises mocked HTTP + subprocess + occupier Popen for g2-fidelity, g5-fault (a+b), g6-accounting, plus cleanup on failure."""
+    import io
+
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+
+    # Extend a lightweight local HTTP server supporting /health, /v1/models, /v1/stats, /v1/memory,
+    # /v1/thermal, /v1/bench/status, /v1/bench/runs, and /v1/chat/completions.
+    srv_state: dict[str, Any] = {
+        "mode": "local",
+        "engram_placement": "local",
+        "preloaded_bytes": 0,
+        "health_code": 200,
+        "run_counter": 0,
+    }
+
+    def _mem_payload() -> dict[str, Any]:
+        active = srv_state["mode"] == "spark"
+        allocs = (
+            [
+                {"space": "pinned", "scope": "remote-arena/engram", "bytes": 50_690_260_992},
+                {"space": "pinned", "scope": "remote-arena/registration", "bytes": 4 << 20},
+            ]
+            if active
+            else []
+        )
+        base = make_reconciliation_payload(
+            spark_count=4,
+            rtx_other_bytes=0,
+            spark_allocs=allocs,
+            first_request_rtx_other_bytes=0,
+            pinned_tracked=220 << 20,
+        )
+        scopes: dict[str, int] = {"v41/engram-row-cache": 161 << 20}
+        if active:
+            scopes["v41/engram-uncached-scratch"] = 50 << 20
+        base["pinned"]["scopes"] = scopes
+        base["host_admission"] = {"other_bytes": 0, "preloaded_bytes": srv_state["preloaded_bytes"]}
+        return base
+
+    class BenchMockHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send_json(self, code: int, obj: Any) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0]
+            if path == "/health":
+                self._send_json(srv_state["health_code"], {"status": "ok" if srv_state["health_code"] == 200 else "terminal"})
+            elif path == "/v1/models":
+                self._send_json(200, {"data": [{"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017"}]})
+            elif path == "/v1/memory":
+                self._send_json(200, _mem_payload())
+            elif path == "/v1/stats":
+                payload = _mem_payload()
+                payload["graph_captures"] = 0
+                self._send_json(200, payload)
+            elif path == "/v1/bench/status":
+                self._send_json(
+                    200,
+                    {
+                        "active": None,
+                        "settings": [
+                            {"name": "engram-placement", "value": srv_state["engram_placement"], "source": "resolved"}
+                        ],
+                    },
+                )
+            elif path.startswith("/v1/bench/runs/"):
+                self._send_json(
+                    200,
+                    _make_bench_report(
+                        kl=0.0142,
+                        engram_placement=srv_state["engram_placement"],
+                        preloaded_bytes=srv_state["preloaded_bytes"],
+                        mapped_reason="spark-engram-declined: rank 3 THP ENOMEM"
+                        if srv_state["mode"] == "fallback"
+                        else "ok",
+                    ),
+                )
+            elif path == "/v1/thermal":
+                self._send_json(
+                    200,
+                    {
+                        "now_s": 100.0,
+                        "available": True,
+                        "window": {
+                            "from_s": 80.0,
+                            "to_s": 100.0,
+                            "seconds": 20.0,
+                            "governor_name": "gpu-powerd",
+                            "gpus": [
+                                {
+                                    "index": 0,
+                                    "uuid": "GPU-570-TEST",
+                                    "pci_bus_id": "0000:11:00.0",
+                                    "samples": 20,
+                                    "covered_s": 20.0,
+                                    "interval": {
+                                        "covered_s": 20.0,
+                                        "reason_covered_s": 20.0,
+                                        "throttle_s": {
+                                            "sw_power_cap": 0.0,
+                                            "sw_thermal": 0.0,
+                                            "hw_thermal": 0.0,
+                                            "hw_power_brake": 0.0,
+                                            "any": 0.0,
+                                        },
+                                    },
+                                    "temperature_c": {"max": 62.0},
+                                }
+                            ],
+                        },
+                    },
+                )
+            else:
+                self._send_json(404, {"error": "unknown"})
+
+        def do_POST(self):
+            path = self.path.split("?", 1)[0]
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if path == "/v1/bench/runs":
+                srv_state["run_counter"] += 1
+                self._send_json(202, {"id": f"run-{srv_state['run_counter']}"})
+                return
+            key = json.dumps(body["messages"], sort_keys=True)
+            digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+            self._send_json(
+                200,
+                {
+                    "choices": [
+                        {
+                            "message": {"content": f"reply-{digest[:12]}", "reasoning_content": ""},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 32, "completion_tokens": 12, "prompt_cache_hit_tokens": 0},
+                    "ttft_s": 0.05,
+                    "decode_s": 0.10,
+                },
+            )
+
+    class Server(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    srv = Server(("127.0.0.1", 0), BenchMockHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    cfg = _write_topology_config(
+        tmp_path, name="v41-e2e-570.config", rtx_gpus=1, spark_count=4, port=srv.server_address[1]
+    )
+
+    occupier_cleanups: list[list[str]] = []
+    occupier_terminated = {"called": False}
+
+    class FakeOccupierProc:
+        def __init__(self, cmd, **kwargs):
+            self.cmd = cmd
+            self.stdout = io.StringIO(
+                json.dumps(
+                    {
+                        "status": "occupied",
+                        "pid": 42424,
+                        "occupied_bytes": 80 << 30,
+                        "mem_available_before_bytes": 115 << 30,
+                        "mem_available_after_bytes": 35 << 30,
+                    }
+                )
+                + "\n"
+            )
+
+        def terminate(self):
+            occupier_terminated["called"] = True
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            occupier_terminated["called"] = True
+
+    def fake_run(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        joined = " ".join(cmd_list)
+        if cmd_list[0].endswith("run.sh"):
+            srv_state["health_code"] = 200
+            if "ENGRAM_PLACEMENT=auto" in joined:
+                srv_state["mode"] = "fallback"
+                srv_state["engram_placement"] = "local"
+                srv_state["preloaded_bytes"] = 0
+            elif "ENGRAM_PLACEMENT=spark" in joined:
+                srv_state["mode"] = "spark"
+                srv_state["engram_placement"] = "spark"
+                srv_state["preloaded_bytes"] = 0
+            else:
+                srv_state["mode"] = "local"
+                srv_state["engram_placement"] = "local"
+                srv_state["preloaded_bytes"] = 0
+            return subprocess.CompletedProcess(
+                cmd_list,
+                0,
+                "== starting native Spark experts ==\n== starting native RTX coordinator ==\nstarted\n",
+                "",
+            )
+        if cmd_list[0] == "ssh" and "docker kill " in cmd_list[-1]:
+            srv_state["health_code"] = 503
+            return subprocess.CompletedProcess(cmd_list, 0, "killed\n", "")
+        if cmd_list[0] == "ssh" and "cuteafd-qual-memocc-" in cmd_list[-1]:
+            occupier_cleanups.append(cmd_list)
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+        if cmd_list[0] == "ssh" and "docker inspect" in cmd_list[-1]:
+            return subprocess.CompletedProcess(cmd_list, 0, "true\n", "")
+        if cmd_list[:2] == ["docker", "logs"]:
+            if srv_state["mode"] == "fallback":
+                return subprocess.CompletedProcess(
+                    cmd_list,
+                    0,
+                    (
+                        "INFO V4.1 Spark RemoteArena admission planned engram_granted=true engram_resolved=spark\n"
+                        "WARN ENGRAM_PLACEMENT=auto fell back to mapped-only local after confirmed all-rank Spark cleanup "
+                        "reason=rank 3 THP host arena ENOMEM preloaded_bytes=0 mapped_reason=spark-engram-declined\n"
+                    ),
+                    "",
+                )
+            return subprocess.CompletedProcess(
+                cmd_list,
+                0,
+                (
+                    "WARN Spark RemoteArena Engram read failed mid-burst; failing over explicitly to local MappedTable drain_ms=95.2\n"
+                    "ERROR RemoteArena terminal failure: rank 3 closed\n"
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    out_dir = tmp_path / "e2e-570-out"
+    try:
+        args = mod.build_parser().parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-570-e2e",
+                "--stages",
+                "g2-fidelity,g5-fault,g6-accounting",
+                "--engram-encoding",
+                "strided-ple",
+                "--wip-cargo-features",
+                "dev-engram-auto-candidate",
+                "--nonce-seed",
+                "e2e-seed-570",
+                "--g2-prompts",
+                "2",
+                "--base-url",
+                base_url,
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
+        plan = mod.build_qual_plan(args, session_id="e2e-570-sess", env={}, repo_root=fake_repo)
+        results = mod.run_qualification(
+            plan,
+            repo_root=fake_repo,
+            run_subprocess=fake_run,
+            popen_factory=FakeOccupierProc,
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert results["overall_verdict"] == "PASS"
+    assert results["stages"]["g2-fidelity"]["verdict"] == "PASS"
+    assert results["stages"]["g5-fault"]["verdict"] == "PASS"
+    assert results["stages"]["g6-accounting"]["verdict"] == "PASS"
+    assert occupier_terminated["called"] is True
+    assert len(occupier_cleanups) == 1
+
+    for fname in ("manifest.json", "g2-fidelity.json", "g5-fault.json", "g6-accounting.json", "results.json", "REPORT.md", "SHA256SUMS"):
+        assert (out_dir / fname).is_file(), f"missing {fname}"
+    report = (out_dir / "REPORT.md").read_text(encoding="utf-8")
+    assert "G2 — Exactness & Standard-Tier Fidelity (`PASS`)" in report
+    assert "G5 — Fault Injection & Real Memory-Occupancy Refusal (`PASS`)" in report
+    assert "G6 — Exact Memory Accounting & Leak Check (`PASS`)" in report
+    assert "`t1_selected_spark_initially`: `PASS`" in report
+    assert "`t4_local_fallback_republished_and_served`: `PASS`" in report
+
+
+def test_r3_f1_g5a_tracks_non_timeout_failures_and_bounded_hangs(tmp_path: Path):
+    """OCR #1730 R3 Finding #1: G5(a) must never swallow non-timeout exceptions and must enforce a bounded deadline."""
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-f1.config", rtx_gpus=1, spark_count=4)
+
+    # Unit-level: evaluate_g5a_mid_burst_kill fails closed on failed_requests or hung_requests.
+    base_good = {
+        "kill_executed": True,
+        "drain_ms": 80.0,
+        "hung_requests": 0,
+        "failed_requests": [],
+        "local_failover_observed": True,
+        "terminal_health_recorded": True,
+        "inflight_exact_ok": True,
+    }
+    assert mod.evaluate_g5a_mid_burst_kill(base_good)["verdict"] == "PASS"
+    res_failed = mod.evaluate_g5a_mid_burst_kill(
+        {**base_good, "failed_requests": ["p0: HTTPError: HTTP Error 500: Internal Server Error"]}
+    )
+    assert res_failed["verdict"] == "FAIL"
+    assert any("expected zero failed requests" in v for v in res_failed["violations"])
+    res_bad_type = mod.evaluate_g5a_mid_burst_kill({**base_good, "failed_requests": "not-a-list"})
+    assert res_bad_type["verdict"] == "FAIL"
+    assert any("invalid failed_requests payload" in v for v in res_bad_type["violations"])
+
+    def _make_g5a_plan(out_name: str, req_timeout_s: float = 0.25):
+        args = mod.build_parser().parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-570-f1",
+                "--stages",
+                "g5-fault",
+                "--g5-subtests",
+                "kill",
+                "--g2-prompts",
+                "2",
+                "--request-timeout-s",
+                str(req_timeout_s),
+                "--nonce-seed",
+                "seed-f1",
+                "--output-dir",
+                str(tmp_path / out_name),
+            ]
+        )
+        return mod.build_qual_plan(args, session_id=f"sess-{out_name}", env={}, repo_root=fake_repo)
+
+    def _fake_subproc(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[:2] == ["docker", "logs"]:
+            return subprocess.CompletedProcess(
+                cmd_list,
+                0,
+                (
+                    "WARN Spark RemoteArena Engram read failed mid-burst; failing over explicitly to local MappedTable drain_ms=55.0\n"
+                    "ERROR RemoteArena terminal failure: peer disconnected\n"
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+    # Subcase A: non-timeout exceptions (HTTP 500 / ConnectionResetError) are recorded in failed_requests and fail closed.
+    class FailingBurstClient:
+        def __init__(self) -> None:
+            self._calls = 0
+            self._lock = threading.Lock()
+
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            return None
+
+        def get_model_id(self) -> str:
+            return "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+        def chat_completion_greedy(self, *, model: str, messages: Any, max_tokens: int) -> dict[str, Any]:
+            with self._lock:
+                self._calls += 1
+                n = self._calls
+            if n == 1:
+                return {"content": "baseline-ok", "reasoning_content": "", "ttft_s": 0.01, "decode_s": 0.02, "completion_tokens": 4}
+            if n == 2:
+                raise ConnectionResetError("connection reset by peer")
+            raise urllib.error.HTTPError("http://127.0.0.1/v1/chat/completions", 503, "Service Unavailable", {}, None)
+
+        def check_health(self, *, timeout: float = 5.0) -> tuple[int | None, str]:
+            return 503, "terminal"
+
+    plan_err = _make_g5a_plan("f1-errors", req_timeout_s=2.0)
+    tracker_err = mod.TeardownTracker(run_subprocess=_fake_subproc)
+    res_err = mod.run_g5_fault_stage(plan_err, FailingBurstClient(), tracker_err, run_subprocess=_fake_subproc)
+    sub_err = res_err["subtests"]["g5a_mid_burst_kill"]
+    assert res_err["verdict"] == "FAIL"
+    assert sub_err["receipt"]["hung_requests"] == 0
+    assert len(sub_err["receipt"]["failed_requests"]) == 2
+    assert any("ConnectionResetError" in f for f in sub_err["receipt"]["failed_requests"])
+    assert any("HTTPError" in f for f in sub_err["receipt"]["failed_requests"])
+    assert sub_err["evaluation"]["verdict"] == "FAIL"
+
+    # Subcase B: blocked hung request + socket.timeout both count in hung_requests within bounded deadline (no pool hang!).
+    release_hung = threading.Event()
+
+    class HangingBurstClient:
+        def __init__(self) -> None:
+            self._calls = 0
+            self._lock = threading.Lock()
+
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            return None
+
+        def get_model_id(self) -> str:
+            return "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+        def chat_completion_greedy(self, *, model: str, messages: Any, max_tokens: int) -> dict[str, Any]:
+            with self._lock:
+                self._calls += 1
+                n = self._calls
+            if n == 1:
+                return {"content": "baseline-ok", "reasoning_content": "", "ttft_s": 0.01, "decode_s": 0.02, "completion_tokens": 4}
+            if n == 2:
+                raise urllib.error.URLError(socket.timeout("timed out"))
+            # Block far longer than plan.request_timeout_s to verify bounded deadline returns without blocking on pool exit.
+            release_hung.wait(timeout=15.0)
+            return {"content": "too-late", "reasoning_content": "", "ttft_s": 10.0, "decode_s": 1.0, "completion_tokens": 4}
+
+        def check_health(self, *, timeout: float = 5.0) -> tuple[int | None, str]:
+            return 503, "terminal"
+
+    plan_hang = _make_g5a_plan("f1-hang", req_timeout_s=0.08)
+    tracker_hang = mod.TeardownTracker(run_subprocess=_fake_subproc)
+    t0 = time.monotonic()
+    try:
+        res_hang = mod.run_g5_fault_stage(plan_hang, HangingBurstClient(), tracker_hang, run_subprocess=_fake_subproc)
+    finally:
+        release_hung.set()
+    elapsed = time.monotonic() - t0
+    sub_hang = res_hang["subtests"]["g5a_mid_burst_kill"]
+    assert elapsed < 3.0, f"G5(a) hung past bounded deadline ({elapsed:.2f}s)"
+    assert res_hang["verdict"] == "FAIL"
+    assert sub_hang["receipt"]["hung_requests"] == 2
+    assert sub_hang["receipt"]["failed_requests"] == []
+    assert sub_hang["evaluation"]["verdict"] == "FAIL"
+
+
+def test_r3_f2_g5a_terminal_health_rejects_none_and_requires_explicit_signal(tmp_path: Path):
+    """OCR #1730 R3 Finding #2: health_code=None is NOT unhealthy terminal proof; explicit terminal_health_recorded is required."""
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-f2.config", rtx_gpus=1, spark_count=4)
+
+    # Unit-level: terminal_health_recorded=False MUST FAIL even if health_post_kill_unhealthy=True or status=None/503.
+    base = {
+        "kill_executed": True,
+        "drain_ms": 60.0,
+        "hung_requests": 0,
+        "failed_requests": [],
+        "local_failover_observed": True,
+        "terminal_health_recorded": False,
+        "inflight_exact_ok": True,
+    }
+    res_none = mod.evaluate_g5a_mid_burst_kill(
+        {**base, "health_post_kill_status": None, "health_post_kill_unhealthy": True}
+    )
+    assert res_none["verdict"] == "FAIL"
+    assert res_none["terminal_health_recorded"] is False
+    assert res_none["health_post_kill_unhealthy"] is False
+
+    res_503_no_log = mod.evaluate_g5a_mid_burst_kill(
+        {**base, "health_post_kill_status": 503, "health_post_kill_unhealthy": True}
+    )
+    assert res_503_no_log["verdict"] == "FAIL"
+    assert res_503_no_log["terminal_health_recorded"] is False
+    assert res_503_no_log["health_post_kill_unhealthy"] is True
+
+    # Stage-level: connection failure (health_code=None) without terminal log line sets health_post_kill_unhealthy=False and FAILS.
+    args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-570-f2",
+            "--stages",
+            "g5-fault",
+            "--g5-subtests",
+            "kill",
+            "--g2-prompts",
+            "2",
+            "--nonce-seed",
+            "seed-f2",
+            "--output-dir",
+            str(tmp_path / "f2-out"),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="sess-f2", env={}, repo_root=fake_repo)
+
+    class HealthNoneClient:
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            return None
+
+        def get_model_id(self) -> str:
+            return "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+        def chat_completion_greedy(self, *, model: str, messages: Any, max_tokens: int) -> dict[str, Any]:
+            return {"content": "same", "reasoning_content": "", "ttft_s": 0.01, "decode_s": 0.01, "completion_tokens": 2}
+
+        def check_health(self, *, timeout: float = 5.0) -> tuple[int | None, str]:
+            return None, "URLError: [Errno 111] Connection refused"
+
+    def _logs_without_terminal(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[:2] == ["docker", "logs"]:
+            return subprocess.CompletedProcess(
+                cmd_list,
+                0,
+                "WARN Spark RemoteArena Engram read failed mid-burst; failing over explicitly to local MappedTable drain_ms=42.0\n",
+                "",
+            )
+        return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+    tracker = mod.TeardownTracker(run_subprocess=_logs_without_terminal)
+    res = mod.run_g5_fault_stage(plan, HealthNoneClient(), tracker, run_subprocess=_logs_without_terminal)
+    sub = res["subtests"]["g5a_mid_burst_kill"]
+    assert sub["receipt"]["health_post_kill_status"] is None
+    assert sub["receipt"]["health_post_kill_unhealthy"] is False
+    assert sub["receipt"]["terminal_health_recorded"] is False
+    assert sub["evaluation"]["verdict"] == "FAIL"
+    assert res["verdict"] == "FAIL"
+
+
+def test_r3_f3_g5b_occupier_readiness_timeout_and_stderr_file_redirect(tmp_path: Path):
+    """OCR #1730 R3 Finding #3: G5(b) occupier readiness read uses a bounded timeout and redirects stderr to a file (not PIPE)."""
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-f3.config", rtx_gpus=1, spark_count=4)
+
+    # Unit check on _read_line_with_timeout.
+    import io
+
+    line, timed_out = mod._read_line_with_timeout(io.StringIO('{"status":"occupied"}\n'), 1.0)
+    assert timed_out is False and line == '{"status":"occupied"}\n'
+
+    block_ev = threading.Event()
+
+    class BlockingStdout:
+        def readline(self) -> str:
+            block_ev.wait(timeout=15.0)
+            return ""
+
+        def close(self) -> None:
+            block_ev.set()
+
+    t0 = time.monotonic()
+    line2, timed_out2 = mod._read_line_with_timeout(BlockingStdout(), 0.05)
+    block_ev.set()
+    assert timed_out2 is True and line2 is None
+    assert (time.monotonic() - t0) < 2.0
+
+    # Stage check on run_g5_fault_stage (G5b): stalled occupier times out cleanly, kills process, runs remote cleanup, redirects stderr to file.
+    out_dir = tmp_path / "f3-out"
+    args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-570-f3",
+            "--stages",
+            "g5-fault",
+            "--g5-subtests",
+            "memory-refusal",
+            "--nonce-seed",
+            "seed-f3",
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="sess-f3", env={}, repo_root=fake_repo)
+
+    stall_ev = threading.Event()
+    launch_release = threading.Event()
+    observed: dict[str, Any] = {
+        "killed": False,
+        "stderr_is_pipe": None,
+        "stderr_name": None,
+        "launch_called": False,
+        "launch_terminated": False,
+        "cleanup_called": False,
+    }
+
+    class FakeStreamingLaunchProc:
+        def __init__(self, cmd, **kwargs):
+            observed["launch_called"] = True
+            observed["launch_start_new_session"] = kwargs.get("start_new_session")
+            bdir = Path((kwargs.get("env") or {})[mod.G5B_POST_PROBE_BARRIER_ENV])
+            observed["barrier_dir"] = bdir
+            (bdir / "ready").write_text("1234\n", encoding="utf-8")
+            self.returncode: int | None = None
+
+            class _LaunchStream:
+                def __init__(self_s):
+                    self_s._lines = [
+                        mod.G5B_POST_PROBE_BARRIER_MARKER + "\n",
+                    ]
+                    self_s._idx = 0
+
+                def __iter__(self_s):
+                    return self_s
+
+                def __next__(self_s) -> str:
+                    if self_s._idx < len(self_s._lines):
+                        ln = self_s._lines[self_s._idx]
+                        self_s._idx += 1
+                        return ln
+                    launch_release.wait(timeout=15.0)
+                    raise StopIteration
+
+                def close(self_s) -> None:
+                    launch_release.set()
+
+            self.stdout = _LaunchStream()
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            observed["launch_terminated"] = True
+            self.returncode = -15
+            launch_release.set()
+
+        def kill(self):
+            observed["launch_terminated"] = True
+            self.returncode = -9
+            launch_release.set()
+
+        def wait(self, timeout=None):
+            launch_release.wait(timeout=timeout)
+            return 0 if self.returncode is None else self.returncode
+
+    class StalledOccupierProc:
+        def __init__(self, cmd, **kwargs):
+            stderr_arg = kwargs.get("stderr")
+            observed["stderr_is_pipe"] = stderr_arg == subprocess.PIPE
+            observed["stderr_name"] = getattr(stderr_arg, "name", None)
+            if hasattr(stderr_arg, "write"):
+                stderr_arg.write("simulated ssh warning on stderr\n")
+                stderr_arg.flush()
+
+            class _StalledStream:
+                def readline(self_s) -> str:
+                    stall_ev.wait(timeout=15.0)
+                    return ""
+
+                def close(self_s) -> None:
+                    stall_ev.set()
+
+            self.stdout = _StalledStream()
+
+        def terminate(self):
+            stall_ev.set()
+
+        def kill(self):
+            observed["killed"] = True
+            stall_ev.set()
+
+        def wait(self, timeout=None):
+            return -9
+
+    def _fake_subproc(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0] == "ssh" and "cuteafd-qual-memocc-" in cmd_list[-1]:
+            observed["cleanup_called"] = True
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    class UnusedClient:
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            raise AssertionError("server readiness should not be awaited when occupier readiness timed out")
+
+    tracker = mod.TeardownTracker(run_subprocess=_fake_subproc)
+    t_start = time.monotonic()
+    try:
+        res = mod.run_g5_fault_stage(
+            plan,
+            UnusedClient(),
+            tracker,
+            run_subprocess=_fake_subproc,
+            popen_factory=StalledOccupierProc,
+            launch_popen_factory=FakeStreamingLaunchProc,
+            occupier_ready_timeout_s=0.05,
+        )
+    finally:
+        stall_ev.set()
+        launch_release.set()
+    elapsed = time.monotonic() - t_start
+
+    assert elapsed < 3.0, f"G5(b) occupier readiness blocked past timeout ({elapsed:.2f}s)"
+    assert observed["stderr_is_pipe"] is False
+    assert observed["stderr_name"] == str(out_dir / "g5b-occupier-stderr.log")
+    assert observed["launch_called"] is True
+    assert observed["launch_start_new_session"] is True
+    assert observed["launch_terminated"] is True
+    assert not observed["barrier_dir"].exists()
+    assert observed["killed"] is True
+    assert observed["cleanup_called"] is True
+    sub = res["subtests"]["g5b_real_memory_refusal"]
+    assert sub["receipt"]["occupier"]["launched_after_probe"] is True
+    assert sub["receipt"]["occupier"]["barrier_engaged"] is True
+    assert sub["receipt"]["occupier"]["barrier_acknowledged"] is False
+    assert sub["receipt"]["occupier"]["ready_timed_out"] is True
+    assert sub["receipt"]["occupier"]["cleaned_up"] is True
+    assert "simulated ssh warning" in sub["receipt"]["occupier"].get("stderr_tail", "")
+    assert sub["evaluation"]["verdict"] == "FAIL"
+    assert any("readiness timed out" in v for v in sub["evaluation"]["violations"])
+    assert res["verdict"] == "FAIL"
+
+
+def test_r3_f4_g5b_occupier_uses_private_mktemp_dir_and_validates_process_before_kill():
+    """OCR #1730 R3 Finding #4: G5(b) occupier uses a private mode-0700 mktemp dir with O_EXCL and verifies UID + cmdline marker before kill."""
+    mod = load_module()
+    launch1, cleanup1, pid1 = mod.build_spark_memory_occupier_commands(
+        host="spark-3", session_id="shared-sess", occupy_gib=0.001, safety_floor_gib=8.0, ttl_s=15
+    )
+    launch2, cleanup2, pid2 = mod.build_spark_memory_occupier_commands(
+        host="spark-3", session_id="shared-sess", occupy_gib=0.001, safety_floor_gib=8.0, ttl_s=15
+    )
+    # Unguessable per-run private directory template (never fixed predictable /tmp/<sess>.pid).
+    assert pid1 != pid2
+    assert ".XXXXXX/occupier.pid" in pid1
+    assert pid1 != "/tmp/cuteafd-qual-memocc-shared-sess.pid"
+    assert "mktemp -d" in launch1[-1]
+    assert "chmod 700" in launch1[-1]
+    assert "O_EXCL" in launch1[-1] and "O_NOFOLLOW" in launch1[-1]
+    assert "[ ! -L " in cleanup1[-1]
+    assert "stat -c '%u'" in cleanup1[-1]
+    assert "/proc/$pid/cmdline" in cleanup1[-1]
+    assert "grep -Fq" in cleanup1[-1]
+
+    # Live local execution of the generated remote shell snippet (without SSH) verifying 0700 dir, 0600 files,
+    # safe cleanup termination, and refusal to kill an unrelated process whose PID was placed in occupier.pid.
+    proc = subprocess.Popen(
+        ["bash", "-c", launch1[-1]],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    run_dir: Path | None = None
+    try:
+        ready_line, timed_out = mod._read_line_with_timeout(proc.stdout, 10.0)
+        assert timed_out is False, f"local occupier helper timed out: stderr={proc.stderr.read() if proc.stderr else ''}"
+        info = json.loads((ready_line or "").strip())
+        assert info["status"] == "occupied"
+        run_dir = Path(info["run_dir"])
+        pid_path = Path(info["pid_file"])
+        state_path = run_dir / "state.json"
+        marker = info["marker"]
+        assert run_dir.is_dir() and not run_dir.is_symlink()
+        assert stat.S_IMODE(os.lstat(run_dir).st_mode) == 0o700
+        assert os.lstat(run_dir).st_uid == os.getuid()
+        assert stat.S_IMODE(os.lstat(pid_path).st_mode) == 0o600
+        assert stat.S_IMODE(os.lstat(state_path).st_mode) == 0o600
+
+        # Cleanup script terminates the genuine occupier and removes the private directory.
+        rc_clean = subprocess.run(["bash", "-c", cleanup1[-1]], capture_output=True, text=True, timeout=15, check=False)
+        assert rc_clean.returncode == 0
+        proc.wait(timeout=10)
+        assert not run_dir.exists()
+
+        # Negative test: spoofed PID pointing to an unrelated process (without marker in /proc/$pid/cmdline) is NOT killed!
+        unrelated = subprocess.Popen(["sleep", "30"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        spoof_dir = Path(f"/tmp/{marker}.spoof")
+        try:
+            spoof_dir.mkdir(mode=0o700, exist_ok=True)
+            (spoof_dir / "occupier.pid").write_text(f"{unrelated.pid}\n", encoding="utf-8")
+            rc_spoof = subprocess.run(["bash", "-c", cleanup1[-1]], capture_output=True, text=True, timeout=15, check=False)
+            assert rc_spoof.returncode == 0
+            assert unrelated.poll() is None, "cleanup script must NOT kill unrelated process missing per-run marker!"
+            assert not spoof_dir.exists()
+        finally:
+            unrelated.terminate()
+            try:
+                unrelated.wait(timeout=5)
+            except Exception:
+                unrelated.kill()
+            if spoof_dir.exists():
+                for child in spoof_dir.iterdir():
+                    child.unlink(missing_ok=True)
+                spoof_dir.rmdir()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        if run_dir is not None and run_dir.exists():
+            subprocess.run(["bash", "-c", cleanup1[-1]], capture_output=True, text=True, timeout=10, check=False)
+
+
+def test_r3_f5_engram_encoding_maps_explicitly_to_verified_row_bytes():
+    """OCR #1730 R3 Finding #5: encoding maps explicitly to verified Rust row bytes (fp8/strided-ple=264, nvfp4=144)."""
+    mod = load_module()
+    assert mod.ENGRAM_FP8_ROW_BYTES == 264
+    assert mod.ENGRAM_NVFP4_ROW_BYTES == 144
+    assert mod.ENGRAM_ENCODING_ROW_BYTES == {"fp8": 264, "strided-ple": 264, "nvfp4": 144}
+
+    # Both fp8 (paired 256+8) and strided-ple (fp8_row_interleaved_v1 U8[264]) produce exact 264 B/row LPT census.
+    assert mod.expected_v41_engram_bytes_per_rank(4, "fp8") == 50_690_260_992
+    assert mod.expected_v41_engram_bytes_per_rank(4, "strided-ple") == 50_690_260_992
+    assert mod.expected_v41_engram_bytes_per_rank(6, "fp8") == 33_793_507_328
+    assert mod.expected_v41_engram_bytes_per_rank(6, "strided-ple") == 33_793_507_328
+
+    # nvfp4 (128 weight + 16 scale = 144 B/row) maps distinctly to its smaller 2 MiB-aligned LPT census.
+    nv4_4 = mod.expected_v41_engram_bytes_per_rank(4, "nvfp4")
+    nv4_6 = mod.expected_v41_engram_bytes_per_rank(6, "nvfp4")
+    assert nv4_4 == 27_648_851_968
+    assert nv4_6 == 18_433_966_080
+    assert nv4_4 % mod.REMOTE_ARENA_THP_BYTES == 0
+    assert nv4_6 % mod.REMOTE_ARENA_THP_BYTES == 0
+    assert nv4_4 < mod.expected_v41_engram_bytes_per_rank(4, "fp8")
+
+    # Unknown encoding fails closed.
+    with pytest.raises(ValueError, match="unsupported Engram encoding"):
+        mod.expected_v41_engram_bytes_per_rank(4, "int8")
+
+
+def test_r3_f6_g2_fidelity_folds_thermal_confounded_into_verdict(tmp_path: Path):
+    """OCR #1730 R3 Finding #6: thermally confounded G2 window must report CONFOUNDED (never PASS), and FAIL overrides CONFOUNDED."""
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-f6.config", rtx_gpus=1, spark_count=4)
+
+    def _run_g2_case(*, cand_kl: float, sw_thermal_s: float, out_name: str) -> dict[str, Any]:
+        args = mod.build_parser().parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-570-f6",
+                "--stages",
+                "g2-fidelity",
+                "--engram-fill",
+                "sparknest",
+                "--g2-prompts",
+                "1",
+                "--nonce-seed",
+                "seed-f6",
+                "--output-dir",
+                str(tmp_path / out_name),
+            ]
+        )
+        plan = mod.build_qual_plan(args, session_id=f"sess-{out_name}", env={}, repo_root=fake_repo)
+        state = {"is_spark": False}
+
+        def _fake_subproc(cmd, **kwargs):
+            cmd_list = [str(x) for x in cmd]
+            if cmd_list[0].endswith("run.sh"):
+                state["is_spark"] = "ENGRAM_PLACEMENT=spark" in " ".join(cmd_list)
+            return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+        class FakeG2Client:
+            def wait_ready(self, timeout_s: float = 10.0) -> None:
+                return None
+
+            def get_model_id(self) -> str:
+                return "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+            def get_memory_snapshot(self) -> dict[str, Any]:
+                allocs = (
+                    [
+                        {"space": "pinned", "scope": "remote-arena/engram", "bytes": 50_690_260_992},
+                        {"space": "pinned", "scope": "remote-arena/registration", "bytes": 4 << 20},
+                    ]
+                    if state["is_spark"]
+                    else []
+                )
+                return make_reconciliation_payload(spark_count=4, rtx_other_bytes=0, spark_allocs=allocs, pinned_tracked=200 << 20)
+
+            def chat_completion_greedy(self, *, model: str, messages: Any, max_tokens: int) -> dict[str, Any]:
+                return {"content": "exact-reply", "reasoning_content": "", "ttft_s": 0.01, "decode_s": 0.01, "completion_tokens": 2}
+
+            def run_bench_panels(self, panels: Any, *, baseline: bool = True, timeout_s: float = 60.0) -> dict[str, Any]:
+                return _make_bench_report(
+                    kl=cand_kl if state["is_spark"] else 0.0142,
+                    engram_placement="spark" if state["is_spark"] else "local",
+                )
+
+            def get_thermal(self, *, from_s: float | None = None, to_s: float | None = None) -> dict[str, Any]:
+                th_s = sw_thermal_s if (from_s is not None and state["is_spark"]) else 0.0
+                return {
+                    "now_s": 200.0,
+                    "available": True,
+                    "window": {
+                        "from_s": 180.0,
+                        "to_s": 200.0,
+                        "seconds": 20.0,
+                        "governor_name": "gpu-powerd",
+                        "gpus": [
+                            {
+                                "index": 0,
+                                "uuid": "GPU-F6",
+                                "pci_bus_id": "0000:11:00.0",
+                                "samples": 20,
+                                "covered_s": 20.0,
+                                "interval": {
+                                    "covered_s": 20.0,
+                                    "reason_covered_s": 20.0,
+                                    "throttle_s": {
+                                        "sw_power_cap": 0.0,
+                                        "sw_thermal": th_s,
+                                        "hw_thermal": 0.0,
+                                        "hw_power_brake": 0.0,
+                                        "any": th_s,
+                                    },
+                                },
+                                "temperature_c": {"max": 85.0 if th_s > 0 else 60.0},
+                            }
+                        ],
+                    },
+                }
+
+        tracker = mod.TeardownTracker(run_subprocess=_fake_subproc)
+        return mod.run_g2_fidelity_stage(plan, FakeG2Client(), tracker, run_subprocess=_fake_subproc)
+
+    # Case 1: Fidelity + memory PASS, but thermal confounded -> CONFOUNDED (never PASS!).
+    res_conf = _run_g2_case(cand_kl=0.0142, sw_thermal_s=5.0, out_name="f6-conf")
+    assert res_conf["comparisons"][0]["thermal_confounded"] is True
+    assert res_conf["comparisons"][0]["verdict"] == "CONFOUNDED"
+    assert res_conf["verdict"] == "CONFOUNDED"
+
+    # Case 2: Fidelity FAILS (KL drift) AND thermal confounded -> FAIL takes precedence over CONFOUNDED.
+    res_fail = _run_g2_case(cand_kl=0.0200, sw_thermal_s=5.0, out_name="f6-fail")
+    assert res_fail["comparisons"][0]["thermal_confounded"] is True
+    assert res_fail["comparisons"][0]["verdict"] == "FAIL"
+    assert res_fail["verdict"] == "FAIL"
+
+
+def test_r3_f7_missing_graph_captures_fails_closed_in_g3(tmp_path: Path):
+    """OCR #1730 R3 Finding #7: _stats_graph_captures returns None on missing/invalid telemetry so G3 fails closed."""
+    mod = load_module()
+    assert mod._stats_graph_captures(None) is None
+    assert mod._stats_graph_captures({}) is None
+    assert mod._stats_graph_captures({"graph_captures": None}) is None
+    assert mod._stats_graph_captures({"graph_captures": -1}) is None
+    assert mod._stats_graph_captures({"graph_captures": True}) is None
+    assert mod._stats_graph_captures({"graph_captures": "0"}) is None
+    assert mod._stats_graph_captures({"graph_captures": 0}) == 0
+    assert mod._stats_graph_captures({"graph_captures": 3}) == 3
+    assert mod._graph_captures_delta(None, 0) is None
+    assert mod._graph_captures_delta(0, None) is None
+    assert mod._graph_captures_delta(4, 2) == -2
+    assert mod._graph_captures_delta(2, 2) == 0
+
+    # analyze_paired_log_diff fails closed on None, omitted key, or negative graph_captures_delta.
+    base_pairs = [
+        {
+            "pair_index": idx,
+            "order": "AB" if idx % 2 == 0 else "BA",
+            "baseline_value": 100.0,
+            "candidate_value": 101.0,
+            "prompts_matched": True,
+            "text_exact": True,
+            "thermal_confounded": False,
+            "confound_reasons": [],
+            "baseline_graph_captures_delta": 0,
+            "candidate_graph_captures_delta": 0,
+        }
+        for idx in range(4)
+    ]
+    none_pairs = [dict(p) for p in base_pairs]
+    none_pairs[1]["candidate_graph_captures_delta"] = None
+    res_none = mod.analyze_paired_log_diff(none_pairs, stop_bar_ratio=0.95, higher_is_better=True)
+    assert res_none["verdict"] == "FAIL"
+    assert res_none["reason"] == "missing_or_invalid_graph_captures"
+    assert any("candidate_graph_captures_delta_invalid(None)" in v for v in res_none["graph_capture_violations"])
+
+    omitted_pairs = [dict(p) for p in base_pairs]
+    del omitted_pairs[2]["baseline_graph_captures_delta"]
+    res_omitted = mod.analyze_paired_log_diff(omitted_pairs, stop_bar_ratio=0.95, higher_is_better=True)
+    assert res_omitted["verdict"] == "FAIL"
+    assert res_omitted["reason"] == "missing_or_invalid_graph_captures"
+
+    # Stage-level check on run_g3_perf_stage (both prefill_8k and decode_c1): missing graph_captures in /v1/stats fails closed.
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-f7.config", rtx_gpus=1, spark_count=4)
+    for g3_mode, extra_flags, expected_cell in (
+        ("ab-8k", ["--g3-8k-pairs", "3"], "prefill_8k"),
+        ("decode", ["--g3-decode-concurrencies", "1", "--repeats", "3"], "decode_c1"),
+    ):
+        args = mod.build_parser().parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-570-f7",
+                "--stages",
+                "g3-perf",
+                "--g3-perf-mode",
+                g3_mode,
+                *extra_flags,
+                "--g2-prompts",
+                "1",
+                "--nonce-seed",
+                "seed-f7",
+                "--output-dir",
+                str(tmp_path / f"f7-out-{g3_mode}"),
+            ]
+        )
+        plan = mod.build_qual_plan(args, session_id=f"sess-f7-{g3_mode}", env={}, repo_root=fake_repo)
+
+        class MissingGraphCapturesClient:
+            def wait_ready(self, timeout_s: float = 10.0) -> None:
+                return None
+
+            def get_model_id(self) -> str:
+                return "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+            def get_stats(self) -> dict[str, Any]:
+                return {}  # Missing graph_captures!
+
+            def chat_completion_greedy(self, *, model: str, messages: Any, max_tokens: int) -> dict[str, Any]:
+                return {
+                    "content": "same-out",
+                    "reasoning_content": "",
+                    "ttft_s": 0.1,
+                    "decode_s": 0.05,
+                    "prompt_tokens": 8192,
+                    "completion_tokens": 4,
+                }
+
+            def get_thermal(self, *, from_s: float | None = None, to_s: float | None = None) -> dict[str, Any]:
+                return {
+                    "now_s": 100.0,
+                    "available": True,
+                    "window": {
+                        "from_s": 80.0,
+                        "to_s": 100.0,
+                        "seconds": 20.0,
+                        "governor_name": "gpu-powerd",
+                        "gpus": [
+                            {
+                                "index": 0,
+                                "uuid": "GPU-F7",
+                                "pci_bus_id": "0000:11:00.0",
+                                "samples": 20,
+                                "covered_s": 20.0,
+                                "interval": {
+                                    "covered_s": 20.0,
+                                    "reason_covered_s": 20.0,
+                                    "throttle_s": {"sw_power_cap": 0.0, "sw_thermal": 0.0, "hw_thermal": 0.0, "hw_power_brake": 0.0, "any": 0.0},
+                                },
+                                "temperature_c": {"max": 60.0},
+                            }
+                        ],
+                    },
+                }
+
+        def _ok_subproc(cmd, **kwargs):
+            return subprocess.CompletedProcess([str(x) for x in cmd], 0, "ok\n", "")
+
+        tracker = mod.TeardownTracker(run_subprocess=_ok_subproc)
+        res_g3 = mod.run_g3_perf_stage(plan, MissingGraphCapturesClient(), tracker, run_subprocess=_ok_subproc)
+        cell = res_g3["cells"][expected_cell]
+        assert all(p["baseline_graph_captures_delta"] is None for p in cell["pairs"])
+        assert all(p["candidate_graph_captures_delta"] is None for p in cell["pairs"])
+        assert cell["statistics"]["verdict"] == "FAIL"
+        assert cell["statistics"]["reason"] == "missing_or_invalid_graph_captures"
+        assert res_g3["verdict"] == "FAIL"
+
+
+def test_r3_f8_g6_duplicate_or_missing_engram_owner_fails_closed():
+    """OCR #1730 R3 Finding #8: audit_g6_memory_accounting must fail closed whenever len(hits) != 1 for remote-arena/engram."""
+    mod = load_module()
+    expected_4spark = mod.expected_v41_engram_bytes_per_rank(4, "fp8")
+    assert expected_4spark == 50_690_260_992
+
+    # Duplicate remote-arena/engram entries on every Spark rank (even if split in half to equal expected sum!).
+    dup_allocs = [
+        {"space": "pinned", "scope": "remote-arena/engram", "bytes": expected_4spark // 2},
+        {"space": "pinned", "scope": "remote-arena/engram", "bytes": expected_4spark // 2},
+        {"space": "pinned", "scope": "remote-arena/registration", "bytes": 4 << 20},
+    ]
+    dup_payload = make_reconciliation_payload(
+        spark_count=4,
+        rtx_other_bytes=0,
+        spark_allocs=dup_allocs,
+        first_request_rtx_other_bytes=0,
+        pinned_tracked=220 << 20,
+    )
+    dup_payload["pinned"]["scopes"] = {
+        "v41/engram-row-cache": 161 << 20,
+        "v41/engram-uncached-scratch": 50 << 20,
+    }
+    dup_payload["host_admission"] = {"other_bytes": 0, "preloaded_bytes": 0}
+
+    res_dup = mod.audit_g6_memory_accounting(
+        dup_payload,
+        mode="spark",
+        expected_spark_ranks=4,
+        expected_engram_bytes_per_rank=expected_4spark,
+    )
+    assert res_dup["ok"] is False
+    assert res_dup["verdict"] == "FAIL"
+    assert any(
+        "expected exactly one `remote-arena/engram` entry for exact census, got 2" in v
+        for v in res_dup["violations"]
+    )
+
+    # Missing remote-arena/engram entry (len(hits) == 0) also explicitly triggers exact-census fail-closed violation.
+    missing_allocs = [{"space": "pinned", "scope": "remote-arena/registration", "bytes": 4 << 20}]
+    miss_payload = make_reconciliation_payload(
+        spark_count=4,
+        rtx_other_bytes=0,
+        spark_allocs=missing_allocs,
+        first_request_rtx_other_bytes=0,
+        pinned_tracked=220 << 20,
+    )
+    miss_payload["pinned"]["scopes"] = {
+        "v41/engram-row-cache": 161 << 20,
+        "v41/engram-uncached-scratch": 50 << 20,
+    }
+    miss_payload["host_admission"] = {"other_bytes": 0, "preloaded_bytes": 0}
+
+    res_miss = mod.audit_g6_memory_accounting(
+        miss_payload,
+        mode="spark",
+        expected_spark_ranks=4,
+        expected_engram_bytes_per_rank=expected_4spark,
+    )
+    assert res_miss["ok"] is False
+    assert res_miss["verdict"] == "FAIL"
+    assert any(
+        "expected exactly one `remote-arena/engram` entry for exact census, got 0" in v
+        for v in res_miss["violations"]
+    )
+
+
+def test_r4_occupier_readiness_timeout_scaling_and_template_label(tmp_path):
+    """OCR #1732 R4: readiness timeout scales with occupy_gib, page-touch uses C-speed slice, and plan labels pid_file_template."""
+    mod = load_module()
+    assert mod.g5_occupier_ready_timeout_s(0.0) == pytest.approx(mod.G5_OCCUPIER_READY_TIMEOUT_S)
+    assert mod.g5_occupier_ready_timeout_s(80.0) == pytest.approx(220.0)
+    assert set(mod.VALID_ENGRAM_ENCODINGS).issubset(mod.ENGRAM_ENCODING_ROW_BYTES)
+
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-r4.config", rtx_gpus=1, spark_count=4)
+    args = mod.build_parser().parse_args(
+        [
+            "--config", str(cfg),
+            "--wip", "agy-570-r4",
+            "--stages", "g5-fault",
+            "--g5-occupy-gib", "80",
+            "--nonce-seed", "seed-r4",
+            "--output-dir", str(tmp_path / "r4-out"),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="sess-r4", env={}, repo_root=fake_repo)
+    occ = plan.g5_fault_plan["g5b_real_memory_refusal"]["occupier"]
+    assert occ["ready_timeout_s"] == pytest.approx(220.0)
+    assert "pid_file_template" in occ and "pid_file" not in occ
+    assert "XXXXXX/occupier.pid" in occ["pid_file_template"]
+    assert "mv[::4096]" in " ".join(occ["launch_command"])
+
+
+def test_blocker1_console_cookie_auth_for_bench_runs_and_default_secret(tmp_path: Path):
+    """Blocker 1 (#570): ServeHttpClient unlocks 303 console cookie, sends Cookie on POST /v1/bench/runs, retries expiry, and fails closed cleanly."""
+    import urllib.parse
+
+    mod = load_module()
+
+    # 1. Default console secret path resolution order: CLI > env > config > persistent default under $HOME
+    #    ONLY for the known local managed loopback deployment (fails closed when target origin is unknown/remote).
+    fake_home = tmp_path / "fake-user-home"
+    default_secret = mod.default_console_secret_file(env={"HOME": str(fake_home)})
+    assert default_secret == fake_home / ".cache/cuteafd/console/secret"
+    assert mod.resolve_console_secret_file(None, None, env={"HOME": str(fake_home)}) is None
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            None,
+            env={"HOME": str(fake_home)},
+            base_url="http://127.0.0.1:8000",
+            managed_base_url="http://127.0.0.1:8000",
+        )
+        == str(default_secret)
+    )
+    assert mod.resolve_console_secret_file(None, str(tmp_path / "cfg.sec"), env={"HOME": str(fake_home)}) is None
+    assert mod.resolve_console_secret_file(
+        None,
+        str(tmp_path / "cfg.sec"),
+        env={"HOME": str(fake_home)},
+        base_url="http://127.0.0.1:8000",
+        managed_base_url="http://127.0.0.1:8000",
+    ) == str(tmp_path / "cfg.sec")
+    assert mod.resolve_console_secret_file(
+        None,
+        str(tmp_path / "cfg.sec"),
+        env={"HOME": str(fake_home), "CONSOLE_SECRET_FILE": str(tmp_path / "env.sec")},
+        base_url="http://127.0.0.1:8000",
+        managed_base_url="http://127.0.0.1:8000",
+    ) == str(tmp_path / "env.sec")
+    assert mod.resolve_console_secret_file(
+        str(tmp_path / "cli.sec"),
+        str(tmp_path / "cfg.sec"),
+        env={"HOME": str(fake_home), "CUTEAFD_CONSOLE_SECRET_FILE": str(tmp_path / "env.sec")},
+        base_url="http://127.0.0.1:8000",
+        managed_base_url="http://127.0.0.1:8000",
+    ) == str(tmp_path / "cli.sec")
+
+    # Config CONSOLE_SECRET_FILE is extracted into ClusterTopology.
+    cfg = _write_topology_config(tmp_path, name="v41-console.config", rtx_gpus=1, spark_count=4)
+    cfg.write_text(
+        cfg.read_text(encoding="utf-8") + f"CONSOLE_SECRET_FILE={tmp_path / 'from-cfg.sec'}\n",
+        encoding="utf-8",
+    )
+    topo = mod.extract_topology(cfg, mod.parse_config_file(cfg))
+    assert topo.console_secret_file == str(tmp_path / "from-cfg.sec")
+
+    # 2. Live local HTTP server enforcing Rust ConsoleGate (303 See Other + Set-Cookie) + cuteafd-bench 403 console_locked.
+    secret_hex = "a1b2c3d4" * 8  # 64-char hex token
+    secret_file = tmp_path / "console.secret"
+    secret_file.write_text(secret_hex + "\n", encoding="utf-8")
+    bearer_key = "test-api-bearer-secret"
+
+    state: dict[str, Any] = {
+        "valid_token": secret_hex,
+        "valid_cookie": "cuteafd_console=v1.1700000000.sig0",
+        "cookie_gen": 0,
+        "expected_api_key": "",
+        "unlock_calls": 0,
+        "root_redirect_fetches": 0,
+        "bench_post_cookies": [],
+        "bench_get_cookies": [],
+        "console_mem_cookies": [],
+    }
+
+    class ConsoleLockedHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send_json(self, code: int, obj: Any) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _is_authorized(self) -> bool:
+            if state["expected_api_key"] and self.headers.get("Authorization") == f"Bearer {state['expected_api_key']}":
+                return True
+            cookie_hdr = self.headers.get("Cookie") or ""
+            return state["valid_cookie"] in cookie_hdr
+
+        def do_GET(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            if path == "/":
+                state["root_redirect_fetches"] += 1
+                self._send_json(200, {"page": "home"})
+                return
+            if path == "/console/unlock":
+                state["unlock_calls"] += 1
+                qs = urllib.parse.parse_qs(parsed.query)
+                tok = (qs.get("token") or [""])[0]
+                if tok == state["valid_token"]:
+                    state["cookie_gen"] += 1
+                    state["valid_cookie"] = f"cuteafd_console=v1.170000000{state['cookie_gen']}.sig{state['cookie_gen']}"
+                    self.send_response(303)
+                    self.send_header("Location", "/")
+                    self.send_header(
+                        "Set-Cookie",
+                        f"{state['valid_cookie']}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000",
+                    )
+                    self.end_headers()
+                else:
+                    self._send_json(401, {"error": {"type": "console_locked"}})
+                return
+            if path == "/v1/bench/status":
+                self._send_json(200, {"active": None, "settings": [{"name": "engram-placement", "value": "spark"}]})
+                return
+            if path.startswith("/v1/bench/runs/"):
+                state["bench_get_cookies"].append(self.headers.get("Cookie"))
+                self._send_json(200, _make_bench_report(kl=0.0142, engram_placement="spark"))
+                return
+            if path in ("/v1/memory", "/v1/stats"):
+                # Force fallback to /console/memory.
+                self._send_json(404 if path == "/v1/memory" else 200, {})
+                return
+            if path == "/console/memory":
+                cookie_hdr = self.headers.get("Cookie") or ""
+                state["console_mem_cookies"].append(cookie_hdr)
+                if state["valid_cookie"] not in cookie_hdr:
+                    self._send_json(401, {"error": {"type": "console_locked"}})
+                    return
+                self._send_json(200, {"schema_version": 1, "stats": make_reconciliation_payload(spark_count=4)})
+                return
+            self._send_json(404, {"error": "unknown"})
+
+        def do_POST(self):
+            path = urllib.parse.urlsplit(self.path).path
+            length = int(self.headers.get("Content-Length") or "0")
+            _ = self.rfile.read(length)
+            if path == "/v1/bench/runs":
+                state["bench_post_cookies"].append(self.headers.get("Cookie"))
+                if not self._is_authorized():
+                    self._send_json(
+                        403,
+                        {
+                            "error": {
+                                "message": "benchmark controls need the admin console link",
+                                "type": "console_locked",
+                            }
+                        },
+                    )
+                    return
+                self._send_json(202, {"id": "run-cookie-1"})
+                return
+            self._send_json(404, {"error": "unknown"})
+
+    class Server(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    srv = Server(("127.0.0.1", 0), ConsoleLockedHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        # Case A: Keyless server (api_key="") unlocks 303 cookie WITHOUT following redirect and sends Cookie on POST /v1/bench/runs!
+        client = mod.ServeHttpClient(base_url, api_key="", console_secret_file=str(secret_file))
+        report = client.run_bench_panels(["configuration", "fidelity"], baseline=True, timeout_s=10.0)
+        assert report["finished"] is True
+        assert state["unlock_calls"] == 1
+        assert state["root_redirect_fetches"] == 0, "unlock must NOT follow 303 redirect to /"
+        assert state["bench_post_cookies"][-1] == state["valid_cookie"]
+        assert state["bench_get_cookies"][-1] == state["valid_cookie"]
+
+        # Case B: Stale cached cookie (after server restart/rotation) triggers 403 -> single refresh -> retry PASS!
+        client._console_cookie = "cuteafd_console=v1.0.stale_expired"
+        report2 = client.run_bench_panels(["configuration"], baseline=False, timeout_s=10.0)
+        assert report2["finished"] is True
+        assert state["unlock_calls"] == 2
+        assert state["bench_post_cookies"][-2] == "cuteafd_console=v1.0.stale_expired"
+        assert state["bench_post_cookies"][-1] == state["valid_cookie"]
+
+        # Case C: /console/memory fallback also authenticates with cookie and retries once on stale 401!
+        client._console_cookie = "cuteafd_console=v1.0.stale_mem"
+        mem_snap = client.get_memory_snapshot()
+        assert "stats" in mem_snap and "memory_reconciliation" in mem_snap["stats"]
+        assert state["console_mem_cookies"][-2] == "cuteafd_console=v1.0.stale_mem"
+        assert state["console_mem_cookies"][-1] == state["valid_cookie"]
+
+        # Case D: Missing or wrong console secret file FAILS CLOSED with a clear diagnostic (and NEVER leaks the token!).
+        bad_secret = tmp_path / "wrong.secret"
+        bad_token = "f0e1d2c3" * 8
+        bad_secret.write_text(bad_token + "\n", encoding="utf-8")
+        bad_client = mod.ServeHttpClient(base_url, api_key="", console_secret_file=str(bad_secret))
+        with pytest.raises(RuntimeError, match="HTTP 403") as exc_info:
+            bad_client.run_bench_panels(["configuration"], baseline=False, timeout_s=10.0)
+        msg = str(exc_info.value)
+        assert "console_locked" in msg
+        assert "HTTP 401 from /console/unlock" in msg
+        assert bad_token not in msg, "diagnostic must NEVER expose the secret token!"
+
+        missing_client = mod.ServeHttpClient(base_url, api_key="", console_secret_file=str(tmp_path / "no-such-secret"))
+        with pytest.raises(RuntimeError, match="console secret file not found"):
+            missing_client.run_bench_panels(["configuration"], baseline=False, timeout_s=10.0)
+
+        # Case E: Bearer API key works directly without hitting /console/unlock.
+        state["expected_api_key"] = bearer_key
+        unlocks_before = state["unlock_calls"]
+        keyed_client = mod.ServeHttpClient(base_url, api_key=bearer_key, console_secret_file="")
+        rep_keyed = keyed_client.run_bench_panels(["configuration"], baseline=False, timeout_s=10.0)
+        assert rep_keyed["finished"] is True
+        assert state["unlock_calls"] == unlocks_before
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_blocker2_g5b_post_probe_occupier_sequencing_and_unconditional_cleanup(tmp_path: Path):
+    """Blocker 2 (#570): G5(b) launches occupier strictly AFTER spark-memory-probe.py, preserves all 4 transitions, and cleans up unconditionally."""
+    import io
+
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-b2.config", rtx_gpus=1, spark_count=4)
+    args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-570-b2",
+            "--stages",
+            "g5-fault",
+            "--g5-subtests",
+            "memory-refusal",
+            "--nonce-seed",
+            "seed-b2",
+            "--output-dir",
+            str(tmp_path / "b2-out"),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="sess-b2", env={}, repo_root=fake_repo)
+    g5b_occ_cfg = plan.g5_fault_plan["g5b_real_memory_refusal"]["occupier"]
+    assert g5b_occ_cfg["trigger_mode"] == "post_probe_barrier_two_phase"
+    assert g5b_occ_cfg["barrier_env"] == mod.G5B_POST_PROBE_BARRIER_ENV
+    assert g5b_occ_cfg["barrier_marker"] == mod.G5B_POST_PROBE_BARRIER_MARKER
+    assert g5b_occ_cfg["worker_container"] == "cuteafd-spark-expert-spark-3-19441"
+
+    # Verify post-probe barrier and launch triggers exist verbatim in run-family.sh AFTER
+    # release_spark_memory_samples (which invokes spark-memory-probe.py in release-common.sh),
+    # with the barrier strictly BEFORE `== starting native Spark experts ==`, and every Phase 2
+    # worker expert-load marker exists verbatim in Rust Spark worker sources!
+    live_repo = SCRIPT.parents[2]
+    run_family_src = (live_repo / "scripts" / "launch" / "run-family.sh").read_text(encoding="utf-8")
+    release_common_src = (live_repo / "scripts" / "lib" / "release-common.sh").read_text(encoding="utf-8")
+    assert "spark-memory-probe.py" in release_common_src
+    probe_pos = run_family_src.find("release_spark_memory_samples")
+    assert probe_pos != -1
+    barrier_pos = run_family_src.find(mod.G5B_POST_PROBE_BARRIER_MARKER, probe_pos)
+    experts_pos = run_family_src.find("== starting native Spark experts ==", probe_pos)
+    assert probe_pos < barrier_pos < experts_pos, "post-probe barrier must sit strictly between probe and worker start"
+    for trig in mod.G5B_POST_PROBE_LAUNCH_TRIGGERS:
+        trig_pos = run_family_src.find(trig, probe_pos)
+        assert trig_pos > probe_pos, f"post-probe trigger {trig!r} missing after release_spark_memory_samples in run-family.sh"
+    experts_dir = live_repo / "rust" / "crates" / "cuteafd-daemon" / "src" / "shared" / "experts"
+    experts_corpus = "\n".join(p.read_text(encoding="utf-8") for p in sorted(experts_dir.rglob("*.rs")))
+    for wmk in mod.G5B_WORKER_EXPERT_LOAD_MARKERS:
+        assert wmk in experts_corpus, f"Phase 2 worker marker {wmk!r} missing from Rust Spark worker sources"
+
+    # Verify the two-phase remote Python helper executes cleanly locally with tiny footprint & cleans up on signal!
+    tiny_launch, tiny_cleanup, _ = mod.build_spark_memory_occupier_commands(
+        host="spark-3",
+        session_id="two-phase-local",
+        occupy_gib=0.001,
+        safety_floor_gib=8.0,
+        ttl_s=15,
+        worker_container="cuteafd-spark-expert-spark-3-19441",
+        pre_stage_headroom_gib=8.0,
+    )
+    assert "Spark native push rank joined" in tiny_launch[-1]
+    assert "Spark native planes push rank joining load group" in tiny_launch[-1]
+    assert "post_expert_topup" in tiny_launch[-1]
+    assert "mv[::4096]" in tiny_launch[-1]
+    local_proc = subprocess.Popen(
+        ["bash", "-c", tiny_launch[-1]],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    local_run_dir: Path | None = None
+    try:
+        first_ln, timed_out = mod._read_line_with_timeout(local_proc.stdout, 10.0)
+        assert timed_out is False, f"two-phase helper timed out: {local_proc.stderr.read() if local_proc.stderr else ''}"
+        first_info = json.loads((first_ln or "").strip())
+        assert first_info["status"] == "occupied"
+        assert first_info["occupied_bytes"] > 0
+        assert first_info["worker_container"] == "cuteafd-spark-expert-spark-3-19441"
+        local_run_dir = Path(first_info["run_dir"])
+        rc_clean = subprocess.run(["bash", "-c", tiny_cleanup[-1]], capture_output=True, text=True, timeout=15, check=False)
+        assert rc_clean.returncode == 0
+        local_proc.wait(timeout=10)
+        assert not local_run_dir.exists()
+    finally:
+        if local_proc.poll() is None:
+            local_proc.kill()
+            local_proc.wait(timeout=5)
+        if local_run_dir is not None and local_run_dir.exists():
+            subprocess.run(["bash", "-c", tiny_cleanup[-1]], capture_output=True, text=True, timeout=10, check=False)
+
+    # 1. End-to-end streaming ordering proof: probe runs while occupier is NOT yet started -> trigger fires ->
+    #    occupier starts & emits Phase 1 + Phase 2 JSON updates -> launch finishes -> all 4 transitions PASS -> cleanup runs!
+    events: list[str] = []
+    occ_started = threading.Event()
+    occ_phase2_emitted = threading.Event()
+    cleanup_calls: list[list[str]] = []
+    occ_terminated = {"called": False}
+
+    class OrderedLaunchProc:
+        def __init__(self, cmd, **kwargs):
+            self.returncode: int | None = None
+            bdir = Path((kwargs.get("env") or {})[mod.G5B_POST_PROBE_BARRIER_ENV])
+
+            def _gen_lines():
+                # Simulate spark-memory-probe.py completing BEFORE occupier is ever spawned!
+                assert not occ_started.is_set(), "occupier MUST NOT start before spark-memory-probe.py finishes!"
+                events.append("spark_memory_probe_idle")
+                yield "probed idle spark memory\n"
+                (bdir / "ready").write_text("999\n", encoding="utf-8")
+                events.append("barrier_ready")
+                yield mod.G5B_POST_PROBE_BARRIER_MARKER + "\n"
+                # Block on the launcher acknowledgment barrier until occupier Phase 1 finishes!
+                ack_path = bdir / "ack"
+                deadline = time.monotonic() + 5.0
+                while not ack_path.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert ack_path.is_file(), "harness did not acknowledge post-probe barrier!"
+                assert ack_path.read_text(encoding="utf-8").strip() == "ok"
+                assert occ_started.is_set(), "barrier acknowledged before occupier started!"
+                events.append("barrier_acked_workers_starting")
+                yield "== starting native Spark experts ==\n"
+                occ_phase2_emitted.wait(timeout=5.0)
+                yield "== starting native RTX coordinator ==\n"
+                events.append("launch_ready")
+                self.returncode = 0
+
+            self.stdout = _gen_lines()
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            if self.returncode is None:
+                self.returncode = 0
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+    class TwoPhaseOccupierProc:
+        def __init__(self, cmd, **kwargs):
+            assert "spark_memory_probe_idle" in events, "occupier started before spark-memory-probe.py!"
+            assert "barrier_ready" in events, "occupier started before post-probe barrier!"
+            assert "barrier_acked_workers_starting" not in events, "workers started before occupier!"
+            events.append("occupier_launched")
+            occ_started.set()
+            phase1 = json.dumps(
+                {
+                    "status": "occupied",
+                    "phase": "pre_stage",
+                    "two_phase": True,
+                    "pid": 51515,
+                    "occupied_bytes": 44 << 30,
+                    "phase1_occupied_bytes": 44 << 30,
+                    "mem_available_before_bytes": 118 << 30,
+                    "mem_available_after_bytes": 74 << 30,
+                }
+            )
+            phase2 = json.dumps(
+                {
+                    "status": "occupied",
+                    "phase": "post_expert_topup",
+                    "two_phase": True,
+                    "pid": 51515,
+                    "occupied_bytes": 66 << 30,
+                    "phase1_occupied_bytes": 44 << 30,
+                    "phase2_trigger": "log:Spark native planes push rank joining load group",
+                    "mem_available_before_bytes": 118 << 30,
+                    "mem_available_after_bytes": 16 << 30,
+                }
+            )
+
+            class _TwoPhaseStream:
+                def __init__(self_s):
+                    self_s._lines = [phase1 + "\n", phase2 + "\n"]
+                    self_s._idx = 0
+
+                def readline(self_s) -> str:
+                    if self_s._idx >= len(self_s._lines):
+                        return ""
+                    ln = self_s._lines[self_s._idx]
+                    self_s._idx += 1
+                    if self_s._idx == 2:
+                        events.append("occupier_phase2")
+                        occ_phase2_emitted.set()
+                    return ln
+
+                def __iter__(self_s):
+                    return self_s
+
+                def __next__(self_s) -> str:
+                    ln = self_s.readline()
+                    if not ln:
+                        raise StopIteration
+                    return ln
+
+                def close(self_s) -> None:
+                    occ_phase2_emitted.set()
+
+            self.stdout = _TwoPhaseStream()
+
+        def terminate(self):
+            occ_terminated["called"] = True
+
+        def kill(self):
+            occ_terminated["called"] = True
+
+        def wait(self, timeout=None):
+            return 0
+
+    def _fake_subproc(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0] == "ssh" and "cuteafd-qual-memocc-" in cmd_list[-1]:
+            cleanup_calls.append(cmd_list)
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+        if cmd_list[0] == "ssh" and "docker inspect" in cmd_list[-1]:
+            return subprocess.CompletedProcess(cmd_list, 0, "true\n", "")
+        if cmd_list[:2] == ["docker", "logs"]:
+            return subprocess.CompletedProcess(
+                cmd_list,
+                0,
+                (
+                    "INFO V4.1 Spark RemoteArena admission planned engram_granted=true engram_resolved=spark\n"
+                    "WARN ENGRAM_PLACEMENT=auto fell back to mapped-only local after confirmed all-rank Spark cleanup "
+                    "reason=rank 3 THP host arena InsufficientHeadroom preloaded_bytes=0 mapped_reason=spark-engram-declined\n"
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    class FallbackClient:
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            return None
+
+        def get_model_id(self) -> str:
+            return "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+        def get_memory_snapshot(self) -> dict[str, Any]:
+            return make_reconciliation_payload(spark_count=4, rtx_other_bytes=0, spark_allocs=[])
+
+        def get_bench_status(self) -> dict[str, Any]:
+            return {"settings": [{"name": "engram-placement", "value": "local", "source": "resolved"}]}
+
+        def run_bench_panels(self, panels: Any, *, baseline: bool = False, timeout_s: float = 60.0) -> dict[str, Any]:
+            return _make_bench_report(
+                engram_placement="local",
+                preloaded_bytes=0,
+                mapped_reason="spark-engram-declined: InsufficientHeadroom",
+            )
+
+        def chat_completion_greedy(self, *, model: str, messages: Any, max_tokens: int) -> dict[str, Any]:
+            return {"content": "smoke-ok", "reasoning_content": "", "ttft_s": 0.01, "decode_s": 0.01, "completion_tokens": 2}
+
+    tracker = mod.TeardownTracker(run_subprocess=_fake_subproc)
+    res = mod.run_g5_fault_stage(
+        plan,
+        FallbackClient(),
+        tracker,
+        run_subprocess=_fake_subproc,
+        popen_factory=TwoPhaseOccupierProc,
+        launch_popen_factory=OrderedLaunchProc,
+    )
+    assert res["verdict"] == "PASS"
+    sub = res["subtests"]["g5b_real_memory_refusal"]
+    assert sub["evaluation"]["verdict"] == "PASS"
+    for tkey in (
+        "t1_selected_spark_initially",
+        "t2_target_spark_declined",
+        "t3_siblings_released_zero_bytes",
+        "t4_local_fallback_republished_and_served",
+    ):
+        assert sub["evaluation"]["transitions"][tkey]["ok"] is True
+    assert (
+        events.index("spark_memory_probe_idle")
+        < events.index("barrier_ready")
+        < events.index("occupier_launched")
+        < events.index("barrier_acked_workers_starting")
+    )
+    assert sub["receipt"]["occupier"]["launched_after_probe"] is True
+    assert sub["receipt"]["occupier"]["barrier_engaged"] is True
+    assert sub["receipt"]["occupier"]["barrier_acknowledged"] is True
+    assert sub["receipt"]["occupier"]["trigger_line"] == mod.G5B_POST_PROBE_BARRIER_MARKER
+    assert sub["receipt"]["occupier"]["occupied_bytes"] == (66 << 30)
+    assert sub["receipt"]["occupier"]["cleaned_up"] is True
+    assert occ_terminated["called"] is True
+    assert len(cleanup_calls) == 1
+
+    # 2. Unconditional cleanup on post-occupier launch failure (exception propagates, occupier terminated & remote cleanup runs).
+    cleanup_calls_err: list[list[str]] = []
+    occ_term_err = {"called": False}
+
+    class FailingAfterTriggerLaunchProc:
+        def __init__(self, cmd, **kwargs):
+            bdir = Path((kwargs.get("env") or {})[mod.G5B_POST_PROBE_BARRIER_ENV])
+            (bdir / "ready").write_text("1001\n", encoding="utf-8")
+            self.stdout = io.StringIO(mod.G5B_POST_PROBE_BARRIER_MARKER + "\nboom error\n")
+            self.returncode = 1
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return 1
+
+        def terminate(self):
+            return None
+
+        def kill(self):
+            return None
+
+    class SimpleOccProc:
+        def __init__(self, cmd, **kwargs):
+            self.stdout = io.StringIO(json.dumps({"status": "occupied", "occupied_bytes": 44 << 30}) + "\n")
+
+        def terminate(self):
+            occ_term_err["called"] = True
+
+        def kill(self):
+            occ_term_err["called"] = True
+
+        def wait(self, timeout=None):
+            return 0
+
+    def _err_subproc(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0] == "ssh" and "cuteafd-qual-memocc-" in cmd_list[-1]:
+            cleanup_calls_err.append(cmd_list)
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    tracker_err = mod.TeardownTracker(run_subprocess=_err_subproc)
+    with pytest.raises(RuntimeError, match="launch failed"):
+        mod.run_g5_fault_stage(
+            plan,
+            FallbackClient(),
+            tracker_err,
+            run_subprocess=_err_subproc,
+            popen_factory=SimpleOccProc,
+            launch_popen_factory=FailingAfterTriggerLaunchProc,
+        )
+    assert occ_term_err["called"] is True
+    assert len(cleanup_calls_err) == 1
+
+    # 3. Fail closed if launcher exits 0 without ever emitting a post-probe trigger line (occupier never started).
+    occ_should_not_run = {"called": False}
+
+    class MissingTriggerLaunchProc:
+        def __init__(self, cmd, **kwargs):
+            self.stdout = io.StringIO("unexpected silent output\n")
+            self.returncode = 0
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            return None
+
+        def kill(self):
+            return None
+
+    def _forbid_occ(cmd, **kwargs):
+        occ_should_not_run["called"] = True
+        raise AssertionError("occupier should not spawn when no post-probe trigger was emitted")
+
+    tracker_missing = mod.TeardownTracker(run_subprocess=_err_subproc)
+    res_missing = mod.run_g5_fault_stage(
+        plan,
+        FallbackClient(),
+        tracker_missing,
+        run_subprocess=_err_subproc,
+        popen_factory=_forbid_occ,
+        launch_popen_factory=MissingTriggerLaunchProc,
+    )
+    assert occ_should_not_run["called"] is False
+    assert res_missing["verdict"] == "FAIL"
+    assert res_missing["subtests"]["g5b_real_memory_refusal"]["evaluation"]["verdict"] == "FAIL"
+
+
+def test_blocker3_g3_perf_mode_comma_separated_parsing_dedup_and_rejection(tmp_path: Path, capsys):
+    """Blocker 3 (#570): --g3-perf-mode accepts comma-separated subsets, deduplicates cleanly, rejects invalid tokens, and round-trips lease_command."""
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-b3.config", rtx_gpus=1, spark_count=4)
+
+    # 1. Pure parser: single modes, comma-separated subsets, deduplication, and 'all' expansion.
+    assert mod.parse_g3_perf_modes("ab-8k") == ["ab-8k"]
+    assert mod.parse_g3_perf_modes("aa-32k") == ["aa-32k"]
+    assert mod.parse_g3_perf_modes("ab-32k") == ["ab-32k"]
+    assert mod.parse_g3_perf_modes("decode") == ["decode"]
+    assert mod.parse_g3_perf_modes("all") == ["ab-8k", "aa-32k", "ab-32k", "decode"]
+    assert mod.parse_g3_perf_modes("ab-8k,aa-32k,decode") == ["ab-8k", "aa-32k", "decode"]
+    assert mod.parse_g3_perf_modes("aa-32k, decode") == ["aa-32k", "decode"]
+    assert mod.parse_g3_perf_modes("ab-8k,decode,ab-8k,decode") == ["ab-8k", "decode"]
+    assert mod.parse_g3_perf_modes("decode,all,ab-8k") == ["decode", "ab-8k", "aa-32k", "ab-32k"]
+
+    # 2. Invalid / empty / malformed tokens fail closed with ValueError.
+    for bad in ("", "   ", ",ab-8k", "ab-8k,", "ab-8k,,decode", "bogus", "ab-8k,ab-64k", "ab-16k"):
+        with pytest.raises(ValueError, match="g3-perf-mode"):
+            mod.parse_g3_perf_modes(bad)
+
+    # 3. build_qual_plan builds ONLY the requested subset of G3 cells (bounded lease splitting).
+    parser = mod.build_parser()
+    args_sub1 = parser.parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-570-b3",
+            "--stages",
+            "g3-perf",
+            "--g3-perf-mode",
+            "ab-8k,aa-32k,decode",
+            "--g3-8k-pairs",
+            "5",
+            "--g3-32k-aa-launches",
+            "4",
+            "--nonce-seed",
+            "seed-b3-sub1",
+            "--output-dir",
+            str(tmp_path / "b3-sub1"),
+        ]
+    )
+    plan1 = mod.build_qual_plan(args_sub1, session_id="sess-b3-1", env={}, repo_root=fake_repo)
+    g3p1 = plan1.g3_perf_plan
+    assert g3p1["mode"] == "ab-8k,aa-32k,decode"
+    assert g3p1["modes"] == ["ab-8k", "aa-32k", "decode"]
+    assert len(g3p1["prefill_8k_pairs"]) == 5
+    assert len(g3p1["aa_32k_launches"]) == 4
+    assert g3p1["prefill_32k_pairs"] == []
+    assert len(g3p1["decode_pairs"]) == 3
+
+    # Verify lease_command preserves comma-separated --g3-perf-mode identically.
+    sep = plan1.lease_command.index("--")
+    reparsed1 = parser.parse_args(plan1.lease_command[sep + 3 :])
+    assert reparsed1.g3_perf_mode == "ab-8k,aa-32k,decode"
+
+    # Subset 2: aa-32k,decode skips both 8k and 32k A/B cells cleanly.
+    args_sub2 = parser.parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-570-b3",
+            "--stages",
+            "g3-perf",
+            "--g3-perf-mode",
+            "aa-32k,decode,aa-32k",
+            "--g3-32k-aa-launches",
+            "3",
+            "--nonce-seed",
+            "seed-b3-sub2",
+            "--output-dir",
+            str(tmp_path / "b3-sub2"),
+        ]
+    )
+    plan2 = mod.build_qual_plan(args_sub2, session_id="sess-b3-2", env={}, repo_root=fake_repo)
+    g3p2 = plan2.g3_perf_plan
+    assert g3p2["mode"] == "aa-32k,decode"
+    assert g3p2["modes"] == ["aa-32k", "decode"]
+    assert g3p2["prefill_8k_pairs"] == []
+    assert g3p2["prefill_32k_pairs"] == []
+    assert len(g3p2["aa_32k_launches"]) == 3
+    assert len(g3p2["decode_pairs"]) == 3
+
+    # 4. CLI main() rejects invalid comma-separated token cleanly with exit code 2.
+    rc_bad = mod.main(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-570-b3",
+            "--stages",
+            "g3-perf",
+            "--g3-perf-mode",
+            "ab-8k,unknown-cell",
+            "--nonce-seed",
+            "seed-b3-bad",
+            "--output-dir",
+            str(tmp_path / "b3-bad"),
+            "--dry-run",
+        ],
+        repo_root=fake_repo,
+    )
+    assert rc_bad == 2
+    assert "unknown --g3-perf-mode token" in capsys.readouterr().err
+
+
+def test_ocr1761_f1_post_probe_barrier_blocks_workers_until_occupier_prestage_and_rejects_bypass(tmp_path: Path):
+    """OCR #1761 Finding #1: run-family.sh post-probe acknowledgment barrier deterministically blocks worker startup until occupier Phase 1 finishes, and bypasses fail closed."""
+    mod = load_module()
+    live_repo = SCRIPT.parents[2]
+    run_family_src = (live_repo / "scripts" / "launch" / "run-family.sh").read_text(encoding="utf-8")
+
+    # Extract the exact post-probe barrier block shipped in scripts/launch/run-family.sh.
+    barrier_start = run_family_src.index('if [[ -n "${CUTEAFD_TEST_POST_PROBE_BARRIER_DIR:-}" ]]; then')
+    experts_echo = run_family_src.index('echo "== starting native Spark experts =="', barrier_start)
+    barrier_block = run_family_src[barrier_start:experts_echo]
+    assert mod.G5B_POST_PROBE_BARRIER_MARKER in barrier_block
+
+    # 1A. Real bash launcher executing the exact run-family.sh barrier block + slow occupier:
+    #     workers CANNOT start until occupier Phase 1 completes and harness writes `ack=ok`.
+    event_log = tmp_path / "barrier-events.log"
+    fake_launcher = tmp_path / "fake-v41-launch.sh"
+    fake_launcher.write_text(
+        "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                'release_die() { echo "die: $*" >&2; exit 2; }',
+                "deadline=$((SECONDS + 30))",
+                f'echo "probe_done" >> {shlex.quote(str(event_log))}',
+                'echo "probed idle spark memory"',
+                barrier_block,
+                f'echo "worker_started" >> {shlex.quote(str(event_log))}',
+                'echo "== starting native Spark experts =="',
+                'echo "== starting native RTX coordinator =="',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    fake_launcher.chmod(0o755)
+
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-f1-barrier.config", rtx_gpus=1, spark_count=4)
+    args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-570-f1",
+            "--stages",
+            "g5-fault",
+            "--g5-subtests",
+            "memory-refusal",
+            "--nonce-seed",
+            "seed-f1",
+            "--output-dir",
+            str(tmp_path / "f1-out"),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="sess-f1", env={}, repo_root=fake_repo)
+    plan.g5_fault_plan["g5b_real_memory_refusal"]["arm"]["launch_command"] = [str(fake_launcher)]
+
+    observed_barrier_dirs: list[Path] = []
+
+    def _real_popen_capturing_barrier(cmd, **kwargs):
+        bdir_val = (kwargs.get("env") or {}).get(mod.G5B_POST_PROBE_BARRIER_ENV)
+        assert bdir_val, "expected CUTEAFD_TEST_POST_PROBE_BARRIER_DIR in launch env"
+        observed_barrier_dirs.append(Path(bdir_val))
+        return subprocess.Popen(cmd, **kwargs)
+
+    class DelayedPhase1Occupier:
+        def __init__(self, cmd, **kwargs):
+            # Sleep meaningfully so any unsynchronized launcher would have already started workers!
+            def _slow_stream():
+                time.sleep(0.25)
+                with open(event_log, "a", encoding="utf-8") as fh:
+                    fh.write("occupier_phase1_done\n")
+                yield json.dumps(
+                    {
+                        "status": "occupied",
+                        "phase": "pre_stage",
+                        "two_phase": True,
+                        "pid": 61616,
+                        "occupied_bytes": 44 << 30,
+                        "phase1_occupied_bytes": 44 << 30,
+                    }
+                ) + "\n"
+
+            self.stdout = _slow_stream()
+
+        def terminate(self):
+            return None
+
+        def kill(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    def _subproc(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0] == "ssh" and "docker inspect" in cmd_list[-1]:
+            return subprocess.CompletedProcess(cmd_list, 0, "true\n", "")
+        if cmd_list[:2] == ["docker", "logs"]:
+            return subprocess.CompletedProcess(
+                cmd_list,
+                0,
+                (
+                    "INFO V4.1 Spark RemoteArena admission planned engram_granted=true engram_resolved=spark\n"
+                    "WARN ENGRAM_PLACEMENT=auto fell back to mapped-only local after confirmed all-rank Spark cleanup "
+                    "reason=rank 3 THP host arena InsufficientHeadroom preloaded_bytes=0 mapped_reason=spark-engram-declined\n"
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    class OkClient:
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            return None
+
+        def get_model_id(self) -> str:
+            return "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+        def get_memory_snapshot(self) -> dict[str, Any]:
+            return make_reconciliation_payload(spark_count=4, rtx_other_bytes=0, spark_allocs=[])
+
+        def get_bench_status(self) -> dict[str, Any]:
+            return {"settings": [{"name": "engram-placement", "value": "local", "source": "resolved"}]}
+
+        def run_bench_panels(self, panels: Any, *, baseline: bool = False, timeout_s: float = 60.0) -> dict[str, Any]:
+            return _make_bench_report(
+                engram_placement="local",
+                preloaded_bytes=0,
+                mapped_reason="spark-engram-declined: InsufficientHeadroom",
+            )
+
+        def chat_completion_greedy(self, *, model: str, messages: Any, max_tokens: int) -> dict[str, Any]:
+            return {"content": "smoke-ok", "reasoning_content": "", "ttft_s": 0.01, "decode_s": 0.01, "completion_tokens": 2}
+
+    tracker = mod.TeardownTracker(run_subprocess=_subproc)
+    res = mod.run_g5_fault_stage(
+        plan,
+        OkClient(),
+        tracker,
+        run_subprocess=_subproc,
+        popen_factory=DelayedPhase1Occupier,
+        launch_popen_factory=_real_popen_capturing_barrier,
+    )
+    assert res["verdict"] == "PASS"
+    sub = res["subtests"]["g5b_real_memory_refusal"]
+    assert sub["receipt"]["occupier"]["barrier_engaged"] is True
+    assert sub["receipt"]["occupier"]["barrier_acknowledged"] is True
+    lines = [ln.strip() for ln in event_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert lines == ["probe_done", "occupier_phase1_done", "worker_started"], f"unexpected barrier ordering: {lines}"
+    assert observed_barrier_dirs and not observed_barrier_dirs[0].exists(), "barrier dir must be cleaned up"
+
+    # 1B. Launcher that emits worker startup WITHOUT engaging the barrier fails closed immediately!
+    bypass_launcher = tmp_path / "bypass-launch.sh"
+    bypass_launcher.write_text('#!/usr/bin/env bash\necho "== starting native Spark experts =="\nsleep 10\n', encoding="utf-8")
+    bypass_launcher.chmod(0o755)
+    plan.g5_fault_plan["g5b_real_memory_refusal"]["arm"]["launch_command"] = [str(bypass_launcher)]
+    occ_spawned = {"called": False}
+
+    def _forbid_occ(cmd, **kwargs):
+        occ_spawned["called"] = True
+        raise AssertionError("occupier must not spawn after barrier bypass")
+
+    tracker_bp = mod.TeardownTracker(run_subprocess=_subproc)
+    with pytest.raises(RuntimeError, match="bypassed post-probe barrier"):
+        mod.run_g5_fault_stage(
+            plan,
+            OkClient(),
+            tracker_bp,
+            run_subprocess=_subproc,
+            popen_factory=_forbid_occ,
+            launch_popen_factory=subprocess.Popen,
+        )
+    assert occ_spawned["called"] is False
+
+    # 1C. Real run-family.sh barrier snippet rejects abort ack, non-0700 directory, and symlinked directory.
+    abort_dir = tmp_path / "abort-bdir"
+    abort_dir.mkdir(mode=0o700)
+    os.chmod(abort_dir, 0o700)
+    (abort_dir / "ack").write_text("abort\n", encoding="utf-8")
+    abort_res = subprocess.run(
+        [str(fake_launcher)],
+        env={**os.environ, mod.G5B_POST_PROBE_BARRIER_ENV: str(abort_dir)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert abort_res.returncode != 0
+    assert "aborted by caller" in abort_res.stderr
+    assert "== starting native Spark experts ==" not in abort_res.stdout
+
+    wide_dir = tmp_path / "wide-bdir"
+    wide_dir.mkdir()
+    os.chmod(wide_dir, 0o755)
+    wide_res = subprocess.run(
+        [str(fake_launcher)],
+        env={**os.environ, mod.G5B_POST_PROBE_BARRIER_ENV: str(wide_dir)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert wide_res.returncode != 0
+    assert "mode 0700" in wide_res.stderr
+
+    link_dir = tmp_path / "link-bdir"
+    link_dir.symlink_to(abort_dir)
+    link_res = subprocess.run(
+        [str(fake_launcher)],
+        env={**os.environ, mod.G5B_POST_PROBE_BARRIER_ENV: str(link_dir)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert link_res.returncode != 0
+    assert "non-symlink directory" in link_res.stderr
+
+
+def test_ocr1761_f2_console_secret_origin_scoping_and_no_bearer_to_console_fallback(tmp_path: Path):
+    """OCR #1761 Finding #2: local console secret is never auto-discovered for remote/overridden origins, and Bearer 401/403 never falls back to /console/unlock."""
+    import urllib.parse
+
+    mod = load_module()
+    fake_home = tmp_path / "home-f2"
+    default_secret = mod.default_console_secret_file(env={"HOME": str(fake_home)})
+    default_secret.parent.mkdir(parents=True, exist_ok=True)
+    local_secret_tok = "11223344" * 8
+    default_secret.write_text(local_secret_tok + "\n", encoding="utf-8")
+    cfg_secret = tmp_path / "cfg-local.secret"
+    cfg_secret.write_text("55667788" * 8 + "\n", encoding="utf-8")
+
+    # 2A. Origin checks & resolve_console_secret_file scoping.
+    assert mod.is_loopback_base_url("http://127.0.0.1:8000") is True
+    assert mod.is_loopback_base_url("http://localhost:8000") is True
+    assert mod.is_loopback_base_url("http://[::1]:8000") is True
+    assert mod.is_loopback_base_url("https://remote.example:8000") is False
+    assert mod.is_loopback_base_url("http://192.0.2.10:8000") is False
+
+    # Local managed loopback deployment auto-discovers default persistent console secret.
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            None,
+            env={"HOME": str(fake_home)},
+            base_url="http://127.0.0.1:8000",
+            managed_base_url="http://127.0.0.1:8000",
+            base_url_overridden=False,
+        )
+        == str(default_secret)
+    )
+    # Unknown, remote, or overridden origins MUST return None (even if config had CONSOLE_SECRET_FILE).
+    assert mod.resolve_console_secret_file(None, None, env={"HOME": str(fake_home)}) is None
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            None,
+            env={"HOME": str(fake_home)},
+            base_url="https://remote.example:8000",
+            managed_base_url="http://127.0.0.1:8000",
+            base_url_overridden=True,
+        )
+        is None
+    )
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            str(cfg_secret),
+            env={"HOME": str(fake_home)},
+            base_url="http://127.0.0.1:9999",
+            managed_base_url="http://127.0.0.1:8000",
+            base_url_overridden=True,
+        )
+        is None
+    )
+    # Non-loopback ADDR in config also refuses BOTH default AND config-based secret discovery
+    # (even when base_url_overridden=False and CONSOLE_SECRET_FILE is set in config)!
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            None,
+            env={"HOME": str(fake_home)},
+            base_url="http://192.0.2.10:8000",
+            managed_base_url="http://192.0.2.10:8000",
+            base_url_overridden=False,
+        )
+        is None
+    )
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            str(cfg_secret),
+            env={"HOME": str(fake_home)},
+            base_url="http://192.0.2.10:8000",
+            managed_base_url="http://192.0.2.10:8000",
+            base_url_overridden=False,
+        )
+        is None
+    )
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            str(cfg_secret),
+            env={"HOME": str(fake_home)},
+            base_url="https://remote.example:8000",
+            managed_base_url="https://remote.example:8000",
+            base_url_overridden=False,
+        )
+        is None
+    )
+    # Local managed loopback deployment DOES honor config CONSOLE_SECRET_FILE (overriding default).
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            str(cfg_secret),
+            env={"HOME": str(fake_home)},
+            base_url="http://127.0.0.1:8000",
+            managed_base_url="http://127.0.0.1:8000",
+            base_url_overridden=False,
+        )
+        == str(cfg_secret)
+    )
+    # Explicit CLI --console-secret-file or env CONSOLE_SECRET_FILE / CUTEAFD_CONSOLE_SECRET_FILE
+    # IS honored for remote or overridden origins.
+    explicit_cli = tmp_path / "explicit-remote.secret"
+    explicit_env = tmp_path / "explicit-remote-env.secret"
+    assert (
+        mod.resolve_console_secret_file(
+            str(explicit_cli),
+            str(cfg_secret),
+            env={"HOME": str(fake_home)},
+            base_url="https://remote.example:8000",
+            managed_base_url="http://127.0.0.1:8000",
+            base_url_overridden=True,
+        )
+        == str(explicit_cli)
+    )
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            str(cfg_secret),
+            env={"HOME": str(fake_home), "CUTEAFD_CONSOLE_SECRET_FILE": str(explicit_env)},
+            base_url="http://192.0.2.10:8000",
+            managed_base_url="http://192.0.2.10:8000",
+            base_url_overridden=False,
+        )
+        == str(explicit_env)
+    )
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            str(cfg_secret),
+            env={"HOME": str(fake_home), "CONSOLE_SECRET_FILE": str(explicit_env)},
+            base_url="http://192.0.2.10:8000",
+            managed_base_url="http://192.0.2.10:8000",
+            base_url_overridden=False,
+        )
+        == str(explicit_env)
+    )
+
+    # End-to-end remote ADDR config with CONSOLE_SECRET_FILE set: extract_topology + resolve_console_secret_file
+    # MUST fail closed unless explicit CLI/env credentials are passed.
+    remote_cfg = _write_topology_config(tmp_path, name="v41-f2-remote.config", rtx_gpus=1, spark_count=4, port=8000)
+    remote_cfg.write_text(
+        remote_cfg.read_text(encoding="utf-8").replace("ADDR=127.0.0.1:8000", "ADDR=192.0.2.10:8000")
+        + f"CONSOLE_SECRET_FILE={cfg_secret}\n",
+        encoding="utf-8",
+    )
+    topo_remote_cfg = mod.extract_topology(remote_cfg, mod.parse_config_file(remote_cfg))
+    assert topo_remote_cfg.base_url == "http://192.0.2.10:8000"
+    assert topo_remote_cfg.base_url_overridden is False
+    assert topo_remote_cfg.console_secret_file == str(cfg_secret)
+    resolved_remote_cfg_none = mod.resolve_console_secret_file(
+        None,
+        topo_remote_cfg.console_secret_file,
+        env={"HOME": str(fake_home)},
+        base_url=topo_remote_cfg.base_url,
+        managed_base_url=mod.normalize_base_url(topo_remote_cfg.addr),
+        base_url_overridden=topo_remote_cfg.base_url_overridden,
+    )
+    assert resolved_remote_cfg_none is None
+    client_remote_cfg = mod.ServeHttpClient(
+        topo_remote_cfg.base_url,
+        api_key="",
+        console_secret_file=resolved_remote_cfg_none,
+        base_url_overridden=topo_remote_cfg.base_url_overridden,
+    )
+    assert client_remote_cfg._unlock_console_cookie() is None
+    assert "auto-discovery disabled" in (client_remote_cfg._last_console_unlock_error or "")
+    assert (
+        mod.resolve_console_secret_file(
+            str(explicit_cli),
+            topo_remote_cfg.console_secret_file,
+            env={"HOME": str(fake_home)},
+            base_url=topo_remote_cfg.base_url,
+            managed_base_url=mod.normalize_base_url(topo_remote_cfg.addr),
+            base_url_overridden=topo_remote_cfg.base_url_overridden,
+        )
+        == str(explicit_cli)
+    )
+
+    # extract_topology sets base_url_overridden strictly when --base-url differs from managed ADDR origin.
+    cfg = _write_topology_config(tmp_path, name="v41-f2.config", rtx_gpus=1, spark_count=4, port=8000)
+    topo_local = mod.extract_topology(cfg, mod.parse_config_file(cfg))
+    assert topo_local.base_url_overridden is False
+    topo_same = mod.extract_topology(cfg, mod.parse_config_file(cfg), base_url_override="http://127.0.0.1:8000")
+    assert topo_same.base_url_overridden is False
+    topo_diff_port = mod.extract_topology(cfg, mod.parse_config_file(cfg), base_url_override="http://127.0.0.1:9999")
+    assert topo_diff_port.base_url_overridden is True
+    topo_remote = mod.extract_topology(cfg, mod.parse_config_file(cfg), base_url_override="https://other.example:8000")
+    assert topo_remote.base_url_overridden is True
+
+    # ServeHttpClient never secretly auto-discovers default_console_secret_file when console_secret_file=None.
+    direct_client = mod.ServeHttpClient("http://127.0.0.1:8000")
+    assert direct_client.console_secret_file is None
+
+    # 2B. Live server proving ZERO /console/unlock leakage on overridden origin or Bearer 401/403!
+    observed: dict[str, Any] = {
+        "unlock_requests": [],
+        "poll_mode_403": False,
+    }
+
+    class GuardedServerHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send_json(self, code: int, obj: Any) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path == "/console/unlock":
+                observed["unlock_requests"].append(self.path)
+                self._send_json(200, {"leaked": True})
+                return
+            if parsed.path.startswith("/v1/bench/runs/"):
+                self._send_json(403, {"error": {"type": "bearer_poll_rejected"}})
+                return
+            if parsed.path == "/v1/memory":
+                self._send_json(401, {"error": {"type": "invalid_bearer"}})
+                return
+            self._send_json(404, {"error": "not_found"})
+
+        def do_POST(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
+            if parsed.path == "/v1/bench/runs":
+                if observed["poll_mode_403"]:
+                    self._send_json(202, {"id": "run-bearer-poll"})
+                    return
+                code = 401 if self.headers.get("Authorization") else 403
+                self._send_json(code, {"error": {"type": "unauthorized"}})
+                return
+            self._send_json(404, {"error": "not_found"})
+
+    class Server(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    srv = Server(("127.0.0.1", 0), GuardedServerHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    overridden_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        # Overridden base_url without explicit console_secret_file fails closed without hitting /console/unlock.
+        resolved_none = mod.resolve_console_secret_file(
+            None,
+            str(cfg_secret),
+            env={"HOME": str(fake_home)},
+            base_url=overridden_url,
+            managed_base_url="http://127.0.0.1:8000",
+            base_url_overridden=True,
+        )
+        assert resolved_none is None
+        client_overridden = mod.ServeHttpClient(
+            overridden_url,
+            api_key="",
+            console_secret_file=resolved_none,
+            base_url_overridden=True,
+        )
+        with pytest.raises(RuntimeError, match="auto-discovery disabled"):
+            client_overridden.run_bench_panels(["configuration"], baseline=False, timeout_s=5.0)
+        assert observed["unlock_requests"] == [], "overridden origin must NEVER send local console secret!"
+
+        # Bearer 401 on POST /v1/bench/runs MUST NOT fall back to /console/unlock even if console_secret_file is set!
+        client_bearer = mod.ServeHttpClient(
+            overridden_url,
+            api_key="wrong-bearer-token",
+            console_secret_file=str(default_secret),
+        )
+        with pytest.raises(RuntimeError, match="HTTP 401"):
+            client_bearer.run_bench_panels(["configuration"], baseline=False, timeout_s=5.0)
+        assert observed["unlock_requests"] == [], "Bearer 401 on POST must NEVER leak console secret to /console/unlock!"
+
+        # Bearer 403 on GET /v1/bench/runs/<id> MUST NOT fall back to /console/unlock!
+        observed["poll_mode_403"] = True
+        with pytest.raises(RuntimeError, match="HTTP 403"):
+            client_bearer.run_bench_panels(["configuration"], baseline=False, timeout_s=5.0)
+        assert observed["unlock_requests"] == [], "Bearer 403 on GET poll must NEVER leak console secret to /console/unlock!"
+
+        # Bearer 401 on GET /v1/memory MUST NOT fall back to /console/unlock!
+        with pytest.raises(RuntimeError, match="HTTP 401"):
+            client_bearer.get_memory_snapshot()
+        assert observed["unlock_requests"] == [], "Bearer 401 on /v1/memory must NEVER leak console secret to /console/unlock!"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_ocr1761_f3_two_phase_occupier_preserves_pre_stage_headroom_at_and_below_cutoff(tmp_path: Path):
+    """OCR #1761 Finding #3: with worker_container set, MemAvailable <= 78 GiB never drops to safety_floor pre-admission; < 74 GiB aborts cleanly with 0 allocated."""
+    mod = load_module()
+    launch_cmd, cleanup_cmd, _ = mod.build_spark_memory_occupier_commands(
+        host="spark-3",
+        session_id="f3-headroom",
+        occupy_gib=80.0,
+        safety_floor_gib=16.0,
+        ttl_s=15,
+        worker_container="cuteafd-spark-expert-spark-3-19441",
+        pre_stage_headroom_gib=74.0,
+    )
+    # Extract the inline Python source passed to `python3 -c <helper_py>` inside remote_launch.
+    shell_tokens = shlex.split(launch_cmd[-1])
+    c_idx = shell_tokens.index("-c")
+    helper_py = shell_tokens[c_idx + 1]
+
+    # 3A. Run exact generated helper logic across synthetic starting MemAvailable values
+    #     (70, 74, race-drop-to-74, 75, 76, 78, 118 GiB) with a mock mmap/meminfo shim so zero real GiB
+    #     are allocated while exercising every line of the generated helper.
+    def _run_synthetic_phase1(
+        start_gib: float, *, tag: str | None = None, post_initial_avail_gib: float | None = None
+    ) -> tuple[dict[str, Any], int]:
+        label = tag or f"{int(start_gib)}"
+        sim_dir = tmp_path / f"occ-sim-{label}"
+        sim_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(sim_dir, 0o700)
+        runner = tmp_path / f"sim-runner-{label}.py"
+        post_init_bytes = int(post_initial_avail_gib * (1 << 30)) if post_initial_avail_gib is not None else None
+        # Intercept mmap + /proc/meminfo + Phase 2 wait so the helper completes Phase 1 deterministically and stops.
+        runner.write_text(
+            "\n".join(
+                [
+                    "import json, mmap, os, pathlib, signal, sys",
+                    f"avail = [{int(start_gib * (1 << 30))}]",
+                    f"post_init = {post_init_bytes!r}",
+                    "meminfo_reads = [0]",
+                    "alloc_calls = [0]",
+                    "class _FakeMmap:",
+                    "    def __init__(self, _fd, sz, flags=0):",
+                    "        self._sz = sz",
+                    "        alloc_calls[0] += 1",
+                    "        avail[0] = max(0, avail[0] - sz)",
+                    "    def close(self): pass",
+                    "class _FakeMv:",
+                    "    def __init__(self, m): self._m = m",
+                    "    def __setitem__(self, k, v): pass",
+                    "    def release(self): pass",
+                    "mmap.mmap = _FakeMmap",
+                    "import builtins",
+                    "_orig_mv = builtins.memoryview",
+                    "builtins.memoryview = lambda obj: _FakeMv(obj) if isinstance(obj, _FakeMmap) else _orig_mv(obj)",
+                    "_orig_read_text = pathlib.Path.read_text",
+                    "def _patched_read_text(self, *a, **kw):",
+                    "    if str(self) == '/proc/meminfo':",
+                    "        meminfo_reads[0] += 1",
+                    "        if post_init is not None and meminfo_reads[0] >= 2:",
+                    "            avail[0] = post_init",
+                    "        return f'MemAvailable:   {avail[0] // 1024} kB\\n'",
+                    "    return _orig_read_text(self, *a, **kw)",
+                    "pathlib.Path.read_text = _patched_read_text",
+                    "# Stop cleanly right after Phase 1 readiness line is printed.",
+                    "_orig_print = builtins.print",
+                    "def _stopping_print(*a, **kw):",
+                    "    _orig_print(*a, **kw)",
+                    "    os.kill(os.getpid(), signal.SIGTERM)",
+                    "builtins.print = _stopping_print",
+                    f"code = {helper_py!r}",
+                    "exec(compile(code, '<occupier-helper>', 'exec'), {'__name__': '__main__'})",
+                    "_orig_print(json.dumps({'_alloc_calls': alloc_calls[0]}), flush=True)",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [sys.executable, str(runner)],
+            env={**os.environ, "CUTEAFD_MEMOCC_DIR": str(sim_dir)},
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, f"sim failed for {start_gib} GiB: stderr={proc.stderr}"
+        out_lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        assert len(out_lines) >= 2, f"unexpected output: {proc.stdout!r}"
+        return json.loads(out_lines[0]), int(json.loads(out_lines[-1])["_alloc_calls"])
+
+    # Below 74 GiB: MUST abort cleanly with 0 bytes allocated (never drop down to 16 GiB!).
+    info_70, calls_70 = _run_synthetic_phase1(70.0)
+    assert info_70["status"] == "aborted"
+    assert info_70["phase"] == "aborted_insufficient_starting_headroom"
+    assert info_70["occupied_bytes"] == 0
+    assert info_70["phase1_occupied_bytes"] == 0
+    assert calls_70 == 0
+    assert "insufficient starting MemAvailable" in info_70["error"]
+
+    # Exactly 74 GiB (before == pre_stage_floor): MUST abort fail-closed (never emit status='occupied' with 0 bytes!).
+    info_74, calls_74 = _run_synthetic_phase1(74.0)
+    assert info_74["status"] == "aborted"
+    assert info_74["phase"] == "aborted_insufficient_starting_headroom"
+    assert info_74["occupied_bytes"] == 0
+    assert info_74["phase1_occupied_bytes"] == 0
+    assert info_74["mem_available_after_bytes"] == (74 << 30)
+    assert calls_74 == 0
+    assert "insufficient starting MemAvailable" in info_74["error"]
+
+    # Concurrent dip race: starts at 75 GiB (> 74 GiB), but drops to 74 GiB before _fault_until allocates
+    # any chunk -> Phase 1 occupies 0 bytes -> MUST abort fail-closed instead of emitting status='occupied'!
+    info_zero_p1, calls_zero_p1 = _run_synthetic_phase1(75.0, tag="75-zero-p1", post_initial_avail_gib=74.0)
+    assert info_zero_p1["status"] == "aborted"
+    assert info_zero_p1["phase"] == "aborted_insufficient_starting_headroom"
+    assert info_zero_p1["occupied_bytes"] == 0
+    assert info_zero_p1["phase1_occupied_bytes"] == 0
+    assert calls_zero_p1 == 0
+    assert "Phase 1 occupied 0 bytes" in info_zero_p1["error"]
+
+    # 75..78 GiB and 118 GiB (> pre_stage_floor): MUST allocate > 0 bytes down to 74 GiB and stay two-phase!
+    for start_gib, expected_p1_gib in ((75.0, 1), (76.0, 2), (78.0, 4), (118.0, 44)):
+        info_mid, calls_mid = _run_synthetic_phase1(start_gib)
+        assert info_mid["status"] == "occupied", (start_gib, info_mid)
+        assert info_mid["phase"] == "pre_stage", (start_gib, info_mid)
+        assert info_mid["two_phase"] is True, (start_gib, info_mid)
+        assert info_mid["occupied_bytes"] == (expected_p1_gib << 30), (start_gib, info_mid)
+        assert info_mid["phase1_occupied_bytes"] == (expected_p1_gib << 30), (start_gib, info_mid)
+        assert info_mid["mem_available_after_bytes"] == (74 << 30), (start_gib, info_mid)
+        assert calls_mid > 0, (start_gib, calls_mid)
+
+    # 3B. Live OS execution of generated helper (no mocks!) verifying abort < pre_stage_headroom and capped Phase 1 inside [headroom, headroom + 4 GiB].
+    meminfo_lines = Path("/proc/meminfo").read_text(encoding="utf-8").splitlines()
+    avail_kb = next(int(ln.split()[1]) for ln in meminfo_lines if ln.startswith("MemAvailable:"))
+    avail_gib = avail_kb / (1024.0 * 1024.0)
+
+    abort_launch, abort_cleanup, _ = mod.build_spark_memory_occupier_commands(
+        host="spark-3",
+        session_id="f3-live-abort",
+        occupy_gib=2.0,
+        safety_floor_gib=8.0,
+        ttl_s=15,
+        worker_container="cuteafd-spark-expert-spark-3-19441",
+        pre_stage_headroom_gib=avail_gib + 10.0,
+    )
+    abort_proc = subprocess.run(["bash", "-c", abort_launch[-1]], capture_output=True, text=True, timeout=15, check=False)
+    assert abort_proc.returncode == 0, abort_proc.stderr
+    abort_info = json.loads(abort_proc.stdout.strip().splitlines()[0])
+    assert abort_info["status"] == "aborted"
+    assert abort_info["phase"] == "aborted_insufficient_starting_headroom"
+    assert abort_info["occupied_bytes"] == 0
+    assert not Path(abort_info["run_dir"]).exists()
+
+    if avail_gib > 10.0:
+        # Target 24 MiB above pre_stage_headroom (strictly inside the old +4 GiB bug window!).
+        tight_headroom = round(avail_gib - 0.024, 3)
+        tight_launch, tight_cleanup, _ = mod.build_spark_memory_occupier_commands(
+            host="spark-3",
+            session_id="f3-live-tight",
+            occupy_gib=2.0,
+            safety_floor_gib=8.0,
+            ttl_s=15,
+            worker_container="cuteafd-spark-expert-spark-3-19441",
+            pre_stage_headroom_gib=tight_headroom,
+        )
+        tight_proc = subprocess.Popen(
+            ["bash", "-c", tight_launch[-1]],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        tight_run_dir: Path | None = None
+        try:
+            ln, timed_out = mod._read_line_with_timeout(tight_proc.stdout, 10.0)
+            assert not timed_out, tight_proc.stderr.read() if tight_proc.stderr else ""
+            tight_info = json.loads((ln or "").strip())
+            tight_run_dir = Path(tight_info["run_dir"])
+            if tight_info["status"] == "occupied":
+                # Derive exact expected phase/two_phase from the helper's own observed MemAvailable so
+                # concurrent host RAM freeing between /proc/meminfo read and helper startup cannot flake.
+                observed_before = int(tight_info["mem_available_before_bytes"])
+                observed_headroom_delta = max(0, observed_before - int(tight_info["pre_stage_headroom_bytes"]))
+                observed_full_target = min(
+                    int(tight_info["requested_bytes"]),
+                    max(0, observed_before - int(tight_info["safety_floor_bytes"])),
+                )
+                observed_phase1_occupied = int(tight_info["phase1_occupied_bytes"])
+                if observed_phase1_occupied < observed_full_target:
+                    assert tight_info["phase"] == "pre_stage", tight_info
+                    assert tight_info["two_phase"] is True, tight_info
+                else:
+                    assert tight_info["phase"] == "complete", tight_info
+                    assert tight_info["two_phase"] is False, tight_info
+                assert 0 < observed_phase1_occupied <= min(
+                    int(tight_info["requested_bytes"]),
+                    observed_headroom_delta,
+                ) + (64 << 20), (
+                    f"Phase 1 consumed way past pre_stage_headroom: {tight_info}"
+                )
+            else:
+                # If host MemAvailable dipped 24 MiB concurrently, aborting with 0 allocated is also strictly safe!
+                assert tight_info["status"] == "aborted"
+                assert tight_info["occupied_bytes"] == 0
+        finally:
+            subprocess.run(["bash", "-c", tight_cleanup[-1]], capture_output=True, text=True, timeout=15, check=False)
+            if tight_proc.poll() is None:
+                tight_proc.kill()
+            tight_proc.wait(timeout=5)
+            assert tight_run_dir is None or not tight_run_dir.exists()
+
+    # 3C. Harness integration: aborted occupier writes `abort` to barrier, stops launcher, skips /health, and FAILS cleanly.
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-f3-abort.config", rtx_gpus=1, spark_count=4)
+    args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-570-f3",
+            "--stages",
+            "g5-fault",
+            "--g5-subtests",
+            "memory-refusal",
+            "--nonce-seed",
+            "seed-f3",
+            "--output-dir",
+            str(tmp_path / "f3-out"),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="sess-f3-abort", env={}, repo_root=fake_repo)
+    ack_seen: dict[str, str | None] = {"value": None}
+    launch_stopped = {"called": False}
+
+    class BarrierWaitingLaunch:
+        def __init__(self, cmd, **kwargs):
+            bdir = Path((kwargs.get("env") or {})[mod.G5B_POST_PROBE_BARRIER_ENV])
+            (bdir / "ready").write_text("42\n", encoding="utf-8")
+            self._bdir = bdir
+            self._ev = threading.Event()
+            self.returncode: int | None = None
+
+            def _lines():
+                yield mod.G5B_POST_PROBE_BARRIER_MARKER + "\n"
+                self._ev.wait(timeout=5.0)
+
+            self.stdout = _lines()
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            launch_stopped["called"] = True
+            ack_f = self._bdir / "ack"
+            if ack_f.is_file():
+                ack_seen["value"] = ack_f.read_text(encoding="utf-8").strip()
+            self.returncode = -15
+            self._ev.set()
+
+        def kill(self):
+            self.terminate()
+
+        def wait(self, timeout=None):
+            self._ev.wait(timeout=timeout)
+            return -15
+
+    class AbortingOccupier:
+        def __init__(self, cmd, **kwargs):
+            self.stdout = io.StringIO(
+                json.dumps(
+                    {
+                        "status": "aborted",
+                        "phase": "aborted_insufficient_starting_headroom",
+                        "error": "insufficient starting MemAvailable (70.00 GiB < required pre_stage_headroom 74.00 GiB)",
+                        "occupied_bytes": 0,
+                    }
+                )
+                + "\n"
+            )
+
+        def terminate(self):
+            return None
+
+        def kill(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    class MustNotWaitReadyClient:
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            raise AssertionError("must not await server /health after occupier aborted on insufficient headroom")
+
+    def _ok_subproc(cmd, **kwargs):
+        return subprocess.CompletedProcess([str(x) for x in cmd], 0, "", "")
+
+    res_abort = mod.run_g5_fault_stage(
+        plan,
+        MustNotWaitReadyClient(),
+        mod.TeardownTracker(run_subprocess=_ok_subproc),
+        run_subprocess=_ok_subproc,
+        popen_factory=AbortingOccupier,
+        launch_popen_factory=BarrierWaitingLaunch,
+    )
+    assert launch_stopped["called"] is True
+    assert ack_seen["value"] == "abort"
+    assert res_abort["verdict"] == "FAIL"
+    sub_ab = res_abort["subtests"]["g5b_real_memory_refusal"]
+    assert sub_ab["evaluation"]["verdict"] == "FAIL"
+    assert any("aborted before pre-stage" in v for v in sub_ab["evaluation"]["violations"])
+
+    # 3D. Launcher-side fail-closed guard: even if an occupier emits status='occupied' with occupied_bytes == 0,
+    #     run_g5_fault_stage MUST NOT write ack=ok, MUST write ack=abort, stop the launcher, and FAIL with violation!
+    ack_seen["value"] = None
+    launch_stopped["called"] = False
+
+    class ZeroByteOccupiedOccupier:
+        def __init__(self, cmd, **kwargs):
+            self.stdout = io.StringIO(
+                json.dumps(
+                    {
+                        "status": "occupied",
+                        "phase": "pre_stage",
+                        "two_phase": True,
+                        "occupied_bytes": 0,
+                        "phase1_occupied_bytes": 0,
+                    }
+                )
+                + "\n"
+            )
+
+        def terminate(self):
+            return None
+
+        def kill(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    res_zero = mod.run_g5_fault_stage(
+        plan,
+        MustNotWaitReadyClient(),
+        mod.TeardownTracker(run_subprocess=_ok_subproc),
+        run_subprocess=_ok_subproc,
+        popen_factory=ZeroByteOccupiedOccupier,
+        launch_popen_factory=BarrierWaitingLaunch,
+    )
+    assert launch_stopped["called"] is True
+    assert ack_seen["value"] == "abort"
+    assert res_zero["verdict"] == "FAIL"
+    sub_zero = res_zero["subtests"]["g5b_real_memory_refusal"]
+    assert sub_zero["receipt"]["occupier"]["barrier_acknowledged"] is False
+    assert sub_zero["receipt"]["occupier"]["aborted"] is True
+    assert "positive Phase 1 occupied_bytes" in str(sub_zero["receipt"]["occupier"].get("error") or "")
+    assert sub_zero["evaluation"]["verdict"] == "FAIL"
+    assert any("positive Phase 1 occupied_bytes" in v or "occupy > 0 bytes" in v for v in sub_zero["evaluation"]["violations"])
+
+
+def test_ocr1761_f4_timeout_kills_launcher_process_group_and_tears_down_without_stdout_close_deadlock(tmp_path: Path):
+    """OCR #1761 Finding #4: launch timeout kills the entire launcher process group (including grandchildren holding stdout) and runs teardown without deadlocking on stdout.close()."""
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-f4.config", rtx_gpus=1, spark_count=4)
+
+    def _make_plan(out_name: str):
+        args = mod.build_parser().parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-570-f4",
+                "--stages",
+                "g5-fault",
+                "--g5-subtests",
+                "memory-refusal",
+                "--nonce-seed",
+                "seed-f4",
+                "--output-dir",
+                str(tmp_path / out_name),
+            ]
+        )
+        return mod.build_qual_plan(args, session_id=f"sess-{out_name}", env={}, repo_root=fake_repo)
+
+    class ImmediateOccupier:
+        def __init__(self, cmd, **kwargs):
+            self.stdout = io.StringIO(json.dumps({"status": "occupied", "occupied_bytes": 44 << 30}) + "\n")
+
+        def terminate(self):
+            return None
+
+        def kill(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    class UnusedClient:
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            raise AssertionError("should have timed out before wait_ready")
+
+    # 4A. Real subprocess launcher with a background grandchild holding stdout write fd open in the same process group.
+    gc_pid_file = tmp_path / "grandchild.pid"
+    hanging_launcher = tmp_path / "hanging-with-grandchild.sh"
+    hanging_launcher.write_text(
+        "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                'bdir="${CUTEAFD_TEST_POST_PROBE_BARRIER_DIR:?missing}"',
+                'echo "$$" > "$bdir/ready"',
+                f'echo {shlex.quote(mod.G5B_POST_PROBE_BARRIER_MARKER)}',
+                'while [[ ! -f "$bdir/ack" ]]; do sleep 0.02; done',
+                "sleep 60 &",
+                f'echo "$!" > {shlex.quote(str(gc_pid_file))}',
+                "sleep 60",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    hanging_launcher.chmod(0o755)
+
+    plan_a = _make_plan("f4a-out")
+    plan_a.g5_fault_plan["g5b_real_memory_refusal"]["arm"]["launch_command"] = [str(hanging_launcher)]
+    teardown_labels_a: list[str] = []
+
+    def _subproc_a(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0] == "ssh" and "cuteafd-qual-memocc-" in cmd_list[-1]:
+            teardown_labels_a.append("occupier_cleanup")
+        elif cmd_list[0].endswith("stop.sh"):
+            teardown_labels_a.append("stop_sh")
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="launch timed out"):
+        mod.run_g5_fault_stage(
+            plan_a,
+            UnusedClient(),
+            mod.TeardownTracker(run_subprocess=_subproc_a),
+            run_subprocess=_subproc_a,
+            popen_factory=ImmediateOccupier,
+            launch_popen_factory=subprocess.Popen,
+            launch_timeout_override_s=0.4,
+        )
+    elapsed_a = time.monotonic() - t0
+    assert elapsed_a < 5.0, f"timeout teardown hung ({elapsed_a:.2f}s)"
+    assert "occupier_cleanup" in teardown_labels_a
+    assert "stop_sh" in teardown_labels_a
+    assert gc_pid_file.is_file()
+    gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+    # Grandchild in the launcher's process group MUST have been killed!
+    deadline = time.monotonic() + 2.0
+    gc_dead = False
+    while time.monotonic() < deadline:
+        try:
+            os.kill(gc_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            gc_dead = True
+            break
+    if not gc_dead:
+        try:
+            os.kill(gc_pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    assert gc_dead, f"background grandchild PID {gc_pid} survived launcher timeout!"
+
+    # 4B. Even if a descendant escapes into a separate session via `setsid` while still holding stdout write fd open,
+    #     cancellable select reader exits promptly and teardown completes without deadlocking!
+    escaped_pid_file = tmp_path / "escaped.pid"
+    escaped_launcher = tmp_path / "hanging-with-escaped-grandchild.sh"
+    escaped_launcher.write_text(
+        "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                'bdir="${CUTEAFD_TEST_POST_PROBE_BARRIER_DIR:?missing}"',
+                'echo "$$" > "$bdir/ready"',
+                f'echo {shlex.quote(mod.G5B_POST_PROBE_BARRIER_MARKER)}',
+                'while [[ ! -f "$bdir/ack" ]]; do sleep 0.02; done',
+                "setsid sleep 15 </dev/null &",
+                f'echo "$!" > {shlex.quote(str(escaped_pid_file))}',
+                "sleep 60",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    escaped_launcher.chmod(0o755)
+
+    plan_b = _make_plan("f4b-out")
+    plan_b.g5_fault_plan["g5b_real_memory_refusal"]["arm"]["launch_command"] = [str(escaped_launcher)]
+    teardown_labels_b: list[str] = []
+
+    def _subproc_b(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0] == "ssh" and "cuteafd-qual-memocc-" in cmd_list[-1]:
+            teardown_labels_b.append("occupier_cleanup")
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    try:
+        t1 = time.monotonic()
+        with pytest.raises(RuntimeError, match="launch timed out"):
+            mod.run_g5_fault_stage(
+                plan_b,
+                UnusedClient(),
+                mod.TeardownTracker(run_subprocess=_subproc_b),
+                run_subprocess=_subproc_b,
+                popen_factory=ImmediateOccupier,
+                launch_popen_factory=subprocess.Popen,
+                launch_timeout_override_s=0.35,
+            )
+        elapsed_b = time.monotonic() - t1
+        assert elapsed_b < 5.0, f"escaped-grandchild timeout teardown hung ({elapsed_b:.2f}s)"
+        assert "occupier_cleanup" in teardown_labels_b
+    finally:
+        if escaped_pid_file.is_file():
+            try:
+                esc_pid = int(escaped_pid_file.read_text(encoding="utf-8").strip())
+                os.kill(esc_pid, signal.SIGKILL)
+            except Exception:
+                pass
+
+    # 4C. Non-fd mock stream whose readline() stays blocked after timeout:
+    #     teardown_all() runs BEFORE reader join, and stdout.close() is NOT called while reader is still alive!
+    unblock_mock = threading.Event()
+    order_c: list[str] = []
+    close_called_while_blocked = {"value": False}
+
+    class BlockedNonFdLaunchProc:
+        def __init__(self, cmd, **kwargs):
+            bdir = Path((kwargs.get("env") or {})[mod.G5B_POST_PROBE_BARRIER_ENV])
+            (bdir / "ready").write_text("77\n", encoding="utf-8")
+            self.returncode: int | None = None
+
+            class _LockedStream:
+                def __init__(self_s):
+                    self_s._first = True
+
+                def readline(self_s) -> str:
+                    if self_s._first:
+                        self_s._first = False
+                        return mod.G5B_POST_PROBE_BARRIER_MARKER + "\n"
+                    unblock_mock.wait(timeout=15.0)
+                    return ""
+
+                def close(self_s) -> None:
+                    if not unblock_mock.is_set():
+                        close_called_while_blocked["value"] = True
+                    order_c.append("stdout_close")
+
+            self.stdout = _LockedStream()
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            if self.returncode is None:
+                raise subprocess.TimeoutExpired(cmd=["fake"], timeout=timeout or 0.1)
+            return self.returncode
+
+    def _subproc_c(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0] == "ssh" and "cuteafd-qual-memocc-" in cmd_list[-1]:
+            order_c.append("occupier_cleanup")
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    plan_c = _make_plan("f4c-out")
+    try:
+        with pytest.raises(RuntimeError, match="launch timed out"):
+            mod.run_g5_fault_stage(
+                plan_c,
+                UnusedClient(),
+                mod.TeardownTracker(run_subprocess=_subproc_c),
+                run_subprocess=_subproc_c,
+                popen_factory=ImmediateOccupier,
+                launch_popen_factory=BlockedNonFdLaunchProc,
+                launch_timeout_override_s=0.1,
+            )
+    finally:
+        unblock_mock.set()
+    assert "occupier_cleanup" in order_c
+    assert close_called_while_blocked["value"] is False, "must never call blocking stdout.close() while reader is still alive!"
+
+
+def test_ocr1762_f1_normal_launcher_and_occupier_exit_still_clean_up_pgid_descendants(tmp_path: Path):
+    """OCR #1762 Finding #1: even after the launcher or occupier leader exits 0 and is reaped, cleanup retains the dedicated PGID and kills surviving process-group descendants."""
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-1762-f1.config", rtx_gpus=1, spark_count=4)
+    args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-570-1762-f1",
+            "--stages",
+            "g5-fault",
+            "--g5-subtests",
+            "memory-refusal",
+            "--nonce-seed",
+            "seed-1762-f1",
+            "--output-dir",
+            str(tmp_path / "f1-out"),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="sess-1762-f1", env={}, repo_root=fake_repo)
+
+    # Real bash launcher that engages the post-probe barrier, spawns BOTH a normal child AND a
+    # SIGTERM-ignoring child in its dedicated process group (with fds closed so stdout EOFs cleanly),
+    # and then exits 0 normally (so launch_proc.wait() reaps the leader before wait_ready() runs!).
+    launch_child_pid_file = tmp_path / "launch-surviving-child.pid"
+    launch_stubborn_pid_file = tmp_path / "launch-stubborn-child.pid"
+    normal_exit_launcher = tmp_path / "normal-exit-with-child.sh"
+    normal_exit_launcher.write_text(
+        "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                'bdir="${CUTEAFD_TEST_POST_PROBE_BARRIER_DIR:?missing}"',
+                'echo "$$" > "$bdir/ready"',
+                f'echo {shlex.quote(mod.G5B_POST_PROBE_BARRIER_MARKER)}',
+                'while [[ ! -f "$bdir/ack" ]]; do sleep 0.02; done',
+                "sleep 60 </dev/null >/dev/null 2>&1 &",
+                f'echo "$!" > {shlex.quote(str(launch_child_pid_file))}',
+                "bash -c 'trap \"\" TERM; sleep 60' </dev/null >/dev/null 2>&1 &",
+                f'echo "$!" > {shlex.quote(str(launch_stubborn_pid_file))}',
+                "exit 0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    normal_exit_launcher.chmod(0o755)
+    plan.g5_fault_plan["g5b_real_memory_refusal"]["arm"]["launch_command"] = [str(normal_exit_launcher)]
+
+    # Real bash occupier wrapper that emits valid Phase 1 JSON (> 0 bytes), spawns a surviving child
+    # in its own dedicated process group (occ_pgid), and exits 0 immediately!
+    occ_child_pid_file = tmp_path / "occ-surviving-child.pid"
+    early_exit_occ = tmp_path / "early-exit-occ-with-child.sh"
+    occ_payload = json.dumps(
+        {"status": "occupied", "phase": "pre_stage", "two_phase": True, "occupied_bytes": 44 << 30, "phase1_occupied_bytes": 44 << 30}
+    )
+    early_exit_occ.write_text(
+        "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                "sleep 60 </dev/null >/dev/null 2>&1 &",
+                f'echo "$!" > {shlex.quote(str(occ_child_pid_file))}',
+                f"printf '%s\\n' {shlex.quote(occ_payload)}",
+                "exit 0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    early_exit_occ.chmod(0o755)
+    plan.g5_fault_plan["g5b_real_memory_refusal"]["occupier"]["launch_command"] = [str(early_exit_occ)]
+
+    children_alive_during_wait_ready: dict[str, bool] = {}
+
+    class InspectingClient:
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            # Verify both launcher children survived the launcher leader's normal exit 0!
+            for label, pfile in (
+                ("launch_child", launch_child_pid_file),
+                ("launch_stubborn", launch_stubborn_pid_file),
+                ("occ_child", occ_child_pid_file),
+            ):
+                pid = int(pfile.read_text(encoding="utf-8").strip())
+                try:
+                    os.kill(pid, 0)
+                    children_alive_during_wait_ready[label] = True
+                except ProcessLookupError:
+                    children_alive_during_wait_ready[label] = False
+
+        def get_model_id(self) -> str:
+            return "deepseek-ai/DeepSeek-V4.1"
+
+        def get_memory_snapshot(self) -> dict[str, Any]:
+            return {"devices": []}
+
+        def get_bench_status(self) -> dict[str, Any]:
+            return {}
+
+        def run_bench_panels(self, panels, *, baseline: bool = False, timeout_s: float = 30.0) -> dict[str, Any]:
+            return {}
+
+        def chat_completion_greedy(self, **kwargs) -> dict[str, Any]:
+            return {"content": "ok"}
+
+    def _ok_subproc(cmd, **kwargs):
+        return subprocess.CompletedProcess([str(x) for x in cmd], 0, "", "")
+
+    def _assert_pid_dead(pid: int, label: str) -> None:
+        deadline = time.monotonic() + 2.0
+        dead = False
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                dead = True
+                break
+        if not dead:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        assert dead, f"surviving {label} PID {pid} was NOT killed after leader exited 0!"
+
+    try:
+        mod.run_g5_fault_stage(
+            plan,
+            InspectingClient(),
+            mod.TeardownTracker(run_subprocess=_ok_subproc),
+            run_subprocess=_ok_subproc,
+            popen_factory=subprocess.Popen,
+            launch_popen_factory=subprocess.Popen,
+        )
+        assert children_alive_during_wait_ready == {
+            "launch_child": False,
+            "launch_stubborn": False,
+            "occ_child": True,
+        }, (
+            "launcher PGID descendants must be terminated BEFORE launch_proc is reaped (before wait_ready), "
+            "while occupier PGID descendants stay alive until finally!"
+        )
+        for label, pfile in (
+            ("launch_child", launch_child_pid_file),
+            ("launch_stubborn", launch_stubborn_pid_file),
+            ("occ_child", occ_child_pid_file),
+        ):
+            assert pfile.is_file(), f"missing {label} pid file"
+            _assert_pid_dead(int(pfile.read_text(encoding="utf-8").strip()), label)
+
+        # Also verify _stop_process_group NEVER signals a PGID once proc has already been reaped
+        # (prevents signaling an unrelated process group if the OS recycles the old PGID).
+        reaped_proc = subprocess.Popen(["/bin/true"], start_new_session=True)
+        reaped_pgid = reaped_proc.pid
+        assert reaped_proc.wait(timeout=5.0) == 0
+        killpg_calls: list[tuple[int, int]] = []
+        orig_killpg = mod.os.killpg
+        try:
+            def _spy_killpg(pgid_arg: int, sig_arg: int) -> None:
+                killpg_calls.append((pgid_arg, sig_arg))
+                return orig_killpg(pgid_arg, sig_arg)
+
+            mod.os.killpg = _spy_killpg  # type: ignore[assignment]
+            mod._stop_process_group(reaped_proc, pgid=reaped_pgid, term_timeout_s=1.0, kill_timeout_s=1.0)
+            mod._stop_process_group(reaped_proc, pgid=reaped_pgid, force_kill=True)
+        finally:
+            mod.os.killpg = orig_killpg  # type: ignore[assignment]
+        assert killpg_calls == [], f"_stop_process_group must never signal an already-reaped PGID: {killpg_calls}"
+
+        # Verify waitid(WNOWAIT) fallback retries EINTR/InterruptedError instead of abandoning pinned cleanup.
+        eintr_proc = subprocess.Popen(["/bin/true"], start_new_session=True)
+        orig_pidfd = getattr(mod.os, "pidfd_open", None)
+        orig_waitid = getattr(mod.os, "waitid", None)
+        waitid_attempts = {"n": 0}
+        try:
+            if callable(orig_waitid):
+                mod.os.pidfd_open = None  # type: ignore[assignment]
+                def _eintr_then_real_waitid(idtype: int, pid_arg: int, options: int):
+                    waitid_attempts["n"] += 1
+                    if waitid_attempts["n"] == 1:
+                        raise InterruptedError(mod.errno.EINTR, "interrupted")
+                    if waitid_attempts["n"] == 2:
+                        raise OSError(mod.errno.EINTR, "interrupted-oserror")
+                    return orig_waitid(idtype, pid_arg, options)
+                mod.os.waitid = _eintr_then_real_waitid  # type: ignore[assignment]
+                assert mod._wait_pid_exit_without_reap(eintr_proc, 5.0) is True
+                assert waitid_attempts["n"] >= 3
+                assert eintr_proc.returncode is None, "waitid WNOWAIT must leave leader unreaped!"
+        finally:
+            if orig_pidfd is not None:
+                mod.os.pidfd_open = orig_pidfd  # type: ignore[assignment]
+            if orig_waitid is not None:
+                mod.os.waitid = orig_waitid  # type: ignore[assignment]
+            eintr_proc.wait(timeout=5.0)
+    finally:
+        for pfile in (launch_child_pid_file, launch_stubborn_pid_file, occ_child_pid_file):
+            if pfile.is_file():
+                try:
+                    os.kill(int(pfile.read_text(encoding="utf-8").strip()), signal.SIGKILL)
+                except Exception:
+                    pass
+
+    # Guardrail: _stop_process_group MUST refuse to signal our own process group even if passed os.getpgrp().
+    class _DoneProc:
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    mod._stop_process_group(_DoneProc(), pgid=os.getpgrp(), force_kill=True)
+    mod._stop_process_group(_DoneProc(), pgid=os.getpgrp(), force_kill=False)
+
+
+def test_fix1_g2_cache_exact_v41_swa_info_and_exact_family_fail_closed():
+    """Bug 1 (#570 Run A): V4.1 SWA bounded-replay cache_exact info (exact whole restores, continuation uncovered) passes without weakening exact families."""
+    mod = load_module()
+
+    def _make_v41_cache_check(
+        *,
+        status: str = "info",
+        prompt_tokens: int = 10181,
+        prompt_restored: int = 10181,
+        prompt_rows_compared: int = 2,
+        turn_tokens: int = 9773,
+        turn_restored: int = 9773,
+        turn_rows_compared: int = 2,
+        turn_prompt_rows_compared: int = 24,
+        continuation_covered: Any = False,
+        cvc_kl: float = 0.00014487026380371933,
+        cvc_top1: Any = 1,
+        cvc_warm_argmax: Any = 455,
+        cvc_cold_argmax: Any = 455,
+        summary: str | None = None,
+    ) -> dict[str, Any]:
+        if summary is None:
+            summary = (
+                f"prompt end: {prompt_restored} restored, {prompt_rows_compared} rows byte-identical · "
+                f"turn end: {turn_restored} restored, {turn_rows_compared} rows byte-identical · "
+                "cold recompute identical · short fresh continuation path not covered"
+            )
+        return {
+            "id": "cache_exact",
+            "status": status,
+            "summary": summary,
+            "metrics": {
+                "prompt_tokens": prompt_tokens,
+                "prompt_restored": prompt_restored,
+                "prompt_rows_compared": prompt_rows_compared,
+                "turn_tokens": turn_tokens,
+                "turn_restored": turn_restored,
+                "turn_rows_compared": turn_rows_compared,
+                "turn_prompt_rows_compared": turn_prompt_rows_compared,
+                "continuation_covered": continuation_covered,
+                "continuation_seed_final_units": None,
+                "continuation_final_units": None,
+                "continuation_vs_cold": {
+                    "byte_identical": False,
+                    "kl": cvc_kl,
+                    "top1": cvc_top1,
+                    "warm_argmax": cvc_warm_argmax,
+                    "cold_argmax": cvc_cold_argmax,
+                },
+            },
+        }
+
+    def _report_with_cache(family: str | None, cache_chk: dict[str, Any] | None, *, kl: float = 0.0852762112) -> dict[str, Any]:
+        rep = _make_bench_report(kl=kl, prefill_kl=0.0840464670, cache_exact_status="pass")
+        if family is not None:
+            rep["server"]["family"] = family
+        rep["baseline"]["quality"]["checks"] = [cache_chk] if cache_chk is not None else []
+        rep["baseline"]["quality"]["status"] = "pass"
+        return rep
+
+    # 1. Positive: real Run A DeepSeek V4.1 shape (`status="info"`, exact prompt+turn restores, continuation uncovered).
+    v41_local = _report_with_cache("deepseek_v41", _make_v41_cache_check())
+    v41_spark = _report_with_cache("deepseek_v41", _make_v41_cache_check())
+    ce = mod.extract_cache_exact_summary(v41_spark)
+    assert ce["present"] is True
+    assert ce["pass"] is True
+    assert ce["status"] == "info"
+    assert ce["exact_whole_restores"] is True
+    assert ce["approximate_replay_family"] is True
+
+    ev_pass = mod.evaluate_g2_fidelity_comparison(v41_local, v41_spark, max_kl_delta=0.0)
+    assert ev_pass["ok"] is True
+    assert ev_pass["verdict"] == "PASS"
+    assert ev_pass["cache_exact"]["pass"] is True
+
+    # Also accepts `cold recompute differs (prefill not bit-reproducible; not a cache defect)` from baseline.rs:716.
+    v41_cold_diff = _report_with_cache(
+        "deepseek_v41",
+        _make_v41_cache_check(
+            summary=(
+                "prompt end: 10181 restored, 2 rows byte-identical · "
+                "turn end: 9773 restored, 2 rows byte-identical · "
+                "cold recompute differs (prefill not bit-reproducible; not a cache defect) · "
+                "short fresh continuation path not covered"
+            )
+        ),
+    )
+    assert mod.extract_cache_exact_summary(v41_cold_diff)["pass"] is True
+
+    # 2. Negative: exact families MUST NEVER pass with status="info" (zero weakening of exact families!).
+    for exact_family in ("qwen4", "glm5", "hy4", "step5", None):
+        exact_rep = _report_with_cache(exact_family, _make_v41_cache_check())
+        exact_ce = mod.extract_cache_exact_summary(exact_rep)
+        assert exact_ce["present"] is True
+        assert exact_ce["pass"] is False
+        assert exact_ce["status"] == "info"
+        assert exact_ce["reason"] == "info_status_disallowed_for_exact_family"
+        ev_exact = mod.evaluate_g2_fidelity_comparison(exact_rep, exact_rep, max_kl_delta=0.0)
+        assert ev_exact["verdict"] == "FAIL"
+        assert any("cache_exact" in v for v in ev_exact["violations"])
+
+    # 3. Negative: genuine cache_exact failures on deepseek_v41 STILL FAIL closed!
+    bad_v41_cases = [
+        ("explicit_fail", _make_v41_cache_check(status="fail")),
+        ("skipped", _make_v41_cache_check(status="skipped")),
+        ("unsupported", _make_v41_cache_check(status="unsupported")),
+        ("bare_info_no_metrics", {"id": "cache_exact", "status": "info"}),
+        ("partial_prompt_restore", _make_v41_cache_check(prompt_restored=9000)),
+        ("partial_turn_restore", _make_v41_cache_check(turn_restored=8000)),
+        ("insufficient_prompt_rows", _make_v41_cache_check(prompt_rows_compared=1)),
+        ("insufficient_turn_rows", _make_v41_cache_check(turn_rows_compared=1)),
+        ("insufficient_turn_prompt_rows", _make_v41_cache_check(turn_prompt_rows_compared=1)),
+        ("continuation_covered_true_info", _make_v41_cache_check(continuation_covered=True)),
+        (
+            "summary_rows_differ",
+            _make_v41_cache_check(
+                summary=(
+                    "prompt end: 10181 restored, rows DIFFER at [10181] · "
+                    "turn end: 9773 restored, 2 rows byte-identical · short fresh continuation path not covered"
+                )
+            ),
+        ),
+        (
+            "summary_turn_prompt_no_whole_restore",
+            _make_v41_cache_check(
+                summary=(
+                    "prompt end: 10181 restored, 2 rows byte-identical · "
+                    "turn end: 9773 restored, 2 rows byte-identical · "
+                    "turn's prompt: no whole restore (0/9750) · short fresh continuation path not covered"
+                )
+            ),
+        ),
+        ("cvc_argmax_mismatch", _make_v41_cache_check(cvc_top1=0, cvc_warm_argmax=455, cvc_cold_argmax=999)),
+        (
+            "cvc_missing_key",
+            (lambda c: (c["metrics"].pop("continuation_vs_cold"), c)[1])(_make_v41_cache_check()),
+        ),
+        (
+            "cvc_none",
+            (lambda c: (c["metrics"].__setitem__("continuation_vs_cold", None), c)[1])(_make_v41_cache_check()),
+        ),
+        (
+            "cvc_empty_dict",
+            (lambda c: (c["metrics"].__setitem__("continuation_vs_cold", {}), c)[1])(_make_v41_cache_check()),
+        ),
+    ]
+    for label, chk in bad_v41_cases:
+        bad_rep = _report_with_cache("deepseek_v41", chk)
+        res = mod.extract_cache_exact_summary(bad_rep)
+        assert res["present"] is True, label
+        assert res["pass"] is False, f"{label} must fail closed: {res}"
+        if label in ("cvc_missing_key", "cvc_none"):
+            assert res["reason"] == "continuation_vs_cold_missing", f"{label}: {res}"
+        if chk["status"] in ("skipped", "unsupported", "fail", "info"):
+            assert res["status"] == chk["status"], f"{label} must report truthful status"
+        ev_bad = mod.evaluate_g2_fidelity_comparison(v41_local, bad_rep, max_kl_delta=0.0)
+        assert ev_bad["verdict"] == "FAIL", f"{label} must fail G2 evaluation"
+
+    # Missing check still reports status="missing" and fails.
+    missing_rep = _report_with_cache("deepseek_v41", None)
+    assert mod.extract_cache_exact_summary(missing_rep)["status"] == "missing"
+    assert mod.evaluate_g2_fidelity_comparison(v41_local, missing_rep)["verdict"] == "FAIL"
+
+    # Regression: baseline pass -> candidate info fails closed.
+    v41_pass_base = _report_with_cache("deepseek_v41", _make_v41_cache_check(status="pass"))
+    ev_reg = mod.evaluate_g2_fidelity_comparison(v41_pass_base, v41_spark, max_kl_delta=0.0)
+    assert ev_reg["verdict"] == "FAIL"
+    assert any("regressed from baseline status='pass'" in v for v in ev_reg["violations"])
+
+    # Continuation KL drift between local and spark fails closed under max_kl_delta=0.0.
+    v41_cvc_drift = _report_with_cache("deepseek_v41", _make_v41_cache_check(cvc_kl=0.00050))
+    ev_drift = mod.evaluate_g2_fidelity_comparison(v41_local, v41_cvc_drift, max_kl_delta=0.0)
+    assert ev_drift["verdict"] == "FAIL"
+    assert any("continuation_vs_cold KL delta" in v for v in ev_drift["violations"])
+
+
+def test_fix2_g4_matched_load_spark_vs_local_and_fail_closed(tmp_path: Path):
+    """Bug 2 (#570 Run A): G4 compares spark vs local at the SAME matched burst load, rejects unmatched loads, and preserves thermal gating."""
+    mod = load_module()
+    clean_mem = {"ok": True, "other_bytes_total": 0}
+    burst_lp = {
+        "mode": "burst",
+        "decode_concurrency": 1,
+        "decode_prompt_count": 4,
+        "prefill_burst_count": 2,
+        "prefill_target_tokens": 8192,
+        "max_tokens": 64,
+    }
+    quiet_lp = {**burst_lp, "mode": "quiet", "prefill_burst_count": 0, "prefill_target_tokens": 0}
+    hashes_dec = ["h1", "h2", "h3", "h4"]
+    hashes_pre = ["p1", "p2"]
+
+    spark_quiet = {
+        "load_profile": quiet_lp,
+        "concurrency": 1,
+        "decode_read_latency_us_per_rank": 2.3,
+        "spark_cpu_pct": {"spark-0": 5.6, "spark-1": 5.7, "spark-2": 5.7, "spark-3": 5.6},
+        "moe_tpot_p99_ms": 11.3,  # C1 quiet decode is ~2x faster than concurrent 2x8K burst!
+        "memory": clean_mem,
+        "thermal": _make_clean_thermal(),
+    }
+    base_dec_out = [
+        {"id": "p0", "prompt_sha256": "h1", "content": "exact-answer", "reasoning_content": ""},
+        {"id": "p1", "prompt_sha256": "h2", "content": "second-answer", "reasoning_content": ""},
+    ]
+    local_burst = {
+        "load_profile": burst_lp,
+        "concurrency": 3,
+        "prompt_sha256s": hashes_dec,
+        "prefill_prompt_sha256s": hashes_pre,
+        "moe_tpot_p99_ms": 23.0,
+        "decode_outputs": base_dec_out,
+        "memory": clean_mem,
+        "thermal": _make_clean_thermal(),
+    }
+    spark_burst = {
+        "load_profile": burst_lp,
+        "concurrency": 3,
+        "prompt_sha256s": hashes_dec,
+        "prefill_prompt_sha256s": hashes_pre,
+        "decode_read_latency_us_per_rank": 3.013,
+        "spark_cpu_pct": {"spark-0": 5.75, "spark-1": 5.8, "spark-2": 5.75, "spark-3": 5.76},
+        "moe_tpot_p99_ms": 23.5,  # +2.17% vs matched local_burst (+108% vs quiet!) -> PASS!
+        "decode_outputs": [dict(r) for r in base_dec_out],
+        "memory": clean_mem,
+        "thermal": _make_clean_thermal(),
+    }
+
+    ok = mod.evaluate_g4_interference(spark_quiet, spark_burst, baseline_burst_metrics=local_burst)
+    assert ok["verdict"] == "PASS"
+    assert ok["matched_load_verified"] is True
+    assert ok["burst_prompt_parity_ok"] is True
+    assert ok["moe_tpot_p99_regression_pct"] == round(100.0 * (23.5 - 23.0) / 23.0, 4)
+
+    # Negative: missing burst_prompt_parity AND absent decode_outputs MUST fail closed (never fail open!).
+    missing_parity = mod.evaluate_g4_interference(
+        spark_quiet,
+        {k: v for k, v in spark_burst.items() if k != "decode_outputs"},
+        baseline_burst_metrics={k: v for k, v in local_burst.items() if k != "decode_outputs"},
+    )
+    assert missing_parity["verdict"] == "FAIL"
+    assert missing_parity["matched_load_verified"] is False
+    assert missing_parity["burst_prompt_parity_ok"] is False
+    assert "missing G4 burst prompt/output parity evidence (fail closed)" in missing_parity["violations"]
+
+    # Negative: unmatched load_profile (quiet baseline vs burst candidate) fails closed.
+    unmatched_lp = mod.evaluate_g4_interference(
+        spark_quiet, spark_burst, baseline_burst_metrics={**local_burst, "load_profile": quiet_lp}
+    )
+    assert unmatched_lp["verdict"] == "FAIL"
+    assert unmatched_lp["matched_load_verified"] is False
+    assert any("unmatched G4 load_profile" in v for v in unmatched_lp["violations"])
+
+    # Negative: comparing two quiet windows fails closed.
+    both_quiet = mod.evaluate_g4_interference(
+        spark_quiet,
+        {**spark_burst, "load_profile": quiet_lp},
+        baseline_burst_metrics={**local_burst, "load_profile": quiet_lp},
+    )
+    assert both_quiet["verdict"] == "FAIL"
+    assert any("invalid G4 burst load_profile" in v for v in both_quiet["violations"])
+
+    # Negative: unmatched concurrency (e.g. C1 baseline vs C16 burst) fails closed.
+    unmatched_c = mod.evaluate_g4_interference(
+        spark_quiet,
+        {**spark_burst, "concurrency": 16},
+        baseline_burst_metrics={**local_burst, "concurrency": 1},
+    )
+    assert unmatched_c["verdict"] == "FAIL"
+    assert any("unmatched G4 concurrency" in v for v in unmatched_c["violations"])
+
+    # Negative: unmatched prompt hashes fail closed.
+    unmatched_p = mod.evaluate_g4_interference(
+        spark_quiet,
+        spark_burst,
+        baseline_burst_metrics={**local_burst, "prompt_sha256s": ["other"]},
+    )
+    assert unmatched_p["verdict"] == "FAIL"
+    assert any("unmatched G4 prompt_sha256s" in v for v in unmatched_p["violations"])
+
+    # Negative: missing moe_tpot_p99_ms fails closed (never silently skips TPOT check!).
+    missing_tpot = mod.evaluate_g4_interference(
+        spark_quiet, {**spark_burst, "moe_tpot_p99_ms": None}, baseline_burst_metrics=local_burst
+    )
+    assert missing_tpot["verdict"] == "FAIL"
+    assert any("missing or non-positive matched-load MoE TPOT p99" in v for v in missing_tpot["violations"])
+
+    # Negative: genuine spark TPOT p99 regression (+6.5% vs matched local burst) fails closed.
+    regressed = mod.evaluate_g4_interference(
+        spark_quiet, {**spark_burst, "moe_tpot_p99_ms": 24.5}, baseline_burst_metrics=local_burst
+    )
+    assert regressed["verdict"] == "FAIL"
+    assert any("MoE TPOT p99 regression" in v for v in regressed["violations"])
+
+    # Negative: baseline_burst thermal confound marks CONFOUNDED (never false PASS!).
+    th_base = mod.evaluate_g4_interference(
+        spark_quiet,
+        spark_burst,
+        baseline_burst_metrics={
+            **local_burst,
+            "thermal": {"available": True, "confounded": True, "reasons": ["gpu0:throttle_fraction(0.250>=0.100)"]},
+        },
+    )
+    assert th_base["verdict"] == "CONFOUNDED"
+    assert th_base["thermal_confounded"] is True
+    assert any(r.startswith("baseline_burst:") for r in th_base["thermal_confound_reasons"])
+
+    # Negative: nonzero other_bytes on baseline_burst fails closed.
+    dirty_base = mod.evaluate_g4_interference(
+        spark_quiet,
+        spark_burst,
+        baseline_burst_metrics={**local_burst, "memory": {"ok": False, "other_bytes_total": 4096}},
+    )
+    assert dirty_base["verdict"] == "FAIL"
+    assert any("baseline_burst: memory audit failed" in v for v in dirty_base["violations"])
+
+    # Matched burst_prompt_parity passes cleanly; prompt mismatch or greedy output divergence FAILS closed!
+    parity_exact = mod.compare_greedy_outputs(base_dec_out, [dict(r) for r in base_dec_out])
+    ev_parity_ok = mod.evaluate_g4_interference(
+        spark_quiet,
+        {k: v for k, v in spark_burst.items() if k != "decode_outputs"},
+        baseline_burst_metrics={k: v for k, v in local_burst.items() if k != "decode_outputs"},
+        burst_prompt_parity=parity_exact,
+    )
+    assert ev_parity_ok["verdict"] == "PASS"
+    assert ev_parity_ok["burst_prompt_parity_ok"] is True
+
+    parity_prompt_mismatch = mod.compare_greedy_outputs(
+        base_dec_out,
+        [{**base_dec_out[0], "prompt_sha256": "different-hash"}, dict(base_dec_out[1])],
+    )
+    assert parity_prompt_mismatch["prompts_matched"] is False
+    ev_pm = mod.evaluate_g4_interference(
+        spark_quiet,
+        spark_burst,
+        baseline_burst_metrics=local_burst,
+        burst_prompt_parity=parity_prompt_mismatch,
+    )
+    assert ev_pm["verdict"] == "FAIL"
+    assert ev_pm["matched_load_verified"] is False
+    assert ev_pm["burst_prompt_parity_ok"] is False
+    assert any("burst prompt parity failed" in v for v in ev_pm["violations"])
+
+    parity_output_diverge = mod.compare_greedy_outputs(
+        base_dec_out,
+        [{**base_dec_out[0], "content": "diverged-spark-answer"}, dict(base_dec_out[1])],
+    )
+    assert parity_output_diverge["prompts_matched"] is True
+    assert parity_output_diverge["text_exact"] is False
+    ev_od = mod.evaluate_g4_interference(
+        spark_quiet,
+        spark_burst,
+        baseline_burst_metrics=local_burst,
+        burst_prompt_parity=parity_output_diverge,
+    )
+    assert ev_od["verdict"] == "FAIL"
+    assert ev_od["matched_load_verified"] is False
+    assert ev_od["burst_prompt_parity_ok"] is False
+    assert any("greedy output texts diverged" in v for v in ev_od["violations"])
+
+    # Even without explicit burst_prompt_parity arg, diverging decode_outputs on burst arms fails closed.
+    ev_od_implicit = mod.evaluate_g4_interference(
+        spark_quiet,
+        {**spark_burst, "decode_outputs": [{**base_dec_out[0], "content": "diverged"}, dict(base_dec_out[1])]},
+        baseline_burst_metrics={**local_burst, "decode_outputs": base_dec_out},
+    )
+    assert ev_od_implicit["verdict"] == "FAIL"
+    assert ev_od_implicit["burst_prompt_parity_ok"] is False
+    assert any("greedy output texts diverged" in v for v in ev_od_implicit["violations"])
+
+    # Stage-level run_g4_interference_stage: launches BOTH local baseline & spark arms at matched burst load.
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-g4-stage.config", rtx_gpus=1, spark_count=4)
+
+    def _run_g4_stage(
+        *,
+        spark_burst_decode_s: float,
+        base_throttle_s: float = 0.0,
+        spark_burst_reply: str = "matched-reply",
+        tag: str = "ok",
+    ) -> dict[str, Any]:
+        args = mod.build_parser().parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-570-g4",
+                "--stages",
+                "g4-interference",
+                "--g2-prompts",
+                "4",
+                "--nonce-seed",
+                "seed-g4-stage",
+                "--output-dir",
+                str(tmp_path / f"g4-out-{tag}"),
+            ]
+        )
+        plan = mod.build_qual_plan(args, session_id=f"sess-g4-{tag}", env={}, repo_root=fake_repo)
+        burst_prompts_expected = {
+            p["prompt"]
+            for p in mod.build_g2_prompts(f"{plan.g4_interference_plan['arm']['nonce_seed']}-burst", 4)
+        }
+        launched_modes: list[str] = []
+        state = {"mode": "local", "cpu_tick": 0, "stats_calls": 0}
+
+        def _fake_subproc(cmd, **kwargs):
+            cmd_list = [str(x) for x in cmd]
+            if any(x.endswith("run.sh") for x in cmd_list):
+                if "ENGRAM_PLACEMENT=local" in cmd_list:
+                    state["mode"] = "local"
+                else:
+                    state["mode"] = "spark"
+                launched_modes.append(state["mode"])
+            if cmd_list[0] == "ssh" and "head -n 1 /proc/stat" in cmd_list[-1]:
+                state["cpu_tick"] += 1
+                busy = 1000 + state["cpu_tick"] * 10
+                idle = 9000 + state["cpu_tick"] * 990
+                return subprocess.CompletedProcess(cmd_list, 0, f"cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\n", "")
+            return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+        class FakeG4Client:
+            def wait_ready(self, timeout_s: float = 10.0) -> None:
+                return None
+
+            def get_model_id(self) -> str:
+                return "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+            def get_memory_snapshot(self) -> dict[str, Any]:
+                return make_reconciliation_payload(spark_count=4, first_request_rtx_other_bytes=0)
+
+            def get_stats(self) -> dict[str, Any]:
+                state["stats_calls"] += 1
+                n = state["stats_calls"]
+                return {"mapped_tables": [{"cumulative": {"decode_steps": n * 100, "decode_stall_ns": n * 1_200_000}}]}
+
+            def get_thermal(
+                self,
+                *,
+                from_s: float | None = None,
+                to_s: float | None = None,
+                timeout: float = 10.0,
+            ) -> dict[str, Any]:
+                th_s = base_throttle_s if (from_s is not None and state["mode"] == "local") else 0.0
+                return {
+                    "now_s": 100.0,
+                    "available": True,
+                    "window": {
+                        "from_s": 90.0,
+                        "to_s": 100.0,
+                        "seconds": 10.0,
+                        "governor_name": "gpu-powerd",
+                        "gpus": [
+                            {
+                                "index": 0,
+                                "uuid": "GPU-G4",
+                                "pci_bus_id": "0000:11:00.0",
+                                "samples": 10,
+                                "covered_s": 10.0,
+                                "interval": {
+                                    "covered_s": 10.0,
+                                    "reason_covered_s": 10.0,
+                                    "throttle_s": {
+                                        "sw_power_cap": th_s,
+                                        "sw_thermal": 0.0,
+                                        "hw_thermal": 0.0,
+                                        "hw_power_brake": 0.0,
+                                        "any": th_s,
+                                    },
+                                },
+                                "temperature_c": {"max": 58.0},
+                            }
+                        ],
+                    },
+                }
+
+            def chat_completion_greedy(self, *, model: str, messages: Any, max_tokens: int) -> dict[str, Any]:
+                content_in = str(messages[0]["content"])
+                if "[warmup:" in content_in:
+                    return {"content": "OK", "reasoning_content": "", "ttft_s": 0.01, "decode_s": 0.01, "completion_tokens": 2}
+                if max_tokens == 4:
+                    return {"content": "prefill", "reasoning_content": "", "ttft_s": 0.2, "decode_s": 0.02, "completion_tokens": 4}
+                # Quiet decode = 11 ms/tok; burst decode = 23 ms/tok on local, spark_burst_decode_s on spark.
+                is_burst = content_in in burst_prompts_expected
+                if not is_burst:
+                    per_tok_s = 0.011
+                elif state["mode"] == "local":
+                    per_tok_s = 0.023
+                else:
+                    per_tok_s = spark_burst_decode_s
+                ct = 11
+                reply_text = spark_burst_reply if (is_burst and state["mode"] == "spark") else "matched-reply"
+                return {
+                    "content": reply_text,
+                    "reasoning_content": "",
+                    "ttft_s": 0.02,
+                    "decode_s": per_tok_s * (ct - 1),
+                    "completion_tokens": ct,
+                }
+
+        tracker = mod.TeardownTracker(run_subprocess=_fake_subproc)
+        res = mod.run_g4_interference_stage(plan, FakeG4Client(), tracker, run_subprocess=_fake_subproc)
+        res["_launched_modes"] = launched_modes
+        return res
+
+    # Matched burst passes even when burst TPOT (23.4 ms) is >2x quiet TPOT (11 ms).
+    st_ok = _run_g4_stage(spark_burst_decode_s=0.0234, tag="pass")
+    assert st_ok["_launched_modes"] == ["local", "spark"]
+    assert st_ok["verdict"] == "PASS"
+    assert st_ok["baseline_burst"]["load_profile"] == st_ok["burst"]["load_profile"]
+    assert st_ok["baseline_burst"]["prompt_sha256s"] == st_ok["burst"]["prompt_sha256s"]
+    assert st_ok["evaluation"]["burst_prompt_parity_ok"] is True
+    assert st_ok["evaluation"]["moe_tpot_p99_regression_pct"] == round(100.0 * (23.4 - 23.0) / 23.0, 4)
+
+    # Diverging greedy burst outputs between local and spark arms FAILS closed even with fast TPOT!
+    st_diverge = _run_g4_stage(spark_burst_decode_s=0.0231, spark_burst_reply="diverged-spark-reply", tag="diverge")
+    assert st_diverge["verdict"] == "FAIL"
+    assert st_diverge["burst_prompt_parity"]["prompts_matched"] is True
+    assert st_diverge["burst_prompt_parity"]["text_exact"] is False
+    assert st_diverge["evaluation"]["burst_prompt_parity_ok"] is False
+    assert any("greedy output texts diverged" in v for v in st_diverge["evaluation"]["violations"])
+
+    # Genuine spark regression (+10.87%) vs matched local burst fails.
+    st_fail = _run_g4_stage(spark_burst_decode_s=0.0255, tag="fail")
+    assert st_fail["verdict"] == "FAIL"
+    assert any("MoE TPOT p99 regression" in v for v in st_fail["evaluation"]["violations"])
+
+    # Baseline thermal throttle yields CONFOUNDED (never PASS).
+    st_conf = _run_g4_stage(spark_burst_decode_s=0.0234, base_throttle_s=3.5, tag="conf")
+    assert st_conf["verdict"] == "CONFOUNDED"
+    assert st_conf["evaluation"]["thermal_confounded"] is True
+
+
+def test_g4_baseline_and_candidate_share_identical_feature_env_differing_only_in_placement(tmp_path: Path):
+    """Review #1813 [IMPORTANT] #2: G4 local baseline and candidate share identical feature/non-placement env, differing ONLY in ENGRAM_PLACEMENT."""
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-g4-env-parity.config", rtx_gpus=1, spark_count=4)
+    rdma_hf_mirror = tmp_path / "hf-rdma-mirror"
+
+    for fill_mode in ("sparknest", "rdma"):
+        for candidate_auto in (False, True):
+            argv = [
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-570-g4-env",
+                "--stages",
+                "g4-interference",
+                "--engram-fill",
+                fill_mode,
+                "--wip-cargo-features",
+                "dev-engram-auto-candidate",
+                "--rdma-hf-home",
+                str(rdma_hf_mirror),
+                "--nonce-seed",
+                f"seed-g4-env-{fill_mode}-{candidate_auto}",
+                "--output-dir",
+                str(tmp_path / f"g4-env-{fill_mode}-{candidate_auto}"),
+            ]
+            if candidate_auto:
+                argv.append("--candidate-auto")
+            args = mod.build_parser().parse_args(argv)
+            plan = mod.build_qual_plan(args, session_id=f"sess-g4-env-{fill_mode}", env={}, repo_root=fake_repo)
+            g4_plan = plan.g4_interference_plan
+            base_arm = g4_plan["baseline_arm"]
+            cand_arm = g4_plan["arm"]
+
+            # Launch envs must be byte-for-byte identical (including cargo features, nonce seed, and RDMA overrides).
+            assert base_arm["launch_env"] == cand_arm["launch_env"]
+            assert base_arm["launch_env"]["CUTEAFD_WIP_CARGO_FEATURES"] == "dev-engram-auto-candidate"
+            assert base_arm["launch_env"]["CUTEAFD_BENCH_NONCE_SEED"] == cand_arm["launch_env"]["CUTEAFD_BENCH_NONCE_SEED"]
+            if fill_mode == "rdma":
+                assert base_arm["launch_env"]["CUTEAFD_SPARKNEST_RUN_DIR"] == "/nonexistent/remote-arena-rdma-fill"
+                assert base_arm["launch_env"]["HF_HOME"] == str(rdma_hf_mirror)
+            else:
+                assert "CUTEAFD_SPARKNEST_RUN_DIR" not in base_arm["launch_env"]
+                assert "HF_HOME" not in base_arm["launch_env"]
+
+            # Launch commands must differ at EXACTLY ONE token: ENGRAM_PLACEMENT=local vs spark/auto.
+            expected_cand_placement = "auto" if candidate_auto else "spark"
+            assert len(base_arm["launch_command"]) == len(cand_arm["launch_command"])
+            diffs = [
+                (b, c)
+                for b, c in zip(base_arm["launch_command"], cand_arm["launch_command"])
+                if b != c
+            ]
+            assert diffs == [("ENGRAM_PLACEMENT=local", f"ENGRAM_PLACEMENT={expected_cand_placement}")]
+
+
+def test_fix3_g5a_log_capture_before_teardown_health_503_body_and_internal_drain_timing(tmp_path: Path):
+    """Bug 3 (#570 Run A): G5(a) captures coordinator logs BEFORE teardown, preserves /health 503 JSON body, and separates server-side drain from outer SSH/teardown wall-clock."""
+    mod = load_module()
+
+    # 1. ServeHttpClient.check_health() preserves the HTTP 503 JSON body instead of discarding exc.read().
+    health_body = json.dumps({"status": "unavailable", "reason": "RemoteArena terminal failure: peer rank 3 disconnected"})
+
+    class _Health503Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            payload = health_body.encode("utf-8")
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, fmt, *args):
+            return None
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Health503Handler)
+    t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+    t_srv.start()
+    try:
+        client = mod.ServeHttpClient(f"http://127.0.0.1:{srv.server_address[1]}")
+        code, detail = client.check_health(timeout=5.0)
+        assert code == 503
+        assert detail == health_body
+        parsed_h = mod.parse_g5a_health_response(code, detail)
+        assert parsed_h["health_post_kill_unhealthy"] is True
+        assert parsed_h["remote_arena_terminal"] is True
+        assert parsed_h["terminal_health_recorded"] is True
+        assert "RemoteArena terminal failure" in (parsed_h["health_reason"] or "")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Negative: bare 503 string, generic proxy 503, empty reason, or None MUST NOT satisfy terminal_health_recorded!
+    for bad_code, bad_detail in (
+        (503, "HTTP Error 503: Service Unavailable"),
+        (503, ""),
+        (503, json.dumps({"status": "unavailable", "reason": ""})),
+        (503, json.dumps({"status": "unavailable", "reason": "generic upstream maintenance"})),
+        (None, "URLError: Connection refused"),
+        (200, json.dumps({"status": "ok"})),
+    ):
+        assert mod.parse_g5a_health_response(bad_code, bad_detail)["terminal_health_recorded"] is False
+
+    # 2. parse_g5a_coordinator_logs: ANSI stripping, lookahead RemoteArena failover, startup-line immunity, max() drain.
+    colored_and_noisy_logs = (
+        "2026-12-10T10:48:00.000000Z INFO V4.1 Spark RemoteArena admission planned engram_granted=true\n"
+        "2026-12-10T10:49:10.000000Z DEBUG cuteafd::timing issued_us=100 drain_us=999000\n"
+        "\x1b[33m2026-12-10T10:51:20.100000Z WARN\x1b[0m token-table decode look-ahead read failed; "
+        "rows load on demand error=RemoteArena work completion error on qp_num=7\n"
+        "\x1b[33m2026-12-10T10:51:20.145500Z WARN\x1b[0m Spark RemoteArena Engram read failed mid-burst; "
+        "failing over explicitly to local MappedTable drain_elapsed_ms=38.2\n"
+        "\x1b[31m2026-12-10T10:51:20.160000Z ERROR\x1b[0m native target worker stopped reason=RemoteArena terminal failure\n"
+    )
+    parsed_noisy = mod.parse_g5a_coordinator_logs(colored_and_noisy_logs)
+    assert parsed_noisy["local_failover_observed"] is True
+    assert parsed_noisy["terminal_health_recorded"] is True
+    assert parsed_noisy["log_drain_ms"] == 38.2  # ignores unrelated DEBUG drain_us=999000!
+    assert parsed_noisy["log_fault_span_ms"] == 60.0  # ignores startup INFO line 3 minutes earlier!
+    assert parsed_noisy["informational_fault_span_ms"] == 60.0
+
+    # Unit-level evaluate_g5a_mid_burst_kill: explicit coordinator_log_metric passes/fails cleanly against max_drain_ms;
+    # informational_fault_span_ms alone (drain_ms=None) or heuristic drain_ms_source fails closed!
+    base_eval_receipt = {
+        "kill_executed": True,
+        "coordinator_logs_captured": True,
+        "drain_ms": 45.0,
+        "drain_ms_source": "coordinator_log_metric",
+        "log_fault_span_ms": 60.0,
+        "informational_fault_span_ms": 60.0,
+        "hung_requests": 0,
+        "failed_requests": [],
+        "local_failover_observed": True,
+        "terminal_health_recorded": True,
+        "inflight_exact_ok": True,
+    }
+    ev_explicit_ok = mod.evaluate_g5a_mid_burst_kill(base_eval_receipt, max_drain_ms=500.0)
+    assert ev_explicit_ok["verdict"] == "PASS"
+    assert ev_explicit_ok["drain_ms"] == 45.0
+    assert ev_explicit_ok["drain_ms_source"] == "coordinator_log_metric"
+    assert ev_explicit_ok["informational_fault_span_ms"] == 60.0
+
+    ev_explicit_slow = mod.evaluate_g5a_mid_burst_kill({**base_eval_receipt, "drain_ms": 500.5}, max_drain_ms=500.0)
+    assert ev_explicit_slow["verdict"] == "FAIL"
+    assert any("exceeds budget <= 500.000 ms" in v for v in ev_explicit_slow["violations"])
+
+    ev_info_only = mod.evaluate_g5a_mid_burst_kill(
+        {**base_eval_receipt, "drain_ms": None, "drain_ms_source": "missing"}, max_drain_ms=500.0
+    )
+    assert ev_info_only["verdict"] == "FAIL"
+    assert ev_info_only["drain_ms"] is None
+    assert ev_info_only["informational_fault_span_ms"] == 60.0
+    assert any("missing #408 server-side drain_ms" in v for v in ev_info_only["violations"])
+
+    ev_heuristic_src = mod.evaluate_g5a_mid_burst_kill(
+        {**base_eval_receipt, "drain_ms_source": "coordinator_log_fault_span"}, max_drain_ms=500.0
+    )
+    assert ev_heuristic_src["verdict"] == "FAIL"
+    assert any("disallowed heuristic drain_ms_source" in v for v in ev_heuristic_src["violations"])
+
+    # Worst-case max() drain across multiple fault lines: slow second layer (620 ms) MUST NOT be hidden by fast first layer!
+    multi_layer_slow = (
+        "2026-12-10T10:51:20.100000Z WARN Spark RemoteArena Engram read failed mid-burst; failing over explicitly to local MappedTable drain_ms=40.0\n"
+        "2026-12-10T10:51:20.720000Z WARN Spark RemoteArena Engram read failed mid-burst; failing over explicitly to local MappedTable drain_ms=620.0\n"
+    )
+    assert mod.parse_g5a_coordinator_logs(multi_layer_slow)["log_drain_ms"] == 620.0
+
+    # Non-RemoteArena lookahead warning does NOT satisfy local_failover_observed; coarse whole-second timestamps do NOT fabricate 0 ms span!
+    coarse_unrelated = (
+        "2026-12-10T10:51:20Z WARN token-table decode look-ahead read failed; rows load on demand error=io eagain\n"
+        "2026-12-10T10:51:20Z ERROR RemoteArena terminal failure: peer lost\n"
+    )
+    parsed_coarse = mod.parse_g5a_coordinator_logs(coarse_unrelated)
+    assert parsed_coarse["local_failover_observed"] is False
+    assert parsed_coarse["log_drain_ms"] is None
+    assert parsed_coarse["log_fault_span_ms"] is None
+
+    # 3. Stage-level G5(a): log capture BEFORE stop/teardown, container fallback discovery, /health 503 terminal proof,
+    #    outer kill wall-clock separated from server-side drain, and fail-closed on empty logs / missing drain / slow drain!
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-g5a-fix3.config", rtx_gpus=1, spark_count=4)
+
+    def _make_plan(tag: str, *, instance: str | None = "inst-g5a") -> Any:
+        argv = [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-570-g5a",
+            "--stages",
+            "g5-fault",
+            "--g5-subtests",
+            "kill",
+            "--g2-prompts",
+            "2",
+            "--nonce-seed",
+            f"seed-g5a-{tag}",
+            "--output-dir",
+            str(tmp_path / f"g5a-{tag}"),
+        ]
+        if instance is not None:
+            argv += ["--instance", instance]
+        args = mod.build_parser().parse_args(argv)
+        return mod.build_qual_plan(args, session_id=f"sess-g5a-{tag}", env={}, repo_root=fake_repo)
+
+    class _OkG5aClient:
+        def __init__(self, health_tuple: tuple[int | None, str]) -> None:
+            self._health = health_tuple
+
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            return None
+
+        def get_model_id(self) -> str:
+            return "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+        def chat_completion_greedy(self, *, model: str, messages: Any, max_tokens: int) -> dict[str, Any]:
+            return {"content": "exact-reply", "reasoning_content": "", "ttft_s": 0.01, "decode_s": 0.01, "completion_tokens": 4}
+
+        def check_health(self, *, timeout: float = 5.0) -> tuple[int | None, str]:
+            return self._health
+
+    # Subcase A: configured container fails rc=1, fallback discovers `cuteafd-coordinator-wip-<instance>` BEFORE teardown,
+    # `/health` 503 JSON provides terminal health proof, and explicit server-side #408 drain_ms (45 ms) passes even if kill_command takes >500ms!
+    plan_a = _make_plan("discover-before-teardown")
+    events_a: list[str] = []
+    wip_container = f"cuteafd-coordinator-wip-{plan_a.topology.instance}"
+
+    def _subproc_a(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if any(x.endswith("stop.sh") for x in cmd_list):
+            events_a.append("stop")
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+        if cmd_list[0] == "ssh" and "docker kill" in cmd_list[-1]:
+            events_a.append("kill")
+            return subprocess.CompletedProcess(cmd_list, 0, "killed\n", "")
+        if cmd_list[:2] == ["docker", "logs"]:
+            target = cmd_list[2]
+            events_a.append(f"logs:{target}")
+            if target == wip_container:
+                return subprocess.CompletedProcess(
+                    cmd_list,
+                    0,
+                    (
+                        "2026-12-10T10:51:20.100000Z WARN token-table decode look-ahead read failed; "
+                        "rows load on demand error=RemoteArena peer reset\n"
+                        "2026-12-10T10:51:20.145000Z WARN Spark RemoteArena Engram read failed mid-burst; "
+                        "failing over explicitly to local MappedTable drain_ms=45.0\n"
+                    ),
+                    "",
+                )
+            return subprocess.CompletedProcess(cmd_list, 1, "", f"Error response from daemon: No such container: {target}\n")
+        if cmd_list[:2] == ["docker", "ps"]:
+            events_a.append("ps")
+            return subprocess.CompletedProcess(cmd_list, 0, f"cuteafd-coordinator-other\n{wip_container}\n", "")
+        return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+    tracker_a = mod.TeardownTracker(run_subprocess=_subproc_a)
+    res_a = mod.run_g5_fault_stage(plan_a, _OkG5aClient((503, health_body)), tracker_a, run_subprocess=_subproc_a)
+    sub_a = res_a["subtests"]["g5a_mid_burst_kill"]
+    assert res_a["verdict"] == "PASS"
+    assert sub_a["evaluation"]["verdict"] == "PASS"
+    assert sub_a["receipt"]["coordinator_container"] == wip_container
+    assert sub_a["receipt"]["coordinator_logs_captured"] is True
+    assert sub_a["receipt"]["drain_ms"] == 45.0
+    assert sub_a["receipt"]["drain_ms_source"] == "coordinator_log_metric"
+    assert sub_a["receipt"]["log_fault_span_ms"] == 45.0
+    assert sub_a["receipt"]["informational_fault_span_ms"] == 45.0
+    assert sub_a["receipt"]["terminal_health_recorded"] is True
+    assert sub_a["receipt"]["terminal_health_source"] == "health_503_reason"
+    assert isinstance(sub_a["receipt"]["kill_command_wall_ms"], float)
+    assert isinstance(sub_a["receipt"]["teardown_wall_ms"], float)
+    assert Path(sub_a["receipt"]["coordinator_logs_path"]).is_file()
+    # Verify logs were captured strictly BEFORE final teardown stop!
+    last_log_idx = max(i for i, e in enumerate(events_a) if e.startswith("logs:"))
+    last_stop_idx = max(i for i, e in enumerate(events_a) if e == "stop")
+    assert last_log_idx < last_stop_idx, f"docker logs must execute BEFORE teardown stop: {events_a}"
+
+    # Subcase B (negative): empty coordinator logs (or only an unrelated container in docker ps) FAILS CLOSED!
+    plan_empty = _make_plan("empty-logs")
+
+    def _subproc_empty(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[:2] == ["docker", "logs"]:
+            return subprocess.CompletedProcess(cmd_list, 1, "", "No such container\n")
+        if cmd_list[:2] == ["docker", "ps"]:
+            # Only an unrelated instance exists — MUST NOT be read!
+            return subprocess.CompletedProcess(cmd_list, 0, "cuteafd-coordinator-unrelated-peer\n", "")
+        return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+    tracker_empty = mod.TeardownTracker(run_subprocess=_subproc_empty)
+    res_empty = mod.run_g5_fault_stage(plan_empty, _OkG5aClient((503, health_body)), tracker_empty, run_subprocess=_subproc_empty)
+    sub_empty = res_empty["subtests"]["g5a_mid_burst_kill"]
+    assert res_empty["verdict"] == "FAIL"
+    assert sub_empty["receipt"]["coordinator_logs_captured"] is False
+    assert any("coordinator logs capture failed or empty" in v for v in sub_empty["evaluation"]["violations"])
+
+    # Subcase B2 (negative): when instance is empty and multiple coordinator containers exist, ambiguity guardrail refuses to guess!
+    plan_ambig = _make_plan("ambiguous-containers", instance=None)
+
+    def _subproc_ambig(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[:2] == ["docker", "logs"]:
+            return subprocess.CompletedProcess(cmd_list, 1, "", "No such container\n")
+        if cmd_list[:2] == ["docker", "ps"]:
+            return subprocess.CompletedProcess(
+                cmd_list, 0, "cuteafd-coordinator-peer-a\ncuteafd-coordinator-peer-b\n", ""
+            )
+        return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+    tracker_ambig = mod.TeardownTracker(run_subprocess=_subproc_ambig)
+    res_ambig = mod.run_g5_fault_stage(
+        plan_ambig, _OkG5aClient((503, health_body)), tracker_ambig, run_subprocess=_subproc_ambig
+    )
+    assert res_ambig["verdict"] == "FAIL"
+    assert res_ambig["subtests"]["g5a_mid_burst_kill"]["receipt"]["coordinator_logs_captured"] is False
+
+    # Subcase B3 (negative, Review #1813 [IMPORTANT] #1): when instance is empty and ONLY ONE
+    # `cuteafd-coordinator-<other>` container exists on a shared host, refuse to guess it and FAIL CLOSED!
+    plan_sole_other = _make_plan("sole-other-container-empty-instance", instance=None)
+    sole_other_logs_targets: list[str] = []
+
+    def _subproc_sole_other(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[:2] == ["docker", "logs"]:
+            sole_other_logs_targets.append(cmd_list[2])
+            return subprocess.CompletedProcess(cmd_list, 1, "", f"No such container: {cmd_list[2]}\n")
+        if cmd_list[:2] == ["docker", "ps"]:
+            # Sole running coordinator belongs to another peer/instance — MUST NOT be guessed!
+            return subprocess.CompletedProcess(cmd_list, 0, "cuteafd-coordinator-other-peer\n", "")
+        return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+    direct_cap = mod._capture_g5a_coordinator_logs(
+        plan_sole_other.g5_fault_plan["g5a_mid_burst_kill"],
+        instance="",
+        output_dir=tmp_path / "g5a-sole-other-direct",
+        run_subprocess=_subproc_sole_other,
+    )
+    assert direct_cap["captured"] is False
+    assert "cuteafd-coordinator-other-peer" not in sole_other_logs_targets
+
+    sole_other_logs_targets.clear()
+    tracker_sole_other = mod.TeardownTracker(run_subprocess=_subproc_sole_other)
+    res_sole_other = mod.run_g5_fault_stage(
+        plan_sole_other, _OkG5aClient((503, health_body)), tracker_sole_other, run_subprocess=_subproc_sole_other
+    )
+    sub_sole_other = res_sole_other["subtests"]["g5a_mid_burst_kill"]
+    assert res_sole_other["verdict"] == "FAIL"
+    assert sub_sole_other["receipt"]["coordinator_logs_captured"] is False
+    assert "cuteafd-coordinator-other-peer" not in sole_other_logs_targets
+    assert any("coordinator logs capture failed or empty" in v for v in sub_sole_other["evaluation"]["violations"])
+
+    # Subcase C (negative): single fault log line with NO drain_ms metric -> drain_ms is None (NEVER fabricates 0 ms or SSH wall time) -> FAILS CLOSED!
+    plan_nodrain = _make_plan("no-drain-metric")
+
+    def _subproc_nodrain(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[:2] == ["docker", "logs"]:
+            return subprocess.CompletedProcess(
+                cmd_list,
+                0,
+                "2026-12-10T10:51:20.100000Z WARN Spark RemoteArena Engram read failed mid-burst; failing over explicitly to local MappedTable\n",
+                "",
+            )
+        return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+    tracker_nd = mod.TeardownTracker(run_subprocess=_subproc_nodrain)
+    res_nd = mod.run_g5_fault_stage(plan_nodrain, _OkG5aClient((503, health_body)), tracker_nd, run_subprocess=_subproc_nodrain)
+    sub_nd = res_nd["subtests"]["g5a_mid_burst_kill"]
+    assert res_nd["verdict"] == "FAIL"
+    assert sub_nd["receipt"]["drain_ms"] is None
+    assert sub_nd["receipt"]["drain_ms_source"] == "missing"
+    assert any("missing #408 server-side drain_ms" in v for v in sub_nd["evaluation"]["violations"])
+
+    # Subcase C2 (negative): broad fault-line timestamps (45 ms apart) WITHOUT an explicit server-side #408 drain_ms
+    # metric record `log_fault_span_ms` / `informational_fault_span_ms` strictly as informational and leave gated
+    # `drain_ms = None` (failing closed rather than falsely passing on broad heuristic fault spans!).
+    plan_span_only = _make_plan("fault-span-only-no-metric")
+
+    def _subproc_span_only(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[:2] == ["docker", "logs"]:
+            return subprocess.CompletedProcess(
+                cmd_list,
+                0,
+                (
+                    "2026-12-10T10:51:20.100000Z WARN token-table decode look-ahead read failed; "
+                    "rows load on demand error=RemoteArena peer reset\n"
+                    "2026-12-10T10:51:20.145000Z WARN Spark RemoteArena Engram read failed mid-burst; "
+                    "failing over explicitly to local MappedTable\n"
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+    tracker_so = mod.TeardownTracker(run_subprocess=_subproc_span_only)
+    res_so = mod.run_g5_fault_stage(
+        plan_span_only, _OkG5aClient((503, health_body)), tracker_so, run_subprocess=_subproc_span_only
+    )
+    sub_so = res_so["subtests"]["g5a_mid_burst_kill"]
+    assert res_so["verdict"] == "FAIL"
+    assert sub_so["evaluation"]["verdict"] == "FAIL"
+    assert sub_so["receipt"]["drain_ms"] is None
+    assert sub_so["receipt"]["drain_ms_source"] == "missing"
+    assert sub_so["receipt"]["log_fault_span_ms"] == 45.0
+    assert sub_so["receipt"]["informational_fault_span_ms"] == 45.0
+    assert sub_so["evaluation"]["informational_fault_span_ms"] == 45.0
+    assert any("missing #408 server-side drain_ms" in v for v in sub_so["evaluation"]["violations"])
+
+    # Subcase D (negative): slow explicit server-side #408 drain_ms (610 ms > 500 ms budget) STILL FAILS CLOSED!
+    plan_slow = _make_plan("slow-drain-metric")
+
+    def _subproc_slow(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[:2] == ["docker", "logs"]:
+            return subprocess.CompletedProcess(
+                cmd_list,
+                0,
+                (
+                    "2026-12-10T10:51:20.100000Z WARN token-table decode look-ahead read failed; "
+                    "rows load on demand error=RemoteArena peer reset\n"
+                    "2026-12-10T10:51:20.710000Z WARN Spark RemoteArena Engram read failed mid-burst; "
+                    "failing over explicitly to local MappedTable drain_ms=610.0\n"
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+    tracker_slow = mod.TeardownTracker(run_subprocess=_subproc_slow)
+    res_slow = mod.run_g5_fault_stage(plan_slow, _OkG5aClient((503, health_body)), tracker_slow, run_subprocess=_subproc_slow)
+    sub_slow = res_slow["subtests"]["g5a_mid_burst_kill"]
+    assert res_slow["verdict"] == "FAIL"
+    assert sub_slow["receipt"]["drain_ms"] == 610.0
+    assert sub_slow["receipt"]["drain_ms_source"] == "coordinator_log_metric"
+    assert sub_slow["receipt"]["informational_fault_span_ms"] == 610.0
+    assert any("exceeds budget <= 500.000 ms" in v for v in sub_slow["evaluation"]["violations"])
+
+
+def test_g5a_parses_exact_fail_and_drain_tracing_output_end_to_end(tmp_path: Path):
+    """Item #570: Exact `tracing_subscriber::fmt()` output from `RemoteArenaEngine::fail_and_drain`
+    parses cleanly as `coordinator_log_metric` with exact float `drain_ms` and `terminal_health_recorded=True`."""
+    mod = load_module()
+
+    # Exact plain `tracing_subscriber::fmt().with_ansi(false)` output from `RemoteArenaEngine::fail_and_drain`.
+    exact_plain_line = (
+        "2026-12-10T15:55:22.436030Z ERROR cuteafd_transport::remote_arena::engine: "
+        "RemoteArena terminal failure drain complete drain_ms=12.345 quiescent=true "
+        "failed_drain_qps=0 unflushed_markers=0 reason=peer rank died mid-burst\n"
+    )
+    parsed_plain = mod.parse_g5a_coordinator_logs(exact_plain_line)
+    assert parsed_plain["log_drain_ms"] == 12.345
+    assert parsed_plain["terminal_health_recorded"] is True
+    assert parsed_plain["fault_log_lines_count"] == 1
+    assert parsed_plain["local_failover_observed"] is False
+
+    # Exact ANSI `tracing_subscriber::fmt().with_ansi(true)` output (unproven-quiescence timeout path).
+    exact_ansi_line = (
+        "\x1b[2m2026-12-10T15:55:22.456219Z\x1b[0m \x1b[31mERROR\x1b[0m "
+        "\x1b[2mcuteafd_transport::remote_arena::engine\x1b[0m\x1b[2m:\x1b[0m "
+        "RemoteArena terminal failure drain complete "
+        "\x1b[3mdrain_ms\x1b[0m\x1b[2m=\x1b[0m20.032 "
+        "\x1b[3mquiescent\x1b[0m\x1b[2m=\x1b[0mfalse "
+        "\x1b[3mfailed_drain_qps\x1b[0m\x1b[2m=\x1b[0m0 "
+        "\x1b[3munflushed_markers\x1b[0m\x1b[2m=\x1b[0m1 "
+        "\x1b[3mreason\x1b[0m\x1b[2m=\x1b[0msimulated unresponsive HCA "
+        "[drain: drain timeout with 1 unflushed markers and 0 residual WRs]\n"
+    )
+    parsed_ansi = mod.parse_g5a_coordinator_logs(exact_ansi_line)
+    assert parsed_ansi["log_drain_ms"] == 20.032
+    assert parsed_ansi["terminal_health_recorded"] is True
+    assert parsed_ansi["fault_log_lines_count"] == 1
+
+    # Zero-ms sub-microsecond drain formatted as `0.000` still parses as valid numeric 0.0.
+    exact_zero_line = (
+        "2026-12-10T15:55:22.436030Z ERROR cuteafd_transport::remote_arena::engine: "
+        "RemoteArena terminal failure drain complete drain_ms=0.000 quiescent=true "
+        "failed_drain_qps=0 unflushed_markers=0 reason=immediate marker flush\n"
+    )
+    parsed_zero = mod.parse_g5a_coordinator_logs(exact_zero_line)
+    assert parsed_zero["log_drain_ms"] == 0.0
+    assert parsed_zero["terminal_health_recorded"] is True
+
+    # End-to-end `run_g5_fault_stage` using REAL `engram_staging` failover line (NO `drain_ms` on
+    # failover line) paired with the exact `fail_and_drain` line -> PASS with `coordinator_log_metric`.
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-g5a-570.config", rtx_gpus=1, spark_count=4)
+    args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-570-drain-metric",
+            "--stages",
+            "g5-fault",
+            "--g5-subtests",
+            "kill",
+            "--g2-prompts",
+            "2",
+            "--instance",
+            "inst-570-drain",
+            "--nonce-seed",
+            "seed-g5a-570",
+            "--output-dir",
+            str(tmp_path / "g5a-570"),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="sess-g5a-570", env={}, repo_root=fake_repo)
+    combined_logs = (
+        "2026-12-10T15:55:22.420000Z  WARN cuteafd_loader::families::deepseek_v41::engram_staging: "
+        "Spark RemoteArena Engram read failed mid-burst; failing over explicitly to local MappedTable\n"
+        + exact_plain_line
+    )
+
+    class _ExactClient:
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            return None
+
+        def get_model_id(self) -> str:
+            return "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+        def chat_completion_greedy(self, *, model: str, messages: Any, max_tokens: int) -> dict[str, Any]:
+            return {
+                "content": "exact-reply",
+                "reasoning_content": "",
+                "ttft_s": 0.01,
+                "decode_s": 0.01,
+                "completion_tokens": 4,
+            }
+
+        def check_health(self, *, timeout: float = 5.0) -> tuple[int | None, str]:
+            return (
+                503,
+                json.dumps(
+                    {
+                        "status": "unavailable",
+                        "reason": "RemoteArena terminal failure: peer rank died mid-burst",
+                    }
+                ),
+            )
+
+    def _subproc(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[:2] == ["docker", "logs"]:
+            return subprocess.CompletedProcess(cmd_list, 0, combined_logs, "")
+        return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+    tracker = mod.TeardownTracker(run_subprocess=_subproc)
+    res = mod.run_g5_fault_stage(plan, _ExactClient(), tracker, run_subprocess=_subproc)
+    sub = res["subtests"]["g5a_mid_burst_kill"]
+    assert res["verdict"] == "PASS"
+    assert sub["evaluation"]["verdict"] == "PASS"
+    assert sub["receipt"]["drain_ms"] == 12.345
+    assert sub["receipt"]["drain_ms_source"] == "coordinator_log_metric"
+    assert sub["receipt"]["log_drain_ms"] == 12.345
+    assert sub["receipt"]["terminal_health_recorded"] is True
+    assert sub["receipt"]["terminal_health_source"] == "both"
+    assert sub["receipt"]["local_failover_observed"] is True
+
+
 def test_harness_has_no_private_hostnames_or_legacy_cache_paths():
-    """Committed harness and tests must avoid internal hostnames, private IPs, and legacy cache paths."""
-    legacy_cache_needle = "".join((".ca", "che/cu", "teafd"))
-    forbidden = ("raptor", "ostrich", "dodo", "emu", "kiwi", "rhea", "moa", "10.55.", "/home/", legacy_cache_needle)
+    """Committed harness and tests must avoid internal hostnames, private IPs, and legacy cache paths outside the persistent allowlist."""
+    mod = load_module()
+    legacy_prefix = "".join((".ca", "che/cu", "teafd"))
+    legacy_cache_re = mod.re.compile(
+        mod.re.escape(legacy_prefix) + r"(?!/(?:fidelity|bench|console|instances)\b)"
+    )
+    forbidden = ("raptor", "ostrich", "dodo", "emu", "kiwi", "rhea", "moa", "10.55.", "/home/")
     for path in (SCRIPT, Path(__file__)):
         text = path.read_text(encoding="utf-8")
         # Exclude this assertion line itself when scanning the test file.
         if path == Path(__file__):
             text = "\n".join(line for line in text.splitlines() if "forbidden = (" not in line)
         found = [tok for tok in forbidden if tok in text]
+        if legacy_cache_re.search(text):
+            found.append("legacy_cache_root")
         assert not found, f"{path.name} contains forbidden private/legacy tokens: {found}"

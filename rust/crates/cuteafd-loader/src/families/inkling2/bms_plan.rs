@@ -1,8 +1,8 @@
-//! Explicit private BMS solve, never a public plan/serve option. The exact
+//! BMS solver helpers and private Small BMS witness. The exact
 //! owner substitutions occur before fixed-request and portable driver charges.
 use super::bms_admission::{CandidateAdmission, RequestShape, format_pair};
 use crate::placement::{
-    families::{inkling2::{InklingInputs, AdmittedInkling}, inkling2_mini::{MiniInputs, AdmittedMini}},
+    families::inkling2::{InklingInputs, AdmittedInkling},
     planner::{Contract, Recipe, Refusal, Request, ResolvedPlan},
 };
 use anyhow::{ensure, Context, Result};
@@ -21,8 +21,8 @@ pub fn shape(sequences:u64, context:u64, decode_rows:u32,
 /// module charges is done by the fact gatherer with the *actual* BMS format.
 pub fn validate_manifest(candidate:&CandidateAdmission, manifest:Option<&Value>,
     revision:&str)->Result<()> {
-    ensure!(revision==pinned_revision()?, "private Inkling BMS requires checkout's native pin");
-    let manifest=manifest.context("private Inkling BMS requires full pinned native manifest")?;
+    ensure!(revision==pinned_revision()?, "Inkling BMS requires checkout's native pin");
+    let manifest=manifest.context("Inkling BMS requires full pinned native manifest")?;
     candidate.validate_manifest(manifest,revision)?;
     for rank in &candidate.ranks {
         super::validate_integer_target_records(Some(manifest),rank.mini,rank.parts,
@@ -53,22 +53,12 @@ pub struct PreparedSmall {
     layout:GqaBmsKvLayout,
     prototype:CandidateAdmission,
 }
-pub struct PreparedMini {
-    inputs:MiniInputs,
-    layout:GqaBmsKvLayout,
-    prototype:CandidateAdmission,
-}
 
 /// Only these solved wrappers cross to daemon request owners. Their candidate
 /// cannot be recreated from a guessed page count, independently of admission.
 pub struct SolvedSmall {
     inputs:InklingInputs,
     admitted:AdmittedInkling,
-    candidate:CandidateAdmission,
-}
-pub struct SolvedMini {
-    inputs:MiniInputs,
-    admitted:AdmittedMini,
     candidate:CandidateAdmission,
 }
 
@@ -110,45 +100,10 @@ impl Recipe for PreparedSmall {
     }
 }
 
-impl PreparedMini {
-    pub(crate) fn new(inputs:MiniInputs, layout:GqaBmsKvLayout)->Result<Self> {
-        ensure!(inputs.kv_format==format_pair(layout)?.0 && inputs.drafter.is_none()
-            && inputs.dflash.is_none() && inputs.vision.is_none() && inputs.graph_reserve==0,
-            "private Mini base recipe has unsupported execution facts");
-        let prototype=CandidateAdmission::mini(&inputs.cfg,layout,inputs.swa_format,
-            shape(inputs.sequences,inputs.context.maximum,inputs.decode_rows,inputs.prefill,
-                inputs.prefix_mark_slots,1)?)?;
-        Ok(Self {inputs,layout,prototype})
-    }
-    pub fn inputs(&self)->&MiniInputs {&self.inputs}
-    pub fn prototype(&self)->&CandidateAdmission {&self.prototype}
-    pub fn admit(self, request:Request)->Result<SolvedMini,Refusal> {
-        let solved=crate::placement::sampled_baseline::solve_prepared(request,self.inputs.budgets.clone(),&self,
-            &self.inputs.pool,"Inkling 2 Mini BMS candidate")?;
-        let placement=self.inputs.execution(&solved)?;
-        let admitted=AdmittedMini {draft_home:solved.decisions.draft_home,encoder:solved.decisions.encoder,placement,solved};
-        let candidate=CandidateAdmission::mini(&self.inputs.cfg,self.layout,self.inputs.swa_format,
-            shape(self.inputs.sequences,self.inputs.context.maximum,self.inputs.decode_rows,self.inputs.prefill,
-                self.inputs.prefix_mark_slots,admitted.solved.pool_tokens.div_ceil(64)).map_err(refusal)?).map_err(refusal)?;
-        candidate.validate_solved(&admitted.solved).map_err(refusal)?;
-        Ok(SolvedMini {inputs:self.inputs,admitted,candidate})
-    }
-}
-impl Recipe for PreparedMini {
-    fn prepare(&self,request:&Request)->Result<Contract,Refusal> {
-        self.inputs.prepare_target(request,Some(&self.prototype))
-    }
-}
 
 impl SolvedSmall {
     pub fn inputs(&self)->&InklingInputs {&self.inputs}
     pub fn admitted(&self)->&AdmittedInkling {&self.admitted}
-    pub fn candidate(&self)->&CandidateAdmission {&self.candidate}
-    pub fn solved(&self)->&ResolvedPlan {&self.admitted.solved}
-}
-impl SolvedMini {
-    pub fn inputs(&self)->&MiniInputs {&self.inputs}
-    pub fn admitted(&self)->&AdmittedMini {&self.admitted}
     pub fn candidate(&self)->&CandidateAdmission {&self.candidate}
     pub fn solved(&self)->&ResolvedPlan {&self.admitted.solved}
 }

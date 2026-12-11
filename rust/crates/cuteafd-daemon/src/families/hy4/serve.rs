@@ -800,6 +800,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                         row_policy,
                         RtxSelectionPolicy::CanonicalDecode,
                         Exl3Tp2::input_format_for(cuteafd_core::ExpertGeometry::HY4),
+                        crate::shared::experts::exl3::execution::Exl3Prefill::A16,
                     )?
                 };
                 let payload_budgets: Vec<usize> = peak_budgets
@@ -1034,7 +1035,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                                         onboarded_layers.clone(),
                                         capacity_rows,
                                         [peak_budgets[0], peak_budgets[1]],
-                                        RtxSelectionPolicy::CanonicalDecode,
+                                        RtxSelectionPolicy::CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16,
                                         pair,
                                     )?
                                 }
@@ -1046,7 +1047,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                                     onboarded_layers.clone(),
                                     capacity_rows,
                                     [peak_budgets[0], peak_budgets[1]],
-                                    RtxSelectionPolicy::CanonicalDecode,
+                                    RtxSelectionPolicy::CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16,
                                 )?,
                             };
                             vec![Some(w0.execution()?), Some(w1.execution()?)]
@@ -1112,7 +1113,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                                 onboarded_layers.clone(),
                                 capacity_rows,
                                 [peak_budgets[0], peak_budgets[1]],
-                                RtxSelectionPolicy::CanonicalDecode,
+                                RtxSelectionPolicy::CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16,
                             )?;
                             vec![Some(w0.execution()?), Some(w1.execution()?)]
                         }

@@ -872,6 +872,13 @@ if(CUTEAFD_ENABLE_CUDA)
   target_link_libraries(cuteafd_expert_router_grouped_selftest PRIVATE cuteafd_native CUDA::cudart)
   add_test(NAME cuteafd_expert_router_grouped_selftest COMMAND cuteafd_expert_router_grouped_selftest)
   set_tests_properties(cuteafd_expert_router_grouped_selftest PROPERTIES SKIP_RETURN_CODE 77)
+  # Qwen4 MoE fused router fold + softmax top-k select: bit-identical to FoldScores then the block select.
+  add_executable(cuteafd_router_fold_select_selftest tests/router_fold_select_selftest.cu)
+  set_target_properties(cuteafd_router_fold_select_selftest PROPERTIES
+    CUDA_ARCHITECTURES "${CUTEAFD_CUDA_ARCHITECTURES}")
+  target_link_libraries(cuteafd_router_fold_select_selftest PRIVATE cuteafd_native CUDA::cudart)
+  add_test(NAME cuteafd_router_fold_select_selftest COMMAND cuteafd_router_fold_select_selftest)
+  set_tests_properties(cuteafd_router_fold_select_selftest PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # Host-ISA variants (CUTEAFD_HOST_ISA beyond its first entry): the base library

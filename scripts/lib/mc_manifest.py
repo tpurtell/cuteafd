@@ -1,11 +1,13 @@
 """Versioned MC discovery metadata shared by publication and loader fixtures.
 
-No tensor payload/header reads: only the selected three JSON files are needed.
+Discovery reads no tensor payload or header: only the selected three JSON files are needed.
+``check_reply_ref_file`` alone reads the small reply-reference sidecar, for writers and attach.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 
@@ -22,6 +24,17 @@ ENGRAM_MAX_PART_BYTES = 45_000_000_000
 ENGRAM_RECIPE = ("vendor BF16 per-row E4M3 round trip, BF16 scale held in F32, "
                  "decode = BF16(F32 code*scale)")
 ENGRAM_TENSOR = re.compile(r"model\.layers\.(0|[1-9][0-9]{0,3})\.engram_layer\.multi_head_embedding\.embedding\.weight")
+# The optional reply-reference sidecar (#573): its own stack, listed in no view index.
+REPLY_REF_SCHEMA = "cuteafd-reply-ref-v1"
+REPLY_REF_FILE = "reply-ref-00001-of-00001.safetensors"
+REPLY_REF_METHOD = "source-natural-down-input-mean-v1"
+REPLY_REF_MARKER = ".reply_ref."
+# The schema in one place (RFC #573 R2 section 4): entry fields, nested fields and file metadata.
+REPLY_REF_FIELDS = ("schema", "file", "sha256", "source", "layers", "experts", "intermediate", "dtype", "min_rows",
+                    "calibration")
+REPLY_REF_CALIBRATION = ("dataset", "tokens", "method", "producer")
+REPLY_REF_DATASET = ("repo_id", "revision", "sha256sums_sha256")
+REPLY_REF_PRODUCER = ("commit",)
 FILES = {
     "original": ("model.safetensors.index.json", "config.json", "quantize_config.json", 16),
     "k8-compact": ("model.k8.safetensors.index.json", "config.k8.json", "quantize_config.k8.json", 8),
@@ -111,6 +124,89 @@ def _check_engram_index(engram, weights, core):
                      for part in layer["parts"]), "FP8 Engram part leaked into standard index")
 
 
+def reply_ref_metadata(source):
+    """The sidecar file's exact ``__metadata__``: the schema and the source it was computed from."""
+    return {"schema": REPLY_REF_SCHEMA, "source_repo": source["repo"], "source_revision": source["revision"]}
+
+
+def reply_ref_tensors(layer):
+    """The sidecar's two tensors of one routed decoder layer: F32 mean ``[E, I]`` and I32 rows ``[E]``."""
+    stem = f"model.layers.{layer}.mlp.experts.reply_ref"
+    return f"{stem}.down_input_mean", f"{stem}.rows"
+
+
+def validate_reply_ref(entry, source):
+    """Validate the optional ``reply_ref`` object strictly; ``source`` is the manifest's pinned source.
+
+    The sidecar is computed once per family from the source checkpoint, so it binds to the
+    source the quant was made from, never to one quant's inventory.
+    """
+    _fields(entry, REPLY_REF_FIELDS)
+    _require(entry["schema"] == REPLY_REF_SCHEMA, "unsupported reply_ref schema")
+    _require(entry["file"] == REPLY_REF_FILE, "noncanonical reply_ref file name")
+    _require(_digest(entry["sha256"]), "invalid reply_ref SHA256")
+    _fields(entry["source"], ("repo", "revision"))
+    _require(entry["source"] == source, "reply_ref was computed from a different source checkpoint")
+    layers = entry["layers"]
+    _require(isinstance(layers, list) and bool(layers) and all(type(n) is int and 0 <= n < 10_000 for n in layers)
+             and layers == sorted(set(layers)), "reply_ref layers must be sorted, unique and nonempty")
+    _require(all(type(entry[key]) is int and 0 < entry[key] <= 1 << 20 for key in ("experts", "intermediate"))
+             and type(entry["min_rows"]) is int and entry["min_rows"] > 0, "invalid reply_ref geometry")
+    _require(entry["dtype"] == "F32", "reply_ref means are F32")
+    calibration = entry["calibration"]
+    _fields(calibration, REPLY_REF_CALIBRATION)
+    _fields(calibration["dataset"], REPLY_REF_DATASET)
+    _fields(calibration["producer"], REPLY_REF_PRODUCER)
+    dataset = calibration["dataset"]
+    _require(_text(dataset["repo_id"]) and _text(dataset["revision"]) and _digest(dataset["sha256sums_sha256"]),
+             "reply_ref requires a pinned dataset")
+    _require(type(calibration["tokens"]) is int and calibration["tokens"] > 0, "invalid reply_ref token count")
+    _require(calibration["method"] == REPLY_REF_METHOD, "unknown reply_ref method")
+    _require(re.fullmatch(r"[0-9a-f]{40}", str(calibration["producer"]["commit"])) is not None,
+             "reply_ref producer must pin a cuteafd commit")
+    return entry
+
+
+def _check_reply_ref_index(entry, weights):
+    if entry is None:
+        return
+    _require(entry["file"] not in weights.values()
+             and not any(REPLY_REF_MARKER in name for name in weights), "reply_ref sidecar leaked into a view index")
+
+
+def check_reply_ref_file(root, entry):
+    """Bind the sidecar bytes to ``entry``: SHA256, schema metadata and every tensor's geometry.
+
+    Reads the whole file once (about 250 MiB for Ergo); publication and attach call this,
+    discovery never does.
+    """
+    path = Path(root) / entry["file"]
+    data = path.read_bytes()
+    _require(hashlib.sha256(data).hexdigest() == entry["sha256"], "reply_ref sidecar SHA256 mismatch")
+    _require(len(data) >= 8, "truncated reply_ref sidecar")
+    length = int.from_bytes(data[:8], "little")
+    _require(8 + length <= len(data), "truncated reply_ref sidecar header")
+    header = json.loads(data[8:8 + length])
+    _require(header.pop("__metadata__", None) == reply_ref_metadata(entry["source"]),
+             "reply_ref sidecar schema or source metadata mismatch")
+    experts, intermediate = entry["experts"], entry["intermediate"]
+    expected = {}
+    for layer in entry["layers"]:
+        mean, rows = reply_ref_tensors(layer)
+        expected[mean] = ("F32", [experts, intermediate])
+        expected[rows] = ("I32", [experts])
+    _require(header.keys() == expected.keys()
+             and all((header[n]["dtype"], header[n]["shape"]) == expected[n] for n in expected),
+             "reply_ref sidecar tensors differ from the manifest geometry")
+    cursor = 0
+    for name, spec in sorted(header.items(), key=lambda item: item[1]["data_offsets"]):
+        start, end = spec["data_offsets"]
+        items = math.prod(spec["shape"])
+        _require(start == cursor and end - start == 4 * items, f"invalid reply_ref extent for {name}")
+        cursor = end
+    _require(8 + length + cursor == len(data), "reply_ref sidecar payload length differs from its header")
+
+
 def shared_inventory_digest(weight_map, core_tensors):
     """Hash sorted non-core tensor-name/NUL/shard/newline entries."""
     _require(isinstance(weight_map, dict), "weight_map must be an object")
@@ -144,7 +240,7 @@ def _read(root, name):
 def validate(manifest, root=None, view=None):
     """Validate schema and optionally selected (or all) view metadata on disk."""
     _fields(manifest, ("schema", "source", "original_core_dtype", "shared_inventory_sha256", "variants"),
-            optional=("required_features", "engram_fp8", "exl3_codebook"))
+            optional=("required_features", "engram_fp8", "exl3_codebook", "reply_ref"))
     if "exl3_codebook" in manifest:
         declaration = manifest["exl3_codebook"]
         _fields(declaration, ("name", "multiplier"))
@@ -162,6 +258,7 @@ def validate(manifest, root=None, view=None):
              "MC-FITQ declares no MCG/MUL1 exl3_codebook")
     _fields(manifest["source"], ("repo", "revision"))
     _require(all(_text(v) for v in manifest["source"].values()), "MC requires pinned source")
+    reply_ref = validate_reply_ref(manifest["reply_ref"], manifest["source"]) if "reply_ref" in manifest else None
     _require(manifest["original_core_dtype"] in ("BF16", "F32"), "FP8-origin checkpoints must not be MC")
     shared = manifest["shared_inventory_sha256"]
     _require(_digest(shared), "invalid shared inventory digest")
@@ -192,6 +289,7 @@ def validate(manifest, root=None, view=None):
             weights = json.loads(contents[index])["weight_map"]
             _require(shared_inventory_digest(weights, core) == shared, "MC shared inventory digest mismatch")
             _check_engram_index(engram, weights, core)
+            _check_reply_ref_index(reply_ref, weights)
     _require("original" in names, "MC requires original view")
     if view is not None:
         _require(("original" if view == "fp8-compact" else view) in names, f"CORE_VIEW={view} is absent")
@@ -199,7 +297,7 @@ def validate(manifest, root=None, view=None):
 
 
 def build(root, *, source_repo, source_revision, core_tensors, original_core_dtype="BF16",
-          required_features=None, engram_fp8=None, exl3_codebook=None):
+          required_features=None, engram_fp8=None, exl3_codebook=None, reply_ref=None):
     """Build discovery metadata from sealed view files and their core name lists.
 
     Does not write or publish anything. `core_tensors` maps variant names to all
@@ -227,6 +325,10 @@ def build(root, *, source_repo, source_revision, core_tensors, original_core_dty
         manifest["exl3_codebook"] = exl3_codebook
     if engram_fp8 is not None:
         manifest["engram_fp8"] = engram_fp8
+    if reply_ref is not None:
+        manifest["reply_ref"] = reply_ref
     validate(manifest, root)
+    if reply_ref is not None:
+        check_reply_ref_file(root, reply_ref)
     _require(len(json.dumps(manifest).encode()) <= MAX_JSON_BYTES, "MC manifest exceeds metadata limit")
     return manifest

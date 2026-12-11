@@ -1,8 +1,6 @@
 """scripts/dev/cache-gc: idle selection and the mount/process/lock safety rules."""
 import datetime as dt
 import fcntl
-import importlib.machinery
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -14,11 +12,11 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts/dev/cache-gc'
-LOADER = importlib.machinery.SourceFileLoader('cache_gc', str(SCRIPT))
-SPEC = importlib.util.spec_from_loader('cache_gc', LOADER)
-gc = importlib.util.module_from_spec(SPEC)
-sys.modules['cache_gc'] = gc  # dataclasses resolve annotations through sys.modules
-LOADER.exec_module(gc)
+AGENT_SCRIPT = ROOT / 'scripts/lib/cache_gc_host_agent.py'
+_SCRIPTS_LIB = str(ROOT / 'scripts/lib')
+if _SCRIPTS_LIB not in sys.path:
+    sys.path.insert(0, _SCRIPTS_LIB)
+import cache_gc_host_agent as gc  # noqa: E402
 
 NOW = time.time()
 OLD = NOW - 30 * 86400
@@ -371,7 +369,7 @@ def test_utc_expiry_ignores_asia_shanghai_local_date_rollover(cache):
 import datetime as dt, importlib.machinery, importlib.util, sys
 from pathlib import Path
 
-loader = importlib.machinery.SourceFileLoader('cache_gc_tz', {str(SCRIPT)!r})
+loader = importlib.machinery.SourceFileLoader('cache_gc_tz', {str(AGENT_SCRIPT)!r})
 spec = importlib.util.spec_from_loader('cache_gc_tz', loader)
 mod = importlib.util.module_from_spec(spec)
 sys.modules['cache_gc_tz'] = mod
@@ -562,7 +560,7 @@ def load(name, path):
     loader.exec_module(mod)
     return mod
 
-gc_mod = load('cache_gc_r3_tz', {str(SCRIPT)!r})
+gc_mod = load('cache_gc_r3_tz', {str(AGENT_SCRIPT)!r})
 prune_mod = load('prune_r3_tz', {str(prune_script)!r})
 root = Path({str(cache)!r})
 

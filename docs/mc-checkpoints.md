@@ -102,8 +102,10 @@ Readers ignore unknown fields in the manifest, source and variants, logging thei
 names at debug level. Writers and publication validators accept only defined
 fields. Metadata that changes how weights are read must be named in the optional
 top-level `required_features` array of strings (omitted means empty); an engine
-refuses a checkpoint requiring a feature it does not support. No features are
-currently defined. Breaking changes to known fields require a schema bump.
+refuses a checkpoint requiring a feature it does not support. Defined features
+(`cuteafd-loader` `plan/checkpoint/`): `exl3-codebook-fitq` (MC-FITQ packages:
+FITQ markers hold each module's width and every module stores a `fitq_srow` row
+scale) and `exlr8-pmul1x-f16-k1p5` (EXLR8 pmul routed-expert codec). Breaking changes to known fields require a schema bump.
 
 The optional top-level `exl3_codebook` object records the uniform EXL3
 codebook used by a direct MC package. Its fields are `name` and `multiplier`.
@@ -120,6 +122,80 @@ Each 100-byte row has 96 E4M3 codes and a BF16-rounded scale stored as F32.
 Decode multiplies in F32 and casts to BF16. The exporter compares every row
 bitwise with the pinned stock BF16 lookup expression, including signed zero.
 All standard indexes use the original BF16 tables.
+
+### Reply-reference sidecar
+
+The optional top-level `reply_ref` object names one more file of the package,
+`reply-ref-00001-of-00001.safetensors`. That file is its own `reply-ref` stack and
+is listed in no view index, so adding it changes no index, no
+`shared_inventory_sha256` and no view fingerprint. Only `cuteafd-mc.json` changes.
+
+For each routed decoder layer `L` the file holds two tensors:
+
+- `model.layers.L.mlp.experts.reply_ref.down_input_mean`: F32 `[E, I]`, each
+  expert's mean down_proj input (the activated intermediate, such as `act(gate)·up`
+  or Ergo's `relu²(up)`).
+- `model.layers.L.mlp.experts.reply_ref.rows`: I32 `[E]`, the natural row count
+  behind each mean.
+
+The file's `__metadata__` is exactly `{"schema": "cuteafd-reply-ref-v1",
+"source_repo": <repo>, "source_revision": <revision>}`.
+Nothing is stored per Spark rank. The reply-wire transform derives each rank's
+direction at load as `W_down[:, slice] · mean`, which holds for any slicing.
+
+The means come from a SOURCE-only pass over the family's source checkpoint
+(`source` below), never from an encoder's causal quantized forward. They are
+computed once per family by `quantization/reply_ref.py`, so one file attaches to
+every quant made from that source. For example, the GLM Flash MUL1 and FITQ
+packages share one sidecar. The pass is the MCQ calibration pass over source
+weights on the pinned panel's calibration split. It counts only natural top-k
+routes, with no recovery candidates, no identity rows and no route gains. It
+accumulates in F64 and stores F32. An expert with no rows stores a zero mean and
+`rows = 0`. MTP layers are not covered.
+
+The MCQ encoder runs this pass as a pre-stage of every complete MC run. With
+`--reply-ref-store`, it first links the family store's sidecar for the same source
+(`<store>/<org>--<name>@<revision>/`, checked by SHA256, geometry and source) and
+fills the store otherwise. The writer copies the file into the package and lists
+it in the manifest, and `verify` checks it. Pilots and plain packages skip it.
+`reply_ref.py attach` adds a sidecar to an existing local package.
+
+```json
+"reply_ref": {
+  "schema": "cuteafd-reply-ref-v1",
+  "file": "reply-ref-00001-of-00001.safetensors",
+  "sha256": "<sha256 of the file>",
+  "source": {"repo": "organization/original", "revision": "pinned-commit"},
+  "layers": [1, 2, 3],
+  "experts": 256, "intermediate": 4096, "dtype": "F32", "min_rows": 8,
+  "calibration": {
+    "dataset": {"repo_id": "wrldsuksgo2mars/agentic-quant-panel-v3",
+                "revision": "e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99",
+                "sha256sums_sha256": "<panel SHA256SUMS digest>"},
+    "tokens": 1797832,
+    "method": "source-natural-down-input-mean-v1",
+    "producer": {"commit": "<40-hex cuteafd commit>"}
+  }
+}
+```
+
+Field rules:
+
+- `source` must equal the manifest's own `source`. That binds the means to the
+  checkpoint the quant was made from.
+- `layers` is the sorted list of covered routed layers.
+- `min_rows` is the producer's threshold. An expert with fewer natural rows takes
+  the weights-only fallback at load.
+- Writers and publication validators accept only these fields. They also check
+  that no view index names the file or any `.reply_ref.` tensor.
+- `check_reply_ref_file` (`scripts/lib/mc_manifest.py`) binds the file's SHA256,
+  schema metadata and per-layer geometry. Writers and `reply_ref.py attach` call
+  it. Discovery never reads the sidecar.
+- The entry is not a `required_features` entry, because it does not change how
+  weights are read.
+- The loader parses it and exposes it as `CheckpointView::reply_ref()`. No engine
+  path reads the file yet.
+- Any schema change becomes `cuteafd-reply-ref-v2`, with no v1 reader kept.
 
 Calibration corpus provenance is not duplicated in `cuteafd-mc.json` (which stays
 strictly discovery/view metadata); it lives in each view's `quantize_config*.json`

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -164,10 +165,22 @@ def ling3_env(monkeypatch):
     pw_mod = stub(
         "b12x.integration.cuteafd.pointwise",
         compile_bf16_projection_aot=lambda **kw: ("compile_bf16_projection_aot", kw),
+        compile_post_silu_split_aot=lambda **kw: ("compile_post_silu_split_aot", kw),
+        compile_affine_norm_aot=lambda **kw: ("compile_affine_norm_aot", kw),
+    )
+    dense_mod = stub(
+        "b12x.integration.cuteafd.native_dense",
+        compile_swiglu_split_aot=lambda **kw: ("compile_swiglu_split_aot", kw),
     )
     stub("b12x")
     stub("b12x.integration")
-    stub("b12x.integration.cuteafd", ling3_kda=kda_mod, ling3_mla=mla_mod, pointwise=pw_mod)
+    stub(
+        "b12x.integration.cuteafd",
+        ling3_kda=kda_mod,
+        ling3_mla=mla_mod,
+        pointwise=pw_mod,
+        native_dense=dense_mod,
+    )
     if "torch" not in sys.modules:
         stub("torch", bfloat16="torch.bfloat16", float32="torch.float32")
     monkeypatch.delitem(sys.modules, "export_b12x_ling3_aot", raising=False)
@@ -284,7 +297,7 @@ def test_ling3_inventory_covers_tp1_tp2_all_8_kv_modes_and_milestone1_census(lin
         assert op == base_op and params["live_rows"] is True
         if op == "mla_bms_latent" or (op == "mla_rank_norm_pack" and base_params["bms"]):
             assert params["max_rows"] == 64
-        elif op in ("mla_rank_norm_pack", "bf16_projection"):
+        elif op in ("mla_rank_norm_pack", "bf16_projection", "swiglu_split", "post_silu_split", "rmsnorm"):
             assert params["max_rows"] == 128
         else:
             assert params["max_rows"] == base_params["max_rows"]
@@ -372,6 +385,183 @@ def test_ling3_live_namespace_scoping_bms_guard_and_zero_regression(ling3_env):
     assert "ling3" not in cmake_defaults
 
 
+COORDINATOR_FFN_EXPECTED = {
+    1: {
+        "ling3_swiglu_split_i10240": ("swiglu_split", "compile_swiglu_split_aot", {"inter": 10240}),
+        "ling3_swiglu_split_i1280": ("swiglu_split", "compile_swiglu_split_aot", {"inter": 1280}),
+        "ling3_post_silu_split_w1280_c10": (
+            "post_silu_split", "compile_post_silu_split_aot", {"width": 1280, "limit": 10.0},
+        ),
+        "ling3_rmsnorm_h4096": (
+            "rmsnorm",
+            "compile_affine_norm_aot",
+            {"width": 4096, "eps": 1e-6, "round_normalized_before_weight": True},
+        ),
+        "ling3_bf16_projection_k4096_n512_f32": (
+            "bf16_projection", "compile_bf16_projection_aot", {"width": 4096, "outputs": 512, "compensated": False},
+        ),
+        "ling3_bf16_projection_k4096_n512_f32_comp": (
+            "bf16_projection", "compile_bf16_projection_aot", {"width": 4096, "outputs": 512, "compensated": True},
+        ),
+    },
+    2: {
+        "ling32_swiglu_split_i5120": ("swiglu_split", "compile_swiglu_split_aot", {"inter": 5120}),
+        "ling32_swiglu_split_i640": ("swiglu_split", "compile_swiglu_split_aot", {"inter": 640}),
+        "ling32_post_silu_split_w640_c10": (
+            "post_silu_split", "compile_post_silu_split_aot", {"width": 640, "limit": 10.0},
+        ),
+        "ling32_rmsnorm_h4096": (
+            "rmsnorm",
+            "compile_affine_norm_aot",
+            {"width": 4096, "eps": 1e-6, "round_normalized_before_weight": True},
+        ),
+        "ling32_bf16_projection_k4096_n512_f32": (
+            "bf16_projection", "compile_bf16_projection_aot", {"width": 4096, "outputs": 512, "compensated": False},
+        ),
+        "ling32_bf16_projection_k4096_n512_f32_comp": (
+            "bf16_projection", "compile_bf16_projection_aot", {"width": 4096, "outputs": 512, "compensated": True},
+        ),
+    },
+}
+
+
+def test_ling3_coordinator_ffn_inventory_names_params_and_live_twins(ling3_env):
+    exporter, live, _ = ling3_env
+    torch = sys.modules["torch"]
+    for tp, expected in COORDINATOR_FFN_EXPECTED.items():
+        exact = exporter.coordinator_ffn_programs(tp=tp, include_live=False)
+        by_name = {f"{f}_{s}": (op, params, fn) for f, s, op, params, fn in exact}
+        assert list(by_name) == list(expected), "coordinator FFN order and names are fixed"
+        for name, (op, symbol, keywords) in expected.items():
+            got_op, params, fn = by_name[name]
+            assert got_op == op
+            assert params["max_rows"] == 4096 and params["tp"] == tp
+            assert "live_rows" not in params
+            res_symbol, kw = fn()
+            assert res_symbol == symbol
+            assert kw["live_rows"] is False
+            for key, value in keywords.items():
+                assert kw[key] == value, (name, key)
+            if op == "rmsnorm":
+                assert kw["input_dtype"] is torch.bfloat16 and kw["parameter_dtype"] is torch.bfloat16
+                assert params["eps"] == 1e-6 and params["hidden"] == 4096
+            if op == "bf16_projection":
+                assert kw["output_dtype"] is torch.float32
+                assert params["output_dtype"] == "float32"
+            if op == "post_silu_split":
+                assert params["limit"] == 10.0
+
+        # Direct include_live twins: 128-row live_rows factories with otherwise identical keywords.
+        direct = exporter.coordinator_ffn_programs(tp=tp, include_live=True)
+        direct_names = [f"{f}_{s}" for f, s, *_ in direct]
+        assert direct_names == [n for name in expected for n in (name, f"{name}_live")]
+        for family, suffix, op, params, fn in direct:
+            if not suffix.endswith("_live"):
+                continue
+            assert params["live_rows"] is True and params["max_rows"] == 128
+            _, kw = fn()
+            _, base_kw = by_name[f"{family}_{suffix}".removesuffix("_live")][2]()
+            assert kw == {**base_kw, "live_rows": True}
+
+        # live_programs/ling3.py derives the same twins from the exact entries.
+        twins = live.ling3_live_twins(exact)
+        assert [f"{f}_{s}" for f, s, *_ in twins] == [f"{name}_live" for name in expected]
+        for _family, _suffix, _op, params, fn in twins:
+            assert params["max_rows"] == 128 and params["live_rows"] is True
+            assert fn()[1]["live_rows"] is True
+
+    # programs() carries the FFN glue by default; include_ffn=False restores the attention-only list.
+    full = {f"{f}_{s}" for f, s, *_ in exporter.programs(tp=1, include_live=False)}
+    attention_only = {f"{f}_{s}" for f, s, *_ in exporter.programs(tp=1, include_live=False, include_ffn=False)}
+    assert full - attention_only == set(COORDINATOR_FFN_EXPECTED[1]) | {"ling3_expert_input_quant"}
+    assert not set(exporter.MILESTONE1_CENSUS_PROGRAMS) & (full - attention_only), "census profile unchanged"
+    with pytest.raises(ValueError, match="tp must be 1 or 2"):
+        exporter.coordinator_ffn_programs(tp=4)
+
+
+def test_ling3_expert_wire_quantizer_is_exact_hidden_k32_without_twin(ling3_env):
+    exporter, live, _ = ling3_env
+    for tp, family in ((1, "ling3"), (2, "ling32")):
+        entries = exporter.expert_wire_programs(tp=tp)
+        assert [(f, s, op) for f, s, op, *_ in entries] == [(family, "expert_input_quant", "expert_input_quant")]
+        params = entries[0][3]
+        assert params == {"max_rows": 4096, "hidden": 4096, "row_bytes": 4096 + 128, "tp": tp}
+        assert live.ling3_live_twins(entries) == [], "the wire send runs outside graphs at the host row count"
+        names = {f"{f}_{s}" for f, s, *_ in exporter.programs(tp=tp, include_live=True)}
+        assert f"{family}_expert_input_quant" in names and f"{family}_expert_input_quant_live" not in names
+    with pytest.raises(ValueError, match="tp must be 1 or 2"):
+        exporter.expert_wire_programs(tp=3)
+
+
+FFN_FP8_SHAPES = {
+    1: ((10240, 4096, ""), (4096, 10240, ""), (1280, 4096, ""), (4096, 1280, "")),
+    2: ((5120, 4096, ""), (4096, 5120, "_f32"), (640, 4096, ""), (4096, 640, "_f32")),
+}
+
+
+def test_ling3_native_fp8_ffn_projections_tp1_tp2_dedup_and_live(ling3_env):
+    exporter, live, _ = ling3_env
+
+    # Attention shapes keep their positions; FFN shapes are appended after them.
+    # KDA projects each member separately: the core reads q, k, v, f and g as [rows, width].
+    assert exporter.FP8_ATTENTION_SHAPES_BY_TP[1][:4] == (
+        (2176, 4096, "bf16"), (4096, 8192, "bf16"), (12288, 1536, "bf16"), (8192, 4096, "bf16"),
+    )
+    assert exporter.FP8_ATTENTION_SHAPES_BY_TP[2][:4] == (
+        (2176, 4096, "bf16"), (4096, 4096, "bf16"), (4096, 4096, "f32"), (6144, 1536, "bf16"),
+    )
+    for tp in (1, 2):
+        shapes = exporter.FP8_ATTENTION_SHAPES_BY_TP[tp]
+        assert len(shapes) == len(set(shapes)), "no duplicate shape rows"
+    for tp, shapes in FFN_FP8_SHAPES.items():
+        assert exporter.FP8_ATTENTION_SHAPES_BY_TP[tp][-4:] == tuple(
+            (n, k, "f32" if out else "bf16") for n, k, out in shapes
+        )
+
+    for tps in ((1,), (2,), (1, 2)):
+        work = []
+        calls = []
+
+        def compile_fp8(n, k, cap, out):
+            calls.append((n, k, cap, out))
+            return ("fp8", n, k, cap, out)
+
+        added = exporter.append_ling3_native_fp8_projections(work, tps=tps, compile_fp8=compile_fp8)
+        assert len(added) == len(set(added)) == len(work)
+        for tp in tps:
+            for n, k, out in FFN_FP8_SHAPES[tp]:
+                for cap in (64, 128, 4096):
+                    name = f"native_attention_n{n}_k{k}_m{cap}{out}"
+                    assert added.count(name) == 1, name
+        for tp in {1, 2} - set(tps):
+            for n, k, out in FFN_FP8_SHAPES[tp]:
+                assert f"native_attention_n{n}_k{k}_m64{out}" not in added
+        for family, suffix, op, params, fn in work:
+            assert family == "native_attention" and op == "attention_projection"
+            assert fn()[0] == "fp8"
+            if suffix.split("_m")[1].startswith("128"):
+                assert params == {"max_rows": 128, "decode_rows": 128}
+        # Re-running against a populated worklist adds nothing (dedup).
+        assert exporter.append_ling3_native_fp8_projections(work, tps=tps, compile_fp8=compile_fp8) == []
+
+    # Live twins: FFN m64/m128 twinned, m4096 not.
+    work = exporter.programs(tp=1, include_live=False) + exporter.programs(
+        tp=2, include_live=False, include_shared_mla=False
+    )
+    exporter.append_ling3_native_fp8_projections(
+        work, tps=(1, 2), compile_fp8=lambda n, k, cap, out: ("fp8", n, k, cap, out)
+    )
+    live.append_live_work(work, _context(("ling3", "ling32"), minor=0))
+    names = {f"{f}_{s}" for f, s, *_ in work}
+    for tp, shapes in FFN_FP8_SHAPES.items():
+        for n, k, out in shapes:
+            assert f"native_attention_n{n}_k{k}_m64{out}_live" in names
+            assert f"native_attention_n{n}_k{k}_m128{out}_live" in names
+            assert f"native_attention_n{n}_k{k}_m4096{out}_live" not in names
+        for name in COORDINATOR_FFN_EXPECTED[tp]:
+            assert f"{name}_live" in names
+
+
 def test_compare_sm_exports_registers_ling3_opt_in_without_altering_default_jobs():
     spec = importlib.util.spec_from_file_location("compare_sm_ling3_test", ROOT / "scripts/build/compare-sm-exports.py")
     compare_sm = importlib.util.module_from_spec(spec)
@@ -398,6 +588,276 @@ def test_compare_sm_exports_registers_ling3_opt_in_without_altering_default_jobs
     )
 
 
+def test_pinned_sparkinfer_ling3_mla_rope_mscale_abi_24_rope_vs_non_rope():
+    """CPU-only verification against the real pinned ``third_party/sparkinfer`` checkout (#566):
+    assert trailing ``Scalar('rope_mscale', 'float32')`` and ``geometry['rope_mscale'] == 'runtime_float32'``
+    on all 24 RoPE-computing Ling3 MLA programs (including ``*_live`` twins) and their absence on
+    every non-RoPE Ling3 program."""
+    sparkinfer_root = ROOT / "third_party" / "sparkinfer"
+    if not (sparkinfer_root / "b12x" / "integration" / "cuteafd" / "ling3_mla.py").is_file():
+        pytest.skip("third_party/sparkinfer checkout unavailable")
+    script = r"""
+import importlib.abc, importlib.machinery, importlib.util, math, sys, types
+from pathlib import Path
+from types import SimpleNamespace
+
+# CPU-only gate-venv has no GPU wheels (`cutlass`, `cuda`, `triton`, `torch`); stub only those
+# external packages so the real pinned `third_party/sparkinfer` Python modules execute unmodified.
+class _AnyMeta(type):
+    def __getattr__(cls, name):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        if name in ("jit", "kernel", "constexpr", "disable", "no_grad", "inference_mode"):
+            return lambda fn=None, *a, **kw: fn if fn is not None else (lambda f: f)
+        if name == "struct":
+            return _Struct
+        return _Any
+    def __call__(cls, *a, **kw):
+        if len(a) == 1 and callable(a[0]) and not kw:
+            return a[0]
+        return super().__call__()
+    def __getitem__(cls, item): return _Any
+    def __or__(cls, other): return _Any
+    def __ror__(cls, other): return _Any
+
+class _Any(metaclass=_AnyMeta):
+    def __init__(self, *a, **kw): pass
+    def __getattr__(self, name):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return _Any
+    def __call__(self, *a, **kw): return _Any
+    def __getitem__(self, item): return _Any
+
+class _StructMeta(_AnyMeta):
+    def __call__(cls, target=None, *a, **kw):
+        if isinstance(target, type) and not a and not kw:
+            target.size_in_bytes = classmethod(lambda _c: 0)
+            return target
+        return super().__call__(*( (target,) + a if target is not None else a ), **kw)
+
+class _Struct(_Any, metaclass=_StructMeta):
+    pass
+
+class _FakeMod(types.ModuleType):
+    def __init__(self, name):
+        super().__init__(name)
+        self.__path__ = []
+    def __getattr__(self, name):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        if name in ("jit", "kernel", "constexpr", "disable", "no_grad", "inference_mode"):
+            return lambda fn=None, *a, **kw: fn if fn is not None else (lambda f: f)
+        if name == "struct":
+            return _Struct
+        if name == "HostTarget":
+            return type("HostTarget", (), {
+                "_parse_target": staticmethod(lambda t: ("x86_64-unknown-linux-gnu", "x86-64", "")),
+                "from_target": classmethod(lambda cls, t: cls()),
+            })
+        return _Any
+
+class _StubFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    def find_spec(self, fullname, path, target=None):
+        if fullname.split(".")[0] in ("cutlass", "cuda", "triton", "torch"):
+            return importlib.machinery.ModuleSpec(fullname, self, is_package=True)
+        return None
+    def create_module(self, spec): return _FakeMod(spec.name)
+    def exec_module(self, module): pass
+
+if importlib.util.find_spec("cutlass") is None or importlib.util.find_spec("torch") is None:
+    sys.meta_path.insert(0, _StubFinder())
+    import cutlass, cutlass.utils as cutlass_utils, torch
+    cutlass.Float32 = float
+    cutlass.Int32 = int
+    cutlass.Int64 = int
+    cutlass.BFloat16 = object()
+    cutlass.Uint32 = int
+    cutlass.Uint8 = int
+    cutlass_utils.get_smem_capacity_in_bytes = staticmethod(lambda _arch="sm_120": 99 * 1024)
+    class _FakeDtype(str):
+        def __new__(cls, name, itemsize):
+            obj = super().__new__(cls, name)
+            obj.itemsize = itemsize
+            return obj
+    torch.bfloat16 = _FakeDtype("torch.bfloat16", 2)
+    torch.float32 = _FakeDtype("torch.float32", 4)
+    torch.float16 = _FakeDtype("torch.float16", 2)
+    torch.uint8 = _FakeDtype("torch.uint8", 1)
+    torch.int8 = _FakeDtype("torch.int8", 1)
+    torch.int32 = _FakeDtype("torch.int32", 4)
+    torch.int64 = _FakeDtype("torch.int64", 8)
+    class _FakeDevice:
+        def __init__(self, kind="cuda", index=0):
+            if isinstance(kind, _FakeDevice):
+                self.type, self.index = kind.type, kind.index
+            else:
+                self.type, self.index = str(kind), index
+    torch.device = _FakeDevice
+    torch.cuda.is_initialized = staticmethod(lambda: False)
+    torch.cuda.current_device = staticmethod(lambda: 0)
+    torch.finfo = staticmethod(lambda dtype: SimpleNamespace(max=448.0, min=-448.0, eps=0.0625))
+    rp = types.ModuleType("b12x._lib.runtime_patches")
+    rp.apply_cutlass_runtime_patches = lambda: None
+    sys.modules["b12x._lib.runtime_patches"] = rp
+
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root / "python" / "tools" / "aot"))
+sys.path.insert(0, str(root / "python" / "tools" / "lib"))
+sys.path.insert(0, str(root / "third_party" / "sparkinfer"))
+
+import export_b12x_dsv4_aot as dsv4_exporter
+import export_b12x_ling3_aot as ling3_exporter
+import live_programs.ling3 as ling3_live
+from b12x._lib.quant import mxfp8_rows
+from b12x.integration.cuteafd import _common, glmf, kimi_split, ling3_mla, mla_bms, native_dense, pointwise
+
+def _record_program(launch, *, name, operands, scalars, key, geometry=None, scratch=None,
+                    doc="", version=1, validate_scalars=None):
+    return _common.AotProgram(
+        name=name,
+        compiled=launch,
+        operands=tuple(operands),
+        scalars=tuple(scalars),
+        geometry=dict(geometry or {}),
+        scratch=dict(scratch or {}),
+        doc=doc,
+        validate_scalars=validate_scalars,
+    )
+
+for mod in (ling3_mla, mla_bms, kimi_split, glmf, native_dense, pointwise):
+    mod.compile_program = _record_program
+mxfp8_rows.compile_mxfp8_rows_quant_aot = lambda *a, **kw: None
+
+# Build full TP1 + TP2 Ling3 worklists (exact + direct live) and live-twinned worklist.
+exact_work = (
+    ling3_exporter.programs(tp=1, include_bms=True, include_bf16_state=True, include_live=False)
+    + ling3_exporter.programs(tp=2, include_bms=True, include_bf16_state=True, include_live=False, include_shared_mla=False)
+)
+twin_work = ling3_live.ling3_live_twins(exact_work)
+direct_full = (
+    ling3_exporter.programs(tp=1, include_bms=True, include_bf16_state=True, include_live=True)
+    + ling3_exporter.programs(tp=2, include_bms=True, include_bf16_state=True, include_live=True, include_shared_mla=False)
+)
+
+expected_rope_24 = {
+    # 16 rank_norm_pack_* (8 KV formats x {exact, _live})
+    *(f"ling3_mla_rank_norm_pack_{tag}{suf}"
+      for tag in ("bf16", "fp8", "i8", "i8_i8", "i4", "i4_i8", "i4m", "i4m_i8")
+      for suf in ("", "_live")),
+    # 2 bms_latent ({exact, _live})
+    "ling3_mla_bms_latent",
+    "ling3_mla_bms_latent_live",
+    # 6 q_absorb_fp8 (h{64,32} x {decode, decode_live, prefill})
+    *(f"ling3_mla_q_absorb_fp8_h{h}_{mode}"
+      for h in (64, 32)
+      for mode in ("decode", "decode_live", "prefill")),
+}
+assert len(expected_rope_24) == 24
+
+yarn_1m_mscale = 0.1 * math.log(4.0) + 1.0
+
+def _check_worklist(entries, *, label):
+    rope_seen = set()
+    non_rope_mla_seen = set()
+    non_mla_seen = set()
+    for family, suffix, op, params, factory in entries:
+        full_name = f"{family}_{suffix}"
+        prog = factory()
+        scalars = list(prog.abi["scalars"])
+        kinds, public = dsv4_exporter.native_scalar_abi(full_name, dict(prog.geometry), scalars)
+        assert public == scalars, f"{label}:{full_name}: unexpected runtime_sm_count strip"
+        scalar_names = [n for n, _ in scalars]
+
+        if full_name in expected_rope_24:
+            rope_seen.add(full_name)
+            assert prog.geometry.get("rope_mscale") == "runtime_float32", f"{label}:{full_name}"
+            if op == "mla_rank_norm_pack" and params.get("bms"):
+                assert scalars == [
+                    ("rows", "int32"),
+                    ("staging_slot_stride", "int64"),
+                    ("launch_rows_stride", "int64"),
+                    ("rope_mscale", "float32"),
+                ], f"{label}:{full_name}: {scalars}"
+                assert kinds == "illf", f"{label}:{full_name}: {kinds}"
+                assert prog.validate_scalars is not None
+                prog.validate_scalars((8, 0, 0, 1.0))
+                prog.validate_scalars((8, 64 * 512, 512, yarn_1m_mscale))
+                for bad in (0.0, -1.0, float("nan"), float("inf")):
+                    try:
+                        prog.validate_scalars((8, 0, 0, bad))
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError(f"{label}:{full_name} accepted bad rope_mscale={bad!r}")
+            else:
+                assert scalars == [("rows", "int32"), ("rope_mscale", "float32")], f"{label}:{full_name}: {scalars}"
+                assert kinds == "if", f"{label}:{full_name}: {kinds}"
+                assert prog.validate_scalars is not None
+                prog.validate_scalars((8, 1.0))
+                prog.validate_scalars((8, yarn_1m_mscale))
+                for bad in (0.0, -1.0, float("nan"), float("inf")):
+                    try:
+                        prog.validate_scalars((8, bad))
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError(f"{label}:{full_name} accepted bad rope_mscale={bad!r}")
+        else:
+            assert "rope_mscale" not in scalar_names, f"{label}:{full_name}: unexpected rope_mscale scalar {scalars}"
+            assert "rope_mscale" not in prog.geometry, f"{label}:{full_name}: unexpected rope_mscale geometry"
+            if "_mla_" in full_name:
+                non_rope_mla_seen.add(full_name)
+                if op in ("dense_mla_decode", "dense_mla_extend"):
+                    assert scalars == [
+                        ("rows", "int32"),
+                        ("batch", "int32"),
+                        ("page_table_width", "int64"),
+                        ("active_splits", "int32"),
+                    ], f"{label}:{full_name}: {scalars}"
+                    assert kinds == "iili"
+                    assert prog.geometry["mla_softmax_scale"] == "qk_head_dim"
+                elif op in ("mla_uv_fp8", "mla_gate_uv_fp8"):
+                    assert scalars == [("rows", "int32")], f"{label}:{full_name}: {scalars}"
+                    assert kinds == "i"
+                elif op == "mla_bms_open_write":
+                    assert scalars == [("staging_slot_stride", "int64"), ("num_pages", "int64"), ("rows", "int32")]
+                    assert kinds == "lli"
+                elif op == "mla_bms_seal":
+                    assert scalars == [("staging_slot_stride", "int64"), ("num_pages", "int64"), ("count", "int32")]
+                    assert kinds == "lli"
+                elif op == "mla_bms_seal_from":
+                    assert scalars == [("num_pages", "int64"), ("count", "int32")]
+                    assert kinds == "li"
+                else:
+                    raise AssertionError(f"unclassified non-RoPE MLA op {op} for {full_name}")
+            else:
+                non_mla_seen.add(full_name)
+    return rope_seen, non_rope_mla_seen, non_mla_seen
+
+rope_direct, non_rope_mla_direct, non_mla_direct = _check_worklist(direct_full, label="direct")
+assert rope_direct == expected_rope_24, f"mismatch: {rope_direct ^ expected_rope_24}"
+assert len(non_rope_mla_direct) == 90, f"expected 90 non-RoPE MLA programs, got {len(non_rope_mla_direct)}"
+assert len(non_mla_direct) >= 32, f"expected >= 32 non-MLA Ling3 programs, got {len(non_mla_direct)}"
+
+rope_twinned, non_rope_mla_twinned, non_mla_twinned = _check_worklist(exact_work + twin_work, label="twinned")
+assert rope_twinned == expected_rope_24
+assert non_rope_mla_twinned == non_rope_mla_direct
+assert non_mla_twinned == non_mla_direct
+
+# Verify live_programs/ling3.py preserves rope_mscale on all 11 RoPE live twins.
+rope_live_twins = {f"{f}_{s}" for f, s, *_ in twin_work if f"{f}_{s}" in expected_rope_24}
+assert len(rope_live_twins) == 11
+"""
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", script, str(ROOT)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+
 def test_exported_ling3_manifest_contract():
     """Validate an actual offline CPU-exported Ling manifest when LING3_AOT_MANIFEST is set."""
     manifest_path = os.environ.get("LING3_AOT_MANIFEST")
@@ -408,10 +868,23 @@ def test_exported_ling3_manifest_contract():
     by_name = {entry["name"]: entry for entry in manifest["programs"]}
     assert by_name, "manifest must contain exported Ling programs"
     for name, entry in by_name.items():
+        scalars = [(s["name"], s["type"]) for s in entry["scalars"]]
+        is_rope = (
+            name.startswith("ling3_mla_rank_norm_pack_")
+            or name in ("ling3_mla_bms_latent", "ling3_mla_bms_latent_live")
+            or name.startswith("ling3_mla_q_absorb_fp8_")
+        )
+        if is_rope:
+            assert scalars[-1] == ("rope_mscale", "float32"), f"{name}: {scalars}"
+            assert entry["geometry"].get("rope_mscale") == "runtime_float32", name
+        else:
+            assert all(s_name != "rope_mscale" for s_name, _ in scalars), f"{name}: {scalars}"
+            assert "rope_mscale" not in entry["geometry"], name
         if name.startswith(("ling3_dense_mla_decode_", "ling3_dense_mla_extend_")):
             g = entry["geometry"]
             assert g["family"] == "ling3"
             assert g["mrope_section"] == [8, 12, 12]
+            assert g["mla_softmax_scale"] == "qk_head_dim"
             if g["kv_cache"] in ("i4m:bf16", "i4m:i8") and g["mode"] == "decode":
                 assert entry["capacity_rows"] <= 64
         if name.startswith(("ling3_kda_core_", "ling32_kda_core_")):

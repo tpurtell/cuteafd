@@ -127,6 +127,7 @@ fn sealed_planes(layout: GqaBmsKvLayout) -> Vec<&'static str> {
 /// The seal owner of a rank's planar pages ([`SealOwner::Planes`]), checked against the
 /// loader's staging channels and plane offsets.
 fn seal_owner(plan: cuteafd_loader::families::minimax_m3::execution::MsaBms) -> Result<SealOwner> {
+    ensure!(plan.layout != GqaBmsKvLayout::I8I4mr, "MiniMax does not support i8:i4mr rotated BMS KV");
     let named = if plan.layout.rotated() { GqaBmsKvLayout::I4mr } else { GqaBmsKvLayout::I4m };
     let owner = SealOwner::Planes { layout: plan.layout, kv_heads: plan.kv_heads as usize, dim: KV_HEAD_DIM, named };
     ensure!(owner.channels() == plan.channels()
@@ -245,24 +246,39 @@ mod tests {
         }
         assert_eq!(program_names(I4m, false, 64), ["minimax_kv_pack_kv_i4m", "minimax_attention_decode_kv_i4m",
             "minimax_attention_extend_kv_i4m", "minimax_bms_seal_kv_i4m", "minimax_bms_seal_from_kv_i4m"]);
-        assert_eq!(program_names(I8I4mr, true, 64), ["minimax_kv_pack_h2_kv_i8_i4mr",
-            "minimax_attention_decode_h32_kv_i8_i4mr", "minimax_attention_extend_h32_kv_i8_i4mr",
-            "minimax_h2_bms_seal_kv_i8_i4mr", "minimax_h2_bms_seal_from_kv_i8_i4mr"]);
+        // Rotated i4mr reuses base i4m sealers (zero duplicate *_i4mr sealers).
+        assert_eq!(program_names(I4mr, false, 64), ["minimax_kv_pack_kv_i4mr", "minimax_attention_decode_kv_i4mr",
+            "minimax_attention_extend_kv_i4mr", "minimax_bms_seal_kv_i4m", "minimax_bms_seal_from_kv_i4m"]);
+        assert_eq!(program_names(I4mr, true, 64), ["minimax_kv_pack_h2_kv_i4mr",
+            "minimax_attention_decode_h32_kv_i4mr", "minimax_attention_extend_h32_kv_i4mr",
+            "minimax_h2_bms_seal_kv_i4m", "minimax_h2_bms_seal_from_kv_i4m"]);
         for heads in [false, true] {
             assert_eq!(program_names(I4m, heads, 64)[3..], bms_seal_exports(heads, I4m));
+            assert_eq!(program_names(I4mr, heads, 64)[3..], bms_seal_exports(heads, I4m));
             let [staging, rows] = crate::shared::bms_kernels::seal_names(bms_seal_prefix(heads), I4m.program_suffix());
             assert_eq!(bms_seal_exports(heads, I4m), [staging, rows]);
         }
-        // The checked-in MiniMax manifest (today's builds) exports no BMS program: every value
-        // parses, then fails closed with every missing name.
+        // The checked-in MiniMax manifest exports no BMS program: unrotated values parse then fail
+        // closed at the manifest gate; rotated i4mr fails closed publicly (and parses only under
+        // --features bms-rht128-candidate); i8:i4mr stays refused everywhere.
         let installed: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../cuteafd-ffi/tests/fixtures/minimax_msa_programs.json")).unwrap();
-        for layout in GqaBmsKvLayout::ALL {
+        for layout in [I4m, I8I4m] {
             let kv = super::super::parse_target_kv(layout.label()).unwrap();
             assert_eq!(kv, KvLayout::Bms(layout));
             let error = require_manifest(kv, false, 64, &installed).unwrap_err();
             assert_eq!(error.missing, program_names(layout, false, 64).join(", "));
         }
+        #[cfg(not(feature = "bms-rht128-candidate"))]
+        assert!(super::super::parse_target_kv("i4mr").is_err(), "i4mr stays fail-closed publicly");
+        #[cfg(feature = "bms-rht128-candidate")]
+        {
+            let kv = super::super::parse_target_kv("i4mr").unwrap();
+            assert_eq!(kv, KvLayout::Bms(I4mr));
+            let error = require_manifest(kv, false, 64, &installed).unwrap_err();
+            assert_eq!(error.missing, program_names(I4mr, false, 64).join(", "));
+        }
+        assert!(super::super::parse_target_kv("i8:i4mr").is_err(), "i8:i4mr stays refused everywhere");
         // Every existing record passes without looking at the manifest.
         use cuteafd_core::GqaPlaneIntKvLayout as Int;
         for kv in [KvLayout::Fp8, KvLayout::Bf16, KvLayout::Integer(Int::I8), KvLayout::Integer(Int::I8I4), KvLayout::Integer(Int::I4)] {
@@ -276,9 +292,12 @@ mod tests {
         for kind in [Kind::KvPack, Kind::KvPackHeads] {
             let base = kind.pointer_names(KvLayout::Fp8);
             assert_eq!(base, ["k", "v", "slots", "key_cache", "value_cache"], "K1 writers keep their operands");
-            for layout in GqaBmsKvLayout::ALL {
+            for layout in [I4m, I8I4m] {
                 assert_eq!(kind.pointer_names(KvLayout::Bms(layout)), writer_pointers(&base));
             }
+            let mut rht_expected = writer_pointers(&base);
+            rht_expected.extend(["k_signs", "v_signs"]);
+            assert_eq!(kind.pointer_names(KvLayout::Bms(I4mr)), rht_expected);
         }
         assert_eq!(sealed_planes(I4m), ["keys", "values"]);
         assert_eq!(sealed_planes(I4mr), ["keys", "values"]);

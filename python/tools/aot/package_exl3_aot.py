@@ -186,8 +186,19 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                          or variant.get('schedule') is not None):
             raise ValueError(f'EXL3 invalid segments contract: {directory}')
         schedule = variant.get('schedule')
+        a8 = meta.get('activations', 'a16') == 'a8'
+        if variant.get('activations', 'a16') != meta.get('activations', 'a16'):
+            raise ValueError(f'EXL3 variant activations mismatch: {directory}')
+        # FITQ WS A8 prefill (#490) is the `a8` sibling of a coordinator WS capacity.
+        if a8 != (schedule == 'a8') or (a8 and (
+                manifest['role'] != 'coordinator' or meta.get('codebook') != 'fitq'
+                or not meta.get('warp_specialized') or meta['capacity'] <= 128
+                or meta.get('input_format', 'bf16') != 'bf16' or meta.get('decode_schedule') is not None
+                or not (meta.get('fitq_ws_a8') or {}).get('zero_initialized')
+                or not meta['fitq_ws_a8'].get('exclusive_owner'))):
+            raise ValueError(f'EXL3 invalid FITQ WS A8 contract: {directory}')
         if (variant.get('decode_schedule') != meta.get('decode_schedule')
-                or (schedule is not None and meta.get('decode_schedule') is None)
+                or (schedule is not None and not a8 and meta.get('decode_schedule') is None)
                 or directory.rsplit('/', 1)[-1] != f"m{meta['capacity']}"
                 + ('-segments' if segments else '' if schedule is None else f'-{schedule}')):
             raise ValueError(f'EXL3 variant decode schedule mismatch: {directory}')
@@ -837,6 +848,25 @@ DECODE_SCHEDULES = {
 PURE_EVICT_FIRST = 'l2=2,pf1=0,pf2=0,pdl=1'
 
 
+# Coordinator layouts whose runtime binds the FITQ WS A8 prefill siblings
+# (cuteafd-daemon shared/experts/rtx/exl3.rs, `Exl3Prefill`): the 2-RTX TP2 lane.
+FITQ_WS_A8_PROFILES = ('rtx-tp2',)
+
+
+def fitq_ws_a8_export(role: str, profile: str, codebook: str, compact: bool, options: dict) -> bool:
+    """Whether a capacity also gets the #490 FITQ WS A8 prefill sibling `m<c>-a8`.
+
+    Coordinator TP2 FITQ warp-specialized prefill capacities only: decode
+    capacities stay A16 exact, and the routed int8 path runs only when the
+    launcher's FITQ_PREFILL=int8 selects these siblings. Additive; the A16
+    export of the same capacity is unchanged.
+    """
+    if (role != 'coordinator' or profile not in FITQ_WS_A8_PROFILES or codebook != 'fitq' or compact
+            or not options.get('warp_specialized')):
+        return False
+    return _pinned_sparkinfer_module().supports_routed_fitq_ws_a8()
+
+
 # Decode tile/occupancy of the Spark TP6 cells measured in the S4 selection
 # audit. GB10, one TP6 rank slice, real expert count and random top-k routes,
 # the shipping K4/empty-second-tier layout, two layers, three alternating
@@ -1329,6 +1359,8 @@ def build(args: argparse.Namespace) -> None:
                 for schedule, schedule_options in ([] if compact or codebook == 'fitq' else decode_schedule_variants(
                         geometry, args.role, profile, capacity)):
                     exports.append((schedule, {**options, **schedule_options}))
+                if fitq_ws_a8_export(args.role, profile, codebook, compact, default_options):
+                    exports.append(('a8', {**default_options, 'activations': 'a8'}))
                 for schedule, run_options in exports:
                     pending.append((width, experts, capacity, topk, dtype, run_options,
                                     destinations, schedule, requested))
@@ -1399,6 +1431,8 @@ def build(args: argparse.Namespace) -> None:
                     variant['row_addresses'] = True
                 if schedule is not None and schedule != 'segments':
                     variant['schedule'] = schedule
+                if meta.get('activations', 'a16') != 'a16':
+                    variant['activations'] = meta['activations']
                 if meta.get('decode_schedule') is not None:
                     variant['decode_schedule'] = meta['decode_schedule']
                 variants.append(variant)

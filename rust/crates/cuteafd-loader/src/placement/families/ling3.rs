@@ -8,7 +8,7 @@
 //! | `ling3.r{g}.kda.state` / `.kda.conv` | each GPU | `CONCURRENCY` state slots |
 //! | `ling3.r{g}.kda.marks` | each GPU | retained prefix marks (shared mark policy or `PREFIX_SLOTS`) |
 //! | `ling3.r{g}.kda.replay` | each GPU | `DECODE_ROWS` verify replay records, with the MTP drafter on |
-//! | `ling3.r{g}.kda.scratch`, `.decode`, `.unit.{w}` | each GPU | step rows (provisional formulas, #503/#506) |
+//! | `ling3.r{g}.kda.scratch`, `.decode`, `.unit.{w}` | each GPU | step planes (`workspace::RankStep::planes`) |
 //! | `ling3.r{g}.mla.pages` | each GPU owning MLA layers | pool pages, one backing per owned layer |
 //! | `ling3.r{g}.bms.*` | each GPU owning MLA layers | opt-in BMS records (`DECODE_ROWS` <= 64) |
 //! | `ling3.r{g}.peer.*` | each GPU of a pair | TP2 reduce exchange |
@@ -139,7 +139,8 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             MemoryKind::Weights)?);
         let kda = KdaLayout::new(cfg, gpus, s.state).map_err(refusal)?;
         let mla = MlaPages::new(cfg, gpu, gpus, s.record);
-        let step = RankStep { cfg, kda, ranks: gpus as u64, mla: mla.layers > 0 };
+        let step = RankStep { cfg, kda, ranks: gpus as u64, mla: mla.layers > 0, context: s.context.maximum,
+            drafter: s.mtp };
         let slot = kda.slot_bytes().map_err(refusal)?;
         let mul = |a: u64, b: u64, what| a.checked_mul(b).ok_or(Refusal::Overflow(what));
         let mut owners = vec![
@@ -149,10 +150,9 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
                 "KDA short-conv state (CONCURRENCY slots)"),
             (at("kda.marks"), mul(s.marks, slot, "KDA marks")?, Category::Prefix, "KDA retained prefix marks"),
             (at("kda.scratch"), kda.decode_scratch_bytes(s.decode_rows).map_err(refusal)?, Category::Workspace,
-                "KDA decode scratch (provisional #503)"),
-            (at("decode"), step.decode_bytes(s.decode_rows).map_err(refusal)?
-                - kda.decode_scratch_bytes(s.decode_rows).map_err(refusal)?, Category::Workspace,
-                "MLA and FFN decode workspace (provisional #506)"),
+                "KDA decode core scratch"),
+            (at("decode"), step.decode_bytes(s.decode_rows).map_err(refusal)?, Category::Workspace,
+                "decode/verify step planes and program scratch"),
         ];
         if s.mtp {
             owners.push((at("kda.replay"), kda.replay_bytes(s.decode_rows).map_err(refusal)?, Category::Kv,
@@ -160,7 +160,7 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
         }
         for wave in 0..s.prefill.waves {
             owners.push((at(&format!("unit.{wave}")), step.unit_bytes(rows).map_err(refusal)?, Category::Workspace,
-                "prefill unit workspace (provisional #506)"));
+                "prefill unit planes and program scratch"));
         }
         if mla.layers > 0 && s.record.is_bms() {
             let bms = crate::placement::families::glm5_flash::GlmfBmsCharges::new(mla.layers, s.slots,
@@ -170,12 +170,15 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             }
         }
         if gpus == 2 {
-            // One TP2 reduce of F32 hidden rows per KDA/FFN stage, double-buffered.
+            // The pair exchange's receive slots: an attention and an FFN slot of F32 hidden rows
+            // per lane (each prefill wave slot and the decode step), `workspace::peer_slots`.
             let receive = usize::try_from(rows.max(s.decode_rows) * cfg.hidden as u64 * 4)
                 .map_err(|_| Refusal::Overflow("ling3 peer exchange"))?;
-            let peer = crate::serving_capacity::PeerStorageLayout::new(2, receive, s.peer_diagnostics)
+            let slots = usize::try_from(workspace::peer_slots(s.prefill.waves))
+                .map_err(|_| Refusal::Overflow("ling3 peer exchange"))?;
+            let peer = crate::serving_capacity::PeerStorageLayout::new(slots, receive, s.peer_diagnostics)
                 .map_err(refusal)?;
-            for (name, bytes) in [("peer.recv", peer.receive_bytes * 2), ("peer.control", peer.control_bytes),
+            for (name, bytes) in [("peer.recv", peer.receive_bytes * slots), ("peer.control", peer.control_bytes),
                 ("peer.progress", peer.progress_bytes)] {
                 owners.push((at(name), bytes as u64, Category::Transport, "TP2 peer exchange"));
             }

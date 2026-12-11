@@ -27,12 +27,14 @@ const FAMILY: &str = "mimo_v2";
 /// The BMS programs of `layout`: each program family's full-attention record writer and its
 /// decode and prefill readers (the P3-C staged names, `{family}_full_qkv_post{suffix}`, ...),
 /// and the two page seals of the geometry family whose pages a launch seals (`seal_family`: the
-/// whole family on one GPU, the head-split share's under a split).
+/// whole family on one GPU, the head-split share's under a split). Rotated layouts (`i8:i4mr`)
+/// reuse their unrotated base sealer cubins (`i8:i4m`; RFC #493 §2.3).
 pub(crate) fn program_names(families: &[&str], seal_family: &str, layout: GqaBmsKvLayout) -> Vec<String> {
     let suffix = layout.program_suffix();
+    let seal_suffix = layout.unrotated_sealer_base().program_suffix();
     families.iter().flat_map(|family| [format!("{family}_full_qkv_post{suffix}"),
         format!("{family}_full_attention{suffix}_decode_m64"), format!("{family}_full_attention{suffix}_prefill_m4096")])
-        .chain(seal_names(seal_family, suffix)).collect()
+        .chain(seal_names(seal_family, seal_suffix)).collect()
 }
 
 /// Fail closed, before any allocation, unless the manifest exports every BMS program of the
@@ -89,11 +91,14 @@ pub(crate) fn commit_list<'p>(commits: impl IntoIterator<Item = (&'p MimoPlaceme
 }
 
 /// One rank's BMS storage, allocated with its KV pages and charged by admission under the
-/// named owners (`kv bms open pages`, `kv bms seal list`, `kv bms launch rows`).
+/// named owners (`kv bms open pages`, `kv bms seal list`, `kv bms launch rows`, and
+/// `rht128-sign-tables` for rotated `i8:i4mr`).
 struct RankStorage<'a> {
     staging: Rc<Allocation<'a>>,
     rows: Rc<Allocation<'a>>,
     list: Rc<Allocation<'a>>,
+    /// Single static device sign-table arena for rotated `i8:i4mr` (`0 B` when unrotated).
+    rht128: crate::shared::rht128::Rht128SignArena<'a>,
     /// Per BMS layer, the layer's full-attention page pool on this rank.
     pools: Vec<cuteafd_ffi::CuteafdDeviceBuffer>,
 }
@@ -106,6 +111,10 @@ pub(crate) struct MimoBms<'a> {
     pub banks: MimoSealBanks,
     pub launch_rows: usize,
     prefill_span: usize,
+    /// Backbone layer attention types (global HF indices `0..attention.len()`).
+    attention: Vec<MimoAttention>,
+    /// Static RHT-128 sign-table plan over global HF backbone layers (V-only for `i8:i4mr`).
+    rht128_plan: cuteafd_core::Rht128TablePlan,
     /// Model layer to BMS layer (full-attention layers in order).
     layers: Vec<Option<usize>>,
     /// Prepared-only sealer, dropped before every referenced bank and pool.
@@ -126,15 +135,25 @@ impl<'a> MimoBms<'a> {
         let mut next = 0;
         let layers = attention.iter().map(|&a| (a == MimoAttention::Full).then(|| { next += 1; next - 1 })).collect();
         ensure!(next == rank.layers, "MiMo BMS layers {next} differ from the admitted {}", rank.layers);
+        let rht128_plan = MimoBmsRank::rht128_table_plan(attention, rank.v_dim, Some(rank.layout))?;
+        ensure!(
+            u64::try_from(rht128_plan.total_bytes())? == rank.rht128_bytes,
+            "MiMo RHT_128 sign-table plan {} B differs from admitted {} B",
+            rht128_plan.total_bytes(),
+            rank.rht128_bytes,
+        );
         Ok(Self { rank, staging: rank.staging(slots, decode_rows)?, banks: MimoSealBanks::new(slots, prefill_span)?,
-            launch_rows, prefill_span, layers, sealer: None, storage: Vec::new() })
+            launch_rows, prefill_span, attention: attention.to_vec(), rht128_plan, layers, sealer: None, storage: Vec::new() })
     }
 
     /// The BMS layer of model layer `layer` (`None`: a sliding layer).
     pub fn layer(&self, layer: usize) -> Option<usize> { self.layers.get(layer).copied().flatten() }
 
-    /// Allocate the next rank's storage on `device`; `pools` are its full layers' page pools.
-    pub fn allocate(&mut self, device: Device<'a>, pools: Vec<cuteafd_ffi::CuteafdDeviceBuffer>) -> Result<()> {
+    /// Allocate the next rank's storage on `device`, uploading any static `RHT_128` sign-table
+    /// arena on the rank's existing `stream` (zero additional CUDA streams); `pools` are its
+    /// full layers' page pools.
+    pub fn allocate(&mut self, device: Device<'a>, stream: &crate::shared::memory::device::Stream<'a>,
+        pools: Vec<cuteafd_ffi::CuteafdDeviceBuffer>) -> Result<()> {
         ensure!(pools.len() == self.rank.layers, "MiMo BMS rank needs one pool per BMS layer");
         let launch = cuteafd_core::BmsLaunchRows { rows: self.launch_rows, channels: self.rank.channels };
         let alloc = |bms: BmsOwner, bytes: u64, tag: &'static str| -> Result<Rc<Allocation<'a>>> {
@@ -154,8 +173,54 @@ impl<'a> MimoBms<'a> {
             row.key.space == cuteafd_ffi::memory_ledger::Space::Device && row.key.device == device.id
                 && row.key.owner == Some(KV_BMS_SEAL_LIST_OWNER)).map(|row| row.allocations).sum();
         ensure!(allocations == 1, "MiMo BMS list on GPU {} has {allocations} backings", device.id);
-        self.storage.push(RankStorage { staging, rows, list, pools });
+        let rht128 = crate::shared::rht128::Rht128SignArena::load_on_stream(device, stream, self.rht128_plan.clone())?;
+        if self.rank.rht128_bytes > 0 {
+            let owner = cuteafd_core::RHT128_SIGN_TABLES_OWNER;
+            let allocated = cuteafd_ffi::memory_ledger::snapshot().by_owner(cuteafd_ffi::memory_ledger::Space::Device, device.id)
+                .get(owner).copied().unwrap_or(0) as u64;
+            ensure!(allocated == self.rank.rht128_bytes,
+                "MiMo {owner} on GPU {}: allocated {allocated} B != admitted {} B", device.id, self.rank.rht128_bytes);
+        }
+        self.storage.push(RankStorage { staging, rows, list, rht128, pools });
         Ok(())
+    }
+
+    /// Resolve `v_signs` pointer for global full-attention layer `global_layer` on `rank`
+    /// (`None` for unrotated BMS). Asserts MiMo `i8:i4mr` never populates `k_signs`.
+    pub fn rht_v_ptr(&self, rank: usize, global_layer: usize) -> Result<Option<*mut c_void>> {
+        if !self.rank.layout.rotated() {
+            return Ok(None);
+        }
+        let storage = self.storage.get(rank).context("MiMo BMS rank without storage")?;
+        let ptrs = storage.rht128.layer_ptrs(global_layer)?;
+        ensure!(ptrs.k_signs.is_none(), "MiMo i8:i4mr must never rotate K on layer {global_layer}");
+        Ok(Some(ptrs.require_v(global_layer)? as *mut c_void))
+    }
+
+    /// Canonical prefix-identity digest verified against every rank's loaded `Rht128SignArena`
+    /// (`None` for unrotated layouts, `Some` for rotated `i8:i4mr`).
+    pub fn rht128_digest(&self, expected_ranks: usize) -> Result<Option<[u8; 32]>> {
+        ensure!(
+            self.storage.len() == expected_ranks,
+            "MiMo BMS rank storage {} differs from engine ranks {expected_ranks}",
+            self.storage.len(),
+        );
+        let mut arenas = MimoBmsRank::rht128_arena_identities(
+            &self.attention,
+            expected_ranks,
+            self.rank.kv_heads,
+            self.rank.v_dim,
+            Some(self.rank.layout),
+        )?;
+        for (rank, (storage, arena)) in self.storage.iter().zip(&mut arenas).enumerate() {
+            let loaded_sha = (!storage.rht128.plan().is_empty()).then(|| storage.rht128.plan().host_bytes_sha256());
+            ensure!(
+                loaded_sha == arena.sign_table_sha256,
+                "MiMo rank {rank} loaded RHT_128 sign table differs from canonical plan"
+            );
+            arena.sign_table_sha256 = loaded_sha;
+        }
+        Ok(cuteafd_core::rht128_identity_digest(&arenas)?)
     }
 
     /// Ranks with storage.
@@ -438,14 +503,17 @@ mod tests {
     fn every_bms_value_refuses_until_the_manifest_exports_its_programs() {
         use cuteafd_core::{MimoKvLayout, MimoServingKvLayout};
         let formats = |full| MimoKvFormats { full, sliding: MimoKvLayout::I8.into() };
-        for (layout, suffix) in [(GqaBmsKvLayout::I4m, "_kv_i4m"), (GqaBmsKvLayout::I8I4m, "_kv_i8_i4m"),
-            (GqaBmsKvLayout::I8I4mr, "_kv_i8_i4mr")] {
+        for (layout, suffix, seal_suffix) in [
+            (GqaBmsKvLayout::I4m, "_kv_i4m", "_kv_i4m"),
+            (GqaBmsKvLayout::I8I4m, "_kv_i8_i4m", "_kv_i8_i4m"),
+            (GqaBmsKvLayout::I8I4mr, "_kv_i8_i4mr", "_kv_i8_i4m"),
+        ] {
             let kv = formats(MimoServingKvLayout::Bms(layout));
             let names = program_names(&["mimop", "mimop2"], "mimop2", layout);
             assert_eq!(names, [format!("mimop_full_qkv_post{suffix}"), format!("mimop_full_attention{suffix}_decode_m64"),
                 format!("mimop_full_attention{suffix}_prefill_m4096"), format!("mimop2_full_qkv_post{suffix}"),
                 format!("mimop2_full_attention{suffix}_decode_m64"), format!("mimop2_full_attention{suffix}_prefill_m4096"),
-                format!("mimop2_bms_seal{suffix}"), format!("mimop2_bms_seal_from{suffix}")]);
+                format!("mimop2_bms_seal{seal_suffix}"), format!("mimop2_bms_seal_from{seal_suffix}")]);
             // Today's manifests export none of them: fail closed naming every one.
             let refused = require_kernels(kv, &["mimop", "mimop2"], "mimop2", |name| !name.contains("_kv_i")).unwrap_err();
             assert_eq!((refused.family, refused.choice), ("mimo_v2", layout.label()));
@@ -453,7 +521,7 @@ mod tests {
             assert!(refused.to_string().contains("PROGRAMS.json"));
             // One missing program (the seal) still refuses; all present pass the gate.
             let partial = require_kernels(kv, &["mimof"], "mimof", |name| !name.contains("bms_seal")).unwrap_err();
-            assert_eq!(partial.missing, format!("mimof_bms_seal{suffix}, mimof_bms_seal_from{suffix}"));
+            assert_eq!(partial.missing, format!("mimof_bms_seal{seal_suffix}, mimof_bms_seal_from{seal_suffix}"));
             assert_eq!(require_kernels(kv, &["mimof"], "mimof", |_| true), Ok(()));
             // A MiMo staged-program inventory keeps them for this record only.
             for name in &names { assert!(kv.program_enabled(name), "{name}"); }

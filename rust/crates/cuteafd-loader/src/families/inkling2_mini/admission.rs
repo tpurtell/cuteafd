@@ -180,22 +180,46 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<MiniInputs, Refused> {
     gather_with_weights(request, weights)
 }
 
-pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights) -> Result<MiniInputs, Refused> {
-    gather_target(request,weights,None)
+/// The released Mini opt-in geometry. This is checked by both planner and
+/// serving before device allocation. Host+spec combined, graphs, external
+/// drafters and media remain separate qualifications.
+pub fn require_bms_options(kv: GqaRowServingLayout, swa: GqaRowServingLayout, graphs: bool,
+    vision: crate::plan::MediaMode, draft: Option<cuteafd_core::GqaPlaneKvLayout>,
+    external_draft: bool, host_bytes: Option<u64>, decode_rows: u32, prefill: PrefillShape)
+    -> anyhow::Result<Option<cuteafd_core::GqaBmsKvLayout>> {
+    let Some(layout) = kv.bms_layout() else { return Ok(None) };
+    crate::families::inkling2::bms_admission::format_pair(layout)?;
+    let refuse = |gap| cuteafd_core::BmsEngineNotWired {
+        family: "inkling2_mini", key: "GQA_KV_CACHE", choice: layout.label(), gap,
+    };
+    if decode_rows > 64 { return Err(cuteafd_core::BmsError::DecodeRows(decode_rows as usize).into()); }
+    if decode_rows == 0 || prefill.waves != 1 || !(64..=4096).contains(&prefill.rows) || prefill.rows % 64 != 0 {
+        return Err(refuse("Mini BMS requires 1..=64 decode rows and one page-aligned prefill wave").into());
+    }
+    if graphs { return Err(refuse("Mini BMS requires DECODE_GRAPHS=off").into()); }
+    if vision != crate::plan::MediaMode::Off { return Err(refuse("Mini BMS requires VISION=off").into()); }
+    if host_bytes != Some(0) { return Err(refuse("Mini BMS requires HOST_CACHE_BYTES=0 until combined host/spec qualification").into()); }
+    if swa != GqaRowServingLayout::I8 { return Err(refuse("Mini BMS requires SWA_KV_CACHE=i8").into()); }
+    if external_draft || draft.is_some_and(|kv| kv != cuteafd_core::GqaPlaneKvLayout::Fp8) {
+        return Err(refuse("Mini BMS supports SPECULATOR=off or bundled dspark with DRAFT_KV_CACHE=fp8").into());
+    }
+    Ok(Some(layout))
 }
 
-pub fn gather_bms_with_weights(request:&FactsRequest<'_>,weights:SelectedWeights,
-    pinned_revision:&str)->Result<crate::families::inkling2::bms_plan::PreparedMini,Refused> {
+pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights) -> Result<MiniInputs, Refused> {
     use crate::families::inkling2::{bms_admission::CandidateAdmission,bms_plan};
-    let reject=|error:anyhow::Error|refused(format!("private Mini BMS: {error:#}"),"Use exact linked role and supported candidate geometry.");
-    let layout=bms_plan::guard(request.kv_format,request.decode_graphs,
-        request.drafter.is_some() || request.dflash.is_some(),request.vision).map_err(reject)?;
-    let context=if request.context_tokens==0 {request.cfg.text.max_position as u64} else {request.context_tokens};
-    let candidate=CandidateAdmission::mini(request.cfg,layout,request.swa_format,
-        bms_plan::shape(request.sequences,context,request.decode_rows,request.prefill,0,1).map_err(reject)?).map_err(reject)?;
-    bms_plan::validate_manifest(&candidate,request.manifest.as_deref(),pinned_revision).map_err(reject)?;
-    let inputs=gather_target(request,weights,Some(&candidate))?;
-    bms_plan::PreparedMini::new(inputs,layout).map_err(reject)
+    let reject=|error:anyhow::Error|refused(format!("Mini BMS: {error:#}"),"Use exact linked role and supported candidate geometry.");
+    let layout=require_bms_options(request.kv_format,request.swa_format,request.decode_graphs,
+        request.vision, request.drafter.map(|d|d.kv_cache), request.dflash.is_some(),
+        request.host_cache_bytes, request.decode_rows, request.prefill).map_err(reject)?;
+    let candidate = if let Some(layout) = layout {
+        let context=if request.context_tokens==0 {request.cfg.text.max_position as u64} else {request.context_tokens};
+        let candidate=CandidateAdmission::mini(request.cfg,layout,request.swa_format,
+            bms_plan::shape(request.sequences,context,request.decode_rows,request.prefill,0,1).map_err(reject)?).map_err(reject)?;
+        bms_plan::validate_manifest(&candidate,request.manifest.as_deref(),&bms_plan::pinned_revision().map_err(reject)?).map_err(reject)?;
+        Some(candidate)
+    } else { None };
+    gather_target(request,weights,candidate.as_ref())
 }
 
 fn gather_target(request: &FactsRequest<'_>, weights: SelectedWeights,
@@ -448,6 +472,7 @@ fn gather_target(request: &FactsRequest<'_>, weights: SelectedWeights,
     Ok(MiniInputs {
         cfg: cfg.clone(),
         kv_format: target_format,
+        bms_layout: candidate.map(|c| c.ranks[0].layout),
         swa_format: request.swa_format,
         context: ctx,
         pool,

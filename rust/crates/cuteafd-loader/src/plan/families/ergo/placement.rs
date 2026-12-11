@@ -4,6 +4,7 @@
 //! placement, paged full-layer KV (`2^21` target pool) + per-sequence SWA-512
 //! rings, `TP2`/`Contiguous` RTX expert onboarding, and Spark TP intermediate
 //! slices with phase-static partial replies.
+use anyhow::Context as _;
 use super::Model;
 use crate::families::ergo::replies::ErgoPartialPolicy;
 use crate::placement::families::ergo as shared;
@@ -24,6 +25,14 @@ fn refused(report: &mut PlanReport, what: String, how: &str) -> MemoryLayout {
         pool_tokens: 0,
         waste: Vec::new(),
         notes: vec![what],
+    }
+}
+
+fn refusal_hint(drafted: bool) -> &'static str {
+    if drafted {
+        "Use more Spark ranks, automatic RTX expert selection, HostPinned F32 embedding, a larger --spark-memory-cap, or SPECULATOR=off (the ergo.draft.* owners live on the head rank)."
+    } else {
+        "Use more Spark ranks, automatic RTX expert selection, HostPinned F32 embedding, or a larger --spark-memory-cap."
     }
 }
 
@@ -285,16 +294,47 @@ pub(super) fn layout(
         cfg.max_position as u64,
         (opts.context_tokens > 0).then_some(opts.context_tokens),
     );
+    let draft = match opts.ergo_drafter_snapshot.as_deref().map(|snapshot| {
+        // Its linked projection programs, by role, before the pool or solver sees it.
+        let manifest = input.programs_manifest(manifest_path
+            .context("Ergo dSpark requires the installed projection inventory (PROGRAMS.json)")?)?;
+        shared::draft::DraftPrograms::resolve(snapshot, slots as usize, opts.ergo_draft_fp8, &manifest)?;
+        shared::draft::DraftOwners::from_snapshot(snapshot, cfg, shared::draft::DraftRequest {
+            gpus,
+            slots: slots as usize,
+            sms: opts.physical_sms.unwrap_or(ArchContext::for_device("sm_120", cards[gpus - 1].physical_bytes).sms) as usize,
+            context: usize::try_from(context)?,
+            unit_rows: usize::try_from(prefill.unit_rows)?,
+            waves: usize::try_from(prefill.waves)?,
+            decode_rows: opts.decode_rows as usize,
+            kv_cache: opts.ergo_draft_kv,
+            fp8: opts.ergo_draft_fp8,
+        })
+    }).transpose() {
+        Ok(draft) => draft,
+        Err(error) => {
+            return refused(
+                report,
+                format!("Ergo dSpark drafter refused: {error:#}"),
+                "Use Amazon-FMR/Ergo-dspark or SPECULATOR=off.",
+            );
+        }
+    };
     let mut pool_facts =
         crate::placement::PoolFacts::new(ctx, opts.pool_tokens, shared::PAGE_ROWS);
-    pool_facts.memory = cache
-        .geometry
-        .ranks
-        .iter()
+    let unit_bytes = match shared::draft::pool_unit_bytes(&cache, draft.as_ref()) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return refused(report, format!("Ergo KV pool unit refused: {error:#}"),
+                "The target and drafter page records overflow; check the checkpoint dimensions.");
+        }
+    };
+    pool_facts.memory = unit_bytes
+        .into_iter()
         .zip(&card_bytes)
-        .map(|(rank, &available_bytes)| crate::placement::PoolMemory {
+        .map(|(bytes_per_unit, &available_bytes)| crate::placement::PoolMemory {
             available_bytes,
-            bytes_per_unit: rank.persistent_unit_bytes,
+            bytes_per_unit,
         })
         .collect();
     pool_facts.target = opts.target_pool_tokens;
@@ -365,14 +405,16 @@ pub(super) fn layout(
         graph_programs: graph_programs.as_deref(),
         graph_physical_sms: opts.physical_sms.map(|sms| [sms, if gpus == 2 { sms } else { 0 }]),
         target_mount: model.target_mount[gpus - 1],
+        draft,
     };
+    let drafted = facts.draft.is_some();
     let prepared = match facts.prepare() {
         Ok(prepared) => prepared,
         Err(error) => {
             return refused(
                 report,
                 format!("Ergo joint admission refused: {error}"),
-                "Use more Spark ranks, automatic RTX expert selection, HostPinned F32 embedding, or a larger --spark-memory-cap.",
+                refusal_hint(drafted),
             );
         }
     };
@@ -394,7 +436,7 @@ pub(super) fn layout(
             return refused(
                 report,
                 format!("Ergo joint admission refused: {error}"),
-                "Use more Spark ranks, automatic RTX expert selection, HostPinned F32 embedding, or a larger --spark-memory-cap.",
+                refusal_hint(drafted),
             );
         }
     };
@@ -521,7 +563,7 @@ pub(super) fn layout(
         spark_ranks: active_sparks,
         prefill_lanes: LANES,
     };
-    let partial_policy = ErgoPartialPolicy::from_formats(opts.spark_reply_formats);
+    let partial_policy = ErgoPartialPolicy::from_formats(opts.spark_reply_formats, native);
     let mut widest = 0u64;
     for rank in 0..active_sparks {
         let resident = admitted.spark_budget.resident[rank][onboarded..]

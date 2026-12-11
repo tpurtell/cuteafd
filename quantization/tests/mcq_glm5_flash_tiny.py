@@ -211,7 +211,8 @@ def install(set_attribute=setattr):
 PANEL = "e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99"
 HELDOUT = [40, 12, 21]
 BUDGETS = dict(mem_available=64 << 30, container_remaining=None, disk_free=1 << 40)
-MANIFEST = dict(dataset=dict(repo_id="wrldsuksgo2mars/agentic-quant-panel-v3", revision=PANEL),
+MANIFEST = dict(dataset=dict(repo_id="wrldsuksgo2mars/agentic-quant-panel-v3", revision=PANEL,
+                             sha256sums_sha256="c504793259a6ea0e323e6e4e95d347ecd585d79dc80f67529b4c4b325ea05a7f"),
                 components=dict(agentic=dict(count=len(PROMPTS), tokens=sum(PROMPTS))))
 
 
@@ -240,8 +241,11 @@ def records(root, recipe, split):
 def prepare(root, set_attribute=setattr):
     """Stand-ins for the fork quantizer and the panel loader, and the run root's corpus manifest."""
     from mcq import cli
+    import reply_ref
     install(set_attribute)
     set_attribute(cli, "_records", records)
+    # The suite's read-only checkout has no Git metadata: the pre-stage records a fixed producer.
+    set_attribute(reply_ref, "producer_commit", lambda commit=None: commit or "0" * 40)
     (Path(root) / "corpus").mkdir(parents=True, exist_ok=True)
     (Path(root) / "corpus/manifest.json").write_text(json.dumps(MANIFEST, sort_keys=True))
     cpu_kda()

@@ -6,7 +6,8 @@ use super::{MimoAttention, MimoKvFormats, MimoV2Config};
 use crate::serving_capacity::CacheGeometryError;
 use cuteafd_core::serving_capacity::MemoryReservation;
 use cuteafd_core::{BmsLaunchRows, BmsMarkSegment, BmsPageLayout, BmsStaging, GqaBmsKvLayout,
-    KV_BMS_SEAL_ROWS};
+    Rht128ArenaIdentity, Rht128Error, Rht128LayerIdentity, Rht128LayerSpec, Rht128Role,
+    Rht128TablePlan, KV_BMS_SEAL_ROWS, RHT128_SIGN_TABLES_OWNER};
 
 /// Resolve the external MiMo prefill call span independently of unit/wave sizing.
 /// The planner and engine bind the same checked value: no implicit unit override.
@@ -58,6 +59,10 @@ pub struct MimoBmsRank {
     pub v_dim: usize,
     /// Full-attention (BMS) layers among the selected layers; every rank holds all of them.
     pub layers: usize,
+    /// Static `RHT_128` V-only sign-table arena bytes on this rank (`0` for unrotated BMS;
+    /// `256 B` per full-attention layer for `i8:i4mr`: `2,304 B` Flash / `2,560 B` Pro).
+    /// SWA and native MTP layers use only unrotated rings and are excluded.
+    pub rht128_bytes: u64,
 }
 
 impl MimoBmsRank {
@@ -67,6 +72,11 @@ impl MimoBmsRank {
         let layout = kv.full.bms_layout()?;
         let heads = share.full_kv_heads;
         let (k_dim, v_dim) = (share.head_dim, share.v_head_dim);
+        let attention = &share.attention[..layers.min(share.attention.len())];
+        let full_layers = attention.iter().filter(|&&a| a == MimoAttention::Full).count();
+        let rht128_bytes = Self::rht128_table_plan(attention, v_dim, Some(layout))
+            .map(|plan| plan.total_bytes() as u64)
+            .unwrap_or(0);
         Some(Self {
             layout,
             page: BmsPageLayout::gqa_rows(layout, heads, k_dim, v_dim, KV_BMS_SEAL_ROWS),
@@ -74,8 +84,81 @@ impl MimoBmsRank {
             kv_heads: heads,
             k_dim,
             v_dim,
-            layers: share.attention.iter().take(layers).filter(|&&a| a == MimoAttention::Full).count(),
+            layers: full_layers,
+            rht128_bytes,
         })
+    }
+
+    /// Static per-rank `RHT_128` sign-table plan over global HF backbone layers (`attention`).
+    ///
+    /// - Full-attention layers under `Some(I8I4mr)` plan V-only `v_dim` sign tables (`k_dim = None`,
+    ///   `256 B` per full layer).
+    /// - Sliding-window layers (and unrotated full layouts) plan unrotated (`0 B`).
+    /// - Native MTP layers use only unrotated SWA rings and are never included in `rht128-sign-tables`.
+    /// - `Some(I4mr)` is permanently refused because MiMo's 192-dim keys are not divisible by 128.
+    pub fn rht128_table_plan(
+        attention: &[MimoAttention],
+        v_dim: usize,
+        layout: Option<GqaBmsKvLayout>,
+    ) -> Result<Rht128TablePlan, Rht128Error> {
+        if layout == Some(GqaBmsKvLayout::I4mr) {
+            return Err(Rht128Error::InvalidHeadDim {
+                layer: None,
+                role: Some(Rht128Role::K),
+                dim: 192,
+            });
+        }
+        let specs: Vec<_> = attention.iter().enumerate().map(|(layer, &kind)| match kind {
+            MimoAttention::Full => Rht128LayerSpec::from_bms_layout(layer, layout, 192, v_dim),
+            MimoAttention::Sliding => Rht128LayerSpec::unrotated(layer),
+        }).collect();
+        Rht128TablePlan::new(&specs)
+    }
+
+    /// Canonical per-rank [`Rht128ArenaIdentity`] descriptors over all global HF layers
+    /// (`0..attention.len()`), co-owned across `ranks` head-split ranks. Native MTP layers are
+    /// unrotated SWA rings and remain excluded from `rht128-sign-tables`.
+    pub fn rht128_arena_identities(
+        attention: &[MimoAttention],
+        ranks: usize,
+        rank_full_kv_heads: usize,
+        v_dim: usize,
+        layout: Option<GqaBmsKvLayout>,
+    ) -> Result<Vec<Rht128ArenaIdentity>, Rht128Error> {
+        if ranks == 0 {
+            return Err(Rht128Error::EmptyWorld);
+        }
+        if attention.is_empty() {
+            return Err(Rht128Error::EmptyLayerSet);
+        }
+        let plan = Self::rht128_table_plan(attention, v_dim, layout)?;
+        let rotated = layout == Some(GqaBmsKvLayout::I8I4mr);
+        let layers: Vec<Rht128LayerIdentity> = attention
+            .iter()
+            .enumerate()
+            .map(|(layer, &kind)| {
+                if rotated && kind == MimoAttention::Full {
+                    Rht128LayerIdentity::owned_rotated(layer, None, Some(v_dim), rank_full_kv_heads)
+                } else {
+                    Rht128LayerIdentity::owned_unrotated(layer)
+                }
+            })
+            .collect();
+        (0..ranks)
+            .map(|rank| Rht128ArenaIdentity::from_plan(rank, ranks, attention.len(), layers.clone(), &plan))
+            .collect()
+    }
+
+    /// Canonical prefix-identity digest over all ranks (`None` for unrotated layouts, `Some` for `i8:i4mr`).
+    pub fn rht128_prefix_digest(
+        attention: &[MimoAttention],
+        ranks: usize,
+        rank_full_kv_heads: usize,
+        v_dim: usize,
+        layout: Option<GqaBmsKvLayout>,
+    ) -> Result<Option<[u8; 32]>, Rht128Error> {
+        let arenas = Self::rht128_arena_identities(attention, ranks, rank_full_kv_heads, v_dim, layout)?;
+        cuteafd_core::rht128_identity_digest(&arenas)
     }
 
     /// Open-page staging of `slots` request slots (one per SWA ring) verifying at most
@@ -102,11 +185,18 @@ impl MimoBmsRank {
         let staging = self.staging(slots, decode_rows)?.owner().map_err(overflow)?;
         let launch = launch.owner().map_err(overflow)?;
         let banks = MimoSealBanks::new(slots, prefill_span_rows)?;
-        Ok(vec![
+        let mut owners = vec![
             MemoryReservation { name: staging.name, bytes: staging.bytes },
             MemoryReservation { name: cuteafd_core::KV_BMS_SEAL_LIST_OWNER.into(), bytes: banks.bytes()? },
             MemoryReservation { name: launch.name, bytes: launch.bytes },
-        ])
+        ];
+        if self.rht128_bytes > 0 {
+            owners.push(MemoryReservation {
+                name: RHT128_SIGN_TABLES_OWNER.into(),
+                bytes: self.rht128_bytes,
+            });
+        }
+        Ok(owners)
     }
 }
 
@@ -155,11 +245,23 @@ mod tests {
                     assert_eq!(rank.channels, if layout.key_means() { heads * 320 } else { heads * 128 });
                     assert_eq!(rank.layers, full_layers);
                     let owners = rank.owners(20, 64, 4096, 16384).unwrap();
-                    assert_eq!(owners.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(),
-                        ["kv bms open pages", "kv bms seal list", "kv bms launch rows"]);
                     let channels = rank.channels as u64;
-                    assert_eq!(owners.iter().map(|o| o.bytes).collect::<Vec<_>>(),
-                        [20 * full_layers as u64 * 64 * channels * 2, (20 + 16384 / 64 + 20) * 8, 4096 * channels * 2]);
+                    let mut expected_names = vec!["kv bms open pages", "kv bms seal list", "kv bms launch rows"];
+                    let mut expected_bytes = vec![
+                        20 * full_layers as u64 * 64 * channels * 2,
+                        (20 + 16384 / 64 + 20) * 8,
+                        4096 * channels * 2,
+                    ];
+                    if layout == GqaBmsKvLayout::I8I4mr {
+                        let rht_bytes = full_layers as u64 * cuteafd_core::RHT128_SLICE_ALIGN as u64;
+                        assert_eq!(rank.rht128_bytes, rht_bytes);
+                        expected_names.push(RHT128_SIGN_TABLES_OWNER);
+                        expected_bytes.push(rht_bytes);
+                    } else {
+                        assert_eq!(rank.rht128_bytes, 0);
+                    }
+                    assert_eq!(owners.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), expected_names);
+                    assert_eq!(owners.iter().map(|o| o.bytes).collect::<Vec<_>>(), expected_bytes);
                     // A mark grows by the whole fixed-width segment (aligned bases add no padding).
                     assert_eq!(rank.mark_bytes(4096).unwrap(), 4096 + 64 * channels * 2 * full_layers as u64);
                     assert_eq!(rank.mark_bytes(4100).unwrap(), 4112 + 64 * channels * 2 * full_layers as u64);
@@ -205,5 +307,65 @@ mod tests {
         let rank = MimoBmsRank::new(&cfg, formats(MimoServingKvLayout::Bms(GqaBmsKvLayout::I4m)), cfg.layers).unwrap();
         assert!(rank.staging(4, 65).is_err());
         assert!(rank.owners(4, 65, 4096, 16384).is_err());
+    }
+
+    #[test]
+    fn rht128_v_only_plan_sizes_and_prefix_digests_are_global_and_exclude_swa_and_i4mr() {
+        let flash = MimoV2Config::from_hf(&mimo_flash_config()).unwrap();
+        let pro = MimoV2Config::from_hf(&mimo_pro_config()).unwrap();
+        let flash_full = flash.attention.iter().filter(|&&a| a == MimoAttention::Full).count();
+        let pro_full = pro.attention.iter().filter(|&&a| a == MimoAttention::Full).count();
+        assert_eq!(
+            MimoBmsRank::rht128_table_plan(&flash.attention, flash.v_head_dim, Some(GqaBmsKvLayout::I8I4mr))
+                .unwrap().total_bytes(),
+            flash_full * 256,
+        );
+        assert_eq!(
+            MimoBmsRank::rht128_table_plan(&pro.attention, pro.v_head_dim, Some(GqaBmsKvLayout::I8I4mr))
+                .unwrap().total_bytes(),
+            pro_full * 256,
+        );
+        // Production geometry budgets: MiMo Flash 48L (9 full layers -> 2,304 B), Pro 60L (10 full layers -> 2,560 B).
+        let flash_48l: Vec<_> = (0..48)
+            .map(|l| if l % 6 == 0 || l == 47 { MimoAttention::Full } else { MimoAttention::Sliding })
+            .collect();
+        assert_eq!(flash_48l.iter().filter(|&&a| a == MimoAttention::Full).count(), 9);
+        assert_eq!(
+            MimoBmsRank::rht128_table_plan(&flash_48l, 128, Some(GqaBmsKvLayout::I8I4mr)).unwrap().total_bytes(),
+            2_304,
+        );
+        let pro_60l: Vec<_> = (0..60)
+            .map(|l| if l % 6 == 0 { MimoAttention::Full } else { MimoAttention::Sliding })
+            .collect();
+        assert_eq!(pro_60l.iter().filter(|&&a| a == MimoAttention::Full).count(), 10);
+        assert_eq!(
+            MimoBmsRank::rht128_table_plan(&pro_60l, 128, Some(GqaBmsKvLayout::I8I4mr)).unwrap().total_bytes(),
+            2_560,
+        );
+        assert_eq!(
+            MimoBmsRank::rht128_table_plan(&pro_60l, 128, Some(GqaBmsKvLayout::I8I4m))
+                .unwrap().total_bytes(),
+            0,
+        );
+        assert!(MimoBmsRank::rht128_table_plan(&pro_60l, 128, Some(GqaBmsKvLayout::I4mr)).is_err());
+        let plan = MimoBmsRank::rht128_table_plan(&flash_48l, 128, Some(GqaBmsKvLayout::I8I4mr)).unwrap();
+        for (layer, &kind) in flash_48l.iter().enumerate() {
+            let offsets = plan.layer_offsets(layer).unwrap();
+            assert_eq!(offsets.k_offset, None, "MiMo i8:i4mr never rotates K (layer {layer})");
+            assert_eq!(offsets.v_offset.is_some(), kind == MimoAttention::Full, "layer {layer}");
+            if kind == MimoAttention::Full {
+                assert_eq!(offsets.v_bytes, 16);
+            }
+        }
+        // Prefix digest: None for unrotated, Some and distinct between 1xRTX and 2xRTX head-split.
+        assert_eq!(
+            MimoBmsRank::rht128_prefix_digest(&pro_60l, 1, pro.full_kv_heads, pro.v_head_dim, Some(GqaBmsKvLayout::I8I4m)).unwrap(),
+            None,
+        );
+        let d1 = MimoBmsRank::rht128_prefix_digest(&pro_60l, 1, pro.full_kv_heads, pro.v_head_dim, Some(GqaBmsKvLayout::I8I4mr))
+            .unwrap().expect("1xRTX i8:i4mr digest");
+        let d2 = MimoBmsRank::rht128_prefix_digest(&pro_60l, 2, pro.full_kv_heads / 2, pro.v_head_dim, Some(GqaBmsKvLayout::I8I4mr))
+            .unwrap().expect("2xRTX i8:i4mr digest");
+        assert_ne!(d1, d2, "1xRTX and 2xRTX head-split i8:i4mr digests must not collide");
     }
 }

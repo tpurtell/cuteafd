@@ -369,6 +369,75 @@ extern "C" int32_t cuteafd_router_select_softmax(const float* logits,uint32_t* i
       route_scale,round_bf16);
   return cudaGetLastError();
 }
+// softmax_select_kernel (one 512-thread block per row, round_bf16 = 1) reading FoldScores' logits
+// from the Qwen4 MoE split-K router partials: each logit is the Splits FP32 parts summed in
+// increasing order and rounded once to BF16, so ids and weights equal FoldScores followed by
+// cuteafd_router_select_softmax. A copy, defined outside the pinned selector region
+// (test_expert_router.py), so the retained softmax_select_kernel stays byte-identical.
+template<int Splits>
+__global__ void __launch_bounds__(512) softmax_fold_select_kernel(const float* partials,int64_t part_stride,
+    uint32_t* ids,float* routing,int experts,int topk,float scale) {
+  const uint64_t row=blockIdx.x;const int tid=threadIdx.x;const int lane=tid&31,warp=tid>>5;
+  float logit=-CUDART_INF_F;
+  if(tid<experts) {
+    float acc=partials[row*experts+tid];
+    #pragma unroll
+    for(int part=1;part<Splits;++part) acc=__fadd_rn(acc,partials[int64_t(part)*part_stride+row*experts+tid]);
+    logit=__bfloat162float(__float2bfloat16_rn(acc));
+  }
+  __shared__ float warp_value[16],selected[kSoftmaxTopkMax],warp_sum[16];
+  __shared__ uint32_t warp_index[16],winner_index;
+  float candidate=logit;
+  for(int rank=0;rank<topk;++rank) {
+    float v=candidate;uint32_t i=tid<experts?uint32_t(tid):UINT32_MAX;
+    for(int offset=16;offset;offset>>=1) {
+      const float ov=__shfl_down_sync(0xffffffffu,v,offset);
+      const uint32_t oi=__shfl_down_sync(0xffffffffu,i,offset);
+      if(ov>v || (ov==v && oi<i)) {v=ov;i=oi;}
+    }
+    if(lane==0) {warp_value[warp]=v;warp_index[warp]=i;}
+    __syncthreads();
+    if(warp==0) {
+      v=lane<16?warp_value[lane]:-CUDART_INF_F;i=lane<16?warp_index[lane]:UINT32_MAX;
+      for(int offset=16;offset;offset>>=1) {
+        const float ov=__shfl_down_sync(0xffffffffu,v,offset);
+        const uint32_t oi=__shfl_down_sync(0xffffffffu,i,offset);
+        if(ov>v || (ov==v && oi<i)) {v=ov;i=oi;}
+      }
+      if(lane==0) {winner_index=i;ids[row*topk+rank]=i;selected[rank]=v;}
+    }
+    __syncthreads();
+    if(uint32_t(tid)==winner_index) candidate=-CUDART_INF_F;
+  }
+  const float top=selected[0];
+  float e=tid<experts?expf(logit-top):0.0f;
+  for(int offset=16;offset;offset>>=1) e+=__shfl_down_sync(0xffffffffu,e,offset);
+  if(lane==0) warp_sum[warp]=e;
+  __syncthreads();
+  if(tid<topk) {
+    float z=0;for(int w=0;w<16;++w) z+=warp_sum[w];
+    float total=0;for(int j=0;j<topk;++j) total+=expf(selected[j]-top)/z;
+    float weight=(expf(selected[tid]-top)/z)/total;
+    weight=__bfloat162float(__float2bfloat16_rn(weight));
+    routing[row*topk+tid]=weight*scale;
+  }
+}
+// Qwen4 MoE decode (#552 stage 3): FoldScores of the split-K router partials ([splits, part_rows,
+// experts] FP32) fused into the block select. Bit-identical to FoldScores then
+// cuteafd_router_select_softmax with round_bf16 = 1.
+extern "C" int32_t cuteafd_router_fold_select_softmax(const float* partials,int32_t splits,int32_t part_rows,
+    uint32_t* ids,float* routing,int32_t rows,int32_t experts,int32_t topk,float route_scale,void* stream) {
+  if(splits!=4 || rows<1 || rows>65536 || part_rows<rows || experts<1 || experts>512 || topk<1
+      || topk>kSoftmaxTopkMax || topk>experts)
+    return cudaErrorInvalidValue;
+  const void* p[]={partials,ids,routing};
+  const uint64_t n[]={uint64_t(splits)*uint64_t(part_rows)*experts*4,uint64_t(rows)*topk*4,uint64_t(rows)*topk*4};
+  for(int i=0;i<3;++i) if(!span(p[i],n[i],4)) return cudaErrorInvalidValue;
+  for(int i=1;i<3;++i) for(int j=0;j<i;++j) if(!disjoint(p[i],n[i],p[j],n[j])) return cudaErrorInvalidValue;
+  softmax_fold_select_kernel<4><<<rows,512,0,reinterpret_cast<cudaStream_t>(stream)>>>(
+      partials,int64_t(part_rows)*experts,ids,routing,experts,topk,route_scale);
+  return cudaGetLastError();
+}
 namespace {
 // Dedicated *_live router kernels keep all existing non-live specializations
 // and their PTX/SASS byte-identical while masking padded bucket rows on device.

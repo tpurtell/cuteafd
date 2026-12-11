@@ -103,6 +103,8 @@ pub(crate) struct MimoPrefix<'e, 'a> {
     draft_floors: RefCell<Vec<usize>>,
     draft_metadata: Option<Rc<Allocation<'a>>>,
     draft_offset: usize,
+    /// Validated prefix identity computed once before Ready (including any `/rht128=<digest>`).
+    identity: cuteafd_core::PrefixIdentity,
     /// Per rank: the prefix copy stream, fenced against that rank's engine stream (the
     /// TP2 drafter shares both target streams; MTP uses rank 0's).
     copies: crate::shared::prefix::PrefixCopies<'a>,
@@ -198,11 +200,20 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
             Vec::new()
         };
         ensure!(!partial || window % PAGE_ROWS == 0, "partial reuse replays a whole number of pages");
+        let draft_records = engine.drafter.as_ref().filter(|_| draft_metadata.is_some())
+            .map(|drafter| drafter.draft_records());
+        let rht128_digest = engine.rht128_digest()?;
+        let identity = engine.kv_cache().prefix_identity(
+            &engine.cfg,
+            engine.ranks(),
+            engine.mtp.as_ref().map(|mtp| mtp.stages.len()),
+            draft_records,
+        ).with_rht128_digest(rht128_digest);
         Ok(Self { engine, full, bms_marks, states, rank_mark_bytes: offsets, mark_bytes, arenas, slots, partial,
             lineage: RefCell::new(vec![None; engine.rings]),
             draft_slots: RefCell::new(if draft_metadata.is_some() { vec![None; engine.rings] } else { Vec::new() }),
             draft_floors: RefCell::new(if draft_metadata.is_some() { vec![0; engine.rings] } else { Vec::new() }),
-            draft_metadata, draft_offset, copies: copy_readers(engine)? })
+            draft_metadata, draft_offset, identity, copies: copy_readers(engine)? })
     }
 
     pub fn bind_drafter(&self, ring: i32, slot: Option<usize>) {
@@ -254,6 +265,7 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
             arenas, slots: 1, partial: false, lineage: RefCell::new(vec![None; engine.rings]),
             draft_slots: RefCell::new(vec![None; engine.rings]),
             draft_floors: RefCell::new(vec![0; engine.rings]), draft_metadata: None, draft_offset: 0,
+            identity: engine.kv_cache().prefix_identity(&engine.cfg, engine.ranks(), None, None),
             copies: copy_readers(engine)? })
     }
 
@@ -350,10 +362,7 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
     type Placement = MimoPlacement;
 
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
-        let draft = self.engine.drafter.as_ref().filter(|_| self.draft_metadata.is_some())
-            .map(|drafter| drafter.draft_records());
-        self.engine.kv_cache().prefix_identity(&self.engine.cfg, self.engine.ranks(),
-            self.engine.mtp.as_ref().map(|mtp| mtp.stages.len()), draft)
+        self.identity.clone()
     }
 
 
@@ -647,5 +656,75 @@ mod rollback_tests {
         let serve = include_str!("serve.rs");
         assert!(serve.contains("MimoPlacement { pages, ring, len: 0 }"),
             "the cold admission starts every request at zero rows");
+    }
+
+    /// Review #1631 I1 (MTP + `i8:i4mr` invariance):
+    /// (a) `mimo_v2/mtp.rs` uses ONLY unrotated SWA rings and is excluded from `rht128-sign-tables`;
+    /// (b) `mimo_swa_rings_mtp_hidden_bf16_v1` schema and `geometry` (`[window, stages, hidden]`)
+    ///     remain preserved unchanged under `i8:i4mr + MTP`;
+    /// (c) full-attention `PrefixIdentity` carries the additive `/rht128=<digest>` while MTP
+    ///     prefix compatibility remains intact and unrotated `i8:i4m + MTP` stays bit-identical.
+    #[test]
+    fn mtp_with_i8_i4mr_uses_only_unrotated_swa_rings_and_preserves_prefix_schema_and_geometry() {
+        use cuteafd_core::{GqaBmsKvLayout, MimoKvLayout, MimoServingKvLayout};
+        use cuteafd_loader::families::mimo_v2::{bms::MimoBmsRank, MimoAttention, MimoKvFormats, MimoV2Config};
+
+        // (a) Source + table-plan check: mtp.rs never reads BMS full KV or rht128 sign tables;
+        //     rht128-sign-tables covers ONLY backbone Full layers (0 bytes for SWA / MTP stages).
+        let mtp_src = include_str!("mtp.rs");
+        let mtp_code = mtp_src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in ["rht128", "v_signs", "k_signs", "MimoBms", "bms_layer"] {
+            assert!(!mtp_code.contains(forbidden), "mtp.rs code must not reference {forbidden}");
+        }
+        let cfg = MimoV2Config::from_hf(&cuteafd_loader::plan::testing::mimo_flash_config()).unwrap();
+        let full_layers = cfg.attention.iter().filter(|&&a| a == MimoAttention::Full).count();
+        let plan = MimoBmsRank::rht128_table_plan(&cfg.attention, cfg.v_head_dim, Some(GqaBmsKvLayout::I8I4mr)).unwrap();
+        assert_eq!(plan.total_bytes(), full_layers * cuteafd_core::RHT128_SLICE_ALIGN);
+        // Any layer index past cfg.layers (where MTP stages live) is strictly excluded from the plan.
+        assert!(plan.layer_offsets(cfg.layers).is_err(), "MTP stage indices must be excluded from rht128-sign-tables");
+
+        // (b) & (c) PrefixIdentity with MTP (3 stages) + i8:i4mr preserves schema & geometry
+        //     while adding /rht128=<digest>; unrotated i8:i4m + MTP stays bit-identical.
+        let unrot_kv = MimoKvFormats {
+            full: MimoServingKvLayout::Bms(GqaBmsKvLayout::I8I4m),
+            sliding: MimoKvLayout::I8.into(),
+        };
+        let rot_kv = MimoKvFormats {
+            full: MimoServingKvLayout::Bms(GqaBmsKvLayout::I8I4mr),
+            sliding: MimoKvLayout::I8.into(),
+        };
+        let unrot_digest = MimoBmsRank::rht128_prefix_digest(
+            &cfg.attention, 1, cfg.full_kv_heads, cfg.v_head_dim, Some(GqaBmsKvLayout::I8I4m),
+        ).unwrap();
+        assert_eq!(unrot_digest, None);
+        let unrot_base = unrot_kv.prefix_identity(&cfg, 1, Some(3), None);
+        let unrot_id = unrot_base.clone().with_rht128_digest(unrot_digest);
+        assert_eq!(unrot_id.to_string(), unrot_base.to_string());
+        assert!(!unrot_id.to_string().contains("/rht128="));
+
+        let rot_digest = MimoBmsRank::rht128_prefix_digest(
+            &cfg.attention, 1, cfg.full_kv_heads, cfg.v_head_dim, Some(GqaBmsKvLayout::I8I4mr),
+        ).unwrap().expect("i8:i4mr digest");
+        let rot_base = rot_kv.prefix_identity(&cfg, 1, Some(3), None);
+        let rot_id = rot_base.clone().with_rht128_digest(Some(rot_digest));
+        let rendered = rot_id.to_string();
+        assert!(rendered.starts_with("mimo_swa_rings_mtp_hidden_bf16_v1/"), "schema preserved: {rendered}");
+        assert!(rendered.contains(&format!("/geometry={:016x}/rht128=", rot_base.geometry)),
+            "MTP geometry fingerprint preserved before additive /rht128: {rendered}");
+        assert_ne!(rot_base.geometry, 0, "MTP sets non-zero geometry fingerprint");
+        assert_eq!(rot_id.geometry, rot_base.geometry, "self.geometry preserved unchanged");
+        assert_eq!(rot_id.schema, "mimo_swa_rings_mtp_hidden_bf16_v1");
+        assert_ne!(rot_id, unrot_id, "rotated i8:i4mr + MTP must never collide with unrotated i8:i4m + MTP");
+
+        // 1xRTX vs 2xRTX head-split MTP + i8:i4mr digests are also distinct.
+        let rot_digest_tp2 = MimoBmsRank::rht128_prefix_digest(
+            &cfg.attention, 2, cfg.full_kv_heads / 2, cfg.v_head_dim, Some(GqaBmsKvLayout::I8I4mr),
+        ).unwrap().expect("2xRTX i8:i4mr digest");
+        let rot_id_tp2 = rot_kv.prefix_identity(&cfg, 2, Some(3), None).with_rht128_digest(Some(rot_digest_tp2));
+        assert_ne!(rot_id, rot_id_tp2);
     }
 }

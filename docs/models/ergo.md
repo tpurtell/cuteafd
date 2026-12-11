@@ -25,10 +25,55 @@ vocabulary head program), 1,048,576-token maximum context:
   256 experts top-8 (sigmoid router, ungated ReLU², `I=4096`) plus a shared
   expert (`I=8192`), with an F32 per-expert output norm.
 - **Spark experts:** tensor-parallel intermediate slices with per-expert
-  partial replies (BF16) combined on the coordinator. MXFP4 supports Spark
+  partial replies combined on the coordinator. MXFP4 supports Spark
   TP4 and TP6; EXL3 supports TP1, 2, 4, 6, 7 and 8.
-- No speculator and no media towers (`SPECULATOR=off`, `VISION=off`,
-  `AUDIO=off`).
+- **Reply bytes:** the per-expert norm runs on the coordinator, so a Spark
+  cannot sum its eight routed experts: each of the 63 MoE layers returns
+  `ranks x 8` records of 8192 values per token. In BF16 (16,384 bytes a
+  record) that is 49.5 MB per token on six Sparks, which is what bounds 8K
+  prefill. `SPARK_PREFILL_REPLY_FORMAT` and `SPARK_DECODE_REPLY_FORMAT` select
+  `bf16`, `fp8` (8,448 bytes, E4M3 with a power-of-two scale per 32), `nvfp4`
+  (4,624 bytes) or `i8` (8,576 bytes). Ergo's `nvfp4` is the row-scaled record
+  (`cuteafd_core::nvfp4_row`): NVFP4 blocks plus one power-of-two scale per
+  record, because plain NVFP4 loses rows whose values fall under its E4M3
+  scale floor. `i8` is the integer KV record applied to a reply: unsigned
+  8-bit codes with one FP16 scale and one zero point per 64 values
+  (`cuteafd_core::i8_row`); no other family has it. EXL3 experts write all
+  four; MXFP4 experts write `bf16` and `fp8`.
+- **Reply defaults:** prefill replies are `i8` on EXL3 experts and `bf16` on
+  MXFP4 experts; decode replies are `bf16`. An explicit format always wins.
+  Measured on `ergo-mc-k8-compact-min` (1 RTX PRO 6000 + 6 Sparks,
+  2026-12-10), Standard-v2 paired against BF16 replies and 8K prefill
+  interleaved over three repeats:
+
+  | Reply | Phase | ΔKL | KL upper95 | Top-1 loss | Extra-opt gate | 8K prefill tok/s |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | `bf16` | — | — | — | — | — | 505 |
+  | `i8` | prefill | −0.0007 | 0.0024 | +0.0012 | pass | 605 (1.20x) |
+  | `i8` | decode | −0.0003 | 0.0027 | +0.0018 | pass | — |
+  | `fp8` | prefill | +0.0011 | 0.0035 | +0.0038 | pass | — |
+  | `fp8` | decode | +0.0028 | 0.0058 | +0.0034 | fail (KL upper95) | — |
+  | `nvfp4` | both | +0.020 to +0.026 | 0.026 to 0.031 | — | fail | 797 (1.58x) |
+
+  Decode stays `bf16` until an `i8` decode A/B at C1 and C8 shows it is not
+  slower.
+- No media towers (`VISION=off`, `AUDIO=off`).
+
+## Speculation
+
+`SPECULATOR=dspark` (opt-in; the default stays `off` until hardware
+qualification) drafts with the external `Amazon-FMR/Ergo-dspark` block
+drafter (pinned revision `dd6ea892381880c614a3b6167efb37ebd6dc781f`): five
+layers, eight-token blocks with a confidence head, reading the target's
+joined residual after layers 1, 16, 31, 46 and 61. The whole drafter runs on
+the RTX that holds the vocabulary head (the TP1 RTX, or GPU1 of a TP2 pair),
+borrowing the target's own vocabulary head for draft logits. Draft K/V lives
+in pages of the shared KV pool at absolute positions, attended through the
+checkpoint's 32,768-token window; the exact prefix cache captures and restores
+those pages with each target snapshot. `DRAFT_KV_CACHE` picks the page format
+(`fp8` default, `bf16`, `i8`) and `SPECULATOR_FP8=on` selects FP8 drafter body
+projections (`auto`/`off`: checkpoint BF16). Launches refuse a layout whose
+drafter owners do not fit rather than serve without it.
 
 ## Layouts and cards
 

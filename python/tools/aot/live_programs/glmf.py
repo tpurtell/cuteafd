@@ -36,6 +36,7 @@ def glmf_live_decode_programs(
     legacy program indices remain unchanged.
     """
     _bootstrap_pinned_sparkinfer()
+    import _dsa_topk_guard
     from b12x.integration.cuteafd import dsv4_mhc as mhc
     from b12x.integration.cuteafd import glm_sparse_mla as mla
     from b12x.integration.cuteafd import glmf
@@ -83,8 +84,9 @@ def glmf_live_decode_programs(
              lambda r=r, ce=c_extra: glmf.compile_glmf_index_producer_c_aot(g, max_rows=r, live_rows=True, **ce)),
             (f"index_topk_decode_m{r}_live", "index_topk",
              {"mode": "decode", "max_rows": r, "max_pages": pool_pages, "live_rows": True},
-             lambda r=r: glmf.compile_glmf_index_topk_aot(g, max_rows=r, max_pages=pool_pages, mode="decode",
-                                                          live_rows=True)),
+             lambda r=r: _dsa_topk_guard.guarded_dsa_topk_compile(
+                 glmf.compile_glmf_index_topk_aot, g, stem=f"index_topk_decode_m{r}_live",
+                 max_rows=r, max_pages=pool_pages, mode="decode", live_rows=True)),
             (f"mhc_post_pre_m{r}_live", "mhc_post_pre",
              {"max_rows": r, "route": mhc_route, "live_rows": True, **mhc_groups},
              lambda r=r, rt=mhc_route, gr=mhc_groups: mhc.compile_dsv4_mhc_post_pre_aot(
@@ -166,6 +168,7 @@ def glmf_context_split_live_programs(
 ):
     """Zero-waste ``*_live`` context-split decode programs for GLM 5.3 Flash (#299 / #436)."""
     _bootstrap_pinned_sparkinfer()
+    import _dsa_topk_guard
     from b12x.integration.cuteafd import context_split as split
 
     pool_pages = -(-max_context // (g.index_kpool * page_rows))
@@ -187,8 +190,10 @@ def glmf_context_split_live_programs(
         out.append((
             f"scored_index_topk_decode_m{r}_live", "scored_index_topk",
             {"max_rows": r, "max_pages": pool_pages, "mode": "decode", "live_rows": True},
-            lambda r=r: split.compile_scored_index_topk_aot(
-                g, max_rows=r, max_pages=pool_pages, mode="decode", live_rows=True),
+            lambda r=r: _dsa_topk_guard.guarded_dsa_topk_compile(
+                split.compile_scored_index_topk_aot,
+                g, stem=f"scored_index_topk_decode_m{r}_live", scored_logical=True,
+                max_rows=r, max_pages=pool_pages, mode="decode", live_rows=True),
         ))
         plans = _shared.context_split_partial_plans(g, r, half)
         for begin in (0, half):
@@ -390,9 +395,31 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
                 page_rows=ctx.page_rows, wide_rows=ctx.glmf_wide_decode_rows,
                 kv_caches=ctx.kv_caches["glmf"])]
     if wants_dense:
-        from export_b12x_dense_trellis_k6_aot import glmf_fused_k8_live_programs
+        from export_b12x_dense_trellis_k6_aot import (
+            F32_OUTPUTS,
+            glmf_fused_k8_live_programs,
+            output_dtype,
+            shapes_for,
+        )
         # A shared geometry's fused twin may already come from another namespace
         # (ernie55f twins the union stems it decodes through); export it once.
         existing = {(family, suffix) for family, suffix, *_ in work}
         work += [("dense_trellis_k6", *item) for item in glmf_fused_k8_live_programs(families=ctx.dense_families)
                  if ("dense_trellis_k6", item[0]) not in existing]
+        # K-split (`side == 2`) fused K8 projections emit raw F32 partials reduced across TP2
+        # ranks before H128/svh egress (`DenseTrellisDispatch::reduce_output_live`), which
+        # requires the standalone `trellis_output_*_live` twin (#571).
+        ksplit_outputs = {
+            (item[2], output_dtype(item[1], item[2], item[3], F32_OUTPUTS))
+            for item in shapes_for(("glmf",))
+            if item[3] == 2
+        }
+        _shared.append_live_twins(
+            work,
+            lambda entry: (
+                entry[0] == "dense_trellis_k6"
+                and entry[2] == "trellis_output"
+                and entry[3].get("groups", 1) == 1
+                and (entry[3].get("features"), entry[3].get("output_dtype")) in ksplit_outputs
+            ),
+        )

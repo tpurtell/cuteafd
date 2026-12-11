@@ -92,6 +92,9 @@ pub struct FactsRequest<'a> {
     pub host: (u64, u64),
     pub host_cache_bytes: Option<u64>,
     pub prefix_entries: u64,
+    /// `--prefix-cache-mark-mib` in bytes: sizes standalone BMS open-page marks when no drafter
+    /// owns them (RFC #402 C6, #493).
+    pub prefix_mark_budget: u64,
     pub drafter: Option<crate::formats::block_dspark::NativeDsparkLayout>,
     pub replies: cuteafd_core::spark_reply::SparkReplyFormats,
     pub head: serving::BlasHead,
@@ -457,15 +460,34 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<MiniMaxInputs, Refused> {
     // A host prefix snapshot holds every layer's page once, each rank's KV heads (and its
     // replicated index plane) under heads: the daemon's `MiniMaxPrefix` page extent.
     let page_bytes = page * cfg.layers as u64 * if heads { 2 } else { 1 };
+    let bms_segments = bms_mark_segments(cfg, request.kv_layout, heads, gpus);
+    let bms_segment_bytes = bms_segments.iter().try_fold(0u64, |bytes, segment| {
+        let segment = u64::try_from(segment.checked_bytes()?).ok()?;
+        bytes.checked_add(segment)
+    }).ok_or_else(|| refused("MiniMax BMS mark segment overflows", "Use another GQA_KV_CACHE value."))?;
+    let bms_marks = if bms_segments.is_empty() {
+        0
+    } else if let Some(draft) = &request.drafter {
+        draft.marks
+    } else {
+        cuteafd_core::prefix::mark_slots_with_host(
+            request.sequences,
+            request.prefix_entries,
+            bms_segment_bytes,
+            request.prefix_mark_budget,
+            request.host_cache_bytes != Some(0),
+        ) as usize
+    };
     let host_prefix = if request.host_cache_bytes == Some(0) || request.prefix_entries == 0 {
         serving::HostPrefixOwners { quota_bytes: 0, chunk_bytes: 0 }
     } else {
         let mut geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: shared::PAGE_ROWS,
             page_bytes, mark_bytes: request.drafter.as_ref().map_or(0,|draft| draft.mark_bytes as u64), draft_bytes: 0, draft_page_bytes: 0 };
-        // Exact (drafter) marks carry each rank's BMS open-page segment, in rank order.
-        if request.drafter.is_some() {
-            for segment in bms_mark_segments(cfg, request.kv_layout, heads, gpus) {
-                geometry = geometry.with_bms_marks(segment).ok_or_else(|| refused("MiniMax BMS mark segment overflows",
+        // Positional marks (drafter windows and/or standalone BMS marks) carry each rank's BMS
+        // open-page segment, in rank order.
+        if bms_marks > 0 {
+            for segment in &bms_segments {
+                geometry = geometry.with_bms_marks(*segment).ok_or_else(|| refused("MiniMax BMS mark segment overflows",
                     "Use another GQA_KV_CACHE value."))?;
             }
         }
@@ -496,7 +518,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<MiniMaxInputs, Refused> {
             .map_err(|error| refused(format!("MiniMax bundled vision inventory refused: {error:#}"),
                 "Supply the bundled CLIP tower tensors or use --vision off."))?,
         budgets, code, measured_context, graph_reserve,
-        head: request.head, host_prefix, device_sampling: true,
+        head: request.head, host_prefix, bms_marks, device_sampling: true,
         expert_usage: request.expert_usage.then(|| cuteafd_core::expert_usage::Geometry { layers: cfg.layers,
             experts: cfg.experts, topk: cfg.topk, routed_layers: routed }),
         resident_weight_limit: Some(request.resident_weight_limit), push_required, mount })

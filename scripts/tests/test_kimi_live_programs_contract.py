@@ -177,6 +177,9 @@ def test_kimik3_full_catalog_stems_unique_decode_only_and_every_thunk_passes_liv
             assert kw.get("live_rows") is True, f"{stem} compiler missing live_rows=True"
             if op == "mla_partial":
                 assert kw.get("device_splits") is True
+                assert kw.get("per_row_splits") is True
+                assert params["per_row_splits"] is True
+                assert result.geometry["per_row_splits"] is True
                 assert result.geometry["context_heads_per_tile"] == [8] * kw["max_rows"]
             if op in ("index_topk", "scored_index_topk"):
                 assert result.geometry["max_rows"] == kw["max_rows"]

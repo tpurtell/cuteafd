@@ -9,7 +9,7 @@ by `scripts/build/release-scope.py default-matrix`. `CUTEAFD_RELEASE_MATRIX`
 overrides that default; `--scope` selects families or cards for development builds,
 while publication requires `all` and complete image inventories.
 
-`CUTEAFD_EXPORT_MEMORY` (unset by default; no behavior change when unset) is an
+`CUTEAFD_EXPORT_MEMORY` (unset by default; no behavior change when unset outside managed durable jobs) is an
 opt-in coordinator-only hard memory cap for `./build.sh`'s CPU-only AOT export
 container (`--memory` and `--memory-swap` set to canonical integer bytes, no
 additional swap; Spark legs are unchanged). It accepts a positive Docker byte
@@ -27,6 +27,30 @@ per-build `CUTEAFD_EXPORT_SLOT_DIR`, and retaining host-wide `/export-slots`
 admission). It is a hard container ceiling and heuristic throttle, not a host RAM
 reservation or OOM guarantee for unrelated host workloads; cooperating release
 builds already serialize via the `peerswarm` `build` lock.
+
+Under a newly generated PeerSwarm durable job, the coordinator export and
+canonical ephemeral dev/suite containers carry exact job-generation labels and
+use the job host's local Docker socket. `CUTEAFD_EXPORT_MEMORY` (coordinator
+export) and `CUTEAFD_DEV_MEMORY` (dev/suite) retain explicitly requested tighter
+caps; otherwise the managed container cap is the measured launch-time
+`MemAvailable`, with no extra swap. A malformed cap or an explicit cap larger
+than measured headroom refuses managed launch. This is one container's hard
+limit, not a host reservation or aggregate OOM guarantee. Existing jobs without
+a generation, nested SSH export legs and persistent WIP/serving are unchanged.
+Best-effort bounded owned-container cleanup does not assert lease release.
+
+Placement-input compilation (not metadata-only reattestation) requires a
+CPU dev wrapper with `CUTEAFD_PLACEMENT_EXPORT=1`, under a durable generated
+job holding the `build,export-mem` lease and qualified owned-container cleanup.
+`CUTEAFD_PLACEMENT_POLICY_WORKERS` defaults to 1; set 2 only for an explicitly
+approved two-worker publication. At grant the launcher reserves 32 GiB host
+headroom plus 4 GiB container overhead and budgets 32 GiB per compiler
+worker (measured 26–31 GB RSS); it refuses zero workers. It applies the
+resulting hard Docker memory/no-extra-swap cap, honoring any tighter explicit
+cap. Inside the container the publisher verifies the finite memory limit and
+cgroup headroom, and clamps `--workers` and the existing worker admission to
+the resulting 1–2 worker budget. No RAM reservation for unrelated workloads
+or guarantee of unchanged timing is implied.
 
 LFM3 AOT is included in complete release builds (`CUTEAFD_RELEASE_LFM3_AOT=ON`);
 scoped builds derive it only when they select LFM3, and WIP builds keep
@@ -278,6 +302,7 @@ default-off performance lever adds its row here in the same PR (AGENTS.md).
 | `GQA_KV_CACHE`, `SWA_KV_CACHE` | Muse | `GQA_KV_CACHE=fp8` with `SWA_KV_CACHE=fp8` (default `i8` with `SWA_KV_CACHE=i8`) | Muse K4 MC original, dev `5e28a1d30`, RTX PRO 6000 (2026-11-16): 1 RTX + 4 Sparks, speculation off, pool 510,272 to 1,056,768 tokens (2.071x), served context 510,272 to 1,048,576. Separate quiet 2 RTX + 6 Sparks pair with default NVIDIA DFlash2: C1 70.81 to 65.08 emitted tok/s (0.919x), C16 253.03 to 257.81 (1.019x), pool 2,009,216 to 2,097,152 and onboarded layers 0 to 9. One warmed launch per arm; no power-cap or thermal slowdown in timed windows. | Lossy native E4M3 target KV with per-token/head FP32 scales. Standard max generated decode: KL 0.00968 to 0.01689 (+0.00721), top-1 97.149% to 96.594% (-0.555 pp); prefill KL +0.00625, top-1 -0.716 pp. Absolute family bars pass, but paired quality and C1 default bars fail: remains opt-in. `i8` is default; drafter storage is independent. |
 | `GQA_KV_CACHE` | Qwen dense | `GQA_KV_CACHE=i4mr` (1× RTX Qwen3.8-27B and Qwen3.5-9B only, `DECODE_ROWS <= 64`, `SPECULATOR=off` or `dspark`; default `i8` unchanged) | 1× RTX PRO 6000, 64-token RHT-128 rotated BMS pages (74,880 B/page, `SPECULATOR=off`, `DECODE_ROWS=64`, 2026-12-09): `Qwen/Qwen3.8-27B-FP8` (3 interleaved AB/BA pairs, 8,192 B `rht128-sign-tables`): expands admitted KV pool 1.767× vs `fp8` (1,484,096 to 2,622,336 tokens, +1,138,240 tokens, matching `i4m`) at 0.9954× paired-median decode speed (-0.46%; clean Pair 0 52.15 vs 52.39 tok/s, 0.00 s thermal/power-cap slowdown; Pairs 1–2 saw one 1 Hz sw-power-cap sample each, 0.00 s thermal slowdown); Standard-v2 generated rows pass strict tier and 0.005 paired non-inferiority vs `fp8` (decode top-1 0.981218, loss +0.002167, u95 +0.004086 <= 0.005, KL 0.003782, PPL 1.316433; cuts decode top-1 loss vs `fp8` by 52.6% and decode KL by 15.9% vs `i4m`); `spec == decode` with dSpark passes. `Qwen/Qwen3.5-9B` (3+3 interleaved pairs, 0.00 s thermal/power-cap slowdown across all 15 launches, 4,096 B `rht128-sign-tables`): expands admitted KV pool 1.8284× vs `i8` (4,356,672 to 7,965,568 tokens, +3,608,896 tokens) and 1.7738× vs `fp8` (4,490,688 to 7,965,568, matching `i4m`) at 0.9862× paired-median decode speed vs `i8` (-1.38%) / 0.9807× vs `fp8` (-1.93%) / 0.9934× vs `i4m`; Standard-v2 generated decode passes strict tier and 0.005 paired non-inferiority vs both `i8` (top-1 0.991319, loss +0.003328, u95 +0.004743 <= 0.005, KL 0.002101, PPL 1.142396; -37.8% loss vs `i4m`) and `fp8` (loss +0.001519, u95 +0.002481 <= 0.005; -57.1% loss vs `i4m`), and strictly beats `i4m` (decode top-1 loss -0.002025, u95 -0.000665 < 0, KL -23.2%); prefill passes strict tier (top-1 0.987849, KL 0.004351) and paired vs `i4m` (winning/tying KL on 20/26 windows incl. 9/9 at 8–16K), while paired prefill vs `i8`/`fp8` exceeds 0.005 on two 0–2K windows (same as `i4m`). Both pass bitwise width parity (`1..=64` + coalesced `N=40`), `other_bytes=0`, and 8 GiB host prefix spill/restore. | 4-bit rotated BMS KV (`gqa_rows-i4mr-v1` + `/rht128=` prefix identity; never cross-restores with `i4m` or K1) plus `rht128-sign-tables` (4,096 B on 9B, 8,192 B on 27B) and Option (a) BMS staging owners; disables packed prefill. Default `i8` is unchanged. 2× RTX, other dense widths, `i8:i4mr`, `DECODE_ROWS > 64`, `SPECULATOR=mtp`, and `DRAFT_KV_CACHE=i4m`/`i4mr` remain refused. |
 | `MLA_KV_CACHE` | GLM Flash, Kimi K3, Hy4 | GLM Flash: `MLA_KV_CACHE=bf16`, `i8` or `i4`, or the opt-in BMS pages `i4m` (unset = `fp8`); Kimi K3 / Hy4: `MLA_KV_CACHE=bf16`, `i8`, `i8:i8`, `i4` or `i4:i8` (unset = `fp8`); Hy4 also `i4m`, `i4m:i8` (BMS pages: one RTX, or two with ContextSplit) | Stores the MLA layers' latent KV records (and Hy4 DFly2's recall records) in the named format. No speed, memory or quality effect is claimed. Record bytes are in [Attention and KV](#attention-and-kv). | Changes the KV records attention reads. GLM Flash EXLR8 checkpoints take only `fp8`. Kimi integer KV refuses untested setups (`DECODE_ROWS > 64`, 2-RTX `ATTENTION_PLACEMENT=heads`/`layers`, 1-RTX K3 dense, K3 `original` BF16 core). Hy4 integer MLA KV refuses 2× RTX `ATTENTION_PLACEMENT=heads`, 2× RTX `ATTENTION_PLACEMENT=layers`, and 2× RTX DFly2 with `TP2_DFLASH=off`, which are untested (`fp8` and `bf16` still allow `heads` and `TP2_DFLASH=off`). |
+| `QWEN4_MOE_PREFIX_DRAFT` | Qwen4 MoE | `QWEN4_MOE_PREFIX_DRAFT=on` (default `off`) | Experimental exact retained DFlash2 context on matching prefix hits; preserves certified committed ring bytes, not proposals. No measured speed or physical correctness claim yet. | One positional mark grows by 5,570,560 B (FP8/I8) or 10,485,760 B (BF16), reducing device mark capacity or increasing host quota. Only the pinned original official target/drafter pair on 1 RTX, non-BMS and no native MTP. |
 | `DRAFT_KV_CACHE` | Inkling, Inkling Mini | `DRAFT_KV_CACHE=i8` (default `fp8`) | Stores unsigned group64 K/V planes with FP16 scales. Each token uses 2,144 bytes per layer for eight 128-dimensional heads. | Inkling bundled dSpark and Mini DFlash2. |
 | `DRAFT_KV_CACHE` | Kimi K3 | `DRAFT_KV_CACHE=bf16` or `i8` (`i8`: MLA DFlash2 only; unset = `fp8`) | Stores Kimi MLA DFlash2 drafter rings in the named format. No speed, memory or quality effect is claimed. Record bytes are in [Attention and KV](#attention-and-kv). | Changes draft KV records. Block dSpark takes `fp8`/`bf16` only. Kimi integer KV refuses untested setups (`DECODE_ROWS > 64`, 2-RTX `ATTENTION_PLACEMENT=heads`/`layers`, 1-RTX K3 dense, K3 `original` BF16 core). |
 | `MLA_KV_CACHE`, `SWA_KV_CACHE` | Hy4-flash | `MLA_KV_CACHE=i8:i8`, `i4`, `i4:i8`, `i4m` or `i4m:i8` (BMS pages: one RTX, or two with ContextSplit) with `SWA_KV_CACHE=i8`, or matched `fp8`/`fp8` or `bf16`/`bf16` (unset = `i8` with `SWA_KV_CACHE=i8`) | Stores DSA latent KV in the selected K1 v1 integer record and SWA-512 rings in `i8` (with `i8`/`i4`) or `i8:i8` (with `i8:i8`/`i4:i8`). Record bytes are in [Attention and KV](#attention-and-kv); `i8`/`i8` is default. | Changes the KV records attention reads. Refuses untested mixed float (`fp8`/`bf16`), mixed integer/non-integer pairs, 2-GPU `ATTENTION_PLACEMENT=heads`, and 2-GPU DFly2 with `TP2_DFLASH=off` for integer KV before stopping any running server. |
@@ -291,6 +316,7 @@ default-off performance lever adds its row here in the same PR (AGENTS.md).
 | `FP8_PREFILL` (KDA groups) | GLM Flash | Add `kda-in` / `kda-o` to the default `mla,ffn`; needs FP8 KDA weights (`CORE_VIEW=fp8-compact` or `GLM5_FLASH_KDA_FP8`) | Adds W8A8 KDA prefill passes over already-FP8 KDA weights. Unmeasured. The opposite direction, `FP8_PREFILL=off` (W8A16 everywhere), costs prefill: 2× RTX PRO 6000 / 0 Sparks, DFlash2, one launch per arm, power-cap 4–7 s, no thermal slowdown (2026-11-13, #1914): K3.25-Core-FP8 8K prefill 8238→7847 tok/s (−4.8%; −2.9% in a second session), quick KL 0.0360→0.0348, top-1 95.57%→95.41%; K4-MC `fp8-compact` (all groups explicitly selected) 7957→6857 (−13.8%, host page reclaim during the run), KL 0.0226→0.0215, top-1 96.62%→96.20%. | FP8 activation quantization at prefill; never converts weights. |
 | `SPARK_PREFILL_REPLY_FORMAT` | V4.1, V4, GLM 5.3 / ML4, GLM Flash, MiMo, Qwen4, Kimi K3, Step-5, Muse, Hy4-flash, Hy4 | `SPARK_PREFILL_REPLY_FORMAT=fp8` or `nvfp4` (unset = BF16; release builds only) | Spark expert partials return compressed instead of BF16: fewer exchange bytes per prefill wave. Unmeasured. | Reply values at FP8/NVFP4 precision instead of BF16. |
 | `SPARK_DECODE_REPLY_FORMAT` | V4.1, V4, GLM 5.3 / ML4, GLM Flash, MiMo, Qwen4, Kimi K3, Step-5, Muse, Hy4-flash, Hy4 | `SPARK_DECODE_REPLY_FORMAT=fp8` or `nvfp4` (unset = BF16; release builds only) | Spark expert partials return compressed instead of BF16: fewer exchange bytes per decode wave. Unmeasured. | Reply values at FP8/NVFP4 precision instead of BF16. |
+| `SPARK_DECODE_REPLY_FORMAT`, `SPARK_PREFILL_REPLY_FORMAT` | Ergo | `SPARK_DECODE_REPLY_FORMAT=i8`, `fp8` or `nvfp4` (unset = BF16); prefill `fp8` or `nvfp4` (unset = `i8` on EXL3 experts) | Fewer reply bytes per Spark wave: `i8` 8,576, `fp8` 8,448, `nvfp4` (row-scaled) 4,624 against BF16's 16,384 per record. `ergo-mc-k8-compact-min`, 8K prefill (2026-12-10): BF16 505, `i8` 605, `nvfp4` 797 tok/s. Decode speed unmeasured. | Standard-v2 against BF16 replies: decode `i8` ΔKL −0.0003, KL upper95 0.0027, top-1 loss +0.0018 (passes the extra-optimization gate); decode `fp8` KL upper95 0.0058 (fails); `nvfp4` ΔKL +0.020 to +0.026 in both phases (fails). MXFP4 experts refuse `nvfp4` and `i8`. |
 | `ENGRAM_WARM` | V4.1 | `ENGRAM_WARM=on` (unset = off) | After readiness, reads both Engram tables into page cache on a background thread so per-token table reads hit RAM on stores with slow random reads. Unmeasured. | Host page cache equal to the table bytes (about 203 GB for the official checkpoint), reclaimable; skipped when free memory is below the tables plus 16 GiB. |
 
 Qwen 3.8 Flash Next accepts `--decode-graph-buckets on` directly on the daemon for
@@ -494,7 +520,7 @@ Inkling 2 Mini (`inkling2_mini`, `inkling2_loop`) exposes `cuteafd serve --famil
 All 24 physical routed-expert layers stay resident on GPU 0 (native NVFP4 W4A4 layers `0..20` +
 native MXFP8 W8A8 layers `20..24`), executed across 48 visits with 48 distinct KV + short-conv slots
 (8 global paged slots defaulting to `i8` + 40 SWA-1024 rings defaulting to `i8`; same
-`GQA_KV_CACHE` and `SWA_KV_CACHE` values and defaults as Inkling 2 Small). `SPECULATOR=off|dspark|dflash2` defaults to
+`GQA_KV_CACHE` and `SWA_KV_CACHE` defaults as Inkling 2 Small). `SPECULATOR=off|dspark|dflash2` defaults to
 `dflash2`; `dspark` selects the bundled 3-layer recurrent Markov drafter. `dflash2` selects
 `incoai/Inkling-2-Mini-DFlash2` at revision `4f9088ea66c21f2b99ed657d1941c306b03e84d2`
 (or `SPECULATOR_MODEL_ID` / `SPECULATOR_MODEL_REVISION`), sharing target embedding and head.
@@ -502,6 +528,20 @@ Both accept `DRAFT_KV_CACHE=fp8|bf16|i8` (default `fp8`). `VISION=auto|rtx|off`
 admits the bundled 23-layer PE-Lang tower in its own arena, `AUDIO=off`, `DECODE_ROWS=auto|N` (`auto` = 64,
 up to 128 on 1 GPU), `DECODE_GRAPHS=on|off`
 controls `#2697` soft-cap per-visit exact-row CUDA graphs, and `PREFILL_PACKING=unrestricted`.
+
+Mini also accepts opt-in global `GQA_KV_CACHE=i4m|i8:i4m` through the ordinary
+planner and shared serving scheduler, on a matching native role (both BMS
+writer/reader families and per-page seals). The supported setup is one RTX,
+zero Sparks, `SWA_KV_CACHE=i8`, `DECODE_ROWS<=64`, one page-aligned prefill
+wave (64–4096 rows), `DECODE_GRAPHS=off`, `VISION=off`, `HOST_CACHE_BYTES=0`,
+and `SPECULATOR=off|dspark` (bundled dSpark requires `DRAFT_KV_CACHE=fp8`).
+Device prefix marks carry exact open-page staging; no host restore/spec
+combination, external DFlash2, vision, rotated BMS, or graph support is implied.
+Standalone direct golden does not exercise the shared scheduler BMS transaction
+and refuses BMS; use the shared serving qualification harness with
+[the explicit qualification config](../examples/configs/inkling2-mini-bms-qual.config).
+The ordinary default remains i8, and no BMS performance or fidelity
+promotion is claimed.
 
 ### Hy4-flash Serving
 
@@ -772,6 +812,12 @@ ranks (MXFP4 TP4 or TP6; EXL3 TP1, 2, 4, 6, 7 or 8) on one RTX or a
 head-split pair; the family stays `Planned`, so a release image refuses it,
 and a layout without Spark expert ranks is sizing-only.
 
+`ERGO_EXPERT_ACTIVATIONS=a8|a4` (default `a8`) selects the native MXFP4
+expert activations: `a8` is W4A8, using the MXFP8 wire input as is and an
+MXFP8 intermediate; `a4` (opt-in) is W4A4, with the expert input and ReLU²
+intermediate re-quantized to MXFP4 and half the expert input and intermediate
+scratch (see [Precision](#precision)). EXL3 experts ignore it.
+
 `CORE_VIEW=original|k8-compact|k6-compact|fp8-compact` selects the dense core
 on MC checkpoints. `GQA_KV_CACHE` and `SWA_KV_CACHE` each default to `fp8` and
 independently accept `bf16` or `i8` (`i4` is refused). `ATTENTION_PLACEMENT`
@@ -790,9 +836,32 @@ until no new graph is captured (`off` skips this rank-local prewarm; every Ergo
 graph segment is rank-local). Decode graphs are charged the provisional,
 unmeasured planning envelope (1,536 MiB on one RTX, 1,792 MiB per rank on two)
 until an Ergo W1 trace census exists. Serving listens on
-`ADDR=127.0.0.1:8000` by default with exact prefix (`PREFIX_PARTIAL=off`),
-no speculator (`SPECULATOR=off`), and no bundled media towers (`VISION=off`,
-`AUDIO=off`).
+`ADDR=127.0.0.1:8000` by default with exact prefix (`PREFIX_PARTIAL=off`)
+and no bundled media towers (`VISION=off`, `AUDIO=off`).
+
+Spark experts return one record per routed expert, which the coordinator
+normalizes. `SPARK_PREFILL_REPLY_FORMAT` defaults to `i8` on EXL3 experts and
+`bf16` on MXFP4 experts; `SPARK_DECODE_REPLY_FORMAT` defaults to `bf16`. Either
+accepts `bf16`, `fp8`, `nvfp4` (the row-scaled record) or `i8`, and an explicit
+value always wins; MXFP4 experts refuse `nvfp4` and `i8`. On
+`ergo-mc-k8-compact-min` (1 RTX PRO 6000 + 6 Sparks, 2026-12-10), `i8` prefill
+replies raise 8K prefill from 505 to 605 tok/s (1.20x; `nvfp4` reaches 797) and
+pass the extra-optimization gate against BF16 replies (Standard-v2 prefill
+ΔKL −0.0007, KL upper95 0.0024, top-1 loss +0.0012).
+
+`SPECULATOR=off|dspark` defaults to `off` (`auto` resolves to `off` until
+hardware qualification). `SPECULATOR=dspark` drafts with the external
+`Amazon-FMR/Ergo-dspark` block drafter (pinned revision
+`dd6ea892381880c614a3b6167efb37ebd6dc781f`; `SPECULATOR_MODEL_ID` and
+`SPECULATOR_MODEL_REVISION` override it), eight tokens per block from the
+target's layers 1, 16, 31, 46 and 61. The whole drafter lives on the RTX that
+holds the vocabulary head (the TP1 RTX, or GPU1 of a head-split pair); its
+draft K/V pages join the target KV pool and the exact prefix cache keeps them
+with each snapshot. `DRAFT_KV_CACHE=fp8|bf16|i8` defaults to `fp8` (ignored
+with `SPECULATOR=off`). `SPECULATOR_FP8=auto|off` keeps the checkpoint BF16
+drafter body; `on` uses FP8 body projection weights (fc, Markov head and norms
+stay BF16). A layout whose drafter owners do not fit is refused, never served
+without the drafter.
 
 ### MiniMax Serving
 
@@ -1041,6 +1110,14 @@ support draft/MTP comparisons or `--save-logits`.
 | `WIP_INSTANCE`, `WIP_ROOT` | unset | instance / absolute path | `--wip` slot staging. |
 | `WIP_BUILD_SEED` | `kakapo` | seed | Site build seed; every launch path accepts it. |
 
+LAN-only WIP build seeds (kakapo, cassowary) are contacted only after their
+PeerSwarm seed lease is granted; automatic placement uses the grant's actual
+winner, not a speculative host probe. An unreachable winner fails without
+unleased fallback. Their persistent build containers are CPU-only (no GPU
+device request); old GPU-bound seed containers require an explicit expert-leg
+--refresh-containers before reuse. Serving Spark containers are unchanged.
+
+
 A local `scripts/build/build-dev-images.sh` rebuild immediately moves the shared
 coordinator and Spark default image tags, even before its branch merges. Existing
 containers retain their old images; rebuild them with `./wip.sh --refresh-containers`
@@ -1051,7 +1128,30 @@ Versioned `tc-*` image tags remain available for older checkouts.
 
 WIP coordinator and Spark AOT kernel exports run CPU-only (`CUDA_VISIBLE_DEVICES=""`)
 with no GPU device or hardware lock required, bounded by host-wide CPU worker
-admission and `build-slot.sh`.
+admission and PeerSwarm resource locks (`build` for Cargo and `build,export-mem`
+for coordinator AOT exports when `CUTEAFD_WIP_BUILD_SLOT=on` and `peerswarm.toml`
+defines `export-mem`).
+
+`CUTEAFD_WIP_COORDINATOR_MEMORY_LIMIT` sets the Docker `--memory` and
+`--memory-swap` cap (canonical integer bytes, no additional swap; positive Docker
+byte size >= `10.5g`) applied when `./wip.sh` creates a coordinator container.
+When unset, `./wip.sh` defaults to `min(96 GiB, floor(host_total * 0.55))`
+(leaving >= 85 GiB on a 183 GiB host for serving, `sparknestd`, `peerswarm`, and
+the OS; Spark containers are untouched). Existing containers keep their creation
+settings on incremental reuse; rerun `./wip.sh --refresh-containers` to apply a
+new memory cap. At startup, `./wip.sh` validates the container cap and computes
+an advisory `CUTEAFD_EXPORT_JOBS` preview (`--no-export-admission`) without
+aborting `--dry-run`, cache-hit/slot-reuse/`--from-slot` runs, or a second
+`./wip.sh` queueing on `build,export-mem` while host RAM is momentarily low.
+Real fail-closed coordinator export admission runs at lease grant inside
+`exec-with-budget` only on a native export miss (`--role coordinator|both`),
+using live `allocatable_memory.host_allocatable_memory()` (`30 GiB/worker` plus
+a `32 GiB` host headroom reserve, failing closed below `36 GiB` allocatable RAM
+or below `34 GiB` effective container memory limit (`30 GiB/worker + 4 GiB`
+container overhead), capped at `2` workers by default, and clamping even
+explicit `CUTEAFD_EXPORT_JOBS` to the safe host-available and container-limit
+bounds); `./wip.sh --dry-run` prints the resolved container memory flags,
+advisory coordinator worker preview, and native export locks.
 
 `./wip.sh --from-slot NAME` reuses that slot's seed within the selected
 `WIP_INSTANCE`/`WIP_ROOT`, rather than choosing the least-loaded seed. New
@@ -1087,13 +1187,15 @@ these are not `KEY=VALUE` launch-config keys.
 | `RDMA_BOND_BALANCE` | `off` | `off`, `labels`, `probe` | RoCE v2 flow-label placement on a coordinator bond. |
 | `MAPPED_SCALE_PRELOAD_GIB` | `0` | GiB | Host-RAM cap for preloading mapped tables (V4.1 Engram); 0 keeps all mapped. |
 | `ENGRAM_WARM` | `off` | `on`, `off` | V4.1 only: read both Engram tables into page cache after readiness. |
-| `ENGRAM_PLACEMENT` | `auto` | `auto`, `local`, `spark` | V4.1 only: Engram table placement (`auto` uses `spark` only when local preload leaves Engram bytes un-preloaded and every Spark commits, else `local`; `spark` suppresses local preload and refuses `ENGRAM_WARM=on`). |
+| `ENGRAM_PLACEMENT` | `auto` | `auto`, `local`, `spark` | V4.1 only: Engram table placement (`auto` uses `spark` only when local preload leaves Engram bytes un-preloaded and every Spark commits, else `local`; `spark` refuses `ENGRAM_WARM=on` and nonzero `MAPPED_SCALE_PRELOAD_GIB`). |
 | `CUDA_MODULE_LOADING` | CUDA default (`LAZY`) | `LAZY`, `EAGER` | V4.1 and GLM Flash; `EAGER` costs startup time and memory, avoids first-shape hangs. |
 | `SPARK_INTAKE` | `auto` | `auto`, `gpu`, `pinned`, `host` | How routed partials reach the coordinator GPU. |
-| `SPARK_PREFILL_REPLY_FORMAT` | unset (BF16) | `bf16`, `fp8`, `nvfp4` | Spark prefill replies; FP8/NVFP4 exported only in release builds. |
-| `SPARK_DECODE_REPLY_FORMAT` | unset (BF16) | `bf16`, `fp8`, `nvfp4` | Same for decode replies. |
+| `SPARK_PREFILL_REPLY_FORMAT` | unset (BF16; Ergo EXL3 experts `i8`) | `bf16`, `fp8`, `nvfp4`; Ergo also `i8` | Spark prefill replies; FP8/NVFP4 exported only in release builds (Ergo exports every format). `i8` is refused outside Ergo. |
+| `SPARK_DECODE_REPLY_FORMAT` | unset (BF16) | `bf16`, `fp8`, `nvfp4`; Ergo also `i8` | Same for decode replies. |
+| `SPARK_REPLY_TRANSFORM` | `off` | `off` (`mean`, `svd` refused until the referenced reply kernels are bound) | Reference transform on compressed Spark partial replies: each record is sent against its rank's unit direction with an exact F32 gain, and the coordinator adds the gain back (`cuteafd_core::reply_ref`). With it, `fp8` and `i8` records grow by a 16-byte gain trailer (8,448 to 8,464 and 8,576 to 8,592 bytes at width 8192); row-scaled `nvfp4` (4,624) and the `i6` wire record (6,416 bytes, row-scaled signed 6-bit codes with an E5M3 scale per 32; not yet a selectable reply format) keep their size. BF16 replies never carry it. |
 | `MIMO_WEIGHT_POLICY` | `auto` | `auto`, `checkpoint` | MiMo weight precision policy. |
 | `MIMO_PREFIX_DRAFT` | `off` | `on`, `off` | MiMo draft on the prefix path. |
+| `QWEN4_MOE_PREFIX_DRAFT` | `off` | `on`, `off` | Qwen4 MoE only: experimental exact external DFlash2 ring marks; see Qwen4 MoE admission. |
 | `MIMO_SNAPSHOT_WAIT` | `off` | `on`, `off` | MiMo snapshot wait. |
 | `MIMO_PREFILL_CHUNK_S` | unset | seconds | MiMo prefill chunk time. |
 
@@ -1224,10 +1326,10 @@ The old `-HQA` checkpoints were withdrawn from Hugging Face. Historical results 
 | `MAX_CONTEXT_TOKENS` | `auto` | `auto`, 1–1048576 | `auto`: serve min(model maximum context, admitted pool). A number pins context and requires the pool to cover it. Plan and every serve command use `--max-context-tokens` with `auto` or a number; explicit CLI overrides the config. Compiled workspace/table extent is internal, not a user context setting. |
 | `MAX_OUTPUT_TOKENS` | `131072` | integer | Generation cap. |
 | `MLA_KV_CACHE` | family default | `content[:rope]`: content `bf16`, `fp8`, `i8`, `i4`; RoPE `bf16`, `i8` (integer content only) | Main-model MLA layers (GLM 5.3 / ML4, GLM Flash DSA layers, Kimi K3, Hy4, Hy4-flash, ERNIE 5.5 Flash MLA-DSA layers). A bare value keeps the BF16 RoPE key (`fp8` is `fp8:bf16`, `i8` is `i8:bf16`). The integer records are the K1 v1 per-64 asymmetric records (FP16 scale + `u8`/`u4` zero point per 64 latent dims; an `i8` RoPE key adds one FP32 scale and offset): per token and layer `i8` 672 B, `i8:i8` 608 B, `i4` 416 B, `i4:i8` 352 B, and on NoPE layers (GLM Flash, ML4 NoPE owners) `i8` 544 B, `i4` 288 B, against FP8's 656/528 B and BF16's 1152/1024 B. GLM Flash defaults to `fp8` and also serves `bf16`, `i8` and `i4` (`GLM_FLASH_K2_MLA_KV_SERVING`); its records are NoPE, so a non-`bf16` RoPE component is refused. Fidelity results never decide whether one of its records is allowed. Its serve takes only the record its plan sized, every program must be that record's own, and an EXLR8 checkpoint or an image without the record's programs is refused before the launcher stops anything. Kimi K3 / K3.1 defaults to `fp8`, serves `bf16`, and also serves opt-in `i8`, `i8:i8`, `i4` and `i4:i8` (`cuteafd_core::KIMI_K2_MLA_KV_SERVING`) on qualified setups; untested integer-KV setups (`DECODE_ROWS > 64`, 2-RTX `ATTENTION_PLACEMENT=heads`/`layers`, 1-RTX K3 dense, and K3 `original` BF16 core) and images without the record's programs are refused before the launcher stops anything, and serve checks that the deployment plan sized the exact target and draft records requested (BF16 and FP8 routes are unchanged). Hy4-flash defaults to `i8` (with `SWA_KV_CACHE=i8`), serves opt-in integer pairs (`i8:i8`, `i4`, `i4:i8` with `SWA_KV_CACHE=i8`, under `HY4_FLASH_K2_MLA_KV_SERVING`; the SWA-512 ring stores `i8` for `i8`/`i4` and `i8:i8` for `i8:i8`/`i4:i8`), and serves matched `fp8` (`MLA_KV_CACHE=fp8` with `SWA_KV_CACHE=fp8`) and `bf16` (`MLA_KV_CACHE=bf16` with `SWA_KV_CACHE=bf16`); untested mixed float (`fp8`/`bf16`), mixed integer/non-integer pairs, missing integer programs, 2-GPU `ATTENTION_PLACEMENT=heads`, and 2-GPU DFly2 with `TP2_DFLASH=off` for integer KV are refused before the launcher stops anything, and serve checks that the deployment plan sized the exact MLA and SWA records requested. Hy4 defaults to `fp8` and serves `bf16` plus opt-in `i8`, `i8:i8`, `i4`, and `i4:i8` (`HY4_K2_MLA_KV_SERVING`); target and bundled DFly2 resolve the same record, installed `PROGRAMS.json` coverage is checked early before stopping any running service or allocating GPU memory, serve checks that the deployment plan sized the exact MLA record requested, and integer records fail closed on three untested 2× RTX regimes (`ATTENTION_PLACEMENT=heads`, `ATTENTION_PLACEMENT=layers`, and DFly2 with `TP2_DFLASH=off`) while `fp8` and `bf16` remain unchanged. GLM 5.3 / ML4 default to `fp8` and also serve `bf16`, `i8`, `i8:i8`, `i4` and `i4:i8` (`K2_MLA_KV_SERVING`); ML4's NoPE layers have no RoPE key, so `i8:i8` stores `i8` records there and `i4:i8` stores `i4`. Fidelity results never decide whether one of their records is allowed. Serve takes only the record its plan sized. The launcher refuses an EXLR8 checkpoint or an image without the record's programs before it stops anything. It also refuses a GLM 5.3 checkpoint whose attention weights are plain FP8 (such as `zai-org/GLM-5.3`), which takes only `fp8`; trellis cores, `CORE_VIEW=fp8-compact` and BF16 attention weights take every record. `cuteafd plan`, `serve-glm` and `glm-golden` refuse that checkpoint too. ERNIE defaults to `i8` for its six MLA-DSA layers and also accepts explicit `fp8`, `bf16`, `i8:i8`, `i4` and `i4:i8`, and the opt-in BMS pages `i4m` and `i4m:i8`; its 37 HCA layers and FP8 drafter rings are fixed. Values per family: [KV cache keys](#family-support-option-values). |
-| `GQA_KV_CACHE` | family default | `k[:v]`: `bf16`, `fp8`, `i8`, `i8:i4`, `i4` (family-dependent; opt-in BMS `i4m`, `i8:i4m` on MiMo, Muse, MiniMax, Qwen4, dense Qwen, and Step-5; opt-in rotated BMS `i4mr` on 1× RTX Qwen3.8-27B and Qwen3.5-9B only) | Main-model full-attention GQA layers (Qwen4, dense Qwen, Step-5, Muse, Inkling, MiMo, MiniMax). A bare value names both halves (`i8` is `i8:i8`). MiMo (`i8` signed per-32 default, `bf16`, `fp8`, `i8:i4`, `i4`, and the opt-in BMS pages `i4m`, `i8:i4m` on full layers), Step-5 (`fp8` default, `bf16`, `i8`, `i8:i4`, `i4`, and the opt-in BMS pages `i4m`, `i8:i4m` on CSA layers) and Muse (`i8` default, `bf16`, `fp8`, `i8:i4`, `i4`, and the opt-in BMS pages `i4m`, `i8:i4m` on full layers) support integer and split full/SWA records. Dense Qwen (`qwen3_5`/`qwen3_8`) and Inkling (Small and Mini) default to `i8` (`bf16`, `fp8`, `i8:i4`, `i4`); dense Qwen also takes the opt-in BMS pages `i4m`, `i8:i4m`, and rotated `i4mr` (1× RTX Qwen3.8-27B and Qwen3.5-9B only, `DECODE_ROWS <= 64`, `SPECULATOR=off|dspark`; 2× RTX, other dense widths, and `i8:i4mr` stay refused; `DRAFT_KV_CACHE` stays independent). Qwen4 (`qwen4`/`qwen4_moe`) and MiniMax default to `fp8` and also support `bf16`, `i8`, `i8:i4`, `i4`, and the opt-in BMS pages `i4m` and `i8:i4m`. |
+| `GQA_KV_CACHE` | family default | `k[:v]`: `bf16`, `fp8`, `i8`, `i8:i4`, `i4` (family-dependent; opt-in BMS `i4m`, `i8:i4m` on MiMo, Muse, MiniMax, Qwen4, dense Qwen, Inkling Mini, and Step-5; opt-in rotated BMS `i4mr` on 1× RTX Qwen3.8-27B and Qwen3.5-9B only) | Main-model full-attention GQA layers (Qwen4, dense Qwen, Step-5, Muse, Inkling, MiMo, MiniMax). A bare value names both halves (`i8` is `i8:i8`). MiMo (`i8` signed per-32 default, `bf16`, `fp8`, `i8:i4`, `i4`, and the opt-in BMS pages `i4m`, `i8:i4m` on full layers), Step-5 (`fp8` default, `bf16`, `i8`, `i8:i4`, `i4`, and the opt-in BMS pages `i4m`, `i8:i4m` on CSA layers) and Muse (`i8` default, `bf16`, `fp8`, `i8:i4`, `i4`, and the opt-in BMS pages `i4m`, `i8:i4m` on full layers) support integer and split full/SWA records. Dense Qwen (`qwen3_5`/`qwen3_8`) and Inkling (Small and Mini) default to `i8` (`bf16`, `fp8`, `i8:i4`, `i4`); dense Qwen also takes the opt-in BMS pages `i4m`, `i8:i4m`, and rotated `i4mr` (1× RTX Qwen3.8-27B and Qwen3.5-9B only, `DECODE_ROWS <= 64`, `SPECULATOR=off|dspark`; 2× RTX, other dense widths, and `i8:i4mr` stay refused; `DRAFT_KV_CACHE` stays independent). Qwen4 (`qwen4`/`qwen4_moe`) and MiniMax default to `fp8` and also support `bf16`, `i8`, `i8:i4`, `i4`, and the opt-in BMS pages `i4m` and `i8:i4m`. |
 | `SWA_KV_CACHE` | family default | one value | Main-model sliding-window layers only (Step-5, Muse, Inkling, Hy4-flash, MiMo); drafter windows follow `DRAFT_KV_CACHE`. MiMo (`i8` default, `bf16`, `fp8`), Step-5 (`fp8` default, `bf16`, `i8`), and Muse (`i8` default, `bf16`, `fp8`) select sliding-window storage independently of full-attention GQA; all windowed SWA rings refuse `i4`. Inkling (Small and Mini) local rings accept `i8` (default) and `bf16`. Hy4-flash's SWA-512 ring is an MLA record of its own: `SWA_KV_CACHE` names its latent (`i8` default, `bf16`, `fp8`; no `i4`, and `fp8` only together with `MLA_KV_CACHE=fp8`) and the RoPE key follows `MLA_KV_CACHE`'s RoPE component (`MLA_KV_CACHE=i8`/`i4` with `SWA_KV_CACHE=i8` stores `i8` ring records; `MLA_KV_CACHE=i8:i8`/`i4:i8` with `SWA_KV_CACHE=i8` stores `i8:i8` ring records). Each layer kind has its own record, writer and readers. With `HY4_FLASH_K2_MLA_KV_SERVING` on, integer KV requires integer records on both MLA and SWA layers (only `i8`/`i8:i8`/`i4`/`i4:i8` paired with `SWA_KV_CACHE=i8`); non-integer launches require matched `fp8`/`fp8` or `bf16`/`bf16`, while untested mixed float (`fp8`/`bf16`), mixed integer/non-integer pairs, 2-GPU `ATTENTION_PLACEMENT=heads`, and 2-GPU DFly2 with `TP2_DFLASH=off` for integer KV are refused before stopping any running service. |
 | `DRAFT_CONTEXT_WINDOW` | `0` | Nonnegative token count | Kimi K3.1 DSpark context override (other launcher families reject this key). Unset/0 preserves native attention (full context for Lithos K3.1 DSpark, trained window for Inferact); a positive value selects a window, e.g. 2048. It never changes target KV or target taps. |
-| `DRAFT_KV_CACHE` | family default | `bf16`, `fp8`, `i8` (family-dependent; one value) | Drafter ring storage (GLM 5.3, GLM Flash, MiMo, Muse, Kimi GQA block dSpark and MLA DFlash2, Inkling, dense Qwen, MiniMax). Every selectable drafter chooses independently of target KV and body weights; GLM, Muse, Kimi, and Inkling default to FP8, MiMo DFlash2 and dense Qwen external dSpark default to `i8`, and dense Qwen native MTP and MiniMax default to BF16. Direct `cuteafd plan --draft-kv-cache` applies the same family-specific precision checks as the config key. MiMo DFlash2 defaults to `i8` windowed K/V planes with FP16 scales and zero points per 64 values (`bf16` and `fp8` remain explicitly selectable); Muse DFlash2 supports opt-in `i8` (default stays `fp8`), and windowed rings refuse `i4`. Kimi's MLA DFlash2 drafters (K3's full-context plus 4096-window layers, K3.1's causal 1024-window layers) store MLA records with a BF16 RoPE key and serve opt-in `i8` (a windowed ring has no `i4`) subject to the same untested-setup refusals as integer `MLA_KV_CACHE` (`DECODE_ROWS > 64`, 2-RTX `ATTENTION_PLACEMENT=heads`/`layers`, 1-RTX K3 dense, K3 `original` BF16 core); the block dSpark's GQA planes take `bf16`/`fp8` only. When Kimi's resolved drafter is `off`, supported `DRAFT_KV_CACHE` values are ignored (no drafter ring is allocated); when a drafter is active, its resolved checkpoint config and ring format are verified before `--restart` stops anything. Mistral Large 4's bundled `mtp_dspark` is an MLA drafter: its windowed rings take `fp8` (default), `bf16` or `i8` (the MLA records above, BF16 RoPE key; a windowed ring has no `i4`), whatever the target's records are. The launcher, `cuteafd plan`, `serve-glm` and `glm-golden` share one check (`cuteafd_core::MlaKvLayout::ml4_draft`), and the launcher refuses an image without the ring's programs before it stops anything. With `SPECULATOR=off`, ML4 has no ring: `fp8`, `bf16` and `i8` are ignored (`bf16` was refused before), need no ring programs and aren't named in the plan. `i4` and unknown values are still refused. With `SPECULATOR=dspark`, a `bf16` or `i8` launch also checks the checkpoint's real drafter (`params.json`) and ring format, whole or TP2, before it stops anything. Dense Qwen external dSpark defaults to `i8` GQA planes (with `bf16` and `fp8` explicitly selectable); Inkling Small/Mini support opt-in `i8` (default `fp8`). Dense Qwen native MTP defaults to `bf16` (accepting `bf16` and `fp8`, and refusing explicit `i8`); MiniMax bundled dSpark accepts `bf16` (default) and `fp8`. |
+| `DRAFT_KV_CACHE` | family default | `bf16`, `fp8`, `i8` (family-dependent; one value) | Drafter ring storage (GLM 5.3, GLM Flash, MiMo, Muse, Kimi GQA block dSpark and MLA DFlash2, Inkling, dense Qwen, MiniMax, Qwen4 MoE external DFlash2). Every selectable drafter chooses independently of target KV and body weights; GLM, Muse, Kimi, and Inkling default to FP8, MiMo DFlash2 and dense Qwen external dSpark default to `i8`, and dense Qwen native MTP and MiniMax default to BF16. Direct `cuteafd plan --draft-kv-cache` applies the same family-specific precision checks as the config key. MiMo DFlash2 defaults to `i8` windowed K/V planes with FP16 scales and zero points per 64 values (`bf16` and `fp8` remain explicitly selectable); Muse DFlash2 supports opt-in `i8` (default stays `fp8`), and windowed rings refuse `i4`. Kimi's MLA DFlash2 drafters (K3's full-context plus 4096-window layers, K3.1's causal 1024-window layers) store MLA records with a BF16 RoPE key and serve opt-in `i8` (a windowed ring has no `i4`) subject to the same untested-setup refusals as integer `MLA_KV_CACHE` (`DECODE_ROWS > 64`, 2-RTX `ATTENTION_PLACEMENT=heads`/`layers`, 1-RTX K3 dense, K3 `original` BF16 core); the block dSpark's GQA planes take `bf16`/`fp8` only. When Kimi's resolved drafter is `off`, supported `DRAFT_KV_CACHE` values are ignored (no drafter ring is allocated); when a drafter is active, its resolved checkpoint config and ring format are verified before `--restart` stops anything. Mistral Large 4's bundled `mtp_dspark` is an MLA drafter: its windowed rings take `fp8` (default), `bf16` or `i8` (the MLA records above, BF16 RoPE key; a windowed ring has no `i4`), whatever the target's records are. The launcher, `cuteafd plan`, `serve-glm` and `glm-golden` share one check (`cuteafd_core::MlaKvLayout::ml4_draft`), and the launcher refuses an image without the ring's programs before it stops anything. With `SPECULATOR=off`, ML4 has no ring: `fp8`, `bf16` and `i8` are ignored (`bf16` was refused before), need no ring programs and aren't named in the plan. `i4` and unknown values are still refused. With `SPECULATOR=dspark`, a `bf16` or `i8` launch also checks the checkpoint's real drafter (`params.json`) and ring format, whole or TP2, before it stops anything. Dense Qwen external dSpark defaults to `i8` GQA planes (with `bf16` and `fp8` explicitly selectable); Inkling Small/Mini support opt-in `i8` (default `fp8`). Dense Qwen native MTP defaults to `bf16` (accepting `bf16` and `fp8`, and refusing explicit `i8`); MiniMax bundled dSpark accepts `bf16` (default) and `fp8`. Ergo's external dSpark stores paged GQA planes in `fp8` (default), `bf16` or `i8`; ignored with `SPECULATOR=off`. Qwen4 MoE's external DFlash2 (`qwen4_moe`, 1× or 2× RTX) stores its windowed GQA rings in `fp8` (default), `bf16` or `i8`, forwarded to plan and serve only when the drafter is served (validated but ignored with `SPECULATOR=off` or `mtp`). |
 | `PREFIX_CACHE_ENTRIES` | `auto` | `auto`, non-negative | Snapshot entries; auto derives from context × concurrency. |
 | `PREFIX_CACHE_MARK_MIB` | unset | MiB | Recurrent/ring state retained per mark. |
 | `PREFIX_PARTIAL` | `off` | `on`, `off` | MiMo approximate partial reuse; off keeps exact restores only. V4.1 always uses its official bounded replay for partial divergence (approximate encoder SWA; 128 tokens, extended before overlapping images). Both pick the snapshot that leaves the fewest rows to prefill or replay; an exact restore wins a tie. A retained entry whose positional mark is gone restores by bounded replay from its own pages. Approximation is a label only (`ApproximateReplay`, `approximate_lineage_hits`), scoped to the replay's shared frontier: pages before it keep content identities and host dedup. Exact restores copy the retained state byte-exactly. Other families restore exact snapshot frontiers only and refuse `on`. |
@@ -1248,12 +1350,12 @@ The old `-HQA` checkpoints were withdrawn from Hugging Face. Historical results 
 
 | Key | Default | Values | Notes |
 | --- | --- | --- | --- |
-| `SPECULATOR` | family default | `auto` (Qwen4/Kimi), `off`, `dflash2`, `dspark`, `mtp`, `dfly2` | An eligible Kimi/GLM Flash automatic external drafter must be installed, including its config; a missing checkpoint fails with a `nest hf download` command rather than silently serving without speculation. Explicit `off` and unsupported automatic targets remain off. Qwen4 MoE (`qwen4_moe`) `auto`/unset resolves to native MTP (depth 3; `SPECULATOR_DEPTH` overrides) only on the qualified layout, 1 RTX with no Spark experts, and only for a checkpoint with exactly one MTP layer; 2× RTX and Spark-expert layouts resolve to `off` until they pass strict lossless qualification. Explicit `SPECULATOR=mtp` still plans wherever the planner admits it (#551). A Kimi K3 (non-K3.1) target defaults to `dflash2` with `lightseekorg/kimi-k3-dflash2` pinned at `e77935fb4804e17eb55085bffd045eae1d779769` (the revision the K3 cards run; `SPECULATOR_MODEL_ID` / `SPECULATOR_MODEL_REVISION` override it); K3.1 targets default to `dspark`. K3.1 pairing reads verifier model/architecture declarations and target hidden/vocabulary/tap/mask dimensions from checkpoint metadata, including MC source identity; no checkpoint revision or core-view allowlist is used. Pairing mismatches name the field and refuse launch. Qwen4 MoE (`qwen4_moe`) takes an opt-in `SPECULATOR=dflash2` on 1× RTX: the external `RadixArk/Qwen4-35B-A3B-Dflash2` drafter, pinned at `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8`, drafts seven tokens a block instead of native MTP; it is refused with 2× RTX, BMS `GQA_KV_CACHE`, or a non-BF16 target head, and `auto` never selects it. No speed or acceptance is claimed. |
+| `SPECULATOR` | family default | `auto` (Qwen4/Kimi), `off`, `dflash2`, `dspark`, `mtp`, `dfly2` | An eligible Kimi/GLM Flash automatic external drafter must be installed, including its config; a missing checkpoint fails with a `nest hf download` command rather than silently serving without speculation. Explicit `off` and unsupported automatic targets remain off. For Qwen4 MoE (`qwen4_moe`), the planner's `auto` resolves to native MTP (depth 3; `SPECULATOR_DEPTH` overrides) only on the qualified layout, 1 RTX with no Spark experts, and only for a checkpoint with exactly one MTP layer; 2× RTX and Spark-expert layouts resolve to `off` until they pass strict lossless qualification. Explicit `SPECULATOR=mtp` still plans wherever the planner admits it (#551). A Kimi K3 (non-K3.1) target defaults to `dflash2` with `lightseekorg/kimi-k3-dflash2` pinned at `e77935fb4804e17eb55085bffd045eae1d779769` (the revision the K3 cards run; `SPECULATOR_MODEL_ID` / `SPECULATOR_MODEL_REVISION` override it); K3.1 targets default to `dspark`. K3.1 pairing reads verifier model/architecture declarations and target hidden/vocabulary/tap/mask dimensions from checkpoint metadata, including MC source identity; no checkpoint revision or core-view allowlist is used. Pairing mismatches name the field and refuse launch. Qwen4 MoE (`qwen4_moe`) on its qualified layouts (1× or 2× RTX, `SPARK_COUNT=0`, no BMS `GQA_KV_CACHE`) defaults to `SPECULATOR=dflash2`: the launcher selects the external `RadixArk/Qwen4-35B-A3B-Dflash2` drafter, pinned at `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8` (`SPECULATOR_MODEL_ID` / `SPECULATOR_MODEL_REVISION` override it), which drafts seven tokens a block; `SPECULATOR=mtp` or `off` overrides the default, and a missing drafter checkpoint fails the launch with its download command rather than serving without speculation. On 1× RTX PRO 6000 with three interleaved rounds (2026-12-10, `DECODE_GRAPHS=on`, `fp8` KV, not a quiet-window qualification) it delivered a median 390.8 tok/s at C1 and 1392 tok/s at C8, against 241.4 and 1054 for native MTP and 149.4 and 758.9 with speculation off, ahead of MTP in every round. On 2× RTX the drafter stays with the embedding and head on the first card, and layers on the second card write their taps into its rows over peer access, ordered by the step's exit hop; on two RTX PRO 6000 (whole-layer split, three interleaved rounds, 2026-12-10, `DECODE_GRAPHS=on`, `fp8` KV, no power-cap or thermal slowdown, identical output text in every arm) it delivered a median 513.2 tok/s at C1 and 1860 tok/s at C8, against 220.6 and 1232 for native MTP and 147.2 and 873.5 with speculation off, ahead of MTP in every round. `SPECULATOR=dflash2` is refused with BMS `GQA_KV_CACHE`; BMS and Spark-expert layouts keep the planner's own `auto`. Ergo accepts `off` (default; `auto` resolves to `off` until hardware qualification) and opt-in `dspark` (`Amazon-FMR/Ergo-dspark`). |
 | `SPECULATOR_MODEL_ID` | family default | HF repo id | External drafter checkpoint. |
 | `SPECULATOR_MODEL_REVISION` | empty | 40–64 lowercase hex | Drafter revision. |
 | `SPECULATOR_DEPTH` | 3 for local Qwen/Step-5, else 1 | positive int | Native MTP draft depth. |
 | `DRAFT_LENGTH` | unset (follows `DRAFT_POLICY`) | positive int | Measurement override: verify a fixed number of draft tokens per step, min(value, the drafter's native block), further capped by the row budget at high concurrency. Overrides `DRAFT_POLICY`; acceptance history is still recorded. Every family and speculator (DFlash2, dSpark, MTP, Markov). Without a speculator it is ignored with one startup log; reports and cards say `no speculation`. |
-| `SPECULATOR_FP8` | `auto` | `auto`, `on`, `off` | GLM/Qwen/MiMo/Kimi drafter precision: unset, `auto` and `on` select single-copy FP8 body linear projection weights; `off` keeps BF16. Rust resolves the same MiMo precision for planning and serving, independent of checkpoint alias or core view. Kimi block DSpark supports TP1 and physical TP2 with native BF16 norms/Markov tensors; FP8 applies to content-paired K3.1 DSpark in every core view and layout. Kimi MLA includes QKV-A, Q-B, absorbed UK/UV and output; embeddings, norms, codebooks and prediction heads remain native. Independent of `DRAFT_KV_CACHE`. Inkling accepts `auto` or `off` only (checkpoint native). |
+| `SPECULATOR_FP8` | `auto` | `auto`, `on`, `off` | GLM/Qwen/MiMo/Kimi drafter precision: unset, `auto` and `on` select single-copy FP8 body linear projection weights; `off` keeps BF16. Rust resolves the same MiMo precision for planning and serving, independent of checkpoint alias or core view. Kimi block DSpark supports TP1 and physical TP2 with native BF16 norms/Markov tensors; FP8 applies to content-paired K3.1 DSpark in every core view and layout. Kimi MLA includes QKV-A, Q-B, absorbed UK/UV and output; embeddings, norms, codebooks and prediction heads remain native. Independent of `DRAFT_KV_CACHE`. Inkling accepts `auto` or `off` only (checkpoint native). Ergo: `auto` and `off` keep the checkpoint BF16 dSpark body; `on` selects FP8 body projection weights (fc, Markov head and norms stay BF16). |
 | `DRAFT_POLICY` | `history` | `history`, `clamped`, `off` | How many drafted positions each request verifies. `history` keeps the leading drafts while the product of their calibrated per-position probabilities stays above 0.3. Both `history` and `clamped` share one scored neural explore row per round or lane. Choose the least recently judged position/score bin, then nearest the joint keep cut, then ticket order. Skip it if it would grow the padded verify shape into a bucket larger than eight rows; exact-row paths allow it within their verify budget. Token-only and copy tracks keep per-request exploration. `clamped` is `history` with each round's cut set to clamp(2 / (x + 1), 0.3, 0.45), where x is the round's non-row time per request over its per-row time, learned online per context band from the engine's own round times (0.3 until the band's line exists); see Optional performance levers. `off` verifies no drafts. See the score sources and verify-row budget below. |
 | `DRAFT_CONTEXT_SLOTS` | `max(20, drafts)` | positive int | GLM/MiMo drafter context slots. |
 | `DRAFT_SEQUENCES` | engine default | positive int | Maximum drafts in one batch. |
@@ -1418,7 +1520,8 @@ Keys here that are optional and off by default are also listed under
 | --- | --- | --- | --- |
 | `EXLR8_MANIFEST` | published `bit325` | manifest name (`up1`, `bit325`, `k1p5`, …) | Native EXLR8 experts (GLM v2 and Kimi K3.1 native EXLR8 v4); needs 1–2 RTX and 0–8 Sparks (1–8 on GLM 5.3 / ML4 and Kimi K3.1). |
 | `EXLR8_PREFILL_ACTIVATIONS` | `a16` | `a16`, `a8` | Native EXLR8 trellis prefill activations; decode stays A16. |
-| `FITQ_PREFILL` | `int8` | `int8`, `exact` | GLM Flash MC-FITQ checkpoints: dense core prefill (attention, dense and shared FFN; never the LM head) quantizes activations per (row, K128) to INT8 on INT8 IMMA tensor cores, with FITQ weights decoded with no weight error (#491). `exact` keeps A16 prefill. Decode and verify always run exact A16; routed experts stay exact. MCG/MUL1 and other cores ignore it. Charges one prefill-only A8 scratch per rank (76 MiB at 1 RTX, 43 MiB per rank at TP2). A package without the A8 programs refuses `int8` and names `FITQ_PREFILL=exact`. Fidelity and speed vs exact: unmeasured end to end (per projection on #447 kernels: rel_l2 0.0067, KL 3e-5; 0.63-0.70x the exact time). |
+| `FITQ_PREFILL` | `int8` | `int8`, `exact` | GLM Flash MC-FITQ checkpoints: dense core prefill (attention, dense and shared FFN; never the LM head) quantizes activations per (row, K128) to INT8 on INT8 IMMA tensor cores, with FITQ weights decoded with no weight error (#491). `exact` keeps A16 prefill. Routed experts on the 2-RTX TP2 lane also run their prefill capacities (above 128 rows) on the #490 FITQ WS A8 fused direct-reduce exports (`rtx-tp2/m<capacity>-a8`). These use INT8 activations, a fixed-point FC2 shift certified per layer at load from the resident FC2 scales, and one zeroed private accumulator per prefill capacity (4 MiB at m256 to 64 MiB at m4096 per rank). They replace the A16 FC2 and rotation scratch, so the TP2 expert workspace shrinks from 943 to 642 MiB per rank. Whole-layer (1 RTX) and Spark experts stay exact. Decode and verify always run exact A16. MCG/MUL1 and other cores ignore it. Charges one prefill-only dense A8 scratch per rank (76 MiB at 1 RTX, 43 MiB per rank at TP2). A package without the A8 programs refuses `int8` and names `FITQ_PREFILL=exact`. Fidelity and speed vs exact: unmeasured end to end (per projection on #447 kernels: rel_l2 0.0067, KL 3e-5; 0.63-0.70x the exact time). |
+| `ERGO_EXPERT_ACTIVATIONS` | `a8` | `a8`, `a4` | Ergo native MXFP4 experts (RTX-onboarded and Spark TP4/TP6 ranks): `a8` keeps the expert input and the ReLU² intermediate as MXFP8 (the input exactly as the MXFP8 wire carries it, BF16 onboarded input quantized with the wire's rule) on E4M3 × E2M1 MMAs over the same MXFP4 weights; `a4` (opt-in) re-quantizes both to MXFP4 (W4A4, E2M1 × E2M1 MMAs) and halves the per-rank expert input and intermediate scratch. Coordinator and Spark workers read the same key (#556). |
 | `V41_FP8_HEAD` | `auto` (engine `packed`) | `auto`, `off`, `draft`, `all`, `packed` | V4.1: unset/`auto` selects the exact packed BF16 target head and coarse dSpark plane on single/dual RTX, including push loading. `all` uses E4M3 for both; `off` keeps BF16; `draft` keeps BF16 plus E4M3 and requires mounted loading. Packed adds 300.214 MiB total over `all` (150.107 MiB/GPU on dual RTX); ordinary admission decides fit. |
 | `FP8_SCALES` | `amax` | `amax`, `pow2`, `best` | Scale rule for FP8 copies made at load. |
 | `L2_PREFETCH` | `off` | `off`, `auto`, MiB | Pull the next layer's weights into L2 during one-lane decode. |
@@ -1661,9 +1764,9 @@ has):
 | Key | V4.1 | V4 | GLM 5.3 / ML4 | GLM Flash | MiMo | Qwen4 | Qwen dense | Kimi K3 | Step-5 | Muse | Inkling | Inkling Mini | Hy4-flash | Hy4 | MiniMax | ERNIE | Ergo | LFM3 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `MLA_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (opt-in), `i4m`, `i4m:i8` (opt-in BMS pages) | `fp8` (default), `bf16`, `i8`, `i4` (NoPE; opt-in), `i4m` (opt-in BMS pages) | ✗ | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (integer: opt-in) | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i8`, `i4`, `i4:i8` (with `SWA_KV_CACHE`), `i4m`, `i4m:i8` (opt-in BMS pages; two RTX: ContextSplit only) | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (integer: opt-in), `i4m`, `i4m:i8` (opt-in BMS pages; two RTX: ContextSplit only) | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i8`, `i4`, `i4:i8` (opt-in), `i4m`, `i4m:i8` (opt-in BMS pages) | ✗ | ✗ |
-| `GQA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4` (opt-in), `i4m`, `i8:i4m` (opt-in BMS pages) | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages) | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages), `i4mr` (opt-in rotated BMS; 1× RTX Qwen3.8-27B and Qwen3.5-9B only) | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4` (opt-in), `i4m`, `i8:i4m` (opt-in BMS pages) | `i8` (default), `bf16`, `fp8` (opt-in), `i8:i4`, `i4` (opt-in), `i4m`, `i8:i4m` (opt-in BMS pages) | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4` | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4` | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages) | ✗ | `fp8` (default), `bf16`, `i8` | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4` |
+| `GQA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4` (opt-in), `i4m`, `i8:i4m` (opt-in BMS pages) | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages) | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages), `i4mr` (opt-in rotated BMS; 1× RTX Qwen3.8-27B and Qwen3.5-9B only) | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4` (opt-in), `i4m`, `i8:i4m` (opt-in BMS pages) | `i8` (default), `bf16`, `fp8` (opt-in), `i8:i4`, `i4` (opt-in), `i4m`, `i8:i4m` (opt-in BMS pages) | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4` | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages) | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages) | ✗ | `fp8` (default), `bf16`, `i8` | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4` |
 | `SWA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8` | ✗ | ✗ | ✗ | `fp8` (default), `bf16`, `i8` (distinct GQA/SWA opt-in) | `i8` (default), `bf16`, `fp8` (distinct GQA/SWA opt-in) | `i8` (default), `bf16` | `i8` (default), `bf16` | `i8` (default), `bf16`, `fp8` (MLA SWA-512 record; RoPE follows `MLA_KV_CACHE`) | ✗ | ✗ | ✗ | `fp8` (default), `bf16`, `i8` | `fp8` (default), `bf16`, `i8` |
-| `DRAFT_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`; ML4: `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16` | `i8` (default), `bf16`, `fp8` | ✗ | `i8` (default for external dSpark), `bf16` (MTP default), `fp8` | `fp8` (default), `bf16`, `i8` (MLA DFlash2 only; opt-in) | ✗ | `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16`, `i8` (opt-in) | ✗ | ✗ | `bf16` (default), `fp8` | `fp8` (fixed) | ✗ | ✗ |
+| `DRAFT_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`; ML4: `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16` | `i8` (default), `bf16`, `fp8` | ✗ | `i8` (default for external dSpark), `bf16` (MTP default), `fp8` | `fp8` (default), `bf16`, `i8` (MLA DFlash2 only; opt-in) | ✗ | `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16`, `i8` (opt-in) | ✗ | ✗ | `bf16` (default), `fp8` | `fp8` (fixed) | `fp8` (default), `bf16`, `i8` | ✗ |
 
 Unset keys take the family default (there is no `auto`); a fixed cache accepts
 its own value spelled out and refuses any other. A value is exactly one of the listed
@@ -1702,7 +1805,7 @@ are the same pages for keys and values rotated by the 128-point RHT first (means
 the rotated domain): the bytes per token are unchanged, the prefix identity is their own
 (`gqa_rows-i4mr-v1`), and rotated and plain halves never mix. MLA has no rotated value. They
 parse, and the defaults are unchanged. Every family refuses them until its BMS rollout, except
-MiMo, Muse, MiniMax and Step-5 (`GQA_KV_CACHE=i4m`, `i8:i4m`; below), Qwen4 / Qwen4-MoE (`GQA_KV_CACHE=i4m`, `i8:i4m`; below) and dense Qwen
+MiMo, Muse, MiniMax, Inkling Mini and Step-5 (`GQA_KV_CACHE=i4m`, `i8:i4m`; see family constraints), Qwen4 / Qwen4-MoE (`GQA_KV_CACHE=i4m`, `i8:i4m`; below) and dense Qwen
 (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr` on 1× RTX Qwen3.8-27B and Qwen3.5-9B only; below), GLM 5.3 / ML4 (`MLA_KV_CACHE=i4m`, `i4m:i8`) and GLM Flash (`i4m`; its NoPE records have no
 RoPE key), whose launches resolve them and which the key table above lists once the BMS kernels
 are exported: until the image's
@@ -1908,6 +2011,7 @@ original core is already FP8, not an MC publication.
 | `CUDA_MODULE_LOADING` | ✓ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `SPARK_INTAKE` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
 | `MIMO_WEIGHT_POLICY` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `QWEN4_MOE_PREFIX_DRAFT` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ (MoE variant only) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `MIMO_PREFIX_DRAFT` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `MIMO_SNAPSHOT_WAIT` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `MIMO_PREFILL_CHUNK_S` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
@@ -1946,7 +2050,7 @@ original core is already FP8, not an MC publication.
 | `MLA_KV_CACHE` | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ |
 | `GQA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ | ✗ | ✓ | ✓ |
 | `SWA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✓ | ✓ |
-| `DRAFT_KV_CACHE` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ |
+| `DRAFT_KV_CACHE` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ |
 | `PREFIX_CACHE_ENTRIES` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `PREFIX_CACHE_MARK_MIB` | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ |
 | `PREFIX_PARTIAL` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ |
@@ -1964,12 +2068,12 @@ original core is already FP8, not an MC publication.
 | `KV_EARLY_TERMINATION_MIN_OUTPUT_TOKENS` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | **Speculation** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
 | `SPECULATOR` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `SPECULATOR_MODEL_ID` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
-| `SPECULATOR_MODEL_REVISION` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `SPECULATOR_MODEL_ID` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ |
+| `SPECULATOR_MODEL_REVISION` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ |
 | `SPECULATOR_DEPTH` | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `DRAFT_LENGTH` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `DRAFT_CONTEXT_WINDOW` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
-| `SPECULATOR_FP8` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `SPECULATOR_FP8` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ |
 | `DRAFT_POLICY` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `DRAFT_CONTEXT_SLOTS` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `DRAFT_SEQUENCES` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
@@ -2002,6 +2106,7 @@ original core is already FP8, not an MC publication.
 | `EXLR8_MANIFEST` | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `EXLR8_PREFILL_ACTIVATIONS` | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `FITQ_PREFILL` | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `ERGO_EXPERT_ACTIVATIONS` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ |
 | `V41_FP8_HEAD` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `FP8_SCALES` | ✗ | ✗ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `L2_PREFETCH` | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ |
@@ -2044,6 +2149,7 @@ original core is already FP8, not an MC publication.
 | `SPARK_EXPERT_DOCKER_DEV` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
 | `SPARK_PREFILL_REPLY_FORMAT` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
 | `SPARK_DECODE_REPLY_FORMAT` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
+| `SPARK_REPLY_TRANSFORM` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
 | **Profiling** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
 | `PROFILE` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `PROFILE_DIR` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
@@ -2104,3 +2210,23 @@ calibrated SM120 topologies (1×/2× RTX with 0 or 1..=8 Sparks) via the cut-awa
 working-set table (#324). Bundled vision (with its post-media Spark ranks)
 refuses with a typed reason until qualified.
 There are no physical-receipt or pre-weight observation options.
+
+For the MoE variant (`qwen4_moe`, not the Qwen4 Flash Next column above),
+`DRAFT_KV_CACHE=fp8|bf16|i8` selects external DFlash2's GQA ring storage
+(default `fp8`, independent of target KV, on 1× or 2× RTX); it is ignored when
+the external drafter is not loaded. `PREFIX_CACHE_MARK_MIB` is the same whole-mark device
+budget that the planner and runtime use (default 2048 MiB).
+
+`QWEN4_MOE_PREFIX_DRAFT=on` is the experimental, default-off exact warm
+prefix option (`--qwen4-moe-prefix-draft` on plan and serve). It requires
+`SPECULATOR=dflash2`, one RTX coordinator, original BF16 core/head,
+non-BMS target KV and exact prefix restore. The first supported pair is
+`Qwen/Qwen4-35B-A3B-FP8@7e689cc8aa1658cac9c3186dacd502852f312385` and
+`RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55c9d0649a91eaf7d4514df15f6c5c95c8`
+in the trusted HF/SparkNest immutable blob cache; mutable local copies and
+other revisions are refused. Metadata and physical ring format must match
+the exact saved frontier, otherwise drafting restarts cold and the target
+mark remains exact. Marks use one combined owner; host retention charges
+two positional marks per conversation. No retained proposal or anchor is
+reused. Only CPU contracts are qualified so far; no throughput claim or
+default promotion.

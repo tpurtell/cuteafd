@@ -4,8 +4,8 @@ use super::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxSelectionPolic
 use crate::shared::experts::{
     exl3::{
         execution::{
-            Exl3Epilogue, Exl3Modules, Exl3Execution, Exl3InputFormat, Exl3ReductionPlan, Exl3RowPolicy,
-            Exl3Workspace,
+            Exl3Epilogue, Exl3Modules, Exl3Execution, Exl3InputFormat, Exl3Prefill, Exl3ReductionPlan,
+            Exl3RowPolicy, Exl3Workspace,
         },
         Exl3Weights,
     },
@@ -34,6 +34,7 @@ pub(crate) struct Exl3Tp2<'a> {
     selection: RtxSelectionPolicy,
     reduction_plan: Option<Exl3ReductionPlan>,
     package: PathBuf,
+    prefill: Exl3Prefill,
     max_rows: usize,
     workspace_bytes: usize,
     executions: Option<DeviceOwner<'a, Vec<Exl3Execution<'a>>>>,
@@ -51,6 +52,7 @@ pub(crate) struct Exl3Tp2Weights<'a> {
     row_policy: Exl3RowPolicy,
     selection: RtxSelectionPolicy,
     package: PathBuf,
+    prefill: Exl3Prefill,
     max_rows: usize,
     workspace_bytes: usize,
     weights: Rc<DeviceOwner<'a, Rc<Vec<Exl3Weights<'a>>>>>,
@@ -99,7 +101,8 @@ impl<'a> Exl3Tp2Weights<'a> {
         })?;
         Ok(Self { device, rank: 0, shard: RtxShard::Whole,
             layers: vec![catalog.routed_experts().layers + stage], geometry, row_policy, selection,
-            package: package.to_owned(), max_rows, workspace_bytes, weights: Rc::new(weights) })
+            package: package.to_owned(), prefill: Exl3Prefill::A16, max_rows, workspace_bytes,
+            weights: Rc::new(weights) })
     }
     /// Bind all draft stages on one rank to one serialized EXL3 execution workspace.
     /// Each stage's immutable planes live in its admitted view of the enclosing draft arena.
@@ -114,9 +117,10 @@ impl<'a> Exl3Tp2Weights<'a> {
         // member count never crosses reduction buckets (e.g. m80 -> m256 at 11 -> 12).
         let selection = RtxSelectionPolicy::FixedCapacity;
         let shard = if ranks == 1 { RtxShard::Whole } else { RtxShard::Tp2 { rank: rank as u8 } };
-        validate_shard_package(package, max_rows, row_policy, selection, geometry, u64::from(geometry.intermediate) / ranks as u64)?;
+        validate_shard_package(package, max_rows, row_policy, selection, geometry,
+            u64::from(geometry.intermediate) / ranks as u64, Exl3Prefill::A16)?;
         let workspace_bytes = Exl3Tp2::workspace_bytes_for_selection(package, geometry.hidden as usize,
-            max_rows, row_policy, selection, Exl3Tp2::input_format_for(geometry))?;
+            max_rows, row_policy, selection, Exl3Tp2::input_format_for(geometry), Exl3Prefill::A16)?;
         let weights = device.own(|| {
             let mut weights = Vec::with_capacity(regions.len());
             for (stage, region) in regions.iter().enumerate() {
@@ -127,14 +131,15 @@ impl<'a> Exl3Tp2Weights<'a> {
             Ok(Rc::new(weights))
         })?;
         Ok(Self { device, rank: rank as u8, shard, layers: (0..regions.len()).collect(), geometry, row_policy,
-            selection, package: package.to_owned(), max_rows, workspace_bytes, weights: Rc::new(weights) })
+            selection, package: package.to_owned(), prefill: Exl3Prefill::A16, max_rows, workspace_bytes,
+            weights: Rc::new(weights) })
     }
 
     /// The same resident weights admitted at another row capacity: lanes built
     /// from it select packages, workspace and output at `max_rows`.
     pub(crate) fn with_max_rows(&self, max_rows: usize) -> Result<Self> {
         let workspace_bytes = Exl3Tp2::workspace_bytes_for_selection(&self.package, self.geometry.hidden as usize,
-            max_rows, self.row_policy, self.selection, Exl3Tp2::input_format_for(self.geometry))?;
+            max_rows, self.row_policy, self.selection, Exl3Tp2::input_format_for(self.geometry), self.prefill)?;
         Ok(Self { max_rows, workspace_bytes, ..self.clone() })
     }
     pub(crate) fn execution_with_modules(&self, modules: Option<Vec<Exl3Modules<'a>>>) -> Result<Exl3Tp2<'a>> {
@@ -157,6 +162,7 @@ impl<'a> Exl3Tp2Weights<'a> {
                 &self.package,
                 self.max_rows,
                 self.row_policy,
+                self.prefill,
             )?)?),
         };
         let mut lane = Exl3Tp2 {
@@ -170,6 +176,7 @@ impl<'a> Exl3Tp2Weights<'a> {
             selection: self.selection,
             reduction_plan,
             package: self.package.clone(),
+            prefill: self.prefill,
             max_rows: self.max_rows,
             workspace_bytes: self.workspace_bytes,
             executions: None,
@@ -196,12 +203,14 @@ fn load_layer_pairs<T, W>(
     Ok(ranks)
 }
 
-fn directories(package: &Path, max_rows: usize, row_policy: Exl3RowPolicy) -> Result<Vec<PathBuf>> {
+fn directories(package: &Path, max_rows: usize, row_policy: Exl3RowPolicy, prefill: Exl3Prefill)
+    -> Result<Vec<PathBuf>> {
     selected_directories(
         package,
         max_rows,
         row_policy,
         RtxSelectionPolicy::CanonicalDecode,
+        prefill,
     )
 }
 
@@ -232,29 +241,32 @@ fn selected_directories(
     max_rows: usize,
     row_policy: Exl3RowPolicy,
     selection: RtxSelectionPolicy,
+    prefill: Exl3Prefill,
 ) -> Result<Vec<PathBuf>> {
     Ok(selected_capacities(max_rows, row_policy, selection)?
         .into_iter()
-        .map(|capacity| package.join(format!("m{capacity}")))
+        .map(|capacity| prefill.directory(package, capacity))
         .collect())
 }
 
 fn validate_whole_package(package: &Path, rows: usize, policy: Exl3RowPolicy,
     selection: RtxSelectionPolicy, geometry: ExpertGeometry) -> Result<()> {
-    validate_shard_package(package, rows, policy, selection, geometry, geometry.intermediate as u64)
+    validate_shard_package(package, rows, policy, selection, geometry, geometry.intermediate as u64, Exl3Prefill::A16)
 }
 
 fn validate_shard_package(package: &Path, rows: usize, policy: Exl3RowPolicy,
-    selection: RtxSelectionPolicy, geometry: ExpertGeometry, intermediate: u64) -> Result<()> {
+    selection: RtxSelectionPolicy, geometry: ExpertGeometry, intermediate: u64, prefill: Exl3Prefill) -> Result<()> {
     let package_name = package.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("");
     let expected_codebook = [cuteafd_loader::Exl3Codebook::Mul1, cuteafd_loader::Exl3Codebook::Fitq].into_iter()
         .find(|codebook| package_name.ends_with(codebook.package_suffix()))
         .unwrap_or(cuteafd_loader::Exl3Codebook::Mcg);
-    for path in selected_directories(package, rows, policy, selection)? {
+    for (path, capacity) in selected_directories(package, rows, policy, selection, prefill)?.into_iter()
+        .zip(selected_capacities(rows, policy, selection)?) {
         let meta: serde_json::Value = serde_json::from_slice(
             &crate::shared::experts::exl3::read_export_manifest_bytes(&path, Some(expected_codebook))?
         )?;
         expected_codebook.check_aot_manifest(&meta)?;
+        prefill.check_export(capacity, &meta).with_context(|| path.display().to_string())?;
         ensure!(meta["hidden"].as_u64() == Some(geometry.hidden as u64)
             && meta["intermediate"].as_u64() == Some(intermediate)
             && meta["experts"].as_u64() == Some(geometry.experts as u64)
@@ -297,8 +309,9 @@ impl<'a> Exl3Tp2<'a> {
         package: &Path,
         hidden: usize,
         max_rows: usize,
+        prefill: Exl3Prefill,
     ) -> Result<usize> {
-        Self::workspace_bytes_for_policy(package, hidden, max_rows, Exl3RowPolicy::active())
+        Self::workspace_bytes_for_policy(package, hidden, max_rows, Exl3RowPolicy::active(), prefill)
     }
 
     fn workspace_bytes_for_policy(
@@ -306,6 +319,7 @@ impl<'a> Exl3Tp2<'a> {
         hidden: usize,
         max_rows: usize,
         row_policy: Exl3RowPolicy,
+        prefill: Exl3Prefill,
     ) -> Result<usize> {
         Self::workspace_bytes_for_selection(
             package,
@@ -314,6 +328,7 @@ impl<'a> Exl3Tp2<'a> {
             row_policy,
             RtxSelectionPolicy::CanonicalDecode,
             Self::input_format_for(expert_geometry()),
+            prefill,
         )
     }
 
@@ -324,29 +339,29 @@ impl<'a> Exl3Tp2<'a> {
         row_policy: Exl3RowPolicy,
         selection: RtxSelectionPolicy,
         format: Exl3InputFormat,
+        prefill: Exl3Prefill,
     ) -> Result<usize> {
-        let sizes = Self::allocation_sizes_for_selection(package, hidden, max_rows, row_policy, selection, format)?;
+        let sizes = Self::allocation_sizes_for_selection(package, hidden, max_rows, row_policy, selection, format,
+            prefill)?;
         sizes[0].checked_add(sizes[1]).context("EXL3 TP2 workspace overflow")
     }
 
+    /// Shared max-sized scratch (FITQ WS A8 prefill exports included, each with its
+    /// private zeroed accumulator), then the FP32 token output.
     pub(crate) fn allocation_sizes_for_selection(package: &Path, hidden: usize, max_rows: usize,
-        row_policy: Exl3RowPolicy, selection: RtxSelectionPolicy, format: Exl3InputFormat) -> Result<[usize; 2]> {
-        let paths = selected_directories(package, max_rows, row_policy, selection)?;
-        for path in &paths {
+        row_policy: Exl3RowPolicy, selection: RtxSelectionPolicy, format: Exl3InputFormat,
+        prefill: Exl3Prefill) -> Result<[usize; 2]> {
+        let paths = selected_directories(package, max_rows, row_policy, selection, prefill)?;
+        for (path, capacity) in paths.iter().zip(selected_capacities(max_rows, row_policy, selection)?) {
             let metadata = path.join("v41_exl3.json");
             let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&metadata)
                 .with_context(|| format!("read EXL3 TP2 workspace metadata {}", metadata.display()))?)
                 .with_context(|| format!("parse EXL3 TP2 workspace metadata {}", metadata.display()))?;
-            ensure!(
-                manifest["hidden"].as_u64() == Some(hidden as u64)
-                    && manifest["capacity"].as_u64()
-                        == path
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .and_then(|s| s.strip_prefix('m'))
-                            .and_then(|s| s.parse().ok()),
-                "EXL3 TP2 manifest geometry/capacity mismatch"
-            );
+            ensure!(manifest["hidden"].as_u64() == Some(hidden as u64)
+                && manifest["capacity"].as_u64() == Some(u64::from(capacity)),
+                "EXL3 TP2 manifest geometry/capacity mismatch");
+            prefill.check_export(capacity, &manifest)
+                .with_context(|| format!("EXL3 TP2 workspace metadata {}", metadata.display()))?;
         }
         if selection == RtxSelectionPolicy::CanonicalDecode {
             Exl3ReductionPlan::new(&paths)?;
@@ -410,7 +425,7 @@ impl<'a> Exl3Tp2<'a> {
         selection: RtxSelectionPolicy,
     ) -> Result<[Self; 2]> {
         let owners = Self::load_pair_weights(
-            devices, catalog, geometry, packages, layers, max_rows, budgets, selection,
+            devices, catalog, geometry, packages, layers, max_rows, budgets, selection, Exl3Prefill::A16,
         )?;
         Ok([owners[0].execution()?, owners[1].execution()?])
     }
@@ -424,8 +439,9 @@ impl<'a> Exl3Tp2<'a> {
         max_rows: usize,
         budgets: [usize; 2],
         selection: RtxSelectionPolicy,
+        prefill: Exl3Prefill,
     ) -> Result<[Exl3Tp2Weights<'a>; 2]> {
-        Self::pair_weights(devices, catalog, geometry, packages, layers, max_rows, budgets, selection, None)
+        Self::pair_weights(devices, catalog, geometry, packages, layers, max_rows, budgets, selection, prefill, None)
     }
 
     /// As `load_pair_weights`, but publishing halves a committed push group
@@ -440,9 +456,11 @@ impl<'a> Exl3Tp2<'a> {
         max_rows: usize,
         budgets: [usize; 2],
         selection: RtxSelectionPolicy,
+        prefill: Exl3Prefill,
         pushed: [Vec<Exl3Weights<'a>>; 2],
     ) -> Result<[Exl3Tp2Weights<'a>; 2]> {
-        Self::pair_weights(devices, catalog, geometry, packages, layers, max_rows, budgets, selection, Some(pushed))
+        Self::pair_weights(devices, catalog, geometry, packages, layers, max_rows, budgets, selection, prefill,
+            Some(pushed))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -455,6 +473,7 @@ impl<'a> Exl3Tp2<'a> {
         max_rows: usize,
         budgets: [usize; 2],
         selection: RtxSelectionPolicy,
+        prefill: Exl3Prefill,
         pushed: Option<[Vec<Exl3Weights<'a>>; 2]>,
     ) -> Result<[Exl3Tp2Weights<'a>; 2]> {
         let started = std::time::Instant::now();
@@ -480,6 +499,7 @@ impl<'a> Exl3Tp2<'a> {
                 row_policy,
                 selection,
                 Self::input_format_for(geometry),
+                prefill,
             )?,
             Self::workspace_bytes_for_selection(
                 packages[1],
@@ -488,6 +508,7 @@ impl<'a> Exl3Tp2<'a> {
                 row_policy,
                 selection,
                 Self::input_format_for(geometry),
+                prefill,
             )?,
         ];
         let mut remaining = [0; 2];
@@ -519,6 +540,7 @@ impl<'a> Exl3Tp2<'a> {
             row_policy,
             selection,
             package: packages[rank].to_path_buf(),
+            prefill,
             max_rows,
             workspace_bytes: workspace_bytes[rank],
             weights: Rc::new(weights),
@@ -608,13 +630,14 @@ impl<'a> Exl3Tp2<'a> {
         -> Result<Vec<Exl3Modules<'a>>> {
         let policy = Exl3RowPolicy::for_geometry(geometry);
         ensure!(geometry.intermediate % 2 == 0, "EXL3 TP2 intermediate is odd");
-        validate_shard_package(package, rows, policy, selection, geometry, u64::from(geometry.intermediate / 2))?;
+        validate_shard_package(package, rows, policy, selection, geometry, u64::from(geometry.intermediate / 2),
+            Exl3Prefill::A16)?;
         Self::preload_selected_modules(device, package, rows, policy, selection, Self::input_format_for(geometry))
     }
 
     fn preload_selected_modules(device: Device<'a>, package: &Path, rows: usize,
         policy: Exl3RowPolicy, selection: RtxSelectionPolicy, format: Exl3InputFormat) -> Result<Vec<Exl3Modules<'a>>> {
-        device.run(|| selected_directories(package, rows, policy, selection)?.iter().map(|path| {
+        device.run(|| selected_directories(package, rows, policy, selection, Exl3Prefill::A16)?.iter().map(|path| {
             // SAFETY: sealed modules remain retained until their execution owners retire.
             unsafe { Exl3Modules::load(device.library, path, format) }
         }).collect())
@@ -633,7 +656,7 @@ impl<'a> Exl3Tp2<'a> {
         let policy = Exl3RowPolicy::for_geometry(geometry);
         validate_whole_package(package, max_rows, policy, selection, geometry)?;
         Self::workspace_bytes_for_selection(package, geometry.hidden as usize,
-            max_rows, policy, selection, Self::input_format_for(geometry))
+            max_rows, policy, selection, Self::input_format_for(geometry), Exl3Prefill::A16)
     }
 
     /// Named physical requests for callers which reconcile each allocation.
@@ -641,7 +664,7 @@ impl<'a> Exl3Tp2<'a> {
         selection: RtxSelectionPolicy) -> Result<Vec<(String, usize)>> {
         use cuteafd_loader::serving_capacity::Exl3WorkspaceLayout;
         let policy = Exl3RowPolicy::for_geometry(geometry);
-        let directories = selected_directories(package, rows, policy, selection)?;
+        let directories = selected_directories(package, rows, policy, selection, Exl3Prefill::A16)?;
         let manifests = directories.iter().map(|path| -> Result<serde_json::Value> {
             Ok(serde_json::from_slice(&crate::shared::experts::exl3::read_export_manifest_bytes(path, None)?)?)
         }).collect::<Result<Vec<_>>>()?;
@@ -687,7 +710,8 @@ impl<'a> Exl3Tp2<'a> {
         let geometry = expert_geometry();
         let row_policy = Exl3RowPolicy::for_geometry(geometry);
         let workspace_bytes = Self::workspace_bytes_for_selection(package,
-            geometry.hidden as usize, max_rows, row_policy, selection, Self::input_format_for(geometry))?;
+            geometry.hidden as usize, max_rows, row_policy, selection, Self::input_format_for(geometry),
+            Exl3Prefill::A16)?;
         validate_whole_package(package, max_rows, row_policy, selection, geometry)?;
         let plans = layers.iter().map(|&layer| Exl3Weights::plan(catalog,
             ExpertLayer::BackboneFull { layer })).collect::<Result<Vec<_>>>()?;
@@ -726,8 +750,8 @@ impl<'a> Exl3Tp2<'a> {
             Ok(Rc::new(weights))
         })?;
         Ok(Exl3Tp2Weights { device, rank: 0, shard: RtxShard::Whole, layers, geometry,
-            row_policy, selection, package: package.to_path_buf(), max_rows, workspace_bytes,
-            weights: Rc::new(weights) })
+            row_policy, selection, package: package.to_path_buf(), prefill: Exl3Prefill::A16, max_rows,
+            workspace_bytes, weights: Rc::new(weights) })
     }
 
     fn initialize_lane(&mut self, modules: Option<Vec<Exl3Modules<'a>>>) -> Result<()> {
@@ -741,6 +765,7 @@ impl<'a> Exl3Tp2<'a> {
             self.max_rows,
             self.row_policy,
             self.selection,
+            self.prefill,
         )?;
         self.executions = Some(self.device.own(|| {
             let arena = match &serial {
@@ -805,6 +830,7 @@ impl<'a> Exl3Tp2<'a> {
             row_policy: self.row_policy,
             selection: self.selection,
             package: self.package.clone(),
+            prefill: self.prefill,
             max_rows: self.max_rows,
             workspace_bytes: self.workspace_bytes,
             weights: self.weights.clone(),
@@ -1060,7 +1086,7 @@ mod tests {
                 let validate = |meta: &serde_json::Value| -> Result<()> {
                     std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(meta)?)?;
                     validate_shard_package(temp.path(), 1, Exl3RowPolicy::for_geometry(geometry),
-                        RtxSelectionPolicy::FirstCapacity, geometry, u64::from(intermediate))
+                        RtxSelectionPolicy::FirstCapacity, geometry, u64::from(intermediate), Exl3Prefill::A16)
                 };
                 assert_eq!(validate(&meta).is_ok(), activation == "silu");
                 meta["activation"] = activation.into();
@@ -1121,7 +1147,7 @@ mod tests {
         let validate = |meta: &serde_json::Value| -> Result<()> {
             std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(meta)?)?;
             validate_shard_package(temp.path(), 1, Exl3RowPolicy::for_geometry(geometry),
-                RtxSelectionPolicy::FirstCapacity, geometry, u64::from(geometry.intermediate / 2))
+                RtxSelectionPolicy::FirstCapacity, geometry, u64::from(geometry.intermediate / 2), Exl3Prefill::A16)
         };
         validate(&good)?;
         for (key, value) in [("hidden", serde_json::json!(7168)), ("intermediate", serde_json::json!(3072)),
@@ -1202,18 +1228,13 @@ mod tests {
             )?;
         }
         assert!(
-            Exl3Tp2::workspace_bytes_for_policy(root.path(), 8, 16, Exl3RowPolicy::Nearest)
+            Exl3Tp2::workspace_bytes_for_policy(root.path(), 8, 16, Exl3RowPolicy::Nearest, Exl3Prefill::A16)
                 .is_err()
         );
         assert!(
-            Exl3Tp2::workspace_bytes_for_policy(root.path(), 8, 3, Exl3RowPolicy::Nearest).is_err()
+            Exl3Tp2::workspace_bytes_for_policy(root.path(), 8, 3, Exl3RowPolicy::Nearest, Exl3Prefill::A16).is_err()
         );
-        assert!(Exl3Tp2::workspace_bytes_for_policy(
-            root.path(),
-            8,
-            16,
-            Exl3RowPolicy::GlmFlashK64
-        )
+        assert!(Exl3Tp2::workspace_bytes_for_policy(root.path(), 8, 16, Exl3RowPolicy::GlmFlashK64, Exl3Prefill::A16)
         .is_err());
         let directory = root.path().join("m80");
         std::fs::create_dir_all(&directory)?;
@@ -1227,27 +1248,74 @@ mod tests {
             }))?,
         )?;
         for rows in [2, 3, 8, 16] {
-            assert!(Exl3Tp2::workspace_bytes_for_policy(
-                root.path(),
-                16,
-                rows,
-                Exl3RowPolicy::Nearest
-            )
+            assert!(Exl3Tp2::workspace_bytes_for_policy(root.path(), 16, rows, Exl3RowPolicy::Nearest, Exl3Prefill::A16)
             .is_err());
             assert_eq!(
-                Exl3Tp2::workspace_bytes_for_policy(root.path(), 8, rows, Exl3RowPolicy::Nearest)?,
+                Exl3Tp2::workspace_bytes_for_policy(root.path(), 8, rows, Exl3RowPolicy::Nearest, Exl3Prefill::A16)?,
                 2048 + 3 * (32 + 16) + (1 + 16 + 80) * 8 * 2 + rows * 8 * 4
             );
             assert_eq!(
-                Exl3Tp2::workspace_bytes_for_policy(
-                    root.path(),
-                    8,
-                    rows,
-                    Exl3RowPolicy::GlmFlashK64
-                )?,
+                Exl3Tp2::workspace_bytes_for_policy(root.path(), 8, rows, Exl3RowPolicy::GlmFlashK64, Exl3Prefill::A16)?,
                 2048 + 2 * (32 + 16) + (1 + 80) * 8 * 2 + rows * 8 * 4
             );
         }
+        Ok(())
+    }
+
+    /// FITQ_PREFILL=int8 (#491): prefill capacities size their `m<c>-a8` FITQ WS A8
+    /// siblings, each with its own zeroed fixed-point accumulator (never shared),
+    /// while decode/verify capacities keep the A16 exports; mislabeled exports fail.
+    #[test]
+    fn fitq_ws_a8_prefill_sizes_private_zeroed_accumulators_from_a8_siblings() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (hidden, rows, policy) = (8usize, 1024usize, Exl3RowPolicy::GlmFlashK64);
+        let capacities = policy.capacities(rows)?;
+        assert_eq!(capacities, [1, 80, 128, 256, 1024]);
+        let write = |directory: &str, capacity: u32, a8: bool, scratch: usize, workspace: usize| -> Result<()> {
+            let directory = root.path().join(directory);
+            std::fs::create_dir_all(&directory)?;
+            let mut manifest = serde_json::json!({
+                "capacity": capacity, "decode_capacity": capacity <= 128, "hidden": hidden, "tile": [64, 128, 64, 128],
+                "trellis_lut": {"bytes": 32}, "buffers": {
+                    "scratch": {"allocation": "scratch", "dtype": "f16", "bytes": scratch, "zero_on_create": false},
+                    "workspace": {"allocation": "workspace", "dtype": "torch.int32", "bytes": workspace, "zero_on_create": true}
+                }});
+            if a8 { manifest["activations"] = "a8".into(); }
+            Ok(std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&manifest)?)?)
+        };
+        for &capacity in &capacities {
+            let c = capacity as usize;
+            write(&format!("m{capacity}"), capacity, false, 1000 * c, 64)?;
+            if capacity > Exl3Prefill::DECODE_ROWS { write(&format!("m{capacity}-a8"), capacity, true, 100 * c, 40 * c)?; }
+        }
+        let size = |prefill| Exl3Tp2::workspace_bytes_for_policy(root.path(), hidden, rows, policy, prefill);
+        let (private, wire, output) = (|zeroed: usize| 32 + zeroed, |c: usize| c * hidden * 2, rows * hidden * 4);
+        let a16 = 1000 * 1024 + capacities.iter().map(|&c| private(64) + wire(c as usize)).sum::<usize>() + output;
+        assert_eq!(size(Exl3Prefill::A16)?, a16);
+        // A8: the shared scratch is the widest decode export's (128 * 1000 > 1024 * 100), plus every
+        // prefill capacity's private zeroed accumulator.
+        let a8 = 1000 * 128 + capacities.iter().map(|&c| {
+            let c = c as usize;
+            private(if c > 128 { 40 * c } else { 64 }) + wire(c)
+        }).sum::<usize>() + output;
+        assert_eq!(size(Exl3Prefill::A8)?, a8);
+        let paths = directories(root.path(), rows, policy, Exl3Prefill::A8)?;
+        assert_eq!(paths.iter().map(|p| p.file_name().unwrap().to_str().unwrap().to_owned()).collect::<Vec<_>>(),
+            ["m1", "m80", "m128", "m256-a8", "m1024-a8"]);
+        // A decode export claiming A8, or an A8 sibling that is not one, refuses before allocation.
+        write("m128", 128, true, 1000 * 128, 64)?;
+        assert!(size(Exl3Prefill::A8).is_err() && size(Exl3Prefill::A16).is_err());
+        write("m128", 128, false, 1000 * 128, 64)?;
+        write("m1024-a8", 1024, false, 100 * 1024, 40 * 1024)?;
+        assert!(size(Exl3Prefill::A8).is_err());
+        assert_eq!(size(Exl3Prefill::A16)?, a16);
+        write("m1024", 1024, true, 1000 * 1024, 64)?;
+        assert!(size(Exl3Prefill::A16).is_err());
+        use cuteafd_loader::{plan::fitq_prefill::Policy, Exl3Codebook};
+        assert_eq!(Exl3Prefill::for_checkpoint(Policy::Int8, Exl3Codebook::Fitq), Exl3Prefill::A8);
+        assert_eq!(Exl3Prefill::for_checkpoint(Policy::Exact, Exl3Codebook::Fitq), Exl3Prefill::A16);
+        assert_eq!(Exl3Prefill::for_checkpoint(Policy::Int8, Exl3Codebook::Mcg), Exl3Prefill::A16);
+        assert_eq!(Exl3Prefill::for_checkpoint(Policy::Int8, Exl3Codebook::Mul1), Exl3Prefill::A16);
         Ok(())
     }
 
@@ -1255,7 +1323,7 @@ mod tests {
     fn shared_policy_selects_preloaded_tp2_capacities() -> Result<()> {
         for policy in [Exl3RowPolicy::Nearest, Exl3RowPolicy::GlmFlashK64] {
             for maximum in [1, 2, 8, 16, 17, 80, 256, 4096] {
-                let paths = directories(Path::new("rtx-tp2"), maximum, policy)?;
+                let paths = directories(Path::new("rtx-tp2"), maximum, policy, Exl3Prefill::A16)?;
                 let capacities = policy.capacities(maximum)?;
                 assert_eq!(paths.len(), capacities.len());
                 for live in 1..=maximum {
@@ -1299,7 +1367,7 @@ mod tests {
     #[test]
     fn capacity_paths_are_unique_at_exact_boundaries() {
         for rows in [1, 16, 80, 128, 256, 1024, 4096] {
-            let paths = directories(Path::new("rtx-tp2"), rows, Exl3RowPolicy::Nearest).unwrap();
+            let paths = directories(Path::new("rtx-tp2"), rows, Exl3RowPolicy::Nearest, Exl3Prefill::A16).unwrap();
             assert_eq!(
                 paths
                     .iter()

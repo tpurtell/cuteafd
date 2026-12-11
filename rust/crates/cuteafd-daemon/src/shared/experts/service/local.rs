@@ -469,6 +469,73 @@ fn spawn_classified_connection<D, F>(
     }
 }
 
+struct SettledRemoteEngramPush {
+    arena: Option<cuteafd_ffi::thp_arena::ThpHostArena>,
+    outcome: cuteafd_core::RemoteEngramAdmissionOutcome,
+    arena_bytes: usize,
+    delivered_bytes: u64,
+    passes_committed: usize,
+}
+
+/// Settles any requested SparkNest Remote Engram host-arena push prior to `ModelAdmissionResponse`
+/// ack across both empty-selection and expert-serving Spark workers, keeping outcome mapping and
+/// warning/rejection behavior identical across both worker paths (Review `#1729 Nit 1`).
+fn settle_remote_engram_push(
+    library: &NativeLibrary,
+    config: &NativeExpertServiceConfig,
+    stream: &mut std::net::TcpStream,
+    remote_engram: Option<cuteafd_transport::worker_selection::RemoteEngramSelection>,
+    worker_role: &'static str,
+) -> Result<SettledRemoteEngramPush> {
+    let Some(engram) = remote_engram.filter(|engram| engram.push_host_arena) else {
+        return Ok(SettledRemoteEngramPush {
+            arena: None,
+            outcome: cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested,
+            arena_bytes: 0,
+            delivered_bytes: 0,
+            passes_committed: 0,
+        });
+    };
+    // Settle the SparkNest push group AND convert to `ThpHostArena` BEFORE
+    // acknowledging `ModelAdmissionResponse` (Review #1714 (1)).
+    let pushed = super::push::catch_startup("Remote Engram host-arena push", || {
+        super::push::load_remote_engram_host_arena(library, config, engram, stream)
+    });
+    match pushed {
+        Ok(super::push::RemoteEngramPushOutcome::Accepted {
+            arena,
+            arena_bytes,
+            delivered_bytes,
+            passes_committed,
+        }) => Ok(SettledRemoteEngramPush {
+            arena: Some(arena),
+            outcome: cuteafd_core::RemoteEngramAdmissionOutcome::Accepted,
+            arena_bytes,
+            delivered_bytes,
+            passes_committed,
+        }),
+        Ok(super::push::RemoteEngramPushOutcome::Declined { reason }) => {
+            tracing::warn!(
+                rank = config.rank,
+                worker_role,
+                %reason,
+                "Spark worker Remote Engram host-arena push declined cleanly; continuing without prepopulated arena"
+            );
+            Ok(SettledRemoteEngramPush {
+                arena: None,
+                outcome: cuteafd_core::RemoteEngramAdmissionOutcome::Declined { reason },
+                arena_bytes: 0,
+                delivered_bytes: 0,
+                passes_committed: 0,
+            })
+        }
+        Err(error) => {
+            let _ = cuteafd_transport::worker_selection::reject_worker_selection(stream, &error);
+            Err(error)
+        }
+    }
+}
+
 fn run_empty_selection(
     listener: TcpListener,
     rank: usize,
@@ -860,58 +927,87 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             }
         };
         if selection.ranges().is_empty() {
-            let installed = (|| -> Result<_> {
-                let report = {
-                    library.release_sync_h2d_staging()?;
-                    let baseline = cuteafd_ffi::memory_ledger::snapshot();
-                    let baseline_rss_bytes = current_process_rss_bytes();
-                    let preweight_deltas = PreweightBaselineDeltas::between(
-                        &preweight_ledger,
+            let mut report = match (|| -> Result<cuteafd_core::ModelAdmissionResponse> {
+                library.release_sync_h2d_staging()?;
+                let baseline = cuteafd_ffi::memory_ledger::snapshot();
+                let baseline_rss_bytes = current_process_rss_bytes();
+                let preweight_deltas = PreweightBaselineDeltas::between(
+                    &preweight_ledger,
+                    &baseline,
+                    worker_device_id,
+                    preweight_rss_bytes,
+                    baseline_rss_bytes,
+                )?;
+                Ok(cuteafd_core::ModelAdmissionResponse {
+                    rank: u32::try_from(config.rank)?,
+                    resident_bytes: 0,
+                    slices: vec![],
+                    runtime: measured_worker_runtime(
+                        &library,
                         &baseline,
-                        worker_device_id,
-                        preweight_rss_bytes,
-                        baseline_rss_bytes,
-                    )?;
-                    Some(cuteafd_core::ModelAdmissionResponse { rank: u32::try_from(config.rank)?,
-                        resident_bytes: 0, slices: vec![], runtime: measured_worker_runtime(&library, &baseline, 0, &census, &config, None, worker_session_id, Some(preweight_deltas))?,
-                        mapped_ring_bytes: 0, host_exchange_bytes: 0, row_indices_bytes: 0 })
-                };
-                cuteafd_transport::worker_selection::InstalledModelAdmission::new(config.rank, selection, report)?
-                    .with_session_id(worker_session_id)
-            })();
-            let installed = match installed {
-                Ok(installed) => installed,
+                        0,
+                        &census,
+                        &config,
+                        None,
+                        worker_session_id,
+                        Some(preweight_deltas),
+                    )?,
+                    mapped_ring_bytes: 0,
+                    host_exchange_bytes: 0,
+                    row_indices_bytes: 0,
+                    remote_engram: cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested,
+                })
+            })() {
+                Ok(report) => report,
                 Err(error) => {
-                    let _ = cuteafd_transport::worker_selection::reject_worker_selection(&mut stream, &error);
+                    let _ = cuteafd_transport::worker_selection::reject_worker_selection(
+                        &mut stream,
+                        &error,
+                    );
                     return Err(error);
                 }
             };
-            let remote_engram = if let Some(engram) = installed
-                .selection()
-                .remote_engram()
-                .filter(|engram| engram.push_host_arena)
+            let settled_engram = settle_remote_engram_push(
+                &library,
+                &config,
+                &mut stream,
+                selection.remote_engram(),
+                "empty",
+            )?;
+            report.remote_engram = settled_engram.outcome;
+            let prepop_engram = settled_engram.arena;
+            let remote_engram_bytes = settled_engram.arena_bytes;
+            let remote_engram_delivered_bytes = settled_engram.delivered_bytes;
+            let remote_engram_passes = settled_engram.passes_committed;
+            let installed = match cuteafd_transport::worker_selection::InstalledModelAdmission::new(
+                config.rank,
+                selection,
+                Some(report),
+            )
+            .and_then(|installed| installed.with_session_id(worker_session_id))
             {
-                let pushed = super::push::catch_startup("Remote Engram host-arena push", || {
-                    super::push::load_remote_engram_host_arena(&library, &config, engram, &mut stream)
-                });
-                match pushed {
-                    Ok(arena) => Some(arena),
-                    Err(error) => {
-                        let _ = cuteafd_transport::worker_selection::reject_worker_selection(&mut stream, &error);
-                        return Err(error);
-                    }
+                Ok(installed) => installed,
+                Err(error) => {
+                    drop(prepop_engram);
+                    let _ = cuteafd_transport::worker_selection::reject_worker_selection(
+                        &mut stream,
+                        &error,
+                    );
+                    return Err(error);
                 }
-            } else {
-                None
             };
             installed.acknowledge(&mut stream)?;
-            tracing::info!(rank = config.rank, world = config.world, layer_ids = ?installed.selection().layers(),
-                layers = 0, resident_bytes = 0,
-                remote_engram_bytes = remote_engram.as_ref().map_or(0, |a| a.arena_bytes()),
-                remote_engram_delivered_bytes = remote_engram.as_ref().map_or(0, |a| a.delivered_bytes()),
-                remote_engram_passes = remote_engram.as_ref().map_or(0, |a| a.passes_committed()),
-                "native empty expert worker ready");
-            let prepop_engram = remote_engram.map(|arena| arena.into_thp_arena()).transpose()?;
+            tracing::info!(
+                rank = config.rank,
+                world = config.world,
+                layer_ids = ?installed.selection().layers(),
+                layers = 0,
+                resident_bytes = 0,
+                remote_engram_bytes,
+                remote_engram_delivered_bytes,
+                remote_engram_passes,
+                "native empty expert worker ready"
+            );
             let remote_arenas = Arc::new(
                 cuteafd_transport::remote_arena::SparkRemoteArenaHost::new(
                     config.rank,
@@ -1086,70 +1182,118 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         Some((ring_budget_log.used(), ring_budget_log.peak())),
     );
     census.sample("serve_owners_before_endpoint_rings", Some(&library))?;
-    let worker_selection = {
+    let (worker_selection, prepop_engram) = {
         if weights.layer_ids()? != selection.layers() {
             let error = anyhow::anyhow!("loaded worker layers do not match the solved selection");
             let _ = cuteafd_transport::worker_selection::reject_worker_selection(&mut stream, &error);
             return Err(error);
         }
-        let reported = (|| -> Result<_> {
-            let report = {
-                let model = selection.model().context("worker selection requires typed model admission")?;
-                weights.validate_ingress(&library, model)?;
-                let (resident_bytes, slices) = weights.loaded_residency(&library, config.compiled_capacity()?)?;
-                let mut runtime = measured_worker_runtime(&library, &baseline, resident_bytes, &census, &config, baseline_allocatable, worker_session_id, Some(preweight_deltas))?;
-                runtime.detail.load_transient = weights.load_inventory();
-                runtime.detail.allocations.extend(weights.retained_host_inventory()?);
-                tracing::info!(target: "cuteafd::spark_memory", rank = config.rank,
-                    record = %serde_json::to_string(&runtime)?, "Spark retained runtime inventory");
-                let host_exchange_bytes = exchange.ids.capacity().checked_mul(std::mem::size_of::<i32>())
-                    .and_then(|bytes| bytes.checked_add(exchange.routing.capacity().checked_mul(std::mem::size_of::<f32>())?))
-                    .and_then(|bytes| bytes.checked_add(exchange.partials.capacity()))
-                    .context("worker host exchange extent overflow")?;
-                Some(cuteafd_core::ModelAdmissionResponse { rank: u32::try_from(config.rank)?,
-                    resident_bytes, slices, runtime, mapped_ring_bytes: u64::try_from(model.ring_bytes(geometry)?)?,
-                    host_exchange_bytes: u64::try_from(host_exchange_bytes)?,
-                    row_indices_bytes: u64::try_from(row_indices.capacity().checked_mul(std::mem::size_of::<u32>())
-                        .context("worker row index extent overflow")?)? })
-            };
-            cuteafd_transport::worker_selection::InstalledModelAdmission::new(config.rank, selection, report)?
-                .with_session_id(worker_session_id)
-        })();
-        let installed = match reported {
-            Ok(installed) => installed,
+        let mut report = match (|| -> Result<cuteafd_core::ModelAdmissionResponse> {
+            let model = selection
+                .model()
+                .context("worker selection requires typed model admission")?;
+            weights.validate_ingress(&library, model)?;
+            let (resident_bytes, slices) =
+                weights.loaded_residency(&library, config.compiled_capacity()?)?;
+            let mut runtime = measured_worker_runtime(
+                &library,
+                &baseline,
+                resident_bytes,
+                &census,
+                &config,
+                baseline_allocatable,
+                worker_session_id,
+                Some(preweight_deltas),
+            )?;
+            runtime.detail.load_transient = weights.load_inventory();
+            runtime
+                .detail
+                .allocations
+                .extend(weights.retained_host_inventory()?);
+            tracing::info!(
+                target: "cuteafd::spark_memory",
+                rank = config.rank,
+                record = %serde_json::to_string(&runtime)?,
+                "Spark retained runtime inventory"
+            );
+            let host_exchange_bytes = exchange
+                .ids
+                .capacity()
+                .checked_mul(std::mem::size_of::<i32>())
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        exchange
+                            .routing
+                            .capacity()
+                            .checked_mul(std::mem::size_of::<f32>())?,
+                    )
+                })
+                .and_then(|bytes| bytes.checked_add(exchange.partials.capacity()))
+                .context("worker host exchange extent overflow")?;
+            Ok(cuteafd_core::ModelAdmissionResponse {
+                rank: u32::try_from(config.rank)?,
+                resident_bytes,
+                slices,
+                runtime,
+                mapped_ring_bytes: u64::try_from(model.ring_bytes(geometry)?)?,
+                host_exchange_bytes: u64::try_from(host_exchange_bytes)?,
+                row_indices_bytes: u64::try_from(
+                    row_indices
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<u32>())
+                        .context("worker row index extent overflow")?,
+                )?,
+                remote_engram: cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested,
+            })
+        })() {
+            Ok(report) => report,
             Err(error) => {
-                let _ = cuteafd_transport::worker_selection::reject_worker_selection(&mut stream, &error);
+                let _ =
+                    cuteafd_transport::worker_selection::reject_worker_selection(&mut stream, &error);
                 return Err(error);
             }
         };
-        let remote_engram = if let Some(engram) = installed
-            .selection()
-            .remote_engram()
-            .filter(|engram| engram.push_host_arena)
+        let settled_engram = settle_remote_engram_push(
+            &library,
+            &config,
+            &mut stream,
+            selection.remote_engram(),
+            "expert",
+        )?;
+        report.remote_engram = settled_engram.outcome;
+        let prepop_engram = settled_engram.arena;
+        let remote_engram_bytes = settled_engram.arena_bytes;
+        let remote_engram_delivered_bytes = settled_engram.delivered_bytes;
+        let remote_engram_passes = settled_engram.passes_committed;
+        let installed = match cuteafd_transport::worker_selection::InstalledModelAdmission::new(
+            config.rank,
+            selection,
+            Some(report),
+        )
+        .and_then(|installed| installed.with_session_id(worker_session_id))
         {
-            let pushed = super::push::catch_startup("Remote Engram host-arena push", || {
-                super::push::load_remote_engram_host_arena(&library, &config, engram, &mut stream)
-            });
-            match pushed {
-                Ok(arena) => Some(arena),
-                Err(error) => {
-                    let _ = cuteafd_transport::worker_selection::reject_worker_selection(&mut stream, &error);
-                    return Err(error);
-                }
+            Ok(installed) => installed,
+            Err(error) => {
+                drop(prepop_engram);
+                let _ =
+                    cuteafd_transport::worker_selection::reject_worker_selection(&mut stream, &error);
+                return Err(error);
             }
-        } else {
-            None
         };
         installed.acknowledge(&mut stream)?;
-        tracing::info!(rank = config.rank, world = config.world, layer_ids = ?weights.layer_ids()?, layers = weights.len(),
-            remote_engram_bytes = remote_engram.as_ref().map_or(0, |a| a.arena_bytes()),
-            remote_engram_delivered_bytes = remote_engram.as_ref().map_or(0, |a| a.delivered_bytes()),
-            remote_engram_passes = remote_engram.as_ref().map_or(0, |a| a.passes_committed()),
-            selection_digest = %installed.selection().digest()?, "coordinator-selected worker weights ready");
-        (installed, remote_engram)
+        tracing::info!(
+            rank = config.rank,
+            world = config.world,
+            layer_ids = ?weights.layer_ids()?,
+            layers = weights.len(),
+            remote_engram_bytes,
+            remote_engram_delivered_bytes,
+            remote_engram_passes,
+            selection_digest = %installed.selection().digest()?,
+            "coordinator-selected worker weights ready"
+        );
+        (installed, prepop_engram)
     };
-    let (worker_selection, remote_engram) = worker_selection;
-    let prepop_engram = remote_engram.map(|arena| arena.into_thp_arena()).transpose()?;
     let remote_arenas = Arc::new(
         cuteafd_transport::remote_arena::SparkRemoteArenaHost::new(
             config.rank,

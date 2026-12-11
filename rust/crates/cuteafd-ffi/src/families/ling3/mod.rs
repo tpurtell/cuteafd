@@ -6,10 +6,13 @@
 //! - Persistent quantized storage: `w_qkv_a [2176, 4096]` (`E4M3` + `[17, 32]` FP32 scales),
 //!   `w_uk [H, 512, 128]` (`E4M3` + `[H, 512, 2]` FP32 scales), and `w_uv [H, 128, 512]`
 //!   (`E4M3` + `[H, 128, 8]` FP32 scales) never expand into persistent dense BF16 caches.
-//! - Frozen L1b (`#514`) numerics: `mla_norm_round = "f32"`, `norm_eps = 1e-6`,
+//! - Frozen L1b (`#514`) + L8 (`#566`) numerics: `mla_norm_round = "f32"`, `norm_eps = 1e-6`,
 //!   `mrope_layout = "video_rope"` (`mrope_section = [8, 12, 12]`, signed `int64` `positions[rows, 3]`),
-//!   `rope_pairing = "interleaved"`, `rope_phase_round = "bf16"`, `mla_softmax_scale = "qk_head_dim"`
-//!   (`192^-0.5`), `mla_gate_input = "normed"`, `mla_gate_round = "bf16"` (`g_logits` BF16 `[rows, H]`).
+//!   `rope_pairing = "interleaved"`, `rope_phase_round = "bf16"` (runtime trailing `rope_mscale: f32`
+//!   validated finite normal in `[f32::MIN_POSITIVE, 4.0]`; `1.0` bit-identical to unscaled L1b,
+//!   YaRN 1M `attention_factor` ~ `1.1386294`), `mla_softmax_scale = "qk_head_dim"` (`192^-0.5`,
+//!   never modified by `rope_mscale`), `mla_gate_input = "normed"`, `mla_gate_round = "bf16"`
+//!   (`g_logits` BF16 `[rows, H]`).
 //! - All 8 KV cache formats (`bf16`, `fp8`, `i8:bf16`, `i8:i8`, `i4:bf16`, `i4:i8`, plus opt-in
 //!   BMS `i4m:bf16` / `i4m:i8`): BMS decode strictly capped at `<= 64` rows (refuses `DECODE_ROWS=128`);
 //!   rotated BMS (`i4mr*`) refused fail-closed.
@@ -43,6 +46,10 @@ pub const MAX_PREFILL_ROWS: usize = 4096;
 pub const MAX_CONTEXT: usize = 2_097_152;
 pub const MROPE_SECTION: [u64; 3] = [8, 12, 12];
 pub const NORM_EPS: f64 = 1.0e-6;
+/// Minimum accepted runtime `rope_mscale` scalar (`2^-126`), rejecting `0.0`, negative, and subnormals.
+pub const ROPE_MSCALE_MIN: f32 = f32::MIN_POSITIVE;
+/// Maximum accepted runtime `rope_mscale` scalar (caps YaRN cos/sin `attention_scaling`).
+pub const ROPE_MSCALE_MAX: f32 = 4.0;
 /// Per-16-row BMS block header size in bytes (4 block headers per 64-row page = 1088 bytes).
 pub const BMS_HEADER_BYTES: usize = 272;
 pub const BMS_PAGE_HEADER_BYTES: usize = (PAGE_ROWS / 16) * BMS_HEADER_BYTES;
@@ -67,6 +74,8 @@ pub enum LingMlaError {
         num_splits: usize,
         extend: bool,
     },
+    #[error("Ling MLA rope_mscale={rope_mscale} invalid (must be finite normal f32 in [{ROPE_MSCALE_MIN:e}, {ROPE_MSCALE_MAX}])")]
+    InvalidRopeMscale { rope_mscale: f32 },
     #[error("Ling Gated MLA native projection: {0}")]
     NativeProjection(#[from] native_attention::NativeProjectionError),
     #[error("Ling Gated MLA program: {0}")]
@@ -177,6 +186,18 @@ pub fn validate_kv_decode_rows(layout: MlaKvLayout, max_rows: usize) -> Result<(
     }
     if !matches!(max_rows, 64 | 128) {
         return Err(LingMlaError::Invalid("Ling MLA decode capacity must be 64 or 128"));
+    }
+    Ok(())
+}
+
+/// Fail-closed validation for the trailing `rope_mscale: f32` scalar on Ling MLA RoPE programs
+/// (`rank_norm_pack`, `bms_latent`, `q_absorb_fp8`).
+///
+/// Requires a finite normal float32 in `[ROPE_MSCALE_MIN, ROPE_MSCALE_MAX]` (`[2^-126, 4.0]`):
+/// rejects `0.0`, `-0.0`, negative values, subnormals, `NaN`, `+/-inf`, and values `> 4.0`.
+pub fn validate_rope_mscale(rope_mscale: f32) -> Result<()> {
+    if !rope_mscale.is_finite() || !(ROPE_MSCALE_MIN..=ROPE_MSCALE_MAX).contains(&rope_mscale) {
+        return Err(LingMlaError::InvalidRopeMscale { rope_mscale });
     }
     Ok(())
 }
@@ -616,6 +637,7 @@ impl RankNormPackLayout {
         if b.rows == 0 || b.rows > self.capacity || b.cache_pages == 0 || b.cache_pages > i32::MAX as usize {
             return Err(LingMlaError::Invalid("rank_norm_pack rows or cache_pages invalid"));
         }
+        validate_rope_mscale(b.rope_mscale)?;
         let cache_bytes = b
             .cache_pages
             .checked_mul(kv_page_stride_bytes(self.kv_layout))
@@ -652,6 +674,7 @@ impl RankNormPackLayout {
             });
         }
         validate_bms_writer_strides(b.staging_slot_stride, b.launch_rows_stride)?;
+        validate_rope_mscale(b.base.rope_mscale)?;
         let cache_bytes = b
             .base
             .cache_pages
@@ -714,6 +737,7 @@ fn validate_bms_writer_strides(staging_slot_stride: i64, launch_rows_stride: i64
 pub struct RankNormPackBatch {
     pub rows: usize,
     pub cache_pages: usize,
+    pub rope_mscale: f32,
     pub qkv_a: Buffer,
     pub q_norm: Buffer,
     pub kv_norm: Buffer,
@@ -771,6 +795,7 @@ fn rank_norm_pack_layout(spec: &ProgramSpec) -> Result<RankNormPackLayout> {
         || g["mrope_layout"].as_str() != Some("video_rope")
         || g["rope_pairing"].as_str() != Some("interleaved")
         || g["rope_phase_round"].as_str() != Some("bf16")
+        || g["rope_mscale"].as_str() != Some("runtime_float32")
         || g["kv_cache"].as_str() != Some(kv_cache_manifest_str(kv_layout))
         || g["kv_cache_tag"].as_str() != Some(kv_layout.program_tag())
         || g["record_bytes"].as_u64() != Some(kv_record_bytes(kv_layout) as u64)
@@ -785,11 +810,11 @@ fn rank_norm_pack_layout(spec: &ProgramSpec) -> Result<RankNormPackLayout> {
         validate_bms_geometry_fields(g, kv_layout, "rank_norm_pack")?;
         if g["staging_channels"].as_u64() != Some(BMS_STAGING_CHANNELS as u64)
             || g["staging_row_bytes"].as_u64() != Some((BMS_STAGING_CHANNELS * 2) as u64)
-            || spec.scalar_kinds != b"ill"
+            || spec.scalar_kinds != b"illf"
         {
             return Err(LingMlaError::Invalid("BMS rank_norm_pack scalar or staging ABI mismatch"));
         }
-    } else if spec.scalar_kinds != b"i" {
+    } else if spec.scalar_kinds != b"if" {
         return Err(LingMlaError::Invalid("rank_norm_pack scalar ABI mismatch"));
     }
     let layout = RankNormPackLayout {
@@ -815,9 +840,10 @@ pub fn validate_rank_norm_pack_entry(
             ("rows", "int32"),
             ("staging_slot_stride", "int64"),
             ("launch_rows_stride", "int64"),
+            ("rope_mscale", "float32"),
         ]
     } else {
-        &[("rows", "int32")]
+        &[("rows", "int32"), ("rope_mscale", "float32")]
     };
     validate_scalar_entries(entry, "mla_rank_norm_pack", scalars)?;
     let names = layout.expected_pointers();
@@ -854,8 +880,11 @@ impl<'a> LingMlaRankNormPack<'a> {
         }
         let items = self.layout.validate_non_bms_batch(b)?;
         unsafe {
-            self.program
-                .launch(&items.map(|(buf, _)| buf.ptr), &[Scalar::I32(b.rows as i32)], stream)?;
+            self.program.launch(
+                &items.map(|(buf, _)| buf.ptr),
+                &[Scalar::I32(b.rows as i32), Scalar::F32(b.rope_mscale)],
+                stream,
+            )?;
         }
         Ok(())
     }
@@ -876,7 +905,11 @@ impl<'a> LingMlaRankNormPack<'a> {
         let mut ptrs: Vec<*mut c_void> = items.iter().map(|(buf, _)| buf.ptr).collect();
         ptrs.push(live_ptr);
         unsafe {
-            self.program.launch(&ptrs, &[Scalar::I32(b.rows as i32)], stream)?;
+            self.program.launch(
+                &ptrs,
+                &[Scalar::I32(b.rows as i32), Scalar::F32(b.rope_mscale)],
+                stream,
+            )?;
         }
         Ok(())
     }
@@ -895,6 +928,7 @@ impl<'a> LingMlaRankNormPack<'a> {
                     Scalar::I32(b.base.rows as i32),
                     Scalar::I64(b.staging_slot_stride),
                     Scalar::I64(b.launch_rows_stride),
+                    Scalar::F32(b.base.rope_mscale),
                 ],
                 stream,
             )?;
@@ -924,6 +958,7 @@ impl<'a> LingMlaRankNormPack<'a> {
                     Scalar::I32(b.base.rows as i32),
                     Scalar::I64(b.staging_slot_stride),
                     Scalar::I64(b.launch_rows_stride),
+                    Scalar::F32(b.base.rope_mscale),
                 ],
                 stream,
             )?;
@@ -995,6 +1030,7 @@ impl BmsLatentLayout {
                 max_rows: b.rows,
             });
         }
+        validate_rope_mscale(b.rope_mscale)?;
         let items = [
             (b.qkv_a, b.rows * self.qkv_a_stride * 2),
             (b.q_norm, Q_LORA_RANK * 2),
@@ -1013,6 +1049,7 @@ impl BmsLatentLayout {
 #[derive(Debug, Clone, Copy)]
 pub struct BmsLatentBatch {
     pub rows: usize,
+    pub rope_mscale: f32,
     pub qkv_a: Buffer,
     pub q_norm: Buffer,
     pub kv_norm: Buffer,
@@ -1055,12 +1092,13 @@ fn bms_latent_layout(spec: &ProgramSpec) -> Result<BmsLatentLayout> {
         || g["mrope_layout"].as_str() != Some("video_rope")
         || g["rope_pairing"].as_str() != Some("interleaved")
         || g["rope_phase_round"].as_str() != Some("bf16")
+        || g["rope_mscale"].as_str() != Some("runtime_float32")
         || g["bms_version"].as_u64() != Some(BMS_PAGE_VERSION)
         || g["kv_bms_page_version"].as_u64() != Some(BMS_PAGE_VERSION)
         || g["page_rows"].as_u64() != Some(PAGE_ROWS as u64)
         || g["mode"].as_str() != Some("latent_prepass")
         || g["live_rows"].as_bool().unwrap_or(false) != live_rows
-        || spec.scalar_kinds != b"i"
+        || spec.scalar_kinds != b"if"
         || !spec.scratch.is_empty()
     {
         return Err(LingMlaError::Invalid("bms_latent geometry mismatch"));
@@ -1082,7 +1120,11 @@ pub fn validate_bms_latent_entry(
     entry: &serde_json::Value,
 ) -> Result<BmsLatentLayout> {
     let layout = bms_latent_layout(spec)?;
-    validate_scalar_entries(entry, "mla_bms_latent", &[("rows", "int32")])?;
+    validate_scalar_entries(
+        entry,
+        "mla_bms_latent",
+        &[("rows", "int32"), ("rope_mscale", "float32")],
+    )?;
     let names = layout.expected_pointers();
     let contract = layout.pointer_contract();
     validate_pointer_entries(entry, &names, &contract)?;
@@ -1120,8 +1162,11 @@ impl<'a> LingMlaBmsLatent<'a> {
         }
         let items = self.layout.validate_batch(b)?;
         unsafe {
-            self.program
-                .launch(&items.map(|(buf, _)| buf.ptr), &[Scalar::I32(b.rows as i32)], stream)?;
+            self.program.launch(
+                &items.map(|(buf, _)| buf.ptr),
+                &[Scalar::I32(b.rows as i32), Scalar::F32(b.rope_mscale)],
+                stream,
+            )?;
         }
         Ok(())
     }
@@ -1142,7 +1187,11 @@ impl<'a> LingMlaBmsLatent<'a> {
         let mut ptrs: Vec<*mut c_void> = items.iter().map(|(buf, _)| buf.ptr).collect();
         ptrs.push(live_ptr);
         unsafe {
-            self.program.launch(&ptrs, &[Scalar::I32(b.rows as i32)], stream)?;
+            self.program.launch(
+                &ptrs,
+                &[Scalar::I32(b.rows as i32), Scalar::F32(b.rope_mscale)],
+                stream,
+            )?;
         }
         Ok(())
     }
@@ -1580,6 +1629,7 @@ impl QAbsorbFp8Layout {
         if b.rows == 0 || b.rows > self.capacity {
             return Err(LingMlaError::Invalid("q_absorb_fp8 rows out of capacity"));
         }
+        validate_rope_mscale(b.rope_mscale)?;
         let h = self.heads;
         let items = [
             (b.q_raw, b.rows * h * QK_HEAD_DIM * 2),
@@ -1597,6 +1647,7 @@ impl QAbsorbFp8Layout {
 #[derive(Debug, Clone, Copy)]
 pub struct QAbsorbFp8Batch {
     pub rows: usize,
+    pub rope_mscale: f32,
     pub q_raw: Buffer,
     pub w_uk: Buffer,
     pub s_uk: Buffer,
@@ -1653,8 +1704,9 @@ fn q_absorb_fp8_layout(spec: &ProgramSpec) -> Result<QAbsorbFp8Layout> {
         || g["mrope_layout"].as_str() != Some("video_rope")
         || g["rope_pairing"].as_str() != Some("interleaved")
         || g["rope_phase_round"].as_str() != Some("bf16")
+        || g["rope_mscale"].as_str() != Some("runtime_float32")
         || g["live_rows"].as_bool().unwrap_or(false) != live_rows
-        || spec.scalar_kinds != b"i"
+        || spec.scalar_kinds != b"if"
         || !spec.scratch.is_empty()
     {
         return Err(LingMlaError::Invalid("q_absorb_fp8 geometry or weight_dtype mismatch"));
@@ -1677,7 +1729,11 @@ pub fn validate_q_absorb_fp8_entry(
     entry: &serde_json::Value,
 ) -> Result<QAbsorbFp8Layout> {
     let layout = q_absorb_fp8_layout(spec)?;
-    validate_scalar_entries(entry, "mla_q_absorb_fp8", &[("rows", "int32")])?;
+    validate_scalar_entries(
+        entry,
+        "mla_q_absorb_fp8",
+        &[("rows", "int32"), ("rope_mscale", "float32")],
+    )?;
     let names = layout.expected_pointers();
     let contract = layout.pointer_contract();
     validate_pointer_entries(entry, &names, &contract)?;
@@ -1718,8 +1774,11 @@ impl<'a> LingMlaQAbsorbFp8<'a> {
         }
         let items = self.layout.validate_batch(b)?;
         unsafe {
-            self.program
-                .launch(&items.map(|(buf, _)| buf.ptr), &[Scalar::I32(b.rows as i32)], stream)?;
+            self.program.launch(
+                &items.map(|(buf, _)| buf.ptr),
+                &[Scalar::I32(b.rows as i32), Scalar::F32(b.rope_mscale)],
+                stream,
+            )?;
         }
         Ok(())
     }
@@ -1740,7 +1799,11 @@ impl<'a> LingMlaQAbsorbFp8<'a> {
         let mut ptrs: Vec<*mut c_void> = items.iter().map(|(buf, _)| buf.ptr).collect();
         ptrs.push(live_ptr);
         unsafe {
-            self.program.launch(&ptrs, &[Scalar::I32(b.rows as i32)], stream)?;
+            self.program.launch(
+                &ptrs,
+                &[Scalar::I32(b.rows as i32), Scalar::F32(b.rope_mscale)],
+                stream,
+            )?;
         }
         Ok(())
     }

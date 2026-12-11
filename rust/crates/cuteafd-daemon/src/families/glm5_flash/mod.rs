@@ -2340,7 +2340,7 @@ impl Opened {
                     let exl3 = catalog.exl3().context("EXL3 inventory")?;
                     let package = crate::shared::experts::exl3::aot_layout_directory_for(&args.native_lib, exl3.decoder_tiers(), exl3.codebook(), "rtx-tp2");
                     tp2_workspace = [crate::shared::experts::rtx::exl3::Exl3Tp2::workspace_bytes_for(&package,
-                        self.cfg.hidden, args.expert_rows())? as u64; 2];
+                        self.cfg.hidden, args.expert_rows(), crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(args.fitq_prefill, exl3.codebook()))? as u64; 2];
                 }
             } else { expert_workspace = admission::expert_workspace(catalog, Some(&args.manifest), args.expert_rows() as u64, 1)?; }
         }
@@ -2869,7 +2869,8 @@ impl Opened {
                 let budgets = (0..2).map(|rank| {
                     let workspace = if let Some(manifest) = catalog.exl3() {
                         crate::shared::experts::rtx::exl3::Exl3Tp2::workspace_bytes_for(
-                            &tp2_package(manifest), self.cfg.hidden, args.expert_rows())?
+                            &tp2_package(manifest), self.cfg.hidden, args.expert_rows(),
+                            crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(args.fitq_prefill, manifest.codebook()))?
                     } else {
                         let tensors = catalog.fp8().context("FP8 TP2 tensors")?;
                         let package = args.fp8_package.clone().unwrap_or_else(||
@@ -3027,13 +3028,15 @@ impl Opened {
             } else if let Some(manifest) = catalog.exl3() {
                 let package = tp2_package(manifest);
                 let geometry = cuteafd_core::expert_geometry();
+                // FITQ_PREFILL=int8: prefill capacities bind the FITQ WS A8 exports (#491).
+                let prefill = crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(args.fitq_prefill, manifest.codebook());
                 Tp2Weights::Exl3(match pushed {
                     Some(pushed) => Exl3Tp2::pushed_pair_weights(devices, catalog, geometry, [&package; 2],
-                        tp2_layers.clone(), args.expert_rows(), budgets, RtxSelectionPolicy::CanonicalDecode,
+                        tp2_layers.clone(), args.expert_rows(), budgets, RtxSelectionPolicy::CanonicalDecode, prefill,
                         pushed.into_iter().map(PushedExperts::exl3).collect::<Result<Vec<_>>>()?.try_into()
                             .map_err(|_| anyhow::anyhow!("two committed EXL3 coordinator ranks required"))?)?,
                     None => Exl3Tp2::load_pair_weights(devices, catalog, geometry, [&package; 2],
-                        tp2_layers.clone(), args.expert_rows(), budgets, RtxSelectionPolicy::CanonicalDecode)?,
+                        tp2_layers.clone(), args.expert_rows(), budgets, RtxSelectionPolicy::CanonicalDecode, prefill)?,
                 })
             } else {
                 let tensors = catalog.fp8().context("FP8 TP2 tensors")?;

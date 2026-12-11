@@ -4,7 +4,9 @@
 Exports the complete Ling attention program inventory from ``b12x.integration.cuteafd.ling3_kda``
 and ``b12x.integration.cuteafd.ling3_mla`` (shared verbatim by the 9 target MLA layers and NextN
 MTP layer 72, plus TP1 64-head and TP2 32-head KDA/MLA configurations across all 8 KV cache
-formats including opt-in BMS ``i4m:bf16`` / ``i4m:i8``).
+formats including opt-in BMS ``i4m:bf16`` / ``i4m:i8``), plus the coordinator FFN glue
+(SwiGLU pointwise, hidden RMSNorm, F32 router logits) and the native FP8 dense and
+shared-expert projections.
 
 Design invariants:
 - Strictly additive and opt-in: never alters any existing family's program list, compile key,
@@ -68,25 +70,41 @@ HEAD_AGNOSTIC_MLA_OPS = frozenset({
     "mla_bms_seal_from",
 })
 
-# Ling-3.2-flash native block-128 E4M3 projection (N, K, output) shapes for KDA + MLA + MTP L72.
+# Ling-3.2-flash native block-128 E4M3 projection (N, K, output) shapes for KDA + MLA + MTP L72,
+# then the coordinator FFN projections (dense layers 0-3 SwiGLU 10240, shared expert SwiGLU 1280).
 # Every N and K is an exact multiple of 128 (qkv_a = concat(q_a [1536], pad64(kv_a [576])) = 2176).
+# FFN shapes are appended after the attention shapes so earlier programs keep their order.
+# Dense and shared gate/up are separate launches of one shape (separate checkpoint tensors).
 FP8_ATTENTION_SHAPES_BY_TP: dict[int, tuple[tuple[int, int, str], ...]] = {
     1: (
         (2176, 4096, "bf16"),   # MLA + MTP fused qkv_a (1536 + pad64(576))
         (4096, 8192, "bf16"),   # KDA o_proj & MLA/MTP dense
         (12288, 1536, "bf16"),  # MLA + MTP q_b (64 * 192)
-        (16384, 4096, "bf16"),  # KDA fused f|g
-        (24576, 4096, "bf16"),  # KDA fused q|k|v
+        (8192, 4096, "bf16"),   # KDA q, k, v, f and g members (the KDA core reads each as [rows, 8192])
+        (10240, 4096, "bf16"),  # dense FFN gate and up (layers 0-3)
+        (4096, 10240, "bf16"),  # dense FFN down
+        (1280, 4096, "bf16"),   # shared expert gate and up
+        (4096, 1280, "bf16"),   # shared expert down
     ),
     2: (
         (2176, 4096, "bf16"),   # MLA + MTP fused qkv_a (whole owner or HeadSplit)
-        (4096, 4096, "bf16"),   # KDA o_proj / MLA dense (BF16)
+        (4096, 4096, "bf16"),   # KDA o_proj / MLA dense (BF16); KDA q, k, v, f and g members (32 heads)
         (4096, 4096, "f32"),    # KDA o_proj / MLA dense TP2 F32 partial
         (6144, 1536, "bf16"),   # MLA TP2 HeadSplit q_b (32 * 192)
-        (8192, 4096, "bf16"),   # KDA TP2 fused f|g
-        (12288, 4096, "bf16"),  # KDA TP2 fused q|k|v
+        (5120, 4096, "bf16"),   # dense FFN TP2 gate and up halves
+        (4096, 5120, "f32"),    # dense FFN TP2 down F32 partial
+        (640, 4096, "bf16"),    # shared expert TP2 gate and up halves
+        (4096, 640, "f32"),     # shared expert TP2 down F32 partial
     ),
 }
+
+HIDDEN = 4096
+RMSNORM_EPS = 1e-6
+ROUTED_EXPERTS = 512
+SWIGLU_LIMIT = 10.0
+# Full-width (TP1) SwiGLU intermediates; TP2 owns one half of each.
+DENSE_INTER = 10240
+SHARED_INTER = 1280
 
 # BF16 KDA b_proj and MLA/MTP g_proj share the exact same (K=4096, N=heads) shape.
 BF16_HEAD_PROJECTION_SHAPES_BY_TP: dict[int, tuple[tuple[int, int], ...]] = {
@@ -481,6 +499,172 @@ def bf16_head_projection_programs(
     return entries
 
 
+def _with_live_twin(
+    entries: list,
+    family: str,
+    base: str,
+    op: str,
+    params: dict[str, Any],
+    factory: partial,
+    include_live: bool,
+) -> None:
+    """Append one exact row-agnostic entry and, when requested, its 128-row ``*_live`` twin."""
+    entries.append((family, base, op, params, factory))
+    if include_live:
+        entries.append((
+            family,
+            f"{base}_live",
+            op,
+            {**params, "max_rows": WIDE_DECODE_ROWS, "live_rows": True},
+            partial(factory.func, *factory.args, **{**factory.keywords, "live_rows": True}),
+        ))
+
+
+def compile_expert_input_quant_aot():
+    """Hidden BF16 rows -> the shared FP8 K32 expert wire (E4M3 + UE8M0 K32, row 4224 bytes).
+
+    The same MXFP8 row producer Muse exports (``export_b12x_muse_aot.py``): Spark FP8-K32 ingress
+    and RTX owners reading K32 wire rows take it. It runs at the host live row count outside
+    decode graphs, so it has no ``*_live`` twin.
+    """
+    from b12x.integration.cuteafd._common import AotProgram, Operand, Scalar
+    from b12x._lib.quant.mxfp8_rows import compile_mxfp8_rows_quant_aot
+    import torch
+
+    h = HIDDEN
+    compiled = compile_mxfp8_rows_quant_aot(size_k=h, expected_m=80, amax_floor=1e-4, wire_rows=True)
+    return AotProgram(
+        name="expert_input_quant", compiled=compiled,
+        operands=(Operand("source_ptr", torch.bfloat16, f"[rows,{h}]"),
+                  Operand("values_ptr", torch.uint32, f"[rows,{(h + h // 32) // 4}] (u8 [rows,{h + h // 32}])", "out"),
+                  Operand("scale_rows_ptr", torch.uint8, "values_ptr + H", "out"),
+                  Operand("scale_mma_ptr", torch.uint8, "unused", "in")),
+        scalars=(Scalar("m"), Scalar("grid_x")),
+        geometry={"hidden": h, "row_bytes": h + h // 32, "expected_m": 80, "amax_floor": 1e-4,
+                  "exact_row_cap": 2**31 - 1},
+        doc=compile_expert_input_quant_aot.__doc__,
+    )
+
+
+def coordinator_ffn_programs(
+    *,
+    tp: int = 1,
+    prefill_rows: int = PREFILL_ROWS,
+    include_live: bool = False,
+) -> list[tuple[str, str, str, dict[str, Any], partial]]:
+    """Return Ling coordinator FFN glue: SwiGLU pointwise, hidden RMSNorm and the F32 router.
+
+    Every program here is row-agnostic (one exact program serves m64, m128 and the prefill
+    capacity); the matching native FP8 gate/up/down projections come from
+    ``FP8_ATTENTION_SHAPES_BY_TP`` via ``append_ling3_native_fp8_projections``.
+
+    - ``swiglu_split_i{inter}``: dense layers 0-3 and the unclamped shared expert (layers 4-63 and
+      MTP), BF16 arithmetic: silu rounded to BF16, then the product rounded to BF16.
+    - ``post_silu_split_w{width}_c10``: shared expert on layers 64-71,
+      ``silu(gate).clamp(max=10) * up.clamp(-10, 10)`` in FP32 rounded once to BF16.
+    - ``rmsnorm_h4096``: HF RMSNorm, eps 1e-6, FP32 normalize, cast to BF16, then the BF16
+      weight product rounded to BF16 (replicated, identical at TP2).
+    - ``bf16_projection_k4096_n512_f32`` (+ ``_comp``): BF16 router weight with FP32 logits
+      (replicated, identical at TP2); ``_comp`` is the K16 compensated FP32 accumulation.
+    """
+    if tp not in (1, 2):
+        raise ValueError(f"Ling coordinator FFN tp must be 1 or 2, got {tp!r}")
+    validate_export_capacities(prefill_rows=prefill_rows)
+    import torch
+    from b12x.integration.cuteafd.native_dense import compile_swiglu_split_aot
+    from b12x.integration.cuteafd.pointwise import (
+        compile_affine_norm_aot,
+        compile_bf16_projection_aot,
+        compile_post_silu_split_aot,
+    )
+
+    family = FAMILY if tp == 1 else TP2_FAMILY
+    entries: list = []
+    for inter in (DENSE_INTER // tp, SHARED_INTER // tp):
+        _with_live_twin(
+            entries,
+            family,
+            f"swiglu_split_i{inter}",
+            "swiglu_split",
+            {"max_rows": prefill_rows, "inter": inter, "tp": tp},
+            partial(compile_swiglu_split_aot, inter=inter, live_rows=False),
+            include_live,
+        )
+    shared_width = SHARED_INTER // tp
+    _with_live_twin(
+        entries,
+        family,
+        f"post_silu_split_w{shared_width}_c{int(SWIGLU_LIMIT)}",
+        "post_silu_split",
+        {"max_rows": prefill_rows, "width": shared_width, "limit": SWIGLU_LIMIT, "tp": tp},
+        partial(compile_post_silu_split_aot, width=shared_width, limit=SWIGLU_LIMIT, live_rows=False),
+        include_live,
+    )
+    _with_live_twin(
+        entries,
+        family,
+        f"rmsnorm_h{HIDDEN}",
+        "rmsnorm",
+        {
+            "max_rows": prefill_rows,
+            "hidden": HIDDEN,
+            "eps": RMSNORM_EPS,
+            "round_normalized_before_weight": True,
+            "tp": tp,
+        },
+        partial(
+            compile_affine_norm_aot,
+            width=HIDDEN,
+            eps=RMSNORM_EPS,
+            input_dtype=torch.bfloat16,
+            parameter_dtype=torch.bfloat16,
+            round_normalized_before_weight=True,
+            live_rows=False,
+        ),
+        include_live,
+    )
+    for compensated in (False, True):
+        _with_live_twin(
+            entries,
+            family,
+            f"bf16_projection_k{HIDDEN}_n{ROUTED_EXPERTS}_f32" + ("_comp" if compensated else ""),
+            "bf16_projection",
+            {
+                "max_rows": prefill_rows,
+                "width": HIDDEN,
+                "outputs": ROUTED_EXPERTS,
+                "output_dtype": "float32",
+                "compensated": compensated,
+                "tp": tp,
+            },
+            partial(
+                compile_bf16_projection_aot,
+                width=HIDDEN,
+                outputs=ROUTED_EXPERTS,
+                output_dtype=torch.float32,
+                compensated=compensated,
+                live_rows=False,
+            ),
+            include_live,
+        )
+    return entries
+
+
+def expert_wire_programs(*, tp: int = 1, prefill_rows: int = PREFILL_ROWS) -> list[tuple[str, str, str, dict[str, Any], partial]]:
+    """Return the hidden-row FP8 K32 expert-wire quantizer (exact, no ``*_live`` twin)."""
+    if tp not in (1, 2):
+        raise ValueError(f"Ling expert wire tp must be 1 or 2, got {tp!r}")
+    validate_export_capacities(prefill_rows=prefill_rows)
+    family = FAMILY if tp == 1 else TP2_FAMILY
+    return [(
+        family,
+        "expert_input_quant",
+        "expert_input_quant",
+        {"max_rows": prefill_rows, "hidden": HIDDEN, "row_bytes": HIDDEN + HIDDEN // 32, "tp": tp},
+        partial(compile_expert_input_quant_aot),
+    )]
+
+
 def fp8_projection_shapes(tps: Sequence[int] = (1,)) -> tuple[tuple[int, int, str], ...]:
     """Deduplicated native block-128 E4M3 ``(N, K, output)`` shapes for requested TP worlds."""
     seen: set[tuple[int, int, str]] = set()
@@ -502,7 +686,7 @@ def append_ling3_native_fp8_projections(
     compile_fp8,
     prefill_rows: int = PREFILL_ROWS,
 ) -> list[str]:
-    """Append deduplicated native block-128 FP8 attention projections onto ``work``.
+    """Append deduplicated native block-128 FP8 attention and FFN projections onto ``work``.
 
     Exports ``m64``, ``m128``, and ``m{prefill_rows}`` (exact-row) under ``native_attention``
     without modifying any existing family's projection shapes or indices.
@@ -534,11 +718,12 @@ def programs(
     include_live: bool = False,
     include_shared_mla: bool = True,
     include_bf16_projections: bool = True,
+    include_ffn: bool = True,
     seq_ctas: int = DEFAULT_SEQ_CTAS,
     max_context: int = DEFAULT_MAX_CONTEXT,
     prefill_rows: int = PREFILL_ROWS,
 ) -> list[tuple[str, str, str, dict[str, Any], partial]]:
-    """Build deterministic Ling-3.2-flash KDA + Gated MLA worklist entries for ``tp`` (1 or 2)."""
+    """Build deterministic Ling-3.2-flash KDA + Gated MLA + coordinator FFN worklist entries for ``tp`` (1 or 2)."""
     if tp not in (1, 2):
         raise ValueError(f"Ling tp must be 1 or 2, got {tp!r}")
     heads = 64 // tp
@@ -568,6 +753,15 @@ def programs(
                 include_live=include_live,
             )
         )
+    if include_ffn:
+        entries.extend(
+            coordinator_ffn_programs(
+                tp=tp,
+                prefill_rows=prefill_rows,
+                include_live=include_live,
+            )
+        )
+        entries.extend(expert_wire_programs(tp=tp, prefill_rows=prefill_rows))
     return entries
 
 
@@ -612,6 +806,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-bf16-state", action="store_true", help="omit optional BF16 KDA state programs")
     parser.add_argument("--no-live", action="store_true", help="omit zero-waste *_live decode twins")
     parser.add_argument("--no-bf16-projections", action="store_true", help="omit BF16 b_proj/g_proj programs")
+    parser.add_argument("--no-ffn", action="store_true", help="omit coordinator SwiGLU/RMSNorm/router and expert-wire programs")
     parser.add_argument("--seq-ctas", type=int, default=DEFAULT_SEQ_CTAS)
     parser.add_argument("--prefill-rows", type=int, default=PREFILL_ROWS)
     parser.add_argument("--max-context", type=int, default=DEFAULT_MAX_CONTEXT)
@@ -661,6 +856,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             include_live=not args.no_live,
             include_shared_mla=(index == 0),
             include_bf16_projections=not args.no_bf16_projections,
+            include_ffn=not args.no_ffn,
             seq_ctas=args.seq_ctas,
             max_context=args.max_context,
             prefill_rows=args.prefill_rows,

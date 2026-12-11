@@ -607,19 +607,22 @@ mod tests {
                     assert_eq!(charged(bms, "kv bms launch rows"), Some(4096 * channels * 2));
                     assert_eq!(charged(bms, "prefill.bms_slots"), Some(4096 * 4));
                     assert_eq!(charged(bms, "decode.bms_slots"), Some(256));
+                    let expected_rht = (layout == GqaBmsKvLayout::I8I4mr).then_some(256);
+                    assert_eq!(charged(bms, cuteafd_core::RHT128_SIGN_TABLES_OWNER), expected_rht);
                     // Marks grow by exactly the open-page segment; every other K1 charge is unchanged.
                     let marks = |device| charged(device, "prefix.exact_mark_arena").unwrap();
                     assert_eq!(marks(bms) - marks(k1), 42 * 64 * channels * 2);
                     let added = ["kv bms open pages", "kv bms seal list", "kv bms launch rows", "prefill.bms_slots",
-                        "decode.bms_slots"];
+                        "decode.bms_slots", cuteafd_core::RHT128_SIGN_TABLES_OWNER];
                     let kept = |device: &DeviceCosts| device.reservations.iter()
                         .filter(|r| !added.contains(&r.name.as_str()) && !r.name.starts_with("prefix.exact_mark_arena"))
                         .cloned().collect::<Vec<_>>();
                     assert_eq!(kept(bms), kept(k1));
                     assert!(names(bms).iter().all(|name| !name.contains("other")));
                 }
+                let expected_extra = if layout == GqaBmsKvLayout::I8I4mr { 4 } else { 3 };
                 for (k1, bms) in k1.post_target_kv.iter().zip(&bms.post_target_kv) {
-                    assert_eq!(names(bms).len(), names(k1).len() + 3, "BMS owners live with the KV pages");
+                    assert_eq!(names(bms).len(), names(k1).len() + expected_extra, "BMS owners live with the KV pages");
                 }
             }
         }

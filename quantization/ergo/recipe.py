@@ -1,4 +1,8 @@
-"""Native Ergo BF16 tensor roles and scale-inclusive direct MC geometry."""
+"""Native Ergo BF16 tensor roles and scale-inclusive direct MC geometry.
+
+Kept from the legacy Ergo pipeline only for ``reply_ref.py --family ergo``; item #588 replaces
+it with an MCQ Ergo adapter and deletes the rest.
+"""
 from __future__ import annotations
 
 import argparse
@@ -8,8 +12,8 @@ from pathlib import Path
 import json
 import math
 
-from core_export import packed_specs
 from kimi_k3.uniform_k2.storage import atomic_json, read_header, sha256_file
+from mc_package import CODEBOOK_MULTIPLIERS
 
 
 SOURCE_REPO = "Amazon-FMR/Ergo-bf16"
@@ -20,6 +24,22 @@ CONFIG_SHA256 = "f57d7aae41634f1348aa973799d6309adbf6a3073ea2999b1618c805c86c243
 DOWN_GATE = "native-learned-post-expert-rms-v1"
 DOWN_SENSITIVITY = "native-down-inverse-rms-per-token-v1"
 LAYERS, EXPERTS, HIDDEN = 64, 256, 8192
+
+
+def packed_specs(module, geometry):
+    """EXL3 tensors of one dense packed matrix (moved from the deleted core_export.py)."""
+    inputs = geometry['in_features']
+    outputs = geometry['stored_out_features']
+    bits = geometry['bits']
+    if (type(bits) is not int or not 1 <= bits <= 8 or inputs <= 0 or inputs % 128
+            or outputs <= 0 or outputs % 128 or not 0 < geometry['out_features'] <= outputs):
+        raise ValueError('invalid dense core geometry')
+    codebook = geometry.get('codebook', 'mcg')
+    if codebook not in CODEBOOK_MULTIPLIERS:
+        raise ValueError(f'unknown EXL3 codebook: {codebook}')
+    return {module + '.trellis': ('I16', [inputs // 16, outputs // 16, bits * 16]),
+            module + '.suh': ('F16', [inputs]), module + '.svh': ('F16', [outputs]),
+            module + '.' + codebook: ('I32', [])}
 
 
 @dataclass(frozen=True)

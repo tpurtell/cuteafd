@@ -35,6 +35,13 @@ impl Regions {
         Ok(Self { buffers, devices })
     }
 
+    /// Fail unless `device` lies wholly inside registered allocations (adjacent ones may share it).
+    pub fn check(&self, device: DeviceRange) -> Result<()> {
+        let mut parts = Vec::new();
+        self.route_indices(HostRange { chunk: 0, offset: 0, bytes: device.bytes }, device, &mut parts)
+            .with_context(|| format!("device range {:#x}+{} bytes", device.addr, device.bytes))
+    }
+
     /// Append a complete copy, partitioned by allocation ownership. No CUDA work
     /// is submitted until every copy in the enclosing batch has validated.
     pub fn route(&self, host: HostRange, device: DeviceRange,

@@ -32,6 +32,10 @@ pub struct LayoutOptions {
     /// None sizes full-context KV for concurrency + 4, capped at min(32 GiB, 25% host RAM).
     /// Explicit bytes bypass both; Some(0) disables the host tier.
     pub host_cache_bytes: Option<u64>,
+    /// Retained-prefix host tier placement (`--host-cache-placement`, `HOST_CACHE_PLACEMENT`).
+    pub host_cache_placement: cuteafd_core::remote_arena::HostCachePlacementMode,
+    /// V4.1 Engram table placement (`--engram-placement`, `ENGRAM_PLACEMENT`).
+    pub engram_placement: cuteafd_core::remote_arena::EngramPlacementMode,
     /// Shared requested reply policy. Omission preserves Muse NVFP4/combined BF16.
     pub spark_reply_formats: cuteafd_core::spark_reply::SparkReplyFormats,
     /// None selects min(8 GiB, 5% host total) when a supported media tower is loaded.
@@ -50,8 +54,13 @@ pub struct LayoutOptions {
     pub force_gpu_embedding: bool,
     /// Explicit uniform Spark ceiling; zero selects per-host measured capacity.
     pub spark_bytes: u64,
-    /// Idle MemAvailable for each physical rank, in configured host order.
+    /// Idle MemAvailable (plus credited expert carveout when enabled) for each physical rank,
+    /// in configured host order.
     pub spark_rank_bytes: Vec<u64>,
+    /// Separate idle `(MemAvailable, carveout)` capacity parts per physical rank so Spark
+    /// leftover calculations cap carveout credit to routed-expert residency and never double-credit
+    /// explicit caps.
+    pub spark_rank_parts: Vec<(u64, u64)>,
     /// Runtime allocation ceiling, distinct from unified physical memory.
     pub spark_allocation_budget_bytes: Option<u64>,
     /// Two coordinator GPUs split attention heads (generic families) rather
@@ -133,6 +142,10 @@ pub struct LayoutOptions {
     /// Qwen4 MoE's external DFlash2 drafter (opt-in, one RTX, instead of native MTP), charged
     /// from its own config on the coordinator.
     pub qwen4_moe_drafter_snapshot: Option<std::path::PathBuf>,
+    /// Presence explicitly selects warm retained DFlash2 marks in a trusted HF cache.
+    pub qwen4_moe_warm_hf_home: Option<std::path::PathBuf>,
+    /// Resolved only by the QwenMoe recipe; reused by generic host reporting.
+    pub qwen4_moe_warm_admission: Option<crate::families::qwen4::draft_prefix::WarmAdmission>,
     /// Muse Spark's lossless partial-reply cutoff (`--expert-partial-bf16-max-rows`).
     pub muse_partial_bf16_max_rows: usize,
     pub kimi_draft_fp8: bool,
@@ -224,6 +237,11 @@ pub struct LayoutOptions {
     pub step5_kv: crate::serving_capacity::step5::Step5KvFormats,
     pub muse_kv: crate::families::muse_spark::cache::MuseKvFormats,
     pub ergo_kv: crate::families::ergo::cache::ErgoKvFormats,
+    /// Ergo's dSpark drafter (`SPECULATOR=dspark`), charged on the head rank.
+    pub ergo_drafter_snapshot: Option<std::path::PathBuf>,
+    pub ergo_draft_kv: cuteafd_core::GqaPlaneKvLayout,
+    /// `SPECULATOR_FP8=on`: FP8 drafter body projections.
+    pub ergo_draft_fp8: bool,
     pub inkling_swa_kv: cuteafd_core::GqaRowServingLayout,
     pub inkling_kv: cuteafd_core::GqaRowServingLayout,
     /// Plan the same Qwen prefill arithmetic that serving uses.
@@ -280,6 +298,30 @@ impl LayoutOptions {
 
     pub fn spark_capacities(&self, ranks: usize) -> Vec<u64> {
         (0..ranks).map(|rank| self.spark_capacity(rank)).collect()
+    }
+
+    /// Separate `(MemAvailable, carveout)` capacity for `rank`: explicit `SPARK_MEMORY_CAP` /
+    /// `spark_allocation_budget_bytes` / `spark_bytes` always yields `carveout = 0` (zero double
+    /// credit). Falls back to `(total, 0)` when a caller overrides `spark_rank_bytes` without
+    /// matching `spark_rank_parts`.
+    pub fn spark_capacity_part(&self, rank: usize) -> (u64, u64) {
+        if let Some(bytes) = self.spark_allocation_budget_bytes {
+            return (bytes, 0);
+        }
+        if self.spark_bytes > 0 {
+            return (self.spark_bytes, 0);
+        }
+        let total = self.spark_rank_bytes.get(rank).copied().unwrap_or(0);
+        if let Some(&(available, carveout)) = self.spark_rank_parts.get(rank) {
+            if available.saturating_add(carveout) == total {
+                return (available, carveout);
+            }
+        }
+        (total, 0)
+    }
+
+    pub fn spark_capacity_parts(&self, ranks: usize) -> Vec<(u64, u64)> {
+        (0..ranks).map(|rank| self.spark_capacity_part(rank)).collect()
     }
 
     pub fn apply_spark_capacities(&self, budgets: &mut [crate::placement::planner::Budget]) {
@@ -344,6 +386,8 @@ impl Default for LayoutOptions {
             expert_usage: false,
             minimax_split_wire: Some(crate::families::minimax_m3::execution::WirePrecision::DEFAULT),
             host_cache_bytes: None,
+            host_cache_placement: cuteafd_core::remote_arena::HostCachePlacementMode::Auto,
+            engram_placement: cuteafd_core::remote_arena::EngramPlacementMode::Auto,
             spark_reply_formats: cuteafd_core::spark_reply::requested(),
             media_cache_bytes: None,
             #[cfg(test)]
@@ -357,6 +401,7 @@ impl Default for LayoutOptions {
             force_gpu_embedding: false,
             spark_bytes: 0,
             spark_rank_bytes: crate::serving_capacity::spark_memory::serving_bytes(),
+            spark_rank_parts: crate::serving_capacity::spark_memory::serving_parts(),
             spark_allocation_budget_bytes: None,
             head_split: true,
             prefill_rows: 0,
@@ -399,6 +444,8 @@ impl Default for LayoutOptions {
             kimi_drafter_snapshot: None,
             muse_drafter_snapshot: None,
             qwen4_moe_drafter_snapshot: None,
+            qwen4_moe_warm_hf_home: None,
+            qwen4_moe_warm_admission: None,
             muse_partial_bf16_max_rows: crate::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
             kimi_draft_fp8: false,
             mla_kv: cuteafd_core::MlaKvLayout::Fp8,
@@ -444,6 +491,9 @@ impl Default for LayoutOptions {
             step5_kv: crate::plan::families::step5::DEFAULT_KV.into(),
             muse_kv: crate::families::muse_spark::cache::MuseKvFormats::DEFAULT,
             ergo_kv: crate::families::ergo::cache::ErgoKvFormats::DEFAULT,
+            ergo_drafter_snapshot: None,
+            ergo_draft_kv: cuteafd_core::GqaPlaneKvLayout::Fp8,
+            ergo_draft_fp8: false,
             inkling_swa_kv: crate::families::inkling2::DEFAULT_SWA_KV,
             inkling_kv: crate::families::inkling2::DEFAULT_KV,
             qwen_exact_packing: false,
@@ -1832,6 +1882,12 @@ pub(crate) fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOp
                 .map_err(anyhow::Error::msg)?.0
         } else { 0 };
         mark_bytes = mark_bytes.checked_add(draft).context("MiMo draft mark overflow")?;
+    }
+    if id == "qwen4_moe" && options.qwen4_moe_warm_hf_home.is_some() {
+        let warm = options.qwen4_moe_warm_admission.context("warm DFlash2 host geometry requires admitted witness")?;
+        let combined = mark_bytes.checked_add(warm.layout().mark_bytes()).context("warm DFlash2 host mark overflow")?;
+        ensure!(combined == warm.marks.mark_bytes, "warm DFlash2 host mark geometry differs from admitted witness");
+        mark_bytes = combined;
     }
     if id == "deepseek_v4" && options.context_tokens == 0 {
         if let Some(memory) = &report.memory_layout {

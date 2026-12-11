@@ -220,11 +220,16 @@ class _Experts:
         torch.mul(activation, gamma[:, None], out=scaled)
         return scaled
 
-    def forward(self, chunk, restored, workspace):
-        activation = workspace.activate(chunk, restored, self.limit)
-        out = workspace.outputs[:len(chunk)]
+    def down_input(self, chunk, restored, workspace):
+        return workspace.activate(chunk, restored, self.limit)
+
+    def down(self, activation, restored, workspace):
+        out = workspace.outputs[:len(activation)]
         torch.mm(activation, workspace.down(restored).T, out=out)
         return out
+
+    def forward(self, chunk, restored, workspace):
+        return self.down(self.down_input(chunk, restored, workspace), restored, workspace)
 
 
 class Adapter:

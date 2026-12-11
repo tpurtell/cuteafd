@@ -6,7 +6,12 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import _pinned_sparkinfer
 
-FORMATS = ("bf16", "nvfp4", "fp8")
+FORMATS = ("bf16", "nvfp4", "fp8", "i8")
+# Ergo normalizes each expert after the reply, so its NVFP4 reply is SparkInfer's row-scaled
+# record. The tiled MXFP4 epilogue cannot write it (no row maximum) or the i8 record (no
+# whole group of 64): MXFP4 experts reply in BF16 or FP8.
+RECORDS = {"bf16": "bf16", "nvfp4": "nvfp4r", "fp8": "fp8", "i8": "i8"}
+MXFP4_FORMATS = ("bf16", "fp8")
 FAMILIES = ("ergo_attention", "ergo_exl3", "ergo_mxfp4", "ergo_tp")
 HEAD_MAX_ROWS = 128
 
@@ -82,9 +87,8 @@ def _wire_quantizer():
 
 def _exl3(max_rows):
     from b12x.integration.cuteafd.ergo_exl3_rank import (
-        WIDTHS, compile_ergo_exl3_rank_aot, compile_ergo_exl3_route_rows_aot,
+        WIDTHS, compile_ergo_exl3_partial_aot, compile_ergo_exl3_rank_aot, compile_ergo_exl3_route_rows_aot,
     )
-    from b12x.moe._shared.kernels.w4a16.expert_partial import compile_expert_partial_aot
 
     entries = [(f"rank_{width}", "ergo_exl3_rank", {"max_rows": max_rows, "width": width},
                 partial(compile_ergo_exl3_rank_aot, width=width, max_rows=max_rows)) for width in WIDTHS]
@@ -93,7 +97,7 @@ def _exl3(max_rows):
                         partial(compile_ergo_exl3_route_rows_aot, ingress=ingress, max_rows=max_rows)))
     for fmt in FORMATS:
         entries.append((f"partial_{fmt}", "ergo_exl3_partial", {"max_rows": max_rows, "format": fmt},
-                        partial(compile_expert_partial_aot, width=8192, topk=8, format=fmt, rotated=False)))
+                        partial(compile_ergo_exl3_partial_aot, format=RECORDS[fmt])))
     return entries
 
 
@@ -121,19 +125,22 @@ def programs(family, capability, max_rows):
         from b12x.integration.cuteafd.ergo_tp import compile_ergo_tp_combine_aot
 
         return [(f"combine_{format}", "ergo_tp_combine", {"max_rows": max_rows, "format": format},
-                 partial(compile_ergo_tp_combine_aot, format=format)) for format in FORMATS]
+                 partial(compile_ergo_tp_combine_aot, format=RECORDS[format])) for format in FORMATS]
     if family != "ergo_mxfp4":
         raise ValueError(f"unsupported Ergo AOT family {family} on SM{capability}")
 
     from b12x.integration.cuteafd.ergo_mxfp4 import compile_ergo_mxfp4_partials_aot
+    from b12x.integration.cuteafd.ergo_mxfp4_a8 import compile_ergo_mxfp4_a8_partials_aot
     from package_fp8_moe_aot import exact_widths
 
     # RTX contiguous/TP2 onboarding receives BF16. The Spark TP4/6 worker
     # receives FP8 K32 records. Both TP6 widths have exact packed K32 rows.
+    # ERGO_EXPERT_ACTIVATIONS selects the W4A4 (a4) or W4A8 (a8, ``a8_`` prefix) set.
     worlds, input_format = ((1, 2), "bf16") if capability == 120 else ((4, 6), "fp8")
     widths = sorted({w for world in worlds for w in exact_widths(4096, world, 32)})
-    return [(f"{input_format}_w{width}_partials_{format}", "ergo_mxfp4_partials",
-             {"max_rows": max_rows, "slice": width, "input_format": input_format, "partial_format": format},
-             partial(compile_ergo_mxfp4_partials_aot, slice_width=width, input_format=input_format,
-                     format=format, max_rows=max_rows))
-            for width in widths for format in FORMATS]
+    sets = (("", "a4", compile_ergo_mxfp4_partials_aot), ("a8_", "a8", compile_ergo_mxfp4_a8_partials_aot))
+    return [(f"{prefix}{input_format}_w{width}_partials_{format}", "ergo_mxfp4_partials",
+             {"max_rows": max_rows, "slice": width, "input_format": input_format, "partial_format": format,
+              "activations": activations},
+             partial(compile, slice_width=width, input_format=input_format, format=format, max_rows=max_rows))
+            for prefix, activations, compile in sets for width in widths for format in MXFP4_FORMATS]

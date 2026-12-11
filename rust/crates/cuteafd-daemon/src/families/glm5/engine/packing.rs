@@ -192,12 +192,16 @@ fn coordinator_inventory<'n>(cfg: &GlmDsaConfig, names: impl IntoIterator<Item =
 }
 
 /// A whole-attention variant's own namespace (`ml4_*`): per-row transforms
-/// pack, the latent/index stages and attention stay sequence-local.
+/// pack, the latent/index stages, attention and the context-placement merges and
+/// gathers stay sequence-local (as GLM's do). The bundled drafter's programs
+/// (`ml4_draft_*`, `ml4_draft2_*`) share the namespace but are no target stage, as
+/// GLM's drafter programs live outside `glm_*`, so they are not classified.
 fn variant_inventory<'n>(family: &str, names: impl IntoIterator<Item = &'n str>)
     -> Result<Vec<(String, prefill_packing::ProgramRows)>> {
     use prefill_packing::ProgramRows::{PackedRows, SequenceLocal};
     let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms { family, split_family: None };
-    let required = names.into_iter().filter(|name| selected.contains(name)
+    let draft = format!("{family}_draft");
+    let required = names.into_iter().filter(|name| selected.contains(name) && !name.starts_with(&draft)
         && !name.ends_with("_m64") && !name.ends_with("_m128") && !name.contains("_decode_") && !name.ends_with("_live")).collect::<Vec<_>>();
     let mut inventory = Vec::new();
     for &name in &required {
@@ -208,7 +212,8 @@ fn variant_inventory<'n>(family: &str, names: impl IntoIterator<Item = &'n str>)
                 | "index_query_scale" | "query_scale" | "query_scale_nope" => PackedRows,
             "rank_pack" | "rank_pack_nope" | "absorb" | "absorb_nope" | "values" | "index_post"
                 | "index_post_nope" | "index_topk_prefill" | "sparse_mla_prefill" | "sparse_mla_nope_prefill"
-                => SequenceLocal,
+                | "dsa_candidate_merge" | "lse_combine2" | "paged_staging_gather_kv" | "paged_staging_gather_kv_nope"
+                | "paged_staging_gather_index" => SequenceLocal,
             _ if stem.strip_prefix("swiglu_i").is_some_and(|n| n.parse::<usize>().is_ok_and(|n| n > 0)) => PackedRows,
             _ => anyhow::bail!("{family} packed program {name} has no reviewed row role"),
         };
@@ -257,22 +262,40 @@ mod tests {
         GlmDsaConfig::from_hf(&cuteafd_loader::plan::testing::glm5_config()).expect("GLM 5.3 test config")
     }
 
+    /// Every `ml4_*` program of a real Mistral Large 4 manifest (a #419 BMS slot's), under each
+    /// record and precision selection a launch makes, has a reviewed row role, so a new program
+    /// fails here rather than at an exact-packing launch (#419 G9: `ml4_lse_combine2`).
     #[test]
-    fn mistral_large4_inventory_classifies_its_own_namespace() -> Result<()> {
+    fn mistral_large4_inventory_classifies_every_program_of_a_real_manifest() -> Result<()> {
+        use cuteafd_core::attention::AttentionPrecision;
+        use cuteafd_core::coordinator_programs::launch::{launch_manifest, LaunchPrograms, RawManifest};
+        use cuteafd_core::MlaKvLayout;
         use prefill_packing::ProgramRows::{PackedRows, SequenceLocal};
         let cfg = GlmDsaConfig::from_hf(&serde_json::from_str(include_str!(
             "../../../../../cuteafd-loader/src/families/mistral_large4/official-config.json"))?)?;
-        let names = ["ml4_norm", "ml4_norm_live", "ml4_index_kw", "ml4_index_q_m4096", "ml4_query_scale_nope_m4096",
-            "ml4_swiglu_i3072", "ml4_swiglu_i3072_live", "ml4_absorb_m4096", "ml4_sparse_mla_nope_prefill_m4096",
-            "ml4_index_topk_prefill_m4096", "ml4_sparse_mla_decode_m64", "ml4_query_scale_m64_live", "glm_norm"];
-        let inventory = coordinator_inventory(&cfg, names, false)?;
-        for name in ["ml4_norm", "ml4_index_kw", "ml4_index_q_m4096", "ml4_query_scale_nope_m4096", "ml4_swiglu_i3072"] {
-            assert!(inventory.contains(&(name.to_owned(), PackedRows)), "{name}");
+        let raw = RawManifest::from_manifest_bytes(include_bytes!("../../../../tests/fixtures/ml4_programs_80e23f21.json"))?;
+        let records = [MlaKvLayout::Fp8, MlaKvLayout::Bf16, MlaKvLayout::I8, MlaKvLayout::I8RopeI8, MlaKvLayout::I4,
+            MlaKvLayout::I4RopeI8, MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8];
+        for record in records {
+            for precision in [AttentionPrecision::Bf16, AttentionPrecision::Fp8] {
+                let selected = launch_manifest(&raw, LaunchPrograms { family: "mistral_large4", record, precision })?;
+                let names = selected.manifest()["programs"].as_array().context("programs")?.iter()
+                    .map(|entry| entry["name"].as_str().context("name")).collect::<Result<Vec<_>>>()?;
+                let inventory = coordinator_inventory(&cfg, names.iter().copied(), false)
+                    .with_context(|| format!("{record} {precision}"))?;
+                let role = |name: &str| inventory.iter().find(|(n, _)| n == name).map(|(_, role)| *role);
+                for name in ["ml4_norm", "ml4_index_kw", "ml4_query_scale_nope_m4096", "ml4_swiglu_i3072"] {
+                    assert_eq!(role(name), Some(PackedRows), "{record} {precision} {name}");
+                }
+                for name in ["ml4_rank_pack_m4096", "ml4_sparse_mla_nope_prefill_m4096", "ml4_index_topk_prefill_m4096",
+                    "ml4_dsa_candidate_merge", "ml4_lse_combine2", "ml4_paged_staging_gather_kv",
+                    "ml4_paged_staging_gather_kv_nope", "ml4_paged_staging_gather_index"] {
+                    assert_eq!(role(name), Some(SequenceLocal), "{record} {precision} {name}");
+                }
+                assert!(!inventory.iter().any(|(n, _)| n.starts_with("ml4_draft") || n.ends_with("_m64")
+                    || n.ends_with("_live") || !n.starts_with("ml4_")), "{record} {precision}");
+            }
         }
-        for name in ["ml4_absorb_m4096", "ml4_sparse_mla_nope_prefill_m4096", "ml4_index_topk_prefill_m4096"] {
-            assert!(inventory.contains(&(name.to_owned(), SequenceLocal)), "{name}");
-        }
-        assert!(!inventory.iter().any(|(n, _)| n.ends_with("_m64") || n.ends_with("_live") || n.starts_with("glm_")));
         assert!(coordinator_inventory(&cfg, ["ml4_new_stage_m4096"], false).is_err());
         Ok(())
     }

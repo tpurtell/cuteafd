@@ -414,6 +414,16 @@ def test_optional_levers_are_default_off_and_documented():
             for family in lever["families"]:
                 assert (key, family) not in seen, f"duplicate lever row for {key} on {family}"
                 seen.add((key, family))
+            # Qwen4 MoE has a separate launcher from the Flash Next column;
+            # the scoped option must be accepted only by that variant.
+            if key == "QWEN4_MOE_PREFIX_DRAFT":
+                assert lever["families"] == ["Qwen4 MoE"]
+                assert DEFAULTS[key] == "off"
+                assert "`QWEN4_MOE_PREFIX_DRAFT=on`" in lever["enable"]
+                assert key in family_keys("qwen4_moe")
+                assert all(key not in family_keys(family) for family in FAMILIES.values())
+                assert run_bash(f"release_known_key {key}").returncode == 0
+                continue
             assert key in MATRIX, f"lever {key} is absent from the family support table"
             assert key in DEFAULTS, f"lever {key} has no documented default"
             default = DEFAULTS[key]
@@ -669,7 +679,8 @@ def test_ernie_qualification_selects_only_its_six_mla_layers():
 
 def test_ergo_kv_caches_and_attention_placement_are_documented():
     caches = kv_caches("ergo")
-    assert caches == {"GQA_KV_CACHE": ["fp8", "bf16", "i8"], "SWA_KV_CACHE": ["fp8", "bf16", "i8"]}
+    assert caches == {"GQA_KV_CACHE": ["fp8", "bf16", "i8"], "SWA_KV_CACHE": ["fp8", "bf16", "i8"],
+                      "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
     assert ATTENTION["auto"]["Ergo"] == "✓"
     assert ATTENTION["heads"]["Ergo"] == "✓"
     assert ATTENTION["context"]["Ergo"] == "✗"
@@ -830,7 +841,7 @@ def test_mimo_and_minimax_bms_pages_are_opt_in_with_defaults_unchanged():
     for column in ("MiMo", "MiniMax"):
         assert KV_CACHES["GQA_KV_CACHE"][column].endswith("`i4m`, `i8:i4m` (opt-in BMS pages)")
     prose = " ".join(DOC.read_text().split())
-    assert "except MiMo, Muse, MiniMax and Step-5 (`GQA_KV_CACHE=i4m`, `i8:i4m`; below)" in prose
+    assert "except MiMo, Muse, MiniMax, Inkling Mini and Step-5 (`GQA_KV_CACHE=i4m`, `i8:i4m`; see family constraints)" in prose
     assert "The MiMo and MiniMax launchers accept `GQA_KV_CACHE=i4m` and `i8:i4m`" in prose
     assert "so `DECODE_GRAPH_BUCKETS=auto` keeps a BMS launch exact-row" in prose
 
@@ -842,7 +853,8 @@ def test_qwen4_and_dense_qwen_bms_pages_are_opt_in_with_defaults_unchanged():
     (`fp8`, `fp8`, `i8`), Qwen4/Qwen4-MoE rotated values (`i4mr`, `i8:i4mr`), dense Qwen
     `i8:i4mr`, and `DRAFT_KV_CACHE` stay unchanged."""
     assert kv_caches("qwen4") == {"GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4", "i4m", "i8:i4m"]}
-    assert kv_caches("qwen4_moe") == {"GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4", "i4m", "i8:i4m"]}
+    assert kv_caches("qwen4_moe") == {"GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4", "i4m", "i8:i4m"],
+                                      "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
     assert kv_caches("qwen3_5") == {
         "GQA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i4", "i4", "i4m", "i8:i4m", "i4mr"],
         "DRAFT_KV_CACHE": ["i8", "bf16", "fp8"],
@@ -899,8 +911,8 @@ def test_ernie_and_hy4_bms_pages_are_opt_in_with_defaults_unchanged():
 
 def test_inkling_global_kv_precision_defaults_i8_and_accepts_bf16_and_fp8():
     for family in ("inkling2", "inkling2_mini"):
-        assert kv_caches(family) == {"GQA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i4", "i4"], "SWA_KV_CACHE": ["i8", "bf16"],
-                                     "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
+        assert kv_caches(family) == {"GQA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i4", "i4"] + (["i4m", "i8:i4m"] if family == "inkling2_mini" else []),
+                                     "SWA_KV_CACHE": ["i8", "bf16"], "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
     launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
     assert 'family_args+=(--gqa-kv-cache "$inkling_kv" --swa-kv-cache "$inkling_swa_kv")' in launcher
     assert 'plan_draft_args+=(--gqa-kv-cache "$inkling_kv")' in launcher

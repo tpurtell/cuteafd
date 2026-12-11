@@ -72,7 +72,10 @@ pub type Vision = crate::placement::still_encoder::StillEncoder;
 #[derive(Debug, Clone)]
 pub struct MiniInputs {
     pub cfg: Inkling2MiniConfig,
+    /// K1 row geometry of the ordinary/base recipe; BMS substitutes its
+    /// typed page, staging and metadata components in the same solver.
     pub kv_format: GqaRowServingLayout,
+    pub(crate) bms_layout: Option<cuteafd_core::GqaBmsKvLayout>,
     pub swa_format: GqaRowServingLayout,
     pub context: Context,
     pub pool: crate::placement::PoolPolicy,
@@ -104,10 +107,17 @@ pub struct MiniInputs {
 
 #[derive(Debug, Clone)]
 pub struct AdmittedMini {
+    bms: Option<crate::families::inkling2::bms_admission::CandidateAdmission>,
     pub placement: Placement,
     pub solved: ResolvedPlan,
     pub draft_home: Option<u8>,
     pub encoder: Option<usize>,
+}
+
+impl AdmittedMini {
+    pub fn bms_candidate(&self) -> Option<&crate::families::inkling2::bms_admission::CandidateAdmission> {
+        self.bms.as_ref()
+    }
 }
 
 pub fn request(
@@ -169,6 +179,96 @@ fn allowance(
     })
 }
 
+/// Push copies and the model do not coexist. The device cache copy stream
+/// is always retained; the draft mark copy stream follows admitted marks.
+fn stream_counts(push: bool, draft_marks: bool, vision: bool, host: bool, waves: u64) -> (u64, u64) {
+    let vision = u64::from(vision);
+    let load = if push { crate::push_load::COPY_STREAMS as u64 } else { 1 } + vision;
+    // RetainedUploads owns one upload stream for decode and one per prefill
+    // wave; the main and device-cache copy streams are separate.
+    let serve = 1 + 1 + 1 + waves + u64::from(draft_marks) + vision + if host { 4 } else { 0 };
+    (load, serve)
+}
+
+fn stream_slabs(push: bool, draft_marks: bool, vision: bool, host: bool,
+    waves: u64, activation: Activation, maximum: u64) -> Result<Option<Component>, Refusal> {
+    let (load, serve) = stream_counts(push, draft_marks, vision, host, waves);
+    let bytes = cuda_stream_slab_bytes(load.max(serve))?;
+    Ok((bytes > 0).then(|| Component {
+        activation,
+        bytes: ByteCurve::fixed(bytes, maximum),
+        kind: ComponentKind::PhysicalAllowance(Allowance {
+            location: Location::coordinator(0), bytes, lifetime: Lifetime::RESIDENT,
+            source: format!("inkling2_mini/driver-stream-slabs/gpu0 (load {load}, serve {serve} peak live streams: push or mount, model, cache copy, decode+wave uploads, draft marks, RTX vision, host raw/probe)"),
+            assumed: false,
+        }),
+    }))
+}
+
+/// Mini's target and BF16 DFlash2 vocabulary heads borrow the same native
+/// serving-thread/device pool. The target may be Lt-only, but DFlash2 primes
+/// a retained GEMM handle during DraftLoad, even for the TensorLt target.
+fn blas_components(head: serving::BlasHead, dflash: bool, maximum: u64) -> Result<Vec<Component>, Refusal> {
+    let target = serving::BlasOwners {
+        name: "Inkling 2 Mini target head".into(),
+        process: "coordinator".into(),
+        thread: "inkling2_mini/blas/serve".into(),
+        location: Location::coordinator(0),
+        gemm: head.gemm(),
+        lt: head.lt(),
+        lifetime: Lifetime::TARGET,
+        activation: Activation::always(),
+    };
+    let mut borrowers = Vec::new();
+    if head.bf16() { borrowers.push(target.clone()); }
+    if dflash {
+        borrowers.push(serving::BlasOwners {
+            name: "Inkling 2 Mini DFlash2 vocabulary".into(),
+            gemm: true,
+            lt: false,
+            lifetime: Lifetime { first: Phase::DraftLoad, last: Phase::Growth },
+            ..target
+        });
+    }
+    serving::blas_components("sm_120", &borrowers, maximum, PhaseOrder::TARGET_THEN_DRAFT)
+}
+
+const DRAFT_PIN_PREFIX: &str = "inkling2_mini.draft.pinned";
+
+fn draft_pin(name: &str, bytes: usize, lifetime: Lifetime, maximum: u64) -> Option<Component> {
+    buffer(format!("{DRAFT_PIN_PREFIX}.{name}"), Location::PINNED, bytes as u64,
+        lifetime, Category::Staging, "retained draft ordered upload", maximum)
+}
+
+fn draft_shared_pins(target: &[(String, usize)], marks: usize, lifetime: Lifetime,
+    maximum: u64) -> Result<Vec<Component>, Refusal> {
+    let table = target.iter().find(|(name, _)| name == "verify.table")
+        .ok_or_else(|| invalid("draft verification table missing"))?.1;
+    let mut owners = Vec::new();
+    owners.extend(draft_pin("verify.table", table, lifetime, maximum));
+    for mark in 0..marks {
+        owners.extend(draft_pin(&format!("mark.{mark}.header"), 16, lifetime, maximum));
+    }
+    Ok(owners)
+}
+
+fn recurrent_pins(layout: &crate::families::inkling2::draft::DraftLayout,
+    lifetime: Lifetime, maximum: u64) -> Result<Vec<Component>, Refusal> {
+    use crate::formats::block_dspark::recurrent::runtime::ORDERED_UPLOAD_PLANES;
+    let rank = layout.runtime.first().ok_or_else(|| invalid("missing Mini recurrent rank"))?;
+    let mut owners = Vec::new();
+    for (name, bytes) in &rank.buffers {
+        if ORDERED_UPLOAD_PLANES.contains(&name.as_str()) || name == "rotary.frequencies" {
+            owners.extend(draft_pin(&format!("rank.{name}"), *bytes, lifetime, maximum));
+        }
+    }
+    let cfg = &layout.config;
+    let alpha = (cfg.transformer.layers + 1).checked_mul(cfg.taps.len())
+        .and_then(|n| n.checked_mul(2)).ok_or(Refusal::Overflow("Mini draft fuse alpha"))?;
+    owners.extend(draft_pin("rank.derived.fuse_alpha", alpha, lifetime, maximum));
+    Ok(owners)
+}
+
 impl MiniInputs {
     pub fn maximum_pages(&self) -> u64 {
         self.pool.maximum_tokens().div_ceil(PAGE_ROWS)
@@ -190,12 +290,21 @@ impl MiniInputs {
         }
     }
 
+    fn bms_candidate(&self, pages: u64) -> Result<Option<crate::families::inkling2::bms_admission::CandidateAdmission>, Refusal> {
+        use crate::families::inkling2::{bms_admission::CandidateAdmission, bms_plan};
+        self.bms_layout.map(|layout| CandidateAdmission::mini(&self.cfg, layout, self.swa_format,
+            bms_plan::shape(self.sequences, self.context.maximum, self.decode_rows, self.prefill,
+                self.prefix_mark_slots, pages)?)).transpose().map_err(refusal)
+    }
+
     pub fn admit(&self, req: Request) -> Result<AdmittedMini, Refusal> {
         let solved = crate::placement::sampled_baseline::solve_prepared(req, self.budgets.clone(), self,
             &self.pool, "Inkling 2 Mini")?;
         let placement = self.execution(&solved)?;
+        let bms = self.bms_candidate(solved.pool_tokens.div_ceil(PAGE_ROWS))?;
+        if let Some(candidate) = &bms { candidate.validate_solved(&solved).map_err(refusal)?; }
         Ok(AdmittedMini {
-            placement,
+            bms, placement,
             draft_home: solved.decisions.draft_home,
             encoder: solved.decisions.encoder,
             solved,
@@ -426,15 +535,6 @@ impl MiniInputs {
             true,
             maximum,
         ));
-        let peak = 1 + crate::push_load::COPY_STREAMS as u64 + 1;
-        out.extend(allowance(
-            location,
-            cuda_stream_slab_bytes(peak)?,
-            Lifetime::RESIDENT,
-            format!("inkling2_mini/driver-stream-slabs/gpu0 ({peak} peak live streams: model + push copies + conv)"),
-            false,
-            maximum,
-        ));
         if !self.push_required {
             for owner in self.mount.allocations("inkling2_mini.mount.0") {
                 let bytes = ByteCurve::fixed(owner.bytes, maximum);
@@ -471,7 +571,8 @@ impl MiniInputs {
 
 impl Recipe for MiniInputs {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
-        self.prepare_target(request, None)
+        let candidate = self.bms_candidate(1)?;
+        self.prepare_target(request, candidate.as_ref())
     }
 }
 
@@ -571,6 +672,8 @@ impl MiniInputs {
                 first: Phase::DraftLoad,
                 last: Phase::Growth,
             };
+            components.extend(recurrent_pins(&draft.layout, lifetime, maximum)?);
+            components.extend(draft_shared_pins(&draft.layout.target, self.prefix_mark_slots, lifetime, maximum)?);
             if draft.layout.weights.len() != 1 || draft.layout.runtime.len() != 1 {
                 return Err(invalid("Mini drafter must be single-rank TP1"));
             }
@@ -641,6 +744,7 @@ impl MiniInputs {
         if let Some(draft) = &self.dflash {
             contract_variables.push(Variable::DraftHome(vec![0]));
             let lifetime = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
+            components.extend(draft_shared_pins(&draft.target, self.prefix_mark_slots, lifetime, maximum)?);
             let location = Location::coordinator(0);
             components.extend(weight_arena_components(&draft.arena, location, lifetime, maximum,
                 MemoryKind::DrafterWeights)?);
@@ -658,27 +762,24 @@ impl MiniInputs {
             }
         }
 
+        let draft_marks = (self.drafter.is_some() || self.dflash.is_some()) && self.prefix_mark_slots > 0;
+        let host_streams = self.host_prefix.quota_bytes > 0;
+        // Charge the selected encoder choice, not the candidate's maximum. Slabs
+        // survive the load-phase stream destruction and are reused by serving.
         if let Some(vision) = &self.vision {
+            let variable = contract_variables.len();
             vision.extend(&mut contract_variables, &mut components, maximum)?;
+            for (option, encoder) in vision.candidates.iter().enumerate() {
+                let local = matches!(encoder.kind, crate::plan::encoder::EncoderKind::Rtx { gpu: 0 });
+                components.extend(stream_slabs(self.push_required, draft_marks, local, host_streams,
+                    self.prefill.waves, Activation::choice(variable, option), maximum)?);
+            }
+        } else {
+            components.extend(stream_slabs(self.push_required, draft_marks, false, host_streams,
+                self.prefill.waves, Activation::always(), maximum)?);
         }
 
-        if self.head.bf16() {
-            components.extend(serving::blas_components(
-                "sm_120",
-                &[serving::BlasOwners {
-                    name: "Inkling 2 Mini target head".into(),
-                    process: "coordinator".into(),
-                    thread: "inkling2_mini/blas/serve".into(),
-                    location: Location::coordinator(0),
-                    gemm: self.head.gemm(),
-                    lt: self.head.lt(),
-                    lifetime: Lifetime::TARGET,
-                    activation: Activation::always(),
-                }],
-                maximum,
-                PhaseOrder::TARGET_THEN_DRAFT,
-            )?);
-        }
+        components.extend(blas_components(self.head, self.dflash.is_some(), maximum)?);
 
         if !self.push_required {
             components.extend(allowance(
@@ -739,5 +840,68 @@ pub fn measured_budget(physical: u64, logical: u64, free: u64) -> Budget {
             phase: Phase::Load,
             source: "Inkling 2 Mini pre-weight CUDA sample".into(),
         },
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn mini_dflash_gemm_borrower_charged_once() -> Result<(), Refusal> {
+        use serving::{BlasHead, BLAS_INITIALIZATION_OWNER, CUBLAS_HANDLE_OWNER};
+        let order = PhaseOrder::TARGET_THEN_DRAFT;
+        for (head, dflash) in [
+            (BlasHead::TensorLt, false),
+            (BlasHead::TensorLt, true),
+            (BlasHead::Gemm, false),
+            (BlasHead::Gemm, true),
+        ] {
+            let components = blas_components(head, dflash, 1)?;
+            for &phase in order.phases() {
+                let mut init = Vec::new();
+                let mut handles = Vec::new();
+                for component in &components {
+                    let ComponentKind::Allowance(owner) = &component.kind else { panic!("BLAS allowance") };
+                    if !owner.lifetime.contains(phase, order) { continue; }
+                    assert_eq!(owner.location, Location::coordinator(0));
+                    assert!(!owner.assumed);
+                    if owner.source.starts_with(BLAS_INITIALIZATION_OWNER) { init.push(owner.bytes); }
+                    else if owner.source.starts_with(CUBLAS_HANDLE_OWNER) { handles.push(owner.bytes); }
+                    else { panic!("unexpected BLAS owner {}", owner.source); }
+                }
+                let target_live = order.at_or_before(Phase::PostTargetKv, phase);
+                let draft_live = dflash && order.at_or_before(Phase::DraftLoad, phase);
+                assert_eq!(init, if target_live { vec![2 << 20] } else { vec![] }, "{head:?} {dflash} {phase:?}");
+                assert_eq!(handles, if (head.gemm() && target_live) || draft_live { vec![64 << 20] } else { vec![] },
+                    "{head:?} {dflash} {phase:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mini_phase_stream_counts_and_physical_slabs() -> Result<(), Refusal> {
+        for (push, draft, vision, host, waves, load, serve, bytes) in [
+            (true, false, false, false, 1, 4, 4, 2 << 20),
+            (true, false, false, true, 1, 4, 8, 4 << 20),
+            (true, true, true, true, 1, 5, 10, 6 << 20),
+            (false, false, true, false, 1, 2, 5, 2 << 20),
+            (true, true, false, false, 1, 4, 5, 2 << 20),
+            (true, true, false, false, 2, 4, 6, 4 << 20),
+        ] {
+            assert_eq!(stream_counts(push, draft, vision, host, waves), (load, serve));
+            let slab = stream_slabs(push, draft, vision, host, waves, Activation::always(), 10)?.unwrap();
+            let ComponentKind::PhysicalAllowance(owner) = slab.kind else { panic!("physical stream owner") };
+            assert_eq!(owner.bytes, bytes);
+            assert_eq!(owner.location, Location::coordinator(0));
+            assert_eq!(owner.lifetime, Lifetime::RESIDENT);
+            assert!(!owner.assumed);
+        }
+        assert_eq!(cuda_stream_slab_bytes(5)?, 2 << 20);
+        assert_eq!(cuda_stream_slab_bytes(6)?, 4 << 20);
+        assert_eq!(cuda_stream_slab_bytes(9)?, 4 << 20);
+        assert_eq!(cuda_stream_slab_bytes(10)?, 6 << 20);
+        Ok(())
     }
 }

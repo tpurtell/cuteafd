@@ -70,7 +70,7 @@ impl<'a> MiniKernels<'a> {
     }
     pub fn bind_formats(programs: &'a Programs<'a>, kv_format: GqaRowServingLayout,
         swa_format: GqaRowServingLayout, decode_rows: usize) -> Result<Self> {
-        ensure!(kv_format.bms_layout().is_none(),"Mini BMS kernel binding requires private candidate plan");
+        ensure!(kv_format.bms_layout().is_none(),"Mini BMS kernel binding requires solved candidate plan");
         Self::bind_formats_inner(programs,kv_format,swa_format,decode_rows)
     }
 

@@ -42,15 +42,29 @@ impl MimoKvFormats {
     /// Legacy startup continues loading its established inventory. A native
     /// export, when selected, must match the exact record and attention role
     /// rather than loading every P3-C variant.
-    /// A `*_live` twin follows its exact program's record and role.
+    ///
+    /// BMS sealers (`FullBmsSeal`) are value-agnostic and reused across rotated layouts via
+    /// `unrotated_sealer_base()` (`i8:i4mr -> i8:i4m`), while full writers/readers (`Full`)
+    /// match only the exact selected record tag and BMS formats never preload `*_live` twins.
     pub fn program_enabled(self, name: &str) -> bool {
+        let is_live = name.ends_with("_live");
         let name = name.strip_suffix("_live").unwrap_or(name);
         if !cuteafd_core::coordinator_programs::p3c_staged_kv_program(name) { return true; }
         let Some((_, stem)) = name.split_once('_') else { return false };
-        match cuteafd_core::coordinator_programs::mimo_staged_kv_record(stem) {
-            Some(("full", tag)) => self.full.program_tag() == tag,
-            Some(("swa", tag)) => self.sliding.program_tag() == tag,
-            _ => false,
+        use cuteafd_core::coordinator_programs::{mimo_staged_kv_stem, MimoStagedRole};
+        match mimo_staged_kv_stem(stem) {
+            Some((MimoStagedRole::Full, tag)) => {
+                if is_live && self.full.bms_layout().is_some() {
+                    return false;
+                }
+                self.full.program_tag() == tag
+            }
+            Some((MimoStagedRole::FullBmsSeal, tag)) => {
+                !is_live && self.full.bms_layout()
+                    .is_some_and(|bms| bms.unrotated_sealer_base().program_suffix() == tag)
+            }
+            Some((MimoStagedRole::Swa, tag)) => self.sliding.program_tag() == tag,
+            None => false,
         }
     }
 
@@ -693,5 +707,41 @@ mod tests {
             assert!(MimoV2Config::from_hf(&config).is_err(), "{key}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn rotated_i8_i4mr_enables_only_rotated_rw_and_base_i8_i4m_sealers() {
+        use cuteafd_core::GqaBmsKvLayout::I8I4mr;
+        let kv = MimoKvFormats { full: MimoServingKvLayout::Bms(I8I4mr), sliding: MimoKvLayout::I8.into() };
+        for prefix in ["mimo", "mimo2", "mimof", "mimof2", "mimop", "mimop2"] {
+            // Rotated writer + readers enabled (exact-row only).
+            assert!(kv.program_enabled(&format!("{prefix}_full_qkv_post_kv_i8_i4mr")), "{prefix}");
+            assert!(kv.program_enabled(&format!("{prefix}_full_attention_kv_i8_i4mr_decode_m64")), "{prefix}");
+            assert!(kv.program_enabled(&format!("{prefix}_full_attention_kv_i8_i4mr_prefill_m4096")), "{prefix}");
+            // Base unrotated i8:i4m sealers reused.
+            assert!(kv.program_enabled(&format!("{prefix}_bms_seal_kv_i8_i4m")), "{prefix}");
+            assert!(kv.program_enabled(&format!("{prefix}_bms_seal_from_kv_i8_i4m")), "{prefix}");
+            // Never enable unrotated i8:i4m writer/readers, nonexistent rotated sealers, i4m sealers, or *_live twins.
+            for disabled in [
+                format!("{prefix}_full_qkv_post_kv_i8_i4m"),
+                format!("{prefix}_full_attention_kv_i8_i4m_decode_m64"),
+                format!("{prefix}_full_attention_kv_i8_i4m_prefill_m4096"),
+                format!("{prefix}_bms_seal_kv_i8_i4mr"),
+                format!("{prefix}_bms_seal_from_kv_i8_i4mr"),
+                format!("{prefix}_bms_seal_kv_i4m"),
+                format!("{prefix}_bms_seal_from_kv_i4m"),
+                format!("{prefix}_full_qkv_post_kv_i8_i4mr_live"),
+                format!("{prefix}_full_attention_kv_i8_i4mr_decode_m64_live"),
+                format!("{prefix}_bms_seal_kv_i8_i4m_live"),
+            ] {
+                assert!(!kv.program_enabled(&disabled), "{disabled} must not be enabled for i8:i4mr");
+                assert!(!kv.preloads(&disabled, true), "{disabled} must not preload for i8:i4mr");
+            }
+        }
+        // Legacy default never loads i8:i4mr exports.
+        let legacy = MimoKvFormats::default();
+        assert!(!legacy.program_enabled("mimop_full_qkv_post_kv_i8_i4mr"));
+        assert!(!legacy.program_enabled("mimop_full_attention_kv_i8_i4mr_decode_m64"));
+        assert!(!legacy.program_enabled("mimop_bms_seal_kv_i8_i4mr"));
     }
 }

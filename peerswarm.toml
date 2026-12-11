@@ -271,7 +271,7 @@ premium = "gpt-6.2-astra"
 
 [resources]
 # Canonical lock order prevents AB/BA deadlocks across serving GPUs, Sparks, seeds, and host builds.
-order = ["sparks", "gpu0", "gpu1", "rhea", "moa", "kakapo", "cassowary", "maxq", "maxq-build", "build", "cpu-gate"]
+order = ["sparks", "gpu0", "gpu1", "rhea", "moa", "kakapo", "cassowary", "maxq", "maxq-build", "build", "export-mem", "cpu-gate"]
 compat_env_prefix = "CUTEAFD_HW"
 
 [resources.definitions.sparks]
@@ -321,6 +321,10 @@ pressure_check = true
 [resources.definitions.build]
 capacity = 5
 description = "raptor concurrent CPU compile slots (niced -j16)"
+
+[resources.definitions.export-mem]
+capacity = 1
+description = "raptor heavy CuTe-DSL AOT/placement export memory lock (serializes 30+ GiB/worker exports)"
 
 [resources.definitions.cpu-gate]
 capacity = 3

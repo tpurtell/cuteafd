@@ -1050,7 +1050,7 @@ impl<'a> MimoEngine<'a> {
             .map(|rank| -> Result<_> {
                 let attention: Vec<_> = weights.layers.iter().map(|layer| layer.attention).collect();
                 let mut bms = super::bms::MimoBms::plan(rank, &attention, rings, prefill_rows, prefill_span_rows, DECODE_ROWS)?;
-                bms.allocate(Device { library, id: device }, full_pools(&weights.layers, &kv))?;
+                bms.allocate(Device { library, id: device }, &stream_owner, full_pools(&weights.layers, &kv))?;
                 Ok(bms)
             }).transpose()?;
         let rope = RopeWindow::new(cfg.rope_dim, cfg.full_rope_theta, cfg.swa_rope_theta);
@@ -1223,7 +1223,7 @@ impl<'a> MimoEngine<'a> {
         })?;
         if let Some(bms) = self.bms.as_mut() {
             let _kv_scope = cuteafd_ffi::memory_ledger::scope("kv/peer");
-            bms.allocate(Device { library, id: device }, full_pools(&peer.layers, &peer.kv))?;
+            bms.allocate(Device { library, id: device }, &peer.stream_owner, full_pools(&peer.layers, &peer.kv))?;
         }
         self.peer = Some(peer);
         self.exchange = Some(Rc::new(exchange));
@@ -3274,12 +3274,29 @@ impl<'a> MimoEngine<'a> {
         Ok(())
     }
 
-    /// The BMS layer whose pool on rank `rank` is `kv` (`None`: a sliding layer, or no BMS pages).
-    fn bms_layer(&self, rank: usize, kv: *mut c_void, layer: &MimoLayer<'_>) -> Result<Option<usize>> {
+    /// Canonical RHT-128 prefix-identity digest across all ranks (`None` when unrotated).
+    pub(crate) fn rht128_digest(&self) -> Result<Option<[u8; 32]>> {
+        match (&self.bms, self.kv_cache.full.bms_layout()) {
+            (Some(bms), _) => bms.rht128_digest(self.ranks()),
+            (None, Some(layout)) if layout.rotated() => {
+                anyhow::bail!("MiMo rotated BMS {} requires an initialized BMS sign-table arena", layout.label())
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The global backbone layer index and BMS layer index whose pool on rank `rank` is `kv`
+    /// (`None`: a sliding layer, or no BMS pages).
+    fn bms_layer_with_global(&self, rank: usize, kv: *mut c_void, layer: &MimoLayer<'_>) -> Result<Option<(usize, usize)>> {
         let Some(bms) = self.bms.as_ref().filter(|_| layer.attention == MimoAttention::Full) else { return Ok(None) };
         let pools = match (rank, &self.peer) { (1, Some(peer)) => &peer.kv, _ => &self.kv };
-        let index = pools.iter().position(|pool| pool.buffer.ptr == kv).context("MiMo full attention outside its pools")?;
-        Ok(bms.layer(index))
+        let global = pools.iter().position(|pool| pool.buffer.ptr == kv).context("MiMo full attention outside its pools")?;
+        Ok(bms.layer(global).map(|index| (global, index)))
+    }
+
+    /// The BMS layer whose pool on rank `rank` is `kv` (`None`: a sliding layer, or no BMS pages).
+    fn bms_layer(&self, rank: usize, kv: *mut c_void, layer: &MimoLayer<'_>) -> Result<Option<usize>> {
+        Ok(self.bms_layer_with_global(rank, kv, layer)?.map(|(_, index)| index))
     }
 
     /// Part `part` of [`Self::attention_on`]: 0 the qkv producer, 1 attention,
@@ -3309,12 +3326,15 @@ impl<'a> MimoEngine<'a> {
             // prefill seals ([`crate::shared::bms_kernels::writer_pointers`]), then takes its
             // staging and launch-row strides after `rows` (no launch rows in decode).
             let mut scalars = vec![rows];
-            if let (Some(bms), Some(index)) = (&self.bms, self.bms_layer(rank, kv, layer)?) {
+            if let (Some(bms), Some((global, index))) = (&self.bms, self.bms_layer_with_global(rank, kv, layer)?) {
                 scalars.extend(crate::shared::bms_kernels::writer_scalars(bms.staging_layout(), !decode)?);
                 let slots = w.bms_slots.as_ref().context("MiMo BMS workspace without staging slots")?.buffer.ptr;
                 let names = crate::shared::bms_kernels::writer_pointers(&pointers.iter().map(|(name, _)| *name).collect::<Vec<_>>());
                 let operands = pointers.iter().map(|(_, pointer)| *pointer).chain(bms.writer_operands(rank, index, slots)?);
                 pointers = names.into_iter().zip(operands).collect();
+                if let Some(v_signs) = bms.rht_v_ptr(rank, global)? {
+                    pointers.push(("v_signs", v_signs));
+                }
             }
             return self.run_on(rank, split, &format!("mimo_{k}_qkv_post{tag}"), &pointers, &scalars);
         }
@@ -3335,6 +3355,11 @@ impl<'a> MimoEngine<'a> {
                     scalars.push(Scalar::I32(keys as i32));
                 }
                 pointers.extend([("out", w.attn.buffer.ptr), ("scratch", w.scratch.buffer.ptr)]);
+                if let (Some(bms), Some((global, _))) = (&self.bms, self.bms_layer_with_global(rank, kv, layer)?) {
+                    if let Some(v_signs) = bms.rht_v_ptr(rank, global)? {
+                        pointers.push(("v_signs", v_signs));
+                    }
+                }
                 self.run_on(rank, split, &name, &pointers, &scalars)?;
             }
             MimoAttention::Sliding => {

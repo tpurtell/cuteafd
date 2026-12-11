@@ -189,6 +189,15 @@ pub(crate) struct Cli {
     /// Spark decode and speculative verify replies (BF16 when omitted).
     #[arg(long, global = true, env = "CUTEAFD_SPARK_DECODE_REPLY_FORMAT")]
     pub(crate) spark_decode_reply_format: Option<cuteafd_core::SparkReplyFormat>,
+    /// Ergo MXFP4 expert activations (`ERGO_EXPERT_ACTIVATIONS`): `a8` (the default;
+    /// MXFP8 input and ReLU^2 intermediate) or `a4` (W4A4). The coordinator and every
+    /// Spark worker read the same key.
+    #[arg(long, global = true, env = "CUTEAFD_ERGO_EXPERT_ACTIVATIONS")]
+    pub(crate) ergo_expert_activations: Option<cuteafd_ffi::ergo::ExpertActivations>,
+    /// Reference transform on compressed Spark partial replies (off, mean, svd; default off).
+    /// Everything but off is refused until the referenced reply kernels are bound.
+    #[arg(long, global = true, env = "CUTEAFD_SPARK_REPLY_TRANSFORM")]
+    pub(crate) spark_reply_transform: Option<cuteafd_core::spark_reply::SparkReplyTransform>,
     #[arg(long, global = true, env = "VISION")]
     pub(crate) vision: Option<cuteafd_loader::plan::MediaMode>,
     #[arg(long, global = true, env = "AUDIO")]
@@ -311,6 +320,9 @@ pub(crate) enum Commands {
     /// Qualify Ergo coordinator + expert forward, NLL/KL fidelity verdict, decode, and prefix restore.
     #[command(name = "ergo-golden", hide = true)]
     ErgoGolden(crate::families::ergo::golden::GoldenArgs),
+    /// Ling-3.2-flash text serving through the shared scheduler (refuses until its routed-expert owners exist).
+    #[command(name = "serve-ling3", hide = true)]
+    ServeLing3(crate::families::ling3::serve::ServeArgs),
     /// Serve ERNIE 5.5 Flash text through the shared scheduler.
     #[command(name = "serve-ernie55f")]
     ServeErnie55f(crate::families::ernie55_flash::serve::ServeArgs),
@@ -730,6 +742,15 @@ pub(crate) struct PlanArgs {
     /// capped at min(32GiB, 25% host RAM); explicit bytes override both).
     #[arg(long, default_value_t = crate::shared::prefix::HostBudget::DEFAULT)]
     pub(crate) host_cache_bytes: crate::shared::prefix::HostBudget,
+    /// Retained-prefix host tier placement (`auto`, `local`, or `spark`) for --layout.
+    /// `auto` and `local` are accepted on every family; `spark` is DeepSeek V4.1 only.
+    #[arg(long, env = "CUTEAFD_HOST_CACHE_PLACEMENT", value_enum, default_value_t = crate::shared::prefix::HostCachePlacementArg::Auto)]
+    pub(crate) host_cache_placement: crate::shared::prefix::HostCachePlacementArg,
+    /// V4.1 Engram table placement (`auto`, `local`, or `spark`) for --layout (RFC #425 R2 §5).
+    /// `spark` plans Spark RemoteArena Engram (`spark (pending live commit)`) and refuses
+    /// nonzero `--mapped-scale-preload-gib`.
+    #[arg(long, value_enum, default_value_t = EngramPlacementArg::Auto)]
+    pub(crate) engram_placement: EngramPlacementArg,
     /// Host media embedding-cache quota for --layout (default min(8GiB, 5% RAM)).
     #[arg(long, value_parser = crate::shared::prefix::parse_bytes)]
     pub(crate) media_cache_bytes: Option<u64>,
@@ -742,6 +763,9 @@ pub(crate) struct PlanArgs {
     /// Experimental MiMo warm DFlash prefix context marks (default off; qualification: https://github.com/tpurtell/cuteafd/issues/41).
     #[arg(long)]
     pub(crate) mimo_prefix_draft: bool,
+    /// Experimental Qwen4 MoE exact external DFlash2 retained ring marks (default off).
+    #[arg(long)]
+    pub(crate) qwen4_moe_prefix_draft: bool,
     /// MiMo target ring count for --layout (at least concurrency).
     #[arg(long = "rings", default_value_t = 0)]
     pub(crate) mimo_rings: u64,
@@ -1150,6 +1174,22 @@ mod tests {
     }
 
     #[test]
+    fn reply_transform_is_a_global_selection_defaulting_to_none() {
+        use clap::Parser;
+        use cuteafd_core::spark_reply::SparkReplyTransform;
+        let omitted = super::Cli::try_parse_from(["cuteafd", "plan", "/model"]).unwrap();
+        assert_eq!(omitted.spark_reply_transform, None);
+        for (text, value) in [("off", SparkReplyTransform::Off), ("mean", SparkReplyTransform::Mean),
+            ("svd", SparkReplyTransform::Svd)] {
+            for argv in [vec!["cuteafd", "--spark-reply-transform", text, "plan", "/model"],
+                vec!["cuteafd", "plan", "/model", "--spark-reply-transform", text]] {
+                assert_eq!(super::Cli::try_parse_from(argv).unwrap().spark_reply_transform, Some(value));
+            }
+        }
+        assert!(super::Cli::try_parse_from(["cuteafd", "--spark-reply-transform", "on", "plan", "/model"]).is_err());
+    }
+
+    #[test]
     fn glm5_tp2_dflash_default_requires_split_and_draft_and_preserves_off() {
         use clap::{CommandFactory, FromArgMatches};
         for command in ["serve-glm", "glm-golden"] {
@@ -1449,7 +1489,7 @@ mod tests {
     #[test]
     fn engram_placement_defaults_auto_and_accepts_local_or_spark() {
         use clap::Parser;
-        use cuteafd_core::remote_arena::EngramPlacementMode;
+        use cuteafd_core::remote_arena::{EngramPlacementMode, HostCachePlacementMode};
         let base = ["cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so"];
         for (flags, expected) in [
             (vec![], EngramPlacementMode::Auto),
@@ -1462,7 +1502,41 @@ mod tests {
             assert_eq!(args.engram_placement.into_mode(), expected);
         }
         assert!(super::Cli::try_parse_from(base.into_iter().chain(["--engram-placement", "remote"])).is_err());
-        assert!(super::Cli::try_parse_from(["cuteafd", "plan", "/model", "--engram-placement", "spark"]).is_err());
+
+        // `cuteafd plan` accepts `--engram-placement` and `--host-cache-placement` with identical spelling.
+        let plan_base = ["cuteafd", "plan", "/model"];
+        for (flags, expected_engram, expected_hc) in [
+            (vec![], EngramPlacementMode::Auto, HostCachePlacementMode::Auto),
+            (vec!["--engram-placement", "auto", "--host-cache-placement", "auto"],
+                EngramPlacementMode::Auto, HostCachePlacementMode::Auto),
+            (vec!["--engram-placement", "local", "--host-cache-placement", "local"],
+                EngramPlacementMode::Local, HostCachePlacementMode::Local),
+            (vec!["--engram-placement", "spark", "--host-cache-placement", "spark"],
+                EngramPlacementMode::Spark, HostCachePlacementMode::Spark),
+        ] {
+            let super::Commands::Plan(args) = super::Cli::try_parse_from(plan_base.into_iter().chain(flags))
+                .unwrap().command else { panic!("expected plan"); };
+            assert_eq!(args.engram_placement.into_mode(), expected_engram);
+            assert_eq!(args.host_cache_placement.into_mode(), expected_hc);
+        }
+        assert!(super::Cli::try_parse_from(["cuteafd", "plan", "/model", "--engram-placement", "remote"]).is_err());
+        assert!(super::Cli::try_parse_from(["cuteafd", "plan", "/model", "--host-cache-placement", "remote"]).is_err());
+    }
+
+    #[test]
+    fn qwen4_moe_prefix_marks_are_explicit_and_default_off_in_both_commands() {
+        use clap::Parser;
+        for flag in [false, true] {
+            let extra = flag.then_some("--qwen4-moe-prefix-draft");
+            let super::Commands::Plan(plan) = super::Cli::try_parse_from(
+                ["cuteafd", "plan", "/model"].into_iter().chain(extra))
+                .unwrap().command else { panic!("expected plan"); };
+            assert_eq!(plan.qwen4_moe_prefix_draft, flag);
+            let super::Commands::ServeQwen4(serve) = super::Cli::try_parse_from(
+                ["cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/native.so"]
+                    .into_iter().chain(extra)).unwrap().command else { panic!("expected Qwen4 serve"); };
+            assert_eq!(serve.qwen4_moe_prefix_draft, flag);
+        }
     }
 
     #[test]
@@ -2043,7 +2117,7 @@ pub(crate) struct NativeServeArgs {
     pub engram_warm: bool,
     /// V4.1 Engram table placement (`ENGRAM_PLACEMENT`): `auto`, `local`, or `spark` (default `auto`).
     /// `auto` uses `spark` only when local preload leaves Engram bytes un-preloaded and every Spark commits;
-    /// `spark` suppresses local preload and refuses `--engram-warm`.
+    /// `spark` refuses `--engram-warm` and nonzero `--mapped-scale-preload-gib`.
     #[arg(long, value_enum, default_value_t = EngramPlacementArg::Auto)]
     pub engram_placement: EngramPlacementArg,
     /// Checked Spark vision replicas; omitted for local RTX fallback.

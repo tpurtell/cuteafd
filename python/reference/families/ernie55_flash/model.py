@@ -1,8 +1,8 @@
 """Independent IEEE-F32 reference for ERNIE 5.5 Flash (target + bundled DSpark drafter).
 
 Zero engine imports. Exposes Config, Checkpoint, layer_forward, lm_head_logits,
-and DSpark drafter entry points so both layer_major golden scoring and
-quantization/ernie55_flash/forward.py can wrap it directly.
+and DSpark drafter entry points so layer_major golden scoring (and, until #451
+deleted it, quantization/ernie55_flash/forward.py) can wrap it directly.
 """
 from __future__ import annotations
 

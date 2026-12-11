@@ -883,7 +883,7 @@ fn recipe_inputs(gpus: usize, ranks: usize) -> crate::placement::families::minim
         spark_reply_formats: Default::default(), drafter: None, vision: None, budgets,
         code: vec![64 << 20; gpus], measured_context: vec![0; gpus],
         graph_reserve: vec![500 << 20; gpus], head: serving::BlasHead::Gemm,
-        host_prefix: serving::HostPrefixOwners { quota_bytes: 0, chunk_bytes: 0 }, device_sampling: true,
+        host_prefix: serving::HostPrefixOwners { quota_bytes: 0, chunk_bytes: 0 }, bms_marks: 0, device_sampling: true,
         expert_usage: None, resident_weight_limit: None,
         push_required: false,
         mount }
@@ -2009,7 +2009,7 @@ fn heads_gather_uses_sliced_targets_mount_sources_and_replicated_host_prefix_pag
         attention: Some(AttentionPlacement::Heads), split_wire: None, physical_devices: &[0, 1],
         spark_ranks: 4, spark_bytes: 100 << 30, prefill: expected.prefill, decode_rows: 64,
         context_tokens: 1 << 20, pool_tokens: Some(1 << 20), sequences: 16,
-        host: (512 << 30, 480 << 30), host_cache_bytes: Some(1 << 30), prefix_entries: 64, drafter:None,
+        host: (512 << 30, 480 << 30), host_cache_bytes: Some(1 << 30), prefix_entries: 64, prefix_mark_budget: 2 << 30, drafter:None,
         replies: Default::default(), head: crate::placement::planner::serving::BlasHead::Gemm,
         decode_graphs: true, expert_usage: false, resident_weight_limit: ResidentWeights(80 << 30) };
     let heads = gather(&request).unwrap();
@@ -2143,7 +2143,7 @@ fn explicit_and_auto_heads_public_layouts_are_executable() {
             spark_ranks: 4, spark_bytes: 100 << 30, spark_rank_bytes: vec![],
             prefill: crate::placement::planner::PrefillShape { rows: 1024, waves: 3 }, decode_rows: 64, context_tokens: 32768,
             pool_tokens: Some(32768), sequences: 16, host: (512 << 30, 480 << 30), host_cache_bytes: Some(0),
-            prefix_entries: 64, drafter: None, replies: Default::default(),
+            prefix_entries: 64, prefix_mark_budget: 2 << 30, drafter: None, replies: Default::default(),
             head: crate::placement::planner::serving::BlasHead::Gemm, decode_graphs: true, expert_usage: false,
             resident_weight_limit: crate::placement::ResidentWeights(80 << 30) }).unwrap();
         let request = crate::placement::families::minimax_m3::request(runtime.context, Some(32768),
@@ -2453,7 +2453,7 @@ fn minimax_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() 
             attention: Some(AttentionPlacement::Heads), split_wire: None, physical_devices: &[0, 1],
             spark_ranks: 6, spark_bytes: 100 << 30, prefill: expected.prefill, decode_rows: 64,
             context_tokens: 1 << 20, pool_tokens: None, sequences: 16,
-            host: (512 << 30, 480 << 30), host_cache_bytes: Some(1 << 30), prefix_entries: 64,
+            host: (512 << 30, 480 << 30), host_cache_bytes: Some(1 << 30), prefix_entries: 64, prefix_mark_budget: 2 << 30,
             drafter: None, replies: Default::default(), head: crate::placement::planner::serving::BlasHead::Gemm,
             decode_graphs: mode != "off", expert_usage: false, resident_weight_limit: ResidentWeights(80 << 30),
         };
@@ -2515,4 +2515,174 @@ fn minimax_admission_requires_the_selected_attention_export() {
         assert!(matches!(&error, Refusal::MissingExport { export, .. } if export == &expected),
             "expected missing {expected}, got {error}");
     }
+}
+
+/// #493: MiniMax BMS layouts with `SPECULATOR=off` (`drafter: None`) admit standalone BMS
+/// open-page marks sized via `mark_slots_with_host` (2 staging slots with `HOST_CACHE_BYTES=auto`,
+/// budget-bounded slots with `HOST_CACHE_BYTES=0`, 0 with `PREFIX_CACHE_ENTRIES=0`), include the
+/// BMS mark segments in host-cache geometry, charge each rank's `minimax.cache.{gpu}.bms.marks`
+/// exactly once, and charge zero BMS owners for non-BMS (`fp8`) layouts.
+#[test]
+fn standalone_bms_marks_admit_exact_owners_without_drafter_and_zero_for_k1() {
+    use crate::families::minimax_m3::admission::{bms_mark_segments, gather, Coordinator, FactsRequest};
+    use crate::placement::{AttentionPlacement, CoordinatorCard, Onboard, ResidentWeights};
+    use cuteafd_core::{prefix::HostCacheGeometry, BmsPageLayout, GqaBmsKvLayout};
+    use cuteafd_ffi::minimax_m3::{bms_seal_exports, forward::Kind, KvLayout, Mode};
+
+    let (dir, expected) = heads_recipe_fixture_with_experts(128);
+    let checkpoint = Checkpoint::open(dir.path()).unwrap();
+    let cfg = MiniMaxM3Config::from_hf(&checkpoint.config).unwrap();
+    let catalog = crate::read_expert_catalog(dir.path()).unwrap();
+
+    // Add Heads BMS exports (`i4m` and `i8:i4m`) to the fixture manifest so full admission runs.
+    let mut programs = expected.manifest["programs"].as_array().unwrap().clone();
+    let base_decode = programs.iter().find(|p| p["name"] == "minimax_attention_decode_h32").unwrap().clone();
+    let base_extend = programs.iter().find(|p| p["name"] == "minimax_attention_extend_h32").unwrap().clone();
+    let base_pack = programs.iter().find(|p| p["name"] == "minimax_kv_pack_h2").unwrap().clone();
+    for record in [GqaBmsKvLayout::I4m, GqaBmsKvLayout::I8I4m] {
+        let kv = KvLayout::Bms(record);
+        let [kp, vp] = BmsPageLayout::gqa_planes(record, 2, 128, 64);
+        let channels = record.channels(2, 128, 128);
+        for (base, mode, rows) in [(&base_decode, Mode::AttentionDecode, 64u32), (&base_extend, Mode::AttentionExtend, 4096u32)] {
+            let mut entry = base.clone();
+            entry["name"] = mode.export_name(true, rows, kv).into();
+            entry["capacity_rows"] = rows.into();
+            for (k, v) in [("max_rows", rows as usize), ("max_batch", 64usize), ("query_heads", 32usize),
+                ("kv_heads", 2usize), ("record_bytes", kp.record), ("value_record_bytes", vp.record),
+                ("key_header_bytes", kp.header), ("value_header_bytes", vp.header),
+                ("bms_version", cuteafd_core::KV_BMS_PAGE_VERSION as usize)] {
+                entry["geometry"][k] = v.into();
+            }
+            entry["geometry"]["kv_format"] = record.label().into();
+            for field in ["scale_offset", "scale_stride"] { entry["geometry"].as_object_mut().unwrap().remove(field); }
+            for p in entry["pointers"].as_array_mut().unwrap() {
+                if p["name"] == "key_cache" {
+                    p["dtype"] = "uint8".into();
+                    p["shape"] = format!("[pool_pages,{}] BMS pages", kp.stride()).into();
+                } else if p["name"] == "value_cache" {
+                    p["dtype"] = "uint8".into();
+                    p["shape"] = format!("[pool_pages,{}] BMS pages", vp.stride()).into();
+                }
+            }
+            programs.push(entry);
+        }
+        let mut pack = base_pack.clone();
+        pack["name"] = Kind::KvPackHeads.export_name(kv).into();
+        for (k, v) in [("record_bytes", kp.record), ("value_record_bytes", vp.record),
+            ("key_header_bytes", kp.header), ("value_header_bytes", vp.header),
+            ("bms_version", cuteafd_core::KV_BMS_PAGE_VERSION as usize), ("staging_channels", channels)] {
+            pack["geometry"][k] = v.into();
+        }
+        pack["geometry"]["kv_format"] = record.label().into();
+        for field in ["scale_offset", "scale_stride"] { pack["geometry"].as_object_mut().unwrap().remove(field); }
+        let names = Kind::KvPackHeads.pointer_names(kv);
+        let shapes = [
+            "[rows,2,128]".to_string(), "[rows,2,128]".to_string(),
+            "[rows] (physical slots; negative skips writes)".to_string(),
+            format!("[pages,{}] BMS pages", kp.stride()), format!("[pages,{}] BMS pages", vp.stride()),
+            format!("[slots,64,{channels}] (layer open pages)"), "[rows] (staging slot; -1 skips staging)".to_string(),
+            format!("[rows,{channels}]"),
+        ];
+        let dtypes = ["bfloat16", "bfloat16", "int64", "uint8", "uint8", "bfloat16", "int32", "bfloat16"];
+        let roles = ["in", "in", "in", "out", "out", "out", "in", "out"];
+        pack["pointers"] = serde_json::json!((0..names.len()).map(|i| serde_json::json!({
+            "name": names[i], "dtype": dtypes[i], "shape": shapes[i], "role": roles[i]
+        })).collect::<Vec<_>>());
+        pack["scalars"] = serde_json::json!([
+            {"name": "rows", "type": "int32"},
+            {"name": "staging_slot_stride", "type": "int64"},
+            {"name": "launch_rows_stride", "type": "int64"},
+        ]);
+        programs.push(pack);
+        for seal in bms_seal_exports(true, record) {
+            programs.push(serde_json::json!({"name": seal}));
+        }
+    }
+    let manifest = std::sync::Arc::new(serde_json::json!({"programs": programs}));
+    let manifest_path = dir.path().join("PROGRAMS.bms.json");
+    std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+
+    let make_req = |kv_layout, host_cache_bytes, prefix_entries, prefix_mark_budget| FactsRequest {
+        kv_layout, target_pool_tokens: None, vision: crate::plan::MediaMode::Off, vision_replicas: 1,
+        media_cache_bytes: None, spark_rank_bytes: Vec::new(), checkpoint: &checkpoint, cfg: &cfg, catalog: &catalog,
+        manifest_path: &manifest_path, manifest: manifest.clone(),
+        coordinator: Coordinator::Planned { cards: vec![CoordinatorCard {
+            physical_bytes: 96 << 30, logical_bytes: 96 << 30 }; 2] },
+        attention: Some(AttentionPlacement::Heads), split_wire: None, physical_devices: &[0, 1],
+        spark_ranks: 4, spark_bytes: 100 << 30, prefill: expected.prefill, decode_rows: 64,
+        context_tokens: 8192, pool_tokens: Some(8192), sequences: 16,
+        host: (512 << 30, 480 << 30), host_cache_bytes, prefix_entries, prefix_mark_budget, drafter: None,
+        replies: Default::default(), head: crate::placement::planner::serving::BlasHead::Gemm,
+        decode_graphs: true, expert_usage: false, resident_weight_limit: ResidentWeights(80 << 30),
+    };
+
+    for record in [GqaBmsKvLayout::I4m, GqaBmsKvLayout::I8I4m] {
+        let kv = KvLayout::Bms(record);
+        let segs = bms_mark_segments(&cfg, kv, true, 2);
+        let seg_bytes = segs[0].bytes() as u64;
+        let total_mark_bytes = segs.iter().map(|s| s.bytes() as u64).sum::<u64>();
+
+        // 1. HOST_CACHE_BYTES=auto + PREFIX_CACHE_ENTRIES=64: 2 staging mark slots per GPU, exact host geometry.
+        let inputs = gather(&make_req(kv, None, 64, 2 << 30)).unwrap();
+        assert_eq!(inputs.bms_marks, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize);
+        let [k, v] = kv.page_bytes(2).map(|b| b as u64);
+        let page_bytes = (k + v + 64 * (cfg.msa.index_dim as u64 + 4)) * cfg.layers as u64 * 2;
+        let expected_geom = segs.iter().try_fold(HostCacheGeometry {
+            unit_rows: 64, page_bytes, mark_bytes: 0, draft_bytes: 0, draft_page_bytes: 0,
+        }, |g, &s| g.with_bms_marks(s)).unwrap();
+        assert_eq!(expected_geom.mark_bytes, total_mark_bytes);
+        assert_eq!(inputs.host_prefix.quota_bytes,
+            expected_geom.resolve(None, 8192, 16, 512 << 30, expected_geom.chunk_bytes()).unwrap());
+        let admitted = inputs.admit_serving(crate::placement::families::minimax_m3::request(
+            inputs.context, Some(8192), Onboard::Layers(0), inputs.prefill,
+            crate::placement::planner::Operation::Serving, None, Default::default(),
+        )).unwrap();
+        for gpu in 0..2 {
+            let id = format!("minimax.cache.{gpu}.bms.marks");
+            let found: Vec<_> = admitted.solved.facts.allocations.iter().filter(|a| a.id == id).collect();
+            assert_eq!(found.len(), 1, "{record:?} gpu{gpu}: single-counted BMS mark owner");
+            assert_eq!(found[0].bytes, 2 * seg_bytes);
+        }
+
+        // 2. HOST_CACHE_BYTES=0 + PREFIX_CACHE_ENTRIES=64: budget-bounded device mark slots.
+        let budget = 128 << 20;
+        let expected_slots = cuteafd_core::prefix::mark_slots_for(16, 64, total_mark_bytes, budget) as usize;
+        assert!(expected_slots > 2, "budget admits multiple device marks");
+        let no_host = gather(&make_req(kv, Some(0), 64, budget)).unwrap();
+        assert_eq!(no_host.bms_marks, expected_slots);
+        assert_eq!(no_host.host_prefix.quota_bytes, 0);
+        let admitted_no_host = no_host.admit_serving(crate::placement::families::minimax_m3::request(
+            no_host.context, Some(8192), Onboard::Layers(0), no_host.prefill,
+            crate::placement::planner::Operation::Serving, None, Default::default(),
+        )).unwrap();
+        for gpu in 0..2 {
+            let id = format!("minimax.cache.{gpu}.bms.marks");
+            let found: Vec<_> = admitted_no_host.solved.facts.allocations.iter().filter(|a| a.id == id).collect();
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].bytes, expected_slots as u64 * seg_bytes);
+        }
+
+        // 3. PREFIX_CACHE_ENTRIES=0: zero BMS mark slots and zero bms.marks allocation.
+        let disabled = gather(&make_req(kv, Some(0), 0, 2 << 30)).unwrap();
+        assert_eq!(disabled.bms_marks, 0);
+        let admitted_off = disabled.admit_serving(crate::placement::families::minimax_m3::request(
+            disabled.context, Some(8192), Onboard::Layers(0), disabled.prefill,
+            crate::placement::planner::Operation::Serving, None, Default::default(),
+        )).unwrap();
+        assert!(admitted_off.solved.facts.allocations.iter().all(|a| !a.id.ends_with(".bms.marks")));
+    }
+
+    // 4. Non-BMS (`fp8`): zero BMS marks and zero BMS allocations.
+    let fp8 = gather(&make_req(KvLayout::Fp8, None, 64, 2 << 30)).unwrap();
+    assert_eq!(fp8.bms_marks, 0);
+    let admitted_fp8 = fp8.admit_serving(crate::placement::families::minimax_m3::request(
+        fp8.context, Some(8192), Onboard::Layers(0), fp8.prefill,
+        crate::placement::planner::Operation::Serving, None, Default::default(),
+    )).unwrap();
+    assert!(admitted_fp8.solved.facts.allocations.iter().all(|a| !a.id.contains("bms")));
+
+    // Non-BMS inputs with stray bms_marks fail closed.
+    let mut bad = fp8;
+    bad.bms_marks = 2;
+    assert!(bad.bms_marks().is_err());
 }

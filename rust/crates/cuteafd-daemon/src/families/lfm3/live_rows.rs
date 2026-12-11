@@ -26,7 +26,7 @@
 //! thresholds below, so a live row of a bucketed replay keeps the bits of an
 //! exact-row launch.
 use super::rank::DECODE_SPLITS;
-use crate::shared::decode_graph::{check_bucket_thresholds, resolve_decode_graph_buckets,
+use crate::shared::decode_graph::{check_bucket_thresholds, resolve_decode_graph_buckets_with_preflight, BucketReason,
     zero_waste_row_bucket, zero_waste_row_buckets, BucketedTailCapturePolicy, DecodeGraphBuckets, DecodeGraphState,
     LiveDecodeRequirements, LiveTailEvidence, ProjectionThreshold};
 use anyhow::Result;
@@ -124,7 +124,8 @@ pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, graphs: im
     }
     // A malformed twin is a reason this build cannot bucket: `on` fails closed with it.
     let requirements = || requirements().unwrap_or_else(|error| LiveDecodeRequirements::ineligible(format!("{error:#}")));
-    let active = resolve_decode_graph_buckets(FAMILY, mode, graphs, &ladder(max_rows), requirements,
+    let active = resolve_decode_graph_buckets_with_preflight(FAMILY, requested, graphs, &ladder(max_rows),
+        (mode != requested).then_some(BucketReason::FamilyUnqualified), requirements,
         |buckets| check_bucket_thresholds(buckets, &route_thresholds()))?;
     if active {
         let checked = LiveDecodeRequirements::checked(Vec::new(), Vec::new());

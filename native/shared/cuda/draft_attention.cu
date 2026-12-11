@@ -446,7 +446,9 @@ int launch(const void* q, const void* k_block, const void* v_block, const void* 
     sinks, out, scratch, sequences, block_rows, heads, kv_heads, ring, max_keys, window, causal, \
     slices, sms, scale, stream, pages, table_width)
   if (pages) {
-    if (table_width < (max_keys - block_rows + 63) / 64 || window != 0) return cudaErrorInvalidValue;
+    // A windowed scan uploads its rebased table (#530): end - ctx + j stays page-relative,
+    // and the window bound end + row - window + 1 is unchanged by the rebase.
+    if (table_width < (max_keys - block_rows + 63) / 64) return cudaErrorInvalidValue;
     if (format == RingFormat::I8 && head_dim == 128) return ROUTE(128, RingFormat::I8, true);
     if (format == RingFormat::I8 && head_dim == 64) return ROUTE(64, RingFormat::I8, true);
     if (format == RingFormat::Fp8 && head_dim == 128) return ROUTE(128, RingFormat::Fp8, true);

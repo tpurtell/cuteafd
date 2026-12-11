@@ -385,6 +385,10 @@ impl CopyEngine for CudaCopyEngine<'_> {
     fn h2d_many(&mut self, stream: Stream, copies: &[(HostRange, DeviceRange)]) -> Result<()> {
         self.issue_many(stream, copies, false)
     }
+    fn check_registered(&self, ranges: &[DeviceRange]) -> Result<()> {
+        let Some(regions) = &self.regions else { return Ok(()) };
+        ranges.iter().try_for_each(|&range| regions.check(range))
+    }
     fn submission_count(&self) -> u64 { self.submissions }
     fn record(&mut self, stream: Stream) -> Result<Event> {
         self.next_event += 1;

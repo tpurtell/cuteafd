@@ -5,7 +5,7 @@ pub use crate::placement::families::deepseek_v41::resident::*;
 use super::*;
 use anyhow::{ensure, Context, Result};
 use crate::placement::families::deepseek_v41::admission::{self, Opaque, Owner, ProductionInput};
-use crate::placement::{self, families::deepseek_v41 as v41, ArchContext, Demand, Onboard, PoolPolicy,
+use crate::placement::{self, families::deepseek_v41 as v41, ArchContext, Demand, Onboard,
     ResidentWeights, SparkWorkingSet};
 use crate::placement::planner::{Lifetime, Location, Operation, PrefillShape};
 use v41::DraftInventory;
@@ -111,7 +111,7 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
         fixed.push(Demand::new(0, Category::Drafter, "external drafter weights",
             options.drafter_bytes, Basis::Exact).with_resident_weights(ResidentWeights(options.drafter_bytes)));
     }
-    let mut owners = v41::owners::TargetOwners::new(fixed, target, ranks, transport, marks)?;
+    let owners = v41::owners::TargetOwners::new(fixed, target, ranks, transport, marks)?;
     let catalog = input.expert_catalog()?;
     let (experts, workspace) = v41::expert_inventory(catalog, manifest, rows, ranks, sms, slots, span,
         decode_rows, lanes)?;
@@ -210,77 +210,246 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
     }
     if encoders.is_empty() { anyhow::bail!("requested bundled encoder has no executable device"); }
     let host = super::recipe_host_memory(options)?;
-    let host_facts = admission::HostFacts::prepare(&checkpoint.config,
-        &checkpoint.tensors.iter().map(|tensor| &tensor.meta).collect::<Vec<_>>(),
-        PrefillShape { rows, waves: slots as u64 }, lanes, ranks, spark_ranks, context, shape.concurrency,
-        dspark, options.host_cache_bytes, options.host_cache_bytes != Some(0) && turns > 0,
-        256 << 20, host, report.mapped_placement.cap_bytes, Some(report.mapped_placement.host_budget_bytes))?;
+    let header_refs = checkpoint.tensors.iter().map(|tensor| &tensor.meta).collect::<Vec<_>>();
+    let prefill_shape = PrefillShape { rows, waves: slots as u64 };
+    let prefix_enabled = options.host_cache_bytes != Some(0) && turns > 0;
+    let host_cache_mode = options.host_cache_placement;
+    let engram_placement = options.engram_placement;
+    let preload_cap = report.mapped_placement.cap_bytes;
+    let preload_budget = Some(report.mapped_placement.host_budget_bytes);
+    if engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark && preload_cap > 0 {
+        return Err(admission::SparkEngramPreloadConflict {
+            preload_cap_bytes: preload_cap,
+        }
+        .into());
+    }
+    let spark_host_cache_requested =
+        admission::resolve_v41_host_cache_target(host_cache_mode)
+            == cuteafd_core::remote_arena::ResolvedHostCachePlacement::Spark;
+    if spark_host_cache_requested {
+        ensure!(
+            spark_ranks > 0,
+            "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer"
+        );
+        ensure!(
+            prefix_enabled,
+            "HOST_CACHE_PLACEMENT=spark requires an enabled prefix host cache quota and nonzero prefix_cache_entries"
+        );
+    }
+    if notes.iter().any(|note| note.starts_with("embedding placement: host")) {
+        let bytes = checkpoint.tensors.iter().filter(|tensor| tensor.meta.name == "embed.weight")
+            .map(|tensor| tensor.meta.byte_length).sum();
+        physical.push(Owner::host(Category::Embedding, "embedding", bytes).at(Location::PINNED));
+    }
+    let budgets = admission::production_budgets(&cards, crate::placement::reserve::gpu("deepseek_v41"), Some(host), 0,
+        &options.spark_capacities(spark_ranks))?;
+    let request = admission::production_request(crate::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), options.pool_tokens, onboard,
+        prefill_shape,
+        Operation::Serving,
+        options.weight_budget_bytes, options.spark_reply_formats);
+    let media_cache_bytes = options.media_cache_bytes.unwrap_or(0);
+    let blas = v41::owners::blas_owners(ranks,
+        if mode.target() { crate::placement::planner::serving::BlasHead::Native }
+        else { options.bf16_target_head }, dspark)?;
+    let vision_arena = (vision_weights > 0).then(|| v41::weight_layout::vision_layout_from_headers(
+        checkpoint.tensors.iter().map(|tensor| &tensor.meta))).transpose()?;
+    let vision_extent = vision_arena.as_ref().map_or(0, |layout| layout.bytes() as u64);
+
+    let solve_v41 = |host_facts: &admission::HostFacts,
+                     candidate_encoders: Vec<crate::plan::encoder::EncoderPlacement>|
+     -> Result<admission::AdmittedV41> {
+        let mut owners_vec = physical.clone();
+        owners_vec.extend(host_facts.owners.clone());
+        let mut allowances_vec = reserves.clone();
+        allowances_vec.extend(host_facts.estimates.clone());
+        let mut prepared = ProductionInput {
+            blas: blas.clone(),
+            expert_usage: options.expert_usage,
+            config: &checkpoint.config,
+            gpus: ranks,
+            context,
+            pool: pool.clone(),
+            prefill: prefill_shape,
+            concurrency: shape.concurrency,
+            retained_turns: turns,
+            replicated: false,
+            spark_ranks,
+            onboard_minimum,
+            onboard_counts: onboard.layers(40).map(|layers| vec![layers]),
+            experts: experts.clone(),
+            workspace,
+            owners: owners_vec,
+            weight_arenas: target_layout.ranks.clone(),
+            startup: startup.clone(),
+            allowances: allowances_vec,
+            draft: draft.clone(),
+            encoders: Vec::new(),
+            media_cache_bytes: 0,
+            resident_weight_limit: options.weight_budget_bytes,
+            spark_reply_formats: options.spark_reply_formats,
+            operation: Operation::Serving,
+            budgets: budgets.clone(),
+        }.prepare()?;
+        prepared.recipe.encoders = candidate_encoders;
+        prepared.recipe.vision_arena = vision_arena.clone();
+        prepared.recipe.media_cache_bytes = media_cache_bytes;
+        Ok(prepared.admit(request.clone())?)
+    };
+
+    // Reuse the daemon's two-step probe-then-refine pattern without changing the shared solver
+    // (Review #1714 condition #3):
+    // 1. Solve with Local host facts to determine the admitted encoder placement and RTX
+    //    onboarding count.
+    // 2. Compute exact per-rank Spark leftovers via the ONE shared `v41_spark_leftover_bytes`
+    //    (including exact Spark vision tower deduction on hosting ranks and capped carveout),
+    //    evaluate RemoteArena HostFacts, and re-solve once with the admitted encoder pinned.
+    let explicit_spark_commit = cuteafd_core::remote_arena::RemoteArenaDecision::Commit;
+    let spark_engram_commit = (engram_placement
+        == cuteafd_core::remote_arena::EngramPlacementMode::Spark)
+        .then_some(&explicit_spark_commit);
+    let probe_host = admission::HostFacts::prepare_with_spark_plan(
+        &checkpoint.config,
+        &header_refs,
+        prefill_shape,
+        lanes,
+        ranks,
+        spark_ranks,
+        context,
+        shape.concurrency,
+        dspark,
+        options.host_cache_bytes,
+        prefix_enabled && !spark_host_cache_requested,
+        256 << 20,
+        host,
+        preload_cap,
+        preload_budget,
+        cuteafd_core::remote_arena::HostCachePlacementMode::Local,
+        cuteafd_core::remote_arena::EngramPlacementMode::Local,
+        false,
+        None,
+        None,
+        None,
+    )?;
+    let probe_admitted = solve_v41(&probe_host, encoders.clone())?;
+    let mut encoder = encoders[probe_admitted.solved.decisions.encoder.context("missing admitted encoder")?].clone();
+    if report.vision == crate::plan::MediaMode::Auto && vision_weights > 0
+        && encoder.kind == crate::plan::encoder::EncoderKind::Off {
+        encoder.reason = format!("Auto disabled image input at the pool-first/onboarding solution: {}; free memory or choose a smaller layout",
+            probe_admitted.solved.encoder_diagnostics.iter().map(|(reason, _)| reason.as_str()).collect::<Vec<_>>().join("; "));
+        encoder.shortfall = probe_admitted.solved.encoder_diagnostics.iter().map(|(_, bytes)| *bytes)
+            .filter(|bytes| *bytes > 0).min().unwrap_or(0);
+        tracing::warn!(reason = %encoder.reason, shortfall_bytes = encoder.shortfall, "bundled vision disabled by shared admission");
+    }
+    let solved_onboard = probe_admitted.placement.onboard_layers;
+    let spark_layers: Vec<usize> = (solved_onboard..40).collect();
+    let spark_leftovers = if spark_ranks == 0 {
+        Vec::new()
+    } else {
+        let spark_capacity_parts = options.spark_capacity_parts(spark_ranks);
+        let spark_io_bytes = if spark_layers.is_empty() {
+            0
+        } else {
+            let rings = cuteafd_core::SparkRings {
+                max_frame_bytes: 64 << 20,
+                depth: 8,
+                slot_bytes: 8 << 20,
+                alignment: 4096,
+            };
+            admission::v41_spark_io_bytes(
+                catalog,
+                u32::try_from(rows)?,
+                lanes,
+                options.decode_rows,
+                rings,
+            )?
+        };
+        let mut spark_vision_per_rank = vec![0u64; spark_ranks];
+        let vision_spark_ranks = encoder.spark_ranks();
+        if !vision_spark_ranks.is_empty() {
+            let vision_bytes = admission::v41_spark_vision_bytes_from_headers(
+                checkpoint.tensors.iter().map(|tensor| &tensor.meta),
+            )?;
+            debug_assert_eq!(vision_bytes, vision_extent.saturating_add(encoder.scratch));
+            for rank in vision_spark_ranks {
+                if rank < spark_ranks {
+                    spark_vision_per_rank[rank] = vision_bytes;
+                }
+            }
+        }
+        admission::v41_spark_leftover_bytes(
+            catalog,
+            &spark_capacity_parts,
+            &spark_layers,
+            slots as u64,
+            spark_io_bytes,
+            &spark_vision_per_rank,
+        )?
+    };
+    let host_facts = admission::HostFacts::prepare_with_spark_plan(
+        &checkpoint.config,
+        &header_refs,
+        prefill_shape,
+        lanes,
+        ranks,
+        spark_ranks,
+        context,
+        shape.concurrency,
+        dspark,
+        options.host_cache_bytes,
+        prefix_enabled,
+        256 << 20,
+        host,
+        preload_cap,
+        preload_budget,
+        host_cache_mode,
+        engram_placement,
+        false,
+        (!spark_leftovers.is_empty()).then_some(spark_leftovers.as_slice()),
+        spark_engram_commit,
+        None,
+    )?;
+    if spark_host_cache_requested {
+        let spark_plan = host_facts.spark_remote_arena_plan.as_ref().context(
+            "HOST_CACHE_PLACEMENT=spark requires a Spark RemoteArena plan across live Spark peers",
+        )?;
+        let grant = spark_plan.kv.per_rank_grant.with_context(|| {
+            format!(
+                "HOST_CACHE_PLACEMENT=spark refused: Spark cluster has insufficient leftover RAM for remote-arena/kv (requested={} B, granted={} B)",
+                spark_plan.kv.requested_cluster_bytes,
+                spark_plan.kv.granted_cluster_bytes,
+            )
+        })?;
+        ensure!(
+            grant.bytes > 0,
+            "HOST_CACHE_PLACEMENT=spark refused: zero per-rank remote-arena/kv grant"
+        );
+    }
+    let admitted = if spark_ranks > 0 {
+        let refined = solve_v41(&host_facts, vec![encoder.clone()])?;
+        ensure!(
+            refined.placement.onboard_layers == solved_onboard,
+            "V4.1 Spark leftover re-solve changed onboarding count ({solved_onboard} -> {})",
+            refined.placement.onboard_layers
+        );
+        refined
+    } else {
+        probe_admitted
+    };
     report.mapped_placement = host_facts.mapped.clone();
     report.bytes_by_owner.remove("host-preloaded");
     if host_facts.mapped.preloaded_bytes > 0 {
         report.bytes_by_owner.insert("host-preloaded".into(), host_facts.mapped.preloaded_bytes);
     }
     mapped_table_note(report, &mut notes);
-    if notes.iter().any(|note| note.starts_with("embedding placement: host")) {
-        let bytes = checkpoint.tensors.iter().filter(|tensor| tensor.meta.name == "embed.weight")
-            .map(|tensor| tensor.meta.byte_length).sum();
-        physical.push(Owner::host(Category::Embedding, "embedding", bytes).at(Location::PINNED));
-    }
-    physical.extend(host_facts.owners.clone());
-    reserves.extend(host_facts.estimates.clone());
-    let budgets = admission::production_budgets(&cards, crate::placement::reserve::gpu("deepseek_v41"), Some(host), 0,
-        &options.spark_capacities(spark_ranks))?;
-    let request = admission::production_request(crate::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), options.pool_tokens, onboard,
-        PrefillShape { rows, waves: slots as u64 },
-        Operation::Serving,
-        options.weight_budget_bytes, options.spark_reply_formats);
-    let media_cache_bytes = options.media_cache_bytes.unwrap_or(0);
-    let mut prepared = ProductionInput {
-        blas: v41::owners::blas_owners(ranks,
-            if mode.target() { crate::placement::planner::serving::BlasHead::Native }
-            else { options.bf16_target_head }, dspark)?,
-        expert_usage: options.expert_usage,
-        config: &checkpoint.config,
-        gpus: ranks,
-        context,
-        pool,
-        prefill: PrefillShape { rows, waves: slots as u64 },
-        concurrency: shape.concurrency,
-        retained_turns: turns,
-        replicated: false,
-        spark_ranks,
-        onboard_minimum,
-        onboard_counts: onboard.layers(40).map(|layers| vec![layers]),
-        experts,
-        workspace,
-        owners: physical.drain(..).collect(),
-        weight_arenas: target_layout.ranks.clone(),
-        startup,
-        allowances: reserves,
-        draft,
-        encoders: Vec::new(),
-        media_cache_bytes: 0,
-        resident_weight_limit: options.weight_budget_bytes,
-        spark_reply_formats: options.spark_reply_formats,
-        operation: Operation::Serving,
-        budgets,
-    }.prepare()?;
-    prepared.recipe.encoders = encoders.clone();
-    prepared.recipe.vision_arena = (vision_weights > 0).then(|| v41::weight_layout::vision_layout_from_headers(
-        checkpoint.tensors.iter().map(|tensor| &tensor.meta))).transpose()?;
-    prepared.recipe.media_cache_bytes = media_cache_bytes;
-    let vision_extent = prepared.recipe.vision_arena.as_ref().map_or(0, |layout| layout.bytes() as u64);
-    let admitted = prepared.admit(request)?;
+    let planned_engram = crate::plan::PlannedEngramPlacement::from_decision(&host_facts.engram_decision);
+    notes.push(format!(
+        "engram placement: {} (requested {}; {})",
+        planned_engram.status, planned_engram.requested, planned_engram.reason
+    ));
+    report.engram_placement = Some(planned_engram);
+    report.spark_remote_arena_plan = host_facts.spark_remote_arena_plan.clone();
+    report.spark_leftover_bytes = (!spark_leftovers.is_empty()).then_some(spark_leftovers);
     report.host_ledger = Some(admitted.host_ledger(host_facts.prefix_bytes)?);
-    let mut encoder = encoders[admitted.solved.decisions.encoder.context("missing admitted encoder")?].clone();
-    if report.vision == crate::plan::MediaMode::Auto && vision_weights > 0
-        && encoder.kind == crate::plan::encoder::EncoderKind::Off {
-        encoder.reason = format!("Auto disabled image input at the pool-first/onboarding solution: {}; free memory or choose a smaller layout",
-            admitted.solved.encoder_diagnostics.iter().map(|(reason, _)| reason.as_str()).collect::<Vec<_>>().join("; "));
-        encoder.shortfall = admitted.solved.encoder_diagnostics.iter().map(|(_, bytes)| *bytes)
-            .filter(|bytes| *bytes > 0).min().unwrap_or(0);
-        tracing::warn!(reason = %encoder.reason, shortfall_bytes = encoder.shortfall, "bundled vision disabled by shared admission");
-    }
     if encoder.kind == crate::plan::encoder::EncoderKind::Off {
         if let Some(component) = report.components.iter_mut().find(|c| c.component == Component::Vision)
             .filter(|c| c.status != Status::Unused) {

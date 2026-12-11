@@ -268,6 +268,9 @@ def main():
     parser.add_argument("--official-anchor-state", type=Path, help="retained 512-token native final-state manifest")
     parser.add_argument("--prefix-only", action="store_true")
     parser.add_argument("--pilot-layers", type=int, choices=(2,))
+    parser.add_argument("--exits", type=lambda v: [int(x) for x in v.split(",")],
+                        help="layers whose BF16 residual exits are written to OUT/exits/<window>/layerNN.bin "
+                             "(#530 tap check: 0,1,2,15,16,17,30,31,32,45,46,47,60,61,62)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--metadata-only", action="store_true")
     mode.add_argument("--check-only", action="store_true")

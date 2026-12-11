@@ -97,12 +97,183 @@ impl NativeDsparkLayout {
     }
 }
 
+/// Rows of one shared draft page (`DraftPagePool`).
+const PAGE_ROWS: usize = 64;
+
+/// Where a block drafter keeps its context K/V. The binding chooses it; it is never
+/// inferred from the checkpoint window. `window` is the attention mask window: the
+/// checkpoint's `sliding_window`, or an explicit context-window override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftStorage {
+    /// Slot-local ring whose capacity equals the window.
+    Ring { window: usize },
+    /// Shared draft pages at absolute positions up to `context_limit`.
+    Paged { context_limit: usize, window: Option<usize> },
+}
+
+/// A windowed paged draft step's bounded scan of one sequence's absolute page table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageScan {
+    /// Committed context keys the step scans.
+    pub keys: usize,
+    /// First absolute page the uploaded table row starts at.
+    pub first_page: usize,
+    /// The frontier relative to `first_page`'s first row (the kernel's `end`).
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DraftStorageError {
+    #[error("draft storage needs a positive capacity and window within native indexing")]
+    Extent,
+    #[error("windowed paged drafts bind at origin 0 with valid_from at the origin (origin {origin}, valid_from {valid_from})")]
+    WindowedOrigin { origin: usize, valid_from: usize },
+    #[error("draft frontier {frontier} is outside origin {origin} and context limit {limit}")]
+    Frontier { origin: usize, frontier: usize, limit: usize },
+    #[error("ring draft storage has no page table")]
+    NotPaged,
+}
+
+impl DraftStorage {
+    /// Today's storage for a drafter whose (possibly overridden) window is `window`:
+    /// a windowed drafter keeps its ring, a full-context drafter pages up to `context`.
+    pub fn legacy(window: Option<usize>, context: usize) -> Self {
+        match window {
+            Some(window) => Self::Ring { window },
+            None => Self::Paged { context_limit: context, window: None },
+        }
+    }
+
+    /// Positions one slot addresses: the ring rows, or the paged context limit.
+    pub fn capacity(self) -> usize {
+        match self { Self::Ring { window } => window, Self::Paged { context_limit, .. } => context_limit }
+    }
+
+    /// The attention window the kernel masks with (`None` for full attention).
+    pub fn window(self) -> Option<usize> {
+        match self { Self::Ring { window } => Some(window), Self::Paged { window, .. } => window }
+    }
+
+    pub fn is_paged(self) -> bool { matches!(self, Self::Paged { .. }) }
+
+    /// Page-table entries per sequence one draft step uploads; 0 for a ring. A
+    /// windowed scan of at most W - 1 keys can start inside a page, hence the + 1.
+    pub fn table_width(self) -> usize {
+        match self {
+            Self::Ring { .. } => 0,
+            Self::Paged { context_limit, window: None } => context_limit.div_ceil(PAGE_ROWS),
+            Self::Paged { window: Some(window), .. } => window.saturating_sub(1).div_ceil(PAGE_ROWS) + 1,
+        }
+    }
+
+    /// Bound on one step's attention keys (context scan plus the block): it sizes
+    /// the attention workspace, never the context limit of a windowed scan.
+    pub fn scan_keys(self, block: usize) -> usize {
+        let context = match self {
+            Self::Ring { window } => window,
+            Self::Paged { context_limit, window: None } => context_limit,
+            Self::Paged { context_limit, window: Some(window) } => context_limit.min(window.saturating_sub(1)),
+        };
+        context.saturating_add(block)
+    }
+
+    pub fn validate(self, block: usize) -> Result<(), DraftStorageError> {
+        let capacity = self.capacity();
+        if capacity == 0 || self.window() == Some(0)
+            || capacity.checked_add(block).is_none_or(|n| n > i32::MAX as usize)
+            || self.window().is_some_and(|window| window.checked_add(block).is_none_or(|n| n > i32::MAX as usize)) {
+            return Err(DraftStorageError::Extent);
+        }
+        Ok(())
+    }
+
+    /// The context scan of one sequence bound at `origin`, committed to `frontier`, as
+    /// a draft step asks for it (`valid_from`). Full-context pages scan from the origin
+    /// with relative pages. A windowed scan reads only the last W - 1 keys of absolute
+    /// pages, so it refuses any origin but 0.
+    pub fn page_scan(self, origin: usize, valid_from: usize, frontier: usize) -> Result<PageScan, DraftStorageError> {
+        let Self::Paged { context_limit, window } = self else { return Err(DraftStorageError::NotPaged) };
+        if window.is_some() && (origin != 0 || valid_from != origin) {
+            return Err(DraftStorageError::WindowedOrigin { origin, valid_from });
+        }
+        if origin > frontier || frontier > context_limit {
+            return Err(DraftStorageError::Frontier { origin, frontier, limit: context_limit });
+        }
+        Ok(match window {
+            None => PageScan { keys: frontier - origin, first_page: 0, end: frontier - origin },
+            Some(window) => {
+                let keys = frontier.min(window.saturating_sub(1));
+                let first_page = (frontier - keys) / PAGE_ROWS;
+                PageScan { keys, first_page, end: frontier - first_page * PAGE_ROWS }
+            }
+        })
+    }
+}
+
+/// The roles of `BlockDsparkConfig::projection_shapes`, in load order.
+pub const PROJECTION_ROLES: [&str; 6] = ["fc", "qkv", "context-kv", "o", "gate-up", "down"];
+
+/// How the shared Qwen3 block drafter stores each checkpoint projection. Every
+/// binding converts its matrices uniformly, except Ergo (#530): `SPECULATOR_FP8`
+/// converts its body projections and keeps fc BF16. Norms and the Markov and
+/// confidence heads never convert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DsparkMatrixPolicy {
+    pub body: crate::families::glm5::draft_representation::GlmDraftRepresentation,
+    pub fc: crate::families::glm5::draft_representation::GlmDraftRepresentation,
+}
+
+impl DsparkMatrixPolicy {
+    pub const fn uniform(representation: crate::families::glm5::draft_representation::GlmDraftRepresentation) -> Self {
+        Self { body: representation, fc: representation }
+    }
+
+    /// `body` projections, BF16 fc.
+    pub const fn bf16_fc(body: crate::families::glm5::draft_representation::GlmDraftRepresentation) -> Self {
+        Self { body, fc: crate::families::glm5::draft_representation::GlmDraftRepresentation::Bf16Only }
+    }
+
+    pub fn is_uniform(self) -> bool { self.body == self.fc }
+
+    /// The storage of projection `index` of `PROJECTION_ROLES`.
+    fn role(self, index: usize) -> crate::families::glm5::draft_representation::GlmDraftRepresentation {
+        if index == 0 { self.fc } else { self.body }
+    }
+
+    /// The storage of the recipe matrix of `parts` (dialect tensor names).
+    pub fn matrix(self, cfg: &BlockDsparkConfig, parts: &[(&str, usize)])
+        -> crate::families::glm5::draft_representation::GlmDraftRepresentation {
+        match parts {
+            [(name, _)] if *name == cfg.dialect.tensor("fc.weight") => self.fc,
+            _ => self.body,
+        }
+    }
+
+    /// The projections of `shapes` (in `PROJECTION_ROLES` order) stored as `representation`.
+    pub fn select(self, shapes: &[(usize, usize)],
+        representation: crate::families::glm5::draft_representation::GlmDraftRepresentation) -> Vec<(usize, usize)> {
+        shapes.iter().enumerate().filter(|(index, _)| self.role(*index) == representation)
+            .map(|(_, shape)| *shape).collect()
+    }
+}
+
+impl From<crate::families::glm5::draft_representation::GlmDraftRepresentation> for DsparkMatrixPolicy {
+    fn from(representation: crate::families::glm5::draft_representation::GlmDraftRepresentation) -> Self {
+        Self::uniform(representation)
+    }
+}
+
 /// Physical owners of the shared Qwen3 block executor, excluding target taps/head.
-/// Window rings are slot-local; native full-context layers share the target token pool.
+/// Ring storage is slot-local; paged storage shares the target token pool.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlockDsparkRuntimeLayout {
+    /// The body projections' storage.
     pub representation: crate::families::glm5::draft_representation::GlmDraftRepresentation,
+    /// `fc.weight`'s storage: `representation`, except a binding that keeps fc BF16.
+    pub fc: crate::families::glm5::draft_representation::GlmDraftRepresentation,
     pub config: BlockDsparkConfig,
+    pub storage: DraftStorage,
+    /// `storage.capacity()`: ring rows or the paged context limit.
     pub context_capacity: usize,
     pub target_tokens: usize,
     pub kv_cache: cuteafd_core::GqaPlaneKvLayout,
@@ -137,21 +308,33 @@ impl BlockDsparkRuntimeLayout {
             slots.checked_mul(context).ok_or_else(||anyhow::anyhow!("block capacity overflow"))?,0)
     }
 
+    /// Today's storage for the checkpoint window or a positive `context_window`
+    /// override: a windowed drafter keeps its ring, a full-context one pages to `context`.
+    #[allow(clippy::too_many_arguments)]
     pub fn with_context(snapshot: &Path, slots: usize, sequences: usize, sms: usize, arena: &str,
         kv_cache: cuteafd_core::GqaPlaneKvLayout,
         representation: crate::families::glm5::draft_representation::GlmDraftRepresentation,
         context: usize, target_tokens: usize, context_window: usize) -> anyhow::Result<Self> {
+        let window = BlockDsparkConfig::read(snapshot)?.with_context_window(context_window)?.window;
+        Self::with_storage(snapshot, slots, sequences, sms, arena, kv_cache, representation,
+            DraftStorage::legacy(window, context), target_tokens)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_storage(snapshot: &Path, slots: usize, sequences: usize, sms: usize, arena: &str,
+        kv_cache: cuteafd_core::GqaPlaneKvLayout, matrices: impl Into<DsparkMatrixPolicy>,
+        storage: DraftStorage, target_tokens: usize) -> anyhow::Result<Self> {
         use anyhow::{ensure, Context};
         use crate::families::glm5::draft_representation::GlmDraftCapacity;
-        let config = BlockDsparkConfig::read(snapshot)?.with_context_window(context_window)?;
+        let matrices = matrices.into();
+        let config = BlockDsparkConfig::read(snapshot)?.with_storage(storage)?;
         ensure!(config.dialect == DsparkDialect::Qwen3 && config.backbone.is_qwen3(config.head_dim)
             && matches!(config.head_dim, 64 | 128) && matches!(config.rank, 256 | 512)
             && supports_sequences(sequences) && sequences <= slots && sms > 0,
             "unsupported shared Qwen3 block drafter arithmetic/capacity");
         let capacity = GlmDraftCapacity::new(slots, sequences, config.block)?;
-        let window = config.window.unwrap_or(context);
-        let cache = config.paged_cache_layout(slots, window, target_tokens, kv_cache)?;
-        let weight_requests = block_dspark_arena_requests(snapshot, representation)?;
+        let cache = config.paged_cache_layout(storage, slots, target_tokens, kv_cache)?;
+        let weight_requests = block_dspark_arena_requests(snapshot, matrices)?;
         let weights = crate::serving_capacity::WeightArenaLayout::new(arena, weight_requests.clone())?;
         let mul = |values: &[usize]| values.iter().try_fold(1usize, |n, value| n.checked_mul(*value))
             .context("block runtime owner extent overflow");
@@ -168,7 +351,7 @@ impl BlockDsparkRuntimeLayout {
                 push(format!("layer.{layer}.{plane}"), cache.layer_bytes[layer] / 2);
             }
         }
-        if config.window.is_none() {
+        if storage.is_paged() {
             push("context.page-table".into(),usize::try_from(cache.page_table_bytes)?);
         }
         for (name,width,bytes) in [("taps",mul(&[config.taps.len(),h])?,2), ("fused",h,2),
@@ -189,8 +372,8 @@ impl BlockDsparkRuntimeLayout {
         push("workspace.attention".into(),usize::try_from(crate::serving_capacity::draft_attention_workspace_bytes(
             sequences as u64, config.kv_heads as u64,
             mul(&[config.heads / config.kv_heads, config.block])?.div_ceil(32) as u64,
-            add(&[window, config.block])? as u64, config.head_dim as u64, sms as u64)?)?);
-        let mut layout = Self { representation, config, context_capacity:window, target_tokens, kv_cache, weight_requests, capacity, weights, buffers,
+            storage.scan_keys(config.block) as u64, config.head_dim as u64, sms as u64)?)?);
+        let mut layout = Self { representation: matrices.body, fc: matrices.fc, config, storage, context_capacity:storage.capacity(), target_tokens, kv_cache, weight_requests, capacity, weights, buffers,
             host_landing:mul(&[rows,8])?, reduction_bytes:0,reduction_peer:false,exchange_buffers:Vec::new() };
         layout.set_fp8_scratch(sms)?;
         Ok(layout)
@@ -199,8 +382,8 @@ impl BlockDsparkRuntimeLayout {
     pub fn with_pool_tokens(&self, tokens: usize) -> anyhow::Result<Self> {
         use anyhow::Context;
         let mut layout = self.clone();
-        if self.config.window.is_some() { return Ok(layout); }
-        let cache = self.config.paged_cache_layout(self.capacity.context_slots,self.context_capacity,tokens,self.kv_cache)?;
+        if !self.storage.is_paged() { return Ok(layout); }
+        let cache = self.config.paged_cache_layout(self.storage,self.capacity.context_slots,tokens,self.kv_cache)?;
         for (name,bytes) in &mut layout.buffers {
             if name.ends_with(".k_ring") || name.ends_with(".v_ring") {
                 let layer:usize = name.strip_prefix("layer.").and_then(|n| n.split('.').next())
@@ -271,11 +454,19 @@ impl BlockDsparkRuntimeLayout {
         Ok(layout)
     }
 
+    /// How each checkpoint projection is stored.
+    pub fn matrices(&self) -> DsparkMatrixPolicy {
+        DsparkMatrixPolicy { body: self.representation, fc: self.fc }
+    }
+
+    /// GEMV scratch for the FP8 projections only: a BF16 fc needs none.
     fn set_fp8_scratch(&mut self, sms: usize) -> anyhow::Result<()> {
+        use crate::families::glm5::draft_representation::GlmDraftRepresentation;
         self.buffers.retain(|(name,_)| name != "workspace.fp8-linear");
-        if self.representation == crate::families::glm5::draft_representation::GlmDraftRepresentation::Fp8Only {
+        let shapes = self.matrices().select(&self.projection_shapes(), GlmDraftRepresentation::Fp8Only);
+        if !shapes.is_empty() {
             let rows = 2048usize.max(self.capacity.block_rows);
-            let bytes = self.projection_shapes().into_iter().map(|(k,n)|
+            let bytes = shapes.into_iter().map(|(k,n)|
                 crate::families::glm5::draft_representation::draft_fp8_scratch_bytes(rows as u64,k as u64,n as u64,sms as u64,0))
                 .max().unwrap_or(256);
             self.buffers.push(("workspace.fp8-linear".into(), usize::try_from(bytes)?.max(256)));
@@ -284,30 +475,26 @@ impl BlockDsparkRuntimeLayout {
     }
 
     pub fn projection_shapes(&self)->Vec<(usize,usize)> {
-        let c=&self.config;
-        let (h,q,kv)=(c.hidden,c.heads*c.head_dim,c.kv_heads*c.head_dim);
-        vec![(c.taps.len()*h,h),(h,q+2*kv),(h,2*kv),(q,h),(h,2*c.intermediate),(c.intermediate,h)]
+        self.config.projection_shapes()
     }
 
+    /// The BF16 projection programs this layout links, validated against the raw manifest.
     pub fn validate_projection_programs(&self,manifest:&serde_json::Value)->anyhow::Result<Vec<String>> {
-        if self.representation == crate::families::glm5::draft_representation::GlmDraftRepresentation::Fp8Only {
-            return Ok(Vec::new());
-        }
         let rows=2048usize.max(self.capacity.block_rows).max(64);
-        self.projection_shapes().into_iter().map(|(k,n)|Ok(cuteafd_ffi::draft_projection::validate_package_geometry(
-            manifest,k,n,rows)?)).collect()
+        self.config.linked_projections(self.matrices()).into_iter().map(|(_,k,n)|Ok(
+            cuteafd_ffi::draft_projection::validate_package_geometry(manifest,k,n,rows)?)).collect()
     }
 
-    /// One 64-row full-context draft page of every layer's K and V planes, as the drafter's
-    /// page pool holds it; 0 for a windowed drafter, whose rings ride the prefix marks.
+    /// One 64-row draft page of every layer's K and V planes, as the drafter's page
+    /// pool holds it; 0 for ring storage, whose rings ride the prefix marks.
     pub fn draft_page_bytes(&self) -> anyhow::Result<usize> {
-        Ok(self.config.paged_cache_layout(self.capacity.context_slots, self.context_capacity,
+        Ok(self.config.paged_cache_layout(self.storage, self.capacity.context_slots,
             cuteafd_core::prefix::DRAFT_PAGE_ROWS as usize, self.kv_cache)?.page_bytes())
     }
 
     pub fn window_mark_bytes(&self) -> anyhow::Result<usize> {
         use anyhow::Context;
-        let Some(window) = self.config.window else { return Ok(0); };
+        let DraftStorage::Ring { window } = self.storage else { return Ok(0); };
         [self.config.layers,2,window,self.kv_cache.plane_record_bytes(self.config.kv_heads,self.config.head_dim)]
             .into_iter().try_fold(1usize, |n,v| n.checked_mul(v)).context("block snapshot extent overflow")?
             .checked_add(16).and_then(|n| n.checked_add(255)).map(|n| n / 256 * 256)
@@ -610,6 +797,22 @@ impl BlockDsparkConfig {
         Ok(self)
     }
 
+    /// Projections `(k, n)` in load order (`PROJECTION_ROLES`): fc, qkv, context K/V,
+    /// o, gate/up, down.
+    pub fn projection_shapes(&self) -> Vec<(usize, usize)> {
+        let (h, q, kv) = (self.hidden, self.heads * self.head_dim, self.kv_heads * self.head_dim);
+        vec![(self.taps.len() * h, h), (h, q + 2 * kv), (h, 2 * kv), (q, h), (h, 2 * self.intermediate), (self.intermediate, h)]
+    }
+
+    /// `(role, k, n)` of every projection `matrices` keeps BF16: the BF16 programs the
+    /// drafter links, in load order.
+    pub fn linked_projections(&self, matrices: DsparkMatrixPolicy) -> Vec<(&'static str, usize, usize)> {
+        use crate::families::glm5::draft_representation::GlmDraftRepresentation;
+        PROJECTION_ROLES.into_iter().zip(self.projection_shapes()).enumerate()
+            .filter(|(index, _)| matrices.role(*index) == GlmDraftRepresentation::Bf16Only)
+            .map(|(_, (role, (k, n)))| (role, k, n)).collect()
+    }
+
     pub fn tap_sites(&self) -> Vec<cuteafd_core::TapSite> {
         self.taps.iter().copied().map(cuteafd_core::TapSite::LayerExit).collect()
     }
@@ -644,33 +847,45 @@ impl BlockDsparkConfig {
             taps: parsed.target_layers, vocab, window: Some(parsed.sliding_window), causal: false })
     }
 
-    /// Full layers share the target token budget; windowed layers keep their
-    /// original slot-local rings. Both use the shared draft cache inventory.
-    pub fn paged_cache_layout(&self, slots: usize, context: usize, target_tokens: usize,
+    /// This config under `storage`: a ring or windowed paged storage applies its window
+    /// (the checkpoint's own, or an explicit override); full-context paged storage
+    /// refuses a sliding checkpoint, whose mask it would drop.
+    pub fn with_storage(self, storage: DraftStorage) -> Result<Self, DsparkConfigError> {
+        storage.validate(self.block).map_err(|error| DsparkConfigError::Unsupported(error.to_string()))?;
+        match storage.window() {
+            Some(window) => self.with_context_window(window),
+            None if self.window.is_some() => Err(DsparkConfigError::Unsupported(
+                "full-context paged storage would drop the checkpoint's sliding window".into())),
+            None => Ok(self),
+        }
+    }
+
+    /// Paged storage shares the target token budget at any window; rings stay
+    /// slot-local. Both use the shared draft cache inventory.
+    pub fn paged_cache_layout(&self, storage: DraftStorage, slots: usize, target_tokens: usize,
         kv: cuteafd_core::GqaPlaneKvLayout) -> Result<super::dflash::DraftCacheLayout, DsparkConfigError> {
         let invalid = || DsparkConfigError::Unsupported("invalid dSpark paged cache admission".into());
-        if slots == 0 || context == 0 || target_tokens == 0
-            || context.checked_add(self.block).is_none_or(|n| n > i32::MAX as usize)
-            || self.window.is_some_and(|window| window != context) { return Err(invalid()); }
+        if slots == 0 || target_tokens == 0 || storage.validate(self.block).is_err()
+            || self.window != storage.window() { return Err(invalid()); }
         if kv == cuteafd_core::GqaPlaneKvLayout::I8
             && (!matches!(self.head_dim, 64 | 128) || !(1..=4096).contains(&self.kv_heads)) {
             return Err(DsparkConfigError::Unsupported(
                 "integer dSpark planes require 64- or 128-wide heads and 1..=4096 KV heads".into()));
         }
-        let pages = target_tokens.div_ceil(64);
-        let rows = pages.checked_mul(64).ok_or_else(invalid)?;
+        let pages = target_tokens.div_ceil(PAGE_ROWS);
+        let rows = pages.checked_mul(PAGE_ROWS).ok_or_else(invalid)?;
         if rows > i32::MAX as usize { return Err(invalid()); }
         let plane = kv.plane_record_bytes(self.kv_heads, self.head_dim);
         let record_bytes = plane.checked_mul(2).ok_or_else(invalid)?;
-        let full = self.window.is_none();
-        let cache_rows = if full { rows } else { slots.checked_mul(context).ok_or_else(invalid)? };
+        let paged = storage.is_paged();
+        let cache_rows = if paged { rows } else { slots.checked_mul(storage.capacity()).ok_or_else(invalid)? };
         let layer_bytes = cache_rows.checked_mul(record_bytes).ok_or_else(invalid)?;
         let total = layer_bytes.checked_mul(self.layers).ok_or_else(invalid)? as u64;
-        let page_table_bytes = if full { slots.checked_mul(context.div_ceil(64))
-            .and_then(|n| n.checked_mul(4)).ok_or_else(invalid)? as u64 } else { 0 };
-        Ok(super::dflash::DraftCacheLayout { target_tokens, page_rows: 64, pages, record_bytes,
-            full_layers: if full { self.layers } else { 0 },
-            window_bytes: if full { 0 } else { total }, full_bytes: if full { total } else { 0 },
+        let page_table_bytes = slots.checked_mul(storage.table_width())
+            .and_then(|n| n.checked_mul(4)).ok_or_else(invalid)? as u64;
+        Ok(super::dflash::DraftCacheLayout { target_tokens, page_rows: PAGE_ROWS, pages, record_bytes,
+            full_layers: if paged { self.layers } else { 0 },
+            window_bytes: if paged { 0 } else { total }, full_bytes: if paged { total } else { 0 },
             page_table_bytes, layer_bytes: vec![layer_bytes; self.layers] })
     }
 
@@ -810,7 +1025,9 @@ impl BlockDsparkConfig {
             taps,
             vocab: t.vocab_size,
             window,
-            causal: sliding && raw["sliding_window_non_causal"] != true,
+            // Causality is the dialect's. Speculators declares it for sliding layers;
+            // SpecForge DSparkDraftModel attention is non-causal with no mask.
+            causal: speculators && sliding && raw["sliding_window_non_causal"] != true,
         })
     }
 }
@@ -1066,6 +1283,254 @@ mod tests {
     }
 
     use serde_json::json;
+
+    /// Read-only copies of installed drafter configs (repo@revision in each name's doc).
+    mod installed {
+        /// Amazon-FMR/Ergo-dspark@dd6ea892381880c614a3b6167efb37ebd6dc781f (SpecForge, sliding).
+        pub const ERGO: &str = include_str!("block_dspark/fixtures/ergo-dspark-config.json");
+        /// Inferact/Kimi-K3.1-Pro-DSpark@c197a09072916cf63172df2d9d4baef0b77ed83a (Speculators, sliding).
+        pub const INFERACT_K31: &str = include_str!("block_dspark/fixtures/inferact-k31-dspark-config.json");
+        /// RedHatAI/GLM-5.3-Flash-speculator.dspark-preview@1972f1f0ebb5c1219e0a1f3344d642c857f5dfb4 (Speculators, sliding).
+        pub const REDHAT_GLMF: &str = include_str!("block_dspark/fixtures/redhat-glmf-dspark-config.json");
+        /// RadixArk/Qwen3.8-27B-DSpark@85ef153be924f17ce4bf62726954eeaa4a73e854 (SpecForge, full).
+        pub const QWEN38: &str = include_str!("block_dspark/fixtures/radixark-qwen38-dspark-config.json");
+        /// LithosAI/Kimi-K3.1-Pro-DSpark@d791d217d1cc679e07877721761bfcc09d70d514 (SpecForge, full).
+        pub const LITHOS: &str = include_str!("../families/kimi_k3/fixtures/lithos-dspark-config.json");
+        pub fn config(raw: &str) -> serde_json::Value { serde_json::from_str(raw).unwrap() }
+    }
+
+    /// A header-only snapshot of `raw`: every recipe tensor as a BF16 hole.
+    fn header_snapshot(raw: &Value) -> anyhow::Result<tempfile::TempDir> {
+        use crate::plan::testing::{t, write_safetensors};
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("config.json"), serde_json::to_vec(raw)?)?;
+        let cfg = BlockDsparkConfig::from_json(raw)?;
+        let tensors = std::cell::RefCell::new(Vec::new());
+        block_dspark_weight_recipe(&cfg, |name, shape| {
+            tensors.borrow_mut().push(t(name, "BF16", shape)); Ok::<_, anyhow::Error>(())
+        }, |parts, cols| { for (name, rows) in parts { tensors.borrow_mut().push(t(*name, "BF16", &[*rows, cols])); } Ok(()) })?;
+        write_safetensors(&root.path().join("model.safetensors"), &tensors.into_inner());
+        Ok(root)
+    }
+
+    /// FNV-1a over every named owner, stable across toolchains.
+    fn owners_digest(buffers: &[(String, usize)]) -> u64 {
+        buffers.iter().flat_map(|(name, bytes)| name.bytes().chain(bytes.to_le_bytes()))
+            .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
+    }
+
+    /// Every legacy binding's runtime layout and residency, pinned to the bytes the
+    /// pre-`DraftStorage` code produced: storage typing must not move one owner.
+    #[test]
+    fn legacy_binding_layouts_keep_their_bytes() -> anyhow::Result<()> {
+        use crate::families::glm5::draft_representation::{block_dspark_paged_resident_bytes, GlmDraftRepresentation};
+        use cuteafd_core::GqaPlaneKvLayout;
+        let mut actual = Vec::new();
+        // (binding, config, slots, context, Kimi DRAFT_CONTEXT_WINDOW, the binding's storage)
+        for (binding, raw, slots, context, window, storage) in [
+            ("kimi-lithos-full", installed::LITHOS, 16, 8192, 0,
+                DraftStorage::Paged { context_limit: 8192, window: None }),
+            ("kimi-lithos-window", installed::LITHOS, 16, 8192, 2048, DraftStorage::Ring { window: 2048 }),
+            ("kimi-inferact-k31", installed::INFERACT_K31, 16, 8192, 0, DraftStorage::Ring { window: 2048 }),
+            ("qwen38-full", installed::QWEN38, 4, 262144, 0,
+                DraftStorage::Paged { context_limit: 262144, window: None }),
+            ("glmf-redhat", installed::REDHAT_GLMF, 16, 2048, 0, DraftStorage::Ring { window: 2048 }),
+        ] {
+            let raw = installed::config(raw);
+            let root = header_snapshot(&raw)?;
+            for kv in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8] {
+                let layout = BlockDsparkRuntimeLayout::with_context(root.path(), slots, slots.min(8), 188,
+                    "test/draft", kv, GlmDraftRepresentation::Bf16Only, context, slots * context, window)?;
+                assert_eq!(layout.storage, storage, "{binding}");
+                assert_eq!(BlockDsparkRuntimeLayout::with_storage(root.path(), slots, slots.min(8), 188, "test/draft",
+                    kv, GlmDraftRepresentation::Bf16Only, storage, slots * context)?, layout, "{binding}");
+                let total = layout.buffers.iter().map(|(_, n)| *n as u64).sum::<u64>();
+                let pool = layout.with_pool_tokens(1 << 20)?;
+                let resident = (window == 0).then(|| block_dspark_paged_resident_bytes(&raw, slots, slots.min(8), 188,
+                    GlmDraftRepresentation::Bf16Only, 0, storage, slots * context, kv)).transpose()?
+                    .map_or([0; 3], |r| [r.owned, r.scratch, r.weights.0]);
+                actual.push((format!("{binding}/{kv}"), [layout.context_capacity as u64, total,
+                    owners_digest(&layout.buffers), layout.window_mark_bytes()? as u64,
+                    layout.draft_page_bytes()? as u64, owners_digest(&pool.buffers), resident[0], resident[1], resident[2]]));
+            }
+        }
+        // Captured from the pre-DraftStorage loader (af7d213861): context capacity, owner
+        // total and digest, window mark, draft page, pool-resized digest, paged residency.
+        let expected: [(&str, [u64; 9]); 10] = [
+            ("kimi-lithos-full/bf16", [8192, 2961150176, 14584565279881120932, 0, 1310720, 15537135163304493444, 7434432736, 25952256, 4499234816]),
+            ("kimi-lithos-full/fp8", [8192, 1702858976, 17852953546879213332, 0, 696320, 18135937153293245484, 6176141536, 25952256, 4499234816]),
+            ("kimi-lithos-window/bf16", [2048, 947876064, 18093808438495026401, 41943296, 0, 18093808438495026401, 0, 0, 0]),
+            ("kimi-lithos-window/fp8", [2048, 633303264, 814468119814081301, 22282496, 0, 814468119814081301, 0, 0, 0]),
+            ("kimi-inferact-k31/bf16", [2048, 961638816, 2554444094678542366, 41943296, 0, 2554444094678542366, 5896295328, 25952256, 4960608768]),
+            ("kimi-inferact-k31/fp8", [2048, 647066016, 3754375707310661050, 22282496, 0, 3754375707310661050, 5581722528, 25952256, 4960608768]),
+            ("qwen38-full/bf16", [262144, 21691362160, 5218269903054088198, 0, 1310720, 5218269903054088198, 24385366384, 25559040, 2719563264]),
+            ("qwen38-full/fp8", [262144, 11289488240, 10054818293020139610, 0, 675840, 10054818293020139610, 13983492464, 25559040, 2719563264]),
+            ("glmf-redhat/bf16", [2048, 2944905728, 14848141772444272055, 167772416, 0, 14848141772444272055, 5447667200, 38928384, 2541689856]),
+            ("glmf-redhat/fp8", [2048, 1686614528, 8825805542810835175, 89129216, 0, 8825805542810835175, 4189376000, 38928384, 2541689856]),
+        ];
+        assert_eq!(actual, expected.map(|(name, values)| (name.to_string(), values)));
+        // Every legacy binding converts all its matrices uniformly: the BF16 and FP8
+        // weight requests and the FP8 owner layout (with its GEMV scratch) stay put.
+        let mut represented = Vec::new();
+        for (binding, raw, slots, context, window) in [("kimi-lithos-full", installed::LITHOS, 16, 8192, 0),
+            ("kimi-lithos-window", installed::LITHOS, 16, 8192, 2048), ("kimi-inferact-k31", installed::INFERACT_K31, 16, 8192, 0),
+            ("qwen38-full", installed::QWEN38, 4, 262144, 0), ("glmf-redhat", installed::REDHAT_GLMF, 16, 2048, 0)] {
+            let root = header_snapshot(&installed::config(raw))?;
+            let layout = |representation| BlockDsparkRuntimeLayout::with_context(root.path(), slots, slots.min(8), 188,
+                "test/draft", GqaPlaneKvLayout::Fp8, representation, context, slots * context, window);
+            let (bf16, fp8) = (layout(GlmDraftRepresentation::Bf16Only)?, layout(GlmDraftRepresentation::Fp8Only)?);
+            represented.push((binding.to_string(), [owners_digest(&bf16.weight_requests), bf16.weights.bytes() as u64,
+                owners_digest(&fp8.weight_requests), fp8.weights.bytes() as u64, owners_digest(&fp8.buffers)]));
+        }
+        // Captured at 2271d07588, before the per-matrix representation policy (Review #1482 I2):
+        // BF16 request digest and arena bytes, FP8 request digest and arena bytes, FP8 owner digest.
+        let expected: [(&str, [u64; 5]); 5] = [
+            ("kimi-lithos-full", [13396275055503061363, 4499236352, 9940263553366418774, 2401592832, 18045808545359588350]),
+            ("kimi-lithos-window", [13396275055503061363, 4499236352, 9940263553366418774, 2401592832, 4275964777883301947]),
+            ("kimi-inferact-k31", [10792965509791366736, 4960610048, 5875451386459923529, 2720753408, 8491026649058988468]),
+            ("qwen38-full", [10070104456203453170, 2719563264, 4336289922543198376, 1525988864, 11131472717617853807]),
+            ("glmf-redhat", [3316467597425430243, 2541691136, 3182358598610233919, 1387733248, 1806134600996042700]),
+        ];
+        assert_eq!(represented, expected.map(|(name, values)| (name.to_string(), values)));
+        Ok(())
+    }
+
+    /// Causality comes from the dialect: Speculators keeps its declared
+    /// sliding_window_non_causal; SpecForge is always non-causal (installed configs).
+    #[test]
+    fn dialect_causality_follows_installed_configs() -> anyhow::Result<()> {
+        for (name, raw, causal, window) in [
+            ("Ergo-dspark", installed::ERGO, false, Some(32768)),
+            ("Inferact K3.1", installed::INFERACT_K31, true, Some(2048)),
+            ("RedHat GLMF", installed::REDHAT_GLMF, true, Some(2048)),
+            ("Qwen3.8", installed::QWEN38, false, None),
+            ("Lithos", installed::LITHOS, false, None),
+        ] {
+            let mut raw = installed::config(raw);
+            let cfg = BlockDsparkConfig::from_json(&raw)?;
+            assert_eq!((cfg.dialect, cfg.causal, cfg.window), (DsparkDialect::Qwen3, causal, window), "{name}");
+            let speculators = raw["speculators_model_type"] == "dspark";
+            // SpecForge ignores the Speculators key; Speculators honours either value.
+            for declared in [false, true] {
+                raw["sliding_window_non_causal"] = json!(declared);
+                let expected = speculators && window.is_some() && !declared;
+                assert_eq!(BlockDsparkConfig::from_json(&raw)?.causal, expected, "{name} declared {declared}");
+            }
+        }
+        let ergo = BlockDsparkConfig::from_json(&installed::config(installed::ERGO))?;
+        assert_eq!((ergo.hidden, ergo.intermediate, ergo.layers, ergo.heads, ergo.kv_heads, ergo.head_dim),
+            (8192, 16384, 5, 64, 8, 128));
+        assert_eq!((ergo.block, ergo.mask_token, ergo.rank, ergo.vocab, ergo.eps), (8, 4, 256, 262144, 1e-12));
+        assert_eq!(ergo.taps, [1, 16, 31, 46, 61]);
+        assert_eq!(ergo.rope, DsparkRope::Default { rope_theta: 1e6 });
+        assert!(ergo.backbone.is_qwen3(128));
+        Ok(())
+    }
+
+    /// PLAN 2.3: a windowed paged step scans min(frontier, W - 1) keys from the page
+    /// holding the oldest of them; the rebased end keeps every position's page/offset.
+    #[test]
+    fn windowed_page_scan_rebases_absolute_pages() {
+        let ergo = DraftStorage::Paged { context_limit: 1 << 20, window: Some(32768) };
+        assert_eq!((ergo.capacity(), ergo.window(), ergo.table_width(), ergo.scan_keys(8)),
+            (1 << 20, Some(32768), 513, 32767 + 8));
+        let scan = |frontier| ergo.page_scan(0, 0, frontier).unwrap();
+        assert_eq!(scan(0), PageScan { keys: 0, first_page: 0, end: 0 });
+        assert_eq!(scan(32767), PageScan { keys: 32767, first_page: 0, end: 32767 });
+        assert_eq!(scan(32768), PageScan { keys: 32767, first_page: 0, end: 32768 });
+        assert_eq!(scan(32769), PageScan { keys: 32767, first_page: 0, end: 32769 });
+        assert_eq!(scan(32832), PageScan { keys: 32767, first_page: 1, end: 32768 });
+        // 2W + 37: the window starts 38 rows into page 512 and its scan uses all 513 entries.
+        assert_eq!(scan(65573), PageScan { keys: 32767, first_page: 512, end: 32805 });
+        assert_eq!(65573usize.div_ceil(64) - 512, ergo.table_width());
+        for window in [1, 2, 63, 64, 65, 96, 130, 32768] {
+            let storage = DraftStorage::Paged { context_limit: 4 * window + 200, window: Some(window) };
+            assert_eq!(storage.table_width(), (window - 1).div_ceil(64) + 1);
+            for frontier in (0..=storage.capacity()).step_by(if window > 1000 { 61 } else { 1 }) {
+                let PageScan { keys, first_page, end } = storage.page_scan(0, 0, frontier).unwrap();
+                let oldest = frontier - keys;
+                assert_eq!(keys, frontier.min(window - 1));
+                // Every key row 0 (the widest) can see is scanned; no older key is.
+                assert_eq!(oldest, (frontier + 1).saturating_sub(window));
+                assert!(first_page * 64 <= oldest && oldest < first_page * 64 + 64);
+                assert_eq!(end, frontier - 64 * first_page);
+                // The kernel reads rebased position end - keys + j at row (p / 64, p % 64).
+                for position in [end - keys, end.saturating_sub(1).max(end - keys)] {
+                    if keys == 0 { break; }
+                    assert_eq!(position + 64 * first_page, oldest + (position - (end - keys)));
+                }
+                assert!(frontier.div_ceil(64) - first_page <= storage.table_width(), "{window}/{frontier}");
+                assert!(keys + 8 <= storage.scan_keys(8));
+            }
+        }
+        // Full-context pages keep today's origin-relative scan.
+        let full = DraftStorage::Paged { context_limit: 8192, window: None };
+        assert_eq!(full.table_width(), 128);
+        assert_eq!(full.scan_keys(5), 8197);
+        assert_eq!(full.page_scan(128, 128, 1000), Ok(PageScan { keys: 872, first_page: 0, end: 872 }));
+        assert_eq!(full.page_scan(0, 0, 8193), Err(DraftStorageError::Frontier { origin: 0, frontier: 8193, limit: 8192 }));
+        assert_eq!(DraftStorage::Ring { window: 2048 }.page_scan(0, 0, 10), Err(DraftStorageError::NotPaged));
+        assert_eq!(DraftStorage::Ring { window: 2048 }.table_width(), 0);
+    }
+
+    /// PLAN 2.4: a windowed paged scan reads absolute pages, so any origin but 0, or a
+    /// request whose valid_from is not its origin, fails closed before a launch.
+    #[test]
+    fn windowed_paged_refuses_nonzero_origin() {
+        let ergo = DraftStorage::Paged { context_limit: 1 << 20, window: Some(32768) };
+        for (origin, valid_from) in [(64, 64), (1, 1), (0, 5), (64, 0)] {
+            assert_eq!(ergo.page_scan(origin, valid_from, 40000),
+                Err(DraftStorageError::WindowedOrigin { origin, valid_from }));
+        }
+        assert!(ergo.page_scan(0, 0, (1 << 20) + 1).is_err());
+        assert!(DraftStorage::Paged { context_limit: 8192, window: None }.page_scan(64, 64, 100).is_ok());
+        for invalid in [DraftStorage::Ring { window: 0 }, DraftStorage::Paged { context_limit: 0, window: None },
+            DraftStorage::Paged { context_limit: 1 << 20, window: Some(0) },
+            DraftStorage::Paged { context_limit: usize::MAX, window: Some(32768) }] {
+            assert_eq!(invalid.validate(8), Err(DraftStorageError::Extent));
+        }
+    }
+
+    /// Ergo's binding: pool pages sized by the token budget, a 513-wide page table,
+    /// and attention scratch from the W - 1 + block scan, never the 1M context.
+    #[test]
+    fn windowed_paged_layout_bounds_scratch_and_page_tables() -> anyhow::Result<()> {
+        use crate::families::glm5::draft_representation::{block_dspark_paged_resident_bytes, GlmDraftRepresentation};
+        use crate::serving_capacity::{draft_attention_workspace_bytes, WeightArenaLayout};
+        use cuteafd_core::GqaPlaneKvLayout;
+        let raw = installed::config(installed::ERGO);
+        let root = header_snapshot(&raw)?;
+        let (slots, sequences, tokens) = (64, 16, 2_000_000);
+        let storage = DraftStorage::Paged { context_limit: 1 << 20, window: Some(32768) };
+        for kv in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8, GqaPlaneKvLayout::I8] {
+            let layout = BlockDsparkRuntimeLayout::with_storage(root.path(), slots, sequences, 188, "ergo/draft", kv,
+                GlmDraftRepresentation::Bf16Only, storage, tokens)?;
+            assert_eq!((layout.storage, layout.context_capacity, layout.config.window), (storage, 1 << 20, Some(32768)));
+            let owner = |name: &str| layout.buffers.iter().find(|(n, _)| n == name).map(|(_, bytes)| *bytes);
+            assert_eq!(owner("context.page-table"), Some(WeightArenaLayout::allocation_bytes(64 * 513 * 4)));
+            let attention = |keys| draft_attention_workspace_bytes(16, 8, 2, keys, 128, 188).unwrap() as usize;
+            assert_eq!(owner("workspace.attention"), Some(WeightArenaLayout::allocation_bytes(attention(32767 + 8))));
+            let record = 2 * kv.plane_record_bytes(8, 128);
+            let rings = layout.buffers.iter().filter(|(n, _)| n.ends_with("_ring")).map(|(_, n)| *n).sum::<usize>();
+            assert_eq!(rings, 5 * 2 * WeightArenaLayout::allocation_bytes(tokens.div_ceil(64) * 64 * record / 2));
+            assert_eq!((layout.window_mark_bytes()?, layout.draft_page_bytes()?), (0, 64 * record * 5));
+            let pooled = layout.with_pool_tokens(64)?;
+            assert_eq!(pooled.buffers.iter().filter(|(n, _)| n.ends_with("_ring")).map(|(_, n)| *n).sum::<usize>(),
+                5 * 2 * WeightArenaLayout::allocation_bytes(64 * record / 2));
+            let resident = block_dspark_paged_resident_bytes(&raw, slots, sequences, 188,
+                GlmDraftRepresentation::Bf16Only, 0, storage, tokens, kv)?;
+            assert_eq!(resident.scratch, draft_attention_workspace_bytes(16, 8, 2, 32767 + 8, 128, 188)?.max(256));
+        }
+        // A sliding checkpoint cannot drop its mask into full-context pages.
+        assert!(BlockDsparkRuntimeLayout::with_storage(root.path(), slots, sequences, 188, "ergo/draft",
+            GqaPlaneKvLayout::Fp8, GlmDraftRepresentation::Bf16Only,
+            DraftStorage::Paged { context_limit: 1 << 20, window: None }, tokens).is_err());
+        let cfg = BlockDsparkConfig::from_json(&raw)?;
+        assert!(cfg.clone().with_storage(DraftStorage::Paged { context_limit: 1 << 20, window: None }).is_err());
+        assert!(cfg.paged_cache_layout(DraftStorage::Paged { context_limit: 1 << 20, window: None }, 1, 64,
+            GqaPlaneKvLayout::Fp8).is_err());
+        Ok(())
+    }
 
     fn lithos() -> Value {
         serde_json::from_str(include_str!("../families/kimi_k3/fixtures/lithos-dspark-config.json")).unwrap()
@@ -1401,9 +1866,10 @@ mod tests {
     fn shared_paged_inventory_is_token_budget_not_slot_context_product() {
         use cuteafd_core::GqaPlaneKvLayout;
         let cfg = BlockDsparkConfig::from_json(&qwen()).unwrap();
+        let full = DraftStorage::Paged { context_limit: 262144, window: None };
         for kv in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8, GqaPlaneKvLayout::I8] {
-            let one = cfg.paged_cache_layout(1, 262144, 8193, kv).unwrap();
-            let many = cfg.paged_cache_layout(16, 262144, 8193, kv).unwrap();
+            let one = cfg.paged_cache_layout(full, 1, 8193, kv).unwrap();
+            let many = cfg.paged_cache_layout(full, 16, 8193, kv).unwrap();
             assert_eq!(one.full_bytes, many.full_bytes);
             assert_eq!(one.pages, 129);
             if kv == GqaPlaneKvLayout::I8 {
@@ -1412,12 +1878,13 @@ mod tests {
             assert_eq!(one.full_bytes, (129 * 64 * 2 * kv.plane_record_bytes(8, 128) * 5) as u64);
             assert_eq!(many.page_table_bytes, 16 * 4096 * 4);
             assert_eq!(many.window_bytes, 0);
-            assert!(cfg.paged_cache_layout(16, 262144, 0, kv).is_err());
+            assert!(cfg.paged_cache_layout(full, 16, 0, kv).is_err());
         }
         // A malformed checkpoint must fail admission before the K1 whole-group layout is constructed.
         let mut unsupported = cfg;
         unsupported.head_dim = 96;
-        assert!(unsupported.paged_cache_layout(1, 8192, 8192, GqaPlaneKvLayout::I8).is_err());
+        assert!(unsupported.paged_cache_layout(DraftStorage::Paged { context_limit: 8192, window: None },
+            1, 8192, GqaPlaneKvLayout::I8).is_err());
     }
 
     #[test]
@@ -1711,11 +2178,11 @@ fn native_arena_requests(cfg: &BlockDsparkConfig,
 /// one request per tensor, row-concatenated BF16 matrix, or FP8 payload/scales
 /// plane pair, plus the Markov norms and the RoPE table. A runtime arena and
 /// admission both size from exactly this list.
-pub fn block_dspark_arena_requests(snapshot: &Path,
-    representation: crate::families::glm5::draft_representation::GlmDraftRepresentation)
+pub fn block_dspark_arena_requests(snapshot: &Path, matrices: impl Into<DsparkMatrixPolicy>)
     -> anyhow::Result<Vec<(String, usize)>> {
     use crate::families::glm5::draft_representation::GlmDraftRepresentation;
     use anyhow::{ensure, Context};
+    let matrices = matrices.into();
     let cfg = BlockDsparkConfig::read(snapshot)?;
     let checkpoint = crate::plan::checkpoint::Checkpoint::open(snapshot)?;
     let headers = checkpoint.tensors.iter().map(|t| (t.meta.name.clone(), t.meta.clone()))
@@ -1741,7 +2208,7 @@ pub fn block_dspark_arena_requests(snapshot: &Path,
             n.checked_add(bf16(name, &[*rows, cols])?).context("block dSpark matrix extent overflow")
         })?;
         let name = parts.iter().map(|(name, _)| *name).collect::<Vec<_>>().join("+");
-        if representation == GlmDraftRepresentation::Bf16Only {
+        if matrices.matrix(&cfg, parts) == GlmDraftRepresentation::Bf16Only {
             requests.borrow_mut().push((name, crate::serving_capacity::WeightArenaLayout::allocation_bytes(bytes)));
         } else {
             let rows = parts.iter().try_fold(0usize, |n, (_, rows)| n.checked_add(*rows))

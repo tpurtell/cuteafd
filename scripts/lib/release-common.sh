@@ -266,9 +266,10 @@ PYMETA
   WIP_LAYOUT_SLOT="${WIP_INSTANCE:+$WIP_INSTANCE/}$slot"
 }
 
-# One staged run layout per serving instance: a launch re-stages its layout
-# (rm + mv), which must never swap files under another live server of the same
-# slot. Launchers call this after release_wip_slot_instance.
+# One staged run layout prefix per serving instance: each launch publishes an
+# immutable content-addressed directory (serve-<serving>@<digest>) so staging
+# never deletes or replaces files under a live container. Launchers call this
+# after release_wip_slot_instance.
 release_wip_serving_layout() {
   local serving="${1:-}"
   [[ -z "$serving" || "$serving" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || release_die "invalid serving instance: $serving"
@@ -1168,17 +1169,18 @@ release_known_key() {
     FAMILY) return 0 ;; # Optional build family when checkpoint metadata is not local.
     EXLR8_MANIFEST|EXLR8_PREFILL_ACTIVATIONS) return 0 ;; # Published native EXLR8 selection and opt-in prefill numerics.
     FITQ_PREFILL) return 0 ;; # GLM Flash FITQ dense prefill precision: int8 (default) or exact.
+    ERGO_EXPERT_ACTIVATIONS) return 0 ;; # Ergo MXFP4 expert activations: a8 (default) or a4.
     SPECULATOR|SPECULATOR_MODEL_ID|SPECULATOR_MODEL_REVISION|SPECULATOR_DEPTH|DRAFT_LENGTH|SPECULATOR_FP8|SPECULATION_TRACE|TP2_DFLASH) return 0 ;;
     DRAFT_POLICY) return 0 ;;
     CUDA_MODULE_LOADING) return 0 ;; # V4.1 and GLM Flash coordinator CUDA module loading (LAZY or EAGER).
     MAPPED_SCALE_PRELOAD_GIB|ENGRAM_WARM|ENGRAM_PLACEMENT|PREFIX_CACHE_MARK_MIB|PREFIX_POINT_BOUNDARIES|API_KEY_FILE|ENABLE_BENCH|CONSOLE_ASSETS|USAGE|EXPERT_USAGE|GATEWAY) return 0 ;;
     GLM5_FLASH_KDA_FP8|GLM5_FLASH_FP8_HEAD|GLM5_FLASH_KDA_SPLIT|GLM5_FLASH_PREFILL_LANES|GLM5_FLASH_PREFILL_LANE_ROWS|GLM5_FLASH_EXL3_WORKER_PATH|GLM5_FLASH_EXL3_ROUTE_DUMP|GLM5_FLASH_EXL3_ROUTE_DUMP_CALLS|GLM5_FLASH_INDEX_CACHE) return 0 ;;
-    MIMO_PREFIX_DRAFT|MIMO_PREFILL_CHUNK_S|MIMO_SNAPSHOT_WAIT) return 0 ;;
+    MIMO_PREFIX_DRAFT|MIMO_PREFILL_CHUNK_S|MIMO_SNAPSHOT_WAIT|QWEN4_MOE_PREFIX_DRAFT) return 0 ;;
     MIMO_WEIGHT_POLICY|MIMO_FP8_HEAD|MIMO_FP8_O_PROJ|QWEN_FP8_DECODE|QWEN_FP8_HEAD|POOL_TOKENS|PREFIX_PARTIAL|MLA_KV_CACHE|GQA_KV_CACHE|SWA_KV_CACHE|DECODE_GRAPHS|DECODE_GRAPH_BUCKETS|EXPERT_INPUT|DECODE_SHARE|L2_PREFETCH|FP8_SCALES|DRAFT_CONTEXT_WINDOW|DRAFT_CONTEXT_SLOTS|DRAFT_SEQUENCES|DRAFT_KV_CACHE|SERVED_MODEL_ID|COORDINATOR_GPUS|COORDINATOR_SPLIT|INSTANCE|WIP_INSTANCE|WIP_ROOT|FP8_PREFILL|SPARK_INTAKE|CONSOLE_TEXT|THERMAL|EXPERT_BACKEND) return 0 ;;
     HOST_WAIT|IDLE_PARK_SECONDS) return 0 ;;
     GPU_GRAPH_RESERVE|GPU_GRAPH_RESERVE_EXTRA|GPU_GRAPH_RESERVE_EXTRA_CAP|SPARK_GRAPH_RESERVE|GRAPH_TRACE|GRAPH_PREWARM|GRAPH_DONOR_ALWAYS|GRAPH_DONOR_COLD_LAG) return 0 ;; # Bounded graph cache.
     GPU_MEMORY_CAP|SPARK_MEMORY_CAP|GPU_RESERVE|SPARK_RESERVE|FAMILY_RESERVE|MEMORY_PADDING|GRAPH_DISABLE_LOW_MEM|GRAPH_NODE_PADDING|KV_TARGET_TOKENS|KV_MIN_TOKENS|KV_MAX_TOKENS|SPARK_CARVEOUT) return 0 ;; # One device memory policy (docs/options.md).
-    EXPERT_PARTIAL_BF16_MAX_ROWS|SPARK_PREFILL_REPLY_FORMAT|SPARK_DECODE_REPLY_FORMAT) return 0 ;; # Partial-reply cutoff and shared Spark reply format.
+    EXPERT_PARTIAL_BF16_MAX_ROWS|SPARK_PREFILL_REPLY_FORMAT|SPARK_DECODE_REPLY_FORMAT|SPARK_REPLY_TRANSFORM) return 0 ;; # Partial-reply cutoff and shared Spark reply format/transform.
     VISION|VISION_REPLICAS|AUDIO|EMBEDDING|MEDIA_CACHE_BYTES|CHAT_TEMPLATE_FROM|TP2_ATTENTION|TP2_QUERY_PROJECTION|TP2_OUTPUT_PROJECTION|TP2_DSPARK_EXPERTS|TP2_DFLASH) return 0 ;;
     GLM5_FLASH_DRAFT_HEAD) return 0 ;;
     GLM5_FLASH_DRAFT_LINEAR) return 0 ;;
@@ -2384,34 +2386,344 @@ release_wip_cp() {
   fi
 }
 
-release_stage_wip_layout() {
-  local container="$1" slot="$2" role="$3" layout="$4"
-  local raw="$layout.tmp/raw" root
+# Deterministic 16-hex SHA-256 digest of a staged WIP layout tree (directory and
+# file modes, paths, symlink targets and file bytes; independent of mtimes and
+# directory entry order).
+release_wip_tree_digest() {
+  local root="$1"
+  python3 - "$root" <<'PYDIGEST'
+import hashlib, os, stat, sys
+
+root = sys.argv[1]
+try:
+    st_root = os.lstat(root)
+except OSError as exc:
+    sys.stderr.write(f"cannot stat WIP layout root {root}: {exc}\n")
+    sys.exit(1)
+if not stat.S_ISDIR(st_root.st_mode):
+    sys.stderr.write(f"WIP layout root is not a directory: {root}\n")
+    sys.exit(1)
+
+def on_walk_error(exc: OSError) -> None:
+    raise exc
+
+outer = hashlib.sha256()
+for dirpath, dirnames, filenames in os.walk(root, onerror=on_walk_error):
+    dirnames.sort()
+    filenames.sort()
+    rel_dir = os.path.relpath(dirpath, root)
+    st_dir = os.lstat(dirpath)
+    dir_mode = f"{stat.S_IMODE(st_dir.st_mode):o}".encode("ascii")
+    if rel_dir == ".":
+        outer.update(b"R\0" + dir_mode + b"\0")
+    else:
+        outer.update(
+            b"D\0"
+            + rel_dir.encode("utf-8", "surrogateescape")
+            + b"\0"
+            + dir_mode
+            + b"\0"
+        )
+    kept_dirs = []
+    for name in dirnames:
+        full = os.path.join(dirpath, name)
+        rel = os.path.relpath(full, root)
+        st = os.lstat(full)
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(full)
+            outer.update(
+                b"L\0"
+                + rel.encode("utf-8", "surrogateescape")
+                + b"\0"
+                + target.encode("utf-8", "surrogateescape")
+                + b"\0"
+            )
+        else:
+            kept_dirs.append(name)
+    dirnames[:] = kept_dirs
+    for name in filenames:
+        full = os.path.join(dirpath, name)
+        rel = os.path.relpath(full, root)
+        st = os.lstat(full)
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(full)
+            outer.update(
+                b"L\0"
+                + rel.encode("utf-8", "surrogateescape")
+                + b"\0"
+                + target.encode("utf-8", "surrogateescape")
+                + b"\0"
+            )
+        elif stat.S_ISREG(st.st_mode):
+            h = hashlib.sha256()
+            with open(full, "rb") as stream:
+                for chunk in iter(lambda: stream.read(1 << 20), b""):
+                    h.update(chunk)
+            outer.update(
+                b"F\0"
+                + rel.encode("utf-8", "surrogateescape")
+                + b"\0"
+                + f"{stat.S_IMODE(st.st_mode):o}:{st.st_size}:".encode("ascii")
+                + h.digest()
+                + b"\0"
+            )
+        else:
+            sys.stderr.write(f"unsupported file type in WIP layout: {rel}\n")
+            sys.exit(1)
+print(outer.hexdigest()[:16])
+PYDIGEST
+}
+
+# Atomically publish a staged tree TMP_DIR to immutable content-addressed TARGET
+# with expected 16-hex tree digest EXPECTED_DIGEST. Never deletes or replaces an
+# existing TARGET directory in place: if TARGET already exists (initially or via
+# concurrent-publish EEXIST/ENOTEMPTY), verifies sentinel paths AND recomputes
+# the full tree digest of TARGET against EXPECTED_DIGEST before refreshing its
+# mtime for cache-gc and reusing it with every existing inode untouched. Fails
+# closed without modifying or deleting TARGET on any sentinel or digest mismatch.
+release_publish_wip_layout() {
+  local tmp_dir="$1" target="$2" expected_digest="$3"
+  [[ "$expected_digest" =~ ^[0-9a-f]{16}$ ]] || {
+    echo "invalid expected WIP layout digest for $target: $expected_digest" >&2
+    return 1
+  }
+  local rc=0 need_verify=0
+  python3 - "$tmp_dir" "$target" <<'PYREN' || rc=$?
+import ctypes, errno, os, sys
+
+tmp_dir, target = sys.argv[1], sys.argv[2]
+# Require Linux renameat2(RENAME_NOREPLACE) so even a racing empty directory at
+# target returns EEXIST rather than being silently overwritten by POSIX rename.
+AT_FDCWD = -100
+RENAME_NOREPLACE = 1
+try:
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = libc.renameat2
+except (AttributeError, OSError) as exc:
+    sys.stderr.write(
+        f"failed to publish WIP layout {target}: renameat2(RENAME_NOREPLACE) unavailable ({exc}); refusing unsafe rename\n"
+    )
+    sys.exit(1)
+renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+renameat2.restype = ctypes.c_int
+ctypes.set_errno(0)
+res = renameat2(AT_FDCWD, os.fsencode(tmp_dir), AT_FDCWD, os.fsencode(target), RENAME_NOREPLACE)
+if res == 0:
+    sys.exit(0)
+err = ctypes.get_errno()
+if err in (errno.EEXIST, errno.ENOTEMPTY):
+    sys.exit(17)
+if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+    sys.stderr.write(
+        f"failed to publish WIP layout {target}: renameat2(RENAME_NOREPLACE) unsupported ({os.strerror(err)}); refusing unsafe rename\n"
+    )
+    sys.exit(1)
+sys.stderr.write(f"failed to publish WIP layout {target}: {os.strerror(err)}\n")
+sys.exit(1)
+PYREN
+  if ((rc == 0)); then
+    return 0
+  elif ((rc == 17)); then
+    need_verify=1
+  else
+    return 1
+  fi
+  if ((need_verify)); then
+    python3 - "$target" <<'PYCHK' || return 1
+import os, stat, sys
+
+path = sys.argv[1]
+try:
+    st = os.lstat(path)
+except OSError as exc:
+    sys.stderr.write(f"existing WIP layout {path} is not accessible: {exc}\n")
+    sys.exit(1)
+if not stat.S_ISDIR(st.st_mode):
+    sys.stderr.write(f"existing WIP layout {path} is not a directory\n")
+    sys.exit(1)
+for rel in ("bin", "lib", "share", "source"):
+    try:
+        if not stat.S_ISDIR(os.lstat(os.path.join(path, rel)).st_mode):
+            sys.stderr.write(f"existing WIP layout {path} is missing directory {rel}\n")
+            sys.exit(1)
+    except OSError:
+        sys.stderr.write(f"existing WIP layout {path} is missing directory {rel}\n")
+        sys.exit(1)
+for rel in ("bin/cuteafd", "lib/libcuteafd_native.so", "share/release-entrypoint.sh"):
+    try:
+        if not stat.S_ISREG(os.lstat(os.path.join(path, rel)).st_mode):
+            sys.stderr.write(f"existing WIP layout {path} is missing file {rel}\n")
+            sys.exit(1)
+    except OSError:
+        sys.stderr.write(f"existing WIP layout {path} is missing file {rel}\n")
+        sys.exit(1)
+PYCHK
+    local actual_digest
+    actual_digest="$(release_wip_tree_digest "$target")" || {
+      echo "failed to hash existing WIP layout $target" >&2
+      return 1
+    }
+    if [[ "$actual_digest" != "$expected_digest" ]]; then
+      echo "existing WIP layout $target digest mismatch: expected $expected_digest, got $actual_digest" >&2
+      return 1
+    fi
+    # Refresh mtime for cache-gc only after full verification succeeds, without following symlinks.
+    python3 - "$target" <<'PYTOUCH'
+import os, sys
+
+path = sys.argv[1]
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.utime(fd, None)
+    finally:
+        os.close(fd)
+except OSError:
+    pass
+PYTOUCH
+    rm -rf "$tmp_dir"
+  fi
+}
+
+# Populate an already-created empty staging directory DEST with bin/, lib/,
+# share/ and verified source/ from CONTAINER or the WIP host root.
+release_stage_wip_tree() {
+  local container="$1" slot="$2" role="$3" dest="$4"
+  local raw="$dest/.raw" root slot_source
+  RELEASE_WIP_STAGE_ERROR=""
   root="$(release_wip_host_root)"
-  [[ -d "$root/slots/$slot/$role" ]] || docker container inspect "$container" >/dev/null 2>&1 ||
-    release_die "WIP slot $slot is not under $root and $container is missing; build the slot with ./wip.sh first"
-  rm -rf "$layout.tmp" && mkdir -p "$raw" "$layout.tmp/bin" "$layout.tmp/lib" "$layout.tmp/share"
-  release_wip_cp "$container" "$root" "slots/$slot/$role/workspace/.cuteafd-wip/." "$raw/" ||
-    release_die "WIP slot $slot has no $role artifacts in $container or $root"
-  release_wip_cp "$container" "$root" "slots/$slot/$role/workspace/docker/release-entrypoint.sh" "$raw/" ||
-    release_die "WIP slot $slot lacks docker/release-entrypoint.sh"
-  mv "$raw/cuteafd" "$layout.tmp/bin/cuteafd"
-  mv "$raw/libcuteafd_native.so" "$layout.tmp/lib/"
+  if [[ ! -d "$root/slots/$slot/$role" ]] && ! docker container inspect "$container" >/dev/null 2>&1; then
+    RELEASE_WIP_STAGE_ERROR="WIP slot $slot is not under $root and $container is missing; build the slot with ./wip.sh first"
+    return 1
+  fi
+  mkdir -p "$raw" "$dest/bin" "$dest/lib" "$dest/share" || {
+    RELEASE_WIP_STAGE_ERROR="failed to create staging directories under $dest"
+    return 1
+  }
+  release_wip_cp "$container" "$root" "slots/$slot/$role/workspace/.cuteafd-wip/." "$raw/" || {
+    RELEASE_WIP_STAGE_ERROR="WIP slot $slot has no $role artifacts in $container or $root"
+    return 1
+  }
+  release_wip_cp "$container" "$root" "slots/$slot/$role/workspace/docker/release-entrypoint.sh" "$raw/" || {
+    RELEASE_WIP_STAGE_ERROR="WIP slot $slot lacks docker/release-entrypoint.sh"
+    return 1
+  }
+  mv "$raw/cuteafd" "$dest/bin/cuteafd" || {
+    RELEASE_WIP_STAGE_ERROR="WIP slot $slot lacks $role binary cuteafd"
+    return 1
+  }
+  mv "$raw/libcuteafd_native.so" "$dest/lib/" || {
+    RELEASE_WIP_STAGE_ERROR="WIP slot $slot lacks $role library libcuteafd_native.so"
+    return 1
+  }
   # Host-ISA variants (scripts/build/host-isa.sh): bin/<isa>/cuteafd, lib/<isa>/libcuteafd_native.so.
-  if [[ -d "$raw/bin-variants" ]]; then cp -a "$raw/bin-variants/." "$layout.tmp/bin/"; rm -rf "$raw/bin-variants"; fi
-  if [[ -d "$raw/lib-variants" ]]; then cp -a "$raw/lib-variants/." "$layout.tmp/lib/"; rm -rf "$raw/lib-variants"; fi
-  [[ ! -d "$raw/exl3" ]] || mv "$raw/exl3" "$layout.tmp/lib/exl3"
-  [[ ! -d "$raw/fp8" ]] || mv "$raw/fp8" "$layout.tmp/lib/fp8"
-  mv "$raw/"* "$layout.tmp/share/"
-  mkdir -p "$layout.tmp/source/third_party" "$layout.tmp/source/scripts/build"
-  local slot_source="slots/$slot/$role/workspace"
-  release_wip_cp "$container" "$root" "$slot_source/third_party/sparkinfer" "$layout.tmp/source/third_party/"
-  release_wip_cp "$container" "$root" "$slot_source/third_party/sparkinfer.lock.json" "$layout.tmp/source/third_party/"
-  release_wip_cp "$container" "$root" "$slot_source/scripts/build/verify-sparkinfer-source.py" "$layout.tmp/source/scripts/build/"
-  python3 "$layout.tmp/source/scripts/build/verify-sparkinfer-source.py" \
-    --source "$layout.tmp/source/third_party/sparkinfer" --lock "$layout.tmp/source/third_party/sparkinfer.lock.json"
-  rm -rf "$raw" "$layout"
-  mv "$layout.tmp" "$layout"
+  if [[ -d "$raw/bin-variants" ]]; then
+    cp -a "$raw/bin-variants/." "$dest/bin/" && rm -rf "$raw/bin-variants" || {
+      RELEASE_WIP_STAGE_ERROR="failed to stage bin-variants for WIP slot $slot ($role)"
+      return 1
+    }
+  fi
+  if [[ -d "$raw/lib-variants" ]]; then
+    cp -a "$raw/lib-variants/." "$dest/lib/" && rm -rf "$raw/lib-variants" || {
+      RELEASE_WIP_STAGE_ERROR="failed to stage lib-variants for WIP slot $slot ($role)"
+      return 1
+    }
+  fi
+  if [[ -d "$raw/exl3" ]]; then
+    mv "$raw/exl3" "$dest/lib/exl3" || {
+      RELEASE_WIP_STAGE_ERROR="failed to stage exl3 libraries for WIP slot $slot ($role)"
+      return 1
+    }
+  fi
+  if [[ -d "$raw/fp8" ]]; then
+    mv "$raw/fp8" "$dest/lib/fp8" || {
+      RELEASE_WIP_STAGE_ERROR="failed to stage fp8 libraries for WIP slot $slot ($role)"
+      return 1
+    }
+  fi
+  mv "$raw/"* "$dest/share/" || {
+    RELEASE_WIP_STAGE_ERROR="failed to stage share artifacts for WIP slot $slot ($role)"
+    return 1
+  }
+  mkdir -p "$dest/source/third_party" "$dest/source/scripts/build" || {
+    RELEASE_WIP_STAGE_ERROR="failed to create source staging directories under $dest"
+    return 1
+  }
+  slot_source="slots/$slot/$role/workspace"
+  release_wip_cp "$container" "$root" "$slot_source/third_party/sparkinfer" "$dest/source/third_party/" || {
+    RELEASE_WIP_STAGE_ERROR="WIP slot $slot lacks $role third_party/sparkinfer"
+    return 1
+  }
+  release_wip_cp "$container" "$root" "$slot_source/third_party/sparkinfer.lock.json" "$dest/source/third_party/" || {
+    RELEASE_WIP_STAGE_ERROR="WIP slot $slot lacks $role third_party/sparkinfer.lock.json"
+    return 1
+  }
+  release_wip_cp "$container" "$root" "$slot_source/scripts/build/verify-sparkinfer-source.py" "$dest/source/scripts/build/" || {
+    RELEASE_WIP_STAGE_ERROR="WIP slot $slot lacks $role scripts/build/verify-sparkinfer-source.py"
+    return 1
+  }
+  PYTHONDONTWRITEBYTECODE=1 python3 "$dest/source/scripts/build/verify-sparkinfer-source.py" \
+    --source "$dest/source/third_party/sparkinfer" --lock "$dest/source/third_party/sparkinfer.lock.json" || {
+    RELEASE_WIP_STAGE_ERROR="WIP slot $slot ($role) SparkInfer source verification failed"
+    return 1
+  }
+  rm -rf "$raw"
+}
+
+# Stage a WIP slot into a private ephemeral directory (for --dry-run), leaving
+# shared caches/wip-run/ completely untouched. Caller must remove RELEASE_WIP_LAYOUT
+# on exit.
+release_stage_wip_ephemeral() {
+  local container="$1" slot="$2" role="$3"
+  local tmp_dir
+  RELEASE_WIP_LAYOUT=""
+  RELEASE_WIP_LAYOUT_DIGEST=""
+  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/cuteafd-wip-dryrun-XXXXXX")"
+  RELEASE_WIP_ACTIVE_TMP="$tmp_dir"
+  chmod 0755 "$tmp_dir"
+  if ! release_stage_wip_tree "$container" "$slot" "$role" "$tmp_dir"; then
+    rm -rf "$tmp_dir"
+    RELEASE_WIP_ACTIVE_TMP=""
+    release_die "${RELEASE_WIP_STAGE_ERROR:-failed to stage WIP slot $slot ($role)}"
+  fi
+  RELEASE_WIP_LAYOUT="$tmp_dir"
+  RELEASE_WIP_ACTIVE_TMP=""
+}
+
+# Stage a WIP slot into an immutable content-addressed directory
+# LAYOUT_BASE@<16hex>, setting RELEASE_WIP_LAYOUT and RELEASE_WIP_LAYOUT_DIGEST.
+# Never deletes or replaces existing or sibling staged directories in place;
+# idle layout cleanup is owned solely by scripts/dev/cache-gc.
+release_stage_wip_layout() {
+  local container="$1" slot="$2" role="$3" layout_base="$4"
+  local parent base tmp_dir digest target
+  RELEASE_WIP_LAYOUT=""
+  RELEASE_WIP_LAYOUT_DIGEST=""
+  parent="$(dirname "$layout_base")"
+  base="$(basename "$layout_base")"
+  mkdir -p "$parent"
+  tmp_dir="$(mktemp -d --suffix=.tmp "$parent/.${base}.stage-XXXXXX")"
+  RELEASE_WIP_ACTIVE_TMP="$tmp_dir"
+  chmod 0755 "$tmp_dir"
+  if ! release_stage_wip_tree "$container" "$slot" "$role" "$tmp_dir"; then
+    rm -rf "$tmp_dir"
+    RELEASE_WIP_ACTIVE_TMP=""
+    release_die "${RELEASE_WIP_STAGE_ERROR:-failed to stage WIP slot $slot ($role)}"
+  fi
+  digest="$(release_wip_tree_digest "$tmp_dir")" || {
+    rm -rf "$tmp_dir"
+    RELEASE_WIP_ACTIVE_TMP=""
+    release_die "failed to hash staged WIP layout for slot $slot ($role)"
+  }
+  target="${layout_base}@${digest}"
+  if ! release_publish_wip_layout "$tmp_dir" "$target" "$digest"; then
+    rm -rf "$tmp_dir"
+    RELEASE_WIP_ACTIVE_TMP=""
+    release_die "failed to publish staged WIP layout $target"
+  fi
+  RELEASE_WIP_ACTIVE_TMP=""
+  RELEASE_WIP_LAYOUT="$target"
+  RELEASE_WIP_LAYOUT_DIGEST="$digest"
 }
 
 

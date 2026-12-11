@@ -185,11 +185,16 @@ fn report_snapshot(stage: &str, snapshot: &memory_ledger::Snapshot,
 
 /// Logs a report from a helper thread (the caller's device selection is untouched).
 fn publish_dashboard(value: &Value) {
-    let inputs = memory_ledger::fault::inputs();
+    cuteafd_api::openai::publish_memory_inventory(dashboard_inventory(&memory_ledger::fault::inputs(), value));
+}
+
+/// The memory inventory `/console/memory` shows (and whose `kv_geometry` `/v1/stats` carries) from the
+/// admission inputs and one stage report.
+fn dashboard_inventory(inputs: &Value, value: &Value) -> Value {
     let admitted: Map<String, Value> = inputs.as_object().into_iter().flatten()
         .filter(|(key, _)| key.starts_with("device."))
         .map(|(key, value)| (key.clone(), value.clone())).collect();
-    cuteafd_api::openai::publish_memory_inventory(json!({
+    json!({
         "sampled_unix_s": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .ok().map(|duration| duration.as_secs_f64()),
         "refresh_seconds": 10, "stage": value["stage"],
@@ -197,7 +202,7 @@ fn publish_dashboard(value: &Value) {
         "admitted": admitted, "kv_geometry": inputs["kv_geometry"],
         "devices": value["devices"], "pinned": value["pinned"],
         "host_registered": value["host_registered"], "host": value["host"],
-    }));
+    })
 }
 
 pub(crate) fn log(stage: &str) {
@@ -426,5 +431,37 @@ mod budget_tests {
             anyhow::Error::from(CapacityError::Overflow("GPU allocation budget")), anyhow::anyhow!("CUDA error 2")] {
             assert!(!kv_shortfall(&other), "{other}");
         }
+    }
+
+    /// `/v1/stats` carries the admitted page geometry the family published (the planner record
+    /// `/console/memory` shows), so a client turns pool pages into tokens without console
+    /// credentials and without guessing a page size: ERNIE's BMS pool pages hold 256 tokens, a
+    /// plain 64-row family's 64.
+    #[tokio::test]
+    async fn stats_carry_the_published_kv_geometry_of_bms_and_plain_families() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let ernie = cuteafd_loader::families::ernie55_flash::kv::UNIT_TOKENS;
+        let bms = json!({"pages": 10_955, "tokens_per_page": ernie, "capacity_tokens": 10_955 * ernie,
+            "status": "admitted allocating fit geometry; live occupancy not captured"});
+        let plain = json!({"pages": 4_096, "tokens_per_page": 64, "capacity_tokens": 4_096 * 64,
+            "status": "admitted planner geometry; live pool occupancy not captured"});
+        let stats = |inputs: Value| async move {
+            cuteafd_api::openai::publish_memory_inventory(dashboard_inventory(&inputs, &json!({"stage": "ready"})));
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            let router = cuteafd_api::openai::router_for_model(tx, Default::default(),
+                std::sync::Arc::new(std::sync::Mutex::new(json!({"prefix_cache": {"pages": 1}}))),
+                std::time::Duration::from_secs(1), cuteafd_api::openai::ConsoleHub::disabled(),
+                cuteafd_api::openai::ModelProfile::default());
+            let response = router.oneshot(Request::get("/v1/stats").body(Body::empty()).unwrap()).await.unwrap();
+            serde_json::from_slice::<Value>(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap()
+        };
+        for geometry in [bms, plain] {
+            let value = stats(json!({"kv_geometry": geometry, "family": "fixture"})).await;
+            assert_eq!(value["kv_geometry"], geometry);
+            assert_eq!(value["prefix_cache"]["pages"], 1, "family stats are kept");
+        }
+        // A family that published no geometry gets none: clients fail closed rather than guess.
+        assert!(stats(json!({"family": "fixture"})).await.get("kv_geometry").is_none());
     }
 }

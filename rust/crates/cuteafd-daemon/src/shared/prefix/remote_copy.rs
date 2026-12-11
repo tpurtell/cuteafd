@@ -761,6 +761,10 @@ impl<B: RemoteArenaBackend> PinnedMemory for RemoteArenaCopyEngine<'_, B> {
 }
 
 impl<B: RemoteArenaBackend> CopyEngine for RemoteArenaCopyEngine<'_, B> {
+    fn check_registered(&self, ranges: &[DeviceRange]) -> Result<()> {
+        ranges.iter().try_for_each(|&range| self.regions.check(range))
+    }
+
     fn d2h(&mut self, stream: Stream, src: DeviceRange, dst: HostRange) -> Result<()> {
         self.issue_many(stream, std::iter::once((dst, src)), true)
     }

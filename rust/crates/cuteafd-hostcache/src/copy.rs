@@ -63,6 +63,13 @@ pub trait CopyEngine: PinnedMemory {
         }
         Ok(())
     }
+    /// Fail unless every byte of `ranges` lies inside the device allocations this engine
+    /// registered. The prefix cache checks each host snapshot before storing it, so a family
+    /// whose snapshot segments name an unregistered arena fails loudly instead of every store
+    /// failing silently (#421). Engines without registrations accept every range.
+    fn check_registered(&self, _ranges: &[DeviceRange]) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Engine submissions issued so far: one per 1D call and one per non-empty `*_many` batch.
     /// Engines without submission instrumentation return 0.
     fn submission_count(&self) -> u64 {

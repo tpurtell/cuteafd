@@ -435,11 +435,12 @@ impl<'a> RankProjections<'a> {
                 };
                 // Shared #309 probes the exact route in each bucket (including
                 // fused K8, never a non-fused substitute). The caller-owned
-                // F32 rank meet independently requires the live output twin.
-                if p.layout.partial {
-                    missing.extend(trellis.program.missing_output_live());
-                }
+                // F32 rank meet independently requires the live output twin
+                // covering every bucket row count.
                 for &rows in buckets {
+                    if p.layout.partial {
+                        missing.extend(trellis.program.missing_output_live_for(rows));
+                    }
                     missing.extend(trellis.missing_live(route, rows));
                 }
             }

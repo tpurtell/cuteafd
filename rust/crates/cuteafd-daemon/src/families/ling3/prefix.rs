@@ -1,0 +1,320 @@
+//! Exact KDA frontiers and placement-owned MLA pages on the shared prefix cache.
+//!
+//! A snapshot is every rank's KDA recurrent state and three conv tails of the
+//! request slot (a positional mark) plus the MLA pages. KDA state belongs to
+//! its exact frontier, so reuse is exact ([`ReuseRule::EXACT`]): no partial
+//! replay. On a pair the KDA mark is head-split and every MLA layer's pages
+//! live only on its `cache::mla_owner`; the byte geometry is the loader's
+//! `cache::rank_geometry`, checked at construction.
+use super::state::{KdaBank, MlaBank, PageLayout, StateLayout};
+use crate::shared::{
+    memory::device::Allocation,
+    prefix::{cuda_copy::range, HostCopyEngine, PrefixArgs, PrefixCopies, Reader, Toggle},
+    qwen::scheduler,
+};
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::{prefix::OpenPageRows, KvRecords, KvSplit, PrefixIdentity};
+use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PrefixCache, PrefixConfig, PrefixFamily,
+    ReuseRule, TailCopy};
+use cuteafd_ffi::CuteafdDeviceBuffer;
+use cuteafd_hostcache::copy::DeviceRange;
+use cuteafd_loader::families::ling3::{cache::{self, KdaState}, Ling3Config};
+use std::rc::Rc;
+
+const PAGE_ROWS: usize = cache::PAGE_ROWS as usize;
+
+/// One request's pages, committed rows, KDA state slot and media spans.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Placement {
+    pub slot: usize,
+    pub pages: Vec<u32>,
+    pub len: usize,
+    pub media_spans: Vec<cuteafd_core::MediaSpan>,
+}
+
+impl scheduler::Placement for Placement {
+    fn len(&self) -> usize { self.len }
+    fn set_len(&mut self, len: usize) { self.len = len; }
+    fn units(&self) -> &[u32] { &self.pages }
+    fn slot(&self) -> i32 { self.slot as i32 }
+    fn spans(&self) -> &[cuteafd_core::MediaSpan] { &self.media_spans }
+}
+
+/// The snapshot geometry of one launch's rank layouts, checked against the loader.
+/// `rope` is [`super::rope::Rope::identity`]: YaRN snapshots name their `(factor, mscale)`.
+pub(crate) fn family_layout(cfg: &Ling3Config, state: KdaState, rope: Option<[u64; 2]>,
+    ranks: &[(&StateLayout, &PageLayout)]) -> Result<(FamilyLayout, PrefixIdentity)> {
+    let (first_state, first_pages) = *ranks.first().context("Ling prefix has no rank owners")?;
+    let (record, pages, marks) = (first_pages.record(), first_pages.pages(), first_state.marks());
+    ensure!(matches!(ranks.len(), 1 | 2) && ranks.iter().all(|(s, p)| p.record() == record && p.pages() == pages
+        && s.marks() == marks && s.slots() == first_state.slots() && s.kda().state == state),
+        "Ling prefix rank owners differ in records, pages, marks, slots or state precision");
+    let (mut page_bytes, mut mark_bytes) = (0, 0);
+    for (rank, (kda, mla)) in ranks.iter().enumerate() {
+        let planned = cache::rank_geometry(cfg, rank, ranks.len(), record, state, kda.decode_rows() as u64)?;
+        ensure!(mla.page_bytes() as u64 == planned.persistent_unit_bytes
+            && kda.mark_bytes()? as u64 == planned.retained_mark_bytes,
+            "Ling rank {rank} prefix owners differ from the planned cache geometry");
+        page_bytes += mla.page_bytes();
+        mark_bytes += kda.mark_bytes()?;
+    }
+    let layout = FamilyLayout { open_page: OpenPageRows::of(record.is_bms(), false), page_rows: PAGE_ROWS, pages,
+        page_bytes, mark_bytes, draft_bytes: 0, draft_page_bytes: 0, rule: ReuseRule::EXACT,
+        mark_store: MarkStore::Arena, page_owners: Default::default() };
+    let schema = match state { KdaState::F32 => "ling3_kda_f32_v1", KdaState::Bf16 => "ling3_kda_bf16_v1" };
+    let split = if ranks.len() == 1 { KvSplit::Whole } else { KvSplit::Layers { ranks: ranks.len() } };
+    let identity = PrefixIdentity::new(schema, KvRecords::Mla { layout: record, latent: cfg.kv_lora_rank,
+        rope: cfg.qk_rope_dim }).with_split(split);
+    let identity = match rope { Some(parts) => identity.with_geometry(&parts), None => identity };
+    Ok((layout, identity))
+}
+
+/// Every rank's KDA and MLA owners; the copy streams fence each rank's readers.
+pub(crate) struct LingPrefix<'a> {
+    kda_layers: Vec<usize>,
+    kda: Vec<Rc<KdaBank<'a>>>,
+    mla: Vec<Rc<MlaBank<'a>>>,
+    context: usize,
+    layout: FamilyLayout,
+    identity: PrefixIdentity,
+    copies: PrefixCopies<'a>,
+}
+
+impl<'a> LingPrefix<'a> {
+    pub(crate) fn new(cfg: &Ling3Config, context: usize, rope: Option<[u64; 2]>, kda: Vec<Rc<KdaBank<'a>>>,
+        mla: Vec<Rc<MlaBank<'a>>>, readers: Vec<Vec<Reader>>) -> Result<Self> {
+        ensure!(kda.len() == mla.len() && readers.len() == kda.len() && context > 0,
+            "Ling prefix rank owners and readers differ");
+        let layouts = kda.iter().zip(&mla).map(|(k, m)| (k.layout(), m.layout())).collect::<Vec<_>>();
+        let state = kda.first().context("Ling prefix has no rank owners")?.layout().kda().state;
+        let (layout, identity) = family_layout(cfg, state, rope, &layouts)?;
+        ensure!(layout.mark_bytes > 0 && kda[0].layout().marks() > 0, "Ling prefix needs retained marks");
+        let library = kda[0].stream.device.library;
+        let copies = PrefixCopies::new(library, readers)?;
+        Ok(Self { kda_layers: cfg.kda_layers(), kda, mla, context, layout, identity, copies })
+    }
+
+    pub(crate) fn mark_slots(&self) -> usize { self.kda[0].layout().marks() }
+
+    /// The shared cache over these owners (Ergo's flow): exact frontiers only.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_cache(cfg: &Ling3Config, context: usize, rope: Option<[u64; 2]>, kda: Vec<Rc<KdaBank<'a>>>,
+        mla: Vec<Rc<MlaBank<'a>>>, readers: Vec<Vec<Reader>>, args: &PrefixArgs, lanes: usize,
+        admitted_host_bytes: u64) -> Result<(Self, PrefixCache<HostCopyEngine<'a>, ()>)> {
+        ensure!(args.prefix_partial == Toggle::Off, "Ling restores exact KDA frontiers only");
+        let family = Self::new(cfg, context, rope, kda, mla, readers)?;
+        let library = family.kda[0].stream.device.library;
+        let mut admitted = args.clone();
+        admitted.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(admitted_host_bytes);
+        let host = admitted.resolve_host_config(family.layout, context, lanes)?
+            .map(|config| HostCopyEngine::registered_owned(library, family.snapshot_owners()).map(|copy| (config, copy)))
+            .transpose()?;
+        let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
+        let cache = PrefixCache::new(family.layout, PrefixConfig { entries: args.prefix_cache_entries,
+            mark_slots: family.mark_slots(), keep_logits: true, min_tokens: args.prefix_cache_min_tokens }, host)?;
+        let tokens = (family.layout.pages * family.layout.page_rows) as u64;
+        cuteafd_bench::context::set_kv(tokens, Some(tokens), family.layout.pages as u64, &family.identity.to_string(),
+            host_bytes);
+        Ok((family, cache))
+    }
+
+    fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.mla.iter().flat_map(|bank| bank.owners()).chain(self.kda.iter().filter_map(|bank| bank.mark_owner()))
+            .collect()
+    }
+
+    fn validate(&self, placement: &Placement, len: usize) -> Result<()> {
+        ensure!(placement.slot < self.kda[0].layout().slots() && len <= self.context
+            && len.div_ceil(PAGE_ROWS) <= placement.pages.len(), "Ling prefix slot, context or pages");
+        let mut unique = std::collections::BTreeSet::new();
+        ensure!(placement.pages.iter().all(|&page| (page as usize) < self.layout.pages && unique.insert(page)),
+            "Ling prefix pages outside the pool or repeated");
+        Ok(())
+    }
+
+    fn state_buffers(&self, rank: usize, slot: usize) -> Result<Vec<CuteafdDeviceBuffer>> {
+        let mut buffers = Vec::with_capacity(2 * self.kda_layers.len());
+        for &layer in &self.kda_layers { buffers.extend(self.kda[rank].slot(layer, slot)?); }
+        Ok(buffers)
+    }
+
+    fn mark_buffers(&self, rank: usize, mark: MarkSlot) -> Result<Vec<CuteafdDeviceBuffer>> {
+        let mut buffers = Vec::with_capacity(2 * self.kda_layers.len());
+        for &layer in &self.kda_layers { buffers.extend(self.kda[rank].mark(layer, mark.0 as usize)?); }
+        Ok(buffers)
+    }
+
+    /// `rows` leading records of `page` in every MLA layer this rank owns.
+    fn page_buffers(&self, rank: usize, page: u32, rows: usize) -> Result<Vec<CuteafdDeviceBuffer>> {
+        let bank = &self.mla[rank];
+        bank.layout().owned_layers().map(|layer| bank.page(layer, page as usize, rows)).collect()
+    }
+
+    fn move_mark(&self, mark: MarkSlot, slot: usize, capture: bool) -> Result<()> {
+        ensure!((mark.0 as usize) < self.mark_slots(), "Ling prefix mark outside the arena");
+        let mut copies = Vec::new();
+        for rank in 0..self.kda.len() {
+            for (live, saved) in self.state_buffers(rank, slot)?.into_iter().zip(self.mark_buffers(rank, mark)?) {
+                copies.push(if capture { (rank, saved, live) } else { (rank, live, saved) });
+            }
+        }
+        // SAFETY: both views are retained by these banks through drain, and the
+        // copy streams are ordered against every reader of each rank.
+        unsafe { self.copies.copy_d2d(&copies) }
+    }
+}
+
+impl PrefixFamily for LingPrefix<'_> {
+    type Placement = Placement;
+    fn record_format(&self) -> PrefixIdentity { self.identity }
+    fn layout(&self) -> FamilyLayout { self.layout }
+    fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.pages }
+    fn extend_pages(&self, placement: &mut Placement, pages: &[u32]) -> Result<(), BoxError> {
+        let mut grown = placement.clone();
+        grown.pages.extend_from_slice(pages);
+        self.validate(&grown, placement.len)?;
+        placement.pages = grown.pages;
+        Ok(())
+    }
+    fn commit_point(&self, placement: &Placement) -> usize { placement.len }
+    fn placement_slot(&self, placement: &Placement) -> Option<usize> { Some(placement.slot) }
+    /// A fresh placement's KDA slot starts from zero state on every rank.
+    fn bind(&self, placement: &mut Placement) -> Result<(), BoxError> {
+        self.validate(placement, 0)?;
+        for rank in 0..self.kda.len() {
+            let regions = self.state_buffers(rank, placement.slot)?;
+            let library = self.kda[rank].stream.device.library;
+            self.copies.ordered(rank, |stream| {
+                for region in regions {
+                    // SAFETY: the slot is private to this placement; every reader of the
+                    // rank joins the copy stream before its next forward pass.
+                    unsafe { library.cuda_zero_bytes_async(region, region.bytes, stream)?; }
+                }
+                Ok(())
+            })?;
+        }
+        placement.len = 0;
+        Ok(())
+    }
+    fn discard(&self, placement: &mut Placement) -> Result<(), BoxError> {
+        placement.len = 0;
+        Ok(())
+    }
+    fn capture(&self, mark: MarkSlot, placement: &Placement, len: usize) -> Result<(), BoxError> {
+        self.validate(placement, len)?;
+        if len == 0 || len != placement.len {
+            return Err("Ling prefix capture requires the exact committed frontier".into());
+        }
+        Ok(self.move_mark(mark, placement.slot, true)?)
+    }
+    fn restore(&self, mark: Option<MarkSlot>, placement: &mut Placement, len: usize) -> Result<(), BoxError> {
+        self.validate(placement, len)?;
+        match mark {
+            Some(mark) => self.move_mark(mark, placement.slot, false)?,
+            None if len == 0 => {}
+            None => return Err("Ling prefix restores exact KDA marks only".into()),
+        }
+        placement.len = len;
+        Ok(())
+    }
+    fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> {
+        if copy.from == copy.to || copy.owner.is_some() {
+            return Err("Ling prefix copies rows between distinct uniform pages".into());
+        }
+        let mut copies = Vec::new();
+        for rank in 0..self.mla.len() {
+            let pairs = self.page_buffers(rank, copy.from, copy.rows)?.into_iter()
+                .zip(self.page_buffers(rank, copy.to, copy.rows)?);
+            copies.extend(pairs.map(|(source, destination)| (rank, destination, source)));
+        }
+        // SAFETY: the shared pool retains the source and private destination through drain.
+        Ok(unsafe { self.copies.copy_d2d(&copies) }?)
+    }
+    fn drain(&self) -> Result<(), BoxError> { Ok(self.copies.drain()?) }
+    fn page_segments(&self, page: u32) -> Vec<DeviceRange> {
+        (0..self.mla.len()).flat_map(|rank| self.page_buffers(rank, page, PAGE_ROWS).unwrap_or_default())
+            .map(range).collect()
+    }
+    fn mark_segments(&self, mark: MarkSlot) -> Vec<DeviceRange> {
+        (0..self.kda.len()).flat_map(|rank| self.mark_buffers(rank, mark).unwrap_or_default()).map(range).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_core::MlaKvLayout;
+
+    fn cfg() -> Ling3Config { super::super::options::tests::config() }
+
+    fn layouts(cfg: &Ling3Config, ranks: usize, record: MlaKvLayout, state: KdaState, rows: usize)
+        -> Result<Vec<(StateLayout, PageLayout)>> {
+        (0..ranks).map(|rank| Ok((StateLayout::new(cfg, ranks, state, 16, 4, rows, true)?,
+            PageLayout::new(cfg, rank, ranks, record, 32)?))).collect()
+    }
+
+    #[test]
+    fn snapshot_geometry_is_the_planned_rank_geometry() -> Result<()> {
+        let cfg = cfg();
+        for ranks in [1, 2] {
+            for record in <MlaKvLayout as cuteafd_core::PhysicalKvLayout>::ALL.iter().copied() {
+                for state in [KdaState::F32, KdaState::Bf16] {
+                    let rows = if record.is_bms() { 64 } else { 128 };
+                    let owned = layouts(&cfg, ranks, record, state, rows)?;
+                    let refs = owned.iter().map(|(s, p)| (s, p)).collect::<Vec<_>>();
+                    let (layout, identity) = family_layout(&cfg, state, None, &refs)?;
+                    let planned = (0..ranks).map(|rank| cache::rank_geometry(&cfg, rank, ranks, record, state, rows as u64))
+                        .collect::<Result<Vec<_>>>()?;
+                    assert_eq!(layout.page_bytes as u64, planned.iter().map(|g| g.persistent_unit_bytes).sum::<u64>());
+                    assert_eq!(layout.mark_bytes as u64, planned.iter().map(|g| g.retained_mark_bytes).sum::<u64>());
+                    // Nine whole MLA layers per page index, whichever rank owns each.
+                    assert_eq!(layout.page_bytes, 9 * cuteafd_ffi::ling3::kv_page_stride_bytes(record));
+                    // The head-split mark of a pair adds up to the one-GPU mark.
+                    let whole = StateLayout::new(&cfg, 1, state, 16, 4, rows, true)?.mark_bytes()?;
+                    assert_eq!(layout.mark_bytes, whole);
+                    assert_eq!((layout.pages, layout.page_rows, layout.rule), (32, 64, ReuseRule::EXACT));
+                    assert_eq!(layout.open_page, OpenPageRows::of(record.is_bms(), false));
+                    assert_eq!(identity.kv, KvRecords::Mla { layout: record, latent: 512, rope: 64 });
+                    assert_eq!(identity.split, if ranks == 1 { KvSplit::Whole } else { KvSplit::Layers { ranks: 2 } });
+                    assert_eq!(identity.schema, if state == KdaState::F32 { "ling3_kda_f32_v1" } else { "ling3_kda_bf16_v1" });
+                    assert_eq!(identity.geometry, 0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mismatched_rank_owners_are_refused() -> Result<()> {
+        let cfg = cfg();
+        let owned = layouts(&cfg, 2, MlaKvLayout::Fp8, KdaState::F32, 64)?;
+        let other_record = PageLayout::new(&cfg, 1, 2, MlaKvLayout::Bf16, 32)?;
+        let other_pages = PageLayout::new(&cfg, 1, 2, MlaKvLayout::Fp8, 16)?;
+        let one_gpu_state = StateLayout::new(&cfg, 1, KdaState::F32, 16, 4, 64, true)?;
+        for (state, pages) in [(&owned[1].0, &other_record), (&owned[1].0, &other_pages), (&one_gpu_state, &owned[1].1)] {
+            assert!(family_layout(&cfg, KdaState::F32, None, &[(&owned[0].0, &owned[0].1), (state, pages)]).is_err());
+        }
+        assert!(family_layout(&cfg, KdaState::Bf16, None, &[(&owned[0].0, &owned[0].1)]).is_err());
+        assert!(family_layout(&cfg, KdaState::F32, None, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn yarn_snapshots_never_match_another_rope() -> Result<()> {
+        use super::super::rope::{Rope, Yarn};
+        let cfg = cfg();
+        let owned = layouts(&cfg, 1, MlaKvLayout::Fp8, KdaState::F32, 64)?;
+        let refs = [(&owned[0].0, &owned[0].1)];
+        let identity = |rope: Rope| -> Result<PrefixIdentity> {
+            Ok(family_layout(&cfg, KdaState::F32, rope.identity()?, &refs)?.1)
+        };
+        let yarn = Yarn::ling3(&cfg);
+        let (native, long) = (identity(Rope::Native)?, identity(Rope::Yarn(yarn))?);
+        let other = identity(Rope::Yarn(Yarn { attention_factor: 1.0, ..yarn }))?;
+        assert_eq!(native.geometry, 0);
+        assert!(native != long && long != other && native != other);
+        assert_eq!(long.geometry, cuteafd_core::geometry_fingerprint(&Rope::Yarn(yarn).identity()?.unwrap()));
+        assert!(long.to_string().contains("/geometry="), "{long}");
+        Ok(())
+    }
+}

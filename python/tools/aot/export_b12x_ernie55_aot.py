@@ -3,11 +3,13 @@
 Both rank geometries share all non-head-shaped programs. No draft phase,
 speculator, shared MLA kernel, or runtime projection conversion is exported.
 """
+from collections.abc import Mapping
 from functools import partial
 from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import _dsa_topk_guard
 import _pinned_sparkinfer
 
 WIDE_DECODE_ROWS = 128
@@ -560,8 +562,13 @@ def main():
         with exportable_compilation():
             program = factory()
             scratch = program.scratch_bytes(capacity)
-            geometry = dict(program.geometry)
-            validate_table_residency(label, geometry)
+            raw_geometry = getattr(program, "geometry", None)
+            geometry = dict(raw_geometry) if isinstance(raw_geometry, Mapping) else None
+            if geometry is not None:
+                validate_table_residency(label, geometry)
+            _dsa_topk_guard.validate_dsa_topk_program(label, geometry, op=op, family=family, params=params)
+            if geometry is None:
+                geometry = dict(program.geometry)
             program.export_to_c(str(output), label, "cuteafd_" + label)
         header = output / f"{label}.h"
         checked = validate_exported_header(program, header, "cuteafd_" + label)

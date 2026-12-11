@@ -43,7 +43,7 @@
 //! (complete operands, KV and index state) to one owner with BF16 residual handoff.
 use crate::shared::decode_graph::{
     BucketedTailCapturePolicy, DecodeGraphBuckets, GraphBank, GraphOwner, LiveDecodeRequirements,
-    ProjectionThreshold, check_bucket_thresholds, padded_to, resolve_decode_graph_buckets,
+    ProjectionThreshold, check_bucket_thresholds, padded_to,
     resolve_live_program, zero_waste_row_bucket, zero_waste_row_buckets,
 };
 use cuteafd_ffi::{DecodeStepHeader, LiveDecodeAbiRequirements};
@@ -2068,11 +2068,12 @@ impl<'a> GlmfEngine<'a> {
             other => other,
         };
         let buckets = zero_waste_row_buckets(self.decode_rows);
-        let active = resolve_decode_graph_buckets(
+        let active = crate::shared::decode_graph::resolve_decode_graph_buckets_with_preflight(
             "glm5_flash",
-            effective,
+            mode,
             crate::shared::decode_graph::DecodeGraphState::effective(self.use_graphs, reserve.iter().copied()),
             buckets,
+            (effective != mode).then_some(crate::shared::decode_graph::BucketReason::FamilyUnqualified),
             || self.live_decode_requirements(),
             |buckets| {
                 let mut thresholds = glmf_projection_thresholds(self.decode_rows);
@@ -2200,7 +2201,7 @@ impl<'a> GlmfEngine<'a> {
             &caps,
             all_layers,
             self.programs,
-            self.core.iter().flatten().map(core::Rank::live_decode_requirements),
+            self.core.iter().flatten().map(|rank| rank.live_decode_requirements(self.decode_rows)),
         )
     }
 
@@ -6477,6 +6478,7 @@ mod packed_step_tests {
 #[cfg(test)]
 mod decode_extent_tests {
     use super::*;
+    use crate::shared::decode_graph::resolve_decode_graph_buckets;
 
     #[test]
     fn step_tables_padded_to_appends_masked_sentinels_without_mutating_live_rows() -> Result<()> {
@@ -6889,5 +6891,72 @@ mod decode_extent_tests {
         assert!(GlmfEngine::buckets_qualified_for(1, 128));
         assert!(GlmfEngine::buckets_qualified_for(2, 64));
         assert!(!GlmfEngine::buckets_qualified_for(2, 128));
+    }
+
+    #[test]
+    fn tp2_missing_trellis_output_live_disables_auto_and_fails_on_at_startup() -> Result<()> {
+        use crate::shared::placement::layers::AttentionShare;
+        use serde_json::json;
+        use std::collections::{BTreeMap, HashMap};
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let dummy = |name: &str| json!({
+            "name": name, "capacity_rows": 64,
+            "pointers": [{"name": "x"}, {"name": "live_rows_ptr"}],
+            "scalars": [{"type": "int32"}],
+            "scratch_bytes_at_capacity": {},
+            "geometry": {"live_rows": true},
+        });
+        let entries = vec![
+            dummy("glmf_mhc_pre_live"),
+            dummy("glmf_mhc_post_live"),
+            dummy("glmf_mhc_post_pre_m64_live"),
+            dummy("glmf_head_live"),
+            dummy("glmf_add_live"),
+            dummy("glmf2_kda_m64_live"),
+            dummy("glmf2_ffn_i6144_m64_live"),
+        ];
+        fixture.register_programs(&library, &entries)?;
+        let programs = library.programs()?.with_manifest_value(json!({"programs": entries}))?;
+        let caps = LiveDecodeCaps {
+            missing_live_decode_abi: Vec::new(),
+            decode_rows: 64,
+            ranks: 2,
+            dense_intermediate: 12288,
+            moe_intermediate: 2048,
+            kda_state: KdaState::F32,
+            kda_output_shard: false,
+            kda_fp32_partials: false,
+            index_cache: IndexCache::Keys,
+            context_split: false,
+        };
+        let layer = GlmfLayer::for_live_admission_test(
+            GlmNextAttention::Kda, true, true, AttentionShare::Split, HashMap::new(), BTreeMap::new(),
+        );
+        let buckets = zero_waste_row_buckets(64);
+        let aligned = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds(64));
+
+        // Simulate both TP2 ranks reporting missing `dense_trellis_k6_trellis_output_n4096_bf16_live`.
+        let missing_twin = "dense_trellis_k6_trellis_output_n4096_bf16_live";
+        let core_missing = || [
+            LiveDecodeRequirements { ineligible: Vec::new(), missing: vec![missing_twin.into(), missing_twin.into()] },
+            LiveDecodeRequirements { ineligible: Vec::new(), missing: vec![missing_twin.into()] },
+        ];
+        let evaluated = evaluate_live_decode_requirements(&caps, std::iter::once(&layer), &programs, core_missing());
+        assert!(evaluated.ineligible.is_empty());
+        assert_eq!(evaluated.missing, vec![missing_twin]);
+        assert!(!resolve_decode_graph_buckets(
+            "glm5_flash", DecodeGraphBuckets::Auto, true, buckets,
+            || evaluate_live_decode_requirements(&caps, std::iter::once(&layer), &programs, core_missing()),
+            aligned,
+        )?);
+        let err = resolve_decode_graph_buckets(
+            "glm5_flash", DecodeGraphBuckets::On, true, buckets,
+            || evaluate_live_decode_requirements(&caps, std::iter::once(&layer), &programs, core_missing()),
+            aligned,
+        ).unwrap_err();
+        assert!(err.to_string().contains(missing_twin), "{err:#}");
+        Ok(())
     }
 }

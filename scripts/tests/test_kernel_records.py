@@ -562,7 +562,7 @@ def test_changed_identity_runs_traced_with_unchanged_reads_and_ir(tmp_path, monk
         after = json.loads((output / "program-records.json").read_text())["kernel.o"]
         assert after["ir_sha256"] == before["ir_sha256"]
         observed.append("recipe.py" in worker_context["source_reads_sha256"])
-    monkeypatch.setattr(publisher.subprocess, "run", compile_worker)
+    monkeypatch.setattr(publisher.WorkerRuns, "run", lambda self, command, **kwargs: compile_worker(command, **kwargs))
     summary = publisher.compile_job(("programs", "x.py", current["args"]),
                                     tmp_path / "staging", previous, {}, 1)
     assert observed == [True]
@@ -587,7 +587,7 @@ def test_job_replay_checksums_and_verify_skips_reject_ir_drift(tmp_path, monkeyp
     def compile_worker(command, **kwargs):
         output = Path(command[-1]).parent
         (output / "program-records.json").write_text(json.dumps({"kernel.o": {"ir_sha256": "changed"}}))
-    monkeypatch.setattr(publisher.subprocess, "run", compile_worker)
+    monkeypatch.setattr(publisher.WorkerRuns, "run", lambda self, command, **kwargs: compile_worker(command, **kwargs))
     with pytest.raises(ValueError, match="--verify-skips changed IR"):
         publisher.compile_job(("programs", "x.py", []), tmp_path / "staging", previous, {}, 1, verify_skips=True)
     (directory / "program-records.json").write_text("{}")
@@ -616,6 +616,7 @@ def test_export_environment_covers_every_source_read(monkeypatch, tmp_path):
              ROOT / "scripts/build/export-placement-inputs.py"]
     names = set()
     assembly = set()
+    admission = set()
     for path in paths:
         tree = ast.parse(path.read_text())
         # The final publisher independently fingerprints the supplied bundles by
@@ -623,8 +624,12 @@ def test_export_environment_covers_every_source_read(monkeypatch, tmp_path):
         assembly_nodes = {child for f in tree.body if isinstance(f, ast.FunctionDef)
                           and path.name == "export-placement-inputs.py"
                           and f.name in {"pmul_inputs", "publish_pmul"} for child in ast.walk(f)}
+        # The host grant receipt is parent-only, removed from compiler children.
+        admission_nodes = {child for f in tree.body if isinstance(f, ast.FunctionDef)
+                           and path.name == "export-placement-inputs.py"
+                           and f.name == "admitted_placement_workers" for child in ast.walk(f)}
         for node in ast.walk(tree):
-            reads = assembly if node in assembly_nodes else names
+            reads = assembly if node in assembly_nodes else admission if node in admission_nodes else names
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 owner = ast.unparse(node.func.value)
                 if ((owner == "os.environ" and node.func.attr in ("get", "setdefault"))
@@ -641,6 +646,7 @@ def test_export_environment_covers_every_source_read(monkeypatch, tmp_path):
                         assert (path.name == "compare-sm-exports.py"
                                 and ast.unparse(node.slice) == "key"), (path, node.lineno)
     assert assembly == {"CUTEAFD_PMUL_AOT_ROOT", "CUTEAFD_PMUL_SPARK_PROGRAMS"}
+    assert admission == {"PEERSWARM_PLACEMENT_ADMISSION", "CUDA_VISIBLE_DEVICES"}
     spec = importlib.util.spec_from_file_location("assembly_publisher", ROOT / "scripts/build/export-placement-inputs.py")
     publisher = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(publisher)
@@ -723,7 +729,7 @@ def test_sm170_recompiles_only_changed_routed_objects(tmp_path, monkeypatch):
         payload = {**json.loads(request.read_bytes()), "output": str(request.parent)}
         calls.append(payload)
         (Path(payload["output"]) / "program-records.json").write_text(json.dumps({"changed.o": {"object_sha256": "new"}}))
-    monkeypatch.setattr(publisher.subprocess, "run", worker)
+    monkeypatch.setattr(publisher.WorkerRuns, "run", lambda self, command, **kwargs: worker(command, **kwargs))
     result = publisher.check_job_sm170(job, staging, previous, 1, {})
     assert result["sm170_programs"] == 1
     assert calls[0]["sms"] == 170 and calls[0]["selected_objects"] == ["changed"]
@@ -751,7 +757,8 @@ def test_verify_metadata_normalizes_only_pin_and_route_checksum(tmp_path):
         publisher.verify_job_metadata(old, new, lock, "exl3")
 
 
-def test_publisher_writes_sm170_report_before_failing(tmp_path, monkeypatch):
+@pytest.mark.parametrize("case", ["sm170", "leak", "pass", "source_mutation", "file_mutation", "fsync_failure"])
+def test_publisher_writes_report_before_sealing(tmp_path, monkeypatch, case):
     spec = importlib.util.spec_from_file_location("mismatch_publisher", ROOT / "scripts/build/export-placement-inputs.py")
     publisher = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(publisher)
@@ -760,14 +767,15 @@ def test_publisher_writes_sm170_report_before_failing(tmp_path, monkeypatch):
     monkeypatch.setattr(publisher, "source_hashes", lambda kind="all": {"engine_sources_sha256": {},
                                                                         "selection_sources_sha256": {}})
     monkeypatch.setattr(publisher, "require_job_specs", lambda: None)
+    monkeypatch.setattr(publisher, "admitted_placement_workers", lambda requested: requested)
     lock = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text())
-    def worker(job, staging, *args, replay):
+    def worker(job, staging, *args, replay, runs):
         assert replay
         directory = staging / "programs"
         directory.mkdir()
         (directory / "dsv4_programs.json").write_text('{"programs": []}')
         (directory / "program-records.json").write_text(json.dumps({"kernel.o": {
-            "object_sha256": "188", "sm170_object_sha256": "170"}}))
+            "object_sha256": "188", "sm170_object_sha256": "170" if case == "sm170" else "188"}}))
         return {"sparkinfer_revision": lock["revision"], "source_tree_sha256": lock["source_tree_sha256"],
                 "cuda_initialized": False}
     monkeypatch.setattr(publisher, "compile_job", worker)
@@ -779,10 +787,53 @@ def test_publisher_writes_sm170_report_before_failing(tmp_path, monkeypatch):
         return original_load(name, path)
     monkeypatch.setattr(publisher.compare, "load_file", load)
     destination = tmp_path / "output"
-    with pytest.raises(ValueError, match="SM 170 / 188 OBJECT MISMATCH"):
+    if case == "sm170":
+        with pytest.raises(ValueError, match="SM 170 / 188 OBJECT MISMATCH"):
+            publisher.publish(destination, tmp_path / "staging", 1, 1)
+        assert json.loads((destination / "CHANGES.json").read_text())["sm170_mismatches"] == ["programs/kernel.o"]
+        assert "HARD FAILURE" in (destination / "CHANGES.md").read_text()
+    elif case == "leak":
+        previous = tmp_path / "previous"
+        previous.mkdir()
+        (previous / "INPUTS.json").write_text(json.dumps({"program_records": {}}))
+        expect = tmp_path / "expect.json"
+        expect.write_text("[]")
+        with pytest.raises(ValueError, match="UNEXPECTED KERNEL CHANGES"):
+            publisher.publish(destination, tmp_path / "staging", 1, 1, previous, expect)
+        assert (destination / "CHANGES.json").is_file()
+    elif case in ("source_mutation", "file_mutation"):
+        initial = publisher.source_hashes()
+        calls = 0
+        def changes(kind="all"):
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                if case == "source_mutation":
+                    return {**initial, "engine_sources_sha256": {"changed.py": "different"}}
+                (destination / "share/PROGRAMS.json").write_text("tampered")
+            return initial
+        monkeypatch.setattr(publisher, "source_hashes", changes)
+        with pytest.raises(ValueError, match="sources changed before publication" if case == "source_mutation"
+                           else "file changed before publication"):
+            publisher.publish(destination, tmp_path / "staging", 1, 1)
+        assert calls == 3
+    elif case == "fsync_failure":
+        def fail(fd):
+            assert (destination / ".INPUTS.json.tmp").is_file()
+            assert not (destination / "INPUTS.json").exists()
+            raise OSError("fixture write failure")
+        monkeypatch.setattr(publisher.os, "fsync", fail)
+        with pytest.raises(OSError, match="fixture write failure"):
+            publisher.publish(destination, tmp_path / "staging", 1, 1)
+    else:
         publisher.publish(destination, tmp_path / "staging", 1, 1)
-    assert json.loads((destination / "CHANGES.json").read_text())["sm170_mismatches"] == ["programs/kernel.o"]
-    assert "HARD FAILURE" in (destination / "CHANGES.md").read_text()
+        marker = json.loads((destination / "INPUTS.json").read_text())
+        assert marker["program_records"]["programs/kernel.o"]["object_sha256"] == "188"
+        assert all(publisher.compare.sha((destination / name).read_bytes()) == digest
+                   for name, digest in marker["files"].items())
+    assert (destination / "INPUTS.json").exists() == (case == "pass")
+    assert not (destination / ".INPUTS.json.tmp").exists()
+
 
 
 @pytest.mark.parametrize("content_changed", [False, True])
@@ -904,7 +955,7 @@ def test_program_shards_keep_card_plans_together_and_reject_duplicates():
     spec.loader.exec_module(publisher)
     catalog = {"programs": [{"name": "a", "labels": ["a_sm170", "a_sm188"]},
                             {"name": "b", "labels": ["b"]}, {"name": "c", "labels": ["c"]}]}
-    assert publisher.program_shards(catalog, 2) == [["a_sm170", "a_sm188"], ["b", "c"]]
+    assert publisher.program_shards(catalog, 2) == [["a_sm170", "a_sm188", "c"], ["b"]]
     catalog["programs"].append(catalog["programs"][0])
     with pytest.raises(ValueError, match="duplicate"):
         publisher.program_shards(catalog, 2)
@@ -943,22 +994,26 @@ def test_shared_executor_keeps_kernel_inputs_for_every_family(tmp_path, fake_cut
 
 
 @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
-def test_program_merge_matches_serial_bytes_and_checksums(tmp_path, order):
+@pytest.mark.parametrize("layout", ["contiguous", "stride"])
+def test_program_merge_matches_serial_bytes_and_checksums(tmp_path, order, layout):
     spec = importlib.util.spec_from_file_location("merge_publisher", ROOT / "scripts/build/export-placement-inputs.py")
     publisher = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(publisher)
     manifest = {"schema": 1, "families": {"x": {}}, "capability": [12, 0], "programs": []}
     catalog = {"manifest": manifest, "programs": [
-        {"name": "a", "labels": ["a_sm170", "a_sm188"]}, {"name": "b", "labels": ["b"]}]}
+        {"name": "a", "labels": ["a_sm170", "a_sm188"]}, {"name": "b", "labels": ["b"]},
+        {"name": "c", "labels": ["c"]}, {"name": "d", "labels": ["d"]}]}
     def write_part(directory, groups):
         directory.mkdir()
         labels = [label for group in groups for label in group["labels"]]
         programs = [{"name": group["name"], "plans": group["labels"]} for group in groups]
         (directory / "dsv4_programs.json").write_text(json.dumps({**manifest, "programs": programs}, indent=2) + "\n")
         (directory / "program-records.json").write_text(json.dumps(
-            {label + ".o": {"object_sha256": label} for label in labels}, indent=2, sort_keys=True) + "\n")
+            {label + ".o": {"object_sha256": records.digest(label.encode()),
+                            "source_reads_sha256": {label + ".py": "digest-" + label},
+                            "ir_sha256": "ir-" + label} for label in labels}, indent=2, sort_keys=True) + "\n")
         (directory / "comparison-plans.json").write_text(json.dumps({label: {"geometry": {}} for label in labels}, indent=2) + "\n")
-        (directory / "comparison-context.json").write_text(json.dumps({"seconds": 1, "source_reads_sha256": {"x": "hash"}}))
+        (directory / "comparison-context.json").write_text(json.dumps({"seconds": 1, "source_reads_sha256": {"x": "hash", **{label + ".py": "digest-" + label for label in labels}}}))
         (directory / "dsv4_programs.h").write_text("\n".join([
             "#pragma once", *[f'#include "{label}.h"' for label in labels], "#define CUTEAFD_DSV4_CC_MINOR 0",
             "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join('{"' + group["name"] + '", entry}' for group in groups), ""]))
@@ -969,9 +1024,16 @@ def test_program_merge_matches_serial_bytes_and_checksums(tmp_path, order):
     write_part(serial, catalog["programs"])
     parts = [tmp_path / str(index) for index in range(2)]
     for index, part in enumerate(parts):
-        write_part(part, catalog["programs"][index:index + 1])
+        groups = (catalog["programs"][index::2] if layout == "stride"
+                  else catalog["programs"][2*index:2*index+2])
+        write_part(part, groups)
     merged.mkdir()
-    publisher.merge_program_shards(catalog, [parts[index] for index in order], merged)
+    requested = (publisher.program_shards(catalog, 2) if layout == "stride"
+                 else [["a_sm170", "a_sm188", "b"], ["c", "d"]])
+    merged_context = publisher.merge_program_shards(catalog, [parts[index] for index in order], merged,
+                                                     [requested[index] for index in order])
+    serial_context = json.loads((serial / "comparison-context.json").read_text())
+    assert merged_context["source_reads_sha256"] == serial_context["source_reads_sha256"]
     for path in serial.iterdir():
         if path.name != "comparison-context.json":
             assert path.read_bytes() == (merged / path.name).read_bytes()
@@ -980,6 +1042,44 @@ def test_program_merge_matches_serial_bytes_and_checksums(tmp_path, order):
         missing = tmp_path / "missing"
         missing.mkdir()
         publisher.merge_program_shards(catalog, parts[:1], missing)
+    # The release / --verify-skips consumer compares raw record attribution
+    # after existing metadata normalization, not just IR/artifact identities.
+    publisher.verify_job_metadata(serial, merged, {}, "programs")
+    merged_records = merged / "program-records.json"
+    raw = merged_records.read_bytes()
+    drift = json.loads(raw)
+    drift["a_sm170.o"]["source_reads_sha256"]["extra.py"] = "attribution-only"
+    merged_records.write_text(json.dumps(drift))
+    with pytest.raises(ValueError, match="program-records.json"):
+        publisher.verify_job_metadata(serial, merged, {}, "programs")
+    merged_records.write_bytes(raw)
+    mismatch = tmp_path / "wrong-labels"
+    mismatch.mkdir()
+    with pytest.raises(ValueError, match="requested labels"):
+        publisher.merge_program_shards(catalog, parts, mismatch, list(reversed(requested)))
+    header = parts[0] / "dsv4_programs.h"
+    original = header.read_text()
+    include = next(line for line in original.splitlines() if line.startswith("#include"))
+    header.write_text(original + include + "\n")
+    duplicate = tmp_path / "duplicate-include"
+    duplicate.mkdir()
+    with pytest.raises(ValueError, match="duplicate shard include"):
+        publisher.merge_program_shards(catalog, parts, duplicate, requested)
+    first = original.split("#define CUTEAFD_DSV4_PROGRAMS ", 1)[1].split("}, ")[0] + "}"
+    header.write_text(original.rstrip() + ", " + first + "\n")
+    duplicate = tmp_path / "duplicate-header"
+    duplicate.mkdir()
+    with pytest.raises(ValueError, match="duplicate shard header entry"):
+        publisher.merge_program_shards(catalog, parts, duplicate, requested)
+    header.write_text(original)
+    bad_context = parts[1] / "comparison-context.json"
+    corrupt = json.loads(bad_context.read_text())
+    corrupt["source_reads_sha256"]["x"] = "conflicting"
+    bad_context.write_text(json.dumps(corrupt))
+    conflict = tmp_path / "conflict"
+    conflict.mkdir()
+    with pytest.raises(ValueError, match="conflicting shard source read"):
+        publisher.merge_program_shards(catalog, parts, conflict)
 
 
 def test_static_import_closure_is_independent_of_import_execution(tmp_path):

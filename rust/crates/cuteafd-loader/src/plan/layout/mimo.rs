@@ -597,7 +597,7 @@ fn apply_selected(input: &super::super::PlanInput, options: &LayoutOptions,
     options.apply_spark_capacities(&mut budgets);
     let request = admission::production_request(crate::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), options.pool_tokens, onboard, prefill,
         operation, ResidentWeights(options.weight_budget_bytes), options.spark_reply_formats);
-    let mut prepared = ProductionInput {
+    let input = ProductionInput {
         startup_probe_bytes: probe,
         expert_usage: options.expert_usage,
         blas_head: if checkpoint.tensors.iter().find(|t| t.meta.name == "lm_head.weight")
@@ -614,7 +614,11 @@ fn apply_selected(input: &super::super::PlanInput, options: &LayoutOptions,
         host: offline_host(checkpoint, options, &cfg, ranks, rows, concurrency, context, media_cache)?,
         spark_reply_formats: options.spark_reply_formats,
         resident_weights, operation, budgets,
-    }.prepare()?;
+    };
+    #[cfg(feature = "bms-rht128-candidate")]
+    let mut prepared = input.prepare_bms_candidate()?;
+    #[cfg(not(feature = "bms-rht128-candidate"))]
+    let mut prepared = input.prepare()?;
     match crate::push_load::namespace(&checkpoint.snapshot) {
         Ok(_) => prepared.use_push(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound

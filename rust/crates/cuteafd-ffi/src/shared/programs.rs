@@ -459,7 +459,8 @@ impl<'a> Programs<'a> {
                 .and_then(|()| crate::qwen4::validate_record_entry(name, entry))
                 .and_then(|()| crate::qwen4_moe::validate_record_entry(name, entry))
                 .and_then(|()| crate::inkling2::records::validate_entry(name, entry))
-                .and_then(|()| crate::lfm3::validate_record_entry(name, entry)) {
+                .and_then(|()| crate::lfm3::validate_record_entry(name, entry))
+                .and_then(|()| crate::families::mimo_v2::validate_record_entry(name, entry)) {
                 self.record_abi_errors.insert(name.to_owned(), error.to_string());
             }
             let pointers: Vec<String> = entry["pointers"].as_array().context("pointers")?
@@ -3466,6 +3467,28 @@ impl NativeLibrary {
                 route_scale, i32::from(round_bf16), stream)
         };
         if status != 0 { return Err(crate::memory_ledger::capture_failure(anyhow::anyhow!("softmax router select failed with {status}"))); }
+        Ok(())
+    }
+
+    /// [`Self::router_select_softmax`] (`round_bf16`, one 512-thread block per row) of FoldScores'
+    /// logits, folded from the Qwen4 MoE split-K router partials (`[splits, part_rows, experts]` FP32)
+    /// inside the same launch (`cuteafd_router_fold_select_softmax`, #552 stage 3).
+    ///
+    /// # Safety
+    /// `partials` holds `splits * part_rows * experts` FP32 values; otherwise as
+    /// [`Self::router_select_softmax`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn router_fold_select_softmax(&self, partials: *const c_void, splits: usize, part_rows: usize,
+        ids: *mut c_void, routing: *mut c_void, rows: usize, experts: usize, topk: usize, route_scale: f32,
+        stream: *mut c_void) -> Result<()> {
+        type Select = unsafe extern "C" fn(*const c_void, i32, i32, *mut c_void, *mut c_void, i32, i32, i32, f32,
+            *mut c_void) -> i32;
+        let select = *unsafe { self.lib.get::<Select>(b"cuteafd_router_fold_select_softmax") }?;
+        let status = unsafe {
+            select(partials, i32::try_from(splits)?, i32::try_from(part_rows)?, ids, routing, i32::try_from(rows)?,
+                i32::try_from(experts)?, i32::try_from(topk)?, route_scale, stream)
+        };
+        if status != 0 { return Err(crate::memory_ledger::capture_failure(anyhow::anyhow!("fused fold block router select failed with {status}"))); }
         Ok(())
     }
 

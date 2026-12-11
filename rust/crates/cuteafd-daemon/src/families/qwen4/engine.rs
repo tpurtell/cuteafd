@@ -65,6 +65,9 @@ fn record_arena_bytes(pages: usize, pool_pages: usize, kv_page_bytes: usize) -> 
 }
 
 /// Rows of the decode-shaped programs (`_m64`).
+/// Parts of the Qwen4 MoE split-K router that `router_partials` writes and the fused
+/// decode select folds; `programs.rs` pins it to the program geometry (#552 stage 3).
+pub(crate) const ROUTER_SPLITS: usize = 4;
 pub(crate) const DECODE_ROWS: usize = cuteafd_loader::families::qwen4::VERIFY_ROWS;
 use cuteafd_loader::serving_capacity::qwen_graphs::{QwenGraphShapeKey, QWEN_MIN_PAGE_STRIDE};
 /// FP8 decode projection and head span capacity (matches fork `FP8_DECODE_ROWS`).
@@ -816,7 +819,7 @@ mod tests {
         }
         let buckets = decode_graph_buckets(128);
         let resolve = |mode, graphs, ladder: &[usize], required: &BTreeSet<(usize,String)>, linked: &BTreeSet<(usize,String)>| {
-            resolve_qwen_buckets("qwen4", mode, graphs, ladder, true, true, || required.clone(),
+            resolve_qwen_buckets("qwen4", mode, graphs, ladder, true, true, None, || required.clone(),
                 |rank, name| linked.contains(&(rank, name.to_owned())))
         };
         assert!(!resolve(Off, true, buckets, &both_ranks, &both_ranks)?);
@@ -1197,6 +1200,9 @@ impl Allocator {
 struct Workspace<'a> {
     ple_program: Option<&'static str>,
     rows: usize,
+    /// Decode/verify (fixed `decode_rows` extent) rather than prefill: the
+    /// phase picks per-step kernels, never the live row count.
+    decode: bool,
     slot_rows: usize,
     row_offset: Cell<usize>,
     position: Cell<usize>,
@@ -1239,6 +1245,9 @@ struct Workspace<'a> {
     logit_offset: Cell<usize>,
     /// Terminal target rows retained until the span's canonical MTP hand-off.
     terminal_streams: Option<Dev<'a>>,
+    /// Qwen4 MoE decode: the next attention site's normed streams, written by
+    /// `add_post_norm` with the MoE output and read by `hc_normed` (#552 stage 3).
+    normed: Option<Dev<'a>>,
     terminal_valid: Cell<bool>,
     router_logits: Dev<'a>,
     route_ids: Dev<'a>,
@@ -1317,6 +1326,11 @@ fn workspace_scratch_programs(
     let namespace = prefix(arch);
     let mut names: Vec<_> = [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::Head,
         FixedProgram::Shared, FixedProgram::Feedback].into_iter().map(|program| program.name(arch).to_owned()).collect();
+    if arch == Qwen4Architecture::Moe {
+        names.push(FixedProgram::Scores.name(arch).to_owned());
+        // Decode's router parts and c1 site rest share these scratch extents (#552 stage 3).
+        if decode { names.extend([FixedProgram::RouterPartials, FixedProgram::HcNormed].map(|p| p.name(arch).to_owned())); }
+    }
     ensure!(!mtp_only || ple.is_none(), "MTP-only prefill workspace must omit PLE gather storage");
     let ple_program = match (arch, ple) {
         (Qwen4Architecture::FlashNext, Some(ple)) => Some(cuteafd_loader::families::qwen4::flash_ple_program(ple.fp8, decode)),
@@ -1425,7 +1439,7 @@ impl<'a> WorkspaceFactory<'a, '_> {
         let head_workspace = self.alloc(VOCABULARY_HEAD_WORKSPACE)?;
         let (topk, heads, hd) = (self.cfg.topk, self.cfg.heads, self.cfg.head_dim);
         Ok(Workspace {
-            ple_program, rows: t, slot_rows: span, row_offset: Cell::new(0), position: Cell::new(0), units: Cell::new(false),
+            ple_program, rows: t, decode, slot_rows: span, row_offset: Cell::new(0), position: Cell::new(0), units: Cell::new(false),
             streams: [self.alloc(span * HC * h * 2)?, self.alloc(span * HC * h * 2)?],
             inject: self.alloc(span * HC * 2)?,
             x: self.alloc(span * h * 2)?,
@@ -1477,6 +1491,8 @@ impl<'a> WorkspaceFactory<'a, '_> {
             logits: self.alloc(logit_rows * self.cfg.vocab_size * 4)?,
             logit_rows, logit_offset: Cell::new(0),
             terminal_streams: (terminal_rows > 0).then(|| self.alloc(terminal_rows * HC * h * 2)).transpose()?,
+            normed: (decode && self.cfg.architecture == Qwen4Architecture::Moe)
+                .then(|| self.alloc(t * HC * h * 2)).transpose()?,
             terminal_valid: Cell::new(false),
             router_logits: self.alloc(t * self.cfg.experts * 4)?,
             route_ids: self.alloc(t * topk * 4)?,
@@ -1725,9 +1741,6 @@ pub(crate) struct Qwen4Engine<'a> {
     /// Rows of the running prefill call the drafter taps, as (first row, rows, first tap row)
     /// relative to the rows a layer entry covers; None taps the entry's tail from tap row 0.
     tap_spans: RefCell<Option<Vec<(usize, usize, usize)>>>,
-    /// Cleared while layer entries are issued inside graph capture: the graphed
-    /// decode taps between its segments instead.
-    tap_on_entry: Cell<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1811,14 +1824,13 @@ fn required_live_programs(arch: Qwen4Architecture, layout: cuteafd_core::GqaRowS
 }
 
 fn resolve_qwen_buckets(family: &str, mode: crate::shared::decode_graph::DecodeGraphBuckets,
-    use_graphs: bool, buckets: &[usize], ple: bool, selected: bool,
+    graphs: impl Into<crate::shared::decode_graph::DecodeGraphState>, buckets: &[usize], ple: bool, selected: bool,
+    reason: Option<crate::shared::decode_graph::BucketReason>,
     required: impl FnOnce() -> std::collections::BTreeSet<(usize, String)>,
     linked: impl Fn(usize, &str) -> bool) -> Result<bool> {
-    use crate::shared::decode_graph::{self, DecodeGraphBuckets, LiveDecodeRequirements, ProjectionThreshold};
-    decode_graph::resolve_decode_graph_buckets(family, mode, use_graphs, buckets, || {
-        if mode == DecodeGraphBuckets::Auto && !selected {
-            return LiveDecodeRequirements::ineligible("Qwen live decode is unavailable for this launch");
-        }
+    use crate::shared::decode_graph::{self, BucketReason, DecodeGraphBuckets, LiveDecodeRequirements, ProjectionThreshold};
+    let reason = reason.or_else(|| (mode == DecodeGraphBuckets::Auto && !selected).then_some(BucketReason::FamilyUnqualified));
+    decode_graph::resolve_decode_graph_buckets_with_preflight(family, mode, graphs, buckets, reason, || {
         let missing = required().into_iter().filter(|(rank, name)| !linked(*rank, name))
             .map(|(rank, name)| format!("rank {rank} {name}")).collect();
         LiveDecodeRequirements::checked(Vec::new(), missing)
@@ -1843,16 +1855,15 @@ impl<'a> Qwen4Engine<'a> {
         decode_cap_for(self.decode_rows)
     }
 
-    pub(super) fn configure_buckets(&mut self, mode: crate::shared::decode_graph::DecodeGraphBuckets, selected: bool) -> Result<()> {
-        if self.kv_format.bms_layout().is_some() {
-            ensure!(mode != crate::shared::decode_graph::DecodeGraphBuckets::On,
-                "Qwen BMS live decode is unqualified");
-            self.bucketed = false;
-            return Ok(());
-        }
+    pub(super) fn configure_buckets(&mut self, mode: crate::shared::decode_graph::DecodeGraphBuckets, selected: bool,
+        reason: Option<crate::shared::decode_graph::BucketReason>) -> Result<()> {
+        use crate::shared::decode_graph::{BucketReason, DecodeGraphState};
+        let reason = if self.kv_format.bms_layout().is_some() { Some(BucketReason::BmsUnqualified) } else { reason };
+        let graphs = self.moe_graph_reserves.as_ref().map_or_else(|| self.use_graphs.into(),
+            |reserves| DecodeGraphState::effective(self.use_graphs, reserves.iter().copied()));
         let ple = self.cfg.ple_layers.iter().any(|&index| index < self.weights.layers.len());
-        self.bucketed = resolve_qwen_buckets(self.cfg.family_id(), mode, self.use_graphs,
-            cuteafd_loader::families::qwen4::decode_graph_buckets(self.decode_rows), ple, selected,
+        self.bucketed = resolve_qwen_buckets(self.cfg.family_id(), mode, graphs,
+            cuteafd_loader::families::qwen4::decode_graph_buckets(self.decode_rows), ple, selected, reason,
             || required_live_programs(self.cfg.architecture, self.kv_format, self.decode_cap(),
                 self.weights.layers.iter().enumerate().map(|(index, layer)| LiveLayer {
                     owner: self.state_map.layers[index].owner, attention: layer.attention, w8: Self::w8(layer),
@@ -1860,6 +1871,9 @@ impl<'a> Qwen4Engine<'a> {
                 })), |rank, name| self.gdn_banks[rank].programs.contains(name))?;
         Ok(())
     }
+
+    /// Decode graphs keyed by each step's own row count (no live-row buckets).
+    pub(super) fn exact_row_graphs(&self) -> bool { self.use_graphs && !self.bucketed }
 
     pub(super) fn last_verify_rows(&self, rows: usize, speculative: bool) -> usize {
         self.last_verify.rows_for(rows, speculative)
@@ -2078,7 +2092,7 @@ impl<'a> Qwen4Engine<'a> {
             l2: None, embedding,
             decode_rows,
             mtp_drafts,
-            dflash: std::cell::OnceCell::new(), tap_spans: RefCell::new(None), tap_on_entry: Cell::new(true),
+            dflash: std::cell::OnceCell::new(), tap_spans: RefCell::new(None),
             attention_plan: cuteafd_core::coordinator_programs::AttentionReductionPlan::new(DECODE_ROWS, None, None)? })
     }
 
@@ -2373,6 +2387,15 @@ impl<'a> Qwen4Engine<'a> {
                 self.decode_rows as u64,
                 self.prefill_rows as u64, self.cfg.vocab_size as u64).context("Qwen host scoring overflow")?, 0),
         };
+        if self.dflash().and_then(|draft| draft.warm_mark()).is_some() {
+            let host = self.admitted_host.as_ref().context("warm DFlash2 requires admitted host owner geometry")?;
+            match &config {
+                Some(actual) => ensure!(actual.bytes <= host.prefix_quota
+                    && actual.chunk_bytes == host.prefix_chunk.min(actual.bytes),
+                    "warm DFlash2 runtime host chunk differs from combined mark admission"),
+                None => ensure!(host.prefix_quota == 0, "warm DFlash2 omitted admitted host prefix tier"),
+            }
+        }
         let tables = self.future_host_workspaces()?;
         match &self.admitted_host {
             // The recipe charged every host owner against one host sample before
@@ -2938,6 +2961,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn reset_slot_body(&self, slot: i32) -> Result<()> {
+        if let Some(draft) = self.dflash() { draft.invalidate_binding(slot); }
         let slot = usize::try_from(slot)?;
         ensure!(slot < self.slots, "state slot {slot} out of range");
         for region in self.slot_regions(slot) {
@@ -3612,8 +3636,9 @@ impl<'a> Qwen4Engine<'a> {
 
     /// Installs the external drafter once the target and its workspaces are resident.
     pub(super) fn install_dflash(&self, draft: super::dflash::Qwen4Dflash<'a>) -> Result<()> {
-        ensure!(self.weights.mtp.is_none() && self.gdn_banks.len() == 1 && self.bms.is_none(),
-            "Qwen4 DFlash2 needs one RTX coordinator without native MTP or BMS KV");
+        ensure!(self.weights.mtp.is_none() && self.bms.is_none()
+            && (self.gdn_banks.len() == 1 || self.gdn_banks.len() == 2 && self.hops.is_some()),
+            "Qwen4 DFlash2 needs one or two RTX coordinators without native MTP or BMS KV");
         ensure!(draft.tapped_layers().all(|layer| layer + 1 < self.weights.layers.len()
             && !self.cfg.ple_layers.contains(&(layer + 1))),
             "Qwen4 DFlash2 taps a layer whose successor is absent or adds its PLE in place");
@@ -4330,25 +4355,32 @@ impl<'a> Qwen4Engine<'a> {
         tables: &StepTables,
         bms_prefill: Option<(&std::ops::Range<usize>, usize)>,
     ) -> Result<()> {
-        self.stage_table(w, &w.positions, &tables.positions)?;
-        self.stage_table(w, &w.rope_positions, &tables.rope_positions)?;
-        self.stage_table(w, &w.block_rope_positions, &tables.block_rope_positions)?;
-        self.stage_table(w, &w.kv_slots, &tables.kv_slots)?;
-        self.stage_table(w, &w.slots, &tables.slots)?;
-        self.stage_table(w, &w.seq_first, &tables.seq_first)?;
-        self.stage_table(w, &w.pool_slots, &tables.pool_slots)?;
+        let mut planes: Vec<(cuteafd_ffi::CuteafdDeviceBuffer, &[u8])> = vec![
+            (w.positions.buffer, bytes_of(&tables.positions)),
+            (w.rope_positions.buffer, bytes_of(&tables.rope_positions)),
+            (w.block_rope_positions.buffer, bytes_of(&tables.block_rope_positions)),
+            (w.kv_slots.buffer, bytes_of(&tables.kv_slots)),
+            (w.slots.buffer, bytes_of(&tables.slots)),
+            (w.seq_first.buffer, bytes_of(&tables.seq_first)),
+            (w.pool_slots.buffer, bytes_of(&tables.pool_slots)),
+        ];
         if let Some(header) = &tables.header {
             // Index top-k derives lengths from positions. In a decode workspace its
             // otherwise unused cache-length plane can hold the stream-ordered header.
-            self.stage(w, w.index_metadata.buffer, header.as_bytes())?;
+            planes.push((w.index_metadata.buffer, &header.as_bytes()[..]));
         } else if !tables.decode {
-            self.stage_table(w, &w.index_metadata, &tables.cache_lengths)?;
+            planes.push((w.index_metadata.buffer, bytes_of(&tables.cache_lengths)));
         }
-        self.stage_table(w, &w.page_table, &tables.page_table)?;
-        self.stage_table(w, &w.pool_table, &tables.pool_table)?;
+        planes.push((w.page_table.buffer, bytes_of(&tables.page_table)));
+        planes.push((w.pool_table.buffer, bytes_of(&tables.pool_table)));
         if self.ple.as_ref().map(|p| p.mapped()).is_none() {
-            self.stage_table(w, &w.ple_ids, &tables.ple_ids)?;
+            planes.push((w.ple_ids.buffer, bytes_of(&tables.ple_ids)));
         }
+        // SAFETY: this workspace and all table readers share the execution
+        // stream; the arena retains the immutable source range through its read.
+        // Every plane is its own workspace allocation, so the batch's
+        // destinations are disjoint as upload_batch requires.
+        unsafe { w.staging.borrow_mut().upload_batch(&planes, self.execution_stream())? };
         self.stage_bms_slots(self.active_owner.get(), tables, bms_prefill)?;
         Ok(())
     }
@@ -4655,9 +4687,22 @@ impl<'a> Qwen4Engine<'a> {
         }
     }
 
+    /// Whether layer `index`'s MoE block (router, shared expert, routed experts) is
+    /// capture-safe: Qwen4 MoE with the layer's experts resident whole on this
+    /// device (no Spark exchange, no TP2 pair), BF16 expert input, and no emulated
+    /// exchange window (its host wait cannot run inside a capture).
+    fn moe_capturable(&self, index: usize) -> bool {
+        self.cfg.architecture == Qwen4Architecture::Moe
+            && crate::shared::l2_prefetch::emulated_exchange_us() == 0
+            && matches!(self.experts.as_ref(), Some(Experts::Hybrid(experts)) if index < self.cfg.layers
+                && experts.local_layer(index)
+                && matches!(experts.local.as_ref(), Some(local @ LocalRouted::Whole(_)) if !local.wire()))
+    }
+
     /// A decode step as captured segments: segment `i` finishes layer `i - 1`
     /// (its MoE output into the streams) and runs layer `i` up to its routed
-    /// experts, which run (local or on the Sparks) between segments. Every
+    /// experts, which run (on the Sparks or a TP2 pair) between segments; resident
+    /// whole-expert layers capture their MoE block in the segment. Every
     /// post flips the stream buffer: segment 0 flips once (the MLP site),
     /// later layers twice (their attention entry, then the MLP site), and the
     /// final segment once; the parity is the same every step, so replays
@@ -4675,6 +4720,12 @@ impl<'a> Qwen4Engine<'a> {
             if self.cfg.ple_layers.contains(&index) {
                 self.finish_ple(w)?;
             }
+            // Fixed-row segments of resident whole-expert layers capture their MoE block too.
+            let moe_inside = index < layers.len() && !key.live && self.moe_capturable(index);
+            // MoE output straight into the next attention site's norm (#552 stage 3 c1).
+            let fused_in = index > 0 && index < layers.len() && self.post_norm_fused(w, index - 1, layers.len());
+            let fused_out = index < layers.len() && self.post_norm_fused(w, index, layers.len());
+            let next_start = start ^ usize::from(index == 0);
             let segment = || -> Result<()> {
                 let rows = if index == layers.len() && (!head || key.live) { rows } else { Scalar::I32(key.rows as i32) };
                 let mut c = start;
@@ -4698,6 +4749,8 @@ impl<'a> Qwen4Engine<'a> {
                 } else if self.cfg.ple_layers.contains(&index) {
                     self.post(w, &mut c, rows)?;
                     self.enter(w, &mut c, None, layer, index, rows, spec)?;
+                } else if fused_in {
+                    self.enter_normed(w, &mut c, layer, index, rows)?;
                 } else {
                     self.enter(w, &mut c, Some(()), layer, index, rows, spec)?;
                 }
@@ -4706,19 +4759,28 @@ impl<'a> Qwen4Engine<'a> {
                     Qwen4Attention::Full => self.full(w, index, layer, rows, self.decode_cap(), tables, None)?,
                 }
                 self.post_pre(w, c, layer, "mlp", rows)?;
-                // Routed experts run between segments (and outside capture).
+                if moe_inside {
+                    self.moe_front(w, index, layer, t, rows)?;
+                    if fused_out {
+                        self.moe_experts_post_norm(w, index, t, rows, next_start, &layers[index + 1])?;
+                    } else {
+                        self.moe_experts(w, index, t, rows, true)?;
+                    }
+                }
+                // Otherwise the routed experts run between segments (and outside capture).
                 Ok(())
             };
-            {
-                let _entry = RestoreCell(&self.tap_on_entry, self.tap_on_entry.replace(false));
-                if index == layers.len() && (!head || key.live) { segment()?; } else { self.replay_layer(w, key, segment)?; }
-            }
-            // The segment posted layer `index - 1` into the other stream buffer.
-            if index > 0 { self.tap_layer(w, index - 1, start ^ 1, t)?; }
+            if index == layers.len() && (!head || key.live) { segment()?; } else { self.replay_layer(w, key, segment)?; }
             cur ^= if index == 0 || index == layers.len() { 1 } else { 0 };
             if index < layers.len() {
-                self.moe_front(w, index, &layers[index], t, rows)?;
-                self.moe_experts(w, index, t, rows, true)?;
+                if !moe_inside {
+                    self.moe_front(w, index, &layers[index], t, rows)?;
+                    if fused_out {
+                        self.moe_experts_post_norm(w, index, t, rows, next_start, &layers[index + 1])?;
+                    } else {
+                        self.moe_experts(w, index, t, rows, true)?;
+                    }
+                }
                 crate::shared::console::layer_mark(index);
             }
         }
@@ -4871,35 +4933,93 @@ impl<'a> Qwen4Engine<'a> {
         if posted.is_some() {
             self.post_pre(w, *cur, layer, "attn", rows)?;
             *cur ^= 1;
-            if index > 0 && self.tap_on_entry.get() { self.tap_layer(w, index - 1, *cur, count as usize)?; }
-            return Ok(());
+            return self.tap_entry(w, index, count as usize);
         }
-        // The previous layer's output, before this layer's PLE adds to it in place.
-        if index > 0 && self.tap_on_entry.get() { self.tap_layer(w, index - 1, *cur, count as usize)?; }
         if self.cfg.ple_layers.contains(&index) {
             self.ple(w, &w.streams[*cur], layer, rows, spec)?;
         }
         self.run(FixedProgram::HcPre.name(self.cfg.architecture), &[("residual", w.live(&w.streams[*cur], HC * self.cfg.hidden * 2)), ("norm", norm), ("w_di", di),
             ("w_up", up), ("y", w.live(&w.x, self.cfg.hidden * 2)), ("inject", w.live(&w.inject, HC * 2)), ("scratch", w.scratch.buffer.ptr)],
-            &[rows])
+            &[rows])?;
+        self.tap_entry(w, index, count as usize)
     }
 
-    /// The drafter taps of `layer`'s output: the mean of the four streams in `cur`
-    /// (`rows` rows at the workspace's live offset), on the layer owner's stream.
-    fn tap_layer(&self, w: &Workspace<'_>, layer: usize, cur: usize, rows: usize) -> Result<()> {
+    /// `enter` of a layer whose previous MoE output already ran `add_post_norm`
+    /// ([`Self::post_norm_fused`]): the site's down/gate/up/mix from `normed`.
+    fn enter_normed(&self, w: &Workspace<'_>, cur: &mut usize, layer: &Qwen4Layer<'_>, index: usize, rows: Scalar)
+        -> Result<()> {
+        let [_, di, up] = Self::site(layer, "attn")?;
+        let Scalar::I32(count) = rows else { anyhow::bail!("Qwen layer entry rows are not I32") };
+        let normed = w.normed.as_ref().context("Qwen decode workspace has no normed streams")?;
+        self.run(FixedProgram::HcNormed.name(self.cfg.architecture), &[("normed", w.live(normed, HC * self.cfg.hidden * 2)),
+            ("inject", w.live(&w.inject, HC * 2)), ("w_di", di), ("w_up", up), ("y", w.live(&w.x, self.cfg.hidden * 2)),
+            ("scratch", w.scratch.buffer.ptr)], &[rows])?;
+        *cur ^= 1;
+        self.tap_entry(w, index, count as usize)
+    }
+
+    /// #552 stage 3 (c1): layer `index`'s MoE output is added (routed + shared), posted into
+    /// the streams and normed for layer `index + 1`'s attention site in one launch, and that
+    /// site then runs `hc_normed`. Static per topology and phase (decode workspaces with a
+    /// normed plane), never per row count; the MoE side and the next entry both ask this.
+    fn post_norm_fused(&self, w: &Workspace<'_>, index: usize, layers: usize) -> bool {
+        w.normed.is_some() && index + 1 < layers && index + 1 < self.cfg.layers
+            && !self.cfg.ple_layers.contains(&(index + 1))
+            && matches!(self.experts.as_ref(), Some(Experts::Hybrid(experts)) if experts.local_layer(index)
+                && matches!(experts.local.as_ref(), Some(LocalRouted::Whole(whole)) if whole.routed_bf16()))
+    }
+
+    /// [`Self::moe_experts`] of a [`Self::post_norm_fused`] layer: the routed experts without the
+    /// backend's shared add, then `add_post_norm` into layer `next`'s attention site (streams
+    /// `cur` into `cur ^ 1`, `normed`). `delta` is written too, exactly as the add would.
+    fn moe_experts_post_norm(&self, w: &Workspace<'_>, index: usize, t: usize, rows: Scalar, cur: usize,
+        next: &Qwen4Layer<'_>) -> Result<()> {
+        let h = self.cfg.hidden;
+        let Some(Experts::Hybrid(experts)) = self.experts.as_ref() else { anyhow::bail!("Qwen fused post-norm needs resident experts") };
+        let local = experts.local.as_ref().context("Qwen resident layer has no owner")?;
+        let LocalRouted::Whole(whole) = local else { anyhow::bail!("Qwen fused post-norm needs whole experts") };
+        let normed = w.normed.as_ref().context("Qwen decode workspace has no normed streams")?;
+        self.exchange_window(index, true, true)?;
+        let input = if local.wire() { crate::shared::experts::rtx::ExpertInput::Fp8K32(w.wire.buffer.ptr) }
+            else { crate::shared::experts::rtx::ExpertInput::Bf16(w.live(&w.x, h * 2)) };
+        let routes = crate::shared::experts::rtx::Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr };
+        // SAFETY: owner-local operands persist; add_post_norm consumes the routed rows in stream
+        // order before another layer can reuse the backend output.
+        let routed = unsafe { whole.enqueue_routed(index, t, input, routes, self.execution_stream(),
+            &mut || crate::shared::decode_graph::fatal_drain(self.shutdown_submission(), "Qwen whole abort"))? };
+        let [norm, _, _] = Self::site(next, "attn")?;
+        self.run(FixedProgram::AddPostNorm.name(self.cfg.architecture), &[("a", routed.ptr), ("b", w.live(&w.shared, h * 2)),
+            ("residual", w.live(&w.streams[cur], HC * h * 2)), ("inject", w.live(&w.inject, HC * 2)), ("norm", norm),
+            ("out", w.live(&w.delta, h * 2)), ("residual_out", w.live(&w.streams[cur ^ 1], HC * h * 2)),
+            ("normed", w.live(normed, HC * h * 2))], &[rows])
+    }
+
+    /// The drafter's tap of layer `index - 1`: the hidden state layer `index` reads, its
+    /// attention site's mix of the four streams (`x`, just written by the entry; measured the
+    /// best tap source, #551). `rows` rows at the workspace's live offset, on the layer
+    /// owner's stream; inside a captured decode segment the tap is part of its graph.
+    /// On 2 RTX the drafter lives with the head on owner zero: an owner-one tap writes its
+    /// rows into the drafter's tap buffer over peer access, after the step's cutover land
+    /// (so after every earlier drafter read on owner zero's stream) and before the exit
+    /// hop that owner zero lands ahead of any drafter read.
+    fn tap_entry(&self, w: &Workspace<'_>, index: usize, rows: usize) -> Result<()> {
         let Some(draft) = self.dflash.get() else { return Ok(()) };
-        if !draft.taps(layer) { return Ok(()); }
-        ensure!(self.active_owner.get() == 0 && self.execution_stream() == self.stream,
-            "Qwen DFlash2 taps need the drafter's rank-0 stream");
-        let streams = w.live(&w.streams[cur], HC * self.cfg.hidden * 2).cast_const();
+        if index == 0 || !draft.taps(index - 1) { return Ok(()); }
+        let owner = self.active_owner.get();
+        ensure!(if owner == 0 { self.execution_stream() == self.stream } else { self.hops.is_some() },
+            "Qwen DFlash2 taps need the drafter's rank-0 stream or an admitted exit hop");
+        let stream = self.execution_stream();
+        let mixed = w.live(&w.x, self.cfg.hidden * 2).cast_const();
+        // SAFETY: the owner's device is current (`on_owner`); peer access is enabled both
+        // ways on 2 RTX, and the hop ordering above holds on every step path.
         match self.tap_spans.borrow().as_deref() {
             Some(spans) => spans.iter().try_for_each(|&(first, count, to)| {
                 ensure!(first + count <= rows, "Qwen DFlash2 tap span outside its {rows}-row entry");
-                draft.tap(layer, streams, first, count, to)
+                unsafe { draft.tap(index - 1, mixed, first, count, to, stream) }
             }),
             None => {
                 let count = rows.min(crate::shared::speculation::dflash::TAP_ROWS);
-                draft.tap(layer, streams, rows - count, count, 0)
+                unsafe { draft.tap(index - 1, mixed, rows - count, count, 0, stream) }
             }
         }
     }
@@ -5133,12 +5253,31 @@ impl<'a> Qwen4Engine<'a> {
         let h = self.cfg.hidden;
         let experts = self.experts.as_ref().with_context(|| format!(
             "layer {index} needs routed experts: pass --local-experts, Spark --peers or --shared-only"))?;
-        self.run(FixedProgram::Scores.name(self.cfg.architecture), &[("x", w.live(&w.x, self.cfg.hidden * 2)), ("w", layer.ptr("gate")?),
-            ("logits", w.router_logits.buffer.ptr)], &[rows])?;
-        // SAFETY: logits and route outputs are live buffers of `t` rows.
-        unsafe {
-            self.library.router_select_softmax(w.router_logits.buffer.ptr, w.route_ids.buffer.ptr,
-                w.route_weights.buffer.ptr, t, self.cfg.experts, self.cfg.topk, 1.0, true, self.execution_stream())?;
+        let scores = [("x", w.live(&w.x, self.cfg.hidden * 2)), ("w", layer.ptr("gate")?),
+            ("logits", w.router_logits.buffer.ptr), ("scratch", w.scratch.buffer.ptr)];
+        // Decode/verify workspaces (64- or 128-row extents): the split-K router parts alone, then
+        // the block select folds them (FoldScores) in the same launch. Prefill keeps router_scores
+        // and the plain block select. Chosen by phase, never by rows.
+        if self.cfg.architecture == Qwen4Architecture::Moe && w.decode {
+            self.run(FixedProgram::RouterPartials.name(self.cfg.architecture),
+                &[scores[0], scores[1], scores[3]], &[rows])?;
+            let Scalar::I32(part_rows) = rows else { anyhow::bail!("Qwen router rows are not I32") };
+            // SAFETY: the parts ([ROUTER_SPLITS, part_rows, experts] FP32 at scratch + 0) and the
+            // route outputs are live buffers on this stream.
+            unsafe {
+                self.library.router_fold_select_softmax(w.scratch.buffer.ptr, ROUTER_SPLITS,
+                    usize::try_from(part_rows)?, w.route_ids.buffer.ptr, w.route_weights.buffer.ptr, t,
+                    self.cfg.experts, self.cfg.topk, 1.0, self.execution_stream())?;
+            }
+        } else {
+            // Qwen4 MoE's split-K router folds FP32 partials from the step scratch; Flash Next's takes none.
+            let scores = if self.cfg.architecture == Qwen4Architecture::Moe { &scores[..] } else { &scores[..3] };
+            self.run(FixedProgram::Scores.name(self.cfg.architecture), scores, &[rows])?;
+            // SAFETY: logits and route outputs are live buffers of `t` rows.
+            unsafe {
+                self.library.router_select_softmax(w.router_logits.buffer.ptr, w.route_ids.buffer.ptr,
+                    w.route_weights.buffer.ptr, t, self.cfg.experts, self.cfg.topk, 1.0, true, self.execution_stream())?;
+            }
         }
         if !self.spark_layer(index) { self.shared(w, layer, rows)?; }
         let wire = match experts {
@@ -6427,7 +6566,7 @@ mod prefill_unit_tests {
         assert_eq!(r1_ple, None);
 
         // Decode workspace: rank 0 includes `qwen4moe_ple_fp8` (234,881,024 B);
-        // rank 1 omits it and drops back to `qwen4moe_hc_pre` (138,444,800 B), zero PLE inflation.
+        // rank 1 omits it and drops back to `qwen4moe_hc_pre` (139,493,376 B), zero PLE inflation.
         for decode_rows in [64usize, 128] {
             let (r0_names, _) = workspace_scratch_programs(
                 Qwen4Architecture::Moe, true, decode_rows, GqaRowServingLayout::Fp8, r0_ple, false,
@@ -6438,8 +6577,8 @@ mod prefill_unit_tests {
             assert!(r0_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
             assert!(!r1_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
             assert_eq!(max_scratch(&r0_names), 234_881_024);
-            assert_eq!(max_scratch(&r1_names), 138_444_800);
-            assert_eq!(max_scratch(&r0_names) - max_scratch(&r1_names), 96_436_224);
+            assert_eq!(max_scratch(&r1_names), 139_493_376);
+            assert_eq!(max_scratch(&r0_names) - max_scratch(&r1_names), 95_387_648);
 
             // Rank 1 decode workspace omits both `ple_rows` and `local` PLE IDs.
             let r0_req = qwen_step_workspace_requests(
@@ -6452,7 +6591,7 @@ mod prefill_unit_tests {
             );
             let ple_staging = decode_rows as u64 * cfg.ple_rows() as u64 * (8 + row_bytes as u64);
             assert_eq!(r0_req.activation.len() - r1_req.activation.len(), 2);
-            assert_eq!(r0_req.bytes() - r1_req.bytes(), 96_436_224 + ple_staging);
+            assert_eq!(r0_req.bytes() - r1_req.bytes(), 95_387_648 + ple_staging);
         }
 
         // Prefill workspace: rank 1 omits `qwen4moe_ple_fp8`, `ple_rows`, and `local` PLE IDs;
@@ -7124,6 +7263,48 @@ mod verify_invariance_tests {
             .split_once("    fn replay(").unwrap().0;
         assert!(decode_graphed.contains("self.gdn(w, index, layer, rows, self.decode_cap(), spec)?"));
         assert!(decode_graphed.contains("self.full(w, index, layer, rows, self.decode_cap(), tables, None)?"));
+        // Resident whole-expert MoE blocks run inside fixed-row segments, exactly once per layer.
+        assert!(decode_graphed.contains("let moe_inside = index < layers.len() && !key.live && self.moe_capturable(index);"));
+        assert_eq!(decode_graphed.matches("self.moe_experts(w, index, t, rows, true)?;").count(), 2);
+        assert!(decode_graphed.contains("if moe_inside {") && decode_graphed.contains("if !moe_inside {"));
+        // The router select kernel follows the workspace phase, not the batch row count.
+        let front = body.split_once("    fn moe_front(").unwrap().1
+            .split_once("    fn shared(").unwrap().0;
+        assert!(front.contains("if self.cfg.architecture == Qwen4Architecture::Moe && w.decode {"));
+        assert_eq!(front.matches("router_fold_select_softmax(").count(), 1);
+        assert_eq!(front.matches("router_select_softmax(").count(), 1);
+        assert!(front.find("FixedProgram::RouterPartials").unwrap() < front.find("router_fold_select_softmax(").unwrap());
+        for rows_branch in ["t <=", "t <", "t >", "rows <", "rows >", "DECODE_ROWS", "decode_rows"] {
+            assert!(!front.contains(rows_branch), "moe_front must not branch on row count: {rows_branch}");
+        }
+        assert!(body.contains("ple_program, rows: t, decode, slot_rows: span,"));
+        // c1: a layer's MoE output is posted and normed into the next site by topology and phase alone.
+        assert!(decode_graphed.contains("let fused_in = index > 0 && index < layers.len() && self.post_norm_fused(w, index - 1, layers.len());"));
+        assert!(decode_graphed.contains("let fused_out = index < layers.len() && self.post_norm_fused(w, index, layers.len());"));
+        assert!(decode_graphed.contains("let next_start = start ^ usize::from(index == 0);"));
+        assert_eq!(decode_graphed.matches("self.moe_experts_post_norm(w, index, t, rows, next_start, &layers[index + 1])?;").count(), 2);
+        assert!(decode_graphed.contains("} else if fused_in {\n                    self.enter_normed(w, &mut c, layer, index, rows)?;"));
+        let fused = body.split_once("    fn post_norm_fused(").unwrap().1
+            .split_once("    fn moe_experts_post_norm(").unwrap().0;
+        for rows_branch in ["rows", " t ", "t <", "DECODE_ROWS", "decode_rows"] {
+            assert!(!fused.contains(rows_branch), "post_norm_fused must not depend on row count: {rows_branch}");
+        }
+        // Review #1720: the fork programs allow in-place streams and `normed` at scratch + 0; the
+        // engine uses neither. add_post_norm writes the other stream plane and the placement-owned
+        // normed plane, and hc_normed reads that plane, never the step scratch.
+        let post_norm = body.split_once("    fn moe_experts_post_norm(").unwrap().1
+            .split_once("    /// The drafter's tap of layer").unwrap().0;
+        assert!(post_norm.contains("(\"residual\", w.live(&w.streams[cur], HC * h * 2))"));
+        assert!(post_norm.contains("(\"residual_out\", w.live(&w.streams[cur ^ 1], HC * h * 2))"));
+        assert!(post_norm.contains("(\"normed\", w.live(normed, HC * h * 2))"));
+        let entry = body.split_once("    fn enter_normed(").unwrap().1
+            .split_once("    fn post_norm_fused(").unwrap().0;
+        assert!(entry.contains("let normed = w.normed.as_ref()"));
+        assert!(entry.contains("(\"normed\", w.live(normed, HC * self.cfg.hidden * 2))"));
+        assert!(!post_norm.contains("scratch") && !entry.contains("(\"normed\", w.scratch"));
+        let capturable = body.split_once("    fn moe_capturable(").unwrap().1
+            .split_once("    /// A decode step as captured segments").unwrap().0;
+        assert!(capturable.contains("emulated_exchange_us() == 0") && capturable.contains("LocalRouted::Whole(_)"));
 
         let gdn = body.split_once("    fn gdn(").unwrap().1
             .split_once("    fn full(").unwrap().0;

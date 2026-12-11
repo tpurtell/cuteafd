@@ -3,11 +3,12 @@
 //! expert operations. No layer-level host synchronization.
 use super::{
     core::{Branch, ProjectionId, RankCore},
+    draft::{MountedDraft, TapPlane, tap_before},
     exchange::{Exchange, Origin, Sent},
     graphs::{JoinedGraphs, Key, Section},
     operators::{CoordinatorCombine, Reply},
     prefix::{Placement, RankCache},
-    scheduler::{Execution, NoDraft, Shape, VerifyMode},
+    scheduler::{Execution, DraftState, Shape, VerifyMode},
     storage::{LaneStorage, Metadata, Sequence, StepStorage},
     weights::RankWeights,
 };
@@ -183,6 +184,8 @@ pub(crate) struct Mounted<'r, 'a> {
     graph_active: bool,
     selector_owners: Vec<cuteafd_loader::placement::planner::Allocation>,
     head: Allocation<'a>,
+    /// The dSpark drafter's tap and input owners (`None` with `SPECULATOR=off`).
+    draft: Option<MountedDraft<'a>>,
     works: Vec<Option<Work>>,
     terminal: Terminal,
     // Pair channels alternate by operation ordinal, not by wave or row count.
@@ -214,6 +217,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         graph_policies: Option<Vec<cuteafd_loader::placement::graph_reserve::Resolved>>,
         selector_owners: Vec<cuteafd_loader::placement::planner::Allocation>,
         is_exl3: bool,
+        draft: Option<MountedDraft<'a>>,
     ) -> Result<Self> {
         ensure!(
             matches!(ranks.len(), 1 | 2)
@@ -247,6 +251,15 @@ impl<'r, 'a> Mounted<'r, 'a> {
             let ids = rank.p("token_ids", 0)?;
             rank.device()
                 .run(|| unsafe { library.reserve_h2d_ordered(ids, rank.raw()) })?;
+            if let Some(draft) = &draft {
+                ensure!(
+                    super::draft::TAP_LAYERS.iter().all(|&tap| tap + 1 < cfg.layers),
+                    "Ergo dSpark taps need a layer after each tapped exit"
+                );
+                rank.device().run(|| unsafe {
+                    library.reserve_h2d_ordered(draft.input.ids.buffer, rank.raw())
+                })?;
+            }
         }
         let peer = if ranks.len() == 2 {
             let attn_bytes = shape.unit_rows * Channel::Attention.row_bytes(cfg.hidden, cfg.topk);
@@ -373,6 +386,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             graph_active: false,
             selector_owners,
             head,
+            draft,
             works: (0..shape.waves).map(|_| None).collect(),
             terminal: Terminal::Live,
             attention_ordinal: 0,
@@ -862,17 +876,30 @@ impl<'r, 'a> Mounted<'r, 'a> {
         })
     }
 
+    /// The `LayerExit` cast feeding this layer's attention on the head rank:
+    /// the residual the pre-norm reads, into the wave's retained tap owner.
+    /// Decode/verify (the decode bank) write only the decode owner, so its
+    /// cast is a node of the captured section and its pointers never move.
+    fn tap(&self, r: &Rank<'a>, layer: usize, wave: usize, rows: usize, bank: usize) -> Result<()> {
+        let (Some(draft), Some(index)) = (&self.draft, tap_before(layer)) else {
+            return Ok(());
+        };
+        let plane = if bank == self.step.decode_bank() { TapPlane::Decode } else { TapPlane::Prefill(wave) };
+        draft.taps.cast(self.library, plane, index, r.p("residual", wave)?, rows, r.raw())
+    }
     fn attn(&mut self, layer: usize, wave: usize) -> Result<()> {
         let (rows, bank, shared, segments) = {
             let work = self.work(wave)?;
             (work.rows, work.bank, work.shared_table, work.segments.clone())
         };
         let decode_bank = self.step.decode_bank();
+        let home = self.ranks.len() - 1;
         let q_row_bytes = (self.cfg.heads / self.ranks.len()) * HEAD_DIM * 2;
         let full = self.cfg.attention[layer] == ErgoAttention::Full;
         if self.ranks.len() == 1 {
             let r = &self.ranks[0];
             return self.segment(0, layer, wave, Section::Attention, || {
+                self.tap(r, layer, wave, rows, bank)?;
                 Self::enqueue_attention(
                     r,
                     &self.caches[0],
@@ -910,6 +937,9 @@ impl<'r, 'a> Mounted<'r, 'a> {
         }
         for (i, r) in self.ranks.iter().enumerate() {
             self.segment(i, layer, wave, Section::AttentionProduce, || {
+                if i == home {
+                    self.tap(r, layer, wave, rows, bank)?;
+                }
                 Self::enqueue_attention(
                     r,
                     &self.caches[i],
@@ -1748,7 +1778,7 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
     }
     fn prefill_packed(
         &mut self,
-        sequences: &mut [PrefillSeq<'_, Placement, NoDraft>],
+        sequences: &mut [PrefillSeq<'_, Placement, DraftState>],
         on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
     ) -> Result<Vec<Result<()>>> {
         ensure!(
@@ -1926,7 +1956,7 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
         }
         result
     }
-    fn accept(&mut self, verified: &[Verified<'_, Placement, NoDraft, ()>]) -> Result<()> {
+    fn accept(&mut self, verified: &[Verified<'_, Placement, DraftState, ()>]) -> Result<()> {
         // No data copy at acceptance: appended speculative rows occupy the
         // reserved per-sequence 64-row SWA ring tail and remain invisible past logical len.
         let step = cuteafd_loader::families::ergo::cache::SWA_RING_STEP as usize;
@@ -1934,6 +1964,89 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
             verified.iter().all(|v| v.rows.len() <= step),
             "Ergo accept exceeds reserved rollback tail"
         );
+        Ok(())
+    }
+    fn draft_taps(&self, plane: TapPlane) -> Result<Vec<crate::shared::speculation::target::HiddenTap>> {
+        self.draft.as_ref().context("Ergo serves no drafter")?.taps.taps(plane)
+    }
+    /// TP1: upload, embed and cast on the one rank stream, which is the
+    /// drafter's. TP2: gather on rank 0, then a peer copy on the head rank's
+    /// (drafter) stream ordered by a producer event; the next gather waits on
+    /// the consumer event recorded after that copy.
+    fn draft_input(&self, ids: &[u32], dst: Buffer, stream: *mut c_void) -> Result<()> {
+        let draft = self.draft.as_ref().context("Ergo serves no drafter")?;
+        let home = self.ranks.last().context("Ergo head rank")?;
+        ensure!(stream == home.raw(), "Ergo draft input lands on the head rank stream");
+        let (rows, hidden) = (ids.len(), self.cfg.hidden);
+        let input = &draft.input;
+        ensure!(
+            rows > 0
+                && rows * 4 <= input.ids.buffer.bytes
+                && rows * hidden * 4 <= input.rows.buffer.bytes
+                && dst.bytes >= rows * hidden * 2
+                && dst.device_id == home.device().id
+                && ids.iter().all(|&t| (t as usize) < self.cfg.vocab_size),
+            "Ergo draft input extent, device or token ID"
+        );
+        let bytes: Vec<_> = ids.iter().flat_map(|t| t.to_ne_bytes()).collect();
+        let f32 = view(input.rows.buffer, 0, rows * hidden * 4)?;
+        let r = &self.ranks[0];
+        r.device().run(|| {
+            // SAFETY: rank-0 owners retained by the mount; the consumer event
+            // (unrecorded before the first draft) orders reuse after the last copy.
+            unsafe {
+                if let Some(peer) = &input.peer {
+                    self.library.cuda_stream_wait_event(r.raw(), peer.consumed.raw)?;
+                }
+                self.library.copy_h2d_reserved(input.ids.buffer, &bytes, r.raw())?;
+            }
+            r.core.embed(&r.weights, rows, input.ids.buffer, f32, r.raw())?;
+            let target = input.peer.as_ref().map_or(dst, |peer| peer.bf16.buffer);
+            // SAFETY: as above; `dst` is the drafter's retained input workspace.
+            unsafe {
+                self.library.cuda_f32_to_bf16_async(f32, view(target, 0, rows * hidden * 2)?, rows * hidden, r.raw())?;
+                if let Some(peer) = &input.peer {
+                    self.library.cuda_event_record(peer.produced.raw, r.raw())?;
+                }
+            }
+            Ok(())
+        })?;
+        if let Some(peer) = &input.peer {
+            home.device().run(|| unsafe {
+                // SAFETY: both owners are retained; the copy is ordered after
+                // the rank-0 gather and before the drafter reads `dst`.
+                self.library.cuda_stream_wait_event(home.raw(), peer.produced.raw)?;
+                self.library.copy_peer_async(view(dst, 0, rows * hidden * 2)?,
+                    view(peer.bf16.buffer, 0, rows * hidden * 2)?, rows * hidden * 2, home.raw())?;
+                self.library.cuda_event_record(peer.consumed.raw, home.raw())
+            })?;
+        }
+        Ok(())
+    }
+    /// Ergo's own vocabulary head (BF16, FP8 or trellis) over the draft rows,
+    /// in spans of at most the admitted head rows (≤ 128).
+    fn draft_head(&self, hidden: *const c_void, logits: *mut f32, rows: usize, stream: *mut c_void) -> Result<()> {
+        let r = self.ranks.last().context("Ergo head rank")?;
+        ensure!(stream == r.raw(), "Ergo draft head runs on the head rank stream");
+        let (width, vocab) = (self.cfg.hidden, self.cfg.vocab_size);
+        let span = self.shape.decode_rows.min(cuteafd_loader::families::ergo::lane::MAX_DECODE_ROWS);
+        let device_id = r.device().id;
+        for first in (0..rows).step_by(span) {
+            let count = (rows - first).min(span);
+            let x = Buffer {
+                ptr: hidden.cast::<u8>().wrapping_add(first * width * 2).cast_mut().cast(),
+                bytes: count * width * 2,
+                device_id,
+                ..Default::default()
+            };
+            let out = Buffer {
+                ptr: logits.wrapping_add(first * vocab).cast(),
+                bytes: count * vocab * 4,
+                device_id,
+                ..Default::default()
+            };
+            r.core.project(&r.weights, 0, ProjectionId::Head, count, x, out, r.raw())?;
+        }
         Ok(())
     }
     fn complete(&mut self) -> Result<()> {

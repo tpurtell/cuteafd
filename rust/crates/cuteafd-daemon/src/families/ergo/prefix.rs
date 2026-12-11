@@ -10,9 +10,12 @@ use crate::shared::{
     qwen::scheduler,
 };
 use anyhow::{Context, Result, ensure};
-use cuteafd_engine::prefix::{
-    BoxError, FamilyLayout, MarkSlot, MarkStore, PrefixCache, PrefixConfig, PrefixFamily,
-    ReuseRule, TailCopy,
+use cuteafd_engine::{
+    prefix::{
+        BoxError, DraftPageAttachment, DraftPageId, FamilyLayout, MarkSlot, MarkStore, PrefixCache,
+        PrefixConfig, PrefixFamily, ReuseRule, TailCopy,
+    },
+    reserve::DraftDemand,
 };
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_hostcache::copy::DeviceRange;
@@ -153,6 +156,226 @@ impl<'a> RankCache<'a> {
     }
 }
 
+/// The pooled drafter's page operations the prefix hooks delegate to
+/// (`DsparkDrafter`, `Paged { window: Some(W) }`). Ergo adds no page
+/// arithmetic of its own: headroom, credit and lifetimes come from the
+/// drafter's `DraftPagePool`.
+pub(crate) trait DraftPages {
+    fn admission(&self, origin: usize) -> Option<DraftDemand>;
+    fn reservation(&self, slot: usize) -> Option<DraftDemand>;
+    fn reservable(&self) -> Option<usize>;
+    fn lifetime_rows(&self) -> Option<usize>;
+    fn admit_pages(&self, slot: usize, end: usize) -> Result<()>;
+    fn capture_pages(&self, slot: usize, frontier: usize, write_frontier: usize)
+        -> Result<DraftPageAttachment>;
+    fn pages_valid(&self, attachment: &DraftPageAttachment) -> bool;
+    fn pages_revocable(&self, attachment: &DraftPageAttachment) -> bool;
+    fn retain_pages(&self, attachment: &DraftPageAttachment) -> Result<()>;
+    fn release_pages(&self, attachment: &DraftPageAttachment) -> Result<()>;
+    fn promote_pages(&self, saved: &DraftPageAttachment) -> Result<DraftPageAttachment>;
+    fn restore_pages(&self, slot: usize, attachment: &DraftPageAttachment, write_frontier: usize)
+        -> Result<()>;
+    fn reset_context(&self, slot: usize, origin: usize) -> Result<()>;
+    fn discard_context(&self, slot: usize) -> Result<()>;
+    fn quarantine_pages(&self, slot: usize);
+    fn page_bytes(&self) -> usize;
+    fn page_segments(&self, page: DraftPageId) -> Result<Vec<DeviceRange>>;
+    fn draft_records(&self) -> cuteafd_core::DraftRecords;
+    /// Retire every queued drafter write (failure cleanup only).
+    fn drain(&self) -> Result<()>;
+}
+
+impl DraftPages for crate::shared::speculation::block_dspark::DsparkDrafter<'_> {
+    fn admission(&self, origin: usize) -> Option<DraftDemand> {
+        Self::admission(self, origin)
+    }
+    fn reservation(&self, slot: usize) -> Option<DraftDemand> {
+        Self::reservation(self, slot)
+    }
+    fn reservable(&self) -> Option<usize> {
+        Self::reservable(self)
+    }
+    fn lifetime_rows(&self) -> Option<usize> {
+        Self::lifetime_rows(self)
+    }
+    fn admit_pages(&self, slot: usize, end: usize) -> Result<()> {
+        Self::admit_pages(self, slot, end)
+    }
+    fn capture_pages(&self, slot: usize, frontier: usize, write_frontier: usize)
+        -> Result<DraftPageAttachment> {
+        Self::capture_pages(self, slot, frontier, write_frontier)
+    }
+    fn pages_valid(&self, attachment: &DraftPageAttachment) -> bool {
+        Self::pages_valid(self, attachment)
+    }
+    fn pages_revocable(&self, attachment: &DraftPageAttachment) -> bool {
+        Self::pages_revocable(self, attachment)
+    }
+    fn retain_pages(&self, attachment: &DraftPageAttachment) -> Result<()> {
+        Self::retain_pages(self, attachment)
+    }
+    fn release_pages(&self, attachment: &DraftPageAttachment) -> Result<()> {
+        Self::release_pages(self, attachment)
+    }
+    fn promote_pages(&self, saved: &DraftPageAttachment) -> Result<DraftPageAttachment> {
+        Self::promote_pages(self, saved)
+    }
+    fn restore_pages(&self, slot: usize, attachment: &DraftPageAttachment, write_frontier: usize)
+        -> Result<()> {
+        Self::restore_pages(self, slot, attachment, write_frontier)
+    }
+    fn reset_context(&self, slot: usize, origin: usize) -> Result<()> {
+        Self::reset_context(self, slot, origin)
+    }
+    fn discard_context(&self, slot: usize) -> Result<()> {
+        Self::discard_context(self, slot)
+    }
+    fn quarantine_pages(&self, slot: usize) {
+        Self::quarantine_pages(self, slot)
+    }
+    fn page_bytes(&self) -> usize {
+        Self::page_bytes(self)
+    }
+    fn page_segments(&self, page: DraftPageId) -> Result<Vec<DeviceRange>> {
+        Self::page_segments(self, page)
+    }
+    fn draft_records(&self) -> cuteafd_core::DraftRecords {
+        Self::draft_records(self)
+    }
+    fn drain(&self) -> Result<()> {
+        Self::drain(self)
+    }
+}
+
+/// The drafter as the prefix cache holds it: its page operations, and its
+/// K/V planes as retained snapshot owners of the host copy engine.
+#[derive(Clone)]
+pub(crate) struct PrefixDrafter<'a> {
+    pub pages: Rc<dyn DraftPages + 'a>,
+    pub snapshots: Rc<dyn crate::shared::prefix::cuda_copy::SnapshotOwner + 'a>,
+}
+
+impl<'a> PrefixDrafter<'a> {
+    pub(crate) fn dspark(drafter: &Rc<crate::shared::speculation::block_dspark::DsparkDrafter<'a>>) -> Self {
+        Self { pages: drafter.clone(), snapshots: drafter.clone() }
+    }
+}
+
+/// Every `PrefixFamily` draft hook of Ergo, over the optional drafter. With
+/// the drafter off each hook is the trait default's behaviour (no pages, no
+/// identity), and any attachment is refused.
+pub(crate) struct PrefixDraft<'d>(Option<Rc<dyn DraftPages + 'd>>);
+
+impl<'d> PrefixDraft<'d> {
+    pub(crate) fn new(drafter: Option<Rc<dyn DraftPages + 'd>>) -> Self {
+        Self(drafter)
+    }
+    fn drafter(&self) -> Result<&(dyn DraftPages + 'd), BoxError> {
+        self.0.as_deref().ok_or_else(|| "Ergo draft attachment on a launch without a drafter".into())
+    }
+    pub(crate) fn records(&self) -> Option<cuteafd_core::DraftRecords> {
+        self.0.as_ref().map(|d| d.draft_records())
+    }
+    pub(crate) fn page_bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, |d| d.page_bytes())
+    }
+    pub(crate) fn admission(&self, origin: usize) -> Option<DraftDemand> {
+        self.0.as_ref()?.admission(origin)
+    }
+    pub(crate) fn demand(&self, p: &Placement) -> Option<DraftDemand> {
+        self.0.as_ref()?.reservation(p.slot)
+    }
+    pub(crate) fn reservable(&self) -> Option<usize> {
+        self.0.as_ref()?.reservable()
+    }
+    pub(crate) fn lifetime_rows(&self) -> Option<usize> {
+        self.0.as_ref()?.lifetime_rows()
+    }
+    pub(crate) fn admit(&self, p: &Placement, capacity: usize) -> Result<(), BoxError> {
+        if let Some(d) = &self.0 {
+            d.admit_pages(p.slot, capacity)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn valid(&self, attachment: &DraftPageAttachment) -> bool {
+        self.0.as_ref().is_some_and(|d| d.pages_valid(attachment))
+    }
+    pub(crate) fn revocable(&self, attachment: &DraftPageAttachment) -> bool {
+        self.0.as_ref().is_some_and(|d| d.pages_revocable(attachment))
+    }
+    pub(crate) fn retain(&self, attachment: &DraftPageAttachment) -> Result<(), BoxError> {
+        Ok(self.drafter()?.retain_pages(attachment)?)
+    }
+    /// Immutable references to `[0, len)`; the partial tail is copied private (COW).
+    /// Only the committed frontier publishes: the drafter drains its producers first.
+    pub(crate) fn capture(&self, p: &Placement, len: usize)
+        -> Result<Option<DraftPageAttachment>, BoxError> {
+        if p.len != len {
+            return Err("Ergo draft capture is not at the committed frontier".into());
+        }
+        match &self.0 {
+            None => Ok(None),
+            Some(d) => Ok(Some(d.capture_pages(p.slot, len, len)?)),
+        }
+    }
+    pub(crate) fn release(&self, attachment: &DraftPageAttachment) -> Result<(), BoxError> {
+        Ok(self.drafter()?.release_pages(attachment)?)
+    }
+    /// C5: an attachment restores only from origin 0 at the target frontier;
+    /// without one the drafter starts cold only at frontier 0.
+    pub(crate) fn restore(&self, attachment: Option<&DraftPageAttachment>, p: &Placement,
+        frontier: usize) -> Result<(), BoxError> {
+        match (&self.0, attachment) {
+            (None, None) => Ok(()),
+            (None, Some(_)) => Err("Ergo draft attachment on a launch without a drafter".into()),
+            (Some(d), Some(a)) => {
+                if a.origin != 0 || a.frontier != frontier {
+                    return Err("Ergo draft prefix differs from the target frontier or origin".into());
+                }
+                Ok(d.restore_pages(p.slot, a, frontier)?)
+            }
+            (Some(d), None) => {
+                if frontier != 0 {
+                    return Err("Ergo drafter requires an exact draft prefix attachment".into());
+                }
+                Ok(d.reset_context(p.slot, 0)?)
+            }
+        }
+    }
+    pub(crate) fn promote(&self, saved: &DraftPageAttachment)
+        -> Result<DraftPageAttachment, BoxError> {
+        Ok(self.drafter()?.promote_pages(saved)?)
+    }
+    pub(crate) fn segments(&self, page: DraftPageId) -> Vec<DeviceRange> {
+        self.0.as_ref().map_or_else(Vec::new, |d| d.page_segments(page).expect("admitted Ergo draft page"))
+    }
+    /// A fresh placement binds the slot's draft context cold at origin 0.
+    pub(crate) fn bind(&self, p: &Placement) -> Result<(), BoxError> {
+        if let Some(d) = &self.0 {
+            d.reset_context(p.slot, 0)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn discard(&self, p: &Placement) -> Result<(), BoxError> {
+        if let Some(d) = &self.0 {
+            d.discard_context(p.slot)?;
+        }
+        Ok(())
+    }
+    /// Keep a live or provisional binding's pages owned forever: no device work.
+    pub(crate) fn quarantine(&self, p: &Placement) {
+        if let Some(d) = &self.0 {
+            d.quarantine_pages(p.slot);
+        }
+    }
+    pub(crate) fn drain(&self) -> Result<(), BoxError> {
+        if let Some(d) = &self.0 {
+            d.drain()?;
+        }
+        Ok(())
+    }
+}
+
 /// All rank owners/streams stay live for the scheduler; PrefixCopies orders
 /// every copy against every registered reader. Host snapshots retain owners.
 pub(crate) struct ErgoPrefix<'r, 'a> {
@@ -164,6 +387,7 @@ pub(crate) struct ErgoPrefix<'r, 'a> {
     page_bytes: usize,
     identity: cuteafd_core::PrefixIdentity,
     copies: prefix::PrefixCopies<'a>,
+    draft: PrefixDraft<'a>,
 }
 impl<'r, 'a> ErgoPrefix<'r, 'a> {
     pub(crate) fn new(
@@ -171,6 +395,7 @@ impl<'r, 'a> ErgoPrefix<'r, 'a> {
         ranks: &'r [RankCache<'a>],
         readers: Vec<Vec<Reader>>,
         mark_slots: usize,
+        draft: PrefixDraft<'a>,
     ) -> Result<Self> {
         let first = ranks.first().context("Ergo prefix rank owners absent")?;
         ensure!(
@@ -208,8 +433,9 @@ impl<'r, 'a> ErgoPrefix<'r, 'a> {
             mark_slots,
             mark_bytes,
             page_bytes,
-            identity: first.layout.prefix_identity(cfg),
+            identity: first.layout.prefix_identity(cfg).with_draft(draft.records()),
             copies,
+            draft,
         })
     }
     fn move_mark(&self, mark: MarkSlot, p: &Placement, len: usize, capture: bool) -> Result<()> {
@@ -256,6 +482,7 @@ impl<'r, 'a> ErgoPrefix<'r, 'a> {
         lanes: usize,
         context: usize,
         admitted_host_bytes: u64,
+        drafter: Option<PrefixDrafter<'a>>,
     ) -> Result<(Self, PrefixCache<HostCopyEngine<'a>, ()>)> {
         ensure!(
             args.prefix_partial == Toggle::Off,
@@ -267,14 +494,16 @@ impl<'r, 'a> ErgoPrefix<'r, 'a> {
             .checked_mul(ranks.len())
             .context("Ergo total mark overflow")?;
         let slots = args.mark_rule(lanes).slots(total_mark);
-        let family = Self::new(cfg, ranks, readers, slots)?;
+        let family = Self::new(cfg, ranks, readers, slots,
+            PrefixDraft::new(drafter.as_ref().map(|d| d.pages.clone())))?;
         let layout = family.layout();
         let mut admitted = args.clone();
         admitted.host_cache_bytes = prefix::HostBudget::Bytes(admitted_host_bytes);
         let host = admitted
             .resolve_host_config(layout, context, lanes)?
             .map(|config| {
-                HostCopyEngine::registered_owned(r.device.library, family.snapshot_owners())
+                HostCopyEngine::registered_retained(r.device.library, family.snapshot_owners(),
+                    drafter.iter().map(|d| d.snapshots.clone()).collect())
                     .map(|copy| (config, copy))
             })
             .transpose()?;
@@ -302,8 +531,66 @@ impl<'r, 'a> ErgoPrefix<'r, 'a> {
 }
 impl PrefixFamily for ErgoPrefix<'_, '_> {
     type Placement = Placement;
+    /// Ergo's target identity with the drafter's records (`None` when off).
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
         self.identity
+    }
+    fn admit_draft_pages(&self, p: &mut Placement, capacity: usize) -> Result<(), BoxError> {
+        self.draft.admit(p, capacity)
+    }
+    fn draft_demand(&self, p: &Placement) -> Option<DraftDemand> {
+        self.draft.demand(p)
+    }
+    fn draft_reservable(&self) -> Option<usize> {
+        self.draft.reservable()
+    }
+    fn draft_lifetime_rows(&self) -> Option<usize> {
+        self.draft.lifetime_rows()
+    }
+    fn draft_admission(&self, origin: usize) -> Option<DraftDemand> {
+        self.draft.admission(origin)
+    }
+    fn draft_pages_valid(&self, attachment: &DraftPageAttachment) -> bool {
+        self.draft.valid(attachment)
+    }
+    fn draft_pages_revocable(&self, attachment: &DraftPageAttachment) -> bool {
+        self.draft.revocable(attachment)
+    }
+    fn retain_draft_pages(&self, attachment: &DraftPageAttachment) -> Result<(), BoxError> {
+        self.draft.retain(attachment)
+    }
+    fn capture_draft_pages(&self, p: &Placement, len: usize)
+        -> Result<Option<DraftPageAttachment>, BoxError> {
+        self.draft.capture(p, len)
+    }
+    fn release_draft_pages(&self, attachment: &DraftPageAttachment) -> Result<(), BoxError> {
+        self.draft.release(attachment)
+    }
+    fn restore_draft_pages(&self, attachment: Option<&DraftPageAttachment>, p: &mut Placement,
+        frontier: usize) -> Result<(), BoxError> {
+        self.draft.restore(attachment, p, frontier)
+    }
+    fn promote_draft_pages(&self, saved: &DraftPageAttachment)
+        -> Result<DraftPageAttachment, BoxError> {
+        self.draft.promote(saved)
+    }
+    fn draft_page_segments(&self, page: DraftPageId) -> Vec<DeviceRange> {
+        self.draft.segments(page)
+    }
+    fn quarantine_draft_pages(&self, p: &Placement) {
+        self.draft.quarantine(p)
+    }
+    fn bind(&self, p: &mut Placement) -> Result<(), BoxError> {
+        self.draft.bind(p)
+    }
+    fn discard(&self, p: &mut Placement) -> Result<(), BoxError> {
+        self.draft.discard(p)?;
+        p.len = 0;
+        Ok(())
+    }
+    fn drain_rollback(&self) -> Result<(), BoxError> {
+        self.copies.drain()?;
+        self.draft.drain()
     }
     fn layout(&self) -> FamilyLayout {
         FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
@@ -312,7 +599,7 @@ impl PrefixFamily for ErgoPrefix<'_, '_> {
             page_bytes: self.page_bytes * self.ranks.len(),
             mark_bytes: self.mark_bytes * self.ranks.len(),
             draft_bytes: 0,
-            draft_page_bytes: 0,
+            draft_page_bytes: self.draft.page_bytes(),
             rule: ReuseRule::EXACT,
             mark_store: MarkStore::Arena,
             page_owners: Default::default(),
@@ -453,4 +740,680 @@ mod tests {
         }
         Ok(())
     }
+
+    /// The drafter's page hooks exactly as `DsparkDrafter` binds them to its
+    /// `DraftPagePool` (block_dspark.rs `reset_context` .. `restore_pages`),
+    /// minus the device copies, under a fixed page budget. `log` records the
+    /// rollback-relevant calls in order; `fail_*` inject a failure after the
+    /// real pool operation has taken effect (a partially applied stage).
+    struct PoolPages {
+        state: std::cell::RefCell<PoolState>,
+        block: usize,
+        log: std::cell::RefCell<Vec<&'static str>>,
+        fail_bind: std::cell::Cell<bool>,
+        fail_admit: std::cell::Cell<bool>,
+        fail_drain: std::cell::Cell<bool>,
+        /// Page table of each binding at the moment it was quarantined.
+        quarantined: std::cell::RefCell<Vec<i32>>,
+    }
+    struct PoolState {
+        draft_pool: cuteafd_engine::prefix::DraftPagePool,
+        bindings: Vec<Option<cuteafd_engine::prefix::DraftBinding>>,
+    }
+    impl PoolState {
+        fn binding(&self, slot: usize) -> Result<cuteafd_engine::prefix::DraftBinding> {
+            self.bindings.get(slot).copied().flatten().context("unbound draft slot")
+        }
+        fn discard(&mut self, slot: usize) -> Result<()> {
+            if let Some(binding) = self.bindings[slot].take() {
+                self.draft_pool.release(binding)?;
+            }
+            Ok(())
+        }
+    }
+    const LAYOUT: u64 = 0xe590;
+    impl PoolPages {
+        fn new(pages: usize, slots: usize, context: usize) -> Rc<Self> {
+            let pool = cuteafd_engine::prefix::DraftPagePool::new(pages * 64, slots, context, LAYOUT).unwrap();
+            Rc::new(Self {
+                state: std::cell::RefCell::new(PoolState { draft_pool: pool, bindings: vec![None; slots] }),
+                block: 8,
+                log: Default::default(),
+                fail_bind: Default::default(),
+                fail_admit: Default::default(),
+                fail_drain: Default::default(),
+                quarantined: Default::default(),
+            })
+        }
+        fn note(&self, call: &'static str) {
+            self.log.borrow_mut().push(call);
+        }
+        fn free(&self) -> usize {
+            self.state.borrow().draft_pool.free()
+        }
+        /// Canonical producer rows: reserve then commit every row (an accepted step).
+        fn write(&self, slot: usize, rows: usize) -> Result<()> {
+            let mut state = self.state.borrow_mut();
+            let binding = state.binding(slot)?;
+            let start = state.draft_pool.frontier(binding)?.1;
+            let reservation = state.draft_pool.reserve(binding, start, rows)?;
+            Ok(state.draft_pool.commit(reservation, rows)?)
+        }
+        fn table(&self, slot: usize) -> Vec<i32> {
+            let state = self.state.borrow();
+            state.draft_pool.committed_page_table(state.binding(slot).unwrap()).unwrap()
+        }
+    }
+    impl DraftPages for PoolPages {
+        fn admission(&self, origin: usize) -> Option<DraftDemand> {
+            Some(DraftDemand { origin, headroom: self.block.div_ceil(cuteafd_engine::prefix::DRAFT_PAGE_ROWS) + 1, held: 0 })
+        }
+        fn reservation(&self, slot: usize) -> Option<DraftDemand> {
+            let state = self.state.borrow();
+            state.draft_pool.reservation(state.binding(slot).ok()?, self.block).ok()
+        }
+        fn reservable(&self) -> Option<usize> {
+            Some(self.state.borrow().draft_pool.reservable())
+        }
+        fn lifetime_rows(&self) -> Option<usize> {
+            Some(self.state.borrow().draft_pool.lifetime_rows(self.block))
+        }
+        fn admit_pages(&self, slot: usize, end: usize) -> Result<()> {
+            let mut state = self.state.borrow_mut();
+            let binding = state.binding(slot)?;
+            state.draft_pool.admit(binding, end, self.block)?;
+            self.note("draft.admit");
+            if self.fail_admit.get() {
+                self.note("!admit");
+                anyhow::bail!("injected draft-admit failure after the credit was taken");
+            }
+            Ok(())
+        }
+        fn capture_pages(&self, slot: usize, frontier: usize, write_frontier: usize) -> Result<DraftPageAttachment> {
+            let mut state = self.state.borrow_mut();
+            let binding = state.binding(slot)?;
+            ensure!(state.draft_pool.frontier(binding)?.1 == frontier, "frontier differs");
+            let (snapshot, _) = state.draft_pool.capture_writable(binding, write_frontier)?;
+            Ok(state.draft_pool.attachment(snapshot)?)
+        }
+        fn pages_valid(&self, attachment: &DraftPageAttachment) -> bool {
+            self.state.borrow().draft_pool.check_attachment(attachment).is_ok()
+        }
+        fn pages_revocable(&self, attachment: &DraftPageAttachment) -> bool {
+            self.state.borrow().draft_pool.snapshot_revocable(attachment.snapshot)
+        }
+        fn retain_pages(&self, attachment: &DraftPageAttachment) -> Result<()> {
+            let mut state = self.state.borrow_mut();
+            state.draft_pool.check_attachment(attachment)?;
+            Ok(state.draft_pool.retain_snapshot(attachment.snapshot)?)
+        }
+        fn release_pages(&self, attachment: &DraftPageAttachment) -> Result<()> {
+            let mut state = self.state.borrow_mut();
+            state.draft_pool.check_attachment(attachment)?;
+            Ok(state.draft_pool.release_snapshot(attachment.snapshot)?)
+        }
+        fn promote_pages(&self, saved: &DraftPageAttachment) -> Result<DraftPageAttachment> {
+            Ok(self.state.borrow_mut().draft_pool.promote(saved)?)
+        }
+        fn restore_pages(&self, slot: usize, attachment: &DraftPageAttachment, write_frontier: usize) -> Result<()> {
+            let mut state = self.state.borrow_mut();
+            state.draft_pool.check_attachment(attachment)?;
+            state.draft_pool.pin_snapshot(attachment.snapshot)?;
+            state.discard(slot)?;
+            let (binding, _) = match state.draft_pool.restore_writable(slot, attachment.snapshot, attachment.frontier,
+                write_frontier) {
+                Ok(restored) => restored,
+                Err(error) => {
+                    state.draft_pool.unpin_snapshot(attachment.snapshot)?;
+                    return Err(error.into());
+                }
+            };
+            state.bindings[slot] = Some(binding);
+            self.note("draft.restore");
+            Ok(state.draft_pool.unpin_snapshot(attachment.snapshot)?)
+        }
+        fn reset_context(&self, slot: usize, origin: usize) -> Result<()> {
+            let mut state = self.state.borrow_mut();
+            state.discard(slot)?;
+            state.bindings[slot] = Some(state.draft_pool.bind(slot, origin)?);
+            self.note("draft.bind");
+            if self.fail_bind.get() {
+                self.note("!bind");
+                anyhow::bail!("injected bind failure after the slot was bound");
+            }
+            Ok(())
+        }
+        fn discard_context(&self, slot: usize) -> Result<()> {
+            self.note("draft.discard");
+            self.state.borrow_mut().discard(slot)
+        }
+        fn quarantine_pages(&self, slot: usize) {
+            self.note("draft.quarantine");
+            let mut state = self.state.borrow_mut();
+            if let Some(binding) = state.bindings.get(slot).copied().flatten() {
+                let table = state.draft_pool.committed_page_table(binding).unwrap();
+                self.quarantined.borrow_mut().extend(table);
+                state.draft_pool.quarantine(binding).unwrap();
+            }
+        }
+        fn page_bytes(&self) -> usize {
+            64 * 1056 * 10
+        }
+        fn page_segments(&self, _: DraftPageId) -> Result<Vec<DeviceRange>> {
+            Ok(Vec::new())
+        }
+        fn draft_records(&self) -> cuteafd_core::DraftRecords {
+            cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::BlockDspark,
+                cuteafd_core::KvRecords::gqa_planes(cuteafd_core::GqaPlaneKvLayout::Fp8, 8, 128))
+        }
+        fn drain(&self) -> Result<()> {
+            self.note("draft.drain");
+            if self.fail_drain.get() {
+                self.note("!drain");
+                anyhow::bail!("injected drafter drain failure");
+            }
+            Ok(())
+        }
+    }
+
+    fn drafted(pages: &Rc<PoolPages>) -> PrefixDraft<'static> {
+        PrefixDraft::new(Some(pages.clone() as Rc<dyn DraftPages>))
+    }
+    fn placement(slot: usize, len: usize) -> Placement {
+        Placement { slot, pages: Vec::new(), len }
+    }
+    fn exhausted(error: BoxError) -> String {
+        error.to_string()
+    }
+
+    /// C1: every headroom figure is the shared helper's `block.div_ceil(64) + 1`.
+    #[test]
+    fn c1_headroom_and_lifetimes_come_from_the_drafter_pool() -> Result<(), BoxError> {
+        let pages = PoolPages::new(64, 2, 4096);
+        let draft = drafted(&pages);
+        assert_eq!(draft.admission(128), Some(DraftDemand { origin: 128, headroom: 2, held: 0 }));
+        assert_eq!(draft.lifetime_rows(), Some(pages.state.borrow().draft_pool.lifetime_rows(8)));
+        assert_eq!(draft.reservable(), Some(64));
+        let p = placement(0, 0);
+        draft.bind(&p)?;
+        draft.admit(&p, 1000)?;
+        // pages(1000) = 16 plus the two-page proposal/tail credit.
+        assert_eq!(draft.demand(&p), Some(DraftDemand { origin: 0, headroom: 2, held: 18 }));
+        assert_eq!(draft.reservable(), Some(64 - 18));
+        assert_eq!(draft.page_bytes(), 64 * 1056 * 10);
+        let off = PrefixDraft::new(None);
+        assert_eq!((off.admission(0), off.demand(&p), off.reservable(), off.lifetime_rows(), off.page_bytes()),
+            (None, None, None, None, 0));
+        off.admit(&p, 1000)?;
+        Ok(())
+    }
+
+    /// C2 (a): one page short of `pages(end) + 2` refuses exactly as the pool does.
+    #[test]
+    fn c2a_underfunded_admission_refuses_with_the_helper_shortfall() -> Result<(), BoxError> {
+        let short = PoolPages::new(17, 1, 4096);
+        let draft = drafted(&short);
+        let p = placement(0, 0);
+        draft.bind(&p)?;
+        let error = exhausted(draft.admit(&p, 1000).unwrap_err());
+        let expected = cuteafd_engine::prefix::PoolExhausted { needed: 18, free: 17, capacity: 17 };
+        assert_eq!(error, expected.to_string());
+        assert_eq!(short.free(), 17);
+        let funded = PoolPages::new(18, 1, 4096);
+        let draft = drafted(&funded);
+        draft.bind(&p)?;
+        draft.admit(&p, 1000)?;
+        assert_eq!(draft.reservable(), Some(0));
+        Ok(())
+    }
+
+    /// C2 (b): a 64k+1 frontier captures its partial tail copy-on-write; the
+    /// restored continuation drafts into its own tail page.
+    #[test]
+    fn c2b_partial_tail_is_copied_and_never_shared_mutable() -> Result<(), BoxError> {
+        let pages = PoolPages::new(64, 2, 4096);
+        let draft = drafted(&pages);
+        let live = placement(0, 129);
+        draft.bind(&live)?;
+        draft.admit(&live, 1024)?;
+        pages.write(0, 129)?;
+        assert!(draft.capture(&placement(0, 128), 129).is_err(), "only the committed frontier publishes");
+        let attachment = draft.capture(&live, 129)?.unwrap();
+        assert_eq!((attachment.origin, attachment.frontier, attachment.pages.len()), (0, 129, 3));
+        let source = pages.table(0);
+        // Full pages are shared immutable; the tail is a private copy.
+        assert_eq!(attachment.pages[..2].iter().map(|p| p.index as i32).collect::<Vec<_>>(), source[..2]);
+        assert_ne!(attachment.pages[2].index as i32, source[2]);
+        assert!(draft.valid(&attachment));
+        draft.retain(&attachment)?;
+        assert!(draft.revocable(&attachment));
+        let restored = placement(1, 129);
+        draft.restore(Some(&attachment), &restored, 129)?;
+        draft.admit(&restored, 1024)?;
+        let table = pages.table(1);
+        assert_eq!(table[..2], source[..2]);
+        assert!(table[2] != source[2] && table[2] != attachment.pages[2].index as i32);
+        // Continue with drafts: a proposal block, then an accepted step.
+        pages.write(1, 9)?;
+        assert_eq!(pages.state.borrow().draft_pool.frontier(pages.state.borrow().binding(1)?)?, (0, 138));
+        assert!(draft.valid(&attachment), "the snapshot is untouched by the continuation");
+        draft.release(&attachment)?;
+        assert!(!draft.valid(&attachment));
+        Ok(())
+    }
+
+    /// C2 (c): concurrent admissions overrunning `reservable` by one page:
+    /// the last refuses and the earlier reservations stand.
+    #[test]
+    fn c2c_overrun_refuses_the_last_admission_only() -> Result<(), BoxError> {
+        let pages = PoolPages::new(30, 3, 4096);
+        let draft = drafted(&pages);
+        let (a, b, c) = (placement(0, 0), placement(1, 0), placement(2, 0));
+        for p in [&a, &b, &c] {
+            draft.bind(p)?;
+        }
+        draft.admit(&a, 640)?; // 10 + 2
+        draft.admit(&b, 384)?; // 6 + 2
+        let before = (draft.demand(&a), draft.demand(&b));
+        assert_eq!(draft.reservable(), Some(10));
+        // 9 + 2 = 11 pages: one more than reservable.
+        assert!(draft.admit(&c, 576).is_err());
+        assert_eq!((draft.demand(&a), draft.demand(&b)), before);
+        assert_eq!(draft.reservable(), Some(10));
+        draft.admit(&c, 512)?; // 8 + 2 fits exactly
+        assert_eq!(draft.reservable(), Some(0));
+        Ok(())
+    }
+
+    /// C2 (d): the context-limit edge and the 8-row block against 64-row pages.
+    #[test]
+    fn c2d_context_limit_and_block_page_edges() -> Result<(), BoxError> {
+        let pages = PoolPages::new(64, 1, 1024);
+        let draft = drafted(&pages);
+        let p = placement(0, 0);
+        draft.bind(&p)?;
+        draft.admit(&p, 1024)?;
+        assert_eq!(draft.demand(&p).unwrap().held, 16 + 2);
+        assert!(draft.admit(&p, 1025).is_err(), "admission past the context limit");
+        for (end, held) in [(64, 3), (65, 4), (128, 4), (8, 3)] {
+            draft.bind(&p)?;
+            draft.admit(&p, end)?;
+            assert_eq!(draft.demand(&p).unwrap(), DraftDemand { origin: 0, headroom: 2, held }, "end {end}");
+        }
+        // A full proposal block at a page edge stays inside the credit.
+        draft.bind(&p)?;
+        draft.admit(&p, 64)?;
+        pages.write(0, 63)?;
+        pages.write(0, 9)?;
+        assert_eq!(pages.table(0).len(), 2);
+        Ok(())
+    }
+
+    /// Ergo's target device work (`PrefixCopies`) as a call log.
+    struct TargetCopies(Rc<PoolPages>);
+    impl TargetCopies {
+        fn drain(&self) -> Result<()> {
+            self.0.note("target.drain");
+            Ok(())
+        }
+    }
+
+    /// Ergo's prefix family with its device-free parts kept and its device
+    /// copies logged. Every draft hook and `bind`/`discard`/`drain_rollback`
+    /// is `ErgoPrefix`'s body verbatim (the C3 test checks the source), so
+    /// the shared `PrefixCache` drives exactly Ergo's rollback hooks.
+    struct ErgoHooks {
+        pages: usize,
+        draft: PrefixDraft<'static>,
+        copies: TargetCopies,
+        fail_copy: std::cell::Cell<bool>,
+        fail_restore: std::cell::Cell<bool>,
+    }
+    impl PrefixFamily for ErgoHooks {
+        type Placement = Placement;
+        fn admit_draft_pages(&self, p: &mut Placement, capacity: usize) -> Result<(), BoxError> {
+            self.draft.admit(p, capacity)
+        }
+        fn draft_demand(&self, p: &Placement) -> Option<DraftDemand> {
+            self.draft.demand(p)
+        }
+        fn draft_reservable(&self) -> Option<usize> {
+            self.draft.reservable()
+        }
+        fn draft_lifetime_rows(&self) -> Option<usize> {
+            self.draft.lifetime_rows()
+        }
+        fn draft_admission(&self, origin: usize) -> Option<DraftDemand> {
+            self.draft.admission(origin)
+        }
+        fn draft_pages_valid(&self, attachment: &DraftPageAttachment) -> bool {
+            self.draft.valid(attachment)
+        }
+        fn draft_pages_revocable(&self, attachment: &DraftPageAttachment) -> bool {
+            self.draft.revocable(attachment)
+        }
+        fn retain_draft_pages(&self, attachment: &DraftPageAttachment) -> Result<(), BoxError> {
+            self.draft.retain(attachment)
+        }
+        fn capture_draft_pages(&self, p: &Placement, len: usize)
+            -> Result<Option<DraftPageAttachment>, BoxError> {
+            self.draft.capture(p, len)
+        }
+        fn release_draft_pages(&self, attachment: &DraftPageAttachment) -> Result<(), BoxError> {
+            self.draft.release(attachment)
+        }
+        fn restore_draft_pages(&self, attachment: Option<&DraftPageAttachment>, p: &mut Placement,
+            frontier: usize) -> Result<(), BoxError> {
+            self.draft.restore(attachment, p, frontier)
+        }
+        fn promote_draft_pages(&self, saved: &DraftPageAttachment)
+            -> Result<DraftPageAttachment, BoxError> {
+            self.draft.promote(saved)
+        }
+        fn draft_page_segments(&self, page: DraftPageId) -> Vec<DeviceRange> {
+            self.draft.segments(page)
+        }
+        fn quarantine_draft_pages(&self, p: &Placement) {
+            self.draft.quarantine(p)
+        }
+        fn bind(&self, p: &mut Placement) -> Result<(), BoxError> {
+            self.draft.bind(p)
+        }
+        fn discard(&self, p: &mut Placement) -> Result<(), BoxError> {
+            self.draft.discard(p)?;
+            p.len = 0;
+            Ok(())
+        }
+        fn drain_rollback(&self) -> Result<(), BoxError> {
+            self.copies.drain()?;
+            self.draft.drain()
+        }
+        fn layout(&self) -> FamilyLayout {
+            FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+                page_rows: PAGE_ROWS as usize,
+                pages: self.pages,
+                page_bytes: 64,
+                mark_bytes: 64,
+                draft_bytes: 0,
+                draft_page_bytes: self.draft.page_bytes(),
+                rule: ReuseRule::EXACT,
+                mark_store: MarkStore::Arena,
+                page_owners: Default::default(),
+            }
+        }
+        fn pages<'p>(&self, p: &'p Placement) -> &'p [u32] {
+            &p.pages
+        }
+        fn extend_pages(&self, p: &mut Placement, pages: &[u32]) -> Result<(), BoxError> {
+            p.pages.extend_from_slice(pages);
+            Ok(())
+        }
+        fn commit_point(&self, p: &Placement) -> usize {
+            p.len
+        }
+        fn capture(&self, _: MarkSlot, p: &Placement, len: usize) -> Result<(), BoxError> {
+            if p.len != len {
+                return Err("Ergo capture is not at the committed frontier".into());
+            }
+            self.copies.0.note("capture");
+            Ok(())
+        }
+        fn restore(&self, mark: Option<MarkSlot>, p: &mut Placement, len: usize) -> Result<(), BoxError> {
+            self.copies.0.note("restore_with");
+            if self.fail_restore.get() {
+                self.copies.0.note("!restore");
+                return Err("injected restore_with failure".into());
+            }
+            if len.div_ceil(PAGE_ROWS as usize) > p.pages.len() || (mark.is_none() && len != 0) {
+                return Err("Ergo restore outside its page table or without a mark".into());
+            }
+            p.len = len;
+            Ok(())
+        }
+        fn copy_rows(&self, _: TailCopy) -> Result<(), BoxError> {
+            self.copies.0.note("copy");
+            if self.fail_copy.get() {
+                self.copies.0.note("!copy");
+                return Err("injected COW copy failure".into());
+            }
+            Ok(())
+        }
+        fn drain(&self) -> Result<(), BoxError> {
+            Ok(self.copies.drain()?)
+        }
+        fn page_segments(&self, _: u32) -> Vec<DeviceRange> {
+            Vec::new()
+        }
+        fn mark_segments(&self, _: MarkSlot) -> Vec<DeviceRange> {
+            Vec::new()
+        }
+    }
+
+    /// `ErgoPrefix`'s body of `hook` in the impl after `header`, whitespace-normalised.
+    fn hook_body(header: &str, hook: &str, indent: &str) -> String {
+        let source = include_str!("prefix.rs");
+        let family = source.split(header).nth(1).unwrap_or_else(|| panic!("{header} missing"));
+        let body = family.split(hook).nth(1).unwrap_or_else(|| panic!("{hook} missing"))
+            .split(&format!("\n{indent}fn ")).next().unwrap();
+        body.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// The cleanup after each injected failure: a proved drain of the target
+    /// and the drafter, then `discard`.
+    fn assert_drained_then_discarded(log: &[&str]) {
+        let failures: Vec<_> = log.iter().enumerate()
+            .filter(|(_, c)| matches!(**c, "!bind" | "!copy" | "!restore" | "!admit")).collect();
+        assert!(!failures.is_empty(), "no failure was injected: {log:?}");
+        for (i, failure) in failures {
+            assert_eq!(&log[i + 1..i + 4], ["target.drain", "draft.drain", "draft.discard"],
+                "rollback after {failure}: {log:?}");
+        }
+    }
+
+    /// C3: injected bind, COW copy, `restore_with` and draft-admit failures in
+    /// the shared `PrefixCache` cold-admission and restore paths, over Ergo's
+    /// hooks and a real `DraftPagePool`. A proved drain precedes `discard` and
+    /// returns the target and draft free counts exactly; a failed drain
+    /// quarantines the binding, whose pages are never handed out again.
+    #[test]
+    fn c3_refusals_roll_back_to_equal_free_counts_or_quarantine() -> Result<(), BoxError> {
+        for hook in ["fn admit_draft_pages(", "fn draft_demand(", "fn draft_reservable(",
+            "fn draft_lifetime_rows(", "fn draft_admission(", "fn draft_pages_valid(",
+            "fn draft_pages_revocable(", "fn retain_draft_pages(", "fn capture_draft_pages(",
+            "fn release_draft_pages(", "fn restore_draft_pages(", "fn promote_draft_pages(",
+            "fn draft_page_segments(", "fn quarantine_draft_pages(", "fn bind(", "fn discard(",
+            "fn drain_rollback(", "fn drain("] {
+            assert_eq!(hook_body("impl PrefixFamily for ErgoHooks", hook, "        "),
+                hook_body("impl PrefixFamily for ErgoPrefix", hook, "    "), "{hook} differs from Ergo's");
+        }
+        const TARGET: usize = 16;
+        const CAPACITY: usize = 256;
+        let pages = PoolPages::new(32, 3, 4096);
+        let family = ErgoHooks {
+            pages: TARGET,
+            draft: drafted(&pages),
+            copies: TargetCopies(pages.clone()),
+            fail_copy: Default::default(),
+            fail_restore: Default::default(),
+        };
+        type Cache = PrefixCache<cuteafd_hostcache::copy::StubCopyEngine>;
+        let mut cache = Cache::new(family.layout(),
+            PrefixConfig { entries: 4, mark_slots: 4, keep_logits: true, min_tokens: 1 }, None)?;
+        // A retained snapshot at 70 rows: a shared full page and a partial tail on both sides.
+        let prompt: Vec<u32> = (1..=70).collect();
+        let mut source = cache.admit_cold(&family, prompt.len(), CAPACITY,
+            |pages| Placement { slot: 0, pages, len: 0 })?.placement;
+        source.len = prompt.len();
+        pages.write(0, prompt.len())?;
+        assert!(cache.capture(&family, cuteafd_engine::prefix::SnapshotKind::Prompt, &prompt, &source,
+            cuteafd_engine::prefix::After::from_logits(&[0.0; 8], true))?);
+        cache.release(&family, &source.pages)?;
+        family.discard(&mut source)?;
+        let (target_free, draft_free) = (cache.pool().free(), pages.free());
+        assert_eq!((target_free, draft_free), (TARGET - 2, 32 - 2));
+        let continued: Vec<u32> = (1..=80).collect();
+        let admit = |cache: &mut Cache| cache.admit(&family, &continued, CAPACITY, false,
+            |pages| Placement { slot: 1, pages, len: 0 });
+
+        // Bind and draft-admit fail on the restore path and again on its cold retry.
+        for (stage, flag, what) in [("!bind", &pages.fail_bind, "bind"),
+            ("!admit", &pages.fail_admit, "admit draft pages")] {
+            pages.log.borrow_mut().clear();
+            let failures = cache.stats().restore_failures;
+            flag.set(true);
+            let error = admit(&mut cache).map(|_| ()).unwrap_err();
+            flag.set(false);
+            assert!(matches!(error, cuteafd_engine::prefix::PrefixError::Family { what: w, .. } if w == what),
+                "{stage}: {error}");
+            let log = pages.log.borrow().clone();
+            assert_eq!(log.iter().filter(|c| **c == stage).count(), 2, "restore then cold: {log:?}");
+            assert!(stage != "!admit" || log.contains(&"draft.restore"), "admit after the draft restore");
+            assert_drained_then_discarded(&log);
+            assert_eq!(cache.stats().restore_failures, failures + 1);
+            assert_eq!((cache.pool().free(), pages.free()), (target_free, draft_free), "{stage}");
+            assert_eq!(family.draft_demand(&placement(1, 0)), None, "{stage}: no binding survives");
+        }
+        // COW copy and `restore_with` fail on the restore path only; it retries cold.
+        for (stage, flag) in [("!copy", &family.fail_copy), ("!restore", &family.fail_restore)] {
+            pages.log.borrow_mut().clear();
+            let failures = cache.stats().restore_failures;
+            flag.set(true);
+            let mut cold = admit(&mut cache)?;
+            flag.set(false);
+            assert_eq!(cold.resume, 0, "{stage}: the cold retry");
+            let log = pages.log.borrow().clone();
+            assert_eq!(log.iter().filter(|c| **c == stage).count(), 1, "{log:?}");
+            assert_drained_then_discarded(&log);
+            assert_eq!(cache.stats().restore_failures, failures + 1);
+            cache.release(&family, &cold.placement.pages)?;
+            family.discard(&mut cold.placement)?;
+            assert_eq!((cache.pool().free(), pages.free()), (target_free, draft_free), "{stage}");
+        }
+        assert_eq!(cache.stats().entries_prompt, 1, "every refusal keeps the snapshot");
+        // A clean restore still hits after all of that.
+        let mut hit = admit(&mut cache)?;
+        assert_eq!(hit.resume, prompt.len());
+        cache.release(&family, &hit.placement.pages)?;
+        family.discard(&mut hit.placement)?;
+        assert_eq!((cache.pool().free(), pages.free()), (target_free, draft_free));
+
+        // Draft-admit failure with an unproved drafter drain: no discard, the
+        // restored binding is quarantined and admission stops.
+        pages.log.borrow_mut().clear();
+        let forked = std::cell::RefCell::new(Vec::new());
+        pages.fail_admit.set(true);
+        pages.fail_drain.set(true);
+        let error = cache.admit(&family, &continued, CAPACITY, false, |p| {
+            *forked.borrow_mut() = p.clone();
+            Placement { slot: 1, pages: p, len: 0 }
+        }).map(|_| ()).unwrap_err();
+        pages.fail_admit.set(false);
+        pages.fail_drain.set(false);
+        assert!(matches!(error, cuteafd_engine::prefix::PrefixError::Rollback { .. }), "{error}");
+        let log = pages.log.borrow().clone();
+        let at = log.iter().position(|c| *c == "!admit").unwrap();
+        assert_eq!(&log[at + 1..], ["target.drain", "draft.drain", "!drain", "draft.quarantine"]);
+        assert_eq!(cache.stats().quarantined, 1);
+        let held = pages.quarantined.borrow().clone();
+        assert_eq!(held.len(), 2, "the shared full page and the private tail copy");
+        assert_eq!(pages.free(), draft_free - 1);
+        // Normal caller cleanup and evicting the snapshot recycle nothing it holds.
+        family.discard(&mut placement(1, 0))?;
+        cache.clear(&family)?;
+        assert_eq!(pages.free(), 32 - held.len());
+        let forked = forked.into_inner();
+        assert_eq!(cache.pool().free(), TARGET - forked.len());
+        assert!(forked.iter().all(|&page| cache.pool().refs(page) > 0));
+        assert!(family.bind(&mut placement(1, 0)).is_err(), "the quarantined slot stays occupied");
+        let mut state = pages.state.borrow_mut();
+        let later = state.draft_pool.bind(2, 0)?;
+        let free = state.draft_pool.free();
+        let reservation = state.draft_pool.reserve(later, 0, free * 64)?;
+        let rows = state.draft_pool.destinations(reservation)?;
+        assert!(rows.iter().all(|row| !held.contains(&((row / 64) as i32))),
+            "a quarantined draft page was recycled");
+        state.draft_pool.commit(reservation, free * 64)?;
+        assert!(state.draft_pool.reserve(later, free * 64, 1).is_err(), "only the unquarantined pages exist");
+        Ok(())
+    }
+
+    /// C4: the drafter's records join Ergo's identity; off keeps it unchanged.
+    #[test]
+    fn c4_identity_carries_the_draft_records_only_when_drafting() -> Result<(), BoxError> {
+        let cfg = ErgoConfig::from_hf(&cuteafd_loader::plan::testing::ergo_config())?;
+        let layout = ErgoCacheLayout::with_formats(&cfg, 1, cuteafd_core::GqaRowServingLayout::Fp8,
+            cuteafd_core::GqaRowServingLayout::Fp8)?;
+        let target = layout.prefix_identity(&cfg);
+        let pages = PoolPages::new(4, 1, 1024);
+        let on = drafted(&pages);
+        assert_eq!(target.with_draft(PrefixDraft::new(None).records()), target);
+        let drafted = target.with_draft(on.records());
+        assert_ne!(drafted, target);
+        assert_eq!(drafted, target.with_draft(Some(pages.draft_records())));
+        let source = include_str!("prefix.rs").split("\n#[cfg(test)]").next().unwrap();
+        assert!(source.contains("identity: first.layout.prefix_identity(cfg).with_draft(draft.records()),"));
+        let format = source.split("fn record_format(&self)").nth(1).unwrap().split("\n    fn ").next().unwrap();
+        assert!(format.contains("self.identity"));
+        Ok(())
+    }
+
+    /// C5: restore needs origin 0 at the target frontier; no attachment only at 0.
+    #[test]
+    fn c5_incompatible_off_or_missing_attachments_refuse() -> Result<(), BoxError> {
+        let pages = PoolPages::new(16, 2, 1024);
+        let draft = drafted(&pages);
+        let source = placement(0, 70);
+        draft.bind(&source)?;
+        draft.admit(&source, 128)?;
+        pages.write(0, 70)?;
+        let attachment = draft.capture(&source, 70)?.unwrap();
+        let p = placement(1, 70);
+        assert!(draft.restore(Some(&attachment), &p, 69).is_err(), "frontier differs");
+        let shifted = DraftPageAttachment { origin: 6, ..attachment.clone() };
+        assert!(draft.restore(Some(&shifted), &p, 70).is_err(), "nonzero origin");
+        assert!(draft.restore(None, &p, 70).is_err(), "no attachment past frontier 0");
+        draft.restore(None, &placement(1, 0), 0)?;
+        assert_eq!(pages.state.borrow().draft_pool.frontier(pages.state.borrow().binding(1)?)?, (0, 0));
+        draft.restore(Some(&attachment), &p, 70)?;
+        let off = PrefixDraft::new(None);
+        assert!(off.restore(Some(&attachment), &p, 70).is_err());
+        off.restore(None, &p, 70)?;
+        assert!(off.retain(&attachment).is_err() && off.release(&attachment).is_err());
+        assert!(off.capture(&p, 70)?.is_none());
+        assert!(off.segments(attachment.pages[0]).is_empty());
+        Ok(())
+    }
+
+    /// Every `PrefixFamily` draft hook of Ergo delegates to `PrefixDraft`.
+    #[test]
+    fn every_draft_hook_delegates_to_the_drafter() {
+        let source = include_str!("prefix.rs").split("\n#[cfg(test)]").next().unwrap();
+        let family = source.split("impl PrefixFamily for ErgoPrefix").nth(1).unwrap();
+        for (hook, call) in [
+            ("fn admit_draft_pages(", "self.draft.admit(p, capacity)"),
+            ("fn draft_demand(", "self.draft.demand(p)"),
+            ("fn draft_reservable(", "self.draft.reservable()"),
+            ("fn draft_lifetime_rows(", "self.draft.lifetime_rows()"),
+            ("fn draft_admission(", "self.draft.admission(origin)"),
+            ("fn draft_pages_valid(", "self.draft.valid(attachment)"),
+            ("fn draft_pages_revocable(", "self.draft.revocable(attachment)"),
+            ("fn retain_draft_pages(", "self.draft.retain(attachment)"),
+            ("fn capture_draft_pages(", "self.draft.capture(p, len)"),
+            ("fn release_draft_pages(", "self.draft.release(attachment)"),
+            ("fn restore_draft_pages(", "self.draft.restore(attachment, p, frontier)"),
+            ("fn promote_draft_pages(", "self.draft.promote(saved)"),
+            ("fn draft_page_segments(", "self.draft.segments(page)"),
+            ("fn quarantine_draft_pages(", "self.draft.quarantine(p)"),
+            ("fn bind(", "self.draft.bind(p)"),
+            ("fn discard(", "self.draft.discard(p)"),
+            ("fn drain_rollback(", "self.draft.drain()"),
+        ] {
+            let body = family.split(hook).nth(1).unwrap_or_else(|| panic!("{hook} missing"))
+                .split("\n    fn ").next().unwrap();
+            assert!(body.contains(call), "{hook} does not delegate");
+        }
+        assert!(family.contains("draft_page_bytes: self.draft.page_bytes(),"));
+        assert!(!family.contains("/ 64 + 1") && !family.contains("div_ceil(64)"), "no Ergo headroom arithmetic");
+    }
+
 }

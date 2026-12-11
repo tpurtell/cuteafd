@@ -599,10 +599,10 @@ impl<'a> LoadedNative<'a> {
         self.0.onboarded_tp2 = Some(if catalog.exl3().is_some() {
             Tp2Weights::Exl3(match pushed {
                 Some([first, second]) => Exl3Tp2::pushed_pair_weights(devices, catalog, cuteafd_core::ExpertGeometry::STEP5,
-                    [package, package], layers.to_vec(), rows, budgets, RtxSelectionPolicy::CanonicalDecode,
+                    [package, package], layers.to_vec(), rows, budgets, RtxSelectionPolicy::CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16,
                     [first.exl3()?, second.exl3()?])?,
                 None => Exl3Tp2::load_pair_weights(devices, catalog, cuteafd_core::ExpertGeometry::STEP5,
-                    [package, package], layers.to_vec(), rows, budgets, RtxSelectionPolicy::CanonicalDecode)?,
+                    [package, package], layers.to_vec(), rows, budgets, RtxSelectionPolicy::CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16)?,
             })
         } else {
             let tensors = catalog.fp8().context("Step-5 FP8 expert tensors")?;

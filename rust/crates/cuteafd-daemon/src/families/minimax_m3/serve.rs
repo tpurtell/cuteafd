@@ -100,7 +100,7 @@ pub(crate) fn resolved_settings(args: &ServeArgs, decode_rows: impl ToString) ->
 }
 
 pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
-    args.kv_layout.require_serving()?;
+    super::require_serving_kv(args.kv_layout)?;
     use crate::shared::qwen::scheduler::{self, Backend};
     use cuteafd_api::openai::{ModelProfile, NativeRequest};
     use std::sync::Mutex;

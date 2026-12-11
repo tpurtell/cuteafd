@@ -35,8 +35,9 @@ impl Reply {
     fn region(self) -> (PartialWire, u8) {
         match self.0 {
             SparkReplyFormat::Bf16 => (PartialWire::Nvfp4, 0),
-            SparkReplyFormat::Nvfp4 => (PartialWire::Nvfp4, 1),
+            SparkReplyFormat::Nvfp4 => (PartialWire::Nvfp4Row, 1),
             SparkReplyFormat::Fp8 => (PartialWire::Fp8, 1),
+            SparkReplyFormat::I8 => (PartialWire::I8, 1),
         }
     }
 
@@ -93,18 +94,17 @@ impl<'a> Mxfp4Rank<'a> {
         capacity: usize,
     ) -> Result<Self> {
         let format = reply.native_format()?;
-        let name = format!(
-            "ergo_mxfp4_{}_w{width}_partials_{}",
-            input.label(),
-            format.label()
-        );
+        // `ERGO_EXPERT_ACTIVATIONS`: the coordinator and Spark workers read the same key.
+        let activations = cuteafd_ffi::ergo::expert_activations();
+        let name = activations.program_name(input, width, format);
         let compiled_rows = programs.spec(&name)?.capacity_rows as usize;
         ensure!(
             (1..=compiled_rows).contains(&capacity),
             "Ergo admitted rank exceeds compiled capacity"
         );
-        let kernel = Mxfp4Partials::load(programs, width, input, format, compiled_rows)?;
-        let scratch_bytes = cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(width, capacity)?;
+        let kernel = Mxfp4Partials::load(programs, width, input, format, activations, compiled_rows)?;
+        let scratch_bytes =
+            cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(width, capacity, activations)?;
         Ok(Self {
             kernel,
             width,
@@ -214,6 +214,7 @@ mod tests {
         let formats = [
             SparkReplyFormat::Bf16,
             SparkReplyFormat::Nvfp4,
+            SparkReplyFormat::I8,
             SparkReplyFormat::Fp8,
         ];
         for prefill in formats {
@@ -221,7 +222,7 @@ mod tests {
                 let policy = ErgoPartialPolicy::from_formats(SparkReplyFormats {
                     prefill: Some(prefill),
                     decode: Some(decode),
-                });
+                }, cuteafd_loader::families::ergo::NativeSparkFormat::Exl3);
                 for (phase, expected) in [(true, prefill), (false, decode)] {
                     let reply = Reply::spark(policy, phase);
                     for rows in [1, 64, 65, 2752, 4096] {
@@ -229,7 +230,7 @@ mod tests {
                         reply.validate_wire(&wire, rows)?;
                         assert_eq!(
                             wire.payload(TOPK, HIDDEN)?.3,
-                            rows * TOPK * expected.row_bytes(HIDDEN).unwrap()
+                            rows * TOPK * cuteafd_loader::families::ergo::replies::PartialFormat::from(expected).row_bytes(HIDDEN)
                         );
                         wire.regions[0] = 2;
                         assert!(reply.validate_wire(&wire, rows).is_err());

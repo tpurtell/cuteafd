@@ -28,11 +28,23 @@ pub(crate) fn encoding(snapshot: &std::path::Path) -> anyhow::Result<cuteafd_api
     )))
 }
 
-/// `GQA_KV_CACHE`: every MiniMax record, BMS pages included; a BMS value is refused later,
-/// where the program manifest is read, unless its kernels are exported.
+/// Check whether this build serves `layout`: unrotated BMS pages (`i4m`, `i8:i4m`) pass into
+/// the manifest gate; rotated `i4mr` fails closed publicly (`NeedsBmsRollout`) and unlocks only
+/// under `--features bms-rht128-candidate`; `i8:i4mr` stays refused everywhere.
+pub(crate) fn require_serving_kv(layout: cuteafd_ffi::minimax_m3::KvLayout) -> anyhow::Result<()> {
+    #[cfg(feature = "bms-rht128-candidate")]
+    if layout == cuteafd_ffi::minimax_m3::KvLayout::Bms(cuteafd_core::GqaBmsKvLayout::I4mr) {
+        return Ok(());
+    }
+    layout.require_serving()
+}
+
+/// `GQA_KV_CACHE`: every MiniMax record, BMS pages included; unrotated BMS values are gated
+/// where the program manifest is read, while rotated `i4mr` is fail-closed publicly until
+/// Wave 2 promotion (candidate builds unlock `i4mr`; `i8:i4mr` stays refused everywhere).
 fn parse_target_kv(value: &str) -> Result<cuteafd_ffi::minimax_m3::KvLayout, String> {
     let gqa = value.parse::<cuteafd_core::GqaKvFormat>().map_err(|e| e.to_string())?;
     let layout = cuteafd_ffi::minimax_m3::KvLayout::resolve(gqa).map_err(|e| e.to_string())?;
-    layout.require_serving().map_err(|e| e.to_string())?;
+    require_serving_kv(layout).map_err(|e| e.to_string())?;
     Ok(layout)
 }

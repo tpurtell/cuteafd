@@ -113,7 +113,8 @@ def exporter(monkeypatch):
     load_exporter(monkeypatch, "export_b12x_muse_aot")
     load_exporter(monkeypatch, "export_b12x_step5_aot")
     # Independent shared projection packages are outside this test's scope.
-    for name in ("draft_bf16_shapes", "native_attention_bf16_f32_shapes",
+    monkeypatch.setattr(m, "draft_bf16_shapes", lambda: {})
+    for name in ("native_attention_bf16_f32_shapes",
                  "native_attention_programs", "native_attention_prefill_programs"):
         monkeypatch.setattr(m, name, lambda: [])
     return m, formats
@@ -360,3 +361,118 @@ def test_muse_bms_pages_export_only_on_a_pin_with_their_kernels(exporter, monkey
     # The legacy shipping worklist never carries them.
     _, legacy = worklist(m, family, False)
     assert not any("i4m" in name for _, name, *_ in legacy)
+
+
+@pytest.mark.parametrize("family", ("mimo", "mimo2", "mimop", "mimop2", "mimof", "mimof2"))
+def test_mimo_rht128_v_only_i8_i4mr_pages_export_only_on_s2_pin_without_duplicate_sealers(
+    exporter, monkeypatch, family,
+):
+    """#493 Wave 2: on an S2-capable pin (`_QkvPostBmsRhtV` + `_FullAttentionDecodeRhtV` +
+    `_FullAttentionPrefillRhtV` + `live_rows=False`), each of the 6 MiMo families appends +3
+    exact-row V-only `i8:i4mr` programs (+18 total), reusing base `i8:i4m` sealers with zero
+    duplicate sealers, zero `i4mr`, zero SWA rotated programs, and zero `_live` twins."""
+    m, _ = exporter
+    heads = 128 if family in ("mimo", "mimop", "mimof") else 64
+    mimo_mod = sys.modules["b12x.integration.cuteafd.mimo_attention"]
+
+    def seals(g, *, prefix):
+        return {f"{prefix}_{stem}_kv_{kv.replace(':', '_')}": (lambda stem=stem, kv=kv: (g.heads, stem, kv))
+                for kv in ("i4m", "i8:i4m") for stem in ("bms_seal", "bms_seal_from")}
+
+    monkeypatch.setattr(mimo_mod, "mimo_bms_seal_programs", seals, raising=False)
+
+    # Pre-S2 pin: zero i4mr/i8_i4mr programs.
+    _, pre = worklist(m, family, True)
+    assert not any("i4mr" in name for _, name, *_ in pre)
+
+    # Partial S2 pin (missing _FullAttentionPrefillRhtV) fails closed.
+    monkeypatch.setattr(mimo_mod, "_QkvPostBmsRhtV", object, raising=False)
+    monkeypatch.setattr(mimo_mod, "_FullAttentionDecodeRhtV", object, raising=False)
+    with pytest.raises(AttributeError, match="incomplete V-only i8:i4mr"):
+        worklist(m, family, True)
+
+    # All 3 markers present but compilers lack live_rows=False -> fails closed.
+    monkeypatch.setattr(mimo_mod, "_FullAttentionPrefillRhtV", object, raising=False)
+    with pytest.raises(AttributeError, match="live_rows=False"):
+        worklist(m, family, True)
+
+    # Full S2 compilers accepting live_rows=False.
+    def mimo_post_s2(g, *, kind, max_rows, kv, live_rows=False):
+        return (g.heads, kind, max_rows, kv, live_rows)
+
+    def mimo_attn_s2(g, *, kind, route, max_rows, kv, live_rows=False):
+        return (g.heads, kind, route, max_rows, kv, live_rows)
+
+    monkeypatch.setattr(mimo_mod, "compile_mimo_qkv_post_aot", mimo_post_s2)
+    monkeypatch.setattr(mimo_mod, "compile_mimo_attention_aot", mimo_attn_s2)
+
+    _, entries = worklist(m, family, True)
+    rht = {name: (fam, op, meta, build) for fam, name, op, meta, build in entries if "i4mr" in name}
+    assert set(rht) == {
+        "full_qkv_post_kv_i8_i4mr",
+        "full_attention_kv_i8_i4mr_decode_m1",
+        "full_attention_kv_i8_i4mr_prefill_m64",
+    }
+    assert {name: (op, meta, build()) for name, (_, op, meta, build) in rht.items()} == {
+        "full_qkv_post_kv_i8_i4mr": (
+            "qkv_post", {"kind": "full", "max_rows": 64, "kv": "i8:i4mr"},
+            (heads, "full", 64, "i8:i4mr", False)),
+        "full_attention_kv_i8_i4mr_decode_m1": (
+            "attention", {"kind": "full", "route": "decode", "max_rows": 1, "kv": "i8:i4mr"},
+            (heads, "full", "decode", 1, "i8:i4mr", False)),
+        "full_attention_kv_i8_i4mr_prefill_m64": (
+            "attention", {"kind": "full", "route": "prefill", "max_rows": 64, "kv": "i8:i4mr"},
+            (heads, "full", "prefill", 64, "i8:i4mr", False)),
+    }
+    # Zero duplicate i8:i4mr sealers, zero i4mr (k_dim=192 permanently unsupported), zero SWA rotated.
+    assert not any("bms_seal" in name and "i4mr" in name for _, name, *_ in entries)
+    assert not any(name.endswith("_kv_i4mr") or "_kv_i4mr_" in name for _, name, *_ in entries)
+    assert not any(name.startswith("swa_") and "i4mr" in name for _, name, *_ in entries)
+    # decode_rows > 64 caps rotated BMS decode at m64.
+    args_128 = m.parse_args(["--geometry", family, "--output-dir", "/unused",
+                             "--decode-rows", "128", "--prefill-rows", "4096", "--p3c-k3-kv"])
+    _, entries_128 = m.build_worklist(args_128, SimpleNamespace(major=12, minor=0))
+    rht_128 = {name for _, name, *_ in entries_128 if "i4mr" in name}
+    assert rht_128 == {
+        "full_qkv_post_kv_i8_i4mr",
+        "full_attention_kv_i8_i4mr_decode_m64",
+        "full_attention_kv_i8_i4mr_prefill_m4096",
+    }
+    # Exact-row only: live_programs.mimo twins zero i8:i4mr programs.
+    from live_programs import mimo as live
+    work = list(entries)
+    live.append_live_work(work, SimpleNamespace(geometries=(family,), decode_rows=1))
+    twins = {name for _, name, *_ in work[len(entries):]}
+    assert not any("i4mr" in name for name in twins)
+    # wip_aot_scopes contract: accepts exact i8:i4mr manifest entries alongside live twins
+    # without expecting an i8:i4mr twin, and rejects any i8:i4mr _live twin.
+    scripts_lib = str(Path(__file__).resolve().parents[2] / "scripts" / "lib")
+    monkeypatch.syspath_prepend(scripts_lib)
+    import wip_aot_scopes
+    exact_entries = [
+        {"name": f"{family}_full_qkv_post_kv_i8", "family": family, "op": "qkv_post",
+         "params": {"kind": "full", "max_rows": 4096, "kv": "i8"}},
+        {"name": f"{family}_full_qkv_post_kv_i8_i4mr", "family": family, "op": "qkv_post",
+         "params": {"kind": "full", "max_rows": 4096, "kv": "i8:i4mr"}},
+        {"name": f"{family}_full_attention_kv_i8_i4mr_decode_m64", "family": family, "op": "attention",
+         "params": {"kind": "full", "route": "decode", "max_rows": 64, "kv": "i8:i4mr"}},
+        {"name": f"{family}_full_attention_kv_i8_i4mr_prefill_m4096", "family": family, "op": "attention",
+         "params": {"kind": "full", "route": "prefill", "max_rows": 4096, "kv": "i8:i4mr"}},
+    ]
+    assert wip_aot_scopes.mimo_live_manifest_ok({"programs": exact_entries}, 64) is True
+    if family in ("mimop", "mimop2"):
+        with_valid_live = [
+            *exact_entries,
+            {"name": f"{family}_full_qkv_post_kv_i8_live", "family": family, "op": "qkv_post",
+             "params": {"kind": "full", "max_rows": 64, "kv": "i8", "live_rows": True}},
+        ]
+        assert wip_aot_scopes.mimo_live_manifest_ok({"programs": with_valid_live}, 64) is True
+    bad_live_manifest = {
+        "programs": [
+            *exact_entries,
+            {"name": f"{family}_full_qkv_post_kv_i8_i4mr_live", "family": family, "op": "qkv_post",
+             "params": {"kind": "full", "max_rows": 64, "kv": "i8:i4mr", "live_rows": True}},
+        ]
+    }
+    assert wip_aot_scopes.mimo_live_manifest_ok(bad_live_manifest, 64) is False
+

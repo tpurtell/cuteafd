@@ -25,9 +25,13 @@ from __future__ import annotations
 
 import argparse
 from array import array
+from functools import lru_cache
 import hashlib
+import importlib.metadata
+import importlib.util
 import inspect
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -36,11 +40,6 @@ import sys
 import tempfile
 from typing import Any, Literal, Mapping, NamedTuple, Sequence
 
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from kimi_k3 import prepare_corpus as v1_panel
-from kimi_k3.uniform_k2.storage import atomic_json, checkpoint_io, fsync_directory
 
 COMPONENT_ORDER: tuple[str, ...] = ("agentic", "exl3_standard", "long_context")
 BASE_COMPONENTS: tuple[str, ...] = ("agentic", "exl3_standard")
@@ -97,10 +96,142 @@ _FORBIDDEN_KEYS = frozenset({"input_ids", "token_ids", "tokens"})
 _VALID_ROLES = frozenset({"system", "user", "assistant", "tool"})
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 
-canonical = v1_panel.canonical
-sha256_file = v1_panel.sha256_file
-ids_sha256 = v1_panel.ids_sha256
-software_identity = v1_panel.software_identity
+# The released v1 agentic panel (wrldsuksgo2mars/agentic-quant-panel-v1): v2 and v3 carry its
+# manifest and split files byte for byte, so their agentic component is attested against these.
+V1_PAYLOAD_SHA256 = {
+    "manifest.json": "e769a9b519f8bf82a4341f1e528fb25d5285d4f9229d46fdd67d5a57bf9615c4",
+    "calibration.jsonl": "4e569625d97865777da92167b8fbf6fabb4ab7adf55baa5d676c81ce8dd95244",
+    "screening.jsonl": "04afb4bf9e23d5e1788822c78b9363b8bc6459575b35ee70675ddaf7bf6e2ff0",
+    "heldout.jsonl": "8491342fa0b0d4c6dc4a15969ab79a214a5c67cf82f0d81156b6a2164ad9e673",
+}
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":")).encode("utf-8")
+
+
+def sha256_file(path):
+    with Path(path).open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def ids_sha256(ids):
+    return hashlib.sha256(canonical(list(ids))).hexdigest()
+
+
+def software_identity():
+    versions = {}
+    for name in ("transformers", "tiktoken", "tokenizers", "torch", "safetensors", "tokenicer"):
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            versions[name] = None
+    return dict(packages=versions, python=sys.version)
+
+
+@lru_cache(maxsize=1)
+def checkpoint_io():
+    """Load the pinned lightweight file helper without model/GPU imports."""
+    path = Path(__file__).resolve().parents[1] / "third_party/gptqmodel/gptqmodel/utils/checkpoint_io.py"
+    spec = importlib.util.spec_from_file_location("_cuteafd_checkpoint_io", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def fsync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def atomic_json(path, value):
+    """Durably replace ``path`` with compact, key-sorted ASCII JSON and a trailing newline."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".json-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w") as file:
+            file.write(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+        fsync_directory(path.parent)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _read_agentic_panel(root, payload_sha256):
+    """Validate the agentic files' bytes, ordered row provenance and split separation."""
+    root = Path(root)
+    for name, expected in payload_sha256.items():
+        if sha256_file(root / name) != expected:
+            raise ValueError(f"dataset hash differs: {name}")
+    provenance = json.loads((root / "manifest.json").read_text())
+    checksums = dict(line.split(maxsplit=1)[::-1]
+                     for line in (root / "SHA256SUMS").read_text().splitlines())
+    rows = {}
+    for split in SPLITS:
+        name = split + ".jsonl"
+        if checksums[name] != V1_PAYLOAD_SHA256[name]:
+            raise ValueError(f"dataset checksum declaration differs: {split}")
+        expected = provenance["splits"][split]
+        rows[split] = [json.loads(line) for line in (root / name).read_text().splitlines()]
+        _validate_rows(rows[split], expected)
+    calibration = provenance["splits"]["calibration"]["records"]
+    heldout = provenance["splits"]["heldout"]["records"]
+    screening = provenance["splits"]["screening"]["records"]
+    if ({r["group"] for r in calibration} & {r["group"] for r in heldout}
+            or {r["prompt_sha256"] for r in calibration} & {r["prompt_sha256"] for r in heldout}
+            or not {r["source_identity"] for r in screening} <= {r["source_identity"] for r in calibration}):
+        raise ValueError("dataset split separation differs")
+    return rows, provenance
+
+
+def _validate_rows(rows, provenance):
+    if len(rows) != provenance["summary"]["records"] or len(rows) != len(provenance["records"]):
+        raise ValueError("dataset row count differs")
+    seen = set()
+    for row, original in zip(rows, provenance["records"], strict=True):
+        if (not isinstance(row.get("id"), str) or row["id"] in seen
+                or not isinstance(row.get("prompt"), str)
+                or row["id"] != original["id"]
+                or hashlib.sha256(row["prompt"].encode()).hexdigest() != original["prompt_sha256"]):
+            raise ValueError("dataset row identity or prompt hash differs")
+        seen.add(row["id"])
+
+
+def _tokenize_agentic_rows(rows, tokenizer, *, chat_kwargs):
+    """Render each prompt with the checkpoint's own chat template; attest IDs and text separately."""
+    flat, offsets, records = array("q"), [0], []
+    stream = hashlib.sha256()
+    vocabulary_size = len(tokenizer)
+    for row in rows:
+        messages = [dict(role="user", content=row["prompt"])]
+        ids = tokenizer.apply_chat_template(messages, **chat_kwargs)
+        rendered = tokenizer.apply_chat_template(messages, **{**chat_kwargs, "tokenize": False})
+        if (not isinstance(ids, list) or not ids
+                or any(type(token) is not int or not 0 <= token < vocabulary_size for token in ids)):
+            raise ValueError(f"invalid tokenizer output: {row['id']}")
+        if not isinstance(rendered, str):
+            raise ValueError("tokenizer did not render a string")
+        flat.extend(ids)
+        offsets.append(len(flat))
+        records.append(dict(id=row["id"], tokens=len(ids),
+                            prompt_sha256=hashlib.sha256(row["prompt"].encode()).hexdigest(),
+                            rendered_sha256=hashlib.sha256(rendered.encode()).hexdigest(),
+                            input_ids_sha256=ids_sha256(ids)))
+        stream.update(canonical(dict(id=row["id"], input_ids=ids)) + b"\n")
+    if not records:
+        raise ValueError("empty tokenized split")
+    return flat, offsets, dict(records=records, count=len(records), tokens=len(flat),
+                              shortest=min(r["tokens"] for r in records),
+                              longest=max(r["tokens"] for r in records),
+                              token_stream_sha256=stream.hexdigest())
 
 
 def panel_pin(revision: str | None = None) -> PanelPin:
@@ -546,10 +677,10 @@ def read_panel(
     )
     if any(name not in hashes for name in base_names):
         raise ValueError("panel SHA256SUMS missing expected base files")
-    if any(hashes[name] != v1_panel.PAYLOAD_SHA256[name] for name in ("manifest.json", *(s + ".jsonl" for s in SPLITS))):
+    if any(hashes[name] != V1_PAYLOAD_SHA256[name] for name in ("manifest.json", *(s + ".jsonl" for s in SPLITS))):
         raise ValueError("panel agentic provenance differs from the released v1 panel")
 
-    agentic_rows, agentic_prov = v1_panel.read_panel(root, payload_sha256={n: hashes[n] for n in base_names})
+    agentic_rows, agentic_prov = _read_agentic_panel(root, {n: hashes[n] for n in base_names})
     lc_rows = lc_manifest = None
     if "long_context" in resolved:
         lc_rows, lc_manifest = read_long_context_component(root, hashes=hashes, agentic_provenance=agentic_prov)
@@ -675,7 +806,7 @@ def prepare_panel_corpus(
         for split in SPLITS:
             ids, offsets, report = array("q"), [0], dict(records=[], count=0, tokens=0, shortest=0, longest=0, token_stream_sha256="")
             if "agentic" in active:
-                ids, offsets, report = v1_panel.tokenize_rows(panel["agentic_rows"][split], tokenizer, chat_kwargs=dict(chat_kwargs))
+                ids, offsets, report = _tokenize_agentic_rows(panel["agentic_rows"][split], tokenizer, chat_kwargs=dict(chat_kwargs))
                 for r in report["records"]:
                     r["component"] = "agentic"
                 if split == "calibration":

@@ -53,7 +53,9 @@ There is no separate scale-only preload. `ENGRAM_WARM` warms the whole mapped ta
   `main_proj`) with the full native seven-position block. The shared `history`
   policy chooses verified lengths from per-position acceptance history; the
   calibrated head only skips an explore below 0.3. No draft cost model.
-- KV format: compressed MLA latent in FP8 32x32 blocks. Prefix cache: the
+- KV format: native FP4 (E2M1 + E4M3 scale per 16 coordinates, 288 B/row) for
+  compressed MLA source KV, and FP8 (E4M3 + UE8M0 scale per 32 coordinates,
+  528 B/row) for 128-token sliding-window and dSpark rings. Prefix cache: the
   shared engine cache (`ReuseRule::V41`: exact ancestors, official bounded
   replay for partial divergence, ranked by rows left to compute; see `PREFIX_PARTIAL`); shared
   FP4 source pages, a mark holding the window rings, odd compressor carry,

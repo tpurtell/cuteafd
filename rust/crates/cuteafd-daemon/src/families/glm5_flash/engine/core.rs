@@ -155,17 +155,15 @@ impl<'a> Rank<'a> {
         Ok(out)
     }
 
-    pub(super) fn live_decode_requirements(&self) -> LiveDecodeRequirements {
+    pub(super) fn live_decode_requirements(&self, decode_rows: usize) -> LiveDecodeRequirements {
         let mut ineligible = Vec::new();
         let mut missing = Vec::new();
         for projection in self.projections.values() {
-            match classify_trellis_live_requirement(
-                projection.program.has_fused_live(),
-                projection.program.policy(),
-            ) {
-                Some(LiveRequirement::Missing(program)) => missing.push(program),
-                Some(LiveRequirement::Ineligible(reason)) => ineligible.push(reason),
-                None => {}
+            for requirement in classify_trellis_live_requirements(&projection.program, decode_rows) {
+                match requirement {
+                    LiveRequirement::Missing(program) => missing.push(program),
+                    LiveRequirement::Ineligible(reason) => ineligible.push(reason),
+                }
             }
         }
         LiveDecodeRequirements { ineligible, missing }
@@ -178,26 +176,43 @@ pub(super) enum LiveRequirement {
     Ineligible(String),
 }
 
-/// Classifies a bound dense-trellis projection for zero-waste `*d_live_rows` bucket admission.
-/// Returns `None` when a fused `*_live` program is loaded, `Some(LiveRequirement::Missing(name))`
-/// when a fused K8 `*_live` program is declared by policy but absent from the package, and
-/// `Some(LiveRequirement::Ineligible(reason))` when the projection is not fused K8 (for example
-/// K6 or non-fused K8).
-pub(super) fn classify_trellis_live_requirement(
-    has_fused_live: bool,
-    policy: &cuteafd_ffi::dense_trellis::DenseTrellisPolicy,
-) -> Option<LiveRequirement> {
-    if has_fused_live {
-        return None;
-    }
-    if let Some(name) = policy.fused_program_for(TrellisDType::Bf16) {
-        Some(LiveRequirement::Missing(format!("{name}_live")))
-    } else {
-        Some(LiveRequirement::Ineligible(format!(
+/// Classifies a bound dense-trellis projection for zero-waste `*d_live_rows` bucket admission
+/// up to `decode_rows`.
+///
+/// - Non-fused projections (for example K6 or non-fused K8) return `Ineligible` with an honest
+///   reason instead of a fabricated `*_live` program name.
+/// - Fused K8 projections require their fused `*_live` twin covering `decode_rows`.
+/// - K-split (`side == 2`) fused K8 projections also execute `core_reduce()` ->
+///   `Projection::reduced_live()` -> `DenseTrellisDispatch::reduce_output_live()` inside
+///   bucketed decode capture, so they independently require the standalone
+///   `trellis_output_*_live` twin covering `decode_rows` (#571).
+pub(super) fn classify_trellis_live_requirements(
+    program: &cuteafd_ffi::dense_trellis::DenseTrellisDispatch<'_>,
+    decode_rows: usize,
+) -> Vec<LiveRequirement> {
+    let policy = program.policy();
+    let Some(fused_name) = policy.fused_program_for(TrellisDType::Bf16) else {
+        return vec![LiveRequirement::Ineligible(format!(
             "{}: no fused K8 *_live trellis (K{} projection)",
             policy.shape, policy.bits
-        )))
+        ))];
+    };
+    let mut requirements = Vec::new();
+    if !program.fused_live_covers(decode_rows) {
+        let live_name = cuteafd_ffi::live_program_name(fused_name);
+        match program.fused_live_max_rows() {
+            Some(cap) if cap < decode_rows => requirements.push(LiveRequirement::Missing(format!(
+                "{live_name} (capacity {cap} below required bucket {decode_rows})"
+            ))),
+            _ => requirements.push(LiveRequirement::Missing(live_name)),
+        }
     }
+    if policy.side == 2 {
+        for missing_out in program.missing_output_live_for(decode_rows) {
+            requirements.push(LiveRequirement::Missing(missing_out));
+        }
+    }
+    requirements
 }
 
 impl<'a> GlmfEngine<'a> {
@@ -340,8 +355,8 @@ impl<'a> GlmfEngine<'a> {
         let slot = w.core.as_ref().context("Flash K6 row slot not admitted")?;
         let step_header = self.active_step_header(rank);
         if step_header.is_some() {
-            ensure!(projection.program.has_fused_live(),
-                "bucketed decode capture requires a fused *_live trellis program for {name}");
+            ensure!(projection.program.fused_live_covers(rows),
+                "bucketed decode capture requires a fused *_live trellis program covering {rows} rows for {name}");
         }
         // FITQ A8 prefill: chosen by phase (the prefill program capacity), never by row count;
         // decode, verify and live graphs keep the exact route.
@@ -897,37 +912,393 @@ mod tests {
 
         // K6 projection: reports honest ineligibility reason, NOT made-up dense_trellis_k6_*_live.
         let k6 = Projection::load_geometry_bits(&programs, k, n, side, 6, "mcg", rows, TrellisDType::Bf16)?;
-        let Some(LiveRequirement::Ineligible(k6_reason)) = classify_trellis_live_requirement(
-            k6.program.has_fused_live(), k6.program.policy(),
-        ) else {
-            panic!("expected K6 projection to be ineligible");
-        };
-        assert_eq!(k6_reason, "glmf_live_k6: no fused K8 *_live trellis (K6 projection)");
-        assert!(!k6_reason.contains("dense_trellis_k6_"));
+        assert_eq!(
+            classify_trellis_live_requirements(&k6.program, 64),
+            vec![LiveRequirement::Ineligible("glmf_live_k6: no fused K8 *_live trellis (K6 projection)".into())]
+        );
 
         // Non-fused K8 projection: reports honest ineligibility reason, NOT made-up program name.
         let k8_unfused = Projection::load_geometry_bits(&programs, k, n + 128, side, 8, "mcg", rows, TrellisDType::Bf16)?;
-        let Some(LiveRequirement::Ineligible(k8_unfused_reason)) = classify_trellis_live_requirement(
-            k8_unfused.program.has_fused_live(), k8_unfused.program.policy(),
-        ) else {
-            panic!("expected non-fused K8 projection to be ineligible");
-        };
-        assert_eq!(k8_unfused_reason, "glmf_live_k8_unfused: no fused K8 *_live trellis (K8 projection)");
-        assert!(!k8_unfused_reason.contains("dense_trellis_k6_"));
+        assert_eq!(
+            classify_trellis_live_requirements(&k8_unfused.program, 64),
+            vec![LiveRequirement::Ineligible("glmf_live_k8_unfused: no fused K8 *_live trellis (K8 projection)".into())]
+        );
 
         // Fused K8 projection missing *_live: reports exact missing fused *_live program name.
         let k8_missing = Projection::load_geometry_bits(&programs, k, n + 256, side, 8, "mul1", rows, TrellisDType::Bf16)?;
-        let k8_missing_req = classify_trellis_live_requirement(
-            k8_missing.program.has_fused_live(), k8_missing.program.policy());
         assert_eq!(
-            k8_missing_req,
-            Some(LiveRequirement::Missing("dense_trellis_k6_fused_k8_missing_live".into()))
+            classify_trellis_live_requirements(&k8_missing.program, 64),
+            vec![LiveRequirement::Missing("dense_trellis_k6_fused_k8_missing_live".into())]
         );
 
-        // Fused K8 projection with *_live present: eligible (None).
+        // Fused K8 side=1 projection with *_live present: eligible without output_live.
         let k8_present = Projection::load_geometry_bits(&programs, k, n + 384, side, 8, "mul1", rows, TrellisDType::Bf16)?;
-        assert_eq!(classify_trellis_live_requirement(
-            k8_present.program.has_fused_live(), k8_present.program.policy()), None);
+        assert!(classify_trellis_live_requirements(&k8_present.program, 64).is_empty());
+        // Narrow fused_live (cap 64) requested at wide decode_rows=128 reports capacity shortfall.
+        assert_eq!(
+            classify_trellis_live_requirements(&k8_present.program, 128),
+            vec![LiveRequirement::Missing(
+                "dense_trellis_k6_fused_k8_present_live (capacity 64 below required bucket 128)".into()
+            )]
+        );
+        Ok(())
+    }
+
+    /// Regression test for #571 (GLM Flash 2x RTX TP2 first-decode failure after #554 Phase 1):
+    /// - 1x RTX (`side == 1`) fused K8 runs `fused_local_live` (egress is fused) and admits
+    ///   bucketed decode even when `trellis_output_*_live` is absent.
+    /// - 2x RTX TP2 (`side == 2`) fused K8 runs `fused_raw_live` followed by `core_reduce()` ->
+    ///   `Projection::reduced_live()` -> `DenseTrellisDispatch::reduce_output_live()`, which
+    ///   requires `trellis_output_*_live` with capacity >= `decode_rows`.
+    ///   When `trellis_output_*_live` is absent (or undersized), admission MUST report it missing
+    ///   so `DECODE_GRAPH_BUCKETS=auto` cleanly stays exact-row and `on` fails closed at startup,
+    ///   rather than activating buckets and failing on the first decode step.
+    #[test]
+    fn tp2_fused_k8_requires_output_live_and_1x_fused_k8_does_not() -> Result<()> {
+        use crate::shared::decode_graph::{
+            check_bucket_thresholds, resolve_decode_graph_buckets, zero_waste_row_buckets,
+            DecodeGraphBuckets, LiveDecodeRequirements,
+        };
+        use cuteafd_loader::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+        use serde_json::json;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+
+        let (k, n, max_rows, default_fused_cap) = (128usize, 256usize, 128usize, 129usize);
+
+        let ptrs = |names: &[&str]| names.iter().map(|p| json!({"name": p})).collect::<Vec<_>>();
+        let build_manifest = |with_fused_live: bool, unfused_cap: usize, output_live_cap: Option<usize>, fused_cap: usize| -> Result<Vec<serde_json::Value>> {
+            let fused_scratch = cuteafd_ffi::dense_trellis::fused_scratch_bytes(fused_cap, k, n)?;
+            let mut entries = Vec::new();
+            let mut policies = Vec::new();
+            let out_stem = format!("trellis_output_n{n}_bf16");
+            let in_stem = format!("trellis_input_k{k}_bf16");
+            entries.push(json!({
+                "name": format!("dense_trellis_k6_{in_stem}"), "capacity_rows": unfused_cap,
+                "geometry": {"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": unfused_cap},
+                "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales"]),
+                "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+            }));
+            entries.push(json!({
+                "name": format!("dense_trellis_k6_{out_stem}"), "capacity_rows": unfused_cap,
+                "geometry": {"features": n, "output_dtype": "bf16", "max_rows": unfused_cap},
+                "pointers": ptrs(&["input", "svh", "output"]),
+                "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+            }));
+            if let Some(live_cap) = output_live_cap {
+                entries.push(json!({
+                    "name": format!("dense_trellis_k6_{out_stem}_live"), "capacity_rows": live_cap,
+                    "geometry": {"features": n, "output_dtype": "bf16", "max_rows": live_cap, "live_rows": true},
+                    "pointers": ptrs(&["input", "svh", "output", "live_rows_ptr"]),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {},
+                }));
+            }
+            for (side, shape) in [(1usize, "glmf_kda_o"), (2usize, "glmf_kda_o_tp2")] {
+                for book in ["mul1", Exl3Codebook::Fitq.native_name(8)] {
+                    let core_stem = format!("trellis_{shape}_{book}_k8");
+                    let fused_stem = format!("{core_stem}_fused");
+                    policies.push(json!({
+                        "shape": shape, "input_features": k, "output_features": n,
+                        "sharded_side": side, "bits": 8, "codebook": book,
+                        "native_input": in_stem, "native_program": core_stem,
+                        "output_program": out_stem, "fused_program": fused_stem,
+                    }));
+                    entries.push(json!({
+                        "name": format!("dense_trellis_k6_{core_stem}"), "capacity_rows": unfused_cap,
+                        "geometry": {
+                            "abi_version": 1, "input_features": k, "output_features": n, "bits": 8,
+                            "codebook": book, "sharded_side": side, "rotation_count": 1, "max_rows": unfused_cap,
+                            "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4,
+                        },
+                        "pointers": ptrs(&["rotated_inputs", "payload", "input_block_scales", "partial", "output"]),
+                        "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                        "scratch_bytes_at_capacity": {"partial": unfused_cap * n * 4},
+                    }));
+                    let fused_odt = if side == 2 { "raw_f32" } else { "bf16" };
+                    let fused_ptrs: &[&str] = if side == 2 {
+                        &["x", "payload", "suh", "scratch", "output"]
+                    } else {
+                        &["x", "payload", "suh", "svh", "scratch", "output"]
+                    };
+                    let fused_geom = json!({
+                        "abi_version": 1, "fused_transform": true,
+                        "input_features": k, "output_features": n, "bits": 8,
+                        "codebook": book, "sharded_side": side, "max_rows": fused_cap,
+                        "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16",
+                        "output_dtype": fused_odt, "ctas_per_sm": 4, "exact_row_cap": fused_cap,
+                        "decode_route_thresholds": [],
+                    });
+                    entries.push(json!({
+                        "name": format!("dense_trellis_k6_{fused_stem}"), "capacity_rows": fused_cap,
+                        "geometry": fused_geom,
+                        "pointers": fused_ptrs.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                        "scalars": [{"type": "int32"}, {"type": "int32"}],
+                        "scratch_bytes_at_capacity": {"scratch": fused_scratch},
+                    }));
+                    if with_fused_live {
+                        let mut live_ptrs: Vec<&str> = fused_ptrs.to_vec();
+                        live_ptrs.push("live_rows_ptr");
+                        let mut live_geom = fused_geom.clone();
+                        live_geom["live_rows"] = json!(true);
+                        entries.push(json!({
+                            "name": format!("dense_trellis_k6_{fused_stem}_live"), "capacity_rows": fused_cap,
+                            "geometry": live_geom,
+                            "pointers": live_ptrs.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                            "scalars": [{"type": "int32"}, {"type": "int32"}],
+                            "scratch_bytes_at_capacity": {"scratch": fused_scratch},
+                        }));
+                    }
+                }
+            }
+            Ok(vec![json!({
+                "families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": policies}},
+                "programs": entries,
+            })])
+        };
+
+        const READY: u32 = 2.0f32.to_bits();
+        static LIVE_ADD_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        unsafe extern "C" fn spy_bf16_f32_add_live(
+            _a: *const u16, _b: *const u16, dst: *mut f32, _rows: u32, _width: u32,
+            _sms: i32, _live_rows_ptr: *const u32, _stream: *mut std::ffi::c_void,
+        ) -> i32 {
+            LIVE_ADD_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // SAFETY: caller validated `dst` holds at least `rows * width` f32 elements.
+            unsafe { *dst = f32::from_bits(READY); }
+            0
+        }
+
+        let load_programs_with_caps = |with_fused_live: bool, unfused_cap: usize, output_live_cap: Option<usize>, fused_cap: usize| -> Result<cuteafd_ffi::programs::Programs<'_>> {
+            let manifest_val = build_manifest(with_fused_live, unfused_cap, output_live_cap, fused_cap)?.pop().unwrap();
+            let entries = manifest_val["programs"].as_array().unwrap();
+            fixture.register_programs(&library, entries)?;
+            for (idx, entry) in entries.iter().enumerate() {
+                let name = entry["name"].as_str().unwrap_or("");
+                let tag = if name.contains("trellis_output_") && name.ends_with("_live") {
+                    b'O'
+                } else if name.contains("trellis_output_") && !name.contains("_live") {
+                    b'o'
+                } else if name.ends_with("_fused_live") {
+                    b'F'
+                } else {
+                    b'x'
+                };
+                fixture.register_reply(&library, idx as u32, READY, tag)?;
+            }
+            library.programs()?.with_manifest_value(manifest_val)
+        };
+        let load_programs = |with_fused_live: bool, with_output_live: bool| -> Result<cuteafd_ffi::programs::Programs<'_>> {
+            load_programs_with_caps(with_fused_live, 4096, with_output_live.then_some(4096), default_fused_cap)
+        };
+
+        let req_of = |proj: &Projection<'_>, decode_rows: usize| -> LiveDecodeRequirements {
+            let mut ineligible = Vec::new();
+            let mut missing = Vec::new();
+            for req in classify_trellis_live_requirements(&proj.program, decode_rows) {
+                match req {
+                    LiveRequirement::Missing(m) => missing.push(m),
+                    LiveRequirement::Ineligible(i) => ineligible.push(i),
+                }
+            }
+            LiveDecodeRequirements { ineligible, missing }
+        };
+
+        let aligned64 = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds(64));
+        let buckets64 = zero_waste_row_buckets(64);
+        let mut add = library.bf16_f32_add()?;
+        add.with_live_for_test(spy_bf16_f32_add_live);
+        let clear = |b: cuteafd_ffi::CuteafdDeviceBuffer| cuteafd_ffi::CuteafdDeviceBuffer { flags: 0, ..b };
+        let header_alloc = Allocation::new(device, 16, crate::shared::memory::TEST)?;
+        let step_header = cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(clear(header_alloc.buffer))?;
+        let rank0 = Allocation::new(device, 64 * n * 2, crate::shared::memory::TEST)?;
+        let rank1 = Allocation::new(device, 64 * n * 2, crate::shared::memory::TEST)?;
+        let reduced = Allocation::new(device, 64 * n * 4, crate::shared::memory::TEST)?;
+        let output = Allocation::new(device, 64 * n * 2, crate::shared::memory::TEST)?;
+        let input = Allocation::new(device, 64 * k * 2, crate::shared::memory::TEST)?;
+        // 1.0bf16 + 1.0bf16 = 2.0f32 (bits == READY) so exact C++ bf16_f32_add_async satisfies fixture readiness.
+        device.run(|| library.copy_h2d(rank0.buffer, &0x3f80u16.to_ne_bytes()))?;
+        device.run(|| library.copy_h2d(rank1.buffer, &0x3f80u16.to_ne_bytes()))?;
+        device.run(|| library.copy_h2d(input.buffer, &READY.to_ne_bytes()))?;
+        let dispatch_events = |since: usize| -> Result<String> {
+            Ok(fixture.events()?[since..].chars().filter(|c| matches!(c, 'F' | 'O' | 'o')).collect())
+        };
+
+        let make_weights = |side: TrellisSide, book: Exl3Codebook| -> Result<(CoreWeights<'_>, (u64, u64, u64))> {
+            let tail = if book == Exl3Codebook::Fitq { 2 * n } else { 0 };
+            let mut weights = CoreWeights {
+                payload: Allocation::new(device, n * k + tail, crate::shared::memory::TEST)?,
+                suh: Allocation::new(device, k * 2, crate::shared::memory::TEST)?,
+                svh: Allocation::new(device, n * 2, crate::shared::memory::TEST)?,
+                shape: [n, k], side, bits: 8, codebook: book,
+            };
+            let saved = (weights.payload.buffer.flags, weights.suh.buffer.flags, weights.svh.buffer.flags);
+            weights.payload.buffer.flags = 0;
+            weights.suh.buffer.flags = 0;
+            weights.svh.buffer.flags = 0;
+            Ok((weights, saved))
+        };
+        let restore_weights = |weights: &mut CoreWeights<'_>, saved: (u64, u64, u64)| {
+            (weights.payload.buffer.flags, weights.suh.buffer.flags, weights.svh.buffer.flags) = saved;
+        };
+
+        // Case 1 (#571 exact repro): fused_live present, trellis_output_*_live ABSENT.
+        let progs_no_out = load_programs(true, false)?;
+        for book in [Exl3Codebook::Mul1, Exl3Codebook::Fitq] {
+            let book_name = book.native_name(8);
+            // 1x RTX (side=1): fused_local_live does not need output_live -> buckets active & local_live runs.
+            let tp1 = Projection::load_geometry_bits(&progs_no_out, k, n, 1, 8, book_name, max_rows, TrellisDType::Bf16)?;
+            assert!(classify_trellis_live_requirements(&tp1.program, 64).is_empty(), "{book_name} tp1@64");
+            assert!(classify_trellis_live_requirements(&tp1.program, 128).is_empty(), "{book_name} tp1@128");
+            assert!(resolve_decode_graph_buckets(
+                "glm5_flash", DecodeGraphBuckets::Auto, true, buckets64, || req_of(&tp1, 64), aligned64
+            )?);
+            let (mut tp1_w, tp1_saved) = make_weights(TrellisSide::Output, book)?;
+            let mut tp1_scratch = ProjectionLayout::new(&tp1.program, max_rows)?.allocate(device, crate::shared::memory::TEST)?;
+            for buf in tp1_scratch.buffers.values_mut() {
+                buf.flags = 0;
+            }
+            let before_ev = fixture.events()?.len();
+            tp1.local_live(8, clear(input.buffer), &tp1_w, &tp1_scratch, clear(output.buffer), Some(step_header), std::ptr::null_mut())?;
+            assert_eq!(dispatch_events(before_ev)?, "F", "{book_name} 1x local_live must launch fused_live");
+            restore_weights(&mut tp1_w, tp1_saved);
+
+            // 2x RTX TP2 (side=2): missing output_live MUST be reported at admission so Auto stays exact-row
+            // and On fails closed at startup (never activating buckets to crash on first decode step rows=8).
+            let tp2 = Projection::load_geometry_bits(&progs_no_out, k, n, 2, 8, book_name, max_rows, TrellisDType::Bf16)?;
+            let expected_out_live = format!("dense_trellis_k6_trellis_output_n{n}_bf16_live");
+            assert_eq!(
+                classify_trellis_live_requirements(&tp2.program, 64),
+                vec![LiveRequirement::Missing(expected_out_live.clone())],
+                "{book_name} tp2 must require output_live"
+            );
+            assert!(
+                !resolve_decode_graph_buckets(
+                    "glm5_flash", DecodeGraphBuckets::Auto, true, buckets64, || req_of(&tp2, 64), aligned64
+                )?,
+                "{book_name} tp2 Auto must disable buckets when output_live is absent"
+            );
+            let err = resolve_decode_graph_buckets(
+                "glm5_flash", DecodeGraphBuckets::On, true, buckets64, || req_of(&tp2, 64), aligned64
+            ).unwrap_err();
+            assert!(err.to_string().contains(&expected_out_live), "{book_name}: {err:#}");
+
+            // Prove exact runtime behavior: live reduced_live(Some(header)) at rows=8 fails closed with
+            // the exact #571 error and zero launches, while exact-row fallback reduced_live(None) launches exact egress.
+            let (mut tp2_w, tp2_saved) = make_weights(TrellisSide::Input, book)?;
+            let before_add = LIVE_ADD_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+            let before_ev = fixture.events()?.len();
+            let live_err = tp2.reduced_live(
+                &add, 8, clear(rank0.buffer), clear(rank1.buffer), clear(reduced.buffer), &tp2_w, clear(output.buffer),
+                Some(step_header), std::ptr::null_mut(),
+            ).unwrap_err();
+            assert!(live_err.to_string().contains("trellis output _live twin unavailable"), "{live_err:#}");
+            assert_eq!(LIVE_ADD_CALLS.load(std::sync::atomic::Ordering::SeqCst), before_add);
+            assert_eq!(dispatch_events(before_ev)?, "");
+            let before_ev = fixture.events()?.len();
+            tp2.reduced_live(
+                &add, 8, clear(rank0.buffer), clear(rank1.buffer), clear(reduced.buffer), &tp2_w, clear(output.buffer),
+                None, std::ptr::null_mut(),
+            )?;
+            assert_eq!(dispatch_events(before_ev)?, "o", "{book_name} exact reduced_live(None) must launch exact output");
+            restore_weights(&mut tp2_w, tp2_saved);
+        }
+
+        // Case 2: BOTH fused_live AND trellis_output_*_live missing -> both reported for side=2.
+        let progs_neither = load_programs(false, false)?;
+        let tp2_neither = Projection::load_geometry_bits(&progs_neither, k, n, 2, 8, "mul1", max_rows, TrellisDType::Bf16)?;
+        assert_eq!(
+            classify_trellis_live_requirements(&tp2_neither.program, 64),
+            vec![
+                LiveRequirement::Missing("dense_trellis_k6_trellis_glmf_kda_o_tp2_mul1_k8_fused_live".into()),
+                LiveRequirement::Missing(format!("dense_trellis_k6_trellis_output_n{n}_bf16_live")),
+            ]
+        );
+
+        // Case 3a: Real manifest with matched exact+live output capacity 64 loaded through the
+        // production loader (`Projection::load_geometry_bits` -> `load_unfused_live`) using the
+        // canonical `trellis_output_*_live` name: admits buckets at 64, falls back to exact-row
+        // (`Auto`) and fails closed (`On`) at 128 with explicit capacity shortfall.
+        let aligned128 = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds(128));
+        let buckets128 = zero_waste_row_buckets(128);
+        let progs_cap64 = load_programs_with_caps(true, 64, Some(64), 64)?;
+        let tp2_cap64 = Projection::load_geometry_bits(&progs_cap64, k, n, 2, 8, "mul1", 64, TrellisDType::Bf16)?;
+        assert!(tp2_cap64.program.has_output_live() && tp2_cap64.program.output_live_covers(64));
+        assert!(classify_trellis_live_requirements(&tp2_cap64.program, 64).is_empty());
+        assert!(resolve_decode_graph_buckets(
+            "glm5_flash", DecodeGraphBuckets::Auto, true, buckets64, || req_of(&tp2_cap64, 64), aligned64
+        )?);
+        assert!(!tp2_cap64.program.output_live_covers(128));
+        assert_eq!(
+            classify_trellis_live_requirements(&tp2_cap64.program, 128),
+            vec![
+                LiveRequirement::Missing(
+                    "dense_trellis_k6_trellis_glmf_kda_o_tp2_mul1_k8_fused_live (capacity 64 below required bucket 128)".into()
+                ),
+                LiveRequirement::Missing(format!(
+                    "dense_trellis_k6_trellis_output_n{n}_bf16_live (capacity 64 below required bucket 128)"
+                )),
+            ]
+        );
+        assert!(!resolve_decode_graph_buckets(
+            "glm5_flash", DecodeGraphBuckets::Auto, true, buckets128, || req_of(&tp2_cap64, 128), aligned128
+        )?);
+        let err_cap64 = resolve_decode_graph_buckets(
+            "glm5_flash", DecodeGraphBuckets::On, true, buckets128, || req_of(&tp2_cap64, 128), aligned128
+        ).unwrap_err();
+        assert!(
+            err_cap64.to_string().contains(&format!(
+                "dense_trellis_k6_trellis_output_n{n}_bf16_live (capacity 64 below required bucket 128)"
+            )),
+            "{err_cap64:#}"
+        );
+
+        // Case 3b: Mismatched canonical `trellis_output_*_live` capacity (64 vs exact 4096) fails
+        // closed at load time inside `load_unfused_live` (`validate_live_twin`).
+        let progs_mismatched = load_programs_with_caps(true, 4096, Some(64), default_fused_cap)?;
+        let load_err = match Projection::load_geometry_bits(&progs_mismatched, k, n, 2, 8, "mul1", max_rows, TrellisDType::Bf16) {
+            Ok(_) => anyhow::bail!("expected mismatched output_live capacity to fail closed at load"),
+            Err(err) => err,
+        };
+        assert!(load_err.to_string().contains("capacity differs from"), "{load_err:#}");
+
+        // Case 4: BOTH fused_live (cap 129) AND trellis_output_*_live (cap 4096) present ->
+        // 2x RTX TP2 admits buckets (Auto and On) and executes reduced_live at rows=8 and rows=64!
+        let progs_full = load_programs(true, true)?;
+        for book in [Exl3Codebook::Mul1, Exl3Codebook::Fitq] {
+            let book_name = book.native_name(8);
+            let tp2_full = Projection::load_geometry_bits(&progs_full, k, n, 2, 8, book_name, max_rows, TrellisDType::Bf16)?;
+            assert!(classify_trellis_live_requirements(&tp2_full.program, 64).is_empty(), "{book_name} full@64");
+            assert!(classify_trellis_live_requirements(&tp2_full.program, 128).is_empty(), "{book_name} full@128");
+            // Zero rows and rows exceeding the projection limit fail closed even when output_live capacity is 4096.
+            assert!(!tp2_full.program.output_live_covers(0) && !tp2_full.program.missing_output_live_for(0).is_empty());
+            assert!(!tp2_full.program.output_live_covers(max_rows + 1) && !tp2_full.program.missing_output_live_for(max_rows + 1).is_empty());
+            assert!(!classify_trellis_live_requirements(&tp2_full.program, max_rows + 1).is_empty());
+            assert!(resolve_decode_graph_buckets(
+                "glm5_flash", DecodeGraphBuckets::Auto, true, buckets64, || req_of(&tp2_full, 64), aligned64
+            )?);
+            assert!(resolve_decode_graph_buckets(
+                "glm5_flash", DecodeGraphBuckets::On, true, buckets64, || req_of(&tp2_full, 64), aligned64
+            )?);
+            let (mut tp2_w, tp2_saved) = make_weights(TrellisSide::Input, book)?;
+            for rows in [8usize, 64] {
+                let before_add = LIVE_ADD_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+                let before_ev = fixture.events()?.len();
+                tp2_full.reduced_live(
+                    &add, rows, clear(rank0.buffer), clear(rank1.buffer), clear(reduced.buffer), &tp2_w, clear(output.buffer),
+                    Some(step_header), std::ptr::null_mut(),
+                )?;
+                assert_eq!(LIVE_ADD_CALLS.load(std::sync::atomic::Ordering::SeqCst), before_add + 1);
+                assert_eq!(dispatch_events(before_ev)?, "O", "{book_name} reduced_live({rows}) must launch output_live");
+            }
+            restore_weights(&mut tp2_w, tp2_saved);
+        }
         Ok(())
     }
 }

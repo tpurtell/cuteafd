@@ -15,6 +15,13 @@ pub const ENGRAM_FP8_ROW_BYTES: usize = 100;
 pub const ENGRAM_FP8_MAX_PART_BYTES: u64 = 45_000_000_000;
 const ENGRAM_FP8_RECIPE_PREFIX: &str =
     "vendor BF16 per-row E4M3 round trip, BF16 scale held in F32, decode = BF16(F32 code*scale); reference=";
+/// Optional reply-reference sidecar (#573): per routed layer and expert, the F32 mean of the
+/// down_proj input over natural calibration rows, computed once per family from the source
+/// checkpoint. Its own stack, listed in no view index, so view fingerprints never change.
+pub const REPLY_REF_SCHEMA: &str = "cuteafd-reply-ref-v1";
+pub const REPLY_REF_FILE: &str = "reply-ref-00001-of-00001.safetensors";
+pub const REPLY_REF_METHOD: &str = "source-natural-down-input-mean-v1";
+const REPLY_REF_MARKER: &str = ".reply_ref.";
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -199,6 +206,102 @@ impl EngramFp8 {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct ReplyRefSource {
+    pub repo: String,
+    pub revision: String,
+    #[serde(flatten)]
+    extra: BTreeMap<String, IgnoredAny>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReplyRefDataset {
+    pub repo_id: String,
+    pub revision: String,
+    pub sha256sums_sha256: String,
+    #[serde(flatten)]
+    extra: BTreeMap<String, IgnoredAny>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReplyRefProducer {
+    pub commit: String,
+    #[serde(flatten)]
+    extra: BTreeMap<String, IgnoredAny>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReplyRefCalibration {
+    pub dataset: ReplyRefDataset,
+    pub tokens: u64,
+    pub method: String,
+    pub producer: ReplyRefProducer,
+    #[serde(flatten)]
+    extra: BTreeMap<String, IgnoredAny>,
+}
+
+/// The `reply_ref` manifest entry. Exposed on the view; no engine path reads the sidecar yet.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReplyRef {
+    pub schema: String,
+    pub file: String,
+    pub sha256: String,
+    /// The source checkpoint the means were computed from: always the manifest's own source.
+    pub source: ReplyRefSource,
+    /// Routed decoder layers covered, ascending (MTP layers are never included).
+    pub layers: Vec<usize>,
+    pub experts: usize,
+    pub intermediate: usize,
+    pub dtype: String,
+    /// Experts with fewer natural rows take the weights-only fallback at load.
+    pub min_rows: u32,
+    pub calibration: ReplyRefCalibration,
+    #[serde(flatten)]
+    extra: BTreeMap<String, IgnoredAny>,
+}
+
+impl ReplyRef {
+    /// `(down_input_mean F32 [E, I], rows I32 [E])` tensor names of one routed layer.
+    pub fn tensor_names(layer: usize) -> (String, String) {
+        let stem = format!("model.layers.{layer}.mlp.experts.reply_ref");
+        (format!("{stem}.down_input_mean"), format!("{stem}.rows"))
+    }
+
+    pub fn covers(&self, layer: usize) -> bool { self.layers.binary_search(&layer).is_ok() }
+
+    fn validate(&self, source: &Source) -> Result<()> {
+        ensure!(self.schema == REPLY_REF_SCHEMA, "unsupported reply_ref schema {}", self.schema);
+        ensure!(self.file == REPLY_REF_FILE, "noncanonical reply_ref file name {:?}", self.file);
+        ensure!(is_digest(&self.sha256), "invalid reply_ref SHA256");
+        ensure!(self.source.repo == source.repo && self.source.revision == source.revision,
+            "reply_ref was computed from a different source checkpoint");
+        ensure!(!self.layers.is_empty() && self.layers.iter().all(|&layer| layer < 10_000)
+            && self.layers.windows(2).all(|pair| pair[0] < pair[1]),
+            "reply_ref layers must be sorted, unique and nonempty");
+        ensure!((1..=1 << 20).contains(&self.experts) && (1..=1 << 20).contains(&self.intermediate)
+            && self.min_rows > 0, "invalid reply_ref geometry");
+        ensure!(self.dtype == "F32", "reply_ref means are F32");
+        let calibration = &self.calibration;
+        ensure!(safe_text(&calibration.dataset.repo_id) && safe_text(&calibration.dataset.revision)
+            && is_digest(&calibration.dataset.sha256sums_sha256), "reply_ref requires a pinned dataset");
+        ensure!(calibration.tokens > 0, "invalid reply_ref token count");
+        ensure!(calibration.method == REPLY_REF_METHOD, "unknown reply_ref method {}", calibration.method);
+        ensure!(is_hex(&calibration.producer.commit, 40), "reply_ref producer must pin a cuteafd commit");
+        Ok(())
+    }
+
+    fn check_index(&self, weights: &BTreeMap<String, String>) -> Result<()> {
+        ensure!(weights.iter().all(|(name, shard)| *shard != self.file && !name.contains(REPLY_REF_MARKER)),
+            "reply_ref sidecar leaked into a view index");
+        Ok(())
+    }
+
+    fn has_unknown_fields(&self) -> bool {
+        !self.extra.is_empty() || !self.source.extra.is_empty() || !self.calibration.extra.is_empty()
+            || !self.calibration.dataset.extra.is_empty() || !self.calibration.producer.extra.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub(super) struct Manifest {
     schema: String,
     #[serde(default)]
@@ -211,6 +314,8 @@ pub(super) struct Manifest {
     pub(super) engram_fp8: Option<EngramFp8>,
     #[serde(default)]
     pub(super) exl3_codebook: Option<Exl3CodebookDeclaration>,
+    #[serde(default)]
+    pub(super) reply_ref: Option<ReplyRef>,
     #[serde(flatten)]
     extra: BTreeMap<String, IgnoredAny>,
 }
@@ -331,11 +436,15 @@ impl Manifest {
         if let Some(engram) = &manifest.engram_fp8 {
             engram.validate()?;
         }
+        if let Some(reply_ref) = &manifest.reply_ref {
+            reply_ref.validate(&manifest.source)?;
+        }
         if !manifest.extra.is_empty() || !manifest.source.extra.is_empty()
             || manifest.variants.iter().any(|variant| !variant.extra.is_empty())
             || manifest.exl3_codebook.as_ref().is_some_and(|c| !c.extra.is_empty())
             || manifest.engram_fp8.as_ref().is_some_and(|e| !e.extra.is_empty()
                 || e.layers.iter().any(|l| !l.extra.is_empty() || l.parts.iter().any(|p| !p.extra.is_empty())))
+            || manifest.reply_ref.as_ref().is_some_and(ReplyRef::has_unknown_fields)
         {
             tracing::debug!(path = %path.display(), fields = ?manifest.unknown_fields(),
                 "ignoring unknown MC manifest fields");
@@ -350,6 +459,7 @@ impl Manifest {
             }))
             .chain(self.exl3_codebook.iter().flat_map(|c| c.extra.keys().map(|k| format!("exl3_codebook.{k}"))))
             .chain(self.engram_fp8.iter().flat_map(|e| e.extra.keys().map(|k| format!("engram_fp8.{k}"))))
+            .chain(self.reply_ref.iter().flat_map(|r| r.extra.keys().map(|k| format!("reply_ref.{k}"))))
             .collect()
     }
     pub(super) fn select(&self, view: CoreView) -> Result<&Variant> {
@@ -362,6 +472,9 @@ impl Manifest {
         if let Some(engram) = &self.engram_fp8 {
             let core: BTreeSet<&str> = variant.core_tensors.iter().map(String::as_str).collect();
             engram.check_index(weights, &core)?;
+        }
+        if let Some(reply_ref) = &self.reply_ref {
+            reply_ref.check_index(weights)?;
         }
         Ok(())
     }
@@ -1137,6 +1250,119 @@ mod family_tests {
         bad_cb["exl3_codebook"]["multiplier"] = 1.into();
         std::fs::write(&manifest_path, serde_json::to_vec(&bad_cb)?)?;
         assert!(CheckpointView::select(dir.path(), CoreView::Original).unwrap_err().to_string().contains("codebook"));
+        Ok(())
+    }
+
+    fn reply_ref_entry() -> serde_json::Value {
+        serde_json::json!({
+            "schema": REPLY_REF_SCHEMA,
+            "file": REPLY_REF_FILE,
+            "sha256": "d".repeat(64),
+            "source": {"repo": "example/source", "revision": "0123456789abcdef0123456789abcdef01234567"},
+            "layers": [1, 2, 3],
+            "experts": 4,
+            "intermediate": 16,
+            "dtype": "F32",
+            "min_rows": 8,
+            "calibration": {
+                "dataset": {"repo_id": "wrldsuksgo2mars/agentic-quant-panel-v3",
+                            "revision": "e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99",
+                            "sha256sums_sha256": "b".repeat(64)},
+                "tokens": 1_797_832u64,
+                "method": REPLY_REF_METHOD,
+                "producer": {"commit": "e".repeat(40)}
+            }
+        })
+    }
+
+    /// Map one more shared tensor in every view index and rebind digests and fingerprints.
+    fn add_shared_entry(dir: &Path, tensor: &str, shard: &str) -> Result<serde_json::Value> {
+        let manifest_path = dir.join(MC_MANIFEST);
+        let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+        let mut shared = String::new();
+        for variant in manifest["variants"].as_array_mut().unwrap() {
+            let index_name = variant["index"].as_str().unwrap().to_owned();
+            let mut index: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(&index_name))?)?;
+            index["weight_map"][tensor] = shard.into();
+            let bytes = serde_json::to_vec(&index)?;
+            std::fs::write(dir.join(&index_name), &bytes)?;
+            variant["metadata_sha256"][&index_name] = format!("{:x}", Sha256::digest(&bytes)).into();
+            let core: BTreeSet<&str> = variant["core_tensors"].as_array().unwrap().iter()
+                .map(|v| v.as_str().unwrap()).collect();
+            let mut hash = Sha256::new();
+            let weights: BTreeMap<&str, &str> = index["weight_map"].as_object().unwrap().iter()
+                .map(|(k, v)| (k.as_str(), v.as_str().unwrap())).collect();
+            for (name, file) in weights {
+                if !core.contains(name) { hash.update(format!("{name}\0{file}\n")); }
+            }
+            shared = format!("{:x}", hash.finalize());
+            let metadata: BTreeMap<String, String> = variant["metadata_sha256"].as_object().unwrap().iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned())).collect();
+            let view: CoreView = variant["name"].as_str().unwrap().parse()?;
+            variant["fingerprint"] = variant_fingerprint(view, &shared, &metadata).into();
+        }
+        manifest["shared_inventory_sha256"] = shared.into();
+        Ok(manifest)
+    }
+
+    #[test]
+    fn reply_ref_validates_binds_to_source_and_exposes_on_all_views() -> Result<()> {
+        let dir = tests::copy_fixture();
+        let manifest_path = dir.path().join(MC_MANIFEST);
+        let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+        // Added to a published package as-is: no index, shared digest or view fingerprint changes.
+        manifest["reply_ref"] = reply_ref_entry();
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        for mode in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact, CoreView::Fp8Compact] {
+            let view = CheckpointView::select(dir.path(), mode)?;
+            let reply_ref = view.reply_ref().expect("reply_ref present");
+            assert_eq!(reply_ref.layers, [1, 2, 3]);
+            assert!(reply_ref.covers(2) && !reply_ref.covers(0));
+            assert_eq!((reply_ref.experts, reply_ref.intermediate, reply_ref.min_rows), (4, 16, 8));
+            assert_eq!(reply_ref.calibration.tokens, 1_797_832);
+            assert_eq!(reply_ref.source.repo, "example/source");
+        }
+        assert_eq!(ReplyRef::tensor_names(7),
+            ("model.layers.7.mlp.experts.reply_ref.down_input_mean".to_owned(),
+             "model.layers.7.mlp.experts.reply_ref.rows".to_owned()));
+
+        type Mutator = Box<dyn Fn(&mut serde_json::Value)>;
+        let cases: Vec<(Mutator, &str)> = vec![
+            (Box::new(|r| { r["schema"] = "cuteafd-reply-ref-v2".into(); }), "unsupported reply_ref schema"),
+            (Box::new(|r| { r["file"] = "reply-ref.safetensors".into(); }), "noncanonical reply_ref file"),
+            (Box::new(|r| { r["sha256"] = "D".repeat(64).into(); }), "invalid reply_ref SHA256"),
+            (Box::new(|r| { r["source"]["revision"] = "f".repeat(40).into(); }), "different source checkpoint"),
+            (Box::new(|r| { r["layers"] = serde_json::json!([2, 1]); }), "sorted, unique and nonempty"),
+            (Box::new(|r| { r["layers"] = serde_json::json!([]); }), "sorted, unique and nonempty"),
+            (Box::new(|r| { r["experts"] = 0.into(); }), "invalid reply_ref geometry"),
+            (Box::new(|r| { r["dtype"] = "BF16".into(); }), "reply_ref means are F32"),
+            (Box::new(|r| { r["calibration"]["method"] = "down-input-natural-mean-v1".into(); }), "unknown reply_ref method"),
+            (Box::new(|r| { r["calibration"]["dataset"]["sha256sums_sha256"] = "x".into(); }), "pinned dataset"),
+            (Box::new(|r| { r["calibration"]["tokens"] = 0.into(); }), "invalid reply_ref token count"),
+            (Box::new(|r| { r["calibration"]["producer"]["commit"] = "abc".into(); }), "pin a cuteafd commit"),
+        ];
+        for (mutate, expected) in cases {
+            let mut bad = manifest.clone();
+            mutate(&mut bad["reply_ref"]);
+            std::fs::write(&manifest_path, serde_json::to_vec(&bad)?)?;
+            let err = CheckpointView::select(dir.path(), CoreView::Original).unwrap_err();
+            assert!(err.to_string().contains(expected), "{expected}: {err:#}");
+        }
+        let mut missing = manifest.clone();
+        missing["reply_ref"].as_object_mut().unwrap().remove("min_rows");
+        std::fs::write(&manifest_path, serde_json::to_vec(&missing)?)?;
+        assert!(CheckpointView::select(dir.path(), CoreView::Original).is_err());
+
+        // A sidecar named by any view index fails closed, by shard or by tensor name.
+        for (tensor, shard) in [("model.embed_tokens.scale", REPLY_REF_FILE),
+                                ("model.layers.1.mlp.experts.reply_ref.rows", "shared.safetensors")] {
+            let fresh = tests::copy_fixture();
+            let mut leaked = add_shared_entry(fresh.path(), tensor, shard)?;
+            leaked["reply_ref"] = reply_ref_entry();
+            std::fs::write(fresh.path().join(MC_MANIFEST), serde_json::to_vec(&leaked)?)?;
+            let err = CheckpointView::select(fresh.path(), CoreView::K8Compact).unwrap_err();
+            assert!(err.to_string().contains("reply_ref sidecar leaked into a view index"), "{err:#}");
+        }
         Ok(())
     }
 

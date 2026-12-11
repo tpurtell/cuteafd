@@ -1,184 +1,168 @@
-# DeepSeek V4.1 routed EXL3 K3.25
+# Quantization
 
-The authoritative recipe, user constraints and qualification evidence are in
-[PLAN.md](PLAN.md). This directory contains our implementation; sister-project
-scripts are references, not production dependencies.
+New quants are made by **MCQ** (`quantization/mcq/`): one streaming pipeline for every family and codebook. This page is its operator page.
 
-The CPU-only NVFP4 PLE variation is documented separately in
-[FP4PLE_PLAN.md](FP4PLE_PLAN.md); it reuses the published EXL3 base weights.
-It is now public as
-[`DeepSeek-V4.1-EXL3-K3.25-FP4PLE-v1`](https://huggingface.co/wrldsuksgo2mars/DeepSeek-V4.1-EXL3-K3.25-FP4PLE-v1),
-revision `04cada4d3f38584f069e0a7debc53720832d738e`, with a complete hardlinked
-standard HF cache. No base weights were re-uploaded.
+- Writing a brief: [`docs/quantization/brief-template.md`](../docs/quantization/brief-template.md).
+- A new family: [`docs/quantization/adding-a-family.md`](../docs/quantization/adding-a-family.md). A new codebook: [`docs/quantization/adding-a-codebook.md`](../docs/quantization/adding-a-codebook.md).
+- Package format: [`docs/mc-checkpoints.md`](../docs/mc-checkpoints.md).
+- The legacy per-family pipelines and the V4.1 K3.25 tools that made the earlier published quants were deleted in #451. Each published quant's producing commit, fork pin, panel and receipts are in [`docs/quant-reproduction-pins.md`](../docs/quant-reproduction-pins.md); reproduce one from its pinned commit. What remains of them (`ergo/`, `hy4_flash/storage.py`, `kimi_k3/` storage) serves only `reply_ref.py --family ergo` until the MCQ Ergo adapter replaces it (#588).
+
+## The recipe
+
+One TOML file names everything that decides the output; nothing else is configurable. The keys are listed in the brief template (§1). Example (the GLM-5.3-Flash MC-FITQ run):
+
+```toml
+adapter = "glm5_flash"
+source = "/mnt/sparknest/hf-home/hub/models--zai-org--GLM-5.3-Flash-BF16/snapshots/a5b45eb41df6402735dedc900be14a42e8d5e538"
+codebook = "fitq"
+expert_bits = 4
+core_widths = [8, 6]
+panel_revision = "e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99"
+output = "/home/tj/Developer/cuteafd/peerswarm.state/work/scratch/<run>/full/output"
+
+[numerics]
+covariance = "fp32-products-k128-fp64-sum-fp32-storage-v1"
+host_class = "rtx"   # maxq; "gb10" on kakapo and cassowary
+```
+
+`core_widths = []` makes a plain package (routed experts in EXL3, the source's core byte for byte, no MC views).
+
+The pilot has its own recipe file, identical except `output = ".../<run>/pilot/output"`. `output` and `source` are locations and are not part of the numeric identity (`mcq/cli.py:71-74`).
+
+## Commands
+
+Every command is `python -m quantization.mcq <command> --recipe RECIPE --root RUN_ROOT`, run from the checkout root inside the dev container, as a `peerswarm job run` (below).
+
+**The pilot and the full run use different run roots and different outputs.** A run's identity includes its unit list (`mcq/cli.py:263`) and the journal refuses a root that holds another identity or file plan (`mcq/journal.py:535`); a root holds exactly one preflight receipt (`mcq/preflight.py:89`) and one corpus (`panel_corpus.py:638-639` needs a fresh directory); a receipt made with `--layers N` admits that pilot only (`mcq/cli.py:142-146`). So the full run starts again from `corpus` in its own root:
+
+```bash
+M='python3 -m quantization.mcq'
+S=/home/tj/Developer/cuteafd/peerswarm.state/work/scratch/<run>
+PANEL=/mnt/sparknest/hf-home/hub/datasets--wrldsuksgo2mars--agentic-quant-panel-v3/snapshots/e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99
+
+# Pilot: root $S/pilot, recipe output $S/pilot/output
+$M corpus    --recipe $S/pilot/recipe.toml --root $S/pilot --panel $PANEL
+$M audit     --recipe $S/pilot/recipe.toml --root $S/pilot --layers 4
+$M preflight --recipe $S/pilot/recipe.toml --root $S/pilot --layers 4
+$M run       --recipe $S/pilot/recipe.toml --root $S/pilot --layers 4 --witness
+$M verify    --recipe $S/pilot/recipe.toml --root $S/pilot --layers 4
+
+# Full run: root $S/full, recipe output $S/full/output. Its own corpus and an unscoped preflight.
+$M corpus    --recipe $S/full/recipe.toml --root $S/full --panel $PANEL
+$M audit     --recipe $S/full/recipe.toml --root $S/full
+$M preflight --recipe $S/full/recipe.toml --root $S/full
+$M run       --recipe $S/full/recipe.toml --root $S/full
+(cd $S/full/output && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum) > $S/full/output.sha256
+$M verify    --recipe $S/full/recipe.toml --root $S/full --baseline $S/full/output.sha256 \
+    [--planner <cuteafd binary> --plan-args '--layout --rtx 2 --spark-ranks 6 --workspace-manifest <PROGRAMS.json>']
+```
+
+`--layers 4` is GLM-5.3-Flash's value (layer 3 is its first routed layer). The pilot root and output stay until the pilot is reported and are removed under the run's cleanup authorization (Publishing, step 7). What each command does:
+
+| Command | What it does | Needs |
+|---|---|---|
+| `corpus --panel PANEL_SNAPSHOT` | Renders the pinned panel with the checkpoint's tokenizer into `RUN_ROOT/corpus` | CPU |
+| `audit [--layers N]` | A role for every source tensor, the planned files per stack, the working set. Reads headers only | CPU |
+| `preflight [--layers N]` | The calibration path against the vendor forward on held-out tails; writes `preflight.json` and the held-out boundaries. Never resumed: a run root holds one | GPU |
+| `run --layers N` | Pilot: the embedding and the first N layers. Writes no package metadata | GPU |
+| `run` | The full causal pass; ends with the package metadata. Repeat the same command to resume | GPU |
+| `verify [--layers N]` | Held-out bars from the packed bytes; for a complete package also the format, source bytes and the golden decode | GPU |
+| `verify --baseline SHA256FILE` | A complete package verification (status `loader-pending`) with the package inventory that `publish` checks | GPU |
+| `verify --baseline SHA256FILE --planner CUTEAFD --plan-args '...'` | The same plus the real loader on every view (status `passed`). Required before serving, optional for publishing (see Publishing) | GPU |
+| `publish OUTPUT --repo ORG/NAME --baseline SHA256FILE --root RUN_ROOT [--dry-run]` | Verified, resumable HTTP LFS upload with a receipt | network, no GPU |
+| `postpublish-inputs` | The packet and the token-free Hub audit that `mc_postpublish.py stage` takes | network, no GPU |
+
+Other `run` options: `--workers N` (expert slot workers; the default is the host class's: 1 on `gb10`, 4 on `rtx`; it does not change the output), `--witness` (records raw Hessian, route and boundary digests per layer, for determinism comparisons), `--reply-ref-store DIR` (the family store of reply-reference sidecars). `verify --exhaustive` compares every native byte with the source.
+
+A run refuses to start without a passed preflight bound to the same source, recipe, numerics contract, pins and corpus. A pilot's preflight (`preflight --layers N`) admits that pilot only.
+
+## The run root
+
+`RUN_ROOT` is orchestration: this run's journal, scratch and receipts. The package is written once, into the recipe's `output`.
+
+| Path | Content |
+|---|---|
+| `corpus/` | The rendered panel and its manifest |
+| `preflight.json`, `heldout/<unit>/` | The preflight receipt and the held-out boundaries `verify` measures against |
+| `journal/identity.json`, `frontier.json`, `layers/` | The numeric identity, the sealed units with each file's committed length, one manifest per sealed layer |
+| `journal/edge/` | The rolling activation edge: at most two layer boundaries |
+| `journal/scratch/` | The open layer's intermediates; removed on restart |
+| `journal/events.jsonl`, `progress.json` | Timings, admission by named owner, prefetch waits; phase, unit and groups done |
+| `prefetch/` | The next layer's source bytes, staged on local disk |
+| `reply-ref/` | The reply-reference pre-stage of a complete MC run |
+| `run.json`, `verification.json` | The run result with its provenance; the verification report |
+| `publish/`, `publish-receipt.json`, `postpublish/` | Publication state, receipt and the post-publication inputs |
+
+**Disk.** Admission before layer 0 checks the output plus the edge, the largest scratch and the prefetch window against free space. For GLM-5.3-Flash the edge alone is 112 GiB (two 56 GiB BF16 boundaries) and the full run peaks near 390 GiB with the 177 GiB package on the same disk.
+
+**Resume.** Repeat the same `run` command. A crash loses at most the open layer: every output file is truncated to its committed length, the last sealed segment is checked with XXH3, and the open layer is recomputed from the edge. A run root whose identity (source, corpus, recipe, contract, fork pin, numeric files) no longer matches refuses to resume; that needs a new run root, not an override.
+
+**Stalls.** The watchdog writes a `stall` event after 10 minutes without progress in the expert phase (20 in a core phase) and stops the run cleanly after 30. Diagnose from `events.jsonl`, then resume.
+
+## Source lock check
+
+MCQ puts the fork pin into the numeric identity by reading `third_party/gptqmodel.lock.json` (`mcq/fork.py:28-31`). It does not check the fork it imports, and `MCQ_GPTQMODEL_ROOT` redirects that import (`mcq/fork.py:13`). Every pilot and full-run job runs this first, from the checkout root, and stops on any failure; the output goes in the report.
+
+```bash
+set -euo pipefail
+test -z "${MCQ_GPTQMODEL_ROOT+x}"                                   # override truly unset (an empty value still redirects)
+F=third_party/gptqmodel
+test -z "$(git -C $F status --porcelain --untracked-files=all)"     # clean fork
+REV=$(git -C $F rev-parse HEAD)
+test "$REV" = "$(git rev-parse HEAD:$F)"                            # fork HEAD = gitlink
+python3 - "$REV" <<'PY'                                             # = lock revision, origin and tree hash
+import json, runpy, sys
+from pathlib import Path
+lock = json.loads(Path("third_party/gptqmodel.lock.json").read_text())
+assert lock["revision"] == sys.argv[1], "lock revision differs from the fork HEAD"
+assert lock["repository"] == "https://github.com/tpurtell/GPTQModel.git", "unexpected fork origin"
+tree = runpy.run_path("scripts/build/verify-sparkinfer-source.py")["source_tree_sha256"]
+assert tree(Path("third_party/gptqmodel")) == lock["source_tree_sha256"], "fork tree differs from the lock"
+print("gptqmodel source lock ok", lock["revision"], lock["source_tree_sha256"])
+PY
+```
+
+Once per brief, on a host with network: the revision is on the pinned origin's main. Fetch from the pinned URL itself, never from whatever `origin` points at: `git -C third_party/gptqmodel fetch https://github.com/tpurtell/GPTQModel.git main && git -C third_party/gptqmodel merge-base --is-ancestor $REV FETCH_HEAD`. The adapter's own vendor pins are checked by the adapter (`pins()`).
+
+## Environment
+
+- **Jobs.** `peerswarm job run --name <slug> --peer <peer> --item <N> --host kakapo --locks kakapo --exclusive --max-run <s> -- scripts/build/cuteafd-dev.sh expert -- <command>` on a GB10 host; `--host maxq --sync --locks maxq` with the `dev` role on maxq. Wait with `peerswarm job wait`. A job queued behind another GPU run needs a lock wait longer than the default 7,200 s.
+- **Container.** Mount SparkNest (`HF_HOME=/mnt/sparknest/hf-home`), set `CUTEAFD_DEV_CONTAINER_HOME` to a directory under the run's scratch, and put `third_party/transformers/src` on `PYTHONPATH`. Set `NVIDIA_TF32_OVERRIDE=0` and `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0`; the run refuses the latter set to 1.
+- **Fork extension.** The pinned fork builds its CUDA extension on first use; give it a build directory with `GPTQMODEL_EXLLAMAV3_BUILD_ROOT`. On maxq set `TORCH_CUDA_ARCH_LIST=12.0`.
+- **`pypcre` and `logbar`.** The fork's extension loader imports them and the dev images do not carry them. Until they do, install the pinned pair once into a directory under the run's scratch and add it to `PYTHONPATH`:
+  `python3 -m pip install --no-deps --target <scratch>/pylib 'pypcre==0.6.6' 'logbar==0.4.16'`
+- **Scratch.** Run roots and outputs go under `peerswarm.state/work/scratch/<run>/` on the quant host, never under a checkout.
+
+## Publishing
+
+Publishing needs a complete package verification (held-out bars, format and source-byte checks, golden decode, and the recorded inventory). The loader check (`verify --planner`) is optional for publishing and mandatory only before the package is served (TJ ask #204). That rule arrives with merges #332 (`mcq publish`) and #333 (`mc_postpublish`); until both land, `publish` still refuses any status but `passed` (`mcq/publish.py:129`) and `mc_postpublish.py verify` still requires planner readiness (`mc_postpublish.py:270-286`).
+
+1. Write the model card as `README.md` in the package (brief template §4) and check that the source `LICENSE` is there. Do this before the baseline: the verification binds the inventory, and `publish` refuses any added, missing or changed file.
+2. `sha256sum` every file of the finished package once, into a baseline file outside the package (sorted relative names, as in the command block above). These are the LFS object ids; nothing rereads the weights for hashing afterwards.
+3. `verify --baseline FILE`, with `--planner` when the engine can load the package.
+4. Publish from the host with the gate venv (`huggingface-hub==1.33.0`), `HF_HUB_OFFLINE` unset, Xet off, the token at `~/.cache/huggingface/token`; details are in `mcq/publish.py`. First with `--dry-run`, then without; repeat the command to resume. Uploads are public: never pass `--private`.
+
+   ```bash
+   peerswarm.state/caches/gate-venv/bin/python -m quantization.mcq publish $S/full/output \
+       --repo wrldsuksgo2mars/<Model>-EXL3-K4-MC --baseline $S/full/output.sha256 --root $S/full \
+       --upload-workers 16 --upload-batch-files 48 --dry-run
+   ```
+5. `postpublish-inputs --root RUN_ROOT`, then `mc_postpublish.py stage` (hard links only), `import` (`nest hf import --offline --no-copy`) and `verify` against the SparkNest hub.
+6. Place with a `nest plan`.
+7. Clean up only with authorization that covers these paths (the brief's, or the coordinator's for this run) and only with the complete proof: the stage, import and verify receipts, the packet and the audit, and a fresh `mc_postpublish.py check-dependencies` receipt for the roots. `cleanup --dry-run` first; `cleanup --apply` is the explicit authorization mode and refuses without those inputs (`mc_postpublish.py:727-736`). Nothing is deleted by hand, and nothing before the SparkNest verify has passed. Keep receipts, logs and `per-module-errors.csv`.
 
 ## Output file layout (every quant)
 
 Published weights follow TJ's file rule (item 392). Routed experts use at most one file
 per layer, and so does core. Files hold whole layers and aim for 2–5 GB. Shared experts,
 shared native core, original core, each K8/K6 core and PLE/Engram tables each keep
-separate files. `file_layout.py` plans the files, the MC writer and `export_layout.py`
-use it, and the validators and publishers refuse any other layout.
+separate files. `file_layout.py` plans the files, the MC writer uses it, and the
+verifier and publisher refuse any other layout.
 `repack_layout.py` rewrites an existing snapshot into this layout without changing its
 tensor bytes (`--plan` for a dry run, `--audit` for a report). The V4.1 PLE weight and
 scale tables keep their own files.
 
-## Completed v1 artifact
-
-Public model: https://huggingface.co/wrldsuksgo2mars/DeepSeek-V4.1-EXL3-K3.25-v1
-
-Current published revision: `cfd4ca1d1934a8e81dd2d7515598d4ce288e8b88`.
-The standard local cache snapshot is
-`/home/tj/.cache/huggingface/hub/models--wrldsuksgo2mars--DeepSeek-V4.1-EXL3-K3.25-v1/snapshots/cfd4ca1d1934a8e81dd2d7515598d4ce288e8b88`.
-All 40 main and three dSpark blocks are complete: 47,232 routed projections,
-11,808 at K4. All 94 published files (52 safetensors shards) are materialized
-with hardlinks and were verified offline as uid 1000. No weight redownload,
-second payload copy, full final weight-hash pass, or final activation replay
-was used. Inference integration and behavioral validation remain deferred.
-
-`model.safetensors.index.json` maps each tensor name to its shard filename.
-All shards use `model-00001-of-00052.safetensors` through
-`model-00052-of-00052.safetensors`. Shards 49–50 contain PLE 1 (scale, weight),
-and 51–52 contain PLE 14 (scale, weight), isolated from other tensors.
-Each PLE has one scale tensor (~3.07 GB) and one encoded
-weight tensor (~98.3 GB), each in its own file. The 5 GB shard target is soft:
-individual tensors are not split. This file split is packaging, not a GPU
-upload requirement. Swap both files for a PLE, retaining a matching index and
-representation metadata; never modify shared hardlinked payloads in place.
-
-The original revision `076c0dcf88436e1d6f69ca50f3557c307439f2ef` remains intact.
-The numbered revision was published with server-side shard copies/deletions and
-one updated 13,398,375-byte index. No weight uploads or weight hashing occurred.
-Both local snapshots reuse the same weight inodes. The numbered export is
-`/home/tj/.cache/huggingface/cuteafd-exports/DeepSeek-V4.1-EXL3-K3.25-v1-numbered`.
-The current receipts and revised plan are under the original run root's
-`export-state/numbered-shards-v1/`; the older top-level receipts describe the
-original revision and are deliberately preserved. The export planner now uses
-global numbering for future runs too.
-
-## Detached one-shot entry point
-
-After preparing a manifest and qualifying its immutable coordinator image:
-
-```bash
-python3 quantization/launch_quantization.py /absolute/run-root/production-manifest.json \
-  --image sha256:QUALIFIED_IMAGE_ID \
-  --hf-home /home/tj/.cache/huggingface
-```
-
-The launcher returns the container ID and persistent log path. Closing the chat
-or shell does not stop the container. The image executes quantization, structural
-export checks, public upload to
-`wrldsuksgo2mars/DeepSeek-V4.1-EXL3-K3.25-v1`, then standard HF cache materialization.
-There is no private staging repository, final replay or behavioral evaluation.
-Inference-engine integration and behavioral/tool-call testing happen later.
-
-The manifest must enable `publication`, pin both RTX UUIDs/image/preflight IDs
-and all four Spark endpoints, and point to the passed source/input attestations
-and unchanged calibration corpus. Put manifest, corpus, attestations, worker
-token, journal and export state under `run_root`. Store the export under
-`HF_HOME/cuteafd-exports/`, outside `HF_HOME/hub`; both share one container mount
-so materialization can hard-link the weights. The source model's cache directory
-is overmounted read-only. The existing HF credential is mounted read-only and is
-never embedded in the manifest or printed. Do not edit hard-linked model files
-in place after materialization.
-
-## Monitoring and recovery
-
-- `run_root/runtime-events.jsonl`: durable progress, block timing and memory.
-- `run_root/attempts/<id>.log`: complete attempt stdout/stderr, including errors.
-- `run_root/attempts/<id>-launch.json`: exact launch intent and pinned image.
-- `run_root/attempts/<id>-container.json`: returned Docker container ID.
-- `run_root/attempts/<id>-exit.json`: normal completion or caught exception.
-  A kill/OOM can prevent this last file; inspect Docker state as the authority.
-- `export_state/publication-complete.json`: verified upload commit and local
-  snapshot path, written only after all publication stages succeed.
-
-On failure, inspect the log and Docker exit/OOM state, fix the cause, and rerun
-the same launch command with `--resume`. No automatic job restart is configured.
-Exception: the completed v1 needed the publication-only recovery below; do not
-resume its original coordinator after that metadata revision.
-The launcher refuses to create another coordinator while a prior attempt is
-nonterminal. An ambiguous launch error leaves the exact container name in its
-durable launch intent; inspect that name before retrying. Old containers/logs
-are retained, never automatically removed.
-
-Recovery identities deliberately reject unreviewed changes to the corpus, model,
-recipe, topology or qualified code. A code/image change during recovery requires
-an explicit compatibility review and any necessary identity migration; do not
-simply bypass the checks. Completed layer inputs and intermediate payloads are
-retired only after durable downstream commitment. Final main states survive only
-until dSpark input handoff, and final dSpark states are not kept for replay.
-
-After several production layers commit with stable memory, monitor every
-30 minutes and report current progress plus completion ETA.
-
-The continuous-search repair uses the explicit
-`cuteafd-continuous-search-recovery-v1` manifest authorization documented in
-`PLAN.md`. Keep its referenced previous manifest and qualification report.
-Old assignment files and completed candidates remain intact; new assignments
-are recorded separately in `search-assignments-continuous-v1.json`. Only
-unfinished searches may be recomputed. Resume the same repaired manifest with
-`--resume`; do not replace the old assignment directory or relabel old results.
-
-## v1 publication-only recovery record
-
-The original coordinator exited after the public commit because Hugging Face
-appended two JSON LFS rules to `.gitattributes`. All other 93 remote files
-matched the upload receipts exactly. `recover_publication.py` verified the
-pinned public commit, accepted only those exact appended rules, updated the
-small local attributes file, revalidated the export, and materialized the cache.
-It performs no GPU work, weight hashing, retransmission, or remote writes.
-Future exports predeclare the rules and assign cache ownership to the run user.
-
-The executed recovery command (already completed; not a pending step) was:
-
-```bash
-docker run --name cuteafd-publication-recovery --network host \
-  -v /home/tj/Developer/cuteafd/quantization:/recovery-code:ro \
-  -v /home/tj/Developer/cuteafd/peerswarm.state/caches/quantization/deepseek-v41-exl3-k325-v1:/home/tj/Developer/cuteafd/peerswarm.state/caches/quantization/deepseek-v41-exl3-k325-v1 \
-  -v /home/tj/.cache/huggingface:/home/tj/.cache/huggingface \
-  -e HF_TOKEN_PATH=/home/tj/.cache/huggingface/token \
-  -e PYTHONPATH=/recovery-code:/opt/cuteafd/third_party/gptqmodel \
-  --entrypoint /opt/glmrt/quant-venv/bin/python \
-  sha256:bdd15949d70120fa42e4f9188da727f288ca0617e58b04f4ec97fdc5aa6f88f9 \
-  /recovery-code/recover_publication.py \
-  /home/tj/Developer/cuteafd/peerswarm.state/caches/quantization/deepseek-v41-exl3-k325-v1/production-continuous-manifest.json \
-  --commit 076c0dcf88436e1d6f69ca50f3557c307439f2ef
-```
-
-Under that run root, `export-state/hub-json-lfs-recovery-v1/` holds the explicit
-authorization, revised export plan and passing structural validation. Original
-plans and preupload receipts remain intact. Standard `upload-complete.json`,
-`cache-complete.json` and `publication-complete.json` are in `export-state/`.
-`reports/publication-recovery.log`, `reports/final-cache-audit.log` and
-`reports/final-component-tests.log` record successful recovery, the network-free
-94-file hardlink/readability audit, and 81 passing component tests respectively.
-
-## Numbered-shard revision
-
-`rename_shards.py` is the publication-only migration used for the current
-revision. It prepares a separate hardlinked export, changes only the index,
-validates all headers/configs/quotas and PLE isolation, and compares original
-local fingerprints and remote blob receipts. Without `--publish`, it stops
-after preparation. With `--publish`, it commits server-side copies, old-name
-deletions, and the new index together against the pinned parent, then advances
-the cache ref only after materializing the complete new snapshot. An interrupted
-commit can be recovered only if the remote inventory matches exactly.
-
-Arguments used with the same qualified image/mounts as the recovery above:
-
-```text
-/recovery-code/rename_shards.py
-  /home/tj/Developer/cuteafd/peerswarm.state/caches/quantization/deepseek-v41-exl3-k325-v1/production-continuous-manifest.json
-  --source-state /home/tj/Developer/cuteafd/peerswarm.state/caches/quantization/deepseek-v41-exl3-k325-v1/export-state/hub-json-lfs-recovery-v1
-  --state /home/tj/Developer/cuteafd/peerswarm.state/caches/quantization/deepseek-v41-exl3-k325-v1/export-state/numbered-shards-v1
-  --output /home/tj/.cache/huggingface/cuteafd-exports/DeepSeek-V4.1-EXL3-K3.25-v1-numbered
-  --parent 076c0dcf88436e1d6f69ca50f3557c307439f2ef
-  --publish
-```
-
-The detached `cuteafd-numbered-shards-publish` container exited 0. Its Docker
-logs retain the commit/upload record. `cuteafd-numbered-shards-offline-audit`
-also exited 0: all 94 files resolve offline through `main` as uid 1000, all
-52 weights share inodes/blob IDs with the old revision, and every old snapshot
-fingerprint is unchanged. The updated component suite passed 83 tests.
+The reply-reference sidecar (`reply_ref.py`, see `docs/mc-checkpoints.md`) is a
+separate `reply-ref` stack. It is one file, listed in no view index, and is computed
+once per family from the source checkpoint. `reply_ref.py attach` adds it to a local
+MC package.

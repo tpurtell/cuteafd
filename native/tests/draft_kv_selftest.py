@@ -19,6 +19,7 @@ def bind(path):
         "glm_dflash_attention": ([P] * 10 + [I] * 8 + [F, P], I),
         "mimo_dflash_attention": ([P] * 11 + [I] * 7 + [F, P], I),
         "block_dspark_attention": ([P] * 10 + [I] * 9 + [F, P], I),
+        "block_dspark_attention_paged": ([P] * 11 + [I] * 10 + [F, P], I),
     }
     for name, (args, result) in signatures.items():
         for suffix in ("", "_fp8"):
@@ -54,6 +55,133 @@ def unpack(x, heads, dim):
     codes = x[:, :heads * dim].contiguous().view(torch.float8_e4m3fn).float().reshape(-1, heads, dim)
     scales = x[:, heads * dim:heads * (dim + 4)].contiguous().view(torch.float32)
     return (codes * scales[..., None]).bfloat16()
+
+
+def i8_plane_bytes(heads, dim):
+    """K1 i8 record: codes, FP16 group64 scales, u8 zero points, 16-byte aligned."""
+    groups = dim // 64
+    return (heads * dim + heads * groups * 3 + 15) // 16 * 16
+
+
+def unpack_i8(x, heads, dim):
+    """K1 i8 records -> BF16, as draft_kv.cuh load8_int: RN((q - zp) * scale) in FP32."""
+    groups = dim // 64
+    rows = x.shape[0]
+    codes = x[:, :heads * dim].reshape(rows, heads, groups, 64).int()
+    scales = x[:, heads * dim:heads * dim + heads * groups * 2].contiguous().view(torch.float16)
+    zps = x[:, heads * dim + heads * groups * 2:heads * dim + heads * groups * 3].int()
+    values = (codes - zps.reshape(rows, heads, groups, 1)).float() * scales.float().reshape(rows, heads, groups, 1)
+    return values.bfloat16().reshape(rows, heads, dim)
+
+
+def window_table_width(window):
+    """Rebased page-table entries per sequence for Paged { window: Some(W) } (PLAN 2.3)."""
+    return (window - 1 + 63) // 64 + 1
+
+
+def window_rebase(table, frontier, window):
+    """One sequence's bounded scan over its absolute page table: (keys, end, row).
+
+    Context keys scanned: min(frontier, W - 1). The upload starts at the page holding
+    the oldest scanned key, so the kernel's end - keys + j indexes the rebased row."""
+    keys = min(frontier, window - 1)
+    first = (frontier - keys) // 64
+    width = window_table_width(window)
+    row = list(table[first:(frontier + 63) // 64])
+    assert len(row) <= width, (frontier, window, len(row), width)
+    return keys, frontier - 64 * first, row + [0] * (width - len(row))
+
+
+def pinned_window_reference(q, k_block, v_block, k_context, v_context, frontier, window):
+    """FP64 non-causal attention of one block at absolute `frontier` over decoded context
+    keys 0 .. frontier - 1 and its block, under the pinned FlashAttention rule
+    (third_party/transformers@62d7ebd7de modeling_flash_attention_utils.py:650-655):
+    window_size=(W - 1, W - 1), applied only when the key length is above W.
+
+    q [block, heads, dim]; k_block/v_block [block, kv_heads, dim];
+    k_context/v_context [frontier, kv_heads, dim]."""
+    block, heads, dim = q.shape
+    kv_heads = k_block.shape[1]
+    keys = torch.cat((k_context[:frontier], k_block)).double()
+    values = torch.cat((v_context[:frontier], v_block)).double()
+    key_positions = torch.arange(frontier + block, device=q.device)
+    query_positions = torch.arange(frontier, frontier + block, device=q.device)
+    if frontier + block > window:
+        distance = key_positions[None] - query_positions[:, None]
+        mask = (distance >= -(window - 1)) & (distance <= window - 1)
+    else:
+        mask = torch.ones(block, frontier + block, dtype=torch.bool, device=q.device)
+    grouped = q.double().reshape(block, kv_heads, heads // kv_heads, dim)
+    scores = torch.einsum("rkgd,nkd->kgrn", grouped, keys) * dim ** -0.5
+    probabilities = scores.masked_fill(~mask[None, None], -torch.inf).softmax(-1)
+    out = torch.einsum("kgrn,nkd->rkgd", probabilities, values)
+    return out.reshape(block, heads, dim), mask
+
+
+def windowed_paged_reader_check(lib):
+    """Compact FP8 windowed paged reader vs the BF16 reader over dequantized pages, and
+    both against the pinned-mask FP64 oracle (absolute pages rebased per PLAN 2.3)."""
+    dim, heads, kvh = 128, 16, 2
+    for window in (96, 130, 32768):
+        for block in (1, 8):
+            frontiers = (window - 1, window, window + 1, 2 * window + 37)
+            longest = max(frontiers)
+            pages = (longest + 63) // 64
+            page_ids = torch.randperm(pages, device="cuda", dtype=torch.int32)
+            physical = (page_ids.long()[torch.arange(longest, device="cuda") // 64] * 64
+                        + torch.arange(longest, device="cuda") % 64)
+            original_k = torch.randn(longest, kvh, dim, device="cuda").bfloat16()
+            original_v = torch.randn_like(original_k)
+            ck = torch.zeros(pages * 64, plane_bytes(kvh, dim), device="cuda", dtype=torch.uint8)
+            cv = torch.zeros_like(ck)
+            ck[physical], cv[physical] = pack(original_k), pack(original_v)
+            k, v = unpack(ck, kvh, dim), unpack(cv, kvh, dim)
+            width = window_table_width(window)
+            size = lib.cuteafd_block_dspark_attention_workspace(len(frontiers), heads, kvh, block,
+                                                                 window - 1 + block, dim)
+            assert size > 0
+            scratch = torch.full((size + 256,), 173, device="cuda", dtype=torch.uint8)
+            tables, lengths, ends = [], [], []
+            for frontier in frontiers:
+                keys, end, row = window_rebase(page_ids.tolist(), frontier, window)
+                tables.append(row)
+                lengths.append(keys)
+                ends.append(end)
+            tables = torch.tensor(tables, device="cuda", dtype=torch.int32)
+            lengths = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+            ends = torch.tensor(ends, device="cuda", dtype=torch.int32)
+            slots = torch.zeros(len(frontiers), device="cuda", dtype=torch.int32)
+            q = (torch.randn(len(frontiers), block, heads, dim, device="cuda") * 4).bfloat16()
+            kb = torch.randn(len(frontiers), block, kvh, dim, device="cuda").bfloat16()
+            vb = torch.randn_like(kb)
+            output, compact = torch.empty_like(q), torch.empty_like(q)
+            geometry = [len(frontiers), block, heads, kvh, pages * 64, int(lengths.max()) + block,
+                        window, 0, dim, width]
+
+            def launch(suffix, kr, vr, out):
+                assert getattr(lib, "cuteafd_block_dspark_attention_paged" + suffix)(
+                    q.data_ptr(), kb.data_ptr(), vb.data_ptr(), kr.data_ptr(), vr.data_ptr(),
+                    slots.data_ptr(), lengths.data_ptr(), ends.data_ptr(), tables.data_ptr(),
+                    out.data_ptr(), scratch.data_ptr(), *geometry, dim ** -.5,
+                    torch.cuda.current_stream().cuda_stream) == 0
+            launch("", k, v, output)
+            launch("_fp8", ck, cv, compact)
+            torch.cuda.synchronize()
+            assert torch.equal(output, compact), (window, block, "windowed paged FP8 reader")
+            assert torch.all(scratch[size:] == 173), (window, block, "workspace overrun")
+            context_k, context_v = k[physical], v[physical]
+            for i, frontier in enumerate(frontiers):
+                expected, _ = pinned_window_reference(q[i], kb[i], vb[i], context_k, context_v, frontier, window)
+                delta = (output[i].double() - expected).abs().max().item()
+                assert delta < 0.025, (window, block, frontier, delta)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                launch("_fp8", ck, cv, compact)
+            compact.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(output, compact), "graph replay changed the windowed paged reader"
+            print(f"windowed paged reader W{window} block{block}: FP8 == dequantized BF16, pinned mask oracle")
 
 
 def writer_check(lib):
@@ -197,6 +325,7 @@ def main():
     writer_check(lib)
     kv_pack_fp8_check(lib)
     attention_check(lib)
+    windowed_paged_reader_check(lib)
     print("compact GQA ring kernel gate passed")
 
 

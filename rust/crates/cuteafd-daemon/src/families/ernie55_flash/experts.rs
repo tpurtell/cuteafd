@@ -146,7 +146,7 @@ impl<'a, 'p> PreparedPairExperts<'a, 'p> {
     pub fn load(self) -> Result<[Exl3Tp2<'a>; 2]> {
         let [a, b] = self.admissions;
         let [left, right] = Exl3Tp2::load_pair_weights(self.devices, self.catalog, ExpertGeometry::ERNIE55_FLASH,
-            self.packages, a.layers.clone(), a.rows, [a.budget()?, b.budget()?], RtxSelectionPolicy::CanonicalDecode)?;
+            self.packages, a.layers.clone(), a.rows, [a.budget()?, b.budget()?], RtxSelectionPolicy::CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16)?;
         let [first, second] = self.modules;
         let pair = [left.execution_with_modules(Some(first))?, right.execution_with_modules(Some(second))?];
         reconcile(&pair[0], a)?;

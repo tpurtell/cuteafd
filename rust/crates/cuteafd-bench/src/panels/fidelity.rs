@@ -1,7 +1,7 @@
 //! Published fidelity tiers share the CLI scorer, inside the dashboard's held slot.
 use super::{Ctx, Panel, Progress, Rates};
 use crate::client::Client;
-use crate::fidelity::{compare, verdict, Run};
+use crate::fidelity::{compare_paired, ensure_dual_arm_identity, verdict, Pairing, Run, PAIRED_BOOTSTRAP, PAIRED_MARGIN, PAIRED_SEED};
 use crate::fidelity_cli::{run_with, RunArgs};
 use crate::report::ServerInfo;
 use anyhow::{Context, Result};
@@ -69,11 +69,17 @@ pub fn score(client: &Client, info: &ServerInfo, tier: &str, path: &str, progres
     })
 }
 
-pub fn record(run: &Run, previous: Option<&Run>) -> Value {
-    let paired = previous.map(|previous| match compare(run, previous, 0.005, 0.005, 1000, 20260829) {
+/// A completed path comparison is diagnostic; joint precision qualification
+/// must separately authenticate complete panel coverage.
+pub(crate) fn pair_path(run: &Run, previous: &Run, pairing: Pairing<'_>) -> Value {
+    match compare_paired(run, previous, PAIRED_MARGIN, PAIRED_MARGIN, PAIRED_BOOTSTRAP, PAIRED_SEED, pairing) {
         Ok(comparison) => json!({"earlier_arm": previous.arm, "earlier_score": summary(&crate::reference::Fidelity::from_records(previous.score.records.iter().filter(|p| p.role == "gen").cloned().collect())), "comparison": comparison}),
         Err(error) => json!({"unavailable": error.to_string()}),
-    });
+    }
+}
+
+pub fn record(run: &Run, previous: Option<&Run>) -> Value {
+    let paired = previous.map(|previous| pair_path(run, previous, Pairing::SameCheckpoint));
     let (path, verdict_key, window_key) = if run.path_shape == "prefill-shaped" {
         ("prefill", "prefill_verdict", "prefill_per_window")
     } else { ("decode", "verdict", "per_window") };
@@ -104,8 +110,8 @@ impl Panel for FidelityPanel {
     fn id(&self) -> &'static str { if self.full { "fidelity_full" } else { "fidelity" } }
     fn title(&self) -> &'static str { if self.full { "Fidelity · Full" } else { "Fidelity" } }
     fn description(&self) -> &'static str {
-        if self.full { "64 sealed windows, decode + prefill; calibrated top-1, KL and tripwires. Uses bounded streamed prefill scoring." }
-        else { "Standard-v2: sealed, balanced 32 decode / 32 prefill windows; separate calibrated verdicts. Without backend prefill scoring: all 64 decode only. Optional paired history comparison." }
+        if self.full { "64 sealed windows, decode + prefill; calibrated top-1, KL and tripwires. Paired points and both strict upper95 bounds. Uses bounded streamed prefill scoring." }
+        else { "Standard-v2: sealed, balanced 32 decode / 32 prefill windows; separate calibrated verdicts. Without backend prefill scoring: all 64 decode only. Paired history: points and strict KL upper95; top-1 upper95 report-only." }
     }
     fn estimate_s(&self, rates: &Rates, info: &ServerInfo) -> f64 {
         let decode = 32768.0 / rates.decode_tok_s + 350000.0 / rates.prefill_tok_s;
@@ -131,11 +137,8 @@ impl Panel for FidelityPanel {
         let mut result = record(&decode, None);
         if both_paths {
             let prefill = score(ctx.client, ctx.info, tier, "prefill", ctx.progress, 0.5, 0.5, ctx.max_context)?;
-            if !self.full {
-                anyhow::ensure!(decode.engine == prefill.engine && decode.settings == prefill.settings
-                    && decode.dataset == prefill.dataset && decode.reference_sha256 == prefill.reference_sha256,
-                    "Standard scoring paths use different references or server settings");
-            }
+            ensure_dual_arm_identity(&decode, &prefill)?;
+            anyhow::ensure!(prefill.verify_rows.is_none(), "prefill verify_rows must be absent");
             result["prefill_verdict"] = json!(verdict(&prefill));
             result["prefill_per_window"] = json!(window_summaries(&prefill));
             result["prefill"] = json!(prefill);

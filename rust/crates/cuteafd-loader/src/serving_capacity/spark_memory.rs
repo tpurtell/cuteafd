@@ -5,20 +5,56 @@ use std::sync::OnceLock;
 pub const INVENTORY: &str = include_str!("spark_memory.json");
 pub const SERVING_HOSTS: [&str; 6] = ["ostrich", "dodo", "emu", "kiwi", "rhea", "moa"];
 
-fn census_parts(host: &str) -> Result<(u64, u64)> {
+/// Normalizes a Spark endpoint or host string (`HOST`, `HOST:PORT`, `[IPV6]:PORT`, or
+/// canonical `10.55.{0,1}.{1..6}` fabric IP) into a physical host identity so both
+/// census lookup and `--vision-peers` -> `--peers` matching agree across lanes and ports.
+pub fn normalize_host_identity(endpoint: &str) -> Result<String> {
+    let trimmed = endpoint.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "missing physical Spark host identity");
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        let (addr, _) = rest
+            .split_once(']')
+            .with_context(|| format!("invalid bracketed Spark host identity {endpoint:?}"))?;
+        addr
+    } else if trimmed.matches(':').count() == 1 {
+        trimmed.split_once(':').map_or(trimmed, |(h, _)| h)
+    } else {
+        trimmed
+    };
+    let host = host.trim();
+    anyhow::ensure!(!host.is_empty(), "missing physical Spark host identity");
+    let lower = host.to_ascii_lowercase();
+    let canonical = (0..6)
+        .find(|rank| {
+            lower == format!("10.55.0.{}", rank + 1) || lower == format!("10.55.1.{}", rank + 1)
+        })
+        .map_or(lower, |rank| SERVING_HOSTS[rank].to_owned());
+    Ok(canonical)
+}
+
+fn raw_census_parts(host: &str) -> Result<(u64, u64)> {
     static TABLE: OnceLock<serde_json::Value> = OnceLock::new();
     let table = TABLE.get_or_init(|| serde_json::from_str(INVENTORY).expect("checked-in Spark inventory"));
-    let host = host.split(':').next().unwrap_or(host);
-    anyhow::ensure!(!host.is_empty(), "missing physical Spark host identity");
-    let host = (0..6).find(|rank| host == format!("10.55.0.{}", rank + 1)
-        || host == format!("10.55.1.{}", rank + 1)).map_or(host, |rank| SERVING_HOSTS[rank]);
-    anyhow::ensure!(table["hosts"][host]["serving"] != false,
+    let host = normalize_host_identity(host)?;
+    anyhow::ensure!(table["hosts"][&host]["serving"] != false,
         "Spark {host} is build-only (serving_capacity/spark_memory.json)");
-    let kib = table["hosts"][host]["mem_available_kib"].as_u64()
+    let kib = table["hosts"][&host]["mem_available_kib"].as_u64()
         .with_context(|| format!("missing idle MemAvailable measurement for Spark {host} in serving_capacity/spark_memory.json; supply --spark-memory-cap"))?;
     let bytes = kib.checked_mul(1024).context("Spark MemAvailable bytes overflow")?;
     if bytes == 0 { bail!("empty MemAvailable measurement for Spark {host}"); }
-    capacity_parts(bytes, &table["hosts"][host]["carveout_bytes"])
+    capacity_parts(bytes, &table["hosts"][&host]["carveout_bytes"])
+}
+
+/// Idle `(MemAvailable, carveout)` from the checked-in Spark census; `carveout` is `0` when
+/// `--spark-carveout off` is active.
+pub fn census_parts(host: &str) -> Result<(u64, u64)> {
+    measured_parts_for(host, 0, 1)
+}
+
+/// Idle `(MemAvailable, carveout)` for physical `rank` among `expert_ranks` expert-holding ranks:
+/// non-expert ranks (`rank >= expert_ranks`) and `--spark-carveout off` receive `carveout = 0`.
+pub fn measured_parts_for(host: &str, rank: usize, expert_ranks: usize) -> Result<(u64, u64)> {
+    Ok(effective_parts(raw_census_parts(host)?, rank, expert_ranks))
 }
 
 pub fn measured_bytes(host: &str) -> Result<u64> {
@@ -26,7 +62,16 @@ pub fn measured_bytes(host: &str) -> Result<u64> {
 }
 
 pub fn measured_bytes_for(host: &str, rank: usize, expert_ranks: usize) -> Result<u64> {
-    Ok(credited(census_parts(host)?, rank, expert_ranks))
+    Ok(credited(raw_census_parts(host)?, rank, expert_ranks))
+}
+
+pub fn serving_parts() -> Vec<(u64, u64)> {
+    serving_parts_for(SERVING_HOSTS.len())
+}
+
+pub fn serving_parts_for(expert_ranks: usize) -> Vec<(u64, u64)> {
+    SERVING_HOSTS.iter().enumerate().map(|(rank, host)|
+        measured_parts_for(host, rank, expert_ranks).expect("measured serving pool")).collect()
 }
 
 pub fn serving_bytes() -> Vec<u64> {
@@ -40,17 +85,30 @@ pub fn serving_bytes_for(expert_ranks: usize) -> Vec<u64> {
 
 static LIVE: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
 
+fn effective_parts((available, carveout): (u64, u64), rank: usize, expert_ranks: usize) -> (u64, u64) {
+    let carveout = if rank < expert_ranks && cuteafd_ffi_attic_enabled() { carveout } else { 0 };
+    (available, carveout)
+}
+
 /// Capacity of physical rank `rank` among `expert_ranks` expert-holding ranks:
 /// only those hold a routed-expert arena, the one owner the carveout backs, so
 /// a media-only rank past the expert world gets `MemAvailable` alone.
-fn credited((available, carveout): (u64, u64), rank: usize, expert_ranks: usize) -> u64 {
-    if rank < expert_ranks && cuteafd_ffi_attic_enabled() { available.saturating_add(carveout) } else { available }
+fn credited(parts: (u64, u64), rank: usize, expert_ranks: usize) -> u64 {
+    let (available, carveout) = effective_parts(parts, rank, expert_ranks);
+    available.saturating_add(carveout)
 }
 
 /// Per-rank capacities with the carveout credited to the first `expert_ranks`.
 pub fn sample_bytes_for(samples: &str, expert_ranks: usize) -> Result<Vec<u64>> {
     Ok(raw_sample_parts(samples)?.into_iter().enumerate()
         .map(|(rank, parts)| credited(parts, rank, expert_ranks)).collect())
+}
+
+/// Per-rank `(MemAvailable, carveout)` with the carveout credited to the first `expert_ranks`
+/// while enabled (`--spark-carveout off` zeroes every rank's carveout).
+pub fn sample_parts_for(samples: &str, expert_ranks: usize) -> Result<Vec<(u64, u64)>> {
+    Ok(raw_sample_parts(samples)?.into_iter().enumerate()
+        .map(|(rank, parts)| effective_parts(parts, rank, expert_ranks)).collect())
 }
 
 /// Per-rank Spark capacity: idle `MemAvailable` plus the GB10 display carveout
@@ -64,11 +122,7 @@ pub fn sample_bytes(samples: &str) -> Result<Vec<u64>> {
 
 /// `(MemAvailable, carveout)` per rank; the carveout counts only while enabled.
 pub fn sample_parts(samples: &str) -> Result<Vec<(u64, u64)>> {
-    let mut parts = raw_sample_parts(samples)?;
-    if !cuteafd_ffi_attic_enabled() {
-        for (_, carveout) in &mut parts { *carveout = 0; }
-    }
-    Ok(parts)
+    sample_parts_for(samples, usize::MAX)
 }
 
 // CLI parsing can install the measurements before the family's final policy is resolved.
@@ -81,6 +135,21 @@ fn raw_sample_parts(samples: &str) -> Result<Vec<(u64, u64)>> {
         anyhow::ensure!(row["boot_id"].as_str().is_some_and(|id| !id.is_empty())
             && row["age_seconds"].as_f64().is_some_and(|age| age >= 0.0),
             "Spark sample requires boot_id and age_seconds");
+        // Idle pre-vision sample invariant: fail closed if a caller supplies a non-idle sample
+        // so Spark vision tower / expert deductions never double-count occupied memory.
+        if let Some(idle) = row.get("idle").filter(|value| !value.is_null()) {
+            anyhow::ensure!(
+                idle.as_bool() == Some(true),
+                "Spark sample must be an idle pre-vision measurement (idle={idle})"
+            );
+        }
+        if let Some(source) = row.get("source").filter(|value| !value.is_null()) {
+            let text = source.as_str().context("Spark sample source must be a string")?;
+            anyhow::ensure!(
+                text.to_ascii_lowercase().contains("idle"),
+                "Spark sample source must be an idle pre-vision MemAvailable measurement, got {text:?}"
+            );
+        }
         capacity_parts(bytes, &row["carveout_bytes"])
     }).collect()
 }
@@ -111,12 +180,23 @@ pub fn install_samples(samples: &str) -> Result<()> {
 /// Live capacities of the first `ranks` physical ranks, all of them expert ranks.
 pub fn live_bytes(ranks: usize) -> Result<Option<Vec<u64>>> { live_bytes_for(ranks, ranks) }
 
-/// Live capacities of `ranks` physical ranks, the first `expert_ranks` credited the carveout.
-pub fn live_bytes_for(ranks: usize, expert_ranks: usize) -> Result<Option<Vec<u64>>> {
+/// Live `(MemAvailable, carveout)` parts of the first `ranks` physical ranks, all expert ranks.
+pub fn live_parts(ranks: usize) -> Result<Option<Vec<(u64, u64)>>> { live_parts_for(ranks, ranks) }
+
+/// Live `(MemAvailable, carveout)` parts of `ranks` physical ranks, the first `expert_ranks`
+/// credited the carveout while enabled.
+pub fn live_parts_for(ranks: usize, expert_ranks: usize) -> Result<Option<Vec<(u64, u64)>>> {
     LIVE.get().map(|bytes| {
         anyhow::ensure!(bytes.len() >= ranks, "missing live Spark rank measurement: need {ranks}, have {}", bytes.len());
-        Ok(bytes[..ranks].iter().enumerate().map(|(rank, parts)| credited(*parts, rank, expert_ranks)).collect())
+        Ok(bytes[..ranks].iter().enumerate().map(|(rank, parts)| effective_parts(*parts, rank, expert_ranks)).collect())
     }).transpose()
+}
+
+/// Live capacities of `ranks` physical ranks, the first `expert_ranks` credited the carveout.
+pub fn live_bytes_for(ranks: usize, expert_ranks: usize) -> Result<Option<Vec<u64>>> {
+    Ok(live_parts_for(ranks, expert_ranks)?.map(|parts| {
+        parts.into_iter().map(|(available, carveout)| available.saturating_add(carveout)).collect()
+    }))
 }
 
 pub fn apply_rank_budgets(budgets: &mut [crate::placement::planner::Budget], bytes: &[u64]) -> Result<()> {
@@ -143,12 +223,22 @@ pub fn runtime_physical_bytes(peers: &[String], ranks: usize) -> Result<Vec<u64>
     runtime_bytes(&peers[..ranks])
 }
 
+/// Per-rank `(MemAvailable, carveout)` parts for runtime coordinators.
+///
+/// Under explicit `SPARK_MEMORY_CAP` or `--spark-carveout off`, `carveout` is strictly `0` so
+/// explicit caps are never double-credited with GB10 display carveout.
+pub fn runtime_parts(peers: &[String]) -> Result<Vec<(u64, u64)>> {
+    let explicit = cuteafd_core::memory_policy::MemoryPolicy::current().spark_cap;
+    if let Some(bytes) = explicit { return Ok(vec![(bytes, 0); peers.len()]); }
+    if let Some(parts) = live_parts(peers.len())? { return Ok(parts); }
+    peers.iter().map(|peer| census_parts(peer)).collect()
+}
+
 /// Runtime coordinators consume the same measured capacities as their launch plan.
 pub fn runtime_bytes(peers: &[String]) -> Result<Vec<u64>> {
-    let explicit = cuteafd_core::memory_policy::MemoryPolicy::current().spark_cap;
-    if let Some(bytes) = explicit { return Ok(vec![bytes; peers.len()]); }
-    if let Some(bytes) = live_bytes(peers.len())? { return Ok(bytes); }
-    peers.iter().map(|peer| measured_bytes(peer)).collect()
+    Ok(runtime_parts(peers)?.into_iter()
+        .map(|(available, carveout)| available.saturating_add(carveout))
+        .collect())
 }
 
 #[cfg(test)]
@@ -217,5 +307,54 @@ mod tests {
         assert!(measured_bytes("unknown").is_err());
         assert!(measured_bytes("kakapo").is_err());
         assert!(measured_bytes("cassowary").is_err());
+    }
+
+    #[test]
+    fn normalize_host_identity_handles_hostnames_ports_brackets_and_fabric_lanes() {
+        assert_eq!(normalize_host_identity("ostrich").unwrap(), "ostrich");
+        assert_eq!(normalize_host_identity("OSTRICH:19441").unwrap(), "ostrich");
+        assert_eq!(normalize_host_identity("10.55.0.1:19441").unwrap(), "ostrich");
+        assert_eq!(normalize_host_identity("10.55.1.1:19541").unwrap(), "ostrich");
+        assert_eq!(normalize_host_identity("[10.55.1.2]:19541").unwrap(), "dodo");
+        assert_eq!(normalize_host_identity("10.55.1.5:19441").unwrap(), "rhea");
+        assert_eq!(normalize_host_identity("[::1]:19441").unwrap(), "::1");
+        assert!(normalize_host_identity("").is_err());
+        assert!(normalize_host_identity("   ").is_err());
+        assert!(normalize_host_identity(":19441").is_err());
+        assert!(normalize_host_identity("[10.55.0.1").is_err());
+    }
+
+    #[test]
+    fn sample_parts_rejects_non_idle_samples_fail_closed() {
+        let valid = r#"[{"bytes":1000,"boot_id":"a","age_seconds":0,"idle":true,"source":"idle MemAvailable","carveout_bytes":2097152}]"#;
+        assert_eq!(sample_parts(valid).unwrap(), vec![(1000, 2097152)]);
+        for invalid in [
+            r#"[{"bytes":1000,"boot_id":"a","age_seconds":0,"idle":false}]"#,
+            r#"[{"bytes":1000,"boot_id":"a","age_seconds":0,"idle":"true"}]"#,
+            r#"[{"bytes":1000,"boot_id":"a","age_seconds":0,"source":"live-post-vision"}]"#,
+            r#"[{"bytes":1000,"boot_id":"a","age_seconds":0,"source":123}]"#,
+        ] {
+            assert!(sample_parts(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn runtime_parts_zeroes_carveout_under_explicit_spark_cap() {
+        let peers = vec!["ostrich:19441".to_owned(), "dodo:19441".to_owned()];
+        let cap = 64u64 << 30;
+        let parts = cuteafd_core::memory_policy::MemoryPolicy {
+            spark_cap: Some(cap),
+            ..Default::default()
+        }
+        .scoped(|| runtime_parts(&peers).unwrap());
+        assert_eq!(parts, vec![(cap, 0), (cap, 0)]);
+        assert_eq!(
+            cuteafd_core::memory_policy::MemoryPolicy {
+                spark_cap: Some(cap),
+                ..Default::default()
+            }
+            .scoped(|| runtime_bytes(&peers).unwrap()),
+            vec![cap, cap]
+        );
     }
 }

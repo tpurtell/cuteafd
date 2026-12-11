@@ -81,6 +81,9 @@ pub const ERGO_MANIFEST_SHA256: &str = "1683c7089de430a5d53afab5f52d6317698e9274
 const ERGO_SET_SHA256: &str = "2f794ce3b1a3ecab2a9e72ac373bbb8d49283c5697b38e1b3d1180db49128a63";
 const ERGO_QUALIFICATION_SHA256: &str = "67e9fd2e023b62e8055d12be8feb0e52d5a00678c91aa40079fd83f2bab95a1f";
 pub const ERGO_ROOT: &str = "Amazon-FMR/Ergo-bf16";
+pub const LING3_REVISION: &str = "06565229a684157187bb4ecef3d545bae52d4d0d";
+pub const LING3_CONFIG: &str = "ling3-flash-v2_20261209_own-text-fp8-f32";
+pub const LING3_MANIFEST_SHA256: &str = "7f1386b3dc57f75dc270095806d2d3e807cd503e5575af352b1112c92bfaa331";
 
 /// Sealed bench subset v1: agentic A at three context lengths, human code C,
 /// structured/tool D, plain E and the frozen context anchor. Never resample.
@@ -146,11 +149,11 @@ pub fn standard_half(id: &str) -> Result<&'static str> {
 
 /// Exact ids a set with these per-block window counts must contain, derived from the
 /// windows present (block counts include the anchor in its block).
-pub fn standard_layout(reference: &Reference) -> Result<std::collections::BTreeMap<String, usize>> {
+fn layout(windows: &[&Window]) -> Result<std::collections::BTreeMap<String, usize>> {
     use std::collections::{BTreeMap, BTreeSet};
     let split = split();
     let mut counts = BTreeMap::new();
-    for w in &reference.windows { *counts.entry(w.block.clone()).or_insert(0usize) += 1; }
+    for w in windows { *counts.entry(w.block.clone()).or_insert(0usize) += 1; }
     let mut expected = BTreeSet::new();
     for (block, count) in &counts {
         let prefix = &split.blocks.iter().find(|(b, _)| b == block)
@@ -160,10 +163,10 @@ pub fn standard_layout(reference: &Reference) -> Result<std::collections::BTreeM
         for index in 0..count - anchored { expected.insert(format!("{prefix}{index:02}")); }
         if anchored == 1 { expected.insert(split.anchor.clone()); }
     }
-    let present: BTreeSet<_> = reference.windows.iter().map(|w| w.id.clone()).collect();
-    ensure!(present.len() == reference.windows.len() && present == expected,
+    let present: BTreeSet<_> = windows.iter().map(|w| w.id.clone()).collect();
+    ensure!(present.len() == windows.len() && present == expected,
         "dataset window ids differ from its declared block counts (gap, duplicate or misnamed window)");
-    for w in &reference.windows {
+    for w in windows {
         let prefix = &split.blocks.iter().find(|(b, _)| *b == w.block).unwrap().1;
         ensure!(w.id == split.anchor || w.id.starts_with(prefix.as_str()), "window {} block {} differs", w.id, w.block);
         standard_half(&w.id)?;
@@ -171,28 +174,42 @@ pub fn standard_layout(reference: &Reference) -> Result<std::collections::BTreeM
     Ok(counts)
 }
 
-pub fn standard_ids(reference: &Reference, path: &str) -> Result<Vec<String>> {
-    standard_layout(reference)?;
+fn split_ids(windows: &[&Window], path: &str) -> Result<Vec<String>> {
+    layout(windows)?;
     let mut ids = Vec::new();
-    for w in &reference.windows { if standard_half(&w.id)? == path { ids.push(w.id.clone()); } }
+    for w in windows { if standard_half(&w.id)? == path { ids.push(w.id.clone()); } }
     // Sealed order first, then extension ids in window order.
     let sealed = if path == "decode" { &split().decode } else { &split().prefill };
     ids.sort_by_key(|id| sealed.iter().position(|s| s == id).unwrap_or(usize::MAX));
     Ok(ids)
 }
 
-pub fn standard_balance(reference: &Reference) -> Value {
+fn split_balance(windows: &[&Window], positions: impl Fn(&Window) -> Vec<usize>) -> Value {
     let mut balance = json!({});
     for path in ["decode", "prefill"] {
         let mut buckets = std::collections::BTreeMap::new();
         let mut generated = 0usize;
-        for w in reference.windows.iter().filter(|w| standard_half(&w.id).ok() == Some(path)) {
+        for w in windows.iter().filter(|w| standard_half(&w.id).ok() == Some(path)) {
             *buckets.entry(w.bucket.as_str()).or_insert(0usize) += 1;
-            generated += w.positions.iter().filter(|p| w.roles[p.pos] == "gen").count();
+            generated += positions(w).iter().filter(|&&p| w.roles[p] == "gen").count();
         }
         balance[path] = json!({"context_buckets":buckets,"generated_positions":generated});
     }
     balance
+}
+
+fn window_refs(reference: &Reference) -> Vec<&Window> { reference.windows.iter().collect() }
+fn scored_positions(window: &Window) -> Vec<usize> { window.positions.iter().map(|p| p.pos).collect() }
+fn sealed_positions(window: &Window) -> Vec<usize> { (window.score_from..window.tokens.len()).collect() }
+
+pub fn standard_layout(reference: &Reference) -> Result<std::collections::BTreeMap<String, usize>> {
+    layout(&window_refs(reference))
+}
+pub fn standard_ids(reference: &Reference, path: &str) -> Result<Vec<String>> {
+    split_ids(&window_refs(reference), path)
+}
+pub fn standard_balance(reference: &Reference) -> Value {
+    split_balance(&window_refs(reference), scored_positions)
 }
 
 pub fn prefill_admitted(settings: &[crate::report::Setting]) -> bool {
@@ -202,14 +219,13 @@ pub fn prefill_admitted(settings: &[crate::report::Setting]) -> bool {
 
 /// Fail closed unless the set's windows are exactly its declared block counts under
 /// the sealed split rule; then check per-half rows and bucket balance.
-pub fn standard_windows(reference: &Reference, path: &str, admitted: bool) -> Result<Vec<Window>> {
+fn validate_standard(windows: &[&Window], positions: impl Fn(&Window) -> Vec<usize>) -> Result<()> {
     use std::collections::BTreeMap;
-    reference.validate()?;
-    standard_layout(reference)?;
-    ensure!(reference.windows.iter().all(|w| w.positions.len() == 512), "dataset differs from 512-row standard windows");
+    layout(windows)?;
+    ensure!(windows.iter().all(|w| positions(w).len() == 512), "dataset differs from 512-row standard windows");
     let halves: Vec<Vec<&Window>> = ["decode", "prefill"].iter().map(|half| {
-        let ids = standard_ids(reference, half).unwrap();
-        ids.iter().map(|id| reference.windows.iter().find(|w| &w.id == id).unwrap()).collect()
+        let ids = split_ids(windows, half).unwrap();
+        ids.iter().map(|id| *windows.iter().find(|w| &w.id == id).unwrap()).collect()
     }).collect();
     let mut buckets = Vec::new();
     for half in &halves {
@@ -217,7 +233,7 @@ pub fn standard_windows(reference: &Reference, path: &str, admitted: bool) -> Re
         let mut roles = BTreeMap::new();
         for w in half {
             *counts.entry(w.bucket.as_str()).or_insert(0i32) += 1;
-            for p in &w.positions { *roles.entry(w.roles[p.pos].as_str()).or_insert(0usize) += 1; }
+            for p in positions(w) { *roles.entry(w.roles[p].as_str()).or_insert(0usize) += 1; }
         }
         ensure!(roles.get("ctx").copied().unwrap_or(0) > 0,
             "standard-v2 requires context and generated rows in each half");
@@ -229,10 +245,18 @@ pub fn standard_windows(reference: &Reference, path: &str, admitted: bool) -> Re
     ensure!(buckets[0].keys().chain(buckets[1].keys()).all(|k|
         (buckets[0].get(k).copied().unwrap_or(0) - buckets[1].get(k).copied().unwrap_or(0)).abs() <= STANDARD_BUCKET_DIFF_MAX),
         "standard-v2 context buckets are not balanced");
+    Ok(())
+}
+
+pub fn standard_windows(reference: &Reference, path: &str, admitted: bool) -> Result<Vec<Window>> {
+    reference.validate()?;
+    let windows = window_refs(reference);
+    validate_standard(&windows, scored_positions)?;
     ensure!(matches!(path, "decode" | "prefill") && (admitted || path == "decode"),
         "standard-v2 prefill scoring not admitted");
     if !admitted { return Ok(reference.windows.clone()); }
-    Ok(halves[usize::from(path == "prefill")].iter().map(|w| (*w).clone()).collect())
+    let ids = split_ids(&windows, path)?;
+    Ok(ids.iter().map(|id| reference.windows.iter().find(|w| &w.id == id).unwrap().clone()).collect())
 }
 
 pub fn ensure_valid_publication(repo: &str, commit: &str, config: &str) -> Result<()> {
@@ -377,6 +401,7 @@ fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'st
         (ERNIE55_FLASH_REVISION, ERNIE55_FLASH_CONFIG) => Some(ERNIE55_FLASH_MANIFEST_SHA256),
         (LFM3_REVISION, LFM3_CONFIG) => Some(LFM3_MANIFEST_SHA256),
         (ERGO_REVISION, ERGO_CONFIG) => Some(ERGO_MANIFEST_SHA256),
+        (LING3_REVISION, LING3_CONFIG) => Some(LING3_MANIFEST_SHA256),
         (MIMO_PRO_MEDIA_REVISION, MIMO_PRO_MEDIA_CONFIG) => Some(MIMO_PRO_MEDIA_MANIFEST_SHA256),
         (GLM_REVISION, GLM_CONFIG) => Some("cc973cec8df82119ccd53367d014c73b271808a561f81d3629b06093de3b00e0"),
         (V4PRO_REVISION, V4PRO_CONFIG) => Some("7b4fd7b51670ff03fbfab6a21b72d999163ddee9bd3eec34c89f1d6c2f83488f"),
@@ -386,7 +411,7 @@ fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'st
 
 /// Offline-only loader for an already-cached sealed dataset publication.
 /// Returns `Ok(None)` if the manifest is not present in `cache`; never performs network I/O.
-pub fn load_cached(cache: &Path, repo: &str, commit: &str, config: &str) -> Result<Option<(Reference, String, Value)>> {
+fn cached_manifest(cache: &Path, repo: &str, commit: &str, config: &str) -> Result<Option<(PathBuf, String, Value)>> {
     ensure_valid_publication(repo, commit, config)?;
     ensure!(revision(commit), "dataset revision must be an immutable lowercase 40-hex HF commit");
     let parts: Vec<_> = repo.split('/').collect();
@@ -408,10 +433,11 @@ pub fn load_cached(cache: &Path, repo: &str, commit: &str, config: &str) -> Resu
                 "pinned publication logit root differs from highest official root {}", p.root);
         }
     }
-    let reference = load(&base, &manifest)?;
-    let qualification: Value = serde_json::from_slice(&checked(&base, "qualification.json",
-        manifest["qualification_sha256"].as_str().context("qualification hash")?)?)?;
-    let label = qualification_label(&qualification, &manifest)?;
+    Ok(Some((base, digest(&bytes), manifest)))
+}
+
+fn dataset_identity(qualification: &Value, manifest: &Value, repo: &str, commit: &str, config: &str) -> Result<Value> {
+    let label = qualification_label(qualification, manifest)?;
     let dataset = json!({
         "repository": repo,
         "revision": commit,
@@ -420,7 +446,133 @@ pub fn load_cached(cache: &Path, repo: &str, commit: &str, config: &str) -> Resu
         "root_checkpoint": manifest["root_checkpoint"],
         "text_checkpoint": manifest.get("text_checkpoint").unwrap_or(&manifest["checkpoint"]),
     });
-    Ok(Some((reference, digest(&bytes), dataset)))
+    Ok(dataset)
+}
+
+pub fn load_cached(cache: &Path, repo: &str, commit: &str, config: &str) -> Result<Option<(Reference, String, Value)>> {
+    let Some((base, digest, manifest)) = cached_manifest(cache, repo, commit, config)? else { return Ok(None); };
+    let reference = load(&base, &manifest)?;
+    let qualification: Value = serde_json::from_slice(&checked(&base, "qualification.json",
+        manifest["qualification_sha256"].as_str().context("qualification hash")?)?)?;
+    let dataset = dataset_identity(&qualification, &manifest, repo, commit, config)?;
+    Ok(Some((reference, digest, dataset)))
+}
+
+
+/// Authenticated panel metadata only. No scored tensor rows are loaded or synthesized.
+pub(crate) struct VerifiedPanel {
+    digest: String,
+    set_sha256: String,
+    dataset: Value,
+    expect: crate::reference::Expect,
+    windows: Vec<Window>,
+}
+
+pub(crate) fn load_cached_panel_metadata(cache: &Path, run: &crate::fidelity::Run) -> Result<Option<VerifiedPanel>> {
+    let dataset = run.dataset.as_ref().context("checked dual comparison requires published dataset metadata")?;
+    let repo = dataset["repository"].as_str().context("missing dataset repository")?;
+    let commit = dataset["revision"].as_str().context("missing dataset revision")?;
+    let config = dataset["config"].as_str().context("missing dataset config")?;
+    let Some((base, digest, manifest)) = cached_manifest(cache, repo, commit, config)? else { return Ok(None); };
+    let (panel, qualification) = panel_documents(&base, &manifest)?;
+    let dataset = dataset_identity(&qualification, &manifest, repo, commit, config)?;
+    let files = manifest["files"].as_array().context("tensor files")?;
+    let raw_windows = panel["windows"].as_array().context("panel windows")?;
+    ensure!(!raw_windows.is_empty() && files.len() == raw_windows.len(), "dataset window coverage differs");
+    let mut seen = std::collections::BTreeSet::new();
+    let mut windows = Vec::new();
+    for raw in raw_windows {
+        let entry = window_entry(files, raw)?;
+        let window = parse_panel_window(raw, &qualification, &manifest)?;
+        ensure!(seen.insert(window.id.clone()), "duplicate window {}", window.id);
+        ensure!(window.tokens.len() - window.score_from == 512 && entry["shape"] == json!([512,1024]),
+            "dataset scored row count differs");
+        windows.push(window);
+    }
+    if matches!(qualification["kind"].as_str(), Some("reference" | "reference_only")) {
+        layout(&windows.iter().collect::<Vec<_>>())?;
+    }
+    ensure!(dataset["root_checkpoint"]["id"].as_str().is_some_and(|s| !s.is_empty())
+        && dataset["text_checkpoint"].as_str().is_some_and(|s| !s.is_empty()), "missing panel root/text identity");
+    let set_sha256 = manifest["set_sha256"].as_str().context("missing set digest")?.to_owned();
+    ensure!(!set_sha256.is_empty(), "empty set digest");
+    let expect = serde_json::from_value(manifest["expect"].clone())?;
+    let verified = VerifiedPanel { digest, set_sha256, dataset, expect, windows };
+    verified.verify(run)?;
+    Ok(Some(verified))
+}
+
+/// Exact publication identity, with tier-specific metadata removed by the caller.
+pub(crate) fn verify_dataset_identity(dataset: &Value, manifest_dataset: &Value) -> Result<()> {
+    for field in ["repository", "revision", "config", "qualification", "root_checkpoint", "text_checkpoint"] {
+        ensure!(dataset.get(field) == manifest_dataset.get(field),
+            "claimed dataset.{field} differs from authentic sealed manifest");
+    }
+    ensure!(dataset == manifest_dataset, "claimed dataset publication metadata differs from authentic sealed manifest");
+    Ok(())
+}
+
+impl VerifiedPanel {
+    /// Validate exactly the authentic row keys and run identity, not absent reference logits.
+    pub(crate) fn verify(&self, run: &crate::fidelity::Run) -> Result<()> {
+        ensure!(run.reference_sha256 == self.digest && run.set_sha256 == self.set_sha256,
+            "run reference or set digest differs from sealed manifest");
+        let mut dataset = run.dataset.clone().context("missing dataset identity")?;
+        let object = dataset.as_object_mut().context("dataset must be an object")?;
+        let subset = object.remove("standard_subset");
+        verify_dataset_identity(&dataset, &self.dataset)?;
+        let expected_kind = match dataset["qualification"].as_str() {
+            Some("paired qualified") => "qualified-top1024-plus-tail",
+            Some("reference") => "reference-top1024-plus-tail",
+            Some("reference-only qualified") => "reference-only-top1024-plus-tail",
+            _ => anyhow::bail!("unsupported dataset qualification label"),
+        };
+        ensure!(run.kl_kind == expected_kind, "run KL estimator differs from sealed qualification");
+        if let Some(recorded) = &run.reference_selection {
+            ensure!(dataset["root_checkpoint"]["id"] == recorded.reference_root
+                && dataset["revision"] == recorded.revision && dataset["config"] == recorded.config,
+                "recorded reference resolution differs from manifest");
+            if let Some(text) = &recorded.text_checkpoint {
+                ensure!(dataset["text_checkpoint"] == *text, "recorded text checkpoint differs from manifest");
+            }
+        }
+        ensure!(run.floor_top1 == self.expect.top1_min && run.floor_kl == self.expect.kl_max
+            && run.tripwire_expect == self.expect.tripwires, "run expectations differ from sealed manifest");
+        let windows: Vec<&Window> = self.windows.iter().collect();
+        let path = match run.path_shape.as_str() {
+            "decode-shaped" => "decode", "prefill-shaped" => "prefill",
+            _ => anyhow::bail!("unknown scoring shape"),
+        };
+        let ids = match run.tier.as_str() {
+            STANDARD_TIER => {
+                validate_standard(&windows, sealed_positions)?;
+                let decode = split_ids(&windows, "decode")?;
+                let prefill = split_ids(&windows, "prefill")?;
+                let expected = json!({"version":STANDARD_TIER,"sha256":STANDARD_SPLIT_SHA256,
+                    "mode":format!("{} decode / {} prefill", decode.len(), prefill.len()),"decode":decode,"prefill":prefill});
+                ensure!(subset.as_ref() == Some(&expected), "standard_subset differs from authentic split");
+                if path == "decode" { decode } else { prefill }
+            }
+            "full" => {
+                ensure!(subset.is_none(), "full comparison must not claim a standard_subset");
+                windows.iter().map(|w| w.id.clone()).collect()
+            }
+            _ => anyhow::bail!("checked dual comparison requires Full or Standard-v2"),
+        };
+        let mut expected = std::collections::BTreeSet::new();
+        for w in windows.into_iter().filter(|w| ids.contains(&w.id)) {
+            for p in sealed_positions(w) {
+                expected.insert((w.id.as_str(), w.block.as_str(), w.bucket.as_str(), w.roles[p].as_str(), p));
+            }
+        }
+        let mut actual = std::collections::BTreeSet::new();
+        for row in &run.score.records {
+            ensure!(actual.insert((row.window.as_str(),row.block.as_str(),row.bucket.as_str(),row.role.as_str(),row.position)),
+                "duplicate scored row");
+        }
+        ensure!(actual == expected, "run row coverage differs from authentic panel");
+        Ok(())
+    }
 }
 
 pub fn download(agent: &ureq::Agent, cache: &Path, repo: &str, commit: &str, config: &str)
@@ -491,7 +643,7 @@ fn floats(bytes: &[u8]) -> Vec<f64> {
     bytes.chunks_exact(4).map(|b| f64::from(f32::from_le_bytes(b.try_into().unwrap()))).collect()
 }
 
-pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
+fn panel_documents(root: &Path, manifest: &Value) -> Result<(Value, Value)> {
     // Ergo's independent-window proof is qualified for the sealed publication
     // only; even local callers must use its exact immutable manifest.
     if is_ergo_reference(manifest) {
@@ -510,6 +662,38 @@ pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
             && manifest["checkpoint"] == manifest["root_checkpoint"]["id"],
             "reference-only panel identity differs");
     }
+    Ok((panel, qualification))
+}
+
+fn window_entry<'a>(files: &'a [Value], raw: &Value) -> Result<&'a Value> {
+    let matches: Vec<_> = files.iter().filter(|e| e["window"] == raw["id"]).collect();
+    ensure!(matches.len() == 1, "missing or duplicate tensor window");
+    Ok(matches[0])
+}
+
+fn parse_panel_window(raw: &Value, qualification: &Value, manifest: &Value) -> Result<Window> {
+    let mut value = raw.clone(); value["positions"] = json!([]); value["top_k"] = json!(1024);
+    let window: Window = serde_json::from_value(value)?;
+    if manifest["family"] == "lfm3" {
+        // qualification_label has required the official-full reference kind.
+        let proof = &qualification["official_full"]["windows"][window.id.as_str()];
+        ensure!(proof["tokens"] == json!(window.tokens.len())
+            && proof["tokens_sha256"] == digest(&serde_json::to_vec(&window.tokens)?),
+            "LFM3 official-full token proof differs: {}", window.id);
+    }
+    if is_ergo_reference(manifest) {
+        let proof = &qualification["independent_windows"]["windows"][window.id.as_str()];
+        ensure!(proof["tokens"] == json!(window.tokens.len())
+            && proof["tokens_sha256"] == digest(&serde_json::to_vec(&window.tokens)?)
+            && proof["query_heads_per_call"] == json!(if window.tokens.len() <= 8448 { 64 } else { 8 }),
+            "Ergo independent-window token or attention geometry differs: {}", window.id);
+    }
+    window.validate_metadata(manifest["vocab"].as_u64().context("missing vocabulary")? as usize)?;
+    Ok(window)
+}
+
+pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
+    let (panel, qualification) = panel_documents(root, manifest)?;
     let mut reference: Reference = serde_json::from_value(json!({"name":manifest["config"],
         "models":[manifest["checkpoint"]],"vocab":manifest["vocab"],"expect":manifest["expect"],
         "schema":"cuteafd.fidelity.reference/2","checkpoint":manifest["checkpoint"],
@@ -518,25 +702,8 @@ pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
     let windows = panel["windows"].as_array().context("panel windows")?;
     ensure!(files.len() == windows.len(), "dataset window coverage differs");
     for raw in windows {
-        let matches: Vec<_> = files.iter().filter(|e| e["window"] == raw["id"]).collect();
-        ensure!(matches.len() == 1, "missing or duplicate tensor window");
-        let entry = matches[0];
-        let mut value = raw.clone(); value["positions"] = json!([]); value["top_k"] = json!(1024);
-        let mut window: Window = serde_json::from_value(value)?;
-        if manifest["family"] == "lfm3" {
-            // qualification_label has required the official-full reference kind.
-            let proof = &qualification["official_full"]["windows"][window.id.as_str()];
-            ensure!(proof["tokens"] == json!(window.tokens.len())
-                && proof["tokens_sha256"] == digest(&serde_json::to_vec(&window.tokens)?),
-                "LFM3 official-full token proof differs: {}", window.id);
-        }
-        if is_ergo_reference(manifest) {
-            let proof = &qualification["independent_windows"]["windows"][window.id.as_str()];
-            ensure!(proof["tokens"] == json!(window.tokens.len())
-                && proof["tokens_sha256"] == digest(&serde_json::to_vec(&window.tokens)?)
-                && proof["query_heads_per_call"] == json!(if window.tokens.len() <= 8448 { 64 } else { 8 }),
-                "Ergo independent-window token or attention geometry differs: {}", window.id);
-        }
+        let entry = window_entry(files, raw)?;
+        let mut window = parse_panel_window(raw, &qualification, manifest)?;
         let bytes = checked(root, entry["path"].as_str().context("tensor path")?, entry["sha256"].as_str().context("tensor hash")?)?;
         ensure!(entry["bytes"].as_u64() == Some(bytes.len() as u64), "tensor byte length differs");
         let n = window.tokens.len().checked_sub(window.score_from).context("invalid score start")?;
@@ -773,6 +940,57 @@ fn ernie55_flash_reference_sources(provenance: &Value, manifest: &Value) -> bool
         && ERNIE55_FLASH_SGLANG_FILES.iter().all(|(path, digest)| source["sglang_files"][*path] == *digest)
 }
 
+pub(crate) const LING3_ROOT: &str = "inclusionAI/Ling-3.2-flash";
+const LING3_ROOT_REVISION: &str = "e3042e5f03c61d012b1574a0956bb03b16f464fc";
+const LING3_VLLM_FILES: [(&str, &str); 5] = [
+    ("vllm/model_executor/layers/activation.py", "ad0c12977ac901c38bffd94b0068236a639647e5f65e9c1b78d97e30d27d590a"),
+    ("vllm/model_executor/layers/rotary_embedding/bailing_mrope.py", "074e1b9e8add2f6a36a3fa6b9b5d1536316475723af67993e856aab47123526e"),
+    ("vllm/model_executor/models/bailing_moe_v3.py", "11ea2e14af3e4c82653e82e933c0364cf90ec9e2eb6e218f218cab8b75d7bc9f"),
+    ("vllm/model_executor/models/bailing_moe_v3_mtp.py", "8bf94e7632729208830f16602bc04954e3c1ad5907ee99742aeed008c86f04d7"),
+    ("vllm/model_executor/models/bailing_moe_v3_vl.py", "973c862e4833fb145def7f0bd40bf3e5c7d8fafd10106b452b74b7108075b270"),
+];
+const LING3_SGLANG_FILES: [(&str, &str); 1] = [
+    ("python/sglang/srt/models/bailing_moe_v3.py", "4658f12c696ad1e106d8df2f597c49d629fe86aaff313dfcc16d0cc9e9233808"),
+];
+/// The official BF16 runtime's rounding points, which this reference deliberately keeps in F32.
+const LING3_ROUNDING_POINTS: [&str; 4] = ["kda_conv_round", "kda_qk_round", "mla_gate_round", "rope_phase_round"];
+
+/// The official FP8 release computed in F32 with no BF16 rounding points: pinned upstream
+/// sources, the F32 reference definition and the strict official-forward self-check.
+fn ling3_reference_sources(provenance: &Value, manifest: &Value) -> bool {
+    let source = &provenance["source_pin"];
+    let definition = &provenance["reference_definition"];
+    let forward = &provenance["official_forward"];
+    let sha256 = |value: &Value| value.as_str().is_some_and(|s| s.len() == 64 &&
+        s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    manifest["root_checkpoint"]["id"] == LING3_ROOT
+        && manifest["root_checkpoint"]["revision"] == LING3_ROOT_REVISION
+        && manifest["vocab"] == 157184
+        && provenance["source_identity_provider"] == "families.ling3.golden"
+        && source["checkpoint"] == LING3_ROOT && source["revision"] == LING3_ROOT_REVISION
+        && source["vllm_revision"] == "3e8d2867b46a52e75c5191c151ace1bb01d3ecfd"
+        && source["sglang_revision"] == "aa754655a936ff17a0efe2b256303fa7f1604ae5"
+        && source["config_sha256"] == provenance["snapshot_identity"]["config_sha256"]
+        && source["index_sha256"] == "46a6a6a82accec4ee1e84ee0297d5af8aa3ba042056c5d9528672d6f184d71d1"
+        && source["modeling_sha256"] == "7f6599cc435175ec768569d638fe9b75c0fe1cf6641e6f58eda6bcd3c1fab69d"
+        && ["config_sha256", "numerics_source_sha256", "common_sha256", "shape_invariant_sha256", "kda_math_sha256",
+            "model_sha256", "vision_sha256", "sources_sha256", "golden_sha256", "layer_major_sha256"]
+            .iter().all(|key| sha256(&source[*key]))
+        && source["vllm_files"].as_object().is_some_and(|files| files.len() == LING3_VLLM_FILES.len())
+        && LING3_VLLM_FILES.iter().all(|(path, digest)| source["vllm_files"][*path] == *digest)
+        && source["sglang_files"].as_object().is_some_and(|files| files.len() == LING3_SGLANG_FILES.len())
+        && LING3_SGLANG_FILES.iter().all(|(path, digest)| source["sglang_files"][*path] == *digest)
+        && LING3_ROUNDING_POINTS.iter().all(|name| definition["rounding_points"][*name] == "f32")
+        && definition["bf16_rounding_points"] == json!([])
+        && definition["tile_geometry"]["linear_rows"] == 128
+        && definition["harness_commit"] == provenance["harness_commit"]
+        && forward["passed"] == true
+        && forward["limits"] == json!({"top1_min": 0.99, "kl_max": 0.0001, "relative_logit_l2_max": 0.01})
+        && forward["top1"].as_f64().is_some_and(|x| x.is_finite() && (0.99..=1.0).contains(&x))
+        && forward["kl"].as_f64().is_some_and(|x| x.is_finite() && (0.0..=1e-4).contains(&x))
+        && forward["relative_logit_l2"].as_f64().is_some_and(|x| x.is_finite() && (0.0..=0.01).contains(&x))
+}
+
 /// LFM3's official full-sequence forward is a distinct reference contract,
 /// not evidence of fixed-tile prefix invariance. Keep its exact source pins.
 fn lfm3_official_full_qualification(qualification: &Value, manifest: &Value) -> Result<()> {
@@ -945,6 +1163,8 @@ fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'stat
             hy4_full_reference_sources(provenance, manifest)
         } else if manifest["family"] == "ernie55_flash" {
             ernie55_flash_reference_sources(provenance, manifest)
+        } else if manifest["family"] == "ling3" {
+            ling3_reference_sources(provenance, manifest)
         } else if manifest["family"] == "inkling2" {
             inkling_reference_sources(provenance, manifest)
         } else if manifest["family"] == "inkling2_mini" {
@@ -1335,6 +1555,98 @@ mod tests {
             changed["reference_provenance"]["source_pin"][key] = Value::Null;
             assert!(qualification_label(&changed, &manifest).is_err(), "{key}");
         }
+    }
+
+    #[test]
+    fn ling3_reference_requires_vendor_pins_f32_rounding_and_strict_official_forward() {
+        let (mut qualification, mut manifest) = kimi_reference_qualification();
+        manifest["family"] = json!("ling3");
+        manifest["vocab"] = json!(157184);
+        manifest["root_checkpoint"] = json!({"id": LING3_ROOT, "revision": LING3_ROOT_REVISION});
+        for path in ["reference_provenance", "prefix_qualification"] {
+            qualification[path]["snapshot_identity"]["checkpoint"] = json!(LING3_ROOT);
+            qualification[path]["snapshot_identity"]["snapshot_revision"] = json!(LING3_ROOT_REVISION);
+        }
+        qualification["prefix_qualification"]["vocab"] = json!(157184);
+        let provenance = &mut qualification["reference_provenance"];
+        provenance["source_identity_provider"] = json!("families.ling3.golden");
+        provenance["harness_commit"] = json!("a".repeat(40));
+        let mut source = json!({
+            "checkpoint": LING3_ROOT,
+            "revision": LING3_ROOT_REVISION,
+            "vllm_revision": "3e8d2867b46a52e75c5191c151ace1bb01d3ecfd",
+            "sglang_revision": "aa754655a936ff17a0efe2b256303fa7f1604ae5",
+            "config_sha256": provenance["snapshot_identity"]["config_sha256"],
+            "index_sha256": "46a6a6a82accec4ee1e84ee0297d5af8aa3ba042056c5d9528672d6f184d71d1",
+            "modeling_sha256": "7f6599cc435175ec768569d638fe9b75c0fe1cf6641e6f58eda6bcd3c1fab69d",
+            "vllm_files": LING3_VLLM_FILES.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
+            "sglang_files": LING3_SGLANG_FILES.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
+        });
+        for key in ["numerics_source_sha256", "common_sha256", "shape_invariant_sha256", "kda_math_sha256",
+            "model_sha256", "vision_sha256", "sources_sha256", "golden_sha256", "layer_major_sha256"] {
+            source[key] = json!("d".repeat(64));
+        }
+        provenance["source_pin"] = source;
+        provenance["reference_definition"] = json!({
+            "rounding_points": {"kda_conv_round": "f32", "kda_qk_round": "f32", "mla_gate_round": "f32", "rope_phase_round": "f32"},
+            "bf16_rounding_points": [], "tile_geometry": {"linear_rows": 128}, "harness_commit": "a".repeat(40)});
+        provenance["official_forward"] = json!({"passed": true, "top1": 1.0, "kl": 6.1e-11, "relative_logit_l2": 2.85e-6,
+            "limits": {"top1_min": 0.99, "kl_max": 0.0001, "relative_logit_l2_max": 0.01}});
+        assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
+        for key in ["vllm_revision", "sglang_revision", "index_sha256", "modeling_sha256", "numerics_source_sha256"] {
+            let mut changed = qualification.clone();
+            changed["reference_provenance"]["source_pin"][key] = Value::Null;
+            assert!(qualification_label(&changed, &manifest).is_err(), "{key}");
+        }
+        for (path, value) in [
+            ("/reference_definition/rounding_points/mla_gate_round", json!("bf16")),
+            ("/reference_definition/bf16_rounding_points", json!(["mla_gate_round"])),
+            ("/reference_definition/harness_commit", json!("b".repeat(40))),
+            ("/official_forward/passed", json!(false)),
+            ("/official_forward/kl", json!(0.0952)),
+            ("/official_forward/kl", json!(-1e-12)),
+            ("/official_forward/kl", json!("6.1e-11")),
+            ("/official_forward/top1", json!(1.01)),
+            ("/official_forward/top1", json!(0.98)),
+            ("/official_forward/relative_logit_l2", json!(-1e-6)),
+            ("/official_forward/relative_logit_l2", json!(0.02)),
+            ("/official_forward/limits/kl_max", json!(1.0)),
+            ("/source_pin/vllm_files/vllm~1model_executor~1models~1bailing_moe_v3.py", json!("f".repeat(64))),
+        ] {
+            let mut changed = qualification.clone();
+            *changed["reference_provenance"].pointer_mut(path).unwrap() = value;
+            assert!(qualification_label(&changed, &manifest).is_err(), "{path}");
+        }
+        let mut other = manifest.clone();
+        other["vocab"] = json!(157185);
+        assert!(qualification_label(&qualification, &other).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires locally staged sealed Ling-3.2-flash F32 reference"]
+    fn prepared_ling3_reference() {
+        let root = PathBuf::from(std::env::var_os("CUTEAFD_LING3_REFERENCE_CONFIG").unwrap());
+        let bytes = std::fs::read(root.join("manifest.json")).unwrap();
+        assert_eq!(digest(&bytes), LING3_MANIFEST_SHA256);
+        let manifest: Value = serde_json::from_slice(&bytes).unwrap();
+        let qualification: Value = serde_json::from_slice(&std::fs::read(root.join("qualification.json")).unwrap()).unwrap();
+        assert_eq!(pinned_manifest_sha256(REPOSITORY, LING3_REVISION, LING3_CONFIG), Some(LING3_MANIFEST_SHA256));
+        assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
+        let reference = load(&root, &manifest).unwrap();
+        assert_eq!(reference.windows.len(), 64);
+        assert_eq!(reference.windows.iter().map(|w| w.positions.len()).sum::<usize>(), 32768);
+        for path in ["/reference_provenance/reference_definition/rounding_points/kda_qk_round",
+            "/reference_provenance/official_forward/passed", "/prefix_qualification/argmax_disagreements"] {
+            let mut bad = qualification.clone();
+            *bad.pointer_mut(path).unwrap() = json!("bf16");
+            assert!(qualification_label(&bad, &manifest).is_err(), "{path}");
+        }
+        let mut paired = qualification.clone();
+        paired["kind"] = json!("paired");
+        assert!(qualification_label(&paired, &manifest).is_err());
+        let mut renamed = manifest.clone();
+        renamed["root_checkpoint"]["id"] = json!("other/Ling-3.2-flash");
+        assert!(qualification_label(&qualification, &renamed).is_err());
     }
 
     #[test]
@@ -1788,7 +2100,7 @@ mod tests {
             (MINIMAX_M3_REVISION, MINIMAX_M3_CONFIG), (INKLING2_REVISION, INKLING2_CONFIG),
             (INKLING2_MINI_REVISION, INKLING2_MINI_CONFIG),
             (HY4_REVISION, HY4_CONFIG), (HY4_FULL_REVISION, HY4_FULL_CONFIG),
-            (ERNIE55_FLASH_REVISION, ERNIE55_FLASH_CONFIG)] {
+            (ERNIE55_FLASH_REVISION, ERNIE55_FLASH_CONFIG), (LING3_REVISION, LING3_CONFIG)] {
             let root = temporary.path().join("wrldsuksgo2mars--cuteafd-fidelity").join(revision);
             std::fs::create_dir_all(root.join(config)).unwrap();
             let manifest = b"{}";

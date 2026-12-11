@@ -13,7 +13,7 @@ prepared corpus, preflight boundaries and receipts; it is orchestration.
 
 Order: ``corpus`` (render the panel), ``audit``, ``preflight`` (reference
 forward), ``run`` (``--layers N`` for a pilot over the leading layers), then
-``verify``. Publishing (``publish``; its environment and run recipe are in ``publish.py``) is a separate step after a passed verification.
+``verify``. Publishing (``publish``; its environment and run recipe are in ``publish.py``) is a separate step after a verification whose package checks all passed (the loader check is optional).
 """
 from __future__ import annotations
 
@@ -225,8 +225,25 @@ def _admit(journal, adapter, plan, read_plan, profile, workers, recipe, root, de
     journal.event("admission", memory=memory, disk=disk)
 
 
-def run(recipe, root, *, device, layers=None, workers=None, witness=False, budgets=None, hooks=None):
-    """Run or resume the causal pass; a complete pass ends with the package metadata."""
+def _reply_ref(adapter_class, source, records, manifest, root, *, device, store):
+    """Pre-stage (RFC #573 R2 section 5): the family's reply-reference sidecar from a SOURCE-only pass,
+    linked from the family store when it holds one for this source, else computed under
+    ``ROOT/reply-ref`` (and stored). Never from the causal quantized forward that follows."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import torch
+    import reply_ref
+    from . import journal as journaling
+    return reply_ref.ensure(adapter_class, source, [torch.tensor(row["input_ids"]) for row in records],
+                            Path(root) / "reply-ref", corpus_digest=journaling.file_digest(
+                                Path(root) / "corpus/manifest.json"),
+                            dataset=manifest["dataset"], device=device, store=store)
+
+
+def run(recipe, root, *, device, layers=None, workers=None, witness=False, budgets=None, hooks=None,
+        reply_ref_store=None):
+    """Run or resume the causal pass; a complete pass ends with the package metadata.
+
+    A complete MC pass first runs the reply-reference pre-stage; pilots and plain packages skip it."""
     import torch
     from . import adapters, calibrate, encode, fork, journal as journaling, profiles, writer
     root = Path(root).resolve()
@@ -240,6 +257,9 @@ def run(recipe, root, *, device, layers=None, workers=None, witness=False, budge
     contract, codec = recipe.contract(), encode.ForkCodec(recipe.codebook)
     profile = profiles.profile(contract.host_class)
     plan = _plan(recipe, adapter, codec.codebook)
+    reply = None
+    if adapter.complete and not plan.plain:
+        reply = _reply_ref(adapter_class, source, records, manifest, root, device=device, store=reply_ref_store)
     identity = _identity(recipe, root, source, adapter, units=adapter.units())
     provenance = dict(schema="cuteafd-mcq-v1", identity=journaling.digest(identity),
                       source=dict(repo=source.repo, revision=source.revision), fork=identity["fork"],
@@ -247,7 +267,7 @@ def run(recipe, root, *, device, layers=None, workers=None, witness=False, budge
                       components=manifest["components"], corpus_manifest_xxh3_128=identity["corpus"])
     recipe.output.mkdir(parents=True, exist_ok=True)
     journal = journaling.Journal(root / "journal", recipe.output, identity, plan.files)
-    sink = writer.Writer(journal, plan, adapter, codec.codebook, provenance=provenance)
+    sink = writer.Writer(journal, plan, adapter, codec.codebook, provenance=provenance, reply_ref=reply)
     read_plan = [group for unit in adapter.units() if unit not in journal.sealed for group in adapter.read_plan(unit)]
     workers = profile.workers if workers is None else workers
     watchdog = None
@@ -321,6 +341,9 @@ def main(argv=None):
                                                    "(preflight: scope the receipt to that pilot)")
     parser.add_argument("--panel", type=Path, help="corpus: the pinned panel dataset snapshot")
     parser.add_argument("--workers", type=int, help="run: expert slot workers (default: the memory profile's)")
+    parser.add_argument("--reply-ref-store", type=Path,
+                        help="run: the family store of reply-reference sidecars (one per source repo@revision); "
+                             "linked when it holds this source's, else filled by the pre-stage")
     parser.add_argument("--witness", action="store_true",
                         help="run: record raw Hessian, route and boundary digests per layer (determinism matrix)")
     parser.add_argument("--planner", type=Path, help="verify: the cuteafd binary for the loader check")
@@ -358,7 +381,7 @@ def main(argv=None):
         result = preflight(recipe, args.root, device=args.device, layers=args.layers)
     elif args.command == "run":
         result = run(recipe, args.root, device=args.device, layers=args.layers, workers=args.workers,
-                     witness=args.witness)
+                     witness=args.witness, reply_ref_store=args.reply_ref_store)
     else:
         result = verify(recipe, args.root, device=args.device, layers=args.layers, planner=args.planner,
                         plan_arguments=shlex.split(args.plan_args), exhaustive=args.exhaustive, baseline=args.baseline)

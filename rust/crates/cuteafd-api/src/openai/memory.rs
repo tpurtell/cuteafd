@@ -10,6 +10,13 @@ pub fn publish_memory_inventory(value: Value) {
     *INVENTORY.write().unwrap_or_else(|e| e.into_inner()) = value;
 }
 
+/// The admitted KV page geometry (`pages`, `tokens_per_page`, `capacity_tokens`) of the published
+/// inventory, which `/v1/stats` also carries; `None` before the first publish or when the family
+/// published none.
+pub(super) fn kv_geometry() -> Option<Value> {
+    INVENTORY.read().unwrap_or_else(|e| e.into_inner()).get("kv_geometry").filter(|geometry| geometry.is_object()).cloned()
+}
+
 #[derive(Clone)]
 struct Dashboard { console: Arc<ConsoleHub>, stats: SharedStats, diagnostics: Option<fn(&mut Value)> }
 

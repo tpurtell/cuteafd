@@ -228,6 +228,26 @@ pub struct SparkRuntimeInventory {
     pub pinned_workspace_bytes: u64,
 }
 
+/// Outcome of Spark-side Remote Engram host-arena push during model admission (Item #570).
+///
+/// Carried as a required field on [`ModelAdmissionResponse`] (same-build peers, no compat shim)
+/// so every Spark rank settles the coordinated push group before acknowledging readiness
+/// without killing the worker process on a clean push-group decline.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RemoteEngramAdmissionOutcome {
+    /// Remote Engram host-arena push was not requested for this admission (inactive or
+    /// `CoordinatorRdmaWrite` fill mode).
+    #[default]
+    NotRequested,
+    /// Every SparkNest host-arena push pass committed, delivered byte count matched, and the
+    /// backing converted to a 2 MiB `ThpHostArena` prior to `ModelAdmissionResponse` ack.
+    Accepted,
+    /// The SparkNest push group declined or aborted cleanly; every rank dropped/unmapped its
+    /// host-arena backing prior to ack (`0` bytes retained in `prepopulated_engram`).
+    Declined { reason: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelAdmissionResponse {
@@ -238,6 +258,7 @@ pub struct ModelAdmissionResponse {
     pub mapped_ring_bytes: u64,
     pub host_exchange_bytes: u64,
     pub row_indices_bytes: u64,
+    pub remote_engram: RemoteEngramAdmissionOutcome,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

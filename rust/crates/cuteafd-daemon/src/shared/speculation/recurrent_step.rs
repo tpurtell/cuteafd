@@ -18,6 +18,16 @@ impl Rank<'_> {
     /// Run only once after recorded push commit; sources are not execution-ready
     /// until the caller has joined this stream before publishing readiness.
     pub fn initialize_derived(&self)->Result<()> {
+        self.initialize_derived_with(false)
+    }
+
+    /// Mini's admitted startup uploads have exact destination-keyed pinned
+    /// owners, not an undeclared persistent synchronous staging window.
+    pub(crate) fn initialize_derived_ordered(&self)->Result<()> {
+        self.initialize_derived_with(true)
+    }
+
+    fn initialize_derived_with(&self, ordered: bool)->Result<()> {
         let c=&self.config.transformer;let lib=self.stream.device.library;
         let count=(c.layers+1)*self.config.taps.len();
         let mut source=vec![0u8;count*2];
@@ -30,10 +40,20 @@ impl Rank<'_> {
             values.into_iter().map(move |value|bf16(value/sum))
         }).collect::<Vec<_>>();
         ensure!(alpha.len()==count,"recurrent fuse softmax row inventory differs");
-        lib.copy_h2d(self.weights.derived("derived.fuse_alpha")?.buffer,bytes(&alpha))?;
+        let upload = |dst: Buffer, data: &[u8]| -> Result<()> {
+            if ordered {
+                // SAFETY: fresh admitted destination on this rank's stream;
+                // its reserved source remains valid until the copy completes.
+                unsafe {
+                    lib.reserve_h2d_ordered(dst, self.stream.raw)?;
+                    lib.copy_h2d_reserved(dst, data, self.stream.raw)
+                }
+            } else { lib.copy_h2d(dst, data) }
+        };
+        upload(self.weights.derived("derived.fuse_alpha")?.buffer,bytes(&alpha))?;
         let theta=c.rope_theta as f32;
         let inverse=(0..c.head_dim/2).map(|index|1.0f32/theta.powf((2*index) as f32/c.head_dim as f32)).collect::<Vec<_>>();
-        lib.copy_h2d(self.buffer("rotary.frequencies")?,bytes(&inverse))?;
+        upload(self.buffer("rotary.frequencies")?,bytes(&inverse))?;
         Ok(())
     }
 

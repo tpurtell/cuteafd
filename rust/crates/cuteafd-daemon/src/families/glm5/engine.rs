@@ -10,6 +10,8 @@
 //! A long Spark prefill chunk runs as two lanes of consecutive rows, each with
 //! its own workspace and transport ([`GlmEngine::prefill`]): one lane's Spark
 //! wave stays in flight while the other lane's GPU layers run.
+#[cfg(test)]
+use crate::shared::decode_graph::resolve_decode_graph_buckets;
 use super::weights::{GlmLayer, GlmWeights};
 use crate::shared::launch_grid::Fp8QuantizeGrid;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, Tag};
@@ -34,7 +36,7 @@ use std::ffi::c_void;
 use crate::shared::experts::rtx::{pair::Pair, ExpertInput, Routes, ExchangeDtype, RtxExpertLayer};
 use crate::shared::decode_graph::{
     BucketedTailCapturePolicy, DecodeGraphBuckets, LiveDecodeRequirements,
-    check_bucket_thresholds, resolve_decode_graph_buckets, resolve_live_program,
+    check_bucket_thresholds, resolve_live_program,
     zero_waste_row_bucket, zero_waste_row_buckets,
 };
 use cuteafd_ffi::{DecodeStepHeader, LiveDecodeAbiRequirements};
@@ -1377,11 +1379,12 @@ impl<'a> GlmEngine<'a> {
         // per-rank typed `*_live` handles inside `resolve_decode_graph_buckets`.
         let core_thresholds = (effective != DecodeGraphBuckets::Off && self.use_graphs)
             .then(|| self.collect_core_projection_thresholds());
-        let active = resolve_decode_graph_buckets(
+        let active = crate::shared::decode_graph::resolve_decode_graph_buckets_with_preflight(
             family,
-            effective,
+            mode,
             self.use_graphs,
             buckets,
+            (effective != mode).then_some(crate::shared::decode_graph::BucketReason::FamilyUnqualified),
             || self.live_decode_requirements(),
             |buckets| {
                 let mut thresholds = super::core_runtime::glm_projection_thresholds();

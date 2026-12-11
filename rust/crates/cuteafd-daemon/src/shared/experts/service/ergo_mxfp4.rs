@@ -34,6 +34,7 @@ fn reply(prefill: bool) -> Reply {
     Reply::spark(
         cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
             cuteafd_core::spark_reply::requested(),
+            cuteafd_loader::families::ergo::NativeSparkFormat::Mxfp4,
         ),
         prefill,
     )
@@ -511,7 +512,7 @@ mod tests {
             let widest = *widths(world).unwrap().last().unwrap();
             assert_eq!(
                 bytes.scratch,
-                cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(widest, 512).unwrap() as u64
+                cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(widest, 512, cuteafd_ffi::ergo::expert_activations()).unwrap() as u64
             );
             assert_eq!(bytes.io, 512 * (HIDDEN * 33 / 32 + (TOPK + 1) * 4) as u64);
             assert_eq!(bytes.pinned_staging, 256 * TOPK as u64 * 4);

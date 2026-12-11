@@ -353,19 +353,32 @@ fn dspark_resident_bytes(config: &serde_json::Value, slots: usize, sequences: us
 pub fn block_dspark_resident_bytes(config: &serde_json::Value, slots: usize, sequences: usize, sms: u64,
     representation: GlmDraftRepresentation, mode: u8, capacity: usize, kv_cache: cuteafd_core::GqaPlaneKvLayout)
     -> Result<DraftResidency, GlmDraftStorageError> {
+    let cfg = crate::formats::block_dspark::BlockDsparkConfig::from_json(config)
+        .map_err(|_| GlmDraftStorageError::Unsupported("invalid dSpark checkpoint"))?;
+    if cfg.window.is_some_and(|window| capacity != window) {
+        return Err(GlmDraftStorageError::Unsupported("invalid dSpark context admission"));
+    }
+    let keys = capacity.checked_add(cfg.block).ok_or(GlmDraftStorageError::Overflow)?;
+    config_resident_bytes(&cfg, slots, sequences, sms, representation, mode, capacity, keys, kv_cache)
+}
+
+/// The inventory of `cfg` with slot-local planes of `capacity` rows and an attention
+/// workspace for `keys` keys per step.
+#[allow(clippy::too_many_arguments)]
+fn config_resident_bytes(cfg: &crate::formats::block_dspark::BlockDsparkConfig, slots: usize, sequences: usize,
+    sms: u64, representation: GlmDraftRepresentation, mode: u8, capacity: usize, keys: usize,
+    kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<DraftResidency, GlmDraftStorageError> {
     if mode > 2 || sms == 0 || sms > 4096 {
         return Err(GlmDraftStorageError::Unsupported("invalid draft scratch mode or SM count"));
     }
-    let cfg = crate::formats::block_dspark::BlockDsparkConfig::from_json(config)
-        .map_err(|_| GlmDraftStorageError::Unsupported("invalid dSpark checkpoint"))?;
-    if capacity == 0 || cfg.window.is_some_and(|window| capacity != window)
+    if capacity == 0
         || capacity.checked_add(cfg.block).is_none_or(|keys| keys > i32::MAX as usize)
         || slots.checked_mul(capacity).is_none_or(|rows| rows > i32::MAX as usize) {
         return Err(GlmDraftStorageError::Unsupported("invalid dSpark context admission"));
     }
     let (h, inter, layers, heads, kvh, dim, vocab) = (cfg.hidden as u64, cfg.intermediate as u64,
         cfg.layers as u64, cfg.heads as u64, cfg.kv_heads as u64, cfg.head_dim as u64, cfg.vocab as u64);
-    let (taps, block, capacity) = (cfg.taps.len() as u64, cfg.block as u64, capacity as u64);
+    let (taps, block, capacity, keys) = (cfg.taps.len() as u64, cfg.block as u64, capacity as u64, keys as u64);
     if [h,inter,layers,heads,kvh,vocab,block,taps].iter().any(|&n| n > 1_000_000)
         || layers > 1024 || heads > 4096 || kvh > 4096 || taps > 1024 || block > 128
         || !matches!(dim, 64 | 128) || heads % kvh != 0 || taps == 0
@@ -393,7 +406,7 @@ pub fn block_dspark_resident_bytes(config: &serde_json::Value, slots: usize, seq
     let mut workspace = 4 << 20;
     for (a,b,c) in terms { workspace = add(workspace,mul(mul(a,b)?,c)?.max(256))?; }
     let attention_scratch = crate::serving_capacity::draft_attention_workspace_bytes(
-        sequences as u64, kvh, (heads / kvh * block).div_ceil(32), add(capacity,block)?, dim, sms)
+        sequences as u64, kvh, (heads / kvh * block).div_ceil(32), keys, dim, sms)
         .map_err(|_| GlmDraftStorageError::Overflow)?.max(256);
     workspace = add(workspace,add(mul(sequences as u64,296*8)?,mul(rows,4)?)?.max(256))?;
     let mut scratch_shapes = shapes.to_vec(); scratch_shapes.push((h,mul(2,kv)?));
@@ -403,20 +416,24 @@ pub fn block_dspark_resident_bytes(config: &serde_json::Value, slots: usize, seq
         weights: crate::placement::ResidentWeights(weights) })
 }
 
-/// Shared-pool inventory: replace the legacy slot-local full-context planes
-/// with the target-token-sized cache and its immutable page-table allocation.
+/// The inventory under `storage`: paged storage replaces the slot-local planes with
+/// the target-token-sized pool and its page-table allocation, and sizes attention
+/// scratch from the bounded scan, never from a windowed drafter's context limit.
 #[allow(clippy::too_many_arguments)]
 pub fn block_dspark_paged_resident_bytes(config: &serde_json::Value, slots: usize, sequences: usize,
-    sms: u64, representation: GlmDraftRepresentation, mode: u8, context: usize,
+    sms: u64, representation: GlmDraftRepresentation, mode: u8,
+    storage: crate::formats::block_dspark::DraftStorage,
     target_tokens: usize, kv: cuteafd_core::GqaPlaneKvLayout)
     -> Result<DraftResidency, GlmDraftStorageError> {
     let cfg = crate::formats::block_dspark::BlockDsparkConfig::from_json(config)
+        .and_then(|cfg| cfg.with_storage(storage))
         .map_err(|_| GlmDraftStorageError::Unsupported("invalid dSpark checkpoint"))?;
-    let layout = cfg.paged_cache_layout(slots, context, target_tokens, kv)
+    let layout = cfg.paged_cache_layout(storage, slots, target_tokens, kv)
         .map_err(|_| GlmDraftStorageError::Unsupported("invalid dSpark paged admission"))?;
-    let residency = block_dspark_resident_bytes(config, slots, sequences, sms,
-        representation, mode, context, kv)?;
-    if cfg.window.is_some() { return Ok(residency); }
+    let context = storage.capacity();
+    let residency = config_resident_bytes(&cfg, slots, sequences, sms, representation, mode, context,
+        storage.scan_keys(cfg.block), kv)?;
+    if !storage.is_paged() { return Ok(residency); }
     let old = mul(mul(mul(slots as u64, context as u64)?, cfg.layers as u64)?,
         mul(2, kv.plane_record_bytes(cfg.kv_heads, cfg.head_dim) as u64)?)?;
     let tables = layout.page_table_bytes.max(256);
@@ -581,7 +598,7 @@ mod tests {
         assert_eq!(cfg.taps, [75,79,83,87,91]);
         let bytes = |config: &serde_json::Value, slots| block_dspark_paged_resident_bytes(
             config, slots, 1, 188, GlmDraftRepresentation::Bf16Only, 0,
-            2048, 1_393_792, GqaPlaneKvLayout::Bf16).unwrap();
+            crate::formats::block_dspark::DraftStorage::Ring { window: 2048 }, 1_393_792, GqaPlaneKvLayout::Bf16).unwrap();
         let rank512 = bytes(&config, 1);
         assert_eq!(bytes(&config, 2).owned - rank512.owned, 40 << 20);
         config["markov_rank"] = serde_json::json!(256);

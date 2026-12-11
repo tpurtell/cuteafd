@@ -158,3 +158,121 @@ def test_resolved_core_identity_is_precision_only(family):
     assert "core-original-dtype" not in allowed
     assert "view.original_core_dtype()" in settings
     assert "declared_view()" in settings
+
+
+def _sidecar(root, layers=(1, 2), experts=4, intermediate=8, metadata=None):
+    """A reply-reference sidecar written by hand: per layer F32 [E, I] means and I32 [E] rows."""
+    import struct
+    source = json.loads((FIXTURE / mc.MANIFEST).read_text())["source"]
+    header, payload = {"__metadata__": metadata or mc.reply_ref_metadata(source)}, b""
+    for layer in layers:
+        mean, rows = mc.reply_ref_tensors(layer)
+        for name, dtype, shape, data in ((mean, "F32", [experts, intermediate],
+                                          struct.pack(f"<{experts * intermediate}f", *range(experts * intermediate))),
+                                         (rows, "I32", [experts], struct.pack(f"<{experts}i", *range(experts)))):
+            header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [len(payload), len(payload) + len(data)]}
+            payload += data
+    text = json.dumps(header).encode()
+    text += b" " * (-len(text) % 8)
+    data = struct.pack("<Q", len(text)) + text + payload
+    (root / mc.REPLY_REF_FILE).write_bytes(data)
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def _reply_ref(manifest, digest, **changes):
+    entry = {"schema": mc.REPLY_REF_SCHEMA, "file": mc.REPLY_REF_FILE, "sha256": digest,
+             "source": dict(manifest["source"]), "layers": [1, 2], "experts": 4, "intermediate": 8,
+             "dtype": "F32", "min_rows": 8,
+             "calibration": {"dataset": {"repo_id": "wrldsuksgo2mars/agentic-quant-panel-v3",
+                                         "revision": "e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99",
+                                         "sha256sums_sha256": "b" * 64},
+                             "tokens": 1000, "method": mc.REPLY_REF_METHOD, "producer": {"commit": "c" * 40}}}
+    entry.update(changes)
+    return entry
+
+
+def test_reply_ref_builds_without_changing_any_view(tmp_path):
+    shutil.copytree(FIXTURE, tmp_path, dirs_exist_ok=True)
+    manifest = json.loads((tmp_path / mc.MANIFEST).read_text())
+    entry = _reply_ref(manifest, _sidecar(tmp_path))
+    built = mc.build(tmp_path, source_repo=manifest["source"]["repo"], source_revision=manifest["source"]["revision"],
+                     core_tensors={v["name"]: v["core_tensors"] for v in manifest["variants"]}, reply_ref=entry)
+    assert built == dict(manifest, reply_ref=entry)
+    assert built["shared_inventory_sha256"] == SHARED
+    assert {v["name"]: v["fingerprint"] for v in built["variants"]} == FINGERPRINTS
+    assert mc.validate(built, tmp_path) is built
+
+
+@pytest.mark.parametrize(("change", "error"), [
+    (dict(schema="cuteafd-reply-ref-v2"), "unsupported reply_ref schema"),
+    (dict(file="reply-ref.safetensors"), "noncanonical reply_ref file"),
+    (dict(sha256="0" * 63), "invalid reply_ref SHA256"),
+    (dict(source={"repo": "example/source", "revision": "f" * 40}), "different source checkpoint"),
+    (dict(source={"repo": "example/source", "revision": "f" * 40, "x": 1}), "expected fields"),
+    (dict(layers=[2, 1]), "sorted, unique and nonempty"),
+    (dict(layers=[]), "sorted, unique and nonempty"),
+    (dict(layers=[1, True]), "sorted, unique and nonempty"),
+    (dict(experts=0), "invalid reply_ref geometry"),
+    (dict(min_rows=0), "invalid reply_ref geometry"),
+    (dict(dtype="BF16"), "means are F32"),
+    (dict(binds_shared_inventory_sha256="0" * 64), "expected fields"),
+])
+def test_reply_ref_fails_closed(change, error):
+    manifest = json.loads((FIXTURE / mc.MANIFEST).read_text())
+    manifest["reply_ref"] = _reply_ref(manifest, "a" * 64, **change)
+    with pytest.raises(ValueError, match=error):
+        mc.validate(manifest, FIXTURE)
+
+
+@pytest.mark.parametrize(("field", "value", "error"), [
+    ("method", "down-input-natural-mean-v1", "unknown reply_ref method"),
+    ("tokens", 0, "invalid reply_ref token count"),
+    ("producer", {"commit": "abc"}, "pin a cuteafd commit"),
+    ("producer", {"repo": "cuteafd", "commit": "c" * 40}, "expected fields"),
+    ("dataset", {"repo_id": "", "revision": "x", "sha256sums_sha256": "b" * 64}, "pinned dataset"),
+    ("dataset", {"repo_id": "r", "revision": "x"}, "expected fields"),
+])
+def test_reply_ref_calibration_is_strict(field, value, error):
+    manifest = json.loads((FIXTURE / mc.MANIFEST).read_text())
+    entry = _reply_ref(manifest, "a" * 64)
+    entry["calibration"][field] = value
+    manifest["reply_ref"] = entry
+    with pytest.raises(ValueError, match=error):
+        mc.validate(manifest, FIXTURE)
+
+
+def test_reply_ref_sidecar_bytes_and_geometry_are_bound(tmp_path):
+    manifest = json.loads((FIXTURE / mc.MANIFEST).read_text())
+    entry = _reply_ref(manifest, _sidecar(tmp_path))
+    mc.check_reply_ref_file(tmp_path, entry)
+    with pytest.raises(ValueError, match="tensors differ from the manifest geometry"):
+        mc.check_reply_ref_file(tmp_path, dict(entry, experts=5))
+    for metadata in ({"schema": mc.REPLY_REF_SCHEMA},
+                     dict(mc.reply_ref_metadata(manifest["source"]), source_revision="f" * 40)):
+        entry = _reply_ref(manifest, _sidecar(tmp_path, metadata=metadata))
+        with pytest.raises(ValueError, match="source metadata mismatch"):
+            mc.check_reply_ref_file(tmp_path, entry)
+    data = bytearray((tmp_path / mc.REPLY_REF_FILE).read_bytes())
+    data[-1] ^= 1
+    (tmp_path / mc.REPLY_REF_FILE).write_bytes(bytes(data))
+    with pytest.raises(ValueError, match="SHA256 mismatch"):
+        mc.check_reply_ref_file(tmp_path, entry)
+
+
+@pytest.mark.parametrize(("tensor", "shard"), [
+    ("model.embed_tokens.scale", mc.REPLY_REF_FILE),
+    ("model.layers.1.mlp.experts.reply_ref.rows", "shared.safetensors"),
+])
+def test_reply_ref_sidecar_never_enters_a_view_index(tmp_path, tensor, shard):
+    shutil.copytree(FIXTURE, tmp_path, dirs_exist_ok=True)
+    manifest = json.loads((tmp_path / mc.MANIFEST).read_text())
+    for variant in manifest["variants"]:
+        index = json.loads((tmp_path / variant["index"]).read_text())
+        index["weight_map"][tensor] = shard
+        (tmp_path / variant["index"]).write_text(json.dumps(index))
+    built = mc.build(tmp_path, source_repo=manifest["source"]["repo"], source_revision=manifest["source"]["revision"],
+                     core_tensors={v["name"]: v["core_tensors"] for v in manifest["variants"]})
+    built["reply_ref"] = _reply_ref(built, "a" * 64)
+    with pytest.raises(ValueError, match="leaked into a view index"):
+        mc.validate(built, tmp_path)

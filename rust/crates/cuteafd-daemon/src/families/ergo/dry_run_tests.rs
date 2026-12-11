@@ -138,7 +138,7 @@ fn exl3_programs_manifest() -> Result<serde_json::Value> {
         programs.push(serde_json::json!({
             "name": format!("ergo_exl3_partial_{}", format.label()), "family": "ergo_exl3", "op": "ergo_exl3_partial",
             "params": {"max_rows": MAX_ROWS, "format": format.label()},
-            "geometry": {"width": HIDDEN, "topk": TOPK, "format": format.label(), "rotated": false,
+            "geometry": {"width": HIDDEN, "topk": TOPK, "format": format.record(), "rotated": false,
                 "row_bytes": format.row_bytes()},
             "pointers": names(&["fc2", "svh", "ids", "expert_map", "row_map", "out"]),
             "scalars": ints(&["region_rows", "rows", "local_experts", "experts"]),
@@ -149,25 +149,28 @@ fn exl3_programs_manifest() -> Result<serde_json::Value> {
 }
 
 /// The image's Ergo MXFP4 Spark partial exports (export_b12x_ergo_aot.py, SM121):
-/// FP8 input, every partial format, at the exact K32 widths of TP4 and TP6.
+/// FP8 input, BF16 and FP8 partials (the epilogue cannot write row-scaled NVFP4), at the
+/// exact K32 widths of TP4 and TP6.
 fn programs_manifest() -> Result<serde_json::Value> {
+    // The ranks load the process's ERGO_EXPERT_ACTIVATIONS set (default a8).
+    let activations = cuteafd_ffi::ergo::expert_activations();
     let mut programs = Vec::new();
     for width in [672usize, 704, 1024] {
-        for format in PartialFormat::ALL {
-            let name = format!("ergo_mxfp4_fp8_w{width}_partials_{}", format.label());
+        for format in [PartialFormat::Bf16, PartialFormat::Fp8] {
+            let name = activations.program_name(cuteafd_ffi::ergo::Mxfp4InputFormat::Fp8, width, format);
             let pointers = ["x", "ids", "up", "up_scale", "down", "down_scale", "row_map", "out", "scratch"]
                 .map(|name| serde_json::json!({"name": name}));
             programs.push(serde_json::json!({
                 "name": name, "family": "ergo_mxfp4", "op": "ergo_mxfp4_partials",
                 "geometry": {
                     "hidden": 8192, "intermediate": 4096, "slice": width, "experts": 256, "top_k": 8,
-                    "max_rows": 4096, "weights": "mxfp4", "activations": "a4", "activation": "relu2",
+                    "max_rows": 4096, "weights": "mxfp4", "activations": activations.label(), "activation": "relu2",
                     "input_format": "fp8", "partial_format": format.label(), "row_bytes": format.row_bytes(),
                 },
                 "pointers": pointers,
                 "scalars": [{"name": "region_rows", "type": "int32"}, {"name": "rows", "type": "int32"}],
                 "scratch_bytes_at_capacity": {
-                    "scratch": cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(width, 4096)?,
+                    "scratch": cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(width, 4096, activations)?,
                 },
                 "capacity_rows": 4096,
             }));
@@ -320,7 +323,10 @@ fn dry_run(package: Package, onboard: usize) -> Result<()> {
         cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::ERGO)
             .map_err(|old| anyhow::anyhow!("geometry already {old:?}"))?;
         let policy = cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
-            cuteafd_core::spark_reply::requested());
+            cuteafd_core::spark_reply::requested(), match package {
+                Package::Mxfp4 => cuteafd_loader::families::ergo::NativeSparkFormat::Mxfp4,
+                Package::Exl3K4Mc => cuteafd_loader::families::ergo::NativeSparkFormat::Exl3,
+            });
         let prepared = super::admit_spark(&input, &spark, &cfg, prefill, decode as usize, &peers, policy, 0)?;
         // serve-ergo's post-admission half, on the coordinator's own stub instance.
         cuteafd_transport::fabric::install_loopback_fixture_port(RDMA_DEVICE);

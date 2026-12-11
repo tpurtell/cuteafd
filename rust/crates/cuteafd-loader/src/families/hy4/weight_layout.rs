@@ -36,7 +36,7 @@ pub fn target_mount_load(
 }
 
 /// Core projections eligible for K8/K6 EXL3 MUL1 compact views in Hy4
-/// (`origin/quant/hy4-k4-mc:quantization/hy4/recipe.py::reviewed_core_modules`).
+/// (`quantization/hy4/recipe.py::reviewed_core_modules` at f7d709ce88; the legacy pipeline was deleted in #451).
 pub fn core_contract(stem: &str) -> Option<CoreContract> {
     if stem == HEAD_STEM {
         return Some(CoreContract {

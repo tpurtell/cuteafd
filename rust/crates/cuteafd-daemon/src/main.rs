@@ -210,6 +210,7 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
         Commands::ServeMuse(args) => Some(("muse_spark", &args.prefix)),
         Commands::MuseGolden(args) => Some(("muse_spark", &args.engine.prefix)),
         Commands::ServeErgo(args) => Some(("ergo", &args.prefix)),
+        Commands::ServeLing3(args) => Some(("ling3", &args.engine.prefix)),
         Commands::ServeErnie55f(args) => Some(("ernie55_flash", &args.prefix)),
         Commands::ServeInkling2(args) => Some(("inkling2", &args.prefix)),
         Commands::Inkling2Golden(args) => Some(("inkling2", &args.prefix)),
@@ -257,6 +258,12 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
 fn resolve_serve_media(command: &mut Commands, vision: cuteafd_loader::plan::MediaMode,
     audio: cuteafd_loader::plan::MediaMode) -> Result<(cuteafd_loader::plan::MediaMode, cuteafd_loader::plan::MediaMode)> {
     use cuteafd_loader::plan::MediaMode;
+    if let Commands::ServeQwen4(args) = command {
+        // Direct daemon invocations can also resolve Auto to Off on a text-only
+        // checkpoint. Save intent before resolving the checkpoint media policy.
+        families::qwen4::serve::requested_vision_off(vision, args.requested_vision)?;
+        args.requested_vision.get_or_insert(vision);
+    }
     // Once selected, a missing view is an error, never permission to reopen defaults.
     let selected = command_attention(command).map(|(_, attention, _)| {
         attention.selected_view.as_ref().context("media requires its selected checkpoint view")?.config()
@@ -408,6 +415,20 @@ mod media_defaults_tests {
             super::cli::Cli::try_parse_from(["cuteafd", "plan", "/not-read", "--core-view", view])?;
         }
         assert!(super::cli::Cli::try_parse_from(["cuteafd", "plan", "/not-read", "--core-view", "compact"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn qwen_direct_vision_auto_fallback_preserves_bucket_intent() -> anyhow::Result<()> {
+        let text = tempfile::tempdir()?;
+        std::fs::write(text.path().join("config.json"), r#"{"model_type":"qwen4_exp"}"#)?;
+        let mut command = media_command("serve-qwen4", text.path());
+        assert_eq!(super::resolve_serve_media(&mut command, MediaMode::Auto, MediaMode::Off)?,
+            (MediaMode::Off, MediaMode::Off));
+        let super::cli::Commands::ServeQwen4(args) = command else { unreachable!() };
+        assert_eq!(args.vision, MediaMode::Off);
+        assert_eq!(args.requested_vision, Some(MediaMode::Auto));
+        assert!(!super::families::qwen4::serve::requested_vision_off(args.vision, args.requested_vision)?);
         Ok(())
     }
 
@@ -676,6 +697,9 @@ async fn run() -> Result<()> {
                 if let Err(error) = cli::resolve_tp2_dflash(&mut cli.command, &matches) {
                     clap::Error::raw(clap::error::ErrorKind::ValueValidation, error.to_string()).exit();
                 }
+                if let Some(Err(error)) = cli.ergo_expert_activations.map(cuteafd_ffi::ergo::set_expert_activations) {
+                    clap::Error::raw(clap::error::ErrorKind::ValueValidation, format!("{error:#}")).exit();
+                }
                 if let Commands::Plan(args) = &mut cli.command {
                     args.spark_memory_samples = cli.spark_memory_samples.clone();
                     if let Some((_, options)) = matches.subcommand() {
@@ -695,6 +719,9 @@ async fn run() -> Result<()> {
     };
     let (command, matches, initial_budget, initial_vision, initial_audio, initial_image_cap, initial_fetch, initial_wait, initial_reply, initial_weight_budget, initial_graph_floor, initial_graph_policy) =
         parse(Cli::command().get_matches());
+    let reply_transform = |matches: &clap::ArgMatches| matches
+        .try_get_one::<cuteafd_core::spark_reply::SparkReplyTransform>("spark_reply_transform").ok().flatten().copied();
+    let initial_transform = reply_transform(&matches);
     let mut selected_view = None;
     // `serve` and `golden` pick the family and stand for its own command.
     let (mut command, matches, family_budget, family_vision, family_audio, family_image_cap, family_fetch, wait_policy, family_reply, family_weight_budget, family_graph_floor, family_graph_policy) = match command {
@@ -729,10 +756,20 @@ async fn run() -> Result<()> {
     }
     select_command_attention(&mut command, selected_view)?;
     resolve_command_attention_precision(&mut command)?;
-    cuteafd_core::spark_reply::set_requested(cuteafd_core::spark_reply::SparkReplyFormats {
+    let reply = cuteafd_core::spark_reply::SparkReplyFormats {
         prefill: family_reply.prefill.or(initial_reply.prefill),
         decode: family_reply.decode.or(initial_reply.decode),
-    }).map_err(anyhow::Error::msg)?;
+    };
+    // A Spark worker follows its coordinator, and the planner checks its checkpoint's family.
+    anyhow::ensure!(!reply.selects_i8() || matches!(command, Commands::ServeErgo(_) | Commands::ErgoGolden(_)
+        | Commands::Expertd(_) | Commands::Plan(_)), cuteafd_core::spark_reply::I8_FAMILIES);
+    cuteafd_core::spark_reply::set_requested(reply).map_err(anyhow::Error::msg)?;
+    // The planner refuses with its checkpoint's family; every other command here.
+    let transform = reply_transform(&matches).or(initial_transform).unwrap_or_default();
+    if !matches!(command, Commands::Plan(_)) {
+        transform.admit(None, reply)?;
+    }
+    cuteafd_core::spark_reply::set_requested_transform(transform).map_err(anyhow::Error::msg)?;
     // Read by the coordinator and every Spark worker from the same keys.
     cuteafd_transport::wait_policy::set_wait_policy(wait_policy)?;
     if let Some((_, options)) = matches.subcommand() {
@@ -788,7 +825,7 @@ async fn run() -> Result<()> {
         args.memory = memory;
     } else if let Some(cap) = policy.gpu_cap {
         anyhow::ensure!(matches!(&command, Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_)
-            | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm(_)
+            | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm(_)
             | Commands::ServeDsv4(_) | Commands::V41Golden(_) | Commands::Dsv4Golden(_) | Commands::GlmGolden(_)
             | Commands::Lfm3Golden(_) | Commands::MimoGolden(_) | Commands::GlmfGolden(_) | Commands::Qwen4Golden(_) | Commands::Qwen35Golden(_) | Commands::Step5Golden(_) | Commands::KimiGolden(_) | Commands::MinimaxGolden(_) | Commands::Inkling2Golden(_) | Commands::Inkling2MiniGolden(_) | Commands::Hy4fGolden(_) | Commands::Hy4Golden(_) | Commands::ErgoGolden(_) | Commands::MuseGolden(_)),
             "--gpu-memory-cap applies only to coordinator serve/golden and plan commands");
@@ -816,7 +853,7 @@ async fn run() -> Result<()> {
             shared::memory_report::monitor("expertd", std::time::Duration::from_secs(10));
             shared::thermal::monitor("expertd");
         }
-        Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_) | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_)
+        Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_) | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_)
         | Commands::ServeGlm(_) | Commands::ServeDsv4(_) => {
             shared::host_heap::start();
             tracing::info!(target: "cuteafd::fabric", source = "sparknest", status = cuteafd_transport::traffic::storage_status(), "local storage traffic source");
@@ -852,6 +889,7 @@ async fn run() -> Result<()> {
         Commands::Hy4Golden(args) => families::hy4::golden::run_golden(args).await,
         Commands::ServeHy4(args) => families::hy4::serve::run(args).await,
         Commands::ServeErgo(args) => families::ergo::serve::run(args).await,
+        Commands::ServeLing3(args) => families::ling3::serve::run(args).await,
         Commands::ErgoGolden(args) => families::ergo::golden::run_golden(args).await,
         Commands::ServeErnie55f(args) => families::ernie55_flash::serve::run(args).await,
         Commands::ServeInkling2(args) => families::inkling2::serve::run(args).await,

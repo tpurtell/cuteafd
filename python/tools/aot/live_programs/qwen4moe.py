@@ -19,7 +19,7 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
 
     if (ctx.props.major, ctx.props.minor) != (12, 0):
         raise ValueError("Qwen4 MoE core exports require SM120")
-    fixed = {"hc_pre", "hc_post_pre", "hc_post", "ple_fp8", "index_expand"}
+    fixed = {"hc_pre", "hc_post_pre", "hc_post", "hc_normed", "ple_fp8", "index_expand"}
     for name, (capacity, _) in program_inventory().items():
         op = name.removeprefix("qwen4moe_")
         # Opt-in BMS pages stay exact-row (no *_live twins) so DECODE_GRAPH_BUCKETS=auto stays exact-row.

@@ -152,6 +152,8 @@ pub(crate) struct Request {
     pub index_cache: Buffer,
     /// A BMS writer's staging operands (BMS layouts only).
     pub bms: Option<BmsRequest>,
+    /// Per-layer RHT-128 K and V sign tables (required iff `kv_layout == i4mr`).
+    pub rht_signs: Option<minimax_m3::RhtSigns>,
 }
 
 /// One layer's BMS writer operands: its open-page staging from request slot 0, each row's
@@ -213,6 +215,7 @@ impl Workspace<'_> {
             pages: r.pages, lengths: r.cache_lengths, query_offsets: r.query_offsets,
             selections: self.plane("selections")?, output: self.plane("attention.output")?,
             lse: self.plane("attention.lse")?, scratch: self.plane("attention.scratch")?,
+            rht_signs: r.rht_signs,
         })
     }
 
@@ -282,6 +285,8 @@ impl Workspace<'_> {
             "MiniMax request cache, writer and reader physical record layouts differ");
         ensure!(r.bms.is_some() == r.kv_layout.bms().is_some() && (seal.is_none() || r.bms.is_some()),
             "MiniMax BMS staging operands differ from the request's record layout");
+        ensure!(r.rht_signs.is_some() == (r.kv_layout == KvLayout::Bms(cuteafd_core::GqaBmsKvLayout::I4mr)),
+            "MiniMax RHT_128 sign tables differ from the request's record layout");
         ensure!(self.device.id == kernels.device.id && self.device.id == stream.device.id
             && std::ptr::eq(self.device.library, kernels.device.library)
             && std::ptr::eq(self.device.library, stream.device.library),
@@ -330,6 +335,7 @@ impl Workspace<'_> {
                     bms: r.bms.map(|bms| forward::BmsWriterBatch { staging: bms.staging,
                         staging_slots: bms.staging_slots, rows: bms.rows, staging_slot_stride: bms.staging_slot_stride,
                         launch_rows_stride: bms.launch_rows_stride }),
+                    rht_signs: r.rht_signs,
                 }, stream.raw)?;
                 kernels.index.index(producers::IndexProducerBatch {
                     rows: r.rows, positions_capacity: r.positions_capacity, pool_pages: r.pool_pages,
@@ -582,7 +588,7 @@ mod tests {
             positions: buffer, slots: buffer, cos_sin: buffer,
             pages: buffer, causal_lengths: buffer, cache_lengths: buffer,
             query_offsets: buffer,
-            key_cache: buffer, value_cache: buffer, index_cache: buffer, bms: None };
+            key_cache: buffer, value_cache: buffer, index_cache: buffer, bms: None, rht_signs: None };
         for context in [1, 63, 64, 65, 4095, 4096, 4097] {
             request.context = context;
             assert_eq!(decode_page_bound(request, 65)?, 65);

@@ -238,6 +238,7 @@ impl HostInput {
         context: u64,
         slots: u64,
         cache: &crate::families::ergo::cache::ErgoCacheLayout,
+        draft_page_bytes: u64,
     ) -> Result<HostAdmission, Refusal> {
         let state = crate::families::ergo::cache::ErgoStateLayout::new(cfg, cache, slots)
             .map_err(state_geometry_refusal)?;
@@ -261,7 +262,7 @@ impl HostInput {
                 .sum(),
             mark_bytes,
             draft_bytes: 0,
-            draft_page_bytes: 0,
+            draft_page_bytes,
         };
         let prefix_bytes = if self.prefix_entries == 0 {
             0
@@ -314,6 +315,8 @@ pub struct ProductionInput<'a> {
     pub graph_physical_sms: Option<[u32; 2]>,
     /// [`crate::families::ergo::weight_layout::target_mount_load`] for these RTX ranks.
     pub target_mount: crate::shared::dense_read::MountLoad,
+    /// The served dSpark drafter's owners (`SPECULATOR=dspark`); `None` charges none.
+    pub draft: Option<super::draft::DraftOwners>,
 }
 
 pub struct PreparedErgo<'a> {
@@ -570,6 +573,76 @@ fn weights(
     Ok(out)
 }
 
+/// The dSpark drafter's owners (`draft.rs`), each charged once on its rank:
+/// weights, workspace, page tables and tap owners on the head rank; the draft
+/// K/V planes as per-page curves joining the target pool; the input gather on
+/// the embedding rank (GPU 0); and its load-stage transients in draft loading
+/// only, after the target has mounted, sequential sources as their largest one.
+fn draft_components(draft: &super::draft::DraftOwners, maximum: u64) -> Result<Vec<Component>, Refusal> {
+    let home = Location::coordinator(draft.home);
+    let mut out = device_buffer("ergo.draft.weights".into(), home, draft.weights, Lifetime::RESIDENT,
+        Category::Drafter, "Ergo dSpark weight arena", maximum)?;
+    for (index, &plane) in draft.kv_planes.iter().enumerate() {
+        let id = format!("ergo.draft.kv.{}.{}", index / 2, if index % 2 == 0 { "k" } else { "v" });
+        let curve = kv_pool_curve(plane, maximum)?;
+        let mut component = Component::allocation(
+            Allocation::buffer(id, home, plane, Lifetime::TARGET, Category::Kv,
+                "Ergo dSpark paged draft K/V plane (per 64-row target page)"),
+            curve.clone(), false, maximum);
+        component.byte_extent(curve)?;
+        out.push(component);
+    }
+    out.extend(device_buffer("ergo.draft.page_tables".into(), home, draft.page_tables, Lifetime::RESIDENT,
+        Category::Drafter, "Ergo dSpark rebased page tables", maximum)?);
+    for (name, bytes) in &draft.workspace {
+        out.extend(device_buffer(format!("ergo.draft.workspace.{name}"), home, *bytes, Lifetime::RESIDENT,
+            Category::Drafter, "Ergo dSpark workspace", maximum)?);
+    }
+    out.extend(buffer("ergo.draft.workspace.landing".into(), Location::PINNED, draft.landing,
+        Lifetime::RESIDENT, Category::Staging, "Ergo dSpark host landing", maximum));
+    for (name, bytes) in &draft.staging {
+        out.extend(buffer(format!("ergo.draft.workspace.staging.{name}"), Location::PINNED, *bytes,
+            Lifetime::RESIDENT, Category::Staging, "Ergo dSpark ordered upload staging", maximum));
+    }
+    for (wave, &bytes) in draft.taps_prefill.iter().enumerate() {
+        out.extend(device_buffer(format!("ergo.draft.taps.prefill.{wave}"), home, bytes, Lifetime::RESIDENT,
+            Category::Drafter, "Ergo dSpark prefill wave taps", maximum)?);
+    }
+    out.extend(device_buffer("ergo.draft.taps.decode".into(), home, draft.taps_decode, Lifetime::RESIDENT,
+        Category::Drafter, "Ergo dSpark decode/verify taps", maximum)?);
+    for (name, bytes) in &draft.input {
+        out.extend(device_buffer(format!("ergo.draft.input.{name}"), Location::coordinator(0), *bytes,
+            Lifetime::RESIDENT, Category::Drafter, "Ergo dSpark input gather", maximum)?);
+    }
+    out.extend(buffer("ergo.draft.input.upload".into(), Location::PINNED, draft.input_upload,
+        Lifetime::RESIDENT, Category::Staging, "Ergo dSpark ordered input IDs", maximum));
+    let load = Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad };
+    match &draft.load {
+        super::draft::DraftLoad::Mount { prefetch, sources, upload } => {
+            out.extend(buffer("ergo.draft.load.prefetch".into(), Location::HOST, *prefetch, load, Category::Staging,
+                "Ergo dSpark prefetched drafter tensors", maximum));
+            if !sources.is_empty() {
+                let group = Sequential { id: "ergo.draft.load.sources".into(), members: sources.iter()
+                    .map(|(matrix, bytes)| Allocation::buffer(format!("ergo.draft.load.source.{matrix}"), home, *bytes,
+                        load, Category::Staging, "Ergo dSpark FP8 conversion source")).collect() };
+                out.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(group.peak(), maximum),
+                    kind: ComponentKind::Sequential(group) });
+            }
+            out.extend(buffer("ergo.draft.load.upload".into(), Location::PINNED, *upload, load, Category::Staging,
+                "Ergo dSpark bounded shared sync upload", maximum));
+        }
+        super::draft::DraftLoad::Push { ring, scratch, upload } => {
+            out.extend(buffer("ergo.draft.load.push.ring".into(), Location::PINNED, *ring, load, Category::Staging,
+                "Ergo dSpark push receive ring", maximum));
+            out.extend(buffer("ergo.draft.load.push.scratch".into(), home, *scratch, load, Category::Staging,
+                "Ergo dSpark push FP8 pack step", maximum));
+            out.extend(buffer("ergo.draft.load.upload".into(), Location::PINNED, *upload, load, Category::Staging,
+                "Ergo dSpark bounded shared sync upload", maximum));
+        }
+    }
+    Ok(out)
+}
+
 fn scale_alias(
     id: String,
     backing: String,
@@ -677,6 +750,7 @@ impl<'a> ProductionInput<'a> {
             graph_programs,
             graph_physical_sms,
             target_mount,
+            draft,
         } = self;
         let coordinator = budgets
             .iter()
@@ -747,7 +821,8 @@ impl<'a> ProductionInput<'a> {
         .map_err(|error| invalid(&error.to_string()))?;
         let state = crate::families::ergo::cache::ErgoStateLayout::new(cfg, &cache, slots)
             .map_err(state_geometry_refusal)?;
-        let host_quotas = host.quotas_for_layout(cfg, context, slots, &cache)?;
+        let host_quotas = host.quotas_for_layout(cfg, context, slots, &cache,
+            draft.as_ref().map(super::draft::DraftOwners::page_bytes).transpose().map_err(anyhow_refusal)?.unwrap_or(0))?;
         budgets.push(host.budget());
 
         let pair = gpus == 2;
@@ -824,7 +899,7 @@ impl<'a> ProductionInput<'a> {
         )
         .map_err(anyhow_refusal)?;
 
-        let partial_policy = ErgoPartialPolicy::from_formats(partial_reply_formats);
+        let partial_policy = ErgoPartialPolicy::from_formats(partial_reply_formats, native);
         let transports = if spark_ranks > 0 {
             intake_homes.iter().map(|&home| super::prepared_spark_link(cfg, prefill, partial_policy,
                 decode_rows_usize, spark_ranks, home).map(|link| (home, link)))
@@ -1123,6 +1198,12 @@ impl<'a> ProductionInput<'a> {
             "Ergo head logits",
             maximum_pages,
         )?);
+        if let Some(draft) = &draft {
+            if draft.home != head_gpu {
+                return Err(invalid("Ergo drafter must live on the head rank"));
+            }
+            components.extend(draft_components(draft, maximum_pages)?);
+        }
         for (index, demand) in fixed.iter().enumerate() {
             if demand.bytes == 0 {
                 continue;
@@ -2081,6 +2162,7 @@ mod tests {
                 graph_programs: None,
                 graph_physical_sms: None,
                 target_mount: crate::families::ergo::weight_layout::target_mount_load(cp, gpus).unwrap(),
+                draft: None,
             }
             .prepare()
             .unwrap();
@@ -2299,6 +2381,265 @@ mod tests {
         assert!(upload.contains("Tag::weights(\"ergo/rotary\")"));
     }
 
+    /// The dSpark drafter's owners (#530) at TP1/TP2 x DECODE_ROWS {64,128} x
+    /// CONCURRENCY {16,64}: each named owner is charged once, on the head rank
+    /// (input gather on GPU 0), draft K/V joins the pool's per-page stride, and
+    /// a drafter that does not fit refuses before any allocation. Budgets are
+    /// fixed and injected, never read from the live host.
+    #[test]
+    fn drafter_owners_charge_once_on_the_head_rank_at_every_shape() {
+        use super::super::draft::{draft_batch, pool_unit_bytes, DraftOwners};
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        testing::write_ergo_mxfp4_snapshot(dir.path());
+        let input = PlanInput::open(dir.path()).unwrap();
+        let cp = input.checkpoint();
+        let cfg = ErgoConfig::from_hf(&cp.config).unwrap();
+        let core = CoreInventory::from_checkpoint(&cfg, cp).unwrap();
+        let catalog = input.expert_catalog().unwrap();
+        let context = 262_144u64;
+        let (unit_rows, waves) = (1024usize, 3usize);
+        // Ergo-dspark geometry: 5 layers, 8 KV heads x 128, block 8, hidden 8192.
+        let owners = |gpus: usize, slots: usize, decode_rows: usize, weights: u64| {
+            let plane = 64 * cuteafd_core::GqaPlaneKvLayout::Fp8.plane_record_bytes(8, 128) as u64;
+            let rows = (draft_batch(slots) * 8) as u64;
+            let tap = |rows: usize| (rows * 5 * 8192 * 2) as u64;
+            let mut input = vec![("ids".to_owned(), (rows * 4).max(256)), ("f32".to_owned(), rows * 8192 * 4)];
+            if gpus == 2 {
+                input.push(("bf16".to_owned(), rows * 8192 * 2));
+            }
+            DraftOwners {
+                home: (gpus - 1) as u8,
+                weights,
+                kv_planes: vec![plane; 10],
+                page_tables: (slots * 513 * 4) as u64,
+                workspace: vec![("taps".to_owned(), 2048 * 5 * 8192 * 2), ("logits".to_owned(), rows * 262_144 * 4)],
+                landing: rows * 8,
+                staging: vec![("positions".to_owned(), 1024)],
+                taps_prefill: vec![tap(unit_rows); waves],
+                taps_decode: tap(decode_rows),
+                input,
+                input_upload: (rows * 4).max(256),
+                load: super::super::draft::DraftLoad::Mount { prefetch: 6_480_000_000,
+                    sources: vec![("layers.0.mlp.gate_proj.weight+layers.0.mlp.up_proj.weight".to_owned(), 512 << 20)],
+                    upload: 32 << 20 },
+            }
+        };
+        let prepare = |gpus: usize, slots: usize, decode_rows: usize, draft: &DraftOwners, card: u64| {
+            let cache = crate::families::ergo::cache::ErgoCacheLayout::new(&cfg, gpus).unwrap();
+            let unit_bytes = pool_unit_bytes(&cache, Some(draft)).unwrap();
+            for (rank, bytes) in unit_bytes.iter().enumerate() {
+                let target = cache.geometry.ranks[rank].persistent_unit_bytes;
+                assert_eq!(*bytes, target + if rank == usize::from(draft.home) { draft.page_bytes().unwrap() } else { 0 },
+                    "draft K/V joins only the head rank's page stride");
+            }
+            let mut pool_facts = crate::placement::PoolFacts::new(
+                Context::resolve(context, Some(context)), None, PAGE_ROWS);
+            pool_facts.memory = unit_bytes.into_iter().map(|bytes_per_unit| crate::placement::PoolMemory {
+                available_bytes: card,
+                bytes_per_unit,
+            }).collect();
+            let pool = crate::placement::prepare_pool(pool_facts).unwrap();
+            let mut budgets = (0..gpus as u8).map(|gpu| planned_budget(gpu, card, card,
+                crate::placement::reserve::gpu("ergo"),
+                crate::placement::ArchContext::for_device("sm_120", crate::placement::inventory::PRO_TOTAL_BYTES)
+                    .context_bytes)).collect::<Vec<_>>();
+            budgets.extend((0..4).map(|rank| spark_budget(rank, 115 * GIB)));
+            ProductionInput {
+                full_format: cache.full_format,
+                sliding_format: cache.sliding_format,
+                cfg: &cfg,
+                core: &core,
+                projections: crate::families::ergo::weight_layout::projections_with_manifest(
+                    &cfg, &core, gpus, unit_rows, None).unwrap(),
+                catalog,
+                budgets,
+                host: HostInput { total: 512 * GIB, available: 512 * GIB, reserve: crate::placement::reserve::DEFAULT_HOST_FLOOR,
+                    prefix_bytes: Some(0), prefix_entries: 0, device_sampling: true },
+                prefill: PrefillPlan { unit_rows: unit_rows as u64, waves: waves as u64, span_rows: unit_rows as u64 },
+                embedding_homes: vec![EmbeddingHome::Device(0)],
+                slots: slots as u64,
+                decode_rows: decode_rows as u32,
+                mark_slots: 2,
+                context,
+                pool,
+                partial_reply_formats: SparkReplyFormats::default(),
+                local: LocalPackage::Installed(134_283_968),
+                fixed: Vec::new(),
+                decode_graphs: false,
+                graph_checkpoint: None,
+                graph_programs: None,
+                graph_physical_sms: None,
+                target_mount: crate::families::ergo::weight_layout::target_mount_load(cp, gpus).unwrap(),
+                draft: Some(draft.clone()),
+            }
+            .prepare()
+        };
+        let request = || production_request(serving_context(cfg.max_position as u64, Some(context)), None,
+            Onboard::Layers(12), PrefillShape { rows: unit_rows as u64, waves: waves as u64 }, Operation::Serving,
+            Some(ResidentWeights(512 * GIB)), SparkReplyFormats::default());
+        for gpus in [1usize, 2] {
+            for decode_rows in [64usize, 128] {
+                for slots in [16usize, 64] {
+                    let shape = format!("TP{gpus} DECODE_ROWS={decode_rows} CONCURRENCY={slots}");
+                    let draft = owners(gpus, slots, decode_rows, 6_480_000_000);
+                    let prepared = prepare(gpus, slots, decode_rows, &draft, 512 * GIB)
+                        .unwrap_or_else(|error| panic!("{shape}: {error:?}"));
+                    let all = prepared.recipe.cases.iter().flat_map(|case| &case.value).collect::<Vec<_>>();
+                    let mut ids = std::collections::BTreeMap::<String, (Location, u64)>::new();
+                    for case in &prepared.recipe.cases {
+                        let mut seen = std::collections::BTreeSet::new();
+                        for c in &case.value {
+                            if let ComponentKind::Allocation { template, .. } = &c.kind {
+                                if template.id.starts_with("ergo.draft.") {
+                                    assert!(seen.insert(template.id.clone()), "{shape}: {} charged twice", template.id);
+                                    ids.insert(template.id.clone(), (template.location, template.bytes));
+                                }
+                            }
+                        }
+                    }
+                    assert!(!all.is_empty());
+                    let home = Location::coordinator((gpus - 1) as u8);
+                    let expected_home = ["ergo.draft.weights", "ergo.draft.page_tables", "ergo.draft.taps.decode",
+                        "ergo.draft.taps.prefill.0", "ergo.draft.taps.prefill.2", "ergo.draft.kv.0.k", "ergo.draft.kv.4.v",
+                        "ergo.draft.workspace.taps", "ergo.draft.workspace.logits"];
+                    for id in expected_home {
+                        assert_eq!(ids.get(id).map(|(location, _)| *location), Some(home), "{shape}: {id}");
+                    }
+                    assert_eq!(ids["ergo.draft.taps.decode"].1, (decode_rows * 5 * 8192 * 2) as u64);
+                    assert_eq!(ids["ergo.draft.page_tables"].1, (slots * 513 * 4) as u64);
+                    assert_eq!(ids["ergo.draft.input.ids"].0, Location::coordinator(0));
+                    assert_eq!(ids.contains_key("ergo.draft.input.bf16"), gpus == 2, "{shape}: peer staging only on TP2");
+                    for id in ["ergo.draft.workspace.landing", "ergo.draft.workspace.staging.positions", "ergo.draft.input.upload"] {
+                        assert_eq!(ids.get(id).map(|(location, _)| *location), Some(Location::PINNED), "{shape}: {id}");
+                    }
+                    assert_eq!(ids.keys().filter(|id| id.starts_with("ergo.draft.kv.")).count(), 10);
+                    let admitted = prepared.admit(request()).unwrap_or_else(|error| panic!("{shape}: {error:?}"));
+                    let charged = |id: &str| admitted.solved.facts.allocations.iter()
+                        .filter(|a| a.id == id).map(|a| a.location).collect::<Vec<_>>();
+                    assert_eq!(charged("ergo.draft.weights"), [home], "{shape}");
+                    assert_eq!(charged("ergo.draft.taps.decode"), [home], "{shape}");
+                    let pages = admitted.placement.pool_tokens / PAGE_ROWS;
+                    assert!(pages > 0);
+                }
+            }
+        }
+        // A drafter that cannot fit the head rank refuses before allocation.
+        for gpus in [1usize, 2] {
+            let draft = owners(gpus, 16, 64, 600 * GIB);
+            let refused = prepare(gpus, 16, 64, &draft, 512 * GIB)
+                .and_then(|prepared| prepared.admit(request()).map(|_| ()));
+            assert!(refused.is_err(), "TP{gpus}: an oversized drafter must refuse");
+        }
+        // The drafter belongs to the vocabulary-head rank only.
+        let mut misplaced = owners(2, 16, 64, 6_480_000_000);
+        misplaced.home = 0;
+        assert!(prepare(2, 16, 64, &misplaced, 512 * GIB).is_err());
+    }
+
+    /// Review #1482 I4: the drafter's load-stage transients join the joint inventory
+    /// in draft loading only, after the target has mounted: the FP8 conversion sources
+    /// on the head rank as their largest (sequential, never summed), the prefetched
+    /// tensors and the upload window on the host. Every owner is named once, and fixed
+    /// budgets one byte under each draft-loading peak refuse while the peak admits.
+    /// Review #1489 (1): the drafter's share of the synchronous upload window lives
+    /// in DraftLoad only; the daemon frees it right after the drafter loads
+    /// (`drafter_upload_window_is_freed_when_its_draft_load_charge_ends`).
+    #[test]
+    fn draft_upload_window_is_charged_in_draft_load_only() {
+        use super::super::draft::{DraftLoad, DraftOwners};
+        let draft = DraftOwners { home: 0, weights: 0, kv_planes: Vec::new(), page_tables: 0, workspace: Vec::new(),
+            landing: 0, staging: Vec::new(), taps_prefill: Vec::new(), taps_decode: 0, input: Vec::new(),
+            input_upload: 0, load: DraftLoad::Mount { prefetch: 1, sources: Vec::new(), upload: 32 << 20 } };
+        let upload = draft_components(&draft, 1).unwrap().into_iter().find_map(|component| match component.kind {
+            ComponentKind::Allocation { template, .. } if template.id == "ergo.draft.load.upload" => Some(template),
+            _ => None,
+        }).expect("the upload window is charged");
+        assert_eq!((upload.location, upload.bytes), (Location::PINNED, 32 << 20));
+        assert_eq!(upload.lifetime, Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad });
+    }
+
+    #[test]
+    fn drafter_load_peak_admits_at_the_peak_and_refuses_one_byte_under() {
+        use super::super::draft::{DraftLoad, DraftOwners};
+        struct Prepared(Contract);
+        impl Recipe for Prepared {
+            fn prepare(&self, _: &Request) -> Result<Contract, Refusal> { Ok(self.0.clone()) }
+        }
+        const MIB: u64 = 1 << 20;
+        let (prefetch, upload) = (6_480_000_000u64, 32 * MIB);
+        let sources = [("qkv", 160 * MIB), ("gate_up", 512 * MIB), ("down", 256 * MIB), ("o", 128 * MIB)];
+        let draft = DraftOwners {
+            home: 0,
+            weights: 3 << 30,
+            kv_planes: vec![64 * 2304; 10],
+            page_tables: 16 * 513 * 4,
+            workspace: vec![("taps".into(), 2048 * 5 * 8192 * 2), ("logits".into(), 128 * 262_144 * 4)],
+            landing: 128 * 8,
+            staging: vec![("positions".into(), 1024)],
+            taps_prefill: vec![1024 * 5 * 8192 * 2; 3],
+            taps_decode: 64 * 5 * 8192 * 2,
+            input: vec![("ids".into(), 512), ("f32".into(), 128 * 8192 * 4)],
+            input_upload: 512,
+            load: DraftLoad::Mount { prefetch, upload,
+                sources: sources.iter().map(|&(name, bytes)| (name.to_owned(), bytes)).collect() },
+        };
+        let maximum = 16;
+        let mut components = draft_components(&draft, maximum).unwrap();
+        // The target's owners, mounted before the drafter loads.
+        let target = Allocation::buffer("ergo.target", Location::coordinator(0), 40 << 30, Lifetime::RESIDENT,
+            Category::Weights, "Ergo target");
+        components.push(Component::allocation(target, ByteCurve::fixed(40 << 30, maximum), false, maximum));
+        let mut ids = std::collections::BTreeSet::new();
+        for component in &components {
+            match &component.kind {
+                ComponentKind::Allocation { template, .. } =>
+                    assert!(ids.insert(template.id.clone()), "{} charged twice", template.id),
+                ComponentKind::Sequential(group) => for member in &group.members {
+                    assert!(ids.insert(member.id.clone()), "{} charged twice", member.id);
+                    assert_eq!((member.location, member.lifetime), (Location::coordinator(0),
+                        Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad }));
+                },
+                _ => {}
+            }
+        }
+        for id in ["ergo.draft.load.prefetch", "ergo.draft.load.upload", "ergo.draft.load.source.gate_up"] {
+            assert!(ids.contains(id), "{id}");
+        }
+        let mut contract = Contract::fixed(PAGE_ROWS, maximum, 1, Facts { phase_order: PhaseOrder::TARGET_THEN_DRAFT,
+            allocations: vec![], deferred: vec![], sequential: vec![], reservations: vec![], allowances: vec![],
+            resident_weights: vec![], allocation_granularity: vec![], driver_page_tables: vec![] });
+        contract.components = components;
+        contract.variables = vec![Variable::Prefill(vec![PrefillShape { rows: PAGE_ROWS, waves: 1 }]), Variable::Lanes(vec![1])];
+        let request = Request { context: Context::resolve(PAGE_ROWS, Some(PAGE_ROWS)), pool: Pin::Exact(PAGE_ROWS),
+            onboard: Pin::Auto, prefill: Pin::Auto, operation: Operation::Serving, resident_weight_limit: None,
+            spark_reply_formats: SparkReplyFormats::default() };
+        let budget = |id: &str, locations: Vec<Location>, bytes: u64| Budget { id: id.into(), locations,
+            physical_bytes: bytes, logical_bytes: bytes, headroom: 0,
+            baseline: Baseline::Forecast { occupied: 0, source: "fixed test budget".into(), assumed: false } };
+        let budgets = |device: u64, host: u64| vec![budget("rtx0", vec![Location::coordinator(0)], device),
+            budget("host", vec![Location::HOST, Location::PINNED], host)];
+        let recipe = Prepared(contract);
+        let roomy = solve(request.clone(), budgets(1 << 40, 1 << 40), &recipe).unwrap();
+        let used = |budget: &str, phase: Phase| roomy.phases.iter()
+            .find(|row| row.budget == budget && row.phase == phase).map(|row| row.owned + row.opaque).unwrap();
+        // Draft loading adds the largest conversion source on the head rank, not their sum,
+        // plus the device page tables mapping the pinned upload window.
+        assert_eq!(used("rtx0", Phase::DraftLoad) - used("rtx0", Phase::PostTargetKv),
+            512 * MIB + driver_page_table_bytes(upload));
+        assert_eq!(used("rtx0", Phase::Ready), used("rtx0", Phase::PostTargetKv));
+        assert_eq!(used("host", Phase::DraftLoad) - used("host", Phase::Ready), prefetch + upload);
+        for budget_id in ["rtx0", "host"] {
+            let peak = used(budget_id, Phase::DraftLoad);
+            assert!(PhaseOrder::TARGET_THEN_DRAFT.phases().iter().all(|&phase| used(budget_id, phase) <= peak));
+            let fixed = |bytes: u64| if budget_id == "rtx0" { budgets(bytes, 1 << 40) } else { budgets(1 << 40, bytes) };
+            assert!(solve(request.clone(), fixed(peak), &recipe).is_ok(), "{budget_id} admits at its draft-loading peak");
+            let refused = solve(request.clone(), fixed(peak - 1), &recipe).unwrap_err();
+            assert!(matches!(&refused, Refusal::Capacity { budget, phase: Phase::DraftLoad, .. } if budget == budget_id),
+                "{budget_id} one byte under: {refused:?}");
+        }
+    }
+
     #[test]
     fn all_local_placement_charges_zero_spark_transport_and_partial_planes() {
         const GIB: u64 = 1 << 30;
@@ -2392,6 +2733,7 @@ mod tests {
                 graph_programs: None,
                 graph_physical_sms: None,
                 target_mount: crate::families::ergo::weight_layout::target_mount_load(cp, 2).unwrap(),
+                draft: None,
             }
             .prepare()
             .unwrap();

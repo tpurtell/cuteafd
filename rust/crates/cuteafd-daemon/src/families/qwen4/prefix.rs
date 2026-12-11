@@ -29,6 +29,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PrefixFamily, ReuseRule, TailCopy, Mark, RestoreContext, RestorePlan};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_hostcache::copy::DeviceRange;
+use cuteafd_loader::families::qwen4::draft_prefix::{CombinedMarks, CommittedInterval, WarmDflashContext, WarmRingLayout};
 
 /// Raw index-key bytes per row (BF16, 128 wide).
 const KEY_BYTES: usize = INDEX_DIM * 2;
@@ -44,12 +45,62 @@ pub(crate) struct Qwen4Prefix<'e, 'a> {
     paged: Vec<[CuteafdDeviceBuffer; 3]>,
     mark_bytes: usize,
     mark_layout: MarkLayout,
+    record: cuteafd_core::PrefixIdentity,
     arenas: Vec<Rc<Allocation<'a>>>,
     slots: usize,
     /// Per execution owner: the prefix copy stream, fenced against that owner's stream; and
     /// the owner index of each device.
     copies: crate::shared::prefix::PrefixCopies<'a>,
     owners: Vec<i32>,
+}
+
+/// All ring operations are validated before queueing. Capture copies raw
+/// modulo spans and zeros their complement in the mark, not the live ring.
+#[derive(Debug, Clone, Copy)]
+enum RingOp {
+    Copy { dst: CuteafdDeviceBuffer, src: CuteafdDeviceBuffer },
+    Zero(CuteafdDeviceBuffer),
+}
+
+fn ring_ops(layout: WarmRingLayout, live: &[CuteafdDeviceBuffer], marks: &[CuteafdDeviceBuffer],
+    valid: Option<CommittedInterval>, capture: bool) -> Result<Vec<RingOp>> {
+    ensure!(live.len() == layout.planes() && marks.len() == layout.planes(), "Qwen warm ring plane count mismatch");
+    let plan = layout.copy_plan(valid);
+    let mut ops = Vec::new();
+    for (&live, &mark) in live.iter().zip(marks) {
+        ensure!(live.bytes == layout.plane_bytes() && mark.bytes == live.bytes && live.device_id == mark.device_id,
+            "Qwen warm ring plane extent or owner mismatch");
+        for range in &plan.copy {
+            let from = view(live, range.start, range.len())?;
+            let to = view(mark, range.start, range.len())?;
+            let (dst, src) = if capture { (to, from) } else { (from, to) };
+            ops.push(RingOp::Copy { dst, src });
+        }
+        if capture {
+            for range in &plan.zero {
+                ops.push(RingOp::Zero(view(mark, range.start, range.len())?));
+            }
+        }
+    }
+    Ok(ops)
+}
+
+/// The actual MarkLayout shared by device and host marks. The source plane
+/// extents must match the typed witness, and all live on the target owner.
+fn append_warm_regions(mut regions: Vec<(i32, usize)>, target: MarkLayout, planes: &[CuteafdDeviceBuffer],
+    layout: WarmRingLayout, marks: CombinedMarks) -> Result<MarkLayout> {
+    let [(device, _)] = target.owners.as_slice() else {
+        anyhow::bail!("Qwen4 warm DFlash2 requires one target mark owner");
+    };
+    ensure!(planes.len() == layout.planes()
+        && planes.iter().all(|p| p.device_id == *device && p.bytes == layout.plane_bytes()),
+        "Qwen4 warm DFlash2 plane extent or owner differs from layout");
+    regions.extend(planes.iter().map(|p| (p.device_id, p.bytes)));
+    let combined = MarkLayout::new(&regions)?;
+    ensure!(combined.owners.len() == 1 && combined.bytes as u64 == marks.mark_bytes
+        && (target.bytes as u64).checked_add(layout.mark_bytes()) == Some(marks.mark_bytes),
+        "Qwen4 warm DFlash2 runtime mark geometry differs from admitted owner");
+    Ok(combined)
 }
 
 /// Device copies `(owner, destination, source)` queued as one batch.
@@ -63,6 +114,30 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         }
     }
 
+    /// The ordinary target format remains authoritative. A warm mark has an
+    /// additional typed draft record format; its full identity lives in Meta.
+    fn target_record(engine: &Qwen4Engine<'_>, owners: usize) -> cuteafd_core::PrefixIdentity {
+        let cfg = &engine.cfg;
+        identity(cfg.architecture, engine.kv_format, cfg.kv_heads, cfg.head_dim, engine.weights.mtp.is_some(), owners)
+            .with_rht128_digest(engine.rht128_digest())
+    }
+
+    /// One existing positional arena owner, target regions followed by the
+    /// drafter's physical planes. Refuse any mismatch before allocation.
+    fn combined_mark_layout(engine: &Qwen4Engine<'_>, regions: Vec<(i32, usize)>) -> Result<MarkLayout> {
+        let target = MarkLayout::new(&regions)?;
+        let Some(draft) = engine.dflash() else { return Ok(target); };
+        let Some(warm) = draft.warm_mark() else { return Ok(target); };
+        ensure!(engine.weights.mtp.is_none() && engine.kv_format.bms_layout().is_none()
+            && engine.owner_streams().len() == 1, "Qwen4 warm DFlash2 requires one non-BMS target without MTP");
+        let planes = draft.warm_planes(0)?;
+        let combined = append_warm_regions(regions, target, &planes, warm.layout(), warm.marks)?;
+        engine.state_stream(combined.owners[0].0)?;
+        ensure!(warm.identity.target_records() == Self::target_record(engine, 1),
+            "Qwen4 warm DFlash2 target record identity differs from actual runtime");
+        Ok(combined)
+    }
+
     /// Resolve the real owner geometry without allocating the mark arenas.
     pub(super) fn geometry(engine: &Qwen4Engine<'_>) -> Result<FamilyLayout> {
         let label = Self::label(engine);
@@ -72,7 +147,7 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         let bms_regions = engine.bms_mark_regions(0)?;
         let all_regions: Vec<_> = regions.iter().map(|r| (r.device_id, r.bytes))
             .chain(bms_regions.iter().map(|(r, _)| (r.device_id, r.bytes))).collect();
-        let mark = MarkLayout::new(&all_regions)?;
+        let mark = Self::combined_mark_layout(engine, all_regions)?;
         ensure!(mark.bytes > 0, "{label} without GDN state");
         let unit_kv_bytes = UNIT_PAGES * engine.kv_page_bytes;
         Ok(FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(engine.kv_format.bms_layout().is_some(), true), page_rows: UNIT_ROWS, pages: engine.pool_pages,
@@ -99,10 +174,17 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         }
         let all_regions: Vec<_> = state_regions.iter().map(|r| (r.device_id, r.bytes))
             .chain(bms_regions.iter().map(|(r, _)| (r.device_id, r.bytes))).collect();
-        let mark_layout = MarkLayout::new(&all_regions)?;
+        let mark_layout = Self::combined_mark_layout(engine, all_regions)?;
         let mark_bytes = mark_layout.bytes;
         ensure!(mark_bytes > 0, "{label} without GDN state");
         let slots = slots(mark_bytes);
+        let target_record = Self::target_record(engine, engine.owner_streams().len());
+        let record = if let Some(warm) = engine.dflash().and_then(|draft| draft.warm_mark()) {
+            ensure!(slots as u64 == warm.marks.slots
+                && (mark_bytes as u64).checked_mul(slots as u64) == Some(warm.marks.owner_bytes),
+                "Qwen4 warm DFlash2 runtime mark slots differ from admitted owner");
+            warm.layout().prefix_identity(target_record)?
+        } else { target_record };
         let arenas = if slots == 0 { Vec::new() } else {
             mark_layout.owners.iter().map(|&(id, bytes)| {
                 let bytes = slots.checked_mul(bytes).context("Qwen mark arena overflow")?;
@@ -113,7 +195,7 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         let copies = crate::shared::prefix::PrefixCopies::new(engine.library, streams.iter()
             .map(|&(device, stream)| vec![crate::shared::prefix::Reader { device, stream }]).collect())?;
         let owners = streams.into_iter().map(|(device, _)| device).collect();
-        Ok(Self { engine, paged, mark_bytes, mark_layout, arenas, slots, copies, owners })
+        Ok(Self { engine, paged, mark_bytes, mark_layout, record, arenas, slots, copies, owners })
     }
 
     pub fn mark_bytes(&self) -> usize {
@@ -185,8 +267,11 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         let regions = self.engine.snapshot_regions(state_idx);
         let bms_regions = self.engine.bms_mark_regions(state_idx)?;
         let marks = self.mark_buffers(slot)?;
-        ensure!(regions.len() + bms_regions.len() == marks.len(), "Qwen snapshot region count changed");
-        let (state_marks, bms_marks) = marks.split_at(regions.len());
+        let ring_planes = self.engine.dflash().and_then(|draft| draft.warm_mark()).map_or(0, |warm| warm.layout().planes());
+        let target_count = regions.len() + bms_regions.len();
+        ensure!(target_count + ring_planes == marks.len(), "Qwen snapshot region count changed");
+        let (target_marks, _) = marks.split_at(target_count);
+        let (state_marks, bms_marks) = target_marks.split_at(regions.len());
         let mut copies = Copies::new();
         for (region, &mark) in regions.into_iter().zip(state_marks) {
             if capture { self.copy(&mut copies, mark, region)?; } else { self.copy(&mut copies, region, mark)?; }
@@ -206,6 +291,41 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         Ok(())
     }
 
+    /// Same owner and copy stream as the target mark. The landed fence is
+    /// queued before a restored interval is published to the drafter.
+    fn move_warm_ring(&self, slot: MarkSlot, state: i32, frontier: usize, capture: bool,
+        saved: Option<WarmDflashContext>) -> Result<()> {
+        let Some(draft) = self.engine.dflash() else { return Ok(()); };
+        let Some(warm) = draft.warm_mark() else { return Ok(()); };
+        let state_idx = usize::try_from(state)?;
+        if !capture { draft.invalidate_binding(state); }
+        let valid = draft.restored_interval(saved, frontier);
+        if !capture && valid.is_none() { return Ok(()); }
+        let live = draft.warm_planes(state_idx)?;
+        let marks = self.mark_buffers(slot)?;
+        let first = marks.len().checked_sub(warm.layout().planes()).context("missing Qwen warm mark planes")?;
+        let ops = ring_ops(warm.layout(), &live, &marks[first..], valid, capture)?;
+        ensure!(self.owners.len() == 1 && live.iter().all(|p| p.device_id == self.owners[0]),
+            "Qwen4 warm mark copies require the single coordinator owner");
+        self.copies.ordered(0, |stream| {
+            for op in ops {
+                // SAFETY: checked views belong to separate retained allocations
+                // of this device. PrefixCopies::ordered fences producer/readers;
+                // the PrefixFamily::drain and PrefixCopies::copy_d2d lifetime
+                // contracts keep these views live through queued copies.
+                match op {
+                    RingOp::Copy { dst, src } => unsafe { self.engine.library.copy_d2d_async(dst, src, src.bytes, stream)? },
+                    RingOp::Zero(dst) => unsafe { self.engine.library.cuda_zero_bytes_async(dst, dst.bytes, stream)? },
+                }
+            }
+            Ok(())
+        })?;
+        if !capture {
+            draft.install_restored_interval(state_idx, frontier, valid.context("missing restored DFlash2 interval")?)?;
+        }
+        Ok(())
+    }
+
 }
 
 #[derive(Debug, Clone, Default)]
@@ -213,6 +333,7 @@ pub(crate) struct Frontier {
     pub target: usize,
     pub predictors: Vec<usize>,
     pub pending: bool,
+    pub warm: Option<WarmDflashContext>,
 }
 
 impl Frontier {
@@ -246,10 +367,7 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
     }
 
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
-        let cfg = &self.engine.cfg;
-        let rht128 = self.engine.rht128_digest();
-        identity(cfg.architecture, self.engine.kv_format, cfg.kv_heads, cfg.head_dim, self.engine.weights.mtp.is_some(), self.owners.len())
-            .with_rht128_digest(rht128)
+        self.record
     }
 
     fn layout(&self) -> FamilyLayout {
@@ -283,10 +401,12 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
         if len != placement.len || len != placement.state_len {
             return Err("Qwen snapshot target frontier mismatch".into());
         }
+        let state = usize::try_from(placement.slot)?;
         Ok(Frontier { target: len, predictors: self.engine.weights.mtp.as_ref()
             .map(|_| vec![placement.mtp_frontier.get()]).unwrap_or_default(),
             pending: self.engine.weights.mtp.is_some() && len > 0 && placement.mtp_snapshot_pending.get()
-                && placement.mtp_frontier.get() == len - 1 })
+                && placement.mtp_frontier.get() == len - 1,
+            warm: self.engine.dflash().and_then(|draft| draft.capture_warm(state, len)) })
     }
 
     fn restore_with(&self, mark: Option<&Mark>, saved: Option<&Frontier>, placement: &mut Qwen4Placement,
@@ -299,6 +419,7 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
         self.restore(Some(*slot), placement, plan.resume())?;
         placement.mtp_frontier.set(saved.predictors.first().copied().unwrap_or(0));
         placement.mtp_snapshot_pending.set(saved.pending);
+        self.move_warm_ring(*slot, placement.slot, plan.resume(), false, saved.warm)?;
         Ok(())
     }
 
@@ -307,7 +428,10 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
             return Err(format!("capture at {len}: the placement holds {} rows, its state {}", placement.len,
                 placement.state_len).into());
         }
-        Ok(self.move_mark_at(slot, placement.slot, len, true)?)
+        let state = usize::try_from(placement.slot)?;
+        self.move_mark_at(slot, placement.slot, len, true)?;
+        let warm = self.engine.dflash().and_then(|draft| draft.capture_warm(state, len));
+        Ok(self.move_warm_ring(slot, placement.slot, len, true, warm)?)
     }
 
     fn restore(&self, mark: Option<MarkSlot>, placement: &mut Qwen4Placement, len: usize) -> Result<(), BoxError> {
@@ -318,6 +442,8 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
         if len == 0 || len.div_ceil(UNIT_ROWS) > placement.units.len() {
             return Err(format!("restore of {len} rows into {} units", placement.units.len()).into());
         }
+        // Low-level direct mark restore restores target state only.
+        if let Some(draft) = self.engine.dflash() { draft.invalidate_binding(placement.slot); }
         self.move_mark(slot, placement.slot, false)?;
         placement.len = len;
         placement.state_len = len;
@@ -810,7 +936,7 @@ mod identity_tests {
     #[test]
     fn predictor_metadata_matches_the_physical_mark() {
         use super::Frontier;
-        let mark = |predictors: &[usize], pending| Frontier { target: 256, predictors: predictors.to_vec(), pending };
+        let mark = |predictors: &[usize], pending| Frontier { target: 256, predictors: predictors.to_vec(), pending, warm: None };
         assert!(mark(&[], false).valid_predictors(false));
         assert!(mark(&[255], true).valid_predictors(true));
         assert!(mark(&[250], false).valid_predictors(true));
@@ -850,6 +976,115 @@ mod tests {
     use cuteafd_loader::families::qwen4::NgramHistory;
 
     #[test]
+    fn dflash2_runtime_mark_regions_follow_target_in_one_owner() -> anyhow::Result<()> {
+        use super::{append_warm_regions, MarkLayout, WarmRingLayout, CuteafdDeviceBuffer};
+        use cuteafd_loader::{families::qwen4::{draft_prefix::ParsedDrafter, Qwen4Config},
+            placement::families::qwen4::host::prefix_geometry};
+        let cfg = Qwen4Config::from_moe_hf(&serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))?)?;
+        let parsed = ParsedDrafter::from_value(&serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_dflash2_config.json"))?)?;
+        let target = prefix_geometry(&cfg, cfg.layers, false, cuteafd_core::GqaRowServingLayout::Fp8)?;
+        for kv in [cuteafd_core::GqaPlaneKvLayout::Fp8, cuteafd_core::GqaPlaneKvLayout::I8, cuteafd_core::GqaPlaneKvLayout::Bf16] {
+            let layout = WarmRingLayout::new(parsed.config(), kv)?;
+            let marks = layout.combined_marks(target.mark_bytes, 4, 32, 2048 << 20, true, None)?;
+            // Real aggregate target stride, represented by two compact target regions.
+            let target_bytes = usize::try_from(target.mark_bytes)?;
+            let regions = vec![(7, 16), (7, target_bytes - 16)];
+            let planes = vec![CuteafdDeviceBuffer { bytes: layout.plane_bytes(), device_id: 7, ..Default::default() }; layout.planes()];
+            let actual = append_warm_regions(regions.clone(), MarkLayout::new(&regions)?, &planes, layout, marks)?;
+            assert_eq!(actual.owners, [(7, usize::try_from(marks.mark_bytes)?)]);
+            assert_eq!(actual.regions[..2], [(0, 0, 16), (0, 16, target_bytes - 16)]);
+            for (i, region) in actual.regions[2..].iter().enumerate() {
+                assert_eq!(*region, (0, target_bytes + i * layout.plane_bytes(), layout.plane_bytes()));
+            }
+            assert_eq!(actual.bytes as u64, layout.host_geometry(target)?.mark_bytes);
+            let mut bad = marks;
+            bad.mark_bytes += 1;
+            assert!(append_warm_regions(regions.clone(), MarkLayout::new(&regions)?, &planes, layout, bad).is_err());
+            let dual = vec![(7, 16), (8, target_bytes - 16)];
+            assert!(append_warm_regions(dual.clone(), MarkLayout::new(&dual)?, &planes, layout, marks).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dflash2_ring_operations_preserve_raw_modulo_bytes_and_zero_only_invalid_mark_spans() -> anyhow::Result<()> {
+        use super::{ring_ops, RingOp, WarmRingLayout, CommittedInterval, CuteafdDeviceBuffer};
+        use cuteafd_core::GqaPlaneKvLayout::{Fp8, I8, Bf16};
+        use cuteafd_loader::families::qwen4::draft_prefix::ParsedDrafter;
+        let parsed = ParsedDrafter::from_value(&serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_dflash2_config.json"))?)?;
+        for kv in [Fp8, I8, Bf16] {
+            let layout = WarmRingLayout::new(parsed.config(), kv)?;
+            let bytes = layout.plane_bytes();
+            let step = bytes + 64;
+            // Geometry-only views; never dereferenced. Distinct logical arenas,
+            // matching the actual D2D path's retained owner and plane ordering.
+            let live_base = 0x1000usize;
+            let mark_base = live_base + step * layout.planes();
+            let planes = |base| (0..layout.planes()).map(|i| CuteafdDeviceBuffer {
+                ptr: (base + i * step) as *mut std::ffi::c_void, bytes, device_id: 7, flags: 0,
+            }).collect::<Vec<_>>();
+            let live = planes(live_base);
+            let marks = planes(mark_base);
+            let span = |buffer: CuteafdDeviceBuffer, base: usize| {
+                let addr = buffer.ptr as usize - base;
+                (addr / step, addr % step..addr % step + buffer.bytes)
+            };
+            for (first, count) in [(0, 0), (10, 1), (2040, 24), (2048, 2048), (0, 4096)] {
+                let valid = CommittedInterval::append(None, first, count)?;
+                let expected = layout.copy_plan(valid);
+                let cap = ring_ops(layout, &live, &marks, valid, true)?;
+                let rest = ring_ops(layout, &live, &marks, valid, false)?;
+                let mut captured = vec![(Vec::new(), Vec::new()); layout.planes()];
+                for op in cap {
+                    match op {
+                        RingOp::Copy { dst, src } => {
+                            assert_eq!(span(dst, mark_base), span(src, live_base));
+                            let (plane, range) = span(dst, mark_base);
+                            captured[plane].0.push(range);
+                        }
+                        RingOp::Zero(dst) => {
+                            let (plane, range) = span(dst, mark_base);
+                            captured[plane].1.push(range);
+                        }
+                    }
+                }
+                let mut restored = vec![Vec::new(); layout.planes()];
+                for op in rest {
+                    let RingOp::Copy { dst, src } = op else { panic!("restore must never zero or read invalid bytes"); };
+                    assert_eq!(span(dst, live_base), span(src, mark_base));
+                    let (plane, range) = span(dst, live_base);
+                    restored[plane].push(range);
+                }
+                for (cap, rest) in captured.into_iter().zip(restored) {
+                    assert_eq!(cap.0, expected.copy);
+                    assert_eq!(cap.1, expected.zero);
+                    assert_eq!(rest, expected.copy);
+                    let mut whole = cap.0;
+                    whole.extend(cap.1);
+                    whole.sort_by_key(|r| r.start);
+                    let mut end = 0;
+                    for range in whole {
+                        assert_eq!(range.start, end);
+                        end = range.end;
+                    }
+                    assert_eq!(end, bytes);
+                }
+            }
+            let mut bad = marks.clone();
+            bad[3].device_id = 9;
+            assert!(ring_ops(layout, &live, &bad, None, true).is_err());
+            bad = marks.clone();
+            bad[3].bytes -= 1;
+            assert!(ring_ops(layout, &live, &bad, None, true).is_err());
+            assert!(ring_ops(layout, &live, &marks[..9], None, true).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn logical_marks_keep_global_order_with_compact_owner_arenas() {
         let layout = super::MarkLayout::new(&[(1, 8), (0, 16), (1, 32), (0, 4)]).unwrap();
         assert_eq!(layout.owners, [(1, 40), (0, 20)]);
@@ -883,7 +1118,7 @@ mod frontier_tests {
     #[test]
     fn target_only_marks_do_not_restore_predictors_but_canonical_stashes_do() {
         for target in [1usize, 63, 64, 65, 255, 256, 257, 511, 512, 513, 1492] {
-            let mut mark = Frontier { target, predictors: vec![0], pending: false };
+            let mut mark = Frontier { target, predictors: vec![0], pending: false, warm: None };
             assert!(!mark.supports_predictors(target));
             mark.predictors[0] = target - 1;
             assert!(!mark.supports_predictors(target));

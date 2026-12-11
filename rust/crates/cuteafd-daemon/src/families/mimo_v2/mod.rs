@@ -241,9 +241,25 @@ impl EngineArgs {
         use crate::shared::decode_graph::DecodeGraphBuckets;
         match engine::effective_mode(self.decode_graph_buckets) {
             DecodeGraphBuckets::Off => Ok(false),
-            DecodeGraphBuckets::On => Ok(true),
-            DecodeGraphBuckets::Auto => engine::decide(DecodeGraphBuckets::Auto, &self.startup_live_facts(cfg, ranks)?,
-                |facts| engine::missing_live(facts, programs, library)),
+            DecodeGraphBuckets::On => {
+                let facts = self.startup_live_facts(cfg, ranks)?;
+                if let Some(reason) = facts.ineligible.iter().find(|r| r.contains("rotated BMS")) {
+                    anyhow::bail!("DECODE_GRAPH_BUCKETS=on refused: {reason}");
+                }
+                Ok(true)
+            }
+            DecodeGraphBuckets::Auto => {
+                let facts = self.startup_live_facts(cfg, ranks)?;
+                let active = engine::decide(DecodeGraphBuckets::Auto, &facts,
+                    |facts| engine::missing_live(facts, programs, library))?;
+                if !active && self.kv_cache.bms_layout().is_some_and(cuteafd_core::GqaBmsKvLayout::rotated) {
+                    tracing::warn!(
+                        kv = self.kv_cache.label(),
+                        "DECODE_GRAPH_BUCKETS=auto fell back to exact-row (off): rotated BMS requires live_rows=False"
+                    );
+                }
+                Ok(active)
+            }
         }
     }
 
@@ -262,6 +278,12 @@ impl EngineArgs {
         }
         if self.layers.is_some_and(|layers| layers < cfg.layers) || self.skip_experts || self.expert_window.is_some() {
             ineligible.push("decode graph needs resident layers and routed experts".to_string());
+        }
+        if let Some(bms) = self.kv_cache.bms_layout().filter(|b| b.rotated()) {
+            ineligible.push(format!(
+                "rotated BMS KV format {} requires exact-row execution (live_rows=False)",
+                bms.label()
+            ));
         }
         let layers = (0..cfg.layers).map(|layer| engine::LiveLayer {
             attention: cfg.attention[layer], dense: cfg.dense[layer], split: ranks > 1, o_fp8: None, expert_quant: None,
@@ -909,7 +931,14 @@ fn parse_draft_kv(value: &str) -> Result<cuteafd_core::WindowedPlaneKvLayout, cu
 
 fn parse_full_kv(value: &str) -> Result<cuteafd_core::MimoServingKvLayout, cuteafd_core::KvFormatError> {
     let format = value.parse()?;
-    cuteafd_core::MimoServingKvLayout::full(format)
+    #[cfg(feature = "bms-rht128-candidate")]
+    {
+        cuteafd_core::MimoServingKvLayout::full(format)
+    }
+    #[cfg(not(feature = "bms-rht128-candidate"))]
+    {
+        cuteafd_core::MimoServingKvLayout::full_unrotated_bms(format)
+    }
 }
 
 #[derive(Debug, clap::Args)]

@@ -12,7 +12,6 @@ from huggingface_hub.hf_api import RepoFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hub_requirements
-from upload_model import _restored_operation
 
 
 @pytest.mark.parametrize("version,http_lfs", [("1.26.1", True), ("2.2.0", True), ("1.33.0", False)])
@@ -66,17 +65,6 @@ def test_real_preupload_uses_http_lfs_with_receipt_sha_and_parallel_files(tmp_pa
     assert all(op._is_uploaded for op in ops)
 
 
-def test_restored_receipt_avoids_reupload(tmp_path, monkeypatch):
-    hub_requirements.require_qualified_hub()
-    path = tmp_path / "model.safetensors"
-    path.write_bytes(b"synthetic weights")
-    digest = hashlib.sha256(path.read_bytes()).digest()
-    monkeypatch.setattr(_commit_api, "_upload_files", Mock(side_effect=AssertionError("reupload")))
-    restored = _restored_operation(path.name, path, dict(mode="lfs", blob=digest.hex()))
-    HfApi(token=False).preupload_lfs_files("test/model", [restored], free_memory=False, gitignore_content="")
-    assert restored._is_uploaded and restored.upload_info.sha256 == digest
-
-
 def test_real_commit_copies_lfs_server_side_without_reading_source(monkeypatch):
     hub_requirements.require_qualified_hub()
     revision = "a" * 40
@@ -106,15 +94,6 @@ def test_real_commit_copies_lfs_server_side_without_reading_source(monkeypatch):
         files=[dict(xetHash="d" * 64, sha256="c" * 64, filename="source.safetensors")])
     assert send.call_args.kwargs["operations"] == [op]
     assert send.call_args.kwargs["parent_commit"] == revision
-
-
-def test_publish_units_require_http_lfs_and_never_tune_xet():
-    units = sorted((Path(__file__).resolve().parents[1]).glob("**/systemd/*publish*.service"))
-    assert units
-    for unit in units:
-        text = unit.read_text()
-        assert "Environment=HF_HUB_DISABLE_XET=1" in text, unit
-        assert "HF_XET_" not in text, unit
 
 
 def test_publisher_cli_options_pin_http_lfs(monkeypatch):

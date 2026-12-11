@@ -1,7 +1,8 @@
-//! FITQ prefill activation precision (#491). FITQ exists for speed, so its dense core prefill
-//! runs the A8 route (per (row, K128) INT8 activations on INT8 IMMA, FITQ weights decoded with
-//! no weight error) by default; `exact` keeps A16. Decode and verify always run exact. Other
-//! codebooks (MCG, MUL1) and non-trellis cores ignore the setting.
+//! FITQ prefill activation precision (#491). FITQ exists for speed, so its prefill runs A8 by
+//! default: the dense core on the A8 route (per (row, K128) INT8 activations on INT8 IMMA, FITQ
+//! weights decoded with no weight error) and the coordinator RTX routed experts on the #490 FITQ
+//! WS A8 fused direct-reduce exports; `exact` keeps A16 for both. Decode and verify always run
+//! exact. Other codebooks (MCG, MUL1) and non-trellis cores ignore the setting.
 use std::{fmt, str::FromStr};
 
 pub const ENV: &str = "CUTEAFD_FITQ_PREFILL";
@@ -34,9 +35,9 @@ impl Policy {
     /// Whether FITQ dense core projections (attention, dense and shared FFN; never the LM
     /// head) take the A8 prefill route.
     pub fn dense(self) -> bool { self == Self::Int8 }
-    // Routed experts: the #490 duel winner adds `routed()` here and its selector where
-    // `shared/experts/exl3/execution.rs` picks the FITQ WS kernel. Until then routed FITQ
-    // prefill stays exact under either value.
+    /// Whether FITQ routed-expert prefill steps (above the 128 decode/verify rows) on the
+    /// coordinator RTX EXL3 lanes run the `m<capacity>-a8` FITQ WS A8 exports.
+    pub fn routed(self) -> bool { self == Self::Int8 }
 }
 
 #[cfg(test)]
@@ -47,6 +48,7 @@ mod tests {
     fn int8_is_the_default_and_exact_is_the_opt_out() {
         assert_eq!(Policy::default(), Policy::Int8);
         assert!(Policy::default().dense() && !Policy::Exact.dense());
+        assert!(Policy::default().routed() && !Policy::Exact.routed());
         for value in ["int8", "exact"] {
             assert_eq!(value.parse::<Policy>().unwrap().to_string(), value);
         }

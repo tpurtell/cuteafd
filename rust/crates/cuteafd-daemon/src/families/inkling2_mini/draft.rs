@@ -63,6 +63,28 @@ impl crate::shared::prefix::cuda_copy::SnapshotOwner for Binding<'_> {
     }
 }
 
+/// Every completion-held Mini draft upload is a named separate pinned
+/// backing. Check actual allocation addresses and extents before Ready.
+fn reconcile_pins(admitted: &ResolvedPlan, receipts: Vec<(String, cuteafd_ffi::CuteafdHostBuffer)>) -> Result<()> {
+    use cuteafd_loader::placement::planner::{Lifetime, Location, Phase};
+    let prefix = "inkling2_mini.draft.pinned.";
+    let expected = admitted.facts.allocations.iter().filter(|owner| owner.id.starts_with(prefix))
+        .collect::<Vec<_>>();
+    ensure!(expected.len() == receipts.len(), "Mini draft pinned owner count differs");
+    let mut ids = std::collections::BTreeSet::new();
+    let mut addresses = std::collections::BTreeSet::new();
+    for (name, actual) in receipts {
+        let id = format!("{prefix}{name}");
+        let owner = expected.iter().find(|owner| owner.id == id)
+            .with_context(|| format!("Mini unadmitted draft upload {id}"))?;
+        ensure!(ids.insert(id.clone()) && !actual.ptr.is_null() && addresses.insert(actual.ptr as usize)
+            && owner.location == Location::PINNED && owner.bytes == actual.bytes as u64
+            && owner.lifetime == (Lifetime { first: Phase::DraftLoad, last: Phase::Growth }),
+            "Mini draft upload differs from admission {id}");
+    }
+    Ok(())
+}
+
 impl<'a> Binding<'a> {
     pub fn ranks(&self) -> impl Iterator<Item = &Rank<'a>> {
         self.drafter.iter().map(|d| &d.lead)
@@ -114,7 +136,7 @@ impl<'a> Binding<'a> {
         let lead = stream.device.run(|| {
             let kernels = ProgramsForRank::load(programs, &weights, &layout.config, runtime, stream.device)?;
             let rank = Rank::allocate(weights, Rc::clone(&stream), layout.config.clone(), runtime.clone(), kernels)?;
-            rank.initialize_derived()?;
+            rank.initialize_derived_ordered()?;
             rank.fold_head(unembed_weight)?;
             stream.drain()?;
             Ok(rank)
@@ -129,14 +151,21 @@ impl<'a> Binding<'a> {
             )?),
         };
         let drafter = Rc::new(Drafter::whole(lead, context)?);
+        let mut pins = drafter.lead.mini_upload_receipts()?;
         let marks = if mark_slots == 0 {
             Vec::new()
         } else {
-            vec![drafter.lead.stream.device.run(|| Marks::new(&drafter.lead, mark_slots))?]
+            let mut marks = drafter.lead.stream.device.run(|| Marks::new(&drafter.lead, mark_slots))?;
+            for (index, buffer) in marks.reserve_headers()?.into_iter().enumerate() {
+                pins.push((format!("mark.{index}.header"), buffer));
+            }
+            vec![marks]
         };
         let verify = stream
             .device
             .run(|| Verify::new(programs, Rc::clone(&stream), runtime.slots, 6656, decode_rows))?;
+        pins.push(("verify.table".into(), verify.upload_receipt()?));
+        reconcile_pins(admitted, pins)?;
         let prefill = (0..waves)
             .map(|_| TapBuffer::new(Rc::clone(&stream), layout.config.transformer.hidden, &layout.config.taps, prefill_rows))
             .collect::<Result<Vec<_>>>()?;
@@ -209,16 +238,22 @@ impl<'a> Binding<'a> {
             ensure!(planned.bytes == actual.bytes && planned.location == actual.location,
                 "Mini DFlash actual owner differs {}", actual.id);
         }
+        let mut pins = Vec::new();
         let marks = if mark_slots == 0 { None } else {
             check("inkling2_mini.dflash.marks", layout.mark_bytes * mark_slots)?;
             let planes = body.gqa_window_planes(0)?.iter().map(|p| p.bytes).collect();
-            let marks = WindowSnapshots::new(&stream, planes, mark_slots)?;
+            let mut marks = WindowSnapshots::new(&stream, planes, mark_slots)?;
             ensure!(marks.mark_bytes() == layout.mark_bytes, "Mini DFlash mark geometry");
+            for (index, buffer) in marks.reserve_headers()?.into_iter().enumerate() {
+                pins.push((format!("mark.{index}.header"), buffer));
+            }
             Some(marks)
         };
         let sites = cfg.taps.iter().map(|&id| if id == 48 { cuteafd_core::TapSite::FinalNorm }
             else { cuteafd_core::TapSite::LayerEntry(id) }).collect::<Vec<_>>();
         let verify = d.run(|| Verify::new(programs, stream.clone(), slots, 6656, decode_rows))?;
+        pins.push(("verify.table".into(), verify.upload_receipt()?));
+        reconcile_pins(admitted, pins)?;
         let prefill = (0..waves).map(|_| TapBuffer::new(stream.clone(), cfg.hidden, &sites, prefill_rows)).collect::<Result<Vec<_>>>()?;
         let decode = TapBuffer::new(stream.clone(), cfg.hidden, &sites, decode_rows)?;
         stream.drain()?;

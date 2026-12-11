@@ -534,7 +534,7 @@ impl Recipe for QwenSingle<'_> {
             experts.extend(&mut variables, &mut components, self.maximum_pages)?;
             requires.extend(experts.requirements(inputs.spark_ranks, variable));
         }
-        inputs.encoders.extend(&mut variables, &mut components, 1, inputs.blas_head, self.maximum_pages)?;
+        inputs.encoders.extend(&mut variables, &mut components, 1, inputs.blas_head, false, self.maximum_pages)?;
         // Sub-MiB requests share driver blocks across owners: one rounding per
         // selection, phase and device over every small request it keeps live.
         let pooled = pooled_small_request_selections(&components, &variables, PhaseOrder::TARGET_THEN_DRAFT,
@@ -1446,7 +1446,7 @@ impl Recipe for QwenDual<'_> {
             variables.push(Variable::Onboard { layers: (0..a.layers).collect(),
                 destination: vec![0, 1], counts: vec![a.layers] });
         }
-        inputs.encoders.extend(&mut variables, &mut components, 2, inputs.blas_head, self.maximum_pages)?;
+        inputs.encoders.extend(&mut variables, &mut components, 2, inputs.blas_head, false, self.maximum_pages)?;
         Ok(Contract { phase_order: PhaseOrder::TARGET_THEN_DRAFT,
             spark_reply_formats: (inputs.spark_ranks > 0).then(|| reply_formats(SparkReplyFormat::Bf16, inputs.spark_ranks)),
             resident_weight_limit: request.resident_weight_limit, page_rows: page, pool_page_multiple: 1,

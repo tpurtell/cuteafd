@@ -482,10 +482,11 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             hit = hit.and_then(|h| self.markless_hit(h, tokens, media));
             let rule = self.layout.reuse();
             let device_rank = hit.as_ref().map_or((0, false), |h| rule.rank(h.common, h.frontier, h.resume));
-            // A host snapshot that ranks above the device hit under the same rule (rows saved,
-            // with the ancestor slack of an approximate partial rule) is promoted. Exact-only
-            // families keep their device hit unless a compatibility check applies.
-            let host_better = (compatible.is_some() || rule.approximate_partial()) && hit.is_some()
+            // A host snapshot that ranks strictly above the device hit under the same rule (more
+            // rows saved, or an exact ancestor breaking a tie) is promoted on every rule. Skip
+            // the host probe when the device already holds a full exact hit (maximum possible rank).
+            let host_better = hit.is_some()
+                && device_rank < (tokens.len(), true)
                 && self.host_verified_hit(tokens, media, sampled, compatible, Some(&identity))
                     .is_some_and(|(host, resume)| rule.rank(host.common, host.frontier, resume) > device_rank);
             if hit.is_none() || host_better {
@@ -582,7 +583,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             let entry = self.entries.get_mut(&id)?;
             // A snapshot of another identity is a miss, before any LRU touch.
             if entry.identity != *identity { return None; }
-            if resume == tokens.len() && !entry.after.serves(sampled) {
+            if resume == tokens.len() && !(common == frontier && entry.after.serves(sampled)) {
                 if query.len() < tokens.len() || tokens.len() < 2 {
                     return None;
                 }
@@ -613,11 +614,13 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 let Some((common, frontier, &id)) = self.retained.peek_reusable(query) else { break none };
                 let Some(entry) = self.entries.get(&id) else { break none };
                 let resume = self.layout.reuse().skipped(common, frontier);
-                if !verify_media(resume, &entry.media, media) { break none; }
-                if resume == tokens.len() && !entry.after.serves(sampled) {
+                if resume == tokens.len() && !(common == frontier && entry.after.serves(sampled)) {
                     if query.len() < tokens.len() || tokens.len() < 2 { break none; }
                     query = &tokens[..tokens.len() - 1];
-                } else { break (rule.rank(common, frontier, resume), resume); }
+                    continue;
+                }
+                if !verify_media(resume, &entry.media, media) { break none; }
+                break (rule.rank(common, frontier, resume), resume);
             }
         } else {
             self.device_media_hit(tokens, media, sampled, None).0.map_or(none, |h| (rule.rank(h.common, h.frontier, h.resume), h.resume))
@@ -717,6 +720,27 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         (best, collisions)
     }
 
+    fn host_text_hit(&self, tokens: &[u32], sampled: bool, identity: Option<&PrefixIdentity>)
+        -> (Option<(cuteafd_hostcache::snapshot::Hit, usize)>, bool) {
+        let Some(host) = self.host.as_ref() else { return (None, false) };
+        let mut query = tokens;
+        loop {
+            let Some(hit) = host.peek(query) else { return (None, false) };
+            let Some(payload) = host.payload(hit.key) else { return (None, false) };
+            if identity.is_some_and(|i| payload.record_format != *i) { return (None, false); }
+            let common = hit.common.min(query.len());
+            let resume = self.layout.reuse().skipped(common, hit.frontier);
+            if resume == 0 { return (None, false); }
+            if resume == tokens.len() && !(common == hit.frontier && payload.after.serves(sampled)) {
+                if query.len() < tokens.len() || tokens.len() < 2 { return (None, false); }
+                query = &tokens[..tokens.len() - 1];
+                continue;
+            }
+            if !verify_media(resume, &payload.media, &[]) { return (None, true); }
+            return (Some((cuteafd_hostcache::snapshot::Hit { common, ..hit }, resume)), false);
+        }
+    }
+
     /// The best host candidate; with `identity`, only a snapshot captured under it (`None`:
     /// an unfiltered hint for `peek`).
     fn host_verified_hit(&self, tokens: &[u32], media: &[MediaSpan], sampled: bool,
@@ -726,13 +750,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             return self.host_compatible_hit(tokens, media, sampled, compatible, identity);
         }
         if !media.is_empty() { return self.host_media_hit(tokens, media, sampled, identity).0; }
-        let host = self.host.as_ref()?;
-        let hit = host.peek(tokens)?;
-        let payload = host.payload(hit.key)?;
-        if identity.is_some_and(|i| payload.record_format != *i) { return None; }
-        let resume = self.layout.reuse().skipped(hit.common, hit.frontier);
-        (resume > 0 && verify_media(resume, &payload.media, media)
-            && (resume != tokens.len() || payload.after.serves(sampled))).then_some((hit, resume))
+        self.host_text_hit(tokens, sampled, identity).0
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -784,7 +802,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         if approximate_from.is_some() { plan.fidelity = RestoreFidelity::ApproximateReplay; }
         let (mut mark, meta) = if ancestor { (entry.mark.clone(), Some(entry.meta.clone())) } else { (None, None) };
         let host_mark = if ancestor && self.layout.mark_bytes > 0 && mark.is_none() { entry.host_mark } else { None };
-        let after = (resume == tokens.len()).then(|| entry.after.clone());
+        let after = (ancestor && resume == tokens.len()).then(|| entry.after.clone());
         let session = entry.session.clone();
         let draft = ancestor.then(|| entry.draft.clone()).flatten()
             .filter(|draft| family.draft_pages_valid(draft));
@@ -1765,6 +1783,12 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             draft,
             scores: Vec::new(),
         };
+        // Every segment must lie in a registered allocation; otherwise every store of this family
+        // would fail inside the copy engine and only count as a failed store (#421).
+        let ranges: Vec<DeviceRange> = snapshot.pages.iter().flatten().flat_map(|page| page.segments.iter())
+            .chain(&snapshot.tail).chain(snapshot.draft.iter().flatten()).chain(&snapshot.scores).copied().collect();
+        self.host.as_ref().expect("checked").engine().check_registered(&ranges).map_err(|error|
+            PrefixError::Host(format!("snapshot segments outside the copy engine's registered buffers: {error:#}")))?;
         let payload = HostPayload { record_format: entry.identity, session: entry.session.clone(), after: entry.after.clone(), media: entry.media.clone(),
             family: entry.meta.clone(), approximate_from: entry.approximate_from, draft: entry.draft.clone() };
         let ticket = loop {
@@ -1826,7 +1850,11 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             if !self.host.as_mut().is_some_and(|host| host.lookup_verified(key)) { return Ok(None); }
             selected.map(|(hit, _)| hit)
         } else if media.is_empty() {
-            self.host.as_mut().and_then(|host| host.lookup_if(tokens, |payload| payload.record_format == identity))
+            let (selected, collision) = self.host_text_hit(tokens, sampled, Some(&identity));
+            self.stats.media_key_collisions += u64::from(collision);
+            let key = selected.as_ref().map(|(hit, _)| hit.key);
+            if !self.host.as_mut().is_some_and(|host| host.lookup_verified(key)) { return Ok(None); }
+            selected.map(|(hit, _)| hit)
         } else {
             let (selected, collisions) = self.host_media_hit(tokens, media, sampled, Some(&identity));
             self.stats.media_key_collisions += collisions;
@@ -1859,7 +1887,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             return Ok(None);
         }
         let len = snapshot_tokens.len();
-        if len == tokens.len() && !after.serves(sampled) {
+        if resume == tokens.len() && !(common == len && after.serves(sampled)) {
             return Ok(None);
         }
         let need = self.pool.pages_for(len);
@@ -2007,7 +2035,7 @@ fn media_resume(rule: cuteafd_core::prefix::ReuseRule, tokens: &[u32], media: &[
     saved_tokens: &[u32], saved_media: &[MediaSpan], after: &After, sampled: bool) -> (usize, usize, bool) {
     let mut common = common_prefix(tokens, saved_tokens);
     let mut resume = rule.skipped(common, saved_tokens.len());
-    if resume == tokens.len() && !after.serves(sampled) {
+    if resume == tokens.len() && !(common == saved_tokens.len() && after.serves(sampled)) {
         common = common.saturating_sub(1);
         resume = rule.skipped(common, saved_tokens.len());
     }

@@ -29,7 +29,8 @@ pub(crate) fn entry_validator(name: &str) -> Option<EntryValidator> {
 }
 
 /// The BMS layout of a seal export name (`minimax[_h2]_bms_seal[_from]{suffix}`) and whether
-/// it seals from launch rows.
+/// it seals from launch rows. Rotated BMS (`i4mr`, `i8:i4mr`) reuses unrotated sealers, so
+/// rotated sealer stems are never valid exports.
 fn bms_seal_layout(name: &str) -> Option<(GqaBmsKvLayout, bool)> {
     let (base, layout) = KvLayout::split_export_name(name);
     let rows = match base {
@@ -37,7 +38,7 @@ fn bms_seal_layout(name: &str) -> Option<(GqaBmsKvLayout, bool)> {
         "minimax_bms_seal_from" | "minimax_h2_bms_seal_from" => true,
         _ => return None,
     };
-    layout.bms().map(|layout| (layout, rows))
+    layout.bms().filter(|bms| !bms.rotated()).map(|layout| (layout, rows))
 }
 
 /// A seal export's ABI: the shared GQA seal ABI ([`cuteafd_core::bms_seal_entry_matches`]:
@@ -45,9 +46,9 @@ fn bms_seal_layout(name: &str) -> Option<(GqaBmsKvLayout, bool)> {
 /// format (`v_dim` 0), read inside the `[K | V]` (`[V]`) staging rows. Its page and staging
 /// geometry is checked against the family's storage when bound.
 fn validate_seal_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<()> {
-    let (layout, rows) = bms_seal_layout(&spec.name).ok_or_else(|| invalid("unknown BMS seal program"))?;
+    let (_layout, rows) = bms_seal_layout(&spec.name).ok_or_else(|| invalid("unknown BMS seal program"))?;
     let (pointers, _, mode) = cuteafd_core::bms_seal_abi(rows);
-    let plane = if layout.rotated() { GqaBmsKvLayout::I4mr } else { GqaBmsKvLayout::I4m };
+    let plane = GqaBmsKvLayout::I4m;
     let g = &spec.geometry;
     let one_plane = g["kv_format"] == plane.label() && g["k_dim"] == KV_HEAD_DIM && g["v_dim"] == 0 && g["mode"] == mode;
     if !one_plane || spec.scalar_kinds != cuteafd_core::bms_seal_scalar_kinds(rows) || !spec.scratch.is_empty()
@@ -93,8 +94,9 @@ pub const fn bms_seal_prefix(heads: bool) -> &'static str { if heads { "minimax_
 
 /// The two seal exports of one rank geometry, from staging and from launch rows
 /// (`{prefix}_bms_seal{suffix}`, `{prefix}_bms_seal_from{suffix}`: the daemon's `seal_names`).
+/// Rotated layouts reuse their unrotated base sealer cubins (`i4mr -> i4m`; RFC #493 §2.3).
 pub fn bms_seal_exports(heads: bool, layout: GqaBmsKvLayout) -> [String; 2] {
-    let (prefix, suffix) = (bms_seal_prefix(heads), layout.program_suffix());
+    let (prefix, suffix) = (bms_seal_prefix(heads), layout.unrotated_sealer_base().program_suffix());
     [format!("{prefix}_bms_seal{suffix}"), format!("{prefix}_bms_seal_from{suffix}")]
 }
 
@@ -114,10 +116,17 @@ impl KvLayout {
         }
     }
 
-    /// The build serves this record. BMS pages are gated where the daemon reads its
-    /// program manifest (their kernels must be exported), not by the shared K3 switch.
+    /// The build serves this record publicly. Unrotated BMS pages (`i4m`, `i8:i4m`) are gated
+    /// where the daemon reads its program manifest; rotated BMS (`i4mr`, `i8:i4mr`) fails closed
+    /// publicly until Wave 2 promotion (candidate builds unlock `i4mr` explicitly).
     pub fn require_serving(self) -> anyhow::Result<()> {
-        if self.bms().is_some() { return Ok(()); }
+        if let Some(bms) = self.bms() {
+            if !bms.rotated() { return Ok(()); }
+            return Err(cuteafd_core::KvFormatError::NeedsBmsRollout {
+                cache: "MiniMax GQA",
+                choice: bms.label().into(),
+            }.into());
+        }
         cuteafd_core::require_p3d_kv_serving("minimax_m3", &cuteafd_core::KvFormatSet {
             gqa: Some(self.format()), ..Default::default()
         }, None)?;
@@ -191,6 +200,9 @@ impl KvLayout {
     pub fn record_export(name: &str) -> Option<Self> {
         let (stem, wide) = name.strip_suffix("_m128").map_or((name, false), |stem| (stem, true));
         let (base, record) = Self::split_export_name(stem);
+        if wide && record.bms().is_some_and(GqaBmsKvLayout::rotated) {
+            return None;
+        }
         let seal = !wide && bms_seal_layout(stem).is_some();
         (seal || matches!((base, wide),
             ("minimax_kv_pack" | "minimax_kv_pack_h2" |
@@ -263,11 +275,26 @@ impl KvLayout {
             Self::Integer(layout) => g["kv_format"] == layout.label() && g["value_record_bytes"] == v
                 && g["scale_offset"].is_null() && g["scale_stride"].is_null(),
             Self::Bms(layout) => {
+                if layout == GqaBmsKvLayout::I8I4mr {
+                    return false;
+                }
                 let [key, value] = BmsPageLayout::gqa_planes(layout, heads, KV_HEAD_DIM, KV_PAGE_ROWS);
-                g["kv_format"] == layout.label() && g["value_record_bytes"] == v
+                let base_ok = g["kv_format"] == layout.label() && g["value_record_bytes"] == v
                     && g["bms_version"] == KV_BMS_PAGE_VERSION
                     && g["key_header_bytes"] == key.header && g["value_header_bytes"] == value.header
-                    && g["scale_offset"].is_null() && g["scale_stride"].is_null()
+                    && g["scale_offset"].is_null() && g["scale_stride"].is_null();
+                if layout == GqaBmsKvLayout::I4mr {
+                    base_ok
+                        && g["base_layout"] == layout.unrotated_sealer_base().label()
+                        && g["rht_layout_version"] == cuteafd_core::RHT_LAYOUT_VERSION
+                        && g["rht_block"] == RHT_BLOCK
+                        && g.get("live_rows").is_none_or(|live| live == false)
+                } else {
+                    base_ok
+                        && g.get("rht_layout_version").is_none()
+                        && g.get("base_layout").is_none()
+                        && g.get("rht_block").is_none()
+                }
             }
         }
     }
@@ -556,6 +583,10 @@ impl Layout {
             format!("[{}]", self.scratch),
             "scratch",
         ));
+        if !self.mode.index() && self.kv_layout == KvLayout::Bms(GqaBmsKvLayout::I4mr) {
+            out.push(operand("k_signs", "int32", "[4]", "in"));
+            out.push(operand("v_signs", "int32", "[4]", "in"));
+        }
         out
     }
     pub fn from_spec(spec: &ProgramSpec) -> Result<Self> {
@@ -578,6 +609,9 @@ impl Layout {
         .ok_or_else(|| invalid("unknown program name"))?;
         if mode.index() && kv_layout != KvLayout::Fp8 {
             return Err(invalid("index cache format is fixed independently of target KV"));
+        }
+        if wide_decode && kv_layout.bms().is_some_and(GqaBmsKvLayout::rotated) {
+            return Err(invalid("rotated BMS attention does not support wide _m128 decode"));
         }
         let g = &spec.geometry;
         let field = |name: &str| {
@@ -619,8 +653,14 @@ impl Layout {
                 ("topk", 16),
             ]
         };
+        let rht_attention_ok = if !mode.index() && kv_layout == KvLayout::Bms(GqaBmsKvLayout::I4mr) {
+            g["q_rotation_fused"] == true && g["inverse_fused"] == true
+        } else {
+            g.get("q_rotation_fused").is_none() && g.get("inverse_fused").is_none()
+        };
         if fixed.iter().any(|&(key, n)| field(key).ok() != Some(n))
             || g["mode"] != mode.mode()
+            || !rht_attention_ok
             || (!mode.index() && (g["softmax_scale"].as_f64() != Some(0.08838834764831845)
                 || !kv_layout.matches_geometry(g, kv_heads as usize)))
             || spec.capacity_rows != layout.rows
@@ -730,6 +770,14 @@ pub struct IndexPrefillBatch {
     pub selections: Buffer,
     pub scratch: Buffer,
 }
+/// Device sign-table views (`int32[4]`, 16 B, 4 B aligned, read-only) for rotated
+/// MiniMax BMS (`i4mr`, RHT-128 over 128-dim K and V).
+#[derive(Clone, Copy)]
+pub struct RhtSigns {
+    pub k_signs: Buffer,
+    pub v_signs: Buffer,
+}
+
 #[derive(Clone, Copy)]
 pub struct AttentionBatch {
     pub rows: usize,
@@ -746,6 +794,8 @@ pub struct AttentionBatch {
     pub output: Buffer,
     pub lse: Buffer,
     pub scratch: Buffer,
+    /// Per-layer RHT-128 K and V sign tables (required iff `kv_layout == i4mr`).
+    pub rht_signs: Option<RhtSigns>,
 }
 /// MSA K and V pages sized for the selected physical record.
 pub const KV_LAYOUT: cuteafd_core::GqaPagePlaneKvLayout = cuteafd_core::GqaPagePlaneKvLayout::Fp8;
@@ -843,10 +893,11 @@ impl Layout {
         )?;
         Ok(buffers)
     }
-    fn attention(self, b: AttentionBatch) -> Result<[Buffer; 10]> {
+    fn attention(self, b: AttentionBatch) -> Result<Vec<Buffer>> {
         self.check_rows(b.rows)?;
         pages(b.pool_pages, b.table_stride)?;
         if self.mode.index()
+            || self.kv_layout == KvLayout::Bms(GqaBmsKvLayout::I8I4mr)
             || b.batch == 0
             || b.batch > self.extent as usize
             || b.batch > b.rows
@@ -854,35 +905,65 @@ impl Layout {
         {
             return Err(invalid("attention mode or batch capacity"));
         }
-        let buffers = [
-            b.query,
-            b.keys,
-            b.values,
-            b.pages,
-            b.lengths,
-            b.query_offsets,
-            b.selections,
-            b.output,
-            b.lse,
-            b.scratch,
-        ];
+        let rotated = self.kv_layout == KvLayout::Bms(GqaBmsKvLayout::I4mr);
+        if b.rht_signs.is_some() != rotated {
+            return Err(invalid("attention RHT sign tables must match i4mr layout"));
+        }
         let [k, v] = self.kv_layout.page_bytes(self.kv_heads as usize);
-        self.validate(
-            buffers,
-            [
-                bytes(b.rows, self.query_heads() as usize * 256)?,
-                bytes(b.pool_pages, k)?,
-                bytes(b.pool_pages, v)?,
-                bytes(bytes(b.batch, b.table_stride)?, 4)?,
-                bytes(b.batch, 4)?,
-                bytes(b.batch + 1, 4)?,
-                bytes(self.rows as usize, self.kv_heads as usize * 64)?,
-                bytes(b.rows, self.query_heads() as usize * 256)?,
-                bytes(b.rows, self.query_heads() as usize * 4)?,
-                self.scratch as usize,
-            ],
-        )?;
-        Ok(buffers)
+        let q_bytes = bytes(b.rows, self.query_heads() as usize * 256)?;
+        let k_bytes = bytes(b.pool_pages, k)?;
+        let v_bytes = bytes(b.pool_pages, v)?;
+        let page_bytes = bytes(bytes(b.batch, b.table_stride)?, 4)?;
+        let len_bytes = bytes(b.batch, 4)?;
+        let off_bytes = bytes(b.batch + 1, 4)?;
+        let sel_bytes = bytes(self.rows as usize, self.kv_heads as usize * 64)?;
+        let lse_bytes = bytes(b.rows, self.query_heads() as usize * 4)?;
+        let scratch_bytes = self.scratch as usize;
+        if let Some(signs) = b.rht_signs {
+            let buffers = [
+                b.query,
+                b.keys,
+                b.values,
+                b.pages,
+                b.lengths,
+                b.query_offsets,
+                b.selections,
+                b.output,
+                b.lse,
+                b.scratch,
+                signs.k_signs,
+                signs.v_signs,
+            ];
+            self.validate(
+                buffers,
+                [
+                    q_bytes, k_bytes, v_bytes, page_bytes, len_bytes, off_bytes,
+                    sel_bytes, q_bytes, lse_bytes, scratch_bytes, 16, 16,
+                ],
+            )?;
+            Ok(buffers.to_vec())
+        } else {
+            let buffers = [
+                b.query,
+                b.keys,
+                b.values,
+                b.pages,
+                b.lengths,
+                b.query_offsets,
+                b.selections,
+                b.output,
+                b.lse,
+                b.scratch,
+            ];
+            self.validate(
+                buffers,
+                [
+                    q_bytes, k_bytes, v_bytes, page_bytes, len_bytes, off_bytes,
+                    sel_bytes, q_bytes, lse_bytes, scratch_bytes,
+                ],
+            )?;
+            Ok(buffers.to_vec())
+        }
     }
 }
 
@@ -1153,7 +1234,14 @@ mod tests {
             let parsed = KvLayout::resolve(value.parse::<GqaKvFormat>().unwrap()).unwrap();
             assert_eq!(parsed, KvLayout::Bms(layout), "{value}");
             assert_eq!(KvLayout::resolve(parsed.format()), Ok(parsed));
-            assert!(parsed.require_serving().is_ok(), "the manifest gate, not the K3 switch, refuses BMS");
+            if layout.rotated() {
+                let err = parsed.require_serving().unwrap_err();
+                assert!(matches!(err.downcast_ref::<cuteafd_core::KvFormatError>(),
+                    Some(cuteafd_core::KvFormatError::NeedsBmsRollout { cache: "MiniMax GQA", choice }) if choice == value),
+                    "{value}: {err}");
+            } else {
+                assert!(parsed.require_serving().is_ok(), "the manifest gate, not the K3 switch, refuses unrotated BMS");
+            }
             for heads in [4, 2] {
                 let [k, v] = BmsPageLayout::gqa_planes(layout, heads, 128, 64);
                 assert_eq!(parsed.page_bytes(heads), [k.stride(), v.stride()]);
@@ -1168,10 +1256,14 @@ mod tests {
             for base in ["minimax_kv_pack", "minimax_kv_pack_h2", "minimax_attention_extend_h32", "minimax_attention_decode"] {
                 assert_eq!(KvLayout::record_export(&format!("{base}{}", layout.program_suffix())), Some(parsed));
             }
-            assert_eq!(KvLayout::record_export(&format!("minimax_attention_decode_h32{}_m128", layout.program_suffix())), Some(parsed));
+            assert_eq!(
+                KvLayout::record_export(&format!("minimax_attention_decode_h32{}_m128", layout.program_suffix())),
+                (!layout.rotated()).then_some(parsed),
+            );
+            let sealer_layout = KvLayout::Bms(layout.unrotated_sealer_base());
             for heads in [false, true] {
                 for seal in bms_seal_exports(heads, layout) {
-                    assert_eq!(KvLayout::record_export(&seal), Some(parsed), "{seal}");
+                    assert_eq!(KvLayout::record_export(&seal), Some(sealer_layout), "{seal}");
                     assert_eq!(entry_validator(&seal), Some(EntryValidator::Seal));
                     assert!(!KvLayout::integer_export(&seal));
                 }
@@ -1183,7 +1275,21 @@ mod tests {
             assert_eq!(parsed.records(4) == plain.records(4), parsed == plain);
         }
         assert_eq!(bms_seal_exports(false, I4m), ["minimax_bms_seal_kv_i4m", "minimax_bms_seal_from_kv_i4m"]);
-        assert_eq!(bms_seal_exports(true, I8I4mr), ["minimax_h2_bms_seal_kv_i8_i4mr", "minimax_h2_bms_seal_from_kv_i8_i4mr"]);
+        assert_eq!(bms_seal_exports(false, I4mr), ["minimax_bms_seal_kv_i4m", "minimax_bms_seal_from_kv_i4m"]);
+        assert_eq!(bms_seal_exports(true, I4mr), ["minimax_h2_bms_seal_kv_i4m", "minimax_h2_bms_seal_from_kv_i4m"]);
+        assert_eq!(bms_seal_exports(true, I8I4mr), ["minimax_h2_bms_seal_kv_i8_i4m", "minimax_h2_bms_seal_from_kv_i8_i4m"]);
+        // Duplicate rotated sealer stems are never valid exports.
+        for bad_seal in [
+            "minimax_bms_seal_kv_i4mr",
+            "minimax_bms_seal_from_kv_i4mr",
+            "minimax_h2_bms_seal_kv_i4mr",
+            "minimax_h2_bms_seal_from_kv_i4mr",
+            "minimax_bms_seal_kv_i8_i4mr",
+            "minimax_h2_bms_seal_from_kv_i8_i4mr",
+        ] {
+            assert_eq!(entry_validator(bad_seal), None, "{bad_seal}");
+            assert_eq!(KvLayout::record_export(bad_seal), None, "{bad_seal}");
+        }
         // RHT-128 needs whole 128-point blocks; plain means take any dims.
         for layout in [I4mr, I8I4mr] {
             assert!(matches!(KvLayout::bms_for_dims(layout, 64),
@@ -1214,7 +1320,7 @@ mod tests {
     fn bms_readers_bind_header_pages_and_seal_exports_their_operand_contract() {
         use cuteafd_core::GqaBmsKvLayout::*;
         for heads in [4u32, 2] {
-            for record in [I4m, I8I4m, I4mr, I8I4mr] {
+            for record in [I4m, I8I4m, I4mr] {
                 let kv_layout = KvLayout::Bms(record);
                 let [kp, vp] = BmsPageLayout::gqa_planes(record, heads as usize, 128, 64);
                 for (mode, rows, extent) in [(Mode::AttentionDecode, 64, 64), (Mode::AttentionExtend, 4096, 64)] {
@@ -1223,6 +1329,7 @@ mod tests {
                     let (mut spec, _) = fixture(mode);
                     spec.name = layout.name();
                     spec.capacity_rows = rows;
+                    spec.pointers = layout.operands().iter().map(|o| o.name.into()).collect();
                     for (key, value) in [("max_rows", rows as usize), ("max_batch", extent as usize),
                         ("query_heads", heads as usize * 16), ("kv_heads", heads as usize),
                         ("record_bytes", kp.record), ("value_record_bytes", vp.record),
@@ -1231,12 +1338,72 @@ mod tests {
                         spec.geometry[key] = value.into();
                     }
                     spec.geometry["kv_format"] = record.label().into();
+                    if record == I4mr {
+                        spec.geometry["base_layout"] = "i4m".into();
+                        spec.geometry["rht_layout_version"] = (cuteafd_core::RHT_LAYOUT_VERSION as usize).into();
+                        spec.geometry["rht_block"] = RHT_BLOCK.into();
+                        spec.geometry["q_rotation_fused"] = true.into();
+                        spec.geometry["inverse_fused"] = true.into();
+                    }
                     for field in ["scale_offset", "scale_stride"] { spec.geometry.as_object_mut().unwrap().remove(field); }
                     spec.scratch.insert("scratch".into(), layout.scratch);
                     assert_eq!(Layout::from_spec(&spec).unwrap(), layout);
                     let operands = layout.operands();
                     assert_eq!(operands[1].shape, format!("[pool_pages,{}] BMS pages", kp.stride()));
                     assert_eq!(operands[2].shape, format!("[pool_pages,{}] BMS pages", vp.stride()));
+                    if record == I4mr {
+                        assert_eq!(operands.len(), 12);
+                        assert_eq!((operands[10].name, operands[10].dtype, operands[10].shape.as_str(), operands[10].role, operands[10].align),
+                            ("k_signs", "int32", "[4]", "in", 4));
+                        assert_eq!((operands[11].name, operands[11].dtype, operands[11].shape.as_str(), operands[11].role, operands[11].align),
+                            ("v_signs", "int32", "[4]", "in", 4));
+                        // Missing fused flags, wrong base_layout/rht_layout_version, live_rows=true, or _m128 fail closed.
+                        for broken_key in ["base_layout", "rht_layout_version", "rht_block", "q_rotation_fused", "inverse_fused"] {
+                            let mut wrong = spec.clone();
+                            wrong.geometry.as_object_mut().unwrap().remove(broken_key);
+                            assert!(Layout::from_spec(&wrong).is_err(), "missing {broken_key}");
+                        }
+                        let mut live = spec.clone();
+                        live.geometry["live_rows"] = true.into();
+                        assert!(Layout::from_spec(&live).is_err(), "i4mr refuses live_rows=true");
+                        if mode == Mode::AttentionDecode {
+                            let mut wide = spec.clone();
+                            wide.name.push_str("_m128");
+                            wide.capacity_rows = 128;
+                            wide.geometry["max_rows"] = 128.into();
+                            assert!(Layout::from_spec(&wide).is_err(), "i4mr refuses _m128");
+                        }
+                        // Launch validation: 12 buffers with 16 B, 4-byte-aligned read-only sign tables;
+                        // query stays read-only (aliasing query with k_signs/v_signs is allowed, aliasing output is refused).
+                        let [query, keys, values, pages, lengths, query_offsets, selections, output, lse, scratch, k_signs, v_signs] = buffers();
+                        let b = AttentionBatch {
+                            rows: 2, batch: 2, table_stride: 33, pool_pages: 2,
+                            query, keys, values, pages, lengths, query_offsets, selections, output, lse, scratch,
+                            rht_signs: Some(RhtSigns { k_signs: Buffer { bytes: 16, ..k_signs }, v_signs: Buffer { bytes: 16, ..v_signs } }),
+                        };
+                        assert_eq!(layout.attention(b).unwrap().len(), 12);
+                        assert!(layout.attention(AttentionBatch { rht_signs: None, ..b }).is_err());
+                        assert!(layout.attention(AttentionBatch {
+                            rht_signs: Some(RhtSigns { k_signs: Buffer { bytes: 15, ..k_signs }, v_signs: Buffer { bytes: 16, ..v_signs } }),
+                            ..b
+                        }).is_err());
+                        assert!(layout.attention(AttentionBatch {
+                            rht_signs: Some(RhtSigns { k_signs: Buffer { ptr: 18usize as *mut c_void, bytes: 16, ..k_signs }, v_signs: Buffer { bytes: 16, ..v_signs } }),
+                            ..b
+                        }).is_err());
+                    } else {
+                        assert_eq!(operands.len(), 10);
+                        let mut polluted = spec.clone();
+                        polluted.geometry["rht_layout_version"] = 1.into();
+                        assert!(Layout::from_spec(&polluted).is_err(), "unrotated BMS refuses rht_layout_version");
+                        let [query, keys, values, pages, lengths, query_offsets, selections, output, lse, scratch, k_signs, v_signs] = buffers();
+                        let b = AttentionBatch {
+                            rows: 2, batch: 2, table_stride: 33, pool_pages: 2,
+                            query, keys, values, pages, lengths, query_offsets, selections, output, lse, scratch,
+                            rht_signs: Some(RhtSigns { k_signs, v_signs }),
+                        };
+                        assert!(layout.attention(b).is_err(), "unrotated BMS refuses extra RHT signs");
+                    }
                     for key in ["key_header_bytes", "bms_version"] {
                         let mut wrong = spec.clone();
                         wrong.geometry[key] = 2.into();
@@ -1244,6 +1411,23 @@ mod tests {
                     }
                 }
             }
+            // MiniMax i8:i4mr attention is never supported and fails closed.
+            let [kp, vp] = BmsPageLayout::gqa_planes(I8I4mr, heads as usize, 128, 64);
+            let mut bad_layout = Layout::with_heads(Mode::AttentionDecode, 64, 64, heads).unwrap();
+            bad_layout.kv_layout = KvLayout::Bms(I8I4mr);
+            let (mut bad_spec, _) = fixture(Mode::AttentionDecode);
+            bad_spec.name = bad_layout.name();
+            bad_spec.geometry["query_heads"] = (heads * 16).into();
+            bad_spec.geometry["kv_heads"] = heads.into();
+            bad_spec.geometry["kv_format"] = "i8:i4mr".into();
+            bad_spec.geometry["record_bytes"] = kp.record.into();
+            bad_spec.geometry["value_record_bytes"] = vp.record.into();
+            bad_spec.geometry["key_header_bytes"] = kp.header.into();
+            bad_spec.geometry["value_header_bytes"] = vp.header.into();
+            bad_spec.geometry["bms_version"] = (KV_BMS_PAGE_VERSION as usize).into();
+            for field in ["scale_offset", "scale_stride"] { bad_spec.geometry.as_object_mut().unwrap().remove(field); }
+            bad_spec.scratch.insert("scratch".into(), bad_layout.scratch);
+            assert!(Layout::from_spec(&bad_spec).is_err(), "MiniMax refuses i8:i4mr attention");
         }
         // An i8:i4m geometry seals its V plane as a one-plane i4m page.
         let [staging, rows] = bms_seal_exports(true, I8I4m);
@@ -1424,7 +1608,8 @@ mod tests {
                     values: exact(values, 2 * 17408), pages: exact(pages, batch * 33 * 4),
                     lengths: exact(lengths, batch * 4), query_offsets: exact(query_offsets, (batch + 1) * 4),
                     selections: exact(selections, 2 * 64 * 16 * 4), output: exact(output, rows * 8192),
-                    lse: exact(lse, rows * 128), scratch: exact(scratch, layout.scratch as usize) };
+                    lse: exact(lse, rows * 128), scratch: exact(scratch, layout.scratch as usize),
+                    rht_signs: None };
                 assert!(layout.attention(b).is_ok());
                 assert!(Layout::new(mode, 64, 64).unwrap().attention(b).is_err());
                 for i in 0..10 {
@@ -1625,6 +1810,7 @@ mod tests {
                 output,
                 lse,
                 scratch,
+                rht_signs: None,
             };
             assert!(layout.attention(b).is_ok());
             assert!(layout.attention(AttentionBatch { batch: 17, ..b }).is_err());
@@ -1725,10 +1911,11 @@ impl<'a> Msa<'a> {
     /// nonempty. Retain buffers and stream through queued work and graph use.
     pub unsafe fn attention(&self, b: AttentionBatch, stream: *mut c_void) -> Result<()> {
         let buffers = self.layout.attention(b)?;
+        let pointers = buffers.iter().map(|b| b.ptr).collect::<Vec<_>>();
         // SAFETY: host capacities and writable aliases checked; metadata/lifetimes are caller-owned.
         unsafe {
             self.program.launch(
-                &buffers.map(|b| b.ptr),
+                &pointers,
                 &[
                     Scalar::I32(b.rows as i32),
                     Scalar::I32(b.batch as i32),

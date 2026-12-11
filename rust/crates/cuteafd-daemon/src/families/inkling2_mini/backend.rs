@@ -6,7 +6,7 @@ use super::{
 use crate::shared::{
     prefix::{HostCopyEngine, PrefixArgs},
     prefill_packing::{Limits, MemberOutcome},
-    prefill_pipeline::{sequence_units, Unit, UnitSegment},
+    prefill_pipeline::{Unit, UnitSegment},
     probe,
     qwen::scheduler::{self, Backend},
     token_io::{DeviceLogits, TokenSelector},
@@ -88,8 +88,57 @@ impl scheduler::DraftState for Draft {
     }
 }
 
+/// Absolute call geometry, including the leading partial BMS page. Retained
+/// upload banks are completion-held; BMS call bursts never exceed four units.
+fn append_units(bms: bool, start: usize, rows: usize, unit_rows: usize, waves: usize,
+    visits: usize, projection: Option<super::prefill::HeadProjection>) -> Result<Vec<Vec<Unit>>> {
+    let end = start.checked_add(rows).context("Mini append extent overflow")?;
+    let units = crate::shared::bms_seal::call_units(bms, start, rows, unit_rows, waves, visits)?;
+    let burst = if bms { 4 } else { units.len().max(1) };
+    let mut out = Vec::new();
+    let mut frontier = start;
+    for group in units.chunks(burst) {
+        let mut batch = group.to_vec();
+        for (index, unit) in batch.iter_mut().enumerate() {
+            unit.index = index;
+            unit.rows = unit.rows.start + start..unit.rows.end + start;
+            let head = match projection {
+                None => false,
+                Some(super::prefill::HeadProjection::AllHeadRows) => true,
+                Some(super::prefill::HeadProjection::MemberLastRow) => unit.rows.end == end,
+                Some(super::prefill::HeadProjection::FromPosition(first_pos)) => unit.rows.end >= first_pos,
+            };
+            unit.segments = vec![UnitSegment {
+                sequence: 0, rows: 0..unit.rows.len(), tokens: unit.rows.clone(),
+                prompt_end: unit.rows.end == end, snapshot: false, head,
+            }];
+        }
+        if bms {
+            super::super::inkling2::bms::CallSchedule::new(&batch, false, &[frontier])?;
+        }
+        frontier = batch.last().context("Mini empty append burst")?.rows.end;
+        out.push(batch);
+    }
+    ensure!(frontier == end, "Mini append schedule does not cover requested tokens");
+    Ok(out)
+}
+
+fn accepted_rows(submitted: usize, kept: Option<(usize, u32)>, finished: bool, scoring: bool) -> Result<usize> {
+    if scoring { return Ok(submitted); }
+    match kept {
+        Some((rows, _)) => {
+            ensure!(rows > 0 && rows <= submitted, "Mini kept rows outside submitted extent");
+            Ok(rows)
+        }
+        None => {
+            ensure!(finished, "Mini unkept decode member is still live");
+            Ok(0)
+        }
+    }
+}
+
 enum Pending<'a> {
-    Plain(Vec<(usize, usize, Vec<u32>)>),
+    Plain { sent: Vec<(usize, usize, Vec<u32>)>, next: Vec<Placement>, scoring: bool },
     Spec {
         mark: super::verify::TargetMark<'a>,
         tokens: Vec<Vec<u32>>,
@@ -157,6 +206,15 @@ impl<'a> MiniBackend<'a> {
         })
     }
 
+    /// Complete queued model and prefix-state work before the HTTP ready
+    /// boundary. The eager host slab cache has no submitted copies at startup.
+    pub(crate) fn settle_ready(&self) -> Result<()> {
+        let execution = self.execution.borrow();
+        execution.require_live()?;
+        execution.requests.decode.stream.drain()?;
+        self.family.drain().map_err(|error| anyhow::anyhow!("{error}"))
+    }
+
     pub fn with_vision(mut self, binding: crate::shared::vision::perception::Binding) -> Self {
         self.vision = Some(binding);
         self
@@ -183,34 +241,23 @@ impl<'a> MiniBackend<'a> {
     ) -> Result<()> {
         self.check(placement, tokens, pool)?;
         let start = placement.len;
-        let end = start + tokens.len();
-        let visits = self.execution.borrow().cfg.total_visits();
-        let mut units = sequence_units(tokens.len(), self.unit_rows, self.waves, visits)?;
-        for unit in &mut units {
-            unit.rows = unit.rows.start + start..unit.rows.end + start;
-            let unit_head = match head_projection {
-                None => false,
-                Some(super::prefill::HeadProjection::AllHeadRows) => true,
-                Some(super::prefill::HeadProjection::MemberLastRow) => unit.rows.end == end,
-                Some(super::prefill::HeadProjection::FromPosition(first_pos)) => unit.rows.end >= first_pos,
-            };
-            unit.segments = vec![UnitSegment {
-                sequence: 0,
-                rows: 0..unit.rows.len(),
-                tokens: unit.rows.clone(),
-                prompt_end: unit.rows.end == end,
-                snapshot: false,
-                head: unit_head,
-            }];
-        }
+        let execution = self.execution.borrow();
+        let visits = execution.cfg.total_visits();
+        let bms = execution.requests.cache.bms().is_some();
+        drop(execution);
+        let batches = append_units(bms, start, tokens.len(), self.unit_rows, self.waves, visits, head_projection)?;
         let mut next = [placement.clone()];
-        self.execution.borrow_mut().prefill(
-            &mut next,
-            &[tokens],
-            &units,
-            head_projection.unwrap_or(super::prefill::HeadProjection::AllHeadRows),
-            callback,
-        )?;
+        for units in batches {
+            let begin = units.first().context("Mini empty append burst")?.rows.start;
+            let end = units.last().context("Mini empty append burst")?.rows.end;
+            self.execution.borrow_mut().prefill(
+                &mut next,
+                &[&tokens[begin - start..end - start]],
+                &units,
+                head_projection.unwrap_or(super::prefill::HeadProjection::AllHeadRows),
+                callback,
+            )?; // Execution::prefill drains before the next retained-upload burst.
+        }
         *placement = next.into_iter().next().unwrap();
         Ok(())
     }
@@ -219,6 +266,7 @@ impl<'a> MiniBackend<'a> {
         &self,
         sequences: &mut [(&mut Placement, &[u32])],
         speculative: bool,
+        scoring: bool,
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
         ensure!(
@@ -263,6 +311,10 @@ impl<'a> MiniBackend<'a> {
             slot: 0,
             barrier: false,
         };
+        if self.execution.borrow().requests.cache.bms().is_some() {
+            let starts = receipt.iter().map(|(_, start, _)| *start).collect::<Vec<_>>();
+            super::super::inkling2::bms::CallSchedule::new(std::slice::from_ref(&unit), true, &starts)?;
+        }
         let (logits, pending) = if speculative {
             use crate::shared::speculation::target::{BlockVerifyTarget, VerifyRequest, VerifyRow};
             let mut execution = self.execution.borrow_mut();
@@ -295,15 +347,10 @@ impl<'a> MiniBackend<'a> {
             )
         } else {
             (
-                self.execution.borrow_mut().decode(&mut placements, &sources, &unit)?,
-                Pending::Plain(receipt),
+                self.execution.borrow_mut().decode_uncommitted(&mut placements, &sources, &unit)?,
+                Pending::Plain { sent: receipt, next: placements, scoring },
             )
         };
-        if !speculative {
-            for ((placement, _), next) in sequences.iter_mut().zip(placements) {
-                **placement = next;
-            }
-        }
         *self.pending.borrow_mut() = Some(pending);
         Ok(Some(logits))
     }
@@ -406,6 +453,20 @@ impl<'a> Backend<'a> for MiniBackend<'a> {
             "Inkling 2 Mini prefix geometry requires exact admitted frontiers"
         );
         let bank = self.execution.borrow().requests.cache.clone();
+        // The scheduler builds the prefix cache before the selector. Sample
+        // the already-retained pinned owners once and add only the future
+        // selector pins, whole cache chunks and deferred scoring extent.
+        let scoring = args.with_scoring(
+            self.execution.borrow().requests.decode.layout.rows,
+            self.unit_rows, self.vocab)?;
+        let future = self.selector.iter()
+            .filter(|owner| owner.location == cuteafd_loader::placement::planner::Location::PINNED)
+            .map(|owner| (owner.id.as_str(), owner.bytes)).collect::<Vec<_>>();
+        let bytes = self.host.as_ref().map_or(0, |config|
+            config.bytes / config.chunk_bytes * config.chunk_bytes);
+        crate::shared::memory::budget::admit_host_memory(
+            bytes, &future, scoring.scoring_host_bytes, scoring.host_cache_headroom_bytes)?;
+
         let host = self
             .host
             .clone()
@@ -632,19 +693,20 @@ impl<'a> Backend<'a> for MiniBackend<'a> {
         speculative: bool,
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
-        self.decode(sequences, speculative, pool)
+        self.decode(sequences, speculative, false, pool)
     }
 
     fn score_device(&self, sequences: &mut [(&mut Placement, &[u32])], pool: &RefPagePool)
         -> Result<Option<DeviceLogits>> {
-        let logits = self.decode(sequences, false, pool)?;
+        let starts = sequences.iter().map(|(placement, _)| placement.len).collect::<Vec<_>>();
+        let logits = self.decode(sequences, false, true, pool)?;
         let mut drafts = (0..sequences.len()).map(|_| Draft::default()).collect::<Vec<_>>();
         let mut verified = sequences
             .iter_mut()
-            .zip(&mut drafts)
-            .scan(0, |first_row, ((placement, rows), seq)| {
+            .zip(&mut drafts).zip(starts)
+            .scan(0, |first_row, (((placement, rows), seq), start)| {
                 let v = scheduler::Verified {
-                    start: placement.len - rows.len(),
+                    start,
                     history: placement.slot,
                     placement: &mut **placement,
                     seq,
@@ -778,94 +840,119 @@ impl<'a> Backend<'a> for MiniBackend<'a> {
             .context("Mini accept lacks submitted receipt")?;
         let mut execution = self.execution.borrow_mut();
         let draft = execution.draft.clone();
-        match pending {
-            Pending::Plain(sent) => {
-                ensure!(
-                    !speculative && sent.len() == verified.len(),
-                    "Mini plain accept inventory differs"
-                );
-                for ((slot, start, tokens), request) in sent.iter().zip(verified.iter()) {
-                    ensure!(
-                        *slot == request.history
-                            && *slot == request.placement.slot
-                            && *start == request.start
-                            && tokens == request.rows,
-                        "Mini plain accept receipt differs"
-                    );
-                }
-            }
-            Pending::Spec { mark, tokens } => {
-                use crate::shared::speculation::target::{AcceptedPrefix, BlockVerifyTarget};
-                ensure!(
-                    speculative
-                        && tokens.len() == verified.len()
-                        && tokens.iter().zip(verified.iter()).all(|(t, s)| t == s.rows),
-                    "Mini speculative accept receipt differs"
-                );
-                let accepted: Vec<_> = verified
-                    .iter()
-                    .map(|s| AcceptedPrefix {
-                        slot: s.placement.slot,
-                        rows: s.kept.map_or(0, |(rows, _)| rows),
-                    })
-                    .collect();
-                let mut placements: Vec<_> = verified.iter().map(|s| s.placement.clone()).collect();
-                super::verify_target::Target::new(&mut execution, &mut placements).commit(&mark, &accepted)?;
-                for (s, p) in verified.iter_mut().zip(placements) {
-                    *s.placement = p;
-                }
-            }
-        }
-        if let Some(draft) = draft {
-            if let [s] = verified {
-                let keep = if speculative {
-                    s.kept.map_or(0, |(rows, _)| rows)
-                } else {
-                    s.rows.len()
-                };
-                if keep > 0 {
-                    draft.update(&draft.decode, s.placement.slot, s.start, s.first_row, keep)?;
-                }
-                if let Some((_, anchor)) = s.kept {
-                    s.seq.anchor = Some(anchor);
-                }
-            } else {
-                let spans: Vec<_> = verified
-                    .iter()
-                    .filter_map(|s| {
-                        let keep = if speculative {
-                            s.kept.map_or(0, |(rows, _)| rows)
-                        } else {
-                            s.rows.len()
-                        };
-                        (keep > 0).then_some(crate::shared::speculation::recurrent_cache::ContextSpan {
-                            slot: s.placement.slot,
-                            start: s.start,
-                            first_row: s.first_row,
-                            rows: keep,
-                        })
-                    })
-                    .collect();
-                draft.update_batch(&draft.decode, &spans)?;
-                for s in verified.iter_mut() {
-                    if let Some((_, anchor)) = s.kept {
-                        s.seq.anchor = Some(anchor);
+        let result = (|| -> Result<()> {
+            let scoring = matches!(&pending, Pending::Plain { scoring: true, .. });
+            let keeps = verified.iter().map(|s| accepted_rows(s.rows.len(), s.kept, s.finished, scoring))
+                .collect::<Result<Vec<_>>>()?;
+            match pending {
+                Pending::Plain { sent, next, .. } => {
+                    ensure!(!speculative && sent.len() == verified.len() && next.len() == sent.len(),
+                        "Mini plain accept inventory differs");
+                    for (((slot, start, tokens), next), (request, &keep)) in sent.iter().zip(next)
+                        .zip(verified.iter_mut().zip(&keeps)) {
+                        ensure!(*slot == request.history && *slot == request.placement.slot && *start == request.start
+                            && tokens == request.rows && next.slot == *slot && next.len == start + tokens.len()
+                            && next.state_len == next.len && (keep == 0 || keep == tokens.len()),
+                            "Mini plain accept receipt differs");
+                        if keep > 0 { *request.placement = next; }
+                        else {
+                            // No retained frontier is published for a finished
+                            // request whose speculative/plain append was abandoned.
+                            request.placement.len = *start;
+                            request.placement.state_len = *start;
+                        }
                     }
                 }
+                Pending::Spec { mark, tokens } => {
+                    use crate::shared::speculation::target::{AcceptedPrefix, BlockVerifyTarget};
+                    ensure!(speculative && tokens.len() == verified.len() && mark.placements.len() == verified.len()
+                        && tokens.iter().zip(verified.iter()).zip(&mark.placements).all(|((t, s), p)|
+                            t == s.rows && p.slot == s.history && p.slot == s.placement.slot && p.len == s.start),
+                        "Mini speculative accept receipt differs");
+                    let accepted = verified.iter().zip(&keeps).map(|(s, &rows)| AcceptedPrefix {
+                        slot: s.placement.slot, rows,
+                    }).collect::<Vec<_>>();
+                    let mut placements = verified.iter().map(|s| s.placement.clone()).collect::<Vec<_>>();
+                    super::verify_target::Target::new(&mut execution, &mut placements).commit(&mark, &accepted)?;
+                    for (s, p) in verified.iter_mut().zip(placements) { *s.placement = p; }
+                }
             }
-        }
-        Ok(())
+            if let Some(rank) = execution.requests.cache.bms() {
+                for (s, &keep) in verified.iter().zip(&keeps) {
+                    rank.clear_rejected_tail(s.placement.slot, s.start, s.rows.len(), keep)?;
+                }
+            }
+            if let Some(draft) = draft {
+                if let [s] = verified {
+                    let keep = keeps[0];
+                    if keep > 0 { draft.update(&draft.decode, s.placement.slot, s.start, s.first_row, keep)?; }
+                } else {
+                    let spans = verified.iter().zip(&keeps).filter_map(|(s, &keep)| {
+                        (keep > 0).then_some(crate::shared::speculation::recurrent_cache::ContextSpan {
+                            slot: s.placement.slot, start: s.start, first_row: s.first_row, rows: keep,
+                        })
+                    }).collect::<Vec<_>>();
+                    if !spans.is_empty() { draft.update_batch(&draft.decode, &spans)?; }
+                }
+                for s in verified.iter_mut() {
+                    if let Some((_, anchor)) = s.kept { s.seq.anchor = Some(anchor); }
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() { execution.terminate(); }
+        result
+    }
+
+    fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
+        self.execution.borrow().requests.cache.bms().is_some().then_some(self)
     }
 
     fn cancel(&self, _: &Placement) -> Result<()> {
-        let execution = self.execution.borrow();
-        if let Some(Pending::Spec { mark, .. }) = self.pending.borrow_mut().take() {
-            execution.restore_verify(&mark)?;
-        }
-        execution.requests.cache.drain()?;
-        Ok(())
+        let mut execution = self.execution.borrow_mut();
+        let pending = self.pending.borrow_mut().take();
+        let result = (|| -> Result<()> {
+            match pending {
+                Some(Pending::Spec { mark, tokens }) => {
+                    execution.restore_verify(&mark)?;
+                    if let Some(rank) = execution.requests.cache.bms() {
+                        for (p, rows) in mark.placements.iter().zip(tokens) {
+                            rank.clear_rejected_tail(p.slot, p.len, rows.len(), 0)?;
+                        }
+                    }
+                }
+                Some(Pending::Plain { sent, .. }) => {
+                    if let Some(rank) = execution.requests.cache.bms() {
+                        for (slot, start, rows) in sent { rank.clear_rejected_tail(slot, start, rows.len(), 0)?; }
+                    }
+                }
+                None => {}
+            }
+            execution.requests.decode.stream.drain()?;
+            execution.requests.cache.drain()
+        })();
+        if result.is_err() { execution.terminate(); }
+        result
     }
 }
+
+impl crate::shared::bms_seal::BmsPageSealer for MiniBackend<'_> {
+    fn seal(&self, site: crate::shared::bms_seal::SealSite, seals: &[crate::shared::bms_seal::BmsSeal]) -> Result<()> {
+        let mut execution = self.execution.borrow_mut();
+        let result = (|| {
+            execution.require_live()?;
+            ensure!(site == crate::shared::bms_seal::SealSite::Commit, "Mini scheduler sealer is commit-only");
+            let rank = execution.requests.cache.bms().context("Mini BMS rank owner missing")?;
+            rank.require_stream(&execution.requests.decode.stream)?;
+            rank.seal_commits(seals)
+        })();
+        // On success the next consumer is ordered on the same stream. Only
+        // failures drain/terminate, before any unsealed page can be published.
+        if result.is_err() { execution.terminate(); }
+        result
+    }
+}
+
 
 fn scoring_verify_capacity(
     decode_rows: usize,
@@ -881,6 +968,64 @@ fn scoring_verify_capacity(
 mod tests {
     use super::*;
     use crate::shared::probe::{score_plan, ScorePath};
+
+    #[test]
+    fn mini_bms_append_bursts_are_absolute_bounded_and_prevalidated() -> Result<()> {
+        use super::super::prefill::HeadProjection;
+        for offset in [0, 47, 62, 63] {
+            let start = 1536 + offset;
+            let input = 641;
+            let bursts = append_units(true, start, input, 64, 1, 48, Some(HeadProjection::MemberLastRow))?;
+            assert!(bursts.len() >= 3 && bursts.iter().all(|units| !units.is_empty() && units.len() <= 4));
+            let all = bursts.iter().flatten().collect::<Vec<_>>();
+            assert_eq!(all[0].rows.start, start);
+            assert_eq!(all[0].rows.end, start + (64 - offset));
+            assert_eq!(all.last().unwrap().rows.end, start + input);
+            assert!(all.windows(2).all(|pair| pair[0].rows.end == pair[1].rows.start));
+            assert!(all.iter().take(all.len()-1).all(|unit| unit.rows.end % 64 == 0 && !unit.segments[0].head));
+            assert!(all.last().unwrap().segments[0].head);
+            assert!(bursts.iter().all(|units| units.iter().enumerate().all(|(i,u)| u.index == i)));
+        }
+        assert!(append_units(true, 1537, 641, 64, 2, 48, None).is_err());
+        assert!(append_units(true, usize::MAX, 1, 64, 1, 48, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn mini_keep_matrix_and_score_intent_distinguish_cancelled_rows() -> Result<()> {
+        for submitted in [1, 2, 8, 64] {
+            assert_eq!(accepted_rows(submitted, None, true, false)?, 0);
+            assert!(accepted_rows(submitted, None, false, false).is_err());
+            assert_eq!(accepted_rows(submitted, None, false, true)?, submitted);
+            for kept in 1..=submitted {
+                assert_eq!(accepted_rows(submitted, Some((kept, 42)), false, false)?, kept);
+            }
+            assert!(accepted_rows(submitted, Some((0, 42)), false, false).is_err());
+            assert!(accepted_rows(submitted, Some((submitted+1, 42)), false, false).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mini_scheduler_owned_commit_is_kept_only_async_and_cancel_drains() {
+        let source = include_str!("backend.rs").split_once("#[cfg(test)]").unwrap().0;
+        let seal = source.split_once("impl crate::shared::bms_seal::BmsPageSealer").unwrap().1;
+        assert!(seal.contains("rank.seal_commits(seals)"));
+        assert!(!seal.contains(".drain()"));
+        assert!(seal.contains("if result.is_err() { execution.terminate(); }"));
+        let cancel = source.split_once("    fn cancel(").unwrap().1.split_once("impl crate::shared::bms_seal").unwrap().0;
+        assert!(cancel.contains("execution.requests.decode.stream.drain()?"));
+        let target = include_str!("verify_target.rs");
+        assert!(!target.contains("seal_bms_commits("));
+        assert!(source.contains(".decode_uncommitted("));
+        let engine = include_str!("engine.rs");
+        assert!(engine.contains("self.decode_inner(placements, tokens, unit, false, true, false)"));
+        assert!(engine.contains("self.requests.decode.finish_bms_launch();"));
+        let scheduler = include_str!("../../shared/qwen/scheduler.rs");
+        let accept = scheduler.split_once("LaneCommit for Accept").unwrap().1.split_once("fn ready(").unwrap().0;
+        assert!(accept.find("self.engine.accept(").unwrap() < accept.find("seal_commits(sealer").unwrap());
+        assert!(accept.contains("let Some((kept, _)) = verified.kept else { continue }"));
+    }
 
     #[test]
     fn compact_drafting_batches_packs_sparse_c48_into_single_group() {

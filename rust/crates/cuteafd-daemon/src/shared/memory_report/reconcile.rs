@@ -1793,7 +1793,8 @@ mod tests {
                 workspace_bytes: 20, pinned_workspace_bytes: 3,
                 detail: SparkRuntimeDetail { allocations: vec![term("device", 120), term("pinned", 3),
                     term("host", 7)], ..Default::default() } },
-            mapped_ring_bytes: 11, host_exchange_bytes: 13, row_indices_bytes: 17 };
+            mapped_ring_bytes: 11, host_exchange_bytes: 13, row_indices_bytes: 17,
+            remote_engram: cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested };
         let owners = spark_owners(&report);
         assert_eq!(owners.device, "spark2");
         assert_eq!(owners.weights_bytes, 100);
@@ -1945,6 +1946,7 @@ mod tests {
                 mapped_ring_bytes: 200,
                 host_exchange_bytes: 300,
                 row_indices_bytes: 400,
+                remote_engram: cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested,
             }
         };
         // Non-2 MiB arena: pad (1 MiB) is charged once to weights_bytes, never workspace or other.
@@ -2984,6 +2986,7 @@ mod tests {
                 mapped_ring_bytes: 0,
                 host_exchange_bytes: 0,
                 row_indices_bytes: 0,
+                remote_engram: cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested,
             };
             json!({
                 "admission_sample": report.runtime.sample,

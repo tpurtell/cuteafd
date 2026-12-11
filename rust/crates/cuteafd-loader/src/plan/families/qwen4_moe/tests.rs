@@ -860,3 +860,74 @@ fn native_mtp_draft_ownership_manifest_counts_and_host_cache_geometry() {
         assert_eq!(geom_on.mark_bytes - geom_off.mark_bytes, 8192 * 2, "{kv}: MTP adds 1 pending stream row mark");
     }
 }
+
+/// Explicit CPU replay using real checkpoint headers and installed program
+/// manifest, not a live GPU/host capacity query or native model execution.
+#[test]
+#[ignore = "requires the separately supplied Qwen4/DFlash2 snapshots and PROGRAMS manifest"]
+fn qwen4_moe_dflash_real_headers_fixed_budget() -> anyhow::Result<()> {
+    use crate::placement::planner::serving::{BlasHead, BLAS_INITIALIZATION_OWNER, CUBLAS_HANDLE_OWNER};
+    use crate::plan::{ExpertPlacement, PlanInput, PlanOptions};
+    use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
+    use std::path::PathBuf;
+    let target = PathBuf::from(std::env::var("CUTEAFD_QWEN579_TARGET")?);
+    let draft = PathBuf::from(std::env::var("CUTEAFD_QWEN579_DFLASH")?);
+    let manifest = PathBuf::from(std::env::var("CUTEAFD_QWEN579_PROGRAMS")?);
+    // Recorded fixed inputs from #560 cold plan, not current host availability.
+    let gpu_bytes = 101_970_345_984;
+    let host = (197_356_064_768, 95_845_646_336);
+    let input = PlanInput::open(&target)?;
+    for (head, external) in [(BlasHead::TensorLt, false), (BlasHead::TensorLt, true), (BlasHead::Gemm, true)] {
+        let mut opts = PlanOptions::default();
+        opts.placement = ExpertPlacement::Local;
+        opts.vision = crate::plan::MediaMode::Off;
+        opts.audio = crate::plan::MediaMode::Off;
+        opts.decode_rows = Some(64);
+        opts.coordinator_gpu_budget_bytes = gpu_bytes;
+        opts.coordinator_budget_bytes = gpu_bytes;
+        opts.inventory_host_memory = Some(host);
+        opts.inventory_workspace_manifest = Some(manifest.clone());
+        opts.mapped_scale_host_budget_bytes = Some(host.1);
+        let mut layout = crate::plan::layout::LayoutOptions::default();
+        layout.rtx_bytes = vec![gpu_bytes];
+        layout.physical_sms = Some(188);
+        layout.host_memory = Some(host);
+        layout.concurrency = 4;
+        layout.decode_rows = 64;
+        layout.prefill_rows = 4096;
+        layout.prefill_unit_rows = Some(4096);
+        layout.prefill_waves = 1;
+        layout.context_tokens = 32_768;
+        layout.pool_tokens = Some(32_768);
+        layout.qwen_kv = GqaRowServingLayout::Fp8;
+        layout.draft_kv_cache = GqaPlaneKvLayout::Fp8;
+        layout.native_mtp_layers = 0;
+        layout.qwen4_moe_drafter_snapshot = external.then(|| draft.clone());
+        layout.decode_graphs = false;
+        layout.mimo_prefix_entries = 32;
+        layout.mimo_prefix_mark_bytes = 2 << 30;
+        layout.workspace_manifest = Some(manifest.clone());
+        layout.bf16_target_head = head;
+        layout.weight_budget_bytes = gpu_bytes;
+        opts.layout = Some(layout);
+        let report = input.plan(&opts)?;
+        assert!(report.fits && report.placement_supported, "{head:?} {external}: {:?}", report.hints);
+        let layout = report.memory_layout.as_ref().expect("local planner layout");
+        let ledger = report.phase_ledger.as_ref().expect("solved phase ledger");
+        assert_eq!(layout.devices.len(), 1);
+        assert_eq!(layout.pool_tokens, 32_768);
+        let items = &layout.devices[0].items;
+        let owner_bytes = |prefix: &str| items.iter().filter(|i| i.group.starts_with(prefix)).map(|i| i.bytes).collect::<Vec<_>>();
+        assert_eq!(owner_bytes(BLAS_INITIALIZATION_OWNER), vec![2 << 20]);
+        assert_eq!(owner_bytes(CUBLAS_HANDLE_OWNER), if external { vec![64 << 20] } else { vec![] });
+        for phase in &ledger.phases {
+            assert!(phase.owned + phase.opaque <= phase.available, "{phase:?}");
+        }
+        println!("CPU_SIMULATED_CAPACITY head={head:?} external={external} pool={} context={} host={} init={} handles={} min_margin={}",
+            layout.pool_tokens, ledger.served_context_tokens, report.host_budget_bytes,
+            owner_bytes(BLAS_INITIALIZATION_OWNER).iter().sum::<u64>(),
+            owner_bytes(CUBLAS_HANDLE_OWNER).iter().sum::<u64>(),
+            ledger.phases.iter().map(|p| p.available - p.owned - p.opaque).min().unwrap());
+    }
+    Ok(())
+}

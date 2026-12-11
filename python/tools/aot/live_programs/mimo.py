@@ -36,8 +36,8 @@ from live_programs import LiveExportContext
 GEOMETRIES = ("mimop", "mimop2")
 LIVE_OPS = frozenset({"norm", "router_scores", "expert_input_quant", "qkv_projection", "qkv_post",
                       "attention", "o", "ffn"})
-# BMS page records (`GQA_KV_CACHE=i4m`, `i8:i4m`) have no live twins.
-BMS_KV = frozenset({"i4m", "i8:i4m"})
+# BMS page records (`GQA_KV_CACHE=i4m`, `i8:i4m`, rotated `i8:i4mr`) have no live twins.
+BMS_KV = frozenset({"i4m", "i8:i4m", "i4mr", "i8:i4mr"})
 
 
 def decode_entry(family: str, suffix: str, op: str, params: dict) -> bool:

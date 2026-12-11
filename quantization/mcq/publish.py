@@ -19,7 +19,7 @@ with the gate venv, which has the pinned hub::
         <package-dir> --repo ORG/NAME --baseline <package>.sha256 --root <run-root> --dry-run
     # then the same without --dry-run (add --private for a private repository)
 
---root is the MCQ run root: it must hold the passed verification.json for this package (run verify with --baseline FILE: it records every file's size and sha256, weights from the baseline; publish recomputes them and refuses any added, missing or changed file; a report without an inventory needs verify re-run) (publish state and receipt go under root/publish). Run it detached (``peerswarm job run --host maxq``), and repeat the same command
+--root is the MCQ run root: it must hold the verification.json of this package with every package check passed; the loader check (``verify --planner``) is not required, and the receipt records whether it ran (run verify with --baseline FILE: it records every file's size and sha256, weights from the baseline; publish recomputes them and refuses any added, missing or changed file; a report without an inventory needs verify re-run) (publish state and receipt go under root/publish). Run it detached (``peerswarm job run --host maxq``), and repeat the same command
 to resume; ``HF_HUB_OFFLINE`` must be unset.
 """
 from __future__ import annotations
@@ -121,20 +121,34 @@ def inventory(output, baseline, ignore=IGNORE_PATTERNS):
     return files
 
 
+# What ``verify`` writes: "passed" with the loader check, "loader-pending" when every package check
+# passed and the planner was not run. Anything else (a pilot, an absent or failed report) is refused.
+VERIFIED = ("passed", "loader-pending")
+PACKAGE_CHECKS = ("heldout", "package", "golden_decode")     # the sections a complete verification holds
+
+
 def require_verified(root, output, baseline, ignore=IGNORE_PATTERNS):
-    """The run root holds a passed verification (loader included) of exactly this package: the same
-    files, sizes, non-weight sha256s and weight baseline sha256s."""
+    """The run root holds a verification of exactly this package with every package check passed:
+    the same files, sizes, non-weight sha256s and weight baseline sha256s. The loader check is not
+    required; a report that says a loader ran must also say it passed. Returns the verification
+    status and the loader's state for the receipt."""
     path = Path(root) / "verification.json"
     report = json.loads(path.read_text()) if path.is_file() else {}
-    if report.get("status") != "passed" or Path(report.get("output", "")).resolve() != Path(output).resolve():
-        raise ValueError("publish needs a passed verification of this package in the run root "
-                         f"({path}: status {report.get('status')!r})")
+    status, loader = report.get("status"), report.get("loader", "not run")
+    if status not in VERIFIED or Path(report.get("output", "")).resolve() != Path(output).resolve():
+        raise ValueError("publish needs a verification of this package with every package check passed "
+                         f"in the run root ({path}: status {status!r})")
+    absent = [name for name in PACKAGE_CHECKS if not report.get(name)]
+    if status == "loader-pending" and (absent or loader != "not run"):
+        raise ValueError(f"the loader-pending verification in {path} is not a complete package verification: "
+                         f"absent checks {absent}, loader {str(loader)[:80]!r}")
     recorded, current = report.get("inventory"), inventory(output, baseline, ignore)
     if recorded != current:
         names = set(recorded or {}) | set(current)
         changed = sorted(name for name in names if (recorded or {}).get(name) != current.get(name))
         raise ValueError("the package differs from the one verified (re-run verify with --baseline): "
                          f"{changed[:4] or 'no recorded inventory'}")
+    return dict(status=status, loader="passed" if status == "passed" else "not run")
 
 
 def publish(output, repo, baseline, root, *, private=False, options=None, api=None, ignore=IGNORE_PATTERNS):
@@ -145,7 +159,7 @@ def publish(output, repo, baseline, root, *, private=False, options=None, api=No
     output, root = Path(output).resolve(strict=True), Path(root).resolve()
     if root == output or output in root.parents:
         raise ValueError("the run root must lie outside the package")
-    require_verified(root, output, baseline, ignore)
+    verification = require_verified(root, output, baseline, ignore)
     summary, paths, digests = plan(output, baseline, options, ignore=ignore)
     state = root / "publish"
     state.mkdir(parents=True, exist_ok=True)
@@ -163,7 +177,7 @@ def publish(output, repo, baseline, root, *, private=False, options=None, api=No
     verified = verify_remote(api, repo, info.sha, paths, digests, small)
     receipt = dict(schema=SCHEMA, status="passed", repo=repo, private=private, revision=info.sha,
                    workers=options.workers, batch_files=options.batch_files, xet=False,
-                   files=len(verified), total_bytes=summary["total_bytes"],
+                   files=len(verified), total_bytes=summary["total_bytes"], verification=verification,
                    baseline=str(Path(baseline).resolve()),
                    baseline_sha256=hashlib.sha256(Path(baseline).read_bytes()).hexdigest(), manifest=verified)
     target = root / "publish-receipt.json"
@@ -180,8 +194,9 @@ def main(args):
     if not MIN_BATCH_FILES <= options.batch_files <= MAX_BATCH_FILES:
         raise ValueError(f"publish batches hold {MIN_BATCH_FILES} to {MAX_BATCH_FILES} files")
     if args.dry_run:
-        require_verified(args.root, args.output, args.baseline)
+        verification = require_verified(args.root, args.output, args.baseline)
         summary = plan(args.output, args.baseline, options)[0]
-        return dict(status="dry-run", repo=args.repo, private=args.private, xet=False, **summary)
+        return dict(status="dry-run", repo=args.repo, private=args.private, xet=False, verification=verification,
+                    **summary)
     receipt = publish(args.output, args.repo, args.baseline, args.root, private=args.private, options=options)
     return {key: value for key, value in receipt.items() if key != "manifest"}
