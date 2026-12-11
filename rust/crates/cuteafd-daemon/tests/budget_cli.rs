@@ -763,6 +763,10 @@ fn run_installed_glm_exlr8_worker_budget(hf_home: Option<std::ffi::OsString>,
             .collect::<std::collections::BTreeMap<_, _>>();
         let snapshot = require_installed_snapshot(
             name, &config["MODEL_ID"], Some(&config["MODEL_REVISION"]), &hf_home);
+        if let Some(reason) = cuteafd_loader::plan::testing::retired_glm_exlr8_weights(&snapshot) {
+            eprintln!("installed_glm_exlr8_min_max_plans_pass_launcher_worker_budget: glm53-exlr8-{name}: exempt: {reason}");
+            return;
+        }
         for explicit in [None, Some("104")] {
             cases.push((name, gpus, ranks, example.clone(), config.clone(), snapshot.clone(), explicit));
         }

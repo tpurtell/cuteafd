@@ -26,6 +26,18 @@ fn installed(model: &str, revision: &str) -> Result<PathBuf> {
     Ok(root)
 }
 
+/// The installed GLM EXLR8 snapshot these tests read, or `None` (after saying why) once its
+/// weights are retired and only its metadata remains.
+fn installed_exlr8(test: &str) -> Result<Option<PathBuf>> {
+    let (model, revision) = cuteafd_loader::plan::testing::RETIRED_GLM_EXLR8;
+    let root = installed(&model.replace('/', "--"), revision)?;
+    if let Some(reason) = cuteafd_loader::plan::testing::retired_glm_exlr8_weights(&root) {
+        eprintln!("skip {test}: {reason}");
+        return Ok(None);
+    }
+    Ok(Some(root))
+}
+
 /// An installed snapshot's selected core view. The standalone Core-K6 checkpoints are
 /// retired: their core is the MC checkpoint's `k6-compact` view.
 fn installed_view(model: &str, revision: &str, mode: cuteafd_loader::plan::checkpoint::CoreView)
@@ -302,7 +314,7 @@ fn installed_arena_cpu_inventory() -> Result<()> {
             }
         }
     }
-    let root = installed("kindlingai--glm-5.3-exlr8-k2-k3-k4", "a2b599e06c59f2ccb01aaa44e6f182ba21e39f80")?;
+    let Some(root) = installed_exlr8("installed_arena_cpu_inventory")? else { return Ok(()) };
     let cfg = GlmDsaConfig::read(&root)?;
     let config = serde_json::from_slice(&std::fs::read(root.join("config.json"))?)?;
     let selection = cuteafd_loader::plan::exlr8::dense::DenseSelection::from_hf(&config)?;
@@ -1349,10 +1361,9 @@ fn installed_native_dense_shared_and_vocabulary_equal_reader_requests() -> Resul
         dense::{DensePlan, DenseRecord, DenseSelection},
         residency::{ExpertSet, MetadataInput},
     };
-    let root = installed(
-        "kindlingai--glm-5.3-exlr8-k2-k3-k4",
-        "a2b599e06c59f2ccb01aaa44e6f182ba21e39f80",
-    )?;
+    let Some(root) = installed_exlr8("installed_native_dense_shared_and_vocabulary_equal_reader_requests")? else {
+        return Ok(());
+    };
     let cfg = GlmDsaConfig::read(&root)?;
     let config = serde_json::from_slice(&std::fs::read(root.join("config.json"))?)?;
     let selection = DenseSelection::from_hf(&config)?;
