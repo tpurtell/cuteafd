@@ -27,7 +27,7 @@ from fidelity_windows import MAX_TOKENS, SET_SCHEMA, bucket, canonical, set_hash
 from checkpoint_tokenizer import load_tokenizer, tokenizer_identity
 from fidelity_generation import token_ids
 
-FAMILIES = ("deepseek_v41", "mimo_v2", "qwen4", "qwen3_5", "glm5_flash", "deepseek_v4", "glm5", "step5", "kimi_k3", "kimi_k31",
+FAMILIES = ("deepseek_v41", "mimo_v2", "qwen4", "qwen4_moe", "qwen3_5", "glm5_flash", "deepseek_v4", "glm5", "step5", "kimi_k3", "kimi_k31",
             "muse_spark", "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "lfm3", "ergo", "ling3")
 # Ling's tokenizer_config.json chat_template defaults enable_thinking to false while its
 # chat_template.jinja defaults to true; pin the thinking-on, preserved-thinking recipe.
@@ -208,9 +208,54 @@ def allocation_note(windows, ids):
 def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: dict,
               tokenizer, probe, root: pathlib.Path = ROOT, recordings: list[dict] | None = None,
               files: list[str] | None = None, legacy_reference: dict | None = None,
-              legacy_provenance: dict | None = None, recipe: str = "v1", topup_b: int = 0) -> dict:
+              legacy_context: dict | None = None, legacy_provenance: dict | None = None, recipe: str = "v1", topup_b: int = 0,
+              wire_free_plan: dict | None = None) -> dict:
     if recipe not in RECIPES:
         raise ValueError("unknown fidelity text recipe")
+    wire_free = False
+    if family == "qwen4_moe":
+        from families.qwen4_moe import sources as qmoe
+        from families.qwen4_moe.legacy import validate_hosted_context, validate_scored_legacy
+        from families.qwen4_moe.generation_identity import valid_arm
+        from families.qwen4_moe import hosted_text
+        binding = getattr(probe, "identity", {})
+        if (checkpoint != qmoe.CHECKPOINT or model != checkpoint or recipe != "v2"
+                or binding.get("checkpoint") != checkpoint
+                or not (valid_arm(binding) or hosted_text.valid_arm(binding))
+                or topup_b < 0 or topup_b % 2):
+            raise ValueError("Qwen4 MoE requires original-root native generation identity and reviewed even topup plan")
+        wire_free = hosted_text.wire_free_arm(binding)
+        if wire_free:
+            from families.qwen4_moe import wire_free_recipe
+            if (wire_free_plan is None or topup_b or getattr(probe, "live", False)
+                    or files is not None or not version.endswith(wire_free_recipe.VERSION_SUFFIX)):
+                raise ValueError("wire-free panel requires sealed 53-case replay, distinct version and no topups or alternate sources")
+            verify_wire_free_plan(wire_free_plan, probe.renderer, binding, probe.policy, root=root)
+            audit = probe.audit_captured(wire_free_plan["manifest"], wire_free_plan["bodies"])
+            # Keep the full offline classification, including any invalid
+            # captured window. This cache evidence is immutable, even when the
+            # fixed panel cannot qualify. A repeated offline read must agree.
+            audit_path = probe.directory / "wire-free-panel-audit.json"
+            with hosted_text.cache_lock(probe.directory):
+                if audit_path.exists():
+                    if hosted_text.read_json(audit_path) != audit:
+                        raise ValueError("wire-free offline audit differs from sealed classification")
+                else:
+                    hosted_text._write(audit_path, audit)
+            if audit.get("complete") is not True or audit.get("qualifies") is not True:
+                raise ValueError("wire-free fixed capture audit RED; no retry, substitution or topup")
+        if hosted_text.valid_arm(binding):
+            if legacy_reference is not None:
+                raise ValueError("hosted Standard-v2 requires the unscored legacy context")
+            legacy_reference = validate_hosted_context(legacy_context or {}, binding, (legacy_provenance or {}).get("sha256"))
+        else:
+            if legacy_context is not None:
+                raise ValueError("unscored legacy context requires hosted Qwen4 Standard-v2")
+            validate_scored_legacy(legacy_reference or {}, binding)
+    elif legacy_context is not None:
+        raise ValueError("unscored legacy context requires hosted Qwen4 Standard-v2")
+    if not wire_free and wire_free_plan is not None:
+        raise ValueError("wire-free plan requires its exact hosted arm")
     if recipe == "v2" and (getattr(probe, "identity", {}).get("text_source") not in ("api", "hf", "engine") or recordings):
         raise ValueError("recipe v2 is defined for own-text api/hf generation without recordings")
     if getattr(probe, "identity", {}).get("text_source") not in ("api", "hf", "engine"):
@@ -239,6 +284,96 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
         for session in recording["sessions"]:
             for turn in session["turns"]:
                 snapshots.append((session["messages"][:turn["messages"]], recording.get("tools", agentic.TOOLS)))
+
+    def turn_record(chat):
+        prompt, generated = chat["probe"]["prompt_ids"], chat["probe"]["generated"]
+        record = {"generated_tokens": len(generated), "prompt_tokens": len(prompt)}
+        if family == "qwen4_moe":
+            if chat["probe"].get("engine") == "api":
+                from families.qwen4_moe.hosted_text import turn_evidence
+                record.update(turn_evidence(chat))
+            else:
+                from families.qwen4_moe.qualification import turn_evidence
+                record.update(turn_evidence(prompt, generated, chat["generation_provenance"]))
+        return record
+
+    def generated_roles(chat, generated):
+        # Only the separate validated hosted route may mark reconstructed
+        # template/control/normalized tool syntax as context.
+        hosted = False
+        if family == "qwen4_moe":
+            from families.qwen4_moe import hosted_text
+            hosted = hosted_text.valid_arm(getattr(probe, "identity", {}))
+        if hosted:
+            roles = chat["probe"].get("generated_roles")
+            if not isinstance(roles, list) or len(roles) != len(generated) or any(r not in ("ctx", "gen") for r in roles):
+                raise ValueError("hosted generation lacks exact local role mask")
+            return roles
+        if "generated_roles" in chat["probe"]:
+            raise ValueError("unrecognized generation role mask")
+        return ["gen"] * len(generated)
+
+    tool_context = (family == "qwen4_moe" and
+                    hosted_text.context_arm(getattr(probe, "identity", {})))
+
+    prepared = {}
+    if wire_free:
+        prepared = {row["id"]: (row, body) for row, body in
+                    zip(wire_free_plan["manifest"]["cases"], wire_free_plan["bodies"])}
+    replayed = []
+
+    def generate_wire_free(name, block):
+        # Exactly one immutable prepared body, from the fixed capture ledger.
+        # No executor, retries, continuations, response-format or crop route.
+        if name != wire_free_recipe.CASE_IDS[len(replayed)]:
+            raise ValueError("wire-free replay order differs from precommit")
+        row, body = prepared[name]
+        request = hosted_text.resolved_request(body, probe.policy)
+        if hosted_text.sha(hosted_text.public_wire(request)) != row["ordered_request_sha256"]:
+            raise ValueError("wire-free replay wire differs from precommit")
+        chat = probe(body)
+        sp = chat["probe"]
+        prompt, generated = sp["prompt_ids"], sp["generated"]
+        if (len(prompt) != row["native_prompt_tokens"] or hosted_text.digest(prompt) != row["native_prompt_ids_sha256"]
+                or prompt != probe.renderer.prompt(request) or chat.get("tool_calls")
+                or sp.get("engine") != "api"):
+            raise ValueError("wire-free actual prompt or turn differs from precommit")
+        server = chat.get("server", {})
+        if server.get("model", checkpoint) != checkpoint or server.get("family", family) != family:
+            raise ValueError("wire-free replay server differs from exact arm")
+        gen_roles = generated_roles(chat, generated)
+        if not generated or "gen" not in gen_roles:
+            raise ValueError("wire-free actual visible generation is absent")
+        tokens = prompt + generated
+        roles = ["ctx"] * len(prompt) + gen_roles
+        start = max(len(prompt), len(tokens) - 512)
+        padding = start + 512 - len(tokens)
+        trailing = None
+        if padding:
+            message = {"role": "assistant", "content": chat.get("content") or "",
+                       "reasoning_content": chat.get("reasoning") or ""}
+            tail, trailing = wire_free_recipe.padding_tail(probe.renderer, request, message, tokens, padding, root=root)
+            tokens += tail
+            roles += ["ctx"] * padding
+        if bucket(start) != row["bucket"] or len(tokens) != start + 512 or len(tokens) > MAX_TOKENS:
+            raise ValueError(f"{name}: wire-free actual fixed stratum or extent differs")
+        generation = chat["generation_provenance"]
+        if generation.get("receipt_status") != "usable":
+            raise ValueError("wire-free receipt must be verified visible text")
+        provenance = {"prompt_sha256": hashlib.sha256(canonical(body)).hexdigest(),
+                      "engine": "api", "server": server, "generated_tokens": len(generated),
+                      "trailing_ctx": padding, "turns": [turn_record(chat)], "scored_generated": roles[start:].count("gen"),
+                      "scored_end_turn": 1, "turns_generated": 1, "ended_with_tool_calls": False,
+                      "earlier_turns_ctx": 0, "tool_errors": 0, "generation": generation,
+                      "hosted_visible_split": generation["hosted_visible_split"]}
+        if trailing is not None:
+            provenance["trailing_context"] = trailing
+        if block == "D":
+            provenance["hosted_json_validity"] = wire_free_recipe.json_validity(name, chat.get("content") or "", agentic.TOOL_SCHEMAS)
+        windows.append({"id": name, "block": block, "bucket": bucket(start), "tokens": tokens,
+                        "roles": roles, "score_from": start, "provenance": provenance})
+        replayed.append(name)
+        print(f"{name}: prompt={len(prompt)} generated={len(generated)}", file=sys.stderr, flush=True)
 
     def generate(name, block, messages, target, tools=None, extra=None, executor=None, history=None):
         # Size by rendered IDs, never truncate a chat template or original history.
@@ -277,6 +412,8 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
         chat = probe(body)
         json_mode = None
         if recipe == "v2" and body.get("response_format") and provider_prompt_offset(chat):
+            if tool_context:
+                raise ValueError("hosted context policy disallows replacement requests")
             # The provider's JSON mode injects text our checkpoint render lacks; the window's
             # own prompt already asks for JSON, so ask again without the provider switch.
             json_mode = {"dropped_response_format": body.pop("response_format"),
@@ -300,8 +437,8 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
         if len(prompt) + len(generated) > MAX_TOKENS:
             raise ContextCap(f"{name}: reconstructed assistant span exceeds 16K cap")
         tokens = prompt + generated
-        roles = ["ctx"] * len(prompt) + ["gen"] * len(generated)
-        turns = [{"generated_tokens": len(generated), "prompt_tokens": len(prompt)}]
+        roles = ["ctx"] * len(prompt) + generated_roles(chat, generated)
+        turns = [turn_record(chat)]
         continuation, final_chat = {}, None
         if recipe == "v2":
             limit = {"A": 2048 if target < 2048 else 8192 if target < 8192 else MAX_TOKENS - 1,
@@ -363,6 +500,28 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
         """v2: answer tool calls in-window and ask again until 512 generated rows."""
         info = {"ended_with_tool_calls": False, "earlier_turns_ctx": 0, "tool_errors": 0}
         opening = turns[0]["prompt_tokens"]
+        if tool_context:
+            # Separate bounded route: never call the generic executor, never
+            # rerun a failed window, and never score a context-only receipt.
+            if chat["generation_provenance"]["receipt_status"] == "context-only":
+                following = probe.fixture_continuation(body, chat, tokens)
+                sample = probe.prompt(following)
+                size = len(sample["probe"]["prompt_ids"])
+                if size + 1024 > MAX_TOKENS or size + 1024 - 512 > limit:
+                    raise ValueError(f"{name}: hosted context continuation outside scheduled stratum")
+                next_chat = probe(following)
+                prompt, generated = next_chat["probe"]["prompt_ids"], next_chat["probe"]["generated"]
+                if (prompt != sample["probe"]["prompt_ids"] or prompt[:len(tokens)] != tokens
+                        or next_chat["generation_provenance"]["receipt_status"] != "usable"
+                        or next_chat.get("tool_calls")):
+                    raise ValueError(f"{name}: hosted context continuation not a visible exact successor")
+                roles = roles + ["ctx"] * (len(prompt) - len(tokens)) + generated_roles(next_chat, generated)
+                tokens, chat, body = prompt + generated, next_chat, following
+                turns.append(turn_record(chat))
+            if chat.get("tool_calls") or "gen" not in roles[opening:]:
+                raise ValueError(f"{name}: hosted context policy has no visible generation")
+            info.update(scored_end_turn=len(turns), turns_generated=len(turns))
+            return tokens, roles, chat, body, turns, info, chat
         snapshots = [(tokens, roles, chat, body, len(turns))]
         # Scored rows are the window's last 512 positions; tool results there are ctx.
         while roles[-512:].count("gen") < 512 and chat.get("tool_calls") and len(turns) < V2_MAX_TURNS:
@@ -402,11 +561,11 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
             else:
                 carried = ["ctx"] * len(prompt)
                 info["earlier_turns_ctx"] += 1
-            tokens, roles = prompt + generated, carried + ["gen"] * len(generated)
+            tokens, roles = prompt + generated, carried + generated_roles(next_chat, generated)
             if history is not None:
                 history += [assistant, *results]
             body, chat = following, next_chat
-            turns.append({"generated_tokens": len(generated), "prompt_tokens": len(prompt)})
+            turns.append(turn_record(chat))
             snapshots.append((tokens, roles, chat, body, len(turns)))
         info["ended_with_tool_calls"] = bool(chat.get("tool_calls"))
         # The window ends at the assistant-turn end whose last 512 positions hold the
@@ -454,6 +613,9 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
 
     workspace, messages = None, None
     for i in range(26):
+        if wire_free:
+            generate_wire_free(f"a{i:02d}", "A")
+            continue
         if snapshots:
             messages, tools = snapshots[i % len(snapshots)]
         else:
@@ -464,6 +626,8 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
         try:
             chat = generate(f"a{i:02d}", "A", messages, target, tools, **agentic_turn(workspace, messages))
         except (BucketMismatch, ContextCap) as error:
+            if tool_context:
+                raise
             if isinstance(error, ContextCap) and windows:
                 windows[-1]["provenance"]["ended_at_context_cap"] = True
             if snapshots:
@@ -472,7 +636,11 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
             # Start the next deterministic fixture task instead of truncating it.
             workspace, messages = fresh_task(i)
             chat = generate(f"a{i:02d}", "A", messages, target, tools, **agentic_turn(workspace, messages))
-        if not snapshots:
+        if tool_context:
+            if chat.get("tool_calls"):
+                raise ValueError("hosted context route cannot execute generic tools")
+            messages = None
+        elif not snapshots:
             malformed = 0
             for recovery in range(3):
                 calls = chat.get("tool_calls", [])
@@ -512,6 +680,9 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
     if topup_b and recipe != "v2":
         raise ValueError("top-up windows are defined for recipe v2 sets only")
     for i in range(12 + topup_b):
+        if wire_free:
+            generate_wire_free(f"b{i:02d}", "B")
+            continue
         generate(f"b{i:02d}", "B", [{"role": "user", "content": f"Explain invariants and propose a small safe modification to {files[i % len(files)]}.\n" + (root / files[i % len(files)]).read_text()}], 10240 + (i % 3) * 1024)
     # Hy4's hosted prompts use only the small public fixture repo. Plain-code
     # windows are scored locally and can use the usual longer source files.
@@ -526,12 +697,18 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
         windows.append({"id": f"c{i:02d}", "block": "C", "bucket": bucket(start), "tokens": tokens,
                         "roles": ["ctx"] * len(tokens), "score_from": start, "provenance": code_sources[i % len(code_files)]})
     for i in range(6):
+        if wire_free:
+            generate_wire_free(f"d{i:02d}", "D")
+            continue
         prompt = STRUCTURED[i] + " Reply in JSON." if i < 3 else "Select and call the correct tool to read, search or edit the fixture repository. " + agentic.TASKS[(i - 3) % len(agentic.TASKS)]["prompt"]
         generate(f"d{i:02d}", "D", [{"role": "user", "content": prompt}], 1024 + (i % 3) * 512,
                  agentic.TOOLS if i >= 3 else None,
                  {"response_format": {"type": "json_object"}} if i < 3 else None,
                  executor=agentic.Workspace().execute if i >= 3 else None)
     for i, prompt in enumerate(MATH + [f"Explain the repository design in {files[j]} in detail." for j in range(5)]):
+        if wire_free:
+            generate_wire_free(f"e{i:02d}", "E")
+            continue
         generate(f"e{i:02d}", "E", [{"role": "user", "content": prompt}], 768 + (i % 3) * 512)
     quick = ["legacy", "a00", "a04", "a08", "a12", "a20", "a24", "b00", "b08", "c00", "d00", "e00"]
     servers = [w["provenance"]["server"] for w in windows if "server" in w["provenance"]]
@@ -548,12 +725,22 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
                     "context_cap": MAX_TOKENS, "temperature": 0, "seed": 0, "reasoning_effort": "high",
                     "blocks": {"A": 26, "B": 12, "C": 10, "D": 6, "E": 10},
                     "prompt_roles": "conditioning history ctx; current assistant span gen"}, "windows": windows}
+    if family == "qwen4_moe" and arm.get("text_source") == "api":
+        manifest["text_source_declaration"] = hosted_text.source_declaration(arm)
+        manifest["precision_policy"] = "hosted revision/precision unknown; independent pinned local arithmetic"
     manifest["recipe"]["blocks"] = {block: sum(w["block"] == block for w in windows) for block in "ABCDE"}
     manifest["recipe"]["windows"] = len(windows)
     if topup_b:
         manifest["allocation_note"] = allocation_note(windows, [f"b{12 + k:02d}" for k in range(topup_b)])
-    from fidelity_split import standard_layout
+    from fidelity_split import standard_layout, standard_half
     standard_layout(windows)
+    if wire_free:
+        if tuple(replayed) != wire_free_recipe.CASE_IDS:
+            raise ValueError("wire-free panel has incomplete fixed receipt replay")
+        counts = {half: sum(w["roles"][w["score_from"]:].count("gen") for w in windows
+                            if standard_half(w["id"]) == half) for half in ("decode", "prefill")}
+        if min(counts.values()) < 10_000:
+            raise ValueError(f"wire-free fixed panel generated row floor RED {counts}; no retry, substitution or topup")
     if recipe == "v2":
         manifest["recipe"]["json_mode_dropped_windows"] = sorted(
             w["id"] for w in windows if "json_mode" in w.get("provenance", {}))
@@ -562,13 +749,32 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
             for kind in ("native user turn", "raw repository text (renderer rewrites the scored turn)")}
         manifest["recipe"].update(version=recipe_identity(recipe),
             prompt_roles="conditioning history and tool results ctx; this window's assistant turns gen")
+        if wire_free:
+            manifest["recipe"]["version"] = hosted_text.wire_free_recipe_version(hosted_text.digest(wire_free_plan["manifest"]))
+            manifest["recipe"]["deviation_manifest"] = wire_free_plan["manifest"]
+            manifest["sources"].append(source(root, "python/reference/families/qwen4_moe/wire_free_recipe.py"))
+            manifest["recipe"]["prompt_roles"] = "opening and local template controls ctx; only verified visible assistant data gen"
+        if tool_context:
+            # Versioned hosted route changes conditioning only; record exactly
+            # what the builder does rather than imply cross-window histories.
+            manifest["recipe"]["hosted_context"] = {
+                "A_task_history": "fresh-independent-task-per-window",
+                "max_context_only_turns_per_window": 1,
+                "continuation": "exact-deterministic-read-only-public-fixture",
+                "failure": "stop-no-replacement",
+            }
+            manifest["recipe"]["prompt_roles"] = (
+                "opening, tool results and structured-tool receipt positions ctx; "
+                "only verified visible assistant data gen")
+
     if getattr(probe, "identity", {}).get("text_source") in ("api", "hf", "engine"):
         manifest["reference_snapshot"] = {
             key: arm[key] for key in ("checkpoint", "snapshot_revision", "config_sha256", "tokenizer_sha256")}
         for key in ("tokenizer_kind", "tokenizer_files"):
             if key in arm:
                 manifest["reference_snapshot"][key] = arm[key]
-        manifest["precision_policy"] = "own text; generation backend recorded separately from reference arithmetic"
+        if not (family == "qwen4_moe" and arm.get("text_source") == "api"):
+            manifest["precision_policy"] = "own text; generation backend recorded separately from reference arithmetic"
     manifest["set_sha256"] = set_hash(manifest)
     validate_set(manifest)
     return manifest
@@ -1018,10 +1224,56 @@ def retokenize_text_set(source, source_tokenizer, tokenizer, *, family, model, v
     return validate_set(result)
 
 
+def verify_wire_free_plan(plan, renderer, native_identity, policy, *, root=ROOT):
+    """Require exact CPU-replanned body order plus the actual reviewed /5 policy.
+
+    This method runs before capture and again before any offline reconstruction.
+    Neither path can hand an ad-hoc request list to the hosted transport.
+    """
+    from families.qwen4_moe import hosted_text as ht, wire_free_recipe
+    ht.validate_policy(policy)
+    ht.validate_deviation_manifest(plan["manifest"], policy)
+    expected = wire_free_recipe.prepare(renderer, native_identity, load_agentic(), REPO_FILES,
+                                        root, ADDED_TASKS, STRUCTURED, MATH)
+    if ht.ordered(plan) != ht.ordered(expected):
+        raise ValueError("wire-free sealed plan differs from exact deterministic local recipe")
+    for row, body in zip(plan["manifest"]["cases"], plan["bodies"]):
+        request = ht.resolved_request(body, policy)
+        if ht.sha(ht.public_wire(request)) != row["ordered_request_sha256"]:
+            raise ValueError("wire-free actual policy differs from the precommitted request wire")
+    return plan
+
+
+def wire_free_precommit(argv):
+    """CPU-only precommit command, deliberately without backend/key/paid options."""
+    parser = argparse.ArgumentParser(description="Build the exact Qwen4 BF16 wire-free 53-case local plan; no API client")
+    parser.add_argument("--qwen4-moe-wire-free-precommit", required=True, type=pathlib.Path, help="new private plan output")
+    parser.add_argument("--snapshot", required=True, type=pathlib.Path, help="pinned original BF16 native tokenizer metadata")
+    args = parser.parse_args(argv)
+    from families.qwen4_moe import hosted_text as ht, sources as qmoe, wire_free_recipe
+    from fidelity_generation import ChatRenderer
+    snapshot = qmoe.verify_metadata(args.snapshot)
+    renderer = ChatRenderer(load_tokenizer(args.snapshot, chat=True))
+    plan = wire_free_recipe.prepare(renderer, snapshot, load_agentic(), REPO_FILES, ROOT, ADDED_TASKS, STRUCTURED, MATH)
+    raw = ht.ordered(plan) + b"\n"
+    fd = os.open(args.qwen4_moe_wire_free_precommit, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as dest:
+        dest.write(raw)
+        dest.flush()
+        os.fsync(dest.fileno())
+    print(f"wire-free CPU-only precommit: 53 cases; plan sha256 {ht.sha(raw)}; deviation sha256 {ht.digest(plan['manifest'])}")
+    return 0
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if any(arg == "--qwen4-moe-wire-free-precommit" or arg.startswith("--qwen4-moe-wire-free-precommit=") for arg in argv):
+        return wire_free_precommit(argv)
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--family", required=True, choices=FAMILIES)
-    p.add_argument("--legacy-reference", type=pathlib.Path,
+    legacy_input = p.add_mutually_exclusive_group()
+    legacy_input.add_argument("--legacy-context", type=pathlib.Path, help="sealed unscored first-party Qwen4 Standard-v2 input")
+    legacy_input.add_argument("--legacy-reference", type=pathlib.Path,
                    help="sealed schema-1 reference or published schema-2 manifest containing the legacy window")
     p.add_argument("--version", required=True)
     p.add_argument("--model", required=True)
@@ -1051,6 +1303,21 @@ def main(argv=None):
     p.add_argument("--api-wire-order", choices=("request", "sorted"), default="request",
                    help="JSON key order sent to the provider; 'sorted' only to reuse a verified pre-2026-10-31 cache")
     p.add_argument("--snapshot", type=pathlib.Path, help="local HF checkpoint for generation")
+    for name in ("lfs-lock", "runtime-lock", "generation-identity"):
+        p.add_argument("--qwen4-moe-" + name, type=pathlib.Path)
+    for name in ("lfs-sha", "runtime-sha", "generation-identity-sha", "legacy-sha"):
+        p.add_argument("--qwen4-moe-" + name)
+    p.add_argument("--qwen4-moe-device", choices=("cuda", "cpu"))
+    p.add_argument("--qwen4-moe-generation-dtype", choices=("bfloat16","float32"))
+    p.add_argument("--qwen4-moe-wire-free-plan", type=pathlib.Path, help="exact CPU precommit for capture/replay only")
+    p.add_argument("--qwen4-moe-wire-free-plan-sha256", help="independently reviewed raw precommit file SHA256")
+    p.add_argument("--qwen4-moe-hosted-policy", type=pathlib.Path)
+    p.add_argument("--qwen4-moe-hosted-policy-sha256")
+    p.add_argument("--qwen4-moe-hosted-evidence", type=pathlib.Path)
+    p.add_argument("--qwen4-moe-hosted-live", action="store_true",
+                   help="explicitly approved paid acquisition; otherwise exact receipt replay only")
+    p.add_argument("--qwen4-moe-attention-route", choices=("eager","q256"),
+                   help="explicit reviewed Q256 BF16 long-prefill route or original eager")
     auth = p.add_mutually_exclusive_group()
     auth.add_argument("--bench-token")
     auth.add_argument("--bench-token-file", type=pathlib.Path,
@@ -1064,7 +1331,66 @@ def main(argv=None):
                    help="own-text recipe; v2 continues tool turns in-window and wraps trailing context")
     p.add_argument("--out", type=pathlib.Path)
     a = p.parse_args(argv)
-    a.bench_token = probe_token(a.bench_token, a.bench_token_file)
+    qwen4_moe_args = (a.qwen4_moe_lfs_lock, a.qwen4_moe_lfs_sha, a.qwen4_moe_runtime_lock,
+                      a.qwen4_moe_runtime_sha, a.qwen4_moe_generation_identity, a.qwen4_moe_generation_identity_sha,
+                      a.qwen4_moe_legacy_sha, a.qwen4_moe_device, a.qwen4_moe_generation_dtype)
+    hosted_args = (a.qwen4_moe_hosted_policy, a.qwen4_moe_hosted_policy_sha256, a.qwen4_moe_hosted_evidence)
+    hosted = a.family == "qwen4_moe" and a.backend == "api"
+    wire_free_args = (a.qwen4_moe_wire_free_plan, a.qwen4_moe_wire_free_plan_sha256)
+    wire_free_plan = None
+    if bool(a.legacy_context) != hosted:
+        p.error("only hosted Qwen4 Standard-v2 requires --legacy-context")
+    legacy_path = a.legacy_context or a.legacy_reference
+    legacy_input_doc = None
+    if a.family == "qwen4_moe":
+        from families.qwen4_moe import sources as qmoe
+        from families.qwen4_moe.legacy import validate_hosted_context, validate_scored_legacy
+        from families.qwen4_moe.generation_identity import identity_contract
+        if (a.recipe != "v2" or a.model != qmoe.CHECKPOINT or a.checkpoint != qmoe.CHECKPOINT
+                or not a.snapshot or not legacy_path or a.pinned_text or a.retokenize_text
+                or a.recording or a.media_fixtures or a.topup_b < 0 or a.topup_b % 2):
+            p.error("Qwen4 MoE requires original root recipe v2 and reviewed even B topups")
+        if hosted:
+            from families.qwen4_moe import hosted_text
+            if (not all(hosted_args) or not a.qwen4_moe_legacy_sha or a.api_options or a.api_wire_order != "request"
+                    or any(qwen4_moe_args[:6]) or a.qwen4_moe_device or a.qwen4_moe_generation_dtype
+                    or a.qwen4_moe_attention_route is not None or a.template_date
+                    or a.api_base or a.api_model or (a.qwen4_moe_hosted_live != bool(a.api_key_file))):
+                p.error("hosted Qwen4 requires exact reviewed provider policy and raw evidence destination; no HF identity or generic API route")
+            policy = hosted_text.validate_policy(qmoe.sealed_json(a.qwen4_moe_hosted_policy,
+                                                                   a.qwen4_moe_hosted_policy_sha256))
+            if hosted_text.wire_free_policy(policy):
+                from families.qwen4_moe import wire_free_recipe
+                if (not all(wire_free_args) or a.topup_b or a.file_list
+                        or not a.version.endswith(wire_free_recipe.VERSION_SUFFIX)):
+                    p.error("wire-free hosted policy requires exact sealed plan, distinct version, original source list and no topups")
+                plan_raw = a.qwen4_moe_wire_free_plan.read_bytes()
+                if hosted_text.sha(plan_raw) != a.qwen4_moe_wire_free_plan_sha256:
+                    p.error("wire-free plan file digest differs")
+                wire_free_plan = hosted_text.unique_json(plan_raw)
+            elif any(wire_free_args):
+                p.error("wire-free plan requires the distinct hosted policy")
+            if a.qwen4_moe_hosted_evidence.exists():
+                p.error("hosted raw evidence destination must be new")
+        else:
+            if (a.backend != "hf" or not all(qwen4_moe_args) or a.qwen4_moe_device != "cuda"
+                    or any(hosted_args) or any(wire_free_args) or a.qwen4_moe_hosted_live):
+                p.error("Qwen4 MoE requires original BF16-root HF own-text v2, explicit generation dtype, reviewed locks/identity/legacy, CUDA venue and even B topups")
+            try:
+                identity_contract(a.qwen4_moe_generation_dtype, a.qwen4_moe_attention_route or "eager")
+            except ValueError as error:
+                p.error(str(error))
+        pin = qmoe.verify_metadata(a.snapshot)
+        legacy_input_doc = qmoe.sealed_json(legacy_path, a.qwen4_moe_legacy_sha)
+        if hosted:
+            validate_hosted_context(legacy_input_doc, pin, a.qwen4_moe_legacy_sha)
+        else:
+            validate_scored_legacy(legacy_input_doc, pin)
+    elif any(qwen4_moe_args) or any(hosted_args) or any(wire_free_args) or a.qwen4_moe_hosted_live or a.qwen4_moe_attention_route is not None:
+        p.error("Qwen4 MoE lock arguments require its exact family")
+    if hosted and (a.bench_token or a.bench_token_file):
+        p.error("hosted generation cannot use engine bench credentials")
+    a.bench_token = probe_token(a.bench_token, a.bench_token_file) if not hosted else None
     if not a.version or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in a.version):
         p.error("version must be a safe directory name")
     if a.file_list:
@@ -1077,7 +1403,7 @@ def main(argv=None):
             p.error("third-party sources are not part of the fidelity recipe")
     if a.vision_manifest and (not a.media_fixtures or not a.snapshot):
         p.error("--vision-manifest requires --media-fixtures destination and --snapshot")
-    if not a.media_fixtures and not a.legacy_reference and not a.pinned_text and not a.retokenize_text:
+    if not a.media_fixtures and not legacy_path and not a.pinned_text and not a.retokenize_text:
         p.error("text recipe requires --legacy-reference; use the sealed legacy window from a published manifest")
     if not a.retokenize_text and any((a.legacy_source, a.legacy_source_sha256, a.legacy_source_revision)):
         p.error("legacy extension inputs require --retokenize-text")
@@ -1145,7 +1471,21 @@ def main(argv=None):
                         "config_sha256": hashlib.sha256((snapshot / "config.json").read_bytes()).hexdigest(),
                         "snapshot_revision": snapshot.name,
                         "generator_sha256": hashlib.sha256((ROOT / "python/reference/fidelity_generation.py").read_bytes()).hexdigest()}
-            if a.backend == "api":
+            if hosted:
+                from families.qwen4_moe.hosted_text import HostedClient
+                if wire_free_plan is not None:
+                    verify_wire_free_plan(wire_free_plan, renderer, identity, policy)
+                probe = HostedClient(renderer, a.response_cache, identity=identity, policy=policy,
+                    key_file=a.api_key_file, live=a.qwen4_moe_hosted_live, timeout=a.timeout)
+                if wire_free_plan is not None and a.qwen4_moe_hosted_live:
+                    # Explicit capture-only mode; reconstruct all receipts in a
+                    # later invocation without the credential/live switch.
+                    result = probe.capture_precommitted(wire_free_plan["manifest"], wire_free_plan["bodies"])
+                    if result.get("complete") is not True:
+                        raise ValueError("wire-free capture incomplete; ledger retained, no retry")
+                    print("Wire-free fixed capture complete; no panel produced. Replay and validate offline.")
+                    return
+            elif a.backend == "api":
                 if not all((a.api_base, a.api_model, a.api_key_file)):
                     p.error("API backend requires --api-base, --api-model and --api-key-file")
                 client_class = APIClient
@@ -1162,6 +1502,14 @@ def main(argv=None):
                 from fidelity_generation import EngineClient
                 probe = EngineClient(renderer, a.response_cache, checkpoint=a.checkpoint, family=a.family,
                                      base=a.engine_base, token=a.bench_token, identity=identity, timeout=a.timeout)
+            elif a.family == "qwen4_moe":
+                from families.qwen4_moe.generation_identity import IdentityClient
+                probe = IdentityClient(renderer, a.response_cache, snapshot=snapshot, identity=identity,
+                    device=a.qwen4_moe_device, lfs_lock=a.qwen4_moe_lfs_lock, lfs_sha=a.qwen4_moe_lfs_sha,
+                    runtime_lock=a.qwen4_moe_runtime_lock, runtime_sha=a.qwen4_moe_runtime_sha,
+                    pilot=a.qwen4_moe_generation_identity, pilot_sha=a.qwen4_moe_generation_identity_sha,
+                    topup_b=a.topup_b, precision=a.qwen4_moe_generation_dtype,
+                    attention_route=a.qwen4_moe_attention_route or "eager")
             else:
                 if a.family not in ("qwen3_5", "lfm3") or config.get("model_type") != a.family:
                     p.error("HF backend requires an official dense Qwen3.5 or LFM3 reference")
@@ -1173,17 +1521,31 @@ def main(argv=None):
             arm=arm, tokenizer=load_tokenizer(a.tokenizer), probe=probe,
             recordings=[json.loads(path.read_text()) for path in a.recording],
             files=json.loads(a.file_list.read_text()) if a.file_list else None,
-            legacy_reference=json.loads(a.legacy_reference.read_bytes()),
-            recipe=a.recipe, topup_b=a.topup_b, legacy_provenance={"path": a.legacy_reference.name,
-                "sha256": hashlib.sha256(a.legacy_reference.read_bytes()).hexdigest()})
+            legacy_reference=None if hosted else legacy_input_doc or json.loads(legacy_path.read_bytes()),
+            legacy_context=legacy_input_doc if hosted else None, recipe=a.recipe, topup_b=a.topup_b,
+            wire_free_plan=wire_free_plan,
+            legacy_provenance={"path":legacy_path.name,
+                               "sha256":a.qwen4_moe_legacy_sha if a.family == "qwen4_moe" else hashlib.sha256(legacy_path.read_bytes()).hexdigest()})
     manifest["tokenizer_sha256"] = tokenizer_identity(a.tokenizer.parent)["tokenizer_sha256"]
     manifest["set_sha256"] = set_hash(manifest)
     out = a.out or ROOT / "set" / a.family / a.version / "windows.json"
     if out.exists():
         p.error("set versions are immutable; choose a new --version/output")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(canonical(manifest) + b"\n")
+    if hosted:
+        probe.seal(a.qwen4_moe_hosted_evidence, manifest, a.snapshot)
+        with (a.qwen4_moe_hosted_evidence/"legacy-context.json").open("xb") as receipt:
+            receipt.write(canonical(legacy_input_doc) + b"\n")
+    with out.open("xb") as output:
+        output.write(canonical(manifest) + b"\n")
     count = len(manifest["windows"])
+    if a.family == "qwen4_moe":
+        from fidelity_split import standard_half
+        counts = {half: sum(w["roles"][w["score_from"]:].count("gen") for w in manifest["windows"]
+                           if standard_half(w["id"]) == half) for half in ("decode", "prefill")}
+        print(f"Actual generated rows: {counts}; unscored own-text manifest (not a reference)")
+        if min(counts.values()) < 10_000:
+            raise ValueError("generated row floor missed; retain manifest/cache, use reviewed even B topup in a new set")
     print(f"{out}: {count} windows, {count * 512} rows, sha256 {manifest['set_sha256']}")
 
 

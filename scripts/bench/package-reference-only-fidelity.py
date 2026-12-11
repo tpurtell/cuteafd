@@ -15,7 +15,9 @@ from safetensors.numpy import save_file
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'python/reference'))
-from fidelity_windows import canonical, validate_public_metadata, validate_public_text, validate_text_source, validate_reference
+from fidelity_windows import (NATIVE_QWEN4_GEOMETRY, NATIVE_QWEN4_PROOF, canonical,
+                              reference_geometry, validate_public_metadata, validate_public_text,
+                              validate_text_source, validated_text_geometry, validate_native_standard_panel)
 from checkpoint_tokenizer import load_tokenizer, tokenizer_identity
 from fidelity_split import standard_layout
 
@@ -311,7 +313,13 @@ def inkling2_mini_root():
     return ROOT_ARITHMETIC
 
 
+def qwen4_moe_root():
+    from families.qwen4_moe.sources import ROOT_ARITHMETIC
+    return ROOT_ARITHMETIC
+
+
 ROOT_PRECISIONS = [
+    (qwen4_moe_root, 'BF16 checkpoint (F32 computation)'),
     (lambda: KIMI_F32_ROOT, KIMI_F32_PRECISION),
     (lambda: KIMI_K31_F32_ROOT, KIMI_F32_PRECISION),
     (lambda: V41_ROOT, V41_PRECISION),
@@ -326,6 +334,15 @@ ROOT_PRECISIONS = [
 
 
 def reference_precision(meta, panel):
+    if panel.get('family') == 'qwen4_moe':
+        if meta.get('geometry') == NATIVE_QWEN4_GEOMETRY:
+            from families.qwen4_moe.native_contract import ROOT_ARITHMETIC
+            expected = ROOT_ARITHMETIC
+        else:
+            expected = qwen4_moe_root()
+        if meta.get('root_arithmetic') != expected:
+            raise ValueError('invalid Qwen4 MoE root arithmetic')
+        return 'BF16 checkpoint (F32 computation)'
     precision = panel.get('reference_snapshot', {}).get('precision')
     if isinstance(precision, str) and precision.strip():
         return precision
@@ -348,6 +365,8 @@ def root_description(meta, panel):
                 'head, eager attention, TF32/MTP/cache off; no tiled or prefix-equality claim.',
                 'LiquidAI pinned Transformers checkpoint code')
     root = meta.get('root_arithmetic')
+    if panel.get('family') == 'qwen4_moe' and meta.get('geometry') == NATIVE_QWEN4_GEOMETRY:
+        reference_precision(meta, panel)
     if root is None:
         return ('BF16 root', 'Checkpoint-native BF16/F32 tensors and family activation arithmetic, bounded attention, '
                 'fixed GEMM rows 128, MTP/cache off.', 'Transformers source')
@@ -431,6 +450,8 @@ def reference_provenance(meta, panel):
                                       'dtype', 'torch', 'transformers', 'cuda', 'attention', 'mtp', 'use_cache')}
     provenance = {k: meta[k] for k in ('snapshot_identity', 'source_pin', 'platform', 'tokenizers', 'torch',
                                       'transformers', 'attention', 'mtp', 'use_cache')}
+    if meta.get('geometry') == NATIVE_QWEN4_GEOMETRY:
+        provenance['geometry'] = NATIVE_QWEN4_GEOMETRY
     if meta.get('source_identity_provider'):
         provenance['source_identity_provider'] = meta['source_identity_provider']
     provenance['gates'] = meta['gates'] if 'gates' in meta else {
@@ -463,14 +484,193 @@ def official_forward_note(meta):
     return note
 
 
+def qwen_hosted_text_note(expected):
+    from families.qwen4_moe.hosted_text import LENGTH_USAGE, CONTEXT_USAGE, NORMALIZED_USAGE, WIRE_FREE_USAGE
+    if expected["hosted_usage_matching"] == WIRE_FREE_USAGE:
+        text = (f'Hosted model text: OpenRouter model `{expected["hosted_model"]}`, '
+                f'provider `{expected["hosted_provider"]}`, returned model `{expected["hosted_response_model"]}`. '
+                'High reasoning effort; hosted revision and precision unknown. '
+                'Exact native visible reason/content segments, provider prompt and structurally reconciled completion counts; '
+                'no provider native-ID attestation. All historical controls are context, including the exact uncounted '
+                'terminal separator for a proved stop. Mid-content length excludes only exact locally synthesized terminal closure. '
+                'Proved trailing ASCII layout normalization in reasoning-only length retains only exact visible IDs; '
+                'discarded whitespace and closure contribute zero generated rows. Reference arithmetic remains separate F32.\n')
+        validate_public_text(text, scored_text=True)
+        return text
+    normalized = expected["hosted_usage_matching"] == NORMALIZED_USAGE
+    context = expected["hosted_usage_matching"] in (CONTEXT_USAGE, NORMALIZED_USAGE)
+    count_label = "retained completion" if expected["hosted_usage_matching"] in (LENGTH_USAGE, CONTEXT_USAGE, NORMALIZED_USAGE) else "completion"
+    length_note = ('For a proved cap-truncated reasoning-only response, only the exact visible prefix is retained; '
+                   'the verified local historical-turn closure controls are excluded. '
+                   if expected["hosted_usage_matching"] in (LENGTH_USAGE, CONTEXT_USAGE, NORMALIZED_USAGE) else '')
+    # Sealed context evidence verifies only on its exact source/adapter tree;
+    # stray untracked fixture files change the inventory and fail closed.
+    context_note = ('Structured tool turns are separately accounted context-only receipts; the provider-reported completion count '
+                    'can differ from local envelope length, and local normalized envelopes are not attributed to provider tokens. '
+                    'Only exact deterministic read-only public fixture results '
+                    'can condition one following visible turn; no tool envelope contributes generated rows. '
+                    if context else '')
+    if normalized:
+        counts = ("provider prompt and ordinary visible-turn completion/reasoning counts, or "
+                  "raw untrimmed visible reasoning/completion counts (proved normalized length turns)")
+        normalization_note = (
+            "In the separately proved reasoning-only length mode, exact ordinary raw visible token counts "
+            "match reported reasoning and completion; only the byte-exact retained native prefix is scored. "
+            "Discarded trailing ASCII layout whitespace and synthesized closure controls contribute no generated rows. "
+            "Ordinary modes retain exact untrimmed count matching. ")
+    else:
+        counts = (f"provider prompt, {count_label} (visible turns only) and visible reasoning counts"
+                  if context else f"provider prompt, {count_label} and visible reasoning counts")
+        normalization_note = ""
+    text = (f'Hosted model text: OpenRouter model `{expected["hosted_model"]}`, '
+            f'provider `{expected["hosted_provider"]}`, returned model `{expected["hosted_response_model"]}`. '
+            'High reasoning effort requested; actual hosted checkpoint revision and precision unknown. '
+            'Visible text reconstructed using the pinned local BF16-root native tokenizer; '
+            f'{counts} must match exactly (not proof of native IDs). '
+            + length_note + context_note + normalization_note + 'Reference arithmetic remains separate F32.\n')
+    validate_public_text(text, scored_text=True)
+    return text
+
+
+def qwen_hosted_panel(panel):
+    return (panel.get("family") == "qwen4_moe" and
+            panel.get("generation_arm", {}).get("generation_identity_schema") in
+            ("cuteafd.qwen4_moe.hosted-own-text/1", "cuteafd.qwen4_moe.hosted-own-text/2",
+             "cuteafd.qwen4_moe.hosted-own-text/3", "cuteafd.qwen4_moe.hosted-own-text/4"))
+
+
+# Qwen4's physical native F32 proof is frozen at c06. Publication may name
+# c93 only through the separately reviewed, exact non-MTP equivalence cert.
+# Fail closed until the actual post-score certificate has been reviewed.
+QWEN_TARGET_ROOT_REVISION = "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+QWEN_SCORER_COMMIT = "87e808c09d1a82525981555b92eba2595dc58d82"
+QWEN_ROOT_EQUIVALENCE_SHA256 = "d67af92df15421f5be35568db0a43ed9302f62500f70d832525771f8450369cb"
+QWEN_ROOT_EQUIVALENCE_SCHEMA = "cuteafd.qwen4_moe.non-mtp-equivalence/1"
+QWEN_ROOT_EQUIVALENCE_COUNTS = {
+    "total_tensors": 1466, "non_mtp_tensors": 1435,
+    "checked_changed_shard_non_mtp": 1207, "identical_blob_non_mtp": 228,
+    "scorer_read_tensors": 1102, "excluded_mtp_tensors": 31, "changed_mtp_tensors": 31,
+}
+QWEN_ROOT_EQUIVALENCE_FIELDS = {
+    "schema", "checkpoint", "scoring_source_revision", "target_root_revision",
+    "scorer_source_commit", "arithmetic_path_sha256", "scoring_source_pin_sha256",
+    "scoring_lfs_lock_sha256", "config_sha256", "tokenizer_sha256", "tokenizer_files",
+    "tensor_index_sha256", "scoring_headers_sha256", "target_headers_sha256",
+    "scoring_lfs_inventory_sha256", "target_lfs_inventory_sha256", "read_set_sha256",
+    "evidence_manifest_sha256", "changed_mtp_names_sha256", "counts", "passed",
+}
+
+
+def validate_qwen_root_equivalence(path, meta, panel, source_pin, *, approved_sha256):
+    """Validate compact cert only after reopening the immutable c06 raw proof.
+
+    The trust anchor is the exact reviewed canonical digest, never a caller's
+    self-attested passed/count assertion. The package entry point has no
+    digest override. The keyword here allows protocol-only unit testing.
+    """
+    from families.qwen4_moe import sources, qualification
+    from families.qwen4_moe.hosted_text import unique_json
+
+    if (panel.get("family") != "qwen4_moe" or meta.get("geometry") != NATIVE_QWEN4_GEOMETRY):
+        raise ValueError("root equivalence is exclusive to native Qwen4 F32 publication")
+    if not sources.digest_is_sha256(approved_sha256):
+        raise ValueError("reviewed Qwen4 root-equivalence certificate SHA is not bound")
+    if path is None or Path(path).is_symlink() or not Path(path).is_file():
+        raise ValueError("Qwen4 publication requires the reviewed root-equivalence certificate")
+    raw = Path(path).read_bytes()
+    cert = unique_json(raw)
+    if not isinstance(cert, dict) or set(cert) != QWEN_ROOT_EQUIVALENCE_FIELDS:
+        raise ValueError("Qwen4 root-equivalence certificate schema fields differ")
+    cert_bytes = canonical(cert)
+    cert_sha = hashlib.sha256(cert_bytes).hexdigest()
+    if raw not in (cert_bytes, cert_bytes + b"\n") or cert_sha != approved_sha256:
+        raise ValueError("Qwen4 root-equivalence certificate canonical SHA differs")
+    if (cert["passed"] is not True or cert["counts"] != QWEN_ROOT_EQUIVALENCE_COUNTS
+            or any(type(v) is not int for v in cert["counts"].values())
+            or not sources.digest_is_sha256(cert["evidence_manifest_sha256"])):
+        raise ValueError("Qwen4 root-equivalence certificate coverage differs")
+    source_sha = hashlib.sha256(canonical(source_pin)).hexdigest()
+    proof = meta.get(NATIVE_QWEN4_PROOF, {})
+    if (panel.get("checkpoint") != sources.CHECKPOINT or meta.get("checkpoint") != sources.CHECKPOINT
+            or panel.get("reference_snapshot") != qualification.IDENTITY
+            or meta.get("snapshot_identity") != qualification.IDENTITY
+            or meta.get("source_pin") != source_pin or source_pin.get("checkpoint") != sources.CHECKPOINT
+            or source_pin.get("revision") != sources.REVISION
+            or meta.get("harness_commit") != QWEN_SCORER_COMMIT
+            or meta.get("set_sha256") != panel.get("set_sha256")
+            or proof.get("set_sha256") != panel.get("set_sha256")
+            or proof.get("snapshot_identity") != qualification.IDENTITY
+            or proof.get("arithmetic_path_sha256") != source_pin.get("arithmetic_path_sha256")
+            or proof.get("longest_window_fit", {}).get("source_pin_sha256") != source_sha
+            or proof.get("same_length_replay", {}).get("source_pin_sha256") != source_sha):
+        raise ValueError("Qwen4 root-equivalence source must remain the actual sealed c06 proof")
+    # Old source facts are those independently reopened by the reference
+    # validator. The new target facts and read-set identities are frozen by
+    # the reviewed equivalence audit; no target payload/forward claim.
+    expected = {
+        "schema": QWEN_ROOT_EQUIVALENCE_SCHEMA,
+        "checkpoint": sources.CHECKPOINT,
+        "scoring_source_revision": sources.REVISION,
+        "target_root_revision": QWEN_TARGET_ROOT_REVISION,
+        "scorer_source_commit": QWEN_SCORER_COMMIT,
+        "arithmetic_path_sha256": source_pin.get("arithmetic_path_sha256"),
+        "scoring_source_pin_sha256": source_sha,
+        "scoring_lfs_lock_sha256": source_pin.get("lfs_lock_sha256"),
+        "config_sha256": qualification.IDENTITY["config_sha256"],
+        "tokenizer_sha256": qualification.IDENTITY["tokenizer_sha256"],
+        "tokenizer_files": qualification.IDENTITY["tokenizer_files"],
+        "tensor_index_sha256": sources.METADATA["model.safetensors.index.json"],
+        "scoring_headers_sha256": sources.HEADERS_SHA256,
+        "target_headers_sha256": sources.HEADERS_SHA256,
+        "scoring_lfs_inventory_sha256": source_pin.get("payload_inventory_sha256"),
+        "target_lfs_inventory_sha256": "075acef89cee79f630e43fbce88f036a809d3a46eb81627c244e7dbc2cdb62ec",
+        "read_set_sha256": "39f5fcf522ee9134948fd94e6d7ef7a967b0028adc7db248fd33342aea44ef0b",
+        "changed_mtp_names_sha256": "20c1434311dfe591366e00420920a9ff59a5f99be2d2e897796f5a583b902b34",
+    }
+    if (source_pin.get("arithmetic_path_sha256") != "81f0c8459819a3bd2a14817a7afdbd85697c197826725197235b17569f00e066"
+            or source_pin.get("lfs_lock_sha256") != "50244a27bbac855e7a335b5c2d088cfdd3de0f67359df74c83127b93cc02cc02"
+            or source_pin.get("payload_inventory_sha256") != "f4b5e3f40bdce92f030e8e897de18e309dac7514b97699bace201530d402433c"
+            or source_pin.get("headers_sha256") != sources.HEADERS_SHA256
+            or source_pin.get("config_sha256") != qualification.IDENTITY["config_sha256"]
+            or any(cert[k] != v for k, v in expected.items())):
+        raise ValueError("Qwen4 root-equivalence certificate source or target binding differs")
+    validate_public_metadata(cert)
+    return {
+        "scoring_source_revision": cert["scoring_source_revision"],
+        "target_root_revision": cert["target_root_revision"],
+        "root_equivalence_sha256": cert_sha,
+    }, cert
+
+
+def qwen_root_equivalence_note(lineage):
+    if lineage is None:
+        return ""
+    return (f'Physical F32 scoring used BF16 root `{lineage["scoring_source_revision"]}`; '
+            f'publication target `{lineage["target_root_revision"]}` is bound by the reviewed non-MTP '
+            f'root-equivalence certificate `{lineage["root_equivalence_sha256"]}` in qualification.json. '
+            'All 1,435 non-MTP tensors are equivalent; 31 MTP tensors are excluded from scoring and proof. '
+            'Config, tokenizer and tensor index are unchanged. No new target-root physical execution, '
+            'target payload verification or engine parity is claimed. All raw scoring provenance remains at the source root.\n')
+
+
 def package(source, out, config, tokenizer_path, license_path, identity=None, *, expected_source_pins=None,
-            text_source_description=None, text_source_provenance=None):
+            text_source_description=None, text_source_provenance=None, root_equivalence=None):
     if out.exists() or not config or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.' for c in config) or config in ('.', '..'):
         raise ValueError('output must be fresh and config must be a safe component')
     read = lambda name: json.loads(contained(source, name).read_text())
     meta, panel = read('golden/meta.json'), read('golden/windows.json')
+    if root_equivalence is not None and panel.get('family') != 'qwen4_moe':
+        raise ValueError('root equivalence is exclusive to native Qwen4 F32 publication')
+    root_lineage = root_certificate = None
+    geometry_name = reference_geometry(meta, panel, require_native_qwen4=True)
+    if geometry_name == NATIVE_QWEN4_GEOMETRY:
+        validate_native_standard_panel(panel)
+        if any(meta.get(k) != panel.get(k) for k in ('family', 'checkpoint', 'set_sha256')):
+            raise ValueError('native F32 golden/set identity differs')
     validate_text_source(panel)
-    text_description = text_source_note(panel, text_source_description)
+    qwen_hosted = qwen_hosted_panel(panel)
+    wire_free = qwen_hosted and panel["generation_arm"]["generation_identity_schema"] == "cuteafd.qwen4_moe.hosted-own-text/4"
+    text_description = None if qwen_hosted else text_source_note(panel, text_source_description)
     validation, seal, full_seal = read('reference-validation.json'), read('golden-seal.json'), read('full.sha256.json')
     rows = read('full/rows.json')
     set_id = panel['set_sha256']
@@ -478,6 +678,8 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     launch_note = sparse_launch_note(meta)
     if panel['family'] == 'step5' and not launch_note:
         raise ValueError('Step-5 reference must disclose its sparse launch configuration')
+    if geometry_name == NATIVE_QWEN4_GEOMETRY and launch_note:
+        raise ValueError('native F32 reference cannot claim an alternate sparse launch')
     if not (validation['passed'] is True and validation['engine_parity'] is False
             and validation['set_sha256'] == seal['set_sha256'] == full_seal['set_sha256'] == meta['set_sha256'] == rows['set_sha256'] == set_id
             and validation['golden_seal_sha256'] == digest(source / 'golden-seal.json')
@@ -489,11 +691,57 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
         raise ValueError('unsealed or mismatched oracle evidence')
     inventory = {e['path']: e for e in seal['files']}
     runtime = sealed_runtime(source, inventory)
+    if panel['family'] == 'qwen4_moe':
+        from families.qwen4_moe import sources as qsrc
+        if identity is not None or text_source_provenance is not None or text_source_description is not None:
+            raise ValueError('Qwen4 MoE cannot substitute text or set identity')
+        # Native is the only supported Qwen4 Standard-v2 package geometry.
+        # A direct packager invocation must independently reopen the sealed raw
+        # proof and recheck actual F32 -> F16/compact conversion. The validator
+        # returns the verified source pins from that same pass (no duplicate
+        # reading of the raw qualification in this invocation).
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('qwen4_moe_reference_validator',
+                                                     Path(__file__).with_name('validate-fidelity-dataset.py'))
+        validator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validator)
+        observed, expected = validator.validated_reference_and_source(source)
+        if observed != validation:
+            raise ValueError('native F32 reference validation differs from reopened evidence')
+        if expected_source_pins is not None and expected_source_pins != expected:
+            raise ValueError('Qwen4 MoE source provider differs')
+        expected_source_pins = expected
+        if qwen_hosted:
+            text_description = qwen_hosted_text_note(expected)
+        if digest(license_path) != qsrc.METADATA['LICENSE']:
+            raise ValueError('Qwen4 MoE original LICENSE differs')
     for name in ('golden/meta.json', 'golden/windows.json', 'full/rows.json'):
         if digest(source / name) != inventory[name]['sha256']:
             raise ValueError('sealed metadata differs')
-    official_full = meta.get('geometry') == 'official-full'
-    if official_full:
+    official_full = geometry_name == 'official-full'
+    native_f32 = geometry_name == NATIVE_QWEN4_GEOMETRY
+    if native_f32:
+        qualified_vocab, geometry_evidence = validated_text_geometry(meta, panel, require_native_qwen4=True)
+        proof = geometry_evidence[NATIVE_QWEN4_PROOF]
+        if (qualified_vocab != rows['vocab'] or validation.get('geometry') != NATIVE_QWEN4_GEOMETRY
+                or validation.get('native_f32_qualification_sha256') != hashlib.sha256(canonical(proof)).hexdigest()):
+            raise ValueError('native F32 validation vocabulary or proof binding differs')
+        if canonical(meta["source_pin"]) != canonical(expected_source_pins):
+            raise ValueError("native F32 package source differs from independently verified typed pins")
+        # The original raw validator has run above, on c06, without any
+        # lineage override. Bind certificate only after its actual source
+        # pins/proof were independently reopened, before writing output.
+        root_lineage, root_certificate = validate_qwen_root_equivalence(
+            root_equivalence, meta, panel, expected_source_pins,
+            approved_sha256=QWEN_ROOT_EQUIVALENCE_SHA256)
+        cross = proof['cross_length_agreement']
+        qualification_scope = "reference logits, storage, exact same-length replay and bounded cross-length agreement"
+        geometry_note = ("Each Qwen4 window was scored independently at its true length in native F32. "
+                         "The production S512 replay matched the sealed reference hidden-state and scored-logit hashes exactly. "
+                         "On the designated S576/S640 pair, all 512 common positions agreed on argmax; "
+                         f"mean forward KL was {cross['kl']:.17g} and relative logit L2 was {cross['relative_logit_l2']:.17g}. "
+                         "The limits are 1e−6 and 1e−4, respectively. This is reference-only qualification.\n")
+    elif official_full:
         # This explicit family contract is distinct from the tiled reference proof.
         from families.lfm3.model import CHECKPOINT, REVISION, SOURCE_HASHES
         if (panel['family'] != 'lfm3' or meta['checkpoint'] != CHECKPOINT
@@ -503,22 +751,21 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
                 or meta['snapshot_identity']['tokenizer_sha256'] != SOURCE_HASHES['tokenizer.json']
                 or meta['official_full']['layers'] != 24 or meta['dtype'] != 'bf16'
                 or meta['transformers'] != '5.25.0'
-                or validate_reference(meta, panel) != rows['vocab'] or rows['vocab'] != 128000):
+                or validated_text_geometry(meta, panel)[0] != rows['vocab'] or rows['vocab'] != 128000):
             raise ValueError('invalid LFM3 official-full reference identity')
         validate_source_pins(meta['source_pin'], SOURCE_HASHES)
         geometry_evidence = {"official_full": meta["official_full"]}
         qualification_scope = "official full-sequence reference logits and storage"
         geometry_note = ("All 64 official full-sequence forward windows completed every layer and full-length head. "
                          "No fixed-tile prefix invariance or engine parity is claimed.\n")
-    elif meta.get("geometry") == "independent-windows" or "independent_windows" in meta:
-        from fidelity_windows import validated_text_geometry
+    elif geometry_name == 'independent-windows':
         _, geometry_evidence = validated_text_geometry(meta, panel)
         qualification_scope = "reference logits, storage and independent native-window arithmetic"
         geometry_note = ("Each window was scored independently with the checkpoint's native router, expert matrices "
                          "and full-length vocabulary head. Long windows use qualified GQA head groups. "
                          "Cross-window prefix equivalence is unqualified.\n")
         validate_source_pins(meta['source_pin'], expected_source_pins)
-    else:
+    elif geometry_name == 'tiled':
         proof = meta['prefix_qualification']
         if (proof.get('passed') is not True or proof.get('finite') is not True or proof.get('rows') != 512
                 or proof.get('different_rows') != [] or proof.get('argmax_disagreements') != 0
@@ -599,6 +846,8 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
                          reference_provenance=provenance, panel_caveat=caveat)
     if provider_provenance is not None:
         qualification['text_source_provenance'] = provider_provenance
+    if root_lineage is not None:
+        qualification.update(root_lineage, root_equivalence=root_certificate)
     validate_public_metadata(qualification)
     (destination / 'qualification.json').write_bytes(canonical(qualification) + b'\n')
     snapshot = meta['snapshot_identity']
@@ -612,18 +861,51 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
                     packaging_source_sha256=digest(Path(__file__)),
                     publication_status='REFERENCE',
                     text_checkpoint=panel['generation_arm']['checkpoint'], panel_caveat=caveat)
-    if official_full:
-        manifest['reference_execution'] = dict(geometry='official-full', tiling=False, head='full-length')
+    if root_lineage is not None:
+        manifest.update(root_lineage)
+        manifest['root_checkpoint']['revision'] = root_lineage['target_root_revision']
+    if official_full or native_f32:
+        manifest['reference_execution'] = dict(geometry=geometry_name, tiling=False, head='full-length')
     if launch_note:
         manifest['reference_execution'] = dict(sparse_attention_launch=meta['sparse_attention_launch'])
+    if wire_free:
+        from families.qwen4_moe.hosted_text import WIRE_FREE_RECIPE
+        manifest["recipe_deviation"] = {"id":WIRE_FREE_RECIPE,
+            "deviation_manifest_sha256":expected["hosted_deviation_manifest_sha256"],
+            "recipe_identity_sha256":expected["hosted_recipe_identity_sha256"],
+            "cross_family_incomparable_blocks":["A","D"]}
     manifest['reference_sha256'] = hashlib.sha256(canonical(manifest)).hexdigest()
     validate_public_metadata(manifest)
     (destination / 'manifest.json').write_bytes(canonical(manifest) + b'\n')
-    panel_description = ('Own-model text: fixed prompts, checkpoint chat template, and real fixture tool execution.\n'
+    panel_description = ('Hosted own-model visible text: fixed prompts, local checkpoint-native reconstruction, '
+                         'provider receipts, and real fixture tool execution; synthetic template/control and '
+                         'normalized tool syntax are context rows.\n' if qwen_hosted else
+                         'Own-model text: fixed prompts, checkpoint chat template, and real fixture tool execution.\n'
                          if own_text(panel) else
                          'Provisional foreign-text panel: chat windows use the target chat template; all 64 windows were retokenized with character-span roles.\n'
                          if panel.get('retokenized_text_source') else
                          'All 64 windows, tokens, roles and score geometry are unchanged from the pinned shared panel.\n')
+    if wire_free:
+        panel_description = (
+            '### Recipe deviation: hosted-wire-tool-free-ad/1 (A/D not cross-family comparable)\n\n'
+            'Hosted own-model text: all 53 fixed single-turn requests were captured once, and validated offline. '
+            'A uses a new public fixture task set and explicit tree/source excerpts without actual tools, edits or execution. '
+            'D03–05 use in-prompt fixture schemas and visible JSON selection (name/arguments); no wire tools or native tool envelopes. '
+            'D00–02 keep the existing JSON prompts without provider response-format injection. '
+            'B/E retain the original task families with deterministic whole-public-file admission and E opening geometry reservation. '
+            'No tool execution occurred. Reasoning plus content are scored on the same native teacher-forced IDs; '
+            'all template controls and padding are context. A/D coverage differs from other families, so their block scores are not comparable.\n\n'
+            '| Window | Provider reasoning tokens | Visible reasoning | Visible content | Generated | Context | JSON status |\n'
+            '|---|---:|---:|---:|---:|---:|---|\n')
+        for w in panel["windows"]:
+            if w["id"]=="legacy" or w["block"]=="C":continue
+            p = w["provenance"]
+            split = p["hosted_visible_split"]
+            status = p.get("hosted_json_validity", {})
+            json_label = status.get("status","n/a") + (" (fenced)" if status.get("markdown_fenced") else "")
+            panel_description += (f'| {w["id"]} | {split["provider_reasoning_tokens"]} | {split["visible_reasoning_tokens"]} | '
+                                  f'{split["visible_content_tokens"]} | {split["generated_tokens"]} | {split["context_tokens"]} | {json_label} |\n')
+        panel_description += '\n'
     provider_limitation = provider_provenance.get('provider_limitation') if provider_provenance else None
     provider_json_block = (
         '\nCaptured text-source endpoint metadata:\n\n```json\n'
@@ -633,6 +915,7 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     )
     card = (f'# {config}\n\nNumerical fidelity reference dataset, not a training corpus or a general quality ranking.\n\n'
             f'Official {precision}: `{snapshot["checkpoint"]}` at `{snapshot["snapshot_revision"]}`.\n'
+            f'{qwen_root_equivalence_note(root_lineage)}'
             f'{text_description}'
             f'{panel_description}'
             f'The bench quick subset is {",".join(panel["quick_windows"])} ({512 * len(panel["quick_windows"]):,} rows).\n\n'
@@ -675,12 +958,15 @@ def main():
         parser.add_argument('--' + name, required=True, type=Path)
     parser.add_argument('--config', required=True)
     parser.add_argument('--identity-proof', type=Path, help='audited token-identity proof to a later manifest')
+    parser.add_argument('--root-equivalence', type=Path,
+                        help='exact reviewed Qwen4 non-MTP root-equivalence certificate (no digest override)')
     parser.add_argument('--text-source-description', help='public text provenance; required for API text: model, provider, effort, hosted precision and independent reference logits')
     parser.add_argument('--text-source-provenance', type=Path, help='optional JSON file recording captured text-source endpoint/provider metadata and any provider limitation')
     args = parser.parse_args()
     print(json.dumps(package(args.source, args.out, args.config, args.tokenizer, args.license,
                              args.identity_proof, text_source_description=args.text_source_description,
-                             text_source_provenance=args.text_source_provenance), indent=2))
+                             text_source_provenance=args.text_source_provenance,
+                             root_equivalence=args.root_equivalence), indent=2))
     print('Staged only; no upload or engine qualification performed.')
 
 

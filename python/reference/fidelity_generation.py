@@ -17,7 +17,17 @@ import urllib.request
 from fidelity_windows import canonical
 
 
+def qwen4_native(tokenizer):
+    files = (getattr(tokenizer, "_fidelity_identity", None) or {}).get("tokenizer_files", {})
+    return (hasattr(tokenizer, "tokenize_segment")
+            and {"encoding_qwen4.py", "tokenization_qwen4.py"} <= set(files))
+
+
 def token_ids(tokenizer, text):
+    # Plain corpus/code is data, not a chat protocol. Qwen4's native encode
+    # defaults to interpreting literal control strings as special IDs.
+    if qwen4_native(tokenizer):
+        return list(tokenizer.tokenize_segment(text, allow_special=False))
     encoded = (tokenizer.encode(text) if getattr(tokenizer, "_fidelity_identity", None)
                else tokenizer.encode(text, add_special_tokens=False))
     return encoded.ids if hasattr(encoded, "ids") else list(encoded)
@@ -66,6 +76,8 @@ class ChatRenderer:
         elif self.native:
             self.identity = {**self.native, "chat_template_kind": "checkpoint_python",
                              "chat_template_sha256": self.native["tokenizer_sha256"]}
+            if qwen4_native(tokenizer):
+                self.identity["template_kwargs"] = {"preserve_thinking": True}
         else:
             template = tokenizer.get_chat_template()
             if not template:
@@ -82,6 +94,17 @@ class ChatRenderer:
         if effort is not None and nested is not None and effort != nested:
             raise ValueError("conflicting reasoning efforts in generation request")
         effort = nested if nested is not None else effort
+        if qwen4_native(self.tokenizer):
+            options = {"preserve_thinking": True}
+            if effort is not None:
+                if effort not in ("xhigh", "high", "low", "off"):
+                    raise ValueError("unsupported Qwen4 reasoning effort")
+                options["reasoning_effort"] = effort
+            if body.get("thinking", {}).get("type") == "disabled":
+                if effort not in (None, "off"):
+                    raise ValueError("conflicting Qwen4 thinking controls")
+                options["enable_thinking"] = False
+            return options
         if self.native:
             return {"thinking_effort": effort} if effort is not None else {}
         if self.encoder or self.segment_renderer:
@@ -305,21 +328,27 @@ class APIClient(TextGenerator):
                          identity={**(identity or {}), "text_source": "api", "endpoint": self.endpoint, "model_id": model,
                                    **({"wire_order": wire_order} if wire_order != "sorted" else {})})
 
+    def wire_bytes(self, body):
+        # Providers render tools/messages in the order received; send what we render.
+        return (canonical(body) if self.wire_order == "sorted"
+                else json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode())
+
+    def decode_response(self, response):
+        return json.load(response)
+
     def request(self, body):
         if stat.S_IMODE(self.key_file.stat().st_mode) != 0o600:
             raise ValueError("API key file must have mode 0600")
         key = self.key_file.read_text().strip()
         if not key:
             raise ValueError("empty API key file")
-        # Providers render tools/messages in the order received; send what we render.
-        payload = (canonical(body) if self.wire_order == "sorted"
-                   else json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode())
+        payload = self.wire_bytes(body)
         request = urllib.request.Request(self.endpoint, payload,
             {"Content-Type": "application/json", "Authorization": "Bearer " + key})
         for attempt in range(self.retries + 1):
             try:
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                    return json.load(response)
+                    return self.decode_response(response)
             except urllib.error.HTTPError as error:
                 error.close()
                 if error.code not in (429, 500, 502, 503, 504) or attempt == self.retries:

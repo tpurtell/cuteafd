@@ -1,0 +1,343 @@
+{
+  "schema": "cuteafd.qwen4_moe.native-f32-cast-ledger/1",
+  "modeling_sha256": "c9631783e2a1ed9719a325a7a681f19b4e53b3763eaf943bc18d40e5ee0ed164",
+  "scope": "True-length vendor eager LFS BF16 promoted to F32, unmodified native QSA and expert accumulation.",
+  "casts": [
+    {
+      "line": 92,
+      "expression": "x.float()",
+      "policy": "retain explicit F32 computation or exact promotion",
+      "input": "F32 (position IDs int64 for RoPE)",
+      "output": "F32"
+    },
+    {
+      "line": 95,
+      "expression": "self.weight.float()",
+      "policy": "retain explicit F32 computation or exact promotion",
+      "input": "F32 (position IDs int64 for RoPE)",
+      "output": "F32"
+    },
+    {
+      "line": 96,
+      "expression": "output.type_as(x)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 113,
+      "expression": "hidden_states.to(torch.float32)",
+      "policy": "retain explicit F32 computation or exact promotion",
+      "input": "F32 (position IDs int64 for RoPE)",
+      "output": "F32"
+    },
+    {
+      "line": 117,
+      "expression": "hidden_states.to(input_dtype)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 118,
+      "expression": "gate.to(torch.float32)",
+      "policy": "retain explicit F32 computation or exact promotion",
+      "input": "F32 (position IDs int64 for RoPE)",
+      "output": "F32"
+    },
+    {
+      "line": 120,
+      "expression": "hidden_states.to(input_dtype)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 130,
+      "expression": "(hidden_states * attention_mask[:, :, None]).to(dtype)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 146,
+      "expression": "torch.cat([conv_state, hidden_states], dim=-1).to(weight.dtype)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 152,
+      "expression": "out.to(hidden_states.dtype)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 168,
+      "expression": "hidden_states.to(weight.dtype)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 177,
+      "expression": "out.to(hidden_states.dtype)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 286,
+      "expression": "x.transpose(1, 2).to(torch.float32, memory_format=torch.contiguous_format)",
+      "policy": "retain explicit F32 computation or exact promotion",
+      "input": "F32 (position IDs int64 for RoPE)",
+      "output": "F32"
+    },
+    {
+      "line": 317,
+      "expression": "torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device)",
+      "policy": "preserve mask semantics",
+      "input": "integer/mask",
+      "output": "bool"
+    },
+    {
+      "line": 350,
+      "expression": "torch.eye(chunk_size, dtype=ut_system.dtype, device=ut_system.device)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 354,
+      "expression": "torch.zeros(recurrent_state_shape, dtype=new_values.dtype, device=new_values.device)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 356,
+      "expression": "initial_state.to(new_values)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 380,
+      "expression": "core_attn_out.transpose(1, 2).to(initial_dtype, memory_format=torch.contiguous_format)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 411,
+      "expression": "x.transpose(1, 2).to(torch.float32, memory_format=torch.contiguous_format)",
+      "policy": "retain explicit F32 computation or exact promotion",
+      "input": "F32 (position IDs int64 for RoPE)",
+      "output": "F32"
+    },
+    {
+      "line": 426,
+      "expression": "torch.zeros(recurrent_state_shape, dtype=value.dtype, device=value.device)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 428,
+      "expression": "initial_state.to(value)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 448,
+      "expression": "core_attn_out.transpose(1, 2).contiguous().to(initial_dtype)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 561,
+      "expression": "a.float()",
+      "policy": "retain explicit F32 computation or exact promotion",
+      "input": "F32 (position IDs int64 for RoPE)",
+      "output": "F32"
+    },
+    {
+      "line": 561,
+      "expression": "self.A_log.float()",
+      "policy": "retain explicit F32 computation or exact promotion",
+      "input": "F32 (position IDs int64 for RoPE)",
+      "output": "F32"
+    },
+    {
+      "line": 702,
+      "expression": "current_hidden_states.to(final_hidden_states.dtype)",
+      "policy": "Unmodified vendor index_add_ accumulates natural expert contributions in the F32 output.",
+      "input": "F32 routed output",
+      "output": "F32"
+    },
+    {
+      "line": 719,
+      "expression": "torch.nn.functional.softmax(router_logits, dtype=torch.float, dim=-1)",
+      "policy": "retain explicit F32 computation or exact promotion",
+      "input": "F32 (position IDs int64 for RoPE)",
+      "output": "F32"
+    },
+    {
+      "line": 723,
+      "expression": "router_top_value.to(router_logits.dtype)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 773,
+      "expression": "torch.tensor(multipliers, dtype=torch.long)",
+      "policy": "preserve ngram indexing and exact buffers",
+      "input": "native integer or construction",
+      "output": "int64"
+    },
+    {
+      "line": 824,
+      "expression": "torch.tensor(self.head_vocab_sizes, dtype=torch.long)",
+      "policy": "preserve ngram indexing and exact buffers",
+      "input": "native integer or construction",
+      "output": "int64"
+    },
+    {
+      "line": 825,
+      "expression": "torch.tensor(self.head_offsets, dtype=torch.long)",
+      "policy": "preserve ngram indexing and exact buffers",
+      "input": "native integer or construction",
+      "output": "int64"
+    },
+    {
+      "line": 836,
+      "expression": "torch.arange(seq_len, device=token_ids.device, dtype=torch.long)",
+      "policy": "preserve ngram indexing and exact buffers",
+      "input": "native integer or construction",
+      "output": "int64"
+    },
+    {
+      "line": 858,
+      "expression": "input_ids.long()",
+      "policy": "preserve ngram indexing and exact buffers",
+      "input": "native integer or construction",
+      "output": "int64"
+    },
+    {
+      "line": 908,
+      "expression": "self.ngram_embedding(ngram_ids.to(execution_device)).to(ngram_ids.device)",
+      "policy": "device transfer only; gather exact BF16 values then promote",
+      "input": "F32 gathered values",
+      "output": "F32"
+    },
+    {
+      "line": 908,
+      "expression": "ngram_ids.to(execution_device)",
+      "policy": "device transfer only; exact native hash IDs",
+      "input": "int64",
+      "output": "int64"
+    },
+    {
+      "line": 1034,
+      "expression": "torch.tensor(module.head_vocab_sizes, dtype=torch.long)",
+      "policy": "preserve ngram indexing and exact buffers",
+      "input": "native integer or construction",
+      "output": "int64"
+    },
+    {
+      "line": 1035,
+      "expression": "torch.tensor(module.head_offsets, dtype=torch.long)",
+      "policy": "preserve ngram indexing and exact buffers",
+      "input": "native integer or construction",
+      "output": "int64"
+    },
+    {
+      "line": 1076,
+      "expression": "torch.arange(0, dim, 2, dtype=torch.float)",
+      "policy": "retain explicit F32 computation or exact promotion",
+      "input": "F32 (position IDs int64 for RoPE)",
+      "output": "F32"
+    },
+    {
+      "line": 1084,
+      "expression": "position_ids[..., None].float()",
+      "policy": "retain explicit F32 computation or exact promotion",
+      "input": "F32 (position IDs int64 for RoPE)",
+      "output": "F32"
+    },
+    {
+      "line": 1084,
+      "expression": "self.inv_freq.to(device=x.device, dtype=torch.float)",
+      "policy": "retain explicit F32 computation or exact promotion",
+      "input": "F32 (position IDs int64 for RoPE)",
+      "output": "F32"
+    },
+    {
+      "line": 1090,
+      "expression": "cos.to(dtype=x.dtype)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 1090,
+      "expression": "sin.to(dtype=x.dtype)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 1345,
+      "expression": "keys.float().mean(dim=2).to(k.dtype)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 1345,
+      "expression": "keys.float()",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 1356,
+      "expression": "q.float()",
+      "policy": "retain explicit F32 computation or exact promotion",
+      "input": "F32 (position IDs int64 for RoPE)",
+      "output": "F32"
+    },
+    {
+      "line": 1356,
+      "expression": "k.transpose(-1, -2).float()",
+      "policy": "retain explicit F32 computation or exact promotion",
+      "input": "F32 (position IDs int64 for RoPE)",
+      "output": "F32"
+    },
+    {
+      "line": 1391,
+      "expression": "nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 1391,
+      "expression": "nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; assert live outputs",
+      "input": "F32 weights/activations/state",
+      "output": "F32"
+    },
+    {
+      "line": 1658,
+      "expression": "conv_mask.bool()",
+      "policy": "preserve mask semantics",
+      "input": "integer/mask",
+      "output": "bool"
+    }
+  ]
+}

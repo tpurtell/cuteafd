@@ -60,6 +60,11 @@ def validate_text_source(panel: dict) -> None:
     source = arm.get("checkpoint")
     if not scored or not source:
         raise ValueError("fidelity text source and scored checkpoint are required")
+    if panel.get("family") == "qwen4_moe" and arm.get("text_source") == "api":
+        from families.qwen4_moe.hosted_text import source_declaration
+        if source != scored or panel.get("text_source_declaration") != source_declaration(arm):
+            raise ValueError("hosted own-text requires its separate official API declaration")
+        return
     if source == scored:
         return
     declaration = panel.get("text_source_declaration", {})
@@ -540,16 +545,81 @@ def validate_qualification(proof: dict | None, manifest: dict, identity: dict) -
         raise ValueError("reference prefix-invariance qualification failed or mismatched provenance")
 
 
+NATIVE_QWEN4_GEOMETRY = "qwen4-native-f32-v1"
+NATIVE_QWEN4_PROOF = "native_f32_qualification"
+REFERENCE_PROOF_KEYS = frozenset(("prefix_qualification", "official_full", "independent_windows",
+                                  NATIVE_QWEN4_PROOF, "fixed_rows", "official_forward"))
+
+
+def reference_geometry(meta: dict, manifest: dict, *, require_native_qwen4: bool = False) -> str:
+    """Select one explicitly versioned geometry before entering any family proof validator.
+
+    Legacy tiled diagnostics still use their original byte-exact prefix proof.
+    A new Standard-v2 Qwen4 package may only use the native F32 contract;
+    neither missing nor unknown geometry can fall through to the tiled route.
+    """
+    geometry = meta.get("geometry", "tiled")
+    family = manifest.get("family")
+    qwen_roots = ("Qwen/Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B-FP8")
+    if family != "qwen4_moe" and (
+            manifest.get("checkpoint") in qwen_roots or meta.get("checkpoint") in qwen_roots):
+        raise ValueError("Qwen4 MoE root cannot use another family validator")
+    allowed = {
+        "tiled": {"prefix_qualification", "fixed_rows", "official_forward"},
+        "official-full": {"official_full"},
+        "independent-windows": {"independent_windows"},
+        NATIVE_QWEN4_GEOMETRY: {NATIVE_QWEN4_PROOF},
+    }
+    if not isinstance(geometry, str) or geometry not in allowed:
+        raise ValueError("unsupported reference geometry")
+    if geometry == NATIVE_QWEN4_GEOMETRY:
+        if (family != "qwen4_moe" or manifest.get("checkpoint") != qwen_roots[0]
+                or meta.get("family", family) != family
+                or meta.get("checkpoint", qwen_roots[0]) != qwen_roots[0]):
+            raise ValueError("native F32 geometry requires the original Qwen4 MoE BF16 root")
+        if NATIVE_QWEN4_PROOF not in meta:
+            raise ValueError("native F32 geometry lacks its versioned qualification")
+    elif family == "qwen4_moe" and (geometry != "tiled" or require_native_qwen4):
+        raise ValueError("Qwen4 MoE Standard-v2 reference requires native F32 geometry")
+    if (REFERENCE_PROOF_KEYS & meta.keys()) - allowed[geometry]:
+        raise ValueError("geometry must not claim mixed reference geometry proofs")
+    return geometry
+
+
+
+def validate_native_standard_panel(panel: dict) -> None:
+    """Qwen4's native reference is the frozen complete Standard-v2 text panel."""
+    from fidelity_split import standard_ids, standard_layout
+    windows = panel["windows"]
+    if (standard_layout(windows) != {"A": 26, "B": 12, "C": 10, "D": 6, "E": 10}
+            or windows[0]["id"] != "legacy"
+            or any(w.get("media") or len(w["tokens"]) - w["score_from"] != 512 for w in windows)):
+        raise ValueError("native F32 reference requires the frozen Standard-v2 layout")
+    if any("gen" in w["roles"] for w in windows if w["block"] == "C" or w["id"] == "legacy"):
+        raise ValueError("native F32 plain-code and legacy windows require context-only roles")
+    by_id = {w["id"]: w for w in windows}
+    for half in ("decode", "prefill"):
+        ids = standard_ids(windows, half)
+        if len(ids) != 32:
+            raise ValueError("native F32 reference requires 32 windows per Standard-v2 half")
+        if sum(by_id[wid]["roles"][by_id[wid]["score_from"]:].count("gen")
+               for wid in ids) < 10_000:
+            raise ValueError("native F32 generated-row floor differs")
+
+
 def validate_reference(meta: dict, manifest: dict) -> int:
-    """Admit either qualified tiled replay or explicit full-sequence official arithmetic."""
+    """Validate the chosen geometry, without substituting one proof for another."""
+    geometry = reference_geometry(meta, manifest)
     identity = meta.get("snapshot_identity")
-    if meta.get("geometry", "tiled") != "official-full":
-        if "official_full" in meta:
-            raise ValueError("official-full evidence requires explicit geometry")
+    if geometry == NATIVE_QWEN4_GEOMETRY:
+        from families.qwen4_moe.native_contract import validate_proof
+        return validate_proof(meta, manifest, identity)
+    if geometry == "independent-windows":
+        from families.ergo.window_proof import validate_reference as validate_ergo_windows
+        return validate_ergo_windows(meta, manifest)
+    if geometry == "tiled":
         validate_qualification(meta.get("prefix_qualification"), manifest, identity)
         return meta["prefix_qualification"]["vocab"]
-    if any(k in meta for k in ("prefix_qualification", "fixed_rows", "official_forward")):
-        raise ValueError("official-full must not claim tiled qualification")
     proof = meta.get("official_full")
     if not isinstance(identity, dict) or not identity.get("snapshot_revision") or not isinstance(proof, dict):
         raise ValueError("official-full lacks snapshot or geometry evidence")
@@ -571,15 +641,16 @@ def validate_reference(meta: dict, manifest: dict) -> int:
     return vocabularies.pop()
 
 
-def validated_text_geometry(meta, manifest):
+def validated_text_geometry(meta, manifest, *, require_native_qwen4=False):
     """Bind standard text rows to their actual reference arithmetic and evidence."""
-    if meta.get("geometry") == "independent-windows" or "independent_windows" in meta:
-        from families.ergo.window_proof import validate_reference as validate_ergo_windows
-        vocab = validate_ergo_windows(meta, manifest)
-        return vocab, {"geometry": "independent-windows", "independent_windows": meta["independent_windows"]}
+    geometry = reference_geometry(meta, manifest, require_native_qwen4=require_native_qwen4)
     vocab = validate_reference(meta, manifest)
-    if meta.get("geometry") == "official-full":
-        return vocab, {"geometry": "official-full", "official_full": meta["official_full"]}
+    if geometry == NATIVE_QWEN4_GEOMETRY:
+        return vocab, {"geometry": geometry, NATIVE_QWEN4_PROOF: meta[NATIVE_QWEN4_PROOF]}
+    if geometry == "independent-windows":
+        return vocab, {"geometry": geometry, "independent_windows": meta["independent_windows"]}
+    if geometry == "official-full":
+        return vocab, {"geometry": geometry, "official_full": meta["official_full"]}
     return vocab, {"prefix_qualification": meta["prefix_qualification"]}
 
 

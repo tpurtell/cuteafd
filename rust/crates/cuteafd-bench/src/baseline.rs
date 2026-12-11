@@ -349,6 +349,10 @@ fn fidelity(run: &mut Run<'_>, check: &mut Check) -> Result<()> {
     } else if scored.dataset.as_ref().is_some_and(|d| d["qualification"] == "reference-only qualified") {
         check.summary.push_str(" · reference-only qualified");
     }
+    if let Some(note) = scored.dataset.as_ref().and_then(crate::fidelity_dataset::recipe_deviation_note) {
+        check.summary.push_str(" · ");
+        check.summary.push_str(note);
+    }
     Ok(())
 }
 

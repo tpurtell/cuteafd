@@ -171,6 +171,9 @@ fn fidelity(doc: &mut Doc, t: &Theme, v: &Value, w: f64) -> f64 {
     if dataset["qualification"] == "reference" {
         notes.push("reference".to_string());
     }
+    if let Some(note) = crate::fidelity_dataset::recipe_deviation_note(dataset) {
+        notes.push(note.to_owned());
+    }
     if reference_only {
         notes.push("reference-only qualified: reference logits without paired engine calibration, so the verdict uses the common floors".to_string());
     }
@@ -1065,7 +1068,15 @@ mod context_load_tests {
             "qualification":"reference"}});
         let mut doc = super::Doc::new(900.0, 300.0);
         super::fidelity(&mut doc, &super::super::theme::NORMAL, &value, 900.0);
-        assert!(doc.finish().contains("reference"));
+        let svg = doc.finish();
+        assert!(svg.contains("reference"));
+        assert!(!svg.contains("hosted-wire-tool-free-ad/1"));
+        let mut value = value;
+        value["dataset"]["recipe_deviation"] = serde_json::json!({
+            "id":"hosted-wire-tool-free-ad/1", "cross_family_incomparable_blocks":["A","D"]});
+        let mut doc = super::Doc::new(900.0, 300.0);
+        super::fidelity(&mut doc, &super::super::theme::NORMAL, &value, 900.0);
+        assert!(doc.finish().contains("hosted-wire-tool-free-ad/1 (A/D cross-family non-comparable)"));
     }
 
     #[test]
