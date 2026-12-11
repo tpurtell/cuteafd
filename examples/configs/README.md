@@ -104,7 +104,6 @@ Explicit opt-in qualification (matching WIP role required): [Inkling 2 Mini BMS]
 | MiniMax M3.1 Flash · native NVFP4 (#1856) | [min](minimax-m31-flash-nvfp4-min.config) · [max candidate](minimax-m31-flash-nvfp4-max.config) | WIP 1 RTX + 3 Sparks (speculation off); max candidate 2 RTX Heads + 6 Sparks (dSpark); native MXFP8 core, auto pool, media off |
 | GLM 5.3 · EXL3 K4 + native K6 core | [min](glm53-exl3-k6core-min.config) · [max](glm53-exl3-k6core-max.config) | 1 RTX + 4 Spark / 2 RTX + 6 Spark, DFlash2, pool-first |
 | Kimi K3.1 Pro · EXL3 K2 MC (#1777) | [min](kimi-k31-exl3-k2-mc-min.config) · [max](kimi-k31-exl3-k2-mc-max.config) | 1 RTX + 6 Sparks with the stored K6 compact core (min) / 2 RTX + 6 Sparks with the original BF16 core (max); speculation off, auto pool/onboarding |
-| Kimi K3 · EXL3 K2 (#273) | [max](kimi-k3-exl3-max.config) | 2 RTX (TP2 attention) + 6 Spark (TP6 experts), 5 routed layers on the RTX |
 | Kimi K3 · EXL3 K2 + K6 core (#1178) | [min](kimi-k3-exl3-k6-min.config) · [max](kimi-k3-exl3-k6-max.config) | 1 RTX + 6 Spark (measured Spark budgets) / 2 RTX + 6 Spark; native K6 core, automatic pool and placement, DFlash2 |
 | Step-5-Preview · FP8 (#274) | [max](step5-fp8-max.config) | 2 RTX + 6 Spark |
 | Step-5-Preview · NVFP4 (#274) | [min](step5-nvfp4-min.config) | 1 RTX + 4 Spark |
