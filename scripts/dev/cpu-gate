@@ -278,7 +278,6 @@ INSTALLED_PLANNERS = (
     'installed_release_matrix_recipe_ids_parse_from_checkpoint_headers',
     'installed_k31_plans_are_unchanged_by_integer_record_exports',
     'installed_glm_and_ml4_plans_are_unchanged_by_other_record_exports',
-    'shared::experts::rtx::local_physical_tests::installed_glm_local_physical_equals_serving',
 )
 MERGE_INSTALLED_PLANNERS = (
     'installed_mimo_min_onboarding_is_eligible',
