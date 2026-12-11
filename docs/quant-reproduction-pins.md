@@ -177,7 +177,7 @@ rows 26-31 inherit the encode rows they are inferred from.
 - **4 GLM Flash K3.25-MC.**
   - `source_commit` 6e496fa4 is recorded in PP/PV. It was on no branch; it is now reachable through the tag `repro/glm53-flash-k325-mc-pack-6e496fa4`. Dev 5a4a6e0e (2026-11-14, same commit message) holds a byte-identical `glmf_k325_mc.py` with the same GPTQModel pin (its SparkInfer pin differs: 040c2eba vs 7a629a4b).
   - Experts come from GLM-5.3-Flash-EXL3-K3.25-Core-FP8@d31ebc92 (`expert_revision`). Parent is GLM-5.3-Flash-EXL3-K4-MC@91a8dbc9.
-  - The local snapshot of main 175fb98f lacks quantize_config*.json and the tokenizer files (a partial cache). Dev example configs still pin the older revision 83da6981e57e110fd1ba166e0a989c411e4289b6.
+  - The local snapshot of main 175fb98f is complete since 2026-12-11 (quantize_config*.json and the tokenizer files were fetched into the partial cache). Dev example configs and release-smoke entries pin 175fb98f since item #635. The older revision 83da6981e57e110fd1ba166e0a989c411e4289b6 was pruned from SparkNest; the published K3.25 MC cards up to 2026-12-05 were measured on it.
 - **4/5 GLM Flash source.**
   - The K4/K6 identity binds source revision f9fed3bb. MTP `source_alias_proof` shows it is the same bytes as cache revision a5b45eb41df6402735dedc900be14a42e8d5e538, which rows 6/7 use.
   - A blob-only scan first returned 3592a03d48ec for K4/K6. That commit carries fork a196a448, not the recorded 2108e195. a39e55fa is the first dev commit that has both the hashes and the 2108e195 pin.
