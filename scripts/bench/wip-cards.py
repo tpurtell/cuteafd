@@ -790,6 +790,9 @@ def load_cards(kit, names):
         data = json.loads(matrix.read_text())
         for raw in data['entries']:
             entry = {**data.get('defaults', {}), **raw}
+            for flag in ('published', 'profile_published'):
+                if flag not in entry and data.get(flag):
+                    entry[flag] = data[flag]
             entry['set'] = {**data.get('defaults', {}).get('set', {}), **raw.get('set', {})}
             entry['profile'] = entry.get('profile', data.get('profile', 'smoke'))
             entry['source_matrix'] = str(matrix)
@@ -997,7 +1000,7 @@ def generate(entry, arm_name, arm, state, key_file, overrides, probes, expected_
         values['SPECULATION_TRACE'] = str(dest / 'speculation-trace.jsonl')
     base = dest / 'base.config'
     base.write_text(''.join(f'{k}={v}\n' for k, v in sorted(values.items())))
-    metadata = {k: entry.pop(k) for k in ('source_matrix', 'correctness_only', 'published', 'compared', 'kind', 'probes', 'expected_pool') if k in entry}
+    metadata = {k: entry.pop(k) for k in ('source_matrix', 'correctness_only', 'published', 'profile_published', 'compared', 'kind', 'probes', 'expected_pool') if k in entry}
     entry.update(name=label, config=str(base), set=values, gpus=gpus, sparks=hosts, run_args=run_args)
     job = dict(card=card, arm=arm_name, repeat=repeat, simulated=bool(simulated), state=str(dest), entry=entry, metadata=metadata, probes=probes, expected_pool=expected_pool, trace=bool(trace))
     hook = [sys.executable, str(Path(__file__).resolve())]
@@ -4986,13 +4989,14 @@ def write_summary(state, rows, arms, early_stop=None):
         )
         if es.get('primary_metrics'):
             text += (
-                '| Card | Pair | Primary Metric | Repeat Deltas | Median % | Min |Delta| % | Noise Floor % | Threshold % |\n'
+                '| Card | Pair | Primary Metric | Repeat Deltas | Median % | Min abs delta % | Noise Floor % | Threshold % |\n'
                 '| --- | --- | --- | --- | ---: | ---: | ---: | ---: |\n'
             )
             for pm in es['primary_metrics']:
                 d_str = ', '.join(f"{d:+.2f}%" for d in pm.get('deltas_percent', []))
+                pair_label = f"{pm['candidate']}/{pm['baseline']}"
                 text += (
-                    f"| {pm['card']} | {pm['candidate']}/{pm['baseline']} | {pm['metric']} | {d_str} | "
+                    f"| {cell(pm['card'])} | {cell(pair_label)} | {cell(pm['metric'])} | {cell(d_str)} | "
                     f"{pm['median_percent']:+.2f}% | {pm['min_abs_percent']:.2f}% | "
                     f"{pm['noise_floor_percent']:.2f}% | {pm['threshold_percent']:.2f}% |\n"
                 )
@@ -6090,7 +6094,7 @@ def record_outcomes(
     notify_peer=None,
     notify_item=None,
     arm_fingerprints=None,
-    kept_states=None,
+    kept_jobs=None,
     notify_fn=None,
     clock_fn=None,
 ):
@@ -6104,7 +6108,7 @@ def record_outcomes(
     started_s = clock()
     fresh_repeats = 0
     handled_repeats = set()
-    kept_set = set(kept_states or ())
+    kept_job_ids = set(kept_jobs or ())
     notifier = notify_fn or send_repeat_notification
 
     for row in outcomes:
@@ -6130,7 +6134,10 @@ def record_outcomes(
             if not expected_pairs or not expected_pairs.issubset(present_pairs):
                 continue
             handled_repeats.add(rep)
-            was_kept = bool(kept_set) and all(r.get('state') in kept_set for r in rep_rows)
+            was_kept = bool(kept_job_ids) and all(
+                (r.get('card'), r.get('arm'), r.get('repeat')) in kept_job_ids
+                for r in rep_rows
+            )
             if not was_kept:
                 fresh_repeats += 1
             elapsed_s = max(0.0, clock() - started_s)
@@ -6202,7 +6209,8 @@ def main():
     parser.add_argument('--repeats', type=int, help='fixed interleaved repeat count (default 1; --adaptive-bar plans up to 3 pairs)')
     parser.add_argument('--early-stop', action='store_true',
                         help='opt-in guarded repeat-2+ early-stop (DECIDED-EARLY) on --interleave --repeats >= 2; '
-                             'never stops on repeat 1 and forbidden on published card runs')
+                             'never stops on repeat 1 and forbidden on published/profile_published cards or '
+                             'release-only (--arm-release) runs')
     parser.add_argument('--primary-metric', action='append', default=[], metavar='METRIC',
                         help='repeatable primary metric filter for per-repeat notifications and --early-stop '
                              '(default: all measured delivered tok/s metrics plus drafter ms/cycle if present in trace)')
@@ -6394,8 +6402,13 @@ def main():
         parser.error('at least one --arm or --arm-release is required')
     if args.matched_prompts and not args.interleave:
         parser.error('--matched-prompts requires --interleave')
-    if args.early_stop and not args.interleave:
-        parser.error('--early-stop requires --interleave')
+    if args.early_stop:
+        if not args.interleave:
+            parser.error('--early-stop requires --interleave')
+        if args.repeats < EARLY_STOP_MIN_REPEATS:
+            parser.error(f'--early-stop requires --repeats >= {EARLY_STOP_MIN_REPEATS}')
+        if arms and all('release' in arm for arm in arms.values()):
+            parser.error('--early-stop is forbidden on release-only (--arm-release) runs')
     if args.interleave and (len(arms) < 2 or args.parallel != 1):
         parser.error('interleave needs two or more arms and --parallel 1')
     if args.adaptive_bar is not None:
@@ -6439,6 +6452,16 @@ def main():
         parser.error('--cards and --matrix or --interleave required')
     kit = REPO / 'scripts/bench/kits' / args.kit if NAME.fullmatch(args.kit) and (REPO / 'scripts/bench/kits' / args.kit).is_dir() else Path(args.kit)
     cards = load_cards(kit.expanduser().resolve(), args.cards)
+    if args.early_stop:
+        published_cards = [
+            card['name'] for card in cards
+            if card.get('published') or card.get('profile_published')
+        ]
+        if published_cards:
+            parser.error(
+                '--early-stop is forbidden on published card runs '
+                f"(published/profile_published metadata on: {', '.join(published_cards)})"
+            )
     expected_duration = expected_job_seconds(args.expected_job, args.cards)
     overrides = overrides_from(args.set)
     arm_overrides = {}
@@ -6868,7 +6891,9 @@ def main():
     def execute(job):
         dest = Path(job['state'])
         if job['state'] in kept:
-            return kept[job['state']]
+            row = dict(kept[job['state']])
+            row['state'] = str(dest)
+            return row
         if STOP['signal'] is not None:
             return cancelled_row(job)
         try:
@@ -6982,7 +7007,7 @@ def main():
                     notify_peer=notify_peer,
                     notify_item=notify_item,
                     arm_fingerprints=_arm_fingerprints(jobs),
-                    kept_states=set(kept),
+                    kept_jobs={(j['card'], j['arm'], j['repeat']) for j in jobs if j['state'] in kept},
                 )
     except hwlock.Cancelled:
         return stopped_code() or 1

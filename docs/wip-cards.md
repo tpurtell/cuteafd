@@ -148,7 +148,9 @@ stop remaining repeats after repeat `r >= 2` (`DECIDED-EARLY` in `summary.json`,
 unconfounded, every primary metric agrees in strict sign on every repeat with
 `min(|delta|) > max(3 * noise_floor, 2.0%)` (`noise_floor = max(aa_spread,
 pairwise_spread, 0.5%)`), and no secondary tok/s metric regresses worse than
-`-1.0%` (never stops on repeat 1; never used on published card cuts).
+`-1.0%` (never stops on repeat 1; requires `--interleave --repeats >= 2`, and
+fails closed on cards with `published`/`profile_published` metadata or
+release-only `--arm-release` runs).
 
 A chain that runs a separate matched `--repeats 1` per pair can use the same
 CPU-only verdict with `python3 -I scripts/lib/card_qualification.py --bar 0.98

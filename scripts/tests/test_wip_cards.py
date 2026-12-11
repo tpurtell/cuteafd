@@ -874,26 +874,61 @@ def _ab_row(arm, repeat, *, card='c', c1=100.0, c8=None, prefill_8k=None, status
     return row
 
 
-def _make_fake_kit(tmp_path):
-    kit = tmp_path / 'kit'
-    (kit / 'cfg').mkdir(parents=True)
+def _make_fake_kit(tmp_path, *, entry_extra=None, defaults_extra=None, matrix_extra=None, kit_name='kit'):
+    kit = tmp_path / kit_name
+    (kit / 'cfg').mkdir(parents=True, exist_ok=True)
     cfg = kit / 'cfg' / 'tiny.config'
     cfg.write_text('MODEL_ID=org/model\nMODEL_REVISION=rev1\nSPARK_COUNT=0\nGPU_IDS=1\n')
-    matrix = {
-        'entries': [{
-            'name': 'tiny-card',
-            'family': 'qwen4',
-            'config': 'cfg/tiny.config',
-            'gpus': [1],
-            'sparks': [],
-            'profile': 'smoke',
-            'set': {},
-            'timeout_s': 600,
-            'run_timeout_s': 600,
-        }]
+    entry = {
+        'name': 'tiny-card',
+        'family': 'qwen4',
+        'config': 'cfg/tiny.config',
+        'gpus': [1],
+        'sparks': [],
+        'profile': 'smoke',
+        'set': {},
+        'timeout_s': 600,
+        'run_timeout_s': 600,
     }
+    if entry_extra:
+        entry.update(entry_extra)
+    matrix = {'entries': [entry]}
+    if defaults_extra:
+        matrix['defaults'] = dict(defaults_extra)
+    if matrix_extra:
+        matrix.update(matrix_extra)
     (kit / 'matrix-tiny.json').write_text(json.dumps(matrix))
     return kit
+
+
+def _assert_markdown_tables_aligned(md_text):
+    """Assert every markdown table block has identical unescaped pipe-column counts across
+    its header, separator, and data rows; return the list of parsed tables."""
+    import re as _re
+    lines = md_text.splitlines()
+    tables = []
+    i = 0
+    while i < len(lines):
+        if lines[i].startswith('|'):
+            block = []
+            while i < len(lines) and lines[i].startswith('|'):
+                block.append(lines[i])
+                i += 1
+            if len(block) >= 2 and '---' in block[1]:
+                col_counts = []
+                for row_line in block:
+                    assert row_line.endswith('|'), f'unterminated markdown row: {row_line!r}'
+                    # Split on unescaped pipes; outer leading/trailing pipes leave empty ends.
+                    parts = _re.split(r'(?<!\\)\|', row_line)
+                    assert parts[0] == '' and parts[-1] == '', f'malformed markdown row: {row_line!r}'
+                    col_counts.append(len(parts) - 2)
+                assert len(set(col_counts)) == 1, (
+                    f'mismatched markdown table column counts {col_counts} in:\n' + '\n'.join(block)
+                )
+                tables.append((col_counts[0], block))
+        else:
+            i += 1
+    return tables
 
 
 def _patch_main_for_cli(monkeypatch, tmp_path, *, execute_outcomes=None):
@@ -1002,6 +1037,10 @@ def test_interleave_defaults_to_one_repeat_and_explicit_repeats_still_works(tmp_
 
 @pytest.mark.parametrize('bad_args', [
     ['--matrix', '--early-stop', '--arm', 'a=i1:s1', '--arm', 'b=i2:s2'],
+    ['--interleave', '--early-stop', '--arm', 'a=i1:s1', '--arm', 'b=i2:s2'],
+    ['--interleave', '--repeats', '1', '--early-stop', '--arm', 'a=i1:s1', '--arm', 'b=i2:s2'],
+    ['--interleave', '--repeats', '3', '--early-stop',
+     '--arm-release', 'a=i1:v7-rc1', '--arm-release', 'b=i2:v7-rc2'],
     ['--interleave', '--early-stop', '--adaptive-bar', '0.98', '--matched-prompts', '--levels', '1,8',
      '--arm', 'a=i1:s1', '--arm', 'b=i2:s2'],
     ['--interleave', '--notify-item', 'not-an-id', '--arm', 'a=i1:s1', '--arm', 'b=i2:s2'],
@@ -1013,6 +1052,53 @@ def test_early_stop_and_notify_cli_validation(monkeypatch, bad_args):
     with pytest.raises(SystemExit) as exc:
         cards.main()
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize('kit_kwargs', [
+    {'entry_extra': {'published': True}},
+    {'entry_extra': {'profile_published': True}},
+    {'defaults_extra': {'published': True}},
+    {'matrix_extra': {'published': True}},
+])
+def test_early_stop_rejected_on_published_card_metadata_and_release_only_runs(tmp_path, monkeypatch, capsys, kit_kwargs):
+    import sys as _sys
+    _patch_main_for_cli(monkeypatch, tmp_path)
+    pub_kit = _make_fake_kit(tmp_path, kit_name='pub-kit', **kit_kwargs)
+
+    # Published / profile_published metadata fails closed even in --dry-run.
+    monkeypatch.setattr(_sys, 'argv', [
+        'wip-cards', '--kit', str(pub_kit), '--cards', 'tiny-card',
+        '--interleave', '--repeats', '3', '--early-stop',
+        '--arm', 'off=inst1:slotA', '--arm', 'on=inst2:slotB',
+        '--state', str(tmp_path / 'pub-state'), '--dry-run',
+    ])
+    with pytest.raises(SystemExit) as exc:
+        cards.main()
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert 'published' in err and 'tiny-card' in err
+
+    # Release-only (--arm-release on all arms) also fails closed.
+    plain_kit = _make_fake_kit(tmp_path, kit_name='plain-kit')
+    monkeypatch.setattr(_sys, 'argv', [
+        'wip-cards', '--kit', str(plain_kit), '--cards', 'tiny-card',
+        '--interleave', '--repeats', '3', '--early-stop',
+        '--arm-release', 'rc1=inst1:v7-rc1', '--arm-release', 'rc2=inst2:v7-rc2',
+        '--state', str(tmp_path / 'rel-only-state'), '--dry-run',
+    ])
+    with pytest.raises(SystemExit) as exc_rel:
+        cards.main()
+    assert exc_rel.value.code == 2
+    assert 'release-only' in capsys.readouterr().err
+
+    # Mixed WIP candidate vs release baseline on a non-published card remains allowed.
+    monkeypatch.setattr(_sys, 'argv', [
+        'wip-cards', '--kit', str(plain_kit), '--cards', 'tiny-card',
+        '--interleave', '--repeats', '3', '--early-stop',
+        '--arm-release', 'base=inst1:v7.0.0', '--arm', 'cand=inst2:slotB',
+        '--state', str(tmp_path / 'mixed-state'), '--dry-run',
+    ])
+    assert cards.main() == 0
 
 
 def test_repeat_summary_and_notification_formatting_clean_text_diff_confounded_aa_and_timers():
@@ -1393,6 +1479,11 @@ def test_end_to_end_wip_cards_loop_early_stop_skips_repeat_3_and_stamps_report(t
     md = (state / 'summary.md').read_text()
     assert '## DECIDED-EARLY' in md
     assert 'repeat 2/3' in md
+    assert 'Min abs delta %' in md
+    assert 'Min |Delta| %' not in md
+    tables = _assert_markdown_tables_aligned(md)
+    es_tables = [(cols, blk) for cols, blk in tables if 'Min abs delta %' in blk[0]]
+    assert len(es_tables) == 1 and es_tables[0][0] == 8
     assert json.loads((state / 'early-stop.json').read_text())['decided_early'] is True
 
     # Two owner notifications sent: r1 progress + r2 DECIDED-EARLY final.
@@ -1401,6 +1492,7 @@ def test_end_to_end_wip_cards_loop_early_stop_skips_repeat_3_and_stamps_report(t
         assert call['cmd'][:7] == ['peerswarm', 'mail', 'send', '--from', 'agy', '--to', 'agy']
         assert '--item' in call['cmd'] and call['cmd'][call['cmd'].index('--item') + 1] == '624'
         assert '--kind' in call['cmd'] and call['cmd'][call['cmd'].index('--kind') + 1] == 'status'
+        _assert_markdown_tables_aligned(call['body'])
     assert 'r1/3' in mail_calls[0]['cmd'][mail_calls[0]['cmd'].index('--subject') + 1]
     assert '[DECIDED-EARLY]' in mail_calls[1]['cmd'][mail_calls[1]['cmd'].index('--subject') + 1]
     assert 'DECIDED-EARLY' in mail_calls[1]['body']
@@ -1526,3 +1618,104 @@ def test_early_stop_one_sided_trace_and_sweep_primary_alias():
     ]
     assert cards.evaluate_early_stop(clean_rows, ['off', 'on'], 2, 3, aa_spread_override={'C1': 1.5})['decided_early'] is False
     assert cards.evaluate_early_stop(clean_rows, ['off', 'on'], 2, 3, aa_spread_override={'C1': 0.4})['decided_early'] is True
+
+
+def test_resume_without_matched_prompts_recognizes_kept_repeat_skips_renotify_and_computes_fresh_eta(
+    tmp_path, monkeypatch, capsys,
+):
+    import sys as _sys
+
+    state = tmp_path / 'resume-ab'
+    # Pre-populate repeat 1 result.json files exactly as non-matched-prompt summarize_job writes them:
+    # status='pass', precheck={'speculator': ...}, and NO 'state' field.
+    for arm, c1 in (('off', 100.0), ('on', 103.5)):
+        job_dir = state / f'tiny-card-{arm}-r1'
+        job_dir.mkdir(parents=True)
+        prev = _ab_row(arm, 1, card='tiny-card', c1=c1)
+        prev['precheck'] = {'speculator': 'dflash2'}
+        assert 'state' not in prev
+        cards.save(job_dir / 'result.json', prev)
+        (job_dir / 'exit').write_text('0\n')
+
+    # Advance fake monotonic clock ONLY when freshly executed jobs run (60s per arm = 120s per fresh repeat).
+    now = [1000.0]
+
+    def make_fresh_outcome(job):
+        now[0] += 60.0
+        c1 = 100.0 if job['arm'] == 'off' else (101.0 if job['repeat'] == 2 else 102.0)
+        row = _ab_row(job['arm'], job['repeat'], card=job['card'], c1=c1)
+        row['precheck'] = {'speculator': 'dflash2'}
+        return row
+
+    kit, executed, mail_calls, fake_send_run = _patch_main_for_cli(
+        monkeypatch, tmp_path, execute_outcomes=make_fresh_outcome,
+    )
+    monkeypatch.setattr(cards.subprocess, 'run', fake_send_run)
+    monkeypatch.setattr(cards.time, 'monotonic', lambda: now[0])
+    monkeypatch.delenv('PEERSWARM_PEER', raising=False)
+    monkeypatch.delenv('PEERSWARM_ITEM_ID', raising=False)
+
+    monkeypatch.setattr(_sys, 'argv', [
+        'wip-cards', '--kit', str(kit), '--cards', 'tiny-card',
+        '--interleave', '--repeats', '3', '--resume',
+        '--notify-peer', 'agy', '--notify-item', '624',
+        '--arm', 'off=inst1:slotA', '--arm', 'on=inst2:slotB',
+        '--task', 'ab624-resume', '--state', str(state),
+    ])
+    assert cards.main() == 0
+    out = capsys.readouterr().out
+
+    # (a) Repeat 1 was kept (only repeats 2 and 3 ran fresh), and kept rows received 'state' cleanly.
+    assert executed == [
+        (2, 'on', 'tiny-card'), (2, 'off', 'tiny-card'),
+        (3, 'off', 'tiny-card'), (3, 'on', 'tiny-card'),
+    ]
+    summary = json.loads((state / 'summary.json').read_text())
+    assert len(summary['rows']) == 6
+    kept_rows = [r for r in summary['rows'] if r['repeat'] == 1]
+    assert len(kept_rows) == 2
+    assert all(r['state'] == str(state / f"tiny-card-{r['arm']}-r1") for r in kept_rows)
+
+    # (b) Repeat 1 notification was NOT re-sent; only repeat 2 sent an intermediate progress mail.
+    assert len(mail_calls) == 1
+    assert 'r2/3' in mail_calls[0]['cmd'][mail_calls[0]['cmd'].index('--subject') + 1]
+    assert not (state / 'repeat-1-notify.md').exists()
+    assert (state / 'repeat-2-notify.md').exists()
+    assert 'completed repeat 1/3' not in out
+
+    # (c) fresh_repeats == 1 at end of repeat 2 (120s elapsed, 1 remaining -> ETA 2m 00s, NOT 1m 00s).
+    assert 'Elapsed: 2m 00s | Remaining ETA: 2m 00s' in mail_calls[0]['body']
+    assert 'wip-cards: completed repeat 2/3 (elapsed 2m 00s, ETA 2m 00s)' in out
+
+    # Direct unit proof: record_outcomes recognizes kept repeats via (card, arm, repeat) even when
+    # EVERY row lacks 'state' completely.
+    direct_state = tmp_path / 'direct-resume'
+    direct_state.mkdir()
+    unit_now = [500.0]
+
+    def unit_outcomes():
+        for rep, c1_on, step_s in ((1, 103.5, 0.0), (2, 101.0, 45.0), (3, 102.0, 45.0)):
+            for arm, c1 in (('off', 100.0), ('on', c1_on)):
+                unit_now[0] += step_s
+                r = _ab_row(arm, rep, card='tiny-card', c1=c1)
+                assert 'state' not in r
+                yield r
+
+    direct_mails = []
+
+    def capture_notify(peer, subj, body, **kw):
+        direct_mails.append((kw.get('repeat'), subj, body))
+        return True
+
+    rc = cards.record_outcomes(
+        direct_state, [], {'off': {}, 'on': {}}, unit_outcomes(),
+        task='unit-resume', cards=['tiny-card'], planned_repeats=3,
+        notify_peer='agy', notify_item='624',
+        kept_jobs={('tiny-card', 'off', 1), ('tiny-card', 'on', 1)},
+        notify_fn=capture_notify,
+        clock_fn=lambda: unit_now[0],
+    )
+    assert rc == 0
+    assert len(direct_mails) == 1
+    assert direct_mails[0][0] == 2
+    assert 'Elapsed: 1m 30s | Remaining ETA: 1m 30s' in direct_mails[0][2]
