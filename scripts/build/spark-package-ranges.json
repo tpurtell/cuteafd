@@ -227,6 +227,34 @@
         "legacy_unit_columns": 128
       }
     },
+    "glmf:nvfp4": {
+      "intermediate": 2048,
+      "minimum": 2,
+      "maximum": 6,
+      "basis": "deprecated",
+      "worlds": [
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "checkpoints": [
+        {
+          "model": "nvidia/GLM-5.3-Flash-NVFP4",
+          "revision": "09b04e5e74bca08ca8549fc736d4cdd8624bfde3",
+          "routed_expert_bytes": 171228556800
+        }
+      ],
+      "deprecated": true,
+      "native_layout": {
+        "unit_columns": 16,
+        "storage_alignment": 128,
+        "exact_worlds": [],
+        "coverage_unit_columns": 128,
+        "legacy_unit_columns": 16
+      }
+    },
     "mimof:fp8": {
       "intermediate": 2048,
       "minimum": 2,
@@ -363,6 +391,33 @@
         "exact_worlds": [],
         "coverage_unit_columns": 128,
         "legacy_unit_columns": 128
+      }
+    },
+    "glm:nvfp4": {
+      "intermediate": 2048,
+      "minimum": 2,
+      "maximum": 6,
+      "basis": "deprecated",
+      "worlds": [
+        2,
+        3,
+        4,
+        6
+      ],
+      "checkpoints": [
+        {
+          "model": "nvidia/GLM-5.3-NVFP4",
+          "revision": "e3b8f9f2fad29727dfa95e766c5cac18ea1414bf",
+          "routed_expert_bytes": 407686809600
+        }
+      ],
+      "deprecated": true,
+      "native_layout": {
+        "unit_columns": 16,
+        "storage_alignment": 128,
+        "exact_worlds": [],
+        "coverage_unit_columns": 128,
+        "legacy_unit_columns": 16
       }
     },
     "kimik3:exl3": {
