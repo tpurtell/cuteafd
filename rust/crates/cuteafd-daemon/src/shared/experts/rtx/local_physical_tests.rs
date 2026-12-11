@@ -389,6 +389,14 @@ fn installed_glm_exl3_local_physical_equals_serving() -> Result<()> {
 fn installed_local_physical_equals_serving(native: bool, manifest: PathBuf,
     test_name: &str, ignored: bool) -> Result<()> {
     ensure!(manifest.is_file(), "required installed PROGRAMS.json missing: {}", manifest.display());
+    // The native test reads the pinned EXLR8 snapshot until #605 moves it to exlr8-v4.
+    let (exlr8, exlr8_revision) = plan::testing::RETIRED_GLM_EXLR8;
+    if native {
+        if let Some(reason) = plan::testing::retired_glm_exlr8_weights(&installed_snapshot(exlr8, Some(exlr8_revision))?) {
+            eprintln!("skip {test_name}: {reason}");
+            return Ok(());
+        }
+    }
     const CHILD: &str = "CUTEAFD_GLM_LOCAL_PHYSICAL_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let mut command = std::process::Command::new(std::env::current_exe()?);
@@ -410,13 +418,13 @@ fn installed_local_physical_equals_serving(native: bool, manifest: PathBuf,
     let devices = [Device { library: &library, id: 0 }, Device { library: &library, id: 1 }];
     let streams = [Stream::new(devices[0])?, Stream::new(devices[1])?];
     let ranks = [0, 1].map(|rank| RankDevice { device: rank as i32, stream: streams[rank].raw });
-    let repo = if native { "kindlingai/glm-5.3-exlr8-k2-k3-k4" }
+    let repo = if native { exlr8 }
         else { "wrldsuksgo2mars/GLM-5.3-EXL3-K4-Core-K6" };
     let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)
         .with_context(|| format!("required installed PROGRAMS.json missing: {}", manifest.display()))?)?;
     fixture.register_programs(&library, metadata["programs"].as_array().context("installed programs missing")?)?;
     let programs = library.programs()?.with_manifest_value(metadata)?;
-    let snapshot = installed_snapshot(repo, native.then_some("a2b599e06c59f2ccb01aaa44e6f182ba21e39f80"))?;
+    let snapshot = installed_snapshot(repo, native.then_some(exlr8_revision))?;
     let cfg = GlmDsaConfig::read(&snapshot)?;
     let input = plan::PlanInput::open(&snapshot)?;
     let options = plan::PlanOptions { vision: plan::MediaMode::Off, audio: plan::MediaMode::Off,
