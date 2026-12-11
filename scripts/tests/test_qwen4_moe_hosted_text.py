@@ -1595,6 +1595,22 @@ class HostedNormalizedTrimTests(unittest.TestCase):
             _,long_ids,long_mask,_,_,long_proof=ht.reconstruct(long_ren,req,long_raw,pol)
             self.assertEqual((len(long_ids),long_mask.count("gen")),(1,1))
             self.assertEqual(long_proof["normalization"]["trailing_removed"]["token_count"],1023)
+            # Protocol-only count projection: a real reconstructed mask
+            # with one retained token cannot meet either >=10k half floor
+            # just because raw provider usage was 1024. Isolate the count
+            # predicate from unrelated set/window conformance validation.
+            from fidelity_split import split
+            floor_arm={**q.IDENTITY,**ht.policy_identity(pol),"text_source":"api","endpoint":ht.ENDPOINT,
+                       "model_id":pol["model_id"],"wire_order":"request","template_kwargs":{"preserve_thinking":True}}
+            floor_panel={"family":"qwen4_moe","checkpoint":sources.CHECKPOINT,
+                         "reference_snapshot":q.IDENTITY,"generation_arm":floor_arm,
+                         "text_source_declaration":ht.source_declaration(floor_arm),
+                         "recipe":{"version":{"id":"own-text-v2"}},"windows":[
+                             {"id":wid,"score_from":0,"roles":["ctx"]*511+long_mask}
+                             for half in ("decode","prefill") for wid in split()["sealed"][half]]}
+            with patch.object(q,"validate_set"), patch.object(q,"validate_panel_layout"):
+                with self.assertRaisesRegex(ValueError,"^new Standard-v2 needs >=10000 genuine generated rows in each half$"):
+                    q.validate_hosted_own_text(floor_panel)
             # Collisions in content length/stop must not enter full-count path.
             for content,finish in (("y"*1022+" \n","length"),("y"*1023+" ","stop")):
                 c_ren,_=fixture(reason="",content=content,finish=finish,reported_reason=0)
@@ -1604,6 +1620,10 @@ class HostedNormalizedTrimTests(unittest.TestCase):
             geometry="hosted normalized trailing reasoning-prefix geometry differs"
             proof_error="hosted normalized raw/retained/trailing token prefix proof differs"
             reject(geometry,reason=" "+"x"*1023)
+            # Leading AND trailing whitespace: rstrip retains the leading
+            # token, so this specifically exercises the leading-empty guard,
+            # rather than the redundant retained==raw no-trailing check.
+            reject(geometry,reason=" "+"x"*1022+" ")
             reject("hosted reasoning usage missing or hidden",reason=" "*1024)
             reject(geometry,finish="stop")
             reject(geometry,content="visible")
