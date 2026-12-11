@@ -187,6 +187,13 @@ impl<'a, R> Pass<'a, R> {
         let chain = self.chain.as_ref().context("target pass chain absent")?;
         chain.drain_bounded(Duration::from_secs(60))
     }
+    /// Pre-drop drain inside a scope that still releases Spark waits and runs
+    /// an unconditional [`Self::drain_chain`] on unwind/error. Exits promptly if
+    /// a process-terminal transport/RemoteArena failure is recorded while waiting.
+    pub(super) fn drain_chain_checked(&self) -> Result<()> {
+        let chain = self.chain.as_ref().context("target pass chain absent")?;
+        chain.drain_bounded_while(Duration::from_secs(60), crate::shared::spark_waves::healthy)
+    }
 
     /// Device order for the next pass only, within this pass's default.
     pub(crate) fn set_device_order(&mut self, on: bool) { self.device_order = on && self.device_default; }
@@ -521,7 +528,16 @@ impl<'w, 'a> TargetPass<'w, 'a> {
             requests, batch, transport, placement, selected, suffix, encoder, terminal)) }).await;
         // Every consumer after the pass (commit, dSpark, logits downloads) is
         // unscoped, so the chained work must be complete before returning.
-        let drained = self.drain_chain();
+        // If a process-terminal Spark/RemoteArena failure was recorded (or the
+        // drain timed out), release this link's waits first and finish an
+        // unconditional drain so no live GPU work outlives the pass.
+        let drained = match self.drain_chain_checked() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                transport.release_waits();
+                self.drain_chain().and(Err(error))
+            }
+        };
         // A failed Spark wire released its waits over garbage planes.
         let result = result.and(drained).and_then(|()| crate::shared::spark_waves::healthy());
         if result.is_ok() {

@@ -2333,3 +2333,382 @@ fn fp32_rank_plane_order_and_final_destination_cover_every_spark_world() -> Resu
     }
     Ok(())
 }
+
+/// Test double modeling the `#10928` two-phase CUDA/RDMA contract:
+/// - `quiesce` (called by `cancel`/`abandon` or on a `poll` error) stops the QPs
+///   WITHOUT freeing CUDA-pinned endpoint storage.
+/// - Dropping the transport frees that pinned storage (`cudaFreeHost`), which in
+///   CUDA synchronously blocks until all engine streams waiting on
+///   `Counter::Landed`/`Arrived` have drained. If storage were freed before
+///   `gpu_streams_drained` is set, this double panics (catching any regression
+///   that calls `reset_connections` / `cudaFreeHost` before `release_until_closed`).
+struct GuardedRing {
+    inner: Ring,
+    /// When `Some(seq)`, fails `poll()` once wave `seq` is reached (simulating a
+    /// Spark TCP control-plane close mid-prefill after `seq - 1` waves landed).
+    die_on_wave: Option<usize>,
+    /// Number of waves dispatched so far.
+    dispatched: usize,
+    quiesced: Arc<AtomicUsize>,
+    pinned_storage_freed: Arc<AtomicBool>,
+    gpu_streams_drained: Arc<AtomicBool>,
+}
+
+impl GuardedRing {
+    fn new(ranks: usize, depth: usize, rows: usize, row_bytes: usize) -> Self {
+        Self {
+            inner: Ring::new(ranks, depth, rows, row_bytes),
+            die_on_wave: None,
+            dispatched: 0,
+            quiesced: Arc::new(AtomicUsize::new(0)),
+            pinned_storage_freed: Arc::new(AtomicBool::new(false)),
+            gpu_streams_drained: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl Drop for GuardedRing {
+    fn drop(&mut self) {
+        assert!(
+            self.gpu_streams_drained.load(Ordering::Acquire),
+            "pinned RDMA session storage freed (cudaFreeHost) while GPU streams were still blocked on Spark waits"
+        );
+        self.pinned_storage_freed.store(true, Ordering::Release);
+    }
+}
+
+impl Transport for GuardedRing {
+    type Wave = RingWave;
+    type Frame = RingFrame;
+    fn dispatch(
+        &mut self,
+        request: &ExpertProtocolV2Request,
+        landing: Option<&[cuteafd_transport::LandingSlice]>,
+    ) -> Result<RingWave> {
+        self.dispatched += 1;
+        if let Some(dead) = self.die_on_wave {
+            if self.dispatched >= dead {
+                // Stop rank 3 from answering once the dead wave starts, mimicking `kiwi` dying.
+                self.inner.silent_rank = Some(self.inner.ranks - 1);
+            }
+        }
+        self.inner.dispatch(request, landing)
+    }
+    fn poll(
+        &mut self,
+        wave: &mut RingWave,
+        sink: &mut dyn FnMut(usize, u32, RingFrame) -> Result<()>,
+    ) -> Result<Option<u8>> {
+        if let Some(dead) = self.die_on_wave {
+            if self.dispatched >= dead && wave.passes >= self.inner.ranks {
+                // Mirrors `SparkExperts::poll_wave` -> `finish_receive(Err)` -> `quiesce_connections()`:
+                // quiesce QPs without freeing pinned storage before returning the error.
+                self.quiesced.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("expert worker rank {} TCP control plane closed", self.inner.ranks - 1);
+            }
+        }
+        self.inner.poll(wave, sink)
+    }
+    fn timeout(&self) -> Duration { Duration::from_secs(5) }
+    fn abandon(&mut self) {
+        self.quiesced.fetch_add(1, Ordering::SeqCst);
+        self.inner.abandon();
+    }
+    fn cancel(&mut self) {
+        self.quiesced.fetch_add(1, Ordering::SeqCst);
+        self.inner.cancel();
+    }
+    fn retained_reply_slots(&self) -> Vec<usize> { self.inner.retained_reply_slots() }
+}
+
+fn guarded_ring_backend(ring: GuardedRing, slots: usize) -> (Native<GuardedRing>, Vec<u8>, Vec<u8>) {
+    let mut control = vec![0u8; Counter::words(slots) * LINE + LINE];
+    let mut pulls = vec![0u8; Pulls::bytes(slots) + PULL_STRIDE];
+    let words = Words { base: (control.as_mut_ptr() as usize).next_multiple_of(LINE), slots };
+    let pulls_at = Pulls { base: (pulls.as_mut_ptr() as usize).next_multiple_of(16) };
+    let ranks = ring.inner.ranks;
+    let row_bytes = ring.inner.row_bytes;
+    (
+        Native {
+            transport: ring,
+            reply_formats: cuteafd_core::spark_reply::SparkReplyFormats::default(),
+            reply_payloads: vec![0; slots],
+            prefill_rows: 0,
+            compressed_prefill_rows: 0,
+            mixed_decode_rows: 0,
+            timing: false,
+            arenas: Vec::new(),
+            words,
+            pulls: pulls_at,
+            slots,
+            ranks,
+            row_bytes,
+            landing: 0,
+            placed: true,
+            receiving: (0..ranks).map(|_| (0, Vec::new(), Vec::new())).collect(),
+            retained: VecDeque::new(),
+        },
+        control,
+        pulls,
+    )
+}
+
+/// #10928 regression: mid-prefill cancellation with `sent > landed` (waves 1..=2
+/// landed, waves 3..=4 stuck on a dead Spark rank) must quiesce QPs WITHOUT
+/// freeing CUDA-pinned storage (`cudaFreeHost`), clear pull descriptors, and
+/// promptly release `Counter::Arrived`/`Landed` to `sent`. Pinned storage may be
+/// freed ONLY after GPU streams finish draining and the link closes the channel.
+#[test]
+fn mid_prefill_cancel_quiesces_without_freeing_storage_before_wait_release() {
+    let (ranks, slots, rows, row_bytes) = (4usize, 2usize, 4usize, 16usize);
+    let mut ring = GuardedRing::new(ranks, slots, rows, row_bytes);
+    ring.die_on_wave = None;
+    let (quiesced, freed, drained) = (
+        ring.quiesced.clone(),
+        ring.pinned_storage_freed.clone(),
+        ring.gpu_streams_drained.clone(),
+    );
+    let (cancelled, abandoned) = (ring.inner.cancelled.clone(), ring.inner.abandoned.clone());
+    let healthy_before = cuteafd_transport::health::failure_reason().is_none();
+    let (mut backend, _control, _pulls) = guarded_ring_backend(ring, slots);
+    let (words, pulls) = (backend.words, backend.pulls);
+    // SAFETY: aligned descriptor inside the live test block.
+    let descriptor_count = |slot: usize, rank: usize| unsafe { std::ptr::read_volatile(pulls.at(slot, rank)) }.count;
+    let (jobs, inbox) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            let (result, highest) = run_worker(&mut backend, &inbox, Duration::from_secs(60), false);
+            let result = finish_worker(&mut backend, &inbox, result, highest);
+            (backend, result, highest)
+        });
+        // Land waves 1 and 2 cleanly (`sent=2, landed=2`), mimicking the healthy prefix of `#10928`.
+        let mut uses = [0u32; 2];
+        for seq in 1..=2u32 {
+            let slot = (seq as usize - 1) % slots;
+            jobs.send(Command::Wave(built_job(seq, slot, rows, &uses, vec![(slot, uses[slot])]))).unwrap();
+            uses[slot] += 1;
+            let started = Instant::now();
+            while !reached(words.load(Counter::Landed), seq) {
+                assert!(started.elapsed() < HANG, "healthy wave {seq} did not land");
+                std::thread::yield_now();
+            }
+            words.store(Counter::Consumed(slot), uses[slot]);
+        }
+        // Now simulate a silent/dead Spark on wave 3 and queue waves 3 & 4 (`sent=4, landed=2`),
+        // then cancel through `drain_unit_chains` as `UnitHooks::drop` does.
+        let mut stall_ring = GuardedRing::new(ranks, slots, rows, row_bytes);
+        stall_ring.inner.silent_rank = Some(3);
+        let (q2, f2, d2) = (
+            stall_ring.quiesced.clone(),
+            stall_ring.pinned_storage_freed.clone(),
+            stall_ring.gpu_streams_drained.clone(),
+        );
+        let (c2, a2) = (stall_ring.inner.cancelled.clone(), stall_ring.inner.abandoned.clone());
+        let (mut b2, _ctrl2, _pulls2) = guarded_ring_backend(stall_ring, slots);
+        let (w2, p2) = (b2.words, b2.pulls);
+        let desc2 = |slot: usize, rank: usize| unsafe { std::ptr::read_volatile(p2.at(slot, rank)) }.count;
+        let (jobs2, inbox2) = mpsc::channel();
+        let worker2 = scope.spawn(move || {
+            let (result, highest) = run_worker(&mut b2, &inbox2, Duration::from_secs(60), false);
+            let result = finish_worker(&mut b2, &inbox2, result, highest);
+            (b2, result, highest)
+        });
+        jobs2.send(Command::Wave(built_job(3, 0, rows, &[1, 1], vec![(0, 0)]))).unwrap();
+        jobs2.send(Command::Wave(built_job(4, 1, rows, &[1, 1], vec![(1, 0)]))).unwrap();
+        let started = Instant::now();
+        while !reached(w2.load(Counter::Arrived(0)), 3) {
+            assert!(started.elapsed() < HANG, "live ranks 0..3 never arrived on wave 3");
+            std::thread::yield_now();
+        }
+        assert_eq!(desc2(0, 0), 1, "rank 0 reply is published to pull descriptor before cancel");
+        assert!(!reached(w2.load(Counter::Landed), 3), "wave 3 must stay unlanded while rank 3 is dead");
+
+        let started = Instant::now();
+        drain_unit_chains(false, || send_release(Some(&jobs2)), std::iter::once_with(|| {
+            while !((0..ranks).all(|r| reached(w2.load(Counter::Arrived(r)), 4))
+                && reached(w2.load(Counter::Landed), 4))
+            {
+                ensure!(started.elapsed() < HANG, "cancelled Spark waits did not release promptly");
+                std::thread::yield_now();
+            }
+            assert!(q2.load(Ordering::SeqCst) >= 1, "cancel must quiesce QPs before releasing waits");
+            assert_eq!(desc2(0, 0), 0, "pull descriptors must clear before releasing waits");
+            assert!(!f2.load(Ordering::Acquire), "pinned storage must NOT be freed before GPU streams drain");
+            Ok(())
+        })).expect("cancelled chain drains promptly without cudaFreeHost deadlock");
+        assert!(started.elapsed() < HANG);
+        assert_eq!((c2.load(Ordering::SeqCst), a2.load(Ordering::SeqCst)), (1, 0));
+
+        // Only after GPU streams drain does closing/dropping the link free pinned storage.
+        d2.store(true, Ordering::Release);
+        drop(jobs2);
+        let (b2, res2, high2) = worker2.join().unwrap();
+        res2.expect("cancel finishes cleanly");
+        assert_eq!(high2, Some(4));
+        drop(b2);
+        assert!(f2.load(Ordering::Acquire), "pinned storage frees cleanly once streams have drained");
+
+        // Cleanly shut down the healthy prefix worker too.
+        assert_eq!(descriptor_count(0, 0), 1);
+        drained.store(true, Ordering::Release);
+        drop(jobs);
+        let (backend, res1, high1) = worker.join().unwrap();
+        res1.expect("healthy waves finish cleanly");
+        assert_eq!(high1, Some(2));
+        assert_eq!((quiesced.load(Ordering::SeqCst), cancelled.load(Ordering::SeqCst), abandoned.load(Ordering::SeqCst)), (0, 0, 0));
+        drop(backend);
+        assert!(freed.load(Ordering::Acquire));
+    });
+    if healthy_before {
+        assert!(cuteafd_transport::health::failure_reason().is_none(), "cancel must not poison global health");
+    }
+}
+
+/// #10928 regression: when a Spark rank dies mid-prefill (`sent=4, landed=2`),
+/// the transport `poll` error quiesces QPs without freeing pinned storage,
+/// `finish_worker` records process-terminal health and clears pull descriptors,
+/// and immediately writes `Counter::Arrived`/`Landed` = `sent` so blocked GPU
+/// streams unblock and drain within milliseconds instead of stalling 60 s + aborting.
+#[test]
+fn mid_prefill_spark_death_quiesces_records_health_and_releases_waits() {
+    const CHILD: &str = "CUTEAFD_SPARK_DEATH_MID_PREFILL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "shared::spark_waves::tests::mid_prefill_spark_death_quiesces_records_health_and_releases_waits",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "isolated Spark-death test failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let (ranks, slots, rows, row_bytes) = (4usize, 2usize, 4usize, 16usize);
+    let mut ring = GuardedRing::new(ranks, slots, rows, row_bytes);
+    ring.die_on_wave = Some(3);
+    let (quiesced, freed, drained) = (
+        ring.quiesced.clone(),
+        ring.pinned_storage_freed.clone(),
+        ring.gpu_streams_drained.clone(),
+    );
+    let (cancelled, abandoned) = (ring.inner.cancelled.clone(), ring.inner.abandoned.clone());
+    let (mut backend, _control, _pulls) = guarded_ring_backend(ring, slots);
+    let (words, pulls) = (backend.words, backend.pulls);
+    let descriptor_count = |slot: usize, rank: usize| unsafe { std::ptr::read_volatile(pulls.at(slot, rank)) }.count;
+    let (jobs, inbox) = mpsc::channel();
+
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            let (result, highest) = run_worker(&mut backend, &inbox, Duration::from_secs(60), false);
+            let result = finish_worker(&mut backend, &inbox, result, highest);
+            (backend, result, highest)
+        });
+        let mut uses = [0u32; 2];
+        // Waves 1..=2 succeed (`landed=2`).
+        for seq in 1..=2u32 {
+            let slot = (seq as usize - 1) % slots;
+            jobs.send(Command::Wave(built_job(seq, slot, rows, &uses, vec![(slot, uses[slot])]))).unwrap();
+            uses[slot] += 1;
+            let started = Instant::now();
+            while !reached(words.load(Counter::Landed), seq) {
+                assert!(started.elapsed() < HANG, "wave {seq} did not land");
+                std::thread::yield_now();
+            }
+            words.store(Counter::Consumed(slot), uses[slot]);
+        }
+        // Waves 3..=4 are in flight when rank 3 dies (`sent=4, landed=2`).
+        for seq in 3..=4u32 {
+            let slot = (seq as usize - 1) % slots;
+            jobs.send(Command::Wave(built_job(seq, slot, rows, &uses, vec![(slot, uses[slot])]))).unwrap();
+            uses[slot] += 1;
+        }
+
+        // Wait for `finish_worker` to release all GPU waits up through wave 4 without deadlocking.
+        let started = Instant::now();
+        while !((0..ranks).all(|r| reached(words.load(Counter::Arrived(r)), 4))
+            && reached(words.load(Counter::Landed), 4))
+        {
+            assert!(started.elapsed() < HANG, "dead Spark wave waits never released");
+            std::thread::yield_now();
+        }
+        assert!(quiesced.load(Ordering::SeqCst) >= 1, "poll/abandon must quiesce QPs");
+        assert_eq!(descriptor_count(0, 0), 0, "pull descriptors must clear before waits release");
+        assert!(!freed.load(Ordering::Acquire), "pinned storage must stay live until GPU streams drain");
+        let reason = cuteafd_transport::health::failure_reason().expect("Spark death must record process health failure");
+        assert!(reason.contains("TCP control plane closed"), "unexpected health reason: {reason}");
+
+        // GPU streams have now drained; closing the channel joins the worker and frees storage safely.
+        drained.store(true, Ordering::Release);
+        drop(jobs);
+        let (backend, result, highest) = worker.join().unwrap();
+        let err = result.unwrap_err();
+        assert!(format!("{err:#}").contains("TCP control plane closed"), "{err:#}");
+        assert!(matches!(highest, Some(3 | 4)), "unexpected highest: {highest:?}");
+        assert_eq!(cancelled.load(Ordering::SeqCst), 0);
+        assert_eq!(abandoned.load(Ordering::SeqCst), 1);
+        drop(backend);
+        assert!(freed.load(Ordering::Acquire), "storage frees cleanly after streams drain");
+    });
+}
+
+/// Control test: normal healthy multi-wave prefill lands every wave in order
+/// with zero quiesces, zero cancels/abandons, and clean health.
+#[test]
+fn healthy_multi_wave_prefill_lands_in_order_without_quiesce_or_health_fault() {
+    let (ranks, slots, rows, row_bytes) = (4usize, 2usize, 4usize, 16usize);
+    let ring = GuardedRing::new(ranks, slots, rows, row_bytes);
+    let (quiesced, freed, drained) = (
+        ring.quiesced.clone(),
+        ring.pinned_storage_freed.clone(),
+        ring.gpu_streams_drained.clone(),
+    );
+    let (cancelled, abandoned) = (ring.inner.cancelled.clone(), ring.inner.abandoned.clone());
+    let healthy_before = cuteafd_transport::health::failure_reason().is_none();
+    let (mut backend, _control, _pulls) = guarded_ring_backend(ring, slots);
+    let words = backend.words;
+    let (jobs, inbox) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            let (result, highest) = run_worker(&mut backend, &inbox, HANG, false);
+            let result = finish_worker(&mut backend, &inbox, result, highest);
+            (backend, result, highest)
+        });
+        let mut uses = [0u32; 2];
+        for seq in 1..=6u32 {
+            let slot = (seq as usize - 1) % slots;
+            jobs.send(Command::Wave(built_job(seq, slot, rows, &uses, vec![(slot, uses[slot])]))).unwrap();
+            uses[slot] += 1;
+            let started = Instant::now();
+            while !reached(words.load(Counter::Landed), seq) {
+                assert!(started.elapsed() < HANG, "healthy wave {seq} did not land");
+                std::thread::yield_now();
+            }
+            for rank in 0..ranks {
+                assert!(reached(words.load(Counter::Arrived(rank)), seq), "rank {rank} missing wave {seq}");
+            }
+            words.store(Counter::Consumed(slot), uses[slot]);
+        }
+        drained.store(true, Ordering::Release);
+        drop(jobs);
+        let (backend, result, highest) = worker.join().unwrap();
+        result.expect("healthy prefill must complete without error");
+        assert_eq!(highest, Some(6));
+        assert_eq!(
+            (quiesced.load(Ordering::SeqCst), cancelled.load(Ordering::SeqCst), abandoned.load(Ordering::SeqCst)),
+            (0, 0, 0)
+        );
+        drop(backend);
+        assert!(freed.load(Ordering::Acquire));
+    });
+    if healthy_before {
+        assert!(cuteafd_transport::health::failure_reason().is_none());
+    }
+}

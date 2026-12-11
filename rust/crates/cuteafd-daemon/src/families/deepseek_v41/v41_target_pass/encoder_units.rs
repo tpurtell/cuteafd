@@ -420,8 +420,12 @@ impl<'a> AsyncPrefillHooks for UnitHooks<'_, '_, '_, 'a> {
         // H2D copies may still read this pass's pinned staging (positions,
         // destinations, Engram rows), which this unit now rewrites. Drain
         // here, k - 1 units later, where that work has normally finished.
+        // Check health before and during the drain so a terminal Spark or
+        // RemoteArena fault unwinds straight into `UnitHooks::drop` (which
+        // releases Spark waits and runs an unconditional drain).
+        crate::shared::spark_waves::healthy()?;
         let slot = &self.slots[unit.slot];
-        slot.pass.drain_chain()?;
+        slot.pass.drain_chain_checked()?;
         crate::shared::spark_waves::healthy()?;
         let chain = slot.pass.unit_chain()?;
         chain.scope(self.begin_unit_inner(unit)).await
@@ -476,7 +480,7 @@ impl<'a> AsyncPrefillHooks for UnitHooks<'_, '_, '_, 'a> {
         // decoder replay reads the cache; a failure releases the request.
         crate::shared::spark_waves::healthy()?;
         let slot = &mut self.slots[unit.slot];
-        if slot.pass.resources.lane.captures_routes() { slot.pass.drain_chain()?; }
+        if slot.pass.resources.lane.captures_routes() { slot.pass.drain_chain_checked()?; }
         slot.pass.resources.lane.drain_route_ring()?;
         self.commit_unit_inner(unit).await
     }
@@ -574,8 +578,10 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         };
         run_prefill_units_async(&mut hooks, &units, waves).await?;
         // Every unit's chained work completes before the decoder replay (or a
-        // caller) reads what the units published.
-        for slot in &hooks.slots { slot.pass.drain_chain()?; }
+        // caller) reads what the units published. A terminal transport/RemoteArena
+        // fault breaks out into `UnitHooks::drop` to release Spark waits and
+        // finish an unconditional drain.
+        for slot in &hooks.slots { slot.pass.drain_chain_checked()?; }
         crate::shared::spark_waves::healthy()?;
         hooks.complete = true;
         // Non-unit work (replay, continuation, scoring) runs at rows from 0.
@@ -610,6 +616,44 @@ mod tests {
             let inner = source.split("async unsafe fn execute_encoder_units_inner").nth(1).unwrap();
             let complete = inner.find("hooks.complete = true;").unwrap_or_else(|| panic!("{name}: completion is marked"));
             assert!(complete > inner.find("healthy()?;").unwrap(), "{name}: complete only after the drains and health check");
+        }
+    }
+
+    /// #10928: pre-drop unit drains (`begin_unit`, `commit_unit`, final `execute_encoder_units_inner`)
+    /// and verification pass drains must poll `spark_waves::healthy` (`drain_chain_checked`) so a
+    /// mid-prefill Spark kill unwinds immediately instead of stalling 60 s before `release_waits()`,
+    /// while `UnitHooks::drop` and verification error unwinds always release waits and finish an
+    /// unconditional `drain_chain()`.
+    #[test]
+    fn pre_drop_drains_check_spark_health_and_unwind_to_unconditional_drain() {
+        for (name, source) in [
+            ("one RTX", include_str!("encoder_units.rs")),
+            ("distributed", include_str!("distributed/encoder_units.rs")),
+        ] {
+            let source = source.split("#[cfg(test)]\nmod tests {").next().unwrap();
+            let begin = source.split("fn begin_unit(").nth(1).unwrap().split("fn attention(").next().unwrap();
+            let health_pos = begin.find("spark_waves::healthy()?;")
+                .unwrap_or_else(|| panic!("{name}: begin_unit must check spark_waves::healthy()"));
+            let drain_pos = begin.find("drain_chain_checked()?;")
+                .unwrap_or_else(|| panic!("{name}: begin_unit must use drain_chain_checked()"));
+            assert!(health_pos < drain_pos, "{name}: begin_unit must check health before draining");
+            assert!(!begin.contains("drain_chain()"), "{name}: begin_unit must not call unchecked drain_chain()");
+
+            let inner = source.split("async unsafe fn execute_encoder_units_inner").nth(1).unwrap();
+            assert!(inner.contains("drain_chain_checked()?;"), "{name}: final unit drain must be checked");
+            assert!(!inner.contains("drain_chain()"), "{name}: final unit drain must not stall unchecked");
+        }
+
+        for (name, source, split_at) in [
+            ("one RTX target_pass", include_str!("../v41_target_pass.rs"), "#[cfg(test)]\nmod tests {"),
+            ("distributed target_pass", include_str!("distributed.rs"), "#[cfg(test)]\n#[path = \"distributed_tests.rs\"]"),
+        ] {
+            let source = source.split(split_at).next().unwrap();
+            let section = source.split("let drained = match self.drain_chain_checked()").nth(1)
+                .unwrap_or_else(|| panic!("{name}: verification drain must use drain_chain_checked()"));
+            let block = section.split("let result = result.and(drained)").next().unwrap();
+            assert!(block.contains("release_waits()"), "{name}: verification drain error must release waits first:\n{block}");
+            assert!(block.contains("self.drain_chain().and(Err(error))"), "{name}: verification drain error must finish unconditional drain:\n{block}");
         }
     }
 

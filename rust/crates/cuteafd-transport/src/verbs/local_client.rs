@@ -7,6 +7,11 @@ pub(crate) struct LocalTp4Client {
     config: TcpTransportConfig,
     execution_lane: u32,
     sessions: Vec<Option<VerbsHostProtocolV2PersistentClientSession>>,
+    /// Sessions whose QPs were quiesced (`ibv_destroy_qp`) and TCP write halves shut
+    /// down while GPU streams may still wait on `spark_waves` counters (`Landed`/`Arrived`).
+    /// Kept alive without dropping (avoiding `cudaFreeHost` device synchronization
+    /// deadlock) until GPU streams drain and `reset()` (`reset_drained()`) or `Drop` runs.
+    quiesced: Vec<VerbsHostProtocolV2PersistentClientSession>,
     /// Bootstrap seals survive a QP reconnect and are never queried per request.
     expert_grouping: Vec<Option<crate::worker_selection::InstalledExpertGrouping>>,
     /// Retired control streams awaiting the worker's ring-release EOF, with
@@ -50,6 +55,7 @@ impl LocalTp4Client {
             config,
             execution_lane,
             sessions: (0..world).map(|_| None).collect(),
+            quiesced: Vec::new(),
             expert_grouping: vec![None; world],
             retired: Vec::new(),
             retirement_error: None,
@@ -93,8 +99,8 @@ impl LocalTp4Client {
     pub(crate) fn open_waves(&self) -> usize { self.waves.len() }
 
     pub(crate) fn allocation_census(&self) -> TransportAllocationCensus {
-        if !self.waves.is_empty() || self.pending.iter().any(|pending| !pending.is_empty()) {
-            return TransportAllocationCensus::unavailable("sessions", "transport has waves in flight");
+        if !self.waves.is_empty() || !self.quiesced.is_empty() || self.pending.iter().any(|pending| !pending.is_empty()) {
+            return TransportAllocationCensus::unavailable("sessions", "transport has waves in flight or quiesced sessions");
         }
         let mut census = TransportAllocationCensus::default();
         for (rank, session) in self.sessions.iter().enumerate() {
@@ -133,6 +139,7 @@ impl LocalTp4Client {
     /// [`Self::installed_grouping`] afterwards without a wave having to open a
     /// session first, and the waves that follow reuse these sessions.
     pub(crate) fn bootstrap(&mut self, shape: &crate::SparkSessionShape) -> Result<()> {
+        self.quiesced.clear();
         for rank in 0..self.peers.len() {
             if self.sessions[rank].is_none() {
                 self.drain_retired()?;
@@ -186,7 +193,11 @@ impl LocalTp4Client {
     fn retire_session(&mut self, rank: usize) -> Result<()> {
         if let Some(session) = self.sessions[rank].take() {
             let stream = session._stream.try_clone()?;
-            stream.shutdown(std::net::Shutdown::Write)?;
+            if let Err(error) = stream.shutdown(std::net::Shutdown::Write) {
+                if error.kind() != std::io::ErrorKind::NotConnected {
+                    return Err(error.into());
+                }
+            }
             drop(session);
             self.retired.push((stream, self.peers[rank]));
         }
@@ -265,6 +276,58 @@ impl LocalTp4Client {
     pub(crate) fn retained_reply_slots(&self) -> Vec<usize> {
         self.sessions.iter().map(|s| s.as_ref().map_or(0, |s| s.retained_reply_slots())).collect()
     }
+    /// Stops every active QP (`ibv_destroy_qp`) and signals peer EOF on the TCP
+    /// control sockets without dropping sessions or calling `cudaFreeHost`. Safe to
+    /// call from `spark_waves`'s worker thread while GPU streams are still blocked
+    /// on `cuStreamWaitValue32(Counter::Landed/Arrived)`: freeing pinned endpoint
+    /// buffers before those waits are released deadlocks against the CUDA driver's
+    /// implicit stream synchronization. Deferred sessions are freed once streams
+    /// drain (`reset_drained()` / `reset()` / `Drop`).
+    pub(crate) fn quiesce(&mut self) {
+        if self.terminal_owner.is_some() {
+            // submit's terminal path first quiesces every QP, then drains
+            // compute/uploads; resetting here would release queued owners.
+            self.terminal_failed = true;
+            return;
+        }
+        // Drop queued wave payloads while `sessions` are still alive so recycled
+        // pinned frames return to each session's channel and registered frames keep
+        // `Arc<NativeRdmaEndpoint>` alive (zero `cudaFreeHost`).
+        self.waves.clear();
+        self.egress_slot = 0;
+        for pending in &mut self.pending {
+            pending.clear();
+        }
+        for rank in 0..self.sessions.len() {
+            if let Some(session) = self.sessions[rank].take() {
+                if let Err(error) = session.endpoint.terminal_quiesce() {
+                    crate::health::record_failure(format!("expert QP quiesce failed: {error:#}"));
+                    // Keep MRs and pinned buffers live if QP destroy failed.
+                    std::mem::forget(session);
+                    continue;
+                }
+                match session._stream.try_clone() {
+                    Ok(stream) => {
+                        if let Err(error) = stream.shutdown(std::net::Shutdown::Write) {
+                            if error.kind() != std::io::ErrorKind::NotConnected {
+                                crate::health::record_failure(format!(
+                                    "expert session teardown failed: {error:#}"
+                                ));
+                            }
+                        }
+                        self.retired.push((stream, self.peers[rank]));
+                    }
+                    Err(error) => {
+                        crate::health::record_failure(format!(
+                            "expert session teardown failed: {error:#}"
+                        ));
+                    }
+                }
+                self.quiesced.push(session);
+            }
+        }
+    }
+
     pub(crate) fn reset(&mut self) {
         if self.terminal_owner.is_some() {
             // submit's terminal path first quiesces every QP, then drains
@@ -281,6 +344,8 @@ impl LocalTp4Client {
         for pending in &mut self.pending {
             pending.clear();
         }
+        // Release any previously quiesced sessions now that GPU streams have drained.
+        self.quiesced.clear();
         for rank in 0..self.sessions.len() {
             if let Err(error) = self.retire_session(rank) {
                 crate::health::record_failure(format!("expert session teardown failed: {error:#}"));
@@ -303,7 +368,7 @@ impl LocalTp4Client {
         let result = self.post(request, landing);
         if let Err(error) = &result {
             crate::health::record_failure(format!("expert dispatch failed: {error:#}"));
-            self.reset();
+            self.quiesce();
         }
         result
     }
@@ -326,6 +391,7 @@ impl LocalTp4Client {
                 self.retire_session(rank)?;
             }
             if self.sessions[rank].is_none() {
+                self.quiesced.clear();
                 self.drain_retired()?;
                 self.open_session(rank, &crate::SparkSessionShape::from_request(request)?, self.landing[rank], true)?;
             }
@@ -364,7 +430,7 @@ impl LocalTp4Client {
         // return to the session pool only after the owner releases them.
         // Each wave's deadline counts from when it becomes the oldest, so a
         // queued wave is not charged for the waves ahead of it.
-        self.waves.push_back(OpenWave { chunks: rx, done, deadline: None, polls: 0 });
+        self.waves.push_back(OpenWave { chunks: rx, done, deadline: None, next_liveness: None, polls: 0 });
         self.egress_slot = (self.egress_slot + 1) % self.max_waves;
         Ok(())
     }
@@ -422,14 +488,18 @@ impl LocalTp4Client {
         F: FnMut(VerbsHostProtocolV2ResponseChunk) -> Result<()>,
     {
         let timeout = self.config.timeout;
-        let wave = self.waves.front_mut().context("local TP4 has no pending request")?;
-        // The deadline (seconds) is checked on every 64th poll: a busy poller
-        // must not spend its time reading the clock.
-        wave.polls = wave.polls.wrapping_add(1);
-        if wave.deadline.is_none() || wave.polls % 64 == 0 {
-            let now = Instant::now();
-            let deadline = *wave.deadline.get_or_insert(now + timeout);
-            anyhow::ensure!(now < deadline, "local TP4 response deadline expired");
+        let mut check_liveness = false;
+        {
+            let wave = self.waves.front_mut().context("local TP4 has no pending request")?;
+            // The deadline (seconds) is checked on every 64th poll: a busy poller
+            // must not spend its time reading the clock.
+            wave.polls = wave.polls.wrapping_add(1);
+            if wave.deadline.is_none() || wave.polls % 64 == 0 {
+                let now = Instant::now();
+                let deadline = *wave.deadline.get_or_insert(now + timeout);
+                anyhow::ensure!(now < deadline, "local TP4 response deadline expired");
+                check_liveness = due_for_peer_liveness(&mut wave.next_liveness, now);
+            }
         }
         for rank in 0..self.peers.len() {
             if !self.pending[rank].is_empty() {
@@ -454,7 +524,23 @@ impl LocalTp4Client {
                 Err(error) => return Err(error).context("local TP4 completion missing"),
             }
         }
-        if !wave.done.is_empty() { return Ok(false); }
+        if !wave.done.is_empty() {
+            if check_liveness {
+                // On RoCEv2, an idle receive QP produces no CQE if the remote Spark dies
+                // after ACKing our request SEND. Checking the persistent TCP control
+                // socket for EOF/RST detects dead peers in ~10 ms instead of waiting out
+                // the 120 s response deadline (zero syscalls on fast healthy decode waves).
+                for rank in 0..self.peers.len() {
+                    if !self.pending[rank].is_empty() {
+                        self.sessions[rank]
+                            .as_ref()
+                            .context("local TP4 session missing")?
+                            .ensure_peer_alive(rank)?;
+                    }
+                }
+            }
+            return Ok(false);
+        }
         let mut wave = self.waves.pop_front().expect("front wave present");
         // Final validation and completion publication happen synchronously in
         // accept_chunk_response_frame before it removes a pending request, so
@@ -464,11 +550,29 @@ impl LocalTp4Client {
     }
 }
 
+/// Grace and cadence for client-side TCP control-plane peer-death checks while
+/// polling a pending wave: fast decode waves (< 10 ms) execute zero syscalls,
+/// while a killed Spark whose RDMA SEND already ACKed is detected in ~10 ms
+/// instead of waiting for the 120 s response timeout.
+const PEER_LIVENESS_GRACE: Duration = Duration::from_millis(10);
+const PEER_LIVENESS_INTERVAL: Duration = Duration::from_millis(10);
+
+fn due_for_peer_liveness(next: &mut Option<Instant>, now: Instant) -> bool {
+    let scheduled = next.get_or_insert(now + PEER_LIVENESS_GRACE);
+    if now >= *scheduled {
+        *scheduled = now + PEER_LIVENESS_INTERVAL;
+        true
+    } else {
+        false
+    }
+}
+
 /// One dispatched wave's response chunks and per-rank completions.
 struct OpenWave {
     chunks: tokio::sync::mpsc::UnboundedReceiver<VerbsHostProtocolV2ResponseChunk>,
     done: Vec<tokio::sync::oneshot::Receiver<Result<VerbsHostProtocolV2ResponseStreamStats>>>,
     deadline: Option<Instant>,
+    next_liveness: Option<Instant>,
     /// Polls of this wave while it is the oldest (paces the deadline check).
     polls: u32,
 }
@@ -496,6 +600,12 @@ impl Drop for LocalTp4Client {
                 std::mem::forget(std::mem::take(&mut self.waves));
                 std::mem::forget(self.egress.take());
                 tracing::error!(%error,"retaining terminal Spark client owners");
+            }
+        } else if !self.terminal_owned() {
+            // Drop queued wave payloads before sessions unregister their receive rings.
+            self.waves.clear();
+            for pending in &mut self.pending {
+                pending.clear();
             }
         }
     }
@@ -577,6 +687,65 @@ mod tests {
     use super::*;
     /// Scratch allocated by these tests; absent from every non-test build.
     const TEST: cuteafd_ffi::memory_ledger::Tag = cuteafd_ffi::memory_ledger::Tag::workspace("test/scratch");
+
+    #[test]
+    fn peer_liveness_cadence_skips_fast_waves_and_ticks_after_grace() {
+        let mut next = None;
+        let t0 = Instant::now();
+        // Fast decode waves (< 10 ms) execute zero liveness syscalls.
+        assert!(!due_for_peer_liveness(&mut next, t0));
+        assert!(!due_for_peer_liveness(&mut next, t0 + Duration::from_millis(5)));
+        assert!(!due_for_peer_liveness(&mut next, t0 + Duration::from_millis(9)));
+        // Once the grace period elapses, liveness checks fire every 10 ms.
+        let t1 = t0 + PEER_LIVENESS_GRACE;
+        assert!(due_for_peer_liveness(&mut next, t1));
+        assert!(!due_for_peer_liveness(&mut next, t1 + Duration::from_millis(9)));
+        assert!(due_for_peer_liveness(&mut next, t1 + PEER_LIVENESS_INTERVAL));
+    }
+
+    #[test]
+    fn control_plane_liveness_detects_closed_peer_and_accepts_live_peer() -> Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let client = TcpStream::connect(listener.local_addr()?)?;
+        let (server, _) = listener.accept()?;
+        assert!(!verbs_host_control_plane_closed(&client)?, "open peer must report alive");
+        drop(server);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !verbs_host_control_plane_closed(&client)? {
+            anyhow::ensure!(Instant::now() < deadline, "peer close was not detected on TCP control socket");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quiesce_preserves_terminal_ownership_and_avoids_reset_in_dispatch_error() -> Result<()> {
+        let peers = vec!["127.0.0.1:19455".parse()?];
+        let mut terminal = LocalTp4Client::new_ranks(peers.clone(), TcpTransportConfig::default(), 0);
+        terminal.enable_terminal_ownership()?;
+        terminal.quiesce();
+        assert!(terminal.terminal_failed, "terminal quiesce must mark terminal_failed without resetting storage");
+        assert!(terminal.quiesced.is_empty());
+
+        let mut non_terminal = LocalTp4Client::new_ranks(peers, TcpTransportConfig::default(), 0);
+        non_terminal.egress_slot = 2;
+        non_terminal.quiesce();
+        assert_eq!(non_terminal.egress_slot, 0);
+        assert!(non_terminal.waves.is_empty());
+        assert!(non_terminal.quiesced.is_empty());
+
+        // Static contract: `dispatch` error path must call `quiesce()` (never `reset()` / `cudaFreeHost`)
+        // so an error while an earlier wave's GPU wait is in flight cannot deadlock `spark_waves`.
+        let source = include_str!("local_client.rs").split("#[cfg(test)]\nmod terminal_tests {").next().unwrap();
+        let dispatch = source.split("pub(crate) fn dispatch(").nth(1).unwrap().split("\n    fn post(").next().unwrap();
+        assert!(dispatch.contains("self.quiesce();"), "dispatch error must quiesce without cudaFreeHost:\n{dispatch}");
+        assert!(!dispatch.contains("self.reset()"), "dispatch error must not call self.reset():\n{dispatch}");
+        let quiesce = source.split("pub(crate) fn quiesce(&mut self)").nth(1).unwrap().split("pub(crate) fn reset(&mut self)").next().unwrap();
+        assert!(quiesce.contains("terminal_quiesce()"), "quiesce must stop QPs via ibv_destroy_qp");
+        assert!(quiesce.contains("self.quiesced.push(session)"), "quiesce must defer session drop until after GPU drain");
+        assert!(!quiesce.contains("retire_session"), "quiesce must not drop sessions synchronously");
+        Ok(())
+    }
 
     #[test]
     fn independent_local_transports_do_not_collide_on_one_decode_owner() -> Result<()> {
@@ -817,7 +986,7 @@ mod tests {
         let mut unbound = LocalTp4Client::new_ranks(vec![peer], TcpTransportConfig::default(), 0);
         let (_sender, chunks) = tokio::sync::mpsc::unbounded_channel();
         let (_done, completed) = tokio::sync::oneshot::channel();
-        unbound.waves.push_back(OpenWave { chunks, done: vec![completed], deadline: None, polls: 0 });
+        unbound.waves.push_back(OpenWave { chunks, done: vec![completed], deadline: None, next_liveness: None, polls: 0 });
         assert!(unbound.bind_model_endpoint(2).is_err());
         assert!(unbound.model_endpoint.is_none());
         Ok(())
@@ -851,7 +1020,7 @@ mod tests {
         for _ in 0..2 {
             let (chunks, receiver) = tokio::sync::mpsc::unbounded_channel();
             let (done, completed) = tokio::sync::oneshot::channel();
-            client.waves.push_back(OpenWave { chunks: receiver, done: vec![completed], deadline: None, polls: 0 });
+            client.waves.push_back(OpenWave { chunks: receiver, done: vec![completed], deadline: None, next_liveness: None, polls: 0 });
             senders.push((chunks, done));
         }
         assert_eq!(client.open_waves(), 2);
@@ -881,7 +1050,7 @@ mod tests {
         }, 0);
         let (_sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let (_completion, completed) = tokio::sync::oneshot::channel();
-        client.waves.push_back(OpenWave { chunks: receiver, done: vec![completed], deadline: Some(Instant::now()), polls: 0 });
+        client.waves.push_back(OpenWave { chunks: receiver, done: vec![completed], deadline: Some(Instant::now()), next_liveness: None, polls: 0 });
         client.reset();
         assert_eq!(client.peers, peers);
         assert_eq!(client.sessions.len(), 2);

@@ -312,7 +312,8 @@ impl<'a> AsyncPrefillHooks for UnitHooks<'_, '_, '_, 'a> {
     async fn begin_unit(&mut self, unit: &Unit) -> Result<()> {
         // As on one RTX: the slot's previous unit committed without a host
         // drain; drain before this unit rewrites the pass's pinned staging.
-        if self.slots[unit.slot].pass.chain.is_some() { self.slots[unit.slot].pass.drain_chain()?; }
+        crate::shared::spark_waves::healthy()?;
+        if self.slots[unit.slot].pass.chain.is_some() { self.slots[unit.slot].pass.drain_chain_checked()?; }
         crate::shared::spark_waves::healthy()?;
         let chain = unit_chain(self.slots[unit.slot].pass)?;
         scoped(chain, self.begin_unit_inner(unit)).await
@@ -324,7 +325,7 @@ impl<'a> AsyncPrefillHooks for UnitHooks<'_, '_, '_, 'a> {
         crate::shared::spark_waves::healthy()?;
         let Some(chain) = unit_chain(self.slots[unit.slot].pass)? else {
             // Host-ordered TP2 peer transfers keep the established host order.
-            if self.slots[unit.slot].pass.chain.is_some() { self.slots[unit.slot].pass.drain_chain()?; }
+            if self.slots[unit.slot].pass.chain.is_some() { self.slots[unit.slot].pass.drain_chain_checked()?; }
             return self.attention_inner(layer, unit).await;
         };
         let event = self.previous_publication(unit, layer);
@@ -351,7 +352,7 @@ impl<'a> AsyncPrefillHooks for UnitHooks<'_, '_, '_, 'a> {
         // boundary source publication chain behind the unit's last layer.
         crate::shared::spark_waves::healthy()?;
         let Some(chain) = unit_chain(self.slots[unit.slot].pass)? else {
-            if self.slots[unit.slot].pass.chain.is_some() { self.slots[unit.slot].pass.drain_chain()?; }
+            if self.slots[unit.slot].pass.chain.is_some() { self.slots[unit.slot].pass.drain_chain_checked()?; }
             return self.end_unit_inner(unit).await;
         };
         let boundary = super::super::encoder_units::BOUNDARY;
@@ -372,7 +373,7 @@ impl<'a> AsyncPrefillHooks for UnitHooks<'_, '_, '_, 'a> {
         // As on one RTX: a unit captured with routes drains before its ring
         // is read, and the ring is drained before the unit commits.
         if pass.chain.is_some() && (pass.resources.capture_routes || unit_chain(pass)?.is_none()) {
-            pass.drain_chain()?;
+            pass.drain_chain_checked()?;
         }
         pass.drain_route_rings()?;
         self.commit_unit_inner(unit).await
@@ -440,7 +441,9 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
         };
         run_prefill_units_async(&mut hooks, &units, waves).await?;
         // Every unit's chained work completes before the decoder replay reads it.
-        for slot in &hooks.slots { if slot.pass.chain.is_some() { slot.pass.drain_chain()?; } }
+        // A terminal transport/RemoteArena fault breaks out into `UnitHooks::drop`
+        // to release Spark waits and finish an unconditional drain.
+        for slot in &hooks.slots { if slot.pass.chain.is_some() { slot.pass.drain_chain_checked()?; } }
         crate::shared::spark_waves::healthy()?;
         hooks.complete = true;
         // Non-unit work (replay, continuation, scoring) runs at rows from 0.
