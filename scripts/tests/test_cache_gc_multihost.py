@@ -8554,10 +8554,10 @@ def test_quote_adjacent_paths_container_host_roots_scratch_hardening_and_unresol
     assert 'decoytok' not in t_cd1, t_cd1
     assert any(f['reason'] == 'unresolved_relative' and f['script'] == './hw_decoy.sh' for f in f_cd1), f_cd1
 
-    # Inline `${WT:-sub}` default expansion + recovery after unresolved `cd` both work cleanly!
+    # Recovery after an unresolved `cd`, with `${WT:-default}` resolved to the known WT (#606).
     cd_ok = work_dir / 'cd_ok.sh'
     cd_ok.write_text(
-        f'#!/usr/bin/env bash\ncd "$UNKNOWN_DIR"\ncd {work_dir}/${{WT:-sub}}\nbash ./hw_real.sh\n',
+        f'#!/usr/bin/env bash\ncd "$UNKNOWN_DIR"\nWT={sub_dir}\ncd "${{WT:-{work_dir}}}"\nbash ./hw_real.sh\n',
         encoding='utf-8',
     )
     t_cd2, _p_cd2, f_cd2 = mh._extract_wip_tokens_and_paths_from_job(f'bash {cd_ok}', str(work_dir), base_roots)
@@ -8653,6 +8653,7 @@ def test_remote_job_multi_host_scope_and_unreachable_pending_reporting(cluster):
     assert str(agent.real(k_untagged)) in {c['target'] for c in by_host_n3['kakapo']['candidates']}
 
 
+
 # --------------------------------------------------------------------------- #
 # #606: follow-ups to review #1915 (index race, fail-closed noise, missed shapes, linear heredocs)
 # --------------------------------------------------------------------------- #
@@ -8742,3 +8743,398 @@ def test_clean_tracked_check_is_read_only_on_the_git_index(tmp_path):
     assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
     assert clean2 is not None and 'run.sh' not in clean2
     assert not marker.exists() and not info_marker.exists()
+
+
+def test_python_interpreters_in_variables_and_wrappers_are_not_parsed_as_shell(tmp_path):
+    """#606 item 2a: `"$PY" -m pytest` and a variable assigned a python path run test modules,
+    which are not wrapper scripts; Python scripts are read as Python (string literals only), so
+    code like `any(helper.py` is never a ref (a test module behind a shell function wrapper is
+    scanned that way too)."""
+    state = tmp_path / 'state'
+    wd = state / 'work/data/k606'
+    (wd / 'scripts/tests').mkdir(parents=True)
+    roots = (Path(os.path.realpath(state)),)
+    wd = Path(os.path.realpath(wd))
+    (wd / 'scripts/tests/test_x.py').write_text(
+        'import helper\nassert any(helper.py for x in y)\nopen((release-common.sh))\n', encoding='utf-8',
+    )
+    hw = wd / 'hw.sh'
+    hw.write_text('docker exec cuteafd-coordinator-wip-py606 true\n', encoding='utf-8')
+    (wd / 'tool.py').write_text(
+        'import subprocess\n'
+        'if any(helper.py):\n'
+        f"    subprocess.run(['bash', '{hw}'])\n"
+        "exec(open(__file__.replace('tool.py', 'other_check.py')).read())\n"
+        "name = f'{head}.py'\n",
+        encoding='utf-8',
+    )
+    kit = wd / 'kit.sh'
+    kit.write_text(
+        '#!/usr/bin/env bash\n'
+        'PY=/opt/venv/bin/python3\n'
+        'run() { local label=$1; shift; "$@"; }\n'
+        '"$PY" -m pytest -q scripts/tests/test_x.py\n'
+        'run unit "$PY" -m pytest scripts/tests/test_x.py\n'
+        '"$GATE_PY" -m pytest scripts/tests/test_x.py\n'
+        'PYBIN="${PYBIN:-python3}"\n'
+        '$PYBIN -u -m pytest scripts/tests/test_x.py\n'
+        '"$PY" tool.py\n',
+        encoding='utf-8',
+    )
+    t, _p, f = mh._extract_wip_tokens_and_paths_from_job(f'bash {kit}', str(wd), roots, tracked_files_cache={})
+    assert f == [], f
+    assert 'py606' in t, t  # tool.py was read as Python and its subprocess target followed
+    # A python path literal with a separator that does not exist still fails closed.
+    (wd / 'tool2.py').write_text("import subprocess\nsubprocess.run(['bash', 'kits/gone.sh'])\n", encoding='utf-8')
+    _t, _p, f2 = mh._extract_wip_tokens_and_paths_from_job('python3 tool2.py', str(wd), roots, tracked_files_cache={})
+    assert [x['reason'] for x in f2] == ['missing'] and x_endswith(f2[0]['script'], 'kits/gone.sh'), f2
+    # A wrapper script in front of a pytest run is still scanned.
+    (wd / 'wrap.sh').write_text('docker exec cuteafd-coordinator-wip-wr606 true\n"$@"\n', encoding='utf-8')
+    t3, _p, f3 = mh._extract_wip_tokens_and_paths_from_job(
+        'bash ./wrap.sh python3 -m pytest scripts/tests/test_x.py', str(wd), roots, tracked_files_cache={},
+    )
+    assert f3 == [] and 'wr606' in t3, (t3, f3)
+
+
+def x_endswith(value: str, suffix: str) -> bool:
+    return value.endswith(suffix)
+
+
+def test_unresolved_refs_fail_closed_even_when_a_tracked_repo_file_has_the_same_name(tmp_path):
+    """Review #1928 (1): a tracked file whose path ends with the ref does not prove what runs after
+    an unknown cd or through an unresolved variable (the target may be an untracked or modified
+    copy elsewhere), so both refs stay unresolved scan failures, in a branch-modified repo driver
+    and in a kit script alike."""
+    repo, roots = _repo606(tmp_path)
+    (repo / 'scripts/launch/run-family.sh').write_text(
+        '#!/usr/bin/env bash\n'
+        'docker exec cuteafd-coordinator-wip-drv606 true\n'
+        'dst="$(mktemp -d)"; dst=$(stage_dir "$1")\n'
+        'bash "$dst/release-common.sh"\n'
+        'cd "$UNKNOWN_CHECKOUT"\n'
+        './stop.sh\n',
+        encoding='utf-8',
+    )
+    _git606(repo, 'commit', '-qam', 'branch edits')
+    t, _p, f = mh._extract_wip_tokens_and_paths_from_job(
+        'bash scripts/launch/run-family.sh', str(repo), roots, tracked_files_cache={},
+    )
+    assert 'drv606' in t, t
+    assert sorted((x['reason'], x['script']) for x in f) == [
+        ('unresolved_relative', '$dst/release-common.sh'),
+        ('unresolved_relative', './stop.sh'),
+    ], f
+
+    kit = repo / 'peerswarm.state/work/data/kit.sh'
+    kit.write_text('#!/usr/bin/env bash\nbash "$dst/release-common.sh"\ncd "$UNKNOWN"\n./stop.sh\n', encoding='utf-8')
+    _t, _p, f2 = mh._extract_wip_tokens_and_paths_from_job(f'bash {kit}', str(repo), roots, tracked_files_cache={})
+    assert sorted(x['reason'] for x in f2) == ['unresolved_relative', 'unresolved_relative'], f2
+
+
+def test_positional_args_bind_from_the_callers_command_line(tmp_path):
+    """#606 item 2c: a kit that does `checkout="$3"; cd "$checkout"; ./run.sh` resolves $3 from the
+    caller's arguments (here via a variable and a shell function). A function's own $1, an unbound
+    position, and positions after `shift` stay unknown (fail closed)."""
+    state = tmp_path / 'state'
+    kitdir = state / 'work/data/k606/kit'
+    wt = state / 'peers/claude/tasks/wt606'
+    kitdir.mkdir(parents=True)
+    wt.mkdir(parents=True)
+    roots = (Path(os.path.realpath(state)),)
+    kitdir = Path(os.path.realpath(kitdir))
+    wt = Path(os.path.realpath(wt))
+    (wt / 'run.sh').write_text('docker exec cuteafd-coordinator-wip-pos606 true\n', encoding='utf-8')
+    (kitdir / 'run.sh').write_text('docker exec cuteafd-coordinator-wip-decoy606 true\n', encoding='utf-8')
+    (kitdir / 'run-arm.sh').write_text(
+        '#!/usr/bin/env bash\n'
+        'kit="$(cd "$(dirname "$0")" && pwd)"\n'
+        'arm="$1"; config="$kit/$2"; checkout="$3"; shift 3\n'
+        'cd "$checkout"\n'
+        './run.sh --config "$config"\n',
+        encoding='utf-8',
+    )
+    (kitdir / 'arms.sh').write_text(
+        '#!/usr/bin/env bash\n'
+        f'W={wt}\n'
+        'arm() { local name=$1 config=$2; shift 2\n'
+        '  "$(dirname "$0")/run-arm.sh" "$name" "$config" "$W" "$@"; }\n'
+        'arm a1 researcher.config\n',
+        encoding='utf-8',
+    )
+    t, _p, f = mh._extract_wip_tokens_and_paths_from_job(f'bash {kitdir}/arms.sh', str(state), roots, tracked_files_cache={})
+    assert f == [], f
+    assert 'pos606' in t and 'decoy606' not in t, t
+
+    (kitdir / 'fn.sh').write_text(
+        '#!/usr/bin/env bash\n'
+        'go() {\n'
+        '  local d=$1\n'
+        '  cd "$d"\n'
+        '  ./run.sh\n'
+        '}\n'
+        'go somewhere\n',
+        encoding='utf-8',
+    )
+    t2, _p, f2 = mh._extract_wip_tokens_and_paths_from_job(
+        f'bash {kitdir}/fn.sh {wt}', str(state), roots, tracked_files_cache={},
+    )
+    assert [x['reason'] for x in f2] == ['unresolved_relative'] and 'decoy606' not in t2, (t2, f2)
+
+    (kitdir / 'sh.sh').write_text('#!/usr/bin/env bash\nshift\ncd "$1"\n./run.sh\n', encoding='utf-8')
+    t3, _p, f3 = mh._extract_wip_tokens_and_paths_from_job(
+        f'bash {kitdir}/sh.sh {wt}', str(state), roots, tracked_files_cache={},
+    )
+    assert [x['reason'] for x in f3] == ['unresolved_relative'] and 'decoy606' not in t3, (t3, f3)
+
+
+def test_missed_heredoc_and_cd_shapes_are_followed(tmp_path):
+    """#606 item 4: heredocs inside $( ), bash -c "$(cat <<EOF)", sudo bash <<EOF; ( cd X && ./x ),
+    pushd/popd and if cd X; then ./x; and ${W:-/default} resolves to W when W is known, to the
+    default only when nothing could have set W, and fails closed otherwise."""
+    state = tmp_path / 'state'
+    wd = state / 'work/data/k606'
+    sub = wd / 'sub'
+    sub.mkdir(parents=True)
+    roots = (Path(os.path.realpath(state)),)
+    wd = Path(os.path.realpath(wd))
+    sub = Path(os.path.realpath(sub))
+    hw = wd / 'hw.sh'
+    hw.write_text('docker exec cuteafd-coordinator-wip-hd606 true\n', encoding='utf-8')
+    (sub / 'x.sh').write_text('docker exec cuteafd-coordinator-wip-sub606 true\n', encoding='utf-8')
+    (wd / 'x.sh').write_text('docker exec cuteafd-coordinator-wip-decoy606 true\n', encoding='utf-8')
+
+    def scan(body: str):
+        kit = wd / 'kit.sh'
+        kit.write_text(body, encoding='utf-8')
+        return mh._extract_wip_tokens_and_paths_from_job(f'bash {kit}', str(wd), roots, tracked_files_cache={})
+
+    for body in (
+        f"X=$(python3 - <<'PY'\nimport subprocess\nsubprocess.run(['bash', '{hw}'])\nPY\n)\n",
+        f"X=$(bash <<'EOF'\nbash {hw}\nEOF\n)\n",
+        f"bash -c \"$(cat <<'EOF'\nbash {hw}\nEOF\n)\"\n",
+        f"sudo -u tj bash <<EOF\nbash {hw}\nEOF\n",
+        f"agent-sudo --agent-context why bash <<'EOF'\nbash {hw}\nEOF\n",
+    ):
+        t, _p, f = scan(body)
+        assert f == [] and 'hd606' in t, (body, t, f)
+
+    for body in (
+        f'( cd {sub} && ./x.sh )\n',
+        f'pushd {sub}\n./x.sh\npopd\n',
+        f'if cd {sub}; then ./x.sh; fi\n',
+        f'W={sub}\ncd "${{W:-/nonexistent}}"\n./x.sh\n',
+        f'cd "${{NEVER_SET:-{sub}}}"\n./x.sh\n',
+    ):
+        t, _p, f = scan(body)
+        assert f == [] and 'sub606' in t and 'decoy606' not in t, (body, t, f)
+
+    # The subshell / popd scope ends: the next relative ref resolves in the outer directory again.
+    for body in (f'( cd {sub} && ./x.sh )\n./x.sh\n', f'pushd {sub}\npopd\n./x.sh\n'):
+        t, _p, f = scan(body)
+        assert f == [] and 'decoy606' in t, (body, t, f)
+
+    # W may be set by something we cannot see: fail closed instead of trusting the default.
+    for body in (
+        f'W="$(pick_dir)"\ncd "${{W:-{sub}}}"\n./x.sh\n',
+        f'source "$UNKNOWN/env.sh"\ncd "${{W:-{sub}}}"\n./x.sh\n',
+    ):
+        t, _p, f = scan(body)
+        assert {x['reason'] for x in f} == {'unresolved_relative'}, (body, f)
+        assert './x.sh' in {x['script'] for x in f}, (body, f)
+        assert 'sub606' not in t and 'decoy606' not in t, (body, t)
+
+
+def test_sourced_env_files_are_scanned_and_container_cwd_refs_are_ignored(tmp_path):
+    """#606: `source kit.env` (any extension) is scanned for slot names and its assignments are
+    used; `cd /workspace/...` inside a container command makes relative refs container paths;
+    prose mentions and `bash -n` targets are not executed scripts."""
+    state = tmp_path / 'state'
+    wd = state / 'work/data/k606'
+    wt = state / 'peers/codex/tasks/src606'
+    wd.mkdir(parents=True)
+    wt.mkdir(parents=True)
+    roots = (Path(os.path.realpath(state)),)
+    wd = Path(os.path.realpath(wd))
+    wt = Path(os.path.realpath(wt))
+    (wt / 'run.sh').write_text('echo run\n', encoding='utf-8')
+    (wd / 'kit.env').write_text(f'SLOT=${{SLOT:-codex-env606}}\nSRC=${{SRC:-{wt}}}\n', encoding='utf-8')
+    (wd / 'devrun.sh').write_text('docker exec cuteafd-coordinator-wip-dev606 true\nexec "$@"\n', encoding='utf-8')
+    kit = wd / 'kit.sh'
+    kit.write_text(
+        '#!/usr/bin/env bash\n'
+        'source "$(dirname "$0")/kit.env"\n'
+        'cd "$SRC"\n'
+        './run.sh\n'
+        f'bash {wd}/devrun.sh coordinator -- bash -c "cd /workspace/cuteafd/third_party/x && python3 benchmarks/b.py"\n'
+        'log() { printf "%s\\n" "$*"; }\n'
+        'log "ergo-reply-replay.py exited rc=1"\n'
+        'BENCH=bench_norm.py bash -n scripts/launch/not-here.sh\n',
+        encoding='utf-8',
+    )
+    t, _p, f = mh._extract_wip_tokens_and_paths_from_job(f'bash {kit}', str(wd), roots, tracked_files_cache={})
+    assert f == [], f
+    assert 'codex-env606' in t and 'dev606' in t, t
+
+
+def test_heredoc_close_search_is_linear(tmp_path):
+    """#606 item 5: many unclosed heredoc starts no longer rescan the rest of the file each time
+    (was ~4-5 s per 180 KB and quadratic, minutes at the 1 MiB cap)."""
+    state = tmp_path / 'state'
+    wd = state / 'work/data/k606'
+    wd.mkdir(parents=True)
+    roots = (Path(os.path.realpath(state)),)
+    big = wd / 'big.sh'
+    big.write_text('cat << y\n' * (600_000 // 9), encoding='utf-8')
+    start = time.monotonic()
+    pairs = agent._logical_shell_lines_with_heredocs(big.read_text(encoding='utf-8'))
+    assert len(pairs) == 600_000 // 9
+    assert time.monotonic() - start < 10.0
+    # Closed heredocs still pair with the first matching close after their start.
+    text = 'bash <<A; cat <<B\nbody-a\nA\nbody-b\nB\nbash <<-A\n\tbody-c\n\tA\n'
+    assert agent._logical_shell_lines_with_heredocs(text) == [
+        ('bash <<A; cat <<B', ['body-a', 'body-b']),
+        ('bash <<-A', ['body-c']),
+    ]
+
+
+def _kit606(tmp_path: Path) -> tuple[Path, tuple[Path, ...]]:
+    state = tmp_path / 'state'
+    wd = state / 'work/data/k606'
+    wd.mkdir(parents=True)
+    return Path(os.path.realpath(wd)), (Path(os.path.realpath(state)),)
+
+
+def test_assignments_on_one_line_apply_in_command_order(tmp_path):
+    """Review #1928 (2): `D=/a; "$D/run.sh"; D=/b` runs /a/run.sh. Applying the whole line's
+    assignments first would scan the /b decoy and miss the live slot reference in /a."""
+    wd, roots = _kit606(tmp_path)
+    for name, body in (('a', 'docker exec cuteafd-coordinator-wip-ord606a true\n'), ('b', 'echo decoy\n')):
+        (wd / name).mkdir()
+        (wd / name / 'run.sh').write_text(body, encoding='utf-8')
+    for line in (
+        f'D={wd}/a; "$D/run.sh"; D={wd}/b',
+        f'D={wd}/a && bash "$D/run.sh" && D={wd}/b',
+        f'D={wd}/a; ( cd "$D" && ./run.sh ); D={wd}/b',
+    ):
+        kit = wd / 'kit.sh'
+        kit.write_text(f'#!/usr/bin/env bash\nD={wd}/b\n{line}\n', encoding='utf-8')
+        t, _p, f = mh._extract_wip_tokens_and_paths_from_job(f'bash {kit}', str(wd), roots, tracked_files_cache={})
+        assert f == [] and 'ord606a' in t, (line, t, f)
+    # The self-dir form is still expanded before the line is split on && / ;.
+    (wd / 'kit.sh').write_text('#!/usr/bin/env bash\nH=$(cd "$(dirname "$0")" && pwd); "$H/a/run.sh"\n', encoding='utf-8')
+    t, _p, f = mh._extract_wip_tokens_and_paths_from_job(f'bash {wd}/kit.sh', str(wd), roots, tracked_files_cache={})
+    assert f == [] and 'ord606a' in t, (t, f)
+
+
+def test_sources_that_cannot_be_inspected_fail_closed_and_invalidate_bindings(tmp_path):
+    """Review #1928 (3): `source` of a file we cannot inspect (an unresolved name, a missing or
+    unreadable file, nesting past the depth cap) is a scan failure, even for `.env` names the
+    script queue ignores, and every binding it could have set becomes unknown."""
+    wd, roots = _kit606(tmp_path)
+    (wd / 'a').mkdir()
+    (wd / 'a/run.sh').write_text('docker exec cuteafd-coordinator-wip-src606 true\n', encoding='utf-8')
+
+    def scan(body: str) -> tuple[set, list]:
+        kit = wd / 'kit.sh'
+        kit.write_text('#!/usr/bin/env bash\n' + body, encoding='utf-8')
+        t, _p, f = mh._extract_wip_tokens_and_paths_from_job(f'bash {kit}', str(wd), roots, tracked_files_cache={})
+        return t, f
+
+    # Unresolved: the source fails, and the stale D is not used afterwards.
+    _t, f = scan(f'D={wd}/a\nsource "$KIT_ENV"\n"$D/run.sh"\n')
+    assert [x['reason'] for x in f] == ['unresolved_relative', 'unresolved_relative'], f
+    assert f[0]['script'] == '"$KIT_ENV"' or f[0]['script'] == '$KIT_ENV', f
+    # Missing .env (the script queue never sees this extension).
+    _t, f = scan(f'. {wd}/gone.env\n')
+    assert [x['reason'] for x in f] == ['missing'], f
+    # Unreadable.
+    secret = wd / 'secret.env'
+    secret.write_text('D=/elsewhere\n', encoding='utf-8')
+    secret.chmod(0)
+    try:
+        if not os.access(secret, os.R_OK):
+            _t, f = scan(f'D={wd}/a\nsource {secret}\n"$D/run.sh"\n')
+            assert f and f[0]['reason'] != 'missing' and f[-1]['reason'] == 'unresolved_relative', f
+    finally:
+        secret.chmod(0o600)
+    # Past the depth cap.
+    for i in range(1, 6):
+        (wd / f'e{i}.env').write_text(f'source {wd}/e{i + 1}.env\n', encoding='utf-8')
+    (wd / 'e6.env').write_text('docker exec cuteafd-coordinator-wip-deep606 true\n', encoding='utf-8')
+    _t, f = scan(f'source {wd}/e1.env\n')
+    assert 'max_depth_exceeded' in [x['reason'] for x in f], f
+    # A readable sourced file is walked: its assignment wins, the earlier one is gone.
+    (wd / 'ok.env').write_text(f'D={wd}/a\n', encoding='utf-8')
+    t, f = scan(f'D={wd}/b\nsource {wd}/ok.env\n"$D/run.sh"\n')
+    assert f == [] and 'src606' in t, (t, f)
+    # Sourced again after a reassignment: its assignment runs again.
+    t, f = scan(f'source {wd}/ok.env\nD={wd}/b\nsource {wd}/ok.env\n"$D/run.sh"\n')
+    assert f == [] and 'src606' in t, (t, f)
+
+
+def test_sourcing_a_clean_tracked_library_forgets_only_the_names_it_assigns(tmp_path):
+    """Review #1928 (3): a clean tracked repo library is not walked and is not a failure, but the
+    names it assigns become unknown, so a stale value is never used after it is sourced."""
+    repo, roots = _repo606(tmp_path)
+    _git606(repo, 'checkout', '-q', 'dev')
+    (repo / 'scripts/lib/release-common.sh').write_text(
+        '#!/usr/bin/env bash\n'
+        '# The caller\'s cwd (a comment quote must not hide the code below).\n'
+        'D=/opt/elsewhere\n'
+        'helper() { local E=/opt/local-only; cd /opt; }\n'
+        'here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
+        'source "$(dirname "${BASH_SOURCE[0]}")/more.sh"\n',
+        encoding='utf-8',
+    )
+    (repo / 'scripts/lib/more.sh').write_text('#!/usr/bin/env bash\nF=/opt/more\n', encoding='utf-8')
+    _git606(repo, 'add', '-A')
+    _git606(repo, 'commit', '-qm', 'lib')
+    _git606(repo, 'update-ref', 'refs/remotes/origin/dev', 'HEAD')
+    _git606(repo, 'checkout', '-qB', 'work/claude/x')
+    wd = Path(os.path.realpath(repo / 'peerswarm.state/work/data'))
+    (wd / 'a').mkdir()
+    (wd / 'a/run.sh').write_text('docker exec cuteafd-coordinator-wip-lib606 true\n', encoding='utf-8')
+    kit = wd / 'kit.sh'
+    kit.write_text(
+        f'#!/usr/bin/env bash\nD={wd}/a; E={wd}/a; F={wd}/a\nsource {repo}/scripts/lib/release-common.sh\n'
+        '"$E/run.sh"\n"$D/run.sh"\n"$F/run.sh"\n',
+        encoding='utf-8',
+    )
+    t, _p, f = mh._extract_wip_tokens_and_paths_from_job(f'bash {kit}', str(wd), roots, tracked_files_cache={})
+    assert 'lib606' in t, t
+    # D (assigned by the library) and F (by the tracked file it sources) are unknown; E, local to
+    # a function there, is not touched. The library cd is in a function the caller may call, so
+    # the cwd is unknown too; absolute refs are unaffected.
+    assert sorted((x['reason'], x['script']) for x in f) == [
+        ('unresolved_relative', '$D/run.sh'), ('unresolved_relative', '$F/run.sh'),
+    ], f
+    # A library with a dynamic assignment target can set any name.
+    (repo / 'scripts/lib/more.sh').write_text('#!/usr/bin/env bash\nprintf -v "$1" %s x\n', encoding='utf-8')
+    _git606(repo, 'checkout', '-q', 'dev')
+    _git606(repo, 'commit', '-qam', 'dyn')
+    _git606(repo, 'update-ref', 'refs/remotes/origin/dev', 'HEAD')
+    _git606(repo, 'checkout', '-qB', 'work/claude/x')
+    _t, _p, f = mh._extract_wip_tokens_and_paths_from_job(f'bash {kit}', str(wd), roots, tracked_files_cache={})
+    assert sorted(x['script'] for x in f) == ['$D/run.sh', '$E/run.sh', '$F/run.sh'], f
+
+
+def test_pytest_is_an_interpreter_only_in_command_position(tmp_path):
+    """Review #1928 (4): in `./dispatch.sh pytest ./worker.sh` the word pytest is an argument and
+    the dispatcher may run ./worker.sh, so worker.sh is still scanned."""
+    wd, roots = _kit606(tmp_path)
+    (wd / 'dispatch.sh').write_text('#!/usr/bin/env bash\nshift; "$@"\n', encoding='utf-8')
+    (wd / 'worker.sh').write_text('docker exec cuteafd-coordinator-wip-pyt606 true\n', encoding='utf-8')
+    for cmd in ('./dispatch.sh pytest ./worker.sh', 'bash ./dispatch.sh python3 -m pytest ./worker.sh'):
+        t, _p, f = mh._extract_wip_tokens_and_paths_from_job(cmd, str(wd), roots, tracked_files_cache={})
+        assert f == [] and 'pyt606' in t, (cmd, t, f)
+    # Behind a shell function the position is verified from its body: `shift; "$@"` runs argv[2].
+    kit = wd / 'kit.sh'
+    for funcs, call, scanned in (
+        ('run() { local n=$1; shift; "$@"; }', 'run unit pytest ./worker.sh', False),
+        ('pick() { if [ -n "$X" ]; then shift; fi; "$@"; }', 'pick a pytest ./worker.sh', True),
+        ('label() { echo "$1"; }', 'label pytest ./worker.sh', True),
+        ('run() { "$@"; }', 'run ./dispatch.sh pytest ./worker.sh', True),
+    ):
+        kit.write_text(f'#!/usr/bin/env bash\n{funcs}\n{call}\n', encoding='utf-8')
+        t, _p, f = mh._extract_wip_tokens_and_paths_from_job(f'bash {kit}', str(wd), roots, tracked_files_cache={})
+        assert f == [] and ('pyt606' in t) == scanned, (funcs, call, t, f)
