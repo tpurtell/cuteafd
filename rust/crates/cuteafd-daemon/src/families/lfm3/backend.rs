@@ -567,7 +567,7 @@ impl<'a> Backend<'a> for Runtime<'a> {
         let (n, segments, tables, padded_tokens) =
             self.packed(&[(p, tokens)], Some(pool), false, tokens.len(), None)?;
         self.engine
-            .forward_mode(&tables, &padded_tokens, &segments, None)?;
+            .forward(&tables, &padded_tokens, &segments)?;
         let logits = (logit_rows > 0)
             .then(|| self.head(n - logit_rows..n, n))
             .transpose()?;
@@ -594,7 +594,7 @@ impl<'a> Backend<'a> for Runtime<'a> {
         let (live, segments, tables, padded_tokens) =
             self.packed(&[(p, tokens)], Some(pool), false, tokens.len(), None)?;
         self.engine
-            .forward_mode(&tables, &padded_tokens, &segments, None)?;
+            .forward(&tables, &padded_tokens, &segments)?;
         p.len += live;
         if logit_rows == 0 {
             return Ok(None);

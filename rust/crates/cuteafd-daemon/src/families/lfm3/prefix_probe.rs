@@ -24,7 +24,7 @@ fn append_with_decode(
     decode: bool,
 ) -> Result<()> {
     let (unit, tables, end) = build_unit(engine, p, tokens, decode)?;
-    engine.forward_mode(&tables, tokens, std::slice::from_ref(&unit), None)?;
+    engine.forward(&tables, tokens, std::slice::from_ref(&unit))?;
     p.len = end;
     Ok(())
 }
