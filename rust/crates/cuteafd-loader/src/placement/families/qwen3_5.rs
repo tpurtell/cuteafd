@@ -6,7 +6,9 @@ use anyhow::{ensure, Result};
 use cuteafd_core::DType;
 
 mod admission;
+pub mod decode;
 pub mod dual;
+use decode::DecodeCapacity;
 pub use admission::{DenseFacts, ServingFacts, admit, forecast_budgets, sampled_budgets};
 #[cfg(any(test, feature = "bms-rht128-candidate"))]
 #[doc(hidden)]
@@ -477,7 +479,7 @@ impl DenseBmsRank {
 }
 
 pub const PREFILL_ROWS: usize = 4096;
-pub const VERIFY_ROWS: usize = 64;
+pub const VERIFY_ROWS: usize = DecodeCapacity::M64.rows();
 pub const HEAD_WORKSPACE: usize = 4 << 20;
 /// Compiled per-row split-K cap and chunk size for dense Qwen decode (`max_rows <= 64`).
 pub const DECODE_MAX_SPLITS: usize = 32;
@@ -513,6 +515,10 @@ pub fn full_attention_scratch_bytes(cfg: &Qwen35Config, rows: usize, max_splits:
 
 /// Validate and extract `max_splits` / `split_chunk` from a `full_gqa` program's geometry.
 pub fn full_gqa_splits(rows: usize, spec: &NativeProgram) -> Result<FullGqaSplits> {
+    full_gqa_splits_for_capacity(rows, spec, DecodeCapacity::M64)
+}
+
+fn full_gqa_splits_for_capacity(rows: usize, spec: &NativeProgram, capacity: DecodeCapacity) -> Result<FullGqaSplits> {
     let max_splits = spec.geometry["max_splits"].as_u64()
         .and_then(|n| usize::try_from(n).ok())
         .ok_or_else(|| anyhow::anyhow!("{}: geometry.max_splits must be a positive integer", spec.name))?;
@@ -527,7 +533,7 @@ pub fn full_gqa_splits(rows: usize, spec: &NativeProgram) -> Result<FullGqaSplit
         Some(serde_json::Value::Bool(flag)) => *flag,
         Some(other) => anyhow::bail!("{}: geometry.per_row_splits must be boolean, found {other}", spec.name),
     };
-    if rows > VERIFY_ROWS {
+    if rows > capacity.rows() {
         ensure!(max_splits == 1 && split_chunk == 0 && !per_row,
             "{}: prefill full_gqa must be single-split (max_splits={max_splits}, split_chunk={split_chunk}, per_row_splits={per_row})",
             spec.name);
@@ -554,7 +560,12 @@ pub fn capacity_allows_decode_splits(capacity: usize) -> bool {
 /// (`validate_program_inventory`) and startup binding (`DensePrograms::new`).
 pub fn validate_full_gqa_splits_and_scratch(cfg: &Qwen35Config, rows: usize,
     spec: &NativeProgram) -> Result<FullGqaSplits> {
-    let splits = full_gqa_splits(rows, spec)?;
+    validate_full_gqa_splits_and_scratch_for_capacity(cfg, rows, spec, DecodeCapacity::M64)
+}
+
+fn validate_full_gqa_splits_and_scratch_for_capacity(cfg: &Qwen35Config, rows: usize,
+    spec: &NativeProgram, capacity: DecodeCapacity) -> Result<FullGqaSplits> {
+    let splits = full_gqa_splits_for_capacity(rows, spec, capacity)?;
     if splits.max_splits > 1 {
         let required = full_attention_scratch_bytes(cfg, rows, splits.max_splits)?;
         let declared = spec.scratch.get("scratch").copied().unwrap_or(0);
@@ -655,6 +666,22 @@ impl NativeBuffers {
         Self::new_inner(global_cfg, Some((owners, rank)), scratch, slots, marks, kv, allow_rotated_i4mr)
     }
 
+    /// Offline owner recipe for a candidate target. This is not a resolved
+    /// placement or evidence of linked native programs. Wide BMS is not
+    /// supported (its staging owners and exports remain limited to M64).
+    pub fn for_decode_candidate(
+        cfg: &Qwen35Config,
+        placement: Option<(&[usize], usize)>,
+        scratch: usize,
+        slots: usize,
+        marks: usize,
+        kv: cuteafd_core::GqaRowServingLayout,
+        capacity: DecodeCapacity,
+    ) -> Result<Self> {
+        ensure!(kv.bms_layout().is_none(), "dense candidate decode owner geometry excludes BMS");
+        Self::new_for_capacity(cfg, placement, scratch, slots, marks, kv, false, capacity)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new_inner(
         cfg: &Qwen35Config,
@@ -665,6 +692,24 @@ impl NativeBuffers {
         kv: cuteafd_core::GqaRowServingLayout,
         allow_rotated_i4mr: bool,
     ) -> Result<Self> {
+        Self::new_for_capacity(cfg, placement, scratch, slots, marks, kv,
+            allow_rotated_i4mr, DecodeCapacity::M64)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_for_capacity(
+        cfg: &Qwen35Config,
+        placement: Option<(&[usize], usize)>,
+        scratch: usize,
+        slots: usize,
+        marks: usize,
+        kv: cuteafd_core::GqaRowServingLayout,
+        allow_rotated_i4mr: bool,
+        capacity: DecodeCapacity,
+    ) -> Result<Self> {
+        ensure!(capacity == DecodeCapacity::M64 || kv.bms_layout().is_none(),
+            "dense wide BMS owner geometry is not qualified");
+        let verify_rows = capacity.rows();
         ensure!((1..=cuteafd_core::concurrency::state_slots(cuteafd_core::concurrency::MAX_CONCURRENCY) as usize).contains(&slots), "dense state storage must be in 1..=128 slots");
         // Bound all products below before computing the native allocation recipe.
         ensure!(cfg.hidden <= 16_777_216 && cfg.vocab <= 16_777_216
@@ -682,7 +727,7 @@ impl NativeBuffers {
         let state_per_layer = g.state_bytes();
         let replay_row = g.key_heads * g.key_dim * 4 + g.value_heads * g.value_dim * 4
             + g.value_heads * 8 + g.conv_width() * 2;
-        let replay_per_layer = (VERIFY_ROWS * replay_row).div_ceil(1024) * 1024;
+        let replay_per_layer = (verify_rows * replay_row).div_ceil(1024) * 1024;
         let (local_layers, gdn, bms) = match placement {
             Some((owners, rank)) => {
                 ensure!(owners.len() == cfg.attention.len(),
@@ -712,12 +757,12 @@ impl NativeBuffers {
         let query = PREFILL_ROWS * cfg.heads * cfg.head_dim * 2;
         let planes = [hidden, hidden, hidden, query, query, query, scratch,
             PREFILL_ROWS * 4, PREFILL_ROWS * 4, PREFILL_ROWS * 12, PREFILL_ROWS * 8,
-            PREFILL_ROWS * 8, VERIFY_ROWS * cfg.max_context.div_ceil(64) * 4].map(|n| n.max(256));
-        let head_rows = VERIFY_ROWS;
+            PREFILL_ROWS * 8, verify_rows * cfg.max_context.div_ceil(64) * 4].map(|n| n.max(256));
+        let head_rows = verify_rows;
         Ok(Self { planes, logits: head_rows * cfg.vocab * 4, head_rows, ids: PREFILL_ROWS * 4,
-            head: HEAD_WORKSPACE, commit: 3 * VERIFY_ROWS * 4, state_per_layer, replay_per_layer,
+            head: HEAD_WORKSPACE, commit: 3 * verify_rows * 4, state_per_layer, replay_per_layer,
             verify: [gdn_mark_bytes.checked_mul(slots).ok_or_else(|| anyhow::anyhow!("dense verify mark overflow"))?.max(256),
-                VERIFY_ROWS * cfg.vocab * 4, local_layers * VERIFY_ROWS * cfg.hidden * 2],
+                verify_rows * cfg.vocab * 4, local_layers * verify_rows * cfg.hidden * 2],
             prefix: marks.checked_mul(mark_bytes).ok_or_else(|| anyhow::anyhow!("dense prefix overflow"))?,
             gdn_mark_bytes, mark_bytes, marks, bms })
     }
@@ -910,6 +955,11 @@ pub fn validate_projection_format(op: &str, fp8: bool, spec: &NativeProgram) -> 
 }
 
 pub fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core::GqaRowServingLayout, spec: &NativeProgram) -> Result<()> {
+    validate_for_capacity(cfg, op, rows, format, spec, DecodeCapacity::M64)
+}
+
+fn validate_for_capacity(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core::GqaRowServingLayout,
+    spec: &NativeProgram, capacity: DecodeCapacity) -> Result<()> {
     if rows > 0 {
         ensure!(spec.capacity_rows as usize >= rows, "{} capacity is smaller than {rows}", spec.name);
         integer(spec, "max_rows", rows)?;
@@ -941,8 +991,10 @@ pub fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core:
             integer(spec, "key_heads", cfg.gdn.key_heads)?;
             integer(spec, "value_heads", cfg.gdn.value_heads)?;
             integer(spec, "channels", cfg.gdn.conv_width())?;
-            integer(spec, "replay_rows", VERIFY_ROWS)?;
-            integer(spec, "replay_bytes", NativeBuffers::new(cfg, 0, 1, 0)?.replay_per_layer)?;
+            integer(spec, "replay_rows", capacity.rows())?;
+            let buffers = NativeBuffers::new_for_capacity(cfg, None, 0, 1, 0,
+                cuteafd_core::GqaRowServingLayout::Bf16, false, capacity)?;
+            integer(spec, "replay_bytes", buffers.replay_per_layer)?;
         }
         "attn_projection" => integer(spec, "in_width", 2 * (cfg.heads + cfg.kv_heads) * cfg.head_dim)?,
         "attn_post" | "full_gqa" => {
@@ -985,7 +1037,7 @@ pub fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core:
                 number(spec, "rope_theta", cfg.rope_theta)?;
             } else {
                 integer(spec, "page_rows", 64)?;
-                let splits = full_gqa_splits(rows, spec)?;
+                let splits = full_gqa_splits_for_capacity(rows, spec, capacity)?;
                 if format.bms_layout().is_some_and(cuteafd_core::GqaBmsKvLayout::rotated) {
                     ensure!(splits.max_splits == 1 && splits.split_chunk == 0,
                         "{}: dense rotated i4mr full_gqa must be single-split (max_splits=1, split_chunk=0)",
@@ -1033,6 +1085,11 @@ pub fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core:
 }
 
 pub fn validate_abi(op: &str, rows: usize, spec: &NativeProgram, kv: cuteafd_core::GqaRowServingLayout) -> Result<()> {
+    validate_abi_for_capacity(op, rows, spec, kv, DecodeCapacity::M64)
+}
+
+fn validate_abi_for_capacity(op: &str, rows: usize, spec: &NativeProgram,
+    kv: cuteafd_core::GqaRowServingLayout, capacity: DecodeCapacity) -> Result<()> {
     if kv.bms_layout() == Some(cuteafd_core::GqaBmsKvLayout::I8I4mr) {
         anyhow::bail!("{}: dense rotated BMS KV layout i8:i4mr is not supported yet", spec.name);
     }
@@ -1072,7 +1129,7 @@ pub fn validate_abi(op: &str, rows: usize, spec: &NativeProgram, kv: cuteafd_cor
         };
     }
     if op == "gdn" {
-        if rows == VERIFY_ROWS { pointers.push("replay"); }
+        if rows == capacity.rows() { pointers.push("replay"); }
         pointers.push("scratch");
     }
     ensure!(spec.pointers == pointers, "{}: native pointer order differs from dense {op} ABI", spec.name);
@@ -1081,8 +1138,8 @@ pub fn validate_abi(op: &str, rows: usize, spec: &NativeProgram, kv: cuteafd_cor
         "bms_seal" => cuteafd_core::bms_seal_scalar_kinds(false),
         "bms_seal_from" => cuteafd_core::bms_seal_scalar_kinds(true),
         "gdn_commit" | "full_gqa" => b"iii".to_vec(),
-        "gdn" if rows == VERIFY_ROWS => b"ii".to_vec(),
-        "attn_o" if fp8 && rows > VERIFY_ROWS => b"ii".to_vec(),
+        "gdn" if rows == capacity.rows() => b"ii".to_vec(),
+        "attn_o" if fp8 && rows > capacity.rows() => b"ii".to_vec(),
         _ => b"i".to_vec(),
     };
     ensure!(spec.scalar_kinds == expected_scalars, "{}: dense scalar ABI differs", spec.name);
@@ -1146,6 +1203,62 @@ fn validate_program_inventory_inner(cfg: &Qwen35Config, entries: &[serde_json::V
     Ok((scratch, norm.context("missing GDN precision")?))
 }
 
+/// Validate the separately exported M128 decode subset; not a linked serving
+/// inventory. Common/prefill/drafter programs and their scratch maxima remain
+/// independent inputs to eventual runtime admission. No shipping caller uses
+/// this preflight or the candidate recipe.
+pub fn validate_wide_decode_candidate(cfg: &Qwen35Config, entries: &[serde_json::Value],
+    prefix: &str, kv: cuteafd_core::GqaRowServingLayout, fp8: bool) -> Result<(u64, DType)> {
+    use anyhow::Context;
+    use cuteafd_core::GqaRowServingLayout;
+    let capacity = DecodeCapacity::M128;
+    let width = capacity.rows();
+    ensure!(match prefix { "qwen35" => is_qwen35_9b_geometry(cfg) && !fp8,
+        "qwen38" => is_qwen38_geometry(cfg), _ => false },
+        "unexported dense wide checkpoint geometry");
+    ensure!(cfg.gdn.key_dim == 128 && cfg.gdn.value_dim == 128 && cfg.gdn.conv_kernel == 4,
+        "dense Qwen exports require GDN128 and conv4");
+    ensure!(kv.bms_layout().is_none(), "dense wide BMS is not implemented");
+    let mut ops = vec!["gdn_commit", "gdn", "full_gqa", "attn_o", "ffn"];
+    if fp8 { ops.push("attn_projection"); }
+    let mut scratch = 0;
+    let mut norm = None;
+    for op in ops {
+        let name = native_program_name(prefix, op, width, kv, fp8);
+        let mut matching = entries.iter().filter(|entry| entry["name"] == name);
+        let entry = matching.next().with_context(|| format!("missing dense wide program {name}"))?;
+        ensure!(matching.next().is_none(), "duplicate dense wide program {name}");
+        let spec = NativeProgram::from_manifest(entry)?;
+        ensure!(spec.capacity_rows == width as u64, "{name}: wrong dense wide capacity");
+        let rows = if op == "gdn_commit" { 0 } else { width };
+        validate_projection_format(op, fp8, &spec)?;
+        validate_for_capacity(cfg, op, rows, kv, &spec, capacity)?;
+        validate_abi_for_capacity(op, rows, &spec, kv, capacity)?;
+        if op == "gdn" {
+            integer(&spec, "replay_rows", width)?;
+            integer(&spec, "replay_bytes", NativeBuffers::for_decode_candidate(
+                cfg, None, 0, 1, 0, kv, capacity)?.replay_per_layer)?;
+            norm = Some(norm_dtype(&spec)?);
+        }
+        if op == "full_gqa" {
+            let expected = if prefix == "qwen38" && kv == GqaRowServingLayout::I8 {
+                FullGqaSplits { max_splits: DECODE_MAX_SPLITS, split_chunk: DECODE_SPLIT_CHUNK }
+            } else { FullGqaSplits { max_splits: 1, split_chunk: 0 } };
+            ensure!(validate_full_gqa_splits_and_scratch_for_capacity(cfg, rows, &spec, capacity)? == expected,
+                "{name}: wide decode cannot change the narrow split reduction recipe");
+            ensure!(spec.scratch.get("scratch").copied().unwrap_or(0)
+                >= full_attention_scratch_bytes(cfg, width, expected.max_splits)?,
+                "{name}: wide full GQA scratch undercharges partial/LSE extent");
+        }
+        if op == "full_gqa" || fp8 && matches!(op, "gdn" | "attn_o" | "ffn" | "attn_projection") {
+            ensure!(spec.geometry["mode"] == "decode", "{name}: wide decode requires explicit decode phase");
+        }
+        scratch = scratch.max(spec.scratch.values().copied().max().unwrap_or(0));
+    }
+    ensure!(scratch > 0, "wide dense workspace requires nonzero scratch");
+    Ok((scratch, norm.context("missing wide GDN norm")?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1157,6 +1270,124 @@ mod tests {
             gdn: GdnGeometry { key_heads: 16, value_heads: 32, key_dim: 128, value_dim: 128,
                 conv_kernel: 4, output_gate: GdnOutputGate::Silu }, rope_dim: 64, rope_theta: 1e7,
             rms_norm_eps: 1e-6, max_context: 262144, mtp_layers: 0, tied_embeddings: false }
+    }
+
+    #[test]
+    fn dense_cpu_decode_owner_recipe_preserves_narrow_and_scales_candidate() -> Result<()> {
+        use cuteafd_core::GqaRowServingLayout as Kv;
+        let cfg = cfg();
+        let owners = [0, 1];
+        for (placement, narrow) in [
+            (None, NativeBuffers::new(&cfg, 4096, 16, 4)?),
+            (Some((&owners[..], 0)), NativeBuffers::new_for_owners(&cfg, &owners, 0, 4096, 16, 4, Kv::Bf16)?),
+            (Some((&owners[..], 1)), NativeBuffers::new_for_owners(&cfg, &owners, 1, 4096, 16, 4, Kv::Bf16)?),
+        ] {
+            assert_eq!(NativeBuffers::for_decode_candidate(&cfg, placement, 4096, 16, 4, Kv::Bf16,
+                DecodeCapacity::M64)?, narrow);
+            let wide = NativeBuffers::for_decode_candidate(&cfg, placement, 4096, 16, 4, Kv::Bf16,
+                DecodeCapacity::M128)?;
+            assert_wide_owners(&narrow, &wide);
+        }
+        for kv in [Kv::I4m, Kv::I8I4m, Kv::I4mr, Kv::I8I4mr] {
+            assert!(NativeBuffers::for_decode_candidate(&cfg, None, 4096, 16, 4, kv,
+                DecodeCapacity::M128).unwrap_err().to_string().contains("excludes BMS"));
+            assert!(validate_wide_decode_candidate(&cfg, &[], "qwen35", kv, false)
+                .unwrap_err().to_string().contains("BMS"));
+        }
+        assert!(NativeBuffers::new_for_kv(&cfg, 4096, 16, 4, Kv::Bf16)?.head_rows == 64);
+        Ok(())
+    }
+
+    fn assert_wide_owners(narrow: &NativeBuffers, wide: &NativeBuffers) {
+        assert_eq!(wide.replay_per_layer, 2 * narrow.replay_per_layer);
+        assert_eq!(wide.logits, 2 * narrow.logits);
+        assert_eq!(wide.commit, 2 * narrow.commit);
+        assert_eq!(wide.verify[0], narrow.verify[0]);
+        assert_eq!(wide.verify[1], 2 * narrow.verify[1]);
+        assert_eq!(wide.verify[2], 2 * narrow.verify[2]);
+        assert_eq!(wide.planes[12], 2 * narrow.planes[12]);
+        assert_eq!(&wide.planes[..12], &narrow.planes[..12]);
+        assert_eq!((wide.state_per_layer, wide.gdn_mark_bytes, wide.mark_bytes, wide.marks,
+            wide.prefix, wide.ids, wide.head, wide.bms),
+            (narrow.state_per_layer, narrow.gdn_mark_bytes, narrow.mark_bytes, narrow.marks,
+            narrow.prefix, narrow.ids, narrow.head, narrow.bms));
+        assert_eq!((narrow.head_rows, wide.head_rows), (64, 128));
+    }
+
+    #[test]
+    #[ignore = "requires sealed historical #440 real manifests/configs and actual B12 stock inventory"]
+    fn dense_cpu_decode_real_manifest_candidate() -> Result<()> {
+        use cuteafd_core::GqaRowServingLayout as Kv;
+        let root = std::path::PathBuf::from(std::env::var("CUTEAFD_QWEN_DENSE_WIDE_CONFIGS")?);
+        let entries: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(
+            std::env::var("CUTEAFD_QWEN_DENSE_WIDE_MANIFEST")?)?)?;
+        let stock: serde_json::Value = serde_json::from_slice(&std::fs::read(
+            std::env::var("CUTEAFD_QWEN_DENSE_STOCK_MANIFEST")?)?)?;
+        let stock = stock["programs"].as_array().expect("B12 program manifest");
+        for (prefix, config_name, fp8, expected_norm) in [
+            ("qwen35", "qwen35-config.json", false, DType::F32),
+            ("qwen38", "qwen38-config.json", false, DType::Bf16),
+            ("qwen38", "qwen38-fp8-config.json", true, DType::Bf16),
+        ] {
+            let cfg = Qwen35Config::from_hf(&serde_json::from_slice(&std::fs::read(root.join(config_name))?)?)?;
+            for kv in [Kv::Bf16, Kv::Fp8, Kv::I8, Kv::I8I4, Kv::I4] {
+                // Existing full narrow inventory validates under W55. Actual
+                // stock cannot certify a private M128 decode subset.
+                let (stock_scratch, stock_norm) = validate_program_inventory(&cfg, stock, prefix, kv, fp8)?;
+                assert!(stock_scratch > 0);
+                assert_eq!(stock_norm, expected_norm);
+                assert!(validate_wide_decode_candidate(&cfg, stock, prefix, kv, fp8)
+                    .unwrap_err().to_string().contains("missing dense wide program"));
+                let (scratch, norm) = validate_wide_decode_candidate(&cfg, &entries, prefix, kv, fp8)?;
+                assert_eq!(norm, expected_norm);
+                // Conservatively pass identical max scratch to the owner
+                // recipe comparison; this tests width, not cube residency.
+                let scratch = usize::try_from(scratch.max(stock_scratch))?;
+                let owners: Vec<usize> = (0..cfg.attention.len())
+                    .map(|layer| usize::from(layer >= cfg.attention.len() / 2)).collect();
+                for placement in [None, Some((&owners[..], 0)), Some((&owners[..], 1))] {
+                    let narrow = match placement {
+                        None => NativeBuffers::new_for_kv(&cfg, scratch, 64, 2, kv)?,
+                        Some((owners, rank)) => NativeBuffers::new_for_owners(
+                            &cfg, owners, rank, scratch, 64, 2, kv)?,
+                    };
+                    assert_eq!(NativeBuffers::for_decode_candidate(&cfg, placement, scratch, 64, 2,
+                        kv, DecodeCapacity::M64)?, narrow);
+                    let wide = NativeBuffers::for_decode_candidate(&cfg, placement, scratch, 64, 2,
+                        kv, DecodeCapacity::M128)?;
+                    assert_wide_owners(&narrow, &wide);
+                }
+                let gqa_name = native_program_name(prefix, "full_gqa", 128, kv, fp8);
+                let gdn_name = native_program_name(prefix, "gdn", 128, kv, fp8);
+                let gqa = entries.iter().position(|e| e["name"] == gqa_name).unwrap();
+                let gdn = entries.iter().position(|e| e["name"] == gdn_name).unwrap();
+                let mut invalid = entries.clone();
+                invalid.remove(gdn);
+                assert!(validate_wide_decode_candidate(&cfg, &invalid, prefix, kv, fp8)
+                    .unwrap_err().to_string().contains("missing dense wide program"));
+                invalid = entries.clone();
+                invalid.push(entries[gdn].clone());
+                assert!(validate_wide_decode_candidate(&cfg, &invalid, prefix, kv, fp8)
+                    .unwrap_err().to_string().contains("duplicate dense wide program"));
+                invalid = entries.clone();
+                invalid[gqa]["geometry"]["mode"] = "prefill".into();
+                assert!(validate_wide_decode_candidate(&cfg, &invalid, prefix, kv, fp8)
+                    .unwrap_err().to_string().contains("explicit decode phase"));
+                invalid[gqa] = entries[gqa].clone();
+                invalid[gqa]["scratch_bytes_at_capacity"]["scratch"] = 1024.into();
+                assert!(validate_wide_decode_candidate(&cfg, &invalid, prefix, kv, fp8).is_err());
+                invalid[gqa] = entries[gqa].clone();
+                invalid[gdn]["geometry"]["replay_rows"] = 64.into();
+                assert!(validate_wide_decode_candidate(&cfg, &invalid, prefix, kv, fp8)
+                    .unwrap_err().to_string().contains("replay_rows"));
+                invalid[gdn] = entries[gdn].clone();
+                invalid[gdn]["capacity_rows"] = 64.into();
+                assert!(validate_wide_decode_candidate(&cfg, &invalid, prefix, kv, fp8)
+                    .unwrap_err().to_string().contains("wrong dense wide capacity"));
+                println!("{prefix} fp8={fp8} KV={kv}: historical decode-only and W55/B12 stock inventory checks; candidate owner extents verified on both rank splits");
+            }
+        }
+        Ok(())
     }
 
     #[test]

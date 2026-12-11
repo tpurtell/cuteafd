@@ -28,6 +28,14 @@ pub(super) struct Key {
     spec: bool,
 }
 
+impl Key {
+    fn for_step(segment: usize, step: &Step) -> Self {
+        // Dense Qwen captures the actual rows, never a rounded row bucket.
+        // Width promotion will require its own measured reserve inventory.
+        Self { segment, rows: step.rows, table_stride: step.table_stride, spec: step.speculative }
+    }
+}
+
 type Executable<'a> = GraphOwner<'a, ()>;
 
 pub(super) struct Graphs<'a> {
@@ -74,6 +82,24 @@ fn logits_sha256(digest: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_cpu_decode_exact_graph_keys_keep_shipping_guard() {
+        use cuteafd_loader::placement::families::qwen3_5::decode::DecodeShape;
+        for budget in [64, 65, 96, 128] {
+            let shape = DecodeShape::for_rows(budget).unwrap();
+            let mut keys = std::collections::HashSet::new();
+            for rows in shape.exact_graph_rows() {
+                let step = Step { rows, capacity: shape.capacity().rows(), table_stride: 1,
+                    splits: 1, speculative: true };
+                assert_eq!(Key::for_step(0, &step).rows, rows);
+                assert!(keys.insert(Key::for_step(0, &step)));
+                // CPU geometry is not permission to launch an M128 step.
+                assert_eq!(step.validate().is_ok(), budget == 64);
+            }
+            assert_eq!(keys.len(), budget);
+        }
+    }
 
     #[test]
     fn golden_digest_line_is_stable_and_machine_readable() {
@@ -159,7 +185,7 @@ impl DenseEngine<'_> {
         let stream = self.owner_stream(rank);
         let _device = stream.device.enter()?;
         let graphs = if rank == 0 { &self.graphs } else { &self.peer.as_ref().expect("admitted graph owner").graphs };
-        let key = Key { segment: index, rows: step.rows, table_stride: step.table_stride, spec: step.speculative };
+        let key = Key::for_step(index, step);
         let library = stream.device.library;
         let cached = graphs.bank.borrow_mut().cached_launch(&key).map(|exec| exec.raw);
         if let Some(raw) = cached {
