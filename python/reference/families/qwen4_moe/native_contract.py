@@ -138,7 +138,7 @@ def fit_artifacts(golden, window):
     return files
 
 
-def cast_summary(layers):
+def cast_summary(layers, ple_layer_ids):
     if [row["layer"] for row in layers] != list(range(40)):
         raise ValueError("native cast trace lacks complete layer coverage")
     summary = []
@@ -148,7 +148,8 @@ def cast_summary(layers):
         names = {item["name"] for item in observed}
         required = {"decoder", "mlp", "mlp.experts", "mlp.gate", "attn_hyper_connection", "mlp_hyper_connection",
                     "self_attn" if index in sparse.LAYERS else "linear_attn"}
-        if index == 1:
+        # The pinned vendor constructor compares layer_idx + 1 with config.ple_layer_ids.
+        if index + 1 in ple_layer_ids:
             required.add("ple")
         if (len(names) != len(observed) or not required <= names or any(
                 item["dtype"] != "float32" or type(item["count"]) is not int or item["count"] <= 0
@@ -280,7 +281,9 @@ def verify_raw(root,meta,panel,inventory=None):
     window = next(w for w in panel["windows"] if w["id"] == fit["window_id"])
     if fit_artifacts(golden, window) != fit["artifacts"]:
         raise ValueError("retained native fit record hashes differ")
-    if cast_summary(load("native-fit/cast-observations.json")) != proof["cast_trace"]["layers"]:
+    config = sources.sealed_json(nm.checked_file(golden, "evidence/hosted-tokenizer/config.json"),
+                                 sources.METADATA["config.json"])
+    if cast_summary(load("native-fit/cast-observations.json"), config["text_config"]["ple_layer_ids"]) != proof["cast_trace"]["layers"]:
         raise ValueError("raw native cast observations differ")
     for recorded in proof["native_sparse_qsa"]["layers"]:
         if sparse.validate_layer(golden,recorded["layer"],proof["longest_window_fit"]["input_length"])!=recorded:

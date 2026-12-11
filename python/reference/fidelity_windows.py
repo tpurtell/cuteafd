@@ -595,6 +595,8 @@ def validate_native_standard_panel(panel: dict) -> None:
             or windows[0]["id"] != "legacy"
             or any(w.get("media") or len(w["tokens"]) - w["score_from"] != 512 for w in windows)):
         raise ValueError("native F32 reference requires the frozen Standard-v2 layout")
+    if any("gen" in w["roles"] for w in windows if w["block"] == "C" or w["id"] == "legacy"):
+        raise ValueError("native F32 plain-code and legacy windows require context-only roles")
     by_id = {w["id"]: w for w in windows}
     for half in ("decode", "prefill"):
         ids = standard_ids(windows, half)

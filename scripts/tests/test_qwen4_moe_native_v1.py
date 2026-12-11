@@ -85,7 +85,7 @@ class NativeV1(unittest.TestCase):
                 self.runner.stage_seal(root, manifest)
             self.assertFalse((evidence/"evidence-manifest.json").exists())
             with self.assertRaisesRegex(ValueError,"cast trace"):
-                contract.cast_summary([])
+                contract.cast_summary([], [2])
             with self.assertRaisesRegex(ValueError,"sparse queries|active sparse"):
                 contract.longest(manifest)
             with self.assertRaisesRegex(ValueError,"evidence path"):

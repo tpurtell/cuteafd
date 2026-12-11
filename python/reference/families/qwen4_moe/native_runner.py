@@ -269,7 +269,7 @@ def run_locked(args,family,panel,source,gates,started):
         write_json(fit_dir/"sparse.json",{"schema":sparse.SCHEMA,**base,"deterministic_algorithms":True,
                                         "selector":"vendor-topk","layers":layers})
         observations = trace.receipt_layers()
-        cast = contract.cast_summary(observations)
+        cast = contract.cast_summary(observations, family.config.ple_layer_ids)
         write_json(fit_dir/"cast-observations.json", observations)
         write_json(fit_dir/"cast.json",{"schema":"cuteafd.qwen4_moe.native-cast/1",**base,
                                        "ledger_sha256":source["cast_ledger_sha256"],"layers":cast})
