@@ -39,7 +39,7 @@ vocabulary head program), 1,048,576-token maximum context:
   scale floor. `i8` is the integer KV record applied to a reply: unsigned
   8-bit codes with one FP16 scale and one zero point per 64 values
   (`cuteafd_core::i8_row`); no other family has it. EXL3 experts write all
-  four; MXFP4 experts write `bf16` and `fp8`.
+  four; MXFP4 experts write `bf16`, `fp8` and `i8`.
 - **Reply defaults:** prefill replies are `i8` on EXL3 experts and `bf16` on
   MXFP4 experts; decode replies are `bf16`. An explicit format always wins.
   Measured on `ergo-mc-k8-compact-min` (1 RTX PRO 6000 + 6 Sparks,

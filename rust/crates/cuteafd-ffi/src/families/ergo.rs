@@ -684,11 +684,11 @@ pub struct Mxfp4Partials<'a> {
 
 impl<'a> Mxfp4Partials<'a> {
     /// The tiled MXFP4 epilogue stores each tile as it finishes, before the row maximum
-    /// that the row-scaled NVFP4 record needs is known, and holds no whole group of 64 for
-    /// the `i8` record. MXFP4 experts reply in BF16 or FP8.
+    /// that the row-scaled NVFP4 record needs is known. MXFP4 experts reply in BF16, FP8 or
+    /// `i8` (the epilogue joins each group of 64 across its two 32-column warps).
     pub fn require_writable(output: PartialFormat) -> Result<()> {
-        ensure!(!matches!(output, PartialFormat::Nvfp4 | PartialFormat::I8),
-            "Ergo MXFP4 experts have no {} partial reply; use SPARK_PREFILL_REPLY_FORMAT=fp8 or bf16", output.label());
+        ensure!(!matches!(output, PartialFormat::Nvfp4),
+            "Ergo MXFP4 experts have no {} partial reply; use SPARK_PREFILL_REPLY_FORMAT=i8, fp8 or bf16", output.label());
         Ok(())
     }
 
@@ -2510,8 +2510,14 @@ mod tests {
         // The tiled epilogue cannot write the row-scaled NVFP4 record.
         let refused = Mxfp4Partials::validate_manifest(&spec, width, Mxfp4InputFormat::Fp8, PartialFormat::Nvfp4, ExpertActivations::A4, cap);
         assert!(refused.unwrap_err().to_string().contains("no nvfp4 partial reply"));
-        let refused = Mxfp4Partials::validate_manifest(&spec, width, Mxfp4InputFormat::Fp8, PartialFormat::I8, ExpertActivations::A4, cap);
-        assert!(refused.unwrap_err().to_string().contains("no i8 partial reply"));
+        // The i8 record is writable: its program validates like any other format.
+        let mut i8 = spec.clone();
+        i8.name = ExpertActivations::A4.program_name(Mxfp4InputFormat::Fp8, width, PartialFormat::I8);
+        assert_eq!(i8.name, "ergo_mxfp4_fp8_w672_partials_i8");
+        i8.geometry["partial_format"] = "i8".into();
+        i8.geometry["row_bytes"] = 8576.into();
+        Mxfp4Partials::validate_manifest(&i8, width, Mxfp4InputFormat::Fp8, PartialFormat::I8, ExpertActivations::A4, cap).unwrap();
+        assert!(Mxfp4Partials::validate_manifest(&i8, width, Mxfp4InputFormat::Fp8, PartialFormat::Fp8, ExpertActivations::A4, cap).is_err());
         assert_eq!((PartialFormat::I8.row_bytes(), PartialFormat::I8.record()), (8576, "i8"));
         assert_eq!((PartialFormat::Nvfp4.row_bytes(), PartialFormat::Nvfp4.record()), (4624, "nvfp4r"));
         // The A4 program never satisfies an A8 selection (name, geometry and scratch all differ).

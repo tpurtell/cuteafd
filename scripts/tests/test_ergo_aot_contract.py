@@ -12,9 +12,10 @@ import pytest
 
 AOT = Path(__file__).resolve().parents[2] / "python/tools/aot"
 FORMATS = {"bf16", "fp8", "nvfp4", "i8"}
-# Ergo's NVFP4 reply is the row-scaled record; the MXFP4 epilogue cannot write it.
+# Ergo's NVFP4 reply is the row-scaled record; the MXFP4 epilogue cannot write it. Only the
+# Spark (SM121) MXFP4 worker replies in i8; RTX onboarding binds BF16.
 RECORDS = {"bf16": "bf16", "fp8": "fp8", "nvfp4": "nvfp4r", "i8": "i8"}
-MXFP4_FORMATS = {"bf16", "fp8"}
+MXFP4_FORMATS = {120: {"bf16", "fp8"}, 121: {"bf16", "fp8", "i8"}}
 
 
 def test_worklist(monkeypatch):
@@ -32,7 +33,7 @@ def test_worklist(monkeypatch):
         entries = programs("ergo_mxfp4", sm, 4096)
         # ERGO_EXPERT_ACTIVATIONS: the W4A4 set and the ``a8_`` W4A8 set on every route.
         assert {name for name, _, _, _ in entries} == {
-            f"{prefix}{role}_w{w}_partials_{fmt}" for prefix in ("", "a8_") for w in widths for fmt in MXFP4_FORMATS}
+            f"{prefix}{role}_w{w}_partials_{fmt}" for prefix in ("", "a8_") for w in widths for fmt in MXFP4_FORMATS[sm]}
         for name, op, params, compile_ in entries:
             assert op == "ergo_mxfp4_partials"
             assert params["activations"] == ("a8" if name.startswith("a8_") else "a4")
