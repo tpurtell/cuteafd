@@ -183,8 +183,10 @@ impl CoreCharges {
             }
             result.context("Qwen4 MoE compact rank without projections")
         };
+        // The head's exact core at its capacity (FITQ splits every row at K > 1024).
         let head_scratch = |rows: usize| head.as_ref()
-            .map(|h| ProjectionScratchLayout::new_with_fused(h.shape[1], h.shape[0], rows, has_fused(h, true)))
+            .map(|h| ProjectionScratchLayout::for_exact_core(h.shape[1], h.shape[0], rows, has_fused(h, true),
+                h.codebook.native_name(h.bits), h.bits))
             .transpose();
         let ranks = bodies.into_iter().enumerate().map(|(rank, body)| -> Result<CoreRankLayout> {
             Ok(CoreRankLayout {
