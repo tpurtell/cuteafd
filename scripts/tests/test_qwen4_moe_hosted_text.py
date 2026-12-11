@@ -953,11 +953,11 @@ class HostedContextProtocolTests(unittest.TestCase):
             # scorer or panel validation. Stop before a second window.
             with patch.object(builder,"load_agentic",return_value=adapter), \
                     patch.object(adapter.Workspace,"execute",side_effect=AssertionError("generic tools forbidden")), \
-                    patch.object(legacy,"validate_scored_legacy"), \
+                    patch.object(legacy,"validate_hosted_context",side_effect=lambda context, *_: context), \
                     patch.object(builder,"legacy_window",return_value={"id":"legacy","roles":[],"block":"E"}):
                 return builder.build_set(family="qwen4_moe",model=sources.CHECKPOINT,checkpoint=sources.CHECKPOINT,
                     version="protocol-only",arm=arm,tokenizer=CorpusTokenizer(),probe=probe,root=root,
-                    files=["scripts/bench/bench-agentic-session.py"],legacy_reference={"protocol_only":True},
+                    files=["scripts/bench/bench-agentic-session.py"],legacy_context={"protocol_only":True},
                     legacy_provenance={"sha256":"b"*64},recipe="v2")
 
         probe=Probe("success")
