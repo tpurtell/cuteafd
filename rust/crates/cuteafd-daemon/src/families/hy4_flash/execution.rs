@@ -8,9 +8,11 @@ use super::native::Hy4NativeScratch;
 use super::programs::{Hy4Programs, MlaSplitPlan};
 use super::weights::{Hy4EngramHost, Hy4EngramWave, Hy4RankWeights};
 use crate::families::hy4_common::bms::{self as bms, call_ends, prefill_sealer, BmsRank, BmsRanks, ContextBms, GatheredBms, SealMember};
+use crate::families::hy4_common::live::{self, LivePrograms};
 use crate::families::hy4_common::{head_tile_plan, StepPhase};
 use crate::shared::bms_seal::PrefillSealer;
 use crate::shared::decode_graph::device::{self as graph_device, Cycle as GraphCycle};
+use crate::shared::decode_graph::{DecodeGraphBuckets, DecodeGraphState, LiveDecodeRequirements, ProjectionThreshold};
 use crate::shared::distributed_head::Handoff;
 use crate::shared::experts::rtx::exl3::Exl3Tp2;
 use crate::shared::experts::rtx::{ExpertInput, Routes, RtxExpertLayer};
@@ -35,7 +37,9 @@ use cuteafd_core::memory_layout::{arena_class, ArenaTag};
 use cuteafd_ffi::expert_usage::{ExpertUsage, UsageDevice, UsagePhase, UsageStorage};
 use cuteafd_ffi::peer_exchange::PeerPlane;
 use cuteafd_ffi::programs::{Program, Programs, Scalar};
-use cuteafd_ffi::{Bf16Add, Bf16F32Add, CuteafdDeviceBuffer, CuteafdHostBuffer, F32Add};
+use cuteafd_ffi::{
+    Bf16Add, Bf16F32Add, CuteafdDeviceBuffer, CuteafdHostBuffer, DecodeStepHeaderDeviceRef, F32Add, F32Bf16Narrow,
+};
 use cuteafd_loader::families::hy4_flash::engram::advance_tail;
 use cuteafd_loader::families::hy4_flash::execution::{
     context_commit_limit, hy4_context_buffers, hy4_dsa_partial_scratch_bytes,
@@ -126,6 +130,10 @@ fn routed_f32_input(
 /// that remains live across `PrefillHooks` boundaries for that wave slot.
 struct WaveScratch<'a> {
     _arena: DeviceArena<'a, arena_class::ReadWrite>,
+    /// The bucketed decode step header plane (`--decode-graph-buckets`), uploaded with the
+    /// wave metadata; `step_header_ref` is its validated device reference.
+    step_header: Allocation<'a>,
+    step_header_ref: DecodeStepHeaderDeviceRef,
     positions_i64: Allocation<'a>,
     positions_i32: Allocation<'a>,
     dsa_slots_i64: Allocation<'a>,
@@ -197,7 +205,10 @@ impl<'a> WaveScratch<'a> {
             engram_raw.push(view(&format!("engram_raw.{i}"))?);
             engram_masked.push(view(&format!("engram_masked.{i}"))?);
         }
+        let step_header = view("step_header")?;
         Ok(Self {
+            step_header_ref: DecodeStepHeaderDeviceRef::from_buffer(step_header.buffer)?,
+            step_header,
             positions_i64: view("positions_i64")?,
             positions_i32: view("positions_i32")?,
             dsa_slots_i64: view("dsa_slots_i64")?,
@@ -227,6 +238,7 @@ impl<'a> WaveScratch<'a> {
     fn inventory(&self, inventory: &mut Inventory<'_>, rank: usize, slot: usize) -> Result<()> {
         let prefix = format!("hy4_flash.wave.{rank}.{slot}");
         for (name, alloc) in [
+            ("step_header", &self.step_header),
             ("positions_i64", &self.positions_i64),
             ("positions_i32", &self.positions_i32),
             ("dsa_slots_i64", &self.dsa_slots_i64),
@@ -308,6 +320,7 @@ impl<'a> MetadataUpload<'a> {
             let wave = &r.waves[slot];
             let mut dst = [CuteafdDeviceBuffer::default(); WAVE_METADATA_CONTEXT.len()];
             let bufs = [
+                Some(wave.step_header.buffer),
                 Some(wave.positions_i64.buffer),
                 Some(wave.positions_i32.buffer),
                 Some(wave.dsa_slots_i64.buffer),
@@ -700,11 +713,15 @@ fn launch_proj_out(
 ) -> Result<()> {
     if let Some(linear) = r.weights.native.get(stem) {
         let scratch = r.shared.native.as_ref().and_then(|n| n.scratch.as_ref()).context("Hy4 native core missing scratch")?;
-        return linear.launch(rows, phase, input, output, scratch, r.stream.raw);
+        return match r.live.step_header() {
+            header @ Some(_) => linear.launch_live(rows, input, output, scratch, header, r.stream.raw),
+            None => linear.launch(rows, phase, input, output, scratch, r.stream.raw),
+        };
     }
     // SAFETY: caller ensures device active and all buffers live through stream drain.
     unsafe {
-        bf16_prog.launch(
+        r.live.launch(
+            bf16_prog,
             &[input.ptr, r.weights.weight(stem)?.ptr, output.ptr],
             &[Scalar::I32(rows as i32)],
             r.stream.raw,
@@ -722,8 +739,13 @@ fn launch_proj_kv_a(
 ) -> Result<()> {
     if let Some(linear) = r.weights.native.get(stem) {
         let scratch = r.shared.native.as_ref().and_then(|n| n.scratch.as_ref()).context("Hy4 native core missing scratch")?;
-        linear.launch(rows, phase, input, r.shared.kv_a_padded.buffer, scratch, r.stream.raw)?;
+        match r.live.step_header() {
+            header @ Some(_) => linear.launch_live(rows, input, r.shared.kv_a_padded.buffer, scratch, header, r.stream.raw)?,
+            None => linear.launch(rows, phase, input, r.shared.kv_a_padded.buffer, scratch, r.stream.raw)?,
+        }
         // SAFETY: kv_a_padded [rows, 640] BF16 and output_576 [rows, 576] BF16 are disjoint admitted buffers.
+        // Inside a bucketed section `rows` is the bucket: a plain row-local copy within both
+        // scratch planes whose masked rows no later live launch reads.
         return unsafe {
             r.device.library.copy_d2d_2d_async(
                 output_576,
@@ -738,7 +760,8 @@ fn launch_proj_kv_a(
     }
     // SAFETY: caller ensures device active and all buffers live through stream drain.
     unsafe {
-        r.programs.proj_kv_a.launch(
+        r.live.launch(
+            &r.programs.proj_kv_a,
             &[input.ptr, r.weights.weight(stem)?.ptr, output_576.ptr],
             &[Scalar::I32(rows as i32)],
             r.stream.raw,
@@ -760,16 +783,18 @@ fn launch_proj_split(
 ) -> Result<()> {
     if let Some(linear) = r.weights.native.get(stem) {
         let scratch = r.shared.native.as_ref().and_then(|n| n.scratch.as_ref()).context("Hy4 native core missing scratch")?;
-        return if gpus == 1 {
-            linear.launch(rows, phase, input, out_tp1_bf16, scratch, r.stream.raw)
-        } else {
-            linear.partial(rows, phase, input, out_tp2_f32, scratch, r.stream.raw)
+        return match (r.live.step_header(), gpus) {
+            (header @ Some(_), 1) => linear.launch_live(rows, input, out_tp1_bf16, scratch, header, r.stream.raw),
+            (header @ Some(_), _) => linear.partial_live(rows, input, out_tp2_f32, scratch, header, r.stream.raw),
+            (None, 1) => linear.launch(rows, phase, input, out_tp1_bf16, scratch, r.stream.raw),
+            (None, _) => linear.partial(rows, phase, input, out_tp2_f32, scratch, r.stream.raw),
         };
     }
     let out = if gpus == 1 { out_tp1_bf16.ptr } else { out_tp2_f32.ptr };
     // SAFETY: caller ensures device active and all buffers live through stream drain.
     unsafe {
-        bf16_prog.launch(
+        r.live.launch(
+            bf16_prog,
             &[input.ptr, r.weights.weight(stem)?.ptr, out],
             &[Scalar::I32(rows as i32)],
             r.stream.raw,
@@ -808,6 +833,27 @@ fn launch_rank_lm_head(
     }
 }
 
+/// Every AOT program a bucketed target section launches on one rank: iHC, Engram, the MLA
+/// writers/absorbs/decode attention/sink-UV, the DSA indexer key and query chains, the norms,
+/// router scores and expert input quant, the FFN activations and every BF16 projection. The
+/// head (`hc_head`), prefill attention, the eager indexer pool/score/top-k, ContextSplit
+/// combine and the DFly2 programs run outside the bucketed sections.
+fn live_section_programs<'p, 'a>(p: &'p Hy4Programs<'a>) -> Vec<&'p Program<'a>> {
+    vec![
+        &p.ihc_pre, &p.ihc_post, &p.ihc_post_pre,
+        &p.engram_head_norm, &p.engram_gate_add, &p.proj_engram_value, &p.proj_engram_key,
+        &p.mla_rank_norm_pack_dsa, &p.mla_rank_norm_pack_swa, &p.mla_q_absorb_dsa, &p.mla_q_absorb_swa,
+        p.mla_sink_gate_uv_dsa(StepPhase::Decode), p.mla_sink_gate_uv_swa(StepPhase::Decode),
+        &p.mla_dsa_decode, &p.mla_swa_decode,
+        &p.proj_indexer_wk, &p.rms_norm_128, &p.proj_indexer_wq_b, &p.proj_indexer_weights, &p.indexer_query_rope,
+        &p.rms_norm_3072, p.proj_router(StepPhase::Decode), &p.route_weights, &p.expert_input_quant,
+        &p.post_silu_split_dense, &p.post_silu_split_shared,
+        &p.proj_q_a, &p.proj_kv_a, &p.proj_q_b_dsa, &p.proj_q_b_swa, &p.proj_linear_gate_dsa, &p.proj_linear_gate_swa,
+        &p.proj_o_dsa, &p.proj_o_swa, &p.proj_latent_down, &p.proj_latent_up,
+        &p.proj_dense_gate_up, &p.proj_dense_down, &p.proj_shared_gate_up, &p.proj_shared_down,
+    ]
+}
+
 struct RankRuntime<'a> {
     /// Must be first so CUDA graphs drain and destroy before any captured storage
     /// or `RankCompletion` event in `onboarded_experts` drops.
@@ -815,6 +861,9 @@ struct RankRuntime<'a> {
     device: Device<'a>,
     stream: Rc<Stream<'a>>,
     programs: Hy4Programs<'a>,
+    /// The `*_live` twins every bucketed section launches (`--decode-graph-buckets on`)
+    /// and the header of the bucketed section being recorded; empty otherwise.
+    live: LivePrograms<'a>,
     mla_splits: MlaSplitPlan,
     weights: Hy4RankWeights<'a>,
     l2_prefetch: Option<crate::shared::l2_prefetch::L2Prefetch>,
@@ -825,6 +874,8 @@ struct RankRuntime<'a> {
     bf16_add: Bf16Add<'a>,
     f32_add: F32Add<'a>,
     bf16_f32_add: Bf16F32Add<'a>,
+    /// The bound F32 -> BF16 narrow (RNE, as `cuda_f32_to_bf16_async`) for live TP2 egress.
+    narrow: F32Bf16Narrow<'a>,
     quantize_grid: Fp8QuantizeGrid,
     onboarded_experts: RefCell<Option<Exl3Tp2<'a>>>,
     /// A BMS launch's writer operands (RFC #402 C4); `None` for every other record.
@@ -846,6 +897,40 @@ impl RankBms<'_> {
 }
 
 impl<'a> RankRuntime<'a> {
+    /// Runs one decode section's launches on this rank's device. `header` is this rank's
+    /// wave step header in a bucketed step (every launch takes its live form at the bucket
+    /// rows); `None` keeps the exact launches.
+    fn section(&self, header: Option<DecodeStepHeaderDeviceRef>, work: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.device.run(|| self.live.with_header(header, work))
+    }
+
+    /// A bucketed step's local EXL3 experts and their expert-usage tally, which have no live
+    /// kernel: one exact-row `LocalExperts` section at the live `rows`, enqueued right after
+    /// the bucketed section that routed them (the same stream order as the fused exact-row
+    /// sections).
+    #[allow(clippy::too_many_arguments)]
+    fn local_experts_exact(
+        &self,
+        layer: usize,
+        gpus: usize,
+        rows: usize,
+        skip_routed: bool,
+        usage: Option<&ExpertUsage<'a>>,
+        count_usage: bool,
+        usage_phase: UsagePhase,
+        record_usage: bool,
+    ) -> Result<()> {
+        self.graphs.run(GraphKey::new(layer, rows, GraphSection::LocalExperts), &self.stream, || {
+            self.section(None, || {
+                self.local_exl3(layer, gpus, rows, skip_routed)?;
+                if record_usage {
+                    self.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)?;
+                }
+                Ok(())
+            })
+        })
+    }
+
     fn engram_compute(&self, p: &str, slot: usize, wave_slot: usize, rows: usize, use_a: bool) -> Result<()> {
         let w = &self.waves[wave_slot];
         let r_cur = if use_a { w.r_a.buffer } else { w.r_b.buffer };
@@ -853,7 +938,8 @@ impl<'a> RankRuntime<'a> {
         let s = [Scalar::I32(rows as i32)];
         // SAFETY: admitted arena weight views & rank scratch live through stream drain.
         unsafe {
-            self.programs.engram_head_norm.launch(
+            self.live.launch(
+                &self.programs.engram_head_norm,
                 &[
                     w.engram_raw[slot].buffer.ptr,
                     self.weights.buf(&format!("{ep}.lookup_per_head_norms.packed"))?.ptr,
@@ -861,15 +947,18 @@ impl<'a> RankRuntime<'a> {
                 ],
                 &s, self.stream.raw,
             )?;
-            self.programs.proj_engram_value.launch(
+            self.live.launch(
+                &self.programs.proj_engram_value,
                 &[self.shared.engram_normed.buffer.ptr, self.weights.weight(&format!("{ep}.value_proj"))?.ptr, self.shared.engram_val.buffer.ptr],
                 &s, self.stream.raw,
             )?;
-            self.programs.proj_engram_key.launch(
+            self.live.launch(
+                &self.programs.proj_engram_key,
                 &[self.shared.engram_normed.buffer.ptr, self.weights.buf(&format!("{ep}.key_projs.packed.weight"))?.ptr, self.shared.engram_keys.buffer.ptr],
                 &s, self.stream.raw,
             )?;
-            self.programs.engram_gate_add.launch(
+            self.live.launch(
+                &self.programs.engram_gate_add,
                 &[
                     r_cur.ptr,
                     self.shared.engram_keys.buffer.ptr,
@@ -921,7 +1010,8 @@ impl<'a> RankRuntime<'a> {
         unsafe {
             if let Some(prev_use_a) = fused_prev_post {
                 let r_in = if prev_use_a { w.r_a.buffer } else { w.r_b.buffer };
-                self.programs.ihc_post_pre.launch(
+                self.live.launch(
+                    &self.programs.ihc_post_pre,
                     &[
                         self.shared.delta_norm.buffer.ptr,
                         r_in.ptr,
@@ -937,7 +1027,8 @@ impl<'a> RankRuntime<'a> {
                     &s_rows, self.stream.raw,
                 )?;
             } else {
-                self.programs.ihc_pre.launch(
+                self.live.launch(
+                    &self.programs.ihc_pre,
                     &[
                         r_cur.ptr,
                         self.weights.buf(&format!("{p}.hc_attn_layer.hc_pre.hc_fn"))?.ptr,
@@ -978,11 +1069,11 @@ impl<'a> RankRuntime<'a> {
                 // the open-page writer stores the records and stages each open page's rows.
                 Some(bms) => {
                     let [latent, rope] = bms.rank.latent_rope()?;
-                    pack.launch(&[q_a, kv_a, q_norm, kv_norm, positions, inv_freq, q_resid, latent, rope], &s_rows,
+                    self.live.launch(pack, &[q_a, kv_a, q_norm, kv_norm, positions, inv_freq, q_resid, latent, rope], &s_rows,
                         self.stream.raw)?;
                     bms.rank.open_write(bms.layer(layer)?, wave_slot, kv_slots_ptr, rows)?;
                 }
-                None => pack.launch(&[q_a, kv_a, q_norm, kv_norm, kv_slots_ptr, positions, inv_freq, q_resid, kv_cache_buf.ptr],
+                None => self.live.launch(pack, &[q_a, kv_a, q_norm, kv_norm, kv_slots_ptr, positions, inv_freq, q_resid, kv_cache_buf.ptr],
                     &s_rows, self.stream.raw)?,
             }
             launch_proj_out(
@@ -1003,7 +1094,8 @@ impl<'a> RankRuntime<'a> {
                 w.y.buffer,
                 self.shared.gate.buffer,
             )?;
-            q_abs.launch(
+            self.live.launch(
+                q_abs,
                 &[self.shared.q_raw.buffer.ptr, w_uk, w.positions_i64.buffer.ptr, inv_freq, self.shared.query.buffer.ptr],
                 &s_rows, self.stream.raw,
             )
@@ -1029,7 +1121,8 @@ impl<'a> RankRuntime<'a> {
         unsafe {
             if let Some(prev_use_a) = fused_prev_post {
                 let r_in = if prev_use_a { w.r_a.buffer } else { w.r_b.buffer };
-                self.programs.ihc_post_pre.launch(
+                self.live.launch(
+                    &self.programs.ihc_post_pre,
                     &[
                         self.shared.delta_norm.buffer.ptr,
                         r_in.ptr,
@@ -1046,7 +1139,8 @@ impl<'a> RankRuntime<'a> {
                     self.stream.raw,
                 )?;
             } else {
-                self.programs.ihc_pre.launch(
+                self.live.launch(
+                    &self.programs.ihc_pre,
                     &[
                         r_cur.ptr,
                         self.weights.buf(&format!("{p}.hc_attn_layer.hc_pre.hc_fn"))?.ptr,
@@ -1096,12 +1190,14 @@ impl<'a> RankRuntime<'a> {
         let s_rows = [Scalar::I32(rows as i32)];
         // SAFETY: arena weight views and scratch live through stream drain.
         unsafe {
-            self.programs.proj_indexer_wk.launch(
+            self.live.launch(
+                &self.programs.proj_indexer_wk,
                 &[w.y.buffer.ptr, self.weights.weight(&format!("{ip}.token_key_projection"))?.ptr, self.shared.idx_tk_raw.buffer.ptr],
                 &s_rows, self.stream.raw,
             )?;
             let tk_w = self.weights.buf(&format!("{ip}.token_key_norm.weight"))?.ptr;
-            self.programs.rms_norm_128.launch(
+            self.live.launch(
+                &self.programs.rms_norm_128,
                 &[self.shared.idx_tk_raw.buffer.ptr, tk_w, tk_w, tk_w, tk_w, tk_w, self.shared.idx_tk.buffer.ptr],
                 &s_rows, self.stream.raw,
             )
@@ -1115,15 +1211,18 @@ impl<'a> RankRuntime<'a> {
         let inv_freq = self.weights.inv_freq_dsa.buffer.ptr;
         // SAFETY: arena weight views and scratch live through stream drain.
         unsafe {
-            self.programs.proj_indexer_wq_b.launch(
+            self.live.launch(
+                &self.programs.proj_indexer_wq_b,
                 &[self.shared.q_resid.buffer.ptr, self.weights.weight(&format!("{ip}.query_projection"))?.ptr, self.shared.idx_q_raw.buffer.ptr],
                 &s_rows, self.stream.raw,
             )?;
-            self.programs.proj_indexer_weights.launch(
+            self.live.launch(
+                &self.programs.proj_indexer_weights,
                 &[w.y.buffer.ptr, self.weights.weight(&format!("{ip}.head_weight_projection"))?.ptr, self.shared.idx_w_raw.buffer.ptr],
                 &s_rows, self.stream.raw,
             )?;
-            self.programs.indexer_query_rope.launch(
+            self.live.launch(
+                &self.programs.indexer_query_rope,
                 &[
                     self.shared.idx_q_raw.buffer.ptr,
                     self.shared.idx_w_raw.buffer.ptr,
@@ -1269,7 +1368,8 @@ impl<'a> RankRuntime<'a> {
         let w = &self.waves[wave_slot];
         // SAFETY: cache and scratch live through stream drain.
         unsafe {
-            self.programs.mla_dsa_decode.launch(
+            self.live.launch(
+                &self.programs.mla_dsa_decode,
                 &[
                     self.shared.query.buffer.ptr,
                     kv_cache_buf.ptr,
@@ -1304,7 +1404,8 @@ impl<'a> RankRuntime<'a> {
         };
         // SAFETY: cache and scratch live through stream drain.
         unsafe {
-            swa_prog.launch(
+            self.live.launch(
+                swa_prog,
                 &[
                     self.shared.query.buffer.ptr,
                     kv_cache_buf.ptr,
@@ -1346,7 +1447,8 @@ impl<'a> RankRuntime<'a> {
         let s_rows = [Scalar::I32(rows as i32)];
         // SAFETY: arena weights and scratch live through stream drain.
         unsafe {
-            sink_uv.launch(
+            self.live.launch(
+                sink_uv,
                 &[
                     self.shared.attn_out.buffer.ptr,
                     w_uv,
@@ -1382,11 +1484,13 @@ impl<'a> RankRuntime<'a> {
         // SAFETY: arena weights and scratch live through stream drain.
         unsafe {
             let ppn = self.weights.buf(&format!("{p}.self_attn.post_proj_norm.weight"))?.ptr;
-            self.programs.rms_norm_3072.launch(
+            self.live.launch(
+                &self.programs.rms_norm_3072,
                 &[self.shared.delta.buffer.ptr, ppn, ppn, ppn, ppn, ppn, self.shared.delta_norm.buffer.ptr],
                 &s_rows, self.stream.raw,
             )?;
-            self.programs.ihc_post_pre.launch(
+            self.live.launch(
+                &self.programs.ihc_post_pre,
                 &[
                     self.shared.delta_norm.buffer.ptr,
                     r_in.ptr,
@@ -1427,7 +1531,8 @@ impl<'a> RankRuntime<'a> {
         )?;
         // SAFETY: arena weights and scratch live through stream drain.
         unsafe {
-            self.programs.post_silu_split_dense.launch(
+            self.live.launch(
+                &self.programs.post_silu_split_dense,
                 &[self.shared.ffn_gate.buffer.ptr, self.shared.ffn_up.buffer.ptr, self.shared.ffn_act.buffer.ptr],
                 &s_rows, self.stream.raw,
             )?;
@@ -1470,32 +1575,63 @@ impl<'a> RankRuntime<'a> {
         let s_rows = [Scalar::I32(rows as i32)];
         // SAFETY: all buffers live through stream drain.
         unsafe {
-            self.programs.proj_router(phase).launch(
+            self.live.launch(
+                self.programs.proj_router(phase),
                 &[w.y.buffer.ptr, self.weights.weight(&format!("{p}.mlp.gate"))?.ptr, self.shared.router_logits.buffer.ptr],
                 &s_rows, self.stream.raw,
             )?;
             let bias = self.weights.buf(&format!("{p}.mlp.gate.e_score_correction_bias"))?.ptr;
-            self.device.library.copy_d2d_async(
-                self.shared.router_select.buffer,
-                self.shared.router_logits.buffer,
-                rows * EXPERTS * 4,
-                self.stream.raw,
-            )?;
-            self.device.library.router_select(
-                self.shared.router_select.buffer.ptr,
-                bias,
-                std::ptr::null(),
-                std::ptr::null(),
-                self.shared.route_ids.buffer.ptr,
-                self.shared.route_weights.buffer.ptr,
-                rows,
-                EXPERTS,
-                TOPK,
-                routed_scaling_factor,
-                true,
-                self.stream.raw,
-            )?;
-            self.programs.route_weights.launch(
+            let live_rows = self.live.live_rows();
+            if live_rows.is_null() {
+                self.device.library.copy_d2d_async(
+                    self.shared.router_select.buffer,
+                    self.shared.router_logits.buffer,
+                    rows * EXPERTS * 4,
+                    self.stream.raw,
+                )?;
+                self.device.library.router_select(
+                    self.shared.router_select.buffer.ptr,
+                    bias,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    self.shared.route_ids.buffer.ptr,
+                    self.shared.route_weights.buffer.ptr,
+                    rows,
+                    EXPERTS,
+                    TOPK,
+                    routed_scaling_factor,
+                    true,
+                    self.stream.raw,
+                )?;
+            } else {
+                // Bucketed section: copy the live rows only, and the selector masks padded
+                // rows (ids = UINT32_MAX, weight 0) inside this rank's own route planes.
+                self.device.library.copy_rows_live_async(
+                    self.shared.router_select.buffer,
+                    self.shared.router_logits.buffer,
+                    EXPERTS * 4,
+                    rows,
+                    live_rows,
+                    self.stream.raw,
+                )?;
+                self.device.library.router_select_live(
+                    self.shared.router_select.buffer.ptr,
+                    bias,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    self.shared.route_ids.buffer.ptr,
+                    self.shared.route_weights.buffer.ptr,
+                    rows,
+                    EXPERTS,
+                    TOPK,
+                    routed_scaling_factor,
+                    true,
+                    live_rows,
+                    self.stream.raw,
+                )?;
+            }
+            self.live.launch(
+                &self.programs.route_weights,
                 &[self.shared.router_logits.buffer.ptr, bias, self.shared.route_ids.buffer.ptr, self.shared.route_weights.buffer.ptr],
                 &s_rows, self.stream.raw,
             )?;
@@ -1509,7 +1645,8 @@ impl<'a> RankRuntime<'a> {
                 self.shared.latent_in.buffer,
             )?;
             let grid = self.quantize_grid.blocks(rows, LATENT_H);
-            self.programs.expert_input_quant.launch(
+            self.live.launch(
+                &self.programs.expert_input_quant,
                 &[
                     self.shared.latent_in.buffer.ptr,
                     self.shared.wire_in.buffer.ptr,
@@ -1546,7 +1683,8 @@ impl<'a> RankRuntime<'a> {
                 w.y.buffer,
                 self.shared.ffn_up.buffer,
             )?;
-            self.programs.post_silu_split_shared.launch(
+            self.live.launch(
+                &self.programs.post_silu_split_shared,
                 &[self.shared.ffn_gate.buffer.ptr, self.shared.ffn_up.buffer.ptr, self.shared.ffn_act.buffer.ptr],
                 &s_rows, self.stream.raw,
             )?;
@@ -1632,6 +1770,24 @@ impl<'a> RankRuntime<'a> {
             flags: 0,
         };
         let (a, b) = if rank == 0 { (local, peer) } else { (peer, local) };
+        if let Some(header) = self.live.step_header() {
+            // Bucketed section: the live residual add and egress (or RNE narrow) of `rows` = bucket.
+            // SAFETY: PeerExchange::wait ordered peer_f32_ptr before this kernel; all operands are
+            // disjoint; the wave arena keeps the step header alive through every replay.
+            unsafe {
+                self.f32_add.launch_live(a, b, self.shared.delta_sum_f32.buffer, rows, width, header.live_rows_ptr(),
+                    self.stream.raw)?;
+            }
+            return match egress_stem.and_then(|s| self.weights.native.get(s)) {
+                Some(linear) => linear.egress_live(rows, self.shared.delta_sum_f32.buffer, out_bf16, Some(header),
+                    &self.narrow, self.stream.raw),
+                // SAFETY: f32_add precedes narrowing into the disjoint BF16 consumer buffer.
+                None => unsafe {
+                    self.narrow.launch_live(self.shared.delta_sum_f32.buffer.ptr, out_bf16.ptr, rows, width,
+                        header.live_rows_ptr(), self.stream.raw)
+                },
+            };
+        }
         // SAFETY: PeerExchange::wait ordered peer_f32_ptr before this kernel; all operands are disjoint.
         unsafe {
             self.f32_add.launch(a, b, self.shared.delta_sum_f32.buffer, elems, self.stream.raw)?;
@@ -1767,15 +1923,29 @@ impl<'a> RankRuntime<'a> {
                 self.shared.routed_latent.buffer,
                 self.shared.routed_out.buffer,
             )?;
-            // SAFETY: routed_out and shared_out finished in stream order into disjoint delta.
+            let live_rows = self.live.live_rows();
+            // SAFETY: routed_out and shared_out finished in stream order into disjoint delta; a
+            // bucketed section's header outlives every replay.
             unsafe {
-                self.bf16_add.launch(
-                    self.shared.routed_out.buffer,
-                    w.shared_out.buffer,
-                    self.shared.delta.buffer,
-                    rows * H,
-                    self.stream.raw,
-                )?;
+                if live_rows.is_null() {
+                    self.bf16_add.launch(
+                        self.shared.routed_out.buffer,
+                        w.shared_out.buffer,
+                        self.shared.delta.buffer,
+                        rows * H,
+                        self.stream.raw,
+                    )?;
+                } else {
+                    self.bf16_add.launch_live(
+                        self.shared.routed_out.buffer,
+                        w.shared_out.buffer,
+                        self.shared.delta.buffer,
+                        rows,
+                        H,
+                        live_rows,
+                        self.stream.raw,
+                    )?;
+                }
             }
         }
         let ffn_norm_name = if prev.is_dense {
@@ -1786,7 +1956,8 @@ impl<'a> RankRuntime<'a> {
         // SAFETY: arena weights and scratch live through stream drain.
         unsafe {
             let nw = self.weights.buf(&ffn_norm_name)?.ptr;
-            self.programs.rms_norm_3072.launch(
+            self.live.launch(
+                &self.programs.rms_norm_3072,
                 &[self.shared.delta.buffer.ptr, nw, nw, nw, nw, nw, self.shared.delta_norm.buffer.ptr],
                 &[Scalar::I32(rows as i32)], self.stream.raw,
             )
@@ -1826,7 +1997,8 @@ impl<'a> RankRuntime<'a> {
         };
         // SAFETY: arena weights and scratch live through stream drain.
         unsafe {
-            self.programs.ihc_post.launch(
+            self.live.launch(
+                &self.programs.ihc_post,
                 &[self.shared.delta_norm.buffer.ptr, r_in.ptr, w.post_ffn.buffer.ptr, r_out.ptr],
                 &[Scalar::I32(rows as i32)], self.stream.raw,
             )
@@ -1896,8 +2068,11 @@ impl<'a> RankRuntime<'a> {
         }
         let usage = usage.context("Hy4 expert usage owner missing")?;
         let tally = usage.routes(self.device.id, layer, phase)?;
+        // A bucketed section counts its live rows only.
+        let live_rows = self.live.live_rows();
+        let real_rows = (!live_rows.is_null()).then(|| live_rows.cast::<i32>());
         // SAFETY: canonical router wrote route_ids on this stream; engine drains before dropping counters.
-        unsafe { tally.record(self.shared.route_ids.buffer.ptr, rows, None, u32::MAX, true, self.stream.raw) }
+        unsafe { tally.record(self.shared.route_ids.buffer.ptr, rows, real_rows, u32::MAX, true, self.stream.raw) }
     }
 }
 
@@ -1935,6 +2110,12 @@ struct DeferredFfn {
 struct ActiveBatch {
     wave_slot: usize,
     rows: usize,
+    /// The rows every target section keys at and launches with: the bucket rung
+    /// (`live::graph_rows`) in a bucketed step, else `rows`.
+    graph_rows: usize,
+    /// A bucketed step (`--decode-graph-buckets on`): target sections launch their live
+    /// twins at `graph_rows` with the wave's uploaded step header.
+    bucketed: bool,
     max_seq_end: usize,
     pt_stride: usize,
     ctx_pt_stride: usize,
@@ -1963,6 +2144,14 @@ struct ActiveBatch {
     prewarm: bool,
 }
 
+impl ActiveBatch {
+    /// The step header `r`'s target sections run under: its wave's header plane in a
+    /// bucketed step, `None` (exact launches) otherwise.
+    fn header(&self, r: &RankRuntime<'_>) -> Option<DecodeStepHeaderDeviceRef> {
+        self.bucketed.then(|| r.waves[self.wave_slot].step_header_ref)
+    }
+}
+
 /// Fixed graphed SWA `batch` scalar for `rows` active rows under `max_sequences`.
 ///
 /// Padding `swa_cu_seqlens` (trailing `rows`) and `swa_seqlens` (trailing `0`) from
@@ -1973,15 +2162,20 @@ pub(crate) fn graphed_swa_batch(rows: usize, max_sequences: usize) -> usize {
 }
 
 /// Pad `swa_cu_bytes` (`[members_len + 1]` i32s) and `swa_seqlens_bytes` (`[members_len]` i32s)
-/// with empty trailing requests (`cu = rows`, `seqlen = 0`) up to `graphed_swa_batch(rows, max_sequences)`.
+/// with empty trailing requests (`cu = rows`, `seqlen = 0`) up to
+/// `graphed_swa_batch(graph_rows, max_sequences)`. `rows` are the live rows; `graph_rows` the
+/// rows the SWA decode launches with (`rows`, or the bucket rung in a bucketed step, whose
+/// masked rows `rows..graph_rows` exit before resolving a member).
 pub(crate) fn pad_swa_metadata(
     swa_cu_bytes: &mut Vec<u8>,
     swa_seqlens_bytes: &mut Vec<u8>,
     members_len: usize,
     rows: usize,
+    graph_rows: usize,
     max_sequences: usize,
 ) -> usize {
-    let batch = graphed_swa_batch(rows, max_sequences);
+    debug_assert!(rows <= graph_rows);
+    let batch = graphed_swa_batch(graph_rows, max_sequences);
     debug_assert!(members_len <= batch);
     for _ in members_len..batch {
         swa_cu_bytes.extend_from_slice(&(rows as i32).to_le_bytes());
@@ -2005,6 +2199,10 @@ pub(crate) struct Hy4Engine<'a> {
     max_seq_pages: usize,
     context_split: bool,
     graphs_enabled: Cell<bool>,
+    /// What `configure_graphs` resolved (the flag and every rank's graph reserve).
+    graph_state: DecodeGraphState,
+    /// The bucketed decode width when `--decode-graph-buckets` resolved active, else `None`.
+    live_width: Option<usize>,
     graph_cycles: RefCell<Option<graph_device::EventCycles<'a>>>,
     swa_pt_host: Vec<i32>,
     metadata_uploads: Vec<Vec<MetadataUpload<'a>>>,
@@ -2238,12 +2436,14 @@ impl<'a> Hy4Engine<'a> {
             let bf16_add = device.run(|| device.library.bf16_add())?;
             let f32_add = device.run(|| device.library.f32_add())?;
             let bf16_f32_add = device.run(|| device.library.bf16_f32_add())?;
+            let narrow = device.run(|| device.library.f32_bf16_narrow())?;
             let quantize_grid = Fp8QuantizeGrid::new(sms, None)?;
             ranks.push(RankRuntime {
                 graphs: Hy4Graphs::new(),
                 device,
                 stream,
                 programs: progs,
+                live: LivePrograms::default(),
                 mla_splits,
                 weights,
                 l2_prefetch: None,
@@ -2254,6 +2454,7 @@ impl<'a> Hy4Engine<'a> {
                 bf16_add,
                 f32_add,
                 bf16_f32_add,
+                narrow,
                 quantize_grid,
                 onboarded_experts: RefCell::new(onboarded_experts[rank].take()),
                 bms: None,
@@ -2346,6 +2547,8 @@ impl<'a> Hy4Engine<'a> {
             max_seq_pages: max_seq_pages.max(16),
             context_split,
             graphs_enabled: Cell::new(false),
+            graph_state: DecodeGraphState::Off,
+            live_width: None,
             graph_cycles: RefCell::new(None),
             swa_pt_host,
             metadata_uploads,
@@ -2638,6 +2841,7 @@ impl<'a> Hy4Engine<'a> {
         for (r, &policy) in self.ranks.iter_mut().zip(&policies) {
             r.graphs.attach(r.device.library, r.device.id, policy)?;
         }
+        self.graph_state = DecodeGraphState::effective(decode_graphs, policies.iter().copied());
         let enabled = policies.iter().any(|policy| policy.bytes > 0);
         if enabled {
             let streams = self.ranks.iter().map(|r| (r.device.id, r.stream.raw)).collect::<Vec<_>>();
@@ -2653,6 +2857,79 @@ impl<'a> Hy4Engine<'a> {
         self.graphs_enabled.get() && self.ranks.iter().all(|r| r.graphs.attached())
     }
 
+    /// Resolves `--decode-graph-buckets` after [`Self::configure_graphs`] through the shared
+    /// Hy4 resolver (`hy4_common::live::resolve`). Unset/auto on the unqualified family and
+    /// `off` load no twin and keep the exact-row sections. `on` fails closed on eager decode,
+    /// an all-zero graph reserve, `DECODE_ROWS` past 64, a BMS (`i4m`) DSA record,
+    /// `--skip-routed-experts`, any missing `*_live` program, projection twin or native live
+    /// symbol on any rank, or a straddled route edge; when active it loads every rank's
+    /// twins of the programs its bucketed target sections launch.
+    pub(crate) fn configure_live_buckets(&mut self, mode: DecodeGraphBuckets, programs: &'a Programs<'a>) -> Result<()> {
+        let mut ineligible = Vec::new();
+        if self.bms.is_some() {
+            ineligible.push("BMS (i4m) DSA pages have no live decode twins".to_owned());
+        }
+        if self.skip_routed_experts {
+            ineligible.push("--skip-routed-experts decodes eagerly".to_owned());
+        }
+        let ranks = RefCell::new(&mut self.ranks);
+        let native_edges: Cell<Vec<usize>> = Cell::new(Vec::new());
+        let width = live::resolve(
+            "hy4_flash",
+            mode,
+            live::QUALIFIED,
+            self.graph_state,
+            self.decode_rows,
+            |rungs| {
+                let width = rungs.last().copied().unwrap_or(1);
+                let mut missing = Vec::new();
+                let mut edges = Vec::new();
+                for r in ranks.borrow_mut().iter_mut() {
+                    missing.extend(LivePrograms::missing(programs, &live_section_programs(&r.programs)));
+                    let native = &mut r.weights.native;
+                    match r.device.run(|| Ok(native.bind_live_target(programs, rungs))) {
+                        Ok(lacking) => missing.extend(lacking),
+                        Err(error) => ineligible.push(format!("rank device {}: {error:#}", r.device.id)),
+                    }
+                    match r.weights.native.live_thresholds(width) {
+                        Ok(rank_edges) => edges.extend(rank_edges),
+                        Err(error) => ineligible.push(format!("{error:#}")),
+                    }
+                    missing.extend(live::missing_abi(r.device.library, &r.f32_add));
+                }
+                missing.sort();
+                missing.dedup();
+                native_edges.set(edges);
+                LiveDecodeRequirements::checked(ineligible, missing)
+            },
+            |rungs| {
+                let width = rungs.last().copied().unwrap_or(1);
+                let ranks = ranks.borrow();
+                let program_edges = ranks.iter()
+                    .flat_map(|r| LivePrograms::edges(&live_section_programs(&r.programs), width));
+                program_edges.map(|rows| ProjectionThreshold { name: "hy4_flash.program_route", skinny_rows: rows })
+                    .chain(native_edges.take().into_iter()
+                        .map(|rows| ProjectionThreshold { name: "hy4_flash.native_projection", skinny_rows: rows }))
+                    .collect()
+            },
+        )?;
+        if let Some(width) = width {
+            for r in &mut self.ranks {
+                let live = r.device.run(|| LivePrograms::load(programs, &live_section_programs(&r.programs)))?;
+                r.live = live;
+            }
+            tracing::info!(width, rungs = ?live::ladder(width), "Hy4-flash bucketed decode graphs active");
+        }
+        self.live_width = width;
+        Ok(())
+    }
+
+    /// The bucket rung a bucketed decode/verify step of `rows` rows runs its target sections
+    /// at (`live::graph_rows`); exact rows when buckets are off or graphs inactive.
+    pub(crate) fn verify_bucket_rows(&self, rows: usize) -> usize {
+        if self.graphs_active() { live::graph_rows(self.live_width, rows) } else { rows }
+    }
+
     pub(super) fn retained_draft_graph_rows(&self, members: usize) -> usize {
         self.draft.as_ref().map_or(0, |draft| {
             // Lead rank owns the graphed DraftFusion and DraftCorrection sections
@@ -2663,10 +2940,16 @@ impl<'a> Hy4Engine<'a> {
         })
     }
 
+    /// Retained target sections a `rows`-row step replays: its exact-row sections and, in a
+    /// bucketed engine, the sections keyed at its rung.
     pub(crate) fn retained_graph_rows(&self, rows: usize) -> Vec<(i32, usize)> {
+        let rung = live::graph_rows(self.live_width, rows);
         self.ranks
             .iter()
-            .map(|r| (r.device.id, r.graphs.retained_rows(rows)))
+            .map(|r| {
+                let bucketed = if rung == rows { 0 } else { r.graphs.retained_rows(rung) };
+                (r.device.id, r.graphs.retained_rows(rows) + bucketed)
+            })
             .collect()
     }
 
@@ -2832,9 +3115,15 @@ impl<'a> Hy4Engine<'a> {
     fn prewarm_target_row(&mut self, rows: usize) -> Result<()> {
         const _: () = assert!(CANDIDATE_TOPK == super::graphs::PREWARM_SHORT_CONTEXT_TOKENS);
         let engram_wave = self.engram.begin_wave(&(0..0), &[], ReadPriority::Decode)?;
+        // Bucketed sections key at the rung of `rows` (the same `live::graph_rows` a serving
+        // step uses), so the first width reaching a rung captures it and every later width
+        // finds it cached; exact-row sections (`LocalExperts`, `Tail`) capture at every width.
+        let bucketed = live::header(self.live_width, rows, false)?.is_some();
         let mut batch = ActiveBatch {
             wave_slot: 0,
             rows,
+            graph_rows: if bucketed { live::graph_rows(self.live_width, rows) } else { rows },
+            bucketed,
             max_seq_end: 1,
             pt_stride: 1,
             ctx_pt_stride: 1,
@@ -3585,12 +3874,18 @@ impl<'a> Hy4Engine<'a> {
             && self.graphs_active()
             && !self.skip_routed_experts
             && self.dump_dir.is_none();
+        // A graphed step inside the bucketed decode width keys its target sections at the
+        // bucket rung (`live::graph_rows`) and uploads its step header with the metadata.
+        let step_header = if graphed { live::header(self.live_width, rows, self.verifying)? } else { None };
+        let bucketed = step_header.is_some();
+        let graph_rows = if bucketed { live::graph_rows(self.live_width, rows) } else { rows };
         if graphed {
             pad_swa_metadata(
                 &mut swa_cu_bytes,
                 &mut swa_seqlens_bytes,
                 members.len(),
                 rows,
+                graph_rows,
                 self.max_sequences,
             );
         }
@@ -3686,7 +3981,25 @@ impl<'a> Hy4Engine<'a> {
             }
             swa_pt_bytes
         };
-        let cu_singleton: Vec<u8> = (0..=rows).flat_map(|i| (i as i32).to_le_bytes()).collect();
+        // A bucketed step's masked rows `rows..graph_rows` write no KV (slot -1) and read no
+        // candidates; the singleton cu table covers every launched row.
+        if graph_rows > rows {
+            live::pad_positions(rows, graph_rows, &mut pos_i64, &mut pos_i32)?;
+            for row in rows..graph_rows {
+                swa_slots_i64.extend_from_slice(&crate::shared::decode_graph::masked_row(row).kv_slot.to_le_bytes());
+            }
+            if context_decode {
+                for rank in 0..2 {
+                    live::pad_dsa_tables(rows, graph_rows, ctx_pt_stride, &mut dsa_slots_ctx[rank],
+                        &mut limits_ctx[rank], &mut dsa_pt_ctx[rank])?;
+                }
+            } else {
+                live::pad_dsa_tables(rows, graph_rows, pt_stride, &mut dsa_slots_i64, &mut limits_bytes,
+                    &mut dsa_pt_bytes)?;
+            }
+        }
+        let cu_singleton: Vec<u8> = (0..=graph_rows).flat_map(|i| (i as i32).to_le_bytes()).collect();
+        let header_bytes: &[u8] = step_header.as_ref().map_or(&[], |header| &header.as_bytes()[..]);
 
         // Issue background FP8 Engram gather + BF16 decode across all Engram layers in this unit
         // BEFORE launching embed/layer 0 so host I/O overlaps with GPU execution.
@@ -3695,7 +4008,7 @@ impl<'a> Hy4Engine<'a> {
         if context_gathered {
             for rank in 0..2 {
                 self.metadata_uploads[rank][wave_slot].upload(&self.ranks[rank..rank + 1], wave_slot, [
-                    &pos_i64, &pos_i32, &dsa_slots_i64, &swa_slots_i64,
+                    header_bytes, &pos_i64, &pos_i32, &dsa_slots_i64, &swa_slots_i64,
                     &dsa_pt_ctx[rank], &swa_pt_slice_bytes, &cu_singleton, &swa_cu_bytes,
                     &swa_seqlens_bytes, &limits_bytes, &g_pos_bytes, &g_slots_bytes,
                     &ctx_gather_bytes, &ctx_commit_bytes[rank],
@@ -3704,7 +4017,7 @@ impl<'a> Hy4Engine<'a> {
         } else if context_decode {
             for rank in 0..2 {
                 self.metadata_uploads[rank][wave_slot].upload(&self.ranks[rank..rank + 1], wave_slot, [
-                    &pos_i64, &pos_i32, &dsa_slots_ctx[rank], &swa_slots_i64,
+                    header_bytes, &pos_i64, &pos_i32, &dsa_slots_ctx[rank], &swa_slots_i64,
                     &dsa_pt_ctx[rank], &swa_pt_slice_bytes, &cu_singleton, &swa_cu_bytes,
                     &swa_seqlens_bytes, &limits_ctx[rank], &g_pos_bytes, &g_slots_ctx[rank],
                     &[], &[],
@@ -3712,7 +4025,7 @@ impl<'a> Hy4Engine<'a> {
             }
         } else {
             self.metadata_uploads[0][wave_slot].upload(&self.ranks, wave_slot, [
-                &pos_i64, &pos_i32, &dsa_slots_i64, &swa_slots_i64,
+                header_bytes, &pos_i64, &pos_i32, &dsa_slots_i64, &swa_slots_i64,
                 &dsa_pt_bytes, &swa_pt_slice_bytes, &cu_singleton, &swa_cu_bytes,
                 &swa_seqlens_bytes, &limits_bytes, &g_pos_bytes, &g_slots_bytes,
                 &[], &[],
@@ -3783,6 +4096,8 @@ impl<'a> Hy4Engine<'a> {
         Ok(ActiveBatch {
             wave_slot,
             rows,
+            graph_rows,
+            bucketed,
             max_seq_end,
             pt_stride,
             ctx_pt_stride,
@@ -5157,7 +5472,7 @@ impl<'a> Hy4Engine<'a> {
         let swa_pt_stride = batch.swa_pt_stride;
         let members_len = batch.members.len();
         let swa_batch = if batch.graphed {
-            graphed_swa_batch(rows, self.max_sequences)
+            graphed_swa_batch(batch.graph_rows, self.max_sequences)
         } else {
             members_len
         };
@@ -5193,8 +5508,15 @@ impl<'a> Hy4Engine<'a> {
         //   Case 2B (TP2): rank-local attention sections, peer join outside capture.
         if batch.graphed {
             let has_prev_ffn = prev_ffn.is_some();
+            // Bucketed step: every target section keys at the rung and launches its live
+            // twins there under the rank's step header; exact-row steps keep `rows`.
+            let grows = batch.graph_rows;
+            // Local EXL3 experts have no live kernel: a bucketed step moves them (and their
+            // usage tally) out of the fused section into an exact-row `LocalExperts` section.
+            let split_experts = batch.bucketed && !is_dense;
             if gpus == 1 && local_ffn_route {
                 let r = &self.ranks[0];
+                let hdr = batch.header(r);
                 let kv_cache_buf = if is_sparse {
                     r.cache.dsa_kv_layer(self.dsa_index_of[&layer])?
                 } else {
@@ -5202,42 +5524,47 @@ impl<'a> Hy4Engine<'a> {
                 };
                 if !is_sparse {
                     r.graphs.run(
-                        GraphKey::with_prev_ffn(layer, rows, GraphSection::SwaLocal, has_prev_ffn),
+                        GraphKey::with_prev_ffn(layer, grows, GraphSection::SwaLocal, has_prev_ffn),
                         &r.stream,
                         || {
-                            r.device.run(|| {
+                            r.section(hdr, || {
                                 r.finish_prev_and_attn_pre(
                                     0, 1, prev_ffn, prev_use_a, skip_routed, std::ptr::null_mut(),
                                     routed_recv_offset, engram_slot, &p, layer, false, local_heads,
-                                    wave_slot, rows, phase, use_a, kv_cache_buf,
+                                    wave_slot, grows, phase, use_a, kv_cache_buf,
                                 )?;
-                                r.swa_attn(kv_cache_buf, wave_slot, rows, swa_batch, swa_pt_stride, decode_attention)?;
-                                r.attn_out(&p, layer, false, 1, local_heads, rows, phase)?;
-                                r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
+                                r.swa_attn(kv_cache_buf, wave_slot, grows, swa_batch, swa_pt_stride, decode_attention)?;
+                                r.attn_out(&p, layer, false, 1, local_heads, grows, phase)?;
+                                r.post_attn_ihc(&p, wave_slot, grows, use_a)?;
                                 if is_dense {
-                                    r.dense_ffn(&p, 1, wave_slot, rows, phase)?;
+                                    r.dense_ffn(&p, 1, wave_slot, grows, phase)?;
                                 } else {
-                                    r.moe_router_shared(&p, 1, wave_slot, rows, routed_scale, phase)?;
-                                    r.local_exl3(layer, 1, rows, skip_routed)?;
-                                    r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)?;
+                                    r.moe_router_shared(&p, 1, wave_slot, grows, routed_scale, phase)?;
+                                    if !split_experts {
+                                        r.local_exl3(layer, 1, rows, skip_routed)?;
+                                        r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)?;
+                                    }
                                 }
                                 Ok(())
                             })
                         },
                     )?;
+                    if split_experts {
+                        r.local_experts_exact(layer, 1, rows, skip_routed, usage, count_usage, usage_phase, true)?;
+                    }
                 } else {
                     let dsa_idx = self.dsa_index_of[&layer];
                     r.graphs.run(
-                        GraphKey::with_prev_ffn(layer, rows, GraphSection::DsaPre, has_prev_ffn),
+                        GraphKey::with_prev_ffn(layer, grows, GraphSection::DsaPre, has_prev_ffn),
                         &r.stream,
                         || {
-                            r.device.run(|| {
+                            r.section(hdr, || {
                                 r.finish_prev_and_attn_pre(
                                     0, 1, prev_ffn, prev_use_a, skip_routed, std::ptr::null_mut(),
                                     routed_recv_offset, engram_slot, &p, layer, true, local_heads,
-                                    wave_slot, rows, phase, use_a, kv_cache_buf,
+                                    wave_slot, grows, phase, use_a, kv_cache_buf,
                                 )?;
-                                r.dsa_index_wk(&p, wave_slot, rows)
+                                r.dsa_index_wk(&p, wave_slot, grows)
                             })
                         },
                     )?;
@@ -5245,24 +5572,29 @@ impl<'a> Hy4Engine<'a> {
                         run_dsa_indexer_eager(r, dsa_idx, max_groups, pt_stride, false)?;
                     }
                     r.graphs.run(
-                        GraphKey::new(layer, rows, GraphSection::DsaLocalPost),
+                        GraphKey::new(layer, grows, GraphSection::DsaLocalPost),
                         &r.stream,
                         || {
-                            r.device.run(|| {
-                                r.dsa_attn(kv_cache_buf, wave_slot, rows, decode_attention)?;
-                                r.attn_out(&p, layer, true, 1, local_heads, rows, phase)?;
-                                r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
+                            r.section(hdr, || {
+                                r.dsa_attn(kv_cache_buf, wave_slot, grows, decode_attention)?;
+                                r.attn_out(&p, layer, true, 1, local_heads, grows, phase)?;
+                                r.post_attn_ihc(&p, wave_slot, grows, use_a)?;
                                 if is_dense {
-                                    r.dense_ffn(&p, 1, wave_slot, rows, phase)?;
+                                    r.dense_ffn(&p, 1, wave_slot, grows, phase)?;
                                 } else {
-                                    r.moe_router_shared(&p, 1, wave_slot, rows, routed_scale, phase)?;
-                                    r.local_exl3(layer, 1, rows, skip_routed)?;
-                                    r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)?;
+                                    r.moe_router_shared(&p, 1, wave_slot, grows, routed_scale, phase)?;
+                                    if !split_experts {
+                                        r.local_exl3(layer, 1, rows, skip_routed)?;
+                                        r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)?;
+                                    }
                                 }
                                 Ok(())
                             })
                         },
                     )?;
+                    if split_experts {
+                        r.local_experts_exact(layer, 1, rows, skip_routed, usage, count_usage, usage_phase, true)?;
+                    }
                 }
                 batch.use_a = !use_a;
                 batch.prev_ffn_deferred = Some(DeferredFfn {
@@ -5279,6 +5611,7 @@ impl<'a> Hy4Engine<'a> {
             // so the boundary is the Spark NIC exchange (and eager DSA pending D2D/score/topk).
             if gpus == 1 {
                 let r = &self.ranks[0];
+                let hdr = batch.header(r);
                 let kv_cache_buf = if is_sparse {
                     r.cache.dsa_kv_layer(self.dsa_index_of[&layer])?
                 } else {
@@ -5286,20 +5619,20 @@ impl<'a> Hy4Engine<'a> {
                 };
                 if !is_sparse {
                     r.graphs.run(
-                        GraphKey::with_prev_ffn(layer, rows, GraphSection::SwaSpark, has_prev_ffn),
+                        GraphKey::with_prev_ffn(layer, grows, GraphSection::SwaSpark, has_prev_ffn),
                         &r.stream,
                         || {
-                            r.device.run(|| {
+                            r.section(hdr, || {
                                 r.finish_prev_and_attn_pre(
                                     0, 1, prev_ffn, prev_use_a, skip_routed, std::ptr::null_mut(),
                                     routed_recv_offset, engram_slot, &p, layer, false, local_heads,
-                                    wave_slot, rows, phase, use_a, kv_cache_buf,
+                                    wave_slot, grows, phase, use_a, kv_cache_buf,
                                 )?;
-                                r.swa_attn(kv_cache_buf, wave_slot, rows, swa_batch, swa_pt_stride, decode_attention)?;
-                                r.attn_out(&p, layer, false, 1, local_heads, rows, phase)?;
-                                r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
-                                r.moe_router(&p, wave_slot, rows, routed_scale, phase)?;
-                                r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)
+                                r.swa_attn(kv_cache_buf, wave_slot, grows, swa_batch, swa_pt_stride, decode_attention)?;
+                                r.attn_out(&p, layer, false, 1, local_heads, grows, phase)?;
+                                r.post_attn_ihc(&p, wave_slot, grows, use_a)?;
+                                r.moe_router(&p, wave_slot, grows, routed_scale, phase)?;
+                                r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, grows)
                             })
                         },
                     )?;
@@ -5312,18 +5645,18 @@ impl<'a> Hy4Engine<'a> {
                         GraphSection::DsaPre
                     };
                     r.graphs.run(
-                        GraphKey::with_prev_ffn(layer, rows, pre_section, has_prev_ffn),
+                        GraphKey::with_prev_ffn(layer, grows, pre_section, has_prev_ffn),
                         &r.stream,
                         || {
-                            r.device.run(|| {
+                            r.section(hdr, || {
                                 r.finish_prev_and_attn_pre(
                                     0, 1, prev_ffn, prev_use_a, skip_routed, std::ptr::null_mut(),
                                     routed_recv_offset, engram_slot, &p, layer, true, local_heads,
-                                    wave_slot, rows, phase, use_a, kv_cache_buf,
+                                    wave_slot, grows, phase, use_a, kv_cache_buf,
                                 )?;
-                                r.dsa_index_wk(&p, wave_slot, rows)?;
+                                r.dsa_index_wk(&p, wave_slot, grows)?;
                                 if need_score {
-                                    r.dsa_index_q(&p, wave_slot, rows)?;
+                                    r.dsa_index_q(&p, wave_slot, grows)?;
                                 }
                                 Ok(())
                             })
@@ -5333,15 +5666,15 @@ impl<'a> Hy4Engine<'a> {
                         run_dsa_indexer_eager(r, dsa_idx, max_groups, pt_stride, true)?;
                     }
                     r.graphs.run(
-                        GraphKey::new(layer, rows, GraphSection::DsaSparkPost),
+                        GraphKey::new(layer, grows, GraphSection::DsaSparkPost),
                         &r.stream,
                         || {
-                            r.device.run(|| {
-                                r.dsa_attn(kv_cache_buf, wave_slot, rows, decode_attention)?;
-                                r.attn_out(&p, layer, true, 1, local_heads, rows, phase)?;
-                                r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
-                                r.moe_router(&p, wave_slot, rows, routed_scale, phase)?;
-                                r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)
+                            r.section(hdr, || {
+                                r.dsa_attn(kv_cache_buf, wave_slot, grows, decode_attention)?;
+                                r.attn_out(&p, layer, true, 1, local_heads, grows, phase)?;
+                                r.post_attn_ihc(&p, wave_slot, grows, use_a)?;
+                                r.moe_router(&p, wave_slot, grows, routed_scale, phase)?;
+                                r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, grows)
                             })
                         },
                     )?;
@@ -5354,20 +5687,21 @@ impl<'a> Hy4Engine<'a> {
             // Case 2B: TP2 layer — rank-local attention sections, peer join outside capture.
             if !is_sparse {
                 for (rank, r) in self.ranks.iter().enumerate() {
+                    let hdr = batch.header(r);
                     let kv_cache_buf = r.cache.swa_layer_bank(self.swa_index_of[&layer])?;
                     let ffn_recv = ffn_recv_ptrs[rank];
                     r.graphs.run(
-                        GraphKey::with_prev_ffn(layer, rows, GraphSection::SwaAttn, has_prev_ffn),
+                        GraphKey::with_prev_ffn(layer, grows, GraphSection::SwaAttn, has_prev_ffn),
                         &r.stream,
                         || {
-                            r.device.run(|| {
+                            r.section(hdr, || {
                                 r.finish_prev_and_attn_pre(
                                     rank, gpus, prev_ffn, prev_use_a, skip_routed, ffn_recv,
                                     routed_recv_offset, engram_slot, &p, layer, false, local_heads,
-                                    wave_slot, rows, phase, use_a, kv_cache_buf,
+                                    wave_slot, grows, phase, use_a, kv_cache_buf,
                                 )?;
-                                r.swa_attn(kv_cache_buf, wave_slot, rows, swa_batch, swa_pt_stride, decode_attention)?;
-                                r.attn_out(&p, layer, false, gpus, local_heads, rows, phase)
+                                r.swa_attn(kv_cache_buf, wave_slot, grows, swa_batch, swa_pt_stride, decode_attention)?;
+                                r.attn_out(&p, layer, false, gpus, local_heads, grows, phase)
                             })
                         },
                     )?;
@@ -5376,19 +5710,20 @@ impl<'a> Hy4Engine<'a> {
                 let dsa_idx = self.dsa_index_of[&layer];
                 // Phase-by-phase across ranks so GPU 1 starts DsaPre before GPU 0 queues eager indexer D2D copies.
                 for (rank, r) in self.ranks.iter().enumerate() {
+                    let hdr = batch.header(r);
                     let kv_cache_buf = r.cache.dsa_kv_layer(dsa_idx)?;
                     let ffn_recv = ffn_recv_ptrs[rank];
                     r.graphs.run(
-                        GraphKey::with_prev_ffn(layer, rows, GraphSection::DsaPre, has_prev_ffn),
+                        GraphKey::with_prev_ffn(layer, grows, GraphSection::DsaPre, has_prev_ffn),
                         &r.stream,
                         || {
-                            r.device.run(|| {
+                            r.section(hdr, || {
                                 r.finish_prev_and_attn_pre(
                                     rank, gpus, prev_ffn, prev_use_a, skip_routed, ffn_recv,
                                     routed_recv_offset, engram_slot, &p, layer, true, local_heads,
-                                    wave_slot, rows, phase, use_a, kv_cache_buf,
+                                    wave_slot, grows, phase, use_a, kv_cache_buf,
                                 )?;
-                                r.dsa_index_wk(&p, wave_slot, rows)
+                                r.dsa_index_wk(&p, wave_slot, grows)
                             })
                         },
                     )?;
@@ -5578,33 +5913,36 @@ impl<'a> Hy4Engine<'a> {
             [std::ptr::null_mut(); 2]
         };
         if batch.graphed {
+            // Bucketed step: keyed at the rung, live launches under the rank's step header.
+            let grows = batch.graph_rows;
             for (rank, r) in self.ranks.iter().enumerate() {
                 let recv_ptr = attn_recv[rank];
+                let hdr = batch.header(r);
                 r.graphs.run(
-                    GraphKey::new(layer, rows, if local_experts { GraphSection::FfnFrontend } else { GraphSection::SparkRouter }),
+                    GraphKey::new(layer, grows, if local_experts { GraphSection::FfnFrontend } else { GraphSection::SparkRouter }),
                     &r.stream,
                     || {
-                        r.device.run(|| {
+                        r.section(hdr, || {
                             if reduce_attn {
                                 r.reduce_f32_to_bf16_local(
-                                    rank, rows, H, Some(&o_stem), r.shared.delta_f32.buffer, recv_ptr, r.shared.delta.buffer,
+                                    rank, grows, H, Some(&o_stem), r.shared.delta_f32.buffer, recv_ptr, r.shared.delta.buffer,
                                 )?;
                             }
                             if deferred {
-                                r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
+                                r.post_attn_ihc(&p, wave_slot, grows, use_a)?;
                             }
                             if local_experts {
-                                r.moe_router_shared(&p, gpus, wave_slot, rows, routed_scale, phase)?;
+                                r.moe_router_shared(&p, gpus, wave_slot, grows, routed_scale, phase)?;
                             } else if rank == 0 {
-                                r.moe_router(&p, wave_slot, rows, routed_scale, phase)?;
+                                r.moe_router(&p, wave_slot, grows, routed_scale, phase)?;
                             } else {
                                 // TP2 Spark-routed rank 1 does not run the router or Spark send;
                                 // fuse its shared FFN into `SparkRouter` (matching GLM 5.3) so it
                                 // overlaps rank 0's router + Spark RTT in one graph executable.
-                                r.shared_ffn(&p, gpus, wave_slot, rows, phase)?;
+                                r.shared_ffn(&p, gpus, wave_slot, grows, phase)?;
                             }
                             if rank == 0 {
-                                r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)?;
+                                r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, grows)?;
                             }
                             Ok(())
                         })
@@ -5774,24 +6112,27 @@ impl<'a> Hy4Engine<'a> {
             [std::ptr::null_mut(); 2]
         };
 
+        // Bucketed step: keyed at the rung, live launches under the rank's step header.
+        let grows = batch.graph_rows;
         if self.cfg.dense_layer[layer] {
             for (rank, r) in self.ranks.iter().enumerate() {
                 let recv_ptr = attn_recv[rank];
                 if batch.graphed {
+                    let hdr = batch.header(r);
                     r.graphs.run(
-                        GraphKey::new(layer, rows, GraphSection::FfnFrontend),
+                        GraphKey::new(layer, grows, GraphSection::FfnFrontend),
                         &r.stream,
                         || {
-                            r.device.run(|| {
+                            r.section(hdr, || {
                                 if reduce_attn {
                                     r.reduce_f32_to_bf16_local(
-                                        rank, rows, H, Some(&o_stem), r.shared.delta_f32.buffer, recv_ptr, r.shared.delta.buffer,
+                                        rank, grows, H, Some(&o_stem), r.shared.delta_f32.buffer, recv_ptr, r.shared.delta.buffer,
                                     )?;
                                 }
                                 if deferred {
-                                    r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
+                                    r.post_attn_ihc(&p, wave_slot, grows, use_a)?;
                                 }
-                                r.dense_ffn(&p, gpus, wave_slot, rows, phase)
+                                r.dense_ffn(&p, gpus, wave_slot, grows, phase)
                             })
                         },
                     )?;
@@ -5818,30 +6159,39 @@ impl<'a> Hy4Engine<'a> {
         }
 
         if batch.graphed {
+            // Local EXL3 experts have no live kernel: a bucketed step runs them (and the usage
+            // tally) in an exact-row `LocalExperts` section right after the bucketed frontend.
+            let split_experts = batch.bucketed;
             for (rank, r) in self.ranks.iter().enumerate() {
                 let recv_ptr = attn_recv[rank];
+                let hdr = batch.header(r);
                 r.graphs.run(
-                    GraphKey::new(layer, rows, GraphSection::FfnFrontend),
+                    GraphKey::new(layer, grows, GraphSection::FfnFrontend),
                     &r.stream,
                     || {
-                        r.device.run(|| {
+                        r.section(hdr, || {
                             if reduce_attn {
                                 r.reduce_f32_to_bf16_local(
-                                    rank, rows, H, Some(&o_stem), r.shared.delta_f32.buffer, recv_ptr, r.shared.delta.buffer,
+                                    rank, grows, H, Some(&o_stem), r.shared.delta_f32.buffer, recv_ptr, r.shared.delta.buffer,
                                 )?;
                             }
                             if deferred {
-                                r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
+                                r.post_attn_ihc(&p, wave_slot, grows, use_a)?;
                             }
-                            r.moe_router_shared(&p, gpus, wave_slot, rows, routed_scale, phase)?;
-                            r.local_exl3(layer, gpus, rows, skip_routed)?;
-                            if rank == 0 {
-                                r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)?;
+                            r.moe_router_shared(&p, gpus, wave_slot, grows, routed_scale, phase)?;
+                            if !split_experts {
+                                r.local_exl3(layer, gpus, rows, skip_routed)?;
+                                if rank == 0 {
+                                    r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)?;
+                                }
                             }
                             Ok(())
                         })
                     },
                 )?;
+                if split_experts {
+                    r.local_experts_exact(layer, gpus, rows, skip_routed, usage, count_usage, usage_phase, rank == 0)?;
+                }
             }
             if deferred {
                 batch.post_attn_deferred = false;
@@ -7202,7 +7552,9 @@ mod tests {
         let frontend = prod.split("fn run_moe_frontend(").nth(1).unwrap()
             .split("fn run_spark_shared_ffn(").next().unwrap();
         assert_eq!(frontend.matches("else if rank == 0 {").count(), 2);
-        assert_eq!(frontend.matches("r.moe_router(&p, wave_slot, rows, routed_scale, phase)?;").count(), 2);
+        // Graphed (keyed at the bucket rung under buckets) and eager.
+        assert_eq!(frontend.matches("r.moe_router(&p, wave_slot, grows, routed_scale, phase)?;").count(), 1);
+        assert_eq!(frontend.matches("r.moe_router(&p, wave_slot, rows, routed_scale, phase)?;").count(), 1);
     }
     #[test]
     fn spark_shared_runs_between_send_and_land() {
@@ -7258,7 +7610,7 @@ mod tests {
             .split("fn run_spark_shared_ffn(").next().unwrap();
         let graphed_frontend = frontend.split("if batch.graphed {").nth(1).unwrap()
             .split("return Ok(());").next().unwrap();
-        assert!(graphed_frontend.contains("r.shared_ffn(&p, gpus, wave_slot, rows, phase)?;"),
+        assert!(graphed_frontend.contains("r.shared_ffn(&p, gpus, wave_slot, grows, phase)?;"),
             "TP2 graphed SparkRouter must fuse rank-1 shared_ffn");
 
         let shared = prod.split("fn run_spark_shared_ffn(").nth(1).unwrap()
@@ -7281,7 +7633,7 @@ mod tests {
 
         let tp2_attn = prod.split("// Case 2B: TP2 layer").nth(1).unwrap()
             .split("// Eager path").next().unwrap();
-        assert!(tp2_attn.contains("GraphKey::with_prev_ffn(layer, rows, GraphSection::SwaAttn, has_prev_ffn)"),
+        assert!(tp2_attn.contains("GraphKey::with_prev_ffn(layer, grows, GraphSection::SwaAttn, has_prev_ffn)"),
             "TP2 SWA decode (single-row and multi-row verify) must capture swa_attn in one member-count-invariant SwaAttn section");
     }
 
@@ -7310,11 +7662,14 @@ mod tests {
                 .collect()
         }
 
-        for max_sequences in [1usize, 8, 16] {
+        // Exact-row graphs pad to `rows`; a bucketed step pads to its rung, whose masked rows
+        // `rows..graph_rows` exit before resolving any member.
+        for (max_sequences, bucketed) in [1usize, 8, 16].into_iter().flat_map(|m| [(m, None), (m, Some(64))]) {
             for rows in 1..=64usize {
-                let padded_batch = graphed_swa_batch(rows, max_sequences);
-                assert_eq!(padded_batch, rows.min(max_sequences));
-                for members_len in 1..=padded_batch {
+                let graph_rows = crate::families::hy4_common::live::graph_rows(bucketed, rows);
+                let padded_batch = graphed_swa_batch(graph_rows, max_sequences);
+                assert_eq!(padded_batch, graph_rows.min(max_sequences));
+                for members_len in 1..=rows.min(max_sequences) {
                     // Build two distinct partitions of `rows` across `members_len` sequences:
                     // 0 = front-loaded (first sequence takes surplus), 1 = back-loaded (last takes surplus).
                     for skew in 0..2 {
@@ -7339,9 +7694,12 @@ mod tests {
                         let unpadded_cu = to_i32s(&cu_bytes);
                         let unpadded_seq = to_i32s(&seq_bytes);
 
-                        pad_swa_metadata(&mut cu_bytes, &mut seq_bytes, members_len, rows, max_sequences);
+                        pad_swa_metadata(&mut cu_bytes, &mut seq_bytes, members_len, rows, graph_rows, max_sequences);
                         let padded_cu = to_i32s(&cu_bytes);
                         let padded_seq = to_i32s(&seq_bytes);
+                        assert_eq!(&padded_cu[..=members_len], &unpadded_cu[..], "real members unchanged");
+                        assert!(padded_cu[members_len..].iter().all(|&cu| cu == rows as i32));
+                        assert!(padded_seq[members_len..].iter().all(|&len| len == 0));
 
                         assert_eq!(padded_cu.len(), padded_batch + 1);
                         assert_eq!(padded_seq.len(), padded_batch);
@@ -7359,6 +7717,99 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn every_rank_section_program_has_a_live_twin_or_runs_outside_buckets() {
+        let prod = include_str!("execution.rs").split("#[cfg(test)]").next().unwrap();
+        let listed = prod.split("fn live_section_programs<").nth(1).unwrap()
+            .split("struct RankRuntime<").next().unwrap();
+        let ops = prod.split("impl<'a> RankRuntime<'a> {").nth(1).unwrap()
+            .split("/// Per-member gathered ContextSplit prefill plan").next().unwrap();
+        // Prefill extend attention and the eager ContextSplit body never run in a section.
+        let outside = ["mla_swa_extend", "context"];
+        let mut seen = std::collections::BTreeSet::new();
+        for (at, _) in ops.match_indices("self.programs.") {
+            let name: String = ops[at + "self.programs.".len()..].chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            seen.insert(name);
+        }
+        assert!(seen.len() > 30, "{seen:?}");
+        for name in &seen {
+            let in_list = listed.contains(&format!("&p.{name},")) || listed.contains(&format!("p.{name}("));
+            assert!(in_list || outside.contains(&name.as_str()), "{name} launches in a section without a live twin");
+        }
+        // Every rank-local launch of a listed program goes through the live-aware path.
+        for name in seen.iter().filter(|name| !outside.contains(&name.as_str())) {
+            assert!(!ops.contains(&format!("self.programs.{name}.launch(")), "{name} bypasses LivePrograms");
+        }
+        // Router selection, the logits row copy, the residual adds and the narrows take their
+        // live forms under a section header.
+        for live in ["router_select_live(", "copy_rows_live_async(", "f32_add.launch_live(", "bf16_add.launch_live(",
+            "narrow.launch_live(", "egress_live(", "real_rows"] {
+            assert!(ops.contains(live), "{live}");
+        }
+    }
+
+    #[test]
+    fn unbucketed_engines_load_no_twin_and_keep_exact_sections() {
+        let prod = include_str!("execution.rs").split("#[cfg(test)]").next().unwrap();
+        let configure = prod.split("pub(crate) fn configure_live_buckets(").nth(1).unwrap()
+            .split("pub(crate) fn verify_bucket_rows(").next().unwrap();
+        assert!(configure.contains("live::QUALIFIED"));
+        let resolved = configure.split("if let Some(width) = width {").nth(1).unwrap();
+        assert_eq!(configure.matches("LivePrograms::load(").count(), 1);
+        assert!(resolved.contains("LivePrograms::load("), "twins load only once buckets resolved active");
+        assert!(prod.contains("live: LivePrograms::default(),") && prod.contains("live_width: None,"));
+        // Only a graphed step inside the resolved width is bucketed; exact steps keep `rows`.
+        let begin = prod.split("fn begin_batch(").nth(1).unwrap().split("fn run_dsa_gathered_prefill(").next().unwrap();
+        assert!(begin.contains("let step_header = if graphed { live::header(self.live_width, rows, self.verifying)? } else { None };"));
+        assert!(begin.contains("let graph_rows = if bucketed { live::graph_rows(self.live_width, rows) } else { rows };"));
+        assert!(begin.contains("if graph_rows > rows {"));
+        assert!(prod.contains("self.bucketed.then(|| r.waves[self.wave_slot].step_header_ref)"));
+        // Every target section keys at `grows` (== rows unbucketed) and runs under the rank header.
+        let attn = prod.split("fn run_layer_attention(").nth(1).unwrap().split("// Eager path (prefill").next().unwrap();
+        let graphed = attn.split("if batch.graphed {\n            let has_prev_ffn").nth(1).unwrap();
+        assert_eq!(graphed.matches("r.graphs.run(").count(), graphed.matches("r.section(hdr, || {").count());
+        assert_eq!(graphed.matches("r.graphs.run(").count(), 8);
+        assert!(!graphed.contains("GraphKey::new(layer, rows,") && !graphed.contains("GraphKey::with_prev_ffn(layer, rows,"));
+        // Local experts leave the fused section only in a bucketed step.
+        assert!(graphed.contains("let split_experts = batch.bucketed && !is_dense;"));
+        assert_eq!(graphed.matches("if !split_experts {\n").count(), 2);
+        let local = prod.split("fn run_layer_local_ffn(").nth(1).unwrap().split("fn project_head_tile(").next().unwrap();
+        assert!(local.contains("let split_experts = batch.bucketed;"));
+        // The head and the deferred FFN finish keep exact-row keys.
+        let head = prod.split("fn finish_head(").nth(1).unwrap().split("fn run_units(").next().unwrap();
+        assert!(head.contains("GraphKey::with_prev_ffn(prev.layer, rows, GraphSection::Tail, true)"));
+        assert!(!head.contains("r0.section("));
+        let finish = prod.split("fn finish_ffn_combine_and_post(").nth(1).unwrap().split("fn run_layer_local_ffn(").next().unwrap();
+        assert!(finish.contains("GraphKey::new(layer, rows, GraphSection::FfnFinish)"));
+    }
+
+    #[test]
+    fn prewarm_captures_each_rung_once_and_exact_sections_at_every_width() {
+        use crate::families::hy4_common::live::{graph_rows, ladder};
+        let prod = include_str!("execution.rs").split("#[cfg(test)]").next().unwrap();
+        let target_row = prod.split("fn prewarm_target_row(").nth(1).unwrap()
+            .split("pub(crate) fn prewarm_graphs(").next().unwrap();
+        assert!(target_row.contains("let bucketed = live::header(self.live_width, rows, false)?.is_some();"));
+        assert!(target_row.contains("graph_rows: if bucketed { live::graph_rows(self.live_width, rows) } else { rows },"));
+        // Startup walks widths 1..=limit; bucketed keys dedupe to one capture per rung (the
+        // first width reaching it), exact-row sections capture at every width.
+        for (width, limit) in [(64, 64), (64, 16), (64, 2), (40, 40), (64, 5)] {
+            let mut captures = Vec::new();
+            for rows in 1..=limit {
+                let rung = graph_rows(Some(width), rows);
+                if !captures.contains(&rung) {
+                    captures.push(rung);
+                }
+            }
+            let expected: Vec<usize> =
+                ladder(width).into_iter().filter(|&rung| rung <= graph_rows(Some(width), limit)).collect();
+            assert_eq!(captures, expected, "width={width} limit={limit}");
+            let exact: Vec<usize> = (1..=limit).map(|rows| graph_rows(None, rows)).collect();
+            assert_eq!(exact, (1..=limit).collect::<Vec<_>>());
         }
     }
 
