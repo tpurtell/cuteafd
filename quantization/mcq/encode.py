@@ -4,6 +4,8 @@ experts on slot workers with ordered commit and replay.
 Activations are the original model's (``calibrate.ACTIVATIONS``): no encode feeds back into
 calibration, so every Hessian is encoded once per codebook of the pass (``encode_projections``,
 the seam for a many-projection encoder) and the routed sum is replayed from the source experts.
+A group of routed experts is captured first and then encoded stage by stage, each stage of the
+whole group in one ``Codec.encode_many`` call, so the fork can run its LDLQ in lockstep.
 
 Worker count, group size and scheduling are orchestration: every expert is fit
 from the same read-only bank and committed and reduced in ascending order, so
@@ -23,6 +25,7 @@ from . import fork
 
 ERROR_BARS = {8: 1e-4, 6: 1e-3, 4: 1e-2}
 SEED, SIGMA = 787, .025
+EXPERT_BATCH = 32          # routed projections per batched encode: one two-part stage of a 16-expert group
 
 
 class Codec(Protocol):
@@ -31,6 +34,8 @@ class Codec(Protocol):
 
     def supports(self, bits: int) -> bool: ...
     def encode(self, weight: torch.Tensor, raw: dict, bits: int, device) -> tuple[dict[str, torch.Tensor], dict]: ...
+    def encode_many(self, items, bits: int, device) -> list[tuple[dict[str, torch.Tensor], dict]]:
+        """``encode`` of each ``(weight, raw)`` pair, in order and bit-identically."""
     def reconstruct(self, packed: dict[str, torch.Tensor], shape, device) -> torch.Tensor: ...
 
 
@@ -51,11 +56,22 @@ class ForkCodec:
     def encode(self, weight, raw, bits, device):
         packed, metrics, evidence = fork.fork_module("utils.glm5_core").quantize_projection(
             weight, raw, bits=bits, seed=self.seed, sigma=self.sigma, device=str(device), codebook=self.name)
+        return packed, self._record(metrics, evidence, bits)
+
+    def encode_many(self, items, bits, device):
+        """The fork's ``quantize_projections``: bit-identical to ``encode`` in order; a codebook with a
+        batched quantizer runs each chunk of same-shape projections in lockstep."""
+        results = fork.fork_module("utils.glm5_core").quantize_projections(
+            items, bits=bits, seed=self.seed, sigma=self.sigma, device=str(device), codebook=self.name,
+            max_batch=EXPERT_BATCH)
+        return [(packed, self._record(metrics, evidence, bits)) for packed, metrics, evidence in results]
+
+    def _record(self, metrics, evidence, bits):
         record = dict(evidence | metrics, side=1, codebook=self.name, code=self.codebook.code(bits))
         marker = self.codebook.marker(bits)
         if marker is not None:
             record["marker"] = {marker[0].removeprefix("."): marker[1]}
-        return packed, record
+        return record
 
     def reconstruct(self, packed, shape, device):
         restored = fork.fork_module("utils.kimi_k3_core_format").reconstruct_core_projection(
@@ -78,6 +94,11 @@ def _encode_width(name, weight, raw, device, codec, width):
     if not codec.supports(width):
         raise ValueError(f"codebook {codec.name} does not support K{width}")
     packed, record = codec.encode(weight, raw, width, device)
+    return _checked(name, weight, codec, width, packed, record)
+
+
+def _checked(name, weight, codec, width, packed, record):
+    """The training-error contract and the size record of one encoded projection."""
     error = record["hessian_weighted_relative_error"]
     if not math.isfinite(error) or error < 0 or (width == 6 and error > ERROR_BARS[6]):
         raise ValueError(f"{name} {codec.name} K{width} training error outside contract: {error}")
@@ -229,48 +250,61 @@ def expert_targets(codecs):
 
 
 @torch.inference_mode()
-def fit_expert(bank, expert, weights, *, spec, math, codecs, contract, buffers, workspace, witness=False):
-    """Encode one expert from its selected observations, stage by stage, for every target.
+def fit_group(bank, experts, weights, *, spec, math, codecs, contract, buffers, workspace, witness=False):
+    """Encode a group of experts from their selected observations, for every target.
 
-    ``codecs`` are codecs or ``ExpertTarget``s (a codebook at a width other than ``spec.bits``).
-    Each stage's Hessian is captured once, through the source weights of the stages before it,
-    and encoded for every target. Returns (packed by target and part, metrics by target and part,
-    Hessian witnesses).
+    ``weights`` maps each expert to its source weights by part; ``codecs`` are codecs or
+    ``ExpertTarget``s (a codebook at a width other than ``spec.bits``). Each stage's Hessian is
+    captured once per expert, through the source weights of the stages before it. Every capture
+    comes first; then each target encodes the group stage by stage, one ``encode_many`` call per
+    stage, so same-shape projections reach the fork together. Returns, in expert order,
+    ``[(expert, (packed by target and part, metrics by target and part, Hessian witnesses))]``.
     """
     from .calibrate import hessian_witness, raw_hessian
     targets = expert_targets(codecs)
-    packed = {target.name: {} for target in targets}
-    metrics = {target.name: {} for target in targets}
-    witnesses = {}
+    fitted = {expert: ({target.name: {} for target in targets}, {target.name: {} for target in targets}, {})
+              for expert in experts}
     if not targets:
-        return packed, metrics, witnesses
-    rows, gamma, _, identity = bank.selection(expert)
+        return [(expert, fitted[expert]) for expert in experts]
     device = bank.inputs.device
+    raws = {}
+    for expert in experts:
+        rows, gamma, _, identity = bank.selection(expert)
+        for stage, parts in enumerate(spec.stages):
+            if not set(parts) <= weights[expert].keys():
+                raise ValueError("expert source weights differ from the declared stages")
+            accumulator = contract.accumulator(weights[expert][parts[0]].shape[1], device)
+            offset = 0
+            for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
+                count = len(chunk)
+                accumulator.add(math.capture(stage, chunk, weights[expert], gamma[offset:offset + count], workspace))
+                offset += count
+            raw = raw_hessian(accumulator, identity_rows=identity)
+            del accumulator
+            if raw["count"] < contract.min_expert_rows:
+                raise ValueError(f"routed expert Hessian needs at least {contract.min_expert_rows} effective rows")
+            if witness:
+                fitted[expert][2][math.name(expert, "+".join(parts))] = hessian_witness(raw)
+            raws[expert, stage] = raw
+            del raw
     for stage, parts in enumerate(spec.stages):
-        if not set(parts) <= weights.keys():
-            raise ValueError("expert source weights differ from the declared stages")
-        accumulator = contract.accumulator(weights[parts[0]].shape[1], device)
-        offset = 0
-        for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
-            count = len(chunk)
-            accumulator.add(math.capture(stage, chunk, weights, gamma[offset:offset + count], workspace))
-            offset += count
-        raw = raw_hessian(accumulator, identity_rows=identity)
-        del accumulator
-        if raw["count"] < contract.min_expert_rows:
-            raise ValueError(f"routed expert Hessian needs at least {contract.min_expert_rows} effective rows")
-        if witness:
-            witnesses[math.name(expert, "+".join(parts))] = hessian_witness(raw)
-        modules = {math.name(expert, part): weights[part] for part in parts}
+        jobs = [(expert, part) for expert in experts for part in parts]
         for target in targets:
             bits = spec.bits if target.bits is None else target.bits
-            results = encode_projections(modules, raw, device, codecs=(target.codec,), widths=(bits,),
-                                         parallel=False)[target.codec.name]
-            for part in parts:
-                result = results[math.name(expert, part)]
-                packed[target.name][part], metrics[target.name][part] = result.packed[bits], result.metrics[bits]
-        del raw
-    return packed, metrics, witnesses
+            if not target.codec.supports(bits):
+                raise ValueError(f"codebook {target.codec.name} does not support K{bits}")
+            encoded = target.codec.encode_many([(weights[expert][part], raws[expert, stage]) for expert, part in jobs],
+                                               bits, device)
+            if len(encoded) != len(jobs):
+                raise ValueError(f"codebook {target.codec.name} returned {len(encoded)} encodes for {len(jobs)}")
+            for (expert, part), (packed, record) in zip(jobs, encoded):
+                packed, record = _checked(math.name(expert, part), weights[expert][part], target.codec, bits,
+                                          packed, record)
+                fitted[expert][0][target.name][part], fitted[expert][1][target.name][part] = packed, record
+            del encoded
+        for expert in experts:
+            del raws[expert, stage]
+    return [(expert, fitted[expert]) for expert in experts]
 
 
 @torch.inference_mode()
@@ -312,20 +346,18 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
             if contexts[slot] is None:
                 contexts[slot] = (GatherBuffers.allocate(spec, device), math.workspace(device))
             buffers, workspace = contexts[slot]
-            results, native = [], {}
+            native = {}
             for expert in groups[index]:
                 # Always a copy: the leased buffer is refilled after release, also on the host.
                 native[expert] = {part: value.to(device, non_blocking=True, copy=True)
                                   for part, value in math.weights(lease.tensors, expert).items()}
             lease.release(after=h2d_event(device))
             lease = None
-            for expert in groups[index]:
-                if stop.is_set():
-                    return
-                weights = native.pop(expert)
-                results.append((expert, fit_expert(bank, expert, weights, spec=spec, math=math, codecs=codecs,
-                                                   contract=contract, buffers=buffers, workspace=workspace,
-                                                   witness=witness), weights))
+            if stop.is_set():
+                return
+            fitted = fit_group(bank, groups[index], native, spec=spec, math=math, codecs=codecs, contract=contract,
+                               buffers=buffers, workspace=workspace, witness=witness)
+            results = [(expert, fit, native.pop(expert)) for expert, fit in fitted]
             done.put((index, results))
         except BaseException as error:
             if lease is not None:
