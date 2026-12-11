@@ -149,14 +149,14 @@ fn exl3_programs_manifest() -> Result<serde_json::Value> {
 }
 
 /// The image's Ergo MXFP4 Spark partial exports (export_b12x_ergo_aot.py, SM121):
-/// FP8 input, BF16 and FP8 partials (the epilogue cannot write row-scaled NVFP4), at the
-/// exact K32 widths of TP4 and TP6.
+/// FP8 input, BF16, FP8 and i8 partials (the epilogue cannot write row-scaled NVFP4), at
+/// the exact K32 widths of TP4 and TP6. i8 is the default prefill reply.
 fn programs_manifest() -> Result<serde_json::Value> {
     // The ranks load the process's ERGO_EXPERT_ACTIVATIONS set (default a8).
     let activations = cuteafd_ffi::ergo::expert_activations();
     let mut programs = Vec::new();
     for width in [672usize, 704, 1024] {
-        for format in [PartialFormat::Bf16, PartialFormat::Fp8] {
+        for format in [PartialFormat::Bf16, PartialFormat::Fp8, PartialFormat::I8] {
             let name = activations.program_name(cuteafd_ffi::ergo::Mxfp4InputFormat::Fp8, width, format);
             let pointers = ["x", "ids", "up", "up_scale", "down", "down_scale", "row_map", "out", "scratch"]
                 .map(|name| serde_json::json!({"name": name}));

@@ -42,9 +42,9 @@ vocabulary head program), 1,048,576-token maximum context:
   scale floor. `i8` is the integer KV record applied to a reply: unsigned
   8-bit codes with one FP16 scale and one zero point per 64 values
   (`cuteafd_core::i8_row`); no other family has it. EXL3 experts write all
-  four; MXFP4 experts write `bf16` and `fp8`.
-- **Reply defaults:** prefill replies are `i8` on EXL3 experts and `bf16` on
-  MXFP4 experts; decode replies are `bf16`. An explicit format always wins.
+  four; MXFP4 experts write `bf16`, `fp8` and `i8`.
+- **Reply defaults:** prefill replies are `i8` on EXL3 and MXFP4 experts;
+  decode replies are `bf16`. An explicit format always wins.
   Measured on `ergo-mc-k8-compact-min` (1 RTX PRO 6000 + 6 Sparks,
   2026-12-10), Standard-v2 paired against BF16 replies and 8K prefill
   interleaved over three repeats:
@@ -60,6 +60,23 @@ vocabulary head program), 1,048,576-token maximum context:
 
   Decode stays `bf16` until an `i8` decode A/B at C1 and C8 shows it is not
   slower.
+- **MXFP4 `i8` prefill default (TJ's decision #214, fails the gate):** on
+  `ergo-mxfp4-min` (2026-12-11, same method) `i8` prefill replies raise 8K
+  prefill from 545 to 816 tok/s (1.50x, median of three interleaved pairs)
+  but **fail** the extra-optimization gate against BF16 replies:
+
+  | Reply | Phase | ΔKL | KL upper95 | Top-1 loss | Extra-opt gate | 8K prefill tok/s |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | `bf16` | — | — | — | — | — | 545 |
+  | `i8` | prefill | +0.0041 | 0.0084 | −0.0008 | fail (ΔKL, KL upper95) | 816 (1.50x) |
+  | `i8` | decode | +0.0013 | 0.0066 | −0.0055 | fail (KL upper95) | — |
+
+  TJ chose the speed over the gate, so `i8` is the MXFP4 prefill default
+  anyway; set `SPARK_PREFILL_REPLY_FORMAT=bf16` to opt out and keep BF16
+  fidelity. The kernel's records match the shared codec (error 1.04x the
+  codec's on the same BF16 reply), so the loss is the format's, not a kernel
+  defect. Spec-lossless sets pass 10/10 at C1 and C8 with `i8` prefill
+  replies.
 - No media towers (`VISION=off`, `AUDIO=off`).
 
 ## Speculation
