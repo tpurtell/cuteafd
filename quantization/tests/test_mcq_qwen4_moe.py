@@ -254,10 +254,10 @@ else:
             adapter.pins()
 
     # 3. The calibration path against the vendor forward.
-    def _boundaries(snapshot, prompts, root):
+    def _boundaries(snapshot, prompts, root, **options):
         """The source causal pass (no outputs): every unit's output boundary, by unit."""
         source = sourcing.SnapshotSource(snapshot)
-        adapter = qwen4_moe.Adapter(source, prompts)
+        adapter = qwen4_moe.Adapter(source, prompts, **options)
         contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=1)
         journal = journaling.Journal(root / "journal", root / "output", dict(test="qwen4"), [])
         boundaries = {}
@@ -344,6 +344,22 @@ else:
                     ours = adapter._forward(layer, hidden, ids, {key: seen[key] for key in ("attention", "normalized")},
                                             routed)
                     assert torch.equal(ours, vendor), unit
+
+    def test_without_core_widths_only_the_routed_inputs_are_recorded_and_the_boundaries_hold(snapshot, tmp_path):
+        """``core_widths = []`` records no core projection inputs (nothing captures them), and the
+        source boundaries are the same bytes as with core widths."""
+        rows = probes()
+        with_core = _boundaries(snapshot, rows, tmp_path / "core")
+        without = _boundaries(snapshot, rows, tmp_path / "plain", core_widths=())
+        assert with_core.keys() == without.keys()
+        for unit, records in with_core.items():
+            for ours, theirs in zip(without[unit], records, strict=True):
+                assert torch.equal(ours["hidden"], theirs["hidden"]), unit
+        adapter = qwen4_moe.Adapter(sourcing.SnapshotSource(snapshot), rows, core_widths=())
+        layer = _built(adapter, "layer-01", tmp_path / "layer")
+        with torch.inference_mode():
+            seen = adapter._record(layer, with_core["layer-00"][0]["hidden"], rows[0].reshape(1, -1))
+        assert seen.keys() == {"attention", "normalized"}
 
     def test_gathered_ple_rows_look_up_what_the_full_table_does(adapter, snapshot, tmp_path):
         from transformers.models.qwen4_moe import modeling_qwen4_moe as vendor

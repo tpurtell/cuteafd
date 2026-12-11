@@ -108,14 +108,16 @@ def _take(source, unit, scratch):
 
 
 @torch.inference_mode()
-def heldout(adapter, plan, codec, output, root, *, device):
+def heldout(adapter, plan, codec, output, root, *, device, scratch=None):
     """Held-out NMSE of every module of the preflight units present in ``plan``, from packed bytes.
 
-    ``adapter`` is built over the preflight's probes and units. Returns the
-    measurement rows; raises on the first module outside its bar.
+    ``adapter`` is built over the preflight's probes and units; ``root`` holds the preflight's
+    held-out boundaries. ``scratch`` (default ``root/verify``) is this verification's own and is
+    removed before and after: give each package its own so concurrent verifications never share it.
+    Returns the measurement rows; raises on the first module outside its bar.
     """
     root, device = Path(root), torch.device(device)
-    scratch = root / "verify"
+    scratch = root / "verify" if scratch is None else Path(scratch)
     shutil.rmtree(scratch, ignore_errors=True)
     package, rows = Package(output, plan), []
 

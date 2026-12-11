@@ -748,7 +748,8 @@ class Adapter:
         return ("linear_attn", block.linear_attn) if block.layer_type == GDN else ("self_attn", block.self_attn)
 
     def _record(self, layer, hidden, ids):
-        """One vendor forward up to the router, recording the core inputs and the attention output."""
+        """One vendor forward up to the router, recording the attention output and the MoE input,
+        and with core widths the core projections' inputs."""
         block, seen = layer.block, {}
         _, attention = self._attention(block)
         first = attention.in_proj_qkv if block.layer_type == GDN else attention.q_proj
@@ -759,12 +760,13 @@ class Adapter:
 
         def stop(module, args):
             raise _Stop
-        hooks = [first.register_forward_pre_hook(keep("x")), last.register_forward_pre_hook(keep("o")),
-                 attention.register_forward_hook(lambda module, args, output: seen.__setitem__(
+        hooks = [attention.register_forward_hook(lambda module, args, output: seen.__setitem__(
                      "attention", output[0] if isinstance(output, tuple) else output)),
                  block.mlp.register_forward_pre_hook(keep("normalized")),
-                 block.mlp.shared_expert.down_proj.register_forward_pre_hook(keep("down")),
                  block.mlp.gate.register_forward_pre_hook(stop)]
+        if self.core_widths:
+            hooks += [first.register_forward_pre_hook(keep("x")), last.register_forward_pre_hook(keep("o")),
+                      block.mlp.shared_expert.down_proj.register_forward_pre_hook(keep("down"))]
         try:
             block(hidden, ple_input_ids=ids, **self._inputs(layer, hidden))
             raise ValueError("the vendor layer did not reach its router")
@@ -806,15 +808,22 @@ class Adapter:
             return
         layer, prefix = module, self._prefix(module.index)
         block = layer.block
-        stores = dict(x=context.scratch("attention-input"), o=context.scratch("o-input"), mlp=context.scratch("mlp"))
+        # Without core widths only the routed phase's inputs are kept: no core capture reads the rest.
+        core = bool(self.core_widths)
+        stores = dict(x=context.scratch("attention-input"), o=context.scratch("o-input")) if core else {}
+        stores["mlp"] = context.scratch("mlp")
+        keys = ("attention", "normalized", "down") if core else ("attention", "normalized")
         for (_, state), ids in zip(context.edge("hidden"), self.prompts, strict=True):
             seen = self._record(layer, state["hidden"], ids.to(device))
-            stores["x"].append(dict(x=seen["x"]))
-            stores["o"].append(dict(x=seen["o"]))
-            stores["mlp"].append({key: seen[key] for key in ("attention", "normalized", "down")})
+            if core:
+                stores["x"].append(dict(x=seen["x"]))
+                stores["o"].append(dict(x=seen["o"]))
+            stores["mlp"].append({key: seen[key] for key in keys})
         for store in stores.values():
             store.complete()
         context.state["mlp"] = stores["mlp"]
+        if not core:
+            return
 
         def rows(store, key):
             return lambda: (record[key] for _, record in store.records(key, device=device))

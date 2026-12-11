@@ -148,6 +148,8 @@ class Plan:
         for unit in adapter.units():
             # Tensors the package holds that the source does not (a conversion's scale) come first.
             for name, tensor in extras(unit).items():
+                if self.plain:
+                    raise ValueError(f"a plain package keeps the source tensors byte for byte: {name} is an extra")
                 if name in adapter.inventory or name in seen:
                     raise ValueError(f"an extra package tensor repeats a source tensor: {name}")
                 seen.add(name)
@@ -167,6 +169,9 @@ class Plan:
                 kept = stored(extent.name)
                 if kept is not None and role != "native":
                     raise ValueError(f"only a native tensor is stored converted: {extent.name}")
+                if kept is not None and self.plain:
+                    raise ValueError(f"a plain package keeps the source tensors byte for byte: {extent.name} "
+                                     "is stored converted")
                 dtype, shape = (extent.dtype, tuple(extent.shape)) if kept is None else (kept.dtype, tuple(kept.shape))
                 entries.append(Entry("original" if role == "core" else "shared", extent.name, dtype, shape,
                                      _nbytes(dtype, shape), unit))

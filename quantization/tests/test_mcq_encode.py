@@ -451,6 +451,25 @@ def test_the_next_group_is_captured_while_the_last_stage_of_a_group_encodes(monk
     assert overlapped == [True] and order == list(range(len(units)))
 
 
+@pytest.mark.parametrize("workers", [1, 2])
+def test_dispatched_groups_awaiting_replay_are_bounded_by_two_per_worker(workers):
+    """Slots free as soon as a group's encodes are queued, so while the ordered replay is held
+    on group 0 the dispatcher stops at the window of two groups per worker; it then finishes."""
+    seen = []
+
+    def commit(group, results):
+        if group == 0:
+            time.sleep(1.0)                     # every free slot keeps dispatching meanwhile
+            seen.append(len(leases.taken))
+    bank, math, tensors, spec, units = routed_layer()
+    leases = Leases(tensors)
+    encode.fit_groups(bank, spec, math, units, leases, codecs=(synthetic.Codec(),), workers=workers,
+                      contract=calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10",
+                                                         min_expert_rows=64),
+                      commit=commit, reducer=bank.reducer(), device="cpu")
+    assert seen == [2 * workers] and leases.taken == [unit.id for unit in units]
+
+
 def test_expert_pool_surfaces_worker_and_commit_errors_and_releases_leases():
     class Broken(synthetic.Codec):
         def encode(self, weight, raw, bits, device):

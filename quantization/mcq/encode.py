@@ -386,6 +386,10 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
     for slot in range(workers):
         free_slots.put(slot)
     contexts = [None] * workers
+    # Dispatched groups not yet replayed hold their source weights on the device (in ``done`` and the
+    # committer's reorder buffer too); a slot frees as soon as its group's encodes are queued, so the
+    # window, not the slots, bounds them: two groups per slot, released by the ordered replay.
+    window = threading.Semaphore(2 * workers)
 
     targets = expert_targets(codecs)
     pending = [None] * workers           # each slot's last queued encode: at most one in flight
@@ -478,6 +482,7 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
                                                           buffers=buffers, workspace=workspace))
                     del results
                     expected += 1
+                    window.release()
                     if progress is not None:
                         progress(expected)
         except BaseException as error:
@@ -489,6 +494,10 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
     handles = []
     try:
         for index, unit in enumerate(units):
+            while not stop.is_set() and not window.acquire(timeout=0.05):
+                pass
+            if stop.is_set():
+                break
             slot = None
             while slot is None and not stop.is_set():
                 try:

@@ -143,6 +143,27 @@ def test_the_plan_refuses_a_converted_core_tensor_and_an_extra_that_repeats_the_
         writer.Plan(Repeating(source, []), tiny.Codebook("mul1"))
 
 
+def test_a_plain_plan_refuses_an_extra_and_a_converted_tensor(snapshot):
+    """A plain package keeps every native tensor byte for byte (``verify.plain_package`` compares
+    them with the source), so the plan refuses an adapter's extras and conversions up front."""
+    source = sourcing.SnapshotSource(snapshot)
+
+    class Plain(NativeTable):
+        def role(self, name):
+            role = super().role(name)
+            return "native" if role == "core" else role
+
+    with pytest.raises(ValueError, match=r"plain package keeps the source tensors byte for byte: .* is an extra"):
+        writer.Plan(Plain(source, [], core_widths=()), tiny.Codebook("mul1"))
+
+    class Converted(Plain):
+        def extras(self, unit):
+            return {}
+
+    with pytest.raises(ValueError, match=r"plain package keeps the source tensors byte for byte: .* stored converted"):
+        writer.Plan(Converted(source, [], core_widths=()), tiny.Codebook("mul1"))
+
+
 def causal(root, snapshot, adapter, codebooks=CODEBOOKS):
     """One causal pass with a real writer per codebook: ``(plans, sinks, directories)``."""
     contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)

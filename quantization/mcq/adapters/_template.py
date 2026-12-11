@@ -117,7 +117,8 @@ class Adapter:
 
     def read_plan(self, unit) -> list[sourcing.ReadUnit]:
         """``[core unit, then any native units, then one unit per expert group, in order]``. The core unit holds every
-        non-expert tensor the unit owns, in (file, offset) order; a tensor another unit already
+        non-expert tensor the unit owns except those of its native units (an oversized table, read in
+        ``native=True`` units so it never enters the core lease), in (file, offset) order; a tensor another unit already
         owns may be listed again when the arithmetic needs it (it is written once). An expert
         group is ``ExpertSpec.group_size`` whole experts; use ``Extent.rows`` to slice experts
         out of a stacked tensor."""

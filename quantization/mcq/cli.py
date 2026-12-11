@@ -462,7 +462,8 @@ def verify(recipe, root, *, device, layers=None, codebook=None, planner=None, pl
     report = dict(status="pilot-passed", output=str(output), codebook=package.codebook,
                   expert_bits=package.expert_bits, repo=package.repo,
                   source=source.identity(), loader="not run",
-                  heldout=verifying.heldout(probe, plan, codec, output, root, device=device))
+                  heldout=verifying.heldout(probe, plan, codec, output, root, device=device,
+                                            scratch=root / "verify" / package.name))
     if subject.complete:
         report["package"] = (verifying.plain_package(subject, plan, codec.codebook, output) if plan.plain
                              else verifying.package(subject, plan, codec.codebook, output, exhaustive=exhaustive))

@@ -7,6 +7,7 @@ of the package byte-identical.
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -509,6 +510,14 @@ def test_verify_fails_closed_on_changed_bytes(reference, snapshot, tmp_path, stu
     probe = glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), probes, units=adapter.preflight_units())
     with pytest.raises(ValueError, match="v_proj K8 held-out NMSE .* exceeds 0.0001"):
         verify.heldout(probe, plan, encode.ForkCodec("mul1"), changed, root, device="cpu")
+    # A package's own scratch: another package's verification scratch beside it is left alone.
+    other = root / "verify" / "other-package" / "prefetch"
+    other.mkdir(parents=True)
+    (other / "kept").write_bytes(b"")
+    assert verify.heldout(probe, plan, encode.ForkCodec("mul1"), output, root, device="cpu",
+                          scratch=root / "verify" / "this-package")
+    assert (other / "kept").exists() and not (root / "verify" / "this-package").exists()
+    shutil.rmtree(root / "verify")
     # The golden decode compares the plugin with the engine reference on real tiles.
     module = plan.modules["model.language_model.layers.0.self_attn.q_proj"]
     broken = Decode("mul1")
