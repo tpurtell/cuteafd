@@ -226,6 +226,7 @@ fn retained_modules_are_measured_once_and_consumed_without_reload() -> Result<()
             intermediate_start:1152,experts:6,intermediate:1152,tiers:vec![3,4],projection_counts:vec![[0;3];2],unit_map:None,buffers:specs,loads:vec![] },
         budget: ExpertLoadBudget { resident_bytes:1024,device_staging_bytes:0,pinned_host_bytes:0,read_scratch_bytes:0 },
         fitq_ws_a8_bound: Default::default(),
+        fitq_ws_a8_shared_suh: Default::default(),
     }]);
     let mut executions = Vec::new();
     for modules in lanes {

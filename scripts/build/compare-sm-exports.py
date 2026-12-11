@@ -918,8 +918,10 @@ def _export_exl3(extra, output, compute=None):
             # a baseline package that predates them has no selector.
             a8 = getattr(package, "fitq_ws_a8_export", None)
             if a8 is not None and a8(role, profile, codebook, compact, default_options):
+                a8_options = getattr(package, "fitq_ws_a8_options",
+                                     lambda _role, options: {**options, "activations": "a8"})
                 recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto", topk,
-                       dtype, **{**default_options, "activations": "a8"})
+                       dtype, **a8_options(role, default_options))
         # Baselines before row-address support must still export ordinary cells.
         if hasattr(package, 'segment_export_options') and 'row_addresses' in inspect.signature(export).parameters:
             options = package.segment_export_options(

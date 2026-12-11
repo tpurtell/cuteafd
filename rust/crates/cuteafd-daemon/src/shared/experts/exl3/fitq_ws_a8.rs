@@ -32,6 +32,10 @@ pub(super) struct Contract {
     pub zero_initialized: bool,
     pub exclusive_owner: bool,
     pub prefill_only: bool,
+    /// One INT8 row per token for both FC1 projections, rotated with row 0 of
+    /// `gate_suh` (#622): binds only over uniform resident SUH tables.
+    #[serde(default)]
+    pub shared_fc1_rotation: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -67,6 +71,22 @@ impl Contract {
             "FITQ WS A8 finalize input {}+{} differs from the pinned runtime", self.sum_input.buffer, self.sum_input.offset_bytes);
         Ok(())
     }
+}
+
+/// A shared-FC1-rotation export reads one SUH (row 0 of `gate_suh`) for every route
+/// and both projections: every row of the F16 `[experts, hidden]` gate and up tables
+/// must equal it, bit for bit.
+pub(super) fn shared_suh(gate: &[u16], up: &[u16], hidden: usize) -> Result<()> {
+    ensure!(hidden > 0 && !gate.is_empty() && gate.len() % hidden == 0 && up.len() == gate.len(),
+        "FITQ WS A8 shared rotation needs equal [experts, {hidden}] gate and up SUH tables, got {} and {}",
+        gate.len(), up.len());
+    let shared = &gate[..hidden];
+    for (name, table) in [("gate", gate), ("up", up)] {
+        if let Some(row) = table.chunks_exact(hidden).position(|row| row != shared) {
+            anyhow::bail!("FITQ WS A8 shared rotation needs one SUH for every expert, but {name} SUH row {row} differs from gate row 0");
+        }
+    }
+    Ok(())
 }
 
 /// `C_t * u_t`: the centered FITQ code maximum times the FP32 output unit factor.
@@ -223,7 +243,30 @@ mod tests {
         Contract { abi_version: ABI_VERSION, schedule: "fused".into(), accum_bits: 32, workspace_words: 4_195_712,
             tok_exp_off: 16_778_752, in_kernel_finalize: false, activated_stride_bytes: 1088,
             sum_input: SumInput { buffer: "workspace".into(), offset_bytes: SUM_INPUT_OFFSET },
-            zero_initialized: true, exclusive_owner: true, prefill_only: true }
+            zero_initialized: true, exclusive_owner: true, prefill_only: true, shared_fc1_rotation: false }
+    }
+
+    #[test]
+    fn shared_rotation_is_recorded_only_when_set_and_needs_one_suh() {
+        let record = serde_json::json!({"abi_version": ABI_VERSION, "schedule": "fused", "accum_bits": 32,
+            "workspace_words": 2_101_632, "tok_exp_off": 8_390_144, "in_kernel_finalize": true,
+            "activated_stride_bytes": 1088, "sum_input": {"buffer": "fc2", "offset_bytes": 0},
+            "zero_initialized": true, "exclusive_owner": true, "prefill_only": true, "prerotate": true});
+        assert!(!serde_json::from_value::<Contract>(record.clone()).unwrap().shared_fc1_rotation);
+        let mut shared = record;
+        shared["shared_fc1_rotation"] = true.into();
+        assert!(serde_json::from_value::<Contract>(shared).unwrap().shared_fc1_rotation);
+
+        let hidden = 4;
+        let row = [0x3c00u16, 0xbc00, 0xbc00, 0x3c00];
+        let table = row.repeat(3);
+        shared_suh(&table, &table, hidden).unwrap();
+        let mut other = table.clone();
+        other[2 * hidden + 1] = 0x3c00;
+        assert!(shared_suh(&other, &table, hidden).unwrap_err().to_string().contains("gate SUH row 2"));
+        assert!(shared_suh(&table, &other, hidden).unwrap_err().to_string().contains("up SUH row 2"));
+        assert!(shared_suh(&table, &table[..hidden], hidden).is_err());
+        assert!(shared_suh(&[], &[], hidden).is_err());
     }
 
     #[test]

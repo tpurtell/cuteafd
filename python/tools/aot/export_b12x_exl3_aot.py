@@ -140,12 +140,16 @@ def fitq_ws_a8_record(launch, buffers, layouts: dict) -> dict:
                  else {"buffer": "workspace", "offset_bytes": FITQ_WS_A8_SUM_INPUT_OFFSET})
     if sum_input["offset_bytes"] >= workspace["bytes"]:
         raise ValueError("FITQ WS A8 finalize input lies outside the workspace")
-    return {"abi_version": int(contract.abi_version), "schedule": contract.schedule,
-            "accum_bits": int(contract.accum_bits), "workspace_words": int(contract.workspace_words),
-            "tok_exp_off": int(contract.tok_exp_off), "prerotate": bool(launch.fitq_ws_a8_prerotate),
-            "in_kernel_finalize": finalize, "activated_stride_bytes": int(contract.activated_stride_bytes),
-            "sum_input": sum_input, "zero_initialized": True, "exclusive_owner": True,
-            "prefill_only": True}
+    record = {"abi_version": int(contract.abi_version), "schedule": contract.schedule,
+              "accum_bits": int(contract.accum_bits), "workspace_words": int(contract.workspace_words),
+              "tok_exp_off": int(contract.tok_exp_off), "prerotate": bool(launch.fitq_ws_a8_prerotate),
+              "in_kernel_finalize": finalize, "activated_stride_bytes": int(contract.activated_stride_bytes),
+              "sum_input": sum_input, "zero_initialized": True, "exclusive_owner": True,
+              "prefill_only": True}
+    # Recorded only when set, so every other A8 export stays byte-identical.
+    if getattr(launch, "fitq_ws_a8_shared_rotation", False):
+        record["shared_fc1_rotation"] = True
+    return record
 
 
 def segment_buffer_layouts(geometry: dict) -> tuple[dict, list[dict], int]:
@@ -186,7 +190,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
            ws_dynamic_tiles: bool = False, decode_schedule: str | None = None,
            compile_only: bool = False, activation: str = "silu",
            compact_weights: bool = False, row_addresses: bool = False,
-           codebook: str = "mcg", activations: str = "a16") -> dict:
+           codebook: str = "mcg", activations: str = "a16",
+           shared_fc1_rotation: bool = False) -> dict:
     if codebook not in ("mcg", "mul1", "fitq"):
         raise ValueError("EXL3 codebook must be mcg, mul1 or fitq")
     # FITQ WS A8 (#490): INT8 activations into the fused direct-reduce FC2, for
@@ -197,6 +202,14 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         if codebook != "fitq" or not warp_specialized or routing == "direct" or wire_input:
             raise ValueError("EXL3 A8 activations require a FITQ warp-specialized packed-route BF16-input export")
         _pinned_sparkinfer.require_routed_fitq_ws_a8()
+    # Shared FC1 rotation (#622): one SUH for every expert and both FC1 projections
+    # (as MC-FITQ checkpoints ship it), so each token is quantized once into one INT8
+    # row, bit-identical to the in-tile producer. The worker binds it only over a
+    # layer whose resident SUH tables are uniform.
+    if shared_fc1_rotation:
+        if activations != "a8":
+            raise ValueError("the shared FC1 rotation is a FITQ WS A8 export option")
+        _pinned_sparkinfer.require_routed_fitq_ws_a8_shared_rotation()
     if codebook == "mul1" and hasattr(_pinned_sparkinfer, "require_routed_mul1"):
         _pinned_sparkinfer.require_routed_mul1()
     # MC-FITQ routed experts: K4 (t4) and K6 (t6) tiers whose per-output
@@ -328,6 +341,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
             raise ValueError("EXL3 A8 activations require packed routes")
         # The fused direct-reduce schedule or nothing: never the retrofit fallback.
         rotation.update(activations="a8", a8_schedule="fused")
+        if shared_fc1_rotation:
+            rotation.update(broadcast_suh=True, ws_shared_fc1_rotation=True)
     schedule = {} if decode_schedule is None else {"decode_schedule": decode_schedule}
     launch = compile_mixed_trellis(**options, direct_topk_routes=direct,
                                   force_blocks_per_sm=blocks_per_sm, **rotation, **schedule)
@@ -487,6 +502,8 @@ def main() -> None:
                         help="EXL3 routed-expert codebook (default: mcg)")
     parser.add_argument("--activations", choices=("a16", "a8"), default="a16",
                         help="FITQ WS prefill activations: a8 = #490 INT8 fused direct-reduce (default: a16)")
+    parser.add_argument("--shared-fc1-rotation", action="store_true",
+                        help="A8: one INT8 row per token for both FC1 projections (needs one SUH for every expert)")
     parser.add_argument("--capability", type=int, choices=(120, 121), default=120,
                         help="Target CUDA compute capability (default: 120)")
     args = parser.parse_args()
@@ -503,7 +520,7 @@ def main() -> None:
            activation=args.activation,
            decode_schedule=args.decode_schedule, compact_weights=args.compact_weights,
            row_addresses=args.row_addresses, codebook=args.codebook,
-           activations=args.activations)
+           activations=args.activations, shared_fc1_rotation=args.shared_fc1_rotation)
     if torch.cuda.is_initialized():
         raise RuntimeError("offline EXL3 export initialized CUDA")
 

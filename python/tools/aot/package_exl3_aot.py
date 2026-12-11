@@ -870,6 +870,28 @@ def fitq_ws_a8_export(role: str, profile: str, codebook: str, compact: bool, opt
     return _pinned_sparkinfer_module().supports_routed_fitq_ws_a8()
 
 
+def fitq_ws_a8_options(role: str, options: dict) -> dict:
+    """Export options of the `m<c>-a8` sibling of an export with `options`.
+
+    Spark (#622): MC-FITQ checkpoints rotate the gate and up inputs of every
+    expert with one SUH, so the GB10 sibling quantizes each token once into one
+    shared INT8 row (bit-identical to the in-tile producer, which re-rotated the
+    BF16 rows for every FC1 N tile and projection) and claims tiles dynamically
+    at every capacity (static claims re-stream an expert's weights per route
+    block: m4096 FC1 fills 2.64 GB from LPDDR5X for 1.21 GB of weights).
+    GB10, TP2 width 1024, random top-8 of 288 routes, FC1+FC2 per unit, before
+    -> after: m1024 11.86 -> 8.25 ms, m2048 9.45 -> 9.00, m2752 12.83 -> 10.44,
+    m4096 34.42 -> 12.58 (FC1 8.48 -> 5.92 ms at m2752); width 768 m1024/m2752/m4096
+    9.17/9.70/27.00 -> 6.14/7.96/10.13, width 512 5.93/7.06/18.29 -> 4.32/5.85/6.96;
+    bit-identical at every cell. The worker binds it only over layers whose
+    resident SUH tables are uniform.
+    """
+    a8 = {**options, 'activations': 'a8'}
+    if role == 'spark' and _pinned_sparkinfer_module().supports_routed_fitq_ws_a8_shared_rotation():
+        a8.update(shared_fc1_rotation=True, ws_dynamic_tiles=True)
+    return a8
+
+
 # Decode tile/occupancy of the Spark TP6 cells measured in the S4 selection
 # audit. GB10, one TP6 rank slice, real expert count and random top-k routes,
 # the shipping K4/empty-second-tier layout, two layers, three alternating
@@ -1363,7 +1385,7 @@ def build(args: argparse.Namespace) -> None:
                         geometry, args.role, profile, capacity)):
                     exports.append((schedule, {**options, **schedule_options}))
                 if fitq_ws_a8_export(args.role, profile, codebook, compact, default_options):
-                    exports.append(('a8', {**default_options, 'activations': 'a8'}))
+                    exports.append(('a8', fitq_ws_a8_options(args.role, default_options)))
                 for schedule, run_options in exports:
                     pending.append((width, experts, capacity, topk, dtype, run_options,
                                     destinations, schedule, requested))

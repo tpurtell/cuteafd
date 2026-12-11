@@ -108,6 +108,8 @@ pub(crate) struct Exl3Weights<'a> {
     pub(crate) budget: ExpertLoadBudget,
     /// FITQ WS A8 `B_eff` of these immutable FC2 scales, certified at the first A8 bind.
     fitq_ws_a8_bound: std::cell::OnceCell<f64>,
+    /// Set once the resident gate/up SUH tables are verified uniform (shared FC1 rotation).
+    fitq_ws_a8_shared_suh: std::cell::OnceCell<()>,
 }
 
 enum ArenaOwner<'a> {
@@ -274,7 +276,8 @@ impl<'a> Exl3Weights<'a> {
         budget.device_staging_bytes = 0;
         budget.pinned_host_bytes = 0;
         budget.read_scratch_bytes = 0;
-        Ok(Self { buffers, _arena: ArenaOwner::Push { _rank: rank }, layout, budget, fitq_ws_a8_bound: Default::default() })
+        Ok(Self { buffers, _arena: ArenaOwner::Push { _rank: rank }, layout, budget, fitq_ws_a8_bound: Default::default(),
+            fitq_ws_a8_shared_suh: Default::default() })
     }
 
     pub(crate) fn plan(
@@ -346,7 +349,7 @@ impl<'a> Exl3Weights<'a> {
                         WeightBuffer { buffer }
                     }).collect();
                     weights[rank].push(Self { buffers, _arena: ArenaOwner::Mount(arena), layout: plan, budget,
-                        fitq_ws_a8_bound: Default::default() });
+                        fitq_ws_a8_bound: Default::default(), fitq_ws_a8_shared_suh: Default::default() });
                     Ok(())
                 })?;
             }
@@ -664,6 +667,7 @@ impl<'a> Exl3Weights<'a> {
             layout,
             budget,
             fitq_ws_a8_bound: Default::default(),
+            fitq_ws_a8_shared_suh: Default::default(),
         })
     }
 
@@ -696,6 +700,25 @@ impl<'a> Exl3Weights<'a> {
             descriptor_bits: if self.layout.experts <= 512 { 9 } else { 10 },
         })?;
         Ok(*self.fitq_ws_a8_bound.get_or_init(|| bound))
+    }
+
+    /// A shared-FC1-rotation A8 export (#622) rotates every route with the SUH of row 0
+    /// of `gate_suh`: verify once, from the resident tables, that every expert's gate and
+    /// up SUH equal it. Precedes every graph capture: it runs at the first A8 bind.
+    pub(crate) fn fitq_ws_a8_shared_suh(&self, library: &NativeLibrary, hidden: usize) -> Result<()> {
+        if self.fitq_ws_a8_shared_suh.get().is_some() { return Ok(()); }
+        library.cuda_device_synchronize()?;
+        let read = |name: &str| -> Result<Vec<u16>> {
+            let spec = self.layout.buffers.iter().find(|buffer| buffer.name == name)
+                .with_context(|| format!("FITQ WS A8 shared rotation needs a resident {name}"))?;
+            let mut host = vec![0u8; spec.bytes];
+            if spec.bytes > 0 { library.copy_d2h_quiescent(&mut host, self.buffer(name)?)?; }
+            Ok(host.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
+        };
+        fitq_ws_a8::shared_suh(&read("gate_suh")?, &read("up_suh")?, hidden)
+            .with_context(|| format!("layer {:?}", self.layout.layer))?;
+        let _ = self.fitq_ws_a8_shared_suh.set(());
+        Ok(())
     }
 }
 
