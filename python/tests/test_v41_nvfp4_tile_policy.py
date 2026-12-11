@@ -20,7 +20,11 @@ CMAKE = ROOT / "native/cmake/families/deepseek_v41/v41_nvfp4_experts.cmake"
 
 @pytest.fixture
 def exporter(monkeypatch):
-    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", NS(REVISION="test"))
+    monkeypatch.setitem(
+        sys.modules,
+        "_pinned_sparkinfer",
+        NS(REVISION="test", export_target=lambda props: f"sm{props.major}{props.minor}"),
+    )
     spec = importlib.util.spec_from_file_location("nvfp4_export_test", EXPORTER)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -73,10 +77,14 @@ def test_export_rejects_invalid_shards_before_gpu_import(exporter, monkeypatch, 
 def test_export_uses_resolved_scratch_tile(exporter, monkeypatch, tmp_path, requested, shards, role, role_id, physical_sms):
     dtype = NS(itemsize=2)
     torch = NS(bfloat16=dtype, int32="int32", device=lambda *args: "cuda",
-               cuda=NS(init=Mock(), current_device=lambda: 0,
+               cuda=NS(init=Mock(), current_device=lambda: 0, is_initialized=lambda: False,
                        get_device_properties=lambda _: NS(major=12, minor=int(role.startswith("spark")),
                            name="mock GPU", multi_processor_count=physical_sms)))
     monkeypatch.setitem(sys.modules, "torch", torch)
+    aot_target = NS(
+        describe_target=lambda cap: NS(multi_processor_count=48 if cap == (12, 1) else 188),
+        target_for=lambda cap: NS(multi_processor_count=48 if cap == (12, 1) else 188),
+    )
     configs, resolved, compiled_tiles, compiled_shards = [], [], [], []
 
     def plan_scratch(caps, **kwargs):
@@ -110,6 +118,8 @@ def test_export_uses_resolved_scratch_tile(exporter, monkeypatch, tmp_path, requ
                  spec.dtype.itemsize * math.prod(spec.shape)
                  for spec in core.tensor_specs))
     monkeypatch.setitem(sys.modules, "b12x", NS())
+    monkeypatch.setitem(sys.modules, "b12x._lib", NS(aot_target=aot_target))
+    monkeypatch.setitem(sys.modules, "b12x._lib.aot_target", aot_target)
     monkeypatch.setitem(sys.modules, "b12x.moe", NS())
     monkeypatch.setitem(sys.modules, "b12x.moe.fused_moe", NS(_impl=moe))
     monkeypatch.setitem(sys.modules, "b12x.moe.fused_moe._tuning",

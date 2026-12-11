@@ -135,12 +135,13 @@ def isolated_lock_dir(tmp_path_factory, no_live_cache):
     # grant, or tickets from the real scheduler, to the code under test.
     for name in LEASE_VARIABLES:
         patch.delenv(name, raising=False)
+    scripts_dir = Path(__file__).resolve().parents[1]
     for module in list(sys.modules.values()):
         source = getattr(module, "__file__", None)
-        if not source or not any(hasattr(module, name) for name in LOCK_DIR_ATTRIBUTES):
+        if not source:
             continue
         try:
-            Path(source).resolve().relative_to(Path(__file__).resolve().parents[1])
+            Path(source).resolve().relative_to(scripts_dir)
         except (OSError, ValueError):
             continue  # not a script module
         for name in LOCK_DIR_ATTRIBUTES:

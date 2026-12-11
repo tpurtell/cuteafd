@@ -11,6 +11,9 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip("torch")
+pytest.importorskip("cutlass")
+
 ROOT = Path(__file__).resolve().parents[2]
 AOT = ROOT / "python/tools/aot"
 DECODE, PREFILL, WIDE, CONTEXT = 64, 256, 128, 1 << 20

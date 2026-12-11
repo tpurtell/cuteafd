@@ -38,7 +38,6 @@ HIDDEN = 5120
 TOPK = 6
 EXPERTS = 384
 SUPPORTED_WIDTHS = (64, 128, 192)
-DEFAULT_WIDTH_MAP = "1:192,16:192,80:192,256:192,1024:192,4096:192"
 
 
 def _literal_assignments(path: Path, names: set[str]) -> dict[str, object]:
@@ -49,23 +48,39 @@ def _literal_assignments(path: Path, names: set[str]) -> dict[str, object]:
             continue
         target = node.targets[0]
         if isinstance(target, ast.Name) and target.id in names:
-            if target.id == "ROLE_GEOMETRY":
-                sys.path.insert(0, str(TOOLS / "lib"))
-                from spark_packages import native_spark_artifacts
-                from mxfp4_layouts import stored_width
-                found[target.id] = {a.name: (384, a.logical, a.stored, 6)
-                                    for artifacts in native_spark_artifacts().values() for a in artifacts
-                                    if not a.name.startswith("spark_w")}
-                found[target.id].update(coordinator=(128, 2304, 2304, 3),
-                    dspark_tp2=(128, 1152, 1152, 3), rtx_tp2=(384, 1152, 1152, 6),
-                    rtx_backbone=(384, 2304, stored_width(5120, 2304), 6))
-            else:
-                found[target.id] = ast.literal_eval(node.value)
+            found[target.id] = ast.literal_eval(node.value)
     return found
 
 
+def _derived_tables(path: Path, names: set[str]) -> dict[str, object]:
+    """Evaluate the exporter's role tables, which derive Spark roles from spark_packages."""
+    sys.path.insert(0, str(TOOLS / "lib"))
+    try:
+        from spark_packages import native_spark_artifacts
+    finally:
+        sys.path.pop(0)
+    namespace: dict[str, object] = {"native_spark_artifacts": native_spark_artifacts}
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            selected = isinstance(target, ast.Name) and target.id in names
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            func = node.value.func
+            selected = (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id in names
+            )
+        else:
+            selected = False
+        if selected:
+            exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    return {name: namespace[name] for name in names}
+
+
 def test_spark_tp6_geometry_is_exact_and_padding_free() -> None:
-    tables = _literal_assignments(
+    tables = _derived_tables(
         SLICES, {"ROLE_GEOMETRY", "ROLE_SM", "ROLE_NATIVE_ID", "SPARK_TP_DEGREE"}
     )
     geometry = tables["ROLE_GEOMETRY"]
@@ -80,13 +95,15 @@ def test_spark_tp6_geometry_is_exact_and_padding_free() -> None:
 
 
 def test_role7_is_unique_across_the_whole_registry() -> None:
-    tables = _literal_assignments(
+    tables = _derived_tables(
         SLICES, {"ROLE_GEOMETRY", "ROLE_NATIVE_ID", "SPARK_TP_DEGREE"}
     )
     native_ids = tables["ROLE_NATIVE_ID"]
-    assert sorted(native_ids.values()) == list(range(len(native_ids))), native_ids
+    assert len(set(native_ids.values())) == len(native_ids), native_ids
+    named_ids = {role: rid for role, rid in native_ids.items() if not role.startswith("spark_w")}
+    assert sorted(named_ids.values()) == list(range(len(named_ids))), named_ids
     assert native_ids["spark_tp6"] == 7
-    assert native_ids["spark_tp8"] == max(native_ids.values()) == 8
+    assert native_ids["spark_tp8"] == max(named_ids.values()) == 8
     # Every role with a native id also has a plan-time geometry and, for the
     # Spark family, a TP degree.
     assert set(native_ids) == set(tables["ROLE_GEOMETRY"])
@@ -166,8 +183,8 @@ def test_ordinary_exporter_routes_tp6_only_through_fp8_slices() -> None:
     assert tables["SPARK_TP_DEGREES"]["spark_tp6"] == 6
     source = EXPERTS_EXPORTER.read_text(encoding="utf-8")
     assert "Spark TP2/TP3/TP6 use the native FP8 K32 slice export only" in source
-    # Both exporters accept the role on the CLI.
-    assert '"spark_tp6"' in SLICES.read_text(encoding="utf-8")
+    # Both exporters accept the role on the CLI (slices derives spark_tp6 into ROLE_GEOMETRY).
+    assert "spark_tp6" in _derived_tables(SLICES, {"ROLE_GEOMETRY"})["ROLE_GEOMETRY"]
     assert '"spark_tp6"' in source
 
 
@@ -183,14 +200,19 @@ def test_native_helper_selects_the_tp6_symbol_family() -> None:
 
 def test_cmake_wiring_is_opt_in_and_precompiles_capacities() -> None:
     tp = CMAKE_TP.read_text(encoding="utf-8")
-    assert "tp2, tp3, tp5, tp6, tp7 and tp8" in tp
-    assert 'set(CUTEAFD_V41_SPARK_TP6_SLICE_WIDTH' in tp
-    assert f'"{DEFAULT_WIDTH_MAP}"' in tp
+    assert 'if(tp MATCHES "^tp[2-8]$")' in tp
+    assert "CUTEAFD_SPARK_TP_ROLES accepts tp2 through tp8" in tp
+    assert 'list(APPEND default_width_map "${rows}:192")' in tp
+    assert 'list(APPEND default_wide_width_map "${rows}:192")' in tp
+    assert "foreach(world 2 3 6 8)" in tp
+    assert 'set(width_var "CUTEAFD_V41_SPARK_TP${world}_SLICE_WIDTH")' in tp
+    assert "if(world EQUAL 6 OR world EQUAL 8)" in tp
     assert "v41_spark_tp6_experts.cc" in tp
     assert "v41_spark_tp6_expert_variants.h" in tp
     assert "families/deepseek_v41/src/v41_spark_tp6_experts.cc" in tp
-    # The new role must not change the existing TP2/TP3 selector contract.
-    assert 'CUTEAFD_V41_SPARK_TP_EXPERT_ROWS_ARG "1,16,80,256,1024,4096"' in tp
+    # Target and wide-decode capacities come from the authoritative Rust constants.
+    assert 'set(CUTEAFD_V41_SPARK_TP_EXPERT_ROWS_ARG "${CUTEAFD_V41_TARGET_ROWS_ARG}")' in tp
+    assert 'set(CUTEAFD_V41_SPARK_WIDE_EXPERT_ROWS_ARG "${CUTEAFD_V41_SPARK_WIDE_ROWS_ARG}")' in tp
     assert "--atomic-min-capacity" not in tp
     assert 'if(NOT CUTEAFD_SPARK_TP_ROLES STREQUAL "")' in CMAKE.read_text(
         encoding="utf-8"
@@ -251,16 +273,19 @@ def test_build_selectors_accept_a_tp6_role() -> None:
 
 
 def test_tp_manifest_writer_knows_the_tp6_geometry_and_symbols() -> None:
-    tables = _literal_assignments(
-        MANIFEST, {"ROLE_TP_DEGREE", "ROLE_INTERMEDIATE", "ROLE_INFO_SYMBOL",
-                   "ROLE_LAUNCH_SYMBOL"}
-    )
-    assert tables["ROLE_TP_DEGREE"]["tp6"] == 6
-    assert tables["ROLE_INTERMEDIATE"]["tp6"] == 384
-    assert tables["ROLE_INFO_SYMBOL"]["tp6"] == "cuteafd_v41_spark_tp6_expert_info"
-    assert tables["ROLE_LAUNCH_SYMBOL"]["tp6"] == "cuteafd_v41_spark_tp6_expert_launch"
-    source = MANIFEST.read_text(encoding="utf-8")
-    assert "expected tp2, tp3, tp6 or tp8" in source
+    import importlib.util as _u
+
+    spec = _u.spec_from_file_location("cuteafd_tp_manifest_writer", MANIFEST)
+    writer = _u.module_from_spec(spec)
+    spec.loader.exec_module(writer)
+    assert writer.ROLE_TP_DEGREE["tp6"] == 6
+    assert writer.ROLE_ARTIFACT["tp6"].logical == 384
+    assert writer.ROLE_ARTIFACT["tp6"].stored == 384
+    assert writer.ROLE_INFO_SYMBOL["tp6"] == "cuteafd_v41_spark_tp6_expert_info"
+    assert writer.ROLE_LAUNCH_SYMBOL["tp6"] == "cuteafd_v41_spark_tp6_expert_launch"
+    assert writer.parse_roles("tp2;tp3;tp6;tp8") == ["tp2", "tp3", "tp6", "tp8"]
+    with pytest.raises(SystemExit):
+        writer.parse_roles("tp9")
 
 
 # --------------------------------------------------------------------------- #
@@ -660,7 +685,8 @@ def test_geometry_test_is_registered_with_the_real_name() -> None:
                   '{"tp6", 384, 0}', '{"tp3", 768, 0}', '{"tp2", 1152, 0}',
                   '{"tp4", 576, 0}', '{"full", 2304, 0}'):
         assert token in geometry, token
-    # The padded TP4 extent must be checked against the swizzled coordinates,
-    # not treated as dense rows, and the gate half must be recognised.
+    # Both aligned and compact exact storage paths must be checked against the
+    # swizzled coordinates, and the gate half must be recognised.
     assert "kernel_intermediate" in geometry and "gate" in geometry
-    assert "pad_words" in geometry and "pad_nonzero" in geometry
+    assert "compact_index" in geometry and "cuteafd_mxfp4_stored_width" in geometry
+    assert "w13_covered" in geometry and "w2_covered" in geometry
