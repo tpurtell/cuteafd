@@ -1750,16 +1750,42 @@ mod tests {
                 let wide_json = serde_json::json!({"programs": progs});
                 let wide_path = dir.path().join(format!("wide-f-g{gpus}-{}-{}.json", formats.dsa.program_tag(), formats.swa.program_tag()));
                 std::fs::write(&wide_path, wide_json.to_string())?;
-                for rows in [65usize, 96, 128] {
+                // Manifest geometry checks are independent of this C32 launch's
+                // draft demand; the m128 inventory may support other demand.
+                super::validate_serve_manifest(formats, gpus, attention, dfly2, tp2_dflash, 128, &wide_path)?;
+                for rows in [32usize, 64, 65, 96, 128] {
+                    let rows_arg = rows.to_string();
+                    let mut argv = vec!["cuteafd", "serve-hy4f", "--snapshot", "/fixture", "--native-lib", "/fixture.so",
+                        "--max-sequences", "32", "--decode-rows", &rows_arg,
+                        if dfly2 { "--dfly2=true" } else { "--dfly2=false" }];
+                    if gpus == 2 { argv.extend(["--split-device", "1"]); }
+                    let crate::cli::Commands::ServeHy4f(args) = crate::cli::Cli::try_parse_from(argv)?.command
+                        else { anyhow::bail!("not serve-hy4f") };
                     let planned = cuteafd_loader::plan::resolve_decode_rows("hy4_flash",
                         cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
                             requested: Some(rows as u32), concurrency: 32, decode_lanes: 1,
-                            rtx_gpus: gpus, draft_length: None,
-                        })?;
-                    assert_eq!(planned as usize, rows);
-                    super::validate_serve_manifest(formats, gpus, attention, dfly2, tp2_dflash, rows, &wide_path)?;
-                    assert!(super::validate_serve_manifest(formats, gpus, attention, dfly2, tp2_dflash, rows, &narrow_path).is_err(),
-                        "gpus={gpus} rows={rows}");
+                            rtx_gpus: gpus, draft_length: if dfly2 { None } else { Some(0) },
+                        });
+                    let served = args.resolved_decode_rows(gpus);
+                    if !dfly2 && rows > 64 {
+                        let error = planned.expect_err("C32 without a drafter exceeds the verify demand");
+                        assert!(matches!(error, cuteafd_loader::plan::PlanError::InvalidOption { .. }));
+                        assert!(error.to_string().contains("exceeds boot verify demand 64"), "{error}");
+                        assert_eq!(served.expect_err("serve must refuse the same boot demand").to_string(), error.to_string());
+                        continue;
+                    }
+                    let admitted = served?;
+                    assert_eq!(admitted, planned? as usize);
+                    assert_eq!(admitted, rows);
+                    if rows <= 64 {
+                        super::validate_serve_manifest(formats, gpus, attention, dfly2, tp2_dflash, admitted, &narrow_path)?;
+                    } else {
+                        super::validate_serve_manifest(formats, gpus, attention, dfly2, tp2_dflash, admitted, &wide_path)?;
+                        let error = super::validate_serve_manifest(formats, gpus, attention, dfly2, tp2_dflash, admitted, &narrow_path)
+                            .expect_err("wide admission must refuse a narrow manifest");
+                        let expected = if formats.has_int() { format!("{prefix}_mla_swa_decode_{}_m128", formats.swa.program_tag()) } else { format!("{prefix}_router_m128") };
+                        assert!(format!("{error:#}").contains(&expected), "gpus={gpus} rows={rows}: {error:#}");
+                    }
                 }
 
                 // Dropping the SWA decode m128 or sink_gate_uv_swa_m128 refuses BF16, FP8, and integer launches.

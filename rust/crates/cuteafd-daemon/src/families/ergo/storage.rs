@@ -385,15 +385,9 @@ mod tests {
         let slots=16;
         let context=1<<20;
         let pages=(0..16384u32).collect::<Vec<_>>();
-        // Verify exact requested row widths for planner and runtime, including
+        // Verify exact runtime metadata widths, including
         // uneven member extents at 65 rather than rounding to the native cover.
         for decode_rows in [64usize, 65, 96, MAX_DECODE_ROWS] {
-            let planned = cuteafd_loader::plan::resolve_decode_rows("ergo",
-                cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
-                    requested: Some(decode_rows as u32), concurrency: slots as u64,
-                    decode_lanes: 1, rtx_gpus: 1, draft_length: Some(7),
-                })?;
-            assert_eq!(planned as usize, decode_rows);
             let expected_table_bytes = decode_rows * 16384 * 4;
             let layout=StepTables::new(2752,decode_rows,context,3)?;
             assert_eq!(layout.stride,16384);

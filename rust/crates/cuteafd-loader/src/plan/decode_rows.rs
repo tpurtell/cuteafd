@@ -254,6 +254,8 @@ mod tests {
         ] {
             let widths: &[u32] = if cap == 256 { &[64, 65, 96, 128, 256] } else { &[64, 65, 96, 128] };
             for gpus in [1, 2] {
+                assert_eq!(crate::plan::resolve_decode_rows(family, req(Some(32), 16, 1, gpus, Some(0))).unwrap(),
+                    32, "{family} gpus={gpus}: explicit narrow budget");
                 for &width in widths {
                     // 32 members, at most 8 rows/member: 256 offered target rows.
                     // The budget is a limit on the batch, not a per-member block
