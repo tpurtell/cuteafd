@@ -2223,7 +2223,7 @@ budget that the planner and runtime use (default 2048 MiB).
 prefix option (`--qwen4-moe-prefix-draft` on plan and serve). It requires
 `SPECULATOR=dflash2`, one RTX coordinator, original BF16 core/head,
 non-BMS target KV and exact prefix restore. The first supported pair is
-`Qwen/Qwen4-35B-A3B-FP8@7e689cc8aa1658cac9c3186dacd502852f312385` and
+`Qwen/Qwen4-35B-A3B-FP8@96ea0a8503cae69ab63ba4710bce595e50d2998e` and
 `RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55c9d0649a91eaf7d4514df15f6c5c95c8`
 in the trusted HF/SparkNest immutable blob cache; mutable local copies and
 other revisions are refused. Metadata and physical ring format must match

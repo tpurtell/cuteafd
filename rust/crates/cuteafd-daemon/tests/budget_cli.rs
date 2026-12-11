@@ -727,7 +727,7 @@ fn draft_config_exemption_covers_only_unpinned_absent_and_planned_without_progra
 fn planned_qwen4_moe_exemption_requires_missing_opt_in_programs() {
     let home = tempfile::tempdir().unwrap();
     let model = "Qwen/Qwen4-35B-A3B-FP8";
-    let revision = "7e689cc8aa1658cac9c3186dacd502852f312385";
+    let revision = "96ea0a8503cae69ab63ba4710bce595e50d2998e";
     let config = [("MODEL_ID", model), ("MODEL_REVISION", revision)]
         .into_iter().collect::<std::collections::BTreeMap<_, _>>();
     let snapshot = cuteafd_loader::model_cache_dir(home.path(), model).join("snapshots").join(revision);

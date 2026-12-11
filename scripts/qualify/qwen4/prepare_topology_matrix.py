@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 
 MODEL = "Qwen/Qwen4-35B-A3B-FP8"
-REVISION = "7e689cc8aa1658cac9c3186dacd502852f312385"
+REVISION = "96ea0a8503cae69ab63ba4710bce595e50d2998e"
 TARGET_LAYERS = 40
 UNITS_PER_LAYER = 256 * 4
 ROOT = Path(__file__).resolve().parents[3]

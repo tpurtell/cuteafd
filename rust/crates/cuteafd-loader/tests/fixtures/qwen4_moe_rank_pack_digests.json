@@ -1,5 +1,5 @@
 {
-  "snapshot": "7e689cc8aa1658cac9c3186dacd502852f312385",
+  "snapshot": "96ea0a8503cae69ab63ba4710bce595e50d2998e",
   "world": 8,
   "target_layer": 0,
   "target_rank": 2,
@@ -15,11 +15,11 @@
     "down_scale": "efd9161280339fa7e587b92c31b3a7728f4c5b664df6f5f1ced5d04ea6c3023f"
   },
   "mtp": {
-    "gate": "32e83cec2c171e732d7c74126eb6dbe52d2d11a763ea8652930358b511f06af9",
-    "gate_scale": "d851043d0d8478447b8460c78e16ed5b6a85a4aa09e281c47684cf7c0ab82a23",
-    "up": "2516fbb0ef05a2eb5b3109ba89373eb5a1ab961d771ac1237ee06fad559312c3",
-    "up_scale": "d642d24ef976124a2f19efec689cbd87c8f9954280aa00c9ffb4096710f87e41",
-    "down": "e9b777e404da4e01ced95973f69ed3002570024e1773ec83143fd7cd62bce591",
-    "down_scale": "60f0df7217af76c0a2b2631553e02baa1dfe7fcc9357ca139fe57f69500deab8"
+    "gate": "68b8bf3412b8b3fa681cffa7808d8af8439d1e33c864a2701231a8783df64d8b",
+    "gate_scale": "af2d660260f1102f503798e21c21ef6cde076b3eeebbb241560cf7274a41696c",
+    "up": "7c305d503433d85a0b116d7dc0e6752662f9d683fbf97d1f664327f9d94e17f5",
+    "up_scale": "9afff70170c02c9680ec42f5e6fab84bbcaf3d6d49acde75f543aeac9e9623b6",
+    "down": "5a5b1f51ca7777a60cdc1bf262859232f3e38a4516981feced97c5a225c9c3bf",
+    "down_scale": "6e9209bb486faae8cbd5f891c649524b8d3f35d78f4ab6771978184bf6a75813"
   }
 }

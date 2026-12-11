@@ -1,6 +1,6 @@
 {
   "checkpoint": "Qwen/Qwen4-35B-A3B-FP8",
-  "snapshot_revision": "7e689cc8aa1658cac9c3186dacd502852f312385",
+  "snapshot_revision": "96ea0a8503cae69ab63ba4710bce595e50d2998e",
   "snapshot_files": {
     "config.json": "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f",
     "generation_config.json": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
@@ -46,9 +46,9 @@
     "model-00028-of-00033.safetensors": "90df3470c7652c5e9afd5a9b31df9dc249fd0d5e08314d50fde5f8bda69f81f5",
     "model-00029-of-00033.safetensors": "fb4b395a1b844972323c5d23963643b5a014373f0ed5ebe0f958e6bfdd0900f5",
     "model-00030-of-00033.safetensors": "056888b2ef57e7e69a7ca0af343189f766272c7984835fb486ba40edae4ffe92",
-    "model-00031-of-00033.safetensors": "6385e3652e9c88b27815a6691cbae6fec1050d811df4241acfd972b3f8a62b13",
-    "model-00032-of-00033.safetensors": "7ad456cde15e2595153a58985c5fc7adc7173f0d848b1b80d83d8cb65d4c82b7",
-    "model-00033-of-00033.safetensors": "bce1b59b7063c104c42f02f646120f041233cf26f05ecaf59ad9e7207a96cc4c"
+    "model-00031-of-00033.safetensors": "24af2a2940a18bda08409d2be50d53778b8ddacc9d11d403b0a95441a05e6f8d",
+    "model-00032-of-00033.safetensors": "3673dc5c3af753b83c52a1e654b7c5fd2337f9d8d43b5d90b406050f73293c6e",
+    "model-00033-of-00033.safetensors": "59865f32c67e822cb00fec3e8ba42fc2c5e151618d2d912c725619882c13ff58"
   },
   "headers_sha256": "88e8117a34a82b2b1d7062a172d94f3d5d67258d448c146bd9a77ea85d67b755",
   "transformers_version": "5.26.0",
