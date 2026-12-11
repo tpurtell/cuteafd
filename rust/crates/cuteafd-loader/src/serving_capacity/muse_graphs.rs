@@ -68,13 +68,55 @@ const CENSUS: &[((usize, usize), usize, crate::placement::graph_reserve::Working
     ]
 };
 
-/// The measured working set, else the traced layout's arena plus the shared
-/// extra, else the Muse × ranks envelope; `decode_graphs = false` charges nothing.
-pub fn policy(ranks: usize, onboard_layers: usize, rank: usize, decode_graphs: bool)
+/// Bucketed decode graphs (`DECODE_GRAPH_BUCKETS=auto|on` resolving on, #649):
+/// every section of a non-onboarded layer captures one graph per ladder rung
+/// (`[1, 4, 8, 16, 32, 48, 64]`) instead of one per exact row count, so the
+/// working set is the rung inventory. Layouts without a bucketed census charge
+/// the exact-row figure, an upper bound.
+const BUCKET_CENSUS: &[((usize, usize), usize, crate::placement::graph_reserve::WorkingSet)] = &[];
+
+/// Widest Muse decode-row cap whose bucket ladder is qualified: the section
+/// programs' live twins, the native FP8 decode stage and the non-fused trellis
+/// chain all cover `<= 64` rows; wider steps keep exact-row graphs.
+pub const BUCKET_MAX_ROWS: u32 = 64;
+
+/// Whether Muse bucketed decode graphs have cleared the #300 qualification
+/// (bitwise lossless set, fidelity verdict, graph VRAM and the paired card bar).
+/// The engine's resolver and this planner rule read the same flag.
+pub const BUCKETS_QUALIFIED: bool = false;
+
+/// Whether a Muse launch runs bucketed decode graphs, planned from the requested
+/// mode with the engine's rules (`muse_spark::live_rows::resolve`): `off` keeps
+/// exact rows; `auto` buckets a qualified family when decode graphs are on, the
+/// row cap is within [`BUCKET_MAX_ROWS`] and the full layers are not BMS pages;
+/// `on` with any of those unmet fails closed here, as at engine startup. The
+/// `*_live` exports are probed only by the engine (`auto` then keeps exact rows).
+pub fn buckets(mode: super::decode_graph_buckets::BucketsMode, decode_graphs: bool, decode_rows: u32,
+    full: cuteafd_core::GqaRowServingLayout) -> Result<bool, String> {
+    use super::decode_graph_buckets::BucketsMode;
+    let ineligible = if !decode_graphs { Some("requires --decode-graphs true".to_owned()) }
+        else if !(1..=BUCKET_MAX_ROWS).contains(&decode_rows) {
+            Some(format!("DECODE_ROWS={decode_rows} is above the qualified {BUCKET_MAX_ROWS}-row ladder"))
+        } else if full.bms_layout().is_some() { Some(format!("BMS full pages ({}) stay exact-row", full.label())) }
+        else { None };
+    match (mode, ineligible) {
+        (BucketsMode::Off, _) => Ok(false),
+        (BucketsMode::Auto, ineligible) => Ok(BUCKETS_QUALIFIED && ineligible.is_none()),
+        (BucketsMode::On, Some(reason)) => Err(format!("Muse DECODE_GRAPH_BUCKETS=on: {reason}")),
+        (BucketsMode::On, None) => Ok(true),
+    }
+}
+
+/// The measured working set (the bucketed census when `buckets`), else the
+/// traced layout's arena plus the shared extra, else the Muse × ranks envelope;
+/// `decode_graphs = false` charges nothing.
+pub fn policy(ranks: usize, onboard_layers: usize, rank: usize, decode_graphs: bool, buckets: bool)
     -> Result<crate::placement::graph_reserve::Resolved, crate::placement::graph_reserve::Error> {
     use crate::placement::graph_reserve::{self, GraphFamily};
     if !decode_graphs { return Ok(graph_reserve::disabled(rank)); }
-    if let Some(measured) = graph_reserve::census_working_set(rank, Some((ranks, onboard_layers)), CENSUS) {
+    let bucketed = buckets.then(|| graph_reserve::census_working_set(rank, Some((ranks, onboard_layers)), BUCKET_CENSUS))
+        .flatten();
+    if let Some(measured) = bucketed.or_else(|| graph_reserve::census_working_set(rank, Some((ranks, onboard_layers)), CENSUS)) {
         return graph_reserve::current_working_set(rank, measured);
     }
     match layout(ranks, onboard_layers) {
@@ -103,16 +145,16 @@ mod tests {
         cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
             for (ranks, onboard) in [(1, 5), (2, 2), (2, 62)] {
                 for rank in 0..ranks {
-                    let charged = policy(ranks, onboard, rank, true).unwrap();
+                    let charged = policy(ranks, onboard, rank, true, false).unwrap();
                     assert_eq!(charged.bytes, crate::placement::graph_reserve::envelope_bytes(
                         crate::placement::graph_reserve::GraphFamily::Muse, ranks, rank));
-                    assert_eq!(policy(ranks, onboard, rank, false).unwrap().bytes, 0);
+                    assert_eq!(policy(ranks, onboard, rank, false, false).unwrap().bytes, 0);
                 }
             }
-            assert_eq!(policy(1, 2, 0, true).unwrap().bytes, 1_559_061_760);
+            assert_eq!(policy(1, 2, 0, true, false).unwrap().bytes, 1_559_061_760);
             // Census layouts charge their measured working set before any trace base.
             for (ranks, onboard, rank, soft, hard) in [(1, 0, 0, 1232, 1268), (2, 0, 0, 1138, 1170), (2, 0, 1, 1140, 1172)] {
-                let charged = policy(ranks, onboard, rank, true).unwrap();
+                let charged = policy(ranks, onboard, rank, true, false).unwrap();
                 assert_eq!((charged.base_bytes, charged.bytes), (soft << 20, hard << 20), "{ranks}x onboard {onboard} rank {rank}");
                 assert!(layout(ranks, onboard).is_none_or(|layout| layout.reserve_base_bytes[rank] + (2 << 20) > charged.base_bytes));
             }

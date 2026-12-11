@@ -198,10 +198,18 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
             reason: format!("{mode:?} tower not admitted: joint memory contract refused") };
         if component == Component::Vision { report.encoder = Some(encoder); } else { report.audio_encoder = Some(encoder); }
     }
+    let graph_buckets = match crate::serving_capacity::muse_graphs::buckets(opts.decode_graph_buckets,
+        opts.decode_graphs, opts.decode_rows, opts.muse_kv.full) {
+        Ok(buckets) => buckets,
+        Err(error) => {
+            report.refuse_placement(error, "Use DECODE_GRAPH_BUCKETS=auto or off.");
+            return memory;
+        }
+    };
     let facts = shared::ProductionInput { full_format: opts.muse_kv.full, sliding_format: opts.muse_kv.sliding, cfg, core: &model.core, projections, catalog, budgets, host, prefill,
          bf16_target_head: opts.bf16_target_head, slots, decode_rows: opts.decode_rows, mark_slots, context, pool,
         partial_bf16_max_rows: opts.muse_partial_bf16_max_rows, partial_reply_formats: opts.spark_reply_formats,
-        local, drafter, fixed, media, decode_graphs: opts.decode_graphs };
+        local, drafter, fixed, media, decode_graphs: opts.decode_graphs, graph_buckets };
     let prepared = match facts.prepare() {
         Ok(prepared) => prepared,
         Err(error) => {

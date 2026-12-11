@@ -66,6 +66,9 @@ impl<'a> NativePrograms<'a> {
         Ok((Self { bf16, bf16_f32, fp8, fp8_f32, scratch: None, rows }, required))
     }
 
+    /// Inside a bucketed section (`live_rows::current` non-null) the shape's #309
+    /// `_live` twin at the bucket rows, never the exact program; K-split (F32)
+    /// rows meet eagerly between the sections and never run there.
     fn launch(&self, rows: usize, input: Buffer, weight: &super::weights::NativeWeights<'_>,
         output: Buffer, stream: *mut c_void) -> Result<()> {
         use cuteafd_ffi::draft_projection::ProjectionOutput as Output;
@@ -73,6 +76,8 @@ impl<'a> NativePrograms<'a> {
         let dtype = if weight.layout.ranks > 1 && weight.layout.split == CoreSplit::Input {
             Output::F32
         } else { Output::Bf16 };
+        let live_rows = super::live_rows::current();
+        ensure!(live_rows.is_null() || dtype == Output::Bf16, "Muse K-split native projection inside a bucketed section");
         let [n, k] = weight.layout.shape;
         let bytes = rows.checked_mul(k).and_then(|bytes| bytes.checked_mul(2))
             .context("Muse native input extent overflow")?;
@@ -85,14 +90,16 @@ impl<'a> NativePrograms<'a> {
             let scales = weight.scales.as_ref().context("Muse native FP8 scales absent")?.buffer;
             let scratch = self.scratch.as_ref().context("Muse native FP8 scratch absent")?.buffer;
             ensure!(scales.device_id == output.device_id, "Muse native scales device differs");
-            // SAFETY: admitted resident weights and lane-private buffers survive queued stream work.
-            unsafe { registry.launch(input.ptr, weight.values.buffer.ptr, scales.ptr,
-                output, scratch, rows, k, n, stream)?; }
+            // SAFETY: admitted resident weights and lane-private buffers survive queued stream work;
+            // a live header outlives every replay of the capture that records it.
+            unsafe { registry.launch_live(input.ptr, weight.values.buffer.ptr, scales.ptr,
+                output, scratch, rows, k, n, live_rows, stream)?; }
         } else {
             ensure!(weight.scales.is_none(), "Muse native BF16 projection has unexpected scales");
             let registry = match dtype { Output::Bf16 => &self.bf16, Output::F32 => &self.bf16_f32 };
-            // SAFETY: admitted resident weights and lane buffers survive queued stream work; output is checked.
-            unsafe { registry.launch_checked(input.ptr, weight.values.buffer.ptr, output, rows, k, n, stream)?; }
+            // SAFETY: admitted resident weights and lane buffers survive queued stream work; output is
+            // checked; a live header outlives every replay of the capture that records it.
+            unsafe { registry.launch_live(input.ptr, weight.values.buffer.ptr, output, rows, k, n, live_rows, stream)?; }
         }
         Ok(())
     }
@@ -191,10 +198,43 @@ impl<'a> CorePrograms<'a> {
         self.scratch.as_ref().context("Muse rank has no K6 scratch")
     }
 
-    /// A whole or output-split projection with BF16 rows out.
+    /// A whole or output-split projection with BF16 rows out; inside a bucketed
+    /// section its live route at the bucket rows (fused K8 live, else the non-fused chain).
     pub(crate) fn local(&self, rows: usize, input: Buffer, weights: &CoreWeights<'_>, output: Buffer,
         stream: *mut c_void) -> Result<()> {
-        self.projection(weights, ProjectionOutput::Bf16)?.local(rows, input, weights, self.scratch()?, output, stream)
+        let projection = self.projection(weights, ProjectionOutput::Bf16)?;
+        match super::live_rows::current_header() {
+            None => projection.local(rows, input, weights, self.scratch()?, output, stream),
+            Some(header) => projection.local_live(rows, input, weights, self.scratch()?, output, Some(header), stream),
+        }
+    }
+
+    /// The live programs a bucketed section launching these projections at up to
+    /// `rows` lacks: the BF16-out trellis cores' local route and the BF16-out native
+    /// rows (the F32 K-split and head programs never run in a bucketed section).
+    pub(crate) fn missing_live(&self, rows: usize) -> Vec<String> {
+        let mut missing = self.projections.iter().filter(|((_, output), _)| *output == ProjectionOutput::Bf16)
+            .flat_map(|(_, projection)| projection.missing_live(cuteafd_ffi::dense_trellis::TrellisRoute::Local, rows))
+            .collect::<Vec<_>>();
+        missing.extend(self.native.bf16.missing_live());
+        if let Some(fp8) = &self.native.fp8 { missing.extend(fp8.missing_live()); }
+        missing.sort();
+        missing.dedup();
+        missing
+    }
+
+    /// Route edges below `max_rows` of the projections a bucketed section launches.
+    pub(crate) fn route_edges(&self, max_rows: usize) -> Result<Vec<usize>> {
+        let mut edges = self.native.bf16.decode_route_thresholds(max_rows);
+        for ((_, output), projection) in &self.projections {
+            if *output == ProjectionOutput::Bf16 {
+                edges.extend(projection.program.decode_route_thresholds(cuteafd_ffi::dense_trellis::TrellisRoute::Local,
+                    max_rows)?);
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        Ok(edges)
     }
 
     /// The whole K6 head with its F32 H128/svh egress, including drafter batches
@@ -212,6 +252,7 @@ impl<'a> CorePrograms<'a> {
     /// The F32 core result before a K-split projection's peer reduction.
     pub(crate) fn core(&self, rows: usize, input: Buffer, weights: &CoreWeights<'_>, stream: *mut c_void)
         -> Result<Buffer> {
+        ensure!(super::live_rows::current().is_null(), "Muse K-split core inside a bucketed section");
         self.projection(weights, ProjectionOutput::F32)?.core(rows, input, weights, self.scratch()?, stream)
     }
 

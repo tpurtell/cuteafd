@@ -26,6 +26,10 @@ pub(crate) struct ServeArgs {
     /// Bounded decode/verify graph replay; prefill and diagnostics stay eager.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
+    /// Zero-waste `*d_live_rows` bucketed decode graphs (#649): `auto` buckets
+    /// once Muse qualifies, `on` requires them, `off` keeps exact-row graphs.
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Spark expert ranks: every expert's intermediate is sliced across them (TP),
     /// each replying per-expert partials the coordinator combines.
     #[arg(long, value_delimiter = ',')] pub peers: Vec<SocketAddr>,
@@ -247,7 +251,11 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
         |_| Ok(()))?;
     crate::shared::inventory::startup_probe(&library, &device_ids, "muse-preweight", Default::default())?;
     let (host_total, host_available) = cuteafd_loader::formats::mapped_preload::host_memory()?;
-    let built = startup::admit(startup::Options { decode_graphs: args.decode_graphs, full_format: formats.full, sliding_format: formats.sliding, host: cuteafd_loader::placement::families::muse_spark::HostInput {
+    // The census admission charges: the planner's rule on the requested mode
+    // (`on` that cannot bucket fails here, before any weight loads).
+    let graph_buckets = cuteafd_loader::serving_capacity::muse_graphs::buckets(args.decode_graph_buckets.into(),
+        args.decode_graphs, decode_rows, formats.full).map_err(anyhow::Error::msg)?;
+    let built = startup::admit(startup::Options { decode_graphs: args.decode_graphs, graph_buckets, full_format: formats.full, sliding_format: formats.sliding, host: cuteafd_loader::placement::families::muse_spark::HostInput {
         total: host_total, available: host_available, reserve: args.prefix.host_cache_headroom_bytes,
         prefix_bytes: match args.prefix.host_cache_bytes {
             crate::shared::prefix::budget::HostBudget::Auto => None,
@@ -300,7 +308,8 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
             Ok(format!("{:x}", digest.finalize()))
         };
         let policies = (0..gpus).map(|rank|
-            cuteafd_loader::serving_capacity::muse_graphs::policy(gpus, placement.onboard_layers, rank, args.decode_graphs)).collect::<Result<Vec<_>, _>>()?;
+            cuteafd_loader::serving_capacity::muse_graphs::policy(gpus, placement.onboard_layers, rank, args.decode_graphs,
+                graph_buckets)).collect::<Result<Vec<_>, _>>()?;
         cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
             "memory_reconciliation_provenance": {
                 "schema_version": 1, "family": "muse_spark",
@@ -312,7 +321,8 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
                 "devices": inventory.gpus, "spark_world": args.peers.len(),
                 "onboard_layers": built.solved.decisions.onboard_layers,
                 "prefill": built.solved.decisions.prefill,
-                "graph_basis": { "basis": "bytes", "enabled": args.decode_graphs, "reserve_policy": policies }
+                "graph_basis": { "basis": "bytes", "enabled": args.decode_graphs, "buckets": graph_buckets,
+                    "reserve_policy": policies }
             }
         }));
     }
@@ -461,7 +471,7 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
     let mut backend = super::backend::MuseBackend::new(&cfg, &ranks, streams, &embedding, &mut engine.link,
         engine.peer.as_ref(), usize::try_from(prefill.unit_rows)?, usize::try_from(prefill.waves)?, sequences,
         served_context, pages, local, draft, super::media::Binding::from_view(&view, cfg.vocab_size)?, args.prefill_packing, built.host.prefix_bytes, sealer)?;
-    backend.configure_graphs(args.decode_graphs, placement.onboard_layers)?;
+    backend.configure_graphs(args.decode_graphs, args.decode_graph_buckets, graph_buckets, placement.onboard_layers)?;
     let weight_census = if crate::shared::inventory::startup_probe_enabled() {
         use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime, PhaseOrder};
         use crate::shared::memory::receipts::{Census, Inventory};
@@ -866,6 +876,11 @@ mod tests {
         assert_eq!(defaults.max_sequences, 16);
         assert!(defaults.decode_graphs);
         assert!(!args(&["--peers", PEERS, "--decode-graphs", "false"])?.decode_graphs);
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        assert_eq!(defaults.decode_graph_buckets, DecodeGraphBuckets::Auto);
+        for (value, mode) in [("off", DecodeGraphBuckets::Off), ("on", DecodeGraphBuckets::On)] {
+            assert_eq!(args(&["--peers", PEERS, "--decode-graph-buckets", value])?.decode_graph_buckets, mode);
+        }
         assert_eq!(defaults.vision, cuteafd_loader::plan::MediaMode::Auto);
         assert_eq!(defaults.audio, cuteafd_loader::plan::MediaMode::Auto);
         assert!(defaults.vision_peers.is_empty() && defaults.audio_peers.is_empty());

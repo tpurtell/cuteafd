@@ -33,23 +33,28 @@ def _decode_split_params(route: str, kv_cache: str = "bf16") -> dict[str, int]:
     return {}
 
 
-def compile_expert_input_quant_aot():
-    """Expert-width BF16 rows -> the shared FP8 K32 Spark wire (E 4096, row 4224 bytes)."""
+def compile_expert_input_quant_aot(*, live_rows: bool = False):
+    """Expert-width BF16 rows -> the shared FP8 K32 Spark wire (E 4096, row 4224 bytes).
+
+    ``live_rows`` appends the trailing ``live_rows_ptr`` operand of the zero-waste
+    decode twin (#649); the exact program is unchanged."""
     from b12x.integration.cuteafd._common import AotProgram, Operand, Scalar
+    from b12x.integration.cuteafd._live_rows import with_live_rows
     from b12x._lib.quant.mxfp8_rows import compile_mxfp8_rows_quant_aot
     import torch
 
     h = EXPERT_WIDTH
-    compiled = compile_mxfp8_rows_quant_aot(size_k=h, expected_m=80, amax_floor=1e-4, wire_rows=True)
+    compiled = compile_mxfp8_rows_quant_aot(size_k=h, expected_m=80, amax_floor=1e-4, wire_rows=True,
+                                            live_rows=live_rows)
+    operands = with_live_rows((Operand("source_ptr", torch.bfloat16, f"[rows,{h}]"),
+                Operand("values_ptr", torch.uint32, f"[rows,{(h + h // 32) // 4}] (u8 [rows,{h + h // 32}])", "out"),
+                Operand("scale_rows_ptr", torch.uint8, "values_ptr + H", "out"),
+                Operand("scale_mma_ptr", torch.uint8, "unused", "in")), live_rows)
     return AotProgram(
-        name="muse_expert_input_quant", compiled=compiled,
-        operands=(Operand("source_ptr", torch.bfloat16, f"[rows,{h}]"),
-                  Operand("values_ptr", torch.uint32, f"[rows,{(h + h // 32) // 4}] (u8 [rows,{h + h // 32}])", "out"),
-                  Operand("scale_rows_ptr", torch.uint8, "values_ptr + H", "out"),
-                  Operand("scale_mma_ptr", torch.uint8, "unused", "in")),
+        name="muse_expert_input_quant", compiled=compiled, operands=operands,
         scalars=(Scalar("m"), Scalar("grid_x")),
         geometry={"hidden": h, "row_bytes": h + h // 32, "expected_m": 80, "amax_floor": 1e-4,
-                  "exact_row_cap": 2**31 - 1},
+                  "exact_row_cap": 2**31 - 1, **({"live_rows": True} if live_rows else {})},
         doc=compile_expert_input_quant_aot.__doc__,
     )
 

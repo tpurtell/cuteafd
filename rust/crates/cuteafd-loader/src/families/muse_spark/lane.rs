@@ -37,6 +37,13 @@ pub const STEP_PLANES: [&str; 6] = ["positions", "ring_slots", "seq_first", "pag
 /// The `i32` per-row open-page staging slot plane a BMS bank appends (`-1`: not staged).
 pub const BMS_STAGING_PLANE: &str = "bms_staging_slots";
 
+/// The decode bank's step header plane: the 16-byte `DecodeStepHeader`
+/// (`cuteafd_decode_step.h`) whose first word is the `*d_live_rows` every
+/// zero-waste kernel of a bucketed decode section reads (#649). Uploaded on the
+/// rank stream with the step metadata, at a stable address the graphs capture.
+pub const STEP_HEADER_PLANE: &str = "step_header";
+pub const STEP_HEADER_BYTES: usize = 16;
+
 impl StepTables {
     pub fn new(rows: usize, decode_rows: usize, context: u64, waves: usize) -> Result<Self> {
         ensure!((1..=rows).contains(&decode_rows) && context > 0 && (1..=4).contains(&waves),
@@ -52,12 +59,14 @@ impl StepTables {
     pub fn decode_bank(&self) -> usize { self.waves }
     /// Byte (offset, extent) of each plane of `bank`, relative to the bank.
     pub fn planes(&self, bank: usize) -> Vec<(&'static str, usize, usize)> {
-        let table_rows = if bank == self.decode_bank() { self.decode_rows } else { 1 };
+        let decode = bank == self.decode_bank();
+        let table_rows = if decode { self.decode_rows } else { 1 };
         let extents = [self.rows * 8, self.rows * 8, self.rows * 4, self.rows * 8, self.rows * 8,
             table_rows * self.stride * 4];
         let staging = self.bms_staging.then_some((BMS_STAGING_PLANE, self.rows * 4));
+        let header = decode.then_some((STEP_HEADER_PLANE, STEP_HEADER_BYTES));
         let mut at = 0;
-        STEP_PLANES.iter().copied().zip(extents).chain(staging).map(|(name, bytes)| {
+        STEP_PLANES.iter().copied().zip(extents).chain(staging).chain(header).map(|(name, bytes)| {
             let plane = (name, at, bytes);
             at += bytes.next_multiple_of(ALIGN);
             plane
@@ -265,7 +274,11 @@ mod tests {
         assert_eq!((tables.stride, tables.banks(), tables.decode_bank()), (16384, 4, 3));
         let row_planes = |t: &StepTables, b| t.planes(b)[..5].iter().map(|(_, _, n)| n.next_multiple_of(ALIGN)).sum::<usize>();
         assert_eq!(tables.bank_bytes(0), row_planes(&tables, 0) + 16384 * 4);
-        assert_eq!(tables.bank_bytes(3), row_planes(&tables, 3) + 1024 * 16384 * 4);
+        assert_eq!(tables.bank_bytes(3), row_planes(&tables, 3) + 1024 * 16384 * 4 + ALIGN);
+        // Only the decode bank ends with the step header, 16 bytes at an aligned offset.
+        let header = tables.planes(3).into_iter().find(|(name, ..)| *name == STEP_HEADER_PLANE).unwrap();
+        assert_eq!((header.1 % ALIGN, header.2), (0, STEP_HEADER_BYTES));
+        assert!((0..3).all(|bank| tables.planes(bank).iter().all(|(name, ..)| *name != STEP_HEADER_PLANE)));
         assert_eq!(tables.bytes(), 3 * tables.bank_bytes(0) + tables.bank_bytes(3));
         assert_eq!(tables.bank_offset(2), 2 * tables.bank_bytes(0));
         // Planes tile each bank without overlap.

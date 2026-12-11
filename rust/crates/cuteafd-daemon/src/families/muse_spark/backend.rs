@@ -235,13 +235,46 @@ impl<'r, 'a> MuseBackend<'r, 'a> {
     /// Whether the full layers page BMS records (every rank seals).
     pub(crate) fn bms(&self) -> bool { self.sealer.is_some() }
 
-    pub(crate) fn configure_graphs(&mut self, enabled: bool, onboard_layers: usize) -> Result<()> {
+    /// Attaches the rank graph banks and resolves `--decode-graph-buckets` (`buckets`)
+    /// on this engine's facts (`live_rows::resolve`); `charged` is the bucketed census
+    /// admission charged (`muse_graphs::buckets`), the reserve every bank attaches with.
+    pub(crate) fn configure_graphs(&mut self, enabled: bool, buckets: crate::shared::decode_graph::DecodeGraphBuckets,
+        charged: bool, onboard_layers: usize) -> Result<()> {
+        let ranks = self.ranks.len();
+        let policies = (0..ranks).map(|rank|
+            cuteafd_loader::serving_capacity::muse_graphs::policy(ranks, onboard_layers, rank, enabled, charged))
+            .collect::<Result<Vec<_>, _>>()?;
+        let state = crate::shared::decode_graph::DecodeGraphState::effective(enabled, policies);
+        let mut program_edges = Vec::new();
+        let mut core_edges = Vec::new();
+        for rank in self.ranks {
+            program_edges.extend(rank.programs.route_edges(self.decode_rows));
+            core_edges.extend(rank.core.route_edges(self.decode_rows)?);
+        }
+        for edges in [&mut program_edges, &mut core_edges] { edges.sort_unstable(); edges.dedup(); }
+        let full = self.ranks[0].programs.full_format();
+        let active = super::live_rows::resolve(buckets, super::live_rows::QUALIFIED, state, self.decode_rows, || {
+            let ineligible = super::live_rows::ineligible(self.decode_rows, full);
+            if !ineligible.is_empty() {
+                return crate::shared::decode_graph::LiveDecodeRequirements::checked(ineligible, Vec::new());
+            }
+            let mut missing = self.ranks.iter().flat_map(|rank|
+                rank.programs.missing_live().into_iter().chain(rank.core.missing_live(self.decode_rows))).collect::<Vec<_>>();
+            missing.sort();
+            missing.dedup();
+            crate::shared::decode_graph::LiveDecodeRequirements::checked(Vec::new(), missing)
+        }, &super::live_rows::thresholds(&program_edges, &core_edges))?;
+        if active != charged {
+            tracing::warn!(active, charged, "Muse decode graph buckets differ from the census admission charged");
+        }
         if enabled {
             for ((local, rank), &stream) in self.local.borrow_mut().iter_mut().zip(self.ranks).zip(&self.streams) {
                 rank.device.run(|| local.epilogue.initialize_identity(stream))?;
             }
-            self.graphs = self.ranks.iter().enumerate().map(|(rank, resources)|
-                super::graphs::Graphs::new(resources.device, rank, self.ranks.len(), onboard_layers)).collect::<Result<_>>()?;
+            self.graphs = self.ranks.iter().enumerate().map(|(rank, resources)| {
+                let bucketed = if active { Some((self.decode_rows, resources.step.header()?)) } else { None };
+                super::graphs::Graphs::new(resources.device, rank, ranks, onboard_layers, charged, bucketed)
+            }).collect::<Result<_>>()?;
         }
         if enabled {
             let streams = self.ranks.iter().zip(&self.streams).map(|(r, &s)| (r.device.id,s)).collect::<Vec<_>>();
@@ -253,33 +286,49 @@ impl<'r, 'a> MuseBackend<'r, 'a> {
         // first-use capture (#2303).
         let Some(_startup) = crate::shared::decode_graph::sites::startup(
             super::graph_sites::spans("muse_spark.segment", false)) else { return Ok(()) };
-        let Some(layout) = cuteafd_loader::serving_capacity::muse_graphs::layout(self.ranks.len(), onboard_layers) else {
-            tracing::warn!(ranks = self.ranks.len(), onboard_layers,
-                "Muse layout has no graph trace; bootstrap is empty and unpinned");
-            return Ok(());
-        };
-        let bases = (0..self.ranks.len()).map(|rank|
-            cuteafd_loader::serving_capacity::muse_graphs::policy(self.ranks.len(), onboard_layers, rank, true)
+        let layout = cuteafd_loader::serving_capacity::muse_graphs::layout(ranks, onboard_layers);
+        let bases = (0..ranks).map(|rank|
+            cuteafd_loader::serving_capacity::muse_graphs::policy(ranks, onboard_layers, rank, true, charged)
                 .map(|policy| policy.base_bytes)).collect::<Result<Vec<_>, _>>()?;
+        let traced = layout.map(|layout| cuteafd_loader::serving_capacity::muse_graphs::selected(layout, &bases)
+            .into_iter().map(|entry| (entry.rows, entry.pin)).collect::<Vec<_>>());
+        // Bucketed banks warm every ladder rung once (pinned where a traced width reaching
+        // it is); exact-row banks warm their trace's widths.
+        let selected = match (self.graphs.first().and_then(super::graphs::Graphs::bucketed), traced) {
+            (Some(width), traced) => {
+                let pinned = traced.unwrap_or_default();
+                let key = |rows| super::live_rows::graph_rows(Some(width), rows);
+                super::live_rows::ladder(width).into_iter().map(|rung| (rung, pinned.iter()
+                    .any(|&(rows, pin)| pin && rows <= width && key(rows) == rung))).collect()
+            }
+            (None, Some(traced)) => traced,
+            (None, None) => {
+                tracing::warn!(ranks, onboard_layers, "Muse layout has no graph trace; bootstrap is empty and unpinned");
+                return Ok(());
+            }
+        };
         // Before the scheduler exists, page 0 and ring slot 0 are scratch. No
         // prefix, request or drafter context owns them; live admission overwrites
         // every visible row before reading it. The table pitch is fixed already.
         self.graph_warming.set(true);
         let warmed = (|| -> Result<()> {
-            for entry in cuteafd_loader::serving_capacity::muse_graphs::selected(layout, &bases) {
-                if entry.rows > self.unit_rows || entry.rows > self.decode_rows { continue; }
-                let tokens = vec![1; entry.rows];
+            for (rows, pin) in selected {
+                if rows > self.unit_rows || rows > self.decode_rows { continue; }
+                let tokens = vec![1; rows];
                 let mut placement = Placement { slot: 0, pages: vec![0], len: 0, media: None };
-                // Initialize shape-specific lazy native state before observing graph growth.
-                self.graph_enabled.set(false);
+                // Initialize shape-specific lazy native state before observing graph growth:
+                // exact-row banks run the step without graphs; bucketed banks run their
+                // sections eagerly at the rung with the live twins the capture records.
+                let bucketed = self.graphs.iter().any(|bank| bank.bucketed().is_some());
+                if bucketed { for bank in &self.graphs { bank.set_touch(true); } } else { self.graph_enabled.set(false); }
                 let touched = self.step(&[(&mut placement, &tokens)], cuteafd_transport::ExpertV2SourceKind::Decode);
-                self.graph_enabled.set(true);
+                if bucketed { for bank in &self.graphs { bank.set_touch(false); } } else { self.graph_enabled.set(true); }
                 touched?;
                 self.diagnostic_sync()?;
                 for rank in self.ranks {
                     crate::shared::decode_graph::device::observe_device(self.library, rank.device.id)?;
                 }
-                if entry.pin { for bank in &self.graphs { bank.pin_rows(entry.rows); } }
+                if pin { for bank in &self.graphs { bank.pin_rows(bank.graph_rows(rows)); } }
                 self.step(&[(&mut placement, &tokens)], cuteafd_transport::ExpertV2SourceKind::Decode)?;
                 self.diagnostic_sync()?;
             }

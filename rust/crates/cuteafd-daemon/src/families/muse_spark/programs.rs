@@ -62,6 +62,15 @@ pub(crate) const PER_HEADS: &[(&str, &[&str])] = &[
     ("swa_commit", &["kv_step", "ring", "ring_slots", "seq_first"]),
 ];
 
+/// Every program a bucketed decode section launches (#649), by stem: their
+/// `{name}_live` twins are what `live_rows` needs from the package
+/// (`python/tools/aot/live_programs/muse.py` exports the same set). Prefill
+/// attention, the embedding and final norms, the softcap, the rotary tables and
+/// the TP2 combine run outside the bucketed sections.
+pub(crate) const SECTION_STEMS: [&str; 16] = ["input_norm", "post_attn_norm", "pre_ffn_norm", "pre_expert_norm",
+    "post_ffn_norm", "residual_gate", "router", "route_select", "expert_input_quant", "qk_norm_rope_swa",
+    "qk_norm_nope_full", "attention_output", "gate_proj", "attention_full_decode", "attention_swa_decode", "swa_commit"];
+
 /// The program prefix of a coordinator layout: whole heads on one RTX or a TP2 half.
 pub(crate) fn prefix(ranks: usize) -> Result<&'static str> {
     match ranks {
@@ -502,6 +511,22 @@ mod tests {
         assert!(required(2).unwrap().iter().any(|(name, _)| name == "muse2_attention_swa_decode"));
         assert!(required(2).unwrap().iter().any(|(name, _)| name == "muse_route_select"));
         assert!(prefix(3).is_err());
+    }
+
+    /// Section stems are catalogued programs; the eager ones never are section stems.
+    #[test]
+    fn section_stems_are_catalogued_and_exclude_the_eager_programs() {
+        let catalogue: Vec<&str> = POINTWISE.iter().chain(PER_HEADS).map(|(stem, _)| *stem).collect();
+        for stem in SECTION_STEMS { assert!(catalogue.contains(&stem), "{stem}"); }
+        for eager in ["embed_norm", "final_norm", "softcap", "attention_full_prefill", "attention_swa_prefill",
+            "tp_combine_bf16", "tp_combine_nvfp4", "tp_combine_fp8"] {
+            assert!(!SECTION_STEMS.contains(&eager), "{eager}");
+        }
+        for ranks in [1, 2] {
+            let prefix = prefix(ranks).unwrap();
+            let names = SECTION_STEMS.map(|stem| name_for(prefix, stem, GqaRowKvLayout::Fp8).unwrap());
+            assert!(names.contains(&format!("{prefix}_attention_full_decode_kv_fp8")) && names.contains(&"muse_router".to_owned()));
+        }
     }
 
     #[test]

@@ -146,6 +146,16 @@ pub(crate) fn step<'a>(cfg: &MuseSparkConfig, ranks: &[RankResources<'a>], strea
         let bank = if prefill { 0 } else { rank.step.tables.decode_bank() };
         rank.device.run(|| rank.step.upload(rank.device.library, bank, meta, prefill, wave.clone(), stream))
     }).collect::<Result<_>>()?;
+    // A bucketed step's live header, ordered on each rank's stream before its sections.
+    if !prefill {
+        let spec = wave.kind == cuteafd_transport::ExpertV2SourceKind::MtpVerify;
+        for ((rank, &stream), graphs) in ranks.iter().zip(streams).zip(graphs) {
+            if let Some((rung, _)) = graphs.bucket(tokens.len()) {
+                let header = cuteafd_ffi::DecodeStepHeader::new(tokens.len(), rung, spec)?;
+                rank.device.run(|| rank.step.upload_header(rank.device.library, &header, stream))?;
+            }
+        }
+    }
     for (rank, &stream) in ranks.iter().zip(streams) {
         embed(cfg, rank, &rank.lane.views, table, tokens, stream)?;
         inject_media(cfg, rank, &rank.lane.views, media, tokens.len(), stream)?;

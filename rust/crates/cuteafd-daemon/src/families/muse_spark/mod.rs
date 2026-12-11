@@ -14,6 +14,7 @@ pub(crate) mod experts;
 pub(crate) mod forward;
 pub(crate) mod graphs;
 pub(crate) mod lane;
+pub(crate) mod live_rows;
 pub(crate) mod media;
 pub(crate) mod onboard;
 pub(crate) mod packed_check;

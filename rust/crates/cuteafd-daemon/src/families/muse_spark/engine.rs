@@ -8,7 +8,7 @@ use super::{core::CorePrograms, device::{RankDevice, RankPrograms, StepPlanes, T
     storage::RankKv, weights::{load_rank, GlobalWeights, LayerWeights}};
 use crate::shared::memory::{device::{Allocation, DeviceOwner}, Tag};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::muse_spark::lane::{StepTables, BMS_STAGING_PLANE};
+use cuteafd_loader::families::muse_spark::lane::{StepTables, BMS_STAGING_PLANE, STEP_HEADER_BYTES, STEP_HEADER_PLANE};
 use crate::shared::bms_kernels::{bind_seals, PreparedProgramSealer, PreparedRankSealer, SealLayer, SealOwner, SealPrograms};
 use crate::shared::{memory::device::Device, rope::{RotaryTables, Table}};
 use anyhow::{ensure, Context, Result};
@@ -123,9 +123,29 @@ impl<'a> StepStorage<'a> {
             page_table: Buffer { bytes: meta.page_table.len() * 4, ..planes["page_table"] },
             table_stride: meta.table_stride, prefill, wave,
             trace: crate::shared::activation_trace::RowTrace::select(&meta.positions, prefill)?,
-            segments: meta.segments.clone(), staging_slots: staging.map(|_| rows_of(BMS_STAGING_PLANE, 4)), seals: None };
+            segments: meta.segments.clone(), staging_slots: staging.map(|_| rows_of(BMS_STAGING_PLANE, 4)), seals: None,
+            capacity: if prefill { rows } else { self.tables.decode_rows } };
         step.check(meta)?;
         Ok(step)
+    }
+
+    /// The decode bank's owner-backed `DecodeStepHeader`: its first word is the
+    /// stable `*d_live_rows` address bucketed decode sections capture (#649).
+    pub(crate) fn header(&self) -> Result<cuteafd_ffi::DecodeStepHeaderDeviceRef> {
+        let plane = self.bank(self.tables.decode_bank())?[STEP_HEADER_PLANE];
+        ensure!(plane.bytes == STEP_HEADER_BYTES, "Muse step header plane differs from the decode step ABI");
+        cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(plane)
+    }
+
+    /// Orders `header` on `stream` before every later launch of the step. The next
+    /// step's upload is ordered after this step's sections on the same stream, so a
+    /// replay never reads another step's live count.
+    pub(crate) fn upload_header(&self, library: &cuteafd_ffi::NativeLibrary, header: &cuteafd_ffi::DecodeStepHeader,
+        stream: *mut c_void) -> Result<()> {
+        let plane = self.header()?.buffer();
+        // SAFETY: the rank's admitted plane on this device; every reader is ordered on
+        // `stream`, and the ordered upload retains its own staging.
+        unsafe { library.copy_h2d_ordered(plane, header.as_bytes(), stream) }
     }
 }
 

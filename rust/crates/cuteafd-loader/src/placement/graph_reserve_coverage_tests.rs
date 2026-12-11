@@ -352,7 +352,7 @@ fn reachable_resolver_inputs_never_yield_zero_with_graphs_on() {
             for rank in 0..ranks {
                 // Muse: every onboarding count.
                 for onboard in 0..=62 {
-                    assert!(crate::serving_capacity::muse_graphs::policy(ranks, onboard, rank, true).unwrap().bytes > 0);
+                    assert!(crate::serving_capacity::muse_graphs::policy(ranks, onboard, rank, true, false).unwrap().bytes > 0);
                 }
                 // Step-5: traced and untraced (MC views, FP8, NVFP4) layouts.
                 use crate::serving_capacity::step5_graphs::{policy as step5, Step5GraphLayout::*};
