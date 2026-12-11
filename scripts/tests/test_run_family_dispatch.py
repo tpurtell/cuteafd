@@ -1593,10 +1593,6 @@ def capture_resolver_config_parity(snapshot: Path, example: Path, binary: Path,
         return (value.get("estimated_placement") or {}).get("onboard_layers", value["report"].get("onboard_layers"))
     assert onboard(launched) == onboard(planned), (example.name, onboard(launched), onboard(planned))
     assert launched["memory_layout"]["pool_tokens"] == planned["memory_layout"]["pool_tokens"], (example.name, launched["memory_layout"]["pool_tokens"], planned["memory_layout"]["pool_tokens"])
-    if example.name == "glm53-flash-exlr8-k4-min.config":
-        assert onboard(planned) == 18, planned
-        assert planned["memory_layout"]["pool_tokens"] >= 2_097_152, planned
-        assert planned["resolved_settings"]["index_cache"]["value"] == "compact"
 
 
 def _resolver_plan_timeout(workers: int) -> int:
@@ -1677,14 +1673,6 @@ def capture_resolver_config_parity_batch(manifest_path: Path, binary: Path,
         raise AssertionError(f"resolver parity failed for {len(failures)} config(s) ({summary})") from first_exc
 
 
-def capture_glm_real_planner_launch(snapshot: Path, example: Path, binary: Path,
-                                    programs: Path, hf_home: Path, temporary: Path) -> None:
-    """Exercise shipped config -> real launcher argv -> real CPU Recipe admission."""
-    _, deployment = _capture_real_planner_launch(snapshot, example, binary, programs, hf_home,
-        temporary, "test/glm-real-plan", "glm5")
-    assert deployment["prefill_unit_rows"] == 2752 and deployment["prefill_waves"] == 3, deployment
-
-
 def capture_glm_flash_real_planner_launch(snapshot: Path, example: Path, binary: Path,
                                           programs: Path, hf_home: Path, temporary: Path) -> None:
     """Flash's local/Spark layouts through its actual launcher and contract."""
@@ -1716,19 +1704,6 @@ def capture_glm_flash_real_planner_launch(snapshot: Path, example: Path, binary:
         vision_on = _read_real_deployment(strict_output)
         assert deployment["memory_layout"]["pool_tokens"] == vision_on["memory_layout"]["pool_tokens"]
         assert deployment["report"]["onboard_layers"] == 42
-
-
-def capture_muse_real_planner_launch(snapshot: Path, example: Path, binary: Path,
-                                     programs: Path, hf_home: Path, temporary: Path) -> None:
-    """Muse's shipped min/max configs through the real launcher and contract."""
-    drafter = "models--nvidia--Muse-Spark-Open-816B-A42B-DFlash2"
-    hub = temporary / "hf" / "hub"
-    hub.mkdir(parents=True, exist_ok=True)
-    (hub / drafter).symlink_to((hf_home / "hub" / drafter).resolve(), target_is_directory=True)
-    _, deployment = _capture_real_planner_launch(snapshot, example, binary, programs, hf_home,
-        temporary, "test/muse-real-plan", "muse_spark")
-    assert deployment["prefill_waves"] == 3, deployment
-    assert deployment["prefill_unit_rows"] >= 1024, deployment
 
 
 def capture_v41_real_planner_launch(snapshot: Path, example: Path, binary: Path,

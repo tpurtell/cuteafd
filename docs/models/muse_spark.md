@@ -102,10 +102,8 @@ MC original measurements, not an identical-configuration A/B against Core-K6.
 Prompt-end and turn-end restores compared byte-identically, as did cold
 recompute; the smoke's short fresh-continuation shape remains explicitly
 uncovered (informational), rather than claiming a complete prefix proof.
-The standalone Core-K6
-[min](../../examples/configs/muse-spark-exl3-min.config) and
-[max](../../examples/configs/muse-spark-exl3-max.config) configs remain supported;
-only their regular benchmark cards retire.
+The standalone Core-K6 checkpoint is retired and its min/max configs were
+deleted with it (#637); `CORE_VIEW=k6-compact` on the MC configs gives the K6 core.
 `fp8-compact` is not executable for this complete MC core yet: its selected
 vocabulary head and pre/post-expert projections refuse by role before payload
 reads (#1796). The existing attention-only executor cannot silently skip them.

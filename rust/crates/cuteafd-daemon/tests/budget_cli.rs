@@ -1127,19 +1127,15 @@ fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
         let revision = config.get("MODEL_REVISION").copied();
         let snapshot = require_installed_snapshot(name, config["MODEL_ID"], revision, &hf_home);
         let capture = [
-            (&["step5-exl3-k6core-min.config", "step5-exl3-k6core-max.config",
-              "step5-fp8-max.config"][..], "capture_step5_real_planner_launch"),
-            (&["glm53-exl3-min.config", "glm53-exl3-max.config"][..], "capture_glm_real_planner_launch"),
-            (&["glm53-flash-exl3-k4-mc-k6-min.config", "glm53-flash-exl3-k4-mc-k6-max.config",
-              "glm53-flash-exl3-min.config", "glm53-flash-exl3-max.config"][..], "capture_glm_flash_real_planner_launch"),
+            (&["step5-fp8-max.config"][..], "capture_step5_real_planner_launch"),
+            (&["glm53-flash-exl3-k4-mc-k6-min.config", "glm53-flash-exl3-k4-mc-k6-max.config"][..],
+              "capture_glm_flash_real_planner_launch"),
             (&["qwen35-9b-bf16-min.config", "qwen38-27b-bf16-min.config",
               "qwen38-27b-fp8-min.config"][..], "capture_qwen_real_planner_launch"),
             (&["mimo-v26-flash-mxfp4-min.config", "mimo-v26-flash-mxfp4-max.config",
               "mimo-v26-pro-mxfp4-min.config", "mimo-v26-pro-mxfp4-max.config"][..], "capture_mimo_real_planner_launch"),
             (&["deepseek-v4-flash-mxfp4-min.config", "deepseek-v4-pro-exl3-max.config"][..],
               "capture_v4_real_planner_launch"),
-            (&["muse-spark-exl3-min.config", "muse-spark-exl3-max.config"][..],
-              "capture_muse_real_planner_launch"),
         ].into_iter().find_map(|(names, capture)| names.contains(&name).then_some(capture));
         if let Some(capture) = capture {
             installed_real_planner_launch(root, capture, &snapshot, example, &programs, &hf_home);

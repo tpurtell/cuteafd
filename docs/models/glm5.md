@@ -35,11 +35,8 @@ placeholder Spark hosts and addresses): MC original
 [max](../../examples/configs/glm53-exl3-k4-mc-max.config).
 NVFP4 [min](../../examples/configs/glm53-nvfp4-min.config) ·
 [max](../../examples/configs/glm53-nvfp4-max.config) remains supported.
-Historical, retired standalone recipes remain available: EXL3
-[min](../../examples/configs/glm53-exl3-min.config) /
-[max](../../examples/configs/glm53-exl3-max.config), and K6 core
-[min](../../examples/configs/glm53-exl3-k6core-min.config) /
-[max](../../examples/configs/glm53-exl3-k6core-max.config).
+The standalone EXL3 K4-v1 and K4-Core-K6 recipes were deleted with their
+checkpoints (#637); `CORE_VIEW=k6-compact` on the MC configs gives the K6 core.
 
 For checkpoints with a supported bundled vision tower, `VISION=auto` admits it
 when the KV pool still meets `KV_MIN_TOKENS`.

@@ -12,7 +12,7 @@ The files are never selected automatically and they do not change
 Select one explicitly:
 
 ```bash
-./run.sh --config examples/configs/glm53-exl3-min.config --dry-run
+./run.sh --config examples/configs/glm53-exl3-k4-mc-min.config --dry-run
 ```
 
 ## Starting configs per family
@@ -36,12 +36,9 @@ Cards and quality findings are in the main README and each family doc.
 | DeepSeek V4.1 Flash · StridedPLE (byte-identical FP8 Engram) | [1 RTX + 3 Spark](v41-flash-strided-min.config) | [2 RTX + 6 Spark](v41-flash-strided-max.config) | `dspark` | `auto` |
 | [DeepSeek V4 Flash · MXFP4](../../docs/models/deepseek_v4.md) | [1 RTX + 2 Spark](deepseek-v4-flash-mxfp4-min.config) | [2 RTX + 4 Spark](deepseek-v4-flash-mxfp4-max.config) | `dspark` | `auto` |
 | [DeepSeek V4 Pro · EXL3 K2](../../docs/models/deepseek_v4.md) | [1 RTX + 4 Spark](deepseek-v4-pro-exl3-min.config) | [2 RTX + 6 Spark](deepseek-v4-pro-exl3-max.config) | `dspark` | `auto` |
-| [GLM 5.3 · EXL3 K4](../../docs/models/glm5.md) | [1 RTX + 4 Spark](glm53-exl3-min.config) | [2 RTX + 6 Spark](glm53-exl3-max.config) | `dflash2` `incoai/GLM-5.3-DFlash2` | `auto` |
 | [GLM 5.3 · NVFP4](../../docs/models/glm5.md) | [1 RTX + 4 Spark](glm53-nvfp4-min.config) | [2 RTX + 6 Spark](glm53-nvfp4-max.config) | `dflash2` `incoai/GLM-5.3-DFlash2` | `auto` |
 | [GLM 5.3 Flash · FP8](../../docs/models/glm5_flash.md) | [1 RTX + 4 Spark](glm53-flash-fp8-min.config) | [2 RTX + 4 Spark](glm53-flash-fp8-max.config) | `dflash2` `incoai/GLM-5.3-Flash-DFlash2` | `auto` |
-| [GLM 5.3 Flash · EXL3 K3.25](../../docs/models/glm5_flash.md) | [1 RTX + 2 Spark](glm53-flash-exl3-min.config) | [2 RTX + 4 Spark](glm53-flash-exl3-max.config) | `dflash2` `incoai/GLM-5.3-Flash-DFlash2` | `auto` |
 | [GLM 5.3 Flash · EXL3 K4 MC, K6 compact core](../../docs/models/glm5_flash.md) | [1 RTX + 2 Spark](glm53-flash-exl3-k4-mc-k6-min.config) | [2 RTX, 0 Spark](glm53-flash-exl3-k4-mc-k6-max.config) | `dflash2` `incoai/GLM-5.3-Flash-DFlash2` | `auto` |
-| [GLM 5.3 Flash · native EXLR8 K4](../../docs/models/glm5_flash.md) | [1 RTX + 1 Spark](glm53-flash-exlr8-k4-min.config) | [2 RTX, 0 Spark](glm53-flash-exlr8-k4-max.config) | `dflash2` `incoai/GLM-5.3-Flash-DFlash2` | `auto` |
 | [GLM 5.3 Flash · NVFP4](../../docs/models/glm5_flash.md) | [1 RTX + 2 Spark](glm53-flash-nvfp4-min.config) | [2 RTX + 4 Spark](glm53-flash-nvfp4-max.config) | `dflash2` `incoai/GLM-5.3-Flash-DFlash2` | `auto` |
 | [GLM 5.3 Flash · EXL3 K4 MC, original core](../../docs/models/glm5_flash.md) | [1 RTX + 2 Spark](glm53-flash-exl3-k4-mc-min.config) | [2 RTX, 0 Spark](glm53-flash-exl3-k4-mc-max.config) | `dflash2` `incoai/GLM-5.3-Flash-DFlash2` | `auto` |
 | [GLM 5.3 Flash · EXL3 K4 MC MUL1, original core](../../docs/models/glm5_flash.md) | [1 RTX + 2 Spark](glm53-flash-exl3-k4-mc-mul1-min.config) | [2 RTX, 0 Spark](glm53-flash-exl3-k4-mc-mul1-max.config) | `dflash2` `incoai/GLM-5.3-Flash-DFlash2` | `auto` |
@@ -68,8 +65,9 @@ Layouts, speculators and image keys match their earlier Core-K6 examples; this
 is not a claim that the restored original core has the same memory or speed.
 `CORE_VIEW=original` is explicit in each config. Mistral is a plain checkpoint;
 GLM Flash, GLM 5.3 and Step-5 MCs also offer `k8-compact` and `k6-compact`,
-but not whole-core `fp8-compact`. Their standalone GLM/Step EXL3 config paths
-remain archived recipes; current MC cards use the dedicated files here.
+but not whole-core `fp8-compact`. The standalone GLM K4-v1, GLM/Step/Muse
+Core-K6 and GLM Flash K3.25-Core-FP8 recipes were deleted with their
+checkpoints (#637); `CORE_VIEW=k6-compact` on these MC files gives the K6 core.
 
 | Model | Config | Layout |
 | --- | --- | --- |
@@ -102,14 +100,11 @@ outside a matching WIP slot.
 
 Explicit opt-in qualification (matching WIP role required): [Inkling 2 Mini BMS](inkling2-mini-bms-qual.config).
 | MiniMax M3.1 Flash · native NVFP4 (#1856) | [min](minimax-m31-flash-nvfp4-min.config) · [max candidate](minimax-m31-flash-nvfp4-max.config) | WIP 1 RTX + 3 Sparks (speculation off); max candidate 2 RTX Heads + 6 Sparks (dSpark); native MXFP8 core, auto pool, media off |
-| GLM 5.3 · EXL3 K4 + native K6 core | [min](glm53-exl3-k6core-min.config) · [max](glm53-exl3-k6core-max.config) | 1 RTX + 4 Spark / 2 RTX + 6 Spark, DFlash2, pool-first |
 | Kimi K3.1 Pro · EXL3 K2 MC (#1777) | [min](kimi-k31-exl3-k2-mc-min.config) · [max](kimi-k31-exl3-k2-mc-max.config) | 1 RTX + 6 Sparks with the stored K6 compact core (min) / 2 RTX + 6 Sparks with the original BF16 core (max); speculation off, auto pool/onboarding |
 | Kimi K3 · EXL3 K2 + K6 core (#1178) | [min](kimi-k3-exl3-k6-min.config) · [max](kimi-k3-exl3-k6-max.config) | 1 RTX + 6 Spark (measured Spark budgets) / 2 RTX + 6 Spark; native K6 core, automatic pool and placement, DFlash2 |
 | Step-5-Preview · FP8 (#274) | [max](step5-fp8-max.config) | 2 RTX + 6 Spark |
 | Step-5-Preview · NVFP4 (#274) | [min](step5-nvfp4-min.config) | 1 RTX + 4 Spark |
-| Muse Spark · EXL3 K4 + Core K6 (#923) | [min](muse-spark-exl3-min.config) · [max](muse-spark-exl3-max.config) | 1 RTX + 4 Spark text qualified / 2 RTX + 6 Spark planned; pinned NVIDIA DFlash2, pool-first; media off |
-| Muse Spark · EXL3 K4 MC, original BF16 core | [min](muse-spark-exl3-k4-mc-min.config) · [max](muse-spark-exl3-k4-mc-max.config) | Separate MC reference cards: 1 RTX + 4 Spark / 2 RTX + 6 Spark; original default, K8/K6 overrides; standalone Core-K6 remains supported |
-| Step-5-Preview · EXL3 K4 + Core K6 (#911) | [min](step5-exl3-k6core-min.config) · [max](step5-exl3-k6core-max.config) | 1 RTX + 3 Spark · 2 RTX + 6 Spark |
+| Muse Spark · EXL3 K4 MC, original BF16 core | [min](muse-spark-exl3-k4-mc-min.config) · [max](muse-spark-exl3-k4-mc-max.config) | Separate MC reference cards: 1 RTX + 4 Spark / 2 RTX + 6 Spark; original default, K8/K6 overrides (`CORE_VIEW=k6-compact` replaces the retired standalone Core-K6) |
 
 ## Spark tensor parallelism
 
