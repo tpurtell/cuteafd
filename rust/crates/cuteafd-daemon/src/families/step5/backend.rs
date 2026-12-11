@@ -133,7 +133,11 @@ pub(super) struct Step5Backend<'e, 'a> {
     inputs: &'e Inputs<'a>,
     profile: RefCell<[f64; 2]>,
     rows: usize,
-    decode_budget: usize,
+    // The boot scheduler's exact row limit and the compiled envelope are
+    // distinct. The stock constructor still derives its M64 budget from
+    // admitted input rows. A future private wide constructor must supply
+    // the separately admitted shape and matching retained owner receipts.
+    decode: cuteafd_loader::plan::families::step5::decode::DecodeShape,
     context: usize,
     sequences: usize,
     library: &'a NativeLibrary,
@@ -172,6 +176,8 @@ impl<'e, 'a> Step5Backend<'e, 'a> {
         ensure!(sequences <= i32::MAX as usize && embedding.vocab() == V && embedding.hidden() == H,
             "Step-5 scheduler slots or embedding geometry differ from admission");
         let rows = inputs.rows;
+        let decode = cuteafd_loader::plan::families::step5::decode::DecodeShape::for_rows(
+            super::live_rows::decode_rows(rows))?;
         let entry = execution.ownership().execution().spec().entry_gpu as usize;
         let entry_device = ranks[entry].borrow().stream.device;
         ensure!(embedding.placement() == crate::shared::token_io::EmbedPlacement::Gpu
@@ -188,19 +194,8 @@ impl<'e, 'a> Step5Backend<'e, 'a> {
             _ => anyhow::bail!("CUTEAFD_DIAG_STEP5_FAIL_VERIFY_ONCE must be unset or 1"),
         };
         Ok(Self { state: BackendState::new(fail_verify_once), execution, ranks, embedding, inputs,
-            profile: RefCell::new([0.0; 2]), rows,
-            decode_budget: super::live_rows::decode_rows(rows), context, sequences, library, mtp: None,
+            profile: RefCell::new([0.0; 2]), rows, decode, context, sequences, library, mtp: None,
             prefill: (rows, 1), depth: None, packed_row_cap: None, admitted_host: None, vision: None, bms: None })
-    }
-
-    /// Scheduling budget only: the resident m64 owners stay at the compiled
-    /// envelope. The public planner must have validated this budget before
-    /// backend initialization; no M128 serving is enabled here.
-    pub(super) fn with_decode_budget(mut self, budget: usize) -> Result<Self> {
-        ensure!(budget >= self.sequences && budget <= self.decode_budget,
-            "Step-5 verify-row budget outside admitted scheduler span");
-        self.decode_budget = budget;
-        Ok(self)
     }
 
     /// The BMS seal of BMS CSA pages; every rank's cache must hold its BMS storage. BMS pages
@@ -549,7 +544,7 @@ impl<'e, 'a> Backend<'a> for Step5Backend<'e, 'a> {
             slots: self.sequences,
             // A call is the slots' units.
             prefill_rows: self.depth.as_ref().map_or(self.rows, |depth| depth.call_rows().min(self.rows)),
-            decode_rows: self.decode_budget,
+            decode_rows: self.decode.rows(),
              }
     }
     fn message_starts(&self) -> &[&str] { &["<|im_start|>"] }

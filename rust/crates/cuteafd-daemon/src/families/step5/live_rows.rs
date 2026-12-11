@@ -60,7 +60,7 @@ pub(super) fn effective_mode(requested: DecodeGraphBuckets, qualified: bool) -> 
 
 /// The decode width a lane admitted to `rows` buckets within.
 pub(super) fn decode_rows(rows: usize) -> usize {
-    cuteafd_loader::plan::families::step5::decode::DecodeCapacity::M64.owner_rows(rows)
+    rows.min(DECODE_ROWS)
 }
 
 /// The rungs a lane admitted to `max_rows` captures: the shared rungs below
