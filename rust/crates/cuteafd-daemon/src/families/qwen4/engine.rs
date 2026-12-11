@@ -7301,6 +7301,21 @@ mod verify_invariance_tests {
         Ok(())
     }
 
+    /// The brace-delimited block (braces included) opened by the first `{` after `anchor` in `text`.
+    fn block_after<'s>(text: &'s str, anchor: &str) -> &'s str {
+        let at = text.find(anchor).unwrap_or_else(|| panic!("missing {anchor:?}")) + anchor.len();
+        let open = at + text[at..].find('{').unwrap();
+        let mut depth = 0usize;
+        for (offset, byte) in text[open..].bytes().enumerate() {
+            match byte {
+                b'{' => depth += 1,
+                b'}' => { depth -= 1; if depth == 0 { return &text[open..=open + offset]; } }
+                _ => {}
+            }
+        }
+        panic!("unbalanced block after {anchor:?}")
+    }
+
     #[test]
     fn verify_device_runtime_dispatch_never_branches_on_batch_row_count() {
         let source = include_str!("engine.rs");
@@ -7323,13 +7338,28 @@ mod verify_invariance_tests {
         assert!(decode_graphed.contains("let moe_inside = index < layers.len() && !key.live && self.moe_capturable(index);"));
         assert_eq!(decode_graphed.matches("self.moe_experts(w, index, t, rows, true)?;").count(), 2);
         assert!(decode_graphed.contains("if moe_inside {") && decode_graphed.contains("if index < layers.len() && !moe_inside {"));
-        // #552 s5 review #1900: deferred tail segments build no key and run no MoE/fusion checks per
-        // step; the tail replay's capture callback owns them.
-        let tail_loop = decode_graphed.split_once("for index in 0..=layers.len() {").unwrap().1;
-        assert!(tail_loop.find("if tail && index > 0 {").unwrap() < tail_loop.find("let key = GraphKey::new(index").unwrap());
-        assert!(tail_loop.find("let key = GraphKey::new(index").unwrap() < tail_loop.find("self.moe_capturable(index)").unwrap());
-        let replay_tail = decode_graphed.split_once("if let Some(start) = tail_start {").unwrap().1;
-        assert!(replay_tail.contains("self.decode_segment(w, tables, t, rows, index, start, head, gather)"));
+        // #552 s5 reviews #1900/#1904: a deferred tail segment builds no key and runs no MoE-capture
+        // or post-norm-fusion check per step; the tail replay's capture callback (decode_segment)
+        // owns them. By brace span: in decode_graphed's body, each such call sits only inside the
+        // `else` block of `if tail && index > 0`, which sits in the layer loop.
+        let function = block_after(body, "    fn decode_graphed(");
+        // The tail is taken only for exact-row steps the shared eligibility predicate admits.
+        assert_eq!(function.matches("let tail = head && tables.header.is_none() && self.tail_graph_eligible();").count(), 1);
+        let layer_loop = block_after(function, "for index in 0..=layers.len() ");
+        let deferred = block_after(layer_loop, "if tail && index > 0 ");
+        let (_, after_deferred) = layer_loop.split_at(layer_loop.find(deferred).unwrap() + deferred.len());
+        assert!(after_deferred.starts_with(" else {"), "the non-tail branch must be the else of the tail test");
+        let non_tail = block_after(after_deferred, " else ");
+        for call in ["GraphKey::new(index", "self.moe_capturable(index)", "self.post_norm_fused(w, index"] {
+            assert_eq!(deferred.matches(call).count(), 0, "{call} in the deferred tail branch");
+            assert!(non_tail.matches(call).count() >= 1, "{call} missing from the non-tail branch");
+            assert_eq!(function.matches(call).count(), non_tail.matches(call).count(),
+                "{call} outside the non-tail branch of decode_graphed");
+        }
+        assert!(deferred.contains("tail_start.get_or_insert(start);"));
+        let replay_tail = block_after(function, "if let Some(start) = tail_start ");
+        assert!(replay_tail.contains("self.replay_layer(w, GraphKey::tail_for(1, t, tables), || (1..=layers.len())")
+            && replay_tail.contains("self.decode_segment(w, tables, t, rows, index, start, head, gather)"));
         // The router select kernel follows the workspace phase, not the batch row count.
         let front = body.split_once("    fn moe_front(").unwrap().1
             .split_once("    fn shared(").unwrap().0;
