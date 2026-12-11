@@ -22,7 +22,20 @@ const HIDDEN: usize = 7168;
 /// `1.0013 / 0.9919 / 1.0052 / 1.0209`).
 pub(crate) const QUALIFIED: bool = true;
 
-/// The mode Kimi K3 resolves: `auto` on an unqualified family stays exact-row.
+/// Maximum configured `DECODE_ROWS` physically qualified for `DECODE_GRAPH_BUCKETS=auto`
+/// on Kimi K3 / K3.1 (#316).
+pub(crate) const QUALIFIED_DECODE_ROWS: usize = 64;
+
+/// Whether `DECODE_GRAPH_BUCKETS=auto` is physically qualified for configured `decode_rows`.
+/// Stage 2 (#316) qualified `decode_rows <= 64`; wide decode (`65..=128`) stays
+/// exact-row under `auto` until Kimi standalone/grouped wide bucket qualification clears,
+/// while explicit `DECODE_GRAPH_BUCKETS=on` allows opt-in validation.
+pub(crate) const fn qualified_for(decode_rows: usize) -> bool {
+    QUALIFIED && decode_rows <= QUALIFIED_DECODE_ROWS
+}
+
+/// The mode Kimi K3 resolves: `auto` on an unqualified family or unmeasured wide decode
+/// capacity stays exact-row.
 pub(crate) fn effective_mode(
     requested: crate::shared::decode_graph::DecodeGraphBuckets,
     qualified: bool,
@@ -37,7 +50,7 @@ pub(crate) fn effective_mode(
 /// Resolves `--decode-graph-buckets` for Kimi K3 / K3.1 through the shared
 /// resolver. `on` fails closed on `--decode-graphs false`, missing `*_live`
 /// programs/ABI, or a straddled projection threshold; `auto` stays exact-row
-/// until [`QUALIFIED`].
+/// until [`qualified_for`] holds for the configured `decode_rows`.
 pub(crate) fn resolve_decode_graph_buckets_mode(
     requested: crate::shared::decode_graph::DecodeGraphBuckets,
     qualified: bool,
@@ -51,14 +64,15 @@ pub(crate) fn resolve_decode_graph_buckets_mode(
         tracing::info!(
             family = "kimi_k3",
             ?requested,
-            "decode graph buckets: auto keeps exact-row graphs until Kimi K3 qualifies"
+            "decode graph buckets: auto keeps exact-row graphs until Kimi K3 qualifies for this decode capacity"
         );
     }
-    let active = crate::shared::decode_graph::resolve_decode_graph_buckets(
+    let active = crate::shared::decode_graph::resolve_decode_graph_buckets_with_preflight(
         "kimi_k3",
-        mode,
+        requested,
         decode_graphs,
         buckets,
+        (mode != requested).then_some(crate::shared::decode_graph::BucketReason::FamilyUnqualified),
         requirements,
         check_thresholds,
     )?;
@@ -419,10 +433,11 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     let context_programs = context_programs.try_into()
         .map_err(|_| anyhow::anyhow!("Kimi context program rank inventory"))?;
     memory.sample("modules-context-attention")?;
-    let effective_bucket_mode = effective_mode(options.decode_graph_buckets, QUALIFIED);
+    let qualified = qualified_for(decode_rows);
+    let effective_bucket_mode = effective_mode(options.decode_graph_buckets, qualified);
     let decode_buckets_active = resolve_decode_graph_buckets_mode(
         options.decode_graph_buckets,
-        QUALIFIED,
+        qualified,
         options.graphs && options.decode_graphs,
         &decode_buckets,
         || combine_rank_live_requirements(&native, &context_programs, active_decode_rows),
@@ -1562,25 +1577,126 @@ mod decode_extent_tests {
             ok,
         )?);
 
-        for max_rows in [64usize, 128] {
+        assert!(qualified_for(1));
+        assert!(qualified_for(64));
+        assert!(!qualified_for(65));
+        assert!(!qualified_for(128));
+
+        for max_rows in [64usize, 65, 128] {
             let buckets = effective_zero_waste_row_buckets(max_rows);
+            let qualified = qualified_for(max_rows);
+            assert_eq!(
+                effective_mode(DecodeGraphBuckets::Auto, qualified),
+                if max_rows <= 64 { DecodeGraphBuckets::Auto } else { DecodeGraphBuckets::Off },
+                "decode_rows={max_rows}"
+            );
+            assert_eq!(effective_mode(DecodeGraphBuckets::On, qualified), DecodeGraphBuckets::On);
+            assert_eq!(effective_mode(DecodeGraphBuckets::Off, qualified), DecodeGraphBuckets::Off);
+
             assert!(resolve_decode_graph_buckets_mode(
                 DecodeGraphBuckets::On,
-                QUALIFIED,
+                qualified,
                 true,
                 &buckets,
                 ready,
                 ok,
-            )?);
-            assert!(resolve_decode_graph_buckets_mode(
+            )?, "explicit On must remain active at decode_rows={max_rows}");
+            assert!(!resolve_decode_graph_buckets_mode(
+                DecodeGraphBuckets::Off,
+                qualified,
+                true,
+                &buckets,
+                ready,
+                ok,
+            )?, "explicit Off must stay disabled at decode_rows={max_rows}");
+
+            let auto_probed = std::cell::Cell::new(false);
+            let watch_auto = || {
+                auto_probed.set(true);
+                ready()
+            };
+            let auto_active = resolve_decode_graph_buckets_mode(
                 DecodeGraphBuckets::Auto,
-                QUALIFIED,
+                qualified,
+                true,
+                &buckets,
+                watch_auto,
+                ok,
+            )?;
+            assert_eq!(auto_active, max_rows <= 64, "Auto eligibility at decode_rows={max_rows}");
+            assert_eq!(auto_probed.get(), max_rows <= 64, "unqualified wide Auto must not probe at decode_rows={max_rows}");
+        }
+
+        // Verify both startup resolver calls (effective_mode -> resolve_context_live_buckets and
+        // resolve_decode_graph_buckets_mode) agree at decode_rows = 64, 65, and 128.
+        for decode_rows in [64usize, 65, 128] {
+            let qualified = qualified_for(decode_rows);
+            let buckets = effective_zero_waste_row_buckets(decode_rows);
+            let auto_mode = effective_mode(DecodeGraphBuckets::Auto, qualified);
+            let auto_active = resolve_decode_graph_buckets_mode(
+                DecodeGraphBuckets::Auto,
+                qualified,
                 true,
                 &buckets,
                 ready,
                 ok,
-            )?);
+            )?;
+            assert_eq!(
+                resolve_context_live_buckets(auto_mode, auto_active, Ok(()))?,
+                decode_rows <= 64,
+                "context live Auto agreement at decode_rows={decode_rows}"
+            );
+            assert!(!resolve_context_live_buckets(
+                auto_mode,
+                auto_active,
+                Err(anyhow::anyhow!("rank 1 init failed")),
+            )?, "Auto must fall back cleanly on context init error at decode_rows={decode_rows}");
+
+            let on_mode = effective_mode(DecodeGraphBuckets::On, qualified);
+            let on_active = resolve_decode_graph_buckets_mode(
+                DecodeGraphBuckets::On,
+                qualified,
+                true,
+                &buckets,
+                ready,
+                ok,
+            )?;
+            assert!(resolve_context_live_buckets(on_mode, on_active, Ok(()))?,
+                "explicit On must activate context live at decode_rows={decode_rows}");
+            assert!(resolve_context_live_buckets(
+                on_mode,
+                on_active,
+                Err(anyhow::anyhow!("rank 1 init failed")),
+            ).is_err(), "explicit On must fail closed on context init error at decode_rows={decode_rows}");
+
+            let off_mode = effective_mode(DecodeGraphBuckets::Off, qualified);
+            let off_active = resolve_decode_graph_buckets_mode(
+                DecodeGraphBuckets::Off,
+                qualified,
+                true,
+                &buckets,
+                ready,
+                ok,
+            )?;
+            assert!(!resolve_context_live_buckets(off_mode, off_active, Ok(()))?,
+                "explicit Off must stay disabled at decode_rows={decode_rows}");
         }
+
+        // Structural guard: startup's `load_formats` passes `qualified_for(decode_rows)` to BOTH
+        // `effective_mode` and `resolve_decode_graph_buckets_mode` (never raw `QUALIFIED`).
+        let source = include_str!("startup.rs");
+        let load_block = source
+            .split("let active_decode_rows = decode_rows.min(unit);")
+            .nth(1)
+            .and_then(|s| s.split("let diagnostics =").next())
+            .expect("startup bucket resolution block");
+        assert!(load_block.contains("let qualified = qualified_for(decode_rows);"), "{load_block}");
+        assert!(load_block.contains("effective_mode(options.decode_graph_buckets, qualified)"), "{load_block}");
+        assert!(
+            load_block.contains("resolve_decode_graph_buckets_mode(\n        options.decode_graph_buckets,\n        qualified,"),
+            "{load_block}"
+        );
+        assert!(!load_block.contains("QUALIFIED"), "startup resolver calls must not bypass qualified_for(decode_rows)");
 
         let err = resolve_decode_graph_buckets_mode(
             DecodeGraphBuckets::On,

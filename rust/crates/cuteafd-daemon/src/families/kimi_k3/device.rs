@@ -5347,24 +5347,31 @@ mod expert_usage_tests {
         };
         let buckets_64 = zero_waste_row_buckets(64);
         let buckets_128 = zero_waste_row_buckets(128);
-        // Kimi K6 trellis thresholds [8, 16, 32, 48] align cleanly with both 64 and 128 ladders.
+        // Kimi K6 trellis thresholds [8, 16, 32, 48] (plus 64 at wide 128 via two-stripe 64+64)
+        // align cleanly with the 64 and 128 ladders; a wide ladder omitting 64 fails closed.
         let k6_thresholds = [8, 16, 32, 48].map(|skinny_rows| ProjectionThreshold {
             name: "kimi.trellis",
             skinny_rows,
         });
+        let k6_wide_thresholds = [8, 16, 32, 48, 64].map(|skinny_rows| ProjectionThreshold {
+            name: "kimi.trellis",
+            skinny_rows,
+        });
         check_bucket_thresholds(buckets_64, &k6_thresholds)?;
-        check_bucket_thresholds(buckets_128, &k6_thresholds)?;
+        check_bucket_thresholds(buckets_128, &k6_wide_thresholds)?;
+        assert!(check_bucket_thresholds(&[1, 4, 8, 16, 32, 48, 96, 128], &k6_wide_thresholds).is_err());
         // A straddling threshold (e.g. 24) fails closed on On and falls back on Auto.
         let bad = |b: &[usize]| check_bucket_thresholds(b, &[ProjectionThreshold { name: "kimi.trellis", skinny_rows: 24 }]);
         let ok = |b: &[usize]| check_bucket_thresholds(b, &k6_thresholds);
+        let ok_wide = |b: &[usize]| check_bucket_thresholds(b, &k6_wide_thresholds);
         let ready = || LiveDecodeRequirements::checked(Vec::new(), Vec::new());
 
         assert!(resolve_decode_graph_buckets("kimi_k3", DecodeGraphBuckets::Auto, true, buckets_64, ready, ok)?);
-        assert!(resolve_decode_graph_buckets("kimi_k3", DecodeGraphBuckets::On, true, buckets_128, ready, ok)?);
+        assert!(resolve_decode_graph_buckets("kimi_k3", DecodeGraphBuckets::On, true, buckets_128, ready, ok_wide)?);
         assert!(!resolve_decode_graph_buckets("kimi_k3", DecodeGraphBuckets::Auto, true, buckets_64, ready, bad)?);
         assert!(resolve_decode_graph_buckets("kimi_k3", DecodeGraphBuckets::On, true, buckets_64, ready, bad).is_err());
 
-        // Missing live programs or non-fused K6 > 64-row capacity ceiling: Auto -> false, On -> fail closed.
+        // Missing live programs or non-fused K6 > 128-row two-stripe ceiling: Auto -> false, On -> fail closed.
         let missing = || LiveDecodeRequirements::checked(Vec::new(), vec!["kimik3_kda_m64_live".into()]);
         assert!(!resolve_decode_graph_buckets("kimi_k3", DecodeGraphBuckets::Auto, true, buckets_64, missing, ok)?);
         let err = resolve_decode_graph_buckets("kimi_k3", DecodeGraphBuckets::On, true, buckets_64, missing, ok).unwrap_err();
@@ -5375,10 +5382,10 @@ mod expert_usage_tests {
         let err = resolve_decode_graph_buckets("kimi_k3", DecodeGraphBuckets::On, true, buckets_64, missing_fp8, ok).unwrap_err();
         assert!(format!("{err:#}").contains("native_attention_n7168_k6144_m4096_f32_live"));
 
-        let k6_wide_cap = || LiveDecodeRequirements::ineligible("Kimi non-fused trellis live decode supports at most 64 rows (requested 128)");
-        assert!(!resolve_decode_graph_buckets("kimi_k3", DecodeGraphBuckets::Auto, true, buckets_128, k6_wide_cap, ok)?);
-        let err = resolve_decode_graph_buckets("kimi_k3", DecodeGraphBuckets::On, true, buckets_128, k6_wide_cap, ok).unwrap_err();
-        assert!(format!("{err:#}").contains("at most 64 rows"));
+        let k6_wide_cap = || LiveDecodeRequirements::ineligible("Kimi non-fused trellis live decode supports at most 128 rows (requested 256)");
+        assert!(!resolve_decode_graph_buckets("kimi_k3", DecodeGraphBuckets::Auto, true, buckets_128, k6_wide_cap, ok_wide)?);
+        let err = resolve_decode_graph_buckets("kimi_k3", DecodeGraphBuckets::On, true, buckets_128, k6_wide_cap, ok_wide).unwrap_err();
+        assert!(format!("{err:#}").contains("at most 128 rows"));
 
         // Native FP8 GEMV64 -> W8A16 TMA crossover (64) aligns cleanly with the wide 128 ladder.
         let native_fp8_thresholds = [

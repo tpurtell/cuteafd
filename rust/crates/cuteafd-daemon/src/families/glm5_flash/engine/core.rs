@@ -1301,4 +1301,319 @@ mod tests {
         }
         Ok(())
     }
+
+    /// Compatibility regression test for #571 + #554 Phase 2 (`TRELLIS_LIVE_WIDE_ADMITTED = true`):
+    /// verifies that GLM-5.3-Flash 2x RTX TP2 (`side == 2`) fused K8 + `trellis_output_*_live`
+    /// behaves cleanly across both `<= 64` and wide `65..=128` buckets when `TRELLIS_LIVE_WIDE_ADMITTED`
+    /// is enabled (including when a union package also exports 64-row unfused `*_live` twins):
+    /// - Wide fused K8 (cap 129) + canonical `trellis_output_*_live` (cap 4096) admits 1..=64 and
+    ///   65..=128, emits no spurious 64-row unfused stripe threshold, and executes `core_live` (F)
+    ///   + `reduced_live` (add_live + single `O`) at `[8, 64, 96, 128]`.
+    /// - Missing `trellis_output_*_live` stays fail-closed at wide 128 (zero launches on
+    ///   `reduced_live(Some(header))`), even when union unfused `*_live` twins are present.
+    /// - Narrow fused K8 (cap 64) + union unfused 64-row `core_live` STILL fails closed at 128 in
+    ///   `classify_trellis_live_requirements` because GLM-5.3-Flash requires `fused_live_covers(rows)`.
+    #[test]
+    fn tp2_output_live_twin_compatible_with_wide_admitted_across_64_and_128() -> Result<()> {
+        use crate::shared::decode_graph::{
+            check_bucket_thresholds, resolve_decode_graph_buckets, zero_waste_row_buckets,
+            DecodeGraphBuckets, LiveDecodeRequirements,
+        };
+        use cuteafd_ffi::dense_trellis::{TrellisRoute, TRELLIS_LIVE_WIDE_ADMITTED};
+        use cuteafd_loader::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+        use serde_json::json;
+
+        assert!(TRELLIS_LIVE_WIDE_ADMITTED, "Phase 2 requires TRELLIS_LIVE_WIDE_ADMITTED == true");
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+
+        let (k, n, max_rows) = (128usize, 256usize, 128usize);
+        let ptrs = |names: &[&str]| names.iter().map(|p| json!({"name": p})).collect::<Vec<_>>();
+        const READY: u32 = 2.0f32.to_bits();
+        static WIDE_LIVE_ADD_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        unsafe extern "C" fn spy_wide_bf16_f32_add_live(
+            _a: *const u16, _b: *const u16, dst: *mut f32, _rows: u32, _width: u32,
+            _sms: i32, _live_rows_ptr: *const u32, _stream: *mut std::ffi::c_void,
+        ) -> i32 {
+            WIDE_LIVE_ADD_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // SAFETY: caller validated `dst` holds at least `rows * width` f32 elements.
+            unsafe { *dst = f32::from_bits(READY); }
+            0
+        }
+
+        let load_union_programs = |fused_cap: usize, with_output_live: bool, with_unfused_core_live: bool|
+            -> Result<cuteafd_ffi::programs::Programs<'_>>
+        {
+            let fused_scratch = cuteafd_ffi::dense_trellis::fused_scratch_bytes(fused_cap, k, n)?;
+            let out_stem = format!("trellis_output_n{n}_bf16");
+            let in_stem = format!("trellis_input_k{k}_bf16");
+            let mut entries = vec![
+                json!({
+                    "name": format!("dense_trellis_k6_{in_stem}"), "capacity_rows": 4096,
+                    "geometry": {"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096},
+                    "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales"]),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {},
+                }),
+                json!({
+                    "name": format!("dense_trellis_k6_{out_stem}"), "capacity_rows": 4096,
+                    "geometry": {"features": n, "output_dtype": "bf16", "max_rows": 4096},
+                    "pointers": ptrs(&["input", "svh", "output"]),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {},
+                }),
+            ];
+            if with_unfused_core_live {
+                entries.push(json!({
+                    "name": format!("dense_trellis_k6_{in_stem}_live"), "capacity_rows": 4096,
+                    "geometry": {"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096, "live_rows": true},
+                    "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales", "live_rows_ptr"]),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {},
+                }));
+            }
+            if with_output_live {
+                entries.push(json!({
+                    "name": format!("dense_trellis_k6_{out_stem}_live"), "capacity_rows": 4096,
+                    "geometry": {"features": n, "output_dtype": "bf16", "max_rows": 4096, "live_rows": true},
+                    "pointers": ptrs(&["input", "svh", "output", "live_rows_ptr"]),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {},
+                }));
+            }
+            let mut policies = Vec::new();
+            for book in ["mul1", Exl3Codebook::Fitq.native_name(8)] {
+                let core_stem = format!("trellis_glmf_kda_o_tp2_{book}_k8");
+                let fused_stem = format!("{core_stem}_fused");
+                policies.push(json!({
+                    "shape": "glmf_kda_o_tp2", "input_features": k, "output_features": n,
+                    "sharded_side": 2, "bits": 8, "codebook": book,
+                    "native_input": in_stem, "native_program": core_stem,
+                    "output_program": out_stem, "fused_program": fused_stem,
+                }));
+                entries.push(json!({
+                    "name": format!("dense_trellis_k6_{core_stem}"), "capacity_rows": 4096,
+                    "geometry": {
+                        "abi_version": 1, "input_features": k, "output_features": n, "bits": 8,
+                        "codebook": book, "sharded_side": 2, "rotation_count": 1, "max_rows": 4096,
+                        "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4,
+                        "decode_route_thresholds": [8, 16, 32, 48],
+                    },
+                    "pointers": ptrs(&["rotated_inputs", "payload", "input_block_scales", "partial", "output"]),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {"partial": 4096 * n * 4},
+                }));
+                if with_unfused_core_live {
+                    entries.push(json!({
+                        "name": format!("dense_trellis_k6_{core_stem}_live"), "capacity_rows": 64,
+                        "geometry": {
+                            "abi_version": 1, "input_features": k, "output_features": n, "bits": 8,
+                            "codebook": book, "sharded_side": 2, "rotation_count": 1, "max_rows": 64,
+                            "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4,
+                            "decode_route_thresholds": [8, 16, 32, 48], "live_rows": true,
+                        },
+                        "pointers": ptrs(&["rotated_inputs", "payload", "input_block_scales", "partial", "output", "live_rows_ptr"]),
+                        "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                        "scratch_bytes_at_capacity": {"partial": 64 * n * 4},
+                    }));
+                }
+                let fused_geom = json!({
+                    "abi_version": 1, "fused_transform": true,
+                    "input_features": k, "output_features": n, "bits": 8,
+                    "codebook": book, "sharded_side": 2, "max_rows": fused_cap,
+                    "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16",
+                    "output_dtype": "raw_f32", "ctas_per_sm": 4, "exact_row_cap": fused_cap,
+                    "decode_route_thresholds": [],
+                });
+                entries.push(json!({
+                    "name": format!("dense_trellis_k6_{fused_stem}"), "capacity_rows": fused_cap,
+                    "geometry": fused_geom,
+                    "pointers": ptrs(&["x", "payload", "suh", "scratch", "output"]),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {"scratch": fused_scratch},
+                }));
+                let mut live_geom = fused_geom;
+                live_geom["live_rows"] = json!(true);
+                entries.push(json!({
+                    "name": format!("dense_trellis_k6_{fused_stem}_live"), "capacity_rows": fused_cap,
+                    "geometry": live_geom,
+                    "pointers": ptrs(&["x", "payload", "suh", "scratch", "output", "live_rows_ptr"]),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {"scratch": fused_scratch},
+                }));
+            }
+            fixture.register_programs(&library, &entries)?;
+            for (idx, entry) in entries.iter().enumerate() {
+                let name = entry["name"].as_str().unwrap_or("");
+                let tag = if name.contains("trellis_output_") && name.ends_with("_live") {
+                    b'O'
+                } else if name.ends_with("_fused_live") {
+                    b'F'
+                } else if name.contains("trellis_input_") && name.ends_with("_live") {
+                    b'i'
+                } else if name.ends_with("_live") {
+                    b'c'
+                } else {
+                    b'x'
+                };
+                fixture.register_reply(&library, idx as u32, READY, tag)?;
+            }
+            library.programs()?.with_manifest_value(json!({
+                "families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": policies}},
+                "programs": entries,
+            }))
+        };
+
+        let req_of = |proj: &Projection<'_>, decode_rows: usize| -> LiveDecodeRequirements {
+            let mut ineligible = Vec::new();
+            let mut missing = Vec::new();
+            for req in classify_trellis_live_requirements(&proj.program, decode_rows) {
+                match req {
+                    LiveRequirement::Missing(m) => missing.push(m),
+                    LiveRequirement::Ineligible(i) => ineligible.push(i),
+                }
+            }
+            LiveDecodeRequirements { ineligible, missing }
+        };
+
+        let mut add = library.bf16_f32_add()?;
+        add.with_live_for_test(spy_wide_bf16_f32_add_live);
+        let clear = |b: cuteafd_ffi::CuteafdDeviceBuffer| cuteafd_ffi::CuteafdDeviceBuffer { flags: 0, ..b };
+        let header_alloc = Allocation::new(device, 16, crate::shared::memory::TEST)?;
+        let step_header = cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(clear(header_alloc.buffer))?;
+        let rank0 = Allocation::new(device, max_rows * n * 2, crate::shared::memory::TEST)?;
+        let rank1 = Allocation::new(device, max_rows * n * 2, crate::shared::memory::TEST)?;
+        let reduced = Allocation::new(device, max_rows * n * 4, crate::shared::memory::TEST)?;
+        let output = Allocation::new(device, max_rows * n * 2, crate::shared::memory::TEST)?;
+        let input = Allocation::new(device, max_rows * k * 2, crate::shared::memory::TEST)?;
+        device.run(|| library.copy_h2d(rank0.buffer, &0x3f80u16.to_ne_bytes()))?;
+        device.run(|| library.copy_h2d(rank1.buffer, &0x3f80u16.to_ne_bytes()))?;
+        device.run(|| library.copy_h2d(input.buffer, &READY.to_ne_bytes()))?;
+        let dispatch_events = |since: usize| -> Result<String> {
+            Ok(fixture.events()?[since..].chars().filter(|c| matches!(c, 'F' | 'O' | 'i' | 'c')).collect())
+        };
+
+        let buckets64 = zero_waste_row_buckets(64);
+        let buckets128 = zero_waste_row_buckets(128);
+        let aligned64 = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds(64));
+        let aligned128 = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds(128));
+
+        // 1. Wide fused K8 (cap 129) + trellis_output_*_live (cap 4096) + union 64-row unfused twins:
+        //    admits 1..=64 and 65..=128 cleanly, emits no spurious 64-row stripe edge, and executes
+        //    fused_raw_live ('F') + reduced_live ('O') across [8, 64, 96, 128].
+        let progs_wide = load_union_programs(129, true, true)?;
+        for book in [Exl3Codebook::Mul1, Exl3Codebook::Fitq] {
+            let book_name = book.native_name(8);
+            let tp2 = Projection::load_geometry_bits(&progs_wide, k, n, 2, 8, book_name, max_rows, TrellisDType::Bf16)?;
+            assert!(classify_trellis_live_requirements(&tp2.program, 64).is_empty(), "{book_name} @64");
+            assert!(classify_trellis_live_requirements(&tp2.program, 128).is_empty(), "{book_name} @128");
+            for rows in [1usize, 8, 64, 65, 96, 128] {
+                assert!(tp2.program.fused_live_covers(rows), "{book_name} fused_live_covers({rows})");
+                assert!(tp2.program.output_live_covers(rows), "{book_name} output_live_covers({rows})");
+                assert!(tp2.program.missing_output_live_for(rows).is_empty(), "{book_name} missing_output_live_for({rows})");
+                assert!(tp2.program.live_covers(TrellisRoute::Core, rows), "{book_name} live_covers({rows})");
+                assert!(tp2.program.missing_live(TrellisRoute::Core, rows).is_empty(), "{book_name} missing_live({rows})");
+            }
+            assert!(!tp2.program.output_live_covers(0) && !tp2.program.missing_output_live_for(0).is_empty());
+            assert!(!tp2.program.output_live_covers(129) && !tp2.program.missing_output_live_for(129).is_empty());
+            assert!(tp2.program.decode_route_thresholds(TrellisRoute::Core, 64)?.is_empty());
+            assert!(tp2.program.decode_route_thresholds(TrellisRoute::Core, 128)?.is_empty());
+            assert!(resolve_decode_graph_buckets(
+                "glm5_flash", DecodeGraphBuckets::On, true, buckets64, || req_of(&tp2, 64), aligned64
+            )?);
+            assert!(resolve_decode_graph_buckets(
+                "glm5_flash", DecodeGraphBuckets::On, true, buckets128, || req_of(&tp2, 128), aligned128
+            )?);
+
+            let tail = if book == Exl3Codebook::Fitq { 2 * n } else { 0 };
+            let mut weights = CoreWeights {
+                payload: Allocation::new(device, n * k + tail, crate::shared::memory::TEST)?,
+                suh: Allocation::new(device, k * 2, crate::shared::memory::TEST)?,
+                svh: Allocation::new(device, n * 2, crate::shared::memory::TEST)?,
+                shape: [n, k], side: TrellisSide::Input, bits: 8, codebook: book,
+            };
+            let saved = (weights.payload.buffer.flags, weights.suh.buffer.flags, weights.svh.buffer.flags);
+            weights.payload.buffer.flags = 0;
+            weights.suh.buffer.flags = 0;
+            weights.svh.buffer.flags = 0;
+            let mut scratch = ProjectionLayout::new(&tp2.program, max_rows)?.allocate(device, crate::shared::memory::TEST)?;
+            for buf in scratch.buffers.values_mut() {
+                buf.flags = 0;
+            }
+            for rows in [8usize, 64, 96, 128] {
+                let before_ev = fixture.events()?.len();
+                tp2.core_live(rows, clear(input.buffer), &weights, &scratch, Some(step_header), std::ptr::null_mut())?;
+                assert_eq!(dispatch_events(before_ev)?, "F", "{book_name} core_live({rows}) must stay fused");
+                let before_add = WIDE_LIVE_ADD_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+                let before_ev = fixture.events()?.len();
+                tp2.reduced_live(
+                    &add, rows, clear(rank0.buffer), clear(rank1.buffer), clear(reduced.buffer),
+                    &weights, clear(output.buffer), Some(step_header), std::ptr::null_mut(),
+                )?;
+                assert_eq!(WIDE_LIVE_ADD_CALLS.load(std::sync::atomic::Ordering::SeqCst), before_add + 1);
+                assert_eq!(dispatch_events(before_ev)?, "O", "{book_name} reduced_live({rows}) must launch output_live");
+            }
+            (weights.payload.buffer.flags, weights.suh.buffer.flags, weights.svh.buffer.flags) = saved;
+        }
+
+        // 2. Missing trellis_output_*_live stays fail-closed at wide 128 even when fused_live (129)
+        //    and union unfused core_live (64) are present under TRELLIS_LIVE_WIDE_ADMITTED = true.
+        let progs_no_out = load_union_programs(129, false, true)?;
+        let tp2_no_out = Projection::load_geometry_bits(&progs_no_out, k, n, 2, 8, "mul1", max_rows, TrellisDType::Bf16)?;
+        let expected_out_live = format!("dense_trellis_k6_trellis_output_n{n}_bf16_live");
+        assert_eq!(
+            classify_trellis_live_requirements(&tp2_no_out.program, 128),
+            vec![LiveRequirement::Missing(expected_out_live.clone())]
+        );
+        assert!(!resolve_decode_graph_buckets(
+            "glm5_flash", DecodeGraphBuckets::Auto, true, buckets128, || req_of(&tp2_no_out, 128), aligned128
+        )?);
+        let err_no_out = resolve_decode_graph_buckets(
+            "glm5_flash", DecodeGraphBuckets::On, true, buckets128, || req_of(&tp2_no_out, 128), aligned128
+        ).unwrap_err();
+        assert!(err_no_out.to_string().contains(&expected_out_live), "{err_no_out:#}");
+        let mut weights = CoreWeights {
+            payload: Allocation::new(device, n * k, crate::shared::memory::TEST)?,
+            suh: Allocation::new(device, k * 2, crate::shared::memory::TEST)?,
+            svh: Allocation::new(device, n * 2, crate::shared::memory::TEST)?,
+            shape: [n, k], side: TrellisSide::Input, bits: 8, codebook: Exl3Codebook::Mul1,
+        };
+        let saved = (weights.payload.buffer.flags, weights.suh.buffer.flags, weights.svh.buffer.flags);
+        weights.payload.buffer.flags = 0;
+        weights.suh.buffer.flags = 0;
+        weights.svh.buffer.flags = 0;
+        for rows in [64usize, 128] {
+            let before_add = WIDE_LIVE_ADD_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+            let before_ev = fixture.events()?.len();
+            let err = tp2_no_out.reduced_live(
+                &add, rows, clear(rank0.buffer), clear(rank1.buffer), clear(reduced.buffer),
+                &weights, clear(output.buffer), Some(step_header), std::ptr::null_mut(),
+            ).unwrap_err();
+            assert!(err.to_string().contains("trellis output _live twin unavailable"), "rows={rows}: {err:#}");
+            assert_eq!(WIDE_LIVE_ADD_CALLS.load(std::sync::atomic::Ordering::SeqCst), before_add);
+            assert_eq!(dispatch_events(before_ev)?, "");
+        }
+        (weights.payload.buffer.flags, weights.suh.buffer.flags, weights.svh.buffer.flags) = saved;
+
+        // 3. Narrow fused K8 (cap 64) + union unfused 64-row core_live + output_live (4096):
+        //    under TRELLIS_LIVE_WIDE_ADMITTED = true, generic `live_covers(Core, 128)` is true via
+        //    two-stripe unfused core above fused_max=64, yet GLM-5.3-Flash admission STILL fails
+        //    closed at 128 because `core_linear` enforces `fused_live_covers(rows)`.
+        let progs_narrow_fused = load_union_programs(64, true, true)?;
+        let tp2_narrow = Projection::load_geometry_bits(&progs_narrow_fused, k, n, 2, 8, "mul1", max_rows, TrellisDType::Bf16)?;
+        assert!(tp2_narrow.program.live_covers(TrellisRoute::Core, 128));
+        assert!(tp2_narrow.program.output_live_covers(128));
+        assert!(classify_trellis_live_requirements(&tp2_narrow.program, 64).is_empty());
+        assert_eq!(
+            classify_trellis_live_requirements(&tp2_narrow.program, 128),
+            vec![LiveRequirement::Missing(
+                "dense_trellis_k6_trellis_glmf_kda_o_tp2_mul1_k8_fused_live (capacity 64 below required bucket 128)".into()
+            )]
+        );
+        Ok(())
+    }
 }
