@@ -328,15 +328,26 @@ FITQ_DENSE_FAMILIES = ("glmf", "qwen4moe")
 FITQ_DENSE_PREFIXES = tuple(f"{family}_" for family in FITQ_DENSE_FAMILIES)
 
 
-def fitq_owner_names(families):
-    """Names that export FITQ cores in a build of `families`: every FITQ family's own
-    shapes, plus the other families' names that own an equal geometry (`shapes_for`
-    keeps the first family's name per geometry, so e.g. `glm_q_b_tp2` stands for the
-    Qwen4 MoE qkv projection when both are built)."""
-    keys = {_key(item) for family in families if family in FITQ_DENSE_FAMILIES
-            for item in shapes_for((family,))}
-    return frozenset(item[0] for item in shapes_for(tuple(f for f in families if f != "ergo"))
-                     if _key(item) in keys)
+def shared_codebooks(families):
+    """Codebooks per owning `(name, bits)` in a build of `families`. `shapes_for` keeps
+    the first family's name for every geometry, so an owner exports the union of what
+    every selected family with that geometry needs (e.g. `hy4_q_b_dsa_tp2` stands for the
+    Qwen4 MoE qkv projection in a hy4 + qwen4moe build and needs MCG and FITQ beside its
+    own MUL1). Owners whose own codebooks already cover every sharer are omitted."""
+    built = tuple(f for f in families if f != "ergo")
+    owners = {_key(item): item[0] for item in shapes_for(built)}
+    needed = {}
+    for family in built:
+        for item in shapes_for((family,)):
+            books = needed.setdefault(_key(item), [])
+            books.extend(book for book in _codebooks(item[0], _bits(item)) if book not in books)
+    result = {}
+    for key, books in needed.items():
+        name, bits = owners[key], (key[3] if len(key) > 3 else 6)
+        own = _codebooks(name, bits)
+        if set(books) - set(own):
+            result[(name, bits)] = own + tuple(book for book in books if book not in own)
+    return result
 
 
 def _fitq_dense():
@@ -360,44 +371,47 @@ def _fitq_a8():
 FITQ_A8_MAX_ROWS = 4096
 
 
-def _a8_books(name, bits, fitq_names=frozenset()):
+def _a8_books(name, bits, shared=None):
     """FITQ codebooks of `name` at `bits` with A8 prefill programs (never the LM head)."""
     if not _fitq_a8() or name.endswith("_lm_head"):
         return ()
-    return tuple(book for book in _codebooks(name, bits, fitq_names) if book.startswith("fitq"))
+    return tuple(book for book in _codebooks(name, bits, shared) if book.startswith("fitq"))
 
 
-def _a8_policy(name, book, bits, fitq_names=frozenset()):
-    if book not in _a8_books(name, bits, fitq_names):
+def _a8_policy(name, book, bits, shared=None):
+    if book not in _a8_books(name, bits, shared):
         return {}
     return {"a8_program": f"trellis_{name}_{book}{'_k8' if bits == 8 else ''}_a8"}
 
 
-def _codebooks(name, bits=6, fitq_names=frozenset()):
-    """Codebooks of `name`; `fitq_names` (see `fitq_owner_names`) adds FITQ to a shared geometry."""
+def _codebooks(name, bits=6, shared=None):
+    """Codebooks of `name` at `bits`; `shared` (see `shared_codebooks`) widens an owner
+    of a geometry other selected families also use."""
+    if shared and (name, bits) in shared:
+        return shared[(name, bits)]
     if name.startswith("inkling_head_rank"):
         return ("mcg",)
-    fitq = ((name.startswith(FITQ_DENSE_PREFIXES) or name in fitq_names)
-            and bits in FITQ_DENSE_CODES and _fitq_dense())
     if name.startswith(("hy4f_", "hy4_", "ernie55f_", "ergo_")):
-        return ("mul1", FITQ_DENSE_CODES[bits]) if fitq else ("mul1",)
-    return ("mcg", "mul1", FITQ_DENSE_CODES[bits]) if fitq else ("mcg", "mul1")
+        return ("mul1",)
+    if name.startswith(FITQ_DENSE_PREFIXES) and bits in FITQ_DENSE_CODES and _fitq_dense():
+        return ("mcg", "mul1", FITQ_DENSE_CODES[bits])
+    return ("mcg", "mul1")
 
 
-def _fused_codebooks(name, fitq_names=frozenset()):
+def _fused_codebooks(name, shared=None):
     """Codebooks with fused K8 programs: FITQ plain8 only on a pinned tree that fuses it."""
-    return tuple(book for book in _codebooks(name, 8, fitq_names) if not book.startswith("fitq") or _fitq_fused())
+    return tuple(book for book in _codebooks(name, 8, shared) if not book.startswith("fitq") or _fitq_fused())
 
 
 def row_policies(families=("kimik3",)):
     result = []
-    fitq_names = fitq_owner_names(families)
+    shared = shared_codebooks(families)
     for item in shapes_for(tuple(f for f in families if f != "ergo")):
         name, k, n, side = item[:4]
         bits = _bits(item)
-        for book in _codebooks(name, bits, fitq_names):
+        for book in _codebooks(name, bits, shared):
             has_fused = (bits == 8 and (k, n, side) not in FUSED_K8_EXCLUDED
-                         and book in _fused_codebooks(name, fitq_names))
+                         and book in _fused_codebooks(name, shared))
             result.append(dict(shape=name, input_features=k, output_features=n,
                 sharded_side=side, codebook=book,
                 **({} if bits == 6 else {"bits": bits}),
@@ -408,7 +422,7 @@ def row_policies(families=("kimik3",)):
                 **({"fused_f32_program": f"trellis_{name}_{book}_k8_fused_f32"}
                    if has_fused and (k, n, side) in INKLING_TARGET_F32_GEOMETRIES else {}),
                 **({"grouped": grouped_policy(name, k, n, book, bits)} if name in GROUPED_SHAPES else {}),
-                **_a8_policy(name, book, bits, fitq_names)))
+                **_a8_policy(name, book, bits, shared)))
     return result
 
 
@@ -462,11 +476,11 @@ def programs(*, families=("kimik3",), input_dtype="f16"):
     # Keep all Kimi compile calls in their original order. Other families append
     # only new geometry/transform entries, including in a multi-family build.
     result, seen_names, seen_shapes = [], set(), set()
-    fitq_names = fitq_owner_names(families)
+    shared = shared_codebooks(families)
     for family in (f for f in families if f != "ergo"):
         shapes = tuple(shape for shape in shapes_for((family,)) if _key(shape) not in seen_shapes)
         seen_shapes.update(_key(shape) for shape in shapes)
-        for item in programs_for_shapes(shapes, input_dtype=input_dtype, fitq_names=fitq_names):
+        for item in programs_for_shapes(shapes, input_dtype=input_dtype, shared=shared):
             if item[0] not in seen_names:
                 result.append(item)
                 seen_names.add(item[0])
@@ -489,7 +503,7 @@ def programs(*, families=("kimik3",), input_dtype="f16"):
 
 
 def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input_dtype="f16",
-                        fitq_names=frozenset()):
+                        shared=None):
     """Explicit-shape hook for small native fixture packages; production uses the table."""
     from b12x.integration.cuteafd.trellis_linear import (
         compile_trellis_linear_aot, compile_trellis_linear_fused_aot,
@@ -504,7 +518,7 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
     result = []
     for item in shapes:
         name, k, n, side = item[:4]
-        for codebook in _codebooks(name, _bits(item), fitq_names):
+        for codebook in _codebooks(name, _bits(item), shared):
             params = dict(input_features=k, output_features=n, bits=_bits(item),
                           codebook=codebook, sharded_side=side,
                           rotation_count=1, max_rows=max_rows, **core_dtype)
@@ -544,7 +558,7 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
             continue
         fused_rows = min(max_rows, FUSED_K8_MAX_ROWS)
         fused_odt = "raw_f32" if side == 2 else output_dtype(k, n, side, f32_outputs)
-        for codebook in _fused_codebooks(name, fitq_names):
+        for codebook in _fused_codebooks(name, shared):
             params = dict(input_features=k, output_features=n, bits=8, codebook=codebook,
                           sharded_side=side, max_rows=fused_rows,
                           input_dtype="bf16", output_dtype=fused_odt)
@@ -554,7 +568,7 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
                 f32_params = dict(params, output_dtype="f32")
                 result.append((f"trellis_{name}_{codebook}_k8_fused_f32", "trellis_linear_fused", f32_params,
                                partial(compile_trellis_linear_fused_aot, **f32_params)))
-    result.extend(fitq_a8_programs(shapes, fitq_names))
+    result.extend(fitq_a8_programs(shapes, shared))
     unique = {}
     for entry in result:
         if entry[0] in unique and entry[:3] != unique[entry[0]][:3]:
@@ -563,7 +577,7 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
     return list(unique.values())
 
 
-def fitq_a8_programs(shapes, fitq_names=frozenset()):
+def fitq_a8_programs(shapes, shared=None):
     """The fused H128 + A8 prefill program `_a8_policy` names for each FITQ projection."""
     if not _fitq_a8():
         return []
@@ -572,10 +586,10 @@ def fitq_a8_programs(shapes, fitq_names=frozenset()):
     for item in shapes:
         name, k, n, side = item[:4]
         bits = _bits(item)
-        for book in _a8_books(name, bits, fitq_names):
+        for book in _a8_books(name, bits, shared):
             params = dict(input_features=k, output_features=n, bits=bits, codebook=book,
                           sharded_side=side, max_rows=FITQ_A8_MAX_ROWS, input_dtype="bf16")
-            result.append((_a8_policy(name, book, bits, fitq_names)["a8_program"], "trellis_linear_fitq_h128_a8", params,
+            result.append((_a8_policy(name, book, bits, shared)["a8_program"], "trellis_linear_fitq_h128_a8", params,
                            partial(compile_trellis_linear_h128_a8_aot, **params)))
     return result
 
@@ -591,7 +605,7 @@ def glmf_fused_k8_live_programs(*, families=("glmf",), max_rows=4096, f32_output
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_fused_aot
 
     glmf_keys = {_key(item) for item in shapes_for(("glmf",)) if _bits(item) == 8}
-    fitq_names = fitq_owner_names(families)
+    shared = shared_codebooks(families)
     result = []
     seen = set()
     fused_rows = min(max_rows, FUSED_K8_MAX_ROWS)
@@ -602,7 +616,7 @@ def glmf_fused_k8_live_programs(*, families=("glmf",), max_rows=4096, f32_output
         if _bits(item) != 8 or (k, n, side) in FUSED_K8_EXCLUDED:
             continue
         fused_odt = "raw_f32" if side == 2 else output_dtype(k, n, side, f32_outputs)
-        for codebook in _fused_codebooks(name, fitq_names):
+        for codebook in _fused_codebooks(name, shared):
             stem = f"trellis_{name}_{codebook}_k8_fused_live"
             if stem in seen:
                 continue
