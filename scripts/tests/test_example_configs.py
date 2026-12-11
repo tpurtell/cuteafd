@@ -1147,6 +1147,50 @@ def test_config_family_reads_the_pinned_snapshot_for_the_selected_core_view(tmp_
     assert (result.returncode, result.stdout) == (0, "ergo\n"), result.stderr
 
 
+@pytest.mark.parametrize("last_line", ["# final comment", "CORE_VIEW=k8-compact"])
+def test_config_family_overrides_follow_a_last_line_without_a_newline(tmp_path: Path, last_line: str) -> None:
+    pinned, other = keys(ERGO_MC_MIN)["MODEL_REVISION"], "d" * 40
+    hf = _ergo_mc_hub(tmp_path, other, ("config.json", "config.k8.json"))
+    config = tmp_path / "unterminated.config"
+    config.write_text(f"MODEL_ID={ERGO_MC}\nMODEL_REVISION={pinned}\n{last_line}")
+    result = _config_family(config, hf, f"MODEL_REVISION={other}")
+    assert (result.returncode, result.stdout, result.stderr) == (0, "ergo\n", "")
+    # The file's own last line still counts: it is not joined to the separator.
+    (hf / "hub" / f"models--{ERGO_MC.replace('/', '--')}" / "snapshots" / other / "config.json").unlink()
+    result = _config_family(config, hf, f"MODEL_REVISION={other}")
+    if last_line.startswith("CORE_VIEW="):
+        assert (result.returncode, result.stdout) == (0, "ergo\n"), result.stderr
+    else:
+        assert result.returncode == 2 and "has no config.json for CORE_VIEW=original" in result.stderr
+
+
+def test_config_family_matches_the_loader_on_an_explicit_empty_revision(tmp_path: Path) -> None:
+    """release_load_config pins the default checkpoint only when MODEL_REVISION is omitted;
+    an explicit empty value resolves refs/main from the cache."""
+    hf = tmp_path / "hf"
+    root = hf / "hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017"
+    cached = "c" * 40
+    (root / "snapshots" / cached).mkdir(parents=True)
+    (root / "snapshots" / cached / "config.json").write_text(json.dumps({"model_type": "deepseek_v41"}))
+    (root / "refs").mkdir()
+    (root / "refs" / "main").write_text(cached)
+    for text in ("MODEL_REVISION=\n", "MODEL_ID=deepseek-ai/DeepSeek-V4.1-Flash-1017\nMODEL_REVISION=\n"):
+        config = tmp_path / "empty-revision.config"
+        config.write_text(text)
+        result = _config_family(config, hf)
+        assert (result.returncode, result.stdout, result.stderr) == (0, "deepseek_v41\n", ""), text
+        result = _config_family(config, hf, "MODEL_REVISION=")
+        assert (result.returncode, result.stdout) == (0, "deepseek_v41\n"), result.stderr
+    # Omitted, the release pin applies and its snapshot is not cached here.
+    config.write_text("SPARK_COUNT=0\n")
+    result = _config_family(config, hf)
+    assert result.returncode == 2 and "@1bae0e1088993b9b82de08f59de5be5a34e42170 is not in the cache" in result.stderr
+    # An override of the empty value pins it again.
+    config.write_text("MODEL_REVISION=\n")
+    result = _config_family(config, hf, "MODEL_REVISION=1bae0e1088993b9b82de08f59de5be5a34e42170")
+    assert result.returncode == 2 and "model snapshot is missing" in result.stderr
+
+
 def test_config_family_refuses_a_missing_pinned_snapshot(tmp_path: Path) -> None:
     """#604: a pinned snapshot gone from the cache named no family but DeepSeek V4.1, and the
     launch then refused CORE_VIEW=k8-compact for deepseek_v41."""

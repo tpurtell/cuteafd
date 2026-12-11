@@ -1328,22 +1328,26 @@ RELEASE_DEFAULT_MODEL_REVISION=1bae0e1088993b9b82de08f59de5be5a34e42170
 # file absent from the cache, or an unrecognized checkpoint dies naming what is
 # missing. It never guesses a family.
 release_config_family() {
-  local config="$1" model="" revision="" attention="original" line key value hf_home dir
+  local config="$1" model="" revision="" revision_set=0 attention="original" line key value hf_home dir
   shift
   [[ -f "$config" ]] || release_die "configuration file not found: $config"
+  # Overrides follow the file as later lines; the separator keeps the first one off a
+  # last line that has no newline.
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="$(release_trim "${line%%#*}")"
     [[ "$line" == *=* ]] || continue
     key="${line%%=*}"; value="${line#*=}"
     case "$key" in
       MODEL_ID) model="$value" ;;
-      MODEL_REVISION) revision="$value" ;;
+      MODEL_REVISION) revision="$value"; revision_set=1 ;;
       CORE_VIEW) attention="$value" ;;
     esac
-  done < <(cat "$config"; [[ $# -eq 0 ]] || printf '%s\n' "$@")
+  done < <(cat "$config"; printf '\n'; [[ $# -eq 0 ]] || printf '%s\n' "$@")
+  # As release_load_config: the release pin applies to the default checkpoint only
+  # when MODEL_REVISION is omitted; an explicit empty value resolves from the cache.
   if [[ -z "$model" || "$model" == "$RELEASE_DEFAULT_MODEL_ID" ]]; then
     model="$RELEASE_DEFAULT_MODEL_ID"
-    revision="${revision:-$RELEASE_DEFAULT_MODEL_REVISION}"
+    ((revision_set)) || revision="$RELEASE_DEFAULT_MODEL_REVISION"
   fi
   hf_home="$(release_hf_home)"
   dir="$hf_home/hub/models--${model//\//--}"
