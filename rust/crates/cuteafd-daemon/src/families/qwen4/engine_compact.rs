@@ -268,13 +268,13 @@ impl<'a> Qwen4Engine<'a> {
         -> Result<()> {
         let core = self.compact_core()?;
         let (h, vocab) = (self.cfg.hidden, self.cfg.vocab_size);
-        let mut first = 0;
-        while first < rows {
-            let span = core.head_rows.min(rows - first);
-            let input = self.buffer(x.cast::<u8>().wrapping_add(first * h * 2).cast(), span * h * 2);
-            let output = Self::region(&w.logits, (w.logit_offset.get() + first) * vocab * 4, span * vocab * 4);
-            core.head.launch(weights, input, output, span, self.execution_stream())?;
-            first += span;
+        // The head's scratch is admitted for `head_rows` (decode and draft widths, not prefill: one
+        // F32 vocabulary row is ~1 MB); any row count runs as spans of at most that many rows.
+        for span in compact_head_spans(rows, core.head_rows)? {
+            let (first, n) = (span.start, span.len());
+            let input = self.buffer(x.cast::<u8>().wrapping_add(first * h * 2).cast(), n * h * 2);
+            let output = Self::region(&w.logits, (w.logit_offset.get() + first) * vocab * 4, n * vocab * 4);
+            core.head.launch(weights, input, output, n, self.execution_stream())?;
         }
         Ok(())
     }
@@ -287,8 +287,31 @@ impl<'a> Qwen4Engine<'a> {
     }
 }
 
+/// Contiguous spans covering `rows` logits rows, none wider than the admitted head capacity.
+fn compact_head_spans(rows: usize, head_rows: usize) -> Result<impl Iterator<Item = std::ops::Range<usize>>> {
+    crate::shared::probe::head_spans(rows, head_rows)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trellis_head_spans_never_exceed_the_admitted_head_rows() {
+        // Prefill logits (up to the 4096-row prefill capacity) and verify rows above the 64-row
+        // decode head: every span fits the head's scratch, and the spans cover each row once.
+        for (rows, cap) in [(1, 64), (64, 64), (65, 64), (127, 64), (4096, 64), (4096, 128), (3, 1)] {
+            let spans: Vec<_> = super::compact_head_spans(rows, cap).unwrap().collect();
+            assert!(spans.iter().all(|s| !s.is_empty() && s.len() <= cap), "{rows} rows, capacity {cap}");
+            assert_eq!(spans.first().unwrap().start, 0);
+            assert_eq!(spans.last().unwrap().end, rows);
+            assert!(spans.windows(2).all(|p| p[0].end == p[1].start));
+        }
+        assert!(super::compact_head_spans(4, 0).is_err(), "a zero-row head capacity is refused");
+        let source = include_str!("engine_compact.rs");
+        let logits = source.split("fn compact_logits(").nth(1).unwrap().split("fn compact_draft_head(").next().unwrap();
+        assert!(logits.contains("compact_head_spans(rows, core.head_rows)"),
+            "trellis logits launch only spans bounded by the admitted head rows");
+    }
+
     #[test]
     fn fitq_a8_is_prefill_phase_only_and_projections_run_exact_rows() {
         let source = include_str!("engine_compact.rs");

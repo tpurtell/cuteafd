@@ -141,6 +141,8 @@ impl CoreCharges {
         }
         ensure!(bodies.iter().all(|body| !body.is_empty()), "every Qwen4 MoE coordinator owns a compact layer");
         let body_rows = prefill_rows.max(decode_rows);
+        // The target head runs prefill logits in spans of `head_rows` (compact_logits): a prefill-wide
+        // head would charge 4096 F32 vocabulary rows (~4 GB) of scratch for rows that never need it.
         let head_rows = decode_rows.max(draft_rows.unwrap_or(1));
         let mut programs = BTreeSet::new();
         let mut fused = BTreeSet::new();
