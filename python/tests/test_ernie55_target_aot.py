@@ -384,6 +384,7 @@ def test_ernie55_bms_pages_export_exactly_the_bound_programs(monkeypatch):
     KV-A stride and, per record, the shared open-page writer and seals, the sparse MLA-DSA reader
     and the ContextSplit decode partial and page gather: the Wave E names and capacities without
     ``*_live`` twins. A pin without the inventory adds none."""
+    pytest.importorskip("cutlass")
     monkeypatch.setattr(sys, "path", list(sys.path))
     exporter = runpy.run_path(str(AOT / "export_b12x_ernie55_aot.py"))
     from b12x.integration.cuteafd import ernie55_mla_dsa as mla

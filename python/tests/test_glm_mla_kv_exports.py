@@ -38,6 +38,7 @@ def exporter(monkeypatch):
 
 @pytest.fixture()
 def sparkinfer():
+    pytest.importorskip("cutlass")
     from b12x.integration.cuteafd import GLM53, GLM53_FLASH
     from b12x.integration.cuteafd import context_split, glm_attention, glm_sparse_mla, glmf, glmf_split
     from b12x.integration.cuteafd import mistral_large4 as ml4
@@ -196,6 +197,8 @@ def test_named_examples_and_canonical_kernels(exporter, sparkinfer):
 
 
 def test_worklist_adds_only_variants_without_precision_alternates(exporter, monkeypatch, tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("cutlass")
     monkeypatch.setattr(exporter, "mla_kv_kernels", lambda context_split: True)
     props = types.SimpleNamespace(major=12, minor=0)
     argv = ["--output-dir", str(tmp_path), "--geometry", "glm,glm2,glmf,glmf2,ml4", "--context-split", "on"]
@@ -214,6 +217,8 @@ def test_worklist_adds_only_variants_without_precision_alternates(exporter, monk
 
 
 def test_each_geometry_exports_its_own_records_by_default(exporter, monkeypatch, tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("cutlass")
     monkeypatch.setattr(exporter, "mla_kv_kernels", lambda context_split: True)
     monkeypatch.setattr(exporter, "mla_bms_kernels", lambda: True)
     glm, flash = ("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"), ("fp8", "bf16", "i8", "i4", "i4m")
@@ -342,6 +347,7 @@ def test_bms_records_have_no_live_programs(exporter):
         "glmf": ("fp8", "bf16", "i8", "i4", "i4m"),
         "glmf_stage": ("fp8", "i4m"),
         "hy4f": ("fp8", "i8", "i4m"),
+        "ling3": ("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"),
     }
     live = exporter.live_kv_caches(kv_caches)
     assert live == {
@@ -350,7 +356,11 @@ def test_bms_records_have_no_live_programs(exporter):
         "glmf": ("fp8", "bf16", "i8", "i4"),
         "glmf_stage": ("fp8",),
         "hy4f": ("fp8", "i8", "i4m"),
+        "ling3": ("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"),
     }
     families = exporter.MLA_KV_FAMILY_CACHES
-    assert {name for name, records in families.items()
-            if set(records) & set(exporter.MLA_BMS_KV_CACHES)} <= exporter.GLM_BMS_GRAPHLESS
+    bms_families = {name for name, records in families.items()
+                    if set(records) & set(exporter.MLA_BMS_KV_CACHES)}
+    # GLM/ML4/GLM-Flash BMS records decode graphless; Ling-3.2-flash ships native *_live BMS twins.
+    assert {name for name in bms_families if name.startswith(("glm", "ml4"))} <= exporter.GLM_BMS_GRAPHLESS
+    assert bms_families - exporter.GLM_BMS_GRAPHLESS == {"ling3", "ling32"}

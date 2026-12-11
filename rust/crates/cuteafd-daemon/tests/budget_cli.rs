@@ -727,7 +727,7 @@ fn draft_config_exemption_covers_only_unpinned_absent_and_planned_without_progra
 fn planned_qwen4_moe_exemption_requires_missing_opt_in_programs() {
     let home = tempfile::tempdir().unwrap();
     let model = "Qwen/Qwen4-35B-A3B-FP8";
-    let revision = "7e689cc8aa1658cac9c3186dacd502852f312385";
+    let revision = "96ea0a8503cae69ab63ba4710bce595e50d2998e";
     let config = [("MODEL_ID", model), ("MODEL_REVISION", revision)]
         .into_iter().collect::<std::collections::BTreeMap<_, _>>();
     let snapshot = cuteafd_loader::model_cache_dir(home.path(), model).join("snapshots").join(revision);
@@ -746,210 +746,6 @@ fn planned_qwen4_moe_exemption_requires_missing_opt_in_programs() {
     // validates the bound ProgramKit and all runtime/placement contracts.
     std::fs::write(&manifest, r#"{"programs":[{"family":"qwen4moe"}]}"#).unwrap();
     assert!(draft_config_exemption(&config, home.path(), Some(&manifest)).is_none());
-}
-
-fn run_installed_glm_exlr8_worker_budget(hf_home: Option<std::ffi::OsString>,
-    programs_override: Option<std::path::PathBuf>, home: &std::path::Path,
-    root: &std::path::Path) {
-    let hf_home = require_installed_hf_home(
-        "installed_glm_exlr8_min_max_plans_pass_launcher_worker_budget", hf_home);
-    let programs = installed_example_programs(programs_override, home);
-    let mut cases = Vec::new();
-    for (name, gpus, ranks) in [("min", "1", 4), ("max", "2", 6)] {
-        let example = root.join(format!("examples/configs/glm53-exlr8-{name}.config"));
-        let raw = std::fs::read_to_string(&example).unwrap();
-        let config = raw.lines().filter_map(|line| line.split_once('='))
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let snapshot = require_installed_snapshot(
-            name, &config["MODEL_ID"], Some(&config["MODEL_REVISION"]), &hf_home);
-        if let Some(reason) = cuteafd_loader::plan::testing::retired_glm_exlr8_weights(&snapshot) {
-            eprintln!("installed_glm_exlr8_min_max_plans_pass_launcher_worker_budget: glm53-exlr8-{name}: exempt: {reason}");
-            return;
-        }
-        for explicit in [None, Some("104")] {
-            cases.push((name, gpus, ranks, example.clone(), config.clone(), snapshot.clone(), explicit));
-        }
-    }
-    let tested = std::sync::atomic::AtomicUsize::new(0);
-    run_bounded_parallel(budget_cli_workers().min(4), &cases, |(name, gpus, ranks, example, config, snapshot, explicit)| {
-        let mut command = test_command("timeout");
-        command.args([HANG_GUARD_SECONDS, env!("CARGO_BIN_EXE_cuteafd"), "plan"])
-            .arg(snapshot).args(["--deployment", "--config"]).arg(example)
-            .args(["--rtx", *gpus, "--spark-ranks", &ranks.to_string(),
-                "--vision", &config["VISION"], "--audio", "off", "--speculator", &config["SPECULATOR"],
-                "--exlr8-manifest", &config["EXLR8_MANIFEST"]]);
-        command.arg("--workspace-manifest").arg(&programs);
-        if let Some(budget) = explicit { command.args(["--spark-memory-cap", &format!("{budget}GiB")]); }
-        let start = std::time::Instant::now();
-        let (output, cpu) = output_with_cpu(&mut command);
-        let elapsed = start.elapsed();
-        eprintln!("installed plan: glm53-exlr8-{name} budget={explicit:?} wall_seconds={:.3} cpu_seconds={:.3}",
-            elapsed.as_secs_f64(), cpu.as_secs_f64());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{name}, budget={explicit:?}: {stderr}");
-        let limit = cuteafd_loader::plan::testing::PLAN_CPU_LIMIT;
-        assert!(cpu < limit, "{name}: plan used {cpu:?} of CPU time (limit {limit:?}) in {elapsed:?}");
-        let deployment: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(deployment["spark_ranks"], *ranks);
-        let devices = deployment["memory_layout"]["devices"].as_array().unwrap().iter()
-            .filter(|device| device["kind"] == "spark").collect::<Vec<_>>();
-        assert_eq!(devices.len(), *ranks as usize);
-        for (rank, device) in devices.iter().enumerate() {
-            let expected = explicit.map_or_else(|| cuteafd_loader::serving_capacity::spark_memory::serving_bytes()[rank], |_| 104u64 << 30);
-            assert_eq!(device["index"], rank);
-            assert_eq!(device["worker_budget_bytes"], expected);
-            assert_eq!(device["capacity_bytes"], expected);
-            assert_eq!(device["items"][0]["bytes"],
-                deployment["spark_requirements"]["resident_bytes_per_rank"][rank]);
-        }
-        let temporary = tempfile::tempdir().unwrap();
-        let path = temporary.path().join("deployment.json");
-        std::fs::write(&path, &output.stdout).unwrap();
-        let interpreter = std::env::var_os("CUTEAFD_TEST_PYTHON")
-            .expect("CUTEAFD_TEST_PYTHON must name the gate's venv Python for launcher checks");
-        let private = tempfile::tempdir().unwrap();
-        let python = launcher_command(interpreter, &private).args(["-I", "-c", r#"
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
-from test_run_family_dispatch import capture_native_exlr8_launch
-capture_native_exlr8_launch(*map(Path, sys.argv[2:]))
-"#]).arg(root).arg(snapshot).arg(&path).arg(temporary.path()).output().unwrap();
-        assert!(python.status.success(), "{name}: {}", String::from_utf8_lossy(&python.stderr));
-        tested.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    });
-    assert_eq!(tested.load(std::sync::atomic::Ordering::Relaxed), 4);
-}
-
-#[test]
-#[ignore = "requires CUTEAFD_EXLR8_FLASH_SNAPSHOT and current CUTEAFD_DEPLOYMENT_TEST_PROGRAMS"]
-fn installed_flash_exlr8_bounded_spark_plans_preserve_worker_budget_and_capabilities() {
-    let snapshot = std::path::PathBuf::from(std::env::var_os("CUTEAFD_EXLR8_FLASH_SNAPSHOT")
-        .expect("explicit Flash snapshot required"));
-    let programs = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")
-        .expect("explicit current exporter manifest required"));
-    assert!(snapshot.join("config.json").is_file() && programs.is_file());
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    for (name, gpus, ranks) in [("bounded-1rtx-4spark", "1", 4), ("bounded-2rtx-6spark", "2", 6)] {
-        for explicit in [None, Some("104")] {
-            let mut command = test_command("timeout");
-            command.args([HANG_GUARD_SECONDS, env!("CARGO_BIN_EXE_cuteafd"), "plan"]).arg(&snapshot)
-                // Keep a Spark suffix for this wire-budget proof; automatic TP2 can onboard every layer.
-                .args(["--deployment", "--rtx", gpus, "--spark-ranks", &ranks.to_string(),
-                    "--rtx-expert-layers", "1", "--vision", "off", "--audio", "off", "--speculator", "off", "--exlr8-manifest", "k4",
-                    "--workspace-manifest"]).arg(&programs);
-            if let Some(budget) = explicit { command.args(["--spark-memory-cap", &format!("{budget}GiB")]); }
-            let output = command.output().unwrap();
-            assert!(output.status.success(), "{name}, budget={explicit:?}: {}", String::from_utf8_lossy(&output.stderr));
-            let deployment: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(deployment["family"], "glm5_flash");
-            assert_eq!(deployment["exlr8"]["manifest"], "k4");
-            assert_eq!(deployment["wip_launchable"], true);
-            assert_eq!(deployment["report"]["runtime"], "serving");
-            assert_eq!(deployment["report"]["placement_supported"], true);
-            assert_eq!(deployment["spark_ranks"], ranks);
-            let devices = deployment["memory_layout"]["devices"].as_array().unwrap().iter()
-                .filter(|device| device["kind"] == "spark").collect::<Vec<_>>();
-            assert_eq!(devices.len(), ranks as usize);
-            for (rank, device) in devices.iter().enumerate() {
-                let expected = explicit.map_or_else(|| cuteafd_loader::serving_capacity::spark_memory::serving_bytes()[rank], |_| 104u64 << 30);
-                assert_eq!(device["index"], rank);
-                assert_eq!(device["worker_budget_bytes"], expected);
-                assert_eq!(device["capacity_bytes"], expected);
-                assert_eq!(device["items"][0]["bytes"], deployment["spark_requirements"]["resident_bytes_per_rank"][rank]);
-            }
-            let temporary = tempfile::tempdir().unwrap();
-            let path = temporary.path().join("flash-deployment.json");
-            std::fs::write(&path, &output.stdout).unwrap();
-            let interpreter = std::env::var_os("CUTEAFD_TEST_PYTHON")
-                .expect("CUTEAFD_TEST_PYTHON must name the gate's venv Python for launcher checks");
-            let private = tempfile::tempdir().unwrap();
-            let python = launcher_command(interpreter, &private).args(["-I", "-c", r#"
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
-from test_run_family_dispatch import capture_native_exlr8_capability_deployment
-capture_native_exlr8_capability_deployment(Path(sys.argv[2]))
-"#]).arg(&root).arg(&path).output().unwrap();
-            assert!(python.status.success(), "{name}: {}", String::from_utf8_lossy(&python.stderr));
-        }
-    }
-}
-
-fn installed_flash_exlr8_automatic_tp2_plan(ranks: &str) -> serde_json::Value {
-    let snapshot = std::path::PathBuf::from(std::env::var_os("CUTEAFD_EXLR8_FLASH_SNAPSHOT")
-        .expect("explicit Flash snapshot required"));
-    let programs = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")
-        .expect("explicit current exporter manifest required"));
-    assert!(snapshot.join("config.json").is_file() && programs.is_file());
-    let output = test_command("timeout").args([HANG_GUARD_SECONDS, env!("CARGO_BIN_EXE_cuteafd"), "plan"])
-        .arg(&snapshot).args(["--deployment", "--rtx", "2", "--spark-ranks", ranks,
-            "--vision", "off", "--audio", "off", "--speculator", "off", "--exlr8-manifest", "k4",
-            "--workspace-manifest"]).arg(&programs)
-        .output().unwrap();
-    assert!(output.status.success(), "requested ranks={ranks}: {}", String::from_utf8_lossy(&output.stderr));
-    serde_json::from_slice(&output.stdout).unwrap()
-}
-
-#[test]
-#[ignore = "requires CUTEAFD_EXLR8_FLASH_SNAPSHOT and current CUTEAFD_DEPLOYMENT_TEST_PROGRAMS"]
-fn installed_flash_exlr8_automatic_zero_spark_pool_grows_past_target() {
-    let deployment = installed_flash_exlr8_automatic_tp2_plan("0");
-    let devices = deployment["memory_layout"]["devices"].as_array().unwrap();
-    assert_eq!(devices.len(), 2);
-    for device in devices {
-        assert!(device["kv_tokens"].as_u64().unwrap() >= 2_097_152,
-            "automatic zero-Spark pool grows into admitted remaining memory");
-    }
-}
-
-#[test]
-#[ignore = "requires CUTEAFD_EXLR8_FLASH_SNAPSHOT and current CUTEAFD_DEPLOYMENT_TEST_PROGRAMS"]
-fn installed_flash_exlr8_automatic_tp2_max_is_zero_spark_and_launchable() {
-    // A requested Spark ceiling must not attach idle workers when all routed layers fit locally.
-    for ranks in ["0", "6"] {
-        let deployment = installed_flash_exlr8_automatic_tp2_plan(ranks);
-        assert_eq!(deployment["family"], "glm5_flash");
-        assert_eq!(deployment["exlr8"]["manifest"], "k4");
-        assert_eq!(deployment["spark_ranks"], 0);
-        assert_eq!(deployment["spark_requirements"]["resident_bytes_per_rank"], serde_json::json!([]));
-        assert_eq!(deployment["report"]["fits"], true);
-        assert_eq!(deployment["report"]["runtime"], "serving");
-        assert_eq!(deployment["report"]["placement_supported"], true);
-        assert_eq!(deployment["executable"], true);
-        assert_eq!(deployment["wip_launchable"], true);
-        let placement = &deployment["estimated_placement"];
-        assert_eq!(placement["onboard_layers"], 42);
-        assert_eq!(placement["tp2"]["first"], 3);
-        assert_eq!(placement["tp2"]["layers"], 42);
-        assert!(placement["layers"].as_array().unwrap()[3..].iter()
-            .all(|layer| layer["experts"]["home"] == "rtx_tp2"));
-        let devices = deployment["memory_layout"]["devices"].as_array().unwrap();
-        assert_eq!(devices.len(), 2);
-        for (rank, device) in devices.iter().enumerate() {
-            assert_eq!(device["kind"], "rtx");
-            assert_eq!(device["index"], rank);
-            assert!(device["kv_tokens"].as_u64().unwrap() >= 2_097_152);
-            let items = device["items"].as_array().unwrap();
-            let routed = items.iter().find(|item| item["group"] == "RTX expert arena")
-                .expect("the selected routed expert backing must be charged on each RTX");
-            assert_eq!(routed["bytes"], placement["tp2"]["peak_bytes"][rank]);
-            assert!(routed["bytes"].as_u64().unwrap() > 70u64 << 30);
-            let resident = items.iter().map(|item| item["bytes"].as_u64().unwrap()).sum::<u64>();
-            assert!(resident <= device["capacity_bytes"].as_u64().unwrap());
-        }
-    }
-}
-
-#[test]
-fn installed_glm_exlr8_min_max_plans_pass_launcher_worker_budget() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    run_installed_glm_exlr8_worker_budget(
-        std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME"),
-        std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into),
-        &std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME")),
-        &root);
 }
 
 #[test]
@@ -1333,11 +1129,9 @@ fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
         let capture = [
             (&["step5-exl3-k6core-min.config", "step5-exl3-k6core-max.config",
               "step5-fp8-max.config"][..], "capture_step5_real_planner_launch"),
-            (&["glm53-exl3-min.config", "glm53-exl3-max.config",
-              "glm53-exlr8-min.config", "glm53-exlr8-max.config"][..], "capture_glm_real_planner_launch"),
+            (&["glm53-exl3-min.config", "glm53-exl3-max.config"][..], "capture_glm_real_planner_launch"),
             (&["glm53-flash-exl3-k4-mc-k6-min.config", "glm53-flash-exl3-k4-mc-k6-max.config",
-              "glm53-flash-exl3-min.config", "glm53-flash-exl3-max.config",
-              "glm53-flash-exlr8-k4-min.config", "glm53-flash-exlr8-k4-max.config"][..], "capture_glm_flash_real_planner_launch"),
+              "glm53-flash-exl3-min.config", "glm53-flash-exl3-max.config"][..], "capture_glm_flash_real_planner_launch"),
             (&["qwen35-9b-bf16-min.config", "qwen38-27b-bf16-min.config",
               "qwen38-27b-fp8-min.config"][..], "capture_qwen_real_planner_launch"),
             (&["mimo-v26-flash-mxfp4-min.config", "mimo-v26-flash-mxfp4-max.config",
@@ -1917,8 +1711,6 @@ fn installed_checkpoint_runners_fail_on_missing_hf_home_checkpoints_or_programs(
     let matrix = serde_json::json!({"cells": [], "retired": []});
     for missing_hf in [None, Some( std::ffi::OsString::from("") ),
         Some(temp.path().join("missing-hf").into_os_string())] {
-        assert!(std::panic::catch_unwind(|| run_installed_glm_exlr8_worker_budget(
-            missing_hf.clone(), None, temp.path(), &root)).is_err());
         assert!(std::panic::catch_unwind(|| run_installed_example_deployments(
             missing_hf.clone(), None, temp.path(), &root)).is_err());
         assert!(std::panic::catch_unwind(|| run_installed_release_matrix_recipes(
@@ -1926,8 +1718,6 @@ fn installed_checkpoint_runners_fail_on_missing_hf_home_checkpoints_or_programs(
     }
     let hf_home = temp.path().join("hf");
     std::fs::create_dir_all(&hf_home).unwrap();
-    assert!(std::panic::catch_unwind(|| run_installed_glm_exlr8_worker_budget(
-        Some(hf_home.clone().into_os_string()), None, temp.path(), &root)).is_err());
     assert!(std::panic::catch_unwind(|| run_installed_example_deployments(
         Some(hf_home.clone().into_os_string()), None, temp.path(), &root)).is_err());
     assert!(std::panic::catch_unwind(|| run_installed_release_matrix_recipes(

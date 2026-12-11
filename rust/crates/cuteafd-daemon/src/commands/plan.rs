@@ -1052,12 +1052,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
     let dense_qwen_public_i4mr = family == "qwen3_5"
         && effective_rtx == 1
         && set.gqa == Some(cuteafd_core::GqaKvFormat::uniform(KvPrecision::I4mr));
-    #[cfg(feature = "bms-rht128-candidate")]
-    let candidate_minimax_i4mr = family == "minimax_m3"
-        && set.gqa == Some(cuteafd_core::GqaKvFormat::uniform(KvPrecision::I4mr));
-    #[cfg(not(feature = "bms-rht128-candidate"))]
-    let candidate_minimax_i4mr = false;
-    let p3d_set = if dense_qwen_public_i4mr || candidate_minimax_i4mr {
+    let p3d_set = if dense_qwen_public_i4mr {
         cuteafd_core::KvFormatSet { gqa: None, ..set }
     } else {
         set
@@ -1156,10 +1151,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 }
             }
             "mimo_v2" => {
-                #[cfg(feature = "bms-rht128-candidate")]
                 let full = set.mimo_full(kv.mimo.full)?;
-                #[cfg(not(feature = "bms-rht128-candidate"))]
-                let full = set.mimo_full_unrotated_bms(kv.mimo.full)?;
                 kv.mimo = cuteafd_loader::families::mimo_v2::MimoKvFormats {
                     full,
                     sliding: set.mimo_swa(kv.mimo.sliding.legacy().context("MiMo settings default is not legacy")?)?.into(),
@@ -1572,6 +1564,18 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         if let Some(rows) = args.decode_rows.as_option().filter(|&rows| rows > 64) {
             anyhow::bail!("unsupported --decode-rows={rows} for qwen3_5 (supported up to 64)");
         }
+    }
+    if family == "minimax_m3" {
+        crate::families::minimax_m3::validate_bms_decode_rows(
+            args.kv.minimax,
+            args.decode_rows.as_option(),
+        )?;
+    }
+    if family == "mimo_v2" {
+        crate::families::mimo_v2::validate_bms_decode_rows(
+            args.kv.mimo.full,
+            args.decode_rows.as_option(),
+        )?;
     }
     if args.resolve_settings_only && matches!(family, "hy4_flash" | "hy4") {
         family_config = cuteafd_loader::plan::checkpoint::CheckpointView::select_config(
@@ -3481,26 +3485,20 @@ mod tests {
             for value in ["fp8", "fp8:bf16"] { assert_eq!(resolved_kv(family, &[("MLA_KV_CACHE", value)]).unwrap().mla, Mla::Fp8); }
         }
         resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "fp8")]).unwrap();
-        // MiniMax resolves its unrotated BMS pages (#416); the launcher's P3-D check runs this resolver.
-        for (value, bms) in [("i4m", cuteafd_core::GqaBmsKvLayout::I4m), ("i8:i4m", cuteafd_core::GqaBmsKvLayout::I8I4m)] {
+        // MiniMax resolves unrotated BMS pages (#416) and Wave 2 opt-in rotated i4mr (#493);
+        // MiMo resolves unrotated BMS pages and Wave 2 V-only rotated i8:i4mr (#493).
+        for (value, bms) in [
+            ("i4m", cuteafd_core::GqaBmsKvLayout::I4m),
+            ("i8:i4m", cuteafd_core::GqaBmsKvLayout::I8I4m),
+            ("i4mr", cuteafd_core::GqaBmsKvLayout::I4mr),
+            ("i4mr:i4mr", cuteafd_core::GqaBmsKvLayout::I4mr),
+        ] {
             assert_eq!(resolved_kv("minimax_m3", &[("GQA_KV_CACHE", value)]).unwrap().minimax.bms(), Some(bms), "{value}");
         }
-        #[cfg(not(feature = "bms-rht128-candidate"))]
-        {
-            assert!(resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i4mr")]).is_err());
-            assert!(resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8:i4mr")]).is_err());
-        }
-        #[cfg(feature = "bms-rht128-candidate")]
-        {
-            assert_eq!(
-                resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i4mr")]).unwrap().minimax.bms(),
-                Some(cuteafd_core::GqaBmsKvLayout::I4mr),
-            );
-            assert_eq!(
-                resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8:i4mr")]).unwrap().mimo.full.bms_layout(),
-                Some(cuteafd_core::GqaBmsKvLayout::I8I4mr),
-            );
-        }
+        assert_eq!(
+            resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8:i4mr")]).unwrap().mimo.full.bms_layout(),
+            Some(cuteafd_core::GqaBmsKvLayout::I8I4mr),
+        );
         assert!(resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i8:i4mr")]).is_err());
         assert!(resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i4mr")]).is_err());
         assert_eq!(resolved_kv("mistral_large4", &[("DRAFT_KV_CACHE", "fp8")]).unwrap().ml4_draft, Mla::Fp8);
@@ -7698,28 +7696,15 @@ mod tests {
             resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i8:i4mr"), ("RTX_GPUS", "1")]).unwrap_err(),
             "minimax_m3 i8:i4mr",
         );
-        #[cfg(not(feature = "bms-rht128-candidate"))]
-        {
-            assert_needs_bms_rollout(
-                resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1")]).unwrap_err(),
-                "minimax_m3 i4mr",
-            );
-            assert_needs_bms_rollout(
-                resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8:i4mr"), ("RTX_GPUS", "1")]).unwrap_err(),
-                "mimo_v2 i8:i4mr",
-            );
-        }
-        #[cfg(feature = "bms-rht128-candidate")]
-        {
-            assert_eq!(
-                resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1")]).unwrap().minimax.bms(),
-                Some(cuteafd_core::GqaBmsKvLayout::I4mr),
-            );
-            assert_eq!(
-                resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8:i4mr"), ("RTX_GPUS", "1")]).unwrap().mimo.full,
-                cuteafd_core::MimoServingKvLayout::Bms(cuteafd_core::GqaBmsKvLayout::I8I4mr),
-            );
-        }
+        // Wave 2 (#493): MiniMax-M3 i4mr and MiMo-V2 V-only i8:i4mr resolve publicly in default builds.
+        assert_eq!(
+            resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1")]).unwrap().minimax.bms(),
+            Some(cuteafd_core::GqaBmsKvLayout::I4mr),
+        );
+        assert_eq!(
+            resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8:i4mr"), ("RTX_GPUS", "1")]).unwrap().mimo.full,
+            cuteafd_core::MimoServingKvLayout::Bms(cuteafd_core::GqaBmsKvLayout::I8I4mr),
+        );
         for family in ["muse_spark", "step5", "ergo"] {
             for rotated in ["i4mr", "i8:i4mr"] {
                 assert!(
@@ -7859,6 +7844,196 @@ mod tests {
             let rows_err = run_cli(&["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "DECODE_ROWS=128"]).unwrap_err();
             assert!(format!("{rows_err:#}").contains("supported up to 64"), "{label}: {rows_err:#}");
         }
+    }
+
+    #[test]
+    fn wave2_minimax_i4mr_and_mimo_i8_i4mr_public_optin_and_fail_closed_gates() {
+        use clap::{CommandFactory, FromArgMatches};
+        use cuteafd_core::{
+            GqaBmsKvLayout, GqaPlaneKvLayout, GqaRowServingLayout, KvFormatError, MimoKvLayout,
+            MimoServingKvLayout,
+        };
+        use cuteafd_ffi::minimax_m3::KvLayout as MiniMaxKv;
+
+        // 1. All 8-bit defaults stay 100% unchanged when GQA_KV_CACHE is unset.
+        let minimax_default = resolved_kv("minimax_m3", &[]).unwrap();
+        assert_eq!(minimax_default.minimax, MiniMaxKv::Fp8);
+        assert_eq!(minimax_default.minimax_draft, GqaPlaneKvLayout::Bf16);
+        let mimo_default = resolved_kv("mimo_v2", &[]).unwrap();
+        assert_eq!(mimo_default.mimo.full, MimoServingKvLayout::Legacy(MimoKvLayout::I8));
+        assert_eq!(mimo_default.mimo.sliding, MimoServingKvLayout::Legacy(MimoKvLayout::I8));
+        assert_eq!(resolved_kv("qwen3_5", &[]).unwrap().dense_qwen, GqaRowServingLayout::I8);
+        assert_eq!(resolved_kv("qwen4", &[]).unwrap().qwen, GqaRowServingLayout::Fp8);
+        assert_eq!(resolved_kv("qwen4_moe", &[]).unwrap().qwen, GqaRowServingLayout::Fp8);
+        assert_eq!(resolved_kv("lfm3", &[]).unwrap().lfm3.full, GqaRowServingLayout::Fp8);
+
+        // 2. MiniMax-M3 opt-in i4mr / i4mr:i4mr resolve publicly across 1x and 2x RTX;
+        //    MiMo-V2 opt-in V-only i8:i4mr resolves publicly across 1x and 2x RTX.
+        for rtx in ["1", "2"] {
+            for value in ["i4mr", "i4mr:i4mr"] {
+                assert_eq!(
+                    resolved_kv("minimax_m3", &[("GQA_KV_CACHE", value), ("RTX_GPUS", rtx)]).unwrap().minimax,
+                    MiniMaxKv::Bms(GqaBmsKvLayout::I4mr),
+                    "minimax_m3 rtx={rtx} {value}",
+                );
+            }
+            assert_eq!(
+                resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8:i4mr"), ("RTX_GPUS", rtx)]).unwrap().mimo.full,
+                MimoServingKvLayout::Bms(GqaBmsKvLayout::I8I4mr),
+                "mimo_v2 rtx={rtx} i8:i4mr",
+            );
+        }
+
+        // 3. End-to-end `--resolve-settings-only` for MiniMax-M3, MiMo-V2 Flash, and MiMo-V2 Pro.
+        let make_snapshot = |cfg: serde_json::Value| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("config.json"), cfg.to_string()).unwrap();
+            dir
+        };
+        let minimax_dir = make_snapshot(serde_json::json!({
+            "model_type": "minimax_m3_vl",
+            "architectures": ["MiniMaxM3SparseForConditionalGeneration"],
+        }));
+        let mimo_flash_dir = make_snapshot(serde_json::json!({
+            "model_type": "mimo_v2_flash",
+            "architectures": ["MiMoV2FlashForCausalLM"],
+        }));
+        let mimo_pro_dir = make_snapshot(serde_json::json!({
+            "model_type": "mimo_v2",
+            "architectures": ["MiMoV2ForCausalLM"],
+        }));
+
+        let run_settings_only = |snapshot: &std::path::Path, extra: &[&str], cfg_lines: &[&str]| -> Result<()> {
+            let cfg_dir = (!cfg_lines.is_empty()).then(|| {
+                let tmp = tempfile::tempdir().unwrap();
+                std::fs::write(tmp.path().join("launch.config"), cfg_lines.join("\n") + "\n").unwrap();
+                tmp
+            });
+            let mut argv = vec![
+                "cuteafd".to_string(), "plan".to_string(),
+                snapshot.to_str().unwrap().to_string(),
+                "--resolve-settings-only".to_string(),
+            ];
+            if let Some(ref d) = cfg_dir {
+                argv.push("--config".into());
+                argv.push(d.path().join("launch.config").to_str().unwrap().into());
+            }
+            argv.extend(extra.iter().map(|s| (*s).to_string()));
+            let matches = crate::cli::Cli::command().try_get_matches_from(&argv).map_err(anyhow::Error::from)?;
+            let cli = <crate::cli::Cli as clap::FromArgMatches>::from_arg_matches(&matches).map_err(anyhow::Error::from)?;
+            let crate::cli::Commands::Plan(mut plan_args) = cli.command else { panic!("plan") };
+            plan_args.explicit_settings = crate::cli::explicit_settings(matches.subcommand().unwrap().1);
+            run_plan_with_host(plan_args)
+        };
+
+        // MiniMax-M3 i4mr passes settings-only preflight with DECODE_ROWS<=64 and SPECULATOR=off|dspark.
+        for cfg in [
+            &["GQA_KV_CACHE=i4mr", "DECODE_ROWS=64"][..],
+            &["GQA_KV_CACHE=i4mr:i4mr", "RTX_GPUS=2", "DECODE_ROWS=64"][..],
+        ] {
+            run_settings_only(minimax_dir.path(), &["--speculator", "off"], cfg)
+                .unwrap_or_else(|e| panic!("minimax {cfg:?}: {e:#}"));
+            run_settings_only(minimax_dir.path(), &["--speculator", "dspark"], cfg)
+                .unwrap_or_else(|e| panic!("minimax dspark {cfg:?}: {e:#}"));
+        }
+        // MiniMax-M3 i4mr refuses DECODE_ROWS > 64, i8:i4mr, and DRAFT_KV_CACHE=i4m|i4mr;
+        // non-BMS fp8 still allows DECODE_ROWS=128.
+        for rows in ["65", "128"] {
+            let wide_minimax = run_settings_only(
+                minimax_dir.path(),
+                &["--speculator", "off"],
+                &["GQA_KV_CACHE=i4mr", &format!("DECODE_ROWS={rows}")],
+            ).unwrap_err();
+            assert_eq!(
+                wide_minimax.downcast_ref::<cuteafd_core::BmsError>(),
+                Some(&cuteafd_core::BmsError::DecodeRows(rows.parse().unwrap())),
+                "{wide_minimax:#}",
+            );
+            assert!(
+                format!("{wide_minimax:#}").contains(&format!("BMS KV pages need DECODE_ROWS of at most 64 (got {rows})")),
+                "{wide_minimax:#}",
+            );
+        }
+        run_settings_only(
+            minimax_dir.path(),
+            &["--speculator", "dspark"],
+            &["GQA_KV_CACHE=fp8", "DECODE_ROWS=128", "CONCURRENCY=16"],
+        ).unwrap();
+        let bad_minimax_split = run_settings_only(
+            minimax_dir.path(),
+            &["--speculator", "off"],
+            &["GQA_KV_CACHE=i8:i4mr"],
+        ).unwrap_err();
+        assert!(
+            bad_minimax_split.chain().any(|c| matches!(c.downcast_ref::<KvFormatError>(), Some(KvFormatError::NeedsBmsRollout { .. }))),
+            "minimax i8:i4mr must fail closed with NeedsBmsRollout: {bad_minimax_split:#}",
+        );
+        for bad_draft in ["i4m", "i4mr"] {
+            assert!(
+                run_settings_only(minimax_dir.path(), &["--speculator", "off"], &[&format!("DRAFT_KV_CACHE={bad_draft}")]).is_err(),
+                "minimax DRAFT_KV_CACHE={bad_draft} must fail closed",
+            );
+        }
+
+        // MiMo-V2 Flash and Pro i8:i4mr pass settings-only preflight across 1x and 2x RTX.
+        for (label, dir) in [("mimo_v2_flash", &mimo_flash_dir), ("mimo_v2_pro", &mimo_pro_dir)] {
+            for rtx in ["1", "2"] {
+                run_settings_only(
+                    dir.path(),
+                    &["--speculator", "off"],
+                    &["GQA_KV_CACHE=i8:i4mr", &format!("RTX_GPUS={rtx}"), "DECODE_ROWS=64"],
+                ).unwrap_or_else(|e| panic!("{label} rtx={rtx}: {e:#}"));
+            }
+            // MiMo-V2 permanently refuses full K+V i4mr (192-dim keys), DECODE_ROWS > 64, and SWA/DRAFT BMS.
+            let bad_mimo_i4mr = run_settings_only(
+                dir.path(),
+                &["--speculator", "off"],
+                &["GQA_KV_CACHE=i4mr"],
+            ).unwrap_err();
+            assert!(
+                bad_mimo_i4mr.chain().any(|c| matches!(c.downcast_ref::<KvFormatError>(), Some(KvFormatError::Unsupported { cache: "MiMo GQA", .. })))
+                    && format!("{bad_mimo_i4mr:#}").contains("192-dim keys"),
+                "{label} i4mr must fail closed as Unsupported: {bad_mimo_i4mr:#}",
+            );
+            for rows in ["65", "128"] {
+                let wide_mimo = run_settings_only(
+                    dir.path(),
+                    &["--speculator", "off"],
+                    &["GQA_KV_CACHE=i8:i4mr", &format!("DECODE_ROWS={rows}")],
+                ).unwrap_err();
+                assert_eq!(
+                    wide_mimo.downcast_ref::<cuteafd_core::BmsError>(),
+                    Some(&cuteafd_core::BmsError::DecodeRows(rows.parse().unwrap())),
+                    "{label} DECODE_ROWS={rows}: {wide_mimo:#}",
+                );
+                assert!(
+                    format!("{wide_mimo:#}").contains(&format!("BMS KV pages need DECODE_ROWS of at most 64 (got {rows})")),
+                    "{label} DECODE_ROWS={rows}: {wide_mimo:#}",
+                );
+            }
+            for key in ["SWA_KV_CACHE", "DRAFT_KV_CACHE"] {
+                for bad in ["i4m", "i4mr"] {
+                    assert!(
+                        run_settings_only(dir.path(), &["--speculator", "off"], &[&format!("{key}={bad}")]).is_err(),
+                        "{label} {key}={bad} must fail closed",
+                    );
+                }
+            }
+        }
+
+        // 4. Unverified families stay strictly fail-closed in default builds.
+        for family in ["qwen4", "qwen4_moe", "lfm3", "inkling2", "inkling2_mini", "muse_spark", "step5", "ergo"] {
+            for rotated in ["i4mr", "i8:i4mr"] {
+                assert!(
+                    resolved_kv(family, &[("GQA_KV_CACHE", rotated), ("RTX_GPUS", "1")]).is_err(),
+                    "{family} {rotated} must stay fail-closed",
+                );
+            }
+        }
+        assert!(
+            resolved_kv("qwen3_5", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "2")]).is_err(),
+            "2x RTX dense qwen3_5 i4mr must stay fail-closed",
+        );
     }
 
     #[test]

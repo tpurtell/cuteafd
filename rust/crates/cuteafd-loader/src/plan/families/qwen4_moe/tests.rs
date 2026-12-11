@@ -1,7 +1,7 @@
 use super::*;
 use crate::plan::format::QuantOperand;
 
-/// The official config.json at 7e689cc8: text configuration plus its vision and quantization sections.
+/// The official config.json at 96ea0a85: text configuration plus its vision and quantization sections.
 fn official() -> serde_json::Value {
     let mut config: serde_json::Value =
         serde_json::from_str(include_str!("../../../../tests/fixtures/qwen4_moe_text_config.json")).unwrap();

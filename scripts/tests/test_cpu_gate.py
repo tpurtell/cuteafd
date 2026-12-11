@@ -1114,7 +1114,7 @@ def test_the_package_list_keeps_a_nameless_package(tmp_path):
 @pytest.mark.parametrize('nextest', [False, True])
 def test_missing_installed_programs_manifest_surfaces_in_receipt_error(tmp_path, monkeypatch, nextest):
     (tmp_path / 'logs').mkdir()
-    test_id = 'shared::experts::rtx::local_physical_tests::installed_glm_local_physical_equals_serving'
+    test_id = 'families::kimi_k3::device::packing_inventory_tests::installed_kimi_programs_equal_runtime_required_packing_inventory'
     reason = f'required installed PROGRAMS.json missing: {tmp_path}/placement-inputs/current/share/PROGRAMS.json'
     failed = f'test {test_id} ... FAILED\nError: {reason}\ntest result: FAILED. 8 passed; 1 failed; 0 ignored\n'
     _fake(monkeypatch, [(0, BUILD_OK), (101, failed),
@@ -2608,6 +2608,7 @@ def test_slow_prebuild_failure_fails_phase_a_without_acquiring_cpu_gate_lease(tm
 @pytest.mark.parametrize('flags, expected', [
     ({}, (True, True, True, False)),
     ({'scripts': 'scripts/tests'}, (False, True, True, False)),
+    ({'scripts': 'python/tests'}, (False, True, False, False)),
     ({'scripts': 'scripts/tests/test_cpu_gate.py'}, (False, True, False, False)),
     ({'scripts': 'scripts/tests/test_cpu_gate.py::test_cargo_passes_only_with_parsed_tests_and_no_failures'},
      (False, True, False, False)),
@@ -2963,3 +2964,56 @@ def test_mcq_present_base_refuses_changed_tracked_inputs(tmp_path, changed):
     result = gate.mcq(source, tmp_path, ARGS, {}, legacy_base_head=pin)
     assert result['status'] == 'failed' and 'could not verify MCQ inputs' in result['error']
     assert path.read_text() == '# changed tracked input\n'
+
+
+def test_scripts_suite_includes_python_tests_when_unfocused_and_pins_rootdir(tmp_path, monkeypatch):
+    source = tmp_path / 'source'
+    (source / 'scripts/tests').mkdir(parents=True)
+    (source / 'python/tests').mkdir(parents=True)
+    root = tmp_path / 'gate'
+    (root / 'logs').mkdir(parents=True)
+    (root / 'tmp').mkdir(parents=True)
+    calls = _fake(monkeypatch, [
+        (0, '20 passed in 1.00s\n'),
+        (0, '10 passed in 1.00s\n'),
+        (0, '5 passed in 1.00s\n'),
+    ])
+    env = {'TMPDIR': str(root / 'tmp')}
+
+    # Unfocused --scripts runs both scripts/tests and python/tests with --rootdir .
+    full_args = SimpleNamespace(**vars(ARGS), pytest_target=gate.DEFAULT_PYTEST_TARGET, mcq=True)
+    res_full = gate.scripts(source, root, full_args, dict(env))
+    assert res_full['status'] == 'pass' and res_full['passed'] == 20
+    assert calls[0][calls[0].index('--rootdir') + 1] == '.'
+    assert calls[0][-2:] == ['scripts/tests', 'python/tests']
+
+    # Focused --scripts python/tests runs only python/tests and still pins --rootdir .
+    focused_args = SimpleNamespace(**vars(ARGS), pytest_target='python/tests', mcq=False)
+    res_focused = gate.scripts(source, root, focused_args, dict(env))
+    assert res_focused['status'] == 'pass' and res_focused['passed'] == 10
+    assert calls[1][calls[1].index('--rootdir') + 1] == '.'
+    assert calls[1][-1] == 'python/tests' and 'scripts/tests' not in calls[1]
+
+    # A minimal checkout without python/tests runs scripts/tests cleanly.
+    minimal = tmp_path / 'minimal'
+    (minimal / 'scripts/tests').mkdir(parents=True)
+    res_minimal = gate.scripts(minimal, root, full_args, dict(env))
+    assert res_minimal['status'] == 'pass' and res_minimal['passed'] == 5
+    assert calls[2][-1] == 'scripts/tests' and 'python/tests' not in calls[2]
+
+
+def test_pytest_ids_collects_python_tests_with_repo_rootdir(tmp_path, monkeypatch):
+    """Failing python/tests nodes stay repo-relative (not stripped by python/pyproject.toml)."""
+    root = tmp_path / 'gate'
+    (root / 'logs').mkdir(parents=True)
+    (root / 'tmp').mkdir(parents=True)
+    target_id = 'python/tests/test_exl3_bridge_grid.py::Exl3BridgeGridTests::test_invalid_export_grid_rejected'
+    env = {'TMPDIR': str(root / 'tmp')}
+    ids, cases, certain = gate.pytest_ids(
+        ROOT, root, ARGS, env, Path(sys.executable), [target_id], suite='scripts',
+    )
+    assert certain is True
+    assert ids == [target_id]
+    assert target_id in cases
+    names = gate.privacy.SourceNames([ROOT], cases=cases)
+    assert names.identifier(target_id) == target_id

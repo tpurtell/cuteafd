@@ -306,12 +306,6 @@ impl KvFormatSet {
         self.gqa.map_or(Ok(default), MimoServingKvLayout::full)
     }
 
-    /// Resolve MiMo's full-attention KV format while keeping rotated BMS (`i8:i4mr`) fail-closed
-    /// with [`KvFormatError::NeedsBmsRollout`] until physical qualification clears.
-    pub fn mimo_full_unrotated_bms(&self, default: MimoServingKvLayout) -> Result<MimoServingKvLayout, KvFormatError> {
-        self.gqa.map_or(Ok(default), MimoServingKvLayout::full_unrotated_bms)
-    }
-
     /// The drafter's GQA planar cache (`draft_kv.cuh` / block dSpark / DFlash2).
     pub fn draft_gqa_planes(&self, default: GqaPlaneKvLayout) -> Result<GqaPlaneKvLayout, KvFormatError> {
         self.draft.map_or(Ok(default), |p| GqaPlaneKvLayout::resolve(GqaKvFormat::uniform(p)))
@@ -890,14 +884,17 @@ pub fn require_p3d_row_serving(family: &str, target: GqaRowServingLayout, slidin
 pub fn require_p3d_kv_serving(family: &str, set: &KvFormatSet, draft: Option<&str>) -> Result<(), KvFormatError> {
     use KvPrecision::*;
     let inkling = matches!(family, "inkling2" | "inkling2_mini");
-    // Qwen4, dense Qwen (#412) and MiniMax (#416) resolve the unrotated BMS pages (i4m, i8:i4m);
-    // their installed-program checks refuse a launch until the BMS kernels are exported.
+    // Qwen4, dense Qwen (#412), Inkling Mini, and MiniMax (#416) resolve unrotated BMS pages
+    // (i4m, i8:i4m); MiniMax additionally serves opt-in rotated i4mr (#493 Wave 2; i8:i4mr stays
+    // refused). Installed-program checks refuse a launch until the BMS kernels are exported.
     let bms_unrotated = matches!(family, "qwen4" | "qwen4_moe" | "qwen3_5" | "minimax_m3" | "inkling2_mini");
     if !(inkling || bms_unrotated) {
         return Ok(());
     }
     if let Some(global) = set.gqa {
-        if bms_unrotated {
+        if family == "minimax_m3" && global == GqaKvFormat::uniform(I4mr) {
+            GqaRowServingLayout::resolve_with_bms(global)?;
+        } else if bms_unrotated {
             GqaRowServingLayout::resolve_unrotated_bms(global)?;
         } else {
             GqaRowServingLayout::resolve(global)?;
@@ -1507,22 +1504,6 @@ impl MimoServingKvLayout {
         }
     }
 
-    /// Public full-attention selector: admits unrotated BMS (`i4m`, `i8:i4m`) and legacy/K1
-    /// formats, refuses `i8:i4mr` with [`KvFormatError::NeedsBmsRollout`] until physical
-    /// qualification clears, and keeps `i4mr` permanently [`KvFormatError::Unsupported`].
-    pub fn full_unrotated_bms(format: GqaKvFormat) -> Result<Self, KvFormatError> {
-        let layout = Self::full(format)?;
-        if let Self::Bms(bms) = layout {
-            if bms.rotated() {
-                return Err(KvFormatError::NeedsBmsRollout {
-                    cache: "MiMo GQA",
-                    choice: bms.label().into(),
-                });
-            }
-        }
-        Ok(layout)
-    }
-
     /// The BMS choice of a BMS page format.
     pub const fn bms_layout(self) -> Option<GqaBmsKvLayout> {
         match self { Self::Bms(layout) => Some(layout), Self::Legacy(_) | Self::Integer(_) => None }
@@ -1909,16 +1890,18 @@ mod tests {
         let refused = full("i4mr").unwrap_err();
         assert!(matches!(&refused, KvFormatError::Unsupported { cache: "MiMo GQA", choice, .. } if choice == "i4mr"));
         assert!(refused.to_string().contains("192-dim keys"), "{refused}");
-        // Public unrotated-BMS resolver keeps `i8:i4mr` gated behind rollout while keeping `i4mr` permanently unsupported.
+        // Public MiMo full-attention resolver admits unrotated BMS (`i4m`, `i8:i4m`) and V-only
+        // rotated `i8:i4mr` (#493 Wave 2), keeps default `i8` unchanged, and keeps `i4mr` permanently unsupported.
         let full_public = |value: &str| KvFormatSet { gqa: Some(value.parse().unwrap()), ..Default::default() }
-            .mimo_full_unrotated_bms(MimoKvLayout::I8.into());
-        for (value, layout) in [("i4m", GqaBmsKvLayout::I4m), ("i8:i4m", GqaBmsKvLayout::I8I4m)] {
+            .mimo_full(MimoKvLayout::I8.into());
+        assert_eq!(KvFormatSet::default().mimo_full(MimoKvLayout::I8.into()), Ok(Legacy(MimoKvLayout::I8)));
+        for (value, layout) in [
+            ("i4m", GqaBmsKvLayout::I4m),
+            ("i8:i4m", GqaBmsKvLayout::I8I4m),
+            ("i8:i4mr", GqaBmsKvLayout::I8I4mr),
+        ] {
             assert_eq!(full_public(value), Ok(Bms(layout)), "{value}");
         }
-        assert_eq!(
-            full_public("i8:i4mr"),
-            Err(KvFormatError::NeedsBmsRollout { cache: "MiMo GQA", choice: "i8:i4mr".into() })
-        );
         assert!(matches!(
             full_public("i4mr"),
             Err(KvFormatError::Unsupported { cache: "MiMo GQA", choice, .. }) if choice == "i4mr"
@@ -2162,8 +2145,9 @@ mod tests {
             assert!(refused(value.parse::<GqaRowServingLayout>().map(|_| ())), "{value}");
             assert!(refused(value.parse::<GqaPlaneServingLayout>().map(|_| ())), "{value}");
             assert!(refused(require_p3d_kv_serving("inkling2", &set, None)), "inkling2 {value}");
-            // Qwen4, dense Qwen (#412) and MiniMax (#416) resolve unrotated BMS (i4m, i8:i4m); their installed-program
-            // checks refuse a launch until the BMS kernels are exported, while rotated values remain refused.
+            // Qwen4, dense Qwen (#412), Inkling Mini, and MiniMax (#416) resolve unrotated BMS
+            // (i4m, i8:i4m), and MiniMax also resolves opt-in rotated i4mr (#493 Wave 2); all
+            // other rotated values remain refused fail-closed with NeedsBmsRollout.
             let rotated = value
                 .parse::<GqaKvFormat>()
                 .ok()
@@ -2172,8 +2156,12 @@ mod tests {
                 .is_some_and(GqaBmsKvLayout::rotated);
             for family in ["qwen4", "qwen4_moe", "qwen3_5", "minimax_m3", "inkling2_mini"] {
                 if rotated {
-                    assert!(refused(require_p3d_kv_serving(family, &set, None)), "{family} {value}");
                     assert!(refused(GqaRowServingLayout::parse_unrotated_bms(value).map(|_| ())), "{value}");
+                    if family == "minimax_m3" && value == "i4mr" {
+                        assert_eq!(require_p3d_kv_serving(family, &set, None), Ok(()), "{family} {value}");
+                    } else {
+                        assert!(refused(require_p3d_kv_serving(family, &set, None)), "{family} {value}");
+                    }
                 } else {
                     assert_eq!(require_p3d_kv_serving(family, &set, None), Ok(()), "{family} {value}");
                     assert_eq!(GqaRowServingLayout::parse_unrotated_bms(value),

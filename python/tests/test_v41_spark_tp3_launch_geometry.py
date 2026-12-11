@@ -26,12 +26,14 @@ CMAKE_TP = ROOT / "native" / "cmake" / "families" / "deepseek_v41" / "v41_spark_
 if str(TOOLS) not in sys.path:
     sys.path[:0] = [str(TOOLS / d) for d in ("lib", "aot", "bench", "hf", "qualify/deepseek_v4", "qualify/deepseek_v41", "qualify/glm5_flash")]
 
+import v41_capacities  # noqa: E402
 import v41_spark_tp3_launch_geometry as geometry  # noqa: E402
+from spark_packages import native_spark_artifacts  # noqa: E402
 
-CAPACITIES = (1, 16, 80, 256, 1024, 4096)
-# The reviewed default width map is the CMake cache default, not a production
-# constant: the module deliberately carries no second copy of it.
-CMAKE_DEFAULT_WIDTHS = {1: 64, 16: 64, 80: 64, 256: 192, 1024: 192, 4096: 192}
+CAPACITIES = v41_capacities.spark_target_capacities("spark_tp3")
+# The reviewed default width map is derived in CMake from CUTEAFD_V41_TARGET_ROWS
+# (width 192 at every target capacity), not carried as a second copy in production.
+CMAKE_DEFAULT_WIDTHS = {cap: 192 for cap in CAPACITIES}
 
 # Pinned-source tripwires for the constants this module asserts. Kept in the test
 # so production has one authority (the pinned kernel) and no duplicated prose.
@@ -60,7 +62,7 @@ PINNED_ANCHORS = {
         "assert width in (64, 128, 192)"),
     "spark_tp3.geometry": (
         "cuteafd", "python/tools/aot/export_b12x_slices_aot.py",
-        '"spark_tp3": (384, 768, 768, 6)'),
+        "ROLE_GEOMETRY.update({artifact.name: (384, artifact.logical, artifact.stored, 6)"),
 }
 
 LIVE_QUANTITY_KEYS = frozenset(
@@ -165,22 +167,39 @@ def test_pinned_source_anchors_still_hold() -> None:
         assert text in path.read_text(encoding="utf-8"), (
             f"{name}: {relative} no longer contains {text!r}; re-derive the "
             "launch-geometry identity")
+    tp3 = native_spark_artifacts()[3][0]
+    assert (tp3.name, 384, tp3.logical, tp3.stored, 6) == ("spark_tp3", 384, 768, 768, 6)
     atom = re.search(r"m(\d+)n(\d+)k(\d+)", PINNED_ANCHORS["fc1.mma_atom_mnk"][2])
     assert tuple(int(part) for part in atom.groups()) == geometry.FC1_MMA_ATOM_MNK
     assert geometry.HIDDEN_ELEMENTS // geometry.K_STAGE_ELEMENTS == 40
     assert f"block=({geometry.BLOCK_THREADS}," in PINNED_ANCHORS["grid.block_threads"][2]
 
 
-def test_cmake_default_width_map_matches_the_reviewed_widths() -> None:
-    match = re.search(
-        r'set\(CUTEAFD_V41_SPARK_TP3_SLICE_WIDTH "([^"]+)"',
-        CMAKE_TP.read_text(encoding="utf-8"))
-    assert match is not None
-    parsed = {}
-    for pair in match[1].split(","):
-        capacity, width = pair.split(":")
-        parsed[int(capacity)] = int(width)
-    assert parsed == CMAKE_DEFAULT_WIDTHS
+def test_cmake_default_width_map_matches_the_reviewed_widths(tmp_path) -> None:
+    import shutil
+    import subprocess
+
+    tp = CMAKE_TP.read_text(encoding="utf-8")
+    assert 'list(APPEND default_width_map "${rows}:192")' in tp
+    assert "foreach(world 2 3 6 8)" in tp
+    assert 'set(width_var "CUTEAFD_V41_SPARK_TP${world}_SLICE_WIDTH")' in tp
+    assert "if(DEFINED ${width_var}_OVERRIDE)" in tp
+    if shutil.which("cmake") is not None:
+        block = tp.split("set(default_width_map)", 1)[1].split("foreach(tp IN LISTS", 1)[0]
+        rows = " ".join(str(cap) for cap in CAPACITIES)
+        script = tmp_path / "tp3_widths.cmake"
+        script.write_text(
+            f"set(CUTEAFD_V41_TARGET_ROWS {rows})\n"
+            f"set(CUTEAFD_V41_SPARK_WIDE_EXPERT_ROWS {rows})\n"
+            f"set(default_width_map){block}"
+            'message(STATUS "TP3_WIDTH=${CUTEAFD_V41_SPARK_TP3_SLICE_WIDTH}")\n',
+            encoding="utf-8",
+        )
+        result = subprocess.run(["cmake", "-P", str(script)], capture_output=True, text=True, check=True)
+        match = re.search(r"TP3_WIDTH=([^\s]+)", result.stdout)
+        assert match is not None, result.stdout
+        parsed = {int(c): int(w) for c, w in (pair.split(":") for pair in match[1].split(","))}
+        assert parsed == CMAKE_DEFAULT_WIDTHS
     # Production must not carry a second copy of the policy.
     assert "DEFAULT_TP3_WIDTH_MAP" not in GEOMETRY.read_text(encoding="utf-8")
 

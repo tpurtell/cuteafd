@@ -136,6 +136,7 @@ pub(super) fn resolve_serving_capacity(engine_args: &mut super::EngineArgs, max_
 }
 
 pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
+    super::validate_bms_decode_rows(args.engine.kv_cache, args.engine.decode_rows.as_option())?;
     {
         cuteafd_bench::context::set_resolved("prefill-scoring", "streamed");
     }
@@ -1846,5 +1847,29 @@ mod bms_clamp_tests {
         assert!(pieces < replay.find("engine.verify_media_device(").unwrap() && launch < seal);
         let scoring = source.split_once("let scored = probe::score(").unwrap().1.split_once("match scored").unwrap().0;
         assert!(scoring.contains("true, engine.bms_pages(), &mut placement"), "BMS scoring steps end at page ends");
+    }
+
+    #[test]
+    fn direct_serve_mimo_refuses_bms_decode_rows_above_64_before_loading() {
+        use clap::Parser;
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for (rows_str, rows) in [("65", 65usize), ("128", 128usize)] {
+            for extra in [
+                &["--gqa-kv-cache", "i8:i4mr", "--decode-rows", rows_str][..],
+                &["--gqa-kv-cache", "i8:i4mr", "--decode-rows", rows_str, "--max-sequences", "16"],
+                &["--gqa-kv-cache", "i8:i4mr", "--decode-rows", rows_str, "--split-device", "1"],
+            ] {
+                let argv = ["cuteafd", "serve-mimo", "--snapshot", "/missing/mimo", "--native-lib", "/missing/native.so"]
+                    .into_iter().chain(extra.iter().copied());
+                let crate::cli::Commands::ServeMimo(serve_args) = crate::cli::Cli::try_parse_from(argv).unwrap().command
+                    else { unreachable!() };
+                let err = runtime.block_on(super::run_serve(serve_args)).unwrap_err();
+                assert_eq!(
+                    err.downcast_ref::<cuteafd_core::BmsError>(),
+                    Some(&cuteafd_core::BmsError::DecodeRows(rows)),
+                    "serve-mimo({extra:?}): {err:#}",
+                );
+            }
+        }
     }
 }

@@ -708,22 +708,16 @@ mod tests {
                 }).collect(),
             };
 
-            // 1. Public prepare() fails closed on rotated i8:i4mr.
-            let mut public_facts = input(&cfg, &profile, &profile, ranks, 4096);
-            public_facts.kv = kv;
-            let err = public_facts.prepare().err().expect("public MiMo prepare must refuse i8:i4mr").to_string();
-            assert!(err.contains("i8:i4mr") && err.contains("BMS"), "unexpected error: {err}");
-
-            // 2. Permanent i4mr refusal even under candidate prepare_bms_candidate().
+            // 1. Permanent i4mr refusal on public prepare().
             let mut bad_i4mr = input(&cfg, &profile, &profile, ranks, 4096);
             bad_i4mr.kv.full = MimoServingKvLayout::Bms(GqaBmsKvLayout::I4mr);
-            assert!(bad_i4mr.prepare_bms_candidate().is_err(), "MiMo i4mr must stay refused everywhere");
+            assert!(bad_i4mr.prepare().is_err(), "MiMo i4mr must stay refused everywhere");
 
-            // 3. Candidate prepare_bms_candidate() admits i8:i4mr with named rht128-sign-tables,
-            //    load-only shared/rht128-upload, and zero other_bytes.
-            let mut cand_facts = input(&cfg, &profile, &profile, ranks, 4096);
-            cand_facts.kv = kv;
-            let prepared = cand_facts.prepare_bms_candidate().unwrap();
+            // 2. Public prepare() admits Wave 2 V-only i8:i4mr with named rht128-sign-tables,
+            //    load-only shared/rht128-upload, and zero other_bytes (without any candidate feature).
+            let mut public_facts = input(&cfg, &profile, &profile, ranks, 4096);
+            public_facts.kv = kv;
+            let prepared = public_facts.prepare().unwrap();
             let request = admission::production_request(
                 4096, Some(4096), Onboard::Layers(1), prepared.recipe.prefill,
                 Operation::Serving, ResidentWeights(u64::MAX), Default::default(),

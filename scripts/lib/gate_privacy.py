@@ -330,7 +330,7 @@ class SourceNames:
     """
     WORD = re.compile(r'[A-Za-z0-9_]+')
     SHAPE = re.compile(r'[A-Za-z0-9_./:=+,-]{1,400}\Z')
-    ROOTS = ('scripts/tests', 'quantization/tests', 'rust')
+    ROOTS = ('scripts/tests', 'python/tests', 'quantization/tests', 'rust')
 
     def __init__(self, sources, known=(), env=None, cases=None):
         self.sources = [Path(source) for source in sources]

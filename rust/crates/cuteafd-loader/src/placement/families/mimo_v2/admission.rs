@@ -302,27 +302,9 @@ pub struct MimoRecipe<'a> {
 
 impl<'a> ProductionInput<'a> {
     pub fn prepare(self) -> Result<PreparedMimo<'a>, Refusal> {
-        self.prepare_inner(false)
-    }
-
-    /// Private BMS candidate preparation unlocking MiMo V-only `i8:i4mr` while keeping public
-    /// [`Self::prepare`] fail-closed and keeping `i4mr` permanently refused everywhere.
-    #[cfg(any(test, feature = "bms-rht128-candidate"))]
-    #[doc(hidden)]
-    pub fn prepare_bms_candidate(self) -> Result<PreparedMimo<'a>, Refusal> {
-        self.prepare_inner(true)
-    }
-
-    fn prepare_inner(self, allow_rotated_bms: bool) -> Result<PreparedMimo<'a>, Refusal> {
         if let Some(bms) = self.kv.full.bms_layout() {
             if bms == cuteafd_core::GqaBmsKvLayout::I4mr {
                 return Err(invalid("MiMo rotated BMS i4mr is permanently unsupported (k_dim=192)"));
-            }
-            if bms.rotated() && !allow_rotated_bms {
-                return Err(invalid(cuteafd_core::KvFormatError::NeedsBmsRollout {
-                    cache: "MiMo GQA",
-                    choice: bms.label().into(),
-                }));
             }
         }
         let routed = self.experts.iter().enumerate().filter_map(|(layer, cost)| cost.map(|_| layer))

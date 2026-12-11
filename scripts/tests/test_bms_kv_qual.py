@@ -4046,7 +4046,7 @@ def test_allow_rotated_bms_opt_in_admits_i4mr_with_rht128_owner_and_keeps_i8_i4m
     with pytest.raises(ValueError, match="unsupported"):
         mod.parse_bms_formats("i4mr", q4moe)
     with pytest.raises(ValueError, match="unsupported"):
-        mod.parse_bms_formats("i4mr", mod.resolve_family_spec("minimax_m3"))
+        mod.parse_bms_formats("i4mr", mod.resolve_family_spec("lfm3"))
 
     # Opt-in accepts i4mr on still-private GQA families while keeping i8:i4mr and MLA i4mr refused.
     assert mod.parse_bms_formats("i4mr,i4m", q4moe, allow_rotated_bms=True) == ["i4mr", "i4m"]
@@ -4523,9 +4523,9 @@ def test_g8_a_pin_that_fails_its_preflight_is_never_launched():
                               "pinned launch report failed (rc=2)")
 
 
-def test_wave2_minimax_i4mr_and_mimo_i8_i4mr_allow_rotated_bms_opt_in_contract(tmp_path: Path):
-    """Wave 2 (#493): minimax_m3 `i4mr` and mimo_v2 V-only `i8:i4mr` remain fail-closed publicly,
-    unlock under `--allow-rotated-bms` with `rht128-sign-tables` required, while permanently
+def test_wave2_minimax_i4mr_and_mimo_i8_i4mr_public_optin_contract(tmp_path: Path):
+    """Wave 2 (#493): minimax_m3 `i4mr` and mimo_v2 V-only `i8:i4mr` are publicly opt-in
+    without `--allow-rotated-bms` (with `rht128-sign-tables` required), while permanently
     unsupported formats (`minimax_m3` `i8:i4mr`, `mimo_v2` `i4mr`, `muse_spark`/`step5` rotated)
     remain refused even with `--allow-rotated-bms`."""
     mod = load_module(launch_report=None)
@@ -4533,15 +4533,21 @@ def test_wave2_minimax_i4mr_and_mimo_i8_i4mr_allow_rotated_bms_opt_in_contract(t
     mimo = mod.resolve_family_spec("mimo_v2")
     muse = mod.resolve_family_spec("muse_spark")
     step5 = mod.resolve_family_spec("step5")
+    q4moe = mod.resolve_family_spec("qwen4_moe")
+    lfm3 = mod.resolve_family_spec("lfm3")
 
-    # Publicly fail-closed without --allow-rotated-bms.
-    for fmt, spec in [("i4mr", minimax), ("i8:i4mr", minimax), ("i8:i4mr", mimo), ("i4mr", mimo)]:
+    # Wave 2 public opt-in admits ONLY each family's qualified rotated format without --allow-rotated-bms.
+    assert mod.parse_bms_formats("i4mr,i4m", minimax) == ["i4mr", "i4m"]
+    assert mod.parse_bms_formats("i8:i4mr,i8:i4m", mimo) == ["i8:i4mr", "i8:i4m"]
+    # Unpromoted families and unsupported partner formats stay refused publicly.
+    for fmt, spec in [
+        ("i8:i4mr", minimax),
+        ("i4mr", mimo),
+        ("i4mr", q4moe),
+        ("i4mr", lfm3),
+    ]:
         with pytest.raises(ValueError, match="unsupported"):
             mod.parse_bms_formats(fmt, spec)
-
-    # Candidate opt-in admits ONLY each Wave 2 family's valid rotated format.
-    assert mod.parse_bms_formats("i4mr,i4m", minimax, allow_rotated_bms=True) == ["i4mr", "i4m"]
-    assert mod.parse_bms_formats("i8:i4mr,i8:i4m", mimo, allow_rotated_bms=True) == ["i8:i4mr", "i8:i4m"]
 
     # Permanently unsupported rotated formats stay refused even under --allow-rotated-bms.
     for fmt, spec in [
@@ -4574,8 +4580,8 @@ def test_wave2_minimax_i4mr_and_mimo_i8_i4mr_allow_rotated_bms_opt_in_contract(t
         [mod.RHT128_SIGN_TABLES_OWNER],
     )
 
-    # Full private candidate plans skip ONLY the actively qualified rotated format from G8
-    # refusal probes while keeping the permanently refused partner in G8 refusal checks.
+    # Public Wave 2 plans build WITHOUT --allow-rotated-bms, skipping ONLY the qualified rotated
+    # format from G8 refusal probes while keeping the permanently refused partner in G8 refusal checks.
     for fam, model_id, rot_fmt, refused_fmt, base_fmt, port in [
         ("minimax_m3", "MiniMaxAI/MiniMax-M3", "i4mr", "i8_i4mr", "fp8", 8830),
         ("mimo_v2", "XiaomiMiMo/MiMo-V2-Pro", "i8:i4mr", "i4mr", "i8", 8831),
@@ -4585,11 +4591,11 @@ def test_wave2_minimax_i4mr_and_mimo_i8_i4mr_allow_rotated_bms_opt_in_contract(t
         cfg = write_sample_config(fam_dir, model_id=model_id, port=port, spark_count=0, rtx_gpus=1)
         args = mod.build_parser().parse_args([
             "--family", fam, "--config", str(cfg), "--wip", f"agy-rht493-{fam}",
-            "--allow-rotated-bms", "--bms-format", rot_fmt, "--baseline-format", base_fmt,
+            "--bms-format", rot_fmt, "--baseline-format", base_fmt,
             "--stages", "all", "--nonce-seed", "rht493-w2", "--output-dir", str(fam_dir / "out"),
         ])
         plan = mod.build_bms_qual_plan(args, session_id="rht493-w2", env={"CUTEAFD_API_KEY": "k"}, repo_root=ROOT)
-        assert plan.allow_rotated_bms is True
+        assert plan.allow_rotated_bms is False
         refusal_ids = {chk.case_id for chk in plan.g8_refusal_checks}
         assert f"refuse_rotated_{rot_fmt.replace(':', '_')}" not in refusal_ids
         assert f"refuse_rotated_{refused_fmt}" in refusal_ids

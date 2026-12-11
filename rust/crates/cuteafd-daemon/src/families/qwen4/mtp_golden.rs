@@ -11,7 +11,10 @@ use anyhow::{ensure, Context, Result};
 use std::time::Instant;
 
 // Private #267 vendor FP8 run and its independently sealed, generated-only target rows.
-pub(super) const MOE_SNAPSHOT: &str = "7e689cc8aa1658cac9c3186dacd502852f312385";
+// The vendor ran on the previous FP8 revision. Upstream 96ea0a85 changed only mtp.* tensors
+// (headers and every other tensor byte-identical, #632) and the vendor HF class skips mtp.*,
+// so these target rows are unchanged for the current revision.
+pub(super) const MOE_SNAPSHOT: &str = "96ea0a8503cae69ab63ba4710bce595e50d2998e";
 pub(super) const MOE_REFERENCE_SHA256: &str = "05114366eb3ab5685b503cf64f8db503989f4b1ed5e49ffbbe5ea8e9550e29d2";
 
 fn sealed_bytes(path: &std::path::Path, digest: &str) -> Result<Vec<u8>> {

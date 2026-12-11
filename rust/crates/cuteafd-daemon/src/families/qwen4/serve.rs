@@ -632,7 +632,7 @@ mod launch_argv_tests {
             "--vision-peers", "192.0.2.3:19442",
             "--vision-peer-ranks", "2",
             "--encoder-plan-hash", &hash,
-            "--encoder-revision", "7e689cc8aa1658cac9c3186dacd502852f312385",
+            "--encoder-revision", "96ea0a8503cae69ab63ba4710bce595e50d2998e",
             "--media-cache-bytes", "0",
         ]).unwrap();
         let crate::cli::Commands::ServeQwen4(args) = cli.command else { panic!("expected ServeQwen4"); };

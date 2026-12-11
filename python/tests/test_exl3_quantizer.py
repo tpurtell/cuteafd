@@ -7,8 +7,9 @@ from pathlib import Path
 
 import pytest
 from safetensors import safe_open
-from safetensors.torch import save_file
-import torch
+
+torch = pytest.importorskip("torch")
+from safetensors.torch import save_file  # noqa: E402
 
 from cuteafd_runtime.exl3_quantizer import (
     ACTIVATION_CORPUS_SCHEMA,
