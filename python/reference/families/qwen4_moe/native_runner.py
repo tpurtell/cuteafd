@@ -55,6 +55,14 @@ def native_head(family,hidden,start):
     return selected
 
 
+def model_pressure(owner):
+    from .phase_trace import PhaseTrace
+    reading = PhaseTrace._psi(f"/proc/pressure/{owner}")
+    if not reading or "some" not in reading or "avg10" not in reading["some"]:
+        raise ValueError(f"missing {owner} PSI avg10")
+    return reading["some"]["avg10"]
+
+
 def available_kib():
     fields=Path("/proc/meminfo").read_text().splitlines()
     return int(next(row for row in fields if row.startswith("MemAvailable:")).split()[1])
@@ -104,6 +112,7 @@ def save_canary(golden,archive,hidden,hashes,logits):
                    "layer_hidden_sha256":hashes, "logits_sha256":sources.sha256(folder/"logits.bin"),
                    "error":str(exc)})
         raise
+    proof["router_l22_sha256"] = sources.sha256(nm.checked_file(folder, "natural-routes-l22.json"))
     write_json(folder/"replay.json",proof)
     return proof
 
@@ -137,6 +146,14 @@ def batch(family,panel,windows,golden,source,mode,trace=None):
         finally:
             family.release_outer()
     min_available=available_kib()
+    pressure_peaks = {}
+    def sample_pressure():
+        for owner, limit in (("cpu", 10), ("memory", 5)):
+            fields = model_pressure(owner)
+            pressure_peaks[owner] = max(pressure_peaks.get(owner, 0.), fields)
+            if fields > limit:
+                raise ValueError(f"native scorer {owner} PSI avg10 {fields} exceeded {limit}")
+    sample_pressure()
     finish_sparse=[]
     for index in range(state.latest["layer"]+1,family.layers):
         tick=time.monotonic()
@@ -176,11 +193,13 @@ def batch(family,panel,windows,golden,source,mode,trace=None):
         del block
         torch.cuda.empty_cache()
         min_available=min(min_available,available_kib())
+        sample_pressure()
         print(f"native {mode} block {index+1}/40 completed",flush=True)
     lm.wait_for_tensors(family,family.outer_tensors("final"),0)
     vocab,width=family.config.vocab_size,family.config.hidden_size
     lm.admit_reference_memory(torch.cuda,6*vocab*width + 4*length*vocab + family.state_bytes(length))
     head_tick=time.monotonic()
+    written_seconds = 0.0
     family.load_final()
     entries=[]
     canary=None
@@ -188,16 +207,20 @@ def batch(family,panel,windows,golden,source,mode,trace=None):
         for w in windows:
             hidden=state.load(w["id"])["hidden"]
             logits=native_head(family,hidden,w["score_from"])
+            write_tick = time.monotonic()
             if mode=="canary":
                 canary=save_canary(golden,golden/"evidence/native-archive",hidden,state.latest["checks"],logits)
             else:
                 entry=write_scored_logits(golden,w,logits)
                 write_json(golden/entry["path"]/"meta.json",entry)
                 entries.append(entry)
+            written_seconds += time.monotonic() - write_tick
             del hidden,logits
     finally:
         family.release_final()
-    return entries,canary,finish_sparse,{"head_seconds":time.monotonic()-head_tick,
+    return entries,canary,finish_sparse,{"head_seconds":time.monotonic()-head_tick, "write_seconds":written_seconds,
+              "forward_layer_seconds":sum(row["seconds"] for row in state.latest["seconds_per_layer"]),
+              "peak_sampled_psi_avg10":pressure_peaks,
               "peak_allocated_bytes":torch.cuda.max_memory_allocated(),"peak_reserved_bytes":torch.cuda.max_memory_reserved(),
               "peak_rss_bytes":resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024,
               "min_mem_available_kib":min(min_available,available_kib())},state.latest["seconds_per_layer"]
@@ -270,7 +293,14 @@ def run_locked(args,family,panel,source,gates,started):
             "score_from":1,"roles":["ctx"]*512}
     if digest(anchor["tokens"])!=nm.SHORT_TOKENS:
         raise ValueError("production anchor token bytes differ from original")
-    _,replay,_,_,_=batch(family,panel,[anchor],golden,source,"canary")
+    # A partial/failed canary is terminal. A completed one is verified on disk
+    # before a separately approved full-panel resume can use it.
+    canary_dir = golden / "native-canary"
+    if canary_dir.exists():
+        replay = contract.reopen_canary(golden)
+    else:
+        canary_dir.mkdir()
+        _,replay,_,_,_=batch(family,panel,[anchor],golden,source,"canary")
     entries,_,_,_,times=batch(family,panel,[w for w in panel["windows"] if w["id"]!=first],golden,source,"panel")
     keyed={e["id"]:e for e in [*entries,fit_entry]}
     ordered=[keyed[w["id"]] for w in panel["windows"]]

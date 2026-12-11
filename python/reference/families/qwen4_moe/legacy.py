@@ -62,6 +62,18 @@ def validate_legacy_manifest(manifest):
     return manifest
 
 
+CONTEXT_SHA256 = "f979d07664b81ce5b6c54b060d444ca2c46341998366702d4958a6420da8141b"
+
+
+def validate_hosted_context(manifest, snapshot, file_sha):
+    """Only the immutable original unscored #10520 input may seed hosted Standard-v2."""
+    from .qualification import IDENTITY
+    if (file_sha != CONTEXT_SHA256 or hashlib.sha256(canonical(manifest) + b"\n").hexdigest() != file_sha
+            or manifest.get("reference_snapshot") != IDENTITY or any(snapshot.get(k) != v for k,v in IDENTITY.items())):
+        raise ValueError("requires exact unscored first-party legacy context and native tokenizer/root")
+    return validate_legacy_manifest(manifest)
+
+
 def validate_scored_legacy(reference, identity):
     src = reference.get("source", {})
     pin = src.get("snapshot_identity", {})

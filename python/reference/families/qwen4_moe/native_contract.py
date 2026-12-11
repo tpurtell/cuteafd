@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 
 import numpy as np
-from fidelity_windows import canonical
+from fidelity_windows import validate_native_standard_panel
 
 from . import native_metrics as nm, native_sparse as sparse, sources
 from .qualification import IDENTITY, digest
@@ -46,7 +46,7 @@ def native_sources():
 def inputs(root, panel, *, approved=None, inventory=None):
     """Bind input-only identities before fit. Scored artifacts never enter this manifest."""
     from . import qualification as q, hosted_text
-    from .legacy import validate_legacy_manifest
+    from .legacy import validate_hosted_context
     golden = Path(root)/"golden"
     directory = golden/"evidence"
     path, sha = q.evidence_file(directory,"evidence-manifest.json",inventory,root=Path(root))
@@ -80,7 +80,7 @@ def inputs(root, panel, *, approved=None, inventory=None):
         raise ValueError("native runtime must match archived source")
     base = q.expected_base_source(lfs,runtime,binding)
     legacy = read("legacy-context.json")
-    validate_legacy_manifest(legacy)
+    validate_hosted_context(legacy, IDENTITY, hashes["legacy-context.json"])
     window = panel["windows"][0]
     if (len(panel["windows"])!=64 or window["id"]!="legacy" or window["tokens"]!=legacy["windows"][0]["tokens"]
             or legacy["reference_snapshot"]!=IDENTITY or window["provenance"]["sha256"]!=hashes["legacy-context.json"]):
@@ -90,11 +90,16 @@ def inputs(root, panel, *, approved=None, inventory=None):
         raise ValueError("archived true-length fixture differs from original common token prefix")
     nm.archived_arrays(directory / "native-archive")
     nm.staged_agreement(directory / "native-archive")
+    validate_native_standard_panel(panel)
     counts = q.validate_hosted_own_text(panel)
     hosted = hosted_text.validate_receipts(directory,panel,read("hosted-policy.json"),read("hosted-generation.json"))
     generation = {"hosted_policy_file_sha256":hashes["hosted-policy.json"],
                   "hosted_receipts_sha256":hashes["hosted-generation.json"],**hosted}
-    source = {**base,**native_sources(),**generation,"legacy_context_sha256":hashes["legacy-context.json"],
+    versions = native_sources()
+    base["cast_ledger_sha256"] = versions["cast_ledger_sha256"]
+    payload = {"schema":"cuteafd.qwen4_moe.payload-verification/1", "binding":base,
+               "all_shards_verified":True, "shards":33, "bytes":113646722552}
+    source = {**base,**versions,"payload_receipt_sha256":digest(payload),**generation,"legacy_context_sha256":hashes["legacy-context.json"],
               "evidence_manifest_sha256":sha,"qualification_source_sha256":sources.sha256(q.__file__)}
     gates = {"arithmetic":{"dtype":"float32",**q.DETERMINISM},"payload_verified":True,"payload_shards":33,
              "generated_per_half":counts,"probe_compute_capability":[12,1],**generation}
@@ -231,6 +236,22 @@ def validate_proof(meta,panel,identity):
     return nm.VOCAB
 
 
+def reopen_canary(golden):
+    canary=json.loads(nm.checked_file(golden, "native-canary/replay.json").read_bytes())
+    hidden=nm.checked_file(golden,"native-canary/hidden.bin")
+    if hidden.stat().st_size!=512*8192*4 or sources.sha256(hidden)!=nm.SHORT_HIDDEN:
+        raise ValueError("native S512 hidden bytes differ")
+    raw=nm.checked_file(golden,"native-canary/logits.bin")
+    if raw.stat().st_size!=511*nm.VOCAB*4:
+        raise ValueError("native canary raw size differs")
+    arr=np.memmap(raw,mode="r",dtype="<f4",shape=(511,nm.VOCAB))
+    verified=nm.verify_canary(golden/"evidence/native-archive",canary["hidden_sha256"],canary["layer_hidden_sha256"],arr)
+    verified["router_l22_sha256"] = sources.sha256(nm.checked_file(golden, "native-canary/natural-routes-l22.json"))
+    if canary!=verified:
+        raise ValueError("raw native S512 replay differs")
+    return canary
+
+
 def verify_raw(root,meta,panel,inventory=None):
     golden=Path(root)/"golden"
     validate_proof(meta,panel,IDENTITY)
@@ -241,17 +262,8 @@ def verify_raw(root,meta,panel,inventory=None):
         raise ValueError("raw native cross-length recomputation differs")
     def load(relative):
         return json.loads(nm.checked_file(golden,relative).read_bytes())
-    canary=load("native-canary/replay.json")
-    hidden=nm.checked_file(golden,"native-canary/hidden.bin")
-    if hidden.stat().st_size!=512*8192*4 or sources.sha256(hidden)!=nm.SHORT_HIDDEN:
-        raise ValueError("native S512 hidden bytes differ")
-    raw=nm.checked_file(golden,"native-canary/logits.bin")
-    if raw.stat().st_size!=511*nm.VOCAB*4:
-        raise ValueError("native canary raw size differs")
-    arr=np.memmap(raw,mode="r",dtype="<f4",shape=(511,nm.VOCAB))
-    verified=nm.verify_canary(archive,canary["hidden_sha256"],canary["layer_hidden_sha256"],arr)
-    if canary!=verified or canary!=proof["same_length_replay"]:
-        raise ValueError("raw native S512 replay differs")
+    if reopen_canary(golden) != proof["same_length_replay"]:
+        raise ValueError("native canary differs from qualification")
     for key,path in (("longest_window_fit","fit"),("cast_trace","cast"),("native_sparse_qsa","sparse")):
         if load("native-fit/"+path+".json")!=proof[key]:
             raise ValueError("raw native fit receipt differs")

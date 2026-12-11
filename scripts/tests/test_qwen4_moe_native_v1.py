@@ -49,6 +49,48 @@ class NativeV1(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "replay differs"):
             self.nm.same_length_bytes(official, self.nm.SHORT_HIDDEN, self.raw["prefix_short"][:511])
 
+    def test_signed_zero_word_and_frozen_core(self):
+        from families.qwen4_moe import native_contract as contract
+        # Change only the sign bit of zeros derived from real input. The numerical
+        # comparison is equal, while the bytewise canary reports the changed word.
+        row = self.raw["official_short"][:1,:2]
+        positive = np.abs(row - row)
+        negative = positive.copy()
+        negative.view("<u4")[0,1] ^= np.uint32(1 << 31)
+        self.assertTrue(np.array_equal(positive, negative))
+        self.assertEqual(self.nm.first_different_word(positive, negative)["vocab_id"], 1)
+        pin = contract.native_sources()
+        self.assertEqual(pin["native_execution_sources"]["model.py"],
+                         "c4fbe20a4c1b8bb5b799957c0e49dc1c7521ee02da762a280fc389b35333f4d1")
+
+    @unittest.skipUnless(os.getenv("QWEN4_LEGACY_CONTEXT"), "requires sealed #10520 original context")
+    def test_unscored_context_and_failed_receipt_recovery(self):
+        from families.qwen4_moe import legacy, native_contract as contract, qualification, sources
+        manifest = json.loads(Path(os.environ["QWEN4_LEGACY_CONTEXT"]).read_bytes())
+        self.assertIs(legacy.validate_hosted_context(manifest, qualification.IDENTITY, legacy.CONTEXT_SHA256), manifest)
+        tampered = {**manifest, "legacy_context_only":False}
+        with self.assertRaisesRegex(ValueError, "unscored"):
+            legacy.validate_hosted_context(tampered, qualification.IDENTITY, legacy.CONTEXT_SHA256)
+        with self.assertRaisesRegex(ValueError, "tokenizer"):
+            legacy.validate_hosted_context(manifest, {**qualification.IDENTITY,"checkpoint":"wrong"}, legacy.CONTEXT_SHA256)
+        long_ids = manifest["windows"][1]["tokens"]
+        for length, _, _, expected in self.nm.ARCHIVE.values():
+            self.assertEqual(qualification.digest(long_ids[:length]), expected)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            evidence = root/"golden/evidence"
+            evidence.mkdir(parents=True)
+            (evidence/"legacy-context.json").write_bytes(Path(os.environ["QWEN4_LEGACY_CONTEXT"]).read_bytes())
+            with self.assertRaisesRegex(ValueError, "unexpected native input"):
+                self.runner.stage_seal(root, manifest)
+            self.assertFalse((evidence/"evidence-manifest.json").exists())
+            with self.assertRaisesRegex(ValueError,"cast trace"):
+                contract.cast_summary([])
+            with self.assertRaisesRegex(ValueError,"sparse queries|active sparse"):
+                contract.longest(manifest)
+            with self.assertRaisesRegex(ValueError,"evidence path"):
+                contract.fit_artifacts(root, manifest["windows"][0])
+
     def test_negative_kl_and_inclusive_limits(self):
         self.assertEqual(math.copysign(1,self.nm.normalized_kl(-0.)),1.)
         self.assertEqual(self.nm.normalized_kl(-1e-12),0.)
@@ -78,7 +120,9 @@ class NativeV1(unittest.TestCase):
                 if self.invalid:
                     y[0,-1,0]=float("inf")
                 return y
-        f=Family(); f.config=config; f.invalid=False
+        f=Family()
+        f.config=config
+        f.invalid=False
         expected=torch.nn.functional.linear(x,weights)[0,63:69].numpy()
         np.testing.assert_array_equal(self.runner.native_head(f,x,64),expected)
         self.assertEqual(f.seen,(1,70,16))
@@ -109,15 +153,18 @@ class NativeV1(unittest.TestCase):
             mask=torch.arange(n+1)[None]
             selected=space["select_compression_indices"](t,mask,2048,4)[0,0].numpy()
             self.assertEqual(self.sp.cutoff(scores,selected,n-1),(float(tie),2,1))
-            bad=selected.copy(); bad[:4]=bad[4:8]
+            bad=selected.copy()
+            bad[:4]=bad[4:8]
             with self.assertRaisesRegex(ValueError,"illegal"):
                 self.sp.cutoff(scores,bad,n-1)
-            bad=selected.copy(); omitted=next(i for i in (511,512) if i not in selected[:2048:4]//4)
+            bad=selected.copy()
+            omitted=next(i for i in (511,512) if i not in selected[:2048:4]//4)
             higher=next(i for i,g in enumerate(bad[:2048:4]//4) if g<511)
             bad[4*higher:4*higher+4]=np.arange(omitted*4,omitted*4+4)
             with self.assertRaisesRegex(ValueError,"optimal"):
                 self.sp.cutoff(scores,bad,n-1)
-            bad=selected.copy(); bad[-1]=n
+            bad=selected.copy()
+            bad[-1]=n
             with self.assertRaisesRegex(ValueError,"illegal"):
                 self.sp.cutoff(scores,bad,n-1)
 

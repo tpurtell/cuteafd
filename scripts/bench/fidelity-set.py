@@ -208,12 +208,12 @@ def allocation_note(windows, ids):
 def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: dict,
               tokenizer, probe, root: pathlib.Path = ROOT, recordings: list[dict] | None = None,
               files: list[str] | None = None, legacy_reference: dict | None = None,
-              legacy_provenance: dict | None = None, recipe: str = "v1", topup_b: int = 0) -> dict:
+              legacy_context: dict | None = None, legacy_provenance: dict | None = None, recipe: str = "v1", topup_b: int = 0) -> dict:
     if recipe not in RECIPES:
         raise ValueError("unknown fidelity text recipe")
     if family == "qwen4_moe":
         from families.qwen4_moe import sources as qmoe
-        from families.qwen4_moe.legacy import validate_scored_legacy
+        from families.qwen4_moe.legacy import validate_hosted_context, validate_scored_legacy
         from families.qwen4_moe.generation_identity import valid_arm
         from families.qwen4_moe import hosted_text
         binding = getattr(probe, "identity", {})
@@ -222,7 +222,16 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
                 or not (valid_arm(binding) or hosted_text.valid_arm(binding))
                 or topup_b < 0 or topup_b % 2):
             raise ValueError("Qwen4 MoE requires original-root native generation identity and reviewed even topup plan")
-        validate_scored_legacy(legacy_reference or {}, binding)
+        if hosted_text.valid_arm(binding):
+            if legacy_reference is not None:
+                raise ValueError("hosted Standard-v2 requires the unscored legacy context")
+            legacy_reference = validate_hosted_context(legacy_context or {}, binding, (legacy_provenance or {}).get("sha256"))
+        else:
+            if legacy_context is not None:
+                raise ValueError("unscored legacy context requires hosted Qwen4 Standard-v2")
+            validate_scored_legacy(legacy_reference or {}, binding)
+    elif legacy_context is not None:
+        raise ValueError("unscored legacy context requires hosted Qwen4 Standard-v2")
     if recipe == "v2" and (getattr(probe, "identity", {}).get("text_source") not in ("api", "hf", "engine") or recordings):
         raise ValueError("recipe v2 is defined for own-text api/hf generation without recordings")
     if getattr(probe, "identity", {}).get("text_source") not in ("api", "hf", "engine"):
@@ -1098,7 +1107,9 @@ def retokenize_text_set(source, source_tokenizer, tokenizer, *, family, model, v
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--family", required=True, choices=FAMILIES)
-    p.add_argument("--legacy-reference", type=pathlib.Path,
+    legacy_input = p.add_mutually_exclusive_group()
+    legacy_input.add_argument("--legacy-context", type=pathlib.Path, help="sealed unscored first-party Qwen4 Standard-v2 input")
+    legacy_input.add_argument("--legacy-reference", type=pathlib.Path,
                    help="sealed schema-1 reference or published schema-2 manifest containing the legacy window")
     p.add_argument("--version", required=True)
     p.add_argument("--model", required=True)
@@ -1159,12 +1170,16 @@ def main(argv=None):
                       a.qwen4_moe_legacy_sha, a.qwen4_moe_device, a.qwen4_moe_generation_dtype)
     hosted_args = (a.qwen4_moe_hosted_policy, a.qwen4_moe_hosted_policy_sha256, a.qwen4_moe_hosted_evidence)
     hosted = a.family == "qwen4_moe" and a.backend == "api"
+    if bool(a.legacy_context) != hosted:
+        p.error("only hosted Qwen4 Standard-v2 requires --legacy-context")
+    legacy_path = a.legacy_context or a.legacy_reference
+    legacy_input_doc = None
     if a.family == "qwen4_moe":
         from families.qwen4_moe import sources as qmoe
-        from families.qwen4_moe.legacy import validate_scored_legacy
+        from families.qwen4_moe.legacy import validate_hosted_context, validate_scored_legacy
         from families.qwen4_moe.generation_identity import identity_contract
         if (a.recipe != "v2" or a.model != qmoe.CHECKPOINT or a.checkpoint != qmoe.CHECKPOINT
-                or not a.snapshot or not a.legacy_reference or a.pinned_text or a.retokenize_text
+                or not a.snapshot or not legacy_path or a.pinned_text or a.retokenize_text
                 or a.recording or a.media_fixtures or a.topup_b < 0 or a.topup_b % 2):
             p.error("Qwen4 MoE requires original root recipe v2 and reviewed even B topups")
         if hosted:
@@ -1187,7 +1202,11 @@ def main(argv=None):
             except ValueError as error:
                 p.error(str(error))
         pin = qmoe.verify_metadata(a.snapshot)
-        validate_scored_legacy(qmoe.sealed_json(a.legacy_reference, a.qwen4_moe_legacy_sha), pin)
+        legacy_input_doc = qmoe.sealed_json(legacy_path, a.qwen4_moe_legacy_sha)
+        if hosted:
+            validate_hosted_context(legacy_input_doc, pin, a.qwen4_moe_legacy_sha)
+        else:
+            validate_scored_legacy(legacy_input_doc, pin)
     elif any(qwen4_moe_args) or any(hosted_args) or a.qwen4_moe_hosted_live or a.qwen4_moe_attention_route is not None:
         p.error("Qwen4 MoE lock arguments require its exact family")
     if hosted and (a.bench_token or a.bench_token_file):
@@ -1205,7 +1224,7 @@ def main(argv=None):
             p.error("third-party sources are not part of the fidelity recipe")
     if a.vision_manifest and (not a.media_fixtures or not a.snapshot):
         p.error("--vision-manifest requires --media-fixtures destination and --snapshot")
-    if not a.media_fixtures and not a.legacy_reference and not a.pinned_text and not a.retokenize_text:
+    if not a.media_fixtures and not legacy_path and not a.pinned_text and not a.retokenize_text:
         p.error("text recipe requires --legacy-reference; use the sealed legacy window from a published manifest")
     if not a.retokenize_text and any((a.legacy_source, a.legacy_source_sha256, a.legacy_source_revision)):
         p.error("legacy extension inputs require --retokenize-text")
@@ -1313,9 +1332,10 @@ def main(argv=None):
             arm=arm, tokenizer=load_tokenizer(a.tokenizer), probe=probe,
             recordings=[json.loads(path.read_text()) for path in a.recording],
             files=json.loads(a.file_list.read_text()) if a.file_list else None,
-            legacy_reference=json.loads(a.legacy_reference.read_bytes()),
-            recipe=a.recipe, topup_b=a.topup_b, legacy_provenance={"path": a.legacy_reference.name,
-                "sha256": hashlib.sha256(a.legacy_reference.read_bytes()).hexdigest()})
+            legacy_reference=None if hosted else legacy_input_doc or json.loads(legacy_path.read_bytes()),
+            legacy_context=legacy_input_doc if hosted else None, recipe=a.recipe, topup_b=a.topup_b,
+            legacy_provenance={"path":legacy_path.name,
+                               "sha256":a.qwen4_moe_legacy_sha if a.family == "qwen4_moe" else hashlib.sha256(legacy_path.read_bytes()).hexdigest()})
     manifest["tokenizer_sha256"] = tokenizer_identity(a.tokenizer.parent)["tokenizer_sha256"]
     manifest["set_sha256"] = set_hash(manifest)
     out = a.out or ROOT / "set" / a.family / a.version / "windows.json"

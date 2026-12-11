@@ -354,6 +354,8 @@ def main():
         measured = family.payload_verification_receipt()
         if any(approved.get(k) != v for k,v in measured["binding"].items()):
             raise ValueError("live native payload/source differs from reviewed inputs")
+        if native_contract.digest(measured) != approved["payload_receipt_sha256"]:
+            raise ValueError("actual payload verification digest differs from native source")
         if measured["all_shards_verified"] is not True or measured["shards"] != 33 or measured["bytes"] != 113646722552:
             raise ValueError("native payload verification is incomplete")
         if any(approved[key] != supplied for key,supplied in (("runtime_lock_sha256",args.runtime_sha),("lfs_lock_sha256",args.lfs_sha))):

@@ -578,7 +578,8 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
         if (qualified_vocab != rows['vocab'] or validation.get('geometry') != NATIVE_QWEN4_GEOMETRY
                 or validation.get('native_f32_qualification_sha256') != hashlib.sha256(canonical(proof)).hexdigest()):
             raise ValueError('native F32 validation vocabulary or proof binding differs')
-        validate_source_pins(meta['source_pin'], expected_source_pins)
+        if canonical(meta["source_pin"]) != canonical(expected_source_pins):
+            raise ValueError("native F32 package source differs from independently verified typed pins")
         cross = proof['cross_length_agreement']
         qualification_scope = "reference logits, storage, exact same-length replay and bounded cross-length agreement"
         geometry_note = ("Each Qwen4 window was scored independently at its true length in native F32. "
