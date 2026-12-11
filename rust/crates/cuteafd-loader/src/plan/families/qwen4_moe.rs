@@ -1,8 +1,8 @@
 //! Qwen4-35B-A3B (qwen4_moe): the hybrid Qwen backbone (Gated DeltaNet with a QSA
 //! full-attention layer every fourth, hyper-connections, PLE) with 256 per-expert routed
 //! experts top-8: the official FP8 release (unit-major `qwen4moe:fp8` W8A8), or an MC EXL3
-//! quant (MCG, MUL1 or FITQ K4 experts on the shared EXL3 executor) at its BF16 original
-//! core view (#610). Placement is the shared `QwenMoe` recipe; serving admission stays
+//! quant (MCG, MUL1 or FITQ K4 experts, MCG or MUL1 K2, FITQ SyAv K2/K3, on the shared EXL3
+//! executor) at its BF16 original core view (#610, #619). Placement is the shared `QwenMoe` recipe; serving admission stays
 //! refused until its device-measured owners qualify.
 use super::qwen::{classify, vision_shape};
 use super::{bf16, bf16_or_f32, describe, leaf, require};
@@ -112,7 +112,7 @@ impl Family for Qwen4Moe {
                 "hyper-connections {} (low rank {}), indexer budget {}; routed experts {}",
                 cfg.hc_count, cfg.hc_lowrank, cfg.index_budget, match publication {
                     Publication::Fp8 => format!("{PACKAGE} (per-expert E4M3 with FP32 128x128 scales, W8A8)"),
-                    Publication::Exl3 => "MC EXL3 K4 (exl3-qwen4moe packages, BF16 token rows)".into(),
+                    Publication::Exl3 => "MC EXL3 K2/K3/K4 (exl3-qwen4moe packages, BF16 token rows)".into(),
                 }
             )],
         };
@@ -127,9 +127,10 @@ impl Family for Qwen4Moe {
         let (what, how) = match component {
             Component::RoutedExpert => (
                 "256 experts top-8 (hidden 2048, intermediate 512, SiLU unclamped) outside the official FP8 or \
-                    MC EXL3 K4 storage".to_string(),
+                    MC EXL3 storage".to_string(),
                 format!("{PACKAGE} runs per-expert E4M3 with FP32 128x128 scales as W8A8 rank units; MC quants \
-                    run per-expert EXL3 K4 (MCG, MUL1 or FITQ) on the exl3-qwen4moe packages.")
+                    run per-expert EXL3 K4 (MCG, MUL1 or FITQ), K2 (MCG or MUL1) or FITQ SyAv K2/K3 on the \
+                    exl3-qwen4moe packages.")
             ),
             Component::Speculator | Component::SpeculatorExpert => (
                 "native MTP layer (layer-0 BF16 core + 256 FP8 E4M3 128x128 FP32-scaled routed experts) outside the official contract".to_string(),
@@ -266,14 +267,11 @@ impl FamilyModel for Model {
                 match self.publication {
                     Publication::Fp8 => require(operand.is_fp8_block(128, &[ScaleEncoding::F32]), ||
                         format!("{PACKAGE} runs E4M3 with FP32 128x128 scales; found {}", describe(operand))),
-                    Publication::Exl3 => {
-                        use crate::formats::exl3_storage::Exl3Codebook::Fitq;
-                        // The routed tiers the qwen4moe packages decode: k45 (MCG, MUL1), k46 (FITQ).
-                        require(matches!(operand.exl3_codebook(), Some((4 | 5, codebook)) if codebook != Fitq)
-                            || matches!(operand.exl3_codebook(), Some((4 | 6, Fitq))), || format!(
-                            "MC routed experts run EXL3 K4/K5 MCG or MUL1 (qwen4moe:exl3-k45[-mul1]) or K4/K6 \
-                             FITQ (qwen4moe:exl3-k46-fitq); found {}", describe(operand)))
-                    }
+                    Publication::Exl3 => require(operand.exl3_codebook()
+                        .is_some_and(|(bits, codebook)| mc_package(bits, codebook).is_some()), || format!(
+                        "MC routed experts run EXL3 K4/K5 MCG or MUL1 (qwen4moe:exl3-k45[-mul1]), K2 MCG or MUL1 \
+                         (qwen4moe:exl3-k23[-mul1]), FITQ t4/t6 (qwen4moe:exl3-k46-fitq) or FITQ SyAv t2/t3 \
+                         (qwen4moe:exl3-k23-fitq); found {}", describe(operand))),
                 }
             }
             // Compact core views store trellis projections the BF16 coordinator programs cannot run.
@@ -307,13 +305,9 @@ impl FamilyModel for Model {
         if geometry != cuteafd_core::ExpertGeometry::QWEN4_MOE {
             return None;
         }
-        if let Some((_, codebook)) = operand.exl3_codebook().filter(|_| self.publication == Publication::Exl3) {
-            let package = match codebook {
-                crate::formats::exl3_storage::Exl3Codebook::Fitq => "qwen4moe:exl3-k46-fitq".to_string(),
-                codebook => format!("qwen4moe:exl3-k45{}", codebook.package_suffix()),
-            };
+        if let Some((bits, codebook)) = operand.exl3_codebook().filter(|_| self.publication == Publication::Exl3) {
             return Some(ExpertContract {
-                package,
+                package: mc_package(bits, codebook)?,
                 block: 128,
                 // Spark EXL3 layouts are a follow-up: every routed layer stays on the RTX coordinators.
                 spark_worlds: Vec::new(),
@@ -330,6 +324,22 @@ impl FamilyModel for Model {
                 local: Ok("serve-qwen4 (resident qwen4moe:fp8 RTX ranks through the QwenMoe recipe)".into()),
             })
     }
+}
+
+/// The `qwen4moe` routed package decoding an MC expert projection of `bits` in `codebook`,
+/// at the decoder tiers the expert catalog resolves from the target layers: K4/K5 MCG or
+/// MUL1 (k45), K2 MCG or MUL1 (k23, an empty K3 tier), FITQ t4/t6 (k46) and FITQ SyAv t2/t3
+/// (k23, #619). Other widths have no package.
+fn mc_package(bits: usize, codebook: crate::Exl3Codebook) -> Option<String> {
+    use crate::Exl3Codebook::Fitq;
+    let tiers = match (bits, codebook) {
+        (4 | 5, codebook) if codebook != Fitq => "k45",
+        (2, codebook) if codebook != Fitq => "k23",
+        (4 | 6, Fitq) => "k46",
+        (2 | 3, Fitq) => "k23",
+        _ => return None,
+    };
+    Some(format!("qwen4moe:exl3-{tiers}{}", codebook.package_suffix()))
 }
 
 /// Exact shapes for the 29 non-routed BF16 tensors of Qwen4 MoE's single native

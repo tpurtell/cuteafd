@@ -2704,14 +2704,14 @@ mod template_measurements {
 
 /// The official Qwen4-35B-A3B `config.json` (7e689cc8) with an MC EXL3 declaration in place
 /// of its FP8 `quantization_config`, as MCQ writes the original view (`codebook`: mcg, mul1
-/// or fitq). The BF16 source and FP8 configs are identical apart from that section.
-pub fn qwen4_moe_mc_config(codebook: &str) -> Value {
+/// or fitq; routed `bits`). The BF16 source and FP8 configs are identical apart from that section.
+pub fn qwen4_moe_mc_config(codebook: &str, bits: usize) -> Value {
     let mut config: Value = serde_json::from_str(include_str!("../../tests/fixtures/qwen4_moe_text_config.json"))
         .expect("qwen4_moe text config fixture");
     let excerpt: Value = serde_json::from_str(include_str!("../../tests/fixtures/qwen4_moe_fp8_first_expert.json"))
         .expect("qwen4_moe FP8 excerpt fixture");
     config["vision_config"] = excerpt["vision_config"].clone();
-    let mut declaration = json!({"quant_method": "exl3", "format": "exl3", "checkpoint_format": "exl3", "bits": 4,
+    let mut declaration = json!({"quant_method": "exl3", "format": "exl3", "checkpoint_format": "exl3", "bits": bits,
         "codebook": codebook});
     if let Some(multiplier) = match codebook { "mul1" => Some(0x83DC_D12Du64), _ => None } {
         declaration["codebook_multiplier"] = json!(multiplier);
@@ -2738,19 +2738,20 @@ pub fn exl3_codebook(name: &str, n: usize, k: usize, bits: usize, codebook: &str
 }
 
 /// A complete synthetic MC checkpoint of Qwen4-35B-A3B in the #607 contract (section 5):
-/// every tensor of the official publication at its exact header, with the routed experts
-/// (target and MTP) as per-expert uniform K4 EXL3 in `codebook`, the PLE table as 128
-/// unscaled E4M3 shards plus one BF16 scale, and three core views (BF16 original, K6/K8
-/// trellis over the keep-list). Headers only: payloads are sparse holes.
-pub fn write_qwen4_moe_mc_snapshot(dir: &Path, codebook: &'static str) {
-    header_templates::snapshot(dir, &format!("qwen4-moe-mc-{codebook}-v1"), |dir| {
-        write_qwen4_moe_mc_snapshot_uncached(dir, codebook)
+/// every tensor of the official publication at its exact header, with the target layers'
+/// routed experts as per-expert uniform K`bits` EXL3 in `codebook` (the MTP layer's experts
+/// stay K4, as MCQ writes the K2/K3 passes, #619), the PLE table as 128 unscaled E4M3 shards
+/// plus one BF16 scale, and three core views (BF16 original, K6/K8 trellis over the
+/// keep-list). Headers only: payloads are sparse holes.
+pub fn write_qwen4_moe_mc_snapshot(dir: &Path, codebook: &'static str, bits: usize) {
+    header_templates::snapshot(dir, &format!("qwen4-moe-mc-{codebook}-k{bits}-v1"), |dir| {
+        write_qwen4_moe_mc_snapshot_uncached(dir, codebook, bits)
     });
 }
 
-fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str) {
+fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, bits: usize) {
     use crate::families::qwen4::{Qwen4Attention, Qwen4Config};
-    let config = qwen4_moe_mc_config(codebook);
+    let config = qwen4_moe_mc_config(codebook, bits);
     let cfg = Qwen4Config::from_moe_hf(&config).expect("qwen4_moe geometry");
     let (h, i, hc, shared) = (cfg.hidden, cfg.moe_intermediate, cfg.hc_width(), cfg.shared_intermediate);
     let mut tensors = vec![t("lm_head.weight", "BF16", &[cfg.vocab_size, h]),
@@ -2797,9 +2798,11 @@ fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str) {
                 }
                 tensors.push(t(name, "BF16", &shape));
             }
+            let width = if root == "mtp" { 4 } else { bits };
             for expert in 0..cfg.experts {
                 for (proj, n, k) in [("gate", i, h), ("up", i, h), ("down", h, i)] {
-                    tensors.extend(exl3_codebook(&format!("{stem}.mlp.experts.{expert}.{proj}_proj"), n, k, 4, codebook));
+                    tensors.extend(exl3_codebook(&format!("{stem}.mlp.experts.{expert}.{proj}_proj"), n, k, width,
+                        codebook));
                 }
             }
         }
@@ -2857,20 +2860,19 @@ fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str) {
     fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
 }
 
-/// The installed `exl3-qwen4moe-k45[-mul1]` / `-k46-fitq` RTX packages beside `manifest`
+/// The installed `exl3-qwen4moe-k<tiers>[-mul1|-fitq]` RTX package beside `manifest`
 /// (PROGRAMS.json): `rtx-tp1` (I512) and `rtx-tp2` (I256) BF16-input FP32-sum exports at every
-/// capacity, plus FITQ's `m<capacity>-a8` prefill siblings above the decode capacities.
-pub fn install_qwen4_moe_exl3_rtx_package(manifest: &Path, codebook: &str) {
-    let (package, bits) = match codebook {
-        "fitq" => ("exl3-qwen4moe-k46-fitq", [4, 6]),
-        "mul1" => ("exl3-qwen4moe-k45-mul1", [4, 5]),
-        _ => ("exl3-qwen4moe-k45", [4, 5]),
-    };
+/// capacity, plus FITQ t4/t6's `m<capacity>-a8` prefill siblings above the decode capacities
+/// (FITQ SyAv t2/t3 packages carry none, #619).
+pub fn install_qwen4_moe_exl3_rtx_package(manifest: &Path, codebook: &str, bits: [usize; 2]) {
+    let book = crate::Exl3Codebook::from_marker(codebook).expect("EXL3 codebook");
+    let package = book.package_name("qwen4moe", &bits);
+    let a8 = book == crate::Exl3Codebook::Fitq && bits == crate::formats::exl3_storage::FITQ_SPLIT_TIERS;
     for (tp, intermediate) in [(1u64, 512u64), (2, 256)] {
         let root = manifest.parent().unwrap().join(format!("exl3/{package}/rtx-tp{tp}"));
         for capacity in crate::placement::inventory::exl3_capacities(4096) {
             let mut exports = vec![(format!("m{capacity}"), None)];
-            if codebook == "fitq" && capacity > u64::from(super::fitq_prefill::ROUTED_DECODE_ROWS) {
+            if a8 && capacity > u64::from(super::fitq_prefill::ROUTED_DECODE_ROWS) {
                 exports.push((format!("m{capacity}-a8"), Some("a8")));
             }
             for (directory, activations) in exports {

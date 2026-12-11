@@ -269,12 +269,19 @@ pub(crate) fn decoder_family(
     projections: &BTreeMap<String, V41Exl3Projection>,
 ) -> Result<Vec<usize>> {
     let mut bits: BTreeSet<_> = projections.values().map(|p| p.bits).collect();
-    // FITQ routed programs decode exactly t4 and t6: always the (4,6) pair,
-    // a uniform K4 or K6 checkpoint keeping the other tier empty.
+    // FITQ routed programs decode one trellis family: the split t4/t6 pair or the
+    // SyAv t2/t3 pair (#619), a uniform checkpoint keeping the other tier empty.
     if fitq_projections(projections) {
-        ensure!(!bits.is_empty() && bits.iter().all(|b| matches!(b, 4 | 6)),
-            "unsupported: EXL3 FITQ routed experts at K{:?} (FITQ expert tiers are t4 and t6)", bits);
-        return Ok(FITQ_DECODER_TIERS.to_vec());
+        use crate::formats::exl3_storage::{FITQ_SPLIT_TIERS, FITQ_SYAV_TIERS};
+        ensure!(!bits.is_empty(), "EXL3 FITQ routed experts have no projections");
+        if let Some(tiers) = [FITQ_SYAV_TIERS, FITQ_SPLIT_TIERS].into_iter()
+            .find(|tiers| bits.iter().all(|b| tiers.contains(b))) {
+            return Ok(tiers.to_vec());
+        }
+        ensure!(!bits.iter().all(|b| matches!(b, 2 | 3 | 4 | 6)),
+            "unsupported: EXL3 FITQ routed experts at K{:?} mix SyAv (t2/t3) and split (t4/t6) widths; \
+             a FITQ routed package decodes one family", bits);
+        anyhow::bail!("unsupported: EXL3 FITQ routed experts at K{:?} (FITQ expert tiers are t2/t3 or t4/t6)", bits);
     }
     ensure!(
         !bits.is_empty() && bits.iter().all(|b| (2..=6).contains(b)),
@@ -292,16 +299,13 @@ pub(crate) fn decoder_family(
     Ok(bits.into_iter().collect())
 }
 
-/// The only routed-expert decoder tiers FITQ packages ship (`exl3-glmf-k46-fitq`).
-const FITQ_DECODER_TIERS: [usize; 2] = [4, 6];
-
 fn fitq_projections(projections: &BTreeMap<String, V41Exl3Projection>) -> bool {
     projections.values().any(|p| p.codebook == crate::formats::exl3_storage::Exl3Codebook::Fitq)
 }
 
 /// The checkpoint's decoder tiers, or `preferred` (the tier pair the
 /// family's packages ship) when it covers every projection's bits. FITQ
-/// always resolves its own (4,6) pair.
+/// always resolves its own t2/t3 or t4/t6 pair.
 pub(crate) fn decoder_family_preferring(
     projections: &BTreeMap<String, V41Exl3Projection>,
     preferred: &[usize],
@@ -447,7 +451,15 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
         crate::plan::families::mistral_large4::check_native_headers(snapshot, &config, &derived, &headers)?;
     }
     let ernie = crate::families::ernie55_flash::Ernie55FlashConfig::detect(&config);
-    let manifest = build_deepseek_v4_manifest(source, &derived, backbone, tiers, ernie)?;
+    // Qwen4 MoE MC quants keep the native MTP layer's routed experts at K4 beside K2/K3
+    // target layers (#619). Native MTP never runs them on the routed packages, so only the
+    // target layers select the decoder tiers.
+    let scope = if config.get("model_type").and_then(Value::as_str) == Some("qwen4_moe") {
+        TierScope::Backbone
+    } else {
+        TierScope::Routed
+    };
+    let manifest = build_deepseek_v4_manifest(source, &derived, backbone, tiers, ernie, scope)?;
     if let Some(declared) = compact.get("codebook").and_then(Value::as_str) {
         if let Some(codebook) = crate::formats::exl3_storage::Exl3Codebook::from_marker(declared) {
             ensure!(
@@ -536,12 +548,23 @@ fn read_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
 }
 
 
+/// Which routed projections select a checkpoint's decoder tiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TierScope {
+    /// Target and draft layers: the routed packages run both.
+    Routed,
+    /// Target layers only: the draft layers' routed experts are not run on the routed
+    /// packages, and their residency refuses widths outside the target tiers.
+    Backbone,
+}
+
 fn build_deepseek_v4_manifest(
     storage: Exl3StorageSource,
     derived: &Exl3StorageMap,
     backbone: crate::RoutedExpertShape,
     tiers: &[usize],
     ernie: bool,
+    scope: TierScope,
 ) -> Result<V41Exl3Manifest> {
     // Header derivation and optional side-map equality validate every module.
     // Dense core and plain-HF appended MTP belong to coordinator loaders,
@@ -593,6 +616,7 @@ fn build_deepseek_v4_manifest(
     };
     let (hidden, intermediate) = (backbone.hidden, backbone.intermediate);
     let mut projections = BTreeMap::new();
+    let mut target = BTreeMap::new();
     let mut routed_codebook = None;
     for (draft, layers, experts) in [
         (false, backbone.first_layer..backbone.layers, backbone.experts),
@@ -634,17 +658,18 @@ fn build_deepseek_v4_manifest(
                         input % 128 == 0 && output % 128 == 0,
                         "projection {name} requires H128-aligned geometry"
                     );
-                    projections.insert(
-                        name.clone(),
-                        V41Exl3Projection {
-                            name,
-                            kind,
-                            codebook: module.codebook,
-                            bits: module.bits,
-                            input_features: input,
-                            output_features: output,
-                        },
-                    );
+                    let projection = V41Exl3Projection {
+                        name: name.clone(),
+                        kind,
+                        codebook: module.codebook,
+                        bits: module.bits,
+                        input_features: input,
+                        output_features: output,
+                    };
+                    if scope == TierScope::Backbone && !draft {
+                        target.insert(name.clone(), projection.clone());
+                    }
+                    projections.insert(name, projection);
                 }
             }
         }
@@ -661,7 +686,10 @@ fn build_deepseek_v4_manifest(
         experts: crate::RoutedExpertShape { draft_stages, draft_experts, ..backbone },
         naming,
         codebook: routed_codebook.unwrap_or(crate::formats::exl3_storage::Exl3Codebook::Mcg),
-        decoder_tiers: decoder_family_preferring(&projections, tiers)?,
+        decoder_tiers: decoder_family_preferring(match scope {
+            TierScope::Routed => &projections,
+            TierScope::Backbone => &target,
+        }, tiers)?,
         projections,
         storage,
         resident_bytes: Default::default(),
@@ -1242,7 +1270,7 @@ mod tests {
         assert!(down.validate_tensor(&short).is_err());
         let mcg_down = V41Exl3Projection { codebook: crate::Exl3Codebook::Mcg, ..down.clone() };
         assert!(mcg_down.validate_tensor(srow).is_err());
-        // FITQ widths outside t4/t6 never form a routed decoder family.
+        // FITQ widths outside t2/t3 and t4/t6 never form a routed decoder family.
         let mut k5 = parsed.projections.clone();
         k5.values_mut().next().unwrap().bits = 5;
         assert!(decoder_family(&k5).unwrap_err().to_string().contains("FITQ"));
@@ -1252,6 +1280,33 @@ mod tests {
         k3[wide].shape[2] = 16 * 3;
         k3[wide].byte_length = k3[wide].byte_length / 4 * 3;
         assert!(read_publication(&config, &[], shape, &k3, &[3, 4]).is_err());
+    }
+
+    /// FITQ SyAv routed experts (t2/t3, #619) resolve the (2,3) decoder pair whatever the
+    /// family's preferred pair; K2 and K3 share it, and SyAv beside split widths is refused.
+    #[test]
+    fn fitq_syav_routed_experts_resolve_k23_and_refuse_split_mixes() {
+        let config = serde_json::json!({"quantization_config": {"quant_method": "exl3", "version": "0.0.43",
+            "bits": 2, "head_bits": 16, "codebook": "fitq", "scope": "routed_experts_only"}});
+        for (bits, preferred) in [(2, &[4, 5][..]), (3, &[4, 5]), (2, &[2, 3]), (3, &[])] {
+            let (_, _, shape, mcg) = deepseek_v4_publication_with(|_| bits, &[]);
+            let headers = fitq_headers(&mcg);
+            let parsed = read_publication(&config, &[], shape, &headers, preferred).unwrap();
+            assert_eq!((parsed.codebook(), parsed.decoder_tiers()), (crate::Exl3Codebook::Fitq, &[2, 3][..]),
+                "K{bits} preferring {preferred:?}");
+            assert_eq!(parsed.package_name("qwen4moe"), "exl3-qwen4moe-k23-fitq");
+            for tensor in headers.iter().filter(|h| h.name.contains(".experts.")) {
+                parsed.projections[tensor.name.rsplit_once('.').unwrap().0].validate_tensor(tensor).unwrap();
+            }
+        }
+        let (_, _, shape, mixed) = deepseek_v4_publication_with(|name| if name.contains("down") { 3 } else { 2 }, &[]);
+        assert_eq!(read_publication(&config, &[], shape, &fitq_headers(&mixed), &[4, 5]).unwrap().decoder_tiers(), &[2, 3]);
+        for split in [4, 6] {
+            let (_, _, shape, mixed) = deepseek_v4_publication_with(
+                |name| if name.contains("down") { split } else { 2 }, &[]);
+            let error = format!("{:#}", read_publication(&config, &[], shape, &fitq_headers(&mixed), &[]).unwrap_err());
+            assert!(error.contains("mix SyAv (t2/t3) and split (t4/t6) widths"), "K{split}: {error}");
+        }
     }
 
     /// A storage map that disagrees with the headers is an error naming the

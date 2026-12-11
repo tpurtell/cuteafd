@@ -253,7 +253,8 @@ impl Opened {
         admitted.validate_layers(&layers)?;
         // Qwen4 MoE MC quants (#610) run the same shared EXL3 executor as Flash Next, over
         // the exl3-qwen4moe packages: BF16 token rows in (no FP8 wire), one static bind
-        // capacity per rank, and a FITQ checkpoint's int8 prefill exports by default.
+        // capacity per rank, and a FITQ t4/t6 checkpoint's int8 prefill exports by default (FITQ
+        // SyAv t2/t3 packages have none: their routed prefill runs A16, `Policy::routed_for`).
         let moe = self.cfg.architecture == super::Qwen4Architecture::Moe;
         ensure!(!moe || catalog.exl3().is_some(), "Qwen4 MoE expert catalogs are MC EXL3 only");
         let geometry = if moe { cuteafd_core::ExpertGeometry::QWEN4_MOE } else { cuteafd_core::ExpertGeometry::QWEN4 };
@@ -267,7 +268,7 @@ impl Opened {
         };
         let prefill = match catalog.exl3() {
             Some(exl3) if moe => crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(
-                args.fitq_prefill, exl3.codebook()),
+                args.fitq_prefill.routed_for(exl3.codebook(), exl3.decoder_tiers()), exl3.codebook()),
             _ => crate::shared::experts::exl3::execution::Exl3Prefill::A16,
         };
         let whole_package = |args: &EngineArgs, catalog: &OfficialV41Catalog| if moe {

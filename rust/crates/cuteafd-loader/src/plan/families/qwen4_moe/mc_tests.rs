@@ -1,6 +1,7 @@
-//! MC EXL3 quants of Qwen4-35B-A3B (MCG, MUL1, FITQ K4 experts; #610 milestone 1) over a
-//! synthetic checkpoint in the #607 contract: the loader, catalog, plan and the QwenMoe
-//! recipe's EXL3 routed owners at CORE_VIEW=original on 1 and 2 RTX.
+//! MC EXL3 quants of Qwen4-35B-A3B over a synthetic checkpoint in the #607 contract: MCG,
+//! MUL1 and FITQ K4 experts (#610 milestone 1), MCG and MUL1 K2 and FITQ SyAv K2/K3 (#619),
+//! each with K4 MTP-layer experts. The loader, catalog, plan and the QwenMoe recipe's EXL3
+//! routed owners at CORE_VIEW=original on 1 and 2 RTX.
 use super::*;
 use crate::families::qwen4::moe_fp8::{InventoryError, Publication, Qwen4MoeMc};
 use crate::plan::checkpoint::{CheckpointView, CoreView};
@@ -8,26 +9,41 @@ use crate::plan::{testing, PlanInput, PlanOptions};
 
 const CODEBOOKS: [&str; 3] = ["mcg", "mul1", "fitq"];
 
-fn snapshot(codebook: &'static str) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    testing::write_qwen4_moe_mc_snapshot(dir.path(), codebook);
-    dir
+/// One MC quant: codebook, target-layer routed width, the decoder tiers the catalog
+/// resolves and the routed package the plan selects.
+struct Quant {
+    codebook: &'static str,
+    bits: usize,
+    tiers: [usize; 2],
+    package: &'static str,
 }
 
-fn package(codebook: &str) -> &'static str {
-    match codebook { "fitq" => "qwen4moe:exl3-k46-fitq", "mul1" => "qwen4moe:exl3-k45-mul1", _ => "qwen4moe:exl3-k45" }
+const QUANTS: [Quant; 7] = [
+    Quant { codebook: "mcg", bits: 4, tiers: [4, 5], package: "qwen4moe:exl3-k45" },
+    Quant { codebook: "mul1", bits: 4, tiers: [4, 5], package: "qwen4moe:exl3-k45-mul1" },
+    Quant { codebook: "fitq", bits: 4, tiers: [4, 6], package: "qwen4moe:exl3-k46-fitq" },
+    Quant { codebook: "mcg", bits: 2, tiers: [2, 3], package: "qwen4moe:exl3-k23" },
+    Quant { codebook: "mul1", bits: 2, tiers: [2, 3], package: "qwen4moe:exl3-k23-mul1" },
+    Quant { codebook: "fitq", bits: 2, tiers: [2, 3], package: "qwen4moe:exl3-k23-fitq" },
+    Quant { codebook: "fitq", bits: 3, tiers: [2, 3], package: "qwen4moe:exl3-k23-fitq" },
+];
+
+fn snapshot(codebook: &'static str, bits: usize) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    testing::write_qwen4_moe_mc_snapshot(dir.path(), codebook, bits);
+    dir
 }
 
 #[test]
 fn mc_configs_open_as_exl3_publications_and_keep_the_official_geometry() {
     for codebook in CODEBOOKS {
-        let config = testing::qwen4_moe_mc_config(codebook);
+        let config = testing::qwen4_moe_mc_config(codebook, 4);
         assert_eq!(Qwen4MoeFp8::publication(&config).unwrap(), Publication::Exl3);
         let model = QWEN4_MOE.open(&Checkpoint { view: None, snapshot: "/model".into(), config: config.clone(),
             quantize_config: None, weight_map: Default::default(), tensors: Vec::new(), missing_shards: Vec::new(),
             shard_bytes: 0 }).unwrap();
         assert_eq!((model.spec().family, model.spec().layers.len()), ("qwen4_moe", 40));
-        assert!(model.spec().notes[0].contains("MC EXL3 K4"), "{:?}", model.spec().notes);
+        assert!(model.spec().notes[0].contains("MC EXL3 K2/K3/K4"), "{:?}", model.spec().notes);
         // Unknown quantization methods and codebooks are refused before any header.
         let mut other = config.clone();
         other["quantization_config"]["codebook"] = "mcg2".into();
@@ -40,7 +56,7 @@ fn mc_configs_open_as_exl3_publications_and_keep_the_official_geometry() {
 #[test]
 fn mc_original_view_inventory_accepts_the_contract_and_refuses_breaks() -> anyhow::Result<()> {
     for codebook in CODEBOOKS {
-        let dir = snapshot(codebook);
+        let dir = snapshot(codebook, 4);
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let open = || Checkpoint::open_view(&view);
         let checkpoint = open()?;
@@ -80,42 +96,69 @@ fn mc_original_view_inventory_accepts_the_contract_and_refuses_breaks() -> anyho
     Ok(())
 }
 
+/// Each quant's target-layer widths select its package's decoder tiers; the MTP layer's
+/// K4 experts sit in the catalog as draft stage 0 without widening them (#619).
 #[test]
-fn mc_expert_catalog_selects_the_qwen4moe_package_per_codebook() -> anyhow::Result<()> {
-    for (codebook, expected, tiers, name) in [
-        ("mcg", crate::Exl3Codebook::Mcg, [4, 5], "exl3-qwen4moe-k45"),
-        ("mul1", crate::Exl3Codebook::Mul1, [4, 5], "exl3-qwen4moe-k45-mul1"),
-        ("fitq", crate::Exl3Codebook::Fitq, [4, 6], "exl3-qwen4moe-k46-fitq"),
-    ] {
-        let dir = snapshot(codebook);
+fn mc_expert_catalog_selects_the_qwen4moe_package_per_quant() -> anyhow::Result<()> {
+    for quant in &QUANTS {
+        let (codebook, bits) = (quant.codebook, quant.bits);
+        let dir = snapshot(codebook, bits);
         let catalog = crate::read_expert_catalog_view(&CheckpointView::select(dir.path(), CoreView::Original)?)?;
         let exl3 = catalog.exl3().expect("EXL3 routed catalog");
-        assert_eq!((exl3.codebook(), exl3.decoder_tiers()), (expected, &tiers[..]), "{codebook}");
-        assert_eq!(exl3.package_name("qwen4moe"), name);
+        assert_eq!((exl3.codebook().marker(), exl3.decoder_tiers()), (codebook, &quant.tiers[..]), "{codebook} K{bits}");
+        assert_eq!(exl3.package_name("qwen4moe"), quant.package.replace("qwen4moe:exl3-", "exl3-qwen4moe-"));
         let shape = catalog.routed_experts();
         assert_eq!((shape.layers, shape.first_layer, shape.experts, shape.topk, shape.hidden, shape.intermediate),
             (40, 0, 256, 8, 2048, 512));
         assert!(shape.geometry()?.same_shape(&cuteafd_core::ExpertGeometry::QWEN4_MOE));
         assert_eq!(shape.geometry()?.family(), Some("qwen4moe"));
+        let widths = |prefix: &str| exl3.projections.values().filter(|p| p.name.starts_with(prefix))
+            .map(|p| p.bits).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(widths("model.language_model.layers."), std::collections::BTreeSet::from([bits]));
+        assert_eq!(widths("mtp.layers.0."), std::collections::BTreeSet::from([4]), "{codebook} K{bits}");
+        // FITQ SyAv projections are the t2/t3 codes, with their row scales.
+        if codebook == "fitq" {
+            let code = format!("fitq_t{bits}");
+            assert!(exl3.projections.values().filter(|p| p.name.starts_with("model.")).all(|p|
+                p.codebook.native_name(p.bits) == code));
+        }
     }
     Ok(())
 }
 
+/// The routed packages the plan names, per stored expert width and codebook.
 #[test]
-fn mc_plan_routes_experts_to_the_codebook_package_and_refuses_compact_views() -> anyhow::Result<()> {
-    for codebook in CODEBOOKS {
-        let dir = snapshot(codebook);
+fn mc_package_follows_the_routed_width_family() {
+    use crate::Exl3Codebook::{Fitq, Mcg, Mul1};
+    for (bits, codebook, package) in [(4, Mcg, Some("qwen4moe:exl3-k45")), (5, Mul1, Some("qwen4moe:exl3-k45-mul1")),
+        (2, Mcg, Some("qwen4moe:exl3-k23")), (2, Mul1, Some("qwen4moe:exl3-k23-mul1")),
+        (4, Fitq, Some("qwen4moe:exl3-k46-fitq")), (6, Fitq, Some("qwen4moe:exl3-k46-fitq")),
+        (2, Fitq, Some("qwen4moe:exl3-k23-fitq")), (3, Fitq, Some("qwen4moe:exl3-k23-fitq")),
+        // No shipped package: uniform MCG/MUL1 K3 resolves k34, FITQ K5/plain8 has no routed tier.
+        (3, Mcg, None), (3, Mul1, None), (6, Mcg, None), (5, Fitq, None), (8, Fitq, None)] {
+        assert_eq!(mc_package(bits, codebook).as_deref(), package, "K{bits} {codebook:?}");
+    }
+}
+
+#[test]
+fn mc_plan_routes_experts_to_the_quant_package_and_refuses_compact_views() -> anyhow::Result<()> {
+    for quant in &QUANTS {
+        let (codebook, bits) = (quant.codebook, quant.bits);
+        let dir = snapshot(codebook, bits);
         let report = PlanInput::open(dir.path())?.plan(&PlanOptions::default())?;
         assert_eq!(report.family.as_deref(), Some("qwen4_moe"));
         let contract = report.experts.as_ref().expect("routed expert contract");
-        assert_eq!(contract.package, package(codebook));
+        assert_eq!(contract.package, quant.package, "{codebook} K{bits}");
         // Spark EXL3 layouts are a follow-up: every routed layer stays on the RTX coordinators.
         assert!(contract.spark_worlds.is_empty() && contract.local.is_ok(), "{contract:?}");
         let routed = report.components.iter().find(|c| c.component == Component::RoutedExpert).unwrap();
-        assert_eq!(routed.rejected, 0, "{codebook}: {:?}", routed.rejections);
+        assert_eq!(routed.rejected, 0, "{codebook} K{bits}: {:?}", routed.rejections);
         // The native MTP layer's EXL3 experts are not run (optional; DFlash2 speculates).
         let mtp = report.components.iter().find(|c| c.component == Component::SpeculatorExpert).unwrap();
         assert!(mtp.rejections.iter().any(|r| r.reason.contains("DFlash2")), "{:?}", mtp.rejections);
+        if bits != 4 {
+            continue;
+        }
         for compact in [CoreView::K8Compact, CoreView::K6Compact] {
             let view = CheckpointView::select(dir.path(), compact)?;
             let report = PlanInput::open_view(&view)?.plan(&PlanOptions::default())?;
@@ -130,12 +173,15 @@ fn mc_plan_routes_experts_to_the_codebook_package_and_refuses_compact_views() ->
 
 /// The offline `--layout` plan prices every routed layer as the shared EXL3 executor's owners
 /// (one packed arena and the installed package's workspace per rank) on 1 RTX (whole) and
-/// 2 RTX (TP2 halves), and fails closed without the codebook's package.
+/// 2 RTX (TP2 halves), and fails closed without the quant's package. `FITQ_PREFILL=int8`
+/// sizes FITQ t4/t6's A8 prefill exports only: the SyAv t2/t3 package has none and its
+/// int8 plan prices exactly the A16 workspace (#619).
 #[test]
 fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
     use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit;
+    use crate::plan::fitq_prefill::Policy;
     use crate::plan::{layout::LayoutOptions, MediaMode};
-    let options = |rtx: usize, manifest: &std::path::Path, fitq: crate::plan::fitq_prefill::Policy| {
+    let options = |rtx: usize, manifest: &std::path::Path, fitq: Policy| {
         let mut layout = LayoutOptions::default();
         layout.rtx_bytes = vec![crate::placement::inventory::PRO_TOTAL_BYTES; rtx];
         layout.head_split = rtx == 2;
@@ -149,25 +195,28 @@ fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
         PlanOptions { placement: crate::plan::ExpertPlacement::Local, vision: MediaMode::Off, audio: MediaMode::Off,
             draft_ownership: Some(crate::plan::spec::DraftOwnership::None), layout: Some(layout), ..Default::default() }
     };
-    for codebook in CODEBOOKS {
-        let dir = snapshot(codebook);
+    for quant in &QUANTS {
+        let (codebook, bits) = (quant.codebook, quant.bits);
+        let dir = snapshot(codebook, bits);
         let input = PlanInput::open(dir.path())?;
         let kit = tempfile::tempdir()?;
         let (manifest, _) = build_union_program_kit(kit.path(), false)?;
-        // No installed package: the refusal names the codebook's export.
+        // No installed package: the refusal names the quant's export.
         let missing = input.plan(&options(1, &manifest, Default::default()))?;
         assert!(!missing.native_serving_admitted);
-        let export = package(codebook).replace("qwen4moe:exl3-", "exl3-qwen4moe-");
+        let export = quant.package.replace("qwen4moe:exl3-", "exl3-qwen4moe-");
         assert!(missing.hints.iter().any(|h| h.what.contains(&export) || h.how.contains(&export)),
-            "{codebook}: {:?}", missing.hints.iter().map(|h| (&h.what, &h.how)).filter(|(w, _)| !w.contains("other than"))
-                .collect::<Vec<_>>());
-        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook);
+            "{codebook} K{bits}: {:?}", missing.hints.iter().map(|h| (&h.what, &h.how))
+                .filter(|(w, _)| !w.contains("other than")).collect::<Vec<_>>());
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, quant.tiers);
+        // MCG/MUL1 K2 has no FITQ prefill to compare: one policy keeps the sweep short.
+        let policies = if codebook == "fitq" || bits == 4 { &[Policy::Int8, Policy::Exact][..] } else { &[Policy::Int8] };
         let mut workspace = Vec::new();
-        for policy in [crate::plan::fitq_prefill::Policy::Int8, crate::plan::fitq_prefill::Policy::Exact] {
+        for &policy in policies {
             for rtx in [1usize, 2] {
                 let report = input.plan(&options(rtx, &manifest, policy))?;
                 assert!(report.fits && report.placement_supported && report.native_serving_admitted,
-                    "{codebook} {rtx} RTX {policy}: {:?}", report.hints);
+                    "{codebook} K{bits} {rtx} RTX {policy}: {:?}", report.hints);
                 assert_eq!(report.onboard_layers, Some(40));
                 assert!(report.wip_launchable() && !report.executable());
                 let layout = report.memory_layout.as_ref().unwrap();
@@ -177,7 +226,7 @@ fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
                 for device in &layout.devices {
                     let arena = device.items.iter().any(|item| item.group == "weight arena"
                         && item.category == cuteafd_core::memory_layout::Category::Experts);
-                    assert!(arena && workspace_bytes(device) > 0, "{codebook} {rtx} RTX: {:?}",
+                    assert!(arena && workspace_bytes(device) > 0, "{codebook} K{bits} {rtx} RTX: {:?}",
                         device.items.iter().map(|i| (&i.group, i.bytes)).collect::<Vec<_>>());
                 }
                 if rtx == 1 {
@@ -185,8 +234,11 @@ fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
                 }
             }
         }
-        // FITQ_PREFILL=int8 sizes FITQ's A8 prefill exports; other codebooks ignore it.
-        assert_eq!(workspace[0] != workspace[1], codebook == "fitq", "{codebook}: {workspace:?}");
+        // FITQ_PREFILL=int8 sizes FITQ t4/t6's A8 prefill exports; SyAv and other codebooks ignore it.
+        if workspace.len() == 2 {
+            assert_eq!(workspace[0] != workspace[1], quant.tiers == [4, 6] && codebook == "fitq",
+                "{codebook} K{bits}: {workspace:?}");
+        }
     }
     Ok(())
 }
