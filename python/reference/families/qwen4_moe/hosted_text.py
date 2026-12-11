@@ -42,6 +42,20 @@ NORMALIZED_EVIDENCE_SCHEMA = "cuteafd.qwen4_moe.hosted-evidence/4"
 NORMALIZED_ROUTE = "openrouter-visible-text-native-local-render-with-public-fixture-context-and-proved-trailing-whitespace-prefix"
 NORMALIZED_USAGE = "exact-visible-and-structured-public-fixture-context-with-proved-trailing-whitespace-prefix"
 NORMALIZED_EXTENT_MODE = "length-reasoning-prefix-proved-trailing-whitespace-normalization"
+WIRE_FREE_POLICY_SCHEMA = "cuteafd.qwen4_moe.hosted-policy/5"
+WIRE_FREE_SCHEMA = "cuteafd.qwen4_moe.hosted-own-text/4"
+WIRE_FREE_EVIDENCE_SCHEMA = "cuteafd.qwen4_moe.hosted-evidence/5"
+WIRE_FREE_ROUTE = "openrouter-visible-text-native-local-render-wire-tool-free"
+WIRE_FREE_USAGE = "exact-wire-tool-free-visible-native-segments"
+WIRE_FREE_TOOL_POLICY = "none-wire-tool-free"
+WIRE_FREE_RECIPE = "hosted-wire-tool-free-ad/1"
+WIRE_FREE_VERSION_SUFFIX = "-hosted-wire-tool-free-ad-1"
+WIRE_FREE_DEVIATION_SCHEMA = "cuteafd.qwen4_moe.hosted-wire-tool-free-deviation/1"
+WIRE_FREE_FIELDS = ("hosted_deviation_manifest_sha256", "hosted_recipe_identity_sha256")
+WIRE_FREE_IDS = tuple(f"{block}{i:02d}" for block,n in (("a",26),("b",12),("d",6),("e",9)) for i in range(n))
+STOP_NATIVE_MODE = "stop-exact-trainable-prefix-local-historical-separator"
+MID_CONTENT_MODE = "length-visible-reasoning-content-exact-native-prefix"
+
 TRIM_RULE = "proved-native-trailing-ascii-layout-prefix"
 TRIM_WHITELIST = (9, 10, 13, 32)
 TRIM_WHITELIST_SHA256 = "899f8d91f6f0d4cc94d434ea46b94aa3d8e46ab4fb6e459bfbbec16236472772"
@@ -96,6 +110,77 @@ def normalized_policy(policy):
     return policy.get("schema") == NORMALIZED_POLICY_SCHEMA
 
 
+def wire_free_policy(policy):
+    return policy.get("schema") == WIRE_FREE_POLICY_SCHEMA
+
+
+def normalization_policy(policy):
+    return normalized_policy(policy) or wire_free_policy(policy)
+
+
+def complete_receipt_policy(policy):
+    return context_policy(policy) or wire_free_policy(policy)
+
+
+def wire_free_recipe_version(deviation_hash):
+    if not sources.digest_is_sha256(deviation_hash):
+        raise ValueError("wire-free deviation digest differs")
+    rules = {"id": WIRE_FREE_RECIPE, "max_turns_per_window": 1,
+             "wire_tool_policy": WIRE_FREE_TOOL_POLICY, "scored_end": "last-512-native-positions",
+             "trailing_context": "standard-v2-exact-context", "json_validity": "provenance-only",
+             "deviation_manifest_sha256": deviation_hash}
+    return {**rules, "sha256": digest(rules)}
+
+
+def wire_free_fixture_identity():
+    return {**fixture_identity(), "tool_policy": WIRE_FREE_TOOL_POLICY, "max_context_turns": 0}
+
+
+def validate_deviation_manifest(manifest, policy=None):
+    from .qualification import IDENTITY
+    required = {"schema", "id", "fixture_inventory_sha256", "fixture_adapter_sha256",
+                "native_tokenizer_sha256", "cases"}
+    fixture = wire_free_fixture_identity()
+    if (not isinstance(manifest, dict) or set(manifest) != required
+            or manifest["schema"] != WIRE_FREE_DEVIATION_SCHEMA or manifest["id"] != WIRE_FREE_RECIPE
+            or manifest["fixture_inventory_sha256"] != fixture["inventory_sha256"]
+            or manifest["fixture_adapter_sha256"] != fixture["adapter_sha256"]
+            or manifest["native_tokenizer_sha256"] != IDENTITY["tokenizer_sha256"]
+            or not isinstance(manifest["cases"], list)
+            or any(not isinstance(c, dict) for c in manifest["cases"])
+            or [c.get("id") for c in manifest["cases"]] != list(WIRE_FREE_IDS)):
+        raise ValueError("wire-free deviation manifest identity or exact case inventory differs")
+    case_fields = {"id", "body_sha256", "ordered_request_sha256", "native_prompt_ids_sha256",
+                   "native_prompt_tokens", "bucket"}
+    for c in manifest["cases"]:
+        if (set(c) != case_fields or any(not sources.digest_is_sha256(c[k]) for k in
+                  ("body_sha256", "ordered_request_sha256", "native_prompt_ids_sha256"))
+                or type(c["native_prompt_tokens"]) is not int or not 1 <= c["native_prompt_tokens"] <= MAX_TOKENS
+                or c["bucket"] not in ("0-2K", "2-8K", "8-16K")):
+            raise ValueError("wire-free precommitted case geometry differs")
+        if c["id"].startswith("a"):
+            i = int(c["id"][1:])
+            if c["bucket"] != ("0-2K" if i < 8 else "2-8K" if i < 20 else "8-16K"):
+                raise ValueError("wire-free precommitted A stratum differs")
+    if len({c["ordered_request_sha256"] for c in manifest["cases"]}) != len(WIRE_FREE_IDS):
+        raise ValueError("wire-free precommit repeats request")
+    if policy is not None and (not wire_free_policy(policy)
+            or digest(manifest) != policy["deviation_manifest_sha256"]
+            or wire_free_recipe_version(digest(manifest))["sha256"] != policy["recipe_identity_sha256"]):
+        raise ValueError("wire-free deviation manifest differs from policy binding")
+    return manifest
+
+
+def validate_wire_free_panel_identity(panel, policy):
+    manifest = validate_deviation_manifest(panel.get("recipe", {}).get("deviation_manifest"), policy)
+    if (panel["recipe"].get("version") != wire_free_recipe_version(digest(manifest))
+            or not isinstance(panel.get("version"), str)
+            or not panel["version"].endswith(WIRE_FREE_VERSION_SUFFIX)):
+        raise ValueError("wire-free recipe identity or set version differs")
+    return manifest
+
+
+
 def fixture_inventory():
     # This is the checked-in public fixture, never a caller-supplied root.
     root = Path(__file__).resolve().parents[4]
@@ -135,7 +220,27 @@ def normalized_arm(arm):
     return arm.get("generation_identity_schema") == NORMALIZED_SCHEMA
 
 
+def wire_free_arm(arm):
+    return arm.get("generation_identity_schema") == WIRE_FREE_SCHEMA
+
+
+
 def _valid_context_arm(arm):
+    if wire_free_arm(arm):
+        try:
+            fixture = wire_free_fixture_identity()
+        except (OSError, ValueError):
+            return False
+        return (arm.get("generation_route") == WIRE_FREE_ROUTE and arm.get("hosted_usage_matching") == WIRE_FREE_USAGE
+                and tuple(arm.get(k) for k in CONTEXT_FIELDS) ==
+                    (fixture["inventory_sha256"], fixture["adapter_sha256"], WIRE_FREE_TOOL_POLICY, 0)
+                and type(arm.get("hosted_context_turn_limit")) is int
+                and tuple(arm.get(k) for k in TRIM_FIELDS) == (TRIM_RULE, TRIM_WHITELIST_SHA256, TRIM_BOUND)
+                and all(sources.digest_is_sha256(arm.get(k)) for k in WIRE_FREE_FIELDS)
+                and arm["hosted_recipe_identity_sha256"] == wire_free_recipe_version(
+                    arm["hosted_deviation_manifest_sha256"])["sha256"])
+    if any(k in arm for k in WIRE_FREE_FIELDS):
+        return False
     if not context_arm(arm):
         return (arm.get("generation_identity_schema") == SCHEMA and arm.get("generation_route") == ROUTE
                 and arm.get("hosted_usage_matching") in (STRICT_USAGE, LENGTH_USAGE)
@@ -159,6 +264,8 @@ def _valid_context_arm(arm):
 
 
 def evidence_schema(policy):
+    if wire_free_policy(policy):
+        return WIRE_FREE_EVIDENCE_SCHEMA
     if normalized_policy(policy):
         return NORMALIZED_EVIDENCE_SCHEMA
     return CONTEXT_EVIDENCE_SCHEMA if context_policy(policy) else EVIDENCE_SCHEMA
@@ -169,12 +276,14 @@ def validate_policy(policy):
             "revision", "precision", "reasoning", "max_requests", "max_total_prompt_tokens",
             "max_total_completion_tokens", "max_total_microusd", "max_call_prompt_tokens",
             "max_call_microusd", "approval", "usage_matching"}
-    if isinstance(policy, dict) and context_policy(policy):
+    if isinstance(policy, dict) and complete_receipt_policy(policy):
         keys.add("fixture")
-        if normalized_policy(policy):
+        if normalization_policy(policy):
             keys.add("normalization")
+        if wire_free_policy(policy):
+            keys.update(("deviation_manifest_sha256", "recipe_identity_sha256"))
     if (not isinstance(policy, dict) or set(policy) != keys
-            or policy["schema"] not in (POLICY_SCHEMA, CONTEXT_POLICY_SCHEMA, NORMALIZED_POLICY_SCHEMA)
+            or policy["schema"] not in (POLICY_SCHEMA, CONTEXT_POLICY_SCHEMA, NORMALIZED_POLICY_SCHEMA, WIRE_FREE_POLICY_SCHEMA)
             or policy["endpoint"] != ENDPOINT or policy["revision"] != "unknown"
             or policy["precision"] != "unknown"):
         raise ValueError("hosted policy must disclose unknown provider revision/precision")
@@ -184,7 +293,18 @@ def validate_policy(policy):
     if not re.fullmatch(r"[a-z0-9][a-z0-9_./:-]*", policy["model_id"]) or not re.fullmatch(
             r"[a-z0-9][a-z0-9_-]*", policy["provider_slug"]):
         raise ValueError("hosted model/provider slug differs")
-    if context_policy(policy):
+    if wire_free_policy(policy):
+        if (policy["usage_matching"] != WIRE_FREE_USAGE or policy["fixture"] != wire_free_fixture_identity()
+                or policy["model_id"] != "qwen/qwen4-35b-a3b" or policy["response_model"] != policy["model_id"]
+                or policy["provider"] != "Alibaba" or policy["provider_slug"] != "alibaba"
+                or type(policy["fixture"]["max_context_turns"]) is not int
+                or not sources.digest_is_sha256(policy["deviation_manifest_sha256"])
+                or policy["recipe_identity_sha256"] != wire_free_recipe_version(policy["deviation_manifest_sha256"])["sha256"]):
+            raise ValueError("wire-free policy requires exact deviation/fixture identity")
+        norm = policy["normalization"]
+        if norm != trim_policy_binding() or any(type(x) is not int for x in norm["allowed_trailing_bytes"]):
+            raise ValueError("wire-free policy requires exact trailing ASCII layout binding")
+    elif context_policy(policy):
         expected_usage = NORMALIZED_USAGE if normalized_policy(policy) else CONTEXT_USAGE
         if (policy["usage_matching"] != expected_usage or policy["fixture"] != fixture_identity()
                 or type(policy["fixture"]["max_context_turns"]) is not int):
@@ -202,6 +322,14 @@ def validate_policy(policy):
                 "max_call_prompt_tokens", "max_call_microusd"):
         if type(policy[key]) is not int or policy[key] <= 0:
             raise ValueError("hosted policy requires positive bounded usage caps")
+    if wire_free_policy(policy) and (
+            policy["max_requests"] != len(WIRE_FREE_IDS)
+            or policy["max_total_completion_tokens"] != 1024 * len(WIRE_FREE_IDS)
+            or policy["max_call_prompt_tokens"] > 20000
+            or policy["max_total_prompt_tokens"] > policy["max_call_prompt_tokens"] * len(WIRE_FREE_IDS)
+            or policy["max_total_microusd"] > 2500000
+            or policy["max_call_microusd"] * len(WIRE_FREE_IDS) > policy["max_total_microusd"]):
+        raise ValueError("wire-free policy requires exact 53-call aggregate ceiling")
     return policy
 
 
@@ -214,7 +342,14 @@ def policy_identity(policy):
             "hosted_model": policy["model_id"], "hosted_provider": policy["provider"],
             "hosted_response_model": policy["response_model"], "hosted_revision": "unknown",
             "hosted_precision": "unknown"}
-    if context_policy(policy):
+    if wire_free_policy(policy):
+        f = policy["fixture"]
+        result.update(generation_identity_schema=WIRE_FREE_SCHEMA, generation_route=WIRE_FREE_ROUTE,
+                      **dict(zip(CONTEXT_FIELDS, (f["inventory_sha256"], f["adapter_sha256"],
+                                                 WIRE_FREE_TOOL_POLICY, 0))))
+        result.update(zip(TRIM_FIELDS, (TRIM_RULE, TRIM_WHITELIST_SHA256, TRIM_BOUND)))
+        result.update(zip(WIRE_FREE_FIELDS, (policy["deviation_manifest_sha256"], policy["recipe_identity_sha256"])))
+    elif context_policy(policy):
         f = policy["fixture"]
         result.update(generation_identity_schema=(NORMALIZED_SCHEMA if normalized_policy(policy) else CONTEXT_SCHEMA),
                       generation_route=(NORMALIZED_ROUTE if normalized_policy(policy) else CONTEXT_ROUTE),
@@ -280,6 +415,14 @@ def validate_request(request, policy, *, preview=False):
             or request.get("stream") is not False or not isinstance(request.get("messages"), list)
             or not request["messages"] or "reasoning_effort" in request):
         raise ValueError("hosted resolved request differs from reviewed route/recipe")
+    if wire_free_policy(policy):
+        if (set(request) != {"model", "provider", "reasoning", "messages", "max_tokens", "temperature", "seed", "stream"}
+                or any(not isinstance(m, dict) or set(m) != {"role", "content"}
+                       or m["role"] not in ("system", "user") or not isinstance(m["content"], str)
+                       for m in request["messages"])
+                or not any(m["role"] == "user" for m in request["messages"])):
+            raise ValueError("wire-free request forbids wire injections and previous assistant/tool turns")
+
 
 
 def validate_response(response, policy):
@@ -308,6 +451,9 @@ def validate_response(response, policy):
                    or not valid_arguments(call) for call in calls)
             or not (reasoning or content or calls)):
         raise ValueError("hosted response cannot reconstruct visible text/tool call")
+    if wire_free_policy(policy) and (calls or choice["finish_reason"] == "tool_calls"
+            or msg.get("refusal") or ("tool_calls" in msg and msg["tool_calls"] not in (None, []))):
+        raise ValueError("wire-free response cannot contain tool envelope or refusal")
     if choice["finish_reason"] == "length" and calls:
         raise ValueError("hosted cut tool call cannot be labelled or executed")
     usage = response.get("usage", {})
@@ -552,12 +698,112 @@ def _normalized_reasoning_prefix(tokenizer, encoder, choice, message, usage, req
     return retained_ids, extent, retained
 
 
+def _wire_free_details(choice, message):
+    """Wire-free accepts only observable visible data, never opaque details."""
+    raw = choice["message"]
+    for key in ("reasoning", "reasoning_content", "content"):
+        if raw.get(key) is not None and not isinstance(raw[key], str):
+            raise ValueError("wire-free visible response fields must be text")
+    if ("reasoning" in raw and "reasoning_content" in raw
+            and raw["reasoning"] is not None and raw["reasoning_content"] is not None
+            and raw["reasoning"] != raw["reasoning_content"]):
+        raise ValueError("wire-free visible reasoning fields differ")
+    details = raw.get("reasoning_details")
+    if details is None or details == []:
+        return
+    if (not isinstance(details, list) or len(details) != 1 or not isinstance(details[0], dict)
+            or set(details[0]) != {"type", "text", "format", "index"}
+            or details[0]["type"] != "reasoning.text" or details[0]["format"] != "unknown"
+            or type(details[0]["index"]) is not int or details[0]["index"] != 0
+            or not message["reasoning_content"] or details[0]["text"] != message["reasoning_content"]):
+        raise ValueError("wire-free response contains unobservable reasoning details")
+
+
+def _wire_free_native_completion(tokenizer, encoder, choice, message, usage, request, full, spans):
+    """Exact structural reconciliation, no provider-native ID/control claim.
+
+    Observed stop convention (master19166): provider counts the historical
+    trainable prefix, not the terminal nontrainable newline. Keep the complete
+    local historical rendering including newline, with every control labelled
+    ctx. Mid-content length uses the exact visible prefix through content;
+    only the terminal historical closure is locally synthesized. That latter
+    mode is structural proof-first (not an empirical provider convention).
+    No +/- offsets. Any other provider count/trim or native geometry is RED.
+    """
+    reasoning, content = message["reasoning_content"], message["content"]
+    if reasoning != reasoning.strip() or content != content.strip():
+        raise ValueError("wire-free stop or mid-content length refuses outer visible trimming")
+    native = sys.modules[type(encoder).__module__]
+    expected = []
+    if reasoning:
+        expected.append(("asst/think", reasoning, False, True))
+    expected.append(("asst/think", native.THINK_C, True, True))
+    if content:
+        expected.append(("asst/content", content, False, True))
+    expected.extend((("asst/role", native.IM_END, True, True), ("asst/role", "\n", True, False)))
+    if len(spans) != len(expected):
+        raise ValueError("wire-free exact native segment inventory differs")
+    segment_proofs, all_ids, all_roles = [], [], []
+    byte_cursor = 0
+    for (seg, ids), (tag, text, allowed, trainable) in zip(spans, expected):
+        raw_b = text.encode("utf-8", errors="strict")
+        expected_ids = list(tokenizer.tokenize_segment(text, allow_special=allowed))
+        if ((seg.tag, seg.text, seg.allow_special, seg.trainable) != (tag, text, allowed, trainable)
+                or not ids or ids != expected_ids
+                or tokenizer.decode(ids, skip_special_tokens=False).encode("utf-8", errors="strict") != raw_b):
+            raise ValueError("wire-free exact native segment bytes/IDs/flags differ")
+        segment_proofs.append({"tag": tag, "allow_special": allowed, "trainable": trainable,
+            "token_span": [len(all_ids), len(all_ids)+len(ids)], "byte_span": [byte_cursor, byte_cursor+len(raw_b)],
+            "utf8_bytes": len(raw_b), "bytes_sha256": sha(raw_b), "ids_sha256": digest(ids),
+            "ownership": "local-structural-context" if allowed else "visible-data"})
+        all_ids.extend(ids)
+        all_roles.extend(["ctx" if allowed else "gen"]*len(ids))
+        byte_cursor += len(raw_b)
+    if all_ids != full:
+        raise ValueError("wire-free exact native full completion differs")
+    R = list(tokenizer.tokenize_segment(reasoning, allow_special=False))
+    C = list(tokenizer.tokenize_segment(content, allow_special=False))
+    if usage["completion_tokens_details"]["reasoning_tokens"] != len(R):
+        raise ValueError("wire-free raw reasoning count differs")
+    finish = choice["finish_reason"]
+    if finish == "stop":
+        # Trainable flags prove the counted local structural prefix, but do
+        # not label the template controls as visible provider-generated data.
+        prefix_end = len(full) - len(spans[-1][1])
+        if not all(x.trainable for x,_ in spans[:-1]) or spans[-1][0].trainable:
+            raise ValueError("wire-free stop historical separator ownership differs")
+        if usage["completion_tokens"] != prefix_end:
+            raise ValueError("wire-free stop exact trainable prefix count differs")
+        kept, roles = full, all_roles
+        extent = _completion_extent(full, full, [], mode=STOP_NATIVE_MODE)
+        extent["historical_separator"] = segment_proofs[-1]
+    elif finish == "length" and content:
+        prefix_end = len(full) - sum(len(ids) for _,ids in spans[-2:])
+        if usage["completion_tokens"] != request["max_tokens"] or usage["completion_tokens"] != prefix_end:
+            raise ValueError("wire-free mid-content length exact visible prefix count differs")
+        kept, roles = full[:prefix_end], all_roles[:prefix_end]
+        extent = _completion_extent(full, kept, spans[-2:], mode=MID_CONTENT_MODE)
+    else:
+        raise ValueError("wire-free unsupported native finish geometry")
+    extent.update({"provider_reported_completion_tokens": usage["completion_tokens"],
+                   "provider_reported_reasoning_tokens": usage["completion_tokens_details"]["reasoning_tokens"],
+                   "provider_accounted_native_prefix_tokens": prefix_end,
+                   "requested_max_tokens": request["max_tokens"],
+                   "raw_visible_reasoning_tokens": len(R), "raw_visible_content_tokens": len(C),
+                   "raw_reasoning_bytes_sha256": sha(reasoning.encode()), "raw_content_bytes_sha256": sha(content.encode()),
+                   "native_segment_proof": segment_proofs,
+                   "provider_native_ids_attested": False})
+    return kept, roles, extent
+
+
 def reconstruct(renderer, request, response, policy):
     """Exact local prefix check; label visible data, never template wrappers/tools."""
     validate_request(request, policy)
-    if context_policy(policy):
+    if complete_receipt_policy(policy):
         public_wire(request)
     choice, message, _ = validate_response(response, policy)
+    if wire_free_policy(policy):
+        _wire_free_details(choice, message)
     offered = {tool.get("function", {}).get("name") for tool in request.get("tools", [])}
     if any(call["function"]["name"] not in offered for call in message["tool_calls"]):
         raise ValueError("hosted response called an unoffered tool")
@@ -590,7 +836,7 @@ def reconstruct(renderer, request, response, policy):
     usage = response["usage"]
     # /4 alone permits a proved trailing reasoning trim. Dispatch it before
     # the ordinary count path, even if removed IDs numerically cancel closure.
-    normalized = normalized_policy(policy)
+    normalized = normalization_policy(policy)
     if normalized and message["content"] != message["content"].strip():
         raise ValueError("hosted normalized policy refuses content trimming")
     normalize_reasoning = normalized and message["reasoning_content"] != message["reasoning_content"].strip()
@@ -636,6 +882,21 @@ def reconstruct(renderer, request, response, policy):
         # Only the normalized retained message is available for local history;
         # discarded raw whitespace remains in the immutable raw response.
         message = {**message, "reasoning_content": retained}
+    elif wire_free_policy(policy) and (choice["finish_reason"] == "stop" or message["content"]):
+        if prompt_crosses_segment:
+            raise ValueError("wire-free native prompt crosses segment boundary")
+        generated, expected_mask, extent = _wire_free_native_completion(
+            tokenizer, encoder, choice, message, usage, request, full, spans)
+        if roles[len(prompt):len(prompt)+len(generated)] != expected_mask:
+            raise ValueError("wire-free exact visible/control mask differs")
+    elif wire_free_policy(policy):
+        if prompt_crosses_segment:
+            raise ValueError("wire-free length prompt crosses segment boundary")
+        generated, extent = _length_reasoning_prefix(tokenizer, encoder, message, usage, request, full, spans)
+        if roles[len(prompt):len(prompt)+len(generated)] != ["gen"]*len(generated):
+            raise ValueError("wire-free length visible reasoning roles differ")
+        if any(r != "ctx" for r in roles[len(prompt)+len(generated):]):
+            raise ValueError("wire-free length synthesized closure is not context")
     elif is_context:
         if prompt_crosses_segment:
             raise ValueError("hosted context prompt crosses native segment boundary")
@@ -662,9 +923,12 @@ def reconstruct(renderer, request, response, policy):
     else:
         raise ValueError("hosted provider/local token usage differs")
     mask = roles[len(prompt):len(prompt)+len(generated)]
-    if not generated or len(generated) > request["max_tokens"] or len(prompt)+len(generated) > MAX_TOKENS:
+    retained_cap = request["max_tokens"]
+    if wire_free_policy(policy) and extent["mode"] == STOP_NATIVE_MODE:
+        retained_cap += extent["historical_separator"]["token_span"][1] - extent["historical_separator"]["token_span"][0]
+    if not generated or len(generated) > retained_cap or len(prompt)+len(generated) > MAX_TOKENS:
         raise ValueError("hosted reconstruction extent differs")
-    if context_policy(policy) and not is_context and "gen" not in mask:
+    if complete_receipt_policy(policy) and not is_context and "gen" not in mask:
         raise ValueError("hosted context policy requires actual visible generation on non-tool turns")
     return prompt, generated, mask, message, choice["finish_reason"], extent
 
@@ -832,7 +1096,122 @@ def validate_context_opening(request, policy):
         raise ValueError("hosted context seeded fixture result differs")
 
 
+def wire_free_visible_split(raw, extent, mask):
+    provider_r = raw["usage"]["completion_tokens_details"]["reasoning_tokens"]
+    if extent["mode"] in (STOP_NATIVE_MODE, MID_CONTENT_MODE):
+        reasoning, content = extent["raw_visible_reasoning_tokens"], extent["raw_visible_content_tokens"]
+    else:
+        reasoning, content = mask.count("gen"), 0
+    if reasoning + content != mask.count("gen"):
+        raise ValueError("wire-free visible split differs from exact role mask")
+    return {"provider_reasoning_tokens": provider_r, "visible_reasoning_tokens": reasoning,
+            "visible_content_tokens": content, "generated_tokens": mask.count("gen"),
+            "context_tokens": mask.count("ctx")}
+
+
+def _wire_free_capture_metering(attempt, record, policy):
+    """Receipt integrity and spend, independent of semantic usability.
+
+    Capture continues past a semantically rejected response only after these
+    exact route/identity/record/usage guards pass. Never call reconstruct()
+    or use model output to select another body during capture.
+    """
+    from decimal import Decimal, InvalidOperation, ROUND_CEILING
+    request = attempt_body(attempt, policy)
+    body, raw_bytes = decode_record(record, policy, require_usable=False)
+    if (ordered(body) != ordered(request) or record["request_sha256"] != attempt["request_sha256"]
+            or datetime.datetime.fromisoformat(record["utc"]) < datetime.datetime.fromisoformat(attempt["utc"])):
+        raise ValueError("wire-free actual attempt/response association differs")
+    raw = unique_json(raw_bytes)
+    if (not isinstance(raw, dict) or raw.get("error") or raw.get("provider") != policy["provider"]
+            or raw.get("model") != policy["response_model"] or not isinstance(raw.get("id"), str)
+            or not raw["id"].strip()):
+        raise ValueError("wire-free capture provider/model/response identity differs")
+    usage = raw.get("usage")
+    if (not isinstance(usage, dict) or any(type(usage.get(k)) is not int or usage[k] <= 0
+            for k in ("prompt_tokens", "completion_tokens"))):
+        raise ValueError("wire-free capture metered usage unavailable")
+    try:
+        cost = Decimal(str(usage["cost"]))
+    except (KeyError, InvalidOperation, TypeError):
+        raise ValueError("wire-free capture metered cost unavailable") from None
+    if not cost.is_finite() or cost < 0:
+        raise ValueError("wire-free capture metered cost invalid")
+    amounts = [usage["prompt_tokens"], usage["completion_tokens"],
+               int((cost * 1_000_000).to_integral_value(rounding=ROUND_CEILING))]
+    if any(n>cap for n,cap in zip(amounts, (policy["max_call_prompt_tokens"],1024,policy["max_call_microusd"]))):
+        raise ValueError("wire-free capture per-call ceiling exceeded")
+    return raw["id"], amounts
+
+
+def _wire_free_generic(request):
+    # Canonical body hash independent of provider/routing insertion order;
+    # ordered resolved wire is separately bound byte-for-byte.
+    return {**{k:v for k,v in request.items() if k not in ("provider", "reasoning")},
+            "model": sources.CHECKPOINT, "reasoning_effort": "high"}
+
+
+def _validate_wire_free_case(case, request, renderer, policy):
+    from fidelity_windows import bucket
+    validate_request(request, policy)
+    raw = public_wire(request)
+    ids = renderer.prompt(request)
+    if (sha(raw) != case["ordered_request_sha256"] or digest(_wire_free_generic(request)) != case["body_sha256"]
+            or len(ids) != case["native_prompt_tokens"] or digest(ids) != case["native_prompt_ids_sha256"]):
+        raise ValueError("wire-free exact precommitted request/native prompt differs")
+    # Real accepted score_from is checked again against the window. The
+    # precommit's worst native context includes exact control geometry in
+    # the recipe plan; this shared guard independently bounds raw request.
+    if len(ids) > policy["max_call_prompt_tokens"] or len(ids)+1024 > MAX_TOKENS:
+        raise ValueError("wire-free precommitted prompt exceeds context/call cap")
+    if bucket(len(ids)) != case["bucket"]:
+        raise ValueError("wire-free precommitted opening stratum differs")
+    return ids
+
+
+def _validate_wire_free_capture_journal(manifest, policy, renderer, precommit, capture, records):
+    """Bind complete durable capture to exact scheduled raw bytes before qualification."""
+    validate_deviation_manifest(manifest,policy)
+    fields = {"schema","policy_sha256","deviation_manifest","ordered_bodies_b64",
+              "ordered_wires_b64","created_utc"}
+    if (not isinstance(precommit,dict) or set(precommit)!=fields
+            or precommit["schema"]!="cuteafd.qwen4_moe.wire-free-capture-precommit/1"
+            or precommit["policy_sha256"]!=digest(policy) or precommit["deviation_manifest"]!=manifest
+            or not isinstance(precommit["ordered_bodies_b64"],list) or not isinstance(precommit["ordered_wires_b64"],list)
+            or len(precommit["ordered_bodies_b64"])!=len(WIRE_FREE_IDS)
+            or len(precommit["ordered_wires_b64"])!=len(WIRE_FREE_IDS)
+            or len(records)!=len(WIRE_FREE_IDS)):
+        raise ValueError("wire-free exact complete capture precommit differs")
+    created = datetime.datetime.fromisoformat(precommit["created_utc"])
+    if created.tzinfo is None:
+        raise ValueError("wire-free capture precommit timestamp differs")
+    for case,b64,wb64,row in zip(manifest["cases"],precommit["ordered_bodies_b64"],
+                                precommit["ordered_wires_b64"],records):
+        a,r = row["attempt"],row["response"]
+        if r is None or row["resolution"] is not None:
+            raise ValueError("wire-free capture requires every actual response")
+        body_raw = base64.b64decode(b64,validate=True)
+        wire_raw = base64.b64decode(wb64,validate=True)
+        body = unique_json(body_raw)
+        req = resolved_request(body,policy)
+        if (ordered(body)!=body_raw or ordered(req)!=wire_raw or wb64!=a["request_b64"]
+                or digest(body)!=case["body_sha256"] or sha(wire_raw)!=case["ordered_request_sha256"]
+                or created>datetime.datetime.fromisoformat(a["utc"])):
+            raise ValueError("wire-free precommitted ordered body/wire differs from actual attempt")
+        _validate_wire_free_case(case,req,renderer,policy)
+    expected_rows = [{"id":case["id"],"sequence":i,"request_sha256":r["attempt"]["request_sha256"],
+                      "raw_response_sha256":r["response"]["response_sha256"],"accounted":r["accounted"],
+                      "status":"captured"} for i,(case,r) in enumerate(zip(manifest["cases"],records))]
+    expected = {"schema":"cuteafd.qwen4_moe.wire-free-capture-ledger/1","policy_sha256":digest(policy),
+                "deviation_manifest_sha256":digest(manifest),"complete":True,"rows":expected_rows,
+                "accounted":[sum(r["accounted"][i] for r in records) for i in range(3)],"halt":None}
+    if capture!=expected:
+        raise ValueError("wire-free actual complete capture accounting journal differs")
+
+
 def validate_ledger(rows, policy, renderer, *, requested=False, allow_unresolved=False, next_request=None):
+    if wire_free_policy(policy) and (requested or allow_unresolved or len(rows) != len(WIRE_FREE_IDS)):
+        raise ValueError("wire-free strict offline ledger requires every scheduled capture")
     seen, responses, index = set(), set(), {}
     limits_per_call = [policy["max_call_prompt_tokens"], 1024, policy["max_call_microusd"]]
     spent = [0, 0, 0]
@@ -849,10 +1228,16 @@ def validate_ledger(rows, policy, renderer, *, requested=False, allow_unresolved
             if pending is None:
                 validate_context_opening(attempt_body(a, policy), policy)
         seen.add(a["request_sha256"])
+        if wire_free_policy(policy):
+            if row["response"] is None or row["resolution"] is not None:
+                raise ValueError("wire-free strict offline ledger requires actual responses")
+            _wire_free_capture_metering(a, row["response"], policy)
         status, usable, amounts = classify_receipt(renderer, a, row["response"], row["resolution"], policy)
         if (row["status"] != status or row["accounted"] != amounts
                 or not all(type(x) is int for x in row["accounted"])):
             raise ValueError("hosted receipt classification differs from replay")
+        if wire_free_policy(policy) and status != "usable":
+            raise ValueError("wire-free captured panel contains semantically invalid receipt")
         if row["response"] is not None:
             try:
                 raw = unique_json(base64.b64decode(row["response"]["response_b64"], validate=True))
@@ -957,7 +1342,7 @@ class HostedClient(APIClient):
             raise ValueError("hosted replay-only mode")
         validate_request(body, self.policy)
         wire = self.public_wire(body)
-        if context_policy(self.policy):
+        if complete_receipt_policy(self.policy):
             if self._context_live_wire != sha(wire):
                 raise ValueError("hosted context transport requires once-only durable attempt")
             self._context_live_wire = None
@@ -991,6 +1376,116 @@ class HostedClient(APIClient):
             # and require audited abandonment before any subsequent acquisition.
             raise ValueError("hosted response quarantined for credential echo; unresolved attempt") from None
         return raw
+
+    def capture_precommitted(self, manifest, bodies):
+        """Once-only acquisition of the 53 bound requests, independent of usability.
+
+        This does not qualify a panel; strict offline replay is a separate
+        path. Durable attempt/response and metering journal retained even RED.
+        No resuming, retrying or selecting a body from a provider response.
+        """
+        if not wire_free_policy(self.policy) or not self.live:
+            raise ValueError("wire-free capture requires explicit live precommitted policy")
+        p = self.policy
+        validate_deviation_manifest(manifest, p)
+        if not isinstance(bodies, list) or len(bodies) != len(WIRE_FREE_IDS):
+            raise ValueError("wire-free precommit requires all 53 fixed bodies before call one")
+        requests = []
+        for case, body in zip(manifest["cases"], bodies):
+            if (not isinstance(body, dict) or body.get("model") != sources.CHECKPOINT
+                    or body.get("reasoning_effort") != "high" or digest(body) != case["body_sha256"]):
+                raise ValueError("wire-free generic body differs from precommit")
+            req, _ = self.resolved_request(body)
+            _validate_wire_free_case(case, req, self.renderer, p)
+            requests.append(req)
+        reserve = [p["max_call_prompt_tokens"],1024,p["max_call_microusd"]]
+        limits = [p["max_total_prompt_tokens"],p["max_total_completion_tokens"],p["max_total_microusd"]]
+        # All planned calls must have a conservative ceiling reservation.
+        if any(cap*len(requests)>limit for cap,limit in zip(reserve,limits)):
+            raise ValueError("wire-free precommit cannot reserve all scheduled calls")
+        with cache_lock(self.directory):
+            if {q.name for q in self.directory.iterdir()} != {"policy.json","hosted.lock"}:
+                raise ValueError("wire-free capture requires fresh cache; never resume or retry")
+            _write(self.directory/"wire-free-precommit.json", {
+                "schema":"cuteafd.qwen4_moe.wire-free-capture-precommit/1",
+                "policy_sha256":digest(p), "deviation_manifest":manifest, "created_utc":utc_now(),
+                "ordered_bodies_b64":[base64.b64encode(ordered(b)).decode() for b in bodies],
+                "ordered_wires_b64":[base64.b64encode(ordered(r)).decode() for r in requests]})
+            rows, spent, seen_responses = [], [0,0,0], set()
+            halt = None
+            for case, req in zip(manifest["cases"], requests):
+                if any(x+y>cap for x,y,cap in zip(spent,reserve,limits)):
+                    halt = "wire-free aggregate reservation exhausted"
+                    break
+                wire = public_wire(req)
+                a = attempt_record(wire,p,len(rows))
+                key = a["request_sha256"]
+                _write(self.directory/(key+".attempt"),a)
+                r = None
+                amounts = reserve.copy()
+                try:
+                    self._context_live_wire = key
+                    raw_bytes = self.request(req)
+                    r = response_record(a,raw_bytes)
+                    _write(self.directory/(key+".response.json"),r)
+                    amounts = receipt_amounts(raw_bytes,p)  # actual or conservative cap
+                    rid, checked_amounts = _wire_free_capture_metering(a,r,p)
+                    if checked_amounts != amounts or rid in seen_responses:
+                        raise ValueError("wire-free duplicate response or metering differs")
+                    seen_responses.add(rid)
+                except Exception:
+                    # No provider text/exception is disclosed. Stop only this
+                    # integrity/spend/transport/security failure, never reask.
+                    halt = "wire-free capture integrity, spend, transport or security halt"
+                finally:
+                    self._context_live_wire = None
+                spent = [x+y for x,y in zip(spent,amounts)]
+                rows.append({"id":case["id"],"sequence":a["sequence"],"request_sha256":key,
+                             "raw_response_sha256":r["response_sha256"] if r is not None else None,
+                             "accounted":amounts,"status":"captured" if halt is None else "capture-halt"})
+                if any(n>cap for n,cap in zip(spent,limits)):
+                    halt = "wire-free aggregate observed usage exceeded ceiling"
+                if halt:
+                    break
+            result = {"schema":"cuteafd.qwen4_moe.wire-free-capture-ledger/1",
+                      "policy_sha256":digest(p),"deviation_manifest_sha256":digest(manifest),
+                      "complete":halt is None and len(rows)==len(requests),"rows":rows,
+                      "accounted":spent,"halt":halt}
+            _write(self.directory/"wire-free-capture-ledger.json",result)
+        return result
+
+
+    def audit_captured(self, manifest, bodies):
+        """Replay all captured semantics, hash/count-only summary; never acquire."""
+        if not wire_free_policy(self.policy) or self.live:
+            raise ValueError("wire-free offline audit requires replay-only client")
+        p = self.policy
+        validate_deviation_manifest(manifest,p)
+        if not isinstance(bodies,list) or len(bodies)!=len(WIRE_FREE_IDS):
+            raise ValueError("wire-free offline audit requires all planned bodies")
+        precommit = read_json(self.directory/"wire-free-precommit.json")
+        capture = read_json(self.directory/"wire-free-capture-ledger.json")
+        if precommit["ordered_bodies_b64"] != [base64.b64encode(ordered(b)).decode() for b in bodies]:
+            raise ValueError("wire-free offline planned bodies differ from captured precommit")
+        # Classify every receipt before the strict all-good ledger assertion.
+        # Partial transport/spend/security captures are terminal RED, never resume.
+        records = self.records()
+        rows = [{"id":manifest["cases"][i]["id"],"sequence":i,
+                 "request_sha256":r["attempt"]["request_sha256"],"status":r["status"],
+                 "accounted":r["accounted"],"raw_response_sha256":r["response"]["response_sha256"]
+                         if r["response"] is not None else None} for i,r in enumerate(records)]
+        complete = capture.get("complete") is True and len(records)==len(WIRE_FREE_IDS)
+        qualifies = False
+        if complete:
+            _validate_wire_free_capture_journal(manifest,p,self.renderer,precommit,capture,records)
+            qualifies = all(r["status"]=="usable" for r in records)
+            if qualifies:
+                validate_ledger(records,p,self.renderer)
+        return {"schema":"cuteafd.qwen4_moe.wire-free-offline-audit/1",
+                "policy_sha256":digest(p),"deviation_manifest_sha256":digest(manifest),
+                "complete":complete,"qualifies":qualifies,"rows":rows,
+                "accounted":capture.get("accounted"),"capture_halt":capture.get("halt")}
+
 
     def records(self):
         attempts = {}
@@ -1038,6 +1533,8 @@ class HostedClient(APIClient):
             return self._turn(body)
 
     def _turn(self, body):
+        if wire_free_policy(self.policy) and self.live:
+            raise ValueError("wire-free live generation requires exact precommitted capture-all pass")
         request, _ = self.resolved_request(body)
         wire = self.wire_bytes(request)
         key = sha(wire)
@@ -1072,7 +1569,9 @@ class HostedClient(APIClient):
                       "reconstruction_extent": extent,
                       "prompt_ids_sha256": digest(prompt), "generated_ids_sha256": digest(generated),
                       "generated_roles_sha256": digest(mask)}
-        if context_policy(self.policy):
+        if wire_free_policy(self.policy):
+            provenance["hosted_visible_split"] = wire_free_visible_split(raw,extent,mask)
+        if complete_receipt_policy(self.policy):
             provenance["receipt_status"] = ("context-only" if extent["mode"] == "structured-tool-context-only"
                                             else "usable")
         result = self.result(request, generated, message, provenance)
@@ -1087,8 +1586,12 @@ class HostedClient(APIClient):
         with cache_lock(self.directory):
             records = self.records()
         _write(directory/"hosted-policy.json", self.policy)
-        _write(directory/"hosted-generation.json", {"schema":evidence_schema(self.policy), "set_sha256":panel["set_sha256"],
-                  "policy_sha256":digest(self.policy), "records":records, "used":sorted(self.used)})
+        evidence = {"schema":evidence_schema(self.policy), "set_sha256":panel["set_sha256"],
+                    "policy_sha256":digest(self.policy), "records":records, "used":sorted(self.used)}
+        if wire_free_policy(self.policy):
+            evidence["wire_free_precommit"] = read_json(self.directory/"wire-free-precommit.json")
+            evidence["wire_free_capture_ledger"] = read_json(self.directory/"wire-free-capture-ledger.json")
+        _write(directory/"hosted-generation.json",evidence)
         tok = directory/"hosted-tokenizer"
         tok.mkdir()
         from .qualification import IDENTITY
@@ -1105,7 +1608,7 @@ def turn_evidence(chat):
     probe, gen = chat["probe"], chat["generation_provenance"]
     keys = ("request_sha256", "raw_response_sha256", "prompt_ids_sha256",
             "generated_ids_sha256", "generated_roles_sha256", "reconstruction_extent")
-    if context_arm(gen):
+    if context_arm(gen) or wire_free_arm(gen):
         keys += ("receipt_status",)
     return {key: gen[key] for key in keys}
 
@@ -1128,32 +1631,55 @@ def validate_receipts(directory, panel, policy, evidence):
         raise ValueError("hosted evidence native tokenizer differs")
     renderer = ChatRenderer(load_tokenizer(tok, chat=True))
     records = evidence["records"]
+    if wire_free_policy(policy):
+        deviation = validate_wire_free_panel_identity(panel, policy)
+        if set(evidence)!={"schema","policy_sha256","set_sha256","records","used",
+                           "wire_free_precommit","wire_free_capture_ledger"}:
+            raise ValueError("wire-free evidence requires exact complete capture journal")
+        _validate_wire_free_capture_journal(deviation,policy,renderer,evidence["wire_free_precommit"],
+                                             evidence["wire_free_capture_ledger"],records)
+        if len(records) != len(WIRE_FREE_IDS):
+            raise ValueError("wire-free panel must contain all 53 actual ordered captures")
+        for case,row in zip(deviation["cases"],records):
+            request = attempt_body(row["attempt"],policy)
+            _validate_wire_free_case(case,request,renderer,policy)
     usable, _ = validate_ledger(records, policy, renderer)
     index = {k: (result[0], result[1], result[2], record, raw, result[5])
              for k,(result,raw,record) in usable.items()}
-    if context_policy(policy) and (
+    if complete_receipt_policy(policy) and (
             any(r["status"] not in ("usable", "context-only") for r in records)
             or set(evidence["used"]) != set(index)):
         raise ValueError("hosted context panel requires all successful receipts, no discarded attempts")
-    validate_window_receipts(panel, policy, index, evidence["used"])
+    validate_window_receipts(panel, policy, index, evidence["used"], renderer=renderer)
     geometry = {"hosted_receipt_count": len(records), "hosted_used_count": len(evidence["used"]),
                 **policy_identity(policy)}
-    if context_policy(policy):
+    if complete_receipt_policy(policy):
         context_count = sum(index[k][5]["mode"] == "structured-tool-context-only" for k in evidence["used"])
         geometry.update(hosted_context_used_count=context_count,
                         hosted_visible_used_count=len(evidence["used"]) - context_count)
-        if normalized_policy(policy):
+        if normalization_policy(policy):
             geometry["hosted_trimmed_length_used_count"] = sum(
                 index[k][5]["mode"] == NORMALIZED_EXTENT_MODE for k in evidence["used"])
     return geometry
 
 
-def validate_window_receipts(panel, policy, index, used):
+def validate_window_receipts(panel, policy, index, used, *, renderer=None):
     """Bind mask claims only to the usable receipts surviving exact replay."""
     if any(key not in index for key in used):
         raise ValueError("hosted used receipt absent")
     referenced = set()
     context_referenced = set()
+    wire_free = wire_free_policy(policy)
+    if wire_free:
+        from . import wire_free_recipe
+        if renderer is None:
+            raise ValueError("wire-free replay needs exact native renderer")
+        cases = {c["id"]:c for c in validate_wire_free_panel_identity(panel, policy)["cases"]}
+        if set(used) != set(index) or len(used) != len(WIRE_FREE_IDS):
+            raise ValueError("wire-free panel must use every one of the 53 precommitted receipts")
+    else:
+        cases = {}
+    seen_windows = set()
     for window in panel["windows"]:
         claimed = {i for i,r in enumerate(window["roles"]) if r == "gen"}
         if window["id"] == "legacy" or window["block"] == "C":
@@ -1166,6 +1692,11 @@ def validate_window_receipts(panel, policy, index, used):
                 or p.get("scored_end_turn") != len(turns)
                 or p.get("scored_generated") != window["roles"][window["score_from"]:].count("gen")):
             raise ValueError("hosted window turn provenance differs")
+        if wire_free and (len(turns) != 1 or window["id"] not in cases
+                          or window["id"] in seen_windows):
+            raise ValueError("wire-free window requires one distinct precommitted visible turn")
+        if wire_free:
+            seen_windows.add(window["id"])
         if context_policy(policy) and len(turns) not in (1, 2):
             raise ValueError("hosted context window may contain at most one continuation")
         covered = set()
@@ -1173,7 +1704,7 @@ def validate_window_receipts(panel, policy, index, used):
             key = t.get("request_sha256")
             if key not in index or key not in used:
                 raise ValueError("hosted window turn receipt absent")
-            if context_policy(policy) and key in referenced:
+            if complete_receipt_policy(policy) and key in referenced:
                 raise ValueError("hosted context window cannot reuse a receipt")
             referenced.add(key)
             prompt, generated, mask, record, raw, reconstruction_extent = index[key]
@@ -1184,7 +1715,7 @@ def validate_window_receipts(panel, policy, index, used):
                     or t.get("reconstruction_extent") != reconstruction_extent):
                 raise ValueError("hosted turn IDs/roles differ from replay")
             if reconstruction_extent["mode"] == NORMALIZED_EXTENT_MODE:
-                if (not normalized_policy(policy) or i != len(turns)-1
+                if (not normalization_policy(policy) or i != len(turns)-1
                         or any(r != "gen" for r in mask)):
                     raise ValueError("hosted normalized receipt must be final visible turn")
             if context_policy(policy):
@@ -1200,6 +1731,39 @@ def validate_window_receipts(panel, policy, index, used):
                         raise ValueError("hosted context receipt must be exact conditioned prefix before visible turn")
                     context_referenced.add(key)
             prefix_end = len(prompt) + len(generated)
+            if wire_free:
+                case = cases[window["id"]]
+                req,_ = decode_record(record,policy)
+                _validate_wire_free_case(case,req,renderer,policy)
+                if (key != case["ordered_request_sha256"] or t.get("receipt_status") != "usable"
+                        or reconstruction_extent["mode"] == "structured-tool-context-only"
+                        or not mask.count("gen") or len(mask)!=len(generated)):
+                    raise ValueError("wire-free window actual receipt differs from case")
+                score_from = max(len(prompt),prefix_end-512)
+                padding = max(0,score_from+512-prefix_end)
+                if (window["score_from"] != score_from or len(window["tokens"]) != score_from+512
+                        or p.get("trailing_ctx") != padding or window["bucket"] != case["bucket"]
+                        or (window["id"].startswith("a") and int(window["id"][1:])<8 and score_from>=2048)
+                        or window["roles"] != ["ctx"]*len(prompt)+mask+["ctx"]*padding):
+                    raise ValueError("wire-free standard last-512 geometry or role mask differs")
+                expected_tokens = prompt+generated
+                if padding:
+                    _,msg,_ = validate_response(raw,policy)
+                    if reconstruction_extent["mode"] == NORMALIZED_EXTENT_MODE:
+                        msg = {**msg,"reasoning_content":msg["reasoning_content"].rstrip()}
+                    tail,kind = wire_free_recipe.padding_tail(renderer,req,msg,expected_tokens,padding)
+                    expected_tokens = expected_tokens+tail
+                    if p.get("trailing_context") != kind:
+                        raise ValueError("wire-free trailing native context provenance differs")
+                if window["tokens"] != expected_tokens:
+                    raise ValueError("wire-free exact native window/padding differs")
+                if p.get("hosted_visible_split") != wire_free_visible_split(raw,reconstruction_extent,mask):
+                    raise ValueError("wire-free actual reasoning/content provenance differs")
+                if window["id"].startswith("d"):
+                    raw_content = raw["choices"][0]["message"].get("content") or ""
+                    if p.get("hosted_json_validity") != wire_free_recipe.json_validity(
+                            window["id"],raw_content,wire_free_recipe.tool_schemas()):
+                        raise ValueError("wire-free D JSON status differs from raw evidence")
             retained = window["tokens"][:prefix_end] == prompt + generated
             expected = {len(prompt)+j for j,r in enumerate(mask) if r=="gen"}
             # Earlier rewritten turns cannot establish any gen labels; unchanged
@@ -1214,7 +1778,7 @@ def validate_window_receipts(panel, policy, index, used):
         _, retained_ids, retained_mask, record, raw, reconstruction_extent = index[last]
         gen = p.get("generation", {})
         expected_completion = raw["usage"]["completion_tokens"]
-        if normalized_policy(policy) and reconstruction_extent["mode"] == NORMALIZED_EXTENT_MODE:
+        if normalization_policy(policy) and reconstruction_extent["mode"] == NORMALIZED_EXTENT_MODE:
             norm = reconstruction_extent["normalization"]
             if (reconstruction_extent["provider_reported_completion_tokens"] != expected_completion
                     or reconstruction_extent["provider_reported_reasoning_tokens"] != raw["usage"]["completion_tokens_details"]["reasoning_tokens"]
@@ -1225,7 +1789,21 @@ def validate_window_receipts(panel, policy, index, used):
                     or len(retained_mask) != len(retained_ids) or any(r != "gen" for r in retained_mask)):
                 raise ValueError("hosted normalized final raw/retained count proof differs")
             expected_completion = len(retained_ids)
-        if (covered != claimed or (context_policy(policy) and gen.get("receipt_status") != "usable")
+        if wire_free and reconstruction_extent["mode"] == STOP_NATIVE_MODE:
+            sep = reconstruction_extent["historical_separator"]
+            start,end = sep["token_span"]
+            if (reconstruction_extent["provider_reported_completion_tokens"] != expected_completion
+                    or reconstruction_extent["provider_accounted_native_prefix_tokens"] != expected_completion
+                    or reconstruction_extent["provider_reported_reasoning_tokens"] != raw["usage"]["completion_tokens_details"]["reasoning_tokens"]
+                    or start != expected_completion or end != len(retained_ids) or end<=start
+                    or sep["tag"] != "asst/role" or sep["allow_special"] is not True or sep["trainable"] is not False
+                    or sep["ids_sha256"] != digest(retained_ids[start:end])
+                    or any(r!="ctx" for r in retained_mask[start:end])):
+                raise ValueError("wire-free final stop historical separator proof differs")
+            expected_completion = len(retained_ids)
+        if wire_free and gen.get("hosted_visible_split") != wire_free_visible_split(raw,reconstruction_extent,retained_mask):
+            raise ValueError("wire-free final split provenance differs")
+        if (covered != claimed or (complete_receipt_policy(policy) and gen.get("receipt_status") != "usable")
                 or gen.get("request_sha256") != last
                 or gen.get("raw_response_sha256") != record["response_sha256"]
                 or gen.get("provider") != raw["provider"] or gen.get("response_id") != raw["id"]
@@ -1240,6 +1818,8 @@ def validate_window_receipts(panel, policy, index, used):
             raise ValueError("hosted final turn provenance differs")
     if not referenced:
         raise ValueError("hosted generated panel missing actual turn receipts")
+    if wire_free and (referenced != set(used) or seen_windows != set(cases)):
+        raise ValueError("wire-free exact complete window inventory differs")
     if context_policy(policy):
         # A context-only receipt cannot be used independently of its visible successor.
         if referenced != set(used) or any(index[k][5]["mode"] == "structured-tool-context-only" and k not in context_referenced for k in used):

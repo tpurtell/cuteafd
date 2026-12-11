@@ -485,7 +485,18 @@ def official_forward_note(meta):
 
 
 def qwen_hosted_text_note(expected):
-    from families.qwen4_moe.hosted_text import LENGTH_USAGE, CONTEXT_USAGE, NORMALIZED_USAGE
+    from families.qwen4_moe.hosted_text import LENGTH_USAGE, CONTEXT_USAGE, NORMALIZED_USAGE, WIRE_FREE_USAGE
+    if expected["hosted_usage_matching"] == WIRE_FREE_USAGE:
+        text = (f'Hosted model text: OpenRouter model `{expected["hosted_model"]}`, '
+                f'provider `{expected["hosted_provider"]}`, returned model `{expected["hosted_response_model"]}`. '
+                'High reasoning effort; hosted revision and precision unknown. '
+                'Exact native visible reason/content segments, provider prompt and structurally reconciled completion counts; '
+                'no provider native-ID attestation. All historical controls are context, including the exact uncounted '
+                'terminal separator for a proved stop. Mid-content length excludes only exact locally synthesized terminal closure. '
+                'Proved trailing ASCII layout normalization in reasoning-only length retains only exact visible IDs; '
+                'discarded whitespace and closure contribute zero generated rows. Reference arithmetic remains separate F32.\n')
+        validate_public_text(text, scored_text=True)
+        return text
     normalized = expected["hosted_usage_matching"] == NORMALIZED_USAGE
     context = expected["hosted_usage_matching"] in (CONTEXT_USAGE, NORMALIZED_USAGE)
     count_label = "retained completion" if expected["hosted_usage_matching"] in (LENGTH_USAGE, CONTEXT_USAGE, NORMALIZED_USAGE) else "completion"
@@ -535,7 +546,8 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     qwen_hosted = (panel.get("family") == "qwen4_moe" and
                    panel.get("generation_arm", {}).get("generation_identity_schema") in
                    ("cuteafd.qwen4_moe.hosted-own-text/1", "cuteafd.qwen4_moe.hosted-own-text/2",
-                    "cuteafd.qwen4_moe.hosted-own-text/3"))
+                    "cuteafd.qwen4_moe.hosted-own-text/3", "cuteafd.qwen4_moe.hosted-own-text/4"))
+    wire_free = qwen_hosted and panel["generation_arm"]["generation_identity_schema"] == "cuteafd.qwen4_moe.hosted-own-text/4"
     text_description = None if qwen_hosted else text_source_note(panel, text_source_description)
     validation, seal, full_seal = read('reference-validation.json'), read('golden-seal.json'), read('full.sha256.json')
     rows = read('full/rows.json')
@@ -723,6 +735,12 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
         manifest['reference_execution'] = dict(geometry=geometry_name, tiling=False, head='full-length')
     if launch_note:
         manifest['reference_execution'] = dict(sparse_attention_launch=meta['sparse_attention_launch'])
+    if wire_free:
+        from families.qwen4_moe.hosted_text import WIRE_FREE_RECIPE
+        manifest["recipe_deviation"] = {"id":WIRE_FREE_RECIPE,
+            "deviation_manifest_sha256":expected["hosted_deviation_manifest_sha256"],
+            "recipe_identity_sha256":expected["hosted_recipe_identity_sha256"],
+            "cross_family_incomparable_blocks":["A","D"]}
     manifest['reference_sha256'] = hashlib.sha256(canonical(manifest)).hexdigest()
     validate_public_metadata(manifest)
     (destination / 'manifest.json').write_bytes(canonical(manifest) + b'\n')
@@ -734,6 +752,27 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
                          'Provisional foreign-text panel: chat windows use the target chat template; all 64 windows were retokenized with character-span roles.\n'
                          if panel.get('retokenized_text_source') else
                          'All 64 windows, tokens, roles and score geometry are unchanged from the pinned shared panel.\n')
+    if wire_free:
+        panel_description = (
+            '### Recipe deviation: hosted-wire-tool-free-ad/1 (A/D not cross-family comparable)\n\n'
+            'Hosted own-model text: all 53 fixed single-turn requests were captured once, and validated offline. '
+            'A uses a new public fixture task set and explicit tree/source excerpts without actual tools, edits or execution. '
+            'D03–05 use in-prompt fixture schemas and visible JSON selection (name/arguments); no wire tools or native tool envelopes. '
+            'D00–02 keep the existing JSON prompts without provider response-format injection. '
+            'B/E retain the original task families with deterministic whole-public-file admission and E opening geometry reservation. '
+            'No tool execution occurred. Reasoning plus content are scored on the same native teacher-forced IDs; '
+            'all template controls and padding are context. A/D coverage differs from other families, so their block scores are not comparable.\n\n'
+            '| Window | Provider reasoning tokens | Visible reasoning | Visible content | Generated | Context | JSON status |\n'
+            '|---|---:|---:|---:|---:|---:|---|\n')
+        for w in panel["windows"]:
+            if w["id"]=="legacy" or w["block"]=="C":continue
+            p = w["provenance"]
+            split = p["hosted_visible_split"]
+            status = p.get("hosted_json_validity", {})
+            json_label = status.get("status","n/a") + (" (fenced)" if status.get("markdown_fenced") else "")
+            panel_description += (f'| {w["id"]} | {split["provider_reasoning_tokens"]} | {split["visible_reasoning_tokens"]} | '
+                                  f'{split["visible_content_tokens"]} | {split["generated_tokens"]} | {split["context_tokens"]} | {json_label} |\n')
+        panel_description += '\n'
     provider_limitation = provider_provenance.get('provider_limitation') if provider_provenance else None
     provider_json_block = (
         '\nCaptured text-source endpoint metadata:\n\n```json\n'

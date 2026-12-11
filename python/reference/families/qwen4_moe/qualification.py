@@ -37,8 +37,8 @@ HOSTED_STAGE2_SCHEMA = "cuteafd.qwen4_moe.stage2-hosted-evidence/1"
 
 
 def hosted_panel(panel):
-    from .hosted_text import SCHEMA, CONTEXT_SCHEMA, NORMALIZED_SCHEMA
-    return panel.get("generation_arm", {}).get("generation_identity_schema") in (SCHEMA, CONTEXT_SCHEMA, NORMALIZED_SCHEMA)
+    from .hosted_text import SCHEMA, CONTEXT_SCHEMA, NORMALIZED_SCHEMA, WIRE_FREE_SCHEMA
+    return panel.get("generation_arm", {}).get("generation_identity_schema") in (SCHEMA, CONTEXT_SCHEMA, NORMALIZED_SCHEMA, WIRE_FREE_SCHEMA)
 
 
 def stage2_files(panel):
@@ -49,7 +49,9 @@ def stage2_files(panel):
 
 
 def stage2_schema(panel):
-    from .hosted_text import context_arm, normalized_arm
+    from .hosted_text import context_arm, normalized_arm, wire_free_arm
+    if wire_free_arm(panel.get("generation_arm", {})):
+        return "cuteafd.qwen4_moe.stage2-hosted-evidence/4"
     if normalized_arm(panel.get("generation_arm", {})):
         return "cuteafd.qwen4_moe.stage2-hosted-evidence/3"
     if context_arm(panel.get("generation_arm", {})):
@@ -78,17 +80,34 @@ def validate_panel_layout(panel):
 
 
 def validate_hosted_own_text(panel):
-    from .hosted_text import valid_arm
+    from .hosted_text import (valid_arm, wire_free_arm, WIRE_FREE_RECIPE, WIRE_FREE_VERSION_SUFFIX,
+                              validate_deviation_manifest, wire_free_recipe_version)
     from fidelity_windows import validate_text_source
     validate_text_source(panel)
     from .generation_identity import has_legacy_pilot
     validate_set(panel)
+    arm = panel.get("generation_arm", {})
+    recipe = panel.get("recipe", {})
+    wire_free = wire_free_arm(arm)
+    if wire_free:
+        deviation = validate_deviation_manifest(recipe.get("deviation_manifest"))
+        version = wire_free_recipe_version(digest(deviation))
+        if (recipe.get("version") != version or arm.get("hosted_deviation_manifest_sha256") != digest(deviation)
+                or arm.get("hosted_recipe_identity_sha256") != version["sha256"]
+                or not isinstance(panel.get("version"),str) or not panel["version"].endswith(WIRE_FREE_VERSION_SUFFIX)):
+            raise ValueError("wire-free panel recipe/deviation binding differs")
+    elif ("deviation_manifest" in recipe or str(panel.get("version","")).endswith(WIRE_FREE_VERSION_SUFFIX)
+            or recipe.get("version", {}).get("sha256") not in (None,"8bf52f1d7dad587e758bbdf5a021ab2704bb7e5251e4e49dc611c94c059c4d88")):
+        raise ValueError("old hosted recipe cannot claim wire-free deviation")
     if (panel["family"] != "qwen4_moe" or panel["checkpoint"] != sources.CHECKPOINT
             or panel.get("reference_snapshot") != IDENTITY or not valid_arm(panel.get("generation_arm", {}))
             or has_legacy_pilot(panel)
-            or panel.get("recipe", {}).get("version", {}).get("id") != "own-text-v2"):
+            or recipe.get("version", {}).get("id") != (WIRE_FREE_RECIPE if wire_free else "own-text-v2")):
         raise ValueError("Qwen4 MoE hosted own-text identity differs")
     validate_panel_layout(panel)
+    if wire_free and (standard_layout(panel["windows"]) != {"A":26,"B":12,"C":10,"D":6,"E":10}
+                      or panel["windows"][0]["id"] != "legacy"):
+        raise ValueError("wire-free panel requires complete unmodified 64-window split")
     counts = {half: sum(w["roles"][w["score_from"]:].count("gen") for w in panel["windows"]
                         if standard_half(w["id"]) == half) for half in ("decode", "prefill")}
     if min(counts.values()) < 10000:
