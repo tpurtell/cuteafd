@@ -96,6 +96,51 @@ def _masking():
     return masking_utils
 
 
+# The vendor Gated DeltaNet functions whose implementation Transformers picks at import: the installed
+# package (FLA, causal-conv1d) on CUDA, else its PyTorch reference.
+GDN_FUNCTIONS = ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule", "causal_conv1d_fn",
+                 "causal_conv1d_update")
+GDN_DISTRIBUTIONS = ("flash-linear-attention", "fla-core", "causal-conv1d", "triton")
+
+
+def _cells(function):
+    return dict(zip(function.__code__.co_freevars, (cell.cell_contents for cell in function.__closure__ or ())))
+
+
+def _dispatch(function):
+    """The function a hub-kernel wrapper calls: Transformers wraps each one in a ``Func`` module whose
+    ``forward`` closes over ``func``, which closes over the chosen ``implementation``."""
+    for _ in range(4):
+        if not hasattr(function, "__code__"):
+            function = type(function).forward
+        cells = _cells(function)
+        if "implementation" in cells:
+            return cells["implementation"]
+        if "func" not in cells:
+            break
+        function = cells["func"]
+    raise ValueError(f"cannot tell which implementation {function!r} dispatches to")
+
+
+def gdn_kernels():
+    """Which implementation each vendor GDN function dispatches to on CUDA (its module), and the
+    installed versions of the packages that provide them. Part of the numeric identity: the fast
+    kernels and the PyTorch reference agree to rounding, not bit for bit."""
+    import importlib.metadata
+    _, modeling = _vendor()
+    implementations = {}
+    for name in GDN_FUNCTIONS:
+        chosen = _dispatch(getattr(modeling, name))
+        implementations[name] = f"{chosen.__module__}.{chosen.__qualname__}"
+    versions = {}
+    for distribution in GDN_DISTRIBUTIONS:
+        try:
+            versions[distribution] = importlib.metadata.version(distribution)
+        except importlib.metadata.PackageNotFoundError:
+            versions[distribution] = None
+    return dict(implementations=implementations, versions=versions)
+
+
 def _sha256(path):
     with open(path, "rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
@@ -303,6 +348,7 @@ class Adapter:
                                  f"{lock['transformers_version']}")
         pins = dict(transformers=dict(version=lock["transformers_version"], revision=lock["transformers_revision"],
                                       files=dict(sorted(lock["transformers_files"].items()))))
+        pins["gdn_kernels"] = gdn_kernels()
         if self.ple is not None:
             pins["ple_scale"] = self._scale_record
         return pins
