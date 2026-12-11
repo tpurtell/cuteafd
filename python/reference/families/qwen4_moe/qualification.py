@@ -446,6 +446,24 @@ def expected_source_identity(root, meta, panel, inventory=None):
         raise ValueError("diagnostic Qwen4 MoE artifact cannot be packaged")
     if has_legacy_pilot(meta):
         raise ValueError("mixed legacy Qwen4 MoE qualification metadata")
+    if meta.get("geometry") == "qwen4-native-f32-v1" or "native_f32_qualification" in meta:
+        from . import native_contract
+        expected, gates, runtime = native_contract.inputs(root, panel, inventory=inventory)
+        if (meta.get("source_pin") != expected or meta.get("root_arithmetic") != native_contract.ROOT_ARITHMETIC
+                or meta.get("source_identity_provider") != PROVIDER or meta.get("gates") != gates
+                or meta.get("snapshot_identity") != IDENTITY or meta.get("arithmetic") != gates["arithmetic"]
+                or meta.get("attention") != "eager" or meta.get("mtp") is not False or meta.get("use_cache") is not False
+                or meta.get("platform", {}).get("capability") != [12,1] or not meta.get("platform",{}).get("gpu")):
+            raise ValueError("native Qwen4 scoring source, arithmetic or platform differs")
+        platform_path,_ = evidence_file(root/"golden","platform.json",inventory,root=root)
+        platform = json.loads(platform_path.read_bytes())
+        if (platform.get("schema") != "cuteafd.fidelity.platform/1" or platform.get("compute_capability") != [12,1]
+                or platform.get("image") != runtime["image"] or platform.get("image_sha256") != runtime["image_sha256"]
+                or platform.get("tokenizers_record_sha256") != runtime["package_records_sha256"]["tokenizers"]
+                or any(meta.get(k) != runtime["runtime_versions"][k] for k in ("torch","transformers","tokenizers"))):
+            raise ValueError("native Qwen4 runtime differs from original locked vendor")
+        native_contract.verify_raw(root,meta,panel,inventory)
+        return expected
     expected, gates, runtime_lock = stage2_evidence(root, panel, inventory)
     if meta.get("source_pin") != expected:
         raise ValueError("Qwen4 MoE source pin differs from audited source/evidence")

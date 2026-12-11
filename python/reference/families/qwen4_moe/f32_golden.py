@@ -24,7 +24,7 @@ class Family:
     name = "qwen4_moe"
     compare_official_head = True
 
-    def __init__(self, snapshot, *, device, lfs_lock, lfs_sha, runtime_lock, runtime_sha, trace=None):
+    def __init__(self, snapshot, *, device, lfs_lock, lfs_sha, runtime_lock, runtime_sha, trace=None, native=False):
         self.snapshot = Path(snapshot)
         self.device = device
         self.trace = trace if trace is not None else PhaseTrace()
@@ -32,7 +32,8 @@ class Family:
             actual = sources.verify_snapshot(self.snapshot, lfs_lock, lfs_sha, trace=self.trace)
         with self.trace.span("runtime_verify"):
             self.source = {**actual, **sources.verify_vendor(runtime_lock, runtime_sha)}
-        ledger = json.loads(Path(__file__).with_name("f32-cast-ledger.json").read_bytes())
+        self.cast_ledger = Path(__file__).with_name("native-f32-cast-ledger.json" if native else "f32-cast-ledger.json")
+        ledger = json.loads(self.cast_ledger.read_bytes())
         if (ledger["modeling_sha256"] != self.source["modeling_qwen4_moe_sha256"]
                 or not ledger["casts"] or any(row["output"] == "review required" for row in ledger["casts"])):
             raise ValueError("vendor F32 cast ledger differs")
@@ -69,7 +70,7 @@ class Family:
                 "golden_sha256": sources.sha256(__file__),
                 "sources_sha256": sources.sha256(sources.__file__),
                 "shape_invariant_sha256": sources.sha256(Path(layer_major.__file__).with_name("shape_invariant.py")),
-                "cast_ledger_sha256": sources.sha256(Path(__file__).with_name("f32-cast-ledger.json"))}
+                "cast_ledger_sha256": sources.sha256(self.cast_ledger)}
 
     def tensors(self, index):
         prefix = f"{model.PREFIX}layers.{index}."
@@ -310,9 +311,15 @@ def main():
     mode.add_argument("--prefix-only", action="store_true")
     mode.add_argument("--legacy-only", action="store_true", help="score only genuine first-party context anchor")
     mode.add_argument("--full-panel", action="store_true", help="future approved full scorer; actual Stage2 evidence mandatory")
+    mode.add_argument("--native-fit", action="store_true", help="one real longest-window native fit")
+    mode.add_argument("--native-panel", action="store_true", help="resume the proved fit and score the native panel")
+    a.add_argument("--native-fit-sha256", help="immutable successful longest-window receipt")
     a.add_argument("--qualification-sha256", help="independently reviewed Stage2 evidence-manifest sha256")
     args = a.parse_args()
-    if args.full_panel:
+    native = args.native_fit or args.native_panel
+    if args.native_panel != bool(args.native_fit_sha256) or (args.native_fit_sha256 and not sources.digest_is_sha256(args.native_fit_sha256)):
+        raise ValueError("only the native panel requires an exact completed fit receipt")
+    if args.full_panel or native:
         if args.device != "cuda" or args.out.name != "golden" or not sources.digest_is_sha256(args.qualification_sha256):
             raise ValueError("full scorer needs approved GPU venue and reviewed actual Stage2 evidence")
     elif args.qualification_sha256:
@@ -332,12 +339,26 @@ def main():
         validate_legacy_manifest(manifest)
     if any(w.get("media") for w in manifest["windows"]):
         raise ValueError("text only")
+    if native:
+        from families.qwen4_moe import native_contract, native_runner
+        import time
+        started = time.monotonic()
+        approved, gates, _ = native_contract.inputs(args.out.parent, manifest, approved=args.qualification_sha256)
     if args.full_panel:
         from families.qwen4_moe.qualification import stage2_evidence
         approved, gates, _ = stage2_evidence(args.out.parent, manifest,
                                             reviewed_bundle_sha=args.qualification_sha256)
     family = Family(args.snapshot, device=args.device, lfs_lock=args.lfs_lock,
-                    lfs_sha=args.lfs_sha, runtime_lock=args.runtime_lock, runtime_sha=args.runtime_sha)
+                    lfs_sha=args.lfs_sha, runtime_lock=args.runtime_lock, runtime_sha=args.runtime_sha, native=native)
+    if native:
+        measured = family.payload_verification_receipt()
+        if any(approved.get(k) != v for k,v in measured["binding"].items()):
+            raise ValueError("live native payload/source differs from reviewed inputs")
+        if measured["all_shards_verified"] is not True or measured["shards"] != 33 or measured["bytes"] != 113646722552:
+            raise ValueError("native payload verification is incomplete")
+        if any(approved[key] != supplied for key,supplied in (("runtime_lock_sha256",args.runtime_sha),("lfs_lock_sha256",args.lfs_sha))):
+            raise ValueError("actual supplied locks differ from native evidence")
+        return native_runner.run(args, family, manifest, approved, gates, started)
     if args.full_panel:
         if any(approved.get(k) != v for k,v in family.provenance().items()):
             raise ValueError("live source differs from independently reviewed Stage2 evidence")
