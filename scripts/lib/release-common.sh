@@ -1246,17 +1246,6 @@ release_spark_host_rows() {
   done
 }
 
-# Load and validate a configuration file.
-#
-# mode defaults to "launch" and keeps the full strict launch contract,
-# including serving topology, GPU layout, model-format and reduction-rail
-# requirements. stop.sh passes "stop": cleanup only needs the Spark host keys
-# and the port/address values, so parsing, known-key, quoting and every
-# value-safety check stay in force while launch-only topology/readiness
-# requirements are skipped. A launch-incomplete but syntactically valid file
-# can therefore clean every host it names.
-# The family of the checkpoint a config names (scripts/lib/checkpoint-family.py
-# on its config.json). A config without MODEL_ID, or a snapshot not present
 release_hf_home() {
   local helper
   helper="$(dirname "${BASH_SOURCE[0]}")/wip_aot_scopes.py"
@@ -1326,11 +1315,22 @@ release_resolve_model_revision() (
   printf '%s\n' "$rev"
 )
 
-# here, is DeepSeek V4.1, the release default; its own validation reports a
-# missing snapshot.
+# The checkpoint a config without MODEL_ID serves, and its pinned revision.
+RELEASE_DEFAULT_MODEL_ID=deepseek-ai/DeepSeek-V4.1-Flash-1017
+RELEASE_DEFAULT_MODEL_REVISION=1bae0e1088993b9b82de08f59de5be5a34e42170
+
+# release_config_family CONFIG [KEY=VALUE]...: the family of the checkpoint CONFIG
+# names (scripts/lib/checkpoint-family.py on the snapshot's config file for the
+# selected CORE_VIEW). KEY=VALUE arguments override MODEL_ID, MODEL_REVISION and
+# CORE_VIEW as a launch's --set does; other keys are ignored. A config without
+# MODEL_ID names the release default checkpoint, as release_load_config does.
+# Fails closed: a missing config, an unresolvable revision, a snapshot or config
+# file absent from the cache, or an unrecognized checkpoint dies naming what is
+# missing. It never guesses a family.
 release_config_family() {
-  local config="$1" model="" revision="" attention="original" line key value hf_home hub dir
-  [[ -f "$config" ]] || { printf 'deepseek_v41\n'; return 0; }
+  local config="$1" model="" revision="" attention="original" line key value hf_home dir
+  shift
+  [[ -f "$config" ]] || release_die "configuration file not found: $config"
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="$(release_trim "${line%%#*}")"
     [[ "$line" == *=* ]] || continue
@@ -1340,25 +1340,30 @@ release_config_family() {
       MODEL_REVISION) revision="$value" ;;
       CORE_VIEW) attention="$value" ;;
     esac
-  done < "$config"
-  [[ -n "$model" ]] || { printf 'deepseek_v41\n'; return 0; }
+  done < <(cat "$config"; [[ $# -eq 0 ]] || printf '%s\n' "$@")
+  if [[ -z "$model" || "$model" == "$RELEASE_DEFAULT_MODEL_ID" ]]; then
+    model="$RELEASE_DEFAULT_MODEL_ID"
+    revision="${revision:-$RELEASE_DEFAULT_MODEL_REVISION}"
+  fi
   hf_home="$(release_hf_home)"
-  hub="$hf_home/hub"
-  dir="$hub/models--${model//\//--}"
-  [[ -n "$revision" ]] || revision="$(release_resolve_model_revision "$model" "" "$hf_home")" || revision=""
-  [[ -z "${2:-}" ]] || attention="$2"
+  dir="$hf_home/hub/models--${model//\//--}"
+  if [[ -z "$revision" ]]; then
+    revision="$(release_resolve_model_revision "$model" "" "$hf_home")" ||
+      release_die "cannot determine the family of $model: MODEL_REVISION is empty and its revision could not be resolved in $dir (error above); set MODEL_REVISION, or fetch it with: nest hf download $model"
+  fi
   local selected_config=config.json
   case "$attention" in
     k6-compact) selected_config=config.k6.json ;;
     k8-compact) selected_config=config.k8.json ;;
   esac
-  local described=""
-  if [[ -n "$revision" && -f "$dir/snapshots/$revision/$selected_config" ]]; then
-    described="$(python3 "$(dirname "${BASH_SOURCE[0]}")/checkpoint-family.py" \
-      "$dir/snapshots/$revision/$selected_config" 2>/dev/null)" || described=""
-  fi
-  # Unrecognized configs stay on the DeepSeek V4.1 path, whose checks name the problem.
-  [[ -n "$described" ]] || described=deepseek_v41
+  local snapshot="$dir/snapshots/$revision"
+  [[ -d "$snapshot" ]] ||
+    release_die "model snapshot is missing: $model@$revision is not in the cache (looked for $snapshot); fetch it with: nest hf download $model --revision $revision"
+  [[ -f "$snapshot/$selected_config" ]] ||
+    release_die "$model@$revision has no $selected_config for CORE_VIEW=$attention (looked for $snapshot/$selected_config); the snapshot is incomplete or the checkpoint has no such view: re-fetch it with nest hf download $model --revision $revision, or choose another CORE_VIEW"
+  local described
+  described="$(python3 "$(dirname "${BASH_SOURCE[0]}")/checkpoint-family.py" "$snapshot/$selected_config")" ||
+    release_die "cannot determine the family of $model@$revision from $snapshot/$selected_config (error above)"
   printf '%s\n' "${described%% *}"
 }
 
@@ -1448,6 +1453,15 @@ release_validate_media_placement() {
     release_die "$key must be auto, off, rtx[:gpu] or spark[:rank]"
 }
 
+# Load and validate a configuration file.
+#
+# mode defaults to "launch" and keeps the full strict launch contract,
+# including serving topology, GPU layout, model-format and reduction-rail
+# requirements. stop.sh passes "stop": cleanup only needs the Spark host keys
+# and the port/address values, so parsing, known-key, quoting and every
+# value-safety check stay in force while launch-only topology/readiness
+# requirements are skipped. A launch-incomplete but syntactically valid file
+# can therefore clean every host it names.
 release_load_config() {
   local config="$1"
   local mode="${2:-launch}"
@@ -1457,11 +1471,11 @@ release_load_config() {
   esac
   [[ -f "$config" ]] || release_die "configuration file not found: $config"
 
-  local default_model_id=deepseek-ai/DeepSeek-V4.1-Flash-1017
+  local default_model_id="$RELEASE_DEFAULT_MODEL_ID"
   MODEL_ID="$default_model_id"
   VISION=auto
   AUDIO=auto
-  MODEL_REVISION=1bae0e1088993b9b82de08f59de5be5a34e42170
+  MODEL_REVISION="$RELEASE_DEFAULT_MODEL_REVISION"
   SERVED_MODEL_ID=
   SPECULATOR=dspark
   TP2_ATTENTION=off

@@ -1510,7 +1510,7 @@ case "$core_view" in
   k6-compact) selected_config=config.k6.json ;;
   *) release_die "CORE_VIEW must be original, k8-compact, k6-compact or fp8-compact" ;;
 esac
-detected_family="$(release_config_family "$config" "$core_view")"
+detected_family="$(release_config_family "$config" "CORE_VIEW=$core_view")"
 [[ -n "$family" ]] || family="$detected_family"
 core_view_args=(--core-view "$core_view")
 serve_core_view_args=()
