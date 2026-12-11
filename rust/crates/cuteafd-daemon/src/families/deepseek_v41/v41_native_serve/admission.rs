@@ -86,7 +86,7 @@ mod spark_tests {
                 let options = cuteafd_loader::plan::layout::LayoutOptions { prefill_unit_rows: Some(u64::from(live)),
                     prefill_waves: u64::from(waves), ..Default::default() };
                 for lanes in [1u8, 2] {
-                    for (world, decode) in (2..=8).flat_map(|world| [64u32, 128, 256].into_iter().map(move |decode| (world, decode))) {
+                    for (world, decode) in (2..=8).flat_map(|world| [64u32, 65, 96, 128, 256].into_iter().map(move |decode| (world, decode))) {
                         let options = cuteafd_loader::plan::layout::LayoutOptions {
                             decode_lanes: lanes, decode_rows: decode, ..options.clone()
                         };
@@ -98,7 +98,14 @@ mod spark_tests {
                         } else {
                             let served = served?.executions;
                             assert_eq!(served, planned?);
-                            assert_eq!(served.decode[0].compiled_capacity, if decode == 128 && !matches!(world, 4 | 6 | 8) { 256 } else { decode });
+                            assert_eq!(served.decode[0].capacity, decode);
+                            let compiled = match (decode, matches!(world, 4 | 6 | 8)) {
+                                (64, _) => 64,
+                                (65..=128, true) => 128,
+                                (65..=256, _) => 256,
+                                _ => unreachable!(),
+                            };
+                            assert_eq!(served.decode[0].compiled_capacity, compiled);
                         }
                     }
                 }

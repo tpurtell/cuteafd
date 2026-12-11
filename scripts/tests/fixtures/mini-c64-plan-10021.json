@@ -1,0 +1,191 @@
+{
+  "source": {
+    "job": 10021,
+    "artifact": "data/2026/12/10/mini526-w49-c64-17698/actual-deployment.json",
+    "sha256": "3eefdd35befd49b0f641de602e13d066d211a8152f68cc1c4e1400867c5158c1"
+  },
+  "deployment_projection": {
+    "version": 1,
+    "family": "inkling2_mini",
+    "rtx_gpus": 1,
+    "spark_ranks": 0,
+    "spark_roles": [],
+    "decode_rows": 64,
+    "speculator": "dflash2",
+    "executable": true,
+    "wip_launchable": true,
+    "admission": {
+      "pool_tokens": 0,
+      "kv_pool_size": null
+    },
+    "memory_layout": {
+      "pool_tokens": 3995712
+    },
+    "estimated_placement": {
+      "pool_tokens": 3995712
+    },
+    "report": {
+      "family": "inkling2_mini",
+      "fits": true,
+      "placement_supported": true,
+      "vision": "off",
+      "audio": "off",
+      "onboard_layers": 24,
+      "missing_shards": [],
+      "unclassified": [],
+      "config_error": null,
+      "memory_layout": {
+        "pool_tokens": 3995712
+      },
+      "phase_ledger": {
+        "pool_policy": {
+          "context": {
+            "maximum": 1048576,
+            "pin": "Auto"
+          },
+          "compiled_context": 1048576,
+          "requested": null,
+          "raw_requested": null,
+          "target": 2097152,
+          "floor": 262144,
+          "floor_configured": false,
+          "ceiling": 5945280,
+          "max": null,
+          "unit_rows": 64
+        },
+        "budgets": [
+          {
+            "id": "rtx0",
+            "locations": [
+              {
+                "device": {
+                  "Coordinator": 0
+                },
+                "domain": "Device"
+              }
+            ],
+            "physical_bytes": 101973491712,
+            "logical_bytes": 101973491712,
+            "baseline": {
+              "Forecast": {
+                "occupied": 586416128,
+                "source": "CUDA context and modules on the coordinator GPU",
+                "assumed": false
+              }
+            },
+            "headroom": 104857600
+          },
+          {
+            "id": "host",
+            "locations": [
+              {
+                "device": "Host",
+                "domain": "Host"
+              },
+              {
+                "device": "Host",
+                "domain": "Pinned"
+              }
+            ],
+            "physical_bytes": 197356064768,
+            "logical_bytes": 197356064768,
+            "baseline": {
+              "Forecast": {
+                "occupied": 72357097472,
+                "source": "host MemAvailable before retained owners",
+                "assumed": true
+              }
+            },
+            "headroom": 19735606476
+          }
+        ],
+        "phases": [
+          {
+            "budget": "rtx0",
+            "phase": "Load",
+            "owned": 19515391748,
+            "opaque": 126533884,
+            "available": 101282217984
+          },
+          {
+            "budget": "rtx0",
+            "phase": "PostTargetKv",
+            "owned": 96328759556,
+            "opaque": 150946591,
+            "available": 101282217984
+          },
+          {
+            "budget": "rtx0",
+            "phase": "DraftLoad",
+            "owned": 99674677252,
+            "opaque": 233607012,
+            "available": 101282217984
+          },
+          {
+            "budget": "rtx0",
+            "phase": "Warmup",
+            "owned": 99678610180,
+            "opaque": 1599849385,
+            "available": 101282217984
+          },
+          {
+            "budget": "rtx0",
+            "phase": "Ready",
+            "owned": 99678610180,
+            "opaque": 1599849385,
+            "available": 101282217984
+          },
+          {
+            "budget": "rtx0",
+            "phase": "Growth",
+            "owned": 99678610180,
+            "opaque": 1599849385,
+            "available": 101282217984
+          },
+          {
+            "budget": "host",
+            "phase": "Load",
+            "owned": 0,
+            "opaque": 0,
+            "available": 105263360820
+          },
+          {
+            "budget": "host",
+            "phase": "PostTargetKv",
+            "owned": 46458448,
+            "opaque": 0,
+            "available": 105263360820
+          },
+          {
+            "budget": "host",
+            "phase": "DraftLoad",
+            "owned": 46496624,
+            "opaque": 0,
+            "available": 105263360820
+          },
+          {
+            "budget": "host",
+            "phase": "Warmup",
+            "owned": 34407841648,
+            "opaque": 0,
+            "available": 105263360820
+          },
+          {
+            "budget": "host",
+            "phase": "Ready",
+            "owned": 34407841648,
+            "opaque": 0,
+            "available": 105263360820
+          },
+          {
+            "budget": "host",
+            "phase": "Growth",
+            "owned": 34407841648,
+            "opaque": 0,
+            "available": 105263360820
+          }
+        ]
+      }
+    }
+  }
+}

@@ -195,6 +195,29 @@ def test_public_launcher_resolves_family_from_selected_namespace(tmp_path: Path)
     assert "--family glm5_flash" in result.stdout
 
 
+def test_public_launcher_refuses_a_missing_pinned_snapshot(tmp_path: Path) -> None:
+    """#604: the --dry-run --total-capacity preflight of an Ergo MC card whose pinned snapshot
+    was removed must name the snapshot, not reach run-family.sh as deepseek_v41."""
+    repo, hf = _repo(tmp_path), tmp_path / "hf"
+    model, pinned, present = "test/ergo-mc", "2f920e7e" + "0" * 32, "d3406adb" + "0" * 32
+    _snapshot(hf, model, ERGO_FIXTURE_CONFIG, present)
+    (hf / "hub/models--test--ergo-mc/snapshots" / present / "config.k8.json").write_text(json.dumps(ERGO_FIXTURE_CONFIG))
+    config = repo / "ergo.config"
+    config.write_text(f"MODEL_ID={model}\nMODEL_REVISION={pinned}\n")
+    args = ("--config", str(config), "--wip", "s1", "--dry-run", "--total-capacity", "--set", "CORE_VIEW=k8-compact")
+    result = _run(repo, hf, *args)
+    assert result.returncode == 2 and result.stdout == "", result.stderr
+    assert result.stderr == (
+        f"cuteafd release: model snapshot is missing: {model}@{pinned} is not in the cache "
+        f"(looked for {hf}/hub/models--test--ergo-mc/snapshots/{pinned}); "
+        f"fetch it with: nest hf download {model} --revision {pinned}\n")
+    # The launch's own --set MODEL_REVISION is the snapshot run.sh detects from.
+    result = _run(repo, hf, *args, "--set", f"MODEL_REVISION={present}")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (f"run-family --config {config} --family ergo --wip s1 --dry-run --total-capacity "
+                             f"--set CORE_VIEW=k8-compact --set MODEL_REVISION={present}\n")
+
+
 def test_deepseek_v41_goes_to_run_family_like_every_family(tmp_path: Path) -> None:
     """run.sh is the same thin dispatcher for DeepSeek V4.1 (#82)."""
     repo, hf = _repo(tmp_path), tmp_path / "hf"
@@ -2427,6 +2450,24 @@ def test_glmf_decode_rows_reject_unsupported_layouts_before_launch(tmp_path, key
     assert result.returncode != 0 and message in result.stderr, result.stderr
 
 
+@pytest.mark.parametrize("value", [None, "int8", "exact"])
+def test_glmf_fitq_prefill_reaches_the_coordinator_and_every_spark_worker(tmp_path, value):
+    # Spark expert workers read CUTEAFD_FITQ_PREFILL for their routed FITQ prefill units (#587);
+    # without it FITQ_PREFILL=exact left the Sparks on the int8 default.
+    keys = "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+    if value is not None:
+        keys += f"FITQ_PREFILL={value}\n"
+    result = _family_launch_result(tmp_path, GLMF_CONFIG, "test/glmf", keys)
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    workers = [line for line in lines if "cuteafd expertd-native" in line]
+    serve = next(line for line in lines if "cuteafd serve-glmf" in line)
+    assert len(workers) == 2, result.stderr
+    expected = [f"CUTEAFD_FITQ_PREFILL={value or 'int8'}"]
+    for launch in [serve, *workers]:
+        assert [word for word in launch.replace("\\", "").split() if "CUTEAFD_FITQ_PREFILL=" in word] == expected, launch
+
+
 ML4_CONFIG = {"architectures": ["MistralLarge4ForConditionalGeneration"], "model_type": "mistral_large4",
               "text_config": {"model_type": "mistral_large4_text", "num_hidden_layers": 4, "first_k_dense_replace": 1}}
 ML4_KEYS = "SPECULATOR=dspark\nAUDIO=off\nVISION=off\n"
@@ -3690,6 +3731,23 @@ def test_kimi_k3_decode_graph_buckets_qualified_forwards_explicit_values(tmp_pat
         assert "--decode-graph-buckets" not in serve
     else:
         assert _kv_flag(serve, "--decode-graph-buckets") == buckets
+
+
+@pytest.mark.parametrize("rtx", [1, 2])
+@pytest.mark.parametrize("rows,concurrency", [("auto", 16), ("1", 1), ("16", 16), ("32", 32), ("64", 16)])
+def test_dense_qwen_decode_rows_are_forwarded_without_changing_default(tmp_path, rtx, rows, concurrency):
+    result = _family_launch_result(tmp_path, DENSE_CONFIG, "Qwen/Qwen3.5-9B",
+        f"RTX_GPUS={rtx}\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nCONCURRENCY={concurrency}\nDECODE_ROWS={rows}\n",
+        extra_args=("--wip", "dense-rows"), encoder_plan={"placement_supported": True, "fits": True, "spark_ranks": 0})
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert f"--decode-rows {rows}" in plan, plan
+    launch = next(line for line in lines if "cuteafd serve-qwen35" in line)
+    if rows == "auto":
+        assert "--decode-rows" not in launch, launch
+    else:
+        assert f"--decode-rows {rows}" in launch and launch.count("--decode-rows") == 1, launch
 
 
 @pytest.mark.parametrize("family,setting", [

@@ -1442,3 +1442,107 @@ def test_flock_rdwr_open_ro_fallback_and_fail_closed_on_ebadf_eopnotsupp(tmp_pat
             assert kept == {}
         assert len(os.listdir('/proc/self/fd')) == fds_before
         assert ro_fds
+
+
+def _release_wip_tree_digest(tree: Path) -> str:
+    common = ROOT / 'scripts/lib/release-common.sh'
+    res = subprocess.run(
+        ['bash', '-c', 'set -euo pipefail; source "$1"; release_wip_tree_digest "$2"', 'test', str(common), str(tree)],
+        capture_output=True, text=True, check=True,
+    )
+    return res.stdout.strip()
+
+
+def test_single_host_prune_empty_preserves_empty_dirs_inside_kept_wip_layouts(tmp_path, monkeypatch):
+    """#585/#18798 regression: removing an expired wip-run layout must NEVER descend into or delete
+    empty directories (`share/V41_EXPERT_WORKSPACES`, `share/bin-variants`, `share/lib-variants`)
+    inside kept/surviving wip-run layouts or unrelated subtrees, keeping release_wip_tree_digest intact."""
+    root = tmp_path / 'caches'
+    # 1. Shared parent `wip-run/inst-shared/run-a/` with BOTH an expired removable layout and a kept layout
+    #    whose empty `share/V41_EXPERT_WORKSPACES`, `share/bin-variants`, `share/lib-variants` have old mtime.
+    expired_sibling = root / 'wip-run/inst-shared/run-a/serve-expired'
+    make(expired_sibling / 'bin/cuteafd')
+    backdate(expired_sibling)
+
+    kept_mounted = root / 'wip-run/inst-shared/run-a/serve-kept'
+    make(kept_mounted / 'bin/cuteafd')
+    (kept_mounted / 'share/V41_EXPERT_WORKSPACES').mkdir(parents=True)
+    (kept_mounted / 'share/bin-variants').mkdir(parents=True)
+    (kept_mounted / 'share/lib-variants').mkdir(parents=True)
+    backdate(kept_mounted)
+
+    # 2. Another kept layout under a separate subtree (recent mtime on binary, old mtime on empty share subdirs).
+    kept_recent = root / 'wip-run/inst-other/run-b/serve-recent'
+    make(kept_recent / 'bin/cuteafd', age=NOW)
+    (kept_recent / 'share/V41_EXPERT_WORKSPACES').mkdir(parents=True)
+    (kept_recent / 'share/bin-variants').mkdir(parents=True)
+    backdate(kept_recent / 'share')
+
+    # 3. Standalone expired layout whose parent chain (`inst-emptied/run-empty`) SHOULD be pruned once emptied.
+    expired_solo = root / 'wip-run/inst-emptied/run-empty/serve-solo'
+    make(expired_solo / 'bin/cuteafd')
+    backdate(root / 'wip-run/inst-emptied')
+
+    # 4. Unrelated aged empty dir + `.tmp` staging dir (must not be deleted by collect() or entered by prune_empty).
+    unrelated_empty = root / 'wip-run/unrelated-empty/sub'
+    unrelated_empty.mkdir(parents=True)
+    backdate(root / 'wip-run/unrelated-empty')
+    staging_tmp = root / 'wip-run/inst-staging/live.tmp/share/V41_EXPERT_WORKSPACES'
+    staging_tmp.mkdir(parents=True)
+    touch(root / 'wip-run/inst-staging/live.tmp', NOW)
+    backdate(root / 'wip-run/inst-staging/live.tmp/share')
+
+    digest_mounted_before = _release_wip_tree_digest(kept_mounted)
+    digest_recent_before = _release_wip_tree_digest(kept_recent)
+
+    monkeypatch.setattr(gc, 'docker_mounts', lambda: [gc.real(kept_mounted)])
+    monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
+    monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
+    seen_protected: list[Path] = []
+    real_prune_empty = gc.prune_empty
+
+    def _spy_prune_empty(*args, **kwargs):
+        seen_protected.extend(kwargs.get('protected_paths') or ())
+        return real_prune_empty(*args, **kwargs)
+
+    monkeypatch.setattr(gc, 'prune_empty', _spy_prune_empty)
+
+    args = type('Args', (), {'days': 1.0, 'dry_run': False, 'no_docker_prune': True})()
+    rc = gc.collect(root, args)
+    assert rc == 0
+    # Review #1902 N4: grace-window layouts (not just `kept`) must also appear in protected_paths!
+    assert kept_recent in seen_protected, seen_protected
+    assert kept_mounted in seen_protected, seen_protected
+
+    # Expired layouts are removed; solo emptied ancestor chain is pruned; shared ancestor stays.
+    assert not expired_sibling.exists()
+    assert not expired_solo.exists()
+    assert not (root / 'wip-run/inst-emptied').exists()
+    assert (root / 'wip-run/inst-shared/run-a').is_dir()
+
+    # Kept layouts' internal empty directories and tree digests are 100% intact!
+    for empty_sub in (
+        kept_mounted / 'share/V41_EXPERT_WORKSPACES',
+        kept_mounted / 'share/bin-variants',
+        kept_mounted / 'share/lib-variants',
+        kept_recent / 'share/V41_EXPERT_WORKSPACES',
+        kept_recent / 'share/bin-variants',
+        staging_tmp,
+    ):
+        assert empty_sub.is_dir(), f'empty layout subdir unexpectedly pruned: {empty_sub}'
+    assert _release_wip_tree_digest(kept_mounted) == digest_mounted_before
+    assert _release_wip_tree_digest(kept_recent) == digest_recent_before
+    # Unrelated empty dir not in emptied ancestor chain is left untouched by collect().
+    assert unrelated_empty.is_dir()
+
+    # Direct prune_empty(..., only_emptied=False) ALSO refuses to enter staged layouts or *.tmp dirs!
+    removed_direct = gc.prune_empty(root / 'wip-run', NOW, root=root)
+    assert removed_direct == 2  # only unrelated-empty/sub and unrelated-empty
+    assert (kept_mounted / 'share/V41_EXPERT_WORKSPACES').is_dir()
+    assert (kept_mounted / 'share/bin-variants').is_dir()
+    assert (kept_mounted / 'share/lib-variants').is_dir()
+    assert (kept_recent / 'share/V41_EXPERT_WORKSPACES').is_dir()
+    assert (kept_recent / 'share/bin-variants').is_dir()
+    assert staging_tmp.is_dir()
+    assert _release_wip_tree_digest(kept_mounted) == digest_mounted_before
+    assert _release_wip_tree_digest(kept_recent) == digest_recent_before

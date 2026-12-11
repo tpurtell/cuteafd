@@ -524,6 +524,32 @@ mod tests {
     }
 
     #[test]
+    fn ernie_row_boundaries_match_planner_request() -> Result<()> {
+        let cfg = cfg()?;
+        for (shape, gpus, sparks) in [
+            (vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000"], 1, 2),
+            (vec!["--split-device", "1"], 2, 0),
+        ] {
+            for rows in [64u32, 65, 96, 128] {
+                let rows_arg = rows.to_string();
+                let mut extra = shape.clone();
+                extra.extend(["--dspark", "true", "--max-sequences", "16", "--decode-rows", &rows_arg,
+                    "--core-view", "k8-compact", "--prefill-rows", "1024", "--prefill-waves", "1"]);
+                let args = args(&extra)?;
+                let (served, _) = args.request(&cfg, args.attention.core_view,
+                    vec![96 << 30; gpus], vec![115 << 30; sparks], Default::default())?;
+                let planned = cuteafd_loader::plan::resolve_decode_rows("ernie55_flash",
+                    cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+                        requested: Some(rows), concurrency: 16, decode_lanes: 1,
+                        rtx_gpus: gpus, draft_length: None,
+                    })?;
+                assert_eq!(served.decode_rows, planned);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ernie_private_retained_host_keeps_auto_placement_and_exact_marks() -> Result<()> {
         use crate::shared::prefix::budget::HostMemory;
         use cuteafd_loader::families::ernie55_flash::execution::TargetCacheGeometry;
