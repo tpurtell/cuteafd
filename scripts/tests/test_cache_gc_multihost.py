@@ -8652,3 +8652,93 @@ def test_remote_job_multi_host_scope_and_unreachable_pending_reporting(cluster):
     by_host_n3 = {h['host']: h for h in rep_n3['hosts']}
     assert str(agent.real(k_untagged)) in {c['target'] for c in by_host_n3['kakapo']['candidates']}
 
+
+# --------------------------------------------------------------------------- #
+# #606: follow-ups to review #1915 (index race, fail-closed noise, missed shapes, linear heredocs)
+# --------------------------------------------------------------------------- #
+
+_GIT_CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
+
+def _git606(cwd: Path, *args: str) -> None:
+    subprocess.run(
+        ['git', '-c', 'core.fsmonitor=false', '-C', str(cwd), *args],
+        check=True, capture_output=True, env=_GIT_CLEAN_ENV,
+    )
+
+
+def _repo606(tmp_path: Path) -> tuple[Path, tuple[Path, ...]]:
+    """A CuteAFD-shaped checkout with an origin/dev base ref and a task branch."""
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q', '-b', 'dev', str(repo)], check=True, capture_output=True, env=_GIT_CLEAN_ENV)
+    _git606(repo, 'config', 'user.email', 'test@example.com')
+    _git606(repo, 'config', 'user.name', 'Test')
+    (repo / 'scripts/lib').mkdir(parents=True)
+    (repo / 'scripts/launch').mkdir(parents=True)
+    (repo / 'scripts/lib/release-common.sh').write_text('#!/usr/bin/env bash\n', encoding='utf-8')
+    (repo / 'run.sh').write_text('#!/usr/bin/env bash\necho run\n', encoding='utf-8')
+    (repo / 'stop.sh').write_text('#!/usr/bin/env bash\necho stop\n', encoding='utf-8')
+    (repo / 'scripts/launch/run-family.sh').write_text('#!/usr/bin/env bash\necho family\n', encoding='utf-8')
+    (repo / 'scripts/launch/release-entrypoint.sh').write_text('#!/usr/bin/env bash\necho entry\n', encoding='utf-8')
+    _git606(repo, 'add', '-A')
+    _git606(repo, 'commit', '-qm', 'base')
+    _git606(repo, 'update-ref', 'refs/remotes/origin/dev', 'HEAD')
+    _git606(repo, 'checkout', '-qb', 'work/claude/x')
+    state = repo / 'peerswarm.state'
+    (state / 'work/data').mkdir(parents=True)
+    return repo, (Path(os.path.realpath(repo)), Path(os.path.realpath(state)))
+
+
+def test_clean_tracked_check_is_read_only_on_the_git_index(tmp_path):
+    """#606 item 1 and review #1928 (5): the clean-tracked driver check must never rewrite
+    .git/index or take index.lock (a concurrent `git add`/`git commit` in that worktree would
+    fail), and must never run a clean filter, whether .gitattributes or the repo-local
+    $GIT_DIR/info/attributes selects it. Staged, unstaged and stat-dirty files count as modified."""
+    repo, _roots = _repo606(tmp_path)
+    marker = tmp_path / 'clean-filter-ran'
+    info_marker = tmp_path / 'info-clean-filter-ran'
+    _git606(repo, 'config', 'filter.evil.clean', f'sh -c "touch {marker}; cat"')
+    _git606(repo, 'config', 'filter.infoevil.clean', f'sh -c "touch {info_marker}; cat"')
+    (repo / '.gitattributes').write_text('run.sh filter=evil\nstop.sh filter=evil\n', encoding='utf-8')
+    _git606(repo, 'add', '.gitattributes')
+    _git606(repo, 'commit', '-qm', 'attrs')
+    (repo / '.git/info').mkdir(exist_ok=True)
+    (repo / '.git/info/attributes').write_text('scripts/** filter=infoevil\n', encoding='utf-8')
+    (repo / 'run.sh').write_text('#!/usr/bin/env bash\necho staged\n', encoding='utf-8')
+    _git606(repo, 'add', 'run.sh')
+    (repo / 'stop.sh').write_text('#!/usr/bin/env bash\necho unstaged\n', encoding='utf-8')
+    # Stat-dirty but content-identical: `git diff HEAD` would refresh and rewrite the index here,
+    # and `git status` would hash it through the info/attributes clean filter.
+    time.sleep(1.1)
+    os.utime(repo / 'scripts/launch/run-family.sh')
+    os.utime(repo / 'scripts/lib/release-common.sh')
+    marker.unlink(missing_ok=True)
+    info_marker.unlink(missing_ok=True)
+    index = repo / '.git/index'
+    before = os.stat(index)
+
+    clean = agent._get_tracked_clean_repo_files(repo, {})
+
+    after = os.stat(index)
+    assert (after.st_ino, after.st_mtime_ns, after.st_size) == (before.st_ino, before.st_mtime_ns, before.st_size)
+    assert not (repo / '.git/index.lock').exists()
+    assert not marker.exists(), 'gc ran a .gitattributes clean filter'
+    assert not info_marker.exists(), 'gc ran an info/attributes clean filter'
+    assert clean is not None
+    assert 'run.sh' not in clean and 'stop.sh' not in clean, clean
+    # Stat-dirty files are never hashed, so they count as modified (scanned): safe.
+    assert 'scripts/launch/run-family.sh' not in clean and 'scripts/lib/release-common.sh' not in clean, clean
+    assert 'scripts/launch/release-entrypoint.sh' in clean, clean
+    # A branch commit also leaves the index alone and still counts as modified.
+    _git606(repo, 'commit', '-qm', 'branch change')  # git itself runs the filters here
+    marker.unlink(missing_ok=True)
+    info_marker.unlink(missing_ok=True)
+    time.sleep(1.1)
+    os.utime(repo / 'scripts/launch/run-family.sh')
+    before = os.stat(index)
+    clean2 = agent._get_tracked_clean_repo_files(repo, {})
+    after = os.stat(index)
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert clean2 is not None and 'run.sh' not in clean2
+    assert not marker.exists() and not info_marker.exists()

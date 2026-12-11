@@ -2455,6 +2455,14 @@ def _sanitized_git_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 
+# One `git ls-files -s --debug -z` entry: mode, object id, stage, path, then the cached stat data.
+_INDEX_DEBUG_ENTRY_RE = re.compile(
+    rb'(\d{6}) ([0-9a-f]{40,64}) (\d)\t([^\0]*)\0'
+    rb' +ctime: (\d+):(\d+)\n +mtime: (\d+):(\d+)\n +dev: (\d+)\tino: (\d+)\n'
+    rb' +uid: (\d+)\tgid: (\d+)\n +size: (\d+)\tflags: ([0-9a-f]+)\n'
+)
+
+
 def _get_tracked_clean_repo_files(
     repo_root: Path,
     cache: dict[Path, frozenset[str] | None],
@@ -2462,8 +2470,17 @@ def _get_tracked_clean_repo_files(
     """Return git-tracked POSIX relative paths under repo_root matching the canonical base ref
     with zero staged, unstaged, or branch-committed edits (cached per run).
 
-    Fails closed (returns ``None``, meaning scan everything) on any git error or when no
-    canonical base ref (``origin/dev``, ``dev``, ``origin/main``, ``main``) exists.
+    Read-only and filter-free: git only reads the index and object store (``ls-files --debug``,
+    ``diff-index --cached``, a tree-to-tree ``base...HEAD`` diff). Git never reads worktree
+    content, so no clean filter (from .gitattributes, ``$GIT_DIR/info/attributes`` or any
+    config), fsmonitor or hook can run, and nothing refreshes or writes ``.git/index`` (``git diff
+    HEAD`` did, racing a concurrent ``git add``/``git commit`` in an agent's live worktree).
+    Unstaged edits are found by comparing each file's lstat with the index's cached stat data; a
+    mismatch or a racily-clean entry (mtime not older than the index) counts as modified.
+
+    Fails closed (returns ``None``, meaning scan everything) on any git error, an unparseable
+    index listing, or when no canonical base ref (``origin/dev``, ``dev``, ``origin/main``,
+    ``main``) exists.
     """
     if repo_root in cache:
         return cache[repo_root]
@@ -2471,26 +2488,63 @@ def _get_tracked_clean_repo_files(
         cache[repo_root] = None
         return None
     git_env = _sanitized_git_env()
-    git_base_cmd = ['git', '-c', 'core.fsmonitor=false', '-C', str(repo_root)]
+    git_base_cmd = ['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', str(repo_root)]
     try:
-        res_all = subprocess.run(
-            [*git_base_cmd, 'ls-files', '-z'],
+        res_idx = subprocess.run(
+            [*git_base_cmd, 'ls-files', '-s', '--debug', '-z'],
             capture_output=True, timeout=5, env=git_env,
         )
-        if res_all.returncode != 0:
-            cache[repo_root] = None
-            return None
-        tracked = {p.decode('utf-8', errors='surrogateescape') for p in res_all.stdout.split(b'\0') if p}
-        # Subtract BOTH staged AND unstaged modifications relative to HEAD.
-        res_head = subprocess.run(
-            [*git_base_cmd, 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', 'HEAD'],
+        res_index_path = subprocess.run(
+            [*git_base_cmd, 'rev-parse', '--git-path', 'index'],
             capture_output=True, timeout=5, env=git_env,
         )
-        if res_head.returncode != 0:
+        if res_idx.returncode != 0 or res_index_path.returncode != 0:
             cache[repo_root] = None
             return None
-        if res_head.stdout:
-            tracked -= {p.decode('utf-8', errors='surrogateescape') for p in res_head.stdout.split(b'\0') if p}
+        index_path = Path(res_index_path.stdout.decode('utf-8', errors='surrogateescape').strip())
+        if not index_path.is_absolute():
+            index_path = repo_root / index_path
+        index_mtime_ns = os.stat(index_path).st_mtime_ns
+        tracked: set[str] = set()
+        pos = 0
+        data = res_idx.stdout
+        for m in _INDEX_DEBUG_ENTRY_RE.finditer(data):
+            if m.start() != pos:
+                cache[repo_root] = None
+                return None
+            pos = m.end()
+            if m.group(3) != b'0' or m.group(1) not in (b'100644', b'100755'):
+                continue
+            rel = m.group(4).decode('utf-8', errors='surrogateescape')
+            try:
+                st = os.lstat(repo_root / rel)
+            except OSError:
+                continue
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or (st.st_size & 0xFFFFFFFF) != int(m.group(13))
+                or st.st_mtime_ns != int(m.group(7)) * 1_000_000_000 + int(m.group(8))
+                or st.st_ctime_ns != int(m.group(5)) * 1_000_000_000 + int(m.group(6))
+                or (int(m.group(10)) and (st.st_ino & 0xFFFFFFFF) != int(m.group(10)))
+                or st.st_mtime_ns >= index_mtime_ns
+            ):
+                continue
+            tracked.add(rel)
+        if pos != len(data):
+            cache[repo_root] = None
+            return None
+        # Subtract staged edits (index vs HEAD; no worktree access).
+        res_staged = subprocess.run(
+            [
+                *git_base_cmd, 'diff-index', '--cached', '--name-only', '-z', '--no-renames',
+                '--ignore-submodules=all', 'HEAD',
+            ],
+            capture_output=True, timeout=5, env=git_env,
+        )
+        if res_staged.returncode != 0:
+            cache[repo_root] = None
+            return None
+        tracked -= {p.decode('utf-8', errors='surrogateescape') for p in res_staged.stdout.split(b'\0') if p}
         # Subtract files added or modified on this branch relative to canonical integration base ref.
         res_refs = subprocess.run(
             [
