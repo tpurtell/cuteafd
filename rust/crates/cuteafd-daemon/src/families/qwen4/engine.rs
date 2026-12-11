@@ -1784,6 +1784,15 @@ impl GraphKey {
     }
 }
 
+/// Whether exact-row decode replays segments `1..=layers` as one tail executable (#552 stage 5):
+/// every layer resident, PLE (if any) no later than layer 1 (its rows are finished before the
+/// tail launch), and every MoE block from layer 1 on capturable inside its segment. The engine's
+/// decode path and the graph census both decide the executable layout with this predicate.
+pub(super) fn tail_graph_layout(ple_layers: &[usize], resident_layers: usize, layers: usize,
+    capturable: impl Fn(usize) -> bool) -> bool {
+    resident_layers == layers && ple_layers.iter().all(|&index| index <= 1) && (1..layers).all(capturable)
+}
+
 struct GraphExec<'a>(*mut c_void, Device<'a>);
 
 impl Drop for GraphExec<'_> {
@@ -4726,13 +4735,13 @@ impl<'a> Qwen4Engine<'a> {
         // Every layer resident: the last segment ends in the head and the greedy selection.
         let head = layers.len() == self.cfg.layers && logit_rows == t;
         let gather = self.embedding.device_gather() && tables.header.is_none();
-        // #552 stage 5: with every MoE block inside its segment and the head graphed, segments
-        // 1..=layers (PLE layer 1 included, its rows finished first) replay as one executable:
-        // the same launches in the same order, without a graph boundary per layer.
-        let tail = head && tables.header.is_none() && self.cfg.ple_layers.iter().all(|&index| index <= 1)
-            && (1..layers.len()).all(|index| self.moe_capturable(index));
-        let mut deferred: Vec<Box<dyn Fn() -> Result<()> + '_>> = Vec::new();
+        // #552 stage 5: segments 1..=layers (the PLE layer included, its rows finished first) replay
+        // as one executable: the same launches in the same order, without a graph boundary per
+        // layer. Its segments are recorded only inside the capture callback, so a warm replay
+        // builds nothing.
+        let tail = head && tables.header.is_none() && self.tail_graph_eligible();
         let mut cur = 0usize;
+        let mut tail_start = None;
         for index in 0..=layers.len() {
             let key = GraphKey::new(index, t, layers.get(index).map(|layer| layer.attention), tables);
             let start = cur;
@@ -4741,56 +4750,11 @@ impl<'a> Qwen4Engine<'a> {
             }
             // Fixed-row segments of resident whole-expert layers capture their MoE block too.
             let moe_inside = index < layers.len() && !key.live && self.moe_capturable(index);
-            // MoE output straight into the next attention site's norm (#552 stage 3 c1).
-            let fused_in = index > 0 && index < layers.len() && self.post_norm_fused(w, index - 1, layers.len());
             let fused_out = index < layers.len() && self.post_norm_fused(w, index, layers.len());
             let next_start = start ^ usize::from(index == 0);
-            let segment = move || -> Result<()> {
-                let rows = if index == layers.len() && (!head || key.live) { rows } else { Scalar::I32(key.rows as i32) };
-                let mut c = start;
-                let Some(layer) = layers.get(index) else {
-                    self.post(w, &mut c, rows)?;
-                    if head && !key.live {
-                        self.head(w, &w.streams[c], t, rows, t)?;
-                        self.select_greedy(w, t)?;
-                    }
-                    return Ok(());
-                };
-                let spec = tables.spec;
-                if index == 0 && gather {
-                    // SAFETY: the step's ids are staged before the replay; the streams hold its rows.
-                    unsafe { self.embedding.gather(w.ids.buffer.ptr, std::ptr::null(), t, HC, std::ptr::null(),
-                        w.live(&w.streams[0], HC * self.cfg.hidden * 2), None, crate::shared::peer_split::RankDevice {
-                            device: self.gdn_banks[self.active_owner.get()].device.id, stream: self.execution_stream() })? };
-                }
-                if index == 0 {
-                    self.enter(w, &mut c, None, layer, index, rows, spec)?;
-                } else if self.cfg.ple_layers.contains(&index) {
-                    self.post(w, &mut c, rows)?;
-                    self.enter(w, &mut c, None, layer, index, rows, spec)?;
-                } else if fused_in {
-                    self.enter_normed(w, &mut c, layer, index, rows)?;
-                } else {
-                    self.enter(w, &mut c, Some(()), layer, index, rows, spec)?;
-                }
-                match layer.attention {
-                    Qwen4Attention::Gdn => self.gdn(w, index, layer, rows, self.decode_cap(), spec)?,
-                    Qwen4Attention::Full => self.full(w, index, layer, rows, self.decode_cap(), tables, None)?,
-                }
-                self.post_pre(w, c, layer, "mlp", rows)?;
-                if moe_inside {
-                    self.moe_front(w, index, layer, t, rows)?;
-                    if fused_out {
-                        self.moe_experts_post_norm(w, index, t, rows, next_start, &layers[index + 1])?;
-                    } else {
-                        self.moe_experts(w, index, t, rows, true)?;
-                    }
-                }
-                // Otherwise the routed experts run between segments (and outside capture).
-                Ok(())
-            };
+            let segment = || self.decode_segment(w, tables, t, rows, index, start, head, gather);
             if tail && index > 0 {
-                deferred.push(Box::new(segment));
+                tail_start.get_or_insert(start);
             } else if index == layers.len() && (!head || key.live) { segment()?; } else { self.replay_layer(w, key, segment)?; }
             cur ^= if index == 0 || index == layers.len() { 1 } else { 0 };
             if index < layers.len() {
@@ -4805,8 +4769,10 @@ impl<'a> Qwen4Engine<'a> {
                 crate::shared::console::layer_mark(index);
             }
         }
-        if tail {
-            self.replay_layer(w, GraphKey::tail_for(1, t, tables), || deferred.iter().try_for_each(|segment| segment()))?;
+        if let Some(start) = tail_start {
+            // Every tail layer starts on the same stream parity (no flip between 1 and layers).
+            self.replay_layer(w, GraphKey::tail_for(1, t, tables), || (1..=layers.len())
+                .try_for_each(|index| self.decode_segment(w, tables, t, rows, index, start, head, gather)))?;
         }
         self.last_streams.set((true, cur));
         if layers.len() < self.cfg.layers {
@@ -4818,6 +4784,69 @@ impl<'a> Qwen4Engine<'a> {
         }
         if head && tables.header.is_some() { self.select_greedy(w, t)?; }
         Ok(Some(self.device_logits(w, logit_rows, head)))
+    }
+
+    /// Whether this engine's exact-row decode takes the single tail executable ([`tail_graph_layout`]).
+    pub(super) fn tail_graph_eligible(&self) -> bool {
+        tail_graph_layout(&self.cfg.ple_layers, self.weights.layers.len(), self.cfg.layers,
+            |index| self.moe_capturable(index))
+    }
+
+    /// Decode segment `index` of [`Self::decode_graphed`], entered on stream buffer `start`:
+    /// segment `i` finishes layer `i - 1` and runs layer `i` (with its MoE block when capturable);
+    /// the last segment ends in the head and the greedy selection.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_segment(&self, w: &Workspace<'_>, tables: &StepTables, t: usize, rows: Scalar, index: usize,
+        start: usize, head: bool, gather: bool) -> Result<()> {
+        let layers = &self.weights.layers;
+        let key = GraphKey::new(index, t, layers.get(index).map(|layer| layer.attention), tables);
+        let moe_inside = index < layers.len() && !key.live && self.moe_capturable(index);
+        // MoE output straight into the next attention site's norm (#552 stage 3 c1).
+        let fused_in = index > 0 && index < layers.len() && self.post_norm_fused(w, index - 1, layers.len());
+        let fused_out = index < layers.len() && self.post_norm_fused(w, index, layers.len());
+        let next_start = start ^ usize::from(index == 0);
+        let rows = if index == layers.len() && (!head || key.live) { rows } else { Scalar::I32(key.rows as i32) };
+        let mut c = start;
+        let Some(layer) = layers.get(index) else {
+            self.post(w, &mut c, rows)?;
+            if head && !key.live {
+                self.head(w, &w.streams[c], t, rows, t)?;
+                self.select_greedy(w, t)?;
+            }
+            return Ok(());
+        };
+        let spec = tables.spec;
+        if index == 0 && gather {
+            // SAFETY: the step's ids are staged before the replay; the streams hold its rows.
+            unsafe { self.embedding.gather(w.ids.buffer.ptr, std::ptr::null(), t, HC, std::ptr::null(),
+                w.live(&w.streams[0], HC * self.cfg.hidden * 2), None, crate::shared::peer_split::RankDevice {
+                    device: self.gdn_banks[self.active_owner.get()].device.id, stream: self.execution_stream() })? };
+        }
+        if index == 0 {
+            self.enter(w, &mut c, None, layer, index, rows, spec)?;
+        } else if self.cfg.ple_layers.contains(&index) {
+            self.post(w, &mut c, rows)?;
+            self.enter(w, &mut c, None, layer, index, rows, spec)?;
+        } else if fused_in {
+            self.enter_normed(w, &mut c, layer, index, rows)?;
+        } else {
+            self.enter(w, &mut c, Some(()), layer, index, rows, spec)?;
+        }
+        match layer.attention {
+            Qwen4Attention::Gdn => self.gdn(w, index, layer, rows, self.decode_cap(), spec)?,
+            Qwen4Attention::Full => self.full(w, index, layer, rows, self.decode_cap(), tables, None)?,
+        }
+        self.post_pre(w, c, layer, "mlp", rows)?;
+        if moe_inside {
+            self.moe_front(w, index, layer, t, rows)?;
+            if fused_out {
+                self.moe_experts_post_norm(w, index, t, rows, next_start, &layers[index + 1])?;
+            } else {
+                self.moe_experts(w, index, t, rows, true)?;
+            }
+        }
+        // Otherwise the routed experts run between segments (and outside capture).
+        Ok(())
     }
 
     /// A cached launch retains the owner-local header address, while eager capture
@@ -7307,7 +7336,7 @@ mod verify_invariance_tests {
         assert!(decode_graphed.contains("let fused_out = index < layers.len() && self.post_norm_fused(w, index, layers.len());"));
         assert!(decode_graphed.contains("let next_start = start ^ usize::from(index == 0);"));
         assert_eq!(decode_graphed.matches("self.moe_experts_post_norm(w, index, t, rows, next_start, &layers[index + 1])?;").count(), 2);
-        assert!(decode_graphed.contains("} else if fused_in {\n                    self.enter_normed(w, &mut c, layer, index, rows)?;"));
+        assert!(decode_graphed.contains("} else if fused_in {\n            self.enter_normed(w, &mut c, layer, index, rows)?;"));
         let fused = body.split_once("    fn post_norm_fused(").unwrap().1
             .split_once("    fn moe_experts_post_norm(").unwrap().0;
         for rows_branch in ["rows", " t ", "t <", "DECODE_ROWS", "decode_rows"] {
