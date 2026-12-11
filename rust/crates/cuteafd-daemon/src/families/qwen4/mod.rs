@@ -37,6 +37,10 @@ pub(crate) struct EngineArgs {
     /// Select a complete dense-core view; compact widths require an MC checkpoint.
     #[arg(long, env = "CUTEAFD_CORE_VIEW", default_value = "original")]
     pub(crate) core_view: cuteafd_loader::plan::checkpoint::CoreView,
+    /// FITQ routed-expert prefill precision of a Qwen4 MoE MC quant: int8 binds the A8
+    /// prefill exports above the decode capacities; exact keeps A16 everywhere.
+    #[arg(long, env = "CUTEAFD_FITQ_PREFILL", default_value = "int8")]
+    pub(crate) fitq_prefill: cuteafd_loader::plan::fitq_prefill::Policy,
     /// Bounded rank-local decode/verify graph replay; off runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
@@ -1348,11 +1352,25 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
         Qwen4Architecture::Moe => {
             let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(&args.snapshot, args.core_view)?;
             crate::cli::publish_core_view(&view);
-            // The strict publication inventory: every header, extent and module exclusion.
-            let sources = cuteafd_loader::placement::families::qwen4::moe_experts::mount::ExpertSources::open(
-                &args.snapshot)?;
-            ensure!(sources.inventory().geometry == cfg, "Qwen4 MoE inventory differs from its configuration");
-            (cuteafd_core::ExpertGeometry::QWEN4_MOE, Some(std::sync::Arc::new(sources)))
+            match cuteafd_loader::families::qwen4::moe_fp8::Qwen4MoeFp8::publication(&view.config()?)? {
+                cuteafd_loader::families::qwen4::moe_fp8::Publication::Fp8 => {
+                    // The strict publication inventory: every header, extent and module exclusion.
+                    let sources = cuteafd_loader::placement::families::qwen4::moe_experts::mount::ExpertSources::open(
+                        &args.snapshot)?;
+                    ensure!(sources.inventory().geometry == cfg, "Qwen4 MoE inventory differs from its configuration");
+                    (cuteafd_core::ExpertGeometry::QWEN4_MOE, Some(std::sync::Arc::new(sources)))
+                }
+                // MC EXL3 quants (#610): the routed experts are an EXL3 catalog on the shared
+                // executor; the BF16 original core is the only executed view so far.
+                cuteafd_loader::families::qwen4::moe_fp8::Publication::Exl3 => {
+                    ensure!(args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original,
+                        "CORE_VIEW={} is not executed for Qwen4 MoE MC quants yet (#610 milestone 2); serve \
+                         CORE_VIEW=original", args.core_view.name());
+                    ensure!(args.mtp == 0, "Qwen4 MoE native MTP is not run with MC EXL3 routed experts; set \
+                        SPECULATOR=off or DFlash2");
+                    (cuteafd_core::ExpertGeometry::QWEN4_MOE, None)
+                }
+            }
         }
     };
     // The expert geometry is process-wide and must be fixed before the native
@@ -1361,10 +1379,13 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
         && geometry.topk as usize == cfg.topk && geometry.intermediate as usize == cfg.moe_intermediate,
         "checkpoint experts do not match the {} geometry", cfg.family_id());
     cuteafd_core::set_expert_geometry(geometry).map_err(|g| anyhow::anyhow!("expert geometry already {g:?}"))?;
-    // Qwen4 MoE routed experts are the unit-major qwen4moe:fp8 package, not a catalog backend.
+    // Official Qwen4 MoE routed experts are the unit-major qwen4moe:fp8 package, not a catalog
+    // backend; an MC quant's EXL3 experts are always a local catalog.
     let experts = match cfg.architecture {
         Qwen4Architecture::FlashNext => expert_catalog(args)?,
-        Qwen4Architecture::Moe => None,
+        Qwen4Architecture::Moe if moe.is_some() => None,
+        Qwen4Architecture::Moe => Some(cuteafd_loader::read_expert_catalog_view(
+            &cuteafd_loader::plan::checkpoint::CheckpointView::select(&args.snapshot, args.core_view)?)?),
     };
     // SAFETY: the library is the cuteafd native shim built for this engine.
     let library = std::sync::Arc::new(unsafe { NativeLibrary::load(&args.native_lib) }?);
@@ -1647,7 +1668,8 @@ impl Opened {
             PushPolicy::Mount => MountMode::DirectMount,
         };
         let mut plan = validate_moe_startup_args_for(args, &self.cfg, mount_mode, mode)?;
-        ensure!(self.moe.is_some(), "Qwen4 MoE routed sources were not opened");
+        ensure!(self.moe.is_some() != self.experts.is_some(),
+            "Qwen4 MoE needs exactly one routed source: official FP8 sets or an MC EXL3 catalog");
 
         // 1. Bind the sealed ProgramKit sidecar beside PROGRAMS.json to libcuteafd_native.so.
         let kit = ProgramKit::beside(&args.manifest).with_context(|| {
@@ -1864,7 +1886,7 @@ impl Opened {
                     draft_programs.iter().map(String::as_str))
             } else { selected_programs };
             let pending = crate::shared::inventory::pending_code(&self.library, device.id, rank,
-                devices.len() == 2, "qwen4moe", "fp8", &selected_programs)?;
+                devices.len() == 2, "qwen4moe", if self.moe.is_some() { "fp8" } else { "exl3" }, &selected_programs)?;
             pending_code.push(pending);
             if graph_census_trial_cap.is_some() {
                 use sha2::{Digest, Sha256};
@@ -1897,6 +1919,13 @@ impl Opened {
         };
         let recipe = QwenMoe::new(&model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?
             .with_encoders(encoders);
+        // MC quants: price the shared EXL3 executor's owners from the installed exl3-qwen4moe package.
+        let recipe = match &self.experts {
+            Some(catalog) => recipe.with_exl3_experts(moe_plan::Exl3Experts::read(catalog, Some(&args.manifest),
+                self.cfg.layers, devices.len(), plan.shape.prefill_rows.max(plan.shape.decode_rows),
+                args.fitq_prefill)?)?,
+            None => recipe,
+        };
         let recipe = match &draft_config {
             Some(config) => {
                 let sequences = usize::try_from(plan.shape.sequences)?;
@@ -2197,9 +2226,10 @@ impl Opened {
         weights::arena::probe(&self.library, &plan.devices, &model_weights, &embedding)?;
         let admitted_experts = admission::ExpertAdmission {
             placement: placement.clone(),
-            candidate: None,
-            moe_layers: Some(onboard_layers.to_vec()),
-            moe_experts: Some(admitted_experts.clone()),
+            // MC EXL3 owners bind through the shared executor's admitted candidate.
+            candidate: exec.exl3.clone(),
+            moe_layers: exec.exl3.is_none().then(|| onboard_layers.to_vec()),
+            moe_experts: exec.exl3.is_none().then(|| admitted_experts.clone()),
             spark_sessions: spark_sessions.map(|sessions| sessions.to_vec()),
             draft_budget: 0,
         };
