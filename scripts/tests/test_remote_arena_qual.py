@@ -9002,6 +9002,24 @@ def test_g5a_coupled_moe_spark_vs_dedicated_engram_modes_and_strict_gates(
     assert res_500["verdict"] == "FAIL"
     assert len(res_500["subtests"]["g5a_mid_burst_kill"]["receipt"]["failed_requests"]) >= 1
 
+    # Stage-level fail-closed regression: omitting `fault_mode` from `g5a_mid_burst_kill` config
+    # MUST NOT invent a default mode in the receipt and MUST fail closed with a mode violation.
+    plan_missing_mode = _build_g5a_plan(cfg_coupled, "coupled-missing-mode")
+    plan_missing_mode.g5_fault_plan["g5a_mid_burst_kill"].pop("fault_mode", None)
+    killed_ev.clear()
+    res_missing = mod.run_g5_fault_stage(
+        plan_missing_mode,
+        _CoupledCell1Client(inject_http_500=False),
+        mod.TeardownTracker(run_subprocess=_subproc_coupled),
+        run_subprocess=_subproc_coupled,
+    )
+    sub_missing = res_missing["subtests"]["g5a_mid_burst_kill"]
+    assert res_missing["verdict"] == "FAIL", sub_missing["evaluation"]
+    assert sub_missing["receipt"]["fault_mode"] is None
+    assert any(
+        "missing or invalid G5(a) fault_mode" in v for v in sub_missing["evaluation"]["violations"]
+    ), sub_missing["evaluation"]
+
 
 def test_harness_has_no_private_hostnames_or_legacy_cache_paths():
     """Committed harness and tests must avoid internal hostnames, private IPs, and legacy cache paths outside the persistent allowlist."""

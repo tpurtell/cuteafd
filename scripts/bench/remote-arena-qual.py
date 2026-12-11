@@ -9009,9 +9009,8 @@ def run_g5_fault_stage(
                 inflight_exact_ok = bool(reasoning_ok and content_ok)
                 inflight_exact_mode = "partial_prefix_exact"
 
-            g5a_fault_mode = str(g5a_cfg.get("fault_mode") or G5A_MODE_COUPLED_MOE_SPARK)
-            g5a_max_inflight_drain_ms = float(
-                g5a_cfg.get("max_post_kill_inflight_drain_ms", G5A_MAX_POST_KILL_INFLIGHT_DRAIN_MS)
+            g5a_fault_mode = (
+                str(g5a_cfg["fault_mode"]) if g5a_cfg.get("fault_mode") is not None else None
             )
             g5a_receipt = {
                 "fault_mode": g5a_fault_mode,

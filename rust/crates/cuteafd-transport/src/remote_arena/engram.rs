@@ -754,9 +754,9 @@ impl<B: RemoteArenaBackend + 'static> RemoteEngramLayerReader<B> {
             let mut guard = engine.lock().unwrap_or_else(|p| p.into_inner());
             if !guard.is_terminal() {
                 let _ = guard.fail_and_drain(reason);
-                if !guard.is_drain_quiescent() {
-                    unproven_engines += 1;
-                }
+            }
+            if !guard.is_drain_quiescent() {
+                unproven_engines += 1;
             }
         }
         if unproven_engines > 0 {
