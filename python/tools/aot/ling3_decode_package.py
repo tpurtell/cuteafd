@@ -120,6 +120,95 @@ def worklist():
             for activation_class in CLASSES]
 
 
+# Only the explicit comparison worker consumes these jobs. Never append
+# them to a shipping placement/export registry or infer them from dimensions.
+WORKER_EXPORTER = "ling3_decode_package.py"
+WORKER_FLAGS = ("--format", "--role", "--world", "--width", "--activation-class",
+                "--fork-revision", "--source-tree-sha256")
+
+
+def worker_args(identity: LingDecodeIdentity, revision: str, tree: str):
+    if not re.fullmatch(r"[0-9a-f]{40}", revision) or not re.fullmatch(r"[0-9a-f]{64}", tree):
+        raise ValueError("Ling worker requires exact fork and tree identity")
+    values = (identity.format, identity.role, str(identity.world), str(identity.width),
+              identity.activation_class, revision, tree)
+    return [item for pair in zip(WORKER_FLAGS, values) for item in pair]
+
+
+def parse_worker_args(args):
+    if not isinstance(args, list) or len(args) != 2 * len(WORKER_FLAGS) or tuple(args[::2]) != WORKER_FLAGS:
+        raise ValueError("Ling worker requires canonical explicit class arguments")
+    fmt, role, world, width, cls, revision, tree = args[1::2]
+    if not all(isinstance(v, str) for v in args[1::2]):
+        raise ValueError("Ling worker argument values must be strings")
+    identity = LingDecodeIdentity(fmt, role, int(world), int(width), cls)
+    if args != worker_args(identity, revision, tree):
+        raise ValueError("noncanonical Ling worker identity")
+    return identity, revision, tree
+
+
+def worker_sms(identity):
+    return 48 if identity.role == "spark" else 188
+
+
+def candidate_root(path: Path):
+    original = path.expanduser().absolute()
+    resolved = original.resolve()
+    forbidden = {"current", "placement-inputs", "v4-placement-inputs"}
+    if forbidden.intersection(original.parts) or forbidden.intersection(resolved.parts):
+        raise ValueError("Ling candidate cannot write placement-publication stores")
+    return resolved
+
+
+def candidate_worklist(output: Path, revision: str, tree: str, *,
+                       format=None, role=None, world=None, width=None, activation_class=None):
+    """One independent raw capture for each logical alias; planning has no writes."""
+    root = candidate_root(output)
+    filters = dict(format=format, role=role, world=world, width=width,
+                   activation_class=activation_class)
+    identities = [i for i in worklist()
+                  if all(value is None or getattr(i, field) == value for field, value in filters.items())]
+    if not identities:
+        raise ValueError("Ling candidate filter matches no exact class")
+    return [dict(exporter=WORKER_EXPORTER, args=worker_args(i, revision, tree),
+                 output=str(root / "captures" / i.artifact_directory),
+                 sms=worker_sms(i), role=i.role, program_records=True, host_admission=True)
+            for i in identities]
+
+
+def validate_worker_payload(payload):
+    identity, revision, tree = parse_worker_args(payload["args"])
+    if (payload.get("exporter") != WORKER_EXPORTER
+            or payload.get("program_records") is not True or payload.get("host_admission") is not True
+            or payload.get("role") != identity.role or payload.get("sms") != worker_sms(identity)
+            or payload.get("catalog_only") or payload.get("selected_objects") is not None):
+        raise ValueError("Ling capture requires an exact class, complete records and managed worker")
+    output = Path(payload["output"])
+    if not output.is_absolute() or candidate_root(output) != output:
+        raise ValueError("Ling capture needs a canonical private output path")
+    return identity, revision, tree
+
+
+def require_candidate_source(root: Path, identity, revision: str, tree: str):
+    """Preflight the pinned class source before compiler imports. The worker's
+    normal _pinned_sparkinfer import independently verifies the actual tree."""
+    lock = json.loads((root / "third_party/sparkinfer.lock.json").read_text())
+    if lock.get("revision") != revision or lock.get("source_tree_sha256") != tree:
+        raise ValueError("Ling worker pin/tree differs from explicit capture identity")
+    source = root / "third_party/sparkinfer/b12x"
+    import ast
+    if identity.format == FORMATS[0]:
+        module = ast.parse((source / "moe/_shared/kernels/w4a16/mixed_trellis.py").read_text())
+        ready = any(isinstance(n, ast.FunctionDef) and n.name == "compile_mixed_trellis"
+                    and any(a.arg == "ling_fixed64" for a in [*n.args.args, *n.args.kwonlyargs])
+                    for n in module.body)
+    else:
+        module = ast.parse((source / "integration/cuteafd/fp8_moe.py").read_text())
+        ready = any(isinstance(n, ast.FunctionDef) and n.name == "ling3_fp8_geometry" for n in module.body)
+    if not ready:
+        raise ValueError("Ling class native source is not present in the verified candidate pin")
+
+
 def export_exl3_decode(identity: LingDecodeIdentity, output: Path):
     """Explicit entry only; caller supplies qualified AOT environment/pin."""
     from export_b12x_exl3_aot import export
@@ -204,6 +293,7 @@ def validate_export_descriptor(identity: LingDecodeIdentity, manifest: dict):
                 or manifest.get("activation", "silu") != identity.activation
                 or "swiglu_limit" not in manifest or manifest["swiglu_limit"] != identity.limit
                 or manifest.get("route_block", 8) != 8
+                or manifest.get("activations", "a16") != "a16" or "fitq_ws_a8" in manifest
                 or any(manifest.get(v) for v in ("warp_specialized", "descriptor_rows", "row_addresses",
                                                 "token_major_rotation", "wire_input"))):
             raise ValueError("Ling EXL3 emitted native geometry/activation mismatch")
@@ -280,5 +370,224 @@ def seal_receipt(identity: LingDecodeIdentity, directory: Path, *, fork_revision
         (stage / "LING-EXPORT.json").write_bytes(export_bytes)
         (stage / "LING-PROGRAMS.json").write_bytes(records_bytes)
         (stage / RECEIPT).write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
+        os.rename(stage, target)
+    return receipt
+
+
+# Stage B source-only closure. This separate envelope is not the V1 runtime
+# receipt above: it must never enable loading, admission or publication.
+LINK_RECEIPT_DIR = "LING-LINK-RECEIPT"
+LINK_RECEIPT = "LING-LINKED-CLASS.json"
+
+
+def _capture_bytes(root, name):
+    path = root / name
+    if path.resolve() != path or not path.is_file():
+        raise ValueError(f"Ling capture requires a regular private file: {name}")
+    data = path.read_bytes()
+    if not data:
+        raise ValueError(f"Ling capture has an empty file: {name}")
+    return data
+
+
+def _sha_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _stable_hash(value):
+    return _sha_bytes(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
+
+
+def _capture_helpers():
+    import importlib.util
+    root = Path(__file__).resolve().parents[3]
+    def load(name, path):
+        spec = importlib.util.spec_from_file_location(name, root / path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    return (load("ling_capture_records", "scripts/build/kernel-records.py"),
+            load("ling_capture_images", "scripts/qualify/deepseek_v41/inspect-cute-object.py"))
+
+
+def _capture_info(payload):
+    """Validate the complete class-visible raw capture; never import CUDA."""
+    from package_exl3_aot import verify_object_target
+    records_module, inspector = _capture_helpers()
+    identity, revision, tree = validate_worker_payload(payload)
+    capture = Path(payload["output"])
+    raw = capture / "raw"
+    context_name = "comparison-context.json"
+    records_name = "program-records.json"
+    context_bytes = _capture_bytes(capture, context_name)
+    records_bytes = _capture_bytes(capture, records_name)
+    context, records = json.loads(context_bytes), json.loads(records_bytes)
+    expected_context = dict(exporter=WORKER_EXPORTER, args=payload["args"],
+                            sparkinfer_revision=revision, source_tree_sha256=tree,
+                            capability=identity.compute, sms=worker_sms(identity))
+    if (context.get("cuda_initialized") is not False
+            or any(context.get(k) != v for k, v in expected_context.items())):
+        raise ValueError("Ling capture context differs from exact worker")
+    global_inputs = records_module.job_global_inputs(context)
+    checkout = Path(__file__).resolve().parents[3]
+    export_sources = {str(p.relative_to(checkout)): digest(p)
+                      for p in sorted((checkout / "python/tools/aot").glob("*.py"))}
+    if (context["export_sources_sha256"] != export_sources
+            or context["exporter_sha256"] != digest(Path(__file__).resolve())
+            or context["comparison_script_sha256"] != digest(checkout / "scripts/build/compare-sm-exports.py")):
+        raise ValueError("Ling capture does not match current exporter/worklist source")
+
+    is_exl3 = identity.format == FORMATS[0]
+    manifest_name = "v41_exl3.json" if is_exl3 else "ling-fp8-export.json"
+    documents = {manifest_name: _capture_bytes(raw, manifest_name)}
+    manifest = json.loads(documents[manifest_name])
+    validate_export_descriptor(identity, manifest)
+    if manifest.get("sparkinfer_revision") != revision:
+        raise ValueError("Ling capture manifest revision mismatch")
+    stems = ["v41_exl3_core", "v41_exl3_sum"] if is_exl3 else ["fp8moe_ling3_decode"]
+    objects = manifest.get("objects", [])
+    if [entry.get("label") for entry in objects] != stems:
+        raise ValueError("Ling capture must contain exact core/epilogue objects")
+    expected = {}
+    raw_hashes = {}
+    bridge = "v41_exl3_bridge.cc" if is_exl3 else "fp8moe_bridge.cc"
+    raw_hashes[bridge] = _sha_bytes(_capture_bytes(raw, bridge))
+    for stem, entry in zip(stems, objects):
+        obj, header = stem + ".o", stem + ".h"
+        abi = _sha_bytes(_capture_bytes(raw, header))
+        if is_exl3 and entry.get("header_sha256") != abi:
+            raise ValueError("Ling EXL3 manifest does not bind header")
+        raw_hashes[header] = abi
+        expected[obj] = (entry.get("object_sha256"), abi, None)
+
+    libraries = {identity.library: [stem + ".o" for stem in stems]}
+    if is_exl3:
+        routes_name = "routes/v41_exl3_routes.json"
+        lut_name = "trellis_lut.bin"
+        documents[routes_name] = _capture_bytes(raw, routes_name)
+        documents[lut_name] = _capture_bytes(raw, lut_name)
+        if (manifest.get("requires_route_preparation") is not True
+                or manifest.get("route_preparation") != dict(manifest=routes_name, sha256=_sha_bytes(documents[routes_name]))
+                or manifest.get("trellis_lut") != dict(file=lut_name, bytes=len(documents[lut_name]), sha256=_sha_bytes(documents[lut_name]))):
+            raise ValueError("Ling EXL3 manifest does not bind route preparation/LUT")
+        route = json.loads(documents[routes_name])
+        dims = dict(schema="cuteafd.v41-exl3-routes-aot.v1", sparkinfer_revision=revision,
+                    compute=identity.compute, capacity=80, topk=8, experts=512, block_size=8)
+        if any(route.get(k) != v for k, v in dims.items()) or type(route.get("small_prefix")) is not bool:
+            raise ValueError("Ling packed route geometry mismatch")
+        stages = ["small_prefix", "sort"] if route["small_prefix"] else ["count", "prefix", "post_prefix", "sort"]
+        if [obj.get("stage") for obj in route.get("objects", [])] != stages:
+            raise ValueError("Ling packed route stage set mismatch")
+        route_bridge = "routes/v41_exl3_routes.cc"
+        raw_hashes[route_bridge] = _sha_bytes(_capture_bytes(raw, route_bridge))
+        route_objects = []
+        for stage, obj in zip(stages, route["objects"]):
+            name, ptx = f"routes/{stage}.cubin", f"routes/{stage}.ptx"
+            ir = _sha_bytes(_capture_bytes(raw, ptx))
+            raw_hashes[ptx] = ir
+            expected[name] = (obj.get("sha256"), None, ir)
+            route_objects.append(name)
+        libraries["routes/libv41_exl3_routes.so"] = route_objects
+
+    expected_keys = {"raw/" + name for name in expected}
+    actual_keys = {p.relative_to(capture).as_posix() for p in capture.rglob("*") if p.suffix in (".o", ".cubin")}
+    if set(records) != expected_keys or actual_keys != expected_keys:
+        raise ValueError("Ling capture has missing/extra object records")
+    images = {}
+    for name, (object_hash, abi, ptx_ir) in expected.items():
+        blob = _capture_bytes(raw, name)
+        record = records["raw/" + name]
+        actual_hash = _sha_bytes(blob)
+        values = [_sha_bytes(image) for _, image in inspector.cuda_images(blob)]
+        verify_object_target(raw / name, identity.compute)
+        key = record.get("compile_inputs")
+        expected_key = dict(ir_sha256=record.get("ir_sha256"), target=identity.compute,
+                            toolchain=context["toolchain"], environment=context["environment"],
+                            abi_sha256=abi, build_kind=context["build_kind"], job_global_inputs=global_inputs)
+        if (actual_hash != object_hash or record.get("object_sha256") != actual_hash
+                or not values or record.get("cubin_sha256") != values
+                or record.get("abi_sha256") != abi or key != expected_key
+                or not _hash(record.get("ir_sha256")) or record.get("compile_key") != _stable_hash(key)
+                or (ptx_ir is not None and (record.get("ir_kind") != "ptx" or record.get("ir_sha256") != ptx_ir))):
+            raise ValueError(f"Ling capture object/ABI/compile identity mismatch: {name}")
+        raw_hashes[name] = actual_hash
+        images[name] = values
+    raw_hashes.update({name: _sha_bytes(data) for name, data in documents.items()})
+    return dict(identity=identity, revision=revision, tree=tree, raw=raw, documents=documents,
+                records=records, context_bytes=context_bytes, records_bytes=records_bytes,
+                raw_hashes=raw_hashes, images=images, libraries=libraries, stems=stems)
+
+
+def _link_plan(payload, package_root, args, info):
+    from package_exl3_aot import variant_link_commands
+    from package_fp8_moe_aot import variant_link_command
+    root = candidate_root(package_root)
+    capture = Path(payload["output"])
+    if root == capture or root.is_relative_to(capture) or capture.is_relative_to(root):
+        raise ValueError("Ling capture and package roots must be disjoint")
+    identity, raw = info["identity"], info["raw"]
+    destination = root / identity.artifact_directory
+    if destination.resolve() != destination:
+        raise ValueError("Ling link target cannot be a symlink")
+    commands = (variant_link_commands(args, raw, destination, True)
+                if identity.format == FORMATS[0]
+                else [variant_link_command(args, raw, raw, destination / identity.library, info["stems"])])
+    return dict(destination=str(destination), commands=commands,
+                copy_files={name: str(raw / name) for name in info["documents"]},
+                capture_files=info["raw_hashes"],
+                context_sha256=_sha_bytes(info["context_bytes"]),
+                records_sha256=_sha_bytes(info["records_bytes"]))
+
+
+def prepare_link(payload, package_root: Path, args):
+    """Pure plan, not an exporter or linker invocation. One exact private alias."""
+    return _link_plan(payload, package_root, args, _capture_info(payload))
+
+
+def seal_link_receipt(payload, package_root: Path, args, plan):
+    """Bind full captures and linked bytes after an explicitly authorized link.
+
+    This validates actual embedded images and files, not execution/correctness,
+    and neither writes the legacy class receipt nor confers runtime authority.
+    """
+    from collections import Counter
+    from package_exl3_aot import verify_object_target
+    info = _capture_info(payload)
+    if plan != _link_plan(payload, package_root, args, info):
+        raise ValueError("Ling capture or link plan changed")
+    _, inspector = _capture_helpers()
+    identity = info["identity"]
+    directory = Path(plan["destination"])
+    if (directory / LINK_RECEIPT_DIR).exists():
+        raise FileExistsError(directory / LINK_RECEIPT_DIR)
+    actual = {p.relative_to(directory).as_posix() for p in directory.rglob("*") if p.is_file() or p.is_symlink()}
+    if actual != set(info["libraries"]) | set(info["documents"]):
+        raise ValueError("Ling linked package contains missing or unexpected files")
+    files = {}
+    for name, source in info["documents"].items():
+        if _capture_bytes(directory, name) != source:
+            raise ValueError(f"Ling installed document differs from raw capture: {name}")
+        files[name] = _sha_bytes(source)
+    for name, objects in info["libraries"].items():
+        blob = _capture_bytes(directory, name)
+        verify_object_target(directory / name, identity.compute)
+        actual = Counter(_sha_bytes(image) for _, image in inspector.cuda_images(blob))
+        expected = Counter(image for obj in objects for image in info["images"][obj])
+        if actual != expected:
+            raise ValueError(f"Ling linked CUDA images differ from capture: {name}")
+        files[name] = _sha_bytes(blob)
+    receipt = dict(schema="cuteafd.ling3-linked-capture.v1", identity=identity.identity(),
+                   fork_revision=info["revision"], source_tree_sha256=info["tree"],
+                   native_words=identity.native_words(), native_execution_verified=False,
+                   files=files, raw_files=info["raw_hashes"], context_sha256=plan["context_sha256"],
+                   records_sha256=plan["records_sha256"], link_commands=plan["commands"],
+                   objects=sorted(info["records"]))
+    target = directory / LINK_RECEIPT_DIR
+    with tempfile.TemporaryDirectory(prefix=".ling-link-receipt-", dir=directory) as temporary:
+        stage = Path(temporary) / LINK_RECEIPT_DIR
+        stage.mkdir()
+        (stage / "LING-CONTEXT.json").write_bytes(info["context_bytes"])
+        (stage / "LING-PROGRAMS.json").write_bytes(info["records_bytes"])
+        (stage / LINK_RECEIPT).write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
         os.rename(stage, target)
     return receipt

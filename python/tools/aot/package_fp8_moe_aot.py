@@ -600,6 +600,14 @@ def info_words(g, capacities: list[int], wire: bool, nvfp4_input: bool = False) 
     return words + [0] * (10 + MAX_CAPACITIES - len(words)) + params
 
 
+def variant_link_command(args, raw: Path, object_root: Path, target: Path, stems):
+    """Existing FP8 bridge/object linker recipe, including exact class decode."""
+    return [args.cxx, "-shared", "-fPIC", "-std=c++17", f"-I{args.cuda_include}", f"-I{object_root}",
+            str(raw / "fp8moe_bridge.cc"), *[str(object_root / f"{stem}.o") for stem in stems],
+            f"-L{args.cuda_libdir}", "-lcudart", f"-L{args.runtime.parent}", "-lcute_dsl_runtime",
+            "-Wl,-z,defs", "-o", str(target)]
+
+
 def build(args: argparse.Namespace) -> None:
     import _pinned_sparkinfer
     from b12x._lib.aot_target import describe_target
@@ -746,10 +754,8 @@ def build(args: argparse.Namespace) -> None:
             (raw / "fp8moe_bridge.cc").write_text(bridge_source(programs, info_words(g, capacities, wire, nvfp4_input)))
             target = stage / layout / LIBRARY
             target.parent.mkdir(parents=True)
-            subprocess.run([args.cxx, "-shared", "-fPIC", "-std=c++17", f"-I{args.cuda_include}", f"-I{object_root}",
-                            str(raw / "fp8moe_bridge.cc"), *[str(object_root / f"{p['stem']}.o") for p in programs],
-                            f"-L{args.cuda_libdir}", "-lcudart", f"-L{args.runtime.parent}", "-lcute_dsl_runtime",
-                            "-Wl,-z,defs", "-o", str(target)], check=True)
+            subprocess.run(variant_link_command(args, raw, object_root, target,
+                            [p["stem"] for p in programs]), check=True)
             manifest["layouts"][layout] = {
                 "tp": tp, "hidden": g.hidden, "slice": g.slice, "experts": g.experts, "top_k": g.top_k,
                 "intermediate": g.intermediate, "swiglu_limit": g.swiglu_limit, "input": kind,
