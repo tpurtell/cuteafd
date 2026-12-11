@@ -121,6 +121,29 @@ def test_any_ref_naming_the_sha_counts(tmp_path):
     assert code == 0 and "pinned + named: 2" in out
 
 
+def test_named_by_main_only_is_unpinned_and_apply_pins_it(tmp_path):
+    root = write_tree(tmp_path / "checkout", {
+        "examples/configs/a.config": f"MODEL_ID=org/a\nMODEL_REVISION={SHA_A}\n",
+        "examples/configs/b.config": f"MODEL_ID=org/b\nMODEL_REVISION={SHA_B}\n"})
+    hub = tmp_path / "hub"
+    snapshot(hub, "org/a", SHA_A)
+    snapshot(hub, "org/b", SHA_B, state="broken")
+    for repo, sha in (("a", SHA_A), ("b", SHA_B)):
+        (hub / f"models--org--{repo}/refs").mkdir()
+        (hub / f"models--org--{repo}/refs/main").write_text(sha)
+    code, out = run(["--check", "--root", str(root), "--hub", str(hub)])
+    assert code == 1
+    assert "named by refs/main only (unpinned): 1" in out and f"org/a@{SHA_A}  [main]" in out
+    assert "snapshot incomplete (skipped): 1" in out  # main naming a broken snapshot gets no pin either
+
+    code, out = run(["--apply", "--root", str(root), "--hub", str(hub)])
+    assert code == 0
+    assert keep_refs(hub) == {f"models--org--a/refs/keep/cuteafd-{SHA_A[:8]}": SHA_A.encode()}
+    assert (hub / "models--org--a/refs/main").read_text() == SHA_A
+    code, out = run(["--check", "--root", str(root), "--hub", str(hub)])
+    assert "named by refs/main only (unpinned): 0" in out and "pinned + named: 1" in out
+
+
 def test_never_overwrites_a_conflicting_pin(tree):
     root, hub = tree
     keep = hub / "models--org--model-a/refs/keep"

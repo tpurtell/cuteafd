@@ -23,9 +23,13 @@ The script collects every (repo, kind, revision) the tree pins, from:
 A SHA with no repo in its source is kept only when exactly one cache repo holds a
 snapshot of that name. Short revisions (docs) are resolved against snapshot names.
 
---check reports pinned+named, pinned+unnamed and pinned+missing-from-nest and exits 1
-when any pinned snapshot is unnamed. --apply writes refs/keep/cuteafd-<sha[:8]> (the
-full 40-char sha, no trailing newline) for each unnamed pinned snapshot that is
+A revision named only by refs/main is unpinned: the next download of the repo's main
+moves refs/main and leaves it for the next prune.
+
+--check reports pinned+named, pinned+named-by-main-only, pinned+unnamed and
+pinned+missing-from-nest and exits 1 when any pinned snapshot is unnamed or named by main
+only. --apply writes refs/keep/cuteafd-<sha[:8]> (the full 40-char sha, no trailing
+newline) for each such pinned snapshot that is
 complete. An incomplete snapshot (empty, or any broken symlink) is never pinned: a ref
 to a snapshot the cache cannot serve makes hf ignore the whole repo. Stdlib only.
 """
@@ -80,7 +84,7 @@ class Pin:
     kind: str
     revision: str
     sources: list[str] = field(default_factory=list)
-    state: str = ""            # named | unnamed | incomplete | missing
+    state: str = ""            # named | main-only | unnamed | incomplete | missing
     refs: list[str] = field(default_factory=list)
     written: str = ""
 
@@ -395,12 +399,12 @@ def resolve(refs: list[Ref], hub: Path) -> list[Pin]:
         pin.refs = sorted(ref_names(directory).get(pin.revision, []))
         if len(pin.revision) < 40 or not snapshot.is_dir():
             pin.state = "missing"
-        elif pin.refs:
+        elif set(pin.refs) - {"main"}:
             pin.state = "named"
-        elif complete(snapshot):
-            pin.state = "unnamed"
-        else:
+        elif not complete(snapshot):
             pin.state = "incomplete"
+        else:
+            pin.state = "main-only" if pin.refs else "unnamed"
     return sorted(pins.values(), key=lambda p: (p.state, p.kind, p.repo.lower(), p.revision))
 
 
@@ -430,15 +434,16 @@ def write_pin(hub: Path, pin: Pin) -> str:
 
 LABELS = {
     "named": "pinned + named",
+    "main-only": "pinned + named by refs/main only (unpinned)",
     "unnamed": "pinned + unnamed (complete snapshot, no ref)",
-    "incomplete": "pinned + unnamed, snapshot incomplete (skipped)",
+    "incomplete": "pinned + unpinned, snapshot incomplete (skipped)",
     "missing": "pinned + missing from nest",
 }
 
 
 def report(pins: list[Pin], verbose: bool, out=None) -> None:
     out = out or sys.stdout
-    for state in ("named", "unnamed", "incomplete", "missing"):
+    for state in ("named", "main-only", "unnamed", "incomplete", "missing"):
         group = [pin for pin in pins if pin.state == state]
         print(f"== {LABELS[state]}: {len(group)}", file=out)
         if state == "named" and not verbose:
@@ -454,8 +459,8 @@ def report(pins: list[Pin], verbose: bool, out=None) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--check", action="store_true", help="report; exit 1 if any pinned snapshot is unnamed")
-    mode.add_argument("--apply", action="store_true", help="write refs/keep/cuteafd-<short> for unnamed complete pins")
+    mode.add_argument("--check", action="store_true", help="report; exit 1 if any pinned snapshot is unnamed or named by main only")
+    mode.add_argument("--apply", action="store_true", help="write refs/keep/cuteafd-<short> for complete pins that are unnamed or named by main only")
     parser.add_argument("--hub", type=Path, default=DEFAULT_HUB, help=f"HF hub cache (default {DEFAULT_HUB})")
     parser.add_argument("--root", type=Path, default=ROOT, help="checkout to read pins from")
     parser.add_argument("--verbose", "-v", action="store_true", help="also list the named pins")
@@ -467,7 +472,7 @@ def main(argv: list[str] | None = None) -> int:
     failed = False
     if args.apply:
         for pin in pins:
-            if pin.state != "unnamed":
+            if pin.state not in ("unnamed", "main-only"):
                 continue
             try:
                 pin.written = write_pin(args.hub, pin)
@@ -475,11 +480,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"pin_revisions: {pin.repo}@{pin.revision}: {error}", file=sys.stderr)
                 failed = True
                 continue
-            pin.refs, pin.state = [pin.written], "named"
+            pin.refs, pin.state = sorted(pin.refs + [pin.written]), "named"
     report(pins, args.verbose or args.apply)
     if args.apply:
         return 1 if failed else 0
-    return 1 if any(pin.state in ("unnamed", "incomplete") for pin in pins) else 0
+    return 1 if any(pin.state in ("main-only", "unnamed", "incomplete") for pin in pins) else 0
 
 
 if __name__ == "__main__":
