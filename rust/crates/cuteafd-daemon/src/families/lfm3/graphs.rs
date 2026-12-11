@@ -28,7 +28,7 @@ const SITE: &str = "lfm3.target";
 pub(super) const SITES: &sites::Table = &[(
     SITE,
     Scope::Declared,
-    "verify_and_head_with keeps TP1 rank-local; TP2 run_phases records reduce_join and the direct head gather_send in each rank's whole step",
+    "engine.rs: verify_and_head_with keeps TP1 rank-local; TP2 run_phases records reduce_join and the direct head gather_send in each rank's whole step",
 )];
 
 /// TP2 graphs capture peer pushes and waits: the rank count is the dependency.
