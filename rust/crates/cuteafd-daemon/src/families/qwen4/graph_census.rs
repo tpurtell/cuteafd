@@ -458,8 +458,13 @@ pub(crate) fn build_plan(
         ensure!(ranks == 1 && request.sparks == 0, "live census requires a single all-local rank");
         total_segments_per_rank[0] -= 1; // The live head executes eagerly.
     }
+    // A single all-local exact-row rank replays segment 0 and one tail executable (#552 stage 5).
+    let tail = ranks == 1 && request.sparks == 0 && !request.live_core;
+    if tail {
+        total_segments_per_rank[0] = 2;
+    }
     let total_segments: u64 = total_segments_per_rank.iter().sum();
-    ensure!(total_segments == segments as u64, "Qwen4 MoE census segment count mismatch");
+    ensure!(total_segments == if tail { 2 } else { segments as u64 }, "Qwen4 MoE census segment count mismatch");
     let mut seen = vec![BTreeSet::new(); ranks];
     let mut cases = Vec::new();
 
@@ -496,10 +501,17 @@ pub(crate) fn build_plan(
 
         let mut new_captures_per_rank = vec![0u64; ranks];
         let bucket = request.live_core.then(|| decode_graph_bucket(rows, DECODE_ROWS)).transpose()?;
-        for segment in 0..segments {
-            let owner = owners.get(segment).copied().unwrap_or(0);
-            let key = super::engine::GraphKey::for_segment(segment, cfg.attention.get(segment).copied(),
-                rows, bucket, spec, expected_long, [page_stride, page_stride, pool_stride]);
+        let strides = [page_stride, page_stride, pool_stride];
+        let keys: Vec<(usize, super::engine::GraphKey)> = if tail {
+            vec![(0, super::engine::GraphKey::for_segment(0, cfg.attention.first().copied(), rows, None, spec,
+                    expected_long, strides)),
+                (0, super::engine::GraphKey::tail(1, rows, spec, expected_long, strides))]
+        } else {
+            (0..segments).map(|segment| (owners.get(segment).copied().unwrap_or(0),
+                super::engine::GraphKey::for_segment(segment, cfg.attention.get(segment).copied(),
+                    rows, bucket, spec, expected_long, strides))).collect()
+        };
+        for (owner, key) in keys {
             if seen[owner].insert(key) {
                 new_captures_per_rank[owner] += 1;
             }
@@ -1756,27 +1768,28 @@ mod tests {
             isolate_captures: true,
         };
         let plan = build_plan(&cfg, &owners, 512, 128, 8192, 8, 2881, &req)?;
-        assert_eq!(plan.total_segments, 41);
-        assert_eq!(plan.total_segments_per_rank, vec![41]);
-        // 4 short W1 base (41 each = 164) + 4 long W1 base (10 each = 40)
-        // + 4 short ps128 (10 each = 40) + 4 long ps128/pl32 (10 each = 40) = 284 total unique execs!
+        // One all-local exact-row rank replays segment 0 and the tail executable (#552 stage 5).
+        assert_eq!(plan.total_segments, 2);
+        assert_eq!(plan.total_segments_per_rank, vec![2]);
+        // 4 short W1 base (2 each = 8) + 4 long W1 base (tail only = 4)
+        // + 4 short ps128 (tail only = 4) + 4 long ps128/pl32 (tail only = 4) = 20 unique execs.
         assert_eq!(plan.cases.len(), 16);
-        assert_eq!(plan.total_expected_captures, 284);
-        assert_eq!(plan.total_expected_captures_per_rank, vec![284]);
+        assert_eq!(plan.total_expected_captures, 20);
+        assert_eq!(plan.total_expected_captures_per_rank, vec![20]);
         let base_cases: Vec<_> = plan.cases.iter().filter(|c| c.group == GraphCensusPhaseGroup::W1Base).collect();
         assert_eq!(base_cases.len(), 8);
         assert_eq!(base_cases[0].rows(), 1);
         assert!(!base_cases[0].expected_long);
-        assert_eq!(base_cases[0].expected_new_captures, 41);
+        assert_eq!(base_cases[0].expected_new_captures, 2);
         assert_eq!(base_cases[0].expected_capture_pass_hits, 0);
-        assert_eq!(base_cases[0].expected_new_captures_per_rank, vec![41]);
+        assert_eq!(base_cases[0].expected_new_captures_per_rank, vec![2]);
         assert_eq!(base_cases[0].expected_capture_pass_hits_per_rank, vec![0]);
         assert_eq!(base_cases[4].rows(), 1);
         assert!(base_cases[4].expected_long);
         assert_eq!(base_cases[4].expected_page_stride, 64);
         assert_eq!(base_cases[4].expected_pool_stride, 16);
-        assert_eq!(base_cases[4].expected_new_captures, 10);
-        assert_eq!(base_cases[4].expected_capture_pass_hits, 31);
+        assert_eq!(base_cases[4].expected_new_captures, 1);
+        assert_eq!(base_cases[4].expected_capture_pass_hits, 1);
 
         let stride_cases: Vec<_> = plan.cases.iter().filter(|c| c.group == GraphCensusPhaseGroup::W1QsaStrides).collect();
         assert_eq!(stride_cases.len(), 8);
@@ -1784,12 +1797,12 @@ mod tests {
         assert_eq!(stride_cases[0].expected_pool_stride, 0);
         assert_eq!(stride_cases[4].expected_page_stride, 128);
         assert_eq!(stride_cases[4].expected_pool_stride, 32);
-        assert!(plan.cases.iter().all(|c| c.expected_new_captures + c.expected_capture_pass_hits == 41));
+        assert!(plan.cases.iter().all(|c| c.expected_new_captures + c.expected_capture_pass_hits == 2));
 
         // Context 4096 admits only base page_stride=64 without inflating pool.
         let narrow = build_plan(&cfg, &owners, 512, 128, 4096, 8, 2881, &req)?;
         assert_eq!(narrow.cases.len(), 8);
-        assert_eq!(narrow.total_expected_captures, 204);
+        assert_eq!(narrow.total_expected_captures, 12);
 
         // Optional extended rows (5..=8) + target verify rows [2, 4] fit inside 32K pool cleanly.
         let ext_req = MoeGraphCensusRequest {
@@ -1804,9 +1817,9 @@ mod tests {
         );
         let verify_cases: Vec<_> = ext.cases.iter().filter(|c| c.group == GraphCensusPhaseGroup::VerifyTargetOnly).collect();
         assert_eq!(verify_cases.len(), 4);
-        // Short verify widths 2 and 4 reuse the head (spec=false) from decode, so 40 new captures + 1 hit.
-        assert_eq!((verify_cases[0].expected_new_captures, verify_cases[0].expected_capture_pass_hits), (40, 1));
-        assert_eq!((verify_cases[2].expected_new_captures, verify_cases[2].expected_capture_pass_hits), (10, 31));
+        // Verify keys segment 0 and the tail by spec: a short width captures both, its long twin the tail.
+        assert_eq!((verify_cases[0].expected_new_captures, verify_cases[0].expected_capture_pass_hits), (2, 0));
+        assert_eq!((verify_cases[2].expected_new_captures, verify_cases[2].expected_capture_pass_hits), (1, 1));
 
         // Bucketed decode captures 40 layer segments. The eager head has no capture.
         // Distinct real counts 2, 3 and 4 exercise the same newly captured bucket.

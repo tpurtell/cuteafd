@@ -1747,6 +1747,8 @@ pub(crate) struct Qwen4Engine<'a> {
 pub(super) struct GraphKey {
     live: bool,
     segment: usize,
+    /// Segments `segment..` through the head as one executable (#552 stage 5).
+    tail: bool,
     rows: usize,
     spec: bool,
     head: bool,
@@ -1765,9 +1767,20 @@ impl GraphKey {
     pub(super) fn for_segment(segment: usize, attention: Option<Qwen4Attention>, rows: usize,
         bucket: Option<usize>, spec: bool, long: bool, strides: [usize; 3]) -> Self {
         let full = attention == Some(Qwen4Attention::Full);
-        Self { segment, rows: bucket.unwrap_or(rows), live: bucket.is_some(), spec: attention.is_some() && spec,
+        Self { segment, tail: false, rows: bucket.unwrap_or(rows), live: bucket.is_some(), spec: attention.is_some() && spec,
             head: attention.is_none(), long: full && long, page_width: if full { strides[0] } else { 0 },
             page_stride: if full { strides[1] } else { 0 }, pool_stride: if full && long { strides[2] } else { 0 } }
+    }
+
+    /// Exact-row segments `first..=layers` (the head included) as one executable: keyed by
+    /// everything any of its layers' keys holds, the full-attention table geometry included.
+    pub(super) fn tail(first: usize, rows: usize, spec: bool, long: bool, strides: [usize; 3]) -> Self {
+        Self { segment: first, tail: true, rows, live: false, spec, head: true, long, page_width: strides[0],
+            page_stride: strides[1], pool_stride: if long { strides[2] } else { 0 } }
+    }
+
+    fn tail_for(first: usize, rows: usize, tables: &StepTables) -> Self {
+        Self::tail(first, rows, tables.spec, tables.long, [tables.page_width, tables.page_stride, tables.pool_stride])
     }
 }
 
@@ -4713,6 +4726,12 @@ impl<'a> Qwen4Engine<'a> {
         // Every layer resident: the last segment ends in the head and the greedy selection.
         let head = layers.len() == self.cfg.layers && logit_rows == t;
         let gather = self.embedding.device_gather() && tables.header.is_none();
+        // #552 stage 5: with every MoE block inside its segment and the head graphed, segments
+        // 1..=layers (PLE layer 1 included, its rows finished first) replay as one executable:
+        // the same launches in the same order, without a graph boundary per layer.
+        let tail = head && tables.header.is_none() && self.cfg.ple_layers.iter().all(|&index| index <= 1)
+            && (1..layers.len()).all(|index| self.moe_capturable(index));
+        let mut deferred: Vec<Box<dyn Fn() -> Result<()> + '_>> = Vec::new();
         let mut cur = 0usize;
         for index in 0..=layers.len() {
             let key = GraphKey::new(index, t, layers.get(index).map(|layer| layer.attention), tables);
@@ -4726,7 +4745,7 @@ impl<'a> Qwen4Engine<'a> {
             let fused_in = index > 0 && index < layers.len() && self.post_norm_fused(w, index - 1, layers.len());
             let fused_out = index < layers.len() && self.post_norm_fused(w, index, layers.len());
             let next_start = start ^ usize::from(index == 0);
-            let segment = || -> Result<()> {
+            let segment = move || -> Result<()> {
                 let rows = if index == layers.len() && (!head || key.live) { rows } else { Scalar::I32(key.rows as i32) };
                 let mut c = start;
                 let Some(layer) = layers.get(index) else {
@@ -4770,7 +4789,9 @@ impl<'a> Qwen4Engine<'a> {
                 // Otherwise the routed experts run between segments (and outside capture).
                 Ok(())
             };
-            if index == layers.len() && (!head || key.live) { segment()?; } else { self.replay_layer(w, key, segment)?; }
+            if tail && index > 0 {
+                deferred.push(Box::new(segment));
+            } else if index == layers.len() && (!head || key.live) { segment()?; } else { self.replay_layer(w, key, segment)?; }
             cur ^= if index == 0 || index == layers.len() { 1 } else { 0 };
             if index < layers.len() {
                 if !moe_inside {
@@ -4783,6 +4804,9 @@ impl<'a> Qwen4Engine<'a> {
                 }
                 crate::shared::console::layer_mark(index);
             }
+        }
+        if tail {
+            self.replay_layer(w, GraphKey::tail_for(1, t, tables), || deferred.iter().try_for_each(|segment| segment()))?;
         }
         self.last_streams.set((true, cur));
         if layers.len() < self.cfg.layers {
