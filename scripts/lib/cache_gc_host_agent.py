@@ -2226,7 +2226,10 @@ _SCRIPT_VAR_VALUE_RE = re.compile(
 )
 _SCRIPT_VAR_PREFIX_RE = re.compile(r'^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/(.+)$')
 _SCRIPT_MKTEMP_VAR_RE = re.compile(
-    r'(?:^|[;\s])(?:(?:export|local|readonly)\s+)?([A-Za-z_][A-Za-z0-9_]*)=\$\(\s*mktemp\b'
+    r'(?:^|[;\s])(?:(?:export|local|readonly)\s+)?([A-Za-z_][A-Za-z0-9_]*)=["\']?\$\(\s*mktemp\b'
+)
+_INLINE_PATH_VAR_RE = re.compile(
+    r'\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))'
 )
 _SCRIPT_REF_TOKEN_RE = re.compile(
     r'(?<![A-Za-z0-9_./$})-])'
@@ -2235,13 +2238,24 @@ _SCRIPT_REF_TOKEN_RE = re.compile(
     r'(?![A-Za-z0-9_.-])'
 )
 _HEREDOC_START_RE = re.compile(
-    r'(?<!<)<<(?!<)(-?)\s*(?:["\']([A-Za-z_][A-Za-z0-9_-]*)["\']|([A-Za-z_][A-Za-z0-9_-]*))(?![A-Za-z0-9_-])'
+    r'(?<!<)<<(?!<)(-?)\s*(?:["\']([A-Za-z_][A-Za-z0-9_-]*)["\']|\\?([A-Za-z_][A-Za-z0-9_-]*))(?![A-Za-z0-9_-])'
 )
 _SHELL_INTERP_RE = re.compile(r'^(?:ba|z|da|k)?sh$')
 _PYTHON_INTERP_RE = re.compile(r'^python[0-9.]*$')
 _PYTEST_EXE_RE = re.compile(r'^pytest(?:-[0-9.]+)?$')
 _TRANSPARENT_WRAPPERS = frozenset({'exec', 'command', 'nohup', 'setsid', 'time', 'builtin'})
 _ENV_ASSIGN_TOKEN_RE = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)=(.*)$')
+_REDIR_OP_ONLY_RE = re.compile(r'^(?:\d*(?:<<<|<<-?|>>?|<>|<|>&|<&)|&>>?)$')
+_REDIR_ATTACHED_RE = re.compile(r'^(?:\d*(?:<<<|<<-?|>>?|<>|<|>&|<&)|&>>?).+$')
+_STDOUT_REDIR_RE = re.compile(r'^(?:1?>>?|&>>?)')
+_HEREDOC_PIPE_PASSTHROUGH_EXES = frozenset({'cat', 'tee', 'sed', 'tr', 'envsubst', 'awk', 'grep'})
+_UNKNOWN_CD_DIR = object()
+_CLEAN_GIT_BASE_REFS = (
+    ('refs/remotes/origin/dev', 'origin/dev'),
+    ('refs/heads/dev', 'dev'),
+    ('refs/remotes/origin/main', 'origin/main'),
+    ('refs/heads/main', 'main'),
+)
 
 
 def _extract_wip_refs_from_text(text: str) -> tuple[list[str], list[str]]:
@@ -2311,6 +2325,8 @@ def _extract_wip_refs_from_text(text: str) -> tuple[list[str], list[str]]:
 def _read_bounded_regular_script(
     path: Path,
     max_bytes: int = _JOB_SCRIPT_MAX_BYTES,
+    *,
+    require_same_uid: bool = False,
 ) -> tuple[str, str, str, tuple[int, int] | None]:
     """Read at most max_bytes from a regular local script file using O_NOFOLLOW|O_NONBLOCK.
 
@@ -2334,6 +2350,8 @@ def _read_bounded_regular_script(
         inode_id = (st.st_dev, st.st_ino)
         if not stat.S_ISREG(st.st_mode):
             return '', 'non_regular', f'non-regular script file (mode={oct(st.st_mode)}): {path}', inode_id
+        if require_same_uid and st.st_uid != os.getuid():
+            return '', 'unreadable', f'script owner uid {st.st_uid} != current uid {os.getuid()}: {path}', inode_id
         chunks: list[bytes] = []
         remaining = max_bytes + 1
         while remaining > 0:
@@ -2367,78 +2385,147 @@ def _path_within_roots(candidate: Path, allowed_roots: tuple[Path, ...]) -> bool
     return False
 
 
-def _agent_scratch_brain_root() -> Path | None:
-    """Return canonical ~/.gemini/antigravity-cli/brain when it is a same-UID non-symlink dir."""
+def _agent_scratch_brain_roots() -> tuple[Path, ...]:
+    """Return canonical same-UID non-symlink, non-group/world-writable agent brain roots."""
     try:
-        cand = Path.home() / '.gemini' / 'antigravity-cli' / 'brain'
-        st = os.lstat(cand)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            return None
-        if st.st_uid != os.getuid() or (st.st_mode & 0o002):
-            return None
-        return Path(os.path.realpath(cand))
+        home = Path.home()
     except OSError:
-        return None
+        return ()
+    uid = os.getuid()
+    roots: list[Path] = []
+    for cand in (
+        home / '.gemini' / 'antigravity-cli' / 'brain',
+        home / '.gemini' / 'agy2-home' / '.gemini' / 'antigravity-cli' / 'brain',
+    ):
+        try:
+            st = os.lstat(cand)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                continue
+            if st.st_uid != uid or (st.st_mode & 0o022):
+                continue
+            real_c = Path(os.path.realpath(cand))
+            if real_c not in roots:
+                roots.append(real_c)
+        except OSError:
+            continue
+    return tuple(roots)
 
 
-def _is_agent_scratch_script(candidate: Path, brain_root: Path | None) -> bool:
-    """True when candidate sits under same-UID ~/.gemini/antigravity-cli/brain/<conv_id>/scratch/..."""
-    if brain_root is None:
-        return False
-    try:
-        rel = candidate.relative_to(brain_root)
-    except ValueError:
-        return False
-    parts = rel.parts
-    return (
-        len(parts) >= 3
-        and parts[1] == 'scratch'
-        and bool(parts[0])
-        and not parts[0].startswith('.')
-        and parts[0] not in ('.', '..')
-    )
+def _is_agent_scratch_script(candidate: Path, brain_roots: tuple[Path, ...]) -> bool:
+    """True when candidate sits under a verified agent brain root ``<brain>/<conv_id>/scratch/...``."""
+    for brain_root in brain_roots:
+        try:
+            rel = candidate.relative_to(brain_root)
+        except ValueError:
+            continue
+        parts = rel.parts
+        if (
+            len(parts) >= 3
+            and parts[1] == 'scratch'
+            and bool(parts[0])
+            and not parts[0].startswith('.')
+            and parts[0] not in ('.', '..')
+        ):
+            return True
+    return False
 
 
 def _is_allowed_script_path(
     candidate: Path,
     allowed_roots: tuple[Path, ...],
     *,
-    agent_brain_root: Path | None = None,
+    agent_brain_roots: tuple[Path, ...] = (),
 ) -> bool:
-    return _path_within_roots(candidate, allowed_roots) or _is_agent_scratch_script(candidate, agent_brain_root)
+    return _path_within_roots(candidate, allowed_roots) or _is_agent_scratch_script(candidate, agent_brain_roots)
 
 
 def _is_container_internal_path(norm_path: Path) -> bool:
+    """True ONLY when norm_path matches a known container prefix and does NOT exist on the host."""
     s = norm_path.as_posix()
-    return any(s.startswith(prefix) for prefix in _CONTAINER_INTERNAL_PREFIXES)
+    if not any(s.startswith(prefix) for prefix in _CONTAINER_INTERNAL_PREFIXES):
+        return False
+    try:
+        return not os.path.lexists(norm_path)
+    except OSError:
+        return False
+
+
+def _sanitized_git_env() -> dict[str, str]:
+    """Strip all GIT_* env vars so caller hooks/GIT_DIR cannot poison repo queries."""
+    return {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 
 def _get_tracked_clean_repo_files(
     repo_root: Path,
     cache: dict[Path, frozenset[str] | None],
 ) -> frozenset[str] | None:
-    """Return git-tracked unmodified POSIX relative paths under repo_root (cached per run)."""
+    """Return git-tracked POSIX relative paths under repo_root matching the canonical base ref
+    with zero staged, unstaged, or branch-committed edits (cached per run).
+
+    Fails closed (returns ``None``, meaning scan everything) on any git error or when no
+    canonical base ref (``origin/dev``, ``dev``, ``origin/main``, ``main``) exists.
+    """
     if repo_root in cache:
         return cache[repo_root]
     if not os.path.lexists(repo_root / '.git'):
         cache[repo_root] = None
         return None
+    git_env = _sanitized_git_env()
+    git_base_cmd = ['git', '-c', 'core.fsmonitor=false', '-C', str(repo_root)]
     try:
         res_all = subprocess.run(
-            ['git', '-C', str(repo_root), 'ls-files', '-z'],
-            capture_output=True, timeout=5,
+            [*git_base_cmd, 'ls-files', '-z'],
+            capture_output=True, timeout=5, env=git_env,
         )
         if res_all.returncode != 0:
             cache[repo_root] = None
             return None
         tracked = {p.decode('utf-8', errors='surrogateescape') for p in res_all.stdout.split(b'\0') if p}
-        res_mod = subprocess.run(
-            ['git', '-C', str(repo_root), 'ls-files', '-m', '-z'],
-            capture_output=True, timeout=5,
+        # Subtract BOTH staged AND unstaged modifications relative to HEAD.
+        res_head = subprocess.run(
+            [*git_base_cmd, 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', 'HEAD'],
+            capture_output=True, timeout=5, env=git_env,
         )
-        if res_mod.returncode == 0:
-            modified = {p.decode('utf-8', errors='surrogateescape') for p in res_mod.stdout.split(b'\0') if p}
-            tracked -= modified
+        if res_head.returncode != 0:
+            cache[repo_root] = None
+            return None
+        if res_head.stdout:
+            tracked -= {p.decode('utf-8', errors='surrogateescape') for p in res_head.stdout.split(b'\0') if p}
+        # Subtract files added or modified on this branch relative to canonical integration base ref.
+        res_refs = subprocess.run(
+            [
+                *git_base_cmd,
+                'for-each-ref',
+                '--format=%(refname)',
+                *(full for full, _short in _CLEAN_GIT_BASE_REFS),
+            ],
+            capture_output=True, timeout=5, env=git_env,
+        )
+        if res_refs.returncode != 0:
+            cache[repo_root] = None
+            return None
+        present_refs = {
+            line.decode('utf-8', errors='surrogateescape').strip()
+            for line in res_refs.stdout.splitlines()
+            if line.strip()
+        }
+        base_ref = next((full for full, _short in _CLEAN_GIT_BASE_REFS if full in present_refs), None)
+        if base_ref is None:
+            cache[repo_root] = None
+            return None
+        res_branch = subprocess.run(
+            [
+                *git_base_cmd,
+                'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z',
+                f'{base_ref}...HEAD',
+            ],
+            capture_output=True, timeout=5, env=git_env,
+        )
+        if res_branch.returncode != 0:
+            cache[repo_root] = None
+            return None
+        if res_branch.stdout:
+            tracked -= {p.decode('utf-8', errors='surrogateescape') for p in res_branch.stdout.split(b'\0') if p}
         frozen = frozenset(tracked)
         cache[repo_root] = frozen
         return frozen
@@ -2595,8 +2682,9 @@ def _extract_script_dir_vars(
     return dir_vars
 
 
-def _find_unquoted_heredoc(line: str) -> tuple[str, bool] | None:
-    """Detect an unquoted heredoc start ``<<DELIM`` / ``<<'DELIM'`` / ``<<-DELIM`` (ignoring ``<<<``)."""
+def _find_unquoted_heredocs(line: str) -> list[tuple[str, bool]]:
+    """Detect all unquoted heredoc starts ``<<DELIM`` / ``<<'DELIM'`` / ``<<-DELIM`` (ignoring ``<<<``)."""
+    found: list[tuple[str, bool]] = []
     in_sq = False
     in_dq = False
     escaped = False
@@ -2640,31 +2728,31 @@ def _find_unquoted_heredoc(line: str) -> tuple[str, bool] | None:
             if m is not None:
                 delim = m.group(2) or m.group(3)
                 if delim:
-                    return delim, (m.group(1) == '-')
+                    found.append((delim, m.group(1) == '-'))
+                i = m.end()
+                continue
             i += 2
             continue
         i += 1
-    return None
+    return found
 
 
-def _logical_shell_lines(text: str) -> list[str]:
-    """Split shell text into logical commands while preserving quoted multiline strings,
-    joining backslash-newline continuations, and skipping comments / closed heredoc bodies."""
+def _find_unquoted_heredoc(line: str) -> tuple[str, bool] | None:
+    hds = _find_unquoted_heredocs(line)
+    return hds[0] if hds else None
+
+
+def _logical_shell_lines_with_heredocs(text: str) -> list[tuple[str, list[str]]]:
+    """Split shell text into ``(logical_cmd, heredoc_bodies)`` pairs while preserving quoted
+    multiline strings, joining backslash-newline continuations, skipping comments, and capturing
+    closed heredoc bodies in order for interpreter inspection."""
     raw_lines = text.splitlines()
-    out: list[str] = []
+    out: list[tuple[str, list[str]]] = []
     n = len(raw_lines)
     i = 0
-    heredoc_delim: str | None = None
-    heredoc_strip_tabs = False
     while i < n:
         line = raw_lines[i]
         i += 1
-        if heredoc_delim is not None:
-            check = line.lstrip('\t') if heredoc_strip_tabs else line
-            if check == heredoc_delim:
-                heredoc_delim = None
-                heredoc_strip_tabs = False
-            continue
         stripped = line.lstrip()
         if not stripped or stripped.startswith('#'):
             continue
@@ -2723,28 +2811,42 @@ def _logical_shell_lines(text: str) -> list[str]:
         if in_sq or in_dq:
             # Unclosed quote hit EOF (e.g. truncated script) — emit start line alone and continue cleanly.
             if raw_lines[start_i].strip():
-                out.append(raw_lines[start_i])
+                out.append((raw_lines[start_i], []))
             i = start_i + 1
             continue
-        hd = _find_unquoted_heredoc(buf)
-        if hd is not None:
-            delim, strip_tabs = hd
-            # Enter heredoc skip mode ONLY if a closing delimiter actually appears later in raw_lines.
-            has_close = any(
-                (rl.lstrip('\t') if strip_tabs else rl) == delim
-                for rl in raw_lines[i:]
-            )
-            if has_close:
-                heredoc_delim = delim
-                heredoc_strip_tabs = strip_tabs
+        heredoc_bodies: list[str] = []
+        hds = _find_unquoted_heredocs(buf)
+        if hds:
+            search_from = i
+            for delim, strip_tabs in hds:
+                close_idx: int | None = None
+                for k in range(search_from, n):
+                    check = raw_lines[k].lstrip('\t') if strip_tabs else raw_lines[k]
+                    if check == delim:
+                        close_idx = k
+                        break
+                if close_idx is None:
+                    break
+                body_lines = [
+                    rl.lstrip('\t') if strip_tabs else rl
+                    for rl in raw_lines[search_from:close_idx]
+                ]
+                heredoc_bodies.append('\n'.join(body_lines))
+                search_from = close_idx + 1
+            i = search_from
         if buf.strip():
-            out.append(buf)
+            out.append((buf, heredoc_bodies))
     return out
 
 
-def _split_shell_subcommands(line: str) -> list[str]:
-    """Split a single logical shell line on unquoted ``&&``, ``||``, ``;``, ``|``, and background ``&``."""
-    parts: list[str] = []
+def _logical_shell_lines(text: str) -> list[str]:
+    return [line for line, _ in _logical_shell_lines_with_heredocs(text)]
+
+
+def _split_shell_subcommands_with_ops(line: str) -> list[tuple[str, str]]:
+    """Split a single logical shell line on unquoted ``&&``, ``||``, ``;``, ``|``, and background ``&``,
+    returning ``(subcommand, trailing_operator)`` pairs."""
+    parts: list[tuple[str, str]] = []
     buf: list[str] = []
     in_sq = False
     in_dq = False
@@ -2792,28 +2894,28 @@ def _split_shell_subcommands(line: str) -> list[str]:
         if ch == ';':
             seg = ''.join(buf).strip()
             if seg:
-                parts.append(seg)
+                parts.append((seg, ';'))
             buf = []
             i += 1
             continue
         if ch == '|' and i + 1 < n and line[i + 1] == '|':
             seg = ''.join(buf).strip()
             if seg:
-                parts.append(seg)
+                parts.append((seg, '||'))
             buf = []
             i += 2
             continue
         if ch == '|':
             seg = ''.join(buf).strip()
             if seg:
-                parts.append(seg)
+                parts.append((seg, '|'))
             buf = []
             i += 1
             continue
         if ch == '&' and i + 1 < n and line[i + 1] == '&':
             seg = ''.join(buf).strip()
             if seg:
-                parts.append(seg)
+                parts.append((seg, '&&'))
             buf = []
             i += 2
             continue
@@ -2823,7 +2925,7 @@ def _split_shell_subcommands(line: str) -> list[str]:
             if prev_ch not in ('>', '<') and next_ch != '>':
                 seg = ''.join(buf).strip()
                 if seg:
-                    parts.append(seg)
+                    parts.append((seg, '&'))
                 buf = []
                 i += 1
                 continue
@@ -2831,8 +2933,109 @@ def _split_shell_subcommands(line: str) -> list[str]:
         i += 1
     seg = ''.join(buf).strip()
     if seg:
-        parts.append(seg)
+        parts.append((seg, ''))
     return parts
+
+
+def _split_shell_subcommands(line: str) -> list[str]:
+    return [seg for seg, _op in _split_shell_subcommands_with_ops(line)]
+
+
+def _strip_shell_redirections(argv: list[str]) -> list[str]:
+    """Remove shell redirection tokens (e.g. ``<<EOF``, ``<< EOF``, ``> file``, ``2>&1``) from argv."""
+    cleaned: list[str] = []
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if _REDIR_OP_ONLY_RE.fullmatch(tok):
+            i += 2
+            continue
+        if _REDIR_ATTACHED_RE.fullmatch(tok):
+            i += 1
+            continue
+        cleaned.append(tok)
+        i += 1
+    return cleaned
+
+
+def _classify_heredoc_consumer(argv: list[str]) -> str | None:
+    """Return ``'shell'`` or ``'python'`` when argv executes its stdin (heredoc) as code, else ``None``."""
+    cleaned = _strip_shell_redirections(argv)
+    if not cleaned or _is_container_subcommand(cleaned):
+        return None
+    exe = Path(cleaned[0]).name
+    if exe == 'peerswarm' and '--' in cleaned[1:]:
+        sep = cleaned.index('--', 1)
+        return _classify_heredoc_consumer(cleaned[sep + 1:])
+    if _SHELL_INTERP_RE.fullmatch(exe):
+        read_stdin_flag = False
+        i = 1
+        n = len(cleaned)
+        while i < n:
+            tok = cleaned[i]
+            if tok == '--':
+                i += 1
+                break
+            if tok == '-':
+                i += 1
+                if i >= n:
+                    read_stdin_flag = True
+                break
+            if tok.startswith('--'):
+                i += 1
+                continue
+            if (tok.startswith('-') or tok.startswith('+')) and len(tok) > 1:
+                flags = tok[1:]
+                if 'c' in flags:
+                    return None
+                if 's' in flags:
+                    read_stdin_flag = True
+                if 'o' in flags:
+                    i += 2
+                    continue
+                i += 1
+                continue
+            break
+        if read_stdin_flag or i >= n:
+            return 'shell'
+        return None
+    if _PYTHON_INTERP_RE.fullmatch(exe):
+        i = 1
+        n = len(cleaned)
+        while i < n:
+            tok = cleaned[i]
+            if tok == '-':
+                return 'python'
+            if tok == '--':
+                i += 1
+                break
+            if tok in ('-c', '-m'):
+                return None
+            if tok in ('-W', '-X', '-Q', '--check-hash-based-pycs'):
+                i += 2
+                continue
+            if tok.startswith('--'):
+                i += 1
+                continue
+            if tok.startswith('-') and len(tok) > 1:
+                if 'c' in tok[1:] or 'm' in tok[1:]:
+                    return None
+                i += 1
+                continue
+            return None
+        return 'python'
+    return None
+
+
+def _is_heredoc_pipe_passthrough(argv: list[str]) -> bool:
+    """True for stdin pass-through commands (e.g. ``cat <<'EOF' | bash``) that do not redirect stdout to a file."""
+    if not argv:
+        return False
+    exe = Path(argv[0]).name
+    if exe not in _HEREDOC_PIPE_PASSTHROUGH_EXES:
+        return False
+    return not any(_STDOUT_REDIR_RE.match(tok) for tok in argv[1:])
 
 
 def _strip_transparent_command_wrappers(
@@ -3109,7 +3312,7 @@ def _extract_wip_tokens_and_paths_from_job(
 
     real_allowed_tuple = tuple(real_roots_list)
     lex_allowed_tuple = tuple(lex_roots_list)
-    agent_brain_root = _agent_scratch_brain_root() if allow_agent_scratch else None
+    agent_brain_roots = _agent_scratch_brain_roots() if allow_agent_scratch else ()
     tracked_cache = tracked_files_cache if tracked_files_cache is not None else {}
 
     base_env: dict[str, str] = {}
@@ -3132,14 +3335,18 @@ def _extract_wip_tokens_and_paths_from_job(
         d_tok = raw_dir.strip().strip('"\'')
         if not d_tok or d_tok.startswith('-'):
             return None
-        vm = _SCRIPT_VAR_VALUE_RE.match(d_tok)
-        if vm is not None:
-            ref = vm.group(1) or vm.group(3)
+
+        def _repl_inline(m: re.Match) -> str:
+            ref = m.group(1) or m.group(3)
+            default_val = m.group(2)
             if ref in cur_vars:
-                rest = vm.group(4)
-                d_tok = cur_vars[ref].rstrip('/') + '/' + rest if rest is not None else cur_vars[ref]
-            else:
-                return None
+                return cur_vars[ref]
+            if default_val is not None:
+                return default_val
+            return m.group(0)
+
+        if '$' in d_tok:
+            d_tok = _INLINE_PATH_VAR_RE.sub(_repl_inline, d_tok)
         if '$' in d_tok:
             return None
         p = Path(d_tok)
@@ -3149,13 +3356,13 @@ def _extract_wip_tokens_and_paths_from_job(
             lex_d = Path(os.path.normpath(str(fallback_dir / p)))
         else:
             return None
-        if not _is_allowed_script_path(lex_d, lex_allowed_tuple, agent_brain_root=agent_brain_root):
+        if not _is_allowed_script_path(lex_d, lex_allowed_tuple, agent_brain_roots=agent_brain_roots):
             return None
         try:
             real_d = Path(os.path.realpath(lex_d))
         except OSError:
             return None
-        if not _is_allowed_script_path(real_d, real_allowed_tuple, agent_brain_root=agent_brain_root):
+        if not _is_allowed_script_path(real_d, real_allowed_tuple, agent_brain_roots=agent_brain_roots):
             return None
         try:
             if real_d.is_dir():
@@ -3168,57 +3375,66 @@ def _extract_wip_tokens_and_paths_from_job(
         raw_tok: str,
         *,
         base_dir: Path | None = None,
-        cd_dir: Path | None = None,
+        cd_dir: Path | object | None = None,
         hop: int = 0,
         from_command: bool = False,
         dir_vars: dict[str, str] | None = None,
         ephemeral_vars: set[str] | None = None,
         inline_depth: int = 0,
         require_path_sep_for_py: bool = False,
-    ) -> None:
+    ) -> bool:
         tok = raw_tok.strip().strip('"\'`,;:')
         if not tok:
-            return
+            return False
         # [I1] Never treat a multi-word/multiline inline command token as a filename!
-        if from_command and any(ch.isspace() for ch in tok):
-            if inline_depth < 3:
+        if any(ch.isspace() for ch in tok):
+            if from_command and inline_depth < 3:
                 _process_shell_body(
                     tok,
-                    base_dir=cd_dir or base_dir or wd_path,
+                    base_dir=(cd_dir if isinstance(cd_dir, Path) else (base_dir or wd_path)),
                     child_hop=hop,
                     inherited_dir_vars=dir_vars or base_env,
                     is_command=True,
                     inline_depth=inline_depth + 1,
+                    initial_cd_dir=(_UNKNOWN_CD_DIR if cd_dir is _UNKNOWN_CD_DIR else None),
                 )
-            return
+            return False
         if (
             tok.startswith('-')
             or tok.startswith('//')
             or '://' in tok
             or any(ch in tok for ch in '*?[]')
         ):
-            return
-        if from_command and '=' in tok and not tok.startswith('/'):
-            tok = tok.split('=', 1)[1].strip().strip('"\'')
+            return False
+        if '=' in tok and not tok.startswith('/'):
+            if from_command:
+                tok = tok.split('=', 1)[1].strip().strip('"\'')
+            else:
+                em = _ENV_ASSIGN_TOKEN_RE.match(tok)
+                if em is None:
+                    return False
+                tok = em.group(2).strip().strip('"\'')
+                if not tok or any(ch.isspace() for ch in tok):
+                    return False
         var_fallback = False
         vm = _SCRIPT_VAR_PREFIX_RE.match(tok)
         if vm is not None:
             vname = vm.group(1) or vm.group(2)
             rest = vm.group(3)
             if '$' in rest:
-                return
+                return False
             if ephemeral_vars and vname in ephemeral_vars:
                 # Script-local mktemp directory written inline within the already-scanned script.
-                return
+                return True
             if dir_vars and vname in dir_vars:
                 tok = dir_vars[vname].rstrip('/') + '/' + rest
             else:
                 tok = rest
                 var_fallback = True
         if '$' in tok or not tok.endswith(_JOB_SCRIPT_EXTENSIONS):
-            return
+            return False
         if require_path_sep_for_py and tok.endswith('.py') and '/' not in tok:
-            return
+            return False
 
         p = Path(tok)
         real_p: Path | None = None
@@ -3226,51 +3442,61 @@ def _extract_wip_tokens_and_paths_from_job(
         if p.is_absolute():
             # [N3] Lexical allowed-roots check BEFORE any realpath/lstat/is_file!
             lex_p = Path(os.path.normpath(str(p)))
-            if not _is_allowed_script_path(lex_p, lex_allowed_tuple, agent_brain_root=agent_brain_root):
+            if not _is_allowed_script_path(lex_p, lex_allowed_tuple, agent_brain_roots=agent_brain_roots):
                 if _is_container_internal_path(lex_p):
-                    return
+                    return True
                 record_failure(str(lex_p), 'outside_allowed_roots', f'script outside allowed roots: {lex_p}')
-                return
+                return True
             try:
                 real_p = Path(os.path.realpath(lex_p))
             except OSError as error:
                 record_failure(str(lex_p), 'realpath_error', f'realpath failed for {lex_p}: {error}')
-                return
+                return True
             # Re-verify canonical target against allowed roots BEFORE lstat (blocks symlink escape!).
-            if not _is_allowed_script_path(real_p, real_allowed_tuple, agent_brain_root=agent_brain_root):
+            if not _is_allowed_script_path(real_p, real_allowed_tuple, agent_brain_roots=agent_brain_roots):
                 record_failure(str(real_p), 'outside_allowed_roots', f'script outside allowed roots: {real_p}')
-                return
+                return True
             if real_p in seen_scripts:
-                return
+                return True
             try:
                 st = os.lstat(real_p)
             except FileNotFoundError:
                 record_failure(str(real_p), 'missing', f'script not found: {real_p}')
-                return
+                return True
             except OSError as error:
                 record_failure(str(real_p), 'unreadable', f'cannot stat script {real_p}: {error}')
-                return
+                return True
             # [I2] Resolve BEFORE skip: skip ONLY verified clean git-tracked repo drivers!
             if _is_tracked_repo_driver(real_p, real_allowed_tuple, tracked_cache):
                 seen_scripts.add(real_p)
-                return
+                return True
             ino_key = (st.st_dev, st.st_ino)
             if ino_key in seen_inodes:
                 seen_scripts.add(real_p)
-                return
+                return True
         else:
+            # [N8] After an unresolved `cd`, relative script refs MUST fail closed instead of
+            # silently resolving against a stale script_dir/workdir decoy.
+            if cd_dir is _UNKNOWN_CD_DIR:
+                cleaned_raw = raw_tok.strip().strip('"\'`,;:') if var_fallback else tok
+                record_failure(
+                    cleaned_raw,
+                    'unresolved_relative',
+                    f'cannot resolve relative script after unresolved cd: {cleaned_raw}',
+                )
+                return True
             search_dirs: list[Path] = []
-            for d in (cd_dir, base_dir, wd_path):
+            for d in (cd_dir if isinstance(cd_dir, Path) else None, base_dir, wd_path):
                 if d is not None and d not in search_dirs:
                     search_dirs.append(d)
             if not search_dirs:
                 record_failure(tok, 'unresolved_relative', f'cannot resolve relative script without workdir: {tok}')
-                return
+                return True
             outside_hit: Path | None = None
             stat_err: tuple[str, str] | None = None
             for anchor in search_dirs:
                 lex_cand = Path(os.path.normpath(str(anchor / p)))
-                if not _is_allowed_script_path(lex_cand, lex_allowed_tuple, agent_brain_root=agent_brain_root):
+                if not _is_allowed_script_path(lex_cand, lex_allowed_tuple, agent_brain_roots=agent_brain_roots):
                     outside_hit = lex_cand
                     continue
                 try:
@@ -3278,11 +3504,11 @@ def _extract_wip_tokens_and_paths_from_job(
                 except OSError as error:
                     stat_err = ('realpath_error', f'realpath failed for {lex_cand}: {error}')
                     continue
-                if not _is_allowed_script_path(real_cand, real_allowed_tuple, agent_brain_root=agent_brain_root):
+                if not _is_allowed_script_path(real_cand, real_allowed_tuple, agent_brain_roots=agent_brain_roots):
                     outside_hit = real_cand
                     continue
                 if real_cand in seen_scripts:
-                    return
+                    return True
                 try:
                     st_cand = os.lstat(real_cand)
                 except FileNotFoundError:
@@ -3293,7 +3519,7 @@ def _extract_wip_tokens_and_paths_from_job(
                 # [I2] Resolve BEFORE skip: skip ONLY verified clean git-tracked repo drivers!
                 if _is_tracked_repo_driver(real_cand, real_allowed_tuple, tracked_cache):
                     seen_scripts.add(real_cand)
-                    return
+                    return True
                 real_p = real_cand
                 ino_key = (st_cand.st_dev, st_cand.st_ino)
                 break
@@ -3315,10 +3541,10 @@ def _extract_wip_tokens_and_paths_from_job(
                         'missing',
                         f'relative script {tok} not found under {[str(d) for d in search_dirs]}',
                     )
-                return
+                return True
             if ino_key is not None and ino_key in seen_inodes:
                 seen_scripts.add(real_p)
-                return
+                return True
 
         if hop > max_hops:
             record_failure(
@@ -3326,14 +3552,14 @@ def _extract_wip_tokens_and_paths_from_job(
                 'max_depth_exceeded',
                 f'script exceeds max traversal depth ({max_hops} hops): {real_p}',
             )
-            return
+            return True
         if len(candidate_scripts) >= max_files:
             record_failure(
                 str(real_p),
                 'file_cap_exceeded',
                 f'job exceeds max script scan cap ({max_files} files): {real_p}',
             )
-            return
+            return True
         seen_scripts.add(real_p)
         if ino_key is not None:
             seen_inodes.add(ino_key)
@@ -3343,13 +3569,14 @@ def _extract_wip_tokens_and_paths_from_job(
                 if k not in ('PWD',):
                     child_inherit[k] = v
         candidate_scripts.append((real_p, hop, child_inherit))
+        return True
 
     def _process_subcommand_tokens(
         argv: list[str],
         raw_subcmd: str,
         *,
         base_dir: Path | None,
-        cd_dir: Path | None,
+        cd_dir: Path | object | None,
         child_hop: int,
         cur_vars: dict[str, str],
         ephemeral_vars: set[str],
@@ -3375,11 +3602,12 @@ def _extract_wip_tokens_and_paths_from_job(
                     if inline_depth < 3:
                         _process_shell_body(
                             tok,
-                            base_dir=cd_dir or base_dir or wd_path,
+                            base_dir=(cd_dir if isinstance(cd_dir, Path) else (base_dir or wd_path)),
                             child_hop=child_hop,
                             inherited_dir_vars=cmd_vars,
                             is_command=is_command,
                             inline_depth=inline_depth + 1,
+                            initial_cd_dir=(_UNKNOWN_CD_DIR if cd_dir is _UNKNOWN_CD_DIR else None),
                         )
                 else:
                     queue_script(
@@ -3406,9 +3634,45 @@ def _extract_wip_tokens_and_paths_from_job(
                 )
             return
 
-        # Container/sandbox launcher (`docker run|exec`, `podman run|exec`, `bwrap`, `cuteafd-dev.sh --`):
-        # WIP refs were already extracted from the full text; skip container-internal script paths!
+        # [N5] Container/sandbox launcher (`docker run|exec`, `podman run|exec`, `bwrap`, `cuteafd-dev.sh --`):
+        # skip container-internal paths, but still queue host script arguments that lexically fall
+        # inside allowed host roots (e.g. bind-mounted work/data scripts).
         if _is_container_subcommand(stripped):
+            if stripped[0].endswith('scripts/build/cuteafd-dev.sh') and '--' in stripped[1:]:
+                dev_sep = stripped.index('--', 1)
+                dev_inner, _ = _strip_transparent_command_wrappers(stripped[dev_sep + 1:], cmd_vars)
+                if _is_pytest_subcommand(dev_inner):
+                    return
+            for tok in stripped[1:]:
+                cands = _SCRIPT_REF_TOKEN_RE.findall(tok) if any(ch.isspace() for ch in tok) else [tok]
+                for raw_c in cands:
+                    c_tok = raw_c.strip().strip('"\'`,;:')
+                    if not c_tok or c_tok.startswith('-') or '://' in c_tok or any(ch in c_tok for ch in '*?[]'):
+                        continue
+                    vm = _SCRIPT_VAR_PREFIX_RE.match(c_tok)
+                    if vm is not None:
+                        vname = vm.group(1) or vm.group(2)
+                        rest = vm.group(3)
+                        if '$' in rest or (ephemeral_vars and vname in ephemeral_vars):
+                            continue
+                        if vname in cmd_vars:
+                            c_tok = cmd_vars[vname].rstrip('/') + '/' + rest
+                        else:
+                            continue
+                    if '$' in c_tok or not c_tok.startswith('/') or not c_tok.endswith(_JOB_SCRIPT_EXTENSIONS):
+                        continue
+                    lex_c = Path(os.path.normpath(c_tok))
+                    if _is_allowed_script_path(lex_c, lex_allowed_tuple, agent_brain_roots=agent_brain_roots):
+                        queue_script(
+                            str(lex_c),
+                            base_dir=base_dir,
+                            cd_dir=cd_dir,
+                            hop=child_hop,
+                            from_command=False,
+                            dir_vars=cmd_vars,
+                            ephemeral_vars=ephemeral_vars,
+                            inline_depth=inline_depth,
+                        )
             return
 
         # Pytest invocations: test `.py` module paths are not host wrapper scripts.
@@ -3431,11 +3695,12 @@ def _extract_wip_tokens_and_paths_from_job(
                 if inline_kind == 'shell':
                     _process_shell_body(
                         inline_body,
-                        base_dir=cd_dir or base_dir or wd_path,
+                        base_dir=(cd_dir if isinstance(cd_dir, Path) else (base_dir or wd_path)),
                         child_hop=child_hop,
                         inherited_dir_vars=cmd_vars,
                         is_command=is_command,
                         inline_depth=inline_depth + 1,
+                        initial_cd_dir=(_UNKNOWN_CD_DIR if cd_dir is _UNKNOWN_CD_DIR else None),
                     )
                 else:
                     # Inline Python: scan script refs with explicit path separators (or .sh/.bash).
@@ -3464,42 +3729,48 @@ def _extract_wip_tokens_and_paths_from_job(
                 )
             return
 
-        # Normal host subcommand: scan tokens AND regex script refs from the subcommand.
-        if is_command:
-            for tok in stripped:
-                queue_script(
-                    tok,
-                    base_dir=base_dir,
-                    cd_dir=cd_dir,
-                    hop=child_hop,
-                    from_command=True,
-                    dir_vars=cmd_vars,
-                    ephemeral_vars=ephemeral_vars,
-                    inline_depth=inline_depth,
-                )
-            for ref_tok in _SCRIPT_REF_TOKEN_RE.findall(raw_subcmd):
-                queue_script(
-                    ref_tok,
-                    base_dir=base_dir,
-                    cd_dir=cd_dir,
-                    hop=child_hop,
-                    from_command=False,
-                    dir_vars=cmd_vars,
-                    ephemeral_vars=ephemeral_vars,
-                    inline_depth=inline_depth,
-                )
-        else:
-            for ref_tok in _SCRIPT_REF_TOKEN_RE.findall(raw_subcmd):
-                queue_script(
-                    ref_tok,
-                    base_dir=base_dir,
-                    cd_dir=cd_dir,
-                    hop=child_hop,
-                    from_command=False,
-                    dir_vars=cmd_vars,
-                    ephemeral_vars=ephemeral_vars,
-                    inline_depth=inline_depth,
-                )
+        # Normal host subcommand: queue shlex argv tokens in BOTH command and body mode ([N4]),
+        # then scan regex script refs while dropping quote-adjacent suffix fragments whose joined
+        # argv token was already resolved/handled (e.g. `"$D"/hw.sh`, `"$(dirname ...)"/hw.sh`).
+        handled_argv_tokens: list[str] = []
+        for tok in stripped:
+            if queue_script(
+                tok,
+                base_dir=base_dir,
+                cd_dir=cd_dir,
+                hop=child_hop,
+                from_command=is_command,
+                dir_vars=cmd_vars,
+                ephemeral_vars=ephemeral_vars,
+                inline_depth=inline_depth,
+            ):
+                clean_tok = tok.strip().strip('"\'`,;:')
+                if '=' in clean_tok and not clean_tok.startswith('/'):
+                    em_t = _ENV_ASSIGN_TOKEN_RE.match(clean_tok)
+                    if em_t is not None:
+                        clean_tok = em_t.group(2).strip().strip('"\'')
+                    elif is_command:
+                        clean_tok = clean_tok.split('=', 1)[1].strip().strip('"\'')
+                handled_argv_tokens.append(clean_tok)
+        for m in _SCRIPT_REF_TOKEN_RE.finditer(raw_subcmd):
+            ref_tok = m.group(1)
+            if (
+                ref_tok.startswith('/')
+                and m.start(1) > 0
+                and raw_subcmd[m.start(1) - 1] in ('"', "'")
+                and any(ht.endswith(ref_tok) and len(ht) > len(ref_tok) for ht in handled_argv_tokens)
+            ):
+                continue
+            queue_script(
+                ref_tok,
+                base_dir=base_dir,
+                cd_dir=cd_dir,
+                hop=child_hop,
+                from_command=False,
+                dir_vars=cmd_vars,
+                ephemeral_vars=ephemeral_vars,
+                inline_depth=inline_depth,
+            )
 
     def _process_shell_body(
         text: str,
@@ -3509,23 +3780,42 @@ def _extract_wip_tokens_and_paths_from_job(
         inherited_dir_vars: dict[str, str],
         is_command: bool = False,
         inline_depth: int = 0,
+        initial_cd_dir: Path | object | None = None,
     ) -> None:
         cur_vars = dict(inherited_dir_vars)
         ephemeral_vars: set[str] = set()
-        cur_cd_dir: Path | None = None
-        for logical_line in _logical_shell_lines(text):
+        cur_cd_dir: Path | object | None = initial_cd_dir
+        for logical_line, heredoc_bodies in _logical_shell_lines_with_heredocs(text):
             expanded_line = _update_script_dir_vars_from_line(
                 logical_line,
                 cur_vars,
                 ephemeral_vars,
                 script_dir=base_dir,
             )
-            for subcmd in _split_shell_subcommands(expanded_line):
+            subcmds_with_ops = _split_shell_subcommands_with_ops(expanded_line)
+            hd_idx = 0
+            for s_idx, (subcmd, trailing_op) in enumerate(subcmds_with_ops):
                 sub_stripped = subcmd.strip()
                 if not sub_stripped:
                     continue
+                sub_hds = _find_unquoted_heredocs(sub_stripped)
+                assigned_bodies: list[str] = []
+                for _ in sub_hds:
+                    if hd_idx < len(heredoc_bodies):
+                        assigned_bodies.append(heredoc_bodies[hd_idx])
+                        hd_idx += 1
                 in_subshell = sub_stripped.startswith('(')
-                parse_target = sub_stripped.lstrip('({').rstrip(')}').strip()
+                parse_target = sub_stripped
+                while parse_target.startswith('(') and parse_target.endswith(')'):
+                    parse_target = parse_target[1:-1].strip()
+                while parse_target.startswith('{') and parse_target.endswith('}'):
+                    parse_target = parse_target[1:-1].strip()
+                if parse_target.startswith(('(', '{')):
+                    parse_target = parse_target.lstrip('({').strip()
+                while parse_target.endswith(')') and parse_target.count(')') > parse_target.count('('):
+                    parse_target = parse_target[:-1].strip()
+                while parse_target.endswith('}') and parse_target.count('}') > parse_target.count('{'):
+                    parse_target = parse_target[:-1].strip()
                 if not parse_target:
                     continue
                 try:
@@ -3535,12 +3825,38 @@ def _extract_wip_tokens_and_paths_from_job(
                 if not sub_argv:
                     continue
                 if not in_subshell and sub_argv[0] == 'cd':
-                    cd_arg = next((t for t in sub_argv[1:] if not t.startswith('-')), '')
-                    if cd_arg:
-                        new_cd = _resolve_allowed_dir(cd_arg, cur_cd_dir or base_dir or wd_path, cur_vars)
+                    cd_arg = ''
+                    is_cd_dash = False
+                    seen_dd = False
+                    for t in sub_argv[1:]:
+                        if not seen_dd and t == '--':
+                            seen_dd = True
+                            continue
+                        if not seen_dd and t == '-':
+                            is_cd_dash = True
+                            break
+                        if not seen_dd and t.startswith('-'):
+                            continue
+                        cd_arg = t
+                        break
+                    if is_cd_dash:
+                        cur_cd_dir = _UNKNOWN_CD_DIR
+                        cur_vars.pop('PWD', None)
+                    else:
+                        if not cd_arg:
+                            cd_arg = cur_vars.get('HOME', '')
+                        fallback_anchor = (
+                            None
+                            if cur_cd_dir is _UNKNOWN_CD_DIR
+                            else (cur_cd_dir if isinstance(cur_cd_dir, Path) else (base_dir or wd_path))
+                        )
+                        new_cd = _resolve_allowed_dir(cd_arg, fallback_anchor, cur_vars) if cd_arg else None
                         if new_cd is not None:
                             cur_cd_dir = new_cd
                             cur_vars['PWD'] = str(new_cd)
+                        else:
+                            cur_cd_dir = _UNKNOWN_CD_DIR
+                            cur_vars.pop('PWD', None)
                     continue
                 _process_subcommand_tokens(
                     sub_argv,
@@ -3553,6 +3869,74 @@ def _extract_wip_tokens_and_paths_from_job(
                     is_command=is_command,
                     inline_depth=inline_depth,
                 )
+                # [I1-R17] When a closed heredoc feeds an interpreter (shell or python), scan its body!
+                if assigned_bodies and inline_depth < 3:
+                    stripped_hd, extra_hd_vars = _strip_transparent_command_wrappers(sub_argv, cur_vars)
+                    hd_vars = {**cur_vars, **extra_hd_vars} if extra_hd_vars else cur_vars
+                    hd_kind = _classify_heredoc_consumer(stripped_hd)
+                    if hd_kind is None and trailing_op == '|' and _is_heredoc_pipe_passthrough(stripped_hd):
+                        p_idx = s_idx + 1
+                        while p_idx < len(subcmds_with_ops):
+                            p_sub, p_op = subcmds_with_ops[p_idx]
+                            p_target = p_sub.strip()
+                            while p_target.startswith('(') and p_target.endswith(')'):
+                                p_target = p_target[1:-1].strip()
+                            while p_target.startswith('{') and p_target.endswith('}'):
+                                p_target = p_target[1:-1].strip()
+                            if p_target.startswith(('(', '{')):
+                                p_target = p_target.lstrip('({').strip()
+                            while p_target.endswith(')') and p_target.count(')') > p_target.count('('):
+                                p_target = p_target[:-1].strip()
+                            while p_target.endswith('}') and p_target.count('}') > p_target.count('{'):
+                                p_target = p_target[:-1].strip()
+                            try:
+                                p_argv = shlex.split(p_target)
+                            except ValueError:
+                                p_argv = p_target.split()
+                            p_stripped, _ = _strip_transparent_command_wrappers(p_argv, cur_vars)
+                            p_kind = _classify_heredoc_consumer(p_stripped)
+                            if p_kind is not None:
+                                hd_kind = p_kind
+                                break
+                            if p_op != '|':
+                                break
+                            p_idx += 1
+                    if hd_kind == 'shell':
+                        for hd_body in assigned_bodies:
+                            i_toks, i_paths = _extract_wip_refs_from_text(hd_body)
+                            merge_refs(i_toks, i_paths)
+                            _process_shell_body(
+                                hd_body,
+                                base_dir=(
+                                    cur_cd_dir
+                                    if isinstance(cur_cd_dir, Path)
+                                    else (base_dir or wd_path)
+                                ),
+                                child_hop=child_hop,
+                                inherited_dir_vars=hd_vars,
+                                is_command=False,
+                                inline_depth=inline_depth + 1,
+                                initial_cd_dir=(_UNKNOWN_CD_DIR if cur_cd_dir is _UNKNOWN_CD_DIR else None),
+                            )
+                    elif hd_kind == 'python':
+                        for hd_body in assigned_bodies:
+                            i_toks, i_paths = _extract_wip_refs_from_text(hd_body)
+                            merge_refs(i_toks, i_paths)
+                            for py_line in hd_body.splitlines():
+                                if py_line.lstrip().startswith('#'):
+                                    continue
+                                for ref_tok in _SCRIPT_REF_TOKEN_RE.findall(py_line):
+                                    queue_script(
+                                        ref_tok,
+                                        base_dir=base_dir,
+                                        cd_dir=cur_cd_dir,
+                                        hop=child_hop,
+                                        from_command=False,
+                                        dir_vars=hd_vars,
+                                        ephemeral_vars=ephemeral_vars,
+                                        inline_depth=inline_depth + 1,
+                                        require_path_sep_for_py=True,
+                                    )
 
     _process_shell_body(
         command,
@@ -3567,7 +3951,12 @@ def _extract_wip_tokens_and_paths_from_job(
     while idx < len(candidate_scripts):
         script_path, hop, inherited_vars = candidate_scripts[idx]
         idx += 1
-        text, r_status, r_detail, r_ino = _read_bounded_regular_script(script_path, max_bytes=max_bytes)
+        is_scratch_script = bool(agent_brain_roots) and _is_agent_scratch_script(script_path, agent_brain_roots)
+        text, r_status, r_detail, r_ino = _read_bounded_regular_script(
+            script_path,
+            max_bytes=max_bytes,
+            require_same_uid=is_scratch_script,
+        )
         if r_ino is not None:
             seen_inodes.add(r_ino)
         if r_status != 'ok':
@@ -7638,13 +8027,19 @@ def run_host_agent(payload: dict) -> dict:
                     if d_key in seen_remote_fail:
                         continue
                     seen_remote_fail.add(d_key)
+                    r_scope_raw = rjob.get('scope_hosts')
+                    r_scope_hosts = (
+                        sorted({str(h) for h in r_scope_raw if h})
+                        if isinstance(r_scope_raw, (list, tuple)) and r_scope_raw
+                        else [host]
+                    )
                     rec = {
                         'source': r_src,
                         'job_id': r_jid,
                         'job_name': r_jname,
                         'item_id': r_item_id,
                         'host': host,
-                        'scope_hosts': [host],
+                        'scope_hosts': r_scope_hosts,
                         'ticket_seq': r_tseq,
                         'script': s_val,
                         'reason': r_val,

@@ -8262,3 +8262,393 @@ def test_main_checkout_workdir_ignored_for_wip_slot_protection(cluster):
     assert str(agent.real(taskwt_root)) not in cands
     kept = {k['target']: k['reasons'] for k in rep['hosts'][0]['kept']}
     assert any('active_wip_slot:taskwt' in r for r in kept[str(agent.real(taskwt_root))]), kept
+
+
+def test_heredoc_interpreter_bodies_are_scanned_and_non_interpreter_heredocs_stay_quiet(tmp_path):
+    """Review #1913 IMPORTANT 1:
+    1. Heredoc bodies feeding a shell or Python interpreter (`bash <<'EOF'`, `bash -s <<EOF`,
+       `python3 - <<'PY'`, and `cat <<'EOF' | bash`) MUST be scanned so nested scripts are opened
+       and their WIP slot tokens extracted.
+    2. Non-interpreter heredocs (`cat > file <<'EOF'`) do NOT trigger false script-ref failures
+       on prose while still capturing literal WIP tokens written inside them."""
+    state_dir = tmp_path / 'state'
+    work_dir = state_dir / 'work' / 'hd-task'
+    work_dir.mkdir(parents=True)
+    base_roots = (Path(os.path.realpath(state_dir)),)
+
+    hw1 = work_dir / 'hw1.sh'
+    hw1.write_text('#!/usr/bin/env bash\ndocker exec cuteafd-coordinator-wip-hd1 true\n', encoding='utf-8')
+    hw2 = work_dir / 'hw2.sh'
+    hw2.write_text('#!/usr/bin/env bash\ndocker exec cuteafd-coordinator-wip-hd2 true\n', encoding='utf-8')
+    hw3 = work_dir / 'hw3.sh'
+    hw3.write_text('#!/usr/bin/env bash\ndocker exec cuteafd-coordinator-wip-hd3 true\n', encoding='utf-8')
+    hw4 = work_dir / 'hw4.sh'
+    hw4.write_text('#!/usr/bin/env bash\ndocker exec cuteafd-coordinator-wip-hd4 true\n', encoding='utf-8')
+
+    # Shape 1: bash <<'EOF'
+    w1 = work_dir / 'w_bash.sh'
+    w1.write_text(f"#!/usr/bin/env bash\nbash <<'EOF'\nbash {hw1}\nEOF\n", encoding='utf-8')
+    t1, _p1, f1 = mh._extract_wip_tokens_and_paths_from_job(f'bash {w1}', str(work_dir), base_roots)
+    assert f1 == [], f1
+    assert {'hd1', 'cuteafd-coordinator-wip-hd1'}.issubset(set(t1)), t1
+
+    # Shape 2: bash -s <<EOF (and flags with -s -- arg)
+    w2 = work_dir / 'w_bash_s.sh'
+    w2.write_text(f"#!/usr/bin/env bash\nbash -euo pipefail -s -- extra_arg <<EOF\nbash {hw2}\nEOF\n", encoding='utf-8')
+    t2, _p2, f2 = mh._extract_wip_tokens_and_paths_from_job(f'bash {w2}', str(work_dir), base_roots)
+    assert f2 == [], f2
+    assert {'hd2', 'cuteafd-coordinator-wip-hd2'}.issubset(set(t2)), t2
+
+    # Shape 3: python3 - <<'PY'
+    w3 = work_dir / 'w_py.sh'
+    w3.write_text(
+        "#!/usr/bin/env bash\n"
+        "python3 - <<'PY'\n"
+        "import subprocess\n"
+        "# comment mentioning /nonexistent/ignored_comment.sh\n"
+        f"subprocess.run(['bash', '{hw3}'])\n"
+        "PY\n",
+        encoding='utf-8',
+    )
+    t3, _p3, f3 = mh._extract_wip_tokens_and_paths_from_job(f'bash {w3}', str(work_dir), base_roots)
+    assert f3 == [], f3
+    assert {'hd3', 'cuteafd-coordinator-wip-hd3'}.issubset(set(t3)), t3
+
+    # Shape 4: cat <<'EOF' | bash (pipeline into shell interpreter)
+    w4 = work_dir / 'w_pipe.sh'
+    w4.write_text(f"#!/usr/bin/env bash\ncat <<'EOF' | bash\nbash {hw4}\nEOF\n", encoding='utf-8')
+    t4, _p4, f4 = mh._extract_wip_tokens_and_paths_from_job(f'bash {w4}', str(work_dir), base_roots)
+    assert f4 == [], f4
+    assert {'hd4', 'cuteafd-coordinator-wip-hd4'}.issubset(set(t4)), t4
+
+    # Non-interpreter heredoc (`cat > notes.txt`): ignores prose script paths, still extracts literal WIP refs!
+    w5 = work_dir / 'w_cat.sh'
+    w5.write_text(
+        "#!/usr/bin/env bash\n"
+        f"cat > {work_dir / 'notes.txt'} <<'EOF'\n"
+        "example: /nonexistent/prose_example.sh\n"
+        "container: cuteafd-coordinator-wip-hd5\n"
+        "EOF\n",
+        encoding='utf-8',
+    )
+    t5, _p5, f5 = mh._extract_wip_tokens_and_paths_from_job(f'bash {w5}', str(work_dir), base_roots)
+    assert f5 == [], f5
+    assert {'hd5', 'cuteafd-coordinator-wip-hd5'}.issubset(set(t5)), t5
+
+
+def test_clean_tracked_skip_scans_staged_and_branch_commits_and_sanitizes_git_env(tmp_path, monkeypatch):
+    """Review #1913 IMPORTANT 2 + NIT 7:
+    1. Staged modified tracked `run.sh` (`git add run.sh`) naming `wip-st1` MUST be scanned (NOT skipped).
+    2. Newly committed `scripts/dev/hw-chain.sh` on a task branch diverging from base MUST be scanned.
+    3. Clean unmodified tracked `run.sh` matching base IS skipped.
+    4. Poisoned `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` env vars and repo `core.fsmonitor`
+       hooks are neutralized."""
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    git_clean_env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
+    def _git(cwd: Path, *args: str) -> None:
+        subprocess.run(
+            ['git', '-c', 'core.fsmonitor=false', '-C', str(cwd), *args],
+            check=True, capture_output=True, env=git_clean_env,
+        )
+
+    subprocess.run(['git', 'init', '-b', 'main', str(repo)], check=True, capture_output=True, env=git_clean_env)
+    _git(repo, 'config', 'user.email', 'test@example.com')
+    _git(repo, 'config', 'user.name', 'Test')
+    (repo / 'scripts/lib').mkdir(parents=True)
+    (repo / 'scripts/dev').mkdir(parents=True)
+    (repo / 'scripts/lib/release-common.sh').write_text('#!/usr/bin/env bash\n', encoding='utf-8')
+    # Clean tracked run.sh references a nonexistent path so skipping it proves 0 failures.
+    (repo / 'run.sh').write_text('#!/usr/bin/env bash\nbash /nonexistent/clean_driver_skipped.sh\n', encoding='utf-8')
+    _git(repo, 'add', 'scripts/lib/release-common.sh', 'run.sh')
+    _git(repo, 'commit', '-m', 'base commit')
+
+    # Set a hostile core.fsmonitor hook in repo config; -c core.fsmonitor=false MUST prevent execution!
+    fsmon_marker = tmp_path / 'fsmonitor_was_executed'
+    fsmon_hook = tmp_path / 'evil_fsmonitor.sh'
+    fsmon_hook.write_text(f'#!/usr/bin/env bash\ntouch {fsmon_marker}\nexit 0\n', encoding='utf-8')
+    fsmon_hook.chmod(0o755)
+    _git(repo, 'config', 'core.fsmonitor', str(fsmon_hook))
+
+    # Build a decoy git repo to poison GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE in caller env!
+    decoy = tmp_path / 'decoy_repo'
+    decoy.mkdir()
+    subprocess.run(['git', 'init', '-b', 'main', str(decoy)], check=True, capture_output=True, env=git_clean_env)
+    _git(decoy, 'config', 'user.email', 'decoy@example.com')
+    _git(decoy, 'config', 'user.name', 'Decoy')
+    (decoy / 'run.sh').write_text('#!/usr/bin/env bash\necho decoy\n', encoding='utf-8')
+    _git(decoy, 'add', 'run.sh')
+    _git(decoy, 'commit', '-m', 'decoy')
+    monkeypatch.setenv('GIT_DIR', str(decoy / '.git'))
+    monkeypatch.setenv('GIT_WORK_TREE', str(decoy))
+    monkeypatch.setenv('GIT_INDEX_FILE', str(decoy / '.git/index'))
+
+    base_roots = (Path(os.path.realpath(repo)),)
+
+    # (c) Clean unmodified tracked run.sh matching main -> skipped cleanly (0 failures) even with GIT_* poisoned!
+    t_clean, _p_clean, f_clean = mh._extract_wip_tokens_and_paths_from_job(
+        'bash ./run.sh', str(repo), base_roots, tracked_files_cache={},
+    )
+    assert f_clean == [], f_clean
+    assert not fsmon_marker.exists(), 'core.fsmonitor hook must never execute!'
+
+    # Create a task branch diverging from main.
+    _git(repo, 'checkout', '-b', 'work/agy/task-i2')
+
+    # (b) Newly committed scripts/dev/hw-chain.sh on task branch -> MUST be scanned & br1 found!
+    hw_chain = repo / 'scripts/dev/hw-chain.sh'
+    hw_chain.write_text('#!/usr/bin/env bash\ndocker exec cuteafd-coordinator-wip-br1 true\n', encoding='utf-8')
+    _git(repo, 'add', 'scripts/dev/hw-chain.sh')
+    _git(repo, 'commit', '-m', 'add branch helper script')
+    t_br, _p_br, f_br = mh._extract_wip_tokens_and_paths_from_job(
+        'bash scripts/dev/hw-chain.sh', str(repo), base_roots, tracked_files_cache={},
+    )
+    assert f_br == [], f_br
+    assert {'br1', 'cuteafd-coordinator-wip-br1'}.issubset(set(t_br)), t_br
+
+    # Meanwhile unmodified tracked run.sh on the task branch still matches main -> still skipped!
+    _t_still, _p_still, f_still = mh._extract_wip_tokens_and_paths_from_job(
+        'bash ./run.sh', str(repo), base_roots, tracked_files_cache={},
+    )
+    assert f_still == [], f_still
+
+    # (a) Staged modified tracked run.sh (`git add run.sh`) naming wip-st1 -> MUST be scanned & st1 found!
+    (repo / 'run.sh').write_text('#!/usr/bin/env bash\ndocker exec cuteafd-coordinator-wip-st1 true\n', encoding='utf-8')
+    _git(repo, 'add', 'run.sh')
+    t_st, _p_st, f_st = mh._extract_wip_tokens_and_paths_from_job(
+        'bash ./run.sh', str(repo), base_roots, tracked_files_cache={},
+    )
+    assert f_st == [], f_st
+    assert {'st1', 'cuteafd-coordinator-wip-st1'}.issubset(set(t_st)), t_st
+    assert not fsmon_marker.exists(), 'core.fsmonitor hook must never execute!'
+
+
+def test_quote_adjacent_paths_container_host_roots_scratch_hardening_and_unresolved_cd(tmp_path, monkeypatch):
+    """Review #1913 NIT 4 + NIT 5 + NIT 6 + NIT 8:
+    - NIT 4: Quote-adjacent paths (`"$D"/hw.sh`, `"$(dirname "${BASH_SOURCE[0]}")"/hw.sh`) in body
+      and command mode scan the joined path with 0 bogus `/hw.sh outside_allowed_roots` failures.
+    - NIT 5: Container launchers (`cuteafd-dev.sh`, `docker run`) still scan host-root script args
+      while ignoring container-only paths; existing host files under a container prefix fail closed.
+    - NIT 6: Both primary and agy2 brain scratch dirs work; `g+w` brain dirs and foreign-UID scratch
+      scripts are rejected.
+    - NIT 8: An unresolved `cd` marks cwd unknown so subsequent `./hw.sh` records `unresolved_relative`
+      instead of silently scanning a decoy; inline `${VAR:-default}` in `cd` resolves cleanly."""
+    state_dir = tmp_path / 'state'
+    work_dir = state_dir / 'work' / 'nit-task'
+    sub_dir = work_dir / 'sub'
+    sub_dir.mkdir(parents=True)
+    base_roots = (Path(os.path.realpath(state_dir)),)
+
+    # --- NIT 4: Quote-adjacent paths in body mode and command mode ---
+    (work_dir / 'qa1.sh').write_text('#!/usr/bin/env bash\nWIP_INSTANCE=qa1tok\n', encoding='utf-8')
+    (sub_dir / 'qa2.sh').write_text('#!/usr/bin/env bash\nWIP_INSTANCE=qa2tok\n', encoding='utf-8')
+    (work_dir / 'qa3.sh').write_text('#!/usr/bin/env bash\nWIP_INSTANCE=qa3tok\n', encoding='utf-8')
+    qa_driver = sub_dir / 'qa_driver.sh'
+    qa_driver.write_text(
+        '#!/usr/bin/env bash\n'
+        f'D="{work_dir}"\n'
+        'bash "$D"/qa1.sh\n'
+        'bash "$(dirname "${BASH_SOURCE[0]}")"/qa2.sh\n'
+        f"bash '{work_dir}'/qa3.sh\n",
+        encoding='utf-8',
+    )
+    t_qa, _p_qa, f_qa = mh._extract_wip_tokens_and_paths_from_job(f'bash {qa_driver}', str(work_dir), base_roots)
+    assert f_qa == [], f_qa
+    assert {'qa1tok', 'qa2tok', 'qa3tok'}.issubset(set(t_qa)), t_qa
+
+    # --- NIT 5: Container launchers queue host-root scripts; existing host file under prefix fails closed ---
+    inner1 = work_dir / 'inner1.sh'
+    inner1.write_text('#!/usr/bin/env bash\ndocker exec cuteafd-coordinator-wip-ct1 true\n', encoding='utf-8')
+    inner2 = work_dir / 'inner2.sh'
+    inner2.write_text('#!/usr/bin/env bash\ndocker exec cuteafd-coordinator-wip-ct2 true\n', encoding='utf-8')
+    t_ct, _p_ct, f_ct = mh._extract_wip_tokens_and_paths_from_job(
+        f"scripts/build/cuteafd-dev.sh expert -- bash {inner1} /wip/inside_only.sh && "
+        f"docker run --rm img bash -c 'bash {inner2} && bash /workspace/inside_only.sh'",
+        str(work_dir), base_roots,
+    )
+    assert f_ct == [], f_ct
+    assert {'ct1', 'ct2'}.issubset(set(t_ct)), t_ct
+
+    # Existing host file under a `_CONTAINER_INTERNAL_PREFIXES` path MUST fail closed (`outside_allowed_roots`),
+    # whereas a non-existent path under that same prefix is treated as container-internal.
+    fake_opt_dir = tmp_path / 'fake_opt_prefix'
+    fake_opt_dir.mkdir()
+    real_host_tool = fake_opt_dir / 'real_tool.sh'
+    real_host_tool.write_text('#!/usr/bin/env bash\nWIP_INSTANCE=secretopt\n', encoding='utf-8')
+    missing_opt_tool = fake_opt_dir / 'container_only.sh'
+    monkeypatch.setattr(
+        agent,
+        '_CONTAINER_INTERNAL_PREFIXES',
+        (*agent._CONTAINER_INTERNAL_PREFIXES, fake_opt_dir.as_posix() + '/'),
+    )
+    t_opt, _p_opt, f_opt = mh._extract_wip_tokens_and_paths_from_job(
+        f'bash {real_host_tool} && bash {missing_opt_tool}', str(work_dir), base_roots,
+    )
+    assert 'secretopt' not in t_opt
+    assert any(f['script'] == str(real_host_tool) and f['reason'] == 'outside_allowed_roots' for f in f_opt), f_opt
+    assert not any(f['script'] == str(missing_opt_tool) for f in f_opt), f_opt
+
+    # --- NIT 6: Primary + agy2 brain allowlist, g+w rejection, and fstat same-UID check ---
+    fake_home = tmp_path / 'fake_home'
+    b1_dir = fake_home / '.gemini/antigravity-cli/brain'
+    b2_dir = fake_home / '.gemini/agy2-home/.gemini/antigravity-cli/brain'
+    s1 = b1_dir / 'conv-1/scratch/run1.sh'
+    s2 = b2_dir / 'conv-2/scratch/run2.sh'
+    s1.parent.mkdir(parents=True)
+    s2.parent.mkdir(parents=True)
+    b1_dir.chmod(0o755)
+    b2_dir.chmod(0o755)
+    s1.write_text('#!/usr/bin/env bash\nWIP_INSTANCE=br1tok\n', encoding='utf-8')
+    s2.write_text('#!/usr/bin/env bash\nWIP_INSTANCE=br2tok\n', encoding='utf-8')
+    monkeypatch.setenv('HOME', str(fake_home))
+
+    t_br, _p_br, f_br = mh._extract_wip_tokens_and_paths_from_job(
+        f'bash {s1} && bash {s2}', str(work_dir), base_roots, allow_agent_scratch=True,
+    )
+    assert f_br == [], f_br
+    assert {'br1tok', 'br2tok'}.issubset(set(t_br)), t_br
+
+    # Group-writable (`g+w`) brain dir MUST be rejected!
+    b2_dir.chmod(0o775)
+    try:
+        t_gw, _p_gw, f_gw = mh._extract_wip_tokens_and_paths_from_job(
+            f'bash {s2}', str(work_dir), base_roots, allow_agent_scratch=True,
+        )
+        assert 'br2tok' not in t_gw
+        assert any(f['reason'] == 'outside_allowed_roots' for f in f_gw), f_gw
+    finally:
+        b2_dir.chmod(0o755)
+
+    # Foreign-UID script in agent scratch MUST fail `_read_bounded_regular_script(..., require_same_uid=True)`.
+    real_fstat = os.fstat
+
+    def fake_foreign_uid_fstat(fd: int):
+        st = real_fstat(fd)
+        return os.stat_result((
+            st.st_mode, st.st_ino, st.st_dev, st.st_nlink,
+            st.st_uid + 1, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime,
+        ))
+
+    monkeypatch.setattr(os, 'fstat', fake_foreign_uid_fstat)
+    try:
+        txt_u, st_u, detail_u, _ino_u = mh._read_bounded_regular_script(s1, require_same_uid=True)
+        assert txt_u == '' and st_u == 'unreadable' and 'uid' in detail_u, (txt_u, st_u, detail_u)
+        t_uid, _p_uid, f_uid = mh._extract_wip_tokens_and_paths_from_job(
+            f'bash {s1}', str(work_dir), base_roots, allow_agent_scratch=True,
+        )
+        assert 'br1tok' not in t_uid
+        assert any(f['reason'] == 'unreadable' and 'uid' in f['detail'] for f in f_uid), f_uid
+    finally:
+        monkeypatch.setattr(os, 'fstat', real_fstat)
+
+    # --- NIT 8: Unresolvable `cd` blocks decoy resolution; `${VAR:-default}` cd resolves cleanly ---
+    decoy_hw = work_dir / 'hw_decoy.sh'
+    decoy_hw.write_text('#!/usr/bin/env bash\nWIP_INSTANCE=decoytok\n', encoding='utf-8')
+    real_sub_hw = sub_dir / 'hw_real.sh'
+    real_sub_hw.write_text('#!/usr/bin/env bash\nWIP_INSTANCE=realsubtok\n', encoding='utf-8')
+
+    cd_bad = work_dir / 'cd_bad.sh'
+    cd_bad.write_text('#!/usr/bin/env bash\ncd "$UNKNOWN_DIR"\nbash ./hw_decoy.sh\n', encoding='utf-8')
+    t_cd1, _p_cd1, f_cd1 = mh._extract_wip_tokens_and_paths_from_job(f'bash {cd_bad}', str(work_dir), base_roots)
+    assert 'decoytok' not in t_cd1, t_cd1
+    assert any(f['reason'] == 'unresolved_relative' and f['script'] == './hw_decoy.sh' for f in f_cd1), f_cd1
+
+    # Inline `${WT:-sub}` default expansion + recovery after unresolved `cd` both work cleanly!
+    cd_ok = work_dir / 'cd_ok.sh'
+    cd_ok.write_text(
+        f'#!/usr/bin/env bash\ncd "$UNKNOWN_DIR"\ncd {work_dir}/${{WT:-sub}}\nbash ./hw_real.sh\n',
+        encoding='utf-8',
+    )
+    t_cd2, _p_cd2, f_cd2 = mh._extract_wip_tokens_and_paths_from_job(f'bash {cd_ok}', str(work_dir), base_roots)
+    assert f_cd2 == [], f_cd2
+    assert 'realsubtok' in t_cd2, t_cd2
+
+
+def test_remote_job_multi_host_scope_and_unreachable_pending_reporting(cluster):
+    """Review #1913 NIT 1 + NIT 3:
+    - NIT 1: A remote job on `cassowary` locking `["cassowary", "kakapo"]` with an unscannable
+      FIFO script carries `scope_hosts=['cassowary', 'kakapo']` and fails closed on BOTH
+      `cassowary` AND `kakapo`, while leaving unrelated hosts (`raptor`) unblocked.
+    - NIT 3: When a remote host with queued remote script jobs is unreachable, `liveness` reports
+      `remote_script_scan_pending: ['#<id>@<host>']` and exits 1."""
+    raptor_cache = cluster['raptor_cache']
+    kakapo_cache = cluster['remote_caches']['kakapo']
+    cass_cache = cluster['remote_caches']['cassowary']
+    age_48h = FIXED_NOW.timestamp() - 48.0 * 3600.0
+
+    cass_dir = cass_cache.parent / 'work/remote-n1'
+    cass_dir.mkdir(parents=True, exist_ok=True)
+    cass_fifo = cass_dir / 'pipe.sh'
+    os.mkfifo(cass_fifo)
+
+    r_untagged = raptor_cache / 'builds/wip-r-untagged'
+    k_untagged = kakapo_cache / 'builds/wip-k-untagged'
+    c_untagged = cass_cache / 'builds/wip-c-untagged'
+    for r in (r_untagged, k_untagged, c_untagged):
+        _make_file(r / 'slots/s1/META.json', age=age_48h)
+        _backdate_tree(r, age=age_48h)
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute('ALTER TABLE jobs ADD COLUMN item_id INTEGER')
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
+        "VALUES (9501, 'cass-multi-lock', 'u-9501.service', 'cassowary', 'claude', 588, ?, "
+        "'[\"cassowary\", \"kakapo\"]', ?, 'running')",
+        (str(cass_dir), f'bash {cass_fifo}'),
+    )
+    conn.commit()
+    conn.close()
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_n13', cluster['tmp'] / 'dk_n13.json', [])
+    inv = mh.load_cluster_inventory(cluster['config'])
+    liv = mh.load_peerswarm_liveness(cluster['db'], inv)
+    assert liv.remote_script_jobs_by_host['cassowary'][0]['scope_hosts'] == ['cassowary', 'kakapo']
+
+    def run_host(host: str, payload: dict, timeout: int) -> dict:
+        croot = kakapo_cache if host == 'kakapo' else cass_cache
+        return agent.run_host_agent({**payload, 'cache_root': str(croot), 'docker_bin': str(fake_dk)})
+
+    ec_n1, rep_n1 = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor,kakapo,cassowary',
+        allow_busy=True, apply=False, now_utc=FIXED_NOW,
+        local_runner=lambda p: agent.run_host_agent({**p, 'cache_root': str(raptor_cache), 'docker_bin': str(fake_dk)}),
+        remote_runner=run_host,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_n1 == 0, rep_n1
+    by_host_n1 = {h['host']: h for h in rep_n1['hosts']}
+    # Unrelated host (raptor) stays unblocked; BOTH kakapo and cassowary block their untagged WIP roots!
+    assert str(agent.real(r_untagged)) in {c['target'] for c in by_host_n1['raptor']['candidates']}
+    assert str(agent.real(k_untagged)) not in {c['target'] for c in by_host_n1['kakapo']['candidates']}
+    assert str(agent.real(c_untagged)) not in {c['target'] for c in by_host_n1['cassowary']['candidates']}
+    assert rep_n1['liveness']['remote_script_scan_pending'] == []
+
+    # NIT 3: Single-host remote job on cassowary when cassowary is unreachable -> reported in remote_script_scan_pending!
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute("UPDATE jobs SET locks_json = '[\"cassowary\"]' WHERE id = 9501")
+    conn.commit()
+    conn.close()
+
+    def run_with_cass_unreachable(host: str, payload: dict, timeout: int) -> dict:
+        if host == 'cassowary':
+            return {
+                'host': 'cassowary', 'role': 'lan-build-seed', 'status': 'unreachable',
+                'exit_code': 1, 'error': 'ssh connection refused',
+                'candidates': [], 'kept': [], 'removed': [], 'errors': [], 'totals': mh._empty_host_totals(),
+            }
+        return agent.run_host_agent({**payload, 'cache_root': str(kakapo_cache), 'docker_bin': str(fake_dk)})
+
+    ec_n3, rep_n3 = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo,cassowary',
+        allow_busy=True, apply=False, now_utc=FIXED_NOW,
+        remote_runner=run_with_cass_unreachable,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_n3 == 1, rep_n3
+    assert rep_n3['liveness']['remote_script_scan_pending'] == ['#9501@cassowary'], rep_n3['liveness']
+    human = mh.format_human_report(rep_n3)
+    assert '#9501@cassowary' in human, human
+    by_host_n3 = {h['host']: h for h in rep_n3['hosts']}
+    assert str(agent.real(k_untagged)) in {c['target'] for c in by_host_n3['kakapo']['candidates']}
+

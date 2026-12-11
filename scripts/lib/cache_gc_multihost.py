@@ -747,10 +747,13 @@ _wip_liveness_block_entries = host_agent._wip_liveness_block_entries
 def _read_bounded_regular_script(
     path: Path,
     max_bytes: int | None = None,
+    *,
+    require_same_uid: bool = False,
 ) -> tuple[str, str, str, tuple[int, int] | None]:
     return host_agent._read_bounded_regular_script(
         path,
         max_bytes=_JOB_SCRIPT_MAX_BYTES if max_bytes is None else max_bytes,
+        require_same_uid=require_same_uid,
     )
 
 
@@ -871,7 +874,7 @@ def load_peerswarm_liveness(
                 liveness.active_refs_by_host.setdefault(h, []).append(ref)
 
         seen_scan_failures: set[tuple] = set()
-        seen_remote_script_jobs: set[tuple[str, int | None, str]] = set()
+        remote_script_jobs_by_key: dict[tuple[str, int | None, str], dict] = {}
         tracked_files_cache: dict[Path, frozenset[str] | None] = {}
 
         def record_liveness_scan_failures(
@@ -917,23 +920,29 @@ def load_peerswarm_liveness(
             workdir: str,
             command: str,
             ticket_seq: int | None = None,
+            scope_hosts: list[str] | None = None,
         ) -> None:
             if not command:
                 return
+            norm_scope = sorted({target_host, *(h for h in (scope_hosts or ()) if h)})
             rkey = (target_host, job_id, command)
-            if rkey in seen_remote_script_jobs:
+            existing = remote_script_jobs_by_key.get(rkey)
+            if existing is not None:
+                existing['scope_hosts'] = sorted(set(existing.get('scope_hosts') or ()) | set(norm_scope))
                 return
-            seen_remote_script_jobs.add(rkey)
-            liveness.remote_script_jobs_by_host.setdefault(target_host, []).append({
+            entry = {
                 'source': source,
                 'job_id': job_id,
                 'job_name': job_name,
                 'item_id': item_id,
                 'host': target_host,
+                'scope_hosts': norm_scope,
                 'workdir': workdir,
                 'command': command,
                 'ticket_seq': ticket_seq,
-            })
+            }
+            remote_script_jobs_by_key[rkey] = entry
+            liveness.remote_script_jobs_by_host.setdefault(target_host, []).append(entry)
 
         # 1. Active jobs (running / staging / dispatching / queued) + lookup map for fenced tickets
         #    and same-item_id prior slot build linkage.
@@ -1015,6 +1024,7 @@ def load_peerswarm_liveness(
             if is_remote_host_job:
                 # [B1] Remote-only scripts live on `jhost`, NOT on the coordinator. Delegate scanning
                 # to `jhost`'s own host agent instead of falsely blocking unrelated hosts!
+                # [N1] Carry the full host list and keep coordinator-side failures for any extra locked hosts.
                 enqueue_remote_script_job(
                     jhost,
                     source=f'#{jid}',
@@ -1023,7 +1033,19 @@ def load_peerswarm_liveness(
                     item_id=jitem_id,
                     workdir=jworkdir,
                     command=jcmd,
+                    scope_hosts=hosts,
                 )
+                extra_hosts = [h for h in hosts if h != jhost]
+                if extra_hosts and script_failures:
+                    record_liveness_scan_failures(
+                        script_failures,
+                        source=f'#{jid}',
+                        job_id=jid,
+                        job_name=jname,
+                        item_id=jitem_id,
+                        host=jhost,
+                        scope_hosts=extra_hosts,
+                    )
             elif script_failures:
                 scope_hosts = sorted(set(remote_driver_targets)) if remote_driver_targets is not None else None
                 record_liveness_scan_failures(
@@ -1192,6 +1214,7 @@ def load_peerswarm_liveness(
             )
             if ticket_remote_host is not None:
                 # [B1] Remote job/ticket scripts are scanned on `ticket_remote_host`, not on coordinator.
+                ticket_scope_hosts = sorted({ticket_remote_host, *hosts})
                 if first_linked is None or first_linked['status'] in ('running', 'staging', 'dispatching', 'queued'):
                     enqueue_remote_script_job(
                         ticket_remote_host,
@@ -1202,7 +1225,20 @@ def load_peerswarm_liveness(
                         workdir=ticket_workdir,
                         command=first_linked['command'] if first_linked else remote_exec_inner,
                         ticket_seq=seq,
+                        scope_hosts=ticket_scope_hosts,
                     )
+                    extra_ticket_hosts = [h for h in ticket_scope_hosts if h != ticket_remote_host]
+                    if extra_ticket_hosts and t_script_failures:
+                        record_liveness_scan_failures(
+                            t_script_failures,
+                            source=f"#{first_linked['id']}" if first_linked else f'lease#{seq}',
+                            job_id=first_linked['id'] if first_linked else None,
+                            job_name=first_linked['name'] if first_linked else task,
+                            item_id=ticket_item_id,
+                            host=ticket_remote_host,
+                            scope_hosts=extra_ticket_hosts,
+                            ticket_seq=seq,
+                        )
             elif t_script_failures:
                 record_liveness_scan_failures(
                     t_script_failures,
@@ -1232,6 +1268,7 @@ def load_peerswarm_liveness(
                     )
                     if linked['status'] in ('running', 'staging', 'dispatching', 'queued'):
                         if linked['host'] != inventory.coordinator_host:
+                            linked_scope_hosts = sorted({linked['host'], *hosts})
                             enqueue_remote_script_job(
                                 linked['host'],
                                 source=f"#{linked['id']}",
@@ -1241,7 +1278,20 @@ def load_peerswarm_liveness(
                                 workdir=linked['workdir'],
                                 command=linked['command'],
                                 ticket_seq=seq,
+                                scope_hosts=linked_scope_hosts,
                             )
+                            extra_linked_hosts = [h for h in linked_scope_hosts if h != linked['host']]
+                            if extra_linked_hosts and l_failures:
+                                record_liveness_scan_failures(
+                                    l_failures,
+                                    source=f"#{linked['id']}",
+                                    job_id=linked['id'],
+                                    job_name=linked['name'],
+                                    item_id=linked.get('item_id'),
+                                    host=linked['host'],
+                                    scope_hosts=extra_linked_hosts,
+                                    ticket_seq=seq,
+                                )
                         elif l_failures:
                             record_liveness_scan_failures(
                                 l_failures,
@@ -2839,6 +2889,11 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
             )
         if len(scan_failures) > 12:
             lines.append(f"  ... and {len(scan_failures) - 12} more script scan failures")
+    pending_remote = liveness_info.get('remote_script_scan_pending') or []
+    if pending_remote:
+        lines.append(
+            f"NOTE: remote script scan pending on unreachable/error host(s): {', '.join(pending_remote)}"
+        )
 
     for h in report['hosts']:
         t = h.get('totals') or _empty_host_totals()
@@ -3209,6 +3264,8 @@ def run_multihost_gc(
     observed_scan_failures_lock = threading.Lock()
     observed_scan_failures: list[dict] = []
     observed_scan_failure_keys: set[tuple] = set()
+    observed_remote_jobs_by_host: dict[str, list[dict]] = {}
+    observed_remote_job_keys: set[tuple[str, str]] = set()
 
     def _record_observed_scan_failure_list(failures: list[dict]) -> None:
         if not failures:
@@ -3230,6 +3287,15 @@ def run_multihost_gc(
 
     def _record_observed_scan_failures(liv: PeerswarmLiveness) -> None:
         _record_observed_scan_failure_list(liv.script_scan_failures)
+        if liv.remote_script_jobs_by_host:
+            with observed_scan_failures_lock:
+                for rhost, rjobs in liv.remote_script_jobs_by_host.items():
+                    for rj in rjobs:
+                        src = str(rj.get('source') or 'remote_job')
+                        rk = (rhost, src)
+                        if rk not in observed_remote_job_keys:
+                            observed_remote_job_keys.add(rk)
+                            observed_remote_jobs_by_host.setdefault(rhost, []).append(dict(rj))
 
     _record_observed_scan_failures(liveness)
     if liveness.script_scan_failures:
@@ -3784,6 +3850,19 @@ def run_multihost_gc(
             if installed_sigterm and prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
 
+    remote_script_scan_pending: list[str] = []
+    seen_pending_remote: set[str] = set()
+    for h_res in host_results:
+        h_name = str(h_res.get('host') or '')
+        if h_res.get('status') not in ('unreachable', 'error', 'apply_timeout_deletions_unknown'):
+            continue
+        for rj in observed_remote_jobs_by_host.get(h_name, ()):
+            src = str(rj.get('source') or 'remote_job')
+            entry = f'{src}@{h_name}'
+            if entry not in seen_pending_remote:
+                seen_pending_remote.add(entry)
+                remote_script_scan_pending.append(entry)
+
     return _finalize_report(
         host_results,
         coordinator_pins_active=len(coordinator_pins_payload),
@@ -3794,5 +3873,6 @@ def run_multihost_gc(
             'exclusive_hosts': sorted(liveness.exclusive_hosts.keys()),
             'script_scan_failures': observed_scan_failures,
             'wip_slot_removal_blocked': bool(observed_scan_failures),
+            'remote_script_scan_pending': remote_script_scan_pending,
         },
     )
