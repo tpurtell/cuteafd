@@ -1215,7 +1215,7 @@ def _validate_wire_free_capture_journal(manifest, policy, renderer, precommit, c
                 "deviation_manifest_sha256":digest(manifest),"complete":True,"rows":expected_rows,
                 "accounted":[sum(r["accounted"][i] for r in records) for i in range(3)],"halt":None}
     if (capture!=expected or any(actual>cap for actual,cap in zip(expected["accounted"],
-            (policy["max_total_prompt_tokens"],policy["max_total_completion_tokens"],policy["max_total_microusd"]))):
+            (policy["max_total_prompt_tokens"],policy["max_total_completion_tokens"],policy["max_total_microusd"])))):
         raise ValueError("wire-free actual complete capture accounting journal differs")
 
 
