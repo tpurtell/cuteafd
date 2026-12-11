@@ -114,6 +114,18 @@ impl EngramWave {
         histories: &mut [&mut EngramHistory],
         accepted: &[usize],
     ) -> Result<()> {
+        // Cancel on every exit, including a failed validation or commit: a
+        // wave that keeps a Ready lease after an error holds its staging slot
+        // until the caller drops it.
+        let result = self.commit_inner(histories, accepted);
+        self.cancel();
+        result
+    }
+    fn commit_inner(
+        &self,
+        histories: &mut [&mut EngramHistory],
+        accepted: &[usize],
+    ) -> Result<()> {
         self.validate_commit(
             &histories.iter().map(|h| &**h).collect::<Vec<_>>(),
             accepted,
@@ -122,7 +134,6 @@ impl EngramWave {
         for ((history, batch), &count) in histories.iter_mut().zip(&self.batches).zip(accepted) {
             history.commit(batch, count)?;
         }
-        self.cancel();
         Ok(())
     }
 }
@@ -1033,6 +1044,24 @@ mod wait_tests {
             assert!(!table.cache().is_thp());
             assert!(Arc::ptr_eq(table.spark_reader().unwrap().cache(), table.cache()));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_commit_cancels_the_wave_and_releases_its_leases() -> Result<()> {
+        let table = table_fixture(&[])?;
+        let gatherer = Arc::new(EngramGatherer::new(1, 1, crate::EngramBatchStaging::storage_bytes(1)?)?);
+        let mut history = EngramHistory::new(2)?;
+        let batch = Arc::new(history.prepare(0, &[Some(11)], 1)?);
+        let mut wave = wave_fixture(table, gatherer, batch);
+        // A foreign history fails the pre-commit validation. The wave must
+        // still cancel: otherwise a Ready lease stays held until the caller
+        // drops the wave, and the staging slot is not returned.
+        let mut foreign = EngramHistory::new(2)?;
+        let error = wave.commit(&mut [&mut foreign], &[1]).err()
+            .context("a foreign history was accepted")?;
+        assert!(error.to_string().contains("stale or foreign engram batch"));
+        assert!(wave.finished, "a failed commit must cancel the wave and release its leases");
         Ok(())
     }
 }
