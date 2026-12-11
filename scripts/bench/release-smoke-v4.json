@@ -294,31 +294,6 @@
       }
     },
     {
-      "name": "glm53f-nvfp4-min",
-      "family": "glm5_flash",
-      "config": "examples/configs/glm53-flash-nvfp4-min.config",
-      "gpus": [
-        1
-      ],
-      "sparks": [
-        "REPLACE-ME-spark-0",
-        "REPLACE-ME-spark-1"
-      ],
-      "set": {
-        "RTX_GPUS": "1",
-        "COORDINATOR_GPUS": "1",
-        "SPARK_COUNT": "2",
-        "ADDR": "0.0.0.0:8806",
-        "EXPERT_PORT": "20020",
-        "SPARK_0_HOST": "REPLACE-ME-spark-0",
-        "SPARK_0_LANE_A": "192.0.2.1",
-        "SPARK_1_HOST": "REPLACE-ME-spark-1",
-        "SPARK_1_LANE_A": "192.0.2.2",
-        "SPECULATOR": "dflash2",
-        "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:REPLACE-ME-v4-rc"
-      }
-    },
-    {
       "name": "mimo26-flash-min",
       "family": "mimo_v2",
       "config": "examples/configs/mimo-v26-flash-mxfp4-min.config",
@@ -397,37 +372,6 @@
         "EXPERT_PORT": "20100",
         "EXPERT_BACKEND": "local",
         "SPECULATOR": "mtp"
-      }
-    },
-    {
-      "name": "glm53-nvfp4-min",
-      "family": "glm5",
-      "config": "examples/configs/glm53-nvfp4-min.config",
-      "gpus": [
-        1
-      ],
-      "sparks": [
-        "REPLACE-ME-spark-0",
-        "REPLACE-ME-spark-1",
-        "REPLACE-ME-spark-2",
-        "REPLACE-ME-spark-3"
-      ],
-      "set": {
-        "RTX_GPUS": "1",
-        "COORDINATOR_GPUS": "1",
-        "SPARK_COUNT": "4",
-        "ADDR": "0.0.0.0:8812",
-        "EXPERT_PORT": "20140",
-        "SPARK_0_HOST": "REPLACE-ME-spark-0",
-        "SPARK_0_LANE_A": "192.0.2.1",
-        "SPARK_1_HOST": "REPLACE-ME-spark-1",
-        "SPARK_1_LANE_A": "192.0.2.2",
-        "SPARK_2_HOST": "REPLACE-ME-spark-2",
-        "SPARK_2_LANE_A": "192.0.2.3",
-        "SPARK_3_HOST": "REPLACE-ME-spark-3",
-        "SPARK_3_LANE_A": "192.0.2.4",
-        "SPECULATOR": "dflash2",
-        "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:REPLACE-ME-v4-rc"
       }
     },
     {
@@ -533,43 +477,6 @@
         "SPARK_1_HOST": "REPLACE-ME-spark-1",
         "SPARK_1_LANE_A": "192.0.2.2",
         "SPECULATOR": "dspark",
-        "GPU_MEMORY_CAP": "31.8GiB",
-        "EXPERT_BACKEND": "spark",
-        "BENCH_HARDWARE_CLASS": "5090",
-        "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:REPLACE-ME-v4-rc"
-      },
-      "precheck": {
-        "argv": [
-          "sh",
-          "-c",
-          "nvidia-smi --query-gpu=name --format=csv,noheader --id=0 | grep -q 'RTX 5090'"
-        ],
-        "timeout_s": 30,
-        "required": true
-      }
-    },
-    {
-      "name": "glm53f-nvfp4-5090",
-      "family": "glm5_flash",
-      "config": "examples/configs/glm53-flash-nvfp4-min.config",
-      "gpus": [
-        0
-      ],
-      "sparks": [
-        "REPLACE-ME-spark-0",
-        "REPLACE-ME-spark-1"
-      ],
-      "set": {
-        "RTX_GPUS": "1",
-        "COORDINATOR_GPUS": "0",
-        "SPARK_COUNT": "2",
-        "ADDR": "0.0.0.0:8837",
-        "EXPERT_PORT": "19937",
-        "SPARK_0_HOST": "REPLACE-ME-spark-0",
-        "SPARK_0_LANE_A": "192.0.2.1",
-        "SPARK_1_HOST": "REPLACE-ME-spark-1",
-        "SPARK_1_LANE_A": "192.0.2.2",
-        "SPECULATOR": "dflash2",
         "GPU_MEMORY_CAP": "31.8GiB",
         "EXPERT_BACKEND": "spark",
         "BENCH_HARDWARE_CLASS": "5090",
@@ -809,40 +716,6 @@
         "SPARK_5_HOST": "REPLACE-ME-spark-5",
         "SPARK_5_LANE_A": "192.0.2.6",
         "SPARK_5_LANE_B": "198.51.100.6",
-        "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:REPLACE-ME-v4-rc"
-      }
-    },
-    {
-      "name": "step5-nvfp4-min",
-      "family": "step5",
-      "config": "examples/configs/step5-nvfp4-min.config",
-      "gpus": [
-        1
-      ],
-      "sparks": [
-        "REPLACE-ME-spark-0",
-        "REPLACE-ME-spark-1",
-        "REPLACE-ME-spark-2",
-        "REPLACE-ME-spark-3"
-      ],
-      "set": {
-        "ADDR": "0.0.0.0:8825",
-        "EXPERT_PORT": "20400",
-        "COORDINATOR_GPUS": "1",
-        "RTX_GPUS": "1",
-        "SPARK_COUNT": "4",
-        "SPARK_0_HOST": "REPLACE-ME-spark-0",
-        "SPARK_0_LANE_A": "192.0.2.1",
-        "SPARK_0_LANE_B": "198.51.100.1",
-        "SPARK_1_HOST": "REPLACE-ME-spark-1",
-        "SPARK_1_LANE_A": "192.0.2.2",
-        "SPARK_1_LANE_B": "198.51.100.2",
-        "SPARK_2_HOST": "REPLACE-ME-spark-2",
-        "SPARK_2_LANE_A": "192.0.2.3",
-        "SPARK_2_LANE_B": "198.51.100.3",
-        "SPARK_3_HOST": "REPLACE-ME-spark-3",
-        "SPARK_3_LANE_A": "192.0.2.4",
-        "SPARK_3_LANE_B": "198.51.100.4",
         "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:REPLACE-ME-v4-rc"
       }
     },

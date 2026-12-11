@@ -33,10 +33,9 @@ a top-8 sigmoid router, and a DFlash2 draft speculator.
 placeholder Spark hosts and addresses): MC original
 [min](../../examples/configs/glm53-exl3-k4-mc-min.config) ·
 [max](../../examples/configs/glm53-exl3-k4-mc-max.config).
-NVFP4 [min](../../examples/configs/glm53-nvfp4-min.config) ·
-[max](../../examples/configs/glm53-nvfp4-max.config) remains supported.
-The standalone EXL3 K4-v1 and K4-Core-K6 recipes were deleted with their
-checkpoints (#637); `CORE_VIEW=k6-compact` on the MC configs gives the K6 core.
+NVFP4 still loads, but its retired-card recipes were deleted with the
+standalone EXL3 K4-v1 and K4-Core-K6 ones once their checkpoints left our store
+(#637); `CORE_VIEW=k6-compact` on the MC configs gives the K6 core.
 
 For checkpoints with a supported bundled vision tower, `VISION=auto` admits it
 when the KV pool still meets `KV_MIN_TOKENS`.
