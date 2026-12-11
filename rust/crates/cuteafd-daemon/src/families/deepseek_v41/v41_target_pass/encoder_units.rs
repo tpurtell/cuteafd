@@ -644,6 +644,17 @@ mod tests {
             assert!(!inner.contains("drain_chain()"), "{name}: final unit drain must not stall unchecked");
         }
 
+        let pass_source = include_str!("../v41_target_pass.rs").split("#[cfg(test)]\nmod tests {").next().unwrap();
+        let helper = pass_source.split("pub(super) fn drain_checked_or_release(").nth(1)
+            .expect("v41_target_pass must define drain_checked_or_release")
+            .split("pub(crate) fn set_device_order(").next().unwrap();
+        assert!(
+            helper.contains("drain_or_release(")
+                && helper.contains("self.drain_chain_checked()")
+                && helper.contains("self.drain_chain()"),
+            "drain_checked_or_release must preserve checked + unconditional fallback drain:\n{helper}"
+        );
+
         for (name, source, split_at) in [
             ("one RTX target_pass", include_str!("../v41_target_pass.rs"), "#[cfg(test)]\nmod tests {"),
             ("distributed target_pass", include_str!("distributed.rs"), "#[cfg(test)]\n#[path = \"distributed_tests.rs\"]"),

@@ -197,8 +197,8 @@ impl<'a, R> Pass<'a, R> {
 
     /// Drains a pass checking Spark health; on failure, releases this link's
     /// queued Spark waits and finishes an unconditional drain so no live GPU
-    /// work outlives the pass, always preserving the original error (attaching
-    /// any second drain failure as context rather than replacing it).
+    /// work outlives the pass, preserving the original error (and logging any
+    /// second drain failure separately rather than replacing it).
     pub(super) fn drain_checked_or_release(&self, release_waits: impl FnOnce()) -> Result<()> {
         drain_or_release(|| self.drain_chain_checked(), release_waits, || self.drain_chain())
     }
@@ -860,10 +860,10 @@ fn drain_or_release(
                     drain_error = %format!("{drain_err:#}"),
                     "unconditional pass drain also failed after releasing Spark waits"
                 );
-                Err(error.context(format!("unconditional drain also failed: {drain_err:#}")))
-            } else {
-                Err(error)
             }
+            // Keep the original error's top-level Display and downcast chain; the
+            // fallback drain failure is already logged above.
+            Err(error)
         }
     }
 }
@@ -1048,7 +1048,8 @@ mod tests {
         assert_eq!(*events.borrow(), vec!["checked", "release", "unconditional"]);
         assert_eq!(err.downcast_ref::<RootFault>().map(|e| e.0), Some("Spark rank 3 TCP closed"));
 
-        // 3. Checked failure + failing unconditional drain still releases first and preserves BOTH errors.
+        // 3. Checked failure + failing unconditional drain still releases first and preserves
+        // the original error's top-level Display and downcast (fallback drain error is logged).
         let events = std::cell::RefCell::new(Vec::new());
         let err = super::drain_or_release(
             || { events.borrow_mut().push("checked"); Err(anyhow::Error::new(RootFault("Spark rank 3 TCP closed"))) },
@@ -1056,10 +1057,8 @@ mod tests {
             || { events.borrow_mut().push("unconditional"); anyhow::bail!("device-ordered pass did not complete within 60s") },
         ).unwrap_err();
         assert_eq!(*events.borrow(), vec!["checked", "release", "unconditional"]);
-        let rendered = format!("{err:#}");
-        assert!(rendered.contains("Spark rank 3 TCP closed"), "original error must be preserved: {rendered}");
-        assert!(rendered.contains("unconditional drain also failed"), "fallback drain failure must be attached: {rendered}");
-        assert!(rendered.contains("60s"), "fallback drain detail must be preserved: {rendered}");
+        assert_eq!(format!("{err}"), "Spark rank 3 TCP closed", "top-level Display must preserve original error");
+        assert_eq!(format!("{err:#}"), "Spark rank 3 TCP closed", "debug/chain Display must preserve original error");
         assert_eq!(err.downcast_ref::<RootFault>().map(|e| e.0), Some("Spark rank 3 TCP closed"),
             "original typed error must remain downcastable");
     }

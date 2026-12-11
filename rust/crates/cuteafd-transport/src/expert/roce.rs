@@ -1066,10 +1066,10 @@ mod tests {
 
     #[test]
     fn error_and_cancel_paths_quiesce_without_freeing_cuda_sessions() -> Result<()> {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let closed_peer = listener.local_addr()?;
-        drop(listener);
-        let peers = [closed_peer, "127.0.0.1:19442".parse()?];
+        let listener1 = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let listener2 = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let peers = [listener1.local_addr()?, listener2.local_addr()?];
+        drop((listener1, listener2));
         let config = TcpTransportConfig {
             timing: false,
             timeout: std::time::Duration::from_millis(200),

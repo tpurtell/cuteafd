@@ -2,7 +2,13 @@
 //! response assembler/recycling code runs locally; no QP worker is spawned.
 use super::*;
 
+/// Hard upper bound on deferred quiesced RDMA sessions retained awaiting a
+/// post-drain `reset()`/`reset_drained()`. Prevents unbounded pinned-buffer/MR
+/// accumulation if a caller repeatedly quiesces without draining and resetting.
+const MAX_QUIESCED_SESSIONS: usize = 64;
+
 enum QuiescedSession {
+    /// Held only for its Drop side effect (releases pinned buffers/MRs on reset/Drop); never read.
     Native(#[allow(dead_code)] VerbsHostProtocolV2PersistentClientSession),
     #[cfg(test)]
     TestGuard(Arc<std::sync::atomic::AtomicUsize>),
@@ -146,6 +152,18 @@ impl LocalTp4Client {
         Ok(reports)
     }
 
+    fn ensure_quiesced_capacity(&self) -> Result<()> {
+        if self.quiesced.len() >= MAX_QUIESCED_SESSIONS {
+            let reason = format!(
+                "expert quiesced session backlog reached cap ({} >= {MAX_QUIESCED_SESSIONS}); reset required before opening new sessions",
+                self.quiesced.len()
+            );
+            crate::health::record_failure(reason.clone());
+            anyhow::bail!("{reason}");
+        }
+        Ok(())
+    }
+
     /// Connects every rank's persistent session with `request` — which sizes
     /// the registered rings, so it must be the widest wave this transport will
     /// ever dispatch — and returns once each worker's immutable installed
@@ -155,6 +173,7 @@ impl LocalTp4Client {
     /// session first, and the waves that follow reuse these sessions.
     pub(crate) fn bootstrap(&mut self, shape: &crate::SparkSessionShape) -> Result<()> {
         // Keep quiesced sessions alive until GPU streams have drained (see reset()/reset_drained()).
+        self.ensure_quiesced_capacity()?;
         for rank in 0..self.peers.len() {
             if self.sessions[rank].is_none() {
                 self.drain_retired()?;
@@ -338,8 +357,21 @@ impl LocalTp4Client {
                         ));
                     }
                 }
+                if self.quiesced.len() >= MAX_QUIESCED_SESSIONS {
+                    crate::health::record_failure(format!(
+                        "expert quiesced session backlog exceeded cap ({} >= {MAX_QUIESCED_SESSIONS}); transport requires reset",
+                        self.quiesced.len()
+                    ));
+                }
                 self.quiesced.push(QuiescedSession::Native(session));
             }
+        }
+        if !self.quiesced.is_empty() {
+            tracing::warn!(
+                quiesced = self.quiesced.len(),
+                cap = MAX_QUIESCED_SESSIONS,
+                "retained quiesced Spark RDMA sessions awaiting post-drain reset"
+            );
         }
     }
 
@@ -408,6 +440,7 @@ impl LocalTp4Client {
             if self.sessions[rank].is_none() {
                 // Do not release quiesced sessions here: GPU waits may still reference
                 // their pinned buffers/MRs. They are released only in reset()/reset_drained()/Drop.
+                self.ensure_quiesced_capacity()?;
                 self.drain_retired()?;
                 self.open_session(rank, &crate::SparkSessionShape::from_request(request)?, self.landing[rank], true)?;
             }
@@ -815,6 +848,62 @@ mod tests {
         client.push_quiesced_guard_for_test(dropped_on_drop.clone());
         drop(client);
         assert_eq!(dropped_on_drop.load(Ordering::SeqCst), 1, "Drop must release quiesced sessions");
+        Ok(())
+    }
+
+    #[test]
+    fn quiesced_session_cap_refuses_new_sessions_and_records_health_failure() -> Result<()> {
+        // Triggers process-global `health::record_failure`, so isolate in a child process
+        // to keep sibling transport unit tests on a clean health latch.
+        const CHILD: &str = "CUTEAFD_QUIESCED_CAP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "verbs::local_client::tests::quiesced_session_cap_refuses_new_sessions_and_records_health_failure",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            anyhow::ensure!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "isolated quiesced-cap test failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let peer = listener.local_addr()?;
+        drop(listener);
+        let request = crate::expert::test_request(1);
+        let shape = crate::SparkSessionShape::from_request(&request)?;
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut client = LocalTp4Client::new_ranks(
+            vec![peer],
+            TcpTransportConfig { timing: false, timeout: Duration::from_millis(200), max_frame_bytes: 1 << 20 },
+            0,
+        );
+        for _ in 0..MAX_QUIESCED_SESSIONS {
+            client.push_quiesced_guard_for_test(dropped.clone());
+        }
+        assert_eq!(client.quiesced_len_for_test(), MAX_QUIESCED_SESSIONS);
+        assert!(crate::health::failure_reason().is_none());
+
+        let err = client.bootstrap(&shape).unwrap_err();
+        assert!(format!("{err:#}").contains("backlog reached cap"), "unexpected bootstrap error: {err:#}");
+        assert_eq!(dropped.load(Ordering::SeqCst), 0, "cap refusal must not drop quiesced sessions");
+        let reason = crate::health::failure_reason().expect("quiesced cap must record health failure");
+        assert!(reason.contains("backlog reached cap"), "unexpected health reason: {reason}");
+
+        let err = client.post(&request, None).unwrap_err();
+        assert!(format!("{err:#}").contains("backlog reached cap"), "unexpected post error: {err:#}");
+        assert_eq!(dropped.load(Ordering::SeqCst), 0, "post cap refusal must not drop quiesced sessions");
+
+        // Reset clears the capped backlog once GPU streams have drained.
+        client.reset();
+        assert_eq!(dropped.load(Ordering::SeqCst), MAX_QUIESCED_SESSIONS);
+        assert_eq!(client.quiesced_len_for_test(), 0);
         Ok(())
     }
 
