@@ -152,10 +152,14 @@ pub(super) enum Experts {
 }
 
 impl Experts {
-    /// The detected family selects the source; only Qwen4 MoE starts without a catalog.
+    /// The detected family selects the source; only the official Qwen4 MoE FP8 publication
+    /// starts without a catalog (its MC EXL3 quants read theirs, #614).
     fn open(config: &NativeExpertServiceConfig, view: &cuteafd_loader::plan::checkpoint::CheckpointView,
         family: &str) -> Result<Self> {
         let mut catalog = match family {
+            "qwen4_moe" if cuteafd_loader::families::qwen4::moe_fp8::Qwen4MoeFp8::publication(&view.config()?)?
+                == cuteafd_loader::families::qwen4::moe_fp8::Publication::Exl3 =>
+                cuteafd_loader::read_expert_catalog_view(view)?,
             "qwen4_moe" => {
                 let sources = cuteafd_loader::placement::families::qwen4::moe_experts::mount::ExpertSources::open(
                     &config.snapshot)?;
