@@ -1008,6 +1008,33 @@ struct CensusRunMetrics {
     last_obs: Vec<CompletedCycleObservation>,
 }
 
+/// The engine-facing inputs of the census plan (#552 stage 5 review #1904). `run` plans through
+/// [`plan_for`] with the live engine; tests plan through the same function with a model of one.
+pub(crate) trait CensusPlanInputs {
+    fn plan_cfg(&self) -> &Qwen4Config;
+    fn plan_owners(&self) -> Vec<usize>;
+    /// `[pages, pool_pages, max_context, slots]`.
+    fn plan_geometry(&self) -> [usize; 4];
+    /// Whether layer `index`'s MoE block is captured inside its decode segment.
+    fn plan_moe_capturable(&self, index: usize) -> bool;
+}
+
+impl CensusPlanInputs for Qwen4Engine<'_> {
+    fn plan_cfg(&self) -> &Qwen4Config { &self.cfg }
+    fn plan_owners(&self) -> Vec<usize> { self.layer_owners() }
+    fn plan_geometry(&self) -> [usize; 4] { [self.pages, self.pool_pages, self.max_context, self.slots] }
+    fn plan_moe_capturable(&self, index: usize) -> bool { self.moe_capturable(index) }
+}
+
+/// The census plan of `engine`: its layout (tail executable or per-layer segments) follows the
+/// engine's own MoE capturability, as its exact-row decode does.
+pub(crate) fn plan_for(engine: &impl CensusPlanInputs, token_count: usize, request: &MoeGraphCensusRequest)
+    -> Result<GraphCensusPlan> {
+    let [pages, pool_pages, max_context, slots] = engine.plan_geometry();
+    build_plan(engine.plan_cfg(), &engine.plan_owners(), pages, pool_pages, max_context, slots, token_count,
+        request, |index| engine.plan_moe_capturable(index))
+}
+
 /// Execute the deterministic ordered graph-census golden diagnostic on a live
 /// 1- or 2-RTX (0-Spark or 1..=8-Spark) `Qwen4Engine` admitted through
 /// `QwenMoe::with_golden_graph_census_trial_cap`.
@@ -1048,17 +1075,7 @@ pub(crate) fn run(
         "Qwen4 MoE graph census requires 1- or 2-RTX FP8-KV no-MTP MoE engine with graphs enabled and matching 0-Spark/N-Spark expert routing"
     );
     let shape = QwenGraphShapeKey::resolve(ranks, has_sparks);
-    let plan = build_plan(
-        &engine.cfg,
-        &owners,
-        engine.pages,
-        engine.pool_pages,
-        engine.max_context,
-        engine.slots,
-        tokens.len(),
-        request,
-        |index| engine.moe_capturable(index),
-    )?;
+    let plan = plan_for(engine, tokens.len(), request)?;
 
     engine.prepare_serving_workspaces()?;
     let trial = request.live_core.then(|| LiveTrialTicket::new(
@@ -1896,6 +1913,59 @@ mod tests {
         // Live core never takes the tail, whatever the capturability.
         let live = MoeGraphCensusRequest { live_core: true, ..req };
         assert_eq!(build_plan(&cfg, &owners, 512, 128, 8192, 8, 2881, &live, |_| true)?.total_segments_per_rank, vec![40]);
+        Ok(())
+    }
+
+    /// A model of the engine-facing census inputs: one all-local rank, `uncapturable` MoE layers.
+    struct ModelEngine { cfg: Qwen4Config, uncapturable: Vec<usize> }
+
+    impl CensusPlanInputs for ModelEngine {
+        fn plan_cfg(&self) -> &Qwen4Config { &self.cfg }
+        fn plan_owners(&self) -> Vec<usize> { vec![0; self.cfg.layers] }
+        fn plan_geometry(&self) -> [usize; 4] { [512, 128, 8192, 8] }
+        fn plan_moe_capturable(&self, index: usize) -> bool { !self.uncapturable.contains(&index) }
+    }
+
+    /// #552 stage 5 review #1904: the production planning path (`run` -> `plan_for`) follows the
+    /// engine's MoE capturability, and the engine's own inputs and decode eligibility feed it.
+    #[test]
+    fn production_census_planning_follows_engine_capturability() -> Result<()> {
+        let req = MoeGraphCensusRequest {
+            rtx: 1,
+            sparks: 0,
+            live_core: false,
+            trial_cap_bytes: 4 << 30,
+            jsonl_path: PathBuf::from("/tmp/unused.jsonl"),
+            jsonl_paths: vec![PathBuf::from("/tmp/unused.jsonl")],
+            max_rows: 4,
+            verify_rows: vec![],
+            isolate_captures: true,
+        };
+        let all = plan_for(&ModelEngine { cfg: moe_cfg(), uncapturable: vec![] }, 2881, &req)?;
+        assert_eq!((all.total_segments_per_rank.clone(), all.total_expected_captures), (vec![2], 20));
+        let l17 = plan_for(&ModelEngine { cfg: moe_cfg(), uncapturable: vec![17] }, 2881, &req)?;
+        assert_eq!((l17.total_segments_per_rank.clone(), l17.total_expected_captures), (vec![41], 284));
+        assert!(l17.cases.iter().all(|c| c.expected_new_captures + c.expected_capture_pass_hits == 41));
+        let late_ple = Qwen4Config { ple_layers: vec![2], ..moe_cfg() };
+        assert_eq!(plan_for(&ModelEngine { cfg: late_ple, uncapturable: vec![] }, 2881, &req)?
+            .total_segments_per_rank, vec![41]);
+
+        // The live wiring: run plans only through plan_for, the engine's inputs are its own
+        // moe_capturable, and its decode eligibility applies the same predicate.
+        let source = include_str!("graph_census.rs");
+        let run = source.split_once("\npub(crate) fn run(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert_eq!(run.matches("plan_for(engine, tokens.len(), request)").count(), 1);
+        assert!(!run.contains("build_plan("));
+        let inputs = source.split_once("impl CensusPlanInputs for Qwen4Engine<'_> {").unwrap().1
+            .split_once("\n}\n").unwrap().0;
+        assert!(inputs.contains("fn plan_moe_capturable(&self, index: usize) -> bool { self.moe_capturable(index) }"));
+        let plan_for_body = source.split_once("\npub(crate) fn plan_for(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(plan_for_body.contains("|index| engine.plan_moe_capturable(index))"));
+        let engine = include_str!("engine.rs");
+        let eligible = engine.split_once("    pub(super) fn tail_graph_eligible(&self) -> bool {").unwrap().1
+            .split_once("\n    }\n").unwrap().0;
+        assert!(eligible.contains("tail_graph_layout(&self.cfg.ple_layers, self.weights.layers.len(), self.cfg.layers,")
+            && eligible.contains("|index| self.moe_capturable(index))"));
         Ok(())
     }
 
