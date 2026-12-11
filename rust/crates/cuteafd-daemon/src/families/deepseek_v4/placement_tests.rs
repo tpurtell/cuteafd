@@ -152,7 +152,8 @@ fn runtime_admission(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp
     let mut cli = Cli::try_parse_from(argv)?;
     cli.engine.max_context = case.context as usize;
     crate::commands::bench::assert_resolved_family_seam("deepseek_v4", &["attention-plan-rows"], || {
-    super::serve::resolve_decode_rows(&mut cli.engine, None)?;
+    let verify_rows = super::serve::resolve_decode_rows(&mut cli.engine, None)?;
+    assert_eq!(verify_rows, report.decode_rows, "scheduler row budget differs from planner");
     cli.prefix.resolve_entries(cli.engine.max_sequences);
     // The selected model owns caches only for its retained dSpark stages.
     let stages = (0..).take_while(|stage| catalog.tensors().iter()
@@ -170,7 +171,11 @@ fn runtime_admission(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp
     // The planner's EXL3 arena from the same capacity manifests serve-dsv4 reads.
     let prefill = cli.engine.prefill_shape(manifest["capacities"]["prefill_rows"].as_u64().unwrap(), None)?;
     let manifest_decode = manifest["capacities"]["decode_rows"].as_u64().unwrap() as usize;
-    let decode_rows = cli.engine.resolved_decode_rows(manifest_decode)?;
+    // with_engine keeps verify_rows as the exact scheduler budget and passes
+    // program_decode_rows to admission/owners; the test seam must do likewise.
+    let decode_rows = cli.engine.program_decode_rows(manifest_decode)?;
+    assert_eq!(cli.engine.resolved_decode_rows(manifest_decode)?, verify_rows as usize);
+    assert_eq!(decode_rows, if verify_rows as usize > manifest_decode { 128 } else { manifest_decode });
     let max_rows = prefill.unit_rows.max(decode_rows as u64);
     let expert_workspace = layout_expert_workspace(case, &catalog, max_rows)?;
     let inputs = admission::Inputs { sms: (0..case.rtx).map(|rank| case.sms(rank)).collect(), cfg: &cfg, catalog: &catalog, manifest: &manifest, family, gpus,
@@ -575,7 +580,7 @@ fn removed_peer_expert_ranges_has_a_clear_error() {
 }
 
 #[test]
-fn planner_equals_runtime_deepseek_v4_decode_rows_128() {
+fn planner_equals_runtime_deepseek_v4_decode_rows_boundaries() {
     use cuteafd_loader::placement::AttentionPlacement;
     let dir = tempfile::tempdir().unwrap();
     let manifest_path = synthetic_context(dir.path());
@@ -598,20 +603,49 @@ fn planner_equals_runtime_deepseek_v4_decode_rows_128() {
             context: 1_048_576, budget: 32 << 30, peer_budget: None,
             onboard: Some(OnboardSetting::Layers(2)), dspark: true, tp2_draft: false,
             exchange_f32: false, physical_sms: Some(188), attention: Some(attention) };
-        let mut options = plan_options(&case, false);
-        let layout_opts = options.layout.as_mut().unwrap();
-        layout_opts.concurrency = 16;
-        layout_opts.decode_rows = 128;
-        let report = shared.input.plan(&options).unwrap();
-        assert!(report.placement_supported, "rtx={rtx} {attention:?}: {:?}", report.hints);
-        let planned_placement = report.solver_placement.as_ref().unwrap();
-        let layout = report.memory_layout.as_ref().unwrap();
-        let runtime = runtime_admission(&shared, &case, layout, true, false, false, &report,
-            &["--max-sequences", "16", "--decode-rows", "128"]).unwrap();
-        assert_eq!(runtime.placement.pool_tokens, planned_placement.pool_tokens,
-            "rtx={rtx} {attention:?} decode_rows=128 pool mismatch");
-        assert_eq!(runtime.placement.onboard_layers, planned_placement.onboard_layers,
-            "rtx={rtx} {attention:?} decode_rows=128 onboard mismatch");
+        for rows in [64u32, 65, 96, 128] {
+            let mut options = plan_options(&case, false);
+            let layout_opts = options.layout.as_mut().unwrap();
+            layout_opts.concurrency = 16;
+            layout_opts.decode_rows = rows;
+            options.decode_rows = Some(rows);
+            let report = shared.input.plan(&options).unwrap();
+            assert_eq!(report.decode_rows, rows);
+            assert!(report.placement_supported, "rtx={rtx} {attention:?}: {:?}", report.hints);
+            let planned_placement = report.solver_placement.as_ref().unwrap();
+            let layout = report.memory_layout.as_ref().unwrap();
+            let label = format!("rtx={rtx} {attention:?} decode_rows={rows}");
+            let runtime = runtime_admission(&shared, &case, layout, true, false, false, &report,
+                &["--max-sequences", "16", "--decode-rows", &rows.to_string()])
+                .unwrap_or_else(|error| panic!("{label}: runtime admission: {error:#}"));
+            assert_eq!(runtime.placement.pool_tokens, planned_placement.pool_tokens, "{label}: pool");
+            assert_eq!(runtime.placement.onboard_layers, planned_placement.onboard_layers, "{label}: onboard");
+            assert_eq!(runtime.placement.layers, planned_placement.layers, "{label}: layers");
+            assert_eq!(runtime.placement.items.len(), rtx, "{label}: runtime ranks");
+            assert_eq!(planned_placement.items.len(), rtx, "{label}: planned ranks");
+            for rank in 0..rtx {
+                let sampled = cuteafd_loader::placement::sampled_baseline::source("V4 context and selected modules");
+                let mut served = runtime.placement.items[rank].clone();
+                let mut planned = planned_placement.items[rank].clone();
+                // The baseline is opaque at runtime and estimated offline.
+                // Compare its bytes separately, then all named nonbaseline
+                // owners exactly (including their lifetimes and basis).
+                let baseline_bytes = |items: &[cuteafd_core::memory_layout::Item], name: &str| {
+                    items.iter().filter(|item| item.group == name).map(|item| item.bytes).sum::<u64>()
+                };
+                assert_eq!(baseline_bytes(&served, &sampled), baseline_bytes(&planned, "context+modules"),
+                    "{label}: rank {rank} baseline bytes");
+                served.retain(|item| item.group != sampled);
+                planned.retain(|item| item.group != "context+modules");
+                let order = |items: &mut Vec<cuteafd_core::memory_layout::Item>| {
+                    items.sort_by(|a, b| a.group.cmp(&b.group).then(a.category.cmp(&b.category)));
+                };
+                order(&mut served);
+                order(&mut planned);
+                assert_eq!(served, planned, "{label}: rank {rank} owner parity");
+            }
+            eprintln!("V4 {label}: scheduler rows, compiled owners and pool matched");
+        }
     }
 }
 
@@ -1090,11 +1124,13 @@ fn runtime_measured(shared: &Shared, case: &Case<'_>, fixture: &Fixture) -> anyh
         (g.total_bytes, Baseline::Measured { free_bytes: free })
     }).collect();
     let prefill = cli.engine.prefill_shape(manifest["capacities"]["prefill_rows"].as_u64().unwrap(), None)?;
-    let max_rows = prefill.unit_rows.max(manifest["capacities"]["decode_rows"].as_u64().unwrap());
+    let manifest_decode = manifest["capacities"]["decode_rows"].as_u64().unwrap() as usize;
+    let decode_rows = cli.engine.program_decode_rows(manifest_decode)?;
+    let max_rows = prefill.unit_rows.max(decode_rows as u64);
     let expert_workspace = layout_expert_workspace(case, &catalog, max_rows)?;
     let inputs = admission::Inputs { sms: (0..case.rtx).map(|rank| case.sms(rank)).collect(), cfg: &cfg, catalog: &catalog, manifest: &manifest, family, gpus,
         pending_code, weights_resident: true, cache_stages: stages, prefill_rows: prefill.unit_rows as usize,
-        decode_rows: manifest["capacities"]["decode_rows"].as_u64().unwrap() as usize,
+        decode_rows,
         max_context: case.context as usize, prefix: Some(&cli.prefix), expert_workspace: Some(expert_workspace),
         tp2_workspace: if case.rtx == 2 { cuteafd_loader::serving_capacity::deepseek_v4_tp2_workspace(
             &catalog, Some(case.manifest), max_rows).ok().map(|b| [b; 2]) } else { None },

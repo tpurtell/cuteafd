@@ -385,11 +385,16 @@ mod tests {
         let slots=16;
         let context=1<<20;
         let pages=(0..16384u32).collect::<Vec<_>>();
-        // Verify both default 64-row (4 MiB) and wide 128-row (8 MiB) decode metadata banks.
-        for (decode_rows, per_seq_rows, expected_table_bytes) in [
-            (64usize, 4usize, 4usize << 20),
-            (MAX_DECODE_ROWS, 8usize, 8usize << 20),
-        ] {
+        // Verify exact requested row widths for planner and runtime, including
+        // uneven member extents at 65 rather than rounding to the native cover.
+        for decode_rows in [64usize, 65, 96, MAX_DECODE_ROWS] {
+            let planned = cuteafd_loader::plan::resolve_decode_rows("ergo",
+                cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+                    requested: Some(decode_rows as u32), concurrency: slots as u64,
+                    decode_lanes: 1, rtx_gpus: 1, draft_length: Some(7),
+                })?;
+            assert_eq!(planned as usize, decode_rows);
+            let expected_table_bytes = decode_rows * 16384 * 4;
             let layout=StepTables::new(2752,decode_rows,context,3)?;
             assert_eq!(layout.stride,16384);
             let decode=layout.planes(layout.decode_bank());
@@ -399,7 +404,10 @@ mod tests {
             assert_eq!(size("positions"),decode_rows*8);
             assert_eq!(size("seq_first"),decode_rows*4);
             let sequences=(0..slots)
-                .map(|slot|Sequence{slot,start:context as usize-per_seq_rows,rows:per_seq_rows,pages:&pages})
+                .map(|slot| {
+                    let rows = decode_rows / slots + usize::from(slot < decode_rows % slots);
+                    Sequence { slot, start: context as usize - rows, rows, pages: &pages }
+                })
                 .collect::<Vec<_>>();
             let meta=Metadata::build(&layout,&sequences,576,slots,layout.stride,context as usize,false)?;
             assert_eq!(meta.rows(),decode_rows);

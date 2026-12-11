@@ -246,6 +246,37 @@ mod tests {
     }
 
     #[test]
+    fn static_wide_family_width_boundaries_are_total_lane_rows() {
+        for (family, cap) in [
+            ("deepseek_v4", 128), ("deepseek_v41", 256),
+            ("ernie55_flash", 128), ("muse_spark", 128),
+            ("ergo", 128), ("hy4", 128), ("hy4_flash", 128),
+        ] {
+            let widths: &[u32] = if cap == 256 { &[64, 65, 96, 128, 256] } else { &[64, 65, 96, 128] };
+            for gpus in [1, 2] {
+                for &width in widths {
+                    // 32 members, at most 8 rows/member: 256 offered target rows.
+                    // The budget is a limit on the batch, not a per-member block
+                    // or a rounding request for the compiled program.
+                    assert_eq!(crate::plan::resolve_decode_rows(family, req(Some(width), 32, 1, gpus, Some(7))).unwrap(),
+                        width, "{family} gpus={gpus}");
+                    // The same wide request cannot be admitted from C1 with one draft row.
+                    if width > 64 {
+                        assert!(matches!(
+                            crate::plan::resolve_decode_rows(family, req(Some(width), 1, 1, gpus, Some(1))),
+                            Err(PlanError::InvalidOption { .. })
+                        ), "{family} gpus={gpus} rows={width}");
+                    }
+                }
+                assert!(matches!(crate::plan::resolve_decode_rows(family, req(Some(cap + 1), 64, 1, gpus, None)),
+                    Err(PlanError::UnsupportedDecodeRows { value, capacity, .. }) if value == cap + 1 && capacity == cap));
+                assert!(matches!(crate::plan::resolve_decode_rows(family, req(Some(31), 32, 1, gpus, None)),
+                    Err(PlanError::InvalidOption { .. })));
+            }
+        }
+    }
+
+    #[test]
     fn track_b_split_k_mla_families_support_128_and_refuse_above_128() {
         let cases: [(&dyn super::super::Family, &str); 3] = [
             (&crate::plan::families::hy4_flash::HY4_FLASH, "Hy4-flash split-K decode exports"),

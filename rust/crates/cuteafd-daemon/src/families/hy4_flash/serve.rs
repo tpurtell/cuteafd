@@ -1750,7 +1750,17 @@ mod tests {
                 let wide_json = serde_json::json!({"programs": progs});
                 let wide_path = dir.path().join(format!("wide-f-g{gpus}-{}-{}.json", formats.dsa.program_tag(), formats.swa.program_tag()));
                 std::fs::write(&wide_path, wide_json.to_string())?;
-                super::validate_serve_manifest(formats, gpus, attention, dfly2, tp2_dflash, 128, &wide_path)?;
+                for rows in [65usize, 96, 128] {
+                    let planned = cuteafd_loader::plan::resolve_decode_rows("hy4_flash",
+                        cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+                            requested: Some(rows as u32), concurrency: 32, decode_lanes: 1,
+                            rtx_gpus: gpus, draft_length: None,
+                        })?;
+                    assert_eq!(planned as usize, rows);
+                    super::validate_serve_manifest(formats, gpus, attention, dfly2, tp2_dflash, rows, &wide_path)?;
+                    assert!(super::validate_serve_manifest(formats, gpus, attention, dfly2, tp2_dflash, rows, &narrow_path).is_err(),
+                        "gpus={gpus} rows={rows}");
+                }
 
                 // Dropping the SWA decode m128 or sink_gate_uv_swa_m128 refuses BF16, FP8, and integer launches.
                 for sym in [
