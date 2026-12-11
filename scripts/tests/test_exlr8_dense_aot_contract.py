@@ -947,9 +947,44 @@ def test_routed_fitq_markers_select_the_glm_flash_k46_fitq_package(tmp_path, mon
     for key in ('CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES', 'CUTEAFD_WIP_EXPERT_FAMILIES'):
         families = set(flash[key].split(';'))
         assert 'glmf:exl3-k46-fitq' in families and not {'glmf:exl3-k34', 'glmf:exl3-k34-mul1'} & families
-    with pytest.raises(ValueError, match='GLM 5.3 Flash only'):
+    with pytest.raises(ValueError, match='GLM 5.3 Flash and Qwen4 MoE only'):
         scopes('glm5', 'test/GLM-5.3-FITQ', fitq)
     with pytest.raises(ValueError, match=r'mixed routed EXL3 codebooks \(\.mul1 and \.fitq\)'):
         scopes('glm5_flash', 'test/GLM-5.3-Flash-mixed', {**fitq, 'model.layers.1.mlp.experts.1.up_proj.mul1': 's1.safetensors'})
     with pytest.raises(ValueError, match=r'no routed \.mcg, \.mul1 or \.fitq markers'):
         scopes('glm5_flash', 'test/GLM-5.3-Flash-dense', {'language_model.lm_head.fitq': 's0.safetensors'})
+
+
+def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tmp_path, monkeypatch):
+    """Qwen4 MoE MC quants (#610, #614) scope their exl3-qwen4moe package on the coordinator and,
+    with Sparks, on the Spark workers at that card's even world (1, 2 or 4; no compact storage)."""
+    import json
+    import pytest
+    monkeypatch.setenv('HF_HOME', str(tmp_path))
+    routed = 'model.language_model.layers.1.mlp.experts.0.gate_proj'
+
+    def scopes(codebook, sparks):
+        model = f'test/Qwen4-35B-A3B-{codebook.upper()}-K4-MC'
+        snap = tmp_path / ('hub/models--' + model.replace('/', '--') + '/snapshots/rev')
+        snap.mkdir(parents=True, exist_ok=True)
+        (snap / 'config.json').write_text(json.dumps({'quantization_config': {'quant_method': 'exl3', 'codebook': codebook}}))
+        markers = ('trellis', codebook) + (('fitq_srow',) if codebook == 'fitq' else ())
+        (snap / 'model.safetensors.index.json').write_text(json.dumps(
+            {'weight_map': {f'{routed}.{suffix}': 's1.safetensors' for suffix in markers}}))
+        values = dict(MODEL_ID=model, MODEL_REVISION='rev', SPARK_COUNT=str(sparks), RTX_GPUS='1')
+        return aot.family_scopes([dict(family='qwen4_moe', name='card', config=None)], lambda _: values)
+
+    for codebook, package in (('mcg', 'qwen4moe:exl3-k45'), ('mul1', 'qwen4moe:exl3-k45-mul1'),
+                              ('fitq', 'qwen4moe:exl3-k46-fitq')):
+        local = scopes(codebook, 0)
+        assert local['CUTEAFD_WIP_QWEN4_MOE_AOT'] == 'ON'
+        assert local['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == package
+        assert local['CUTEAFD_WIP_EXPERT_FAMILIES'] == '' and local['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == ''
+        for sparks in (1, 2, 4):
+            spark = scopes(codebook, sparks)
+            assert spark['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == package
+            assert spark['CUTEAFD_WIP_EXPERT_FAMILIES'] == package
+            assert spark['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == f'qwen4moe={sparks}'
+        for sparks in (3, 6):
+            with pytest.raises(ValueError, match='need 1, 2 or 4 Sparks'):
+                scopes(codebook, sparks)

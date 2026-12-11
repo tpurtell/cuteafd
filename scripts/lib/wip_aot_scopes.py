@@ -35,7 +35,8 @@ LFM3_RELEASES = ('LiquidAI/LFM3-1.7B-NVFP4',)
 # Official and draft Ergo checkpoints, for offline scope derivation without local config.json.
 ERGO_RELEASES = ('Amazon-FMR/Ergo', 'wrldsuksgo2mars/Ergo-EXL3-K4-MC')
 # Official Qwen4-35B-A3B-FP8 release, for offline scope derivation without local config.json.
-QWEN4_MOE_RELEASES = ('Qwen/Qwen4-35B-A3B-FP8',)
+QWEN4_MOE_RELEASES = ('Qwen/Qwen4-35B-A3B-FP8', 'wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K4-MC',
+                      'wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC', 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC')
 PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm5_flash='GLMF', mimo_v2='MIMO', qwen4='QWEN4',
                         qwen4_moe='QWEN4_MOE', qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3',
                         muse_spark='MUSE', mistral_large4='ML4', minimax_m3='MINIMAX',
@@ -460,8 +461,8 @@ def exl3_codebook_suffix(family, values):
                          f'{source_path} has no routed .mcg, .mul1 or .fitq markers')
     if not trellis_stems or trellis_stems != (mcg_stems | mul1_stems | fitq_stems):
         raise ValueError(f'incomplete routed EXL3 codebook markers in {source_path}')
-    if fitq_stems and family != 'glm5_flash':
-        raise ValueError(f'routed EXL3 FITQ experts run on GLM 5.3 Flash only, not {family} ({source_path})')
+    if fitq_stems and family not in ('glm5_flash', 'qwen4_moe'):
+        raise ValueError(f'routed EXL3 FITQ experts run on GLM 5.3 Flash and Qwen4 MoE only, not {family} ({source_path})')
     return {'.mcg': '', '.mul1': '-mul1', '.fitq': '-fitq'}[present[0]]
 
 
@@ -790,10 +791,20 @@ def family_scopes(cards, config_reader):
             # Qwen4-35B-A3B-FP8 coordinator (46 BF16 core templates + 32 widened SM120
             # routed W8A8 programs) and Spark (32 widened SM121 routed W8A8 programs)
             # live in the union PROGRAMS.json table, with no external fp8/ or exl3/
-            # expert packages.
+            # expert packages. MC EXL3 quants (#610, #614) add their routed
+            # exl3-qwen4moe package: K4 on the two-tier K4/K5 MCG or MUL1 package, or
+            # FITQ t4/t6, on the coordinator and, at an even Spark world (1, 2 or 4:
+            # no compact storage), on the Spark workers.
             if not 0 <= count <= 8:
                 raise ValueError(f'invalid Spark TP {count}')
             env['CUTEAFD_WIP_QWEN4_MOE_AOT'] = 'ON'
+            if expert_format(family, values) == 'exl3':
+                suffix = exl3_codebook_suffix(family, values)
+                scopes.add('qwen4moe:exl3-k46-fitq' if suffix == '-fitq' else 'qwen4moe:exl3-k45' + suffix)
+                if count:
+                    if count not in (1, 2, 4):
+                        raise ValueError(f'Qwen4 MoE MC EXL3 Spark experts need 1, 2 or 4 Sparks, not {count}')
+                    counts.add(f'qwen4moe={count}')
         # EXLR8 v2 checkpoints retain family coordinator programs without expert packages;
         # Kimi EXLR8 v4 uses PMUL programs (CUTEAFD_WIP_REQUIRES_PMUL), not GLM EXLR8 v2 AOT.
         exlr8 = bool(values.get('EXLR8_MANIFEST')) and family != 'kimi_k3'

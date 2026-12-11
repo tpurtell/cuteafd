@@ -114,8 +114,28 @@ programs run the keep-list between the program kit's compact-core stage programs
 `qwen4moe_attn_gate`, `qwen4moe_shared_act`, `qwen4moe_shared_gate`), and a kit
 without them refuses the view by name. `FITQ_PREFILL=int8` also runs FITQ core
 projections through their A8 prefill programs. The b|a projection and the
-shared-expert gate stay BF16. Compact views run exact-row decode graphs only; no
-Sparks and no native MTP. `fp8-compact` is refused.
+shared-expert gate stay BF16. Compact views run exact-row decode graphs only and
+no native MTP. `fp8-compact` is refused.
+
+**Spark experts (#614, unmeasured).** The MC quants also run their K4 routed
+experts on GB10 Sparks beside the RTX coordinator, as GLM Flash MC does: the
+RTX keeps the core and attention (and any onboarded prefix), and the Spark
+workers read the same catalog and run the `exl3-qwen4moe` Spark package
+(BF16 rows in, BF16 replies; FITQ adds the `m<capacity>-a8` prefill siblings,
+with dynamic tile claims at m4096). Only the worlds that split the four H128
+blocks evenly serve (1, 2 or 4 Sparks): no codebook has compact Spark storage,
+and 3 Sparks is refused by name. The configs put every routed layer on the
+Sparks (`RTX_EXPERT_LAYERS=0`), since the K4 experts fit one RTX and automatic
+onboarding would leave the Sparks idle: 1 RTX + 2 Sparks
+([MCG](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-1rtx-2spark.config),
+[MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-2spark.config),
+[FITQ](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-1rtx-2spark.config))
+and 2 RTX + 4 Sparks
+([MCG](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-2rtx-4spark.config),
+[MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-2rtx-4spark.config),
+[FITQ](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-2rtx-4spark.config)).
+Speculation is off there: native MTP has no EXL3 experts yet and the external
+DFlash2 drafter is not qualified with Spark experts.
 
 ## Changelog
 
