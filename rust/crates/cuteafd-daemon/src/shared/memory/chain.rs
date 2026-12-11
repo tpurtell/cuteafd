@@ -137,25 +137,43 @@ impl<'a> StageChain<'a> {
     /// through this device's fence stream instead of blocking in the driver.
     /// Without fences it is [`Self::drain`].
     pub fn drain_bounded(&self, limit: std::time::Duration) -> Result<()> {
+        self.drain_bounded_while(limit, || Ok(()))
+    }
+    /// Like [`Self::drain_bounded`], but stops polling early if `check` returns
+    /// an error (e.g. a process-terminal transport/RemoteArena failure recorded
+    /// while a pre-drop drain waits on a Spark wave). Leaves `self.head` intact
+    /// on early error so the caller's `Drop` / unwind path still releases waits
+    /// and runs an unconditional [`Self::drain_bounded`] before releasing any
+    /// storage. Never call this as the sole drain before releasing storage.
+    pub fn drain_bounded_while(&self, limit: std::time::Duration, check: impl FnMut() -> Result<()>) -> Result<()> {
         let Some(head) = self.head.get() else { return self.drain() };
         let (device, event) = self.events[head];
         let Some(fence) = self.fences.iter().find(|f| f.device == device).copied() else { return self.drain() };
         let previous = self.library.cuda_get_device()?;
         self.library.cuda_set_device(device)?;
-        let started = std::time::Instant::now();
-        // SAFETY: the fence stream and head event belong to this chain's device.
         let result = (|| -> Result<()> {
+            // SAFETY: the fence stream and head event belong to this chain's device.
             unsafe { self.library.cuda_stream_wait_event(fence.stream, event)?; }
-            loop {
-                if unsafe { self.library.cuda_stream_query(fence.stream)? } { return Ok(()); }
-                anyhow::ensure!(started.elapsed() < limit,
-                    "device-ordered pass did not complete within {limit:?} (a device wait never released)");
-                std::thread::sleep(std::time::Duration::from_micros(50));
-            }
+            poll_bounded_while(limit, || unsafe { self.library.cuda_stream_query(fence.stream) }, check)
         })();
         self.library.cuda_set_device(previous)?;
         result?;
         self.drain()
+    }
+}
+
+fn poll_bounded_while(
+    limit: std::time::Duration,
+    mut ready: impl FnMut() -> Result<bool>,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        if ready()? { return Ok(()); }
+        check()?;
+        anyhow::ensure!(started.elapsed() < limit,
+            "device-ordered pass did not complete within {limit:?} (a device wait never released)");
+        std::thread::sleep(std::time::Duration::from_micros(50));
     }
 }
 impl Drop for StageChain<'_> {
@@ -877,6 +895,77 @@ mod tests {
         assert!(!body.contains("cuda_stream_query"), "fence_wait must not poll cuda_stream_query");
         assert!(!body.contains("yield_now"), "fence_wait must not spin with yield_now");
         assert!(body.contains("BlockingEventWaiter"));
+        Ok(())
+    }
+
+    #[test]
+    fn drain_bounded_while_breaks_promptly_on_health_error_and_preserves_hang_bound() -> Result<()> {
+        // 1. Health error while stream is still busy breaks out promptly (< 1 s, never waiting 60 s).
+        let started = std::time::Instant::now();
+        let polls = Cell::new(0usize);
+        let error = poll_bounded_while(
+            Duration::from_secs(60),
+            || { polls.set(polls.get() + 1); Ok(false) },
+            || if polls.get() >= 3 { anyhow::bail!("Spark worker rank 3 TCP control plane closed") } else { Ok(()) },
+        ).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1), "early check error must not stall: {:?}", started.elapsed());
+        assert!(format!("{error:#}").contains("rank 3 TCP control plane closed"), "{error:#}");
+
+        // 2. Genuine hang while health stays clean still fails closed at `limit`.
+        let error = poll_bounded_while(
+            Duration::from_millis(20),
+            || Ok(false),
+            || Ok(()),
+        ).unwrap_err();
+        assert!(format!("{error:#}").contains("device-ordered pass did not complete within"), "{error:#}");
+
+        // 3. Normal healthy completion returns Ok without failing.
+        let mut remaining = 2usize;
+        poll_bounded_while(
+            Duration::from_secs(5),
+            || { remaining -= 1; Ok(remaining == 0) },
+            || Ok(()),
+        )?;
+
+        // 4. Behavioral contract on a real StageChain via the CPU stream fixture:
+        // by default `cuda_stream_query` reports not-ready (modeling a stream blocked on a
+        // Spark wait); `drain_bounded_while` returns `Err` promptly when `check` fails AND
+        // leaves `head` pending (`Some(0)`), then once the stream unblocks (`immediate_copies`),
+        // the caller's unconditional `drain_bounded` completes and clears `head`.
+        let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let producer = Stream::new(device)?;
+        let chain = StageChain::new(&library)?;
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        runtime.block_on(chain.handle().scope(async {
+            // SAFETY: stream and library live through the scope and drain below.
+            unsafe {
+                join(&library, producer.raw)?;
+                finish(&library, producer.raw)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }))?;
+        assert_eq!(chain.head.get(), Some(0), "recorded stage must leave head pending before drain");
+
+        let started = std::time::Instant::now();
+        let chain_polls = Cell::new(0usize);
+        let err = chain.drain_bounded_while(Duration::from_secs(60), || {
+            chain_polls.set(chain_polls.get() + 1);
+            if chain_polls.get() >= 2 {
+                anyhow::bail!("Spark worker rank 3 TCP control plane closed");
+            }
+            Ok(())
+        }).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1), "early check error must not stall: {:?}", started.elapsed());
+        assert!(format!("{err:#}").contains("rank 3 TCP control plane closed"), "{err:#}");
+        assert_eq!(chain.head.get(), Some(0),
+            "failed checked drain must leave head pending so unconditional Drop/unwind drain still runs");
+
+        // Once the blocked wait releases (stream reports ready), unconditional drain clears head.
+        fixture.immediate_copies(&library)?;
+        chain.drain_bounded(Duration::from_secs(5))?;
+        assert_eq!(chain.head.get(), None, "unconditional drain must clear pending head");
         Ok(())
     }
 

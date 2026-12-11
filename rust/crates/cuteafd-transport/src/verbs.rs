@@ -2608,6 +2608,17 @@ impl VerbsHostProtocolV2PersistentClientSession {
         Ok(())
     }
 
+    /// Checks whether this rank's persistent TCP control connection closed (peer
+    /// crash/kill/EOF/RST) without consuming any bytes or blocking.
+    fn ensure_peer_alive(&self, rank: usize) -> Result<()> {
+        anyhow::ensure!(
+            !verbs_host_control_plane_closed(&self._stream)?,
+            "verbs-host ProtocolV2 control plane closed: Spark rank {rank} ({}) disconnected while wave pending",
+            self.addr
+        );
+        Ok(())
+    }
+
     fn try_progress_chunk_requests(
         &mut self,
         pending: &mut VecDeque<VerbsHostProtocolV2PendingChunkRoundtrip>,
