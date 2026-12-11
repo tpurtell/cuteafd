@@ -57,6 +57,14 @@ vocabulary head program), 1,048,576-token maximum context:
 
   Decode stays `bf16` until an `i8` decode A/B at C1 and C8 shows it is not
   slower.
+- **MXFP4 `i8` prefill replies** (`ergo-mxfp4-min`, 2026-12-11, same method):
+  8K prefill 545 to 816 tok/s (1.50x, median of three interleaved pairs), but
+  the extra-optimization gate fails against BF16 replies: prefill ΔKL +0.0041,
+  KL upper95 0.0084, top-1 loss −0.0008; decode ΔKL +0.0013, KL upper95
+  0.0066, top-1 loss −0.0055. The kernel's records match the shared codec
+  (error 1.04x the codec's on the same BF16 reply), so the loss is the
+  format's. `SPARK_PREFILL_REPLY_FORMAT=i8` opts in; spec-lossless sets pass
+  with it.
 - No media towers (`VISION=off`, `AUDIO=off`).
 
 ## Speculation
