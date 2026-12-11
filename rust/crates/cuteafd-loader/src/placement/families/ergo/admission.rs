@@ -2255,7 +2255,7 @@ mod tests {
             }
         }
         // Shared single-request sources: each device sampler plane and each
-        // Spark intake rank plane (128 MiB + 4 KiB) carries its own tail.
+        // Spark intake rank plane (about 67 MiB + 4 KiB of i8 records) carries its own tail.
         let samplers = all.iter().filter_map(|c| match &c.kind {
             ComponentKind::Allocation { template, .. } if template.id.contains(".sampler.")
                 && template.location == Location::coordinator(1) => Some(template.clone()),
@@ -2285,7 +2285,9 @@ mod tests {
             let listed = tails(&plane.id);
             assert!(!listed.is_empty() && listed.iter().all(|requests| *requests == vec![plane.bytes]),
                 "{} backing tail: {listed:?}", plane.id);
-            assert!(independent_backing_slack([plane.bytes]).unwrap() > 1 << 20, "~2 MiB per intake rank");
+            // Default i8 prefill planes (1024 rows x 8 x 8,576 B + 4 KiB) leave
+            // just under 1 MiB of 2 MiB granularity slack per rank.
+            assert!(independent_backing_slack([plane.bytes]).unwrap() > 512 << 10, "~1 MiB per intake rank");
         }
         // Head owner parity: the native head program has no BLAS handle, BLAS
         // workspace or vocabulary-head workspace owner to plan.
@@ -2825,12 +2827,13 @@ mod tests {
                 .any(|item| item.group == "Spark intake" && item.bytes > 0),
             "partial Spark placement must charge Spark partial reply planes"
         );
-        // Default BF16 prefill replies land 8 expert partials of 8192 BF16
-        // values per row: one rank plane each on the Spark home, sized by that
-        // format. Equal budgets keep the first home, GPU 0.
+        // Default i8 prefill replies (decision #214) land 8 expert partials of
+        // one 8192-value i8 record per row: one rank plane each on the Spark
+        // home, sized by that format. Equal budgets keep the first home, GPU 0.
         let device_bytes = |gpu: u8, group: &str| partial.solved.items(Location::coordinator(gpu)).unwrap()
             .iter().filter(|item| item.group == group).map(|item| item.bytes).sum::<u64>();
-        let plane = cuteafd_core::serving_capacity::spark_intake_allocation_bytes(1024 * 8 * 8192 * 2).unwrap();
+        let record = crate::families::ergo::replies::PartialFormat::I8.row_bytes(8192) as u64;
+        let plane = cuteafd_core::serving_capacity::spark_intake_allocation_bytes(1024 * 8 * record).unwrap();
         assert_eq!(partial.intake_home, 0);
         assert_eq!((device_bytes(0, "Spark intake"), device_bytes(1, "Spark intake")), (4 * plane, 0));
         let norms = |admitted: &AdmittedErgo| admitted.layouts[admitted.placement.layers.iter()
