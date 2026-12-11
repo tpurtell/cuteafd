@@ -623,9 +623,6 @@ fn apply_selected(input: &super::super::PlanInput, options: &LayoutOptions,
         spark_reply_formats: options.spark_reply_formats,
         resident_weights, operation, budgets,
     };
-    #[cfg(feature = "bms-rht128-candidate")]
-    let mut prepared = input.prepare_bms_candidate()?;
-    #[cfg(not(feature = "bms-rht128-candidate"))]
     let mut prepared = input.prepare()?;
     match crate::push_load::namespace(&checkpoint.snapshot) {
         Ok(_) => prepared.use_push(),

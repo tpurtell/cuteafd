@@ -684,7 +684,6 @@ mod tests {
 
     #[test]
     fn rotated_i8_i4mr_enforces_exact_only_bucket_policy_and_public_cli_gate() -> Result<()> {
-        #[cfg(feature = "bms-rht128-candidate")]
         use cuteafd_core::{GqaBmsKvLayout, MimoServingKvLayout};
         let facts = LiveFacts {
             graphs: DecodeGraphState::Captured,
@@ -703,10 +702,7 @@ mod tests {
         // DECODE_GRAPH_BUCKETS=auto cleanly resolves to exact-row (false/off).
         assert!(!decide(DecodeGraphBuckets::Auto, &facts, |_| Vec::new())?);
         assert!(!decide(DecodeGraphBuckets::Off, &facts, |_| Vec::new())?);
-        // Public CLI parser gates i8:i4mr behind bms-rht128-candidate and keeps i4mr refused everywhere.
-        #[cfg(not(feature = "bms-rht128-candidate"))]
-        assert!(crate::families::mimo_v2::parse_full_kv("i8:i4mr").is_err(), "i8:i4mr stays fail-closed publicly");
-        #[cfg(feature = "bms-rht128-candidate")]
+        // Wave 2 public CLI parser admits V-only i8:i4mr in default builds and keeps i4mr refused everywhere.
         assert_eq!(
             crate::families::mimo_v2::parse_full_kv("i8:i4mr").unwrap(),
             MimoServingKvLayout::Bms(GqaBmsKvLayout::I8I4mr),

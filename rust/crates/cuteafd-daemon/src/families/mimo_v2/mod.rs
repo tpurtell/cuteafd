@@ -1016,15 +1016,7 @@ fn parse_draft_kv(value: &str) -> Result<cuteafd_core::WindowedPlaneKvLayout, cu
 }
 
 fn parse_full_kv(value: &str) -> Result<cuteafd_core::MimoServingKvLayout, cuteafd_core::KvFormatError> {
-    let format = value.parse()?;
-    #[cfg(feature = "bms-rht128-candidate")]
-    {
-        cuteafd_core::MimoServingKvLayout::full(format)
-    }
-    #[cfg(not(feature = "bms-rht128-candidate"))]
-    {
-        cuteafd_core::MimoServingKvLayout::full_unrotated_bms(format)
-    }
+    cuteafd_core::MimoServingKvLayout::full(value.parse()?)
 }
 
 #[derive(Debug, clap::Args)]

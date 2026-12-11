@@ -167,9 +167,6 @@ pub(crate) mod serve_admission {
         }
         let request = shared::request(inputs.context, facts.pool_tokens, onboard, facts.prefill,
             cuteafd_loader::placement::planner::Operation::Serving, inputs.resident_weight_limit, facts.replies);
-        #[cfg(feature = "bms-rht128-candidate")]
-        let admitted = inputs.admit_serving_bms_candidate(request).context("MiniMax serving admission")?;
-        #[cfg(not(feature = "bms-rht128-candidate"))]
         let admitted = inputs.admit_serving(request).context("MiniMax serving admission")?;
         cuteafd_loader::placement::reserve::log_plan(&admitted.solved, "minimax_m3");
         Ok((inputs, admitted))

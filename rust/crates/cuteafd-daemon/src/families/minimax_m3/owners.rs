@@ -125,9 +125,6 @@ impl<'a> Owners<'a> {
         ensure!(inputs.kv_layout == admitted.kv_layout,
             "MiniMax bound owner and admission target record layouts differ");
         let capacity = inputs.request_capacity()?;
-        #[cfg(feature = "bms-rht128-candidate")]
-        let contract = inputs.prepare_bms_candidate(&admitted.solved.request)?;
-        #[cfg(not(feature = "bms-rht128-candidate"))]
         let contract = inputs.prepare(&admitted.solved.request)?;
         ensure!(admitted.solved.pool_page_rows == contract.page_rows
             && admitted.solved.pool_tokens % contract.page_rows == 0,
