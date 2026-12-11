@@ -498,10 +498,15 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
             if slot is None or stop.is_set():
                 break
             try:
-                lease = prefetcher.take(unit.id)
+                # Cancellation-aware: a stop set while the unit is still being staged ends the wait.
+                lease = prefetcher.take(unit.id, cancel=stop)
             except BaseException:
                 free_slots.put(slot)
                 raise
+            if lease is None or stop.is_set():
+                if lease is not None:
+                    lease.release()
+                break
             handles.append(run_on_slot(slot, fit, slot, index, lease))
     except BaseException as error:
         failure.append(error)

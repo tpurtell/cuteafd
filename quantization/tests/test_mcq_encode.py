@@ -3,6 +3,7 @@ import math
 from pathlib import Path
 import sys
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -180,7 +181,7 @@ class Leases:
     def __init__(self, tensors):
         self.tensors, self.taken, self.released, self.events = tensors, [], [], {}
 
-    def take(self, unit_id):
+    def take(self, unit_id, *, cancel=None):
         self.taken.append(unit_id)
         return SimpleNamespace(tensors=self.tensors, release=lambda after=None: (
             self.released.append(unit_id), self.events.__setitem__(unit_id, after)))
@@ -389,6 +390,39 @@ def test_a_cancelled_pass_publishes_and_commits_nothing(codecs):
                       device="cpu", stop=stop)
     # A second slot may already hold the next lease when the stop is set; every lease taken is returned.
     assert commits == [] and leases.taken[0] == "g0" and sorted(leases.released) == sorted(leases.taken)
+
+
+class Unstaged(Leases):
+    """Only the first unit ever arrives: a take of any other blocks, as an unstaged unit does, until its
+    cancel event is set."""
+    def take(self, unit_id, *, cancel=None):
+        if unit_id == "g0":
+            return super().take(unit_id)
+        self.waiting.set()
+        while not cancel.is_set():
+            time.sleep(0.005)
+        return None
+
+
+def test_a_stop_set_while_the_dispatcher_waits_for_an_unstaged_unit_ends_the_pass():
+    bank, math, tensors, spec, units = routed_layer()
+    leases, stop, commits = Unstaged(tensors), threading.Event(), []
+    leases.waiting = threading.Event()
+
+    def commit(group, results):
+        commits.append(group)
+        assert leases.waiting.wait(10)          # the dispatcher is blocked on the next unit
+        stop.set()
+    thread = threading.Thread(target=lambda: encode.fit_groups(
+        bank, spec, math, units, leases, codecs=(synthetic.Codec(),), workers=2, commit=commit,
+        contract=calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64),
+        reducer=bank.reducer(), device="cpu", stop=stop))
+    started = time.monotonic()
+    thread.start()
+    thread.join(20)
+    assert not thread.is_alive() and time.monotonic() - started < 20
+    # g1 was waited on (``waiting``) but never arrived, so only g0 was taken, and it was returned.
+    assert commits == [0] and leases.taken == ["g0"] and leases.released == ["g0"]
 
 
 def test_the_next_group_is_captured_while_the_last_stage_of_a_group_encodes(monkeypatch):
