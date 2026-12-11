@@ -9199,3 +9199,477 @@ def test_sourced_file_refs_resolve_from_the_callers_cwd_first(tmp_path):
     (wd / 'kit.sh').write_text(f'#!/usr/bin/env bash\nsource {lib}/common.sh\n', encoding='utf-8')
     t, _p, f = mh._extract_wip_tokens_and_paths_from_job(f'bash {wd}/kit.sh', str(wd), roots, tracked_files_cache={})
     assert f == [] and 'cwd606' in t, (t, f)
+
+
+def test_wip_slots_workdir_worktrees_item_id_attribution_fail_closed(cluster):
+    """Item #617 Part A: item-less wip-slots records with a workdir inherit worktrees.item_id
+    strictly via canonical/normalized path matching; missing/unknown/NULL/ambiguous/main-checkout/
+    malformed records stay untagged and fail-closed blocked; explicit item_id takes precedence."""
+    raptor_cache = cluster['raptor_cache']
+    kakapo_cache = cluster['remote_caches']['kakapo']
+    state_dir = raptor_cache.parent
+    age_48h = FIXED_NOW.timestamp() - 48.0 * 3600.0
+    inv = mh.load_cluster_inventory(cluster['config'])
+
+    # 1. Fail-closed schema check when worktrees table exists but lacks required columns.
+    for bad_ddl in (
+        'CREATE TABLE worktrees (path TEXT PRIMARY KEY)',
+        'CREATE TABLE worktrees (item_id INTEGER)',
+    ):
+        bad_db = cluster['tmp'] / f'bad_wt_{abs(hash(bad_ddl))}.db'
+        c = _init_peerswarm_db(bad_db)
+        c.execute(bad_ddl)
+        c.commit()
+        c.close()
+        with pytest.raises(mh.LivenessError, match='worktrees table missing required columns'):
+            mh.load_peerswarm_liveness(bad_db, inv)
+
+    # 2. Absent worktrees table: load_peerswarm_liveness returns empty map (fail-closed untagged).
+    liv_no_wt = mh.load_peerswarm_liveness(cluster['db'], inv)
+    assert liv_no_wt.worktree_item_ids == {}
+
+    # 3. Create worktree directories and symlink aliases for attribution tests.
+    tasks_dir = state_dir / 'peers/claude/tasks'
+    wt_idle = tasks_dir / 'idle-410'
+    wt_idle_slash = tasks_dir / 'idle-411'
+    wt_sym_target = tasks_dir / 'idle-412-real'
+    wt_sym_link = tasks_dir / 'idle-412-link'
+    wt_active = tasks_dir / 'active-632'
+    wt_null = tasks_dir / 'null-item'
+    wt_unknown = state_dir / 'caches/builds/scratch-source-base'
+    wt_ambig_real = tasks_dir / 'ambig-real'
+    wt_ambig_link = tasks_dir / 'ambig-link'
+    wt_explicit_override = tasks_dir / 'failing-591'
+    for d in (
+        wt_idle, wt_idle_slash, wt_sym_target, wt_active, wt_null,
+        wt_unknown, wt_ambig_real, wt_explicit_override,
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+    wt_sym_link.symlink_to(wt_sym_target)
+    wt_ambig_link.symlink_to(wt_ambig_real)
+
+    # Active failing script (FIFO) for item 591 triggers scoped wip_liveness_incomplete blocking.
+    fifo_dir = state_dir / 'work/data/2026/12/11/i617-fifo'
+    fifo_dir.mkdir(parents=True, exist_ok=True)
+    fifo_sh = fifo_dir / 'pipe.sh'
+    os.mkfifo(fifo_sh)
+    other_active_dir = state_dir / 'work/data/2026/12/11/i617-active632'
+    other_active_dir.mkdir(parents=True, exist_ok=True)
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute('ALTER TABLE jobs ADD COLUMN item_id INTEGER')
+    conn.execute("""
+        CREATE TABLE worktrees (
+            path TEXT PRIMARY KEY,
+            peer_id TEXT NOT NULL,
+            task_slug TEXT NOT NULL,
+            branch TEXT NOT NULL,
+            item_id INTEGER,
+            created_at TEXT NOT NULL
+        )
+    """)
+    wt_rows = [
+        (os.path.realpath(wt_idle), 'claude', 'idle-410', 'work/claude/idle-410', 410),
+        (os.path.realpath(wt_idle_slash) + '/', 'claude', 'idle-411', 'work/claude/idle-411', 411),
+        (os.path.realpath(wt_sym_target), 'claude', 'idle-412', 'work/claude/idle-412', 412),
+        (os.path.realpath(wt_active), 'claude', 'active-632', 'work/claude/active-632', 632),
+        (os.path.realpath(wt_null), 'claude', 'null-item', 'work/claude/null-item', None),
+        (os.path.realpath(wt_ambig_real), 'claude', 'ambig-real', 'work/claude/ambig-real', 450),
+        (str(wt_ambig_link), 'claude', 'ambig-link', 'work/claude/ambig-link', 451),
+        (os.path.realpath(wt_explicit_override), 'claude', 'failing-591', 'work/claude/failing-591', 591),
+        # Even if main repo root somehow appears in worktrees, it must never attribute slots.
+        (os.path.realpath(cluster['repo']), 'agy', 'main-bad', 'dev', 499),
+    ]
+    for path_v, peer_v, slug_v, br_v, iid_v in wt_rows:
+        conn.execute(
+            "INSERT INTO worktrees (path, peer_id, task_slug, branch, item_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, '2026-12-11T00:00:00Z')",
+            (path_v, peer_v, slug_v, br_v, iid_v),
+        )
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
+        "VALUES (9501, 'fifo-591', 'u-9501.service', 'raptor', 'claude', 591, ?, '[]', ?, 'running')",
+        (str(fifo_dir), f'bash {fifo_sh}'),
+    )
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
+        "VALUES (9502, 'active-632-other-dir', 'u-9502.service', 'raptor', 'claude', 632, ?, '[]', 'echo ok', 'running')",
+        (str(other_active_dir),),
+    )
+    conn.commit()
+    conn.close()
+
+    # Create coordinator wip-slots records covering all attribution and fail-closed cases.
+    slot_specs: list[tuple[str, str, dict]] = [
+        ('i410', 's410', {'slot': 's410', 'wip_instance': 'i410', 'workdir': os.path.realpath(wt_idle)}),
+        ('i411', 's411', {'slot': 's411', 'wip_instance': 'i411', 'item_id': None, 'workdir': os.path.realpath(wt_idle_slash)}),
+        ('i412', 's412', {'slot': 's412', 'wip_instance': 'i412', 'item_id': '', 'workdir': str(wt_sym_link)}),
+        ('i632', 's632', {'slot': 's632', 'wip_instance': 'i632', 'workdir': os.path.realpath(wt_active)}),
+        ('iexp', 'sexp', {'slot': 'sexp', 'wip_instance': 'iexp', 'item_id': 400, 'workdir': os.path.realpath(wt_explicit_override)}),
+        ('inowd', 'snowd', {'slot': 'snowd', 'wip_instance': 'inowd'}),
+        ('iunk', 'sunk', {'slot': 'sunk', 'wip_instance': 'iunk', 'workdir': os.path.realpath(wt_unknown)}),
+        ('inull', 'snull', {'slot': 'snull', 'wip_instance': 'inull', 'workdir': os.path.realpath(wt_null)}),
+        ('irel', 'srel', {'slot': 'srel', 'wip_instance': 'irel', 'workdir': 'peers/claude/tasks/idle-410'}),
+        ('imain', 'smain', {'slot': 'smain', 'wip_instance': 'imain', 'workdir': os.path.realpath(cluster['repo'])}),
+        ('iambig', 'sambig', {'slot': 'sambig', 'wip_instance': 'iambig', 'workdir': str(wt_ambig_link)}),
+        ('imalformed', 'smal', {'slot': 'smal', 'wip_instance': 'imalformed', 'item_id': 'bogus', 'workdir': os.path.realpath(wt_idle)}),
+        ('imixed', 'smix1', {'slot': 'smix1', 'wip_instance': 'imixed', 'workdir': os.path.realpath(wt_idle)}),
+        ('imixed', 'smix2', {'slot': 'smix2', 'wip_instance': 'imixed', 'workdir': os.path.realpath(wt_null)}),
+    ]
+    all_insts: list[str] = []
+    for inst, slot_name, payload in slot_specs:
+        if inst not in all_insts:
+            all_insts.append(inst)
+        raw_bytes = json.dumps(payload).encode('utf-8')
+        _make_file(raptor_cache / f'wip-slots/{inst}/{slot_name}.json', age=age_48h, content=raw_bytes)
+        _make_file(raptor_cache / f'wip-slots/{slot_name}.json', age=age_48h, content=raw_bytes)
+
+    k_roots: dict[str, Path] = {}
+    for inst in all_insts:
+        wr = kakapo_cache / f'builds/wip-{inst}'
+        _make_file(wr / 'slots/s1/META.json', age=age_48h)
+        _backdate_tree(wr, age=age_48h)
+        k_roots[inst] = wr
+
+    # Direct verification of _load_wip_slots_state attribution map.
+    liv = mh.load_peerswarm_liveness(cluster['db'], inv)
+    _smap, _recent, active_insts, slot_item_ids = mh._load_wip_slots_state(
+        raptor_cache,
+        FIXED_NOW.timestamp() - 24.0 * 3600.0,
+        [],
+        [],
+        now_ts=FIXED_NOW.timestamp(),
+        active_item_ids=liv.active_item_ids,
+        active_workdirs=liv.active_job_workdirs,
+        ignore_workdirs={str(inv.repo_root)},
+        worktree_item_ids=liv.worktree_item_ids,
+    )
+    assert slot_item_ids == {
+        'i410': [410],
+        'i411': [411],
+        'i412': [412],
+        'i632': [632],
+        'iexp': [400],
+    }, slot_item_ids
+    assert 'i632' in active_insts, active_insts
+    for untagged in ('inowd', 'iunk', 'inull', 'irel', 'imain', 'iambig', 'imalformed', 'imixed'):
+        assert untagged not in slot_item_ids, (untagged, slot_item_ids)
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_617', cluster['tmp'] / 'dk_617.json', [])
+
+    def run_kakapo(host: str, payload: dict, timeout: int) -> dict:
+        return agent.run_host_agent({**payload, 'cache_root': str(kakapo_cache), 'docker_bin': str(fake_dk)})
+
+    # End-to-end --plan with failing job #9501 (item 591) + active job #9502 (item 632).
+    ec, rep = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo',
+        allow_busy=True, apply=False, now_utc=FIXED_NOW, remote_runner=run_kakapo,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec == 0, rep
+    kh = rep['hosts'][0]
+    cands = {c['target'] for c in kh['candidates']}
+    kept_map = {k['target']: k['reasons'] for k in kh['kept']}
+
+    reclaimable_insts = ('i410', 'i411', 'i412', 'iexp')
+    blocked_insts = ('inowd', 'iunk', 'inull', 'irel', 'imain', 'iambig', 'imalformed', 'imixed')
+    for inst in reclaimable_insts:
+        assert str(agent.real(k_roots[inst])) in cands, (inst, kept_map.get(str(agent.real(k_roots[inst]))))
+    assert str(agent.real(k_roots['i632'])) not in cands
+    assert any('active_wip_slot:i632' in r for r in kept_map[str(agent.real(k_roots['i632']))]), kept_map
+    for inst in blocked_insts:
+        target = str(agent.real(k_roots[inst]))
+        assert target not in cands, (inst, cands)
+        assert any('wip_liveness_incomplete:#9501' in r for r in kept_map[target]), (inst, kept_map[target])
+
+    # Item-less failing job (#9501 with item_id=NULL) keeps all untagged blocked while attributed idle stay reclaimable.
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute('UPDATE jobs SET item_id = NULL WHERE id = 9501')
+    conn.commit()
+    conn.close()
+
+    ec2, rep2 = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo',
+        allow_busy=True, apply=False, now_utc=FIXED_NOW, remote_runner=run_kakapo,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec2 == 0, rep2
+    cands2 = {c['target'] for c in rep2['hosts'][0]['candidates']}
+    for inst in reclaimable_insts:
+        assert str(agent.real(k_roots[inst])) in cands2, inst
+    for inst in ('i632', *blocked_insts):
+        assert str(agent.real(k_roots[inst])) not in cands2, inst
+
+    # Apply path refreshes fresh_liveness.worktree_item_ids cleanly: attributed idle removed, untagged kept!
+    ec3, rep3 = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo',
+        allow_busy=True, apply=True, actor='agy', now_utc=FIXED_NOW, remote_runner=run_kakapo,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec3 == 0, rep3
+    for inst in reclaimable_insts:
+        assert not k_roots[inst].exists(), inst
+    for inst in ('i632', *blocked_insts):
+        assert k_roots[inst].exists(), inst
+
+
+def test_wip_sh_resolves_and_exports_peerswarm_item_id_from_worktree(tmp_path):
+    """Item #617 Part B: wip_resolve_peerswarm_item_id + peerswarm_worktree_item_id resolve and
+    export PEERSWARM_ITEM_ID inside a peerswarm worktree so release_record_wip_slot writes item_id
+    natively; preserves existing PEERSWARM_ITEM_ID/PEERSWARM_ITEM and is a clean no-op outside a
+    worktree or when DB/worktrees mapping is missing/NULL/ambiguous/corrupt."""
+    ws_root = tmp_path / 'ws'
+    state_dir = ws_root / 'peerswarm.state'
+    db_path = state_dir / 'work' / 'peerswarm.db'
+    cache_root = state_dir / 'caches'
+    cache_root.mkdir(parents=True)
+    (ws_root / 'peerswarm.toml').write_text(
+        '[project]\nname = "cuteafd"\nstate_dir = "peerswarm.state"\n',
+        encoding='utf-8',
+    )
+
+    wt_617 = state_dir / 'peers/agy/tasks/cachegc-617'
+    wt_617_sym = tmp_path / 'sym-cachegc-617'
+    wt_null = state_dir / 'peers/agy/tasks/null-item'
+    wt_unreg = state_dir / 'peers/agy/tasks/unregistered'
+    wt_ambig_a = state_dir / 'peers/agy/tasks/ambig-a'
+    wt_ambig_b = state_dir / 'peers/agy/tasks/ambig-b'
+    outside_dir = tmp_path / 'outside-checkout'
+    for d in (wt_617, wt_null, wt_unreg, wt_ambig_a, outside_dir):
+        d.mkdir(parents=True)
+    wt_617_sym.symlink_to(wt_617)
+    wt_ambig_b.symlink_to(wt_ambig_a)
+    subprocess.run(['git', 'init', '-b', 'work/agy/cachegc-617', str(wt_617)], check=True, capture_output=True)
+
+    conn = _init_peerswarm_db(db_path)
+    conn.execute("""
+        CREATE TABLE worktrees (
+            path TEXT PRIMARY KEY,
+            peer_id TEXT NOT NULL,
+            task_slug TEXT NOT NULL,
+            branch TEXT NOT NULL,
+            item_id INTEGER,
+            created_at TEXT NOT NULL
+        )
+    """)
+    conn.executemany(
+        "INSERT INTO worktrees (path, peer_id, task_slug, branch, item_id, created_at) "
+        "VALUES (?, 'agy', ?, 'b', ?, '2026-12-11T00:00:00Z')",
+        [
+            (os.path.realpath(wt_617), 'cachegc-617', 617),
+            (os.path.realpath(wt_null), 'null-item', None),
+            (os.path.realpath(wt_ambig_a), 'ambig-a', 701),
+            (str(wt_ambig_b), 'ambig-b', 702),
+            # Main checkout row must never attribute.
+            (os.path.realpath(ws_root), 'main', 999),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    # Extract real wip_resolve_peerswarm_item_id function definition from wip.sh.
+    wip_func = subprocess.check_output(
+        ['awk', '/^wip_resolve_peerswarm_item_id\\(\\) \\{/,/^\\}/', str(ROOT / 'wip.sh')],
+        text=True,
+    )
+    assert 'peerswarm_worktree_item_id' in wip_func, wip_func
+
+    common_sh = ROOT / 'scripts/lib/release-common.sh'
+
+    def run_resolve(workdir: Path, *, extra_env: dict[str, str] | None = None, record_slot: str | None = None):
+        env = {
+            k: v for k, v in os.environ.items()
+            if k not in ('PEERSWARM_ITEM_ID', 'PEERSWARM_ITEM', 'PEERSWARM_ROOT', 'CUTEAFD_CACHE_ROOT', 'WIP_INSTANCE')
+        }
+        env['CUTEAFD_CACHE_ROOT'] = str(cache_root)
+        env['WIP_INSTANCE'] = 'inst617'
+        if extra_env:
+            env.update(extra_env)
+        record_cmd = f'release_record_wip_slot "{record_slot}"\n' if record_slot else ''
+        script = (
+            'set -euo pipefail\n'
+            f'source "{common_sh}"\n'
+            f'repo_root="{workdir}"\n'
+            f'{wip_func}\n'
+            'wip_resolve_peerswarm_item_id\n'
+            f'{record_cmd}'
+            'python3 -c \'import json, os; print(json.dumps({"PEERSWARM_ITEM_ID": os.environ.get("PEERSWARM_ITEM_ID"), "PEERSWARM_ITEM": os.environ.get("PEERSWARM_ITEM")}))\'\n'
+        )
+        res = subprocess.run(['bash', '-c', script], env=env, capture_output=True, text=True, check=True)
+        return json.loads(res.stdout.strip().splitlines()[-1])
+
+    # 1. Inside peerswarm worktree with PEERSWARM_ITEM_ID unset -> resolves, exports, and writes wip-slots item_id!
+    out = run_resolve(wt_617, record_slot='slot-auto-617')
+    assert out['PEERSWARM_ITEM_ID'] == '617', out
+    rec = json.loads((cache_root / 'wip-slots/inst617/slot-auto-617.json').read_text(encoding='utf-8'))
+    assert rec['item_id'] == 617
+    assert rec['workdir'] == os.path.realpath(wt_617)
+    assert rec['branch'] == 'work/agy/cachegc-617'
+
+    # 2. Symlinked path to the same worktree -> still resolves 617!
+    assert run_resolve(wt_617_sym)['PEERSWARM_ITEM_ID'] == '617'
+
+    # 3. Existing PEERSWARM_ITEM_ID or PEERSWARM_ITEM preserved (takes precedence over DB).
+    out_set = run_resolve(wt_617, extra_env={'PEERSWARM_ITEM_ID': '888'}, record_slot='slot-explicit-888')
+    assert out_set['PEERSWARM_ITEM_ID'] == '888'
+    rec_exp = json.loads((cache_root / 'wip-slots/inst617/slot-explicit-888.json').read_text(encoding='utf-8'))
+    assert rec_exp['item_id'] == 888
+
+    out_legacy = run_resolve(wt_617, extra_env={'PEERSWARM_ITEM': '777'})
+    assert out_legacy['PEERSWARM_ITEM_ID'] is None
+    assert out_legacy['PEERSWARM_ITEM'] == '777'
+
+    # 4. NULL item_id, unregistered worktree, main checkout, outside checkout, ambiguous symlink -> clean no-op!
+    for path_case, slot_name in (
+        (wt_null, 'slot-null'),
+        (wt_unreg, None),
+        (ws_root, None),
+        (outside_dir, None),
+        (wt_ambig_b, None),
+    ):
+        res = run_resolve(path_case, record_slot=slot_name)
+        assert res['PEERSWARM_ITEM_ID'] is None, (path_case, res)
+    rec_null = json.loads((cache_root / 'wip-slots/inst617/slot-null.json').read_text(encoding='utf-8'))
+    assert 'item_id' not in rec_null
+
+    # 5. Missing DB / corrupt DB / DB without worktrees table -> never fails wip.sh, leaves unset!
+    db_path.unlink()
+    assert run_resolve(wt_617)['PEERSWARM_ITEM_ID'] is None
+
+    db_path.write_text('not a valid sqlite database', encoding='utf-8')
+    assert run_resolve(wt_617)['PEERSWARM_ITEM_ID'] is None
+
+    db_path.unlink()
+    c_no_wt = _init_peerswarm_db(db_path)
+    c_no_wt.close()
+    assert run_resolve(wt_617)['PEERSWARM_ITEM_ID'] is None
+
+
+def test_peerswarm_worktree_item_id_innermost_nested_and_leaked_env_isolation(tmp_path):
+    """Regression for cpu-gate #11029: peerswarm_worktree_item_id must pick the innermost
+    owning workspace/state-dir for workdir even when nested inside another
+    `<outer>/peerswarm.state/caches/builds/...` (or `<outer>/peerswarm.state/peers/...`) tree
+    and even when outer PEERSWARM_ROOT / PEERSWARM_STATE_DIR env vars are inherited."""
+    outer_root = tmp_path / 'outer'
+    outer_state = outer_root / 'peerswarm.state'
+    outer_db = outer_state / 'work' / 'peerswarm.db'
+    (outer_state / 'caches').mkdir(parents=True)
+    (outer_root / 'peerswarm.toml').write_text(
+        '[project]\nname = "cuteafd"\nstate_dir = "peerswarm.state"\n',
+        encoding='utf-8',
+    )
+
+    nested_tmp = outer_state / 'caches' / 'builds' / 'wave68-land' / 'head' / 'tmp'
+    inner_ws = nested_tmp / 'ws'
+    inner_state = inner_ws / 'peerswarm.state'
+    inner_db = inner_state / 'work' / 'peerswarm.db'
+    inner_wt = inner_state / 'peers' / 'agy' / 'tasks' / 'cachegc-617'
+    inner_wt_sym = nested_tmp / 'sym-cachegc-617'
+    outer_outside = nested_tmp / 'outside-checkout'
+    inner_wt.mkdir(parents=True)
+    outer_outside.mkdir(parents=True)
+    inner_wt_sym.symlink_to(inner_wt)
+    (inner_ws / 'peerswarm.toml').write_text(
+        '[project]\nname = "cuteafd"\nstate_dir = "peerswarm.state"\n',
+        encoding='utf-8',
+    )
+    # Real git worktrees carry a tracked peerswarm.toml inside the worktree itself.
+    (inner_wt / 'peerswarm.toml').write_text(
+        '[project]\nname = "cuteafd"\nstate_dir = "peerswarm.state"\n',
+        encoding='utf-8',
+    )
+
+    # Also nest a workspace inside `<outer>/peerswarm.state/peers/...` to prove innermost wins
+    # even when both inner and outer ancestors contain `workdir` under `peers/`.
+    peer_nested_ws = outer_state / 'peers' / 'agy' / 'tasks' / 'outer-task' / 'tmp' / 'ws'
+    peer_nested_state = peer_nested_ws / 'peerswarm.state'
+    peer_nested_db = peer_nested_state / 'work' / 'peerswarm.db'
+    peer_nested_wt = peer_nested_state / 'peers' / 'agy' / 'tasks' / 'nested-618'
+    peer_nested_wt.mkdir(parents=True)
+    (peer_nested_ws / 'peerswarm.toml').write_text(
+        '[project]\nname = "cuteafd"\nstate_dir = "peerswarm.state"\n',
+        encoding='utf-8',
+    )
+
+    # Standalone state_dir (no sibling peerswarm.toml, only work/peerswarm.db).
+    standalone_state = nested_tmp / 'standalone-state'
+    standalone_db = standalone_state / 'work' / 'peerswarm.db'
+    standalone_wt = standalone_state / 'peers' / 'agy' / 'tasks' / 'standalone-619'
+    standalone_wt.mkdir(parents=True)
+
+    def _seed_wt_db(db_file: Path, entries: list[tuple[str, str, int | None]]) -> None:
+        conn = _init_peerswarm_db(db_file)
+        conn.execute("""
+            CREATE TABLE worktrees (
+                path TEXT PRIMARY KEY,
+                peer_id TEXT NOT NULL,
+                task_slug TEXT NOT NULL,
+                branch TEXT NOT NULL,
+                item_id INTEGER,
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.executemany(
+            "INSERT INTO worktrees (path, peer_id, task_slug, branch, item_id, created_at) "
+            "VALUES (?, 'agy', ?, 'b', ?, '2026-12-11T00:00:00Z')",
+            entries,
+        )
+        conn.commit()
+        conn.close()
+
+    # Outer DB deliberately holds conflicting decoy item_ids for the nested paths so any escape
+    # to the outer workspace fails loudly instead of silently returning None.
+    _seed_wt_db(outer_db, [
+        (os.path.realpath(inner_wt), 'decoy-inner', 888),
+        (os.path.realpath(inner_ws), 'decoy-inner-main', 887),
+        (os.path.realpath(peer_nested_wt), 'decoy-peer-nested', 886),
+        (os.path.realpath(standalone_wt), 'decoy-standalone', 885),
+    ])
+    _seed_wt_db(inner_db, [
+        (os.path.realpath(inner_wt), 'cachegc-617', 617),
+        (os.path.realpath(inner_ws), 'main', 999),
+    ])
+    _seed_wt_db(peer_nested_db, [
+        (os.path.realpath(peer_nested_wt), 'nested-618', 618),
+    ])
+    _seed_wt_db(standalone_db, [
+        (os.path.realpath(standalone_wt), 'standalone-619', 619),
+    ])
+
+    peerswarm_sh = ROOT / 'scripts/lib/peerswarm.sh'
+
+    def resolve_item(workdir: Path, extra_env: dict[str, str]) -> str:
+        env = {
+            k: v for k, v in os.environ.items()
+            if k not in ('PEERSWARM_ITEM_ID', 'PEERSWARM_ITEM', 'PEERSWARM_ROOT', 'PEERSWARM_STATE_DIR')
+        }
+        env.update(extra_env)
+        res = subprocess.run(
+            ['bash', '-c', f'set -euo pipefail; source "{peerswarm_sh}"; peerswarm_worktree_item_id "$1"', '_', str(workdir)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return res.stdout.strip()
+
+    env_cases = [
+        {},
+        {'PEERSWARM_ROOT': str(outer_root)},
+        {'PEERSWARM_STATE_DIR': str(outer_state)},
+        {'PEERSWARM_ROOT': str(outer_root), 'PEERSWARM_STATE_DIR': str(outer_state)},
+    ]
+    for extra in env_cases:
+        assert resolve_item(inner_wt, extra) == '617', extra
+        assert resolve_item(inner_wt_sym, extra) == '617', extra
+        assert resolve_item(peer_nested_wt, extra) == '618', extra
+        assert resolve_item(standalone_wt, extra) == '619', extra
+        # Main checkout and non-worktree directory must stay empty even with decoy outer rows.
+        assert resolve_item(inner_ws, extra) == '', extra
+        assert resolve_item(outer_outside, extra) == '', extra
+
+    # If the owning inner DB is missing, fail closed (empty) — never fall through to outer decoy 888!
+    inner_db.unlink()
+    for extra in env_cases:
+        assert resolve_item(inner_wt, extra) == '', extra
+        assert resolve_item(inner_wt_sym, extra) == '', extra
