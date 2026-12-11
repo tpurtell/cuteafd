@@ -47,7 +47,7 @@ def test_explicit_list_and_legacy_isolation(tmp_path):
     assert not output.exists()
 
 
-def test_worker_refuses_wrong_identity_or_unactivated_pin(tmp_path):
+def test_worker_refuses_wrong_identity_or_unactivated_pin(tmp_path, monkeypatch):
     payload = ling.candidate_worklist(tmp_path / "private", REV, TREE, format="fp8")[0]
     for change in ({"sms": 188}, {"role": "rtx"}, {"program_records": False},
                    {"host_admission": False}, {"selected_objects": []},
@@ -55,15 +55,30 @@ def test_worker_refuses_wrong_identity_or_unactivated_pin(tmp_path):
                    {"output": str(tmp_path / "placement-inputs" / "current")}):
         with pytest.raises(ValueError):
             ling.validate_worker_payload({**payload, **change})
-    # Pinned B13 has no Ling class native source; fail before output or compile.
-    identity, _, _ = ling.validate_worker_payload(payload)
-    with pytest.raises(ValueError, match="pin/tree"):
-        ling.require_candidate_source(ROOT, identity, "1" * 40, TREE)
-    with pytest.raises(ValueError, match="native source is not present"):
-        ling.require_candidate_source(ROOT, identity, REV, TREE)
-    with pytest.raises(ValueError, match="native source is not present"):
-        compare_sm.worker(payload)
-    assert not Path(payload["output"]).exists()
+    # Explicit absent-class source fixture so this control stays valid after
+    # the future pin activates. Never import or compile from the fixture.
+    source_root = tmp_path / "absent-class-source"
+    lock = source_root / "third_party/sparkinfer.lock.json"
+    lock.parent.mkdir(parents=True)
+    lock.write_text(json.dumps(PIN))
+    for relative, declaration in (
+            ("integration/cuteafd/fp8_moe.py", "def previous_geometry(): pass"),
+            ("moe/_shared/kernels/w4a16/mixed_trellis.py", "def compile_mixed_trellis(): pass")):
+        native = source_root / "third_party/sparkinfer/b12x" / relative
+        native.parent.mkdir(parents=True, exist_ok=True)
+        native.write_text(declaration)
+    monkeypatch.setattr(compare_sm, "ROOT", source_root)
+    monkeypatch.setattr(compare_sm, "ling_decode_source", lambda: ling)
+    for fmt in ling.FORMATS:
+        candidate = ling.candidate_worklist(tmp_path / "private", REV, TREE, format=fmt)[0]
+        identity, _, _ = ling.validate_worker_payload(candidate)
+        with pytest.raises(ValueError, match="pin/tree"):
+            ling.require_candidate_source(source_root, identity, "1" * 40, TREE)
+        with pytest.raises(ValueError, match="native source is not present"):
+            ling.require_candidate_source(source_root, identity, REV, TREE)
+        with pytest.raises(ValueError, match="native source is not present"):
+            compare_sm.worker(candidate)
+        assert not Path(candidate["output"]).exists()
     for path in (tmp_path / "placement-inputs" / "key", tmp_path / "current"):
         with pytest.raises(ValueError):
             ling.candidate_worklist(path, REV, TREE)
