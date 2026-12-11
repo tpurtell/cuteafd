@@ -482,7 +482,7 @@
         "SPECULATOR": "dflash2",
         "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:REPLACE-ME-v7-rc",
         "MODEL_ID": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC",
-        "MODEL_REVISION": "83da6981e57e110fd1ba166e0a989c411e4289b6",
+        "MODEL_REVISION": "175fb98fab962a07f9ec77d51c0f7505eb0091b6",
         "SPARK_0_HOST": "REPLACE-ME-spark-0",
         "SPARK_0_LANE_A": "192.0.2.1",
         "SPARK_1_HOST": "REPLACE-ME-spark-1",
@@ -509,7 +509,7 @@
         "EXPERT_BACKEND": "local",
         "SPECULATOR": "dflash2",
         "MODEL_ID": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC",
-        "MODEL_REVISION": "83da6981e57e110fd1ba166e0a989c411e4289b6",
+        "MODEL_REVISION": "175fb98fab962a07f9ec77d51c0f7505eb0091b6",
         "CORE_VIEW": "k8-compact"
       }
     },
