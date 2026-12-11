@@ -318,7 +318,8 @@ fn solve_inner(
                     &mut allocs,
                     "gathered-logits",
                     gpu,
-                    s.head_rows * cfg.vocab_size * 2,
+                    crate::families::lfm3::gathered_logit_bytes(s.head_rows, cfg.vocab_size)
+                        .context("gathered logit extent overflow")?,
                     Category::Workspace,
                     "target vocabulary",
                 );
