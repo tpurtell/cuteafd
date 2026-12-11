@@ -285,6 +285,7 @@ mod tests {
     struct HeaderFixture {
         revision: String,
         config_sha256: String,
+        header_bytes: u64,
         header_sha256: String,
         header_audit_sha256: String,
         shard: String,
@@ -321,7 +322,7 @@ mod tests {
                     name: r.name.clone(),
                     dtype: DType::from_safetensors(&r.dtype),
                     shape: r.shape.clone(),
-                    byte_offset: r.file_offsets[0],
+                    byte_offset: 8 + fixture.header_bytes + r.file_offsets[0],
                     byte_length: r.payload_bytes,
                 }
             })
@@ -344,7 +345,10 @@ mod tests {
         for (read, region) in plan.reads.iter().zip(&fixture.regions) {
             let view = plan.weights.view(&region.name).unwrap();
             assert_eq!(read.metadata.name, region.name);
-            assert_eq!(read.metadata.byte_offset, region.file_offsets[0]);
+            assert_eq!(
+                read.metadata.byte_offset,
+                8 + fixture.header_bytes + region.file_offsets[0]
+            );
             assert_eq!(view.offset(), region.proposed_offset, "{}", region.name);
             assert_eq!(
                 view.bytes(),
@@ -532,7 +536,7 @@ mod tests {
         file.read_exact(&mut length)?;
         let n = usize::try_from(u64::from_le_bytes(length))?;
         // This authentic shard has a known exact header size.
-        assert_eq!(n, 170_813);
+        assert_eq!(u64::try_from(n)?, fixture.header_bytes);
         let mut header = vec![0u8; n];
         file.read_exact(&mut header)?;
         assert_eq!(

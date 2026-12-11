@@ -1,6 +1,7 @@
 {
   "revision": "e3042e5f03c61d012b1574a0956bb03b16f464fc",
   "config_sha256": "89928926dad988661c68cb24cf4b5e4e5090fc00ca11449d76afa6892e4d62cf",
+  "header_bytes": 170813,
   "header_sha256": "cff76e76a0adcc05ef933ce900ac8734c08c6ac59c9172511cf9f69d56df0afb",
   "header_audit_sha256": "905247ce84e787e0c90b7097a0fee38e40538a914245f505cd64b1474b81cb1a",
   "shard": "model-00001-of-00054.safetensors",
