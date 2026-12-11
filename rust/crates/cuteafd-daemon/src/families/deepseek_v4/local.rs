@@ -407,27 +407,29 @@ impl<'a> LocalExperts<'a> {
     }
 
     /// The export directory of every capacity, or None when the package is absent. Every
-    /// selected export that is present must carry its capacity's activations, whatever else
-    /// the installation holds: a mislabeled export never runs another precision. A missing
-    /// FITQ WS A8 sibling whose A16 twin is installed fails closed; any other missing export
-    /// means no package for this geometry.
+    /// selected export that is present is validated first and must carry its capacity's
+    /// activations, whatever else the installation holds or lacks: a mislabeled install is
+    /// rejected, never treated as absent and never run at another precision. Only then does
+    /// a missing export decide: a FITQ WS A8 sibling whose A16 twin is installed fails
+    /// closed; any other missing export means no package for this geometry.
     fn exl3_exports(directory: &Path, capacities: &[u32], prefill: Exl3Prefill) -> Result<Option<Vec<std::path::PathBuf>>> {
         let directories: Vec<_> = capacities.iter().map(|&c| prefill.directory(directory, c)).collect();
-        for (export, &capacity) in directories.iter().zip(capacities) {
-            if export.join("v41_exl3.json").is_file() { continue; }
-            ensure!(!(prefill.a8(capacity) && directory.join(format!("m{capacity}/v41_exl3.json")).is_file()),
-                "FITQ_PREFILL=int8 needs the FITQ WS A8 export {}; FITQ_PREFILL=exact keeps A16 prefill", export.display());
-            tracing::warn!(package = %export.display(), "no coordinator EXL3 package for this geometry; \
-                build with CUTEAFD_*_EXPERT_FAMILIES=<family>:exl3-k<tiers> to keep layers local");
-            return Ok(None);
-        }
+        let mut missing = None;
         for (export, &capacity) in directories.iter().zip(capacities) {
             let path = export.join("v41_exl3.json");
+            if !path.is_file() { missing.get_or_insert((export, capacity)); continue; }
             let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
                 .with_context(|| path.display().to_string())?).with_context(|| path.display().to_string())?;
             prefill.check_export(capacity, &meta).with_context(|| path.display().to_string())?;
         }
-        Ok(Some(directories))
+        let Some((export, _)) = missing else { return Ok(Some(directories)) };
+        if let Some((sibling, _)) = directories.iter().zip(capacities).find(|&(export, &capacity)| prefill.a8(capacity)
+            && !export.join("v41_exl3.json").is_file() && directory.join(format!("m{capacity}/v41_exl3.json")).is_file()) {
+            anyhow::bail!("FITQ_PREFILL=int8 needs the FITQ WS A8 export {}; FITQ_PREFILL=exact keeps A16 prefill", sibling.display());
+        }
+        tracing::warn!(package = %export.display(), "no coordinator EXL3 package for this geometry; \
+            build with CUTEAFD_*_EXPERT_FAMILIES=<family>:exl3-k<tiers> to keep layers local");
+        Ok(None)
     }
 
     /// The whole (world 1) EXL3 layers [`Self::load`] keeps resident within
@@ -748,6 +750,18 @@ mod tests {
         let error = format!("{:#}", select(Exl3Prefill::A8).unwrap_err());
         assert!(error.contains("m256-a8") && error.contains("activations"), "{error}");
         write("m256-a8", Some("a8"))?;
+        // A mislabeled present export is rejected even when another selected export is missing
+        // (review #1872): the install is malformed, not absent, so no fallback is taken.
+        write("m256-a8", None)?;
+        std::fs::remove_dir_all(root.path().join("m4096-a8"))?;
+        let error = format!("{:#}", select(Exl3Prefill::A8).unwrap_err());
+        assert!(error.contains("m256-a8") && error.contains("activations"), "{error}");
+        std::fs::write(root.path().join("m256-a8/v41_exl3.json"), b"{not json")?;
+        assert!(format!("{:#}", select(Exl3Prefill::A8).unwrap_err()).contains("m256-a8"));
+        // With the present exports valid, the same ordinary gap means the package is absent.
+        write("m256-a8", Some("a8"))?;
+        assert!(select(Exl3Prefill::A8)?.is_none());
+        write("m4096-a8", Some("a8"))?;
         // The complete package: both precisions select their own exports.
         for name in ["m256", "m4096"] { write(name, None)?; }
         assert_eq!(names(select(Exl3Prefill::A16)?.unwrap()), ["m1", "m128", "m256", "m4096"]);
