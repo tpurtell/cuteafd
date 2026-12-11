@@ -26,27 +26,17 @@ pub(crate) fn range(buffer: CuteafdDeviceBuffer) -> DeviceRange {
     }
 }
 
-/// One device-owned stream and its nonblocking event probe.
+/// One device-owned stream and the events recorded on it, in submission order.
 struct StreamState<'a> {
     device: Device<'a>,
     raw: *mut c_void,
-    probe: *mut c_void,
     pending: VecDeque<(u64, *mut c_void)>,
-    probing: Option<u64>,
 }
 impl<'a> StreamState<'a> {
     fn new(device: Device<'a>) -> Result<Self> {
         device.run(|| {
             let raw = device.library.cuda_stream_create()?;
-            let probe = match device.library.cuda_stream_create() {
-                Ok(probe) => probe,
-                Err(error) => {
-                    // SAFETY: this newly-created stream has no submitted work.
-                    let _ = unsafe { device.library.cuda_stream_destroy(raw) };
-                    return Err(error);
-                }
-            };
-            Ok(Self { device, raw, probe, pending: VecDeque::new(), probing: None })
+            Ok(Self { device, raw, pending: VecDeque::new() })
         })
     }
     fn synchronize(&self) -> Result<()> {
@@ -61,20 +51,16 @@ impl<'a> StreamState<'a> {
         };
         let _device = self.device.enter()?;
         let library = self.device.library;
-        if self.probing != Some(id) {
-            // SAFETY: both handles belong to this live state and its device.
-            unsafe { library.cuda_stream_wait_event(self.probe, event)?; }
-            self.probing = Some(id);
-        }
-        // SAFETY: the probe is live and its owning device is current.
-        if !unsafe { library.cuda_stream_query(self.probe)? } { return Ok(false); }
+        // Query the event itself: a probe stream would serialize waits in call
+        // order, so a later pending event would hide an earlier completed one.
+        // SAFETY: the event belongs to this live state and its device is current.
+        if !unsafe { library.cuda_event_query(event)? } { return Ok(false); }
         while let Some(&(pending, event)) = self.pending.front() {
             // SAFETY: this state's events up through `id` have completed.
             unsafe { library.cuda_event_destroy(event)?; }
             self.pending.pop_front();
             if pending == id { break; }
         }
-        self.probing = None;
         Ok(true)
     }
 }
@@ -85,9 +71,7 @@ impl Drop for StreamState<'_> {
             // destroying them; stream destruction alone is asynchronous.
             unsafe {
                 self.device.library.cuda_stream_synchronize(self.raw)?;
-                self.device.library.cuda_stream_synchronize(self.probe)?;
                 for &(_, event) in &self.pending { self.device.library.cuda_event_destroy(event)?; }
-                self.device.library.cuda_stream_destroy(self.probe)?;
                 self.device.library.cuda_stream_destroy(self.raw)?;
             }
             Ok(())
@@ -781,6 +765,47 @@ mod cuda_tests {
             }
         }
         engine.release_chunk(chunk)?;
+        Ok(())
+    }
+
+    /// A completed event must report complete even when a later event on the
+    /// same stream is still pending: the probe must query the event itself, not
+    /// a probe stream whose waits accumulate in call order.
+    #[test]
+    fn completed_queries_the_event_not_a_serialized_probe() -> Result<()> {
+        let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        // Declared before `state` so they outlive its Drop, which drains the
+        // pending copy into `buffer` from `source`.
+        let buffer = Allocation::new(device, 256, crate::shared::memory::TEST)?;
+        let source = [0u8; 256];
+        let mut state = StreamState::new(device)?;
+        // Event 1: recorded with no queued copy, so it is complete.
+        let event1 = device.run(|| {
+            let event = library.cuda_event_create()?;
+            // SAFETY: the event and stream belong to this live state and device.
+            unsafe { library.cuda_event_record(event, state.raw)?; }
+            Ok::<_, anyhow::Error>(event)
+        })?;
+        // Queue a copy on the stream, then record event 2: it stays pending
+        // until that copy completes.
+        device.run(|| {
+            // SAFETY: the buffer and stream belong to this live device.
+            unsafe { library.copy_h2d_async(buffer.buffer, &source, state.raw) }
+        })?;
+        let event2 = device.run(|| {
+            let event = library.cuda_event_create()?;
+            // SAFETY: the event and stream belong to this live state and device.
+            unsafe { library.cuda_event_record(event, state.raw)?; }
+            Ok::<_, anyhow::Error>(event)
+        })?;
+        state.pending.push_back((1, event1));
+        state.pending.push_back((2, event2));
+        // The later pending event must report incomplete...
+        assert!(!state.completed(2)?, "a pending event is not complete");
+        // ...and must not hide the earlier completed event.
+        assert!(state.completed(1)?, "a completed event must not be hidden by a later pending one");
         Ok(())
     }
 }
