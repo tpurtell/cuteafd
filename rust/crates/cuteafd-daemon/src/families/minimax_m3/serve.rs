@@ -77,6 +77,26 @@ fn attention_placement(peer: Option<i32>, requested: &str) -> Result<cuteafd_loa
 }
 
 impl ServeArgs {
+    /// Validate serving KV and resolve the per-lane decode/verify row budget at the public input
+    /// boundary before loading checkpoint files, native libraries, or allocating device storage.
+    pub(crate) fn resolve_decode_rows(&self) -> Result<u32> {
+        super::require_serving_kv(self.kv_layout)?;
+        super::validate_bms_decode_rows(self.kv_layout, self.decode_rows.as_option())?;
+        cuteafd_core::concurrency::validate("minimax_m3", u64::from(self.max_sequences))?;
+        let decode_rows = cuteafd_loader::plan::resolve_decode_rows(
+            "minimax_m3",
+            cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+                requested: self.decode_rows.as_option(),
+                concurrency: u64::from(self.max_sequences),
+                decode_lanes: 1,
+                rtx_gpus: 1 + usize::from(self.split_device.is_some()),
+                draft_length: self.draft_length.draft_length.map(|n| n as u32),
+            },
+        ).map_err(|error| anyhow::anyhow!("{error}"))?;
+        super::validate_bms_decode_rows(self.kv_layout, Some(decode_rows))?;
+        Ok(decode_rows)
+    }
+
     fn prefill(&self) -> Result<cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan> {
         use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
         let plan = prefill_shape(self.peers.len(), cuteafd_loader::plan::Family::prefill_limits(
@@ -100,21 +120,10 @@ pub(crate) fn resolved_settings(args: &ServeArgs, decode_rows: impl ToString) ->
 }
 
 pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
-    super::require_serving_kv(args.kv_layout)?;
+    let decode_rows = args.resolve_decode_rows()?;
     use crate::shared::qwen::scheduler::{self, Backend};
     use cuteafd_api::openai::{ModelProfile, NativeRequest};
     use std::sync::Mutex;
-    cuteafd_core::concurrency::validate("minimax_m3", u64::from(args.max_sequences))?;
-    let decode_rows = cuteafd_loader::plan::resolve_decode_rows(
-        "minimax_m3",
-        cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
-            requested: args.decode_rows.as_option(),
-            concurrency: u64::from(args.max_sequences),
-            decode_lanes: 1,
-            rtx_gpus: 1 + usize::from(args.split_device.is_some()),
-            draft_length: args.draft_length.draft_length.map(|n| n as u32),
-        },
-    ).map_err(|error| anyhow::anyhow!("{error}"))?;
     ensure!(matches!(args.token_io.embed_placement, crate::shared::token_io::EmbedPlacement::Gpu)
         && args.token_io.token_select == crate::shared::token_io::SelectPlacement::Device,
         "MiniMax serving requires admitted GPU embedding and device selection");
@@ -296,6 +305,52 @@ mod tests {
                 .value("attention-placement", "heads").publish();
             Ok(())
         })
+    }
+
+    #[test]
+    fn bms_serve_refuses_decode_rows_above_64_at_public_input_boundary() -> Result<()> {
+        use clap::Parser;
+        let parse = |extra: &[&str]| -> ServeArgs {
+            let argv = ["cuteafd", "serve-minimax", "--snapshot", "/missing/minimax", "--native-lib", "/missing/native.so"]
+                .into_iter().chain(extra.iter().copied());
+            let crate::cli::Commands::ServeMinimax(args) = crate::cli::Cli::try_parse_from(argv).unwrap().command
+                else { unreachable!() };
+            args
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+
+        // BMS layouts (promoted i4mr and unrotated i4m / i8:i4m) refuse > 64 before snapshot/native access,
+        // across both 1x and 2x RTX and regardless of concurrency.
+        for kv in ["i4mr", "i4m", "i8:i4m"] {
+            for (rows_str, rows) in [("65", 65usize), ("128", 128usize)] {
+                for extra in [
+                    &["--gqa-kv-cache", kv, "--decode-rows", rows_str][..],
+                    &["--gqa-kv-cache", kv, "--decode-rows", rows_str, "--split-device", "1"],
+                    &["--gqa-kv-cache", kv, "--decode-rows", rows_str, "--max-sequences", "1"],
+                ] {
+                    let args = parse(extra);
+                    let err = args.resolve_decode_rows().unwrap_err();
+                    assert_eq!(err.downcast_ref::<cuteafd_core::BmsError>(), Some(&cuteafd_core::BmsError::DecodeRows(rows)),
+                        "resolve_decode_rows({extra:?}): {err:#}");
+                    let run_err = runtime.block_on(run(args)).unwrap_err();
+                    assert_eq!(run_err.downcast_ref::<cuteafd_core::BmsError>(), Some(&cuteafd_core::BmsError::DecodeRows(rows)),
+                        "serve::run({extra:?}): {run_err:#}");
+                }
+            }
+            // auto and <= 64 remain accepted.
+            assert_eq!(parse(&["--gqa-kv-cache", kv]).resolve_decode_rows()?, 64);
+            assert_eq!(parse(&["--gqa-kv-cache", kv, "--decode-rows", "auto"]).resolve_decode_rows()?, 64);
+            assert_eq!(parse(&["--gqa-kv-cache", kv, "--decode-rows", "32"]).resolve_decode_rows()?, 32);
+            assert_eq!(parse(&["--gqa-kv-cache", kv, "--decode-rows", "64"]).resolve_decode_rows()?, 64);
+        }
+
+        // Non-BMS records (fp8, i8, bf16) keep MiniMax's wide decode capacity (> 64 up to 128).
+        for kv in ["fp8", "i8", "bf16"] {
+            assert_eq!(parse(&["--gqa-kv-cache", kv, "--decode-rows", "65"]).resolve_decode_rows()?, 65);
+            assert_eq!(parse(&["--gqa-kv-cache", kv, "--decode-rows", "128"]).resolve_decode_rows()?, 128);
+            assert_eq!(parse(&["--gqa-kv-cache", kv, "--decode-rows", "128", "--split-device", "1"]).resolve_decode_rows()?, 128);
+        }
+        Ok(())
     }
 
 }

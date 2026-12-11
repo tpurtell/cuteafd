@@ -34,6 +34,20 @@ pub(crate) fn require_serving_kv(layout: cuteafd_ffi::minimax_m3::KvLayout) -> a
     layout.require_serving()
 }
 
+/// Enforce the BMS open-page seal width cap (`KV_BMS_SEAL_ROWS = 64`) at every public input
+/// boundary (`plan`, `serve`, and `startup`) before resolving capacity or allocating storage.
+pub(crate) fn validate_bms_decode_rows(
+    layout: cuteafd_ffi::minimax_m3::KvLayout,
+    decode_rows: Option<u32>,
+) -> anyhow::Result<()> {
+    if layout.bms().is_some() {
+        if let Some(rows) = decode_rows.filter(|&rows| rows as usize > cuteafd_core::KV_BMS_SEAL_ROWS) {
+            return Err(cuteafd_core::BmsError::DecodeRows(rows as usize).into());
+        }
+    }
+    Ok(())
+}
+
 /// `GQA_KV_CACHE`: every MiniMax record, BMS pages (`i4m`, `i8:i4m`, and Wave 2 rotated `i4mr`)
 /// included, gated where the program manifest is read; `i8:i4mr` stays refused everywhere.
 fn parse_target_kv(value: &str) -> Result<cuteafd_ffi::minimax_m3::KvLayout, String> {

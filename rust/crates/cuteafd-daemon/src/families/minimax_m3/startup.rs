@@ -66,6 +66,8 @@ fn fix_geometry() -> Result<()> {
 
 fn validate(options: &Options<'_>, cfg: &MiniMaxM3Config) -> Result<()> {
     super::require_serving_kv(options.kv_layout)?;
+    let decode_cap = if options.decode_rows == 0 { 64 } else { options.decode_rows };
+    super::validate_bms_decode_rows(options.kv_layout, Some(decode_cap))?;
     validate_devices(options.device, options.split_device)?;
     validate_wire(options.split_device, options.split_wire)?;
     cuteafd_core::concurrency::validate("minimax_m3", options.sequences)?;
