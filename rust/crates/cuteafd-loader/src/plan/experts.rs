@@ -125,6 +125,8 @@ pub enum SparkRecipeRefusal {
     Placement(cuteafd_core::tp_units::UnitMapError),
     #[error("{package} TP{world} splits the intermediate unevenly, which needs compact EXL3 storage; FITQ routed experts have no compact form, so use a Spark count that divides the H128 units evenly")]
     UnevenFitq { package: String, world: usize },
+    #[error("{package} TP{world} splits the intermediate unevenly, which needs compact EXL3 storage; Qwen4 MoE Spark layouts have none, so use a Spark count that divides the H128 units evenly (1, 2 or 4)")]
+    UnevenWorld { package: String, world: usize },
 }
 
 /// Typed Spark recipe of a unit-major package (`qwen4moe:fp8`): each rank stores the
@@ -380,14 +382,17 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
         return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
     }
     let native = matches!(family, "v41" | "dsv4f" | "dsv4p");
-    // MC-FITQ routed experts ship one GLM Flash package, exl3-glmf-k46-fitq (t4/t6 tiers).
-    let fitq = format == "exl3-k46-fitq" && family == "glmf";
+    // MC-FITQ routed experts ship one t4/t6 package per geometry: exl3-glmf-k46-fitq (GLM Flash)
+    // and exl3-qwen4moe-k46-fitq (Qwen4 MoE).
+    let fitq = format == "exl3-k46-fitq" && matches!(family, "glmf" | "qwen4moe");
     let exl3_tiers = format.strip_prefix("exl3-k").map(|rest| rest.strip_suffix("-mul1").unwrap_or(rest));
     let exl3 = fitq || exl3_tiers.is_some_and(|bits| (1..=2).contains(&bits.len())
         && bits.bytes().all(|bit| (b'2'..=b'6').contains(&bit))
         && (bits.len() == 1 || bits.as_bytes()[0] != bits.as_bytes()[1]))
         && (matches!(family, "dsv4p" | "glm" | "glmf" | "qwen4" | "kimik3" | "step5" | "muse" | "ml4" | "inkling2")
             || (matches!(family, "hy4f" | "hy4") && format.ends_with("-mul1"))
+            // Qwen4 MoE MC quants: K4 experts on the two-tier K4/K5 MCG or MUL1 package.
+            || (family == "qwen4moe" && matches!(format, "exl3-k45" | "exl3-k45-mul1"))
             // K4 checkpoint uses the two-tier K4/K5 MUL1 AOT package.
             // This is placement-only, not a serving-readiness switch.
             || (family == "ernie55f" && format == "exl3-k45-mul1")
@@ -421,6 +426,11 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     } else { policy.ownership_unit(intermediate, world) };
     if !(1..=8).contains(&world) || intermediate == 0 || intermediate % block != 0 || intermediate / block < world {
         return Err(SparkRecipeRefusal::GeometryInvalid { intermediate, world, block });
+    }
+    // Qwen4 MoE Spark layouts have no compact EXL3 storage for any codebook: only the worlds
+    // that split its four H128 blocks evenly (1, 2, 4).
+    if exl3 && family == "qwen4moe" && intermediate / block % world != 0 {
+        return Err(SparkRecipeRefusal::UnevenWorld { package: key.into(), world });
     }
     // Retired packages cannot acquire new aliases without a rebuild. Their
     // exported worlds, not historical fidelity/card admission, remain usable.
@@ -996,6 +1006,33 @@ mod tests {
         // FITQ packages exist for GLM Flash K4/K6 only.
         for wrong in ["glm:exl3-k46-fitq", "glmf:exl3-k34-fitq", "glmf:exl3-k4-fitq", "dsv4p:exl3-k46-fitq"] {
             assert!(matches!(spark_recipe(wrong, 2048, 4), Err(SparkRecipeRefusal::UnknownPackage(_))), "{wrong}");
+        }
+    }
+
+    /// Qwen4 MoE MC routed experts (MCG, MUL1, FITQ K4) run on Sparks only at the worlds that
+    /// split the four H128 units evenly, each rank one contiguous exact slice: no codebook has
+    /// compact Spark storage for this geometry.
+    #[test]
+    fn qwen4moe_mc_spark_recipes_take_even_worlds_only() {
+        use crate::formats::fp8_experts::Slicing;
+        for package in ["qwen4moe:exl3-k45", "qwen4moe:exl3-k45-mul1", "qwen4moe:exl3-k46-fitq"] {
+            assert_eq!(spark_worlds(package, 512), [1, 2, 4], "{package}");
+            for world in [1, 2, 4] {
+                let recipe = spark_serving_recipe(package, 512, world).unwrap();
+                assert_eq!((recipe.slicing, &recipe.widths, recipe.rule, &recipe.required_layouts),
+                    (Slicing::Blocks(128), &vec![512 / world; world], cuteafd_core::tp_units::UnitRule::Contiguous,
+                        &(0..world).map(|rank| format!("tp{world}-rank{rank}")).collect::<Vec<_>>()), "{package} TP{world}");
+            }
+            assert!(matches!(spark_recipe(package, 512, 3), Err(SparkRecipeRefusal::UnevenWorld { .. })
+                | Err(SparkRecipeRefusal::UnevenFitq { .. })), "{package}");
+            for world in 5..=8 {
+                assert!(matches!(spark_recipe(package, 512, world), Err(SparkRecipeRefusal::GeometryInvalid { .. })),
+                    "{package} TP{world}");
+            }
+        }
+        // The K4 experts ship on the two-tier K4/K5 package (MCG or MUL1) or the FITQ t4/t6 one.
+        for wrong in ["qwen4moe:exl3-k34", "qwen4moe:exl3-k4", "qwen4moe:exl3-k45-fitq", "qwen4moe:exl3-k23-fitq"] {
+            assert!(matches!(spark_recipe(wrong, 512, 2), Err(SparkRecipeRefusal::UnknownPackage(_))), "{wrong}");
         }
     }
 

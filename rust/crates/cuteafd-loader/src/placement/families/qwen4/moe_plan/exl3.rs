@@ -2,9 +2,12 @@
 //! run the shared EXL3 whole (1 RTX) and TP2 (2 RTX) executor the Qwen engine already uses
 //! for Qwen 3.8 Flash Next, from the installed `exl3-qwen4moe-*` package beside
 //! PROGRAMS.json. Every coordinator rank owns one packed weight arena over its whole layers
-//! or TP2 halves and the package's workspace with its FP32 routed output, priced from the
-//! same manifests (`FITQ_PREFILL=int8` sizes a FITQ checkpoint's `m<capacity>-a8` prefill
-//! exports, t4/t6 and SyAv t2/t3 alike) and headers the executor binds.
+//! or TP2 halves of the onboarded prefix and the package's workspace with its FP32 routed
+//! output, priced from the same manifests (`FITQ_PREFILL=int8` sizes a FITQ checkpoint's
+//! `m<capacity>-a8` prefill exports, t4/t6 and SyAv t2/t3 alike) and headers the executor
+//! binds. With Spark ranks (#614) the layers past the prefix run on the Spark workers,
+//! admitted by the shared Spark admission at startup, as GLM Flash and Flash Next do; the
+//! recipe charges only the coordinator's owners.
 use super::super::experts::ExpertCandidate;
 use crate::placement::planner::{Activation, Allocation, ByteCurve, Component, Contract, Lifetime, Location,
     ResolvedPlan};
@@ -12,12 +15,24 @@ use crate::serving_capacity::WeightArenaLayout;
 use anyhow::{ensure, Context as _, Result};
 use cuteafd_core::memory_layout::{Category, MemoryKind};
 
-/// One coordinator rank's EXL3 routed owners for every target layer.
+/// One coordinator rank's EXL3 routed owners: each routed layer's packed region and the
+/// package workspace a nonempty prefix binds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exl3Rank {
-    pub arena: WeightArenaLayout,
+    /// `(region name, bytes)` of every routed layer, in layer order.
+    pub regions: Vec<(String, usize)>,
     /// The package's physical workspace requests, the FP32 routed output last.
     pub workspace: Vec<(String, u64)>,
+}
+
+impl Exl3Rank {
+    /// The packed weight arena of the onboarded `prefix` (layers `0..prefix`).
+    pub fn arena(&self, rank: usize, prefix: usize) -> Result<WeightArenaLayout> {
+        ensure!((1..=self.regions.len()).contains(&prefix), "Qwen4 MoE EXL3 prefix {prefix} outside 1..={}",
+            self.regions.len());
+        let regions = self.regions[..prefix].to_vec();
+        WeightArenaLayout::new(crate::serving_capacity::expert_weight_arena_id("exl3", rank as i32, &regions)?, regions)
+    }
 }
 
 /// The EXL3 routed owners of every coordinator rank at one bound row capacity.
@@ -33,8 +48,8 @@ pub struct Exl3Experts {
 }
 
 impl Exl3Experts {
-    /// The owners `gpus` coordinators hold for all `layers` routed layers of `catalog`'s
-    /// EXL3 experts, sized from the package installed beside `manifest` (PROGRAMS.json).
+    /// The owners `gpus` coordinators hold for any onboarded prefix of `layers` routed layers of
+    /// `catalog`'s EXL3 experts, sized from the package installed beside `manifest` (PROGRAMS.json).
     pub fn read(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, layers: usize,
         gpus: usize, rows: usize, fitq_prefill: crate::plan::fitq_prefill::Policy) -> Result<Self> {
         let exl3 = catalog.exl3().context("Qwen4 MoE MC routed experts need EXL3 headers")?;
@@ -50,11 +65,9 @@ impl Exl3Experts {
                     else { format!("BackboneTp2 {{ layer: {layer}, rank: {rank} }}.0") };
                 Ok((name, exl3.residency(crate::V41Exl3Layer::Backbone(layer), gpus, rank)?.device_arena_layout()?.1))
             }).collect::<Result<Vec<_>>>()?;
-            let arena = WeightArenaLayout::new(crate::serving_capacity::expert_weight_arena_id(
-                "exl3", rank as i32, &regions)?, regions)?;
             let workspace = crate::placement::rtx_onboard::exl3_workspace(catalog, manifest, rows as u64, gpus,
                 fitq_prefill)?;
-            Ok(Exl3Rank { arena, workspace })
+            Ok(Exl3Rank { regions, workspace })
         }).collect::<Result<Vec<_>>>()?;
         Ok(Self { codebook: exl3.codebook(), fitq_prefill, rows, layers, ranks })
     }
@@ -69,12 +82,16 @@ impl Exl3Experts {
             "EXL3 routed workspace")).collect()
     }
 
-    /// The weight arena, workspace planes and their SM120 request tails of every rank.
-    pub(super) fn extend(&self, c: &mut Contract, act: &Activation) -> Result<()> {
+    /// The weight arena of the onboarded `prefix`, the workspace planes and their SM120 request
+    /// tails of every rank; an all-Spark prefix (0) holds no coordinator routed owner.
+    pub(super) fn extend(&self, c: &mut Contract, act: &Activation, prefix: usize) -> Result<()> {
+        if prefix == 0 {
+            return Ok(());
+        }
         let maximum = c.maximum_pages;
         let mut owners = Vec::new();
         for (rank, owner) in self.ranks.iter().enumerate() {
-            owners.extend(crate::placement::planner::weight_arena_components(&owner.arena,
+            owners.extend(crate::placement::planner::weight_arena_components(&owner.arena(rank, prefix)?,
                 Location::coordinator(rank as u8), Lifetime::RESIDENT, maximum, MemoryKind::Experts)?);
             owners.extend(self.workspace_allocations(rank).into_iter().map(|allocation| {
                 let bytes = allocation.bytes;
@@ -89,11 +106,16 @@ impl Exl3Experts {
         Ok(())
     }
 
-    /// Fail-closed: the solve charged exactly these arenas and workspace planes, once each.
-    /// Returns the admitted candidate the runtime binds (its backend budget per rank is the
-    /// arena plus the package workspace, as the shared executor admits them).
+    /// Fail-closed: the solve charged exactly the admitted prefix's arenas and workspace planes,
+    /// once each. Returns the admitted candidate the runtime binds (its backend budget per rank
+    /// is the arena plus the package workspace, as the shared executor admits them); an
+    /// all-Spark prefix admits no coordinator routed owner.
     pub(super) fn admitted(&self, solved: &ResolvedPlan, prefix: usize) -> Result<ExpertCandidate> {
-        ensure!(prefix == self.layers, "Qwen4 MoE EXL3 experts are resident for every routed layer");
+        ensure!(prefix <= self.layers, "Qwen4 MoE EXL3 prefix {prefix} exceeds the {} routed layers", self.layers);
+        if prefix == 0 {
+            return Ok(ExpertCandidate { layers: Vec::new(), arenas: Vec::new(), workspace: Vec::new(),
+                backend_bytes: vec![0; self.ranks.len()] });
+        }
         let unique = |id: &str, location: Location| -> Result<u64> {
             let owners: Vec<_> = solved.facts.allocations.iter().filter(|a| a.view.is_none() && a.id == id
                 && a.location == location && a.lifetime == Lifetime::RESIDENT).collect();
@@ -101,13 +123,15 @@ impl Exl3Experts {
                 owners.len());
             Ok(owners[0].bytes)
         };
+        let mut arenas = Vec::with_capacity(self.ranks.len());
         let mut backend_bytes = Vec::with_capacity(self.ranks.len());
         let mut workspace = Vec::new();
         for (rank, owner) in self.ranks.iter().enumerate() {
             let location = Location::coordinator(rank as u8);
-            ensure!(unique(owner.arena.id(), location)? == owner.arena.bytes() as u64,
-                "Qwen4 MoE EXL3 arena {} differs from its admitted backing", owner.arena.id());
-            let mut bytes = owner.arena.bytes() as u64;
+            let arena = owner.arena(rank, prefix)?;
+            ensure!(unique(arena.id(), location)? == arena.bytes() as u64,
+                "Qwen4 MoE EXL3 arena {} differs from its admitted backing", arena.id());
+            let mut bytes = arena.bytes() as u64;
             for allocation in self.workspace_allocations(rank) {
                 ensure!(unique(&allocation.id, location)? == allocation.bytes,
                     "Qwen4 MoE EXL3 workspace {} differs from its admitted owner", allocation.id);
@@ -115,12 +139,8 @@ impl Exl3Experts {
                 workspace.push(allocation);
             }
             backend_bytes.push(bytes);
+            arenas.push((rank, arena));
         }
-        Ok(ExpertCandidate {
-            layers: (0..self.layers).collect(),
-            arenas: self.ranks.iter().enumerate().map(|(rank, owner)| (rank, owner.arena.clone())).collect(),
-            workspace,
-            backend_bytes,
-        })
+        Ok(ExpertCandidate { layers: (0..prefix).collect(), arenas, workspace, backend_bytes })
     }
 }

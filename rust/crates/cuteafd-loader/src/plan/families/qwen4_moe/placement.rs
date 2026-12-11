@@ -165,16 +165,18 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
         Err(path) => return refused(report, format!("Qwen4 MoE admission needs the sealed qwen4moe program kit \
             at {}", path.display()), "Install the qwen4moe kit beside PROGRAMS.json or pass --workspace-manifest."),
     };
-    let (expert, core) = match kit.open(ranks > 0) {
-        Ok(programs) => programs,
-        Err(error) => return refused(report, format!("Qwen4 MoE program kit refused: {error:#}"),
-            "Install the role tables and receipts sealed together for this build."),
-    };
     let model = match Model::open_view(&input.checkpoint().snapshot, input.checkpoint().core_view()) {
         Ok(model) => model,
         Err(error) => return refused(report, format!("Qwen4 MoE checkpoint inventory refused: {error:#}"),
             "Serve the complete official Qwen4-35B-A3B-FP8 publication, or an MC EXL3 quant at CORE_VIEW=original, \
              k8-compact or k6-compact."),
+    };
+    // The kit's SM121 role holds the unit-major FP8 Spark programs; MC EXL3 Spark ranks run
+    // their own exl3-qwen4moe package instead (#614).
+    let (expert, core) = match kit.open(ranks > 0 && model.publication() == Publication::Fp8) {
+        Ok(programs) => programs,
+        Err(error) => return refused(report, format!("Qwen4 MoE program kit refused: {error:#}"),
+            "Install the role tables and receipts sealed together for this build."),
     };
     let (total, available) = match crate::plan::layout::planner_host_memory(opts.host_memory,
         crate::plan::layout::HostMemorySample::Raw) {

@@ -19,6 +19,8 @@ mod placement;
 mod tests;
 #[cfg(test)]
 mod mc_tests;
+#[cfg(test)]
+mod spark_tests;
 
 pub struct Qwen4Moe;
 pub static QWEN4_MOE: Qwen4Moe = Qwen4Moe;
@@ -348,11 +350,13 @@ impl FamilyModel for Model {
             return None;
         }
         if let Some((bits, codebook)) = operand.exl3_codebook().filter(|_| self.publication == Publication::Exl3) {
+            let package = mc_package(bits, codebook)?;
             return Some(ExpertContract {
-                package: mc_package(bits, codebook)?,
+                // Spark ranks take the even worlds of the K4 exl3-qwen4moe packages (1, 2 or 4): no
+                // compact storage. The K2/K3 packages have no Spark layouts yet (#630).
+                spark_worlds: crate::plan::experts::spark_worlds(&package, self.cfg.moe_intermediate),
+                package,
                 block: 128,
-                // Spark EXL3 layouts are a follow-up: every routed layer stays on the RTX coordinators.
-                spark_worlds: Vec::new(),
                 local: Ok("serve-qwen4 (shared EXL3 whole / TP2 executor over exl3-qwen4moe packages, \
                     1 or 2 RTX)".into()),
             });

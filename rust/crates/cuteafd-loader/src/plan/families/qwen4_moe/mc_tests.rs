@@ -268,8 +268,10 @@ fn mc_plan_routes_experts_to_the_quant_package_and_accepts_compact_views() -> an
         assert_eq!(report.family.as_deref(), Some("qwen4_moe"));
         let contract = report.experts.as_ref().expect("routed expert contract");
         assert_eq!(contract.package, quant.package, "{codebook} K{bits}");
-        // Spark EXL3 layouts are a follow-up: every routed layer stays on the RTX coordinators.
-        assert!(contract.spark_worlds.is_empty() && contract.local.is_ok(), "{contract:?}");
+        // Spark ranks take the K4 packages' even worlds only (no compact storage); the K2/K3
+        // packages have no Spark layouts yet (#630). RTX runs every layer locally either way.
+        let worlds: &[usize] = if bits == 4 { &[1, 2, 4] } else { &[] };
+        assert!(contract.spark_worlds == worlds && contract.local.is_ok(), "{codebook} K{bits}: {contract:?}");
         let routed = report.components.iter().find(|c| c.component == Component::RoutedExpert).unwrap();
         assert_eq!(routed.rejected, 0, "{codebook} K{bits}: {:?}", routed.rejections);
         // The native MTP layer's EXL3 experts are not run (optional; DFlash2 speculates).

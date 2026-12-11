@@ -337,6 +337,43 @@
         "legacy_unit_columns": 128
       }
     },
+    "qwen4moe:exl3": {
+      "intermediate": 512,
+      "minimum": 1,
+      "maximum": 4,
+      "basis": "lower_bound",
+      "worlds": [
+        1,
+        2,
+        4
+      ],
+      "serving_world_maximum": 4,
+      "checkpoints": [
+        {
+          "model": "wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K4-MC",
+          "revision": "f86f1377ddc8a1c36a42da29f93126f7bd1867aa",
+          "routed_expert_bytes": 16263536640
+        },
+        {
+          "model": "wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC",
+          "revision": "037120cc1c8e7da51d4e30f6d0073008990ee775",
+          "routed_expert_bytes": 16263536640
+        },
+        {
+          "model": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC",
+          "revision": "a2e24cd3cd95bc9d732c015948a6495860947d7d",
+          "routed_expert_bytes": 16326451200
+        }
+      ],
+      "provenance_note": "Published safetensors headers at the pinned revisions: 40 routed layers x 256 experts x three 2048x512 K4 projections (MCG/MUL1 122,880 routed tensors, FITQ 153,600 with fitq_srow). Only the worlds that split the four H128 blocks evenly (1, 2, 4): Qwen4 MoE Spark layouts have no compact storage for any codebook. The serving maximum admits the max layout's TP4 (one H128 block per rank) below the shared 256-column width cap; it extends count policy only, not per-rank memory admission.",
+      "native_layout": {
+        "unit_columns": 128,
+        "storage_alignment": 1,
+        "exact_worlds": [],
+        "coverage_unit_columns": 128,
+        "legacy_unit_columns": 128
+      }
+    },
     "qwen4:nvfp4": {
       "intermediate": 640,
       "minimum": 1,
