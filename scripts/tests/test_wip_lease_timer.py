@@ -35,11 +35,22 @@ def test_run_build_long_lease_wait_does_not_trip_timer():
     assert cards.run_build(["bash", "-c", "sleep 30"], timeout=1) == 124
 
 
-def test_wip_cards_builds_use_named_run_timeout():
+def test_run_build_pauses_through_nested_lease_wrappers_until_clock_resume():
+    """build lease around legacy gpu1 lease around the build: both waits (3 s each) precede the grant."""
+    resume = str(cards.CLOCK_RESUME)
+    wrapper = 'sleep 1.5; exec "$@"'  # stands in for a queued lease: waits, then runs its command
+    inner = ["bash", "-c", "[[ ! -e $CUTEAFD_BUILD_PAUSE_FILE ]] && sleep 0.5", "_"]
+    nested = ["bash", "-c", wrapper, "_", "bash", "-c", wrapper, "_", resume, *inner]
+    assert cards.run_build(nested, timeout=2) == 0
+    # Control: a command not led by a wrapper is not paused and still times out.
+    assert cards.run_build(["bash", "-c", "sleep 30"], timeout=1) == 124
+
+
+def test_wip_cards_builds_use_named_run_timeout_without_extra_lease_budget():
     source = (ROOT / "scripts/bench/wip-cards.py").read_text()
-    assert "timeout=14400" not in source
-    assert "timeout=BUILD_RUN_TIMEOUT_S" not in source  # arms without a build slot add their own lease wait
-    assert re.search(r"BUILD_RUN_TIMEOUT_S \+ \(0 if arm\['build_slot'\] else BUILD_LEASE_WAIT_S\)", source)
+    assert "timeout=14400" not in source and "BUILD_RUN_TIMEOUT_S +" not in source
+    assert "timeout=BUILD_RUN_TIMEOUT_S" in source
+    assert "build_cmd = [str(CLOCK_RESUME), 'nice'" in source
 
 
 FAKE_PEERSWARM = r'''#!/usr/bin/env bash
