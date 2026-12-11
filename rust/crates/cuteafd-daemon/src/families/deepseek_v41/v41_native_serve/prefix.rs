@@ -467,6 +467,13 @@ impl<'a> V41Cache<'a> {
             .expect("a fixture prefix cache")
     }
     pub fn engine(&self) -> &PrefixCache<HostCopyEngine<'a>, V41Meta> { &self.cache }
+    /// Executes `#408` terminal failure drain across every active Spark RemoteArena KV rank
+    /// engine when the serving scheduler exits due to a terminal Spark failure. Idempotent.
+    pub(crate) fn fail_and_drain_remote_arena(&mut self, reason: &str) {
+        if let Some(remote) = self.cache.host_engine_mut().and_then(HostCopyEngine::as_remote_mut) {
+            let _ = remote.fail_all_ranks(reason);
+        }
+    }
     pub fn family<'r, 'w, C: DraftChain<'a>>(&'r self, requests: &'r mut Requests<'a>,
         draft: Option<&'r mut DraftRuntime<'w, 'a, C>>) -> V41Prefix<'r, 'a, 'w, C> {
         V41Prefix::new(requests, draft, &self.arenas)

@@ -587,6 +587,15 @@ pub(super) mod tests {
         let reset = body.find("P::reset_connections(first_transport)?").expect("reset in the branch");
         assert!(fail < reset, "fail_round must run before the resets");
         assert_eq!(source.matches("round_failure::drain_on_exit(").count(), 1);
+        // Terminal scheduler exit records terminal health and drains RemoteArena engines before waking clients.
+        let rec_health = source.find("cuteafd_transport::health::record_failure(").expect("record_failure on exit");
+        let ra_engram = source.find("requests.fail_and_drain_remote_arenas(reason);").expect("engram drain on exit");
+        let ra_kv = source.find("prefixes.fail_and_drain_remote_arena(reason);").expect("kv drain on exit");
+        let drain_exit = source.find("round_failure::drain_on_exit(").expect("drain_on_exit");
+        assert!(
+            rec_health < drain_exit && ra_engram < drain_exit && ra_kv < drain_exit,
+            "terminal health record and RemoteArena drain must precede drain_on_exit so 503 and drain_ms precede client wakeup"
+        );
     }
 
     /// RV3-5: the draft slot is released even when the KV release errors.

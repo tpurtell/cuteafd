@@ -739,6 +739,23 @@ impl<B: RemoteArenaBackend + 'static> RemoteEngramLayerReader<B> {
     pub fn cache_mr(&self) -> &Arc<RegisteredRowCacheMr> {
         &self.cache_mr
     }
+
+    /// Executes `#408` terminal failure drain across every decode and prefill `RemoteArenaEngine`
+    /// owned by this reader so any pending RDMA READs are aborted/flushed, QP sets are destroyed,
+    /// transfer holds are released after proven quiescence, and `"RemoteArena terminal failure
+    /// drain complete"` (`drain_ms=...`) is emitted cleanly.
+    ///
+    /// Safe and idempotent when called multiple times or across both Engram layers that share the
+    /// same per-rank `Arc<Mutex<RemoteArenaEngine<B>>>` handles.
+    pub fn fail_and_drain(&self, reason: &str) {
+        self.any_terminal.store(true, Ordering::Release);
+        for engine in self.decode_engines.iter().chain(self.prefill_engines.iter()) {
+            let mut guard = engine.lock().unwrap_or_else(|p| p.into_inner());
+            if !guard.is_terminal() {
+                let _ = guard.fail_and_drain(reason);
+            }
+        }
+    }
 }
 
 /// Progressive backoff for CQ wait/drain loops: spins briefly for microsecond-scale RDMA
@@ -1129,6 +1146,10 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramReader for RemoteEngramLayerRea
 
     fn cache(&self) -> &Arc<RowCache> {
         self.cache_mr.cache()
+    }
+
+    fn fail_and_drain(&self, reason: &str) {
+        RemoteEngramLayerReader::fail_and_drain(self, reason);
     }
 }
 
@@ -3677,5 +3698,157 @@ Committed_AS:     1000000 kB\n"
             drop(pins);
             assert_eq!(table0.cache().dma_quarantined_slots(), 0);
         }
+    }
+
+    #[test]
+    fn remote_engram_layer_reader_fail_and_drain_emits_drain_ms_and_is_idempotent() {
+        let _lifecycle = crate::remote_arena::mock::thp_lifecycle_test_guard();
+        use std::io::Write;
+        struct SharedBufWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let fixture = build_filled_spark_fixture(32);
+        let (sink, sink_calls) = test_failure_sink();
+        let make_engines = |auto_complete: bool| -> Vec<Arc<Mutex<RemoteArenaEngine<LiveMemoryRdmaBackend>>>> {
+            (0..3)
+                .map(|_| {
+                    let mut backend = LiveMemoryRdmaBackend::new(
+                        Arc::clone(&fixture.local_reg),
+                        Arc::clone(&fixture.remote_reg),
+                        2,
+                        32,
+                        64 * 1024,
+                    );
+                    backend.auto_complete = auto_complete;
+                    Arc::new(Mutex::new(
+                        RemoteArenaEngine::with_failure_sink(
+                            backend,
+                            EngineConfig::default(),
+                            Arc::clone(&sink),
+                        )
+                        .unwrap(),
+                    ))
+                })
+                .collect()
+        };
+        // Separate decode & prefill engines shared across layers 0 and 1, matching production
+        // `SparkEngramServingSession::into_reader_factory`. Keep prefill auto_complete=false so
+        // an in-flight RDMA READ transfer hold is live when terminal shutdown triggers `fail_and_drain`.
+        let decode_engines = make_engines(true);
+        let prefill_engines = make_engines(false);
+
+        let build_layer = |layer: usize| -> Arc<RemoteEngramLayerReader<LiveMemoryRdmaBackend>> {
+            let table = &fixture.tables[layer];
+            let cache_mr = Arc::new(
+                RegisteredRowCacheMr::register(
+                    Arc::clone(table.cache()),
+                    Arc::clone(&fixture.local_reg),
+                )
+                .unwrap(),
+            );
+            let scratch_pool = RegisteredScratchPool::new(
+                2,
+                64 * ENGRAM_FP8_ROW_BYTES,
+                Arc::clone(&fixture.local_reg),
+            )
+            .unwrap();
+            RemoteEngramLayerReader::new(
+                layer,
+                Arc::clone(&fixture.column_map),
+                cache_mr,
+                fixture.serving_rkeys.clone(),
+                decode_engines.clone(),
+                prefill_engines.clone(),
+                scratch_pool,
+                Duration::from_secs(5),
+            )
+            .unwrap()
+        };
+        let layer0 = build_layer(0);
+        let layer1 = build_layer(1);
+        assert!(layer0.is_active() && layer1.is_active());
+
+        // Submit an in-flight prefill RDMA READ on layer 0 so transfer holds are active when
+        // coupled MoE Spark death terminates the scheduler.
+        let cached_ids = [0u64, 32, 64]; // ranks 0, 1, 2
+        let (mut pins, lookups) = fixture.tables[0].cache().acquire(&cached_ids, RowClass::Prefill);
+        let slots: Vec<u32> = lookups
+            .iter()
+            .map(|l| match *l {
+                Lookup::Fill(s) => s,
+                other => panic!("expected Fill slot, got {other:?}"),
+            })
+            .collect();
+        let hold = pins.hold_for_dma(&slots).unwrap();
+        let mut inflight = layer0
+            .start_read(&cached_ids, &slots, Some(hold), &[], ReadPriority::Prefill)
+            .unwrap();
+        assert_eq!(fixture.tables[0].cache().dma_held_slots(), slots.len());
+
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer_buf = Arc::clone(&captured);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || SharedBufWriter(Arc::clone(&writer_buf)))
+            .finish();
+
+        let reason = "scheduler stopped: Spark rank 2 disconnected while wave pending";
+        tracing::subscriber::with_default(subscriber, || {
+            let r0: &dyn SparkEngramReader = layer0.as_ref();
+            let r1: &dyn SparkEngramReader = layer1.as_ref();
+            // First drain drains all 3 decode + 3 prefill = 6 unique engines.
+            r0.fail_and_drain(reason);
+            // Calling again on layer 1 (sharing engines) and repeating on layer 0 must be
+            // strictly idempotent with zero duplicate drain logs or double destroys.
+            r1.fail_and_drain("duplicate layer 1 call must be no-op");
+            r0.fail_and_drain("duplicate layer 0 call must be no-op");
+        });
+
+        // All 6 engines are quiescent & terminal, and all transfer holds released immediately.
+        assert!(!layer0.is_active());
+        assert!(!layer1.is_active());
+        for eng in decode_engines.iter().chain(prefill_engines.iter()) {
+            let g = eng.lock().unwrap();
+            assert!(g.is_terminal());
+            assert_eq!(
+                g.terminal_state(),
+                Some(crate::remote_arena::TerminalState::Quiescent)
+            );
+        }
+        assert_eq!(fixture.tables[0].cache().dma_held_slots(), 0);
+        assert!(inflight.poll().is_err(), "in-flight read must observe terminal failure");
+        drop(inflight);
+        drop(pins);
+        assert_eq!(fixture.tables[0].cache().dma_quarantined_slots(), 0);
+
+        // Structured drain receipt emitted exactly once per unique engine (6 total), not 18!
+        let output = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        let drain_lines: Vec<&str> = output
+            .lines()
+            .filter(|line| line.contains("RemoteArena terminal failure drain complete"))
+            .collect();
+        assert_eq!(
+            drain_lines.len(),
+            6,
+            "expected exactly 6 drain_ms lines (3 decode + 3 prefill) with idempotent repeats, got:\n{output}"
+        );
+        for line in &drain_lines {
+            assert!(line.contains("drain_ms="), "missing drain_ms field: {line}");
+            assert!(line.contains("quiescent=true"), "expected quiescent=true: {line}");
+            assert!(line.contains(reason), "expected reason in drain log: {line}");
+        }
+        assert_eq!(sink_calls.load(Ordering::Acquire), 6);
+
+        // Post-drain start_read must fail closed immediately.
+        assert!(layer0.start_read(&[], &[], None, &[], ReadPriority::Decode).is_err());
+        assert!(layer1.start_read(&[], &[], None, &[], ReadPriority::Prefill).is_err());
     }
 }

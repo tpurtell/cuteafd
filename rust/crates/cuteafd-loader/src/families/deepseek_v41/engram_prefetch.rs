@@ -46,6 +46,12 @@ pub trait SparkEngramReader: Send + Sync + 'static {
     /// The exact [`RowCache`] whose contiguous backing is registered as this reader's RDMA landing
     /// MR (`EngramTable::attach_spark_reader` enforces `Arc::ptr_eq` identity).
     fn cache(&self) -> &Arc<RowCache>;
+
+    /// Executes `#408` terminal failure drain across every underlying `RemoteArenaEngine`,
+    /// aborting/flushing pending RDMA ops, destroying QP sets, and emitting the structured
+    /// `"RemoteArena terminal failure drain complete"` (`drain_ms=...`) telemetry.
+    /// Idempotent when called more than once or across layers sharing the same per-rank engines.
+    fn fail_and_drain(&self, _reason: &str) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +203,13 @@ impl EngramTable {
     }
     pub fn spark_reader(&self) -> Option<&Arc<dyn SparkEngramReader>> {
         self.spark_reader.as_ref()
+    }
+    /// Drains any attached Spark RemoteArena reader via `#408` `fail_and_drain` on terminal
+    /// scheduler shutdown. Idempotent when already drained.
+    pub fn fail_and_drain_spark_reader(&self, reason: &str) {
+        if let Some(reader) = &self.spark_reader {
+            reader.fail_and_drain(reason);
+        }
     }
     pub fn is_spark_backed(&self) -> bool {
         self.spark_reader.is_some()

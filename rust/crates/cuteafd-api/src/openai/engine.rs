@@ -541,7 +541,7 @@ impl Backend for Engine {
 /// Chat chunks -> turn events. Tool-call indexes are the chat path's; ends
 /// are emitted at the finish and sealed by the driver (`seal_tool_calls`).
 fn events(running: Running, names: ToolNames, stops: Vec<String>) -> TurnStream {
-    let Running { mut chunks, failure, tap, .. } = running;
+    let Running { mut chunks, failure, recorded_health, tap, .. } = running;
     Box::pin(async_stream::stream! {
         // Dropping this stream drops `chunks`, which owns the engine event
         // receiver: the scheduler sees the closed channel and cancels the request.
@@ -550,13 +550,13 @@ fn events(running: Running, names: ToolNames, stops: Vec<String>) -> TurnStream 
         while let Some(chunk) = chunks.next().await {
             let failed = failure.lock().unwrap().clone();
             if let Some(message) = failed {
-                yield Err(rejection(message.rejection())); return;
+                yield Err(rejection(message.rejection_with_health(&recorded_health))); return;
             }
             let chunk: ChatChunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(e) => {
                     let failed = failure.lock().unwrap().clone();
-                    yield Err(rejection(failed.unwrap_or_else(|| super::NativeFailure::Worker(e.to_string())).rejection())); return;
+                    yield Err(rejection(failed.unwrap_or_else(|| super::NativeFailure::Worker(e.to_string())).rejection_with_health(&recorded_health))); return;
                 }
             };
             if let Some(Some(u)) = &chunk.usage {
@@ -610,7 +610,7 @@ fn events(running: Running, names: ToolNames, stops: Vec<String>) -> TurnStream 
             return;
         }
         let failed = failure.lock().unwrap().clone();
-        yield Err(rejection(failed.unwrap_or_else(|| "engine stream ended without a finish reason".into()).rejection()));
+        yield Err(rejection(failed.unwrap_or_else(|| "engine stream ended without a finish reason".into()).rejection_with_health(&recorded_health)));
     })
 }
 

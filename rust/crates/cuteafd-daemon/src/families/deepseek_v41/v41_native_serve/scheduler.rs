@@ -1430,6 +1430,23 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
     }
     Ok(())
     });
+    // When the scheduler exits due to a terminal failure (e.g. a coupled MoE+Engram Spark died
+    // before any Engram/KV RDMA op saw the peer disconnect), run `#408` `fail_and_drain` across
+    // every active RemoteArena engine BEFORE draining/waking client requests so pending RDMA ops
+    // abort cleanly and `"RemoteArena terminal failure drain complete"` (`drain_ms=...`) is
+    // strictly emitted before clients observe terminal completion.
+    let terminal_reason = match &result {
+        Err(error) => {
+            let reason = format!("scheduler stopped: {error:#}");
+            cuteafd_transport::health::record_failure(reason.clone());
+            Some(reason)
+        }
+        Ok(()) => cuteafd_transport::health::failure_reason(),
+    };
+    if let Some(reason) = terminal_reason.as_deref() {
+        requests.fail_and_drain_remote_arenas(reason);
+        prefixes.fail_and_drain_remote_arena(reason);
+    }
     // A fatal target/transport error must not orphan encoder tickets or cache owners.
     {
         let message = match &result { Ok(()) => "serve loop stopped".to_owned(),

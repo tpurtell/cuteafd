@@ -356,6 +356,13 @@ impl EngramPipeline {
     pub fn placement(&self) -> &crate::formats::mapped_preload::MappedPlacement { &self.placement }
     pub fn engram_placement(&self) -> &cuteafd_core::remote_arena::EngramPlacementDecision { &self.engram_placement }
     pub fn tables(&self) -> &[Arc<EngramTable>; 2] { &self.tables }
+    /// Executes `#408` terminal failure drain across every attached Spark RemoteArena reader
+    /// (idempotent across shared per-rank engines and repeated calls).
+    pub fn fail_and_drain_spark_readers(&self, reason: &str) {
+        for table in &self.tables {
+            table.fail_and_drain_spark_reader(reason);
+        }
+    }
     pub fn shape(&self) -> crate::EngramStagingShape { self.shape }
     /// Both layers' row caches (rows, index and slot metadata).
     pub fn cache_bytes(&self) -> usize {
