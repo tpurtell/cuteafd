@@ -29,6 +29,11 @@ pub(crate) struct ServeArgs {
     /// Bounded rank-local decode/verify CUDA graph replay; false runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
+    /// `DECODE_GRAPH_BUCKETS`: zero-waste `*d_live_rows` bucketed decode/verify graphs (#648).
+    /// `on` captures the rank-local target sections at the shared rungs or fails closed; `auto`
+    /// keeps exact-row graphs until Hy4 qualifies; `off` keeps exact-row graphs.
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     #[command(flatten)]
     pub attention: crate::cli::CoreViewArgs,
     #[arg(long)]
@@ -1192,6 +1197,12 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 worker_args.expert_usage_reader.clone(),
             )?;
             engine.configure_graphs(&graph_policies)?;
+            engine.configure_live_buckets(
+                worker_args.decode_graph_buckets,
+                worker_args.decode_graphs,
+                &graph_policies,
+                &programs,
+            )?;
 
             let coord_devices = CoordinatorDevices::new(&device_ids)?;
             let mut weights_inv = Inventory::new(
@@ -1777,6 +1788,26 @@ mod tests {
         for bad in ["int8", "fp8:i8", "bf16:i8", "i8:i4", "i4:i4", ""] {
             assert!(parse(&["--mla-kv-cache", bad]).is_err(), "{bad:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn serve_hy4_decode_graph_buckets_default_auto_and_parse_every_mode() -> anyhow::Result<()> {
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        let parse = |extra: &[&str]| -> anyhow::Result<super::ServeArgs> {
+            let mut argv = vec!["cuteafd", "serve-hy4", "--snapshot", "/s", "--native-lib", "/l"];
+            argv.extend_from_slice(extra);
+            let crate::cli::Commands::ServeHy4(args) = crate::cli::Cli::try_parse_from(argv)?.command else {
+                anyhow::bail!("expected ServeHy4");
+            };
+            Ok(args)
+        };
+        assert_eq!(parse(&[])?.decode_graph_buckets, DecodeGraphBuckets::Auto);
+        for (raw, mode) in [("auto", DecodeGraphBuckets::Auto), ("on", DecodeGraphBuckets::On),
+            ("off", DecodeGraphBuckets::Off)] {
+            assert_eq!(parse(&["--decode-graph-buckets", raw])?.decode_graph_buckets, mode, "{raw}");
+        }
+        assert!(parse(&["--decode-graph-buckets", "always"]).is_err());
         Ok(())
     }
 
