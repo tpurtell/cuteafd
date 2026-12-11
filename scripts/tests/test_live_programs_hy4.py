@@ -1,0 +1,163 @@
+"""Hy4 / Hy4-flash zero-waste ``*_live`` twins (python/tools/aot/live_programs/{hy4,hy4f,_hy4}.py, #648):
+namespace selection, no direct b12x import, the default-export gate and the WIP AOT seal
+(scripts/lib/wip_aot_scopes.py)."""
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+import re
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+LIVE = ROOT / "python" / "tools" / "aot" / "live_programs"
+LIVE_RS = ROOT / "rust" / "crates" / "cuteafd-daemon" / "src" / "families" / "hy4_common" / "live.rs"
+
+
+def _module(path: Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def scopes():
+    return _module(ROOT / "scripts" / "lib" / "wip_aot_scopes.py", "_wip_aot_scopes_hy4")
+
+
+@pytest.fixture(scope="module")
+def hy4():
+    return _module(LIVE / "_hy4.py", "_live_programs_hy4_mirror")
+
+
+def _imports(path: Path) -> set[str]:
+    names = set()
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            names.add(("." * node.level) + (node.module or ""))
+    return names
+
+
+def test_hy4_namespaces_never_import_b12x_directly():
+    """Shared compilers come from live_programs._shared; family modules import no b12x code."""
+    for name in ("_hy4.py", "hy4.py", "hy4f.py"):
+        imports = _imports(LIVE / name)
+        assert not any(i.split(".")[0] in ("b12x", "_pinned_sparkinfer") for i in imports), (name, imports)
+    assert "._shared" in _imports(LIVE / "_hy4.py")
+
+
+def test_default_exports_follow_qualification():
+    """The release CMake default and the WIP default export the Hy4 twins exactly when
+    the daemon's `QUALIFIED` lets `auto` use them; placement inputs list the modules."""
+    qualified = re.search(r"pub\(crate\) const QUALIFIED: bool = (true|false);", LIVE_RS.read_text())
+    assert qualified, "hy4_common/live.rs must declare QUALIFIED"
+    on = qualified.group(1) == "true"
+    cmake = re.search(r'set\(CUTEAFD_LIVE_ROW_FAMILIES "([^"]*)" CACHE STRING',
+                      (ROOT / "native" / "CMakeLists.txt").read_text()).group(1).split(";")
+    wip = re.search(r'live_row_families="\$\{CUTEAFD_WIP_LIVE_ROW_FAMILIES-([^}]*)\}"',
+                    (ROOT / "scripts" / "build" / "build-wip-artifacts.sh").read_text()).group(1).split(",")
+    for families in (cmake, wip):
+        assert ("hy4" in families) == on and ("hy4f" in families) == on, families
+    sources = json.dumps(json.loads((ROOT / "scripts" / "build" / "placement-sources.json").read_text()))
+    for name in ("_hy4.py", "hy4.py", "hy4f.py"):
+        assert f"python/tools/aot/live_programs/{name}" in sources
+
+
+def test_seal_mirrors_the_namespace_selection(scopes, hy4):
+    assert scopes.HY4_LIVE_OPS == hy4._OPS
+    assert scopes.HY4_LIVE_RECORD_OPS == hy4._RECORD_OPS
+    for name, params in [("ihc_pre", {}), ("router", {}), ("expert_input_quant", {}),
+                         ("mla_dsa_decode_i8", {"kv_cache": "i8:bf16"}), ("mla_dsa_decode_i4m", {"kv_cache": "i4m:bf16"}),
+                         ("mla_bms_latent", {}), ("mla_swa_decode_fp8_m128", {}), ("mla_sink_gate_uv_dsa_m128", {}),
+                         ("hc_head", {}), ("draft_attention_fp8", {}), ("ihc_pre_live", {})]:
+        assert scopes.hy4_live_twinned(name, params) == hy4._twinned(name, params), name
+
+
+def _entry(family, name, params=None):
+    return (family, name, name, dict(params or {"max_rows": 64}), lambda **options: ("compile", name, options))
+
+
+@pytest.mark.parametrize("namespace,geometry", [("hy4", "hy4"), ("hy4", "hy42"), ("hy4f", "hy4f"), ("hy4f", "hy4f2")])
+def test_twins_cover_the_selected_geometry_only(monkeypatch, namespace, geometry):
+    monkeypatch.syspath_prepend(str(LIVE.parent))
+    registry = __import__("live_programs." + namespace, fromlist=["append_live_work"])
+    other = "hy4f" if namespace == "hy4" else "hy4"
+    work = [_entry(geometry, "ihc_pre"), _entry(geometry, "router"), _entry(geometry, "hc_head"),
+            _entry(geometry, "mla_dsa_decode_i8", {"max_rows": 4096, "kv_cache": "i8:bf16"}),
+            _entry(geometry, "mla_dsa_decode_i4m", {"max_rows": 4096, "kv_cache": "i4m:bf16"}),
+            _entry(geometry, "mla_bms_latent"), _entry(geometry, "router_m128", {"max_rows": 128}),
+            _entry(geometry, "draft_attention_fp8"), _entry(other, "ihc_pre")]
+    ctx = types.SimpleNamespace(geometries=(geometry,), dense_families=())
+    registry.append_live_work(work, ctx)
+    live = {(family, name): (params, build) for family, name, _op, params, build in work if name.endswith("_live")}
+    assert set(live) == {(geometry, "ihc_pre_live"), (geometry, "router_live"), (geometry, "mla_dsa_decode_i8_live")}
+    params, build = live[(geometry, "mla_dsa_decode_i8_live")]
+    assert params == {"max_rows": 4096, "kv_cache": "i8:bf16", "live_rows": True}
+    assert build() == ("compile", "mla_dsa_decode_i8", {"live_rows": True})
+
+
+def _program(family, suffix, live=False, params=None):
+    name = f"{family}_{suffix}" + ("_live" if live else "")
+    return {"name": name, "family": family, "params": {**(params or {}), **({"live_rows": True} if live else {})}}
+
+
+EXACT = [("hy4", "ihc_pre"), ("hy4", "mla_dsa_decode_i8"), ("hy4", "hc_head"), ("hy4", "router"),
+         ("hy42", "lse_combine2"), ("hy42", "dense_down"), ("hy4f", "mla_swa_decode_fp8"),
+         ("hy4f", "engram_gate_add"), ("hy4f2", "indexer_scored_topk"), ("hy4f2", "draft_silu")]
+
+
+def _manifest(live=(), extra=()):
+    programs = [_program(f, s) for f, s in EXACT]
+    programs.append(_program("hy4", "mla_dsa_decode_i4m", params={"kv_cache": "i4m:bf16"}))
+    programs.append(_program("hy4", "router_m128"))
+    programs += [_program(f, s, live=True) for f, s in live]
+    programs += list(extra)
+    programs.append({"name": "native_attention_n2048_k6144_m64_live", "family": "native_attention",
+                     "params": {"live_rows": True}})
+    return {"programs": programs}
+
+
+HY4 = [("hy4", "ihc_pre"), ("hy4", "mla_dsa_decode_i8"), ("hy4", "router")]
+HY42 = [("hy42", "lse_combine2"), ("hy42", "dense_down")]
+HY4F = [("hy4f", "mla_swa_decode_fp8"), ("hy4f", "engram_gate_add")]
+HY4F2 = [("hy4f2", "indexer_scored_topk")]
+
+
+@pytest.mark.parametrize("family", ["hy4", "hy4_flash"])
+def test_seal_accepts_no_twins_or_exactly_the_namespace_twins(scopes, family):
+    assert scopes.hy4_live_manifest_ok(_manifest(), family)
+    assert scopes.hy4_live_manifest_ok(_manifest(HY4 + HY42 + HY4F + HY4F2), family)
+    # A TP2 build carries the TP1 drafter programs without twins.
+    assert scopes.hy4_live_manifest_ok(_manifest(HY42), "hy4")
+    assert scopes.hy4_live_manifest_ok(_manifest(HY4F2), "hy4_flash")
+
+
+@pytest.mark.parametrize("family,twins,extra", [
+    ("hy4", HY4[:-1], ()),                                                  # one twin missing
+    ("hy4", HY4 + [("hy4", "hc_head")], ()),                                # head projection is exact-row
+    ("hy4", HY4 + [("hy4", "router_m128")], ()),                            # wide decode has no twin
+    ("hy4", HY4 + [("hy4", "mla_dsa_decode_i4m")], ()),                     # BMS pages have no twin
+    ("hy4", HY4, [_program("hy4", "ihc_pre", live=True)]),                  # duplicate
+    ("hy4", HY4, [_program("hy4", "ihc_post", live=True)]),                 # orphan (no exact program)
+    ("hy4_flash", HY4F + HY4F2 + [("hy4f2", "draft_silu")], ()),            # drafter is exact-row
+    ("hy4_flash", HY4F[1:], ()),
+])
+def test_seal_refuses_any_other_twin_set(scopes, family, twins, extra):
+    assert not scopes.hy4_live_manifest_ok(_manifest(twins, extra), family)
+
+
+def test_check_programs_refuses_a_partial_hy4_twin_build(scopes, tmp_path):
+    path = tmp_path / "PROGRAMS.json"
+    path.write_text(json.dumps(_manifest(HY4[:-1])))
+    with pytest.raises(ValueError, match="hy4/hy4f live-rows namespace"):
+        scopes.check_programs("hy4", path)
+    path.write_text(json.dumps(_manifest(HY4 + HY42 + HY4F + HY4F2)))
+    scopes.check_programs("hy4", path)
+    scopes.check_programs("hy4_flash", path)

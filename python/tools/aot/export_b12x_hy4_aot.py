@@ -21,6 +21,12 @@ ROUTER_SKINNY_MAX_ROWS = 64
 WIDE_DECODE_ROWS = 128
 
 
+def _live_rows_operand() -> tuple:
+    """The trailing ``live_rows_ptr`` operand of a zero-waste twin (SparkInfer's own helper)."""
+    from b12x.integration.cuteafd._live_rows import live_rows_operand
+    return (live_rows_operand(),)
+
+
 def compile_hy4_router_scores_aot(experts: int, hidden: int, *, max_skinny_rows: int = ROUTER_SKINNY_MAX_ROWS,
                                   live_rows: bool = False):
     """Export FP32 router scores: skinny GEMV (<=max_skinny_rows) + TMA projection (>max_skinny_rows).
@@ -41,7 +47,6 @@ def compile_hy4_router_scores_aot(experts: int, hidden: int, *, max_skinny_rows:
     from cutlass import Int32
     from b12x.gemm.bf16_gemv._skinny import ROUTER_TILES_BY_ROWS, RoutedBf16Projection
     from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
-    from b12x.integration.cuteafd._live_rows import with_live_rows
 
     cap = int(max_skinny_rows)
     skinny_tiles = ROUTER_TILES_BY_ROWS.get((experts, hidden), ())
@@ -88,11 +93,11 @@ def compile_hy4_router_scores_aot(experts: int, hidden: int, *, max_skinny_rows:
     return compile_program(
         launch,
         name="hy4_router_scores" if cap == ROUTER_SKINNY_MAX_ROWS else f"hy4_router_scores_m{cap}",
-        operands=with_live_rows((
+        operands=(
             Operand("x", torch.bfloat16, f"[rows,{hidden}]"),
             Operand("w", torch.bfloat16, f"[{experts},{hidden}]", note="mlp.gate.weight"),
             Operand("logits", torch.float32, f"[rows,{experts}]", "out"),
-        ), live_rows),
+        ) + (_live_rows_operand() if live_rows else ()),
         scalars=(Scalar("rows"),),
         key=(experts, hidden, cap, proj.key()) + (("live_rows",) if live_rows else ()),
         geometry={

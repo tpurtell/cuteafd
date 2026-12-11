@@ -112,6 +112,22 @@ def test_hy4_router_exports_routed_bf16_projection_with_tuned_tiles(hy4_exporter
     }
 
 
+@pytest.mark.parametrize("flash", [False, True])
+def test_router_live_twin_appends_the_live_rows_pointer_and_keeps_the_route(hy4_exporter, monkeypatch, flash):
+    live_rows = types.ModuleType("b12x.integration.cuteafd._live_rows")
+    live_rows.live_rows_operand = lambda: ("live_rows_ptr", "i32", "[1]", "in", "")
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd._live_rows", live_rows)
+    projs = (hy4_exporter.builders if flash else hy4_exporter.hy4_builders)(1, "projections")
+    exact, live = projs["router"](), projs["router"](live_rows=True)
+    assert live.name == exact.name == "hy4_router_scores"
+    assert [op[0] for op in live.operands] == ["x", "w", "logits", "live_rows_ptr"]
+    assert live.operands[:3] == exact.operands and live.scalars == exact.scalars
+    assert live.key == exact.key + ("live_rows",)
+    assert live.geometry == {**exact.geometry, "live_rows": True}
+    assert (live.launch.proj.n, live.launch.proj.k) == (exact.launch.proj.n, exact.launch.proj.k)
+    assert live.launch.proj.skinny_tiles_by_rows == exact.launch.proj.skinny_tiles_by_rows
+
+
 @pytest.mark.parametrize("tp", [1, 2])
 def test_hy4_flash_router_exports_routed_bf16_projection_with_generic_skinny(hy4_exporter, tp):
     projs = hy4_exporter.builders(tp, "projections")
@@ -184,8 +200,11 @@ def test_live_registry_keeps_projection_shape_dtype_and_exact_tail(hy4_exporter,
     ctx = types.SimpleNamespace(geometries=(family,))
     registry.append_live_work(entries, ctx)
     live = {name: (params, build) for _, name, _, params, build in entries if name.endswith("_live")}
-    assert set(live) == {name + "_live" for name in projections if name != "router"}
+    assert set(live) == {name + "_live" for name in projections}
     for name, (params, build) in live.items():
+        if name == "router_live":  # the exporter's own router compiler (live form tested above)
+            assert params == {"max_rows": 64, "live_rows": True}
+            continue
         exact_op, exact_compiler, args, kwargs = projections[name.removesuffix("_live")]()
         assert build() == (exact_op, exact_compiler, args, dict(kwargs, live_rows=True))
         assert params == {"max_rows": 64, "live_rows": True}
