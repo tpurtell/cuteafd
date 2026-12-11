@@ -52,3 +52,19 @@ def test_a_changed_tokenizer_is_refused(tmp_path):
     (source / "compat/tokenizer.json").write_text('{"model": "changed"}')
     with pytest.raises(ValueError, match="changed while preparing"):
         panel_corpus._standard_tokenizer(source, stage, identity, "compat")
+
+
+def test_a_missing_or_incomplete_source_snapshot_is_refused_up_front(tmp_path):
+    import json
+    from mcq import cli
+    recipe = type("R", (), {})()
+    recipe.source = tmp_path / "models--org--m/snapshots/abc"
+    with pytest.raises(ValueError, match="source snapshot is missing"):
+        cli._source(recipe)
+    recipe.source.mkdir(parents=True)
+    (recipe.source / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map={
+        "a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors"})))
+    (recipe.source / "model-00001-of-00002.safetensors").write_bytes(b"")
+    (recipe.source / "model-00002-of-00002.safetensors").symlink_to(tmp_path / "gone")
+    with pytest.raises(ValueError, match="incomplete: 1 of 2 indexed shards"):
+        cli._source(recipe)

@@ -153,7 +153,19 @@ def tool_commit():
 
 
 def _source(recipe):
+    """The recipe's snapshot, refused up front when it is missing or incomplete (a hub-cache tidy can
+    remove a non-main revision): every shard the index names must be a readable file."""
     from . import source as sourcing
+    if not recipe.source.is_dir():
+        raise ValueError(f"the recipe's source snapshot is missing: {recipe.source} (restore that revision "
+                         "into the hub cache, e.g. nest hf download REPO --revision REV, before running)")
+    index = recipe.source / "model.safetensors.index.json"
+    if index.is_file():
+        shards = sorted(set(json.loads(index.read_text())["weight_map"].values()))
+        missing = [name for name in shards if not (recipe.source / name).is_file()]
+        if missing:
+            raise ValueError(f"the recipe's source snapshot is incomplete: {len(missing)} of {len(shards)} "
+                             f"indexed shards are missing or dangling, e.g. {missing[0]}")
     return sourcing.SnapshotSource(recipe.source.resolve(strict=True))
 
 
