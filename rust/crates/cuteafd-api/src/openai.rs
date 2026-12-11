@@ -350,6 +350,18 @@ impl NativeFailure {
             Self::Worker(message) => Rejection::new(StatusCode::INTERNAL_SERVER_ERROR, message),
         }
     }
+    /// Map worker failures to `503 Service Unavailable` with the recorded terminal health
+    /// reason when the engine is already terminally unhealthy, while preserving `500` for
+    /// genuine unexpected internal errors on a healthy engine and preserving client/retry
+    /// statuses (`400`, `429`, transient `503 + Retry-After`).
+    fn rejection_with_health(self, recorded_health: &health::HealthWitness) -> Rejection {
+        if matches!(self, Self::Worker(_)) {
+            if let Some(reason) = recorded_health.reason() {
+                return Rejection::terminal_unavailable(reason);
+            }
+        }
+        self.rejection()
+    }
     fn sse_error(self) -> String {
         if matches!(self, Self::Retry(_)) {
             format!("data: {}\n\n", retry_error_body(self))
@@ -449,11 +461,17 @@ pub(crate) struct NativeState {
     stats: SharedStats,
     tables: cuteafd_loader::MappedTableStatsReader,
     admission: admission::Admission,
+    recorded_health: health::HealthWitness,
     profile: Arc<ModelProfile>,
 }
 impl NativeState {
     pub(crate) fn submitter(&self) -> Submitter {
-        Submitter { queue: self.queue.clone(), admission: self.admission.clone(), images: self.images.clone() }
+        Submitter {
+            queue: self.queue.clone(),
+            admission: self.admission.clone(),
+            images: self.images.clone(),
+            recorded_health: self.recorded_health.clone(),
+        }
     }
 }
 pub fn router(queue: mpsc::Sender<NativeRequest>) -> Router {
@@ -484,7 +502,7 @@ pub fn router_for_model(queue: mpsc::Sender<NativeRequest>, limits: NativeLimits
     }
     let health_queue = queue.clone();
     let engine_health = profile.engine_health.clone();
-    let middleware_health = engine_health.clone().unwrap_or_else(|| health::HealthWitness(Arc::new(|| None)));
+    let recorded_health = engine_health.clone().unwrap_or_else(|| health::HealthWitness(Arc::new(|| None)));
     let witness = health::HealthWitness(Arc::new(move || {
         engine_health.as_ref().and_then(health::HealthWitness::reason)
             .or_else(|| health_queue.is_closed().then(|| "scheduler stopped".into()))
@@ -507,7 +525,7 @@ pub fn router_for_model(queue: mpsc::Sender<NativeRequest>, limits: NativeLimits
         .with_state(console);
     let body_limit = axum::extract::DefaultBodyLimit::max(if profile.media_preparer.is_some() || profile.probe_media_preparer.is_some() || profile.audio_preparer.is_some() { 256 << 20 } else { images::BODY_BYTES });
     let mount = profile.gateway.clone();
-    let state = NativeState { queue, limits, images, stats, tables, admission, profile: Arc::new(profile) };
+    let state = NativeState { queue, limits, images, stats, tables, admission, recorded_health: recorded_health.clone(), profile: Arc::new(profile) };
     let mut routes = Router::new()
         .route("/health", get(health))
         .route("/v1/stats", get(stats_route))
@@ -533,7 +551,7 @@ pub fn router_for_model(queue: mpsc::Sender<NativeRequest>, limits: NativeLimits
         gateway.origins = mount.origins.clone();
         router = router.merge(crate::gateway::router(Arc::new(gateway)).layer(body_limit));
     }
-    router.layer(axum::middleware::from_fn_with_state(middleware_health, health::require_ready))
+    router.layer(axum::middleware::from_fn_with_state(recorded_health, health::require_ready))
 }
 
 /// The chat route's `/v1/models` record for the served model.
@@ -847,6 +865,18 @@ impl Rejection {
     fn retry(mut self) -> Self { self.retry = true; self }
     fn bad(message: impl ToString) -> Self { Self::new(StatusCode::BAD_REQUEST, message) }
     fn unavailable(message: impl ToString) -> Self { Self::new(StatusCode::SERVICE_UNAVAILABLE, message) }
+    /// Structured terminal-engine `503 Service Unavailable` matching `health::require_ready`
+    /// (`{"status":"unavailable","reason":"..."}`) for chat while exposing `SERVICE_UNAVAILABLE`
+    /// + bounded reason to the gateway backend.
+    fn terminal_unavailable(reason: String) -> Self {
+        let reason = crate::error::bounded_error_detail(&reason);
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: reason.clone(),
+            retry: false,
+            response: Some(health::unavailable(reason)),
+        }
+    }
     fn into_response(self) -> Response {
         if let Some(response) = self.response { return response; }
         let mut response = error(self.status, &self.message);
@@ -1514,6 +1544,7 @@ pub(crate) struct Submitter {
     queue: mpsc::Sender<NativeRequest>,
     admission: admission::Admission,
     images: images::ImageDecoder,
+    recorded_health: health::HealthWitness,
 }
 
 /// A request the engine accepted: its protocol chunk stream plus what the
@@ -1522,6 +1553,7 @@ pub(crate) struct Running {
     pub(crate) chunks: std::pin::Pin<Box<dyn futures::Stream<Item = anyhow::Result<ChatChunk>> + Send>>,
     /// Set when the engine failed or disconnected; checked before success frames.
     pub(crate) failure: Arc<Mutex<Option<NativeFailure>>>,
+    pub(crate) recorded_health: health::HealthWitness,
     pub(crate) image_tokens: usize,
     pub(crate) audio_tokens: usize,
     prefix_cache_source: PrefixCacheSource,
@@ -1570,17 +1602,36 @@ impl Submitter {
         chat_accounting: bool) -> Result<Running, Rejection> {
         let Built { prompt, literal_spans, constraint, max_tokens, sampling, stop_token_ids, processor, mut validator, work, probe,
             streaming, include_usage, id, model, tap, finish_detail, .. } = built;
+        if let Some(reason) = self.recorded_health.reason() {
+            return Err(Rejection::terminal_unavailable(reason));
+        }
         let queue_started = std::time::Instant::now();
         let permit = match self.admission.reserve(self.queue.clone()).await {
             Ok(permit) => permit,
-            Err(admission::Rejected::Closed) => return Err(Rejection::new(StatusCode::SERVICE_UNAVAILABLE, "worker queue is closed")),
-            Err(admission::Rejected::Full) =>
-                return Err(Rejection::new(StatusCode::TOO_MANY_REQUESTS, "request queue is full").retry()),
-            Err(admission::Rejected::Timeout) =>
-                return Err(Rejection::new(StatusCode::TOO_MANY_REQUESTS, "request queue wait budget expired").retry()),
+            Err(admission::Rejected::Closed) => {
+                return Err(self.recorded_health.reason().map_or_else(
+                    || Rejection::new(StatusCode::SERVICE_UNAVAILABLE, "worker queue is closed"),
+                    Rejection::terminal_unavailable,
+                ));
+            }
+            Err(admission::Rejected::Full) => {
+                if let Some(reason) = self.recorded_health.reason() {
+                    return Err(Rejection::terminal_unavailable(reason));
+                }
+                return Err(Rejection::new(StatusCode::TOO_MANY_REQUESTS, "request queue is full").retry());
+            }
+            Err(admission::Rejected::Timeout) => {
+                if let Some(reason) = self.recorded_health.reason() {
+                    return Err(Rejection::terminal_unavailable(reason));
+                }
+                return Err(Rejection::new(StatusCode::TOO_MANY_REQUESTS, "request queue wait budget expired").retry());
+            }
         };
         if let Some(scope) = &usage { scope.queued(queue_started.elapsed().as_secs_f64() * 1000.); }
         let prepared = prepare_media(profile, &self.images, work, probe.as_ref()).await?;
+        if let Some(reason) = self.recorded_health.reason() {
+            return Err(Rejection::terminal_unavailable(reason));
+        }
         let (image_tokens, audio_tokens) = (prepared.image_tokens(), prepared.audio_tokens());
         // Unbounded on purpose: inference threads send without ever blocking, so a
         // client that stops reading cannot stall the shared scheduler. A request's
@@ -1610,12 +1661,18 @@ impl Submitter {
         // SSE, before a protocol processor can turn early EOF into a finish chunk.
         let first = match receive.recv().await {
             Some(Ok(chunk)) => chunk,
-            Some(Err(failure)) => return Err(failure.rejection()),
-            None => return Err(Rejection::new(StatusCode::INTERNAL_SERVER_ERROR, "native worker ended without completion")),
+            Some(Err(failure)) => return Err(failure.rejection_with_health(&self.recorded_health)),
+            None => {
+                return Err(self.recorded_health.reason().map_or_else(
+                    || Rejection::new(StatusCode::INTERNAL_SERVER_ERROR, "native worker ended without completion"),
+                    Rejection::terminal_unavailable,
+                ));
+            }
         };
         // Never let a failed/disconnected backend be converted to a successful EOF.
         let failure = Arc::new(Mutex::new(None::<NativeFailure>));
         let input_failure = failure.clone();
+        let input_health = self.recorded_health.clone();
         let input_usage = usage.clone().filter(|_| chat_accounting);
         let input = async_stream::stream! {
             account_chunk(&input_usage, &first);
@@ -1635,7 +1692,12 @@ impl Submitter {
             }
             if !finished {
                 if let Some(scope) = &input_usage { scope.engine_error("unexpected_eof"); }
-                input_failure.lock().unwrap().get_or_insert_with(|| "native worker ended without completion".into());
+                input_failure.lock().unwrap().get_or_insert_with(|| {
+                    input_health
+                        .reason()
+                        .map(NativeFailure::Worker)
+                        .unwrap_or_else(|| "native worker ended without completion".into())
+                });
             }
         };
         let chunks = processor.process(input);
@@ -1669,7 +1731,7 @@ impl Submitter {
                 }
             }
         };
-        Ok(Running { prefix_cache_source, finish_detail, usage: response_usage, chunks: Box::pin(chunks), failure, image_tokens, audio_tokens, tap, streaming, include_usage, id, model })
+        Ok(Running { prefix_cache_source, finish_detail, usage: response_usage, chunks: Box::pin(chunks), failure, recorded_health: self.recorded_health.clone(), image_tokens, audio_tokens, tap, streaming, include_usage, id, model })
     }
 }
 
@@ -1768,7 +1830,7 @@ async fn chat(State(state): State<NativeState>, headers: axum::http::HeaderMap,
 
 /// Render an accepted request as Chat Completions SSE or JSON.
 async fn respond(running: Running) -> Response {
-    let Running { chunks, failure, image_tokens, audio_tokens, prefix_cache_source, finish_detail, usage: request_usage, streaming, include_usage, id, model, .. } = running;
+    let Running { chunks, failure, recorded_health, image_tokens, audio_tokens, prefix_cache_source, finish_detail, usage: request_usage, streaming, include_usage, id, model, .. } = running;
     if streaming {
         let stream = async_stream::stream! {
             let mut chunks = chunks;
@@ -1841,12 +1903,12 @@ async fn respond(running: Running) -> Response {
             Ok(chunk) => response.append(chunk),
             Err(e) => {
                 let message = failure.lock().unwrap().clone().unwrap_or_else(|| NativeFailure::Worker(e.to_string()));
-                return message.rejection().into_response();
+                return message.rejection_with_health(&recorded_health).into_response();
             }
         }
     }
     if let Some(message) = failure.lock().unwrap().clone() {
-        return message.rejection().into_response();
+        return message.rejection_with_health(&recorded_health).into_response();
     }
     let speculation_ready = final_speculation_ready(request_usage.as_ref()).await;
     let mut value = serde_json::to_value(response).expect("chat response serializes");
@@ -2126,6 +2188,7 @@ mod tests {
             images: images::ImageDecoder::new(4), stats: Arc::new(Mutex::new(published.clone())),
             tables: cuteafd_loader::MappedTableStatsReader::default(),
             admission: admission::Admission::new(4, std::time::Duration::from_secs(25)),
+            recorded_health: Default::default(),
             profile: Arc::new(ModelProfile::default()) };
         let Json(value) = stats_route(State(state)).await;
         for (key, expected) in published.as_object().unwrap() { assert_eq!(&value[key], expected); }
@@ -3762,6 +3825,158 @@ mod tests {
             });
             let response = router(tx).oneshot(request(false)).await.unwrap();
             assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_engine_health_returns_503_on_submit_and_inflight_pre_ready_while_healthy_error_stays_500() {
+        let terminal_reason = "scheduler stopped: opening Spark rank 3 session: Connection refused";
+
+        // (a) Submitting a request after terminal health is already recorded returns 503 with
+        //     structured JSON carrying the recorded terminal health reason (both via router
+        //     middleware and directly via `Submitter::submit`).
+        {
+            let failed = Arc::new(Mutex::new(Some(terminal_reason.to_owned())));
+            let health_state = failed.clone();
+            let mut profile = ModelProfile::default();
+            profile.engine_health = Some(health::HealthWitness(Arc::new(move || {
+                health_state.lock().unwrap().clone()
+            })));
+            let (tx, mut rx) = mpsc::channel::<NativeRequest>(2);
+            let app = router_for_model(
+                tx.clone(),
+                NativeLimits::default(),
+                Arc::new(Mutex::new(Value::Null)),
+                std::time::Duration::from_secs(5),
+                ConsoleHub::disabled(),
+                profile.clone(),
+            );
+            for streaming in [false, true] {
+                let response = app.clone().oneshot(request(streaming)).await.unwrap();
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let body: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(response.into_body(), 4096).await.unwrap(),
+                )
+                .unwrap();
+                assert_eq!(body, json!({"status": "unavailable", "reason": terminal_reason}));
+            }
+            assert!(rx.try_recv().is_err(), "terminal health must reject before queueing");
+
+            // Direct Submitter::submit check (covers races where terminal health is recorded
+            // right after require_ready middleware passed).
+            let submitter = Submitter {
+                queue: tx,
+                admission: admission::Admission::new(2, std::time::Duration::from_secs(5)),
+                images: images::ImageDecoder::new(2),
+                recorded_health: profile.engine_health.clone().unwrap(),
+            };
+            let built = build(
+                &profile,
+                NativeLimits::default(),
+                &axum::http::HeaderMap::new(),
+                json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "stream": true}),
+            )
+            .unwrap();
+            let rejection = submitter.submit(&profile, built, None, false).await.err().unwrap();
+            assert_eq!(rejection.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(rejection.message, terminal_reason);
+            let response = rejection.into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 4096).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body, json!({"status": "unavailable", "reason": terminal_reason}));
+        }
+
+        // (b) An in-flight pre-Ready request whose worker stops with terminal health recorded
+        //     returns 503 (never 500) for both explicit NativeFailure::Worker and channel drop
+        //     (None), across both streaming and non-streaming requests.
+        for streaming in [false, true] {
+            for send_worker_error in [false, true] {
+                let failed = Arc::new(Mutex::new(None::<String>));
+                let health_state = failed.clone();
+                let mut profile = ModelProfile::default();
+                profile.engine_health = Some(health::HealthWitness(Arc::new(move || {
+                    health_state.lock().unwrap().clone()
+                })));
+                let (tx, mut rx) = mpsc::channel::<NativeRequest>(2);
+                let worker_health = failed.clone();
+                let worker = tokio::spawn(async move {
+                    let job = rx.recv().await.unwrap();
+                    // Simulate run_scheduler recording terminal health before draining/dropping.
+                    *worker_health.lock().unwrap() = Some(terminal_reason.to_owned());
+                    if send_worker_error {
+                        let _ = job.events.send(Err(NativeFailure::Worker(
+                            "serve loop stopped: opening Spark rank 3 session".into(),
+                        )));
+                    }
+                    // Otherwise drop `job` and `rx` without sending Ready.
+                });
+                let app = router_for_model(
+                    tx,
+                    NativeLimits::default(),
+                    Arc::new(Mutex::new(Value::Null)),
+                    std::time::Duration::from_secs(5),
+                    ConsoleHub::disabled(),
+                    profile,
+                );
+                let response = app.oneshot(request(streaming)).await.unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "streaming={streaming} send_worker_error={send_worker_error}"
+                );
+                let body: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(response.into_body(), 4096).await.unwrap(),
+                )
+                .unwrap();
+                assert_eq!(body, json!({"status": "unavailable", "reason": terminal_reason}));
+                worker.await.unwrap();
+            }
+        }
+
+        // (c) Genuine unexpected internal worker errors while engine health is still healthy
+        //     must still return 500 Internal Server Error (both explicit Worker error and drop).
+        for streaming in [false, true] {
+            for send_worker_error in [false, true] {
+                let mut profile = ModelProfile::default();
+                profile.engine_health = Some(health::HealthWitness(Arc::new(|| None)));
+                let (tx, mut rx) = mpsc::channel::<NativeRequest>(2);
+                let worker = tokio::spawn(async move {
+                    let job = rx.recv().await.unwrap();
+                    if send_worker_error {
+                        let _ = job.events.send(Err(NativeFailure::Worker(
+                            "unexpected internal kernel error".into(),
+                        )));
+                    }
+                });
+                let app = router_for_model(
+                    tx,
+                    NativeLimits::default(),
+                    Arc::new(Mutex::new(Value::Null)),
+                    std::time::Duration::from_secs(5),
+                    ConsoleHub::disabled(),
+                    profile,
+                );
+                let response = app.oneshot(request(streaming)).await.unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "healthy engine worker error must stay 500 (streaming={streaming} send_worker_error={send_worker_error})"
+                );
+                let body: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(response.into_body(), 4096).await.unwrap(),
+                )
+                .unwrap();
+                let expected = if send_worker_error {
+                    "unexpected internal kernel error"
+                } else {
+                    "native worker ended without completion"
+                };
+                assert_eq!(body["error"]["message"], expected);
+                worker.await.unwrap();
+            }
         }
     }
 }

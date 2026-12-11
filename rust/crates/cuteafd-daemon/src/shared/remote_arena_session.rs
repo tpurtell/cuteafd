@@ -218,6 +218,10 @@ impl SparkEngramReader for TrackedSparkEngramReader {
     fn cache(&self) -> &Arc<cuteafd_loader::formats::mapped_table::row_cache::RowCache> {
         self.inner.cache()
     }
+
+    fn fail_and_drain(&self, reason: &str) {
+        self.inner.fail_and_drain(reason);
+    }
 }
 
 /// Typed outcome of live Spark Remote Engram admission and pre-ready RDMA attachment (Item #570,
@@ -2342,5 +2346,73 @@ mod tests {
             }
             drop(s0);
         }
+    }
+
+    #[test]
+    fn tracked_spark_engram_reader_forwards_fail_and_drain_idempotently() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingReader {
+            cache: Arc<cuteafd_loader::formats::mapped_table::row_cache::RowCache>,
+            drains: Arc<AtomicUsize>,
+            last_reason: Arc<Mutex<Option<String>>>,
+        }
+        impl SparkEngramReader for CountingReader {
+            fn start_read(
+                &self,
+                _: &[u64],
+                _: &[u32],
+                _: Option<cuteafd_loader::formats::mapped_table::row_cache::DmaHold>,
+                _: &[u64],
+                _: cuteafd_loader::formats::mapped_table::ReadPriority,
+            ) -> Result<Box<dyn cuteafd_loader::SparkEngramRead>> {
+                anyhow::bail!("unused in drain forwarding test")
+            }
+            fn is_active(&self) -> bool {
+                self.drains.load(Ordering::Acquire) == 0
+            }
+            fn scratch_bytes_per_lane(&self) -> usize {
+                0
+            }
+            fn cache(&self) -> &Arc<cuteafd_loader::formats::mapped_table::row_cache::RowCache> {
+                &self.cache
+            }
+            fn fail_and_drain(&self, reason: &str) {
+                if self.drains.fetch_add(1, Ordering::AcqRel) == 0 {
+                    *self.last_reason.lock().unwrap() = Some(reason.to_owned());
+                }
+            }
+        }
+
+        let stats = Arc::new(cuteafd_loader::formats::mapped_table::TableStats::default());
+        let cache = cuteafd_loader::formats::mapped_table::row_cache::RowCache::new(
+            264,
+            [16, 16],
+            stats,
+        )
+        .unwrap();
+        let drains = Arc::new(AtomicUsize::new(0));
+        let last_reason = Arc::new(Mutex::new(None));
+        let guard = Arc::new(
+            crate::shared::memory_report::reconcile::record_spark_remote_arena(
+                RemoteArenaOwner::Engram,
+                &[],
+            ),
+        );
+        let tracked: Arc<dyn SparkEngramReader> = Arc::new(TrackedSparkEngramReader {
+            inner: Arc::new(CountingReader {
+                cache,
+                drains: Arc::clone(&drains),
+                last_reason: Arc::clone(&last_reason),
+            }),
+            _telemetry: guard,
+        });
+        assert!(tracked.is_active());
+        tracked.fail_and_drain("scheduler stopped: Spark rank 3 disconnected");
+        assert!(!tracked.is_active());
+        assert_eq!(drains.load(Ordering::Acquire), 1);
+        assert_eq!(
+            last_reason.lock().unwrap().as_deref(),
+            Some("scheduler stopped: Spark rank 3 disconnected")
+        );
     }
 }

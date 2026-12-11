@@ -690,6 +690,7 @@ mod official_tests {
                 stats: Arc::new(Mutex::new(Value::Null)),
                 tables: cuteafd_loader::MappedTableStatsReader::default(),
                 admission: admission::Admission::new(4, std::time::Duration::from_secs(25)),
+                recorded_health: Default::default(),
                 profile: Arc::new(profile.clone()),
             };
             let built = build(

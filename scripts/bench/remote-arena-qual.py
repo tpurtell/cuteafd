@@ -160,6 +160,16 @@ G4_MAX_DECODE_READ_US_PER_RANK = 50.0  # <= 50 us/rank under prefill burst
 G4_MAX_SPARK_CPU_DELTA_PCT = 2.0  # strict < 2% Spark worker CPU delta
 G4_MAX_MOE_TPOT_P99_REGRESSION_PCT = 5.0  # <= 5% MoE decode TPOT p99 regression
 G5_MAX_DRAIN_MS = 500.0  # #408 drain <= 500 ms
+G5A_MODE_COUPLED_MOE_SPARK = "coupled_moe_terminal_drain"
+G5A_MODE_DEDICATED_ENGRAM = "dedicated_engram_failover"
+VALID_G5A_FAULT_MODES: tuple[str, ...] = (
+    G5A_MODE_COUPLED_MOE_SPARK,
+    G5A_MODE_DEDICATED_ENGRAM,
+)
+VALID_G5A_FAULT_MODE_ARGS: tuple[str, ...] = ("auto", *VALID_G5A_FAULT_MODES)
+# Provisional post-kill in-flight request drain bound (derived from Cell 1's 2.05s observed drain
+# vs the prior 119.2s deadlock); applies to both coupled and dedicated G5(a) fault modes.
+G5A_MAX_POST_KILL_INFLIGHT_DRAIN_MS = 15000.0
 # G5(a) sustained mid-burst workload parameters so target Spark death occurs strictly while
 # RemoteArena Engram RDMA READs (prefill look-ahead + decode) are actively in flight across the
 # remote SSH kill window (~2-6s), rather than after short prompts have already drained.
@@ -1823,6 +1833,18 @@ def build_qual_plan(
     g5_max_drain_ms = float(getattr(args, "g5_max_drain_ms", G5_MAX_DRAIN_MS))
     if not math.isfinite(g5_max_drain_ms) or g5_max_drain_ms <= 0.0:
         raise ValueError(f"--g5-max-drain-ms must be > 0, got {g5_max_drain_ms!r}")
+    g5_max_inflight_drain_ms = float(
+        getattr(args, "g5_max_inflight_drain_ms", G5A_MAX_POST_KILL_INFLIGHT_DRAIN_MS)
+    )
+    if not math.isfinite(g5_max_inflight_drain_ms) or g5_max_inflight_drain_ms <= 0.0:
+        raise ValueError(
+            f"--g5-max-inflight-drain-ms must be > 0, got {g5_max_inflight_drain_ms!r}"
+        )
+    g5a_fault_mode_arg = str(getattr(args, "g5a_fault_mode", "auto"))
+    if g5a_fault_mode_arg not in VALID_G5A_FAULT_MODE_ARGS:
+        raise ValueError(
+            f"--g5a-fault-mode must be one of {list(VALID_G5A_FAULT_MODE_ARGS)}, got {g5a_fault_mode_arg!r}"
+        )
     g5_occupy_gib = float(getattr(args, "g5_occupy_gib", G5_DEFAULT_OCCUPY_GIB))
     g5_occupy_safety_floor_gib = float(
         getattr(args, "g5_occupy_safety_floor_gib", G5_DEFAULT_OCCUPY_SAFETY_FLOOR_GIB)
@@ -2503,8 +2525,10 @@ def build_qual_plan(
                 expected_spark_owners=[OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION],
                 fallback_cleanup_commands=g5a_fb,
             )
+            g5a_fault_mode = resolve_g5a_fault_mode(g5a_fault_mode_arg, config, topology)
             g5a_plan = {
                 "arm": asdict(g5a_arm),
+                "fault_mode": g5a_fault_mode,
                 "target_spark_host": target_spark,
                 "target_spark_rank": target_rank,
                 "target_worker_container": target_worker_container,
@@ -2512,6 +2536,7 @@ def build_qual_plan(
                 "kill_command": [*SSH_COMMON_OPTS, target_spark, f"docker kill {shlex.quote(target_worker_container)}"],
                 "coordinator_logs_command": ["docker", "logs", coord_container],
                 "max_drain_ms": g5_max_drain_ms,
+                "max_post_kill_inflight_drain_ms": g5_max_inflight_drain_ms,
             }
 
         g5b_plan: dict[str, Any] | None = None
@@ -5036,13 +5061,62 @@ def _classify_g5a_request_exception(
     return "failed", f"{type(exc).__name__}: {exc}"
 
 
+def resolve_g5a_fault_mode(
+    requested_mode: str,
+    config: Mapping[str, str],
+    topology: ClusterTopology,
+) -> str:
+    """Resolves whether G5(a) kills a coupled MoE+Engram Spark or a dedicated Engram-only Spark.
+
+    On standard multi-Spark topologies (`1xRTX+4xSpark`, `2xRTX+4xSpark`, `2xRTX+6xSpark`),
+    killing `cuteafd-spark-expert-<host>-<port>` terminates an active MoE routed-expert rank
+    (inherently terminal for the cluster -> `coupled_moe_terminal_drain`). Only when all 40 V4.1
+    MoE layers live onboard on RTX (`RTX_EXPERT_LAYERS >= 40`) or the caller explicitly selects
+    `dedicated_engram_failover` does killing the target Spark leave MoE ranks live for local
+    `MappedTable` completion failover.
+    """
+    if requested_mode in VALID_G5A_FAULT_MODES:
+        return requested_mode
+    if requested_mode != "auto":
+        raise ValueError(
+            f"invalid G5(a) fault mode {requested_mode!r}; expected one of {list(VALID_G5A_FAULT_MODE_ARGS)}"
+        )
+    rtx_layers_raw = (config.get("RTX_EXPERT_LAYERS") or "").strip()
+    if rtx_layers_raw.isdigit() and int(rtx_layers_raw) >= 40:
+        return G5A_MODE_DEDICATED_ENGRAM
+    if topology.spark_count > 0:
+        return G5A_MODE_COUPLED_MOE_SPARK
+    return G5A_MODE_DEDICATED_ENGRAM
+
+
 def evaluate_g5a_mid_burst_kill(
     receipt: Mapping[str, Any],
     *,
     max_drain_ms: float = G5_MAX_DRAIN_MS,
+    fault_mode: str | None = None,
+    max_post_kill_inflight_drain_ms: float = G5A_MAX_POST_KILL_INFLIGHT_DRAIN_MS,
 ) -> dict[str, Any]:
-    """Validates G5(a) mid-burst Spark kill: `#408` drain <= 500 ms, local MappedTable failover, zero hung requests."""
+    """Validates G5(a) mid-burst Spark kill for dedicated Engram failover or coupled MoE+Engram terminal drain.
+
+    - `dedicated_engram_failover`: Engram-only Spark fault where MoE ranks stay live; requires
+      `#408` `drain_ms <= max_drain_ms`, `hung_requests == 0`, `failed_requests == []`,
+      `completed_requests > 0`, `local_failover_observed == True`, `inflight_exact_ok != False`,
+      and `terminal_health_recorded == True`.
+    - `coupled_moe_terminal_drain`: coupled MoE+Engram Spark kill (e.g., Cell 1 `1xRTX+4xSpark`
+      killing MoE rank 3); MoE rank death is inherently terminal for the cluster, so G5(a)
+      requires `#408` `drain_ms <= max_drain_ms`, `hung_requests == 0`, `failed_requests == []`
+      (zero HTTP 500s — only structured 503 or terminal SSE), `inflight_exact_ok == True`,
+      `terminal_health_recorded == True` with `/health` HTTP `503`, and bounded
+      `post_kill_inflight_drain_ms <= max_post_kill_inflight_drain_ms` — without falsely
+      requiring MoE requests to complete after an MoE rank died.
+    """
     violations: list[str] = []
+    resolved_mode = str(fault_mode or receipt.get("fault_mode") or "")
+    if resolved_mode not in VALID_G5A_FAULT_MODES:
+        violations.append(
+            f"missing or invalid G5(a) fault_mode={resolved_mode!r}; expected one of {list(VALID_G5A_FAULT_MODES)}"
+        )
+
     if not receipt.get("kill_executed"):
         violations.append("target Spark worker kill did not execute cleanly")
 
@@ -5079,6 +5153,23 @@ def evaluate_g5a_mid_burst_kill(
             f"#408 drain {drain_ms:.3f} ms (source={drain_ms_source}) exceeds budget <= {max_drain_ms:.3f} ms"
         )
 
+    post_kill_inflight_drain_ms = _as_finite_float(receipt.get("post_kill_inflight_drain_ms"))
+    if resolved_mode == G5A_MODE_COUPLED_MOE_SPARK:
+        if post_kill_inflight_drain_ms is None:
+            violations.append("missing post_kill_inflight_drain_ms measurement for coupled MoE Spark kill")
+        elif post_kill_inflight_drain_ms < 0.0 or post_kill_inflight_drain_ms > max_post_kill_inflight_drain_ms:
+            violations.append(
+                f"post-kill in-flight drain {post_kill_inflight_drain_ms:.3f} ms exceeds budget <= "
+                f"{max_post_kill_inflight_drain_ms:.3f} ms"
+            )
+    elif post_kill_inflight_drain_ms is not None and (
+        post_kill_inflight_drain_ms < 0.0 or post_kill_inflight_drain_ms > max_post_kill_inflight_drain_ms
+    ):
+        violations.append(
+            f"post-kill in-flight drain {post_kill_inflight_drain_ms:.3f} ms exceeds budget <= "
+            f"{max_post_kill_inflight_drain_ms:.3f} ms"
+        )
+
     hung = receipt.get("hung_requests")
     if not _is_nonneg_int(hung) or int(hung) != 0:
         violations.append(f"expected zero hung requests during mid-burst kill, got {hung!r}")
@@ -5097,18 +5188,43 @@ def evaluate_g5a_mid_burst_kill(
         violations.append(f"invalid terminal_aborted_requests payload: {terminal_aborted!r}")
 
     completed = receipt.get("completed_requests")
-    if completed is not None:
-        if not _is_nonneg_int(completed):
-            violations.append(f"invalid completed_requests payload: {completed!r}")
-        elif int(completed) == 0:
-            violations.append("no mid-burst requests completed; terminal aborts alone do not satisfy G5(a)")
-
-    if not receipt.get("local_failover_observed"):
-        violations.append("local MappedTable failover not observed in coordinator telemetry/logs")
+    if completed is not None and not _is_nonneg_int(completed):
+        violations.append(f"invalid completed_requests payload: {completed!r}")
 
     inflight_exact = receipt.get("inflight_exact_ok")
-    if inflight_exact is False:
-        violations.append("in-flight failover response diverged from exact local oracle")
+    health_status = receipt.get("health_post_kill_status")
+    health_unhealthy = (
+        isinstance(health_status, int) and not isinstance(health_status, bool) and health_status != 200
+    )
+    health_is_503 = (
+        isinstance(health_status, int) and not isinstance(health_status, bool) and health_status == 503
+    )
+
+    if resolved_mode == G5A_MODE_DEDICATED_ENGRAM:
+        if completed is not None and _is_nonneg_int(completed) and int(completed) == 0:
+            violations.append("no mid-burst requests completed; terminal aborts alone do not satisfy G5(a)")
+        if not receipt.get("local_failover_observed"):
+            violations.append("local MappedTable failover not observed in coordinator telemetry/logs")
+        if inflight_exact is False:
+            violations.append("in-flight failover response diverged from exact local oracle")
+    elif resolved_mode == G5A_MODE_COUPLED_MOE_SPARK:
+        aborted_count = len(terminal_aborted) if isinstance(terminal_aborted, list) else 0
+        completed_count = int(completed) if _is_nonneg_int(completed) else 0
+        if (completed is not None or terminal_aborted is not None) and (completed_count + aborted_count == 0):
+            violations.append(
+                "coupled MoE Spark kill observed zero completed or cleanly terminal-aborted requests"
+            )
+        if inflight_exact is False:
+            violations.append("in-flight failover response diverged from exact local oracle")
+        elif inflight_exact is not True:
+            violations.append(
+                f"coupled MoE Spark kill requires inflight_exact_ok=True "
+                f"(verified full or partial prefix match against pre-kill oracle), got {inflight_exact!r}"
+            )
+        if not health_is_503:
+            violations.append(
+                f"coupled MoE Spark kill requires post-kill /health HTTP 503, got {health_status!r}"
+            )
 
     terminal_ok = bool(receipt.get("terminal_health_recorded"))
     if not terminal_ok:
@@ -5119,19 +5235,16 @@ def evaluate_g5a_mid_burst_kill(
             "terminal_aborted_requests recorded without confirmed process-terminal coordinator health"
         )
 
-    health_status = receipt.get("health_post_kill_status")
-    health_unhealthy = (
-        isinstance(health_status, int) and not isinstance(health_status, bool) and health_status != 200
-    )
-
     return {
         "ok": len(violations) == 0,
         "verdict": "PASS" if not violations else "FAIL",
+        "fault_mode": resolved_mode,
         "drain_ms": drain_ms,
         "drain_ms_source": drain_ms_source,
         "informational_fault_span_ms": informational_fault_span_ms,
         "kill_command_wall_ms": _as_finite_float(receipt.get("kill_command_wall_ms")),
-        "post_kill_inflight_drain_ms": _as_finite_float(receipt.get("post_kill_inflight_drain_ms")),
+        "post_kill_inflight_drain_ms": post_kill_inflight_drain_ms,
+        "max_post_kill_inflight_drain_ms": max_post_kill_inflight_drain_ms,
         "teardown_wall_ms": _as_finite_float(receipt.get("teardown_wall_ms")),
         "coordinator_logs_captured": logs_captured if isinstance(logs_captured, bool) else None,
         "max_drain_ms": max_drain_ms,
@@ -5139,7 +5252,9 @@ def evaluate_g5a_mid_burst_kill(
         "failed_requests": list(failed) if isinstance(failed, list) else failed,
         "terminal_aborted_requests": list(terminal_aborted) if isinstance(terminal_aborted, list) else terminal_aborted,
         "local_failover_observed": bool(receipt.get("local_failover_observed")),
+        "inflight_exact_ok": inflight_exact,
         "terminal_health_recorded": terminal_ok,
+        "health_post_kill_status": health_status,
         "health_post_kill_unhealthy": health_unhealthy,
         "violations": violations,
     }
@@ -7408,12 +7523,31 @@ def run_g3_perf_stage(
                         run_subprocess=run_subprocess,
                     )
                     served_model = client.get_model_id()
-                    # Untimed warm-up request excluded from timed prefill metrics.
-                    _ = client.chat_completion_greedy(
-                        model=served_model,
-                        messages=[{"role": "user", "content": prompts[0]["prompt"]}],
-                        max_tokens=1,
-                    )
+                    prefill_max_tokens = min(16, plan.max_tokens)
+                    # Untimed warm-up requests excluded from timed prefill metrics:
+                    # - Warm with the exact timed `max_tokens` (not `1`) so decode/verify/index-selection
+                    #   graphs at the target context length are captured before `gc_before`.
+                    # - Use dedicated cold-nonce warmup prompts spanning the target length and both adjacent
+                    #   512-token width buckets (spacing <= 384 target tokens so no 512-token bucket is skipped
+                    #   even at ~1.25x token expansion) so distinct cold prompts never cross an uncaptured width
+                    #   bucket during timing AND `prompts[0]` stays a true cold prefill rather than a cache hit.
+                    if target_tokens >= 16384:
+                        warmup_targets = (target_tokens - 384, target_tokens, target_tokens + 384)
+                    elif target_tokens >= 2048:
+                        warmup_targets = (target_tokens - 256, target_tokens, target_tokens + 256)
+                    else:
+                        warmup_targets = (target_tokens,)
+                    for w_idx, w_target in enumerate(warmup_targets):
+                        w_prompt = build_g3_prefill_prompts(
+                            f"{pseed}-warmup-{w_idx}",
+                            target_tokens=max(64, w_target),
+                            count=1,
+                        )[0]
+                        _ = client.chat_completion_greedy(
+                            model=served_model,
+                            messages=[{"role": "user", "content": w_prompt["prompt"]}],
+                            max_tokens=prefill_max_tokens,
+                        )
                     stats_before = client.get_stats()
                     gc_before = _stats_graph_captures(stats_before)
                     thermal_start, thermal_start_err = safe_get_thermal(client)
@@ -7424,7 +7558,7 @@ def run_g3_perf_stage(
                         reply = client.chat_completion_greedy(
                             model=served_model,
                             messages=[{"role": "user", "content": pr["prompt"]}],
-                            max_tokens=min(16, plan.max_tokens),
+                            max_tokens=prefill_max_tokens,
                         )
                         timed_records.append(
                             {"id": pr["id"], "nonce": pr["nonce"], "prompt_sha256": pr["prompt_sha256"], **reply}
@@ -7505,9 +7639,12 @@ def run_g3_perf_stage(
             try:
                 _launch_arm(arm, tracker, client, ready_timeout_s=plan.ready_timeout_s, run_subprocess=run_subprocess)
                 served_model = client.get_model_id()
+                aa_warmup = build_g3_prefill_prompts(
+                    f"{plan.nonce_seed}-aa32k-warmup", target_tokens=32768, count=1
+                )[0]
                 _ = client.chat_completion_greedy(
                     model=served_model,
-                    messages=[{"role": "user", "content": aa_prompt_set[0]["prompt"]}],
+                    messages=[{"role": "user", "content": aa_warmup["prompt"]}],
                     max_tokens=1,
                 )
                 row_ttfts: list[float] = []
@@ -8872,7 +9009,11 @@ def run_g5_fault_stage(
                 inflight_exact_ok = bool(reasoning_ok and content_ok)
                 inflight_exact_mode = "partial_prefix_exact"
 
+            g5a_fault_mode = (
+                str(g5a_cfg["fault_mode"]) if g5a_cfg.get("fault_mode") is not None else None
+            )
             g5a_receipt = {
+                "fault_mode": g5a_fault_mode,
                 "target_spark_host": g5a_cfg["target_spark_host"],
                 "coordinator_container": captured_logs["container"],
                 "coordinator_logs_rc": captured_logs["returncode"],
@@ -8922,7 +9063,12 @@ def run_g5_fault_stage(
             sub_results["g5a_mid_burst_kill"] = {
                 "receipt": g5a_receipt,
                 "evaluation": evaluate_g5a_mid_burst_kill(
-                    g5a_receipt, max_drain_ms=float(g5a_cfg["max_drain_ms"])
+                    g5a_receipt,
+                    max_drain_ms=float(g5a_cfg["max_drain_ms"]),
+                    fault_mode=str(g5a_cfg["fault_mode"]) if g5a_cfg.get("fault_mode") is not None else None,
+                    max_post_kill_inflight_drain_ms=float(
+                        g5a_cfg.get("max_post_kill_inflight_drain_ms", G5A_MAX_POST_KILL_INFLIGHT_DRAIN_MS)
+                    ),
                 ),
             }
 
@@ -9969,14 +10115,18 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                 term_part = f", terminal_aborted=`{len(term_a)}`" if isinstance(term_a, list) else ""
                 lines.append(
                     f"- **G5(a) Mid-Burst Spark Kill:** `{ev_a['verdict']}` "
-                    f"(drain=`{_fmt(ev_a.get('drain_ms'), ' ms')}` [{ev_a.get('drain_ms_source') or 'unknown'}], "
+                    f"(mode=`{ev_a.get('fault_mode') or 'unknown'}`, "
+                    f"drain=`{_fmt(ev_a.get('drain_ms'), ' ms')}` [{ev_a.get('drain_ms_source') or 'unknown'}], "
+                    f"inflight_drain=`{_fmt(ev_a.get('post_kill_inflight_drain_ms'), ' ms')}`, "
                     f"info_fault_span=`{_fmt(ev_a.get('informational_fault_span_ms'), ' ms')}`, "
                     f"kill_wall=`{_fmt(ev_a.get('kill_command_wall_ms'), ' ms')}`, "
                     f"teardown_wall=`{_fmt(ev_a.get('teardown_wall_ms'), ' ms')}`, "
                     f"logs_captured=`{ev_a.get('coordinator_logs_captured')}`, "
                     f"hung=`{ev_a.get('hung_requests')}`, failed=`{failed_cnt}`{term_part}, "
+                    f"inflight_exact=`{ev_a.get('inflight_exact_ok')}`, "
                     f"local_failover=`{ev_a.get('local_failover_observed')}`, "
-                    f"terminal_health=`{ev_a.get('terminal_health_recorded')}`)"
+                    f"terminal_health=`{ev_a.get('terminal_health_recorded')}`, "
+                    f"health_status=`{ev_a.get('health_post_kill_status')}`)"
                 )
             if "g5b_real_memory_refusal" in subs:
                 ev_b = subs["g5b_real_memory_refusal"]["evaluation"]
@@ -10271,6 +10421,22 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=G5_MAX_DRAIN_MS,
         help="Maximum allowed #408 drain duration in ms for G5(a) mid-burst kill (default: 500.0)",
+    )
+    parser.add_argument(
+        "--g5-max-inflight-drain-ms",
+        type=float,
+        default=G5A_MAX_POST_KILL_INFLIGHT_DRAIN_MS,
+        help="Maximum allowed post-kill in-flight request drain duration in ms for G5(a) (default: 15000.0)",
+    )
+    parser.add_argument(
+        "--g5a-fault-mode",
+        default="auto",
+        choices=VALID_G5A_FAULT_MODE_ARGS,
+        help=(
+            "G5(a) fault topology semantics: 'auto' selects coupled_moe_terminal_drain on multi-Spark "
+            "MoE+Engram topologies (or dedicated_engram_failover when RTX_EXPERT_LAYERS >= 40), "
+            "or force coupled_moe_terminal_drain / dedicated_engram_failover explicitly (default: auto)"
+        ),
     )
     parser.add_argument(
         "--g5-occupy-gib",

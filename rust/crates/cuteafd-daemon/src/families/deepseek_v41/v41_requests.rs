@@ -168,6 +168,16 @@ pub(crate) struct Requests<'a> {
     releases: u64,
     reconciliation: FirstRequestReconciliation,
 }
+impl Drop for Requests<'_> {
+    fn drop(&mut self) {
+        // Safety net for unwind/early-exit paths: if a process-terminal transport failure was
+        // recorded before `Requests` drops, ensure every active RemoteArena Engram engine runs
+        // `#408` `fail_and_drain` (idempotent no-op if `scheduler::serve` already drained them).
+        if let Some(reason) = cuteafd_transport::health::failure_reason() {
+            self.pipeline.fail_and_drain_spark_readers(&reason);
+        }
+    }
+}
 /// Retirement only marks local state. The joined scheduler samples once after
 /// completed graph observation; a lane must never sample while its peer runs.
 #[derive(Default)]
@@ -186,6 +196,12 @@ impl<'a> Requests<'a> {
         if self.reconciliation.completed_boundary() {
             crate::shared::memory_report::reconcile::capture("first_request");
         }
+    }
+    /// Executes `#408` terminal failure drain across every active Spark RemoteArena Engram
+    /// reader so pending RDMA READs are aborted/flushed and `"RemoteArena terminal failure drain
+    /// complete"` (`drain_ms=...`) is emitted on terminal scheduler shutdown. Idempotent.
+    pub(crate) fn fail_and_drain_remote_arenas(&self, reason: &str) {
+        self.pipeline.fail_and_drain_spark_readers(reason);
     }
 
     pub fn engram_host_formulas(&self) -> [(&'static str, u64); 2] {
