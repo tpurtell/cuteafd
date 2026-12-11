@@ -146,6 +146,8 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
     let spark_vision = matches!(report.vision, crate::plan::MediaMode::Spark(Some(_)))
         || (matches!(report.vision, crate::plan::MediaMode::Spark(_)) && report.spark_ranks > 0);
     let ranks = options.rtx_bytes.len();
+    let decode = qwen3_5::decode::DecodeShape::for_rows(usize::try_from(options.decode_rows)?)?;
+    decode.validate_public(usize::try_from(options.resolved_concurrency("qwen3_5"))?)?;
     let allow_public_i4mr = !spark_vision
         && report.spark_ranks == 0
         && qwen3_5::is_public_rht128_i4mr(cfg, options.dense_qwen_kv, ranks);
@@ -290,7 +292,7 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
         blas_head: options.bf16_target_head,
         // The shared scheduler's one selector holds `decode_rows` rows and
         // selects on the device by default.
-        serving: Some(ServingFacts { capacity: qwen3_5::VERIFY_ROWS as u32, device_sampling: true }),
+        serving: Some(ServingFacts { decode, device_sampling: true }),
         host_prefix: crate::placement::planner::serving::HostPrefixOwners {
             quota_bytes: quota, chunk_bytes: chunk.min(quota) }, verify_check: false };
     let plan = if ranks == 2 { qwen3_5::dual::admit_dual(request, budgets, facts)?.plan }

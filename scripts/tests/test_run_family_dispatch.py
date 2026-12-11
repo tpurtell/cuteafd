@@ -3584,6 +3584,23 @@ def test_kimi_k3_decode_graph_buckets_qualified_forwards_explicit_values(tmp_pat
         assert _kv_flag(serve, "--decode-graph-buckets") == buckets
 
 
+@pytest.mark.parametrize("rtx", [1, 2])
+@pytest.mark.parametrize("rows,concurrency", [("auto", 16), ("1", 1), ("16", 16), ("32", 32), ("64", 16)])
+def test_dense_qwen_decode_rows_are_forwarded_without_changing_default(tmp_path, rtx, rows, concurrency):
+    result = _family_launch_result(tmp_path, DENSE_CONFIG, "Qwen/Qwen3.5-9B",
+        f"RTX_GPUS={rtx}\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nCONCURRENCY={concurrency}\nDECODE_ROWS={rows}\n",
+        extra_args=("--wip", "dense-rows"), encoder_plan={"placement_supported": True, "fits": True, "spark_ranks": 0})
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert f"--decode-rows {rows}" in plan, plan
+    launch = next(line for line in lines if "cuteafd serve-qwen35" in line)
+    if rows == "auto":
+        assert "--decode-rows" not in launch, launch
+    else:
+        assert f"--decode-rows {rows}" in launch and launch.count("--decode-rows") == 1, launch
+
+
 @pytest.mark.parametrize("family,setting", [
     ("qwen4", "i4m"),
     ("qwen4", "i8:i4m"),
