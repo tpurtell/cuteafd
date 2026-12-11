@@ -330,12 +330,13 @@ pub(crate) fn qwen4_moe_live_resolve_reserve(key: QwenGraphShapeKey, rank: usize
         .map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })
 }
 
-/// Rank 0 W1/step/isolated-capture growth from #11210 (exact) and #11214 (live).
+/// Rank 0 W1, maximum complete-step growth and isolated-capture growth from
+/// #11210 (exact) and #11214 (live).
 /// The planner must bind the measured checkpoint, program selection and shape first.
 pub(crate) fn qwen4_moe_b15_working_set(live: bool) -> crate::placement::graph_reserve::WorkingSet {
     use crate::placement::graph_reserve::WorkingSet;
-    let (w1, step, capture) = if live { (18, 8, 4) } else { (74, 6, 8) };
-    WorkingSet { w1: w1 << 20, step_growth: step << 20, capture_growth: capture << 20 }
+    let (w1, capture) = if live { (18, 4) } else { (74, 8) };
+    WorkingSet { w1: w1 << 20, step_growth: 8 << 20, capture_growth: capture << 20 }
 }
 
 pub(crate) fn qwen4_moe_b15_resolve_reserve(key: QwenGraphShapeKey, rank: usize, live: bool)

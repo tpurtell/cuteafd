@@ -627,9 +627,17 @@ impl Model {
         {
             return Ok(BucketReason::UnmeasuredSelection);
         }
-        if self.headers.snapshot.file_name().and_then(|name| name.to_str())
+        // The HF revision fences the immutable publication. The index binds its
+        // inventory, but cannot distinguish payloads with the same tensor layout.
+        let snapshot = self.headers.snapshot.canonicalize().context("B15 census checkpoint path")?;
+        if snapshot.file_name().and_then(|name| name.to_str())
             != Some("96ea0a8503cae69ab63ba4710bce595e50d2998e")
         {
+            return Ok(BucketReason::CheckpointMismatch);
+        }
+        const INDEX: &str = "2b2c439ee21216b63d9fb49fe214c37f527077f4b40454a34c6e87ced12c0d28";
+        let index = fs::read(snapshot.join("model.safetensors.index.json")).context("B15 census checkpoint index")?;
+        if format!("{:x}", Sha256::digest(index)) != INDEX {
             return Ok(BucketReason::CheckpointMismatch);
         }
         self.measured_checkpoint_reason()
@@ -1336,10 +1344,12 @@ impl<'a> QwenMoe<'a> {
         -> std::result::Result<graph_reserve::Resolved, GraphCensusError>
     {
         match self.graph_census {
-            GraphReserveSource::MeasuredB15 if !self.has_active_vision_candidate() => {
+            // Selecting an encoder does not change the exact-row decode graphs.
+            // The solver separately refuses active vision with live core.
+            GraphReserveSource::MeasuredB15 => {
                 crate::serving_capacity::qwen_graphs::qwen4_moe_b15_resolve_reserve(key, rank, self.shape.live_core)
             }
-            GraphReserveSource::Default | GraphReserveSource::MeasuredB15 => {
+            GraphReserveSource::Default => {
                 crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve_for_cut(key, rank, dual_cut)
             }
             GraphReserveSource::Census(census) => census(key, rank),
@@ -3514,6 +3524,127 @@ pub(crate) mod tests {
         }
     }
 
+    fn b15_shape() -> Shape {
+        Shape {
+            graphs: true,
+            sequences: 16,
+            context_pin: Some(8192),
+            pool_pin: Some(65_536),
+            ..text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8)
+        }
+    }
+
+    fn b15_test_drafter(model: &Model, shape: &Shape) -> Result<MoeDrafter> {
+        use crate::families::qwen4::draft_prefix::ParsedDrafter;
+        let config = serde_json::from_str(include_str!("../../../../tests/fixtures/qwen4_dflash2_config.json"))?;
+        let parsed = ParsedDrafter::from_value(&config)?;
+        let slots = shape.sequences as usize;
+        MoeDrafter::new(model.geometry(), &parsed, slots, slots, 188, cuteafd_core::GqaPlaneKvLayout::Fp8)
+    }
+
+    #[test]
+    fn qwen4_moe_b15_graph_shape_rejects_unmeasured_boundaries() -> Result<()> {
+        let (_dir, _expert, _core, model) = fixture()?;
+        assert!(model.b15_graph_shape(&b15_shape()));
+        assert!(model.b15_graph_shape(&Shape { onboard: None, ..b15_shape() }));
+        for shape in [
+            Shape { embedding_home: EmbeddingHome::HostPinned, ..b15_shape() },
+            Shape { rtx: 2, ..b15_shape() },
+            Shape { sparks: 1, ..b15_shape() },
+            Shape { onboard: Some(39), ..b15_shape() },
+            Shape { graphs: false, ..b15_shape() },
+            Shape { mtp: true, ..b15_shape() },
+            Shape { mtp_on_sparks: true, ..b15_shape() },
+            Shape { decode_rows: 128, ..b15_shape() },
+            Shape { separate_prefill_slot: false, ..b15_shape() },
+            Shape { prefill_rows: 256, ..b15_shape() },
+            Shape { prefill_waves: 2, ..b15_shape() },
+            Shape { kv_format: GqaRowServingLayout::Bf16, ..b15_shape() },
+            Shape { sequences: 8, ..b15_shape() },
+            Shape { context_pin: None, ..b15_shape() },
+            Shape { pool_pin: Some(65_792), ..b15_shape() },
+        ] {
+            assert!(!model.b15_graph_shape(&shape), "{shape:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_moe_b15_live_requires_explicit_measured_launch() -> Result<()> {
+        use crate::serving_capacity::decode_graph_buckets::{BucketReason, BucketsMode};
+        let (_dir, expert, core, model) = fixture()?;
+        let live_core = core.with_live_and_bms_exports();
+        let mut shape = b15_shape();
+        for (mode, packing, vision_off, reason) in [
+            (BucketsMode::Off, true, true, BucketReason::ExplicitOff),
+            (BucketsMode::Auto, true, true, BucketReason::FamilyUnqualified),
+            (BucketsMode::Auto, false, true, BucketReason::PrefillPackingNotExact),
+            (BucketsMode::Auto, true, false, BucketReason::VisionNotOff),
+        ] {
+            shape.live_core = true;
+            assert_eq!(model.resolve_live_core(&mut shape, mode, packing, vision_off, &expert, &live_core)?, reason);
+            assert!(!shape.live_core);
+        }
+        for (kit, packing, vision_off, detail) in [
+            (&core, true, true, BucketReason::MissingLiveExports.detail()),
+            (&live_core, false, true, "requires exact prefill packing"),
+            (&live_core, true, false, "requires explicit vision off"),
+            (&live_core, true, true, "selected objects differ"),
+        ] {
+            let err = model.resolve_live_core(&mut shape, BucketsMode::On, packing, vision_off, &expert, kit)
+                .unwrap_err();
+            assert!(err.to_string().contains(detail), "{err:#}");
+            assert!(!shape.live_core);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_moe_b15_graph_reserve_tracks_vision_fallback_and_drafter() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let shape = b15_shape();
+        let budgets = sampled_budgets(&shape);
+        let off = EncoderPlacement {
+            kind: EncoderKind::Off, weights: 0, scratch: 0, replicas: vec![],
+            reason: "test fallback".into(), shortfall: 0,
+        };
+        let rtx = EncoderPlacement {
+            kind: EncoderKind::Rtx { gpu: 0 }, weights: budgets[1].physical_bytes, ..off.clone()
+        };
+        let encoders = QwenEncoders { candidates: vec![rtx, off], ..Default::default() };
+        let mut planned = recipe(&model, &shape, forecast_budgets(&budgets), &expert, &core)?
+            .with_encoders(encoders.clone());
+        let mut runtime = recipe(&model, &shape, budgets.clone(), &expert, &core)?;
+        // Inject the reserve source after selection. The authentic selection is
+        // checked separately against the sealed role by the test below.
+        planned.graph_census = GraphReserveSource::MeasuredB15;
+        runtime.graph_census = GraphReserveSource::MeasuredB15;
+        let offline = planned.execution(&planned.forecast()?)?;
+        let actual = runtime.execution(&runtime.admit()?)?;
+        assert_eq!(offline.encoder.as_ref().map(|placement| &placement.kind), Some(&EncoderKind::Off));
+        assert!(actual.encoder.is_none());
+        assert_eq!(offline.graph_reserves[0].bytes, 186 << 20);
+        assert_eq!(offline.graph_reserves, actual.graph_reserves);
+        let drafter = b15_test_drafter(&model, &shape)?;
+        let planned = planned.with_drafter(drafter.clone())?;
+        let runtime = runtime.with_drafter(drafter.clone())?;
+        let drafted = runtime.execution(&runtime.admit()?)?;
+        assert_eq!(planned.execution(&planned.forecast()?)?.graph_reserves, drafted.graph_reserves);
+        assert_eq!(drafted.graph_reserves[0].bytes, crate::serving_capacity::qwen_graphs::
+            qwen4_moe_resolve_reserve(QwenGraphShapeKey::Single0Spark, 0)?.bytes);
+
+        let live_shape = Shape { live_core: true, ..shape };
+        let live_core = core.with_live_and_bms_exports();
+        let mut live = recipe(&model, &live_shape, budgets, &expert, &live_core)?;
+        live.graph_census = GraphReserveSource::MeasuredB15;
+        assert!(live.with_encoders(encoders).admit().unwrap_err().to_string().contains("vision off"));
+        let mut live = recipe(&model, &live_shape, sampled_budgets(&live_shape), &expert, &live_core)?;
+        live.graph_census = GraphReserveSource::MeasuredB15;
+        assert!(live.with_drafter(drafter).err().context("B15 live accepted a drafter")?
+            .to_string().contains("without an external drafter"));
+        Ok(())
+    }
+
     #[test]
     #[ignore = "needs the published Qwen4 FP8 checkpoint and sealed B15 coordinator kit"]
     fn qwen4_moe_b15_binds_both_measured_graph_owners() -> Result<()> {
@@ -3525,23 +3656,28 @@ pub(crate) mod tests {
         let (expert, core) = ProgramKit::beside(manifest).context("B15 kit")?
             .open_with_native_lib(false, Some(&lib))?;
         let model = Model::open(Path::new(&snapshot))?;
-        let mut shape = text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
-        shape.graphs = true;
-        shape.sequences = 16;
-        shape.context_pin = Some(8192);
-        shape.pool_pin = Some(65_536);
+        let mut shape = b15_shape();
 
-        for (mode, reason, live, reserve_mib) in [
-            (BucketsMode::Off, BucketReason::ExplicitOff, false, 186),
-            (BucketsMode::Auto, BucketReason::FamilyUnqualified, false, 186),
-            (BucketsMode::On, BucketReason::Qualified, true, 122),
+        for (mode, reason, live, soft, headroom, hard) in [
+            (BucketsMode::Off, BucketReason::ExplicitOff, false, 170, 16, 186),
+            (BucketsMode::Auto, BucketReason::FamilyUnqualified, false, 170, 16, 186),
+            (BucketsMode::On, BucketReason::Qualified, true, 114, 8, 122),
         ] {
             assert_eq!(model.resolve_live_core(&mut shape, mode, true, true, &expert, &core)?, reason);
             assert_eq!(shape.live_core, live);
-            let recipe = recipe(&model, &shape, sampled_budgets(&shape), &expert, &core)?;
-            let plan = recipe.admit()?;
-            let execution = recipe.execution(&plan)?;
-            assert_eq!(execution.graph_reserves[0].bytes, reserve_mib << 20);
+            let budgets = sampled_budgets(&shape);
+            let forecast = recipe(&model, &shape, forecast_budgets(&budgets), &expert, &core)?;
+            let runtime = recipe(&model, &shape, budgets, &expert, &core)?;
+            let execution = runtime.execution(&runtime.admit()?)?;
+            let reserve = &execution.graph_reserves[0];
+            assert_eq!((reserve.base_bytes, reserve.growth_headroom, reserve.bytes),
+                (soft << 20, Some(headroom << 20), hard << 20));
+            assert_eq!(forecast.execution(&forecast.forecast()?)?.graph_reserves, execution.graph_reserves);
+            if live {
+                let err = runtime.with_drafter(b15_test_drafter(&model, &shape)?)
+                    .err().context("measured live accepted a drafter")?;
+                assert!(err.to_string().contains("without an external drafter"), "{err:#}");
+            }
         }
         assert!(model.resolve_live_core(&mut shape, BucketsMode::On, false, true, &expert, &core).is_err());
         shape.pool_pin = Some(65_792);

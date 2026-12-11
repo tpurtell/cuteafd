@@ -784,13 +784,25 @@ mod tests {
             records_88.insert(live_name, rec);
         }
         assert_eq!(records_88.len(), 88);
-        let core_88 = open_synthetic(&records_88, true)?;
+        let mut core_88 = open_synthetic(&records_88, true)?;
         assert!(core_88.live);
         assert_eq!(core_88.programs.len(), 88);
         for name in EXPECTED_BMS_CORE_NAMES {
             assert!(core_88.contains(name), "88-entry missing {name}");
             assert!(!core_88.contains(&format!("{name}_live")), "BMS must never have live twins");
         }
+
+        let names = ["qwen4moe_add", "qwen4moe_gdn_m64_live"];
+        let selection = crate::placement::ProgramSet::from_names(&["qwen4moe"], names);
+        assert_eq!(selection.names.len(), names.len());
+        let signed_objects = names.map(|name| records_88[name]["object_sha256"].as_str().unwrap());
+        let preimage = format!("{}\0{}\n{}\0{}\n", names[0], signed_objects[0], names[1], signed_objects[1]);
+        let expected = format!("{:x}", Sha256::digest(preimage));
+        assert!(core_88.matches_selection(&selection, &expected));
+        core_88.object_digests.insert(names[1].into(), signed_objects[0].into());
+        assert!(!core_88.matches_selection(&selection, &expected));
+        core_88.object_digests.remove(names[1]);
+        assert!(!core_88.matches_selection(&selection, &expected));
 
         // 3. Partial BMS sets (e.g. 58 or 87 entries) fail closed.
         let mut partial_58 = records_59.clone();
