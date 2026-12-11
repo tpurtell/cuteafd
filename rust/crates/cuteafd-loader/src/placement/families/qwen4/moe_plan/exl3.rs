@@ -15,6 +15,7 @@ use crate::placement::planner::{Activation, Allocation, ByteCurve, Component, Co
     ResolvedPlan};
 use crate::serving_capacity::WeightArenaLayout;
 use anyhow::{ensure, Context as _, Result};
+use std::collections::BTreeMap;
 use cuteafd_core::memory_layout::{Category, MemoryKind};
 
 /// One coordinator rank's EXL3 routed owners: each routed layer's packed region and the
@@ -163,35 +164,66 @@ impl Exl3Experts {
         Ok(())
     }
 
-    /// Fail-closed: the solve charged exactly the admitted prefix's arenas and workspace planes,
-    /// once each. Returns the admitted candidate the runtime binds (its backend budget per rank
-    /// is the arena plus the package workspace, as the shared executor admits them) and the MTP
-    /// owner; an all-Spark prefix admits no coordinator target routed owner.
+    /// Every payload owner this recipe charges at the onboarded `prefix` (weight arenas and
+    /// workspace planes, not their SM120 request tails), keyed by location and ID, with its
+    /// lifetime and bytes.
+    fn owners(&self, prefix: usize) -> Result<BTreeMap<(Location, String), (Lifetime, u64)>> {
+        let mut owners = BTreeMap::new();
+        let mut add = |location: Location, id: String, lifetime: Lifetime, bytes: u64| -> Result<()> {
+            ensure!(owners.insert((location, id.clone()), (lifetime, bytes)).is_none(),
+                "Qwen4 MoE EXL3 owner {id} named twice at {location:?}");
+            Ok(())
+        };
+        for (rank, owner) in self.ranks.iter().enumerate().filter(|_| prefix > 0) {
+            let arena = owner.arena(rank, prefix)?;
+            add(Location::coordinator(rank as u8), arena.id().to_owned(), Lifetime::RESIDENT, arena.bytes() as u64)?;
+            for allocation in self.workspace_allocations(rank) {
+                add(allocation.location, allocation.id, allocation.lifetime, allocation.bytes)?;
+            }
+        }
+        if let Some(mtp) = &self.mtp {
+            let arena = mtp.arena(0, 1)?;
+            add(Location::coordinator(0), arena.id().to_owned(), super::DRAFT, arena.bytes() as u64)?;
+            for allocation in Self::mtp_workspace_allocations(mtp) {
+                add(allocation.location, allocation.id, allocation.lifetime, allocation.bytes)?;
+            }
+        }
+        Ok(owners)
+    }
+
+    /// Fail closed unless `allocations` (a solved ledger) holds exactly this recipe's EXL3
+    /// owners at `prefix`, once each, at their location, lifetime and bytes: no missing owner,
+    /// no copy on another rank or lifetime, and no draft arena or workspace without native MTP.
+    fn check_ledger(&self, allocations: &[Allocation], prefix: usize) -> Result<()> {
+        let mut actual = BTreeMap::new();
+        for a in allocations.iter().filter(|a| a.view.is_none() && !a.id.ends_with(".tail")
+            && (a.id.starts_with("experts.exl3.") || a.id.starts_with("qwen4moe:exl3."))) {
+            ensure!(actual.insert((a.location, a.id.clone()), (a.lifetime, a.bytes)).is_none(),
+                "Qwen4 MoE solved ledger carries EXL3 owner {} twice at {:?}", a.id, a.location);
+        }
+        let expected = self.owners(prefix)?;
+        ensure!(actual == expected, "Qwen4 MoE solved EXL3 owners differ from the admitted shape (native MTP {}): \
+            unexpected {:?}, missing {:?}", self.mtp.is_some(),
+            actual.iter().filter(|(k, v)| expected.get(*k) != Some(*v)).map(|(k, _)| k).collect::<Vec<_>>(),
+            expected.iter().filter(|(k, v)| actual.get(*k) != Some(*v)).map(|(k, _)| k).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    /// Fail-closed: the solve charged exactly the admitted prefix's arenas and workspace planes
+    /// and the MTP owner ([`Self::check_ledger`]). Returns the admitted candidate the runtime
+    /// binds (its backend budget per rank is the arena plus the package workspace, as the shared
+    /// executor admits them) and the MTP owner; an all-Spark prefix admits no coordinator target
+    /// routed owner.
     pub(super) fn admitted(&self, solved: &ResolvedPlan, prefix: usize)
         -> Result<(ExpertCandidate, Option<Exl3MtpOwner>)> {
         ensure!(prefix <= self.layers, "Qwen4 MoE EXL3 prefix {prefix} exceeds the {} routed layers", self.layers);
-        let unique = |id: &str, location: Location, lifetime: Lifetime| -> Result<u64> {
-            let owners: Vec<_> = solved.facts.allocations.iter().filter(|a| a.view.is_none() && a.id == id
-                && a.location == location && a.lifetime == lifetime).collect();
-            ensure!(owners.len() == 1, "Qwen4 MoE solved ledger expected 1 owner for {id} at {location:?}, found {}",
-                owners.len());
-            Ok(owners[0].bytes)
-        };
+        self.check_ledger(&solved.facts.allocations, prefix)?;
         let mtp = self.mtp.as_ref().map(|mtp| -> Result<Exl3MtpOwner> {
-            let (location, arena) = (Location::coordinator(0), mtp.arena(0, 1)?);
-            ensure!(unique(arena.id(), location, super::DRAFT)? == arena.bytes() as u64,
-                "Qwen4 MoE EXL3 MTP arena {} differs from its admitted backing", arena.id());
-            let mut budget = arena.bytes() as u64;
-            for allocation in Self::mtp_workspace_allocations(mtp) {
-                ensure!(unique(&allocation.id, location, super::DRAFT)? == allocation.bytes,
-                    "Qwen4 MoE EXL3 MTP workspace {} differs from its admitted owner", allocation.id);
-                budget = budget.checked_add(allocation.bytes).context("Qwen4 MoE EXL3 MTP backend overflow")?;
-            }
+            let arena = mtp.arena(0, 1)?;
+            let budget = Self::mtp_workspace_allocations(mtp).iter().try_fold(arena.bytes() as u64,
+                |sum, allocation| sum.checked_add(allocation.bytes)).context("Qwen4 MoE EXL3 MTP backend overflow")?;
             Ok(Exl3MtpOwner { arena, budget })
         }).transpose()?;
-        // No EXL3 MTP owner may be charged without native MTP.
-        ensure!(mtp.is_some() || !solved.facts.allocations.iter().any(|a| a.id.starts_with("qwen4moe:exl3.rtx0.mtp.")),
-            "Qwen4 MoE solved ledger carries an EXL3 MTP owner without native MTP");
         if prefix == 0 {
             return Ok((ExpertCandidate { layers: Vec::new(), arenas: Vec::new(), workspace: Vec::new(),
                 backend_bytes: vec![0; self.ranks.len()] }, mtp));
@@ -200,14 +232,9 @@ impl Exl3Experts {
         let mut backend_bytes = Vec::with_capacity(self.ranks.len());
         let mut workspace = Vec::new();
         for (rank, owner) in self.ranks.iter().enumerate() {
-            let location = Location::coordinator(rank as u8);
             let arena = owner.arena(rank, prefix)?;
-            ensure!(unique(arena.id(), location, Lifetime::RESIDENT)? == arena.bytes() as u64,
-                "Qwen4 MoE EXL3 arena {} differs from its admitted backing", arena.id());
             let mut bytes = arena.bytes() as u64;
             for allocation in self.workspace_allocations(rank) {
-                ensure!(unique(&allocation.id, location, Lifetime::RESIDENT)? == allocation.bytes,
-                    "Qwen4 MoE EXL3 workspace {} differs from its admitted owner", allocation.id);
                 bytes = bytes.checked_add(allocation.bytes).context("Qwen4 MoE EXL3 backend overflow")?;
                 workspace.push(allocation);
             }
@@ -215,5 +242,64 @@ impl Exl3Experts {
             arenas.push((rank, arena));
         }
         Ok((ExpertCandidate { layers: (0..prefix).collect(), arenas, workspace, backend_bytes }, mtp))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+
+    fn ledger(experts: &Exl3Experts) -> Vec<Allocation> {
+        experts.owners(experts.layers).unwrap().into_iter().flat_map(|((location, id), (lifetime, bytes))| [
+            Allocation::buffer(id.clone(), location, bytes, lifetime, Category::Experts, "owner"),
+            // SM120 request tails ride beside their payload owners.
+            Allocation::buffer(format!("{id}.tail"), location, 2 << 20, lifetime, Category::Experts, "tail"),
+        ]).collect()
+    }
+
+    /// The solved ledger must hold exactly the admitted EXL3 owners: in particular a draft
+    /// arena (`experts.exl3.gpu.0.*`) or MTP workspace without native MTP, an MTP owner on
+    /// rank 1 or at the target lifetime, or a missing one, is refused (#615 review R1).
+    #[test]
+    fn solved_ledger_holds_exactly_the_admitted_exl3_owners() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        crate::plan::testing::write_qwen4_moe_mc_snapshot(dir.path(), "fitq", 4);
+        let catalog = crate::read_expert_catalog_view(&CheckpointView::select(dir.path(), CoreView::Original)?)?;
+        let kit = tempfile::tempdir()?;
+        let manifest = kit.path().join("PROGRAMS.json");
+        crate::plan::testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", [4, 6]);
+        for gpus in [1, 2] {
+            let read = |mtp: bool| Exl3Experts::read(&catalog, Some(&manifest), 40, gpus, 4096,
+                crate::plan::fitq_prefill::Policy::Int8, mtp);
+            let (with, without) = (read(true)?, read(false)?);
+            let mtp = with.mtp.as_ref().unwrap().arena(0, 1)?;
+            assert!(mtp.id().starts_with("experts.exl3.gpu.0."));
+            with.check_ledger(&ledger(&with), 40)?;
+            without.check_ledger(&ledger(&without), 40)?;
+            // Native MTP off, yet the ledger carries its draft arena (with or without workspace).
+            let full = ledger(&with);
+            assert!(without.check_ledger(&full, 40).is_err(), "{gpus} RTX");
+            let arena_only: Vec<_> = full.iter().filter(|a| !a.id.contains(".mtp.")).cloned().collect();
+            assert!(arena_only.iter().any(|a| a.id == mtp.id()));
+            assert!(without.check_ledger(&arena_only, 40).is_err(), "{gpus} RTX");
+            // Native MTP on: a missing, duplicated, misplaced or mis-lived MTP owner.
+            assert!(with.check_ledger(&ledger(&without), 40).is_err());
+            assert!(with.check_ledger(&arena_only, 40).is_err());
+            let mut copy = full.clone();
+            let mut other = copy.iter().find(|a| a.id == mtp.id()).unwrap().clone();
+            other.location = Location::coordinator(1);
+            copy.push(other);
+            assert!(with.check_ledger(&copy, 40).is_err());
+            let mut lived = full.clone();
+            lived.iter_mut().find(|a| a.id == mtp.id()).unwrap().lifetime = Lifetime::RESIDENT;
+            assert!(with.check_ledger(&lived, 40).is_err());
+            let mut doubled = full.clone();
+            doubled.push(full.iter().find(|a| a.id.starts_with("qwen4moe:exl3.rtx0.mtp.")).unwrap().clone());
+            assert!(with.check_ledger(&doubled, 40).is_err());
+            // A shorter onboarded prefix names a different target arena: the full one is refused.
+            assert!(with.check_ledger(&full, 39).is_err());
+        }
+        Ok(())
     }
 }
