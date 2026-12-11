@@ -61,8 +61,20 @@ def verify_raw_prefix(golden, manifest, identity, proof):
 
 def validate_reference_only(root, *, seal=False):
     """Validate an oracle dataset without implying engine parity or calibration."""
+    return validated_reference_and_source(root, seal=seal)[0]
+
+
+def validated_reference_and_source(root, *, seal=False):
+    """Return the actual validation and its checked source pins in the same pass.
+
+    The native packager calls this entry point even when invoked directly, so
+    no caller can skip the golden conversion or raw proof check; source pins
+    obtained here need not reopen the same native archive a second time.
+    """
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'python/reference'))
-    from fidelity_windows import load_set, validated_text_geometry, canonical, validate_text_source
+    from fidelity_windows import (NATIVE_QWEN4_GEOMETRY, NATIVE_QWEN4_PROOF, load_set,
+                                  reference_geometry, validated_text_geometry, canonical,
+                                  validate_native_standard_panel, validate_text_source)
     root = root.resolve()
     golden = root / 'golden'
     manifest = load_set(golden / 'windows.json')
@@ -73,9 +85,23 @@ def validate_reference_only(root, *, seal=False):
     for key in ('family', 'checkpoint', 'set_sha256'):
         if meta.get(key) != manifest[key]:
             raise ValueError(f'golden/set {key} mismatch')
+    geometry_name = reference_geometry(meta, manifest, require_native_qwen4=True)
+    source_pins = None
+    if geometry_name == NATIVE_QWEN4_GEOMETRY:
+        validate_native_standard_panel(manifest)
     if manifest["family"] == "qwen4_moe":
         from families.qwen4_moe.qualification import expected_source_identity
-        expected_source_identity(root, meta, manifest)
+        # Native source identity validates every raw proof operand. For an
+        # existing seal hand it the actual inventory, never a summary-only claim.
+        existing = None
+        if not seal:
+            document = json.loads((root / 'golden-seal.json').read_bytes())
+            existing = {row['path']: row for row in document['files']}
+            if len(existing) != len(document['files']):
+                raise ValueError('duplicate golden seal paths')
+        source_pins = expected_source_identity(root, meta, manifest, existing)
+        if not source_pins or source_pins != meta.get("source_pin"):
+            raise ValueError("native F32 source identity lacks exact verified pins")
     identity = meta['snapshot_identity']
     snapshot = manifest.get('reference_snapshot', {
         key: manifest['generation_arm'][key] for key in
@@ -83,7 +109,7 @@ def validate_reference_only(root, *, seal=False):
         if key in manifest['generation_arm']})
     if any(identity.get(key) != value for key, value in snapshot.items()):
         raise ValueError('golden snapshot identity mismatch')
-    _, geometry = validated_text_geometry(meta, manifest)
+    qualified_vocab, geometry = validated_text_geometry(meta, manifest, require_native_qwen4=True)
     if "independent_windows" in geometry:
         evidence = geometry["independent_windows"]
         for name, key in (("attention-qualification.json", "attention_qualification"),
@@ -111,6 +137,10 @@ def validate_reference_only(root, *, seal=False):
     for document in (rows, compact):
         if any(document.get(k) != manifest[k] for k in ('family', 'checkpoint', 'set_sha256')):
             raise ValueError('converted reference identity mismatch')
+    if (not isinstance(compact.get('source'), dict)
+            or reference_geometry(compact['source'], manifest,
+                                  require_native_qwen4=True) != geometry_name):
+        raise ValueError('compact reference geometry differs')
     if (compact.get('quick_windows') != manifest['quick_windows']
             or compact.get('source', {}).get('snapshot_identity') != identity
             or any(compact.get('source', {}).get(k) != v for k, v in geometry.items())
@@ -135,7 +165,8 @@ def validate_reference_only(root, *, seal=False):
         positions = list(range(window['score_from'], len(window['tokens'])))
         folder = contained(golden, entry['path'])
         vocab = entry['vocab']
-        if entry['positions'] != positions or vocab != rows['vocab'] or vocab != compact['vocab']:
+        if (entry['positions'] != positions or vocab != rows['vocab']
+                or vocab != compact['vocab'] or vocab != qualified_vocab):
             raise ValueError('window geometry mismatch')
         if np.fromfile(folder / 'tokens.bin', dtype='<i4').tolist() != window['tokens']:
             raise ValueError('golden tokens differ from pinned windows')
@@ -217,7 +248,7 @@ def validate_reference_only(root, *, seal=False):
             or golden_seal['full_seal_sha256'] != digest(root / 'full.sha256.json')
             or golden_seal['files'] != inventory(root)):
         raise ValueError('dataset seal mismatch')
-    return dict(schema='cuteafd.fidelity.reference-validation/1', passed=True, engine_parity=False,
+    result = dict(schema='cuteafd.fidelity.reference-validation/1', passed=True, engine_parity=False,
                 windows=len(entries), scored_tokens=count, nll=total / count,
                 nll_gen=role_losses['gen'] / role_counts['gen'] if role_counts['gen'] else None,
                 nll_ctx=role_losses['ctx'] / role_counts['ctx'] if role_counts['ctx'] else None,
@@ -225,6 +256,10 @@ def validate_reference_only(root, *, seal=False):
                 scored_tokens_gen=role_counts['gen'], scored_tokens_ctx=role_counts['ctx'],
                 set_sha256=manifest['set_sha256'], golden_seal_sha256=digest(root / 'golden-seal.json'),
                 full_seal_sha256=digest(root / 'full.sha256.json'))
+    if geometry_name == NATIVE_QWEN4_GEOMETRY:
+        result.update(geometry=geometry_name, native_f32_qualification_sha256=
+                      hashlib.sha256(canonical(geometry[NATIVE_QWEN4_PROOF])).hexdigest())
+    return result, source_pins
 
 
 if __name__ == '__main__':

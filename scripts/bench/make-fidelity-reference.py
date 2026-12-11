@@ -20,7 +20,8 @@ import numpy as np
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "python/reference"))
-from fidelity_windows import canonical, load_set, validated_text_geometry
+from fidelity_windows import (NATIVE_QWEN4_GEOMETRY, NATIVE_QWEN4_PROOF, canonical,
+                              load_set, validate_native_standard_panel, validated_text_geometry)
 
 
 def tail_log_mass(logp, order):
@@ -30,6 +31,17 @@ def tail_log_mass(logp, order):
     return float(np.log(max(np.exp(logp[omitted]).sum(dtype=np.float64), 1e-30)))
 
 
+
+def verify_native_geometry(golden, meta, manifest, geometry):
+    """Do not convert a claimed native proof until its raw evidence has been reopened."""
+    if NATIVE_QWEN4_PROOF in geometry:
+        validate_native_standard_panel(manifest)
+        from families.qwen4_moe.native_contract import verify_raw
+        if golden.name != "golden":
+            raise ValueError("native F32 reference requires the sealed dataset golden directory")
+        verify_raw(golden.parent, meta, manifest)
+
+
 def convert_windows(args) -> None:
     manifest = load_set(args.windows)
     meta = json.loads((args.golden / "meta.json").read_text())
@@ -37,6 +49,7 @@ def convert_windows(args) -> None:
             or meta.get("family") != manifest["family"]):
         raise ValueError("golden/set checkpoint or set hash mismatch")
     qualified_vocab, geometry = validated_text_geometry(meta, manifest)
+    verify_native_geometry(args.golden, meta, manifest, geometry)
     entries = {entry["id"]: entry for entry in meta["windows"]}
     if len(entries) != len(meta["windows"]) or set(entries) != {w["id"] for w in manifest["windows"]}:
         raise ValueError("golden must contain exactly the set's windows")
@@ -58,7 +71,7 @@ def convert_windows(args) -> None:
             raise ValueError("golden tokens differ from the pinned set")
         current_vocab = entry["vocab"]
         if current_vocab != qualified_vocab:
-            raise ValueError("prefix qualification vocabulary differs from golden")
+            raise ValueError("reference qualification vocabulary differs from golden")
         if vocab is not None and current_vocab != vocab:
             raise ValueError("mixed vocabularies in golden")
         vocab = current_vocab
@@ -164,6 +177,7 @@ def main() -> None:
                 or meta.get("family") != manifest["family"]):
             raise ValueError("golden/set checkpoint or set hash mismatch")
         qualified_vocab, geometry = validated_text_geometry(meta, manifest)
+        verify_native_geometry(args.golden, meta, manifest, geometry)
         windows = [w for w in manifest["windows"] if w["id"] == args.legacy_window]
         entries = [w for w in meta["windows"] if w["id"] == args.legacy_window]
         if len(windows) != 1 or len(entries) != 1:
@@ -181,13 +195,15 @@ def main() -> None:
             raise ValueError("golden tokens differ from the pinned set")
         vocab = entry["vocab"]
         if vocab != qualified_vocab:
-            raise ValueError("prefix qualification vocabulary differs from golden")
+            raise ValueError("reference qualification vocabulary differs from golden")
         logits = np.memmap(folder / "logits.bin", dtype="<f4", mode="r")
         if logits.size != len(positions) * vocab:
             raise ValueError("scored logits shape does not match metadata")
         logits = logits.reshape(len(positions), vocab)
         row_offset = args.start
     else:
+        if NATIVE_QWEN4_PROOF in meta or meta.get("geometry") == NATIVE_QWEN4_GEOMETRY:
+            raise ValueError("native F32 reference requires explicit pinned windows")
         tokens = np.fromfile(args.golden / "tokens.bin", dtype=np.int32)
         t = len(tokens)
         logits = np.memmap(args.golden / "logits.bin", dtype=np.float32, mode="r")

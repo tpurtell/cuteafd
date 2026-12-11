@@ -9,7 +9,7 @@ import sys
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'python/reference'))
-from fidelity_windows import validate_public_metadata, validate_public_text
+from fidelity_windows import NATIVE_QWEN4_GEOMETRY, reference_geometry, validate_public_metadata, validate_public_text
 
 
 def digest(path):
@@ -85,6 +85,7 @@ def expected_source_pins(meta, source=None):
             raise ValueError("Qwen4 MoE requires sealed local evidence root")
         from families.qwen4_moe.qualification import expected_source_identity
         panel = json.loads((source/"golden/windows.json").read_bytes())
+        reference_geometry(meta, panel, require_native_qwen4=True)
         seal = json.loads((source/"golden-seal.json").read_bytes())
         return expected_source_identity(source,meta,panel,{row["path"]:row for row in seal["files"]})
     provider = meta.get('source_identity_provider')
@@ -115,8 +116,13 @@ def main():
     (args.source / 'reference-validation.json').write_text(json.dumps(result, indent=2) + '\n')
     packager = load_tool('package-reference-only-fidelity')
     meta = json.loads((args.source / 'golden/meta.json').read_bytes())
-    expected = expected_source_pins(meta, args.source)
-    packager.validate_source_pins(meta['source_pin'], expected)
+    if meta.get('geometry') == NATIVE_QWEN4_GEOMETRY:
+        # The native packager obtains exact source pins while independently
+        # validating the sealed bytes; avoid a redundant third raw proof read.
+        expected = None
+    else:
+        expected = expected_source_pins(meta, args.source)
+        packager.validate_source_pins(meta['source_pin'], expected)
     index = packager.package(args.source, args.out, args.config, args.tokenizer, args.license, args.identity_proof,
                              expected_source_pins=expected, text_source_description=args.text_source_description)
     config = args.out / args.config

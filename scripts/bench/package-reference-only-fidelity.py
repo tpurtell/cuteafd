@@ -15,7 +15,9 @@ from safetensors.numpy import save_file
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'python/reference'))
-from fidelity_windows import canonical, validate_public_metadata, validate_public_text, validate_text_source, validate_reference
+from fidelity_windows import (NATIVE_QWEN4_GEOMETRY, NATIVE_QWEN4_PROOF, canonical,
+                              reference_geometry, validate_public_metadata, validate_public_text,
+                              validate_text_source, validated_text_geometry, validate_native_standard_panel)
 from checkpoint_tokenizer import load_tokenizer, tokenizer_identity
 from fidelity_split import standard_layout
 
@@ -333,7 +335,12 @@ ROOT_PRECISIONS = [
 
 def reference_precision(meta, panel):
     if panel.get('family') == 'qwen4_moe':
-        if meta.get('root_arithmetic') != qwen4_moe_root():
+        if meta.get('geometry') == NATIVE_QWEN4_GEOMETRY:
+            from families.qwen4_moe.native_contract import ROOT_ARITHMETIC
+            expected = ROOT_ARITHMETIC
+        else:
+            expected = qwen4_moe_root()
+        if meta.get('root_arithmetic') != expected:
             raise ValueError('invalid Qwen4 MoE root arithmetic')
         return 'BF16 checkpoint (F32 computation)'
     precision = panel.get('reference_snapshot', {}).get('precision')
@@ -358,6 +365,8 @@ def root_description(meta, panel):
                 'head, eager attention, TF32/MTP/cache off; no tiled or prefix-equality claim.',
                 'LiquidAI pinned Transformers checkpoint code')
     root = meta.get('root_arithmetic')
+    if panel.get('family') == 'qwen4_moe' and meta.get('geometry') == NATIVE_QWEN4_GEOMETRY:
+        reference_precision(meta, panel)
     if root is None:
         return ('BF16 root', 'Checkpoint-native BF16/F32 tensors and family activation arithmetic, bounded attention, '
                 'fixed GEMM rows 128, MTP/cache off.', 'Transformers source')
@@ -441,6 +450,8 @@ def reference_provenance(meta, panel):
                                       'dtype', 'torch', 'transformers', 'cuda', 'attention', 'mtp', 'use_cache')}
     provenance = {k: meta[k] for k in ('snapshot_identity', 'source_pin', 'platform', 'tokenizers', 'torch',
                                       'transformers', 'attention', 'mtp', 'use_cache')}
+    if meta.get('geometry') == NATIVE_QWEN4_GEOMETRY:
+        provenance['geometry'] = NATIVE_QWEN4_GEOMETRY
     if meta.get('source_identity_provider'):
         provenance['source_identity_provider'] = meta['source_identity_provider']
     provenance['gates'] = meta['gates'] if 'gates' in meta else {
@@ -502,8 +513,11 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
         raise ValueError('output must be fresh and config must be a safe component')
     read = lambda name: json.loads(contained(source, name).read_text())
     meta, panel = read('golden/meta.json'), read('golden/windows.json')
-    if panel.get('checkpoint') in ('Qwen/Qwen4-35B-A3B','Qwen/Qwen4-35B-A3B-FP8') and panel.get('family') != 'qwen4_moe':
-        raise ValueError('Qwen4 MoE root cannot use another family validator')
+    geometry_name = reference_geometry(meta, panel, require_native_qwen4=True)
+    if geometry_name == NATIVE_QWEN4_GEOMETRY:
+        validate_native_standard_panel(panel)
+        if any(meta.get(k) != panel.get(k) for k in ('family', 'checkpoint', 'set_sha256')):
+            raise ValueError('native F32 golden/set identity differs')
     validate_text_source(panel)
     qwen_hosted = (panel.get("family") == "qwen4_moe" and
                    panel.get("generation_arm", {}).get("generation_identity_schema") in
@@ -516,6 +530,8 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     launch_note = sparse_launch_note(meta)
     if panel['family'] == 'step5' and not launch_note:
         raise ValueError('Step-5 reference must disclose its sparse launch configuration')
+    if geometry_name == NATIVE_QWEN4_GEOMETRY and launch_note:
+        raise ValueError('native F32 reference cannot claim an alternate sparse launch')
     if not (validation['passed'] is True and validation['engine_parity'] is False
             and validation['set_sha256'] == seal['set_sha256'] == full_seal['set_sha256'] == meta['set_sha256'] == rows['set_sha256'] == set_id
             and validation['golden_seal_sha256'] == digest(source / 'golden-seal.json')
@@ -528,11 +544,22 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     inventory = {e['path']: e for e in seal['files']}
     runtime = sealed_runtime(source, inventory)
     if panel['family'] == 'qwen4_moe':
-        from families.qwen4_moe import qualification as qmoe
         from families.qwen4_moe import sources as qsrc
         if identity is not None or text_source_provenance is not None or text_source_description is not None:
             raise ValueError('Qwen4 MoE cannot substitute text or set identity')
-        expected = qmoe.expected_source_identity(source, meta, panel, inventory)
+        # Native is the only supported Qwen4 Standard-v2 package geometry.
+        # A direct packager invocation must independently reopen the sealed raw
+        # proof and recheck actual F32 -> F16/compact conversion. The validator
+        # returns the verified source pins from that same pass (no duplicate
+        # reading of the raw qualification in this invocation).
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('qwen4_moe_reference_validator',
+                                                     Path(__file__).with_name('validate-fidelity-dataset.py'))
+        validator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validator)
+        observed, expected = validator.validated_reference_and_source(source)
+        if observed != validation:
+            raise ValueError('native F32 reference validation differs from reopened evidence')
         if expected_source_pins is not None and expected_source_pins != expected:
             raise ValueError('Qwen4 MoE source provider differs')
         expected_source_pins = expected
@@ -540,19 +567,26 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
             text_description = qwen_hosted_text_note(expected)
         if digest(license_path) != qsrc.METADATA['LICENSE']:
             raise ValueError('Qwen4 MoE original LICENSE differs')
-        # Also recompute the exact prefix proof here for callers using the
-        # package entry point directly rather than finalize.
-        import importlib.util
-        spec = importlib.util.spec_from_file_location('qwen4_moe_reference_validator',
-                                                     Path(__file__).with_name('validate-fidelity-dataset.py'))
-        validator = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(validator)
-        validator.verify_raw_prefix(source/'golden', panel, meta['snapshot_identity'], meta['prefix_qualification'])
     for name in ('golden/meta.json', 'golden/windows.json', 'full/rows.json'):
         if digest(source / name) != inventory[name]['sha256']:
             raise ValueError('sealed metadata differs')
-    official_full = meta.get('geometry') == 'official-full'
-    if official_full:
+    official_full = geometry_name == 'official-full'
+    native_f32 = geometry_name == NATIVE_QWEN4_GEOMETRY
+    if native_f32:
+        qualified_vocab, geometry_evidence = validated_text_geometry(meta, panel, require_native_qwen4=True)
+        proof = geometry_evidence[NATIVE_QWEN4_PROOF]
+        if (qualified_vocab != rows['vocab'] or validation.get('geometry') != NATIVE_QWEN4_GEOMETRY
+                or validation.get('native_f32_qualification_sha256') != hashlib.sha256(canonical(proof)).hexdigest()):
+            raise ValueError('native F32 validation vocabulary or proof binding differs')
+        validate_source_pins(meta['source_pin'], expected_source_pins)
+        cross = proof['cross_length_agreement']
+        qualification_scope = "reference logits, storage, exact same-length replay and bounded cross-length agreement"
+        geometry_note = ("Each Qwen4 window was scored independently at its true length in native F32. "
+                         "The production S512 replay matched the sealed reference hidden-state and scored-logit hashes exactly. "
+                         "On the designated S576/S640 pair, all 512 common positions agreed on argmax; "
+                         f"mean forward KL was {cross['kl']:.17g} and relative logit L2 was {cross['relative_logit_l2']:.17g}. "
+                         "The limits are 1e−6 and 1e−4, respectively. This is reference-only qualification.\n")
+    elif official_full:
         # This explicit family contract is distinct from the tiled reference proof.
         from families.lfm3.model import CHECKPOINT, REVISION, SOURCE_HASHES
         if (panel['family'] != 'lfm3' or meta['checkpoint'] != CHECKPOINT
@@ -562,22 +596,21 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
                 or meta['snapshot_identity']['tokenizer_sha256'] != SOURCE_HASHES['tokenizer.json']
                 or meta['official_full']['layers'] != 24 or meta['dtype'] != 'bf16'
                 or meta['transformers'] != '5.25.0'
-                or validate_reference(meta, panel) != rows['vocab'] or rows['vocab'] != 128000):
+                or validated_text_geometry(meta, panel)[0] != rows['vocab'] or rows['vocab'] != 128000):
             raise ValueError('invalid LFM3 official-full reference identity')
         validate_source_pins(meta['source_pin'], SOURCE_HASHES)
         geometry_evidence = {"official_full": meta["official_full"]}
         qualification_scope = "official full-sequence reference logits and storage"
         geometry_note = ("All 64 official full-sequence forward windows completed every layer and full-length head. "
                          "No fixed-tile prefix invariance or engine parity is claimed.\n")
-    elif meta.get("geometry") == "independent-windows" or "independent_windows" in meta:
-        from fidelity_windows import validated_text_geometry
+    elif geometry_name == 'independent-windows':
         _, geometry_evidence = validated_text_geometry(meta, panel)
         qualification_scope = "reference logits, storage and independent native-window arithmetic"
         geometry_note = ("Each window was scored independently with the checkpoint's native router, expert matrices "
                          "and full-length vocabulary head. Long windows use qualified GQA head groups. "
                          "Cross-window prefix equivalence is unqualified.\n")
         validate_source_pins(meta['source_pin'], expected_source_pins)
-    else:
+    elif geometry_name == 'tiled':
         proof = meta['prefix_qualification']
         if (proof.get('passed') is not True or proof.get('finite') is not True or proof.get('rows') != 512
                 or proof.get('different_rows') != [] or proof.get('argmax_disagreements') != 0
@@ -671,8 +704,8 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
                     packaging_source_sha256=digest(Path(__file__)),
                     publication_status='REFERENCE',
                     text_checkpoint=panel['generation_arm']['checkpoint'], panel_caveat=caveat)
-    if official_full:
-        manifest['reference_execution'] = dict(geometry='official-full', tiling=False, head='full-length')
+    if official_full or native_f32:
+        manifest['reference_execution'] = dict(geometry=geometry_name, tiling=False, head='full-length')
     if launch_note:
         manifest['reference_execution'] = dict(sparse_attention_launch=meta['sparse_attention_launch'])
     manifest['reference_sha256'] = hashlib.sha256(canonical(manifest)).hexdigest()
