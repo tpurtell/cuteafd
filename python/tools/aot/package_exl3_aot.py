@@ -325,6 +325,9 @@ GEOMETRIES = {
     'glmf': (4096, 2048, 288, 8),
     # Qwen 3.8 Flash Next (qwen4_exp): 512 experts, softmax top-10, unclamped SiLU.
     'qwen4': (2560, 640, 512, 10),
+    # Qwen4-35B-A3B MC (qwen4_moe): 256 experts, softmax top-8, unclamped SiLU.
+    # Unmeasured WS cells take the default recipes (`coordinator_ws_cell`).
+    'qwen4moe': (2048, 512, 256, 8),
     'kimik3': (3584, 3072, 896, 16),
     # Muse Spark: TP intermediate slices at the 4096-wide expert stream.
     'muse': (4096, 4096, 256, 8),
@@ -343,11 +346,11 @@ GEOMETRIES = {
 # Geometries whose published checkpoints ship MUL1 routed experts only (no MCG).
 MUL1_ONLY_GEOMETRIES = frozenset({'hy4f', 'hy4', 'ernie55f'})
 CODEBOOKS = ('mcg', 'mul1', 'fitq')
-# MC-FITQ routed experts (K4 t4 / K6 t6 tiers): the GLM 5.3 Flash coordinator
-# and Spark layouts. The kernels run A16 over resident per-expert weights, so
-# FITQ has no compact, wire-input or row-address export: Spark packages carry
-# the worlds that split the intermediate into whole H128 blocks evenly.
-FITQ_GEOMETRIES = frozenset({'glmf'})
+# MC-FITQ routed experts (K4 t4 / K6 t6 tiers): the GLM 5.3 Flash and Qwen4 MoE
+# coordinator and Spark layouts. The kernels run A16 over resident per-expert
+# weights, so FITQ has no compact, wire-input or row-address export: Spark
+# packages carry the worlds that split the intermediate into whole H128 blocks evenly.
+FITQ_GEOMETRIES = frozenset({'glmf', 'qwen4moe'})
 FITQ_BITS = [4, 6]
 
 
@@ -360,7 +363,7 @@ def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = N
     if codebook == 'fitq' and (geometry not in FITQ_GEOMETRIES
                                or (bits is not None and sorted(bits) != FITQ_BITS)
                                or (role is not None and role not in ('coordinator', 'spark'))):
-        raise ValueError('EXL3 FITQ routed experts ship GLM Flash (glmf) K4/K6 packages only')
+        raise ValueError('EXL3 FITQ routed experts ship GLM Flash (glmf) and Qwen4 MoE (qwen4moe) K4/K6 packages only')
 
 
 def even_world(geometry: str, world: int) -> bool:
@@ -372,7 +375,7 @@ PARTIAL_REPLY_GEOMETRIES = frozenset({'muse'})
 FP32_REPLY_GEOMETRIES = frozenset({'ernie55f'})
 # SwiGLU clamp per geometry; None is the unclamped SwiGLU (b12x const-expr
 # elides the clamp). DeepSeek clamps at 10.
-SWIGLU_LIMITS = {'glm': None, 'qwen4': None, 'kimik3': None, 'step5': 7.0, 'muse': None, 'ml4': None, 'inkling2': None, 'ernie55f': None}
+SWIGLU_LIMITS = {'glm': None, 'qwen4': None, 'qwen4moe': None, 'kimik3': None, 'step5': 7.0, 'muse': None, 'ml4': None, 'inkling2': None, 'ernie55f': None}
 # Activation per geometry, mirroring cuteafd_core::ExpertGeometry::activation.
 ACTIVATIONS = {'kimik3': 'situ', 'step5': 'silu_post_clamp', 'inkling2': 'situ', 'ernie55f': 'situ'}
 
