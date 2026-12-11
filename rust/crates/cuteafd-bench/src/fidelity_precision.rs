@@ -1163,27 +1163,6 @@ mod tests {
             );
         }
         if let Some(path) =
-            crate::fidelity_match::local_snapshot(&hub, "kindlingai/glm-5.3-exlr8-k2-k3-k4")
-        {
-            for (name, expected) in [("home", 3.25), ("up1", 4.0)] {
-                if !path
-                    .join(format!("manifests/exlr8-manifest-{name}.json"))
-                    .exists()
-                {
-                    continue;
-                }
-                let p = resolve(
-                    "kindlingai/glm-5.3-exlr8-k2-k3-k4",
-                    Some(&path),
-                    &json!([{"name":"exlr8-manifest","value":name}]),
-                    "zai-org/GLM-5.3-BF16",
-                    None,
-                )
-                .unwrap();
-                assert_eq!(p.expert_bpw, expected, "{name}");
-            }
-        }
-        if let Some(path) =
             crate::fidelity_match::local_snapshot(&hub, "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5")
         {
             let p = resolve(

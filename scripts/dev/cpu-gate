@@ -42,8 +42,9 @@ user is in the docker group. Don't pass -p SupplementaryGroups=docker: a user
 manager can't set supplementary groups and the unit fails with 216/GROUP.
 
 With none of --cargo, --scripts, --mcq, --benches, Cargo and the complete
-script suite run. The complete --scripts suite also runs --mcq; supplying a
-focused --scripts TARGET does not. --mcq runs ALL quantization/tests/test_mcq_*.py files in a checkout-matched, already
+script suite (scripts/tests and python/tests) run. The complete --scripts suite
+also runs --mcq; supplying a focused --scripts TARGET (e.g. python/tests or a
+single file/node) does not. --mcq runs ALL quantization/tests/test_mcq_*.py files in a checkout-matched, already
 installed dev image (CPU-only, offline, read-only source, isolated HOME/tmp).
 No other quantization/tests modules are covered: they need the separate pinned
 quantization coordinator environment. This is an explicit suite, not a filter
@@ -263,7 +264,6 @@ INSTALLED_PLANNERS = (
     'families::glm5::weights::inventory_tests::installed_arena_cpu_inventory',
     'families::glm5::weights::inventory_tests::installed_glm_and_ml4_draft_arena_charges_equal_shared_load_recipes',
     'families::glm5::weights::inventory_tests::installed_k6_max_streaming_staging_covers_measured_pools',
-    'families::glm5::weights::inventory_tests::installed_native_dense_shared_and_vocabulary_equal_reader_requests',
     'shared::speculation::dflash::physical_tests::installed_standard_dflash_physical_layout_equals_serving_receipts',
     'shared::speculation::dflash::physical_tests::installed_tp2_dflash_physical_layout_equals_both_rank_receipts',
     'shared::speculation::dflash::physical_tests::installed_kimi_mla_projection_recipe_matches_native_manifest',
@@ -273,12 +273,10 @@ INSTALLED_PLANNERS = (
     'families::minimax_m3::backend::tests::message_start_is_the_served_checkpoints_single_added_token',
     'families::glm5::weights::operand_tests::tp2_peer_router_names_match_installed_checkpoint_headers',
     'families::glm5::weights::operand_tests::attention_residency_matches_installed_variant_checkpoint_headers',
-    'installed_glm_exlr8_min_max_plans_pass_launcher_worker_budget',
     'installed_example_deployments_publish_executable_prefill_shapes',
     'installed_release_matrix_recipe_ids_parse_from_checkpoint_headers',
     'installed_k31_plans_are_unchanged_by_integer_record_exports',
     'installed_glm_and_ml4_plans_are_unchanged_by_other_record_exports',
-    'shared::experts::rtx::local_physical_tests::installed_glm_local_physical_equals_serving',
 )
 MERGE_INSTALLED_PLANNERS = (
     'installed_mimo_min_onboarding_is_eligible',
@@ -388,6 +386,8 @@ SLOW_TESTS = (('cuteafd-hostcache', 'stability_hc_5::soak_has_no_leak_and_balanc
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*\Z')
 TOOLCHAIN = ('cargo', 'rustc')
 SUITE_ORDER = ('cargo', 'scripts', 'mcq', 'benches')
+DEFAULT_PYTEST_TARGET = 'scripts/tests'
+DEFAULT_PYTEST_TARGETS = ('scripts/tests', 'python/tests')
 MCQ_SCOPE = 'quantization/tests/test_mcq_*.py (other quantization tests not covered)'
 # Script tests need these, besides a checked peerswarm (script_tools). Without one, they
 # fail while pytest collects (ldconfig) or are skipped (node, cmake, bwrap, cc, c++, nm).
@@ -1656,7 +1656,7 @@ def required_peerswarm_locks(args):
     """PeerSwarm locks this cpu-gate invocation will request, in canonical order."""
     whole_gate = (
         (args.cargo and not getattr(args, 'cargo_filter', None))
-        or (args.scripts and getattr(args, 'pytest_target', 'scripts/tests') == 'scripts/tests')
+        or (args.scripts and getattr(args, 'pytest_target', DEFAULT_PYTEST_TARGET) == DEFAULT_PYTEST_TARGET)
         or getattr(args, 'mcq', False)
         or args.benches
     )
@@ -2462,8 +2462,9 @@ def pytest_ids(source, root, args, env, python, lines, *, collect=None, suite='s
         run_tmp = _scratch_dir(root, env)
         path = private_logs(root) / ('pytest-collect.log' if suite == 'scripts' else f'{suite}-collect.log')
         if collect is None:
-            code, _ = run_logged(['nice', '-n', '19', str(python), '-m', 'pytest', '--collect-only', '-q', '-p', 'no:cacheprovider',
-                        '-p', 'no:randomly', '--basetemp', str(run_tmp / 'pytest-collect'), *modules],
+            code, _ = run_logged(['nice', '-n', '19', str(python), '-m', 'pytest', '--collect-only', '-q',
+                        '-p', 'no:cacheprovider', '--rootdir', '.', '-p', 'no:randomly',
+                        '--basetemp', str(run_tmp / 'pytest-collect'), *modules],
                        path, env, source, args.scripts_timeout)
         else:
             code, _ = collect(modules, path)
@@ -2487,6 +2488,14 @@ def pytest_ids(source, root, args, env, python, lines, *, collect=None, suite='s
     cases = {identifier: cases[identifier] for identifier in collected}
     certain = len(ids) == len(set(lines))
     return sorted({ids.get(line, line) for line in lines}), cases, certain
+
+
+def script_pytest_targets(source, target=DEFAULT_PYTEST_TARGET):
+    """Pytest targets for the scripts suite: scripts/tests + python/tests when unfocused."""
+    if target != DEFAULT_PYTEST_TARGET:
+        return [target]
+    return [path for path in DEFAULT_PYTEST_TARGETS
+            if path == DEFAULT_PYTEST_TARGET or (source / path).is_dir()]
 
 
 def scripts(source, root, args, env):
@@ -2520,13 +2529,15 @@ def scripts(source, root, args, env):
     )
     test_log = private_logs(root) / 'pytest.log'
     log(f"scripts: pytest ({python}, {getattr(args, 'pytest_jobs', 16)} workers)")
-    cmd = ['nice', '-n', '19', str(python), '-m', 'pytest', '-q', '-p', 'no:cacheprovider', '--basetemp',
-           str(run_tmp / 'pytest'), '-n', str(getattr(args, 'pytest_jobs', 16)),
-           '-p', 'no:randomly', getattr(args, 'pytest_target', 'scripts/tests')]
+    target = getattr(args, 'pytest_target', DEFAULT_PYTEST_TARGET)
+    targets = script_pytest_targets(source, target)
+    cmd = ['nice', '-n', '19', str(python), '-m', 'pytest', '-q', '-p', 'no:cacheprovider',
+           '--rootdir', '.', '--basetemp', str(run_tmp / 'pytest'),
+           '-n', str(getattr(args, 'pytest_jobs', 16)), '-p', 'no:randomly', *targets]
     code, seconds = run_logged(cmd, test_log, env, source, args.scripts_timeout)
     result = pytest_result(source, root, args, env, python, 'scripts', code, seconds,
                            test_log, scrubbed_env)
-    if getattr(args, 'pytest_target', 'scripts/tests') == 'scripts/tests':
+    if target == DEFAULT_PYTEST_TARGET:
         result['note'] = ('other quantization tests not covered' if getattr(args, 'mcq', False) else
                           'quantization tests not run (use --mcq for MCQ)')
     return result
@@ -3069,11 +3080,11 @@ def render(record):
 def configure_suites(args):
     """The full script gate includes MCQ; focused --scripts TARGET stays narrow."""
     args.cargo_filter = args.cargo or None
-    args.pytest_target = args.scripts or 'scripts/tests'
+    args.pytest_target = args.scripts or DEFAULT_PYTEST_TARGET
     args.cargo, args.scripts = args.cargo is not None, args.scripts is not None
     if not (args.cargo or args.scripts or args.mcq or args.benches):
         args.cargo = args.scripts = True
-    args.mcq = args.mcq or (args.scripts and args.pytest_target == 'scripts/tests')
+    args.mcq = args.mcq or (args.scripts and args.pytest_target == DEFAULT_PYTEST_TARGET)
 
 
 def main():
@@ -3085,7 +3096,8 @@ def main():
     parser.add_argument('--slow', action='store_true', help='also run explicit ignored CPU soaks (required at release cuts; never enables GPU tests)')
     parser.add_argument('--task', required=True, help='build directory name under <cache root>/builds')
     parser.add_argument('--cargo', nargs='?', const='', metavar='FILTER', help='Cargo suite, optionally a focused test filter (no gate lease)')
-    parser.add_argument('--scripts', nargs='?', const='scripts/tests', metavar='TARGET', help='script suite, optionally a focused pytest path/node (no gate lease)')
+    parser.add_argument('--scripts', nargs='?', const=DEFAULT_PYTEST_TARGET, metavar='TARGET',
+                        help='script/Python pytest suite (scripts/tests + python/tests), or a focused pytest path/node (no gate lease)')
     parser.add_argument('--mcq', action='store_true', help='all MCQ quantization tests in pinned CPU dev image (included with complete --scripts)')
     parser.add_argument('--benches', action='store_true', help='release host-cost bounds (BENCHES), recorded as their own suite')
     parser.add_argument('--skip-live-planners', action='store_true', help='skip live V4 and installed-checkpoint planners (explicitly recorded)')

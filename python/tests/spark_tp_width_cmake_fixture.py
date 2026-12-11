@@ -59,7 +59,7 @@ def main():
     for row in rows:
         (out / ("v41_%s_m%d.o" % (role, row))).write_bytes(b"stub\\n")
         (out / ("v41_%s_m%d.h" % (role, row))).write_text("// stub\\n", encoding="utf-8")
-    (out / "v41_expert_variants.h").write_text("// stub\\n", encoding="utf-8")
+    (out / ("v41_%s_expert_variants.h" % role)).write_text("// stub\\n", encoding="utf-8")
     (out / "v41_experts.json").write_text(
         json.dumps(dict(role=role, rows=rows, width=width,
                         atomic_min_capacity=atomic)) + "\\n", encoding="utf-8")
@@ -79,6 +79,14 @@ project(cuteafd_width_fixture NONE)
 set(CUTEAFD_ENABLE_V41_EXPERT_AOT ON)
 set(CUTEAFD_V41_EXPERT_ROLE spark)
 set(CUTEAFD_SPARK_TP_ROLES "tp2;tp3" CACHE STRING "roles")
+set(CUTEAFD_NATIVE_ARTIFACTS_v41_2 spark_tp2)
+set(CUTEAFD_NATIVE_ARTIFACTS_v41_3 spark_tp3)
+set(CUTEAFD_V41_TARGET_ROWS 1 16 80 256 1024 4096)
+set(CUTEAFD_V41_TARGET_ROWS_ARG "1,16,80,256,1024,4096")
+set(CUTEAFD_V41_SPARK_WIDE_ROWS 1 16 80 256 1024 4096 128)
+set(CUTEAFD_V41_SPARK_WIDE_ROWS_ARG "1,16,80,256,1024,4096,128")
+set(CUTEAFD_V41_CAPACITY_SOURCE "__CAPACITY_SOURCE__")
+set(CUTEAFD_EXPORT_LAUNCHER "")
 set(CUTEAFD_SPARKINFER_VERIFY_COMMAND "${CMAKE_COMMAND}" -E true)
 set(CUTEAFD_SPARKINFER_PYTHON_ENV "")
 set(CUTEAFD_SPARKINFER_PROVENANCE_INPUTS "")
@@ -117,9 +125,9 @@ def run_width_override_scenario() -> dict:
         (tools / "aot").mkdir(parents=True)
         (tools / "lib").mkdir(parents=True)
         (src / "CMakeLists.txt").write_text(
-            _TOY_CMAKE.replace("__PYTHON__", str(sys.executable)).replace(
-                "__CMAKE_FILE__", str(CMAKE_FILE)
-            ),
+            _TOY_CMAKE.replace("__PYTHON__", str(sys.executable))
+            .replace("__CMAKE_FILE__", str(CMAKE_FILE))
+            .replace("__CAPACITY_SOURCE__", str(tmp / "capacity_source.txt")),
             encoding="utf-8",
         )
         for wrapper in ("v41_spark_tp2_experts.cc", "v41_spark_tp3_experts.cc"):
@@ -136,7 +144,18 @@ def run_width_override_scenario() -> dict:
         (tools / "lib" / "v41_spark_tp3_launch_geometry.py").write_text(
             "# stub\n", encoding="utf-8"
         )
-        (tools / "lib" / "expert_grouping.py").write_text("# stub\n", encoding="utf-8")
+        # Every other file the export command depends on is a stub prerequisite.
+        (tmp / "capacity_source.txt").write_text("stub\n", encoding="utf-8")
+        (tmp / "scripts" / "build").mkdir(parents=True)
+        for stub in (
+            "python/tools/lib/v41_capacities.py",
+            "python/tools/lib/expert_grouping.py",
+            "python/tools/lib/spark_packages.py",
+            "python/tools/lib/mxfp4_layouts.py",
+            "scripts/build/spark-package-ranges.json",
+            "scripts/build/mxfp4-layouts.json",
+        ):
+            (tmp / stub).write_text("# stub\n", encoding="utf-8")
         build = tmp / "build"
         build.mkdir()
         log = tmp / "exports.log"
@@ -192,7 +211,7 @@ def run_width_override_scenario() -> dict:
             role: manifest(role) for role in ("spark_tp2", "spark_tp3")
         }
 
-        override = [f"-DCUTEAFD_V41_SPARK_TP2_SLICE_WIDTH={TP2_CAP80_128}"]
+        override = [f"-DCUTEAFD_V41_SPARK_TP2_SLICE_WIDTH_OVERRIDE={TP2_CAP80_128}"]
         steps["override_configure"] = configure(override)
         steps["override_build"] = build_targets()
         steps["after_override"] = exports()
@@ -210,7 +229,7 @@ def run_width_override_scenario() -> dict:
         # override persists in the CMake cache, so the default is passed
         # explicitly rather than by omitting the flag.
         steps["restore_configure"] = configure(
-            [f"-DCUTEAFD_V41_SPARK_TP2_SLICE_WIDTH={DEFAULT_MAP}"]
+            [f"-DCUTEAFD_V41_SPARK_TP2_SLICE_WIDTH_OVERRIDE={DEFAULT_MAP}"]
         )
         steps["restore_build"] = build_targets()
         steps["after_restore"] = exports()

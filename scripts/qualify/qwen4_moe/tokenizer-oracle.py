@@ -11,7 +11,7 @@ p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("--snapshot", type=Path, required=True)
 p.add_argument("--out", type=Path, required=True)
 a = p.parse_args()
-revision = "7e689cc8aa1658cac9c3186dacd502852f312385"
+revision = "96ea0a8503cae69ab63ba4710bce595e50d2998e"
 expected = {"README-tokenizer.md": "2470b1f6cfb53ba6315270c97cf290e8cd5458a491cc5cd5a47c64709428df75",
             "generation_config.json": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
             "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",

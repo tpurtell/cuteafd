@@ -1001,6 +1001,11 @@ if "--resolve-settings-only" in args:
             if decode_rows.isdigit() and int(decode_rows) > 64:
                 print(f"Error: unsupported --decode-rows={decode_rows} for qwen3_5 (supported up to 64)", file=sys.stderr)
                 sys.exit(1)
+        if model_type == "minimax_m3_vl" and named.get("GQA_KV_CACHE") in ("i4m", "i8:i4m", "i4mr"):
+            decode_rows = named.get("DECODE_ROWS", "")
+            if decode_rows.isdigit() and int(decode_rows) > 64:
+                print(f"Error: BMS KV pages need DECODE_ROWS of at most 64 (got {decode_rows})", file=sys.stderr)
+                sys.exit(2)
         print(json.dumps(dict(speculator="off")))
         sys.exit(0)
     if "/run/cuteafd-kv-check.config" in args:
@@ -3226,10 +3231,12 @@ def test_ergo_decode_rows_128_forwards_and_refuses_above_128(tmp_path, rtx):
 
 @pytest.mark.parametrize("keys,serve_flags,refusal", [
     # TJ #210: unset and auto draft with the pinned dSpark (FP8 pages by default).
-    ("", {"--draft-kv-cache": "fp8"}, None),
-    ("SPECULATOR=auto\n", {"--draft-kv-cache": "fp8"}, None),
+    # #598: the drafter body is FP8 unless SPECULATOR_FP8=off.
+    ("", {"--draft-kv-cache": "fp8", "--draft-fp8": "true"}, None),
+    ("SPECULATOR=auto\n", {"--draft-kv-cache": "fp8", "--draft-fp8": "true"}, None),
     ("SPECULATOR=off\nDRAFT_KV_CACHE=bf16\n", {}, None),
-    ("SPECULATOR=dspark\n", {"--draft-kv-cache": "fp8"}, None),
+    ("SPECULATOR=dspark\n", {"--draft-kv-cache": "fp8", "--draft-fp8": "true"}, None),
+    ("SPECULATOR=dspark\nSPECULATOR_FP8=auto\n", {"--draft-kv-cache": "fp8", "--draft-fp8": "true"}, None),
     ("SPECULATOR=dspark\nDRAFT_KV_CACHE=i8\nSPECULATOR_FP8=on\n",
      {"--draft-kv-cache": "i8", "--draft-fp8": "true"}, None),
     ("SPECULATOR=dspark\nDRAFT_KV_CACHE=bf16\nSPECULATOR_FP8=off\n", {"--draft-kv-cache": "bf16"}, None),
@@ -3870,3 +3877,86 @@ def test_dense_qwen_i4mr_refuses_out_of_scope_tuples_at_p3d_preflight(
     assert expected_err in result.stderr, (label, result.stderr)
     assert "P3-D KV cache selection refused by the plan above; nothing was stopped" in result.stderr
     assert "docker run -d" not in result.stderr
+
+
+MINIMAX_M3_CONFIG = {
+    "model_type": "minimax_m3_vl",
+    "text_config": {"num_hidden_layers": 2, "moe_layer_freq": [0, 1]},
+}
+
+
+@pytest.mark.parametrize("setting", ["i4mr", "i4mr:i4mr"])
+def test_wave2_minimax_rotated_i4mr_reaches_plan_and_serve(tmp_path, setting):
+    """#493 Wave 2: MiniMax-M3 accepts GQA_KV_CACHE=i4mr (and i4mr:i4mr), validates via P3-D
+    settings-only preflight, and forwards `--gqa-kv-cache i4mr` to plan and serve."""
+    keys = f"SPARK_COUNT=1\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\nGQA_KV_CACHE={setting}\n"
+    result = _family_launch_result(
+        tmp_path, MINIMAX_M3_CONFIG, "MiniMaxAI/MiniMax-M3.1-Flash", keys,
+        extra_args=("--wip", "minimax-i4mr-test"),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "cuteafd-p3d-kv-check.config" in result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-minimax --snapshot" in line)
+    assert _kv_flag(plan, "--gqa-kv-cache") == "i4mr"
+    assert _kv_flag(serve, "--gqa-kv-cache") == "i4mr"
+
+
+def test_wave2_minimax_refuses_i8_i4mr_and_wide_decode_before_launch(tmp_path):
+    """#493 Wave 2: MiniMax-M3 keeps i8:i4mr refused in family-keys and DECODE_ROWS>64 refused at P3-D preflight."""
+    bad_fmt_dir = tmp_path / "bad_fmt"
+    bad_fmt_dir.mkdir()
+    bad_fmt = _family_launch_result(
+        bad_fmt_dir, MINIMAX_M3_CONFIG, "MiniMaxAI/MiniMax-M3.1-Flash",
+        "SPARK_COUNT=1\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\nGQA_KV_CACHE=i8:i4mr\n",
+    )
+    assert bad_fmt.returncode == 2
+    assert "GQA_KV_CACHE=i8:i4mr is not a minimax_m3 KV cache format" in bad_fmt.stderr
+    assert "docker run -d" not in bad_fmt.stderr
+
+    bad_rows_dir = tmp_path / "bad_rows"
+    bad_rows_dir.mkdir()
+    bad_rows = _family_launch_result(
+        bad_rows_dir, MINIMAX_M3_CONFIG, "MiniMaxAI/MiniMax-M3.1-Flash",
+        "SPARK_COUNT=1\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\nGQA_KV_CACHE=i4mr\nDECODE_ROWS=128\n",
+    )
+    assert bad_rows.returncode == 2
+    assert "BMS KV pages need DECODE_ROWS of at most 64 (got 128)" in bad_rows.stderr
+    assert "P3-D KV cache selection refused by the plan above; nothing was stopped" in bad_rows.stderr
+    assert "docker run -d" not in bad_rows.stderr
+
+
+@pytest.mark.parametrize("model_type,model_id", [
+    ("mimo_v2_flash", "XiaomiMiMo/MiMo-V2.6-Flash-MOPD"),
+    ("mimo_v2", "XiaomiMiMo/MiMo-V2.6-Pro-MOPD"),
+])
+def test_wave2_mimo_rotated_i8_i4mr_reaches_plan_and_serve_and_refuses_i4mr(tmp_path, model_type, model_id):
+    """#493 Wave 2: MiMo-V2 Flash and Pro accept V-only GQA_KV_CACHE=i8:i4mr, forward
+    `--gqa-kv-cache i8:i4mr` to plan and serve, keep default i8 unchanged when unset, and refuse
+    full K+V i4mr before launch."""
+    config = {"model_type": model_type, "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}
+    base = "SPARK_COUNT=1\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+    ok_dir = tmp_path / "ok"
+    ok_dir.mkdir()
+    ok = _family_launch_result(ok_dir, config, model_id, base + "GQA_KV_CACHE=i8:i4mr\n")
+    assert ok.returncode == 0, ok.stderr
+    plan = next(line for line in ok.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in ok.stderr.splitlines() if "serve-mimo --snapshot" in line)
+    assert _kv_flag(plan, "--gqa-kv-cache") == "i8:i4mr"
+    assert _kv_flag(serve, "--gqa-kv-cache") == "i8:i4mr"
+
+    default_dir = tmp_path / "default"
+    default_dir.mkdir()
+    default_res = _family_launch_result(default_dir, config, model_id, base)
+    assert default_res.returncode == 0, default_res.stderr
+    default_plan = next(line for line in default_res.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    default_serve = next(line for line in default_res.stderr.splitlines() if "serve-mimo --snapshot" in line)
+    assert _kv_flag(default_plan, "--gqa-kv-cache") == "i8"
+    assert _kv_flag(default_serve, "--gqa-kv-cache") is None
+
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    bad = _family_launch_result(bad_dir, config, model_id, base + "GQA_KV_CACHE=i4mr\n")
+    assert bad.returncode == 2
+    assert "GQA_KV_CACHE=i4mr is not a mimo_v2 KV cache format" in bad.stderr
+    assert "docker run -d" not in bad.stderr

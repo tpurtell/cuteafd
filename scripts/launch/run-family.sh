@@ -1839,6 +1839,12 @@ if [[ -n "$p3_check_phase" ]]; then
       done
     fi
   fi
+  if [[ "$family" == minimax_m3 ]]; then
+    release_kv_cache minimax_p3_kv GQA_KV_CACHE
+    if [[ "$minimax_p3_kv" == i4m || "$minimax_p3_kv" == i8:i4m || "$minimax_p3_kv" == i4mr ]]; then
+      [[ -z "$(get DECODE_ROWS)" ]] || p3_check_settings+=("DECODE_ROWS=$(get DECODE_ROWS)")
+    fi
+  fi
   if ((p3_check_rtx_needed)); then
     p3_qwen_rtx="$(get RTX_GPUS auto)"
     p3_qwen_split="$(get COORDINATOR_SPLIT auto)"
@@ -2422,9 +2428,9 @@ if [[ $family == mimo_v2 ]]; then
   # PREFIX_PARTIAL=on: V4.1-style partial reuse (approximate; off = exact restores only).
   family_args+=(--prefix-partial "$(get PREFIX_PARTIAL off)")
   # GQA_KV_CACHE: i8 (the engine default: 8-bit full-attention records with FP32 scales per 32
-  # dims) or another family_kv_caches value (the K1 records and the opt-in BMS pages i4m,
-  # i8:i4m). SWA_KV_CACHE selects the sliding and native-MTP rings separately. Unset omits
-  # --gqa-kv-cache so the daemon default (i8) applies.
+  # dims) or another family_kv_caches value (the K1 records, unrotated BMS pages i4m / i8:i4m,
+  # and opt-in V-only rotated BMS i8:i4mr; i4mr stays refused). SWA_KV_CACHE selects the
+  # sliding and native-MTP rings separately. Unset omits --gqa-kv-cache so the default (i8) applies.
   release_kv_cache mimo_kv GQA_KV_CACHE
   [[ -z "$(get GQA_KV_CACHE)" ]] || family_args+=(--gqa-kv-cache "$mimo_kv")
   release_kv_cache mimo_swa_kv SWA_KV_CACHE
@@ -2706,10 +2712,10 @@ if [[ $serve != serve-dsv4 ]]; then
         *) release_die "Kimi SPECULATOR_FP8 must be auto, on or off" ;;
       esac
     elif [[ $family == ergo ]]; then
-      # auto/off keep the checkpoint BF16 drafter body; on drafts with FP8 body projections.
+      # Unset/auto/on draft with FP8 body projections (#598); off keeps the checkpoint BF16 body.
       case "$(get SPECULATOR_FP8 auto)" in
-        auto|off) ;;
-        on) family_args+=(--draft-fp8 true) ;;
+        auto|on) family_args+=(--draft-fp8 true) ;;
+        off) ;;
         *) release_die "Ergo SPECULATOR_FP8 must be auto, on or off" ;;
       esac
     elif [[ $family == glm5 || $family == glm5_flash ]]; then

@@ -5,12 +5,12 @@ from pathlib import Path
 
 import pytest
 
+torch = pytest.importorskip("torch")
+
 
 @pytest.mark.parametrize("heads,window,splits", [(16, None, 16), (32, None, 16), (32, 512, 8), (64, 512, 8)])
 @pytest.mark.parametrize("kv_format", ["bf16", "fp8"])
 def test_hy4_mla_split_width_exact(heads, window, splits, kv_format):
-    import torch
-
     assert torch.cuda.is_available(), "run this oracle in a coordinator GPU slot"
     fork = Path(__file__).resolve().parents[2] / "third_party" / "sparkinfer"
     sys.path.insert(0, str(fork))

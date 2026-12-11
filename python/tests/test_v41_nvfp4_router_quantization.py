@@ -17,7 +17,13 @@ def test_nvfp4_router_skips_fp8_producer():
     enqueue = source.split("unsafe fn enqueue(", 1)[1].split("pub unsafe fn execute(", 1)[0]
     assert "if !self.weights.nvfp4 {\n                self.input_quantizer" in enqueue
     assert enqueue.count("self.input_quantizer") == 1
-    assert "self.b(if self.weights.nvfp4 { 0 } else { 5 })" in enqueue
+    assert "copy_d2h" not in enqueue
+    output = source.split("pub fn output(&self)", 1)[1].split("pub fn clear_graph(", 1)[0]
+    assert "input: b(0, 10240)," in output
+    assert "expert_input: b(5, 5280)," in output
+    assert "request_nvfp4: self.weights.nvfp4," in output
+    wave_sources = source.split("pub fn wave_sources(&self)", 1)[1].split("pub fn request_builder(", 1)[0]
+    assert "let input = if self.request_nvfp4 { self.input } else { self.expert_input };" in wave_sources
 
 
 def test_router_rebind_rejects_quantization_format_change():

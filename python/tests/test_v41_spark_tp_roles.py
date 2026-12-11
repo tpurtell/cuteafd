@@ -32,8 +32,32 @@ def _literal_assignments(path: Path, names: set[str]) -> dict[str, object]:
     return found
 
 
+def _derived_tables(path: Path, names: set[str]) -> dict[str, object]:
+    """Evaluate the exporter's role tables, which derive Spark roles from the package ranges."""
+    sys.path.insert(0, str(ROOT / "python" / "tools" / "lib"))
+    try:
+        from spark_packages import native_spark_artifacts
+    finally:
+        sys.path.pop(0)
+    namespace: dict[str, object] = {"native_spark_artifacts": native_spark_artifacts}
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            selected = isinstance(target, ast.Name) and target.id in names
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            func = node.value.func
+            selected = (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
+                        and func.value.id in names)
+        else:
+            selected = False
+        if selected:
+            exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    return {name: namespace[name] for name in names}
+
+
 def test_spark_tp2_tp3_geometry_is_exact_and_padding_free() -> None:
-    tables = _literal_assignments(
+    tables = _derived_tables(
         SLICES, {"ROLE_GEOMETRY", "ROLE_SM", "ROLE_NATIVE_ID", "SPARK_TP_DEGREE"}
     )
     geometry = tables["ROLE_GEOMETRY"]
@@ -62,15 +86,13 @@ def test_spark_tp2_tp3_geometry_is_exact_and_padding_free() -> None:
 
 
 def test_existing_tp4_and_rtx_roles_are_unchanged() -> None:
-    tables = _literal_assignments(
-        SLICES, {"ROLE_GEOMETRY", "ROLE_SM", "ROLE_NATIVE_ID"}
-    )
+    tables = _derived_tables(SLICES, {"ROLE_GEOMETRY", "ROLE_SM", "ROLE_NATIVE_ID"})
     geometry = tables["ROLE_GEOMETRY"]
     sm = tables["ROLE_SM"]
     native_id = tables["ROLE_NATIVE_ID"]
 
-    # Spark TP4 keeps 576 logical -> 640 kernel storage padding and SM121.
-    assert geometry["spark"] == (384, 576, 640, 6)
+    # Spark TP4 stores its 576 logical columns exactly (no kernel padding) on SM121.
+    assert geometry["spark"] == (384, 576, 576, 6)
     assert sm["spark"] == (12, 1)
     assert native_id["spark"] == 1
     # RTX TP2 keeps its SM120 semantics and 1152 extent.
@@ -85,7 +107,7 @@ def test_existing_tp4_and_rtx_roles_are_unchanged() -> None:
 
 def test_dsv4_coordinator_roles_share_per_device_handles_and_tp2_symbols() -> None:
     family = (ROOT / 'native/cmake/shared/expert_families.cmake').read_text()
-    assert '(dsv4f|dsv4p):(spark|spark_tp2|spark_tp3|spark_tp6|spark_tp8|rtx_backbone|rtx_tp2)' in family
+    assert '^(dsv4f|dsv4p):(spark|spark_tp[2-8]|rtx_backbone|rtx_tp2)$' in family
     assert 'if(role MATCHES "^rtx_")' in family
     assert '#define CUTEAFD_EXPERT_PER_DEVICE_HANDLES 1' in family
     assert 'set(symbol "cuteafd_${family}_tp2")' in family
@@ -125,7 +147,7 @@ def test_cmake_wiring_is_opt_in_and_precompiles_capacities() -> None:
 
     tp = CMAKE_TP.read_text(encoding="utf-8")
     assert "SM121 Spark expert build" in tp
-    assert 'CUTEAFD_V41_SPARK_TP_EXPERT_ROWS_ARG "1,16,80,256,1024,4096"' in tp
+    assert 'set(CUTEAFD_V41_SPARK_TP_EXPERT_ROWS_ARG "${CUTEAFD_V41_TARGET_ROWS_ARG}")' in tp
     assert "--atomic-min-capacity" not in tp
     assert "--role \"${role}\"" in tp
     assert "v41_spark_tp2_experts.cc" in tp
@@ -158,34 +180,25 @@ def test_packer_accepts_tp3_extent_and_requires_scale_alignment() -> None:
     assert "intermediate % 32 != 0" in pack
 
 
-SPARK_WIDTH_DEFAULT = "1:192,16:192,80:192,256:192,1024:192,4096:192"
-
-
-def test_spark_tp_width_maps_are_per_role_cache_knobs_with_identical_defaults() -> None:
+def test_spark_tp_width_maps_derive_defaults_and_take_per_role_overrides() -> None:
     tp = CMAKE_TP.read_text(encoding="utf-8")
-    assert (
-        f'set(CUTEAFD_V41_SPARK_TP2_SLICE_WIDTH "{SPARK_WIDTH_DEFAULT}" CACHE STRING'
-        in tp
-    )
-    assert (
-        f'set(CUTEAFD_V41_SPARK_TP3_SLICE_WIDTH "{SPARK_WIDTH_DEFAULT}" CACHE STRING'
-        in tp
-    )
-    assert (
-        f'set(CUTEAFD_V41_SPARK_TP6_SLICE_WIDTH "{SPARK_WIDTH_DEFAULT}" CACHE STRING'
-        in tp
-    )
-    # The previous shared normal variable is gone: a normal set would shadow -D
-    # and re-couple the roles. Exactly one copy of the default remains per role.
-    assert "set(CUTEAFD_V41_SPARK_TP_SLICE_WIDTH" not in tp
+    # Defaults are derived on every configure (a cached map could retain retired
+    # capacities); an explicit per-role *_OVERRIDE variable replaces the default.
+    assert 'list(APPEND default_width_map "${rows}:192")' in tp
+    assert 'list(APPEND default_wide_width_map "${rows}:192")' in tp
+    assert "foreach(world 2 3 6 8)" in tp
+    assert 'set(width_var "CUTEAFD_V41_SPARK_TP${world}_SLICE_WIDTH")' in tp
+    assert "if(DEFINED ${width_var}_OVERRIDE)" in tp
+    assert 'set(${width_var} "${${width_var}_OVERRIDE}")' in tp
+    # TP6/TP8 also cover the wide decode rows; TP2/TP3 use the target rows.
+    assert "if(world EQUAL 6 OR world EQUAL 8)" in tp
     assert "CUTEAFD_V41_SPARK_TP_SLICE_WIDTH" not in tp
-    assert tp.count(SPARK_WIDTH_DEFAULT) == 4
 
 
 def test_each_role_forwards_its_own_width_map_to_the_exporter() -> None:
     tp = CMAKE_TP.read_text(encoding="utf-8")
-    assert 'set(width_map "${CUTEAFD_V41_SPARK_TP2_SLICE_WIDTH}")' in tp
-    assert 'set(width_map "${CUTEAFD_V41_SPARK_TP3_SLICE_WIDTH}")' in tp
+    for degree in (2, 3, 6, 8):
+        assert f'set(width_map "${{CUTEAFD_V41_SPARK_TP{degree}_SLICE_WIDTH}}")' in tp
     # One shared exporter invocation consumes the role-selected map, so a TP2
     # override cannot leak into the TP3 export or vice versa.
     assert tp.count('--width "${width_map}"') == 1
@@ -203,14 +216,16 @@ def test_spark_tp_width_knobs_leave_the_generic_tp4_knob_untouched() -> None:
 
 def test_invalid_width_maps_fail_in_the_existing_exporter_validator() -> None:
     # CMake forwards the map untouched; the exporter owns the parser. A map that
-    # does not cover every precompiled capacity, or a width outside 64/128/192,
+    # does not cover every precompiled capacity, or a width outside 32/64/128/192,
     # is a hard parser error before any export runs.
     slices = SLICES.read_text(encoding="utf-8")
     assert "width map must cover every capacity exactly once" in slices
-    assert "width must be 64, 128 or 192" in slices
+    assert "width must be 32, 64, 128 or 192" in slices
     assert "parser.error(str(error))" in slices
     # No duplicated domain parser in the Spark TP2/TP3 CMake.
-    assert "MATCHES" not in CMAKE_TP.read_text(encoding="utf-8")
+    # (Role-list validation may use MATCHES; no line may validate a width map.)
+    for line in CMAKE_TP.read_text(encoding="utf-8").splitlines():
+        assert not ("MATCHES" in line and "width" in line.lower()), line
 
 
 def test_width_override_invalidates_stale_exports_without_reconfigure_churn() -> None:
@@ -362,7 +377,7 @@ def test_exporter_cli_rejects_invalid_width_maps(
         with pytest.raises(SystemExit) as excinfo:
             _run_exporter_cli(_exporter_argv(width))
         assert excinfo.value.code == 2
-        assert "width must be 64, 128 or 192" in capsys.readouterr().err
+        assert "width must be 32, 64, 128 or 192" in capsys.readouterr().err
     with pytest.raises(SystemExit) as excinfo:
         _run_exporter_cli(_exporter_argv("1:64,16:192,80:192", rows="1,1,80"))
     assert excinfo.value.code == 2
@@ -388,8 +403,8 @@ def test_decode_width_recipe_uses_wide_arithmetic_for_m1() -> None:
     selected = eval(compile(ast.Expression(widths), str(EXPERTS), "eval"), {"rows": rows})
     assert selected == {capacity: 192 for capacity in rows}
     tp = CMAKE_TP.read_text()
-    for degree in (2, 3, 6):
-        assert f'SPARK_TP{degree}_SLICE_WIDTH "1:192,16:192,80:192,256:192,1024:192,4096:192"' in tp
+    # The CMake default map selects the 192 wide arithmetic for every capacity.
+    assert 'list(APPEND default_width_map "${rows}:192")' in tp
 
 
 
@@ -435,7 +450,8 @@ def test_native_manifest_records_inner_accumulation_and_outer_fold() -> None:
     assert hybrid["implementation"] == "hybrid"
     assert hybrid["plane_fold"] == "hybrid_live_rows"
     source = SLICES.read_text()
-    assert "numerical_recipe=numerical_recipe(selected_width, intermediate," in source
+    assert "recipe = numerical_recipe(selected_width, intermediate, atomic=atomic, compact=compact)" in source
+    assert "numerical_recipe=recipe," in source
 
 
 def test_compiled_numerical_attestation_is_additive_and_role_scoped() -> None:

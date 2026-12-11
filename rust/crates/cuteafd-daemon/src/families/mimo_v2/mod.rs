@@ -317,6 +317,7 @@ impl EngineArgs {
     /// The logical `DECODE_ROWS` budget the shared planner resolves: the rows one decode or
     /// verify step schedules. [`Self::decode_capacity`] rounds it up for dispatch and buffers.
     pub(crate) fn decode_budget(&self) -> Result<usize> {
+        validate_bms_decode_rows(self.kv_cache, self.decode_rows.as_option())?;
         let rows = cuteafd_loader::plan::resolve_decode_rows("mimo_v2",
             cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
                 requested: self.decode_rows.as_option(),
@@ -325,6 +326,7 @@ impl EngineArgs {
                 rtx_gpus: 1 + usize::from(self.split_device.is_some()),
                 draft_length: None,
             })?;
+        validate_bms_decode_rows(self.kv_cache, Some(rows))?;
         Ok(usize::try_from(rows)?)
     }
 
@@ -426,6 +428,66 @@ mod draft_storage_tests {
             }
         }
         assert!(Command::try_parse_from(["mimo", "--snapshot", "/s", "--native-lib", "/n.so", "--decode-rows", "0"]).is_err());
+    }
+
+    #[test]
+    fn bms_decode_rows_above_64_refused_at_engine_args_and_open_boundary() {
+        use cuteafd_core::{BmsError, GqaBmsKvLayout, MimoKvLayout, MimoServingKvLayout};
+        use engine::MimoDecodeCapacity;
+
+        // Shared BMS validator rejects > 64 for BMS layouts while leaving non-BMS i8 / bf16 untouched.
+        for layout in [GqaBmsKvLayout::I8I4mr, GqaBmsKvLayout::I4m, GqaBmsKvLayout::I8I4m] {
+            let bms = MimoServingKvLayout::Bms(layout);
+            assert!(validate_bms_decode_rows(bms, None).is_ok());
+            assert!(validate_bms_decode_rows(bms, Some(64)).is_ok());
+            for rows in [65u32, 128] {
+                let err = validate_bms_decode_rows(bms, Some(rows)).unwrap_err();
+                assert_eq!(err.downcast_ref::<BmsError>(), Some(&BmsError::DecodeRows(rows as usize)));
+            }
+        }
+        for legacy in [MimoKvLayout::I8, MimoKvLayout::Bf16] {
+            let kv = MimoServingKvLayout::Legacy(legacy);
+            assert!(validate_bms_decode_rows(kv, Some(65)).is_ok());
+            assert!(validate_bms_decode_rows(kv, Some(128)).is_ok());
+        }
+
+        // Direct EngineArgs / decode_budget / decode_capacity / resolve_serving_capacity / open
+        // refuse DECODE_ROWS > 64 for i8:i4mr (and unrotated BMS) before snapshot/native load.
+        for kv in ["i8:i4mr", "i4m", "i8:i4m"] {
+            for (rows_str, rows) in [("65", 65usize), ("128", 128usize)] {
+                for extra in [
+                    &["--gqa-kv-cache", kv, "--decode-rows", rows_str][..],
+                    &["--gqa-kv-cache", kv, "--decode-rows", rows_str, "--rings", "128"],
+                    &["--gqa-kv-cache", kv, "--decode-rows", rows_str, "--rings", "128", "--split-device", "1"],
+                ] {
+                    let mut parsed = args(extra);
+                    let err = parsed.decode_budget().unwrap_err();
+                    assert_eq!(err.downcast_ref::<BmsError>(), Some(&BmsError::DecodeRows(rows)),
+                        "decode_budget({extra:?}): {err:#}");
+                    let cap_err = parsed.decode_capacity().unwrap_err();
+                    assert_eq!(cap_err.downcast_ref::<BmsError>(), Some(&BmsError::DecodeRows(rows)),
+                        "decode_capacity({extra:?}): {cap_err:#}");
+                    let open_err = open(&parsed).err().expect("open must fail before reading snapshot");
+                    assert_eq!(open_err.downcast_ref::<BmsError>(), Some(&BmsError::DecodeRows(rows)),
+                        "open({extra:?}): {open_err:#}");
+                    let cap_res_err = serve::resolve_serving_capacity(&mut parsed, 16, false).unwrap_err();
+                    assert_eq!(cap_res_err.downcast_ref::<BmsError>(), Some(&BmsError::DecodeRows(rows)),
+                        "resolve_serving_capacity({extra:?}): {cap_res_err:#}");
+                }
+            }
+            // auto and <= 64 succeed and keep M64 boot capacity.
+            assert_eq!(args(&["--gqa-kv-cache", kv]).decode_budget().unwrap(), 64);
+            assert_eq!(args(&["--gqa-kv-cache", kv, "--decode-rows", "auto"]).decode_capacity().unwrap(), MimoDecodeCapacity::M64);
+            assert_eq!(args(&["--gqa-kv-cache", kv, "--decode-rows", "32"]).decode_budget().unwrap(), 32);
+            assert_eq!(args(&["--gqa-kv-cache", kv, "--decode-rows", "64"]).decode_budget().unwrap(), 64);
+            assert_eq!(args(&["--gqa-kv-cache", kv, "--decode-rows", "64"]).decode_capacity().unwrap(), MimoDecodeCapacity::M64);
+        }
+
+        // Non-BMS i8 does NOT trip BmsError::DecodeRows (continues to the shared family cap).
+        let legacy_err = args(&["--gqa-kv-cache", "i8", "--decode-rows", "128", "--rings", "128"])
+            .decode_budget().unwrap_err();
+        assert!(legacy_err.downcast_ref::<BmsError>().is_none(), "{legacy_err:#}");
+        assert!(format!("{legacy_err:#}").contains("mimo*_m128"), "{legacy_err:#}");
     }
 
     /// Review #1861 I5: a resolved budget below 64 is kept as the scheduler's row budget on the
@@ -1015,16 +1077,23 @@ fn parse_draft_kv(value: &str) -> Result<cuteafd_core::WindowedPlaneKvLayout, cu
     value.parse()
 }
 
+/// Enforce the BMS open-page seal width cap (`KV_BMS_SEAL_ROWS = 64`) at every MiMo public
+/// input boundary (`plan`, `EngineArgs::decode_budget`, `serve`, and `open`) before resolving
+/// capacity or allocating storage.
+pub(crate) fn validate_bms_decode_rows(
+    kv_cache: cuteafd_core::MimoServingKvLayout,
+    decode_rows: Option<u32>,
+) -> Result<()> {
+    if kv_cache.bms_layout().is_some() {
+        if let Some(rows) = decode_rows.filter(|&rows| rows as usize > cuteafd_core::KV_BMS_SEAL_ROWS) {
+            return Err(cuteafd_core::BmsError::DecodeRows(rows as usize).into());
+        }
+    }
+    Ok(())
+}
+
 fn parse_full_kv(value: &str) -> Result<cuteafd_core::MimoServingKvLayout, cuteafd_core::KvFormatError> {
-    let format = value.parse()?;
-    #[cfg(feature = "bms-rht128-candidate")]
-    {
-        cuteafd_core::MimoServingKvLayout::full(format)
-    }
-    #[cfg(not(feature = "bms-rht128-candidate"))]
-    {
-        cuteafd_core::MimoServingKvLayout::full_unrotated_bms(format)
-    }
+    cuteafd_core::MimoServingKvLayout::full(value.parse()?)
 }
 
 #[derive(Debug, clap::Args)]
@@ -1241,6 +1310,7 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
 
 fn open_checked(args: &EngineArgs, bf16_replay: bool) -> Result<Opened> {
     cuteafd_loader::plan::resolve_decode_lanes("mimo_v2", Some(args.decode_lanes), args.rings as u64, 1)?;
+    validate_bms_decode_rows(args.kv_cache, args.decode_rows.as_option())?;
     // Validate immutable representation, capacity and kernel alignment before
     // the native module or any device allocation is admitted.
     args.draft_storage()?;

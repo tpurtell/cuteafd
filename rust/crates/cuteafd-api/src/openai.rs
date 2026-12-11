@@ -1158,9 +1158,12 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     }.map_err(Rejection::bad)?;
     let streaming = converted.stream;
     let tools_declared = !converted.conversation.tools.is_empty();
-    let stop_token_ids = profile.stop_token_ids(tools_declared &&
-        (!matches!(profile.encoding, ModelEncoding::Ling3(_))
-            || converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None));
+    let tools_offered = tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None;
+    let stop_token_ids = profile.stop_token_ids(if matches!(profile.encoding, ModelEncoding::Ling3(_)) {
+        tools_offered
+    } else {
+        tools_declared
+    });
     // Streamed requests let parsers produce incremental deltas; the shared
     // CompletionValidator passes them through only for declared constrained
     // non-fallback tools and holds buffered/unconstrained/fallback calls
@@ -1244,7 +1247,6 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             (prompt, Vec::new(), OutputProcessor::Kimi(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Ling3(encoding), raw, thinking)) => {
-            let offered = tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None;
             let tool_choice = match (selection.name(), selection.required) {
                 (Some(name), _) => glm5::GlmToolChoice::Named(name.to_owned()),
                 (None, true) => glm5::GlmToolChoice::Required,
@@ -1252,7 +1254,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             };
             let options = glm5::GlmPromptOptions {
                 thinking: thinking.enabled, reasoning_effort: None, tool_choice, response_format,
-                tool_names: if offered { converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect() }
+                tool_names: if tools_offered { converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect() }
                     else { Vec::new() },
             };
             let prompt = if expanded_media_probe { String::new() } else {
@@ -1260,7 +1262,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
                     .map_err(Rejection::bad)?
             };
             let parser = glm5::GlmOutputParser::with_stream_args(glm5::GlmParserOptions {
-                thinking: thinking.enabled, tools: offered.then(|| converted.conversation.tools.clone()),
+                thinking: thinking.enabled, tools: tools_offered.then(|| converted.conversation.tools.clone()),
                 stop_sequences: stop_sequences.clone(), id: id.clone() }, stream_args).with_ling_roles();
             (prompt, Vec::new(), OutputProcessor::Glm(glm5::GlmStreamProcessor::new(generator, parser)))
         }
