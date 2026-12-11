@@ -2667,7 +2667,9 @@ mod probed_decode_tests {
     enum HintEvent {
         Hint(Vec<(Vec<u32>, Vec<u32>)>),
         Draft,
+        Shape(usize, usize, usize),
         Verify(Vec<Vec<u32>>),
+        Commit(Vec<(Vec<u32>, Option<(usize, u32)>)>),
     }
 
     /// Writes each step's logits (a function of the row's slot and position)
@@ -2675,6 +2677,8 @@ mod probed_decode_tests {
     /// which step entry point the scheduler used.
     struct Engine<'a> {
         hint_events: RefCell<Vec<HintEvent>>,
+        // Model the shared scheduler hook used by Qwen4 block drafting over exact-row graphs.
+        exact_row_graphs: bool,
         library: &'a NativeLibrary,
         head: CuteafdDeviceBuffer,
         stream: *mut std::ffi::c_void,
@@ -2716,7 +2720,7 @@ mod probed_decode_tests {
         type Meta = ();
         type Prefix = Family;
         fn geometry(&self) -> Geometry {
-            Geometry { family: "fixture", vocab_size: VOCAB, max_context: 256, slots: 4, prefill_rows: 64, decode_rows: 4 }
+            Geometry { family: "fixture", vocab_size: VOCAB, max_context: 256, slots: 4, prefill_rows: 64, decode_rows: if self.exact_row_graphs { 64 } else { 4 } }
         }
         fn library(&self) -> &'a NativeLibrary { self.library }
         fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
@@ -2766,6 +2770,12 @@ mod probed_decode_tests {
             Ok(logits)
         }
         fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { rows }
+        fn verify_row_shape(&self, rows: usize, anchors: usize) -> usize {
+            if !self.exact_row_graphs { return rows; }
+            let shape = super::exact_row_shape(rows, anchors);
+            self.hint_events.borrow_mut().push(HintEvent::Shape(rows, anchors, shape));
+            shape
+        }
         fn verify_attention_trace(&self, _: &[Vec<usize>], _: usize) -> crate::shared::speculation_trace::Deferred {
             crate::shared::speculation_trace::Deferred::new(|| serde_json::Value::Null)
         }
@@ -2778,7 +2788,13 @@ mod probed_decode_tests {
                 VOCAB as u32 + k as u32 } else { ((seq.placement.slot as usize + seq.placement.len + k + 1) % VOCAB) as u32 })
                 .collect()).collect())
         }
-        fn accept(&self, _: &mut [Verified<'_, Placed, Draft, ()>], _: bool) -> Result<()> { Ok(()) }
+        fn accept(&self, verified: &mut [Verified<'_, Placed, Draft, ()>], _: bool) -> Result<()> {
+            if self.exact_row_graphs {
+                self.hint_events.borrow_mut().push(HintEvent::Commit(verified.iter()
+                    .map(|v| (v.rows.to_vec(), v.kept)).collect()));
+            }
+            Ok(())
+        }
         fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> {
             self.sealer.as_ref().map(|sealer| sealer as &dyn BmsPageSealer)
         }
@@ -2809,7 +2825,7 @@ mod probed_decode_tests {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 4)?;
-        let engine = Engine { hint_events: RefCell::default(), library: &library, head: Default::default(), stream: std::ptr::null_mut(),
+        let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: Default::default(), stream: std::ptr::null_mut(),
             profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
             sealer: None, rounds: RefCell::default(), poison: Cell::new(None) };
         let dir = super::loop_abort_tests::byte_tokenizer();
@@ -2878,7 +2894,7 @@ mod probed_decode_tests {
         let device = Device { library: &library, id: 0 };
         let stream = Stream::new(device)?;
         let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/head"))?;
-        let engine = Engine { hint_events: RefCell::default(), library: &library, head: head.buffer, stream: stream.raw,
+        let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: head.buffer, stream: stream.raw,
             profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
             sealer: None, rounds: RefCell::default(), poison: Cell::new(None) };
         let geometry = engine.geometry();
@@ -2914,6 +2930,73 @@ mod probed_decode_tests {
         assert!(verify.iter().any(|rows| rows.len() > 1));
         assert_eq!(full, &prefixes.iter().cloned().zip(verify.iter().cloned()).collect::<Vec<_>>());
         assert_eq!(next, &active.iter().map(|a| (a.history[..a.history.len()-1].to_vec(), vec![a.next])).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    /// The existing decode fixture drives the real scheduler with Qwen4's
+    /// exact-row shape hook. Two fixed four-draft requests (within a native
+    /// seven-draft block) form ten rows, so two suffix rows must be dropped.
+    #[test]
+    fn qwen549_exact_row_trim_precedes_verify_hint_and_preserves_next_anchors() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 64 * VOCAB * 4, Tag::workspace("test/head"))?;
+        let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: true, library: &library,
+            head: head.buffer, stream: stream.raw, profile: RefCell::new([0.0; 2]), served: Cell::new(0),
+            eager: Cell::new(0), packed: RefCell::default(), sealer: None, rounds: RefCell::default(),
+            poison: Cell::new(None) };
+        let geometry = engine.geometry();
+        let family = Family::default();
+        let mut cache = PrefixCache::<HostCopyEngine<'_>>::new(family.layout(), PrefixConfig {
+            entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
+        let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, geometry.decode_rows)?;
+        let dir = super::loop_abort_tests::byte_tokenizer();
+        let (mut a, _rx_a) = request(&dir, 0, None);
+        let (mut b, _rx_b) = request(&dir, 1, None);
+        // Distinct, consistent histories and emitted anchors. The fixture's
+        // draft and target generate successive tokens modulo VOCAB.
+        a.history = vec![0, 1, 2, 3, 4];
+        b.history = vec![1, 2, 3, 4, 5];
+        a.keyed_history = a.history.clone();
+        b.keyed_history = b.history.clone();
+        a.next = 4;
+        b.next = 5;
+        a.generated = 1;
+        b.generated = 1;
+        let mut active = vec![a, b];
+        let mut policy = Some(Policy::new(DraftLength { draft_length: Some(4), ..Default::default() }, 7,
+            cuteafd_core::HeadScore::None));
+        let lanes = crate::shared::serve::lanes::LaneSet::default();
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+            stats: VerifyStats::new(geometry.decode_rows) };
+        let (mut free, mut trace) = (Vec::new(), None);
+        let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
+            Drafts::Neural { depth: 4 }, &mut lane, &mut active, &mut policy, &mut selector,
+            &mut cache, &family, &mut free, &mut trace, Instant::now(), true)))?
+            .context("fixture round failed")?;
+        assert_eq!(finished, [false, false]);
+        let events = engine.hint_events.take();
+        let [HintEvent::Hint(admission), HintEvent::Draft, HintEvent::Shape(10, 2, 8),
+            HintEvent::Hint(full), HintEvent::Verify(verify), HintEvent::Hint(next),
+            HintEvent::Commit(committed)] = events.as_slice()
+            else { panic!("expected admission -> draft -> trim shape -> trimmed hints -> verify -> next -> commit: {events:?}") };
+        // The original anchors and nonduplicated prefixes are still present.
+        assert_eq!(admission, &[(vec![0, 1, 2, 3], vec![4]), (vec![1, 2, 3, 4], vec![5])]);
+        assert_eq!(verify, &[vec![4, 5, 6, 7], vec![5, 6, 7, 0]]);
+        assert_eq!(full, &admission.iter().zip(verify).map(|((prefix, _), rows)|
+            (prefix.clone(), rows.clone())).collect::<Vec<_>>());
+        // No trimmed suffix may be counted as proposed/accepted. Each target
+        // emitted four tokens, leaving a bonus anchor after its kept rows.
+        assert_eq!(committed, &[(verify[0].clone(), Some((4, 0))), (verify[1].clone(), Some((4, 1)))]);
+        assert_eq!(active.iter().map(|a| (a.placement.len(), a.proposed, a.accepted, a.generated, a.next)).collect::<Vec<_>>(),
+            [(8, 3, 3, 5, 0), (8, 3, 3, 5, 1)]);
+        assert_eq!(next, &[(vec![0, 1, 2, 3, 4, 5, 6, 7], vec![0]),
+            (vec![1, 2, 3, 4, 5, 6, 7, 0], vec![1])]);
         Ok(())
     }
 
@@ -2954,7 +3037,7 @@ mod probed_decode_tests {
         let device = Device { library: &library, id: 0 };
         let stream = Stream::new(device)?;
         let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/head"))?;
-        let engine = Engine { hint_events: RefCell::default(), library: &library, head: head.buffer, stream: stream.raw,
+        let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: head.buffer, stream: stream.raw,
             profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
             sealer: None, rounds: RefCell::default(), poison: Cell::new(None) };
         let dir = super::loop_abort_tests::byte_tokenizer();
@@ -3025,7 +3108,7 @@ mod probed_decode_tests {
         let dir = super::loop_abort_tests::byte_tokenizer();
         let mut generated = Vec::new();
         for poison in [None, Some((0, 1))] {
-            let engine = Engine { hint_events: RefCell::default(), library: &library, head: head.buffer, stream: stream.raw,
+            let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: head.buffer, stream: stream.raw,
                 profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
                 sealer: None, rounds: RefCell::default(), poison: Cell::new(poison) };
             let geometry = engine.geometry();
@@ -3080,7 +3163,7 @@ mod probed_decode_tests {
         let dir = super::loop_abort_tests::byte_tokenizer();
         let mut outputs = Vec::new();
         for poison in [None, Some((0, 0))] {
-            let engine = Engine { hint_events: RefCell::default(), library: &library, head: head.buffer, stream: stream.raw,
+            let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: head.buffer, stream: stream.raw,
                 profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
                 sealer: None, rounds: RefCell::default(), poison: Cell::new(poison) };
             let geometry = engine.geometry();
@@ -3154,7 +3237,7 @@ mod probed_decode_tests {
         let dir = super::loop_abort_tests::byte_tokenizer();
         let mut generated = Vec::new();
         for bms in [false, true] {
-            let engine = Engine { hint_events: RefCell::default(), library: &library, head: head.buffer, stream: stream.raw,
+            let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: head.buffer, stream: stream.raw,
                 profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
                 sealer: bms.then(RecordingSealer::default), rounds: RefCell::default(), poison: Cell::new(None) };
             let geometry = engine.geometry();
@@ -3220,7 +3303,7 @@ mod probed_decode_tests {
         let cache = PrefixCache::<HostCopyEngine<'_>>::new(family.layout(), PrefixConfig {
             entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
         for bms in [false, true] {
-            let engine = Engine { hint_events: RefCell::default(), library: &library, head: head.buffer, stream: stream.raw,
+            let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: head.buffer, stream: stream.raw,
                 profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
                 sealer: bms.then(RecordingSealer::default), rounds: RefCell::default(), poison: Cell::new(None) };
             for (start, rows, appends) in [(63, 2, vec![(63, 1, 0), (64, 1, 1)]), (120, 10, vec![(120, 8, 0), (128, 2, 1)]),
@@ -3256,7 +3339,7 @@ mod probed_decode_tests {
         use crate::shared::bms_seal::{BmsSeal, RecordingSealer, SealSite};
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
-        let engine = Engine { hint_events: RefCell::default(), library: &library, head: Default::default(), stream: std::ptr::null_mut(),
+        let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: Default::default(), stream: std::ptr::null_mut(),
             profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
             sealer: Some(RecordingSealer::default()), rounds: RefCell::default(), poison: Cell::new(None) };
         let rows = [1u32; 8];
