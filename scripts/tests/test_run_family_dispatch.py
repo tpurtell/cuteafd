@@ -195,6 +195,29 @@ def test_public_launcher_resolves_family_from_selected_namespace(tmp_path: Path)
     assert "--family glm5_flash" in result.stdout
 
 
+def test_public_launcher_refuses_a_missing_pinned_snapshot(tmp_path: Path) -> None:
+    """#604: the --dry-run --total-capacity preflight of an Ergo MC card whose pinned snapshot
+    was removed must name the snapshot, not reach run-family.sh as deepseek_v41."""
+    repo, hf = _repo(tmp_path), tmp_path / "hf"
+    model, pinned, present = "test/ergo-mc", "2f920e7e" + "0" * 32, "d3406adb" + "0" * 32
+    _snapshot(hf, model, ERGO_FIXTURE_CONFIG, present)
+    (hf / "hub/models--test--ergo-mc/snapshots" / present / "config.k8.json").write_text(json.dumps(ERGO_FIXTURE_CONFIG))
+    config = repo / "ergo.config"
+    config.write_text(f"MODEL_ID={model}\nMODEL_REVISION={pinned}\n")
+    args = ("--config", str(config), "--wip", "s1", "--dry-run", "--total-capacity", "--set", "CORE_VIEW=k8-compact")
+    result = _run(repo, hf, *args)
+    assert result.returncode == 2 and result.stdout == "", result.stderr
+    assert result.stderr == (
+        f"cuteafd release: model snapshot is missing: {model}@{pinned} is not in the cache "
+        f"(looked for {hf}/hub/models--test--ergo-mc/snapshots/{pinned}); "
+        f"fetch it with: nest hf download {model} --revision {pinned}\n")
+    # The launch's own --set MODEL_REVISION is the snapshot run.sh detects from.
+    result = _run(repo, hf, *args, "--set", f"MODEL_REVISION={present}")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (f"run-family --config {config} --family ergo --wip s1 --dry-run --total-capacity "
+                             f"--set CORE_VIEW=k8-compact --set MODEL_REVISION={present}\n")
+
+
 def test_deepseek_v41_goes_to_run_family_like_every_family(tmp_path: Path) -> None:
     """run.sh is the same thin dispatcher for DeepSeek V4.1 (#82)."""
     repo, hf = _repo(tmp_path), tmp_path / "hf"
