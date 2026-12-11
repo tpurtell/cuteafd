@@ -30,7 +30,7 @@ HELDOUT = [40, 12, 21]
 SHARDS = 4
 PREFIX = "model.language_model."
 SCALE = 0.005126953125                 # the official FP8 release's PLE table scale (BF16 exact)
-FP8 = ("Qwen/Qwen4-35B-A3B-FP8", "7e689cc8aa1658cac9c3186dacd502852f312385")
+FP8 = ("Qwen/Qwen4-35B-A3B-FP8", "96ea0a8503cae69ab63ba4710bce595e50d2998e")   # qwen4_moe.PLE_SCALE_SOURCE
 MTP_NAMES = {"e_proj": "fc_embedding", "h_proj": "fc_hidden", "enorm": "pre_fc_norm_embedding",
              "hnorm": "pre_fc_norm_hidden", "hyper_connection_mixer": "hyper_connection_mixer"}
 VISION = dict(model_type="qwen4_moe_vision", depth=1, hidden_size=32, intermediate_size=64, num_heads=2,

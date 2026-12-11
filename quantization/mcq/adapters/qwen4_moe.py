@@ -67,6 +67,10 @@ PROBE_TOKENS = 256
 PROBES = 6
 REFERENCE_BAR = 1e-4
 LOCK = REPOSITORY / "python/reference/families/qwen4_moe/reference-lock.json"
+# The official FP8 release whose PLE table format the package stores: its latest commit (Hub main on
+# 2026-12-11). Its shard holding the table's BF16 weight_scale is the same blob as at the reference lock's
+# 7e689cc8, so the scale is unchanged; the reference lock's revision stays the engine's (#610).
+PLE_SCALE_SOURCE = ("Qwen/Qwen4-35B-A3B-FP8", "96ea0a8503cae69ab63ba4710bce595e50d2998e")
 ASSETS = ("LICENSE", "README-tokenizer.md", "configuration.json", "encoding_qwen4.py", "generation_config.json",
           "preprocessor_config.json", "processing_qwen4.py", "processor_config.json", "qwen4_detector.py",
           "tiktoken.model", "tokenization_qwen4.py", "tokenizer_config.json", "video_preprocessor_config.json",
@@ -637,9 +641,8 @@ class Adapter:
 
     @cached_property
     def _scale_source(self):
-        """The official FP8 sibling snapshot pinned by reference-lock.json, beside the source."""
-        lock = self._lock
-        repo, revision = lock["checkpoint"], lock["snapshot_revision"]
+        """The official FP8 sibling snapshot (``PLE_SCALE_SOURCE``), beside the source."""
+        repo, revision = PLE_SCALE_SOURCE
         snapshot = self.source.snapshot.parents[2] / f"models--{repo.replace('/', '--')}" / "snapshots" / revision
         name = self._prefix(self.ple) + PLE_SCALE
         index = snapshot / "model.safetensors.index.json"
