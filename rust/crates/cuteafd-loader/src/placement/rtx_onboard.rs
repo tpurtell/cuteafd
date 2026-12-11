@@ -62,7 +62,8 @@ pub fn expert_workspace_requests(catalog: &crate::OfficialV41Catalog, manifest: 
     tp: usize, family: &str) -> Result<Vec<u64>> {
     ensure!([1, 2].contains(&tp) && (1..=4096).contains(&rows), "RTX workspace geometry");
     if catalog.exl3().is_some() {
-        Ok(exl3_workspace(catalog, manifest, rows, tp)?.into_iter().map(|(_, bytes)| bytes).collect())
+        Ok(exl3_workspace(catalog, manifest, rows, tp, crate::plan::fitq_prefill::Policy::Exact)?
+            .into_iter().map(|(_, bytes)| bytes).collect())
     }
     else { fp8_workspace(catalog, manifest, rows, tp, family) }
 }
@@ -126,9 +127,33 @@ pub fn exl3_rank_package(catalog: &crate::OfficialV41Catalog, manifest: Option<&
     Ok(root.join(layout))
 }
 
-/// Physical workspace and F32 routed output of the selected RTX package.
-pub(crate) fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
+/// The export manifest one routed capacity runs: `m<capacity>`, or a FITQ checkpoint's
+/// `m<capacity>-a8` prefill sibling under `FITQ_PREFILL=int8`. A missing or mislabeled
+/// sibling fails closed; it never sizes (or runs) another precision.
+fn routed_capacity_manifest(root: &std::path::Path, codebook: crate::Exl3Codebook, capacity: u32,
+    fitq_prefill: crate::plan::fitq_prefill::Policy) -> Result<serde_json::Value> {
+    let a8 = fitq_prefill.routed_a8(codebook, capacity);
+    let path = root.join(fitq_prefill.routed_export(codebook, capacity)).join("v41_exl3.json");
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).with_context(|| format!(
+        "read {}{}", path.display(),
+        if a8 { " (FITQ_PREFILL=int8 needs the FITQ WS A8 export; FITQ_PREFILL=exact keeps A16)" } else { "" }))?)?;
+    codebook.check_aot_manifest(&value)?;
+    let recorded = crate::plan::fitq_prefill::manifest_a8(&value).with_context(|| path.display().to_string())?;
+    ensure!(recorded == a8, "{} activations differ from FITQ routed prefill {fitq_prefill}", path.display());
+    Ok(value)
+}
+
+/// [`exl3_workspace`] of a checkpoint with no A8 routed prefill (every codebook but FITQ).
+pub(crate) fn exl3_workspace_exact(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
     tp: usize) -> Result<Vec<(String, u64)>> {
+    exl3_workspace(catalog, manifest, rows, tp, crate::plan::fitq_prefill::Policy::Exact)
+}
+
+/// Physical workspace and F32 routed output of the selected RTX package. `fitq_prefill`
+/// selects a FITQ checkpoint's `m<capacity>-a8` prefill siblings (`FITQ_PREFILL=int8`), as
+/// the engine binds them; every other codebook and `exact` size the A16 exports.
+pub(crate) fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
+    tp: usize, fitq_prefill: crate::plan::fitq_prefill::Policy) -> Result<Vec<(String, u64)>> {
     ensure!([1, 2].contains(&tp) && (1..=4096).contains(&rows), "RTX EXL3 workspace geometry");
     let exl3 = catalog.exl3().context("EXL3 onboarding needs EXL3 expert headers")?;
     let shape = catalog.routed_experts();
@@ -137,9 +162,7 @@ pub(crate) fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Opti
     let bf16 = geometry == cuteafd_core::ExpertGeometry::ERNIE55_FLASH;
     let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(usize::try_from(rows)?)?;
     let manifests = capacities.into_iter().map(|capacity| -> Result<serde_json::Value> {
-        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(
-            root.join(format!("m{capacity}/v41_exl3.json")))?)?;
-        exl3.codebook().check_aot_manifest(&value)?;
+        let value = routed_capacity_manifest(&root, exl3.codebook(), capacity, fitq_prefill)?;
         ensure!(value["hidden"].as_u64() == Some(shape.hidden as u64)
             && value["intermediate"].as_u64() == Some((shape.intermediate / tp) as u64)
             && value["experts"].as_u64() == Some(shape.experts as u64), "{} package geometry mismatch", root.display());
@@ -158,4 +181,54 @@ pub(crate) fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Opti
         &manifests, !bf16, Exl3Epilogue::Sum)?.owners.into_iter().map(|owner| (owner.name, owner.bytes)).collect::<Vec<_>>();
     requests.push(("output".into(), crate::serving_capacity::exl3_rtx_output_bytes(rows, shape.hidden as u64)?));
     Ok(requests)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{plan::fitq_prefill::Policy, Exl3Codebook};
+
+    /// `FITQ_PREFILL=int8` sizes a FITQ package's A8 prefill siblings (#587) and nothing else.
+    #[test]
+    fn fitq_int8_sizes_the_a8_prefill_siblings_and_fails_closed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let write = |name: &str, codebook: Option<&str>, a8: bool| -> Result<()> {
+            let directory = root.path().join(name);
+            std::fs::create_dir_all(&directory)?;
+            let mut manifest = serde_json::json!({"marker": name});
+            if let Some(codebook) = codebook { manifest["codebook"] = codebook.into(); }
+            if a8 { manifest["activations"] = "a8".into(); }
+            Ok(std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&manifest)?)?)
+        };
+        for capacity in [128, 256, 4096] { write(&format!("m{capacity}"), Some("fitq"), false)?; }
+        write("m256-a8", Some("fitq"), true)?;
+        let read = |codebook, capacity, policy| routed_capacity_manifest(root.path(), codebook, capacity, policy);
+        assert_eq!(read(Exl3Codebook::Fitq, 256, Policy::Int8)?["marker"], "m256-a8");
+        assert_eq!(read(Exl3Codebook::Fitq, 256, Policy::Exact)?["marker"], "m256");
+        // Decode capacities are A16 under either policy.
+        assert_eq!(read(Exl3Codebook::Fitq, 128, Policy::Int8)?["marker"], "m128");
+        // A missing sibling names the opt-out; a mislabeled one is refused in both directions.
+        let missing = format!("{:#}", read(Exl3Codebook::Fitq, 4096, Policy::Int8).unwrap_err());
+        assert!(missing.contains("m4096-a8") && missing.contains("FITQ_PREFILL=exact"), "{missing}");
+        write("m4096-a8", Some("fitq"), false)?;
+        assert!(read(Exl3Codebook::Fitq, 4096, Policy::Int8).is_err());
+        write("m4096", Some("fitq"), true)?;
+        assert!(read(Exl3Codebook::Fitq, 4096, Policy::Exact).is_err());
+        // The A16 path accepts only the encodings the runtime binds (absent, null, "a16").
+        for (label, accepted) in [(serde_json::json!("a16"), true), (serde_json::Value::Null, true),
+            (serde_json::json!("A16"), false), (serde_json::json!("int8"), false), (serde_json::json!(16), false)] {
+            std::fs::write(root.path().join("m128/v41_exl3.json"), serde_json::to_vec(&serde_json::json!({
+                "marker": "m128", "codebook": "fitq", "activations": label}))?)?;
+            for policy in [Policy::Int8, Policy::Exact] {
+                assert_eq!(read(Exl3Codebook::Fitq, 128, policy).is_ok(), accepted, "{label} {policy}");
+            }
+        }
+        // Other codebooks never read an A8 sibling.
+        write("m256", None, false)?;
+        assert_eq!(read(Exl3Codebook::Mcg, 256, Policy::Int8)?["marker"], "m256");
+        write("m256", Some("mul1"), false)?;
+        assert_eq!(read(Exl3Codebook::Mul1, 256, Policy::Int8)?["marker"], "m256");
+        Ok(())
+    }
 }

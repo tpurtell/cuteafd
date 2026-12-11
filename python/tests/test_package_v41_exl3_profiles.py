@@ -1652,11 +1652,12 @@ class PackageProfileTests(unittest.TestCase):
             # Prefill keeps the warp-specialized cells; decode stays cooperative.
             ws = {c.args[3] for c in calls if c.kwargs.get('warp_specialized')}
             self.assertEqual(ws, {256, 1024, 4096})
-            # FITQ_PREFILL=int8 (#491): each TP2 prefill capacity adds its additive A8 sibling;
-            # rtx-tp1 and every decode capacity keep only the A16 export.
+            # FITQ_PREFILL=int8 (#491, #587): each prefill capacity of both coordinator layouts
+            # adds its additive A8 sibling; every decode capacity keeps only the A16 export.
             a8 = {v['directory']: v for v in manifest['variants'] if v.get('activations') == 'a8'}
-            self.assertEqual(set(a8), {f'rtx-tp2/m{c}-a8' for c in (256, 1024, 4096)})
-            self.assertTrue(all(v['schedule'] == 'a8' and v['warp_specialized'] for v in a8.values()))
+            self.assertEqual(set(a8), {f'{p}/m{c}-a8' for p in ('rtx-tp1', 'rtx-tp2') for c in (256, 1024, 4096)})
+            self.assertTrue(all(v['schedule'] == 'a8' and v['warp_specialized'] and v['output_dtype'] == 'fp32'
+                                for v in a8.values()))
             self.assertEqual({v['directory'] for v in manifest['variants'] if 'activations' not in v},
                              {f'{p}/m{c}' for p in ('rtx-tp1', 'rtx-tp2') for c in capacities})
             for call in (c for c in calls if c.kwargs.get('activations') == 'a8'):
@@ -1670,6 +1671,13 @@ class PackageProfileTests(unittest.TestCase):
                 (out / 'manifest.json').write_text(json.dumps(broken))
                 with self.assertRaisesRegex(ValueError, 'activations mismatch|FITQ WS A8|decode schedule mismatch|incomplete'):
                     package.verify(out)
+            # A coordinator A8 sibling sums in FP32; a BF16 one is a Spark export.
+            (out / 'manifest.json').write_text(json.dumps(manifest))
+            export = out / 'rtx-tp1/m256-a8/v41_exl3.json'
+            meta = json.loads(export.read_text())
+            export.write_text(json.dumps({**meta, 'output_dtype': 'bf16'}))
+            with self.assertRaisesRegex(ValueError, 'FITQ WS A8|mismatch|incomplete'):
+                package.verify(out)
         for role, geometry, bits, profiles in (
                 ('coordinator', 'glm', (4, 6), ('rtx-tp2',)),
                 ('coordinator', 'glmf', (3, 4), ('rtx-tp1',))):
@@ -1689,8 +1697,18 @@ class PackageProfileTests(unittest.TestCase):
             layouts = {v['directory'].split('/')[0] for v in manifest['variants']}
             self.assertEqual(layouts, {'tp1-rank0', *(f'tp2-rank{r}' for r in range(2)),
                                        *(f'tp4-rank{r}' for r in range(4)), *(f'tp8-rank{r}' for r in range(8))})
-            # Ordinary capacities only: no gb10 decode-schedule variants, no row-address segments.
-            self.assertEqual({v['directory'].split('/')[1] for v in manifest['variants']}, {'m1', 'm80', 'm256', 'm2048'})
+            # Ordinary capacities and their A8 prefill siblings (#587) only: no gb10
+            # decode-schedule variants, no row-address segments.
+            self.assertEqual({v['directory'].split('/')[1] for v in manifest['variants']},
+                             {'m1', 'm80', 'm256', 'm2048', 'm256-a8', 'm2048-a8'})
+            a8 = [v for v in manifest['variants'] if v.get('activations') == 'a8']
+            self.assertEqual({v['directory'] for v in a8},
+                             {f'{layout}/m{c}-a8' for layout in layouts for c in (256, 2048)})
+            self.assertTrue(all(v['schedule'] == 'a8' and v['warp_specialized'] and v['output_dtype'] == 'bf16'
+                                for v in a8))
+            for call in (c for c in calls if c.kwargs.get('activations') == 'a8'):
+                twin = next(c for c in calls if c.args[1:4] == call.args[1:4] and 'activations' not in c.kwargs)
+                self.assertEqual({k: v for k, v in call.kwargs.items() if k != 'activations'}, twin.kwargs)
             self.assertTrue(all(c.kwargs.get('codebook') == 'fitq' for c in calls))
             self.assertFalse(any(c.kwargs.get(key) for c in calls
                                  for key in ('wire_input', 'compact_weights', 'row_addresses', 'decode_schedule')))
