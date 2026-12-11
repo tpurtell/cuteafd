@@ -3,7 +3,8 @@ use super::{resident, Qwen4Attention, Qwen4Config};
 use crate::{plan::{checkpoint::CheckpointTensor, Checkpoint}, serving_capacity::WeightArenaLayout};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
-use std::collections::HashMap;
+use crate::formats::{dense_trellis::TrellisSide, trellis_core::{CoreProjection, CoreWeightLayout}};
+use std::collections::{BTreeMap, HashMap};
 
 const PREFIX: &str = "model.language_model.";
 
@@ -75,8 +76,27 @@ pub fn ple_scale_dtype(checkpoint: &Checkpoint, p: &str) -> Result<Option<DType>
     }
 }
 
+/// The trellis keep-list of a Qwen4 MoE MC compact view (`k8-compact`, `k6-compact`; empty at
+/// every other view and for Flash Next): those projections' arena tensors are their trellis
+/// payload and H128 vectors instead of BF16 rows.
+pub fn compact_core(checkpoint: &Checkpoint, cfg: &Qwen4Config) -> Result<BTreeMap<String, CoreProjection>> {
+    use crate::plan::checkpoint::CoreView;
+    if cfg.architecture != super::config::Qwen4Architecture::Moe
+        || !matches!(checkpoint.core_view(), CoreView::K8Compact | CoreView::K6Compact) {
+        return Ok(BTreeMap::new());
+    }
+    let codebook = super::moe_fp8::Qwen4MoeFp8::mc_codebook(&checkpoint.config).map_err(anyhow::Error::msg)?;
+    super::core::compact_projections(cfg, checkpoint, codebook)
+}
+
+/// The resident layout of one whole compact keep-list projection.
+pub fn compact_weight(projection: &CoreProjection) -> Result<CoreWeightLayout> {
+    CoreWeightLayout::new(projection, TrellisSide::Output, 0, 1)
+}
+
 struct Requests<'a> {
     by_name: &'a HashMap<&'a str, &'a CheckpointTensor>,
+    core: &'a BTreeMap<String, CoreProjection>,
     tensors: Vec<(String, usize)>,
 }
 impl<'a> Requests<'a> {
@@ -117,6 +137,28 @@ impl<'a> Requests<'a> {
         }
         Ok(())
     }
+    /// A compact keep-list projection's trellis owners; false when `stem` is BF16 here.
+    fn trellis(&mut self, stem: &str) -> Result<bool> {
+        let Some(projection) = self.core.get(stem) else { return Ok(false) };
+        self.tensors.extend(compact_weight(projection)?.arena_tensors(stem)?);
+        Ok(true)
+    }
+    /// The LM head: a compact view's trellis, or the checkpoint's BF16 (or its E4M3 copy).
+    fn head(&mut self, cfg: &Qwen4Config, fp8: bool) -> Result<()> {
+        if self.trellis("lm_head")? {
+            ensure!(!fp8, "a compact view's trellis LM head has no FP8 copy");
+            return Ok(());
+        }
+        let head = self.tensor("lm_head.weight")?;
+        ensure!(head.meta.dtype == DType::Bf16 && head.meta.shape == [cfg.vocab_size, cfg.hidden],
+            "Qwen head must be BF16 [vocab, hidden]");
+        if fp8 {
+            ensure!(cfg.hidden % 128 == 0, "Qwen FP8 head needs whole 128-K blocks");
+            self.tensors.push(("lm_head.weight.fp8".into(), (cfg.vocab_size * cfg.hidden).max(256)));
+            self.tensors.push(("lm_head.weight.scales".into(), (cfg.vocab_size * (cfg.hidden / 128) * 4).max(256)));
+            Ok(())
+        } else { self.one("lm_head.weight".into(), false) }
+    }
     fn hc(&mut self, p: &str, inject: bool) -> Result<()> {
         self.one(format!("{p}.hc_norm.weight"), false)?;
         let mut down = vec![format!("{p}.input_mix_weight_down.weight")];
@@ -134,25 +176,47 @@ impl<'a> Requests<'a> {
                 let a = format!("{p}.linear_attn");
                 for n in ["conv1d.weight", "A_log", "dt_bias"] { self.one(format!("{a}.{n}"), true)?; }
                 self.one(format!("{a}.norm.weight"), false)?;
-                self.rows(["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"].map(|n|
-                    format!("{a}.{n}.weight")).to_vec(), 0, fp8)?;
-                self.rows(vec![format!("{a}.out_proj.weight")], 0, fp8)?;
+                // A compact layer: trellis qkv, z and out, and the BF16 b|a rows (`w_ba`).
+                if self.trellis(&format!("{a}.in_proj_qkv"))? {
+                    for n in ["in_proj_z", "out_proj"] {
+                        ensure!(self.trellis(&format!("{a}.{n}"))?, "{a}.{n}: a compact GDN layer is trellis whole");
+                    }
+                    self.rows(["in_proj_b", "in_proj_a"].map(|n| format!("{a}.{n}.weight")).to_vec(), 0, false)?;
+                } else {
+                    self.rows(["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"].map(|n|
+                        format!("{a}.{n}.weight")).to_vec(), 0, fp8)?;
+                    self.rows(vec![format!("{a}.out_proj.weight")], 0, fp8)?;
+                }
             }
             Qwen4Attention::Full => {
                 let a = format!("{p}.self_attn");
                 for n in ["q_norm", "k_norm", "indexer.q_layernorm", "indexer.k_layernorm"] {
                     self.one(format!("{a}.{n}.weight"), false)?;
                 }
-                self.rows(["q_proj", "k_proj", "v_proj", "indexer.index_qk_proj"].map(|n|
-                    format!("{a}.{n}.weight")).to_vec(), 0, fp8)?;
-                self.rows(vec![format!("{a}.o_proj.weight")], 0, fp8)?;
+                if self.trellis(&format!("{a}.q_proj"))? {
+                    for n in ["k_proj", "v_proj", "indexer.index_qk_proj", "o_proj"] {
+                        ensure!(self.trellis(&format!("{a}.{n}"))?, "{a}.{n}: a compact attention layer is trellis whole");
+                    }
+                } else {
+                    self.rows(["q_proj", "k_proj", "v_proj", "indexer.index_qk_proj"].map(|n|
+                        format!("{a}.{n}.weight")).to_vec(), 0, fp8)?;
+                    self.rows(vec![format!("{a}.o_proj.weight")], 0, fp8)?;
+                }
             }
         }
         self.one(format!("{p}.mlp.gate.weight"), false)?;
-        let shared = SharedGateUpLayout::new(cfg)?;
-        self.rows(["shared_expert.gate_proj", "shared_expert.up_proj", "shared_expert_gate"].map(|n|
-            format!("{p}.mlp.{n}.weight")).to_vec(), shared.padding_rows, false)?;
-        self.one(format!("{p}.mlp.shared_expert.down_proj.weight"), false)?;
+        if self.trellis(&format!("{p}.mlp.shared_expert.gate_proj"))? {
+            for n in ["up_proj", "down_proj"] {
+                ensure!(self.trellis(&format!("{p}.mlp.shared_expert.{n}"))?,
+                    "{p}.mlp.shared_expert.{n}: a compact shared expert is trellis whole");
+            }
+            self.one(format!("{p}.mlp.shared_expert_gate.weight"), false)?;
+        } else {
+            let shared = SharedGateUpLayout::new(cfg)?;
+            self.rows(["shared_expert.gate_proj", "shared_expert.up_proj", "shared_expert_gate"].map(|n|
+                format!("{p}.mlp.{n}.weight")).to_vec(), shared.padding_rows, false)?;
+            self.one(format!("{p}.mlp.shared_expert.down_proj.weight"), false)?;
+        }
         if ple {
             self.rows(["key_proj", "value_proj"].map(|n| format!("{p}.ple.{n}.weight")).to_vec(), 0, false)?;
             for n in ["norm_key", "norm_query", "norm_conv"] { self.one(format!("{p}.ple.{n}.weight"), false)?; }
@@ -182,27 +246,21 @@ impl CoordinatorArenaPlan {
     ) -> Result<Self> {
         let by_name: HashMap<&str, &CheckpointTensor> =
             checkpoint.tensors.iter().map(|t| (t.meta.name.as_str(), t)).collect();
-        let mut prefix = Requests { by_name: &by_name, tensors: Vec::new() };
-        let head = prefix.tensor("lm_head.weight")?;
-        ensure!(head.meta.dtype == DType::Bf16 && head.meta.shape == [cfg.vocab_size, cfg.hidden],
-            "Qwen head must be BF16 [vocab, hidden]");
-        if selected.fp8_head {
-            ensure!(cfg.hidden % 128 == 0, "Qwen FP8 head needs whole 128-K blocks");
-            prefix.tensors.push(("lm_head.weight.fp8".into(), (cfg.vocab_size * cfg.hidden).max(256)));
-            prefix.tensors.push(("lm_head.weight.scales".into(), (cfg.vocab_size * (cfg.hidden / 128) * 4).max(256)));
-        } else { prefix.one("lm_head.weight".into(), false)?; }
+        let core = compact_core(checkpoint, cfg)?;
+        let mut prefix = Requests { by_name: &by_name, core: &core, tensors: Vec::new() };
+        prefix.head(cfg, selected.fp8_head)?;
         prefix.hc(&format!("{PREFIX}hyper_connection_mixer"), false)?;
         if embedding_bytes > 0 { prefix.tensors.push(("embedding.table".into(), embedding_bytes)); }
         let mut layers = Vec::with_capacity(cfg.layers);
         for layer in 0..cfg.layers {
-            let mut req = Requests { by_name: &by_name, tensors: Vec::new() };
+            let mut req = Requests { by_name: &by_name, core: &core, tensors: Vec::new() };
             req.layer(cfg, &format!("{PREFIX}layers.{layer}"), cfg.attention[layer],
                 cfg.ple_layers.contains(&layer), selected.fp8_projections)?;
             layers.push(req.tensors);
         }
         let mtp = if mtp {
             ensure!(cfg.mtp_layers == 1, "Qwen arena requires one MTP layer");
-            let mut req = Requests { by_name: &by_name, tensors: Vec::new() };
+            let mut req = Requests { by_name: &by_name, core: &core, tensors: Vec::new() };
             req.layer(cfg, "mtp.layers.0", Qwen4Attention::Full, false, selected.fp8_projections)?;
             for name in ["pre_fc_norm_hidden", "pre_fc_norm_embedding", "fc_hidden", "fc_embedding"] {
                 req.one(format!("mtp.{name}.weight"), false)?;
@@ -244,18 +302,12 @@ pub fn coordinator_arenas(checkpoint: &Checkpoint, cfg: &Qwen4Config, owners: &[
         "invalid Qwen arena placement");
     let by_name: HashMap<&str, &CheckpointTensor> =
         checkpoint.tensors.iter().map(|t| (t.meta.name.as_str(), t)).collect();
+    let core = compact_core(checkpoint, cfg)?;
     let mut out = Vec::new();
     for rank in 0..ranks {
-        let mut requests = Requests { by_name: &by_name, tensors: Vec::new() };
+        let mut requests = Requests { by_name: &by_name, core: &core, tensors: Vec::new() };
         if rank == 0 {
-            let head = requests.tensor("lm_head.weight")?;
-            ensure!(head.meta.dtype == DType::Bf16 && head.meta.shape == [cfg.vocab_size, cfg.hidden],
-                "Qwen head must be BF16 [vocab, hidden]");
-            if selected.fp8_head {
-                ensure!(cfg.hidden % 128 == 0, "Qwen FP8 head needs whole 128-K blocks");
-                requests.tensors.push(("lm_head.weight.fp8".into(), (cfg.vocab_size * cfg.hidden).max(256)));
-                requests.tensors.push(("lm_head.weight.scales".into(), (cfg.vocab_size * (cfg.hidden / 128) * 4).max(256)));
-            } else { requests.one("lm_head.weight".into(), false)?; }
+            requests.head(cfg, selected.fp8_head)?;
             requests.hc(&format!("{PREFIX}hyper_connection_mixer"), false)?;
             if embedding_bytes > 0 { requests.tensors.push(("embedding.table".into(), embedding_bytes)); }
         }
@@ -269,7 +321,7 @@ pub fn coordinator_arenas(checkpoint: &Checkpoint, cfg: &Qwen4Config, owners: &[
     }
     if mtp {
         ensure!(cfg.mtp_layers == 1, "Qwen arena requires one MTP layer");
-        let mut requests = Requests { by_name: &by_name, tensors: Vec::new() };
+        let mut requests = Requests { by_name: &by_name, core: &core, tensors: Vec::new() };
         requests.layer(cfg, "mtp.layers.0", Qwen4Attention::Full, false, selected.fp8_projections)?;
         for name in ["pre_fc_norm_hidden", "pre_fc_norm_embedding", "fc_hidden", "fc_embedding"] {
             requests.one(format!("mtp.{name}.weight"), false)?;

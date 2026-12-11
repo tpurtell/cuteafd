@@ -22,6 +22,48 @@ pub(crate) const LIVE_BMS_CORE_PROGRAMS: usize = LIVE_CORE_PROGRAMS + EXPECTED_B
 pub(crate) const LIVE_BMS_RHT128_CORE_PROGRAMS: usize =
     LIVE_BMS_CORE_PROGRAMS + EXPECTED_RHT128_CORE_PROGRAMS;
 
+/// The MC compact-core (K8/K6 trellis) stage programs (#610): optional in every kit, present
+/// as a whole set (with their six decode live twins in a live kit) or not at all.
+pub(crate) const EXPECTED_COMPACT_CORE_PROGRAMS: usize = 7;
+pub(crate) const LIVE_COMPACT_CORE_PROGRAMS: usize = 6;
+pub(crate) const EXPECTED_COMPACT_CORE_NAMES: [&str; EXPECTED_COMPACT_CORE_PROGRAMS] = [
+    "qwen4moe_attn_gate",
+    "qwen4moe_attn_pack",
+    "qwen4moe_gdn_projected_m128",
+    "qwen4moe_gdn_projected_m4096",
+    "qwen4moe_gdn_projected_m64",
+    "qwen4moe_shared_act",
+    "qwen4moe_shared_gate",
+];
+const LIVE_COMPACT_CORE_NAMES: [&str; LIVE_COMPACT_CORE_PROGRAMS] = [
+    "qwen4moe_attn_gate_live",
+    "qwen4moe_attn_pack_live",
+    "qwen4moe_gdn_projected_m128_live",
+    "qwen4moe_gdn_projected_m64_live",
+    "qwen4moe_shared_act_live",
+    "qwen4moe_shared_gate_live",
+];
+
+fn compact_name(name: &str) -> bool {
+    let base = name.strip_suffix("_live").unwrap_or(name);
+    EXPECTED_COMPACT_CORE_NAMES.contains(&base)
+}
+
+/// `(live, bms, rht128)` of a kit's core program count, net of an optional compact set.
+fn classify_count(count: usize, compact: bool) -> Option<(bool, bool, bool)> {
+    let exact = count.checked_sub(if compact { EXPECTED_COMPACT_CORE_PROGRAMS } else { 0 });
+    let live = count.checked_sub(if compact { EXPECTED_COMPACT_CORE_PROGRAMS + LIVE_COMPACT_CORE_PROGRAMS } else { 0 });
+    match (exact, live) {
+        (Some(EXPECTED_CORE_PROGRAMS), _) => Some((false, false, false)),
+        (Some(n), _) if n == EXPECTED_CORE_PROGRAMS + EXPECTED_BMS_CORE_PROGRAMS => Some((false, true, false)),
+        (Some(EXPECTED_BMS_RHT128_CORE_PROGRAMS), _) => Some((false, true, true)),
+        (_, Some(LIVE_CORE_PROGRAMS)) => Some((true, false, false)),
+        (_, Some(LIVE_BMS_CORE_PROGRAMS)) => Some((true, true, false)),
+        (_, Some(LIVE_BMS_RHT128_CORE_PROGRAMS)) => Some((true, true, true)),
+        _ => None,
+    }
+}
+
 pub(crate) const EXPECTED_RHT128_CORE_NAMES: [&str; EXPECTED_RHT128_CORE_PROGRAMS] = [
     "qwen4moe_attn_post_kv_i4mr",
     "qwen4moe_sparse_gqa_kv_i4mr_m4096",
@@ -150,13 +192,19 @@ fn live_record(name: &str, row: &Value, record: &Value, manifest: &BTreeMap<Stri
 pub struct CorePrograms {
     programs: BTreeMap<String, (u64, u64)>,
     pub(super) live: bool,
+    /// The kit carries the MC compact-core stage programs.
+    compact: bool,
     object_digests: BTreeMap<String, String>,
     receipt_sha256: String,
 }
 
 impl CorePrograms {
     /// Verified coordinator core objects loaded for one rank. Routed objects are independently bound.
-    pub fn selected_names(&self, shape: &super::Shape) -> Result<BTreeSet<&str>> {
+    /// A compact core view (`compact`) adds the compact-core stage programs, which only it launches.
+    pub fn selected_names(&self, shape: &super::Shape, compact: bool) -> Result<BTreeSet<&str>> {
+        ensure!(!compact || self.compact, "the Qwen4 MoE program kit has no compact-core stage programs \
+            (qwen4moe_gdn_projected / attn_pack / attn_gate / shared_act / shared_gate); install a kit exported \
+            from a SparkInfer pin with the #610 stage programs or serve CORE_VIEW=original");
         ensure!(!shape.live_core || shape.graphs && self.live,
             "Qwen4 MoE live decode requires decode graphs and a sealed 78-entry (or 88/91-entry BMS) v3 coordinator core");
         let live = if shape.live_core {
@@ -170,6 +218,7 @@ impl CorePrograms {
         } else { BTreeSet::new() };
         Ok(self.programs.keys().map(String::as_str).filter(|name| {
             if name.ends_with("_live") { return live.contains(*name); }
+            if compact_name(name) { return compact; }
             let op = name.trim_start_matches("qwen4moe_");
             crate::families::qwen4::kv_record_operation_matches(op, shape.kv_format)
         }).collect())
@@ -205,14 +254,31 @@ impl CorePrograms {
             let cap = if name.ends_with("_m64") || name.contains("_bms_seal_kv_") { 64 } else { 4096 };
             programs.entry(name.to_owned()).or_insert((cap, 0));
         }
-        Self { programs, live: self.live, object_digests: self.object_digests.clone(), receipt_sha256: self.receipt_sha256.clone() }
+        Self { programs, live: self.live, compact: self.compact, object_digests: self.object_digests.clone(), receipt_sha256: self.receipt_sha256.clone() }
     }
 
     #[cfg(test)]
     pub(super) fn without_export(&self, name: &str) -> Self {
         let mut programs = self.programs.clone();
         programs.remove(name);
-        Self { programs, live: self.live, object_digests: self.object_digests.clone(), receipt_sha256: self.receipt_sha256.clone() }
+        Self { programs, live: self.live, compact: self.compact, object_digests: self.object_digests.clone(), receipt_sha256: self.receipt_sha256.clone() }
+    }
+
+    /// The kit with the MC compact-core stage programs (their scratch: the GDN layer's at
+    /// each capacity, the shared-expert gate/up join at 4096 rows).
+    #[cfg(test)]
+    pub(super) fn with_compact_exports(&self) -> Self {
+        let mut programs = self.programs.clone();
+        for name in EXPECTED_COMPACT_CORE_NAMES {
+            let entry = match name.strip_prefix("qwen4moe_gdn_projected_") {
+                Some(cap) => self.programs[&format!("qwen4moe_gdn_{cap}")],
+                None if name == "qwen4moe_shared_act" => (4096, 4096 * 2 * 512 * 2),
+                None => (4096, 0),
+            };
+            programs.insert(name.to_owned(), entry);
+        }
+        Self { programs, live: self.live, compact: true, object_digests: self.object_digests.clone(),
+            receipt_sha256: self.receipt_sha256.clone() }
     }
 
     #[cfg(test)]
@@ -273,16 +339,16 @@ impl CorePrograms {
     ) -> Result<Self> {
         let core_meta = kit["core"].as_object().context("coordinator kit missing core receipt metadata")?;
         let count = usize::try_from(core_meta.get("program_count").and_then(Value::as_u64).context("core program count")?)?;
-        let live = matches!(count, LIVE_CORE_PROGRAMS | LIVE_BMS_CORE_PROGRAMS | LIVE_BMS_RHT128_CORE_PROGRAMS);
-        let has_rht128 = matches!(count, EXPECTED_BMS_RHT128_CORE_PROGRAMS | LIVE_BMS_RHT128_CORE_PROGRAMS);
-        let has_bms = has_rht128
-            || count == EXPECTED_CORE_PROGRAMS + EXPECTED_BMS_CORE_PROGRAMS
-            || count == LIVE_BMS_CORE_PROGRAMS;
+        // The compact set is optional and named, so it is read from the sibling manifest.
+        let manifest_programs = manifest_value["programs"].as_array().context("PROGRAMS.json programs array")?;
+        let compact = manifest_programs.iter().any(|entry| entry["family"] == "qwen4moe"
+            && entry["name"].as_str().is_some_and(compact_name));
+        let classified = classify_count(count, compact);
         ensure!(
-            core_meta.get("receipt").and_then(Value::as_str) == Some("core/core-receipt.json")
-                && (count == EXPECTED_CORE_PROGRAMS || has_bms || live),
+            core_meta.get("receipt").and_then(Value::as_str) == Some("core/core-receipt.json") && classified.is_some(),
             "invalid coordinator core receipt metadata in kit.json"
         );
+        let (live, has_bms, has_rht128) = classified.context("core program count")?;
         let core_bytes =
             fs::read(kit_root.join("core/core-receipt.json")).context("missing core/core-receipt.json")?;
         let receipt_sha = format!("{:x}", Sha256::digest(&core_bytes));
@@ -317,7 +383,6 @@ impl CorePrograms {
             );
         }
 
-        let manifest_programs = manifest_value["programs"].as_array().context("PROGRAMS.json programs array")?;
         let mut core_in_manifest = BTreeMap::new();
         for entry in manifest_programs {
             if entry["family"] == "qwen4moe"
@@ -340,10 +405,14 @@ impl CorePrograms {
         if has_rht128 {
             expected_names.extend(EXPECTED_RHT128_CORE_NAMES.into_iter().map(str::to_owned));
         }
+        if compact {
+            expected_names.extend(EXPECTED_COMPACT_CORE_NAMES.into_iter().map(str::to_owned));
+        }
         if live {
             for layout in GqaRowServingLayout::ALL.iter().copied().filter(|layout| layout.bms_layout().is_none()) {
                 for rows in [64, 128] { expected_names.extend(live_names(layout, rows)); }
             }
+            if compact { expected_names.extend(LIVE_COMPACT_CORE_NAMES.into_iter().map(str::to_owned)); }
         }
         let rows = doc["programs"].as_array().context("core receipt programs array")?;
         ensure!(rows.len() == count, "incomplete union core receipt");
@@ -384,7 +453,7 @@ impl CorePrograms {
                     "{name}: duplicate coordinator object");
             }
         }
-        Ok(Self { programs, live, object_digests, receipt_sha256: receipt_sha })
+        Ok(Self { programs, live, compact, object_digests, receipt_sha256: receipt_sha })
     }
 
     /// The existing executor owns one general scratch and one independent index-top-k scratch per workspace.
@@ -396,6 +465,7 @@ impl CorePrograms {
         ple: bool,
         head: bool,
         mtp: bool,
+        compact: bool,
         kv_format: cuteafd_core::GqaRowServingLayout,
         prefill: bool,
     ) -> Result<(u64, u64)> {
@@ -432,6 +502,13 @@ impl CorePrograms {
         }
         if gdn {
             names.push(format!("gdn_m{program_rows}"));
+        }
+        // A compact view's layers launch the stage programs between their trellis projections;
+        // their scratch shares the same step scratch.
+        if compact {
+            names.extend(["shared_act".into(), "shared_gate".into()]);
+            if full { names.extend(["attn_pack".into(), "attn_gate".into()]); }
+            if gdn { names.push(format!("gdn_projected_m{program_rows}")); }
         }
         if ple {
             names.push("ple_fp8".into());
@@ -531,12 +608,12 @@ mod tests {
         shape.live_core = true;
         shape.decode_rows = 64;
         let missing = "qwen4moe_sparse_gqa_kv_fp8_m64_live";
-        assert!(core.selected_names(&shape)?.contains(missing));
+        assert!(core.selected_names(&shape, false)?.contains(missing));
         core.programs.remove(missing).context("selected live program in sealed role")?;
-        let err = core.selected_names(&shape).unwrap_err().to_string();
+        let err = core.selected_names(&shape, false).unwrap_err().to_string();
         assert!(err.contains(missing) && err.contains("capacity 64"), "{err}");
         shape.decode_rows = 128;
-        assert!(core.selected_names(&shape)?.contains("qwen4moe_sparse_gqa_kv_fp8_m128_live"));
+        assert!(core.selected_names(&shape, false)?.contains("qwen4moe_sparse_gqa_kv_fp8_m128_live"));
         Ok(())
     }
 

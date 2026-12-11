@@ -2793,6 +2793,45 @@ fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str) {
 /// The installed `exl3-qwen4moe-k45[-mul1]` / `-k46-fitq` RTX packages beside `manifest`
 /// (PROGRAMS.json): `rtx-tp1` (I512) and `rtx-tp2` (I256) BF16-input FP32-sum exports at every
 /// capacity, plus FITQ's `m<capacity>-a8` prefill siblings above the decode capacities.
+/// The dense_trellis_k6 row policies and their input/core/output programs for every whole
+/// projection of a Qwen4 MoE compact core (`core`, the view's keep-list): one per
+/// `(K, N, codebook, width)`, the LM head with F32 output. Merged into a test PROGRAMS.json
+/// beside the qwen4moe kit (#610).
+pub fn qwen4_moe_compact_programs(
+    core: &std::collections::BTreeMap<String, crate::formats::trellis_core::CoreProjection>) -> Value {
+    let mut policies = std::collections::BTreeMap::new();
+    let mut programs = Vec::new();
+    for (stem, projection) in core {
+        let [n, k] = projection.shape;
+        let bits = projection.bits;
+        let book = projection.codebook.native_name(bits);
+        let output = if stem == "lm_head" { "f32" } else { "bf16" };
+        let shape = format!("qwen4moe_k{k}_n{n}_{book}_b{bits}_{output}");
+        if policies.contains_key(&shape) { continue; }
+        let routes = [format!("input_{shape}"), format!("core_{shape}"), format!("output_{shape}")];
+        policies.insert(shape.clone(), json!({"shape":shape,"input_features":k,"output_features":n,
+            "sharded_side":1,"codebook":book,"bits":bits,"native_input":routes[0],"native_program":routes[1],
+            "output_program":routes[2]}));
+        let geometries = [json!({"features":k,"input_dtype":"bf16","max_rows":4096}),
+            json!({"abi_version":1,"input_features":k,"output_features":n,"bits":bits,"codebook":book,
+                "sharded_side":1,"rotation_count":1,"max_rows":4096,"split_k_blocks":8,
+                "splits":k.div_ceil(1024),"ctas_per_sm":4}),
+            json!({"features":n,"output_dtype":output,"max_rows":4096})];
+        let pointers = [vec!["input", "suh", "rotated", "input_block_scales"],
+            vec!["rotated_inputs", "payload", "input_block_scales", "partial", "output"],
+            vec!["input", "svh", "output"]];
+        for i in 0..3 {
+            programs.push(json!({"name":format!("dense_trellis_k6_{}", routes[i]),"capacity_rows":4096,
+                "geometry":geometries[i],
+                "pointers":pointers[i].iter().map(|name| json!({"name":name})).collect::<Vec<_>>(),
+                "scalars":vec![json!({"type":"int32"}); if i == 1 { 3 } else { 2 }],
+                "scratch_bytes_at_capacity":if i == 1 { json!({"partial":4096*k.div_ceil(1024)*n*4}) } else { json!({}) }}));
+        }
+    }
+    json!({"families":{"dense_trellis_k6":{"abi_version":1,
+        "row_policies":policies.into_values().collect::<Vec<_>>()}},"programs":programs})
+}
+
 pub fn install_qwen4_moe_exl3_rtx_package(manifest: &Path, codebook: &str) {
     let (package, bits) = match codebook {
         "fitq" => ("exl3-qwen4moe-k46-fitq", [4, 6]),
