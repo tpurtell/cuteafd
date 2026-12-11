@@ -463,6 +463,17 @@ def route_block(geometry: str, capacity: int, role: str) -> int:
     return 8
 
 
+def fitq_syav_route_block(geometry: str, capacity: int, role: str) -> int:
+    """Cooperative packed-route M block of a FITQ SyAv (t2/t3) export. Measured on SM120
+    (Qwen4 MoE coordinator, #619): 8-row blocks win at m256 (K2 239 vs 301 us, K3 286 vs
+    342 us) and 64-row blocks from m1024 up (m1024 K2 449 vs 647 us, K3 481 vs 778 us;
+    m4096 K2 1409 vs 2967 us, K3 1474 vs 3519 us). Decode capacities keep 8 rows."""
+    override = dict(item.split('=') for item in os.environ.get('CUTEAFD_EXL3_ROUTE_BLOCKS', '').split(',') if item)
+    if str(capacity) not in override and geometry == 'qwen4moe' and role == 'coordinator' and capacity >= 1024:
+        return 64
+    return route_block(geometry, capacity, role)
+
+
 def token_major_rotation(geometry: str, capacity: int, role: str) -> bool:
     """Token rotation only for surviving cooperative coordinator prefill."""
     return role == 'coordinator' and geometry == 'dsv4p' and capacity == 2048
@@ -1443,7 +1454,8 @@ def build(args: argparse.Namespace) -> None:
                 if tile is not None:
                     options['tile'] = tile
                 options['hidden'] = hidden
-                block = route_block(geometry, capacity, args.role)
+                block = (fitq_syav_route_block(geometry, capacity, args.role) if syav
+                         else route_block(geometry, capacity, args.role))
                 # Coordinator Kimi retains its independently qualified K2/K3 recipe; FITQ
                 # SyAv prefill stays cooperative (no WS SyAv decode yet).
                 ws = compact_ws or (not compact and len(args.bits) == 2 and not syav
