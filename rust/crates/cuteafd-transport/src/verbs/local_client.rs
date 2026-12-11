@@ -3,9 +3,25 @@
 use super::*;
 
 /// Hard upper bound on deferred quiesced RDMA sessions retained awaiting a
-/// post-drain `reset()`/`reset_drained()`. Prevents unbounded pinned-buffer/MR
-/// accumulation if a caller repeatedly quiesces without draining and resetting.
+/// post-drain `reset()`/`reset_drained()`.
+///
+/// Invariant: `quiesced.len() + live_sessions <= MAX_QUIESCED_SESSIONS`. Every
+/// session open (`bootstrap`/`post`) checks `quiesced.len() + live_sessions <
+/// MAX_QUIESCED_SESSIONS` before connecting, so quiescing all live sessions
+/// never exceeds `MAX_QUIESCED_SESSIONS`. As a defensive bound inside
+/// `quiesce()`, any overflow session is forgotten (`mem::forget`, never calling
+/// `cudaFreeHost` on the quiesce path) after recording a terminal health failure.
 const MAX_QUIESCED_SESSIONS: usize = 64;
+
+fn quiesced_budget_exceeded_reason(quiesced: usize, live: usize) -> Option<String> {
+    if quiesced + live >= MAX_QUIESCED_SESSIONS {
+        Some(format!(
+            "expert quiesced session backlog reached cap (quiesced={quiesced} + live={live} >= {MAX_QUIESCED_SESSIONS}); reset required before opening new sessions"
+        ))
+    } else {
+        None
+    }
+}
 
 enum QuiescedSession {
     /// Held only for its Drop side effect (releases pinned buffers/MRs on reset/Drop); never read.
@@ -153,11 +169,8 @@ impl LocalTp4Client {
     }
 
     fn ensure_quiesced_capacity(&self) -> Result<()> {
-        if self.quiesced.len() >= MAX_QUIESCED_SESSIONS {
-            let reason = format!(
-                "expert quiesced session backlog reached cap ({} >= {MAX_QUIESCED_SESSIONS}); reset required before opening new sessions",
-                self.quiesced.len()
-            );
+        let live = self.sessions.iter().filter(|s| s.is_some()).count();
+        if let Some(reason) = quiesced_budget_exceeded_reason(self.quiesced.len(), live) {
             crate::health::record_failure(reason.clone());
             anyhow::bail!("{reason}");
         }
@@ -173,9 +186,9 @@ impl LocalTp4Client {
     /// session first, and the waves that follow reuse these sessions.
     pub(crate) fn bootstrap(&mut self, shape: &crate::SparkSessionShape) -> Result<()> {
         // Keep quiesced sessions alive until GPU streams have drained (see reset()/reset_drained()).
-        self.ensure_quiesced_capacity()?;
         for rank in 0..self.peers.len() {
             if self.sessions[rank].is_none() {
+                self.ensure_quiesced_capacity()?;
                 self.drain_retired()?;
                 self.open_session(rank, shape, self.landing[rank], true)?;
             }
@@ -332,6 +345,7 @@ impl LocalTp4Client {
         for pending in &mut self.pending {
             pending.clear();
         }
+        let mut cap_exceeded = false;
         for rank in 0..self.sessions.len() {
             if let Some(session) = self.sessions[rank].take() {
                 if let Err(error) = session.endpoint.terminal_quiesce() {
@@ -358,10 +372,19 @@ impl LocalTp4Client {
                     }
                 }
                 if self.quiesced.len() >= MAX_QUIESCED_SESSIONS {
-                    crate::health::record_failure(format!(
-                        "expert quiesced session backlog exceeded cap ({} >= {MAX_QUIESCED_SESSIONS}); transport requires reset",
-                        self.quiesced.len()
-                    ));
+                    if !cap_exceeded {
+                        cap_exceeded = true;
+                        let reason = format!(
+                            "expert quiesced session backlog exceeded cap ({} >= {MAX_QUIESCED_SESSIONS}); transport requires reset",
+                            self.quiesced.len()
+                        );
+                        tracing::error!("{reason}");
+                        crate::health::record_failure(reason);
+                    }
+                    // Defensive bound: never call `cudaFreeHost` on the quiesce path
+                    // and never grow `self.quiesced` beyond `MAX_QUIESCED_SESSIONS`.
+                    std::mem::forget(session);
+                    continue;
                 }
                 self.quiesced.push(QuiescedSession::Native(session));
             }
@@ -878,6 +901,40 @@ mod tests {
         drop(listener);
         let request = crate::expert::test_request(1);
         let shape = crate::SparkSessionShape::from_request(&request)?;
+
+        // 1. Exact `quiesced + live < MAX_QUIESCED_SESSIONS` budget boundary guarantees
+        // quiescing all live sessions can never push `quiesced.len()` past the cap.
+        assert!(quiesced_budget_exceeded_reason(0, 0).is_none());
+        assert!(quiesced_budget_exceeded_reason(MAX_QUIESCED_SESSIONS - 1, 0).is_none());
+        assert!(quiesced_budget_exceeded_reason(MAX_QUIESCED_SESSIONS - 4, 3).is_none());
+        assert!(quiesced_budget_exceeded_reason(MAX_QUIESCED_SESSIONS - 4, 4)
+            .is_some_and(|r| r.contains("backlog reached cap")));
+        assert!(quiesced_budget_exceeded_reason(MAX_QUIESCED_SESSIONS, 0)
+            .is_some_and(|r| r.contains("backlog reached cap")));
+
+        // 2. Idempotent bootstrap() that opens zero missing sessions must NOT trigger
+        // the quiesced cap or poison the process-global health latch.
+        let noop_dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut noop = LocalTp4Client::new_ranks(
+            Vec::new(),
+            TcpTransportConfig { timing: false, timeout: Duration::from_millis(200), max_frame_bytes: 1 << 20 },
+            0,
+        );
+        for _ in 0..MAX_QUIESCED_SESSIONS {
+            noop.push_quiesced_guard_for_test(noop_dropped.clone());
+        }
+        let noop_res = noop.bootstrap(&shape);
+        if let Err(err) = &noop_res {
+            assert!(!format!("{err:#}").contains("backlog reached cap"),
+                "bootstrap opening zero sessions must not hit quiesced cap: {err:#}");
+        }
+        assert!(crate::health::failure_reason().is_none(),
+            "bootstrap opening zero sessions must not record sticky health failure");
+        noop.reset();
+        assert_eq!(noop_dropped.load(Ordering::SeqCst), MAX_QUIESCED_SESSIONS);
+
+        // 3. When a rank needs to open a new session at the cap, both bootstrap() and post()
+        // refuse before opening, record health failure, and retain quiesced sessions until reset().
         let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut client = LocalTp4Client::new_ranks(
             vec![peer],
