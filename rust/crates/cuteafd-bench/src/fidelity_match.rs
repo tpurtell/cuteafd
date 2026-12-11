@@ -22,6 +22,7 @@ pub const PUBLICATIONS: &[Publication] = &[
     Publication { root: "Qwen/Qwen3.8-Flash-Next", siblings: &["Qwen/Qwen3.8-Flash-Next", "Qwen/Qwen3.8-Flash-Next-FP8"], revision: dataset::QWEN_REVISION, config: dataset::QWEN_CONFIG },
     Publication { root: "Qwen/Qwen3.5-9B", siblings: &["Qwen/Qwen3.5-9B"], revision: dataset::QWEN35_9B_REVISION, config: dataset::QWEN35_9B_CONFIG },
     Publication { root: "Qwen/Qwen3.8-27B", siblings: &["Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B-FP8"], revision: dataset::QWEN38_27B_REVISION, config: dataset::QWEN38_27B_CONFIG },
+    Publication { root: dataset::QWEN4_MOE_ROOT, siblings: &[dataset::QWEN4_MOE_ROOT, "Qwen/Qwen4-35B-A3B-FP8"], revision: dataset::QWEN4_MOE_REVISION, config: dataset::QWEN4_MOE_CONFIG },
     Publication { root: "moonshotai/Kimi-K3", siblings: &["moonshotai/Kimi-K3"], revision: dataset::KIMI_K3_REVISION, config: dataset::KIMI_K3_CONFIG },
     Publication { root: "moonshotai/Kimi-K3.1-Pro", siblings: &["moonshotai/Kimi-K3.1-Pro"], revision: dataset::KIMI_K31_REVISION, config: dataset::KIMI_K31_CONFIG },
     Publication { root: "meta-models/Muse-Spark-Open-816B-A42B", siblings: &["meta-models/Muse-Spark-Open-816B-A42B"], revision: dataset::MUSE_SPARK_REVISION, config: dataset::MUSE_SPARK_CONFIG },
@@ -414,14 +415,19 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_moe_root_is_known_but_not_published() {
+    fn qwen4_moe_root_and_fp8_resolve_to_certified_bf16_publication() {
         let tmp = tempfile::tempdir().unwrap();
         for model in [dataset::QWEN4_MOE_ROOT, "Qwen/Qwen4-35B-A3B-FP8"] {
             assert_eq!(official_root(model), Some(dataset::QWEN4_MOE_ROOT));
-            assert!(official(model).is_none());
-            let error = resolve_in(model, None, tmp.path()).unwrap_err().to_string();
-            assert!(error.contains("no published fidelity dataset"), "{error}");
+            let published = official(model).unwrap();
+            assert_eq!((published.root,published.revision,published.config),
+                (dataset::QWEN4_MOE_ROOT,dataset::QWEN4_MOE_REVISION,dataset::QWEN4_MOE_CONFIG));
+            let resolved = resolve_in(model,None,tmp.path()).unwrap();
+            assert_eq!((resolved.reference_root.as_str(),resolved.revision.as_str(),resolved.config.as_str()),
+                (dataset::QWEN4_MOE_ROOT,dataset::QWEN4_MOE_REVISION,dataset::QWEN4_MOE_CONFIG));
         }
+        assert!(official("Qwen/Qwen4-35B-A3B-FP8-speculator").is_none());
+        assert!(resolve_in("Qwen/Qwen4-35B-A3B-FP8-speculator",None,tmp.path()).is_err());
     }
 
     #[test]

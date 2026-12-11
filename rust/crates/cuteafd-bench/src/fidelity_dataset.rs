@@ -24,6 +24,9 @@ pub const GLMF_CONFIG: &str = "glm5_flash-v2_20261005_bf16root";
 pub const QWEN_REVISION: &str = "3e0ccef6cff461baf39ba838627edd93cb687be4";
 pub const QWEN_CONFIG: &str = "qwen4-v2_20261005_fp8";
 pub const QWEN_MANIFEST_SHA256: &str = "0d544ab679c2ff78383b3915cc453df912f8c5cfe3ffaa4ac245fd75e370a33b";
+pub const QWEN4_MOE_REVISION: &str = "9b60ff33e1d232bf1570c1aad53e1d0b2fc4e007";
+pub const QWEN4_MOE_CONFIG: &str = "qwen4-35b-a3b-v2_20261211_own-text-bf16-f32";
+pub const QWEN4_MOE_MANIFEST_SHA256: &str = "6e429eb9fa64f4b6e658f1206fee570a40c0e355e479e167bee279e297ce9105";
 pub const V4FLASH_REVISION: &str = "de92b14a7dabecd4d5dd4f7c799920842a5c3834";
 pub const V4FLASH_CONFIG: &str = "deepseek_v4-v2_20261005_v4flash";
 pub const GLM_REVISION: &str = "581cdf3b5ee5a63dd5a7726b9d33ea16cf105b0d";
@@ -385,6 +388,7 @@ fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'st
         (FLASH_REVISION, FLASH_CONFIG) => Some(FLASH_MANIFEST_SHA256),
         (MIMO_PRO_REVISION, MIMO_PRO_CONFIG) => Some(MIMO_PRO_MANIFEST_SHA256),
         (QWEN_REVISION, QWEN_CONFIG) => Some(QWEN_MANIFEST_SHA256),
+        (QWEN4_MOE_REVISION, QWEN4_MOE_CONFIG) => Some(QWEN4_MOE_MANIFEST_SHA256),
         (QWEN35_9B_REVISION, QWEN35_9B_CONFIG) => Some(QWEN35_9B_MANIFEST_SHA256),
         (QWEN38_27B_REVISION, QWEN38_27B_CONFIG) => Some(QWEN38_27B_MANIFEST_SHA256),
         (STEP5_REVISION, STEP5_CONFIG) => Some(STEP5_MANIFEST_SHA256),
@@ -3196,24 +3200,49 @@ mod tests {
 
     #[test]
     fn qwen4_rejects_index_matching_corrupt_manifest_in_both_loaders() {
-        let cache = tempfile::tempdir().unwrap();
-        let publication = cache.path().join(REPOSITORY.replace('/', "--")).join(QWEN_REVISION);
-        let directory = publication.join(QWEN_CONFIG);
-        std::fs::create_dir_all(&directory).unwrap();
-        // A truncated manifest and an index that endorses its bytes must still fail the independent pin.
-        let truncated = b"{";
-        std::fs::write(directory.join("manifest.json"), truncated).unwrap();
-        let index = serde_json::json!({"schema": "cuteafd.fidelity.configs/1", "configs": [{
-            "name": QWEN_CONFIG, "path": format!("{QWEN_CONFIG}/manifest.json"), "sha256": digest(truncated)
-        }]});
-        std::fs::write(publication.join("configs.json"), serde_json::to_vec(&index).unwrap()).unwrap();
-
-        assert_eq!(pinned_manifest_sha256(REPOSITORY, QWEN_REVISION, QWEN_CONFIG), Some(QWEN_MANIFEST_SHA256));
-        let cached = load_cached(cache.path(), REPOSITORY, QWEN_REVISION, QWEN_CONFIG).unwrap_err();
-        let fetched = download(&ureq::Agent::new(), cache.path(), REPOSITORY, QWEN_REVISION, QWEN_CONFIG).unwrap_err();
-        for error in [cached, fetched] {
-            assert_eq!(error.to_string(), "pinned manifest checksum differs");
+        for (revision,config,manifest_sha) in [
+            (QWEN_REVISION,QWEN_CONFIG,QWEN_MANIFEST_SHA256),
+            (QWEN4_MOE_REVISION,QWEN4_MOE_CONFIG,QWEN4_MOE_MANIFEST_SHA256),
+        ] {
+            let cache = tempfile::tempdir().unwrap();
+            let publication = cache.path().join(REPOSITORY.replace('/', "--")).join(revision);
+            let directory = publication.join(config);
+            std::fs::create_dir_all(&directory).unwrap();
+            // A truncated manifest and an index that endorses its bytes must still fail the independent pin.
+            let truncated = b"{";
+            std::fs::write(directory.join("manifest.json"), truncated).unwrap();
+            let index = json!({"schema": "cuteafd.fidelity.configs/1", "configs": [{
+                "name": config, "path": format!("{config}/manifest.json"), "sha256": digest(truncated)
+            }]});
+            std::fs::write(publication.join("configs.json"), serde_json::to_vec(&index).unwrap()).unwrap();
+            assert_eq!(pinned_manifest_sha256(REPOSITORY, revision, config), Some(manifest_sha));
+            let cached = load_cached(cache.path(), REPOSITORY, revision, config).unwrap_err();
+            let fetched = download(&ureq::Agent::new(), cache.path(), REPOSITORY, revision, config).unwrap_err();
+            for error in [cached, fetched] {
+                assert_eq!(error.to_string(), "pinned manifest checksum differs");
+            }
         }
+    }
+
+    /// Optional existing immutable cache, like the generic published cache
+    /// walk. Never download or synthesize a target reference in this test.
+    #[test]
+    fn cached_qwen4_moe_publication_matches_certified_target() {
+        let Some(home) = std::env::var_os("HOME") else { return; };
+        let cache = PathBuf::from(home).join(".cache/cuteafd/fidelity");
+        let Some((reference,manifest_digest,dataset)) =
+            load_cached(&cache,REPOSITORY,QWEN4_MOE_REVISION,QWEN4_MOE_CONFIG).unwrap() else { return; };
+        assert_eq!(manifest_digest,QWEN4_MOE_MANIFEST_SHA256);
+        assert_eq!(reference.windows.len(),64);
+        assert_eq!(reference.windows.iter().map(|w| w.positions.len()).sum::<usize>(),32768);
+        assert_eq!(dataset["root_checkpoint"]["id"],QWEN4_MOE_ROOT);
+        assert_eq!(dataset["root_checkpoint"]["revision"],QWEN4_MOE_TARGET_ROOT_REVISION);
+        assert_eq!(dataset["scoring_source_revision"],QWEN4_MOE_SCORING_SOURCE_REVISION);
+        assert_eq!(dataset["target_root_revision"],QWEN4_MOE_TARGET_ROOT_REVISION);
+        assert_eq!(dataset["root_equivalence_sha256"],QWEN4_ROOT_EQUIVALENCE_SHA256.unwrap());
+        assert_eq!(dataset["qualification"],"reference");
+        assert!(recipe_deviation_note(&dataset).is_some());
+        eprintln!("loaded exact pinned {QWEN4_MOE_CONFIG} at {QWEN4_MOE_REVISION}: c93 target, c06 scoring, 64 windows");
     }
 
     #[test]
