@@ -167,7 +167,9 @@ VALID_G5A_FAULT_MODES: tuple[str, ...] = (
     G5A_MODE_DEDICATED_ENGRAM,
 )
 VALID_G5A_FAULT_MODE_ARGS: tuple[str, ...] = ("auto", *VALID_G5A_FAULT_MODES)
-G5A_MAX_POST_KILL_INFLIGHT_DRAIN_MS = 15000.0  # bounded post-kill drain (2.05s on Cell 1 vs 119.2s deadlock)
+# Provisional post-kill in-flight request drain bound (derived from Cell 1's 2.05s observed drain
+# vs the prior 119.2s deadlock); applies to both coupled and dedicated G5(a) fault modes.
+G5A_MAX_POST_KILL_INFLIGHT_DRAIN_MS = 15000.0
 # G5(a) sustained mid-burst workload parameters so target Spark death occurs strictly while
 # RemoteArena Engram RDMA READs (prefill look-ahead + decode) are actively in flight across the
 # remote SSH kill window (~2-6s), rather than after short prompts have already drained.
@@ -5109,10 +5111,10 @@ def evaluate_g5a_mid_burst_kill(
       requiring MoE requests to complete after an MoE rank died.
     """
     violations: list[str] = []
-    resolved_mode = str(fault_mode or receipt.get("fault_mode") or G5A_MODE_DEDICATED_ENGRAM)
+    resolved_mode = str(fault_mode or receipt.get("fault_mode") or "")
     if resolved_mode not in VALID_G5A_FAULT_MODES:
         violations.append(
-            f"invalid G5(a) fault_mode={resolved_mode!r}; expected one of {list(VALID_G5A_FAULT_MODES)}"
+            f"missing or invalid G5(a) fault_mode={resolved_mode!r}; expected one of {list(VALID_G5A_FAULT_MODES)}"
         )
 
     if not receipt.get("kill_executed"):
@@ -9064,7 +9066,7 @@ def run_g5_fault_stage(
                 "evaluation": evaluate_g5a_mid_burst_kill(
                     g5a_receipt,
                     max_drain_ms=float(g5a_cfg["max_drain_ms"]),
-                    fault_mode=str(g5a_cfg.get("fault_mode") or G5A_MODE_COUPLED_MOE_SPARK),
+                    fault_mode=str(g5a_cfg["fault_mode"]) if g5a_cfg.get("fault_mode") is not None else None,
                     max_post_kill_inflight_drain_ms=float(
                         g5a_cfg.get("max_post_kill_inflight_drain_ms", G5A_MAX_POST_KILL_INFLIGHT_DRAIN_MS)
                     ),

@@ -849,6 +849,7 @@ mod wait_tests {
             fn is_active(&self) -> bool { true }
             fn scratch_bytes_per_lane(&self) -> usize { 0 }
             fn cache(&self) -> &Arc<RowCache> { &self.cache }
+            fn fail_and_drain(&self, _reason: &str) {}
         }
 
         let dir = tempfile::tempdir()?;

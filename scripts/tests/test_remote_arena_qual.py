@@ -3119,6 +3119,7 @@ def test_g5a_mid_burst_kill_evaluation():
     assert parsed["log_drain_ms"] == 142.5
 
     good = {
+        "fault_mode": mod.G5A_MODE_DEDICATED_ENGRAM,
         "kill_executed": True,
         "drain_ms": parsed["log_drain_ms"],
         "hung_requests": 0,
@@ -3754,6 +3755,7 @@ def test_r3_f1_g5a_tracks_non_timeout_failures_and_bounded_hangs(tmp_path: Path)
 
     # Unit-level: evaluate_g5a_mid_burst_kill fails closed on failed_requests or hung_requests.
     base_good = {
+        "fault_mode": mod.G5A_MODE_DEDICATED_ENGRAM,
         "kill_executed": True,
         "drain_ms": 80.0,
         "hung_requests": 0,
@@ -3898,6 +3900,7 @@ def test_r3_f2_g5a_terminal_health_rejects_none_and_requires_explicit_signal(tmp
 
     # Unit-level: terminal_health_recorded=False MUST FAIL even if health_post_kill_unhealthy=True or status=None/503.
     base = {
+        "fault_mode": mod.G5A_MODE_DEDICATED_ENGRAM,
         "kill_executed": True,
         "drain_ms": 60.0,
         "hung_requests": 0,
@@ -7289,6 +7292,7 @@ def test_fix3_g5a_log_capture_before_teardown_health_503_body_and_internal_drain
     # Unit-level evaluate_g5a_mid_burst_kill: explicit coordinator_log_metric passes/fails cleanly against max_drain_ms;
     # informational_fault_span_ms alone (drain_ms=None) or heuristic drain_ms_source fails closed!
     base_eval_receipt = {
+        "fault_mode": mod.G5A_MODE_DEDICATED_ENGRAM,
         "kill_executed": True,
         "coordinator_logs_captured": True,
         "drain_ms": 45.0,
@@ -8050,6 +8054,7 @@ def test_ocr1855_g5a_fail_closed_zero_completions_and_pre_kill_ssh_latency(
 
     # 1. Unit-level F3: completed_requests == 0 with non-empty terminal_aborted_requests MUST FAIL CLOSED.
     zero_completed_receipt = {
+        "fault_mode": mod.G5A_MODE_DEDICATED_ENGRAM,
         "kill_executed": True,
         "coordinator_logs_captured": True,
         "drain_ms": 14.25,
@@ -8866,6 +8871,16 @@ def test_g5a_coupled_moe_spark_vs_dedicated_engram_modes_and_strict_gates(
         ("missing_drain", {**dedicated_good, "drain_ms": None, "drain_ms_source": "missing"}),
     ):
         assert mod.evaluate_g5a_mid_burst_kill(rec, max_drain_ms=500.0)["verdict"] == "FAIL", label
+
+    # Missing or unrecognized fault_mode MUST fail closed (never silently fall back).
+    for label, bad_mode_rec in (
+        ("missing_mode", {k: v for k, v in dedicated_good.items() if k != "fault_mode"}),
+        ("empty_mode", {**dedicated_good, "fault_mode": ""}),
+        ("invalid_mode", {**dedicated_good, "fault_mode": "unknown_mode"}),
+    ):
+        ev_bad = mod.evaluate_g5a_mid_burst_kill(bad_mode_rec, max_drain_ms=500.0)
+        assert ev_bad["verdict"] == "FAIL", label
+        assert any("missing or invalid G5(a) fault_mode" in v for v in ev_bad["violations"]), (label, ev_bad)
 
     # 4. End-to-end `run_g5_fault_stage` in coupled MoE+Engram mode mirroring live Cell 1 hardware:
     #    0 completed, local_failover=False, partial_prefix_exact on reference prompt, HTTP 503 on post-kill

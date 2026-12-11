@@ -471,7 +471,12 @@ impl<'a> V41Cache<'a> {
     /// engine when the serving scheduler exits due to a terminal Spark failure. Idempotent.
     pub(crate) fn fail_and_drain_remote_arena(&mut self, reason: &str) {
         if let Some(remote) = self.cache.host_engine_mut().and_then(HostCopyEngine::as_remote_mut) {
-            let _ = remote.fail_all_ranks(reason);
+            if !remote.fail_all_ranks(reason) {
+                tracing::warn!(
+                    reason,
+                    "RemoteArena terminal drain finished with DMA quiescence unproven on at least one rank"
+                );
+            }
         }
     }
     pub fn family<'r, 'w, C: DraftChain<'a>>(&'r self, requests: &'r mut Requests<'a>,

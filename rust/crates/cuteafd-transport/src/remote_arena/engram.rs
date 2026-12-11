@@ -749,11 +749,23 @@ impl<B: RemoteArenaBackend + 'static> RemoteEngramLayerReader<B> {
     /// same per-rank `Arc<Mutex<RemoteArenaEngine<B>>>` handles.
     pub fn fail_and_drain(&self, reason: &str) {
         self.any_terminal.store(true, Ordering::Release);
+        let mut unproven_engines = 0usize;
         for engine in self.decode_engines.iter().chain(self.prefill_engines.iter()) {
             let mut guard = engine.lock().unwrap_or_else(|p| p.into_inner());
             if !guard.is_terminal() {
                 let _ = guard.fail_and_drain(reason);
+                if !guard.is_drain_quiescent() {
+                    unproven_engines += 1;
+                }
             }
+        }
+        if unproven_engines > 0 {
+            tracing::warn!(
+                layer = self.layer,
+                unproven_engines,
+                reason,
+                "RemoteArena Engram terminal drain finished with DMA quiescence unproven on at least one engine"
+            );
         }
     }
 }

@@ -51,7 +51,7 @@ pub trait SparkEngramReader: Send + Sync + 'static {
     /// aborting/flushing pending RDMA ops, destroying QP sets, and emitting the structured
     /// `"RemoteArena terminal failure drain complete"` (`drain_ms=...`) telemetry.
     /// Idempotent when called more than once or across layers sharing the same per-rank engines.
-    fn fail_and_drain(&self, _reason: &str) {}
+    fn fail_and_drain(&self, reason: &str);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -536,6 +536,7 @@ mod tests {
             fn is_active(&self) -> bool { true }
             fn scratch_bytes_per_lane(&self) -> usize { 0 }
             fn cache(&self) -> &Arc<RowCache> { &self.cache }
+            fn fail_and_drain(&self, _reason: &str) {}
         }
 
         let dir = tempfile::tempdir()?;

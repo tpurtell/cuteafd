@@ -1436,11 +1436,11 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
     // abort cleanly and `"RemoteArena terminal failure drain complete"` (`drain_ms=...`) is
     // strictly emitted before clients observe terminal completion.
     let terminal_reason = match &result {
-        Err(error) => {
+        Err(error) => Some(cuteafd_transport::health::failure_reason().unwrap_or_else(|| {
             let reason = format!("scheduler stopped: {error:#}");
             cuteafd_transport::health::record_failure(reason.clone());
-            Some(reason)
-        }
+            reason
+        })),
         Ok(()) => cuteafd_transport::health::failure_reason(),
     };
     if let Some(reason) = terminal_reason.as_deref() {
