@@ -44,6 +44,7 @@ COPY_CHUNK_BYTES = 8 << 20
 RAM_CAP_BYTES = 16 << 30
 ALIGNMENT = 64
 HEADER_LIMIT = 64 << 20
+CANCEL_POLL_SECONDS = 0.05            # how often a cancellable take() looks at its cancel event
 ITEM_BYTES = {"BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1, "F8_E8M0": 1,
               "I16": 2, "U16": 2, "BF16": 2, "F16": 2, "I32": 4, "U32": 4, "F32": 4,
               "I64": 8, "U64": 8, "F64": 8}
@@ -144,10 +145,13 @@ class Extent:
 
 @dataclass(frozen=True)
 class ReadUnit:
-    """What one ``take`` loads into RAM: one layer's core, or one small group of experts."""
+    """What one ``take`` loads into RAM: one layer's core, one small group of experts, or (``native``)
+    a part of a native table too large for the core unit: written as it is and shown to the
+    adapter's ``gather``."""
     id: str
     extents: tuple[Extent, ...]
     layer: str = ""
+    native: bool = False
 
     @property
     def nbytes(self):
@@ -179,7 +183,8 @@ def split_unit(unit, max_bytes):
     parts.append(current)
     if len(parts) == 1:
         return [unit]
-    return [ReadUnit(f"{unit.id}/{index}", tuple(part), unit.layer) for index, part in enumerate(parts)]
+    return [ReadUnit(f"{unit.id}/{index}", tuple(part), unit.layer, unit.native)
+            for index, part in enumerate(parts)]
 
 
 def default_ram_window(plan):
@@ -551,10 +556,11 @@ class Prefetcher:
             self._stripe_seconds.append(time.monotonic() - started)
 
     # Consumer: local scratch -> one leased host buffer.
-    def take(self, unit_id):
+    def take(self, unit_id, *, cancel=None):
         """Block until the unit is staged, load it into RAM and delete its scratch file.
 
-        Raises the copier's error if the unit cannot arrive."""
+        Raises the copier's error if the unit cannot arrive. Returns None, taking nothing, once
+        ``cancel`` (an Event, polled while the unit is not yet staged) is set."""
         started = time.monotonic()
         with self._cv:
             if unit_id in self._taken or all(unit.id != unit_id for unit in self.plan):
@@ -564,7 +570,9 @@ class Prefetcher:
                     raise self._error
                 if self._stop:
                     raise RuntimeError("prefetcher is closed")
-                self._cv.wait()
+                if cancel is not None and cancel.is_set():
+                    return None
+                self._cv.wait(None if cancel is None else CANCEL_POLL_SECONDS)
             index = self._staged.pop(unit_id)
             self._taken.add(unit_id)
             waited = time.monotonic() - started

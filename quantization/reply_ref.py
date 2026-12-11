@@ -193,6 +193,11 @@ class ReplyRefPass:
             lease = self.prefetcher.take(plan[0].id)
             module = adapter.build(unit, lease.tensors, context)
             lease.release(after=calibrate.h2d_event(device))
+        for read in (read for read in plan[1:] if read.native):
+            lease = self.prefetcher.take(read.id)
+            adapter.gather(module, lease.tensors, context)
+            lease.release(after=calibrate.h2d_event(device))
+        plan = [*plan[:1], *(read for read in plan[1:] if not read.native)]
         for _ in adapter.stages(module, context):
             pass    # source forward to the routed input: nothing is captured or encoded
         spec = adapter.expert_groups(unit)

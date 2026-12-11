@@ -55,7 +55,7 @@ def run(root, snapshot, *, units=None, workers=1, codec=None, minimum=1024, prom
     plan = [unit for name in adapter.units() for unit in adapter.read_plan(name)]
     with source.open(plan, root / "prefetch") as prefetcher:
         # A unit's input boundary is deleted when it seals: keep each one just before that.
-        calibrate.CausalPass(adapter, prefetcher, journal, sink, codec=codec or encode.ForkCodec("mul1"),
+        calibrate.CausalPass(adapter, prefetcher, journal, [calibrate.Output(codec or encode.ForkCodec("mul1"), sink)],
                              contract=contract, profile=profiles.profile("gb10"), device="cpu", workers=workers,
                              witness=True, hooks=dict(hooks or {}, seal=lambda unit: keep())).run()
     keep()
@@ -155,7 +155,46 @@ def test_worker_count_and_a_repeat_give_the_same_bytes_through_head_and_mtp(snap
         assert record["hidden"].shape == (1, count - 1, tiny.WIDTH)
         assert record["position_ids"].tolist() == [list(range(1, count))]
     assert [record["hidden"].shape[1] for record in boundaries["layer-05"]] == [count - 1 for count in tiny.PROMPTS]
-    assert len(evidence["layer-05"]["route_rows"]) == tiny.EXPERTS and evidence["head"]["modules"].keys() == {"lm_head"}
+    assert len(evidence["layer-05"]["route_rows"]) == tiny.EXPERTS and evidence["head"]["modules"].keys() == {"mul1:lm_head"}
+
+
+def test_every_boundary_is_the_source_forward_whatever_the_outputs(snapshot, tmp_path, monkeypatch):
+    """Calibration runs on the original activations: a pass encoding MUL1, one encoding MCG (other
+    packed bytes) and the preflight's pass with no outputs (which accumulates no Hessian and encodes
+    nothing) hand on the same boundary after every unit, head and MTP layer included."""
+    stub_fork(monkeypatch)
+    _, mul1, encoded, boundaries = run(tmp_path / "mul1", snapshot, minimum=64)
+    _, other, other_evidence, other_boundaries = run(tmp_path / "mcg", snapshot, minimum=64,
+                                                     codec=encode.ForkCodec("mcg"))
+    assert mul1.packed.keys() == {key.replace(".mcg", ".mul1") for key in other.packed}
+    assert all(mul1.packed[key] != other.packed[key.replace(".mul1", ".mcg")] for key in mul1.packed
+               if key.endswith(".trellis"))
+    source = sourcing.SnapshotSource(snapshot)
+    adapter = glm5_flash.Adapter(source, tiny.prompts())
+
+    def refuse(*_):
+        raise AssertionError("the source pass accumulated a Hessian")
+
+    contract = type("Refusing", (), dict(host_class="gb10", min_expert_rows=1024, apply=lambda self, device: None,
+                                         accumulator=refuse, identity=lambda self: {}))()
+    journal = journaling.Journal(tmp_path / "none/journal", tmp_path / "none/output", dict(source=source.identity()), [])
+    plan = [unit for name in adapter.units() for unit in adapter.read_plan(name)]
+    with source.open(plan, tmp_path / "none/prefetch") as prefetcher:
+        calibrate.CausalPass(adapter, prefetcher, journal, (), contract=contract, profile=profiles.profile("gb10"),
+                             device="cpu", workers=2, witness=True).run()
+    alone = {unit: journal.evidence(unit) for unit in journal.sealed}
+    journal.close()
+    assert list(alone) == list(encoded) == adapter.units()
+    for unit in adapter.units():
+        assert alone[unit]["frontier"] == encoded[unit]["frontier"], unit
+        assert not alone[unit]["hessians"] and not alone[unit]["modules"]
+        # The two encoding passes share every Hessian and route selection (recovery rows included;
+        # the source pass asks for none, so its selection receipts differ).
+        for key in ("frontier", "hessians", "routes", "route_rows"):
+            assert other_evidence[unit].get(key) == encoded[unit].get(key), (unit, key)
+    for unit, records in boundaries.items():
+        for ours, theirs in zip(records, other_boundaries[unit], strict=True):
+            assert all(torch.equal(ours[key], theirs[key]) for key in ours)
 
 
 def probes():

@@ -1,0 +1,8 @@
+# Optional fast Gated DeltaNet kernels the vendor layer dispatches to on CUDA when they are installed
+# (Transformers' hub_kernels order: package, then the PyTorch reference): FLA's Triton kernels at the version
+# python/uv.lock pins. causal-conv1d has no wheel on PyPI; qwen4_moe_vendor.sh builds it from its pinned
+# sdist. Installed only with QWEN4_MOE_FAST_GDN=1: on c93e56b8 they move the held-out boundaries by 7.8e-5
+# NMSE after one GDN layer and 2.9e-4 at the head against the fp32 PyTorch reference, so the default overlay
+# calibrates on the reference (#627).
+fla-core==0.5.0 --hash=sha256:5c826ff32daf6b629658e3e4f6125d87cf8c32eea937e3be9ba85f51951d809a
+flash-linear-attention==0.5.0 --hash=sha256:92e64e989ed34355c1f838232597b2e39783ee0494ada3199b58e156aa1d8eb8

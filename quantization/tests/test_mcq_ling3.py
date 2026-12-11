@@ -17,8 +17,8 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import (calibrate, cli, encode, fork, grouped, journal as journaling, ling3_ops as ops, plain, preflight,
-                 profiles, source as sourcing, verify, writer)
+from mcq import (calibrate, cli, encode, fork, grouped, journal as journaling, ling3_ops as ops, naming, plain,
+                 preflight, profiles, source as sourcing, verify, writer)
 from mcq.adapters import _template, ling3, load
 import mcq_glm5_flash_tiny as glm_tiny
 import mcq_ling3_tiny as tiny
@@ -465,7 +465,7 @@ def run(root, snapshot, *, units=None, workers=1, minimum=64, adapter_class=ling
 
     plan = [unit for name in adapter.units() for unit in adapter.read_plan(name)]
     with source.open(plan, root / "prefetch") as prefetcher:
-        calibrate.CausalPass(adapter, prefetcher, journal, sink, codec=encode.ForkCodec("mul1"),
+        calibrate.CausalPass(adapter, prefetcher, journal, [calibrate.Output(encode.ForkCodec("mul1"), sink)],
                              contract=contract, profile=profiles.profile("gb10"), device="cpu", workers=workers,
                              witness=True, hooks=dict(seal=lambda unit: keep())).run()
     keep()
@@ -665,8 +665,14 @@ def test_adapter_keeps_the_template_contract_and_pins_what_it_executes(adapter, 
 
 # One complete plain package through the CLI, and the checks the real pilot makes on it.
 
+def package_name(snapshot):
+    """The one package a single-codebook MUL1 recipe writes under its ``output``."""
+    return naming.package_name(sourcing.SnapshotSource(snapshot).repo, "mul1", 4, mc=False)
+
+
 @pytest.fixture(scope="module")
 def reference(snapshot, tmp_path_factory):
+    """``(recipe, run root, package directory, the package's finalize result)``."""
     base = tmp_path_factory.mktemp("reference")
     root, output = base / "root", base / "output"
     recipe = cli.Recipe.load(tiny.write_recipe(base / "recipe.toml", snapshot, output))
@@ -674,7 +680,10 @@ def reference(snapshot, tmp_path_factory):
         tiny.prepare(root, patch.setattr)
         cli.preflight(recipe, root, device="cpu")
         result = cli.run(recipe, root, device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS)
-    return recipe, root, output, result
+    name = package_name(snapshot)
+    assert result["status"] == "complete" and list(result["packages"]) == [name]
+    assert result["packages"][name]["output"] == str(output / name)
+    return recipe, root, output / name, result["packages"][name]
 
 
 class Decode(glm_tiny.Codebook):
@@ -720,6 +729,7 @@ def test_the_package_keeps_every_native_byte_and_drops_the_routed_fp8_scales(ref
     monkeypatch.setattr(encode.fork, "codebook", Decode)
     report = cli.verify(recipe, root, device="cpu")
     assert report["status"] == "loader-pending" and report["package"]["kind"] == "plain"
+    assert json.loads((root / "packages" / output.name / "verification.json").read_text()) == report
     assert [row["module"] for row in report["golden_decode"]] == [P + "1.mlp.experts.0.gate_proj"]
     measured = {row["module"].rsplit(".", 1)[1] for row in report["heldout"]}
     assert measured == {"gate_proj", "up_proj", "down_proj"} and len(report["heldout"]) == 5 * 3
@@ -729,6 +739,7 @@ def test_the_package_keeps_every_native_byte_and_drops_the_routed_fp8_scales(ref
 @pytest.mark.parametrize("unit,groups,workers", [("layer-02", 1, 1), ("layer-05", 1, 2)])
 def test_kill_mid_layer_then_restart_is_byte_identical(reference, snapshot, tmp_path, unit, groups, workers):
     _, reference_root, reference_output, _ = reference
+    name = reference_output.name
     recipe = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output")
     command = [sys.executable, str(Path(tiny.__file__)), "--recipe", str(recipe), "--root", str(tmp_path / "root"),
                "--workers", str(workers)]
@@ -739,10 +750,11 @@ def test_kill_mid_layer_then_restart_is_byte_identical(reference, snapshot, tmp_
     frontier = json.loads((tmp_path / "root/journal/frontier.json").read_text())
     units = ling3.Adapter(sourcing.SnapshotSource(snapshot), []).units()
     assert frontier["units"] == units[:units.index(unit)]
-    assert not (tmp_path / "output/quantize_config.json").exists() and not (tmp_path / "root/run.json").exists()
+    assert not (tmp_path / "output" / name / "quantize_config.json").exists()
+    assert not (tmp_path / "root/run.json").exists()
     resumed = subprocess.run(command, capture_output=True, env=environment)
     assert resumed.returncode == 0, resumed.stderr.decode()
-    assert package_files(tmp_path / "output") == package_files(reference_output)
+    assert package_files(tmp_path / "output" / name) == package_files(reference_output)
     layers = lambda root: [json.loads(path.read_text()) | dict(evidence=None)
                            for path in sorted((root / "journal/layers").iterdir())]
     assert layers(tmp_path / "root") == layers(reference_root)
@@ -751,8 +763,8 @@ def test_kill_mid_layer_then_restart_is_byte_identical(reference, snapshot, tmp_
     # layers sealed before the kill and after it alike. The pass's default label is persisted nowhere:
     # not in the journal's layer manifests, events, frontier or metrics, nor in the package.
     default, ours = calibrate.CANDIDATE_GAMMA_CONTRACT.encode(), grouped.CANDIDATE_GAMMA_CONTRACT
-    for run_root, run_output in ((tmp_path / "root", tmp_path / "output"), (reference_root, reference_output)):
-        metrics = {path.stem: json.loads(path.read_text()) for path in (run_root / "journal/metrics").iterdir()}
+    for run_root, run_output in ((tmp_path / "root", tmp_path / "output" / name), (reference_root, reference_output)):
+        metrics = {path.stem: json.loads(path.read_text()) for path in (run_root / "journal/metrics" / name).iterdir()}
         routed = [f"layer-{index:02d}" for index in range(1, 6)]
         assert all(len(metrics[name]) == 3 * 32 for name in routed) and unit in routed
         assert {row["candidate_gamma_contract"] for name in routed for row in metrics[name]} == {ours}
@@ -769,10 +781,13 @@ def test_a_pilot_over_the_leading_layers_is_not_a_package_and_an_mc_recipe_is_re
     tiny.prepare(root, monkeypatch.setattr)
     cli.preflight(recipe, root, device="cpu")
     result = cli.run(recipe, root, device="cpu", layers=2, budgets=tiny.BUDGETS)
+    name = package_name(snapshot)
     assert result["status"] == "pilot" and result["units"] == ["embed", "layer-00", "layer-01"]
-    assert not (tmp_path / "output/config.json").exists()
+    assert list(result["packages"]) == [name]
+    assert not (tmp_path / "output" / name / "config.json").exists()
     audit = cli.audit(recipe, root, layers=2)
-    assert audit["kind"] == "plain" and audit["views"] == [] and set(audit["stacks"]) == {"native", "experts"}
+    assert audit["kind"] == "plain" and audit["views"] == []
+    assert list(audit["packages"]) == [name] and set(audit["packages"][name]["stacks"]) == {"native", "experts"}
     # A pilot-scoped preflight admits that pilot (and a shorter one), never a longer pass.
     scoped_recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "scoped.toml", snapshot, tmp_path / "scoped-output"))
     scoped = tmp_path / "scoped"

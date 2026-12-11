@@ -18,7 +18,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import cli, journal as journaling, plain, source as sourcing, verify, writer
+from mcq import cli, journal as journaling, naming, plain, source as sourcing, verify, writer
 from mcq.adapters import Module, glm5_flash
 import file_layout
 import mcq_glm5_flash_tiny as tiny
@@ -151,10 +151,13 @@ def dequantized(lease, name):
 
 
 def build(adapter, output, root, codebook):
-    """Write the whole package through the writer, as the causal pass does."""
+    """Write the whole package through the writer, as the causal pass does, into its named
+    directory under ``output``."""
     plan = writer.Plan(adapter, codebook)
-    journal = journaling.Journal(root / "journal", output, dict(test="plain"), plan.files)
-    sink = writer.Writer(journal, plan, adapter, codebook, provenance=dict(schema="test"))
+    name = naming.package_name(adapter.source.repo, codebook.name, 4, mc=False)
+    journal = journaling.Journal(root / "journal", output, dict(test="plain"),
+                                 [f"{name}/{filename}" for filename in plan.files])
+    sink = writer.Writer(journal, plan, adapter, codebook, directory=name, provenance=dict(schema="test"))
     groups = [group for unit in adapter.units() for group in adapter.read_plan(unit)]
     with adapter.source.open(groups, root / "prefetch") as prefetcher:
         for unit in adapter.units():
@@ -186,7 +189,8 @@ def made(tmp_path_factory):
     snapshot = write_snapshot(base / "hub/models--test--plain-tiny/snapshots/89abcdef0123456789abcdef0123456789abcdef")
     adapter = Adapter(sourcing.SnapshotSource(snapshot))
     plan, result = build(adapter, base / "output", base / "root", tiny.Codebook("mul1"))
-    return adapter, plan, result, base / "output"
+    assert result["output"] == str(base / "output" / "plain-tiny-MUL1-K4")
+    return adapter, plan, result, base / "output" / "plain-tiny-MUL1-K4"
 
 
 def copy(output, target):

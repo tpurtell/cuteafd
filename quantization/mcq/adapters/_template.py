@@ -28,9 +28,15 @@ is the smallest runnable one. Rules that every adapter keeps:
   group and never stored.
 - A lease's tensors are views of a buffer that is refilled after release: copy
   what you keep (``tensor.to(device, copy=True)``).
-- Each capture's rows are computed from the module as it stands, so later
-  captures see the serialized reconstruction of earlier ones. Keep the row
-  tensors, their order and their dtype stable: they are the numeric contract.
+- Each capture's rows are computed from the source module: calibration runs on
+  the original model's activations (``calibrate.ACTIVATIONS``), and nothing an
+  encode produces feeds back. Keep the row tensors, their order and their dtype
+  stable: they are the numeric contract.
+- A native table too large for the core lease (an n-gram embedding) goes in
+  ``native=True`` read units after the core unit; ``gather(module, tensors,
+  context)`` sees each one once. ``stored(name)`` (an ``adapters.Stored``) and
+  ``extras(unit)`` store a native tensor converted and add package tensors the
+  source lacks (its scale), when the package format asks for them.
 - Use the pinned fork's or the vendor's own arithmetic for the block. Do not
   re-derive attention or activation math here.
 - Per-unit intermediates go to ``context.scratch(name)`` (layer-local, on
@@ -110,8 +116,9 @@ class Adapter:
         raise NotImplementedError
 
     def read_plan(self, unit) -> list[sourcing.ReadUnit]:
-        """``[core unit, then one unit per expert group, in order]``. The core unit holds every
-        non-expert tensor the unit owns, in (file, offset) order; a tensor another unit already
+        """``[core unit, then any native units, then one unit per expert group, in order]``. The core unit holds every
+        non-expert tensor the unit owns except those of its native units (an oversized table, read in
+        ``native=True`` units so it never enters the core lease), in (file, offset) order; a tensor another unit already
         owns may be listed again when the arithmetic needs it (it is written once). An expert
         group is ``ExpertSpec.group_size`` whole experts; use ``Extent.rows`` to slice experts
         out of a stacked tensor."""
@@ -124,11 +131,10 @@ class Adapter:
         raise NotImplementedError
 
     def stages(self, module, context):
-        """Yield one ``calibrate.Capture`` per shared input, in causal order. The generator is
-        resumed only after the capture's modules are encoded and installed, so the code after a
-        ``yield`` already sees their serialized reconstruction."""
+        """Yield one ``calibrate.Capture`` per shared input, in causal order, with rows from the
+        source module."""
         raise NotImplementedError
-        yield calibrate.Capture(modules={}, rows=lambda: (), install=lambda name, restored: None)
+        yield calibrate.Capture(modules={}, rows=lambda: ())
 
     def expert_groups(self, unit) -> calibrate.ExpertSpec | None:
         """The routed layer's geometry, or None for a unit without routed experts. ``stages``

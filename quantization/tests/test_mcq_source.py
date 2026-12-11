@@ -202,6 +202,22 @@ def test_disk_window_bounds_the_look_ahead(snapshot, tmp_path):
         assert prefetcher.stats()["peak_disk_bytes"] <= prefetcher.disk_bytes
 
 
+def test_a_cancelled_take_of_an_unstaged_unit_returns_none_and_takes_nothing(snapshot, tmp_path):
+    root, _ = snapshot
+    source = src.SnapshotSource(root)
+    plan = plan_for(source)
+    with source.open(plan, tmp_path / "scratch") as prefetcher:
+        cancel = threading.Event()
+        threading.Timer(0.2, cancel.set).start()
+        started = time.monotonic()
+        # The disk window stages one layer: with nothing taken, a later unit never arrives.
+        assert prefetcher.take(plan[-1].id, cancel=cancel) is None
+        assert 0.2 <= time.monotonic() - started < 5
+        assert prefetcher.stats()["peak_ram_bytes"] == 0
+        prefetcher.take(plan[0].id).release()            # nothing was taken: the plan proceeds
+        prefetcher.take(plan[1].id).release()
+
+
 def test_ram_window_counts_active_leases_and_waits_for_the_h2d_event(snapshot, tmp_path):
     root, values = snapshot
     source = src.SnapshotSource(root)

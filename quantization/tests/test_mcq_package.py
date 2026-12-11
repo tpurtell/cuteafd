@@ -7,6 +7,7 @@ of the package byte-identical.
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -18,7 +19,7 @@ from safetensors import safe_open
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import cli, encode, journal as journaling, source as sourcing, verify, writer
+from mcq import calibrate, cli, encode, journal as journaling, naming, source as sourcing, verify, writer
 from mcq.adapters import Module, glm5_flash
 import file_layout
 import mc_package
@@ -26,6 +27,8 @@ import mcq_glm5_flash_tiny as tiny
 
 VIEW_FILES = mc_package.mc_manifest.FILES
 SIDECAR = mc_package.mc_manifest.REPLY_REF_FILE
+# The package a single-codebook MUL1 recipe writes under its ``output`` (``naming.package_name``).
+NAME = "glm5-flash-tiny-MUL1-K4-MC"
 
 
 @pytest.fixture(scope="module")
@@ -36,7 +39,7 @@ def snapshot(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def reference(snapshot, tmp_path_factory):
-    """A complete run: (recipe, root, output, result)."""
+    """A complete run: (recipe, root, the package directory, the package's finalize result)."""
     base = tmp_path_factory.mktemp("reference")
     root, output = base / "root", base / "output"
     recipe = cli.Recipe.load(tiny.write_recipe(base / "recipe.toml", snapshot, output))
@@ -44,12 +47,19 @@ def reference(snapshot, tmp_path_factory):
         tiny.prepare(root, patch.setattr)
         cli.preflight(recipe, root, device="cpu")
         result = cli.run(recipe, root, device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS)
-    return recipe, root, output, result
+    assert result["status"] == "complete" and result["output"] == str(output) and list(result["packages"]) == [NAME]
+    assert sorted(path.name for path in output.iterdir()) == [NAME]
+    return recipe, root, output / NAME, result["packages"][NAME]
 
 
 @pytest.fixture
 def stubs(monkeypatch, reference):
     tiny.prepare(reference[1], monkeypatch.setattr)
+
+
+def journal_files(plan, directory=NAME):
+    """A package's planned files as the journal names them: under the package directory."""
+    return [f"{directory}/{filename}" for filename in plan.files]
 
 
 def adapter_and_plan(snapshot, **bounds):
@@ -170,7 +180,8 @@ def test_metadata_matches_the_mul1_recipe_and_the_manifest_validates(reference, 
     assert file_layout.require_snapshot_layout(output)["stacks"] == [
         "experts", "k6-compact", "k8-compact", "native", "original"]
     # The same declarations the replaced GLM Flash MUL1 writer produced for this inventory.
-    provenance = json.loads((root / "run.json").read_text())["provenance"]
+    # Each package's provenance is the run's with its own codebook.
+    provenance = dict(json.loads((root / "run.json").read_text())["provenance"], codebook="mul1", expert_bits=4)
     source = json.loads((snapshot / "config.json").read_text())
     for view in plan.views:
         index, config, quantize, bits = VIEW_FILES[view]
@@ -182,7 +193,8 @@ def test_metadata_matches_the_mul1_recipe_and_the_manifest_validates(reference, 
         document = json.loads((output / index).read_text())
         assert document["weight_map"] == plan.weight_map(view)
         assert document["metadata"]["total_size"] == result["view_payload_bytes"][view]
-    assert provenance["recipe"]["codebook"] == "mul1" and provenance["contract"]["covariance"].startswith("fp32-products-k128")
+    assert provenance["recipe"]["codebooks"] == ["mul1"] and provenance["contract"]["covariance"].startswith("fp32-products-k128")
+    assert provenance["activations"] == provenance["recipe"]["activations"] == calibrate.ACTIVATIONS == "original"
     # MTP: BF16 core in original, packed core in the compact views, eh_proj native in all three.
     mtp = "model.language_model.layers.5."
     maps = {view: json.loads((output / VIEW_FILES[view][0]).read_text())["weight_map"] for view in plan.views}
@@ -225,7 +237,7 @@ def test_no_weight_byte_is_hashed_with_sha256(reference, snapshot, tmp_path, mon
     assert sorted(size for size in hashed if size > 1024 and size != sidecar) == sorted(
         (output / name).stat().st_size for name in metadata)
     # Worker count and the witness are orchestration: the package is the same.
-    assert package_files(tmp_path / "output") == package_files(output)
+    assert package_files(tmp_path / "output" / NAME) == package_files(output)
 
 
 @pytest.mark.parametrize("unit,groups,workers", [("layer-05", 1, 2)])
@@ -243,12 +255,12 @@ def test_kill_mid_layer_then_restart_through_the_writer_is_byte_identical(refere
     units = glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), []).units()
     assert frontier["units"] == units[:units.index(unit)]
     # The kill left the open layer's bytes past the committed lengths, and no package metadata.
-    experts = next(name for name in frontier["files"] if name.startswith("experts-"))
+    experts = next(name for name in frontier["files"] if name.startswith(f"{NAME}/experts-"))
     assert (tmp_path / "output" / experts).stat().st_size > frontier["files"][experts]
-    assert not (tmp_path / "output/cuteafd-mc.json").exists() and not (tmp_path / "root/run.json").exists()
+    assert not (tmp_path / "output" / NAME / "cuteafd-mc.json").exists() and not (tmp_path / "root/run.json").exists()
     resumed = subprocess.run(command, capture_output=True, env=environment)
     assert resumed.returncode == 0, resumed.stderr.decode()
-    assert package_files(tmp_path / "output") == package_files(reference_output)
+    assert package_files(tmp_path / "output" / NAME) == package_files(reference_output)
     layers = lambda root: [json.loads(path.read_text()) | dict(evidence=None)
                            for path in sorted((root / "journal/layers").iterdir())]
     assert layers(tmp_path / "root") == layers(reference_root)
@@ -258,8 +270,8 @@ def test_kill_mid_layer_then_restart_through_the_writer_is_byte_identical(refere
 
 def test_writer_refuses_bytes_outside_the_plan(reference, snapshot, tmp_path, stubs):
     adapter, plan = adapter_and_plan(snapshot)
-    journal = journaling.Journal(tmp_path / "journal", tmp_path / "output", dict(test=1), plan.files)
-    sink = writer.Writer(journal, plan, adapter, tiny.Codebook("mul1"), provenance={})
+    journal = journaling.Journal(tmp_path / "journal", tmp_path / "output", dict(test=1), journal_files(plan))
+    sink = writer.Writer(journal, plan, adapter, tiny.Codebook("mul1"), directory=NAME, provenance={})
     name = "model.language_model.layers.0.self_attn.q_proj"
     weight = torch.randn(256, 128).to(torch.bfloat16)
     good = {bits: tiny.quantize_projection(weight, dict(H=torch.eye(128), count=1), bits=bits, seed=0, sigma=0,
@@ -279,8 +291,8 @@ def test_writer_refuses_bytes_outside_the_plan(reference, snapshot, tmp_path, st
         sink.finalize()
     journal.close()
     with pytest.raises(ValueError, match="different file plan"):
-        writer.Writer(journaling.Journal(tmp_path / "j2", tmp_path / "o2", dict(test=1), plan.files[:-1]), plan,
-                      adapter, tiny.Codebook("mul1"), provenance={})
+        writer.Writer(journaling.Journal(tmp_path / "j2", tmp_path / "o2", dict(test=1), journal_files(plan)[:-1]),
+                      plan, adapter, tiny.Codebook("mul1"), directory=NAME, provenance={})
 
 
 class Fitq(tiny.Codebook):
@@ -314,10 +326,10 @@ def test_fitq_is_planned_from_the_registry_and_declared_as_the_mc_format_defines
     # The fork's FITQ plugin names its extra tensor without stating its geometry: the format defines it.
     Plugin = type("Plugin", (tiny.Codebook,), dict(extra_suffixes=("fitq_srow",), code=Fitq.code, marker=Fitq.marker))
     assert writer.packed_specs(Plugin("fitq"), module, 4) == writer.packed_specs(Fitq("fitq"), module, 4)
-    journal = journaling.Journal(tmp_path / "journal", tmp_path / "output", dict(test=1), plan.files)
-    sink = writer.Writer(journal, plan, adapter, Fitq("fitq"), provenance={})
-    # Metadata is built before the first byte; no weight file is written yet.
-    assert list((tmp_path / "output").iterdir()) == []
+    journal = journaling.Journal(tmp_path / "journal", tmp_path / "output", dict(test=1), journal_files(plan, "fitq"))
+    sink = writer.Writer(journal, plan, adapter, Fitq("fitq"), directory="fitq", provenance={})
+    # Metadata is built before the first byte; no weight file is written yet (only the package directory).
+    assert [path.relative_to(tmp_path / "output") for path in (tmp_path / "output").rglob("*")] == [Path("fitq")]
     journal.close()
     manifest = json.loads(sink._metadata[mc_package.mc_manifest.MANIFEST])
     assert manifest["required_features"] == ["exl3-codebook-fitq"] and "exl3_codebook" not in manifest
@@ -421,7 +433,9 @@ def test_verify_measures_heldout_bars_and_checks_the_package_on_all_four_views(r
     monkeypatch.setattr(encode.fork, "codebook", Decode)
     tool = planner(tmp_path / "cuteafd")
     report = cli.verify(recipe, root, device="cpu", planner=tool, plan_arguments=["--layout", "--rtx", "2"])
-    assert report["status"] == "passed" == json.loads((root / "verification.json").read_text())["status"]
+    assert report["status"] == "passed" == json.loads((root / "packages" / NAME / "verification.json").read_text())["status"]
+    assert not (root / "verification.json").exists()
+    assert (report["codebook"], report["repo"], report["output"]) == ("mul1", f"{naming.ORGANIZATION}/{NAME}", str(output))
     adapter, plan = adapter_and_plan(snapshot)
     measured = {(row["module"], row["bits"]) for row in report["heldout"]}
     core = {(m.name, bits) for m in plan.modules.values() if not m.expert for bits in m.bits}
@@ -496,6 +510,14 @@ def test_verify_fails_closed_on_changed_bytes(reference, snapshot, tmp_path, stu
     probe = glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), probes, units=adapter.preflight_units())
     with pytest.raises(ValueError, match="v_proj K8 held-out NMSE .* exceeds 0.0001"):
         verify.heldout(probe, plan, encode.ForkCodec("mul1"), changed, root, device="cpu")
+    # A package's own scratch: another package's verification scratch beside it is left alone.
+    other = root / "verify" / "other-package" / "prefetch"
+    other.mkdir(parents=True)
+    (other / "kept").write_bytes(b"")
+    assert verify.heldout(probe, plan, encode.ForkCodec("mul1"), output, root, device="cpu",
+                          scratch=root / "verify" / "this-package")
+    assert (other / "kept").exists() and not (root / "verify" / "this-package").exists()
+    shutil.rmtree(root / "verify")
     # The golden decode compares the plugin with the engine reference on real tiles.
     module = plan.modules["model.language_model.layers.0.self_attn.q_proj"]
     broken = Decode("mul1")
@@ -509,12 +531,12 @@ def test_verify_fails_closed_on_changed_bytes(reference, snapshot, tmp_path, stu
 def test_recipe_is_exactly_the_documented_fields(snapshot, tmp_path):
     path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output")
     recipe = cli.Recipe.load(path)
-    assert recipe.identity() == dict(adapter="glm5_flash", codebook="mul1", expert_bits=4, core_widths=[8, 6],
-                                     panel_revision=tiny.PANEL)
+    assert recipe.identity() == dict(adapter="glm5_flash", codebooks=["mul1"], expert_bits=4, core_widths=[8, 6],
+                                     panel_revision=tiny.PANEL, activations="original")
     assert recipe.contract().covariance == "fp32-products-k128-fp64-sum-fp32-storage-v1"
     text = path.read_text()
     for change, message in (('workers = 4\n' + text, "exactly these keys"),
-                            (text.replace('codebook = "mul1"\n', ""), "exactly these keys"),
+                            (text.replace('codebooks = ["mul1"]\n', ""), "exactly these keys"),
                             (text.replace("[8, 6]", "[8, 8]"), "invalid recipe field types"),
                             (text + "window_bytes = 1\n", "may pin"),
                             (text.replace('covariance = "fp32-products-k128-fp64-sum-fp32-storage-v1"\n', ""),
@@ -540,15 +562,16 @@ def test_run_needs_a_preflight_admission_and_the_same_identity(reference, snapsh
         cli.run(recipe, root, device="cpu", budgets=dict(tiny.BUDGETS, mem_available=(10 << 30) + (1 << 20)))
     with pytest.raises(OSError, match="cannot hold"):
         cli.run(recipe, root, device="cpu", budgets=dict(tiny.BUDGETS, disk_free=1 << 20))
-    assert not any(output.glob("*.safetensors"))
+    assert not any(output.rglob("*.safetensors"))
     # A pilot over the leading layers: sealed units, no package, held-out bars only.
     root = tmp_path / "pilot"
     audit = cli.audit(recipe, root, layers=2)
     assert audit["views"] == ["original", "k8-compact", "k6-compact"] and audit["working_set"]["disk"]["edge"] > 0
-    assert set(audit["stacks"]) == {"native", "original", "k8-compact", "k6-compact"}
+    assert list(audit["packages"]) == [NAME]
+    assert set(audit["packages"][NAME]["stacks"]) == {"native", "original", "k8-compact", "k6-compact"}
     result = cli.run(recipe, root, device="cpu", layers=2, witness=True, budgets=tiny.BUDGETS)
     assert result["status"] == "pilot" and result["units"] == ["embed", "layer-00", "layer-01"]
-    assert not (output / "cuteafd-mc.json").exists()
+    assert not (output / NAME / "cuteafd-mc.json").exists()
     evidence = json.loads((root / "journal/layers/00002.json").read_text())["evidence"]
     assert evidence["frontier"] and len(evidence["hessians"]) == 4 and len(evidence["modules"]) == 7
     report = cli.verify(recipe, root, device="cpu", layers=2)
@@ -566,7 +589,7 @@ def test_run_needs_a_preflight_admission_and_the_same_identity(reference, snapsh
 def test_command_line_reads_one_recipe_and_prints_one_json_result(reference, snapshot, tmp_path, stubs, capsys,
                                                                   monkeypatch):
     monkeypatch.setattr(encode.fork, "codebook", Decode)
-    recipe = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, reference[2])
+    recipe = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, reference[2].parent)
     cli.main(["audit", "--recipe", str(recipe), "--root", str(reference[1])])
     report = json.loads(capsys.readouterr().out)
     assert report["tensors"]["expert"] == 3 * 3 * tiny.EXPERTS and report["output_bytes"] == sum(

@@ -53,7 +53,8 @@ from .journal import atomic_json, canonical, fsync_directory, tensor_bytes
 from .source import ITEM_BYTES
 
 VIEW_BITS = {8: "k8-compact", 6: "k6-compact"}
-DTYPE_CODES = {"int16": "I16", "float16": "F16", "int32": "I32", "float32": "F32", "bfloat16": "BF16"}
+DTYPE_CODES = {"int16": "I16", "float16": "F16", "int32": "I32", "float32": "F32", "bfloat16": "BF16",
+               "float8_e4m3fn": "F8_E4M3"}
 ERROR_CSV = "per-module-errors.csv"
 MANIFEST = package.mc_manifest.MANIFEST
 PLAIN_INDEX, PLAIN_CONFIG, PLAIN_QUANTIZE = "model.safetensors.index.json", "config.json", "quantize_config.json"
@@ -89,6 +90,16 @@ def packed_specs(codebook, module, bits):
         raise ValueError(f"codebook {codebook.name} extra tensors repeat a packed tensor")
     specs.update(defined)
     return specs
+
+
+def adapter_stored(adapter):
+    """``name -> adapters.Stored | None``: how a native tensor is stored when not byte for byte."""
+    return getattr(adapter, "stored", lambda name: None)
+
+
+def adapter_extras(adapter):
+    """``unit -> {name: tensor}``: package tensors the source does not hold, written first in their unit."""
+    return getattr(adapter, "extras", lambda unit: {})
 
 
 def _nbytes(dtype, shape):
@@ -131,10 +142,22 @@ class Plan:
         else:
             self.views = ("original", *(VIEW_BITS[bits] for bits in sorted(widths, reverse=True)))
             self.upstream = VIEW_BITS[widths[0]]
-        entries, self.modules = [], {}
+        entries, self.modules, native = [], {}, []
         seen = set()
+        stored, extras = adapter_stored(adapter), adapter_extras(adapter)
         for unit in adapter.units():
-            for extent in adapter.read_plan(unit)[0].extents:
+            # Tensors the package holds that the source does not (a conversion's scale) come first.
+            for name, tensor in extras(unit).items():
+                if self.plain:
+                    raise ValueError(f"a plain package keeps the source tensors byte for byte: {name} is an extra")
+                if name in adapter.inventory or name in seen:
+                    raise ValueError(f"an extra package tensor repeats a source tensor: {name}")
+                seen.add(name)
+                dtype = DTYPE_CODES[str(tensor.dtype).removeprefix("torch.")]
+                entries.append(Entry("shared", name, dtype, tuple(tensor.shape), _nbytes(dtype, tensor.shape), unit))
+                native.append(name)
+            reads = adapter.read_plan(unit)
+            for extent in (extent for read in reads if read is reads[0] or read.native for extent in read.extents):
                 if extent.name in seen:
                     continue      # read again for its arithmetic; written once, by its first unit
                 seen.add(extent.name)
@@ -143,8 +166,17 @@ class Plan:
                     raise ValueError(f"routed expert in a core read unit: {extent.name}")
                 if role == "core" and self.plain:
                     raise ValueError(f"a plain package keeps every core tensor native: {extent.name} is core")
-                entries.append(Entry("original" if role == "core" else "shared", extent.name, extent.dtype,
-                                     tuple(extent.shape), extent.nbytes, unit))
+                kept = stored(extent.name)
+                if kept is not None and role != "native":
+                    raise ValueError(f"only a native tensor is stored converted: {extent.name}")
+                if kept is not None and self.plain:
+                    raise ValueError(f"a plain package keeps the source tensors byte for byte: {extent.name} "
+                                     "is stored converted")
+                dtype, shape = (extent.dtype, tuple(extent.shape)) if kept is None else (kept.dtype, tuple(kept.shape))
+                entries.append(Entry("original" if role == "core" else "shared", extent.name, dtype, shape,
+                                     _nbytes(dtype, shape), unit))
+                if role != "core":
+                    native.append(extent.name)
             for module in adapter.modules(unit):
                 if module.name in self.modules or (not module.expert and module.source not in seen):
                     raise ValueError(f"module is planned twice or its source is never read: {module.name}")
@@ -156,6 +188,8 @@ class Plan:
                     for suffix, (dtype, shape) in packed_specs(codebook, module, bits).items():
                         entries.append(Entry(kind, f"{module.name}.{suffix}", dtype, tuple(shape),
                                              _nbytes(dtype, shape), unit))
+        # Every native tensor the package shares across views: source tensors and extras.
+        self.native = frozenset(native)
         stacks = {}
         for entry in entries:
             stack = file_layout.tensor_stack(entry.name, shared=entry.kind == "shared", view=entry.kind)
@@ -266,17 +300,26 @@ def plain_metadata(document, codebook, *, bits, tensor_storage, retained, proven
 class Writer:
     """The causal pass's sink, and the package's metadata once every unit has sealed."""
 
-    def __init__(self, journal, plan, adapter, codebook, *, provenance, reply_ref=None):
-        """``reply_ref`` is ``(manifest entry, sidecar path)`` from the source pre-stage, or None."""
-        if journal.planned != plan.files:
+    def __init__(self, journal, plan, adapter, codebook, *, directory, provenance, reply_ref=None):
+        """One package of the pass, in ``directory`` under the journal's output. ``reply_ref`` is
+        ``(manifest entry, sidecar path)`` from the source pre-stage, or None."""
+        directory = Path(directory)
+        if directory.is_absolute() or len(directory.parts) != 1 or directory.name in ("", ".", ".."):
+            raise ValueError(f"a package directory is one plain name: {directory}")
+        self.directory = directory.name
+        mine = [self._file(filename) for filename in plan.files]
+        if [name for name in journal.planned if name.startswith(self.directory + "/")] != mine:
             raise ValueError("the journal was opened with a different file plan")
         source = adapter.source
         if not source.repo or not source.revision:
             raise ValueError("a package needs its pinned source repository and revision")
         self.journal, self.plan, self.adapter, self.codebook = journal, plan, adapter, codebook
+        self.output = journal.output / self.directory
+        self.output.mkdir(parents=True, exist_ok=True)
         self.provenance = json.loads(canonical(provenance))
-        self.metrics_dir = journal.root / "metrics"
-        self.metrics_dir.mkdir(exist_ok=True)
+        self._stored, self._extras, self._extras_done = adapter_stored(adapter), adapter_extras(adapter), set()
+        self.metrics_dir = journal.root / "metrics" / self.directory
+        self.metrics_dir.mkdir(parents=True, exist_ok=True)
         self._rows = {}
         if reply_ref is not None and plan.plain:
             raise ValueError("a plain package has no cuteafd-mc.json to carry a reply_ref sidecar")
@@ -284,11 +327,15 @@ class Writer:
         # Built now, from the plan alone: an unsupported codebook or feature stops before layer 0.
         self._metadata = self._build_metadata()
 
+    def _file(self, filename):
+        """The journal's name of one of this package's files."""
+        return f"{self.directory}/{filename}"
+
     # Sink.
     def _append(self, unit, entry, data):
         if entry.unit != unit:
             raise ValueError(f"{entry.name} belongs to {entry.unit}, not {unit}")
-        file = self.journal.file(entry.file)
+        file = self.journal.file(self._file(entry.file))
         if file.length == 0:
             file.append(self.plan.headers[entry.file])
         view = memoryview(data).cast("B")
@@ -298,11 +345,27 @@ class Writer:
         file.append(view)
 
     def original(self, unit, lease):
+        """The native tensors of one lease (the unit's core lease or a native one), in plan order;
+        the unit's extra tensors before its first lease."""
+        if unit not in self._extras_done:
+            self._extras_done.add(unit)
+            for name, tensor in self._extras(unit).items():
+                self._append(unit, self.plan.entries["shared", name], tensor_bytes(tensor))
         for extent in lease.unit.extents:
             role = self.adapter.role(extent.name)
             entry = self.plan.entries["original" if role == "core" else "shared", extent.name]
-            if entry.unit == unit:
+            if entry.unit != unit:
+                continue
+            kept = self._stored(extent.name)
+            if kept is None:
                 self._append(unit, entry, lease.raw(extent.name))
+                continue
+            converted = kept.convert(lease.tensors[extent.name])
+            if (DTYPE_CODES.get(str(converted.dtype).removeprefix("torch.")) != kept.dtype
+                    or tuple(converted.shape) != tuple(kept.shape)):
+                raise ValueError(f"{extent.name} converted to {converted.dtype}{list(converted.shape)}, "
+                                 f"planned {kept.dtype}{list(kept.shape)}")
+            self._append(unit, entry, tensor_bytes(converted))
 
     def _packed(self, unit, kind, name, bits, tensors):
         specs = packed_specs(self.codebook, self.plan.modules[name], bits)
@@ -338,9 +401,9 @@ class Writer:
     def seal(self, unit):
         """The pass's ``seal`` hook: every planned byte of the unit is in place, its metrics durable."""
         for filename, length in self.plan.unit_lengths.get(unit, {}).items():
-            if self.journal.file(filename).length != length:
-                raise ValueError(f"{unit} left {filename} at {self.journal.file(filename).length} bytes, "
-                                 f"planned {length}")
+            if self.journal.file(self._file(filename)).length != length:
+                raise ValueError(f"{unit} left {self._file(filename)} at "
+                                 f"{self.journal.file(self._file(filename)).length} bytes, planned {length}")
         atomic_json(self.metrics_dir / f"{unit}.json", self._rows.pop(unit, []))
 
     # Metadata.
@@ -356,7 +419,7 @@ class Writer:
         if self.adapter.complete and not modules:
             raise ValueError("a plain package quantizes routed experts, and none are planned")
         retained = {entry.name: dict(dtype=entry.dtype, shape=list(entry.shape))
-                    for entry in plan.entries.values() if entry.name in self.adapter.inventory}
+                    for entry in plan.entries.values() if entry.name in plan.native}
         return plain_metadata(
             self.adapter.document, self.codebook, bits=widths[0] if widths else None,
             tensor_storage={module.name: self._storage(module, module.bits[0]) for module in modules},
@@ -374,7 +437,7 @@ class Writer:
         expert_storage = {m.name: self._storage(m, m.bits[0]) for m in modules if m.expert}
         native = {entry.name: dict(dtype=entry.dtype, shape=list(entry.shape))
                   for (kind, _), entry in plan.entries.items()
-                  if kind == "shared" and entry.name in self.adapter.inventory}
+                  if kind == "shared" and entry.name in plan.native}
         multiplier = package.CODEBOOK_MULTIPLIERS.get(name)
         expert_bits = sorted({m.bits[0] for m in modules if m.expert})
         if len(expert_bits) > 1:
@@ -458,7 +521,8 @@ class Writer:
         journal, plan = self.journal, self.plan
         if not self.adapter.complete or journal.sealed != plan.units:
             raise ValueError("only a complete pass over every unit becomes a package")
-        if journal.committed() != plan.sizes:
+        committed = journal.committed()
+        if {filename: committed[self._file(filename)] for filename in plan.files} != plan.sizes:
             raise ValueError("committed file lengths differ from the plan")
         documents = dict(self._metadata)
         last = PLAIN_CONFIG if plan.plain else MANIFEST
@@ -476,18 +540,22 @@ class Writer:
             raise ValueError("a metadata file would replace a weight file")
         for filename, data in (*documents.items(), (last, discovery)):
             self._write(filename, data)
-        fsync_directory(journal.output)
+        for directory in sorted({(self.output / name).parent for name in documents} - {self.output}):
+            fsync_directory(directory)
+        fsync_directory(self.output)
         if plan.plain:
-            return dict(status="complete", output=str(journal.output), kind="plain", weight_files=len(plan.files),
+            return dict(status="complete", output=str(self.output), kind="plain", weight_files=len(plan.files),
                         weight_bytes=plan.total_bytes, payload_bytes=plan.payload(),
                         metadata_files=sorted([*documents, last]))
-        return dict(status="complete", output=str(journal.output), views=list(plan.views),
+        return dict(status="complete", output=str(self.output), views=list(plan.views),
                     weight_files=len(plan.files), weight_bytes=plan.total_bytes,
                     view_payload_bytes={view: plan.payload(view) for view in plan.views},
                     metadata_files=sorted([*documents, MANIFEST]))
 
     def _write(self, filename, data):
-        path = self.journal.output / filename
+        path = self.output / filename
+        if path.parent != self.output:          # an asset in a source subdirectory (tokenizer-compat/...)
+            path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(f".{path.name}.partial")
         with temporary.open("wb") as file:
             file.write(data)

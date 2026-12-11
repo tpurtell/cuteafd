@@ -27,6 +27,9 @@ VISION = dict(model_type="glm5_next_vision", depth=2, hidden_size=32, intermedia
               spatial_merge_size=2, temporal_patch_size=2, attention_bias=True, hidden_act="silu",
               rms_norm_eps=1e-5, swiglu_limit=10.0, attention_dropout=0.0, initializer_range=0.02)
 MULTIPLIERS = {"mcg": 0xCBAC1FED, "mul1": 0x83DCD12D}
+# The stand-in quantizer's rounding offset per codebook: each codebook's packed bytes differ.
+OFFSETS = {"mul1": 0.1, "mcg": -0.1, "fitq": 0.05}
+FITQ_CODES = {4: "fitq_t4", 6: "fitq_t6", 8: "fitq_plain8"}
 
 LAYERS, EXPERTS, WIDTH, VOCAB = 5, 32, 128, 64
 PROMPTS = [23, 9, 31, 17]
@@ -148,7 +151,9 @@ def prompts(counts=PROMPTS, seed=3):
 
 
 # A stand-in for the fork's quantizer in the EXL3 tensor geometry. The packed bytes depend on the
-# weight and on the raw Hessian, so a change in calibration rows, their order or count shows.
+# weight and on the raw Hessian, so a change in calibration rows, their order or count shows, and on
+# the codebook (``OFFSETS``). MCG and MUL1 store their multiplier; FITQ stores its width as its marker
+# and a per-row ``fitq_srow``, as the MC format defines them.
 
 def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook):
     w = weight.float().cpu()
@@ -156,7 +161,7 @@ def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook):
     stored, half = (outputs + 127) // 128 * 128, 2 ** (bits - 1)
     scale = (w.abs().amax(dim=1).clamp_min(1e-4) / (half - 1)).to(torch.float16)
     diagonal = raw["H"].diagonal().cpu()
-    offset = 0.1 * torch.tanh(diagonal / diagonal.mean())
+    offset = OFFSETS[codebook] * torch.tanh(diagonal / diagonal.mean())
     q = torch.round(w / scale.float()[:, None] + offset).clamp(-half, half - 1)
     codes = torch.zeros((stored, inputs), dtype=torch.uint8)
     codes[:outputs] = (q + half).to(torch.uint8)
@@ -166,8 +171,18 @@ def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook):
     svh = torch.zeros(stored, dtype=torch.float16)
     svh[:outputs] = scale
     packed = dict(trellis=trellis, suh=torch.ones(inputs, dtype=torch.float16), svh=svh)
-    packed[codebook] = torch.tensor(MULTIPLIERS[codebook], dtype=torch.uint32).view(torch.int32)
+    if codebook == "fitq":
+        packed["fitq"] = torch.tensor(bits, dtype=torch.int32)
+        packed["fitq_srow"] = torch.ones(stored, dtype=torch.float16)
+        packed["fitq_srow"][:outputs] = w.abs().mean(dim=1).to(torch.float16)
+    else:
+        packed[codebook] = torch.tensor(MULTIPLIERS[codebook], dtype=torch.uint32).view(torch.int32)
     return packed, {"hessian_weighted_relative_error": 1e-4 / bits}, {"hessian_rows": raw["count"]}
+
+
+def quantize_projections(items, *, bits, seed, sigma, device, codebook, max_batch):
+    return [quantize_projection(weight, raw, bits=bits, seed=seed, sigma=sigma, device=device, codebook=codebook)
+            for weight, raw in items]
 
 
 def reconstruct(packed, shape, *, device="cpu", dtype=torch.bfloat16, codebook="mul1"):
@@ -180,26 +195,30 @@ def reconstruct(packed, shape, *, device="cpu", dtype=torch.bfloat16, codebook="
 
 
 class Codebook:
-    """What the writer and the codec ask of a registry entry."""
+    """What the writer and the codec ask of a registry entry: MCG and MUL1 with their multiplier
+    marker, FITQ with its own code names, its width marker and its extra tensor."""
     extra_suffixes = ()
 
     def __init__(self, name):
         self.name = name
+        if name == "fitq" and not type(self).extra_suffixes:
+            self.extra_suffixes = ("fitq_srow",)
 
     def supports(self, bits):
         return bits in (4, 6, 8)
 
     def code(self, bits):
-        return self.name
+        return FITQ_CODES[bits] if self.name == "fitq" else self.name
 
     def marker(self, bits):
-        return self.name, MULTIPLIERS[self.name]
+        return (self.name, bits) if self.name == "fitq" else (self.name, MULTIPLIERS[self.name])
 
 
 def install(set_attribute=setattr):
     """Encode with the stand-in; every other fork module stays the pinned one."""
     real = fork.fork_module
-    stubs = {"utils.glm5_core": SimpleNamespace(quantize_projection=quantize_projection),
+    stubs = {"utils.glm5_core": SimpleNamespace(quantize_projection=quantize_projection,
+                                                quantize_projections=quantize_projections),
              "utils.kimi_k3_core_format": SimpleNamespace(reconstruct_core_projection=reconstruct)}
     set_attribute(fork, "fork_module", lambda name: stubs.get(name) or real(name))
     set_attribute(fork, "codebook", Codebook)
@@ -216,10 +235,14 @@ MANIFEST = dict(dataset=dict(repo_id="wrldsuksgo2mars/agentic-quant-panel-v3", r
                 components=dict(agentic=dict(count=len(PROMPTS), tokens=sum(PROMPTS))))
 
 
-def write_recipe(path, snapshot, output, *, codebook="mul1", minimum=64):
+def write_recipe(path, snapshot, output, *, codebook="mul1", codebooks=None, minimum=64):
+    # A codebook name, or a {codebook, expert_bits} table (TOML inline table) for another expert width.
+    codebooks = "[" + ", ".join(json.dumps(entry) if isinstance(entry, str) else
+                                f'{{codebook = "{entry["codebook"]}", expert_bits = {entry["expert_bits"]}}}'
+                                for entry in (codebooks or [codebook])) + "]"
     path.write_text(f"""adapter = "glm5_flash"
 source = "{snapshot}"
-codebook = "{codebook}"
+codebooks = {codebooks}
 expert_bits = 4
 core_widths = [8, 6]
 panel_revision = "{PANEL}"

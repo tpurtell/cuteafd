@@ -168,11 +168,11 @@ class _Workspace:
         self.outputs = bank(width)
         self._gate = self._gate_up = self._down = self._down_f32 = None
 
-    def activate(self, chunk, restored, limit):
-        if self._gate is not restored["gate_proj"]:
-            # One fused GEMM per chunk; a serialized reconstruction is widened once per expert.
-            self._gate_up = torch.cat((restored["gate_proj"], restored["up_proj"]), dim=0).float()
-            self._gate = restored["gate_proj"]
+    def activate(self, chunk, weights, limit):
+        if self._gate is not weights["gate_proj"]:
+            # One fused GEMM per chunk; the source weights are widened once per expert.
+            self._gate_up = torch.cat((weights["gate_proj"], weights["up_proj"]), dim=0).float()
+            self._gate = weights["gate_proj"]
         count = len(chunk)
         fused = self.fused[:count]
         torch.mm(chunk, self._gate_up.T, out=fused)
@@ -185,9 +185,9 @@ class _Workspace:
         torch.mul(gate, up, out=self.activated[:count])
         return self.activated[:count]
 
-    def down(self, restored):
-        if self._down is not restored["down_proj"]:
-            self._down_f32, self._down = restored["down_proj"].float(), restored["down_proj"]
+    def down(self, weights):
+        if self._down is not weights["down_proj"]:
+            self._down_f32, self._down = weights["down_proj"].float(), weights["down_proj"]
         return self._down_f32
 
 
@@ -210,26 +210,26 @@ class _Experts:
         return {part: sourcing.dequantized(tensors, self.name(expert, part) + ".weight", device=self.device)
                 for part in PARTS}
 
-    def capture(self, stage, chunk, restored, gamma, workspace):
+    def capture(self, stage, chunk, weights, gamma, workspace):
         if stage == 0:
             return chunk
         # The linear down output is route weighted. Its Hessian observations carry the same
         # weight, including the hypothetical candidate routes of low-row recovery.
-        activation = workspace.activate(chunk, restored, self.limit)
+        activation = workspace.activate(chunk, weights, self.limit)
         scaled = workspace.scaled[:len(chunk)]
         torch.mul(activation, gamma[:, None], out=scaled)
         return scaled
 
-    def down_input(self, chunk, restored, workspace):
-        return workspace.activate(chunk, restored, self.limit)
+    def down_input(self, chunk, weights, workspace):
+        return workspace.activate(chunk, weights, self.limit)
 
-    def down(self, activation, restored, workspace):
+    def down(self, activation, weights, workspace):
         out = workspace.outputs[:len(activation)]
-        torch.mm(activation, workspace.down(restored).T, out=out)
+        torch.mm(activation, workspace.down(weights).T, out=out)
         return out
 
-    def forward(self, chunk, restored, workspace):
-        return self.down(self.down_input(chunk, restored, workspace), restored, workspace)
+    def forward(self, chunk, weights, workspace):
+        return self.down(self.down_input(chunk, weights, workspace), weights, workspace)
 
 
 class Adapter:
