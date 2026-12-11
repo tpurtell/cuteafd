@@ -72,6 +72,9 @@ class Codec:
         error = float(((delta @ raw["H"]) * delta).sum() / ((w @ raw["H"]) * w).sum())
         return dict(q=q.cpu(), scale=scale.cpu()), dict(hessian_weighted_relative_error=error, count=raw["count"])
 
+    def encode_many(self, items, bits, device):
+        return [self.encode(weight, raw, bits, device) for weight, raw in items]
+
     def reconstruct(self, packed, shape, device):
         return (packed["q"].float() * packed["scale"][:, None]).to(device=device, dtype=torch.bfloat16)
 

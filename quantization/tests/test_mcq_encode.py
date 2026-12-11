@@ -44,10 +44,16 @@ def stub_fork(monkeypatch, errors=None):
             packed["fitq_srow"] = weight.float().abs().amax(dim=1).to(torch.float16)
         return packed, {"hessian_weighted_relative_error": (errors or {}).get(bits, 1e-5)}, {"rows": raw["count"]}
 
+    def quantize_projections(items, *, bits, seed, sigma, device, codebook, max_batch):
+        calls.append(("many", len(items), max_batch))
+        return [quantize_projection(weight, raw, bits=bits, seed=seed, sigma=sigma, device=device, codebook=codebook)
+                for weight, raw in items]
+
     def reconstruct_core_projection(packed, shape, *, device, dtype, codebook):
         return (packed["trellis"].float() / 8).to(dtype).reshape(shape)
 
-    modules = {"utils.glm5_core": SimpleNamespace(quantize_projection=quantize_projection),
+    modules = {"utils.glm5_core": SimpleNamespace(quantize_projection=quantize_projection,
+                                                  quantize_projections=quantize_projections),
                "utils.kimi_k3_core_format": SimpleNamespace(reconstruct_core_projection=reconstruct_core_projection)}
     monkeypatch.setattr(fork, "fork_module", lambda name: modules[name])
     monkeypatch.setattr(fork, "codebook", lambda name: SimpleNamespace(
@@ -248,6 +254,57 @@ def test_each_expert_is_fit_once_per_codebook_from_one_hessian_per_stage():
     for codebook, expert, count in found:
         by_expert.setdefault(expert, set()).add(count)
     assert len(found) == 3 * synthetic.EXPERTS and all(len(counts) == 1 for counts in by_expert.values())
+
+
+def test_fork_codec_encode_many_is_encode_in_order(monkeypatch):
+    calls = stub_fork(monkeypatch)
+    codec = encode.ForkCodec("mul1")
+    g = torch.Generator().manual_seed(3)
+    items = [(torch.randn(16, 32, generator=g), raw_hessian(32, seed)) for seed in range(3)]
+    many = codec.encode_many(items, 4, "cpu")
+    assert calls[0] == ("many", 3, encode.EXPERT_BATCH)
+    for (weight, raw), (packed, record) in zip(items, many, strict=True):
+        alone, alone_record = codec.encode(weight, raw, 4, "cpu")
+        assert packed.keys() == alone.keys() and all(same_bits(packed[key], alone[key]) for key in packed)
+        assert record == alone_record
+
+
+def test_a_group_is_encoded_stage_by_stage_like_one_expert_at_a_time():
+    """Each target encodes each stage of the whole group in one call; the bytes and records are those of
+    encoding every projection on its own, expert by expert."""
+    class Recording(synthetic.Codec):
+        def __init__(self, name, offset):
+            super().__init__(name, offset)
+            self.batches = []
+
+        def encode_many(self, items, bits, device):
+            self.batches.append((bits, [tuple(weight.shape) for weight, _ in items]))
+            return super().encode_many(items, bits, device)
+
+    bank, math, tensors, spec, _ = routed_layer()
+    contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
+    experts = list(range(synthetic.GROUP))
+    weights = {expert: math.weights(tensors, expert) for expert in experts}
+    buffers, workspace = encode.GatherBuffers.allocate(spec, "cpu"), math.workspace("cpu")
+    codecs = (Recording("alpha", 0.25), encode.ExpertTarget("beta-k6", Recording("beta", -0.2), bits=6))
+    fitted = encode.fit_group(bank, experts, weights, spec=spec, math=math, codecs=codecs, contract=contract,
+                              buffers=buffers, workspace=workspace, witness=True)
+    assert [expert for expert, _ in fitted] == experts
+    up, down = tuple(weights[0]["up"].shape), tuple(weights[0]["down"].shape)
+    assert codecs[0].batches == [(spec.bits, [up] * len(experts)), (spec.bits, [down] * len(experts))]
+    assert codecs[1].codec.batches == [(6, [up] * len(experts)), (6, [down] * len(experts))]
+    for expert, (packed, metrics, witnesses) in fitted:
+        alone = encode.fit_group(bank, [expert], {expert: weights[expert]}, spec=spec, math=math,
+                                 codecs=(synthetic.Codec("alpha", 0.25),
+                                         encode.ExpertTarget("beta-k6", synthetic.Codec("beta", -0.2), bits=6)),
+                                 contract=contract, buffers=buffers, workspace=workspace, witness=True)[0][1]
+        assert packed.keys() == alone[0].keys() == {"alpha", "beta-k6"}
+        for target in packed:
+            for part in ("up", "down"):
+                assert all(same_bits(packed[target][part][key], alone[0][target][part][key])
+                           for key in packed[target][part])
+                assert metrics[target][part] == alone[1][target][part]
+        assert witnesses == alone[2] and len(witnesses) == len(spec.stages)
 
 
 def test_expert_pool_surfaces_worker_and_commit_errors_and_releases_leases():
