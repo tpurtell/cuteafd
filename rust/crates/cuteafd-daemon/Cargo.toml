@@ -16,7 +16,7 @@ path = "src/main.rs"
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 # Test-only request-local fault hooks (#1817, src/shared/fault.rs) for WIP
 # hardware checks via CUTEAFD_WIP_CARGO_FEATURES; release builds refuse dev-*.
-dev-fault-hooks = []
+dev-fault-hooks = ["cuteafd-loader/dev-fault-hooks"]
 # Default-off V4.1 ENGRAM_PLACEMENT=auto Spark candidate enablement for WIP
 # RFC #425 G2-G6 hardware qualification (#570, Review #1714 (4)); release builds
 # refuse dev-* and default dev keeps ENGRAM_PLACEMENT=auto conservatively Local.

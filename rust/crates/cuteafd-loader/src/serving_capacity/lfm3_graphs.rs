@@ -69,7 +69,7 @@ pub struct Launch {
     pub prefill_rows: u64,
     pub decode_rows: usize,
     pub pool_tokens: Option<u64>,
-    pub peer_diagnostics: bool,
+    pub peer_host_hooks: bool,
 }
 
 pub struct Selection {
@@ -80,6 +80,26 @@ pub struct Selection {
 impl Selection {
     pub fn live(&self) -> bool {
         !self.live_programs.is_empty()
+    }
+
+    /// Auto retries below the calibrated context using the ordinary mode.
+    /// The caller rebuilds admission inputs that depend on the selection.
+    pub fn solve<T>(
+        self,
+        launch: &Launch,
+        mut solve: impl FnMut(&Self) -> Result<(u64, T)>,
+    ) -> Result<(Self, T)> {
+        let (pool, plan) = solve(&self)?;
+        if self.live() && pool < launch.context {
+            ensure!(
+                launch.requested != BucketsMode::On,
+                "LFM3 live decode requires a KV pool for the measured context"
+            );
+            let padded = padded(launch)?;
+            let (_, plan) = solve(&padded)?;
+            return Ok((padded, plan));
+        }
+        Ok((self, plan))
     }
 }
 
@@ -94,7 +114,7 @@ fn shape_reason(launch: &Launch) -> Option<BucketReason> {
         || launch.prefill_rows != PREFILL_ROWS
         || launch.decode_rows != DECODE_ROWS
         || launch.pool_tokens.is_some_and(|tokens| tokens > 0 && tokens < CONTEXT)
-        || launch.peer_diagnostics
+        || launch.peer_host_hooks
     {
         Some(BucketReason::UnsupportedShape)
     } else {
@@ -160,8 +180,8 @@ fn measured_programs(
     Ok((None, live))
 }
 
-pub fn select(launch: Launch, snapshot: &Path, manifest: &Value) -> Result<Selection> {
-    let (reason, mut live_programs) = match shape_reason(&launch) {
+pub fn select(launch: &Launch, snapshot: &Path, manifest: &Value) -> Result<Selection> {
+    let (reason, live_programs) = match shape_reason(launch) {
         Some(reason) => (Some(reason), Vec::new()),
         None if !measured_checkpoint(snapshot)? => (Some(BucketReason::CheckpointMismatch), Vec::new()),
         None => measured_programs(manifest, launch.formats)?,
@@ -182,7 +202,6 @@ pub fn select(launch: Launch, snapshot: &Path, manifest: &Value) -> Result<Selec
             return Ok(Selection { reserves, live_programs });
         }
         ensure!(launch.requested != BucketsMode::On, "LFM3 live decode requires the measured TP2 graph reserves");
-        live_programs.clear();
     }
     if let Some(reason) = reason {
         ensure!(
@@ -191,10 +210,14 @@ pub fn select(launch: Launch, snapshot: &Path, manifest: &Value) -> Result<Selec
             reason.detail()
         );
     }
+    padded(launch)
+}
+
+fn padded(launch: &Launch) -> Result<Selection> {
     let reserves = (0..launch.ranks)
         .map(|rank| policy(launch.ranks, rank, launch.decode_graphs))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(Selection { reserves, live_programs })
+    Ok(Selection { reserves, live_programs: Vec::new() })
 }
 
 #[cfg(test)]
@@ -211,8 +234,40 @@ mod tests {
             prefill_rows: PREFILL_ROWS,
             decode_rows: DECODE_ROWS,
             pool_tokens: None,
-            peer_diagnostics: false,
+            peer_host_hooks: false,
         }
+    }
+
+    #[test]
+    fn short_measured_pool_retries_auto_once_and_refuses_explicit_live() {
+        cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
+            for mode in [BucketsMode::Auto, BucketsMode::On] {
+                let launch = measured_launch(mode);
+                let live = Selection {
+                    reserves: (0..2)
+                        .map(|rank| graph_reserve::current_working_set(rank, live_working_set(rank)).unwrap())
+                        .collect(),
+                    live_programs: vec!["lfm3_tp2_ffn_live".into()],
+                };
+                let mut attempts = Vec::new();
+                let plan = live.solve(&launch, |candidate| {
+                    let reserve = candidate.reserves.iter().map(|rank| rank.bytes / MIB).collect::<Vec<_>>();
+                    attempts.push((candidate.live(), reserve));
+                    let pool = if candidate.live() { 32_768 } else { 65_536 };
+                    Ok((pool, pool))
+                });
+                assert_eq!(attempts[0], (true, vec![218, 214]));
+                if mode == BucketsMode::On {
+                    assert!(plan.err().expect("explicit live accepted a short pool").to_string().contains("measured context"));
+                    assert_eq!(attempts.len(), 1);
+                } else {
+                    let (chosen, pool) = plan.unwrap();
+                    assert!(!chosen.live());
+                    assert_eq!(pool, 65_536);
+                    assert_eq!(attempts, [(true, vec![218, 214]), (false, vec![130, 130])]);
+                }
+            }
+        });
     }
 
     #[test]
@@ -237,7 +292,7 @@ mod tests {
             let snapshot = Path::new("unmeasured");
             let manifest = Value::Null;
             let one_rank = Launch { ranks: 1, ..measured_launch(BucketsMode::Auto) };
-            let padded = select(one_rank, snapshot, &manifest).unwrap();
+            let padded = select(&one_rank, snapshot, &manifest).unwrap();
             assert!(!padded.live());
             assert_eq!(padded.reserves[0].bytes, 122 * MIB);
 
@@ -248,18 +303,18 @@ mod tests {
                 Launch { prefill_rows: 512, ..measured_launch(BucketsMode::Auto) },
                 Launch { decode_rows: 32, ..measured_launch(BucketsMode::Auto) },
                 Launch { pool_tokens: Some(32_768), ..measured_launch(BucketsMode::Auto) },
-                Launch { peer_diagnostics: true, ..measured_launch(BucketsMode::Auto) },
+                Launch { peer_host_hooks: true, ..measured_launch(BucketsMode::Auto) },
             ] {
                 assert!(shape_reason(&launch).is_some());
                 launch.requested = BucketsMode::On;
-                assert!(select(launch, snapshot, &manifest).is_err());
+                assert!(select(&launch, snapshot, &manifest).is_err());
             }
             let wrong_checkpoint = measured_launch(BucketsMode::Auto);
             assert!(shape_reason(&wrong_checkpoint).is_none());
-            let padded = select(wrong_checkpoint, snapshot, &manifest).unwrap();
+            let padded = select(&wrong_checkpoint, snapshot, &manifest).unwrap();
             assert!(!padded.live());
             assert_eq!(padded.reserves.iter().map(|rank| rank.bytes).collect::<Vec<_>>(), [130 * MIB; 2]);
-            assert!(select(measured_launch(BucketsMode::On), snapshot, &manifest).is_err());
+            assert!(select(&measured_launch(BucketsMode::On), snapshot, &manifest).is_err());
         });
     }
 

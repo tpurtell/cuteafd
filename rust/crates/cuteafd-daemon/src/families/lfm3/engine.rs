@@ -918,14 +918,16 @@ impl<'a> Engine<'a> {
                 .then(|| cuteafd_ffi::DecodeStepHeader::new(live_tokens, rows, false))
                 .transpose()?;
             // Uploads stay outside capture; every body reads the stable device tables.
-            for r in &self.ranks {
-                r.work.upload(&r.stream, tables, tokens)?;
-                if let Some(header) = &header {
-                    r.work.upload_header(&r.stream, header)?;
+            let live = header.as_ref().map(|_| live_tokens);
+            let _live = live_rows::upload_then_scope(live, || {
+                for r in &self.ranks {
+                    r.work.upload(&r.stream, tables, tokens)?;
+                    if let Some(header) = &header {
+                        r.work.upload_header(&r.stream, header)?;
+                    }
                 }
-            }
-            let live = header.map(|_| live_tokens);
-            let _live = live_rows::scope(live);
+                Ok(())
+            })?;
             let out = view(self.logits.buffer, 0, rows * 128000 * 4)?;
             let coverage = (&self.graph_coverage, mode, "decode_step");
             let Some(x) = self.exchange.as_ref() else {

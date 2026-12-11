@@ -5,10 +5,26 @@ use anyhow::{ensure, Context, Result};
 /// progress records and both ranks' frontier dumps on a timed-out wait. The launcher
 /// forwards every `CUTEAFD_DIAG_*` variable to the coordinator (`wip-cards --arm-env`).
 pub const PEER_WAIT_DIAGNOSTIC: &str = "CUTEAFD_DIAG_PEER_WAIT";
+pub const DROP_PEER_PUSH_FAULT: &str = "CUTEAFD_DIAG_FAULT_DROP_PEER_PUSH";
 
 /// Whether the peer-wait diagnostic is on in this process.
 pub fn peer_wait_diagnostics() -> bool {
     std::env::var(PEER_WAIT_DIAGNOSTIC).is_ok_and(|value| value == "1")
+}
+
+/// Whether a dev-feature build has armed the host-injected peer-push fault.
+pub fn drop_peer_push_fault_armed() -> bool {
+    drop_peer_push_fault_armed_with(|| std::env::var(DROP_PEER_PUSH_FAULT).ok())
+}
+
+fn drop_peer_push_fault_armed_with(read: impl FnOnce() -> Option<String>) -> bool {
+    cfg!(feature = "dev-fault-hooks")
+        && read().and_then(|value| value.parse::<u32>().ok()).is_some_and(|nth| nth > 0)
+}
+
+/// Host-side peer hooks make the ordinary TP2 graph path ineligible.
+pub fn peer_graph_host_hooks() -> bool {
+    peer_wait_diagnostics() || drop_peer_push_fault_armed()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +52,22 @@ impl PeerStorageLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn peer_push_fault_respects_the_dev_feature_and_positive_count() {
+        for value in [None, Some(""), Some("0"), Some("-1"), Some("invalid")] {
+            assert!(!drop_peer_push_fault_armed_with(|| value.map(str::to_owned)));
+        }
+        let read = std::cell::Cell::new(false);
+        assert_eq!(
+            drop_peer_push_fault_armed_with(|| {
+                read.set(true);
+                Some("2".to_owned())
+            }),
+            cfg!(feature = "dev-fault-hooks")
+        );
+        assert_eq!(read.get(), cfg!(feature = "dev-fault-hooks"));
+    }
+
     #[test]
     fn charges_flags_once_and_diagnostics_only_when_enabled() {
         let plain = PeerStorageLayout::new(8, 3, false).unwrap();
