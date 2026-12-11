@@ -1173,7 +1173,7 @@ const QWEN4_MOE_SCORING_SOURCE_REVISION: &str = "c06f0c19d9411aba77f8d5948f69ae8
 const QWEN4_MOE_TARGET_ROOT_REVISION: &str = "c93e56b88723044caa5fb44d752795e41f7a0cc8";
 // Fail closed until the actual, independently reviewed fresh proof is bound.
 // This is the canonical certificate hash, NOT an HF publication revision.
-const QWEN4_ROOT_EQUIVALENCE_SHA256: Option<&str> = None;
+const QWEN4_ROOT_EQUIVALENCE_SHA256: Option<&str> = Some("d67af92df15421f5be35568db0a43ed9302f62500f70d832525771f8450369cb");
 const QWEN4_ROOT_EQUIVALENCE_FIELDS: &[&str] = &[
     "scoring_source_revision", "target_root_revision", "root_equivalence_sha256", "root_equivalence",
 ];

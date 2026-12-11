@@ -544,7 +544,7 @@ def qwen_hosted_panel(panel):
 # Fail closed until the actual post-score certificate has been reviewed.
 QWEN_TARGET_ROOT_REVISION = "c93e56b88723044caa5fb44d752795e41f7a0cc8"
 QWEN_SCORER_COMMIT = "87e808c09d1a82525981555b92eba2595dc58d82"
-QWEN_ROOT_EQUIVALENCE_SHA256 = None
+QWEN_ROOT_EQUIVALENCE_SHA256 = "d67af92df15421f5be35568db0a43ed9302f62500f70d832525771f8450369cb"
 QWEN_ROOT_EQUIVALENCE_SCHEMA = "cuteafd.qwen4_moe.non-mtp-equivalence/1"
 QWEN_ROOT_EQUIVALENCE_COUNTS = {
     "total_tensors": 1466, "non_mtp_tensors": 1435,
