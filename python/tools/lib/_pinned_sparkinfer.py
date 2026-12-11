@@ -174,6 +174,20 @@ def require_routed_fitq_ws_a8(source: Path = SOURCE, revision: str = REVISION) -
         )
 
 
+def supports_routed_fitq_syav(source: Path = SOURCE) -> bool:
+    """True when the verified SparkInfer tree decodes FITQ SyAv t2/t3 routed-expert tiles
+    (#619; cooperative kernel only)."""
+    fitq = source / "b12x" / "gemm" / "trellis_linear" / "_fitq.py"
+    return fitq.is_file() and "def fitq_syav_windows_to_half2x4(" in fitq.read_text(encoding="utf-8")
+
+
+def require_routed_fitq_syav(source: Path = SOURCE, revision: str = REVISION) -> None:
+    if not supports_routed_fitq_syav(source):
+        raise ValueError(
+            f"EXL3 routed-expert FITQ SyAv (t2/t3) requires a newer SparkInfer pin (current revision {revision})"
+        )
+
+
 def require_routed_fitq(source: Path = SOURCE, revision: str = REVISION) -> None:
     if not supports_routed_fitq(source):
         raise ValueError(

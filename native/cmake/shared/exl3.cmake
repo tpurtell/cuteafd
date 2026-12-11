@@ -56,10 +56,12 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   if((CUTEAFD_EXL3_GEOMETRY STREQUAL "hy4f" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "hy4" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "ernie55f") AND NOT CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-mul1")
     message(FATAL_ERROR "EXL3 expert family ${entry} requires -mul1 (${CUTEAFD_EXL3_GEOMETRY} ships MUL1 only)")
   endif()
-  # MC-FITQ ships one t4/t6 package per geometry (GLM Flash, Qwen4 MoE), with no compact Spark storage.
+  # MC-FITQ ships one t4/t6 package per geometry (GLM Flash, Qwen4 MoE) and the Qwen4 MoE
+  # SyAv t2/t3 package (#619), with no compact Spark storage.
   if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq"
-     AND NOT entry STREQUAL "glmf:exl3-k46-fitq" AND NOT entry STREQUAL "qwen4moe:exl3-k46-fitq")
-    message(FATAL_ERROR "EXL3 expert family ${entry}: FITQ routed experts ship glmf:exl3-k46-fitq or qwen4moe:exl3-k46-fitq only")
+     AND NOT entry STREQUAL "glmf:exl3-k46-fitq" AND NOT entry STREQUAL "qwen4moe:exl3-k46-fitq"
+     AND NOT entry STREQUAL "qwen4moe:exl3-k23-fitq")
+    message(FATAL_ERROR "EXL3 expert family ${entry}: FITQ routed experts ship glmf:exl3-k46-fitq, qwen4moe:exl3-k46-fitq or qwen4moe:exl3-k23-fitq only")
   endif()
   set(CUTEAFD_EXL3_STAMP_SUFFIX "")
   set(CUTEAFD_EXL3_CODEBOOK_ARGS)
