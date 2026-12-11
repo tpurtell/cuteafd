@@ -35,7 +35,6 @@ const FP8_REVISION: &str = "364b3b03fed2477aa0953fe855a2c4c8c48ee3cc";
 const NVFP4_REVISION: &str = "bc246cc2848e17b37f377eda8fd825c5b3018d1f";
 /// wrldsuksgo2mars/Step-5-Preview-EXL3-K4-Core-K6, immutable published revision.
 const EXL3_REVISION: &str = "83d47a384eabc07ea6fcfaac4779b0e5f013ce89";
-const HQA_REVISION: &str = "61f9275e7f604cb11a5ae9a64a07ff1c600174b7";
 /// wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC, immutable published revision and cuteafd-mc.json SHA-256.
 const MC_REVISION: &str = "aedda90d25bd02bb6520bcaf88e06e6c9bc932c4";
 const MC_MANIFEST_SHA256: &str = "849bf2f08af90bcb68e26f2c8e6f0240ec4aaec284495a29d48e9b21429b04f1";
@@ -1367,7 +1366,7 @@ fn checkpoint_identity_parts(
         StepExperts::Exl3(tiers, codebook) => {
             tiers == &[4, 6]
                 && *codebook == cuteafd_loader::Exl3Codebook::Mcg
-                && ((matches!(revision, Some(EXL3_REVISION | HQA_REVISION))
+                && ((revision == Some(EXL3_REVISION)
                     && mode == CoreView::Original
                     && mc_manifest_sha256.is_none())
                     || (revision == Some(MC_REVISION)
@@ -2207,7 +2206,6 @@ mod tests {
         checkpoint_identity_parts(Some(FP8_REVISION), CoreView::Original, None, &native(ExpertFormat::Fp8Block128), true)?;
         checkpoint_identity_parts(Some(NVFP4_REVISION), CoreView::Original, None, &native(ExpertFormat::Nvfp4), false)?;
         checkpoint_identity_parts(Some(EXL3_REVISION), CoreView::Original, None, &exl3_k46(), false)?;
-        checkpoint_identity_parts(Some(HQA_REVISION), CoreView::Original, None, &exl3_k46(), false)?;
         // Published K4-MC checkpoint passes across all three stored canonical views when cuteafd-mc.json matches.
         for mode in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact] {
             checkpoint_identity_parts(Some(MC_REVISION), mode, Some(MC_MANIFEST_SHA256), &exl3_k46(), false)?;
@@ -2223,8 +2221,6 @@ mod tests {
             // Only the published revision and matching expert tiers qualify.
             (Some("0123456789abcdef0123456789abcdef01234567"), CoreView::Original, None, exl3_k46(), false),
             (Some(EXL3_REVISION), CoreView::Original, None, exl3_k46(), true),
-            (Some(HQA_REVISION), CoreView::Original, None, exl3_k46(), true),
-            (Some(HQA_REVISION), CoreView::Original, None, StepExperts::Exl3(vec![3, 4], cuteafd_loader::Exl3Codebook::Mcg), false),
             (Some(EXL3_REVISION), CoreView::Original, None, StepExperts::Exl3(vec![3, 4], cuteafd_loader::Exl3Codebook::Mcg), false),
             (Some(EXL3_REVISION), CoreView::Original, None, StepExperts::Exl3(vec![4, 6], cuteafd_loader::Exl3Codebook::Mul1), false),
             (Some(EXL3_REVISION), CoreView::K8Compact, None, exl3_k46(), false),
