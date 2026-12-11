@@ -3226,10 +3226,12 @@ def test_ergo_decode_rows_128_forwards_and_refuses_above_128(tmp_path, rtx):
 
 @pytest.mark.parametrize("keys,serve_flags,refusal", [
     # TJ #210: unset and auto draft with the pinned dSpark (FP8 pages by default).
-    ("", {"--draft-kv-cache": "fp8"}, None),
-    ("SPECULATOR=auto\n", {"--draft-kv-cache": "fp8"}, None),
+    # #598: the drafter body is FP8 unless SPECULATOR_FP8=off.
+    ("", {"--draft-kv-cache": "fp8", "--draft-fp8": "true"}, None),
+    ("SPECULATOR=auto\n", {"--draft-kv-cache": "fp8", "--draft-fp8": "true"}, None),
     ("SPECULATOR=off\nDRAFT_KV_CACHE=bf16\n", {}, None),
-    ("SPECULATOR=dspark\n", {"--draft-kv-cache": "fp8"}, None),
+    ("SPECULATOR=dspark\n", {"--draft-kv-cache": "fp8", "--draft-fp8": "true"}, None),
+    ("SPECULATOR=dspark\nSPECULATOR_FP8=auto\n", {"--draft-kv-cache": "fp8", "--draft-fp8": "true"}, None),
     ("SPECULATOR=dspark\nDRAFT_KV_CACHE=i8\nSPECULATOR_FP8=on\n",
      {"--draft-kv-cache": "i8", "--draft-fp8": "true"}, None),
     ("SPECULATOR=dspark\nDRAFT_KV_CACHE=bf16\nSPECULATOR_FP8=off\n", {"--draft-kv-cache": "bf16"}, None),

@@ -74,10 +74,11 @@ borrowing the target's own vocabulary head for draft logits. Draft K/V lives
 in pages of the shared KV pool at absolute positions, attended through the
 checkpoint's 32,768-token window; the exact prefix cache captures and restores
 those pages with each target snapshot. `DRAFT_KV_CACHE` picks the page format
-(`fp8` default, `bf16`, `i8`) and `SPECULATOR_FP8=on` selects FP8 drafter body
-projections (`auto`/`off`: checkpoint BF16). Launches refuse a layout whose
-drafter owners do not fit rather than serve without it, and a missing drafter
-checkpoint fails the launch with its download command.
+(`fp8` default, `bf16`, `i8`); the drafter body projections are FP8 by default
+(`SPECULATOR_FP8` unset, `auto` or `on`) and `SPECULATOR_FP8=off` keeps the
+checkpoint BF16 body. Launches refuse a layout whose drafter owners do not fit
+rather than serve without it, and a missing drafter checkpoint fails the launch
+with its download command.
 
 Measured on the min cards (1 RTX PRO 6000 + 6 Sparks, `CONCURRENCY=64`, 2026-12-10, outputs
 byte-identical with drafts on and off, strict lossless at 64 and 128 rows):
@@ -86,7 +87,11 @@ at C16; EXL3-K4-MC `k8-compact` 16.1 -> 21.0 at C1 (1.30x), 31.8 -> 38.0
 at C4, 67.7 -> 72.5 at C16. The drafter's weights and pages take about 40% of
 the min cards' KV pool (MXFP4 1.08M -> 0.65M tokens). On the max card the
 drafter's 6.5 GB on GPU1 leaves room for fewer onboarded expert layers (8 -> 3),
-so C1 gains 1.17x and 8K prefill loses about 6%.
+so C1 gains 1.17x and 8K prefill loses about 6%. These figures are for the BF16
+body. The FP8 body (2026-12-11, `k8-compact` min, three interleaved pairs with an
+A/A arm, strict lossless 10/10 in every launch) cuts the drafter from 6.47 to
+4.84 ms per C1 cycle with unchanged acceptance (0.48). It measured C1 21.9 vs 20.7
+tok/s, flat at C4/C16, and grows the KV pool 1.17M -> 1.23M tokens.
 
 ## Layouts and cards
 

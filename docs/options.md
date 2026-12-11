@@ -859,11 +859,11 @@ target's layers 1, 16, 31, 46 and 61. The whole drafter lives on the RTX that
 holds the vocabulary head (the TP1 RTX, or GPU1 of a head-split pair); its
 draft K/V pages join the target KV pool and the exact prefix cache keeps them
 with each snapshot. `DRAFT_KV_CACHE=fp8|bf16|i8` defaults to `fp8` (ignored
-with `SPECULATOR=off`). `SPECULATOR_FP8=auto|off` keeps the checkpoint BF16
-drafter body; `on` uses FP8 body projection weights (fc, Markov head and norms
-stay BF16). A layout whose drafter owners do not fit is refused, never served
-without the drafter, and a missing drafter checkpoint fails the launch with its
-download command.
+with `SPECULATOR=off`). The drafter body's projection weights are FP8 by
+default (`SPECULATOR_FP8` unset, `auto` or `on`; fc, Markov head and norms stay
+BF16); `SPECULATOR_FP8=off` keeps the checkpoint BF16 body. A layout whose
+drafter owners do not fit is refused, never served without the drafter, and a
+missing drafter checkpoint fails the launch with its download command.
 
 ### MiniMax Serving
 
@@ -1357,7 +1357,7 @@ The old `-HQA` checkpoints were withdrawn from Hugging Face. Historical results 
 | `SPECULATOR_MODEL_REVISION` | empty | 40–64 lowercase hex | Drafter revision. |
 | `SPECULATOR_DEPTH` | 3 for local Qwen/Step-5, else 1 | positive int | Native MTP draft depth. |
 | `DRAFT_LENGTH` | unset (follows `DRAFT_POLICY`) | positive int | Measurement override: verify a fixed number of draft tokens per step, min(value, the drafter's native block), further capped by the row budget at high concurrency. Overrides `DRAFT_POLICY`; acceptance history is still recorded. Every family and speculator (DFlash2, dSpark, MTP, Markov). Without a speculator it is ignored with one startup log; reports and cards say `no speculation`. |
-| `SPECULATOR_FP8` | `auto` | `auto`, `on`, `off` | GLM/Qwen/MiMo/Kimi drafter precision: unset, `auto` and `on` select single-copy FP8 body linear projection weights; `off` keeps BF16. Rust resolves the same MiMo precision for planning and serving, independent of checkpoint alias or core view. Kimi block DSpark supports TP1 and physical TP2 with native BF16 norms/Markov tensors; FP8 applies to content-paired K3.1 DSpark in every core view and layout. Kimi MLA includes QKV-A, Q-B, absorbed UK/UV and output; embeddings, norms, codebooks and prediction heads remain native. Independent of `DRAFT_KV_CACHE`. Inkling accepts `auto` or `off` only (checkpoint native). Ergo: `auto` and `off` keep the checkpoint BF16 dSpark body; `on` selects FP8 body projection weights (fc, Markov head and norms stay BF16). |
+| `SPECULATOR_FP8` | `auto` | `auto`, `on`, `off` | GLM/Qwen/MiMo/Kimi drafter precision: unset, `auto` and `on` select single-copy FP8 body linear projection weights; `off` keeps BF16. Rust resolves the same MiMo precision for planning and serving, independent of checkpoint alias or core view. Kimi block DSpark supports TP1 and physical TP2 with native BF16 norms/Markov tensors; FP8 applies to content-paired K3.1 DSpark in every core view and layout. Kimi MLA includes QKV-A, Q-B, absorbed UK/UV and output; embeddings, norms, codebooks and prediction heads remain native. Independent of `DRAFT_KV_CACHE`. Inkling accepts `auto` or `off` only (checkpoint native). Ergo: unset, `auto` and `on` select FP8 dSpark body projection weights (fc, Markov head and norms stay BF16); `off` keeps the checkpoint BF16 body. |
 | `DRAFT_POLICY` | `history` | `history`, `clamped`, `off` | How many drafted positions each request verifies. `history` keeps the leading drafts while the product of their calibrated per-position probabilities stays above 0.3. Both `history` and `clamped` share one scored neural explore row per round or lane. Choose the least recently judged position/score bin, then nearest the joint keep cut, then ticket order. Skip it if it would grow the padded verify shape into a bucket larger than eight rows; exact-row paths allow it within their verify budget. Token-only and copy tracks keep per-request exploration. `clamped` is `history` with each round's cut set to clamp(2 / (x + 1), 0.3, 0.45), where x is the round's non-row time per request over its per-row time, learned online per context band from the engine's own round times (0.3 until the band's line exists); see Optional performance levers. `off` verifies no drafts. See the score sources and verify-row budget below. |
 | `DRAFT_CONTEXT_SLOTS` | `max(20, drafts)` | positive int | GLM/MiMo drafter context slots. |
 | `DRAFT_SEQUENCES` | engine default | positive int | Maximum drafts in one batch. |

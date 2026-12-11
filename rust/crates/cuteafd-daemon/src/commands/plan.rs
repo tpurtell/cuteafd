@@ -660,9 +660,9 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
         resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.mla.label()), None, "", "")));
     }
     if family == "ergo" && args.draft_fp8.is_none() {
-        // SPECULATOR_FP8: auto and off keep the drafter's BF16 checkpoint body.
+        // SPECULATOR_FP8 (#598): unset, auto and on store the drafter body in FP8; off keeps BF16.
         args.draft_fp8 = match cfg.get("SPECULATOR_FP8").map(String::as_str) {
-            Some("on") => Some(true), Some("off") | Some("auto") | Some("") | None => Some(false),
+            Some("off") => Some(false), Some("on") | Some("auto") | Some("") | None => Some(true),
             _ => anyhow::bail!("SPECULATOR_FP8 must be auto, on or off"),
         };
     }
@@ -3267,6 +3267,28 @@ mod tests {
         assert_eq!(options(&args).unwrap().layout.unwrap().draft_kv_cache, GqaPlaneKvLayout::Bf16);
         args.draft_fp8 = Some(true);
         assert!(resolve_family_config(&mut args, "inkling2", &config).is_err());
+    }
+
+    /// #598: Ergo's dSpark body is FP8 for unset, `auto` and `on`; `off` keeps the
+    /// checkpoint BF16 body, an explicit `--draft-fp8` wins and other values refuse.
+    #[test]
+    fn ergo_draft_body_defaults_to_fp8_and_off_keeps_bf16() {
+        let config = |value: Option<&str>| value
+            .map(|value| [("SPECULATOR_FP8".to_string(), value.to_string())].into_iter().collect())
+            .unwrap_or_default();
+        for (value, fp8) in [(None, true), (Some(""), true), (Some("auto"), true), (Some("on"), true), (Some("off"), false)] {
+            let mut request = args(std::path::Path::new("/not-read"), 6, false);
+            resolve_settings(&mut request, "ergo", &config(value)).unwrap();
+            assert_eq!(request.draft_fp8, Some(fp8), "SPECULATOR_FP8={value:?}");
+        }
+        for explicit in [false, true] {
+            let mut request = args(std::path::Path::new("/not-read"), 6, false);
+            request.draft_fp8 = Some(explicit);
+            resolve_settings(&mut request, "ergo", &config(Some(if explicit { "off" } else { "on" }))).unwrap();
+            assert_eq!(request.draft_fp8, Some(explicit));
+        }
+        let mut request = args(std::path::Path::new("/not-read"), 6, false);
+        assert!(resolve_settings(&mut request, "ergo", &config(Some("bogus"))).is_err());
     }
 
     #[test]

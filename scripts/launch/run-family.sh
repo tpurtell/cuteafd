@@ -2706,10 +2706,10 @@ if [[ $serve != serve-dsv4 ]]; then
         *) release_die "Kimi SPECULATOR_FP8 must be auto, on or off" ;;
       esac
     elif [[ $family == ergo ]]; then
-      # auto/off keep the checkpoint BF16 drafter body; on drafts with FP8 body projections.
+      # Unset/auto/on draft with FP8 body projections (#598); off keeps the checkpoint BF16 body.
       case "$(get SPECULATOR_FP8 auto)" in
-        auto|off) ;;
-        on) family_args+=(--draft-fp8 true) ;;
+        auto|on) family_args+=(--draft-fp8 true) ;;
+        off) ;;
         *) release_die "Ergo SPECULATOR_FP8 must be auto, on or off" ;;
       esac
     elif [[ $family == glm5 || $family == glm5_flash ]]; then
