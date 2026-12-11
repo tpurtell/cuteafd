@@ -428,22 +428,27 @@ impl Manifest {
                         && self.activations.as_deref() != Some("a8"),
                     "EXL3 fc2_dtype=bf16 requires ungated packed A16 MCG/MUL1 export"
                 );
-                if !self.buffers.is_empty() {
-                    let fc2 = self.buffers.get("fc2")
-                        .context("EXL3 fc2_dtype=bf16 manifest lacks fc2 buffer")?;
-                    let owner = self.buffers.get("rotation_gate")
-                        .context("EXL3 fc2_dtype=bf16 manifest lacks rotation_gate owner")?;
-                    ensure!(
-                        fc2.dtype == "torch.bfloat16"
-                            && fc2.allocation == "rotation_gate"
-                            && !fc2.zero_on_create
-                            && owner.dtype == "torch.float16"
-                            && owner.allocation == "rotation_gate"
-                            && !owner.zero_on_create
-                            && fc2.bytes <= owner.bytes,
-                        "EXL3 fc2_dtype=bf16 requires BF16 fc2 aliasing direct FP16 rotation_gate owner"
-                    );
-                }
+                let fc2 = self.buffers.get("fc2")
+                    .context("EXL3 fc2_dtype=bf16 manifest lacks fc2 buffer")?;
+                let owner = self.buffers.get("rotation_gate")
+                    .context("EXL3 fc2_dtype=bf16 manifest lacks rotation_gate owner")?;
+                let expected_fc2_bytes = self.capacity
+                    .checked_mul(self.top_k)
+                    .and_then(|slots| slots.checked_mul(self.hidden))
+                    .and_then(|elems| elems.checked_mul(2))
+                    .context("EXL3 fc2_dtype=bf16 buffer size overflow")?;
+                ensure!(
+                    expected_fc2_bytes > 0
+                        && fc2.dtype == "torch.bfloat16"
+                        && fc2.allocation == "rotation_gate"
+                        && !fc2.zero_on_create
+                        && owner.dtype == "torch.float16"
+                        && owner.allocation == "rotation_gate"
+                        && !owner.zero_on_create
+                        && fc2.bytes == expected_fc2_bytes
+                        && fc2.bytes <= owner.bytes,
+                    "EXL3 fc2_dtype=bf16 requires BF16 fc2 aliasing direct FP16 rotation_gate owner"
+                );
                 Ok(PartialFc2Dtype::Bf16)
             }
             Some("fp16") => anyhow::bail!("EXL3 export must omit default fp16 fc2_dtype"),
@@ -2237,6 +2242,52 @@ mod tests {
         let mut bad_alias = make_meta(80, Some("bf16"), "relu2");
         bad_alias["buffers"]["fc2"]["allocation"] = serde_json::json!("fc2");
         assert!(serde_json::from_value::<Manifest>(bad_alias)?.validate_native_contract().is_err());
+
+        // Empty buffers map, missing fc2/rotation_gate, wrong dtype, zero_on_create, or wrong size
+        // are unconditionally refused by validate_native_contract() and Exl3Execution::validate_artifact().
+        let mut empty_buffers = make_meta(80, Some("bf16"), "relu2");
+        empty_buffers["buffers"] = serde_json::json!({});
+        assert!(
+            serde_json::from_value::<Manifest>(empty_buffers.clone())?
+                .validate_native_contract()
+                .unwrap_err()
+                .to_string()
+                .contains("lacks fc2 buffer")
+        );
+        let empty_dir = dir.path().join("empty_buffers");
+        std::fs::create_dir_all(&empty_dir)?;
+        std::fs::write(empty_dir.join("v41_exl3.json"), serde_json::to_vec(&empty_buffers)?)?;
+        assert!(Exl3Execution::validate_artifact(&empty_dir).is_err());
+
+        let mut missing_owner = make_meta(80, Some("bf16"), "relu2");
+        missing_owner["buffers"].as_object_mut().unwrap().remove("rotation_gate");
+        assert!(
+            serde_json::from_value::<Manifest>(missing_owner)?
+                .validate_native_contract()
+                .unwrap_err()
+                .to_string()
+                .contains("lacks rotation_gate owner")
+        );
+
+        let mut wrong_fc2_dtype = make_meta(80, Some("bf16"), "relu2");
+        wrong_fc2_dtype["buffers"]["fc2"]["dtype"] = serde_json::json!("torch.float16");
+        assert!(serde_json::from_value::<Manifest>(wrong_fc2_dtype)?.validate_native_contract().is_err());
+
+        let mut wrong_owner_dtype = make_meta(80, Some("bf16"), "relu2");
+        wrong_owner_dtype["buffers"]["rotation_gate"]["dtype"] = serde_json::json!("torch.bfloat16");
+        assert!(serde_json::from_value::<Manifest>(wrong_owner_dtype)?.validate_native_contract().is_err());
+
+        let mut zero_owner = make_meta(80, Some("bf16"), "relu2");
+        zero_owner["buffers"]["rotation_gate"]["zero_on_create"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<Manifest>(zero_owner)?.validate_native_contract().is_err());
+
+        let mut undersized_fc2 = make_meta(80, Some("bf16"), "relu2");
+        undersized_fc2["buffers"]["fc2"]["bytes"] = serde_json::json!(16);
+        assert!(serde_json::from_value::<Manifest>(undersized_fc2)?.validate_native_contract().is_err());
+
+        let mut undersized_owner = make_meta(80, Some("bf16"), "relu2");
+        undersized_owner["buffers"]["rotation_gate"]["bytes"] = serde_json::json!(16);
+        assert!(serde_json::from_value::<Manifest>(undersized_owner)?.validate_native_contract().is_err());
 
         // Exl3ReductionPlan checks activation, fc2_dtype, and descriptor_rows across decode capacities.
         let pkg_root = dir.path().join("pkg");

@@ -277,6 +277,69 @@ impl ServeArgs {
     }
 }
 
+/// Fail-closed error when `ERGO_SPARK_EXL3=grouped` cannot verify Spark
+/// execution-owner workspace receipts from the committed SM121 package census.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+enum ErgoGroupedAdmissionError {
+    #[error(
+        "Ergo grouped EXL3 Spark admission requires a committed SM121 package census \
+         for TP{world} (capacity {capacity}, compiled m{compiled}); refusing admission \
+         without verified execution-owner workspace receipts"
+    )]
+    MissingCensus {
+        world: usize,
+        capacity: u32,
+        compiled: u32,
+    },
+}
+
+fn resolve_spark_execution_owners(
+    is_exl3: bool,
+    exl3_mode: cuteafd_core::ErgoSparkExl3Mode,
+    world: usize,
+    executions: &cuteafd_core::SparkExecutions,
+) -> Result<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>> {
+    resolve_spark_execution_owners_with(
+        is_exl3,
+        exl3_mode,
+        world,
+        executions,
+        fit::grouped_exl3_census_owner_bytes,
+    )
+}
+
+fn resolve_spark_execution_owners_with<F>(
+    is_exl3: bool,
+    exl3_mode: cuteafd_core::ErgoSparkExl3Mode,
+    world: usize,
+    executions: &cuteafd_core::SparkExecutions,
+    mut grouped_census_owner: F,
+) -> Result<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>
+where
+    F: FnMut(usize, cuteafd_core::OwnerExtent) -> Result<Option<cuteafd_core::OwnerBytes>>,
+{
+    exl3_mode.validate_ergo(is_exl3, world)?;
+    let grouped_exl3 = is_exl3 && exl3_mode == cuteafd_core::ErgoSparkExl3Mode::Grouped;
+    let workspace = if grouped_exl3 {
+        executions
+            .workspace_bytes(|extent| {
+                grouped_census_owner(world, extent)?.ok_or_else(|| {
+                    anyhow::Error::new(ErgoGroupedAdmissionError::MissingCensus {
+                        world,
+                        capacity: extent.capacity,
+                        compiled: extent.compiled,
+                    })
+                })
+            })?
+            .context("Ergo grouped EXL3 Spark execution bytes overflow")?
+    } else {
+        executions
+            .workspace_bytes(|extent| fit::owner_bytes(is_exl3, world, extent))?
+            .context("Ergo resolved Spark execution bytes")?
+    };
+    Ok(vec![workspace; world])
+}
+
 /// Header-derived Spark admission of an admitted Ergo fit, up to the workers'
 /// validated reports and before any transport: every worker receives its
 /// selection, loads, builds its owners and reports. serve-ergo and the CPU
@@ -314,37 +377,12 @@ pub(super) fn admit_spark(
         1,
         executions.clone(),
     )?;
-    let grouped_exl3 = is_exl3 && exl3_mode == cuteafd_core::ErgoSparkExl3Mode::Grouped;
-    let execution_owners = if grouped_exl3 {
-        let mut census_complete = true;
-        let mut owners = Vec::new();
-        for extent in executions.owners() {
-            match fit::grouped_exl3_census_owner_bytes(peers.len(), extent)? {
-                Some(bytes) => owners.push(cuteafd_core::expert_geometry::SparkOwnerWorkspace {
-                    scratch_bytes: bytes.scratch,
-                    io_bytes: bytes.io,
-                    pinned_staging_bytes: bytes.pinned_staging,
-                    buffered_units: extent.buffered_units,
-                }),
-                None => {
-                    census_complete = false;
-                    break;
-                }
-            }
-        }
-        if census_complete {
-            let workspace = cuteafd_core::expert_geometry::spark_owner_workspace_bytes(owners)
-                .context("Ergo grouped EXL3 Spark execution bytes overflow")?;
-            Some(vec![workspace; peers.len()])
-        } else {
-            None
-        }
-    } else {
-        let workspace = executions
-            .workspace_bytes(|extent| fit::owner_bytes(is_exl3, peers.len(), extent))?
-            .context("Ergo resolved Spark execution bytes")?;
-        Some(vec![workspace; peers.len()])
-    };
+    let execution_owners = resolve_spark_execution_owners(
+        is_exl3,
+        exl3_mode,
+        peers.len(),
+        &executions,
+    )?;
     let view = input
         .checkpoint()
         .view
@@ -354,7 +392,7 @@ pub(super) fn admit_spark(
         spark.spark_ranks == peers.len() && !spark.spark_layers.is_empty(),
         "Ergo solved remote world mismatch"
     );
-    let mut plan = SparkAdmission::plan_view(
+    SparkAdmission::plan_view(
         view,
         geometry,
         Some(catalog),
@@ -362,11 +400,9 @@ pub(super) fn admit_spark(
         peers.len(),
         admission,
         None,
-    )?;
-    if let Some(owners) = execution_owners {
-        plan = plan.with_execution_owners(owners)?;
-    }
-    plan.select(peers)?;
+    )?
+    .with_execution_owners(execution_owners)?
+    .select(peers)?;
     Ok(prepared)
 }
 
@@ -1650,6 +1686,159 @@ mod tests {
             );
             Ok(())
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_exl3_admission_fails_closed_without_complete_census_while_rank_stays_unaffected() -> Result<()> {
+        use cuteafd_core::ErgoSparkExl3Mode;
+        let executions = fit::spark_executions_for_rows(true, 3, 2752, 64)?;
+        let make_manifest = |cap: u32| {
+            let rot = u64::from(cap) * 8 * 8192 * 2;
+            serde_json::json!({
+                "schema": "cuteafd.v41-exl3-aot.v1",
+                "output_dtype": "bf16",
+                "sparkinfer_revision": "test",
+                "hidden": 8192,
+                "intermediate": 768,
+                "experts": 256,
+                "capacity": cap,
+                "top_k": 8,
+                "bits": [4, 5],
+                "codebook": "mul1",
+                "activation": "relu2",
+                "fc2_dtype": "bf16",
+                "direct": false,
+                "sms": 48,
+                "blocks_per_sm": 2,
+                "descriptor_rows": 7,
+                "native_info_version": 3,
+                "trellis_lut": {"bytes": 16},
+                "buffers": {
+                    "rotation_gate": {"bytes": rot, "allocation": "rotation_gate", "dtype": "torch.float16", "zero_on_create": false},
+                    "fc2": {"bytes": rot, "allocation": "rotation_gate", "dtype": "torch.bfloat16", "zero_on_create": false},
+                    "output": {"bytes": u64::from(cap) * 8192 * 2, "allocation": "output", "dtype": "torch.bfloat16", "zero_on_create": false},
+                },
+            })
+        };
+
+        // 1. Absent census fails closed with typed MissingCensus (never drops execution owners).
+        let absent_err = resolve_spark_execution_owners_with(
+            true,
+            ErgoSparkExl3Mode::Grouped,
+            6,
+            &executions,
+            |world, extent| fit::grouped_exl3_census_owner_bytes_from(&[], world, extent),
+        )
+        .unwrap_err();
+        assert_eq!(
+            absent_err.downcast_ref::<ErgoGroupedAdmissionError>(),
+            Some(&ErgoGroupedAdmissionError::MissingCensus {
+                world: 6,
+                capacity: 64,
+                compiled: 80,
+            })
+        );
+
+        // Live bundled census currently has no Ergo TP6 entry: default resolver also fails closed.
+        let live_err = resolve_spark_execution_owners(true, ErgoSparkExl3Mode::Grouped, 6, &executions)
+            .unwrap_err();
+        assert!(matches!(
+            live_err.downcast_ref::<ErgoGroupedAdmissionError>(),
+            Some(ErgoGroupedAdmissionError::MissingCensus { world: 6, .. })
+        ));
+
+        // 2. Incomplete census (present for decode capacities m1/m16/m80, missing prefill m2752)
+        // fails closed instead of silently skipping owner reconciliation.
+        let incomplete_manifests = [1u32, 16, 80].map(make_manifest);
+        let incomplete_census = vec![serde_json::json!({
+            "family": "ergo",
+            "world": 6,
+            "manifests": incomplete_manifests,
+        })];
+        let incomplete_err = resolve_spark_execution_owners_with(
+            true,
+            ErgoSparkExl3Mode::Grouped,
+            6,
+            &executions,
+            |world, extent| fit::grouped_exl3_census_owner_bytes_from(&incomplete_census, world, extent),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{incomplete_err:#}").contains("lacks capacity m2752")
+                || format!("{incomplete_err:#}").contains("lacks capacity m128"),
+            "{incomplete_err:#}"
+        );
+
+        // Census row lacking manifests array also fails closed.
+        let malformed_census = vec![serde_json::json!({ "family": "ergo", "world": 6 })];
+        assert!(resolve_spark_execution_owners_with(
+            true,
+            ErgoSparkExl3Mode::Grouped,
+            6,
+            &executions,
+            |world, extent| fit::grouped_exl3_census_owner_bytes_from(&malformed_census, world, extent),
+        )
+        .is_err());
+
+        // 3. Complete TP6 census succeeds and returns exact verified owner workspace bytes per rank.
+        let complete_manifests = [1u32, 16, 80, 128, 256, 1024, 2048, 2752].map(make_manifest);
+        let complete_census = vec![serde_json::json!({
+            "family": "ergo",
+            "world": 6,
+            "manifests": complete_manifests,
+        })];
+        let grouped_owners = resolve_spark_execution_owners_with(
+            true,
+            ErgoSparkExl3Mode::Grouped,
+            6,
+            &executions,
+            |world, extent| fit::grouped_exl3_census_owner_bytes_from(&complete_census, world, extent),
+        )?;
+        assert_eq!(grouped_owners.len(), 6);
+        assert!(grouped_owners.iter().all(|w| *w == grouped_owners[0]));
+        assert!(grouped_owners[0].device_bytes > 0 && grouped_owners[0].pinned_bytes > 0);
+        let expected_grouped = executions
+            .workspace_bytes(|extent| {
+                fit::grouped_exl3_census_owner_bytes_from(&complete_census, 6, extent)?
+                    .context("complete census")
+            })?
+            .context("grouped overflow")?;
+        assert_eq!(grouped_owners[0], expected_grouped);
+
+        // 4. Legacy Rank mode (EXL3 TP6 and TP4) and MXFP4 TP4 remain completely unaffected
+        // even when no grouped census exists.
+        let rank_tp6 = resolve_spark_execution_owners_with(
+            true,
+            ErgoSparkExl3Mode::Rank,
+            6,
+            &executions,
+            |_, _| Ok(None),
+        )?;
+        assert_eq!(rank_tp6.len(), 6);
+        assert_eq!(
+            rank_tp6[0],
+            executions
+                .workspace_bytes(|extent| fit::owner_bytes(true, 6, extent))?
+                .unwrap()
+        );
+        let rank_tp4 = resolve_spark_execution_owners_with(
+            true,
+            ErgoSparkExl3Mode::Rank,
+            4,
+            &executions,
+            |_, _| Ok(None),
+        )?;
+        assert_eq!(rank_tp4.len(), 4);
+        let mxfp4_execs = fit::spark_executions_for_rows(false, 3, 2752, 64)?;
+        let mxfp4_tp4 = resolve_spark_execution_owners_with(
+            false,
+            ErgoSparkExl3Mode::Rank,
+            4,
+            &mxfp4_execs,
+            |_, _| Ok(None),
+        )?;
+        assert_eq!(mxfp4_tp4.len(), 4);
         Ok(())
     }
 }

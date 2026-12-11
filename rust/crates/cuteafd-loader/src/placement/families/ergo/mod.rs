@@ -673,6 +673,34 @@ fn validate_grouped_exl3_manifests(
                 && width.is_none_or(|w| w == intermediate),
             "Ergo grouped EXL3 manifest does not match packed ReLU^2 BF16-FC2 K45 MUL1 contract"
         );
+        let expected_fc2 = u64::from(cap)
+            .checked_mul(u64::from(geometry.topk))
+            .and_then(|slots| slots.checked_mul(u64::from(geometry.hidden)))
+            .and_then(|elems| elems.checked_mul(2))
+            .context("Ergo grouped EXL3 fc2 size overflow")?;
+        let fc2 = manifest["buffers"]
+            .get("fc2")
+            .context("Ergo grouped EXL3 manifest lacks fc2 buffer")?;
+        let rot = manifest["buffers"]
+            .get("rotation_gate")
+            .context("Ergo grouped EXL3 manifest lacks rotation_gate owner")?;
+        let fc2_bytes = fc2["bytes"]
+            .as_u64()
+            .context("Ergo grouped EXL3 manifest fc2 lacks bytes")?;
+        let rot_bytes = rot["bytes"]
+            .as_u64()
+            .context("Ergo grouped EXL3 manifest rotation_gate lacks bytes")?;
+        ensure!(
+            fc2["dtype"] == "torch.bfloat16"
+                && fc2["allocation"] == "rotation_gate"
+                && fc2["zero_on_create"] == false
+                && rot["dtype"] == "torch.float16"
+                && rot["allocation"] == "rotation_gate"
+                && rot["zero_on_create"] == false
+                && fc2_bytes == expected_fc2
+                && fc2_bytes <= rot_bytes,
+            "Ergo grouped EXL3 manifest requires BF16 fc2 aliasing direct FP16 rotation_gate owner"
+        );
         width = Some(intermediate);
     }
     Ok(())
@@ -764,17 +792,16 @@ pub fn grouped_exl3_allocations(
     Ok(allocations)
 }
 
-/// Manifest-driven Ergo Spark grouped owner bytes from the committed SM121
-/// package census, if present for `world` (`None` until the Batch #15 export
-/// populates `spark_slot_census.json`).
-pub fn grouped_exl3_census_owner_bytes(
+/// Manifest-driven Ergo Spark grouped owner bytes from a provided SM121
+/// package census slice, if present for `world`.
+pub fn grouped_exl3_census_owner_bytes_from(
+    census: &[serde_json::Value],
     world: usize,
     extent: cuteafd_core::OwnerExtent,
 ) -> Result<Option<cuteafd_core::OwnerBytes>> {
     let geometry = cuteafd_core::ExpertGeometry::ERGO;
     let expected = cuteafd_core::Exl3RowPolicy::for_geometry(geometry)
         .capacities(extent.capacity as usize)?;
-    let census = crate::plan::layout::spark_slots::exl3_census();
     let Some(row) = census.iter().find(|row| {
         row["family"] == "ergo" && row["world"].as_u64() == Some(world as u64)
     }) else {
@@ -793,6 +820,20 @@ pub fn grouped_exl3_census_owner_bytes(
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Some(grouped_exl3_owner_bytes(&selected, extent)?))
+}
+
+/// Manifest-driven Ergo Spark grouped owner bytes from the committed SM121
+/// package census, if present for `world` (`None` until the Batch #15 export
+/// populates `spark_slot_census.json`).
+pub fn grouped_exl3_census_owner_bytes(
+    world: usize,
+    extent: cuteafd_core::OwnerExtent,
+) -> Result<Option<cuteafd_core::OwnerBytes>> {
+    grouped_exl3_census_owner_bytes_from(
+        crate::plan::layout::spark_slots::exl3_census(),
+        world,
+        extent,
+    )
 }
 
 #[cfg(test)]
@@ -925,10 +966,13 @@ mod runtime_geometry_tests {
         assert_eq!(prefill_dev, prefill_bytes.scratch + prefill_bytes.io);
         assert_eq!(prefill_pin, prefill_bytes.pinned_staging * u64::from(prefill_extent.buffered_units));
 
-        // Missing fc2_dtype refused.
+        // Missing fc2_dtype or empty buffers refused.
         let mut bad = decode_manifests.clone();
         bad[0].as_object_mut().unwrap().remove("fc2_dtype");
         assert!(grouped_exl3_owner_bytes(&bad, decode_extent).is_err());
+        let mut empty_bufs = decode_manifests.clone();
+        empty_bufs[0]["buffers"] = serde_json::json!({});
+        assert!(grouped_exl3_owner_bytes(&empty_bufs, decode_extent).is_err());
         Ok(())
     }
 }
