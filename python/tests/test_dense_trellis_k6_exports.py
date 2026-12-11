@@ -614,3 +614,38 @@ def test_qwen4moe_fitq_cores_cover_every_geometry_in_any_build(monkeypatch, fuse
         assert not [p for p in without["row_policies"](families) if p["codebook"].startswith("fitq")
                     and (p["input_features"], p["output_features"], p["sharded_side"]) in QWEN4MOE_GEOMETRIES
                     and families == ("qwen4moe",)]
+
+
+@pytest.mark.parametrize("fitq", [False, True])
+def test_shared_geometries_export_every_selected_familys_codebooks(monkeypatch, fitq):
+    """Review #2008: `shapes_for` keeps the first family's name per geometry, so the owner
+    must export the union of every selected family's codebooks (a hy4 + qwen4moe build
+    keeps `hy4_q_b_dsa_tp2`, MUL1 only on its own, for the Qwen4 MoE qkv that needs MCG),
+    in every pairwise order, with a program behind every policy."""
+    module = _fitq_exporter(monkeypatch, fitq, fused=fitq, a8=fitq)
+    families = [f for f in module["FAMILY_SHAPES"] if f != "ergo"]
+    assert ("qwen4moe_qkv", 2048, 8192, 1) in module["QWEN4MOE_SHAPES"]
+    assert ("hy4_q_b_dsa_tp2", 2048, 8192, 1) in module["FAMILY_SHAPES"]["hy4"]
+    for first in families:
+        for second in families:
+            if first == second:
+                continue
+            build = (first, second)
+            policies = module["row_policies"](build)
+            names = {p[0] for p in module["programs"](families=build, input_dtype="bf16")}
+            exported = {}
+            for p in policies:
+                key = (p["input_features"], p["output_features"], p["sharded_side"], p.get("bits", 6))
+                exported.setdefault(key, set()).add(p["codebook"])
+                assert p["native_program"] in names, (build, p["native_program"])
+                for field in ("fused_program", "a8_program"):
+                    assert field not in p or p[field] in names, (build, p[field])
+            for family in build:
+                for item in module["shapes_for"]((family,)):
+                    bits = module["_bits"](item)
+                    own = set(module["_codebooks"](item[0], bits))
+                    assert own <= exported[(*item[1:4], bits)], (build, item, own)
+    rows = module["row_policies"](("hy4", "qwen4moe"))
+    qkv = {p["codebook"] for p in rows if (p["input_features"], p["output_features"]) == (2048, 8192)
+           and p.get("bits", 6) == 6}
+    assert qkv == ({"mul1", "mcg", "fitq_t6"} if fitq else {"mul1", "mcg"})
