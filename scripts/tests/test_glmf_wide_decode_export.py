@@ -2470,6 +2470,134 @@ def test_qwen4moe_program_kit_accepts_56_and_84_entry_bms_inventories(tmp_path):
         with pytest.raises(ValueError, match="unexpected Qwen4 MoE core program"):
             kit_mod.extract_manifest_qwen4moe({"programs": entries_91 + [forbidden] + routed_entries}, "coordinator")
 
+    # 5. #610: the optional MC compact-core set (7 exact + 6 live twins) packages and verifies beside
+    #    every base set (49/59/62 -> 56/66/69 exact, 78/88/91 -> 91/101/104 live); partial compact
+    #    sets, a missing compact twin and a gdn_projected_m4096 twin fail closed.
+    assert len(kit_mod.EXPECTED_COMPACT_CORE_SET) == 7 and len(kit_mod.LIVE_COMPACT_CORE_SET) == 13
+    compact_exact = [make_core_entry(n) for n in kit_mod.EXPECTED_COMPACT_CORE_NAMES]
+    compact_live = [make_core_entry(f"{n}_live", live=True) for n in sorted(kit_mod.LIVE_COMPACT_CORE_BASES)]
+    base_exact = {49: [make_core_entry(n) for n in sorted(kit_mod.EXPECTED_CORE_SET)], 59: entries_59, 62: entries_62}
+    live_twins = [make_core_entry(f"{n}_live", live=True) for n in sorted(kit_mod.LIVE_CORE_BASES)]
+    for count, base in base_exact.items():
+        for live in (False, True):
+            entries = base + compact_exact + (live_twins + compact_live if live else [])
+            total = count + 7 + (29 + 6 if live else 0)
+            assert len(entries) == total
+            manifest = tmp_path / f"PROGRAMS_compact_{total}.json"
+            manifest.write_text(json.dumps({"schema": 1, "programs": entries + routed_entries}))
+            kit = kit_mod.package_kit(
+                role="coordinator", manifest_path=manifest, native_lib_path=native_lib,
+                output_dir=tmp_path / f"kit_compact_{total}", sparkinfer_lock_path=lock_path, objects_dir=objects_dir,
+            )
+            assert kit["core"]["program_count"] == total
+            doc = json.loads((tmp_path / f"kit_compact_{total}/core/core-receipt.json").read_text())
+            assert doc["schema"] == (kit_mod.LIVE_CORE_RECEIPT_SCHEMA if live else kit_mod.CORE_RECEIPT_SCHEMA)
+            assert doc["expected_core_programs"] == total
+            assert [row["name"] for row in doc["programs"]] == sorted(e["name"] for e in entries)
+            kit_mod.verify_kit(role="coordinator", manifest_path=manifest, kit_dir=tmp_path / f"kit_compact_{total}",
+                               native_lib_path=native_lib, sparkinfer_lock_path=lock_path)
+    compact_88 = entries_88 + compact_exact + compact_live
+    for partial in (
+        entries_59 + [e for e in compact_exact if e["name"] != "qwen4moe_attn_pack"],
+        [e for e in compact_88 if e["name"] != "qwen4moe_shared_gate_live"],
+        [e for e in compact_88 if e["name"] != "qwen4moe_gdn_projected_m4096"],
+        entries_88 + compact_exact,
+    ):
+        with pytest.raises(ValueError, match="incomplete SM120 core inventory"):
+            kit_mod.extract_manifest_qwen4moe({"programs": partial + routed_entries}, "coordinator")
+    with pytest.raises(ValueError, match="unexpected Qwen4 MoE core program"):
+        kit_mod.extract_manifest_qwen4moe({"programs": compact_88 + [
+            make_core_entry("qwen4moe_gdn_projected_m4096_live", live=True)] + routed_entries}, "coordinator")
+    broken_twin = make_core_entry("qwen4moe_attn_gate_live", live=True)
+    broken_twin["capacity_rows"] = 64
+    with pytest.raises(ValueError, match="incompatible live core ABI"):
+        kit_mod.extract_manifest_qwen4moe({"programs": [e for e in compact_88 if e["name"] != broken_twin["name"]]
+                                           + [broken_twin] + routed_entries}, "coordinator")
+
+
+def test_qwen4moe_compact_core_seams_export_only_on_pins_that_offer_them(exporter, monkeypatch):
+    """#610: `qwen4moe_work` requests `include_compact=True` (and fails closed on an incomplete
+    compact inventory) only when the pinned `program_inventory` accepts it, and
+    `live_programs/qwen4moe.py` then adds exactly the 6 compact live twins; older pins are unchanged."""
+    import live_programs.qwen4moe as q4m_live
+
+    kit_spec = importlib.util.spec_from_file_location(
+        "package_qwen4moe_program_kit_compact", ROOT / "scripts/build/package-qwen4moe-program-kit.py"
+    )
+    kit_mod = importlib.util.module_from_spec(kit_spec)
+    kit_spec.loader.exec_module(kit_mod)
+    assert set(exporter.QWEN4MOE_COMPACT_CORE_NAMES) == kit_mod.EXPECTED_COMPACT_CORE_SET
+
+    def capacity(name: str) -> int:
+        return 64 if (name.endswith("_m64") or name.endswith("_commit")) else 128 if name.endswith("_m128") else 4096
+
+    base_inv = {name: (capacity(name), None) for name in kit_mod.EXPECTED_CORE_NAMES}
+    compact_inv = {name: (capacity(name), None) for name in kit_mod.EXPECTED_COMPACT_CORE_NAMES}
+    topo_mod = types.ModuleType("b12x.integration.cuteafd._qwen4moe_topology")
+    topo_mod.program_inventory = lambda capacities=(): []
+    w8a8_mod = types.ModuleType("b12x.integration.cuteafd.qwen4moe_w8a8")
+    w8a8_mod.compile_qwen4moe_w8a8_aot = lambda **kw: kw
+    core_mod = types.ModuleType("b12x.integration.cuteafd.qwen4moe_core")
+    core_mod.compile_qwen4moe_core = lambda name, *, live_rows=False: (name, live_rows)
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd._qwen4moe_topology", topo_mod)
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.qwen4moe_w8a8", w8a8_mod)
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.qwen4moe_core", core_mod)
+    ctx = types.SimpleNamespace(geometries=("qwen4moe",), args=types.SimpleNamespace(context_split_only=False),
+                                props=types.SimpleNamespace(major=12, minor=0))
+
+    # Today's pin: no include_compact parameter -> 49 exact programs and 29 live twins, unchanged.
+    core_mod.program_inventory = lambda: dict(base_inv)
+    old_work = exporter.qwen4moe_work(("qwen4moe",), 120)
+    q4m_live.append_live_work(old_work, ctx)
+    assert len(old_work) == 49 + 29
+    assert not any("projected" in row[1] or row[1].startswith(("attn_pack", "attn_gate", "shared_")) for row in old_work)
+
+    # A compact-capable pin: +7 exact programs, +6 live twins (no gdn_projected_m4096 twin).
+    def compact_pin(*, include_compact: bool = False):
+        return {**base_inv, **(compact_inv if include_compact else {})}
+
+    core_mod.program_inventory = compact_pin
+    work = exporter.qwen4moe_work(("qwen4moe",), 120)
+    assert len(work) == 56
+    stems = {exporter.program_stem(*row[:3]): row for row in work}
+    assert set(stems) == kit_mod.EXPECTED_CORE_SET | kit_mod.EXPECTED_COMPACT_CORE_SET
+    for name in kit_mod.EXPECTED_COMPACT_CORE_NAMES:
+        family, suffix, op, params, build = stems[name]
+        assert family == "qwen4moe" and suffix == op == name.removeprefix("qwen4moe_")
+        assert params == {"max_rows": capacity(name)} and build() == (name, False)
+    q4m_live.append_live_work(work, ctx)
+    twins = {exporter.program_stem(*row[:3]) for row in work[56:]}
+    assert twins == {f"{name}_live" for name in kit_mod.LIVE_CORE_BASES | kit_mod.LIVE_COMPACT_CORE_BASES}
+    for row in work[56:]:
+        if row[1].removesuffix("_live") in {n.removeprefix("qwen4moe_") for n in kit_mod.LIVE_COMPACT_CORE_BASES}:
+            assert row[3]["live_rows"] and row[4]() == (f"qwen4moe_{row[1].removesuffix('_live')}", True)
+
+    # A compact-capable pin whose compact inventory drops a seam fails closed.
+    core_mod.program_inventory = lambda *, include_compact=False: dict(base_inv)
+    with pytest.raises(ValueError, match="incomplete inventory"):
+        exporter.qwen4moe_work(("qwen4moe",), 120)
+
+    # BMS + RHT pins combine every opt-in set in one request.
+    seen = []
+    core_mod.RHT_BMS_KV_SUFFIXES = {"i4mr": "_kv_i4mr"}
+    core_mod.BMS_KV_SUFFIXES = {"i4m": "_kv_i4m"}
+
+    def full_pin(*, include_bms=False, include_rht128=False, include_compact=False):
+        seen.append((include_bms, include_rht128, include_compact))
+        out = {**base_inv, **(compact_inv if include_compact else {})}
+        if include_bms:
+            out.update({f"qwen4moe_{stem}": (4096, None) for stem in (
+                "attn_post_kv_i4m", "sparse_gqa_kv_i4m_m64", "sparse_gqa_kv_i4m_m4096",
+                "bms_seal_kv_i4m", "bms_seal_from_kv_i4m")})
+        if include_rht128:
+            out.update({name: (4096, None) for name in kit_mod.EXPECTED_RHT128_CORE_NAMES})
+        return out
+
+    core_mod.program_inventory = full_pin
+    full = exporter.qwen4moe_work(("qwen4moe",), 120)
+    assert seen == [(True, True, True)]
+    assert kit_mod.EXPECTED_COMPACT_CORE_SET <= {exporter.program_stem(*row[:3]) for row in full}
+
 
 def test_pinned_sparkinfer_qwen4_and_dense_qwen_bms_worklist_matches_rust_bindings():
     """CPU-only verification against the real pinned `third_party/sparkinfer` checkout: every one
