@@ -2637,7 +2637,7 @@ fn step5_cpu_decode_real_wide_inventory_contract() -> anyhow::Result<()> {
             let invalid = ProgramsManifest::from_manifest(&invalid)?;
             let error = native::WideNativeSelection::resolve(&contract, &cfg, ranks, prefill, &invalid)
                 .unwrap_err().to_string();
-            assert!(error.contains(selected), "{error}");
+            assert!(error.contains(selected.as_str()), "{error}");
 
             let mut names = ProgramSet::from_names(&["step5"], std::iter::empty::<&str>());
             wide.augment_programs(&mut names);
