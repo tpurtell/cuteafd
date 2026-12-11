@@ -438,7 +438,7 @@ fn cached_manifest(cache: &Path, repo: &str, commit: &str, config: &str) -> Resu
 
 fn dataset_identity(qualification: &Value, manifest: &Value, repo: &str, commit: &str, config: &str) -> Result<Value> {
     let label = qualification_label(qualification, manifest)?;
-    let dataset = json!({
+    let mut dataset = json!({
         "repository": repo,
         "revision": commit,
         "config": config,
@@ -446,7 +446,21 @@ fn dataset_identity(qualification: &Value, manifest: &Value, repo: &str, commit:
         "root_checkpoint": manifest["root_checkpoint"],
         "text_checkpoint": manifest.get("text_checkpoint").unwrap_or(&manifest["checkpoint"]),
     });
+    if qwen4_hosted_wire_free_schema(&qualification["reference_provenance"]["source_pin"]["generation_identity_schema"]) {
+        // load()/panel_documents() already verified the published recipe
+        // against the source pin and its two independent canonical hashes.
+        dataset["recipe_deviation"] = manifest["recipe_deviation"].clone();
+    }
     Ok(dataset)
+}
+
+/// Keep the ordinary reference estimator label; expose the coverage change
+/// separately wherever fidelity is displayed, rather than changing verdicts.
+pub(crate) fn recipe_deviation_note(dataset: &Value) -> Option<&'static str> {
+    (dataset["qualification"] == "reference"
+        && dataset["recipe_deviation"]["id"] == QWEN4_WIRE_FREE_DEVIATION_ID
+        && dataset["recipe_deviation"]["cross_family_incomparable_blocks"] == json!(["A","D"]))
+        .then_some("hosted-wire-tool-free-ad/1 (A/D cross-family non-comparable)")
 }
 
 pub fn load_cached(cache: &Path, repo: &str, commit: &str, config: &str) -> Result<Option<(Reference, String, Value)>> {
@@ -616,10 +630,8 @@ pub fn download(agent: &ureq::Agent, cache: &Path, repo: &str, commit: &str, con
     let reference = load(&base, &manifest)?;
     let qualification: Value = serde_json::from_slice(&checked(&base, "qualification.json",
         manifest["qualification_sha256"].as_str().context("qualification hash")?)?)?;
-    let label = qualification_label(&qualification, &manifest)?;
-    Ok((reference, digest(&bytes), json!({"repository":repo,"revision":commit,"config":config,
-        "qualification":label,"root_checkpoint":manifest["root_checkpoint"],
-        "text_checkpoint":manifest.get("text_checkpoint").unwrap_or(&manifest["checkpoint"])})))
+    let dataset = dataset_identity(&qualification, &manifest, repo, commit, config)?;
+    Ok((reference, digest(&bytes), dataset))
 }
 
 fn tensor<'a>(bytes: &'a [u8], name: &str, dtype: &str, shape: &[usize]) -> Result<&'a [u8]> {
@@ -669,9 +681,10 @@ fn panel_documents(root: &Path, manifest: &Value) -> Result<(Value, Value)> {
         qwen4_check_proof_bytes(&qualification_bytes, &qualification)?;
         ensure!(panel["publication_provenance"]["source_set_sha256"] == manifest["set_sha256"]
             && panel["reference_snapshot"] == qualification["native_f32_qualification"]["snapshot_identity"]
-            && panel["tokenizer_sha256"] == panel["reference_snapshot"]["tokenizer_sha256"]
-            && panel["recipe"]["version"]["id"] == "own-text-v2",
+            && panel["tokenizer_sha256"] == panel["reference_snapshot"]["tokenizer_sha256"],
             "native panel source set or snapshot provenance differs");
+        ensure!(qwen4_hosted_recipe_matches(&qualification["reference_provenance"]["source_pin"], &panel),
+            "Qwen4 hosted recipe/deviation identity differs");
     }
     if matches!(qualification["kind"].as_str(), Some("reference" | "reference_only")) {
         ensure!(panel["checkpoint"] == manifest["checkpoint"]
@@ -1165,6 +1178,16 @@ fn qwen4_moe_has_legacy_pilot(value: &Value) -> bool {
 const QWEN4_HOSTED_SCHEMA: &str = "cuteafd.qwen4_moe.hosted-own-text/1";
 const QWEN4_HOSTED_CONTEXT_SCHEMA: &str = "cuteafd.qwen4_moe.hosted-own-text/2";
 const QWEN4_HOSTED_NORMALIZED_SCHEMA: &str = "cuteafd.qwen4_moe.hosted-own-text/3";
+const QWEN4_HOSTED_WIRE_FREE_SCHEMA: &str = "cuteafd.qwen4_moe.hosted-own-text/4";
+pub(crate) const QWEN4_WIRE_FREE_DEVIATION_ID: &str = "hosted-wire-tool-free-ad/1";
+const QWEN4_HOSTED_WIRE_FREE_FIELDS: &[&str] = &[
+    "hosted_deviation_manifest_sha256", "hosted_recipe_identity_sha256",
+];
+
+fn qwen4_hosted_wire_free_schema(value: &Value) -> bool {
+    value == QWEN4_HOSTED_WIRE_FREE_SCHEMA
+}
+
 const QWEN4_HOSTED_TRIM_FIELDS: &[&str] = &[
     "hosted_trim_rule", "hosted_trim_whitelist_sha256", "hosted_trim_bound",
 ];
@@ -1181,6 +1204,7 @@ const QWEN4_HOSTED_CONTEXT_RECEIPTS: &[&str] = &[
 ];
 fn qwen4_hosted_schema(value: &Value) -> bool {
     value.as_str() == Some(QWEN4_HOSTED_SCHEMA) || qwen4_hosted_context_schema(value)
+        || qwen4_hosted_wire_free_schema(value)
 }
 
 const QWEN4_HOSTED_FIELDS: &[&str] = &[
@@ -1195,10 +1219,16 @@ const QWEN4_HOSTED_RECEIPTS: &[&str] = &[
 fn qwen4_hosted_generation_sources(source: &Value, gates: &Value) -> bool {
     let sha256 = |v: &Value| v.as_str().is_some_and(|s| s.len() == 64
         && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    let wire_free = qwen4_hosted_wire_free_schema(&gates["generation_identity_schema"]);
     let context = qwen4_hosted_context_schema(&gates["generation_identity_schema"]);
     let normalized = gates["generation_identity_schema"] == QWEN4_HOSTED_NORMALIZED_SCHEMA;
+    let wire_free_valid = if wire_free {
+        QWEN4_HOSTED_WIRE_FREE_FIELDS.iter().all(|k| sha256(&gates[*k]) && source[*k] == gates[*k])
+    } else {
+        QWEN4_HOSTED_WIRE_FREE_FIELDS.iter().all(|k| source.get(*k).is_none() && gates.get(*k).is_none())
+    };
     let trim_fields = QWEN4_HOSTED_TRIM_FIELDS.iter().chain(QWEN4_HOSTED_TRIM_RECEIPTS.iter());
-    let trim_valid = if normalized {
+    let trim_valid = if normalized || wire_free {
         trim_fields.clone().all(|k| source.get(*k).is_some() && source[*k] == gates[*k])
             && gates["hosted_trim_rule"] == "proved-native-trailing-ascii-layout-prefix"
             && gates["hosted_trim_whitelist_sha256"] == "899f8d91f6f0d4cc94d434ea46b94aa3d8e46ab4fb6e459bfbbec16236472772"
@@ -1210,7 +1240,18 @@ fn qwen4_hosted_generation_sources(source: &Value, gates: &Value) -> bool {
         trim_fields.clone().all(|k| source.get(*k).is_none() && gates.get(*k).is_none())
     };
     let context_fields = QWEN4_HOSTED_CONTEXT_FIELDS.iter().chain(QWEN4_HOSTED_CONTEXT_RECEIPTS.iter());
-    let context_valid = if context {
+    let context_valid = if wire_free {
+        // Fixture hashes attest public in-prompt material, never execution.
+        context_fields.clone().all(|k| source.get(*k).is_some() && source[*k] == gates[*k])
+            && gates["generation_route"] == "openrouter-visible-text-native-local-render-wire-tool-free"
+            && gates["hosted_usage_matching"] == "exact-wire-tool-free-visible-native-segments"
+            && ["hosted_fixture_inventory_sha256", "hosted_fixture_adapter_sha256"].iter().all(|k| sha256(&gates[*k]))
+            && gates["hosted_fixture_tool_policy"] == "none-wire-tool-free"
+            && gates["hosted_context_turn_limit"].as_u64() == Some(0)
+            && gates["hosted_context_used_count"].as_u64() == Some(0)
+            && ["hosted_visible_used_count", "hosted_used_count", "hosted_receipt_count"]
+                .iter().all(|k| gates[*k].as_u64() == Some(53))
+    } else if context {
         context_fields.clone().all(|k| source.get(*k).is_some() && source[*k] == gates[*k])
             && (if normalized {
                 gates["generation_route"] == "openrouter-visible-text-native-local-render-with-public-fixture-context-and-proved-trailing-whitespace-prefix"
@@ -1232,7 +1273,7 @@ fn qwen4_hosted_generation_sources(source: &Value, gates: &Value) -> bool {
                 Some("exact-local-prompt-completion-visible-reasoning"
                     | "exact-local-prompt-completion-visible-reasoning-or-structural-length-reasoning-prefix"))
     };
-    trim_valid && context_valid && QWEN4_HOSTED_FIELDS.iter().chain(QWEN4_HOSTED_RECEIPTS.iter())
+    wire_free_valid && trim_valid && context_valid && QWEN4_HOSTED_FIELDS.iter().chain(QWEN4_HOSTED_RECEIPTS.iter())
         .all(|k| source.get(*k).is_some() && source[*k] == gates[*k])
         && gates["hosted_reconstruction"] == "local-visible-text-only"
         && gates["hosted_precision"] == "unknown" && gates["hosted_revision"] == "unknown"
@@ -1251,6 +1292,7 @@ fn qwen4_hosted_generation_sources(source: &Value, gates: &Value) -> bool {
 
 fn qwen4_generation_panel_matches(source: &Value, panel: &Value) -> bool {
     let arm = &panel["generation_arm"];
+    let wire_free = qwen4_hosted_wire_free_schema(&source["generation_identity_schema"]);
     if qwen4_hosted_schema(&source["generation_identity_schema"]) {
         panel["checkpoint"] == QWEN4_MOE_ROOT && arm["checkpoint"] == QWEN4_MOE_ROOT
             && panel["text_source_declaration"] == json!({
@@ -1264,13 +1306,20 @@ fn qwen4_generation_panel_matches(source: &Value, panel: &Value) -> bool {
             && arm["text_source"] == "api" && arm["endpoint"] == "https://openrouter.ai/api/v1/chat/completions"
             && arm["model_id"] == arm["hosted_model"] && arm["wire_order"] == "request"
             && QWEN4_HOSTED_FIELDS.iter().all(|k| source.get(*k).is_some() && source[*k] == arm[*k])
-            && (if qwen4_hosted_context_schema(&source["generation_identity_schema"]) {
+            && (if wire_free {
+                QWEN4_HOSTED_WIRE_FREE_FIELDS.iter().all(|k| qwen4_sha256(&source[*k]) && source[*k] == arm[*k])
+                    && QWEN4_HOSTED_RECEIPTS.iter().all(|k| arm.get(*k).is_none())
+                    && ["tools","tool_choice","response_format","tool_calls"].iter().all(|k| arm.get(*k).is_none())
+            } else {
+                QWEN4_HOSTED_WIRE_FREE_FIELDS.iter().all(|k| source.get(*k).is_none() && arm.get(*k).is_none())
+            })
+            && (if qwen4_hosted_context_schema(&source["generation_identity_schema"]) || wire_free {
                 QWEN4_HOSTED_CONTEXT_FIELDS.iter().all(|k| source.get(*k).is_some() && source[*k] == arm[*k])
             } else {
                 QWEN4_HOSTED_CONTEXT_FIELDS.iter().all(|k| arm.get(*k).is_none())
             })
             && QWEN4_HOSTED_CONTEXT_RECEIPTS.iter().all(|k| arm.get(*k).is_none())
-            && (if source["generation_identity_schema"] == QWEN4_HOSTED_NORMALIZED_SCHEMA {
+            && (if source["generation_identity_schema"] == QWEN4_HOSTED_NORMALIZED_SCHEMA || wire_free {
                 QWEN4_HOSTED_TRIM_FIELDS.iter().all(|k| source.get(*k).is_some() && source[*k] == arm[*k])
             } else {
                 QWEN4_HOSTED_TRIM_FIELDS.iter().all(|k| arm.get(*k).is_none())
@@ -1283,10 +1332,83 @@ fn qwen4_generation_panel_matches(source: &Value, panel: &Value) -> bool {
         !qwen4_hosted_schema(&arm["generation_identity_schema"])
             && !QWEN4_HOSTED_CONTEXT_FIELDS.iter().chain(QWEN4_HOSTED_CONTEXT_RECEIPTS.iter()).any(|k| arm.get(*k).is_some())
             && !QWEN4_HOSTED_TRIM_FIELDS.iter().chain(QWEN4_HOSTED_TRIM_RECEIPTS.iter()).any(|k| arm.get(*k).is_some())
+            && !QWEN4_HOSTED_WIRE_FREE_FIELDS.iter().any(|k| source.get(*k).is_some() || arm.get(*k).is_some())
             && !QWEN4_HOSTED_FIELDS.iter().skip(2).any(|k| arm.get(*k).is_some())
             && !QWEN4_HOSTED_RECEIPTS.iter().any(|k| arm.get(*k).is_some())
             && arm["text_source"] != "api"
     }
+}
+
+// The wire-free recipe uses only closed ASCII strings, integers and arrays.
+// Python canonical() sorts keys recursively and uses ASCII escapes; validate
+// the shape/types first, then sort explicitly (serde_json preserve_order).
+fn qwen4_recipe_digest(value: &Value) -> Option<String> {
+    let mut sorted = value.clone();
+    sorted.sort_all_objects();
+    serde_json::to_vec(&sorted).ok().map(|bytes| digest(&bytes))
+}
+
+fn qwen4_wire_free_public_deviation(source: &Value) -> Value {
+    json!({
+        "id":QWEN4_WIRE_FREE_DEVIATION_ID,
+        "deviation_manifest_sha256":source["hosted_deviation_manifest_sha256"],
+        "recipe_identity_sha256":source["hosted_recipe_identity_sha256"],
+        "cross_family_incomparable_blocks":["A","D"]
+    })
+}
+
+// Frozen canonical recipe_identity("v2") from scripts/bench/fidelity-set.py.
+// A standard-id hosted panel cannot borrow the new recipe's hash.
+const QWEN4_STANDARD_V2_RECIPE_SHA256: &str = "8bf52f1d7dad587e758bbdf5a021ab2704bb7e5251e4e49dc611c94c059c4d88";
+
+fn qwen4_hosted_recipe_matches(source: &Value, panel: &Value) -> bool {
+    let recipe = &panel["recipe"];
+    let version = &recipe["version"];
+    let version_string = panel["version"].as_str().unwrap_or_default();
+    if !qwen4_hosted_wire_free_schema(&source["generation_identity_schema"]) {
+        return version["id"] == "own-text-v2" && !version_string.contains("hosted-wire-tool-free-ad-1")
+            && (!qwen4_hosted_schema(&source["generation_identity_schema"])
+                || version["sha256"] == QWEN4_STANDARD_V2_RECIPE_SHA256)
+            && recipe.get("deviation_manifest").is_none()
+            && version.get("deviation_manifest_sha256").is_none();
+    }
+    let deviation = &recipe["deviation_manifest"];
+    let expected_rules = json!({
+        "id":QWEN4_WIRE_FREE_DEVIATION_ID,"max_turns_per_window":1,
+        "wire_tool_policy":"none-wire-tool-free","scored_end":"last-512-native-positions",
+        "trailing_context":"standard-v2-exact-context","json_validity":"provenance-only",
+        "deviation_manifest_sha256":source["hosted_deviation_manifest_sha256"]
+    });
+    let mut expected_version = expected_rules.clone();
+    expected_version["sha256"] = source["hosted_recipe_identity_sha256"].clone();
+    if !version_string.ends_with("-hosted-wire-tool-free-ad-1") || version != &expected_version
+        || qwen4_recipe_digest(&expected_rules).as_deref() != version["sha256"].as_str()
+        || !qwen4_exact_keys(deviation, &["schema","id","fixture_inventory_sha256","fixture_adapter_sha256",
+            "native_tokenizer_sha256","cases"])
+        || deviation["schema"] != "cuteafd.qwen4_moe.hosted-wire-tool-free-deviation/1"
+        || deviation["id"] != QWEN4_WIRE_FREE_DEVIATION_ID
+        || deviation["fixture_inventory_sha256"] != source["hosted_fixture_inventory_sha256"]
+        || deviation["fixture_adapter_sha256"] != source["hosted_fixture_adapter_sha256"]
+        || deviation["native_tokenizer_sha256"] != panel["tokenizer_sha256"]
+        || !["fixture_inventory_sha256","fixture_adapter_sha256","native_tokenizer_sha256"]
+            .iter().all(|key| qwen4_sha256(&deviation[*key]))
+    {
+        return false;
+    }
+    let Some(cases) = deviation["cases"].as_array() else { return false; };
+    let Some(windows) = panel["windows"].as_array() else { return false; };
+    let ids = [('a',26),('b',12),('d',6),('e',9)].into_iter()
+        .flat_map(|(block,count)| (0..count).map(move |i| format!("{block}{i:02}")));
+    cases.len() == 53 && cases.iter().zip(ids).all(|(case,id)| {
+        qwen4_exact_keys(case, &["id","body_sha256","ordered_request_sha256","native_prompt_ids_sha256",
+            "native_prompt_tokens","bucket"])
+            && case["id"] == id
+            && ["body_sha256","ordered_request_sha256","native_prompt_ids_sha256"].iter().all(|key| qwen4_sha256(&case[*key]))
+            && case["native_prompt_tokens"].as_u64().is_some_and(|n| (1..=16384).contains(&n))
+            && matches!(case["bucket"].as_str(), Some("0-2K" | "2-8K" | "8-16K"))
+            && windows.iter().any(|w| w["id"] == id && w["bucket"] == case["bucket"])
+    })
+        && qwen4_recipe_digest(deviation).as_deref() == source["hosted_deviation_manifest_sha256"].as_str()
 }
 
 fn qwen4_moe_generation_identity_sources(source: &Value, gates: &Value) -> bool {
@@ -1296,6 +1418,7 @@ fn qwen4_moe_generation_identity_sources(source: &Value, gates: &Value) -> bool 
     if QWEN4_HOSTED_FIELDS.iter().skip(2).chain(QWEN4_HOSTED_RECEIPTS.iter())
         .chain(QWEN4_HOSTED_CONTEXT_FIELDS.iter()).chain(QWEN4_HOSTED_CONTEXT_RECEIPTS.iter())
         .chain(QWEN4_HOSTED_TRIM_FIELDS.iter()).chain(QWEN4_HOSTED_TRIM_RECEIPTS.iter())
+        .chain(QWEN4_HOSTED_WIRE_FREE_FIELDS.iter())
         .any(|k| source.get(*k).is_some() || gates.get(*k).is_some()) {
         return false;
     }
@@ -1729,10 +1852,21 @@ fn qwen4_validate_panel(windows: &[Window], qualification: &Value) -> Result<()>
 fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'static str> {
     ensure!(qualification["set_sha256"] == manifest["set_sha256"] && qualification["qualifies"] == true,
         "unqualified or mismatched dataset set");
+    let source = &qualification["reference_provenance"]["source_pin"];
+    let gates = &qualification["reference_provenance"]["gates"];
+    let wire_free = qwen4_hosted_wire_free_schema(&source["generation_identity_schema"]);
+    let wire_free_claim = wire_free || qwen4_hosted_wire_free_schema(&gates["generation_identity_schema"])
+        || QWEN4_HOSTED_WIRE_FREE_FIELDS.iter().any(|key| source.get(*key).is_some() || gates.get(*key).is_some())
+        || manifest["recipe_deviation"]["id"] == QWEN4_WIRE_FREE_DEVIATION_ID;
+    ensure!(!wire_free_claim || (wire_free && manifest["family"] == "qwen4_moe"
+        && manifest["recipe_deviation"] == qwen4_wire_free_public_deviation(source)),
+        "Qwen4 hosted wire-free deviation provenance differs");
     // Selected geometry is exclusive and checked before any other family
     // branch, so injected Qwen4 evidence cannot fall through to a tiled or
     // unrelated independent-window validator.
     if qwen4_native_claim(qualification, manifest) {
+        ensure!(wire_free || manifest.get("recipe_deviation").is_none(),
+            "legacy Qwen4 qualification cannot carry a wire-free deviation");
         qwen4_native_qualification(qualification, manifest)?;
         return Ok("reference");
     }
@@ -2031,6 +2165,13 @@ mod tests {
             let mut old = context.clone();
             old[*field] = normalized[*field].clone();
             assert!(!super::qwen4_moe_generation_identity_sources(&old,&old), "{field}");
+        }
+        for previous in [&hosted,&context,&normalized] {
+            for field in super::QWEN4_HOSTED_WIRE_FREE_FIELDS {
+                let mut mixed = previous.clone();
+                mixed[*field] = json!("a".repeat(64));
+                assert!(!super::qwen4_moe_generation_identity_sources(&mixed,&mixed), "{field}");
+            }
         }
         normalized_panel["generation_arm"]["hosted_trimmed_length_used_count"] = json!(1);
         assert!(!super::qwen4_generation_panel_matches(&normalized,&normalized_panel));
@@ -2438,6 +2579,217 @@ mod tests {
             "reference_execution":{"geometry":QWEN4_NATIVE_GEOMETRY,"tiling":false,"head":"full-length"}
         });
         (qualification, manifest)
+    }
+
+    // In-memory metadata-only counterpart to the /4 own-text package;
+    // no hosted receipt, actual request, tensor, or reference publication.
+    fn qwen4_wire_free_metadata_fixture() -> (Value, Value, Value) {
+        use super::*;
+        let (mut qualification, mut manifest) = qwen4_native_metadata_fixture();
+        let provenance = &mut qualification["reference_provenance"];
+        let mut source = provenance["source_pin"].clone();
+        source.as_object_mut().unwrap().extend(json!({
+            "generation_identity_schema":QWEN4_HOSTED_WIRE_FREE_SCHEMA,
+            "generation_route":"openrouter-visible-text-native-local-render-wire-tool-free",
+            "hosted_usage_matching":"exact-wire-tool-free-visible-native-segments",
+            "hosted_fixture_tool_policy":"none-wire-tool-free","hosted_context_turn_limit":0,
+            "hosted_context_used_count":0,"hosted_visible_used_count":53,"hosted_used_count":53,"hosted_receipt_count":53,
+            "hosted_trim_rule":"proved-native-trailing-ascii-layout-prefix",
+            "hosted_trim_whitelist_sha256":"899f8d91f6f0d4cc94d434ea46b94aa3d8e46ab4fb6e459bfbbec16236472772",
+            "hosted_trim_bound":"raw-provider-request-cap-only-nonempty-retained",
+            "hosted_trimmed_length_used_count":0
+        }).as_object().unwrap().clone());
+        let ids = [('a',26),('b',12),('d',6),('e',9)].into_iter()
+            .flat_map(|(block,count)| (0..count).map(move |i| format!("{block}{i:02}")));
+        let cases: Vec<_> = ids.map(|id| json!({
+            "id":id,"body_sha256":digest(format!("fixture-body-{id}").as_bytes()),
+            "ordered_request_sha256":digest(format!("fixture-request-{id}").as_bytes()),
+            "native_prompt_ids_sha256":digest(format!("fixture-prompt-{id}").as_bytes()),
+            "native_prompt_tokens":1000,"bucket":"0-2K"
+        })).collect();
+        let deviation = json!({
+            "schema":"cuteafd.qwen4_moe.hosted-wire-tool-free-deviation/1","id":QWEN4_WIRE_FREE_DEVIATION_ID,
+            "fixture_inventory_sha256":source["hosted_fixture_inventory_sha256"],
+            "fixture_adapter_sha256":source["hosted_fixture_adapter_sha256"],
+            "native_tokenizer_sha256":provenance["snapshot_identity"]["tokenizer_sha256"],"cases":cases
+        });
+        let mut version = json!({
+            "id":QWEN4_WIRE_FREE_DEVIATION_ID,"max_turns_per_window":1,"wire_tool_policy":"none-wire-tool-free",
+            "scored_end":"last-512-native-positions","trailing_context":"standard-v2-exact-context",
+            "json_validity":"provenance-only","deviation_manifest_sha256":qwen4_recipe_digest(&deviation).unwrap()
+        });
+        version["sha256"] = json!(qwen4_recipe_digest(&version).unwrap());
+        source["hosted_deviation_manifest_sha256"] = version["deviation_manifest_sha256"].clone();
+        source["hosted_recipe_identity_sha256"] = version["sha256"].clone();
+        let mut arm = json!({
+            "checkpoint":QWEN4_MOE_ROOT,"text_source":"api","endpoint":"https://openrouter.ai/api/v1/chat/completions",
+            "model_id":source["hosted_model"],"wire_order":"request"
+        });
+        for key in QWEN4_HOSTED_FIELDS.iter().chain(QWEN4_HOSTED_CONTEXT_FIELDS)
+            .chain(QWEN4_HOSTED_TRIM_FIELDS).chain(QWEN4_HOSTED_WIRE_FREE_FIELDS) {
+            arm[*key] = source[*key].clone();
+            provenance["gates"][*key] = source[*key].clone();
+        }
+        for key in QWEN4_HOSTED_RECEIPTS.iter().chain(QWEN4_HOSTED_CONTEXT_RECEIPTS)
+            .chain(QWEN4_HOSTED_TRIM_RECEIPTS) {
+            provenance["gates"][*key] = source[*key].clone();
+        }
+        let windows: Vec<_> = cases.iter().map(|v| json!({"id":v["id"],"bucket":v["bucket"]})).collect();
+        let panel = json!({
+            "checkpoint":QWEN4_MOE_ROOT,"generation_arm":arm,
+            "text_source_declaration":{"scored_checkpoint":QWEN4_MOE_ROOT,"text_checkpoint":QWEN4_MOE_ROOT,
+                "source_kind":"official_api","relationship":"hosted_same_model_unverified_revision_precision",
+                "evidence":{"hosted_policy_sha256":arm["hosted_policy_sha256"],"hosted_model":arm["hosted_model"],
+                "hosted_provider":arm["hosted_provider"],"hosted_response_model":arm["hosted_response_model"],
+                "hosted_usage_matching":arm["hosted_usage_matching"]}},
+            "version":"fixture-hosted-wire-tool-free-ad-1",
+            "tokenizer_sha256":deviation["native_tokenizer_sha256"],
+            "recipe":{"version":version,"deviation_manifest":deviation},"windows":windows
+        });
+        manifest["recipe_deviation"] = qwen4_wire_free_public_deviation(&source);
+        let source_hash = digest(&serde_json::to_vec(&source).unwrap());
+        provenance["source_pin"] = source;
+        let proof = &mut qualification["native_f32_qualification"];
+        for key in ["same_length_replay","longest_window_fit"] {
+            proof[key]["source_pin_sha256"] = json!(source_hash);
+        }
+        let proof_hash = digest(&serde_json::to_vec(proof).unwrap());
+        qualification["reference_validation"]["native_f32_qualification_sha256"] = json!(proof_hash);
+        (qualification,manifest,panel)
+    }
+
+    #[test]
+    fn qwen4_wire_free_generation_and_recipe_identity_are_exclusive() {
+        use super::*;
+        let (q,m,panel) = qwen4_wire_free_metadata_fixture();
+        let source = &q["reference_provenance"]["source_pin"];
+        let gates = &q["reference_provenance"]["gates"];
+        assert!(qwen4_moe_generation_identity_sources(source,gates));
+        assert!(qwen4_generation_panel_matches(source,&panel));
+        assert!(qwen4_hosted_recipe_matches(source,&panel));
+        assert_eq!(qualification_label(&q,&m).unwrap(),"reference");
+        qwen4_check_proof_bytes(&serde_json::to_vec(&q).unwrap(),&q).unwrap();
+        let dataset = dataset_identity(&q,&m,"fixture/repo",&"a".repeat(40),"fixture").unwrap();
+        assert_eq!(dataset["qualification"],"reference");
+        assert_eq!(dataset["recipe_deviation"],m["recipe_deviation"]);
+        assert_eq!(recipe_deviation_note(&dataset),Some("hosted-wire-tool-free-ad/1 (A/D cross-family non-comparable)"));
+        let (old,old_m) = qwen4_native_metadata_fixture();
+        let ordinary = dataset_identity(&old,&old_m,"fixture/repo",&"a".repeat(40),"fixture").unwrap();
+        assert!(ordinary.get("recipe_deviation").is_none());
+        assert!(recipe_deviation_note(&ordinary).is_none());
+
+        for (key,value) in [
+            ("hosted_context_used_count",json!(1)),("hosted_context_turn_limit",json!(1)),
+            ("hosted_context_used_count",json!(false)),("hosted_visible_used_count",json!(52)),
+            ("hosted_used_count",json!(54)),("hosted_receipt_count",json!(54)),
+            ("hosted_trimmed_length_used_count",json!(54)),("hosted_trimmed_length_used_count",json!(-1)),
+            ("hosted_fixture_tool_policy",json!("read-file-list-dir-only-single-call")),
+            ("hosted_fixture_inventory_sha256",json!("invalid")),("hosted_fixture_adapter_sha256",json!("invalid")),
+            ("hosted_deviation_manifest_sha256",json!("invalid")),("hosted_recipe_identity_sha256",json!("invalid")),
+            ("hosted_usage_matching",json!("exact-visible-and-structured-public-fixture-context-only")),
+            ("generation_route",json!("openrouter-visible-text-native-local-render-with-public-fixture-context")),
+        ] {
+            let mut changed = source.clone();
+            changed[key] = value.clone();
+            let mut changed_gates = gates.clone();
+            changed_gates[key] = value;
+            assert!(!qwen4_moe_generation_identity_sources(&changed,&changed_gates),"{key}");
+            assert!(!qwen4_moe_generation_identity_sources(source,&changed_gates),"{key}");
+        }
+        for key in QWEN4_HOSTED_WIRE_FREE_FIELDS {
+            let mut changed = source.clone();
+            changed.as_object_mut().unwrap().remove(*key);
+            assert!(!qwen4_moe_generation_identity_sources(&changed,gates),"{key}");
+            let mut changed = panel.clone();
+            changed["generation_arm"][*key] = json!("f".repeat(64));
+            assert!(!qwen4_generation_panel_matches(source,&changed),"{key}");
+        }
+        for key in QWEN4_HOSTED_RECEIPTS.iter().chain(QWEN4_HOSTED_CONTEXT_RECEIPTS).chain(QWEN4_HOSTED_TRIM_RECEIPTS) {
+            let mut changed = panel.clone();
+            changed["generation_arm"][*key] = json!(0);
+            assert!(!qwen4_generation_panel_matches(source,&changed),"{key}");
+        }
+        for field in ["tools","tool_choice","response_format","tool_calls"] {
+            let mut changed = panel.clone();
+            changed["generation_arm"][field] = Value::Null;
+            assert!(!qwen4_generation_panel_matches(source,&changed),"{field}");
+        }
+        let mut all_missing = source.clone();
+        let mut gates_missing = gates.clone();
+        for count in ["hosted_visible_used_count","hosted_used_count","hosted_receipt_count"] {
+            all_missing[count]=json!(52); gates_missing[count]=json!(52);
+        }
+        assert!(!qwen4_moe_generation_identity_sources(&all_missing,&gates_missing));
+
+        // Even if a caller mixes the old Standard-v2 version into the new
+        // object (or vice versa), neither schema can accept the other.
+        let old_source = &old["reference_provenance"]["source_pin"];
+        assert!(!qwen4_generation_panel_matches(old_source,&panel));
+        assert!(!qwen4_hosted_recipe_matches(old_source,&panel));
+        let mut standard = panel.clone();
+        standard["recipe"]["version"] = json!({"id":"own-text-v2","sha256":QWEN4_STANDARD_V2_RECIPE_SHA256});
+        standard["recipe"].as_object_mut().unwrap().remove("deviation_manifest");
+        standard["version"] = json!("fixture-v2");
+        assert!(qwen4_hosted_recipe_matches(old_source,&standard));
+        assert!(!qwen4_hosted_recipe_matches(source,&standard));
+        let mut reverse = standard.clone();
+        reverse["recipe"]["version"]["sha256"] = panel["recipe"]["version"]["sha256"].clone();
+        assert!(!qwen4_hosted_recipe_matches(old_source,&reverse));
+        // Keep the /4 recipe but replace only its hash by a normal v2 hash.
+        let mut changed = panel.clone();
+        changed["recipe"]["version"]["sha256"] = standard["recipe"]["version"]["sha256"].clone();
+        assert!(!qwen4_hosted_recipe_matches(source,&changed));
+        let mut changed = panel.clone();
+        changed["version"] = json!("fixture-v2");
+        assert!(!qwen4_hosted_recipe_matches(source,&changed));
+        let mut changed = panel.clone();
+        changed["recipe"]["deviation_manifest"]["cases"][0]["body_sha256"] = json!("d".repeat(64));
+        assert!(!qwen4_hosted_recipe_matches(source,&changed));
+        let mut changed = m.clone();
+        changed["recipe_deviation"]["cross_family_incomparable_blocks"] = json!(["A"]);
+        assert!(qualification_label(&q,&changed).is_err());
+        let mut changed = m.clone();
+        changed["recipe_deviation"]["recipe_identity_sha256"] = json!("b".repeat(64));
+        assert!(qualification_label(&q,&changed).is_err());
+        let mut changed = m.clone();
+        changed.as_object_mut().unwrap().remove("recipe_deviation");
+        assert!(qualification_label(&q,&changed).is_err());
+        let mut old_m = old_m;
+        old_m["recipe_deviation"] = m["recipe_deviation"].clone();
+        assert!(qualification_label(&old,&old_m).is_err());
+        let mut unrelated = m;
+        unrelated["family"] = json!("other");
+        assert!(qualification_label(&q,&unrelated).is_err());
+    }
+
+    #[test]
+    fn qwen4_wire_free_recipe_canonical_case_shape_cannot_be_resealed() {
+        use super::*;
+        // Exercise canonical sorting independently of fixture-generated hashes.
+        assert_eq!(qwen4_recipe_digest(&json!({"z":1,"a":{"z":2,"b":3}})).unwrap(),
+            digest(br#"{"a":{"b":3,"z":2},"z":1}"#));
+        let (q,_,panel) = qwen4_wire_free_metadata_fixture();
+        let source = &q["reference_provenance"]["source_pin"];
+        for (pointer,value) in [
+            ("/cases/0/native_prompt_tokens",json!(0)), ("/cases/0/native_prompt_tokens",json!(true)),
+            ("/cases/0/id",json!("a01")),("/cases/0/bucket",json!("8-16K")),
+            ("/cases/0/ordered_request_sha256",json!("invalid")),
+        ] {
+            // Recompute both hashes so these test the case checks, not just
+            // the digest comparison. No real evidence is forged/published.
+            let mut changed = panel.clone();
+            *changed["recipe"]["deviation_manifest"].pointer_mut(pointer).unwrap() = value;
+            let digest = qwen4_recipe_digest(&changed["recipe"]["deviation_manifest"]).unwrap();
+            let version = &mut changed["recipe"]["version"];
+            version["deviation_manifest_sha256"] = json!(digest);
+            version.as_object_mut().unwrap().remove("sha256");
+            let recipe_hash = qwen4_recipe_digest(version).unwrap();
+            version["sha256"] = json!(recipe_hash);
+            let mut resealed = source.clone();
+            resealed["hosted_deviation_manifest_sha256"] = json!(digest);
+            resealed["hosted_recipe_identity_sha256"] = json!(recipe_hash);
+            assert!(!qwen4_hosted_recipe_matches(&resealed,&changed),"{pointer}");
+        }
     }
 
     #[test]

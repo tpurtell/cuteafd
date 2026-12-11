@@ -539,7 +539,9 @@ pub fn verdict(run: &Run) -> Verdict {
     }
     generated.records.clear();
     context.records.clear();
-    let label = if run.dataset.as_ref().is_some_and(|d| d["qualification"] == "reference") {
+    let label = if let Some(note) = run.dataset.as_ref().and_then(crate::fidelity_dataset::recipe_deviation_note) {
+        Some(format!("reference; common policy floor, not engine calibration; {note}"))
+    } else if run.dataset.as_ref().is_some_and(|d| d["qualification"] == "reference") {
         Some("reference; common policy floor, not engine calibration".into())
     } else if run.dataset.as_ref().is_some_and(|d| d["qualification"] == "reference-only qualified") {
         Some("reference-only qualified; common policy floor, not engine calibration".into())
@@ -1303,6 +1305,23 @@ mod tests {
                 assert!(compare(&scored, &scored, 0.005, 0.005, 100, 1).is_err());
             }
         }
+    }
+
+    #[test]
+    fn wire_free_reference_deviation_labels_without_changing_verdict() {
+        let mut scored = run(8,512);
+        scored.kl_kind = "reference-top1024-plus-tail".into();
+        scored.dataset = Some(serde_json::json!({"qualification":"reference","revision":"a".repeat(40)}));
+        let ordinary = verdict(&scored);
+        scored.dataset.as_mut().unwrap()["recipe_deviation"] = serde_json::json!({
+            "id":"hosted-wire-tool-free-ad/1","cross_family_incomparable_blocks":["A","D"]});
+        let deviated = verdict(&scored);
+        assert_eq!(ordinary.pass,deviated.pass);
+        assert_eq!(ordinary.reasons,deviated.reasons);
+        assert_eq!(ordinary.generated.kl,deviated.generated.kl);
+        assert!(ordinary.label.unwrap().contains("common policy floor"));
+        assert!(deviated.label.unwrap().contains("hosted-wire-tool-free-ad/1 (A/D cross-family non-comparable)"));
+        assert!(compare(&scored,&scored,0.005,0.005,100,1).unwrap().pass);
     }
 
     #[test]
