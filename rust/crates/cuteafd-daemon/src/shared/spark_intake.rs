@@ -2221,11 +2221,16 @@ mod tests {
                 "sliding_window": 128, "vocab_size": 256, "intermediate_size": 256,
                 "n_routed_experts": 8, "num_experts_per_tok": 2, "moe_intermediate_size": 128,
             }))?;
+            use cuteafd_loader::families::mimo_v2::decode_graph::MimoDecodeCapacity;
+            // Both boot capacities (#438): the decode endpoint allocates the capacity's rows.
+            for capacity in [MimoDecodeCapacity::M64, MimoDecodeCapacity::M128] {
             for ranks in [1, 2, 6] { for rows in [1, 64, 256] { for waves in [1, 3, 4] {
                 // Reload resets the fake DSO's bounded, lifetime-wide event registry.
                 let library = fixture.load()?;
-                let endpoints = admission::spark_endpoints(rows, MimoExpertInput::Fp8)?;
-                let reservation = admission::transport_reservations(&cfg, 1, 0, rows, waves, ranks, cuteafd_core::SparkReplyFormat::Bf16)?;
+                let endpoints = admission::spark_endpoints(rows, MimoExpertInput::Fp8, capacity)?;
+                assert_eq!(endpoints[0].capacity as usize, capacity.rows());
+                let reservation = admission::transport_reservations(&cfg, 1, 0, rows, waves, ranks,
+                    cuteafd_core::SparkReplyFormat::Bf16, capacity)?;
                 let planned = reservation.iter().find(|item| item.name == "transport.spark_intake_planes").unwrap().bytes;
                 let owner = "test/mimo-endpoint-reservation";
                 let _owner = cuteafd_ffi::memory_ledger::owner(owner);
@@ -2241,12 +2246,15 @@ mod tests {
                 let actual = cuteafd_ffi::memory_ledger::snapshot()
                     .by_owner(cuteafd_ffi::memory_ledger::Space::Device, library.cuda_get_device()?)
                     .get(owner).copied().unwrap_or(0);
-                assert_eq!(planned, actual as u64, "hidden={hidden} ranks={ranks} rows={rows} waves={waves}");
+                assert_eq!(decode.rows, capacity.rows(), "decode intake rows");
+                assert_eq!(planned, actual as u64,
+                    "hidden={hidden} ranks={ranks} rows={rows} waves={waves} decode={}", capacity.rows());
                 drop((decode, prefill));
                 assert_eq!(cuteafd_ffi::memory_ledger::snapshot()
                     .by_owner(cuteafd_ffi::memory_ledger::Space::Device, library.cuda_get_device()?)
                     .get(owner).copied().unwrap_or(0), 0);
             } } }
+            }
         }
         Ok(())
     }

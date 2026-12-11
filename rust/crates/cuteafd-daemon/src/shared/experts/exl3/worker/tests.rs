@@ -1,4 +1,5 @@
 use super::*;
+use super::super::execution::Exl3Schedule;
 
 #[test]
 fn exl3_worker_checks_the_selected_response_destination() -> Result<()> {
@@ -170,6 +171,129 @@ fn gb10_schedule_runs_the_glm_flash_decode_exports_and_refuses_mislabels() -> Re
     Ok(())
 }
 
+/// `--fitq-prefill int8` (#587): a FITQ worker runs the `m<capacity>-a8` FITQ WS A8
+/// siblings of its prefill capacities and the default (or gb10) decode exports, and
+/// refuses a missing or mislabeled sibling before any weight read.
+#[test]
+fn fitq_prefill_runs_the_a8_prefill_siblings_and_refuses_mislabels() -> Result<()> {
+    use super::super::execution::{Exl3Exports, Exl3Prefill};
+    use cuteafd_loader::{plan::fitq_prefill::Policy, Exl3Codebook};
+    let package = tempfile::tempdir()?;
+    let root = package.path().join("tp2-rank0");
+    let a8 = Exl3Exports { schedule: Exl3Schedule::Default, prefill: Exl3Prefill::for_checkpoint(Policy::Int8, Exl3Codebook::Fitq) };
+    let exact = Exl3Exports { schedule: Exl3Schedule::Default, prefill: Exl3Prefill::for_checkpoint(Policy::Exact, Exl3Codebook::Fitq) };
+    assert_eq!(exact, Exl3Exports::from(Exl3Schedule::Default));
+    // MCG and MUL1 checkpoints never select A8, whatever the policy.
+    for codebook in [Exl3Codebook::Mcg, Exl3Codebook::Mul1] {
+        assert_eq!(Exl3Prefill::for_checkpoint(Policy::Int8, codebook), Exl3Prefill::A16);
+    }
+    let capacities = Exl3RowPolicy::GlmFlashK64.capacities(4096)?;
+    assert_eq!(capacities.iter().map(|&c| a8.directory(&root, c).file_name().unwrap().to_str().unwrap().to_owned())
+        .collect::<Vec<_>>(), ["m1", "m80", "m128", "m256-a8", "m1024-a8", "m2048-a8", "m2752-a8", "m4096-a8"]);
+    for &capacity in &capacities {
+        assert_eq!(exact.directory(&root, capacity), root.join(format!("m{capacity}")));
+    }
+    // The gb10 decode schedule and A8 prefill name disjoint capacities.
+    let both = Exl3Exports { schedule: Exl3Schedule::Gb10, ..a8 };
+    assert_eq!(both.directory(&root, 80), root.join("m80-gb10"));
+    assert_eq!(both.directory(&root, 4096), root.join("m4096-a8"));
+    let write = |name: &str, activations: Option<&str>, label: Option<&str>, variants: &mut Vec<serde_json::Value>| -> Result<()> {
+        let directory = root.join(name);
+        std::fs::create_dir_all(&directory)?;
+        let mut meta = serde_json::json!({"schema": "cuteafd.v41-exl3-aot.v1"});
+        if let Some(activations) = activations { meta["activations"] = activations.into(); }
+        std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&meta)?)?;
+        variants.push(serde_json::json!({"directory": format!("tp2-rank0/{name}"), "schedule": label, "decode_schedule": null}));
+        Ok(())
+    };
+    let publish = |variants: &[serde_json::Value]| -> Result<()> {
+        Ok(std::fs::write(package.path().join("manifest.json"), serde_json::to_vec(&serde_json::json!({
+            "schema": "cuteafd.exl3-package.v1", "variants": variants}))?)?)
+    };
+    let mut variants = Vec::new();
+    for &capacity in &capacities {
+        write(&format!("m{capacity}"), None, None, &mut variants)?;
+        if capacity > 128 { write(&format!("m{capacity}-a8"), Some("a8"), Some("a8"), &mut variants)?; }
+    }
+    publish(&variants)?;
+    for &capacity in &capacities {
+        a8.check_export(&root, capacity)?;
+        exact.check_export(&root, capacity)?;
+    }
+    // An A8 sibling that is an A16 export, an unlabeled one, and a missing one.
+    let mut broken = variants.clone();
+    write("m256-a8", None, Some("a8"), &mut broken)?;
+    assert!(format!("{:#}", a8.check_export(&root, 256).unwrap_err()).contains("activations"));
+    write("m256-a8", Some("a8"), Some("a8"), &mut broken)?;
+    let unlabeled = variants.iter().cloned().map(|mut variant| {
+        if variant["directory"] == "tp2-rank0/m256-a8" { variant["schedule"] = serde_json::Value::Null; }
+        variant
+    }).collect::<Vec<_>>();
+    publish(&unlabeled)?;
+    assert!(a8.check_export(&root, 256).is_err());
+    publish(&variants)?;
+    a8.check_export(&root, 256)?;
+    // An A16 directory that carries A8 activations is refused under `exact`.
+    write("m1024", Some("a8"), None, &mut broken)?;
+    assert!(exact.check_export(&root, 1024).is_err());
+    std::fs::remove_dir_all(root.join("m4096-a8"))?;
+    let missing = format!("{:#}", a8.check_export(&root, 4096).unwrap_err());
+    assert!(missing.contains("FITQ_PREFILL=exact"), "{missing}");
+    exact.check_export(&root, 4096)?;
+    Ok(())
+}
+
+/// A Spark FITQ WS A8 unit replies BF16 token sums only: partial, fused compressed and
+/// mapped FP32 replies are refused before device work (review #1866).
+#[test]
+fn fitq_ws_a8_units_reply_bf16_sums_only() {
+    fitq_ws_a8_reply(ExpertV2Dtype::Bf16, false).unwrap();
+    for output in [ExpertV2Dtype::F32, ExpertV2Dtype::F16, ExpertV2Dtype::Fp8Debug, ExpertV2Dtype::Fp8E4m3RowScaled,
+        ExpertV2Dtype::Fp8E4m3Ue8m0K32, ExpertV2Dtype::Nvfp4E2m1Fp8E4m3] {
+        let error = fitq_ws_a8_reply(output, false).unwrap_err().to_string();
+        assert!(error.contains("BF16 sums only") && error.contains("FITQ_PREFILL=exact"), "{error}");
+    }
+    assert!(fitq_ws_a8_reply(ExpertV2Dtype::Bf16, true).unwrap_err().to_string().contains("partial"));
+}
+
+/// An A8 prefill sibling never carries a decode schedule, even when the package record and
+/// the export agree on one; unknown activation labels are refused on both paths (#1866).
+#[test]
+fn a8_siblings_refuse_decode_schedules_and_unknown_activation_labels() -> Result<()> {
+    use super::super::execution::{Exl3Exports, Exl3Prefill};
+    let package = tempfile::tempdir()?;
+    let root = package.path().join("tp2-rank0");
+    let a8 = Exl3Exports { schedule: Exl3Schedule::Default, prefill: Exl3Prefill::A8 };
+    let write = |name: &str, meta: serde_json::Value, recorded: Option<&str>, label: Option<&str>| -> Result<()> {
+        let directory = root.join(name);
+        std::fs::create_dir_all(&directory)?;
+        std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&meta)?)?;
+        Ok(std::fs::write(package.path().join("manifest.json"), serde_json::to_vec(&serde_json::json!({
+            "schema": "cuteafd.exl3-package.v1", "variants": [{"directory": format!("tp2-rank0/{name}"),
+                "schedule": label, "decode_schedule": recorded}]}))?)?)
+    };
+    let schedule = "l2=2,pf1=4,pf2=8,pdl=2";
+    write("m256-a8", serde_json::json!({"activations": "a8"}), None, Some("a8"))?;
+    a8.check_export(&root, 256)?;
+    write("m256-a8", serde_json::json!({"activations": "a8", "decode_schedule": schedule}), Some(schedule), Some("a8"))?;
+    let error = format!("{:#}", a8.check_export(&root, 256).unwrap_err());
+    assert!(error.contains("decode schedule"), "{error}");
+    // Without a package manifest the standalone rule refuses it too.
+    std::fs::remove_file(package.path().join("manifest.json"))?;
+    assert!(a8.check_export(&root, 256).is_err());
+    for label in [serde_json::json!("A8"), serde_json::json!("int8"), serde_json::json!(8)] {
+        assert!(Exl3Prefill::A8.check_export(256, &serde_json::json!({"activations": label})).is_err());
+        assert!(Exl3Prefill::A16.check_export(256, &serde_json::json!({"activations": label})).is_err());
+        assert!(Exl3Prefill::A8.check_export(128, &serde_json::json!({"activations": label})).is_err());
+    }
+    for label in [serde_json::Value::Null, serde_json::json!("a16")] {
+        Exl3Prefill::A16.check_export(256, &serde_json::json!({"activations": label}))?;
+        Exl3Prefill::A8.check_export(128, &serde_json::json!({"activations": label}))?;
+        assert!(Exl3Prefill::A8.check_export(256, &serde_json::json!({"activations": label})).is_err());
+    }
+    Ok(())
+}
+
 #[test]
 fn packaged_schedule_identity_matches_exact_variant_without_a_policy_allowlist() -> Result<()> {
     let package = tempfile::tempdir()?;
@@ -189,7 +313,7 @@ fn packaged_schedule_identity_matches_exact_variant_without_a_policy_allowlist()
         }))?)?;
         Ok(())
     };
-    let schedule = Exl3Schedule::Default;
+    let schedule = Exl3Exports::default();
     for identity in [None, Some("l2=2,pf1=0,pf2=0,pdl=1"), Some("other-package-policy")] {
         write(identity, identity, None)?;
         schedule.check_export(&root, 80)?;
@@ -283,7 +407,7 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     let extent = cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill,
         capacity: unit as u32, compiled: 4096, staging_rows: unit as u32, buffered_units: 3 };
     let mut worker = Exl3Worker::new(&library, weights, &directory, unit as u32, usize::MAX,
-        Exl3Schedule::default(), Exl3Epilogue::Sum)?;
+        Exl3Exports::default(), Exl3Epilogue::Sum)?;
     worker.defer(3, unit, cuteafd_core::ExecutionOwner::Prefill)?;
     worker.prepare_waves(extent)?;
     ensure!(worker.waves.is_some() && worker.segments.is_some(), "prefill owner did not prepare merged waves");

@@ -1,5 +1,5 @@
 //! MiMo prewarm inputs keyed by checkpoint geometry and resolved layout.
-use crate::families::mimo_v2::decode_graph::{MIMO_DECODE_ROWS, MIMO_GRAPH_LEAD_OBSERVED, MIMO_GRAPH_PEER_OBSERVED};
+use crate::families::mimo_v2::decode_graph::{MimoDecodeCapacity, MIMO_DECODE_ROWS, MIMO_GRAPH_LEAD_OBSERVED, MIMO_GRAPH_PEER_OBSERVED};
 use crate::families::mimo_v2::config::MimoV2Config;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -63,14 +63,26 @@ pub fn mimo_prewarm_list() -> MimoPrewarmList {
 /// Untraced keys retain the old startup rows and an explicitly provisional
 /// byte estimate scaled by executable count. They never use another key's list.
 pub fn mimo_prewarm_layout(cfg: &MimoV2Config, ranks: usize, sparks: bool) -> MimoLayoutPrewarm {
+    mimo_prewarm_layout_for(cfg, ranks, sparks, MimoDecodeCapacity::M64)
+}
+
+/// [`mimo_prewarm_layout`] at the boot decode capacity. The checked-in traces are
+/// 64-row (`_m64`) captures, so a wider capacity never borrows them: it bootstraps
+/// every row shape `1..=decode.rows()` with the per-executable estimate until its
+/// own trace card replaces it.
+pub fn mimo_prewarm_layout_for(cfg: &MimoV2Config, ranks: usize, sparks: bool,
+    decode: MimoDecodeCapacity) -> MimoLayoutPrewarm {
     let variant = mimo_graph_variant(cfg);
-    if let Some(layout) = mimo_prewarm_list().layouts.into_iter()
-        .find(|layout| layout.variant == variant && layout.ranks == ranks && layout.sparks == sparks) {
-        return layout;
+    if decode == MimoDecodeCapacity::M64 {
+        if let Some(layout) = mimo_prewarm_list().layouts.into_iter()
+            .find(|layout| layout.variant == variant && layout.ranks == ranks && layout.sparks == sparks) {
+            return layout;
+        }
     }
-    tracing::warn!(%variant, ranks, sparks, "MiMo graph prewarm key is untraced; using bootstrap startup set and byte estimate");
-    let mut reserve_base_bytes = vec![bootstrap_bytes(cfg.layers + 1, MIMO_GRAPH_LEAD_OBSERVED)];
-    if ranks == 2 { reserve_base_bytes.push(bootstrap_bytes(cfg.layers, MIMO_GRAPH_PEER_OBSERVED)); }
+    let rows = decode.rows();
+    tracing::warn!(%variant, ranks, sparks, rows, "MiMo graph prewarm key is untraced; using bootstrap startup set and byte estimate");
+    let mut reserve_base_bytes = vec![bootstrap_bytes(cfg.layers + 1, MIMO_GRAPH_LEAD_OBSERVED, rows)];
+    if ranks == 2 { reserve_base_bytes.push(bootstrap_bytes(cfg.layers, MIMO_GRAPH_PEER_OBSERVED, rows)); }
     MimoLayoutPrewarm {
         variant,
         ranks,
@@ -78,12 +90,12 @@ pub fn mimo_prewarm_layout(cfg: &MimoV2Config, ranks: usize, sparks: bool) -> Mi
         reserve_base_bytes,
         reserve_extra_bytes: vec![2 << 20; ranks],
         entry_capture_bytes: Vec::new(),
-        entries: (1..=MIMO_DECODE_ROWS).map(|rows| MimoPrewarmEntry { rows, pin: false }).collect(),
+        entries: (1..=rows).map(|rows| MimoPrewarmEntry { rows, pin: false }).collect(),
     }
 }
 
-fn bootstrap_bytes(segments: usize, observed: (u64, u64)) -> u64 {
-    let bytes = observed.1.div_ceil(observed.0).saturating_mul(segments as u64).saturating_mul(MIMO_DECODE_ROWS as u64);
+fn bootstrap_bytes(segments: usize, observed: (u64, u64), shapes: usize) -> u64 {
+    let bytes = observed.1.div_ceil(observed.0).saturating_mul(segments as u64).saturating_mul(shapes as u64);
     bytes.div_ceil(2 << 20) * (2 << 20)
 }
 

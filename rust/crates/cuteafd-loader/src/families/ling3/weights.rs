@@ -47,7 +47,7 @@ pub fn part(cfg: &Ling3Config, name: &str) -> Option<Part> {
         FINAL_NORM => return Some(Part::FinalNorm),
         _ => {}
     }
-    if name.starts_with("model.visual.") || name.starts_with("linear_proj.") {
+    if super::vision::is_vision_tensor(name) {
         return Some(Part::Vision);
     }
     let rest = name.strip_prefix(LAYERS)?;

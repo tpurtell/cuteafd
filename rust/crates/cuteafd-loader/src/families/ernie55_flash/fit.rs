@@ -1140,7 +1140,7 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
     if request.drafter {
         let catalog = input.expert_catalog()?;
         let exl3 = catalog.exl3().context("ERNIE dSpark needs RTX-resident EXL3 experts")?;
-        let expert_workspace = crate::placement::rtx_onboard::exl3_workspace(catalog, manifest,
+        let expert_workspace = crate::placement::rtx_onboard::exl3_workspace_exact(catalog, manifest,
             DRAFT_EXPERT_ROWS as u64, draft_world)?;
         for rank in 0..draft_world {
             let plan = super::projections::WeightPlan::draft_with_outer(cfg, checkpoint, rank, draft_world, exl3, whole_outer)?;
@@ -1285,7 +1285,7 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
         // packed weight arena. This includes both tiers' vectors and descriptors.
         let resident = routed.iter().map(|&layer| exl3.resident_arena_bytes_all_ranks(
             crate::V41Exl3Layer::Backbone(layer), gpus, false)).collect::<Result<Vec<_>>>()?;
-        let workspace = crate::placement::rtx_onboard::exl3_workspace(catalog, manifest,
+        let workspace = crate::placement::rtx_onboard::exl3_workspace_exact(catalog, manifest,
             request.stage_rows as u64, gpus)?;
         (resident, workspace)
     } else { (Vec::new(), Vec::new()) };

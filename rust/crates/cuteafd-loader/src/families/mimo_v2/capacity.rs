@@ -7,7 +7,7 @@ use super::weight_arena::MimoArenaLayouts;
 use super::{MimoKvFormats, MimoV2Config, MimoWorkspaceLayout, MimoWorkspaceOptions};
 use crate::plan::checkpoint::Checkpoint;
 use crate::placement::planner::{allocation_granularity_forecast, independent_backing_slack, Lifetime};
-use crate::serving_capacity::{mimo_cache_geometry, CacheGeometryError, WeightArenaLayout,
+use crate::serving_capacity::{mimo_cache_geometry_for, CacheGeometryError, WeightArenaLayout,
     MIMO_RING_ROWS};
 use cuteafd_core::serving_capacity::{
     CapacityProfile, ContextLimits, DeviceCosts, MemoryReservation,
@@ -104,6 +104,14 @@ fn reserve(costs: &mut Vec<MemoryReservation>, name: &str, bytes: u64) {
     }
 }
 
+/// The boot decode capacity the decode workspace carries (`MimoDecodeCapacity::rows`).
+fn decode_capacity(runtime: &MimoRankRuntime) -> Result<super::decode_graph::MimoDecodeCapacity, CacheGeometryError> {
+    let rows = runtime.workspaces.iter().filter(|(_, workspace)| workspace.decode)
+        .map(|(_, workspace)| workspace.rows).max().unwrap_or(super::decode_graph::MIMO_DECODE_ROWS as u64);
+    super::decode_graph::MimoDecodeCapacity::for_rows(
+        usize::try_from(rows).map_err(|_| CacheGeometryError::Overflow("MiMo decode rows"))?)
+}
+
 /// One rank's BMS owners (RFC #402 C8), allocated with its KV pages: open-page staging for
 /// every request slot (one per ring), the seal list and the rows of its widest launch (a
 /// prefill unit, or a verify step). None unless the full-attention records are BMS pages.
@@ -112,7 +120,13 @@ fn bms_owners(cfg: &MimoV2Config, layers: usize, ranks: usize, options: &MimoCap
     let share = cfg.head_split(ranks).map_err(|_| CacheGeometryError::Unsupported {
         family: "mimo_v2", what: "KV heads cannot be partitioned over selected ranks" })?;
     let Some(bms) = super::bms::MimoBmsRank::new(&share, options.kv_cache, layers) else { return Ok(Vec::new()) };
-    let decode_rows = super::decode_graph::MIMO_DECODE_ROWS;
+    let decode_rows = decode_capacity(runtime)?.rows();
+    // BMS pages stage and seal at most one page of rows a step: a wider decode capacity
+    // (`_m128`) never admits them, exactly as the daemon's startup inventory refuses it.
+    if decode_rows > cuteafd_core::KV_BMS_SEAL_ROWS {
+        return Err(CacheGeometryError::Unsupported { family: "mimo_v2",
+            what: "BMS KV pages seal at most 64 decode rows a step; DECODE_ROWS above 64 needs non-BMS records" });
+    }
     let launch_rows = runtime.workspaces.iter().map(|(_, workspace)| workspace.rows).max().unwrap_or(0);
     let launch_rows = usize::try_from(launch_rows).map_err(|_| CacheGeometryError::Overflow("MiMo BMS launch rows"))?
         .max(decode_rows);
@@ -156,19 +170,29 @@ pub fn mimo_capacity_profiles(
     if let Some(layout) = layouts.mtp {
         weight_arenas[0].push(MimoWeightArena { layout, kind: cuteafd_core::memory_layout::MemoryKind::DrafterWeights, lifetime: Lifetime::RESIDENT });
     }
-    let cache = mimo_cache_geometry(
+    // Loading and steady MTP owners (and the SWA ring check) follow the boot decode capacity.
+    let decode = options.ranks.first().map(decode_capacity).transpose()?.unwrap_or_default();
+    // One boot capacity for every rank: the shared SWA ring check and rank-0 MTP sizing use it.
+    for runtime in &options.ranks {
+        if decode_capacity(runtime)? != decode {
+            return Err(CacheGeometryError::Unsupported { family: "mimo_v2", what: "rank decode capacities differ" });
+        }
+    }
+    let cache = mimo_cache_geometry_for(
         cfg,
         resident_options.layers,
         resident_options.coordinator_ranks,
         options.kv_cache,
         resident_options.native_mtp_layers,
+        decode,
     )?;
-    let target_cache = mimo_cache_geometry(
+    let target_cache = mimo_cache_geometry_for(
         cfg,
         resident_options.layers,
         resident_options.coordinator_ranks,
         options.kv_cache,
         0,
+        decode,
     )?;
     let before_kv_state = if resident_options.native_mtp_layers > 0 {
         // MTP stage rings/hidden history and fixed buffers are allocated in
@@ -628,6 +652,59 @@ mod tests {
         }
     }
 
+    /// #438: the offline profile refuses a 128-row decode capacity over BMS pages (rotated or
+    /// not) before sizing any BMS owner, while non-BMS records admit it.
+    #[test]
+    fn bms_pages_refuse_a_wide_decode_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        write_snapshot(dir.path(), &mimo_flash_config(), &mimo_flash_tensors(), Some(1));
+        let checkpoint = Checkpoint::open(dir.path()).unwrap();
+        let cfg = MimoV2Config::from_hf(&checkpoint.config).unwrap();
+        let widen = |mut opts: MimoCapacityOptions| {
+            for rank in &mut opts.ranks {
+                for (_, workspace) in &mut rank.workspaces {
+                    if workspace.decode { workspace.rows = 128; }
+                }
+            }
+            opts
+        };
+        for ranks in [1, 2] {
+            assert!(mimo_capacity_profiles(&checkpoint, &cfg, weights(ranks), &widen(options(ranks))).is_ok());
+            for layout in [cuteafd_core::GqaBmsKvLayout::I4m, cuteafd_core::GqaBmsKvLayout::I8I4m,
+                cuteafd_core::GqaBmsKvLayout::I8I4mr] {
+                let bms = with_full(options(ranks), cuteafd_core::MimoServingKvLayout::Bms(layout));
+                assert!(mimo_capacity_profiles(&checkpoint, &cfg, weights(ranks), &bms).is_ok());
+                let error = mimo_capacity_profiles(&checkpoint, &cfg, weights(ranks), &widen(bms)).unwrap_err();
+                assert!(matches!(error, CacheGeometryError::Unsupported { what, .. } if what.contains("64 decode rows")),
+                    "{layout:?}: {error}");
+            }
+        }
+    }
+
+    /// Review #1863: ranks booted at different decode capacities (M64 beside M128) are refused
+    /// before the shared cache/MTP geometry is built, whichever rank is the wide one.
+    #[test]
+    fn mixed_rank_decode_capacities_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        write_snapshot(dir.path(), &mimo_flash_config(), &mimo_flash_tensors(), Some(1));
+        let checkpoint = Checkpoint::open(dir.path()).unwrap();
+        let cfg = MimoV2Config::from_hf(&checkpoint.config).unwrap();
+        for wide in [0, 1] {
+            let mut opts = options(2);
+            for (_, workspace) in &mut opts.ranks[wide].workspaces {
+                if workspace.decode { workspace.rows = 128; }
+            }
+            let error = mimo_capacity_profiles(&checkpoint, &cfg, weights(2), &opts).unwrap_err();
+            assert!(matches!(error, CacheGeometryError::Unsupported { what: "rank decode capacities differ", .. }),
+                "wide rank {wide}: {error}");
+            // Every rank at M128 is consistent and admitted.
+            for (_, workspace) in &mut opts.ranks[1 - wide].workspaces {
+                if workspace.decode { workspace.rows = 128; }
+            }
+            assert!(mimo_capacity_profiles(&checkpoint, &cfg, weights(2), &opts).is_ok());
+        }
+    }
+
     #[test]
     fn bms_span_changes_only_seal_list_owner_not_launch_or_pool() {
         let dir = tempfile::tempdir().unwrap();
@@ -771,7 +848,7 @@ mod tests {
                             &cfg, ranks, rank, rows as usize, options.max_context_tokens as usize,
                             waves as usize, true, super::super::MimoExpertInput::Fp8,
                             options.kv_cache, 0, MimoPrefillOutput::LastRow, false,
-                            |_| Ok(16 << 20)).unwrap();
+                            super::super::decode_graph::MimoDecodeCapacity::M64, |_| Ok(16 << 20)).unwrap();
                     }
                     let mut resident = weights(ranks);
                     resident.checkpoint_tp = if pro { 8 } else { 1 };

@@ -7,18 +7,18 @@ impl<'a> MimoEngine<'a> {
         ensure!(self.tp2.is_none() && self.peer.is_some(), "MiMo TP2 requires a head-split peer");
         let layers = ranks[0].layers().to_vec();
         ensure!(layers == ranks[1].layers() && !layers.is_empty(), "MiMo TP2 halves disagree");
-        let rows = self.prefill_rows.max(DECODE_ROWS);
+        let rows = self.prefill_rows.max(self.decode_rows());
         let route_bytes = (rows * self.cfg.topk * 4).next_multiple_of(16) * 2;
-        let route_sizes = [vec![(DECODE_ROWS * self.cfg.topk * 4).next_multiple_of(16) * 2; 2],
+        let route_sizes = [vec![(self.decode_rows() * self.cfg.topk * 4).next_multiple_of(16) * 2; 2],
             vec![route_bytes; 2 * self.prefill_waves()]].concat();
         let routes = {
             let _owner = cuteafd_ffi::memory_ledger::owner("mimo/transport/tp2-routes");
             let routes = PeerExchange::new_abortable_sized(self.library,
             [RankDevice { device: self.device, stream: self.stream },
              RankDevice { device: self.peer.as_ref().context("MiMo peer")?.device, stream: self.stream_of(1) }],
-            &route_sizes, (DECODE_ROWS * self.cfg.topk * 4).next_multiple_of(16) * 2)?;
+            &route_sizes, (self.decode_rows() * self.cfg.topk * 4).next_multiple_of(16) * 2)?;
             let planned = cuteafd_loader::placement::families::mimo_v2::route_exchange_bytes(
-                rows as u64, self.cfg.topk as u64, self.prefill_waves() as u64)?;
+                rows as u64, self.cfg.topk as u64, self.prefill_waves() as u64, self.decode_rows() as u64)?;
             let diagnostics = if cuteafd_loader::serving_capacity::peer_wait_diagnostics() {
                 ((route_sizes.len() + 1) * std::mem::size_of::<cuteafd_ffi::peer_exchange::PeerProgress>()).max(256) as u64
             } else { 0 };
@@ -38,14 +38,14 @@ impl<'a> MimoEngine<'a> {
         self.tp2 = Some(Tp2 { layers, ranks: ranks.map(RefCell::new), combine, routes,
             source: Cell::new(RouteSource::Broadcast), checking: Cell::new(false), interval,
             steps: Cell::new(0), checks: RefCell::new(HashMap::new()), identity: RefCell::new(RouteIdentity::default()) });
-        if self.prefill_rows >= DECODE_ROWS { self.prepare_scoring_prefill()?; }
+        if self.prefill_rows >= self.decode_rows() { self.prepare_scoring_prefill()?; }
         else {
-            *self.decode_workspace.borrow_mut() = Some(self.workspace(0, DECODE_ROWS, true)?);
-            *self.peer.as_ref().context("MiMo peer")?.decode_workspace.borrow_mut() = Some(self.workspace(1, DECODE_ROWS, true)?);
+            *self.decode_workspace.borrow_mut() = Some(self.workspace(0, self.decode_rows(), true)?);
+            *self.peer.as_ref().context("MiMo peer")?.decode_workspace.borrow_mut() = Some(self.workspace(1, self.decode_rows(), true)?);
         }
         // Prime with initialized, valid routes before any peer wait is queued.
         for rank in 0..2 {
-            let owned = if self.prefill_rows >= DECODE_ROWS {
+            let owned = if self.prefill_rows >= self.decode_rows() {
                 if rank == 0 { self.workspace.borrow() }
                 else { self.peer.as_ref().context("MiMo peer")?.workspace.borrow() }
             } else if rank == 0 { self.decode_workspace.borrow() }

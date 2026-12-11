@@ -162,7 +162,7 @@ fn assert_full_context_mtp_forecast(no_mtp: bool) -> anyhow::Result<()> {
     for kv_format in [cuteafd_core::GqaPlaneKvLayout::Bf16,
         cuteafd_core::GqaPlaneKvLayout::Fp8] {
         if no_mtp && kv_format != cuteafd_core::GqaPlaneKvLayout::Bf16 { continue; }
-        let mut inputs = RuntimeInputs { vision: None, spark_owners: Vec::new(), spark_bytes: crate::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: false, bf16_target_head: crate::placement::planner::serving::BlasHead::TensorLt,
+        let mut inputs = RuntimeInputs { decode: super::decode::DecodeShape::for_rows(64)?, vision: None, spark_owners: Vec::new(), spark_bytes: crate::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: false, bf16_target_head: crate::placement::planner::serving::BlasHead::TensorLt,
             host: Default::default(), resident_weight_limit: None, spark_reply_formats: Default::default(),
             full_format: kv_format.into(), kv_format: kv_format.into(),
             inventory: Inventory { gpus: vec![GpuBudget { capacity_bytes: capacity,
@@ -2360,6 +2360,10 @@ fn mc_with_mtp_views_charge_original_bf16_and_whole_fp8_core() -> anyhow::Result
     let checkpoint = Checkpoint::open_view(&CheckpointView::select(dir.path(), CoreView::Fp8Compact)?)?;
     let contract = coordinator::CoordinatorContract::from_checkpoint(&checkpoint)?;
     let selected = native::NativeSelection::resolve(&contract, &cfg, 2, 3, 2048, None)?;
+    let stock_json: Value = serde_json::from_reader(std::fs::File::open(native_manifest(dir.path()))?)?;
+    let stock = crate::placement::inventory::ProgramsManifest::from_manifest(&stock_json)?;
+    assert!(native::WideNativeSelection::resolve(&contract, &cfg, 2, 2048, &stock).is_err());
+
     assert!(selected.resolved.programs.iter().any(|name| name == "native_attention_n128896_k4096_m64_f32"));
     assert!(!selected.resolved.programs.iter().any(|name| name == "native_attention_n128896_k4096_m4096_f32"));
     let modes = (0..cfg.layers).map(|layer| if cfg.full[layer] {
@@ -2594,4 +2598,90 @@ fn bms_csa_pages_add_headers_staging_and_mark_segments_and_keep_k1_layouts_byte_
         assert!(error.to_string().contains("RHT-128"), "{error}");
     }
     assert!(Step5KvFormats::resolve(defaults, None, Some(cuteafd_core::KvPrecision::I4m)).is_err());
+}
+
+#[test]
+#[ignore = "requires actual checkpoint metadata and private unlinked SM120 export inventory"]
+fn step5_cpu_decode_real_wide_inventory_contract() -> anyhow::Result<()> {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+    use crate::placement::inventory::{ProgramSet, ProgramsManifest};
+    let snapshot = std::path::PathBuf::from(std::env::var_os("CUTEAFD_STEP5_WIDE_SNAPSHOT")
+        .expect("real Step-5 MC snapshot required"));
+    let read_manifest = |key| -> anyhow::Result<ProgramsManifest> {
+        let path = std::env::var_os(key).expect("manifest path required");
+        let value = serde_json::from_slice(&std::fs::read(path)?)?;
+        ProgramsManifest::from_manifest(&value)
+    };
+    let stock = read_manifest("CUTEAFD_STEP5_WIDE_STOCK_MANIFEST")?;
+    let private = read_manifest("CUTEAFD_STEP5_WIDE_PRIVATE_INVENTORY")?;
+    let private_json: Value = serde_json::from_slice(&std::fs::read(std::env::var_os(
+        "CUTEAFD_STEP5_WIDE_PRIVATE_INVENTORY").expect("private inventory path required"))?)?;
+
+    let checkpoint = Checkpoint::open_view(&CheckpointView::select(&snapshot, CoreView::Fp8Compact)?)?;
+    let cfg = Config::parse(&checkpoint)?;
+    let contract = coordinator::CoordinatorContract::from_checkpoint(&checkpoint)?;
+    for ranks in [1, 2] {
+        for prefill in [64, 2048] {
+            let stock_error = native::WideNativeSelection::resolve(&contract, &cfg, ranks, prefill, &stock)
+                .unwrap_err();
+            assert!(stock_error.to_string().contains("m128"), "{stock_error:#}");
+            let wide = native::WideNativeSelection::resolve(&contract, &cfg, ranks, prefill, &private)?;
+            assert_eq!(wide.decode.resolution, crate::placement::planner::native_attention::NativeResolution::Exact);
+            // Change one capacity field in an in-memory copy of an actual
+            // compiled record; no kernel/reference is generated or run.
+            let selected = wide.decode.programs.iter().find(|name| name.contains("_m128")).unwrap();
+            let mut invalid = private_json.clone();
+            let entry = invalid["programs"].as_array_mut().unwrap().iter_mut()
+                .find(|entry| entry["name"].as_str() == Some(selected.as_str())).unwrap();
+            entry["capacity_rows"] = serde_json::json!(64);
+            let invalid = ProgramsManifest::from_manifest(&invalid)?;
+            let error = native::WideNativeSelection::resolve(&contract, &cfg, ranks, prefill, &invalid)
+                .unwrap_err().to_string();
+            assert!(error.contains(selected.as_str()), "{error}");
+
+            let mut names = ProgramSet::from_names(&["step5"], std::iter::empty::<&str>());
+            wide.augment_programs(&mut names);
+            assert!(names.names.iter().any(|name| name == "native_attention_n128896_k4096_m128_f32"));
+            assert!(names.names.iter().any(|name| name == "native_attention_n128896_k4096_m64_f32"));
+            // Use the serving ownership model, not the diagnostic all-layer
+            // head split (which deliberately splits CSA's q/k/v too).
+            let modes = (0..cfg.layers).map(|layer| if ranks == 2 && !cfg.full[layer] {
+                crate::placement::LayerMode::HeadSplit
+            } else {
+                crate::placement::LayerMode::Whole {
+                    gpu: 0, ffn: crate::placement::FfnMode::Owner }
+            }).collect::<Vec<_>>();
+            let ownership = ownership::ExecutionOwnership::new(&cfg, ranks, ownership::plan(&modes, 0, 0))?;
+            for rank in 0..ranks {
+                let layout = coordinator::RankWeightLayout::from_contract(&contract, &cfg, rank, ranks, Some(&ownership))?;
+                wide.validate_layout(&layout)?;
+                println!("TP{ranks} rank {rank} prefill {prefill}: shared resident bytes {}, decode programs {:?}",
+                    layout.resident_bytes, wide.decode.programs);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn step5_cpu_decode_owner_head_extents_match_wide_envelope() -> anyhow::Result<()> {
+    use super::decode::DecodeCapacity;
+    for (full, heads) in [(false, 32), (false, 64), (true, 64)] {
+        assert_eq!(native::layer_workspace_for_capacity(64, 64, full, heads, DecodeCapacity::M64)?,
+            native::layer_workspace(64, 64, full, heads)?);
+        assert_eq!(native::layer_workspace_for_capacity(64, 64, full, heads, DecodeCapacity::M128)?,
+            native::layer_workspace(128, 128, full, heads)?);
+        assert_eq!(native::layer_workspace_for_capacity(64, 2048, full, heads, DecodeCapacity::M128)?,
+            native::layer_workspace(128, 2048, full, heads)?);
+    }
+    for span in [1, 64, 128, 2048] {
+        let stock = native::head_planes(span)?;
+        let wide = native::head_planes_for_capacity(span, DecodeCapacity::M128)?;
+        assert_eq!(stock[0], span * 4096 * 2);
+        assert_eq!(stock[2], span.min(64) * 128896 * 4);
+        assert_eq!(wide[0], span.max(128) * 4096 * 2);
+        assert_eq!(wide[2], 128 * 128896 * 4);
+        assert_eq!(wide[3], stock[3], "no duplicate private scratch floor");
+    }
+    Ok(())
 }

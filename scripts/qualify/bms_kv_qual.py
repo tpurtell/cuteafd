@@ -4513,15 +4513,27 @@ class ServeHttpClient:
             return self.get_json("/console/memory", timeout=30.0, cookie=cookie)
         return stats
 
-    def chat_completion_greedy(
-        self,
-        *,
-        model: str,
-        messages: Sequence[Mapping[str, Any]],
-        max_tokens: int,
-        reasoning_effort: str | None = None,
-    ) -> dict[str, Any]:
-        """Executes one deterministic greedy completion (streaming SSE with plain-JSON fallback)."""
+    def preflight_mini_g9_console_secret(self) -> None:
+        """Check the configured local secret before launching; no HTTP or secret output."""
+        try:
+            if self.console_secret_file:
+                path = Path(self.console_secret_file).expanduser()
+                if path.is_file() and path.read_text(encoding="utf-8").strip():
+                    return
+        except (OSError, UnicodeError, ValueError):
+            pass
+        raise RuntimeError("Mini G9 requires a readable nonempty configured console secret") from None
+
+    def get_mini_g9_pinned_inventory(self, timeout: float = 10.0) -> Any:
+        """Read the existing console inventory, never a fabricated zero from /v1/stats."""
+        cookie = self._unlock_console_cookie()
+        if not cookie:
+            raise RuntimeError("Mini G9 requires configured console authentication for measured pinned bytes")
+        return self.get_json("/console/memory", timeout=timeout, cookie=cookie)
+
+    @staticmethod
+    def _greedy_payload(*, model: str, messages: Sequence[Mapping[str, Any]],
+                        max_tokens: int, reasoning_effort: str | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": model,
             "messages": list(messages),
@@ -4535,6 +4547,32 @@ class ServeHttpClient:
         }
         if reasoning_effort:
             payload["reasoning_effort"] = reasoning_effort
+        return payload
+
+    def count_greedy_prompt_tokens(self, *, model: str, messages: Sequence[Mapping[str, Any]],
+                                   max_tokens: int) -> Any:
+        """Serving tokenizer count for the identical text-only Chat body; no inference admission."""
+        payload = self._greedy_payload(model=model, messages=messages, max_tokens=max_tokens)
+        req = urllib.request.Request(
+            self.base_url + "/v1/bench/count_tokens",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=self._headers(content_type="application/json"), method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30.0) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def chat_completion_greedy(
+        self,
+        *,
+        model: str,
+        messages: Sequence[Mapping[str, Any]],
+        max_tokens: int,
+        reasoning_effort: str | None = None,
+        raw_cache_usage: bool = False,
+    ) -> dict[str, Any]:
+        """Executes one deterministic greedy completion (streaming SSE with plain-JSON fallback)."""
+        payload = self._greedy_payload(model=model, messages=messages, max_tokens=max_tokens,
+                                       reasoning_effort=reasoning_effort)
         req = urllib.request.Request(
             self.base_url + "/v1/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
@@ -4645,6 +4683,10 @@ class ServeHttpClient:
             "decode_s": round(decode_s, 6),
             "total_s": round(total_s, 6),
         }
+        if raw_cache_usage:
+            # Mini G9 must distinguish missing/malformed cache hit telemetry
+            # from an actual typed zero; other stages keep their old contract.
+            rec["raw_usage"] = dict(usage)
         if isinstance(usage.get("speculation"), Mapping):
             rec["speculation"] = dict(usage["speculation"])
         if token_ids is not None:
@@ -5913,6 +5955,7 @@ def wait_mini_g9_snapshot(
     record: Callable[[Any], None],
     *,
     after_request: bool,
+    expected_requests: int | None = None,
     timeout_s: float = STATS_SETTLE_TIMEOUT_S,
     poll_s: float = STATS_SETTLE_POLL_S,
     clock: Callable[[], float] = time.monotonic,
@@ -5952,8 +5995,11 @@ def wait_mini_g9_snapshot(
             if not after_request and (raw["requests"] != 0 or raw["generated_tokens"] != 0
                                       or rec["first_request"] is not None):
                 raise UnsettledStatsError("Mini G9 READY is not fresh")
+            if expected_requests is not None and raw["requests"] > expected_requests:
+                raise UnsettledStatsError("Mini G9 unexpected concurrent retired requests")
             if raw["active"] == 0 and raw["prefilling"] == 0:
-                if not after_request or (raw["requests"] >= 1 and rec["first_request"] is not None):
+                exact = expected_requests is None or raw["requests"] == expected_requests
+                if exact and (not after_request or (raw["requests"] >= 1 and rec["first_request"] is not None)):
                     return dict(raw)
         elif isinstance(raw, Mapping):
             rec = raw.get("memory_reconciliation")
@@ -5967,11 +6013,214 @@ def wait_mini_g9_snapshot(
 
 
 def _wait_mini_g9_evidence(plan: BmsQualPlan, arm: ArmSpec, client: ServeHttpClient,
-                           role: MiniG8Role, kind: str, *, after_request: bool) -> dict[str, Any]:
+                           role: MiniG8Role, kind: str, *, after_request: bool,
+                           expected_requests: int | None = None) -> dict[str, Any]:
     def record(raw: Any) -> None:
         value = raw if after_request else {"expected_role": asdict(role), "stats": raw}
         _mini_g9_evidence(plan, arm, kind, value)
-    return wait_mini_g9_snapshot(client.get_stats, record, after_request=after_request)
+    return wait_mini_g9_snapshot(client.get_stats, record, after_request=after_request,
+                                 expected_requests=expected_requests)
+
+
+_MINI_G9_PREFIX_COUNTERS = (
+    "hits", "hit_tokens", "device_hits", "host_hits", "promotions", "mark_promotions",
+    "restore_failures", "approximate_replay_hits", "approximate_lineage_hits",
+    "dead_marks", "quarantined", "captures_aborted",
+)
+_MINI_G9_HOST_COUNTERS = (
+    "device_evictions", "stores_completed", "store_bytes", "stores_failed",
+    "store_drain_timeouts", "restores", "host_hits", "restore_bytes",
+    "restore_failures", "restore_timeouts", "store_latency_sum_ns", "restore_latency_sum_ns",
+)
+_MINI_G9_PREFIX_GAUGES = (
+    "pages", "pages_free", "pages_retained", "entries_prompt", "entries_turn",
+    "marks_in_use", "marks_on_host", "marks_lost",
+)
+
+
+def _mini_g9_counters(stats: Mapping[str, Any], *, host: bool) -> dict[str, int]:
+    """Typed raw counters only; no missing/null/boolean/string-to-zero coercion."""
+    pc = stats.get("prefix_cache")
+    hc = stats.get("host_cache")
+    if (not isinstance(pc, Mapping)
+            or any(not _is_nonneg_int(pc.get(k)) for k in _MINI_G9_PREFIX_COUNTERS + _MINI_G9_PREFIX_GAUGES)
+            or type(pc.get("mark_family")) is not bool
+            or pc["pages"] != pc["pages_free"] + pc["pages_retained"]
+            or pc["marks_in_use"] + pc["marks_on_host"] !=
+               (pc["entries_prompt"] + pc["entries_turn"] if pc["mark_family"] else 0)
+            or any(pc[k] != 0 for k in ("restore_failures", "approximate_replay_hits",
+                "approximate_lineage_hits", "dead_marks", "marks_lost", "quarantined", "captures_aborted"))):
+        raise ValueError("Mini G9 invalid typed idle prefix counters/conservation")
+    out = {f"prefix.{k}": pc[k] for k in _MINI_G9_PREFIX_COUNTERS}
+    if host:
+        cfg = stats.get("host_cache_config")
+        if (not isinstance(hc, Mapping) or pc.get("host") != hc
+                or not isinstance(cfg, Mapping) or not _is_nonneg_int(cfg.get("bytes"))
+                or cfg["bytes"] != MINI_G9_HOST_BYTES or not _is_nonneg_int(cfg.get("chunk_bytes"))
+                or cfg["chunk_bytes"] <= 0 or not _is_nonneg_int(hc.get("quota_bytes"))
+                or hc["quota_bytes"] != MINI_G9_HOST_BYTES
+                or any(not _is_nonneg_int(hc.get(k)) for k in _MINI_G9_HOST_COUNTERS)
+                or any(hc[k] != 0 for k in ("stores_failed", "store_drain_timeouts",
+                                           "restore_failures", "restore_timeouts"))):
+            raise ValueError("Mini G9 invalid typed host counters or nonzero errors")
+        out.update({f"host.{k}": hc[k] for k in _MINI_G9_HOST_COUNTERS})
+    elif ("host_cache" not in stats or hc is not None or "host" not in pc or pc["host"] is not None
+          or "host_cache_config" not in stats or stats["host_cache_config"] is not None):
+        raise ValueError("Mini G9 cold arm unexpectedly reports host counters")
+    return out
+
+
+def _mini_g9_transition(before: Mapping[str, Any], after: Mapping[str, Any], *,
+                        host: bool, hit_tokens: int, source: str) -> dict[str, int]:
+    b, a = _mini_g9_counters(before, host=host), _mini_g9_counters(after, host=host)
+    delta = {key: a[key] - b[key] for key in b}
+    if (any(v < 0 for v in delta.values())
+            or after["requests"] != before["requests"] + 1
+            or after["generated_tokens"] <= before["generated_tokens"]):
+        raise ValueError("Mini G9 stale/reset counters or unexpected request transition")
+    expected = {
+        "prefix.hits": int(hit_tokens > 0),
+        "prefix.hit_tokens": hit_tokens,
+        "prefix.device_hits": int(source == "device"),
+        "prefix.host_hits": int(source == "host"),
+    }
+    if any(delta[k] != v for k, v in expected.items()):
+        raise ValueError(f"Mini G9 {source} hit/counter disagreement")
+    if source == "host":
+        if (delta["prefix.promotions"] <= 0
+                or any(delta[f"host.{k}"] <= 0 for k in ("host_hits", "restores", "restore_bytes"))):
+            raise ValueError("Mini G9 target did not perform a full host promotion/hit/restore")
+    else:
+        if delta["prefix.promotions"] != 0 or delta["prefix.mark_promotions"] != 0:
+            raise ValueError("Mini G9 unexpected promotion outside host replay")
+        if host and any(delta[f"host.{k}"] != 0 for k in ("host_hits", "restores", "restore_bytes")):
+            raise ValueError("Mini G9 unexpected host restore outside target replay")
+    return delta
+
+
+def _mini_g9_reply(reply: Mapping[str, Any], *, expected_prompt: int, hit: bool) -> int:
+    usage = reply.get("raw_usage")
+    if (not isinstance(usage, Mapping)
+            or not _is_nonneg_int(usage.get("prompt_cache_hit_tokens"))
+            or not _is_nonneg_int(usage.get("prompt_tokens"))
+            or not _is_nonneg_int(usage.get("completion_tokens"))
+            or usage["prompt_tokens"] != expected_prompt
+            or reply.get("prompt_tokens") != expected_prompt
+            or not _is_nonneg_int(reply.get("completion_tokens"))
+            or reply["completion_tokens"] <= 0
+            or usage["completion_tokens"] != reply["completion_tokens"]
+            or usage["prompt_cache_hit_tokens"] != reply.get("prompt_cache_hit_tokens")
+            or not isinstance(reply.get("content"), str)
+            or not isinstance(reply.get("reasoning_content"), str)
+            or not (reply["content"] or reply["reasoning_content"])
+            or not isinstance(reply.get("finish_reason"), str) or not reply["finish_reason"].strip()):
+        raise ValueError("Mini G9 malformed/empty completion or exact count mismatch")
+    actual_hit = usage["prompt_cache_hit_tokens"]
+    if not (0 <= actual_hit <= expected_prompt) or (actual_hit > 0) != hit:
+        raise ValueError("Mini G9 unexpected zero/positive or invalid prefix hit")
+    return actual_hit
+
+
+def _mini_g9_exact_count(raw: Any) -> int:
+    if (not isinstance(raw, Mapping) or raw.get("exact_token_count") is not True
+            or not _is_nonneg_int(raw.get("input_tokens")) or raw["input_tokens"] <= 0):
+        raise ValueError("Mini G9 missing exact serving-tokenizer count")
+    return raw["input_tokens"]
+
+
+def _mini_g9_filler_preflight(plan: BmsQualPlan, arm: ArmSpec, client: ServeHttpClient,
+                              served_model: str, seed: str, idx: int, remaining: int
+                              ) -> tuple[dict[str, Any], int]:
+    """Only send a filler whose identical Chat body was exactly counted within budget."""
+    attempts = []
+    chars = plan.g9_filler_chars
+    maximum = min(24, plan.max_tokens)
+    limit = min(remaining, MINI_G9_CONTEXT - maximum)
+    while chars >= 256 and limit > 0:
+        filler = build_g9_filler(seed, idx, chars)
+        raw = client.count_greedy_prompt_tokens(model=served_model, messages=filler["messages"], max_tokens=maximum)
+        attempts.append({"chars": chars, "remaining": remaining, "prompt_sha256": filler["prompt_sha256"], "count": raw})
+        _mini_g9_evidence(plan, arm, f"filler-{idx}-count", attempts)
+        count = _mini_g9_exact_count(raw)
+        if count <= limit:
+            return filler, count
+        # Count again after reducing characters. Character length is merely a
+        # candidate generator, never a token estimate or authorization.
+        chars //= 2
+    raise RuntimeError("Mini G9 no exact-count filler fits remaining eviction budget")
+
+
+def wait_mini_g9_pinned_inventory(
+    fetch: Callable[[float], Any], record: Callable[[Any], None], *, not_before: float,
+    timeout_s: float = 30.0, clock: Callable[[], float] = time.monotonic,
+    wall: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    """Require two fresh periodic console inventory publications after a settled cut.
+
+    The inventory timestamp is publish time, not sample start; the first new
+    publication may straddle the cut. The next distinct coordinator sample
+    starts after that publication. No prompts run while this bounded wait polls.
+    """
+    deadline = clock() + timeout_s
+    first: float | None = None
+    while clock() < deadline:
+        raw = fetch(min(10.0, deadline - clock()))
+        record(raw)
+        if clock() > deadline:
+            break
+        inv = raw.get("inventory") if isinstance(raw, Mapping) else None
+        if not isinstance(inv, Mapping):
+            raise ValueError("Mini G9 missing pinned console inventory")
+        stamp = inv.get("sampled_unix_s")
+        pinned = inv.get("pinned")
+        if (not _is_finite_number(stamp) or stamp > wall() + 1
+                or not isinstance(pinned, Mapping) or not _is_nonneg_int(pinned.get("tracked"))):
+            raise ValueError("Mini G9 invalid typed pinned inventory")
+        if inv.get("stage") == "coordinator" and stamp >= not_before:
+            if first is None:
+                first = stamp
+            elif stamp < first:
+                raise ValueError("Mini G9 pinned inventory timestamp reset")
+            elif stamp > first and clock() <= deadline:
+                return pinned["tracked"]
+        if clock() + 0.25 >= deadline:
+            break
+        sleep(0.25)
+    raise UnsettledStatsError("Mini G9 pinned inventory did not refresh after settled cut")
+
+
+def _mini_g9_pinned(plan: BmsQualPlan, arm: ArmSpec, client: ServeHttpClient, kind: str) -> int:
+    cut = time.time()
+    first: Any = None
+    def record(raw: Any) -> None:
+        nonlocal first
+        inv = raw.get("inventory") if isinstance(raw, Mapping) else None
+        if (first is None and isinstance(inv, Mapping) and inv.get("stage") == "coordinator"
+                and _is_finite_number(inv.get("sampled_unix_s")) and inv["sampled_unix_s"] >= cut):
+            first = raw
+        _mini_g9_evidence(plan, arm, f"{kind}-pinned",
+                          {"not_before": cut, "first_fresh": first, "latest": raw})
+    return wait_mini_g9_pinned_inventory(client.get_mini_g9_pinned_inventory, record, not_before=cut)
+
+
+def _mini_g9_quiet_recheck(plan: BmsQualPlan, arm: ArmSpec, client: ServeHttpClient,
+                            role: MiniG8Role, before: Mapping[str, Any], *, host: bool) -> None:
+    n = before["requests"]
+    after = _wait_mini_g9_evidence(plan, arm, client, role, "after-pinned-cut" if n > 0 else "before-pinned-cut",
+                                   after_request=n > 0, expected_requests=n)
+    counters_before = _mini_g9_counters(before, host=host)
+    counters_after = _mini_g9_counters(after, host=host)
+    # Store completions can settle asynchronously, but no new hit/restore
+    # or generated rows may occur during the pinned inventory observation.
+    exact = ("prefix.hits", "prefix.hit_tokens", "prefix.device_hits", "prefix.host_hits",
+             "prefix.promotions", "prefix.mark_promotions")
+    if host:
+        exact += ("host.host_hits", "host.restores", "host.restore_bytes")
+    if (after["generated_tokens"] != before["generated_tokens"]
+            or after.get("memory_reconciliation") != before.get("memory_reconciliation")
+            or any(counters_after[k] < v for k, v in counters_before.items())
+            or any(counters_after[k] != counters_before[k] for k in exact)):
+        raise ValueError("Mini G9 unexpected traffic/reset during pinned inventory observation")
 
 
 def run_g9_prefix_host_stage(
@@ -5993,6 +6242,7 @@ def run_g9_prefix_host_stage(
         mini_role = read_mini_g9_role(plan) if plan.family == "inkling2_mini" else None
         mini_fits = {}
         if mini_role is not None:
+            client.preflight_mini_g9_console_secret()
             for arm in plan.g9_arms:
                 text = _read_launch_report_text(arm, run_subprocess=run_subprocess)
                 _mini_g9_evidence(plan, arm, "plan", {"stdout": text})
@@ -6036,13 +6286,28 @@ def run_g9_prefix_host_stage(
                     client.get_memory_snapshot(),
                     require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
                 )
-                if mini_role is not None and not mem_before["ok"]:
-                    raise RuntimeError(f"Mini G9 {arm.arm_id} READY memory ledger failed")
+                target_count = None
+                raw_kwargs = {"raw_cache_usage": True} if mini_role is not None else {}
+                if mini_role is not None:
+                    if not mem_before["ok"]:
+                        raise RuntimeError(f"Mini G9 {arm.arm_id} READY memory ledger failed")
+                    initial = _mini_g9_counters(raw_ready, host=arm.role == "candidate")
+                    if any(initial.values()):
+                        raise ValueError("Mini G9 READY cache counters are not fresh")
+                    mem_before["pinned_tracked_bytes"] = _mini_g9_pinned(plan, arm, client, "before")
+                    _mini_g9_quiet_recheck(plan, arm, client, mini_role, raw_ready, host=arm.role == "candidate")
+                    raw_count = client.count_greedy_prompt_tokens(
+                        model=served_model, messages=target["messages"], max_tokens=plan.max_tokens)
+                    _mini_g9_evidence(plan, arm, "target-count",
+                                      {"prompt_sha256": target["prompt_sha256"], "count": raw_count})
+                    target_count = _mini_g9_exact_count(raw_count)
+                    if target_count + plan.max_tokens > MINI_G9_CONTEXT:
+                        raise ValueError("Mini G9 exact target count exceeds context")
                 if arm.role == "chunk1_ref":
                     ref_reply = client.chat_completion_greedy(
                         model=served_model,
                         messages=target["messages"],
-                        max_tokens=plan.max_tokens,
+                        max_tokens=plan.max_tokens, **raw_kwargs,
                     )
                     ref_record = {
                         "id": target["id"],
@@ -6051,15 +6316,24 @@ def run_g9_prefix_host_stage(
                         **ref_reply,
                     }
                     if mini_role is not None:
-                        after = _wait_mini_g9_evidence(plan, arm, client, mini_role, "after", after_request=True)
+                        _mini_g9_evidence(plan, arm, "reference-reply", ref_record)
+                        _mini_g9_reply(ref_record, expected_prompt=target_count, hit=False)
+                        after = _wait_mini_g9_evidence(plan, arm, client, mini_role, "after",
+                                                      after_request=True, expected_requests=1)
                         _validate_mini_g9_after(after, raw_ready)
+                        _mini_g9_transition(raw_ready, after, host=False, hit_tokens=0, source="cold")
                     mem_after = audit_bms_memory_ledger(
                         client.get_memory_snapshot(),
                         require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
                     )
+                    if mini_role is not None:
+                        mem_after["pinned_tracked_bytes"] = _mini_g9_pinned(plan, arm, client, "after")
+                        _mini_g9_quiet_recheck(plan, arm, client, mini_role, after, host=False)
                     leak_audit = check_bms_memory_leak(
                         mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
                     )
+                    if mini_role is not None and not leak_audit["ok"]:
+                        raise ValueError("Mini G9 cold memory/pinned reconciliation drift")
                     arm_receipts[arm.arm_id] = {
                         "arm": asdict(arm),
                         "served_model": served_model,
@@ -6077,7 +6351,7 @@ def run_g9_prefix_host_stage(
                 seed_reply = client.chat_completion_greedy(
                     model=served_model,
                     messages=target["messages"],
-                    max_tokens=plan.max_tokens,
+                    max_tokens=plan.max_tokens, **raw_kwargs,
                 )
                 seed_record = {
                     "id": target["id"],
@@ -6086,13 +6360,21 @@ def run_g9_prefix_host_stage(
                     **seed_reply,
                 }
                 if mini_role is not None:
-                    after_seed = _wait_mini_g9_evidence(plan, arm, client, mini_role, "after-seed", after_request=True)
+                    _mini_g9_evidence(plan, arm, "seed-reply", seed_record)
+                    _mini_g9_reply(seed_record, expected_prompt=target_count, hit=False)
+                    cold = arm_receipts[plan.g9_arms[0].arm_id]["reference"]
+                    if (cold["prompt_tokens"] != target_count
+                            or not compare_greedy_outputs([cold], [seed_record])["text_exact"]):
+                        raise ValueError("Mini G9 candidate seed differs from exact cold reference")
+                    after_seed = _wait_mini_g9_evidence(plan, arm, client, mini_role, "after-seed",
+                                                       after_request=True, expected_requests=1)
                     _validate_mini_g9_after(after_seed, raw_ready)
+                    _mini_g9_transition(raw_ready, after_seed, host=True, hit_tokens=0, source="cold")
                 # Step B: Immediate repeat (device prefix hit exactness).
                 device_repeat_reply = client.chat_completion_greedy(
                     model=served_model,
                     messages=target["messages"],
-                    max_tokens=plan.max_tokens,
+                    max_tokens=plan.max_tokens, **raw_kwargs,
                 )
                 device_repeat_record = {
                     "id": target["id"],
@@ -6100,31 +6382,53 @@ def run_g9_prefix_host_stage(
                     "prompt_sha256": target["prompt_sha256"],
                     **device_repeat_reply,
                 }
+                if mini_role is not None:
+                    _mini_g9_evidence(plan, arm, "device-repeat-reply", device_repeat_record)
+                    device_hit = _mini_g9_reply(device_repeat_record, expected_prompt=target_count, hit=True)
+                    if not compare_greedy_outputs([seed_record], [device_repeat_record])["text_exact"]:
+                        raise ValueError("Mini G9 immediate device repeat differs from seed")
+                    after_repeat = _wait_mini_g9_evidence(plan, arm, client, mini_role, "after-repeat",
+                                                         after_request=True, expected_requests=2)
+                    _validate_mini_g9_after(after_repeat, raw_ready)
+                    _mini_g9_transition(after_seed, after_repeat, host=True, hit_tokens=device_hit, source="device")
+                    latest = after_repeat
                 # Step C: Send distinct cold fillers until the device evicts into the host tier
                 # (the target is the least recently used entry, so it spills first, and stopping
                 # there keeps it resident on the host), bounded by prompts past the admitted pool.
                 assert pool_tokens is not None
-                eviction_target = math.ceil(G9_EVICTION_POOL_FACTOR * pool_tokens)
+                eviction_target = ((5 * pool_tokens) // 4 if mini_role is not None
+                                   else math.ceil(G9_EVICTION_POOL_FACTOR * pool_tokens))
                 base_hc = stats_before.get("host_cache") if isinstance(stats_before.get("host_cache"), Mapping) else {}
                 filler_records: list[dict[str, Any]] = []
                 filler_tokens = 0
                 evicted = False
                 filler_chars = plan.g9_filler_chars
-                while not evicted and (len(filler_records) < plan.g9_eviction_fillers or filler_tokens < eviction_target):
+                while not evicted and (filler_tokens < eviction_target if mini_role is not None
+                                       else (len(filler_records) < plan.g9_eviction_fillers or filler_tokens < eviction_target)):
                     if len(filler_records) >= G9_MAX_EVICTION_FILLERS:
                         break
-                    if filler_records and len(filler_records) >= plan.g9_eviction_fillers:
-                        # Size the next filler to the tokens left under the bound, at the last
-                        # filler's measured characters per token.
-                        chars_per_token = filler_chars / filler_records[-1]["prompt_tokens"]
-                        remaining = eviction_target - filler_tokens
-                        filler_chars = max(256, min(plan.g9_filler_chars, math.ceil(remaining * chars_per_token)))
-                    filler = build_g9_filler(g9_seed, len(filler_records), filler_chars)
+                    counted = None
+                    if mini_role is not None:
+                        filler, counted = _mini_g9_filler_preflight(
+                            plan, arm, client, served_model, g9_seed, len(filler_records), eviction_target - filler_tokens)
+                    else:
+                        if filler_records and len(filler_records) >= plan.g9_eviction_fillers:
+                            # Generic families retain the nominal character sizing target.
+                            chars_per_token = filler_chars / filler_records[-1]["prompt_tokens"]
+                            remaining = eviction_target - filler_tokens
+                            filler_chars = max(256, min(plan.g9_filler_chars, math.ceil(remaining * chars_per_token)))
+                        filler = build_g9_filler(g9_seed, len(filler_records), filler_chars)
                     freply = client.chat_completion_greedy(
                         model=served_model,
                         messages=filler["messages"],
-                        max_tokens=min(24, plan.max_tokens),
+                        max_tokens=min(24, plan.max_tokens), **raw_kwargs,
                     )
+                    if mini_role is not None:
+                        _mini_g9_evidence(plan, arm, f"filler-{len(filler_records)}-reply",
+                                          {"prompt_sha256": filler["prompt_sha256"], **freply})
+                        _mini_g9_reply(freply, expected_prompt=counted, hit=False)
+                        if filler_tokens + counted > eviction_target:
+                            raise ValueError("Mini G9 exact filler budget exceeded")
                     prompt_tokens_f = int(freply.get("prompt_tokens") or 0)
                     if prompt_tokens_f <= 0:
                         raise RuntimeError(f"G9 filler {filler['id']} reported no prompt_tokens; cannot size eviction")
@@ -6139,18 +6443,36 @@ def run_g9_prefix_host_stage(
                             "finish_reason": freply.get("finish_reason"),
                         }
                     )
-                    hc_now = client.get_stats().get("host_cache")
-                    if isinstance(hc_now, Mapping):
-                        evicted = all(
-                            int(hc_now.get(key) or 0) > int(base_hc.get(key) or 0)
-                            for key in ("device_evictions", "stores_completed")
-                        )
-                stats_post_evict = client.get_settled_stats()
+                    if mini_role is not None:
+                        now = _wait_mini_g9_evidence(plan, arm, client, mini_role,
+                                                    f"after-filler-{len(filler_records)-1}", after_request=True,
+                                                    expected_requests=2 + len(filler_records))
+                        _validate_mini_g9_after(now, raw_ready)
+                        _mini_g9_transition(latest, now, host=True, hit_tokens=0, source="cold")
+                        latest = now
+                        hc_now = now["host_cache"]
+                        evicted = (hc_now["device_evictions"] > after_repeat["host_cache"]["device_evictions"]
+                                   and hc_now["stores_completed"] > base_hc["stores_completed"]
+                                   and hc_now["store_bytes"] > base_hc["store_bytes"])
+                    else:
+                        hc_now = client.get_stats().get("host_cache")
+                        if isinstance(hc_now, Mapping):
+                            evicted = all(
+                                int(hc_now.get(key) or 0) > int(base_hc.get(key) or 0)
+                                for key in ("device_evictions", "stores_completed")
+                            )
+                if mini_role is not None:
+                    if not evicted:
+                        raise RuntimeError("Mini G9 eviction not exercised within exact filler budget")
+                    stats_post_evict = latest
+                    _mini_g9_evidence(plan, arm, "post-evict", stats_post_evict)
+                else:
+                    stats_post_evict = client.get_settled_stats()
                 # Step D: Re-submit exact target prefix to trigger host-tier restore.
                 restore_reply = client.chat_completion_greedy(
                     model=served_model,
                     messages=target["messages"],
-                    max_tokens=plan.max_tokens,
+                    max_tokens=plan.max_tokens, **raw_kwargs,
                 )
                 restore_record = {
                     "id": target["id"],
@@ -6159,11 +6481,19 @@ def run_g9_prefix_host_stage(
                     **restore_reply,
                 }
 
-                stats_after = client.get_settled_stats()
                 if mini_role is not None:
-                    _mini_g9_evidence(plan, arm, "post-evict", stats_post_evict)
-                    _mini_g9_evidence(plan, arm, "after", stats_after)
+                    _mini_g9_evidence(plan, arm, "restore-reply", restore_record)
+                    restore_hit = _mini_g9_reply(restore_record, expected_prompt=target_count, hit=True)
+                    stats_after = _wait_mini_g9_evidence(plan, arm, client, mini_role, "after", after_request=True,
+                                                        expected_requests=3 + len(filler_records))
                     _validate_mini_g9_after(stats_after, raw_ready)
+                    _mini_g9_transition(stats_post_evict, stats_after, host=True, hit_tokens=restore_hit, source="host")
+                    if restore_hit != device_hit:
+                        raise ValueError("Mini G9 host restore did not reuse the full device-repeat hit")
+                    if not compare_greedy_outputs([seed_record], [restore_record])["text_exact"]:
+                        raise ValueError("Mini G9 host restore differs from seed/cold reference")
+                else:
+                    stats_after = client.get_settled_stats()
                 hc_metrics = compute_hostcache_metrics(
                     stats_before,
                     stats_after,
@@ -6181,10 +6511,15 @@ def run_g9_prefix_host_stage(
                     client.get_memory_snapshot(),
                     require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
                 )
+                if mini_role is not None:
+                    mem_after["pinned_tracked_bytes"] = _mini_g9_pinned(plan, arm, client, "after")
+                    _mini_g9_quiet_recheck(plan, arm, client, mini_role, stats_after, host=True)
                 leak_audit = check_bms_memory_leak(
                     mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
                 )
 
+                if mini_role is not None and not leak_audit["ok"]:
+                    raise ValueError("Mini G9 candidate memory/pinned reconciliation drift")
                 host_tier = host_tier_exercise(hc_metrics, eviction_target=eviction_target, filler_tokens=filler_tokens)
                 arm_receipts[arm.arm_id] = {
                     "arm": asdict(arm),

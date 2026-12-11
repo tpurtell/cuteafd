@@ -10,6 +10,7 @@ pub mod config;
 pub mod routed;
 pub mod package_attestation;
 pub mod weights;
+pub mod vision;
 pub mod workspace;
 
 pub use config::{Ling3Attention, Ling3Config};

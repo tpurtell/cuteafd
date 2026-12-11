@@ -4,6 +4,7 @@ mod graph_sites;
 pub(crate) mod admission;
 pub(crate) mod bms;
 pub(crate) mod dflash;
+mod decode_inventory;
 pub(crate) mod engine;
 pub(crate) mod mtp;
 mod packed_check;
@@ -49,6 +50,11 @@ pub(crate) struct EngineArgs {
     /// Decode lanes; MiMo runs one (`LaneSupport::One`; the planner reports why).
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
     pub decode_lanes: u8,
+    /// `DECODE_ROWS`: per-lane decode/verify row budget (`auto` = 64). It resolves through the
+    /// shared planner contract, whose MiMo cap stays 64 until the `mimo*_m128` exports are
+    /// hardware qualified; the boot capacity ([`engine::MimoDecodeCapacity`]) is `_m64` or `_m128`.
+    #[arg(long, default_value = "auto")]
+    pub decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
     /// `DRAFT_KV_CACHE`: shared GQA drafter-ring storage (independent of weight precision).
     #[arg(long, default_value = "i8", value_parser = parse_draft_kv)]
     pub draft_kv_cache: cuteafd_core::WindowedPlaneKvLayout,
@@ -270,6 +276,7 @@ impl EngineArgs {
     /// ineligible.
     fn startup_live_facts(&self, cfg: &MimoV2Config, ranks: usize) -> Result<engine::LiveFacts> {
         let layout = admission::graph_layout(cfg, self, ranks)?;
+        let decode = self.decode_capacity()?;
         let family = cfg.program_family()?;
         let split_family = if ranks > 1 { Some(cfg.head_split(ranks)?.program_family()?) } else { None };
         let mut ineligible = Vec::new();
@@ -285,17 +292,40 @@ impl EngineArgs {
                 bms.label()
             ));
         }
+        ineligible.extend(engine::wide_live_ineligible(decode));
         let layers = (0..cfg.layers).map(|layer| engine::LiveLayer {
             attention: cfg.attention[layer], dense: cfg.dense[layer], split: ranks > 1, o_fp8: None, expert_quant: None,
         }).collect::<Vec<_>>();
         Ok(engine::LiveFacts {
             graphs: crate::shared::decode_graph::DecodeGraphState::effective(layout.enabled, layout.policies.iter().copied()),
+            decode,
             ineligible,
-            required: engine::required_programs(family, split_family, self.kv_formats(), &layers, ranks > 1),
+            required: engine::required_programs(family, split_family, self.kv_formats(), &layers, ranks > 1, decode),
             abi: cuteafd_ffi::LiveDecodeAbiRequirements {
                 router_select: cfg.dense.iter().any(|&dense| !dense), embed_gather_bf16: true, ..Default::default()
             },
         })
+    }
+
+    /// The boot decode capacity: `DECODE_ROWS` resolved by the shared planner contract (the
+    /// family descriptor's cap and boot demand), then rounded up to the compiled `_m64` /
+    /// `_m128` program capacity. Above 128 it is a typed refusal.
+    pub(crate) fn decode_capacity(&self) -> Result<engine::MimoDecodeCapacity> {
+        Ok(engine::MimoDecodeCapacity::for_rows(self.decode_budget()?)?)
+    }
+
+    /// The logical `DECODE_ROWS` budget the shared planner resolves: the rows one decode or
+    /// verify step schedules. [`Self::decode_capacity`] rounds it up for dispatch and buffers.
+    pub(crate) fn decode_budget(&self) -> Result<usize> {
+        let rows = cuteafd_loader::plan::resolve_decode_rows("mimo_v2",
+            cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+                requested: self.decode_rows.as_option(),
+                concurrency: self.rings.max(1) as u64,
+                decode_lanes: self.decode_lanes,
+                rtx_gpus: 1 + usize::from(self.split_device.is_some()),
+                draft_length: None,
+            })?;
+        Ok(usize::try_from(rows)?)
     }
 
     fn expert_usage_enabled(&self) -> Result<bool> {
@@ -375,6 +405,62 @@ mod draft_storage_tests {
     fn args(extra: &[&str]) -> EngineArgs {
         Command::try_parse_from(["mimo", "--snapshot", "/missing/checkpoint", "--native-lib", "/missing/native.so"]
             .into_iter().chain(extra.iter().copied())).unwrap().engine
+    }
+
+    /// `DECODE_ROWS` reaches MiMo through the shared planner contract: `auto` and 1..=64 boot
+    /// the shipping `_m64` capacity; the public cap refuses 65, 96 and 128 (naming the missing
+    /// `mimo*_m128` export) until the wide route is hardware qualified, and 129 stays refused.
+    #[test]
+    fn decode_rows_resolve_through_the_public_cap_to_a_boot_capacity() {
+        use engine::MimoDecodeCapacity;
+        assert_eq!(args(&[]).decode_capacity().unwrap(), MimoDecodeCapacity::M64);
+        for rows in ["auto", "1", "64"] {
+            assert_eq!(args(&["--decode-rows", rows]).decode_capacity().unwrap(), MimoDecodeCapacity::M64, "{rows}");
+        }
+        for rows in ["65", "96", "128", "129"] {
+            for extra in [&["--rings", "128"][..], &["--rings", "128", "--split-device", "1"]] {
+                let mut argv = vec!["--decode-rows", rows];
+                argv.extend_from_slice(extra);
+                let error = format!("{:#}", args(&argv).decode_capacity().unwrap_err());
+                assert!(error.contains(rows) && error.contains("mimo*_m128"), "{rows}: {error}");
+            }
+        }
+        assert!(Command::try_parse_from(["mimo", "--snapshot", "/s", "--native-lib", "/n.so", "--decode-rows", "0"]).is_err());
+    }
+
+    /// Review #1861 I5: a resolved budget below 64 is kept as the scheduler's row budget on the
+    /// `_m64` capacity (published as `decode-rows`), never widened to the capacity; the placed
+    /// engine records it, and every serve-loop scheduling site plans within it while only the
+    /// sampler's buffers and the startup graph ladder span the capacity.
+    #[test]
+    fn decode_rows_below_64_keep_their_budget_on_the_m64_capacity() {
+        use engine::MimoDecodeCapacity;
+        for (rows, sequences) in [(1usize, 1usize), (16, 16), (32, 16), (64, 16)] {
+            let mut resolved = args(&["--decode-rows", &rows.to_string()]);
+            let (result, facts) = cuteafd_bench::context::capture_resolved(||
+                serve::resolve_serving_capacity(&mut resolved, sequences, false));
+            result.unwrap();
+            assert_eq!(resolved.decode_budget().unwrap(), rows);
+            assert_eq!(resolved.decode_capacity().unwrap(), MimoDecodeCapacity::M64);
+            assert!(facts.0.iter().any(|(name, value)| name == "decode-rows" && *value == rows.to_string()),
+                "{rows}: {facts:?}");
+        }
+        // A budget below the lane's members refuses rather than silently widening.
+        let mut narrow = args(&["--decode-rows", "8"]);
+        assert!(serve::resolve_serving_capacity(&mut narrow, 16, false).is_err());
+        // Startup records the budget on the engine; the serve loop schedules within it.
+        assert!(include_str!("mod.rs").contains(concat!("engine.set_decode_budget(", "args.decode_budget()?)?;")));
+        let serve = include_str!("serve.rs");
+        for site in ["let room = engine.decode_budget().saturating_sub(active.len());",
+            "policy.plan(&requests, engine.decode_budget())", "policy.shape(&mut shaped, engine.decode_budget())",
+            "prefills.round_packed_excluding(limits.rows, engine.decode_budget(),",
+            "engine.prefill_capacity(), engine.decode_budget())",
+            "TokenSelector::new(engine.library, select, engine.cfg.vocab_size, engine.decode_rows())",
+            "engine.capture_decode_graphs(engine.decode_rows())"] {
+            assert!(serve.contains(site), "{site}");
+        }
+        // Only the sampler's buffers and the startup graph ladder (and its log line) use the capacity.
+        assert_eq!(serve.matches("engine.decode_rows()").count(), 3);
     }
 
     #[test]
@@ -702,7 +788,7 @@ mod source_format_tests {
             &["max-context-tokens", "pool-tokens", "prefill-rows", "prefill-waves", "prefill-span-rows",
                 "onboard", "split-device", "embedding-placement"], || {
                 crate::commands::bench::fixture_prefix().resolve_entries(16);
-                serve::resolve_serving_capacity(&mut args, 16, false);
+                serve::resolve_serving_capacity(&mut args, 16, false)?;
                 serve::serving_queue_depth(None, 16);
                 let shape = admission::resolved_prefill_shape(4, 0, 0)?;
                 assert!(shape.unit_rows > 0);
@@ -1264,7 +1350,7 @@ impl Opened {
             let mut geometries = vec![self.cfg.program_family()?];
             if split_device.is_some() { geometries.push(self.cfg.head_split(2)?.program_family()?); }
             for geometry in geometries {
-                for (cap, scale) in [("m64", "w_o_scale"), ("m4096", "w_o_kscale")] {
+                for (cap, scale) in [(args.decode_capacity()?.program_cap(), "w_o_scale"), ("m4096", "w_o_kscale")] {
                     let name = format!("{geometry}_o_w8_{cap}");
                     let spec = programs.spec(&name).with_context(|| format!(
                         "FP8-only MiMo o_proj requires {name}; export fp8_only output siblings before loading weights"))?;
@@ -1280,8 +1366,14 @@ impl Opened {
             // launch seals are its geometry family's (the head-split share under a split).
             let seal_family = *families.last().context("MiMo program families")?;
             bms::require_kernels(args.kv_formats(), &families, seal_family, |name| programs.spec(name).is_ok())?;
-            args.kv_formats().validate_p3c_programs(&families, |name| programs.spec(name).is_ok())?;
+            args.kv_formats().validate_p3c_programs(&families, args.decode_capacity()?, |name| programs.spec(name).is_ok())?;
         }
+        let mut geometries = vec![self.cfg.program_family()?];
+        if split_device.is_some() { geometries.push(self.cfg.head_split(2)?.program_family()?); }
+        decode_inventory::require(args.decode_capacity()?, &geometries, args.kv_formats(),
+            self.weight_formats.output.values().any(|&format| format == MimoProjectionRepresentation::Bf16),
+            self.weight_formats.any_fp8_output(),
+            |name| programs.spec(name).ok().map(|spec| spec.capacity_rows))?;
         let prefix_draft = serving.is_some_and(|(prefix, _)| prefix.mimo_prefix_draft);
         // Load only selected modules, then measure the admission baseline before tensors.
         // The configured bound remains a sanity cap, not a reserved GiB.
@@ -1387,7 +1479,7 @@ impl Opened {
                 experts: u32::try_from(self.cfg.experts)?, topk: u32::try_from(self.cfg.topk)?,
                 intermediate: u32::try_from(self.cfg.moe_intermediate)?, layers: u32::try_from(self.cfg.layers)?,
                 activation: cuteafd_core::ExpertActivation::SiluUnclamped };
-            let capacity = u32::try_from(engine::expert_capacity(args.prefill_rows))?;
+            let capacity = u32::try_from(engine::expert_capacity(args.prefill_rows, args.decode_capacity()?))?;
             // Decode and prefill bind distinct endpoints on one owner.
             let catalog = self.catalog.as_ref().context("MiMo Spark admission requires routed expert headers")?;
             let lanes = preflight.working_set.prefill_lanes;
@@ -1396,7 +1488,7 @@ impl Opened {
                 u64::from(capacity), lanes)?;
             let model = cuteafd_transport::worker_selection::ModelAdmission::new(
                 cuteafd_loader::families::mimo_v2::admission::spark_endpoints(
-                    args.prefill_rows, args.expert_input.into())?.to_vec(),
+                    args.prefill_rows, args.expert_input.into(), args.decode_capacity()?)?.to_vec(),
                 crate::shared::placement::spark_rings(64 << 20)?, executions)?;
             let admission = crate::shared::placement::SparkAdmission::plan_view(self.checkpoint.view.as_ref().context("MiMo Spark admission requires selected checkpoint view")?, geometry, self.catalog.as_ref(),
                 &preflight.working_set, peers.len(), model, None)?;
@@ -1453,7 +1545,7 @@ impl Opened {
                 Ok(mtp::MtpStage { layer: weights.layer, eh, enorm, hnorm, final_norm,
                     ring: zeroed(args.rings * engine::RING_ROWS * record, crate::shared::memory::Tag::drafter_kv("mimo/mtp-rings"))? })
             }).collect::<Result<Vec<_>>>()?;
-            let rows = engine::DECODE_ROWS;
+            let rows = args.decode_capacity()?.rows();
             let drafter = mtp::MtpDrafter { projection: cuteafd_ffi::draft_projection::DraftProjections::load(&programs, &[(2 * h, h)], rows)?, stages,
                 hidden: zeroed(args.rings * mtp::HIDDEN_ROWS * h * 2, crate::shared::memory::Tag::drafter_kv("mimo/mtp-hidden-rings"))?,
                 embed: scratch(rows * h * 2)?, rows_h: scratch(rows * h * 2)?, normed_e: scratch(rows * h * 2)?,
@@ -1474,7 +1566,9 @@ impl Opened {
             "MiMo coordinator weights resident after Spark admission (elapsed includes wait)");
         let pages = usize::try_from(preflight.capacity.allocated_gpu_kv_tokens)? / engine::PAGE_ROWS;
         let mut engine = engine::MimoEngine::new(&self.library, &programs, self.cfg.clone(), model, std::rc::Rc::clone(&stream_owner),
-            args.max_context, args.prefill_rows, args.prefill_span_rows, pages, args.rings, embedding, args.kv_formats(), prefill_output)?;
+            args.max_context, args.prefill_rows, args.prefill_span_rows, pages, args.rings, embedding, args.kv_formats(), prefill_output,
+            args.decode_capacity()?)?;
+        engine.set_decode_budget(args.decode_budget()?)?;
         engine.max_pool_tokens_no_onboard = preflight.placement.max_pool_tokens_no_onboard;
         engine.prefill_unit_waves = args.prefill_waves;
         // Once an engine exists, setup and body failures share the same terminal
@@ -1558,7 +1652,7 @@ impl Opened {
                 let devices = [Device { library: &self.library, id: args.device }, Device { library: &self.library, id: peer.0 }];
                 let directory = preflight.expert_directory.as_deref().context("MiMo expert package")?;
                 let layers = (tp2.first..tp2.first + tp2.layers).collect();
-                let rows = args.prefill_rows.max(engine::DECODE_ROWS);
+                let rows = engine::expert_capacity(args.prefill_rows, args.decode_capacity()?);
                 let budgets = tp2.peak_bytes.map(|bytes| bytes as usize);
                 let pair = match pushed_experts.take() {
                     Some(ranks) => {
@@ -1575,7 +1669,7 @@ impl Opened {
                 let layer_ids: Vec<_> = (range.first..range.first + range.layers).collect();
                 let coordinator = tensors.for_coordinator();
                 let directory = preflight.expert_directory.as_deref().context("MiMo expert package")?;
-                let rows = args.prefill_rows.max(engine::DECODE_ROWS);
+                let rows = engine::expert_capacity(args.prefill_rows, args.decode_capacity()?);
                 let local = match pushed_experts.take() {
                     Some(mut ranks) => {
                         ensure!(ranks.len() == 1, "MiMo whole expert push requires one rank");
@@ -1600,10 +1694,11 @@ impl Opened {
                 let draft_split = engine.drafter.as_ref().map(|draft| draft.is_split());
                 if let Some(mut layout) = drafter_report(draft_split, engine.mtp.is_some(), &physical, &preflight.solved)? {
                     if layout.kind == Kind::Mtp {
-                        use cuteafd_loader::serving_capacity::{mimo_cache_geometry, MIMO_RING_ROWS};
+                        use cuteafd_loader::serving_capacity::{mimo_cache_geometry_for, MIMO_RING_ROWS};
                         use cuteafd_loader::placement::planner::independent_backing_slack;
-                        let target = mimo_cache_geometry(&self.cfg, layers, physical.len(), args.kv_formats(), 0)?.ranks[0];
-                        let full = mimo_cache_geometry(&self.cfg, layers, physical.len(), args.kv_formats(), args.mtp)?.ranks[0];
+                        let decode = args.decode_capacity()?;
+                        let target = mimo_cache_geometry_for(&self.cfg, layers, physical.len(), args.kv_formats(), 0, decode)?.ranks[0];
+                        let full = mimo_cache_geometry_for(&self.cfg, layers, physical.len(), args.kv_formats(), args.mtp, decode)?.ranks[0];
                         let stage = args.rings as u64 * MIMO_RING_ROWS
                             * self.cfg.record_bytes(cuteafd_loader::families::mimo_v2::MimoAttention::Sliding, args.kv_formats()) as u64;
                         let history = args.rings as u64 * MIMO_RING_ROWS * self.cfg.hidden as u64 * 2;
@@ -1705,12 +1800,12 @@ impl Opened {
                 .unwrap_or_else(|| crate::shared::experts::fp8::package_directory(&args.native_lib, 1, tensors.format()));
             if let Some(window) = args.expert_window {
                 let experts = crate::shared::experts::fp8::Fp8Experts::load(&self.library, tensors, &directory, &[], 1, 0,
-                    engine::expert_capacity(args.prefill_rows), local_budget)?;
+                    engine::expert_capacity(args.prefill_rows, args.decode_capacity()?), local_budget)?;
                 return Ok(Some(engine::Experts::Streamed { experts: std::cell::RefCell::new(experts), tensors, window }));
             }
             let started = Instant::now();
             let local = crate::shared::experts::fp8::Fp8Experts::load(&self.library, tensors, &directory,
-                &moe_layers, 1, 0, engine::expert_capacity(args.prefill_rows),
+                &moe_layers, 1, 0, engine::expert_capacity(args.prefill_rows, args.decode_capacity()?),
                 local_budget)?;
             tracing::info!(layers = moe_layers.len(), elapsed_ms = started.elapsed().as_millis() as u64,
                 "MiMo FP8 experts resident on this GPU");
@@ -1730,10 +1825,11 @@ impl Opened {
             shape.flags |= cuteafd_transport::expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
             Ok(shape)
         };
+        let decode = args.decode_capacity()?;
         let endpoints = cuteafd_loader::families::mimo_v2::admission::spark_endpoints(
-            args.prefill_rows, args.expert_input.into())?;
-        let decode_shape = shape(engine::DECODE_ROWS, args.expert_input.bf16(true))?;
-        let prefill_shape = shape(engine::expert_capacity(args.prefill_rows), args.expert_input.bf16(false))?;
+            args.prefill_rows, args.expert_input.into(), decode)?;
+        let decode_shape = shape(decode.rows(), args.expert_input.bf16(true))?;
+        let prefill_shape = shape(engine::expert_capacity(args.prefill_rows, decode), args.expert_input.bf16(false))?;
         let link = |endpoint: u32, waves: usize, request: &cuteafd_transport::SparkSessionShape|
             -> Result<crate::shared::spark_intake::SparkLink<'_>> {
             let capacity = endpoints[endpoint as usize].capacity;
@@ -1850,7 +1946,7 @@ fn golden(mut args: GoldenArgs) -> Result<()> {
 fn golden_run(args: &GoldenArgs, opened: &Opened, engine: &engine::MimoEngine<'_>) -> Result<()> {
     if args.capture_graphs || engine.decode_graphs {
         let started = Instant::now();
-        let graphs = engine.capture_decode_graphs(engine::DECODE_ROWS)?;
+        let graphs = engine.capture_decode_graphs(engine.decode_rows())?;
         println!("decode graphs: {graphs} captured in {:.2} s", started.elapsed().as_secs_f64());
     }
     engine.check_tp2_routers()?;
@@ -2562,7 +2658,7 @@ fn resume_check(args: &GoldenArgs, engine: &engine::MimoEngine<'_>, tokens: &[u3
 fn prefill_prompt(args: &GoldenArgs, engine: &engine::MimoEngine<'_>, allocator: &mut engine::Allocator,
     tokens: &[u32], extra: usize) -> Result<(engine::MimoPlacement, Vec<f32>)> {
     let prompt = &tokens[..args.prefill.unwrap_or(tokens.len()).min(tokens.len())];
-    let mut placement = allocator.admit(prompt.len() + extra + engine::DECODE_ROWS)?;
+    let mut placement = allocator.admit(prompt.len() + extra + engine.decode_rows())?;
     let mut last = None;
     for chunk in prompt.chunks(engine.prefill_capacity()) {
         last = engine.prefill_device(&mut placement, chunk, false, None, None)?;

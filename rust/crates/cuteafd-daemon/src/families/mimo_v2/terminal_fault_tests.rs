@@ -93,6 +93,7 @@ fn run_case(label: &str, captured: bool, lanes: usize, injected: u32, serving: b
         embedding,
         MimoKvFormats::default(),
         MimoPrefillOutput::AllRows,
+        MimoDecodeCapacity::M64,
     )?);
     let fixture_head = engine.weights.head.allocations()[0].buffer;
     // No target layer executes. Attach actual persistent peer slots/flags and

@@ -44,7 +44,7 @@ QUALIFICATION = {"lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
                  "hy4-exl3-k4-mc-min.config", "hy4-exl3-k4-mc-max.config",
                  "hy4-exl3-k4-mc-k8-max.config", "hy4-exl3-k4-mc-k6-max.config",
                  "hy4-exl3-k4-mc-fp8-max.config",
-                 "kimi-k31-exl3-k2-mc-min.config", "kimi-k31-exl3-k2-mc-max.config", "minimax-m31-flash-nvfp4-min.config", "minimax-m31-flash-nvfp4-max.config", "kimi-k3-exl3-max.config", "kimi-k3-exl3-k6-min.config", "kimi-k3-exl3-k6-max.config", "step5-fp8-max.config", "step5-nvfp4-min.config",
+                 "kimi-k31-exl3-k2-mc-min.config", "kimi-k31-exl3-k2-mc-max.config", "minimax-m31-flash-nvfp4-min.config", "minimax-m31-flash-nvfp4-max.config", "kimi-k3-exl3-k6-min.config", "kimi-k3-exl3-k6-max.config", "step5-fp8-max.config", "step5-nvfp4-min.config",
                  "muse-spark-exl3-min.config", "muse-spark-exl3-max.config",
                  "step5-exl3-k6core-min.config", "step5-exl3-k6core-max.config",
                  "glm53-flash-exl3-k4-mc-k6-min.config", "glm53-flash-exl3-k4-mc-k6-max.config"} | ML4_QUALIFICATION | NEW_PUBLICATIONS
@@ -970,7 +970,7 @@ def test_ergo_gate_cards_match_the_pending_matrix_rows():
     assert set(entries) == {"ergo-mxfp4-min", "ergo-mc-k8-compact-min", "ergo-mc-k8-compact-max",
                             "ergo-mc-original-max", "ergo-mc-k6-compact-max", "ergo-mc-fp8-compact-max"}
     revisions = {ERGO_MXFP4: "746d7568105afa62f08e88f7632cef007897e1be",
-                 ERGO_MC: "2f920e7ecf3759b894cce2a074237237c92552d8"}
+                 ERGO_MC: "d3406adb334406347a1360670d5501c3f89fb84d"}
     for name, entry in entries.items():
         assert entry["family"] == "ergo"
         values = {**keys(ROOT / entry["config"]), **entry["set"]}
@@ -1314,7 +1314,7 @@ def test_ernie_configs_keep_measured_graph_auto_fit_defaults(profile, rtx, spark
 
 @pytest.mark.parametrize("variant,model,revision,core_view", [
     ("mxfp4", "Amazon-FMR/Ergo", "746d7568105afa62f08e88f7632cef007897e1be", None),
-    ("exl3-k4-mc", "wrldsuksgo2mars/Ergo-EXL3-K4-MC", "2f920e7ecf3759b894cce2a074237237c92552d8", "k8-compact"),
+    ("exl3-k4-mc", "wrldsuksgo2mars/Ergo-EXL3-K4-MC", "d3406adb334406347a1360670d5501c3f89fb84d", "k8-compact"),
 ])
 @pytest.mark.parametrize("profile,rtx", [("min", "1"), ("max", "2")])
 def test_ergo_qualification_configs_keep_auto_fit_defaults(variant, model, revision, core_view, profile, rtx):

@@ -24,33 +24,27 @@ impl Hy4GraphLayout {
 }
 
 /// Full-card (C1..C16, DFly2 on) decode-graph working sets. Exact-row graphs key the
-/// exact verify width (sum of 1 + draft length, up to 64) and SWA sections also key the
-/// sequence count, so C1 widths 1..7 are a small part of the full-card key space.
+/// exact verify width (sum of 1 + draft length, up to 64). SWA sections pad their
+/// member table to `min(rows, CONCURRENCY)` and no longer key the sequence count
+/// (#479), and startup prewarm captures every width, so the working set is the
+/// prewarm arena and does not follow the request mix.
+/// `Exl3Min`, `Exl3Max` and `Exl3MinSpark` (522068dd64, 2026-12-11, K8 compact, DFly2,
+/// prewarm and donors as shipped, measurement-only 4 GiB reserve, C1/2/4/5/8/12/16 x 2
+/// passes): charged 784, 976 / 948 and 764 MiB from the first window to the last, with
+/// 0 captures, 0 evictions and 0 eager runs in both passes, so growth is the 2 MiB
+/// floor. `Exl3MinSpark` is the max of zero (658 MiB) and auto (764 MiB) onboarding.
+/// These replace the member-keyed lower bounds (1,078, 1,226 / 1,216 and 1,054 MiB,
+/// growth 104-118 MiB), whose census never converged (#441).
 /// `Exl3MaxSpark` (K8 compact, DFly2, 2x RTX + 4 Sparks, no onboarding, b652d62468,
 /// 2026-11-28: `baseline` + C1/C16 + post-load C1 under a 2 GiB reserve, prewarm and
-/// donors as shipped): W1 1,420 / 1,340 MiB, growth 28 / 26 MiB, resolving to
-/// 1,704/1,760 and 1,608/1,660 MiB soft/hard. Its C1-only census (116/108 MiB, #2802)
-/// churned at C1 and C16; at the full-card reserve the timed bands are capture-free
-/// (replay still costs 2-3% at C1/C8 versus eager, #2922; ties at C16 and 32K C8).
-/// The C1-only censuses of the other layouts (`Exl3Min` 88, `Exl3Max` 100/98,
-/// `Exl3MinSpark` 86 MiB, the max of zero and auto onboarding: 491 execs, 66 decode /
-/// 425 verify misses) thrashed the same way at C5..C16 (evictions == captures,
-/// pass-2 C1 misses, `eager_soft_room`).
-/// NOT CONVERGED: these three layouts hold a lower bound until the SWA keys drop the
-/// member count (#318). Their full-card census (f0570b47c2, 2026-12-08, K8 compact,
-/// DFly2, measurement-only 4 GiB reserve, C1/2/4/5/8/12/16 x 2 passes) never evicted,
-/// but pass 2 still captured 290-575 new keys (+24-32%): the (rows, members) key space
-/// follows the request mix, so more passes chase a moving target. Each field is the
-/// larger of the scaled estimate (C1 W1 times the same rank's `Exl3MaxSpark`
-/// full-card / C1 ratio, 1420/116 and 1340/108, rounded up to 2 MiB; that rank's
-/// growth) and the census (all-passes charged high-water W1 962, 1,142 / 1,116 and
-/// 1,036 MiB, the max of zero and auto onboarding; growth half the pass-2 margin,
-/// 118, 116 / 116 and 104 MiB).
+/// donors as shipped) predates #479 and is not re-measured here: W1 1,420 / 1,340 MiB,
+/// growth 28 / 26 MiB, resolving to 1,704/1,760 and 1,608/1,660 MiB soft/hard (replay
+/// still costs 2-3% at C1/C8 versus eager, #2922; ties at C16 and 32K C8).
 const CENSUS: &[(Hy4GraphLayout, usize, WorkingSet)] = &[
-    (Hy4GraphLayout::Exl3Min, 0, WorkingSet { w1: 1078 << 20, step_growth: 118 << 20, capture_growth: 118 << 20 }),
-    (Hy4GraphLayout::Exl3Max, 0, WorkingSet { w1: 1226 << 20, step_growth: 116 << 20, capture_growth: 116 << 20 }),
-    (Hy4GraphLayout::Exl3Max, 1, WorkingSet { w1: 1216 << 20, step_growth: 116 << 20, capture_growth: 116 << 20 }),
-    (Hy4GraphLayout::Exl3MinSpark, 0, WorkingSet { w1: 1054 << 20, step_growth: 104 << 20, capture_growth: 104 << 20 }),
+    (Hy4GraphLayout::Exl3Min, 0, WorkingSet { w1: 784 << 20, step_growth: 2 << 20, capture_growth: 2 << 20 }),
+    (Hy4GraphLayout::Exl3Max, 0, WorkingSet { w1: 976 << 20, step_growth: 2 << 20, capture_growth: 2 << 20 }),
+    (Hy4GraphLayout::Exl3Max, 1, WorkingSet { w1: 948 << 20, step_growth: 2 << 20, capture_growth: 2 << 20 }),
+    (Hy4GraphLayout::Exl3MinSpark, 0, WorkingSet { w1: 764 << 20, step_growth: 2 << 20, capture_growth: 2 << 20 }),
     (Hy4GraphLayout::Exl3MaxSpark, 0, WorkingSet { w1: 1420 << 20, step_growth: 28 << 20, capture_growth: 28 << 20 }),
     (Hy4GraphLayout::Exl3MaxSpark, 1, WorkingSet { w1: 1340 << 20, step_growth: 26 << 20, capture_growth: 26 << 20 }),
 ];
@@ -110,10 +104,10 @@ mod tests {
     fn full_card_census_sets_rank_local_soft_and_hard_caps() {
         use Hy4GraphLayout::*;
         for (layout, rank, w1, step, capture, soft, hard) in [
-            (Exl3Min, 0, 1078, 118, 118, 1314, 1550),
-            (Exl3Max, 0, 1226, 116, 116, 1472, 1704),
-            (Exl3Max, 1, 1216, 116, 116, 1460, 1692),
-            (Exl3MinSpark, 0, 1054, 104, 104, 1266, 1474),
+            (Exl3Min, 0, 784, 2, 2, 942, 946),
+            (Exl3Max, 0, 976, 2, 2, 1172, 1176),
+            (Exl3Max, 1, 948, 2, 2, 1138, 1142),
+            (Exl3MinSpark, 0, 764, 2, 2, 918, 922),
             (Exl3MaxSpark, 0, 1420, 28, 28, 1704, 1760),
             (Exl3MaxSpark, 1, 1340, 26, 26, 1608, 1660),
         ] {
@@ -125,26 +119,6 @@ mod tests {
             assert_eq!(policy.base_bytes, soft << 20);
             assert_eq!(policy.bytes, hard << 20);
             assert_eq!(policy.growth_headroom, Some((2 * capture) << 20));
-        }
-    }
-
-    #[test]
-    fn unconverged_rows_take_the_larger_of_the_scaled_estimate_and_the_census() {
-        use Hy4GraphLayout::*;
-        // (layout, rank, C1-only W1, census all-passes W1, census growth) in MiB;
-        // Exl3MaxSpark rank r: full-card W1 / C1-only W1, and its growth.
-        let ratio = [(1420u64, 116u64), (1340, 108)];
-        for (layout, rank, c1, census_w1, census_growth) in [
-            (Exl3Min, 0, 88u64, 962u64, 118u64), (Exl3Max, 0, 100, 1142, 116),
-            (Exl3Max, 1, 98, 1116, 116), (Exl3MinSpark, 0, 86, 1036, 104),
-        ] {
-            let (full, base) = ratio[rank];
-            let scaled = (c1 * full).div_ceil(base).next_multiple_of(2);
-            let anchor = working_set(Some(Exl3MaxSpark), rank).unwrap();
-            let row = working_set(Some(layout), rank).unwrap();
-            assert_eq!(row.w1, scaled.max(census_w1) << 20, "{layout:?} rank {rank}");
-            let growth = (anchor.step_growth >> 20).max(census_growth) << 20;
-            assert_eq!((row.step_growth, row.capture_growth), (growth, growth), "{layout:?} rank {rank}");
         }
     }
 
@@ -164,8 +138,8 @@ mod tests {
     fn split_dfly2_delegates_to_shared_working_set_resolver() {
         let max = Some(Hy4GraphLayout::Exl3Max);
         for (rank, expected_w1, expected_soft, expected_hard) in [
-            (0, 1226, 1472, 1704),
-            (1, 1216, 1460, 1692),
+            (0, 976, 1172, 1176),
+            (1, 948, 1138, 1142),
         ] {
             let census = split_dfly2_working_set(max, rank).unwrap();
             assert_eq!(census.w1, expected_w1 << 20);
@@ -187,8 +161,8 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(reserve_policy(Hy4GraphLayout::resolve(1, 0), 1, 0, true).unwrap().bytes, 1550 << 20);
-            assert_eq!(reserve_policy(Hy4GraphLayout::resolve(2, 0), 2, 1, true).unwrap().bytes, 1692 << 20);
+            assert_eq!(reserve_policy(Hy4GraphLayout::resolve(1, 0), 1, 0, true).unwrap().bytes, 946 << 20);
+            assert_eq!(reserve_policy(Hy4GraphLayout::resolve(2, 0), 2, 1, true).unwrap().bytes, 1142 << 20);
             assert_eq!(reserve_policy(Hy4GraphLayout::resolve(2, 4), 2, 0, true).unwrap().bytes, 1760 << 20);
             assert_eq!(reserve_policy(Hy4GraphLayout::resolve(2, 4), 2, 1, true).unwrap().bytes, 1660 << 20);
             for (gpus, sparks) in [(1, 0), (1, 4), (2, 0), (2, 4)] {
