@@ -306,7 +306,10 @@ def _make_fake_peerswarm(
         if ready:
             p = Path(ready)
             tmp = p.with_suffix('.tmp')
-            tmp.write_text(json.dumps({{'ticket_seq': seq, 'resources': locks}}), encoding='utf-8')
+            tmp.write_text(
+                json.dumps({{'ticket_seq': seq, 'resources': locks, 'exclusive': req_excl}}),
+                encoding='utf-8',
+            )
             os.replace(tmp, p)
 
         while not stop['flag']:
@@ -4317,3 +4320,355 @@ def test_hermetic_proc_isolation_ignores_unrelated_host_procs_and_keeps_fail_clo
     finally:
         os.chmod(hostile_unreadable / 'environ', 0o600)
         os.chmod(hostile_unreadable / 'fd', 0o700)
+
+
+def test_required_locks_matching_acquires_single_exclusive_ticket(relatime_cluster, monkeypatch):
+    """Wave 56 #585 R4: Matching CACHE_GC_REQUIRED_LOCKS passes pre-check and acquires all required locks
+    in a single canonical --exclusive ticket across raptor, maxq, kakapo, and cassowary."""
+    cluster = relatime_cluster
+    root = cluster['raptor_cache']
+    remote_map = {
+        h: cluster['remote_caches'][h]
+        for h in ('maxq', 'kakapo', 'cassowary')
+    }
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_req_ok', cluster['tmp'] / 'dk_req_ok.json', [])
+    argv_log = cluster['tmp'] / 'ps_req_ok_argvs.jsonl'
+    logged_ps = _make_fake_peerswarm(cluster['tmp'] / 'ps_req_ok', cluster['db'], argv_log=argv_log)
+    monkeypatch.setenv('PEERSWARM_BIN', str(logged_ps))
+
+    def run_remote(host: str, payload: dict, timeout: int) -> dict:
+        return agent.run_host_agent({
+            **payload, 'cache_root': str(remote_map[host]), 'docker_bin': str(fake_dk),
+        })
+
+    # Exercise exact order, reordered+padded whitespace on raptor, and remote build hosts.
+    cases = [
+        ('raptor', root, 'build,export-mem,cpu-gate', 'build,export-mem,cpu-gate', '0'),
+        ('raptor', root, ' cpu-gate , build , export-mem ', 'build,export-mem,cpu-gate', '0'),
+        ('maxq', remote_map['maxq'], 'maxq-build', 'maxq-build', '8'),
+        ('kakapo', remote_map['kakapo'], 'kakapo', 'kakapo', '0'),
+        ('cassowary', remote_map['cassowary'], 'cassowary', 'cassowary', '0'),
+    ]
+    for idx, (host, croot, req_env, expected_lock, expected_wait) in enumerate(cases):
+        monkeypatch.delenv('CACHE_GC_REQUIRED_LOCKS', raising=False)
+        _make_file(croot / f'jit/old_{idx}.cubin', age=OLD_TS)
+        _backdate_tree(croot / 'jit', age=OLD_TS)
+        plan_file = cluster['tmp'] / f'req_ok_plan_{idx}.json'
+        ec_p, rep_p = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec=host,
+            cleanup_class='build-caches', no_kache=True, apply=False,
+            now_utc=FIXED_NOW, plan_out=plan_file,
+            remote_runner=run_remote, pr_commits_loader=lambda: {},
+            driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+            docker_bin=str(fake_dk),
+        )
+        assert ec_p == 0, rep_p
+        assert rep_p['hosts'][0]['totals']['reclaimable_build_caches'] == 1
+
+        if argv_log.exists():
+            argv_log.unlink()
+        monkeypatch.setenv('CACHE_GC_REQUIRED_LOCKS', req_env)
+        apply_out = cluster['tmp'] / f'req_ok_apply_{idx}.json'
+        ec_a, rep_a = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec=host,
+            cleanup_class='build-caches', no_kache=True, apply=True, actor='operator-ui',
+            plan_in=plan_file, plan_out=apply_out,
+            now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+            remote_runner=run_remote, pr_commits_loader=lambda: {},
+            driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+            docker_bin=str(fake_dk),
+        )
+        assert ec_a == 0, rep_a
+        h_res = rep_a['hosts'][0]
+        assert h_res['status'] == 'ok'
+        assert h_res['host_lease']['exclusive'] is True
+        assert h_res['host_lease']['lock'] == expected_lock
+        assert rep_a['totals']['removed_build_caches'] == 1
+        assert (croot / 'jit').is_dir() and list((croot / 'jit').iterdir()) == []
+
+        hold_argvs = [
+            a for a in (json.loads(line) for line in argv_log.read_text(encoding='utf-8').splitlines())
+            if a[:2] == ['resource', 'hold']
+        ]
+        assert len(hold_argvs) == 1, hold_argvs
+        av = hold_argvs[0]
+        assert '--exclusive' in av, av
+        assert av[av.index('--locks') + 1] == expected_lock, av
+        assert av[av.index('--wait') + 1] == expected_wait, av
+
+        # Verify the recorded SQLite ticket held every required lock exclusively in one row.
+        conn = sqlite3.connect(str(cluster['db']))
+        row = conn.execute(
+            'SELECT resources_json, exclusive, state FROM resource_tickets WHERE seq = ?',
+            (h_res['host_lease']['ticket_seq'],),
+        ).fetchone()
+        conn.close()
+        assert row is not None
+        assert json.loads(row[0]) == expected_lock.split(',')
+        assert row[1] == 1
+        assert row[2] == 'released'
+
+
+def test_required_locks_malformed_unknown_uncovered_and_bad_grant_fail_closed(relatime_cluster, monkeypatch):
+    """Wave 56 #585 R4: Empty/malformed, unknown, uncovered, or improperly granted CACHE_GC_REQUIRED_LOCKS
+    MUST fail closed BEFORE acquiring any lease or deleting any build cache."""
+    cluster = relatime_cluster
+    root = cluster['raptor_cache']
+    maxq_cache = cluster['remote_caches']['maxq']
+    _make_file(root / 'jit/protected_raptor.cubin', age=OLD_TS)
+    _backdate_tree(root / 'jit', age=OLD_TS)
+    _make_file(maxq_cache / 'jit/protected_maxq.cubin', age=OLD_TS)
+    _backdate_tree(maxq_cache / 'jit', age=OLD_TS)
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_req_fc', cluster['tmp'] / 'dk_req_fc.json', [])
+    argv_log = cluster['tmp'] / 'ps_req_fc_argvs.jsonl'
+    logged_ps = _make_fake_peerswarm(cluster['tmp'] / 'ps_req_fc', cluster['db'], argv_log=argv_log)
+    monkeypatch.setenv('PEERSWARM_BIN', str(logged_ps))
+
+    remote_calls: list[str] = []
+
+    def run_remote(host: str, payload: dict, timeout: int) -> dict:
+        remote_calls.append(host)
+        return agent.run_host_agent({
+            **payload, 'cache_root': str(cluster['remote_caches'][host]), 'docker_bin': str(fake_dk),
+        })
+
+    plan_raptor = cluster['tmp'] / 'req_fc_raptor_plan.json'
+    ec_pr, _ = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='build-caches', no_kache=True, apply=False,
+        now_utc=FIXED_NOW, plan_out=plan_raptor,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+    )
+    assert ec_pr == 0
+
+    plan_maxq = cluster['tmp'] / 'req_fc_maxq_plan.json'
+    ec_pm, _ = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='maxq',
+        cleanup_class='build-caches', no_kache=True, apply=False,
+        now_utc=FIXED_NOW, plan_out=plan_maxq,
+        remote_runner=run_remote, pr_commits_loader=lambda: {},
+        driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+        docker_bin=str(fake_dk),
+    )
+    assert ec_pm == 0
+
+    # 1. Empty / malformed env values raise ConfigError (and exit 2 on CLI) with zero lease calls or deletions.
+    for bad_env in ('', '   ', ',', 'build,', ',build', 'build,,cpu-gate', 'build, ,cpu-gate', 'build,bad lock', '-flag'):
+        if argv_log.exists():
+            argv_log.unlink()
+        monkeypatch.setenv('CACHE_GC_REQUIRED_LOCKS', bad_env)
+        with pytest.raises(mh.ConfigError, match='CACHE_GC_REQUIRED_LOCKS'):
+            mh.run_multihost_gc(
+                cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+                cleanup_class='build-caches', no_kache=True, apply=True, actor='operator-ui',
+                plan_in=plan_raptor, now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+                pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+                systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+            )
+        assert not argv_log.exists()
+        assert (root / 'jit/protected_raptor.cubin').is_file()
+
+    # CLI check for empty value too.
+    cli_env = dict(os.environ, CACHE_GC_REQUIRED_LOCKS='', PEERSWARM_BIN=str(logged_ps))
+    proc_bad = subprocess.run(
+        [
+            sys.executable, str(SCRIPT),
+            '--root', str(root),
+            '--peerswarm-config', str(cluster['config']),
+            '--peerswarm-db', str(cluster['db']),
+            '--hosts', 'raptor', '--no-placement-prune',
+            '--class', 'build-caches', '--no-kache', '--apply',
+            '--plan-in', str(plan_raptor), '--actor', 'operator-ui',
+        ],
+        capture_output=True, text=True, env=cli_env, timeout=30,
+    )
+    assert proc_bad.returncode == 2
+    assert 'CACHE_GC_REQUIRED_LOCKS' in proc_bad.stderr
+    assert (root / 'jit/protected_raptor.cubin').is_file()
+
+    # 2. Unknown locks (not defined in peerswarm.toml) fail closed with status='error', exit_code=2,
+    #    report written to --plan-out, ZERO lease calls, and ZERO deletions.
+    cfg_no_exp = cluster['tmp'] / 'peerswarm_no_exp_req.toml'
+    cfg_no_exp.write_text(
+        SAMPLE_PEERSWARM_TOML
+        .replace('"build", "export-mem", "cpu-gate"', '"build", "cpu-gate"')
+        .replace('[resources.definitions.export-mem]\ncapacity = 1\n\n', ''),
+        encoding='utf-8',
+    )
+    unknown_cases = [
+        (cluster['config'], 'raptor', plan_raptor, 'build,export-mem,cpu-gate,ghost-lock', 'ghost-lock'),
+        (cfg_no_exp, 'raptor', plan_raptor, 'build,export-mem,cpu-gate', 'export-mem'),
+    ]
+    for idx, (cfg_path, host, pfile, req_val, expected_missing) in enumerate(unknown_cases):
+        if argv_log.exists():
+            argv_log.unlink()
+        monkeypatch.setenv('CACHE_GC_REQUIRED_LOCKS', req_val)
+        out_path = cluster['tmp'] / f'req_unk_out_{idx}.json'
+        ec, rep = mh.run_multihost_gc(
+            cache_root=root, config_path=cfg_path, hosts_spec=host,
+            peerswarm_db=cluster['db'],
+            cleanup_class='build-caches', no_kache=True, apply=True, actor='operator-ui',
+            plan_in=pfile, plan_out=out_path,
+            now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+        assert ec == 2, rep
+        h_res = rep['hosts'][0]
+        assert h_res['status'] == 'error'
+        assert h_res['skip_reason'] == 'required_locks_unknown'
+        assert expected_missing in h_res['error']
+        assert h_res['removed'] == []
+        assert not argv_log.exists()
+        assert json.loads(out_path.read_text(encoding='utf-8'))['hosts'][0]['status'] == 'error'
+        assert (root / 'jit/protected_raptor.cubin').is_file()
+
+    # 3. Uncovered known locks (e.g. gpu0 or kakapo on raptor; maxq on maxq) fail closed BEFORE any lease/SSH/deletion.
+    uncovered_cases = [
+        ('raptor', plan_raptor, 'build,export-mem,cpu-gate,gpu0', 'gpu0'),
+        ('raptor', plan_raptor, 'kakapo', 'kakapo'),
+        ('maxq', plan_maxq, 'maxq,maxq-build', 'maxq'),
+    ]
+    for idx, (host, pfile, req_val, expected_uncovered) in enumerate(uncovered_cases):
+        if argv_log.exists():
+            argv_log.unlink()
+        remote_calls.clear()
+        monkeypatch.setenv('CACHE_GC_REQUIRED_LOCKS', req_val)
+        out_path = cluster['tmp'] / f'req_uncov_out_{idx}.json'
+        ec, rep = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec=host,
+            cleanup_class='build-caches', no_kache=True, apply=True, actor='operator-ui',
+            plan_in=pfile, plan_out=out_path,
+            now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+            remote_runner=run_remote, pr_commits_loader=lambda: {},
+            driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+            docker_bin=str(fake_dk),
+        )
+        assert ec == 2, rep
+        h_res = rep['hosts'][0]
+        assert h_res['status'] == 'error'
+        assert h_res['skip_reason'] == 'required_locks_uncovered'
+        assert expected_uncovered in h_res['error']
+        assert h_res['removed'] == []
+        assert h_res['ssh_invoked'] is False
+        assert remote_calls == []
+        assert not argv_log.exists()
+        assert json.loads(out_path.read_text(encoding='utf-8'))['hosts'][0]['status'] == 'error'
+        assert (root / 'jit/protected_raptor.cubin').is_file()
+        assert (maxq_cache / 'jit/protected_maxq.cubin').is_file()
+
+    # 4. Belt-and-braces post-grant check: a lease manager returning a non-exclusive or under-covering grant
+    #    MUST STILL fail closed BEFORE any deletion!
+    monkeypatch.setenv('CACHE_GC_REQUIRED_LOCKS', 'build,export-mem,cpu-gate')
+
+    @contextmanager
+    def bad_lease_mgr(_spec, _lock_name, **_kwargs):
+        yield mh.LeaseGrant(
+            acquired=True,
+            lock='build,cpu-gate',
+            ticket_seq=999,
+            exclusive=True,
+            status='ok',
+            granted_resources=('build', 'cpu-gate'),
+        )
+
+    ec_bad_grant, rep_bad_grant = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='build-caches', no_kache=True, apply=True, actor='operator-ui',
+        plan_in=plan_raptor, now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+        lease_manager=bad_lease_mgr,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+    )
+    assert ec_bad_grant == 2, rep_bad_grant
+    assert rep_bad_grant['hosts'][0]['status'] == 'error'
+    assert rep_bad_grant['hosts'][0]['skip_reason'] == 'required_locks_not_held'
+    assert 'export-mem' in rep_bad_grant['hosts'][0]['error']
+    assert (root / 'jit/protected_raptor.cubin').is_file()
+
+    # 5. Also verify acquire_peerswarm_host_lease rejects a broken peerswarm binary whose ready-file
+    #    reports partial resources or exclusive=False (zero deletions!).
+    for idx, (grant_payload, expected_reason) in enumerate((
+        ({'ticket_seq': 701, 'resources': ['build', 'cpu-gate'], 'exclusive': True}, 'lease_grant_mismatch'),
+        ({'ticket_seq': 702, 'resources': ['build', 'export-mem', 'cpu-gate'], 'exclusive': False}, 'lease_not_exclusive'),
+    )):
+        bad_ps = cluster['tmp'] / f'bad_ps_{idx}'
+        bad_ps.write_text(textwrap.dedent(f"""\
+            #!{sys.executable}
+            import json, os, signal, sys, time
+            from pathlib import Path
+            args = sys.argv[1:]
+            ready = args[args.index('--ready-file') + 1]
+            p = Path(ready)
+            tmp = p.with_suffix('.tmp')
+            tmp.write_text({json.dumps(grant_payload)!r}, encoding='utf-8')
+            os.replace(tmp, p)
+            stop = {{'flag': False}}
+            signal.signal(signal.SIGTERM, lambda _s, _f: stop.__setitem__('flag', True))
+            while not stop['flag']:
+                time.sleep(0.02)
+        """), encoding='utf-8')
+        bad_ps.chmod(0o755)
+        ec_bp, rep_bp = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='build-caches', no_kache=True, apply=True, actor='operator-ui',
+            plan_in=plan_raptor, now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+            peerswarm_bin=str(bad_ps),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+        assert ec_bp == 2, (idx, rep_bp)
+        assert rep_bp['hosts'][0]['status'] == 'error'
+        assert rep_bp['hosts'][0]['skip_reason'] == expected_reason
+        assert rep_bp['hosts'][0]['removed'] == []
+        assert (root / 'jit/protected_raptor.cubin').is_file()
+
+
+def test_zero_candidate_apply_plan_in_skips_exclusive_lease_with_and_without_required_locks(relatime_cluster, monkeypatch):
+    """Wave 56 #585 R4: A 0-candidate build-caches --apply --plan-in MUST succeed cleanly without taking
+    any exclusive lease, both when CACHE_GC_REQUIRED_LOCKS is unset (Withheld) and when set."""
+    cluster = relatime_cluster
+    root = cluster['raptor_cache']
+    # Fresh file (<24h) -> 0 reclaimable build-cache candidates.
+    _make_file(root / 'jit/fresh.cubin', age=FRESH_TS)
+    _backdate_tree(root / 'jit', age=FRESH_TS)
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_zero', cluster['tmp'] / 'dk_zero.json', [])
+    argv_log = cluster['tmp'] / 'ps_zero_argvs.jsonl'
+    logged_ps = _make_fake_peerswarm(cluster['tmp'] / 'ps_zero', cluster['db'], argv_log=argv_log)
+    monkeypatch.setenv('PEERSWARM_BIN', str(logged_ps))
+    monkeypatch.delenv('CACHE_GC_REQUIRED_LOCKS', raising=False)
+
+    empty_plan = cluster['tmp'] / 'zero_cand_plan.json'
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='build-caches', no_kache=True, apply=False,
+        now_utc=FIXED_NOW, plan_out=empty_plan,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+    )
+    assert ec_p == 0, rep_p
+    assert rep_p['hosts'][0]['candidates'] == []
+
+    for label, env_val in (('unset', None), ('set', 'build,export-mem,cpu-gate')):
+        if argv_log.exists():
+            argv_log.unlink()
+        if env_val is None:
+            monkeypatch.delenv('CACHE_GC_REQUIRED_LOCKS', raising=False)
+        else:
+            monkeypatch.setenv('CACHE_GC_REQUIRED_LOCKS', env_val)
+
+        ec_a, rep_a = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='build-caches', no_kache=True, apply=True, actor='operator-ui',
+            plan_in=empty_plan, now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+        assert ec_a == 0, (label, rep_a)
+        assert rep_a['hosts'][0]['status'] == 'ok'
+        assert rep_a['hosts'][0]['removed'] == []
+        assert not argv_log.exists(), f'unexpected lease taken for 0-candidate apply ({label}): {argv_log.read_text()}'
+        assert (root / 'jit/fresh.cubin').is_file()
