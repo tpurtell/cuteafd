@@ -667,8 +667,11 @@ fn panel_documents(root: &Path, manifest: &Value) -> Result<(Value, Value)> {
     qualification_label(&qualification, manifest)?;
     if manifest["family"] == "qwen4_moe" {
         qwen4_check_proof_bytes(&qualification_bytes, &qualification)?;
-        ensure!(panel["publication_provenance"]["source_set_sha256"] == manifest["set_sha256"],
-            "native panel source set provenance differs");
+        ensure!(panel["publication_provenance"]["source_set_sha256"] == manifest["set_sha256"]
+            && panel["reference_snapshot"] == qualification["native_f32_qualification"]["snapshot_identity"]
+            && panel["tokenizer_sha256"] == panel["reference_snapshot"]["tokenizer_sha256"]
+            && panel["recipe"]["version"]["id"] == "own-text-v2",
+            "native panel source set or snapshot provenance differs");
     }
     if matches!(qualification["kind"].as_str(), Some("reference" | "reference_only")) {
         ensure!(panel["checkpoint"] == manifest["checkpoint"]
@@ -711,6 +714,8 @@ fn parse_panel_window(raw: &Value, qualification: &Value, manifest: &Value) -> R
             && proof["positions_sha256"] == digest(&serde_json::to_vec(&sealed_positions(&window))?)
             && window.tokens.len() - window.score_from == 512,
             "native window token/role/score geometry differs: {}", window.id);
+        ensure!(window.block != "C" || window.roles.iter().all(|r| r == "ctx"),
+            "native plain-code rows are context only");
         if window.id == "legacy" {
             ensure!(window.tokens.len() == 513 && window.score_from == 1
                 && window.roles.iter().all(|r| r == "ctx")
@@ -1343,6 +1348,9 @@ fn qwen4_moe_reference_sources(provenance: &Value, manifest: &Value, qualificati
         && gates["probe_compute_capability"] == provenance["runtime"]["compute_capability"]
         && gates["payload_verified"] == true && gates["payload_shards"] == 33
         && qwen4_hosted_schema(&source["generation_identity_schema"])
+        && source["hosted_model"] == "qwen/qwen4-35b-a3b"
+        && source["hosted_response_model"] == "qwen/qwen4-35b-a3b"
+        && source["hosted_provider"] == "Alibaba"
         && qwen4_moe_generation_identity_sources(source, gates)
         && source.get("legacy_reference_sha256").is_none()
         && source.get("sparse_receipt_sha256").is_none() && source.get("cast_trace_sha256").is_none()
@@ -1479,6 +1487,10 @@ fn qwen4_native_fit(proof: &Value, windows: &serde_json::Map<String, Value>,
         && fit["tokens_sha256"] == window["tokens_sha256"]
         && fit["logits_sha256"] == window["logits_sha256"] && fit["completed_layers"] == 40,
         "native fit identity or geometry differs");
+    ensure!(qwen4_sha256(&fit["source_pin_sha256"])
+        && qwen4_exact_keys(&fit["artifacts"], &["window_meta","tokens","cast","sparse","cast_observations"])
+        && fit["artifacts"].as_object().is_some_and(|files| files.values().all(qwen4_sha256)),
+        "native fit source pin or immutable artifact evidence missing");
     // Use the earliest actual ordinal for the maximum-length window, recording
     // every tie in frozen order rather than picking a more convenient window.
     let mut ties: Vec<_> = windows.iter().collect();
@@ -1613,14 +1625,24 @@ fn qwen4_native_qualification(qualification: &Value, manifest: &Value) -> Result
 // (the exponent spelling can differ from Python's canonical JSON).
 fn qwen4_check_proof_bytes(bytes: &[u8], qualification: &Value) -> Result<()> {
     #[derive(serde::Deserialize)]
+    struct NativeProvenanceRaw<'a> {
+        #[serde(borrow)]
+        source_pin: &'a serde_json::value::RawValue,
+    }
+    #[derive(serde::Deserialize)]
     struct NativeRaw<'a> {
         #[serde(borrow)]
         native_f32_qualification: &'a serde_json::value::RawValue,
+        #[serde(borrow)]
+        reference_provenance: NativeProvenanceRaw<'a>,
     }
     let raw: NativeRaw<'_> = serde_json::from_slice(bytes)?;
     ensure!(json!(digest(raw.native_f32_qualification.get().as_bytes()))
         == qualification["reference_validation"]["native_f32_qualification_sha256"],
         "native F32 proof digest differs from reference validation");
+    ensure!(json!(digest(raw.reference_provenance.source_pin.get().as_bytes()))
+        == qualification["native_f32_qualification"]["longest_window_fit"]["source_pin_sha256"],
+        "native fit source pin digest differs from actual source provenance");
     Ok(())
 }
 
@@ -2121,12 +2143,15 @@ mod tests {
 
         // The canonical Python proof bytes (including a two-digit exponent)
         // are bound as bytes, not reserialized by Rust.
-        let raw = r#"{"kl":1e-06}"#;
-        let doc = format!(r#"{{"native_f32_qualification":{raw},"reference_validation":{{"native_f32_qualification_sha256":"{}"}}}}"#,
+        let source = r#"{"arithmetic":"test-metadata-only"}"#;
+        let raw = format!(r#"{{"kl":1e-06,"longest_window_fit":{{"source_pin_sha256":"{}"}}}}"#,digest(source.as_bytes()));
+        let doc = format!(r#"{{"native_f32_qualification":{raw},"reference_provenance":{{"source_pin":{source}}},"reference_validation":{{"native_f32_qualification_sha256":"{}"}}}}"#,
             digest(raw.as_bytes()));
         let parsed: Value = serde_json::from_str(&doc).unwrap();
         qwen4_check_proof_bytes(doc.as_bytes(), &parsed).unwrap();
         let tampered = doc.replace("1e-06", "1e-6");
+        assert!(qwen4_check_proof_bytes(tampered.as_bytes(), &parsed).is_err());
+        let tampered = doc.replace("test-metadata-only", "changed-metadata");
         assert!(qwen4_check_proof_bytes(tampered.as_bytes(), &parsed).is_err());
     }
 
