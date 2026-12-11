@@ -243,6 +243,57 @@ fn fitq_prefill_runs_the_a8_prefill_siblings_and_refuses_mislabels() -> Result<(
     Ok(())
 }
 
+/// A Spark FITQ WS A8 unit replies BF16 token sums only: partial, fused compressed and
+/// mapped FP32 replies are refused before device work (review #1866).
+#[test]
+fn fitq_ws_a8_units_reply_bf16_sums_only() {
+    fitq_ws_a8_reply(ExpertV2Dtype::Bf16, false).unwrap();
+    for output in [ExpertV2Dtype::F32, ExpertV2Dtype::F16, ExpertV2Dtype::Fp8Debug, ExpertV2Dtype::Fp8E4m3RowScaled,
+        ExpertV2Dtype::Fp8E4m3Ue8m0K32, ExpertV2Dtype::Nvfp4E2m1Fp8E4m3] {
+        let error = fitq_ws_a8_reply(output, false).unwrap_err().to_string();
+        assert!(error.contains("BF16 sums only") && error.contains("FITQ_PREFILL=exact"), "{error}");
+    }
+    assert!(fitq_ws_a8_reply(ExpertV2Dtype::Bf16, true).unwrap_err().to_string().contains("partial"));
+}
+
+/// An A8 prefill sibling never carries a decode schedule, even when the package record and
+/// the export agree on one; unknown activation labels are refused on both paths (#1866).
+#[test]
+fn a8_siblings_refuse_decode_schedules_and_unknown_activation_labels() -> Result<()> {
+    use super::super::execution::{Exl3Exports, Exl3Prefill};
+    let package = tempfile::tempdir()?;
+    let root = package.path().join("tp2-rank0");
+    let a8 = Exl3Exports { schedule: Exl3Schedule::Default, prefill: Exl3Prefill::A8 };
+    let write = |name: &str, meta: serde_json::Value, recorded: Option<&str>, label: Option<&str>| -> Result<()> {
+        let directory = root.join(name);
+        std::fs::create_dir_all(&directory)?;
+        std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&meta)?)?;
+        Ok(std::fs::write(package.path().join("manifest.json"), serde_json::to_vec(&serde_json::json!({
+            "schema": "cuteafd.exl3-package.v1", "variants": [{"directory": format!("tp2-rank0/{name}"),
+                "schedule": label, "decode_schedule": recorded}]}))?)?)
+    };
+    let schedule = "l2=2,pf1=4,pf2=8,pdl=2";
+    write("m256-a8", serde_json::json!({"activations": "a8"}), None, Some("a8"))?;
+    a8.check_export(&root, 256)?;
+    write("m256-a8", serde_json::json!({"activations": "a8", "decode_schedule": schedule}), Some(schedule), Some("a8"))?;
+    let error = format!("{:#}", a8.check_export(&root, 256).unwrap_err());
+    assert!(error.contains("decode schedule"), "{error}");
+    // Without a package manifest the standalone rule refuses it too.
+    std::fs::remove_file(package.path().join("manifest.json"))?;
+    assert!(a8.check_export(&root, 256).is_err());
+    for label in [serde_json::json!("A8"), serde_json::json!("int8"), serde_json::json!(8)] {
+        assert!(Exl3Prefill::A8.check_export(256, &serde_json::json!({"activations": label})).is_err());
+        assert!(Exl3Prefill::A16.check_export(256, &serde_json::json!({"activations": label})).is_err());
+        assert!(Exl3Prefill::A8.check_export(128, &serde_json::json!({"activations": label})).is_err());
+    }
+    for label in [serde_json::Value::Null, serde_json::json!("a16")] {
+        Exl3Prefill::A16.check_export(256, &serde_json::json!({"activations": label}))?;
+        Exl3Prefill::A8.check_export(128, &serde_json::json!({"activations": label}))?;
+        assert!(Exl3Prefill::A8.check_export(256, &serde_json::json!({"activations": label})).is_err());
+    }
+    Ok(())
+}
+
 #[test]
 fn packaged_schedule_identity_matches_exact_variant_without_a_policy_allowlist() -> Result<()> {
     let package = tempfile::tempdir()?;

@@ -53,6 +53,32 @@ impl Policy {
 /// always A16.
 pub const ROUTED_DECODE_ROWS: u32 = 128;
 
+/// Whether an EXL3 export manifest (`v41_exl3.json`) records A8 activations, in the
+/// encodings the runtime binds: an absent or null field or `"a16"` is A16, `"a8"` is A8.
+/// Any other string or type is refused, so placement never sizes an export the engine
+/// rejects at startup.
+pub fn manifest_a8(manifest: &serde_json::Value) -> anyhow::Result<bool> {
+    match manifest.get("activations") {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::String(value)) if value == "a16" => Ok(false),
+        Some(serde_json::Value::String(value)) if value == "a8" => Ok(true),
+        Some(other) => anyhow::bail!("invalid EXL3 export activations {other}"),
+    }
+}
+
+/// The FITQ WS A8 fused direct-reduce writes BF16 token sums and leaves no rotated FC2
+/// rows, so Spark workers running it cannot produce a compressed prefill reply. Shared by
+/// the offline plan and engine startup, on the solved placement: a launch whose routed
+/// layers all end up on the RTX lanes is not refused.
+pub fn check_spark_replies(policy: Policy, codebook: Option<crate::Exl3Codebook>, spark_layers: bool,
+    prefill_reply: cuteafd_core::SparkReplyFormat) -> anyhow::Result<()> {
+    let a8 = policy.routed() && codebook == Some(crate::Exl3Codebook::Fitq);
+    anyhow::ensure!(!(a8 && spark_layers) || prefill_reply == cuteafd_core::SparkReplyFormat::Bf16,
+        "SPARK_PREFILL_REPLY_FORMAT compresses Spark prefill replies, which FITQ routed int8 prefill \
+         cannot produce; set {KEY}=exact or leave the prefill reply format unset (BF16)");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,5 +102,37 @@ mod tests {
         for value in ["", "on", "off", "auto", "INT8", "a8"] {
             assert!(value.parse::<Policy>().unwrap_err().contains("FITQ_PREFILL must be int8 or exact"));
         }
+    }
+
+    #[test]
+    fn manifest_activations_accept_only_the_runtime_encodings() {
+        use serde_json::json;
+        for (manifest, a8) in [(json!({}), false), (json!({"activations": null}), false),
+            (json!({"activations": "a16"}), false), (json!({"activations": "a8"}), true)] {
+            assert_eq!(manifest_a8(&manifest).unwrap(), a8, "{manifest}");
+        }
+        for manifest in [json!({"activations": "A8"}), json!({"activations": "int8"}), json!({"activations": ""}),
+            json!({"activations": 8}), json!({"activations": true}), json!({"activations": ["a8"]})] {
+            assert!(manifest_a8(&manifest).unwrap_err().to_string().contains("invalid EXL3 export activations"), "{manifest}");
+        }
+    }
+
+    /// FITQ int8 with routed layers on the Sparks refuses `SPARK_PREFILL_REPLY_FORMAT=fp8|nvfp4`
+    /// before anything starts (plan and engine startup call this on the solved placement).
+    #[test]
+    fn fitq_int8_refuses_compressed_spark_prefill_replies_only_with_spark_layers() {
+        use crate::Exl3Codebook::{Fitq, Mcg, Mul1};
+        use cuteafd_core::SparkReplyFormat::{Bf16, Fp8, Nvfp4};
+        for format in [Fp8, Nvfp4] {
+            let error = check_spark_replies(Policy::Int8, Some(Fitq), true, format).unwrap_err().to_string();
+            assert!(error.contains("SPARK_PREFILL_REPLY_FORMAT") && error.contains("FITQ_PREFILL=exact"), "{error}");
+            // The opt-out, a placement with no routed layer on a Spark, and other codebooks.
+            check_spark_replies(Policy::Exact, Some(Fitq), true, format).unwrap();
+            check_spark_replies(Policy::Int8, Some(Fitq), false, format).unwrap();
+            for codebook in [Some(Mcg), Some(Mul1), None] {
+                check_spark_replies(Policy::Int8, codebook, true, format).unwrap();
+            }
+        }
+        check_spark_replies(Policy::Int8, Some(Fitq), true, Bf16).unwrap();
     }
 }

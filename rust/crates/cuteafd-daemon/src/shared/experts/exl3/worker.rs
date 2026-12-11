@@ -719,6 +719,10 @@ impl<'a> Exl3Worker<'a> {
         let required = self.row_policy.required_capacity(request.rows() as usize);
         let selected = self.reduction_plan.execution_index(request.rows() as usize, required,
             self.executions.iter().map(|e| e.capacity()))?;
+        // Refused before any copy or launch is staged on the stream.
+        if self.executions[selected].fitq_ws_a8() {
+            fitq_ws_a8_reply(request.output_dtype(), request.partial_plan()?.is_some())?;
+        }
         let decodes = self.executions[selected].decodes_wire_rows();
         let device = self.inputs[0].buffer.device_id;
         let mut hidden = self.inputs[0].buffer;
@@ -780,10 +784,6 @@ impl<'a> Exl3Worker<'a> {
         let partial = request.partial_plan()?;
         let compressed = partial.is_none() && matches!(request.output_dtype(),
             ExpertV2Dtype::Fp8E4m3Ue8m0K32 | ExpertV2Dtype::Nvfp4E2m1Fp8E4m3);
-        // The fused direct-reduce writes the token sum itself: it leaves no rotated FC2 rows
-        // for a per-expert partial or a fused compressed reply.
-        ensure!(!execution.fitq_ws_a8() || (partial.is_none() && !compressed),
-            "FITQ routed int8 prefill replies BF16 sums only; set FITQ_PREFILL=exact for partial or compressed Spark replies");
         ensure!(request.output_dtype() != ExpertV2Dtype::F32 || destination.is_some(),
             "native FP32 reply requires a mapped output");
         ensure!(!compressed || destination.is_some(), "compressed replies require a mapped response slot");
@@ -958,6 +958,16 @@ impl<'a> Exl3Worker<'a> {
         }
         Ok(())
     }
+}
+
+/// The Spark FITQ WS A8 fused direct-reduce binds the reply buffer itself and writes BF16
+/// token sums: it leaves no rotated FC2 rows for a per-expert partial or a fused compressed
+/// reply, and has no FP32 conversion for a mapped FP32 reply. Checked before any device work.
+fn fitq_ws_a8_reply(output: ExpertV2Dtype, partial: bool) -> Result<()> {
+    ensure!(output == ExpertV2Dtype::Bf16 && !partial,
+        "FITQ routed int8 prefill replies BF16 sums only (requested {output:?}{}); set FITQ_PREFILL=exact \
+         for partial, compressed or FP32 Spark replies", if partial { ", partial" } else { "" });
+    Ok(())
 }
 
 #[cfg(test)]

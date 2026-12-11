@@ -130,9 +130,12 @@ impl Exl3Exports {
             let mut variants = package.variants.iter().filter(|v| v.directory == relative);
             let variant = variants.next().with_context(|| format!("EXL3 package lacks variant {relative}"))?;
             ensure!(variants.next().is_none(), "duplicate EXL3 package variant {relative}");
+            // An A8 prefill sibling has no decode schedule (standalone validation and the
+            // packager's verifier refuse one), even when package and export agree on it.
             ensure!(variant.schedule.as_deref() == self.label(capacity)
                 && variant.decode_schedule == meta.decode_schedule
-                && (!scheduled || meta.decode_schedule.is_some()),
+                && (!scheduled || meta.decode_schedule.is_some())
+                && (!self.prefill.a8(capacity) || meta.decode_schedule.is_none()),
                 "EXL3 export {} differs from its packaged decode schedule", directory.display());
         } else {
             ensure!(meta.decode_schedule.is_some() == scheduled,
@@ -174,7 +177,7 @@ impl Exl3Prefill {
 
     /// The export at `directory` carries this capacity's activations.
     pub(crate) fn check_export(self, capacity: u32, manifest: &serde_json::Value) -> Result<()> {
-        let a8 = manifest["activations"].as_str() == Some("a8");
+        let a8 = cuteafd_loader::plan::fitq_prefill::manifest_a8(manifest)?;
         ensure!(a8 == self.a8(capacity),
             "EXL3 m{capacity} export activations ({}) differ from FITQ routed prefill {:?}",
             if a8 { "a8" } else { "a16" }, self);
