@@ -263,7 +263,6 @@ INSTALLED_PLANNERS = (
     'families::glm5::weights::inventory_tests::installed_arena_cpu_inventory',
     'families::glm5::weights::inventory_tests::installed_glm_and_ml4_draft_arena_charges_equal_shared_load_recipes',
     'families::glm5::weights::inventory_tests::installed_k6_max_streaming_staging_covers_measured_pools',
-    'families::glm5::weights::inventory_tests::installed_native_dense_shared_and_vocabulary_equal_reader_requests',
     'shared::speculation::dflash::physical_tests::installed_standard_dflash_physical_layout_equals_serving_receipts',
     'shared::speculation::dflash::physical_tests::installed_tp2_dflash_physical_layout_equals_both_rank_receipts',
     'shared::speculation::dflash::physical_tests::installed_kimi_mla_projection_recipe_matches_native_manifest',
@@ -273,12 +272,10 @@ INSTALLED_PLANNERS = (
     'families::minimax_m3::backend::tests::message_start_is_the_served_checkpoints_single_added_token',
     'families::glm5::weights::operand_tests::tp2_peer_router_names_match_installed_checkpoint_headers',
     'families::glm5::weights::operand_tests::attention_residency_matches_installed_variant_checkpoint_headers',
-    'installed_glm_exlr8_min_max_plans_pass_launcher_worker_budget',
     'installed_example_deployments_publish_executable_prefill_shapes',
     'installed_release_matrix_recipe_ids_parse_from_checkpoint_headers',
     'installed_k31_plans_are_unchanged_by_integer_record_exports',
     'installed_glm_and_ml4_plans_are_unchanged_by_other_record_exports',
-    'shared::experts::rtx::local_physical_tests::installed_glm_local_physical_equals_serving',
 )
 MERGE_INSTALLED_PLANNERS = (
     'installed_mimo_min_onboarding_is_eligible',

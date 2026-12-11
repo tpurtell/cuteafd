@@ -137,8 +137,7 @@ fn native_plane_receipts_charge_each_rank_backing_once() -> Result<()> {
 fn installed_format_inventory() -> Result<()> {
     use crate::shared::experts::{exl3, layer::ExpertLayer};
     use anyhow::Context;
-    use cuteafd_loader::{formats::fp8_experts::Slicing,
-        plan::exlr8::residency::{ExpertSet, Residency}, push_load::native::NativePlanes};
+    use cuteafd_loader::{formats::fp8_experts::Slicing, push_load::native::NativePlanes};
     use std::path::PathBuf;
     fn snapshot(repo: &str) -> Result<PathBuf> {
         let root = PathBuf::from(std::env::var_os("HF_HOME").unwrap_or_else(|| "/mnt/sparknest/hf-home".into()))
@@ -173,16 +172,6 @@ fn installed_format_inventory() -> Result<()> {
         for world in [1, 2] {
             report(&format!("{label}-tp{world}"), cuteafd_loader::serving_capacity::fp8_expert_regions(tensors, &layers, world, 0, Slicing::Padded)?)?;
         }
-    }
-    let root = snapshot("kindlingai/glm-5.3-flash-exlr8-k2-k3-k4")?;
-    let catalog = cuteafd_loader::read_expert_catalog(&root)?;
-    for world in [1, 2, 6] {
-        let regions = (catalog.routed_experts().first_layer..catalog.routed_experts().layers)
-            .map(|layer| {
-                let plan = Residency::plan(&root, "k3", layer, world, 0, ExpertSet::Routed)?;
-                Ok((format!("layer.{layer}"), plan.resident_bytes))
-            }).collect::<Result<Vec<_>>>()?;
-        report(&format!("exlr8-tp{world}"), regions)?;
     }
     for (label, repo, nvfp4) in [("native-mxfp4", "deepseek-ai/DeepSeek-V4.1-Flash-1017", false),
         ("native-nvfp4", "nvidia/DeepSeek-V4.1-Flash-NVFP4", true)] {

@@ -1114,7 +1114,7 @@ def test_the_package_list_keeps_a_nameless_package(tmp_path):
 @pytest.mark.parametrize('nextest', [False, True])
 def test_missing_installed_programs_manifest_surfaces_in_receipt_error(tmp_path, monkeypatch, nextest):
     (tmp_path / 'logs').mkdir()
-    test_id = 'shared::experts::rtx::local_physical_tests::installed_glm_local_physical_equals_serving'
+    test_id = 'families::kimi_k3::device::packing_inventory_tests::installed_kimi_programs_equal_runtime_required_packing_inventory'
     reason = f'required installed PROGRAMS.json missing: {tmp_path}/placement-inputs/current/share/PROGRAMS.json'
     failed = f'test {test_id} ... FAILED\nError: {reason}\ntest result: FAILED. 8 passed; 1 failed; 0 ignored\n'
     _fake(monkeypatch, [(0, BUILD_OK), (101, failed),
