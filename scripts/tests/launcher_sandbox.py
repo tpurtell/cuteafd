@@ -357,8 +357,6 @@ def seed_checkpoint_metadata(hf):
             "model_type": "step5", "num_hidden_layers": 92, "moe_layer_list": list(range(3, 91))}},
         "wrldsuksgo2mars/Muse-Spark-Open-EXL3-K4-MC": {"model_type": "muse_spark", "text_config": {
             "num_hidden_layers": 62, "mlp_layer_types": ["sparse"] * 62}},
-        "wrldsuksgo2mars/Muse-Spark-Open-EXL3-K4-Core-K6": {"model_type": "muse_spark", "text_config": {
-            "num_hidden_layers": 62, "mlp_layer_types": ["sparse"] * 62}},
         "wrldsuksgo2mars/Kimi-K3-EXL3-K2": {"model_type": "kimi_k3", "text_config": {
             "num_hidden_layers": 93, "first_k_dense_replace": 1}},
         "wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC": {"model_type": "kimi_k31", "text_config": {

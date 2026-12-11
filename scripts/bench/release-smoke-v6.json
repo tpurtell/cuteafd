@@ -442,39 +442,6 @@
       }
     },
     {
-      "name": "glm53-exlr8-min",
-      "config": "examples/configs/glm53-exlr8-min.config",
-      "family": "glm5",
-      "gpus": [
-        1
-      ],
-      "sparks": [
-        "REPLACE-ME-spark-0",
-        "REPLACE-ME-spark-1",
-        "REPLACE-ME-spark-2",
-        "REPLACE-ME-spark-3"
-      ],
-      "set": {
-        "RTX_GPUS": "1",
-        "COORDINATOR_GPUS": "1",
-        "SPARK_COUNT": "4",
-        "ADDR": "0.0.0.0:8815",
-        "EXPERT_PORT": "23000",
-        "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:REPLACE-ME-v6-rc",
-        "MODEL_ID": "kindlingai/glm-5.3-exlr8-k2-k3-k4",
-        "MODEL_REVISION": "a2b599e06c59f2ccb01aaa44e6f182ba21e39f80",
-        "SPARK_0_HOST": "REPLACE-ME-spark-0",
-        "SPARK_0_LANE_A": "192.0.2.1",
-        "SPARK_1_HOST": "REPLACE-ME-spark-1",
-        "SPARK_1_LANE_A": "192.0.2.2",
-        "SPARK_2_HOST": "REPLACE-ME-spark-2",
-        "SPARK_2_LANE_A": "192.0.2.3",
-        "SPARK_3_HOST": "REPLACE-ME-spark-3",
-        "SPARK_3_LANE_A": "192.0.2.4",
-        "EXPERT_BACKEND": "spark"
-      }
-    },
-    {
       "name": "glmf-mc-original-min",
       "family": "glm5_flash",
       "config": "examples/configs/glm53-flash-exl3-k4-mc-min.config",
@@ -574,26 +541,6 @@
         "MODEL_ID": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC",
         "MODEL_REVISION": "175fb98fab962a07f9ec77d51c0f7505eb0091b6",
         "CORE_VIEW": "original"
-      }
-    },
-    {
-      "name": "glmf-exlr8-k4-max",
-      "family": "glm5_flash",
-      "config": "examples/configs/glm53-flash-exlr8-k4-max.config",
-      "gpus": [
-        0,
-        1
-      ],
-      "sparks": [],
-      "set": {
-        "ADDR": "0.0.0.0:8824",
-        "EXPERT_PORT": "24800",
-        "RTX_GPUS": "2",
-        "COORDINATOR_GPUS": "0,1",
-        "SPARK_COUNT": "0",
-        "MODEL_ID": "kindlingai/glm-5.3-flash-exlr8-k2-k3-k4",
-        "MODEL_REVISION": "867580abd28d142bb4c56218bb81a752b7dea988",
-        "EXPERT_BACKEND": "local"
       }
     },
     {
