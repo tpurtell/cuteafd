@@ -49,6 +49,7 @@ import threading
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -6018,7 +6019,7 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
         commands = [
             *prepare,
             [sys.executable, str(REPO / 'scripts/build/assert-build-filesystem.py'), str(root), str(source)],
-            build_cmd if arm['build_slot'] else hwlock.exec_argv(['build'], build_cmd, wait=1800, owner='wip-cards-build'),
+            build_cmd if arm['build_slot'] else hwlock.exec_argv(['build'], build_cmd, wait=BUILD_LEASE_WAIT_S, owner='wip-cards-build'),
         ]
         for cmd in commands:
             print(shlex.join(cmd))
@@ -6035,7 +6036,10 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
                     else:
                         env.pop('CUTEAFD_WIP_EXPORT_LOCKS', None)
                     save(state / ('build-' + name + '.json'), dict(revision=revision, lock_mode=arm['build_lock_mode'], scopes=scopes, command=cmd))
-                    if run_build(cmd, env=env, cwd=source, timeout=14400):
+                    # wip.sh pauses the timer while its own lease requests queue; this
+                    # wrapper's lease (no build slot) is the one wait it cannot see.
+                    timeout = BUILD_RUN_TIMEOUT_S + (0 if arm['build_slot'] else BUILD_LEASE_WAIT_S)
+                    if run_build(cmd, env=env, cwd=source, timeout=timeout):
                         raise ValueError('build failed: ' + name)
                 else:
                     # Recursive submodule checkout of a fresh worktree outlasts run()'s 120 s.
@@ -6046,14 +6050,29 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
             print('# identical build scopes ' + json.dumps(scopes, sort_keys=True))
 
 
+BUILD_RUN_TIMEOUT_S = 14400  # build time, excluding lease queues
+BUILD_LEASE_WAIT_S = 1800  # this script's own build lease request
+
+
 def run_build(cmd, *, env=None, cwd=None, timeout):
-    """Forward cancellation during build (including historical arm checkouts)."""
+    """Forward cancellation during build (including historical arm checkouts).
+
+    timeout bounds the command's run time: wip.sh creates CUTEAFD_BUILD_PAUSE_FILE
+    while a lease request queues, and build-process.py stops the clock meanwhile.
+    """
     if stopped_code():
         raise hwlock.Cancelled()
     supervisor = REPO / 'scripts/build/build-process.py'
-    process = subprocess.Popen([sys.executable, str(supervisor), '--grace', '85',
-                                '--timeout', str(timeout), '--', *cmd],
-                               env=env, cwd=cwd, start_new_session=True)
+    with tempfile.TemporaryDirectory(prefix='build-clock-') as clock_dir:
+        pause_file = Path(clock_dir) / 'paused'
+        child_env = {**(os.environ if env is None else env), 'CUTEAFD_BUILD_PAUSE_FILE': str(pause_file)}
+        return _run_build_process(
+            [sys.executable, str(supervisor), '--grace', '85', '--timeout', str(timeout),
+             '--pause-file', str(pause_file), '--', *cmd], child_env, cwd)
+
+
+def _run_build_process(argv, env, cwd):
+    process = subprocess.Popen(argv, env=env, cwd=cwd, start_new_session=True)
     with _LIVE_LOCK:
         _LIVE[id(process)] = process
     try:

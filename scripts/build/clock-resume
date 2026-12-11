@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# First command run under a lease grant: restart the build timer that wip.sh
+# paused while the request queued (see build-process.py --pause-file).
+rm -f -- "${CUTEAFD_BUILD_PAUSE_FILE:-}"
+exec "$@"

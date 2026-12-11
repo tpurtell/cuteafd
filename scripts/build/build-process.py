@@ -33,7 +33,7 @@ def children():
     return [int(pid) for pid in Path(f'/proc/self/task/{os.getpid()}/children').read_text().split()]
 
 
-def supervise(command, *, channel=False, pipe=False, timeout=None, grace=5, label='build process'):
+def supervise(command, *, channel=False, pipe=False, timeout=None, grace=5, label='build process', pause_file=None):
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0):
         raise OSError(ctypes.get_errno(), 'cannot supervise build descendants')
@@ -59,7 +59,13 @@ def supervise(command, *, channel=False, pipe=False, timeout=None, grace=5, labe
                                    start_new_session=True, close_fds=False)
         deadline = None if timeout is None else time.monotonic() + timeout
         expired = False
+        tick = time.monotonic()
         while stopped is None and process.poll() is None:
+            now = time.monotonic()
+            if deadline is not None and pause_file is not None and os.path.exists(pause_file):
+                # The command is queued for a lease, not working: the timer stands still.
+                deadline += now - tick
+            tick = now
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
                 if stopped is None:
@@ -131,6 +137,7 @@ def main():
     parser.add_argument('--timeout', type=float)
     parser.add_argument('--grace', type=float, default=5)
     parser.add_argument('--label', default='build process')
+    parser.add_argument('--pause-file', help='--timeout does not run while this file exists')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
@@ -139,7 +146,7 @@ def main():
     if not command:
         parser.error('missing command')
     return supervise(command, channel=args.channel, pipe=args.pipe, timeout=args.timeout,
-                     grace=args.grace, label=args.label)
+                     grace=args.grace, label=args.label, pause_file=args.pause_file)
 
 
 if __name__ == '__main__':

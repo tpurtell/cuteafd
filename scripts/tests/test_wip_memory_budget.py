@@ -1062,6 +1062,11 @@ def test_wip_dry_run_resolves_peerswarm_item_id_from_worktree(tmp_path: Path):
     assert not marker.exists()
 
 
+def _lease_exec_helpers(wip_text: str) -> str:
+    """wip.sh's lease wrapper, which build_coordinator() calls for its CPU export lease."""
+    return wip_text[wip_text.index("wip_clock_pause() {") : wip_text.index("wip_build_resource_acquire() {")]
+
+
 def test_build_coordinator_native_acquires_single_non_nested_export_mem_lock(tmp_path: Path):
     """Verify build_coordinator() native phase acquires build,export-mem in one call and handles exit 77."""
     wip_text = WIP_SH.read_text(encoding="utf-8")
@@ -1136,7 +1141,7 @@ exec "{sys.executable}" "$@"
         "wip_exec() { shift 2; docker exec -i \"$@\"; }\n"
         "role=coordinator; slot=s1; state_dir=/tmp/none; coordinator_container=wip-box\n"
         "COORDINATOR_DOCKER_DEV=img; bf16_families=; audio_aot=OFF; wip_program_family=deepseek_v41\n"
-        f"{budget_block}\n{build_coord_func}\n"
+        f"{budget_block}\n{_lease_exec_helpers(wip_text)}\n{build_coord_func}\n"
         "build_coordinator native /tmp/src\n"
     )
     env = {
@@ -1243,7 +1248,7 @@ exec "{sys.executable}" "$@"
             "wip_exec() { shift 2; docker exec -i \"$@\"; }\n"
             "role=coordinator; slot=s1; state_dir=/tmp/none; coordinator_container=wip-box\n"
             "COORDINATOR_DOCKER_DEV=img; bf16_families=; audio_aot=OFF; wip_program_family=deepseek_v41\n"
-            f"{budget_block}\n{build_coord_func}\n"
+            f"{budget_block}\n{_lease_exec_helpers(wip_text)}\n{build_coord_func}\n"
             "wip_resolve_coordinator_memory_budget\n"
             "echo \"STARTUP_OK:${wip_coordinator_memory_args[*]}\"\n"
             "build_coordinator native /tmp/src\n"
