@@ -28,7 +28,7 @@ const SITE: &str = "lfm3.target";
 pub(super) const SITES: &sites::Table = &[(
     SITE,
     Scope::Declared,
-    "engine.rs:692 TP1 whole decode step is rank-local; engine.rs:706 TP2 run_pair records run_phases(Some(rank)): push/wait per reduction :758 and the DIRECT head gather :772 inside each rank's step",
+    "verify_and_head_with keeps TP1 rank-local; TP2 run_phases records reduce_join and the direct head gather_send in each rank's whole step",
 )];
 
 /// TP2 graphs capture peer pushes and waits: the rank count is the dependency.
@@ -252,11 +252,6 @@ fn capture_cycle(cycle: Cycle) -> bool {
 
 /// Opt-in peer diagnostics bake host issue ordinals and fault hooks fire on
 /// host pushes: both keep TP2 steps eager so neither goes stale in a replay.
-pub(super) fn peer_host_hooks() -> bool {
-    cuteafd_loader::serving_capacity::peer_wait_diagnostics()
-        || crate::shared::fault::drop_push_wait_timeout().is_some()
-}
-
 pub(super) fn reserve(ranks: usize, decode_graphs: bool) -> Result<Vec<Resolved>> {
     Ok((0..ranks)
         .map(|index| {
@@ -593,7 +588,7 @@ impl<'a> Graphs<'a> {
         if !capture_cycle(self.cycle.get()) {
             return eager("cycle");
         }
-        if peer_host_hooks() {
+        if cuteafd_loader::serving_capacity::peer_graph_host_hooks() {
             return eager("peer_host_hooks");
         }
         self.limits.validate(key)?;
@@ -959,26 +954,6 @@ mod tests {
         }
         assert_eq!(live_rows::live_count(), None);
 
-        // The engine binds that order: one header upload per rank and the live
-        // scope precede the TP1/TP2 split, and only TP1 widens after its
-        // executable at the live count (TP2 gathers and widens its bucket in-graph).
-        let engine = include_str!("engine.rs");
-        let step = &engine[engine.find("fn verify_and_head_with").unwrap()..];
-        let step = &step[..step.find("\n    fn run_phases").unwrap()];
-        let at = |needle: &str| step.find(needle).unwrap_or_else(|| panic!("verify_and_head_with lacks {needle}"));
-        let header = at(".then(|| cuteafd_ffi::DecodeStepHeader::new(live_tokens, rows, false))");
-        let upload = at("r.work.upload_header(&r.stream, header)?;");
-        let scope = at("let _live = live_rows::scope(live);");
-        let split = at("let Some(x) = self.exchange.as_ref() else {");
-        let tp1 = at("bank.run(0, &lead.stream, key, prewarm, coverage, body)");
-        let widen = at("self.live_widen(lead, live, rows, out)?;");
-        let tp2 = at("bank.run_pair(&self.ranks, key, prewarm, coverage,");
-        assert!(at("let Some(((bank, cycle), rows))") < header);
-        assert!(header < upload && upload < scope && scope < split, "header, upload and scope precede both branches");
-        assert!(split < tp1 && tp1 < widen && widen < tp2, "the TP1 live widen follows its executable");
-        assert_eq!(step.matches("upload_header").count(), 1);
-        assert_eq!(step.matches("live_rows::scope").count(), 1);
-        assert_eq!(step.matches("live_widen").count(), 1);
         Ok(())
     }
 

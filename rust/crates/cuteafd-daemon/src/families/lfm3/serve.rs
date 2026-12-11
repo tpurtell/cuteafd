@@ -384,21 +384,19 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                 ceiling as u64,
                 boot.max_context.filter(|&n| n > 0).map(|n| n as u64),
             );
-            let selection = cuteafd_loader::serving_capacity::lfm3_graphs::select(
-                cuteafd_loader::serving_capacity::lfm3_graphs::Launch {
-                    requested: boot.decode_graph_buckets.into(),
-                    decode_graphs: boot.decode_graphs,
-                    ranks: devices.len(),
-                    formats,
-                    context: context.maximum,
-                    prefill_rows: prefill.unit_rows,
-                    decode_rows,
-                    pool_tokens: boot.pool_tokens,
-                    peer_diagnostics: super::graphs::peer_host_hooks(),
-                },
-                &checkpoint.snapshot,
-                &manifest,
-            )?;
+            use cuteafd_loader::serving_capacity::{lfm3_graphs, peer_graph_host_hooks};
+            let launch = lfm3_graphs::Launch {
+                requested: boot.decode_graph_buckets.into(),
+                decode_graphs: boot.decode_graphs,
+                ranks: devices.len(),
+                formats,
+                context: context.maximum,
+                prefill_rows: prefill.unit_rows,
+                decode_rows,
+                pool_tokens: boot.pool_tokens,
+                peer_host_hooks: peer_graph_host_hooks(),
+            };
+            let selection = lfm3_graphs::select(&launch, &checkpoint.snapshot, &manifest)?;
             let programs = library.programs()?.with_manifest_value(manifest)?;
             let metadata = programs.family_metadata("lfm3")?;
             let (compiled_rows, compiled_heads) = programs::capacities(metadata)?;
@@ -431,13 +429,12 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
             // Enforce native ABI and route thresholds before the pre-weight
             // measurement loads the selected modules. The admitted reserve
             // and module inventory must refer to the same graph mode.
-            let live = selection.live();
-            let graph_policy = selection.reserves;
-            if live {
+            let probe_live = selection.live();
+            if probe_live {
                 super::live_rows::resolve_launch(
                     crate::shared::decode_graph::DecodeGraphBuckets::On,
                     crate::shared::decode_graph::DecodeGraphState::effective(
-                        boot.decode_graphs, graph_policy.iter().copied(),
+                        boot.decode_graphs, selection.reserves.iter().copied(),
                     ),
                     &programs,
                     devices.len(),
@@ -459,7 +456,7 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                         unit_rows,
                         ceiling,
                     )?;
-                    if live {
+                    if probe_live {
                         rank.bind_live(&programs, devices.len(), formats)?;
                     }
                     scratch = scratch.max(bytes);
@@ -478,28 +475,33 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                 .iter()
                 .map(|g| (g.free_bytes, g.total_bytes))
                 .collect();
-            let admitted = admission::solve(
-                &checkpoint,
-                admission::Settings {
-                    formats,
-                    context,
-                    pool: boot.pool_tokens,
-                    slots: lanes,
-                    rows: unit_rows,
-                    head_rows: decode_rows,
-                    prefix: &boot.prefix,
-                    selector: boot.token_io.token_select,
-                    graphs: &graph_policy,
-                },
-                &samples,
-                cuteafd_ffi::coordinator_gpu_budget().map(|cap| cap.0),
-                host_memory()?,
-                scratch,
-            )?;
-            ensure!(
-                !live || admitted.plan.pool_tokens >= context.maximum,
-                "LFM3 live decode requires a KV pool for the measured context"
-            );
+            // CUDA retains modules loaded by the probe. Both solves use their
+            // measured residency, so a padded retry cannot overstate free bytes.
+            let host = host_memory()?;
+            let logical = cuteafd_ffi::coordinator_gpu_budget().map(|cap| cap.0);
+            let (selected, admitted) = selection.solve(&launch, |candidate| {
+                let admitted = admission::solve(
+                    &checkpoint,
+                    admission::Settings {
+                        formats,
+                        context,
+                        pool: boot.pool_tokens,
+                        slots: lanes,
+                        rows: unit_rows,
+                        head_rows: decode_rows,
+                        prefix: &boot.prefix,
+                        selector: boot.token_io.token_select,
+                        graphs: &candidate.reserves,
+                    },
+                    &samples,
+                    logical,
+                    host,
+                    scratch,
+                )?;
+                Ok((admitted.plan.pool_tokens, admitted))
+            })?;
+            let live = selected.live();
+            let graph_policy = selected.reserves;
             cuteafd_loader::placement::reserve::log_plan(&admitted.plan, "lfm3");
             publish_provenance(
                 &boot,

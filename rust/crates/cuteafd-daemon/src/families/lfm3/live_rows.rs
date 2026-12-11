@@ -169,11 +169,39 @@ impl Drop for Scope {
 /// `live` rows (`None`: exact programs), until the scope drops.
 pub(crate) fn scope(live: Option<usize>) -> Scope { Scope(LIVE.with(|cell| cell.replace(live))) }
 
+/// Queue every rank's input upload before the following launches can read
+/// the new live header through their scoped `*_live` programs.
+pub(super) fn upload_then_scope(live: Option<usize>, upload: impl FnOnce() -> Result<()>) -> Result<Scope> {
+    upload()?;
+    Ok(scope(live))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn ready() -> Result<LiveDecodeRequirements> { Ok(requirements(Vec::new(), 4096, 64)) }
+
+    #[test]
+    fn step_upload_precedes_scope_and_upload_failure_keeps_previous_scope() -> Result<()> {
+        let parent = scope(Some(2));
+        let mut uploaded = Vec::new();
+        let step = upload_then_scope(Some(5), || {
+            for rank in 0..2 {
+                assert_eq!(live_count(), Some(2));
+                uploaded.push(rank);
+            }
+            Ok(())
+        })?;
+        assert_eq!(uploaded, [0, 1]);
+        assert_eq!(live_count(), Some(5));
+        assert!(upload_then_scope(Some(8), || anyhow::bail!("upload failed")).is_err());
+        assert_eq!(live_count(), Some(5));
+        drop(step);
+        drop(parent);
+        assert_eq!(live_count(), None);
+        Ok(())
+    }
 
     #[test]
     fn auto_stays_on_the_padded_ladder_until_qualified_and_off_never_probes() {
