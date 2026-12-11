@@ -92,9 +92,14 @@ def test_sparse_raw_tiles_reopen_and_reject_partial_writes(tmp_path):
     first = sparse.validate_layer(tmp_path, 3, length, record=True)
     assert sparse.validate_layer(tmp_path, 3, length) == first
     path, _, _ = paths["cutoffs"]
+    extent = path.stat().st_size
+    with path.open("ab") as stream:
+        stream.write(b"partial-next-record")
+    with pytest.raises(ValueError, match="native sparse artifact size differs"):
+        sparse.validate_layer(tmp_path, 3, length)
     with path.open("rb+") as stream:
-        stream.truncate(path.stat().st_size - 1)
-    with pytest.raises(ValueError, match="size"):
+        stream.truncate(extent - 1)
+    with pytest.raises(ValueError, match="native sparse artifact size differs"):
         sparse.validate_layer(tmp_path, 3, length)
 
 
