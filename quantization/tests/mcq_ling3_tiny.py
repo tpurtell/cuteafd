@@ -156,7 +156,10 @@ def prompts(counts=PROMPTS, seed=3):
 
 
 def write_recipe(path, snapshot, output, *, codebook="mul1", codebooks=None, minimum=64, core_widths="[]"):
-    codebooks = json.dumps(codebooks or [codebook])
+    # A codebook name, or a {codebook, expert_bits} table (TOML inline table) for another expert width.
+    codebooks = "[" + ", ".join(json.dumps(entry) if isinstance(entry, str) else
+                                f'{{codebook = "{entry["codebook"]}", expert_bits = {entry["expert_bits"]}}}'
+                                for entry in (codebooks or [codebook])) + "]"
     path.write_text(f"""adapter = "ling3"
 source = "{snapshot}"
 codebooks = {codebooks}
