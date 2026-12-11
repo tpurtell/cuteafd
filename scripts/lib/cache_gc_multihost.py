@@ -1313,10 +1313,16 @@ def acquire_peerswarm_host_lease(
                 )
                 return
             seq = granted_info.get('ticket_seq')
+            if seq is not None and (isinstance(seq, bool) or not isinstance(seq, int)):
+                yield _fail_grant(
+                    'lease_grant_malformed',
+                    f'peerswarm resource hold ready-file ticket_seq is malformed: {seq!r}',
+                )
+                return
             yield LeaseGrant(
                 acquired=True,
                 lock=lock_name,
-                ticket_seq=int(seq) if seq is not None else None,
+                ticket_seq=seq,
                 exclusive=exclusive,
                 status='ok',
                 granted_resources=granted_res,
