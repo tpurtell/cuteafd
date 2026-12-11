@@ -12,14 +12,16 @@ const MIB: u64 = 1 << 20;
 /// Measured working set for `ranks` coordinator GPUs (`1` or `2`).
 pub fn working_set(ranks: usize, rank: usize) -> Option<WorkingSet> {
     match (ranks, rank) {
-        // TP1 captures monolithic `Target` + `Head` graphs across 4 row buckets `[1, 4, 16, 64]`.
+        // TP1 censused monolithic `Target` + `Head` graphs across 4 row buckets `[1, 4, 16, 64]`;
+        // it now captures one whole decode step per geometry. Re-census pending.
         (1, 0) => Some(WorkingSet {
             w1: 18 * MIB,
             step_growth: 4 * MIB,
             capture_growth: 4 * MIB,
         }),
-        // TP2 captures rank-local `Operator(layer)` (with folded prior `finish_block`) +
-        // `Ffn(layer)` + `Head` across both balanced ranks.
+        // TP2 censused rank-local `Operator(layer)` + `Ffn(layer)` + `Head` graphs; it now
+        // captures one paired whole step per geometry and starting parity. Re-census
+        // pending: a pair the bank cannot admit runs both ranks eager.
         (2, 0 | 1) => Some(WorkingSet {
             w1: 30 * MIB,
             step_growth: 8 * MIB,

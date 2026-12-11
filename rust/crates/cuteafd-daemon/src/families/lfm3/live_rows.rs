@@ -10,15 +10,18 @@
 //! its `{name}_live` twin (`programs::Twin`) with the header as
 //! `live_rows_ptr`: embedding, norms, BF16 projections, short conv, QKVG post,
 //! full and sliding gated attention and the `lfm3_dense_nvfp4` W4A4 FFN, so
-//! rows `live..bucket` do no work. The head segment (last post-FFN residual
-//! with the final norm, then the vocabulary projection) stays inside the head
-//! graph on its live twins ([`TAIL_CAPTURE_POLICY`]); the BF16 -> F32 widen
-//! runs after it at the live count. Padded rows keep the `-1` sentinels of
-//! `Tables::new` (`batch.rs`), so the conv-state, full KV and SWA ring stores
-//! skip them even on an exact program.
+//! rows `live..bucket` do no work. The header upload and the live scope
+//! precede the TP1/TP2 split (`Engine::verify_and_head_with`), and every step
+//! keys its whole-step graph by bucket, never by live count. The head segment
+//! (last post-FFN residual with the final norm, then the vocabulary
+//! projection) stays inside that whole-step graph on its live twins
+//! ([`TAIL_CAPTURE_POLICY`]): TP1 widens BF16 -> F32 after its executable at
+//! the live count; a TP2 pair gathers and widens its bucket rows in-graph.
+//! Padded rows keep the `-1` sentinels of `Tables::new` (`batch.rs`), so the
+//! conv-state, full KV and SWA ring stores skip them even on an exact program.
 //!
-//! Not zero-waste yet (follow-ups beside #358's TP2 consolidation): the TP2
-//! peer reductions and the TP2 head gather ship bucket rows.
+//! Not zero-waste yet: the TP2 peer reductions, head gather and widen ship
+//! bucket rows.
 //!
 //! Contract (sparkinfer `b12x/_lib/live_rows.py`): the live count bounds early
 //! exit, row skips and masked stores only; the bucket picks every route. Every
@@ -40,8 +43,8 @@ pub(crate) const FAMILY: &str = "lfm3";
 /// padded ladder; only an explicit `on` captures live buckets.
 pub(crate) const QUALIFIED: bool = false;
 
-/// The head segment stays in its bucketed head graph: both of its programs run
-/// their live twins. The widen runs after the graph at the live count.
+/// The head segment stays in its bucketed whole-step graph: both of its programs
+/// run their live twins. TP1 widens after the graph at the live count.
 pub(crate) const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy = BucketedTailCapturePolicy::LiveInsideGraph;
 
 /// The bitwise gate the in-graph head segment cites: SparkInfer's #367 twin
