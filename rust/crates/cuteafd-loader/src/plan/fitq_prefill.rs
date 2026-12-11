@@ -82,10 +82,13 @@ pub fn manifest_a8(manifest: &serde_json::Value) -> anyhow::Result<bool> {
 /// The FITQ WS A8 fused direct-reduce writes BF16 token sums and leaves no rotated FC2
 /// rows, so Spark workers running it cannot produce a compressed prefill reply. Shared by
 /// the offline plan and engine startup, on the solved placement: a launch whose routed
-/// layers all end up on the RTX lanes is not refused.
-pub fn check_spark_replies(policy: Policy, codebook: Option<crate::Exl3Codebook>, spark_layers: bool,
+/// layers all end up on the RTX lanes is not refused. `experts` is the routed EXL3
+/// codebook and decoder tiers; the check uses the tier-resolved policy
+/// ([`Policy::routed_for`]), so FITQ SyAv t2/t3 experts (A16 prefill) are never refused.
+pub fn check_spark_replies(policy: Policy, experts: Option<(crate::Exl3Codebook, &[usize])>, spark_layers: bool,
     prefill_reply: cuteafd_core::SparkReplyFormat) -> anyhow::Result<()> {
-    let a8 = policy.routed() && codebook == Some(crate::Exl3Codebook::Fitq);
+    let a8 = experts.is_some_and(|(codebook, tiers)|
+        codebook == crate::Exl3Codebook::Fitq && policy.routed_for(codebook, tiers).routed());
     anyhow::ensure!(!(a8 && spark_layers) || prefill_reply == cuteafd_core::SparkReplyFormat::Bf16,
         "SPARK_PREFILL_REPLY_FORMAT compresses Spark prefill replies, which FITQ routed int8 prefill \
          cannot produce; set {KEY}=exact or leave the prefill reply format unset (BF16)");
@@ -146,16 +149,19 @@ mod tests {
     fn fitq_int8_refuses_compressed_spark_prefill_replies_only_with_spark_layers() {
         use crate::Exl3Codebook::{Fitq, Mcg, Mul1};
         use cuteafd_core::SparkReplyFormat::{Bf16, Fp8, Nvfp4};
+        let split = Some((Fitq, &[4, 6][..]));
         for format in [Fp8, Nvfp4] {
-            let error = check_spark_replies(Policy::Int8, Some(Fitq), true, format).unwrap_err().to_string();
+            let error = check_spark_replies(Policy::Int8, split, true, format).unwrap_err().to_string();
             assert!(error.contains("SPARK_PREFILL_REPLY_FORMAT") && error.contains("FITQ_PREFILL=exact"), "{error}");
             // The opt-out, a placement with no routed layer on a Spark, and other codebooks.
-            check_spark_replies(Policy::Exact, Some(Fitq), true, format).unwrap();
-            check_spark_replies(Policy::Int8, Some(Fitq), false, format).unwrap();
-            for codebook in [Some(Mcg), Some(Mul1), None] {
-                check_spark_replies(Policy::Int8, codebook, true, format).unwrap();
+            check_spark_replies(Policy::Exact, split, true, format).unwrap();
+            check_spark_replies(Policy::Int8, split, false, format).unwrap();
+            for experts in [Some((Mcg, &[4, 5][..])), Some((Mul1, &[4, 5][..])), None] {
+                check_spark_replies(Policy::Int8, experts, true, format).unwrap();
             }
+            // FITQ SyAv t2/t3 (#619) prefills A16 whatever FITQ_PREFILL says: never refused.
+            check_spark_replies(Policy::Int8, Some((Fitq, &[2, 3][..])), true, format).unwrap();
         }
-        check_spark_replies(Policy::Int8, Some(Fitq), true, Bf16).unwrap();
+        check_spark_replies(Policy::Int8, split, true, Bf16).unwrap();
     }
 }
