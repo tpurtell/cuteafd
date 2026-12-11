@@ -330,6 +330,24 @@ pub(crate) fn qwen4_moe_live_resolve_reserve(key: QwenGraphShapeKey, rank: usize
         .map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })
 }
 
+/// Rank 0 W1, maximum complete-step growth and isolated-capture growth from
+/// #11210 (exact) and #11214 (live).
+/// The planner must bind the measured checkpoint, program selection and shape first.
+pub(crate) fn qwen4_moe_b15_working_set(live: bool) -> crate::placement::graph_reserve::WorkingSet {
+    use crate::placement::graph_reserve::WorkingSet;
+    let (w1, capture) = if live { (18, 4) } else { (74, 8) };
+    WorkingSet { w1: w1 << 20, step_growth: 8 << 20, capture_growth: capture << 20 }
+}
+
+pub(crate) fn qwen4_moe_b15_resolve_reserve(key: QwenGraphShapeKey, rank: usize, live: bool)
+    -> Result<crate::placement::graph_reserve::Resolved, GraphCensusError> {
+    if key != QwenGraphShapeKey::Single0Spark || rank != 0 {
+        return Err(GraphCensusError::Uncalibrated { key, rank });
+    }
+    crate::placement::graph_reserve::current_working_set(rank, qwen4_moe_b15_working_set(live))
+        .map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })
+}
+
 /// Cut-unaware fail-closed working-set resolver for `qwen4_moe` (uses the
 /// cut-safe upper bound for `Dual0Spark` and `DualSparks`).
 pub fn qwen4_moe_resolve_reserve(key: QwenGraphShapeKey, rank: usize)
@@ -425,6 +443,24 @@ pub fn qwen_graph_segments(owners: &[usize]) -> Option<Vec<u64>> {
 #[cfg(test)]
 mod owner_graph_tests {
     use super::*;
+
+    #[test]
+    fn qwen4_moe_b15_prices_w1_under_shared_reserve_policy() -> anyhow::Result<()> {
+        cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
+            for (live, soft, headroom, hard) in [(false, 170, 16, 186), (true, 114, 8, 122)] {
+                let price = qwen4_moe_b15_resolve_reserve(QwenGraphShapeKey::Single0Spark, 0, live)?;
+                assert_eq!((price.base_bytes, price.growth_headroom, price.bytes),
+                    (soft << 20, Some(headroom << 20), hard << 20));
+                for (key, rank) in [(QwenGraphShapeKey::Single0Spark, 1), (QwenGraphShapeKey::SingleSparks, 0),
+                    (QwenGraphShapeKey::Dual0Spark, 0), (QwenGraphShapeKey::DualSparks, 0)]
+                {
+                    assert!(matches!(qwen4_moe_b15_resolve_reserve(key, rank, live),
+                        Err(GraphCensusError::Uncalibrated { .. })));
+                }
+            }
+            Ok(())
+        })
+    }
 
     #[test]
     fn moe_live_census_resolves_only_the_measured_single_rank() -> anyhow::Result<()> {

@@ -4,7 +4,7 @@ use super::{
     live_rows,
     batch::{decode_stride_ladder, Tables},
     bms::PreparedStep,
-    graphs::{decode_step_keys, Graphs, Key},
+    graphs::{decode_step_keys, Graphs, Key, Pair},
     prefix::Prefix,
     programs::{RankPrograms, Twin},
     rank::{Rank, RankBms},
@@ -38,6 +38,7 @@ use cuteafd_loader::{
     placement::planner::{CoordinatorDevices, Lifetime, PhaseOrder},
     plan::Checkpoint,
 };
+use cuteafd_loader::families::lfm3::REDUCE_SLOTS;
 use std::{cell::Cell, ops::Range, rc::Rc};
 
 pub struct Capacity {
@@ -62,6 +63,70 @@ impl ReduceSlots {
         self.0.set((slot + 1) % cuteafd_loader::families::lfm3::REDUCE_SLOTS);
         slot
     }
+    /// The slot the next reduction uses: a full decode step's starting parity.
+    fn start(&self) -> usize {
+        self.0.get()
+    }
+    /// Advance past one whole step's `reductions`, once per step on the host.
+    fn advance(&self, reductions: usize) {
+        self.0.set((self.0.get() + reductions) % REDUCE_SLOTS);
+    }
+}
+
+/// One phase of a full TP2 decode step on every rank, or on one rank while
+/// recording that rank's executable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Embedding partial into `delta`.
+    Embed,
+    /// Operator partial; `prev_ffn` folds the previous FFN sum into its norm.
+    Operator { layer: usize, prev_ffn: bool },
+    /// FFN partial over the operator sum.
+    Ffn(usize),
+    /// Push `delta` into the peer's `slot`, wait for the peer's, then add
+    /// (into `hidden` for the embedding, else into `norm`).
+    Reduce { slot: usize, embedding: bool },
+    /// The last layer's finish and this rank's vocabulary stripe.
+    Head(usize),
+    /// Both stripes into the lead's gathered `plane`, then the lead's widen.
+    Gather(usize),
+}
+
+/// The whole-step schedule of `layers` layers from reduce slot `start`, in
+/// the shared unit schedule's order (begin, then attention and FFN per
+/// layer) with one reduction after each partial: the embedding plus two per
+/// layer, alternating slots. Its head publishes into plane `start`.
+fn full_step(layers: usize, start: usize) -> Vec<Phase> {
+    let mut slots = (0..).map(|k| (start + k) % REDUCE_SLOTS);
+    let mut reduce = |embedding| Phase::Reduce { slot: slots.next().expect("slots"), embedding };
+    let mut phases = vec![Phase::Embed, reduce(true)];
+    for layer in 0..layers {
+        phases.extend([
+            Phase::Operator { layer, prev_ffn: layer > 0 },
+            reduce(false),
+            Phase::Ffn(layer),
+            reduce(false),
+        ]);
+    }
+    phases.extend([Phase::Head(layers - 1), Phase::Gather(start)]);
+    phases
+}
+
+fn reductions(phases: &[Phase]) -> usize {
+    phases.iter().filter(|p| matches!(p, Phase::Reduce { .. })).count()
+}
+
+/// Byte range of gathered-logit plane `plane` for `rows` head rows inside the
+/// lead's `GATHER_PLANES` x `head_rows` arena (`gathered_logit_bytes`).
+fn gather_plane_range(head_rows: usize, plane: usize, rows: usize) -> Result<Range<usize>> {
+    ensure!(
+        plane < cuteafd_loader::families::lfm3::GATHER_PLANES && rows > 0 && rows <= head_rows,
+        "LFM3 gathered plane {plane} of {rows} rows is outside the admitted planes"
+    );
+    let row = 128000 * 2;
+    let plane_bytes = head_rows.checked_mul(row).context("LFM3 gathered plane overflow")?;
+    let start = plane.checked_mul(plane_bytes).context("LFM3 gathered plane overflow")?;
+    Ok(start..start + rows * row)
 }
 
 /// Decode/verify reductions (and short eager prefill reductions) use the SM
@@ -93,6 +158,28 @@ fn retire(
     result
 }
 
+/// Rows of a full decode/verify step whose head covers every bucket row in
+/// order. Only such a step runs as one whole-step executable: prefill-shaped,
+/// sliced or reordered heads keep the ordered eager path. Live metadata is
+/// uploaded; the graph key binds only rows and the table stride.
+fn full_step_rows(
+    tables: &Tables,
+    rows: usize,
+    head: &Range<usize>,
+    head_live: usize,
+    capacity: usize,
+    head_capacity: usize,
+) -> Option<usize> {
+    (tables.decode
+        && rows > 0
+        && rows == tables.positions.len()
+        && rows <= capacity
+        && rows <= head_capacity
+        && *head == (0..rows)
+        && head_live == rows)
+        .then_some(rows)
+}
+
 pub struct Engine<'a> {
     // Engine Drop publishes aborts and drains before Graphs Drop or any
     // exchange, stream, or buffer retirement.
@@ -101,6 +188,10 @@ pub struct Engine<'a> {
     exchange: Option<PeerExchange<'a>>,
     reduce_slots: ReduceSlots,
     gathered: Option<Allocation<'a>>,
+    /// A full TP2 decode step published its head without the reverse
+    /// acknowledgement (its successor's reductions order plane reuse). The
+    /// next standalone head, which has no such reduction, acknowledges first.
+    head_ack: Cell<bool>,
     logits: Allocation<'a>,
     pub(crate) graph_coverage: LaunchCoverage,
     /// Zero-waste `*d_live_rows` bucketed decode (`live_rows::resolve`): every
@@ -463,7 +554,11 @@ impl<'a> Engine<'a> {
             .checked_mul(128000)
             .context("LFM3 logit capacity overflow")?;
         let gathered = (world == 2)
-            .then(|| Allocation::new(device, bytes * 2, Tag::workspace("lfm3/gathered-logits")))
+            .then(|| -> Result<_> {
+                let bytes = cuteafd_loader::families::lfm3::gathered_logit_bytes(cap.head_rows, 128000)
+                    .context("LFM3 gathered logit extent overflow")?;
+                Allocation::new(device, bytes, Tag::workspace("lfm3/gathered-logits"))
+            })
             .transpose()?;
         let logits = Allocation::new(device, bytes * 4, Tag::workspace("lfm3/f32-logits"))?;
         Ok(Self {
@@ -472,6 +567,7 @@ impl<'a> Engine<'a> {
             exchange,
             reduce_slots: ReduceSlots::default(),
             gathered,
+            head_ack: Cell::new(false),
             logits,
             graph_coverage: LaunchCoverage::new(),
             live,
@@ -540,29 +636,35 @@ impl<'a> Engine<'a> {
             return Ok(());
         };
         let slot = self.reduce_slots.next();
-        let elements = rows * 2048;
         // Both SM push/signal and the wide copy-engine path are submitted on
         // the sender's rank stream. Its next delta write follows the copy on
         // that same stream, and receive-slot reuse is ordered by ReduceSlots.
         for rank in &self.ranks {
-            x.push(rank.index, slot, rank.work.delta.ptr, elements * 2)?;
+            self.reduce_push(x, rank, slot, rows)?;
         }
         for rank in &self.ranks {
-            x.wait(rank.index, slot)?;
-            let out = if embedding {
-                rank.work.hidden
-            } else {
-                rank.work.norm
-            };
-            x.add(
-                rank.index,
-                rank.work.delta.ptr,
-                x.recv(rank.index, slot)?,
-                out.ptr,
-                elements,
-            )?;
+            self.reduce_join(x, rank, slot, rows, embedding)?;
         }
         Ok(())
+    }
+
+    /// `rank`'s partial into the peer's receive `slot`.
+    fn reduce_push(&self, x: &PeerExchange<'a>, rank: &Rank<'a>, slot: usize, rows: usize) -> Result<()> {
+        x.push(rank.index, slot, rank.work.delta.ptr, rows * 2048 * 2)
+    }
+
+    /// `rank` waits for the peer's partial in `slot` and adds its own.
+    fn reduce_join(
+        &self,
+        x: &PeerExchange<'a>,
+        rank: &Rank<'a>,
+        slot: usize,
+        rows: usize,
+        embedding: bool,
+    ) -> Result<()> {
+        x.wait(rank.index, slot)?;
+        let out = if embedding { rank.work.hidden } else { rank.work.norm };
+        x.add(rank.index, rank.work.delta.ptr, x.recv(rank.index, slot)?, out.ptr, rows * 2048)
     }
 
     pub fn require_live(&self) -> Result<()> {
@@ -626,7 +728,9 @@ impl<'a> Engine<'a> {
         if decode_rows == 0 {
             return Ok(());
         }
-        let Some(_startup) = decode_graph::sites::startup(false) else {
+        // TP2 pairs span both ranks: they always prewarm and are sealed at
+        // readiness, even under `GRAPH_PREWARM=off`.
+        let Some(_startup) = decode_graph::sites::startup(graphs.spanning()) else {
             return Ok(());
         };
         let lead = &self.ranks[0];
@@ -664,10 +768,9 @@ impl<'a> Engine<'a> {
             lead.work.context,
             self.live,
         );
-        let full = self.full_attention_layers();
         let keys = plan
             .iter()
-            .flat_map(|&(rows, stride)| decode_step_keys(&full, self.ranks.len(), rows, stride))
+            .flat_map(|&(rows, stride)| decode_step_keys(self.ranks.len(), rows, stride))
             .collect::<std::collections::HashSet<_>>()
             .len();
         tracing::info!(
@@ -676,36 +779,31 @@ impl<'a> Engine<'a> {
             live = self.live,
             "LFM3 decode graph prewarm"
         );
+        // Each TP2 whole step flips the starting parity: consecutive steps of
+        // one geometry capture (or replay) both of its parity keys.
+        let parities = decode_step_keys(self.ranks.len(), 1, 0).len();
         graphs.warm(|| {
             for &(bucket, stride) in &plan {
                 let tables = make_tables(bucket, stride);
                 let zeros = vec![0u32; bucket];
-                let _ = self.verify_and_head_with(
-                    &tables,
-                    &zeros,
-                    &[],
-                    Some(Cycle::Decode),
-                    true,
-                    0..bucket,
-                    bucket,
-                    "decode",
-                    1,
-                    bucket,
-                )?;
+                for _ in 0..parities {
+                    let _ = self.verify_and_head_with(
+                        &tables,
+                        &zeros,
+                        &[],
+                        Some(Cycle::Decode),
+                        true,
+                        0..bucket,
+                        bucket,
+                        "decode",
+                        1,
+                        bucket,
+                    )?;
+                }
             }
             Ok(())
         })?;
         self.drain()
-    }
-
-    /// Full-attention layers, the only ones whose graphs key the page-table stride.
-    fn full_attention_layers(&self) -> Vec<bool> {
-        self.ranks[0]
-            .weights
-            .blocks
-            .iter()
-            .map(|b| is_full_attention(&b.operator))
-            .collect()
     }
 
     pub fn forward_mode(
@@ -715,7 +813,6 @@ impl<'a> Engine<'a> {
         segments: &[UnitSegment],
         cycle: Option<Cycle>,
     ) -> Result<()> {
-        let mode = self.mode_label();
         let phase = match cycle {
             Some(Cycle::Verify) => "verify",
             Some(Cycle::Decode) => "decode",
@@ -724,7 +821,7 @@ impl<'a> Engine<'a> {
         let _step = self
             .graph_coverage
             .step(phase, segments.len().max(1), tokens.len());
-        self.execute(|| self.forward_inner(tables, tokens, segments, cycle, false, false, mode))
+        self.execute(|| self.forward_inner(tables, tokens, segments, cycle, false))
     }
 
     /// A callback may submit copies or token selection on the head stream.
@@ -737,23 +834,23 @@ impl<'a> Engine<'a> {
         live: usize,
         mut consume: impl FnMut(usize, B) -> crate::shared::prefill_packing::MemberOutcome,
     ) -> Result<Vec<Result<()>>> {
-        let mode = self.mode_label();
         let _step = self.graph_coverage.step("prefill", segments.len().max(1), tokens.len());
         self.execute(|| {
-            self.forward_inner(tables, tokens, segments, None, false, false, mode)?;
+            self.forward_inner(tables, tokens, segments, None, false)?;
             crate::shared::prefill_packing::finish_members(
                 segments.len(),
                 |i| {
                     let end = segments[i].rows.end;
-                    self.head_inner(end - 1..end, live, None, None, false, mode)
+                    self.head_inner(end - 1..end, live)
                 },
                 &mut consume,
             )
         })
     }
 
-    /// Execute forward and terminal vocabulary head together inside one graph cycle so
-    /// the final post-FFN residual (`finish_block(last_layer)`) folds into `Part::Head`.
+    /// Execute forward and terminal vocabulary head together inside one graph cycle.
+    /// A full TP1 decode step is one executable: target, last finish, head and widen
+    /// (a bucketed step widens after it, at its live count); TP2 replays a pair.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn verify_and_head(
         &self,
@@ -800,40 +897,144 @@ impl<'a> Engine<'a> {
         let layers = self.ranks[0].weights.blocks.len();
         ensure!(layers > 0, "LFM3 model has no blocks");
         self.execute(|| {
-            if let Some((bank, cycle)) = self.graphs.as_ref().zip(cycle) {
-                // A bucketed step reads its live count on device from each rank's
-                // header, ordered after the tables on the rank stream.
-                let header = self
-                    .live
-                    .then(|| cuteafd_ffi::DecodeStepHeader::new(live_tokens, tokens.len(), false))
-                    .transpose()?;
+            let lead = &self.ranks[0];
+            let full = full_step_rows(
+                tables,
+                tokens.len(),
+                &head_rows,
+                head_live,
+                lead.work.capacity,
+                lead.work.head_rows,
+            );
+            let Some(((bank, cycle), rows)) = self.graphs.as_ref().zip(cycle).zip(full) else {
+                self.forward_inner(tables, tokens, segments, None, false)?;
+                return self.head_inner(head_rows, head_live);
+            };
+            // A bucketed step reads its live count on device from each rank's
+            // header, ordered after the tables on the rank stream; every launch
+            // of either branch runs its `_live` twin under the scope.
+            let header = self
+                .live
+                .then(|| cuteafd_ffi::DecodeStepHeader::new(live_tokens, rows, false))
+                .transpose()?;
+            // Uploads stay outside capture; every body reads the stable device tables.
+            let live = header.as_ref().map(|_| live_tokens);
+            let _live = live_rows::upload_then_scope(live, || {
                 for r in &self.ranks {
                     r.work.upload(&r.stream, tables, tokens)?;
                     if let Some(header) = &header {
                         r.work.upload_header(&r.stream, header)?;
                     }
                 }
-                let _live = live_rows::scope(header.map(|_| live_tokens));
-                let unit = step_unit(segments, tokens.len(), layers);
-                bank.cycle(&self.ranks, cycle, || {
-                    self.run_single_unit(tables, tokens, &unit, Some(bank), true, prewarm, mode)?;
-                    self.head_inner(
-                        head_rows,
-                        head_live,
-                        Some(layers - 1),
-                        Some(bank),
-                        prewarm,
-                        mode,
-                    )
-                })
-            } else {
-                self.forward_inner(tables, tokens, segments, None, false, false, mode)?;
-                self.head_inner(head_rows, head_live, None, None, false, mode)
-            }
+                Ok(())
+            })?;
+            let out = view(self.logits.buffer, 0, rows * 128000 * 4)?;
+            let coverage = (&self.graph_coverage, mode, "decode_step");
+            let Some(x) = self.exchange.as_ref() else {
+                let unit = step_unit(segments, rows, layers);
+                // One body for first-touch eager, capture and every fallback: no
+                // upload, nested graph or host-state change; one last finish and,
+                // unless bucketed, the widen.
+                let body = || {
+                    self.run_single_unit(tables, tokens, &unit, true)?;
+                    let logits = lead.finish_block_and_logits(layers - 1, rows, lead.work.delta)?;
+                    match live {
+                        Some(_) => Ok(()),
+                        None => self.widen(lead, logits, out, rows),
+                    }
+                };
+                let key = Key::decode_step(rows, tables.table_stride, 0);
+                bank.cycle(&self.ranks, cycle, || bank.run(0, &lead.stream, key, prewarm, coverage, body))?;
+                if let Some(live) = live {
+                    self.live_widen(lead, live, rows, out)?;
+                }
+                // A replay skips the host body: the retained F32 view is written on
+                // the lead stream either way.
+                return Ok(out);
+            };
+            // The host binds the starting parity once per whole step: both rank
+            // executables bake the same alternating slots and gathered plane.
+            let start = self.reduce_slots.start();
+            let phases = full_step(layers, start);
+            let key = Key::decode_step(rows, tables.table_stride, start);
+            bank.cycle(&self.ranks, cycle, || {
+                let pair = bank.run_pair(&self.ranks, key, prewarm, coverage, |rank| {
+                    self.run_phases(x, &phases, Some(rank), tables, rows, out)
+                })?;
+                if pair == Pair::Eager {
+                    // Never half a pair: both ranks run the same step eagerly together.
+                    self.run_phases(x, &phases, None, tables, rows, out)?;
+                }
+                Ok(())
+            })?;
+            self.reduce_slots.advance(reductions(&phases));
+            // The next step's reductions order the reuse of this step's plane.
+            self.head_ack.set(true);
+            Ok(out)
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Queue `phases` on every rank (`only == None`, each reduction pushed by
+    /// both ranks before either waits) or on rank `only` alone, recording its
+    /// executable. Per rank, both issue the identical sequence of launches.
+    fn run_phases(
+        &self,
+        x: &PeerExchange<'a>,
+        phases: &[Phase],
+        only: Option<usize>,
+        tables: &Tables,
+        rows: usize,
+        out: B,
+    ) -> Result<()> {
+        let ranks = match only {
+            Some(rank) => std::slice::from_ref(self.ranks.get(rank).context("LFM3 rank")?),
+            None => &self.ranks[..],
+        };
+        ensure!(tables.positions.len() == rows, "LFM3 whole step rows differ from its tables");
+        for &phase in phases {
+            match phase {
+                Phase::Embed => {
+                    for r in ranks {
+                        r.embed(rows, r.work.delta)?;
+                    }
+                }
+                Phase::Operator { layer, prev_ffn } => {
+                    for r in ranks {
+                        r.operator_partial(layer, tables, prev_ffn.then_some(r.work.norm))?;
+                    }
+                }
+                Phase::Ffn(layer) => {
+                    for r in ranks {
+                        r.ffn_partial(layer, rows, r.work.norm)?;
+                    }
+                }
+                Phase::Reduce { slot, embedding } => {
+                    for r in ranks {
+                        self.reduce_push(x, r, slot, rows)?;
+                    }
+                    for r in ranks {
+                        self.reduce_join(x, r, slot, rows, embedding)?;
+                    }
+                }
+                Phase::Head(last) => {
+                    for r in ranks {
+                        r.finish_block_and_logits(last, rows, r.work.norm)?;
+                    }
+                }
+                Phase::Gather(plane) => {
+                    let plane = self.gather_plane(plane, rows)?;
+                    for r in ranks {
+                        self.gather_send(x, r, rows, plane)?;
+                    }
+                    if ranks.iter().any(|r| r.index == 0) {
+                        self.gather_widen(x, rows, plane, out)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn forward_inner(
         &self,
         tables: &Tables,
@@ -841,8 +1042,6 @@ impl<'a> Engine<'a> {
         segments: &[UnitSegment],
         cycle: Option<Cycle>,
         defer_last_finish: bool,
-        prewarm: bool,
-        mode: &'static str,
     ) -> Result<()> {
         ensure!(
             self.ranks.iter().all(|r| r.programs.bms_full.is_none()),
@@ -867,9 +1066,6 @@ impl<'a> Engine<'a> {
                 tokens,
                 upload_each_unit: true,
                 defer_last_finish,
-                prewarm,
-                graphs: None,
-                mode,
             };
             return prefill_pipeline::run_prefill_units(&mut step, &units, 1);
         }
@@ -877,62 +1073,52 @@ impl<'a> Engine<'a> {
             r.work.upload(&r.stream, tables, tokens)?;
         }
         let unit = step_unit(segments, tokens.len(), layers);
-        if let Some((bank, cycle)) = self.graphs.as_ref().zip(cycle) {
-            bank.cycle(&self.ranks, cycle, || {
-                self.run_single_unit(
-                    tables,
-                    tokens,
-                    &unit,
-                    Some(bank),
-                    defer_last_finish,
-                    prewarm,
-                    mode,
-                )
-            })
-        } else {
-            self.run_single_unit(tables, tokens, &unit, None, defer_last_finish, false, mode)
-        }
+        // Only `verify_and_head_with` graphs, and only a whole decode step.
+        self.run_single_unit(tables, tokens, &unit, defer_last_finish)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_single_unit(
         &self,
         tables: &Tables,
         tokens: &[u32],
         unit: &Unit,
-        graphs: Option<&Graphs<'a>>,
         defer_last_finish: bool,
-        prewarm: bool,
-        mode: &'static str,
     ) -> Result<()> {
-        let run = |bank| {
-            let mut step = Step {
-                engine: self,
-                tables,
-                unit_tables: None,
-                tokens,
-                upload_each_unit: false,
-                defer_last_finish,
-                prewarm,
-                graphs: bank,
-                mode,
-            };
-            prefill_pipeline::run_prefill_units(&mut step, std::slice::from_ref(unit), 1)
+        let mut step = Step {
+            engine: self,
+            tables,
+            unit_tables: None,
+            tokens,
+            upload_each_unit: false,
+            defer_last_finish,
         };
-        if let Some(bank) = graphs.filter(|_| self.ranks.len() == 1) {
-            let rank = &self.ranks[0];
-            let key = Key::target(tokens.len(), tables.table_stride, defer_last_finish);
-            bank.run(
-                0,
-                &rank.stream,
-                key,
-                prewarm,
-                (&self.graph_coverage, mode, "target"),
-                || run(None),
+        prefill_pipeline::run_prefill_units(&mut step, std::slice::from_ref(unit), 1)
+    }
+
+    /// Widen `rows` BF16 vocabulary rows to the lead's F32 logits on its stream.
+    fn widen(&self, lead: &Rank<'a>, bf16: B, out: B, rows: usize) -> Result<()> {
+        ensure!(
+            bf16.bytes >= rows * 128000 * 2 && out.bytes >= rows * 128000 * 4,
+            "LFM3 widen exceeds its logit views"
+        );
+        // SAFETY: both views are retained lead buffers; their producer precedes this widen on the lead stream.
+        lead.stream.device.run(|| unsafe {
+            lead.stream.device.library.load_widen_bf16_f32(
+                bf16.ptr,
+                out.ptr,
+                rows * 128000,
+                lead.stream.raw,
             )
-        } else {
-            run(graphs)
-        }
+        })
+    }
+
+    /// The widen of a bucketed TP1 whole step: its executable holds only `_live`
+    /// twins, so the BF16 -> F32 widen follows it on the lead stream at the
+    /// step's `live` count instead of the bucket's `rows`.
+    fn live_widen(&self, lead: &Rank<'a>, live: usize, rows: usize, out: B) -> Result<()> {
+        ensure!(live > 0 && live <= rows, "LFM3 live head rows exceed the bucket");
+        let logits = view(lead.work.logits, 0, live * 128000 * 2)?;
+        self.widen(lead, logits, out, live)
     }
 
     /// Run the same first-layer W4A4 program and TP reduction as the full target on reference activations.
@@ -975,145 +1161,85 @@ impl<'a> Engine<'a> {
     }
 
     pub fn head(&self, rows: Range<usize>, live: usize) -> Result<B> {
-        self.execute(|| self.head_inner(rows, live, None, None, false, self.mode_label()))
+        self.execute(|| self.head_inner(rows, live))
     }
 
-    fn head_inner(
-        &self,
-        rows: Range<usize>,
-        live: usize,
-        finish_layer: Option<usize>,
-        graphs: Option<&Graphs<'a>>,
-        prewarm: bool,
-        mode: &'static str,
-    ) -> Result<B> {
+    /// A standalone head (prefill, scoring, packed members): TP2 gathers into
+    /// plane 0, acknowledged before (when a whole step left its plane
+    /// unacknowledged and no reduction follows it) and after its publication.
+    fn head_inner(&self, rows: Range<usize>, live: usize) -> Result<B> {
         let lead = &self.ranks[0];
         let count = rows.len();
-        let can_graph = rows.start == 0 && live == count;
         let out = view(self.logits.buffer, 0, count * 128000 * 4)?;
-        let finish_sum = |rank: &Rank<'a>| {
-            if self.exchange.is_some() {
-                rank.work.norm
-            } else {
-                rank.work.delta
-            }
+        let Some(x) = &self.exchange else {
+            let logits = lead.logits(rows, live)?;
+            self.widen(lead, logits, out, count)?;
+            return Ok(out);
         };
-        let rank_head = |rank: &Rank<'a>, widen_to_f32: Option<B>| -> Result<()> {
-            let logits = match finish_layer {
-                Some(last) if can_graph => {
-                    rank.finish_block_and_logits(last, count, finish_sum(rank))?
-                }
-                Some(last) => {
-                    rank.finish_block(last, live, finish_sum(rank))?;
-                    rank.logits(rows.clone(), live)?
-                }
-                None => rank.logits(rows.clone(), live)?,
-            };
-            if let Some(f32_out) = widen_to_f32 {
-                // SAFETY: logits writes count * 128000 BF16 values on lead before widening on the same stream.
-                rank.stream.device.run(|| unsafe {
-                    rank.stream.device.library.load_widen_bf16_f32(
-                        logits.ptr,
-                        f32_out.ptr,
-                        count * 128000,
-                        rank.stream.raw,
-                    )
-                })?;
-            }
-            Ok(())
-        };
-
-        if let Some(x) = &self.exchange {
-            for rank in &self.ranks {
-                let work = || rank_head(rank, None);
-                if let Some(bank) = graphs.filter(|_| can_graph) {
-                    let key = Key::head(count, finish_layer.is_some());
-                    bank.run(
-                        rank.index,
-                        &rank.stream,
-                        key,
-                        prewarm,
-                        (&self.graph_coverage, mode, "head"),
-                        work,
-                    )?;
-                } else {
-                    work()?;
-                }
-            }
-            let stripe = 64000 * 2;
-            let source = view(lead.work.logits, 0, count * stripe)?;
-            let peer = view(self.ranks[1].work.logits, 0, count * stripe)?;
-            let library = lead.stream.device.library;
-            let stream = lead.stream.raw;
-            let gathered = view(
-                self.gathered
-                    .as_ref()
-                    .context("LFM3 lacks gathered logits")?
-                    .buffer,
-                0,
-                count * 128000 * 2,
-            )?;
-            let plane = |b: B, offset: usize| PeerPlane {
-                source: b.ptr,
-                destination: gathered.ptr.wrapping_byte_add(offset),
-                rows: count as u64,
-                row_bytes: stripe as u64,
-                source_pitch: stripe as u64,
-                destination_pitch: 2 * stripe as u64,
-            };
-            // SAFETY: each rank writes a disjoint vocabulary stripe of the lead's retained logit arena.
-            lead.stream.device.run(|| unsafe {
-                library.peer_push_planes(&[plane(source, 0)], None, 0, stream)
-            })?;
-            x.push_planes(1, DIRECT, &[plane(peer, stripe)])?;
-            x.wait(0, DIRECT)?;
-            // SAFETY: the gathered stripes completed before widening on the lead stream.
-            lead.stream.device.run(|| unsafe {
-                library.load_widen_bf16_f32(gathered.ptr, out.ptr, count * 128000, stream)
-            })?;
-            // In TP2 the next remote head must not replace its stripe before the widening is complete.
+        for rank in &self.ranks {
+            rank.logits(rows.clone(), live)?;
+        }
+        let plane = self.gather_plane(0, count)?;
+        if self.head_ack.replace(false) {
+            // Rank 1 waits for the last whole step's widen before replacing a plane.
             x.signal(0, DIRECT)?;
             x.wait(1, DIRECT)?;
-            Ok(out)
-        } else {
-            // A bucketed head graph holds only `_live` twins; the widen follows
-            // it at the step's live count.
-            let live_widen = live_rows::live_count();
-            let work = || rank_head(lead, live_widen.is_none().then_some(out));
-            if let Some(bank) = graphs.filter(|_| can_graph) {
-                let key = Key::head(count, finish_layer.is_some());
-                bank.run(
-                    0,
-                    &lead.stream,
-                    key,
-                    prewarm,
-                    (&self.graph_coverage, mode, "head"),
-                    work,
-                )?;
-            } else {
-                work()?;
-            }
-            if let Some(rows) = live_widen {
-                ensure!(rows <= count, "LFM3 live head rows exceed the bucket");
-                let logits = view(lead.work.logits, 0, rows * 128000 * 2)?;
-                // SAFETY: the head wrote these BF16 rows on the lead stream before this widen.
-                lead.stream.device.run(|| unsafe {
-                    lead.stream.device.library.load_widen_bf16_f32(
-                        logits.ptr,
-                        out.ptr,
-                        rows * 128000,
-                        lead.stream.raw,
-                    )
-                })?;
-            }
-            Ok(out)
         }
+        for rank in &self.ranks {
+            self.gather_send(x, rank, count, plane)?;
+        }
+        self.gather_widen(x, count, plane, out)?;
+        // The next remote head must not replace its stripe before the widening is complete.
+        x.signal(0, DIRECT)?;
+        x.wait(1, DIRECT)?;
+        Ok(out)
+    }
+
+    /// The gathered plane `plane` for `rows` head rows.
+    fn gather_plane(&self, plane: usize, rows: usize) -> Result<B> {
+        let gathered = self.gathered.as_ref().context("LFM3 lacks gathered logits")?;
+        let range = gather_plane_range(self.ranks[0].work.head_rows, plane, rows)?;
+        view(gathered.buffer, range.start, range.len())
+    }
+
+    /// Queue `rank`'s vocabulary stripe into the lead's gathered `plane`: a
+    /// local copy on the lead, a DIRECT publication from rank 1.
+    fn gather_send(&self, x: &PeerExchange<'a>, rank: &Rank<'a>, rows: usize, plane: B) -> Result<()> {
+        let stripe = 64000 * 2;
+        let source = view(rank.work.logits, 0, rows * stripe)?;
+        let planes = [PeerPlane {
+            source: source.ptr,
+            destination: plane.ptr.wrapping_byte_add(rank.index * stripe),
+            rows: rows as u64,
+            row_bytes: stripe as u64,
+            source_pitch: stripe as u64,
+            destination_pitch: 2 * stripe as u64,
+        }];
+        if rank.index == 0 {
+            // SAFETY: each rank writes a disjoint vocabulary stripe of the lead's retained logit arena.
+            rank.stream.device.run(|| unsafe {
+                rank.stream
+                    .device
+                    .library
+                    .peer_push_planes(&planes, None, 0, rank.stream.raw)
+            })
+        } else {
+            x.push_planes(rank.index, DIRECT, &planes)
+        }
+    }
+
+    /// The lead waits for rank 1's stripe, then widens the plane to F32.
+    fn gather_widen(&self, x: &PeerExchange<'a>, rows: usize, plane: B, out: B) -> Result<()> {
+        x.wait(0, DIRECT)?;
+        self.widen(&self.ranks[0], plane, out, rows)
     }
 
     fn drain_ranks(&self) -> Result<()> {
         for r in &self.ranks {
             r.stream.drain()?
         }
+        // Both streams are idle: no full-step plane awaits its reader.
+        self.head_ack.set(false);
         Ok(())
     }
 
@@ -1271,7 +1397,7 @@ impl<'e, 'a> BmsRunner<'e, 'a> {
                 rank.finish_block(layers - 1, rows, sum(rank))?;
             }
             let logits = head
-                .map(|range| e.head_inner(range, live, None, None, false, e.mode_label()))
+                .map(|range| e.head_inner(range, live))
                 .transpose()?;
             // All eager target rows have been chosen for commit, and no
             // placement length or prefix publication has occurred yet.
@@ -1304,10 +1430,6 @@ impl Drop for Engine<'_> {
         // is idempotent; unproved drainage must never reach field drop.
         decode_graph::fatal_drain(self.shutdown(), "LFM3 engine teardown");
     }
-}
-
-fn is_full_attention(operator: &super::weights::Operator<'_>) -> bool {
-    matches!(operator, super::weights::Operator::Gqa { sliding: false, .. })
 }
 
 /// Every `(padded rows, table stride)` a graphed decode step can run, ascending.
@@ -1361,9 +1483,6 @@ struct Step<'e, 'a> {
     tokens: &'e [u32],
     upload_each_unit: bool,
     defer_last_finish: bool,
-    prewarm: bool,
-    graphs: Option<&'e Graphs<'a>>,
-    mode: &'static str,
 }
 
 impl Step<'_, '_> {
@@ -1411,20 +1530,7 @@ impl PrefillHooks for Step<'_, '_> {
             } else {
                 rank.work.delta
             };
-            let work = || rank.operator_partial(layer, tables, prev_ffn.then_some(sum));
-            if let Some(bank) = self.graphs {
-                let full = is_full_attention(&rank.weights.blocks[layer].operator);
-                bank.run(
-                    rank.index,
-                    &rank.stream,
-                    Key::operator(layer, rows, tables.table_stride, full, prev_ffn),
-                    self.prewarm,
-                    (&e.graph_coverage, self.mode, "operator"),
-                    work,
-                )?;
-            } else {
-                work()?;
-            }
+            rank.operator_partial(layer, tables, prev_ffn.then_some(sum))?;
         }
         e.reduce(rows, false)
     }
@@ -1439,19 +1545,7 @@ impl PrefillHooks for Step<'_, '_> {
             }
         };
         for r in &e.ranks {
-            let work = || r.ffn_partial(layer, rows, sum(r));
-            if let Some(bank) = self.graphs {
-                bank.run(
-                    r.index,
-                    &r.stream,
-                    Key::ffn(layer, rows),
-                    self.prewarm,
-                    (&e.graph_coverage, self.mode, "ffn"),
-                    work,
-                )?;
-            } else {
-                work()?;
-            }
+            r.ffn_partial(layer, rows, sum(r))?;
         }
         e.reduce(rows, false)
     }
@@ -1487,9 +1581,48 @@ impl PrefillHooks for Step<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_lane_bytes, retire, ReduceSlots, TerminalOwner, TerminalState};
+    use super::{
+        decode_lane_bytes, full_step_rows, retire, Phase, ReduceSlots, Tables, TerminalOwner,
+        TerminalState,
+    };
+    use cuteafd_loader::families::lfm3::{GATHER_PLANES, REDUCE_SLOTS};
     use anyhow::Result;
     use std::cell::{Cell, RefCell};
+
+    /// Only a full decode step whose head covers its bucket rows in order runs
+    /// as one whole-step executable; its live positions are uploaded, not keyed.
+    #[test]
+    fn whole_step_requires_a_complete_in_order_decode_head() {
+        let mut tables = Tables {
+            decode: true,
+            positions: vec![7, 9, 13, -1],
+            full_slots: Vec::new(),
+            ring_slots: Vec::new(),
+            state_slots: Vec::new(),
+            first: Vec::new(),
+            step_slots: Vec::new(),
+            pages: Vec::new(),
+            table_stride: 64,
+        };
+        let full = |tables: &Tables| full_step_rows(tables, 4, &(0..4), 4, 4096, 64);
+        assert_eq!(full(&tables), Some(4));
+        tables.positions = vec![320, 608, 16, -1];
+        assert_eq!(full(&tables), Some(4));
+        // A sliced, short or wider-than-admitted head keeps the eager path.
+        assert_eq!(full_step_rows(&tables, 4, &(1..4), 4, 4096, 64), None);
+        assert_eq!(full_step_rows(&tables, 4, &(0..3), 4, 4096, 64), None);
+        assert_eq!(full_step_rows(&tables, 4, &(0..4), 3, 4096, 64), None);
+        assert_eq!(full_step_rows(&tables, 4, &(0..4), 4, 4096, 3), None);
+        assert_eq!(full_step_rows(&tables, 4, &(0..4), 4, 3, 64), None);
+        // The token count must equal the uploaded table rows.
+        assert_eq!(full_step_rows(&tables, 3, &(0..3), 3, 4096, 64), None);
+        // Prefill tables never alias a decode executable.
+        tables.decode = false;
+        assert_eq!(full(&tables), None);
+        tables.decode = true;
+        tables.positions.clear();
+        assert_eq!(full_step_rows(&tables, 0, &(0..0), 0, 4096, 64), None);
+    }
 
     #[test]
     fn decode_extent_covers_all_admitted_head_rows_and_short_prefill() -> Result<()> {
@@ -1686,11 +1819,6 @@ mod tests {
         use anyhow::Result;
         use std::collections::{BTreeSet, HashSet};
 
-        /// Official LFM3-1.7B schedule: full attention at these 6 of 24 layers.
-        fn full_layers() -> Vec<bool> {
-            (0..24).map(|l| [4, 8, 12, 16, 20, 23].contains(&l)).collect()
-        }
-
         /// Stride of a decode table whose members' widest needs `pages` pages,
         /// built and widened by the serving path (`Tables::new` + `decode_stride`).
         fn serving_stride(members: usize, pages: usize, pool: usize, context: usize) -> Result<usize> {
@@ -1749,10 +1877,9 @@ mod tests {
         }
 
         fn keys(geometries: &BTreeSet<(usize, usize)>, world: usize) -> HashSet<Key> {
-            let full = full_layers();
             geometries
                 .iter()
-                .flat_map(|&(rows, stride)| decode_step_keys(&full, world, rows, stride))
+                .flat_map(|&(rows, stride)| decode_step_keys(world, rows, stride))
                 .collect()
         }
 
@@ -1792,16 +1919,15 @@ mod tests {
             assert!(plan.iter().all(|&(rows, stride)| (rows == 1) == (stride == 0)));
             let strides: BTreeSet<_> = plan.iter().map(|g| g.1).filter(|&s| s > 0).collect();
             assert_eq!(strides, BTreeSet::from([64, 128, 256, 512, 1024, 2048, 4096]));
-            // Native 256K context: TP1 1 + 3 x 7 targets + 4 heads; TP2 per rank
-            // 49 at one row, then 18 stride-free operators + 6 x 7 full operators
-            // + 24 FFNs + 1 head per padded bucket.
+            // Native 256K context: 1 + 3 x 7 whole decode steps; TP2 per rank
+            // keys each of them at both starting parities.
             let geometries = plan.into_iter().collect();
-            assert_eq!(keys(&geometries, 1).len(), 26);
-            assert_eq!(keys(&geometries, 2).len(), 49 + 3 * (18 + 6 * 7 + 24 + 1));
+            assert_eq!(keys(&geometries, 1).len(), 22);
+            assert_eq!(keys(&geometries, 2).len(), 2 * 22);
             let short: BTreeSet<_> =
                 prewarm_geometries(64, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 32_768, false).into_iter().collect();
-            assert_eq!(keys(&short, 1).len(), 17);
-            assert_eq!(keys(&short, 2).len(), 49 + 3 * (18 + 6 * 4 + 24 + 1));
+            assert_eq!(keys(&short, 1).len(), 13);
+            assert_eq!(keys(&short, 2).len(), 2 * 13);
         }
 
         #[test]
@@ -1811,15 +1937,15 @@ mod tests {
             let rows: BTreeSet<_> = plan.iter().map(|g| g.0).collect();
             assert_eq!(rows, BTreeSet::from([1, 4, 8, 16, 32, 48, 64]));
             assert!(plan.iter().all(|&(rows, stride)| (rows == 1) == (stride == 0)));
-            // Native 256K: TP1 1 + 6 x 7 targets + 7 heads; TP2 per rank 49 at one
-            // row, then 18 + 6 x 7 + 24 + 1 per wider rung.
+            // Native 256K: 1 + 6 x 7 whole decode steps, one per bucket and stride;
+            // TP2 per rank keys each of them at both starting parities.
             let geometries = plan.into_iter().collect();
-            assert_eq!(keys(&geometries, 1).len(), 50);
-            assert_eq!(keys(&geometries, 2).len(), 49 + 6 * (18 + 6 * 7 + 24 + 1));
+            assert_eq!(keys(&geometries, 1).len(), 43);
+            assert_eq!(keys(&geometries, 2).len(), 2 * 43);
             let short: BTreeSet<_> =
                 prewarm_geometries(64, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 32_768, true).into_iter().collect();
-            assert_eq!(keys(&short, 1).len(), 32);
-            assert_eq!(keys(&short, 2).len(), 49 + 6 * (18 + 6 * 4 + 24 + 1));
+            assert_eq!(keys(&short, 1).len(), 25);
+            assert_eq!(keys(&short, 2).len(), 2 * 25);
             // A 24-row decode budget clamps the top rung.
             let narrow: BTreeSet<_> = prewarm_geometries(24, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 32_768, true)
                 .into_iter()
@@ -1829,88 +1955,198 @@ mod tests {
         }
     }
 
-    /// One queued operation of `Engine::reduce` on a rank's stream.
-    #[derive(Clone, Copy)]
-    enum Op {
-        /// Copy this rank's partial into the peer's receive slot.
-        Push(usize),
-        /// Block until the peer's next push into this rank's slot lands.
-        Wait(usize),
-        /// `add` reads this rank's receive slot.
-        Read(usize),
+    /// Symbolic device-order model of the TP2 exchange (the #358 ordering
+    /// contract): each rank's in-order stream of peer operations, joined only
+    /// by flag waits. Not a CUDA or numerical proof.
+    mod order {
+        use super::{GATHER_PLANES, REDUCE_SLOTS};
+
+        /// The reverse/forward head flag, after the reduce slots' flags.
+        pub(super) const DIRECT: usize = REDUCE_SLOTS;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) enum Buf {
+            /// A reduce receive slot of the reading rank.
+            Recv(usize),
+            /// A gathered-logit plane of the lead.
+            Plane(usize),
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        pub(super) enum Sym {
+            /// Write `write` (a buffer of rank `to`), then publish the next
+            /// sequence of `to`'s flag `flag`.
+            Push { to: usize, flag: usize, write: Option<Buf> },
+            /// Wait for the next sequence of this rank's flag `flag`.
+            Wait(usize),
+            /// Read one of this rank's buffers.
+            Read(Buf),
+        }
+
+        pub(super) type Streams = [Vec<Sym>; 2];
+
+        /// Rank `rank`'s part of one reduction through `slot`.
+        pub(super) fn reduce(rank: usize, slot: usize) -> [Sym; 3] {
+            [
+                Sym::Push { to: 1 - rank, flag: slot, write: Some(Buf::Recv(slot)) },
+                Sym::Wait(slot),
+                Sym::Read(Buf::Recv(slot)),
+            ]
+        }
+
+        /// Rank `rank`'s part of a head gathered into `plane`.
+        pub(super) fn gather(rank: usize, plane: usize) -> Vec<Sym> {
+            assert!(plane < GATHER_PLANES);
+            if rank == 0 {
+                vec![Sym::Wait(DIRECT), Sym::Read(Buf::Plane(plane))]
+            } else {
+                vec![Sym::Push { to: 0, flag: DIRECT, write: Some(Buf::Plane(plane)) }]
+            }
+        }
+
+        /// The lead acknowledges its widen; rank 1 waits for it.
+        pub(super) fn ack(rank: usize) -> Sym {
+            if rank == 0 {
+                Sym::Push { to: 1, flag: DIRECT, write: None }
+            } else {
+                Sym::Wait(DIRECT)
+            }
+        }
+
+        /// A standalone head: plane 0, optionally acknowledging a full
+        /// step's unacknowledged plane first, and acknowledged after.
+        pub(super) fn standalone(streams: &mut Streams, pending: bool) {
+            for (rank, stream) in streams.iter_mut().enumerate() {
+                if pending {
+                    stream.push(ack(rank));
+                }
+                stream.extend(gather(rank, 0));
+                stream.push(ack(rank));
+            }
+        }
+
+        /// Runs both streams with vector clocks. Every read must follow a
+        /// write it reads and be ordered against every other write of that
+        /// buffer (before or after it); otherwise the streams race.
+        pub(super) fn check(streams: &Streams) -> Result<(), String> {
+            type Clock = [usize; 2];
+            let flags = DIRECT + 1;
+            let mut at = [0usize; 2];
+            let mut clock: [Clock; 2] = [[0; 2]; 2];
+            let mut published: [Vec<Vec<Clock>>; 2] = [vec![Vec::new(); flags], vec![Vec::new(); flags]];
+            let mut waited = [vec![0usize; flags], vec![0usize; flags]];
+            // (owner rank, buffer, writer rank, writer clock)
+            let mut writes: Vec<(usize, Buf, usize, Clock)> = Vec::new();
+            let mut reads: Vec<(usize, Buf, Clock)> = Vec::new();
+            loop {
+                let mut progressed = false;
+                for rank in 0..2 {
+                    let Some(&op) = streams[rank].get(at[rank]) else { continue };
+                    let mut now = clock[rank];
+                    now[rank] += 1;
+                    match op {
+                        Sym::Push { to, flag, write } => {
+                            if let Some(buf) = write {
+                                writes.push((to, buf, rank, now));
+                            }
+                            published[to][flag].push(now);
+                        }
+                        Sym::Wait(flag) => {
+                            let Some(push) = published[rank][flag].get(waited[rank][flag]) else { continue };
+                            now = [now[0].max(push[0]), now[1].max(push[1])];
+                            waited[rank][flag] += 1;
+                        }
+                        Sym::Read(buf) => reads.push((rank, buf, now)),
+                    }
+                    clock[rank] = now;
+                    at[rank] += 1;
+                    progressed = true;
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            if at.iter().zip(streams).any(|(&i, s)| i != s.len()) {
+                return Err(format!("deadlock at {at:?}"));
+            }
+            for &(reader, buf, read) in &reads {
+                let mut fed = false;
+                for &(owner, written, writer, write) in &writes {
+                    if owner != reader || written != buf {
+                        continue;
+                    }
+                    let before = write[writer] <= read[writer];
+                    let after = write[reader] >= read[reader];
+                    if !before && !after {
+                        return Err(format!("rank {writer} write of {buf:?} races rank {reader}'s read"));
+                    }
+                    fed |= before;
+                }
+                if !fed {
+                    return Err(format!("rank {reader} reads {buf:?} before any write"));
+                }
+            }
+            Ok(())
+        }
     }
 
-    /// The queue order of `count` reductions as `Engine::reduce` issues them:
-    /// both pushes, then each rank's wait and add.
-    fn reductions(count: usize, mut slot: impl FnMut() -> usize) -> [Vec<Op>; 2] {
-        let mut streams = [Vec::new(), Vec::new()];
-        for _ in 0..count {
-            let slot = slot();
-            for stream in &mut streams {
-                stream.push(Op::Push(slot));
-            }
-            for stream in &mut streams {
-                stream.extend([Op::Wait(slot), Op::Read(slot)]);
+    /// Each rank's peer operations of the production whole step from `start`
+    /// (`full_step`): its reductions, then the head gathered into the plane
+    /// of the starting parity without a reverse acknowledgement.
+    fn whole_step(streams: &mut order::Streams, layers: usize, start: usize) {
+        for (rank, stream) in streams.iter_mut().enumerate() {
+            for phase in super::full_step(layers, start) {
+                match phase {
+                    Phase::Reduce { slot, .. } => stream.extend(order::reduce(rank, slot)),
+                    Phase::Gather(plane) => stream.extend(order::gather(rank, plane)),
+                    _ => {}
+                }
             }
         }
-        streams
     }
 
-    /// Every push into a receive slot must happen after the receiver's reads
-    /// of the earlier publications in that slot. Happens-before is in-order
-    /// streams plus each wait joining its matching push (vector clocks).
-    /// Returns the first push that may overwrite a slot the peer still reads.
-    fn overwrite(streams: &[Vec<Op>; 2]) -> Option<String> {
-        type Clock = [usize; 2];
-        let mut at = [0usize; 2];
-        let mut clock: [Clock; 2] = [[0; 2]; 2];
-        // Per (destination rank, slot): every push clock in publication order.
-        let mut pushes: [[Vec<Clock>; 2]; 2] = Default::default();
-        let mut waited = [[0usize; 2]; 2];
-        // Per (rank, slot): (publication index, clock) of every read.
-        let mut reads: [[Vec<(usize, Clock)>; 2]; 2] = Default::default();
-        loop {
-            let mut progressed = false;
-            for rank in 0..2 {
-                let Some(&op) = streams[rank].get(at[rank]) else { continue };
-                let mut now = clock[rank];
-                now[rank] += 1;
-                match op {
-                    Op::Push(slot) => pushes[1 - rank][slot].push(now),
-                    Op::Wait(slot) => {
-                        let Some(push) = pushes[rank][slot].get(waited[rank][slot]) else { continue };
-                        now = [now[0].max(push[0]), now[1].max(push[1])];
-                        waited[rank][slot] += 1;
+    /// The whole step runs the shared unit schedule's order on each rank: the
+    /// embedding, then attention and FFN per layer, each followed by its
+    /// reduction (`Step` hooks), then the last finish and head, then the gather.
+    #[test]
+    fn whole_step_follows_the_shared_unit_schedule_with_alternating_slots() -> Result<()> {
+        use crate::shared::prefill_pipeline::{prefill_schedule, FfnRoute, Step, Unit};
+        const LAYERS: usize = 24;
+        for start in 0..REDUCE_SLOTS {
+            let phases = super::full_step(LAYERS, start);
+            assert_eq!(super::reductions(&phases), 1 + 2 * LAYERS);
+            let mut expected = Vec::new();
+            for step in prefill_schedule(&[FfnRoute::Local; LAYERS], &[Unit::single(0..4, LAYERS)], 1)? {
+                match step {
+                    Step::Begin { .. } => expected.push(Phase::Embed),
+                    Step::Attention { layer, .. } => {
+                        expected.push(Phase::Operator { layer, prev_ffn: layer > 0 })
                     }
-                    Op::Read(slot) => {
-                        assert!(waited[rank][slot] > 0, "read before any wait");
-                        reads[rank][slot].push((waited[rank][slot] - 1, now));
-                    }
-                }
-                clock[rank] = now;
-                at[rank] += 1;
-                progressed = true;
-            }
-            if !progressed {
-                break;
-            }
-        }
-        assert!(at.iter().zip(streams).all(|(&i, s)| i == s.len()), "reductions deadlock");
-        for reader in 0..2 {
-            for slot in 0..2 {
-                for (index, push) in pushes[reader][slot].iter().enumerate() {
-                    if let Some((read, _)) = reads[reader][slot]
-                        .iter()
-                        .find(|(read, clock)| *read < index && clock[reader] > push[reader])
-                    {
-                        return Some(format!(
-                            "push {index} into rank {reader} slot {slot} races its read of publication {read}"
-                        ));
-                    }
+                    Step::Local { layer, .. } => expected.push(Phase::Ffn(layer)),
+                    Step::End { .. } => expected.push(Phase::Head(LAYERS - 1)),
+                    Step::Commit { .. } => expected.push(Phase::Gather(start)),
+                    other => panic!("LFM3 runs no {other:?}"),
                 }
             }
+            let computed: Vec<_> =
+                phases.iter().copied().filter(|p| !matches!(p, Phase::Reduce { .. })).collect();
+            assert_eq!(computed, expected);
+            // Every partial (embedding, operator, FFN) is followed by its reduction.
+            let mut k = 0;
+            for pair in phases.windows(2) {
+                if matches!(pair[0], Phase::Embed | Phase::Operator { .. } | Phase::Ffn(_)) {
+                    let embedding = pair[0] == Phase::Embed;
+                    assert_eq!(pair[1], Phase::Reduce { slot: (start + k) % REDUCE_SLOTS, embedding });
+                    k += 1;
+                }
+            }
+            assert_eq!(k, 1 + 2 * LAYERS);
+            // 49 reductions: a whole step ends on its own parity, so the next starts on the other.
+            let slots = ReduceSlots(Cell::new(start));
+            slots.advance(super::reductions(&phases));
+            assert_eq!(slots.start(), 1 - start);
         }
-        None
+        Ok(())
     }
 
     #[test]
@@ -1918,10 +2154,97 @@ mod tests {
         // Embedding plus operator and FFN reductions of 24 layers, over three steps.
         let count = 3 * (1 + 2 * 24);
         let slots = ReduceSlots::default();
-        let streams = reductions(count, || slots.next());
-        assert_eq!(overwrite(&streams), None);
+        let mut streams = order::Streams::default();
+        for _ in 0..count {
+            let slot = slots.next();
+            for (rank, stream) in streams.iter_mut().enumerate() {
+                stream.extend(order::reduce(rank, slot));
+            }
+        }
+        assert_eq!(order::check(&streams), Ok(()));
         // A single reused slot without the reverse barrier races the peer's add.
-        assert!(overwrite(&reductions(count, || 0)).is_some());
+        let mut fixed = order::Streams::default();
+        for _ in 0..count {
+            for (rank, stream) in fixed.iter_mut().enumerate() {
+                stream.extend(order::reduce(rank, 0));
+            }
+        }
+        assert!(order::check(&fixed).is_err());
+    }
+
+    /// Whole steps alternate gathered planes with their starting parity: the
+    /// next step's reductions order rank 1's reuse of a plane after the lead's
+    /// widen, from either initial parity, over the actual 24-layer schedule.
+    #[test]
+    fn double_buffered_whole_steps_need_no_reverse_acknowledgement() {
+        let layers = 24;
+        for initial in 0..2 {
+            let slots = ReduceSlots(Cell::new(initial));
+            let mut streams = order::Streams::default();
+            for _ in 0..4 {
+                let start = slots.start();
+                whole_step(&mut streams, layers, start);
+                for _ in 0..1 + 2 * layers {
+                    slots.next();
+                }
+                // 49 reductions: every whole step flips the starting parity.
+                assert_ne!(slots.start(), start);
+            }
+            assert_eq!(order::check(&streams), Ok(()), "initial parity {initial}");
+        }
+        // A replay that ignores the starting parity reuses a plane and a slot unordered.
+        let mut fixed = order::Streams::default();
+        for _ in 0..4 {
+            whole_step(&mut fixed, layers, 0);
+        }
+        assert!(order::check(&fixed).is_err());
+    }
+
+    /// Standalone heads have no reduction between them: double-buffering
+    /// them without acknowledgement races, and a standalone head after a
+    /// whole step acknowledges the step's plane first.
+    #[test]
+    fn standalone_heads_keep_their_acknowledgements() {
+        // Alternating planes alone do not order rank 1's third write.
+        let mut unfenced = order::Streams::default();
+        for plane in [0, 1, 0] {
+            for (rank, stream) in unfenced.iter_mut().enumerate() {
+                stream.extend(order::gather(rank, plane));
+            }
+        }
+        assert!(order::check(&unfenced).unwrap_err().contains("races"));
+        // Whole step (plane 0), standalone heads, whole steps, standalone again.
+        let mut barriered = order::Streams::default();
+        whole_step(&mut barriered, 24, 0);
+        order::standalone(&mut barriered, true);
+        order::standalone(&mut barriered, false);
+        whole_step(&mut barriered, 24, 1);
+        whole_step(&mut barriered, 24, 0);
+        order::standalone(&mut barriered, true);
+        assert_eq!(order::check(&barriered), Ok(()));
+        // Without the leading acknowledgement the standalone head races plane 0.
+        let mut missing = order::Streams::default();
+        whole_step(&mut missing, 24, 0);
+        order::standalone(&mut missing, false);
+        assert!(order::check(&missing).unwrap_err().contains("races"));
+    }
+
+    /// Two equal, disjoint planes inside the admitted arena.
+    #[test]
+    fn gathered_planes_are_equal_disjoint_slices_of_the_admitted_arena() -> Result<()> {
+        use super::gather_plane_range;
+        for head_rows in [1, 4, 64] {
+            let total = cuteafd_loader::families::lfm3::gathered_logit_bytes(head_rows, 128000).unwrap();
+            let zero = gather_plane_range(head_rows, 0, head_rows)?;
+            let one = gather_plane_range(head_rows, 1, head_rows)?;
+            assert_eq!((zero.start, zero.end, one.start, one.end), (0, total / 2, total / 2, total));
+            assert_eq!(gather_plane_range(head_rows, 1, 1)?, total / 2..total / 2 + 256_000);
+            assert!(gather_plane_range(head_rows, 2, 1).is_err());
+            assert!(gather_plane_range(head_rows, 0, head_rows + 1).is_err());
+            assert!(gather_plane_range(head_rows, 0, 0).is_err());
+        }
+        assert!(gather_plane_range(usize::MAX, 1, 1).is_err());
+        Ok(())
     }
 }
 

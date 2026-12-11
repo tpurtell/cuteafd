@@ -7,6 +7,7 @@ use crate::{
         layout::{self, LayoutOptions},
         ExpertPlacement, PlanInput, PlanReport, SolvedPhaseLedger,
     },
+    serving_capacity::{lfm3_graphs, peer_graph_host_hooks, peer_wait_diagnostics},
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
@@ -80,6 +81,19 @@ pub(super) fn layout(
     } else {
         opts.context_tokens
     };
+    let peer_diagnostics = peer_wait_diagnostics();
+    let launch = lfm3_graphs::Launch {
+        requested: opts.decode_graph_buckets,
+        decode_graphs: opts.decode_graphs,
+        ranks,
+        formats: opts.lfm3_kv,
+        context,
+        prefill_rows: unit_rows as u64,
+        decode_rows: opts.decode_rows as usize,
+        pool_tokens: opts.pool_tokens,
+        peer_host_hooks: peer_graph_host_hooks(),
+    };
+    let graph_selection = lfm3_graphs::select(&launch, &input.checkpoint().snapshot, &manifest)?;
     let geometry = model
         .config
         .cache_geometry(opts.lfm3_kv, ranks, unit_rows as u64)?;
@@ -110,61 +124,63 @@ pub(super) fn layout(
         ensure!(quota > 0, "LFM3 host prefix quota resolves to zero");
         Some((quota, chunk.min(quota)))
     };
-    let mut budgets = Vec::new();
-    let mut baseline = Vec::new();
-    for (rank, &capacity) in opts.rtx_bytes.iter().enumerate() {
-        let arch = placement::ArchContext::coordinator(capacity, None);
-        let code = selected.module_bytes();
-        baseline.push((arch.context_bytes, code));
+    let host_headroom = crate::placement::reserve::host(total, crate::placement::reserve::DEFAULT_HOST_FLOOR);
+    let (_, (plan, baseline)) = graph_selection.solve(&launch, |selection| {
+        let mut programs = selected.clone();
+        programs.names.extend(selection.live_programs.iter().cloned());
+        let code = programs.module_bytes();
+        let mut budgets = Vec::new();
+        let mut baseline = Vec::new();
+        for (rank, &capacity) in opts.rtx_bytes.iter().enumerate() {
+            let arch = placement::ArchContext::coordinator(capacity, None);
+            baseline.push((arch.context_bytes, code));
+            budgets.push(p::Budget {
+                id: format!("rtx{rank}"),
+                locations: vec![p::Location::coordinator(rank as u8)],
+                physical_bytes: capacity,
+                logical_bytes: capacity,
+                headroom: placement::reserve::gpu("lfm3"),
+                baseline: p::Baseline::Forecast {
+                    occupied: arch.context_bytes + code,
+                    source: "SM120 architecture context and selected native program forecast".into(),
+                    assumed: true,
+                },
+            });
+        }
         budgets.push(p::Budget {
-            id: format!("rtx{rank}"),
-            locations: vec![p::Location::coordinator(rank as u8)],
-            physical_bytes: capacity,
-            logical_bytes: capacity,
-            headroom: placement::reserve::gpu("lfm3"),
-            baseline: p::Baseline::Forecast {
-                occupied: arch.context_bytes + code,
-                source: "SM120 architecture context and selected native program forecast".into(),
-                assumed: true,
+            id: "host".into(),
+            locations: vec![p::Location::HOST, p::Location::PINNED],
+            physical_bytes: total,
+            logical_bytes: total,
+            headroom: host_headroom,
+            baseline: p::Baseline::Sampled {
+                free,
+                phase: p::Phase::Load,
+                source: "host/cgroup MemAvailable".into(),
             },
         });
-    }
-    let host_headroom = crate::placement::reserve::host(total, crate::placement::reserve::DEFAULT_HOST_FLOOR);
-    budgets.push(p::Budget {
-        id: "host".into(),
-        locations: vec![p::Location::HOST, p::Location::PINNED],
-        physical_bytes: total,
-        logical_bytes: total,
-        headroom: host_headroom,
-        baseline: p::Baseline::Sampled {
-            free,
-            phase: p::Phase::Load,
-            source: "host/cgroup MemAvailable".into(),
-        },
-    });
-    let graphs = (0..ranks)
-        .map(|r| crate::serving_capacity::lfm3_graphs::policy(ranks, r, opts.decode_graphs))
-        .collect::<Result<Vec<_>, _>>()?;
-    let plan = lfm3_placement::solve(
-        input.checkpoint(),
-        lfm3_placement::Settings {
-            context: p::Context::resolve(context, (opts.context_tokens > 0).then_some(context)),
-            formats: opts.lfm3_kv,
-            slots,
-            rows: unit_rows,
-            head_rows: heads.min(unit_rows),
-            device_sampling: true,
-            peer_diagnostics: crate::serving_capacity::peer_wait_diagnostics(),
-            mark_slots: usize::try_from(marks)?,
-            pool: opts.pool_tokens,
-            target: opts.target_pool_tokens,
-            host_prefix,
-            graphs: &graphs,
-            weight_limit: placement::ResidentWeights(opts.weight_budget_bytes),
-        },
-        budgets,
-        scratch,
-    )?;
+        let plan = lfm3_placement::solve(
+            input.checkpoint(),
+            lfm3_placement::Settings {
+                context: p::Context::resolve(context, (opts.context_tokens > 0).then_some(context)),
+                formats: opts.lfm3_kv,
+                slots,
+                rows: unit_rows,
+                head_rows: heads.min(unit_rows),
+                device_sampling: true,
+                peer_diagnostics,
+                mark_slots: usize::try_from(marks)?,
+                pool: opts.pool_tokens,
+                target: opts.target_pool_tokens,
+                host_prefix,
+                graphs: &selection.reserves,
+                weight_limit: placement::ResidentWeights(opts.weight_budget_bytes),
+            },
+            budgets,
+            scratch,
+        )?;
+        Ok((plan.pool_tokens, (plan, baseline)))
+    })?;
     let mut devices = Vec::new();
     for (rank, (context_bytes, code)) in baseline.into_iter().enumerate() {
         let mut items = plan.items(p::Location::coordinator(rank as u8))?;

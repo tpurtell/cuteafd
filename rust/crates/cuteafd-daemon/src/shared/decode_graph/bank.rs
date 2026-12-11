@@ -427,8 +427,10 @@ impl<K: Hash + Eq + Clone + std::fmt::Debug, E> GraphBank<K, E> {
         Some(CaptureTicket { cache: self.device.as_ref()?.cache.clone(), id, pinned, committed: false, updated: false })
     }
 
+    /// Returns whether the device cache retained the capture. A capture it
+    /// could not measure stays owned here, uncached, until drained teardown.
     pub fn cache_commit(&mut self, key: K, exec: E, mut ticket: CaptureTicket,
-        nodes: u64, width: usize, spans_devices: bool) {
+        nodes: u64, width: usize, spans_devices: bool) -> bool {
         let binding = self.device.as_ref().expect("graph capture requires an attached device cache");
         assert!(std::sync::Arc::ptr_eq(&binding.cache, &ticket.cache), "graph ticket belongs to a different device cache");
         assert!(!ticket.committed, "graph capture ticket already settled");
@@ -441,6 +443,7 @@ impl<K: Hash + Eq + Clone + std::fmt::Debug, E> GraphBank<K, E> {
             // launch. Retain its owner until ordinary drained bank teardown.
             if let Some(entry) = self.entries.get_mut(&key) { entry.cached = None; entry.token = None; }
         }
+        retained
     }
 
     /// Cancel a failed capture, backing off allocation failures by exact key.

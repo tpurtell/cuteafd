@@ -3014,6 +3014,22 @@ def test_lfm3_launch_overrides_forward_to_plan_and_serve(tmp_path, extra, serve_
         assert token in result.stderr, (token, result.stderr)
 
 
+def test_lfm3_peer_graph_hooks_reach_plan_and_serve(tmp_path):
+    hooks = {"CUTEAFD_DIAG_PEER_WAIT": "1", "CUTEAFD_DIAG_FAULT_DROP_PEER_PUSH": "2"}
+    result = _family_launch_result(
+        tmp_path, LFM3_FIXTURE_CONFIG, "LiquidAI/LFM3-1.7B-NVFP4",
+        "RTX_GPUS=2\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n",
+        extra_args=("--wip", "lfm3-test"),
+        extra_env={**hooks, "CUTEAFD_DIAG_FAULT_GATHER_TIMEOUT": "3"},
+    )
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-lfm3 --snapshot" in line)
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    for name, value in hooks.items():
+        assert f"-e {name}={value}" in plan and f"-e {name}={value}" in serve
+    assert "CUTEAFD_DIAG_FAULT_GATHER_TIMEOUT" not in plan
+
+
 @pytest.mark.parametrize("graphs,buckets,expect_err", [
     ("on", None, None),
     ("on", "auto", None),
@@ -3021,8 +3037,7 @@ def test_lfm3_launch_overrides_forward_to_plan_and_serve(tmp_path, extra, serve_
     ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
 ])
 def test_lfm3_decode_graph_buckets_wired_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
-    # LFM3 is wired but not qualified: `on` reaches serve-lfm3, where the shared resolver
-    # fails closed on anything missing; unset and auto keep its padded ladder.
+    # The loader and daemon resolve the measured profile using the selected native role.
     keys = f"RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nDECODE_GRAPHS={graphs}\n"
     if buckets is not None:
         keys += f"DECODE_GRAPH_BUCKETS={buckets}\n"

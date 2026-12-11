@@ -31,7 +31,7 @@ impl Site {
         match self {
             Site::GatherTimeout => "CUTEAFD_DIAG_FAULT_GATHER_TIMEOUT",
             Site::BeforeSubmission => "CUTEAFD_DIAG_FAULT_BEFORE_SUBMISSION",
-            Site::DropPeerPush => "CUTEAFD_DIAG_FAULT_DROP_PEER_PUSH",
+            Site::DropPeerPush => cuteafd_loader::serving_capacity::DROP_PEER_PUSH_FAULT,
         }
     }
 }
@@ -105,9 +105,7 @@ pub(crate) fn fire(site: Site) -> bool {
 pub(crate) fn drop_push_wait_timeout() -> Option<std::time::Duration> {
     #[cfg(feature = "dev-fault-hooks")]
     {
-        let armed = std::env::var(Site::DropPeerPush.env()).ok()
-            .and_then(|value| value.parse::<u32>().ok()).is_some_and(|nth| nth > 0);
-        if !armed { return None; }
+        if !cuteafd_loader::serving_capacity::drop_peer_push_fault_armed() { return None; }
         let ms = std::env::var("CUTEAFD_DIAG_FAULT_PEER_WAIT_TIMEOUT_MS").ok()
             .and_then(|value| value.parse::<u64>().ok()).filter(|&ms| ms > 0).unwrap_or(1000);
         tracing::warn!(ms, "dev fault hook shortens the device peer-wait timeout");
@@ -139,7 +137,7 @@ mod tests {
     #[test]
     fn release_builds_cannot_enable_dev_fault_hooks() {
         let manifest = include_str!("../../Cargo.toml");
-        assert!(manifest.contains("dev-fault-hooks = []"));
+        assert!(manifest.contains("dev-fault-hooks = [\"cuteafd-loader/dev-fault-hooks\"]"));
         let default = manifest.split_once("[features]").unwrap().1.split_once("\n[").unwrap().0;
         assert!(!default.contains("default ="), "no default features may arm fault hooks");
         let release = include_str!("../../../../../scripts/build/build-release-artifacts.sh");

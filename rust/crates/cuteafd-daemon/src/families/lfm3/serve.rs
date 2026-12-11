@@ -73,8 +73,8 @@ pub(crate) struct Args {
     /// Zero-waste `*d_live_rows` decode graph buckets (`auto`, `on`, `off`). `on`
     /// pads graphed decode steps to the shared ladder `[1, 4, 8, 16, 32, 48, 64]`
     /// (clamped at the decode width) and runs every program through its `*_live`
-    /// twin, failing closed on a missing twin, a split full-attention group or a
-    /// straddled route; `auto` and `off` keep the padded ladder until LFM3 qualifies.
+    /// twin. `auto` enables the measured native-context TP2 profile when the
+    /// programs and layout match. `off` keeps padded graphs.
     #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
     decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     #[arg(long, default_value = "bf16")]
@@ -374,7 +374,6 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
             let library = Arc::new(unsafe { NativeLibrary::load(&boot.native_lib)? });
             library.cuda_set_device(boot.device)?;
             let manifest = programs::manifest(&boot.manifest)?;
-            let programs = library.programs()?.with_manifest_value(manifest)?;
             let ceiling = crate::shared::context::checkpoint_context(
                 &boot.snapshot,
                 &boot.manifest,
@@ -385,6 +384,20 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                 ceiling as u64,
                 boot.max_context.filter(|&n| n > 0).map(|n| n as u64),
             );
+            use cuteafd_loader::serving_capacity::{lfm3_graphs, peer_graph_host_hooks};
+            let launch = lfm3_graphs::Launch {
+                requested: boot.decode_graph_buckets.into(),
+                decode_graphs: boot.decode_graphs,
+                ranks: devices.len(),
+                formats,
+                context: context.maximum,
+                prefill_rows: prefill.unit_rows,
+                decode_rows,
+                pool_tokens: boot.pool_tokens,
+                peer_host_hooks: peer_graph_host_hooks(),
+            };
+            let selection = lfm3_graphs::select(&launch, &checkpoint.snapshot, &manifest)?;
+            let programs = library.programs()?.with_manifest_value(manifest)?;
             let metadata = programs.family_metadata("lfm3")?;
             let (compiled_rows, compiled_heads) = programs::capacities(metadata)?;
             ensure!(
@@ -413,19 +426,23 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                     devices[1]
                 );
             }
-            // Resolved before the pre-weight measure, which then also loads the
-            // twins, and against the reserve the graphs attach with: a zero
-            // reserve (`Graphs::new` returns None) runs decode eagerly.
-            let graph_policy = super::graphs::reserve(devices.len(), boot.decode_graphs)?;
-            let live = super::live_rows::resolve_launch(
-                boot.decode_graph_buckets,
-                crate::shared::decode_graph::DecodeGraphState::effective(boot.decode_graphs, graph_policy.iter().copied()),
-                &programs,
-                devices.len(),
-                formats,
-                unit_rows,
-                decode_rows,
-            )?;
+            // Enforce native ABI and route thresholds before the pre-weight
+            // measurement loads the selected modules. The admitted reserve
+            // and module inventory must refer to the same graph mode.
+            let probe_live = selection.live();
+            if probe_live {
+                super::live_rows::resolve_launch(
+                    crate::shared::decode_graph::DecodeGraphBuckets::On,
+                    crate::shared::decode_graph::DecodeGraphState::effective(
+                        boot.decode_graphs, selection.reserves.iter().copied(),
+                    ),
+                    &programs,
+                    devices.len(),
+                    formats,
+                    unit_rows,
+                    decode_rows,
+                )?;
+            }
             let mut scratch = 0;
             let pre = RuntimeInventory::measure(
                 &library,
@@ -439,7 +456,7 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                         unit_rows,
                         ceiling,
                     )?;
-                    if live {
+                    if probe_live {
                         rank.bind_live(&programs, devices.len(), formats)?;
                     }
                     scratch = scratch.max(bytes);
@@ -458,24 +475,33 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                 .iter()
                 .map(|g| (g.free_bytes, g.total_bytes))
                 .collect();
-            let admitted = admission::solve(
-                &checkpoint,
-                admission::Settings {
-                    formats,
-                    context,
-                    pool: boot.pool_tokens,
-                    slots: lanes,
-                    rows: unit_rows,
-                    head_rows: decode_rows,
-                    prefix: &boot.prefix,
-                    selector: boot.token_io.token_select,
-                    graphs: &graph_policy,
-                },
-                &samples,
-                cuteafd_ffi::coordinator_gpu_budget().map(|cap| cap.0),
-                host_memory()?,
-                scratch,
-            )?;
+            // CUDA retains modules loaded by the probe. Both solves use their
+            // measured residency, so a padded retry cannot overstate free bytes.
+            let host = host_memory()?;
+            let logical = cuteafd_ffi::coordinator_gpu_budget().map(|cap| cap.0);
+            let (selected, admitted) = selection.solve(&launch, |candidate| {
+                let admitted = admission::solve(
+                    &checkpoint,
+                    admission::Settings {
+                        formats,
+                        context,
+                        pool: boot.pool_tokens,
+                        slots: lanes,
+                        rows: unit_rows,
+                        head_rows: decode_rows,
+                        prefix: &boot.prefix,
+                        selector: boot.token_io.token_select,
+                        graphs: &candidate.reserves,
+                    },
+                    &samples,
+                    logical,
+                    host,
+                    scratch,
+                )?;
+                Ok((admitted.plan.pool_tokens, admitted))
+            })?;
+            let live = selected.live();
+            let graph_policy = selected.reserves;
             cuteafd_loader::placement::reserve::log_plan(&admitted.plan, "lfm3");
             publish_provenance(
                 &boot,
@@ -774,7 +800,10 @@ mod tests {
             planned.push(owner(&format!("lfm3.r{rank}.upload.tokens"), p::Location::PINNED, 4096));
         }
         planned.push(owner("lfm3.r0.f32-logits", gpu(0), 64 * 128_000 * 4));
-        planned.push(owner("lfm3.r0.gathered-logits", gpu(0), 64 * 128_000 * 2));
+        // Two gathered planes: a full TP2 step alternates them with its parity.
+        let gathered = cuteafd_loader::families::lfm3::gathered_logit_bytes(64, 128_000).unwrap() as u64;
+        assert_eq!(gathered, 2 * 64 * 128_000 * 2);
+        planned.push(owner("lfm3.r0.gathered-logits", gpu(0), gathered));
         planned.push(owner("selector.device", gpu(0), 4096));
 
         let physical = [3, 5];
@@ -810,7 +839,7 @@ mod tests {
                 }
             }
             retained.device("lfm3.r0.f32-logits", buffer(3, 64 * 128_000 * 4))?;
-            retained.device("lfm3.r0.gathered-logits", buffer(3, 64 * 128_000 * 2))?;
+            retained.device("lfm3.r0.gathered-logits", buffer(3, gathered))?;
             if let Some(name) = extra {
                 retained.device(name, buffer(5, 4096))?;
             }

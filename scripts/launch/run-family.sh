@@ -3214,6 +3214,7 @@ audio_encoder_hash=""
   if [[ "$family" == lfm3 ]]; then
     plan_draft_args+=(--gqa-kv-cache "$lfm3_kv" --swa-kv-cache "$lfm3_swa_kv"
       --prefix-cache-entries "$effective_prefix_entries")
+    [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
@@ -3378,6 +3379,16 @@ audio_encoder_hash=""
     [[ "$arg" != -v ]] || { plan_profile_mount=1; continue; }
     plan_profile_env+=("$arg")
   done
+  if [[ "$family" == lfm3 ]]; then
+    # Keep the CPU planner's peer-hook selection aligned with the coordinator.
+    while IFS= read -r key; do
+      case "$key" in
+        CUTEAFD_DIAG_PEER_WAIT|CUTEAFD_DIAG_FAULT_DROP_PEER_PUSH)
+          plan_profile_env+=(-e "$key=${!key}")
+          ;;
+      esac
+    done < <(compgen -e CUTEAFD_DIAG_)
+  fi
   plan_json="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${lane_env_args[@]}" -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${chat_template_mounts[@]}" "${wip_mount_args[@]}" "${plan_config_mounts[@]}" \
     "$coordinator_image" cuteafd plan "$snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --attention-placement "$attention_placement" --vision "$vision" --audio "$audio" --deployment "${readiness_args[@]}" \
     "${deployment_args[@]}" "${count_args[@]}" "${exlr8_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \
