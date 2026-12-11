@@ -489,6 +489,9 @@ pub(crate) fn load_cached_panel_metadata(cache: &Path, run: &crate::fidelity::Ru
             "dataset scored row count differs");
         windows.push(window);
     }
+    if manifest["family"] == "qwen4_moe" {
+        qwen4_validate_panel(&windows, &qualification)?;
+    }
     if matches!(qualification["kind"].as_str(), Some("reference" | "reference_only")) {
         layout(&windows.iter().collect::<Vec<_>>())?;
     }
@@ -653,7 +656,8 @@ fn panel_documents(root: &Path, manifest: &Value) -> Result<(Value, Value)> {
     ensure!(manifest["schema"] == "cuteafd.fidelity.dataset/1" && manifest["top_k"] == 1024
         && manifest["kind"] == "reference-top1024-plus-tail", "unsupported dataset format");
     let panel: Value = serde_json::from_slice(&checked(root, "windows.json", manifest["windows_sha256"].as_str().context("windows hash")?)?)?;
-    let qualification: Value = serde_json::from_slice(&checked(root, "qualification.json", manifest["qualification_sha256"].as_str().context("qualification hash")?)?)?;
+    let qualification_bytes = checked(root, "qualification.json", manifest["qualification_sha256"].as_str().context("qualification hash")?)?;
+    let qualification: Value = serde_json::from_slice(&qualification_bytes)?;
     ensure!(panel["set_sha256"] == manifest["set_sha256"] && qualification["set_sha256"] == manifest["set_sha256"]
         && qualification["qualifies"] == true, "unqualified or mismatched dataset set");
     if manifest["family"] == "qwen4_moe" {
@@ -661,6 +665,11 @@ fn panel_documents(root: &Path, manifest: &Value) -> Result<(Value, Value)> {
             &panel), "Qwen4 generation panel provenance differs");
     }
     qualification_label(&qualification, manifest)?;
+    if manifest["family"] == "qwen4_moe" {
+        qwen4_check_proof_bytes(&qualification_bytes, &qualification)?;
+        ensure!(panel["publication_provenance"]["source_set_sha256"] == manifest["set_sha256"],
+            "native panel source set provenance differs");
+    }
     if matches!(qualification["kind"].as_str(), Some("reference" | "reference_only")) {
         ensure!(panel["checkpoint"] == manifest["checkpoint"]
             && manifest["checkpoint"] == manifest["root_checkpoint"]["id"],
@@ -693,6 +702,22 @@ fn parse_panel_window(raw: &Value, qualification: &Value, manifest: &Value) -> R
             "Ergo independent-window token or attention geometry differs: {}", window.id);
     }
     window.validate_metadata(manifest["vocab"].as_u64().context("missing vocabulary")? as usize)?;
+    if manifest["family"] == "qwen4_moe" {
+        let proof = &qualification["native_f32_qualification"]["windows"][&window.id];
+        ensure!(window.media.is_empty() && proof["input_length"] == window.tokens.len()
+            && proof["tokens_sha256"] == digest(&serde_json::to_vec(&window.tokens)?)
+            && proof["roles_sha256"] == digest(&serde_json::to_vec(&window.roles)?)
+            && proof["score_from"] == window.score_from
+            && proof["positions_sha256"] == digest(&serde_json::to_vec(&sealed_positions(&window))?)
+            && window.tokens.len() - window.score_from == 512,
+            "native window token/role/score geometry differs: {}", window.id);
+        if window.id == "legacy" {
+            ensure!(window.tokens.len() == 513 && window.score_from == 1
+                && window.roles.iter().all(|r| r == "ctx")
+                && raw["provenance"]["sha256"] == qualification["reference_provenance"]["source_pin"]["legacy_context_sha256"],
+                "native legacy context differs");
+        }
+    }
     Ok(window)
 }
 
@@ -745,6 +770,9 @@ pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
         reference.windows.push(window);
     }
     reference.validate()?;
+    if manifest["family"] == "qwen4_moe" {
+        qwen4_validate_panel(&reference.windows, &qualification)?;
+    }
     if matches!(qualification["kind"].as_str(), Some("reference" | "reference_only")) {
         // Coverage is exactly the set's own block counts under the sealed split rule.
         standard_layout(&reference)?;
@@ -1267,28 +1295,6 @@ fn qwen4_moe_reference_sources(provenance: &Value, manifest: &Value, qualificati
     let gates = &provenance["gates"];
     let sha256 = |v: &Value| v.as_str().is_some_and(|s| s.len() == 64
         && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
-    let bounded = |v: &Value, max: f64| v.as_f64().is_some_and(|x| x.is_finite() && x >= 0.0 && x <= max);
-    let sparse = gates["sparse_qsa"].as_array().is_some_and(|cases| {
-        cases.len() == 2 && cases.iter().zip([2560u64, 4096]).all(|(case, tokens)| {
-            case["tokens"] == tokens && sha256(&case["tokens_sha256"])
-                && case["window"].as_str().is_some_and(|w| !w.is_empty())
-                && case["layers"].as_array().is_some_and(|layers| {
-                    layers.len() == 10 && layers.iter().zip((3..40).step_by(4)).all(|(layer, i)| {
-                        layer["layer"] == i && layer["active_rows"] == tokens - 2051
-                            && layer["selected_ids_equal"] == true && layer["causal_mask_equal"] == true
-                            && bounded(&layer["score_relative_l2"], 1e-4)
-                            && bounded(&layer["attention_relative_l2"], 1e-4)
-                    })
-                })
-        })
-    });
-    let generated = &qualification["standard_generated_rows"];
-    let generated_valid = ["decode", "prefill"].iter().all(|half| {
-        let count = &generated[format!("{half}_generated_positions")];
-        count.as_u64().is_some_and(|n| n >= 10_000) && gates["generated_per_half"][*half] == *count
-    });
-    let official = &provenance["official_forward"];
-    let arithmetic = &gates["arithmetic"];
     !qwen4_moe_has_legacy_pilot(provenance)
         && !qwen4_moe_has_legacy_pilot(qualification)
         && !qwen4_moe_has_legacy_pilot(manifest)
@@ -1314,8 +1320,9 @@ fn qwen4_moe_reference_sources(provenance: &Value, manifest: &Value, qualificati
         && source["transformers_revision"] == "29794f6f32e02c53c7ef47e0435fe51e5dd569cb"
         && source["modeling_qwen4_moe_sha256"] == "c9631783e2a1ed9719a325a7a681f19b4e53b3763eaf943bc18d40e5ee0ed164"
         && source["configuration_qwen4_moe_sha256"] == "5d714f2a1eed524da9b0d74daf425641733fb5028efb2868760b60660fd7334a"
+        && source["masking_utils_sha256"] == "3166bf68728cd98ef3325eb341bda7e62d1c5d48b99ef64b63b38f4a456c982d"
         && ["lfs_lock_sha256","runtime_lock_sha256","payload_inventory_sha256","payload_receipt_sha256",
-            "sparse_receipt_sha256","cast_trace_sha256","evidence_manifest_sha256","legacy_reference_sha256",
+            "arithmetic_path_sha256","evidence_manifest_sha256","legacy_context_sha256",
             "qualification_source_sha256","masking_utils_sha256","reference_adapter_sha256","layer_major_sha256",
             "golden_sha256","sources_sha256","shape_invariant_sha256","cast_ledger_sha256"]
             .iter().all(|key| sha256(&source[*key]))
@@ -1323,32 +1330,345 @@ fn qwen4_moe_reference_sources(provenance: &Value, manifest: &Value, qualificati
         && provenance["reference_precision"] == "BF16 checkpoint (F32 computation)"
         && provenance["root_arithmetic"]["checkpoint_dtype"] == "bfloat16"
         && provenance["root_arithmetic"]["compute_dtype"] == "float32"
-        && provenance["root_arithmetic"]["geometry"] == "tiled"
+        && provenance["root_arithmetic"]["geometry"] == QWEN4_NATIVE_GEOMETRY
+        && provenance["root_arithmetic"]["expert_arithmetic"] == "native_f32_index_add"
+        && provenance["root_arithmetic"]["ple_arithmetic"] == "exact_bf16_to_f32"
         && provenance["runtime"]["schema"] == "cuteafd.fidelity.platform/1"
-        && sha256(&provenance["runtime"]["image_sha256"])
+        && ["image_sha256","tokenizers_dist_sha256","tokenizers_native_sha256","tokenizers_record_sha256"]
+            .iter().all(|key| sha256(&provenance["runtime"][*key]))
+        && provenance["runtime"]["tokenizers_hash_kind"] == "sha256 of canonical RECORD-verified installed file inventory"
+        && ["image", "dependency_install"].iter().all(|key| provenance["runtime"][*key].as_str().is_some_and(|s| !s.is_empty()))
+        && provenance["runtime"]["compute_capability"] == json!([12, 1])
         && provenance["runtime"]["compute_capability"] == provenance["platform"]["capability"]
         && gates["probe_compute_capability"] == provenance["runtime"]["compute_capability"]
         && gates["payload_verified"] == true && gates["payload_shards"] == 33
+        && qwen4_hosted_schema(&source["generation_identity_schema"])
         && qwen4_moe_generation_identity_sources(source, gates)
-        && (qwen4_hosted_schema(&gates["generation_identity_schema"])
-            || ["generation_adapter_sha256", "native_text_adapter_sha256"].iter().all(|k| sha256(&source[*k])))
-        && gates["cast_trace"]["layers"] == 40 && gates["cast_trace"]["all_floating_dtype"] == "float32"
-        && gates["cast_trace"]["observations"].as_u64().is_some_and(|n| n > 0)
-        && *arithmetic == json!({"dtype":"float32","matmul_precision":"highest","torch_matmul_tf32":false,
+        && source.get("legacy_reference_sha256").is_none()
+        && source.get("sparse_receipt_sha256").is_none() && source.get("cast_trace_sha256").is_none()
+        && provenance.get("official_forward").is_none() && gates.get("official_forward").is_none()
+        && gates.get("fixed_rows").is_none() && gates.get("sparse_qsa").is_none() && gates.get("cast_trace").is_none()
+        && gates["arithmetic"] == json!({"dtype":"float32","matmul_precision":"highest","torch_matmul_tf32":false,
             "cudnn_tf32":false,"deterministic_algorithms":true,"cudnn_deterministic":true,
             "cudnn_benchmark":false,"cublas_workspace_config":":4096:8"})
-        && sparse && generated_valid
-        && official["schema"] == "cuteafd.layer-major.official-forward/1" && official["passed"] == true
-        && official["top1"].as_f64().is_some_and(|x| (0.99..=1.0).contains(&x))
-        && bounded(&official["kl"], 1e-4) && bounded(&official["relative_logit_l2"], 0.01)
-        && official["layers"].as_array().is_some_and(|layers| layers.len() == 40
-            && layers.iter().enumerate().all(|(i, l)| l["layer"] == i))
+}
+
+const QWEN4_NATIVE_GEOMETRY: &str = "qwen4-native-f32-v1";
+const QWEN4_NATIVE_SCHEMA: &str = "cuteafd.qwen4_moe.native-f32-qualification/1";
+const QWEN4_METRIC_SPEC: &str = "f64-sequential-row-vocab-max-logsumexp-v1";
+const QWEN4_VOCAB: u64 = 248320;
+const QWEN4_WINDOW_BYTES: u64 = 512 * QWEN4_VOCAB * 4;
+
+const QWEN4_ARCHIVE_SEAL: &str = "57890db6caff9168724e8bd0facea4f97f34646284cddd99244d716f9521c94b";
+const QWEN4_ARCHIVE_DESCRIPTOR: &str = "810edf5bf6fe8506776cb3602389fd92782e6b2acd9219382d8eb71103b29ff5";
+const QWEN4_CANARY_TOKENS: &str = "2a343dd38f36f6b974ecf8a68b54d2ec3c2f92f12fc42c8642cce9fff7889541";
+const QWEN4_CANARY_HIDDEN: &str = "8162ab3de2ef2f28d30a47b2c1b9240201209139c08672bf87ae804f0ddc844a";
+const QWEN4_CANARY_LOGITS: &str = "74ef876c17f2741673d2947746a0034737bfc4c33557c72037af14da6a653a9a";
+const QWEN4_NATIVE_PROOF_KEYS: &[&str] = &[
+    "schema", "family", "checkpoint", "set_sha256", "snapshot_identity",
+    "arithmetic_path_sha256", "cast_ledger_sha256", "completed_layers",
+    "metric_spec", "limits", "same_length_replay", "cross_length_agreement",
+    "native_sparse_qsa", "cast_trace", "longest_window_fit", "windows", "passed",
+];
+const GEOMETRY_PROOF_KEYS: &[&str] = &[
+    "native_f32_qualification", "prefix_qualification", "official_full",
+    "independent_windows", "fixed_rows", "official_forward",
+];
+
+fn qwen4_sha256(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| s.len() == 64
+        && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+fn qwen4_exact_keys(value: &Value, keys: &[&str]) -> bool {
+    value.as_object().is_some_and(|object| object.len() == keys.len()
+        && keys.iter().all(|key| object.contains_key(*key)))
+}
+
+fn exclusive_geometry_proof(qualification: &Value, expected: &str) -> bool {
+    GEOMETRY_PROOF_KEYS.iter().all(|&key| key == expected || qualification.get(key).is_none())
+}
+
+fn geometry_if_present(qualification: &Value, manifest: &Value, expected: &str) -> bool {
+    [qualification, &qualification["reference_provenance"], &manifest["reference_execution"]]
+        .iter().all(|value| value.get("geometry").is_none_or(|g| g == expected))
+}
+
+fn qwen4_native_claim(qualification: &Value, manifest: &Value) -> bool {
+    [QWEN4_MOE_ROOT, "Qwen/Qwen4-35B-A3B-FP8"].iter().any(|m|
+        manifest["checkpoint"] == *m || manifest["root_checkpoint"]["id"] == *m
+        || manifest["text_checkpoint"] == *m)
+        || manifest["family"] == "qwen4_moe"
+        || qualification.get("native_f32_qualification").is_some()
+        || manifest.get("native_f32_qualification").is_some()
+        || qualification["reference_provenance"].get("native_f32_qualification").is_some()
+        || qualification["reference_provenance"]["gates"].get("native_f32_qualification").is_some()
+        || qualification["reference_provenance"]["root_arithmetic"]["geometry"] == QWEN4_NATIVE_GEOMETRY
+        || qualification["geometry"] == QWEN4_NATIVE_GEOMETRY
+        || qualification["reference_provenance"]["geometry"] == QWEN4_NATIVE_GEOMETRY
+        || manifest["reference_execution"]["geometry"] == QWEN4_NATIVE_GEOMETRY
+}
+
+fn qwen4_native_same_length(proof: &Value) -> bool {
+    proof["schema"] == "cuteafd.qwen4_moe.native-same-length/1"
+        && proof["passed"] == true && proof["finite"] == true
+        && proof["input_length"] == 512 && proof["head_rows"] == 512
+        && proof["rows"] == 511 && proof["vocab"] == QWEN4_VOCAB
+        && proof["tokens_sha256"] == QWEN4_CANARY_TOKENS
+        && proof["hidden_sha256"] == QWEN4_CANARY_HIDDEN
+        && proof["logits_sha256"] == QWEN4_CANARY_LOGITS
+        && proof["argmax_disagreements"] == 0
+        && ["kl", "relative_logit_l2"].iter().all(|key|
+            proof[*key].as_f64().is_some_and(|v| v == 0. && !v.is_sign_negative()))
+        && proof["layer_hidden_sha256"].as_array().is_some_and(|hashes|
+            hashes.len() == 40 && hashes.iter().all(qwen4_sha256)
+                && hashes.last().is_some_and(|h| h == &proof["hidden_sha256"]))
+}
+
+/// The bounded comparison is against one designated, archived pair, not a search
+/// for a passing pair. The Python raw verifier reopens *all* its F32 bytes.
+fn qwen4_native_cross_length(proof: &Value) -> bool {
+    let bounded = |value: &Value, max: f64| value.as_f64().is_some_and(|v|
+        v.is_finite() && v >= 0. && !v.is_sign_negative() && v <= max);
+    proof["schema"] == "cuteafd.qwen4_moe.native-cross-length/1"
+        && proof["passed"] == true && proof["finite"] == true
+        && proof["lengths"] == json!([576,640]) && proof["score_from"] == 64
+        && proof["rows"] == 512 && proof["extended_rows"] == 576 && proof["vocab"] == QWEN4_VOCAB
+        && proof["archive_seal_sha256"] == QWEN4_ARCHIVE_SEAL
+        && proof["descriptor_sha256"] == QWEN4_ARCHIVE_DESCRIPTOR
+        && proof["tokens_sha256"] == json!([
+            "b3043f0fe5d6d4a45b3991c853a3148e538fcd55a6f7edea598e4e5ae8efe613",
+            "63e1893c7fa45a4c2810755d791b96f7ba7d4eb87eb7fe88bb8edfe457758ed6"])
+        && proof["logits_sha256"] == json!([
+            "e240792885c09e517351a28e24536038a38b2e6122c8d6223adb35059c86b994",
+            "55704d740c3493ec9cda34638779d6c3dd7aab5f1058f3543dca3c8f17004a3d"])
+        && proof["different_rows"] == 512 && proof["different_words"] == 124409082
+        && proof["metric_spec"] == QWEN4_METRIC_SPEC && proof["argmax_disagreements"] == 0
+        && bounded(&proof["kl"], 1e-6) && bounded(&proof["relative_logit_l2"], 1e-4)
+        && proof["raw_min_kl"].as_f64().zip(proof["kl"].as_f64())
+            .is_some_and(|(v, kl)| v.is_finite() && v >= -1e-12 && v <= kl)
+}
+
+fn qwen4_native_relative_path(value: &Value) -> Option<&str> {
+    let path = value.as_str()?;
+    // The public proof contains relative names only; the raw verifier checks
+    // that each one actually names a sealed regular in-root file.
+    (!path.contains('\\') && path.split('/').all(|s| component(s))).then_some(path)
+}
+
+fn qwen4_native_raw_descriptor(value: &Value, shape: &[u64], dtype: &str,
+                                paths: &mut std::collections::BTreeSet<String>) -> bool {
+    let width = match dtype { "<f4" | "<i4" => 4u64, "<f8" => 8u64, _ => return false };
+    let bytes = shape.iter().try_fold(width, |n, &x| n.checked_mul(x));
+    qwen4_exact_keys(value, &["path", "shape", "dtype", "bytes", "sha256"])
+        && value["shape"] == json!(shape) && value["dtype"] == dtype
+        && bytes.is_some() && value["bytes"].as_u64() == bytes && qwen4_sha256(&value["sha256"])
+        && qwen4_native_relative_path(&value["path"]).is_some_and(|path| paths.insert(path.to_owned()))
+}
+
+fn qwen4_native_fit(proof: &Value, windows: &serde_json::Map<String, Value>,
+                   paths: &mut std::collections::BTreeSet<String>) -> Result<()> {
+    let fit = &proof["longest_window_fit"];
+    let fit_id = fit["window_id"].as_str().context("missing native fit window id")?;
+    let window = windows.get(fit_id).context("native fit window absent from panel")?;
+    let length = fit["input_length"].as_u64().context("missing native fit extent")?;
+    ensure!((2052..=16384).contains(&length) && length == window["input_length"]
+        && fit["schema"] == "cuteafd.qwen4_moe.native-fit/1" && fit["passed"] == true
+        && fit["set_sha256"] == proof["set_sha256"]
+        && fit["arithmetic_path_sha256"] == proof["arithmetic_path_sha256"]
+        && fit["tokens_sha256"] == window["tokens_sha256"]
+        && fit["logits_sha256"] == window["logits_sha256"] && fit["completed_layers"] == 40,
+        "native fit identity or geometry differs");
+    // Use the earliest actual ordinal for the maximum-length window, recording
+    // every tie in frozen order rather than picking a more convenient window.
+    let mut ties: Vec<_> = windows.iter().collect();
+    ensure!(ties.iter().all(|(_, row)| row["input_length"].as_u64().is_some_and(|n| n <= length)),
+        "native fit omitted longer panel window");
+    ties.retain(|(_, row)| row["input_length"] == length);
+    ties.sort_by_key(|(_, row)| row["ordinal"].as_u64());
+    let tie_ids: Vec<_> = ties.iter().map(|(id, _)| id.as_str()).collect();
+    ensure!(tie_ids.first().copied() == Some(fit_id) && fit["tie_ids"] == json!(tie_ids),
+        "native fit did not select first frozen longest window");
+    let seconds = fit["seconds"].as_f64().context("missing native fit elapsed time")?;
+    let rates = fit["seconds_per_input_token"].as_f64().zip(fit["input_tokens_per_second"].as_f64());
+    ensure!(seconds.is_finite() && seconds > 0. && rates.is_some_and(|(s, t)|
+        s.is_finite() && t.is_finite() && s > 0. && t > 0.
+            && (s / (seconds / length as f64) - 1.).abs() <= 1e-9
+            && (t / (length as f64 / seconds) - 1.).abs() <= 1e-9),
+        "native fit rate/elapsed metadata differs");
+    let resources = &fit["resources"];
+    ensure!(["peak_allocated_bytes", "peak_reserved_bytes", "peak_rss_bytes", "min_mem_available_kib"]
+        .iter().all(|key| resources[*key].as_u64().is_some_and(|v| v > 0))
+        && resources["peak_reserved_bytes"].as_u64() >= resources["peak_allocated_bytes"].as_u64()
+        && resources["head_seconds"].as_f64().is_some_and(|v| v.is_finite() && v > 0. && v <= seconds)
+        && resources["logits_bytes"] == QWEN4_WINDOW_BYTES,
+        "native fit resource evidence incomplete");
+    let sparse = &proof["native_sparse_qsa"];
+    let cast = &proof["cast_trace"];
+    for receipt in [sparse, cast] {
+        ensure!(receipt["passed"] == true && receipt["window_id"] == fit_id
+            && receipt["input_length"] == length && receipt["tokens_sha256"] == window["tokens_sha256"],
+            "native fit trace lineage differs");
+    }
+    let active = length - 2051;
+    ensure!(sparse["schema"] == "cuteafd.qwen4_moe.native-sparse-qsa/1"
+        && sparse["selector"] == "vendor-topk" && sparse["deterministic_algorithms"] == true,
+        "native sparse QSA selector differs");
+    let layers = sparse["layers"].as_array().context("missing sparse layer receipts")?;
+    ensure!(layers.len() == 10, "incomplete native sparse QSA layer coverage");
+    for (layer, index) in layers.iter().zip((3..40).step_by(4)) {
+        ensure!(layer["layer"] == index && layer["active_rows"] == active
+            && layer["first_position"] == 2051 && layer["optimal"] == true
+            && layer["causal"] == true && layer["finite"] == true
+            && layer["boundary_tie_rows"].as_u64().is_some_and(|n| n <= active),
+            "native sparse QSA layer status differs");
+        let files = &layer["files"];
+        ensure!(qwen4_exact_keys(files, &["scores", "indices", "attention", "cutoffs"])
+            && qwen4_native_raw_descriptor(&files["scores"], &[active, length.div_ceil(4)], "<f4", paths)
+            && qwen4_native_raw_descriptor(&files["indices"], &[active,2051], "<i4", paths)
+            && qwen4_native_raw_descriptor(&files["attention"], &[active,16,256], "<f4", paths)
+            && qwen4_native_raw_descriptor(&files["cutoffs"], &[active,3], "<f8", paths),
+            "incomplete or aliased native sparse QSA files");
+    }
+    ensure!(cast["schema"] == "cuteafd.qwen4_moe.native-cast/1"
+        && cast["ledger_sha256"] == proof["cast_ledger_sha256"]
+        && cast["layers"].as_array().is_some_and(|layers| layers.len() == 40
+            && layers.iter().enumerate().all(|(i, layer)| layer["layer"] == i
+                && layer["dtype"] == "float32"
+                && layer["float_outputs"].as_u64().is_some_and(|n| n > 0))),
+        "incomplete native cast trace");
+    Ok(())
+}
+
+fn qwen4_native_qualification(qualification: &Value, manifest: &Value) -> Result<()> {
+    let provenance = &qualification["reference_provenance"];
+    let validation = &qualification["reference_validation"];
+    let source = &provenance["source_pin"];
+    let proof = &qualification["native_f32_qualification"];
+    ensure!(manifest["family"] == "qwen4_moe" && manifest["checkpoint"] == QWEN4_MOE_ROOT
+        && manifest["root_checkpoint"]["id"] == QWEN4_MOE_ROOT && qualification["kind"] == "reference"
+        && qualification["schema"] == "cuteafd.fidelity.qualification/1"
+        && qualification["engine_parity"] == false && qualification["geometry"] == QWEN4_NATIVE_GEOMETRY
+        && provenance["geometry"] == QWEN4_NATIVE_GEOMETRY
+        && manifest["reference_execution"] == json!({"geometry":QWEN4_NATIVE_GEOMETRY,"tiling":false,"head":"full-length"})
+        && exclusive_geometry_proof(qualification, "native_f32_qualification")
+        && manifest.get("native_f32_qualification").is_none()
+        && provenance.get("native_f32_qualification").is_none()
+        && provenance["gates"].get("native_f32_qualification").is_none(),
+        "Qwen4 MoE requires genuine original-root exclusive native F32 reference qualification");
+    ensure!(qwen4_sha256(&manifest["set_sha256"])
+        && validation["passed"] == true && validation["engine_parity"] == false
+        && validation["set_sha256"] == manifest["set_sha256"]
+        && validation["schema"] == "cuteafd.fidelity.reference-validation/1"
+        && validation["geometry"] == QWEN4_NATIVE_GEOMETRY
+        && qwen4_sha256(&validation["native_f32_qualification_sha256"])
+        && qwen4_sha256(&validation["golden_seal_sha256"]) && qwen4_sha256(&validation["full_seal_sha256"])
+        && validation["scored_tokens"] == 32768 && qualification["scored_tokens"] == 32768
+        && qualification["nll"].as_f64().zip(validation["nll"].as_f64())
+            .is_some_and(|(a,b)| a.is_finite() && b.is_finite() && a >= 0. && (a-b).abs() <= 1e-8)
+        && provenance["tokenizers"].as_str().is_some_and(|s| !s.is_empty())
+        && provenance["platform"]["gpu"].as_str().is_some_and(|s| !s.is_empty())
+        && provenance["mtp"] == false && provenance["use_cache"] == false && provenance["attention"] == "eager"
+        && qwen4_moe_reference_sources(provenance, manifest, qualification),
+        "incomplete Qwen4 native F32 source/validation provenance");
+    ensure!(qwen4_exact_keys(proof, QWEN4_NATIVE_PROOF_KEYS)
+        && proof["schema"] == QWEN4_NATIVE_SCHEMA && proof["family"] == "qwen4_moe"
+        && proof["checkpoint"] == QWEN4_MOE_ROOT && proof["set_sha256"] == manifest["set_sha256"]
+        && proof["snapshot_identity"] == provenance["snapshot_identity"]
+        && proof["completed_layers"] == 40 && proof["passed"] == true
+        && proof["arithmetic_path_sha256"] == source["arithmetic_path_sha256"]
+        && proof["cast_ledger_sha256"] == source["cast_ledger_sha256"]
+        && proof["metric_spec"] == QWEN4_METRIC_SPEC
+        && proof["limits"] == json!({"argmax_disagreements":0,"kl_max":1e-6,"relative_logit_l2_max":1e-4})
+        && qwen4_native_same_length(&proof["same_length_replay"])
+        && qwen4_native_cross_length(&proof["cross_length_agreement"]),
+        "invalid native F32 proof, canary or archived cross-length evidence");
+    let windows = proof["windows"].as_object().context("missing native window receipts")?;
+    let files = manifest["files"].as_array().context("missing native tensor files")?;
+    let ids: Option<std::collections::BTreeSet<_>> = files.iter().map(|f| f["window"].as_str()).collect();
+    ensure!(files.len() == 64 && windows.len() == 64
+        && ids.is_some_and(|ids| ids.len() == 64 && ids.iter().all(|id| windows.contains_key(*id))),
+        "native window proof coverage differs");
+    let mut ordinals = std::collections::BTreeSet::new();
+    let mut paths = std::collections::BTreeSet::new();
+    for (id, window) in windows {
+        let length = window["input_length"].as_u64().context("missing native window extent")?;
+        let ordinal = window["ordinal"].as_u64().context("missing native window ordinal")?;
+        ensure!((513..=16384).contains(&length) && ordinal < 64 && ordinals.insert(ordinal)
+            && window["id"] == *id && window["head_rows"] == length
+            && window["completed_layers"] == 40 && window["score_from"] == length - 512
+            && ["tokens_sha256", "roles_sha256", "positions_sha256", "logits_sha256"].iter()
+                .all(|key| qwen4_sha256(&window[*key]))
+            && window["dtype"] == "<f4" && window["shape"] == json!([512,QWEN4_VOCAB])
+            && window["bytes"] == QWEN4_WINDOW_BYTES
+            && qwen4_native_relative_path(&window["path"]).is_some_and(|p| paths.insert(p.to_owned())),
+            "invalid native window receipt {id}");
+    }
+    qwen4_native_fit(proof, windows, &mut paths)
+}
+
+// The package publishes compact window tensors and sealed proof metadata, not
+// the multi-GB raw oracle. Check the precise canonical proof bytes that the
+// Python raw verifier named. Do not re-serialize floating-point JSON in Rust
+// (the exponent spelling can differ from Python's canonical JSON).
+fn qwen4_check_proof_bytes(bytes: &[u8], qualification: &Value) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct NativeRaw<'a> {
+        #[serde(borrow)]
+        native_f32_qualification: &'a serde_json::value::RawValue,
+    }
+    let raw: NativeRaw<'_> = serde_json::from_slice(bytes)?;
+    ensure!(json!(digest(raw.native_f32_qualification.get().as_bytes()))
+        == qualification["reference_validation"]["native_f32_qualification_sha256"],
+        "native F32 proof digest differs from reference validation");
+    Ok(())
+}
+
+fn qwen4_validate_panel(windows: &[Window], qualification: &Value) -> Result<()> {
+    let proof = &qualification["native_f32_qualification"];
+    ensure!(windows.len() == 64 && windows.first().is_some_and(|w| w.id == "legacy")
+        && windows.iter().enumerate().all(|(i,w)| proof["windows"][&w.id]["ordinal"] == i),
+        "native panel ordinal or legacy anchor differs");
+    let refs = windows.iter().collect::<Vec<_>>();
+    let actual_layout = layout(&refs)?;
+    ensure!(actual_layout == std::collections::BTreeMap::from([
+        ("A".to_owned(),26),("B".to_owned(),12),("C".to_owned(),10),("D".to_owned(),6),("E".to_owned(),10)]),
+        "native Standard-v2 block counts differ");
+    validate_standard(&refs, sealed_positions)?;
+    let balance = split_balance(&refs, sealed_positions);
+    let receipt = &qualification["standard_generated_rows"];
+    let gates = &qualification["reference_provenance"]["gates"];
+    let mut total = 0u64;
+    for half in ["decode", "prefill"] {
+        ensure!(split_ids(&refs, half)?.len() == 32, "native Standard-v2 half count differs");
+        let count = balance[half]["generated_positions"].as_u64().context("native generated row count")?;
+        ensure!((10_000..=16_384).contains(&count)
+            && receipt[format!("{half}_generated_positions")] == count
+            && gates["generated_per_half"][half] == count, "native panel generated row floor or count differs");
+        total += count;
+    }
+    ensure!(qualification["scored_tokens_gen"] == total
+        && qualification["scored_tokens_ctx"] == 32768-total
+        && qualification["reference_validation"]["scored_tokens_gen"] == total
+        && qualification["reference_validation"]["scored_tokens_ctx"] == 32768-total,
+        "native reference role counts differ from actual panel");
+    Ok(())
 }
 
 fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'static str> {
     ensure!(qualification["set_sha256"] == manifest["set_sha256"] && qualification["qualifies"] == true,
         "unqualified or mismatched dataset set");
+    // Selected geometry is exclusive and checked before any other family
+    // branch, so injected Qwen4 evidence cannot fall through to a tiled or
+    // unrelated independent-window validator.
+    if qwen4_native_claim(qualification, manifest) {
+        qwen4_native_qualification(qualification, manifest)?;
+        return Ok("reference");
+    }
     if is_ergo_reference(manifest) {
+        ensure!(exclusive_geometry_proof(qualification, "independent_windows")
+            && geometry_if_present(qualification, manifest, "independent-windows"),
+            "mixed or unknown Ergo reference geometry");
         ergo_independent_qualification(qualification, manifest)?;
         return Ok("reference");
     }
@@ -1358,6 +1678,9 @@ fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'stat
     if manifest["family"] == "lfm3" || manifest["checkpoint"] == "LiquidAI/LFM3-1.7B"
         || manifest["root_checkpoint"]["id"] == "LiquidAI/LFM3-1.7B" {
         ensure!(qualification["kind"] == "reference", "LFM3 requires official-full reference qualification");
+        ensure!(exclusive_geometry_proof(qualification, "official_full")
+            && geometry_if_present(qualification, manifest, "official-full"),
+            "mixed or unknown LFM3 reference geometry");
         ensure!(qualification["schema"] == "cuteafd.fidelity.qualification/1"
             && qualification["engine_parity"] == false && qualification["reference_validation"]["passed"] == true
             && qualification["reference_validation"]["engine_parity"] == false
@@ -1366,13 +1689,12 @@ fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'stat
         lfm3_official_full_qualification(qualification, manifest)?;
         return Ok("reference");
     }
-    if manifest["family"] == "qwen4_moe"
-        || [QWEN4_MOE_ROOT, "Qwen/Qwen4-35B-A3B-FP8"].iter().any(|m| manifest["checkpoint"] == *m
-            || manifest["root_checkpoint"]["id"] == *m) {
-        ensure!(manifest["family"] == "qwen4_moe" && manifest["checkpoint"] == QWEN4_MOE_ROOT
-            && manifest["root_checkpoint"]["id"] == QWEN4_MOE_ROOT && qualification["kind"] == "reference",
-            "Qwen4 MoE requires genuine original-root reference qualification");
-    }
+    // Tiled and historical paired references retain their original gates.
+    // Missing geometry is the legacy tiled spelling; an unknown or mixed
+    // declaration must not fall back to that proof.
+    ensure!(geometry_if_present(qualification, manifest, "tiled")
+        && exclusive_geometry_proof(qualification, "prefix_qualification"),
+        "mixed or unknown tiled reference geometry");
     if matches!(qualification["kind"].as_str(), Some("reference" | "reference_only")) {
         let proof = &qualification["prefix_qualification"];
         let provenance = &qualification["reference_provenance"];
@@ -1399,8 +1721,6 @@ fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'stat
                 && launch["official_launch_configuration"] == false && launch["num_stages"] == 1
                 && launch["block_regions"] == 16 && launch["kernel"] == "_sparse_attn_prefill_kernel"
                 && manifest["reference_execution"]["sparse_attention_launch"] == *launch
-        } else if manifest["family"] == "qwen4_moe" {
-            qwen4_moe_reference_sources(provenance, manifest, qualification)
         } else if manifest["family"] == "hy4_flash" {
             hy4_reference_sources(provenance, manifest)
         } else if manifest["family"] == "hy4" {
@@ -1708,6 +2028,156 @@ mod tests {
         assert!(!super::qwen4_moe_reference_sources(&serde_json::Value::Null,&manifest,&serde_json::Value::Null));
         let qualification = serde_json::json!({"qualifies":true,"kind":"paired"});
         assert!(super::qualification_label(&qualification,&manifest).is_err());
+    }
+
+    #[test]
+    fn qwen4_native_geometry_is_exclusive_and_cannot_fall_through() {
+        use super::*;
+        let (ordinary, manifest) = kimi_reference_qualification();
+        assert_eq!(qualification_label(&ordinary, &manifest).unwrap(), "reference");
+        // Existing valid reference metadata, deliberately mutated. No new
+        // reference or logits are constructed.
+        for field in ["native_f32_qualification", "official_full", "independent_windows",
+                      "fixed_rows", "official_forward"] {
+            let mut mixed = ordinary.clone();
+            mixed[field] = Value::Null;
+            assert!(qualification_label(&mixed, &manifest).is_err(), "{field}");
+        }
+        for geometry in ["unknown", QWEN4_NATIVE_GEOMETRY, "official-full", "independent-windows"] {
+            let mut mixed = ordinary.clone();
+            mixed["geometry"] = json!(geometry);
+            assert!(qualification_label(&mixed, &manifest).is_err(), "{geometry}");
+            let mut manifest = manifest.clone();
+            manifest["reference_execution"] = json!({"geometry":geometry});
+            assert!(qualification_label(&ordinary, &manifest).is_err(), "{geometry}");
+        }
+        let mut family = manifest.clone();
+        family["family"] = json!("qwen4_moe");
+        family["checkpoint"] = json!(QWEN4_MOE_ROOT);
+        family["root_checkpoint"] = json!({"id":QWEN4_MOE_ROOT,"revision":QWEN4_MOE_ROOT_REVISION});
+        for kind in [json!("reference"), json!("reference_only"), json!("paired"), Value::Null] {
+            let mut mixed = ordinary.clone();
+            mixed["kind"] = kind;
+            assert!(qualification_label(&mixed, &family).is_err(), "missing native proof");
+            mixed["geometry"] = json!("official-full");
+            assert!(qualification_label(&mixed, &family).is_err());
+        }
+        family["family"] = json!("other");
+        assert!(qualification_label(&ordinary, &family).is_err(), "Qwen4 root with other family");
+        family["root_checkpoint"]["id"] = json!("Qwen/Qwen4-35B-A3B-FP8");
+        assert!(qualification_label(&ordinary, &family).is_err(), "FP8 alias is not the reference root");
+    }
+
+    #[test]
+    fn qwen4_native_archived_pair_metadata_and_bounds() {
+        use super::*;
+        // Metadata-only predicate for the archived #10616/#10619 pair; this
+        // test does not generate logits, certify raw finiteness, or issue a
+        // new passing qualification. Actual raw re-verification is Python's
+        // responsibility before package construction.
+        let base = json!({
+            "schema":"cuteafd.qwen4_moe.native-cross-length/1", "passed":true, "finite":true,
+            "lengths":[576,640], "score_from":64, "rows":512, "extended_rows":576, "vocab":248320,
+            "archive_seal_sha256":QWEN4_ARCHIVE_SEAL, "descriptor_sha256":QWEN4_ARCHIVE_DESCRIPTOR,
+            "tokens_sha256":[
+                "b3043f0fe5d6d4a45b3991c853a3148e538fcd55a6f7edea598e4e5ae8efe613",
+                "63e1893c7fa45a4c2810755d791b96f7ba7d4eb87eb7fe88bb8edfe457758ed6"],
+            "logits_sha256":[
+                "e240792885c09e517351a28e24536038a38b2e6122c8d6223adb35059c86b994",
+                "55704d740c3493ec9cda34638779d6c3dd7aab5f1058f3543dca3c8f17004a3d"],
+            "different_rows":512, "different_words":124409082, "argmax_disagreements":0,
+            "metric_spec":QWEN4_METRIC_SPEC, "kl":4.270836110476037e-12,
+            "relative_logit_l2":1.6988146740448638e-6, "raw_min_kl":-1e-12,
+        });
+        // Exercise the shape/limit predicate with the real archive identities
+        // and explicit boundary values; raw_min_kl here is a boundary value,
+        // not a claim about the new sequential replay's measured minimum.
+        assert!(qwen4_native_cross_length(&base));
+        for (key, value) in [
+            ("kl", json!(1e-6)), ("relative_logit_l2", json!(1e-4)),
+            ("raw_min_kl", json!(-1e-12)), ("kl", json!(0.0)),
+        ] {
+            let mut boundary = base.clone();
+            boundary[key] = value;
+            assert!(qwen4_native_cross_length(&boundary), "{key}");
+        }
+        for (key, value) in [
+            ("kl", json!(1.0000001e-6)), ("relative_logit_l2", json!(1.0000001e-4)),
+            ("raw_min_kl", json!(-1.0000001e-12)), ("kl", json!(-0.0)),
+            ("kl", json!(-1e-14)), ("relative_logit_l2", json!(-0.0)),
+            ("argmax_disagreements", json!(1)), ("extended_rows", json!(512)),
+            ("finite", json!(false)), ("passed", json!(false)),
+            ("different_words", json!(124409081)),
+            ("archive_seal_sha256", json!("0".repeat(64))),
+            ("descriptor_sha256", json!("0".repeat(64))),
+        ] {
+            let mut changed = base.clone();
+            changed[key] = value;
+            assert!(!qwen4_native_cross_length(&changed), "{key}");
+        }
+        let mut swapped = base.clone();
+        swapped["tokens_sha256"].as_array_mut().unwrap().swap(0, 1);
+        assert!(!qwen4_native_cross_length(&swapped));
+
+        // The canonical Python proof bytes (including a two-digit exponent)
+        // are bound as bytes, not reserialized by Rust.
+        let raw = r#"{"kl":1e-06}"#;
+        let doc = format!(r#"{{"native_f32_qualification":{raw},"reference_validation":{{"native_f32_qualification_sha256":"{}"}}}}"#,
+            digest(raw.as_bytes()));
+        let parsed: Value = serde_json::from_str(&doc).unwrap();
+        qwen4_check_proof_bytes(doc.as_bytes(), &parsed).unwrap();
+        let tampered = doc.replace("1e-06", "1e-6");
+        assert!(qwen4_check_proof_bytes(tampered.as_bytes(), &parsed).is_err());
+    }
+
+    #[test]
+    fn qwen4_native_window_token_and_role_digests_are_not_summary_only() {
+        use super::*;
+        // Reuse an authentic checked-in window solely to exercise metadata
+        // parsing/digest checks. This is not Qwen4 text or a qualifying fixture.
+        let panel: Value = serde_json::from_str(include_str!("../../../../set/deepseek_v41/v2_20261005/windows.json")).unwrap();
+        let raw = panel["windows"].as_array().unwrap().iter()
+            .find(|w| w["id"] != "legacy" && w["roles"].as_array().unwrap().iter().any(|r| r == "gen")).unwrap();
+        let id = raw["id"].as_str().unwrap();
+        let tokens = raw["tokens"].as_array().unwrap();
+        let start = raw["score_from"].as_u64().unwrap() as usize;
+        let positions: Vec<_> = (start..tokens.len()).collect();
+        assert_eq!(positions.len(),512);
+        let manifest = json!({"family":"qwen4_moe","vocab":248320});
+        let mut qual = json!({"native_f32_qualification":{"windows":{}}});
+        qual["native_f32_qualification"]["windows"][id] = json!({
+            "input_length":tokens.len(),"score_from":start,
+            "tokens_sha256":digest(&serde_json::to_vec(tokens).unwrap()),
+            "roles_sha256":digest(&serde_json::to_vec(&raw["roles"]).unwrap()),
+            "positions_sha256":digest(&serde_json::to_vec(&positions).unwrap())});
+        parse_panel_window(raw,&qual,&manifest).unwrap();
+        for field in ["tokens_sha256", "roles_sha256", "positions_sha256", "input_length", "score_from"] {
+            let mut wrong = qual.clone();
+            wrong["native_f32_qualification"]["windows"][id][field] = Value::Null;
+            assert!(parse_panel_window(raw,&wrong,&manifest).is_err(), "{field}");
+        }
+        let mut changed = raw.clone();
+        changed["tokens"][start] = json!((tokens[start].as_u64().unwrap()+1)%248320);
+        assert!(parse_panel_window(&changed,&qual,&manifest).is_err());
+        let mut changed = raw.clone();
+        changed["roles"][start] = json!(if raw["roles"][start] == "ctx" {"gen"} else {"ctx"});
+        assert!(parse_panel_window(&changed,&qual,&manifest).is_err());
+    }
+
+    #[test]
+    fn qwen4_native_raw_descriptors_reject_aliases_and_wrong_extents() {
+        use super::*;
+        let desc = json!({"path":"prefix_short.f32","shape":[512,248320],"dtype":"<f4",
+            "bytes":508559360,"sha256":"e240792885c09e517351a28e24536038a38b2e6122c8d6223adb35059c86b994"});
+        let mut paths = std::collections::BTreeSet::new();
+        assert!(qwen4_native_raw_descriptor(&desc, &[512,248320], "<f4",&mut paths));
+        assert!(!qwen4_native_raw_descriptor(&desc, &[512,248320], "<f4",&mut paths));
+        for (key,value) in [("path",json!("../prefix_short.f32")),("bytes",json!(508559359)),
+            ("shape",json!([511,248320])),("dtype",json!("<f2")),("sha256",Value::Null)] {
+            let mut invalid = desc.clone();
+            invalid[key]=value;
+            assert!(!qwen4_native_raw_descriptor(&invalid,&[512,248320],"<f4",&mut Default::default()));
+        }
     }
 
     #[test]
