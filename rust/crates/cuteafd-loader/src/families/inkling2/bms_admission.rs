@@ -156,6 +156,10 @@ fn unit_mini(cfg:&Inkling2MiniConfig,layout:&MiniUnitLayout,members:usize,prefix
     // Preserve Mini's single batched metadata upload and four completion-
     // held units; extend that plane rather than introducing a second upload.
     uploads.append(&[rows,bytes],4)?;
+    // The decode owner's always-admitted step header (#650) keeps its own source.
+    if layout.buffers.contains_key(super::execution::STEP_HEADER) {
+        uploads.append(&[super::execution::STEP_HEADER_BYTES],4)?;
+    }
     let backing = format!("{prefix}.metadata");
     change(owners,backing.clone(),location,Some(base),bytes,Category::Workspace,"Mini packed metadata with BMS suffix")?;
     change(owners,format!("{prefix}.uploads"),Location::PINNED,Some(before_uploads.capacity_bytes()?),

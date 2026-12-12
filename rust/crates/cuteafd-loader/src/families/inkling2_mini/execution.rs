@@ -1,7 +1,7 @@
 //! Native TP1 execution geometry, 48-slot cache bank, and residual schedule for Inkling 2 Mini.
 use super::Inkling2MiniConfig;
 use cuteafd_core::GqaRowServingLayout;
-use crate::families::inkling2::{conv::ConvLayout, execution::{ResidualSite, SequenceLayout, RING_LAYOUT, validate_global_format, validate_swa_format}};
+use crate::families::inkling2::{conv::ConvLayout, execution::{ResidualSite, SequenceLayout, RING_LAYOUT, STEP_HEADER, STEP_HEADER_BYTES, validate_global_format, validate_swa_format}};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
 
@@ -300,6 +300,10 @@ impl MiniUnitLayout {
             "decode_zero_bf16".into(),
             layout.buffers["attended"].max(layout.buffers["expert_output"]),
         );
+        // The 16-byte `DecodeStepHeader` a bucketed decode step uploads once before its
+        // monolithic graph (#650). Always admitted, so admission never depends on the bucket
+        // mode; exact-row decode never reads or writes it.
+        layout.buffers.insert(STEP_HEADER.into(), STEP_HEADER_BYTES);
         Ok(layout)
     }
 
@@ -312,8 +316,10 @@ impl MiniUnitLayout {
     ) -> Result<crate::shared::token_table::UploadShape> {
         ensure!(members > 0 && members <= self.rows, "Inkling 2 Mini upload members outside unit");
         let mut shape = crate::shared::token_table::UploadShape::default();
-        // Up to 4 back-to-back units in flight before stream drain (token ids + batched metadata).
+        // Up to 4 back-to-back units in flight before stream drain (token ids + batched metadata,
+        // plus the decode owner's step header).
         shape.append(&[self.rows * 4, self.metadata.bytes], 4)?;
+        if self.buffers.contains_key(STEP_HEADER) { shape.append(&[STEP_HEADER_BYTES], 4)?; }
         Ok(shape)
     }
 
@@ -576,6 +582,21 @@ mod tests {
         let upload = prefill.upload_shape(&cfg, 16)?;
         assert!(upload.capacity_bytes()? >= upload.bytes);
         assert_eq!(upload.ranges, 8, "upload fences must stay O(1), independent of 48 visits");
+        Ok(())
+    }
+
+    /// #650: only the decode owner admits the 16-byte step header, and its upload rides each
+    /// of the 4 in-flight decode units' retained sources; prefill units are unchanged.
+    #[test]
+    fn mini_decode_owner_admits_one_step_header_and_its_upload() -> Result<()> {
+        let cfg = Inkling2MiniConfig::from_hf(&release_config())?;
+        let decode = MiniUnitLayout::serving_decode_rows(&cfg, 64, 262_144, GqaRowServingLayout::Fp8, 16)?;
+        let prefill = MiniUnitLayout::serving(&cfg, 64, 262_144, GqaRowServingLayout::Fp8, 16)?;
+        assert_eq!(decode.buffers.get(STEP_HEADER), Some(&STEP_HEADER_BYTES));
+        assert!(!prefill.buffers.contains_key(STEP_HEADER));
+        let mut expected = prefill.upload_shape(&cfg, 16)?;
+        expected.append(&[STEP_HEADER_BYTES], 4)?;
+        assert_eq!(decode.upload_shape(&cfg, 16)?, expected);
         Ok(())
     }
 

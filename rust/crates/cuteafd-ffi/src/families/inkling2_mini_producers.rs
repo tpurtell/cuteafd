@@ -160,6 +160,7 @@ impl Op {
 
 pub struct Producer<'a> {
     program: Program<'a>,
+    live: Option<Program<'a>>,
     op: Op,
     rows: usize,
 }
@@ -304,7 +305,34 @@ impl<'a> Producer<'a> {
             }
         }
         let rows = spec.capacity_rows as usize;
-        Ok(Self { program, op, rows })
+        Ok(Self { program, live: None, op, rows })
+    }
+
+    /// The zero-waste `*_live` twin this producer launches inside a bucketed decode graph.
+    pub fn live_name(&self) -> String { crate::live_program_name(&self.program.spec().name) }
+    pub fn has_live(&self) -> bool { self.live.is_some() }
+
+    /// Load and validate the `{exact}_live` twin (the exact ABI plus a trailing
+    /// `live_rows_ptr`, the same scalars, scratch and geometry plus `live_rows: true`).
+    pub fn bind_live(&mut self, programs: &'a Programs<'a>) -> Result<()> {
+        if self.live.is_some() { return Ok(()); }
+        let name = self.live_name();
+        let spec = programs.spec_optional(&name)?
+            .ok_or_else(|| anyhow::anyhow!("bucketed decode requires missing Inkling 2 Mini producer {name}"))?;
+        crate::validate_live_twin(self.program.spec(), spec, &[])?;
+        let mut pointers = self.op.pointers().to_vec();
+        pointers.push(crate::LIVE_ROWS_POINTER);
+        self.live = Some(programs.program(&name, &pointers)?);
+        Ok(())
+    }
+
+    /// The bound twin for a bucketed launch; never the exact program.
+    fn live_program(&self, live_rows_ptr: *const u32) -> Result<&Program<'a>> {
+        let program = self.live.as_ref().ok_or_else(|| anyhow::anyhow!(
+            "bucketed decode requires unbound Inkling 2 Mini producer {}", self.live_name()))?;
+        ensure!(!live_rows_ptr.is_null() && (live_rows_ptr as usize).is_multiple_of(4),
+            "Inkling 2 Mini producer live_rows_ptr is null or unaligned");
+        Ok(program)
     }
 
     fn check_common(&self, buffers: &[Buffer], rows: usize) -> Result<()> {
@@ -319,6 +347,32 @@ impl<'a> Producer<'a> {
     /// stream's device. Writers do not alias readers. Owners and stream survive queued work.
     pub unsafe fn launch(&self, buffers: &[Buffer], rows: usize, residual: Option<(usize, usize)>,
         stream: *mut c_void) -> Result<()> {
+        let (pointers, scalars) = self.operands(buffers, rows, residual)?;
+        // SAFETY: caller supplies typed extents/metadata/lifetimes; ABI and counts checked.
+        unsafe { self.program.launch(&pointers, &scalars, stream)?; }
+        Ok(())
+    }
+
+    /// Zero-waste form of [`Self::launch`] inside a bucketed decode graph: `rows` is the
+    /// bucket (every scalar and route is the exact program's at that width) and
+    /// `*live_rows_ptr` bounds the rows read and written. Requires [`Self::bind_live`];
+    /// never falls back to the exact program.
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus `live_rows_ptr` is a live 4-byte aligned device `u32`
+    /// on the stream's device, uploaded before the launch and kept through every replay.
+    pub unsafe fn launch_live(&self, buffers: &[Buffer], rows: usize, residual: Option<(usize, usize)>,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        let program = self.live_program(live_rows_ptr)?;
+        let (mut pointers, scalars) = self.operands(buffers, rows, residual)?;
+        pointers.push(live_rows_ptr.cast_mut().cast());
+        // SAFETY: as `launch`, plus the caller's live header outlives every replay.
+        unsafe { program.launch(&pointers, &scalars, stream)?; }
+        Ok(())
+    }
+
+    fn operands(&self, buffers: &[Buffer], rows: usize, residual: Option<(usize, usize)>)
+        -> Result<(Vec<*mut c_void>, Vec<Scalar>)> {
         self.check_common(buffers, rows)?;
         let required: Vec<usize> = match self.op {
             Op::ControllerDown => vec![rows * 4608 * 2, 64 * 4608 * 2, rows * 64 * 2, rows * 8 * 64 * 4],
@@ -383,10 +437,7 @@ impl<'a> Producer<'a> {
             }
             (_, None) => {}
         }
-        let pointers = buffers.iter().map(|b| b.ptr).collect::<Vec<_>>();
-        // SAFETY: caller supplies typed extents/metadata/lifetimes; ABI and counts checked above.
-        unsafe { self.program.launch(&pointers, &scalars, stream)?; }
-        Ok(())
+        Ok((buffers.iter().map(|b| b.ptr).collect(), scalars))
     }
 
     /// # Safety
@@ -400,6 +451,39 @@ impl<'a> Producer<'a> {
         replay_stride: usize,
         stream: *mut c_void,
     ) -> Result<()> {
+        let (pointers, scalars) = self.attn_prep_operands(buffers, rows, slot_stride, lag_stride, replay_stride)?;
+        // SAFETY: validated extents/strides/lifetimes on retained stream.
+        unsafe { self.program.launch(&pointers, &scalars, stream)?; }
+        Ok(())
+    }
+
+    /// Zero-waste [`Self::launch_attn_prep`] in a bucketed decode graph: `rows` is the bucket,
+    /// `*live_rows_ptr` bounds the rows clipped, convolved, committed and packed (the last
+    /// live row ends the last sequence). Requires [`Self::bind_live`]; never falls back.
+    ///
+    /// # Safety
+    /// As [`Self::launch_attn_prep`], plus a live aligned device `u32` header kept through every replay.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_attn_prep_live(
+        &self,
+        buffers: &[Buffer],
+        rows: usize,
+        slot_stride: usize,
+        lag_stride: usize,
+        replay_stride: usize,
+        live_rows_ptr: *const u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let program = self.live_program(live_rows_ptr)?;
+        let (mut pointers, scalars) = self.attn_prep_operands(buffers, rows, slot_stride, lag_stride, replay_stride)?;
+        pointers.push(live_rows_ptr.cast_mut().cast());
+        // SAFETY: as `launch_attn_prep`, plus the caller's live header outlives every replay.
+        unsafe { program.launch(&pointers, &scalars, stream)?; }
+        Ok(())
+    }
+
+    fn attn_prep_operands(&self, buffers: &[Buffer], rows: usize, slot_stride: usize, lag_stride: usize,
+        replay_stride: usize) -> Result<(Vec<*mut c_void>, [Scalar; 4])> {
         let Op::AttnPrep { replay, .. } = self.op else {
             anyhow::bail!("launch_attn_prep requires Op::AttnPrep");
         };
@@ -408,20 +492,18 @@ impl<'a> Producer<'a> {
             lag_stride >= 1024 && slot_stride >= 3 * lag_stride && (!replay || replay_stride >= 1024),
             "Inkling 2 Mini attn_prep strides differ"
         );
-        let pointers = buffers.iter().map(|b| b.ptr).collect::<Vec<_>>();
         let scalars = [
             Scalar::I32(rows as i32),
             Scalar::I64(slot_stride as i64),
             Scalar::I64(lag_stride as i64),
             Scalar::I64(replay_stride as i64),
         ];
-        // SAFETY: validated extents/strides/lifetimes on retained stream.
-        unsafe { self.program.launch(&pointers, &scalars, stream)?; }
-        Ok(())
+        Ok((buffers.iter().map(|b| b.ptr).collect(), scalars))
     }
 
     /// # Safety
     /// Buffers match `Op::PostAttnConv` or `Op::PostMlpConvResidual` ABI extents and do not alias.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn launch_post_conv(
         &self,
         buffers: &[Buffer],
@@ -433,6 +515,44 @@ impl<'a> Producer<'a> {
         replay_stride: usize,
         stream: *mut c_void,
     ) -> Result<()> {
+        let (pointers, scalars) = self.post_conv_operands(buffers, rows, arena_rows, mlp_cand_idx, slot_stride,
+            lag_stride, replay_stride)?;
+        // SAFETY: validated extents/strides/lifetimes on retained stream.
+        unsafe { self.program.launch(&pointers, &scalars, stream)?; }
+        Ok(())
+    }
+
+    /// Zero-waste [`Self::launch_post_conv`] in a bucketed decode graph: `rows` is the bucket,
+    /// `*live_rows_ptr` bounds the rows convolved, committed and written to the residual
+    /// arena. Requires [`Self::bind_live`]; never falls back.
+    ///
+    /// # Safety
+    /// As [`Self::launch_post_conv`], plus a live aligned device `u32` header kept through every replay.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_post_conv_live(
+        &self,
+        buffers: &[Buffer],
+        rows: usize,
+        arena_rows: usize,
+        mlp_cand_idx: usize,
+        slot_stride: usize,
+        lag_stride: usize,
+        replay_stride: usize,
+        live_rows_ptr: *const u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let program = self.live_program(live_rows_ptr)?;
+        let (mut pointers, scalars) = self.post_conv_operands(buffers, rows, arena_rows, mlp_cand_idx, slot_stride,
+            lag_stride, replay_stride)?;
+        pointers.push(live_rows_ptr.cast_mut().cast());
+        // SAFETY: as `launch_post_conv`, plus the caller's live header outlives every replay.
+        unsafe { program.launch(&pointers, &scalars, stream)?; }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn post_conv_operands(&self, buffers: &[Buffer], rows: usize, arena_rows: usize, mlp_cand_idx: usize,
+        slot_stride: usize, lag_stride: usize, replay_stride: usize) -> Result<(Vec<*mut c_void>, [Scalar; 6])> {
         let (starts_block, replay) = match self.op {
             Op::PostAttnConv { starts_block, replay } => (starts_block, replay),
             Op::PostMlpConvResidual { replay } => (false, replay),
@@ -449,7 +569,6 @@ impl<'a> Producer<'a> {
                 && (!replay || replay_stride >= 2304),
             "Inkling 2 Mini post_conv arena/strides differ"
         );
-        let pointers = buffers.iter().map(|b| b.ptr).collect::<Vec<_>>();
         let scalars = [
             Scalar::I32(rows as i32),
             Scalar::I32(arena_rows as i32),
@@ -458,8 +577,6 @@ impl<'a> Producer<'a> {
             Scalar::I64(lag_stride as i64),
             Scalar::I64(replay_stride as i64),
         ];
-        // SAFETY: validated extents/strides/lifetimes on retained stream.
-        unsafe { self.program.launch(&pointers, &scalars, stream)?; }
-        Ok(())
+        Ok((buffers.iter().map(|b| b.ptr).collect(), scalars))
     }
 }
