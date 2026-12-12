@@ -89,13 +89,34 @@ pub(super) fn shared_suh(gate: &[u16], up: &[u16], hidden: usize) -> Result<()> 
     Ok(())
 }
 
-/// `C_t * u_t`: the centered FITQ code maximum times the FP32 output unit factor.
+/// FITQ SyAv tiers (`FITQ_WS_A8_SYAV_BITS`, #629): INT8 `q - 128` fragments plus a zero
+/// point of 421/256 per unit of `sum_k x`. One program decodes SyAv tiers only or split
+/// (t4/t6) tiers only.
+const SYAV_TIERS: [usize; 2] = [2, 3];
+const SYAV_ZERO_POINT: f64 = 421.0 / 256.0;
+
+/// `C_t * u_t`: the centered FITQ code maximum times the FP32 output unit factor
+/// (`FITQ_WS_A8_CODE_MAX_MAG`); for SyAv, `(128 + 421/256) * u_t` bounds `|q - centre| * u_t`.
 fn code_max_magnitude(bits: usize) -> Result<f64> {
     Ok(match bits {
+        2 => (128.0 + SYAV_ZERO_POINT) * f64::from(f32::from_bits(0x3C99_E99B)),
+        3 => (128.0 + SYAV_ZERO_POINT) * f64::from(f32::from_bits(0x3CAB_35F1)),
         4 => 57.0 * f64::from(f32::from_bits(0x3D76_2ACF)),
         6 => 225.0 * f64::from(f32::from_bits(0x3C96_A4F8)),
-        _ => bail!("FITQ WS A8 requires tier bits 4 or 6, got {bits}"),
+        _ => bail!("FITQ WS A8 has no certified code bound for tier bits {bits}"),
     })
+}
+
+/// The decoder tiers an `a8` export records are ones the pinned kernel certifies: two
+/// tiers, each with a code bound, from one family (split t4/t6 or SyAv t2/t3). The widths
+/// come from the export; this only refuses what the bind cannot certify.
+pub(super) fn check_tiers(bits: &[usize]) -> Result<()> {
+    let syav = bits.iter().filter(|bits| SYAV_TIERS.contains(bits)).count();
+    ensure!(bits.len() == 2 && bits.iter().all(|&bits| code_max_magnitude(bits).is_ok())
+        && (syav == 0 || syav == bits.len()),
+        "FITQ WS A8 export decodes tiers {bits:?}, which the pinned FITQ WS A8 kernel cannot certify \
+         (two tiers of one family: split t4/t6 or SyAv t2/t3); set FITQ_PREFILL=exact to run A16");
+    Ok(())
 }
 
 /// |f16| as an exact f32; `None` for Inf/NaN.
@@ -234,6 +255,13 @@ mod tests {
         }
         assert!(FITQ.contains("FITQ_CENTRE2 = {FITQ_T4: 57, FITQ_T6: 225}"));
         assert!(FITQ.contains("FITQ_OUTPUT_UNIT_BITS = {FITQ_T4: 0x3D762ACF, FITQ_T6: 0x3C96A4F8"));
+        // SyAv t2/t3 (#629): output units, zero point, code bound and the one-family rule.
+        assert!(FITQ.contains("FITQ_T2: 0x3C99E99B, FITQ_T3: 0x3CAB35F1}"));
+        for needle in ["FITQ_WS_A8_SYAV_ZERO_POINT = 421.0 / 256.0", "FITQ_WS_A8_SYAV_BITS = (2, 3)",
+            "bits: (128.0 + FITQ_WS_A8_SYAV_ZERO_POINT) * float(FITQ_WS_A8_OUTPUT_UNIT[bits])\n    for bits in FITQ_WS_A8_SYAV_BITS",
+            "if not ({t0_b, t1_b} <= {4, 6} or syav_tiers):"] {
+            assert!(PINNED.contains(needle), "pinned fitq_ws_a8.py lacks {needle:?}");
+        }
         assert!(MIXED.contains(&format!("buffers.workspace.data_ptr() + {SUM_INPUT_OFFSET}\n                if fitq_fused\n                and not getattr(launch, \"fitq_ws_a8_in_kernel_finalize\", False)")),
             "pinned run_bound_mixed_trellis moved the finalize input");
         assert!(MIXED.contains("topk_sum_extra_args = (Int32(fitq_accum_shift),) if fitq_fused else ()"));
@@ -343,6 +371,30 @@ mod tests {
         assert!(bound(&srow0, &descriptor).unwrap_err().to_string().contains("tier 0 FC2 expert 2"));
         descriptor[8] = 2 << 9;
         assert!(bound(&srow0, &descriptor).unwrap_err().to_string().contains("tier 2"));
+    }
+
+    /// A k23 (SyAv t2/t3, #629) export certifies like a k46 one, with SyAv's code bound;
+    /// tiers without a bound or mixing families are refused before any bind.
+    #[test]
+    fn syav_and_split_tiers_certify_and_mixed_or_unknown_tiers_refuse() {
+        for tiers in [[2, 3], [3, 2], [4, 6], [6, 4]] {
+            check_tiers(&tiers).unwrap();
+        }
+        for tiers in [&[2, 4][..], &[3, 6], &[2], &[4], &[2, 3, 4], &[], &[4, 5], &[3, 8], &[25, 3]] {
+            let error = check_tiers(tiers).unwrap_err().to_string();
+            assert!(error.contains(&format!("{tiers:?}")) && error.contains("FITQ_PREFILL=exact"), "{error}");
+        }
+        let hidden = 128;
+        let srow = vec![f16(0.5); hidden];
+        let svh = vec![f16(1.0); 2 * hidden];
+        let descriptor = [0, 0, 0, 0, 0, 1 << 9];
+        let bound = |bits| effective_w2_bound(&ScaleTables { hidden, bits, w2_srow: [&srow, &srow], down_svh: &svh,
+            descriptor: &descriptor, total_experts: 2, descriptor_bits: 9 });
+        let syav = |unit: u32| (128.0 + 421.0 / 256.0) * f64::from(f32::from_bits(unit));
+        assert_eq!(bound([2, 3]).unwrap(), 0.5 * syav(0x3C99_E99B).max(syav(0x3CAB_35F1)));
+        assert_eq!(bound([4, 6]).unwrap(), 0.5 * (57.0 * f64::from(f32::from_bits(0x3D76_2ACF)))
+            .max(225.0 * f64::from(f32::from_bits(0x3C96_A4F8))));
+        assert!(bound([5, 6]).is_err());
     }
 
     #[test]

@@ -243,6 +243,47 @@ fn fitq_prefill_runs_the_a8_prefill_siblings_and_refuses_mislabels() -> Result<(
     Ok(())
 }
 
+/// A qwen4moe k23 (FITQ SyAv t2/t3, #629) package runs its `m<capacity>-a8` siblings under
+/// `FITQ_PREFILL=int8` exactly like a k46 one (#680); a k23 package without them is refused
+/// by name, with the tiers it does ship and the A16 opt-out, before any weight read.
+#[test]
+fn fitq_prefill_binds_packaged_k23_a8_siblings_and_names_absent_ones() -> Result<()> {
+    use super::super::execution::{Exl3Exports, Exl3Prefill};
+    let a8 = Exl3Exports { schedule: Exl3Schedule::Default, prefill: Exl3Prefill::A8 };
+    let exact = Exl3Exports::from(Exl3Schedule::Default);
+    for (tiers, with_a8) in [([2, 3], true), ([4, 6], true), ([2, 3], false)] {
+        let package = tempfile::tempdir()?;
+        let root = package.path().join("rtx-tp1");
+        let mut variants = Vec::new();
+        for capacity in [1u32, 128, 1024, 4096] {
+            let mut exports = vec![(format!("m{capacity}"), None)];
+            if with_a8 && capacity > 128 { exports.push((format!("m{capacity}-a8"), Some("a8"))); }
+            for (name, activations) in exports {
+                std::fs::create_dir_all(root.join(&name))?;
+                let mut meta = serde_json::json!({"schema": "cuteafd.v41-exl3-aot.v1", "bits": tiers, "codebook": "fitq"});
+                if let Some(activations) = activations { meta["activations"] = activations.into(); }
+                std::fs::write(root.join(&name).join("v41_exl3.json"), serde_json::to_vec(&meta)?)?;
+                variants.push(serde_json::json!({"directory": format!("rtx-tp1/{name}"), "schedule": activations,
+                    "decode_schedule": null, "bits": tiers}));
+            }
+        }
+        std::fs::write(package.path().join("manifest.json"), serde_json::to_vec(&serde_json::json!({
+            "schema": "cuteafd.exl3-package.v1", "variants": variants}))?)?;
+        for capacity in [1, 128, 1024, 4096] {
+            exact.check_export(&root, capacity)?;
+            let result = a8.check_export(&root, capacity);
+            if with_a8 || capacity <= 128 {
+                result?;
+            } else {
+                let error = format!("{:#}", result.unwrap_err());
+                assert!(error.contains(&format!("m{capacity}-a8")) && error.contains("does not ship it")
+                    && error.contains("decodes tiers [2,3]") && error.contains("FITQ_PREFILL=exact"), "{error}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A Spark FITQ WS A8 unit replies BF16 token sums only: partial, fused compressed and
 /// mapped FP32 replies are refused before device work (review #1866).
 #[test]
