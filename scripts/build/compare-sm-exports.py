@@ -1018,7 +1018,7 @@ def worker_capability(payload):
     return (12, 1) if native_spark or exl3_spark or routed_spark or segment_spark else (12, 0)
 
 
-def worker(payload):
+def worker(payload, *, placement_mode=False):
     global PROGRAM_RECORDER, PROGRAM_PLANS
     output = Path(payload["output"])
     ling_decode = payload["exporter"] == "ling3_decode_package.py"
@@ -1116,6 +1116,7 @@ def worker(payload):
                 "_record_construction": recorded_construction,
                 "_program_records": ProgramRecords(),
                 "_disable_program_cache": recorder is not None and recorder.scoped,
+                "_placement_mode": placement_mode,
                 "_catalog_only": payload.get("catalog_only", False),
                 "_selected_object_labels": payload.get("selected_objects")})
     if torch.cuda.get_device_properties(0).multi_processor_count != payload["sms"]:

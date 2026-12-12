@@ -641,6 +641,76 @@ def test_source_comparison_still_rejects_empty_inventory(tmp_path):
         compare_sm.compare(left, right, source_comparison=True)
 
 
+def test_placement_worker_skips_only_aggregate_dispatch_header(tmp_path, monkeypatch):
+    """Exercise both worker entry points with one paired program and a CPU-only compiler stub."""
+    import importlib.metadata
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "argv", sys.argv.copy())
+    monkeypatch.setattr(os, "environ", {**os.environ, "CUTEAFD_EXPORT_CACHE": "off", "CUTEAFD_SOURCE_ROOT": str(ROOT)})
+    publisher = compare_sm.load_file("placement_dispatch", ROOT / "scripts/build/export-placement-inputs.py")
+    exporter = compare_sm.load_file("dsv4_dispatch", ROOT / "python/tools/aot/export_b12x_dsv4_aot.py")
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "test")
+    monkeypatch.setitem(sys.modules, "_export_jobs", SimpleNamespace(export_slot=nullcontext, export_jobs=lambda: 1))
+    monkeypatch.setitem(sys.modules, "b12x._lib.aot_target", SimpleNamespace(describe_target=lambda *a, **kw: None))
+    props = SimpleNamespace(major=12, minor=0, multi_processor_count=188)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(
+        is_initialized=lambda: False, get_device_properties=lambda device: props)))
+
+    class Program:
+        abi = {"pointers": [], "scalars": [("rows", "int32")]}
+
+        def __init__(self, sm_count):
+            self.geometry = {"sm_count": sm_count}
+
+        def scratch_bytes(self, rows):
+            return {"workspace": rows * self.geometry["sm_count"]}
+
+        def export_to_c(self, directory, label, symbol):
+            (Path(directory) / f"{label}.o").write_bytes(cuda_elf(label.encode()))
+            (Path(directory) / f"{label}.h").write_text(symbol)
+
+    validated = []
+
+    def validate(program, header, symbol):
+        assert header.read_text() == symbol
+        validated.append(header.stem)
+        return {"symbol": symbol, "argument_count": 2}
+
+    def run_exporter(path, *, run_name, init_globals):
+        assert Path(path) == Path(exporter.__file__)
+        vars(exporter).update(init_globals)
+        exporter.main()
+
+    monkeypatch.setattr(publisher.compare.runpy, "run_path", run_exporter)
+    integration = SimpleNamespace(exportable_compilation=nullcontext, validate_exported_header=validate)
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd", integration)
+    exporter.build_worklist = lambda args, props: ({"schema": 1, "programs": []}, [
+        ("dsv4f", "decode", "sparse_mla", {"route": "decode"}, integration.AotProgram)])
+    for mode in ("standalone", "placement"):
+        # Each worker wraps its own export_to_c to record comparison plans.
+        integration.AotProgram = type("AotProgram", (Program,), {})
+        output = tmp_path / mode
+        output.mkdir()
+        payload = dict(output=str(output), sms=188, exporter="export_b12x_dsv4_aot.py", args=["--geometry", "flash"])
+        if mode == "placement":
+            sys.argv = publisher.worker_command(payload, tmp_path)[1:]
+            publisher.main()
+        else:
+            publisher.compare.worker(payload)
+    standalone, placement = tmp_path / "standalone", tmp_path / "placement"
+    labels = ["dsv4f_decode_sm170", "dsv4f_decode_sm188"]
+    assert validated == labels * 2
+    header = (standalone / "dsv4_programs.h").read_text()
+    assert '#define CUTEAFD_DSV4_PROGRAMS {"dsv4f_decode",' in header
+    assert all(f'#include "{label}.h"' in header for label in labels)
+    assert not (placement / "dsv4_programs.h").exists()
+    for filename in ("dsv4_programs.json", "comparison-plans.json",
+                     *(label + ext for label in labels for ext in (".o", ".h"))):
+        assert (standalone / filename).read_bytes() == (placement / filename).read_bytes()
+
+
 def removal_exports(tmp_path):
     left, right = exports(tmp_path)
     path = right / "comparison-context.json"
@@ -1564,6 +1634,7 @@ def placement_worktree(tmp_path, monkeypatch):
     (repo / "third_party/sparkinfer.lock.json").write_text(json.dumps(lock))
     for name in ("scripts/build/export-placement-inputs.py", "scripts/build/compare-sm-exports.py",
                  "scripts/build/kernel-records.py", "scripts/lib/cuteafd_paths.py",
+                 "scripts/build/package-pmul-programs.py",
                  "scripts/build/verify-sparkinfer-source.py", "scripts/build/placement-jobs.json",
                  "scripts/build/assert-build-filesystem.py", "python/tools/lib/v41_capacities.py",
                  "rust/crates/cuteafd-core/src/dspark_verify.rs"):
@@ -1655,10 +1726,6 @@ assert os.environ["CUDA_VISIBLE_DEVICES"] == ""
         (output / "program-records.json").write_text(json.dumps({
             name + ".o": {"object_sha256": name} for name in labels}))
         (output / "comparison-plans.json").write_text(json.dumps({name: {} for name in labels}))
-        (output / "dsv4_programs.h").write_text("\n".join([
-            *(f'#include "{name}.h"' for name in labels),
-            "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join('{"' + name + '", entry}' for name in labels),
-        ]))
         for name in labels:
             (output / (name + ".o")).write_bytes(name.encode())
             (output / (name + ".h")).write_text(name)
@@ -1808,13 +1875,6 @@ def test_batched_primary_and_sm170_parity_changed_only_union_and_stage0_replay(t
             lbl + ".o": {"object_sha256": version_map[lbl], "ir_sha256": "ir-" + version_map[lbl]}
             for lbl in labels}, indent=2, sort_keys=True) + "\n")
         (output / "comparison-plans.json").write_text(json.dumps({lbl: {"geometry": {}} for lbl in labels}, indent=2) + "\n")
-        (output / "dsv4_programs.h").write_text("\n".join([
-            "#pragma once",
-            *(f'#include "{lbl}.h"' for lbl in labels),
-            "#define CUTEAFD_DSV4_CC_MINOR 0",
-            "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join('{"' + g["name"] + '", entry}' for g in selected_groups),
-            "",
-        ]))
         for lbl in labels:
             (output / (lbl + ".o")).write_bytes(version_map[lbl].encode())
             (output / (lbl + ".h")).write_text("hdr-" + lbl)
@@ -1831,7 +1891,8 @@ def test_batched_primary_and_sm170_parity_changed_only_union_and_stage0_replay(t
                                    program_pool=pool, workers=2)
     assert w1["execution_stats"]["shards"] == w2["execution_stats"]["shards"] == 3
     assert w1["execution_stats"]["sm170_batches"] == w2["execution_stats"]["sm170_batches"] == 3
-    for filename in ("dsv4_programs.json", "dsv4_programs.h", "comparison-plans.json", "program-records.json",
+    assert not list(tmp_path.rglob("dsv4_programs.h"))
+    for filename in ("dsv4_programs.json", "comparison-plans.json", "program-records.json",
                      *(lbl + ext for lbl in all_labels for ext in (".o", ".h"))):
         expected_bytes = (tmp_path / "serial/programs" / filename).read_bytes()
         assert (tmp_path / "w1/programs" / filename).read_bytes() == expected_bytes

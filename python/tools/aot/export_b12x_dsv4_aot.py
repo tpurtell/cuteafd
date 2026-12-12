@@ -4454,6 +4454,9 @@ def main() -> None:
     output.mkdir(parents=True, exist_ok=True)
     selected = set(args.only.split(",")) if args.only else None
     manifest, work = build_worklist(args, props)
+    # Native builds and standalone comparisons need the ordered C dispatch
+    # table. Only placement workers consume the JSON manifest alone.
+    emit_table = not globals().get("_placement_mode", False)
     entries, includes = [], []
     print(f"program worklist setup: {time.monotonic() - setup_started:.6f} seconds", flush=True)
     if globals().get("_catalog_only"):
@@ -4646,8 +4649,9 @@ def main() -> None:
             plans.append({"sm_count": sms, "label": label, "geometry": dict(geometry),
                           "scratch_bytes_at_capacity": plan_scratch, "entry": checked["symbol"],
                           "object_sha256": object_sha256})
-            includes.append(f'#include "{label}.h"')
-            modules.append(f'_mlir_cuteafd_{label}_cuda_init, _mlir_cuteafd_{label}_cuda_load_to_device, {checked["symbol"]}')
+            if emit_table:
+                includes.append(f'#include "{label}.h"')
+                modules.append(f'_mlir_cuteafd_{label}_cuda_init, _mlir_cuteafd_{label}_cuda_load_to_device, {checked["symbol"]}')
         public_name, public_geometry, receipt_files = stem, plans[-1]["geometry"], {}
         if family == "qwen4moe" and op == "routed_w8a8":
             if len(plans) != 1:
@@ -4664,12 +4668,13 @@ def main() -> None:
             **({"card_plans": plans} if len(plans) > 1 else
                {"entry": plans[0]["entry"], "object_sha256": plans[0]["object_sha256"]}),
         })
-        extra = ", " + modules[1] if len(modules) > 1 else ""
-        entries.append(f'{{"{public_name}", {modules[0]}, {len(abi["pointers"])}, "{kinds}", {minimum_sms}{extra}}}')
+        if emit_table:
+            extra = ", " + modules[1] if len(modules) > 1 else ""
+            entries.append(f'{{"{public_name}", {modules[0]}, {len(abi["pointers"])}, "{kinds}", {minimum_sms}{extra}}}')
         print(f"exported {stem}: {len(abi['pointers'])} pointers, scalars '{kinds}', plans {plan_sms}", flush=True)
     if program_cache is not None:
         program_cache.report()
-    if not entries:
+    if not manifest["programs"]:
         raise SystemExit("no programs selected")
     if allow_nondet:
         diagnostic_manifest = {
@@ -4683,13 +4688,14 @@ def main() -> None:
             json.dumps(diagnostic_manifest, indent=2) + "\n"
         )
     else:
-        (output / "dsv4_programs.h").write_text("\n".join([
-            "#pragma once",
-            *includes,
-            f"#define CUTEAFD_DSV4_CC_MINOR {props.minor}",
-            "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join(entries),
-            "",
-        ]))
+        if emit_table:
+            (output / "dsv4_programs.h").write_text("\n".join([
+                "#pragma once",
+                *includes,
+                f"#define CUTEAFD_DSV4_CC_MINOR {props.minor}",
+                "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join(entries),
+                "",
+            ]))
         (output / "dsv4_programs.json").write_text(json.dumps(manifest, indent=2) + "\n")
     if torch.cuda.is_initialized():
         raise RuntimeError("offline dsv4 AOT export initialized CUDA")
