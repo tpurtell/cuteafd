@@ -956,6 +956,18 @@ fn shared_recipe_charges_every_owner_once_on_one_and_two_rtx() {
         assert_eq!(samples.len(), gpus);
         let measured = InklingInputs { budgets, ..inputs.clone() }.admit(request.clone()).unwrap();
         crate::placement::sampled_baseline::testing::assert_charged_once(&admitted.solved, &measured.solved, &samples);
+        // #671: the public startup check reads the converted plan. The measured budget is no
+        // longer `Sampled` (dev's check required it and refused every public Small launch), and
+        // `charged_once` accepts exactly the sampled occupancy on every rank.
+        for &(location, occupied) in &samples {
+            let budget = measured.solved.budgets.iter().find(|b| b.locations.contains(&location)).unwrap();
+            assert!(!matches!(budget.baseline, crate::placement::planner::Baseline::Sampled { .. }), "{location:?}");
+            let physical = budget.physical_bytes;
+            assert!(crate::placement::sampled_baseline::charged_once(&measured.solved, location, physical, physical - occupied));
+            assert!(!crate::placement::sampled_baseline::charged_once(&measured.solved, location, physical, physical - occupied + 1));
+            assert!(!crate::placement::sampled_baseline::charged_once(&admitted.solved, location, physical, physical - occupied),
+                "a forecast plan has no sampled owner");
+        }
         assert_eq!(measured.onboard, admitted.onboard);
         crate::placement::sampled_baseline::testing::assert_ledger_gains_owner(&admitted.placement.items, &measured.placement.items, &samples);
         use cuteafd_core::memory_policy::MemoryPolicy;

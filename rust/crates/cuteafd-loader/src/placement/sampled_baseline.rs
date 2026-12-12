@@ -38,6 +38,19 @@ pub fn charge_once(budgets: &mut [Budget], contract: &mut Contract, family: &str
     Ok(())
 }
 
+/// Whether a plan admitted through [`charge_once`] charged coordinator `location`'s pre-weight
+/// sample (`total_bytes - free_bytes` occupied) exactly once: its budget is no longer
+/// `Sampled` but `Forecast { occupied: 0 }`, and one named sampled-baseline owner carries
+/// the occupancy (none when the sample is empty). Startup checks call this after admission.
+pub fn charged_once(plan: &ResolvedPlan, location: super::planner::Location, total_bytes: u64, free_bytes: u64) -> bool {
+    let Some(occupied) = total_bytes.checked_sub(free_bytes) else { return false; };
+    let converted = plan.budgets.iter().find(|budget| budget.locations.contains(&location))
+        .is_some_and(|budget| matches!(budget.baseline, Baseline::Forecast { occupied: 0, .. }));
+    let named = plan.facts.allowances.iter().filter(|owner| owner.location == location && is_source(&owner.source))
+        .collect::<Vec<_>>();
+    converted && (occupied == 0 && named.is_empty() || named.len() == 1 && named[0].bytes == occupied)
+}
+
 /// Admit `recipe` with each coordinator GPU's pre-weight sample charged once.
 /// The contract is prepared from the request `solve_prepared` itself prepares
 /// with, so the solver sees the same contract plus the named owners.
