@@ -160,6 +160,7 @@ class PackageProfileTests(unittest.TestCase):
         pinned.REVISION = 'fixture-revision'
         pinned.require_routed_fitq = Mock()
         pinned.supports_routed_fitq_ws_a8 = Mock(return_value=True)
+        pinned.supports_routed_fitq_ws_a8_shared_rotation = Mock(return_value=True)
         exporter = ModuleType('export_b12x_exl3_aot')
         torch = ModuleType('torch')
         compute = [12, 1 if role == 'spark' and not loopback else 0]
@@ -197,7 +198,8 @@ class PackageProfileTests(unittest.TestCase):
                        'hidden', 'swiglu_limit', 'decode_schedule',
                        'compact_weights', 'token_major_rotation', 'warp_specialized',
                        'wire_input', 'ws_input_stages', 'ws_dynamic_tiles', 'activation',
-                       'row_addresses', 'codebook', 'activations'}
+                       'row_addresses', 'codebook', 'activations',
+                       'shared_fc1_rotation'}
             if geometry == 'ergo':
                 allowed.add('fc2_dtype')
             self.assertLessEqual(set(options), allowed,
@@ -214,6 +216,8 @@ class PackageProfileTests(unittest.TestCase):
                 meta['activations'] = 'a8'
                 meta['fitq_ws_a8'] = dict(abi_version=315, schedule='fused', zero_initialized=True,
                                           exclusive_owner=True, prefill_only=True)
+                if options.get('shared_fc1_rotation'):
+                    meta['fitq_ws_a8']['shared_fc1_rotation'] = True
             if options.get('compact_weights'):
                 self.assertEqual(len(tiers), 2)
                 meta.update(descriptor_rows=7, native_info_version=3)
@@ -1716,10 +1720,16 @@ class PackageProfileTests(unittest.TestCase):
             self.assertEqual({v['directory'] for v in a8},
                              {f'{layout}/m{c}-a8' for layout in layouts for c in (256, 2048)})
             self.assertTrue(all(v['schedule'] == 'a8' and v['warp_specialized'] and v['output_dtype'] == 'bf16'
-                                for v in a8))
+                                and v['ws_dynamic_tiles'] for v in a8))
+            # #622: the GB10 sibling quantizes each token once under the checkpoint's one
+            # SUH (shared FC1 rotation) and claims tiles dynamically at every capacity.
             for call in (c for c in calls if c.kwargs.get('activations') == 'a8'):
                 twin = next(c for c in calls if c.args[1:4] == call.args[1:4] and 'activations' not in c.kwargs)
-                self.assertEqual({k: v for k, v in call.kwargs.items() if k != 'activations'}, twin.kwargs)
+                self.assertEqual(call.kwargs, {**twin.kwargs, 'activations': 'a8',
+                                               'shared_fc1_rotation': True, 'ws_dynamic_tiles': True})
+            for v in a8:
+                export = json.loads((out / v['directory'] / 'v41_exl3.json').read_text())
+                self.assertTrue(export['fitq_ws_a8']['shared_fc1_rotation'])
             self.assertTrue(all(c.kwargs.get('codebook') == 'fitq' for c in calls))
             self.assertFalse(any(c.kwargs.get(key) for c in calls
                                  for key in ('wire_input', 'compact_weights', 'row_addresses', 'decode_schedule')))

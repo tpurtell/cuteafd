@@ -174,6 +174,20 @@ def require_routed_fitq_ws_a8(source: Path = SOURCE, revision: str = REVISION) -
         )
 
 
+def supports_routed_fitq_ws_a8_shared_rotation(source: Path = SOURCE) -> bool:
+    """True when the verified SparkInfer tree compiles the #622 shared FC1 rotation of
+    FITQ WS A8 (one INT8 row per token under one SUH for every expert)."""
+    mixed = source / "b12x" / "moe" / "_shared" / "kernels" / "w4a16" / "mixed_trellis.py"
+    return mixed.is_file() and "ws_shared_fc1_rotation: bool" in mixed.read_text(encoding="utf-8")
+
+
+def require_routed_fitq_ws_a8_shared_rotation(source: Path = SOURCE, revision: str = REVISION) -> None:
+    if not supports_routed_fitq_ws_a8_shared_rotation(source):
+        raise ValueError(
+            f"EXL3 FITQ WS A8 shared FC1 rotation requires a newer SparkInfer pin (current revision {revision})"
+        )
+
+
 def require_routed_fitq(source: Path = SOURCE, revision: str = REVISION) -> None:
     if not supports_routed_fitq(source):
         raise ValueError(

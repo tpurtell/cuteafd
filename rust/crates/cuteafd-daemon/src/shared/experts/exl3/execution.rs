@@ -1259,6 +1259,9 @@ impl<'a> Exl3Execution<'a> {
             let mut pointers = layer_pointers(epilogue, &pointers)?;
             let mut accum_shift = None;
             if let Some(contract) = &fitq_ws_a8 {
+                if contract.shared_fc1_rotation {
+                    weight.fitq_ws_a8_shared_suh(library, meta.hidden)?;
+                }
                 let bound = weight.fitq_ws_a8_bound(library, meta.hidden, &meta.bits)?;
                 accum_shift = Some(super::fitq_ws_a8::accum_shift(meta.intermediate, meta.top_k,
                     contract.accum_bits, bound)?);
