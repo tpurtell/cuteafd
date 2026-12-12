@@ -37,7 +37,7 @@ use cuteafd_loader::families::ergo::{
     ErgoAttention, ErgoConfig, lane::StepTables, replies::ErgoPartialPolicy, tp2::{Channel, channel_slot_base},
 };
 use cuteafd_transport::ExpertV2SourceKind;
-use std::{ffi::c_void, ops::Range, rc::Rc};
+use std::{cell::Cell, ffi::c_void, ops::Range, rc::Rc};
 
 pub(crate) struct Rank<'a> {
     pub stream: Stream<'a>,
@@ -59,6 +59,46 @@ impl Rank<'_> {
     }
     fn m(&self, name: &str, bank: usize) -> Result<Buffer> {
         self.step.plane(bank, name)
+    }
+}
+
+/// Which `(wave, layer)` FFN pre-norm the Spark home's `normed` plane holds.
+/// `normed` is lane scratch shared by every wave (not a `LanePlanes::SPAN`
+/// plane), so the shared expert may reuse the router's pre-norm only when that
+/// wave's send was the last section enqueued. Pipelined prefill units run other
+/// waves' attention and sends between a send and its land and overwrite the
+/// plane (#675); decode, verify and packed prefill land right after the send.
+///
+/// The execution enqueues through these four steps only: `segment` and the eager
+/// head are [`Self::section`]s, `send`'s RouteQuant segment is [`Self::route`],
+/// `land` asks [`Self::reusable`] before its own sections, and the shared and
+/// dense FFN frontends run [`Self::frontend`].
+#[derive(Default)]
+struct FfnPreNorm(Cell<Option<(usize, usize)>>);
+impl FfnPreNorm {
+    /// Enqueues work that may write `normed` (any rank, wave or kind); clears the record.
+    fn section<T>(&self, enqueue: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.0.set(None);
+        enqueue()
+    }
+    /// Enqueues `send`'s RouteQuant (the pre-norm of `wave`'s residual for `layer`
+    /// into `normed`, the router and the wire quantizer), then records it.
+    fn route(&self, wave: usize, layer: usize, route_quant: impl FnOnce() -> Result<()>) -> Result<()> {
+        route_quant()?;
+        self.0.set(Some((wave, layer)));
+        Ok(())
+    }
+    /// Whether `land` may skip the pre-norm; consumes the record either way.
+    fn reusable(&self, wave: usize, layer: usize) -> bool {
+        self.0.take() == Some((wave, layer))
+    }
+    /// The FFN frontend: the pre-norm into `normed` unless `normed_ready`, then the up projection.
+    fn frontend(normed_ready: bool, pre_norm: impl FnOnce() -> Result<()>,
+        up: impl FnOnce() -> Result<()>) -> Result<()> {
+        if !normed_ready {
+            pre_norm()?;
+        }
+        up()
     }
 }
 
@@ -194,6 +234,7 @@ pub(crate) struct Mounted<'r, 'a> {
     routed_ordinal: u64,
     route_ordinal: u64,
     partial_ordinal: u64,
+    ffn_pre_norm: FfnPreNorm,
 }
 
 impl<'r, 'a> Mounted<'r, 'a> {
@@ -394,6 +435,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             routed_ordinal: 0,
             route_ordinal: 0,
             partial_ordinal: 0,
+            ffn_pre_norm: FfnPreNorm::default(),
         })
     }
     /// Resolves `--decode-graph-buckets` for this mounted lane at startup,
@@ -583,32 +625,34 @@ impl<'r, 'a> Mounted<'r, 'a> {
         // device scope here, once, through the shared `Device::run`.
         // A bucketed decode section launches every kernel's live form against
         // this rank's step header, eager first touch and captured replay alike.
-        let _live = self.live_scope(rank)?;
-        let owner = self.ranks.get(rank).context("Ergo segment rank outside owners")?;
-        owner.device().run(|| {
-            if !self.graph_active {
-                return run();
-            }
-            let work = self.work(wave)?;
-            // Decode and verify share a persistent bank and always use slot zero.
-            // Prefill/scoring pointers or page-table pitch cannot alias this key.
-            ensure!(
-                wave == 0 && work.bank == self.step.decode_bank() && !work.shared_table,
-                "Ergo decode graph segment outside stable metadata bank"
-            );
-            let key = Key {
-                layer,
-                rows: work.rows,
-                table_stride: self.step.stride,
-                section,
-            };
-            let graphs = self
-                .graphs
-                .as_ref()
-                .context("Ergo graph cycle lacks owner")?;
-            // SAFETY: only rank-local kernels over the stable bank and owned
-            // planes; all peer waits, transport and host uploads stay outside.
-            unsafe { graphs.run(rank, key, owner.raw(), &mut run) }
+        self.ffn_pre_norm.section(|| {
+            let _live = self.live_scope(rank)?;
+            let owner = self.ranks.get(rank).context("Ergo segment rank outside owners")?;
+            owner.device().run(|| {
+                if !self.graph_active {
+                    return run();
+                }
+                let work = self.work(wave)?;
+                // Decode and verify share a persistent bank and always use slot zero.
+                // Prefill/scoring pointers or page-table pitch cannot alias this key.
+                ensure!(
+                    wave == 0 && work.bank == self.step.decode_bank() && !work.shared_table,
+                    "Ergo decode graph segment outside stable metadata bank"
+                );
+                let key = Key {
+                    layer,
+                    rows: work.rows,
+                    table_stride: self.step.stride,
+                    section,
+                };
+                let graphs = self
+                    .graphs
+                    .as_ref()
+                    .context("Ergo graph cycle lacks owner")?;
+                // SAFETY: only rank-local kernels over the stable bank and owned
+                // planes; all peer waits, transport and host uploads stay outside.
+                unsafe { graphs.run(rank, key, owner.raw(), &mut run) }
+            })
         })
     }
     /// Rank 0's local combine tables: its own exchange when the Spark home is rank 1.
@@ -1021,27 +1065,21 @@ impl<'r, 'a> Mounted<'r, 'a> {
         Ok((base + parity, parity))
     }
 
-    /// `normed_ready`: this rank's `send` already wrote the FFN pre-norm of the same residual
-    /// into the wave's `normed` (the router input), earlier on this stream; nothing writes
-    /// `normed` or `residual` in between, so the shared expert reads it as is.
+    /// `normed_ready`: this rank's `send` wrote the FFN pre-norm of this wave's residual into
+    /// `normed` (the router input) and no section ran since ([`FfnPreNorm::reusable`]), so the
+    /// shared expert reads it as is. Otherwise recompute it: `normed` is shared by every wave.
     fn enqueue_ffn_frontend(r: &Rank<'a>, layer: usize, wave: usize, rows: usize, up: ProjectionId,
         normed_ready: bool) -> Result<()> {
         let normed = r.p("normed", wave)?;
         let act = r.p("shared_up", wave)?;
-        if !normed_ready {
-            r.core.pre_norm(
-                &r.weights,
-                layer,
-                Branch::Ffn,
-                rows,
-                r.p("residual", wave)?,
-                normed,
-                r.raw(),
-            )?;
-        }
-        r.core
-            .project(&r.weights, layer, up, rows, normed, act, r.raw())?;
-        r.core.relu_squared(rows, up, act, r.raw())
+        FfnPreNorm::frontend(
+            normed_ready,
+            || r.core.pre_norm(&r.weights, layer, Branch::Ffn, rows, r.p("residual", wave)?, normed, r.raw()),
+            || {
+                r.core.project(&r.weights, layer, up, rows, normed, act, r.raw())?;
+                r.core.relu_squared(rows, up, act, r.raw())
+            },
+        )
     }
 
     fn dense(&mut self, layer: usize, wave: usize) -> Result<()> {
@@ -1136,7 +1174,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         let normed = r.p("normed", wave)?;
         let ids = r.p("route_ids", wave)?;
         let weights = r.p("route_weights", wave)?;
-        self.segment(self.spark, layer, wave, Section::RouteQuant, || {
+        self.ffn_pre_norm.route(wave, layer, || self.segment(self.spark, layer, wave, Section::RouteQuant, || {
             r.core.pre_norm(
                 &r.weights,
                 layer,
@@ -1160,7 +1198,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 .as_ref()
                 .context("Ergo remote quantizer absent")?
                 .run(r, rows, wave)
-        })?;
+        }))?;
         let wire = r.p("expert_wire", wave)?;
         // SAFETY: the sources are wave-private until shared scheduler lands
         // and commits this unit; the global scratch is not a wire source.
@@ -1214,6 +1252,8 @@ impl<'r, 'a> Mounted<'r, 'a> {
     }
 
     fn land(&mut self, layer: usize, wave: usize, sent: Sent) -> Result<()> {
+        // Read before this land's own sections clear it.
+        let normed_ready = self.ffn_pre_norm.reusable(wave, layer);
         let (rows, live, kind) = {
             let w = self.work(wave)?;
             (w.rows, w.live_rows, w.kind)
@@ -1221,7 +1261,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         if self.ranks.len() == 1 {
             let r = &self.ranks[0];
             self.segment(0, layer, wave, Section::SharedFfn, || {
-                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp, true)?;
+                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp, normed_ready)?;
                 r.core.project(
                     &r.weights,
                     layer,
@@ -1235,7 +1275,8 @@ impl<'r, 'a> Mounted<'r, 'a> {
         } else {
             for (i, r) in self.ranks.iter().enumerate() {
                 self.segment(i, layer, wave, Section::SharedProduce, || {
-                    Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp, i == self.spark)?;
+                    Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp,
+                        normed_ready && i == self.spark)?;
                     r.core.project(
                         &r.weights,
                         layer,
@@ -1647,7 +1688,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         };
         if tail_outside {
             // Eager on the head rank's device, no live pointer: exact programs.
-            r.device().run(head)?;
+            self.ffn_pre_norm.section(|| r.device().run(head))?;
         } else {
             self.segment(self.ranks.len() - 1, self.cfg.layers, wave, Section::Head, head)?;
         }
@@ -2344,7 +2385,7 @@ mod tests {
             .unwrap();
         let segment = source.split("    fn segment(").nth(1).unwrap().split("\n    fn ").next().unwrap();
         let scope = segment
-            .find("let owner = self.ranks.get(rank).context(\"Ergo segment rank outside owners\")?;\n        owner.device().run(|| {")
+            .find("let owner = self.ranks.get(rank).context(\"Ergo segment rank outside owners\")?;\n            owner.device().run(|| {")
             .expect("segment scopes the rank it names");
         let branch = segment.find("if !self.graph_active {").unwrap();
         assert!(scope < branch, "eager and captured segments share one rank device scope");
@@ -2373,5 +2414,81 @@ mod tests {
             let function = before.rfind("\n    fn ").unwrap();
             assert!(scope > function, "combine launch at byte {at} has no rank device scope in its function");
         }
+    }
+
+    /// The values the shared expert consumes under the shared prefill order, with the
+    /// execution's own `FfnPreNorm` steps over a simulated `normed` plane. Each hook enqueues
+    /// exactly as the execution does: attention and local FFN are segments (sections that
+    /// write `normed`), `send` is `route` over its RouteQuant segment, and `land` asks
+    /// `reuse` before its SharedFfn segment runs `FfnPreNorm::frontend`. Returns, per land,
+    /// what the shared expert's up projection read and its own wave's FFN pre-norm, which a
+    /// serial run reads.
+    fn shared_expert_inputs(tokens: usize, waves: usize, reuse: impl Fn(&super::FfnPreNorm, usize, usize) -> bool)
+        -> Vec<((char, usize, usize), (char, usize, usize))> {
+        use super::FfnPreNorm;
+        use crate::shared::prefill_pipeline::{FfnRoute, Step, prefill_schedule, sequence_units};
+        use std::cell::Cell;
+        let mut routes = vec![FfnRoute::Local];
+        routes.extend([FfnRoute::Spark; 5]);
+        let units = sequence_units(tokens, 2752, waves, routes.len()).unwrap();
+        let record = FfnPreNorm::default();
+        // The lane's one `normed` plane: (what wrote it, wave, layer).
+        let normed = Cell::new(('-', usize::MAX, usize::MAX));
+        let mut consumed = Vec::new();
+        for step in prefill_schedule(&routes, &units, waves).unwrap() {
+            match step {
+                // enqueue_attention's pre-norm; dense/local FFN pre-norm and router.
+                Step::Attention { layer, unit } | Step::Local { layer, unit } => {
+                    let wave = units[unit].slot;
+                    let kind = if matches!(step, Step::Attention { .. }) { 'a' } else { 'l' };
+                    record.section(|| Ok(normed.set((kind, wave, layer)))).unwrap();
+                }
+                Step::Send { layer, unit } => {
+                    let wave = units[unit].slot;
+                    record.route(wave, layer, || record.section(|| Ok(normed.set(('f', wave, layer))))).unwrap();
+                }
+                Step::Land { layer, unit } => {
+                    let wave = units[unit].slot;
+                    let ready = reuse(&record, wave, layer);
+                    record.section(|| FfnPreNorm::frontend(ready,
+                        || Ok(normed.set(('f', wave, layer))),
+                        || Ok(consumed.push((normed.get(), ('f', wave, layer))))),
+                    ).unwrap();
+                    // SharedFinish / add_shared reuse `normed` as scratch.
+                    record.section(|| Ok(normed.set(('s', wave, layer)))).unwrap();
+                }
+                Step::Begin { .. } | Step::End { .. } | Step::Commit { .. } => {}
+            }
+        }
+        assert_eq!(consumed.len(), units.len() * 5);
+        consumed
+    }
+
+    /// #675: `normed` is one plane for every wave. Prompts longer than one 2752-row unit
+    /// (a08: 5836 tokens, a20: 14434) pipeline 3 waves, and their shared experts must read
+    /// what a serial run reads. #596's unconditional reuse fed them another wave's
+    /// activations; one unit (a00: 1873 tokens) keeps the reuse.
+    #[test]
+    fn pipelined_prefill_shared_expert_reads_its_own_wave_pre_norm() {
+        use std::cell::Cell;
+        let fixed = |r: &super::FfnPreNorm, wave, layer| r.reusable(wave, layer);
+        for tokens in [1873, 5836, 14_434] {
+            for waves in [1, 3] {
+                for (read, own) in shared_expert_inputs(tokens, waves, fixed) {
+                    assert_eq!(read, own, "{tokens} tokens, {waves} waves");
+                }
+            }
+            // #596 (land passed a constant `true`): only one unit stays correct.
+            let stale = shared_expert_inputs(tokens, 3, |_, _, _| true).into_iter().filter(|(read, own)| read != own).count();
+            assert_eq!(stale == 0, tokens <= 2752, "{tokens} tokens: {stale} stale shared expert inputs under #596");
+        }
+        // A lone unit lands right after its send: every Spark layer reuses the router's pre-norm.
+        let reused = Cell::new(0);
+        shared_expert_inputs(1873, 3, |r, wave, layer| {
+            let ok = r.reusable(wave, layer);
+            reused.set(reused.get() + usize::from(ok));
+            ok
+        });
+        assert_eq!(reused.get(), 5);
     }
 }
