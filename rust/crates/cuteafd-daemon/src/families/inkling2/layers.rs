@@ -34,6 +34,11 @@ pub(crate) struct Kernels<'a> {
     sms: usize,
     pub(super) draft_head: Option<DraftProjections<'a>>,
     compact: Option<CompactProjections<'a>>,
+    /// The `*_live` twin of `quant`, bound only for bucketed decode ([`Kernels::bind_live`]).
+    quant_live: Option<cuteafd_ffi::programs::Program<'a>>,
+    /// This rank's step header while a bucketed section records or runs eagerly
+    /// ([`Kernels::section`]); `None` everywhere else, so every launch is the exact program.
+    live: std::cell::Cell<Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>>,
 }
 type TrellisGeometry = (usize, usize, usize, usize, &'static str);
 
@@ -173,17 +178,34 @@ impl<'a> Kernels<'a> {
             global_decode: Attention::load_rank_rows(programs, Kind::Global, Route::Decode, kv_format, head_parts, decode_cap)?, kv_format, swa_format, head_parts,
             add: programs.library().f32_add()?, narrow: programs.library().f32_bf16_narrow()?,
             copy: programs.library().v41_peer_copy()?, widen_add: programs.library().bf16_f32_add()?,
-            quant, compact: None, draft_head: None,
+            quant, compact: None, draft_head: None, quant_live: None, live: std::cell::Cell::new(None),
             sms: programs.library().sm_count()? as usize, producers, strided, replay,bms_writer })
     }
     fn producer(&self, op: Op) -> Result<&Producer<'a>> {
         self.producers.get(&op.rank_name(self.head_parts)?).context("Inkling producer not bound at startup")
     }
-    fn widen_zero(&self, owner: &impl UnitBuffers<'a>, src: Buffer, dst: Buffer, count: usize) -> Result<()> {
+    /// One producer launch: the exact program, or its `*_live` twin inside a bucketed section.
+    ///
+    /// # Safety
+    /// As [`Producer::launch`].
+    unsafe fn produce(&self, op: Op, buffers: &[Buffer], rows: usize, residual: Option<(usize, usize)>,
+        stream: *mut std::ffi::c_void) -> Result<()> {
+        let producer = self.producer(op)?;
+        // SAFETY: forwarded caller contract; the section header outlives every replay.
+        unsafe { match self.live_ptr() {
+            None => producer.launch(buffers, rows, residual, stream),
+            Some(live) => producer.launch_live(buffers, rows, residual, live, stream),
+        } }
+    }
+    fn widen_zero(&self, owner: &impl UnitBuffers<'a>, src: Buffer, dst: Buffer, rows: usize, width: usize) -> Result<()> {
         let stream = owner.stream();
+        let count = rows * width;
         // SAFETY: both routes use disjoint retained planes and the same +0 sum.
         unsafe {
-            if owner.decode_attention() {
+            if let Some(live) = self.live_ptr() {
+                ensure!(owner.decode_attention(), "Inkling bucketed widen outside the decode owner");
+                self.widen_add.launch_live(owner.buffer("decode_zero_bf16")?, src, dst, rows, width, live, stream.raw)
+            } else if owner.decode_attention() {
                 self.widen_add.launch(owner.buffer("decode_zero_bf16")?, src, dst, count, stream.raw)
             } else {
                 stream.device.library.cuda_zero_bytes_async(dst, count * 4, stream.raw)?;
@@ -192,11 +214,15 @@ impl<'a> Kernels<'a> {
         }
     }
 
-    fn copy_residual(&self, owner: &impl UnitBuffers<'a>, dst: Buffer, src: Buffer, bytes: usize) -> Result<()> {
+    fn copy_residual(&self, owner: &impl UnitBuffers<'a>, dst: Buffer, src: Buffer, rows: usize, row_bytes: usize) -> Result<()> {
         let stream = owner.stream();
+        let bytes = rows * row_bytes;
         // SAFETY: retained F32 arena slots and their source planes are disjoint.
         unsafe {
-            if owner.decode_attention() {
+            if let Some(live) = self.live_ptr() {
+                ensure!(owner.decode_attention(), "Inkling bucketed residual copy outside the decode owner");
+                self.copy.launch_rows_live(dst, src, row_bytes, rows, row_bytes, row_bytes, live, stream.raw)
+            } else if owner.decode_attention() {
                 self.copy.launch_rows(dst, src, bytes, 1, bytes, bytes, stream.raw)
             } else {
                 stream.device.library.copy_d2d_async(dst, src, bytes, stream.raw)
@@ -208,30 +234,37 @@ impl<'a> Kernels<'a> {
         value: bool, precision: Precision, rows: usize) -> Result<()> {
         // SAFETY: the family supplies disjoint admitted typed input/output views;
         // retained unit stream orders the producer and all consuming projections.
-        unsafe { self.producer(Op::Norm { value, precision })?.launch(&[input, weight, output],
+        unsafe { self.produce(Op::Norm { value, precision }, &[input, weight, output],
             rows, None, owner.stream().raw) }
     }
     pub fn convolution(&self, owner: &impl UnitBuffers<'a>, input: Buffer, weight: Buffer, dynamic: Buffer,
         output: Buffer, history: &str, width: usize, global: bool, rows: usize) -> Result<()> {
         if let Some((slot_stride, lag_stride, slots)) = owner.convolution_strides() {
             if let Some((replay, replay_stride)) = owner.convolution_replay(history)? {
+                let program = self.replay.get(&(width,global)).context("replay convolution not bound")?;
+                let buffers = [input,weight,dynamic,owner.buffer(history)?,owner.buffer("first")?,owner.buffer("conv_slots")?,output,replay];
                 // SAFETY: input persistence is fused into the producer; the
                 // retained verify owner covers every packed replay row.
-                return unsafe { self.replay.get(&(width,global)).context("replay convolution not bound")?.launch(
-                    [input,weight,dynamic,owner.buffer(history)?,owner.buffer("first")?,owner.buffer("conv_slots")?,output,replay],
-                    rows,slots,slot_stride,lag_stride,replay_stride,owner.stream().raw) };
+                return unsafe { match self.live_ptr() {
+                    None => program.launch(buffers,rows,slots,slot_stride,lag_stride,replay_stride,owner.stream().raw),
+                    Some(live) => program.launch_live(buffers,rows,slots,slot_stride,lag_stride,replay_stride,live,owner.stream().raw),
+                } };
             }
+            let program = self.strided.get(&(width, global)).context("strided convolution not bound")?;
+            let buffers = [input, weight, dynamic, owner.buffer(history)?, owner.buffer("first")?,
+                owner.buffer("conv_slots")?, output];
             // SAFETY: request-local metadata is validated by the unit, fields
             // are strided views of the one admitted contiguous FIR backing.
-            return unsafe { self.strided.get(&(width, global)).context("strided convolution not bound")?.launch(
-                [input, weight, dynamic, owner.buffer(history)?, owner.buffer("first")?,
-                    owner.buffer("conv_slots")?, output], rows, slots, slot_stride, lag_stride, owner.stream().raw) };
+            return unsafe { match self.live_ptr() {
+                None => program.launch(buffers, rows, slots, slot_stride, lag_stride, owner.stream().raw),
+                Some(live) => program.launch_live(buffers, rows, slots, slot_stride, lag_stride, live, owner.stream().raw),
+            } };
         }
         let history_geometry = None;
         // SAFETY: native F32 planes and BF16 taps are retained by unit/weights;
         // metadata addresses the unit's exclusive history and valid packed rows.
-        unsafe { self.producer(Op::Convolution { width, dynamic: global, precision: Precision::F32 })?
-            .launch(&[input, weight, dynamic, owner.buffer(history)?, owner.buffer("first")?,
+        unsafe { self.produce(Op::Convolution { width, dynamic: global, precision: Precision::F32 },
+            &[input, weight, dynamic, owner.buffer(history)?, owner.buffer("first")?,
                 owner.buffer("conv_slots")?, output], rows, history_geometry, owner.stream().raw) }
     }
     pub fn residual(&self, owner: &impl UnitBuffers<'a>, query: Buffer, addend: Buffer, output: Buffer,
@@ -241,7 +274,7 @@ impl<'a> Kernels<'a> {
             let output = slice(output, query_index*owner.layout().rows*4608*4, rows*4608*4)?;
             // SAFETY: one query writes one segment at the original plane pitch;
             // the source arena retains that pitch across packed members.
-            unsafe { self.producer(Op::Residual { queries: 1, addend: add })?.launch(&[
+            unsafe { self.produce(Op::Residual { queries: 1, addend: add }, &[
                 owner.buffer("residual_arena")?, addend, query, output], rows,
                 Some((owner.layout().rows, candidates)), owner.stream().raw)?; }
         }
@@ -249,7 +282,7 @@ impl<'a> Kernels<'a> {
     }
     pub fn route(&self, owner: &impl UnitBuffers<'a>, logits: Buffer, bias: Buffer, rows: usize) -> Result<()> {
         // SAFETY: native F32 logits/bias and output routes have admitted extents.
-        unsafe { self.producer(Op::Router)?.launch(&[logits, bias, owner.buffer("route_ids")?,
+        unsafe { self.produce(Op::Router, &[logits, bias, owner.buffer("route_ids")?,
             owner.buffer("route_weights")?], rows, None, owner.stream().raw) }
     }
     pub fn compact_inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>, prefix: &str) -> Result<()> {
@@ -289,8 +322,12 @@ impl<'a> Kernels<'a> {
             ProjectionWeight::Trellis(w) => {
                 let key = trellis_geometry(w.shape, w.side, w.bits, w.codebook);
                 ensure!(w.shape == [n, k], "Inkling trellis projection geometry differs from forward");
-                c.trellis.get(&key).context("Inkling trellis program missing")?.local(rows, input, w,
-                    c.trellis_scratch.as_ref().context("Inkling trellis scratch missing")?, output, stream.raw)
+                let projection = c.trellis.get(&key).context("Inkling trellis program missing")?;
+                let scratch = c.trellis_scratch.as_ref().context("Inkling trellis scratch missing")?;
+                match self.live.get() {
+                    None => projection.local(rows, input, w, scratch, output, stream.raw),
+                    header => projection.local_live(rows, input, w, scratch, output, header, stream.raw),
+                }
             }
             ProjectionWeight::Fp8(w) => {
                 ensure!(w.shape == [n, k], "Inkling FP8 projection geometry differs from forward");
@@ -298,8 +335,12 @@ impl<'a> Kernels<'a> {
                 let scratch = c.fp8_scratch.as_ref().context("Inkling FP8 scratch missing")?.buffer;
                 // SAFETY: this ordered stream exclusively reuses the admitted scratch;
                 // resident packed weights and checked input/output extents outlive the launch.
-                unsafe { programs.as_ref().context("Inkling FP8 projection program missing")?.launch(
-                    input.ptr, w.values.buffer.ptr, w.scales.buffer.ptr, output, scratch, rows, k, n, stream.raw)?; }
+                unsafe { match self.live_ptr() {
+                    None => programs.as_ref().context("Inkling FP8 projection program missing")?.launch(
+                        input.ptr, w.values.buffer.ptr, w.scales.buffer.ptr, output, scratch, rows, k, n, stream.raw)?,
+                    Some(live) => programs.as_ref().context("Inkling FP8 projection program missing")?.launch_live(
+                        input.ptr, w.values.buffer.ptr, w.scales.buffer.ptr, output, scratch, rows, k, n, live, stream.raw)?,
+                } }
                 Ok(())
             }
         }
@@ -316,6 +357,7 @@ impl<'a> Kernels<'a> {
 
     pub fn reduce_heads(&self, owner: &impl UnitBuffers<'a>, weight: ProjectionWeight<'_, '_>,
         remote: Buffer, rows: usize, hidden: usize) -> Result<Buffer> {
+        ensure!(self.live.get().is_none(), "Inkling head reduction runs outside bucketed sections at exact rows");
         let local = owner.buffer("projection_input")?;
         let sum = owner.buffer("mlp")?;
         let stream = owner.stream().raw;
@@ -339,8 +381,156 @@ impl<'a> Kernels<'a> {
             "Inkling projection exceeds admitted views");
         // SAFETY: checked BF16 input/weight extents and F32 destination; arena
         // and unit retain every pointer on the preloaded shared projection stream.
+        unsafe { match self.live_ptr() {
+            None => self.projections.launch_checked(input.ptr, weight.ptr, output, rows, k, n, owner.stream().raw)?,
+            Some(live) => self.projections.launch_live(input.ptr, weight.ptr, output, rows, k, n, live, owner.stream().raw)?,
+        } }
+        Ok(())
+    }
+
+    /// The exact ordered-K16 program at `rows`, even inside a bucketed section: only the
+    /// relative-bias projection ([`attend_heads`]) uses it. See its documented exception.
+    fn project_exact(&self, owner: &impl UnitBuffers<'a>, input: Buffer, weight: Buffer, output: Buffer,
+        rows: usize, k: usize, n: usize) -> Result<()> {
+        ensure!(input.bytes >= rows*k*2 && weight.bytes >= n*k*2 && output.bytes >= rows*n*4,
+            "Inkling projection exceeds admitted views");
+        // SAFETY: as `project`.
         unsafe { self.projections.launch_checked(input.ptr, weight.ptr, output, rows, k, n, owner.stream().raw)?; }
         Ok(())
+    }
+
+    /// F32 -> BF16 narrow of `rows` x `width` (the live twin inside a bucketed section).
+    fn narrow_rows(&self, owner: &impl UnitBuffers<'a>, src: Buffer, dst: Buffer, rows: usize, width: usize) -> Result<()> {
+        let stream = owner.stream().raw;
+        // SAFETY: the unit retains disjoint typed source and destination planes on its stream.
+        unsafe { match self.live_ptr() {
+            None => self.narrow.launch(src.ptr, dst.ptr, rows*width, stream),
+            Some(live) => self.narrow.launch_live(src.ptr, dst.ptr, rows, width, live, stream),
+        } }
+    }
+
+    /// F32 `a + b` over `rows` x `width` (the live twin inside a bucketed section).
+    fn add_rows(&self, owner: &impl UnitBuffers<'a>, a: Buffer, b: Buffer, output: Buffer, rows: usize, width: usize) -> Result<()> {
+        let stream = owner.stream().raw;
+        // SAFETY: the unit retains the three F32 planes on its stream; output is disjoint.
+        unsafe { match self.live_ptr() {
+            None => self.add.launch(a, b, output, rows*width, stream),
+            Some(live) => self.add.launch_live(a, b, output, rows, width, live, stream),
+        } }
+    }
+
+    /// The step header's `live_rows` word inside a bucketed section.
+    fn live_ptr(&self) -> Option<*const u32> { self.live.get().map(cuteafd_ffi::DecodeStepHeaderDeviceRef::live_rows_ptr) }
+
+    /// Run `body` (a graph section's recording or eager issue) with every launch on its
+    /// `*_live` twin bound by `header`; `None` keeps the exact programs. Restores the
+    /// previous state even when `body` fails.
+    pub(crate) fn section<R>(&self, header: Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>, body: impl FnOnce() -> R) -> R {
+        struct Restore<'c>(&'c std::cell::Cell<Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>>,
+            Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) { self.0.set(self.1); }
+        }
+        let _restore = Restore(&self.live, self.live.replace(header));
+        body()
+    }
+
+    /// Bind every family `*_live` twin a bucketed section launches (producers, FIR, decode
+    /// attention, the expert-input quantizer) and the BF16 projections' twins, on the
+    /// caller's current device. Fails closed naming every missing or malformed twin.
+    pub(crate) fn bind_live(&mut self, programs: &'a Programs<'a>) -> Result<()> {
+        let mut issues = Vec::new();
+        for op in super::live::section_ops(self.kv_format, self.swa_format) {
+            let name = op.rank_name(self.head_parts)?;
+            match self.producers.get_mut(&name) {
+                Some(producer) => if let Err(error) = producer.bind_live(programs) { issues.push(format!("{error:#}")); },
+                None => issues.push(format!("{name} is not bound")),
+            }
+        }
+        for program in self.strided.values_mut() {
+            if let Err(error) = program.bind_live(programs) { issues.push(format!("{error:#}")); }
+        }
+        for program in self.replay.values_mut() {
+            if let Err(error) = program.bind_live(programs) { issues.push(format!("{error:#}")); }
+        }
+        for attention in [&mut self.local_decode, &mut self.global_decode] {
+            if let Err(error) = attention.bind_live(programs) { issues.push(format!("{error:#}")); }
+        }
+        let quant = cuteafd_ffi::live_program_name(&self.quant.spec().name);
+        match programs.spec_optional(&quant) {
+            Ok(Some(spec)) => match cuteafd_ffi::validate_live_twin(self.quant.spec(), spec, &[]).and_then(|()|
+                programs.program(&quant, &["source_ptr", "values_ptr", "scale_rows_ptr", "scale_mma_ptr", cuteafd_ffi::LIVE_ROWS_POINTER])) {
+                Ok(program) => self.quant_live = Some(program),
+                Err(error) => issues.push(format!("{quant}: {error:#}")),
+            },
+            Ok(None) => issues.push(quant),
+            Err(error) => issues.push(format!("{quant}: {error:#}")),
+        }
+        let relative = cuteafd_ffi::live_program_name(&ProjectionOutput::F32.program_name(64, 1024));
+        issues.extend(self.projections.bind_live(programs).into_iter().filter(|issue| !issue.starts_with(&relative)));
+        ensure!(issues.is_empty(), "Inkling bucketed decode lacks zero-waste programs: {}", issues.join(", "));
+        Ok(())
+    }
+
+    /// Bind the compact (trellis / FP8) projections' `*_live` twins for `buckets` after
+    /// `bind_compact`; returns every twin a bucketed section would need and lacks. The
+    /// vocabulary head runs outside the sections at exact rows and needs none.
+    pub(crate) fn bind_compact_live(&mut self, programs: &'a Programs<'a>, target: &CoordinatorWeights,
+        buckets: &[usize]) -> Vec<String> {
+        use cuteafd_ffi::dense_trellis::TrellisRoute;
+        let Some(c) = self.compact.as_mut() else { return Vec::new() };
+        let mut issues = Vec::new();
+        for l in target.core.values().filter(|l| l.stem != HEAD) {
+            let key = trellis_geometry(l.shape, l.side, l.bits, l.codebook);
+            let Some(projection) = c.trellis.get_mut(&key) else {
+                issues.push(format!("{}: trellis projection not bound", l.stem));
+                continue;
+            };
+            // A TP2 input-sharded W_O writes its F32 core for the peer reduction.
+            let route = if l.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input { TrellisRoute::Core }
+                else { TrellisRoute::Local };
+            let missing = |projection: &Projection<'a>| buckets.iter()
+                .flat_map(|&rows| projection.missing_live(route, rows)).collect::<Vec<_>>();
+            if missing(projection).is_empty() { continue; }
+            projection.bind_live(programs, route, buckets, route == TrellisRoute::Local);
+            issues.extend(missing(projection));
+        }
+        if let Some(fp8) = c.fp8_decode.as_mut() {
+            let head = target.fp8.values().filter(|l| l.stem == HEAD).map(|l| {
+                let [n, k] = l.shape;
+                cuteafd_ffi::live_program_name(&cuteafd_ffi::native_attention::name_scheduled(k, n, 64, ProjectionOutput::F32,
+                    cuteafd_ffi::draft_projection::ProjectionSchedule::RowTiled))
+            }).collect::<Vec<_>>();
+            issues.extend(fp8.bind_live(programs).into_iter().filter(|issue| !head.iter().any(|h| issue.starts_with(h.as_str()))));
+        }
+        issues.sort();
+        issues.dedup();
+        issues
+    }
+
+    /// Row-count route edges a bucket may never straddle on this rank: the FP8 decode route,
+    /// the BF16 section projections' row tiles and the compact trellis routes. The
+    /// relative-bias projection runs its exact program at `rows * heads` and is exempt
+    /// (ordered-K16 keeps every row's bits on every tile; see [`attend_heads`]).
+    pub(crate) fn route_edges(&self, programs: &Programs<'a>, target: &CoordinatorWeights, max_rows: usize)
+        -> Result<Vec<crate::shared::decode_graph::ProjectionThreshold>> {
+        use crate::shared::decode_graph::ProjectionThreshold;
+        let mut edges = super::live::static_edges();
+        for (k, n) in super::live::section_projections(self.head_parts) {
+            let spec = programs.spec(&ProjectionOutput::F32.program_name(k, n))?;
+            edges.extend(super::live::tile_edges(spec, max_rows).into_iter()
+                .map(|skinny_rows| ProjectionThreshold { name: "Inkling BF16 projection tile", skinny_rows }));
+        }
+        if let Some(c) = &self.compact {
+            for l in target.core.values().filter(|l| l.stem != HEAD) {
+                let Some(projection) = c.trellis.get(&trellis_geometry(l.shape, l.side, l.bits, l.codebook)) else { continue };
+                let route = if l.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input {
+                    cuteafd_ffi::dense_trellis::TrellisRoute::Core } else { cuteafd_ffi::dense_trellis::TrellisRoute::Local };
+                edges.extend(projection.program.decode_route_thresholds(route, max_rows)?.into_iter()
+                    .map(|skinny_rows| ProjectionThreshold { name: "Inkling trellis route", skinny_rows }));
+            }
+        }
+        Ok(edges)
     }
 }
 
@@ -366,11 +556,20 @@ pub(crate) fn prepare_routes<'a>(kernels: &Kernels<'a>, owner: &impl UnitBuffers
     kernels.route(owner, owner.buffer("route_logits")?, target.operand(&format!("{prefix}.mlp.gate.bias"))?.buffer, rows)?;
     let wire = owner.buffer("expert_wire")?;
     let grid = (rows * (cfg.hidden/32).div_ceil(8)).div_ceil(8).min(kernels.sms*4).max(1);
+    let mut pointers = vec![owner.buffer("projection_input")?.ptr, wire.ptr,
+        wire.ptr.cast::<u8>().wrapping_add(cfg.hidden).cast(), wire.ptr];
+    let scalars = [cuteafd_ffi::programs::Scalar::I32(rows as i32), cuteafd_ffi::programs::Scalar::I32(grid as i32)];
     // SAFETY: wire holds payload and per-row UE8M0 bytes, source BF16 projection
     // input is retained; unused MMA pointer is valid and never dereferenced.
-    unsafe { kernels.quant.launch(&[owner.buffer("projection_input")?.ptr, wire.ptr,
-        wire.ptr.cast::<u8>().wrapping_add(cfg.hidden).cast(), wire.ptr],
-        &[cuteafd_ffi::programs::Scalar::I32(rows as i32), cuteafd_ffi::programs::Scalar::I32(grid as i32)], owner.stream().raw)?; }
+    // A bucketed section's twin also reads this rank's retained step header.
+    unsafe { match kernels.live_ptr() {
+        None => kernels.quant.launch(&pointers, &scalars, owner.stream().raw)?,
+        Some(live) => {
+            pointers.push(live.cast_mut().cast());
+            kernels.quant_live.as_ref().context("bucketed decode requires the bound inkling2_expert_input_quant_live")?
+                .launch(&pointers, &scalars, owner.stream().raw)?
+        }
+    } }
     Ok(())
 }
 
@@ -425,16 +624,22 @@ pub(crate) fn attend_heads<'a>(k: &Kernels<'a>, owner: &impl UnitBuffers<'a>, ta
         let scale = if key { b(source)? } else { weight(&format!("attn.{}_l2_clip.scale", if relative { "rel" } else { name }))? };
         // SAFETY: checked native producer geometry, admitted typed planes and
         // immutable scales are retained and stream-ordered until unit drain.
-        unsafe { k.producer(Op::Clip { relative, key, global: !local && !key, precision: Precision::F32 })?
-            .launch(&[b(source)?, scale, b("positions")?, b(output)?], rows, None, owner.stream().raw)?; }
+        unsafe { k.produce(Op::Clip { relative, key, global: !local && !key, precision: Precision::F32 },
+            &[b(source)?, scale, b("positions")?, b(output)?], rows, None, owner.stream().raw)?; }
     }
     k.norm(owner, b("conv_v")?, b("conv_v")?, b("v_norm")?, true, Precision::F32, rows)?;
     let l = owner.stream().device.library;
+    k.narrow_rows(owner, b("q_clipped")?, b("q_bf16")?, rows, q_width)?;
+    k.narrow_rows(owner, b("r_clipped")?, b("relative_source")?, rows, rel_width)?;
+    // Relative-bias exception (#650, not zero-waste): inside a bucketed section the pad
+    // copy below and the 64->1024 BF16 projection run their exact programs over all
+    // `rows * heads` bucket rows. Both are row-independent (a padded row only rewrites
+    // its own plane rows from stale sources) and Inkling's exact decode already runs them
+    // at every width bitwise-identically (ordered-K16), so a live row keeps its bits; the
+    // narrow into `relative` that attention reads is the live twin over `rows` x `heads*1024`.
     // SAFETY: retained unit owns disjoint source/destination planes. The padded
     // relative row starts zero and only its logical16 columns are overwritten.
     unsafe {
-        k.narrow.launch(b("q_clipped")?.ptr, b("q_bf16")?.ptr, rows*q_width, owner.stream().raw)?;
-        k.narrow.launch(b("r_clipped")?.ptr, b("relative_source")?.ptr, rows*rel_width, owner.stream().raw)?;
         if owner.decode_attention() {
             // Decode owns this plane for life; allocation zeroes the tail and nothing writes it.
             k.copy.launch_rows(b("relative_input")?, b("relative_source")?, 16*2, rows*heads, 64*2, 16*2, owner.stream().raw)?;
@@ -448,13 +653,13 @@ pub(crate) fn attend_heads<'a>(k: &Kernels<'a>, owner: &impl UnitBuffers<'a>, ta
     let mut first = 0;
     while first < rows*heads {
         let count = (rows*heads-first).min(4096);
-        k.project(owner, slice(b("relative_input")?, first*64*2, count*64*2)?,
+        k.project_exact(owner, slice(b("relative_input")?, first*64*2, count*64*2)?,
             weight("attn.rel_logits_proj.padded")?, slice(b("relative_f32")?, first*1024*4, count*1024*4)?,
             count, 64, 1024)?;
         first += count;
     }
-    // SAFETY: retained F32 relative biases narrow into the whole-unit BF16 plane.
-    unsafe { k.narrow.launch(b("relative_f32")?.ptr, b("relative")?.ptr, rows*heads*1024, owner.stream().raw)?; }
+    // Retained F32 relative biases narrow into the whole-unit BF16 plane.
+    k.narrow_rows(owner, b("relative_f32")?, b("relative")?, rows, heads*1024)?;
     attention_cache(k, owner, cfg, layer, rows)?;
     Ok(())
 }
@@ -464,14 +669,14 @@ pub(crate) fn project_heads<'a>(k: &Kernels<'a>, owner: &impl UnitBuffers<'a>, t
     cfg: &Inkling2Config, layer: usize, rows: usize) -> Result<()> {
     let q_width = cfg.heads / k.head_parts * cfg.head_dim;
     let b = |name: &str| owner.buffer(name);
-    k.widen_zero(owner, b("attended")?, b("q")?, rows*q_width)?;
+    k.widen_zero(owner, b("attended")?, b("q")?, rows, q_width)?;
     // SAFETY: q holds the local heads and is no longer read by attention;
     // it is safely reused as widened attention scratch on the same stream.
     unsafe {
-        k.producer(Op::Gate { situ: false, precision: Precision::F32 })?.launch(&[b("q")?, b("gate")?, b("gate")?,
+        k.produce(Op::Gate { situ: false, precision: Precision::F32 }, &[b("q")?, b("gate")?, b("gate")?,
             b("q_clipped")?], rows, None, owner.stream().raw)?;
-        k.narrow.launch(b("q_clipped")?.ptr, b("gated")?.ptr, rows*q_width, owner.stream().raw)?;
     }
+    k.narrow_rows(owner, b("q_clipped")?, b("gated")?, rows, q_width)?;
     let weight = output_weight(target, layer)?;
     if let ProjectionWeight::Trellis(w) = weight {
         if k.head_parts == 2 {
@@ -479,7 +684,10 @@ pub(crate) fn project_heads<'a>(k: &Kernels<'a>, owner: &impl UnitBuffers<'a>, t
                 "Inkling TP2 W_O requires an input-sharded trellis core");
             ensure!(w.shape == [cfg.hidden, q_width], "Inkling TP2 W_O geometry differs from forward");
             let (projection, scratch) = k.trellis_parts(owner.stream(), w)?;
-            return projection.core_into(rows, b("gated")?, w, scratch, b("branch")?, owner.stream().raw);
+            return match k.live.get() {
+                None => projection.core_into(rows, b("gated")?, w, scratch, b("branch")?, owner.stream().raw),
+                header => projection.core_into_live(rows, b("gated")?, w, scratch, b("branch")?, header, owner.stream().raw),
+            };
         }
     }
     k.project_target(owner, b("gated")?, weight, b("branch")?, rows, q_width, cfg.hidden)
@@ -519,7 +727,7 @@ fn attention_cache<'a>(k: &Kernels<'a>, owner: &impl UnitBuffers<'a>, cfg: &Inkl
     // its own scratch rows before attention consumes them on the same stream.
     if local || k.kv_format.bms_layout().is_none() {
         // SAFETY: as above; headerless K1 writer is never used for BMS.
-        unsafe { k.producer(Op::KvPack { precision: Precision::F32, format: if local { k.swa_format } else { k.kv_format } })?.launch(&[b("k_clipped")?, b("v_norm")?,
+        unsafe { k.produce(Op::KvPack { precision: Precision::F32, format: if local { k.swa_format } else { k.kv_format } }, &[b("k_clipped")?, b("v_norm")?,
             b("cache_slots")?, if local { b("kv_step")? } else { b("global_cache")? }], rows, None, owner.stream().raw)?; }
     }
     let decode=owner.decode_attention();
@@ -529,11 +737,18 @@ fn attention_cache<'a>(k: &Kernels<'a>, owner: &impl UnitBuffers<'a>, cfg: &Inkl
             members.len(), unit.layout.buffers["page_table"]/(cache.layout.sequences*4),
             cache.layout.ring_stride_records())
     } else { (rows.div_ceil(10), 1, owner.layout().buffers["page_table"]/4, 1088) };
+    // A bucketed decode section attends every bucket row as its own tile (padded tiles
+    // exit on the header): the captured `tiles` scalar is the bucket, never the live count.
+    let tiles = if k.live.get().is_some() { rows } else { tiles };
     let batch = Batch { rows, tiles, tile_rows: b("tile_rows")?, q: b("q_bf16")?, kv: if local { b("kv_step")? } else { b("global_cache")? },
         positions: b("positions")?, relative: b("relative")?, sinks: b("sinks")?, output: b("attended")?, scratch: b("attention_scratch")? };
     if local {
         let attention=if decode{&k.local_decode}else{&k.local};
-        attention.local(batch, Local { ring: b("ring")?, ring_stride_records, ring_slots: b("ring_slots")?, first: b("first")? }, owner.stream().raw)
+        let local = Local { ring: b("ring")?, ring_stride_records, ring_slots: b("ring_slots")?, first: b("first")? };
+        match k.live_ptr() {
+            None => attention.local(batch, local, owner.stream().raw),
+            Some(live) => attention.local_live(batch, local, live, owner.stream().raw),
+        }
     } else {
         let attention=if decode{&k.global_decode}else{&k.global};
         let cache_buffer=b("global_cache")?;
@@ -556,7 +771,10 @@ fn attention_cache<'a>(k: &Kernels<'a>, owner: &impl UnitBuffers<'a>, cfg: &Inkl
                 // stage plane and cache all live on the one ordered rank stream.
                 unsafe {writer.launch(args,rank.plan.staging,!decode,owner.stream().raw)}
             },||attention.global(batch,global,owner.stream().raw)))
-        } else {attention.global(batch,global,owner.stream().raw)}
+        } else { match k.live_ptr() {
+            None => attention.global(batch,global,owner.stream().raw),
+            Some(live) => attention.global_live(batch, global, live, owner.stream().raw),
+        } }
     }
 }
 
@@ -591,17 +809,15 @@ pub(crate) fn prepare_ffn_input<'a>(k: &Kernels<'a>, owner: &impl UnitBuffers<'a
         // First layer of a block: freeze its incoming partial as a completed
         // value, use attention alone as the next partial for the MLP query.
         k.copy_residual(owner, slice(arena, (site.attention_candidates-1)*stride, rows*cfg.hidden*4)?,
-            partial, rows*cfg.hidden*4)?;
+            partial, rows, cfg.hidden*4)?;
         k.copy_residual(owner, slice(arena, (site.mlp_candidates-1)*stride, rows*cfg.hidden*4)?,
-            b("attention")?, rows*cfg.hidden*4)?;
+            b("attention")?, rows, cfg.hidden*4)?;
     } else {
-        // SAFETY: add writes an independent branch; the following copy publishes
+        // Add writes an independent branch; the following copy publishes
         // the new partial candidate after its complete F32 sum.
-        unsafe {
-            k.add.launch(partial, b("attention")?, b("branch")?, rows*cfg.hidden, owner.stream().raw)?;
-        }
+        k.add_rows(owner, partial, b("attention")?, b("branch")?, rows, cfg.hidden)?;
         k.copy_residual(owner, slice(arena, (site.mlp_candidates-1)*stride, rows*cfg.hidden*4)?,
-            b("branch")?, rows*cfg.hidden*4)?;
+            b("branch")?, rows, cfg.hidden*4)?;
     }
     k.residual(owner, target.operand(&format!("model.llm.attn_res.mlp_queries.{index}"))?.buffer,
         partial, b("mixed")?, rows, 1, site.mlp_candidates, false)?;
@@ -622,15 +838,13 @@ pub(crate) fn join_experts<'a>(k: &Kernels<'a>, owner: &impl UnitBuffers<'a>, ta
     let arena = b("residual_arena")?;
     let stride = owner.layout().rows*cfg.hidden*4;
     let partial = b("partial")?;
-    k.widen_zero(owner, b("expert_output")?, b("mlp")?, rows*cfg.hidden)?;
+    k.widen_zero(owner, b("expert_output")?, b("mlp")?, rows, cfg.hidden)?;
     k.convolution(owner, b("mlp")?, target.operand(&format!("model.llm.layers.{index}.mlp_sconv.weight"))?.buffer,
         b("mlp")?, b("mixed")?, "mlp_conv_history", cfg.hidden, false, rows)?;
     let base = if site.starts_block { b("attention")? } else { b("branch")? };
-    // SAFETY: result is retained F32 partial; completed immutable candidates
+    // The result is the retained F32 partial; completed immutable candidates
     // are unchanged, and only the final mutable arena slot is refreshed.
-    unsafe {
-        k.add.launch(base, b("mixed")?, partial, rows*cfg.hidden, owner.stream().raw)?;
-    }
+    k.add_rows(owner, base, b("mixed")?, partial, rows, cfg.hidden)?;
     k.copy_residual(owner, slice(arena, (site.mlp_candidates-1)*stride, rows*cfg.hidden*4)?,
-        partial, rows*cfg.hidden*4)
+        partial, rows, cfg.hidden*4)
 }

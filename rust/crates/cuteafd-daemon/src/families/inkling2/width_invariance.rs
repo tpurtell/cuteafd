@@ -484,7 +484,8 @@ pub(crate) fn run(args:&mut GoldenArgs)->Result<()>{
         prefill:PrefillShape{rows:args.prefill_rows as u64,waves:args.prefill_waves},decode_rows:args.decode_rows,sequences:args.max_sequences as u64,
         context_tokens:0,pool_tokens:args.pool_tokens,kv_format:args.kv_format,swa_format:args.swa_format,drafter:Some(args.draft_kv_cache),
         onboard:args.rtx_expert_layers.resolve(cfg.layers),prefix:&args.prefix,
-        resident_weights:crate::shared::memory::budget::resident_weight_limit(),expert_usage:false,vision:&vision,decode_graphs:true})?;
+        resident_weights:crate::shared::memory::budget::resident_weight_limit(),expert_usage:false,vision:&vision,decode_graphs:true,
+        decode_graph_buckets:args.decode_graph_buckets})?;
     let kv_records = golden_kv_records(&execution);
     crate::shared::golden_kv::emit(&kv_records, cfg.unpadded_vocab_size)?;
     ensure!(inputs.prefix_mark_slots>0,"width oracle has no admitted target mark");

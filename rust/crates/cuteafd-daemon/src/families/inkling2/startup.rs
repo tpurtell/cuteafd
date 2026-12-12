@@ -32,6 +32,10 @@ pub(crate) struct Options<'a> {
     pub vision: &'a crate::shared::vision::still::Options,
     /// `--decode-graphs` (default on): off charges no graph reserve and never captures.
     pub decode_graphs: bool,
+    /// `--decode-graph-buckets` (#650): `on` binds the `*_live` twins before any module
+    /// loads and keys decode sections on zero-waste buckets, failing closed when it cannot;
+    /// `auto` stays exact-row until Inkling qualifies ([`super::live::QUALIFIED`]).
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
 }
 
 /// Prepared owner facts, not readiness. No target/cache/transport allocation
@@ -46,6 +50,8 @@ pub(crate) struct Prepared<'a> {
     /// Expert code belongs to the sampled baseline until its runtime binds.
     pub module_pins: Vec<cuteafd_ffi::fp8_moe::Fp8MoeModule>,
     pub exl3_modules: Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>,
+    /// Whether this launch bound the `*_live` twins (#650); the placed execution resolves it again.
+    pub bucketed: bool,
 }
 
 fn validate(options: &Options<'_>, cfg: &Inkling2Config) -> Result<()> {
@@ -134,6 +140,17 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     }).transpose()?;
     let devices = std::iter::once(options.device).chain(peers).collect::<Vec<_>>();
     let gpus = devices.len();
+    // #650: decide before any module loads, so the twins a bucketed launch binds are part of
+    // the sampled pre-weight code. Off and an unqualified auto probe nothing; on fails closed.
+    let bucketed = {
+        use crate::shared::decode_graph::DecodeGraphState;
+        let policies = (0..gpus).map(|rank| cuteafd_loader::serving_capacity::inkling2_graphs::policy(
+            rank, gpus, options.decode_graphs)).collect::<std::result::Result<Vec<_>, _>>()?;
+        let facts = super::live::facts(DecodeGraphState::effective(options.decode_graphs, policies),
+            options.kv_format, options.swa_format, gpus, options.decode_rows as usize)?;
+        super::live::decide(options.decode_graph_buckets, &facts, &super::live::static_edges(),
+            |facts| super::live::missing_live(facts, programs, library))?
+    };
     let bms_prototype=bms_layout.map(|layout|CandidateAdmission::small(cfg,gpus,layout,options.swa_format,
         bms_plan::shape(options.sequences,if options.context_tokens==0 {cfg.max_position as u64} else {options.context_tokens},
             options.decode_rows,options.prefill,0,1)?)).transpose()?;
@@ -164,10 +181,16 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
             ensure!(loaded==names.len(),"Inkling private BMS selected code not fully loaded before sample");
         } else {
             kernels.push(Kernels::bind_rank_formats(programs, options.kv_format, options.swa_format, gpus, options.decode_rows as usize)?);
+            if bucketed { kernels.last_mut().context("Inkling rank kernels absent")?.bind_live(programs)?; }
         }
         let names = &compact_programs[rank];
         let (loaded, _) = programs.load_matching(|name| names.contains(name))?;
         ensure!(loaded == names.len(), "Inkling compact pre-weight program inventory differs from manifest");
+        if bucketed {
+            // The compact projections' exported twins load with their exact programs; the
+            // placed execution binds the ones its sections launch and fails closed on gaps.
+            programs.load_matching(|name| name.strip_suffix("_live").is_some_and(|exact| names.contains(exact)))?;
+        }
         if options.drafter.is_some(){
             programs.load_matching(|name|cuteafd_loader::families::inkling2::selected_draft_program(name, recurrent)
                 || name.starts_with("draft_bf16_") || name == fir_commit)?;
@@ -246,8 +269,9 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
         cuteafd_bench::context::ResolvedSettings::placement(&admitted.placement).publish();
         cuteafd_bench::context::set_resolved("max-context-tokens", &admitted.solved.served_context().to_string());
         cuteafd_bench::context::set_resolved("decode-rows", &options.decode_rows.to_string());
+        cuteafd_bench::context::set_resolved("decode-graph-buckets", if bucketed { "on" } else { "off" });
     }
-    Ok((Prepared { kernels, encoding, eos, inputs, admitted, runtime, module_pins, exl3_modules },private))
+    Ok((Prepared { kernels, encoding, eos, inputs, admitted, runtime, module_pins, exl3_modules, bucketed },private))
 }
 
 /// Admitted grouped delivery entry, still not a public serving executor. The
@@ -308,7 +332,7 @@ pub(crate) fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<
     phase.log("inkling2 grouped weight delivery");
     cuteafd_bench::context::phase("Inkling grouped weight delivery");
     let phase = crate::shared::memory::load_timing::Split::start();
-    let Prepared { kernels, encoding, inputs, admitted, module_pins, exl3_modules, .. } = prepared;
+    let Prepared { kernels, encoding, inputs, admitted, module_pins, exl3_modules, bucketed, .. } = prepared;
     let device = Device { library, id: options.device };
     let stream = std::rc::Rc::new(Stream::new(device)?);
     let requests = super::owners::RequestOwners::rank(stream.clone(), &inputs, &admitted, 0)?;
@@ -419,13 +443,16 @@ pub(crate) fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<
     // graph controller starts from the same non-graph allocation baseline.
     use super::graphs::DecodeGraphs;
     use cuteafd_loader::serving_capacity::inkling2_graphs;
-    let attach = |rank, stream: &crate::shared::memory::device::Stream<'a>| {
-        let policy = inkling2_graphs::policy(rank, inputs.gpus, decode_graphs)?;
+    let policies = (0..inputs.gpus).map(|rank| inkling2_graphs::policy(rank, inputs.gpus, decode_graphs))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let attach = |rank: usize, stream: &crate::shared::memory::device::Stream<'a>| {
+        let policy = policies[rank];
         ensure!(inputs.graph_reserve[rank] == policy.bytes, "Inkling graph cache disagrees with admission");
         DecodeGraphs::new(stream, rank, policy)
     };
     execution.graphs = attach(0, &execution.requests.decode.stream)?;
     if let Some(peer) = &mut execution.peer { peer.graphs = attach(1, &peer.requests.decode.stream)?; }
+    if bucketed { execution.bind_buckets(programs, &inputs.targets, decode_graphs, &policies)?; }
     execution.enable_graph_cycles()?;
     // Runtime backends now retain the same code sampled before weights.
     drop(module_pins); drop(exl3_modules);

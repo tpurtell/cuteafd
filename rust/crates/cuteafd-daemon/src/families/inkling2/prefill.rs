@@ -149,10 +149,13 @@ impl<'a> PeerUnits<'_, 'a> {
     #[allow(clippy::too_many_arguments)]
     fn attention(&mut self, kernels: &Kernels<'a>, lead_graphs: Option<&mut DecodeGraphs<'a>>,
         lead: &super::owners::PackedLayerUnit<'_, 'a>, target: &TargetWeights<'_>,
-        cfg: &Inkling2Config, layer: usize, unit: &Unit, members: &[super::owners::PackedMember]) -> Result<()> {
+        cfg: &Inkling2Config, layer: usize, unit: &Unit, members: &[super::owners::PackedMember],
+        bucket: Option<usize>) -> Result<()> {
         use crate::shared::peer_split::DIRECT;
         let peer = &self.owners[unit.slot];
         let rows = unit.rows.len();
+        // Sections key on (and launch at) the bucket; pushes, waits and reductions keep `rows`.
+        let keyed = bucket.unwrap_or(rows);
         let count = rows * cfg.hidden;
         let bytes = count * 4;
         let mode = if lead.unit.replaying() { Mode::Verify } else { Mode::Decode };
@@ -172,33 +175,42 @@ impl<'a> PeerUnits<'_, 'a> {
                 destination_pitch: pitch as u64, source_pitch: pitch as u64,
             }])?;
         }
-        self.exchange.on(1, || peer.packed_metadata(layer, self.cache, members, &mut self.uploads[unit.slot]))?;
+        self.exchange.on(1, || peer.packed_metadata(layer, self.cache, members, bucket, &mut self.uploads[unit.slot]))?;
         self.exchange.wait(1, DIRECT)?;
         let peer_state = super::owners::PackedLayerUnit { unit: peer, cache: self.cache, layer, members,
             uploads: std::cell::RefCell::new(&mut self.uploads[unit.slot]) };
+        let (peer_header, lead_header) = (step_header(peer, bucket)?, step_header(lead.unit, bucket)?);
+        // A bucketed lead section reads its live rows of the exactly mixed input plane.
+        let input = if bucket.is_some() { cuteafd_ffi::CuteafdDeviceBuffer { bytes: keyed * cfg.hidden * 4, ..input } } else { input };
         // Both ranks consume rank-local KV and write an F32 output partial.
-        self.exchange.on(1, || {
-            graphs::local(self.graphs.as_deref_mut(), peer_state.stream(), layer, rows, Section::RankAttention, mode, || {
-                layers::attend_heads(self.kernels, &peer_state, self.target, cfg, layer, rows, dst)?;
-                layers::project_heads(self.kernels, &peer_state, self.target, cfg, layer, rows)
+        self.exchange.on(1, || self.kernels.section(peer_header, || {
+            graphs::local(self.graphs.as_deref_mut(), peer_state.stream(), layer, keyed, Section::RankAttention, mode, || {
+                layers::attend_heads(self.kernels, &peer_state, self.target, cfg, layer, keyed, dst)?;
+                layers::project_heads(self.kernels, &peer_state, self.target, cfg, layer, keyed)
             })
-        })?;
+        }))?;
         // Single BF16 wire (all phases): narrow F32 output partial once into dead `projection_input` (BF16).
         self.exchange.push_partial(1, 0, peer.buffer("branch")?, peer.buffer("projection_input")?, count)?;
-        graphs::local(lead_graphs.as_deref_mut(), lead.stream(), layer, rows, Section::RankAttention, mode, || {
-            layers::attend_heads(kernels, lead, target, cfg, layer, rows, input)?;
-            layers::project_heads(kernels, lead, target, cfg, layer, rows)
-        })?;
+        kernels.section(lead_header, || graphs::local(lead_graphs.as_deref_mut(), lead.stream(), layer, keyed, Section::RankAttention, mode, || {
+            layers::attend_heads(kernels, lead, target, cfg, layer, keyed, input)?;
+            layers::project_heads(kernels, lead, target, cfg, layer, keyed)
+        }))?;
         self.exchange.narrow_partial(0, lead.buffer("branch")?, lead.buffer("projection_input")?, count)?;
         self.exchange.wait(0, 0)?;
         let remote = cuteafd_ffi::CuteafdDeviceBuffer { ptr: self.exchange.recv(0, 0)?,
             bytes: count * 2, device_id: lead.stream().device.id, flags: 0 };
         let reduced = kernels.reduce_heads(lead, layers::output_weight(target, layer)?, remote, rows, cfg.hidden)?;
-        graphs::local(lead_graphs, lead.stream(), layer, rows, Section::AfterAttention, mode, || {
-            layers::finish_attention(kernels, lead, target, cfg, layer, rows, reduced)?;
-            layers::prepare_ffn_input(kernels, lead, target, cfg, layer, rows)
-        })
+        kernels.section(lead_header, || graphs::local(lead_graphs, lead.stream(), layer, keyed, Section::AfterAttention, mode, || {
+            layers::finish_attention(kernels, lead, target, cfg, layer, keyed, reduced)?;
+            layers::prepare_ffn_input(kernels, lead, target, cfg, layer, keyed)
+        }))
     }
+}
+
+/// A bucketed decode owner's step header (#650); `None` (exact rows) binds no twin.
+fn step_header(owner: &super::owners::UnitOwner<'_>, bucket: Option<usize>)
+    -> Result<Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>> {
+    bucket.map(|_| owner.step_header()).transpose()
 }
 
 pub(crate) struct Stateful<'s, 'a> {
@@ -251,24 +263,32 @@ impl Stateful<'_, '_> {
                     member.tokens, &placement.units, self.cache.layout.pool_pages)? })
         }).collect()
     }
+    /// The zero-waste bucket a bucketed decode unit keys and launches its sections at (#650).
+    fn bucket(&self, unit: &Unit) -> Option<usize> {
+        self.graphs.as_deref().and_then(|graphs| graphs.bucket(unit.rows.len()))
+    }
     fn prepare_routes(&mut self, layer: usize, unit: &Unit) -> Result<()> {
+        let bucket = self.bucket(unit);
         let owner = &self.owners[unit.slot];
-        let rows = unit.rows.len();
-        graphs::local(self.graphs.as_deref_mut(), &owner.stream, layer, rows, Section::Routes, Mode::Decode, || {
+        let rows = bucket.unwrap_or(unit.rows.len());
+        let kernels = self.kernels;
+        kernels.section(step_header(owner, bucket)?, || graphs::local(self.graphs.as_deref_mut(), &owner.stream, layer, rows, Section::Routes, Mode::Decode, || {
             layers::prepare_routes(self.kernels, owner, self.target, self.cfg, layer, rows)
-        })
+        }))
     }
     fn join(&mut self, layer: usize, unit: &Unit) -> Result<()> {
+        let bucket = self.bucket(unit);
         let owner = &self.owners[unit.slot];
         let members = self.packed_members(unit)?;
         let state = super::owners::PackedLayerUnit { unit: owner, cache: self.cache, layer, members: &members,
             uploads: std::cell::RefCell::new(&mut self.uploads[unit.slot]) };
         self.io.stage(layer,"experts",unit,owner)?;
-        let rows = unit.rows.len();
+        let rows = bucket.unwrap_or(unit.rows.len());
         let mode = if owner.replaying() { Mode::Verify } else { Mode::Decode };
-        graphs::local(self.graphs.as_deref_mut(), state.stream(), layer, rows, Section::ExpertFinish, mode, || {
+        let kernels = self.kernels;
+        kernels.section(step_header(owner, bucket)?, || graphs::local(self.graphs.as_deref_mut(), state.stream(), layer, rows, Section::ExpertFinish, mode, || {
             layers::join_experts(self.kernels, &state, self.target, self.cfg, layer, rows)
-        })?;
+        }))?;
         self.io.stage(layer,"exit",unit,owner)
     }
 }
@@ -298,8 +318,18 @@ impl PrefillHooks for Stateful<'_, '_> {
         if layer < self.onboarded { FfnRoute::Local } else { FfnRoute::Spark }
     }
     fn begin_unit(&mut self, unit: &Unit) -> Result<()> {
+        let bucket = self.bucket(unit);
         let owner=&self.owners[unit.slot];
         self.io.begin(unit,owner,&mut self.uploads[unit.slot])?;
+        if let Some(bucket) = bucket {
+            // Once per bucketed step, on each rank's decode stream before any section.
+            let (live, spec) = (unit.rows.len(), members(unit).iter().any(|member| member.rows.len() > 1));
+            owner.stream.device.run(|| owner.upload_step_header(live, bucket, spec, &mut self.uploads[unit.slot]))?;
+            if let Some(peer) = &mut self.peer {
+                let owner = &peer.owners[unit.slot];
+                peer.exchange.on(1, || owner.upload_step_header(live, bucket, spec, &mut peer.uploads[unit.slot]))?;
+            }
+        }
         if let Some(schedule)=&self.bms_schedule {
             let packed=self.packed_members(unit)?;
             let source=members(unit);
@@ -325,17 +355,19 @@ impl PrefillHooks for Stateful<'_, '_> {
         self.io.tap(layer,unit,owner)?;
         self.io.stage(layer,"entry",unit,owner)?;
         let members = self.packed_members(unit)?;
-        owner.packed_metadata(layer, self.cache, &members, &mut self.uploads[unit.slot])?;
+        let bucket = self.bucket(unit);
+        owner.packed_metadata(layer, self.cache, &members, bucket, &mut self.uploads[unit.slot])?;
         let state = super::owners::PackedLayerUnit { unit: owner, cache: self.cache, layer, members: &members,
             uploads: std::cell::RefCell::new(&mut self.uploads[unit.slot]) };
         if let Some(peer) = &mut self.peer {
-            peer.attention(self.kernels, self.graphs.as_deref_mut(), &state, self.target, self.cfg, layer, unit, &members)?;
+            peer.attention(self.kernels, self.graphs.as_deref_mut(), &state, self.target, self.cfg, layer, unit, &members, bucket)?;
         } else {
-            let rows = unit.rows.len();
+            let rows = bucket.unwrap_or(unit.rows.len());
             let mode = if owner.replaying() { Mode::Verify } else { Mode::Decode };
-            graphs::local(self.graphs.as_deref_mut(), state.stream(), layer, rows, Section::WholeAttention, mode, || {
+            let kernels = self.kernels;
+            kernels.section(step_header(owner, bucket)?, || graphs::local(self.graphs.as_deref_mut(), state.stream(), layer, rows, Section::WholeAttention, mode, || {
                 layers::begin_layer(self.kernels, &state, self.target, self.cfg, layer, rows)
-            })?;
+            }))?;
         }
         self.io.stage(layer,"attention",unit,owner)
     }

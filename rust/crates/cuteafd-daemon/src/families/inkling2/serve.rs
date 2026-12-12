@@ -9,6 +9,12 @@ pub(crate) struct ServeArgs {
     /// Bounded rank-local decode/verify graph replay; prefill and peer exchanges stay eager.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
+    /// Zero-waste `*d_live_rows` decode graph buckets (#650): `on` binds the `*_live` twins
+    /// and keys decode/verify sections on the shared ladder, failing closed when it cannot
+    /// (BMS or i8 global KV, integer SWA, `DECODE_ROWS` above 64, missing twins); `auto`
+    /// keeps exact-row graphs until Inkling qualifies; `off` keeps exact-row graphs.
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     #[command(flatten)] pub vision: crate::shared::vision::still::Options,
     #[command(flatten)] pub attention: crate::cli::CoreViewArgs,
     #[arg(long)] pub snapshot: PathBuf,
@@ -114,7 +120,8 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                     sequences: worker_args.max_sequences as u64, context_tokens: worker_args.max_context.unwrap_or(0) as u64,
                     pool_tokens: worker_args.pool_tokens, kv_format: worker_args.kv_format, swa_format: worker_args.swa_format, drafter:worker_args.dspark.then_some(worker_args.draft_kv_cache), onboard: worker_args.rtx_expert_layers.resolve(cfg.layers),
                     prefix: &worker_args.prefix, resident_weights: crate::shared::memory::budget::resident_weight_limit(),
-                    expert_usage: false, vision: &worker_args.vision, decode_graphs: worker_args.decode_graphs })?;
+                    expert_usage: false, vision: &worker_args.vision, decode_graphs: worker_args.decode_graphs,
+                    decode_graph_buckets: worker_args.decode_graph_buckets })?;
             let context = usize::try_from(admitted.solved.served_context())?;
             let family = super::cache::InklingPrefix::for_execution(&execution);
             let host = (inputs.host_prefix.quota_bytes > 0).then(|| {
@@ -196,9 +203,17 @@ mod tests {
             cuteafd_bench::context::ResolvedSettings::default()
                 .value("max-context-tokens", 262144).value("pool-tokens", 2097152)
                 .value("rtx-expert-layers", 0).value("prefill-rows", prefill.unit_rows)
-                .value("prefill-waves", prefill.waves).value("decode-rows", 64).publish();
+                .value("prefill-waves", prefill.waves).value("decode-rows", 64)
+                .value("decode-graph-buckets", "off").publish();
             Ok(())
         })?;
+        // #650: `auto` is the default; the launcher forwards an explicit mode verbatim.
+        assert_eq!(args.decode_graph_buckets, crate::shared::decode_graph::DecodeGraphBuckets::Auto);
+        let mut bucketed = argv.to_vec();
+        bucketed.extend(["--decode-graph-buckets", "on"]);
+        let crate::cli::Commands::ServeInkling2(bucketed) = crate::cli::Cli::try_parse_from(bucketed)?.command
+            else { anyhow::bail!("Inkling command not parsed") };
+        assert_eq!(bucketed.decode_graph_buckets, crate::shared::decode_graph::DecodeGraphBuckets::On);
         let mut wide = argv.to_vec();
         wide.extend(["--decode-rows", "128"]);
         let crate::cli::Commands::ServeInkling2(wide) = crate::cli::Cli::try_parse_from(wide)?.command

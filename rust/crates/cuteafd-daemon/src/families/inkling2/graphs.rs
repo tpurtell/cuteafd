@@ -37,6 +37,8 @@ pub(super) struct DecodeGraphs<'a> {
     unsupported: HashSet<Key>,
     rank: usize,
     device: i32,
+    /// The decode capacity when sections key on zero-waste buckets (#650); `None` keys exact rows.
+    buckets: Option<usize>,
 }
 
 impl<'a> DecodeGraphs<'a> {
@@ -53,7 +55,21 @@ impl<'a> DecodeGraphs<'a> {
         })?;
         device::set_reserve_policy(device, policy)?;
         Ok(Some(Self { bank, first_touched: HashSet::new(), first_touch_pending: false,
-            unsupported: HashSet::new(), rank, device }))
+            unsupported: HashSet::new(), rank, device, buckets: None }))
+    }
+
+    /// Key every later section on the zero-waste ladder up to `decode_rows`; called once,
+    /// before the first decode step, after the twins are bound on this rank.
+    pub(super) fn bucket_on(&mut self, decode_rows: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(self.bank.count(|_| true) == 0 && self.first_touched.is_empty(),
+            "Inkling graph buckets must be chosen before the first section");
+        self.buckets = Some(decode_rows);
+        Ok(())
+    }
+
+    /// The bucket a step of `live` rows records and replays at, when sections are bucketed.
+    pub(super) fn bucket(&self, live: usize) -> Option<usize> {
+        self.buckets.map(|decode_rows| crate::shared::decode_graph::zero_waste_row_bucket(live, decode_rows))
     }
 
     pub(super) fn cycle(&mut self, cycle: Cycle) { self.bank.cache_cycle(cycle); }
@@ -65,7 +81,9 @@ impl<'a> DecodeGraphs<'a> {
         visit(self.device, "inkling2.section", false, &mut self.bank)
     }
 
+    /// Executables retained for steps of `rows` live rows (their bucket when bucketed).
     pub(super) fn retained(&self, rows: usize, mode: Mode) -> usize {
+        let rows = self.bucket(rows).unwrap_or(rows);
         self.bank.count(|key| key.rows == rows && key.mode == mode)
     }
 

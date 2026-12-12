@@ -173,8 +173,9 @@ impl<'a> UnitOwner<'a> {
             Ok(())
         })
     }
+    /// `bucket` pads a bucketed decode step's rows `live..bucket` ([`pad_bucket`]); `None` is exact.
     pub fn packed_metadata(&self, layer: usize, cache: &super::cache::CacheBank<'a>, members: &[PackedMember],
-        uploads: &mut crate::shared::token_table::RetainedUploads<'a>) -> Result<()> {
+        bucket: Option<usize>, uploads: &mut crate::shared::token_table::RetainedUploads<'a>) -> Result<()> {
         ensure!(cache.layout.ring_sequence_bytes % cache.layout.ring_record_bytes() == 0,
             "Inkling sequence bank must have an integral record stride");
         ensure!(members.len() <= cache.layout.sequences
@@ -200,6 +201,12 @@ impl<'a> UnitOwner<'a> {
             first.extend(std::iter::repeat_n(member.rows.start as i32, member.rows.len()));
         }
         ensure!(rows <= self.layout.rows && layer < cache.layout.layers.len(), "Inkling packed metadata extent differs");
+        let mut tables = Vec::new();
+        if let Some(bucket) = bucket {
+            ensure!(self.decode_attention && (rows..=self.layout.rows).contains(&bucket),
+                "Inkling bucket padding applies only to a decode step within its owner");
+            tables = pad_bucket(rows, bucket, &mut positions, [&mut local, &mut global, &mut ring], &mut conv, &mut first)?;
+        }
         for (name, values) in [("positions", positions), ("cache_slots", local), ("global_slots", global),
             ("ring_slots", ring), ("conv_slots", conv)] {
             let bytes = values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>();
@@ -211,10 +218,13 @@ impl<'a> UnitOwner<'a> {
         // SAFETY: same whole-unit metadata source lifetime.
         unsafe { uploads.upload(self.buffer("first")?, &bytes, self.stream.raw)?; }
         let step = if self.decode_attention {1}else{10};
-        let tiles = members.iter().flat_map(|member| member.rows.clone().step_by(step))
+        let mut tiles = members.iter().flat_map(|member| member.rows.clone().step_by(step))
             .map(|row| row as i32).collect::<Vec<_>>();
-        let indices = members.iter().enumerate().flat_map(|(table, member)|
+        let mut indices = members.iter().enumerate().flat_map(|(table, member)|
             std::iter::repeat_n(table as i32, member.rows.len())).collect::<Vec<_>>();
+        // Padded decode tiles are one row each and select table 0 (their attention exits first).
+        tiles.extend(tables.iter().map(|&row| row as i32));
+        indices.extend(tables.iter().map(|_| 0));
         let width = self.layout.buffers["page_table"] / (cache.layout.sequences*4);
         let mut pages = vec![0i32; members.len()*width];
         for (table, member) in members.iter().enumerate() {
@@ -230,6 +240,25 @@ impl<'a> UnitOwner<'a> {
         }
         Ok(())
     }
+    /// This decode owner's admitted 16-byte step header (`step_header`, #650).
+    pub fn step_header(&self) -> Result<cuteafd_ffi::DecodeStepHeaderDeviceRef> {
+        ensure!(self.decode_attention, "Inkling step header belongs to the decode owner");
+        cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(self.buffer("step_header")?)
+    }
+
+    /// Upload one bucketed step's header (`live` of `bucket` rows) on this owner's stream,
+    /// with the step's other retained metadata, before any section reads it.
+    pub fn upload_step_header(&self, live: usize, bucket: usize, spec: bool,
+        uploads: &mut crate::shared::token_table::RetainedUploads<'a>) -> Result<cuteafd_ffi::DecodeStepHeaderDeviceRef> {
+        ensure!(bucket <= self.layout.rows, "Inkling step header bucket exceeds the decode owner");
+        let header = self.step_header()?;
+        let bytes = cuteafd_ffi::DecodeStepHeader::new(live, bucket, spec)?;
+        // SAFETY: the retained upload owner fences its immutable source through every
+        // section of this step; the header is this owner's admitted decode plane.
+        unsafe { uploads.upload(header.buffer(), bytes.as_bytes(), self.stream.raw)?; }
+        Ok(header)
+    }
+
     /// Caller admits each named physical request and its allocation tail first.
     pub fn new(stream: Rc<Stream<'a>>, layout: UnitLayout) -> Result<Self> {
         ensure!(layout.kv_format.bms_layout().is_none(),"inkling2 BMS requires private candidate unit constructor");
@@ -446,6 +475,26 @@ impl<'a> RequestOwners<'a> {
     }
 }
 
+/// Pad a bucketed decode step's packed metadata from `rows` live rows to `bucket`: position 0
+/// (valid in every RoPE/clip window), every KV / ring slot -1 (writers skip negative slots),
+/// conv slot 0 (a valid sequence; the FIR twins exit before reading it) and each padded row
+/// its own segment start. Returns the padded row indices for the per-row tile and table planes.
+fn pad_bucket(rows: usize, bucket: usize, positions: &mut Vec<i64>, slots: [&mut Vec<i64>; 3],
+    conv: &mut Vec<i64>, first: &mut Vec<i32>) -> Result<Vec<usize>> {
+    ensure!(rows > 0 && bucket >= rows, "Inkling bucket {bucket} is narrower than {rows} live rows");
+    ensure!(positions.len() == rows && conv.len() == rows && first.len() == rows
+        && slots.iter().all(|plane| plane.len() == rows), "Inkling packed metadata planes differ from live rows");
+    let padded = (rows..bucket).collect::<Vec<_>>();
+    for &row in &padded {
+        let mask = crate::shared::decode_graph::masked_row(row);
+        positions.push(0);
+        conv.push(0);
+        first.push(mask.seq_first);
+    }
+    for plane in slots { plane.extend(padded.iter().map(|&row| crate::shared::decode_graph::masked_row(row).kv_slot)); }
+    Ok(padded)
+}
+
 impl<'a> UnitBuffers<'a> for UnitOwner<'a> {
     fn stream(&self) -> &Stream<'a> { &self.stream }
     fn layout(&self) -> &UnitLayout { &self.layout }
@@ -458,6 +507,24 @@ impl Drop for UnitOwner<'_> {
 #[cfg(test)]
 mod packed_tests {
     use super::*;
+
+    /// #650: padded rows sit at position 0, write no KV / ring slot, start their own FIR
+    /// segment on a valid conv slot, and tile and table themselves one row each.
+    #[test]
+    fn bucket_padding_masks_rows_live_to_bucket() -> Result<()> {
+        let (mut positions, mut conv, mut first) = (vec![7, 8, 3], vec![2, 2, 5], vec![0, 0, 2]);
+        let (mut local, mut global, mut ring) = (vec![10, 11, 12], vec![20, 21, 22], vec![1, 2, 3]);
+        let padded = pad_bucket(3, 6, &mut positions, [&mut local, &mut global, &mut ring], &mut conv, &mut first)?;
+        assert_eq!(padded, [3, 4, 5]);
+        assert_eq!(positions, [7, 8, 3, 0, 0, 0]);
+        assert_eq!((local, global, ring), (vec![10, 11, 12, -1, -1, -1], vec![20, 21, 22, -1, -1, -1], vec![1, 2, 3, -1, -1, -1]));
+        assert_eq!(conv, [2, 2, 5, 0, 0, 0]);
+        assert_eq!(first, [0, 0, 2, 3, 4, 5]);
+        let (mut p, mut c, mut f, mut a, mut b, mut r) = (vec![1], vec![0], vec![0], vec![4], vec![4], vec![4]);
+        assert!(pad_bucket(1, 1, &mut p, [&mut a, &mut b, &mut r], &mut c, &mut f)?.is_empty() && p == [1]);
+        assert!(pad_bucket(2, 1, &mut p, [&mut a, &mut b, &mut r], &mut c, &mut f).is_err());
+        Ok(())
+    }
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
     use cuteafd_loader::families::inkling2::{execution::{CacheLayout, UnitMetadata}, Inkling2Config};
 
@@ -480,7 +547,7 @@ mod packed_tests {
             PackedMember { sequence: 1, rows: 0..1, metadata: UnitMetadata::new(&cfg, 63..64, &[2], 4)? },
             PackedMember { sequence: 0, rows: 1..4, metadata: UnitMetadata::new(&cfg, 65..68, &[0, 3], 4)? },
         ];
-        unit.packed_metadata(1, &cache, &members, &mut uploads)?;
+        unit.packed_metadata(1, &cache, &members, None, &mut uploads)?;
         stream.drain()?;
         let values = |name: &str| -> Result<Vec<i64>> {
             let buffer = unit.buffer(name)?;
@@ -510,7 +577,7 @@ mod packed_tests {
         assert_eq!(packed.buffer("cache_slots")?.ptr, unit.buffer("global_slots")?.ptr);
         drop(packed);
         unit.decode_attention=true;
-        unit.packed_metadata(1,&cache,&members,&mut uploads)?;stream.drain()?;
+        unit.packed_metadata(1,&cache,&members,None,&mut uploads)?;stream.drain()?;
         let mut tiles=vec![0;16];library.copy_d2h_quiescent(&mut tiles,unit.buffer("tile_rows")?)?;
         assert_eq!(tiles.chunks_exact(4).map(|bytes|i32::from_le_bytes(bytes.try_into().unwrap())).collect::<Vec<_>>(),[0,1,2,3]);
         let packed=PackedLayerUnit{unit:&unit,cache:&cache,layer:1,members:&members,uploads:std::cell::RefCell::new(&mut uploads)};

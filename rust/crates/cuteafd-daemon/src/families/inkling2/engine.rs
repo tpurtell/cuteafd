@@ -197,6 +197,39 @@ impl<'a> Execution<'a> {
         if let Some(graphs) = &mut self.graphs { f(graphs); }
         if let Some(graphs) = self.peer.as_mut().and_then(|peer| peer.graphs.as_mut()) { f(graphs); }
     }
+    /// Resolve a bound `--decode-graph-buckets on` on the placed execution (#650) once its
+    /// graph banks attached: bind every rank's compact (trellis / FP8) twins, check every
+    /// route edge on the ladder, then key both banks on zero-waste buckets. Fails closed on
+    /// anything a bucketed section would lack, as the startup decision does.
+    pub(super) fn bind_buckets(&mut self, programs: &'a cuteafd_ffi::programs::Programs<'a>,
+        targets: &[cuteafd_loader::families::inkling2::weight_layout::CoordinatorWeights],
+        decode_graphs: bool, policies: &[cuteafd_loader::placement::graph_reserve::Resolved]) -> Result<()> {
+        use crate::shared::decode_graph::{effective_zero_waste_row_buckets, DecodeGraphBuckets, DecodeGraphState};
+        let decode_rows = self.requests.decode.layout.rows;
+        let layout = &self.requests.decode.layout;
+        let ladder = effective_zero_waste_row_buckets(decode_rows);
+        let facts = super::live::facts(DecodeGraphState::effective(decode_graphs, policies.iter().copied()),
+            layout.kv_format, layout.swa_format, layout.head_parts, decode_rows)?;
+        ensure!(targets.len() == 1 + usize::from(self.peer.is_some()), "Inkling bucket ranks differ from targets");
+        let device = self.requests.decode.stream.device;
+        let mut compact = device.run(|| Ok(self.kernels.bind_compact_live(programs, &targets[0], &ladder)))?;
+        let mut edges = self.kernels.route_edges(programs, &targets[0], decode_rows)?;
+        if let Some(peer) = &mut self.peer {
+            compact.extend(peer.requests.decode.stream.device.run(||
+                Ok(peer.kernels.bind_compact_live(programs, &targets[1], &ladder)))?);
+            edges.extend(peer.kernels.route_edges(programs, &targets[1], decode_rows)?);
+        }
+        let active = super::live::decide(DecodeGraphBuckets::On, &facts, &edges, |facts| {
+            let mut missing = super::live::missing_live(facts, programs, device.library);
+            missing.extend(compact);
+            missing
+        })?;
+        ensure!(active, "Inkling decode graph buckets did not resolve on after startup bound them");
+        for graphs in std::iter::once(self.graphs.as_mut()).chain(self.peer.as_mut().map(|peer| peer.graphs.as_mut())) {
+            graphs.context("Inkling bucketed decode requires every rank's graph bank")?.bucket_on(decode_rows)?;
+        }
+        Ok(())
+    }
     pub(super) fn enable_graph_cycles(&mut self) -> Result<()> {
         if self.graphs.is_some() {
             let streams = self.request_ranks().map(|r| (r.decode.stream.device.id, r.decode.stream.raw)).collect::<Vec<_>>();

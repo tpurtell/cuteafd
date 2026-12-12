@@ -42,6 +42,9 @@ pub(crate) struct GoldenArgs {
     /// Run a 16-sequence x 8-token (128-row) graphed verify, fidelity and FIR commit oracle.
     #[arg(long, requires="width_invariance")] pub wide_batch: bool,
     #[arg(long, default_value_t=64)] pub decode_rows: u32,
+    /// Width-oracle decode graph keys (#650 qualification): `on` replays bucketed sections.
+    #[arg(long, requires="width_invariance", value_enum, default_value_t=crate::shared::decode_graph::DecodeGraphBuckets::Off)]
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     #[arg(long, default_value_t=64)] pub prefill: usize,
     #[arg(long, value_delimiter=',')] pub peers: Vec<std::net::SocketAddr>,
     #[arg(long, default_value="auto")] pub rtx_expert_layers: cuteafd_loader::placement::OnboardSetting,
