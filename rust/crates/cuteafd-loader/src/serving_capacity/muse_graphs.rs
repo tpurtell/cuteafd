@@ -71,9 +71,22 @@ const CENSUS: &[((usize, usize), usize, crate::placement::graph_reserve::Working
 /// Bucketed decode graphs (`DECODE_GRAPH_BUCKETS=auto|on` resolving on, #649):
 /// every section of a non-onboarded layer captures one graph per ladder rung
 /// (`[1, 4, 8, 16, 32, 48, 64]`) instead of one per exact row count, so the
-/// working set is the rung inventory. Layouts without a bucketed census charge
-/// the exact-row figure, an upper bound.
-const BUCKET_CENSUS: &[((usize, usize), usize, crate::placement::graph_reserve::WorkingSet)] = &[];
+/// working set is the rung inventory plus the exact-row head (and onboarded
+/// expert) keys. Measured on the K4-MC original cards with DFlash2 (#649
+/// claude-muse649-step1b/step2, `baseline`+fidelity+lossless C5 and a C1-C16
+/// sweep, two passes, zero evictions), W1 the resident high-water:
+/// - 1 RTX + 4 Sparks, onboard 0: W1 121 MiB (exact rows: 1,020 MiB live), largest graph 2 MiB.
+/// - 2 RTX + 6 Sparks, onboard 9: W1 200/207 MiB (exact rows: 1,038/1,044 MiB live under
+///   the envelope), largest graph 1 MiB.
+/// Layouts without a bucketed census charge the exact-row figure, an upper bound.
+const BUCKET_CENSUS: &[((usize, usize), usize, crate::placement::graph_reserve::WorkingSet)] = {
+    use crate::placement::graph_reserve::WorkingSet;
+    &[
+        ((1, 0), 0, WorkingSet { w1: 121 << 20, step_growth: 2 << 20, capture_growth: 2 << 20 }),
+        ((2, 9), 0, WorkingSet { w1: 200 << 20, step_growth: 1 << 20, capture_growth: 1 << 20 }),
+        ((2, 9), 1, WorkingSet { w1: 207 << 20, step_growth: 1 << 20, capture_growth: 1 << 20 }),
+    ]
+};
 
 /// Widest Muse decode-row cap whose bucket ladder is qualified: the section
 /// programs' live twins, the native FP8 decode stage and the non-fused trellis
@@ -160,6 +173,14 @@ mod tests {
                 }
             }
             assert_eq!(policy(1, 2, 0, true, false).unwrap().bytes, 1_559_061_760);
+            // Bucketed census (#649): the measured rung inventory, far below the exact rows.
+            for (ranks, onboard, rank) in [(1, 0, 0), (2, 9, 0), (2, 9, 1)] {
+                let bucketed = policy(ranks, onboard, rank, true, true).unwrap();
+                let exact = policy(ranks, onboard, rank, true, false).unwrap();
+                assert!(bucketed.bytes < exact.bytes / 2 && bucketed.bytes > 200 << 20, "{ranks}/{onboard}/{rank}");
+            }
+            // Without a bucketed census the exact figure is charged.
+            assert_eq!(policy(2, 0, 0, true, true).unwrap().bytes, policy(2, 0, 0, true, false).unwrap().bytes);
             // Census layouts charge their measured working set before any trace base.
             for (ranks, onboard, rank, soft, hard) in [(1, 0, 0, 1232, 1268), (2, 0, 0, 1138, 1170), (2, 0, 1, 1140, 1172)] {
                 let charged = policy(ranks, onboard, rank, true, false).unwrap();
