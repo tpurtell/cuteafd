@@ -328,6 +328,52 @@
    ]
   ],
   [
+   "exl3/exl3-qwen4moe-k45",
+   "package_exl3_aot.py",
+   [
+    "--geometry",
+    "qwen4moe",
+    "--bits",
+    "4,5",
+    "--capacities",
+    "1,16,80,128,256,1024,2048,2752,4096",
+    "--role",
+    "coordinator"
+   ]
+  ],
+  [
+   "exl3/exl3-qwen4moe-k45-mul1",
+   "package_exl3_aot.py",
+   [
+    "--geometry",
+    "qwen4moe",
+    "--bits",
+    "4,5",
+    "--capacities",
+    "1,16,80,128,256,1024,2048,2752,4096",
+    "--role",
+    "coordinator",
+    "--codebook",
+    "mul1"
+   ]
+  ],
+  [
+   "exl3/exl3-qwen4moe-k46-fitq",
+   "package_exl3_aot.py",
+   [
+    "--geometry",
+    "qwen4moe",
+    "--bits",
+    "4,6",
+    "--capacities",
+    "1,16,80,128,256,1024,2048,2752,4096",
+    "--role",
+    "coordinator",
+    "--codebook",
+    "fitq"
+   ]
+  ],
+  [
    "exl3/exl3-step5-k46",
    "package_exl3_aot.py",
    [

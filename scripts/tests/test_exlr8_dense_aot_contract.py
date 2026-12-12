@@ -948,12 +948,42 @@ def test_routed_fitq_markers_select_the_glm_flash_k46_fitq_package(tmp_path, mon
     for key in ('CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES', 'CUTEAFD_WIP_EXPERT_FAMILIES'):
         families = set(flash[key].split(';'))
         assert 'glmf:exl3-k46-fitq' in families and not {'glmf:exl3-k34', 'glmf:exl3-k34-mul1'} & families
-    with pytest.raises(ValueError, match='GLM 5.3 Flash only'):
+    with pytest.raises(ValueError, match='GLM 5.3 Flash and Qwen4 MoE only'):
         scopes('glm5', 'test/GLM-5.3-FITQ', fitq)
     with pytest.raises(ValueError, match=r'mixed routed EXL3 codebooks \(\.mul1 and \.fitq\)'):
         scopes('glm5_flash', 'test/GLM-5.3-Flash-mixed', {**fitq, 'model.layers.1.mlp.experts.1.up_proj.mul1': 's1.safetensors'})
     with pytest.raises(ValueError, match=r'no routed \.mcg, \.mul1 or \.fitq markers'):
         scopes('glm5_flash', 'test/GLM-5.3-Flash-dense', {'language_model.lm_head.fitq': 's0.safetensors'})
+
+
+def test_qwen4_moe_mc_markers_select_the_qwen4moe_coordinator_packages(tmp_path, monkeypatch):
+    """Qwen4 MoE K4 MC checkpoints (#610) select exl3-qwen4moe-k45[-mul1] or -k46-fitq on the
+    coordinator only; the FP8 release adds no package, and an MC Spark layout fails closed."""
+    import json
+    import pytest
+    monkeypatch.setenv('HF_HOME', str(tmp_path))
+    routed = 'model.language_model.layers.1.mlp.experts.0.gate_proj'
+
+    def scopes(model, markers, quant=None, sparks=0):
+        snap = tmp_path / ('hub/models--' + model.replace('/', '--') + '/snapshots/rev')
+        snap.mkdir(parents=True, exist_ok=True)
+        (snap / 'config.json').write_text(json.dumps({'quantization_config': quant or {'quant_method': 'exl3'}}))
+        weight_map = {f'{routed}.{suffix}': 's1.safetensors' for suffix in ('trellis', *markers)}
+        (snap / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': weight_map}))
+        values = dict(MODEL_ID=model, MODEL_REVISION='rev', SPARK_COUNT=str(sparks), RTX_GPUS='1')
+        return aot.family_scopes([dict(family='qwen4_moe', name='card', config=None)], lambda _: values)
+
+    for model, markers, package in [('test/Qwen4-35B-A3B-MCG-K4-MC', ('mcg',), 'qwen4moe:exl3-k45'),
+                                    ('test/Qwen4-35B-A3B-MUL1-K4-MC', ('mul1',), 'qwen4moe:exl3-k45-mul1'),
+                                    ('test/Qwen4-35B-A3B-FITQ-K4-MC', ('fitq', 'fitq_srow'), 'qwen4moe:exl3-k46-fitq')]:
+        env = scopes(model, markers)
+        assert env['CUTEAFD_WIP_QWEN4_MOE_AOT'] == 'ON'
+        assert env['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == package
+        assert env['CUTEAFD_WIP_EXPERT_FAMILIES'] == ''
+    fp8 = scopes('test/Qwen4-35B-A3B-FP8', (), quant={'quant_method': 'fp8'})
+    assert fp8['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == ''
+    with pytest.raises(ValueError, match='no Spark layout'):
+        scopes('test/Qwen4-35B-A3B-MCG-K4-MC', ('mcg',), sparks=2)
 
 
 def test_ling_fp8_once0_is_explicit_abi7_byte6_not_legacy_post_clamp():

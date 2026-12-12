@@ -34,6 +34,8 @@ QUALIFICATION = {"lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
                  "ergo-exl3-k4-mc-min.config", "ergo-exl3-k4-mc-max.config",
                  "qwen4-35b-a3b-fp8-min.config", "qwen4-35b-a3b-fp8-max.config",
                  "qwen4-35b-a3b-fp8-1rtx-6spark.config",
+                 *(f"qwen4-35b-a3b-exl3-k4-mc{codebook}-{size}.config"
+                   for codebook in ("", "-mul1", "-fitq") for size in ("min", "max")),
                  "inkling2-mxfp8-min.config", "inkling2-mxfp8-max.config",
                  "inkling2-nvfp4-min.config", "inkling2-exl3-min.config", "inkling2-exl3-max.config",
                  "inkling2-mini-1x-rtx.config", "inkling2-mini-bms-qual.config",
@@ -1543,6 +1545,46 @@ def test_qwen4_moe_draft_configs_are_private_v9_and_unlisted_in_matrix() -> None
             for rank in range(int(sparks)):
                 assert values[f"SPARK_{rank}_HOST"] == f"REPLACE-ME-spark-{rank}"
                 assert values[f"SPARK_{rank}_LANE_A"] == f"192.0.2.{rank + 1}"
+
+
+@pytest.mark.parametrize("codebook", ["MCG", "MUL1", "FITQ"])
+@pytest.mark.parametrize("size,rtx,gpus", [("min", "1", "0"), ("max", "2", "0,1")])
+def test_qwen4_moe_mc_draft_configs_serve_the_original_core_locally(codebook, size, rtx, gpus) -> None:
+    # #610 milestone 1: unpublished MC quants, so no revision pin; FAMILY lets build
+    # scopes resolve without checkpoint metadata. Not in the published matrix.
+    suffix = "" if codebook == "MCG" else f"-{codebook.lower()}"
+    name = f"qwen4-35b-a3b-exl3-k4-mc{suffix}-{size}.config"
+    path = EXAMPLES / name
+    text = path.read_text()
+    assert name in QUALIFICATION
+    readme = (EXAMPLES / "README.md").read_text()
+    assert f"({name})" in readme.split("## Families under qualification", 1)[1]
+    assert f"../../examples/configs/{name}" in (ROOT / "docs/models/qwen4_moe.md").read_text()
+    for token in PRIVATE:
+        assert token not in text.lower(), (name, token)
+    release = keys(ROOT / "cuteafd.config")
+    expected = {
+        "MODEL_ID": f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K4-MC",
+        "FAMILY": "qwen4_moe",
+        "CORE_VIEW": "original",
+        "GQA_KV_CACHE": "fp8",
+        "DECODE_GRAPHS": "off",
+        "VISION": "off",
+        "AUDIO": "off",
+        "EMBEDDING": "gpu",
+        "POOL_TOKENS": "auto",
+        "HOST_CACHE_BYTES": "auto",
+        "EXPERT_BACKEND": "local",
+        "RTX_GPUS": rtx,
+        "COORDINATOR_GPUS": gpus,
+        "SPARK_COUNT": "0",
+        "COORDINATOR_DOCKER_INFERENCE": release["COORDINATOR_DOCKER_INFERENCE"],
+        "SPARK_EXPERT_DOCKER_INFERENCE": release["SPARK_EXPERT_DOCKER_INFERENCE"],
+    }
+    if size == "max":
+        expected["ATTENTION_PLACEMENT"] = "layers"
+    # The default speculator (external DFlash2) like the FP8 drafts; native MTP has no EXL3 experts yet.
+    assert keys(path) == expected
 
 
 @pytest.mark.parametrize("config,count", [

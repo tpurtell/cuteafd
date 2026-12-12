@@ -1,10 +1,12 @@
-//! Qwen4-35B-A3B-FP8 (qwen4_moe): the hybrid Qwen backbone (Gated DeltaNet with a QSA
-//! full-attention layer every fourth, hyper-connections, PLE) with 256 per-expert FP8
-//! routed experts top-8. Placement is the shared `QwenMoe` recipe; serving admission
-//! stays refused until its device-measured owners qualify.
+//! Qwen4-35B-A3B (qwen4_moe): the hybrid Qwen backbone (Gated DeltaNet with a QSA
+//! full-attention layer every fourth, hyper-connections, PLE) with 256 per-expert routed
+//! experts top-8: the official FP8 release (unit-major `qwen4moe:fp8` W8A8), or an MC EXL3
+//! quant (MCG, MUL1 or FITQ K4 experts on the shared EXL3 executor) with a BF16 original
+//! or K8/K6 compact trellis core view (#610). Placement is the shared `QwenMoe` recipe; serving admission stays
+//! refused until its device-measured owners qualify.
 use super::qwen::{classify, vision_shape};
 use super::{bf16, bf16_or_f32, describe, leaf, require};
-use crate::families::qwen4::{moe_fp8::Qwen4MoeFp8, Qwen4Attention, Qwen4Config};
+use crate::families::qwen4::{moe_fp8::{Publication, Qwen4MoeFp8}, Qwen4Attention, Qwen4Config};
 use crate::placement::families::qwen4::moe_experts::PACKAGE;
 use crate::plan::checkpoint::Checkpoint;
 use crate::plan::family::{ConfigError, ExpertContract, Family, FamilyModel, Hint, RuntimeStatus};
@@ -14,6 +16,8 @@ use crate::plan::spec::*;
 mod placement;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod mc_tests;
 
 pub struct Qwen4Moe;
 pub static QWEN4_MOE: Qwen4Moe = Qwen4Moe;
@@ -73,7 +77,10 @@ impl Family for Qwen4Moe {
     }
 
     fn open(&self, checkpoint: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {
-        let cfg = Qwen4MoeFp8::configuration(&checkpoint.config).map_err(|e| ConfigError(e.to_string()))?;
+        let cfg = Qwen4MoeFp8::geometry(&checkpoint.config).map_err(|e| ConfigError(e.to_string()))?;
+        let publication = Qwen4MoeFp8::publication(&checkpoint.config).map_err(|e| ConfigError(e.to_string()))?;
+        let codebook = (publication == Publication::Exl3).then(|| Qwen4MoeFp8::mc_codebook(&checkpoint.config))
+            .transpose().map_err(|e| ConfigError(e.to_string()))?;
         let layers = (0..cfg.layers)
             .map(|layer| match cfg.attention[layer] {
                 Qwen4Attention::Gdn => LayerSpec { attention: AttentionKind::GatedDeltaNet, ffn: FfnKind::Moe, rope: None },
@@ -104,12 +111,14 @@ impl Family for Qwen4Moe {
             tables: vec![MappedTableSpec { name: "ple-ngram".into(), layers: cfg.ple_layers.clone() }],
             vision: checkpoint.config.get("vision_config").is_some(),
             notes: vec![format!(
-                "hyper-connections {} (low rank {}), indexer budget {}; routed experts {PACKAGE} \
-                 (per-expert E4M3 with FP32 128x128 scales, W8A8)",
-                cfg.hc_count, cfg.hc_lowrank, cfg.index_budget
+                "hyper-connections {} (low rank {}), indexer budget {}; routed experts {}",
+                cfg.hc_count, cfg.hc_lowrank, cfg.index_budget, match publication {
+                    Publication::Fp8 => format!("{PACKAGE} (per-expert E4M3 with FP32 128x128 scales, W8A8)"),
+                    Publication::Exl3 => "MC EXL3 K4 (exl3-qwen4moe packages, BF16 token rows)".into(),
+                }
             )],
         };
-        Ok(Box::new(Model { cfg, spec }))
+        Ok(Box::new(Model { cfg, spec, publication, codebook, core_view: checkpoint.core_view() }))
     }
 
     fn classify(&self, _spec: &ModelSpec, name: &str) -> Option<TensorRole> {
@@ -119,10 +128,10 @@ impl Family for Qwen4Moe {
     fn component_hint(&self, component: Component) -> Option<Hint> {
         let (what, how) = match component {
             Component::RoutedExpert => (
-                "256 experts top-8 (hidden 2048, intermediate 512, SiLU unclamped) outside the official FP8 storage"
-                    .to_string(),
-                format!("{PACKAGE} runs per-expert E4M3 with FP32 128x128 scales as W8A8 rank units; serve the \
-                    official FP8 publication.")
+                "256 experts top-8 (hidden 2048, intermediate 512, SiLU unclamped) outside the official FP8 or \
+                    MC EXL3 K4 storage".to_string(),
+                format!("{PACKAGE} runs per-expert E4M3 with FP32 128x128 scales as W8A8 rank units; MC quants \
+                    run per-expert EXL3 K4 (MCG, MUL1 or FITQ) on the exl3-qwen4moe packages.")
             ),
             Component::Speculator | Component::SpeculatorExpert => (
                 "native MTP layer (layer-0 BF16 core + 256 FP8 E4M3 128x128 FP32-scaled routed experts) outside the official contract".to_string(),
@@ -149,6 +158,23 @@ impl Family for Qwen4Moe {
 struct Model {
     cfg: Qwen4Config,
     spec: ModelSpec,
+    publication: Publication,
+    /// An MC checkpoint's EXL3 codebook (routed experts and compact core share it).
+    codebook: Option<crate::formats::exl3_storage::Exl3Codebook>,
+    /// The selected core view: fixes the keep-list's storage (BF16 at `original`, K8/K6
+    /// trellis at `k8-compact`/`k6-compact`).
+    core_view: crate::plan::checkpoint::CoreView,
+}
+
+impl Model {
+    /// The trellis width the selected view stores the keep-list at (`None`: BF16).
+    fn compact_width(&self) -> Option<usize> {
+        match self.core_view {
+            crate::plan::checkpoint::CoreView::K8Compact => Some(8),
+            crate::plan::checkpoint::CoreView::K6Compact => Some(6),
+            _ => None,
+        }
+    }
 }
 
 impl FamilyModel for Model {
@@ -233,6 +259,8 @@ impl FamilyModel for Model {
                 require(operand.is_plain(&[Encoding::Bf16]) && operand.logical == shape, ||
                     format!("{stem} needs BF16 {shape:?}, found {}", describe(operand)))
             }
+            Component::SpeculatorExpert if self.publication == Publication::Exl3 => Err(
+                "Qwen4 MoE native MTP is not run with MC EXL3 routed experts yet; speculate with DFlash2".into()),
             Component::SpeculatorExpert => {
                 if self.cfg.mtp_layers != 1 {
                     return Err(format!("Qwen4 MoE native MTP requires exactly 1 MTP layer, found {}", self.cfg.mtp_layers));
@@ -253,9 +281,45 @@ impl FamilyModel for Model {
                 let shape = super::deepseek::routed_shape(stem, self.cfg.hidden, self.cfg.moe_intermediate)
                     .ok_or("not a routed projection (gate/up/down_proj)")?;
                 require(operand.logical == shape, || format!("experts are {shape:?}, found {}", describe(operand)))?;
-                require(operand.is_fp8_block(128, &[ScaleEncoding::F32]), ||
-                    format!("{PACKAGE} runs E4M3 with FP32 128x128 scales; found {}", describe(operand)))
+                match self.publication {
+                    Publication::Fp8 => require(operand.is_fp8_block(128, &[ScaleEncoding::F32]), ||
+                        format!("{PACKAGE} runs E4M3 with FP32 128x128 scales; found {}", describe(operand))),
+                    Publication::Exl3 => {
+                        use crate::formats::exl3_storage::Exl3Codebook::Fitq;
+                        // The routed tiers the qwen4moe packages decode: k45 (MCG, MUL1), k46 (FITQ).
+                        require(matches!(operand.exl3_codebook(), Some((4 | 5, codebook)) if codebook != Fitq)
+                            || matches!(operand.exl3_codebook(), Some((4 | 6, Fitq))), || format!(
+                            "MC routed experts run EXL3 K4/K5 MCG or MUL1 (qwen4moe:exl3-k45[-mul1]) or K4/K6 \
+                             FITQ (qwen4moe:exl3-k46-fitq); found {}", describe(operand)))
+                    }
+                }
             }
+            // Compact core views (k8-compact, k6-compact): every keep-list projection is one whole
+            // EXL3 trellis module at K6 or K8 in the routed experts' codebook.
+            _ if operand.exl3_codebook().is_some() => {
+                use crate::families::qwen4::core::{compact_core_shape, COMPACT_CORE_WIDTHS};
+                let (bits, codebook) = operand.exl3_codebook().expect("trellis operand");
+                let shape = compact_core_shape(&self.cfg, stem)
+                    .ok_or_else(|| format!("{stem}: outside the Qwen4 MoE trellis core keep-list"))?;
+                let declared = self.codebook.ok_or_else(|| format!(
+                    "{stem}: a trellis core needs an MC EXL3 checkpoint (the official FP8 core is BF16)"))?;
+                require(COMPACT_CORE_WIDTHS.contains(&bits), || format!(
+                    "{stem}: Qwen4 MoE compact cores store K6 or K8 trellis; found K{bits}"))?;
+                let width = self.compact_width().ok_or_else(|| format!("{stem}: CORE_VIEW={} stores the Qwen4 MoE \
+                    core keep-list in BF16, found K{bits} trellis", self.core_view.name()))?;
+                require(bits == width, || format!("{stem}: CORE_VIEW={} requires K{width} trellis, found K{bits}",
+                    self.core_view.name()))?;
+                require(codebook == declared, || format!("{stem}: trellis core codebook {}, the checkpoint \
+                    declares {}", codebook.marker(), declared.marker()))?;
+                require(operand.logical == shape, || format!("{stem}: trellis core is {shape:?}, found {}",
+                    describe(operand)))
+            }
+            // A compact view stores the whole keep-list as trellis: a native operand there is
+            // not the view the engine would select.
+            _ if self.compact_width().is_some()
+                && crate::families::qwen4::core::compact_core_shape(&self.cfg, stem).is_some() => Err(format!(
+                "{stem}: CORE_VIEW={} stores this Qwen4 MoE keep-list projection as K{} trellis; found {}",
+                self.core_view.name(), self.compact_width().unwrap_or_default(), describe(operand))),
             // Unscaled E4M3 table shards with one BF16 scale, and the integer hash parameters.
             Component::MappedTable => require(
                 operand.is_plain(&[Encoding::E4m3, Encoding::Bf16]) || matches!(operand.encoding, Encoding::Int { .. }),
@@ -276,7 +340,24 @@ impl FamilyModel for Model {
             layers: self.cfg.layers as u32,
             activation: cuteafd_core::ExpertActivation::SiluUnclamped,
         };
-        (geometry == cuteafd_core::ExpertGeometry::QWEN4_MOE && operand.is_fp8_block(128, &[ScaleEncoding::F32]))
+        if geometry != cuteafd_core::ExpertGeometry::QWEN4_MOE {
+            return None;
+        }
+        if let Some((_, codebook)) = operand.exl3_codebook().filter(|_| self.publication == Publication::Exl3) {
+            let package = match codebook {
+                crate::formats::exl3_storage::Exl3Codebook::Fitq => "qwen4moe:exl3-k46-fitq".to_string(),
+                codebook => format!("qwen4moe:exl3-k45{}", codebook.package_suffix()),
+            };
+            return Some(ExpertContract {
+                package,
+                block: 128,
+                // Spark EXL3 layouts are a follow-up: every routed layer stays on the RTX coordinators.
+                spark_worlds: Vec::new(),
+                local: Ok("serve-qwen4 (shared EXL3 whole / TP2 executor over exl3-qwen4moe packages, \
+                    1 or 2 RTX)".into()),
+            });
+        }
+        (self.publication == Publication::Fp8 && operand.is_fp8_block(128, &[ScaleEncoding::F32]))
             .then(|| ExpertContract {
                 package: PACKAGE.into(),
                 block: 128,

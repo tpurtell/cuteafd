@@ -1221,7 +1221,9 @@ class PackageProfileTests(unittest.TestCase):
             for role in ('coordinator', 'spark'):
                 if geometry == 'kimik3' and role == 'coordinator':
                     continue
-                for _, width, *_ in package.build_profiles(role, geometry):
+                # Every width a role can build: a geometry without a Spark package
+                # range yet (qwen4moe) has no default Spark world selection.
+                for _, width, *_ in package.build_profiles(role, geometry, all_spark_counts=role == 'spark'):
                     for capacity in (1, 16, 80, 256, 1024, 2048, 2752, 4096):
                         with self.subTest(geometry=geometry, role=role, width=width, capacity=capacity):
                             self.assertEqual(package.warp_specialized(geometry, role, width, capacity),
@@ -1824,6 +1826,83 @@ class PackageProfileTests(unittest.TestCase):
             self.assertTrue(all(c.kwargs.get('codebook') == 'mul1' for c in calls))
             self.assertTrue(all(c.kwargs.get('hidden') == 1536 for c in calls))
             self.assertTrue(all('swiglu_limit' not in c.kwargs for c in calls))
+
+    def test_qwen4moe_geometry_profiles_and_codebooks(self):
+        # Qwen4-35B-A3B MC: cuteafd_core ExpertGeometry::QWEN4_MOE ("qwen4moe").
+        self.assertEqual(package.GEOMETRIES['qwen4moe'], (2048, 512, 256, 8))
+        self.assertEqual(package.activation('qwen4moe'), 'silu')
+        self.assertIsNone(package.swiglu_limit('qwen4moe'))
+        self.assertEqual([(p, w, dtype) for p, w, _, _, dtype, _ in package.profiles_for_role('coordinator', 'qwen4moe')],
+                         [('rtx-tp1', 512, 'fp32'), ('rtx-tp2', 256, 'fp32')])
+        self.assertEqual({p: w for p, w, *_ in package.profiles_for_role('spark', 'qwen4moe')},
+                         {'tp1-width512': 512, 'tp2-width256': 256, 'tp3-width256': 256,
+                          'tp3-width128': 128, 'tp4-width128': 128})
+        self.assertEqual([package.package_name('qwen4moe', bits, codebook) for bits, codebook in
+                          (([4, 5], 'mcg'), ([4, 5], 'mul1'), ([4, 6], 'fitq'))],
+                         ['exl3-qwen4moe-k45', 'exl3-qwen4moe-k45-mul1', 'exl3-qwen4moe-k46-fitq'])
+        for role in ('coordinator', 'spark'):
+            package.check_codebook('qwen4moe', 'fitq', [4, 6], role)
+        with self.assertRaisesRegex(ValueError, 'FITQ routed experts ship GLM Flash'):
+            package.check_codebook('qwen4moe', 'fitq', [4, 5], 'coordinator')
+        self.assertEqual([package.even_world('qwen4moe', world) for world in range(1, 5)], [True, True, False, True])
+
+    def test_qwen4moe_coordinator_packages_keep_bf16_input_and_fitq_a8_siblings(self):
+        capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
+        prefill = (256, 1024, 2048, 2752, 4096)
+        for codebook, bits in (('mcg', (4, 5)), ('mul1', (4, 5)), ('fitq', (4, 6))):
+            with self.subTest(codebook=codebook), tempfile.TemporaryDirectory() as root:
+                out, manifest, calls, _ = self.build_fixture(
+                    Path(root), 'coordinator', bits, geometry='qwen4moe', capacities=capacities, codebook=codebook)
+                self.assertEqual((manifest['geometry'], manifest['role'], manifest['compute']),
+                                 ('qwen4moe', 'coordinator', [12, 0]))
+                self.assertEqual(manifest.get('codebook', 'mcg'), codebook)
+                layouts = {v['directory'].split('/')[0]: v['intermediate'] for v in manifest['variants']}
+                self.assertEqual(layouts, {'rtx-tp1': 512, 'rtx-tp2': 256})
+                self.assertTrue(all((v['experts'], v['top_k'], v['output_dtype']) == (256, 8, 'fp32')
+                                    for v in manifest['variants']))
+                # Unclamped SiLU: the exporter elides the SwiGLU clamp (limit None).
+                self.assertTrue(all(c.kwargs['hidden'] == 2048 and c.kwargs['swiglu_limit'] is None
+                                    and 'activation' not in c.kwargs for c in calls))
+                # The engine runs Qwen4 MoE EXL3 experts on BF16 rows: no wire (E4M3 K32) input.
+                self.assertFalse(any(c.kwargs.get(key) for c in calls
+                                     for key in ('wire_input', 'compact_weights', 'row_addresses', 'decode_schedule')))
+                self.assertFalse(any('input_format' in json.loads((out / v['directory'] / 'v41_exl3.json').read_text())
+                                     for v in manifest['variants']))
+                self.assertEqual({c.args[3] for c in calls if c.kwargs.get('warp_specialized')}, set(prefill))
+                a8 = {v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'}
+                expected = ({f'{p}/m{c}-a8' for p in ('rtx-tp1', 'rtx-tp2') for c in prefill}
+                            if codebook == 'fitq' else set())
+                self.assertEqual(a8, expected)
+                self.assertEqual(package.verify(out).get('codebook', 'mcg'), codebook)
+
+    def test_qwen4moe_spark_packages_cover_every_world_and_fitq_drops_the_uneven_one(self):
+        # Compact Spark segments exist only for a family's measured Spark worlds (a7d12cc624);
+        # Qwen4 MoE MC has none (its layouts are RTX-only), so its Spark packages are ordinary.
+        ordinary = ('tp1-width512', 'tp2-width256', 'tp3-width256', 'tp3-width128', 'tp4-width128')
+        for codebook in ('mcg', 'mul1'):
+            with self.subTest(codebook=codebook), tempfile.TemporaryDirectory() as root:
+                _, manifest, _, _ = self.build_fixture(
+                    Path(root), 'spark', (4, 5), geometry='qwen4moe', capacities=(1, 80, 256),
+                    codebook=codebook, profiles=ordinary)
+                layouts = {v['directory'].split('/')[0] for v in manifest['variants']}
+                self.assertEqual(layouts, {f'tp{w}-rank{r}' for w in range(1, 5) for r in range(w)})
+        even = ('tp1-width512', 'tp2-width256', 'tp4-width128')
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, calls, _ = self.build_fixture(
+                Path(root), 'spark', (4, 6), geometry='qwen4moe', capacities=(1, 80, 256, 2048),
+                codebook='fitq', profiles=even)
+            layouts = {v['directory'].split('/')[0] for v in manifest['variants']}
+            self.assertEqual(layouts, {f'tp{w}-rank{r}' for w in (1, 2, 4) for r in range(w)})
+            self.assertEqual({v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'},
+                             {f'{layout}/m{c}-a8' for layout in layouts for c in (256, 2048)})
+            self.assertFalse(any(c.kwargs.get(key) for c in calls
+                                 for key in ('wire_input', 'compact_weights', 'row_addresses', 'decode_schedule')))
+            self.assertEqual(package.verify(out)['codebook'], 'fitq')
+        for options in (dict(profiles=('tp3-width256',)), dict(profiles=even, compact=True)):
+            with self.subTest(**options), tempfile.TemporaryDirectory() as root:
+                with self.assertRaisesRegex(ValueError, 'FITQ has no compact|no compact companions'):
+                    self.build_fixture(Path(root), 'spark', (4, 6), geometry='qwen4moe', capacities=(1,),
+                                       codebook='fitq', **options)
 
 
 if __name__ == '__main__':

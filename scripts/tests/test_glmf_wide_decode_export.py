@@ -1711,13 +1711,15 @@ def test_glmf_fused_k8_live_stems_match_multi_family_row_policies(exporter, monk
         assert thunk()[3]["live_rows"] is True
         actual[stem] = (params["input_features"], params["output_features"], params["sharded_side"], params["codebook"])
     assert actual == expected
-    # When step5 and ernie55f precede glmf, shared geometries take their canonical stems and codebooks.
+    # When step5 and ernie55f precede glmf, shared geometries take their canonical stems; the
+    # owner exports every selected family's codebooks (ERNIE's MUL1-only hca_o also carries the
+    # MCG that GLM Flash's kda_o needs; review #2008).
     if families[0] == "step5":
         assert "trellis_step5_q_mcg_k8_fused_live" in actual
         assert "trellis_step5_q_mul1_k8_fused_live" in actual
         assert "trellis_step5_o_tp2_mcg_k8_fused_live" in actual
         assert "trellis_ernie55f_hca_o_mul1_k8_fused_live" in actual
-        assert "trellis_ernie55f_hca_o_mcg_k8_fused_live" not in actual
+        assert "trellis_ernie55f_hca_o_mcg_k8_fused_live" in actual
         assert "trellis_glmf_dense_gate_up_mcg_k8_fused_live" not in actual
     # Verify the split glmf live module passes ctx.dense_families into glmf_fused_k8_live_programs.
     glmf_live_src = (ROOT / "python/tools/aot/live_programs/glmf.py").read_text()

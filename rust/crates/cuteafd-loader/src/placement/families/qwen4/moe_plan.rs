@@ -3,9 +3,11 @@
 //! selected code and owners it actually holds; each coordinator's live pre-weight sample is
 //! charged exactly once (`sampled_baseline`). Real capability gaps are typed shared refusals.
 mod core;
+mod exl3;
 mod expert;
 
 pub use self::core::CorePrograms;
+pub use self::exl3::{Exl3Experts, Exl3Rank};
 pub use self::expert::{ExpertPrograms, RoleIdentity};
 
 /// Device byte size of Qwen4 MoE's deferred MTP draft token buffer (`64 * decode_rows * 4`).
@@ -26,7 +28,8 @@ use super::{
 };
 use crate::{
     families::qwen4::{
-        draft_prefix::{CombinedMarks, WarmRingLayout}, moe_fp8::Qwen4MoeFp8, resident::Qwen4Representation, weight_layout, Qwen4Attention, Qwen4Config,
+        draft_prefix::{CombinedMarks, WarmRingLayout}, moe_fp8::{Publication, Qwen4MoeFp8, Qwen4MoeMc, SourceBytes},
+        resident::Qwen4Representation, weight_layout, Qwen4Attention, Qwen4Config,
         StepTableBytes,
     },
     placement::{
@@ -223,6 +226,7 @@ struct MoeLoadGeometry {
     owners: Vec<usize>,
     onboard_layers: Vec<usize>,
     experts: AdmittedMoeExperts,
+    exl3: Option<super::experts::ExpertCandidate>,
 }
 
 /// Admitted execution descriptor derived mechanically from an admitted `QwenMoe` `ResolvedPlan`.
@@ -231,6 +235,8 @@ pub struct MoeExecution {
     pub owners: Vec<usize>,
     pub onboard_layers: Vec<usize>,
     pub experts: AdmittedMoeExperts,
+    /// An MC checkpoint's admitted EXL3 routed owners (its FP8 `experts` sets are empty).
+    pub exl3: Option<super::experts::ExpertCandidate>,
     pub host: QwenHost,
     pub mapped_placement: crate::formats::mapped_preload::MappedPlacement,
     pub embedding_home: EmbeddingHome,
@@ -317,8 +323,48 @@ impl ProgramKit {
 
 pub struct Model {
     headers: Checkpoint,
-    model: Qwen4MoeFp8,
+    model: Inventory,
     max_context: u64,
+}
+
+/// The header-checked publication the recipe prices: the official FP8 release, whose routed
+/// experts are unit-major `qwen4moe:fp8` sets, or an MC EXL3 quant at its original core view,
+/// whose routed experts are the shared EXL3 executor's owners ([`Exl3Experts`], #610).
+pub struct Inventory {
+    pub geometry: Qwen4Config,
+    pub source_bytes: SourceBytes,
+    pub publication: Publication,
+    mapped: crate::formats::mapped_preload::MappedPlacement,
+}
+
+impl Inventory {
+    fn fp8(model: Qwen4MoeFp8) -> Self {
+        let mapped = model.mapped_placement();
+        Self { geometry: model.geometry, source_bytes: model.source_bytes, publication: Publication::Fp8, mapped }
+    }
+
+    /// The recipe prices the BF16 original core only: a compact view's trellis core arenas,
+    /// projection scratch and stage programs are not part of it yet.
+    fn mc(model: Qwen4MoeMc) -> Result<Self> {
+        ensure!(model.core.is_empty(), "the Qwen4 MoE recipe prices the BF16 original core; CORE_VIEW={} trellis \
+            core owners and stage programs are not priced yet", model.core_view.name());
+        let mapped = model.mapped_placement();
+        Ok(Self { geometry: model.geometry, source_bytes: model.source_bytes, publication: Publication::Exl3, mapped })
+    }
+
+    /// The unit-major FP8 sets one physical rank holds (official FP8 publication only).
+    fn expert_arenas(&self, home: ExpertHome, target: std::ops::Range<usize>, mtp: bool)
+        -> Result<Vec<ExpertArena>> {
+        ensure!(self.publication == Publication::Fp8, "Qwen4 MoE MC EXL3 experts have no unit-major FP8 sets");
+        Ok(ExpertArena::assigned(&self.geometry, home, target, mtp)?)
+    }
+
+    /// The unit-major FP8 coordinator sets of RTX `rank` (official FP8 publication only).
+    fn coordinator_expert_arenas(&self, rtx_world: usize, rank: usize, target: std::ops::Range<usize>, mtp: bool)
+        -> Result<Vec<ExpertArena>> {
+        ensure!(self.publication == Publication::Fp8, "Qwen4 MoE MC EXL3 experts have no unit-major FP8 sets");
+        Ok(ExpertArena::coordinator_assigned(&self.geometry, rtx_world, rank, target, mtp)?)
+    }
 }
 
 /// Peak simultaneous CUDA stream handles one coordinator rank holds, from the stream
@@ -556,15 +602,30 @@ fn apply_live_core_resolution(
 }
 
 impl Model {
+    /// The official FP8 publication with every physical header, or an MC EXL3 quant's
+    /// original core view (its indexed headers; compact views are refused).
     pub fn open(snapshot: &Path) -> Result<Self> {
-        let headers = Checkpoint::open_complete_headers(snapshot)?;
+        let view = crate::plan::checkpoint::CheckpointView::select(snapshot,
+            crate::plan::checkpoint::CoreView::Original)?;
+        let headers = match Qwen4MoeFp8::publication(&view.config()?)? {
+            Publication::Fp8 => Checkpoint::open_complete_headers(snapshot)?,
+            Publication::Exl3 => Checkpoint::open_view(&view)?,
+        };
         Self::from_checkpoint(headers)
     }
 
     pub fn from_checkpoint(headers: Checkpoint) -> Result<Self> {
-        let model = Qwen4MoeFp8::from_checkpoint(&headers)?;
+        let model = match Qwen4MoeFp8::publication(&headers.config)? {
+            Publication::Fp8 => Inventory::fp8(Qwen4MoeFp8::from_checkpoint(&headers)?),
+            Publication::Exl3 => Inventory::mc(Qwen4MoeMc::from_checkpoint(&headers)?)?,
+        };
         let max_context = headers.text_config()["max_position_embeddings"].as_u64().context("max context")?;
         Ok(Self { headers, model, max_context })
+    }
+
+    /// The routed-expert storage of this checkpoint.
+    pub fn publication(&self) -> Publication {
+        self.model.publication
     }
 
     pub fn geometry(&self) -> &Qwen4Config {
@@ -704,7 +765,7 @@ impl Model {
 
     /// Resolved mapped placement from the checked checkpoint PLE inventory.
     pub fn mapped_placement(&self) -> crate::formats::mapped_preload::MappedPlacement {
-        self.model.mapped_placement()
+        self.model.mapped.clone()
     }
 
     /// The programs coordinator `rank` loads: the shape's core set (startup loads the same
@@ -725,7 +786,9 @@ impl Model {
         };
         let draft = shape.mtp && !shape.mtp_on_sparks;
         let rows = shape.prefill_rows.max(shape.decode_rows);
-        for arena in &self.model.coordinator_expert_arenas(shape.rtx, rank, 0..prefix, draft)? {
+        // MC EXL3 routed experts bind their own package modules, outside the kit.
+        let fp8 = self.model.publication == Publication::Fp8;
+        for arena in &if fp8 { self.model.coordinator_expert_arenas(shape.rtx, rank, 0..prefix, draft)? } else { Vec::new() } {
             for layer in &arena.layers {
                 names.insert(expert.offline.bind(layer, 120, rows)?.declaration().name());
             }
@@ -1076,6 +1139,8 @@ pub struct QwenMoe<'a> {
     allow_rotated_i4mr: bool,
     /// External DFlash2 drafter owners on rank 0, instead of native MTP.
     drafter: Option<MoeDrafter>,
+    /// An MC checkpoint's EXL3 routed owners, in place of the unit-major FP8 sets.
+    exl3: Option<Exl3Experts>,
 }
 
 impl<'a> QwenMoe<'a> {
@@ -1217,7 +1282,26 @@ impl<'a> QwenMoe<'a> {
             } else if s.live_core {
                 GraphReserveSource::Census(|key, rank| Err(GraphCensusError::Uncalibrated { key, rank }))
             } else { GraphReserveSource::Default },
-            context, pool, counts, profiles, prefill_shape: resolved_prefill, allow_rotated_i4mr, drafter: None })
+            context, pool, counts, profiles, prefill_shape: resolved_prefill, allow_rotated_i4mr, drafter: None,
+            exl3: None })
+    }
+
+    /// Price an MC checkpoint's routed experts as the shared EXL3 executor's owners (#610):
+    /// every routed layer on the 1 or 2 RTX coordinators (whole, or TP2 halves), with no
+    /// Spark ranks and no native MTP (its EXL3 experts are not run yet).
+    pub fn with_exl3_experts(mut self, experts: Exl3Experts) -> Result<Self> {
+        let s = self.shape;
+        ensure!(self.model.publication() == Publication::Exl3,
+            "EXL3 routed owners need an MC EXL3 checkpoint");
+        ensure!(s.sparks == 0, "Qwen4 MoE MC EXL3 experts run on the RTX coordinators only (Spark layouts are a \
+            follow-up); use 1 or 2 RTX with local experts");
+        ensure!(!s.mtp, "Qwen4 MoE native MTP is not run with MC EXL3 routed experts; set SPECULATOR=off or DFlash2");
+        ensure!(experts.ranks.len() == s.rtx && experts.layers == self.model.geometry().layers
+            && experts.rows == s.prefill_rows.max(s.decode_rows),
+            "Qwen4 MoE EXL3 owners differ from the admitted shape ({} ranks, {} layers, {} rows)",
+            experts.ranks.len(), experts.layers, experts.rows);
+        self.exl3 = Some(experts);
+        Ok(self)
     }
 
     /// Attach shared Qwen vision encoder candidates and host media cache quota.
@@ -1386,6 +1470,8 @@ impl<'a> QwenMoe<'a> {
     }
 
     fn solve(&self) -> Result<ResolvedPlan> {
+        ensure!((self.model.publication() == Publication::Exl3) == self.exl3.is_some(),
+            "Qwen4 MoE MC EXL3 checkpoints admit their routed experts through with_exl3_experts");
         ensure!(!self.shape.live_core || !self.has_active_vision_candidate(),
             "Qwen4 MoE live decode requires vision off");
         if matches!(self.graph_census, GraphReserveSource::GoldenCensusTrial { .. }) {
@@ -1433,6 +1519,10 @@ impl<'a> QwenMoe<'a> {
 
     fn rank_experts(&self, prefix: usize) -> Result<Vec<RankExperts>> {
         let s = self.shape;
+        // MC EXL3 experts are priced by `Exl3Experts`, never as unit-major FP8 sets.
+        if self.exl3.is_some() {
+            return Ok(Vec::new());
+        }
         let layers = self.model.model.geometry.layers;
         let mut ranks = Vec::new();
         for (remote, world) in [(false, s.rtx), (true, s.sparks)] {
@@ -1708,7 +1798,9 @@ impl<'a> QwenMoe<'a> {
             if s.rtx == 2 {
                 let local_routed = prefix > 0;
                 if local_routed {
-                    let tp2 = OwnerTp2Rows::with_partial(cfg.hidden as u64, cfg.topk as u64, tp2_rows, false, 2)?;
+                    // BF16 token rows in; the EXL3 executor returns FP32 partials, FP8 sets BF16.
+                    let partial = if self.exl3.is_some() { 4 } else { 2 };
+                    let tp2 = OwnerTp2Rows::with_partial(cfg.hidden as u64, cfg.topk as u64, tp2_rows, false, partial)?;
                     let demands = tp2
                         .demands()?
                         .into_iter()
@@ -1759,6 +1851,9 @@ impl<'a> QwenMoe<'a> {
                 )?;
             }
 
+            if let Some(exl3) = &self.exl3 {
+                exl3.extend(&mut c, &act)?;
+            }
             for rank in self.rank_experts(prefix)? {
                 for a in &rank.arenas {
                     a.add_to_contract(&mut c, act.clone())?;
@@ -1966,6 +2061,7 @@ impl<'a> QwenMoe<'a> {
             }
         }
         let experts = self.admitted_coordinator_experts(solved, local.len())?;
+        let exl3 = self.exl3.as_ref().map(|exl3| exl3.admitted(solved, local.len())).transpose()?;
         let draft_experts = experts.mtp.as_ref().map(|mtp| DraftExpertPlacement {
             mode: LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner },
             experts: ExecExpertHome::RtxWhole { gpu: 0 },
@@ -2018,7 +2114,7 @@ impl<'a> QwenMoe<'a> {
             items,
         };
         crate::placement::families::QWEN4_MOE.check(&placement)?;
-        Ok(MoeLoadGeometry { placement, owners, onboard_layers: local, experts })
+        Ok(MoeLoadGeometry { placement, owners, onboard_layers: local, experts, exl3 })
     }
 
     /// Extract and fail-closed verify every coordinator routed-expert owner (target
@@ -2251,7 +2347,7 @@ impl<'a> QwenMoe<'a> {
     /// graph reserves are the same per-rank reserves `contract` charged before KV sizing.
     pub fn execution(&self, solved: &ResolvedPlan) -> Result<MoeExecution> {
         let s = self.shape;
-        let MoeLoadGeometry { placement, owners, onboard_layers: local, experts } = self.load_geometry(solved)?;
+        let MoeLoadGeometry { placement, owners, onboard_layers: local, experts, exl3 } = self.load_geometry(solved)?;
         let cfg = &self.model.model.geometry;
         let table = &self.mapped_placement;
         let embedding_bytes = self.embedding_bytes;
@@ -2308,6 +2404,7 @@ impl<'a> QwenMoe<'a> {
             owners,
             onboard_layers: local,
             experts,
+            exl3,
             host,
             mapped_placement: table.clone(),
             embedding_home: s.embedding_home,

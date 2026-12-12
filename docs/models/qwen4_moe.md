@@ -87,6 +87,30 @@ graphs, a speculative step keeps every row count up to eight and only
 multiples of four above, dropping the deepest draft rows, so concurrent
 blocks reuse a bounded set of captured graphs.
 
+## MC quants (#610, in progress)
+
+Three multi-core quants of the BF16 original, not yet published:
+`wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K4-MC`, `-MUL1-K4-MC` and `-FITQ-K4-MC`.
+Routed experts are uniform K4 EXL3 (MCG, MUL1 or FITQ codebook); the BF16
+core serves at `CORE_VIEW=original`. The routed packages are
+`exl3-qwen4moe-k45`, `exl3-qwen4moe-k45-mul1` and `exl3-qwen4moe-k46-fitq`
+(BF16-input RTX exports; FITQ adds the `m<capacity>-a8` prefill siblings that
+`FITQ_PREFILL=int8`, the default, selects). Layouts: min = 1 RTX, max = 2 RTX
+with `ATTENTION_PLACEMENT=layers`, all experts local, no Sparks
+([MCG](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-min.config) /
+[max](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-max.config),
+[MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-min.config) /
+[max](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-max.config),
+[FITQ](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-min.config) /
+[max](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-max.config)).
+Native MTP does not run with EXL3 experts yet: use the default external
+DFlash2 drafter or `SPECULATOR=off`. `k8-compact` and `k6-compact` store the
+whole core keep-list (`lm_head`; GDN `in_proj_qkv`/`in_proj_z`/`out_proj`;
+attention `q`/`k`/`v`/`index_qk`/`o_proj`; shared-expert `gate`/`up`/`down_proj`)
+as K8 or K6 trellis in the experts' codebook. `cuteafd plan` checks their
+headers, but they are refused at startup until the engine runs trellis cores
+(milestone 2).
+
 ## Changelog
 
 | Engine version | Date | Change | Published benchmarks |

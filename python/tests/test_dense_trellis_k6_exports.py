@@ -435,7 +435,7 @@ def test_k8_target_shapes_and_shared_mtp_widths(monkeypatch, family):
 
 
 def test_glmf_fitq_plain8_takes_the_fused_k8_and_live_programs_on_a_tree_that_fuses_it(monkeypatch):
-    families = tuple(f for f in load_exporter(monkeypatch)["FAMILY_SHAPES"] if f != "ergo")
+    families = _glmf_build(monkeypatch)
     unfused = _fitq_exporter(monkeypatch, True)
     base_programs = unfused["programs"](families=families, input_dtype="bf16")
     base_policies = unfused["row_policies"](families)
@@ -467,6 +467,11 @@ def test_glmf_fitq_plain8_takes_the_fused_k8_and_live_programs_on_a_tree_that_fu
     assert all(p["native_program"].endswith("_k8") for p in policies if p.get("bits") == 8)
 
 
+def _glmf_build(monkeypatch):
+    """Every dense family but Ergo (static) and Qwen4 MoE (the other FITQ core family)."""
+    return tuple(f for f in load_exporter(monkeypatch)["FAMILY_SHAPES"] if f not in ("ergo", "qwen4moe"))
+
+
 def _fitq_exporter(monkeypatch, supported, fused=False, a8=False):
     pinned = ModuleType("_pinned_sparkinfer")
     pinned.supports_dense_fitq = lambda: supported
@@ -488,7 +493,7 @@ def _fitq_exporter(monkeypatch, supported, fused=False, a8=False):
 
 
 def test_glmf_fitq_core_programs_follow_the_pinned_tree(monkeypatch):
-    families = tuple(f for f in load_exporter(monkeypatch)["FAMILY_SHAPES"] if f != "ergo")
+    families = _glmf_build(monkeypatch)
     without = _fitq_exporter(monkeypatch, False)
     base_programs = without["programs"](families=families, input_dtype="bf16")
     base_policies = without["row_policies"](families)
@@ -523,7 +528,7 @@ def test_glmf_fitq_core_programs_follow_the_pinned_tree(monkeypatch):
 
 
 def test_glmf_fitq_a8_prefill_programs_follow_the_pinned_tree(monkeypatch):
-    families = tuple(f for f in load_exporter(monkeypatch)["FAMILY_SHAPES"] if f != "ergo")
+    families = _glmf_build(monkeypatch)
     exact = _fitq_exporter(monkeypatch, True, fused=True)
     base_programs = exact["programs"](families=families, input_dtype="bf16")
     base_policies = exact["row_policies"](families)
@@ -551,3 +556,96 @@ def test_glmf_fitq_a8_prefill_programs_follow_the_pinned_tree(monkeypatch):
         assert by_name[stem + "_a8"][1:3] == ("trellis_linear_fitq_h128_a8", params)
     names = [p[0] for p in programs if p[0].endswith("_a8")]
     assert len(names) == len(set(names)) == 2 * 18
+
+
+QWEN4MOE_GEOMETRIES = {(2048, 8192, 1), (2048, 4096, 1), (4096, 2048, 1), (2048, 512, 1), (2048, 640, 1),
+                       (512, 2048, 1), (2048, 248320, 1)}
+
+
+def test_qwen4moe_core_shapes_and_f32_head(monkeypatch):
+    module = load_exporter(monkeypatch)
+    shapes = module["QWEN4MOE_SHAPES"]
+    # The seven whole (side-1) geometries of the #607 keep-list, K6 plus K8 siblings.
+    assert {item[1:4] for item in shapes} == QWEN4MOE_GEOMETRIES
+    assert all(k % 128 == n % 128 == 0 for _, k, n, _ in shapes)
+    assert {module["_key"](item) for item in module["shapes_for"](("qwen4moe",))} == \
+        {(*geometry, *(() if bits == 6 else (8,))) for geometry in QWEN4MOE_GEOMETRIES for bits in (6, 8)}
+    # The vocabulary head emits FP32 logits; every other projection BF16.
+    assert [item[0] for item in shapes if module["output_dtype"](*item[1:4]) == "f32"] == ["qwen4moe_lm_head"]
+
+
+@pytest.mark.parametrize("fused,a8", [(False, False), (True, True)])
+def test_qwen4moe_fitq_cores_cover_every_geometry_in_any_build(monkeypatch, fused, a8):
+    """FITQ t6/plain8 cores (and A8 prefill except the head) exist for every Qwen4 MoE
+    geometry, also where another family's name owns the geometry in a combined build
+    (glm_q_b_tp2 = qkv, glmf_shared_* = gdn_z/o), and adding qwen4moe changes no other export."""
+    glmf_build = _glmf_build(monkeypatch)
+    without = _fitq_exporter(monkeypatch, False)
+    module = _fitq_exporter(monkeypatch, True, fused=fused, a8=a8)
+    base = module["programs"](families=glmf_build, input_dtype="bf16")
+    base_policies = module["row_policies"](glmf_build)
+    for families in (("qwen4moe",), glmf_build + ("qwen4moe",)):
+        programs = module["programs"](families=families, input_dtype="bf16")
+        policies = module["row_policies"](families)
+        names = {p[0] for p in programs}
+        if families != ("qwen4moe",):
+            # Every existing export and policy is kept in order; the additions are Qwen4 MoE
+            # shapes or FITQ cores on a geometry Qwen4 MoE shares with another family.
+            base_names = {p[0] for p in base}
+            assert [p[:3] for p in programs if p[0] in base_names] == [p[:3] for p in base]
+            assert [p for p in policies if p in base_policies] == base_policies
+            assert all(p["shape"].startswith("qwen4moe_") or p["codebook"].startswith("fitq")
+                       and (p["input_features"], p["output_features"], p["sharded_side"]) in QWEN4MOE_GEOMETRIES
+                       for p in policies if p not in base_policies)
+        for geometry in QWEN4MOE_GEOMETRIES:
+            for bits, code in ((6, "fitq_t6"), (8, "fitq_plain8")):
+                rows = [p for p in policies if (p["input_features"], p["output_features"], p["sharded_side"]) == geometry
+                        and p.get("bits", 6) == bits]
+                assert {p["codebook"] for p in rows} == {"mcg", "mul1", code}, (families, geometry, bits)
+                (fitq,) = [p for p in rows if p["codebook"] == code]
+                assert fitq["native_program"] in names
+                assert ("a8_program" in fitq) == (a8 and geometry[1] != 248320), fitq
+                assert "a8_program" not in fitq or fitq["a8_program"] in names
+                assert ("fused_program" in fitq) == (fused and bits == 8), fitq
+        keys = [(p["input_features"], p["output_features"], p["sharded_side"], p["codebook"], p.get("bits", 6))
+                for p in policies]
+        assert len(keys) == len(set(keys))
+        # Without a FITQ-capable pinned tree, Qwen4 MoE cores export MCG and MUL1 only.
+        assert not [p for p in without["row_policies"](families) if p["codebook"].startswith("fitq")
+                    and (p["input_features"], p["output_features"], p["sharded_side"]) in QWEN4MOE_GEOMETRIES
+                    and families == ("qwen4moe",)]
+
+
+@pytest.mark.parametrize("fitq", [False, True])
+def test_shared_geometries_export_every_selected_familys_codebooks(monkeypatch, fitq):
+    """Review #2008: `shapes_for` keeps the first family's name per geometry, so the owner
+    must export the union of every selected family's codebooks (a hy4 + qwen4moe build
+    keeps `hy4_q_b_dsa_tp2`, MUL1 only on its own, for the Qwen4 MoE qkv that needs MCG),
+    in every pairwise order, with a program behind every policy."""
+    module = _fitq_exporter(monkeypatch, fitq, fused=fitq, a8=fitq)
+    families = [f for f in module["FAMILY_SHAPES"] if f != "ergo"]
+    assert ("qwen4moe_qkv", 2048, 8192, 1) in module["QWEN4MOE_SHAPES"]
+    assert ("hy4_q_b_dsa_tp2", 2048, 8192, 1) in module["FAMILY_SHAPES"]["hy4"]
+    for first in families:
+        for second in families:
+            if first == second:
+                continue
+            build = (first, second)
+            policies = module["row_policies"](build)
+            names = {p[0] for p in module["programs"](families=build, input_dtype="bf16")}
+            exported = {}
+            for p in policies:
+                key = (p["input_features"], p["output_features"], p["sharded_side"], p.get("bits", 6))
+                exported.setdefault(key, set()).add(p["codebook"])
+                assert p["native_program"] in names, (build, p["native_program"])
+                for field in ("fused_program", "a8_program"):
+                    assert field not in p or p[field] in names, (build, p[field])
+            for family in build:
+                for item in module["shapes_for"]((family,)):
+                    bits = module["_bits"](item)
+                    own = set(module["_codebooks"](item[0], bits))
+                    assert own <= exported[(*item[1:4], bits)], (build, item, own)
+    rows = module["row_policies"](("hy4", "qwen4moe"))
+    qkv = {p["codebook"] for p in rows if (p["input_features"], p["output_features"]) == (2048, 8192)
+           and p.get("bits", 6) == 6}
+    assert qkv == ({"mul1", "mcg", "fitq_t6"} if fitq else {"mul1", "mcg"})
