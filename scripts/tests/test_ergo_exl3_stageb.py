@@ -392,3 +392,35 @@ def test_ergo_wip_aot_scopes_gates_grouped_exl3_to_opt_in_tp6_spark(exl3_tools, 
         scopes.family_scopes([_card(mxfp4_ckpt, 6, {"ERGO_SPARK_EXL3": "grouped"})], lambda _: {})
     with pytest.raises(ValueError, match="TP6"):
         scopes.family_scopes([_card(exl3_ckpt, 4, {"ERGO_SPARK_EXL3": "grouped"})], lambda _: {})
+
+
+def test_ergo_grouped_census_row_matches_the_packaged_tp6_compact_cells(exl3_tools):
+    """The committed SM121 census row that admits ERGO_SPARK_EXL3=grouped (#597) was
+    recorded from the TP6 compact package the packager builds: every capacity, the
+    measured decode recipe at m1/m16/m80/m128, the BF16 FC2 alias and the K45 MUL1
+    relu2 contract."""
+    _, packager, _, _ = exl3_tools
+    census = json.loads((ROOT / "rust/crates/cuteafd-loader/src/plan/layout/spark_slot_census.json").read_text())
+    rows = [row for row in census if row.get("family") == "ergo"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert (row["package"], row["format"], row["world"], row["width"]) == (
+        "exl3-ergo-k45-mul1/tp6-compact-width768", "exl3", 6, 768)
+    manifests = row["manifests"]
+    assert [m["capacity"] for m in manifests] == [1, 16, 80, 128, 256, 1024, 2048, 2752, 4096]
+    for m in manifests:
+        assert m["compute"] == [12, 1] and m["sms"] == 48
+        assert (m["hidden"], m["experts"], m["top_k"], m["intermediate"]) == (8192, 256, 8, 768)
+        assert (m["codebook"], m["bits"], m["activation"], m["fc2_dtype"]) == ("mul1", [4, 5], "relu2", "bf16")
+        assert m["sparkinfer_revision"] == row["sparkinfer_revision"]
+        fc2, rot = m["buffers"]["fc2"], m["buffers"]["rotation_gate"]
+        assert fc2["allocation"] == "rotation_gate" and fc2["dtype"] == "torch.bfloat16"
+        assert rot["dtype"] == "torch.float16" and fc2["bytes"] == m["capacity"] * 8 * 8192 * 2 <= rot["bytes"]
+        cell = packager.spark_decode_cell("ergo", "spark", "tp6-compact-width768", m["capacity"], (4, 5))
+        if cell is None:
+            assert m["capacity"] >= 256
+            continue
+        assert m["decode_capacity"] is True
+        assert tuple(m["tile"]) == cell["tile"]
+        assert m["blocks_per_sm"] == cell["blocks_per_sm"]
+        assert m["decode_schedule"] == cell["decode_schedule"]

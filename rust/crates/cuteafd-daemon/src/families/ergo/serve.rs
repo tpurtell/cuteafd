@@ -1689,8 +1689,12 @@ mod tests {
         Ok(())
     }
 
+    /// Device and pinned owner bytes per Spark of grouped TP6 at 3 x 2752 prefill
+    /// units and 64 decode rows, from the committed SM121 package census.
+    const ERGO_GROUPED_TP6_CENSUS_BYTES: (u64, u64) = (601_415_472, 632_336);
+
     #[test]
-    fn grouped_exl3_admission_fails_closed_without_complete_census_while_rank_stays_unaffected() -> Result<()> {
+    fn grouped_exl3_admission_uses_the_tp6_census_and_fails_closed_without_one() -> Result<()> {
         use cuteafd_core::ErgoSparkExl3Mode;
         let executions = fit::spark_executions_for_rows(true, 3, 2752, 64)?;
         let make_manifest = |cap: u32| {
@@ -1740,13 +1744,18 @@ mod tests {
             })
         );
 
-        // Live bundled census currently has no Ergo TP6 entry: default resolver also fails closed.
-        let live_err = resolve_spark_execution_owners(true, ErgoSparkExl3Mode::Grouped, 6, &executions)
-            .unwrap_err();
-        assert!(matches!(
-            live_err.downcast_ref::<ErgoGroupedAdmissionError>(),
-            Some(ErgoGroupedAdmissionError::MissingCensus { world: 6, .. })
-        ));
+        // The bundled census records the SM121 TP6 compact package (#597): the default
+        // resolver admits grouped TP6 with the exact owner bytes of those manifests,
+        // and still fails closed for worlds it does not record.
+        let live = resolve_spark_execution_owners(true, ErgoSparkExl3Mode::Grouped, 6, &executions)?;
+        assert_eq!(live.len(), 6);
+        assert!(live.iter().all(|w| *w == live[0]));
+        assert_eq!((live[0].device_bytes, live[0].pinned_bytes), ERGO_GROUPED_TP6_CENSUS_BYTES);
+        let decode = cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Decode(0), capacity: 64,
+            compiled: 80, staging_rows: 64, buffered_units: 1 };
+        assert!(fit::grouped_exl3_census_owner_bytes(6, decode)?.is_some());
+        let live_tp4 = fit::grouped_exl3_census_owner_bytes(4, decode)?;
+        assert!(live_tp4.is_none(), "only TP6 is recorded");
 
         // 2. Incomplete census (present for decode capacities m1/m16/m80, missing prefill m2752)
         // fails closed instead of silently skipping owner reconciliation.
