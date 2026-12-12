@@ -141,12 +141,20 @@ def problems(directories: list[str]) -> list[str]:
             except Unknown as error:
                 raise Unknown(f"{error}, so {len(names)} file(s) in {directory} may be held only by "
                               f"{', '.join(sorted(down))}") from None
+            listed = set()
             for entry in listing.get("entries", []):
+                listed.add(entry.get("name"))
                 holders = {host_name(h) for h in entry.get("hosts") or []}
                 if entry.get("name") in names and holders and holders <= down.keys():
                     key = ",".join(sorted(holders))
                     stranded[key][0] += 1
                     stranded[key][1] += int(entry.get("size") or 0)
+            # A walked file the listing omits has no known holder: not available (#692).
+            omitted = sorted(names - listed)
+            if omitted:
+                raise Unknown(f"`nest ls {directory}` did not list {len(omitted)} walked file(s) "
+                              f"({', '.join(omitted[:3])}{', ...' if len(omitted) > 3 else ''}), "
+                              f"so they may be held only by {', '.join(sorted(down))}")
     except Unknown as error:
         if not on_nest:
             return []

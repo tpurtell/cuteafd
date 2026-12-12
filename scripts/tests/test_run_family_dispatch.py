@@ -333,6 +333,19 @@ def test_nest_availability_unreadable_snapshot_is_unknown(tmp_path, monkeypatch)
     assert usage.returncode == 2 and "usage:" in usage.stderr
 
 
+def test_nest_availability_file_missing_from_the_listing_is_unknown(tmp_path, monkeypatch):
+    """#692: a walked file that a successful `nest ls` omits has no known holder, so its availability
+    is unknown, not "available"."""
+    other = json.dumps({"entries": [{"name": "other.safetensors", "hosts": ["moa"]}]})
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, _DODO_DOWN, other)
+    found = helper.problems([snapshot])
+    assert len(found) == 1 and "is unknown" in found[0], found
+    assert "did not list 1 walked file(s) (model.safetensors)" in found[0] and "may be held only by dodo" in found[0]
+    # Listed with a reachable holder: available.
+    monkeypatch.setenv("FAKE_NEST_LS", json.dumps({"entries": [{"name": "model.safetensors", "hosts": ["moa"]}]}))
+    assert helper.problems([snapshot]) == []
+
+
 def test_nest_availability_hung_mount_cannot_hang_the_launcher(tmp_path, monkeypatch):
     helper, snapshot = _nest_helper(tmp_path, monkeypatch, _DODO_DOWN, "fail")
     helper.DEADLINE = time.monotonic() + 0.5
@@ -3507,6 +3520,34 @@ def test_ergo_missing_default_drafter_refuses_before_launch(tmp_path, keys):
 
 def _qwen4_moe_config() -> dict:
     return json.loads((ROOT / "rust/crates/cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json").read_text())
+
+
+def test_v41_reuses_the_bounded_snapshot_resolution(tmp_path: Path) -> None:
+    """#692: the V4.1 planner and coordinator get the snapshot release_hub_mounts resolved under its
+    bound; nothing resolves it again outside a timeout, so a mount that stops answering fails fast."""
+    model = "deepseek-ai/DeepSeek-V4.1-Flash"
+    keys = "SPARK_COUNT=2\nVISION=off\n"
+    result = _family_launch_result(tmp_path / "ok", {"model_type": "deepseek_v41"}, model, keys,
+                                   extra_args=("--wip", "v41-snapshot-test"))
+    assert result.returncode == 0, result.stderr
+    plan = shlex.split(next(line for line in result.stderr.splitlines() if " plan " in line and "--deployment" in line))
+    serve = shlex.split(next(line for line in result.stderr.splitlines() if "serve-native " in line))
+    resolved = serve[serve.index("--snapshot") + 1]
+    assert resolved == plan[plan.index("plan") + 1] and Path(resolved) == Path(resolved).resolve()
+    assert resolved.endswith("/snapshots/" + "a" * 40)
+    tools = tmp_path / "hang-tools"
+    tools.mkdir()
+    (tools / "readlink").write_text("#!/usr/bin/env bash\n"
+                                    f'[[ "$*" != *"/snapshots/{"a" * 40}"* ]] || exec sleep 600\n'
+                                    f'exec {shutil.which("readlink")} "$@"\n')
+    (tools / "readlink").chmod(0o755)
+    hung = _family_launch_result(tmp_path / "hung", {"model_type": "deepseek_v41"}, model, keys,
+                                 extra_args=("--wip", "v41-snapshot-test"), launch_timeout=60,
+                                 extra_env={"PATH": f"{tools}:{tmp_path / 'hung' / 'bin'}:{os.environ['PATH']}",
+                                            "CUTEAFD_NEST_CHECK_SECONDS": "1"})
+    assert hung.returncode == 2, hung.stderr
+    assert "did not answer in time (SparkNest mount)" in hung.stderr
+    assert not any(" plan " in line and "--deployment" in line for line in hung.stderr.splitlines())
 
 
 @pytest.mark.parametrize("mode", ["auto", "local", "spark"])

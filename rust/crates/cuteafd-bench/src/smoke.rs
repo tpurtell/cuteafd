@@ -1681,6 +1681,9 @@ fn teardown_until(name: &str, config: &HashMap<String, String>, log: &mut File, 
         args.extend_from_slice(remote);
         teardown_tool(&tools.ssh, &args, seconds, deadline)
     };
+    let marker = cleanup_marker(config, &tools.instances);
+    // The marker generation before the probes: their verdicts apply to it alone (#2273).
+    let seen = marker_generation(&marker);
     let failures = Mutex::new(Vec::<Value>::new());
     std::thread::scope(|scope| {
         for host in &hosts {
@@ -1732,14 +1735,20 @@ fn teardown_until(name: &str, config: &HashMap<String, String>, log: &mut File, 
         }
     });
     let failures = failures.into_inner().unwrap();
-    let marker = cleanup_marker(config, &tools.instances);
     let parent = marker.parent().context("cleanup marker parent")?;
     if failures.is_empty() {
         if marker.exists() {
             let _lock = lock_marker_dir(parent)?;
-            match std::fs::remove_file(&marker) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
-                _ => {}
+            // Only the generation this teardown saw is cleared. A concurrent teardown that
+            // rewrote it meanwhile (possibly with a fresh failure for the same container)
+            // keeps it whole for the next launch's preflight to re-probe (#692).
+            if marker_generation(&marker) == seen {
+                match std::fs::remove_file(&marker) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+                    _ => {}
+                }
+            } else {
+                let _ = writeln!(log, "kept {}: rewritten during this teardown", marker.display());
             }
         }
         let _ = writeln!(log, "teardown {name} ({coordinator})");
@@ -3117,6 +3126,33 @@ while True:
         assert!(!is_absent(&absent));
         // Well short of the hung 30 s check; slack is for descheduling.
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn marker_rewritten_during_a_successful_teardown_is_kept() {
+        // #692: a concurrent teardown of the same instance rewrites the marker (here: while this
+        // one verifies its coordinator absent). This teardown succeeds, but its verdicts predate
+        // that generation, so the fresh failure survives for the next launch preflight.
+        let root = tempfile::tempdir().unwrap();
+        let tools = fake_tools(root.path(), &root.path().join("calls.log"));
+        let config = HashMap::from([("INSTANCE".into(), "rewritten".into())]);
+        let marker = cleanup_marker(&config, &tools.instances);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        let fresh = serde_json::json!([{"host": "kiwi", "container": "cuteafd-spark-expert-kiwi-19441"}]);
+        write_marker_atomic(&marker, fresh.as_array().unwrap()).unwrap();
+        let staged = root.path().join("fresh.json");
+        std::fs::write(&staged, serde_json::to_vec(&fresh).unwrap()).unwrap();
+        std::fs::write(&tools.docker, format!(
+            "#!/bin/sh\ncase \"$1\" in\n ps) cp '{s}' '{m}.tmp' && mv '{m}.tmp' '{m}';;\nesac\nexit 0\n",
+            s = staged.display(), m = marker.display())).unwrap();
+        let mut log = File::create(root.path().join("entry.log")).unwrap();
+        teardown("rewritten", &config, &mut log, &tools, false).unwrap();
+        let kept: Vec<Value> = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(Value::from(kept), fresh);
+        // The generation this teardown saw is cleared as before.
+        std::fs::write(&tools.docker, "#!/bin/sh\nexit 0\n").unwrap();
+        teardown("rewritten", &config, &mut log, &tools, false).unwrap();
+        assert!(!marker.exists());
     }
 
     fn write_marker(tools: &Tools, entries: Value) -> PathBuf {

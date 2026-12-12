@@ -16,10 +16,17 @@ release_die() {
 }
 
 # Resolve on the host that will run Docker. Mount the whole hub so snapshot
-# files' ../../blobs links and companion repositories remain visible.
+# files' ../../blobs links and companion repositories remain visible. The
+# resolution is bounded (CUTEAFD_NEST_CHECK_SECONDS, default 60, the SparkNest
+# availability check's deadline): a SparkNest mount that stops answering names
+# the mount instead of hanging the launch (#692). RELEASE_HUB_SNAPSHOT is the
+# resolved snapshot that callers reuse rather than resolve again.
 release_hub_mounts() {
-  local namespace="$1" site="$2" hf="$3" relative="$4" hub
-  RELEASE_HUB_SNAPSHOT="$(readlink -f "$hf/$relative")" || release_die "missing snapshot: $hf/$relative"
+  local namespace="$1" site="$2" hf="$3" relative="$4" hub status=0
+  RELEASE_HUB_SNAPSHOT="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" readlink -f "$hf/$relative")" || status=$?
+  ((status != 124 && status != 137)) ||
+    release_die "checkpoint unavailable: resolving $hf/$relative did not answer in time (SparkNest mount)"
+  ((status == 0)) || release_die "missing snapshot: $hf/$relative"
   [[ -d "$RELEASE_HUB_SNAPSHOT" ]] || release_die "missing snapshot: $hf/$relative"
   if find "$RELEASE_HUB_SNAPSHOT" -xtype l -print -quit | grep -q .; then
     release_die "model snapshot has dangling links: $hf/$relative"

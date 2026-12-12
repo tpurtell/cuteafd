@@ -1883,3 +1883,67 @@ def test_cleanup_fails_closed_on_a_down_staged_spark_or_an_old_plan(monkeypatch)
     # A plan from before staged_hosts was recorded cannot tell, so every host stays strict.
     with pytest.raises(subprocess.CalledProcessError):
         _cleanup(monkeypatch, {}, down={'dodo'})
+
+
+_AUTO_SEED = {'staged_hosts': ['ostrich', 'emu'], 'build_role': 'both',
+              'seed_candidates': ['kakapo', 'cassowary', 'rhea', 'moa']}
+
+
+def test_cleanup_requires_the_seed_the_build_used(monkeypatch, capsys):
+    """#692: the automatic seed that compiled the build holds the root, so cleanup must reach it;
+    the other candidates hold none of it and are skipped while down."""
+    import subprocess
+    contacted = _cleanup(monkeypatch, {**_AUTO_SEED, 'seed_used': 'cassowary'}, down={'kakapo', 'moa'})
+    assert {'kakapo', 'cassowary', 'moa'} <= set(contacted)
+    out = capsys.readouterr().out
+    assert '# cleanup skips unreachable kakapo' in out and '# cleanup skips unreachable moa' in out
+    with pytest.raises(subprocess.CalledProcessError):
+        _cleanup(monkeypatch, {**_AUTO_SEED, 'seed_used': 'cassowary'}, down={'cassowary'})
+
+
+@pytest.mark.parametrize('down', _AUTO_SEED['seed_candidates'])
+def test_cleanup_keeps_every_seed_candidate_strict_without_a_record(monkeypatch, down):
+    """No recorded seed (a failed build, or a plan from before seed_used): any candidate may have
+    compiled the build, so none is skipped as "did not stage to it"."""
+    import subprocess
+    for arm in ({**_AUTO_SEED, 'seed_used': None}, _AUTO_SEED):
+        with pytest.raises(subprocess.CalledProcessError):
+            _cleanup(monkeypatch, arm, down={down})
+    # A coordinator-only build used no seed.
+    _cleanup(monkeypatch, {**_AUTO_SEED, 'staged_hosts': [], 'build_role': 'coordinator'}, down={down})
+
+
+@pytest.mark.parametrize('status', [0, 1])
+def test_build_records_the_seed_wip_sh_sealed_on(monkeypatch, tmp_path, status):
+    """#692: build_arms keeps the seed wip.sh recorded for a sealed build in plan.json (cleanup's
+    input); a failed build records none, so cleanup keeps every candidate strict."""
+    monkeypatch.setattr(cards.cuteafd_paths, 'builds_root', lambda repo: tmp_path / 'builds')
+    for name, value in (('build_scopes', {}), ('build_lock_mode', 'native-phase'), ('build_slot_capable', True),
+                        ('seed_option_capable', True), ('lan_seeds_known', ('kakapo', 'cassowary')),
+                        ('toolchain_hash', 'abc')):
+        monkeypatch.setattr(cards, name, lambda *args, value=value, **kwargs: value)
+    monkeypatch.setattr(cards, 'claim_root', lambda *args, **kwargs: None)
+
+    def fake_build(cmd, *args, **kwargs):
+        if any(str(part).endswith('wip.sh') for part in cmd):
+            record = tmp_path / 'builds/wip-i692/slots/claude-i692/seed-host'
+            record.parent.mkdir(parents=True, exist_ok=True)
+            record.write_text('cassowary\n')
+            return status
+        return 0
+
+    monkeypatch.setattr(cards, 'run_build', fake_build)
+    arms = {'base': {'instance': 'i692', 'slot': 'claude-i692'}}
+    card = {'name': 'c', 'config': 'unused', 'sparks': ['ostrich', 'emu'],
+            'resolved_values': {'SPARK_COUNT': '2', 'MODEL_ID': 'x/y'}}
+    state = tmp_path / 'state'
+    state.mkdir()
+    build = lambda: cards.build_arms({'base': 'a' * 40}, arms, [card], state, 'task-692', False, 'auto')
+    if status:
+        with pytest.raises(ValueError, match='build failed: base'):
+            build()
+    else:
+        build()
+    saved = json.loads((state / 'plan.json').read_text())['arms']['base']
+    assert saved['seed_used'] == (None if status else 'cassowary')
+    assert saved['seed_candidates'] == ['kakapo', 'cassowary', 'rhea', 'moa']
