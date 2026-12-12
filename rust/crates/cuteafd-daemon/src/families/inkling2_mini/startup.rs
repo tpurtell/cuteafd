@@ -197,13 +197,8 @@ pub(crate) fn prepare<'a>(
         cuteafd_loader::placement::planner::Operation::Serving,inputs.resident_weight_limit,
     ))?;
     if admitted.bms_candidate().is_some() {
-        let location=cuteafd_loader::placement::planner::Location::coordinator(0);
-        let occupied=sample.total_bytes.checked_sub(sample.free_bytes).context("invalid Mini preweight sample")?;
-        let named=admitted.solved.facts.allowances.iter().filter(|a|a.location==location
-            && cuteafd_loader::placement::sampled_baseline::is_source(&a.source)).collect::<Vec<_>>();
-        let budget=admitted.solved.budgets.iter().find(|b|b.locations.contains(&location)).context("Mini BMS coordinator budget absent")?;
-        ensure!(inputs.code==0 && matches!(budget.baseline,cuteafd_loader::placement::planner::Baseline::Forecast {occupied:0,..})
-            && (occupied==0 && named.is_empty() || named.len()==1 && named[0].bytes==occupied),
+        ensure!(inputs.code==0 && cuteafd_loader::placement::sampled_baseline::charged_once(&admitted.solved,
+            cuteafd_loader::placement::planner::Location::coordinator(0), sample.total_bytes, sample.free_bytes),
             "Mini BMS preloaded code not charged exactly once");
         super::owners::RequestOwners::validate_bms(programs,&inputs,&admitted)?;
     }

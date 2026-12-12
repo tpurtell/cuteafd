@@ -232,22 +232,12 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     };
     let sampled_free = runtime.gpus.iter().map(|gpu| gpu.free_bytes).collect::<Vec<_>>();
     for (rank, sample) in runtime.gpus.iter().enumerate() {
-        let baseline = admitted.solved.budgets.iter().find(|budget| budget.locations.contains(
-            &cuteafd_loader::placement::planner::Location::coordinator(rank as u8)))
-            .context("Inkling admission missing measured coordinator budget")?;
-        if private.is_some() {
-            let location=cuteafd_loader::placement::planner::Location::coordinator(rank as u8);
-            let occupied=sample.total_bytes.checked_sub(sample.free_bytes).context("invalid preweight sample")?;
-            let named=admitted.solved.facts.allowances.iter().filter(|a|a.location==location
-                && cuteafd_loader::placement::sampled_baseline::is_source(&a.source)).collect::<Vec<_>>();
-            ensure!(inputs.code[rank]==0 && matches!(baseline.baseline,cuteafd_loader::placement::planner::Baseline::Forecast {occupied:0,..})
-                && (occupied==0 && named.is_empty() || named.len()==1 && named[0].bytes==occupied),
-                "Inkling BMS preloaded code not charged exactly once");
-        } else {
-            ensure!(matches!(baseline.baseline, cuteafd_loader::placement::planner::Baseline::Sampled { free, .. }
-                if free == sample.free_bytes) && inputs.code[rank] == 0,
-                "Inkling admission must charge preloaded compact code in rank {rank}'s sampled baseline exactly once");
-        }
+        // Both admissions charge the pre-weight sample (context plus every selected module)
+        // once, as one named owner (`sampled_baseline::charge_once`, 8cc96a3c58): the budget is
+        // `Forecast { occupied: 0 }`, never still `Sampled` (#671).
+        ensure!(inputs.code[rank]==0 && cuteafd_loader::placement::sampled_baseline::charged_once(&admitted.solved,
+            cuteafd_loader::placement::planner::Location::coordinator(rank as u8), sample.total_bytes, sample.free_bytes),
+            "Inkling admission must charge rank {rank}'s pre-weight sample (preloaded code) exactly once");
         tracing::info!(rank, selected = compact_programs[rank].len(), sampled_free = sample.free_bytes,
             module_bytes = sample.module_bytes, "Inkling compact programs included in admitted pre-weight sample");
     }
