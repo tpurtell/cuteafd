@@ -46,7 +46,11 @@ impl<'a> TapBuffer<'a> {
         })
     }
 
-    pub fn entry(&self, visit_idx: usize, raw_partial: Buffer, rows: usize) -> Result<()> {
+    /// Narrow and scatter visit `visit_idx`'s F32 partial into its BF16 tap column. Inside a
+    /// bucketed step `rows` is the bucket and `live` the step header: the native live narrow
+    /// and row copy touch only the live rows (the documented in-graph tap exception,
+    /// [`super::live::TAIL_CAPTURE_POLICY`]); `None` is the exact-row path.
+    pub fn entry(&self, visit_idx: usize, raw_partial: Buffer, rows: usize, live: Option<*const u32>) -> Result<()> {
         let Some(&tap) = self.visits.get(&cuteafd_core::TapSite::LayerEntry(visit_idx)) else {
             return Ok(());
         };
@@ -56,23 +60,28 @@ impl<'a> TapBuffer<'a> {
         );
         let library = self.stream.device.library;
         let row_bytes = self.hidden * 2;
+        let output = Buffer {
+            ptr: self.output.buffer.ptr.wrapping_byte_add(tap * row_bytes),
+            bytes: self.output.buffer.bytes - tap * row_bytes,
+            ..self.output.buffer
+        };
         // SAFETY: live F32 partial on same stream narrowed & scattered into BF16 tap buffer
-        // via the shared SM row-copy kernel so captured decode graphs stay kernel-only.
+        // via the shared SM row-copy kernel so captured decode graphs stay kernel-only; a
+        // bucketed step's header is the decode owner's, resident through every replay.
         unsafe {
-            library.load_narrow_f32_bf16(raw_partial.ptr, self.narrow.buffer.ptr, rows * self.hidden, self.stream.raw)?;
-            self.copy.launch_rows(
-                Buffer {
-                    ptr: self.output.buffer.ptr.wrapping_byte_add(tap * row_bytes),
-                    bytes: self.output.buffer.bytes - tap * row_bytes,
-                    ..self.output.buffer
-                },
-                self.narrow.buffer,
-                row_bytes,
-                rows,
-                self.taps * row_bytes,
-                row_bytes,
-                self.stream.raw,
-            )
+            match live {
+                None => {
+                    library.load_narrow_f32_bf16(raw_partial.ptr, self.narrow.buffer.ptr, rows * self.hidden, self.stream.raw)?;
+                    self.copy.launch_rows(output, self.narrow.buffer, row_bytes, rows, self.taps * row_bytes, row_bytes,
+                        self.stream.raw)
+                }
+                Some(live) => {
+                    library.f32_bf16_narrow()?.launch_live(raw_partial.ptr, self.narrow.buffer.ptr, rows, self.hidden,
+                        live, self.stream.raw)?;
+                    self.copy.launch_rows_live(output, self.narrow.buffer, row_bytes, rows, self.taps * row_bytes,
+                        row_bytes, live, self.stream.raw)
+                }
+            }
         }
     }
 

@@ -18,6 +18,7 @@ pub(crate) mod graph_sites;
 pub(crate) mod graphs;
 pub(crate) mod head;
 pub(crate) mod layers;
+pub(crate) mod live;
 pub(crate) mod owners;
 pub(crate) mod prefill;
 pub(crate) mod serve;

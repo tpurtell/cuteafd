@@ -46,6 +46,8 @@ pub(super) struct DecodeGraphs<'a> {
     captures: usize,
     last_launched_exec: Option<usize>,
     device: i32,
+    /// The decode capacity when steps key on zero-waste buckets (#650); `None` keys exact rows.
+    buckets: Option<usize>,
 }
 
 impl<'a> DecodeGraphs<'a> {
@@ -77,6 +79,7 @@ impl<'a> DecodeGraphs<'a> {
             captures: 0,
             last_launched_exec: None,
             device,
+            buckets: None,
         }))
     }
 
@@ -103,7 +106,28 @@ impl<'a> DecodeGraphs<'a> {
             captures: 0,
             last_launched_exec: None,
             device: stream.device.id,
+            buckets: None,
         })
+    }
+
+    /// Key every later step on the zero-waste ladder up to `decode_rows`; called once, before
+    /// the first capture or step, after the twins are bound.
+    pub(super) fn bucket_on(&mut self, decode_rows: usize) -> Result<()> {
+        anyhow::ensure!(self.bank.count(|_| true) == 0 && self.first_touched.is_empty() && self.captures == 0,
+            "Inkling 2 Mini graph buckets must be chosen before the first step");
+        anyhow::ensure!((1..=64).contains(&decode_rows), "Inkling 2 Mini buckets cover DECODE_ROWS <= 64");
+        self.buckets = Some(decode_rows);
+        Ok(())
+    }
+
+    /// The bucket a step of `live` rows records and replays at, when steps are bucketed.
+    pub(super) fn bucket(&self, live: usize) -> Option<usize> {
+        self.buckets.map(|decode_rows| decode_graph::zero_waste_row_bucket(live, decode_rows))
+    }
+
+    /// Whether steps key on zero-waste buckets.
+    pub(super) fn bucketed(&self) -> bool {
+        self.buckets.is_some()
     }
 
     pub(super) fn capture_count(&self) -> usize {
@@ -334,6 +358,14 @@ pub(super) fn shipping_prewarm_keys(max_sequences: usize, decode_rows: usize, ha
     keys
 }
 
+/// The prewarm keys a bucketed bank captures: each exact key's bucket, deduplicated in
+/// order (a bucket key is captured once, at `live = bucket`).
+pub(super) fn bucket_prewarm_keys(keys: &[(usize, Mode)], decode_rows: usize) -> Vec<(usize, Mode)> {
+    let mut seen = HashSet::new();
+    keys.iter().map(|&(rows, mode)| (decode_graph::zero_waste_row_bucket(rows, decode_rows), mode))
+        .filter(|key| seen.insert(*key)).collect()
+}
+
 pub(super) fn prewarm_step<'a>(
     graphs: &mut DecodeGraphs<'a>,
     stream: &Stream<'a>,
@@ -371,6 +403,23 @@ mod tests {
             .len(),
             5
         );
+    }
+
+    /// #650: a bucketed bank pre-captures one key per ladder rung and mode, covering every
+    /// exact key's bucket.
+    #[test]
+    fn bucketed_prewarm_captures_each_rung_once() {
+        let keys = shipping_prewarm_keys(64, 64, true);
+        let buckets = bucket_prewarm_keys(&keys, 64);
+        let rungs = decode_graph::zero_waste_row_buckets(64);
+        assert_eq!(buckets.len(), 2 * rungs.len());
+        for &(rows, mode) in &keys {
+            assert!(buckets.contains(&(decode_graph::zero_waste_row_bucket(rows, 64), mode)));
+        }
+        assert!(buckets.iter().all(|(rows, _)| rungs.contains(rows)));
+        let few = bucket_prewarm_keys(&shipping_prewarm_keys(5, 40, false), 40);
+        assert_eq!(few, [(1, Mode::Decode), (4, Mode::Decode), (8, Mode::Decode)]);
+        assert_eq!(bucket_prewarm_keys(&shipping_prewarm_keys(64, 40, false), 40).last(), Some(&(40, Mode::Decode)));
     }
 
     #[test]

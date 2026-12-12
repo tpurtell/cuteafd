@@ -13,6 +13,12 @@ pub(crate) struct ServeArgs {
     /// Bounded rank-local decode/verify graph replay; prefill and peer exchanges stay eager.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
+    /// Zero-waste `*d_live_rows` decode graph buckets (#650): `on` binds the `*_live` twins
+    /// and keys the monolithic decode/verify step on the shared ladder, failing closed when
+    /// it cannot (BMS KV, `DECODE_ROWS` above 64, missing twins); `auto` keeps exact-row
+    /// graphs until Inkling 2 Mini qualifies; `off` keeps exact-row graphs.
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     #[command(flatten)]
     pub vision: crate::shared::vision::still::Options,
     #[command(flatten)]
@@ -184,6 +190,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                     prewarm_graphs: worker_args.decode_graphs,
                     vision: &worker_args.vision,
                     decode_graphs: worker_args.decode_graphs,
+                    decode_graph_buckets: worker_args.decode_graph_buckets,
                 },
                 super::startup::WholeUse::Serving,
             )?;
@@ -384,9 +391,18 @@ mod tests {
                 .value("max-context-tokens", 262_144)
                 .value("pool-tokens", 2_097_152)
                 .value("decode-rows", 64)
+                .value("decode-graph-buckets", "off")
                 .publish();
             Ok(())
         })?;
+        // #650: `auto` is the default; the launcher forwards an explicit mode verbatim.
+        assert_eq!(args.decode_graph_buckets, crate::shared::decode_graph::DecodeGraphBuckets::Auto);
+        let mut bucketed = argv.to_vec();
+        bucketed.extend(["--decode-graph-buckets", "on"]);
+        let crate::cli::Commands::ServeInkling2Mini(bucketed) = crate::cli::Cli::try_parse_from(bucketed)?.command else {
+            anyhow::bail!("Inkling 2 Mini command not parsed")
+        };
+        assert_eq!(bucketed.decode_graph_buckets, crate::shared::decode_graph::DecodeGraphBuckets::On);
         let mut wide = argv.to_vec();
         wide.extend(["--decode-rows", "128"]);
         let crate::cli::Commands::ServeInkling2Mini(wide) = crate::cli::Cli::try_parse_from(wide)?.command else {

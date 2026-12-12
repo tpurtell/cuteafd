@@ -221,10 +221,12 @@ impl<'a> UnitOwner<'a> {
 
     /// Packs all 9 read-only per-unit metadata planes into one contiguous staging
     /// slice and uploads them once to the unit's `"metadata"` device buffer.
+    /// `bucket` pads a bucketed decode step's rows `live..bucket` ([`pad_bucket`]); `None` is exact.
     pub fn packed_metadata(
         &self,
         cache: &super::cache::CacheBank<'a>,
         members: &[PackedMember],
+        bucket: Option<usize>,
         uploads: &mut crate::shared::token_table::RetainedUploads<'a>,
     ) -> Result<()> {
         ensure!(
@@ -317,6 +319,22 @@ impl<'a> UnitOwner<'a> {
             }
             row_cursor += member.rows.len();
         }
+        if let Some(bucket) = bucket {
+            ensure!(self.decode_attention && self.bms_unit.is_none() && step == 1
+                && (row_cursor..=self.layout.rows).contains(&bucket),
+                "Inkling 2 Mini bucket padding applies only to a non-BMS decode step within its owner");
+            for row in pad_bucket(row_cursor, bucket)? {
+                write_i64(&mut packed, &meta.positions, row.index, row.position);
+                write_i64(&mut packed, &meta.cache_slots, row.index, row.kv_slot);
+                write_i64(&mut packed, &meta.global_slots, row.index, row.kv_slot);
+                write_i64(&mut packed, &meta.ring_slots, row.index, row.kv_slot);
+                write_i64(&mut packed, &meta.conv_slots, row.index, row.conv_slot);
+                write_i32(&mut packed, &meta.first, row.index, row.first);
+                write_i32(&mut packed, &meta.table_indices, row.index, row.table);
+                write_i32(&mut packed, &meta.tile_rows, tile_cursor, row.first);
+                tile_cursor += 1;
+            }
+        }
 
         if let Some((plan,sequences))=&self.bms_unit {
             let launch=self.bms_launch.borrow();
@@ -334,6 +352,25 @@ impl<'a> UnitOwner<'a> {
         }
         if self.bms_unit.is_some() {self.bms_ready.set(true);}
         Ok(())
+    }
+
+    /// This decode owner's admitted 16-byte step header (`step_header`, #650).
+    pub fn step_header(&self) -> Result<cuteafd_ffi::DecodeStepHeaderDeviceRef> {
+        ensure!(self.decode_attention, "Inkling 2 Mini step header belongs to the decode owner");
+        cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(self.buffer("step_header")?)
+    }
+
+    /// Upload one bucketed step's header (`live` of `bucket` rows) on this owner's stream,
+    /// after the step's packed metadata and before its graph records or replays.
+    pub fn upload_step_header(&self, live: usize, bucket: usize, spec: bool,
+        uploads: &mut crate::shared::token_table::RetainedUploads<'a>) -> Result<cuteafd_ffi::DecodeStepHeaderDeviceRef> {
+        ensure!(bucket <= self.layout.rows, "Inkling 2 Mini step header bucket exceeds the decode owner");
+        let header = self.step_header()?;
+        let bytes = cuteafd_ffi::DecodeStepHeader::new(live, bucket, spec)?;
+        // SAFETY: the retained upload owner fences its immutable source through the step;
+        // the header is this owner's admitted decode plane.
+        unsafe { uploads.upload(header.buffer(), bytes.as_bytes(), self.stream.raw)?; }
+        Ok(header)
     }
 
     pub fn new(stream: Rc<Stream<'a>>, layout: MiniUnitLayout) -> Result<Self> {
@@ -649,6 +686,32 @@ impl<'a> RequestOwners<'a> {
     }
 }
 
+/// One padded row of a bucketed decode step's packed metadata (#650).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PaddedRow {
+    index: usize,
+    /// Position 0: valid in every RoPE / clip window.
+    position: i64,
+    /// Every KV / ring slot -1: the writers skip negative slots.
+    kv_slot: i64,
+    /// Conv slot 0: a valid sequence; the FIR twins exit before reading it.
+    conv_slot: i64,
+    /// Its own segment start and its own one-row attention tile.
+    first: i32,
+    /// Page table 0 (the attention twin exits padded tiles first).
+    table: i32,
+}
+
+/// The padded rows `rows..bucket` of a bucketed decode step.
+fn pad_bucket(rows: usize, bucket: usize) -> Result<Vec<PaddedRow>> {
+    ensure!(rows > 0 && bucket >= rows, "Inkling 2 Mini bucket {bucket} is narrower than {rows} live rows");
+    (rows..bucket).map(|index| {
+        let mask = crate::shared::decode_graph::masked_row(index);
+        Ok(PaddedRow { index, position: 0, kv_slot: mask.kv_slot, conv_slot: 0, first: mask.seq_first,
+            table: 0 })
+    }).collect()
+}
+
 #[cfg(test)]
 mod packed_tests {
     use super::*;
@@ -695,13 +758,13 @@ mod packed_tests {
         ];
 
         let before = fixture.events()?.chars().filter(|&c| c == 'C').count();
-        unit.packed_metadata(&cache, &members, &mut uploads)?;
+        unit.packed_metadata(&cache, &members, None, &mut uploads)?;
         stream.drain()?;
         let after = fixture.events()?.chars().filter(|&c| c == 'C').count();
         assert_eq!(after - before, 1, "all 9 metadata planes must land in one batched H2D copy");
 
-        let i64s = |name: &str| -> Result<Vec<i64>> {
-            let buffer = unit.buffer(name)?;
+        let i64s = |u: &UnitOwner<'_>, name: &str| -> Result<Vec<i64>> {
+            let buffer = u.buffer(name)?;
             assert_eq!(buffer.ptr as usize % 16, 0, "{name} device view must be 16-byte aligned");
             let mut bytes = vec![0u8; buffer.bytes];
             library.copy_d2h_quiescent(&mut bytes, buffer)?;
@@ -715,12 +778,12 @@ mod packed_tests {
             Ok(bytes.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect())
         };
 
-        assert_eq!(i64s("positions")?, [63, 65, 66, 67]);
-        assert_eq!(i64s("cache_slots")?, [0, 1, 2, 3]);
-        assert_eq!(i64s("global_slots")?, [191, 193, 194, 195]);
-        assert_eq!(i64s("conv_slots")?, [1, 0, 0, 0]);
+        assert_eq!(i64s(&unit, "positions")?, [63, 65, 66, 67]);
+        assert_eq!(i64s(&unit, "cache_slots")?, [0, 1, 2, 3]);
+        assert_eq!(i64s(&unit, "global_slots")?, [191, 193, 194, 195]);
+        assert_eq!(i64s(&unit, "conv_slots")?, [1, 0, 0, 0]);
         let stride = cache.layout.ring_stride_records() as i64;
-        assert_eq!(i64s("ring_slots")?, [stride + 63, 65, 66, 67]);
+        assert_eq!(i64s(&unit, "ring_slots")?, [stride + 63, 65, 66, 67]);
         assert_eq!(i32s(&unit, "first")?, [0, 1, 1, 1]);
         assert_eq!(i32s(&unit, "table_indices")?, [0, 1, 1, 1]);
         assert_eq!(&i32s(&unit, "tile_rows")?[..2], [0, 1]);
@@ -729,11 +792,34 @@ mod packed_tests {
         // Decode mode writes 1-row tiles, still in one single batched H2D copy.
         unit.decode_attention = true;
         let before_decode = fixture.events()?.chars().filter(|&c| c == 'C').count();
-        unit.packed_metadata(&cache, &members, &mut uploads)?;
+        unit.packed_metadata(&cache, &members, None, &mut uploads)?;
         stream.drain()?;
         let after_decode = fixture.events()?.chars().filter(|&c| c == 'C').count();
         assert_eq!(after_decode - before_decode, 1);
         assert_eq!(i32s(&unit, "tile_rows")?, [0, 1, 2, 3]);
+
+        // #650: a bucketed decode step of 1 live row in bucket 4 overwrites rows 1..4 with
+        // padding (position 0, KV / ring slots -1, conv slot 0, own segment start and own
+        // one-row tile, table 0) in the same single batched copy.
+        let before_bucket = fixture.events()?.chars().filter(|&c| c == 'C').count();
+        unit.packed_metadata(&cache, &members[..1], Some(4), &mut uploads)?;
+        stream.drain()?;
+        assert_eq!(fixture.events()?.chars().filter(|&c| c == 'C').count() - before_bucket, 1);
+        assert_eq!(i64s(&unit, "positions")?, [63, 0, 0, 0]);
+        assert_eq!(i64s(&unit, "cache_slots")?, [0, -1, -1, -1]);
+        assert_eq!(i64s(&unit, "global_slots")?, [191, -1, -1, -1]);
+        assert_eq!(i64s(&unit, "ring_slots")?, [stride + 63, -1, -1, -1]);
+        assert_eq!(i64s(&unit, "conv_slots")?, [1, 0, 0, 0]);
+        assert_eq!(i32s(&unit, "first")?, [0, 1, 2, 3]);
+        assert_eq!(i32s(&unit, "table_indices")?, [0, 0, 0, 0]);
+        assert_eq!(i32s(&unit, "tile_rows")?, [0, 1, 2, 3]);
+        assert_eq!(pad_bucket(4, 4)?, []);
+        assert!(pad_bucket(2, 1).is_err() && pad_bucket(0, 1).is_err());
+        // Never past the owner, never narrower than the live rows, never a prefill owner.
+        assert!(unit.packed_metadata(&cache, &members[..1], Some(5), &mut uploads).is_err());
+        assert!(unit.packed_metadata(&cache, &members, Some(2), &mut uploads).is_err());
+        unit.decode_attention = false;
+        assert!(unit.packed_metadata(&cache, &members[..1], Some(4), &mut uploads).is_err());
         Ok(())
     }
 
@@ -779,18 +865,18 @@ mod packed_tests {
                     PreparedLaunch::new(&inputs, shape.sequences, unit.layout.rows, shape.pool_pages, decode)
                 };
                 let before = count_copies()?;
-                assert!(unit.packed_metadata(&cache, &members, &mut uploads).is_err());
+                assert!(unit.packed_metadata(&cache, &members, None, &mut uploads).is_err());
                 assert_eq!(count_copies()?, before, "unprepared BMS metadata must not issue");
                 unit.prepare_bms_launch(prepare()?)?;
                 assert!(unit.prepare_bms_launch(prepare()?).is_err(), "live launch cannot be replaced");
                 // Different metadata than the prepared witness is refused before copy.
                 let bad = vec![PackedMember { sequence: 0, rows: 0..2,
                     metadata: UnitMetadata::new(&cfg.text, 5..7, &[7], shape.pool_pages)? }];
-                assert!(unit.packed_metadata(&cache, &bad, &mut uploads).is_err());
+                assert!(unit.packed_metadata(&cache, &bad, None, &mut uploads).is_err());
                 assert_eq!(count_copies()?, before);
-                unit.packed_metadata(&cache, &members, &mut uploads)?;
+                unit.packed_metadata(&cache, &members, None, &mut uploads)?;
                 assert!(unit.bms_ready.get());
-                assert!(unit.packed_metadata(&cache, &members, &mut uploads).is_err());
+                assert!(unit.packed_metadata(&cache, &members, None, &mut uploads).is_err());
                 stream.drain()?;
                 assert_eq!(count_copies()? - before, 1, "one full metadata upload per BMS unit");
                 let mut bytes = vec![0u8; unit.layout.metadata.bytes];

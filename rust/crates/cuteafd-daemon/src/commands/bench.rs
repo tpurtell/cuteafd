@@ -272,6 +272,7 @@ const DERIVED_ARGUMENTS: &[DerivedArguments] = &[
         "http-queue-depth", "split-device", "embedding-placement", "fp8-head", "fp8-o-proj", "draft-fp8", "draft-representation"] },
     DerivedArguments { family: Some("qwen4"), names: &["slots", "mtp", "decode-graph-buckets"] },
     DerivedArguments { family: Some("inkling2"), names: &["decode-graph-buckets"] },
+    DerivedArguments { family: Some("inkling2_mini"), names: &["decode-graph-buckets"] },
     DerivedArguments { family: Some("hy4_flash"), names: &["dfly2", "tp2-dflash"] },
     DerivedArguments { family: Some("hy4"), names: &["dfly2", "tp2-dflash"] },
     DerivedArguments { family: Some("deepseek_v41"), names: &["prefill-batch-tokens", "prefill-reserve-rows", "decode-lanes", "max-context-tokens", "embedding-placement", "kv-pool-size", "engram-placement"] },
@@ -543,25 +544,26 @@ mod tests {
         }
     }
 
-    /// #650 (review #2086): Inkling 2 normalizes `decode-graph-buckets` like Qwen4. Capture
+    /// #650 (review #2086): Inkling 2 and Inkling 2 Mini normalize `decode-graph-buckets` like Qwen4. Capture
     /// never reports the requested mode (`auto`, `on` and `off` all start unresolved) and
-    /// startup's admitted decision (`startup::prepare_target`, `set_resolved` on/off) is the
+    /// startup's admitted decision (`startup::prepare_target` / `startup::prepare`, `set_resolved` on/off) is the
     /// only value a report carries; the requested default stays recorded.
     #[test]
-    fn inkling2_decode_graph_buckets_report_the_resolved_mode_like_qwen4() {
-        for family in ["inkling2", "qwen4"] {
+    fn inkling2_and_mini_decode_graph_buckets_report_the_resolved_mode_like_qwen4() {
+        for family in ["inkling2", "inkling2_mini", "qwen4"] {
             assert!(derived_argument(family, "decode-graph-buckets"), "{family}");
         }
-        assert!(!derived_argument("inkling2_mini", "decode-graph-buckets"));
-        for (requested, effective) in [(None, "off"), (Some("auto"), "off"), (Some("on"), "on"), (Some("off"), "off")] {
-            let mut argv = vec!["cuteafd", "serve-inkling2", "--snapshot", "/model", "--native-lib", "/opt/lib.so",
-                "--peers", "10.55.0.1:19923"];
+        let commands: [&[&str]; 2] = [&["serve-inkling2", "--peers", "10.55.0.1:19923"], &["serve-inkling2-mini"]];
+        for ((requested, effective), command) in [(None, "off"), (Some("auto"), "off"), (Some("on"), "on"), (Some("off"), "off")]
+            .into_iter().flat_map(|mode| commands.map(|command| (mode, command))) {
+            let mut argv = vec!["cuteafd", command[0], "--snapshot", "/model", "--native-lib", "/opt/lib.so"];
+            argv.extend(&command[1..]);
             if let Some(mode) = requested { argv.extend(["--decode-graph-buckets", mode]); }
             let matches = crate::cli::Cli::command().try_get_matches_from(argv).unwrap();
             let mut context = serve_context(&matches, None).unwrap().expect("Inkling serve context");
             let find = |context: &cuteafd_bench::context::ServerContext| context.settings.iter()
                 .find(|s| s.name == "decode-graph-buckets").cloned().expect("decode-graph-buckets captured");
-            assert!(context.derived.iter().any(|name| name == "decode-graph-buckets"), "{requested:?}");
+            assert!(context.derived.iter().any(|name| name == "decode-graph-buckets"), "{command:?} {requested:?}");
             let captured = find(&context);
             assert_eq!((captured.value.as_deref(), captured.source.as_str()), (None, "unresolved"), "{requested:?}");
             let missing = |context: &cuteafd_bench::context::ServerContext| context.validate_resolved().err()

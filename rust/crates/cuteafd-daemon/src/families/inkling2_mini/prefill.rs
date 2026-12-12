@@ -19,7 +19,10 @@ pub(crate) trait UnitIo<'a> {
         uploads: &mut crate::shared::token_table::RetainedUploads<'a>,
     ) -> Result<()>;
     fn end(&mut self, unit: &Unit, owner: &UnitOwner<'a>) -> Result<()>;
-    fn tap(&mut self, _visit_idx: usize, _unit: &Unit, _owner: &UnitOwner<'a>) -> Result<()> {
+    /// The drafter's entry tap of visit `visit_idx`: `rows` is the launch width (the bucket
+    /// inside a bucketed step, whose `live` header then bounds the rows narrowed and copied).
+    fn tap(&mut self, _visit_idx: usize, _unit: &Unit, _owner: &UnitOwner<'a>, _rows: usize,
+        _live: Option<*const u32>) -> Result<()> {
         Ok(())
     }
     fn has_taps(&self) -> bool {
@@ -134,11 +137,12 @@ pub(crate) struct TokenIo<'s, 'a> {
 }
 
 impl<'a> UnitIo<'a> for TokenIo<'_, 'a> {
-    fn tap(&mut self, visit_idx: usize, unit: &Unit, owner: &UnitOwner<'a>) -> Result<()> {
+    fn tap(&mut self, visit_idx: usize, unit: &Unit, owner: &UnitOwner<'a>, rows: usize,
+        live: Option<*const u32>) -> Result<()> {
         if let Some(draft) = self.draft {
             draft
                 .taps(self.retained_rows, unit.slot)?
-                .entry(visit_idx, owner.buffer("partial")?, unit.rows.len())?;
+                .entry(visit_idx, owner.buffer("partial")?, rows, live)?;
         }
         Ok(())
     }
@@ -353,11 +357,13 @@ impl Stateful<'_, '_> {
                 units.len() == 1 && self.owners.len() == 1 && units[0].slot == 0,
                 "Inkling 2 Mini graphed step requires one single-slot decode/verify unit"
             );
+            let bucket = self.graphs.as_deref().and_then(|graphs| graphs.bucket(units[0].rows.len()));
             let mut ops = StatefulOps {
                 kernels: self.kernels,
                 target: self.target,
                 local: self.local,
                 io: self.io,
+                bucket,
             };
             return run_monolithic_step(
                 self.graphs.as_deref_mut(),
@@ -388,6 +394,7 @@ impl Stateful<'_, '_> {
                 target: self.target,
                 local: self.local,
                 io: self.io,
+                bucket: None,
             },
         };
         run_prefill_units(&mut prepared, units, waves)
@@ -403,25 +410,29 @@ impl Stateful<'_, '_> {
         );
         let owner = &self.owners[0];
         let uploads = &mut self.uploads[0];
+        // A bucketed bank pre-captures each rung at `live = bucket` (the unit is the rung wide).
+        let bucket = self.graphs.as_deref().and_then(|graphs| graphs.bucket(unit.rows.len()));
         let mut ops = StatefulOps {
             kernels: self.kernels,
             target: self.target,
             local: self.local,
             io: self.io,
+            bucket,
         };
         if !capture {
             ops.begin_io(unit, owner, uploads)?;
         }
         let packed = build_packed_members(self.cfg, self.cache, self.placements, unit)?;
-        owner.packed_metadata(self.cache, &packed, uploads)?;
-        let rows = unit.rows.len();
+        owner.packed_metadata(self.cache, &packed, bucket, uploads)?;
+        let header = step_header(owner, &packed, unit, bucket, uploads)?;
+        let rows = bucket.unwrap_or(unit.rows.len());
         let mode = if owner.replaying() {
             Mode::Verify
         } else {
             Mode::Decode
         };
         let has_taps = ops.io.has_taps();
-        let mut body = || {
+        let mut body = || ops.section(header, |ops| {
             for (visit_idx, &visit) in self.visits.iter().enumerate() {
                 let state = PackedVisitUnit {
                     unit: owner,
@@ -433,7 +444,7 @@ impl Stateful<'_, '_> {
                 ops.local_ffn(visit_idx, visit, unit, self.cfg, &state)?;
             }
             Ok(())
-        };
+        });
         if capture {
             let Some(graphs) = self.graphs.as_deref_mut() else {
                 return Ok(false);
@@ -461,15 +472,19 @@ fn run_monolithic_step<'a, O: VisitOps<'a>>(
 ) -> Result<()> {
     ops.begin_io(unit, owner, uploads)?;
     let packed = build_packed_members(cfg, cache, placements, unit)?;
-    owner.packed_metadata(cache, &packed, uploads)?;
-    let rows = unit.rows.len();
+    // Bucketed (#650): pad rows `live..bucket`, upload the step header after the metadata,
+    // then key, record and replay the whole 48-visit step at the bucket on its twins.
+    let bucket = ops.bucket();
+    owner.packed_metadata(cache, &packed, bucket, uploads)?;
+    let header = step_header(owner, &packed, unit, bucket, uploads)?;
+    let rows = bucket.unwrap_or(unit.rows.len());
     let slots = packed.len();
     let mode = if owner.replaying() {
         Mode::Verify
     } else {
         Mode::Decode
     };
-    graphs::step(graphs, &owner.stream, rows, slots, mode, has_taps, || {
+    graphs::step(graphs, &owner.stream, rows, slots, mode, has_taps, || ops.section(header, |ops| {
         for (visit_idx, &visit) in visits.iter().enumerate() {
             let state = PackedVisitUnit {
                 unit: owner,
@@ -481,7 +496,7 @@ fn run_monolithic_step<'a, O: VisitOps<'a>>(
             ops.local_ffn(visit_idx, visit, unit, cfg, &state)?;
         }
         Ok(())
-    })?;
+    }))?;
     ops.end_io(unit, owner)?;
     for member in members(unit) {
         let placement = &mut placements[member.sequence];
@@ -495,7 +510,26 @@ fn run_monolithic_step<'a, O: VisitOps<'a>>(
     Ok(())
 }
 
+/// Upload a bucketed decode step's header (`live` of `bucket` rows; speculative when any
+/// member verifies more than one row) on the decode stream, after its packed metadata and
+/// before the graph records or replays. `None` (exact rows) uploads nothing.
+fn step_header<'a>(owner: &UnitOwner<'a>, packed: &[PackedMember], unit: &Unit, bucket: Option<usize>,
+    uploads: &mut crate::shared::token_table::RetainedUploads<'a>) -> Result<Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>> {
+    let Some(bucket) = bucket else { return Ok(None) };
+    let spec = packed.iter().any(|member| member.rows.len() > 1);
+    owner.upload_step_header(unit.rows.len(), bucket, spec, uploads).map(Some)
+}
+
 trait VisitOps<'a> {
+    /// The zero-waste bucket this step launches at (#650); `None` is exact rows.
+    fn bucket(&self) -> Option<usize> { None }
+    /// Run one step's 48 visits with `header` binding every launch to its `*_live` twin
+    /// ([`MiniKernels::section`]); `None` keeps the exact programs.
+    fn section(&mut self, header: Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,
+        body: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> where Self: Sized {
+        ensure!(header.is_none(), "Inkling 2 Mini visit ops without kernels cannot bucket");
+        body(self)
+    }
     fn begin_io(
         &mut self,
         unit: &Unit,
@@ -526,9 +560,18 @@ struct StatefulOps<'p, 's, 'a> {
     target: &'s MiniTargetWeights<'a>,
     local: &'s [Box<dyn Dispatcher + 'a>],
     io: &'p mut dyn UnitIo<'a>,
+    /// The bucket a monolithic decode step launches at; `None` keeps exact rows.
+    bucket: Option<usize>,
 }
 
 impl<'a> VisitOps<'a> for StatefulOps<'_, '_, 'a> {
+    fn bucket(&self) -> Option<usize> { self.bucket }
+    fn section(&mut self, header: Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,
+        body: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let kernels = self.kernels;
+        kernels.section(header, || body(self))
+    }
+
     fn begin_io(
         &mut self,
         unit: &Unit,
@@ -546,8 +589,8 @@ impl<'a> VisitOps<'a> for StatefulOps<'_, '_, 'a> {
         cfg: &Inkling2MiniConfig,
         state: &PackedVisitUnit<'_, 'a>,
     ) -> Result<()> {
-        self.io.tap(visit_idx, unit, state.unit)?;
-        let rows = unit.rows.len();
+        let rows = self.bucket.unwrap_or(unit.rows.len());
+        self.io.tap(visit_idx, unit, state.unit, rows, self.kernels.live_ptr())?;
         layers::begin_visit(self.kernels, state, self.target, cfg, visit, rows)
     }
 
@@ -559,7 +602,7 @@ impl<'a> VisitOps<'a> for StatefulOps<'_, '_, 'a> {
         cfg: &Inkling2MiniConfig,
         state: &PackedVisitUnit<'_, 'a>,
     ) -> Result<()> {
-        let rows = unit.rows.len();
+        let rows = self.bucket.unwrap_or(unit.rows.len());
         let experts = self.local[visit.layer].as_ref();
         layers::prepare_routes(self.kernels, state.unit, self.target, experts, visit.layer, rows)?;
         let expert_output = layers::dispatch_experts(state.unit, experts, rows)?;
@@ -670,7 +713,7 @@ impl<'a, O: VisitOps<'a>> PrefillHooks for PreparedUnitRunner<'_, 'a, O> {
             owner.prepare_bms_launch(super::super::inkling2::bms::PreparedLaunch::new(&prepared,
                 self.cache.layout.sequences,owner.layout.rows,self.cache.layout.pool_pages,owner.is_decode_attention())?)?;
         }
-        owner.packed_metadata(self.cache, &packed, uploads)?;
+        owner.packed_metadata(self.cache, &packed, None, uploads)?;
         self.members[unit.slot] = packed;
         Ok(())
     }

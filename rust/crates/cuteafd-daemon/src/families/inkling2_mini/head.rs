@@ -127,7 +127,7 @@ impl<'a> MiniHead<'a> {
                 Precision::Bf16,
                 tokens.len(),
             )?;
-            k.widen_zero(owner, owner.buffer("projection_input")?, owner.buffer("partial")?, tokens.len() * t.hidden)
+            k.widen_zero(owner, owner.buffer("projection_input")?, owner.buffer("partial")?, tokens.len(), t.hidden)
         })
     }
 
@@ -190,7 +190,8 @@ impl<'a> MiniHead<'a> {
                 owner,
                 owner.buffer("projection_input")?,
                 owner.buffer("partial")?,
-                tokens.len() * t.hidden,
+                tokens.len(),
+                t.hidden,
             )?;
             crate::shared::vision::still::inject_f32(
                 &owner.stream,

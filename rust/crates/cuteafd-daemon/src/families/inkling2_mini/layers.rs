@@ -53,6 +53,11 @@ pub(crate) struct MiniKernels<'a> {
     widen_add: cuteafd_ffi::Bf16F32Add<'a>,
     quant: cuteafd_ffi::programs::Program<'a>,
     sms: usize,
+    /// The `*_live` twin of `quant`, bound only for bucketed decode ([`MiniKernels::bind_live`]).
+    quant_live: Option<cuteafd_ffi::programs::Program<'a>>,
+    /// The decode owner's step header while a bucketed graph step records or runs eagerly
+    /// ([`MiniKernels::section`]); `None` everywhere else, so every launch is the exact program.
+    live: std::cell::Cell<Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>>,
 }
 
 /// Deterministic export capacity for runtime decode/verify kernels (`<= 64 -> m64`, `> 64 -> m128`).
@@ -254,6 +259,8 @@ impl<'a> MiniKernels<'a> {
             widen_add: programs.library().bf16_f32_add()?,
             quant,
             sms: programs.library().sm_count()? as usize,
+            quant_live: None,
+            live: std::cell::Cell::new(None),
         })
     }
 
@@ -290,11 +297,29 @@ impl<'a> MiniKernels<'a> {
             .with_context(|| format!("Inkling 2 Mini producer not bound: {op:?}"))
     }
 
-    pub fn widen_zero(&self, owner: &impl UnitBuffers<'a>, src: Buffer, dst: Buffer, count: usize) -> Result<()> {
+    /// One producer launch: the exact program, or its `*_live` twin inside a bucketed step.
+    ///
+    /// # Safety
+    /// As [`Producer::launch`].
+    unsafe fn produce(&self, op: Op, buffers: &[Buffer], rows: usize, residual: Option<(usize, usize)>,
+        stream: *mut std::ffi::c_void) -> Result<()> {
+        let producer = self.producer(op)?;
+        // SAFETY: forwarded caller contract; the step header outlives every replay.
+        unsafe { match self.live_ptr() {
+            None => producer.launch(buffers, rows, residual, stream),
+            Some(live) => producer.launch_live(buffers, rows, residual, live, stream),
+        } }
+    }
+
+    pub fn widen_zero(&self, owner: &impl UnitBuffers<'a>, src: Buffer, dst: Buffer, rows: usize, width: usize) -> Result<()> {
         let stream = owner.stream();
+        let count = rows * width;
         // SAFETY: disjoint retained planes; +0 sum preserves exact BF16 values in F32.
         unsafe {
-            if owner.decode_attention() {
+            if let Some(live) = self.live_ptr() {
+                ensure!(owner.decode_attention(), "Inkling 2 Mini bucketed widen outside the decode owner");
+                self.widen_add.launch_live(owner.buffer("decode_zero_bf16")?, src, dst, rows, width, live, stream.raw)
+            } else if owner.decode_attention() {
                 self.widen_add
                     .launch(owner.buffer("decode_zero_bf16")?, src, dst, count, stream.raw)
             } else {
@@ -314,21 +339,42 @@ impl<'a> MiniKernels<'a> {
         src_f32: Buffer,
         scratch_bf16: Buffer,
         dst_f32: Buffer,
-        count: usize,
+        rows: usize,
+        width: usize,
     ) -> Result<()> {
-        let stream = owner.stream();
-        // SAFETY: disjoint retained buffers on the same ordered stream.
-        unsafe {
-            self.narrow.launch(src_f32.ptr, scratch_bf16.ptr, count, stream.raw)?;
-        }
-        self.widen_zero(owner, scratch_bf16, dst_f32, count)
+        self.narrow_rows(owner, src_f32, scratch_bf16, rows, width)?;
+        self.widen_zero(owner, scratch_bf16, dst_f32, rows, width)
     }
 
-    fn copy_residual(&self, owner: &impl UnitBuffers<'a>, dst: Buffer, src: Buffer, bytes: usize) -> Result<()> {
+    /// F32 -> BF16 narrow of `rows` x `width` (the live twin inside a bucketed step).
+    fn narrow_rows(&self, owner: &impl UnitBuffers<'a>, src: Buffer, dst: Buffer, rows: usize, width: usize) -> Result<()> {
+        let stream = owner.stream().raw;
+        // SAFETY: the unit retains disjoint typed source and destination planes on its stream.
+        unsafe { match self.live_ptr() {
+            None => self.narrow.launch(src.ptr, dst.ptr, rows * width, stream),
+            Some(live) => self.narrow.launch_live(src.ptr, dst.ptr, rows, width, live, stream),
+        } }
+    }
+
+    /// F32 `a + b` over `rows` x `width` (the live twin inside a bucketed step).
+    fn add_rows(&self, owner: &impl UnitBuffers<'a>, a: Buffer, b: Buffer, output: Buffer, rows: usize, width: usize) -> Result<()> {
+        let stream = owner.stream().raw;
+        // SAFETY: the unit retains the three F32 planes on its stream; output is disjoint.
+        unsafe { match self.live_ptr() {
+            None => self.add.launch(a, b, output, rows * width, stream),
+            Some(live) => self.add.launch_live(a, b, output, rows, width, live, stream),
+        } }
+    }
+
+    fn copy_residual(&self, owner: &impl UnitBuffers<'a>, dst: Buffer, src: Buffer, rows: usize, row_bytes: usize) -> Result<()> {
         let stream = owner.stream();
+        let bytes = rows * row_bytes;
         // SAFETY: disjoint retained F32 arena planes.
         unsafe {
-            if owner.decode_attention() {
+            if let Some(live) = self.live_ptr() {
+                ensure!(owner.decode_attention(), "Inkling 2 Mini bucketed residual copy outside the decode owner");
+                self.copy.launch_rows_live(dst, src, row_bytes, rows, row_bytes, row_bytes, live, stream.raw)
+            } else if owner.decode_attention() {
                 self.copy.launch_rows(dst, src, bytes, 1, bytes, bytes, stream.raw)
             } else {
                 stream.device.library.copy_d2d_async(dst, src, bytes, stream.raw)
@@ -352,10 +398,7 @@ impl<'a> MiniKernels<'a> {
             Op::Norm { value, precision }
         };
         // SAFETY: disjoint typed planes on retained stream.
-        unsafe {
-            self.producer(op)?
-                .launch(&[input, weight, output], rows, None, owner.stream().raw)
-        }
+        unsafe { self.produce(op, &[input, weight, output], rows, None, owner.stream().raw) }
     }
 
     pub fn residual_norm(
@@ -371,7 +414,8 @@ impl<'a> MiniKernels<'a> {
     ) -> Result<()> {
         // SAFETY: arena has pitch owner.layout().rows, out has live-row pitch rows.
         unsafe {
-            self.producer(Op::ResidualNorm { queries })?.launch(
+            self.produce(
+                Op::ResidualNorm { queries },
                 &[arena, query, weight, output],
                 rows,
                 Some((owner.layout().rows, candidates)),
@@ -394,51 +438,26 @@ impl<'a> MiniKernels<'a> {
     ) -> Result<()> {
         if let Some((slot_stride, lag_stride, slots)) = owner.convolution_strides() {
             if let Some((replay, replay_stride)) = owner.convolution_replay(history)? {
+                let program = self.decode_replay(width, global, rows)?;
+                let buffers = [input, weight, dynamic, owner.buffer(history)?, owner.buffer("first")?,
+                    owner.buffer("conv_slots")?, output, replay];
                 // SAFETY: retained verify replay owner covers packed rows; capacity selects m64 <= 64, m128 > 64.
-                return unsafe {
-                    self.decode_replay(width, global, rows)?.launch(
-                            [
-                                input,
-                                weight,
-                                dynamic,
-                                owner.buffer(history)?,
-                                owner.buffer("first")?,
-                                owner.buffer("conv_slots")?,
-                                output,
-                                replay,
-                            ],
-                            rows,
-                            slots,
-                            slot_stride,
-                            lag_stride,
-                            replay_stride,
-                            owner.stream().raw,
-                        )
-                };
+                return unsafe { match self.live_ptr() {
+                    None => program.launch(buffers, rows, slots, slot_stride, lag_stride, replay_stride, owner.stream().raw),
+                    Some(live) => program.launch_live(buffers, rows, slots, slot_stride, lag_stride, replay_stride, live,
+                        owner.stream().raw),
+                } };
             }
+            let program = self.strided.get(&(width, global)).context("Mini strided conv not bound")?;
+            let buffers = [input, weight, dynamic, owner.buffer(history)?, owner.buffer("first")?,
+                owner.buffer("conv_slots")?, output];
             // SAFETY: strided views of the contiguous 48-slot FIR backing.
-            return unsafe {
-                self.strided
-                    .get(&(width, global))
-                    .context("Mini strided conv not bound")?
-                    .launch(
-                        [
-                            input,
-                            weight,
-                            dynamic,
-                            owner.buffer(history)?,
-                            owner.buffer("first")?,
-                            owner.buffer("conv_slots")?,
-                            output,
-                        ],
-                        rows,
-                        slots,
-                        slot_stride,
-                        lag_stride,
-                        owner.stream().raw,
-                    )
-            };
+            return unsafe { match self.live_ptr() {
+                None => program.launch(buffers, rows, slots, slot_stride, lag_stride, owner.stream().raw),
+                Some(live) => program.launch_live(buffers, rows, slots, slot_stride, lag_stride, live, owner.stream().raw),
+            } };
         }
+        ensure!(self.live.get().is_none(), "Inkling 2 Mini standalone convolution has no bucketed route");
         // SAFETY: cold standalone conv history.
         unsafe {
             self.producer(Op::Convolution {
@@ -476,6 +495,7 @@ impl<'a> MiniKernels<'a> {
         candidates: usize,
         add: bool,
     ) -> Result<()> {
+        ensure!(self.live.get().is_none(), "Inkling 2 Mini stock residual mix has no bucketed route");
         // SAFETY: arena has pitch owner.layout().rows, out has live-row pitch rows.
         unsafe {
             self.producer(Op::Residual {
@@ -507,6 +527,31 @@ impl<'a> MiniKernels<'a> {
             "Mini BF16 projection exceeds admitted views ({rows}x{k}->{n})"
         );
         // SAFETY: checked BF16 input/weight/output extents on retained stream.
+        unsafe { match self.live_ptr() {
+            None => self.projections_bf16.launch_checked(input.ptr, weight.ptr, output, rows, k, n, owner.stream().raw)?,
+            Some(live) => self.projections_bf16.launch_live(input.ptr, weight.ptr, output, rows, k, n, live,
+                owner.stream().raw)?,
+        } }
+        Ok(())
+    }
+
+    /// The exact ordered-K16 BF16 program at `rows`, even inside a bucketed step: only the
+    /// relative-bias projection ([`begin_visit`]) uses it. See its documented exception.
+    fn project_bf16_exact(
+        &self,
+        owner: &impl UnitBuffers<'a>,
+        input: Buffer,
+        weight: Buffer,
+        output: Buffer,
+        rows: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<()> {
+        ensure!(
+            input.bytes >= rows * k * 2 && weight.bytes >= n * k * 2 && output.bytes >= rows * n * 2,
+            "Mini BF16 projection exceeds admitted views ({rows}x{k}->{n})"
+        );
+        // SAFETY: as `project_bf16`.
         unsafe {
             self.projections_bf16
                 .launch_checked(input.ptr, weight.ptr, output, rows, k, n, owner.stream().raw)?;
@@ -529,11 +574,99 @@ impl<'a> MiniKernels<'a> {
             "Mini F32 projection exceeds admitted views ({rows}x{k}->{n})"
         );
         // SAFETY: checked BF16 input/weight and F32 output extents on retained stream.
-        unsafe {
-            self.projections_f32
-                .launch_checked(input.ptr, weight.ptr, output, rows, k, n, owner.stream().raw)?;
-        }
+        unsafe { match self.live_ptr() {
+            None => self.projections_f32.launch_checked(input.ptr, weight.ptr, output, rows, k, n, owner.stream().raw)?,
+            Some(live) => self.projections_f32.launch_live(input.ptr, weight.ptr, output, rows, k, n, live,
+                owner.stream().raw)?,
+        } }
         Ok(())
+    }
+
+    /// The step header's `live_rows` word inside a bucketed step.
+    pub(crate) fn live_ptr(&self) -> Option<*const u32> {
+        self.live.get().map(cuteafd_ffi::DecodeStepHeaderDeviceRef::live_rows_ptr)
+    }
+
+    /// Run `body` (one monolithic step's recording or eager issue) with every launch on its
+    /// `*_live` twin bound by `header`; `None` keeps the exact programs. Restores the
+    /// previous state even when `body` fails.
+    pub(crate) fn section<R>(&self, header: Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>, body: impl FnOnce() -> R) -> R {
+        struct Restore<'c>(&'c std::cell::Cell<Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>>,
+            Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) { self.0.set(self.1); }
+        }
+        let _restore = Restore(&self.live, self.live.replace(header));
+        body()
+    }
+
+    /// Bind every family `*_live` twin a bucketed step launches for the bound formats
+    /// ([`super::live::section_ops`]): producers, the integer-KV FIR, both decode attentions,
+    /// the expert-input quantizer and the BF16 projections' twins (never the relative-bias
+    /// projection's). Fails closed naming every missing or malformed twin.
+    pub(crate) fn bind_live(&mut self, programs: &'a Programs<'a>) -> Result<()> {
+        let mut issues = Vec::new();
+        for op in super::live::section_ops(self.kv_format, self.swa_format) {
+            let name = op.name()?;
+            match self.producers.get_mut(&name) {
+                Some(producer) => if let Err(error) = producer.bind_live(programs) { issues.push(format!("{error:#}")); },
+                None => issues.push(format!("{name} is not bound")),
+            }
+        }
+        for (width, global) in super::live::section_convolutions(self.kv_format, self.swa_format) {
+            for result in [self.strided.get_mut(&(width, global)).map(|p| p.bind_live(programs)),
+                self.replay.get_mut(&(width, global)).map(|p| p.bind_live(programs))] {
+                match result {
+                    Some(Ok(())) => (),
+                    Some(Err(error)) => issues.push(format!("{error:#}")),
+                    None => issues.push(format!("Mini h{width} convolution is not bound")),
+                }
+            }
+        }
+        for attention in [&mut self.local_decode, &mut self.global_decode] {
+            if let Err(error) = attention.bind_live(programs) { issues.push(format!("{error:#}")); }
+        }
+        let quant = cuteafd_ffi::live_program_name(&self.quant.spec().name);
+        match programs.spec_optional(&quant) {
+            Ok(Some(spec)) => match cuteafd_ffi::validate_live_twin(self.quant.spec(), spec, &[]).and_then(|()|
+                programs.program(&quant, &["source_ptr", "values_ptr", "scale_rows_ptr", "scale_mma_ptr", cuteafd_ffi::LIVE_ROWS_POINTER])) {
+                Ok(program) => self.quant_live = Some(program),
+                Err(error) => issues.push(format!("{quant}: {error:#}")),
+            },
+            Ok(None) => issues.push(quant),
+            Err(error) => issues.push(format!("{quant}: {error:#}")),
+        }
+        let relative = cuteafd_ffi::live_program_name(&ProjectionOutput::Bf16.program_name(64, 1024));
+        issues.extend(self.projections_bf16.bind_live(programs).into_iter().filter(|issue| !issue.starts_with(&relative)));
+        issues.extend(self.projections_f32.bind_live(programs));
+        ensure!(issues.is_empty(), "Inkling 2 Mini bucketed decode lacks zero-waste programs: {}", issues.join(", "));
+        Ok(())
+    }
+
+    /// Row-count route edges a bucket may never straddle: the BF16 projections' and the
+    /// controller up's row tiles, the fused attention-input projections' small-row kernel
+    /// limit, and the fixed controller-down and attention-input stock tile limits
+    /// ([`super::live::static_edges`]). The relative-bias projection runs its exact program
+    /// at `rows * heads` and is exempt (ordered-K16 keeps every row's bits on every tile).
+    pub(crate) fn route_edges(&self, programs: &Programs<'a>, max_rows: usize)
+        -> Result<Vec<crate::shared::decode_graph::ProjectionThreshold>> {
+        use crate::shared::decode_graph::ProjectionThreshold;
+        let mut edges = super::live::static_edges();
+        for (k, n, output) in super::live::SECTION_PROJECTIONS {
+            let spec = programs.spec(&output.program_name(k, n))?;
+            edges.extend(super::live::tile_edges(spec, max_rows).into_iter()
+                .map(|skinny_rows| ProjectionThreshold { name: "Inkling 2 Mini BF16 projection tile", skinny_rows }));
+        }
+        let up = programs.spec(&Op::ControllerUp.name()?)?;
+        edges.extend(super::live::tile_edges(up, max_rows).into_iter()
+            .map(|skinny_rows| ProjectionThreshold { name: "Inkling 2 Mini controller up tile", skinny_rows }));
+        for op in [Op::AttnInProjLocal, Op::AttnInProjGlobal] {
+            let spec = programs.spec(&op.name()?)?;
+            let small = spec.geometry["small_row_max"].as_u64().and_then(|rows| usize::try_from(rows).ok())
+                .context("Inkling 2 Mini attention-input projection lacks small_row_max")?;
+            edges.push(ProjectionThreshold { name: "Inkling 2 Mini attention-input small-row kernel", skinny_rows: small });
+        }
+        Ok(edges)
     }
 }
 
@@ -576,7 +709,7 @@ pub(crate) fn begin_visit<'a>(
         let out = b("ctrl_out")?;
         // SAFETY: fused AttnRes(dest) + CrossPass(4 queries) + LoopPairNorm(slots=3) in one launch.
         unsafe {
-            k.producer(Op::AttnCrossPairNorm { broadcast_dest: local })?.launch(
+            k.produce(Op::AttnCrossPairNorm { broadcast_dest: local },
                 &[
                     b("residual_arena")?,
                     query,
@@ -597,10 +730,10 @@ pub(crate) fn begin_visit<'a>(
             let fg_slot = slice(fg, slot * rows * 2 * HIDDEN * 4, rows * 2 * HIDDEN * 4)?;
             // SAFETY: each slot's dense views and the reusable split-K owner survive the stream.
             unsafe {
-                k.producer(Op::ControllerDown)?.launch(
+                k.produce(Op::ControllerDown,
                     &[p_slot, w(&format!("controllers.{stream_name}.down_weight"))?, r_slot, b("ctrl_down_partial")?],
                     rows, None, owner.stream().raw)?;
-                k.producer(Op::ControllerUp)?.launch(
+                k.produce(Op::ControllerUp,
                     &[r_slot, w(&format!("controllers.{stream_name}.forget_gain_weight"))?, fg_slot],
                     rows, None, owner.stream().raw)?;
             }
@@ -609,12 +742,11 @@ pub(crate) fn begin_visit<'a>(
         let norm_w = w(if local { "attn_norm.weight" } else { "qkv_input_norm.weight" })?;
         // SAFETY: fast 768-thread weight-preloaded F32 tanh blend + weighted RMSNorm -> BF16 [3, rows, 2304].
         unsafe {
-            k.producer(Op::LoopBlendNormFast {
+            k.produce(Op::LoopBlendNormFast {
                 slots: 3,
                 broadcast_dest: local,
                 broadcast_weight: local,
-            })?
-            .launch(&[dest, msg3, fg, norm_w, out], rows, None, owner.stream().raw)?;
+            }, &[dest, msg3, fg, norm_w, out], rows, None, owner.stream().raw)?;
         }
         (
             slice(out, 0, rows * HIDDEN * 2)?,
@@ -671,7 +803,7 @@ pub(crate) fn begin_visit<'a>(
     if local {
         // SAFETY: disjoint retained input, weight, and output planes on ordered stream.
         unsafe {
-            k.producer(Op::AttnInProjLocal)?.launch(
+            k.produce(Op::AttnInProjLocal,
                 &[
                     xq, xk, xv,
                     w("attn.wq_du.weight")?, w("attn.wr_du.weight")?, w("attn.gate_attn.weight")?,
@@ -684,7 +816,7 @@ pub(crate) fn begin_visit<'a>(
     } else {
         // SAFETY: disjoint retained input, weight, and output planes on ordered stream.
         unsafe {
-            k.producer(Op::AttnInProjGlobal)?.launch(
+            k.produce(Op::AttnInProjGlobal,
                 &[
                     xq, xk, xv,
                     w("attn.wq_du.weight")?, w("attn.wr_du.weight")?, w("attn.gate_attn.weight")?,
@@ -713,10 +845,10 @@ pub(crate) fn begin_visit<'a>(
             _ => anyhow::bail!("Mini K/V replay availability disagrees"),
         };
         let w_suffix = if local { "weight" } else { "static_w" };
+        let prep = k.producer(Op::AttnPrep { local, fp8, replay })?;
         // SAFETY: fused Q/R clip + R zero-pad + K/V conv/commit/clip/norm/pack in one launch.
         unsafe {
-            k.producer(Op::AttnPrep { local, fp8, replay })?.launch_attn_prep(
-                &[
+            let buffers = [
                     b("q")?,
                     w("attn.q_l2_clip.scale")?,
                     b("r")?,
@@ -738,18 +870,22 @@ pub(crate) fn begin_visit<'a>(
                     if local { b("kv_step")? } else { b("global_cache")? },
                     k_replay_buf,
                     v_replay_buf,
-                ],
-                rows,
-                slot_stride,
-                lag_stride,
-                replay_stride,
-                owner.stream().raw,
-            )?;
+                ];
+            match k.live_ptr() {
+                None => prep.launch_attn_prep(&buffers, rows, slot_stride, lag_stride, replay_stride, owner.stream().raw)?,
+                Some(live) => prep.launch_attn_prep_live(&buffers, rows, slot_stride, lag_stride, replay_stride, live,
+                    owner.stream().raw)?,
+            }
         }
+        // Relative-bias exception (#650, not zero-waste): inside a bucketed step the 64->1024
+        // BF16 projection runs its exact program over all `rows * heads` bucket rows. It is
+        // row-independent (a padded row only rewrites its own `relative` rows from stale
+        // `relative_input`, which padded attention tiles never read) and ordered-K16 keeps every
+        // row's bits at every width, so a live row keeps the bits of an exact-row launch.
         let mut first = 0;
         while first < rows * HEADS {
             let count = (rows * HEADS - first).min(4096);
-            k.project_bf16(
+            k.project_bf16_exact(
                 owner,
                 slice(b("relative_input")?, first * 64 * 2, count * 64 * 2)?,
                 w("attn.rel_logits_proj.padded")?,
@@ -766,7 +902,7 @@ pub(crate) fn begin_visit<'a>(
             ("k", "k_bf16", "k_f32", "conv_k", "k_conv_history"),
             ("v", "v_bf16", "v_f32", "conv_v", "v_conv_history"),
         ] {
-            k.widen_zero(owner, b(bf16_name)?, b(f32_name)?, rows * KV_WIDTH)?;
+            k.widen_zero(owner, b(bf16_name)?, b(f32_name)?, rows, KV_WIDTH)?;
             let dynamic = if local {
                 b(f32_name)?
             } else {
@@ -783,11 +919,8 @@ pub(crate) fn begin_visit<'a>(
                 !local,
                 rows,
             )?;
-            // Exact `.to(bf16)` at model.py:245.
-            // SAFETY: disjoint conv_k/conv_v (F32) and k_bf16/v_bf16 (BF16).
-            unsafe {
-                k.narrow.launch(b(conv_name)?.ptr, b(bf16_name)?.ptr, rows * KV_WIDTH, owner.stream().raw)?;
-            }
+            // Exact `.to(bf16)` at model.py:245; disjoint conv_k/conv_v (F32) and k_bf16/v_bf16 (BF16).
+            k.narrow_rows(owner, b(conv_name)?, b(bf16_name)?, rows, KV_WIDTH)?;
         }
 
         // 5. L2 clip on Q, R, K (BF16 I/O, F32 internals) and unweighted RMSNorm on V (F32 input -> BF16).
@@ -802,13 +935,12 @@ pub(crate) fn begin_visit<'a>(
             };
             // SAFETY: BF16 I/O clip producers with F32 norm/scale/log-scale internals.
             unsafe {
-                k.producer(Op::Clip {
+                k.produce(Op::Clip {
                     relative,
                     key,
                     global: !local && !key,
                     precision: Precision::Bf16,
-                })?
-                .launch(
+                },
                     &[b(source)?, scale, b("positions")?, b(output)?],
                     rows,
                     None,
@@ -817,11 +949,17 @@ pub(crate) fn begin_visit<'a>(
             }
         }
         // Op::Norm reads F32; widen exact BF16-rounded conv_v into v_f32 first.
-        k.widen_zero(owner, b("v_bf16")?, b("v_f32")?, rows * KV_WIDTH)?;
+        k.widen_zero(owner, b("v_bf16")?, b("v_f32")?, rows, KV_WIDTH)?;
         k.norm(owner, b("v_f32")?, b("v_f32")?, b("v_norm")?, true, Precision::Bf16, rows)?;
 
         // 6. Pad R to K=64 and compute BF16 relative bias `[rows * 24, 1024]`.
+        // Relative-bias exception (#650, not zero-waste): inside a bucketed step the pad copy
+        // and the 64->1024 BF16 projection run their exact programs over all `rows * heads`
+        // bucket rows, as in the fused branch above. Both are row-independent and padded
+        // attention tiles never read their rows, so a live row keeps its bits.
         let lib = owner.stream().device.library;
+        ensure!(k.live.get().is_none() || owner.decode_attention(),
+            "Inkling 2 Mini bucketed relative pad outside the decode owner");
         // SAFETY: disjoint retained unit buffers on the same ordered stream.
         unsafe {
             if owner.decode_attention() {
@@ -843,7 +981,7 @@ pub(crate) fn begin_visit<'a>(
         let mut first = 0;
         while first < rows * HEADS {
             let count = (rows * HEADS - first).min(4096);
-            k.project_bf16(
+            k.project_bf16_exact(
                 owner,
                 slice(b("relative_input")?, first * 64 * 2, count * 64 * 2)?,
                 w("attn.rel_logits_proj.padded")?,
@@ -859,11 +997,10 @@ pub(crate) fn begin_visit<'a>(
         // SAFETY: disjoint k_clipped, v_norm, slots, and target cache plane.
         if local || k.kv_format.bms_layout().is_none() {
         unsafe {
-            k.producer(Op::KvPack {
+            k.produce(Op::KvPack {
                 precision: Precision::Bf16,
                 format: if local { k.swa_format } else { k.kv_format },
-            })?
-            .launch(
+            },
                 &[
                     b("k_clipped")?,
                     b("v_norm")?,
@@ -889,6 +1026,9 @@ pub(crate) fn begin_visit<'a>(
     } else {
         (rows.div_ceil(tile_rows), 1, owner.layout().metadata.page_table_width, 1088)
     };
+    // A bucketed decode step attends every bucket row as its own tile (padded tiles exit on
+    // the header): the captured `tiles` scalar is the bucket, never the live count.
+    let tiles = if k.live.get().is_some() { rows } else { tiles };
     let batch = Batch {
         rows,
         tiles,
@@ -903,16 +1043,14 @@ pub(crate) fn begin_visit<'a>(
     };
     if local {
         let attention = if decode { k.decode_attention(true, rows)? } else { &k.local };
-        attention.local(
-            batch,
-            Local {
-                ring: b("ring")?,
-                ring_stride_records,
-                ring_slots: b("ring_slots")?,
-                first: b("first")?,
-            },
-            owner.stream().raw,
-        )?;
+        let local = Local { ring: b("ring")?, ring_stride_records, ring_slots: b("ring_slots")?, first: b("first")? };
+        match k.live_ptr() {
+            None => attention.local(batch, local, owner.stream().raw)?,
+            // SAFETY: `live` is the decode owner's admitted step header (`UnitOwner::step_header`)
+            // on its device, uploaded on this stream before the step and before every replay,
+            // with live <= rows; the decode owner keeps it resident for the graph bank's lifetime.
+            Some(live) => unsafe { attention.local_live(batch, local, live, owner.stream().raw)? },
+        }
     } else {
         let attention = if decode { k.decode_attention(false, rows)? } else { &k.global };
         let cache_buffer=b("global_cache")?;
@@ -921,6 +1059,7 @@ pub(crate) fn begin_visit<'a>(
         let global=Global {pages:cache_buffer.bytes/stride,page_table:b("page_table")?,table_width,tables,
             table_indices:b("table_indices")?,first:b("first")?};
         if k.kv_format.bms_layout().is_some() {
+            ensure!(k.live.get().is_none(), "Inkling 2 Mini BMS pages have no bucketed route");
             let (unit,cache,cache_slot,members)=owner.packed().context("Mini BMS requires a prepared packed unit")?;
             ensure!(cache_slot==visit.cache_slot,"Mini BMS logical visit mismatch");
             let rank=cache.bms().context("Mini BMS rank owner absent")?;
@@ -935,14 +1074,18 @@ pub(crate) fn begin_visit<'a>(
                 // rank stream; all inputs and persistent owners survive drain.
                 unsafe {writer.launch(args,rank.plan.staging,!decode,owner.stream().raw)}
             },||attention.global(batch,global,owner.stream().raw)))?;
-        } else {attention.global(batch,global,owner.stream().raw)?;}
+        } else { match k.live_ptr() {
+            None => attention.global(batch,global,owner.stream().raw)?,
+            // SAFETY: as the local launch above (the same admitted step header and stream).
+            Some(live) => unsafe { attention.global_live(batch, global, live, owner.stream().raw)? },
+        } }
     }
 
     // 8 & 9. Output gate, wo_ud, fused post-attn conv+residual update, and MLP input (AttnRes+Norm or controller).
     // SAFETY: disjoint BF16 attended/gate/gated buffers.
     unsafe {
-        k.producer(Op::Gate { precision: Precision::Bf16 })?
-            .launch(&[b("attended")?, b("gate")?, b("gate")?, b("gated")?], rows, None, owner.stream().raw)?;
+        k.produce(Op::Gate { precision: Precision::Bf16 },
+            &[b("attended")?, b("gate")?, b("gate")?, b("gated")?], rows, None, owner.stream().raw)?;
     }
     k.project_bf16(owner, b("gated")?, w("attn.wo_ud.weight")?, b("branch_bf16")?, rows, Q_WIDTH, HIDDEN)?;
     let partial = b("partial")?;
@@ -959,14 +1102,13 @@ pub(crate) fn begin_visit<'a>(
             None => (false, b("mixed")?, 0),
         };
         let out_base = if site.starts_block { b("attention")? } else { b("branch")? };
+        let conv = k.producer(Op::PostAttnConv {
+            starts_block: site.starts_block,
+            replay,
+        })?;
         // SAFETY: fused BF16->attn_sconv->commit->BF16-round->add/copy->arena update in one launch.
         unsafe {
-            k.producer(Op::PostAttnConv {
-                starts_block: site.starts_block,
-                replay,
-            })?
-            .launch_post_conv(
-                &[
+            let buffers = [
                     b("branch_bf16")?,
                     w("attn_sconv.weight")?,
                     b("attn_conv_history")?,
@@ -976,18 +1118,16 @@ pub(crate) fn begin_visit<'a>(
                     arena,
                     out_base,
                     rep_buf,
-                ],
-                rows,
-                owner.layout().rows,
-                site.mlp_candidates - 1,
-                slot_stride,
-                lag_stride,
-                rep_stride,
-                owner.stream().raw,
-            )?;
+                ];
+            match k.live_ptr() {
+                None => conv.launch_post_conv(&buffers, rows, owner.layout().rows, site.mlp_candidates - 1,
+                    slot_stride, lag_stride, rep_stride, owner.stream().raw)?,
+                Some(live) => conv.launch_post_conv_live(&buffers, rows, owner.layout().rows, site.mlp_candidates - 1,
+                    slot_stride, lag_stride, rep_stride, live, owner.stream().raw)?,
+            }
         }
     } else {
-        k.widen_zero(owner, b("branch_bf16")?, b("branch")?, rows * HIDDEN)?;
+        k.widen_zero(owner, b("branch_bf16")?, b("branch")?, rows, HIDDEN)?;
         k.convolution(
             owner,
             b("branch")?,
@@ -1000,16 +1140,14 @@ pub(crate) fn begin_visit<'a>(
             rows,
         )?;
         // Exact `conv = short_conv(attn, attn_sconv).to(bf16); out = conv.float()`.
-        k.round_bf16_f32(owner, b("mixed")?, b("branch_bf16")?, b("attention")?, rows * HIDDEN)?;
+        k.round_bf16_f32(owner, b("mixed")?, b("branch_bf16")?, b("attention")?, rows, HIDDEN)?;
         if site.starts_block {
-            k.copy_residual(owner, slice(arena, (site.attention_candidates - 1) * stride, rows * HIDDEN * 4)?, partial, rows * HIDDEN * 4)?;
-            k.copy_residual(owner, slice(arena, (site.mlp_candidates - 1) * stride, rows * HIDDEN * 4)?, b("attention")?, rows * HIDDEN * 4)?;
+            k.copy_residual(owner, slice(arena, (site.attention_candidates - 1) * stride, rows * HIDDEN * 4)?, partial, rows, HIDDEN * 4)?;
+            k.copy_residual(owner, slice(arena, (site.mlp_candidates - 1) * stride, rows * HIDDEN * 4)?, b("attention")?, rows, HIDDEN * 4)?;
         } else {
-            // SAFETY: partial + attention -> branch (F32, unrounded per model.py:328).
-            unsafe {
-                k.add.launch(partial, b("attention")?, b("branch")?, rows * HIDDEN, owner.stream().raw)?;
-            }
-            k.copy_residual(owner, slice(arena, (site.mlp_candidates - 1) * stride, rows * HIDDEN * 4)?, b("branch")?, rows * HIDDEN * 4)?;
+            // partial + attention -> branch (F32, unrounded per model.py:328).
+            k.add_rows(owner, partial, b("attention")?, b("branch")?, rows, HIDDEN)?;
+            k.copy_residual(owner, slice(arena, (site.mlp_candidates - 1) * stride, rows * HIDDEN * 4)?, b("branch")?, rows, HIDDEN * 4)?;
         }
     }
     let mlp_query = target.operand(&format!("model.llm.attn_res.mlp_queries.{layer}"))?.buffer;
@@ -1020,7 +1158,7 @@ pub(crate) fn begin_visit<'a>(
         let fg0 = slice(b("ctrl_fg")?, 0, rows * 2 * HIDDEN * 4)?;
         // SAFETY: fused MLP AttnRes + LoopPairNorm(slots=1) in one launch.
         unsafe {
-            k.producer(Op::ResidualPairNorm)?.launch(
+            k.produce(Op::ResidualPairNorm,
                 &[arena, mlp_query, msg_mlp, b("mixed")?, p0],
                 rows,
                 Some((owner.layout().rows, site.mlp_candidates)),
@@ -1029,18 +1167,18 @@ pub(crate) fn begin_visit<'a>(
         }
         // SAFETY: retained dense MLP controller views and unit-owned split-K workspace.
         unsafe {
-            k.producer(Op::ControllerDown)?.launch(
+            k.produce(Op::ControllerDown,
                 &[p0, w("controllers.mlp.down_weight")?, r0, b("ctrl_down_partial")?], rows, None, owner.stream().raw)?;
-            k.producer(Op::ControllerUp)?.launch(
+            k.produce(Op::ControllerUp,
                 &[r0, w("controllers.mlp.forget_gain_weight")?, fg0], rows, None, owner.stream().raw)?;
         }
+        // SAFETY: fast weight-preloaded F32 tanh blend + weighted RMSNorm on retained planes.
         unsafe {
-            k.producer(Op::LoopBlendNormFast {
+            k.produce(Op::LoopBlendNormFast {
                 slots: 1,
                 broadcast_dest: false,
                 broadcast_weight: false,
-            })?
-            .launch(
+            },
                 &[b("mixed")?, msg_mlp, fg0, w("mlp_norm.weight")?, b("projection_input")?],
                 rows,
                 None,
@@ -1087,7 +1225,7 @@ pub(crate) fn prepare_routes<'a>(
     // Keep stock 128-thread router at decode/verify rows (faster at M=1..64 than single-warp).
     let router_op = if rows > 64 { Op::FastRouter } else { Op::Router };
     unsafe {
-        k.producer(router_op)?.launch(
+        k.produce(router_op,
             &[
                 owner.buffer("route_logits")?,
                 target.operand(&format!("{prefix}.mlp.gate.bias"))?.buffer,
@@ -1102,22 +1240,19 @@ pub(crate) fn prepare_routes<'a>(
     if experts.wire_input() {
         let wire = owner.buffer("expert_wire")?;
         let grid = (rows * (HIDDEN / 32).div_ceil(8)).div_ceil(8).min(k.sms * 4).max(1);
-        // SAFETY: MXFP8 wire quantizer writes 2304 E4M3 + 72 UE8M0 bytes per row.
-        unsafe {
-            k.quant.launch(
-                &[
-                    owner.buffer("projection_input")?.ptr,
-                    wire.ptr,
-                    wire.ptr.cast::<u8>().wrapping_add(HIDDEN).cast(),
-                    wire.ptr,
-                ],
-                &[
-                    cuteafd_ffi::programs::Scalar::I32(rows as i32),
-                    cuteafd_ffi::programs::Scalar::I32(grid as i32),
-                ],
-                owner.stream().raw,
-            )?;
-        }
+        let mut pointers = vec![owner.buffer("projection_input")?.ptr, wire.ptr,
+            wire.ptr.cast::<u8>().wrapping_add(HIDDEN).cast(), wire.ptr];
+        let scalars = [cuteafd_ffi::programs::Scalar::I32(rows as i32), cuteafd_ffi::programs::Scalar::I32(grid as i32)];
+        // SAFETY: MXFP8 wire quantizer writes 2304 E4M3 + 72 UE8M0 bytes per row; a bucketed
+        // step's twin also reads the decode owner's retained step header.
+        unsafe { match k.live_ptr() {
+            None => k.quant.launch(&pointers, &scalars, owner.stream().raw)?,
+            Some(live) => {
+                pointers.push(live.cast_mut().cast());
+                k.quant_live.as_ref().context("bucketed decode requires the bound inkling2_mini_expert_input_quant_live")?
+                    .launch(&pointers, &scalars, owner.stream().raw)?
+            }
+        } }
     }
     Ok(())
 }
@@ -1167,10 +1302,10 @@ pub(crate) fn join_visit<'a>(
             Some((buf, s)) => (true, buf, s),
             None => (false, b("mixed")?, 0),
         };
+        let conv = k.producer(Op::PostMlpConvResidual { replay })?;
         // SAFETY: fused BF16 expert_output -> mlp_sconv -> commit -> BF16 round -> add base -> BF16 round -> partial & arena.
         unsafe {
-            k.producer(Op::PostMlpConvResidual { replay })?.launch_post_conv(
-                &[
+            let buffers = [
                     expert_output,
                     target.operand(&format!("model.llm.layers.{layer}.mlp_sconv.weight"))?.buffer,
                     b("mlp_conv_history")?,
@@ -1180,18 +1315,16 @@ pub(crate) fn join_visit<'a>(
                     partial,
                     arena,
                     rep_buf,
-                ],
-                rows,
-                owner.layout().rows,
-                site.mlp_candidates - 1,
-                slot_stride,
-                lag_stride,
-                rep_stride,
-                owner.stream().raw,
-            )?;
+                ];
+            match k.live_ptr() {
+                None => conv.launch_post_conv(&buffers, rows, owner.layout().rows, site.mlp_candidates - 1,
+                    slot_stride, lag_stride, rep_stride, owner.stream().raw)?,
+                Some(live) => conv.launch_post_conv_live(&buffers, rows, owner.layout().rows, site.mlp_candidates - 1,
+                    slot_stride, lag_stride, rep_stride, live, owner.stream().raw)?,
+            }
         }
     } else {
-        k.widen_zero(owner, expert_output, b("mlp")?, rows * HIDDEN)?;
+        k.widen_zero(owner, expert_output, b("mlp")?, rows, HIDDEN)?;
         k.convolution(
             owner,
             b("mlp")?,
@@ -1204,37 +1337,37 @@ pub(crate) fn join_visit<'a>(
             rows,
         )?;
         // Exact `mlp = short_conv(moe, mlp_sconv).to(bf16)`.
-        k.round_bf16_f32(owner, b("mixed")?, b("branch_bf16")?, b("mlp")?, rows * HIDDEN)?;
+        k.round_bf16_f32(owner, b("mixed")?, b("branch_bf16")?, b("mlp")?, rows, HIDDEN)?;
 
-        // Exact `return (out + mlp.float()).to(bf16), blocks` (model.py:340).
-        // SAFETY: base + mlp -> mixed (F32), then round BF16 -> partial (F32 holding exact BF16).
-        unsafe {
-            k.add.launch(base, b("mlp")?, b("mixed")?, rows * HIDDEN, owner.stream().raw)?;
-        }
-        k.round_bf16_f32(owner, b("mixed")?, b("branch_bf16")?, partial, rows * HIDDEN)?;
+        // Exact `return (out + mlp.float()).to(bf16), blocks` (model.py:340):
+        // base + mlp -> mixed (F32), then round BF16 -> partial (F32 holding exact BF16).
+        k.add_rows(owner, base, b("mlp")?, b("mixed")?, rows, HIDDEN)?;
+        k.round_bf16_f32(owner, b("mixed")?, b("branch_bf16")?, partial, rows, HIDDEN)?;
         k.copy_residual(
             owner,
             slice(arena, (site.mlp_candidates - 1) * stride, rows * HIDDEN * 4)?,
             partial,
-            rows * HIDDEN * 4,
+            rows,
+            HIDDEN * 4,
         )?;
     }
 
     // Loop boundary bookkeeping (exact reference/model.py:367-375):
     let row_bytes = rows * HIDDEN * 4;
+    let width = HIDDEN * 4;
     if !visit.in_core && layer + 1 == cfg.loop_cfg.core_start {
         // End of prelude (visit 5, layer 5): save pre-core (partial = h_after_L5, block0 = embed_normed).
-        k.copy_residual(owner, b("pre_core_partial")?, partial, row_bytes)?;
-        k.copy_residual(owner, b("pre_core_blocks")?, slice(arena, 0, row_bytes)?, row_bytes)?;
+        k.copy_residual(owner, b("pre_core_partial")?, partial, rows, width)?;
+        k.copy_residual(owner, b("pre_core_blocks")?, slice(arena, 0, row_bytes)?, rows, width)?;
     } else if visit.in_core && layer + 1 == cfg.loop_cfg.core_end && visit.pass + 1 < cfg.loop_cfg.num_passes {
         // End of core pass 0 (visit 17) or pass 1 (visit 29):
         // Save prev_pass_arena = [h_after_L11 (arena[2]), h_after_L17 (partial)], then restart core!
         let prev = b("prev_pass_arena")?;
-        k.copy_residual(owner, slice(prev, 0, row_bytes)?, slice(arena, 2 * stride, row_bytes)?, row_bytes)?;
-        k.copy_residual(owner, slice(prev, stride, row_bytes)?, partial, row_bytes)?;
-        k.copy_residual(owner, partial, b("pre_core_partial")?, row_bytes)?;
-        k.copy_residual(owner, slice(arena, 0, row_bytes)?, b("pre_core_blocks")?, row_bytes)?;
-        k.copy_residual(owner, slice(arena, stride, row_bytes)?, b("pre_core_partial")?, row_bytes)?;
+        k.copy_residual(owner, slice(prev, 0, row_bytes)?, slice(arena, 2 * stride, row_bytes)?, rows, width)?;
+        k.copy_residual(owner, slice(prev, stride, row_bytes)?, partial, rows, width)?;
+        k.copy_residual(owner, partial, b("pre_core_partial")?, rows, width)?;
+        k.copy_residual(owner, slice(arena, 0, row_bytes)?, b("pre_core_blocks")?, rows, width)?;
+        k.copy_residual(owner, slice(arena, stride, row_bytes)?, b("pre_core_partial")?, rows, width)?;
     }
     Ok(())
 }

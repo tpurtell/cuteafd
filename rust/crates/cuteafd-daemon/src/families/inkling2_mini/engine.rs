@@ -319,6 +319,32 @@ impl<'a> Execution<'a> {
 
     /// Pre-captures the shipping exact-row decode/verify graph set at startup so
     /// C1..C16 serving runs capture-free and with zero eager fallbacks.
+    /// Resolve a bound `--decode-graph-buckets on` on the placed execution (#650) once its
+    /// graph bank attached and before the expert module pins drop: check every projection,
+    /// controller, attention-input and routed-expert route edge on the ladder, then key the
+    /// bank on zero-waste buckets. Fails closed on anything a bucketed step would lack, as
+    /// the startup decision does.
+    pub(super) fn bind_buckets(&mut self, programs: &'a cuteafd_ffi::programs::Programs<'a>,
+        modules: &[cuteafd_ffi::fp8_moe::Fp8MoeModule], decode_graphs: bool,
+        policy: cuteafd_loader::placement::graph_reserve::Resolved, taps: bool) -> Result<()> {
+        use crate::shared::decode_graph::{DecodeGraphBuckets, DecodeGraphState};
+        let layout = &self.requests.decode.layout;
+        let decode_rows = layout.rows;
+        let facts = super::live::facts(DecodeGraphState::effective(decode_graphs, [policy]),
+            layout.kv_format, layout.swa_format, decode_rows)?;
+        let mut edges = self.kernels.route_edges(programs, decode_rows)?;
+        anyhow::ensure!(!modules.is_empty(), "Inkling 2 Mini bucketed decode requires its routed expert packages");
+        for module in modules {
+            edges.extend(super::live::expert_edges(&module.info().capacities, decode_rows,
+                |capacity, rows| module.arithmetic_route_for_capacity(capacity, rows))?);
+        }
+        let library = self.requests.decode.stream.device.library;
+        let active = super::live::decide(DecodeGraphBuckets::On, &facts, &edges, taps,
+            |facts| super::live::missing_live(facts, programs, library))?;
+        anyhow::ensure!(active, "Inkling 2 Mini decode graph buckets did not resolve on after startup bound them");
+        self.graphs.as_mut().context("Inkling 2 Mini bucketed decode requires its graph bank")?.bucket_on(decode_rows)
+    }
+
     pub(super) fn prewarm_graphs(&mut self, max_sequences: usize) -> Result<(usize, usize)> {
         if self.graphs.is_none() {
             return Ok((0, 0));
@@ -328,7 +354,11 @@ impl<'a> Execution<'a> {
         };
         let has_draft = self.draft.is_some();
         let decode_rows = self.requests.decode.layout.rows;
-        let keys = super::graphs::shipping_prewarm_keys(max_sequences, decode_rows, has_draft);
+        let mut keys = super::graphs::shipping_prewarm_keys(max_sequences, decode_rows, has_draft);
+        if self.graphs.as_ref().is_some_and(|graphs| graphs.bucketed()) {
+            // A bucketed bank captures each rung once, at `live = bucket` (#650).
+            keys = super::graphs::bucket_prewarm_keys(&keys, decode_rows);
+        }
         if keys.is_empty() {
             return Ok((0, 0));
         }
@@ -405,7 +435,9 @@ impl<'a> Execution<'a> {
                     on_logits: &mut |_, _, _| Ok(()),
                 };
                 Stateful {
-                    graphs: if capture { exec.graphs.as_mut() } else { None },
+                    // The eager pass also reads the bank's bucket mode, so a bucketed launch
+                    // warms its `*_live` twins before any capture (it never captures).
+                    graphs: exec.graphs.as_mut(),
                     kernels: &exec.kernels,
                     owners: std::slice::from_ref(&exec.requests.decode),
                     cache: &exec.requests.cache,

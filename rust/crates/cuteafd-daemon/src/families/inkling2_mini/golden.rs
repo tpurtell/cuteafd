@@ -212,6 +212,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
             prewarm_graphs: false,
             vision: &vision,
             decode_graphs: true,
+            decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets::Off,
         },
         super::startup::WholeUse::Golden,
     )?;
