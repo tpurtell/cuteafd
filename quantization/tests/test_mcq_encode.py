@@ -157,13 +157,12 @@ def test_contract_bars_are_enforced(monkeypatch):
         encode.encode_capture({"m": weight}, raw, "cpu", codecs=(codec,), widths=(5,))
 
 
-def test_every_expert_width_has_a_held_out_bar_about_10x_per_2_bits():
+def test_every_expert_width_has_a_held_out_bar_that_tightens_with_width():
     # verify.py looks up ERROR_BARS[bits] for every routed width, K2 and K3 included (#607 second pass).
     assert set(encode.ERROR_BARS) == {2, 3, 4, 6, 8}
     widths = sorted(encode.ERROR_BARS)
     assert all(encode.ERROR_BARS[low] > encode.ERROR_BARS[high] for low, high in zip(widths, widths[1:]))
-    for low in (2, 4, 6):
-        assert math.isclose(encode.ERROR_BARS[low] / encode.ERROR_BARS[low + 2], 10)
+    assert encode.ERROR_BARS[2] == 8e-2 and encode.ERROR_BARS[3] == 2e-2
 
 
 def test_two_streams_are_bit_exact_with_serial():

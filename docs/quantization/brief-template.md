@@ -70,7 +70,7 @@ A brief does not restate these. Each is enforced by code and by the MCQ test sui
 - **Audit** over the complete download: every tensor has one role, the planned files and the working set are reported. Read it before anything else runs.
 - **Preflight:** the calibration path against the vendor forward on held-out prompt tails, for every block kind, the head and the drafter. A run refuses to start without a passed preflight bound to the same source, recipe, pins and corpus.
 - **Pilot:** in its own run root and output (§0), `run --layers N` with N chosen to reach the first routed layer (and each attention kind when that is cheap), then `verify --layers N`. Report before the full run: held-out NMSE per width, the recovery distribution, wall time per layer by stage, the disk and memory peaks from the admission event, and anything odd.
-- **Bars** (held-out NMSE from packed bytes): K8 ≤ 1e-4, K6 ≤ 1e-3, experts ≤ 1e-2 at K4, 3e-2 at K3 and 1e-1 at K2, all finite. They catch broken encodes; quality is the engine's fidelity verdict.
+- **Bars** (held-out NMSE from packed bytes): K8 ≤ 1e-4, K6 ≤ 1e-3, experts ≤ 1e-2 at K4, 2e-2 at K3 and 8e-2 at K2, all finite. They catch broken encodes; quality is the engine's fidelity verdict.
 - These are not quality gates. Quant quality is the engine's generated-row verdict on the published package.
 
 ## 4. Report

@@ -24,9 +24,10 @@ import torch
 
 from . import fork
 
-# Held-out NMSE bars per width (about 10x per 2 bits). They catch a broken encode; they are not quality
-# gates: quant quality is the engine's fidelity verdict.
-ERROR_BARS = {8: 1e-4, 6: 1e-3, 4: 1e-2, 3: 3e-2, 2: 1e-1}
+# Held-out NMSE bars per width. They catch a broken encode; they are not quality gates: quant quality is
+# the engine's fidelity verdict. K3 and K2 are about 2x the worst held-out error the Qwen4-35B-A3B pilot
+# measured (#607 second pass, job #11632: K3 1.01e-2; K2 3.66-3.76e-2 across MCG, MUL1 and FITQ).
+ERROR_BARS = {8: 1e-4, 6: 1e-3, 4: 1e-2, 3: 2e-2, 2: 8e-2}
 SEED, SIGMA = 787, .025
 EXPERT_BATCH = 32          # routed projections per batched encode: one two-part stage of a 16-expert group
 
