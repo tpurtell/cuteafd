@@ -197,6 +197,11 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 <td width="27%" valign="top">n/a<br><sub>—</sub></td>
 </tr>
 <tr>
+<td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>Qwen/Qwen4-35B-A3B-FP8</sub><br><sub>fp8-block128x128/f32</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-12-smoke-qwen4-35b-a3b-fp8-1rtx-qwen4-35b-a3b-fp8-min/card.svg"><img src="benchmarks/qwen4_moe/2026-12-12-smoke-qwen4-35b-a3b-fp8-1rtx-qwen4-35b-a3b-fp8-min/card.svg" alt="Qwen/Qwen4-35B-A3B-FP8 on 1× RTX PRO 6000 @ gpu-powerd 430 W (425–525)"></a><br><sub>1× RTX</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-12-smoke-qwen4-35b-a3b-fp8-2rtx-qwen4-35b-a3b-fp8-max/card.svg"><img src="benchmarks/qwen4_moe/2026-12-12-smoke-qwen4-35b-a3b-fp8-2rtx-qwen4-35b-a3b-fp8-max/card.svg" alt="Qwen/Qwen4-35B-A3B-FP8 on 2× RTX PRO 6000 @ gpu-powerd 420/425 W (350–440)"></a><br><sub>2× RTX</sub></td>
+</tr>
+<tr>
 <td width="19%" valign="top"><a href="docs/models/mistral_large4.md"><b>Mistral Large 4</b></a><br><sub>wrldsuksgo2mars/Mistral-Large-4-EXL3-K4</sub><br><sub>exl3-k4</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/mistral_large4/2026-12-05-smoke-mistral-large-4-exl3-k4-1rtx-5spark-ml4-exl3-min/card.svg"><img src="benchmarks/mistral_large4/2026-12-05-smoke-mistral-large-4-exl3-k4-1rtx-5spark-ml4-exl3-min/card.svg" alt="wrldsuksgo2mars/Mistral-Large-4-EXL3-K4 on 1× RTX PRO 6000 @ gpu-powerd 495 W (425–600) + 5× DGX Spark"></a><br><sub>1× RTX + 5× Spark</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/mistral_large4/2026-12-05-smoke-mistral-large-4-exl3-k4-2rtx-6spark-ml4-exl3-max/card.svg"><img src="benchmarks/mistral_large4/2026-12-05-smoke-mistral-large-4-exl3-k4-2rtx-6spark-ml4-exl3-max/card.svg" alt="wrldsuksgo2mars/Mistral-Large-4-EXL3-K4 on 2× RTX PRO 6000 @ gpu-powerd 425/425 W (250–525) + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub></td>

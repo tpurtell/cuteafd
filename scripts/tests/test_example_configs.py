@@ -807,9 +807,12 @@ V7_COMPARED = {"wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC", GLMF_MUL1, HY4_MC, HY
 ERNIE_MC = "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC"
 ERGO_MXFP4 = "Amazon-FMR/Ergo"
 ERGO_MC = "wrldsuksgo2mars/Ergo-EXL3-K4-MC"
+QWEN4_MOE_FP8 = "Qwen/Qwen4-35B-A3B-FP8"
 # Published after v7 from their own card runs; the v7 smoke matrices do not schedule them.
-# Ergo is a WIP family: its cards run from the gate kit (matrix-ergo.json).
-POST_V7 = {("ernie55_flash", ERNIE_MC), ("ergo", ERGO_MXFP4), ("ergo", ERGO_MC)}
+# Ergo is a WIP family: its cards run from the gate kit (matrix-ergo.json). The
+# Qwen4 MoE FP8 cards ran from the WIP card kit (#658, TJ Ask #237).
+POST_V7 = {("ernie55_flash", ERNIE_MC), ("ergo", ERGO_MXFP4), ("ergo", ERGO_MC),
+           ("qwen4_moe", QWEN4_MOE_FP8)}
 
 
 def test_v7_release_cards_match_live_and_retired_inventory():
@@ -1508,9 +1511,16 @@ def test_lfm3_configs_are_rtx_only_and_exported_by_release_builds(profile, rtx, 
     assert "lfm3" not in json.dumps(matrix).lower()
 
 
-def test_qwen4_moe_draft_configs_are_private_v9_and_unlisted_in_matrix() -> None:
-    matrix_text = (ROOT / "benchmarks/current-matrix.json").read_text()
-    assert "qwen4_moe" not in matrix_text and "Qwen4-35B-A3B" not in matrix_text
+def test_qwen4_moe_fp8_configs_are_private_v9_and_only_fp8_is_in_matrix() -> None:
+    # #658 (TJ Ask #237): the FP8 min and max cards are published; the MC quants are not.
+    matrix = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
+    rows = [row for row in matrix["cells"] if row["family"] == "qwen4_moe"]
+    assert [row["checkpoint"] for row in rows] == [QWEN4_MOE_FP8]
+    for column, suffix in (("1rtx", "1rtx-qwen4-35b-a3b-fp8-min"), ("2rtx", "2rtx-qwen4-35b-a3b-fp8-max")):
+        assert rows[0][column]["status"] == "current"
+        assert rows[0][column]["report"].startswith("benchmarks/qwen4_moe/") and rows[0][column]["report"].endswith(suffix)
+    other = json.dumps({key: value for key, value in matrix.items() if key != "cells"})
+    assert "qwen4_moe" not in other and "Qwen4-35B-A3B" not in other
     readme = (EXAMPLES / "README.md").read_text()
     qual_section = readme.split("## Families under qualification", 1)[1]
     expected_profiles = {

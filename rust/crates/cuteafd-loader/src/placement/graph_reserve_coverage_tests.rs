@@ -53,6 +53,9 @@ fn launchable() -> BTreeSet<(String, usize, bool)> {
     let mut out = BTreeSet::new();
     for cell in matrix["cells"].as_array().unwrap().iter().chain(matrix["supplemental"].as_array().unwrap()) {
         let family = cell["family"].as_str().unwrap();
+        // Qwen4 MoE decode graphs stay receipt-gated (its configs set
+        // DECODE_GRAPHS=off), as model_family() treats its example configs.
+        if family == "qwen4_moe" { continue }
         for (column, ranks) in [("1rtx", 1), ("2rtx", 2)] {
             if matches!(cell[column]["status"].as_str(), Some("current" | "pending")) {
                 // ERNIE qualifies exactly one attachment per coordinator rank
