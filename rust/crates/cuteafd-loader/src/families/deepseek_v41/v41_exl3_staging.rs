@@ -83,12 +83,12 @@ fn tensor_gather(p: &V41Exl3Projection, suffix: &str,
     let ranges = map.column_ranges(expert)?;
     let (rows, source_row_bytes, columns) = match suffix {
         "trellis" if !down => {
-            let tile_bytes = 32 * p.bits;
+            let tile_bytes = p.tile_bytes();
             (p.input_features / 16, p.output_features / 16 * tile_bytes,
                 ranges.into_iter().map(|r| r.start / 16 * tile_bytes..r.end / 16 * tile_bytes).collect())
         }
         "trellis" => {
-            let row_bytes = p.output_features / 16 * 32 * p.bits;
+            let row_bytes = p.output_features / 16 * p.tile_bytes();
             (1, p.trellis_bytes(), ranges.into_iter()
                 .map(|r| r.start / 16 * row_bytes..r.end / 16 * row_bytes).collect())
         }
@@ -159,7 +159,7 @@ fn tensor_slice(
     };
     Ok(match suffix {
         "trellis" if !down => {
-            let tile_bytes = 16 * p.bits * 2;
+            let tile_bytes = p.tile_bytes();
             V41Exl3TensorSlice {
                 rows: p.input_features / 16,
                 source_row_bytes: p.output_features / 16 * tile_bytes,
@@ -168,7 +168,7 @@ fn tensor_slice(
             }
         }
         "trellis" => {
-            let row_bytes = p.output_features / 16 * 16 * p.bits * 2;
+            let row_bytes = p.output_features / 16 * p.tile_bytes();
             contiguous(
                 p.trellis_bytes(),
                 range.start / 16 * row_bytes,

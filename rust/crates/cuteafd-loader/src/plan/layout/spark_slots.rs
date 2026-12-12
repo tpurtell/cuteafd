@@ -222,7 +222,7 @@ pub(crate) fn catalog_owner_bytes(catalog: &crate::OfficialV41Catalog, family: &
         other => other,
     };
     let exl3 = catalog.exl3().context("EXL3 worker needs its catalog")?;
-    let tiers = exl3.decoder_tiers().iter().map(usize::to_string).collect::<String>();
+    let tiers = crate::formats::exl3_storage::tier_tag(exl3.decoder_tiers());
     // The ERNIE checkpoint uses K4 from its two-tier K4/K5 MUL1 package.
     let tiers = if family == "ernie55_flash" && tiers == "4" { "45" } else { &tiers };
     let recipe = super::super::experts::spark_recipe(

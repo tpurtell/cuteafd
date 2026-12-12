@@ -321,7 +321,7 @@ fn exl3_projection(catalog: &OfficialV41Catalog, name: &str, input: &[f64],
     let mut out = vec![0.; n];
     let mut wanted = vec![columns.is_none(); n / 128];
     if let Some(columns) = columns { for &column in columns { wanted[column / 128] = true; } }
-    let tile_bytes = 32 * projection.bits;
+    let tile_bytes = projection.tile_bytes();
     for kb in 0..k / 16 {
         let x = &x[kb * 16..kb * 16 + 16];
         if x.iter().all(|&v| v == 0.) { continue; }

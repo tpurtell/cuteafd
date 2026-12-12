@@ -31,6 +31,12 @@ pub struct V41Exl3Load {
 
 fn false_value(value: &bool) -> bool { !*value }
 
+/// The decoder tier holding width key `bits`. Tiers are in kernel order, which is not
+/// always ascending: FITQ t2p5 + t3 is [25, 3] (#631).
+fn tier_index(tiers: &[usize], bits: usize) -> Option<usize> {
+    tiers.iter().position(|&tier| tier == bits)
+}
+
 fn is_mcg_codebook(codebook: &crate::formats::exl3_storage::Exl3Codebook) -> bool {
     *codebook == crate::formats::exl3_storage::Exl3Codebook::Mcg
 }
@@ -383,10 +389,11 @@ impl V41Exl3Manifest {
                     .with_context(|| format!("missing EXL3 compact projection naming for {kind:?}"))?;
                 let p = self.projections.get(&name)
                     .context("missing EXL3 compact projection")?;
-                let tier = plan.tiers.binary_search(&p.bits).map_err(|_| anyhow::anyhow!("missing compact EXL3 tier"))?;
+                let tier = tier_index(&plan.tiers, p.bits).context("missing compact EXL3 tier")?;
                 offsets[expert][projection] = sizes[tier][projection];
-                let bytes = self.experts.hidden.checked_mul(widths[expert])
-                    .and_then(|n| n.checked_mul(p.bits)).context("compact EXL3 payload overflow")? / 8;
+                let bytes = (self.experts.hidden / 16).checked_mul(widths[expert] / 16)
+                    .and_then(|n| n.checked_mul(crate::formats::exl3_storage::tile_bytes(p.bits)))
+                    .context("compact EXL3 payload overflow")?;
                 sizes[tier][projection] = sizes[tier][projection].checked_add(bytes)
                     .context("compact EXL3 tier size overflow")?;
             }
@@ -423,7 +430,7 @@ impl V41Exl3Manifest {
                 for load in loads {
                     load.expert = Some(expert);
                     if load.tensor.ends_with(".trellis") {
-                        load.bytes = self.experts.hidden * widths[expert] * p.bits / 8;
+                        load.bytes = crate::formats::exl3_storage::trellis_bytes(self.experts.hidden, widths[expert], p.bits);
                         load.destinations[0].1 = offsets[expert][projection];
                     } else {
                         let hidden = (projection < 2 && load.tensor.ends_with(".suh"))
@@ -479,8 +486,8 @@ impl V41Exl3Manifest {
                     .get(&name)
                     .context("missing EXL3 resident projection")?;
                 ensure!(
-                    (2..=6).contains(&p.bits),
-                    "EXL3 projection tier outside K2..K6"
+                    (2..=6).contains(&p.bits) || p.bits == crate::formats::exl3_storage::FITQ_T2P5,
+                    "EXL3 projection tier outside K2..K6 and FITQ t2p5"
                 );
                 row.push(p);
             }
@@ -513,9 +520,8 @@ impl V41Exl3Manifest {
                     p.intermediate_partition(world, rank)? == partition,
                     "inconsistent EXL3 intermediate partition"
                 );
-                let tier = tiers.binary_search(&p.bits).map_err(|_| {
-                    anyhow::anyhow!("projection decoder absent from checkpoint family")
-                })?;
+                let tier = tier_index(&tiers, p.bits)
+                    .context("projection decoder absent from checkpoint family")?;
                 let local = counts[tier][projection];
                 ensure!(
                     local < (1 << descriptor_bits),
@@ -539,7 +545,7 @@ impl V41Exl3Manifest {
         };
         let mut payload_buffers = Vec::new();
         for (tier, bit) in tiers.iter().enumerate() {
-            let one = hidden * width * bit / 8;
+            let one = crate::formats::exl3_storage::trellis_bytes(hidden, width, *bit);
             let w13 = add(
                 format!("tier{tier}_w13"),
                 (counts[tier][0] + counts[tier][1]) * one,
@@ -578,10 +584,9 @@ impl V41Exl3Manifest {
         for (expert, row) in projections.iter().enumerate() {
             for (slot_idx, p) in row.iter().enumerate() {
                 let projection = p.kind.slot();
-                let tier = tiers.binary_search(&p.bits).map_err(|_| {
-                    anyhow::anyhow!("projection decoder absent from checkpoint family")
-                })?;
-                let one = hidden * width * p.bits / 8;
+                let tier = tier_index(&tiers, p.bits)
+                    .context("projection decoder absent from checkpoint family")?;
+                let one = crate::formats::exl3_storage::trellis_bytes(hidden, width, p.bits);
                 let slot =
                     locals[expert][projection] + if projection == 1 { counts[tier][0] } else { 0 };
                 loads.push(V41Exl3Load {
@@ -876,7 +881,8 @@ pub(super) mod tests {
             experts: shape,
             naming: crate::V41Exl3Naming::CheckpointNative,
             codebook: crate::formats::exl3_storage::Exl3Codebook::Mcg,
-            decoder_tiers: crate::families::deepseek_v41::v41_exl3::decoder_family(&projections).unwrap(),
+            // FITQ-only widths (t2p5) form no MCG family; `fitq_fixture` resolves its own.
+            decoder_tiers: crate::families::deepseek_v41::v41_exl3::decoder_family(&projections).unwrap_or_default(),
             projections,
             storage: crate::formats::exl3_storage::Exl3StorageSource::GptqModel,
             resident_bytes: Default::default(),
@@ -1203,6 +1209,51 @@ pub(super) mod tests {
             }
             let error = manifest.balanced_residency(V41Exl3Layer::Backbone(0), 3, 0).unwrap_err().to_string();
             assert!(error.contains("FITQ"), "{error}");
+        }
+        Ok(())
+    }
+
+    /// FITQ t2p5 (#631) residency: tiers in kernel order [25, 3] (not ascending), each
+    /// tier's payload sized from its tile width (80 bytes per t2p5 tile), and the trellis
+    /// marker each load must hold is the code id of its tier (25 for t2p5, 3 for t3), so a
+    /// t2/t3 marker under a 40-wide tile, or 25 under a 32/48-wide one, is refused on read.
+    #[test]
+    fn fitq_t2p5_residency_keeps_kernel_tier_order_and_tile_width_bytes() -> Result<()> {
+        use crate::formats::exl3_storage::{trellis_bytes, FITQ_SYAV_T2P5_TIERS, FITQ_T2P5};
+        let (hidden, intermediate, experts) = (2048, 512, 8);
+        for tiers in [&[FITQ_T2P5][..], &[FITQ_T2P5, 3]] {
+            let manifest = fitq_fixture(tiers, hidden, intermediate, experts);
+            assert_eq!(manifest.decoder_tiers(), &FITQ_SYAV_T2P5_TIERS);
+            for world in [1, 2] {
+                let width = intermediate / world;
+                let plan = manifest.residency(V41Exl3Layer::Backbone(0), world, 0)?;
+                assert_eq!(plan.tiers, FITQ_SYAV_T2P5_TIERS);
+                for (tier, &bits) in plan.tiers.iter().enumerate() {
+                    let one = trellis_bytes(hidden, width, bits);
+                    let counts = plan.projection_counts[tier];
+                    let bytes = |name: String| plan.buffers.iter().find(|b| b.name == name).unwrap().bytes;
+                    assert_eq!(bytes(format!("tier{tier}_w13")), (counts[0] + counts[1]) * one);
+                    assert_eq!(bytes(format!("tier{tier}_w2")), counts[2] * one);
+                }
+                assert_eq!(plan.projection_counts.iter().map(|c| c.iter().sum::<usize>()).sum::<usize>(), experts * 3);
+                if tiers.len() == 1 {
+                    assert_eq!(plan.projection_counts[1], [0, 0, 0], "uniform t2p5 leaves t3 empty");
+                }
+                for load in plan.loads.iter().filter(|load| load.tensor.ends_with(".trellis")) {
+                    let name = load.tensor.strip_suffix(".trellis").unwrap();
+                    let bits = manifest.projections[name].bits;
+                    assert_eq!(load.bytes, trellis_bytes(hidden, width, bits));
+                    let expected = plan.trellis_marker(load)?.unwrap().1;
+                    assert_eq!(expected, bits as u32);
+                    assert!(bits != FITQ_T2P5 || ![2, 3].contains(&expected));
+                }
+            }
+            // t2p5 bytes are 2.5/16 of a K16 plane: 5/4 of a uniform K2 plan, 5/6 of K3.
+            let k2 = fitq_fixture(&[2], hidden, intermediate, experts).residency(V41Exl3Layer::Backbone(0), 1, 0)?;
+            let t2p5 = fitq_fixture(&[FITQ_T2P5], hidden, intermediate, experts).residency(V41Exl3Layer::Backbone(0), 1, 0)?;
+            let payload = |plan: &V41Exl3Residency| plan.buffers.iter().filter(|b| b.name == "tier0_w13" || b.name == "tier0_w2")
+                .map(|b| b.bytes).sum::<usize>();
+            assert_eq!(payload(&t2p5) * 4, payload(&k2) * 5);
         }
         Ok(())
     }

@@ -177,7 +177,7 @@ impl QuantOperand {
             Encoding::F16 => return "f16".into(),
             Encoding::F32 => return "f32".into(),
             Encoding::Int { .. } => return "int".into(),
-            Encoding::Exl3 { bits } => return format!("exl3-k{bits}"),
+            Encoding::Exl3 { bits } => return format!("exl3-k{}", crate::formats::exl3_storage::bits_tag(bits)),
             Encoding::Exlr8 { bits } => return format!("exlr8-k{bits}"),
             Encoding::Trellis { k, codebook, rotation } => return format!("trellis-k{k}-{codebook:?}-rotation{rotation}"),
             Encoding::Int4 { group } => return format!("int4-g{group}"),

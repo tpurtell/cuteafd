@@ -381,8 +381,8 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     if key == crate::placement::families::qwen4::moe_experts::PACKAGE {
         return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
     }
-    // Qwen4 MoE MC packages (MCG/MUL1 K4 and K2, FITQ t4/t6 and SyAv t2/t3) have Spark
-    // exports but no Spark layouts yet (#610).
+    // Qwen4 MoE MC packages (MCG/MUL1 K4 and K2, FITQ t4/t6, SyAv t2/t3 and t2p5/t3) have
+    // Spark exports but no Spark layouts yet (#610).
     if family == "qwen4moe" && format.starts_with("exl3-") {
         return Err(SparkRecipeRefusal::Qwen4MoeExl3Spark { package: key.into(), world });
     }
