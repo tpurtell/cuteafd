@@ -42,6 +42,7 @@ TOOL_COMMIT = "c0ffee" + "0" * 34
     ("org/Model-BF16-Base", "mcg", 4, True, "Model-BF16-Base-MCG-K4-MC"),   # only a trailing suffix
     ("org/Model-BF16-BF16", "mcg", 4, False, "Model-BF16-MCG-K4"),    # and only once
     ("test/glm5-flash-tiny", "fitq", 4, True, NAMES["fitq"]),
+    ("Qwen/Qwen4-35B-A3B", "fitq", 2.5, True, "Qwen4-35B-A3B-FITQ-K2P5-MC"),   # FITQ t2p5 (#631)
 ])
 def test_package_names_put_the_codebook_where_exl3_was(repo, codebook, bits, mc, name):
     assert naming.package_name(repo, codebook, bits, mc=mc) == name
@@ -52,6 +53,18 @@ def test_package_names_put_the_codebook_where_exl3_was(repo, codebook, bits, mc,
 def test_package_names_refuse_an_invalid_codebook(codebook):
     with pytest.raises(ValueError, match="invalid codebook"):
         naming.package_name("org/Model", codebook, 4, mc=True)
+
+
+@pytest.mark.parametrize("bits", [0, -2, 2.0, 2.3, True, "2.5", None, float("nan")])
+def test_package_names_refuse_an_invalid_width(bits):
+    # A width is a positive integer or a non-integer rate with whole int16 tiles (16 * bits), like 2.5.
+    with pytest.raises(ValueError, match="invalid codebook"):
+        naming.package_name("org/Model", "fitq", bits, mc=True)
+
+
+def test_width_tags_spell_a_non_integer_rate_with_p():
+    assert [naming.width_tag(bits) for bits in (2, 2.5, 3, 8)] == ["2", "2p5", "3", "8"]
+    assert naming.is_width(2.5) and naming.is_width(3.125) and not naming.is_width(2.3) and not naming.is_width(2.0)
 
 
 @pytest.mark.parametrize("codebook", [None, 4, b"mcg"])
@@ -435,7 +448,9 @@ def test_a_recipe_entry_may_name_its_own_expert_width(snapshot, tmp_path):
                         'codebooks = [{codebook = "mul1", expert_bits = 8, extra = 1}]\n',
                         'codebooks = [{codebook = "mul1", expert_bits = true}]\n',
                         'codebooks = [{codebook = "mul1", expert_bits = "8"}]\n',
-                        'codebooks = [{codebook = "", expert_bits = 8}]\n'):
+                        'codebooks = [{codebook = "", expert_bits = 8}]\n',
+                        'codebooks = ["mul1", {codebook = "mul1", expert_bits = 2.3}]\n',   # no whole int16 tile
+                        'codebooks = ["mul1", {codebook = "mul1", expert_bits = 8.0}]\n'):
         path.write_text(text.replace(line, replacement))
         with pytest.raises(ValueError, match="invalid recipe field types"):
             cli.Recipe.load(path)
