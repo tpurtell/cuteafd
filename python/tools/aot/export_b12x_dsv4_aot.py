@@ -863,20 +863,25 @@ def inkling2_load_programs():
             for suffix, dtype, r, c, p in transforms]
 
 
-def inkling2_input_quant_program():
-    """Reuse the native group32 quantizer with no foreign-family amax floor."""
+def inkling2_input_quant_program(*, live_rows: bool = False):
+    """Reuse the native group32 quantizer with no foreign-family amax floor.
+
+    ``live_rows`` builds the zero-waste ``*_live`` twin (#650, ``live_programs.inkling2``):
+    the same quantizer plus a trailing ``live_rows_ptr``, as MiMo's expert input quant."""
     import torch
     from b12x._lib.quant.mxfp8_rows import compile_mxfp8_rows_quant_aot
     from b12x.integration.cuteafd._common import AotProgram, Operand, Scalar
-    compiled = compile_mxfp8_rows_quant_aot(size_k=4608, expected_m=80, amax_floor=0., wire_rows=True)
-    return AotProgram(name="inkling2_expert_input_quant", compiled=compiled,
-        operands=(Operand("source_ptr", torch.bfloat16, "[rows,4608]"),
+    from b12x.integration.cuteafd._live_rows import with_live_rows
+    compiled = compile_mxfp8_rows_quant_aot(size_k=4608, expected_m=80, amax_floor=0., wire_rows=True,
+                                            live_rows=live_rows)
+    return AotProgram(name="inkling2_expert_input_quant" + ("_live" if live_rows else ""), compiled=compiled,
+        operands=with_live_rows((Operand("source_ptr", torch.bfloat16, "[rows,4608]"),
                   Operand("values_ptr", torch.uint32, "[rows,1188]", "out"),
                   Operand("scale_rows_ptr", torch.uint8, "values_ptr+4608", "out", align=1),
-                  Operand("scale_mma_ptr", torch.uint8, "unused")),
+                  Operand("scale_mma_ptr", torch.uint8, "unused")), live_rows),
         scalars=(Scalar("m"), Scalar("grid_x")),
         geometry=dict(hidden=4608, row_bytes=4752, expected_m=80, amax_floor=0.,
-                      exact_row_cap=2**31-1))
+                      exact_row_cap=2**31-1, **({"live_rows": True} if live_rows else {})))
 
 
 def inkling2_mini_attention_programs(decode_rows: int, prefill_rows: int):
@@ -3862,7 +3867,7 @@ def build_worklist(args, props):
             work.append(("draft_bf16", f"k{k}_n{n}_f32", "bf16_projection", {"max_rows": 4096},
                          lambda k=k, n=n: compile_draft_bf16_projection(k, n, "f32")))
         work.append(("inkling2", "expert_input_quant", "expert_input_quant", {"max_rows": 4096},
-                     inkling2_input_quant_program))
+                     functools.partial(inkling2_input_quant_program)))
         # Share DraftProjections unchanged. The D16 relative bias projection
         # uses zero-padded K64 inputs/weight columns (the same BF16 values).
         existing = {suffix for family, suffix, *_ in work if family == "draft_bf16"}

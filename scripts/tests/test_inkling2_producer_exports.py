@@ -99,7 +99,11 @@ def test_inkling_projection_and_wire_quantization_inventory():
     calls = [n for n in ast.walk(quant) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
              and n.func.id=='compile_mxfp8_rows_quant_aot']
     assert len(calls)==1
-    params = {key.arg: ast.literal_eval(key.value) for key in calls[0].keywords}
+    params = {key.arg: ast.literal_eval(key.value) for key in calls[0].keywords if key.arg != 'live_rows'}
     assert params == dict(size_k=4608, expected_m=80, amax_floor=0., wire_rows=True)
+    # The exact program is the default; only the #650 twin forwards live_rows=True.
+    live = [key for key in calls[0].keywords if key.arg == 'live_rows']
+    assert len(live) == 1 and ast.unparse(live[0].value) == 'live_rows'
+    assert quant.args.kwonlyargs[0].arg == 'live_rows' and ast.literal_eval(quant.args.kw_defaults[0]) is False
     source = ast.unparse(tree)
     assert "('inkling2', 'expert_input_quant', 'expert_input_quant'" in source
