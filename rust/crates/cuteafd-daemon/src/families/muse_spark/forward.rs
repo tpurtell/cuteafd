@@ -146,6 +146,16 @@ pub(crate) fn step<'a>(cfg: &MuseSparkConfig, ranks: &[RankResources<'a>], strea
         let bank = if prefill { 0 } else { rank.step.tables.decode_bank() };
         rank.device.run(|| rank.step.upload(rank.device.library, bank, meta, prefill, wave.clone(), stream))
     }).collect::<Result<_>>()?;
+    // A bucketed step's live header, ordered on each rank's stream before its sections.
+    if !prefill {
+        let spec = wave.kind == cuteafd_transport::ExpertV2SourceKind::MtpVerify;
+        for ((rank, &stream), graphs) in ranks.iter().zip(streams).zip(graphs) {
+            if let Some((rung, _)) = graphs.bucket(tokens.len()) {
+                let header = cuteafd_ffi::DecodeStepHeader::new(tokens.len(), rung, spec)?;
+                rank.device.run(|| rank.step.upload_header(rank.device.library, &header, stream))?;
+            }
+        }
+    }
     for (rank, &stream) in ranks.iter().zip(streams) {
         embed(cfg, rank, &rank.lane.views, table, tokens, stream)?;
         inject_media(cfg, rank, &rank.lane.views, media, tokens.len(), stream)?;
@@ -220,7 +230,7 @@ pub(crate) fn step<'a>(cfg: &MuseSparkConfig, ranks: &[RankResources<'a>], strea
         };
         if let Some(graphs) = graphs.get(last).filter(|_| !prefill && planes[last].trace.is_none()) {
             graphs.run(super::graphs::Key { layer: cfg.layers, rows: head_rows.len(), stride: head_rows.start,
-                section: super::graphs::Section::Head }, streams[last], launch)?;
+                section: super::graphs::Section::Head, bucketed: false }, streams[last], launch)?;
         } else { let mut launch = launch; launch()?; }
         // Replay does not execute the closure: head's persistent stored plane is the output.
         let (stored, _) = ranks[last].head.as_ref().context("Muse head planes absent")?;

@@ -93,6 +93,8 @@ pub(crate) fn sealed_attention(seals: Option<(&PrefillSealer, &dyn BmsPageSealer
 /// Bound programs of one rank, by stem (`muse_` or `muse2_` resolved).
 pub(crate) struct RankPrograms<'a> {
     bound: BTreeMap<String, Program<'a>>,
+    /// Zero-waste `{name}_live` twins of the section programs (#649), when exported.
+    live: BTreeMap<String, Program<'a>>,
     prefix: &'static str,
     full_format: cuteafd_core::GqaRowServingLayout,
     sliding_format: cuteafd_core::GqaRowServingLayout,
@@ -127,8 +129,46 @@ impl<'a> RankPrograms<'a> {
         let swa_decode_splits = validate_split("attention_swa_decode")?;
         validate_split("attention_full_prefill")?;
         validate_split("attention_swa_prefill")?;
-        Ok(Self { bound: programs::bind_with_formats(programs, ranks, full, sliding)?.into_iter().collect(),
-            prefix, full_format: full, sliding_format: sliding, exact_cap, full_decode_splits, swa_decode_splits })
+        let bound: BTreeMap<String, Program<'a>> = programs::bind_with_formats(programs, ranks, full, sliding)?.into_iter().collect();
+        // BMS writers and readers have no twins (`live_rows::ineligible`): bind none for them.
+        let mut live = BTreeMap::new();
+        if full.bms_layout().is_none() {
+            for stem in programs::SECTION_STEMS {
+                let name = programs::name_for_formats(prefix, stem, full, sliding)
+                    .with_context(|| format!("unknown Muse section stem {stem}"))?;
+                let exact = bound.get(&name).with_context(|| format!("Muse section program {name} not bound"))?;
+                let live_name = cuteafd_ffi::live_program_name(&name);
+                if let Some(spec) = programs.spec_optional(&live_name)? {
+                    cuteafd_ffi::validate_live_twin(exact.spec(), spec, &[])?;
+                    let mut pointers = exact.spec().pointers.iter().map(String::as_str).collect::<Vec<_>>();
+                    pointers.push(cuteafd_ffi::LIVE_ROWS_POINTER);
+                    live.insert(name, programs.program(&live_name, &pointers)?);
+                }
+            }
+        }
+        Ok(Self { bound, live, prefix, full_format: full, sliding_format: sliding, exact_cap, full_decode_splits,
+            swa_decode_splits })
+    }
+
+    /// The full-layer KV serving format these programs were bound for.
+    pub(crate) fn full_format(&self) -> cuteafd_core::GqaRowServingLayout { self.full_format }
+
+    /// The section twins a bucketed decode needs and the package lacks.
+    pub(crate) fn missing_live(&self) -> Vec<String> {
+        programs::SECTION_STEMS.iter().filter_map(|stem|
+            programs::name_for_formats(self.prefix, stem, self.full_format, self.sliding_format))
+            .filter(|name| !self.live.contains_key(name)).map(|name| cuteafd_ffi::live_program_name(&name)).collect()
+    }
+
+    /// Route edges below `max_rows` the section programs declare (`live_rows::program_edges`).
+    pub(crate) fn route_edges(&self, max_rows: usize) -> Vec<usize> {
+        let mut edges = programs::SECTION_STEMS.iter().filter_map(|stem|
+            programs::name_for_formats(self.prefix, stem, self.full_format, self.sliding_format))
+            .filter_map(|name| self.bound.get(&name))
+            .flat_map(|program| super::live_rows::program_edges(&program.spec().geometry, max_rows)).collect::<Vec<_>>();
+        edges.sort_unstable();
+        edges.dedup();
+        edges
     }
 
     pub(crate) fn packed_cap(&self) -> usize { self.exact_cap }
@@ -142,13 +182,27 @@ impl<'a> RankPrograms<'a> {
         self.bound.get(&name).with_context(|| format!("Muse program {name} not bound"))
     }
 
+    /// Launches `stem`'s program; inside a bucketed section (`live_rows::current`
+    /// non-null) its `{name}_live` twin with the live header appended, never the
+    /// exact program.
+    ///
     /// # Safety
     /// Every buffer is a live device allocation of the documented extent on the
-    /// current device, retained until `stream` reaches the launch.
+    /// current device, retained until `stream` reaches the launch; a live header
+    /// outlives every replay of the capture that records it.
     pub(crate) unsafe fn launch(&self, stem: &str, buffers: &[Buffer], scalars: &[Scalar], stream: *mut c_void) -> Result<()> {
-        let program = self.get(stem)?;
-        let pointers: Vec<*mut c_void> = buffers.iter().map(|b| b.ptr).collect();
-        // SAFETY: forwarded from the caller; counts and scalar kinds are checked by `launch`.
+        let mut pointers: Vec<*mut c_void> = buffers.iter().map(|b| b.ptr).collect();
+        let live_rows = super::live_rows::current();
+        if live_rows.is_null() {
+            // SAFETY: forwarded from the caller; counts and scalar kinds are checked by `launch`.
+            return unsafe { self.get(stem)?.launch(&pointers, scalars, stream) };
+        }
+        let name = programs::name_for_formats(self.prefix, stem, self.full_format, self.sliding_format)
+            .with_context(|| format!("unknown Muse program stem {stem}"))?;
+        let program = self.live.get(&name).with_context(|| format!(
+            "bucketed Muse section requires {} (refusing exact-row fallback)", cuteafd_ffi::live_program_name(&name)))?;
+        pointers.push(live_rows.cast_mut().cast());
+        // SAFETY: as above, plus the trailing live header outlives every replay.
         unsafe { program.launch(&pointers, scalars, stream) }
     }
 }
@@ -201,9 +255,28 @@ pub(crate) struct StepPlanes {
     pub staging_slots: Option<Buffer>,
     /// A BMS prefill unit's page seals, around each full layer's attention.
     pub seals: Option<PrefillSealer>,
+    /// Rows every metadata plane (the page table included) holds: the decode
+    /// bank's admitted decode width, a prefill unit's own rows.
+    pub capacity: usize,
 }
 
 impl StepPlanes {
+    /// These planes at `rows >= self.rows` (a bucket rung): the same addresses with
+    /// row extents widened inside the bank's admitted capacity. A bucketed section
+    /// launches at the rung; its live twins read and write the live rows only.
+    pub(crate) fn widened(&self, rows: usize) -> Result<std::borrow::Cow<'_, Self>> {
+        if rows == self.rows { return Ok(std::borrow::Cow::Borrowed(self)); }
+        ensure!(!self.prefill && rows > self.rows && rows <= self.capacity && self.segments.is_empty()
+            && self.staging_slots.is_none() && self.trace.is_none(),
+            "Muse step of {} rows cannot widen to {rows} (capacity {})", self.rows, self.capacity);
+        let widen = |plane: Buffer, width: usize| Buffer { bytes: rows * width, ..plane };
+        Ok(std::borrow::Cow::Owned(Self { rows, positions: widen(self.positions, 8), ring_slots: widen(self.ring_slots, 8),
+            seq_first: widen(self.seq_first, 4), page_slots: widen(self.page_slots, 8), step_slots: widen(self.step_slots, 8),
+            page_table: widen(self.page_table, self.table_stride * 4), table_stride: self.table_stride, prefill: false,
+            wave: self.wave.clone(), trace: None, segments: Vec::new(), staging_slots: None, seals: None,
+            capacity: self.capacity }))
+    }
+
     pub(crate) fn check(&self, meta: &StepMetadata) -> Result<()> {
         ensure!(self.rows == meta.positions.len() && self.table_stride == meta.table_stride
             && self.positions.bytes >= self.rows * 8 && self.ring_slots.bytes >= self.rows * 8
@@ -219,13 +292,31 @@ impl StepPlanes {
 fn rows_i32(rows: usize) -> Result<Scalar> { Ok(Scalar::I32(i32::try_from(rows)?)) }
 
 impl RankDevice<'_, '_> {
-    fn segment(&self, layer: usize, step: &StepPlanes, section: super::graphs::Section,
-        mut launch: impl FnMut() -> Result<()>) -> Result<()> {
-        match self.graphs.filter(|_| !step.prefill && step.trace.is_none()) {
-            Some(graphs) => graphs.run(super::graphs::Key { layer, rows: step.rows,
-                stride: if section == super::graphs::Section::Attention { step.table_stride } else { 0 }, section }, self.stream, launch),
-            None => launch(),
+    /// One graph section of `layer` at `rows` live rows (`stride`: the attention
+    /// table pitch), launched by `launch` at the rows it is given. A `bucketable`
+    /// section of a bucketed rank captures and replays at the bucket rung with the
+    /// rank's live header in scope (`live_rows`); every other section, and every
+    /// step wider than the bucket width, keeps its exact-row key.
+    fn section(&self, layer: usize, rows: usize, stride: usize, section: super::graphs::Section, bucketable: bool,
+        mut launch: impl FnMut(usize) -> Result<()>) -> Result<()> {
+        let Some(graphs) = self.graphs else { return launch(rows) };
+        match graphs.bucket(rows).filter(|_| bucketable) {
+            Some((rung, header)) => {
+                let _live = super::live_rows::scope(Some(header));
+                graphs.run(super::graphs::Key { layer, rows: rung, stride, section, bucketed: true }, self.stream,
+                    || launch(rung))
+            }
+            None => graphs.run(super::graphs::Key { layer, rows, stride, section, bucketed: false }, self.stream,
+                || launch(rows)),
         }
+    }
+
+    /// [`Self::section`] over a step's planes, widened to the rows it launches at.
+    fn segment(&self, layer: usize, step: &StepPlanes, section: super::graphs::Section, bucketable: bool,
+        mut launch: impl FnMut(&StepPlanes) -> Result<()>) -> Result<()> {
+        if step.prefill || step.trace.is_some() || self.graphs.is_none() { return launch(step); }
+        let stride = if section == super::graphs::Section::Attention { step.table_stride } else { 0 };
+        self.section(layer, step.rows, stride, section, bucketable, |rows| launch(&*step.widened(rows)?))
     }
 
     /// Diagnostic readback at the producer, before another unit can reuse scratch.
@@ -282,7 +373,7 @@ impl RankDevice<'_, '_> {
     pub(crate) fn attention(&self, layer: usize, step: &StepPlanes, peer: Option<&mut (dyn PeerExchange + '_)>)
         -> Result<()> {
         if self.ranks == 1 {
-            return self.segment(layer, step, super::graphs::Section::Attention, || {
+            return self.segment(layer, step, super::graphs::Section::Attention, true, |step| {
                 self.attention_prefix(layer, step)?;
                 self.project(layer, "attn.o", step.rows, self.lane.rows("gated", step.rows)?,
                     self.lane.rows("attended", step.rows)?)
@@ -293,7 +384,7 @@ impl RankDevice<'_, '_> {
     }
 
     pub(crate) fn attention_prepare(&self, layer: usize, step: &StepPlanes) -> Result<()> {
-        self.segment(layer, step, super::graphs::Section::Attention, || self.attention_prefix(layer, step))
+        self.segment(layer, step, super::graphs::Section::Attention, true, |step| self.attention_prefix(layer, step))
     }
 
     pub(crate) fn attention_exchange(&self, layer: usize, rows: usize, peer: &mut dyn PeerExchange) -> Result<()> {
@@ -514,8 +605,7 @@ impl RankDevice<'_, '_> {
 
     pub(crate) fn frontend_prepare(&self, layer: usize, rows: usize) -> Result<()> {
         let lane = self.lane;
-        let half = lane.rows("expert_half", rows)?;
-        let launch = || -> Result<()> {
+        self.section(layer, rows, 0, super::graphs::Section::Frontend, true, |rows| {
             if self.graphs.is_some() { self.attention_residual(layer, rows)?; }
             let weights = self.weights(layer)?;
             let normed = lane.rows("normed", rows)?;
@@ -526,13 +616,8 @@ impl RankDevice<'_, '_> {
                 self.programs.launch("route_select", &[logits, weights.buffer("moe.bias")?, lane.rows("route_ids", rows)?,
                     lane.rows("route_weights", rows)?], &[rows_i32(rows)?], self.stream)?;
             }
-            self.project(layer, "moe.pre_expert", rows, normed, half)
-        };
-        if let Some(graphs) = self.graphs {
-            graphs.run(super::graphs::Key { layer, rows, stride: 0, section: super::graphs::Section::Frontend },
-                self.stream, launch)?;
-        } else { launch()?; }
-        Ok(())
+            self.project(layer, "moe.pre_expert", rows, normed, lane.rows("expert_half", rows)?)
+        })
     }
 
     pub(crate) fn frontend_exchange(&self, layer: usize, rows: usize, peer: &mut dyn PeerExchange, both: bool) -> Result<()> {
@@ -659,7 +744,7 @@ impl RankDevice<'_, '_> {
         mut peer: Option<&mut (dyn PeerExchange + '_)>) -> Result<Option<super::experts::Wave>> {
         if self.ranks == 1 && self.graphs.is_some() {
             let eager = Self { graphs: None, ..*self };
-            self.segment(layer, step, super::graphs::Section::Attention, || {
+            self.segment(layer, step, super::graphs::Section::Attention, true, |step| {
                 eager.attention(layer, step, None)?;
                 eager.attention_residual(layer, step.rows)?;
                 eager.moe_frontend(layer, step.rows)?;
@@ -674,9 +759,9 @@ impl RankDevice<'_, '_> {
         self.trace(step, layer, &[("residual", self.cfg.hidden * 2)])?;
         match (self.ranks, self.rank, experts) {
             (1, 0, Some(experts)) => {
-                self.segment(layer, step, super::graphs::Section::Frontend, || {
-                    self.moe_frontend(layer, rows)?;
-                    self.expert_wire(rows)
+                self.segment(layer, step, super::graphs::Section::Frontend, true, |step| {
+                    self.moe_frontend(layer, step.rows)?;
+                    self.expert_wire(step.rows)
                 })?;
                 self.trace(step, layer, &[("route_ids", self.cfg.topk * 4), ("route_weights", self.cfg.topk * 4)])?;
                 Ok(Some(experts.send(layer, &step.wave, self.wave_sources(rows)?)?))
@@ -707,8 +792,9 @@ impl RankDevice<'_, '_> {
             let eager = Self { graphs: None, ..*self };
             let own = onboarded.own_rows(self.cfg, step.rows);
             onboarded.tables_for(self.library, &[own.ptr as u64], self.stream)?;
-            return self.segment(layer, step, super::graphs::Section::Attention,
-                || eager.layer_local(layer, step, onboarded, None));
+            // The shared EXL3 executor has no live route: the whole layer keeps exact rows.
+            return self.segment(layer, step, super::graphs::Section::Attention, false,
+                |step| eager.layer_local(layer, step, onboarded, None));
         }
         let rows = step.rows;
         ensure!(onboarded.holds(layer), "Muse layer {layer} is not onboarded on rank {}", self.rank);
@@ -737,7 +823,8 @@ impl RankDevice<'_, '_> {
         // Identity epilogue maps are initialized once, outside graph capture.
         let plan = cuteafd_transport::PartialReplyPlan { wide: cuteafd_transport::PartialWire::Nvfp4, regions: vec![0; rows] };
         let own = onboarded.own_rows(self.cfg, rows);
-        let mut launch = || -> Result<()> {
+        // The shared EXL3 executor has no live route: onboarded experts keep exact rows.
+        self.section(layer, rows, 0, super::graphs::Section::LocalExperts, false, |rows| {
             // SAFETY: resident executor scratch, immutable maps and lane inputs
             // remain live until the backend's joined terminal drain.
             unsafe {
@@ -745,12 +832,7 @@ impl RankDevice<'_, '_> {
                     crate::shared::experts::rtx::Routes { ids: ids.ptr, weights: weights.ptr },
                     &mut onboarded.epilogue, &plan, own, self.stream)
             }
-        };
-        if let Some(graphs) = self.graphs {
-            graphs.run(super::graphs::Key { layer, rows, stride: 0, section: super::graphs::Section::LocalExperts },
-                self.stream, launch)?;
-        } else { launch()?; }
-        Ok(())
+        })
     }
 
     pub(crate) fn local_exchange(&self, rows: usize, onboarded: &super::onboard::OnboardedExperts<'_>,
@@ -775,8 +857,9 @@ impl RankDevice<'_, '_> {
     }
 
     pub(crate) fn finish_residual(&self, layer: usize, step: &StepPlanes) -> Result<()> {
-        let (rows, lane) = (step.rows, self.lane);
-        self.segment(layer, step, super::graphs::Section::Residual, || {
+        let lane = self.lane;
+        self.segment(layer, step, super::graphs::Section::Residual, true, |step| {
+            let rows = step.rows;
             self.norm(layer, "post_ffn_norm", Some("norm.post_ffn"), rows, lane.rows("moe", rows)?, lane.rows("normed", rows)?)?;
             self.residual_gate(layer, "ffn", rows, lane.rows("residual", rows)?, lane.rows("normed", rows)?, lane.rows("hidden", rows)?)
         })?;
@@ -806,9 +889,10 @@ impl RankDevice<'_, '_> {
         if self.ranks == 2 {
             self.moe_backend_split(layer, rows, peer.context("Muse TP2 needs the peer exchange")?)?;
         }
-        let (moe, normed) = (lane.rows("moe", rows)?, lane.rows("normed", rows)?);
-        let (residual, hidden) = (lane.rows("residual", rows)?, lane.rows("hidden", rows)?);
-        self.segment(layer, step, super::graphs::Section::Residual, || {
+        self.segment(layer, step, super::graphs::Section::Residual, true, |step| {
+            let rows = step.rows;
+            let (moe, normed) = (lane.rows("moe", rows)?, lane.rows("normed", rows)?);
+            let (residual, hidden) = (lane.rows("residual", rows)?, lane.rows("hidden", rows)?);
             if self.ranks == 1 { self.moe_backend(layer, rows)?; }
             self.norm(layer, "post_ffn_norm", Some("norm.post_ffn"), rows, moe, normed)?;
             self.residual_gate(layer, "ffn", rows, residual, normed, hidden)
