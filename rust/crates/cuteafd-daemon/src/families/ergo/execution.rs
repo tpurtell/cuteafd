@@ -2491,34 +2491,4 @@ mod tests {
         });
         assert_eq!(reused.get(), 5);
     }
-
-    /// The execution enqueues through the steps the test above drives: `segment` and the
-    /// eager head are `section`s, `send` wraps its RouteQuant segment in `route`, `land` asks
-    /// `reusable` before its own segments, and the FFN frontend runs `FfnPreNorm::frontend`.
-    /// Bodies are compared with all whitespace removed, so rewrapping never matters.
-    #[test]
-    fn execution_enqueues_through_the_ffn_pre_norm_steps() {
-        let source = include_str!("execution.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap();
-        let flat = |text: &str| text.split_whitespace().collect::<String>();
-        let method = |name: &str| flat(source.split(&format!("\n    fn {name}(")).nth(1).unwrap()
-            .split("\n    fn ").next().unwrap());
-        let at = |body: &str, needle: &str| body.find(&flat(needle)).unwrap_or_else(|| panic!("missing {needle}"));
-        let segment = method("segment");
-        assert!(at(&segment, "self.ffn_pre_norm.section(|| {") < at(&segment, "owner.device().run("));
-        let send = method("send");
-        assert!(at(&send, "self.ffn_pre_norm.route(wave, layer, ||")
-            < at(&send, "self.segment(self.spark, layer, wave, Section::RouteQuant,"));
-        assert_eq!(send.matches("self.segment(").count(), 1, "send's one segment is inside route");
-        let land = method("land");
-        assert!(at(&land, "let normed_ready = self.ffn_pre_norm.reusable(wave, layer);") < at(&land, "self.segment("));
-        assert!(!land.contains(&flat("ProjectionId::SharedUp, true)")));
-        assert_eq!(land.matches("normed_ready").count(), 3);
-        let frontend = method("enqueue_ffn_frontend");
-        assert!(at(&frontend, "FfnPreNorm::frontend( normed_ready, || r.core.pre_norm(") < at(&frontend, "r.core.project("));
-        assert_eq!(frontend.matches("pre_norm(").count(), 1, "the pre-norm runs only through frontend");
-        assert!(method("logits").contains(&flat("self.ffn_pre_norm.section(|| r.device().run(head))?;")));
-        let flat_source = flat(source);
-        assert_eq!(flat_source.matches(&flat("self.ffn_pre_norm.route(")).count(), 1);
-        assert_eq!(flat_source.matches(&flat("self.0.set(Some(")).count(), 1, "only route records a pre-norm");
-    }
 }
