@@ -747,7 +747,10 @@ fn attention_cache<'a>(k: &Kernels<'a>, owner: &impl UnitBuffers<'a>, cfg: &Inkl
         let local = Local { ring: b("ring")?, ring_stride_records, ring_slots: b("ring_slots")?, first: b("first")? };
         match k.live_ptr() {
             None => attention.local(batch, local, owner.stream().raw),
-            Some(live) => attention.local_live(batch, local, live, owner.stream().raw),
+            // SAFETY: `live` is this rank's admitted step header (`UnitOwner::step_header`) on the
+            // owner's device, uploaded on this stream before the section and before every replay,
+            // with live <= rows; the decode owner keeps it resident for the graph bank's lifetime.
+            Some(live) => unsafe { attention.local_live(batch, local, live, owner.stream().raw) },
         }
     } else {
         let attention=if decode{&k.global_decode}else{&k.global};
@@ -773,7 +776,8 @@ fn attention_cache<'a>(k: &Kernels<'a>, owner: &impl UnitBuffers<'a>, cfg: &Inkl
             },||attention.global(batch,global,owner.stream().raw)))
         } else { match k.live_ptr() {
             None => attention.global(batch,global,owner.stream().raw),
-            Some(live) => attention.global_live(batch, global, live, owner.stream().raw),
+            // SAFETY: as the local launch above (the same admitted step header and stream).
+            Some(live) => unsafe { attention.global_live(batch, global, live, owner.stream().raw) },
         } }
     }
 }

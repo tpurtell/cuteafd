@@ -134,12 +134,24 @@ impl<'a> Attention<'a> {
     /// Zero-waste [`Self::local`] inside a bucketed decode graph: `b.rows` and `b.tiles` are
     /// the bucket, `live_rows_ptr` bounds the tiles attended and the ring rows committed.
     /// Requires [`Self::bind_live`]; never falls back to the exact program.
-    pub fn local_live(&self, b: Batch, local: Local, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+    ///
+    /// # Safety
+    /// `live_rows_ptr` is a 4-byte aligned device `u32` (the step header's `live_rows`) on
+    /// `stream`'s device, initialized by a stream-ordered upload before this launch and before
+    /// every replay of a graph that records it, holding a count `<= b.rows`, and resident
+    /// until the launch and every such replay have completed. Only null and alignment are
+    /// checked here.
+    pub unsafe fn local_live(&self, b: Batch, local: Local, live_rows_ptr: *const u32, stream: *mut c_void)
+        -> Result<()> {
         self.local_with(self.live_program(live_rows_ptr)?, b, local, Some(live_rows_ptr), stream)
     }
 
     /// Zero-waste [`Self::global`]; see [`Self::local_live`].
-    pub fn global_live(&self, b: Batch, global: Global, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+    ///
+    /// # Safety
+    /// As [`Self::local_live`].
+    pub unsafe fn global_live(&self, b: Batch, global: Global, live_rows_ptr: *const u32, stream: *mut c_void)
+        -> Result<()> {
         self.global_with(self.live_program(live_rows_ptr)?, b, global, Some(live_rows_ptr), stream)
     }
 
