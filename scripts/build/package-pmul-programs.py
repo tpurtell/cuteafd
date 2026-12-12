@@ -35,6 +35,11 @@ def entries(manifest):
     return [entry for entry in manifest["programs"] if entry["name"].startswith(PREFIX)]
 
 
+def same_json(left, right):
+    """Preserve array order and numeric types (Python equality treats False as 0)."""
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
 def verify_union(manifest, role, pin):
     if (type(manifest.get("schema")) is not int or manifest["schema"] != 1
             or manifest.get("sparkinfer_revision") != pin or manifest.get("role", role) != role
@@ -55,8 +60,7 @@ def verify(manifest, role, pin, contract):
 def verified_worker(path, pin, contract, expected=None):
     data, worker = load_union(path)
     verify(worker, "spark", pin, contract)
-    # Preserve order and numeric types (Python equality treats False as 0).
-    if expected is not None and json.dumps(entries(worker), sort_keys=True) != json.dumps(expected, sort_keys=True):
+    if expected is not None and not same_json(entries(worker), expected):
         raise ValueError("linked worker union differs from supplied SM121 object inventory")
     return data
 
@@ -78,7 +82,7 @@ def verify_entries(programs, role, contract):
                 not isinstance(s, dict) or s.get("type") != "int32" for s in entry["scalars"]):
             raise ValueError(f"{name} lacks the installed typed operand descriptors")
         symbol = entry.get("entry")
-        if not isinstance(symbol, str) or not re.fullmatch(r"_mlir_" + name + r"__\w+", symbol):
+        if not isinstance(symbol, str) or not re.fullmatch(r"_mlir_" + name + r"__[A-Za-z0-9_]+", symbol):
             raise ValueError(f"{name} has no native entry")
         if not re.fullmatch(r"[0-9a-f]{64}", entry.get("object_sha256", "")):
             raise ValueError(f"{name} has no native object SHA256")

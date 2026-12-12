@@ -122,7 +122,12 @@ def test_linked_worker_requires_exact_order_and_typed_record_equality(tmp_path):
     path.write_text(json.dumps({**worker, "programs": prefix + expected[::-1]}))
     with pytest.raises(ValueError, match="linked worker union differs"):
         package.verified_worker(path, pin, contract, expected)
-    package.entries(worker)[0]["resources"][0]["stack"] = False
+    entry = package.entries(worker)[0]
+    entry["entry"] += "é"
+    with pytest.raises(ValueError, match="no native entry"):
+        package.verify(worker, "spark", pin, contract)
+    entry["entry"] = entry["entry"][:-1]
+    entry["resources"][0]["stack"] = False
     path.write_text(json.dumps(worker))
     with pytest.raises(ValueError, match="linked worker union differs"):
         package.verified_worker(path, pin, contract, expected)

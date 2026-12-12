@@ -791,6 +791,8 @@ def verified_job_files(previous, name):
 
 def refresh_replay_provenance(directory, lock):
     for path in directory.rglob("*.json"):
+        if path == directory / WORKER_RECORDS:
+            continue  # Per-object records have no top-level fork stamp.
         data = pmul_package.loads(path.read_bytes())
         if isinstance(data, dict) and "sparkinfer_revision" in data:
             data["sparkinfer_revision"] = lock["revision"]
@@ -1061,8 +1063,10 @@ def verify_generic_plan(directory, program, label, plan, measured, record):
     if geometry.get("runtime_sm_count"):
         scalars.append(["device_sm_count", "int32"])
     pointers = [[p[k] for k in ("name", "dtype", "shape", "role")] for p in program["pointers"]]
-    if (measured != record["plan"] or measured["geometry"] != geometry
-            or abi["pointers"] != pointers or abi["scalars"] != scalars
+    if (not pmul_package.same_json(measured, record["plan"])
+            or not pmul_package.same_json(measured["geometry"], geometry)
+            or not pmul_package.same_json(abi["pointers"], pointers)
+            or not pmul_package.same_json(abi["scalars"], scalars)
             or not plan["entry"].startswith(f"_mlir_cuteafd_{label}_")
             or record["export_prefix"] != "cuteafd_" + label
             or record["object_sha256"] != plan["object_sha256"]
@@ -1101,7 +1105,8 @@ def verified_generic(directory, job, summary, records, pin, previous):
     stats = summary["execution_stats"]
     if stats["stage0_skipped"] and not stats["verified_skip"]:
         if (not previous or previous.get("generic_replay_sha256") != receipt
-                or any(previous["program_records"].get(key) != records[key] for key in observed)):
+                or any(not pmul_package.same_json(previous["program_records"].get(key), records[key])
+                       for key in observed)):
             raise ValueError("generic replay differs from the sealed placement records")
         return generic, receipt
 
@@ -1117,7 +1122,7 @@ def verified_generic(directory, job, summary, records, pin, previous):
             verify_generic_plan(directory, program, label, plan, plans[label], record)
             for key, size in plan["scratch_bytes_at_capacity"].items():
                 scratch[key] = max(scratch.get(key, 0), size)
-        if scratch != program["scratch_bytes_at_capacity"]:
+        if not pmul_package.same_json(scratch, program["scratch_bytes_at_capacity"]):
             raise ValueError(f"{name}: generic scratch differs from card plans")
     return generic, receipt
 
@@ -1443,7 +1448,8 @@ def reattest(destination, source, kind="all"):
         if pmul_key:
             generic = pmul_package.loads((destination / ".workers/programs/dsv4_programs.json").read_bytes())
             merged, worker, records = verified_pmul(generic, pmul_key)
-            if merged != primary or worker != companion.read_bytes() or records != recorded:
+            if (not pmul_package.same_json(merged, primary) or worker != companion.read_bytes()
+                    or not pmul_package.same_json(records, recorded)):
                 raise ValueError("PMUL reattestation differs from the verified packets or worker")
         elif recorded or pmul_package.entries(primary) or companion.exists() or (source / "share/PROGRAMS.spark.json").exists():
             raise ValueError("unexpected PMUL entries or worker without packet selection")
