@@ -23,6 +23,8 @@ def listings(monkeypatch):
         assert kwargs["timeout"] > 0
         if command[2:] == ["cluster", "ls"]:
             data = {"nodes": [{"name": name} for name in ("raptor", "rhea", "dodo")]}
+        elif command[2:] == ["store", "ls"]:
+            data = {"stores": [{"name": "scratch", "gateways": [["raptor", {"healthy": True}]]}]}
         else:
             assert command[2] == "ls" and command[3] in remaining
             data = remaining.pop(command[3])  # one call per directory
@@ -81,7 +83,7 @@ def test_same_host_disks_and_nested_file(listings, capsys):
     snapshot.append({"name": "nested", "kind": "directory"})
     nested = next(iter(listings[1])) + "/nested"
     listings[1][nested] = {"path": nested, "entries": [
-        {"kind": "regular", "name": "index.json", "hosts": ["raptor", "raptor (D2)"], "writing_on": None}
+        {"kind": "regular", "name": "index.json", "size": 543, "hosts": ["raptor", "raptor (D2)"], "writing_on": None}
     ]}
     assert audit.main([*ARGS, SELECTOR]) == 1
     assert f"SINGLE raptor {nested}/index.json" in capsys.readouterr().out
@@ -108,3 +110,22 @@ def test_bad_keep_does_not_hide_findings(tmp_path, listings, capsys):
     assert audit.main(["--hub", str(hub), "--mount", str(tmp_path), "--kept", SELECTOR]) == 2
     out, err = capsys.readouterr()
     assert "invalid revision" in err and "single=5 unknown=1" in out
+
+
+@pytest.mark.parametrize("stores, state, copies", [
+    (["scratch", "raptor (D3)"], "single", 1),
+    (["scratch"], "archive_only", 2),
+    (["scratch", "raptor (D2)", "rhea"], "ok", 0),
+])
+def test_archives_and_unique_resolved_sizes(listings, capsys, stores, state, copies):
+    snapshot, _, shared = listings[0]
+    shard = next(row for row in snapshot if row["name"].endswith(".safetensors"))
+    snapshot[:] = [shard, dict(shard, name="alias.safetensors")]
+    shared[0]["hosts"] = stores
+    assert audit.main([*ARGS, SELECTOR]) == int(copies > 0)
+    out, err = capsys.readouterr()
+    assert not err
+    assert f"unique_{state}=1 bytes_{state}=37781900" in out
+    assert f"needed_bytes={37781900 * copies}" in out
+    if copies:
+        assert out.count("archives=scratch") == 2

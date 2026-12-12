@@ -76,6 +76,7 @@ class Ref:
     source: str
     kind: str | None = None
     weak: bool = False         # repo inferred from a nearby line; the cache's attribution wins
+    comment: bool = False      # preserve the guess if no cached revision can disambiguate it
 
 
 @dataclass
@@ -161,30 +162,37 @@ def line_number(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
-def const_repo(name: str, consts: dict[str, str], lines: list[str], line: int) -> str | None:
+def const_repo(name: str, consts: dict[str, str], lines: list[str], line: int) -> tuple[str | None, bool]:
     """The repo a <P>_REVISION / <P>_SNAPSHOT constant belongs to, from its own file."""
     stem = re.sub(r"(REVISION|SNAPSHOT|REV)$", "", name)
-    bases = [stem] if stem else [""]
+    bases = [stem]
+    # Both physical scoring provenance and equivalent target name the model
+    # root, even in a file whose REPOSITORY names a reference dataset.
+    for suffix in ("SCORING_SOURCE_", "TARGET_ROOT_"):
+        if stem.endswith(suffix):
+            bases.append(stem.removesuffix(suffix) + "ROOT_")
     for base in bases:
         for suffix in ("MODEL_ID", "MODEL", "REPO_ID", "REPO", "REPOSITORY", "ID"):
             value = consts.get(base + suffix)
             if value and is_repo(value):
-                return value
+                return value, False
         value = consts.get(base.rstrip("_")) if base else None
         if value and is_repo(value):
-            return value
+            return value, False
     for previous in reversed(lines[max(0, line - 3): line - 1]):
         stripped = previous.strip()
         if not stripped.startswith(("//", "#")):
             break
+        # A slash in prose ("strict graph/eager parity") may be incidental.
+        # Prefer a unique cache match, but still report missing commented pins.
         found = REPO_ONLY_RE.findall(stripped)
         if len(found) == 1 and is_repo(found[0]):
-            return found[0]
+            return found[0], True
     for fallback in ("REPOSITORY", "REPO", "REPO_ID"):
         value = consts.get(fallback)
         if value and is_repo(value):
-            return value
-    return None
+            return value, False
+    return None, False
 
 
 def from_code(path: Path, root: Path) -> list[Ref]:
@@ -202,8 +210,8 @@ def from_code(path: Path, root: Path) -> list[Ref]:
     refs: list[Ref] = []
     claimed: set[tuple[int, str]] = set()
 
-    def add(repo: str | None, sha: str, line: int, weak: bool = False):
-        refs.append(Ref(repo, sha, f"{where}:{line}", weak=weak))
+    def add(repo: str | None, sha: str, line: int, weak: bool = False, comment: bool = False):
+        refs.append(Ref(repo, sha, f"{where}:{line}", weak=weak, comment=comment))
         claimed.add((line, sha))
 
     for name, value, offset in found:
@@ -211,7 +219,8 @@ def from_code(path: Path, root: Path) -> list[Ref]:
             continue
         line = line_number(text, offset)
         if re.search(r"(REVISION|SNAPSHOT|REV)$", name) and not NOT_HF.search(name):
-            add(const_repo(name, consts, lines, line), value, line)
+            repo, comment = const_repo(name, consts, lines, line)
+            add(repo, value, line, comment=comment)
         else:
             claimed.add((line, value))  # a git commit or a blob id (FOO_UPSTREAM, ORACLE_BLOB)
 
@@ -367,7 +376,7 @@ def identify(refs: list[Ref], hub: Path) -> list[Pin]:
         if ref.weak and ref.repo and len(candidates) != 1 and not any(
                 repo_dir(hub, kind, ref.repo).is_dir() for kind in ("model", "dataset")):
             continue  # a nearby-line guess for a repo the cache has never held: too weak to report
-        if ref.repo is None or (ref.weak and len(candidates) == 1):
+        if ref.repo is None or ((ref.weak or ref.comment) and len(candidates) == 1):
             if len(candidates) != 1:
                 continue  # not an HF revision the cache can attribute
             kind, repo = candidates[0]

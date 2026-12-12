@@ -241,3 +241,34 @@ def test_every_example_config_revision_is_collected():
     found = {(ref.repo, ref.revision) for path in (REPO / "examples/configs").glob("*.config")
              for ref in pins.from_config(path, REPO)}
     assert expected <= found
+
+
+def test_dataset_revision_is_distinct_from_model_provenance(tmp_path):
+    source = tmp_path / "fidelity_dataset.rs"
+    source.write_text(f'''
+pub const REPOSITORY: &str = "org/fidelity";
+pub const FAM_REVISION: &str = "{SHA_A}";
+pub(crate) const FAM_ROOT: &str = "org/base";
+const FAM_SCORING_SOURCE_REVISION: &str = "{SHA_B}";
+const FAM_TARGET_ROOT_REVISION: &str = "{SHA_C}";
+''')
+    refs = pins.from_code(source, tmp_path)
+    assert [(ref.repo, ref.revision) for ref in refs] == [
+        ("org/fidelity", SHA_A), ("org/base", SHA_B), ("org/base", SHA_C),
+    ]
+
+
+def test_graph_eager_comment_does_not_invent_repo(tmp_path):
+    source = tmp_path / "planner.rs"
+    source.write_text(f'// strict graph/eager parity and matched speed pair.\nconst SNAPSHOT: &str = "{SHA_A}";')
+    hub = tmp_path / "hub"
+    snapshot(hub, "org/actual", SHA_A)
+    found = pins.identify(pins.from_code(source, tmp_path), hub)
+    assert [(p.repo, p.revision) for p in found] == [("org/actual", SHA_A)]
+
+
+def test_missing_commented_pin_still_reported(tmp_path):
+    source = tmp_path / "planner.rs"
+    source.write_text(f'// Measured against org/absent yesterday.\nconst SNAPSHOT: &str = "{SHA_A}";')
+    found = pins.resolve(pins.from_code(source, tmp_path), tmp_path / "hub")
+    assert [(p.repo, p.state) for p in found] == [("org/absent", "missing")]

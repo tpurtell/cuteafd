@@ -3,8 +3,10 @@
 
 Use --pins for checkout pins, --kept for refs/keep (reads small refs through
 the mount), or pass explicit hf:ORG/NAME@SHA or hf-dataset:ORG/NAME@SHA selectors.
-Only placement metadata is checked. A recorded replica can still be offline or
-corrupt. Exit 1 for single-host files, 2 for any unknown coverage, 0 if clean.
+Only cluster hosts count toward redundancy. Archive copies are reported
+separately. Estimated bytes to reach two hosts count each resolved blob path
+once, excluding unknowns and filesystem overhead. Only placement metadata is checked. A recorded replica can still be offline or
+corrupt. Exit 1 for single-host or archive-only files, 2 for any unknown coverage, 0 if clean.
 """
 from __future__ import annotations
 
@@ -70,6 +72,17 @@ def kept(hub, unknown):
 def audit(hub, revisions, counts, unknown):
     members = {node["name"] for node in nest("cluster", "ls")["nodes"]}
 
+    blobs = set()
+
+    @cache
+    def archives():
+        try:
+            return {store["name"] for store in nest("store", "ls")["stores"]}
+        except ERRORS as exc:
+            # Avoid retrying a failed archive inventory for every shard.
+            unknown("nest store ls", exc)
+            return set()
+
     @cache
     def listing(path):
         # Each shared blobs/xx directory may serve many revisions. Cache errors
@@ -110,13 +123,20 @@ def audit(hub, revisions, counts, unknown):
         stores = entry["hosts"]
         if not isinstance(stores, list) or not stores:
             raise ValueError(f"no recorded hosts for {path}")
+        size = entry["size"]
+        if type(size) is not int or size < 0:
+            raise ValueError(f"invalid size for {path}")
         hosts = set()
+        archived = set()
         for store in stores:
             host = re.sub(r" \(D[0-9]+\)$", "", store)
-            if host not in members:
+            if host in members:
+                hosts.add(host)
+            elif store in archives():
+                archived.add(store)
+            else:
                 raise ValueError(f"unrecognized store {store!r} for {path}")
-            hosts.add(host)
-        return path, hosts
+        return path, hosts, archived, size
 
     def walk(directory):
         entries = listing(directory)
@@ -131,12 +151,17 @@ def audit(hub, revisions, counts, unknown):
                 if entry["kind"] == "directory":
                     walk(path)
                     continue
-                blob, hosts = check(path, entry)
-                if len(hosts) == 1:
-                    counts["single"] += 1
-                    print(f"SINGLE {next(iter(hosts))} {path} -> {blob}")
-                else:
-                    counts["ok"] += 1
+                blob, hosts, archived, size = check(path, entry)
+                state = "ok" if len(hosts) >= 2 else "single" if hosts else "archive_only"
+                counts[state] += 1
+                if blob not in blobs:
+                    blobs.add(blob)
+                    counts["unique_" + state] += 1
+                    counts["bytes_" + state] += size
+                if state != "ok":
+                    source = next(iter(hosts), "-")
+                    copies = f" archives={','.join(sorted(archived))}" if archived else ""
+                    print(f"{state.upper()} {source} {path} -> {blob} bytes={size}{copies}")
             except ERRORS as exc:
                 unknown(path, exc)
 
@@ -183,8 +208,12 @@ def main(argv=None):
             unknown(args.hub, "no revisions selected")
     except ERRORS as exc:
         unknown(args.hub, exc)
-    print(f"revisions={len(revisions)} ok={counts['ok']} single={counts['single']} unknown={counts['unknown']}")
-    return 2 if counts["unknown"] else int(bool(counts["single"]))
+    for state in ("ok", "single", "archive_only"):
+        print(f"unique_{state}={counts['unique_' + state]} bytes_{state}={counts['bytes_' + state]}")
+    needed = counts["bytes_single"] + 2 * counts["bytes_archive_only"]
+    print(f"revisions={len(revisions)} ok={counts['ok']} single={counts['single']} unknown={counts['unknown']} "
+          f"archive_only={counts['archive_only']} needed_bytes={needed}")
+    return 2 if counts["unknown"] else int(bool(counts["single"] or counts["archive_only"]))
 
 
 if __name__ == "__main__":
