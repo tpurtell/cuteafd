@@ -704,6 +704,11 @@ historical recipe; new release launches use the v7 matrix.
 - 2026-10-02 · Release smoke · wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-PLE-FP8-v1 · 1× RTX PRO 6000 @ 325 W + 4× DGX Spark · build v0.1.0 · [report](qwen4/2026-10-02-smoke-qwen3-8-flash-next-exl3-k4-25-ple-fp8-v1-1rtx-4spark/report.svg)
 - 2026-10-02 · Release smoke · wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-PLE-FP8-v1 · 1× RTX PRO 6000 @ 325 W · build v0.1.0 · [report](qwen4/2026-10-02-smoke-qwen3-8-flash-next-exl3-k4-25-ple-fp8-v1-1rtx/report.svg)
 
+## Qwen4 MoE
+
+- 2026-12-12 · Release smoke · Qwen/Qwen4-35B-A3B-FP8 · 2× RTX PRO 6000 @ gpu-powerd 420/425 W (350–440) · build eea95274c685 · [report](qwen4_moe/2026-12-12-smoke-qwen4-35b-a3b-fp8-2rtx-qwen4-35b-a3b-fp8-max/report.svg)
+- 2026-12-12 · Release smoke · Qwen/Qwen4-35B-A3B-FP8 · 1× RTX PRO 6000 @ gpu-powerd 430 W (425–525) · build eea95274c685 · [report](qwen4_moe/2026-12-12-smoke-qwen4-35b-a3b-fp8-1rtx-qwen4-35b-a3b-fp8-min/report.svg)
+
 ## Step-5
 
 - 2026-12-05 · Release smoke · wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC · 1× RTX PRO 6000 @ gpu-powerd 430 W (425–600) + 3× DGX Spark · build v8.0.0-rc1 · [report](step5/2026-12-05-smoke-step-5-preview-exl3-k4-mc-1rtx-3spark-step5-mc-k8-compact-min/report.svg)

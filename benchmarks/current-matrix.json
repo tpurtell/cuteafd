@@ -134,6 +134,18 @@
       }
     },
     {
+      "family": "qwen4_moe",
+      "checkpoint": "Qwen/Qwen4-35B-A3B-FP8",
+      "1rtx": {
+        "status": "current",
+        "report": "benchmarks/qwen4_moe/2026-12-12-smoke-qwen4-35b-a3b-fp8-1rtx-qwen4-35b-a3b-fp8-min"
+      },
+      "2rtx": {
+        "status": "current",
+        "report": "benchmarks/qwen4_moe/2026-12-12-smoke-qwen4-35b-a3b-fp8-2rtx-qwen4-35b-a3b-fp8-max"
+      }
+    },
+    {
       "family": "mistral_large4",
       "checkpoint": "wrldsuksgo2mars/Mistral-Large-4-EXL3-K4",
       "1rtx": {

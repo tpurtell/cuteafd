@@ -49,8 +49,11 @@ and broader fidelity/benchmark gates remain required before release.
 **v9 release intent (#327):** 1× RTX and 2× RTX, both with zero Sparks.
 The [min](../../examples/configs/qwen4-35b-a3b-fp8-min.config) and
 [max](../../examples/configs/qwen4-35b-a3b-fp8-max.config) configurations
-are WIP qualification recipes; the two-RTX executor and measurements
-are not yet qualified. Both explicitly set `DECODE_GRAPHS=off` pending
+are WIP qualification recipes. Their first release-smoke cards (dev
+`eea95274`, 2026-12-12, #658) are in the README results table: min
+(DFlash2) 462.2 tok/s at C1, 845.7 at C8 and 6947 tok/s 8K prefill
+(KL 0.0196, top-1 95.96%); max 551.9, 1047 and 7363
+(KL 0.01781, top-1 96.22%). Both explicitly set `DECODE_GRAPHS=off` pending
 #324; admission and package checks remain fail-closed. The
 [1 RTX + 6 Sparks](../../examples/configs/qwen4-35b-a3b-fp8-1rtx-6spark.config)
 recipe is a separate wide-TP experiment, not a v9 card target. No
