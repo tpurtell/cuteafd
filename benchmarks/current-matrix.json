@@ -90,11 +90,11 @@
       "checkpoint": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k3-25-mc-1rtx-2spark-glm53f-k325-mc-min"
+        "report": "benchmarks/glm5_flash/2026-12-11-smoke-glm-5-3-flash-exl3-k3-25-mc-1rtx-2spark-glm53f-k325-mc-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k3-25-mc-2rtx-glmf-k325-mc-k8-compact-max"
+        "report": "benchmarks/glm5_flash/2026-12-11-smoke-glm-5-3-flash-exl3-k3-25-mc-2rtx-glmf-k325-mc-k8-compact-max"
       }
     },
     {
