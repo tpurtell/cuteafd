@@ -2211,7 +2211,7 @@ mod tests {
             let parsed = serde_json::from_value::<Manifest>(manifest(&tiers)).unwrap();
             assert_eq!(parsed.fitq_ws_a8().unwrap().unwrap().workspace_words, 4096);
         }
-        for tiers in [&[2, 4][..], &[3, 6], &[3], &[4, 5], &[2, 3, 4]] {
+        for tiers in [&[2, 4][..], &[3, 6], &[3], &[4, 5], &[2, 3, 4], &[2, 2], &[3, 3], &[4, 4], &[6, 6]] {
             let error = check(tiers).unwrap_err();
             assert!(error.contains("FITQ WS A8 export decodes tiers") && error.contains("FITQ_PREFILL=exact"), "{error}");
         }

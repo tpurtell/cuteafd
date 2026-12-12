@@ -93,6 +93,8 @@ pub(super) fn shared_suh(gate: &[u16], up: &[u16], hidden: usize) -> Result<()> 
 /// point of 421/256 per unit of `sum_k x`. One program decodes SyAv tiers only or split
 /// (t4/t6) tiers only.
 const SYAV_TIERS: [usize; 2] = [2, 3];
+/// FITQ split tiers (t4/t6, #490).
+const SPLIT_TIERS: [usize; 2] = [4, 6];
 const SYAV_ZERO_POINT: f64 = 421.0 / 256.0;
 
 /// `C_t * u_t`: the centered FITQ code maximum times the FP32 output unit factor
@@ -107,13 +109,16 @@ fn code_max_magnitude(bits: usize) -> Result<f64> {
     })
 }
 
-/// The decoder tiers an `a8` export records are ones the pinned kernel certifies: two
-/// tiers, each with a code bound, from one family (split t4/t6 or SyAv t2/t3). The widths
-/// come from the export; this only refuses what the bind cannot certify.
+/// The decoder tiers an `a8` export records are ones the pinned kernel certifies: the two
+/// distinct tiers of one family (split t4/t6 or SyAv t2/t3), in either order. The widths
+/// come from the export; this only refuses what the bind cannot certify. A uniform
+/// checkpoint still ships its family's pair (the other tier empty), so a duplicate or
+/// single tier is a malformed export.
 pub(super) fn check_tiers(bits: &[usize]) -> Result<()> {
-    let syav = bits.iter().filter(|bits| SYAV_TIERS.contains(bits)).count();
-    ensure!(bits.len() == 2 && bits.iter().all(|&bits| code_max_magnitude(bits).is_ok())
-        && (syav == 0 || syav == bits.len()),
+    let mut sorted = bits.to_vec();
+    sorted.sort_unstable();
+    ensure!([SPLIT_TIERS, SYAV_TIERS].iter().any(|family| sorted == family)
+        && bits.iter().all(|&bits| code_max_magnitude(bits).is_ok()),
         "FITQ WS A8 export decodes tiers {bits:?}, which the pinned FITQ WS A8 kernel cannot certify \
          (two tiers of one family: split t4/t6 or SyAv t2/t3); set FITQ_PREFILL=exact to run A16");
     Ok(())
@@ -380,7 +385,9 @@ mod tests {
         for tiers in [[2, 3], [3, 2], [4, 6], [6, 4]] {
             check_tiers(&tiers).unwrap();
         }
-        for tiers in [&[2, 4][..], &[3, 6], &[2], &[4], &[2, 3, 4], &[], &[4, 5], &[3, 8], &[25, 3]] {
+        // Duplicate tiers (review #2292), single, mixed-family, unknown and extra tiers.
+        for tiers in [&[2, 2][..], &[3, 3], &[4, 4], &[6, 6], &[2, 4], &[3, 6], &[2], &[4], &[2, 3, 4],
+            &[4, 6, 6], &[], &[4, 5], &[3, 8], &[25, 3]] {
             let error = check_tiers(tiers).unwrap_err().to_string();
             assert!(error.contains(&format!("{tiers:?}")) && error.contains("FITQ_PREFILL=exact"), "{error}");
         }
