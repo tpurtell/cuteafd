@@ -2709,9 +2709,8 @@ impl<'a> Qwen4Engine<'a> {
                         "shared.w_gate"])
                     .copied().collect();
                 let mut ranges = crate::shared::l2_prefetch::operands(&names, |n| next.range(n));
-                // A compact layer's trellis payloads and H128 vectors.
-                ranges.extend(next.trellis_projections().flat_map(|(_, w)| [&w.payload, &w.suh, &w.svh])
-                    .map(|a| (a.buffer.ptr.cast_const(), a.buffer.bytes)));
+                // A split layer's trellis payloads and H128 vectors, or its E4M3 values and scales.
+                ranges.extend(next.split_ranges());
                 ranges
             }
             None => self.weights.mixer.iter().chain(self.weights.head.allocations())
@@ -4685,7 +4684,7 @@ impl<'a> Qwen4Engine<'a> {
                 crate::shared::target_head::launch(crate::shared::target_head::TargetHead::configured(), w.head.as_ref().context("BF16 head not constructed")?,
                     x.cast_const(), head.buffer.ptr.cast_const(), Self::region(&w.logits, w.logit_offset.get() * vocab * 4, rows * vocab * 4).ptr.cast(), rows, self.execution_stream())
             },
-            Qwen4Head::Trellis(weights) => self.compact_logits(w, weights, x, rows),
+            Qwen4Head::Trellis(_) | Qwen4Head::BlockFp8 { .. } => self.compact_logits(w, x, rows),
             Qwen4Head::Fp8 { values, scales } => {
                 ensure!(self.cfg.architecture == Qwen4Architecture::FlashNext, "Qwen4 MoE needs its checkpoint BF16 vocabulary head");
                 for (first, n) in fp8_head_spans(rows) {

@@ -95,9 +95,9 @@ impl<'a> Qwen4Dflash<'a> {
         }
         match &engine.weights.head {
             Qwen4Head::Bf16(_) => {}
-            // An MC compact view's trellis head, through its own admitted draft scratch.
-            Qwen4Head::Trellis(_) => { engine.compact_draft_head()?; }
-            Qwen4Head::Fp8 { .. } => anyhow::bail!("Qwen4 DFlash2 drafts through the BF16 or trellis target head"),
+            // An MC split view's trellis or block-FP8 head, through its own admitted draft scratch.
+            Qwen4Head::Trellis(_) | Qwen4Head::BlockFp8 { .. } => { engine.compact_draft_head()?; }
+            Qwen4Head::Fp8 { .. } => anyhow::bail!("Qwen4 DFlash2 drafts through the BF16 or an MC split target head"),
         }
         let library = engine.library;
         let device = Device { library, id: library.cuda_get_device()? };
@@ -320,8 +320,8 @@ pub(crate) fn draft(engine: &Qwen4Engine<'_>, seqs: &mut [DraftSeq<'_>], timing:
     let head = || -> Result<TargetHead<'_>> {
         match &engine.weights.head {
             Qwen4Head::Bf16(head) => Ok(TargetHead::Bf16Buffer(&head.buffer)),
-            Qwen4Head::Trellis(_) => engine.compact_draft_head(),
-            Qwen4Head::Fp8 { .. } => anyhow::bail!("Qwen4 DFlash2 needs the BF16 or trellis target head"),
+            Qwen4Head::Trellis(_) | Qwen4Head::BlockFp8 { .. } => engine.compact_draft_head(),
+            Qwen4Head::Fp8 { .. } => anyhow::bail!("Qwen4 DFlash2 needs the BF16 or an MC split target head"),
         }
     };
     head()?;

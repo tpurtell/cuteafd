@@ -1362,12 +1362,10 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
                 }
                 // MC EXL3 quants (#610): the routed experts are an EXL3 catalog on the shared
                 // executor. CORE_VIEW=k8-compact / k6-compact hold the trellis keep-list, run by
-                // the shared dense trellis programs between the compact-core stage programs.
+                // the shared dense trellis programs between the compact-core stage programs;
+                // fp8-compact converts the original BF16 keep-list to block FP8 at load and runs
+                // it through the shared native FP8 programs between the same stages (#613).
                 cuteafd_loader::families::qwen4::moe_fp8::Publication::Exl3 => {
-                    use cuteafd_loader::plan::checkpoint::CoreView;
-                    ensure!(matches!(args.core_view, CoreView::Original | CoreView::K8Compact | CoreView::K6Compact),
-                        "CORE_VIEW={} is not executed for Qwen4 MoE MC quants: serve original, k8-compact or \
-                         k6-compact", args.core_view.name());
                     ensure!(args.mtp == 0, "Qwen4 MoE native MTP is not run with MC EXL3 routed experts; set \
                         SPECULATOR=off or DFlash2");
                     checkpoint = cuteafd_loader::plan::files::open_role_view(&view,
@@ -1743,13 +1741,14 @@ impl Opened {
             ensure!(warm.identity.target() == target, "warm DFlash2 target changed after preflight");
         }
         let draft_programs = draft_config.as_deref().map(MoeDrafter::program_names).unwrap_or_default();
-        // An MC compact view's trellis core (#610): its owners price from the dense trellis
-        // package in this manifest, and every rank loads its programs (counted as pending code).
+        // An MC split view (compact #610, fp8-compact #613): its owners price from the dense trellis or
+        // native FP8 programs in this manifest, and every rank loads them (counted as pending code).
         let draft_rows = draft_config.as_deref().map(|config|
             moe_plan::draft_head_rows(config.config().block, plan.shape.sequences)).transpose()?;
         let compact = moe_plan::CompactCore::read(&model, &kit.manifest()?, args.fitq_prefill, draft_rows)?;
         let compact_programs = compact.as_ref().map(|core| core.programs(&self.cfg, &plan.shape)).transpose()?
             .unwrap_or_default();
+        let compact_family = compact.as_ref().map_or("dense_trellis_k6", moe_plan::CompactCore::program_family);
         let attn_plan = attention_plan(args, plan.mtp)?;
         let mut programs = Vec::with_capacity(devices.len());
         for &device in &devices {
@@ -1898,7 +1897,7 @@ impl Opened {
                     &[cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::PROGRAM_FAMILY],
                     draft_programs.iter().map(String::as_str))
             } else { selected_programs };
-            let selected_programs = selected_programs.with_names(&["dense_trellis_k6"],
+            let selected_programs = selected_programs.with_names(&[compact_family],
                 compact_programs.iter().map(String::as_str));
             let pending = crate::shared::inventory::pending_code(&self.library, device.id, rank,
                 devices.len() == 2, "qwen4moe", if self.moe.is_some() { "fp8" } else { "exl3" }, &selected_programs)?;
@@ -2213,7 +2212,8 @@ impl Opened {
                 "Qwen4 MoE qualification: pinned owner, portable aliases, committed landing and core arenas verified");
         }
         if exec.compact.is_some() {
-            // MC compact view: the trellis keep-list in place of every BF16 projection and head.
+            // MC split view: the trellis or block-FP8 keep-list in place of every BF16 projection
+            // and head.
             model_weights.check_compact_residency()?;
         } else {
             let (projections, head) = model_weights.check_single_residency(false, false)?;

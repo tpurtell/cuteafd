@@ -2832,6 +2832,34 @@ pub fn qwen4_moe_compact_programs(
         "row_policies":policies.into_values().collect::<Vec<_>>()}},"programs":programs})
 }
 
+/// The shared native block-FP8 projections (`native_attention_*`) an fp8-compact Qwen4 MoE
+/// core binds (`core`, the converted keep-list): per `(K, N)` the decode GEMV stage (`m64`, and
+/// `m128` with `wide`) and the prefill `m4096` stage in BF16, and the vocabulary head's F32
+/// decode stages, each in the shared ABI with its one 256-byte scratch plane (#613).
+pub fn qwen4_moe_fp8_programs(core: &std::collections::BTreeMap<String, [usize; 2]>, wide: bool) -> Value {
+    use cuteafd_ffi::draft_projection::ProjectionOutput;
+    let mut programs = std::collections::BTreeMap::new();
+    for (stem, &[n, k]) in core {
+        let head = stem == "lm_head";
+        let output = if head { ProjectionOutput::F32 } else { ProjectionOutput::Bf16 };
+        let mut stages = vec![(64usize, 64usize)];
+        if wide { stages.push((128, 128)); }
+        if !head { stages.push((4096, 64)); }
+        for (capacity, decode_rows) in stages {
+            let name = format!("native_attention_n{n}_k{k}_m{capacity}{}", if head { "_f32" } else { "" });
+            let pointers = ["x", "weight", "scales", "out", "scratch"].map(|name| json!({"name": name}));
+            programs.insert(name.clone(), json!({"name": name, "capacity_rows": capacity,
+                "pointers": pointers,
+                "scalars": [{"type": "int32"}], "scratch_bytes_at_capacity": {"scratch": 256},
+                "geometry": {"input_features": k, "output_features": n, "output_dtype": output.torch_dtype(),
+                    "max_rows": capacity, "decode_rows": decode_rows, "scale_block": 128,
+                    "storage": "row_major_e4m3", "reduction": format!("canonical_fp8_gemv{decode_rows}_w8a16")}}));
+        }
+    }
+    json!({"families": {"native_attention": {"scale_block": 128, "decode_rows": 64}},
+        "programs": programs.into_values().collect::<Vec<_>>()})
+}
+
 pub fn install_qwen4_moe_exl3_rtx_package(manifest: &Path, codebook: &str) {
     let (package, bits) = match codebook {
         "fitq" => ("exl3-qwen4moe-k46-fitq", [4, 6]),

@@ -90,6 +90,45 @@ pub fn compact_projections(cfg: &Qwen4Config, checkpoint: &Checkpoint, codebook:
     Ok(projections)
 }
 
+/// The keep-list of the `fp8-compact` view (`docs/mc-checkpoints.md`): the original variant's
+/// BF16 `core_tensors`, each converted at load into its arena slot as row-major E4M3 with
+/// FP32 128x128 block scales (`FP8_RECIPE`), by stem to its logical `[out, in]` shape. The
+/// view must convert exactly the keep-list (the MC manifest's original `core_tensors`):
+/// every narrow or routing tensor (`in_proj_b`/`in_proj_a`, the shared-expert gate, the
+/// router, hyper-connections, norms, PLE, the MTP dense core) stays BF16, and a keep-list
+/// projection that is already E4M3 or not BF16 is refused.
+pub fn fp8_projections(cfg: &Qwen4Config, checkpoint: &Checkpoint) -> Result<BTreeMap<String, [usize; 2]>> {
+    let view = checkpoint.core_view();
+    ensure!(view == CoreView::Fp8Compact, "Qwen4 MoE CORE_VIEW={} converts no core to FP8", view.name());
+    checkpoint.validate_fp8_roles("Qwen4 MoE", |name| {
+        let stem = name.strip_suffix(".weight").unwrap_or(name);
+        let role = if stem == "lm_head" { "vocabulary head" }
+            else if stem.contains(".mlp.shared_expert.") { "shared-expert projection" }
+            else if stem.contains(".linear_attn.") { "GDN projection" }
+            else if stem.contains(".self_attn.") { "attention projection" } else { "non-core" };
+        crate::formats::native_attention::Fp8Role::exact(role,
+            name.ends_with(".weight") && compact_core_shape(cfg, stem).is_some())
+    })?;
+    let expected = expected(cfg);
+    let mut projections = BTreeMap::new();
+    for (name, shape) in &expected {
+        let stem = name.strip_suffix(".weight").expect("keep-list names end in .weight");
+        ensure!(checkpoint.converts_to_fp8(name), "{stem}: CORE_VIEW=fp8-compact converts the whole Qwen4 MoE \
+            keep-list; the MC manifest's original core_tensors omit this projection");
+        let header = checkpoint.header(name)
+            .ok_or_else(|| anyhow::anyhow!("{name}: fp8-compact source header missing"))?;
+        ensure!(header.dtype == cuteafd_core::DType::Bf16 && header.shape == *shape, "{name}: fp8-compact converts \
+            the BF16 {shape:?} original; found {:?} {:?}", header.dtype, header.shape);
+        ensure!(shape.iter().all(|n| n % 128 == 0), "{name}: FP8 block scales need whole 128x128 blocks");
+        projections.insert(stem.to_owned(), [shape[0], shape[1]]);
+    }
+    let converted = checkpoint.view.iter().flat_map(|view| view.fp8_tensors())
+        .filter(|name| checkpoint.converts_to_fp8(name)).count();
+    ensure!(converted == projections.len(), "Qwen4 MoE fp8-compact converts {converted} tensors; its keep-list \
+        has {}", projections.len());
+    Ok(projections)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

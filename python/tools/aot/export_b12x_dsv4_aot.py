@@ -385,6 +385,38 @@ def qwen4moe_draft_bf16_shapes():
             (h, (heads + 2 * kv) * d), (h, 2 * kv * d), (heads * d, h)}
 
 
+# fp8-compact (#613): the Qwen4-35B-A3B MC keep-list converted at load to block FP8, [N, K].
+# GDN in_proj_qkv / attention q_proj, GDN in_proj_z, GDN out_proj / attention o_proj,
+# attention k/v_proj and shared gate/up_proj, the indexer's index_qk_proj, shared down_proj.
+QWEN4MOE_FP8_CORE_SHAPES = ((8192, 2048), (4096, 2048), (2048, 4096), (512, 2048), (640, 2048), (2048, 512))
+QWEN4MOE_FP8_HEAD_SHAPE = (248320, 2048)
+
+
+def qwen4moe_native_fp8_work(decode_rows, existing=()):
+    """The shared block-128 W8A16 projections an fp8-compact Qwen4 MoE core binds (#613).
+
+    Every keep-list shape exports its canonical GEMV decode stage (m64, plus m128 when the
+    build's decode rows exceed 64) and its m4096 prefill stage with BF16 output; the F32
+    vocabulary head exports the decode stages only (prefill logits run in head-width spans).
+    Suffixes already in `existing` (another family's identical export) are not duplicated.
+    """
+    from functools import partial
+    decode = (64, 128) if decode_rows > 64 else (64,)
+    wanted = [(n, k, rows, "bf16") for n, k in QWEN4MOE_FP8_CORE_SHAPES for rows in (*decode, 4096)]
+    wanted += [(*QWEN4MOE_FP8_HEAD_SHAPE, rows, "f32") for rows in decode]
+    seen = set(existing)
+    out = []
+    for n, k, rows, output in wanted:
+        suffix = f"n{n}_k{k}_m{rows}" + ("_f32" if output == "f32" else "")
+        if suffix in seen:
+            continue
+        seen.add(suffix)
+        params = {"max_rows": rows, "decode_rows": 128} if rows == 128 else {"max_rows": rows}
+        out.append(("native_attention", suffix, "attention_projection", params,
+                    partial(compile_native_attention_projection, n, k, rows, output)))
+    return out
+
+
 def ergo_only_draft_bf16_shapes():
     """Projection shapes only the Ergo dSpark drafter needs (#530)."""
     return sorted(shape for shape, families in draft_bf16_shapes().items() if families == ["dspark-ergo"])
@@ -4105,6 +4137,9 @@ def build_worklist(args, props):
                 if f"k{k}_n{n}" not in existing:
                     work.append(("draft_bf16", f"k{k}_n{n}", "bf16_projection", {"max_rows": 2048},
                                  lambda k=k, n=n: compile_draft_bf16_projection(k, n)))
+            # fp8-compact (#613): the native block-FP8 projections of the converted keep-list, appended.
+            work += qwen4moe_native_fp8_work(args.decode_rows,
+                {suffix for family, suffix, *_ in work if family == "native_attention"})
         manifest["family_capacities"]["qwen4moe"] = {"max_context": min(args.max_context, 1048576)}
     if "kimik31" in geometries and not args.context_split_only and props.minor == 0:
         work += [("kimi_pmul1x_k2_shared", *item) for item in kimi_pmul_k2_shared_programs()]

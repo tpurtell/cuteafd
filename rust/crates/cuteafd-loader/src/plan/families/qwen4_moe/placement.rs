@@ -174,7 +174,7 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
         Ok(model) => model,
         Err(error) => return refused(report, format!("Qwen4 MoE checkpoint inventory refused: {error:#}"),
             "Serve the complete official Qwen4-35B-A3B-FP8 publication, or an MC EXL3 quant at CORE_VIEW=original, \
-             k8-compact or k6-compact."),
+             k8-compact, k6-compact or fp8-compact."),
     };
     let (total, available) = match crate::plan::layout::planner_host_memory(opts.host_memory,
         crate::plan::layout::HostMemorySample::Raw) {
@@ -303,7 +303,8 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
                 opts.workspace_manifest.as_deref(), cfg.layers, gpus, shape.prefill_rows.max(shape.decode_rows),
                 opts.fitq_prefill)?)?,
         };
-        // Compact views: the trellis core's scratch, stage planes and head beside the step workspaces.
+        // Split views (compact, fp8-compact): the core's scratch, stage planes and head beside the
+        // step workspaces.
         let draft_rows = drafter_config.as_ref().map(|config|
             crate::placement::families::qwen4::moe_plan::draft_head_rows(config.config().block, shape.sequences))
             .transpose()?;
