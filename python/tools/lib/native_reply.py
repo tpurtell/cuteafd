@@ -78,6 +78,22 @@ def compile_native_reply_aot(width, format):
             source_kinds=["fp32_tokens", "fp32_routes", "bf16_routes"]))
 
 
+class NativeSegmentsCore:
+    """The pinned row-addressed pipeline under the segments program's operand names."""
+
+    def __init__(self, pipeline):
+        self.pipeline = pipeline
+
+    @cute.jit
+    def __call__(self, input_rows: cute.Pointer, w13: cute.Pointer, s13: cute.Pointer,
+                 w2: cute.Pointer, s2: cute.Pointer, ids: cute.Pointer, routing: cute.Pointer,
+                 meta: cute.Pointer, pair_row: cute.Pointer, pair_pos: cute.Pointer,
+                 act: cute.Pointer, grouped_routing: cute.Pointer, grouped_route: cute.Pointer,
+                 partial: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.pipeline(input_rows, w13, s13, w2, s2, ids, routing, meta, pair_row, pair_pos,
+                      act, grouped_routing, grouped_route, partial, rows, stream)
+
+
 def compile_native_segments_core_aot(*, hidden, intermediate, experts, topk=6, scale_codes=False, capacity=8192):
     """The merged-wave pipeline of ``native_experts_*_segments`` without its BF16
     row scatter: FP32 route planes stay in the ``partial`` scratch plane in
@@ -99,8 +115,8 @@ def compile_native_segments_core_aot(*, hidden, intermediate, experts, topk=6, s
     layout, _ = stream_scratch_layout(capacity, hidden, intermediate, experts, topk, row_addresses=True)
     sizes = {entry["name"]: entry["nbytes"] for entry in layout}
     sizes["partial"] = sizes.pop("output")
-    return compile_program(V4StreamPipeline(capacity, hidden=hidden, intermediate=intermediate,
-        experts=experts, topk=topk, scale_codes=scale_codes, row_addresses=True),
+    return compile_program(NativeSegmentsCore(V4StreamPipeline(capacity, hidden=hidden, intermediate=intermediate,
+        experts=experts, topk=topk, scale_codes=scale_codes, row_addresses=True)),
         name="v4_native_stream_segments_core", operands=operands, scalars=(Scalar("rows"),),
         key=(capacity, hidden, intermediate, experts, topk, bool(scale_codes), "core"),
         geometry=dict(max_rows=capacity, hidden=hidden, intermediate=intermediate, experts=experts,

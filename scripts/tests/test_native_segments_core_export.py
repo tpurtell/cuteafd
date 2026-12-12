@@ -56,7 +56,8 @@ def test_core_program_matches_segments_program_minus_the_row_scatter(monkeypatch
         V4StreamPipeline=lambda capacity, **kw: SimpleNamespace(kind="pipeline", capacity=capacity, **kw),
         stream_scratch_specs=pipeline["stream_scratch_specs"], stream_scratch_layout=pipeline["stream_scratch_layout"]))
     core = functions(NATIVE_REPLY, ["compile_native_segments_core_aot"], {
-        "Operand": operand, "Scalar": lambda name: name, "compile_program": program, "torch": torch})
+        "Operand": operand, "Scalar": lambda name: name, "compile_program": program, "torch": torch,
+        "NativeSegmentsCore": lambda pipeline: SimpleNamespace(kind="core", pipeline=pipeline)})
     kw = dict(hidden=hidden, intermediate=width, experts=experts, topk=6, scale_codes=scale_codes)
     segments = pipeline["compile_v4_stream_segments_aot"](**kw)
     ours = core["compile_native_segments_core_aot"](**kw)
@@ -71,9 +72,27 @@ def test_core_program_matches_segments_program_minus_the_row_scatter(monkeypatch
     assert ours.geometry == segments.geometry and ours.geometry["row_addresses"] is True
     assert ours.scalars == segments.scalars == ("rows",)
     # The core is the pipeline the segments program wraps, with its row-addressed input gather.
-    assert ours.launch.kind == "pipeline" and ours.launch.row_addresses is True
-    assert (ours.launch.capacity, ours.launch.scale_codes) == (8192, scale_codes)
+    pipeline_ = ours.launch.pipeline
+    assert ours.launch.kind == "core" and pipeline_.kind == "pipeline" and pipeline_.row_addresses is True
+    assert (pipeline_.capacity, pipeline_.scale_codes) == (8192, scale_codes)
     assert ours.key != segments.key and ours.name != segments.name
+
+
+def test_core_wrapper_parameters_are_the_operand_names():
+    """The exporter checks the generated C wrapper's parameters against the operand names."""
+    import inspect
+    namespace = {"cute": SimpleNamespace(jit=lambda f: f, Pointer=object), "Int32": int,
+                 "cuda": SimpleNamespace(CUstream=object)}
+    tree = ast.parse(NATIVE_REPLY.read_text())
+    body = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "NativeSegmentsCore"]
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(NATIVE_REPLY), "exec"), namespace)
+    calls = []
+    core = namespace["NativeSegmentsCore"](lambda *args: calls.append(args))
+    names = list(inspect.signature(core.__call__).parameters)
+    assert names == ["input_rows", "w13", "s13", "w2", "s2", "ids", "routing", "meta", "pair_row", "pair_pos",
+                     "act", "grouped_routing", "grouped_route", "partial", "rows", "stream"]
+    core(*names)
+    assert calls == [tuple(names)]
 
 
 def test_core_programs_export_only_beside_release_reply_producers():
