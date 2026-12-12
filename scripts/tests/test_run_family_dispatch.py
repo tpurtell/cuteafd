@@ -200,6 +200,25 @@ def test_recovered_host_clears_the_unconfirmed_teardown(tmp_path):
     assert not marker.exists()
 
 
+def test_cleanup_marker_rewritten_after_the_probe_is_kept(tmp_path):
+    """A verdict applies only to the marker generation it was probed against: a teardown that
+    rewrote the marker since (a fresh failure for the same container) keeps it whole."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("cleanup_markers", ROOT / "scripts/lib/cleanup-markers.py")
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    marker = _write_cleanup_marker(tmp_path, [_DOWN_WORKER])
+    probed = helper.generation(marker)
+    fresh = marker.with_name("fresh")
+    fresh.write_text(json.dumps([_DOWN_WORKER]))
+    fresh.replace(marker)
+    absent = {(_DOWN_WORKER["host"], _DOWN_WORKER["container"])}
+    assert helper.prune(marker, absent, probed) == [_DOWN_WORKER]
+    assert marker.exists()
+    assert helper.prune(marker, absent, helper.generation(marker)) == []
+    assert not marker.exists()
+
+
 def test_unreadable_cleanup_marker_refuses_every_launch(tmp_path):
     marker = _write_cleanup_marker(tmp_path, [])
     marker.write_text("{truncated")

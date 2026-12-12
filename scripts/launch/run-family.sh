@@ -114,11 +114,12 @@ get() { printf '%s' "${cfg[$1]:-${2:-}}"; }
 # (its host answers and lists no such container) is cleared from its marker. A
 # remaining entry refuses the launch only when its host is one this launch may
 # use: raptor, plus every Spark it may select (a superset of the planner's
-# pick; an unreachable host never counts as cleaned up).
+# pick; an unreachable host never counts as cleaned up). Dense Qwen and LFM3
+# are RTX-only whatever the Spark inventory (the topology below forces 0 ranks).
 marker_launch_hosts() {
   local count rank host
   local -a listed=()
-  if [[ "$(get EXPERT_BACKEND auto)" != local ]]; then
+  if [[ "$(get EXPERT_BACKEND auto)" != local && "$family" != qwen3_5 && "$family" != lfm3 ]]; then
     if [[ -n "$(get SPARK_HOSTS)" ]]; then
       IFS=, read -r -a listed <<<"$(get SPARK_HOSTS)"
     else
@@ -143,14 +144,17 @@ nest_snapshots_available() {
   missing="$(python3 -I "$helper" "$@")" ||
     release_die "checkpoint unavailable: ${missing:-SparkNest availability check failed}"
 }
-cleanup_markers=("$HOME"/.cache/cuteafd/instances/*/unconfirmed-containers.json)
-if [[ -e "${cleanup_markers[0]}" ]]; then
+# Any marker (not only the first: a concurrent launch may have just cleared it)
+# runs the check, which reads them all.
+for cleanup_marker in "$HOME"/.cache/cuteafd/instances/*/unconfirmed-containers.json; do
+  [[ -e "$cleanup_marker" ]] || continue
   marker_hosts="$(marker_launch_hosts)"
   if ! marker_refusal="$(python3 -I "$repo_root/scripts/lib/cleanup-markers.py" \
       --instances "$HOME/.cache/cuteafd/instances" --hosts "$marker_hosts")"; then
     release_die "refusing launch on ${marker_hosts//,/, }: unconfirmed container teardown: ${marker_refusal:-marker check failed}"
   fi
-fi
+  break
+done
 # Attention compute never inherits a weight or cache format.
 attention_precision="$(get ATTENTION_PRECISION)"
 attention_precision_args=()

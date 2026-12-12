@@ -65,10 +65,21 @@ def entry_key(entry) -> tuple[str, str] | None:
     return None
 
 
-def prune(marker: Path, absent: set[tuple[str, str]]) -> list | None:
-    """Drops verified-absent entries from the marker as it is now (re-read under
-    the instance directory's flock, so a concurrent teardown's rewrite is never
-    lost); returns what remains (None: unreadable)."""
+def generation(marker: Path) -> tuple | None:
+    """Which write of the marker this is: every writer replaces it by rename."""
+    try:
+        info = marker.stat()
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
+
+
+def prune(marker: Path, absent: set[tuple[str, str]], probed: tuple | None) -> list | None:
+    """Drops verified-absent entries from the marker, re-read under the instance
+    directory's flock. The verdicts apply only to the generation they were
+    probed against: a teardown that rewrote the marker since (possibly with a
+    fresh failure for the same container) keeps it whole. Returns what remains
+    (None: unreadable)."""
     fd = os.open(marker.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -77,6 +88,8 @@ def prune(marker: Path, absent: set[tuple[str, str]]) -> list | None:
         entries = read_entries(marker)
         if entries is None:
             return None
+        if generation(marker) != probed:
+            return entries
         remaining = [entry for entry in entries if entry_key(entry) not in absent]
         if not remaining:
             marker.unlink()
@@ -99,6 +112,7 @@ def prune(marker: Path, absent: set[tuple[str, str]]) -> list | None:
 def check(instances: Path, hosts: set[str]) -> list[str]:
     """The refusal lines for this launch (empty: it may go on)."""
     markers = sorted(instances.glob(f"*/{MARKER}"))
+    probed = {marker: generation(marker) for marker in markers}
     listed = {marker: read_entries(marker) for marker in markers}
     keys = {key for entries in listed.values() for entry in entries or [] if (key := entry_key(entry))}
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(16, len(keys)))) as pool:
@@ -107,7 +121,7 @@ def check(instances: Path, hosts: set[str]) -> list[str]:
     refusals = []
     for marker in markers:
         instance = marker.parent.name
-        remaining = prune(marker, absent)
+        remaining = prune(marker, absent, probed[marker])
         if remaining is None:
             refusals.append(f"instance {instance}: unreadable teardown marker {marker}")
             continue

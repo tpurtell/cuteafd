@@ -336,6 +336,8 @@ const LAUNCHER_GRACE_S: u64 = 5;
 /// graceful `docker stop -t`, `docker logs` and `docker rm -f`; `timeout`
 /// adds [`KILL_AFTER_S`] to each.
 const INSPECT_S: u64 = 4;
+/// Launch-time marker checks in flight at once.
+const MARKER_CHECKS: usize = 16;
 const STOP_S: u64 = 12;
 const LOGS_S: u64 = 5;
 const RM_S: u64 = 10;
@@ -1823,12 +1825,24 @@ fn marker_entry_key(entry: &Value) -> Option<(String, String)> {
     Some((host.to_string(), container.to_string()))
 }
 
-/// Drops the verified-absent entries from the marker as it is now; deletes an
-/// emptied marker. Returns what remains (`None`: unreadable).
-fn prune_marker(marker: &Path, absent: &BTreeSet<(String, String)>) -> Result<Option<Vec<Value>>> {
+/// Which write of the marker this is: every writer replaces it by rename.
+fn marker_generation(marker: &Path) -> Option<(u64, u64, i64, i64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(marker).ok()?;
+    Some((meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.size()))
+}
+
+/// Drops the verified-absent entries from the marker, re-read under the lock;
+/// deletes an emptied marker. The verdicts apply only to the generation they
+/// were probed against: a teardown that rewrote the marker since (possibly with
+/// a fresh failure for the same container) keeps it whole. Returns what remains
+/// (`None`: unreadable).
+fn prune_marker(marker: &Path, absent: &BTreeSet<(String, String)>, probed: Option<(u64, u64, i64, i64, u64)>)
+    -> Result<Option<Vec<Value>>> {
     let _lock = lock_marker_dir(marker.parent().context("cleanup marker parent")?)?;
     if !marker.exists() { return Ok(Some(Vec::new())); }
     let Some(entries) = read_marker(marker) else { return Ok(None) };
+    if marker_generation(marker) != probed { return Ok(Some(entries)); }
     let count = entries.len();
     let remaining: Vec<Value> = entries.into_iter()
         .filter(|entry| marker_entry_key(entry).is_none_or(|key| !absent.contains(&key))).collect();
@@ -1842,15 +1856,17 @@ fn prune_marker(marker: &Path, absent: &BTreeSet<(String, String)>) -> Result<Op
 
 /// The hosts a launch of `config` may use: raptor (its coordinator) plus every
 /// Spark it may select, a superset of the planner's pick. The same rule as
-/// run-family.sh's marker_launch_hosts; SPARK_COUNT and SPARK_HOSTS from the
-/// environment win, as in the launcher.
-fn launch_hosts(config: &HashMap<String, String>) -> BTreeSet<String> {
+/// run-family.sh's marker_launch_hosts (dense Qwen and LFM3 are RTX-only);
+/// SPARK_COUNT and SPARK_HOSTS from the environment win, as in the launcher.
+fn launch_hosts(config: &HashMap<String, String>, family: Option<&str>) -> BTreeSet<String> {
     let get = |key: &str| {
         matches!(key, "SPARK_COUNT" | "SPARK_HOSTS").then(|| std::env::var(key).ok()).flatten()
             .or_else(|| config.get(key).cloned()).filter(|value| !value.is_empty())
     };
     let mut hosts = BTreeSet::from(["raptor".to_string()]);
-    if get("EXPERT_BACKEND").as_deref() == Some("local") { return hosts; }
+    if get("EXPERT_BACKEND").as_deref() == Some("local") || matches!(family, Some("qwen3_5" | "lfm3")) {
+        return hosts;
+    }
     let mut listed: Vec<String> = match get("SPARK_HOSTS") {
         Some(csv) => csv.split(',').filter(|host| !host.is_empty()).map(String::from).collect(),
         None => (0..8).map_while(|rank| get(&format!("SPARK_{rank}_HOST"))).collect(),
@@ -1876,17 +1892,22 @@ fn check_cleanup_markers(tools: &Tools, hosts: &BTreeSet<String>) -> Result<()> 
         if marker.exists() { markers.push(marker); }
     }
     markers.sort();
-    let keys: BTreeSet<(String, String)> = markers.iter().filter_map(|marker| read_marker(marker)).flatten()
-        .filter_map(|entry| marker_entry_key(&entry)).collect();
-    let absent: BTreeSet<(String, String)> = std::thread::scope(|scope| {
-        let checks: Vec<_> = keys.iter().map(|key| (key, scope.spawn(move ||
-            is_absent(&container_absence(&key.0, &key.1, tools, Duration::from_secs(INSPECT_S + 5)))))).collect();
-        checks.into_iter().filter_map(|(key, check)| check.join().unwrap_or(false).then(|| key.clone())).collect()
-    });
+    let probed: Vec<_> = markers.iter().map(|marker| marker_generation(marker)).collect();
+    let keys: Vec<(String, String)> = markers.iter().filter_map(|marker| read_marker(marker)).flatten()
+        .filter_map(|entry| marker_entry_key(&entry)).collect::<BTreeSet<_>>().into_iter().collect();
+    // Bounded checks, at most MARKER_CHECKS at a time.
+    let mut absent = BTreeSet::new();
+    for batch in keys.chunks(MARKER_CHECKS) {
+        std::thread::scope(|scope| {
+            let checks: Vec<_> = batch.iter().map(|key| (key, scope.spawn(move ||
+                is_absent(&container_absence(&key.0, &key.1, tools, Duration::from_secs(INSPECT_S + 5)))))).collect();
+            absent.extend(checks.into_iter().filter_map(|(key, check)| check.join().unwrap_or(false).then(|| key.clone())));
+        });
+    }
     let mut refusals = Vec::new();
-    for marker in &markers {
+    for (marker, probed) in markers.iter().zip(probed) {
         let instance = marker.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let Some(remaining) = prune_marker(marker, &absent)? else {
+        let Some(remaining) = prune_marker(marker, &absent, probed)? else {
             refusals.push(format!("instance {instance}: unreadable teardown marker {}", marker.display()));
             continue;
         };
@@ -1966,7 +1987,7 @@ fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: 
     let result = (|| -> Result<Option<Report>> {
         let config_path = write_config(entry, repo, configs, parallel)?;
         let config = read_config(&config_path)?;
-        check_cleanup_markers(&inflight.tools, &launch_hosts(&config))?;
+        check_cleanup_markers(&inflight.tools, &launch_hosts(&config, entry.family.as_deref()))?;
         let port = entry.port(&config);
         let mut command = Command::new(repo.join("run.sh"));
         command.arg("--config").arg(&config_path).arg("--restart").args(entry.run_args.clone().unwrap_or_default())
@@ -2996,7 +3017,7 @@ while True:
         assert!(error.contains("kiwi") && error.contains("cuteafd-spark-expert-kiwi-19441"), "{error}");
         let marker = cleanup_marker(&config, &inflight.tools.instances);
         assert!(marker.exists());
-        assert!(check_cleanup_markers(&inflight.tools, &launch_hosts(&config)).unwrap_err().to_string().contains("kiwi"));
+        assert!(check_cleanup_markers(&inflight.tools, &launch_hosts(&config, None)).unwrap_err().to_string().contains("kiwi"));
         // The bounded retry cannot silently unregister a still-unconfirmed host.
         assert!(inflight.cancel_all().is_empty());
         assert!(inflight.launches.lock().unwrap().contains_key("failed"));
@@ -3009,7 +3030,7 @@ while True:
         inflight.cancel_all();
         assert!(inflight.launches.lock().unwrap().is_empty());
         assert!(!marker.exists());
-        check_cleanup_markers(&inflight.tools, &launch_hosts(&config)).unwrap();
+        check_cleanup_markers(&inflight.tools, &launch_hosts(&config, None)).unwrap();
     }
 
     #[test]
@@ -3159,12 +3180,13 @@ while True:
     #[test]
     fn launch_hosts_follow_the_launchers_spark_selection() {
         let pool = [("SPARK_0_HOST", "ostrich"), ("SPARK_1_HOST", "dodo"), ("SPARK_2_HOST", "emu")];
-        let with = |extra: &[(&str, &str)]| launch_hosts(&config_of(&[&pool[..], extra].concat()));
+        let with = |extra: &[(&str, &str)]| launch_hosts(&config_of(&[&pool[..], extra].concat()), None);
         assert_eq!(with(&[]), hosts(&["raptor", "ostrich", "dodo", "emu"]));
         assert_eq!(with(&[("SPARK_COUNT", "0")]), hosts(&["raptor"]));
         assert_eq!(with(&[("SPARK_COUNT", "1")]), hosts(&["raptor", "ostrich"]));
         assert_eq!(with(&[("EXPERT_BACKEND", "local")]), hosts(&["raptor"]));
         assert_eq!(with(&[("SPARK_HOSTS", "emu,kiwi"), ("SPARK_COUNT", "2")]), hosts(&["raptor", "emu", "kiwi"]));
+        assert_eq!(launch_hosts(&config_of(&pool), Some("lfm3")), hosts(&["raptor"]));
     }
 
     #[test]
@@ -3174,17 +3196,25 @@ while True:
         // dodo is down: its container can be neither removed nor checked.
         std::fs::write(&tools.ssh, "#!/bin/sh\nexit 255\n").unwrap();
         let worker = serde_json::json!({"host": "dodo", "container": "cuteafd-spark-expert-dodo-24530"});
-        let marker = write_marker(&tools, serde_json::json!([worker]));
+        let marker = write_marker(&tools, serde_json::json!([worker.clone()]));
         let pool = [("SPARK_0_HOST", "ostrich"), ("SPARK_1_HOST", "dodo")];
         // A 1-RTX card (no Sparks) and a card on ostrich alone launch.
-        let rtx_only = launch_hosts(&config_of(&[&pool[..], &[("SPARK_COUNT", "0"), ("EXPERT_BACKEND", "local")]].concat()));
+        let rtx_only = launch_hosts(&config_of(&[&pool[..], &[("SPARK_COUNT", "0"), ("EXPERT_BACKEND", "local")]].concat()), None);
         check_cleanup_markers(&tools, &rtx_only).unwrap();
-        check_cleanup_markers(&tools, &launch_hosts(&config_of(&[&pool[..], &[("SPARK_COUNT", "1")]].concat()))).unwrap();
+        check_cleanup_markers(&tools, &launch_hosts(&config_of(&[&pool[..], &[("SPARK_COUNT", "1")]].concat()), None)).unwrap();
         assert!(marker.exists(), "an unverified entry is kept for the launches that use its host");
         // A card that may use dodo is refused, naming the instance, host and container.
-        let error = check_cleanup_markers(&tools, &launch_hosts(&config_of(&pool))).unwrap_err().to_string();
+        let error = check_cleanup_markers(&tools, &launch_hosts(&config_of(&pool), None)).unwrap_err().to_string();
         assert!(error.contains("instance stale") && error.contains("host dodo")
             && error.contains("cuteafd-spark-expert-dodo-24530"), "{error}");
+        // A teardown that rewrote the marker after the probe keeps its entries:
+        // verdicts apply only to the generation they were probed against.
+        std::fs::write(&tools.ssh, "#!/bin/sh\nexit 0\n").unwrap();
+        let absent = BTreeSet::from([("dodo".to_string(), "cuteafd-spark-expert-dodo-24530".to_string())]);
+        let probed = marker_generation(&marker);
+        write_marker_atomic(&marker, &[worker.clone()]).unwrap();
+        assert_eq!(prune_marker(&marker, &absent, probed).unwrap().unwrap(), vec![worker.clone()]);
+        assert!(marker.exists());
         // dodo is back and the container is gone: the next launch clears the marker.
         std::fs::write(&tools.ssh, "#!/bin/sh\nexit 0\n").unwrap();
         check_cleanup_markers(&tools, &rtx_only).unwrap();
