@@ -157,9 +157,13 @@ pub fn segment_input_bytes(capacity: u32, staged_rows: u32, row_bytes: u32, sibl
 /// intermediate scratch regions (installed package metadata).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SegmentArithmetic {
-    /// FP8/MXFP4/MXFP8 wire stream: one chunk-padded activation row of
+    /// FP8/MXFP4 wire stream: one chunk-padded activation row of
     /// `act_row_bytes` (BF16 or MXFP8 down input) per routed pair.
     Stream { act_row_bytes: u32 },
+    /// MXFP8 W8A8 wire stream (route weight applied before the FC2
+    /// quantization): the stream's chunk-padded MXFP8 act rows, plus one F32
+    /// route weight per routed pair after the down output.
+    Mxfp8 { act_row_bytes: u32 },
     /// Calibrated NVFP4 W4A4 (fused gate/up): packed E2M1 input and act rows
     /// with their E4M3 block scales, `slice` the stored intermediate width.
     Nvfp4A4 { slice: u32 },
@@ -249,7 +253,8 @@ impl Exl3SegmentGeometry {
 /// This does not include row descriptors, wire frames or singleton scratch.
 pub fn segment_scratch_bytes(hidden: u32, experts: u32, topk: u32, arithmetic: SegmentArithmetic,
     rows: u32, maximum: u32) -> Option<u64> {
-    let width = match arithmetic { SegmentArithmetic::Stream { act_row_bytes } => act_row_bytes,
+    let width = match arithmetic {
+        SegmentArithmetic::Stream { act_row_bytes } | SegmentArithmetic::Mxfp8 { act_row_bytes } => act_row_bytes,
         SegmentArithmetic::Nvfp4A4 { slice } => slice };
     if hidden == 0 || experts == 0 || topk == 0 || width == 0
         || rows == 0 || rows > maximum || maximum > SEGMENT_MAX_ROWS { return None; }
@@ -261,7 +266,8 @@ pub fn segment_scratch_bytes(hidden: u32, experts: u32, topk: u32, arithmetic: S
     let meta = align((4 + 3 * u64::from(experts) + tiles(bound)).checked_mul(4)?)?;
     let routes = align(pairs.checked_mul(4)?)?.checked_mul(2)?;
     let middle = match arithmetic {
-        SegmentArithmetic::Stream { act_row_bytes } => align(padded.checked_mul(u64::from(act_row_bytes))?)?,
+        SegmentArithmetic::Stream { act_row_bytes } | SegmentArithmetic::Mxfp8 { act_row_bytes } =>
+            align(padded.checked_mul(u64::from(act_row_bytes))?)?,
         SegmentArithmetic::Nvfp4A4 { slice } => {
             let (h, i) = (u64::from(hidden), u64::from(slice));
             align(padded.checked_mul(h / 2)?)?.checked_add(align(padded.checked_mul(h / 16)?)?)?
@@ -269,7 +275,14 @@ pub fn segment_scratch_bytes(hidden: u32, experts: u32, topk: u32, arithmetic: S
         }
     };
     let output = align(pairs.checked_mul(u64::from(hidden))?.checked_mul(2)?)?;
-    meta.checked_add(routes)?.checked_add(middle)?.checked_add(output)
+    let gamma = if matches!(arithmetic, SegmentArithmetic::Mxfp8 { .. }) { align(pairs.checked_mul(4)?)? } else { 0 };
+    meta.checked_add(routes)?.checked_add(middle)?.checked_add(output)?.checked_add(gamma)
+}
+
+/// Bytes of one MXFP8 down-input row of a `slice`-wide intermediate: E4M3
+/// codes then UE8M0 per 32, padded to 16 bytes (SparkInfer `mxfp8_down_row_bytes`).
+pub fn mxfp8_act_row_bytes(slice: u32) -> Option<u32> {
+    (slice > 0 && slice % 32 == 0).then(|| (slice + slice / 32).div_ceil(16) * 16)
 }
 
 /// Bytes one owner holds at its extents, from the planner's census or the
@@ -441,6 +454,24 @@ mod tests {
         let flash = Exl3SegmentGeometry::for_spark(4096, 1024, 8, 288);
         assert_eq!(flash.max_m_blocks, 1308);
         assert_eq!(flash.layout(8192).unwrap().1, 939_934_208, "exported GLM Flash TP2 arena");
+    }
+
+    #[test]
+    fn mxfp8_segment_scratch_matches_the_fork_stream_regions() {
+        // Inkling 2 MXFP8 TP6 (H 4608, 384 experts, top-8, slice 384): the fork's
+        // fp8_moe_scratch_bytes(g, "stream", rows, wire, max_rows=8192) at pinned
+        // SparkInfer 2b084e9d, which carries the route-weight plane after the down output.
+        let act = mxfp8_act_row_bytes(384).unwrap();
+        assert_eq!(act, 400, "396 bytes padded to 16");
+        let mxfp8 = SegmentArithmetic::Mxfp8 { act_row_bytes: act };
+        for (rows, bytes) in [(1, 546_816), (4096, 335_160_320), (5504, 443_610_112), (8192, 650_650_624)] {
+            assert_eq!(segment_scratch_bytes(4608, 384, 8, mxfp8, rows, SEGMENT_MAX_ROWS), Some(bytes), "rows {rows}");
+            // The plain stream list lacks exactly the F32 route-weight plane.
+            let plain = segment_scratch_bytes(4608, 384, 8, SegmentArithmetic::Stream { act_row_bytes: act }, rows,
+                SEGMENT_MAX_ROWS).unwrap();
+            assert_eq!(bytes - plain, (u64::from(rows) * 8 * 4).div_ceil(1024) * 1024);
+        }
+        assert!(mxfp8_act_row_bytes(0).is_none() && mxfp8_act_row_bytes(400).is_none());
     }
 
     #[test]

@@ -450,8 +450,10 @@ int cuteafd_v41_markov_destroy(void *head) { free(head); return 0; }
  * buffers but never launch expert math. Each loaded module caches these words. */
 static uint32_t fp8_words[20];
 static uint64_t fp8_scratch[8];
-static int fp8_segments;
+static int fp8_segments, fp8_segment_replies = 1;
 void fixture_configure_fp8_segments(void) { fp8_segments = 1; }
+/* MXFP8 packages: row-addressed programs without a segmented reply producer. */
+void fixture_configure_fp8_segment_replies(int enabled) { fp8_segment_replies = enabled; }
 void fixture_configure_fp8(const uint32_t *words, const uint64_t *scratch) {
     memcpy(fp8_words, words, sizeof(fp8_words));
     memcpy(fp8_scratch, scratch, sizeof(fp8_scratch));
@@ -500,8 +502,8 @@ void cuteafd_fp8moe_destroy(void *ctx) { free(ctx); }
  * shared scratch views, not CUDA numerics (those have separate device gates). */
 int cuteafd_fp8moe_reply_layout(uint32_t capacity, uint32_t form, uint32_t rows,
         uint32_t segmented, uint64_t *out, uint32_t count) {
-    (void)form; (void)segmented;
-    if (!rows || rows > capacity || count != 4) return 1;
+    (void)form;
+    if (!rows || rows > capacity || count != 4 || (segmented && !fp8_segment_replies)) return 1;
     out[0] = 1; out[1] = 0;
     out[2] = ((uint64_t)rows * fp8_words[4] * 4 + 1023) / 1024 * 1024;
     out[3] = (uint64_t)rows * fp8_words[4] * fp8_words[1] * 2;

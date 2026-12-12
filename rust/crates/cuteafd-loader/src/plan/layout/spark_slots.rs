@@ -161,14 +161,17 @@ fn fp8_owner_bytes(family: &str, geometry: cuteafd_core::ExpertGeometry, formats
         io += group_io_bytes(family, format, geometry, extent.capacity);
         // Inkling's NVFP4 is dynamic-amax, not the static NVFP4 row-addressed
         // recipe. Its wave staging stays parked until a served card exists.
-        if family == "inkling2" { continue; }
+        if family == "inkling2" && format == ExpertFormat::Nvfp4 { continue; }
         // Installed row-addressed recipes and their smallest member units.
         let (minimum, arithmetic) = match format {
             // Every installed form is retained; W8A16 is the largest stream arena.
             ExpertFormat::Fp8Block128 => (769, SegmentArithmetic::Stream { act_row_bytes: width * 2 }),
             ExpertFormat::Mxfp4 => (641, SegmentArithmetic::Stream { act_row_bytes: width * 2 }),
             ExpertFormat::Nvfp4 => (1, SegmentArithmetic::Nvfp4A4 { slice: width }),
-            _ => continue,
+            // One W8A8 stream program serves every form and row count.
+            ExpertFormat::Mxfp8 => (1, SegmentArithmetic::Mxfp8 { act_row_bytes:
+                cuteafd_core::spark_executions::mxfp8_act_row_bytes(width).context("MXFP8 segment width")? }),
+            ExpertFormat::Bf16 => continue,
         };
         let (Some(rows), Some(staged)) = (extent.segment_rows().filter(|_| extent.staging_rows >= minimum),
             extent.staged_rows()) else { continue };
@@ -1066,6 +1069,37 @@ mod tests {
         assert_eq!(both.scratch, fp8.scratch.max(bf16.scratch));
         assert_eq!(both.io, fp8.io + bf16.io);
         assert_eq!(both.pinned_staging, fp8.pinned_staging + bf16.pinned_staging);
+        Ok(())
+    }
+
+    #[test]
+    fn inkling_mxfp8_prefill_charges_merged_waves_but_dynamic_nvfp4_stays_singleton() -> anyhow::Result<()> {
+        use cuteafd_core::spark_executions::{segment_input_bytes, segment_scratch_bytes, SegmentArithmetic};
+        let geometry = cuteafd_core::ExpertGeometry::INKLING2;
+        let singleton = extent(2752, 4096);
+        let grouped = cuteafd_core::OwnerExtent { buffered_units: 3, ..singleton };
+        let hidden = u64::from(geometry.hidden);
+        let formats = [(ExpertFormat::Mxfp8, 384)];
+        let one = fp8_owner_bytes("inkling2", geometry, &formats, singleton)?;
+        let three = fp8_owner_bytes("inkling2", geometry, &formats, grouped)?;
+        // TP6 slice 384: 400-byte MXFP8 act rows plus the route-weight plane, at 2 x 2752.
+        let exact = segment_scratch_bytes(geometry.hidden, geometry.experts, geometry.topk,
+            SegmentArithmetic::Mxfp8 { act_row_bytes: 400 }, 5504, 8192).unwrap();
+        assert_eq!(exact, 443_610_112, "fork stream regions at 5504 rows");
+        assert_eq!(three.scratch, one.scratch.max(exact));
+        let row = hidden * 33 / 32;
+        let input_delta = segment_input_bytes(singleton.capacity, 8256, row as u32, None).unwrap()
+            - u64::from(singleton.capacity) * row;
+        assert_eq!(three.io - one.io, 5504 * (16 + 8 * u64::from(geometry.topk)) + input_delta);
+        assert_eq!(three.pinned_staging - one.pinned_staging, 2752 * 16);
+        // Every unit size joins (one W8A8 program at all row counts).
+        let short = cuteafd_core::OwnerExtent { staging_rows: 16, buffered_units: 2, ..extent(16, 16) };
+        assert!(fp8_owner_bytes("inkling2", geometry, &formats, short)?.scratch
+            > fp8_owner_bytes("inkling2", geometry, &formats, extent(16, 16))?.scratch);
+        // Inkling's dynamic-amax NVFP4 has no row-addressed program.
+        let nvfp4 = [(ExpertFormat::Nvfp4, 384)];
+        assert_eq!(fp8_owner_bytes("inkling2", geometry, &nvfp4, singleton)?,
+            fp8_owner_bytes("inkling2", geometry, &nvfp4, grouped)?);
         Ok(())
     }
 

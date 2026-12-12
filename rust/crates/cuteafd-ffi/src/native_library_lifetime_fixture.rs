@@ -141,6 +141,17 @@ impl Fixture {
         Ok(())
     }
 
+    /// Whether the row-addressed program has a compressed-reply producer (MXFP8 has none).
+    pub fn configure_fp8_segment_replies(&self, library: &NativeLibrary, enabled: bool) -> Result<()> {
+        // SAFETY: this CPU-only fixture export toggles one static flag.
+        unsafe {
+            let configure: Symbol<unsafe extern "C" fn(i32)> =
+                library.lib.get(b"fixture_configure_fp8_segment_replies")?;
+            configure(i32::from(enabled));
+        }
+        Ok(())
+    }
+
     pub fn load(&self) -> Result<NativeLibrary> {
         // SAFETY: this test just compiled the fixture with the native ABI.
         let library = unsafe { NativeLibrary::load(&self.module)? };

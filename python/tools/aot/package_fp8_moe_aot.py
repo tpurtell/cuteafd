@@ -116,12 +116,14 @@ SEGMENT_MAX_ROWS = 2 * 4096  # two merged units (cuteafd_core::spark_executions:
 
 def segmented_forms(g, wire: bool, fused: bool) -> tuple[str, ...]:
     """Large-row forms of a Spark package's row-addressed (merged-wave) program:
-    every form of an FP8/MXFP4 wire stream; one program for calibrated NVFP4
-    W4A4 over BF16 rows, whose arithmetic has no forms (the bridge answers every
-    form with it). Fused gate/up only: the engine's segment scratch formula is
-    the fused region list."""
+    every form of an FP8/MXFP4 wire stream; one program for MXFP8 W8A8 wire
+    streams and for calibrated NVFP4 W4A4 over BF16 rows, whose arithmetic has
+    no forms (the bridge answers every form with it). Fused gate/up only: the
+    engine's segment scratch formula is the fused region list."""
     if g.weights in ("fp8", "mxfp4"):
         return FORMS if wire else ()
+    if g.weights == "mxfp8":
+        return ("auto",) if wire else ()
     a4 = g.weights == "nvfp4" and getattr(g, "activations", None) == "a4" and getattr(g, "activation", None) != "situ"
     return ("auto",) if a4 and not wire and fused else ()
 
@@ -129,6 +131,25 @@ def segmented_forms(g, wire: bool, fused: bool) -> tuple[str, ...]:
 def core_variants(role: str, weights: str, build_kind: str = "development") -> tuple[bool, ...]:
     """Only release packages include optional compressed-reply producers."""
     return (False, True) if build_kind == "release" and role == "spark" and weights != "nvfp4" else (False,)
+
+
+def segment_replies(weights: str) -> bool:
+    """Whether a row-addressed program also gets a compressed-reply producer.
+    SparkInfer's reply layout refuses row-addressed MXFP8, so MXFP8 merged waves
+    carry BF16 replies only (the Spark worker runs compressed replies singly)."""
+    return weights != "mxfp8"
+
+
+def segment_scratch_bytes(g, rows: int, form: str, wire: bool, input_kind: str | None = None) -> int:
+    """Segment scratch at ``rows`` of the SEGMENT_MAX_ROWS program. MXFP8 has
+    one stream route whose region list (with its route-weight plane) is the
+    ordinary stream's at the compiled tile-table bound; SparkInfer's segment
+    helper predates MXFP8 row addresses."""
+    from b12x.integration.cuteafd.fp8_moe import fp8_moe_scratch_bytes, fp8_moe_segment_scratch_bytes
+    kind = {"input_kind": input_kind} if input_kind else {}
+    if g.weights == "mxfp8":
+        return fp8_moe_scratch_bytes(g, "stream", rows, wire, form, max_rows=SEGMENT_MAX_ROWS, **kind)
+    return fp8_moe_segment_scratch_bytes(g, rows, SEGMENT_MAX_ROWS, form, wire=wire, **kind)
 
 
 def digest(path: Path) -> str:
@@ -343,13 +364,15 @@ extern "C" int32_t cuteafd_fp8moe_segment_scratch_bytes(uint32_t rows, uint64_t*
     const uint64_t padded = tiles * 128u;
     // Calibrated NVFP4 W4A4 (storage 4/8, fused): packed input and act rows with
     // their E4M3 scales; other streams: one activation row per routed pair.
+    // MXFP8 (storage 6) adds its F32 route-weight plane after the down output.
     const uint32_t storage = (kInfo[0] >> 8) & 0xffu;
     const uint64_t middle = (storage == 4u || storage == 8u)
         ? align(padded * kInfo[1] / 2u) + align(padded * kInfo[1] / 16u)
           + align(padded * kInfo[2] / 2u) + align(padded * kInfo[2] / 16u)
         : align(padded * p.act_row_bytes);
+    const uint64_t gamma = storage == 6u ? align(4u * pairs) : 0u;
     const uint64_t size = align(4u * (4u + 3u * kInfo[3] + max_tiles))
-        + 2u * align(4u * pairs) + middle + align(pairs * kInfo[1] * 2u);
+        + 2u * align(4u * pairs) + middle + align(pairs * kInfo[1] * 2u) + gamma;
     if (size > *bytes) *bytes = size;
   }}
   return *bytes ? cudaSuccess : cudaErrorInvalidValue;
@@ -617,7 +640,7 @@ def build(args: argparse.Namespace) -> None:
     from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
     from b12x.integration.cuteafd.fp8_moe import (
         GEOMETRIES, compile_fp8_moe_aot, fp8_moe_scratch_bytes, prefill_forms,
-        fp8_moe_segment_scratch_bytes, auto_large_rows, fp8_moe_reply_layout, nvfp4_a4_fused,
+        auto_large_rows, fp8_moe_reply_layout, nvfp4_a4_fused,
     )
 
     props = torch.cuda.get_device_properties(0)
@@ -707,6 +730,7 @@ def build(args: argparse.Namespace) -> None:
                        for core in core_variants(args.role, g.weights,
                                                  os.environ.get("CUTEAFD_BUILD_KIND", "development")
                                                  if args.role == "spark" and g.weights != "nvfp4" else "development")]
+            exports = [(c, f, s, core) for c, f, s, core in exports if not (s and core) or segment_replies(g.weights)]
             for capacity, form, segmented, core_only in ([] if reused else exports):
                 stem = (f"fp8moe_{args.geometry}_w{g.slice}_m{capacity}"
                         f"{'' if form == 'auto' else '_' + form}{'_segments' if segmented else ''}{'_core' if core_only else ''}")
@@ -719,8 +743,7 @@ def build(args: argparse.Namespace) -> None:
                 if checked["argument_count"] != POINTERS + 2:
                     raise ValueError(f"{stem}: unexpected ABI arity {checked['argument_count']}")
                 programs.append({"stem": stem, "capacity": capacity, "entry": checked["symbol"], "form": form,
-                                 "scratch": (fp8_moe_segment_scratch_bytes(g, capacity, capacity, form, wire=wire,
-                                                                         **({"input_kind": fork_kind} if fork_kind else {})) if segmented
+                                 "scratch": (segment_scratch_bytes(g, capacity, form, wire, fork_kind) if segmented
                                              else fp8_moe_scratch_bytes(g, "auto", capacity, wire, form,
                                                                        **({"input_kind": fork_kind} if fork_kind else {}))),
                                  "segmented": segmented, "core_only": core_only,
@@ -821,6 +844,16 @@ def verify(package: Path, *, revision: str | None = None, role: str | None = Non
             raise ValueError(f"{package}/{name}: NVFP4 requires BF16 or exact pre-quantized NVFP4 input")
         if input_kind is not None and info.get("input") != input_kind:
             raise ValueError(f"{package}/{name}: input {info.get('input')} differs from {input_kind}")
+        segments = info.get("segments", [])
+        if any(s["capacity"] != SEGMENT_MAX_ROWS or s["form"] not in FORMS or s["minimum_rows"] < 1
+               for s in segments):
+            raise ValueError(f"{package}/{name}: invalid row-addressed segment programs")
+        if info.get("weights") == "mxfp8" and segments:
+            act = (info["slice"] + info["slice"] // 32 + 15) // 16 * 16
+            if [(s["form"], s["act_row_bytes"]) for s in segments] != [("auto", act)]:
+                raise ValueError(f"{package}/{name}: MXFP8 segments are one W8A8 stream program")
+            if any(stem.endswith("_segments_core") for stem in info.get("reply_producers", [])):
+                raise ValueError(f"{package}/{name}: MXFP8 segments have no compressed-reply producer")
         if min_capacity is not None and not any(c["capacity"] >= min_capacity for c in info["capacities"]):
             raise ValueError(f"{package}/{name}: no capacity for {min_capacity} rows")
     files = {str(p.relative_to(package)) for p in package.rglob("*") if p.is_file()} - {"manifest.json"}

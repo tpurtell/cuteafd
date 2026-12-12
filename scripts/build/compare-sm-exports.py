@@ -684,8 +684,11 @@ def export_routed(extra, output, selected_objects=None):
         forms += [(rows, form, indirect) for rows in capacities for form in prefill_forms(g, rows, wire)]
         if not indirect:
             forms += [(package.SEGMENT_MAX_ROWS, form, True) for form in segment_forms]
+        # Segment programs get a compressed-reply producer only where the package says so.
+        segment_replies = getattr(package, "segment_replies", None)
         forms = [(rows, form, addresses, core) for rows, form, addresses in forms
-                 for core in routed_core_variants(package, role, g.weights)]
+                 for core in routed_core_variants(package, role, g.weights)
+                 if not (core and addresses and not indirect and segment_replies and not segment_replies(g.weights))]
         for rows, form, row_addresses, core_only in forms:
             stem = f"fp8moe_{geometry}_{layout.replace('-', '_')}_m{rows}" + ("" if form == "auto" else "_" + form)
             if row_addresses and not indirect:
@@ -700,9 +703,13 @@ def export_routed(extra, output, selected_objects=None):
                         max_rows=package.SEGMENT_MAX_ROWS if row_addresses else rows, wire=wire, prefill=form,
                         **({"row_addresses": True} if row_addresses else {}),
                         **({"core_only": True} if core_only else {}))
-                scratch = (fp8_moe_segment_scratch_bytes(g, rows, package.SEGMENT_MAX_ROWS, form,
-                               **({} if wire else {"wire": False}))
-                           if row_addresses else fp8_moe_scratch_bytes(g, "auto", rows, wire, form))
+                if not row_addresses:
+                    scratch = fp8_moe_scratch_bytes(g, "auto", rows, wire, form)
+                elif hasattr(package, "segment_scratch_bytes") and not indirect:
+                    scratch = package.segment_scratch_bytes(g, rows, form, wire)
+                else:
+                    scratch = fp8_moe_segment_scratch_bytes(g, rows, package.SEGMENT_MAX_ROWS, form,
+                                                            **({} if wire else {"wire": False}))
                 return program, scratch
             program, scratch = recorded_construction(construct)
             program.export_to_c(str(output), stem, "cuteafd_" + stem)

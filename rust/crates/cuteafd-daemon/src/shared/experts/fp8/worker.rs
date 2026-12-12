@@ -163,6 +163,11 @@ impl<'a> Fp8Worker<'a> {
             waves.bypass(request.rows(), super::super::execution::waves::Bypass::Ingress);
             return Ok(false)
         }
+        // A compressed reply merges only through an installed segmented reply producer.
+        if request.output_dtype() != ExpertV2Dtype::Bf16 && !self.experts.module.segmented_replies() {
+            waves.bypass(request.rows(), super::super::execution::waves::Bypass::CompressedReply);
+            return Ok(false)
+        }
         ensure!(executor_id == self.executor_id && request.layer() as usize == self.experts.layers[self.layer].layer,
             "staged expert identity mismatch");
         let (experts, reply, timing, timing_units) = (&self.experts, &self.reply, &self.timing, &mut self.timing_units);
@@ -610,7 +615,11 @@ mod tests {
         });
         for (format, flag) in [EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32,
             EXPERT_PROTOCOL_V2_FLAG_RESPONSE_NVFP4_E2M1_FP8_E4M3].into_iter().enumerate() {
-            for staged in [false, true] {
+            // An installed segmented reply producer merges the pair; without one
+            // (MXFP8) each compressed-reply unit bypasses staging and runs singly.
+            for (staged, segment_replies) in [(false, true), (true, true), (true, false)] {
+                fixture.configure_fp8_segment_replies(&library, segment_replies)?;
+                let merged = staged && segment_replies;
                 let extent = cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill,
                     capacity: 4096, compiled: 4096, staging_rows: 769, buffered_units: 3 };
                 let mut worker = Fp8Worker::with_extent(&library, weights.clone(), 4096, None,
@@ -660,10 +669,12 @@ mod tests {
                 let events = fixture.events()?;
                 let dispatch: String = events[before..].chars()
                     .filter(|c| matches!(c, 'c' | 's' | '1'..='4')).collect();
-                assert_eq!(dispatch, format!("{}{}", if staged { 's' } else { 'c' },
-                    char::from(b'1' + format as u8 + if staged { 2 } else { 0 })));
+                let unit = format!("{}{}", if merged { 's' } else { 'c' },
+                    char::from(b'1' + format as u8 + if merged { 2 } else { 0 }));
+                assert_eq!(dispatch, if staged && !merged { unit.repeat(2) } else { unit });
                 if staged {
-                    assert_eq!(worker.waves.as_ref().unwrap().flushes, 1);
+                    let waves = worker.waves.as_ref().unwrap();
+                    assert_eq!((waves.flushes, waves.bypassed), if merged { (1, 0) } else { (0, 2) });
                     while !worker.pending.is_empty() { assert!(worker.unit_ready()?); worker.complete()?; }
                 }
                 drop(worker);

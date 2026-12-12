@@ -380,6 +380,7 @@ impl Fp8MoeInfo {
         use cuteafd_core::spark_executions::SegmentArithmetic;
         Ok(match self.weights {
             Fp8MoeWeights::Nvfp4 => SegmentArithmetic::Nvfp4A4 { slice: self.slice.try_into()? },
+            Fp8MoeWeights::Mxfp8 => SegmentArithmetic::Mxfp8 { act_row_bytes },
             _ => SegmentArithmetic::Stream { act_row_bytes },
         })
     }
@@ -663,6 +664,17 @@ impl Fp8MoeModule {
 
     pub fn segment_scratch_bytes(&self, rows: u32) -> Result<usize> {
         segment_scratch(&self.info, &self.segments, rows)
+    }
+
+    /// Whether the selected segmented recipe has an installed compressed-reply
+    /// producer (core-only program with a reply layout). MXFP8 segments ship none.
+    pub fn segmented_replies(&self) -> bool {
+        let Ok(recipe) = selected_segment_recipe(&self.info, &self.segments, self.prefill) else { return false };
+        let mut words = [0u64; 4];
+        // SAFETY: static package query writes only the supplied four words; no CUDA work.
+        let status = unsafe { (self.reply_layout)(recipe.maximum_rows, self.prefill.option(), 1, 1,
+            words.as_mut_ptr(), 4) };
+        status == 0 && words[0] == 1
     }
 
     /// # Safety
