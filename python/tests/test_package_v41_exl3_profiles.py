@@ -1876,15 +1876,16 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertEqual(package.verify(out).get('codebook', 'mcg'), codebook)
 
     def test_qwen4moe_spark_packages_cover_every_world_and_fitq_drops_the_uneven_one(self):
+        # Compact Spark segments exist only for a family's measured Spark worlds (a7d12cc624);
+        # Qwen4 MoE MC has none (its layouts are RTX-only), so its Spark packages are ordinary.
         ordinary = ('tp1-width512', 'tp2-width256', 'tp3-width256', 'tp3-width128', 'tp4-width128')
         for codebook in ('mcg', 'mul1'):
             with self.subTest(codebook=codebook), tempfile.TemporaryDirectory() as root:
                 _, manifest, _, _ = self.build_fixture(
                     Path(root), 'spark', (4, 5), geometry='qwen4moe', capacities=(1, 80, 256),
-                    codebook=codebook, profiles=ordinary, compact=True)
+                    codebook=codebook, profiles=ordinary)
                 layouts = {v['directory'].split('/')[0] for v in manifest['variants']}
-                self.assertEqual(layouts, {f'tp{w}-rank{r}' for w in range(1, 5) for r in range(w)}
-                                 | {f'tp3-compact-rank{r}' for r in range(3)})
+                self.assertEqual(layouts, {f'tp{w}-rank{r}' for w in range(1, 5) for r in range(w)})
         even = ('tp1-width512', 'tp2-width256', 'tp4-width128')
         with tempfile.TemporaryDirectory() as root:
             out, manifest, calls, _ = self.build_fixture(

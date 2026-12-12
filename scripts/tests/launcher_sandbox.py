@@ -378,6 +378,13 @@ def seed_checkpoint_metadata(hf):
             "num_hidden_layers": 78, "mlp_layer_types": ["dense"] + ["sparse"] * 77},
             "quantization_config": {"quant_method": "exl3"}},
     }
+    # Qwen4-35B-A3B K4 MC (#610): the build scope reads the routed codebook markers.
+    qwen4_moe = {"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"],
+                 "text_config": {"model_type": "qwen4_moe_text", "num_hidden_layers": 40,
+                                 "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 10},
+                 "quantization_config": {"quant_method": "exl3"}}
+    for codebook in ("MCG", "MUL1", "FITQ"):
+        aliases[f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K4-MC"] = qwen4_moe
     # The ERNIE build scope validates the published K4 metadata and native
     # target-backbone tensor marker, not a model-name quantization guess.
     repo = Path(__file__).resolve().parents[2]
@@ -405,10 +412,14 @@ def seed_checkpoint_metadata(hf):
         (root / "refs/main").write_text("fixture")
         if "EXL3" in name or (config.get("quantization_config") or {}).get("quant_method") == "exl3":
             ernie = config.get("model_type") == "ernie5_5_moe"
-            codebook = "mul1" if (config.get("model_type") in ("hy_v4_flash", "hy_v4_vl") or "MUL1" in name or ernie) else "mcg"
+            codebook = ("mul1" if (config.get("model_type") in ("hy_v4_flash", "hy_v4_vl") or "MUL1" in name or ernie)
+                        else "fitq" if "FITQ" in name else "mcg")
             if ernie:
                 seed_exl3_index(hf, name, revision="fixture", codebook=codebook,
                                 stem="model.layers.1.block_sparse_moe.experts.0.w1")
+            elif config.get("model_type") == "qwen4_moe":
+                seed_exl3_index(hf, name, revision="fixture", codebook=codebook,
+                                stem="model.language_model.layers.1.mlp.experts.0.gate_proj")
             else:
                 seed_exl3_index(hf, name, revision="fixture", codebook=codebook)
     for path in (repo / "examples/configs").glob("*.config"):
