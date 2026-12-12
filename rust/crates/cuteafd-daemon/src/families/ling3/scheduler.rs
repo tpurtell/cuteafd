@@ -583,6 +583,10 @@ mod tests {
         dense: usize,
         calls: Vec<Call>,
         mtp: Option<HostMtp>,
+        /// What each row of the prefill capture and of the last verify's hidden plane holds:
+        /// `(slot, position)` of the target row, as the device planes would.
+        prefill_plane: Vec<Option<(usize, usize)>>,
+        verify_plane: Vec<(usize, usize)>,
     }
 
     fn logits(rows: usize) -> DeviceLogits {
@@ -601,6 +605,9 @@ mod tests {
         fn coverage(&self) -> Option<Rc<LaunchCoverage>> { None }
         fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
             self.calls.push(Call::Begin { unit: unit.index, rows: unit.rows.clone(), start: p.len, tokens: tokens.len() });
+            if unit.index == 0 { self.prefill_plane.clear(); }
+            self.prefill_plane.resize(self.prefill_plane.len().max(unit.rows.end), None);
+            for row in unit.rows.clone() { self.prefill_plane[row] = Some((p.slot, p.len + row)); }
             Ok(())
         }
         fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {
@@ -634,6 +641,7 @@ mod tests {
         }
         fn verify(&mut self, sequences: &[(&mut Placement, &[u32])], step: Step) -> Result<DeviceLogits> {
             self.calls.push(Call::Verify(step, sequences.iter().map(|(p, t)| (p.slot, p.len, t.len())).collect()));
+            self.verify_plane = sequences.iter().flat_map(|(p, t)| (0..t.len()).map(|j| (p.slot, p.len + j))).collect();
             Ok(logits(step.rows))
         }
         fn accept(&mut self, kept: &[Kept]) -> Result<()> {
@@ -652,11 +660,22 @@ mod tests {
         fn mtp_update(&mut self, source: Source, catchups: &[Catchup]) -> Result<()> {
             self.calls.push(Call::MtpUpdate(source, catchups.to_vec()));
             let HostMtp { pages, model } = self.mtp.as_mut().context("no drafter")?;
+            let plane: Vec<Option<(usize, usize)>> = match source {
+                Source::Prefill => self.prefill_plane.clone(),
+                Source::Verify => self.verify_plane.iter().copied().map(Some).collect(),
+            };
             for c in catchups {
                 if c.start == 0 { pages.reset(c.slot)?; }
                 for offset in (0..c.tokens.len()).step_by(pages.step_rows()) {
                     let end = (offset + pages.step_rows()).min(c.tokens.len());
-                    model.update(pages, c.slot, c.start + offset, &c.tokens[offset..end])?;
+                    // Read the hidden plane at the catch-up's own packed rows, as the device does.
+                    let hidden = |n: usize| -> Result<nextn_host::Source> {
+                        let (slot, position) = plane.get(c.first + offset + n).copied().flatten()
+                            .context("catch-up row outside its hidden plane")?;
+                        ensure!(slot == c.slot, "catch-up of slot {} reads slot {slot}'s hidden row", c.slot);
+                        Ok(nextn_host::Source::Target(position))
+                    };
+                    model.update_from(pages, c.slot, c.start + offset, &c.tokens[offset..end], hidden)?;
                 }
             }
             Ok(())
@@ -697,7 +716,8 @@ mod tests {
                 super::super::mtp::DRAFTS, SHAPE.decode_rows)?, model: Default::default() })
         }).transpose()?;
         let adapter = Adapter { cfg: &cfg, owners: Owners { kda: vec![], mla: vec![], readers: vec![], mtp: None },
-            execution: RefCell::new(Recorder { library: &library, dense, calls: vec![], mtp }), library: &library,
+            execution: RefCell::new(Recorder { library: &library, dense, calls: vec![], mtp, prefill_plane: vec![],
+                verify_plane: vec![] }), library: &library,
             shape: SHAPE, profile: RefCell::new([0.; 2]) };
         test(&adapter)
     }
@@ -948,8 +968,9 @@ mod tests {
         })
     }
 
-    /// Two sequences in one round: their catch-ups name each one's own verify rows; a finished
-    /// sequence (no keep) leaves its cache untouched; a chain past the block is refused.
+    /// Two sequences in one round: each catch-up reads its own packed verify rows (the second
+    /// from row 3, not row 0); a finished sequence (no keep) leaves its cache untouched; a
+    /// chain past the block is refused.
     #[test]
     fn batched_rounds_keep_each_sequence_on_its_own_rows() -> Result<()> {
         with_drafter(4, 1, true, |adapter| {
@@ -978,11 +999,33 @@ mod tests {
                 common::Verified { placement: &mut b, seq: &mut db, start: sb, history: (), rows: &rb, first_row: 3,
                     kept: None, finished: true, neural: true }];
             adapter.accept(&mut verified, true)?;
+            drop(verified);
             let updates: Vec<Vec<Catchup>> = calls(adapter).into_iter().filter_map(|c| match c {
                 Call::MtpUpdate(Source::Verify, c) => Some(c), _ => None }).collect();
             assert_eq!(updates, [vec![Catchup { slot: 1, start: 70, tokens: vec![ta[70], ta[71]], first: 0 }]]);
             assert_eq!(host_cache(adapter, 1)?, (nextn_host::cold(&ta[..72]), nextn_host::Source::Target(71)));
             assert_eq!(host_cache(adapter, 6)?, (nextn_host::cold(&tb[..9]), nextn_host::Source::Target(8)));
+            // Both kept: b's catch-up reads packed rows 3.. of the verify, after a's three rows.
+            let drafts = adapter.propose(&[common::DraftSeq { placement: &a, seq: &mut da, depth: 2 },
+                common::DraftSeq { placement: &b, seq: &mut db, depth: 1 }], &mut |_, _| unreachable!())?;
+            assert_eq!((drafts[0].len(), drafts[1].len()), (2, 1));
+            let (ra, rb) = ([ta[72], 0, 0], [tb[9], tb[10]]);
+            let (sa, sb) = (a.len, b.len);
+            adapter.verify_device(&mut [(&mut a, &ra[..]), (&mut b, &rb[..])], true, &pool)?;
+            let mut verified = [
+                common::Verified { placement: &mut a, seq: &mut da, start: sa, history: (), rows: &ra, first_row: 0,
+                    kept: Some((1, ta[73])), finished: false, neural: true },
+                common::Verified { placement: &mut b, seq: &mut db, start: sb, history: (), rows: &rb, first_row: 3,
+                    kept: Some((2, tb[11])), finished: false, neural: true }];
+            adapter.accept(&mut verified, true)?;
+            drop(verified);
+            let updates: Vec<Vec<Catchup>> = calls(adapter).into_iter().filter_map(|c| match c {
+                Call::MtpUpdate(Source::Verify, c) => Some(c), _ => None }).collect();
+            assert_eq!(updates, [vec![Catchup { slot: 1, start: 72, tokens: vec![ta[72]], first: 0 },
+                Catchup { slot: 6, start: 9, tokens: vec![tb[9], tb[10]], first: 3 }]]);
+            assert_eq!((a.len, b.len), (73, 11));
+            assert_eq!(host_cache(adapter, 1)?, (nextn_host::cold(&ta[..73]), nextn_host::Source::Target(72)));
+            assert_eq!(host_cache(adapter, 6)?, (nextn_host::cold(&tb[..11]), nextn_host::Source::Target(10)));
             Ok(())
         })
     }

@@ -463,7 +463,7 @@ impl<'a> LingExecution<'a> {
         ensure!(self.mtp.is_none(), "Ling NextN drafter mounted twice");
         ensure!(core.ranks.iter().all(|rank| rank.commit.is_some()), ExecutionError::NoReplay);
         let rank = &core.ranks[0];
-        ensure!(Rc::ptr_eq(&pages.stream, &rank.stream), "Ling NextN pages order on another stream than rank 0's lane");
+        ensure!(Rc::ptr_eq(pages.stream(), &rank.stream), "Ling NextN pages order on another stream than rank 0's lane");
         ensure!(pages.pages() == rank.mla.layout().pages(), "Ling NextN pool differs from the target's pages");
         let cfg = &core.cfg;
         let names = programs::programs(&core.resolved, cfg)?;

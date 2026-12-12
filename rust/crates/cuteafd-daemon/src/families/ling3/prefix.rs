@@ -262,6 +262,9 @@ impl PrefixFamily for LingPrefix<'_> {
         Ok(())
     }
     fn discard(&self, placement: &mut Placement) -> Result<(), BoxError> {
+        // A failed admission rolls back here without the scheduler's cancel: the NextN binding
+        // a restore or reset installed is released (after its drain) with the target frontier.
+        if let Some(mtp) = &self.mtp { mtp.discard(placement.slot)?; }
         placement.len = 0;
         Ok(())
     }
@@ -311,6 +314,21 @@ mod tests {
     use cuteafd_core::MlaKvLayout;
 
     fn cfg() -> Ling3Config { super::super::options::tests::config() }
+
+    /// The cache's rollback of a failed admission reaches only `discard` (the scheduler frees
+    /// the slot without `cancel`): it must release the NextN binding a restore or reset
+    /// installed, through the drained `MtpPages::discard`, not only the target frontier.
+    #[test]
+    fn rollback_discard_releases_the_nextn_binding() {
+        let source = include_str!("prefix.rs");
+        let discard = source.split("    fn discard(&self, placement: &mut Placement)").nth(1).unwrap()
+            .split("\n    fn ").next().unwrap();
+        let release = discard.find("mtp.discard(placement.slot)").expect("discard releases the NextN binding");
+        assert!(release < discard.find("placement.len = 0").unwrap());
+        let pages = include_str!("mtp.rs");
+        let mtp_discard = pages.split("pub(crate) fn discard(&self, slot: usize)").nth(1).unwrap().lines().next().unwrap();
+        assert!(mtp_discard.contains("self.cache.discard(slot)"), "the drained, quarantining discard: {mtp_discard}");
+    }
 
     fn layouts(cfg: &Ling3Config, ranks: usize, record: MlaKvLayout, state: KdaState, rows: usize)
         -> Result<Vec<(StateLayout, PageLayout)>> {

@@ -43,7 +43,7 @@ use crate::shared::{
     decode_graph::GraphGeometry,
     memory::device::{copy_device_ordered, Allocation, Stream},
     prefix::view,
-    speculation::nextn::{Chain, Hidden, NextnPages, Row, Update},
+    speculation::nextn::{Chain, Hidden, NextnCache, NextnPages, PageOrder, Row, Update},
     target_head::{self, TargetHead},
     token_io::{DeviceLogits, TokenEmbedding},
 };
@@ -56,7 +56,7 @@ use cuteafd_ffi::{
 };
 use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_loader::{families::ling3::{cache, Ling3Config}, serving_capacity::decode_graph_key::decode_page_stride};
-use std::{cell::RefCell, ffi::c_void, rc::Rc};
+use std::{ffi::c_void, rc::Rc};
 
 /// Chained drafts per round: the family's native NextN block (`plan` `decode_rows`).
 pub(crate) const DRAFTS: usize = 3;
@@ -179,17 +179,56 @@ impl Tables {
     }
 }
 
-/// The NextN draft pool and its one device backing (every page's records, then every page's
-/// sidecar), ordered on the drafter's stream. Shared by the executor and the prefix family.
-pub(crate) struct MtpPages<'a> {
-    table: RefCell<NextnPages>,
-    backing: Rc<Allocation<'a>>,
+/// The one device backing of the NextN pages (every page's records, then every page's
+/// sidecar) and the drafter's stream that orders its copies.
+pub(crate) struct Backing<'a> {
+    allocation: Rc<Allocation<'a>>,
     pages: usize,
     record_page: usize,
     sidecar: usize,
-    record: MlaKvLayout,
     library: &'a NativeLibrary,
-    pub(crate) stream: Rc<Stream<'a>>,
+    stream: Rc<Stream<'a>>,
+}
+
+impl Backing<'_> {
+    fn page_records(&self, page: usize) -> Result<Buffer> {
+        ensure!(page < self.pages, "Ling MTP page {page} outside the pool");
+        view(self.allocation.buffer, page * self.record_page, self.record_page)
+    }
+
+    fn sidecar(&self, page: usize) -> Result<Buffer> {
+        ensure!(page < self.pages, "Ling MTP page {page} outside the pool");
+        view(self.allocation.buffer, self.pages * self.record_page + page * self.sidecar, self.sidecar)
+    }
+}
+
+impl PageOrder for Backing<'_> {
+    /// Each copy's record rows and its sidecar, on the drafter stream.
+    fn enqueue(&self, copies: &[TailCopy]) -> Result<()> {
+        let row = self.record_page / PAGE;
+        for copy in copies {
+            ensure!(copy.owner.is_none() && copy.from != copy.to && copy.rows <= PAGE, "Ling MTP tail copy {copy:?}");
+            let (from, to) = (copy.from as usize, copy.to as usize);
+            let source = view(self.page_records(from)?, 0, copy.rows * row)?;
+            let destination = view(self.page_records(to)?, 0, copy.rows * row)?;
+            // SAFETY: the pool retains both pages until the cache proves the drain; one stream
+            // orders them.
+            unsafe {
+                copy_device_ordered(self.library, destination, source, source.bytes, self.stream.raw)?;
+                copy_device_ordered(self.library, self.sidecar(to)?, self.sidecar(from)?, self.sidecar, self.stream.raw)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn drain(&self) -> Result<()> { self.stream.drain() }
+}
+
+/// The NextN draft pool over its device backing, ordered on the drafter's stream
+/// ([`NextnCache`]). Shared by the executor and the prefix family.
+pub(crate) struct MtpPages<'a> {
+    cache: NextnCache<Backing<'a>>,
+    record: MlaKvLayout,
 }
 
 impl<'a> MtpPages<'a> {
@@ -204,30 +243,28 @@ impl<'a> MtpPages<'a> {
         ensure!(record_page + sidecar == page, "Ling MTP page differs from its charge");
         let bytes = pool_pages.checked_mul(page).context("Ling MTP pages overflow")?;
         let device = stream.device;
-        let backing = Rc::new(Allocation::new(device, bytes, crate::shared::memory::Tag::drafter_kv("ling3.mtp.pages"))?);
+        let allocation = Rc::new(Allocation::new(device, bytes,
+            crate::shared::memory::Tag::drafter_kv("ling3.mtp.pages"))?);
         let table = NextnPages::new(pool_pages * PAGE, slots, context, layout_identity(cfg, record, pool_pages),
             DRAFTS, step_rows)?;
         ensure!(table.capacity() == pool_pages, "Ling MTP pool pages differ from the target's");
-        Ok(Self { table: RefCell::new(table), backing, pages: pool_pages, record_page, sidecar, record,
-            library: device.library, stream })
+        let backing = Backing { allocation, pages: pool_pages, record_page, sidecar, library: device.library, stream };
+        Ok(Self { cache: NextnCache::new(table, backing), record })
     }
 
-    pub(crate) fn table(&self) -> std::cell::RefMut<'_, NextnPages> { self.table.borrow_mut() }
-    pub(crate) fn pages(&self) -> usize { self.pages }
-    pub(crate) fn page_bytes(&self) -> usize { self.record_page + self.sidecar }
+    fn backing(&self) -> &Backing<'a> { self.cache.order() }
+    pub(crate) fn table(&self) -> std::cell::RefMut<'_, NextnPages> { self.cache.table() }
+    pub(crate) fn stream(&self) -> &Rc<Stream<'a>> { &self.backing().stream }
+    pub(crate) fn pages(&self) -> usize { self.backing().pages }
+    pub(crate) fn page_bytes(&self) -> usize { self.backing().record_page + self.backing().sidecar }
 
     /// Every page's records: the MLA cache operand of the NextN layer.
-    pub(crate) fn records(&self) -> Result<Buffer> { view(self.backing.buffer, 0, self.pages * self.record_page) }
-
-    fn page_records(&self, page: usize) -> Result<Buffer> {
-        ensure!(page < self.pages, "Ling MTP page {page} outside the pool");
-        view(self.backing.buffer, page * self.record_page, self.record_page)
+    pub(crate) fn records(&self) -> Result<Buffer> {
+        let b = self.backing();
+        view(b.allocation.buffer, 0, b.pages * b.record_page)
     }
 
-    pub(crate) fn sidecar(&self, page: usize) -> Result<Buffer> {
-        ensure!(page < self.pages, "Ling MTP page {page} outside the pool");
-        view(self.backing.buffer, self.pages * self.record_page + page * self.sidecar, self.sidecar)
-    }
+    pub(crate) fn sidecar(&self, page: usize) -> Result<Buffer> { self.backing().sidecar(page) }
 
     /// The NextN records' identity in a prefix snapshot.
     pub(crate) fn draft_records(&self, cfg: &Ling3Config) -> cuteafd_core::DraftRecords {
@@ -235,71 +272,23 @@ impl<'a> MtpPages<'a> {
             layout: self.record, latent: cfg.kv_lora_rank, rope: cfg.qk_rope_dim })
     }
 
-    /// Run `copies` (records rows and the sidecar) on the drafter stream, then drain it.
-    fn copy(&self, copies: &[TailCopy]) -> Result<()> {
-        let row = self.record_page / PAGE;
-        let queued = (|| -> Result<()> {
-            for copy in copies {
-                ensure!(copy.owner.is_none() && copy.from != copy.to && copy.rows <= PAGE, "Ling MTP tail copy {copy:?}");
-                let (from, to) = (copy.from as usize, copy.to as usize);
-                let source = view(self.page_records(from)?, 0, copy.rows * row)?;
-                let destination = view(self.page_records(to)?, 0, copy.rows * row)?;
-                // SAFETY: the pool retains both pages through the drain below; one stream orders them.
-                unsafe {
-                    copy_device_ordered(self.library, destination, source, source.bytes, self.stream.raw)?;
-                    copy_device_ordered(self.library, self.sidecar(to)?, self.sidecar(from)?, self.sidecar, self.stream.raw)?;
-                }
-            }
-            Ok(())
-        })();
-        // Never publish or recycle a page before its queued copy retires, even on an error.
-        self.stream.drain()?;
-        queued
-    }
-
-    pub(crate) fn reset(&self, slot: usize) -> Result<()> {
-        self.stream.drain()?;
-        self.table().reset(slot)
-    }
-
-    pub(crate) fn discard(&self, slot: usize) -> Result<()> {
-        self.stream.drain()?;
-        self.table().discard(slot)
-    }
-
-    /// Retain `slot`'s cache at the target frontier `len` (the pending page copied).
-    pub(crate) fn capture(&self, slot: usize, len: usize) -> Result<DraftPageAttachment> {
-        let (saved, copies) = self.table().capture(slot, len)?;
-        if let Err(error) = self.copy(&copies) {
-            self.table().abandon(&saved)?;
-            return Err(error);
-        }
-        Ok(saved)
-    }
-
+    pub(crate) fn reset(&self, slot: usize) -> Result<()> { self.cache.reset(slot) }
+    pub(crate) fn discard(&self, slot: usize) -> Result<()> { self.cache.discard(slot) }
+    pub(crate) fn capture(&self, slot: usize, len: usize) -> Result<DraftPageAttachment> { self.cache.capture(slot, len) }
     pub(crate) fn restore(&self, slot: usize, saved: &DraftPageAttachment, frontier: usize) -> Result<()> {
-        // The slot's previous binding drains before its pages recycle.
-        self.stream.drain()?;
-        let copies = self.table().restore(slot, saved, frontier)?;
-        let copied = self.copy(&copies);
-        self.table().finish_restore(saved)?;
-        copied
+        self.cache.restore(slot, saved, frontier)
     }
-
-    pub(crate) fn release(&self, saved: &DraftPageAttachment) -> Result<()> {
-        self.stream.drain()?;
-        self.table().release(saved)
-    }
+    pub(crate) fn release(&self, saved: &DraftPageAttachment) -> Result<()> { self.cache.release(saved) }
 
     /// A page's host-offload segments: its records, then its sidecar.
     pub(crate) fn segments(&self, page: DraftPageId) -> Result<Vec<DeviceRange>> {
         let page = page.index as usize;
-        Ok(vec![crate::shared::prefix::cuda_copy::range(self.page_records(page)?),
+        Ok(vec![crate::shared::prefix::cuda_copy::range(self.backing().page_records(page)?),
             crate::shared::prefix::cuda_copy::range(self.sidecar(page)?)])
     }
 
     /// The one backing a host copy engine registers.
-    pub(crate) fn owner(&self) -> Rc<Allocation<'a>> { self.backing.clone() }
+    pub(crate) fn owner(&self) -> Rc<Allocation<'a>> { self.backing().allocation.clone() }
 }
 
 /// The pool identity: record format, page geometry and pool size.
@@ -360,7 +349,7 @@ impl<'a> LingMtp<'a> {
         phase.ffn_activation.push(names.shared_activation.clone());
         let kernels = Kernels::bind(programs, cfg, &phase, decode_rows, true, false, 1, true)?;
         let eh_proj = programs.program(names.eh_proj.name(), &["x", "w", "out"])?;
-        let device = pages.stream.device;
+        let device = pages.stream().device;
         let ws = Workspace::mtp(device, cfg, context, decode_rows, capture_rows)?;
         for (name, needed) in kernels.scratch_needs(cfg)? { ws.require_scratch(&name, needed)?; }
         device.run(|| device.library.copy_h2d(ws.plane("inv_freq")?, inv_freq))?;
@@ -370,7 +359,7 @@ impl<'a> LingMtp<'a> {
 
     fn layer(&self, library: &'a NativeLibrary, rows: usize, width: usize) -> Result<Layer<'_, 'a>> {
         Ok(Layer { cfg: &self.cfg, k: &self.kernels, w: &self.weights, ws: &self.ws, library,
-            stream: self.pages.stream.raw, rows, live: std::ptr::null(), kda: None,
+            stream: self.pages.stream().raw, rows, live: std::ptr::null(), kda: None,
             mla: Some(MlaBatch { cache: self.pages.records()?, cache_pages: self.pages.pages(), batch: rows,
                 page_table_width: width, rope_mscale: self.rope_mscale }), peer: None })
     }
@@ -385,7 +374,7 @@ impl<'a> LingMtp<'a> {
 
     /// Upload the tables and tokens, embed and gather the hidden inputs of one launch.
     fn stage(&self, t: &Target<'_, 'a>, tables: &Tables, inputs: &[Input], source: Option<Buffer>) -> Result<()> {
-        let (lib, stream, h) = (t.library, self.pages.stream.raw, self.cfg.hidden);
+        let (lib, stream, h) = (t.library, self.pages.stream().raw, self.cfg.hidden);
         let rows = tables.tokens.len();
         ensure!(rows == inputs.len() && rows <= self.ws.rows, "Ling MTP launch of {rows} rows");
         for (plane, data) in tables.encoded() {
@@ -423,7 +412,7 @@ impl<'a> LingMtp<'a> {
                 // operand is a plane of its workspace, its page backing or a weight, fixed for the
                 // launch; shapes and scalars are functions of `key`. Tables, tokens and gathered
                 // hidden rows were enqueued outside, on this stream.
-                unsafe { graphs.run(0, key, self.pages.stream.raw, &mut (), |_| (), &mut section, |_, ()| ()) }
+                unsafe { graphs.run(0, key, self.pages.stream().raw, &mut (), |_| (), &mut section, |_, ()| ()) }
             }
         }
     }
@@ -508,7 +497,7 @@ impl<'a> LingMtp<'a> {
             Source::Verify => t.verify,
         };
         for c in catchups.iter().filter(|c| c.start == 0) {
-            let fresh = self.pages.table.borrow().frontier(c.slot).ok() == Some(0);
+            let fresh = self.pages.table().frontier(c.slot).ok() == Some(0);
             if !fresh { self.pages.reset(c.slot)?; }
         }
         for launch in blocks(catchups, self.ws.rows) {
@@ -536,7 +525,7 @@ impl<'a> LingMtp<'a> {
                     let from = view(plane, (first + u.pending.source) * h, h)?;
                     // SAFETY: the source row and the slot's own sidecar, in stream order.
                     unsafe { copy_device_ordered(t.library, self.pages.sidecar(u.pending.page as usize)?, from, h,
-                        self.pages.stream.raw)? };
+                        self.pages.stream().raw)? };
                 }
                 Ok(())
             })();

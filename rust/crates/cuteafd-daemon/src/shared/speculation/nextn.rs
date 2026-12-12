@@ -123,6 +123,8 @@ impl NextnPages {
     /// The slot's committed frontier (the target rows its cache covers, pending row included).
     pub(crate) fn frontier(&self, slot: usize) -> Result<usize> { Ok(self.pool.frontier(self.binding(slot)?)?.1) }
 
+    pub(crate) fn bound(&self, slot: usize) -> bool { self.bindings.get(slot).is_some_and(Option::is_some) }
+
     /// Drop the slot's binding. The caller drained every queued reader and writer of its pages.
     pub(crate) fn discard(&mut self, slot: usize) -> Result<()> {
         ensure!(slot < self.bindings.len(), "NextN slot {slot} outside admission");
@@ -290,8 +292,111 @@ impl NextnPages {
     }
 
     #[cfg(test)]
+    pub(crate) fn free_pages(&self) -> usize { self.pool.free() }
+
+    #[cfg(test)]
     pub(crate) fn committed_pages(&self, slot: usize) -> Result<Vec<i32>> {
         Ok(self.pool.committed_page_table(self.binding(slot)?)?)
+    }
+}
+
+/// How a NextN cache's pages are ordered on its device: queue tail copies, and prove that
+/// every queued reader and writer of the pages retired.
+pub(crate) trait PageOrder {
+    fn enqueue(&self, copies: &[TailCopy]) -> Result<()>;
+    fn drain(&self) -> Result<()>;
+}
+
+/// Why a copy failed: its queue was refused (and the drain proved nothing is in flight),
+/// or the drain itself failed, so queued work may still read or write its pages.
+#[derive(Debug)]
+enum CopyFailure {
+    Retired(anyhow::Error),
+    Unproven(anyhow::Error),
+}
+
+/// A NextN cache's bookkeeping ordered on its device. Pages are released or unpinned only
+/// after a proven drain; after an unproven one, whatever queued work may still touch stays
+/// held (a quarantined binding, a pinned source, an unreleased snapshot) until the pool goes.
+pub(crate) struct NextnCache<O> {
+    table: std::cell::RefCell<NextnPages>,
+    order: O,
+}
+
+impl<O: PageOrder> NextnCache<O> {
+    pub(crate) fn new(table: NextnPages, order: O) -> Self { Self { table: std::cell::RefCell::new(table), order } }
+
+    pub(crate) fn table(&self) -> std::cell::RefMut<'_, NextnPages> { self.table.borrow_mut() }
+    pub(crate) fn order(&self) -> &O { &self.order }
+
+    fn copy(&self, copies: &[TailCopy]) -> std::result::Result<(), CopyFailure> {
+        // Never publish or recycle a page before its queued copy retires, even on an error.
+        let queued = self.order.enqueue(copies);
+        match (queued, self.order.drain()) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) => Err(CopyFailure::Retired(error)),
+            (queued, Err(error)) => Err(CopyFailure::Unproven(match queued {
+                Ok(()) => error,
+                Err(first) => first.context(format!("then the NextN drain failed: {error:#}")),
+            })),
+        }
+    }
+
+    /// Drop `slot`'s binding after its queued work retired; an unproven drain quarantines it.
+    pub(crate) fn discard(&self, slot: usize) -> Result<()> {
+        if let Err(error) = self.order.drain() {
+            let mut table = self.table();
+            if table.bound(slot) { table.quarantine(slot)?; }
+            return Err(error.context(format!("NextN slot {slot} quarantined: its pages' drain failed")));
+        }
+        self.table().discard(slot)
+    }
+
+    /// A fresh request: an empty cache at frontier 0.
+    pub(crate) fn reset(&self, slot: usize) -> Result<()> {
+        self.discard(slot)?;
+        self.table().reset(slot)
+    }
+
+    /// Retain `slot`'s cache at its frontier `len`, the pending page copied. A refused copy
+    /// whose drain succeeded abandons the snapshot; an unproven drain keeps it held.
+    pub(crate) fn capture(&self, slot: usize, len: usize) -> Result<DraftPageAttachment> {
+        let (saved, copies) = self.table().capture(slot, len)?;
+        match self.copy(&copies) {
+            Ok(()) => Ok(saved),
+            Err(CopyFailure::Retired(error)) => {
+                self.table().abandon(&saved)?;
+                Err(error)
+            }
+            Err(CopyFailure::Unproven(error)) =>
+                Err(error.context("NextN capture destination held: its copy may still be in flight")),
+        }
+    }
+
+    /// Restore `slot` to an exact attachment at the target frontier `frontier`. The source is
+    /// unpinned once the copies provably retired; after an unproven drain it stays pinned and
+    /// the new binding is quarantined.
+    pub(crate) fn restore(&self, slot: usize, saved: &DraftPageAttachment, frontier: usize) -> Result<()> {
+        // The slot's previous binding retires before its pages recycle.
+        self.discard(slot)?;
+        let copies = self.table().restore(slot, saved, frontier)?;
+        match self.copy(&copies) {
+            Ok(()) => self.table().finish_restore(saved),
+            Err(CopyFailure::Retired(error)) => {
+                self.table().finish_restore(saved)?;
+                Err(error)
+            }
+            Err(CopyFailure::Unproven(error)) => {
+                self.table().quarantine(slot)?;
+                Err(error.context("NextN restore source kept pinned: its copy may still be in flight"))
+            }
+        }
+    }
+
+    /// Release a snapshot once its readers provably retired; otherwise keep it held.
+    pub(crate) fn release(&self, saved: &DraftPageAttachment) -> Result<()> {
+        self.order.drain()?;
+        self.table().release(saved)
     }
 }
 
@@ -316,16 +421,22 @@ pub(crate) mod host {
     impl Model {
         /// Run an update whose capture holds target hidden rows `start..`.
         pub(crate) fn update(&mut self, pages: &mut NextnPages, slot: usize, start: usize, tokens: &[u32]) -> Result<()> {
+            self.update_from(pages, slot, start, tokens, |n| Ok(Source::Target(start + n)))
+        }
+
+        /// An update whose capture row `n` (relative to `start`) holds `hidden(n)`.
+        pub(crate) fn update_from(&mut self, pages: &mut NextnPages, slot: usize, start: usize, tokens: &[u32],
+            hidden: impl Fn(usize) -> Result<Source>) -> Result<()> {
             let update = pages.update(slot, start, tokens)?;
             for row in &update.rows {
-                let hidden = match row.hidden {
+                let input = match row.hidden {
                     Hidden::Sidecar(page) => *self.sidecars.get(&page).context("sidecar never written")?,
-                    Hidden::Target(n) => Source::Target(start + n),
+                    Hidden::Target(n) => hidden(n)?,
                     Hidden::Feedback => unreachable!("updates never read feedback"),
                 };
-                self.records.insert(row.destination, (hidden, row.token, row.position));
+                self.records.insert(row.destination, (input, row.token, row.position));
             }
-            self.sidecars.insert(update.pending.page, Source::Target(start + update.pending.source));
+            self.sidecars.insert(update.pending.page, hidden(update.pending.source)?);
             pages.finish(update, true)
         }
 
@@ -407,6 +518,126 @@ mod tests {
         model.update(pages, slot, frontier, &kept)?;
         sequence.extend_from_slice(&truth[at..at + accepted + 1]);
         assert_eq!(pages.frontier(slot)?, sequence.len() - 1);
+        Ok(())
+    }
+
+    /// A fake device order: enqueues can be refused and drains fail from the `fail_drain`-th
+    /// one on (counted from 0); every call is logged.
+    struct Order {
+        fail_enqueue: std::cell::Cell<bool>,
+        fail_drain: std::cell::Cell<usize>,
+        drains: std::cell::Cell<usize>,
+        log: std::cell::RefCell<Vec<&'static str>>,
+    }
+
+    impl Default for Order {
+        fn default() -> Self {
+            Self { fail_enqueue: Default::default(), fail_drain: std::cell::Cell::new(usize::MAX),
+                drains: Default::default(), log: Default::default() }
+        }
+    }
+
+    impl Order {
+        /// Fail every drain after the next `n`.
+        fn fail_after(&self, n: usize) { self.fail_drain.set(self.drains.get() + n); }
+        fn heal(&self) {
+            self.fail_drain.set(usize::MAX);
+            self.fail_enqueue.set(false);
+        }
+    }
+
+    impl PageOrder for Order {
+        fn enqueue(&self, _: &[TailCopy]) -> Result<()> {
+            self.log.borrow_mut().push("enqueue");
+            if self.fail_enqueue.get() { anyhow::bail!("enqueue refused") }
+            Ok(())
+        }
+        fn drain(&self) -> Result<()> {
+            self.log.borrow_mut().push("drain");
+            let n = self.drains.get();
+            self.drains.set(n + 1);
+            if n >= self.fail_drain.get() { anyhow::bail!("drain failed") }
+            Ok(())
+        }
+    }
+
+    /// A cache with slot 1 prefilled to 100 rows.
+    fn ordered() -> Result<NextnCache<Order>> {
+        let cache = NextnCache::new(pages(), Order::default());
+        let mut model = Model::default();
+        cache.reset(1)?;
+        model.update(&mut cache.table(), 1, 0, &tokens(64))?;
+        model.update(&mut cache.table(), 1, 64, &tokens(100)[64..])?;
+        Ok(cache)
+    }
+
+    /// Restore: a refused copy whose drain succeeded unpins the source; a failed copy drain
+    /// keeps it pinned (never revocable) and quarantines the new binding, so neither the
+    /// source nor the copy's destination is reused while the copy may be in flight.
+    #[test]
+    fn restore_keeps_the_source_pinned_until_its_copy_provably_retired() -> Result<()> {
+        for (enqueue, drain) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("enqueue fails {enqueue}, copy drain fails {drain}");
+            let cache = ordered()?;
+            let saved = cache.capture(1, 100)?;
+            cache.table().retain(&saved)?;
+            let order = cache.order();
+            order.log.borrow_mut().clear();
+            order.fail_enqueue.set(enqueue);
+            // The restore's leading drain of the slot's old binding succeeds; the copy's fails.
+            if drain { order.fail_after(1); }
+            assert_eq!(cache.restore(2, &saved, 100).is_ok(), !enqueue && !drain, "{case}");
+            assert_eq!(order.log.borrow().as_slice(), ["drain", "enqueue", "drain"], "{case}");
+            order.heal();
+            assert_eq!(cache.table().revocable(&saved), !drain, "{case}: the source pin");
+            assert!(cache.table().bound(2), "{case}");
+            let free = cache.table().free_pages();
+            // A quarantined binding keeps its pages through cleanup; a retired one returns them.
+            cache.discard(2)?;
+            assert_eq!(cache.table().free_pages() == free, drain, "{case}: the restored binding");
+        }
+        Ok(())
+    }
+
+    /// Capture: a refused copy whose drain succeeded abandons the snapshot; a failed drain
+    /// keeps its destination pages held.
+    #[test]
+    fn capture_holds_its_destination_until_its_copy_provably_retired() -> Result<()> {
+        for (enqueue, drain) in [(true, false), (false, true), (true, true)] {
+            let cache = ordered()?;
+            let free = cache.table().free_pages();
+            cache.order().fail_enqueue.set(enqueue);
+            if drain { cache.order().fail_after(0); }
+            assert!(cache.capture(1, 100).is_err());
+            assert_eq!(cache.table().free_pages() == free, !drain, "enqueue {enqueue} drain {drain}");
+        }
+        Ok(())
+    }
+
+    /// Discard drains before releasing; an unproven drain quarantines the binding (its pages
+    /// and admission credit stay held, the slot cannot be rebound) instead of leaving it live.
+    #[test]
+    fn discard_releases_only_after_a_proven_drain() -> Result<()> {
+        let cache = ordered()?;
+        cache.order().log.borrow_mut().clear();
+        let reservable = cache.table().reservable();
+        cache.table().admit(1, 1000)?;
+        assert!(cache.table().reservable() < reservable);
+        cache.discard(1)?;
+        assert_eq!(cache.order().log.borrow().as_slice(), ["drain"]);
+        // Its pages and the admitted growth's credit all return.
+        let bound = cache.table().bound(1);
+        let capacity = cache.table().capacity();
+        let reservable = cache.table().reservable();
+        assert_eq!((bound, reservable), (false, capacity));
+        let cache = ordered()?;
+        let free = cache.table().free_pages();
+        cache.order().fail_after(0);
+        assert!(cache.discard(1).is_err());
+        cache.order().heal();
+        cache.discard(1)?;
+        assert_eq!(cache.table().free_pages(), free, "quarantined pages survive cleanup");
+        assert!(cache.reset(1).is_err(), "a quarantined slot is never rebound");
         Ok(())
     }
 
