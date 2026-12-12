@@ -78,6 +78,16 @@ def test_default_exports_and_qualification_follow_the_launcher():
     for name in ("_hy4.py", "hy4.py", "hy4f.py"):
         assert f"python/tools/aot/live_programs/{name}" in sources
 
+def test_loader_twin_proof_mirrors_the_seal_selection(scopes):
+    """The loader proves an installed twin set from the same op lists the seal checks (#648)."""
+    text = (ROOT / "rust" / "crates" / "cuteafd-loader" / "src" / "families" / "hy4_common.rs").read_text()
+    def rust_list(name):
+        body = re.search(rf"pub const {name}: &\[&str\] = &\[(.*?)\];", text, re.S).group(1)
+        return re.findall(r'"([^"]+)"', body)
+    assert frozenset(rust_list("LIVE_OPS")) == scopes.HY4_LIVE_OPS
+    assert tuple(rust_list("LIVE_RECORD_OPS")) == tuple(scopes.HY4_LIVE_RECORD_OPS)
+
+
 def test_seal_mirrors_the_namespace_selection(scopes, hy4):
     assert scopes.HY4_LIVE_OPS == hy4._OPS
     assert scopes.HY4_LIVE_RECORD_OPS == hy4._RECORD_OPS

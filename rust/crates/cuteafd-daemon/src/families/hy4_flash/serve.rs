@@ -272,8 +272,8 @@ pub(crate) fn flash_buckets_charged(args: &ServeArgs, gpus: usize, decode_rows: 
         args.decode_graphs,
         decode_rows as u32,
         args.kv_format.is_bms(),
-        cuteafd_loader::families::hy4_common::live_twins_installed(
-            Some(&args.manifest), ["hy4f", "hy4f2"][usize::from(gpus == 2)])?,
+        cuteafd_loader::families::hy4_common::live_twins_proof(
+            Some(&args.manifest), ["hy4f", "hy4f2"][usize::from(gpus == 2)]).is_ok(),
     ))
 }
 

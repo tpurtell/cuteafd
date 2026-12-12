@@ -439,8 +439,8 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
             true,
             decode_rows as u32,
             formats.dsa.is_bms(),
-            cuteafd_loader::families::hy4_common::live_twins_installed(
-                Some(&args.manifest), ["hy4f", "hy4f2"][usize::from(devices.len() == 2)])?,
+            cuteafd_loader::families::hy4_common::live_twins_proof(
+                Some(&args.manifest), ["hy4f", "hy4f2"][usize::from(devices.len() == 2)]).is_ok(),
         );
         engine.configure_graphs(layout, true, buckets)?;
     }

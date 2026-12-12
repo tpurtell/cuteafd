@@ -614,8 +614,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     let mut code = Vec::with_capacity(gpus);
     let mut graph_reserve = Vec::with_capacity(gpus);
     let graph_layout = super::graph_reserve::Layout::resolve(gpus, ranks, request.attention);
-    let twins = crate::families::hy4_common::live_twins_installed(request.manifest_path, ["hy4", "hy42"][usize::from(gpus == 2)])
-        .map_err(|error| refused(format!("Hy4 live-row twins refused: {error:#}"), "Rebuild the coordinator programs."))?;
+    let twins = crate::families::hy4_common::live_twins_proof(request.manifest_path, ["hy4", "hy42"][usize::from(gpus == 2)]).is_ok();
     let buckets = crate::families::hy4_common::buckets_charged(request.decode_graph_buckets, super::graph_reserve::BUCKETS_QUALIFIED,
         request.decode_graphs, request.decode_rows, request.kv_format.is_bms(), twins);
     match &request.coordinator {

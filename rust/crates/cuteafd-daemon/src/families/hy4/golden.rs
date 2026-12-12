@@ -498,8 +498,8 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
         args.decode_graphs,
         decode_rows as u32,
         args.kv_cache.is_bms(),
-        cuteafd_loader::families::hy4_common::live_twins_installed(
-            Some(&args.manifest), ["hy4", "hy42"][usize::from(devices.len() == 2)])?,
+        cuteafd_loader::families::hy4_common::live_twins_proof(
+            Some(&args.manifest), ["hy4", "hy42"][usize::from(devices.len() == 2)]).is_ok(),
     );
     if args.decode_graphs {
         use cuteafd_loader::families::hy4::graph_reserve;
