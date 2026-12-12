@@ -579,8 +579,10 @@ mod tests {
             }
         );
         assert!(model.geometry.check_programs().is_err());
-        assert!(crate::plan::family::detect(&checkpoint).is_none());
-        assert!(crate::plan::launch::describe(&checkpoint.config).is_err());
+        assert_eq!(crate::plan::family::detect(&checkpoint).map(|f| f.id()), Some("qwen4_moe"));
+        let launch = crate::plan::launch::describe(&checkpoint.config)?;
+        assert_eq!(launch.family, "qwen4_moe");
+        assert_eq!((launch.first_expert_layer, launch.last_expert_layer), (0, Some(39)));
 
         let first = checkpoint.tensors[0].clone();
         checkpoint.tensors.insert(0, first);
