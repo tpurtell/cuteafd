@@ -4,6 +4,12 @@
 //! TP2 peer reductions, Spark expert exchange, and TP2 head gather) stay eager
 //! outside capture so every captured section is strictly rank-local and depends
 //! only on `(layer, rows, section)`.
+//!
+//! Under `--decode-graph-buckets on` (#648) the target sections key at
+//! `hy4_common::live::graph_rows` (the bucket rung) and launch their live twins
+//! with the wave's step header, so one capture replays for every live count in
+//! its rung; `LocalExperts`, `Tail`, `FfnFinish` and the DFly2 sections keep
+//! exact-row keys.
 use crate::shared::{
     decode_graph::{
         device::{self, Basis, Cycle, Preference, Site},
@@ -44,6 +50,11 @@ pub(crate) enum Section {
     FfnFinish,
     /// Rank-0 final layer post-FFN combine + norm + iHC post + terminal `hc_head`.
     Tail,
+    /// A bucketed step's local EXL3 experts (+ narrow, expert usage), which have no live
+    /// kernel: keyed and captured at the exact live rows right after the bucketed section
+    /// that routes them. Exact-row steps keep them fused in `SwaLocal` / `DsaLocalPost` /
+    /// `FfnFrontend`.
+    LocalExperts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -696,6 +707,7 @@ mod tests {
                     Section::SparkRouter,
                     Section::FfnFinish,
                     Section::Tail,
+                    Section::LocalExperts,
                 ] {
                     for rows in [1, 4, 16, 64] {
                         assert!(bank
@@ -710,6 +722,25 @@ mod tests {
         assert!(bank
             .cached_launch(&Key::new(0, 1, Section::SwaLocal))
             .is_none());
+    }
+
+    #[test]
+    fn bucketed_keys_share_one_rung_and_split_across_rungs() {
+        use crate::families::hy4_common::live::graph_rows;
+        let key = |rows, prev| Key::with_prev_ffn(3, graph_rows(Some(64), rows), Section::DsaPre, prev);
+        for (a, b) in [(2, 4), (3, 4), (5, 8), (9, 16), (17, 32), (33, 48), (49, 64)] {
+            assert_eq!(key(a, true), key(b, true), "{a} and {b} share a rung");
+        }
+        for (a, b) in [(1, 2), (4, 5), (8, 9), (32, 33), (48, 49)] {
+            assert_ne!(key(a, true), key(b, true), "{a} and {b} sit on different rungs");
+        }
+        assert_ne!(key(3, true), key(3, false), "the fused previous-FFN finish stays in the key");
+        // Exact-row graphs (off / unqualified auto) keep one key per width.
+        let exact = |rows| Key::new(3, graph_rows(None, rows), Section::DsaSparkPost);
+        assert_ne!(exact(2), exact(3));
+        // Local experts run at the live rows inside a bucketed step.
+        assert_ne!(Key::new(3, 2, Section::LocalExperts), Key::new(3, 3, Section::LocalExperts));
+        assert_ne!(Key::new(3, 4, Section::LocalExperts), Key::new(3, 4, Section::FfnFrontend));
     }
 
     #[test]

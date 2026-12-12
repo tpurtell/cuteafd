@@ -112,6 +112,22 @@ def test_hy4_router_exports_routed_bf16_projection_with_tuned_tiles(hy4_exporter
     }
 
 
+@pytest.mark.parametrize("flash", [False, True])
+def test_router_live_twin_appends_the_live_rows_pointer_and_keeps_the_route(hy4_exporter, monkeypatch, flash):
+    live_rows = types.ModuleType("b12x.integration.cuteafd._live_rows")
+    live_rows.live_rows_operand = lambda: ("live_rows_ptr", "i32", "[1]", "in", "")
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd._live_rows", live_rows)
+    projs = (hy4_exporter.builders if flash else hy4_exporter.hy4_builders)(1, "projections")
+    exact, live = projs["router"](), projs["router"](live_rows=True)
+    assert live.name == exact.name == "hy4_router_scores"
+    assert [op[0] for op in live.operands] == ["x", "w", "logits", "live_rows_ptr"]
+    assert live.operands[:3] == exact.operands and live.scalars == exact.scalars
+    assert live.key == exact.key + ("live_rows",)
+    assert live.geometry == {**exact.geometry, "live_rows": True}
+    assert (live.launch.proj.n, live.launch.proj.k) == (exact.launch.proj.n, exact.launch.proj.k)
+    assert live.launch.proj.skinny_tiles_by_rows == exact.launch.proj.skinny_tiles_by_rows
+
+
 @pytest.mark.parametrize("tp", [1, 2])
 def test_hy4_flash_router_exports_routed_bf16_projection_with_generic_skinny(hy4_exporter, tp):
     projs = hy4_exporter.builders(tp, "projections")
@@ -170,3 +186,58 @@ def test_hy4_program_loaders_require_router_logits_abi(family, hidden, experts):
     assert f"validate_router_spec(proj_router.spec(), {hidden}, {experts})?" in src
     assert 'load("router_m128", &["x", "w", "logits"])?' in src
     assert f"p.spec(), {hidden}, {experts}, ROUTER_WIDE_SKINNY_MAX_ROWS" in src
+
+
+@pytest.mark.parametrize("family,tp", [("hy4", 1), ("hy42", 2), ("hy4f", 1), ("hy4f2", 2)])
+def test_live_registry_keeps_projection_shape_dtype_and_exact_tail(hy4_exporter, monkeypatch, family, tp):
+    monkeypatch.syspath_prepend(str(EXPORTER.parent))
+    namespace = "hy4f" if family.startswith("hy4f") else "hy4"
+    registry = __import__("live_programs." + namespace, fromlist=["append_live_work"])
+    builders = hy4_exporter.builders if family.startswith("hy4f") else hy4_exporter.hy4_builders
+    projections = builders(tp, "projections")
+    entries = [(family, name, name, {"max_rows": 64}, build) for name, build in projections.items()]
+    entries.append((family, "draft_proj_gate_up", "projection", {}, None))
+    ctx = types.SimpleNamespace(geometries=(family,))
+    registry.append_live_work(entries, ctx)
+    live = {name: (params, build) for _, name, _, params, build in entries if name.endswith("_live")}
+    assert set(live) == {name + "_live" for name in projections}
+    for name, (params, build) in live.items():
+        if name == "router_live":  # the exporter's own router compiler (live form tested above)
+            assert params == {"max_rows": 64, "live_rows": True}
+            continue
+        exact_op, exact_compiler, args, kwargs = projections[name.removesuffix("_live")]()
+        assert build() == (exact_op, exact_compiler, args, dict(kwargs, live_rows=True))
+        assert params == {"max_rows": 64, "live_rows": True}
+
+
+@pytest.mark.parametrize("namespace,tp", [("hy4", 1), ("hy4", 2), ("hy4f", 1), ("hy4f", 2)])
+def test_live_integer_mla_records_preserve_heads_layout_and_capacity(hy4_exporter, monkeypatch, namespace, tp):
+    monkeypatch.syspath_prepend(str(EXPORTER.parent))
+    mla = _Compilers("b12x.integration.cuteafd.hy4_mla")
+    mla.Hy4MlaGeometry = dict
+    monkeypatch.setitem(sys.modules, mla.__name__, mla)
+    registry = __import__("live_programs." + namespace, fromlist=["append_live_work"])
+    family = namespace + ("2" if tp == 2 else "")
+    records = [("i4:i8", "i4_i8"), ("i8:bf16", "i8")]
+    builders = hy4_exporter.kv_builders(
+        namespace, tp, records, decode_rows=48, max_rows=512, max_context=16384,
+    )
+    entries = [(family, name, name, {"kv_cache": kv}, build) for name, (kv, build) in builders.items()]
+    registry.append_live_work(entries, types.SimpleNamespace(geometries=(family,)))
+    live = {name: (params, build) for _, name, _, params, build in entries if name.endswith("_live")}
+    target = {name for name in builders if name.startswith(("mla_rank_norm_pack_", "mla_dsa_", "mla_swa_decode_"))}
+    assert set(live) == {name + "_live" for name in target}
+    for name in target:
+        params, build = live[name + "_live"]
+        kv, exact_builder = builders[name]
+        op, compiler, (geometry,), attrs = exact_builder()
+        assert params == {"kv_cache": kv, "live_rows": True}
+        assert geometry["kv_cache"] == kv
+        assert build() == (op, compiler, (geometry,), dict(attrs, live_rows=True))
+        if name.startswith("mla_swa_decode_"):
+            assert geometry["window_size"] == 512
+            assert geometry["heads"] == 64 // tp
+            assert attrs["max_rows"] == 48
+        if name.startswith("mla_dsa_partial_"):
+            assert geometry["heads"] == 2 * attrs["head_count"]
+            assert attrs["head_begin"] in (0, attrs["head_count"])

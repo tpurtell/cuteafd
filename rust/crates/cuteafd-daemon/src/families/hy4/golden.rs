@@ -76,6 +76,9 @@ pub(crate) struct GoldenArgs {
     /// Enable bounded decode CUDA graphs during `--decode` or `--resume-at` verification.
     #[arg(long)]
     pub(crate) decode_graphs: bool,
+    /// Zero-waste bucketed decode graphs (#648); `on` needs `--decode-graphs`.
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub(crate) decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Save FP32 logits (`logits.bin`) to this directory.
     #[arg(long, hide = true)]
     pub(crate) save_logits: Option<PathBuf>,
@@ -488,14 +491,29 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
     engine.configure_l2_prefetch(&args.l2)?;
 
     engine.dump_dir = args.dump_dir.clone();
+    let mut policies = Vec::new();
+    let buckets_charged = cuteafd_loader::families::hy4_common::buckets_charged(
+        args.decode_graph_buckets.into(),
+        cuteafd_loader::families::hy4::graph_reserve::BUCKETS_QUALIFIED,
+        args.decode_graphs,
+        decode_rows as u32,
+        args.kv_cache.is_bms(),
+        cuteafd_loader::families::hy4_common::live_twins_proof(
+            Some(&args.manifest), ["hy4", "hy42"][usize::from(devices.len() == 2)]).is_ok(),
+    );
     if args.decode_graphs {
         use cuteafd_loader::families::hy4::graph_reserve;
         let layout = graph_reserve::Layout::resolve(devices.len(), args.peers.len(), attention);
-        let policies: Vec<_> = (0..devices.len())
-            .map(|rank| graph_reserve::reserve_policy_for_rows(layout, devices.len(), rank, decode_rows as u32, true))
+        policies = (0..devices.len())
+            .map(|rank| graph_reserve::reserve_policy_for_rows(layout, devices.len(), rank, decode_rows as u32, true, buckets_charged))
             .collect::<std::result::Result<_, _>>()?;
         engine.configure_graphs(&policies)?;
     }
+    // Golden dumps run eagerly (`begin_batch` disables replay with a dump directory), so `on`
+    // would pass without exercising one bucketed graph: refuse the pair instead.
+    ensure!(!(args.dump_dir.is_some() && args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On),
+        "--decode-graph-buckets on needs graph replay, which --dump-dir disables; drop one of them");
+    engine.configure_live_buckets(args.decode_graph_buckets, args.decode_graphs, &policies, buckets_charged, &programs)?;
 
     if args.verify_waves {
         ensure!(prefill_waves >= 2, "--verify-waves requires --prefill-waves >= 2");
@@ -1029,6 +1047,13 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn buckets_on_refuses_a_dump_directory() {
+        let prod = include_str!("golden.rs").split("#[cfg(test)]").next().unwrap();
+        let guard = prod.find("--decode-graph-buckets on needs graph replay, which --dump-dir disables").unwrap();
+        assert!(guard < prod.find("engine.configure_live_buckets(").unwrap());
+    }
+
     use clap::Parser;
 
     #[test]
@@ -1050,6 +1075,8 @@ mod tests {
             "fp8",
             "--decode",
             "--decode-graphs",
+            "--decode-graph-buckets",
+            "on",
             "--resume-at",
             "64,128",
         ];
@@ -1061,6 +1088,7 @@ mod tests {
         assert_eq!(args.peers.len(), 4);
         assert_eq!(args.resume_at, vec![64, 128]);
         assert!(args.decode && args.decode_graphs);
+        assert_eq!(args.decode_graph_buckets, crate::shared::decode_graph::DecodeGraphBuckets::On);
         Ok(())
     }
 }

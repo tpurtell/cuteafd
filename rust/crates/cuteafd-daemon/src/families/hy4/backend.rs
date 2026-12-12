@@ -657,8 +657,10 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
         )
     }
 
+    /// The graph rows a verify/decode step replays at: its bucket rung under zero-waste
+    /// bucketed decode graphs (#648), else its own rows.
     fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {
-        rows
+        self.engine.borrow().bucket_rows(rows)
     }
 
     fn verify_attention_trace(

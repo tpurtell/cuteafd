@@ -539,10 +539,10 @@ family_prefill_mode() {
 # step5 #319, mimo_v2 [V2.6 Pro] #312, qwen4/qwen4_moe #313, kimi_k3 [Kimi K3 / K3.1] #316, ernie55_flash #314).
 # The single launcher list: docs/options.md's DECODE_GRAPH_BUCKETS matrix row and
 # the daemon's serve commands (commands/family.rs) are tested against it.
-DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES=(glm5_flash minimax_m3 deepseek_v4 deepseek_v41 glm5 step5 mimo_v2 qwen4 qwen4_moe kimi_k3 ernie55_flash)
-# Wired families under qualification (ergo, lfm3): `on` captures zero-waste
+DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES=(glm5_flash minimax_m3 deepseek_v4 deepseek_v41 glm5 step5 mimo_v2 qwen4 qwen4_moe kimi_k3 ernie55_flash hy4)
+# Wired families under qualification (ergo, lfm3, hy4_flash #648): `on` captures zero-waste
 # buckets, auto and off keep the exact padded ladder outside a measured profile.
-DECODE_GRAPH_BUCKET_WIRED_FAMILIES=(ergo lfm3)
+DECODE_GRAPH_BUCKET_WIRED_FAMILIES=(ergo lfm3 hy4_flash)
 family_supports_decode_graph_buckets() {
   local family
   for family in "${DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES[@]}"; do

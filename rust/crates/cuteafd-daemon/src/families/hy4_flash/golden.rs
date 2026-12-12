@@ -78,6 +78,9 @@ pub(crate) struct GoldenArgs {
     /// Enable bounded decode CUDA graphs during `--decode` or `--resume-at` verification.
     #[arg(long)]
     pub(crate) decode_graphs: bool,
+    /// Zero-waste bucketed target decode graphs (`--decode-graph-buckets`, as serving).
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub(crate) decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Save FP32 logits (`logits.bin`) to this directory.
     #[arg(long, hide = true)]
     pub(crate) save_logits: Option<PathBuf>,
@@ -430,8 +433,22 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
     engine.dump_dir = args.dump_dir.clone();
     if args.decode_graphs {
         let layout = cuteafd_loader::serving_capacity::hy4_graphs::Hy4GraphLayout::resolve(devices.len(), args.peers.len());
-        engine.configure_graphs(layout, true)?;
+        let buckets = cuteafd_loader::families::hy4_common::buckets_charged(
+            args.decode_graph_buckets.into(),
+            cuteafd_loader::serving_capacity::hy4_graphs::BUCKETS_QUALIFIED,
+            true,
+            decode_rows as u32,
+            formats.dsa.is_bms(),
+            cuteafd_loader::families::hy4_common::live_twins_proof(
+                Some(&args.manifest), ["hy4f", "hy4f2"][usize::from(devices.len() == 2)]).is_ok(),
+        );
+        engine.configure_graphs(layout, true, buckets)?;
     }
+    // Golden dumps run eagerly (`begin_batch` disables replay with a dump directory), so `on`
+    // would pass without exercising one bucketed graph: refuse the pair instead.
+    ensure!(!(args.dump_dir.is_some() && args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On),
+        "--decode-graph-buckets on needs graph replay, which --dump-dir disables; drop one of them");
+    engine.configure_live_buckets(args.decode_graph_buckets, &programs)?;
 
     if args.verify_waves {
         ensure!(prefill_waves >= 2, "--verify-waves requires --prefill-waves >= 2");
@@ -1111,6 +1128,13 @@ fn default_prefill_unit(max_seq: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn buckets_on_refuses_a_dump_directory() {
+        let prod = include_str!("golden.rs").split("#[cfg(test)]").next().unwrap();
+        let guard = prod.find("--decode-graph-buckets on needs graph replay, which --dump-dir disables").unwrap();
+        assert!(guard < prod.find("engine.configure_live_buckets(").unwrap());
+    }
+
     use clap::Parser;
 
     #[test]

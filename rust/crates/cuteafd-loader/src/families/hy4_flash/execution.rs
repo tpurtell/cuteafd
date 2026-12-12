@@ -272,19 +272,27 @@ impl CacheLayout {
 
 /// Metadata uploaded to each rank before it consumes a wave. One pinned
 /// source backs both ranks, with the same capacities as the device views.
-pub const WAVE_METADATA: [&str; 12] = [
+/// `step_header` carries the 16-byte `DecodeStepHeader` of a bucketed decode
+/// step (`--decode-graph-buckets`); exact-row steps upload nothing into it.
+pub const WAVE_METADATA: [&str; 13] = [
+    "step_header",
     "positions_i64", "positions_i32", "dsa_slots_i64", "swa_slots_i64",
     "dsa_page_table", "swa_page_table", "dsa_cu_seqlens", "swa_cu_seqlens",
     "swa_seqlens", "idx_limits", "idx_group_pos", "idx_group_slots",
 ];
 
 /// Wave metadata planes when `context_split == true` (adds gathered prefill tables).
-pub const WAVE_METADATA_CONTEXT: [&str; 14] = [
+pub const WAVE_METADATA_CONTEXT: [&str; 15] = [
+    "step_header",
     "positions_i64", "positions_i32", "dsa_slots_i64", "swa_slots_i64",
     "dsa_page_table", "swa_page_table", "dsa_cu_seqlens", "swa_cu_seqlens",
     "swa_seqlens", "idx_limits", "idx_group_pos", "idx_group_slots",
     "ctx_gather_tables", "ctx_commit_tables",
 ];
+
+/// Device bytes of the per-wave decode step header plane: the 16-byte
+/// `DecodeStepHeader`, padded to the 256-byte staging granularity.
+pub const STEP_HEADER_BYTES: usize = 256;
 
 pub fn wave_metadata_layout(slot: usize, wave: &WeightArenaLayout) -> Result<WeightArenaLayout> {
     wave_metadata_layout_for_rank(0, slot, wave)
@@ -356,6 +364,7 @@ impl WaveScratchLayout {
         let engram_concat = cfg.engram_concat_width();
 
         let mut views: Vec<(String, usize)> = vec![
+            ("step_header".into(), STEP_HEADER_BYTES),
             ("positions_i64".into(), (max_rows * 24).max(256)),
             ("positions_i32".into(), (max_rows * 4).max(256)),
             ("dsa_slots_i64".into(), (max_rows * 8).max(256)),

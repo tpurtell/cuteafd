@@ -30,6 +30,11 @@ pub(crate) struct ServeArgs {
     /// Bounded rank-local decode/verify CUDA graph replay; false runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
+    /// Zero-waste `*d_live_rows` bucketed target decode graphs (#648): `on` captures the
+    /// target sections once per rung or fails closed; unset/`auto` (unqualified) and `off`
+    /// keep exact-row graphs.
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     #[command(flatten)]
     pub attention: crate::cli::CoreViewArgs,
     #[arg(long)]
@@ -258,6 +263,20 @@ fn pending_code_allowance(
     pending
 }
 
+/// The graph census Hy4-flash admission charged (#648): bucketed only where the installed
+/// manifest proves the launch geometry's live twins ([`cuteafd_loader::families::hy4_common`]).
+pub(crate) fn flash_buckets_charged(args: &ServeArgs, gpus: usize, decode_rows: usize) -> Result<bool> {
+    Ok(cuteafd_loader::families::hy4_common::buckets_charged(
+        args.decode_graph_buckets.into(),
+        cuteafd_loader::serving_capacity::hy4_graphs::BUCKETS_QUALIFIED,
+        args.decode_graphs,
+        decode_rows as u32,
+        args.kv_format.is_bms(),
+        cuteafd_loader::families::hy4_common::live_twins_proof(
+            Some(&args.manifest), ["hy4f", "hy4f2"][usize::from(gpus == 2)]).is_ok(),
+    ))
+}
+
 fn publish_provenance(
     args: &ServeArgs,
     runtime: &RuntimeInventory,
@@ -276,6 +295,7 @@ fn publish_provenance(
         runtime.gpus.len(),
         args.peers.len(),
     );
+    let buckets_charged = flash_buckets_charged(args, runtime.gpus.len(), decode_rows)?;
     let graph_policies: Vec<_> = (0..runtime.gpus.len())
         .map(|gpu| {
             cuteafd_loader::serving_capacity::hy4_graphs::reserve_policy_for_rows(
@@ -285,6 +305,7 @@ fn publish_provenance(
                 args.dfly2 == Some(true) && args.tp2_dflash,
                 decode_rows as u32,
                 args.decode_graphs,
+                buckets_charged,
             )
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -658,7 +679,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 prefix_mark_budget: worker_args.prefix.prefix_cache_mark_mib as u64 * (1 << 20),
                 prefix_slots: None,
                 replies,
-                decode_graphs: worker_args.decode_graphs,
+                decode_graphs: worker_args.decode_graphs, decode_graph_buckets: worker_args.decode_graph_buckets.into(),
                 expert_usage,
                 resident_weight_limit,
                 vision: worker_args.media.vision,
@@ -884,7 +905,9 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 gpus,
                 worker_args.peers.len(),
             );
-            engine.configure_graphs(graph_layout, worker_args.decode_graphs)?;
+            engine.configure_graphs(graph_layout, worker_args.decode_graphs,
+                flash_buckets_charged(&worker_args, gpus, decode_rows)?)?;
+            engine.configure_live_buckets(worker_args.decode_graph_buckets, &programs)?;
 
             // Register and reconcile every retained target arena, cache, scratch, wave, and head owner.
             let coord_devices = CoordinatorDevices::new(&device_ids)?;

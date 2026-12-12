@@ -366,3 +366,287 @@ pub fn add_arena_matrix(
     ));
     Ok(())
 }
+
+/// Exact Hy4 / Hy4-flash program ops (family prefix removed) whose zero-waste live twin the
+/// bucketed sections launch (#648). Mirrors `scripts/lib/wip_aot_scopes.py` `HY4_LIVE_OPS` /
+/// `HY4_LIVE_RECORD_OPS` (a script test keeps the two lists equal).
+pub const LIVE_OPS: &[&str] = &[
+    "ihc_pre", "ihc_post", "ihc_post_pre", "engram_head_norm", "engram_gate_add",
+    "indexer_query_rope", "indexer_pool_group", "indexer_score_groups", "indexer_topk_expand",
+    "indexer_scored_topk", "indexer_merge_expand_owned", "index_post", "index_topk_decode",
+    "scored_index_topk_decode", "dsa_candidate_merge", "lse_combine2", "mla_gate_uv_dsa",
+    "post_silu_split_dense", "post_silu_split_shared", "rms_norm_3072", "rms_norm_128", "rms_norm_6144",
+    "route_weights", "router", "expert_input_quant", "q_a", "kv_a", "q_b_dsa", "q_b_swa", "linear_gate_dsa",
+    "linear_gate_swa", "o_proj_dsa", "o_proj_swa", "indexer_wq_b", "indexer_wk", "indexer_weights", "engram_key",
+    "engram_value", "latent_down", "latent_up", "dense_gate_up", "dense_down", "shared_gate_up", "shared_down",
+];
+/// Record-format program op prefixes with live twins (every non-BMS record).
+pub const LIVE_RECORD_OPS: &[&str] = &[
+    "mla_rank_norm_pack_", "mla_dsa_decode_", "mla_dsa_partial_", "mla_swa_decode_", "mla_q_absorb_", "mla_sink_gate_uv_",
+];
+
+/// Whether the exact program `suffix` (family prefix removed) has a live twin: BMS pages
+/// (`i4m` records) and the `*_m128` wide decode exports have none.
+fn live_twinned(suffix: &str, params: &Value) -> bool {
+    if suffix.ends_with("_live") || suffix.ends_with("_m128") || suffix.starts_with("mla_bms_")
+        || params["kv_cache"].as_str().is_some_and(|kv| kv.starts_with("i4m"))
+    {
+        return false;
+    }
+    LIVE_OPS.contains(&suffix) || LIVE_RECORD_OPS.iter().any(|prefix| suffix.starts_with(prefix))
+}
+
+/// Proves from the installed `PROGRAMS.json` that the launch geometry (`hy4`/`hy42`,
+/// `hy4f`/`hy4f2`) carries every zero-waste live twin its bucketed sections launch (#648),
+/// without trusting the build seal: each exact program [`LIVE_OPS`] / [`LIVE_RECORD_OPS`]
+/// select needs a `*_live` entry marked `params.live_rows = true` whose ABI is the exact one
+/// plus the trailing live-rows pointer, and so does each generic dense-trellis input/output
+/// program the family's target projections route through. `Err` names the first gap; any gap
+/// (or no manifest) means not proven, so the launch charges the exact-row census.
+pub fn live_twins_proof(manifest: Option<&std::path::Path>, geometry: &str) -> std::result::Result<(), String> {
+    let path = manifest.ok_or("no installed PROGRAMS.json")?;
+    let text = std::fs::read_to_string(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
+    let manifest: Value = serde_json::from_str(&text).map_err(|error| format!("parsing {}: {error}", path.display()))?;
+    let programs = manifest["programs"].as_array().ok_or("PROGRAMS.json has no programs")?;
+    // Every entry is named and listed once: a duplicate could hide the entry checked.
+    let mut by_name: BTreeMap<&str, &Value> = BTreeMap::new();
+    for entry in programs {
+        let name = entry["name"].as_str().ok_or("PROGRAMS.json entry without a name")?;
+        if by_name.insert(name, entry).is_some() {
+            return Err(format!("PROGRAMS.json lists {name} twice"));
+        }
+    }
+    let twin_of = |exact_name: &str, exact: &Value| -> std::result::Result<(), String> {
+        let name = cuteafd_ffi::live_program_name(exact_name);
+        let twin = by_name.get(name.as_str()).ok_or_else(|| format!("{name} missing"))?;
+        if twin["params"]["live_rows"].as_bool() != Some(true) {
+            return Err(format!("{name} is not marked params.live_rows"));
+        }
+        let exact = crate::placement::inventory::ProgramEntry::from_manifest(exact).map_err(|error| format!("{exact_name}: {error:#}"))?;
+        let twin = crate::placement::inventory::ProgramEntry::from_manifest(twin).map_err(|error| format!("{name}: {error:#}"))?;
+        cuteafd_ffi::validate_live_twin(&exact.spec, &twin.spec, &[]).map_err(|error| format!("{name}: {error:#}"))
+    };
+    let mut required = 0;
+    for entry in programs.iter().filter(|entry| entry["family"].as_str() == Some(geometry)) {
+        let name = entry["name"].as_str().ok_or("unnamed program")?;
+        let suffix = name.strip_prefix(geometry).and_then(|rest| rest.strip_prefix('_'))
+            .ok_or_else(|| format!("{geometry} program {name} lacks the {geometry}_ prefix"))?;
+        if entry["params"]["live_rows"].as_bool() == Some(true) || !live_twinned(suffix, &entry["params"]) {
+            continue;
+        }
+        twin_of(name, entry)?;
+        required += 1;
+    }
+    if !by_name.contains_key(format!("{geometry}_router").as_str()) || required == 0 {
+        return Err(format!("no {geometry} router program"));
+    }
+    // The target projections' generic trellis input/output programs (head, drafter and
+    // kv_b shapes stay exact-row). The row-policy table must exist and list at least one
+    // target projection of this architecture; every field it is read for must be present.
+    let architecture = geometry.strip_suffix('2').unwrap_or(geometry);
+    let policies = manifest["families"]["dense_trellis_k6"]["row_policies"].as_array()
+        .ok_or("PROGRAMS.json has no dense_trellis_k6 row_policies array")?;
+    let mut projections = 0;
+    for policy in policies {
+        let shape = policy["shape"].as_str().ok_or("dense_trellis_k6 row policy without a shape")?;
+        let Some(rest) = shape.strip_prefix(architecture).and_then(|rest| rest.strip_prefix('_')) else { continue };
+        if ["lm_head", "draft_", "kv_b_"].iter().any(|skip| rest.starts_with(skip)) {
+            continue;
+        }
+        for key in ["native_input", "output_program"] {
+            let program = policy[key].as_str().ok_or_else(|| format!("row policy {shape} has no {key}"))?;
+            let exact_name = format!("dense_trellis_k6_{program}");
+            let exact = by_name.get(exact_name.as_str()).ok_or_else(|| format!("{exact_name} missing"))?;
+            twin_of(&exact_name, exact)?;
+        }
+        projections += 1;
+    }
+    if projections == 0 {
+        return Err(format!("dense_trellis_k6 row_policies list no {architecture} target projection"));
+    }
+    Ok(())
+}
+
+/// Zero-waste bucketed decode graphs (#648): whether a Hy4 / Hy4-flash launch charges the
+/// bucketed graph census, from the same inputs the engine resolves `--decode-graph-buckets`
+/// with, before any native library loads. Buckets need decode graphs, `1..=64` decode rows,
+/// a non-BMS MLA record and installed live twins ([`live_twins_proof`]); `on` asks for
+/// them on any family, `auto` only on a qualified one. Admission, provenance and the
+/// engine's reserve all charge through this one predicate, and an engine charged for
+/// buckets refuses to start on exact rows.
+pub fn buckets_charged(
+    mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
+    qualified: bool,
+    decode_graphs: bool,
+    decode_rows: u32,
+    bms: bool,
+    twins_installed: bool,
+) -> bool {
+    use crate::serving_capacity::decode_graph_buckets::BucketsMode;
+    decode_graphs
+        && (1..=64).contains(&decode_rows)
+        && !bms
+        && twins_installed
+        && match mode {
+            BucketsMode::Off => false,
+            BucketsMode::Auto => qualified,
+            BucketsMode::On => true,
+        }
+}
+
+#[cfg(test)]
+mod bucket_census_tests {
+    use super::buckets_charged;
+    use crate::serving_capacity::decode_graph_buckets::BucketsMode::{Auto, Off, On};
+
+    #[test]
+    fn buckets_charge_only_where_the_engine_resolves_them() {
+        for (mode, qualified, graphs, rows, bms, twins, charged) in [
+            (On, false, true, 64, false, true, true),
+            (Auto, true, true, 16, false, true, true),
+            (Auto, false, true, 16, false, true, false),
+            (Off, true, true, 16, false, true, false),
+            (On, true, false, 16, false, true, false),
+            (On, true, true, 128, false, true, false),
+            (On, true, true, 0, false, true, false),
+            (Auto, true, true, 64, true, true, false),
+            // A build without the twins charges exact rows (`on` then refuses in the engine).
+            (Auto, true, true, 16, false, false, false),
+            (On, true, true, 16, false, false, false),
+        ] {
+            assert_eq!(buckets_charged(mode, qualified, graphs, rows, bms, twins), charged,
+                "{mode:?} qualified={qualified} graphs={graphs} rows={rows} bms={bms} twins={twins}");
+        }
+    }
+
+    fn program(family: &str, name: &str, live: bool) -> serde_json::Value {
+        let mut pointers = vec![serde_json::json!({"name": "x", "dtype": "bfloat16", "shape": "[rows, 4096]", "role": "in"})];
+        if live {
+            pointers.push(serde_json::json!({"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"}));
+        }
+        let mut params = serde_json::json!({"max_rows": 64});
+        let mut geometry = serde_json::json!({"rows": "rows"});
+        if live {
+            params["live_rows"] = true.into();
+            geometry["live_rows"] = true.into();
+        }
+        serde_json::json!({"name": name, "family": family, "op": "router", "entry": format!("{name}_entry"),
+            "object_sha256": "0".repeat(64), "capacity_rows": 64, "scalars": [{"name": "rows", "type": "int32"}],
+            "pointers": pointers, "params": params, "geometry": geometry, "scratch_bytes_at_capacity": {}})
+    }
+
+    fn pair(family: &str, name: &str) -> [serde_json::Value; 2] {
+        [program(family, name, false), program(family, &format!("{name}_live"), true)]
+    }
+
+    /// A full TP1 set: router, one op, one record program, plus programs that take no twin.
+    fn full_set() -> Vec<serde_json::Value> {
+        let mut programs: Vec<_> = ["hy4_router", "hy4_ihc_pre", "hy4_mla_dsa_decode_fp8"].iter()
+            .flat_map(|name| pair("hy4", name)).collect();
+        let mut bms = program("hy4", "hy4_mla_dsa_decode_i4m", false);
+        bms["params"]["kv_cache"] = "i4m:bf16".into();
+        programs.extend([bms, program("hy4", "hy4_router_m128", false), program("hy4", "hy4_hc_head", false)]);
+        for name in ["dense_trellis_k6_trellis_input_k6144_bf16", "dense_trellis_k6_trellis_output_n2048_bf16"] {
+            programs.extend(pair("dense_trellis_k6", name));
+        }
+        programs
+    }
+
+    #[test]
+    fn live_twins_are_proven_only_by_the_complete_marked_valid_set() {
+        use super::live_twins_proof;
+        let dir = tempfile::tempdir().unwrap();
+        let mut n = 0;
+        let mut write = |programs: Vec<serde_json::Value>, trellis: serde_json::Value| {
+            n += 1;
+            let path = dir.path().join(format!("PROGRAMS-{n}.json"));
+            std::fs::write(&path, serde_json::json!({"programs": programs,
+                "families": {"dense_trellis_k6": trellis}}).to_string()).unwrap();
+            path
+        };
+        // One target projection whose trellis input/output twins `full_set` ships.
+        let none = serde_json::json!({"row_policies": [
+            {"shape": "hy4_q_a", "native_input": "trellis_input_k6144_bf16", "output_program": "trellis_output_n2048_bf16"}]});
+        assert!(live_twins_proof(None, "hy4").is_err());
+        let full = write(full_set(), none.clone());
+        assert_eq!(live_twins_proof(Some(&full), "hy4"), Ok(()));
+        // Another geometry's twins prove nothing for this one.
+        assert!(live_twins_proof(Some(&full), "hy42").is_err());
+        // Exact programs only (a build without the namespace).
+        let exact_only = write(full_set().into_iter().filter(|p| p["params"]["live_rows"] != true).collect(), none.clone());
+        assert!(live_twins_proof(Some(&exact_only), "hy4").unwrap_err().contains("hy4_router_live missing"));
+        // The router twin present by name but not marked live.
+        let mut unmarked = full_set();
+        for p in unmarked.iter_mut().filter(|p| p["name"] == "hy4_router_live") {
+            p["params"].as_object_mut().unwrap().remove("live_rows");
+        }
+        let unmarked = write(unmarked, none.clone());
+        assert!(live_twins_proof(Some(&unmarked), "hy4").unwrap_err().contains("not marked"));
+        // A partial set: the router twin is there, another required twin is not.
+        let partial = write(full_set().into_iter().filter(|p| p["name"] != "hy4_mla_dsa_decode_fp8_live").collect(), none.clone());
+        assert!(live_twins_proof(Some(&partial), "hy4").unwrap_err().contains("hy4_mla_dsa_decode_fp8_live missing"));
+        // A twin whose ABI is not its exact program's plus the live-rows pointer.
+        let mut broken = full_set();
+        for p in broken.iter_mut().filter(|p| p["name"] == "hy4_ihc_pre_live") {
+            p["pointers"].as_array_mut().unwrap().pop();
+        }
+        let broken = write(broken, none.clone());
+        assert!(live_twins_proof(Some(&broken), "hy4").unwrap_err().contains("hy4_ihc_pre_live"));
+        // Target projections need their generic trellis input/output twins; the head does not.
+        let trellis = serde_json::json!({"row_policies": [
+            {"shape": "hy4_q_a", "native_input": "trellis_input_k6144_bf16", "output_program": "trellis_output_n2048_bf16"},
+            {"shape": "hy4_lm_head", "native_input": "trellis_input_k6144_head", "output_program": "trellis_output_n120832_bf16"}]});
+        let headless = write(full_set(), trellis.clone());
+        assert_eq!(live_twins_proof(Some(&headless), "hy4"), Ok(()));
+        let missing_output = write(full_set().into_iter()
+            .filter(|p| p["name"] != "dense_trellis_k6_trellis_output_n2048_bf16_live").collect(), trellis.clone());
+        assert!(live_twins_proof(Some(&missing_output), "hy4").unwrap_err().contains("trellis_output_n2048_bf16_live missing"));
+        // The row-policy table is required, must be an array and must list a target projection
+        // of the launch architecture; a policy missing a field it is read for is not proven.
+        for (trellis, needle) in [
+            (serde_json::json!({}), "row_policies array"),
+            (serde_json::json!({"row_policies": {"shape": "hy4_q_a"}}), "row_policies array"),
+            (serde_json::json!({"row_policies": []}), "no hy4 target projection"),
+            (serde_json::json!({"row_policies": [{"shape": "hy4f_q_a", "native_input": "trellis_input_k6144_bf16",
+                "output_program": "trellis_output_n2048_bf16"}, {"shape": "hy4_lm_head", "native_input": "x",
+                "output_program": "y"}]}), "no hy4 target projection"),
+            (serde_json::json!({"row_policies": [{"native_input": "trellis_input_k6144_bf16"}]}), "without a shape"),
+            (serde_json::json!({"row_policies": [{"shape": "hy4_q_a", "native_input": "trellis_input_k6144_bf16"}]}),
+                "has no output_program"),
+        ] {
+            let path = write(full_set(), trellis);
+            let error = live_twins_proof(Some(&path), "hy4").unwrap_err();
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+        // Duplicate, unnamed or misnamed entries are not proven either.
+        let mut duplicate = full_set();
+        duplicate.push(program("hy4", "hy4_ihc_pre_live", true));
+        let mut unnamed = full_set();
+        unnamed.push(serde_json::json!({"family": "hy4"}));
+        let mut misnamed = full_set();
+        misnamed.push(program("hy4", "router_extra", false));
+        for (programs, needle) in [(duplicate, "twice"), (unnamed, "without a name"), (misnamed, "prefix")] {
+            let path = write(programs, none.clone());
+            let error = live_twins_proof(Some(&path), "hy4").unwrap_err();
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+        let no_families = dir.path().join("PROGRAMS-bare.json");
+        std::fs::write(&no_families, serde_json::json!({"programs": full_set()}).to_string()).unwrap();
+        assert!(live_twins_proof(Some(&no_families), "hy4").unwrap_err().contains("row_policies array"));
+    }
+
+    /// The published placement inputs: a geometry that ships its router twin proves its
+    /// complete set (a namespace build never ships a partial one).
+    #[test]
+    fn published_twin_sets_are_complete() {
+        let path = cuteafd_core::paths::placement_inputs_manifest().expect("CuteAFD builds root unavailable");
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for geometry in ["hy4", "hy42", "hy4f", "hy4f2"] {
+            let shipped = manifest["programs"].as_array().unwrap().iter()
+                .any(|p| p["name"].as_str() == Some(&format!("{geometry}_router_live")));
+            if shipped {
+                assert_eq!(super::live_twins_proof(Some(&path), geometry), Ok(()), "{geometry}");
+            }
+        }
+    }
+}

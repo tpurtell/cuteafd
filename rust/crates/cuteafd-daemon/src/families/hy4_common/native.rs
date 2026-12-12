@@ -17,11 +17,11 @@ use crate::shared::memory::Tag;
 use crate::shared::native_attention::{attention_records, AttentionRecord};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
-use cuteafd_ffi::dense_trellis::TrellisDType;
+use cuteafd_ffi::dense_trellis::{TrellisDType, TrellisRoute};
 use cuteafd_ffi::draft_projection::ProjectionOutput;
 use cuteafd_ffi::native_attention::Fp8Projections;
 use cuteafd_ffi::programs::Programs;
-use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, NativeLibrary};
+use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, DecodeStepHeaderDeviceRef, NativeLibrary};
 use cuteafd_loader::families::hy4_common::HEAD_STEM;
 use cuteafd_loader::formats::dense_trellis::TrellisSide;
 use cuteafd_loader::formats::native_attention::{Fp8Role, NativeLayout};
@@ -211,6 +211,128 @@ impl<'a> Hy4NativeLinear<'a> {
         }
     }
 
+    fn fp8_active(&self, phase: StepPhase) -> Option<&Fp8Projections<'a>> {
+        match self {
+            Self::Fp8 { projection, decode_projection, .. } => Some(match phase {
+                StepPhase::Decode => decode_projection.as_ref().unwrap_or(projection),
+                StepPhase::Prefill => projection,
+            }),
+            Self::Trellis { .. } => None,
+        }
+    }
+
+    fn fp8_launch_live(
+        &self,
+        rows: usize,
+        input: Buffer,
+        output: Buffer,
+        scratch: &ProjectionScratch<'_>,
+        header: DecodeStepHeaderDeviceRef,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let Self::Fp8 { payload, scales, layout, .. } = self else {
+            bail!("not a Hy4 native FP8 linear");
+        };
+        let active = self.fp8_active(StepPhase::Decode).context("Hy4 native FP8 projection")?;
+        let [n, k] = layout.shape;
+        let fp8_ws = *scratch.buffers.get("fp8").context("Hy4 FP8 native scratch missing 'fp8' plane")?;
+        // SAFETY: as `fp8_launch`, plus the wave arena keeps the step header alive through every replay.
+        unsafe {
+            active.launch_live(input.ptr, payload.buffer.ptr, scales.buffer.ptr, output, fp8_ws, rows, k, n,
+                header.live_rows_ptr(), stream)?;
+        }
+        Ok(())
+    }
+
+    /// Zero-waste [`Self::launch`] inside a bucketed decode capture: `rows` is the bucket and
+    /// `header` bounds the rows computed and stored. `None` is [`Self::launch`] at decode phase.
+    pub(crate) fn launch_live(
+        &self,
+        rows: usize,
+        input: Buffer,
+        output: Buffer,
+        scratch: &ProjectionScratch<'_>,
+        header: Option<DecodeStepHeaderDeviceRef>,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let Some(header) = header else {
+            return self.launch(rows, StepPhase::Decode, input, output, scratch, stream);
+        };
+        ensure!(
+            self.side() == TrellisSide::Output,
+            "K-split Hy4 native projection requires partial + TP2 reduction + egress"
+        );
+        match self {
+            Self::Trellis { weights, projection } => {
+                projection.local_live(rows, input, weights, scratch, output, Some(header), stream)
+            }
+            Self::Fp8 { .. } => self.fp8_launch_live(rows, input, output, scratch, header, stream),
+        }
+    }
+
+    /// Zero-waste [`Self::partial`] inside a bucketed decode capture.
+    pub(crate) fn partial_live(
+        &self,
+        rows: usize,
+        input: Buffer,
+        output_f32: Buffer,
+        scratch: &ProjectionScratch<'_>,
+        header: Option<DecodeStepHeaderDeviceRef>,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let Some(header) = header else {
+            return self.partial(rows, StepPhase::Decode, input, output_f32, scratch, stream);
+        };
+        ensure!(
+            self.side() == TrellisSide::Input && output_f32.bytes >= rows * self.shape()[0] * 4,
+            "Hy4 K-split native partial geometry mismatch"
+        );
+        match self {
+            Self::Trellis { weights, projection } => {
+                projection.core_into_live(rows, input, weights, scratch, output_f32, Some(header), stream)
+            }
+            Self::Fp8 { .. } => self.fp8_launch_live(rows, input, output_f32, scratch, header, stream),
+        }
+    }
+
+    /// Zero-waste [`Self::egress`] inside a bucketed decode capture: the trellis H128/svh
+    /// egress twin, or the live F32 -> BF16 narrow for FP8 (`narrow`, the rank's bound one).
+    pub(crate) fn egress_live(
+        &self,
+        rows: usize,
+        sum_f32: Buffer,
+        output_bf16: Buffer,
+        header: Option<DecodeStepHeaderDeviceRef>,
+        narrow: &cuteafd_ffi::F32Bf16Narrow<'_>,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let Some(header) = header else {
+            return self.egress(rows, sum_f32, output_bf16, stream);
+        };
+        match self {
+            Self::Trellis { weights, projection } => {
+                projection.program.output_live(rows, sum_f32, weights.svh.buffer, output_bf16, Some(header), stream)?;
+                Ok(())
+            }
+            Self::Fp8 { .. } => {
+                ensure!(
+                    sum_f32.bytes >= rows * self.shape()[0] * 4 && output_bf16.bytes >= rows * self.shape()[0] * 2,
+                    "Hy4 FP8 live egress extent"
+                );
+                // SAFETY: caller orders the TP2 reduction before narrowing disjoint admitted buffers.
+                unsafe {
+                    narrow.launch_live(sum_f32.ptr, output_bf16.ptr, rows, self.shape()[0], header.live_rows_ptr(), stream)
+                }
+            }
+        }
+    }
+
+    /// The trellis route a bucketed decode section launches: the local (whole/output-split)
+    /// route or the K-split F32 core, and its live egress.
+    fn live_route(&self) -> TrellisRoute {
+        if self.side() == TrellisSide::Input { TrellisRoute::Core } else { TrellisRoute::Local }
+    }
+
     fn scratch_layout(&self, rows: usize) -> Result<ProjectionScratchLayout> {
         match self {
             Self::Trellis { weights, projection } => ProjectionScratchLayout::new_with_fused(
@@ -241,6 +363,54 @@ impl<'a> Hy4NativeCore<'a> {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.linears.is_empty()
+    }
+
+    /// Projections launched inside bucketed target sections; the head and the drafter run
+    /// at exact rows outside them.
+    fn live_target_linears(&self) -> impl Iterator<Item = (&String, &Hy4NativeLinear<'a>)> {
+        self.linears.iter().filter(|(stem, _)| stem.as_str() != HEAD_STEM && !stem.contains("draft"))
+    }
+
+    /// Binds the FP8 projections' `*_live` twins on the current device and returns every
+    /// twin a bucketed target section launching these projections at `buckets` lacks: a
+    /// trellis projection keeps its exact route class (fused K8 or the non-fused chain, and
+    /// the live egress of a K-split core); FP8 needs its shape's twin.
+    pub(crate) fn bind_live_target(&mut self, programs: &'a Programs<'a>, buckets: &[usize]) -> Vec<String> {
+        let mut missing = Vec::new();
+        for (stem, linear) in self.linears.iter_mut() {
+            if stem.as_str() == HEAD_STEM || stem.contains("draft") {
+                continue;
+            }
+            match linear {
+                Hy4NativeLinear::Trellis { projection, weights } => {
+                    let route = if weights.side == TrellisSide::Input { TrellisRoute::Core } else { TrellisRoute::Local };
+                    // A K-split core is followed by its live egress after the TP2 reduce.
+                    missing.extend(projection.bind_live(programs, route, buckets, route == TrellisRoute::Core)
+                        .into_iter().map(|name| format!("{name} ({stem})")));
+                }
+                Hy4NativeLinear::Fp8 { projection, decode_projection, .. } => {
+                    let active = decode_projection.as_mut().unwrap_or(projection);
+                    missing.extend(active.bind_live(programs).into_iter().map(|name| format!("{name} ({stem})")));
+                }
+            }
+        }
+        missing.sort();
+        missing.dedup();
+        missing
+    }
+
+    /// Route edges of the bucketed target projections below `max_rows`.
+    pub(crate) fn live_thresholds(&self, max_rows: usize) -> Result<Vec<usize>> {
+        let mut edges = Vec::new();
+        for (stem, linear) in self.live_target_linears() {
+            if let Hy4NativeLinear::Trellis { projection, .. } = linear {
+                edges.extend(projection.program.decode_route_thresholds(linear.live_route(), max_rows)
+                    .with_context(|| format!("{stem} route thresholds"))?);
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        Ok(edges)
     }
 
     #[allow(clippy::too_many_arguments)]

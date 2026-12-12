@@ -49,6 +49,27 @@ const CENSUS: &[(Hy4GraphLayout, usize, WorkingSet)] = &[
     (Hy4GraphLayout::Exl3MaxSpark, 1, WorkingSet { w1: 1340 << 20, step_growth: 26 << 20, capture_growth: 26 << 20 }),
 ];
 
+// Zero-waste bucketed decode graphs (#648, `--decode-graph-buckets`): the rank-local target
+// sections key the shared rung (1/4/8/16/32/48/64); Tail, DFly2 and the local EXL3 experts
+// (`LocalExperts`, one exact-row section per MoE layer: no live-row EXL3 kernel exists) keep
+// exact rows. Census at db45b6fe29 (2026-12-12, same recipe and slot as an exact-row arm
+// measured beside it, which reproduced the table above: 784 and 976 / 948 MiB): W1 444 MiB on
+// `Exl3Min` and 444 / 416 MiB on `Exl3Max`, 0 evictions, pass 2 capture- and eager-free,
+// growth at the 2 MiB floor. The Spark layouts have no bucketed census and charge the
+// exact-row table (an upper bound).
+const BUCKETED_CENSUS: &[(Hy4GraphLayout, usize, WorkingSet)] = &[
+    (Hy4GraphLayout::Exl3Min, 0, WorkingSet { w1: 444 << 20, step_growth: 2 << 20, capture_growth: 2 << 20 }),
+    (Hy4GraphLayout::Exl3Max, 0, WorkingSet { w1: 444 << 20, step_growth: 2 << 20, capture_growth: 2 << 20 }),
+    (Hy4GraphLayout::Exl3Max, 1, WorkingSet { w1: 416 << 20, step_growth: 2 << 20, capture_growth: 2 << 20 }),
+];
+
+/// Whether `--decode-graph-buckets auto` buckets Hy4-flash (#648). Lossless, fidelity, trace
+/// and census pass on the min and max cards, and 1 RTX holds the perf bar (3 pairs: C1 0.984,
+/// C8 0.987, C16 0.966), but on 2 RTX the per-layer exact-row `LocalExperts` sections cost C16
+/// decode beyond the 5% bar (3 pairs: C1 0.965, C8 0.962, C16 0.926), so `auto` keeps exact
+/// rows; `on` buckets.
+pub const BUCKETS_QUALIFIED: bool = false;
+
 #[cfg(test)]
 fn working_set(layout: Option<Hy4GraphLayout>, rank: usize) -> Option<WorkingSet> {
     graph_reserve::census_working_set(rank, layout, CENSUS)
@@ -84,7 +105,9 @@ pub fn reserve_policy_for(
 }
 
 /// [`reserve_policy_for`] scaled for explicit `decode_rows` (`<= 64` exact measured `m64`,
-/// `> 64` proportional 2 MiB-aligned wide upper bound).
+/// `> 64` proportional 2 MiB-aligned wide upper bound). `buckets` (from
+/// [`crate::families::hy4_common::buckets_charged`]) charges the bucketed census where one
+/// was measured for the layout and rank, else the exact-row census (an upper bound).
 pub fn reserve_policy_for_rows(
     layout: Option<Hy4GraphLayout>,
     gpus: usize,
@@ -92,9 +115,15 @@ pub fn reserve_policy_for_rows(
     _tp2_dfly2: bool,
     decode_rows: u32,
     decode_graphs: bool,
+    buckets: bool,
 ) -> Result<Resolved, Error> {
     if !decode_graphs { return Ok(graph_reserve::disabled(rank)); }
-    graph_reserve::current_census_for_rows(rank, layout, CENSUS, graph_reserve::GraphFamily::Hy4Flash, gpus, decode_rows)
+    let table = if buckets && graph_reserve::census_working_set(rank, layout, BUCKETED_CENSUS).is_some() {
+        BUCKETED_CENSUS
+    } else {
+        CENSUS
+    };
+    graph_reserve::current_census_for_rows(rank, layout, table, graph_reserve::GraphFamily::Hy4Flash, gpus, decode_rows)
 }
 #[cfg(test)]
 mod tests {
@@ -168,14 +197,33 @@ mod tests {
             for (gpus, sparks) in [(1, 0), (1, 4), (2, 0), (2, 4)] {
                 let layout = Hy4GraphLayout::resolve(gpus, sparks);
                 for rank in 0..gpus {
-                    let base = reserve_policy_for_rows(layout, gpus, rank, false, 64, true).unwrap();
-                    let wide = reserve_policy_for_rows(layout, gpus, rank, false, 128, true).unwrap();
+                    let base = reserve_policy_for_rows(layout, gpus, rank, false, 64, true, false).unwrap();
+                    let wide = reserve_policy_for_rows(layout, gpus, rank, false, 128, true, false).unwrap();
                     assert_eq!(base, reserve_policy(layout, gpus, rank, true).unwrap());
                     assert!(wide.bytes > base.bytes);
-                    assert_eq!(reserve_policy_for_rows(layout, gpus, rank, false, 128, false).unwrap(), graph_reserve::disabled(rank));
+                    assert_eq!(reserve_policy_for_rows(layout, gpus, rank, false, 128, false, false).unwrap(), graph_reserve::disabled(rank));
                 }
             }
         });
+    }
+
+
+    #[test]
+    fn bucketed_census_resolves_where_measured_and_falls_back_to_exact_rows() {
+        for (layout, gpus, rank, w1) in [
+            (Hy4GraphLayout::Exl3Min, 1, 0, 444),
+            (Hy4GraphLayout::Exl3Max, 2, 0, 444),
+            (Hy4GraphLayout::Exl3Max, 2, 1, 416),
+        ] {
+            assert_eq!(graph_reserve::census_working_set(rank, Some(layout), BUCKETED_CENSUS).unwrap().w1, w1 << 20);
+            let bucketed = reserve_policy_for_rows(Some(layout), gpus, rank, false, 64, true, true).unwrap();
+            let exact = reserve_policy_for_rows(Some(layout), gpus, rank, false, 64, true, false).unwrap();
+            assert!(bucketed.bytes < exact.bytes, "{layout:?} rank {rank}");
+        }
+        for (layout, gpus, rank) in [(Hy4GraphLayout::Exl3MinSpark, 1, 0), (Hy4GraphLayout::Exl3MaxSpark, 2, 1)] {
+            assert_eq!(reserve_policy_for_rows(Some(layout), gpus, rank, false, 64, true, true).unwrap(),
+                reserve_policy_for_rows(Some(layout), gpus, rank, false, 64, true, false).unwrap());
+        }
     }
 
 }
