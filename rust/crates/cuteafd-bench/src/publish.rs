@@ -2501,4 +2501,30 @@ mod tests {
         assert_eq!(report["baseline"]["quality"]["checks"][1]["metrics"]["restored"], 2);
     }
 
+    /// Publishing over the committed reports leaves a report that needs no
+    /// change byte-identical, on a host that has none of the checkpoints.
+    #[test]
+    fn placing_committed_reports_rewrites_nothing() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../benchmarks");
+        let tmp = tempfile::tempdir().unwrap();
+        let mut count = 0;
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() { stack.push(path); continue; }
+                if path.file_name().is_some_and(|n| n == "report.json") {
+                    let copy = tmp.path().join(count.to_string());
+                    std::fs::create_dir_all(&copy).unwrap();
+                    std::fs::copy(&path, copy.join("report.json")).unwrap();
+                    let before = std::fs::read(&path).unwrap();
+                    slim_placed(&copy).unwrap();
+                    assert!(std::fs::read(copy.join("report.json")).unwrap() == before,
+                        "{} was rewritten", path.display());
+                    count += 1;
+                }
+            }
+        }
+        assert!(count > 0);
+    }
 }

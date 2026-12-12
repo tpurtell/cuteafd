@@ -42,6 +42,15 @@ pub fn apply_fidelity(info: &ServerInfo, check: &mut Check) {
         check.note = Some(CALIBRATED_W4A4.into());
         return;
     }
+    // A report graded where its checkpoint was on disk keeps that verdict when
+    // it is re-read where the checkpoint is not: the metadata that set the
+    // note cannot be consulted, so the stored note and status stand.
+    if check.status == CheckStatus::Info
+        && check.note.as_deref() == Some(CALIBRATED_W4A4)
+        && !checkpoint_readable(info)
+    {
+        return;
+    }
     check.note = None;
     if let Some(met) = bar_met(check) {
         check.status = if met { CheckStatus::Pass } else { CheckStatus::Fail };
@@ -97,6 +106,13 @@ pub fn checkpoint_w4a4(model: &str, snapshot: Option<&Path>) -> bool {
     crate::fidelity_match::served_snapshot_path(model, snapshot).is_some_and(|path| declared_w4a4(&path))
 }
 
+/// Whether the served checkpoint's `config.json` can be read on this host.
+fn checkpoint_readable(info: &ServerInfo) -> bool {
+    let snapshot = info.configuration.snapshot.as_deref().map(Path::new);
+    crate::fidelity_match::served_snapshot_path(&info.checkpoint(), snapshot)
+        .is_some_and(|path| read_json(&path.join("config.json")).is_ok())
+}
+
 /// A checkpoint without ModelOpt metadata, or whose metadata does not read, is
 /// not a W4A4 export: the bar stands.
 fn declared_w4a4(snapshot: &Path) -> bool {
@@ -135,6 +151,20 @@ mod tests {
     fn experts(algo: &str) -> serde_json::Value {
         json!({"quantization_config": {"quant_method": "modelopt", "quant_algo": algo, "group_size": 16,
             "quantized_layers": {"model.language_model.layers.0.mlp.experts": {"quant_algo": algo}}}})
+    }
+
+    #[test]
+    fn stored_calibrated_note_survives_a_host_without_the_checkpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut report = nvfp4_card(tmp.path(), experts("NVFP4"));
+        reconcile(&mut report);
+        report.server.configuration.snapshot = Some(tmp.path().join("elsewhere").display().to_string());
+        let before = serde_json::to_value(&report).unwrap();
+        reconcile(&mut report);
+        assert_eq!(serde_json::to_value(&report).unwrap(), before);
+        let check = report.baseline.as_ref().unwrap().quality.check("fidelity").unwrap();
+        assert_eq!(check.note.as_deref(), Some(CALIBRATED_W4A4));
+        assert_eq!(check.status, CheckStatus::Info);
     }
 
     #[test]
