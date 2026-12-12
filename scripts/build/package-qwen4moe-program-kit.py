@@ -33,20 +33,19 @@ ROLES = {
     "spark": {"sm": 121, "host": "aarch64", "elf_machine": 183},
 }
 
-# Exact 52 widened static (max_rows, units_per_expert, owned_units) geometries per role:
-# 1 single-row full-unit geometry + 5 capacities (64, 128, 2048, 2752, 4096) x 10 world-1..8 rank slices
-# + 1 8192-row tp6 tail geometry.
+# Exact 61 widened static (max_rows, units_per_expert, owned_units) geometries per role:
+# 1 single-row full-unit geometry + 6 capacities (64, 128, 2048, 2752, 4096, 8192) x 10 world-1..8
+# rank slices. 8192 is the merged two-unit Spark prefill wave (#666).
 WIDENED_GEOMETRIES: tuple[tuple[int, int, int], ...] = (
     (1, 4, 1024),
     *(
         (rows, units, owned)
-        for rows in (64, 128, 2048, 2752, 4096)
+        for rows in (64, 128, 2048, 2752, 4096, 8192)
         for units, owned in (
             (1, 128), (1, 146), (1, 147), (1, 170), (1, 171),
             (1, 204), (1, 205), (1, 256), (2, 512), (4, 1024),
         )
     ),
-    (8192, 1, 171),
 )
 WIDENED_GEOMETRY_SET = frozenset(WIDENED_GEOMETRIES)
 EXPECTED_ROUTED_PROGRAMS = len(WIDENED_GEOMETRIES)

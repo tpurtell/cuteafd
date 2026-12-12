@@ -374,27 +374,26 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
         device: Device<'a>,
         linked: &'p Programs<'a>,
         layer_id: usize,
-        capacity: usize,
+        capacities: &[usize],
         units: usize,
         owned: usize,
     ) -> Result<Self> {
         let sm = arch(device)?;
-        let (program, scratch) =
-            device.run(|| cuteafd_ffi::qwen4_moe::select(linked, sm, u32::try_from(capacity)?, units, owned))?;
+        ensure!(!capacities.is_empty() && capacities.windows(2).all(|pair| pair[0] < pair[1]),
+            "expert capacities must be nonempty, ascending and unique");
+        let programs = capacities.iter().map(|&capacity| {
+            let (program, scratch) =
+                device.run(|| cuteafd_ffi::qwen4_moe::select(linked, sm, u32::try_from(capacity)?, units, owned))?;
+            Ok((capacity, (program, usize::try_from(scratch)?)))
+        }).collect::<Result<BTreeMap<_, _>>>()?;
         let alloc = || Allocation::new(device, 64, Tag::workspace("qwen4moe/test/weight"));
         let weights = [alloc()?, alloc()?, alloc()?, alloc()?, alloc()?, alloc()?, alloc()?];
         let mut layers = BTreeMap::new();
-        layers.insert(
-            layer_id,
-            Layer {
-                programs: BTreeMap::from([(capacity, (program, usize::try_from(scratch)?))]),
-                weights: Planes::Mounted(weights),
-            },
-        );
+        layers.insert(layer_id, Layer { programs, weights: Planes::Mounted(weights) });
         Ok(Self {
             device,
             geometry: cuteafd_core::ExpertGeometry::QWEN4_MOE,
-            capacities: vec![capacity],
+            capacities: capacities.to_vec(),
             rank: (1, 0),
             layers,
         })
@@ -628,10 +627,11 @@ impl<'a> ExpertSlot<'a> {
     }
 
     /// Consume one received unit of the shared BF16 exchange: BF16 rows, global IDs, and the
-    /// F32 representations of the selected BF16 scores, narrowed on the same stream. Rows
-    /// above the slot's program capacity run as consecutive launches over disjoint row
-    /// ranges of every plane; rows are independent, so the split is exact. Each launch
-    /// writes its rank-combined BF16 rows into `output` at the same rows.
+    /// F32 representations of the selected BF16 scores, narrowed on the same stream, on
+    /// `layer`'s program bound at `program` (at most the slot's capacity). Rows above that
+    /// capacity run as consecutive launches over disjoint row ranges of every plane; rows
+    /// are independent, so the split is exact. Each launch writes its rank-combined BF16
+    /// rows into `output` at the same rows.
     ///
     /// # Safety
     /// All buffers respect launch's lifetime and aliasing requirements, F32 routes and
@@ -641,6 +641,7 @@ impl<'a> ExpertSlot<'a> {
     pub(crate) unsafe fn launch_received(
         &mut self,
         resident: &ResidentExperts<'a, '_>,
+        program: usize,
         request: &BackboneRequest<'_>,
         x_bf16: CuteafdDeviceBuffer,
         ids_i32: CuteafdDeviceBuffer,
@@ -668,6 +669,7 @@ impl<'a> ExpertSlot<'a> {
         unsafe {
             self.launch_received_rows(
                 resident,
+                program,
                 request.layer() as usize,
                 rows,
                 x_bf16,
@@ -679,8 +681,9 @@ impl<'a> ExpertSlot<'a> {
         }
     }
 
-    /// Launch pre-validated staged or merged BF16 rows over `resident`, splitting across
-    /// `self.capacity` launches when `rows > self.capacity`.
+    /// Launch pre-validated staged or merged BF16 rows over `resident` on `layer`'s program
+    /// bound at `program` (at most the slot's capacity), splitting across `program`-row
+    /// launches when `rows > program`.
     ///
     /// # Safety
     /// All device buffers must live on `self.device`, be disjoint from the slot's internal
@@ -689,6 +692,7 @@ impl<'a> ExpertSlot<'a> {
     pub(crate) unsafe fn launch_received_rows(
         &mut self,
         resident: &ResidentExperts<'a, '_>,
+        program: usize,
         layer: usize,
         rows: usize,
         x_bf16: CuteafdDeviceBuffer,
@@ -697,7 +701,8 @@ impl<'a> ExpertSlot<'a> {
         output: CuteafdDeviceBuffer,
         stream: *mut c_void,
     ) -> Result<CuteafdDeviceBuffer> {
-        ensure!(rows > 0, "Qwen4 MoE received launch requires nonzero rows");
+        ensure!(rows > 0 && (1..=self.capacity).contains(&program),
+            "Qwen4 MoE received launch requires nonzero rows on a program within the slot");
         let geometry = resident.geometry();
         let hidden_row = geometry.row_bytes() as usize;
         let id_row = geometry.topk as usize * size_of::<i32>();
@@ -714,7 +719,7 @@ impl<'a> ExpertSlot<'a> {
             bytes: count * row,
             ..buffer
         };
-        for (first, count) in crate::shared::spark_waves::row_launches(rows, self.capacity) {
+        for (first, count) in crate::shared::spark_waves::row_launches(rows, program) {
             let inputs = RoutedRows {
                 x_bf16: part(x_bf16, first, count, hidden_row),
                 ids_i32: part(ids_i32, first, count, id_row),
@@ -727,7 +732,7 @@ impl<'a> ExpertSlot<'a> {
             // SAFETY: every part is a checked, disjoint row range of a caller-retained plane;
             // launches on one stream reuse the slot's scratch and route destination in order.
             unsafe {
-                self.enqueue(resident, self.capacity, layer, count, &inputs, Some(part(wire_weights_f32, first, count, weight_row)),
+                self.enqueue(resident, program, layer, count, &inputs, Some(part(wire_weights_f32, first, count, weight_row)),
                     part(output, first, count, hidden_row), stream)?;
             }
         }

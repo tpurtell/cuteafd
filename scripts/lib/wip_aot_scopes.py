@@ -1216,9 +1216,9 @@ def check_programs(family, path, role='coordinator', *,
     if family == 'qwen4_moe':
         kit_dir = manifest_path.parent / 'qwen4moe'
         if require_kit or kit_dir.exists():
-            detail = ('widened 52-program SM121 W8A8 Spark'
+            detail = ('widened 61-program SM121 W8A8 Spark'
                       if role in ('spark', 'expert', 'spark-expert')
-                      else 'widened 52-program SM120 W8A8 and 46-template core coordinator')
+                      else 'widened 61-program SM120 W8A8 and 46-template core coordinator')
             try:
                 verify_qwen4_moe_kit(
                     manifest_path,

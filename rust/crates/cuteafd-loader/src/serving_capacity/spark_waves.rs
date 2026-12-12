@@ -34,8 +34,15 @@ pub fn staging_for_input(extent: OwnerExtent, geometry: ExpertGeometry, row_byte
         cuteafd_core::spark_executions::MAX_MERGED_UNITS).context("Spark wave staging extent overflow")
 }
 
-/// Maximum rows one linked Qwen4 MoE Spark program launch accepts.
-pub const QWEN4_MOE_LAUNCH_ROWS: u32 = 4096;
+/// Routed program capacities every Qwen4 MoE role exports, ascending
+/// (`QWEN4MOE_ROUTED_CAPACITIES` in `python/tools/aot/export_b12x_dsv4_aot.py`). 8192 is
+/// the merged Spark prefill wave: two 4096-row (or 2752-row) units in one launch.
+pub const QWEN4_MOE_PROGRAM_ROWS: [u32; 6] = [64, 128, 2048, 2752, 4096, 8192];
+
+/// The narrowest exported Qwen4 MoE routed program covering `rows`, if any.
+pub fn qwen4_moe_covering_program(rows: u32) -> Option<u32> {
+    QWEN4_MOE_PROGRAM_ROWS.into_iter().find(|&capacity| capacity >= rows)
+}
 
 /// BF16 Spark wave staging (used by `qwen4_moe` combined BF16 ingress).
 /// `max_units == 1` stages a single-unit prefill owner off the mapped RDMA
@@ -47,21 +54,32 @@ pub fn staging_bf16(extent: OwnerExtent, geometry: ExpertGeometry, max_units: u3
         .context("BF16 Spark wave staging extent overflow")
 }
 
-/// Maximum units one staged Qwen4 MoE prefill wave merges on a Spark worker:
-/// `#844` merged waves when `buffered_units > 1` and the merged segment fits
-/// within the bound program's launch capacity (`compiled.min(QWEN4_MOE_LAUNCH_ROWS)`);
-/// otherwise per-slot copy-stream staging (`1`) across all `buffered_units` slots.
-pub fn qwen4_moe_wave_max_units(extent: OwnerExtent) -> u32 {
-    let launch_cap = extent.compiled.min(QWEN4_MOE_LAUNCH_ROWS);
+/// The routed program a merged `#844` prefill wave of this owner launches: the narrowest
+/// export covering both the merged rows and the owner's own unit program, so the slot's
+/// widest program serves every narrower one. `None` when the owner never merges (decode,
+/// one buffered unit) or no export covers the merged rows. Static in the owner extent:
+/// no live row count selects a program.
+pub fn qwen4_moe_merge_program_rows(extent: OwnerExtent) -> Option<u32> {
     match extent.owner {
-        cuteafd_core::ExecutionOwner::Prefill
-            if extent.buffered_units > 1
-                && extent.segment_rows().is_some_and(|rows| rows <= launch_cap) =>
-        {
-            cuteafd_core::spark_executions::MAX_MERGED_UNITS
-        }
-        _ => 1,
+        cuteafd_core::ExecutionOwner::Prefill if extent.buffered_units > 1 =>
+            qwen4_moe_covering_program(extent.segment_rows()?.max(extent.compiled)),
+        _ => None,
     }
+}
+
+/// The widest routed program one Qwen4 MoE Spark owner binds: its merged-wave program
+/// when it merges, else its own compiled unit program. Its slot scratch and BF16 route
+/// destination are sized here.
+pub fn qwen4_moe_slot_program_rows(extent: OwnerExtent) -> u32 {
+    qwen4_moe_merge_program_rows(extent).unwrap_or(extent.compiled)
+}
+
+/// Maximum units one staged Qwen4 MoE prefill wave merges on a Spark worker:
+/// `#844` merged waves when a routed export covers the merged segment
+/// ([`qwen4_moe_merge_program_rows`]); otherwise per-slot copy-stream staging (`1`)
+/// across all `buffered_units` slots.
+pub fn qwen4_moe_wave_max_units(extent: OwnerExtent) -> u32 {
+    if qwen4_moe_merge_program_rows(extent).is_some() { cuteafd_core::spark_executions::MAX_MERGED_UNITS } else { 1 }
 }
 
 /// Shared BF16 wave staging layout for one Qwen4 MoE Spark execution owner.
@@ -155,14 +173,20 @@ mod tests {
         assert_eq!(s2.plane_bytes, 2 * 2048 * 2048 * 2);
         assert_eq!(s2.pinned_per_unit, 2048 * 16);
 
-        // Single-source-of-truth Qwen4 MoE helper: merges ONLY when 2 * staging_rows <= compiled.min(4096).
+        // Single-source-of-truth Qwen4 MoE helper: merges when a routed export covers the
+        // merged rows (and the owner's own unit program).
         assert_eq!(qwen4_moe_wave_max_units(decode), 1);
+        assert_eq!(qwen4_moe_merge_program_rows(decode), None);
+        assert_eq!(qwen4_moe_slot_program_rows(decode), 64);
         assert_eq!(qwen4_moe_merged_io_bytes(decode, ExpertGeometry::QWEN4_MOE).unwrap(), 0);
         assert_eq!(qwen4_moe_wave_max_units(wave1), 1);
+        assert_eq!(qwen4_moe_slot_program_rows(wave1), 4096);
         assert_eq!(qwen4_moe_merged_io_bytes(wave1, ExpertGeometry::QWEN4_MOE).unwrap(), 0);
         assert_eq!(qwen4_moe_wave_max_units(wave2), cuteafd_core::spark_executions::MAX_MERGED_UNITS);
+        assert_eq!(qwen4_moe_merge_program_rows(wave2), Some(4096));
         assert_eq!(qwen4_moe_merged_io_bytes(wave2, ExpertGeometry::QWEN4_MOE).unwrap(), 2 * 4096 * 4096);
-        for (unit, waves) in [(2048u32, 4u8), (2752, 3), (4096, 2)] {
+        // #666: the normal Spark shapes merge two units on the covering export.
+        for (unit, waves, program) in [(2048u32, 4u8, 4096u32), (2752, 3, 8192), (4096, 2, 8192)] {
             let native = OwnerExtent {
                 owner: cuteafd_core::ExecutionOwner::Prefill,
                 capacity: unit,
@@ -170,13 +194,26 @@ mod tests {
                 staging_rows: unit,
                 buffered_units: waves,
             };
-            assert_eq!(qwen4_moe_wave_max_units(native), 1, "{waves}x{unit}");
-            assert_eq!(qwen4_moe_merged_io_bytes(native, ExpertGeometry::QWEN4_MOE).unwrap(), 0, "{waves}x{unit}");
+            assert_eq!(qwen4_moe_wave_max_units(native), cuteafd_core::spark_executions::MAX_MERGED_UNITS, "{waves}x{unit}");
+            assert_eq!(qwen4_moe_merge_program_rows(native), Some(program), "{waves}x{unit}");
+            assert_eq!(qwen4_moe_slot_program_rows(native), program, "{waves}x{unit}");
+            assert_eq!(qwen4_moe_merged_io_bytes(native, ExpertGeometry::QWEN4_MOE).unwrap(),
+                2 * 2 * u64::from(unit) * 4096, "{waves}x{unit}");
             let layout = qwen4_moe_wave_layout(native, ExpertGeometry::QWEN4_MOE).unwrap();
-            assert_eq!(layout.rows, unit);
+            assert_eq!(layout.rows, 2 * unit);
             assert_eq!(layout.plane_bytes, u64::from(waves) * u64::from(unit) * 4096);
             assert_eq!(layout.pinned_per_unit, u64::from(unit) * 16);
+            assert_eq!(layout.table_bytes, u64::from(2 * unit) * (16 + 8 * 8));
+            // A single buffered unit never merges and stays on its own program.
+            let single = OwnerExtent { buffered_units: 1, ..native };
+            assert_eq!((qwen4_moe_wave_max_units(single), qwen4_moe_slot_program_rows(single)), (1, unit));
         }
+        // Every export is covered exactly; nothing covers past the widest program.
+        for capacity in QWEN4_MOE_PROGRAM_ROWS {
+            assert_eq!(qwen4_moe_covering_program(capacity), Some(capacity));
+        }
+        assert_eq!(qwen4_moe_covering_program(5504), Some(8192));
+        assert_eq!(qwen4_moe_covering_program(8193), None);
     }
 
     #[test]

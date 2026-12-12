@@ -344,6 +344,20 @@ impl Fixture {
         Ok(())
     }
 
+    /// Make program `index` a row-independent stand-in for a combined-reply expert program:
+    /// pointer `out` row r becomes pointer `x` row r XOR the low bytes of pointer `ids` row r
+    /// (`topk` i32 routes a row), `row_bytes` per row, for the launch's first scalar of rows.
+    pub fn register_rowwise(&self, library: &NativeLibrary, index: u32, x: u32, ids: u32, out: u32,
+        row_bytes: u32, topk: u32) -> Result<()> {
+        // SAFETY: the fixture validates the index and pointer slots and copies these scalars.
+        let status = unsafe {
+            library.lib.get::<unsafe extern "C" fn(u32, u32, u32, u32, u32, u32) -> i32>(
+                b"fixture_register_rowwise")?(index, x, ids, out, row_bytes, topk)
+        };
+        anyhow::ensure!(status == 0, "fixture rejected row-wise program {index}");
+        Ok(())
+    }
+
     /// Start (or reset) capturing program launch arguments (pointers and scalars) on the fixture.
     pub fn record_program_launches(&self, library: &NativeLibrary) -> Result<()> {
         // SAFETY: fixture-only export resets a static launch ring.

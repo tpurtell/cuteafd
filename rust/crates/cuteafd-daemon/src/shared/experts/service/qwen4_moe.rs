@@ -14,8 +14,6 @@ use cuteafd_loader::placement::families::qwen4::moe_experts::{
 use cuteafd_transport::{ExpertProtocolV2DeviceResponseRef, ExpertProtocolV2ResponseRef, ExpertV2Dtype,
     EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN};
 
-/// Rows one linked Qwen4 MoE program launch accepts at most.
-pub(super) const LAUNCH_ROWS: usize = cuteafd_loader::serving_capacity::spark_waves::QWEN4_MOE_LAUNCH_ROWS as usize;
 // The worker and the arena reject any geometry outside this linked program.
 #[cfg(test)]
 const GEOMETRY: cuteafd_core::ExpertGeometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
@@ -23,8 +21,8 @@ const GEOMETRY: cuteafd_core::ExpertGeometry = cuteafd_core::ExpertGeometry::QWE
 const ROW_BYTES: usize = GEOMETRY.row_bytes() as usize;
 
 /// Maximum units one staged Qwen4 MoE prefill wave merges: `#844` merged waves
-/// when `buffered_units > 1` and the merged segment fits in the bound program
-/// capacity; otherwise per-slot copy-stream staging across all `buffered_units`.
+/// when `buffered_units > 1` and a routed export covers the merged segment;
+/// otherwise per-slot copy-stream staging across all `buffered_units`.
 pub(super) fn wave_max_units(extent: cuteafd_core::OwnerExtent) -> u32 {
     cuteafd_loader::serving_capacity::spark_waves::qwen4_moe_wave_max_units(extent)
 }
@@ -36,25 +34,40 @@ pub(super) fn wave_layout(extent: cuteafd_core::OwnerExtent, geometry: cuteafd_c
 }
 
 /// Contiguous device gather/scatter planes for merged multi-unit waves (`#844`),
-/// allocated only when a merged wave fits inside the bound program launch capacity.
+/// allocated only when a routed export covers the merged wave.
 pub(super) fn merged_io_bytes(extent: cuteafd_core::OwnerExtent, geometry: cuteafd_core::ExpertGeometry) -> Result<usize> {
     Ok(usize::try_from(cuteafd_loader::serving_capacity::spark_waves::qwen4_moe_merged_io_bytes(extent, geometry)?)?)
 }
 
-/// The program capacity one execution owner binds: its own compiled export, at most one
-/// launch. Each owner's capacity is static, so no live row count enters program selection
+/// The program capacity one execution owner's singleton units launch on: its own compiled
+/// export. Each owner's capacity is static, so no live row count enters program selection
 /// (decode and verify rows stay bitwise invariant), and `Decode(0)` sizes its scratch and
 /// routes at its own 64 rows rather than at the prefill owner's capacity.
 pub(super) fn owner_program_rows(extent: cuteafd_core::OwnerExtent) -> usize {
-    (extent.compiled as usize).min(LAUNCH_ROWS)
+    extent.compiled as usize
 }
 
-/// Every owner capacity of this worker, ascending: the capacities its one resident set binds.
+/// The program a merged `#844` wave of this owner launches on (#666: 8192 rows for two
+/// 4096- or 2752-row units), when it merges.
+pub(super) fn merge_program_rows(extent: cuteafd_core::OwnerExtent) -> Option<usize> {
+    cuteafd_loader::serving_capacity::spark_waves::qwen4_moe_merge_program_rows(extent).map(|rows| rows as usize)
+}
+
+/// The owner slot's widest bound program: its scratch and BF16 route destination serve
+/// the singleton program and the merged-wave program alike.
+pub(super) fn slot_program_rows(extent: cuteafd_core::OwnerExtent) -> usize {
+    cuteafd_loader::serving_capacity::spark_waves::qwen4_moe_slot_program_rows(extent) as usize
+}
+
+/// Every program capacity of this worker, ascending: each owner's singleton and merged-wave
+/// programs, the capacities its one resident set binds.
 fn owner_capacities(config: &NativeExpertServiceConfig) -> Result<Vec<usize>> {
     let executions = &config.model_admission.as_ref()
         .context("Spark capacities require typed execution admission")?.executions;
     executions.validate()?;
-    let capacities = executions.owners().map(owner_program_rows).collect::<std::collections::BTreeSet<_>>();
+    let capacities = executions.owners()
+        .flat_map(|extent| std::iter::once(owner_program_rows(extent)).chain(merge_program_rows(extent)))
+        .collect::<std::collections::BTreeSet<_>>();
     ensure!(!capacities.is_empty(), "Qwen4 MoE Spark rank admits no execution owner");
     Ok(capacities.into_iter().collect())
 }
@@ -83,7 +96,7 @@ fn rank_plan(sources: &ExpertSources, config: &NativeExpertServiceConfig) -> Res
 
 /// Device scratch, stream-ordered device I/O and pinned route staging of one owner
 /// without optional prefill wave-staging planes. `scratch` is the bound programs' scratch
-/// at the owner's own `program_rows`.
+/// at the owner slot's widest `program_rows` ([`slot_program_rows`]).
 fn owner_bytes(geometry: cuteafd_core::ExpertGeometry, capacity: usize, staging_rows: usize, scratch: usize, program_rows: usize)
     -> Result<(usize, usize, usize)> {
     let slot = SlotPlanes::received(scratch, program_rows)?.bytes()?;
@@ -139,7 +152,7 @@ pub(super) fn load<'a>(
         ResidentExperts::scratch_bytes(device, &plan, Registry::Linked, linked, rows)?)))
         .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
     let workspace = spark_execution_workspace(config, |capacity, _, staging_rows, extent| {
-        let rows = owner_program_rows(extent);
+        let rows = slot_program_rows(extent);
         owner_bytes_for_extent(plan.geometry(), capacity as usize, staging_rows as usize, extent,
             *scratch.get(&rows).context("Qwen4 MoE owner capacity is not bound")?, rows)
     })?;
@@ -317,6 +330,10 @@ pub(in crate::shared::experts) struct Worker<'w, 'a> {
     merged_hidden: Option<Allocation<'a>>,
     merged_output: Option<Allocation<'a>>,
     slot: ExpertSlot<'a>,
+    /// The singleton program (`owner_program_rows`) and the merged-wave program, when the
+    /// owner merges (`merge_program_rows`); the slot is bound at the wider.
+    unit_program: usize,
+    merge_program: Option<usize>,
     /// Device-resident BF16 rows staged off mapped RDMA frames or host fallback.
     hidden: Allocation<'a>,
     ids: Allocation<'a>,
@@ -351,7 +368,10 @@ impl<'w, 'a> Worker<'w, 'a> {
         extent: cuteafd_core::OwnerExtent, remaining: usize, executor_id: u64) -> Result<Self> {
         let capacity = extent.capacity as usize;
         let geometry = resident.geometry();
-        let slot = ExpertSlot::received(&[resident], owner_program_rows(extent))?;
+        let slot = ExpertSlot::received(&[resident], slot_program_rows(extent))?;
+        let (unit_program, merge_program) = (owner_program_rows(extent), merge_program_rows(extent));
+        ensure!(unit_program <= slot.capacity() && merge_program.is_none_or(|rows| rows == slot.capacity()),
+            "Qwen4 MoE owner programs exceed its slot");
         let (_, io, _) = owner_bytes(resident.geometry(), capacity, extent.staging_rows as usize, 0, slot.capacity())?;
         ensure!(slot.workspace_bytes().checked_add(io).is_some_and(|bytes| bytes <= remaining),
             "Qwen4 MoE owner workspace exceeds the device budget");
@@ -371,6 +391,8 @@ impl<'w, 'a> Worker<'w, 'a> {
             merged_hidden: None,
             merged_output: None,
             slot,
+            unit_program,
+            merge_program,
             hidden: plane(capacity * geometry.row_bytes() as usize, "qwen4moe/spark/hidden")?,
             ids: plane(capacity * geometry.topk as usize * size_of::<i32>(), "qwen4moe/spark/ids")?,
             weights: plane(capacity * geometry.topk as usize * size_of::<f32>(), "qwen4moe/spark/weights_f32")?,
@@ -405,6 +427,8 @@ impl<'w, 'a> Worker<'w, 'a> {
     /// `#844` multi-unit merging when `buffered_units > 1`) after `defer`.
     pub(super) fn prepare_waves(&mut self, extent: cuteafd_core::OwnerExtent) -> Result<()> {
         let row_bytes = self.resident.geometry().row_bytes() as usize;
+        ensure!(merge_program_rows(extent) == self.merge_program,
+            "Qwen4 MoE wave staging extent differs from the owner's bound programs");
         let layout = wave_layout(extent, self.resident.geometry())?;
         if layout.rows == 0 {
             return Ok(());
@@ -484,18 +508,20 @@ impl<'w, 'a> Worker<'w, 'a> {
 
     fn dispatch_waves(&mut self, arrival: Option<Arrival<'_, '_>>) -> Result<bool> {
         let Some(waves) = &mut self.waves else { return Ok(false); };
-        let (library, resident, layers, slot, stream) = (
+        let (library, resident, layers, slot, stream, unit_program, merge_program) = (
             self.library,
             self.resident,
             &self.layers,
             &mut self.slot,
             self.stream.raw,
+            self.unit_program,
+            self.merge_program,
         );
         let (merged_hidden, merged_output) = (
             self.merged_hidden.as_ref().map(|a| a.buffer),
             self.merged_output.as_ref().map(|a| a.buffer),
         );
-        let can_merge = merged_hidden.is_some() && merged_output.is_some();
+        let can_merge = merged_hidden.is_some() && merged_output.is_some() && merge_program.is_some();
         let mut launch = |wave: &Wave<'_>| -> Result<()> {
             let layer_id = *layers.get(wave.layer).context("staged Qwen4 MoE layer missing")?;
             let geometry = resident.geometry();
@@ -524,9 +550,11 @@ impl<'w, 'a> Worker<'w, 'a> {
                 }
                 let merged_x = CuteafdDeviceBuffer { bytes: total_bytes, ..hidden_buf };
                 let merged_y = CuteafdDeviceBuffer { bytes: total_bytes, ..output_buf };
+                let program = merge_program.context("Qwen4 MoE merged wave program missing")?;
+                ensure!(wave.rows <= program, "Qwen4 MoE merged wave exceeds its bound program");
                 // SAFETY: merged device planes, routes and resident weights outlive all member fences.
                 unsafe {
-                    slot.launch_received_rows(resident, layer_id, wave.rows, merged_x, ids, weights, merged_y, stream)?;
+                    slot.launch_received_rows(resident, program, layer_id, wave.rows, merged_x, ids, weights, merged_y, stream)?;
                 }
                 let mut offset = 0usize;
                 for unit in wave.members {
@@ -544,7 +572,7 @@ impl<'w, 'a> Worker<'w, 'a> {
                 // SAFETY: `wave.input` is the singleton's device-staged slice (never the
                 // mapped RDMA ring), awaited by `WaveStaging::flush` via `cuda_stream_wait_event`.
                 unsafe {
-                    slot.launch_received_rows(resident, layer_id, wave.rows, wave.input, ids, weights, wave.output, stream)?;
+                    slot.launch_received_rows(resident, unit_program, layer_id, wave.rows, wave.input, ids, weights, wave.output, stream)?;
                 }
             }
             Ok(())
@@ -656,7 +684,7 @@ impl<'w, 'a> Worker<'w, 'a> {
         // unit fence; the slot validates every extent before narrowing and launching.
         unsafe {
             self.routes.upload(stage, 0, routes, self.ids.buffer, self.weights.buffer, stream)?;
-            self.slot.launch_received(self.resident, request,
+            self.slot.launch_received(self.resident, self.unit_program, request,
                 x, CuteafdDeviceBuffer { bytes: routes * size_of::<i32>(), ..self.ids.buffer },
                 CuteafdDeviceBuffer { bytes: routes * size_of::<f32>(), ..self.weights.buffer }, output, stream)?;
             self.library.cuda_event_record(self.hidden_consumed.raw, stream)?;
@@ -733,8 +761,8 @@ mod tests {
 
     #[test]
     fn owner_workspace_charges_slot_planes_and_route_staging_once() -> Result<()> {
-        let (slot, io, pinned) = owner_bytes(GEOMETRY, 8192, 2752, 1 << 20, LAUNCH_ROWS)?;
-        assert_eq!(slot, (1 << 20) + LAUNCH_ROWS * 8 * 2);
+        let (slot, io, pinned) = owner_bytes(GEOMETRY, 8192, 2752, 1 << 20, 4096)?;
+        assert_eq!(slot, (1 << 20) + 4096 * 8 * 2);
         assert_eq!(io, 2 * 8192 * 2048 * 2 + 2 * 8192 * 8 * 4);
         assert_eq!(pinned, 2752 * 8 * 8);
         // The route destination is bounded by the wire route range, never the owner rows.
@@ -800,8 +828,8 @@ mod tests {
         assert_eq!(l1.rows, 4096);
         assert_eq!(l1.plane_bytes, (4096 * ROW_BYTES) as u64);
         assert_eq!(merged_io_bytes(wave1, GEOMETRY)?, 0);
-        let (_, base_io1, base_pin1) = owner_bytes(GEOMETRY, 4096, 4096, 1 << 20, LAUNCH_ROWS)?;
-        let (_, full_io1, full_pin1) = owner_bytes_for_extent(GEOMETRY, 4096, 4096, wave1, 1 << 20, LAUNCH_ROWS)?;
+        let (_, base_io1, base_pin1) = owner_bytes(GEOMETRY, 4096, 4096, 1 << 20, 4096)?;
+        let (_, full_io1, full_pin1) = owner_bytes_for_extent(GEOMETRY, 4096, 4096, wave1, 1 << 20, 4096)?;
         assert_eq!(full_io1 - base_io1, (l1.plane_bytes + l1.table_bytes) as usize);
         assert_eq!(full_pin1 - base_pin1, l1.pinned_per_unit as usize);
 
@@ -817,17 +845,17 @@ mod tests {
         assert_eq!(l2.rows, 4096);
         assert_eq!(l2.plane_bytes, (2 * 2048 * ROW_BYTES) as u64);
         assert_eq!(merged_io_bytes(wave2, GEOMETRY)?, 2 * 4096 * ROW_BYTES);
-        let (_, base_io2, base_pin2) = owner_bytes(GEOMETRY, 4096, 2048, 1 << 20, LAUNCH_ROWS)?;
-        let (_, full_io2, full_pin2) = owner_bytes_for_extent(GEOMETRY, 4096, 2048, wave2, 1 << 20, LAUNCH_ROWS)?;
+        let (_, base_io2, base_pin2) = owner_bytes(GEOMETRY, 4096, 2048, 1 << 20, 4096)?;
+        let (_, full_io2, full_pin2) = owner_bytes_for_extent(GEOMETRY, 4096, 2048, wave2, 1 << 20, 4096)?;
         assert_eq!(
             full_io2 - base_io2,
             (l2.plane_bytes + l2.table_bytes) as usize + 2 * 4096 * ROW_BYTES
         );
         assert_eq!(full_pin2 - base_pin2, l2.pinned_per_unit as usize);
 
-        // Native 4x2048, 3x2752, and 2x4096 extents stage all buffered waves on copy_stream
-        // without over-launching past the bound program capacity.
-        for (unit, waves) in [(2048u32, 4u8), (2752, 3), (4096, 2)] {
+        // #666: native 4x2048, 3x2752 and 2x4096 extents merge two units on the covering
+        // export (4096, 8192, 8192). The slot binds that program; singletons keep their own.
+        for (unit, waves, program) in [(2048u32, 4u8, 4096usize), (2752, 3, 8192), (4096, 2, 8192)] {
             let native = OwnerExtent {
                 owner: ExecutionOwner::Prefill,
                 capacity: unit,
@@ -835,15 +863,24 @@ mod tests {
                 staging_rows: unit,
                 buffered_units: waves,
             };
-            assert_eq!(wave_max_units(native), 1);
-            assert_eq!(merged_io_bytes(native, GEOMETRY)?, 0);
+            assert_eq!(wave_max_units(native), cuteafd_core::spark_executions::MAX_MERGED_UNITS);
+            assert_eq!((owner_program_rows(native), merge_program_rows(native), slot_program_rows(native)),
+                (unit as usize, Some(program), program));
+            let merged = 2 * unit as usize;
+            assert_eq!(merged_io_bytes(native, GEOMETRY)?, 2 * merged * ROW_BYTES);
             let layout = wave_layout(native, GEOMETRY)?;
-            assert_eq!(layout.rows, unit);
+            assert_eq!(layout.rows as usize, merged);
             assert_eq!(layout.plane_bytes, u64::from(waves) * u64::from(unit) * ROW_BYTES as u64);
-            let (_, base_io, base_pin) = owner_bytes(GEOMETRY, unit as usize, unit as usize, 1 << 20, unit as usize)?;
-            let (_, full_io, full_pin) = owner_bytes_for_extent(GEOMETRY, unit as usize, unit as usize, native, 1 << 20, unit as usize)?;
-            assert_eq!(full_io - base_io, (layout.plane_bytes + layout.table_bytes) as usize);
+            // The slot is charged at the merged program: scratch plus the BF16 route destination.
+            let (slot, base_io, base_pin) = owner_bytes(GEOMETRY, unit as usize, unit as usize, 1 << 20, program)?;
+            assert_eq!(slot, (1 << 20) + program * 8 * 2);
+            let (full_slot, full_io, full_pin) = owner_bytes_for_extent(GEOMETRY, unit as usize, unit as usize, native, 1 << 20, program)?;
+            assert_eq!(full_slot, slot);
+            assert_eq!(full_io - base_io, (layout.plane_bytes + layout.table_bytes) as usize + 2 * merged * ROW_BYTES);
             assert_eq!(full_pin - base_pin, layout.pinned_per_unit as usize);
+            // One buffered unit never merges and binds only its own program.
+            let single = OwnerExtent { buffered_units: 1, ..native };
+            assert_eq!((merge_program_rows(single), slot_program_rows(single)), (None, unit as usize));
         }
         Ok(())
     }
@@ -881,6 +918,164 @@ mod tests {
         assert!(backend.contains("Self::Qwen4Moe(execution) => execution.flush_staged()"));
         assert!(backend.contains("Self::Qwen4Moe(execution) => execution.has_staged()"));
         assert!(backend.contains("Self::Qwen4Moe(execution) => execution.cancel_staged(input_address)"));
+    }
+
+    /// #666: a merged wave (gather into the merged plane, one launch on the merged program,
+    /// scatter into each member's reply) writes byte-for-byte the replies the same units get
+    /// as singleton launches on the owner's own program. The fixture program is row-independent
+    /// (each reply row is its own input row XOR its own route ids), so any misplaced input row,
+    /// route row or reply row changes the bytes.
+    #[test]
+    fn merged_wave_replies_equal_singleton_launches_byte_for_byte() -> Result<()> {
+        const CHILD: &str = "CUTEAFD_TEST_QWEN4_MOE_SERVICE_MERGED_BYTES";
+        if std::env::var_os(CHILD).is_none() {
+            let test_name = format!(
+                "{}::merged_wave_replies_equal_singleton_launches_byte_for_byte",
+                module_path!().split_once("::").expect("crate-qualified module path").1
+            );
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()?;
+            ensure!(output.status.success(), "Qwen4 MoE merged-bytes child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return Ok(());
+        }
+
+        use crate::shared::memory::HostAllocation;
+        use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_transport::{
+            expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request,
+            ExpertProtocolV2RequestView, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor,
+            ExpertV2SourceKind, ProtocolV2RequestDevicePayload,
+        };
+
+        cuteafd_core::set_expert_geometry(ExpertGeometry::QWEN4_MOE)
+            .map_err(|prev| anyhow::anyhow!("Qwen4 MoE merged-bytes test requires clean geometry, found {prev:?}"))?;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        library.cuda_set_device(0)?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+
+        // The owner's 64-row unit program and a 128-row merged-wave program of the same slice.
+        let unit: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../cuteafd-ffi/tests/fixtures/qwen4moe_sm120_r64_u1_n205.json"
+        ))?;
+        let mut rank = unit["geometry"]["rank_geometry"].clone();
+        rank["max_rows"] = 128.into();
+        let merged_scratch = 2 * unit["scratch_bytes_at_capacity"]["scratch"].as_u64().context("unit scratch")?;
+        rank["scratch_regions"] = serde_json::json!({"main": [0, merged_scratch]});
+        let merged = cuteafd_ffi::qwen4_moe::Declaration::from_receipt(120, &rank, &"a1".repeat(32), &"b2".repeat(32),
+            merged_scratch)?.record();
+        let records = [unit.clone(), merged];
+        fixture.register_programs(&library, &records)?;
+        const READY_MAGIC: u32 = 0x1666;
+        for index in 0..2 {
+            fixture.register_reply(&library, index, READY_MAGIC, b'M')?;
+            // x = pointer 0, ids = pointer 1, out = pointer 10 (`cuteafd_ffi::qwen4_moe::Operands`).
+            fixture.register_rowwise(&library, index, 0, 1, 10, ROW_BYTES as u32, GEOMETRY.topk)?;
+        }
+        let manifest_dir = tempfile::tempdir()?;
+        let manifest_path = manifest_dir.path().join("PROGRAMS.json");
+        std::fs::write(&manifest_path, serde_json::to_vec(&serde_json::json!({"programs": records}))?)?;
+        let programs = library.programs()?.with_manifest(&manifest_path)?;
+        let device = Device { library: &library, id: 0 };
+        let resident = ResidentExperts::test_resident_layer(device, &programs, 0, &[64, 128], 1, 205)?;
+        let executor_id = 0x66u64;
+
+        // Unit rows below the owner's 64: two members (40 + 64 rows) fill one merged 104-row wave.
+        let units = [(601u64, 40u32), (602, 64)];
+        let build = |request_id: u64, rows: u32| -> Result<(HostAllocation<'_>, HostAllocation<'_>)> {
+            let mut hidden: Vec<u8> = (0..rows as usize * ROW_BYTES)
+                .map(|byte| (byte as u64).wrapping_mul(2654435761).wrapping_add(request_id * 977) as u8).collect();
+            hidden[..4].copy_from_slice(&READY_MAGIC.to_le_bytes());
+            let mut owned = ExpertProtocolV2Request::new(request_id, 1, 0, ExpertGeometry::QWEN4_MOE.hidden,
+                ExpertV2Dtype::Bf16,
+                (0..rows).map(|row| ExpertProtocolV2RowDescriptor { row_id: u64::from(row),
+                    source_kind: ExpertV2SourceKind::Prefill, source_request_id: request_id,
+                    token_position: u64::from(row), route_offset: row * 8, route_count: 8 }).collect(),
+                (0..rows as usize * 8).map(|route| ExpertProtocolV2RouteEntry { row_index: (route / 8) as u32,
+                    expert_id: ((route * 37 + request_id as usize * 11) % 256) as u32, gate_weight: 0.125 }).collect(),
+                hidden)?;
+            owned.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+            let encoded = owned.encode()?;
+            let mut frame = HostAllocation::new(&library, encoded.len(), crate::shared::memory::TEST)?;
+            frame.bytes_mut().copy_from_slice(&encoded);
+            let reply = HostAllocation::new(&library, EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN + rows as usize * ROW_BYTES,
+                crate::shared::memory::TEST)?;
+            Ok((frame, reply))
+        };
+        let mapped = |frame: &HostAllocation<'_>, reply: &HostAllocation<'_>| -> Result<ProtocolV2RequestDevicePayload> {
+            let view = ExpertProtocolV2RequestView::parse(frame.bytes())?;
+            let frame_alias = library.cuda_host_buffer_device_alias(frame.buffer)?;
+            Ok(ProtocolV2RequestDevicePayload {
+                hidden_payload: CuteafdDeviceBuffer { ptr: view.hidden_payload().as_ptr().cast_mut().cast(),
+                    bytes: view.hidden_payload().len(), ..frame_alias },
+                execution_lane: 0,
+                response_slot: Some(library.cuda_host_buffer_device_alias(reply.buffer)?),
+            })
+        };
+        let mut exchange = HostExpertExchange::new(64)?;
+        // Runs both units through one owner and returns each reply's BF16 rows and the launches.
+        let mut run = |extent: OwnerExtent| -> Result<(Vec<Vec<u8>>, Vec<(u32, u64)>, u64)> {
+            let built = units.iter().map(|&(id, rows)| build(id, rows)).collect::<Result<Vec<_>>>()?;
+            let mut worker = Worker::with_executor_id(&library, &resident, extent, 1 << 28, executor_id)?;
+            worker.defer(extent.buffered_units as usize, extent.staging_rows as usize, ExecutionOwner::Prefill)?;
+            worker.prepare_waves(extent)?;
+            worker.bind_layer(0)?;
+            fixture.record_program_launches(&library)?;
+            for ((frame, reply), &(id, rows)) in built.iter().zip(&units) {
+                let request = BackboneRequest::parse(frame.bytes(), 64)?;
+                // SAFETY: frames and replies outlive every launch and the synchronize below.
+                unsafe {
+                    worker.execute_mapped_payload(&request, executor_id, &mut exchange, mapped(frame, reply)?)?
+                        .context("staged request rejected")?;
+                }
+                if extent.buffered_units == 1 {
+                    worker.synchronize()?;
+                    assert_eq!(worker.pending.pop()?.context("singleton completion")?.0, (id, 0, rows, executor_id));
+                }
+            }
+            worker.flush_staged()?;
+            worker.synchronize()?;
+            while let Some(_) = worker.pending.pop()? {}
+            let launches = fixture.program_launches(&library)?.into_iter()
+                .map(|launch| (launch.index, launch.scalars[0])).collect();
+            let merged = worker.waves.as_ref().context("prefill owner stages its units")?.merged;
+            let replies = built.iter().zip(&units).map(|((_, reply), &(_, rows))| reply.bytes()
+                [EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN..][..rows as usize * ROW_BYTES].to_vec()).collect();
+            Ok((replies, launches, merged))
+        };
+
+        let merging = OwnerExtent { owner: ExecutionOwner::Prefill, capacity: 64, compiled: 64, staging_rows: 64,
+            buffered_units: 2 };
+        assert_eq!((owner_program_rows(merging), merge_program_rows(merging), slot_program_rows(merging)),
+            (64, Some(128), 128));
+        let (merged_replies, merged_launches, merged_waves) = run(merging)?;
+        // One launch on the 128-row program (index 1) over both members' 104 rows.
+        assert_eq!((merged_waves, merged_launches), (1, vec![(1, 104)]));
+
+        let singleton = OwnerExtent { buffered_units: 1, ..merging };
+        assert_eq!(merge_program_rows(singleton), None);
+        let (single_replies, single_launches, single_waves) = run(singleton)?;
+        // Two launches on the owner's own 64-row program (index 0).
+        assert_eq!((single_waves, single_launches), (0, vec![(0, 40), (0, 64)]));
+
+        for (((merged, single), (frame, _)), &(id, rows)) in merged_replies.iter().zip(&single_replies)
+            .zip(units.iter().map(|&(id, rows)| build(id, rows)).collect::<Result<Vec<_>>>()?.iter()).zip(&units) {
+            assert!(merged == single, "request {id}: merged reply bytes differ from the singleton launch");
+            // And both are the row-independent function of the request's own rows and routes.
+            let view = ExpertProtocolV2RequestView::parse(frame.bytes())?;
+            let hidden = view.hidden_payload();
+            let expected: Vec<u8> = (0..rows as usize * ROW_BYTES).map(|byte| {
+                let (row, column) = (byte / ROW_BYTES, byte % ROW_BYTES);
+                hidden[byte] ^ (((row * 8 + column % 8) * 37 + id as usize * 11) % 256) as u8
+            }).collect();
+            assert!(*merged == expected, "request {id}: reply is not its own rows and routes");
+        }
+        Ok(())
     }
 
     #[test]
@@ -935,7 +1130,7 @@ mod tests {
         let programs = library.programs()?.with_manifest(&manifest_path)?;
 
         let device = Device { library: &library, id: 0 };
-        let resident = ResidentExperts::test_resident_layer(device, &programs, 0, 64, 1, 205)?;
+        let resident = ResidentExperts::test_resident_layer(device, &programs, 0, &[64], 1, 205)?;
         let extent = OwnerExtent {
             owner: ExecutionOwner::Prefill,
             capacity: 64,
@@ -1010,7 +1205,7 @@ mod tests {
         {
             let mut worker = Worker::with_executor_id(&library, &resident, extent, 1 << 28, executor_id)?;
             // The retained slot is the owner's admitted slot (no result plane on a receiving slot).
-            let rows = owner_program_rows(extent);
+            let rows = slot_program_rows(extent);
             assert_eq!(worker.slot.workspace_bytes(),
                 owner_bytes(GEOMETRY, extent.capacity as usize, extent.staging_rows as usize, resident.bound_scratch(rows)?, rows)?.0);
             worker.defer(2, 64, ExecutionOwner::Prefill)?;

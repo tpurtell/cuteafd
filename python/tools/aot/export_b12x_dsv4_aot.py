@@ -3206,7 +3206,9 @@ def kimi_pmul_k2_shared_programs():
     return items
 
 
-QWEN4MOE_ROUTED_CAPACITIES = (64, 128, 2048, 2752, 4096)
+# 8192 is the merged Spark prefill wave (#666): two 4096-row units, or two 2752-row units,
+# launched once so each expert's weights stream once per pair.
+QWEN4MOE_ROUTED_CAPACITIES = (64, 128, 2048, 2752, 4096, 8192)
 
 
 def qwen4moe_work(geometries, capability):

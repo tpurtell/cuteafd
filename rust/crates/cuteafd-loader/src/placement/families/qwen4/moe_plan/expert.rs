@@ -11,15 +11,15 @@ use std::{
     path::Path,
 };
 
-/// Widened 52-program union physical role inventory (`1` + `{64,128,2048,2752,4096} x 10` + `8192`).
-pub(crate) const WIDENED_ROLE_PROGRAMS: usize = 52;
+/// Widened 61-program union physical role inventory (`1` + `{64,128,2048,2752,4096,8192} x 10`).
+pub(crate) const WIDENED_ROLE_PROGRAMS: usize = 61;
 
 pub(crate) const KIT_SCHEMA_V3: &str = "qwen4moe.program-kit.v3";
 pub(crate) const ROLE_RECEIPT_SCHEMA_V3: &str = "qwen4moe.union-role-receipt.v3";
 
-/// Exact 52 widened `(max_rows, units_per_expert, owned_units)` geometries required per SM role:
-/// 1 single-row full-unit geometry + 5 capacities (64, 128, 2048, 2752, 4096) x 10 world-1..8 slices
-/// + 1 8192-row tp6 tail geometry.
+/// Exact 61 widened `(max_rows, units_per_expert, owned_units)` geometries required per SM role:
+/// 1 single-row full-unit geometry + 6 capacities (64, 128, 2048, 2752, 4096, 8192) x 10 world-1..8
+/// slices. 8192 is the merged two-unit Spark prefill wave (#666).
 pub(crate) const WIDENED_GEOMETRIES: [(usize, usize, usize); WIDENED_ROLE_PROGRAMS] = [
     (1, 4, 1024),
     (64, 1, 128),
@@ -72,7 +72,16 @@ pub(crate) const WIDENED_GEOMETRIES: [(usize, usize, usize); WIDENED_ROLE_PROGRA
     (4096, 1, 256),
     (4096, 2, 512),
     (4096, 4, 1024),
+    (8192, 1, 128),
+    (8192, 1, 146),
+    (8192, 1, 147),
+    (8192, 1, 170),
     (8192, 1, 171),
+    (8192, 1, 204),
+    (8192, 1, 205),
+    (8192, 1, 256),
+    (8192, 2, 512),
+    (8192, 4, 1024),
 ];
 
 /// Cryptographic identity of one verified Qwen4 MoE physical role (coordinator or Spark).
@@ -414,9 +423,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn widened_geometries_cover_52_multiwave_program_inventory() {
-        assert_eq!(WIDENED_ROLE_PROGRAMS, 52);
-        for rows in [64usize, 128, 2048, 2752, 4096] {
+    fn widened_geometries_cover_61_multiwave_program_inventory() {
+        assert_eq!(WIDENED_ROLE_PROGRAMS, 61);
+        for rows in [64usize, 128, 2048, 2752, 4096, 8192] {
             assert_eq!(WIDENED_GEOMETRIES.iter().filter(|&&(r, _, _)| r == rows).count(), 10);
         }
     }

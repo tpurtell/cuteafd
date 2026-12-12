@@ -122,6 +122,10 @@ struct fixture_program_info {
 enum { FIXTURE_PROGRAM_CAPACITY = 16384 };
 static struct fixture_program_info draft_programs[FIXTURE_PROGRAM_CAPACITY];
 static struct { uint32_t ready; char event; } program_replies[FIXTURE_PROGRAM_CAPACITY];
+/* Optional row-independent stand-in for a combined-reply expert program: each output row is
+ * its own input row XOR the low bytes of its own route ids, so merged and singleton launches
+ * agree byte for byte exactly when every row reaches its own input, routes and reply. */
+static struct { uint32_t x, ids, out, row_bytes, topk; } program_rowwise[FIXTURE_PROGRAM_CAPACITY];
 static uint32_t draft_program_count;
 /* Off unless a test records loads: then each loaded index is kept. Nothing else changes. */
 static int record_program_loads;
@@ -168,6 +172,7 @@ int fixture_register_program(uint32_t index, const char *name, uint32_t pointers
     struct fixture_program_info *info = &draft_programs[index];
     memset(info, 0, sizeof(*info));
     memset(&program_replies[index], 0, sizeof(program_replies[index]));
+    memset(&program_rowwise[index], 0, sizeof(program_rowwise[index]));
     program_load_fail_status[index] = 0;
     program_load_fail_device[index] = -1;
     memcpy(info->name, name, strlen(name));
@@ -205,6 +210,14 @@ int fixture_register_reply(uint32_t index, uint32_t ready, char dispatch_event) 
     program_replies[index].event = dispatch_event;
     return 0;
 }
+int fixture_register_rowwise(uint32_t index, uint32_t x, uint32_t ids, uint32_t out,
+                             uint32_t row_bytes, uint32_t topk) {
+    if (index >= draft_program_count || !row_bytes || !topk || x >= draft_programs[index].pointers
+            || ids >= draft_programs[index].pointers || out >= draft_programs[index].pointers) return 1;
+    program_rowwise[index].x = x; program_rowwise[index].ids = ids; program_rowwise[index].out = out;
+    program_rowwise[index].row_bytes = row_bytes; program_rowwise[index].topk = topk;
+    return 0;
+}
 int cuteafd_dsv4_program_launch(uint32_t index, void **ptrs, const uint64_t *scalars, void *stream) {
     (void)stream;
     if (index >= draft_program_count || !program_replies[index].ready || !ptrs || !ptrs[0]
@@ -221,6 +234,16 @@ int cuteafd_dsv4_program_launch(uint32_t index, void **ptrs, const uint64_t *sca
         rec->nscalars = ns;
         for (uint32_t i = 0; i < np; ++i) rec->ptrs[i] = (uint64_t)(uintptr_t)ptrs[i];
         for (uint32_t i = 0; i < ns; ++i) rec->scalars[i] = scalars[i];
+    }
+    if (program_rowwise[index].row_bytes) {
+        const uint8_t *x = ptrs[program_rowwise[index].x];
+        const int32_t *ids = ptrs[program_rowwise[index].ids];
+        uint8_t *out = ptrs[program_rowwise[index].out];
+        uint64_t rows = scalars[0], width = program_rowwise[index].row_bytes, topk = program_rowwise[index].topk;
+        if (!x || !ids || !out) return 1;
+        for (uint64_t row = 0; row < rows; ++row)
+            for (uint64_t byte = 0; byte < width; ++byte)
+                out[row * width + byte] = x[row * width + byte] ^ (uint8_t)ids[row * topk + byte % topk];
     }
     event(program_replies[index].event);
     return 0;

@@ -860,8 +860,26 @@ struct RankExperts {
 struct RankSlotPlan<'a> {
     label: &'static str,
     rows: usize,
+    /// The slot's widest bound routed program: `rows`, or a Spark prefill owner's merged-wave
+    /// program (#666, `spark_waves::qwen4_moe_slot_program_rows`). Scratch and the BF16 route
+    /// destination are charged here; device I/O planes stay at `rows`.
+    program_rows: usize,
     lifetime: Lifetime,
     arenas: &'a [ExpertArena],
+}
+
+/// The Spark worker owner one remote slot plans (`SparkExecutions::owners`): `Decode(0)` at
+/// its own rows, every other slot the prefill owner with its buffered waves.
+fn spark_slot_extent(label: &str, rows: usize, shape: &Shape) -> Result<cuteafd_core::OwnerExtent> {
+    let rows = u32::try_from(rows)?;
+    let decode = label == "decode";
+    Ok(cuteafd_core::OwnerExtent {
+        owner: if decode { cuteafd_core::ExecutionOwner::Decode(0) } else { cuteafd_core::ExecutionOwner::Prefill },
+        capacity: rows,
+        compiled: rows,
+        staging_rows: rows,
+        buffered_units: if decode { 1 } else { u8::try_from(shape.prefill_waves)? },
+    })
 }
 
 impl RankExperts {
@@ -875,7 +893,7 @@ impl RankExperts {
     // across all topologies (1-RTX, 2-RTX, onboarded Spark, MTP; `hybrid.rs:304-305`,
     // `rtx/qwen4_moe.rs:32`). Spark ranks create separate decode and prefill workers
     // matching `shape.slots()` (`service/local.rs:474-490`, `service/qwen4_moe.rs:256`).
-    fn slot_plans(&self, shape: &Shape) -> Vec<RankSlotPlan<'_>> {
+    fn slot_plans(&self, shape: &Shape) -> Result<Vec<RankSlotPlan<'_>>> {
         if !self.remote {
             let rows = shape.prefill_rows.max(shape.decode_rows);
             let mut out = Vec::new();
@@ -883,6 +901,7 @@ impl RankExperts {
                 out.push(RankSlotPlan {
                     label: "serial",
                     rows,
+                    program_rows: rows,
                     lifetime: Lifetime::RESIDENT,
                     arenas: &self.arenas[..1],
                 });
@@ -892,17 +911,21 @@ impl RankExperts {
                 out.push(RankSlotPlan {
                     label: "mtp.serial",
                     rows,
+                    program_rows: rows,
                     lifetime: DRAFT,
                     arenas: &self.arenas[start..],
                 });
             }
-            return out;
+            return Ok(out);
         }
         let lifetime = if self.has_target { Lifetime::TARGET } else { DRAFT };
         shape
             .slots()
             .into_iter()
-            .map(|(label, rows)| RankSlotPlan { label, rows, lifetime, arenas: &self.arenas })
+            .map(|(label, rows)| {
+                let program_rows = spark_waves::qwen4_moe_slot_program_rows(spark_slot_extent(label, rows, shape)?) as usize;
+                Ok(RankSlotPlan { label, rows, program_rows, lifetime, arenas: &self.arenas })
+            })
             .collect()
     }
 }
@@ -1472,16 +1495,21 @@ impl<'a> QwenMoe<'a> {
     /// Refuse a solved prefix whose routed program capacity is not installed.
     fn missing_programs(&self, prefix: usize) -> Result<()> {
         for rank in self.rank_experts(prefix)? {
-            for slot in rank.slot_plans(self.shape) {
-                match SlotWorkspace::for_arenas(&self.expert.offline, slot.arenas, rank.arch, slot.rows) {
-                    Ok(_) => {}
-                    Err(e @ ProgramError::Missing { .. }) => return Err(Refusal::MissingExport {
-                        export: format!("qwen4moe:fp8 routed sm{} r{}", rank.arch, slot.rows),
-                        geometry: format!("{:?} {}", rank.location, slot.label),
-                        context: self.context.maximum,
-                        detail: e.to_string(),
-                    }.into()),
-                    Err(e) => return Err(e.into()),
+            for slot in rank.slot_plans(self.shape)? {
+                // A merging Spark prefill slot binds its unit program and its merged-wave program.
+                let mut programs = vec![slot.rows];
+                if slot.program_rows != slot.rows { programs.push(slot.program_rows); }
+                for rows in programs {
+                    match SlotWorkspace::for_arenas(&self.expert.offline, slot.arenas, rank.arch, rows) {
+                        Ok(_) => {}
+                        Err(e @ ProgramError::Missing { .. }) => return Err(Refusal::MissingExport {
+                            export: format!("qwen4moe:fp8 routed sm{} r{}", rank.arch, rows),
+                            geometry: format!("{:?} {}", rank.location, slot.label),
+                            context: self.context.maximum,
+                            detail: e.to_string(),
+                        }.into()),
+                        Err(e) => return Err(e.into()),
+                    }
                 }
             }
         }
@@ -1820,12 +1848,15 @@ impl<'a> QwenMoe<'a> {
                     }
                 }
 
-                for plan_slot in rank.slot_plans(s) {
+                for plan_slot in rank.slot_plans(s)? {
                     let life = plan_slot.lifetime;
                     let rows = plan_slot.rows;
                     let slot_id = rank.slot_id(plan_slot.label);
-                    plan_slot.arenas[0].add_wire_route_owner(&mut c, &slot_id, rows, life, act.clone())?;
-                    match SlotWorkspace::for_arenas(&self.expert.offline, plan_slot.arenas, rank.arch, rows) {
+                    // Scratch and the BF16 route destination at the slot's widest bound program
+                    // (a Spark prefill owner's merged-wave program, #666).
+                    let program_rows = plan_slot.program_rows;
+                    plan_slot.arenas[0].add_wire_route_owner(&mut c, &slot_id, program_rows, life, act.clone())?;
+                    match SlotWorkspace::for_arenas(&self.expert.offline, plan_slot.arenas, rank.arch, program_rows) {
                         Ok(slot) => slot.add_to_contract(&mut c, &slot_id, life, act.clone()),
                         // Output extent is fixed by the ABI even when the compiled scratch is
                         // unavailable (`solve` then refuses with `MissingExport`); a receiving
@@ -1846,22 +1877,8 @@ impl<'a> QwenMoe<'a> {
                     // staging (`service/qwen4_moe.rs::owner_bytes_for_extent`).
                     if rank.remote {
                         let (io_hidden, io_output, io_routes, base_route_staging) = spark_slot_io_bytes(cfg, rows)?;
-                        let buffered_units = if plan_slot.label == "decode" {
-                            1u8
-                        } else {
-                            u8::try_from(s.prefill_waves)?
-                        };
-                        let extent = cuteafd_core::OwnerExtent {
-                            owner: if plan_slot.label == "decode" {
-                                cuteafd_core::ExecutionOwner::Decode(0)
-                            } else {
-                                cuteafd_core::ExecutionOwner::Prefill
-                            },
-                            capacity: u32::try_from(rows)?,
-                            compiled: u32::try_from(rows)?,
-                            staging_rows: u32::try_from(rows)?,
-                            buffered_units,
-                        };
+                        let extent = spark_slot_extent(plan_slot.label, rows, s)?;
+                        let buffered_units = extent.buffered_units;
                         let geometry = plan_slot.arenas[0].geometry();
                         let wave = spark_waves::qwen4_moe_wave_layout(extent, geometry)?;
                         let wave_staging_io = wave
@@ -2941,7 +2958,9 @@ pub(crate) mod fixture {
                 (4096, 1) => 164_409_296,
                 (4096, 2) => 185_511_888,
                 (4096, 4) => 227_717_072,
-                (8192, 1) => 328_818_592,
+                (8192, 1) => 328_814_544,
+                (8192, 2) => 371_019_728,
+                (8192, 4) => 455_430_096,
                 _ => unreachable!(),
             };
             let receipt_sha = format!("{:x}", Sha256::digest(format!("union-v9-receipt:sm{sm}:r{rows}:u{units}:n{owned}")));
@@ -3499,7 +3518,7 @@ pub(crate) mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("qwen4moe.program-kit.v2"), "unexpected error: {msg}");
         assert!(msg.contains(expert::KIT_SCHEMA_V3), "unexpected error: {msg}");
-        assert!(msg.contains("52-program"), "unexpected error: {msg}");
+        assert!(msg.contains("61-program"), "unexpected error: {msg}");
         Ok(())
     }
 
@@ -4297,13 +4316,13 @@ pub(crate) mod tests {
         let solved = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.admit()?;
         let ranks = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.rank_experts(0)?;
         for rank in ranks.iter().filter(|rank| rank.remote) {
-            for plan in rank.slot_plans(&s) {
+            for plan in rank.slot_plans(&s)? {
                 let id = rank.slot_id(plan.label);
                 let charged = solved.facts.allocations.iter().filter(|a| a.id.starts_with(&format!("qwen4moe:fp8.{id}.")))
                     .map(|a| (a.id.rsplit('.').next().unwrap().to_owned(), a.bytes)).collect::<BTreeMap<_, _>>();
-                let slot = SlotWorkspace::for_arenas(&expert.offline, plan.arenas, rank.arch, plan.rows)?;
+                let slot = SlotWorkspace::for_arenas(&expert.offline, plan.arenas, rank.arch, plan.program_rows)?;
                 assert_eq!(slot.output_bytes, 0);
-                let wire = super::super::moe_experts::mount::wire_route_bytes(plan.rows)? as u64;
+                let wire = super::super::moe_experts::mount::wire_route_bytes(plan.program_rows)? as u64;
                 assert_eq!(charged, BTreeMap::from([("scratch".to_owned(), slot.scratch_bytes),
                     ("wire_routes_bf16".to_owned(), wire)]), "{id}");
             }
@@ -4706,6 +4725,17 @@ pub(crate) mod tests {
                 buffered_units: waves as u8 };
             let layout = spark_waves::qwen4_moe_wave_layout(extent, cuteafd_core::ExpertGeometry::QWEN4_MOE)?;
             assert_eq!(find("qwen4moe.spark.rank0.prefill.io-wave-staging"), Some(layout.plane_bytes + layout.table_bytes));
+            // #666: two units merge on the covering export; the slot's scratch and BF16 route
+            // destination are charged at that program and the gather/scatter planes at the pair.
+            let (program, merged) = match waves { 1 => (4096usize, 0u64), _ => (if unit_rows == 2048 { 4096 } else { 8192 },
+                2 * 2 * unit_rows as u64 * cfg.hidden as u64 * 2) };
+            assert_eq!(spark_waves::qwen4_moe_slot_program_rows(extent) as usize, program);
+            assert_eq!(find("qwen4moe.spark.rank0.prefill.io-merged"), (merged > 0).then_some(merged));
+            let scratch = solved.facts.allocations.iter()
+                .find(|a| a.id == "qwen4moe:fp8.spark.rank0.prefill.scratch").map(|a| a.bytes);
+            assert_eq!(scratch, Some(if program == 8192 { 328_814_544 } else { 164_409_296 }), "{waves}x{unit_rows}");
+            assert_eq!(solved.facts.allocations.iter().find(|a| a.id == "qwen4moe:fp8.spark.rank0.prefill.wire_routes_bf16")
+                .map(|a| a.bytes), Some(super::super::moe_experts::mount::wire_route_bytes(program)? as u64));
             assert_eq!(find("qwen4moe.spark.rank0.prefill.route-staging"),
                 Some(((unit_rows as u64 * cfg.topk as u64 * 8) + layout.pinned_per_unit) * waves as u64));
             let ple = PleHost::new_with_decode_rows(&cfg, unit_rows as u64, waves as u64,
