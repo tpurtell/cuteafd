@@ -433,7 +433,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
     engine.dump_dir = args.dump_dir.clone();
     if args.decode_graphs {
         let layout = cuteafd_loader::serving_capacity::hy4_graphs::Hy4GraphLayout::resolve(devices.len(), args.peers.len());
-        engine.configure_graphs(layout, true)?;
+        engine.configure_graphs(layout, true, args.decode_graph_buckets)?;
     }
     // Golden dumps run eagerly (`begin_batch` disables replay with a dump directory), so `on`
     // would pass without exercising one bucketed graph: refuse the pair instead.

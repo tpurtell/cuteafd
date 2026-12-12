@@ -149,6 +149,9 @@ pub struct FactsRequest<'a> {
     pub prefix_slots: Option<u64>,
     pub replies: cuteafd_core::spark_reply::SparkReplyFormats,
     pub decode_graphs: bool,
+    /// Requested `--decode-graph-buckets` (#648); with the MLA record and decode rows it
+    /// picks the bucketed or exact-row graph census ([`crate::families::hy4_common::buckets_charged`]).
+    pub decode_graph_buckets: crate::serving_capacity::decode_graph_buckets::BucketsMode,
     pub expert_usage: bool,
     pub resident_weight_limit: Option<ResidentWeights>,
     /// Bundled 40-layer ViT placement policy (`VISION`), replicas and host feature cache.
@@ -611,6 +614,8 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     let mut code = Vec::with_capacity(gpus);
     let mut graph_reserve = Vec::with_capacity(gpus);
     let graph_layout = super::graph_reserve::Layout::resolve(gpus, ranks, request.attention);
+    let buckets = crate::families::hy4_common::buckets_charged(request.decode_graph_buckets, super::graph_reserve::BUCKETS_QUALIFIED,
+        request.decode_graphs, request.decode_rows, request.kv_format.is_bms());
     match &request.coordinator {
         Coordinator::Planned { rtx_bytes } => {
             for (gpu, &cap) in rtx_bytes.iter().enumerate() {
@@ -628,7 +633,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
                     .bytes,
                 );
                 let gr = super::graph_reserve::reserve_policy_for_rows(
-                    graph_layout, gpus, gpu, request.decode_rows, request.decode_graphs,
+                    graph_layout, gpus, gpu, request.decode_rows, request.decode_graphs, buckets,
                 )
                     .map_err(|error| {
                         refused(
@@ -651,7 +656,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
                 budgets.push(hy4::measured_budget(gpu as u8, total, logical, free));
                 code.push(loaded_code[gpu]);
                 let gr = super::graph_reserve::reserve_policy_for_rows(
-                    graph_layout, gpus, gpu, request.decode_rows, request.decode_graphs,
+                    graph_layout, gpus, gpu, request.decode_rows, request.decode_graphs, buckets,
                 )
                     .map_err(|error| {
                         refused(

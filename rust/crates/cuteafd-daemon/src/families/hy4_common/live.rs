@@ -28,11 +28,6 @@ use cuteafd_ffi::programs::{Program, Programs, Scalar};
 use cuteafd_ffi::{DecodeStepHeader, DecodeStepHeaderDeviceRef, LiveDecodeAbiSymbol};
 use std::{cell::Cell, collections::HashMap, ffi::c_void};
 
-/// Whether Hy4 and Hy4-flash bucketed decode graphs have cleared bitwise `spec == decode`,
-/// on == off and the matched card bar. Until then `auto` keeps exact-row graphs without
-/// probing; `on` captures buckets or fails closed.
-pub(crate) const QUALIFIED: bool = false;
-
 /// Hy4 MLA/DSA/SWA decode programs and the non-fused trellis live twins stop at 64 rows;
 /// wider decode/verify rows keep exact-row graphs.
 pub(crate) const LIVE_MAX_ROWS: usize = 64;
@@ -130,7 +125,7 @@ pub(crate) fn program_edges(geometry: &serde_json::Value, max_rows: usize) -> Ve
 /// returns the bucketed decode width, or `None` for exact-row graphs. `on` fails closed on
 /// `--decode-graphs false`, a zero graph reserve on every rank, decode rows past
 /// [`LIVE_MAX_ROWS`], any ineligible launch feature, a missing `*_live` program or symbol
-/// and a straddled route; `auto` resolves like `on` on a [`QUALIFIED`] family but falls
+/// and a straddled route; `auto` resolves like `on` on a qualified family (`BUCKETS_QUALIFIED` beside each family's graph census) but falls
 /// back to exact-row graphs instead of failing, and on an unqualified one never probes.
 pub(crate) fn resolve(
     family: &str,

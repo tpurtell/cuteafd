@@ -366,3 +366,50 @@ pub fn add_arena_matrix(
     ));
     Ok(())
 }
+
+/// Zero-waste bucketed decode graphs (#648): whether a Hy4 / Hy4-flash launch charges the
+/// bucketed graph census, predicted from the same inputs the engine resolves
+/// `--decode-graph-buckets` with, before any native library loads. Buckets need decode
+/// graphs, `1..=64` decode rows and a non-BMS MLA record; `on` asks for them on any
+/// family, `auto` only on a qualified one. Admission, provenance and the engine's reserve
+/// all charge through this one predicate.
+pub fn buckets_charged(
+    mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
+    qualified: bool,
+    decode_graphs: bool,
+    decode_rows: u32,
+    bms: bool,
+) -> bool {
+    use crate::serving_capacity::decode_graph_buckets::BucketsMode;
+    decode_graphs
+        && (1..=64).contains(&decode_rows)
+        && !bms
+        && match mode {
+            BucketsMode::Off => false,
+            BucketsMode::Auto => qualified,
+            BucketsMode::On => true,
+        }
+}
+
+#[cfg(test)]
+mod bucket_census_tests {
+    use super::buckets_charged;
+    use crate::serving_capacity::decode_graph_buckets::BucketsMode::{Auto, Off, On};
+
+    #[test]
+    fn buckets_charge_only_where_the_engine_resolves_them() {
+        for (mode, qualified, graphs, rows, bms, charged) in [
+            (On, false, true, 64, false, true),
+            (Auto, true, true, 16, false, true),
+            (Auto, false, true, 16, false, false),
+            (Off, true, true, 16, false, false),
+            (On, true, false, 16, false, false),
+            (On, true, true, 128, false, false),
+            (On, true, true, 0, false, false),
+            (Auto, true, true, 64, true, false),
+        ] {
+            assert_eq!(buckets_charged(mode, qualified, graphs, rows, bms), charged,
+                "{mode:?} qualified={qualified} graphs={graphs} rows={rows} bms={bms}");
+        }
+    }
+}

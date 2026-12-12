@@ -2205,6 +2205,8 @@ pub(crate) struct Hy4Engine<'a> {
     graph_state: DecodeGraphState,
     /// The bucketed decode width when `--decode-graph-buckets` resolved active, else `None`.
     live_width: Option<usize>,
+    /// Whether `configure_graphs` charged the bucketed census (#648).
+    buckets_charged: bool,
     graph_cycles: RefCell<Option<graph_device::EventCycles<'a>>>,
     swa_pt_host: Vec<i32>,
     metadata_uploads: Vec<Vec<MetadataUpload<'a>>>,
@@ -2550,6 +2552,7 @@ impl<'a> Hy4Engine<'a> {
             graphs_enabled: Cell::new(false),
             graph_state: DecodeGraphState::Off,
             live_width: None,
+            buckets_charged: false,
             graph_cycles: RefCell::new(None),
             swa_pt_host,
             metadata_uploads,
@@ -2831,12 +2834,22 @@ impl<'a> Hy4Engine<'a> {
         &mut self,
         layout: Option<cuteafd_loader::serving_capacity::hy4_graphs::Hy4GraphLayout>,
         decode_graphs: bool,
+        requested: DecodeGraphBuckets,
     ) -> Result<()> {
         let tp2_dfly2 = self.draft.as_ref().is_some_and(|d| d.tp() == 2);
         let ranks = self.ranks.len();
+        // The census admission charged (#648): bucketed where the launch resolves buckets.
+        let buckets = cuteafd_loader::families::hy4_common::buckets_charged(
+            requested.into(),
+            cuteafd_loader::serving_capacity::hy4_graphs::BUCKETS_QUALIFIED,
+            decode_graphs,
+            self.decode_rows as u32,
+            self.bms.is_some(),
+        );
+        self.buckets_charged = buckets;
         let policies: Vec<_> = (0..ranks)
             .map(|rank| cuteafd_loader::serving_capacity::hy4_graphs::reserve_policy_for_rows(
-                layout, ranks, rank, tp2_dfly2, self.decode_rows as u32, decode_graphs,
+                layout, ranks, rank, tp2_dfly2, self.decode_rows as u32, decode_graphs, buckets,
             ))
             .collect::<std::result::Result<_, _>>()?;
         for (r, &policy) in self.ranks.iter_mut().zip(&policies) {
@@ -2878,7 +2891,7 @@ impl<'a> Hy4Engine<'a> {
         let width = live::resolve(
             "hy4_flash",
             mode,
-            live::QUALIFIED,
+            cuteafd_loader::serving_capacity::hy4_graphs::BUCKETS_QUALIFIED,
             self.graph_state,
             self.decode_rows,
             |rungs| {
@@ -2921,6 +2934,12 @@ impl<'a> Hy4Engine<'a> {
                 r.narrow = Some(r.device.run(|| r.device.library.f32_bf16_narrow())?);
             }
             tracing::info!(width, rungs = ?live::ladder(width), "Hy4-flash bucketed decode graphs active");
+        }
+        if width.is_some() != self.buckets_charged {
+            // Only `auto` can disagree (a build without the twins): the reserve is the other
+            // census, so graphs evict or the charge over-reserves; serving stays correct.
+            tracing::warn!(resolved = width.is_some(), charged = self.buckets_charged,
+                "Hy4-flash decode-graph buckets resolved differently from the charged graph census");
         }
         self.live_width = width;
         Ok(())
@@ -7759,7 +7778,7 @@ mod tests {
         let prod = include_str!("execution.rs").split("#[cfg(test)]").next().unwrap();
         let configure = prod.split("pub(crate) fn configure_live_buckets(").nth(1).unwrap()
             .split("pub(crate) fn verify_bucket_rows(").next().unwrap();
-        assert!(configure.contains("live::QUALIFIED"));
+        assert!(configure.contains("hy4_graphs::BUCKETS_QUALIFIED"));
         let resolved = configure.split("if let Some(width) = width {").nth(1).unwrap();
         assert_eq!(configure.matches("LivePrograms::load(").count(), 1);
         assert!(resolved.contains("LivePrograms::load("), "twins load only once buckets resolved active");

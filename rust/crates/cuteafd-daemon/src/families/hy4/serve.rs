@@ -690,7 +690,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 prefix_mark_budget: worker_args.prefix.prefix_cache_mark_mib as u64 * (1 << 20),
                 prefix_slots: None,
                 replies,
-                decode_graphs: worker_args.decode_graphs,
+                decode_graphs: worker_args.decode_graphs, decode_graph_buckets: worker_args.decode_graph_buckets.into(),
                 expert_usage,
                 resident_weight_limit,
                 vision: worker_args.media.vision,
@@ -719,6 +719,14 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
             let graph_layout = graph_reserve::Layout::resolve(
                 gpus, worker_args.peers.len(), attention_placement,
             );
+            // The census admission charged (#648): bucketed where the launch resolves buckets.
+            let buckets_charged = cuteafd_loader::families::hy4_common::buckets_charged(
+                worker_args.decode_graph_buckets.into(),
+                graph_reserve::BUCKETS_QUALIFIED,
+                worker_args.decode_graphs,
+                decode_rows as u32,
+                worker_args.kv_format.is_bms(),
+            );
             let graph_policies: Vec<_> = (0..gpus)
                 .map(|rank| {
                     graph_reserve::reserve_policy_for_rows(
@@ -727,6 +735,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                         rank,
                         decode_rows as u32,
                         worker_args.decode_graphs,
+                        buckets_charged,
                     )
                 })
                 .collect::<std::result::Result<_, _>>()?;
@@ -1201,6 +1210,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 worker_args.decode_graph_buckets,
                 worker_args.decode_graphs,
                 &graph_policies,
+                buckets_charged,
                 &programs,
             )?;
 

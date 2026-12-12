@@ -793,7 +793,7 @@ fn check_hy4_refuses_tp2_dflash_before_its_missing_programs(
         attention: AttentionPlacement::Heads, spark_ranks: 4, spark_bytes: vec![120 << 30; 4],
         prefill: PrefillShape { rows: 2048, waves: 3 }, decode_rows: hy4_place::DECODE_ROWS, context_tokens: 0,
         pool_tokens: None, target_pool_tokens: None, sequences: 16, host: (512 << 30, 400 << 30), host_cache_bytes: None,
-        prefix_entries: 64, prefix_mark_budget: 2 << 30, prefix_slots: None, replies: cuteafd_core::spark_reply::SparkReplyFormats::default(), decode_graphs: true,
+        prefix_entries: 64, prefix_mark_budget: 2 << 30, prefix_slots: None, replies: cuteafd_core::spark_reply::SparkReplyFormats::default(), decode_graphs: true, decode_graph_buckets: Default::default(),
         expert_usage: false, resident_weight_limit: None, vision: crate::plan::MediaMode::Off, vision_replicas: 1,
         media_cache_bytes: None,
     }).err().map(|refused| refused.what);
@@ -1026,7 +1026,7 @@ fn check_hy4_integer_kv_refusal_matrix_and_early_require_installed(
             prefill: PrefillShape { rows: 2048, waves: 3 }, decode_rows: hy4_place::DECODE_ROWS,
             context_tokens: 0, pool_tokens: None, target_pool_tokens: None, sequences: 16,
             host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64, prefix_mark_budget: 2 << 30, prefix_slots: None,
-            replies: cuteafd_core::spark_reply::SparkReplyFormats::default(), decode_graphs: true,
+            replies: cuteafd_core::spark_reply::SparkReplyFormats::default(), decode_graphs: true, decode_graph_buckets: Default::default(),
             expert_usage: false, resident_weight_limit: None, vision: crate::plan::MediaMode::Off,
             vision_replicas: 1, media_cache_bytes: None,
         }).expect_err("empty manifest must refuse early");
@@ -1043,7 +1043,7 @@ fn check_hy4_integer_kv_refusal_matrix_and_early_require_installed(
             prefill: PrefillShape { rows: 2048, waves: 3 }, decode_rows: hy4_place::DECODE_ROWS,
             context_tokens: 0, pool_tokens: None, target_pool_tokens: None, sequences: 16,
             host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64, prefix_mark_budget: 2 << 30, prefix_slots: None,
-            replies: cuteafd_core::spark_reply::SparkReplyFormats::default(), decode_graphs: true,
+            replies: cuteafd_core::spark_reply::SparkReplyFormats::default(), decode_graphs: true, decode_graph_buckets: Default::default(),
             expert_usage: false, resident_weight_limit: None, vision: crate::plan::MediaMode::Off,
             vision_replicas: 1, media_cache_bytes: None,
         }).expect_err("mismatched spark_bytes should be reached for float formats");
@@ -1077,7 +1077,7 @@ fn check_hy4_target_and_dfly2_draft_resolve_matching_integer_kv_format(
             prefill: PrefillShape { rows: 2048, waves: 3 }, decode_rows: hy4_place::DECODE_ROWS,
             context_tokens: 0, pool_tokens: None, target_pool_tokens: None, sequences: 16,
             host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64, prefix_mark_budget: 2 << 30, prefix_slots: None,
-            replies: cuteafd_core::spark_reply::SparkReplyFormats::default(), decode_graphs: true,
+            replies: cuteafd_core::spark_reply::SparkReplyFormats::default(), decode_graphs: true, decode_graph_buckets: Default::default(),
             expert_usage: false, resident_weight_limit: None, vision: crate::plan::MediaMode::Off,
             vision_replicas: 1, media_cache_bytes: None,
         })?;
@@ -1159,7 +1159,7 @@ fn check_hy4_pre_weight_sample_admits_forecast_plan(
             attention, spark_ranks: 4, spark_bytes: vec![120 << 30; 4], prefill,
             decode_rows: hy4_place::DECODE_ROWS, context_tokens: 0, pool_tokens: None, target_pool_tokens: None,
             sequences: 16, host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64, prefix_mark_budget: 2 << 30, prefix_slots: None, replies,
-            decode_graphs: true, expert_usage: false, resident_weight_limit: None,
+            decode_graphs: true, decode_graph_buckets: Default::default(), expert_usage: false, resident_weight_limit: None,
             vision: crate::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None,
         })?;
         let request = hy4_place::request(planned.context, None, crate::placement::Onboard::Auto, prefill,
@@ -1203,7 +1203,7 @@ fn check_hy4_bms_pages_need_programs_and_charge_staging(
         spark_ranks: 4, spark_bytes: vec![120 << 30; 4], prefill,
         decode_rows: hy4_place::DECODE_ROWS, context_tokens: 0, pool_tokens: None, target_pool_tokens: None,
         sequences: 16, host: (512 << 30, 400 << 30), host_cache_bytes, prefix_entries: 64,
-        prefix_mark_budget: 2 << 30, prefix_slots: None, replies, decode_graphs: true, expert_usage: false,
+        prefix_mark_budget: 2 << 30, prefix_slots: None, replies, decode_graphs: true, decode_graph_buckets: Default::default(), expert_usage: false,
         resident_weight_limit: None, vision: crate::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None,
     });
     let scope = RecordScope { gpus: 1, context_split: false, draft_tp: None };

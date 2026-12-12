@@ -290,6 +290,13 @@ fn publish_provenance(
                 args.dfly2 == Some(true) && args.tp2_dflash,
                 decode_rows as u32,
                 args.decode_graphs,
+                cuteafd_loader::families::hy4_common::buckets_charged(
+                    args.decode_graph_buckets.into(),
+                    cuteafd_loader::serving_capacity::hy4_graphs::BUCKETS_QUALIFIED,
+                    args.decode_graphs,
+                    decode_rows as u32,
+                    args.kv_format.is_bms(),
+                ),
             )
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -663,7 +670,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 prefix_mark_budget: worker_args.prefix.prefix_cache_mark_mib as u64 * (1 << 20),
                 prefix_slots: None,
                 replies,
-                decode_graphs: worker_args.decode_graphs,
+                decode_graphs: worker_args.decode_graphs, decode_graph_buckets: worker_args.decode_graph_buckets.into(),
                 expert_usage,
                 resident_weight_limit,
                 vision: worker_args.media.vision,
@@ -889,7 +896,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 gpus,
                 worker_args.peers.len(),
             );
-            engine.configure_graphs(graph_layout, worker_args.decode_graphs)?;
+            engine.configure_graphs(graph_layout, worker_args.decode_graphs, worker_args.decode_graph_buckets)?;
             engine.configure_live_buckets(worker_args.decode_graph_buckets, &programs)?;
 
             // Register and reconcile every retained target arena, cache, scratch, wave, and head owner.

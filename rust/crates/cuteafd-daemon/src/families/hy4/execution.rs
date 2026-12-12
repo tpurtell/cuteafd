@@ -2708,6 +2708,7 @@ impl<'a> Hy4Engine<'a> {
         requested: DecodeGraphBuckets,
         decode_graphs: bool,
         policies: &[cuteafd_loader::placement::graph_reserve::Resolved],
+        charged: bool,
         programs: &'a Programs<'a>,
     ) -> Result<()> {
         let state = DecodeGraphState::effective(decode_graphs, policies.iter().copied());
@@ -2726,7 +2727,7 @@ impl<'a> Hy4Engine<'a> {
         let width = live::resolve(
             "hy4",
             requested,
-            live::QUALIFIED,
+            cuteafd_loader::families::hy4::graph_reserve::BUCKETS_QUALIFIED,
             state,
             self.decode_rows,
             |rungs| {
@@ -2761,6 +2762,12 @@ impl<'a> Hy4Engine<'a> {
             },
             |_| edges.take(),
         )?;
+        if width.is_some() != charged {
+            // Only `auto` can disagree (a build without the twins): the reserve is the other
+            // census, so graphs evict or the charge over-reserves; serving stays correct.
+            tracing::warn!(resolved = width.is_some(), charged,
+                "Hy4 decode-graph buckets resolved differently from the charged graph census");
+        }
         let Some(width) = width else {
             return Ok(());
         };
@@ -6683,13 +6690,12 @@ mod tests {
 
     #[test]
     fn unqualified_auto_and_off_load_no_twin_and_keep_exact_sections() {
-        assert!(!crate::families::hy4_common::live::QUALIFIED);
         let prod = include_str!("execution.rs").split("#[cfg(test)]").next().unwrap();
         // Twins, the live narrow and row copy bind only after the shared resolver returned a
         // width; the native live binder runs only inside its probe (`on` or a qualified `auto`).
         let configure = body(prod, "pub(crate) fn configure_live_buckets(", "pub(crate) fn bucket_rows(");
         let resolved = configure.find("let Some(width) = width else {\n            return Ok(());").unwrap();
-        assert!(configure.contains("live::QUALIFIED"));
+        assert!(configure.contains("graph_reserve::BUCKETS_QUALIFIED"));
         for bind in ["LivePrograms::load(", "f32_bf16_narrow()", "device_row_copy()", "self.live_width = Some(width)"] {
             assert!(configure.find(bind).unwrap() > resolved, "{bind} must follow the resolved width");
         }
