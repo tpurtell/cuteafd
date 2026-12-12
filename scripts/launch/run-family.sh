@@ -812,8 +812,16 @@ fi
 snapshot_rel="hub/models--${RELEASE_MODEL_ID//\//--}/snapshots/$RELEASE_MODEL_REVISION"
 release_hub_mounts "$namespace_root" "$site_hub" "$hf_home" "$snapshot_rel"
 namespace_mount_args=("${RELEASE_HUB_MOUNTS[@]}")
-[[ "$(jq -r '.quantization_config.quant_method == "exl3"' "$hf_home/$snapshot_rel/config.json")" != true ]] ||
-  release_die "unsupported: EXL3 for DeepSeek V4/V4.1 Flash"
+# The snapshot release_hub_mounts resolved under its bound (#692): resolving it
+# again would run outside any timeout. The availability check needs the resolved
+# path for its mount test; it runs before any checkpoint file is read, and the
+# planner and the coordinator get the same path.
+v41_snapshot="$RELEASE_HUB_SNAPSHOT"
+nest_snapshots_available "$v41_snapshot"
+v41_exl3="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
+  jq -r '.quantization_config.quant_method == "exl3"' "$v41_snapshot/config.json")" ||
+  release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/config.json failed or did not answer in time"
+[[ "$v41_exl3" != true ]] || release_die "unsupported: EXL3 for DeepSeek V4/V4.1 Flash"
 coordinator="$RELEASE_COORDINATOR_CONTAINER_NAME"
 spark_prefix="$RELEASE_SPARK_CONTAINER_PREFIX"
 [[ "$TP2_DSPARK_EXPERTS" != on || "$SPECULATOR" == dspark ]] || release_die "TP2_DSPARK_EXPERTS requires dSpark"
@@ -971,11 +979,6 @@ fi
 release_reject_unused_keys deepseek_v41 $(_v41_allowed_keys)
 readiness_args=(--require-ready)
 [[ -z "$wip_slot" ]] || readiness_args=()
-# The snapshot release_hub_mounts resolved under its bound (#692): resolving it
-# again here would run outside any timeout. The helper needs the resolved path
-# for its mount test; the planner and the coordinator get the same one.
-v41_snapshot="$RELEASE_HUB_SNAPSHOT"
-nest_snapshots_available "$v41_snapshot"
 count_plan="$(docker run --rm --network none "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
   "${count_command[@]}" plan "$v41_snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --vision "$VISION" --audio "$AUDIO" \
   --deployment "${readiness_args[@]}" "${count_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
@@ -1577,19 +1580,27 @@ coordinator_name="cuteafd-coordinator${instance:+-$instance}"
 model="$(get MODEL_ID)"
 revision="$(get MODEL_REVISION)"
 hf_home="${HF_HOME:-$namespace_root/hf-home}"
-hub="$(readlink -f "$hf_home/hub")"
+hub="$(release_resolve_bounded "$hf_home/hub")" || exit 2
 root="$hub/models--${model//\//--}"
 if [[ -z "$revision" ]]; then
   revision="$(release_resolve_model_revision "$model" "" "$hf_home")" ||
     { echo "MODEL_REVISION is empty and the revision of $model could not be resolved (error above); fix that, or set MODEL_REVISION" >&2; exit 1; }
 fi
-snapshot="$(readlink -f "$root/snapshots/$revision")"
-[[ -d "$root/snapshots/$revision" ]] || { echo "missing snapshot $model@$revision" >&2; exit 1; }
 snapshot_rel="hub/models--${model//\//--}/snapshots/$revision"
+# Resolves and checks the snapshot under the SparkNest deadline (#692).
 release_hub_mounts "$namespace_root" "$site_hub" "$hf_home" "$snapshot_rel"
+snapshot="$RELEASE_HUB_SNAPSHOT"
 generic_worker_mounts=("${RELEASE_HUB_MOUNTS[@]}")
-# Family, the serving command and the layers with routed experts.
-described="$(python3 "$repo_root/scripts/lib/checkpoint-family.py" "$root/snapshots/$revision/$selected_config")" || exit 2
+# Family, the serving command and the layers with routed experts (a checkpoint
+# file read, bounded like the resolution above).
+described_status=0
+described="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
+  python3 "$repo_root/scripts/lib/checkpoint-family.py" "$snapshot/$selected_config")" || described_status=$?
+case "$described_status" in
+  0) ;;
+  124|137) release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/$selected_config did not answer in time (SparkNest mount)" ;;
+  *) exit 2 ;;
+esac
 read -r detected model_type first_layer last_layer <<<"$described"
 [[ "$detected" == ergo || "$(get SPARK_PREFILL_REPLY_FORMAT)" != i8 && "$(get SPARK_DECODE_REPLY_FORMAT)" != i8 ]] ||
   release_die "SPARK_PREFILL_REPLY_FORMAT / SPARK_DECODE_REPLY_FORMAT = i8 is an Ergo reply format"

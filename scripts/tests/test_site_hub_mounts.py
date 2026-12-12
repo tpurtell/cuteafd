@@ -80,9 +80,11 @@ def test_remote_refuses_dangling_snapshot_files(tmp_path):
     assert "dangling links" in result.stderr
 
 
-def test_a_mount_that_stops_answering_fails_within_the_bound(tmp_path):
-    """#692: resolving the snapshot runs under the SparkNest check's deadline, so a FUSE mount that
-    stops answering names the mount instead of hanging the launch (here readlink never returns)."""
+@pytest.mark.parametrize("tool", ["readlink", "find"])
+def test_a_mount_that_stops_answering_fails_within_the_bound(tmp_path, tool):
+    """#692: resolving the snapshot and checking its links run under the SparkNest check's
+    deadline, so a FUSE mount that stops answering (here readlink or the link walk never
+    returns) names the mount instead of hanging the launch."""
     import os
     import shutil
     import time
@@ -90,10 +92,10 @@ def test_a_mount_that_stops_answering_fails_within_the_bound(tmp_path):
     snapshot(hf / "hub", "org/main")
     tools = tmp_path / "tools"
     tools.mkdir()
-    (tools / "readlink").write_text("#!/usr/bin/env bash\n"
-                                    '[[ "$*" != *"/snapshots/rev"* ]] || exec sleep 600\n'
-                                    f'exec {shutil.which("readlink")} "$@"\n')
-    (tools / "readlink").chmod(0o755)
+    (tools / tool).write_text("#!/usr/bin/env bash\n"
+                              '[[ "$*" != *"/snapshots/rev"* ]] || exec sleep 600\n'
+                              f'exec {shutil.which(tool)} "$@"\n')
+    (tools / tool).chmod(0o755)
     started = time.monotonic()
     result = subprocess.run(["bash", "-euo", "pipefail", "-c", 'source "$1"; release_hub_mounts "$2" 1 "$3" "$4"',
                              "test", str(COMMON), str(tmp_path / "absent"), str(hf),
@@ -102,4 +104,36 @@ def test_a_mount_that_stops_answering_fails_within_the_bound(tmp_path):
                             env={"PATH": f"{tools}:{os.environ['PATH']}", "CUTEAFD_NEST_CHECK_SECONDS": "1"})
     assert time.monotonic() - started < 30
     assert result.returncode == 2, result.stderr
-    assert "checkpoint unavailable: resolving" in result.stderr and "did not answer in time" in result.stderr
+    assert "checkpoint unavailable: checking" in result.stderr and "did not answer in time" in result.stderr
+
+
+def test_namespace_hub_is_checked_inside_the_probe(tmp_path):
+    hf = tmp_path / "hf"
+    snapshot(hf / "hub", "org/main")
+    result = run_mounts(hf, tmp_path / "absent", "hub/models--org--main/snapshots/rev", site=0)
+    assert result.returncode == 2 and "missing namespace hub" in result.stderr
+    (tmp_path / "absent/hf-home").mkdir(parents=True)
+    result = run_mounts(hf, tmp_path / "absent", "hub/models--org--main/snapshots/rev", site=0)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[1:] == ["-v", f"{tmp_path / 'absent'}:{tmp_path / 'absent'}:ro"]
+
+
+def test_bounded_resolution_names_the_mount(tmp_path):
+    """#692: release_resolve_bounded (the generic launcher's hub) resolves under the same deadline."""
+    import os
+    import shutil
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "readlink").write_text("#!/usr/bin/env bash\n"
+                                    '[[ "$*" != *"/stuck"* ]] || exec sleep 600\n'
+                                    f'exec {shutil.which("readlink")} "$@"\n')
+    (tools / "readlink").chmod(0o755)
+    run = lambda path: subprocess.run(["bash", "-euo", "pipefail", "-c",
+                                       'source "$1"; resolved="$(release_resolve_bounded "$2")" || exit 2; echo "$resolved"',
+                                       "test", str(COMMON), path], text=True, capture_output=True, timeout=120,
+                                      env={"PATH": f"{tools}:{os.environ['PATH']}", "CUTEAFD_NEST_CHECK_SECONDS": "1"})
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    assert run(str(tmp_path / "link")).stdout.strip() == str((tmp_path / "real").resolve())
+    stuck = run(str(tmp_path / "stuck"))
+    assert stuck.returncode == 2 and "did not answer in time (SparkNest mount)" in stuck.stderr
