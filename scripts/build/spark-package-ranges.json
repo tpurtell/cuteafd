@@ -78,6 +78,7 @@
       }
     },
     "inkling2:exl3": {
+      "compact_segment_widths": [640],
       "intermediate": 2304,
       "minimum": 2,
       "maximum": 8,
@@ -365,6 +366,7 @@
       }
     },
     "glm:exl3": {
+      "compact_segment_widths": [384],
       "intermediate": 2048,
       "minimum": 4,
       "maximum": 8,
@@ -446,6 +448,7 @@
       }
     },
     "ml4:exl3": {
+      "compact_segment_widths": [1280],
       "intermediate": 6144,
       "minimum": 5,
       "maximum": 8,
@@ -855,6 +858,7 @@
       }
     },
     "hy4:exl3": {
+      "compact_segment_widths": [384],
       "intermediate": 2048,
       "minimum": 3,
       "maximum": 8,

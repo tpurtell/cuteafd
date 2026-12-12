@@ -625,6 +625,42 @@ class PackageProfileTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'invalid compact geometry or execution contract'):
                     package.verify(output)
 
+    def test_compact_segments_share_one_program_and_keep_singleton_input_contract(self):
+        for geometry, world, width, codebook in [('glm', 6, 384, 'mcg'), ('hy4', 6, 384, 'mul1'),
+                                                 ('ml4', 5, 1280, 'mcg'), ('inkling2', 4, 640, 'mcg')]:
+            with self.subTest(geometry=geometry), tempfile.TemporaryDirectory() as temporary:
+                output, manifest, calls, _ = self.build_fixture(
+                    Path(temporary), 'spark', (4, 5), geometry=geometry, codebook=codebook,
+                    capacities=(2752,), compact=True, segments=True, profiles=(f'tp{world}-width{width}',))
+                self.assertEqual(sum(bool(c.kwargs.get('compact_weights') and c.kwargs.get('row_addresses'))
+                                     for c in calls), 1)
+                variants = {v['directory']: v for v in manifest['variants']}
+                for rank in range(world):
+                    layout = f'tp{world}-compact-rank{rank}'
+                    self.assertEqual(variants[f'{layout}/m2752'].get('input_format', 'bf16'), 'bf16')
+                    segment = variants[f'{layout}/m8192-segments']
+                    self.assertEqual((segment['descriptor_rows'], segment['native_info_version']), (7, 3))
+                    self.assertEqual(segment['input_format'], 'e4m3_k32')
+                    self.assertEqual(segment['tile'], [64, 192, 64, 256])
+                name = f"{segment['directory']}/v41_exl3.json"
+                meta = json.loads((output / name).read_text())
+                for key, bad in [('tile', [64, 256, 64, 256]), ('input_format', 'bf16'),
+                                 ('ws_input_stages', 4), ('ws_dynamic_tiles', False), ('route_block', 32),
+                                 ('direct', True), ('requires_route_preparation', False), ('activations', 'a8'),
+                                 ('descriptor_rows', 3), ('native_info_version', 2)]:
+                    # Reseal the file and mirror the forged claim in the variant.
+                    # The execution policy must reject it independently of hashes.
+                    (output / name).write_text(json.dumps({**meta, key: bad}))
+                    manifest['files'][name] = dict(bytes=(output / name).stat().st_size,
+                                                   sha256=package.digest(output / name))
+                    original = segment.copy()
+                    segment[key] = bad
+                    (output / 'manifest.json').write_text(json.dumps(manifest))
+                    with self.assertRaisesRegex(ValueError, 'compact|descriptor'):
+                        package.verify(output)
+                    segment.clear()
+                    segment.update(original)
+
     def test_compact_decode_preserves_cooperative_cache_keys(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -186,6 +186,9 @@ pub const EXL3_SEGMENT_REGIONS: [&str; 12] = ["block_expert_ids", "packed_route_
     "fc2_scratch", "workspace"];
 
 impl Exl3SegmentGeometry {
+    /// Private trellis table bound alongside the arena, as recorded in the SM121 exports.
+    pub const LUT_BYTES: u64 = 4096;
+
     /// The shipped Spark segments program for one rank's stored width: the
     /// exporter's fixed WS policy (64-row route blocks, the SM121 AOT
     /// workspace of 48 SMs, the compiled 8192-row maximum). The planner

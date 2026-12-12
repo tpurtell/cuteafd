@@ -268,8 +268,21 @@ def test_segments_follow_shipping_spark_layouts_and_native_ingress(geometry):
                 tool.segment_export_options(geometry, 'spark', width, codebook='mcg')
         else:
             assert 'codebook' not in options
-        assert tool.segment_export_options(geometry, 'spark', width, compact=True, codebook=codebook) is None
         assert tool.segment_export_options(geometry, 'coordinator', width, codebook=codebook) is None
+    # Widths are the stored H128 pitch, not each expert's live column count.
+    qualified = {'glm': 384, 'hy4': 384, 'inkling2': 640, 'ml4': 1280}
+    for _, width, *_ in tool.compact_profiles(geometry, tool.build_profiles('spark', geometry)):
+        compact = tool.segment_export_options(geometry, 'spark', width, compact=True, codebook=codebook)
+        if qualified.get(geometry) != width:
+            assert compact is None
+            continue
+        assert compact['row_addresses'] and compact['compact_weights'] and compact['wire_input']
+        assert compact['warp_specialized'] and compact['ws_dynamic_tiles']
+        assert compact['ws_input_stages'] == 3 and compact['route_block'] == 64
+        assert compact['tile'] == (64, 192, 64, 256)
+        assert compact.get('codebook', 'mcg') == codebook
+        assert compact.get('activation', 'silu') == tool.activation(geometry)
+        assert compact.get('swiglu_limit', 10.0) == tool.swiglu_limit(geometry)
     assert tool.SEGMENT_MAX_ROWS == 8192
 
 

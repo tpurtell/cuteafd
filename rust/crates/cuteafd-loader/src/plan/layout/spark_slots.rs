@@ -271,7 +271,7 @@ pub(crate) fn recorded_exl3_owner_bytes(rows: &[serde_json::Value], family: &str
         + u64::from(geometry.topk) * 8).context("EXL3 owner I/O overflow")?;
     let mut bytes = cuteafd_core::OwnerBytes { scratch, io,
         pinned_staging: u64::from(extent.staging_rows) * u64::from(geometry.topk) * 8 };
-    if !fp32_reply && !compact && family != "muse_spark" && geometry.hidden % 512 == 0 {
+    if exl3_has_segments(geometry, width, compact) {
         let waves = exl3_wave_bytes(geometry, width, extent).context("EXL3 merged-wave extent overflow")?;
         bytes.io += waves.0;
         bytes.pinned_staging += waves.1;
@@ -348,15 +348,28 @@ pub(crate) fn exl3_owner_bytes(family: &str, geometry: cuteafd_core::ExpertGeome
     Ok(bytes)
 }
 
-/// Stored intermediate width of an EXL3 Spark layout that ships a merged-wave
-/// segments program (`package_exl3_aot.segment_export_options`): noncompact
-/// worlds (whole 128-row blocks split evenly over `world`) with `hidden % 512 == 0`
-/// and the weighted-sum epilogue (Muse replies per-expert partials and never merges).
+/// Mirror `package_exl3_aot.segment_export_options` for both recorded and
+/// derived owner sizes. Compact WS qualification is keyed by the stored H128
+/// pitch, shared by all ranks of the world, even when live expert widths vary.
+fn exl3_has_segments(geometry: cuteafd_core::ExpertGeometry, width: u32, compact: bool) -> bool {
+    if geometry.partial_replies() || geometry.fp32_combined_reply() || geometry.hidden % 512 != 0 {
+        return false;
+    }
+    if !compact { return true; }
+    let Some(family) = geometry.family() else { return false; };
+    let entry = cuteafd_core::tp_units::spark_package_entry(&format!("{family}:exl3"));
+    entry["compact_segment_widths"].as_array().is_some_and(|widths|
+        widths.iter().any(|value| value.as_u64() == Some(u64::from(width))))
+}
+
 pub(crate) fn exl3_segment_width(family: &str, geometry: cuteafd_core::ExpertGeometry, world: usize) -> Option<u32> {
-    if family == "muse_spark" || geometry.partial_replies() || world == 0 || geometry.hidden % 512 != 0 || geometry.intermediate % 128 != 0 {
+    let world = u32::try_from(world).ok()?;
+    let blocks = geometry.intermediate / 128;
+    if family == "muse_spark" || world == 0 || world > blocks || geometry.intermediate % 128 != 0 {
         return None;
     }
-    ((geometry.intermediate / 128) % world as u32 == 0).then(|| geometry.intermediate / world as u32)
+    let width = blocks.div_ceil(world) * 128;
+    exl3_has_segments(geometry, width, blocks % world != 0).then_some(width)
 }
 
 /// A prefill owner's merged EXL3 waves on a layout that ships a segments
@@ -369,7 +382,7 @@ pub(crate) fn exl3_wave_bytes(geometry: cuteafd_core::ExpertGeometry, width: u32
     let (Some(rows), Some(staged)) = (extent.segment_rows(), extent.staged_rows()) else { return Some((0, 0)) };
     let segment = cuteafd_core::spark_executions::Exl3SegmentGeometry::for_spark(geometry.hidden, width,
         geometry.topk, geometry.experts);
-    let arena = segment.layout(rows)?.1;
+    let arena = segment.layout(rows)?.1 + cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES;
     let hidden = u64::from(geometry.hidden);
     let tables = u64::from(rows) * (16 + 8 * u64::from(geometry.topk));
     Some((arena + u64::from(staged) * (hidden + hidden / 32) + tables, u64::from(extent.staging_rows) * 16))
@@ -513,8 +526,6 @@ pub(crate) fn owner_bytes(input: &super::super::PlanInput, working: &SparkWorkin
         Some(mxfp4_rank_artifacts(catalog, working, rank)?)
     } else { None };
     let coded = catalog.mxfp4_scale_codes();
-    // Every sum-epilogue EXL3 Spark family ships a merged-wave segments program
-    // on every noncompact layout (`package_exl3_aot.segment_export_options`).
     let segment_width = match backend {
         SparkBackend::Exl3(_) if working.selected_ranks().contains(&rank) =>
             exl3_segment_width(family, geometry, world),
@@ -1287,7 +1298,7 @@ mod tests {
     }
 
     #[test]
-    fn every_sum_epilogue_exl3_family_charges_merged_waves_on_noncompact_worlds_only() -> anyhow::Result<()> {
+    fn exl3_merged_waves_charge_only_qualified_layouts() -> anyhow::Result<()> {
         use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
         let prefill = OwnerExtent { owner: ExecutionOwner::Prefill, capacity: 2752, compiled: 2752,
             staging_rows: 2752, buffered_units: 3 };
@@ -1311,8 +1322,10 @@ mod tests {
             let width = exl3_segment_width(family, geometry, noncompact_world)
                 .with_context(|| format!("{family} TP{noncompact_world} should ship segments"))?;
             assert_eq!(width, geometry.intermediate / noncompact_world as u32);
-            assert_eq!(exl3_segment_width(family, geometry, compact_world), None,
-                "{family} TP{compact_world} is compact and must not charge segments");
+            let compact_width = (geometry.intermediate / 128).div_ceil(compact_world as u32) * 128;
+            let qualified = matches!(family, "glm5" | "hy4" | "inkling2" | "mistral_large4");
+            assert_eq!(exl3_segment_width(family, geometry, compact_world), qualified.then_some(compact_width),
+                "{family} TP{compact_world} compact qualification");
             let (dev, pin) = exl3_wave_bytes(geometry, width, prefill).unwrap();
             assert!(dev > 0 && pin == 2752 * 16, "{family}: positive merged-wave charge");
             assert_eq!(exl3_wave_bytes(geometry, width, singleton), Some((0, 0)));
@@ -1323,12 +1336,17 @@ mod tests {
                 assert_eq!(nc_waves.scratch, nc_single.scratch);
                 assert_eq!(nc_waves.io - nc_single.io, dev);
                 assert_eq!(nc_waves.pinned_staging - nc_single.pinned_staging, pin);
-                let compact_width = (geometry.intermediate / 128).div_ceil(compact_world as u32) * 128;
                 let c_single = recorded_exl3_owner_bytes(&rows, family, geometry, compact_width, true, singleton)?;
                 let c_waves = recorded_exl3_owner_bytes(&rows, family, geometry, compact_width, true, prefill)?;
-                assert_eq!(c_waves, c_single, "{family} compact layout must not add segments");
+                let (dev, pin) = if qualified { exl3_wave_bytes(geometry, compact_width, prefill).unwrap() }
+                    else { (0, 0) };
+                assert_eq!(c_waves.scratch, c_single.scratch);
+                assert_eq!(c_waves.io - c_single.io, dev);
+                assert_eq!(c_waves.pinned_staging - c_single.pinned_staging, pin);
             }
         }
+        assert_eq!(exl3_segment_width("glm5", ExpertGeometry::GLM5, 3), None);
+        assert_eq!(exl3_segment_width("inkling2", ExpertGeometry::INKLING2, 5), None);
         // Muse Spark uses PartialReplies and never loads m8192-segments.
         assert_eq!(exl3_segment_width("muse_spark", ExpertGeometry::MUSE_SPARK, 4), None);
         assert_eq!(exl3_segment_width("muse_spark", ExpertGeometry::MUSE_SPARK, 8), None);

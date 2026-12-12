@@ -140,6 +140,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 or variant.get('codebook') == 'mcg'
                 or meta.get('codebook') == 'mcg'):
             raise ValueError(f'EXL3 variant codebook mismatch: {directory}')
+        segments = meta.get('row_addresses', False)
         compact = '-compact-' in directory.split('/')[0]
         contract = (7, 3) if compact else (3, 2)
         for record in (variant, meta):
@@ -151,26 +152,35 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             widths = {dest: width for _, width, _, _, _, destinations in companions
                       for dest in destinations}
             ws = meta.get('warp_specialized', False)
-            cw_tile = (ws_tile(geometry, manifest['role'], meta['intermediate'], meta['capacity'],
-                               compact=True) if ws else None)
-            if (manifest['role'] != 'spark'
-                    or widths.get(directory.split('/')[0]) != meta['intermediate']
-                    or len(meta['bits']) != 2
-                    or (meta.get('tile') != (list(cw_tile) if cw_tile is not None else None) if ws
-                        else meta.get('tile') != [64, 128, 64, 128])
-                    or (ws and (not compact_ws_export(geometry, manifest['role'],
-                                                     meta['intermediate'], meta['capacity'],
-                                                     meta['bits'])
+            width, capacity = meta['intermediate'], meta['capacity']
+            if (manifest['role'] != 'spark' or widths.get(directory.split('/')[0]) != width
+                    or (ws and (meta.get('token_major_rotation', False)
+                                or meta.get('fused_input_rotation', False)))):
+                raise ValueError(f'EXL3 invalid compact geometry or execution contract: {directory}')
+            if segments:
+                # Merged programs have their own measured recipe, independent of
+                # the nearest BF16 singleton capacity's tile and route block.
+                recipe = segment_export_options(geometry, 'spark', width, compact=True,
+                                                codebook=package_codebook)
+                if (not recipe or not ws or meta.get('direct') is not False
+                        or not meta.get('requires_route_preparation')
+                        or meta.get('decode_schedule') is not None
+                        or meta.get('activations', 'a16') != 'a16'
+                        or meta.get('input_format') != 'e4m3_k32'
+                        or meta.get('tile') != list(recipe['tile'])
+                        or any(meta.get(k) != recipe[k] for k in
+                               ('route_block', 'ws_dynamic_tiles', 'ws_input_stages'))):
+                    raise ValueError(f'EXL3 invalid compact segments contract: {directory}')
+            elif (meta.get('decode_schedule') not in (None, 'l2=2,pf1=0,pf2=0,pdl=1')
+                    or meta.get('input_format', 'bf16') != 'bf16'
+                    or (not ws and meta.get('tile') != [64, 128, 64, 128])
+                    or (ws and (not compact_ws_export(geometry, 'spark', width, capacity, meta['bits'])
+                                or meta.get('tile') != list(compact_ws_tile(geometry, 'spark', width, capacity))
                                 or meta.get('route_block', 8) != compact_ws_route_block(
-                                    geometry, manifest['role'], meta['intermediate'], meta['capacity'])
+                                    geometry, 'spark', width, capacity)
                                 or meta.get('ws_dynamic_tiles', False) != ws_dynamic_tiles(
-                                    geometry, manifest['role'], meta['intermediate'], meta['capacity'],
-                                    compact=True)
-                                or meta.get('ws_input_stages') is not None
-                                or meta.get('token_major_rotation', False)
-                                or meta.get('fused_input_rotation', False)))
-                    or meta.get('decode_schedule') not in (None, 'l2=2,pf1=0,pf2=0,pdl=1')
-                    or meta.get('input_format', 'bf16') != 'bf16'):
+                                    geometry, 'spark', width, capacity, compact=True)
+                                or meta.get('ws_input_stages') is not None))):
                 raise ValueError(f'EXL3 invalid compact geometry or execution contract: {directory}')
         if 'blocks_per_sm' in variant and variant['blocks_per_sm'] != meta.get('blocks_per_sm'):
             raise ValueError('EXL3 variant residency metadata mismatch')
@@ -202,10 +212,9 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             raise ValueError(f'EXL3 variant input format mismatch: {directory}')
         # The variant records its exact compiled schedule, including defaults.
         # Explicit schedule siblings must still carry a schedule and suffix.
-        segments = meta.get('row_addresses', False)
         if variant.get('row_addresses', False) != segments:
             raise ValueError(f'EXL3 variant row-address mismatch: {directory}')
-        if segments and (manifest['role'] != 'spark' or compact or meta['capacity'] != SEGMENT_MAX_ROWS
+        if segments and (manifest['role'] != 'spark' or meta['capacity'] != SEGMENT_MAX_ROWS
                          or meta['output_dtype'] != 'bf16' or not meta.get('warp_specialized')
                          or meta.get('input_format') not in ('bf16', 'e4m3_k32')
                          or variant.get('schedule') is not None):
@@ -1269,13 +1278,20 @@ def segment_export_options(geometry: str, role: str, width: int, *, compact: boo
     """One format-matched row-address program per shipping WS Spark layout."""
     check_codebook(geometry, codebook)
     if (codebook == 'fitq' or geometry not in GEOMETRIES or geometry in PARTIAL_REPLY_GEOMETRIES or geometry in FP32_REPLY_GEOMETRIES
-            or role != 'spark' or compact or GEOMETRIES[geometry][0] % 512
+            or role != 'spark' or GEOMETRIES[geometry][0] % 512
             or not any(warp_specialized(geometry, role, width, rows)
                        for rows in (256, 1024, 2048, 2752, 4096))):
         return None
     options = dict(hidden=GEOMETRIES[geometry][0], warp_specialized=True,
                    row_addresses=True, route_block=64,
                    tile=(64, 256 if width % 256 == 0 else 128, 64, 256))
+    if compact:
+        from spark_packages import package_entry
+        # The planner charges a segment arena for exactly these GB10 widths.
+        # N192 wins at 2x2752 and 2x4096, including the masked H128 tails.
+        if width not in package_entry(geometry, 'exl3').get('compact_segment_widths', ()):
+            return None
+        options.update(compact_weights=True, ws_dynamic_tiles=True, tile=(64, 192, 64, 256))
     if codebook != 'mcg':
         options['codebook'] = codebook
     # Spark requests carry K32 wire even when ordinary cores decode to BF16.

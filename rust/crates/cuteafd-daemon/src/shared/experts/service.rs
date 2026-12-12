@@ -1411,6 +1411,7 @@ mod tests {
             let segment_arena = cuteafd_core::spark_executions::Exl3SegmentGeometry::for_spark(
                 geometry.hidden, 512, geometry.topk, geometry.experts).layout(prefill_extent.segment_rows().unwrap()).unwrap().1 as usize;
             let expected_waves = segment_arena
+                + cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES as usize
                 + prefill_extent.staged_rows().unwrap() as usize * (geometry.hidden as usize + geometry.hidden as usize / 32)
                 + prefill_extent.segment_rows().unwrap() as usize * (16 + 8 * geometry.topk as usize)
                 + 3 * prefill_extent.staging_rows as usize * 16;

@@ -534,7 +534,8 @@ impl<'a> Exl3Worker<'a> {
         let arena = geometry.layout(rows).context("EXL3 merged rows exceed the segments program")?.1;
         let tables = super::super::execution::waves::WaveStaging::table_bytes(extent, Self::topk())
             .context("EXL3 wave table overflow")?;
-        Ok(usize::try_from(arena)? + staged as usize * Self::wire_row_bytes(Exl3InputFormat::Fp8K32) + tables)
+        Ok(usize::try_from(arena + cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES)?
+            + staged as usize * Self::wire_row_bytes(Exl3InputFormat::Fp8K32) + tables)
     }
 
     /// Allocate a prefill owner's merged-wave program and staging (after
