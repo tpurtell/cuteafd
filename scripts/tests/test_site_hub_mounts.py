@@ -78,3 +78,28 @@ def test_remote_refuses_dangling_snapshot_files(tmp_path):
     result = run_mounts(hf, tmp_path / "absent", "hub/models--org--main/snapshots/rev")
     assert result.returncode == 2
     assert "dangling links" in result.stderr
+
+
+def test_a_mount_that_stops_answering_fails_within_the_bound(tmp_path):
+    """#692: resolving the snapshot runs under the SparkNest check's deadline, so a FUSE mount that
+    stops answering names the mount instead of hanging the launch (here readlink never returns)."""
+    import os
+    import shutil
+    import time
+    hf = tmp_path / "hf"
+    snapshot(hf / "hub", "org/main")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "readlink").write_text("#!/usr/bin/env bash\n"
+                                    '[[ "$*" != *"/snapshots/rev"* ]] || exec sleep 600\n'
+                                    f'exec {shutil.which("readlink")} "$@"\n')
+    (tools / "readlink").chmod(0o755)
+    started = time.monotonic()
+    result = subprocess.run(["bash", "-euo", "pipefail", "-c", 'source "$1"; release_hub_mounts "$2" 1 "$3" "$4"',
+                             "test", str(COMMON), str(tmp_path / "absent"), str(hf),
+                             "hub/models--org--main/snapshots/rev"],
+                            text=True, capture_output=True, timeout=120,
+                            env={"PATH": f"{tools}:{os.environ['PATH']}", "CUTEAFD_NEST_CHECK_SECONDS": "1"})
+    assert time.monotonic() - started < 30
+    assert result.returncode == 2, result.stderr
+    assert "checkpoint unavailable: resolving" in result.stderr and "did not answer in time" in result.stderr

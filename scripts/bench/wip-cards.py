@@ -5636,18 +5636,34 @@ print('verified absent', *existing, overlay)
     return re.sub(r'\b(ROOT_HERE|ROOT_BASE|ROOT_LEGACY|CACHE_HERE|LEGACY_HOME_ROOT|OWNER|NAMES|INSTANCE|SLOT)\b', lambda m: replacements[m[0]], script)
 
 
+def recorded_seed(arm):
+    """The host wip.sh built ARM's Spark leg on: the seed-host record it writes in the
+    WIP root once that leg is sealed, or None (no record, or an invalid one)."""
+    if not arm.get('root') or not arm.get('slot'):
+        return None
+    try:
+        host = (Path(arm['root']) / 'slots' / arm['slot'] / 'seed-host').read_text().strip()
+    except OSError:
+        return None
+    return host if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', host) else None
+
+
 def cleanup(arms, task, dry, seed=None):
     for arm in arms.values():
         if 'wip_instance' in arm or 'release' in arm:
             continue  # External sealed builds and release images are never owned by this task.
-        hosts = dict.fromkeys(('raptor', *HOSTS, *SEED_HOSTS, *arm.get('seed_candidates', []), *arm.get('cleanup_hosts', []), *([seed] if seed and seed != 'auto' else [])))
-        # Every host is swept, but only raptor and the hosts the slot was staged
-        # to must answer: a Spark the build never staged to (or a seed that did
-        # not compile it) holds none of this root, so while it is unreachable it
-        # is skipped with a note (#682). A plan from before staged_hosts was
-        # recorded keeps every host strict.
+        used = arm.get('seed_used')
+        hosts = dict.fromkeys(('raptor', *HOSTS, *SEED_HOSTS, *arm.get('seed_candidates', []), *arm.get('cleanup_hosts', []), *([used] if used else []), *([seed] if seed and seed != 'auto' else [])))
+        # Every host is swept, but only raptor, the hosts the slot was staged to
+        # and the seed that compiled it must answer: a Spark the build never
+        # staged to (or a seed that did not compile it) holds none of this root,
+        # so while it is unreachable it is skipped with a note (#682). An
+        # automatic seed is one of seed_candidates; with no record of which one
+        # wip.sh used, a Spark build keeps every candidate strict (#692). A plan
+        # from before staged_hosts was recorded keeps every host strict.
         staged = arm.get('staged_hosts')
-        required = set(hosts) if staged is None else {'raptor', *staged, *([seed] if seed and seed != 'auto' else [])}
+        seeds = [used] if used else arm.get('seed_candidates', []) if arm.get('build_role', 'both') == 'both' else []
+        required = set(hosts) if staged is None else {'raptor', *staged, *seeds, *([seed] if seed and seed != 'auto' else [])}
         for host in hosts:
             script = cleanup_script(arm, task, local=host == 'raptor')
             cmd = ['python3', '-c', script] if host == 'raptor' else ['ssh', '-o', 'BatchMode=yes', host, shlex.join(['python3', '-c', script])]
@@ -6091,7 +6107,16 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
                     save(state / ('build-' + name + '.json'), dict(revision=revision, lock_mode=arm['build_lock_mode'], scopes=scopes, command=cmd))
                     # Lease wrappers here (build, legacy gpu1) queue with the timer paused;
                     # clock-resume ends the pause at the grant, wip.sh pauses its own waits.
-                    if run_build(cmd, env=env, cwd=source, timeout=BUILD_RUN_TIMEOUT_S):
+                    failed = None
+                    try:
+                        failed = run_build(cmd, env=env, cwd=source, timeout=BUILD_RUN_TIMEOUT_S)
+                    finally:
+                        # The seed wip.sh built on, for cleanup (#692). Only a sealed
+                        # build's record names it; after a failure any candidate may
+                        # hold the root, so cleanup keeps them all strict.
+                        arm['seed_used'] = recorded_seed(arm) if failed == 0 else None
+                        save(state / 'plan.json', {'task': task, 'arms': arms, 'jobs': []})
+                    if failed:
                         raise ValueError('build failed: ' + name)
                 else:
                     # Recursive submodule checkout of a fresh worktree outlasts run()'s 120 s.
