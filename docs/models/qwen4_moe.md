@@ -126,10 +126,23 @@ FITQ WS A8 exports (#629). Layouts as above
 [FITQ-K3](../../examples/configs/qwen4-35b-a3b-fitq-k3-mc-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-fitq-k3-mc-max.config)).
 
+FITQ t2p5 (2.5 bits per weight, #631) is the third SyAv code:
+`wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K2p5-MC`. Its `.fitq` marker holds the code
+id 25 (10 x the rate; integer codes keep K) and its trellis tiles are 40 int16
+(80 bytes); the storage map names `fitq_t2p5` with `bits_per_weight` 2.5. Routed
+widths that include t2p5 resolve the decoder tiers [25, 3] (t2p5, then an
+empty or used t3 tier) and the package `exl3-qwen4moe-k2p53-fitq`; t2 beside
+t2p5, or SyAv beside t4/t6, is refused. The package runs the cooperative kernel
+only (no warp-specialized prefill and no A8 siblings), so routed prefill is A16
+and `FITQ_PREFILL` does not apply. Building it needs a SparkInfer pin that
+registers the t2p5 code; the packager refuses older pins. Layouts as above
+([FITQ-K2p5](../../examples/configs/qwen4-35b-a3b-fitq-k2p5-mc-min.config) /
+[max](../../examples/configs/qwen4-35b-a3b-fitq-k2p5-mc-max.config)).
+
 MC experts run on the RTX cards only. The packager builds Spark (SM121)
-exports of every MC package when asked for explicit profiles; FITQ t4/t6 and
-SyAv t2/t3 take only the worlds that split the four H128 blocks evenly (TP1,
-TP2, TP4), since FITQ has no compact storage. The planner refuses
+exports of every MC package when asked for explicit profiles; FITQ t4/t6,
+SyAv t2/t3 and t2p5/t3 take only the worlds that split the four H128 blocks
+evenly (TP1, TP2, TP4), since FITQ has no compact storage. The planner refuses
 `--spark-ranks` for MC experts until the Qwen4 MoE Spark layouts exist (#610).
 
 ## Changelog
