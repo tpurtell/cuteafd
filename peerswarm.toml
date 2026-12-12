@@ -342,6 +342,8 @@ fallback = ["rhea", "moa"]
 host = "maxq"
 role = "quant-and-cpu-gate"
 worker_compat = "required"
+# Read-only WSL/NVIDIA degradation probe (#677): alert only, never restarts.
+health_probe = true
 watch_paths = ["~/Developer/cuteafd/peerswarm.state", "~/.cache/cuteafd/builds"]
 
 [[remote_hosts]]
