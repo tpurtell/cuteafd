@@ -18,7 +18,7 @@ use cuteafd_transport::{expert::{BackboneRequest, EXPERT_PROTOCOL_V2_FLAG_V41_CO
 #[ignore = "requires an SM121 Spark, a release CUTEAFD_NATIVE_LIB (expert_reply_native_*, native_experts_*_segments_core) with its CUTEAFD_PROGRAMS, CUTEAFD_NATIVE_SNAPSHOT (MXFP4 DeepSeek V4/V4.1), CUTEAFD_NATIVE_WORLD, CUTEAFD_NATIVE_RANK, CUTEAFD_NATIVE_LAYER and CUTEAFD_NATIVE_REPLY (bf16|fp8|nvfp4)"]
 fn native_compressed_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     let snapshot = std::env::var("CUTEAFD_NATIVE_SNAPSHOT")?;
-    let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&snapshot))?;
+    let catalog = cuteafd_loader::read_expert_catalog(std::path::Path::new(&snapshot))?;
     let geometry = catalog.routed_experts().geometry()?;
     cuteafd_core::set_expert_geometry(geometry)
         .map_err(|set| anyhow::anyhow!("process geometry already {set:?}; run this test alone"))?;
