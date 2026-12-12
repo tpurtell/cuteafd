@@ -1235,7 +1235,8 @@ def job_max_run(job):
 # A lease is a hard STOP deadline, not a prediction that extends itself. Only
 # estimate known workloads, retain generous headroom, and never change the
 # individual launch/hook/run timeouts. Unmodelled work uses the old bound.
-ESTIMATE_HEADROOM = 2
+ESTIMATE_HEADROOM = 1.5
+DEFAULT_TURN_CAP_S = 4 * 3600
 ESTIMATE_MIN_JOB_S = 180
 MAX_TURN_S = int(threading.TIMEOUT_MAX)
 
@@ -1265,14 +1266,29 @@ def current_card_reports(repo=REPO, models=None):
         return
 
 
-def sweep_job_estimate(job, report):
-    """Estimate a plain closed-batch decode sweep from a matching published card.
+def smoke_panel_seconds(entry, report):
+    """Smoke runs each panel once, even with multiple same-server sweep passes."""
+    if entry['profile'] != 'smoke':
+        return 0
+    # Allow for slow cards (Kimi K3.1 1× RTX) when either timing is missing.
+    report = report or {}
+    baseline = (report.get('baseline') or {}).get('seconds')
+    prefix = next((p.get('seconds') for p in report.get('panels') or []
+                   if p.get('id') == 'shared_prefix' and p.get('status') == 'done'), None)
+    seconds = prefix if positive_seconds(prefix) else 280
+    if entry.get('baseline') is not False:
+        seconds += baseline if positive_seconds(baseline) else 320
+    return seconds
 
-    No extrapolation to a different checkpoint, layout, special workload or
-    wider-than-measured throughput. Six serial prelude requests, one untimed
+
+def sweep_job_estimate(job, report=None):
+    """Estimate a plain closed-batch decode sweep including its untimed waves.
+
+    Only reuse rates from matching checkpoints and layouts. Without a
+    report use a scheduling heuristic. Six serial prelude requests, one untimed
     wave per level/pass, all allowed timed windows/retries. The fixed small
     overheads cover ordinary launcher/precheck/collection/teardown work; the
-    enclosing estimate has 2x headroom. This is not a performance verdict.
+    enclosing estimate has 1.5x headroom. This is not a performance verdict.
     """
     entry = job['entry']
     precheck = entry.get('precheck') or {}
@@ -1282,7 +1298,7 @@ def sweep_job_estimate(job, report):
                       and len(precheck['argv']) == 4)
     if (not standard_check or job.get('simulated') or job.get('client') or job.get('trace') or job.get('arm_env')
             or set(job.get('probes', ())) - {'fabric'}
-            or entry.get('profile') != 'panels:' or not entry.get('levels')
+            or entry.get('profile') not in ('panels:', 'smoke') or not entry.get('levels')
             or any(entry.get(k) for k in ('window', 'observer', 'prefill_lengths', 'prefill_purge',
                                           'sweep_c1', 'sweep_verify', 'panel_config'))
             or entry.get('set', {}).get('PROFILE') not in (None, '', 'off')
@@ -1292,35 +1308,41 @@ def sweep_job_estimate(job, report):
     if not isinstance(tokens, int) or isinstance(tokens, bool) or tokens <= 0:
         return None  # omitted max_tokens: the requested workload is unknown
     try:
-        server = report['server']
-        values = entry['set']
-        hardware = server['hardware']
-        if (report['status'] != 'done' or not values.get('MODEL_ID') or not values.get('MODEL_REVISION')
-                or server['model'] != values.get('MODEL_ID')
-                or server['revision'] != values.get('MODEL_REVISION')
-                or sum(gpu.get('used') is True for gpu in hardware['gpus']) != len(entry['gpus'])
-                or len(hardware.get('sparks') or []) != len(entry.get('sparks') or [])):
-            return None
-        settings = {item['name']: item.get('value') for item in server.get('configuration', {}).get('settings', [])}
-        if values.get('CORE_VIEW', 'original') != settings.get('core-view', 'original'):
-            return None
-        startup = server['readiness_s']
-        card = report['baseline']['card']
-        c1 = next(point['tok_s'] for point in card['decode'] if point['content'] == 'code')
-        if not positive_seconds(startup) or not positive_seconds(c1):
-            return None
-        rates = {1: c1}
-        for point in card.get('concurrency') or []:
-            width, rate = point['width'], point['aggregate_tok_s']
-            if isinstance(width, int) and width > 1 and positive_seconds(rate):
-                rates[width] = rate
         levels = [*entry['levels'], *([1] if entry.get('post_load_c1') else [])]
-        # Never assume more throughput than a measured narrower batch. Allow
-        # fixed per-wave control overhead even when the actual decode is short.
-        wave_s = sum(2 + tokens * width / rates[max(c for c in rates if c <= width)] for width in levels)
+        if report is None:
+            # Unpublished cards (#678). Allow three minutes for cold startup
+            # and model sublinear batching at 20 tok/s C1 (roughly the slow
+            # Ergo sweep in #450, ~70 tok/s at C16). No measured rate implied.
+            startup, c1 = 180, 20
+            wave_s = sum(2 + tokens * math.sqrt(width) / c1 for width in levels)
+        else:
+            server = report['server']
+            values = entry['set']
+            hardware = server['hardware']
+            if (report['status'] != 'done' or not values.get('MODEL_ID') or not values.get('MODEL_REVISION')
+                    or server['model'] != values.get('MODEL_ID')
+                    or server['revision'] != values.get('MODEL_REVISION')
+                    or sum(gpu.get('used') is True for gpu in hardware['gpus']) != len(entry['gpus'])
+                    or len(hardware.get('sparks') or []) != len(entry.get('sparks') or [])):
+                return None
+            settings = {item['name']: item.get('value') for item in server.get('configuration', {}).get('settings', [])}
+            if values.get('CORE_VIEW', 'original') != settings.get('core-view', 'original'):
+                return None
+            startup = server['readiness_s']
+            card = report['baseline']['card']
+            c1 = next(point['tok_s'] for point in card['decode'] if point['content'] == 'code')
+            if not positive_seconds(startup) or not positive_seconds(c1):
+                return None
+            rates = {1: c1}
+            for point in card.get('concurrency') or []:
+                width, rate = point['width'], point['aggregate_tok_s']
+                if isinstance(width, int) and width > 1 and positive_seconds(rate):
+                    rates[width] = rate
+            # Never assume more throughput than a measured narrower batch. Allow
+            # fixed per-wave control overhead even when the actual decode is short.
+            wave_s = sum(2 + tokens * width / rates[max(c for c in rates if c <= width)] for width in levels)
         run_s = 6 * (2 + tokens / c1) + entry_passes(entry) * (15 + wave_s * (1 + entry_window_scale(entry)))
-        # For panels: smoke's baseline is skipped when a sweep is set.
-        return startup + run_s + 45
+        return startup + smoke_panel_seconds(entry, report) + run_s + 45
     except (KeyError, TypeError, ValueError, StopIteration, AttributeError, OverflowError):
         return None
 
@@ -1344,23 +1366,34 @@ def turn_budget(jobs, override=None, expected=None, reports=()):
             source = 'explicit per-launch estimate'
         else:
             candidates = [(duration, path) for path, report in reports
-                          if (duration := sweep_job_estimate(job, report)) is not None
+                          if report is not None and (duration := sweep_job_estimate(job, report)) is not None
                           and positive_seconds(duration)]
             if candidates:
                 seconds, source = max(candidates)
             else:
-                seconds, source = None, 'worst-case fallback'
+                seconds = sweep_job_estimate(job)
+                source = 'planned decode sweep' if seconds is not None else 'worst-case fallback'
         budget = min(worst, max(ESTIMATE_MIN_JOB_S, math.ceil(ESTIMATE_HEADROOM * seconds)
                                 + int(SMOKE_STOP_GRACE_S))) if seconds is not None else worst
         rows.append(dict(card=job['card'], arm=job['arm'], repeat=job['repeat'], source=source,
                          expected_s=seconds, max_run_s=budget, worst_case_s=worst))
     worst = sum(row['worst_case_s'] for row in rows)
     estimate = sum(row['max_run_s'] for row in rows)
-    limit = (override if override is not None else estimate) if rows else 0
-    if limit > MAX_TURN_S:
-        raise ValueError('serving turn budget exceeds the supported timer range; split the turn')
-    return dict(max_run_s=limit,
+    limit = min(estimate, DEFAULT_TURN_CAP_S)
+    if rows and override is not None:
+        limit = override
+    return dict(max_run_s=limit, uncapped_s=estimate, default_cap_s=DEFAULT_TURN_CAP_S,
                 worst_case_s=worst, jobs=rows, override=override)
+
+
+def warn_turn_cap(budget):
+    planned = budget['uncapped_s']
+    cap = budget['default_cap_s']
+    if budget['override'] is None and planned > cap:
+        print(f"wip-cards: WARNING default cap truncates the {planned} s plan to {cap} s "
+              f"(including any --expected-job estimates). Set --max-run {planned} to allow the full "
+              "plan or split the turn. Use --resume to keep completed jobs after a timeout.",
+              file=sys.stderr)
 
 
 def expected_job_seconds(items, cards):
@@ -6343,7 +6376,7 @@ def main():
     parser.add_argument('--run-timeout', action='append', default=[], metavar='CARD=SECONDS',
                         help="override a card's kit run_timeout_s (the timed sweep's limit), e.g. for a long-context panel")
     parser.add_argument('--max-run', type=int, metavar='SECONDS',
-                        help='hard maximum seconds for the whole own serving turn (default: estimated budget or worst-case fallback)')
+                        help=f'override the whole serving turn deadline (default plan capped at {DEFAULT_TURN_CAP_S} seconds)')
     parser.add_argument('--expected-job', action='append', default=[], metavar='CARD=SECONDS',
                         help='estimated elapsed seconds per launch including all passes, retry allowance and hooks; '
                              'the driver adds headroom, capped at the old worst case')
@@ -6803,6 +6836,7 @@ def main():
             print('# adaptive qualification: run pair 1 first; all listed later pairs are conditional')
         if args.early_stop:
             print(f'# guarded early-stop enabled (DECIDED-EARLY eligible at repeat >= 2 of {args.repeats}; never stops on repeat 1)')
+        warn_turn_cap(budget)
         dry_run_deployments(jobs, arms)
         print('# single serving turn after all builds/seals: hwlock --locks ' +
               ','.join(serving_locks(jobs)) + ' --wait ' + str(args.wait) +
@@ -6967,7 +7001,10 @@ def main():
         # build_arms (including legacy/export turns) completed before job creation;
         # sealed-slot preflight rejects missing artifacts instead of building lazily.
         print(f"wip-cards: serving turn --max-run {budget['max_run_s']} s "
-              f"(old worst case {budget['worst_case_s']} s; plan.json has per-job sources)", file=sys.stderr)
+              f"(plan {budget['uncapped_s']} s, default cap {budget['default_cap_s']} s, "
+              f"override {budget['override']}, old worst case {budget['worst_case_s']} s, "
+              "per-job sources in plan.json)", file=sys.stderr)
+        warn_turn_cap(budget)
         with serving_turn(pending, env, args.wait, budget):
             if STOP['signal'] is not None:
                 return stopped_code()
@@ -7034,6 +7071,9 @@ def main():
                 )
     except hwlock.Cancelled:
         return stopped_code() or 1
+    finally:
+        if hwlock.OVERRAN[0]:
+            warn_turn_cap(budget)
 
 
 def cli():
@@ -7041,9 +7081,10 @@ def cli():
         code = main()
     except (ValueError, RuntimeError, subprocess.SubprocessError, OSError) as error:
         print('wip-cards: ' + str(error), file=sys.stderr)
-        return 2
+        code = 2
     if hwlock.OVERRAN[0]:
-        print("wip-cards: the serving turn's --max-run bound was reached; smokes stopped and torn down", file=sys.stderr)
+        print("wip-cards: the serving turn's --max-run bound was reached. Smokes stopped and torn down. "
+              "Use --resume with a longer --max-run or split the turn.", file=sys.stderr)
         return 124
     return code
 
