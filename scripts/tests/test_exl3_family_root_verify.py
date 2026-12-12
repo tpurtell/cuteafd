@@ -268,8 +268,24 @@ def test_segments_follow_shipping_spark_layouts_and_native_ingress(geometry):
                 tool.segment_export_options(geometry, 'spark', width, codebook='mcg')
         else:
             assert 'codebook' not in options
-        assert tool.segment_export_options(geometry, 'spark', width, compact=True, codebook=codebook) is None
         assert tool.segment_export_options(geometry, 'coordinator', width, codebook=codebook) is None
+    # Widths are the stored H128 pitch, not each expert's live column count.
+    expected = {'glm': (6, 384), 'hy4': (6, 384), 'inkling2': (4, 640), 'ml4': (5, 1280)}
+    qualified = []
+    for profile, width, *_ in tool.compact_profiles(geometry, tool.build_profiles('spark', geometry)):
+        world = int(profile.split('-')[0][2:])
+        compact = tool.segment_export_options(geometry, 'spark', width, compact=True, world=world, codebook=codebook)
+        if compact is None:
+            continue
+        qualified.append((world, width))
+        assert compact['row_addresses'] and compact['compact_weights'] and compact['wire_input']
+        assert compact['warp_specialized'] and compact['ws_dynamic_tiles']
+        assert compact['ws_input_stages'] == 3 and compact['route_block'] == 64
+        assert compact['tile'] == (64, 192, 64, 256)
+        assert compact.get('codebook', 'mcg') == codebook
+        assert compact.get('activation', 'silu') == tool.activation(geometry)
+        assert compact.get('swiglu_limit', 10.0) == tool.swiglu_limit(geometry)
+    assert qualified == ([expected[geometry]] if geometry in expected else [])
     assert tool.SEGMENT_MAX_ROWS == 8192
 
 
@@ -371,7 +387,8 @@ def test_compact_package_accepts_only_pure_l2_schedule(tmp_path, monkeypatch, sc
     tool = load_tool()
     monkeypatch.setattr(tool, "verify_object_target", lambda *args: None)
     suffix = "-hint" if schedule and explicit else ""
-    directory = f"tp6-compact-rank0/m80{suffix}"
+    # TP7 shares TP6 width but intentionally has no merged program.
+    directory = f"tp7-compact-rank0/m80{suffix}"
     variant = dict(directory=directory, capacity=80, intermediate=384, experts=256,
                    top_k=8, output_dtype="bf16", bits=[4, 5], descriptor_rows=7, native_info_version=3)
     meta = {**variant, "hidden": 6144, "compute": [12, 1], "tile": [64, 128, 64, 128],

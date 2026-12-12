@@ -534,15 +534,24 @@ impl<'a> Exl3Worker<'a> {
         let arena = geometry.layout(rows).context("EXL3 merged rows exceed the segments program")?.1;
         let tables = super::super::execution::waves::WaveStaging::table_bytes(extent, Self::topk())
             .context("EXL3 wave table overflow")?;
-        Ok(usize::try_from(arena)? + staged as usize * Self::wire_row_bytes(Exl3InputFormat::Fp8K32) + tables)
+        Ok(usize::try_from(arena + cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES)?
+            + staged as usize * Self::wire_row_bytes(Exl3InputFormat::Fp8K32) + tables)
     }
 
     /// Allocate a prefill owner's merged-wave program and staging (after
     /// `defer`); a decode owner, one buffered unit or a package without a
     /// segments program keeps every unit a singleton.
     pub(crate) fn prepare_waves(&mut self, extent: cuteafd_core::OwnerExtent) -> Result<()> {
-        let (Some(directory), Some(rows), Some(staged)) =
-            (self.segments_directory.clone(), extent.segment_rows(), extent.staged_rows()) else { return Ok(()) };
+        let (Some(rows), Some(staged)) = (extent.segment_rows(), extent.staged_rows()) else { return Ok(()) };
+        let layout = &self.weights[0].layout;
+        if self.input_format == Exl3InputFormat::Fp8K32 && layout.unit_map.is_some() {
+            let qualified = cuteafd_core::spark_executions::Exl3SegmentGeometry::qualified_compact(
+                cuteafd_core::expert_geometry(), layout.world, layout.intermediate);
+            ensure!(self.segments_directory.is_some() == qualified,
+                "compact EXL3 TP{} width{} segments program disagrees with admission (expected={qualified}); rebuild the Spark package",
+                layout.world, layout.intermediate);
+        }
+        let Some(directory) = self.segments_directory.clone() else { return Ok(()) };
         // SAFETY: the trusted package sits beside the worker's ordinary exports on this device.
         let modules = unsafe { Exl3Modules::load(self.library, &directory, Exl3InputFormat::Fp8K32)? };
         // SAFETY: this worker serializes the segments program on its own stream.

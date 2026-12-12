@@ -941,6 +941,8 @@ def _export_exl3(extra, output, compute=None):
         if hasattr(package, 'segment_export_options') and 'row_addresses' in inspect.signature(export).parameters:
             options = package.segment_export_options(
                 geometry, role, width, compact=compact,
+                **({'world': int(profile.split('-')[0][2:])} if compact and
+                   'world' in inspect.signature(package.segment_export_options).parameters else {}),
                 **({'codebook': codebook} if codebook != 'mcg' else {}))
             if options is not None:
                 recorded_construction(export, output / profile / f'm{package.SEGMENT_MAX_ROWS}-segments',

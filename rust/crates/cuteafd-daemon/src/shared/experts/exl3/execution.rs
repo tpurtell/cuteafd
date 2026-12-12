@@ -368,7 +368,9 @@ impl Manifest {
     /// formula or export refuses to load).
     fn segment_geometry(&self) -> Result<cuteafd_core::spark_executions::Exl3SegmentGeometry> {
         use cuteafd_core::spark_executions::EXL3_SEGMENT_REGIONS;
-        ensure!(self.row_addresses && self.wire_input()? && self.output_dtype == "bf16",
+        ensure!(self.trellis_lut.bytes as u64 == cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES,
+            "EXL3 segment trellis LUT extent mismatch");
+        ensure!(self.row_addresses && !self.direct && self.wire_input()? && self.output_dtype == "bf16",
             "EXL3 segment program must be row-addressed FP8 K32 input with BF16 output");
         let geometry = self.segment_geometry.context("EXL3 segment program lacks its geometry")?;
         ensure!(geometry == cuteafd_core::spark_executions::Exl3SegmentGeometry::for_spark(
@@ -482,7 +484,12 @@ impl Manifest {
         let legacy = self.descriptor_rows.is_none_or(|rows| rows == 3)
             && self.native_info_version.is_none_or(|version| version == 2);
         let compact = self.descriptor_rows == Some(7) && self.native_info_version == Some(3)
-            && self.bits.len() == 2 && !self.wire_input()?;
+            && self.bits.len() == 2 && self.wire_input()? == self.row_addresses;
+        if compact && self.row_addresses {
+            ensure!(self.is_gated() && self.codebook()? != cuteafd_loader::Exl3Codebook::Fitq,
+                "compact EXL3 segments require gated MCG or MUL1 weights");
+            self.segment_geometry()?;
+        }
         ensure!(legacy || compact, "EXL3 descriptor/version mismatch");
         Ok(())
     }
@@ -1675,6 +1682,42 @@ mod tests {
             let path = root.path().join("v41_exl3.json");
             std::fs::write(&path, serde_json::to_vec(&metadata)?)?;
             Exl3Execution::validate_planned_residency(root.path(), &layout, geometry)?;
+            if compact {
+                use cuteafd_core::spark_executions::{Exl3SegmentGeometry, EXL3_SEGMENT_REGIONS};
+                let spec = Exl3SegmentGeometry::for_spark(geometry.hidden, 384, geometry.topk, geometry.experts);
+                let (offsets, _) = spec.layout(spec.maximum).unwrap();
+                let regions: Vec<_> = EXL3_SEGMENT_REGIONS.into_iter().zip(offsets)
+                    .zip(spec.regions(spec.maximum).unwrap()).map(|((name, offset), bytes)|
+                        serde_json::json!({"name":name, "offset":offset, "bytes":bytes})).collect();
+                let mut segment = metadata.clone();
+                segment["row_addresses"] = true.into();
+                segment["input_format"] = "e4m3_k32".into();
+                segment["route_block"] = spec.block.into();
+                segment["capacity"] = spec.maximum.into();
+                segment["segment_geometry"] = serde_json::to_value(spec)?;
+                segment["segment_scratch_regions"] = regions.into();
+                segment["trellis_lut"]["bytes"] = Exl3SegmentGeometry::LUT_BYTES.into();
+                let validate = |value| serde_json::from_value::<Manifest>(value)?.validate_residency(&layout, geometry);
+                validate(segment.clone())?;
+                for (field, bad, expected) in [
+                    ("trellis_lut", serde_json::json!({"file":"lut","bytes":16,"sha256":"test"}), "LUT extent"),
+                    ("codebook", "fitq".into(), "gated MCG or MUL1"),
+                    ("activation", "relu2".into(), "gated MCG or MUL1"),
+                ] {
+                    let mut invalid = segment.clone();
+                    invalid[field] = bad;
+                    let error = serde_json::from_value::<Manifest>(invalid)?.validate_native_contract().unwrap_err();
+                    assert!(error.to_string().contains(expected), "{field}: {error}");
+                }
+                for (key, bad) in [("descriptor_rows", 3.into()), ("native_info_version", 2.into()),
+                    ("row_addresses", false.into()), ("input_format", "bf16".into()), ("direct", true.into()),
+                    ("capacity", 4096.into()), ("route_block", 32.into()), ("output_dtype", "fp32".into()),
+                    ("segment_scratch_regions", serde_json::json!([]))] {
+                    let mut invalid = segment.clone();
+                    invalid[key] = bad;
+                    assert!(validate(invalid).is_err(), "{key}");
+                }
+            }
             // Codebook mismatch between export manifest and resident checkpoint layout fails closed.
             layout.codebook = cuteafd_loader::Exl3Codebook::Mul1;
             assert!(Exl3Execution::validate_planned_residency(root.path(), &layout, geometry).is_err());

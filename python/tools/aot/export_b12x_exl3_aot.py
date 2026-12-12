@@ -321,8 +321,10 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
             raise ValueError("FITQ routed experts export K4/K6 tiers over resident "
                              "BF16-input weights (no compact, wire-input or row-address form)")
     if row_addresses and (not warp_specialized or capacity != 8192
-                          or output_dtype != 'bf16' or compact_weights or routing == 'direct'):
-        raise ValueError('row addresses require noncompact warp-specialized packed capacity 8192 and BF16 output')
+                          or output_dtype != 'bf16' or routing == 'direct'):
+        raise ValueError('row addresses require warp-specialized packed capacity 8192 and BF16 output')
+    if compact_weights and row_addresses and not wire_input:
+        raise ValueError('compact row addresses require FP8 K32 wire input')
     if len(bits) != 2 or len(set(bits)) != len(bits) or any(b not in range(2, 7) for b in bits):
         raise ValueError("export requires two distinct K2..K6 decoder tiers")
     # The (fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n) tuple is b12x's own
