@@ -101,6 +101,16 @@ impl Exl3Exports {
             decode_schedule: Option<String>,
         }
         let directory = self.directory(root, capacity);
+        if self.prefill.a8(capacity) && !directory.join("v41_exl3.json").try_exists()? {
+            // Name the tiers the package does ship at this capacity, if its A16 export says.
+            let shipped = std::fs::read(Exl3Prefill::A16.directory(root, capacity).join("v41_exl3.json")).ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|meta| meta.get("bits").map(|bits| format!(" (its m{capacity} A16 export decodes tiers {bits})")))
+                .unwrap_or_default();
+            anyhow::bail!("FITQ_PREFILL=int8 runs the FITQ WS A8 program {} for m{capacity} routed prefill, but the \
+                EXL3 package does not ship it{shipped}; use a package built with its a8 siblings or set \
+                FITQ_PREFILL=exact (A16)", directory.display());
+        }
         let bytes = std::fs::read(directory.join("v41_exl3.json")).with_context(|| format!(
             "EXL3 {} schedule export {}{}", self.schedule.name(), directory.display(),
             if self.prefill.a8(capacity) { " (FITQ_PREFILL=int8 needs the FITQ WS A8 sibling; FITQ_PREFILL=exact keeps A16)" } else { "" }))?;
@@ -464,10 +474,12 @@ impl Manifest {
             (None | Some("a16"), None) => Ok(None),
             (Some("a8"), Some(contract)) => {
                 ensure!(self.codebook()? == cuteafd_loader::Exl3Codebook::Fitq && !self.direct
-                    && !self.row_addresses && !self.wire_input()? && self.bits.len() == 2
-                    && self.bits.iter().all(|bits| matches!(bits, 4 | 6))
+                    && !self.row_addresses && !self.wire_input()?
                     && matches!(self.output_dtype.as_str(), "fp32" | "bf16"),
-                    "FITQ WS A8 export must be a packed-route BF16-input FITQ T4/T6 program with FP32 or BF16 sums");
+                    "FITQ WS A8 export must be a packed-route BF16-input FITQ program with FP32 or BF16 sums");
+                // The tiers are the export's own (bound against the checkpoint's residency
+                // tiers); only tiers the pinned kernel cannot certify are refused (#680).
+                super::fitq_ws_a8::check_tiers(&self.bits)?;
                 contract.validate(self.intermediate, self.buffers.get("workspace")
                     .filter(|buffer| buffer.allocation == "workspace")
                     .map(|buffer| (buffer.bytes, buffer.zero_on_create, buffer.dtype.as_str())))?;
@@ -2088,6 +2100,39 @@ mod tests {
         assert!(Exl3Workspace::plan(&directories(Exl3RowPolicy::Nearest, 16)?,
             Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum).is_err());
         Ok(())
+    }
+
+    /// FITQ WS A8 exports carry their own decoder tiers (#680): a qwen4moe k23 (SyAv t2/t3,
+    /// #629) `a8` export validates like a k46 one; tiers the kernel cannot certify do not.
+    #[test]
+    fn fitq_ws_a8_exports_take_their_packaged_tiers() {
+        let manifest = |bits: &[usize]| serde_json::json!({
+            "schema":"cuteafd.v41-exl3-aot.v1", "output_dtype":"fp32", "sparkinfer_revision":"test",
+            "hidden":2048,"intermediate":512,"experts":256,"capacity":4096,"decode_capacity":false,"top_k":8,
+            "bits":bits,"codebook":"fitq","swiglu_limit":null,"direct":false,"route_block":64,"sms":188,
+            "blocks_per_sm":1,"activations":"a8",
+            "fitq_ws_a8":{"abi_version":super::super::fitq_ws_a8::ABI_VERSION,"schedule":"fused","accum_bits":32,
+                "workspace_words":4096,"tok_exp_off":8192,"in_kernel_finalize":false,"activated_stride_bytes":544,
+                "sum_input":{"buffer":"workspace","offset_bytes":1536},"zero_initialized":true,
+                "exclusive_owner":true,"prefill_only":true},
+            "buffers":{"workspace":{"bytes":16384,"dtype":"torch.int32","allocation":"workspace","zero_on_create":true}},
+            "objects":[],"trellis_lut":{"file":"lut","bytes":16,"sha256":"test"}
+        });
+        let check = |bits: &[usize]| serde_json::from_value::<Manifest>(manifest(bits)).unwrap()
+            .validate_native_contract().map_err(|error| format!("{error:#}"));
+        for tiers in [[2, 3], [4, 6]] {
+            check(&tiers).unwrap();
+            let parsed = serde_json::from_value::<Manifest>(manifest(&tiers)).unwrap();
+            assert_eq!(parsed.fitq_ws_a8().unwrap().unwrap().workspace_words, 4096);
+        }
+        for tiers in [&[2, 4][..], &[3, 6], &[3], &[4, 5], &[2, 3, 4]] {
+            let error = check(tiers).unwrap_err();
+            assert!(error.contains("FITQ WS A8 export decodes tiers") && error.contains("FITQ_PREFILL=exact"), "{error}");
+        }
+        // The A8 contract still binds FITQ only.
+        let mut mcg = manifest(&[2, 3]);
+        mcg.as_object_mut().unwrap().remove("codebook");
+        assert!(serde_json::from_value::<Manifest>(mcg).unwrap().validate_native_contract().is_err());
     }
 
     #[test]
