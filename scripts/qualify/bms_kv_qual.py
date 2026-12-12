@@ -6752,11 +6752,21 @@ def _invoke_fidelity_for_arm(
     }
 
 
+# Only inspect inherited launch knobs. The process environment may contain credentials.
+_G10_INHERITED_KEYS = (
+    "CONCURRENCY", "PREFIX_CACHE_ENTRIES", "PREFILL_PACKING", "PREFILL_WAVES",
+    "PREFILL_BATCH_TOKENS", "DECODE_ROWS", "DECODE_GRAPHS", "ATTENTION_PRECISION",
+    "POOL_TOKENS", "KV_POOL_SIZE", "HOST_CACHE_BYTES", "MAX_CONTEXT_TOKENS",
+    "MAX_OUTPUT_TOKENS", "RTX_EXPERT_LAYERS", "SPECULATOR", "MODEL_ID", "MODEL_REVISION",
+    "GQA_KV_CACHE", "MLA_KV_CACHE", "SWA_KV_CACHE", "DRAFT_KV_CACHE",
+)
+
+
 def _matched_g10_inputs(arm: ArmSpec) -> dict[str, Any]:
     """Snapshot launch inputs before calibration, cold N=1 and batch (including in-place edits)."""
     return {
         "launch_command": tuple(arm.launch_command),
-        "launch_env": {**{key: os.environ.get(key) for key in ("PREFILL_PACKING", "PREFILL_WAVES")},
+        "launch_env": {**{key: os.environ.get(key) for key in _G10_INHERITED_KEYS},
                        **arm.launch_env},
         "config_path": arm.config_path,
         "config_sha256": hashlib.sha256(Path(arm.config_path).read_bytes()).hexdigest(),
@@ -6803,6 +6813,8 @@ def run_g10_fidelity_memory_stage(
                             if arm.kv_format in matched_inputs:
                                 raise ValueError(f"{arm.arm_id}: duplicate matched G10 reference")
                             matched_inputs[arm.kv_format] = _matched_g10_inputs(arm)
+                        elif arm.golden_control and f"{arm.arm_id}-n1-ref" in control_errors:
+                            raise ValueError(f"{arm.arm_id}: skipped batch because its N=1 control reference failed")
                         elif arm.kv_format not in matched_inputs:
                             raise ValueError(f"{arm.arm_id}: missing matched G10 reference")
                         else:
@@ -6822,6 +6834,10 @@ def run_g10_fidelity_memory_stage(
                         ready_timeout_s=plan.ready_timeout_s,
                         run_subprocess=run_subprocess,
                     )
+                    if matched:
+                        _require_matched_g10_inputs(arm, matched_inputs[arm.kv_format])
+                    # Each launch intentionally replaces the process. /v1/models exposes a model
+                    # ID, which cannot certify process freshness or checkpoint contents.
                     served_model = client.get_model_id()
                     mem_before = audit_bms_memory_ledger(
                         client.get_memory_snapshot(),
@@ -6831,7 +6847,7 @@ def run_g10_fidelity_memory_stage(
                     if matched and arm.role != "golden_n1_ref":
                         ref = arm_receipts.get(f"{arm.arm_id}-n1-ref")
                         if ref is None or ref["served_model"] != served_model:
-                            raise ValueError(f"{arm.arm_id}: missing or stale matched G10 model reference")
+                            raise ValueError(f"{arm.arm_id}: missing or mismatched G10 reference model ID")
 
                     if arm.role == "golden_n1_ref":
                         fmt_map = n1_boundaries.setdefault(arm.kv_format, {})
@@ -6894,6 +6910,7 @@ def run_g10_fidelity_memory_stage(
                                 ready_timeout_s=plan.ready_timeout_s,
                                 run_subprocess=run_subprocess,
                             )
+                            _require_matched_g10_inputs(arm, matched_inputs[arm.kv_format])
                             if client.get_model_id() != served_model:
                                 raise ValueError(f"{arm.arm_id}: served model changed after G10 calibration")
                             mem_before = audit_bms_memory_ledger(
