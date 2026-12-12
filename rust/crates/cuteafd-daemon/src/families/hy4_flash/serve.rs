@@ -263,6 +263,20 @@ fn pending_code_allowance(
     pending
 }
 
+/// The graph census Hy4-flash admission charged (#648): bucketed only where the installed
+/// manifest proves the launch geometry's live twins ([`cuteafd_loader::families::hy4_common`]).
+pub(crate) fn flash_buckets_charged(args: &ServeArgs, gpus: usize, decode_rows: usize) -> Result<bool> {
+    Ok(cuteafd_loader::families::hy4_common::buckets_charged(
+        args.decode_graph_buckets.into(),
+        cuteafd_loader::serving_capacity::hy4_graphs::BUCKETS_QUALIFIED,
+        args.decode_graphs,
+        decode_rows as u32,
+        args.kv_format.is_bms(),
+        cuteafd_loader::families::hy4_common::live_twins_installed(
+            Some(&args.manifest), ["hy4f", "hy4f2"][usize::from(gpus == 2)])?,
+    ))
+}
+
 fn publish_provenance(
     args: &ServeArgs,
     runtime: &RuntimeInventory,
@@ -281,6 +295,7 @@ fn publish_provenance(
         runtime.gpus.len(),
         args.peers.len(),
     );
+    let buckets_charged = flash_buckets_charged(args, runtime.gpus.len(), decode_rows)?;
     let graph_policies: Vec<_> = (0..runtime.gpus.len())
         .map(|gpu| {
             cuteafd_loader::serving_capacity::hy4_graphs::reserve_policy_for_rows(
@@ -290,13 +305,7 @@ fn publish_provenance(
                 args.dfly2 == Some(true) && args.tp2_dflash,
                 decode_rows as u32,
                 args.decode_graphs,
-                cuteafd_loader::families::hy4_common::buckets_charged(
-                    args.decode_graph_buckets.into(),
-                    cuteafd_loader::serving_capacity::hy4_graphs::BUCKETS_QUALIFIED,
-                    args.decode_graphs,
-                    decode_rows as u32,
-                    args.kv_format.is_bms(),
-                ),
+                buckets_charged,
             )
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -896,7 +905,8 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 gpus,
                 worker_args.peers.len(),
             );
-            engine.configure_graphs(graph_layout, worker_args.decode_graphs, worker_args.decode_graph_buckets)?;
+            engine.configure_graphs(graph_layout, worker_args.decode_graphs,
+                flash_buckets_charged(&worker_args, gpus, decode_rows)?)?;
             engine.configure_live_buckets(worker_args.decode_graph_buckets, &programs)?;
 
             // Register and reconcile every retained target arena, cache, scratch, wave, and head owner.

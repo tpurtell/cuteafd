@@ -2762,11 +2762,13 @@ impl<'a> Hy4Engine<'a> {
             },
             |_| edges.take(),
         )?;
-        if width.is_some() != charged {
-            // Only `auto` can disagree (a build without the twins): the reserve is the other
-            // census, so graphs evict or the charge over-reserves; serving stays correct.
-            tracing::warn!(resolved = width.is_some(), charged,
-                "Hy4 decode-graph buckets resolved differently from the charged graph census");
+        // Admission charged the bucketed census only for a launch whose installed twins it
+        // proved; exact rows under that smaller reserve would evict, so refuse instead.
+        ensure!(width.is_some() || !charged,
+            "Hy4 admission charged the bucketed decode-graph census but buckets did not resolve; \
+             rebuild the coordinator programs or set DECODE_GRAPH_BUCKETS=off");
+        if width.is_some() && !charged {
+            tracing::warn!("Hy4 decode-graph buckets resolved under the exact-row graph census (over-reserved)");
         }
         let Some(width) = width else {
             return Ok(());
@@ -6696,6 +6698,8 @@ mod tests {
         let configure = body(prod, "pub(crate) fn configure_live_buckets(", "pub(crate) fn bucket_rows(");
         let resolved = configure.find("let Some(width) = width else {\n            return Ok(());").unwrap();
         assert!(configure.contains("graph_reserve::BUCKETS_QUALIFIED"));
+        // A bucketed charge never falls back to exact rows: it refuses before the exact exit.
+        assert!(configure.find("ensure!(width.is_some() || !charged,").unwrap() < resolved);
         for bind in ["LivePrograms::load(", "f32_bf16_narrow()", "device_row_copy()", "self.live_width = Some(width)"] {
             assert!(configure.find(bind).unwrap() > resolved, "{bind} must follow the resolved width");
         }

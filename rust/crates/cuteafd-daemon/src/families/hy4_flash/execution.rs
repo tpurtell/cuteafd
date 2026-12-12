@@ -2834,18 +2834,12 @@ impl<'a> Hy4Engine<'a> {
         &mut self,
         layout: Option<cuteafd_loader::serving_capacity::hy4_graphs::Hy4GraphLayout>,
         decode_graphs: bool,
-        requested: DecodeGraphBuckets,
+        buckets: bool,
     ) -> Result<()> {
         let tp2_dfly2 = self.draft.as_ref().is_some_and(|d| d.tp() == 2);
         let ranks = self.ranks.len();
-        // The census admission charged (#648): bucketed where the launch resolves buckets.
-        let buckets = cuteafd_loader::families::hy4_common::buckets_charged(
-            requested.into(),
-            cuteafd_loader::serving_capacity::hy4_graphs::BUCKETS_QUALIFIED,
-            decode_graphs,
-            self.decode_rows as u32,
-            self.bms.is_some(),
-        );
+        // The census admission charged (#648, `buckets_charged`): bucketed where it proved the
+        // launch resolves buckets.
         self.buckets_charged = buckets;
         let policies: Vec<_> = (0..ranks)
             .map(|rank| cuteafd_loader::serving_capacity::hy4_graphs::reserve_policy_for_rows(
@@ -2935,11 +2929,13 @@ impl<'a> Hy4Engine<'a> {
             }
             tracing::info!(width, rungs = ?live::ladder(width), "Hy4-flash bucketed decode graphs active");
         }
-        if width.is_some() != self.buckets_charged {
-            // Only `auto` can disagree (a build without the twins): the reserve is the other
-            // census, so graphs evict or the charge over-reserves; serving stays correct.
-            tracing::warn!(resolved = width.is_some(), charged = self.buckets_charged,
-                "Hy4-flash decode-graph buckets resolved differently from the charged graph census");
+        // Admission charged the bucketed census only for a launch whose installed twins it
+        // proved; exact rows under that smaller reserve would evict, so refuse instead.
+        ensure!(width.is_some() || !self.buckets_charged,
+            "Hy4-flash admission charged the bucketed decode-graph census but buckets did not resolve; \
+             rebuild the coordinator programs or set DECODE_GRAPH_BUCKETS=off");
+        if width.is_some() && !self.buckets_charged {
+            tracing::warn!("Hy4-flash decode-graph buckets resolved under the exact-row graph census (over-reserved)");
         }
         self.live_width = width;
         Ok(())
@@ -7779,6 +7775,9 @@ mod tests {
         let configure = prod.split("pub(crate) fn configure_live_buckets(").nth(1).unwrap()
             .split("pub(crate) fn verify_bucket_rows(").next().unwrap();
         assert!(configure.contains("hy4_graphs::BUCKETS_QUALIFIED"));
+        // A bucketed charge never falls back to exact rows: it refuses before keeping exact rows.
+        assert!(configure.find("ensure!(width.is_some() || !self.buckets_charged,").unwrap()
+            < configure.find("self.live_width = width;").unwrap());
         let resolved = configure.split("if let Some(width) = width {").nth(1).unwrap();
         assert_eq!(configure.matches("LivePrograms::load(").count(), 1);
         assert!(resolved.contains("LivePrograms::load("), "twins load only once buckets resolved active");

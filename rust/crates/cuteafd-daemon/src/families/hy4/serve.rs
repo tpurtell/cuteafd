@@ -726,6 +726,8 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 worker_args.decode_graphs,
                 decode_rows as u32,
                 worker_args.kv_format.is_bms(),
+                cuteafd_loader::families::hy4_common::live_twins_installed(
+                    Some(&worker_args.manifest), ["hy4", "hy42"][usize::from(gpus == 2)])?,
             );
             let graph_policies: Vec<_> = (0..gpus)
                 .map(|rank| {

@@ -741,10 +741,13 @@ fn hy4_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() {
                 .sum();
             if mode == "on" {
                 let glayout = crate::families::hy4::graph_reserve::Layout::resolve(1, 4, AttentionPlacement::Heads);
-                // Default `auto` on qualified Hy4 (FP8 KV, 64 rows) charges the bucketed census (#648).
+                // Default `auto` on qualified Hy4 (FP8 KV, 64 rows) charges the bucketed census
+                // exactly when the workspace manifest proves the TP1 live twins (#648).
+                let twins = crate::families::hy4_common::live_twins_installed(Some(manifest.as_path()), "hy4").unwrap();
                 let expected = crate::families::hy4::graph_reserve::reserve_policy_for_rows(
-                    glayout, 1, 0, crate::placement::families::hy4::DECODE_ROWS, true, true).unwrap().bytes;
-                assert!(expected < crate::families::hy4::graph_reserve::reserve_policy(glayout, 1, 0, true).unwrap().bytes);
+                    glayout, 1, 0, crate::placement::families::hy4::DECODE_ROWS, true, twins).unwrap().bytes;
+                let exact = crate::families::hy4::graph_reserve::reserve_policy(glayout, 1, 0, true).unwrap().bytes;
+                assert!(if twins { expected < exact } else { expected == exact });
                 assert_eq!(reserve, expected);
                 assert!(reserve > 0);
             } else {

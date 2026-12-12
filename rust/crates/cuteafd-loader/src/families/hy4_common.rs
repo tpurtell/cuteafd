@@ -367,23 +367,53 @@ pub fn add_arena_matrix(
     Ok(())
 }
 
+/// Whether the installed `PROGRAMS.json` proves the launch geometry's zero-waste live twins
+/// (#648): `geometry` is the target program family (`hy4`/`hy42`, `hy4f`/`hy4f2`). The build
+/// seal admits either no twin of a geometry or exactly its namespace set, so the router twin
+/// (every bucketed section routes) stands for the set, and each twin found must be its exact
+/// program's ABI plus the trailing live-rows pointer. No manifest proves nothing.
+pub fn live_twins_installed(manifest: Option<&std::path::Path>, geometry: &str) -> Result<bool> {
+    let Some(path) = manifest else { return Ok(false) };
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading PROGRAMS.json at {}", path.display()))?;
+    let manifest: Value = serde_json::from_str(&text).with_context(|| format!("parsing PROGRAMS.json at {}", path.display()))?;
+    let entries: BTreeMap<&str, &Value> = manifest["programs"].as_array().context("PROGRAMS.json has no programs")?
+        .iter()
+        .filter(|entry| entry["family"].as_str() == Some(geometry))
+        .filter_map(|entry| Some((entry["name"].as_str()?, entry)))
+        .collect();
+    if !entries.contains_key(format!("{geometry}_router_live").as_str()) {
+        return Ok(false);
+    }
+    for (&name, &entry) in entries.iter().filter(|(_, entry)| entry["params"]["live_rows"].as_bool() == Some(true)) {
+        let exact_name = name.strip_suffix("_live").with_context(|| format!("{name}: live twin without the _live suffix"))?;
+        let exact = entries.get(exact_name).with_context(|| format!("{name}: no exact program {exact_name}"))?;
+        let exact = crate::placement::inventory::ProgramEntry::from_manifest(exact)?;
+        let twin = crate::placement::inventory::ProgramEntry::from_manifest(entry)?;
+        cuteafd_ffi::validate_live_twin(&exact.spec, &twin.spec, &[]).with_context(|| format!("{name}: invalid live twin"))?;
+    }
+    Ok(true)
+}
+
 /// Zero-waste bucketed decode graphs (#648): whether a Hy4 / Hy4-flash launch charges the
-/// bucketed graph census, predicted from the same inputs the engine resolves
-/// `--decode-graph-buckets` with, before any native library loads. Buckets need decode
-/// graphs, `1..=64` decode rows and a non-BMS MLA record; `on` asks for them on any
-/// family, `auto` only on a qualified one. Admission, provenance and the engine's reserve
-/// all charge through this one predicate.
+/// bucketed graph census, from the same inputs the engine resolves `--decode-graph-buckets`
+/// with, before any native library loads. Buckets need decode graphs, `1..=64` decode rows,
+/// a non-BMS MLA record and installed live twins ([`live_twins_installed`]); `on` asks for
+/// them on any family, `auto` only on a qualified one. Admission, provenance and the
+/// engine's reserve all charge through this one predicate, and an engine charged for
+/// buckets refuses to start on exact rows.
 pub fn buckets_charged(
     mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
     qualified: bool,
     decode_graphs: bool,
     decode_rows: u32,
     bms: bool,
+    twins_installed: bool,
 ) -> bool {
     use crate::serving_capacity::decode_graph_buckets::BucketsMode;
     decode_graphs
         && (1..=64).contains(&decode_rows)
         && !bms
+        && twins_installed
         && match mode {
             BucketsMode::Off => false,
             BucketsMode::Auto => qualified,
@@ -398,18 +428,73 @@ mod bucket_census_tests {
 
     #[test]
     fn buckets_charge_only_where_the_engine_resolves_them() {
-        for (mode, qualified, graphs, rows, bms, charged) in [
-            (On, false, true, 64, false, true),
-            (Auto, true, true, 16, false, true),
-            (Auto, false, true, 16, false, false),
-            (Off, true, true, 16, false, false),
-            (On, true, false, 16, false, false),
-            (On, true, true, 128, false, false),
-            (On, true, true, 0, false, false),
-            (Auto, true, true, 64, true, false),
+        for (mode, qualified, graphs, rows, bms, twins, charged) in [
+            (On, false, true, 64, false, true, true),
+            (Auto, true, true, 16, false, true, true),
+            (Auto, false, true, 16, false, true, false),
+            (Off, true, true, 16, false, true, false),
+            (On, true, false, 16, false, true, false),
+            (On, true, true, 128, false, true, false),
+            (On, true, true, 0, false, true, false),
+            (Auto, true, true, 64, true, true, false),
+            // A build without the twins charges exact rows (`on` then refuses in the engine).
+            (Auto, true, true, 16, false, false, false),
+            (On, true, true, 16, false, false, false),
         ] {
-            assert_eq!(buckets_charged(mode, qualified, graphs, rows, bms), charged,
-                "{mode:?} qualified={qualified} graphs={graphs} rows={rows} bms={bms}");
+            assert_eq!(buckets_charged(mode, qualified, graphs, rows, bms, twins), charged,
+                "{mode:?} qualified={qualified} graphs={graphs} rows={rows} bms={bms} twins={twins}");
         }
+    }
+
+    fn program(family: &str, name: &str, live: bool) -> serde_json::Value {
+        let mut pointers = vec![serde_json::json!({"name": "x", "dtype": "bfloat16", "shape": "[rows, 4096]", "role": "in"})];
+        if live {
+            pointers.push(serde_json::json!({"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"}));
+        }
+        let mut params = serde_json::json!({"max_rows": 64});
+        let mut geometry = serde_json::json!({"rows": "rows"});
+        if live {
+            params["live_rows"] = true.into();
+            geometry["live_rows"] = true.into();
+        }
+        serde_json::json!({"name": name, "family": family, "op": "router", "entry": format!("{name}_entry"),
+            "object_sha256": "0".repeat(64), "capacity_rows": 64, "scalars": [{"name": "rows", "type": "int32"}],
+            "pointers": pointers, "params": params, "geometry": geometry, "scratch_bytes_at_capacity": {}})
+    }
+
+    /// The published placement inputs: every Hy4 / Hy4-flash geometry either carries no twin
+    /// or a twin set whose every member is its exact program's ABI plus the live-rows pointer.
+    #[test]
+    fn published_live_twins_validate() {
+        let path = cuteafd_core::paths::placement_inputs_manifest().expect("CuteAFD builds root unavailable");
+        for geometry in ["hy4", "hy42", "hy4f", "hy4f2"] {
+            super::live_twins_installed(Some(&path), geometry)
+                .unwrap_or_else(|error| panic!("{geometry}: {error:#}"));
+        }
+    }
+
+    #[test]
+    fn live_twins_are_proven_only_by_an_installed_twin_set() {
+        use super::live_twins_installed;
+        let dir = tempfile::tempdir().unwrap();
+        let write = |programs: Vec<serde_json::Value>| {
+            let path = dir.path().join("PROGRAMS.json");
+            std::fs::write(&path, serde_json::json!({"programs": programs}).to_string()).unwrap();
+            path
+        };
+        assert!(!live_twins_installed(None, "hy4").unwrap());
+        let exact_only = write(vec![program("hy4", "hy4_router", false)]);
+        assert!(!live_twins_installed(Some(&exact_only), "hy4").unwrap());
+        let twinned = write(vec![program("hy4", "hy4_router", false), program("hy4", "hy4_router_live", true)]);
+        assert!(live_twins_installed(Some(&twinned), "hy4").unwrap());
+        // Another geometry's twins prove nothing for this one.
+        assert!(!live_twins_installed(Some(&twinned), "hy42").unwrap());
+        let orphan = write(vec![program("hy4", "hy4_router_live", true)]);
+        assert!(live_twins_installed(Some(&orphan), "hy4").is_err());
+        // A twin whose ABI is not its exact program's plus the live-rows pointer refuses.
+        let mut bad = program("hy4", "hy4_router_live", true);
+        bad["pointers"].as_array_mut().unwrap().pop();
+        let broken = write(vec![program("hy4", "hy4_router", false), bad]);
+        assert!(live_twins_installed(Some(&broken), "hy4").is_err());
     }
 }
