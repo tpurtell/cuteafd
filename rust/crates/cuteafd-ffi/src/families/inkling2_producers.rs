@@ -64,7 +64,7 @@ impl Op {
     }
 }
 
-pub struct Producer<'a> { program: Program<'a>, op: Op, rows: usize }
+pub struct Producer<'a> { program: Program<'a>, live: Option<Program<'a>>, op: Op, rows: usize }
 impl<'a> Producer<'a> {
     pub fn load(programs: &'a Programs<'a>, op: Op) -> Result<Self> {
         Self::load_rank(programs, op, 1)
@@ -126,7 +126,23 @@ impl<'a> Producer<'a> {
             }
         }
         let rows = spec.capacity_rows as usize;
-        Ok(Self { program, op, rows })
+        Ok(Self { program, live: None, op, rows })
+    }
+    /// The zero-waste `*_live` twin this producer launches inside a bucketed decode graph.
+    pub fn live_name(&self) -> String { crate::live_program_name(&self.program.spec().name) }
+    pub fn has_live(&self) -> bool { self.live.is_some() }
+    /// Load and validate the `{exact}_live` twin (the exact ABI plus a trailing
+    /// `live_rows_ptr`, the same scalars, scratch and geometry plus `live_rows: true`).
+    pub fn bind_live(&mut self, programs: &'a Programs<'a>) -> Result<()> {
+        if self.live.is_some() { return Ok(()); }
+        let name = self.live_name();
+        let spec = programs.spec_optional(&name)?
+            .ok_or_else(|| anyhow::anyhow!("bucketed decode requires missing Inkling producer {name}"))?;
+        crate::validate_live_twin(self.program.spec(), spec, &[])?;
+        let mut pointers = self.op.pointers().to_vec();
+        pointers.push(crate::LIVE_ROWS_POINTER);
+        self.live = Some(programs.program(&name, &pointers)?);
+        Ok(())
     }
     /// # Safety
     /// Buffers in the named ABI order have the declared typed extents on the
@@ -135,6 +151,34 @@ impl<'a> Producer<'a> {
     /// Optional unread pointers may alias a valid supplied dummy allocation.
     pub unsafe fn launch(&self, buffers: &[Buffer], rows: usize, residual: Option<(usize, usize)>,
         stream: *mut c_void) -> Result<()> {
+        let (pointers, scalars) = self.operands(buffers, rows, residual)?;
+        // SAFETY: caller supplies typed extents/metadata/lifetimes. ABI and live
+        // counts are checked above; program load completed before this call.
+        unsafe { self.program.launch(&pointers, &scalars, stream)?; }
+        Ok(())
+    }
+    /// Zero-waste form of [`Self::launch`] inside a bucketed decode graph: `rows` is the
+    /// bucket (every scalar and route is the exact program's at that width) and
+    /// `*live_rows_ptr` bounds the rows read and written. Requires [`Self::bind_live`];
+    /// never falls back to the exact program.
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus `live_rows_ptr` is a live 4-byte aligned device `u32`
+    /// on the stream's device, uploaded before the launch and kept through every replay.
+    pub unsafe fn launch_live(&self, buffers: &[Buffer], rows: usize, residual: Option<(usize, usize)>,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        let program = self.live.as_ref().ok_or_else(|| anyhow::anyhow!(
+            "bucketed decode requires unbound Inkling producer {}", self.live_name()))?;
+        ensure!(!live_rows_ptr.is_null() && (live_rows_ptr as usize).is_multiple_of(4),
+            "Inkling producer live_rows_ptr is null or unaligned");
+        let (mut pointers, scalars) = self.operands(buffers, rows, residual)?;
+        pointers.push(live_rows_ptr.cast_mut().cast());
+        // SAFETY: as `launch`, plus the caller's live header outlives every replay.
+        unsafe { program.launch(&pointers, &scalars, stream)?; }
+        Ok(())
+    }
+    fn operands(&self, buffers: &[Buffer], rows: usize, residual: Option<(usize, usize)>)
+        -> Result<(Vec<*mut c_void>, Vec<Scalar>)> {
         ensure!(rows > 0 && rows <= self.rows && buffers.len() == self.op.pointers().len()
             && buffers.iter().all(|b| !b.ptr.is_null() && b.device_id == buffers[0].device_id && b.flags == 0),
             "Inkling producer live rows/device/pointer count differs");
@@ -159,11 +203,7 @@ impl<'a> Producer<'a> {
             (Op::Residual { .. }, None) | (_, Some(_)) => anyhow::bail!("Inkling producer residual scalar ABI differs"),
             (_, None) => {}
         }
-        let pointers = buffers.iter().map(|buffer| buffer.ptr).collect::<Vec<_>>();
-        // SAFETY: caller supplies typed extents/metadata/lifetimes. ABI and live
-        // counts are checked above; program load completed before this call.
-        unsafe { self.program.launch(&pointers, &scalars, stream)?; }
-        Ok(())
+        Ok((buffers.iter().map(|buffer| buffer.ptr).collect(), scalars))
     }
 }
 

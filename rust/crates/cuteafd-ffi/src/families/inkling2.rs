@@ -31,6 +31,7 @@ impl Route {
 
 pub struct Attention<'a> {
     program: Program<'a>,
+    live: Option<Program<'a>>,
     kind: Kind,
     route: Route,
     capacity: usize,
@@ -101,12 +102,55 @@ impl<'a> Attention<'a> {
         let pointers = if kind == Kind::Local { LOCAL } else { GLOBAL };
         let program = programs.program(&name, pointers)?;
         let scratch = validate_manifest(program.spec(), kind, route, format, head_parts, capacity)?;
-        Ok(Self { program, kind, route, capacity, scratch, format, head_parts })
+        Ok(Self { program, live: None, kind, route, capacity, scratch, format, head_parts })
     }
 
     pub fn scratch_bytes(&self) -> usize { self.scratch }
 
+    /// The zero-waste `*_live` twin a bucketed decode graph launches.
+    pub fn live_name(&self) -> String { crate::live_program_name(&self.program.spec().name) }
+    pub fn has_live(&self) -> bool { self.live.is_some() }
+
+    /// Load and validate the decode route's `{exact}_live` twin: the exact operands plus a
+    /// trailing `live_rows_ptr`, the same scalars and scratch, geometry plus `live_rows: true`.
+    /// Prefill has no live route.
+    pub fn bind_live(&mut self, programs: &'a Programs<'a>) -> Result<()> {
+        ensure!(self.route == Route::Decode, "Inkling attention live_rows is decode only");
+        if self.live.is_some() { return Ok(()); }
+        let name = self.live_name();
+        let spec = programs.spec_optional(&name)?
+            .with_context(|| format!("bucketed decode requires missing Inkling attention {name}"))?;
+        crate::validate_live_twin(self.program.spec(), spec, &[])?;
+        let mut pointers = (if self.kind == Kind::Local { LOCAL } else { GLOBAL }).to_vec();
+        pointers.push(crate::LIVE_ROWS_POINTER);
+        self.live = Some(programs.program(&name, &pointers)?);
+        Ok(())
+    }
+
     pub fn local(&self, b: Batch, local: Local, stream: *mut c_void) -> Result<()> {
+        self.local_with(&self.program, b, local, None, stream)
+    }
+
+    /// Zero-waste [`Self::local`] inside a bucketed decode graph: `b.rows` and `b.tiles` are
+    /// the bucket, `live_rows_ptr` bounds the tiles attended and the ring rows committed.
+    /// Requires [`Self::bind_live`]; never falls back to the exact program.
+    pub fn local_live(&self, b: Batch, local: Local, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        self.local_with(self.live_program(live_rows_ptr)?, b, local, Some(live_rows_ptr), stream)
+    }
+
+    /// Zero-waste [`Self::global`]; see [`Self::local_live`].
+    pub fn global_live(&self, b: Batch, global: Global, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        self.global_with(self.live_program(live_rows_ptr)?, b, global, Some(live_rows_ptr), stream)
+    }
+
+    fn live_program(&self, live_rows_ptr: *const u32) -> Result<&Program<'a>> {
+        ensure!(!live_rows_ptr.is_null() && (live_rows_ptr as usize).is_multiple_of(4),
+            "Inkling attention live_rows_ptr is null or unaligned");
+        self.live.as_ref().with_context(|| format!("bucketed decode requires unbound Inkling attention {}", self.live_name()))
+    }
+
+    fn local_with(&self, program: &Program<'a>, b: Batch, local: Local, live: Option<*const u32>,
+        stream: *mut c_void) -> Result<()> {
         ensure!(self.kind == Kind::Local, "Inkling local launch bound to global attention");
         let mut buffers = self.common(b)?;
         ensure!(local.ring_stride_records >= RING_ROWS, "Inkling ring stride is shorter than window");
@@ -118,13 +162,20 @@ impl<'a> Attention<'a> {
         validate_buffers(&buffers, &[b.output, b.scratch, local.ring])?;
         // SAFETY: checked extents, device, alignment and exclusive writers;
         // caller retains metadata, histories and stream through completion.
-        unsafe { self.program.launch(&[b.q.ptr, b.kv.ptr, local.ring.ptr, b.positions.ptr,
+        let mut pointers = vec![b.q.ptr, b.kv.ptr, local.ring.ptr, b.positions.ptr,
             local.ring_slots.ptr, local.first.ptr, b.tile_rows.ptr, b.relative.ptr, b.sinks.ptr,
-            b.output.ptr, b.scratch.ptr], &[Scalar::I32(b.rows as i32), Scalar::I32(b.tiles as i32)], stream)?; }
+            b.output.ptr, b.scratch.ptr];
+        pointers.extend(live.map(|live| live.cast_mut().cast()));
+        unsafe { program.launch(&pointers, &[Scalar::I32(b.rows as i32), Scalar::I32(b.tiles as i32)], stream)?; }
         Ok(())
     }
 
     pub fn global(&self, b: Batch, global: Global, stream: *mut c_void) -> Result<()> {
+        self.global_with(&self.program, b, global, None, stream)
+    }
+
+    fn global_with(&self, program: &Program<'a>, b: Batch, global: Global, live: Option<*const u32>,
+        stream: *mut c_void) -> Result<()> {
         ensure!(self.kind == Kind::Global, "Inkling global launch bound to local attention");
         ensure!(global.table_width > 0 && global.table_width <= i32::MAX as usize
             && global.pages > 0 && global.pages <= i32::MAX as usize,
@@ -145,8 +196,10 @@ impl<'a> Attention<'a> {
         // owner validates table contents and retains all operands until drain.
         // For global decode, dsv4_programs.cc injects device_sm_count from
         // cudaDevAttrMultiProcessorCount for the trailing 's' scalar slot.
-        unsafe { self.program.launch(&[b.q.ptr, b.kv.ptr, b.positions.ptr, global.page_table.ptr, global.table_indices.ptr, global.first.ptr, b.tile_rows.ptr,
-            b.relative.ptr, b.sinks.ptr, b.output.ptr, b.scratch.ptr], &scalars, stream)?; }
+        let mut pointers = vec![b.q.ptr, b.kv.ptr, b.positions.ptr, global.page_table.ptr, global.table_indices.ptr, global.first.ptr, b.tile_rows.ptr,
+            b.relative.ptr, b.sinks.ptr, b.output.ptr, b.scratch.ptr];
+        pointers.extend(live.map(|live| live.cast_mut().cast()));
+        unsafe { program.launch(&pointers, &scalars, stream)?; }
         Ok(())
     }
 

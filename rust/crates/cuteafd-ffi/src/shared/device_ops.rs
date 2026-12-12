@@ -59,6 +59,8 @@ impl NativeLibrary {
     }
 }
 impl F32Add<'_> {
+    /// Whether the library exports `cuteafd_cuda_residual_add_f32_live_async`.
+    pub fn has_live(&self) -> bool { self.launch_live.is_some() }
     /// # Safety
     /// All operands are live on the current stream device and ordered after
     /// their producers. The caller retains storage through completion/replay.

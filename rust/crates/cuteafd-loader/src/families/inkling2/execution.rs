@@ -41,6 +41,10 @@ pub struct UnitLayout {
     pub buffers: BTreeMap<String, usize>,
 }
 
+/// The decode owner's step header plane and its bytes (`cuteafd_ffi::DecodeStepHeader`).
+pub const STEP_HEADER: &str = "step_header";
+pub const STEP_HEADER_BYTES: usize = 16;
+
 /// Compiled decode attention and FIR replay capacity covering `decode_rows`.
 pub fn replay_capacity(decode_rows: usize) -> usize {
     if decode_rows > 64 { 128 } else { 64 }
@@ -150,6 +154,10 @@ impl UnitLayout {
         layout.buffers.insert("attention_scratch".into(), cap * 32 * (cfg.heads / head_parts) * (128*4+4));
         // Immutable +0 operand preserves the exact eager accumulation, even for -0.
         layout.buffers.insert("decode_zero_bf16".into(), layout.buffers["attended"].max(layout.buffers["expert_output"]));
+        // The 16-byte `DecodeStepHeader` a bucketed decode step uploads once before its
+        // sections (#650). Always admitted, so admission never depends on the bucket mode;
+        // exact-row decode never reads or writes it.
+        layout.buffers.insert(STEP_HEADER.into(), STEP_HEADER_BYTES);
         Ok(layout)
     }
 
@@ -165,6 +173,7 @@ impl UnitLayout {
         shape.append(&[self.buffers["page_table"]], cfg.global_layers().len().checked_mul(2)
             .context("Inkling page upload repetitions overflow")?)?;
         shape.append(&[self.rows*4], 1)?;
+        if self.buffers.contains_key(STEP_HEADER) { shape.append(&[STEP_HEADER_BYTES], 1)?; }
         if self.kv_format.bms_layout().is_some() {
             ensure!(self.buffers.get("bms_staging_slots")==Some(&(self.rows*4)),"Inkling BMS unit lacks its stage metadata");
             shape.append(&[self.rows*4],1)?;
@@ -488,6 +497,21 @@ mod tests {
         }
         assert!(layout.upload_shape(&cfg, 0).is_err());
         assert!(layout.upload_shape(&cfg, 2753).is_err());
+        Ok(())
+    }
+
+    /// #650: only the decode owner admits the 16-byte step header, and its upload is the
+    /// decode step's one extra retained source; prefill units are unchanged.
+    #[test]
+    fn decode_owner_admits_one_step_header_and_its_upload() -> Result<()> {
+        let cfg = cfg();
+        let decode = UnitLayout::serving_decode_formats(&cfg, 64, 1 << 20, GqaRowServingLayout::Fp8, RING_LAYOUT, 16, 1)?;
+        let prefill = UnitLayout::serving_formats(&cfg, 64, 1 << 20, GqaRowServingLayout::Fp8, RING_LAYOUT, 16, 1)?;
+        assert_eq!(decode.buffers.get(STEP_HEADER), Some(&STEP_HEADER_BYTES));
+        assert!(!prefill.buffers.contains_key(STEP_HEADER));
+        let mut expected = prefill.upload_shape(&cfg, 16)?;
+        expected.append(&[STEP_HEADER_BYTES], 1)?;
+        assert_eq!(decode.upload_shape(&cfg, 16)?, expected);
         Ok(())
     }
     #[test]
