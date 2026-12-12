@@ -538,8 +538,8 @@ mod tests {
         use cuteafd_ffi::programs::ProgramSpec;
         use serde_json::Value;
         let manifest: Value = serde_json::from_str(include_str!("../../../tests/fixtures/inkling2_bms_records.json"))?;
-        // Actual pinned coordinator exporter and native table receipt (SparkInfer 87f67050; zero Inkling2 BMS/integer source changes since 52f7efb5).
-        let revision = "87f670501b006620586f8f0e4810f516fac4a3e8";
+        // Actual pinned coordinator exporter and native table receipt (SparkInfer 2b084e9d; zero Inkling2 BMS/integer source changes since 52f7efb5).
+        let revision = "2b084e9d7a6ce388443c6031084efe4055b382ce";
         let entries = manifest["programs"].as_array().unwrap();
         let specs: BTreeMap<String,ProgramSpec> = entries.iter().map(|entry| {
             let name = entry["name"].as_str().unwrap().to_owned();
