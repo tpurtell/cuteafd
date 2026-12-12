@@ -100,8 +100,12 @@ def under(path: str, mount: str) -> bool:
 def resolve(directories: list[str], mount: str) -> dict[str, str]:
     """Each file's resolved path on the mount (walked and resolved through FUSE)."""
     files = {}
+
+    def unreadable(error: OSError):
+        raise error  # a partial walk would hide files: availability is unknown
+
     for directory in directories:
-        for parent, _, names in os.walk(directory):
+        for parent, _, names in os.walk(directory, onerror=unreadable):
             for name in names:
                 real = os.path.realpath(os.path.join(parent, name))
                 if under(real, mount):
@@ -167,4 +171,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

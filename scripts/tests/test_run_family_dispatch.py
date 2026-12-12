@@ -323,6 +323,16 @@ def test_nest_availability_failed_listing_with_a_down_host_is_unknown(tmp_path, 
     assert helper.problems([snapshot]) == []
 
 
+def test_nest_availability_unreadable_snapshot_is_unknown(tmp_path, monkeypatch):
+    """A walk error must not leave a partial (possibly empty) file set that reports no problem."""
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, _DODO_DOWN, json.dumps({"entries": []}))
+    found = helper.problems([snapshot + "-missing"])
+    assert len(found) == 1 and "is unknown" in found[0] and "No such file or directory" in found[0], found
+    usage = subprocess.run(["python3", "-I", str(ROOT / "scripts/lib/nest-availability.py")],
+                           capture_output=True, text=True, timeout=60)
+    assert usage.returncode == 2 and "usage:" in usage.stderr
+
+
 def test_nest_availability_hung_mount_cannot_hang_the_launcher(tmp_path, monkeypatch):
     helper, snapshot = _nest_helper(tmp_path, monkeypatch, _DODO_DOWN, "fail")
     helper.DEADLINE = time.monotonic() + 0.5
