@@ -307,8 +307,12 @@ def test_official_core_exports(monkeypatch):
         name = f"draft_bf16_k{k}_n{n}{suffix}_static"
         entry = entries[name]
         dtype = "float32" if output == "f32" else "bfloat16"
+        # SparkInfer's ERGO_STATIC_TILES retile the router, wo/shared and TP1 qkv up to 64 rows.
+        tiles = entry["geometry"]["tiles_by_rows"]
         assert entry["geometry"] == {"width": k, "outputs": n, "output_dtype": f"torch.{dtype}",
-                                     "reduction": "ordered_k16", "tiles_by_rows": []}
+                                     "reduction": "ordered_k16", "tiles_by_rows": tiles}
+        assert bool(tiles) == ((n, k) in {(256, 8192), (8192, 8192), (10240, 8192)})
+        assert all(entry_tiles[0] <= 64 for entry_tiles in tiles)
         assert [(p["name"], p["dtype"], p["shape"]) for p in entry["pointers"]] == [
             ("x", "bfloat16", f"[rows,{k}]"), ("w", "bfloat16", f"[{n},{k}]"),
             ("out", dtype, f"[rows,{n}]")]

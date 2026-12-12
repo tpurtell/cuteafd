@@ -984,13 +984,13 @@ def compile_ergo_wire_quantizer_live():
 
 
 def compile_ergo_static_bf16_projection_live(k: int, n: int, output: str):
-    """Ergo's ``draft_bf16_k{K}_n{N}{_f32}_static_live``: the static schedule (no decode
-    tiles, the single K16 prefill kernel) with a trailing ``live_rows_ptr``; key
-    and geometry are the exact ``_static`` program's plus the live marker."""
+    """Ergo's ``draft_bf16_k{K}_n{N}{_f32}_static_live``: the static schedule (the
+    ``ergo_static_tiles`` MMA row tiles of the K16 prefill accumulation) with a trailing
+    ``live_rows_ptr``; key and geometry are the exact ``_static`` program's plus the live marker."""
     _bootstrap_pinned_sparkinfer()
     import cutlass
     import torch
-    from b12x.gemm.bf16_gemv._skinny import TmaBf16Projection
+    from b12x.gemm.bf16_gemv._skinny import TmaBf16Projection, ergo_static_tiles
     from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
     from b12x.integration.cuteafd._live_rows import with_live_rows
     from b12x.integration.cuteafd.native_projection import _Bf16LaunchLive
@@ -998,7 +998,7 @@ def compile_ergo_static_bf16_projection_live(k: int, n: int, output: str):
     if output not in ("bf16", "f32"):
         raise ValueError("projection output is bf16 or f32")
     dtype = torch.bfloat16 if output == "bf16" else torch.float32
-    tiles = ()
+    tiles = ergo_static_tiles(n, k)
     projection = TmaBf16Projection(n, k, out_dtype=cutlass.BFloat16 if output == "bf16" else cutlass.Float32,
                                    tiles_by_rows=tiles)
     launch = _Bf16LaunchLive(projection)

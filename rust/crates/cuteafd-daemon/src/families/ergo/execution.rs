@@ -1021,18 +1021,24 @@ impl<'r, 'a> Mounted<'r, 'a> {
         Ok((base + parity, parity))
     }
 
-    fn enqueue_ffn_frontend(r: &Rank<'a>, layer: usize, wave: usize, rows: usize, up: ProjectionId) -> Result<()> {
+    /// `normed_ready`: this rank's `send` already wrote the FFN pre-norm of the same residual
+    /// into the wave's `normed` (the router input), earlier on this stream; nothing writes
+    /// `normed` or `residual` in between, so the shared expert reads it as is.
+    fn enqueue_ffn_frontend(r: &Rank<'a>, layer: usize, wave: usize, rows: usize, up: ProjectionId,
+        normed_ready: bool) -> Result<()> {
         let normed = r.p("normed", wave)?;
         let act = r.p("shared_up", wave)?;
-        r.core.pre_norm(
-            &r.weights,
-            layer,
-            Branch::Ffn,
-            rows,
-            r.p("residual", wave)?,
-            normed,
-            r.raw(),
-        )?;
+        if !normed_ready {
+            r.core.pre_norm(
+                &r.weights,
+                layer,
+                Branch::Ffn,
+                rows,
+                r.p("residual", wave)?,
+                normed,
+                r.raw(),
+            )?;
+        }
         r.core
             .project(&r.weights, layer, up, rows, normed, act, r.raw())?;
         r.core.relu_squared(rows, up, act, r.raw())
@@ -1043,7 +1049,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         if self.ranks.len() == 1 {
             let r = &self.ranks[0];
             return self.segment(0, layer, wave, Section::DenseFfn, || {
-                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::DenseUp)?;
+                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::DenseUp, false)?;
                 let out = r.p("shared_out", wave)?;
                 r.core.project(
                     &r.weights,
@@ -1068,7 +1074,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         }
         for (i, r) in self.ranks.iter().enumerate() {
             self.segment(i, layer, wave, Section::DenseProduce, || {
-                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::DenseUp)?;
+                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::DenseUp, false)?;
                 r.core.project(
                     &r.weights,
                     layer,
@@ -1215,7 +1221,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         if self.ranks.len() == 1 {
             let r = &self.ranks[0];
             self.segment(0, layer, wave, Section::SharedFfn, || {
-                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp)?;
+                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp, true)?;
                 r.core.project(
                     &r.weights,
                     layer,
@@ -1229,7 +1235,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         } else {
             for (i, r) in self.ranks.iter().enumerate() {
                 self.segment(i, layer, wave, Section::SharedProduce, || {
-                    Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp)?;
+                    Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp, i == self.spark)?;
                     r.core.project(
                         &r.weights,
                         layer,
@@ -1356,7 +1362,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 .as_ref()
                 .context("Ergo local combine absent")?;
             return self.segment(0, layer, wave, Section::LocalMoe, || {
-                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp)?;
+                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp, false)?;
                 r.core.project(
                     &r.weights,
                     layer,
@@ -1403,7 +1409,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
 
         for (i, r) in self.ranks.iter().enumerate() {
             self.segment(i, layer, wave, Section::SharedProduce, || {
-                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp)?;
+                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp, false)?;
                 r.core.project(
                     &r.weights,
                     layer,
