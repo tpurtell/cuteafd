@@ -408,9 +408,14 @@ pub fn live_twins_proof(manifest: Option<&std::path::Path>, geometry: &str) -> s
     let text = std::fs::read_to_string(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
     let manifest: Value = serde_json::from_str(&text).map_err(|error| format!("parsing {}: {error}", path.display()))?;
     let programs = manifest["programs"].as_array().ok_or("PROGRAMS.json has no programs")?;
-    let by_name: BTreeMap<&str, &Value> = programs.iter()
-        .filter_map(|entry| Some((entry["name"].as_str()?, entry)))
-        .collect();
+    // Every entry is named and listed once: a duplicate could hide the entry checked.
+    let mut by_name: BTreeMap<&str, &Value> = BTreeMap::new();
+    for entry in programs {
+        let name = entry["name"].as_str().ok_or("PROGRAMS.json entry without a name")?;
+        if by_name.insert(name, entry).is_some() {
+            return Err(format!("PROGRAMS.json lists {name} twice"));
+        }
+    }
     let twin_of = |exact_name: &str, exact: &Value| -> std::result::Result<(), String> {
         let name = cuteafd_ffi::live_program_name(exact_name);
         let twin = by_name.get(name.as_str()).ok_or_else(|| format!("{name} missing"))?;
@@ -424,7 +429,8 @@ pub fn live_twins_proof(manifest: Option<&std::path::Path>, geometry: &str) -> s
     let mut required = 0;
     for entry in programs.iter().filter(|entry| entry["family"].as_str() == Some(geometry)) {
         let name = entry["name"].as_str().ok_or("unnamed program")?;
-        let Some(suffix) = name.strip_prefix(geometry).and_then(|rest| rest.strip_prefix('_')) else { continue };
+        let suffix = name.strip_prefix(geometry).and_then(|rest| rest.strip_prefix('_'))
+            .ok_or_else(|| format!("{geometry} program {name} lacks the {geometry}_ prefix"))?;
         if entry["params"]["live_rows"].as_bool() == Some(true) || !live_twinned(suffix, &entry["params"]) {
             continue;
         }
@@ -435,21 +441,28 @@ pub fn live_twins_proof(manifest: Option<&std::path::Path>, geometry: &str) -> s
         return Err(format!("no {geometry} router program"));
     }
     // The target projections' generic trellis input/output programs (head, drafter and
-    // kv_b shapes stay exact-row).
+    // kv_b shapes stay exact-row). The row-policy table must exist and list at least one
+    // target projection of this architecture; every field it is read for must be present.
     let architecture = geometry.strip_suffix('2').unwrap_or(geometry);
-    let trellis = &manifest["families"]["dense_trellis_k6"];
-    for policy in trellis["row_policies"].as_array().into_iter().flatten() {
-        let shape = policy["shape"].as_str().unwrap_or_default();
+    let policies = manifest["families"]["dense_trellis_k6"]["row_policies"].as_array()
+        .ok_or("PROGRAMS.json has no dense_trellis_k6 row_policies array")?;
+    let mut projections = 0;
+    for policy in policies {
+        let shape = policy["shape"].as_str().ok_or("dense_trellis_k6 row policy without a shape")?;
         let Some(rest) = shape.strip_prefix(architecture).and_then(|rest| rest.strip_prefix('_')) else { continue };
         if ["lm_head", "draft_", "kv_b_"].iter().any(|skip| rest.starts_with(skip)) {
             continue;
         }
         for key in ["native_input", "output_program"] {
-            let Some(program) = policy[key].as_str() else { continue };
+            let program = policy[key].as_str().ok_or_else(|| format!("row policy {shape} has no {key}"))?;
             let exact_name = format!("dense_trellis_k6_{program}");
             let exact = by_name.get(exact_name.as_str()).ok_or_else(|| format!("{exact_name} missing"))?;
             twin_of(&exact_name, exact)?;
         }
+        projections += 1;
+    }
+    if projections == 0 {
+        return Err(format!("dense_trellis_k6 row_policies list no {architecture} target projection"));
     }
     Ok(())
 }
@@ -533,6 +546,9 @@ mod bucket_census_tests {
         let mut bms = program("hy4", "hy4_mla_dsa_decode_i4m", false);
         bms["params"]["kv_cache"] = "i4m:bf16".into();
         programs.extend([bms, program("hy4", "hy4_router_m128", false), program("hy4", "hy4_hc_head", false)]);
+        for name in ["dense_trellis_k6_trellis_input_k6144_bf16", "dense_trellis_k6_trellis_output_n2048_bf16"] {
+            programs.extend(pair("dense_trellis_k6", name));
+        }
         programs
     }
 
@@ -548,7 +564,9 @@ mod bucket_census_tests {
                 "families": {"dense_trellis_k6": trellis}}).to_string()).unwrap();
             path
         };
-        let none = serde_json::json!({});
+        // One target projection whose trellis input/output twins `full_set` ships.
+        let none = serde_json::json!({"row_policies": [
+            {"shape": "hy4_q_a", "native_input": "trellis_input_k6144_bf16", "output_program": "trellis_output_n2048_bf16"}]});
         assert!(live_twins_proof(None, "hy4").is_err());
         let full = write(full_set(), none.clone());
         assert_eq!(live_twins_proof(Some(&full), "hy4"), Ok(()));
@@ -578,14 +596,43 @@ mod bucket_census_tests {
         let trellis = serde_json::json!({"row_policies": [
             {"shape": "hy4_q_a", "native_input": "trellis_input_k6144_bf16", "output_program": "trellis_output_n2048_bf16"},
             {"shape": "hy4_lm_head", "native_input": "trellis_input_k6144_head", "output_program": "trellis_output_n120832_bf16"}]});
-        let mut with_trellis = full_set();
-        with_trellis.extend(pair("dense_trellis_k6", "dense_trellis_k6_trellis_input_k6144_bf16"));
-        with_trellis.push(program("dense_trellis_k6", "dense_trellis_k6_trellis_output_n2048_bf16", false));
-        let missing_output = write(with_trellis.clone(), trellis.clone());
+        let headless = write(full_set(), trellis.clone());
+        assert_eq!(live_twins_proof(Some(&headless), "hy4"), Ok(()));
+        let missing_output = write(full_set().into_iter()
+            .filter(|p| p["name"] != "dense_trellis_k6_trellis_output_n2048_bf16_live").collect(), trellis.clone());
         assert!(live_twins_proof(Some(&missing_output), "hy4").unwrap_err().contains("trellis_output_n2048_bf16_live missing"));
-        with_trellis.push(program("dense_trellis_k6", "dense_trellis_k6_trellis_output_n2048_bf16_live", true));
-        let complete = write(with_trellis, trellis);
-        assert_eq!(live_twins_proof(Some(&complete), "hy4"), Ok(()));
+        // The row-policy table is required, must be an array and must list a target projection
+        // of the launch architecture; a policy missing a field it is read for is not proven.
+        for (trellis, needle) in [
+            (serde_json::json!({}), "row_policies array"),
+            (serde_json::json!({"row_policies": {"shape": "hy4_q_a"}}), "row_policies array"),
+            (serde_json::json!({"row_policies": []}), "no hy4 target projection"),
+            (serde_json::json!({"row_policies": [{"shape": "hy4f_q_a", "native_input": "trellis_input_k6144_bf16",
+                "output_program": "trellis_output_n2048_bf16"}, {"shape": "hy4_lm_head", "native_input": "x",
+                "output_program": "y"}]}), "no hy4 target projection"),
+            (serde_json::json!({"row_policies": [{"native_input": "trellis_input_k6144_bf16"}]}), "without a shape"),
+            (serde_json::json!({"row_policies": [{"shape": "hy4_q_a", "native_input": "trellis_input_k6144_bf16"}]}),
+                "has no output_program"),
+        ] {
+            let path = write(full_set(), trellis);
+            let error = live_twins_proof(Some(&path), "hy4").unwrap_err();
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+        // Duplicate, unnamed or misnamed entries are not proven either.
+        let mut duplicate = full_set();
+        duplicate.push(program("hy4", "hy4_ihc_pre_live", true));
+        let mut unnamed = full_set();
+        unnamed.push(serde_json::json!({"family": "hy4"}));
+        let mut misnamed = full_set();
+        misnamed.push(program("hy4", "router_extra", false));
+        for (programs, needle) in [(duplicate, "twice"), (unnamed, "without a name"), (misnamed, "prefix")] {
+            let path = write(programs, none.clone());
+            let error = live_twins_proof(Some(&path), "hy4").unwrap_err();
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+        let no_families = dir.path().join("PROGRAMS-bare.json");
+        std::fs::write(&no_families, serde_json::json!({"programs": full_set()}).to_string()).unwrap();
+        assert!(live_twins_proof(Some(&no_families), "hy4").unwrap_err().contains("row_policies array"));
     }
 
     /// The published placement inputs: a geometry that ships its router twin proves its
