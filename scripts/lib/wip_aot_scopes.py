@@ -460,8 +460,8 @@ def exl3_codebook_suffix(family, values):
                          f'{source_path} has no routed .mcg, .mul1 or .fitq markers')
     if not trellis_stems or trellis_stems != (mcg_stems | mul1_stems | fitq_stems):
         raise ValueError(f'incomplete routed EXL3 codebook markers in {source_path}')
-    if fitq_stems and family != 'glm5_flash':
-        raise ValueError(f'routed EXL3 FITQ experts run on GLM 5.3 Flash only, not {family} ({source_path})')
+    if fitq_stems and family not in ('glm5_flash', 'qwen4_moe'):
+        raise ValueError(f'routed EXL3 FITQ experts run on GLM 5.3 Flash and Qwen4 MoE only, not {family} ({source_path})')
     return {'.mcg': '', '.mul1': '-mul1', '.fitq': '-fitq'}[present[0]]
 
 
@@ -810,6 +810,13 @@ def family_scopes(cards, config_reader):
             if not 0 <= count <= 8:
                 raise ValueError(f'invalid Spark TP {count}')
             env['CUTEAFD_WIP_QWEN4_MOE_AOT'] = 'ON'
+            if expert_format(family, values) == 'exl3':
+                # Qwen4-35B-A3B K4 MC (#610): the shared EXL3 executor's coordinator package,
+                # MCG/MUL1 at K4/K5 or FITQ at its t4/t6 tiers. MC layouts are RTX-only.
+                if count:
+                    raise ValueError(f'Qwen4 MoE MC EXL3 experts have no Spark layout (Spark TP {count})')
+                suffix = exl3_codebook_suffix(family, values)
+                scopes.add('qwen4moe:exl3-k46-fitq' if suffix == '-fitq' else 'qwen4moe:exl3-k45' + suffix)
         # EXLR8 v2 checkpoints retain family coordinator programs without expert packages;
         # Kimi EXLR8 v4 uses PMUL programs (CUTEAFD_WIP_REQUIRES_PMUL), not GLM EXLR8 v2 AOT.
         exlr8 = bool(values.get('EXLR8_MANIFEST')) and family != 'kimi_k3'
