@@ -90,6 +90,28 @@ pub(crate) fn sealed_attention(seals: Option<(&PrefillSealer, &dyn BmsPageSealer
     Ok(())
 }
 
+/// [`RankPrograms::probe`] over spec lookups (`exact`, `live` for an optional twin).
+/// BMS writers and readers have no twins and `bind_with_formats` never looks one up:
+/// neither does this, so a BMS launch never fails over a twin's spec (#693 R1).
+fn probe_specs<'s>(exact: impl Fn(&str) -> Result<&'s cuteafd_ffi::programs::ProgramSpec>,
+    live: impl Fn(&str) -> Result<Option<&'s cuteafd_ffi::programs::ProgramSpec>>, ranks: usize,
+    full: cuteafd_core::GqaRowServingLayout, sliding: cuteafd_core::GqaRowServingLayout, max_rows: usize)
+    -> Result<super::live_rows::Probe> {
+    let prefix = programs::prefix(ranks)?;
+    let mut probe = super::live_rows::Probe::default();
+    for name in programs::SECTION_STEMS.iter().filter_map(|stem| programs::name_for_formats(prefix, stem, full, sliding)) {
+        let spec = exact(&name)?;
+        probe.program_edges.extend(super::live_rows::program_edges(&spec.geometry, max_rows));
+        let live_name = cuteafd_ffi::live_program_name(&name);
+        let twin = if full.bms_layout().is_some() { None } else { live(&live_name)? };
+        match twin {
+            Some(twin) => cuteafd_ffi::validate_live_twin(spec, twin, &[])?,
+            None => probe.missing.push(live_name),
+        }
+    }
+    Ok(probe)
+}
+
 /// Bound programs of one rank, by stem (`muse_` or `muse2_` resolved).
 pub(crate) struct RankPrograms<'a> {
     bound: BTreeMap<String, Program<'a>>,
@@ -156,19 +178,7 @@ impl<'a> RankPrograms<'a> {
     /// spec that `bind_with_formats` would refuse fails here too.
     pub(crate) fn probe(programs: &Programs<'_>, ranks: usize, full: cuteafd_core::GqaRowServingLayout,
         sliding: cuteafd_core::GqaRowServingLayout, max_rows: usize) -> Result<super::live_rows::Probe> {
-        let prefix = programs::prefix(ranks)?;
-        let mut probe = super::live_rows::Probe::default();
-        for name in programs::SECTION_STEMS.iter().filter_map(|stem| programs::name_for_formats(prefix, stem, full, sliding)) {
-            let exact = programs.spec(&name)?;
-            probe.program_edges.extend(super::live_rows::program_edges(&exact.geometry, max_rows));
-            let live_name = cuteafd_ffi::live_program_name(&name);
-            // BMS writers and readers have no twins: `bind_with_formats` binds none.
-            match programs.spec_optional(&live_name)?.filter(|_| full.bms_layout().is_none()) {
-                Some(spec) => cuteafd_ffi::validate_live_twin(exact, spec, &[])?,
-                None => probe.missing.push(live_name),
-            }
-        }
-        Ok(probe)
+        probe_specs(|name| programs.spec(name), |name| programs.spec_optional(name), ranks, full, sliding, max_rows)
     }
 
     /// The full-layer KV serving format these programs were bound for.
@@ -926,6 +936,39 @@ impl RankDevice<'_, '_> {
 mod tests {
     use super::*;
     use cuteafd_loader::families::muse_spark::lane::LanePlanes;
+
+    /// #693 R1: admission's spec probe never looks up a twin on BMS full pages (their
+    /// writers and readers have none), so a twin spec error cannot fail a BMS launch; on
+    /// other formats it reads twins and route edges as `bind_with_formats` binds them.
+    #[test]
+    fn spec_probe_skips_twin_lookups_on_bms_pages() {
+        use cuteafd_core::GqaRowServingLayout::{I4m, I8};
+        use cuteafd_ffi::programs::ProgramSpec;
+        let spec = |name: String, live: bool| {
+            let mut pointers = vec!["x".to_owned()];
+            if live { pointers.push(cuteafd_ffi::LIVE_ROWS_POINTER.to_owned()); }
+            let mut geometry = serde_json::json!({"tiles_by_rows": [[8, [64, 64]], [16, [64, 128]]]});
+            if live { geometry["live_rows"] = true.into(); }
+            ProgramSpec { name, pointers, scalar_kinds: vec![0], scratch: Default::default(), capacity_rows: 64, geometry }
+        };
+        let names = programs::SECTION_STEMS.iter()
+            .filter_map(|stem| programs::name_for_formats(programs::prefix(1).unwrap(), stem, I8, I8)).collect::<Vec<_>>();
+        let bms = programs::SECTION_STEMS.iter()
+            .filter_map(|stem| programs::name_for_formats(programs::prefix(1).unwrap(), stem, I4m, I8)).collect::<Vec<_>>();
+        let exact: BTreeMap<String, ProgramSpec> = names.iter().chain(&bms)
+            .map(|name| (name.clone(), spec(name.clone(), false))).collect();
+        let twins: BTreeMap<String, ProgramSpec> = names.iter().skip(1)
+            .map(|name| { let live = cuteafd_ffi::live_program_name(name); (live.clone(), spec(live, true)) }).collect();
+        let lookup = |name: &str| exact.get(name).with_context(|| format!("no {name}"));
+        let probe = probe_specs(lookup, |name| Ok(twins.get(name)), 1, I8, I8, 64).unwrap();
+        assert_eq!(probe.missing, [cuteafd_ffi::live_program_name(&names[0])]);
+        assert!(probe.program_edges.iter().all(|&rows| rows == 8 || rows == 16) && !probe.program_edges.is_empty());
+        // BMS: every twin is missing without one lookup (a failing lookup would fail the launch).
+        let probe = probe_specs(lookup, |name| anyhow::bail!("record ABI differs for {name}"), 1, I4m, I8, 64).unwrap();
+        assert_eq!(probe.missing, bms.iter().map(|name| cuteafd_ffi::live_program_name(name)).collect::<Vec<_>>());
+        // Elsewhere a twin lookup error still fails, as binding would.
+        assert!(probe_specs(lookup, |name| anyhow::bail!("record ABI differs for {name}"), 1, I8, I8, 64).is_err());
+    }
 
     /// One launch-rows scratch serves every full layer: each layer's writer launch precedes its
     /// seals (`attention_prefix`), and [`sealed_attention`] enqueues the launch-row seals before
