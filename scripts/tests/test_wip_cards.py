@@ -1914,9 +1914,9 @@ def test_cleanup_keeps_every_seed_candidate_strict_without_a_record(monkeypatch,
 
 
 def test_cleanup_requires_every_claim_a_build_still_holds(monkeypatch, capsys):
-    """#692 R1: claim_root leaves a task-owned root on every candidate it marks. A sealed build
-    releases the unused ones; a claim it could not release stays required, while a candidate
-    never claimed (or already released) is skipped when down."""
+    """#692: claim_root may leave a task-owned root on every seed candidate it contacts. A sealed
+    build releases the unused ones; a claim whose release was not confirmed stays required, while
+    a released candidate is skipped when down."""
     import subprocess
     held = {**_AUTO_SEED, 'seed_used': 'cassowary', 'seed_claims': ['rhea']}
     with pytest.raises(subprocess.CalledProcessError):
@@ -1925,32 +1925,11 @@ def test_cleanup_requires_every_claim_a_build_still_holds(monkeypatch, capsys):
         _cleanup(monkeypatch, held, down={'cassowary'})
     _cleanup(monkeypatch, held, down={'kakapo', 'moa'})
     assert '# cleanup skips unreachable kakapo' in capsys.readouterr().out
-    # A failed build: every claimed candidate may hold the build; an unclaimed one holds nothing.
-    failed = {**_AUTO_SEED, 'seed_used': None, 'seed_claims': ['kakapo', 'cassowary']}
-    for down in ('kakapo', 'cassowary'):
+    # A failed build: every claim stays required.
+    failed = {**_AUTO_SEED, 'seed_used': None, 'seed_claims': ['kakapo', 'cassowary', 'rhea', 'moa']}
+    for down in failed['seed_claims']:
         with pytest.raises(subprocess.CalledProcessError):
             _cleanup(monkeypatch, failed, down={down})
-    _cleanup(monkeypatch, failed, down={'rhea', 'moa'})
-
-
-def test_claim_root_returns_the_seed_candidates_it_marked(monkeypatch):
-    import subprocess
-    claimed = []
-
-    def fake_run(cmd, *args, **kwargs):
-        host = 'raptor' if cmd[0] != 'ssh' else cmd[3]
-        if host == 'cassowary':
-            raise subprocess.CalledProcessError(255, cmd, stderr='ssh: connect to host cassowary: No route to host')
-        return subprocess.CompletedProcess(cmd, 0, '', '')
-
-    monkeypatch.setattr(cards, 'run', fake_run)
-    monkeypatch.setattr(cards, 'owner_marker_script', lambda *args, **kwargs: 'pass')
-    arm = {'build_role': 'both', 'instance': 'i692', 'slot': 'claude-i692', 'seed_explicit': False}
-    claimed = cards.claim_root(Path('/nonexistent/wip-i692'), 'task-692', arm, 'a' * 40,
-                               ['kakapo', 'cassowary', 'rhea'], ['ostrich', 'rhea'])
-    assert claimed == ['kakapo']
-    assert cards.claim_root(Path('/nonexistent/wip-i692'), 'task-692', {**arm, 'build_role': 'coordinator'},
-                            'a' * 40, ['kakapo'], []) == []
 
 
 @pytest.mark.parametrize('status', [0, 1])
@@ -1964,7 +1943,14 @@ def test_build_records_the_seed_wip_sh_sealed_on(monkeypatch, tmp_path, status):
                         ('seed_option_capable', True), ('lan_seeds_known', ('kakapo', 'cassowary')),
                         ('toolchain_hash', 'abc')):
         monkeypatch.setattr(cards, name, lambda *args, value=value, **kwargs: value)
-    monkeypatch.setattr(cards, 'claim_root', lambda *args, **kwargs: ['kakapo', 'cassowary', 'moa'])
+    state = tmp_path / 'state'
+    claims_before_contact = []
+
+    def fake_claim(*args, **kwargs):
+        # An unacknowledged marker write must still be on record: the plan already lists every claim.
+        claims_before_contact.extend(json.loads((state / 'plan.json').read_text())['arms']['base']['seed_claims'])
+
+    monkeypatch.setattr(cards, 'claim_root', fake_claim)
     monkeypatch.setattr(cards, 'cleanup_script', lambda *args, **kwargs: 'pass')
     released = []
 
@@ -1989,7 +1975,6 @@ def test_build_records_the_seed_wip_sh_sealed_on(monkeypatch, tmp_path, status):
     arms = {'base': {'instance': 'i692', 'slot': 'claude-i692'}}
     card = {'name': 'c', 'config': 'unused', 'sparks': ['ostrich', 'emu'],
             'resolved_values': {'SPARK_COUNT': '2', 'MODEL_ID': 'x/y'}}
-    state = tmp_path / 'state'
     state.mkdir()
     build = lambda: cards.build_arms({'base': 'a' * 40}, arms, [card], state, 'task-692', False, 'auto')
     if status:
@@ -2000,5 +1985,6 @@ def test_build_records_the_seed_wip_sh_sealed_on(monkeypatch, tmp_path, status):
     saved = json.loads((state / 'plan.json').read_text())['arms']['base']
     assert saved['seed_used'] == (None if status else 'cassowary')
     assert saved['seed_candidates'] == ['kakapo', 'cassowary', 'rhea', 'moa']
-    assert released == ([] if status else ['kakapo', 'moa'])
-    assert saved['seed_claims'] == (['kakapo', 'cassowary', 'moa'] if status else ['moa'])
+    assert claims_before_contact == ['kakapo', 'cassowary', 'rhea', 'moa']
+    assert released == ([] if status else ['kakapo', 'rhea', 'moa'])
+    assert saved['seed_claims'] == (['kakapo', 'cassowary', 'rhea', 'moa'] if status else ['moa'])

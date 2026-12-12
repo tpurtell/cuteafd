@@ -3550,6 +3550,24 @@ def test_v41_reuses_the_bounded_snapshot_resolution(tmp_path: Path) -> None:
     assert not any(" plan " in line and "--deployment" in line for line in hung.stderr.splitlines())
 
 
+def test_revision_discovery_is_bounded(tmp_path: Path) -> None:
+    """#692: with MODEL_REVISION empty the launcher reads the cache's refs/main under the SparkNest
+    deadline, so a mount that stalls there names the mount instead of hanging the launch."""
+    tools = tmp_path / "hang-tools"
+    tools.mkdir()
+    # The revision helper reading refs/main never returns (a stalled mount).
+    (tools / "python3").write_text("#!/usr/bin/env bash\n"
+                                   '[[ "$*" != *"--resolve-revision"* ]] || exec sleep 600\n'
+                                   f'exec {shutil.which("python3")} "$@"\n')
+    (tools / "python3").chmod(0o755)
+    result = _family_launch_result(tmp_path, GLMF_CONFIG, "test/glmf", _GLMF_SPARKS.format(1), launch_timeout=60,
+                                   extra_env={"PATH": f"{tools}:{tmp_path / 'bin'}:{os.environ['PATH']}",
+                                              "CUTEAFD_NEST_CHECK_SECONDS": "1"})
+    assert result.returncode in (1, 2), result.stderr
+    assert "resolving the revision of test/glmf" in result.stderr and "did not answer in time" in result.stderr
+    assert not any("cuteafd plan" in line for line in result.stderr.splitlines())
+
+
 @pytest.mark.parametrize("mode", ["auto", "local", "spark"])
 def test_v41_validates_and_forwards_host_cache_placement(tmp_path: Path, mode: str) -> None:
     """Review #1301 I3 + Item #570 PR 1a: launch_deepseek_v41 forwards HOST_CACHE_PLACEMENT to both plan and serve."""

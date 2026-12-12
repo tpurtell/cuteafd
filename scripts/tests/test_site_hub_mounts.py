@@ -137,3 +137,51 @@ def test_bounded_resolution_names_the_mount(tmp_path):
     assert run(str(tmp_path / "link")).stdout.strip() == str((tmp_path / "real").resolve())
     stuck = run(str(tmp_path / "stuck"))
     assert stuck.returncode == 2 and "did not answer in time (SparkNest mount)" in stuck.stderr
+
+
+def test_a_failed_link_walk_fails_closed(tmp_path):
+    """#692: a link walk that fails (I/O or permission error, no output) is not a clean snapshot."""
+    import os
+    import shutil
+    hf = tmp_path / "hf"
+    snapshot(hf / "hub", "org/main")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "find").write_text("#!/usr/bin/env bash\n"
+                                '[[ "$*" != *"/snapshots/rev"* ]] || exit 1\n'
+                                f'exec {shutil.which("find")} "$@"\n')
+    (tools / "find").chmod(0o755)
+    result = subprocess.run(["bash", "-euo", "pipefail", "-c", 'source "$1"; release_hub_mounts "$2" 1 "$3" "$4"',
+                             "test", str(COMMON), str(tmp_path / "absent"), str(hf),
+                             "hub/models--org--main/snapshots/rev"],
+                            text=True, capture_output=True, timeout=120, env={"PATH": f"{tools}:{os.environ['PATH']}"})
+    assert result.returncode == 2 and "the walk failed" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("helper", [True, False])
+def test_revision_discovery_is_bounded(tmp_path, helper):
+    """#692: with MODEL_REVISION empty, reading the cache's refs/main (through the Python helper or
+    the shell fallback) runs under the SparkNest deadline."""
+    import os
+    import shutil
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    for name in ("release-common.sh", "cdi-gpus.sh", *(("wip_aot_scopes.py",) if helper else ())):
+        shutil.copy(COMMON.parent / name, lib / name)
+    hf = tmp_path / "hf"
+    snapshot(hf / "hub", "org/main")
+    (hf / "hub/models--org--main/refs").mkdir()
+    (hf / "hub/models--org--main/refs/main").write_text("rev")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for tool in ("python3", "cat"):
+        (tools / tool).write_text("#!/usr/bin/env bash\n"
+                                  '[[ "$*" != *"--resolve-revision"* && "$*" != *"refs/main"* ]] || exec sleep 600\n'
+                                  f'exec {shutil.which(tool)} "$@"\n')
+        (tools / tool).chmod(0o755)
+    run = lambda seconds: subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", 'source "$1"; release_resolve_model_revision org/main "" "$2"',
+         "test", str(lib / "release-common.sh"), str(hf)], text=True, capture_output=True, timeout=120,
+        env={"PATH": f"{tools}:{os.environ['PATH']}", "CUTEAFD_NEST_CHECK_SECONDS": seconds, "HF_HUB_OFFLINE": "1"})
+    stuck = run("1")
+    assert stuck.returncode != 0 and "did not answer in time (SparkNest mount)" in stuck.stderr, stuck.stderr

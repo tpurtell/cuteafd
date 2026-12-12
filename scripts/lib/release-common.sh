@@ -27,7 +27,8 @@ release_hub_mounts() {
   local namespace="$1" site="$2" hf="$3" relative="$4" hub probe status=0
   probe="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" bash -c '
     snapshot="$(readlink -f "$1")" && [[ -d "$snapshot" ]] || exit 3
-    if find "$snapshot" -xtype l -print -quit | grep -q .; then exit 4; fi
+    links="$(find "$snapshot" -xtype l -print -quit)" || exit 7
+    [[ -z "$links" ]] || exit 4
     if (($3)); then
       hub="$(readlink -f "$2/hub")" && [[ -d "$hub" ]] || exit 5
     else
@@ -41,6 +42,7 @@ release_hub_mounts() {
     4) release_die "model snapshot has dangling links: $hf/$relative" ;;
     5) release_die "missing hub: $hf/hub" ;;
     6) release_die "missing namespace hub: $namespace/hf-home" ;;
+    7) release_die "cannot check links of snapshot $hf/$relative: the walk failed" ;;
     124|137) release_die "checkpoint unavailable: checking $hf/$relative did not answer in time (SparkNest mount)" ;;
     *) release_die "checking $hf/$relative failed (status $status)" ;;
   esac
@@ -1332,8 +1334,15 @@ release_resolve_model_revision() (
     local -a cmd=(python3 "$helper" --resolve-revision --model "$model")
     [[ -z "$explicit" ]] || cmd+=(--revision "$explicit")
     [[ -z "$hf_home" ]] || cmd+=(--hf-home "$hf_home")
-    { error="$("${cmd[@]}" 2>&1 >&3)"; } 3>&1 || status=$?
+    # The lookup reads the cache's refs/main (possibly on SparkNest): bounded
+    # like release_hub_mounts' probe (#692).
+    { error="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" "${cmd[@]}" 2>&1 >&3)"; } 3>&1 || status=$?
     ((status != 0)) || return 0
+    if ((status == 124 || status == 137)); then
+      printf 'cuteafd release: checkpoint unavailable: resolving the revision of %s in %s did not answer in time (SparkNest mount)\n' \
+        "$model" "${hf_home:-${HF_HOME:-$HOME/.cache/huggingface}}/hub" >&2
+      return "$status"
+    fi
     case "${error##*$'\n'}" in
       "WIP AOT: CUTEAFD_TEST_PYTHON is set, but its Python is not a file that can be run"|"WIP AOT: CUTEAFD_GATE_VENV is set, but its Python is not a file that can be run")
         printf 'cuteafd release: %s\n' "${error##*$'\n'}" | sed 's/WIP AOT: //' >&2
@@ -1357,11 +1366,15 @@ release_resolve_model_revision() (
     return
   fi
   local root="${hf_home:-${HF_HOME:-$HOME/.cache/huggingface}}/hub/models--${model//\//--}"
-  local rev=""
-  if [[ -s "$root/refs/main" ]]; then
-    rev="$(cat "$root/refs/main" 2>/dev/null)" || { echo "cuteafd release: cannot read local refs/main" >&2; return 1; }
-    rev="$(release_trim "$rev")"
+  local rev="" status=0
+  rev="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" bash -c '[[ ! -s "$1" ]] || cat "$1"' release-ref "$root/refs/main" 2>/dev/null)" ||
+    status=$?
+  if ((status == 124 || status == 137)); then
+    echo "cuteafd release: checkpoint unavailable: reading $root/refs/main did not answer in time (SparkNest mount)" >&2
+    return "$status"
   fi
+  ((status == 0)) || { echo "cuteafd release: cannot read local refs/main" >&2; return 1; }
+  rev="$(release_trim "$rev")"
   [[ -n "$rev" ]] || { echo "cuteafd release: local refs/main is missing or empty for $model" >&2; return 1; }
   printf '%s\n' "$rev"
 )
