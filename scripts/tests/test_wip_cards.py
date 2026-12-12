@@ -1913,16 +1913,69 @@ def test_cleanup_keeps_every_seed_candidate_strict_without_a_record(monkeypatch,
     _cleanup(monkeypatch, {**_AUTO_SEED, 'staged_hosts': [], 'build_role': 'coordinator'}, down={down})
 
 
+def test_cleanup_requires_every_claim_a_build_still_holds(monkeypatch, capsys):
+    """#692 R1: claim_root leaves a task-owned root on every candidate it marks. A sealed build
+    releases the unused ones; a claim it could not release stays required, while a candidate
+    never claimed (or already released) is skipped when down."""
+    import subprocess
+    held = {**_AUTO_SEED, 'seed_used': 'cassowary', 'seed_claims': ['rhea']}
+    with pytest.raises(subprocess.CalledProcessError):
+        _cleanup(monkeypatch, held, down={'rhea'})
+    with pytest.raises(subprocess.CalledProcessError):
+        _cleanup(monkeypatch, held, down={'cassowary'})
+    _cleanup(monkeypatch, held, down={'kakapo', 'moa'})
+    assert '# cleanup skips unreachable kakapo' in capsys.readouterr().out
+    # A failed build: every claimed candidate may hold the build; an unclaimed one holds nothing.
+    failed = {**_AUTO_SEED, 'seed_used': None, 'seed_claims': ['kakapo', 'cassowary']}
+    for down in ('kakapo', 'cassowary'):
+        with pytest.raises(subprocess.CalledProcessError):
+            _cleanup(monkeypatch, failed, down={down})
+    _cleanup(monkeypatch, failed, down={'rhea', 'moa'})
+
+
+def test_claim_root_returns_the_seed_candidates_it_marked(monkeypatch):
+    import subprocess
+    claimed = []
+
+    def fake_run(cmd, *args, **kwargs):
+        host = 'raptor' if cmd[0] != 'ssh' else cmd[3]
+        if host == 'cassowary':
+            raise subprocess.CalledProcessError(255, cmd, stderr='ssh: connect to host cassowary: No route to host')
+        return subprocess.CompletedProcess(cmd, 0, '', '')
+
+    monkeypatch.setattr(cards, 'run', fake_run)
+    monkeypatch.setattr(cards, 'owner_marker_script', lambda *args, **kwargs: 'pass')
+    arm = {'build_role': 'both', 'instance': 'i692', 'slot': 'claude-i692', 'seed_explicit': False}
+    claimed = cards.claim_root(Path('/nonexistent/wip-i692'), 'task-692', arm, 'a' * 40,
+                               ['kakapo', 'cassowary', 'rhea'], ['ostrich', 'rhea'])
+    assert claimed == ['kakapo']
+    assert cards.claim_root(Path('/nonexistent/wip-i692'), 'task-692', {**arm, 'build_role': 'coordinator'},
+                            'a' * 40, ['kakapo'], []) == []
+
+
 @pytest.mark.parametrize('status', [0, 1])
 def test_build_records_the_seed_wip_sh_sealed_on(monkeypatch, tmp_path, status):
     """#692: build_arms keeps the seed wip.sh recorded for a sealed build in plan.json (cleanup's
-    input); a failed build records none, so cleanup keeps every candidate strict."""
+    input) and releases the other claimed candidates' roots, keeping a claim on a host that did not
+    answer; a failed build records no seed and releases nothing, so every claim stays strict."""
+    import subprocess
     monkeypatch.setattr(cards.cuteafd_paths, 'builds_root', lambda repo: tmp_path / 'builds')
     for name, value in (('build_scopes', {}), ('build_lock_mode', 'native-phase'), ('build_slot_capable', True),
                         ('seed_option_capable', True), ('lan_seeds_known', ('kakapo', 'cassowary')),
                         ('toolchain_hash', 'abc')):
         monkeypatch.setattr(cards, name, lambda *args, value=value, **kwargs: value)
-    monkeypatch.setattr(cards, 'claim_root', lambda *args, **kwargs: None)
+    monkeypatch.setattr(cards, 'claim_root', lambda *args, **kwargs: ['kakapo', 'cassowary', 'moa'])
+    monkeypatch.setattr(cards, 'cleanup_script', lambda *args, **kwargs: 'pass')
+    released = []
+
+    def fake_run(cmd, *args, **kwargs):
+        host = 'raptor' if cmd[0] != 'ssh' else cmd[3]
+        released.append(host)
+        if host == 'moa':
+            raise subprocess.CalledProcessError(255, cmd, stderr='ssh: connect to host moa: No route to host')
+        return subprocess.CompletedProcess(cmd, 0, 'verified absent', '')
+
+    monkeypatch.setattr(cards, 'run', fake_run)
 
     def fake_build(cmd, *args, **kwargs):
         if any(str(part).endswith('wip.sh') for part in cmd):
@@ -1947,3 +2000,5 @@ def test_build_records_the_seed_wip_sh_sealed_on(monkeypatch, tmp_path, status):
     saved = json.loads((state / 'plan.json').read_text())['arms']['base']
     assert saved['seed_used'] == (None if status else 'cassowary')
     assert saved['seed_candidates'] == ['kakapo', 'cassowary', 'rhea', 'moa']
+    assert released == ([] if status else ['kakapo', 'moa'])
+    assert saved['seed_claims'] == (['kakapo', 'cassowary', 'moa'] if status else ['moa'])

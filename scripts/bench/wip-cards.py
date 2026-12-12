@@ -5648,25 +5648,50 @@ def recorded_seed(arm):
     return host if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', host) else None
 
 
+def cleanup_command(arm, task, host):
+    """The command that removes this task's slot (and an emptied instance root) on `host`."""
+    script = cleanup_script(arm, task, local=host == 'raptor')
+    return ['python3', '-c', script] if host == 'raptor' else ['ssh', '-o', 'BatchMode=yes', host, shlex.join(['python3', '-c', script])]
+
+
+def release_unused_claims(arm, task):
+    """After a sealed build, remove the task-owned roots claim_root left on seed
+    candidates wip.sh did not build on (#692). Returns the claims still held (a
+    host that did not answer), which cleanup then requires."""
+    held = []
+    for host in arm.get('seed_claims', []):
+        if host == arm.get('seed_used'):
+            continue
+        try:
+            print(run(cleanup_command(arm, task, host)).stdout.strip())
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            print(f'# unused seed claim on {host} kept for cleanup: {error}')
+            held.append(host)
+    return held
+
+
 def cleanup(arms, task, dry, seed=None):
     for arm in arms.values():
         if 'wip_instance' in arm or 'release' in arm:
             continue  # External sealed builds and release images are never owned by this task.
-        used = arm.get('seed_used')
+        used, claims = arm.get('seed_used'), arm.get('seed_claims')
         hosts = dict.fromkeys(('raptor', *HOSTS, *SEED_HOSTS, *arm.get('seed_candidates', []), *arm.get('cleanup_hosts', []), *([used] if used else []), *([seed] if seed and seed != 'auto' else [])))
         # Every host is swept, but only raptor, the hosts the slot was staged to
-        # and the seed that compiled it must answer: a Spark the build never
-        # staged to (or a seed that did not compile it) holds none of this root,
-        # so while it is unreachable it is skipped with a note (#682). An
-        # automatic seed is one of seed_candidates; with no record of which one
-        # wip.sh used, a Spark build keeps every candidate strict (#692). A plan
-        # from before staged_hosts was recorded keeps every host strict.
+        # and the seeds that may hold a root of this task must answer: a Spark the
+        # build never staged to (or claimed) holds none of it, so while it is
+        # unreachable it is skipped with a note (#682). Those seeds (#692) are the
+        # one that compiled it (seed_used) and every candidate claim_root marked
+        # whose root a sealed build could not release (seed_claims). A plan from
+        # before seed_claims keeps every candidate of a Spark build strict, and
+        # one from before staged_hosts keeps every host strict.
         staged = arm.get('staged_hosts')
-        seeds = [used] if used else arm.get('seed_candidates', []) if arm.get('build_role', 'both') == 'both' else []
+        if claims is None:
+            seeds = [used] if used else arm.get('seed_candidates', []) if arm.get('build_role', 'both') == 'both' else []
+        else:
+            seeds = [*claims, *([used] if used else [])]
         required = set(hosts) if staged is None else {'raptor', *staged, *seeds, *([seed] if seed and seed != 'auto' else [])}
         for host in hosts:
-            script = cleanup_script(arm, task, local=host == 'raptor')
-            cmd = ['python3', '-c', script] if host == 'raptor' else ['ssh', '-o', 'BatchMode=yes', host, shlex.join(['python3', '-c', script])]
+            cmd = cleanup_command(arm, task, host)
             print(shlex.join(cmd))
             if not dry:
                 try:
@@ -5972,12 +5997,14 @@ def claim_root(root, task, arm, revision, seed_candidates, staged, dry=False):
     choose it either); any other failure, including an unreachable staged host,
     stops the build. Claiming first keeps a root that a failed or interrupted run
     leaves behind owned by this task, so a later --resume never has to adopt an
-    unowned root."""
+    unowned root. Returns the seed candidates outside `staged` it marked: each
+    holds a task-owned root until a sealed build releases it (#692)."""
     seed_hosts = [h for h in seed_candidates if h not in staged]
     hosts = tuple(dict.fromkeys(('raptor', *staged, *seed_hosts))) if arm['build_role'] == 'both' else ('raptor',)
     unused = [h for h in HOSTS if h not in hosts]
     if arm['build_role'] == 'both' and unused:
         print(f"# owner marker skips Sparks this build does not stage to: {','.join(unused)}")
+    claimed = []
     for host in hosts:
         if dry:
             continue
@@ -5990,6 +6017,10 @@ def claim_root(root, task, arm, revision, seed_candidates, staged, dry=False):
             if arm['seed_explicit'] or host not in seed_hosts or error.returncode != 255:
                 raise inline_check_error(error, host, 'owner marker', arm['instance']) from None
             print(f'# build seed {host} unreachable; wip.sh will not choose it')
+            continue
+        if arm['build_role'] == 'both' and host in seed_hosts:
+            claimed.append(host)
+    return claimed
 
 
 def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
@@ -6069,7 +6100,9 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
             lane_a, lane_b = seed_lanes(host, dry)
             values.update({f'SPARK_{i}_HOST': host, f'SPARK_{i}_LANE_A': lane_a, f'SPARK_{i}_LANE_B': lane_b})
         build_config.write_text(''.join(f'{k}={v}\n' for k, v in sorted(values.items())))
-        claim_root(root, task, arm, revision, seed_candidates, hosts, dry)
+        arm['seed_claims'] = claim_root(root, task, arm, revision, seed_candidates, hosts, dry)
+        if not dry:
+            save(state / 'plan.json', {'task': task, 'arms': arms, 'jobs': []})
         # Only the submodules a WIP build reads, from the local module stores
         # (scripts/build/wip-source-checkout.sh, verified against the tree locks).
         checkout = REPO / 'scripts/build/wip-source-checkout.sh'
@@ -6112,9 +6145,12 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
                         failed = run_build(cmd, env=env, cwd=source, timeout=BUILD_RUN_TIMEOUT_S)
                     finally:
                         # The seed wip.sh built on, for cleanup (#692). Only a sealed
-                        # build's record names it; after a failure any candidate may
-                        # hold the root, so cleanup keeps them all strict.
+                        # build's record names it: then the other claimed candidates'
+                        # roots are released now. After a failure any claimed candidate
+                        # may hold the build, so cleanup keeps every claim strict.
                         arm['seed_used'] = recorded_seed(arm) if failed == 0 else None
+                        if arm['seed_used']:
+                            arm['seed_claims'] = release_unused_claims(arm, task)
                         save(state / 'plan.json', {'task': task, 'arms': arms, 'jobs': []})
                     if failed:
                         raise ValueError('build failed: ' + name)
