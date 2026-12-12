@@ -461,6 +461,27 @@ impl Manifest {
             Some(other) => anyhow::bail!("unknown EXL3 fc2_dtype {other}"),
         }
     }
+    /// The owner buffers of a row-addressed program inside its live-row arena:
+    /// (name, offset, live bytes, zero on create). Row- and route-scaled planes
+    /// shrink with admitted rows; a FITQ WS A8 workspace is always its whole
+    /// zeroed contract extent, whatever the rows.
+    fn segment_buffers(&self, regions: &BTreeMap<String, (usize, usize)>,
+        fitq_ws_a8: Option<&super::fitq_ws_a8::Contract>) -> Result<Vec<(String, usize, usize, bool)>> {
+        let mut owners = Vec::new();
+        for (name, spec) in &self.buffers {
+            if name != &spec.allocation || name == "input" { continue; }
+            let (offset, bytes) = *regions.get(name).with_context(|| format!("EXL3 segment buffer {name} has no region"))?;
+            ensure!(bytes <= spec.bytes, "EXL3 segment region {name} exceeds its compiled extent");
+            owners.push((name.clone(), offset, bytes, spec.zero_on_create));
+        }
+        if let Some(contract) = fitq_ws_a8 {
+            ensure!(owners.iter().any(|(name, _, bytes, zero)| name == "workspace" && *zero
+                && Some(*bytes) == contract.workspace_words.checked_mul(4)),
+                "FITQ WS A8 segment workspace must be its whole zero-on-create contract extent");
+        }
+        Ok(owners)
+    }
+
     /// The FITQ WS A8 scratch contract of an `a8` export, validated against its
     /// own buffers; `None` for A16.
     fn fitq_ws_a8(&self) -> Result<Option<&super::fitq_ws_a8::Contract>> {
@@ -1171,9 +1192,9 @@ impl<'a> Exl3Execution<'a> {
         );
         // The fused direct-reduce owns a zeroed accumulator that every launch
         // returns to zero: one private zero-on-create allocation per execution
-        // (never a shared or segment arena), driven by the token-sum epilogue.
+        // (never a shared arena), driven by the token-sum epilogue. A merged-wave
+        // program's workspace is its own arena region, zeroed below (#659).
         let fitq_ws_a8 = meta.fitq_ws_a8()?.cloned();
-        // A merged-wave A8 program's workspace is its own zeroed arena region.
         ensure!(fitq_ws_a8.is_none() || epilogue == Exl3Epilogue::Sum,
             "FITQ WS A8 exports bind only a token-sum execution");
         let device = library.cuda_get_device()?;
@@ -1194,16 +1215,14 @@ impl<'a> Exl3Execution<'a> {
             Scratch::Segment { arena, regions, rows } => (None, Some((arena, regions, rows))),
         };
         if let Some((arena, regions, rows)) = &segment {
-            for (name, spec) in &meta.buffers {
-                if name != &spec.allocation || name == "input" { continue; }
-                // Live-row extents: row- and route-scaled planes shrink with admitted rows.
-                let (offset, bytes) = *regions.get(name).with_context(|| format!("EXL3 segment buffer {name} has no region"))?;
-                ensure!(bytes <= spec.bytes, "EXL3 segment region {name} exceeds its compiled extent");
+            for (name, offset, bytes, zero) in meta.segment_buffers(regions, fitq_ws_a8.as_ref())? {
                 ensure!(offset + bytes <= arena.buffer.bytes, "EXL3 segment region exceeds the arena");
                 let buffer = CuteafdDeviceBuffer { ptr: arena.buffer.ptr.cast::<u8>().wrapping_add(offset).cast(), bytes,
                     ..arena.buffer };
-                if spec.zero_on_create { library.copy_h2d(buffer, &vec![0; bytes])?; }
-                pointers.insert(name.clone(), buffer);
+                // The arena allocation is uninitialized: zero-on-create regions (the A8
+                // accumulator workspace) are zeroed before any launch reads them.
+                if zero { library.copy_h2d(buffer, &vec![0; bytes])?; }
+                pointers.insert(name, buffer);
             }
             for (name, spec) in &meta.buffers {
                 if name == &spec.allocation || name == "input" { continue; }
@@ -1411,8 +1430,7 @@ impl<'a> Exl3Execution<'a> {
         let wire = if modules.owner.wire.is_some() {
             Some(DeviceAllocation::new(library, decoded_rows * meta.hidden * 2, Tag::workspace("experts/exl3-wire"))?)
         } else { None };
-        let merged_rows_cap = fitq_ws_a8.as_ref().and_then(|contract| contract.fc2_split_rows)
-            .filter(|&rows| rows > 0).map(|rows| rows as usize);
+        let merged_rows_cap = fitq_ws_a8.as_ref().and_then(super::fitq_ws_a8::Contract::merged_rows_cap);
         if let Some((arena, _, rows)) = segment {
             storage.push(arena);
             return Ok(Self {
@@ -1770,6 +1788,32 @@ mod tests {
         let mut singleton = fitq_segment_manifest(true);
         singleton["row_addresses"] = false.into();
         assert!(parse(singleton)?.fitq_ws_a8().is_err(), "only a row-address A8 contract records an FC2 pass bound");
+        Ok(())
+    }
+
+    /// The segment arena is uninitialized device memory: the bind zeroes every
+    /// zero-on-create region, and an A8 program's accumulator workspace is one,
+    /// at its whole contract extent for any admitted rows (#659 review 2200).
+    #[test]
+    fn a8_segment_workspace_is_zeroed_at_its_whole_extent_for_any_rows() -> Result<()> {
+        let manifest: Manifest = serde_json::from_value(fitq_segment_manifest(true))?;
+        let contract = manifest.fitq_ws_a8()?.cloned().unwrap();
+        let geometry = manifest.segment_geometry()?;
+        for rows in [1u32, 2752, 5504, 6144] {
+            let (layout, _) = geometry.named_layout(rows).unwrap();
+            let regions = layout.iter().map(|&(name, offset, bytes)| (name.to_owned(), (offset as usize, bytes as usize)))
+                .collect::<BTreeMap<_, _>>();
+            let owners = manifest.segment_buffers(&regions, Some(&contract))?;
+            assert_eq!(owners, [("workspace".to_owned(), regions["workspace"].0, 4 * 4_202_880, true)], "rows {rows}");
+            // A region short of the contract extent never binds.
+            let mut short = regions.clone();
+            short.get_mut("workspace").unwrap().1 -= 4;
+            assert!(manifest.segment_buffers(&short, Some(&contract)).is_err());
+        }
+        // A zero-on-create flag lost from the export fails the contract before any bind.
+        let mut unzeroed = fitq_segment_manifest(true);
+        unzeroed["buffers"]["workspace"]["zero_on_create"] = false.into();
+        assert!(serde_json::from_value::<Manifest>(unzeroed)?.fitq_ws_a8().is_err());
         Ok(())
     }
 
