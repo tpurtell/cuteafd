@@ -907,6 +907,37 @@ def test_inkling2_dispatch_package_codes_cmake_and_placement_scopes_agree(monkey
         assert "*:nvfp4|*:nvfp4a4|*:mxfp8)" in (ROOT / "scripts/build" / script).read_text()
 
 
+def test_qwen4_moe_coordinator_exports_the_mc_compact_dense_trellis_core(tmp_path):
+    """#610: the SM120 Qwen4 MoE coordinator scope carries qwen4moe's K6/K8 dense trellis shapes
+    (the MC compact views); the SM121 Spark scope stays routed W8A8 only. The placement export
+    requests the same family."""
+    import subprocess
+    cmake = ROOT / "native/cmake/shared/dsv4_programs.cmake"
+    for role, expected in (("coordinator", "qwen4moe,qwen4moe_fp8,dense_trellis_k6,expert_reply|qwen4moe"),
+                           ("spark", "qwen4moe_fp8,expert_reply|")):
+        source = tmp_path / role
+        source.mkdir()
+        (source / "CMakeLists.txt").write_text("\n".join([
+            "cmake_minimum_required(VERSION 3.18)", "project(qwen4moe_scope NONE)",
+            f"set(CUTEAFD_CUDA_ARCHITECTURES {120 if role == 'coordinator' else 121})",
+            "set(CUTEAFD_CONTEXT_SPLIT_AOT OFF)", "set(CUTEAFD_ENABLE_QWEN4_MOE_AOT ON)",
+            f"set(CUTEAFD_EXLR8_ROLE {role})",
+            "add_custom_target(cuteafd_verify_sparkinfer_source)",
+            f'include("{cmake}")',
+            'file(WRITE "${CMAKE_BINARY_DIR}/scope.txt" "${CUTEAFD_PROGRAM_GEOMETRY}|${CUTEAFD_DENSE_TRELLIS_FAMILIES}")',
+        ]))
+        build = source / "build"
+        result = subprocess.run(["cmake", "-S", str(source), "-B", str(build)],
+                                capture_output=True, text=True, timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (build / "scope.txt").read_text() == expected
+    spec = importlib.util.spec_from_file_location("qwen4moe_placement_inputs", ROOT / "scripts/build/export-placement-inputs.py")
+    placement = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(placement)
+    programs = {name: args for name, _, args in placement.export_jobs()}["programs"]
+    assert "qwen4moe" in programs[programs.index("--dense-trellis-families") + 1].split(",")
+
+
 def test_native_segment_geometry_is_in_coordinator_and_spark_manifests(tmp_path):
     import subprocess
     cmake = ROOT / "native/cmake/shared/dsv4_programs.cmake"
