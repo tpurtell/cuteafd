@@ -65,8 +65,8 @@ const BUCKETED_CENSUS: &[(Hy4GraphLayout, usize, WorkingSet)] = &[
 
 /// Whether `--decode-graph-buckets auto` buckets Hy4-flash (#648). Lossless, fidelity, trace
 /// and census pass on the min and max cards, and 1 RTX holds the perf bar (3 pairs: C1 0.984,
-/// C8 0.987, C16 0.966), but on 2 RTX the per-layer exact-row `LocalExperts` sections cost C1
-/// decode beyond the 5% bar (two clean matched pairs 0.941 / 0.942), so `auto` keeps exact
+/// C8 0.987, C16 0.966), but on 2 RTX the per-layer exact-row `LocalExperts` sections cost C16
+/// decode beyond the 5% bar (3 pairs: C1 0.965, C8 0.962, C16 0.926), so `auto` keeps exact
 /// rows; `on` buckets.
 pub const BUCKETS_QUALIFIED: bool = false;
 
