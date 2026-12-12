@@ -1745,9 +1745,8 @@ impl Opened {
         let draft_programs = draft_config.as_deref().map(MoeDrafter::program_names).unwrap_or_default();
         // An MC compact view's trellis core (#610): its owners price from the dense trellis
         // package in this manifest, and every rank loads its programs (counted as pending code).
-        let draft_rows = draft_config.as_deref().map(|config| -> Result<usize> {
-            Ok(config.config().block * usize::try_from(plan.shape.sequences)?)
-        }).transpose()?;
+        let draft_rows = draft_config.as_deref().map(|config|
+            moe_plan::draft_head_rows(config.config().block, plan.shape.sequences)).transpose()?;
         let compact = moe_plan::CompactCore::read(&model, &kit.manifest()?, args.fitq_prefill, draft_rows)?;
         let compact_programs = compact.as_ref().map(|core| core.programs(&self.cfg, &plan.shape)).transpose()?
             .unwrap_or_default();

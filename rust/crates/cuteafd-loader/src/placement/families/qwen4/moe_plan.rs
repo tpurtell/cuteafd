@@ -8,7 +8,7 @@ mod exl3;
 mod expert;
 
 pub use self::core::CorePrograms;
-pub use self::compact::CompactCore;
+pub use self::compact::{draft_head_rows, CompactCore};
 pub use self::exl3::{Exl3Experts, Exl3Rank};
 pub use self::expert::{ExpertPrograms, RoleIdentity};
 

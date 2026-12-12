@@ -304,9 +304,9 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
                 opts.fitq_prefill)?)?,
         };
         // Compact views: the trellis core's scratch, stage planes and head beside the step workspaces.
-        let draft_rows = drafter_config.as_ref().map(|config| -> anyhow::Result<usize> {
-            Ok(config.config().block * usize::try_from(shape.sequences)?)
-        }).transpose()?;
+        let draft_rows = drafter_config.as_ref().map(|config|
+            crate::placement::families::qwen4::moe_plan::draft_head_rows(config.config().block, shape.sequences))
+            .transpose()?;
         let recipe = match CompactCore::read(&model, &kit.manifest()?, opts.fitq_prefill, draft_rows)? {
             Some(compact) => recipe.with_compact_core(compact)?,
             None => recipe,

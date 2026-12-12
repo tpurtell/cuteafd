@@ -13,6 +13,15 @@ use anyhow::{ensure, Context as _, Result};
 use cuteafd_core::memory_layout::Category;
 use std::collections::BTreeMap;
 
+/// The rows the external drafter's trellis head scratch serves: one drafter block
+/// (`dflash_config.block_size`, from the drafter's own config) per admitted sequence. Both come
+/// from configuration, so the product is checked rather than trusted.
+pub fn draft_head_rows(block: usize, sequences: u32) -> Result<usize> {
+    let sequences = usize::try_from(sequences).context("Qwen4 MoE drafter sequences exceed the address space")?;
+    block.checked_mul(sequences).with_context(|| format!(
+        "Qwen4 MoE drafter head rows overflow: drafter dflash_config.block_size {block} x {sequences} sequences"))
+}
+
 /// The compact keep-list and the installed package that prices and binds it.
 #[derive(Debug, Clone)]
 pub struct CompactCore {
@@ -96,5 +105,19 @@ impl CompactCore {
             && a.id.contains(".compact-core.") && !a.id.ends_with(".tail"))
             .count() == expected.len(), "Qwen4 MoE solved ledger carries compact core owners of another placement");
         Ok(charges)
+    }
+}
+
+#[cfg(test)]
+mod draft_head_rows_tests {
+    /// Review #2127 R6: an oversized drafter block refuses by name instead of wrapping the
+    /// head scratch the compact core admits.
+    #[test]
+    fn oversized_drafter_block_refuses_naming_the_config_field() {
+        assert_eq!(super::draft_head_rows(8, 16).unwrap(), 128);
+        for (block, sequences) in [(usize::MAX, 2), (usize::MAX / 2 + 1, 2), (1 << 40, u32::MAX)] {
+            let error = format!("{:#}", super::draft_head_rows(block, sequences).unwrap_err());
+            assert!(error.contains("dflash_config.block_size") && error.contains(&block.to_string()), "{error}");
+        }
     }
 }
