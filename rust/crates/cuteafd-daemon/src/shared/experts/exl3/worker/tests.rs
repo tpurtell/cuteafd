@@ -256,6 +256,18 @@ fn fitq_ws_a8_units_reply_bf16_sums_only() {
     assert!(fitq_ws_a8_reply(ExpertV2Dtype::Bf16, true).unwrap_err().to_string().contains("partial"));
 }
 
+/// A fused top-k sum unit (SM121 FITQ WS A16, #647) serves its token sums but refuses the
+/// partial and fused compressed replies that would read its dead FC2 rows.
+#[test]
+fn fused_sum_units_refuse_partial_and_compressed_replies() {
+    fused_sum_reply(ExpertV2Dtype::Bf16, false).unwrap();
+    for output in [ExpertV2Dtype::Fp8E4m3Ue8m0K32, ExpertV2Dtype::Nvfp4E2m1Fp8E4m3] {
+        let error = fused_sum_reply(output, false).unwrap_err().to_string();
+        assert!(error.contains("keeps no FC2 rows") && error.contains("SPARK_PREFILL_REPLY_FORMAT"), "{error}");
+    }
+    assert!(fused_sum_reply(ExpertV2Dtype::Bf16, true).unwrap_err().to_string().contains("partial"));
+}
+
 /// An A8 prefill sibling never carries a decode schedule, even when the package record and
 /// the export agree on one; unknown activation labels are refused on both paths (#1866).
 #[test]

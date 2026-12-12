@@ -35,11 +35,22 @@ def write_bridge(output: Path, manifest: dict) -> None:
     # CuTe AOT stores kernel handles in globals inside each loaded DSO. Every
     # context must retain the same CUDA libraries; recreating them per lane or
     # device replaces those globals and loses another device's launch attributes.
-    lines = ['#include <new>', '#include <mutex>', '#include "v41_exl3_core.h"', '#include "v41_exl3_sum.h"',
+    # A core that finalizes the top-k sum itself (FITQ WS A16 on SM121) ships alone:
+    # no sum object, no cuteafd_exl3_sum entry, and zero sum slots in the info words.
+    labels = [entry['label'] for entry in manifest['objects']]
+    if labels not in (['v41_exl3_core', 'v41_exl3_sum'], ['v41_exl3_core']):
+        raise ValueError(f'EXL3 bridge objects must be core and sum, or a fused-sum core: {labels}')
+    if (labels == ['v41_exl3_core']) != bool(manifest.get('fitq_ws_a16_fused_sum')):
+        raise ValueError('EXL3 bridge has no sum object only for a fused-sum core')
+    roles = [label.rsplit('_', 1)[1] for label in labels]
+    lines = ['#include <new>', '#include <mutex>', *[f'#include "{label}.h"' for label in labels],
         'struct Context { int device; int32_t grid_cap; };',
-        'struct Modules { std::mutex mutex; unsigned users = 0; cuteafd_v41_exl3_core_Kernel_Module_t core{}; cuteafd_v41_exl3_sum_Kernel_Module_t sum{}; };',
+        'struct Modules { std::mutex mutex; unsigned users = 0; '
+        + ' '.join(f'cuteafd_v41_exl3_{role}_Kernel_Module_t {role}{{}};' for role in roles) + ' };',
         'static Modules modules;',
-        'static void unload_modules() { if (modules.sum.module) cudaLibraryUnload(modules.sum.module); if (modules.core.module) cudaLibraryUnload(modules.core.module); modules.sum.module = nullptr; modules.core.module = nullptr; }']
+        'static void unload_modules() { '
+        + ' '.join(f'if (modules.{role}.module) cudaLibraryUnload(modules.{role}.module);' for role in reversed(roles))
+        + ' ' + ' '.join(f'modules.{role}.module = nullptr;' for role in reversed(roles)) + ' }']
     for entry in manifest['objects']:
         label = entry['label']; role = label.rsplit('_', 1)[1]
         lines += [f'static int load_{role}(int device) {{',
@@ -62,7 +73,7 @@ def write_bridge(output: Path, manifest: dict) -> None:
         f'if (major != {manifest["compute"][0]} || minor != {manifest["compute"][1]} || sms < 1 || sms > {manifest["sms"]}) {{ delete ctx; return int(cudaErrorInvalidDevice); }}',
         f'ctx->grid_cap = sms * {manifest["blocks_per_sm"]};',
         'std::lock_guard<std::mutex> lock(modules.mutex);',
-        'int error = load_core(ctx->device); if (!error) error = load_sum(ctx->device);',
+        'int error = load_core(ctx->device);' + (' if (!error) error = load_sum(ctx->device);' if 'sum' in roles else ''),
         'if (error) { if (!modules.users) unload_modules(); delete ctx; return error; }',
         '++modules.users; *out = ctx; return 0; }',
         'extern "C" void cuteafd_exl3_destroy(void* opaque) { auto* ctx = static_cast<Context*>(opaque); if (!ctx) return; std::lock_guard<std::mutex> lock(modules.mutex); if (--modules.users == 0) unload_modules(); delete ctx; }']
@@ -98,11 +109,11 @@ def write_bridge(output: Path, manifest: dict) -> None:
             'if (!opaque || !p || !s) return int(cudaErrorInvalidValue); auto* ctx = static_cast<Context*>(opaque);',
             'int device = -1; if (cudaGetDevice(&device) != cudaSuccess || device != ctx->device) return int(cudaErrorInvalidDevice);',
             *checks, *declarations, f'return {entry["wrapper"]}({", ".join(args)});', '}']
-    core, epilogue = manifest['objects']
+    core, *epilogue = manifest['objects']
     info = [manifest.get('native_info_version', 2), manifest['hidden'], manifest['intermediate'], manifest['experts'],
         manifest['capacity'], manifest['top_k'], len(manifest['bits']),
         len(core['pointer_slots']), len(core['scalar_slots']),
-        len(epilogue['pointer_slots']), len(epilogue['scalar_slots']),
+        *([len(epilogue[0]['pointer_slots']), len(epilogue[0]['scalar_slots'])] if epilogue else [0, 0]),
         *manifest['bits'], *([0] * (4 - len(manifest['bits']))),
         2 if manifest['output_dtype'] == 'bf16' else 4]
     lines += ['extern "C" int cuteafd_exl3_info(uint32_t* out, uint32_t words) {',
@@ -163,6 +174,31 @@ def fitq_ws_a8_record(launch, buffers, layouts: dict) -> dict:
     if getattr(launch, "fitq_ws_a8_shared_rotation", False):
         record["shared_fc1_rotation"] = True
     return record
+
+
+def fitq_ws_a16_fused_sum_record(launch, layouts: dict, objects: list[dict]) -> dict:
+    """The FITQ WS A16 arrive-finalize FC2 contract (#647) the native bind upholds.
+
+    The core stores the FP16 FC2 rows, then the tile completing a token sums its
+    routes in the top-k sum's exact order straight into ``output_ptr``, reading
+    ``down_svh_ptr``. Its claim and arrival counters live in the zero-on-create
+    ``workspace`` and are re-armed by every launch (FC1 sets them), so the FC2
+    rows are dead after the launch: no partial or compressed epilogue may read them.
+    """
+    words = int(getattr(launch, "fitq_ws_a16_af_workspace_words", 0))
+    if (launch.trellis_codebook != "fitq" or not launch.warp_specialized or launch.activations != "a16"
+            or launch.row_addresses or launch.fc2_dtype != "fp16" or words <= 0):
+        raise ValueError("EXL3 fused top-k sum is the SM121 FITQ WS A16 packed-route program only")
+    workspace = layouts["workspace"]
+    if (workspace["allocation"] != "workspace" or workspace["dtype"] != "torch.int32"
+            or not workspace["zero_on_create"] or workspace["bytes"] < words * 4):
+        raise ValueError("FITQ WS A16 fused-sum workspace is smaller than its arrive counters")
+    if [entry["label"] for entry in objects] != ["v41_exl3_core"]:
+        raise ValueError("FITQ WS A16 fused-sum export carries a top-k sum object")
+    names = {re.fullmatch(r"(.+?)(\w+)", parameter)[2] for parameter in objects[0]["parameters"][1:]}
+    if not {"down_svh_ptr", "output_ptr"} <= names:
+        raise ValueError("FITQ WS A16 fused-sum core lacks its down_svh_ptr/output_ptr slots")
+    return {"workspace_words": words}
 
 
 def segment_buffer_layouts(geometry: dict) -> tuple[dict, list[dict], int]:
@@ -478,8 +514,13 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                                   force_blocks_per_sm=blocks_per_sm, **rotation, **schedule)
     output.mkdir(parents=True, exist_ok=True)
     objects = []
-    sum_compiled = launch.topk_sum.compiled
-    for label, compiled in [("v41_exl3_core", launch.compiled), ("v41_exl3_sum", sum_compiled)]:
+    # SM121 FITQ WS A16 (#647): FC2 finalizes the exact top-k sum into the output
+    # and the pinned top-k sum program is an empty host stub. Export the core only.
+    fused_sum = bool(getattr(launch, "fitq_ws_a16_fused_out", False))
+    programs = [("v41_exl3_core", launch.compiled)]
+    if not fused_sum:
+        programs.append(("v41_exl3_sum", launch.topk_sum.compiled))
+    for label, compiled in programs:
         compiled.export_to_c(str(output), label, "cuteafd_" + label)
         header = (output / (label + ".h")).read_text()
         wrapper = re.search(r"static inline int32_t (cute_dsl_\w+_wrapper)\((.*?)\) \{", header, re.S)
@@ -541,6 +582,9 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     if activations == "a8":
         manifest["activations"] = "a8"
         manifest["fitq_ws_a8"] = fitq_ws_a8_record(launch, buffers, layouts)
+    if fused_sum:
+        # Recorded only when set, so every other export stays byte-identical.
+        manifest["fitq_ws_a16_fused_sum"] = fitq_ws_a16_fused_sum_record(launch, layouts, objects)
     if activation != "silu":
         manifest["activation"] = activation
     if fc2_dtype != "fp16":

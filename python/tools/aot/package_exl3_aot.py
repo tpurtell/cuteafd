@@ -237,6 +237,21 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 or not (meta.get('fitq_ws_a8') or {}).get('zero_initialized')
                 or not meta['fitq_ws_a8'].get('exclusive_owner'))):
             raise ValueError(f'EXL3 invalid FITQ WS A8 contract: {directory}')
+        # SM121 FITQ WS A16 cores that finalize the exact top-k sum in FC2 (#647)
+        # ship without a sum object; every other export ships core and sum.
+        fused = meta.get('fitq_ws_a16_fused_sum')
+        objects = meta.get('objects')
+        if objects is None and fused:
+            objects = []
+        if (objects is not None and tuple(entry.get('label') for entry in objects) != export_objects(meta)) or (fused and (
+                meta.get('codebook') != 'fitq' or meta.get('compute') != [12, 1] or a8 or segments
+                or not meta.get('warp_specialized') or meta.get('fc2_dtype', 'fp16') != 'fp16'
+                or meta.get('input_format', 'bf16') != 'bf16' or meta.get('decode_schedule') is not None
+                or not isinstance(fused.get('workspace_words'), int) or fused['workspace_words'] <= 0
+                or not {'down_svh_ptr', 'output_ptr'} <= set(objects[0].get('pointer_slots', []))
+                or (meta.get('buffers') or {}).get('workspace', {}).get('bytes', 0) < fused['workspace_words'] * 4
+                or not (meta.get('buffers') or {}).get('workspace', {}).get('zero_on_create'))):
+            raise ValueError(f'EXL3 invalid fused top-k sum contract: {directory}')
         if (variant.get('decode_schedule') != meta.get('decode_schedule')
                 or (schedule is not None and not a8 and meta.get('decode_schedule') is None)
                 or directory.rsplit('/', 1)[-1] != f"m{meta['capacity']}"
@@ -1186,6 +1201,17 @@ def tile_overrides(values: list[str], capacities: list[int], role: str,
     return result
 
 
+# The native objects of an ordinary export, and of one whose core finalizes the
+# exact top-k sum itself (SM121 FITQ WS A16 arrive-finalize FC2, #647).
+EXL3_OBJECTS = ('v41_exl3_core', 'v41_exl3_sum')
+EXL3_FUSED_SUM_OBJECTS = ('v41_exl3_core',)
+
+
+def export_objects(meta: dict) -> tuple[str, ...]:
+    """The object labels an export must ship, by its own fused-sum record."""
+    return EXL3_FUSED_SUM_OBJECTS if meta.get('fitq_ws_a16_fused_sum') else EXL3_OBJECTS
+
+
 def _pinned_sparkinfer_module():
     import _pinned_sparkinfer
     return _pinned_sparkinfer
@@ -1198,11 +1224,13 @@ def init_variant_worker():
     os.setsid()
 
 
-def variant_link_commands(args, raw: Path, destination: Path, requires_routes: bool):
-    """Existing core/sum and packed-route link recipe, shared by opt-in Ling."""
+def variant_link_commands(args, raw: Path, destination: Path, requires_routes: bool,
+                          labels=EXL3_OBJECTS):
+    """Existing core/sum and packed-route link recipe, shared by opt-in Ling.
+    A fused-sum core (``fitq_ws_a16_fused_sum``) links alone."""
     commands = [[args.cxx, '-shared', '-fPIC', '-std=c++17',
         f'-I{args.cuda_include}', str(raw / 'v41_exl3_bridge.cc'),
-        str(raw / 'v41_exl3_core.o'), str(raw / 'v41_exl3_sum.o'),
+        *(str(raw / f'{label}.o') for label in labels),
         f'-L{args.cuda_libdir}', '-lcudart', f'-L{args.runtime.parent}',
         '-lcute_dsl_runtime', '-Wl,-z,defs',
         '-o', str(destination / 'libcuteafd_exl3.so')]]
@@ -1231,9 +1259,12 @@ def compile_variant(payload):
         meta = export(raw, width, experts, capacity, tuple(args.bits), routing, topk, dtype, **export_options)
         if meta['compute'] != list(target_compute):
             raise ValueError('EXL3 worker exported the wrong compute target')
-        for label in ('v41_exl3_core', 'v41_exl3_sum'):
+        labels = export_objects(meta)
+        if tuple(entry['label'] for entry in meta['objects']) != labels:
+            raise ValueError(f'EXL3 export objects disagree with its fused-sum record: {raw}')
+        for label in labels:
             verify_object_target(raw / f'{label}.o', target_compute)
-        for command in variant_link_commands(args, raw, raw, meta['requires_route_preparation']):
+        for command in variant_link_commands(args, raw, raw, meta['requires_route_preparation'], labels):
             subprocess.run(command, check=True)
         runtime_files = ['v41_exl3.json', 'trellis_lut.bin', 'libcuteafd_exl3.so']
         if meta['requires_route_preparation']:
