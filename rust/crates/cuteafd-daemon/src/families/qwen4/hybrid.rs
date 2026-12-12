@@ -42,11 +42,19 @@ fn whole_package(args: &EngineArgs, catalog: &OfficialV41Catalog) -> Result<std:
     }
 }
 
-/// Static per-rank Qwen4 MoE routed-expert binding capacity: one compiled program
-/// serves both prefill units and every decode/verify width (`1..=decode_rows`), so
-/// live batch row count never selects an expert program or capacity.
-pub(super) fn moe_expert_bind_capacity(prefill_unit_rows: usize, decode_rows: usize) -> usize {
-    prefill_unit_rows.max(decode_rows)
+/// Exported decode/verify capacities of the Qwen4 MoE routed program, below its prefill
+/// capacities (`QWEN4MOE_ROUTED_CAPACITIES` in `python/tools/aot/export_b12x_dsv4_aot.py`).
+const MOE_DECODE_CAPACITIES: [usize; 2] = [64, 128];
+
+/// Static per-rank Qwen4 MoE routed-expert binding capacities, ascending. The last (the
+/// slot's) serves prefill units at `max(prefill_unit_rows, decode_rows)`; when an exported
+/// decode capacity below it covers every decode/verify width (`1..=decode_rows`), the
+/// narrowest such program is bound first and serves the decode phase. Each phase runs one
+/// static program, so live batch row count never selects an expert program or capacity.
+pub(super) fn moe_expert_bind_capacities(prefill_unit_rows: usize, decode_rows: usize) -> Vec<usize> {
+    let prefill = prefill_unit_rows.max(decode_rows);
+    let decode = MOE_DECODE_CAPACITIES.into_iter().find(|&capacity| capacity >= decode_rows && capacity < prefill);
+    decode.into_iter().chain([prefill]).collect()
 }
 
 /// Shared-engine coordinator ownership plan for Qwen4 MoE target and MTP sets.
@@ -412,8 +420,9 @@ impl Opened {
         let plan = plan_moe_coordinator_sets(&self.cfg, &layers, &remote, gpus, mtp)?;
         let decode_rows = args.resolved_decode_rows_for(self.cfg.family_id(), args.slots as u64)?;
         let prefill = args.resolved_prefill_for(self.cfg.architecture)?;
-        // One statically selected capacity per rank: no live row count enters program selection.
-        let rows = moe_expert_bind_capacity(usize::try_from(prefill.unit_rows)?, decode_rows);
+        // One statically selected program per phase: no live row count enters program selection.
+        let capacities = moe_expert_bind_capacities(usize::try_from(prefill.unit_rows)?, decode_rows);
+        let rows = *capacities.last().context("Qwen4 MoE routed-expert capacities")?;
         validate_moe_coordinator_admission(&self.cfg, &plan, &admitted.placement, admitted_moe, rows)?;
         let source = args.experts_snapshot.as_deref().unwrap_or(&args.snapshot);
         let push_world = plan.push_world();
@@ -447,10 +456,10 @@ impl Opened {
                     let mut window = device.run(|| HostAllocation::new(device.library, LOOKUP_BYTES,
                         Tag::staging("qwen4moe/push/first_unit")))?;
                     sets.iter().zip(delivered).map(|(set_plan, set)| ResidentExperts::adopt(set.qwen4moe()?,
-                        &mut window, set_plan, Registry::Linked, linked, &[rows])).collect::<Result<Vec<_>>>()?
+                        &mut window, set_plan, Registry::Linked, linked, &capacities)).collect::<Result<Vec<_>>>()?
                 }
                 None => sets.iter().map(|set_plan| ResidentExperts::mount(device, sources, set_plan, Registry::Linked,
-                    linked, &[rows])).collect::<Result<Vec<_>>>()?,
+                    linked, &capacities)).collect::<Result<Vec<_>>>()?,
             };
             ranks.push(resident);
         }

@@ -9,7 +9,7 @@ use crate::shared::{
     peer_split::{PeerExchange, RankDevice},
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary};
+use cuteafd_ffi::{expert_usage::UsagePhase, CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -387,12 +387,13 @@ impl<'a> Whole<'a> {
     /// shared output with one `bf16(routed + shared)` launch, so a caller may fuse that add.
     pub(crate) fn routed_bf16(&self) -> bool { matches!(self.add, WholeCombine::Bf16(_)) }
 
-    /// [`Self::enqueue`] without the shared add: the backend's BF16 routed sums of
+    /// [`Self::enqueue_phase`] without the shared add: the backend's BF16 routed sums of
     /// `rows` rows, which the caller adds as `bf16(routed + shared)` (#552 stage 3).
     /// # Safety
     /// As [`Self::enqueue`]; the returned rows stay valid on `stream` until the next
     /// enqueue on this owner, and the caller consumes them before then.
-    pub(crate) unsafe fn enqueue_routed(&self, layer: usize, rows: usize, input: ExpertInput,
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn enqueue_routed(&self, phase: UsagePhase, layer: usize, rows: usize, input: ExpertInput,
         routes: Routes, stream: *mut c_void, abort: &mut dyn FnMut()) -> Result<CuteafdDeviceBuffer> {
         ensure!(rows > 0 && rows <= self.max_rows && self.layers.binary_search(&layer).is_ok(),
             "whole routed submission outside admitted extent");
@@ -401,7 +402,7 @@ impl<'a> Whole<'a> {
             .context("whole routed output extent")?;
         let mut backend = self.backend.try_borrow_mut()?;
         // SAFETY: forwarded caller obligations; the caller's add consumes the output in stream order.
-        unsafe { backend.enqueue(layer, rows, input, routes, stream, abort)?; }
+        unsafe { backend.enqueue_phase(phase, layer, rows, input, routes, stream, abort)?; }
         Ok(CuteafdDeviceBuffer { ptr: backend.output(), bytes, device_id: self.device, flags: 0 })
     }
 
@@ -412,6 +413,27 @@ impl<'a> Whole<'a> {
     pub(crate) unsafe fn enqueue(&self, layer: usize, rows: usize, input: ExpertInput,
         routes: Routes, shared: CuteafdDeviceBuffer, output: CuteafdDeviceBuffer,
         stream: *mut c_void, abort: &mut dyn FnMut()) -> Result<()> {
+        // SAFETY: forwarded caller obligations.
+        unsafe { self.submit(None, layer, rows, input, routes, shared, output, stream, abort) }
+    }
+
+    /// [`Self::enqueue`] on the backend's `phase` program ([`RtxExpertLayer::enqueue_phase`]).
+    /// # Safety
+    /// As [`Self::enqueue`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn enqueue_phase(&self, phase: UsagePhase, layer: usize, rows: usize, input: ExpertInput,
+        routes: Routes, shared: CuteafdDeviceBuffer, output: CuteafdDeviceBuffer,
+        stream: *mut c_void, abort: &mut dyn FnMut()) -> Result<()> {
+        // SAFETY: forwarded caller obligations.
+        unsafe { self.submit(Some(phase), layer, rows, input, routes, shared, output, stream, abort) }
+    }
+
+    /// # Safety
+    /// As [`Self::enqueue`].
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn submit(&self, phase: Option<UsagePhase>, layer: usize, rows: usize, input: ExpertInput,
+        routes: Routes, shared: CuteafdDeviceBuffer, output: CuteafdDeviceBuffer,
+        stream: *mut c_void, abort: &mut dyn FnMut()) -> Result<()> {
         ensure!(rows > 0 && rows <= self.max_rows && self.layers.binary_search(&layer).is_ok(),
             "whole routed submission outside admitted extent");
         let count = rows.checked_mul(self.hidden).context("whole routed output extent")?;
@@ -419,7 +441,10 @@ impl<'a> Whole<'a> {
         // SAFETY: the caller retains operands on this serialized stream; combine
         // consumes the result before any subsequent enqueue can reuse its scratch.
         unsafe {
-            backend.enqueue(layer, rows, input, routes, stream, abort)?;
+            match phase {
+                Some(phase) => backend.enqueue_phase(phase, layer, rows, input, routes, stream, abort)?,
+                None => backend.enqueue(layer, rows, input, routes, stream, abort)?,
+            }
             match &self.add {
                 WholeCombine::Bf16(add) => add.launch(CuteafdDeviceBuffer {
                     ptr: backend.output(), bytes: count * 2, device_id: self.device, flags: 0 },
@@ -1549,8 +1574,8 @@ mod tests {
     fn whole_lane_routed_only_entry_has_no_combine_and_is_qwen4_only() {
         let source = include_str!("pair.rs");
         let body = |start: &str| source.split(start).nth(1).unwrap().split("\n    }\n").next().unwrap().to_string();
-        let routed = body("    pub(crate) unsafe fn enqueue_routed(&self,");
-        assert_eq!(routed.matches("backend.enqueue(").count(), 1);
+        let routed = body("    pub(crate) unsafe fn enqueue_routed(&self, phase: UsagePhase,");
+        assert_eq!(routed.matches("backend.enqueue_phase(").count(), 1);
         assert!(!routed.contains("self.add") && !routed.contains(".launch(") && !routed.contains(".partial("));
         let glm = include_str!("../../../families/glm5/engine/tp2.rs");
         assert!(glm.contains("whole.enqueue(") && !glm.contains("enqueue_routed") && !glm.contains("routed_bf16"));

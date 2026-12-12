@@ -109,6 +109,11 @@ fn arch(device: Device<'_>) -> Result<u32> {
 impl<'a, 'p> ResidentExperts<'a, 'p> {
     pub(crate) fn geometry(&self) -> cuteafd_core::ExpertGeometry { self.geometry }
 
+    /// The narrowest bound capacity: a coordinator rank's decode/verify program when it binds one.
+    pub(crate) fn narrowest_capacity(&self) -> usize {
+        self.capacities[0]
+    }
+
     pub(crate) fn mount_arena_tag(
         plan: &ExpertArena,
         mtp: bool,
@@ -535,7 +540,7 @@ impl<'a> ExpertSlot<'a> {
     ) -> Result<CuteafdDeviceBuffer> {
         let output = self.output()?;
         // SAFETY: launch obligations are forwarded to the same-device native operation.
-        unsafe { self.enqueue(resident, layer, rows, inputs, None, output, stream) }
+        unsafe { self.enqueue(resident, self.capacity, layer, rows, inputs, None, output, stream) }
     }
 
     /// The rank-combined BF16 result plane of an allocated (non-receiving) slot.
@@ -544,9 +549,12 @@ impl<'a> ExpertSlot<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Launches `layer`'s program bound at `program` (at most the slot's capacity: the slot's
+    /// planes are sized for its widest program, so they serve every narrower one).
     unsafe fn enqueue(
         &mut self,
         resident: &ResidentExperts<'a, '_>,
+        program: usize,
         layer: usize,
         rows: usize,
         inputs: &RoutedRows,
@@ -558,15 +566,16 @@ impl<'a> ExpertSlot<'a> {
             self.device.id == resident.device.id
                 && std::ptr::eq(self.device.library, resident.device.library)
                 && self.rank == resident.rank
-                && (1..=self.capacity).contains(&rows),
-            "expert set or rows outside slot"
+                && program <= self.capacity
+                && (1..=program).contains(&rows),
+            "expert set, program capacity or rows outside slot"
         );
         let layer = resident
             .layers
             .get(&layer)
             .context("rank does not own this target/MTP layer")?;
-        let (program, scratch) = layer.programs.get(&self.capacity)
-            .context("expert layer is not bound at the slot capacity")?;
+        let (program, scratch) = layer.programs.get(&program)
+            .with_context(|| format!("expert layer is not bound at capacity {program}"))?;
         let geometry = resident.geometry();
         let hidden_bytes = rows.checked_mul(geometry.row_bytes() as usize).context("expert hidden extent overflow")?;
         let routes = rows.checked_mul(geometry.topk as usize).context("expert route count overflow")?;
@@ -718,15 +727,16 @@ impl<'a> ExpertSlot<'a> {
             // SAFETY: every part is a checked, disjoint row range of a caller-retained plane;
             // launches on one stream reuse the slot's scratch and route destination in order.
             unsafe {
-                self.enqueue(resident, layer, count, &inputs, Some(part(wire_weights_f32, first, count, weight_row)),
+                self.enqueue(resident, self.capacity, layer, count, &inputs, Some(part(wire_weights_f32, first, count, weight_row)),
                     part(output, first, count, hidden_row), stream)?;
             }
         }
         Ok(CuteafdDeviceBuffer { bytes: hidden_bytes, ..output })
     }
 
-    /// Launch rows whose selected weights are F32. They narrow to the checkpoint's BF16
-    /// selected weights on the same stream, into the slot's route destination.
+    /// Launch rows whose selected weights are F32 on `layer`'s program bound at `program`.
+    /// They narrow to the checkpoint's BF16 selected weights on the same stream, into the
+    /// slot's route destination.
     ///
     /// # Safety
     /// All buffers respect launch's lifetime and aliasing requirements, and the F32 routes
@@ -735,6 +745,7 @@ impl<'a> ExpertSlot<'a> {
     pub(crate) unsafe fn launch_f32_routes(
         &mut self,
         resident: &ResidentExperts<'a, '_>,
+        program: usize,
         layer: usize,
         rows: usize,
         x_bf16: CuteafdDeviceBuffer,
@@ -753,7 +764,7 @@ impl<'a> ExpertSlot<'a> {
         };
         let output = self.output()?;
         // SAFETY: enqueue validates every view before narrowing routes and launching on this stream.
-        unsafe { self.enqueue(resident, layer, rows, &inputs, Some(weights_f32), output, stream) }
+        unsafe { self.enqueue(resident, program, layer, rows, &inputs, Some(weights_f32), output, stream) }
     }
 }
 

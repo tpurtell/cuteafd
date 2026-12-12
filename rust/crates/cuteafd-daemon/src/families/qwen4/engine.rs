@@ -26,6 +26,7 @@ use super::weights::{Qwen4Head, Qwen4Layer, Qwen4Weights};
 use crate::shared::experts::fp8::Fp8Experts;
 use crate::shared::experts::rtx::owner_tp2::OwnerTp2;
 use crate::shared::launch_grid::Fp8QuantizeGrid;
+use cuteafd_ffi::expert_usage::UsagePhase;
 use crate::shared::memory::{HostAllocation, Tag};
 use crate::shared::qwen::{GdnBank, LayerStateMap, REPLAY_ROWS};
 use crate::shared::memory::device::{Allocation, Device, DeviceOwner};
@@ -5041,7 +5042,7 @@ impl<'a> Qwen4Engine<'a> {
         let routes = crate::shared::experts::rtx::Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr };
         // SAFETY: owner-local operands persist; add_post_norm consumes the routed rows in stream
         // order before another layer can reuse the backend output.
-        let routed = unsafe { whole.enqueue_routed(index, t, input, routes, self.execution_stream(),
+        let routed = unsafe { whole.enqueue_routed(UsagePhase::Decode, index, t, input, routes, self.execution_stream(),
             &mut || crate::shared::decode_graph::fatal_drain(self.shutdown_submission(), "Qwen whole abort"))? };
         let [norm, _, _] = Self::site(next, "attn")?;
         self.run(FixedProgram::AddPostNorm.name(self.cfg.architecture), &[("a", routed.ptr), ("b", w.live(&w.shared, h * 2)),
@@ -5365,6 +5366,8 @@ impl<'a> Qwen4Engine<'a> {
     /// `bf16(routed + shared)` in `delta`.
     fn moe_experts(&self, w: &Workspace<'_>, index: usize, t: usize, rows: Scalar, decode: bool) -> Result<()> {
         let h = self.cfg.hidden;
+        // Decode and verify run the owner's decode program, prefill units its prefill program.
+        let phase = if decode { UsagePhase::Decode } else { UsagePhase::Prefill };
         match self.experts.as_ref().context("MoE layer without experts")? {
             Experts::Hybrid(experts) if index < self.cfg.layers => {
                 if !experts.local_layer(index) {
@@ -5388,7 +5391,7 @@ impl<'a> Qwen4Engine<'a> {
                 // SAFETY: owner-local operands persist and the serialized backend combines
                 // before another layer/unit can reuse its workspace.
                 return unsafe { match local {
-                    LocalRouted::Whole(whole) => whole.enqueue(index, t, input, routes,
+                    LocalRouted::Whole(whole) => whole.enqueue_phase(phase, index, t, input, routes,
                         w.live_buffer(&w.shared, h * 2), w.live_buffer(&w.delta, h * 2), self.execution_stream(),
                         &mut || crate::shared::decode_graph::fatal_drain(self.shutdown_submission(), "Qwen whole abort")),
                     LocalRouted::Tp2(pair) => pair.borrow_mut().enqueue(self.active_owner.get(), index, t,
@@ -5406,7 +5409,7 @@ impl<'a> Qwen4Engine<'a> {
                             else { crate::shared::experts::rtx::ExpertInput::Bf16(w.live(&w.x, h * 2)) };
                         // SAFETY: target and MTP share one serialized owner-zero stream,
                         // and the shared scratch/output outlive both consumers.
-                        return unsafe { whole.enqueue(index, t, input,
+                        return unsafe { whole.enqueue_phase(phase, index, t, input,
                             crate::shared::experts::rtx::Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr },
                             w.live_buffer(&w.shared, h * 2), w.live_buffer(&w.delta, h * 2), self.execution_stream(),
                             &mut || crate::shared::decode_graph::fatal_drain(self.shutdown_submission(), "Qwen MTP abort")) };
@@ -7248,13 +7251,19 @@ mod verify_invariance_tests {
         assert_eq!(exact_verify_rows(Qwen4Architecture::FlashNext, false), DECODE_ROWS);
         assert_eq!(exact_verify_rows(Qwen4Architecture::FlashNext, true), 24);
 
-        // Qwen4 MoE routed experts bind one static program & capacity per rank across all live widths.
+        // Qwen4 MoE routed experts bind one static program per phase across all live widths: the
+        // decode program covers every decode/verify width, the prefill program every unit.
         let hf = serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
         ))?;
         let moe_cfg = Qwen4Config::from_moe_hf(&hf)?;
-        let bound_cap = super::super::hybrid::moe_expert_bind_capacity(2048, DECODE_ROWS);
-        assert_eq!(bound_cap, 2048);
+        let capacities = super::super::hybrid::moe_expert_bind_capacities(2048, DECODE_ROWS);
+        assert_eq!(capacities, [64, 2048]);
+        let bound_cap = capacities[0];
+        assert_eq!(super::super::hybrid::moe_expert_bind_capacities(4096, 128), [128, 4096]);
+        assert_eq!(super::super::hybrid::moe_expert_bind_capacities(4096, 16), [64, 4096]);
+        assert_eq!(super::super::hybrid::moe_expert_bind_capacities(4096, 256), [4096]);
+        assert_eq!(super::super::hybrid::moe_expert_bind_capacities(64, 64), [64]);
         for (gpus, expected_target_prog) in [(1usize, "qwen4moe_w8a8_h2048_i512_u4"), (2, "qwen4moe_w8a8_h2048_i512_u2")] {
             let arenas = ExpertArena::coordinator_assigned(&moe_cfg, gpus, 0, 0..14, true)?;
             assert_eq!(arenas.len(), 2);
@@ -7264,7 +7273,6 @@ mod verify_invariance_tests {
             assert_eq!(mtp_program, "qwen4moe_w8a8_h2048_i512_u4");
             for &rows in &test_rows {
                 assert!(rows <= bound_cap);
-                assert_eq!(super::super::hybrid::moe_expert_bind_capacity(2048, DECODE_ROWS), bound_cap);
             }
         }
         Ok(())
