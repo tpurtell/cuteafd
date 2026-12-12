@@ -108,7 +108,9 @@ SHARED_INTER = 1280
 
 # BF16 KDA b_proj and MLA/MTP g_proj share the exact same (K=4096, N=heads) shape.
 BF16_HEAD_PROJECTION_SHAPES_BY_TP: dict[int, tuple[tuple[int, int], ...]] = {
-    1: ((4096, 64),),
+    # (4096, 64): KDA b_proj / MLA and MTP g_proj; (8192, 4096): the MTP eh_proj, which the
+    # release stores in BF16 without a scale (one whole owner on the head GPU, #508).
+    1: ((4096, 64), (8192, 4096)),
     2: ((4096, 32),),
 }
 

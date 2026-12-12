@@ -11,20 +11,23 @@
 //! commits each sequence's kept rows into its recurrent state and conv tails,
 //! and [`Execution::cancel`] drops a request's unaccepted replay.
 //!
-//! No drafter is admitted until native MTP (L10a): [`NoDraft`]. Packed
+//! The native NextN drafter (L10a, [`super::mtp`]) is the one admitted drafter:
+//! [`LingDraft`] holds each request's anchor; every target row it commits (prefill,
+//! decode, scoring, the kept rows of a verify) updates the NextN cache canonically,
+//! and each round's chains are rolled back before the verify. Packed
 //! multi-request prefill is refused (the shared default): it needs per-segment
 //! KDA state tables in the chunked core and per-segment MLA extend metadata,
 //! neither of which the stage-2 execution has qualified; each request prefills
 //! alone through its own multi-wave units.
 pub(crate) use super::prefix::Placement;
-use super::{options::Resolved, prefix::LingPrefix, state::{KdaBank, MlaBank}};
+use super::{mtp::{Catchup, MtpPages, Propose, Source}, options::Resolved, prefix::LingPrefix, state::{KdaBank, MlaBank}};
 use crate::shared::{
     decode_graph::census::LaunchCoverage,
     prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit},
     prefix::{HostCopyEngine, PrefixArgs, Reader},
     probe,
     qwen::{scheduler as common, Encoder},
-    token_io::{DeviceLogits, SelectPlacement, TokenSelector},
+    token_io::{DeviceLogits, RowSelect, SelectBatch, SelectPlacement, TokenSelector},
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
@@ -109,13 +112,30 @@ pub(crate) trait Execution<'a> {
     /// Drop `p`'s unaccepted replay before its storage is released.
     fn cancel(&mut self, p: &Placement) -> Result<()>;
     fn complete(&mut self) -> Result<()>;
+    /// Native NextN drafts per round; 0 without a drafter.
+    fn drafter(&self) -> usize { 0 }
+    /// The canonical NextN catch-up of committed target rows whose final-normed hidden rows
+    /// are in `source` (the prefill capture, or the last verify's rows).
+    fn mtp_update(&mut self, _: Source, _: &[Catchup]) -> Result<()> { bail!("Ling has no admitted drafter") }
+    /// Every proposal's chain, step by step across sequences; `select` turns one step's logits
+    /// (a row per live chain, with its draw position) into tokens. Leaves no draft row behind.
+    fn mtp_draft(&mut self, _: &[Propose], _: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>)
+        -> Result<Vec<Vec<u32>>> {
+        bail!("Ling has no admitted drafter")
+    }
+    /// Drop `slot`'s NextN cache before its storage is released.
+    fn mtp_discard(&mut self, _: usize) -> Result<()> { Ok(()) }
 }
 
+/// A request's NextN state: the anchor, the token the next chain starts from (the
+/// first sampled token after prefill, then each round's correction or bonus).
 #[derive(Default)]
-pub(crate) struct NoDraft;
-impl common::DraftState for NoDraft {
-    fn pending_rows(&self) -> usize { 0 }
-    fn close(&mut self, _: u32) {}
+pub(crate) struct LingDraft {
+    anchor: Option<u32>,
+}
+impl common::DraftState for LingDraft {
+    fn pending_rows(&self) -> usize { usize::from(self.anchor.is_some()) }
+    fn close(&mut self, token: u32) { self.anchor = Some(token); }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,8 +196,18 @@ fn validate_append(pool: &RefPagePool, p: &Placement, rows: usize) -> Result<()>
     Ok(())
 }
 
+/// Every row of a non-speculative step as NextN catch-ups (rows packed in sequence order).
+fn catchups(sequences: &[(&mut Placement, &[u32])]) -> Vec<Catchup> {
+    let mut first = 0;
+    sequences.iter().map(|(p, tokens)| {
+        let catchup = Catchup { slot: p.slot, start: p.len, tokens: tokens.to_vec(), first };
+        first += tokens.len();
+        catchup
+    }).collect()
+}
+
 /// The kept rows of one speculative verify, checked before any native commit.
-fn kept_rows(verified: &[common::Verified<'_, Placement, NoDraft, ()>], decode_rows: usize) -> Result<Vec<Kept>> {
+fn kept_rows(verified: &[common::Verified<'_, Placement, LingDraft, ()>], decode_rows: usize) -> Result<Vec<Kept>> {
     let mut first = 0usize;
     let mut slots = std::collections::BTreeSet::new();
     verified.iter().map(|v| {
@@ -253,6 +283,8 @@ pub(crate) struct Owners<'a> {
     pub mla: Vec<Rc<MlaBank<'a>>>,
     /// Per rank: the lane streams prefix copies are ordered against.
     pub readers: Vec<Vec<Reader>>,
+    /// The native NextN drafter's pages, snapshotted beside the target's.
+    pub mtp: Option<Rc<MtpPages<'a>>>,
 }
 
 pub(crate) struct Adapter<'r, 'a, E: Execution<'a>> {
@@ -301,11 +333,28 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
             prefill_pipeline::run_prefill_units(&mut hooks, &units, self.shape.waves)?;
             let logits = hooks.logits.take();
             drop(hooks);
+            if execution.drafter() > 0 {
+                execution.mtp_update(Source::Prefill, &[Catchup { slot: p.slot, start: p.len, tokens: tokens.to_vec(),
+                    first: 0 }])?;
+            }
             execution.complete()?;
             Ok(logits)
         })?;
         p.len = end;
         Ok(logits)
+    }
+
+    /// Each sequence's NextN chain at its frontier from its anchor (`depth` 0: none).
+    fn propose(&self, sequences: &[common::DraftSeq<'_, Placement, LingDraft>],
+        select: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>) -> Result<Vec<Vec<u32>>> {
+        let depth = self.execution.borrow().drafter();
+        ensure!(depth > 0, "Ling has no admitted drafter");
+        let proposals = sequences.iter().map(|s| -> Result<Propose> {
+            ensure!(s.depth <= depth, "Ling NextN chain of {} drafts exceeds its {depth}-draft block", s.depth);
+            Ok(Propose { slot: s.placement.slot, frontier: s.placement.len, depth: s.depth,
+                anchor: if s.depth == 0 { 0 } else { s.seq.anchor.context("Ling NextN chain without an anchor")? } })
+        }).collect::<Result<Vec<_>>>()?;
+        self.submit(|e| e.mtp_draft(&proposals, select))
     }
 
     fn verify(&self, sequences: &mut [(&mut Placement, &[u32])], speculative: bool, eager: bool, pool: &RefPagePool)
@@ -325,7 +374,11 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         let logits = self.submit(|e| {
             let logits = e.verify(sequences, step)?;
             ensure!(logits.rows == rows, "Ling verify head row count differs");
-            if !speculative { e.complete()?; }
+            if !speculative {
+                // Every row of a decode or scoring step is committed: the NextN cache follows.
+                if e.drafter() > 0 { e.mtp_update(Source::Verify, &catchups(sequences))?; }
+                e.complete()?;
+            }
             Ok(logits)
         })?;
         if !speculative {
@@ -337,7 +390,7 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
 
 impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
     type Placement = Placement;
-    type Draft = NoDraft;
+    type Draft = LingDraft;
     type History = ();
     type Coordinates = ();
     type Encoder = Encoder;
@@ -356,7 +409,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
     }
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, ()>)> {
         LingPrefix::create_cache(self.cfg, self.shape.context, self.shape.rope, self.owners.kda.clone(), self.owners.mla.clone(),
-            self.owners.readers.clone(), args, lanes, self.shape.host_prefix_bytes)
+            self.owners.readers.clone(), self.owners.mtp.clone(), args, lanes, self.shape.host_prefix_bytes)
     }
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(common::Prompt, RequestMedia, Vec<EncodeJob>)> {
         ensure!(job.media.is_empty() && job.image_groups.is_empty() && job.audio.is_empty(),
@@ -416,28 +469,48 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         crate::shared::speculation_trace::Deferred::new(move ||
             serde_json::json!({"kind": "ling3_kda_mla", "rows": rows, "contexts": contexts}))
     }
-    // Native NextN MTP is L10a: refuse a neural scheduler call, never fall back silently.
-    fn prefill_draft(&self, _: &Placement, _: usize, _: &[u32], _: Option<u32>, _: &mut NoDraft) -> Result<()> {
-        bail!("Ling has no admitted drafter")
+    fn prefill_draft(&self, _: &Placement, _: usize, _: &[u32], next: Option<u32>, draft: &mut LingDraft) -> Result<()> {
+        // The chunk's NextN catch-up ran with the target prefill; the next chain starts at `next`.
+        draft.anchor = next;
+        Ok(())
     }
-    fn draft(&self, _: &mut [common::DraftSeq<'_, Placement, NoDraft>], _: &mut common::DraftTiming,
-        _: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
-        bail!("Ling has no admitted drafter")
+    fn draft(&self, sequences: &mut [common::DraftSeq<'_, Placement, LingDraft>], timing: &mut common::DraftTiming,
+        selector: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
+        let begin = std::time::Instant::now();
+        // Greedy chains (the release's NextN is a greedy proposer); the target verify samples.
+        let drafts = self.propose(sequences, &mut |logits, positions| {
+            let batch = SelectBatch { rows: positions.iter().map(|&position| RowSelect {
+                sampling: cuteafd_core::TargetSamplingParams::greedy(), position, mask: None, logprob: false }).collect() };
+            selector.select(logits, &batch)?.into_iter().map(|row| Ok(row?.token)).collect()
+        })?;
+        timing.steps += 1;
+        timing.seconds += begin.elapsed().as_secs_f64();
+        Ok(drafts)
     }
-    fn accept(&self, verified: &mut [common::Verified<'_, Placement, NoDraft, ()>], speculative: bool) -> Result<()> {
+    fn accept(&self, verified: &mut [common::Verified<'_, Placement, LingDraft, ()>], speculative: bool) -> Result<()> {
         if speculative {
             let kept = kept_rows(verified, self.shape.decode_rows)?;
+            // Each sequence's kept rows (anchor and accepted drafts) are committed target rows.
+            let catchups: Vec<Catchup> = verified.iter().filter_map(|v| v.kept.map(|(rows, _)| Catchup {
+                slot: v.placement.slot, start: v.start, tokens: v.rows[..rows].to_vec(), first: v.first_row })).collect();
             self.submit(|e| {
+                if e.drafter() > 0 && !catchups.is_empty() { e.mtp_update(Source::Verify, &catchups)?; }
                 e.accept(&kept)?;
                 e.complete()
             })?;
         }
         for v in verified.iter_mut() {
             v.placement.len = v.start + v.kept.map_or(0, |(rows, _)| rows);
+            if let Some((_, token)) = v.kept { v.seq.anchor = Some(token); }
         }
         Ok(())
     }
-    fn cancel(&self, p: &Placement) -> Result<()> { self.submit(|e| e.cancel(p)) }
+    fn cancel(&self, p: &Placement) -> Result<()> {
+        self.submit(|e| {
+            e.cancel(p)?;
+            e.mtp_discard(p.slot)
+        })
+    }
 }
 
 impl<'a, E: Execution<'a>> Drop for Adapter<'_, 'a, E> {
@@ -464,7 +537,11 @@ pub(crate) fn schedule<'a, E: Execution<'a>>(
     let coverage = adapter.execution.borrow().coverage();
     let _coverage_session = coverage.as_deref().map(|coverage| coverage.session());
     let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, max_sequences);
-    common::schedule(adapter, snapshot, receive, stats, max_sequences, common::Drafts::None,
+    let drafts = match adapter.execution.borrow().drafter() {
+        0 => common::Drafts::None,
+        depth => common::Drafts::Neural { depth },
+    };
+    common::schedule(adapter, snapshot, receive, stats, max_sequences, drafts,
         crate::shared::draft::length::DraftLength::default(), eos, decode_share, prefix, loop_abort, select,
         &mut media, None, initialized)
 }
@@ -488,6 +565,16 @@ mod tests {
         Accept(Vec<Kept>),
         Cancel(usize),
         Complete,
+        MtpUpdate(Source, Vec<Catchup>),
+        MtpDraft(Vec<Propose>),
+        MtpDiscard(usize),
+    }
+
+    /// A NextN cache on the host model: records name their inputs, so a test compares the
+    /// cache the adapter's calls leave with the teacher-forced one.
+    struct HostMtp {
+        pages: crate::shared::speculation::nextn::NextnPages,
+        model: crate::shared::speculation::nextn::host::Model,
     }
 
     /// Records every call; dense layers are local, routed layers go to Sparks.
@@ -495,6 +582,11 @@ mod tests {
         library: &'a NativeLibrary,
         dense: usize,
         calls: Vec<Call>,
+        mtp: Option<HostMtp>,
+        /// What each row of the prefill capture and of the last verify's hidden plane holds:
+        /// `(slot, position)` of the target row, as the device planes would.
+        prefill_plane: Vec<Option<(usize, usize)>>,
+        verify_plane: Vec<(usize, usize)>,
     }
 
     fn logits(rows: usize) -> DeviceLogits {
@@ -513,6 +605,9 @@ mod tests {
         fn coverage(&self) -> Option<Rc<LaunchCoverage>> { None }
         fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
             self.calls.push(Call::Begin { unit: unit.index, rows: unit.rows.clone(), start: p.len, tokens: tokens.len() });
+            if unit.index == 0 { self.prefill_plane.clear(); }
+            self.prefill_plane.resize(self.prefill_plane.len().max(unit.rows.end), None);
+            for row in unit.rows.clone() { self.prefill_plane[row] = Some((p.slot, p.len + row)); }
             Ok(())
         }
         fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {
@@ -546,6 +641,7 @@ mod tests {
         }
         fn verify(&mut self, sequences: &[(&mut Placement, &[u32])], step: Step) -> Result<DeviceLogits> {
             self.calls.push(Call::Verify(step, sequences.iter().map(|(p, t)| (p.slot, p.len, t.len())).collect()));
+            self.verify_plane = sequences.iter().flat_map(|(p, t)| (0..t.len()).map(|j| (p.slot, p.len + j))).collect();
             Ok(logits(step.rows))
         }
         fn accept(&mut self, kept: &[Kept]) -> Result<()> {
@@ -560,6 +656,44 @@ mod tests {
             self.calls.push(Call::Complete);
             Ok(())
         }
+        fn drafter(&self) -> usize { if self.mtp.is_some() { super::super::mtp::DRAFTS } else { 0 } }
+        fn mtp_update(&mut self, source: Source, catchups: &[Catchup]) -> Result<()> {
+            self.calls.push(Call::MtpUpdate(source, catchups.to_vec()));
+            let HostMtp { pages, model } = self.mtp.as_mut().context("no drafter")?;
+            let plane: Vec<Option<(usize, usize)>> = match source {
+                Source::Prefill => self.prefill_plane.clone(),
+                Source::Verify => self.verify_plane.iter().copied().map(Some).collect(),
+            };
+            for c in catchups {
+                if c.start == 0 { pages.reset(c.slot)?; }
+                for offset in (0..c.tokens.len()).step_by(pages.step_rows()) {
+                    let end = (offset + pages.step_rows()).min(c.tokens.len());
+                    // Read the hidden plane at the catch-up's own packed rows, as the device does.
+                    let hidden = |n: usize| -> Result<nextn_host::Source> {
+                        let (slot, position) = plane.get(c.first + offset + n).copied().flatten()
+                            .context("catch-up row outside its hidden plane")?;
+                        ensure!(slot == c.slot, "catch-up of slot {} reads slot {slot}'s hidden row", c.slot);
+                        Ok(nextn_host::Source::Target(position))
+                    };
+                    model.update_from(pages, c.slot, c.start + offset, &c.tokens[offset..end], hidden)?;
+                }
+            }
+            Ok(())
+        }
+        fn mtp_draft(&mut self, proposals: &[Propose], _: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>)
+            -> Result<Vec<Vec<u32>>> {
+            self.calls.push(Call::MtpDraft(proposals.to_vec()));
+            let HostMtp { pages, model } = self.mtp.as_mut().context("no drafter")?;
+            proposals.iter().map(|p| if p.depth == 0 { Ok(vec![]) }
+                else { model.draft(pages, p.slot, p.frontier, p.anchor, p.depth) }).collect()
+        }
+        fn mtp_discard(&mut self, slot: usize) -> Result<()> {
+            if let Some(HostMtp { pages, .. }) = self.mtp.as_mut() {
+                self.calls.push(Call::MtpDiscard(slot));
+                pages.discard(slot)?;
+            }
+            Ok(())
+        }
     }
 
     const SHAPE: Shape = Shape { unit_rows: 1024, waves: 3, context: 1 << 18, slots: 16, decode_rows: 64,
@@ -567,13 +701,23 @@ mod tests {
 
     fn with_adapter(layers: usize, dense: usize,
         test: impl for<'r, 'a> FnOnce(&Adapter<'r, 'a, Recorder<'a>>) -> Result<()>) -> Result<()> {
+        with_drafter(layers, dense, false, test)
+    }
+
+    fn with_drafter(layers: usize, dense: usize, drafter: bool,
+        test: impl for<'r, 'a> FnOnce(&Adapter<'r, 'a, Recorder<'a>>) -> Result<()>) -> Result<()> {
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let mut cfg = super::super::options::tests::config();
         cfg.layers = layers;
         SHAPE.validate()?;
-        let adapter = Adapter { cfg: &cfg, owners: Owners { kda: vec![], mla: vec![], readers: vec![] },
-            execution: RefCell::new(Recorder { library: &library, dense, calls: vec![] }), library: &library,
+        let mtp = drafter.then(|| -> Result<HostMtp> {
+            Ok(HostMtp { pages: crate::shared::speculation::nextn::NextnPages::new(256 * 64, SHAPE.slots, 16_384, 1,
+                super::super::mtp::DRAFTS, SHAPE.decode_rows)?, model: Default::default() })
+        }).transpose()?;
+        let adapter = Adapter { cfg: &cfg, owners: Owners { kda: vec![], mla: vec![], readers: vec![], mtp: None },
+            execution: RefCell::new(Recorder { library: &library, dense, calls: vec![], mtp, prefill_plane: vec![],
+                verify_plane: vec![] }), library: &library,
             shape: SHAPE, profile: RefCell::new([0.; 2]) };
         test(&adapter)
     }
@@ -718,11 +862,11 @@ mod tests {
             let mut b = placement(&mut pool, 7, 2)?;
             (a.len, b.len) = (20, 30);
             let (ra, rb) = ([1, 2, 3, 4], [5, 6]);
-            let (mut da, mut db) = (NoDraft, NoDraft);
+            let (mut da, mut db) = (LingDraft::default(), LingDraft::default());
             #[allow(clippy::too_many_arguments)]
-            fn verified<'p>(a: &'p mut Placement, b: &'p mut Placement, da: &'p mut NoDraft, db: &'p mut NoDraft,
+            fn verified<'p>(a: &'p mut Placement, b: &'p mut Placement, da: &'p mut LingDraft, db: &'p mut LingDraft,
                 ra: &'p [u32], rb: &'p [u32], ka: Option<usize>, kb: Option<usize>)
-                -> [common::Verified<'p, Placement, NoDraft, ()>; 2] {
+                -> [common::Verified<'p, Placement, LingDraft, ()>; 2] {
                 [common::Verified { placement: a, seq: da, start: 20, history: (), rows: ra, first_row: 0,
                     kept: ka.map(|n| (n, 9)), finished: false, neural: false },
                  common::Verified { placement: b, seq: db, start: 30, history: (), rows: rb, first_row: 4,
@@ -751,15 +895,155 @@ mod tests {
         })
     }
 
+    /// One speculative round of `p` through the adapter: chain `depth` drafts from the anchor,
+    /// verify the anchor and `depth` rows (the first `accepted` the true continuation), keep the
+    /// anchor and the accepted rows with the true next token as the correction or bonus.
+    #[allow(clippy::too_many_arguments)]
+    fn round<'a>(adapter: &Adapter<'_, 'a, Recorder<'a>>, pool: &RefPagePool, p: &mut Placement, draft: &mut LingDraft,
+        truth: &[u32], depth: usize, accepted: usize) -> Result<()> {
+        let anchor = draft.anchor.context("anchor")?;
+        let drafts = adapter.propose(&[common::DraftSeq { placement: &*p, seq: draft, depth }], &mut |_, _| unreachable!())?;
+        assert_eq!(drafts[0].len(), depth, "the chain proposes its depth");
+        let start = p.len;
+        assert_eq!(truth[start], anchor);
+        let rows: Vec<u32> = std::iter::once(anchor).chain((0..depth).map(|i|
+            if i < accepted { truth[start + 1 + i] } else { u32::MAX - i as u32 })).collect();
+        adapter.verify_device(&mut [(&mut *p, &rows[..])], true, pool)?;
+        let mut verified = [common::Verified { placement: &mut *p, seq: &mut *draft, start, history: (), rows: &rows,
+            first_row: 0, kept: Some((accepted + 1, truth[start + accepted + 1])), finished: false, neural: true }];
+        adapter.accept(&mut verified, true)
+    }
+
+    fn host_cache<'a>(adapter: &Adapter<'_, 'a, Recorder<'a>>, slot: usize)
+        -> Result<(Vec<(nextn_host::Source, u32, usize)>, nextn_host::Source)> {
+        let e = adapter.execution.borrow();
+        let HostMtp { pages, model } = e.mtp.as_ref().context("drafter")?;
+        Ok((model.canonical(pages, slot)?, model.pending(pages, slot)?))
+    }
+
+    use crate::shared::speculation::nextn::host as nextn_host;
+
+    /// The NextN cache follows every committed target row through the adapter: two prefill
+    /// calls, rounds of k = 0, partial and full acceptance at every chain width, a plain
+    /// decode and a scored step. It always equals the teacher-forced cold cache, with the
+    /// last committed row pending; no rejected draft survives a round.
     #[test]
-    fn drafter_calls_are_refused_and_geometry_is_the_resolved_shape() -> Result<()> {
+    fn nextn_cache_equals_the_teacher_forced_cache_after_any_acceptance() -> Result<()> {
+        with_drafter(4, 1, true, |adapter| {
+            let truth = nextn_host::tokens(600);
+            let mut pool = RefPagePool::new(64, 64);
+            let mut p = placement(&mut pool, 3, 9)?;
+            let mut draft = LingDraft::default();
+            adapter.prefill_device(&mut p, &truth[..100], 1, &pool)?;
+            adapter.prefill_device(&mut p, &truth[100..130], 1, &pool)?;
+            assert_eq!(calls(adapter).iter().filter_map(|c| match c {
+                Call::MtpUpdate(source, catchups) => Some((*source, catchups[0].start, catchups[0].tokens.len())),
+                _ => None }).collect::<Vec<_>>(), [(Source::Prefill, 0, 100), (Source::Prefill, 100, 30)]);
+            adapter.prefill_draft(&p, 100, &truth[100..130], Some(truth[130]), &mut draft)?;
+            assert_eq!(common::DraftState::pending_rows(&draft), 1);
+            for (depth, accepted) in [(3, 0), (3, 2), (3, 3), (1, 0), (1, 1), (2, 1), (2, 2), (3, 1), (3, 3), (3, 0)] {
+                round(adapter, &pool, &mut p, &mut draft, &truth, depth, accepted)
+                    .with_context(|| format!("depth {depth} accepted {accepted}"))?;
+                assert_eq!(draft.anchor, Some(truth[p.len]));
+                assert_eq!(host_cache(adapter, 3)?, (nextn_host::cold(&truth[..p.len]), nextn_host::Source::Target(p.len - 1)),
+                    "depth {depth} accepted {accepted}");
+            }
+            // A round's calls: chain, verify, then the kept rows' catch-up before the replay commit.
+            let round_calls = calls(adapter);
+            let tail = &round_calls[round_calls.len() - 5..];
+            assert!(matches!(&tail[0], Call::MtpDraft(p) if p[0].depth == 3 && p[0].slot == 3));
+            assert!(matches!(&tail[2], Call::MtpUpdate(Source::Verify, c) if c[0].tokens.len() == 1 && c[0].first == 0));
+            assert!(matches!(tail[3], Call::Accept(_)) && tail[4] == Call::Complete);
+            // A plain decode row and a scored row are committed rows too.
+            let at = p.len;
+            adapter.verify_device(&mut [(&mut p, &truth[at..at + 1])], false, &pool)?;
+            adapter.score_device(&mut [(&mut p, &truth[at + 1..at + 2])], &pool)?;
+            assert_eq!(host_cache(adapter, 3)?, (nextn_host::cold(&truth[..p.len]), nextn_host::Source::Target(p.len - 1)));
+            let decode = calls(adapter);
+            assert!(matches!(&decode[1], Call::MtpUpdate(Source::Verify, c) if c[0].start == at));
+            assert_eq!(decode[2], Call::Complete, "the catch-up precedes the step's completion");
+            adapter.cancel(&p)?;
+            assert_eq!(calls(adapter), [Call::Cancel(3), Call::MtpDiscard(3)]);
+            Ok(())
+        })
+    }
+
+    /// Two sequences in one round: each catch-up reads its own packed verify rows (the second
+    /// from row 3, not row 0); a finished sequence (no keep) leaves its cache untouched; a
+    /// chain past the block is refused.
+    #[test]
+    fn batched_rounds_keep_each_sequence_on_its_own_rows() -> Result<()> {
+        with_drafter(4, 1, true, |adapter| {
+            let (ta, tb) = (nextn_host::tokens(300), nextn_host::tokens(300).into_iter().map(|t| t + 5).collect::<Vec<_>>());
+            let mut pool = RefPagePool::new(64, 64);
+            let mut a = placement(&mut pool, 1, 4)?;
+            let mut b = placement(&mut pool, 6, 4)?;
+            let (mut da, mut db) = (LingDraft::default(), LingDraft::default());
+            adapter.prefill_device(&mut a, &ta[..70], 1, &pool)?;
+            adapter.prefill_device(&mut b, &tb[..9], 1, &pool)?;
+            adapter.prefill_draft(&a, 0, &ta[..70], Some(ta[70]), &mut da)?;
+            adapter.prefill_draft(&b, 0, &tb[..9], Some(tb[9]), &mut db)?;
+            let too_deep = adapter.propose(&[common::DraftSeq { placement: &a, seq: &mut da, depth: 4 }],
+                &mut |_, _| unreachable!());
+            assert!(too_deep.is_err());
+            calls(adapter);
+            let drafts = adapter.propose(&[common::DraftSeq { placement: &a, seq: &mut da, depth: 2 },
+                common::DraftSeq { placement: &b, seq: &mut db, depth: 0 }], &mut |_, _| unreachable!())?;
+            assert_eq!((drafts[0].len(), drafts[1].len()), (2, 0));
+            let (ra, rb) = ([ta[70], ta[71], 0], [tb[9]]);
+            let (sa, sb) = (a.len, b.len);
+            adapter.verify_device(&mut [(&mut a, &ra[..]), (&mut b, &rb[..])], true, &pool)?;
+            let mut verified = [
+                common::Verified { placement: &mut a, seq: &mut da, start: sa, history: (), rows: &ra, first_row: 0,
+                    kept: Some((2, ta[72])), finished: false, neural: true },
+                common::Verified { placement: &mut b, seq: &mut db, start: sb, history: (), rows: &rb, first_row: 3,
+                    kept: None, finished: true, neural: true }];
+            adapter.accept(&mut verified, true)?;
+            drop(verified);
+            let updates: Vec<Vec<Catchup>> = calls(adapter).into_iter().filter_map(|c| match c {
+                Call::MtpUpdate(Source::Verify, c) => Some(c), _ => None }).collect();
+            assert_eq!(updates, [vec![Catchup { slot: 1, start: 70, tokens: vec![ta[70], ta[71]], first: 0 }]]);
+            assert_eq!(host_cache(adapter, 1)?, (nextn_host::cold(&ta[..72]), nextn_host::Source::Target(71)));
+            assert_eq!(host_cache(adapter, 6)?, (nextn_host::cold(&tb[..9]), nextn_host::Source::Target(8)));
+            // Both kept: b's catch-up reads packed rows 3.. of the verify, after a's three rows.
+            let drafts = adapter.propose(&[common::DraftSeq { placement: &a, seq: &mut da, depth: 2 },
+                common::DraftSeq { placement: &b, seq: &mut db, depth: 1 }], &mut |_, _| unreachable!())?;
+            assert_eq!((drafts[0].len(), drafts[1].len()), (2, 1));
+            let (ra, rb) = ([ta[72], 0, 0], [tb[9], tb[10]]);
+            let (sa, sb) = (a.len, b.len);
+            adapter.verify_device(&mut [(&mut a, &ra[..]), (&mut b, &rb[..])], true, &pool)?;
+            let mut verified = [
+                common::Verified { placement: &mut a, seq: &mut da, start: sa, history: (), rows: &ra, first_row: 0,
+                    kept: Some((1, ta[73])), finished: false, neural: true },
+                common::Verified { placement: &mut b, seq: &mut db, start: sb, history: (), rows: &rb, first_row: 3,
+                    kept: Some((2, tb[11])), finished: false, neural: true }];
+            adapter.accept(&mut verified, true)?;
+            drop(verified);
+            let updates: Vec<Vec<Catchup>> = calls(adapter).into_iter().filter_map(|c| match c {
+                Call::MtpUpdate(Source::Verify, c) => Some(c), _ => None }).collect();
+            assert_eq!(updates, [vec![Catchup { slot: 1, start: 72, tokens: vec![ta[72]], first: 0 },
+                Catchup { slot: 6, start: 9, tokens: vec![tb[9], tb[10]], first: 3 }]]);
+            assert_eq!((a.len, b.len), (73, 11));
+            assert_eq!(host_cache(adapter, 1)?, (nextn_host::cold(&ta[..73]), nextn_host::Source::Target(72)));
+            assert_eq!(host_cache(adapter, 6)?, (nextn_host::cold(&tb[..11]), nextn_host::Source::Target(10)));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn without_a_drafter_chains_are_refused_and_geometry_is_the_resolved_shape() -> Result<()> {
         with_adapter(4, 1, |adapter| {
             let g = adapter.geometry();
             assert_eq!((g.family, g.vocab_size, g.decode_rows, g.slots, g.prefill_rows, g.max_context),
                 ("ling3", adapter.cfg.vocab, 64, 16, 3072, 1 << 18));
             assert_eq!(adapter.message_starts(), ["<role>"]);
             assert!(adapter.packed_limits().is_none(), "packed prefill stays refused");
-            assert!(adapter.prefill_draft(&Placement::default(), 0, &[], None, &mut NoDraft).is_err());
+            let mut draft = LingDraft::default();
+            adapter.prefill_draft(&Placement::default(), 0, &[], Some(4), &mut draft)?;
+            let p = Placement::default();
+            let chains = [common::DraftSeq { placement: &p, seq: &mut draft, depth: 1 }];
+            assert!(adapter.propose(&chains, &mut |_, _| Ok(vec![])).is_err());
+            assert!(calls(adapter).is_empty(), "no update or chain without a drafter");
             Ok(())
         })
     }

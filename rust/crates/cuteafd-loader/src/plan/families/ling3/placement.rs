@@ -32,11 +32,9 @@ pub(super) fn inventory(model: &Model, input: &PlanInput, gpus: usize, sparks: u
         .collect::<Result<Vec<_>>>()?;
     let (routed, next) = weights::routed_layers(cfg, &tensors, sparks, model.has_mtp())?;
     let mtp = match next {
-        Some(experts) => {
-            let head = weights::head_rank(gpus);
-            let names = weights::coordinator_tensors(cfg, &tensors, head, gpus, |part| part == weights::Part::Mtp)?;
-            Some((WeightArenaLayout::new("ling3.mtp.weights", names)?, experts))
-        }
+        // The runtime's own NextN arena (fused like a target MLA layer), whole on the head GPU.
+        Some(experts) => Some((WeightArenaLayout::new("ling3.mtp.weights", weights::mtp_regions(cfg, &tensors, gpus)?
+            .into_iter().map(|region| (region.name, region.bytes)))?, experts)),
         None => None,
     };
     let vision: Vec<(String, usize)> = tensors.iter()
@@ -102,7 +100,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     let host_geom = cuteafd_core::prefix::HostCacheGeometry { unit_rows: cache::PAGE_ROWS,
         page_bytes: (0..gpus).map(|gpu| cache::MlaPages::new(cfg, gpu, gpus, opts.mla_kv).page_bytes()).sum(),
         mark_bytes: slot_bytes, draft_bytes: 0,
-        draft_page_bytes: if mtp { cache::MlaPages::new(cfg, 0, 1, opts.mla_kv).layer_page_bytes() } else { 0 } };
+        draft_page_bytes: if mtp { cache::mtp_page_bytes(cfg, opts.mla_kv) } else { 0 } };
     let (total, free) = crate::plan::layout::recipe_host_memory(opts)?;
     let entries = opts.prefix_entries("ling3");
     let host_tier = opts.host_cache_bytes != Some(0);

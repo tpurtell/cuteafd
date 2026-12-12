@@ -115,7 +115,7 @@ pub fn mla_curve(page_bytes: u64, backings: u64, maximum: u64) -> ByteCurve {
 /// Pool bytes per page on `gpu`: its target MLA layers plus the MTP layer on the head.
 pub fn page_bytes(cfg: &Ling3Config, s: &Settings, gpu: usize, gpus: usize) -> u64 {
     let mla = MlaPages::new(cfg, gpu, gpus, s.record);
-    let mtp = if s.mtp && gpu == head_rank(gpus) { mla.layer_page_bytes() } else { 0 };
+    let mtp = if s.mtp && gpu == head_rank(gpus) { cache::mtp_page_bytes(cfg, s.record) } else { 0 };
     mla.page_bytes() + mtp
 }
 
@@ -240,11 +240,13 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
         let location = Location::coordinator(head as u8);
         let draft = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
         components.extend(p::weight_arena_components(arena, location, draft, maximum, MemoryKind::DrafterWeights)?);
-        let layer_page = MlaPages::new(cfg, 0, 1, s.record).layer_page_bytes();
-        components.push(Component::allocation(Allocation::buffer("ling3.mtp.pages", location, layer_page, draft,
-            Category::Drafter, "MTP MLA records"), mla_curve(layer_page, 1, maximum), false, maximum));
-        components.extend(fixed("ling3.mtp.scratch", location, workspace::mtp_bytes(cfg, s.decode_rows.max(rows)),
-            draft, Category::Drafter, "MTP step workspace (provisional #508)", maximum));
+        let draft_page = cache::mtp_page_bytes(cfg, s.record);
+        components.push(Component::allocation(Allocation::buffer("ling3.mtp.pages", location, draft_page, draft,
+            Category::Drafter, "MTP MLA records and pending-hidden sidecars"), mla_curve(draft_page, 1, maximum), false,
+            maximum));
+        components.extend(fixed("ling3.mtp.scratch", location, workspace::mtp_bytes(cfg, s.decode_rows, rows * s.prefill.waves,
+            s.context.maximum).map_err(refusal)?,
+            draft, Category::Drafter, "MTP step workspace and prefill hidden capture", maximum));
         // BMS draft pages: the NextN layer stages and seals its own open pages, so it
         // carries a private BMS owner set (one MLA layer) beside the target layers'.
         if s.record.is_bms() {

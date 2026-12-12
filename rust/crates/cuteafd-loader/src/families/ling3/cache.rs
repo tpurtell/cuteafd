@@ -7,7 +7,7 @@
 //! | KDA retained prefix marks | mark slots (shared prefix policy) | recurrent + conv of one slot per mark |
 //! | KDA speculative replay records | `DECODE_ROWS` | `kda_layers x rows x (heads/rank x (3 x 128 + 1) x 4 + 3 x channels/rank x 2)` |
 //! | MLA records | pool pages of [`PAGE_ROWS`] tokens | `MlaKvLayout::page_bytes(64 RoPE, 64)` per owned MLA layer |
-//! | MTP NextN MLA records | pool pages | one MLA layer, its own backing (never the target's) |
+//! | MTP NextN MLA records | pool pages | one MLA layer, its own backing (never the target's), plus a BF16 hidden sidecar per page |
 //!
 //! The state slots derive from `CONCURRENCY` (64 supported, 16 default),
 //! never from `DECODE_ROWS`; the replay records derive from `DECODE_ROWS`
@@ -147,6 +147,16 @@ impl MlaPages {
     pub fn page_bytes(&self) -> u64 { self.layers * self.layer_page_bytes() }
 }
 
+/// The BF16 hidden sidecar of one NextN draft page: the target hidden of the page's pending
+/// row, which waits for the next token (`shared::speculation::nextn`).
+pub fn mtp_sidecar_bytes(cfg: &Ling3Config) -> u64 { align(cfg.hidden as u64 * 2) }
+
+/// One NextN draft page: the MTP layer's 64 records in its own backing (never the target's),
+/// then its hidden sidecar. One backing holds every page's records, then every page's sidecar.
+pub fn mtp_page_bytes(cfg: &Ling3Config, record: MlaKvLayout) -> u64 {
+    MlaPages::new(cfg, 0, 1, record).layer_page_bytes() + mtp_sidecar_bytes(cfg)
+}
+
 /// Refuse a record whose writer cannot run at the requested verify rows.
 pub fn check_record(record: MlaKvLayout, decode_rows: u64) -> Result<()> {
     ensure!(!record.is_bms() || decode_rows <= BMS_DECODE_ROWS,
@@ -235,6 +245,8 @@ mod tests {
         for record in [MlaKvLayout::Bf16, MlaKvLayout::I8, MlaKvLayout::I8RopeI8, MlaKvLayout::I4, MlaKvLayout::I4RopeI8] {
             assert_eq!(MlaPages::new(&cfg, 0, 1, record).layer_page_bytes(), 64 * record.record_bytes() as u64);
         }
+        // The NextN page: one layer's records plus the pending row's BF16 hidden.
+        assert_eq!(mtp_page_bytes(&cfg, MlaKvLayout::Fp8), 64 * 656 + 4096 * 2);
         let bms = MlaPages::new(&cfg, 0, 1, MlaKvLayout::I4m);
         assert!(bms.layer_page_bytes() > 64 * MlaKvLayout::I4m.record_bytes() as u64);
         assert!(check_record(MlaKvLayout::I4m, 64).is_ok());

@@ -146,7 +146,7 @@ fn activation(cfg: &Ling3Config, family: &str, ranks: usize, layer: usize, live:
         else { (cfg.shared_intermediate, "shared expert") };
     let width = width / ranks;
     let suffix = if live { "_live" } else { "" };
-    match cfg.activation(layer, true, false) {
+    match cfg.activation(layer, true, layer == cfg.mtp_layer()) {
         Some(FfnActivation::SiluBf16Product { limit: None }) =>
             Ok(Program(format!("{family}_swiglu_split_i{width}{suffix}"))),
         Some(FfnActivation::SiluPostClampFp32Product { limit }) if limit.fract() == 0.0 && limit > 0.0 =>
@@ -227,6 +227,24 @@ pub(crate) fn programs(resolved: &Resolved, cfg: &Ling3Config) -> Result<LingPro
     })
 }
 
+
+/// The native NextN programs beyond the target's decode phase it reuses verbatim (the MTP
+/// layer is a whole-head gated MLA layer with a shared expert, `LingMlaRole::MtpLayer72`):
+/// the BF16 `eh_proj` (`[2 x hidden] -> hidden`, no scale) and layer 72's shared-expert
+/// SwiGLU. One GPU only: the drafter's home is the head GPU of a one-GPU launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MtpPrograms {
+    pub eh_proj: Program,
+    pub shared_activation: Program,
+}
+
+pub(crate) fn mtp_programs(cfg: &Ling3Config) -> Result<MtpPrograms, ProgramError> {
+    let hidden = cfg.hidden;
+    Ok(MtpPrograms {
+        eh_proj: Program(format!("{}_bf16_projection_k{}_n{hidden}", FAMILIES[0], 2 * hidden)),
+        shared_activation: activation(cfg, FAMILIES[0], 1, cfg.mtp_layer(), false)?,
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -379,6 +397,18 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The NextN layer binds the exported BF16 eh_proj and the unclamped shared SwiGLU.
+    #[test]
+    fn mtp_programs_are_exported_names() -> anyhow::Result<()> {
+        let p = mtp_programs(&cfg())?;
+        assert_eq!(p.eh_proj.name(), "ling3_bf16_projection_k8192_n4096");
+        assert_eq!(p.shared_activation.name(), "ling3_swiglu_split_i1280");
+        assert!(EXPORTED_FFN_GLUE.contains(&p.shared_activation.name()));
+        let exporter = include_str!("../../../../../../python/tools/aot/export_b12x_ling3_aot.py");
+        assert!(exporter.contains("1: ((4096, 64), (8192, 4096)),"), "the exporter emits the eh_proj shape");
         Ok(())
     }
 

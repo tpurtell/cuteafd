@@ -345,6 +345,11 @@ impl<'a> Layer<'_, 'a> {
         self.launch(program, &[x.ptr, w.ptr, out.ptr])
     }
 
+    /// A BF16 projection `program` (`[x, w, out]`) at the step's rows: the NextN `eh_proj`.
+    pub(crate) fn bf16(&self, program: &Program<'a>, x: Buffer, w: Buffer, out: Buffer) -> Result<()> {
+        self.bf16_projection(program, x, w, out)
+    }
+
     fn add(&self, a: Buffer, b: Buffer, out: Buffer) -> Result<()> {
         let h = self.cfg.hidden;
         // SAFETY: three disjoint `[rows, hidden]` planes ordered on this stream.
@@ -456,8 +461,12 @@ impl Layer<'_, '_> {
             Norm::Post(layer) => (self.hidden("update")?, self.w.post_norm(layer)?),
             Norm::Final => (self.hidden("hidden")?, self.w.final_norm()?),
         };
-        let out = self.hidden("x")?;
-        // Disjoint `[rows, hidden]` planes; the ignored operands take the weight pointer.
+        self.norm_with(input, weight, self.hidden("x")?)
+    }
+
+    /// The hidden RMSNorm of `input` rows with `weight` into `out` (disjoint `[rows, hidden]` planes).
+    pub(crate) fn norm_with(&self, input: Buffer, weight: Buffer, out: Buffer) -> Result<()> {
+        // The ignored operands take the weight pointer.
         self.launch(&self.k.norm, &[input.ptr, weight.ptr, weight.ptr, weight.ptr, weight.ptr, weight.ptr, out.ptr])
     }
 
@@ -487,6 +496,32 @@ impl Layer<'_, '_> {
             else { self.k.kda.launch_live(weights, core, self.live, self.stream)?; }
         }
         self.project_output(s[5], o, self.hidden("delta")?, d)
+    }
+
+    /// The MLA layer's record writes alone: `qkv_a`, then the rank norm/RoPE pack into the
+    /// cache. A NextN catch-up row needs only its record, never the layer's output.
+    pub(crate) fn mla_records(&self, layer: usize) -> Result<()> {
+        let MlaWeights { qkv_a, q_norm, kv_norm, .. } = self.w.mla(self.cfg, layer)?;
+        let batch = self.mla.context("Ling MLA step lacks its page tables")?;
+        let k = self.k.mla.as_ref().context("Ling MLA layer on a rank that owns none")?;
+        let rows = self.rows;
+        let s = self.ws.stage(rows, &mla_stage(self.cfg))?;
+        let widths = mla_stage(self.cfg);
+        let v = |i: usize| crate::shared::prefix::view(s[i], 0, rows * widths[i]);
+        let (positions, inv_freq) = (self.plane("positions", 3, 8)?, self.ws.plane("inv_freq")?);
+        let qkv = QkvAFp8Batch { rows, x: self.hidden("x")?, w_qkv_a: qkv_a.values, s_qkv_a: qkv_a.scales, qkv_a: v(0)?,
+            scratch: crate::shared::prefix::view(self.scratch()?, 0, k.qkv_a.scratch_bytes()?)? };
+        let pack = RankNormPackBatch { rows, cache_pages: batch.cache_pages, qkv_a: v(0)?, q_norm, kv_norm,
+            slots: self.plane("mla.slots", 1, 8)?, positions, inv_freq, q_resid: v(1)?, kv_cache: batch.cache,
+            rope_mscale: batch.rope_mscale };
+        ensure!(self.live.is_null(), "Ling MLA records run at exact rows");
+        // SAFETY: weights, the page backing and workspace planes are live owners of this rank's
+        // device and outlive the stream; outputs are disjoint planes and the rows' own records.
+        unsafe {
+            k.qkv_a.launch(qkv, self.stream)?;
+            k.pack.launch(pack, self.stream)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn mla(&self, layer: usize) -> Result<()> {
@@ -561,7 +596,7 @@ impl Layer<'_, '_> {
 
     /// The shared expert: the stage's shared plane, or this rank's F32 `partial` on a pair.
     pub(crate) fn shared(&self, layer: usize) -> Result<()> {
-        ensure!(self.cfg.is_moe(layer), "Ling layer {layer} has no shared expert");
+        ensure!(self.cfg.is_moe(layer) || layer == self.cfg.mtp_layer(), "Ling layer {layer} has no shared expert");
         let out = self.shared_output()?;
         self.ffn(layer, self.w.ffn(self.cfg, layer)?, self.cfg.shared_intermediate, out)
     }
