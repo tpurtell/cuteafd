@@ -271,6 +271,68 @@ def test_down_spark_holding_none_of_the_checkpoint_does_not_block(tmp_path):
     assert "--json ls" in (tmp_path / "nest-calls").read_text(), "the down host made the launcher list the holders"
 
 
+def _nest_helper(tmp_path, monkeypatch, status: str, listing: str):
+    """nest-availability.py in-process, with a `nest` on PATH that answers `status` and `ls` (JSON,
+    or "fail") and a SparkNest namespace at tmp_path/nest holding one snapshot file."""
+    import importlib.util
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "nest").write_text("#!/usr/bin/env bash\n"
+                                'case "$2" in status) answer="$FAKE_NEST_STATUS" ;; *) answer="$FAKE_NEST_LS" ;; esac\n'
+                                '[[ "$answer" != fail ]] || { echo "nest: peer 3 unreachable" >&2; exit 1; }\n'
+                                'printf "%s\\n" "$answer"\n')
+    (tools / "nest").chmod(0o755)
+    namespace = tmp_path / "nest"
+    snapshot = namespace / "hf-home/hub/models--x--y/snapshots/abc"
+    snapshot.mkdir(parents=True)
+    (snapshot / "model.safetensors").write_text("x")
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(namespace))
+    monkeypatch.setenv("FAKE_NEST_STATUS", status)
+    monkeypatch.setenv("FAKE_NEST_LS", listing)
+    spec = importlib.util.spec_from_file_location("nest_availability", ROOT / "scripts/lib/nest-availability.py")
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    helper.DEADLINE = time.monotonic() + 20
+    return helper, str(snapshot.resolve())
+
+
+_DODO_DOWN = json.dumps({"nodes": [{"name": "dodo", "error": "data unavailable: peer 3 unreachable"}]})
+
+
+def test_nest_availability_unknown_refuses_only_snapshots_on_sparknest(tmp_path, monkeypatch):
+    """#682 review: a failed `nest status` is unknown, not healthy, for a checkpoint on SparkNest."""
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, "fail", "fail")
+    found = helper.problems([snapshot])
+    assert len(found) == 1 and "availability of" in found[0] and "is unknown: `nest status` failed" in found[0]
+    # A snapshot elsewhere (a site HF_HOME) does not depend on SparkNest.
+    elsewhere = tmp_path / "site-hub"
+    elsewhere.mkdir()
+    assert helper.problems([str(elsewhere)]) == []
+    # Invalid JSON is unknown too.
+    monkeypatch.setenv("FAKE_NEST_STATUS", "not json")
+    assert "returned no JSON object" in helper.problems([snapshot])[0]
+
+
+def test_nest_availability_failed_listing_with_a_down_host_is_unknown(tmp_path, monkeypatch):
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, _DODO_DOWN, "fail")
+    found = helper.problems([snapshot])
+    assert len(found) == 1 and "may be held only by dodo" in found[0] and "dodo: data unavailable" in found[0]
+    # Healthy listing, file held by a reachable host: nothing to report.
+    monkeypatch.setenv("FAKE_NEST_LS", json.dumps({"entries": [{"name": "model.safetensors", "hosts": ["moa"]}]}))
+    assert helper.problems([snapshot]) == []
+
+
+def test_nest_availability_hung_mount_cannot_hang_the_launcher(tmp_path, monkeypatch):
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, _DODO_DOWN, "fail")
+    helper.DEADLINE = time.monotonic() + 0.5
+    monkeypatch.setattr(helper, "resolve", lambda *args: time.sleep(30))
+    started = time.monotonic()
+    found = helper.problems([snapshot])
+    assert time.monotonic() - started < 10
+    assert len(found) == 1 and "did not answer in time" in found[0]
+
+
 def test_glm_flash_config_goes_to_run_family(tmp_path: Path) -> None:
     repo, hf = _repo(tmp_path), tmp_path / "hf"
     _snapshot(hf, "zai-org/GLM-5.3-Flash", {"model_type": "glm5_next", "num_hidden_layers": 45,
@@ -998,7 +1060,8 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                                        if tool == "ssh" else '')
                                     # SparkNest's view for the availability check (STUB_NEST_JSON answers it).
                                     + ('case "$*" in "--json status"|"--json ls "*) '
-                                       '[[ -z "${STUB_NEST_JSON:-}" ]] || exec python3 "$STUB_NEST_JSON" "$@"; exit 1 ;; esac\n'
+                                       '[[ -z "${STUB_NEST_JSON:-}" ]] || exec python3 "$STUB_NEST_JSON" "$@"; '
+                                       'echo \'{"nodes": []}\'; exit 0 ;; esac\n'
                                        if tool == "nest" else '')
                                     + ('case "$*" in *"python3 -I -"*) echo ' + repr(json.dumps({"bytes": 124211863552, "boot_id": "fixture", "age_seconds": 0, "cached": False})) + '; exit 0 ;; esac\n' if tool == "ssh" else '')
                                     + ('case "$*" in *"docker run --rm"*"python3"*) exit 2 ;; esac\n'

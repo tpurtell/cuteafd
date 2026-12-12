@@ -141,7 +141,7 @@ marker_launch_hosts() {
 nest_snapshots_available() {
   local helper="$repo_root/scripts/lib/nest-availability.py" missing
   [[ -f "$helper" ]] || return 0
-  missing="$(python3 -I "$helper" "$@")" ||
+  missing="$(timeout -k 5 120 python3 -I "$helper" "$@")" ||
     release_die "checkpoint unavailable: ${missing:-SparkNest availability check failed}"
 }
 # Any marker (not only the first: a concurrent launch may have just cleared it)
