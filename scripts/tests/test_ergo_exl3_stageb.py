@@ -222,7 +222,8 @@ def test_ergo_packager_verify_enforces_fc2_dtype_and_zero_non_ergo_drift(exl3_to
                    fc2_buf_dtype: str = "torch.bfloat16", activation: str | None = "relu2",
                    codebook: str | None = "mul1", direct: bool = False):
         is_ergo = geometry == "ergo"
-        layout = "tp6-compact-rank0" if is_ergo else "tp6-compact-rank0"
+        # GLM TP6 width384 requires a sibling m8192-segments variant (#661); TP7 width384 stays singleton.
+        layout = "tp6-compact-rank0" if is_ergo else "tp7-compact-rank0"
         variant_dir = root / layout / "m80"
         variant_dir.mkdir(parents=True, exist_ok=True)
         lut = variant_dir / "trellis_lut.bin"
@@ -272,7 +273,7 @@ def test_ergo_packager_verify_enforces_fc2_dtype_and_zero_non_ergo_drift(exl3_to
         pkg_variant = {
             "directory": f"{layout}/m80",
             "layout": layout,
-            "profile": "tp6-compact-width768" if is_ergo else "tp6-compact-width384",
+            "profile": "tp6-compact-width768" if is_ergo else "tp7-compact-width384",
             "capacity": 80,
             "intermediate": meta["intermediate"],
             "experts": 256,
