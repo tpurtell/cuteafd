@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use clap::{CommandFactory, FromArgMatches};
+use clap::FromArgMatches;
 use serde::Serialize;
 use std::io::IsTerminal;
 use std::process::Command;
@@ -697,6 +697,9 @@ async fn run() -> Result<()> {
                 if let Err(error) = cli::resolve_tp2_dflash(&mut cli.command, &matches) {
                     clap::Error::raw(clap::error::ErrorKind::ValueValidation, error.to_string()).exit();
                 }
+                if let Err(error) = commands::family::refuse_unresolved_decode_graph_buckets(&matches) {
+                    clap::Error::raw(clap::error::ErrorKind::ValueValidation, error.to_string()).exit();
+                }
                 if let Some(Err(error)) = cli.ergo_expert_activations.map(cuteafd_ffi::ergo::set_expert_activations) {
                     clap::Error::raw(clap::error::ErrorKind::ValueValidation, format!("{error:#}")).exit();
                 }
@@ -721,7 +724,7 @@ async fn run() -> Result<()> {
         }
     };
     let (command, matches, initial_budget, initial_vision, initial_audio, initial_image_cap, initial_fetch, initial_wait, initial_reply, initial_weight_budget, initial_graph_floor, initial_graph_policy) =
-        parse(Cli::command().get_matches());
+        parse(commands::family::command().get_matches());
     let reply_transform = |matches: &clap::ArgMatches| matches
         .try_get_one::<cuteafd_core::spark_reply::SparkReplyTransform>("spark_reply_transform").ok().flatten().copied();
     let initial_transform = reply_transform(&matches);
@@ -729,11 +732,11 @@ async fn run() -> Result<()> {
     // `serve` and `golden` pick the family and stand for its own command.
     let (mut command, matches, family_budget, family_vision, family_audio, family_image_cap, family_fetch, wait_policy, family_reply, family_weight_budget, family_graph_floor, family_graph_policy) = match command {
         Commands::Serve(args) => match commands::family::resolve(commands::family::Kind::Serve, args)? {
-            Some(resolved) => { selected_view = resolved.view; parse(Cli::command().get_matches_from(resolved.argv)) },
+            Some(resolved) => { selected_view = resolved.view; parse(commands::family::command().get_matches_from(resolved.argv)) },
             None => return Ok(()),
         },
         Commands::Golden(args) => match commands::family::resolve(commands::family::Kind::Golden, args)? {
-            Some(resolved) => { selected_view = resolved.view; parse(Cli::command().get_matches_from(resolved.argv)) },
+            Some(resolved) => { selected_view = resolved.view; parse(commands::family::command().get_matches_from(resolved.argv)) },
             None => return Ok(()),
         },
         command => (command, matches, initial_budget, initial_vision, initial_audio, initial_image_cap, initial_fetch,

@@ -124,22 +124,21 @@ def test_lfm3_twins_are_sm120_only_idempotent_and_scoped_to_the_geometry(lfm3):
     assert not live.lfm3_live_twins(other), "only the LFM3 family"
 
 
-def test_lfm3_namespace_is_registered_opt_in_and_hashed_for_placement(lfm3):
+def test_lfm3_namespace_is_registered_default_and_hashed_for_placement(lfm3):
     import live_programs
     assert "lfm3" in live_programs.available_namespaces()
     assert live_programs.parse_live_rows_namespaces("glmf,lfm3") == ("glmf", "lfm3")
     text = json.dumps(json.loads((ROOT / "scripts/build/placement-sources.json").read_text()))
     assert text.count("python/tools/aot/live_programs/lfm3.py") == text.count(
         "python/tools/aot/live_programs/glmf.py") >= 2
-    # Opt-in: CMake and WIP builds default to the qualified families only, without lfm3, so
-    # default exports are unchanged.
+    # Default (#651): CMake and WIP builds export the LFM3 twins, so a default build can
+    # bucket the measured two-GPU NVFP4 profile (#358). The namespace activates only on
+    # the lfm3 program geometry, so other families' exports are unchanged.
     wip = (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
     default_wip = wip.split('CUTEAFD_WIP_LIVE_ROW_FAMILIES-', 1)[1].split('}', 1)[0].split(',')
-    assert {'glmf', 'minimax', 'dsv4', 'glm', 'ml4'} <= set(default_wip)
-    assert 'lfm3' not in default_wip
+    assert {'glmf', 'minimax', 'dsv4', 'glm', 'ml4', 'lfm3'} <= set(default_wip)
     cmake_defaults = (ROOT / "native/CMakeLists.txt").read_text().split('set(CUTEAFD_LIVE_ROW_FAMILIES "', 1)[1].split('"', 1)[0].split(';')
-    assert {'glmf', 'minimax', 'dsv4', 'glm', 'ml4'} <= set(cmake_defaults)
-    assert 'lfm3' not in cmake_defaults
+    assert cmake_defaults == default_wip
     # The generic CMake branch activates the namespace on the `lfm3` program geometry.
     cmake = (ROOT / "native/cmake/shared/dsv4_programs.cmake").read_text()
     assert 'string(APPEND CUTEAFD_PROGRAM_GEOMETRY ",lfm3")' in cmake

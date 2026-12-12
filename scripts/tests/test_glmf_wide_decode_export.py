@@ -1786,12 +1786,19 @@ def test_cmake_live_row_families_scoping_and_default_qualified(tmp_path):
     """CUTEAFD_LIVE_ROW_FAMILIES replaces CUTEAFD_GLMF_LIVE_ROWS and scopes --live-rows per namespace."""
     top = (ROOT / "native/CMakeLists.txt").read_text()
     assert "CUTEAFD_GLMF_LIVE_ROWS" not in top
-    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;step5;mimo;qwen4;qwen4moe;kimik3;ernie55f" CACHE STRING' in top
+    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;step5;mimo;qwen4;qwen4moe;kimik3;ernie55f;lfm3" CACHE STRING' in top
 
+    default = top.split('set(CUTEAFD_LIVE_ROW_FAMILIES "', 1)[1].split('"', 1)[0]
     module = ROOT / "native/cmake/shared/dsv4_programs.cmake"
     cases = [
         # (enable_flags, live_families, context_split, expected_live_rows)
         ("set(CUTEAFD_ENABLE_GLMF_AOT ON)", "glmf", "OFF", "glmf"),
+        # The default list activates only the namespaces of the enabled geometries:
+        # lfm3 (#651) reaches the LFM3 export alone and no other family's.
+        ("set(CUTEAFD_ENABLE_GLMF_AOT ON)", default, "OFF", "glmf"),
+        ("set(CUTEAFD_ENABLE_LFM3_AOT ON)", default, "OFF", "lfm3"),
+        ("set(CUTEAFD_ENABLE_ERNIE55F_AOT ON)", default, "OFF", "ernie55f"),
+        ("set(CUTEAFD_ENABLE_GLMF_AOT ON)\nset(CUTEAFD_ENABLE_LFM3_AOT ON)", default, "OFF", "glmf,lfm3"),
         ("set(CUTEAFD_ENABLE_ERNIE55F_AOT ON)", "glmf,ernie55f", "OFF", "ernie55f"),
         ("set(CUTEAFD_ENABLE_GLMF_AOT ON)\nset(CUTEAFD_ENABLE_ERNIE55F_AOT ON)", "glmf,ernie55f", "OFF", "glmf,ernie55f"),
         ("set(CUTEAFD_ENABLE_GLM_AOT ON)", "glmf", "OFF", None),
@@ -1925,8 +1932,8 @@ def test_mimo_live_twins_are_default_and_sealed_exactly(exporter):
     from live_programs import mimo as live
     import live_programs
     assert "mimo" in live_programs.available_namespaces()
-    assert 'CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf,minimax,dsv4,glm,ml4,step5,mimo,qwen4,qwen4moe,kimik3,ernie55f}' in (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
-    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;step5;mimo;qwen4;qwen4moe;kimik3;ernie55f" CACHE STRING' in (ROOT / "native/CMakeLists.txt").read_text()
+    assert 'CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf,minimax,dsv4,glm,ml4,step5,mimo,qwen4,qwen4moe,kimik3,ernie55f,lfm3}' in (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
+    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;step5;mimo;qwen4;qwen4moe;kimik3;ernie55f;lfm3" CACHE STRING' in (ROOT / "native/CMakeLists.txt").read_text()
     assert "--live-rows" not in (ROOT / "scripts/build/placement-jobs.json").read_text()
     text = json.dumps(json.loads((ROOT / "scripts/build/placement-sources.json").read_text()))
     assert text.count("python/tools/aot/live_programs/mimo.py") == text.count(
