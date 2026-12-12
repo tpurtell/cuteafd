@@ -15,6 +15,7 @@ pub(crate) mod recurrent;
 pub(crate) mod recurrent_oracle;
 pub(crate) mod dflash;
 pub(crate) mod gqa_tp2;
+pub(crate) mod nextn;
 pub(crate) mod target;
 
 pub(crate) mod weights;

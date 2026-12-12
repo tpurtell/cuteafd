@@ -11,7 +11,8 @@
 //! and KDA/MLA state and prefix owners; then the device execution (weights,
 //! workspaces, layers, routed experts, head); then the static step plan with
 //! its decode graph sections and the TP2 pair exchange (`plan`, `graphs`,
-//! `live_rows`). Serve registration is the next stage: until serve binds the
+//! `live_rows`); the native NextN drafter over the shared NextN cache protocol
+//! (`mtp`, `shared::speculation::nextn`). Serve registration is the next stage: until serve binds the
 //! execution, its items have no non-test caller.
 #![allow(dead_code)]
 pub(crate) mod execution;
@@ -19,6 +20,7 @@ pub(crate) mod experts;
 pub(crate) mod graphs;
 pub(crate) mod layers;
 pub(crate) mod live_rows;
+pub(crate) mod mtp;
 pub(crate) mod options;
 pub(crate) mod plan;
 pub(crate) mod prefix;

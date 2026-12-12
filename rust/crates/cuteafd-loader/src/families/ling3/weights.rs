@@ -315,6 +315,19 @@ fn split_cut(name: &str, shape: &[usize], rank: usize, ranks: usize) -> Cut {
 /// this one list ([`crate::serving_capacity::WeightArenaLayout`] over `(name, bytes)`).
 pub fn target_regions(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], rank: usize, ranks: usize)
     -> Result<Vec<Region>> {
+    regions(cfg, tensors, rank, ranks, target)
+}
+
+/// The native NextN arena (`ling3.mtp.weights`, whole on the head GPU), laid out exactly as
+/// a target MLA layer's: fused `qkv_a`, per-head `kv_b` split, and every other tensor in its
+/// own source dtype (BF16 `eh_proj` without a scale, BF16 norms, router and `g_proj`, FP8
+/// block projections). The MTP layer's attention runs the target's MLA programs verbatim.
+pub fn mtp_regions(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], ranks: usize) -> Result<Vec<Region>> {
+    regions(cfg, tensors, head_rank(ranks), ranks, |part| part == Part::Mtp)
+}
+
+fn regions(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], rank: usize, ranks: usize,
+    which: impl Fn(Part) -> bool) -> Result<Vec<Region>> {
     ensure!(matches!(ranks, 1 | 2) && rank < ranks, "Ling target arena of rank {rank} of {ranks}");
     let shape_of = |name: &str| tensors.iter().find(|(n, _, _)| n == name).map(|(_, shape, bytes)| (shape, *bytes))
         .with_context(|| format!("Ling checkpoint lacks {name}"));
@@ -322,13 +335,13 @@ pub fn target_regions(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], 
     let mut seen = std::collections::BTreeSet::new();
     for (name, shape, bytes) in tensors {
         let Some(part) = part(cfg, name) else { continue };
-        if !target(part) { continue; }
+        if !which(part) { continue; }
         let Some(share) = share(cfg, part, name, ranks) else { continue };
         if rank_bytes(share, *bytes, rank, ranks, name)? == 0 { continue; }
         let attention = name.rsplit_once(".attention.").map(|(layer, _)| format!("{layer}.attention"));
         let member = |stem: &str| name.ends_with(&format!(".attention.{stem}"));
         let region = match (&attention, part) {
-            (Some(a), Part::Attention { .. }) if member("q_a_proj.weight") || member("kv_a_proj_with_mqa.weight") => {
+            (Some(a), Part::Attention { .. } | Part::Mtp) if member("q_a_proj.weight") || member("kv_a_proj_with_mqa.weight") => {
                 let (q_a, kv_a) = (format!("{a}.q_a_proj.weight"), format!("{a}.kv_a_proj_with_mqa.weight"));
                 let (q_shape, _) = shape_of(&q_a)?;
                 let (kv_shape, _) = shape_of(&kv_a)?;
@@ -338,13 +351,13 @@ pub fn target_regions(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], 
                 let pad = qkv_a_rows(cfg) - cfg.q_lora_rank - kv_shape[0];
                 Region { name: qkv_a_name(a), bytes: qkv_a_rows(cfg) * cfg.hidden, fill: Fill::QkvA { q_a, kv_a, pad } }
             }
-            (Some(a), Part::Attention { .. })
+            (Some(a), Part::Attention { .. } | Part::Mtp)
                 if member("q_a_proj.weight_scale_inv") || member("kv_a_proj_with_mqa.weight_scale_inv") => {
                 let (q_a, kv_a) = (format!("{a}.q_a_proj.weight_scale_inv"), format!("{a}.kv_a_proj_with_mqa.weight_scale_inv"));
                 let bytes = shape_of(&q_a)?.1 + shape_of(&kv_a)?.1;
                 Region { name: qkv_a_scale_name(a), bytes: usize::try_from(bytes)?, fill: Fill::QkvAScale { q_a, kv_a } }
             }
-            (Some(a), Part::Attention { .. }) if ["q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight"].iter().any(|m| member(m)) => {
+            (Some(a), Part::Attention { .. } | Part::Mtp) if ["q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight"].iter().any(|m| member(m)) => {
                 let members = ["q", "k", "v"].map(|m| format!("{a}.{m}_conv1d.weight"));
                 let mut channels = 0;
                 for member in &members {
@@ -356,7 +369,7 @@ pub fn target_regions(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], 
                 let cut = if ranks == 1 { Cut::Whole } else { Cut::Rows { rank, ranks } };
                 Region { name: conv_name(a), bytes: channels * cfg.conv_kernel * 4, fill: Fill::Conv { members, cut } }
             }
-            (Some(a), Part::Attention { .. }) if member("kv_b_proj.weight") || member("kv_b_proj.weight_scale_inv") => {
+            (Some(a), Part::Attention { .. } | Part::Mtp) if member("kv_b_proj.weight") || member("kv_b_proj.weight_scale_inv") => {
                 let (weight, scale) = (format!("{a}.kv_b_proj.weight"), format!("{a}.kv_b_proj.weight_scale_inv"));
                 let (shape, _) = shape_of(&weight)?;
                 ensure!(shape[..] == [cfg.heads * (cfg.qk_nope_dim + cfg.v_head_dim), cfg.kv_lora_rank]
@@ -519,6 +532,46 @@ mod tests {
         let mut packed = Packed::default();
         for r in &one { packed.push(r.bytes as u64); }
         assert_eq!(layout.bytes() as u64, packed.bytes());
+    }
+
+    /// The NextN arena: the MTP layer's attention fused exactly like a target MLA layer, every
+    /// other tensor whole in its source dtype, on the head GPU only; never in a target arena.
+    #[test]
+    fn mtp_regions_fuse_layer_72_like_a_target_mla_layer_on_the_head_gpu() {
+        let cfg = cfg();
+        let h = cfg.hidden;
+        let fp8 = |name: &str, n: usize, k: usize| vec![(format!("{name}.weight"), vec![n, k], (n * k) as u64),
+            (format!("{name}.weight_scale_inv"), vec![n.div_ceil(128), k.div_ceil(128)],
+                (n.div_ceil(128) * k.div_ceil(128) * 4) as u64)];
+        let m = "model.layers.72";
+        let a = format!("{m}.attention");
+        let mut headers = vec![(format!("{m}.eh_proj.weight"), vec![h, 2 * h], (h * 2 * h * 2) as u64)];
+        for norm in ["enorm", "hnorm", "final_layernorm", "input_layernorm", "post_attention_layernorm"] {
+            headers.push((format!("{m}.{norm}.weight"), vec![h], (h * 2) as u64));
+        }
+        headers.extend(fp8(&format!("{a}.q_a_proj"), 1536, h));
+        headers.extend(fp8(&format!("{a}.kv_a_proj_with_mqa"), 576, h));
+        headers.extend(fp8(&format!("{a}.kv_b_proj"), 64 * 256, 512));
+        headers.push((format!("{a}.g_proj.weight"), vec![64, h], (64 * h * 2) as u64));
+        headers.push((format!("{m}.mlp.gate.weight"), vec![512, h], (512 * h * 2) as u64));
+        headers.extend(fp8(&format!("{m}.mlp.shared_experts.gate_proj"), 1280, h));
+        headers.extend(fp8(&format!("{m}.mlp.experts.0.gate_proj"), 1280, h));
+        for ranks in [1, 2] {
+            let mtp = mtp_regions(&cfg, &headers, ranks).unwrap();
+            let region = |name: &str| mtp.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(region(&qkv_a_name(&a)).bytes, 2176 * h);
+            assert_eq!(region(&kv_b_name(&a)).bytes, kv_b_split_bytes(&cfg).iter().sum::<usize>());
+            // BF16 eh_proj lands whole without a scale; the router and g_proj stay BF16.
+            let eh = region(&format!("{m}.eh_proj.weight"));
+            assert_eq!((eh.bytes, &eh.fill), (h * 2 * h * 2,
+                &Fill::Tensor { name: format!("{m}.eh_proj.weight"), cut: Cut::Whole }));
+            assert!(mtp.iter().all(|r| !r.name.contains("eh_proj.weight_scale_inv") && !r.name.contains(".experts.")));
+            assert_eq!(region(&format!("{m}.mlp.gate.weight")).bytes, 512 * h * 2);
+            assert!(mtp.iter().all(|r| !matches!(r.fill, Fill::Tensor { cut: Cut::Rows { .. } | Cut::Cols { .. }, .. })));
+            // The other rank of a pair holds nothing of it; no target arena names it.
+            if ranks == 2 { assert!(regions(&cfg, &headers, 0, 2, |part| part == Part::Mtp).unwrap().is_empty()); }
+            for rank in 0..ranks { assert!(target_regions(&cfg, &headers, rank, ranks).unwrap().is_empty()); }
+        }
     }
 
     #[test]

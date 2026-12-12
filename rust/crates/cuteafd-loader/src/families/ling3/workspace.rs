@@ -190,15 +190,16 @@ pub fn spark_execution_bytes(cfg: &Ling3Config, unit_rows: u64, waves: u64, deco
     align(rows * cfg.topk as u64 * (2 * 2 * width + 4 * cfg.hidden as u64))
 }
 
-/// The MTP NextN step workspace (one MLA layer with whole heads, the shared
-/// expert, `eh_proj`) at `rows`.
-pub fn mtp_bytes(cfg: &Ling3Config, rows: u64) -> u64 {
-    let heads = cfg.heads as u64;
-    let mla = 2 * (cfg.q_lora_rank as u64 + heads * cfg.q_head_dim() as u64
-        + heads * (cfg.kv_lora_rank + cfg.qk_rope_dim) as u64 + heads * cfg.kv_lora_rank as u64
-        + heads * cfg.v_head_dim as u64 + heads);
-    let glue = 2 * 2 * cfg.hidden as u64 + 2 * 3 * cfg.shared_intermediate as u64 + 4 * cfg.hidden as u64;
-    align(rows * (mla + glue))
+/// The NextN step owners (`ling3.mtp.scratch`, head GPU): one whole-head decode workspace at
+/// `DECODE_ROWS` (the target's own planes, MLA stage included; the `stage` plane also holds the
+/// `[rows, 2 x hidden]` `eh_proj` input before the block runs) and the BF16 capture of one
+/// prefill call's final-normed hidden rows (`prefill_rows`, every wave), which the canonical
+/// catch-up reads in `DECODE_ROWS` blocks.
+pub fn mtp_bytes(cfg: &Ling3Config, decode_rows: u64, prefill_rows: u64, context: u64) -> Result<u64> {
+    let step = RankStep { cfg, kda: KdaLayout::new(cfg, 1, super::cache::KdaState::F32)?, ranks: 1, mla: true,
+        context, drafter: true };
+    let capture = align(prefill_rows * cfg.hidden as u64 * 2);
+    step.decode_bytes(decode_rows)?.checked_add(capture).context("Ling MTP step owners overflow")
 }
 
 #[cfg(test)]

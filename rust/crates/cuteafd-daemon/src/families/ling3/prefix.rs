@@ -6,7 +6,7 @@
 //! replay. On a pair the KDA mark is head-split and every MLA layer's pages
 //! live only on its `cache::mla_owner`; the byte geometry is the loader's
 //! `cache::rank_geometry`, checked at construction.
-use super::state::{KdaBank, MlaBank, PageLayout, StateLayout};
+use super::{mtp::MtpPages, state::{KdaBank, MlaBank, PageLayout, StateLayout}};
 use crate::shared::{
     memory::device::Allocation,
     prefix::{cuda_copy::range, HostCopyEngine, PrefixArgs, PrefixCopies, Reader, Toggle},
@@ -14,8 +14,8 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{prefix::OpenPageRows, KvRecords, KvSplit, PrefixIdentity};
-use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PrefixCache, PrefixConfig, PrefixFamily,
-    ReuseRule, TailCopy};
+use cuteafd_engine::prefix::{BoxError, DraftPageAttachment, DraftPageId, FamilyLayout, MarkSlot, MarkStore, PrefixCache,
+    PrefixConfig, PrefixFamily, ReuseRule, TailCopy};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_loader::families::ling3::{cache::{self, KdaState}, Ling3Config};
@@ -72,6 +72,8 @@ pub(crate) fn family_layout(cfg: &Ling3Config, state: KdaState, rope: Option<[u6
 /// Every rank's KDA and MLA owners; the copy streams fence each rank's readers.
 pub(crate) struct LingPrefix<'a> {
     kda_layers: Vec<usize>,
+    /// The native NextN drafter's pages, captured and restored beside the target's.
+    mtp: Option<Rc<MtpPages<'a>>>,
     kda: Vec<Rc<KdaBank<'a>>>,
     mla: Vec<Rc<MlaBank<'a>>>,
     context: usize,
@@ -82,27 +84,34 @@ pub(crate) struct LingPrefix<'a> {
 
 impl<'a> LingPrefix<'a> {
     pub(crate) fn new(cfg: &Ling3Config, context: usize, rope: Option<[u64; 2]>, kda: Vec<Rc<KdaBank<'a>>>,
-        mla: Vec<Rc<MlaBank<'a>>>, readers: Vec<Vec<Reader>>) -> Result<Self> {
+        mla: Vec<Rc<MlaBank<'a>>>, readers: Vec<Vec<Reader>>, mtp: Option<Rc<MtpPages<'a>>>) -> Result<Self> {
         ensure!(kda.len() == mla.len() && readers.len() == kda.len() && context > 0,
             "Ling prefix rank owners and readers differ");
         let layouts = kda.iter().zip(&mla).map(|(k, m)| (k.layout(), m.layout())).collect::<Vec<_>>();
         let state = kda.first().context("Ling prefix has no rank owners")?.layout().kda().state;
-        let (layout, identity) = family_layout(cfg, state, rope, &layouts)?;
+        let (mut layout, mut identity) = family_layout(cfg, state, rope, &layouts)?;
         ensure!(layout.mark_bytes > 0 && kda[0].layout().marks() > 0, "Ling prefix needs retained marks");
+        if let Some(mtp) = &mtp {
+            ensure!(mtp.pages() == layout.pages, "Ling MTP pages differ from the target pool");
+            layout.draft_page_bytes = mtp.page_bytes();
+            identity = identity.with_draft(Some(mtp.draft_records(cfg)));
+        }
         let library = kda[0].stream.device.library;
         let copies = PrefixCopies::new(library, readers)?;
-        Ok(Self { kda_layers: cfg.kda_layers(), kda, mla, context, layout, identity, copies })
+        Ok(Self { kda_layers: cfg.kda_layers(), mtp, kda, mla, context, layout, identity, copies })
     }
+
+    fn mtp(&self) -> Result<&MtpPages<'a>, BoxError> { Ok(self.mtp.as_deref().ok_or("Ling prefix has no NextN drafter")?) }
 
     pub(crate) fn mark_slots(&self) -> usize { self.kda[0].layout().marks() }
 
     /// The shared cache over these owners (Ergo's flow): exact frontiers only.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_cache(cfg: &Ling3Config, context: usize, rope: Option<[u64; 2]>, kda: Vec<Rc<KdaBank<'a>>>,
-        mla: Vec<Rc<MlaBank<'a>>>, readers: Vec<Vec<Reader>>, args: &PrefixArgs, lanes: usize,
-        admitted_host_bytes: u64) -> Result<(Self, PrefixCache<HostCopyEngine<'a>, ()>)> {
+        mla: Vec<Rc<MlaBank<'a>>>, readers: Vec<Vec<Reader>>, mtp: Option<Rc<MtpPages<'a>>>, args: &PrefixArgs,
+        lanes: usize, admitted_host_bytes: u64) -> Result<(Self, PrefixCache<HostCopyEngine<'a>, ()>)> {
         ensure!(args.prefix_partial == Toggle::Off, "Ling restores exact KDA frontiers only");
-        let family = Self::new(cfg, context, rope, kda, mla, readers)?;
+        let family = Self::new(cfg, context, rope, kda, mla, readers, mtp)?;
         let library = family.kda[0].stream.device.library;
         let mut admitted = args.clone();
         admitted.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(admitted_host_bytes);
@@ -120,7 +129,7 @@ impl<'a> LingPrefix<'a> {
 
     fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {
         self.mla.iter().flat_map(|bank| bank.owners()).chain(self.kda.iter().filter_map(|bank| bank.mark_owner()))
-            .collect()
+            .chain(self.mtp.iter().map(|mtp| mtp.owner())).collect()
     }
 
     fn validate(&self, placement: &Placement, len: usize) -> Result<()> {
@@ -168,6 +177,62 @@ impl PrefixFamily for LingPrefix<'_> {
     type Placement = Placement;
     fn record_format(&self) -> PrefixIdentity { self.identity }
     fn layout(&self) -> FamilyLayout { self.layout }
+    fn draft_demand(&self, placement: &Placement) -> Option<cuteafd_engine::reserve::DraftDemand> {
+        self.mtp.as_ref()?.table().reservation(placement.slot)
+    }
+    fn draft_reservable(&self) -> Option<usize> { self.mtp.as_ref().map(|mtp| mtp.table().reservable()) }
+    fn draft_lifetime_rows(&self) -> Option<usize> { self.mtp.as_ref().map(|mtp| mtp.table().lifetime_rows()) }
+    fn draft_admission(&self, origin: usize) -> Option<cuteafd_engine::reserve::DraftDemand> {
+        self.mtp.as_ref().map(|mtp| mtp.table().admission(origin))
+    }
+    fn quarantine_draft_pages(&self, placement: &Placement) {
+        if let Some(mtp) = &self.mtp {
+            // A slot without a binding has no pages to keep.
+            let _ = mtp.table().quarantine(placement.slot);
+        }
+    }
+    fn admit_draft_pages(&self, placement: &mut Placement, capacity: usize) -> Result<(), BoxError> {
+        if let Some(mtp) = &self.mtp { mtp.table().admit(placement.slot, capacity)?; }
+        Ok(())
+    }
+    fn draft_pages_valid(&self, attachment: &DraftPageAttachment) -> bool {
+        self.mtp.as_ref().is_some_and(|mtp| mtp.table().valid(attachment))
+    }
+    fn draft_pages_revocable(&self, attachment: &DraftPageAttachment) -> bool {
+        self.mtp.as_ref().is_some_and(|mtp| mtp.table().revocable(attachment))
+    }
+    fn retain_draft_pages(&self, attachment: &DraftPageAttachment) -> Result<(), BoxError> {
+        Ok(self.mtp()?.table().retain(attachment)?)
+    }
+    /// The NextN cache at the exact frontier: its pending row's page is copied, since the row's
+    /// record is written after the capture, once its next token exists.
+    fn capture_draft_pages(&self, placement: &Placement, len: usize) -> Result<Option<DraftPageAttachment>, BoxError> {
+        match &self.mtp {
+            Some(mtp) => Ok(Some(mtp.capture(placement.slot, len)?)),
+            None => Ok(None),
+        }
+    }
+    fn release_draft_pages(&self, attachment: &DraftPageAttachment) -> Result<(), BoxError> {
+        Ok(self.mtp()?.release(attachment)?)
+    }
+    fn restore_draft_pages(&self, attachment: Option<&DraftPageAttachment>, placement: &mut Placement,
+        frontier: usize) -> Result<(), BoxError> {
+        let Some(mtp) = &self.mtp else {
+            return if attachment.is_some() { Err("Ling prefix has no NextN drafter".into()) } else { Ok(()) };
+        };
+        match attachment {
+            Some(saved) => mtp.restore(placement.slot, saved, frontier)?,
+            None if frontier == 0 => mtp.reset(placement.slot)?,
+            None => return Err("Ling native MTP restores exact NextN attachments only".into()),
+        }
+        Ok(())
+    }
+    fn promote_draft_pages(&self, saved: &DraftPageAttachment) -> Result<DraftPageAttachment, BoxError> {
+        Ok(self.mtp()?.table().promote(saved)?)
+    }
+    fn draft_page_segments(&self, page: DraftPageId) -> Vec<DeviceRange> {
+        self.mtp.as_ref().and_then(|mtp| mtp.segments(page).ok()).unwrap_or_default()
+    }
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.pages }
     fn extend_pages(&self, placement: &mut Placement, pages: &[u32]) -> Result<(), BoxError> {
         let mut grown = placement.clone();

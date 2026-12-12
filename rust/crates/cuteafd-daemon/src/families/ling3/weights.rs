@@ -27,6 +27,7 @@ use cuteafd_loader::serving_capacity::WeightArenaLayout;
 use std::collections::BTreeMap;
 
 const TAG: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable> = ArenaTag::weights("ling3/target");
+const MTP_TAG: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable> = ArenaTag::drafter_weights("ling3/mtp");
 
 /// Header `(name, shape, bytes)` of every checkpoint tensor, in checkpoint order.
 pub(crate) fn headers(checkpoint: &Checkpoint) -> Vec<(String, Vec<usize>, u64)> {
@@ -92,6 +93,16 @@ pub(crate) struct RouterWeights {
     pub bias: Buffer,
 }
 
+/// The NextN glue, every operand BF16 (the release stores `eh_proj` without a scale).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NextnWeights {
+    pub enorm: Buffer,
+    pub hnorm: Buffer,
+    /// `[hidden, 2 x hidden]`: the embedding half first (`Numerics.mtp_concat` `embed_first`).
+    pub eh_proj: Buffer,
+    pub final_norm: Buffer,
+}
+
 pub(crate) struct RankWeights<'a> {
     pub rank: usize,
     arena: DeviceWeightArena<'a>,
@@ -108,11 +119,26 @@ impl<'a> RankWeights<'a> {
         -> Result<Self> {
         let headers = headers(checkpoint);
         let (regions, layout) = arena(cfg, &headers, rank, ranks)?;
+        Self::mount(device, checkpoint, cfg, rank, regions, layout, TAG)
+    }
+
+    /// The native NextN arena (`ling3.mtp.weights`) on the head rank of `ranks`: layer 72 in its
+    /// source dtypes, fused like a target MLA layer, its own retired scope (`DraftLoad`).
+    pub(crate) fn load_mtp(device: Device<'a>, checkpoint: &Checkpoint, cfg: &Ling3Config, ranks: usize)
+        -> Result<Self> {
+        let regions = weights::mtp_regions(cfg, &headers(checkpoint), ranks)?;
+        ensure!(!regions.is_empty(), "Ling checkpoint has no NextN layer {}", cfg.mtp_layer());
+        let layout = WeightArenaLayout::new("ling3.mtp.weights", regions.iter().map(|r| (r.name.clone(), r.bytes)))?;
+        Self::mount(device, checkpoint, cfg, weights::head_rank(ranks), regions, layout, MTP_TAG)
+    }
+
+    fn mount(device: Device<'a>, checkpoint: &Checkpoint, cfg: &Ling3Config, rank: usize, regions: Vec<Region>,
+        layout: WeightArenaLayout, tag: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>) -> Result<Self> {
         let embedding = regions.iter().find(|region| region.name == weights::EMBEDDING).map(|region| {
             let tensor = checkpoint.tensors.iter().find(|t| t.meta.name == region.name).context("Ling embedding header")?;
             EmbedSource::new(&checkpoint.snapshot, &tensor.shard, &tensor.meta, cfg.hidden)
         }).transpose()?;
-        let arena = DeviceWeightArena::new(device, layout, TAG)?;
+        let arena = DeviceWeightArena::new(device, layout, tag)?;
         device.run(|| {
             let mount = |dense: &DenseLoad<'a>| -> Result<BTreeMap<String, Allocation<'a>>> {
                 let mut views = BTreeMap::new();
@@ -176,7 +202,8 @@ impl<'a> RankWeights<'a> {
     }
 
     pub(crate) fn mla(&self, cfg: &Ling3Config, layer: usize) -> Result<MlaWeights> {
-        ensure!(cfg.attention.get(layer) == Some(&Ling3Attention::Mla), "Ling layer {layer} is not MLA");
+        ensure!(cfg.attention.get(layer) == Some(&Ling3Attention::Mla) || layer == cfg.mtp_layer(),
+            "Ling layer {layer} is not MLA");
         let a = format!("{}.attention", layer_prefix(layer));
         let [uk, s_uk, uv, s_uv] = self.kv_b(cfg, &a)?;
         Ok(MlaWeights {
@@ -209,6 +236,13 @@ impl<'a> RankWeights<'a> {
         let stem = if layer < cfg.first_dense { m } else { format!("{m}.shared_experts") };
         Ok(FfnWeights { gate: self.fp8(&format!("{stem}.gate_proj"))?, up: self.fp8(&format!("{stem}.up_proj"))?,
             down: self.fp8(&format!("{stem}.down_proj"))? })
+    }
+
+    /// The NextN glue of the MTP arena: `enorm`, `hnorm`, BF16 `eh_proj` and `final_layernorm`.
+    pub(crate) fn nextn(&self, cfg: &Ling3Config) -> Result<NextnWeights> {
+        let m = layer_prefix(cfg.mtp_layer());
+        Ok(NextnWeights { enorm: self.get(&format!("{m}.enorm.weight"))?, hnorm: self.get(&format!("{m}.hnorm.weight"))?,
+            eh_proj: self.get(&format!("{m}.eh_proj.weight"))?, final_norm: self.get(&format!("{m}.final_layernorm.weight"))? })
     }
 
     pub(crate) fn router(&self, layer: usize) -> Result<RouterWeights> {

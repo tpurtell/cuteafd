@@ -41,8 +41,16 @@
 //!
 //! Refused with a typed error: BMS MLA records (the BMS page writers) and, on
 //! a pair, RTX-onboarded routed experts ([`PlanError::PairOnboarding`]).
+//!
+//! # Native NextN
+//!
+//! A mounted drafter ([`LingExecution::mount_mtp`], one GPU) runs on rank 0's lane
+//! stream: each prefill unit's final-normed rows land in its capture plane at
+//! `end_unit`; committed rows of a prefill call, a decode/scoring step or a verify's
+//! keep update its cache; a draft round opens its own graph cycle.
 use super::{
     experts::{RoutedExperts, Wave},
+    mtp::{self, Catchup, LingMtp, MtpPages, Propose, Source},
     graphs::{self, JoinedGraphs},
     layers::{Ffn, KdaBatch, Kernels, Layer, MlaBatch, PeerView},
     live_rows,
@@ -59,7 +67,7 @@ use super::{
 use crate::shared::{
     decode_graph::{self, census::LaunchCoverage, device::Cycle, DecodeGraphState, GraphGeometry,
         LiveDecodeRequirements},
-    memory::{device::{Allocation, Stream}, Tag},
+    memory::{device::{copy_device_ordered, Allocation, Stream}, Tag},
     peer_split::{PeerExchange, RankDevice},
     prefill_pipeline::{FfnRoute, Unit},
     target_head::{self, TargetHead},
@@ -334,6 +342,8 @@ pub(crate) struct LingExecution<'a> {
     graphs: Option<JoinedGraphs<'a>>,
     core: Core<'a>,
     experts: RoutedExperts<'a>,
+    /// The native NextN drafter, when mounted.
+    mtp: Option<LingMtp<'a>>,
     unit_rows: Vec<Option<UnitRows>>,
     /// Rows of the last speculative verify awaiting `accept`.
     verified: Option<usize>,
@@ -439,8 +449,29 @@ impl<'a> LingExecution<'a> {
         let logits = Allocation::new(device, decode_rows * cfg.vocab * 4, Tag::workspace("ling3.head.logits"))?;
         let core = Core { cfg: cfg.clone(), resolved: resolved.clone(), library, ranks, peer, plan, head,
             _head_workspace: head_workspace, logits };
-        Ok(Self { graphs, core, experts, unit_rows: vec![None; waves], verified: None, graph_active: false,
+        Ok(Self { graphs, core, experts, mtp: None, unit_rows: vec![None; waves], verified: None, graph_active: false,
             terminal: Terminal::Live })
+    }
+
+    /// Mount the native NextN drafter over its arena and pages, on rank 0's lane stream with
+    /// the target's decode programs. Refused on a pair, for BMS records, and without the KDA
+    /// replay owners a speculative verify needs.
+    pub(crate) fn mount_mtp(&mut self, programs: &'a Programs<'a>, weights: RankWeights<'a>, pages: Rc<MtpPages<'a>>)
+        -> Result<()> {
+        let core = &self.core;
+        mtp::check_launch(core.ranks.len(), core.resolved.record)?;
+        ensure!(self.mtp.is_none(), "Ling NextN drafter mounted twice");
+        ensure!(core.ranks.iter().all(|rank| rank.commit.is_some()), ExecutionError::NoReplay);
+        let rank = &core.ranks[0];
+        ensure!(Rc::ptr_eq(&pages.stream, &rank.stream), "Ling NextN pages order on another stream than rank 0's lane");
+        ensure!(pages.pages() == rank.mla.layout().pages(), "Ling NextN pool differs from the target's pages");
+        let cfg = &core.cfg;
+        let names = programs::programs(&core.resolved, cfg)?;
+        let capture = usize::try_from(core.resolved.prefill.unit_rows * core.resolved.prefill.waves)?;
+        let inv_freq = le_bytes(&core.resolved.rope.inv_freq(cfg)?, f32::to_le_bytes);
+        self.mtp = Some(LingMtp::new(programs, cfg, &names.decode, &programs::mtp_programs(cfg)?, weights, pages,
+            core.resolved.decode_rows, capture, core.resolved.context, core.resolved.rope.mscale()?, &inv_freq)?);
+        Ok(())
     }
 
     fn unit(&self, unit: &Unit) -> Result<UnitRows> {
@@ -785,7 +816,20 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         Ok(())
     }
 
-    fn end_unit(&mut self, unit: &Unit) -> Result<()> { self.unit(unit).map(|_| ()) }
+    fn end_unit(&mut self, unit: &Unit) -> Result<()> {
+        let scope = self.unit_scope(unit)?;
+        let Some(mtp) = &self.mtp else { return Ok(()) };
+        // The NextN input of every unit row: its final-normed hidden, kept for the call's catch-up.
+        let core = &self.core;
+        core.local(0, scope, core.cfg.layers, Local::NormFinal)?;
+        let rank = &core.ranks[0];
+        let x = self.core.workspace(0, scope)?.rows("x", 0, scope.rows, core.cfg.hidden, 2)?;
+        ensure!(unit.rows.end <= mtp.capture_capacity()?, "Ling prefill call of {} rows exceeds the NextN capture",
+            unit.rows.end);
+        let capture = mtp.capture_rows(unit.rows.start, scope.rows)?;
+        // SAFETY: the unit's rows and the capture plane are live owners of rank 0, ordered on its lane.
+        rank.stream.device.run(|| unsafe { copy_device_ordered(core.library, capture, x, x.bytes, rank.stream.raw) })
+    }
 
     fn head(&mut self, unit: &Unit, rows: std::ops::Range<usize>) -> Result<DeviceLogits> {
         let scope = self.unit_scope(unit)?;
@@ -892,6 +936,54 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         }
         Ok(())
     }
+
+    fn drafter(&self) -> usize { if self.mtp.is_some() { mtp::DRAFTS } else { 0 } }
+
+    fn mtp_update(&mut self, source: Source, catchups: &[Catchup]) -> Result<()> {
+        let mtp = self.mtp.as_ref().context("Ling has no admitted drafter")?;
+        let graphs = self.graphs.as_ref().filter(|_| self.graph_active);
+        let target = target(&self.core, graphs)?;
+        self.core.ranks[0].stream.device.run(|| mtp.update(&target, source, catchups))
+    }
+
+    fn mtp_draft(&mut self, proposals: &[Propose], select: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>)
+        -> Result<Vec<Vec<u32>>> {
+        ensure!(!self.graph_active && self.verified.is_none(), "Ling NextN draft inside an open step");
+        let mtp = self.mtp.as_ref().context("Ling has no admitted drafter")?;
+        if self.graphs.as_ref().is_some_and(JoinedGraphs::attached) {
+            // SAFETY: the lane streams and banks are live and this execution's alone.
+            unsafe { self.graphs.as_mut().context("Ling graph owner absent")?.begin(Cycle::Decode)?; }
+            self.graph_active = true;
+        }
+        let graphs = self.graphs.as_ref().filter(|_| self.graph_active);
+        let drafted = target(&self.core, graphs).and_then(|target| self.core.ranks[0].stream.device.run(||
+            mtp.draft(&target, &mut self.experts, proposals, select)));
+        match drafted {
+            Ok(drafts) => self.complete().map(|()| drafts),
+            Err(error) => {
+                // Terminal: `shutdown` releases wait words, then drains.
+                if let Some(graphs) = &mut self.graphs { graphs.abandon(); }
+                self.graph_active = false;
+                Err(error)
+            }
+        }
+    }
+
+    fn mtp_discard(&mut self, slot: usize) -> Result<()> {
+        match &self.mtp {
+            Some(mtp) => mtp.pages.discard(slot),
+            None => Ok(()),
+        }
+    }
+}
+
+/// What a NextN call borrows from the one coordinator rank.
+fn target<'r, 'a>(core: &'r Core<'a>, graphs: Option<&'r JoinedGraphs<'a>>) -> Result<mtp::Target<'r, 'a>> {
+    let rank = &core.ranks[0];
+    Ok(mtp::Target { library: core.library, stream: rank.stream.raw,
+        embedding: rank.weights.embedding.as_ref().context("Ling rank 0 holds the embedding")?, head: &core.head,
+        head_weight: rank.weights.head()?, logits: core.logits.buffer, vocab: core.cfg.vocab,
+        verify: rank.decode_ws.plane("x")?, graphs })
 }
 
 /// The commit's `[3, sequences]` I32 tables: slots, first rows, accepted rows.

@@ -12,7 +12,8 @@ use super::state::owner;
 use crate::shared::memory::{device::{Allocation, Device}, Tag};
 use anyhow::{Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::ling3::{cache::align, workspace::{Phase, RankStep}};
+use cuteafd_loader::families::ling3::{cache::{align, KdaLayout, KdaState}, workspace::{mtp_bytes, Phase, RankStep},
+    Ling3Config};
 use std::collections::BTreeMap;
 
 #[derive(Debug, thiserror::Error)]
@@ -62,6 +63,26 @@ impl<'a> Workspace<'a> {
         let planes = carved.into_iter().map(|(plane, offset, bytes)|
             Ok((plane, crate::shared::prefix::view(allocation.buffer, offset, bytes)?))).collect::<Result<_>>()?;
         Ok(Self { owner, phase, rows, allocation, planes })
+    }
+
+    /// The NextN step owner (`ling3.mtp.scratch`, one allocation): the whole-head decode planes
+    /// at `rows`, then the `capture` plane of `capture_rows` final-normed BF16 hidden rows of one
+    /// prefill call; exactly the placement's `workspace::mtp_bytes`.
+    pub(crate) fn mtp(device: Device<'a>, cfg: &Ling3Config, context: usize, rows: usize, capture_rows: usize)
+        -> Result<Self> {
+        let owner = cuteafd_ffi::memory_ledger::intern("ling3.mtp.scratch");
+        let step = RankStep { cfg, kda: KdaLayout::new(cfg, 1, KdaState::F32)?, ranks: 1, mla: true,
+            context: context as u64, drafter: true };
+        let (mut carved, bytes) = carve(&step, Phase::Decode, rows)?;
+        let capture = capture_rows.checked_mul(cfg.hidden * 2).context("Ling MTP capture overflow")?;
+        carved.push(("capture", bytes, capture));
+        let total = bytes + usize::try_from(align(capture as u64))?;
+        let charged = mtp_bytes(cfg, rows as u64, capture_rows as u64, context as u64)?;
+        anyhow::ensure!(total as u64 == charged, "Ling {owner} carves {total} B of a {charged} B charge");
+        let allocation = Allocation::new(device, total, Tag::workspace(owner))?;
+        let planes = carved.into_iter().map(|(plane, offset, bytes)|
+            Ok((plane, crate::shared::prefix::view(allocation.buffer, offset, bytes)?))).collect::<Result<_>>()?;
+        Ok(Self { owner, phase: Phase::Decode, rows, allocation, planes })
     }
 
     pub(crate) fn plane(&self, plane: &'static str) -> Result<Buffer> {
@@ -148,6 +169,22 @@ mod tests {
                     assert_eq!(carve(&s, Phase::Prefill, rows)?.1 as u64, s.unit_bytes(rows as u64)?);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The NextN owner carves the placement's charge: decode planes, then the prefill capture;
+    /// its stage plane holds the `[rows, 2 x hidden]` `eh_proj` input.
+    #[test]
+    fn mtp_owner_carves_its_charge() -> Result<()> {
+        let cfg = cfg();
+        for (rows, capture) in [(64usize, 2752 * 3), (128, 4096)] {
+            let s = step(&cfg, 1, true);
+            let (planes, bytes) = carve(&s, Phase::Decode, rows)?;
+            assert_eq!(bytes as u64 + align((capture * cfg.hidden * 2) as u64),
+                mtp_bytes(&cfg, rows as u64, capture as u64, 262_144)?);
+            let stage = planes.iter().find(|p| p.0 == "stage").unwrap().2;
+            assert!(stage >= rows * 2 * cfg.hidden * 2);
         }
         Ok(())
     }
