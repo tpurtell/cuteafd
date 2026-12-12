@@ -123,7 +123,7 @@ pub(crate) fn load<'a>(devices: &[Device<'a>], streams: &[*mut std::ffi::c_void]
         // before readiness; `tables_for` refuses rather than create them mid-step.
         // SAFETY: a live admitted allocation on this GPU and its rank stream.
         device.run(|| unsafe { device.library.reserve_h2d_ordered(tables.buffer, stream) })?;
-        Ok(OnboardedExperts { epilogue: device.run(|| PartialEpilogue::load(device.library, programs, unit_rows))?,
+        Ok(OnboardedExperts { epilogue: device.run(|| PartialEpilogue::load(device.library, programs, unit_rows, 1))?,
             own: Allocation::new(device, own, Tag::workspace("muse/expert-partials"))?,
             tables, layout, executor, layers: layers.clone(), written: None })
     }).collect()

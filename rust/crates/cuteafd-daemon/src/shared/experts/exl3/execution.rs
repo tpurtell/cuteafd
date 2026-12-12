@@ -1563,15 +1563,37 @@ impl<'a> Exl3Execution<'a> {
         ensure!(self.row_addresses, "EXL3 merged waves need a row-addressed program");
         ensure!(rows > 0 && rows <= self.capacity, "EXL3 merged rows exceed the admitted arena");
         ensure!(self.library.cuda_get_device()? == self.device, "EXL3 execution on wrong device");
-        for (buffer, bytes) in inputs.iter().zip([rows * 8, rows * self.topk * 4, rows * self.topk * 4]) {
-            ensure!(!buffer.ptr.is_null() && buffer.ptr as usize % 8 == 0 && buffer.bytes >= bytes
-                && buffer.device_id == self.device, "EXL3 segment input contract mismatch");
-        }
         let table = self.output.context("EXL3 segment program lacks its output table")?;
         ensure!(outputs.bytes >= rows * 8 && table.bytes >= rows * 8 && outputs.device_id == self.device,
             "EXL3 segment output-address table mismatch");
         // SAFETY: both tables are live device memory of at least `rows` addresses.
         unsafe { self.library.copy_d2d_async(CuteafdDeviceBuffer { bytes: rows * 8, ..table }, outputs, rows * 8, stream)?; }
+        // SAFETY: forwarded caller contract.
+        unsafe { self.launch_layer_segments_core(layer, inputs, rows, stream)?; }
+        let binding = self.layers.get_mut(layer).context("EXL3 layer is not bound")?;
+        let sum = binding.sum.as_mut().context("EXL3 segment program has no weighted sum")?;
+        sum.bind(&inputs, rows);
+        self.modules.owner.kernel.launch_sum(&sum.pointers, &sum.scalars, stream)?;
+        Ok(())
+    }
+
+    /// One merged wave's row-addressed core only (route preparation, gate/up
+    /// and down into FC2, in wave-row order), for the per-member partial-reply
+    /// epilogue that follows on `stream`: the same core as
+    /// [`Self::launch_layer_segments`] without the weighted sum.
+    ///
+    /// # Safety
+    /// As [`Self::launch_layer_segments`]; the caller runs every member's
+    /// epilogue on `stream` before a later wave reuses the arena's FC2.
+    pub(crate) unsafe fn launch_layer_segments_core(&mut self, layer: usize, inputs: [CuteafdDeviceBuffer; 3],
+        rows: usize, stream: *mut c_void) -> Result<PartialSources> {
+        ensure!(self.row_addresses, "EXL3 merged waves need a row-addressed program");
+        ensure!(rows > 0 && rows <= self.capacity, "EXL3 merged rows exceed the admitted arena");
+        ensure!(self.library.cuda_get_device()? == self.device, "EXL3 execution on wrong device");
+        for (buffer, bytes) in inputs.iter().zip([rows * 8, rows * self.topk * 4, rows * self.topk * 4]) {
+            ensure!(!buffer.ptr.is_null() && buffer.ptr as usize % 8 == 0 && buffer.bytes >= bytes
+                && buffer.device_id == self.device, "EXL3 segment input contract mismatch");
+        }
         let binding = self.layers.get_mut(layer).context("EXL3 layer is not bound")?;
         if let Some(routes) = &self.modules.owner.routes {
             self.route_pointers[0] = inputs[1].ptr;
@@ -1581,11 +1603,9 @@ impl<'a> Exl3Execution<'a> {
             routes.launch(&self.route_pointers, &self.route_bytes, rows as i32, stream)?;
         }
         binding.core.bind(&inputs, rows);
-        let sum = binding.sum.as_mut().context("EXL3 segment program has no weighted sum")?;
-        sum.bind(&inputs, rows);
         self.modules.owner.kernel.launch_core(&binding.core.pointers, &binding.core.scalars, stream)?;
-        self.modules.owner.kernel.launch_sum(&sum.pointers, &sum.scalars, stream)?;
-        Ok(())
+        Ok(PartialSources { fc2: binding.fc2, fc2_dtype: self.fc2_dtype, svh: binding.svh, expert_map: binding.expert_map,
+            local_experts: binding.local_experts, experts: binding.expert_map.bytes / 4 })
     }
 
     /// The core only (wire decode, routes, gate/up and down into FC2), for a

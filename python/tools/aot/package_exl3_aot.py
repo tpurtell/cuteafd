@@ -82,7 +82,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
     if runtime is not None and digest(runtime) != manifest['runtime']['sha256']:
         raise ValueError('EXL3 CuTe runtime mismatch')
     required = set()
-    required_segments = set()
+    required_segments, required_partial, shipped_partial = set(), set(), set()
     seen = set()
     for variant in manifest['variants']:
         directory = variant['directory']
@@ -223,6 +223,30 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                          or meta.get('input_format') not in ('bf16', 'e4m3_k32')
                          or variant.get('schedule') is not None):
             raise ValueError(f'EXL3 invalid segments contract: {directory}')
+        if manifest['geometry'] in PARTIAL_REPLY_GEOMETRIES and manifest['role'] == 'spark' and not compact:
+            # Partial-reply layouts merge only where qualified, and must then ship
+            # the program: the worker refuses a package that disagrees with admission.
+            # Qualification is keyed by the layout's canonical stored width, never by
+            # the width this package recorded (a wrong width must not drop the program).
+            layout = directory.split('/')[0]
+            canonical = {dest: width for _, width, *_, destinations in profiles_for_role('spark', manifest['geometry'])
+                         for dest in destinations}
+            if canonical.get(layout) != meta['intermediate']:
+                raise ValueError(f'EXL3 partial-reply layout width differs from its Spark profile: {directory}')
+            recipe = segment_export_options(manifest['geometry'], 'spark', canonical[layout],
+                                            world=profile_world(layout), codebook=package_codebook)
+            if recipe is not None:
+                required_partial.add(f'{layout}/m{SEGMENT_MAX_ROWS}-segments')
+            if segments and (recipe is None or meta.get('input_format') != 'e4m3_k32'
+                             or meta.get('direct') is not False or not meta.get('requires_route_preparation')
+                             or meta.get('activations', 'a16') != 'a16' or meta.get('decode_schedule') is not None
+                             or meta.get('tile') != list(recipe['tile'])
+                             or meta.get('route_block') != recipe['route_block']
+                             or meta.get('ws_input_stages') != recipe['ws_input_stages']
+                             or meta.get('ws_dynamic_tiles', False)):
+                raise ValueError(f'EXL3 invalid partial-reply segments contract: {directory}')
+            if segments:
+                shipped_partial.add(directory)
         schedule = variant.get('schedule')
         a8 = meta.get('activations', 'a16') == 'a8'
         if variant.get('activations', 'a16') != meta.get('activations', 'a16'):
@@ -255,6 +279,10 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 raise ValueError('EXL3 route manifest mismatch')
     if missing := required_segments - seen:
         raise ValueError(f'EXL3 package is missing compact segments: {sorted(missing)}')
+    # Only validated row-addressed programs count: a schedule sibling named
+    # `-segments` is not the worker's merged-wave program.
+    if missing := required_partial - shipped_partial:
+        raise ValueError(f'EXL3 package is missing partial-reply segments: {sorted(missing)}')
     if not seen or not required.issubset(expected):
         raise ValueError('incomplete EXL3 package')
     # `requested_layouts` records what the build was asked to contain, so a partial
@@ -1302,11 +1330,30 @@ def _compile_variants(payloads, jobs, context):
 SEGMENT_MAX_ROWS = 8192
 
 
+def profile_world(name: str) -> int | None:
+    """TP world of a Spark profile or layout name (`tp4-width1024`, `tp4-rank0`)."""
+    head = name.split('-')[0]
+    return int(head[2:]) if head.startswith('tp') and head[2:].isdigit() else None
+
+
+def partial_segment_qualified(geometry: str, world: int | None, width: int) -> bool:
+    """A partial-reply (per-expert output norm) layout whose merged waves were
+    measured byte-identical to singleton units: the row-addressed core, then
+    each member's own partial epilogue. Keyed by TP world and stored width."""
+    if geometry not in PARTIAL_REPLY_GEOMETRIES or world is None:
+        return False
+    from spark_packages import package_entry
+    return package_entry(geometry, 'exl3').get('partial_segment_layouts', {}).get(str(world)) == width
+
+
 def segment_export_options(geometry: str, role: str, width: int, *, compact: bool = False,
                            world: int | None = None, codebook: str = 'mcg') -> dict | None:
     """One format-matched row-address program per shipping WS Spark layout."""
     check_codebook(geometry, codebook)
-    if (codebook == 'fitq' or geometry not in GEOMETRIES or geometry in PARTIAL_REPLY_GEOMETRIES or geometry in FP32_REPLY_GEOMETRIES
+    partial = geometry in PARTIAL_REPLY_GEOMETRIES
+    if partial and (compact or not partial_segment_qualified(geometry, world, width)):
+        return None
+    if (codebook == 'fitq' or geometry not in GEOMETRIES or geometry in FP32_REPLY_GEOMETRIES
             or role != 'spark' or GEOMETRIES[geometry][0] % 512
             or not any(warp_specialized(geometry, role, width, rows)
                        for rows in (256, 1024, 2048, 2752, 4096))):
@@ -1471,7 +1518,7 @@ def build(args: argparse.Namespace) -> None:
                                     destinations, schedule, requested))
             segment_options = segment_export_options(
                 geometry, args.role, width, compact=compact, codebook=codebook,
-                world=int(profile.split('-')[0][2:]) if compact else None)
+                world=profile_world(profile))
             if segment_options is not None:
                 pending.append((width, experts, SEGMENT_MAX_ROWS, topk, 'bf16', segment_options,
                                 destinations, 'segments', None))

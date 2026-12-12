@@ -219,7 +219,7 @@ fn partial_reply_screen() -> Result<()> {
     let capacity = 80;
     let pitch = WIDTH + WIDTH / 32;
     let mut screen = Screen { library: &library, execution, weighted_execution,
-        epilogue: PartialEpilogue::load(&library, &programs, capacity)?,
+        epilogue: PartialEpilogue::load(&library, &programs, capacity, 1)?,
         inputs: [DeviceAllocation::new(&library, capacity * pitch, crate::shared::memory::TEST)?, DeviceAllocation::new(&library, capacity * TOPK * 4, crate::shared::memory::TEST)?,
             DeviceAllocation::new(&library, capacity * TOPK * 4, crate::shared::memory::TEST)?],
         slot: DeviceAllocation::new(&library, capacity * TOPK * WIDTH * 2 + 4096, crate::shared::memory::TEST)?,

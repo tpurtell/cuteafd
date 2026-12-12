@@ -947,7 +947,7 @@ pub(super) fn load_exl3<'a>(
 
         let epilogue = Exl3Epilogue::for_catalog(catalog);
         let input_format = Exl3Worker::input_format(config.model_admission.as_ref())?;
-        let segments = Exl3Worker::segments_directory_for_input(&exl3_directory, epilogue, input_format);
+        let segments = Exl3Worker::segments_directory_for_input(&exl3_directory, input_format);
         spark_execution_workspace(config, |capacity, _, staging_rows, extent| {
             let device = Exl3Worker::plan_for_input(&exl3_directory, capacity, exports, epilogue, input_format)
                 .context("EXL3 checkpoint requires matching native AOT artifacts; set --exl3-aot-dir for a custom export")?;
@@ -963,6 +963,10 @@ pub(super) fn load_exl3<'a>(
                     usize::try_from(owners.device_bytes()?)?,
                     usize::try_from(owners.pinned_bytes_per_unit()?)?,
                 )
+            } else if epilogue == Exl3Epilogue::PartialReplies {
+                // Muse: one device set of three u32 row maps, pinned maps per queued unit.
+                let maps = crate::shared::experts::exl3::partial::muse_staging_bytes(capacity as usize, 1)?;
+                (maps, maps)
             } else {
                 (0, 0)
             };
