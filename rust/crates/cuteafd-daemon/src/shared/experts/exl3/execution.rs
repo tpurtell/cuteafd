@@ -850,6 +850,23 @@ pub(crate) struct PartialSources {
     pub experts: usize,
 }
 
+impl PartialSources {
+    /// The FC2 rows `first..first + rows` of a merged wave's core (wave-row
+    /// order, `topk` routes of `hidden` elements per row); the weights are
+    /// the layer's, unchanged.
+    pub(crate) fn rows(self, first: usize, rows: usize, topk: usize, hidden: usize) -> Result<Self> {
+        // Both FC2 dtypes are 2-byte elements.
+        let row_bytes = topk.checked_mul(hidden).and_then(|n| n.checked_mul(2))
+            .context("EXL3 FC2 row extent overflow")?;
+        let (offset, bytes) = (first.checked_mul(row_bytes), rows.checked_mul(row_bytes));
+        let (Some(offset), Some(bytes)) = (offset, bytes) else { anyhow::bail!("EXL3 FC2 member extent overflow") };
+        ensure!(rows > 0 && offset.checked_add(bytes).is_some_and(|end| end <= self.fc2.bytes),
+            "EXL3 member rows {first}+{rows} exceed the wave's FC2");
+        Ok(Self { fc2: CuteafdDeviceBuffer { ptr: self.fc2.ptr.cast::<u8>().wrapping_add(offset).cast(), bytes,
+            ..self.fc2 }, ..self })
+    }
+}
+
 /// Native contexts retained from inventory through the last execution/graph.
 /// Each capacity and independently scheduled lane owns a distinct instance.
 pub(crate) struct Exl3Modules<'a> {

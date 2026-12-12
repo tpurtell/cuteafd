@@ -5,6 +5,7 @@ use super::{
     Exl3Weights,
 };
 use crate::shared::experts::execution::HostExpertExchange;
+use crate::shared::experts::execution::waves::Wave;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary};
@@ -186,15 +187,16 @@ impl<'a> super::super::execution::waves::UnitRoutes<'a> for Exl3Routes<'_, 'a> {
 
 /// Queue one EXL3 wave's expert math (no copies or fences): a lone member
 /// runs the ordinary program on its staged slice, a merged wave the
-/// row-addressed program. Partial-reply members run the core, then each
-/// member's own epilogue into its own reply payload.
+/// row-addressed program. Partial-reply and compressed (FP8/NVFP4) members
+/// run the core, then each member's own epilogue (the singleton unit's) over
+/// its rows of the wave's FC2 into its own reply payload.
 #[allow(clippy::too_many_arguments)]
 fn launch_exl3_wave<'a>(executions: &mut [Exl3Execution<'a>], segments: &mut Option<Exl3Execution<'a>>,
-    partial: &mut Option<super::partial::PartialEpilogue<'a>>,
+    partial: &mut Option<super::partial::PartialEpilogue<'a>>, reply: &Option<super::super::reply::Exl3Reply<'a>>,
     reduction: &Exl3ReductionPlan, row_policy: Exl3RowPolicy, stream: *mut std::ffi::c_void,
     worker_timing: &Option<super::super::execution::timing::WorkerTiming<'a>>,
     timing_units: &mut std::collections::VecDeque<bool>,
-    wave: &super::super::execution::waves::Wave<'_>) -> Result<()> {
+    wave: &Wave<'_>) -> Result<()> {
     // SAFETY: every member's slice and reply, the routes and tables stay
     // retained through the member fences recorded after this launch.
     unsafe {
@@ -219,6 +221,25 @@ fn launch_exl3_wave<'a>(executions: &mut [Exl3Execution<'a>], segments: &mut Opt
                 epilogue.launch_member(member.slot, plan, rows, first, wave.rows, geometry.topk as usize,
                     geometry.hidden as usize, sources, wave.ids, member.output, stream)?;
                 first += rows;
+            }
+        } else if wave.output_dtype != ExpertV2Dtype::Bf16 {
+            let reply = reply.as_ref().filter(|reply| reply.produces(wave.output_dtype))
+                .context("compressed EXL3 wave without its reply producer")?;
+            let inputs = [wave.input, wave.ids, wave.weights];
+            let sources = if wave.segmented {
+                segments.as_mut().context("EXL3 merged wave without its row-addressed program")?
+                    .launch_layer_segments_core(wave.layer, inputs, wave.rows, stream)?
+            } else {
+                let required = row_policy.required_capacity(wave.rows);
+                let index = reduction.execution_index(wave.rows, required, executions.iter().map(|e| e.capacity()))?;
+                executions[index].launch_layer_core(wave.layer, inputs, wave.rows, stream)?
+            };
+            let geometry = cuteafd_core::expert_geometry();
+            let (topk, hidden) = (geometry.topk as usize, geometry.hidden as usize);
+            for (member, first, rows) in wave.member_rows() {
+                reply.launch(member.output_dtype, sources.rows(first, rows, topk, hidden)?,
+                    Wave::member_routes(wave.ids, first, rows, topk)?, Wave::member_routes(wave.weights, first, rows, topk)?,
+                    member.output, rows, stream)?;
             }
         } else if wave.segmented {
             segments.as_mut().context("EXL3 merged wave without its row-addressed program")?
@@ -618,20 +639,22 @@ impl<'a> Exl3Worker<'a> {
     pub(crate) fn flush_staged(&mut self) -> Result<()> {
         let Some(waves) = &mut self.waves else { return Ok(()) };
         let routes = Exl3Routes { staging: &self.staging, weights_offset: self.weights_offset, library: self.library };
-        let (executions, segments, partial, reduction, policy, timing, timing_units) = (&mut self.executions,
-            &mut self.segments, &mut self.partial, &self.reduction_plan, self.row_policy, &self.worker_timing,
-            &mut self.timing_units);
+        let (executions, segments, partial, reply, reduction, policy, timing, timing_units) = (&mut self.executions,
+            &mut self.segments, &mut self.partial, &self.reply_fused, &self.reduction_plan, self.row_policy,
+            &self.worker_timing, &mut self.timing_units);
         let stream = self.stream.raw;
         waves.flush(&mut self.pending, &routes, stream, &mut |wave| launch_exl3_wave(executions, segments, partial,
-            reduction, policy, stream, timing, timing_units, wave))
+            reply, reduction, policy, stream, timing, timing_units, wave))
     }
 
-    /// Stage a mapped FP8 K32 prefill unit with a BF16 combined reply, or on
-    /// a partial-reply owner a per-expert partial reply (validated here, before
-    /// any copy); other replies run alone, counted by bypass reason.
+    /// Stage a mapped FP8 K32 prefill unit with a BF16 or compressed combined
+    /// reply, or on a partial-reply owner a per-expert partial reply (validated
+    /// here, before any copy); other replies run alone, counted by bypass reason.
     fn stage(&mut self, request: &BackboneRequest<'_>, input: CuteafdDeviceBuffer, output: CuteafdDeviceBuffer,
         executor_id: u64) -> Result<bool> {
         use super::super::execution::waves::{Arrival, Bypass};
+        let compressed_alone = request.output_dtype() != ExpertV2Dtype::Bf16
+            && !self.merges_compressed(request.output_dtype());
         let Some(waves) = &mut self.waves else { return Ok(false) };
         let merging = (self.epilogue == Exl3Epilogue::PartialReplies)
             .then_some(self.partial.as_ref()).flatten().filter(|epilogue| epilogue.merges_waves());
@@ -641,7 +664,7 @@ impl<'a> Exl3Worker<'a> {
             (None, None, _) if self.epilogue == Exl3Epilogue::Sum => {}
             _ => { waves.bypass(request.rows(), Bypass::PartialReply); return Ok(false) }
         }
-        if request.output_dtype() != ExpertV2Dtype::Bf16 {
+        if compressed_alone {
             waves.bypass(request.rows(), Bypass::CompressedReply);
             return Ok(false)
         }
@@ -650,13 +673,24 @@ impl<'a> Exl3Worker<'a> {
             return Ok(false)
         }
         let mut routes = Exl3Routes { staging: &self.staging, weights_offset: self.weights_offset, library: self.library };
-        let (executions, segments, partial, reduction, policy, timing, timing_units) = (&mut self.executions,
-            &mut self.segments, &mut self.partial, &self.reduction_plan, self.row_policy, &self.worker_timing,
-            &mut self.timing_units);
+        let (executions, segments, partial, reply, reduction, policy, timing, timing_units) = (&mut self.executions,
+            &mut self.segments, &mut self.partial, &self.reply_fused, &self.reduction_plan, self.row_policy,
+            &self.worker_timing, &mut self.timing_units);
         let stream = self.stream.raw;
         waves.stage(Arrival { request, input, output, layer: self.layer, executor_id }, &mut self.pending,
-            &mut routes, stream, &mut |wave| launch_exl3_wave(executions, segments, partial, reduction, policy,
+            &mut routes, stream, &mut |wave| launch_exl3_wave(executions, segments, partial, reply, reduction, policy,
                 stream, timing, timing_units, wave))
+    }
+
+    /// A compressed (FP8/NVFP4) combined reply joins a wave when the singleton
+    /// unit's fused producer can write it: merged members run the segments
+    /// core, then that producer over their own FC2 rows. FITQ routed int8
+    /// prefill writes BF16 sums only, so it keeps its singleton refusal.
+    fn merges_compressed(&self, dtype: ExpertV2Dtype) -> bool {
+        self.epilogue == Exl3Epilogue::Sum
+            && self.reply_fused.as_ref().is_some_and(|reply| reply.produces(dtype))
+            && self.segments.as_ref().is_some_and(|segments| !segments.fitq_ws_a8())
+            && !self.executions.iter().any(Exl3Execution::fitq_ws_a8)
     }
 
     /// Whether every request queued on this execution's stream has completed.
@@ -883,7 +917,8 @@ impl<'a> Exl3Worker<'a> {
             match (destination, partial.as_ref()) {
                 (Some(output), None) if compressed => {
                     let sources = execution.launch_layer_core(self.layer, inputs, request.rows() as usize, self.stream.raw)?;
-                    self.reply_fused.as_ref().context("combined reply reached a partial-only worker")?.launch(request, sources, inputs, output, request.rows() as usize, self.stream.raw)?;
+                    self.reply_fused.as_ref().context("combined reply reached a partial-only worker")?.launch(
+                        request.output_dtype(), sources, inputs[1], inputs[2], output, request.rows() as usize, self.stream.raw)?;
                     output
                 }
                 // Partial replies: the core, then the per-region epilogue into the reply slot.

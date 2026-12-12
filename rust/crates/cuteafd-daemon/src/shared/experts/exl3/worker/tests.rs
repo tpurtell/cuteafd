@@ -379,13 +379,25 @@ fn merged_exl3_waves_publish_one_timing_span() {
 /// real checkpoint weights for this TP rank; mapped FP8 K32 frames staged
 /// and flushed as one wave must write every member's reply byte-identical to
 /// that unit run alone through the same worker. One Spark.
+///
+/// `CUTEAFD_EXL3_REPLY=fp8|nvfp4` (#667, a release native library) runs
+/// compressed replies: the segments core, then each member's own
+/// `expert_reply_exl3` producer over its FC2 rows; the singletons then also
+/// run unstaged, through the shipped singleton path.
 #[test]
-#[ignore = "requires an SM121 Spark, CUTEAFD_NATIVE_LIB, CUTEAFD_EXL3_SNAPSHOT, CUTEAFD_EXL3_LAYOUT (a Spark package layout directory with m8192-segments), CUTEAFD_EXL3_WORLD and CUTEAFD_EXL3_LAYER"]
+#[ignore = "requires an SM121 Spark, CUTEAFD_NATIVE_LIB (release for CUTEAFD_EXL3_REPLY=fp8|nvfp4), CUTEAFD_EXL3_SNAPSHOT, CUTEAFD_EXL3_LAYOUT (a Spark package layout directory with m8192-segments), CUTEAFD_EXL3_WORLD and CUTEAFD_EXL3_LAYER"]
 fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     use crate::shared::experts::layer::ExpertLayer;
     use cuteafd_transport::{expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request,
         ExpertProtocolV2RequestView, ExpertProtocolV2RowDescriptor, ExpertProtocolV2RouteEntry,
-        ExpertV2SourceKind, ProtocolV2RequestDevicePayload};
+        ExpertV2SourceKind, ProtocolV2RequestDevicePayload, EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32,
+        EXPERT_PROTOCOL_V2_FLAG_RESPONSE_NVFP4_E2M1_FP8_E4M3};
+    let (dtype, flag) = match std::env::var("CUTEAFD_EXL3_REPLY").as_deref().unwrap_or("bf16") {
+        "bf16" => (ExpertV2Dtype::Bf16, 0),
+        "fp8" => (ExpertV2Dtype::Fp8E4m3Ue8m0K32, EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32),
+        "nvfp4" => (ExpertV2Dtype::Nvfp4E2m1Fp8E4m3, EXPERT_PROTOCOL_V2_FLAG_RESPONSE_NVFP4_E2M1_FP8_E4M3),
+        other => anyhow::bail!("CUTEAFD_EXL3_REPLY must be bf16, fp8 or nvfp4, not {other}"),
+    };
     let catalog = cuteafd_loader::read_expert_catalog(Path::new(&std::env::var("CUTEAFD_EXL3_SNAPSHOT")?))?;
     let geometry = catalog.routed_experts().geometry()?;
     cuteafd_core::set_expert_geometry(geometry)
@@ -424,10 +436,13 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     worker.prepare_waves(extent)?;
     ensure!(worker.waves.is_some() && worker.segments.is_some(), "prefill owner did not prepare merged waves");
     worker.bind_layer(0)?;
+    ensure!(dtype == ExpertV2Dtype::Bf16 || worker.merges_compressed(dtype),
+        "this worker cannot merge {dtype:?} replies; CUTEAFD_NATIVE_LIB needs the release expert_reply_exl3 producers");
     let executor = worker.executor_id;
     let (hidden, topk, experts) = (geometry.hidden as usize, geometry.topk as usize, geometry.experts as usize);
     let pitch = hidden + hidden / 32;
     let prefix = EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN;
+    let reply_row = dtype.row_bytes(hidden)?;
     let rows = [unit, unit, 2487, 1900, 333];
     let mut frames = Vec::new();
     let mut replies = Vec::new();
@@ -456,12 +471,12 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
             ids.iter().enumerate().map(|(route, &expert_id)| ExpertProtocolV2RouteEntry {
                 row_index: (route / topk) as u32, expert_id,
                 gate_weight: ((route % topk + 1 + index) as f32) / 32.0 }).collect(), wire)?;
-        owned.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+        owned.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16 | flag;
         let encoded = owned.encode()?;
         let mut frame = HostAllocation::new(&library, encoded.len(), crate::shared::memory::TEST)?;
         frame.bytes_mut().copy_from_slice(&encoded);
         frames.push(frame);
-        replies.push(HostAllocation::new(&library, prefix + count as usize * hidden * 2 + 64, crate::shared::memory::TEST)?);
+        replies.push(HostAllocation::new(&library, prefix + count as usize * reply_row + 64, crate::shared::memory::TEST)?);
     }
     let mut exchange = HostExpertExchange::new(unit)?;
     let mut run = |members: &[usize], worker: &mut Exl3Worker<'_>| -> Result<Vec<Vec<u8>>> {
@@ -481,15 +496,24 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
         worker.synchronize()?;
         while !worker.pending.is_empty() { ensure!(worker.unit_ready()?, "drained unit not ready"); worker.complete()?; }
         members.iter().map(|&member| {
-            let end = prefix + rows[member] as usize * hidden * 2;
+            let end = prefix + rows[member] as usize * reply_row;
             let bytes = replies[member].bytes();
             ensure!(bytes[..prefix].iter().all(|&b| b == 0xa5) && bytes[end..].iter().all(|&b| b == 0xa5),
                 "reply guard overwritten");
             Ok(bytes[prefix..end].to_vec())
         }).collect()
     };
+    // Compressed: the shipped singleton path (no staging) is the reference,
+    // and each staged lone member must reproduce it.
+    let staging = if dtype == ExpertV2Dtype::Bf16 { None } else { Some(worker.waves.take()) };
     let singles = (0..rows.len()).map(|member| run(&[member], &mut worker).map(|mut out| out.remove(0)))
         .collect::<Result<Vec<_>>>()?;
+    if let Some(staging) = staging {
+        worker.waves = staging;
+        for (member, shipped) in singles.iter().enumerate() {
+            ensure!(&run(&[member], &mut worker)?[0] == shipped, "staged lone member {member} differs from its shipped singleton");
+        }
+    }
     for single in &singles { ensure!(single.chunks_exact(2).any(|w| w != [0, 0]), "zero singleton reply"); }
     let merged_before = worker.waves.as_ref().unwrap().merged;
     for pair in [[0usize, 1], [1, 2], [2, 3], [3, 0], [0, 4], [4, 2]] {
@@ -498,7 +522,7 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
             let different = merged[position].iter().zip(&singles[member]).filter(|(a, b)| a != b).count();
             ensure!(different == 0, "members {pair:?}: member {member} differs in {different} bytes from its singleton");
         }
-        eprintln!("EXL3 merged wave {:?} ({} rows): byte-identical to singletons", pair,
+        eprintln!("EXL3 {dtype:?} merged wave {:?} ({} rows): byte-identical to singletons", pair,
             pair.iter().map(|&m| rows[m]).sum::<u32>());
     }
     ensure!(worker.waves.as_ref().unwrap().merged - merged_before == 6, "every pair must flush as one merged launch");
@@ -506,8 +530,9 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     let samples = std::fs::read_to_string(timing_dir.join(format!("expert-timing-oracle-rank{rank}.jsonl")))?;
     let samples = samples.lines().map(serde_json::from_str::<serde_json::Value>).collect::<Result<Vec<_>, _>>()?;
     let published = samples.iter().map(|sample| sample["request_id"].as_u64().unwrap_or(u64::MAX)).collect::<Vec<_>>();
-    ensure!(published == [700, 701, 702, 703, 704, 700, 701, 702, 703, 700, 704],
-        "expected one timing span per singleton and per merged wave, got {published:?}");
+    let mut expected = if dtype == ExpertV2Dtype::Bf16 { vec![] } else { vec![700, 701, 702, 703, 704] };
+    expected.extend([700, 701, 702, 703, 704, 700, 701, 702, 703, 700, 704]);
+    ensure!(published == expected, "expected one timing span per singleton and per merged wave, got {published:?}");
     ensure!(samples.iter().all(|sample| sample["compute_us"].as_f64().is_some_and(|us| us > 0.0)),
         "timing span without measured compute");
     std::fs::remove_dir_all(&timing_dir)?;

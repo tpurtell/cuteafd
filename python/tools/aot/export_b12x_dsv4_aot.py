@@ -3499,6 +3499,13 @@ def build_worklist(args, props):
                     work.append((name, f"{family}_w{width}_segments", "native_experts", {"max_rows": 8192},
                         lambda h=hidden, e=experts, w=width, f=family: compile_v4_stream_segments_aot(
                             hidden=h, intermediate=w, experts=e, topk=6, scale_codes=f == "v41")))
+                    # Compressed (FP8/NVFP4) merged replies: the pipeline alone, then
+                    # each member's expert_reply_native producer (release-only, as they are).
+                    if os.environ.get("CUTEAFD_BUILD_KIND", "development") == "release":
+                        from native_reply import compile_native_segments_core_aot
+                        work.append((name, f"{family}_w{width}_segments_core", "native_experts", {"max_rows": 8192},
+                            lambda h=hidden, e=experts, w=width, f=family: compile_native_segments_core_aot(
+                                hidden=h, intermediate=w, experts=e, topk=6, scale_codes=f == "v41")))
             continue
         if name == "native_attention":
             manifest["families"][name] = {"scale_block": 128, "decode_rows": 64}

@@ -585,7 +585,9 @@ impl<'weights, 'library> ExpertExecution<'weights, 'library> {
     pub(crate) fn prepare_segments(&mut self, path: &std::path::Path, extent: cuteafd_core::OwnerExtent,
         widths: impl Iterator<Item = usize>) -> Result<()> {
         if !self._weights.is_nvfp4() && extent.segment_rows().is_some() {
-            self.segments = Some(native_waves::NativeSegments::load(self.library, path, widths)?);
+            let compressed = matches!(cuteafd_core::spark_reply::requested().prefill,
+                Some(cuteafd_core::SparkReplyFormat::Fp8 | cuteafd_core::SparkReplyFormat::Nvfp4));
+            self.segments = Some(native_waves::NativeSegments::load(self.library, path, widths, compressed)?);
         }
         Ok(())
     }
@@ -624,7 +626,8 @@ impl<'weights, 'library> ExpertExecution<'weights, 'library> {
             self.waves.as_mut().unwrap().bypass(request.rows(), waves::Bypass::PartialReply);
             return Ok(false);
         }
-        if request.output_dtype() != cuteafd_transport::ExpertV2Dtype::Bf16 {
+        let compressed = request.output_dtype() != cuteafd_transport::ExpertV2Dtype::Bf16;
+        if compressed && !self.native_reply.as_ref().is_some_and(|reply| reply.produces(request.output_dtype())) {
             self.flush_staged()?;
             self.waves.as_mut().unwrap().bypass(request.rows(), waves::Bypass::CompressedReply);
             return Ok(false);
@@ -632,7 +635,11 @@ impl<'weights, 'library> ExpertExecution<'weights, 'library> {
         let (kernel, _, _) = self.execution_state(request.rows())?;
         let capacity = kernel.info().capacity_rows;
         let recipe = self.reduction_plan.as_ref().and_then(|plan| plan.stream_recipe(capacity as usize));
-        let eligible = recipe.is_some() && self.segments.is_some();
+        // Compressed members merge through the core program's FP32 route
+        // planes: the singleton's planes when it runs the same pipeline.
+        let eligible = recipe.is_some() && self.segments.as_ref().is_some_and(|segments| !compressed
+            || (segments.has_core(self.kernel.info().logical_intermediate as usize)
+                && kernel.output_kind() == cuteafd_ffi::V41ExpertOutputKind::Fp32Routes));
         let identity = recipe.map(|recipe| (capacity, recipe));
         if self.has_staged() && !native_waves::same_recipe(self.staged_recipe, identity) { self.flush_staged()?; }
         self.staged_recipe = identity;
@@ -647,7 +654,7 @@ impl<'weights, 'library> ExpertExecution<'weights, 'library> {
             kernel: &self.kernel, slots: &self.slots, scratch: &self.scratch, decode: &self.decode,
             small: &self.small, reduction: &self.reduction_plan,
             reducer: self.compact_reducer.as_ref().context("native staged worker needs compact output")?,
-            segments: &self.segments, timing: &self.worker_timing, timing_units: &mut self.timing_units,
+            reply: &self.native_reply, segments: &self.segments, timing: &self.worker_timing, timing_units: &mut self.timing_units,
             stream, width: self.kernel.info().logical_intermediate as usize, weights: self._weights.buffers.each_ref().map(|w| w.buffer.ptr),
         };
         if let Some(arrival) = arrival {
@@ -987,21 +994,12 @@ impl ExpertExecution<'_, '_> {
         if compressed {
             let (kernel, slots, scratch) = self.execution_state(request.rows())?;
             let kind = kernel.output_kind();
-            let (routes, element_bytes) = match kind {
-                cuteafd_ffi::V41ExpertOutputKind::Fp32Tokens => (1, 4),
-                cuteafd_ffi::V41ExpertOutputKind::Fp32Routes => (kernel.info().topk as usize, 4),
-                cuteafd_ffi::V41ExpertOutputKind::Bf16Routes => (kernel.info().topk as usize, 2),
-            };
-            let source = CuteafdDeviceBuffer {
-                ptr: slots[41],
-                bytes: request.rows() as usize * routes * cuteafd_core::expert_geometry().hidden as usize * element_bytes,
-                device_id: scratch.buffer.device_id,
-                flags: 0,
-            };
+            let source = native_waves::route_plane(kind, slots[41], request.rows() as usize, scratch.buffer.device_id)?;
             // SAFETY: raw native output and mapped destination remain live through
             // this unit's fence. The fused launch replaces compact+quantize only.
-            unsafe { self.native_reply.as_ref().context("missing native reply")?.launch(
-                request, kind, source, destination.context("missing compressed destination")?, self.stream())?; }
+            unsafe { self.native_reply.as_ref().context("missing native reply")?.launch(request.output_dtype(),
+                kind, source, destination.context("missing compressed destination")?, request.rows() as usize,
+                self.stream())?; }
         } else {
             // SAFETY: existing BF16 default keeps the original reducer and rounding.
             unsafe {
@@ -1088,6 +1086,9 @@ impl ExpertExecution<'_, '_> {
 
 #[cfg(test)]
 mod mapped_tests;
+
+#[cfg(test)]
+mod native_wave_tests;
 
 #[cfg(test)]
 mod capacity_tests {

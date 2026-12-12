@@ -2,7 +2,7 @@
 //! output. Transport retains the packed destination through its unit fence.
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{programs::{BoundProgram, Scalar}, CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_transport::{expert::BackboneRequest, ExpertV2Dtype};
+use cuteafd_transport::ExpertV2Dtype;
 use std::ffi::c_void;
 
 /// The full-rotation EXL3 sum writes the compressed reply directly to the
@@ -21,14 +21,29 @@ impl<'a> Exl3Reply<'a> {
         Ok(Self { fp8: program(1)?, nvfp4: program(2)? })
     }
 
+    /// Whether this worker can write `dtype` replies (the producer was admitted).
+    pub(crate) fn produces(&self, dtype: ExpertV2Dtype) -> bool {
+        match dtype {
+            ExpertV2Dtype::Fp8E4m3Ue8m0K32 => self.fp8.is_some(),
+            ExpertV2Dtype::Nvfp4E2m1Fp8E4m3 => self.nvfp4.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Reduce `rows` whole combined rows into `dtype` reply rows. A merged
+    /// wave's member passes its own rows of the wave's FC2, ids and weights
+    /// (see [`super::exl3::execution::PartialSources::rows`]); a singleton
+    /// passes its unit's.
+    ///
     /// # Safety
     /// The core's FC2 workspace, layer weights and staged routes remain live on
     /// the current device until the worker's unit fence; output is exclusive
     /// registered reply storage retained by the transport through that fence.
-    pub(crate) unsafe fn launch(&self, request: &BackboneRequest<'_>,
-        sources: super::exl3::execution::PartialSources, inputs: [CuteafdDeviceBuffer; 3],
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn launch(&self, dtype: ExpertV2Dtype,
+        sources: super::exl3::execution::PartialSources, ids: CuteafdDeviceBuffer, weights: CuteafdDeviceBuffer,
         output: CuteafdDeviceBuffer, rows: usize, stream: *mut c_void) -> Result<()> {
-        let program = match request.output_dtype() {
+        let program = match dtype {
             ExpertV2Dtype::Fp8E4m3Ue8m0K32 => &self.fp8,
             ExpertV2Dtype::Nvfp4E2m1Fp8E4m3 => &self.nvfp4,
             _ => anyhow::bail!("fused EXL3 reply requires a compressed combined reply"),
@@ -37,26 +52,28 @@ impl<'a> Exl3Reply<'a> {
         let geometry = cuteafd_core::expert_geometry();
         let hidden = geometry.hidden as usize;
         let routes = rows.checked_mul(geometry.topk as usize).context("EXL3 reply routes overflow")?;
-        ensure!(rows > 0 && rows <= request.rows() as usize && request.partial_plan()?.is_none(),
-            "fused EXL3 reply requires whole combined rows");
+        ensure!(rows > 0, "fused EXL3 reply requires whole combined rows");
         ensure!(sources.fc2.bytes >= routes.checked_mul(hidden).and_then(|n| n.checked_mul(2))
                 .context("EXL3 reply FC2 extent overflow")?
-            && inputs[1].bytes >= routes * 4 && inputs[2].bytes >= routes * 4
-            && output.bytes >= rows.checked_mul(request.output_row_bytes()? as usize)
+            && ids.bytes >= routes * 4 && weights.bytes >= routes * 4
+            && output.bytes >= rows.checked_mul(dtype.row_bytes(hidden)?)
                 .context("EXL3 reply output extent overflow")?, "fused EXL3 reply extent mismatch");
         let local_experts = sources.svh.bytes / (hidden * 2);
         ensure!(local_experts > 0 && sources.svh.bytes % (hidden * 2) == 0
             && sources.expert_map.bytes > 0 && sources.expert_map.bytes % 4 == 0,
             "fused EXL3 reply weight extent mismatch");
-        for buffer in [sources.fc2, sources.svh, sources.expert_map, inputs[1], inputs[2], output] {
-            ensure!(!buffer.ptr.is_null() && buffer.ptr as usize % 16 == 0
+        // The export assumes 16-byte FC2, map, rotation and reply rows, and
+        // 4-byte ids and weights (a member's routes start at any row).
+        for (buffer, align) in [(sources.fc2, 16), (sources.svh, 16), (sources.expert_map, 16), (ids, 4),
+            (weights, 4), (output, 16)] {
+            ensure!(!buffer.ptr.is_null() && buffer.ptr as usize % align == 0
                 && buffer.device_id == sources.fc2.device_id,
                 "fused EXL3 reply buffer contract mismatch");
         }
         // SAFETY: caller retains every operand through the unit fence; runtime
         // counts bound the exact resident svh and expert-map allocations.
-        unsafe { program.launch(&[sources.fc2.ptr, output.ptr, inputs[2].ptr,
-                inputs[1].ptr, sources.expert_map.ptr, sources.svh.ptr],
+        unsafe { program.launch(&[sources.fc2.ptr, output.ptr, weights.ptr,
+                ids.ptr, sources.expert_map.ptr, sources.svh.ptr],
             &[Scalar::I32(i32::try_from(local_experts)?),
                 Scalar::I32(i32::try_from(sources.expert_map.bytes / 4)?),
                 Scalar::I32(i32::try_from(rows)?)], stream) }
@@ -78,31 +95,41 @@ impl<'a> NativeReply<'a> {
         Ok(Self { fp8: program(1)?, nvfp4: program(2)? })
     }
 
+    /// Whether this worker can write `dtype` replies (the producer was admitted).
+    pub(crate) fn produces(&self, dtype: ExpertV2Dtype) -> bool {
+        match dtype {
+            ExpertV2Dtype::Fp8E4m3Ue8m0K32 => self.fp8.is_some(),
+            ExpertV2Dtype::Nvfp4E2m1Fp8E4m3 => self.nvfp4.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Reduce `rows` whole combined rows of `source` into `dtype` reply rows.
+    /// A merged wave's member passes its own rows of the wave's route plane.
+    ///
     /// # Safety
     /// Source is the native kernel's token or token-major route plane; source,
     /// destination and this program remain live through the owner unit fence.
-    pub(crate) unsafe fn launch(&self, request: &BackboneRequest<'_>,
+    pub(crate) unsafe fn launch(&self, dtype: ExpertV2Dtype,
         kind: cuteafd_ffi::V41ExpertOutputKind, source: CuteafdDeviceBuffer,
-        output: CuteafdDeviceBuffer, stream: *mut c_void) -> Result<()> {
-        let program = match request.output_dtype() {
+        output: CuteafdDeviceBuffer, rows: usize, stream: *mut c_void) -> Result<()> {
+        let program = match dtype {
             ExpertV2Dtype::Fp8E4m3Ue8m0K32 => &self.fp8,
             ExpertV2Dtype::Nvfp4E2m1Fp8E4m3 => &self.nvfp4,
             _ => anyhow::bail!("native fused reply requires a compressed combined reply"),
         };
         let program = program.as_ref().context("compressed native reply producer was not admitted")?;
         let geometry = cuteafd_core::expert_geometry();
-        let rows = request.rows() as usize;
         let (source_kind, routes, element_bytes) = match kind {
             cuteafd_ffi::V41ExpertOutputKind::Fp32Tokens => (0, 1, 4),
             cuteafd_ffi::V41ExpertOutputKind::Fp32Routes => (1, geometry.topk as usize, 4),
             cuteafd_ffi::V41ExpertOutputKind::Bf16Routes => (2, geometry.topk as usize, 2),
         };
-        ensure!(rows > 0 && request.partial_plan()?.is_none(),
-            "native fused reply requires whole combined rows");
+        ensure!(rows > 0, "native fused reply requires whole combined rows");
         let source_bytes = rows.checked_mul(geometry.hidden as usize)
             .and_then(|n| n.checked_mul(routes)).and_then(|n| n.checked_mul(element_bytes))
             .context("native reply source extent overflow")?;
-        let output_bytes = rows.checked_mul(request.output_row_bytes()? as usize)
+        let output_bytes = rows.checked_mul(dtype.row_bytes(geometry.hidden as usize)?)
             .context("native reply output extent overflow")?;
         ensure!(source.bytes >= source_bytes && output.bytes >= output_bytes,
             "native fused reply extent mismatch");

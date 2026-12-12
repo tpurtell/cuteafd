@@ -84,6 +84,27 @@ pub(crate) struct Wave<'w> {
     pub(crate) output_dtype: ExpertV2Dtype,
 }
 
+impl Wave<'_> {
+    /// Every member with its first wave row and row count: members occupy
+    /// contiguous wave rows in staging order.
+    pub(crate) fn member_rows(&self) -> impl Iterator<Item = (&StagedUnit, usize, usize)> + '_ {
+        self.members.iter().scan(0usize, |first, member| {
+            let rows = member.identity.2 as usize;
+            let start = *first;
+            *first += rows;
+            Some((member, start, rows))
+        })
+    }
+
+    /// One member's `topk` routes of a wave route table (ids or weights,
+    /// 4 bytes per route).
+    pub(crate) fn member_routes(table: CuteafdDeviceBuffer, first: usize, rows: usize, topk: usize)
+        -> Result<CuteafdDeviceBuffer> {
+        let at = |rows: usize| rows.checked_mul(topk).and_then(|n| n.checked_mul(4)).context("wave route extent overflow");
+        device_part(table, at(first)?, at(rows)?)
+    }
+}
+
 /// A staged request: the routed rows, their landed input and the reply rows.
 pub(crate) struct Arrival<'r, 'b> {
     pub(crate) request: &'r BackboneRequest<'b>,
@@ -135,7 +156,9 @@ pub(crate) enum Bypass {
     /// without a per-member partial epilogue, or a combined reply on a
     /// partial-reply owner.
     PartialReply,
-    /// Compressed (FP8/NVFP4) combined replies the row-addressed program refuses.
+    /// Compressed (FP8/NVFP4) combined replies this owner has no reply
+    /// producer (or no merging core) for; merged compressed members run the
+    /// core once, then the singleton unit's producer over their own rows.
     CompressedReply,
 }
 impl Bypass {
@@ -391,6 +414,27 @@ fn staged_rows_after(staged: &[StagedUnit]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn members_take_contiguous_wave_rows_and_their_own_routes() {
+        use super::*;
+        let buffer = |ptr: usize, bytes| CuteafdDeviceBuffer { ptr: ptr as *mut c_void, bytes, device_id: 0, flags: 0 };
+        let unit = |slot, rows| StagedUnit { slot, layer: 3, identity: (slot as u64, 3, rows, 9), source_address: 0,
+            input: buffer(0x1000, 16), output: buffer(0x2000, 16), input_dtype: ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+            output_dtype: ExpertV2Dtype::Nvfp4E2m1Fp8E4m3, partial: None };
+        let members = [unit(2, 2487), unit(0, 4096), unit(1, 333)];
+        let ids = buffer(0x10_0000, 6916 * 6 * 4);
+        let wave = Wave { layer: 3, rows: 6916, members: &members, input: ids, output: ids, ids, weights: ids,
+            segmented: true, input_dtype: ExpertV2Dtype::Fp8E4m3Ue8m0K32, output_dtype: ExpertV2Dtype::Nvfp4E2m1Fp8E4m3 };
+        let spans = wave.member_rows().map(|(member, first, rows)| (member.slot, first, rows)).collect::<Vec<_>>();
+        assert_eq!(spans, [(2, 0, 2487), (0, 2487, 4096), (1, 6583, 333)]);
+        // topk 6: a member's routes start at any row, so only 8-byte offsets are guaranteed.
+        let routes = Wave::member_routes(ids, 2487, 4096, 6).unwrap();
+        assert_eq!((routes.ptr as usize - ids.ptr as usize, routes.bytes), (2487 * 24, 4096 * 24));
+        assert_eq!(Wave::member_routes(ids, 6583, 333, 6).unwrap().bytes, 333 * 24);
+        assert!(Wave::member_routes(ids, 6583, 334, 6).is_err());
+        assert!(Wave::member_routes(ids, usize::MAX / 8, 1, 6).is_err());
+    }
+
     #[test]
     fn failed_flush_is_terminal_before_any_upload_or_launch_can_repeat() {
         let source = include_str!("waves.rs");

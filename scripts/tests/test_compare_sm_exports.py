@@ -1969,7 +1969,8 @@ def test_combined_exl3_reply_exports_cover_supported_geometries_without_sm_sizin
     assert 'Scalar(n) for n in ("weight_num_experts", "route_num_experts", "active_m")' in source
     worker = (ROOT / "rust/crates/cuteafd-daemon/src/shared/experts/exl3/worker.rs").read_text()
     assert "(Some(output), None) if compressed" in worker
-    assert 'self.reply_fused.as_ref().context("combined reply reached a partial-only worker")?.launch(request, sources, inputs, output' in worker
+    assert 'self.reply_fused.as_ref().context("combined reply reached a partial-only worker")?.launch(' in worker
+    assert "request.output_dtype(), sources, inputs[1], inputs[2], output, request.rows() as usize" in worker
     assert "reply_codec" not in worker
 
 
