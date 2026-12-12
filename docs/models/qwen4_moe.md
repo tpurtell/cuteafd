@@ -124,27 +124,19 @@ verify bind the GEMV stage and prefill its own stage, chosen by phase. A build
 without those exports refuses the view by name. fp8-compact runs on the RTX only (no
 Spark layout).
 
-**Spark experts (#614, unmeasured).** The MC quants also run their K4 routed
-experts on GB10 Sparks beside the RTX coordinator, as GLM Flash MC does: the
-RTX keeps the core and attention (and any onboarded prefix), and the Spark
-workers read the same catalog and run the `exl3-qwen4moe` Spark package
-(BF16 rows in, BF16 replies; FITQ adds the `m<capacity>-a8` prefill siblings,
-with the #622 shared FC1 rotation and dynamic tile claims). Only the worlds that split the four H128
-blocks evenly serve (1, 2 or 4 Sparks): no codebook has compact Spark storage,
-and 3 Sparks is refused by name. The configs put every routed layer on the
-Sparks (`RTX_EXPERT_LAYERS=0`), since the K4 experts fit one RTX and automatic
-onboarding would leave the Sparks idle: 1 RTX + 2 Sparks
-([MCG](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-1rtx-2spark.config),
-[MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-2spark.config),
-[FITQ](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-1rtx-2spark.config))
-and 2 RTX + 4 Sparks
-([MCG](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-2rtx-4spark.config),
-[MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-2rtx-4spark.config),
-[FITQ](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-2rtx-4spark.config)).
-Speculation is off there: native MTP has no EXL3 experts yet and the external
-DFlash2 drafter is not qualified with Spark experts. The K2/K3 quants below
-stay RTX-only: their packages have no Spark layouts yet (#630), and the planner
-and the WIP build scope refuse Spark ranks for them by name.
+**Spark experts (#614, refused until priced, #691).** The K4 MC packages have a
+Spark recipe: the RTX would keep the core and attention (and any onboarded
+prefix), and the Spark workers would read the same catalog and run the
+`exl3-qwen4moe` Spark package (BF16 rows in, BF16 replies; FITQ adds the
+`m<capacity>-a8` prefill siblings, with the #622 shared FC1 rotation and dynamic
+tile claims), at the worlds that split the four H128 blocks evenly (1, 2 or 4
+Sparks: no codebook has compact Spark storage, and 3 Sparks is refused by name).
+The packager and the WIP build scope produce those Spark exports. The planner
+still refuses every MC layout with Spark ranks by name, because the `QwenMoe`
+contract charges only the RTX coordinators' EXL3 owners and would report a fit
+without the Spark ranks' routed arenas and package workspace; the Spark example
+configs return with that pricing (#691). The K2/K3 quants below have no Spark
+recipe at all yet (#630).
 
 The second MCQ pass (#619) adds 2-bit quants of every codebook and one 3-bit
 FITQ point: `wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K2-MC`, `-MUL1-K2-MC`,
@@ -170,7 +162,7 @@ exports of the K2/K3 packages when asked for explicit profiles; FITQ SyAv t2/t3
 takes the same even worlds as FITQ t4/t6 (TP1, TP2, TP4), since FITQ has no
 compact storage. The planner and the WIP build scope refuse Spark ranks for the
 K2/K3 packages by name until their Spark layouts exist (#630); the K4 packages
-take them (#614).
+resolve theirs (#614) and stop at the unpriced Spark owners (#691).
 
 ## Changelog
 

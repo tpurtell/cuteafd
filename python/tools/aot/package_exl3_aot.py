@@ -1440,7 +1440,11 @@ def build(args: argparse.Namespace) -> None:
         pinned_sparkinfer.require_routed_fitq()
     if fitq_syav(codebook, args.bits):
         pinned_sparkinfer.require_routed_fitq_syav()
-        pinned_sparkinfer.require_routed_fitq_syav_prefill()
+        # The SyAv WS A16 and WS A8 kernels serve only the capacities that export warp-specialized
+        # (prefill) variants; a decode-only build runs the cooperative kernel alone (review #2396).
+        if any(warp_specialized(geometry, args.role, width, capacity)
+               for _, width, *_ in profiles for capacity in capacities):
+            pinned_sparkinfer.require_routed_fitq_syav_prefill()
     # --loopback: Spark layouts compiled for SM120, for worker tests on raptor;
     # the manifest records compute 12.0, so no Spark takes it.
     expected_compute = (12, 1) if args.role == 'spark' and not getattr(args, 'loopback', False) else (12, 0)

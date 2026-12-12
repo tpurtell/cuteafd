@@ -1181,6 +1181,19 @@ pub struct QwenMoe<'a> {
     compact: Option<CompactCore>,
 }
 
+/// Qwen4 MoE MC EXL3 layouts with Spark ranks are refused until the QwenMoe contract prices the
+/// Spark ranks' routed EXL3 arenas and package workspace (#691, review #2396): [`Exl3Experts`]
+/// charges only the coordinators' onboarded prefix, so admitting them would report a fit without
+/// the dominant Spark allocations. The K4 Spark recipes, packages and build scopes stay (#614);
+/// the K2/K3 packages are refused earlier by their recipe (#630).
+#[derive(Debug, thiserror::Error)]
+#[error("Qwen4 MoE MC EXL3 Spark experts ({package}, {sparks} Sparks) are not priced yet: the QwenMoe \
+    contract charges no Spark-side routed arena or package workspace (#691); serve an RTX-only layout")]
+pub struct Exl3SparkUnpriced {
+    pub package: String,
+    pub sparks: usize,
+}
+
 impl<'a> QwenMoe<'a> {
     /// `pending_code[rank]` is the loaded-code owner of coordinator `rank`'s own
     /// `Model::selected_programs`, measured (runtime) or forecast (planner).
@@ -1344,6 +1357,8 @@ impl<'a> QwenMoe<'a> {
             let package = experts.package();
             crate::plan::experts::spark_serving_recipe(&package, self.model.geometry().moe_intermediate, s.sparks)
                 .map_err(|refusal| anyhow::anyhow!("Qwen4 MoE MC Spark experts: {refusal}"))?;
+            // The K4 recipes exist (#614), but this contract charges no Spark-side owner yet.
+            return Err(Exl3SparkUnpriced { package, sparks: s.sparks }.into());
         }
         ensure!(!s.mtp, "Qwen4 MoE native MTP is not run with MC EXL3 routed experts; set SPECULATOR=off or DFlash2");
         ensure!(experts.ranks.len() == s.rtx && experts.layers == self.model.geometry().layers

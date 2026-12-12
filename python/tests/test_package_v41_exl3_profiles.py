@@ -1924,6 +1924,13 @@ class PackageProfileTests(unittest.TestCase):
             self.build_fixture(Path(root), 'coordinator', (4, 6), geometry='qwen4moe', capacities=(1,), codebook='fitq')
             self.pinned.require_routed_fitq_syav.assert_not_called()
             self.pinned.require_routed_fitq_syav_prefill.assert_not_called()
+        # A decode-only SyAv build (no warp-specialized capacity) needs only the decode kernels.
+        with tempfile.TemporaryDirectory() as root:
+            _, manifest, calls, _ = self.build_fixture(Path(root), 'coordinator', (2, 3), geometry='qwen4moe',
+                                                       capacities=(1, 16), codebook='fitq')
+            self.assertFalse(any(c.kwargs.get('warp_specialized') for c in calls))
+            self.pinned.require_routed_fitq_syav.assert_called_once_with()
+            self.pinned.require_routed_fitq_syav_prefill.assert_not_called()
 
     def test_qwen4moe_spark_packages_cover_every_world_and_fitq_drops_the_uneven_one(self):
         # Compact Spark segments exist only for a family's measured Spark worlds (a7d12cc624);

@@ -1,7 +1,7 @@
 //! Spark layouts of the Qwen4-35B-A3B MC quants (#614): the K4 routed experts past the
 //! onboarded prefix run on GB10 Spark ranks at an even world (1, 2 or 4; no compact storage),
-//! with the RTX coordinators' owners priced by the `QwenMoe` recipe and the Spark ranks by the
-//! shared Spark admission, as GLM Flash MC does.
+//! as the recipe and package say. The `QwenMoe` contract prices the RTX coordinators' owners
+//! only, so these layouts are refused by name until the Spark side is priced (#691).
 use crate::placement::OnboardSetting;
 use crate::plan::checkpoint::{CheckpointView, CoreView};
 use crate::plan::{testing, ExpertPlacement, PlanInput, PlanOptions};
@@ -29,13 +29,19 @@ fn options(rtx: usize, sparks: usize, onboard: Option<usize>, manifest: &std::pa
         draft_ownership: Some(crate::plan::spec::DraftOwnership::None), layout: Some(layout), ..Default::default() }
 }
 
-/// Min (1 RTX + 2 Sparks) and max (2 RTX + 4 Sparks) plan every codebook with all routed
-/// layers on the Sparks or a partial onboarded prefix, from a kit without the FP8 Spark role;
-/// the Spark contract is the exl3-qwen4moe package's even worlds. The K8/K6 compact views plan
-/// on the min layout with the trellis core on the RTX.
+/// Min (1 RTX + 2 Sparks) and max (2 RTX + 4 Sparks), with every routed layer on the Sparks or
+/// a partial onboarded prefix, and the K8/K6 compact views: the K4 Spark recipe resolves (the
+/// expert contract still lists the package's even worlds), but the QwenMoe contract prices no
+/// Spark-side EXL3 owner yet, so every such layout is refused by name rather than admitted with
+/// the Spark ranks' routed arenas missing from their ledgers (#691, review #2396).
 #[test]
-fn mc_spark_layouts_plan_the_routed_suffix_on_even_worlds() -> anyhow::Result<()> {
+fn mc_spark_layouts_are_refused_until_their_spark_owners_are_priced() -> anyhow::Result<()> {
     use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit;
+    let refused = |report: &crate::plan::PlanReport, label: &str| {
+        let hints = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>();
+        assert!(!report.native_serving_admitted
+            && hints.iter().any(|h| h.contains("not priced yet") && h.contains("#691")), "{label}: {hints:?}");
+    };
     for codebook in CODEBOOKS {
         let dir = tempfile::tempdir()?;
         testing::write_qwen4_moe_mc_snapshot(dir.path(), codebook, 4);
@@ -48,22 +54,16 @@ fn mc_spark_layouts_plan_the_routed_suffix_on_even_worlds() -> anyhow::Result<()
             for onboard in [0usize, 12] {
                 let report = input.plan(&options(rtx, sparks, Some(onboard), &manifest))?;
                 let label = format!("{codebook} {rtx} RTX + {sparks} Sparks, onboard {onboard}");
-                assert!(report.fits && report.placement_supported && report.native_serving_admitted,
-                    "{label}: {:?}", report.hints);
-                assert_eq!(report.onboard_layers, Some(onboard), "{label}");
-                let contract = report.experts.as_ref().expect("routed expert contract");
-                assert_eq!(contract.spark_worlds, [1, 2, 4], "{label}");
-                let layout = report.memory_layout.as_ref().unwrap();
-                // RTX ranks hold an EXL3 arena exactly when a prefix is onboarded.
-                for device in layout.devices.iter().filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx) {
-                    let arena = device.items.iter().any(|item| item.group == "weight arena"
-                        && item.category == cuteafd_core::memory_layout::Category::Experts);
-                    assert_eq!(arena, onboard > 0, "{label}");
+                refused(&report, &label);
+                if let Some(contract) = report.experts.as_ref() {
+                    assert_eq!(contract.spark_worlds, [1, 2, 4], "{label}");
                 }
             }
         }
-        // Compact views plan with Spark experts too: the trellis core stays on the RTX, priced
-        // in its "compact core" group, and the Sparks hold only routed experts.
+        // The same quant without Sparks still plans: the refusal is the Spark side only.
+        let report = input.plan(&options(1, 0, None, &manifest))?;
+        assert!(report.fits && report.native_serving_admitted, "{codebook} RTX-only: {:?}",
+            report.hints.iter().map(|h| &h.what).collect::<Vec<_>>());
         for view in [CoreView::K8Compact, CoreView::K6Compact] {
             use crate::placement::families::qwen4::moe_plan::{tests::build_union_program_kit_with, Model};
             let model = Model::open_view(dir.path(), view)?;
@@ -74,13 +74,7 @@ fn mc_spark_layouts_plan_the_routed_suffix_on_even_worlds() -> anyhow::Result<()
             let mut options = options(1, 2, Some(0), &manifest);
             options.layout.as_mut().unwrap().fitq_prefill = crate::plan::fitq_prefill::Policy::Exact;
             let report = PlanInput::open_view(&CheckpointView::select(dir.path(), view)?)?.plan(&options)?;
-            assert!(report.fits && report.native_serving_admitted, "{codebook} {view}: {:?}",
-                report.hints.iter().map(|h| &h.what).collect::<Vec<_>>());
-            let layout = report.memory_layout.as_ref().unwrap();
-            for device in &layout.devices {
-                let compact = device.items.iter().any(|item| item.group == "compact core");
-                assert_eq!(compact, device.kind == cuteafd_core::memory_layout::DeviceKind::Rtx, "{codebook} {view}");
-            }
+            refused(&report, &format!("{codebook} {view}"));
         }
     }
     Ok(())
@@ -108,7 +102,8 @@ fn mc_spark_layouts_refuse_uneven_worlds() -> anyhow::Result<()> {
 
 /// Review #2364: the Spark recipe is the exact package of the checkpoint (codebook and routed
 /// width, and the FITQ trellis family), never the codebook's K4 package. Each quant resolves
-/// its own package; the K4 packages take Spark ranks, while MCG-K2, MUL1-K2, FITQ-K2 and
+/// its own package; the K4 packages resolve their Spark recipe (then stop at the unpriced
+/// Spark owners, #691), while MCG-K2, MUL1-K2, FITQ-K2 and
 /// FITQ-K3 are refused by name on the layout path too (#630), at every even world.
 #[test]
 fn mc_spark_layouts_use_each_quants_own_package() -> anyhow::Result<()> {
@@ -131,8 +126,10 @@ fn mc_spark_layouts_use_each_quants_own_package() -> anyhow::Result<()> {
             let report = input.plan(&options(1, sparks, Some(0), &manifest))?;
             let refusal = report.hints.iter().find(|h| h.what.contains("no Spark layouts yet"));
             if bits == 4 {
-                assert!(report.native_serving_admitted && refusal.is_none(), "{label} {sparks} Sparks: {:?}",
-                    report.hints.iter().map(|h| &h.what).collect::<Vec<_>>());
+                // The K4 recipe resolves; the layout is then refused as unpriced (#691).
+                assert!(!report.native_serving_admitted && refusal.is_none()
+                    && report.hints.iter().any(|h| h.what.contains(package) && h.what.contains("#691")),
+                    "{label} {sparks} Sparks: {:?}", report.hints.iter().map(|h| &h.what).collect::<Vec<_>>());
             } else {
                 assert!(!report.native_serving_admitted && refusal.is_some_and(|h| h.what.contains(package)
                     && h.what.contains("#630")), "{label} {sparks} Sparks: {:?}",

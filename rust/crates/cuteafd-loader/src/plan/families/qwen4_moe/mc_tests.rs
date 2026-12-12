@@ -502,6 +502,12 @@ fn mc_routed_int8_prefill_follows_the_package_a8_programs() -> anyhow::Result<()
     use crate::placement::families::qwen4::moe_plan::{tests::build_union_program_kit, Exl3Experts};
     use crate::placement::rtx_onboard::package_ships_a8;
     use crate::plan::fitq_prefill::Policy;
+    // The fixture ships A8 siblings only for the FITQ tier sets the packager builds them for
+    // (t4/t6, t2/t3): any other FITQ tier set installs A16 programs only (review #2396).
+    let other = tempfile::tempdir()?;
+    let (other_manifest, _) = build_union_program_kit(other.path(), false)?;
+    testing::install_qwen4_moe_exl3_rtx_package(&other_manifest, "fitq", [2, 5]);
+    assert!(!package_ships_a8(&other_manifest.parent().unwrap().join("exl3/exl3-qwen4moe-k25-fitq/rtx-tp1"))?);
     for quant in &QUANTS {
         let (codebook, bits) = (quant.codebook, quant.bits);
         let dir = snapshot(codebook, bits);
