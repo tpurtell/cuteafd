@@ -766,11 +766,44 @@ def test_serving_budget_unpublished_smoke_sweeps():
     wave = sum(2 + 192 * math.sqrt(width) / 20 for width in levels)
     # Cold startup, smoke panels, six prelude requests, one warm wave and
     # up to three timed attempts per level per pass, then collection.
-    expected = 180 + 180 + 6 * (2 + 192 / 20) + 2 * (15 + 4 * wave) + 45
+    expected = 180 + 600 + 6 * (2 + 192 / 20) + 2 * (15 + 4 * wave) + 45
     assert budget['jobs'][0]['expected_s'] == pytest.approx(expected)
     assert budget['uncapped_s'] == 4 * (math.ceil(1.5 * expected) + 75)
     assert budget['max_run_s'] == min(14400, budget['uncapped_s'])
     assert cards.turn_budget([job])['max_run_s'] == budget['uncapped_s'] // 4
+
+
+def test_smoke_sweep_budgets_real_kimi_panels_once():
+    path = ROOT / ('benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-1-pro-exl3-k2-mc-'
+                   '1rtx-6spark-kimi-k31-mc-k8-compact-min/report.json')
+    report = json.loads(path.read_text())
+    server = report['server']
+    values = dict(MODEL_ID=server['model'], MODEL_REVISION=server['revision'], CORE_VIEW='k8-compact')
+    job = _budget_job(profile='smoke', levels=[1], sweep_tokens=16, sweep_passes=1,
+                      sweep_window={}, set=values, sparks=server['hardware']['sparks'])
+    baseline = report['baseline']['seconds']
+    prefix = next(p['seconds'] for p in report['panels'] if p['id'] == 'shared_prefix')
+    budget = cards.turn_budget([job], reports=[(str(path), report)])
+    assert budget['jobs'][0]['source'] == str(path)
+    assert budget['max_run_s'] > server['readiness_s'] + baseline + prefix
+    for passes in (1, 2):
+        job['entry'].update(sweep_passes=passes, profile='panels:', baseline=False)
+        sweep = cards.sweep_job_estimate(job, report)
+        job['entry']['profile'] = 'smoke'
+        assert cards.sweep_job_estimate(job, report) == pytest.approx(sweep + prefix)
+        assert cards.smoke_panel_seconds(job['entry'], None) == 280
+        job['entry']['baseline'] = True
+        assert cards.sweep_job_estimate(job, report) == pytest.approx(sweep + baseline + prefix)
+
+
+def test_smoke_panel_missing_or_invalid_seconds():
+    report = _budget_report()
+    report['baseline']['seconds'] = 45
+    report['panels'] = [{'id': 'shared_prefix', 'status': 'done', 'seconds': float('nan')}]
+    assert cards.smoke_panel_seconds({'profile': 'smoke'}, report) == 45 + 280
+    report['baseline']['seconds'] = None
+    report['panels'][0]['seconds'] = 30
+    assert cards.smoke_panel_seconds({'profile': 'smoke'}, report) == 320 + 30
 
 
 def test_serving_budget_caps_whole_turn_including_unmodelled_work():
@@ -1016,6 +1049,40 @@ def _patch_main_for_cli(monkeypatch, tmp_path, *, execute_outcomes=None):
         mail_calls.append(dict(cmd=list(cmd), body=body_text))
         return _sp.CompletedProcess(cmd, 0, stdout='ok', stderr='')
     return kit, executed, mail_calls, fake_send_run
+
+
+@pytest.mark.parametrize('dry_run, override', [(True, None), (False, None), (True, 20000), (False, 20000)])
+def test_turn_cap_warning_and_timeout_guidance(tmp_path, monkeypatch, capsys, dry_run, override):
+    from contextlib import contextmanager
+    import sys
+    kit, _, _, _ = _patch_main_for_cli(monkeypatch, tmp_path)
+    monkeypatch.setattr(cards.hwlock, 'OVERRAN', [False])
+
+    @contextmanager
+    def expire(*args):
+        cards.hwlock.OVERRAN[0] = True
+        raise cards.hwlock.Cancelled()
+        yield
+
+    monkeypatch.setattr(cards, 'serving_turn', expire)
+    state = tmp_path / 'cap'
+    argv = ['wip-cards', '--kit', str(kit), '--cards', 'tiny-card', '--state', str(state),
+            '--arm', 'off=inst1:slotA', '--arm', 'on=inst2:slotB', '--interleave', '--repeats', '5',
+            '--expected-job', 'tiny-card=1200']
+    if dry_run:
+        argv.append('--dry-run')
+    if override:
+        argv.extend(['--max-run', str(override)])
+    monkeypatch.setattr(sys, 'argv', argv)
+    assert cards.cli() == (0 if dry_run else 124)
+    err = capsys.readouterr().err
+    budget = json.loads((state / 'plan.json').read_text())['serving_budget']
+    assert budget['uncapped_s'] == 18750
+    assert err.count('WARNING default cap truncates') == (0 if override else 1 if dry_run else 2)
+    if not override:
+        assert '--expected-job' in err and '--max-run 18750' in err
+    if not dry_run:
+        assert '--resume' in err and 'split the turn' in err
 
 
 def test_interleave_defaults_to_one_repeat_and_explicit_repeats_still_works(tmp_path, monkeypatch):

@@ -1266,6 +1266,21 @@ def current_card_reports(repo=REPO, models=None):
         return
 
 
+def smoke_panel_seconds(entry, report):
+    """Smoke runs each panel once, even with multiple same-server sweep passes."""
+    if entry['profile'] != 'smoke':
+        return 0
+    # Allow for slow cards (Kimi K3.1 1× RTX) when either timing is missing.
+    report = report or {}
+    baseline = (report.get('baseline') or {}).get('seconds')
+    prefix = next((p.get('seconds') for p in report.get('panels') or []
+                   if p.get('id') == 'shared_prefix' and p.get('status') == 'done'), None)
+    seconds = prefix if positive_seconds(prefix) else 280
+    if entry.get('baseline') is not False:
+        seconds += baseline if positive_seconds(baseline) else 320
+    return seconds
+
+
 def sweep_job_estimate(job, report=None):
     """Estimate a plain closed-batch decode sweep including its untimed waves.
 
@@ -1327,9 +1342,7 @@ def sweep_job_estimate(job, report=None):
             # fixed per-wave control overhead even when the actual decode is short.
             wave_s = sum(2 + tokens * width / rates[max(c for c in rates if c <= width)] for width in levels)
         run_s = 6 * (2 + tokens / c1) + entry_passes(entry) * (15 + wave_s * (1 + entry_window_scale(entry)))
-        # The smoke profile also runs baseline panels before the sweep.
-        panels_s = 180 if entry['profile'] == 'smoke' else 0
-        return startup + panels_s + run_s + 45
+        return startup + smoke_panel_seconds(entry, report) + run_s + 45
     except (KeyError, TypeError, ValueError, StopIteration, AttributeError, OverflowError):
         return None
 
@@ -1371,6 +1384,16 @@ def turn_budget(jobs, override=None, expected=None, reports=()):
         limit = override
     return dict(max_run_s=limit, uncapped_s=estimate, default_cap_s=DEFAULT_TURN_CAP_S,
                 worst_case_s=worst, jobs=rows, override=override)
+
+
+def warn_turn_cap(budget):
+    planned = budget['uncapped_s']
+    cap = budget['default_cap_s']
+    if budget['override'] is None and planned > cap:
+        print(f"wip-cards: WARNING default cap truncates the {planned} s plan to {cap} s "
+              f"(including any --expected-job estimates). Set --max-run {planned} to allow the full "
+              "plan or split the turn. Use --resume to keep completed jobs after a timeout.",
+              file=sys.stderr)
 
 
 def expected_job_seconds(items, cards):
@@ -6813,6 +6836,7 @@ def main():
             print('# adaptive qualification: run pair 1 first; all listed later pairs are conditional')
         if args.early_stop:
             print(f'# guarded early-stop enabled (DECIDED-EARLY eligible at repeat >= 2 of {args.repeats}; never stops on repeat 1)')
+        warn_turn_cap(budget)
         dry_run_deployments(jobs, arms)
         print('# single serving turn after all builds/seals: hwlock --locks ' +
               ','.join(serving_locks(jobs)) + ' --wait ' + str(args.wait) +
@@ -6980,6 +7004,7 @@ def main():
               f"(plan {budget['uncapped_s']} s, default cap {budget['default_cap_s']} s, "
               f"override {budget['override']}, old worst case {budget['worst_case_s']} s, "
               "per-job sources in plan.json)", file=sys.stderr)
+        warn_turn_cap(budget)
         with serving_turn(pending, env, args.wait, budget):
             if STOP['signal'] is not None:
                 return stopped_code()
@@ -7046,6 +7071,9 @@ def main():
                 )
     except hwlock.Cancelled:
         return stopped_code() or 1
+    finally:
+        if hwlock.OVERRAN[0]:
+            warn_turn_cap(budget)
 
 
 def cli():
@@ -7053,9 +7081,10 @@ def cli():
         code = main()
     except (ValueError, RuntimeError, subprocess.SubprocessError, OSError) as error:
         print('wip-cards: ' + str(error), file=sys.stderr)
-        return 2
+        code = 2
     if hwlock.OVERRAN[0]:
-        print("wip-cards: the serving turn's --max-run bound was reached; smokes stopped and torn down", file=sys.stderr)
+        print("wip-cards: the serving turn's --max-run bound was reached. Smokes stopped and torn down. "
+              "Use --resume with a longer --max-run or split the turn.", file=sys.stderr)
         return 124
     return code
 
