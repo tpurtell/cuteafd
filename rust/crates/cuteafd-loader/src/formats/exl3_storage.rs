@@ -1,7 +1,7 @@
 //! EXL3 storage maps, read from the checkpoint itself.
 //!
 //! exllamav3 stores a quantized linear `M` (`K` inputs, `N` outputs) as
-//! `M.trellis` (I16 `[K/16, N/16, 16 * bits]`), the unpacked input/output
+//! `M.trellis` (I16 `[K/16, N/16, 16 * bits]`; FITQ t2p5: `[K/16, N/16, 40]`), the unpacked input/output
 //! sign-and-scale vectors `M.suh` (F16 `[K]`) and `M.svh` (F16 `[N]`), and a
 //! codebook marker whose presence selects the codebook: `M.mcg` (MCG; exllamav3
 //! writes I32 `[]`, other exporters I32 `[1]`), `M.mul1` (MUL1), or none
@@ -53,7 +53,8 @@ impl Exl3Codebook {
     pub fn multiplier(self) -> u32 {
         match self { Self::Mcg => EXL3_MCG_MULTIPLIER as u32, Self::Mul1 => EXL3_MUL1_MULTIPLIER as u32, Self::Fitq => 0 }
     }
-    /// The four marker bytes a `bits`-wide module of this codebook stores.
+    /// The four marker bytes a `bits`-wide module of this codebook stores: FITQ's is the
+    /// code id (its width key, [`FITQ_T2P5`] for t2p5).
     pub fn marker_value(self, bits: usize) -> u32 {
         match self { Self::Fitq => bits as u32, _ => self.multiplier() }
     }
@@ -64,6 +65,7 @@ impl Exl3Codebook {
     pub fn native_name(self, bits: usize) -> &'static str {
         match (self, bits) {
             (Self::Fitq, 2) => "fitq_t2",
+            (Self::Fitq, FITQ_T2P5) => "fitq_t2p5",
             (Self::Fitq, 3) => "fitq_t3",
             (Self::Fitq, 4) => "fitq_t4",
             (Self::Fitq, 6) => "fitq_t6",
@@ -78,8 +80,7 @@ impl Exl3Codebook {
     }
     pub fn package_suffix(self) -> &'static str { match self { Self::Mcg => "", Self::Mul1 => "-mul1", Self::Fitq => "-fitq" } }
     pub fn package_name(self, family: &str, tiers: &[usize]) -> String {
-        let tag: String = tiers.iter().map(|b| b.to_string()).collect();
-        format!("exl3-{family}-k{tag}{}", self.package_suffix())
+        format!("exl3-{family}-k{}{}", tier_tag(tiers), self.package_suffix())
     }
     pub fn check_aot_manifest(self, manifest: &Value) -> anyhow::Result<()> {
         let actual = match manifest.get("codebook") {
@@ -135,6 +136,50 @@ pub const FITQ_SPLIT_TIERS: [usize; 2] = [4, 6];
 /// The routed-expert decoder tiers of FITQ's monolithic SyAv family (t2, t3; #619): one
 /// package decodes both widths. A checkpoint's routed widths all fall in one family.
 pub const FITQ_SYAV_TIERS: [usize; 2] = [2, 3];
+/// FITQ t2p5's width key (#631): its code id, 10 x its 2.5 bits per weight (integer codes
+/// keep id = K <= 8, so ids never collide). Its `.fitq` marker holds 25 and its trellis
+/// tile is 40 int16 (80 bytes); byte sizes come from [`trellis_width`], never `key / 8`.
+pub const FITQ_T2P5: usize = 25;
+/// The routed-expert decoder tiers of a FITQ SyAv checkpoint whose routed widths include
+/// t2p5 (#631): t2p5 then t3, a uniform t2p5 checkpoint leaving t3 empty. One package
+/// (`exl3-<family>-k2p53-fitq`) decodes both; t2 beside t2p5 is refused.
+pub const FITQ_SYAV_T2P5_TIERS: [usize; 2] = [FITQ_T2P5, 3];
+
+/// The int16 values per 16x16 trellis tile of a `bits`-keyed module (the trellis's last
+/// dimension, 16 x its bits per weight): 40 for FITQ t2p5, `16 * bits` otherwise.
+pub const fn trellis_width(bits: usize) -> usize {
+    if bits == FITQ_T2P5 { 40 } else { 16 * bits }
+}
+
+/// The stored bytes of one 16x16 trellis tile of a `bits`-keyed module.
+pub const fn tile_bytes(bits: usize) -> usize { 2 * trellis_width(bits) }
+
+/// The trellis bytes of a `k` x `n` (multiples of 16) `bits`-keyed module.
+pub const fn trellis_bytes(k: usize, n: usize, bits: usize) -> usize {
+    (k / 16) * (n / 16) * tile_bytes(bits)
+}
+
+/// A width key's bits per weight as written to JSON (`bits_per_weight`, base `bits`):
+/// 2.5 for FITQ t2p5, the integer otherwise.
+pub fn bits_per_weight(bits: usize) -> f64 {
+    trellis_width(bits) as f64 / 16.0
+}
+
+/// A width key as a package and label tag: `2p5` for FITQ t2p5, the integer otherwise.
+pub fn bits_tag(bits: usize) -> String {
+    if bits == FITQ_T2P5 { "2p5".into() } else { bits.to_string() }
+}
+
+/// Whether a JSON `bits_per_weight` (or base `bits`) declares the width key `bits`: the
+/// integer K for integer codes, the number 2.5 for FITQ t2p5 only.
+pub fn declares_bits(value: &Value, bits: usize) -> bool {
+    if bits == FITQ_T2P5 { value.as_f64() == Some(bits_per_weight(bits)) } else { value.as_u64() == Some(bits as u64) }
+}
+
+/// The decoder-tier tag of a package name: `23`, `46`, or `2p53` for FITQ t2p5 + t3.
+pub fn tier_tag(tiers: &[usize]) -> String {
+    tiers.iter().map(|&bits| bits_tag(bits)).collect()
+}
 
 /// Tensor suffixes that belong to an EXL3 module (`bias` aside).
 pub const EXL3_SUFFIXES: [&str; 9] = ["trellis", "suh", "svh", "mcg", "mul1", "fitq", "fitq_srow", "su", "sv"];
@@ -360,23 +405,31 @@ pub fn exl3_module<'a>(
     if trellis.dtype != DType::I16 {
         return Err(malformed("trellis", format!("trellis dtype {} (expected i16)", dtype_label(&trellis.dtype))));
     }
-    if *packed == 0 || packed % 16 != 0 || !(1..=8).contains(&(packed / 16)) {
-        return Err(malformed("trellis", format!("trellis last dim {packed} is not 16 x bits for 1..=8 bits")));
-    }
-    let (k, n, bits) = (k16 * 16, n16 * 16, packed / 16);
-    let expected = (k * n * bits / 8) as u64;
+    // FITQ t2p5 (#631) stores 40 int16 per tile, 2.5 bits per weight: only a `.fitq` module
+    // takes that width, keyed [`FITQ_T2P5`]; every other width is 16 x an integer K.
+    let bits = if fitq && *packed == trellis_width(FITQ_T2P5) {
+        FITQ_T2P5
+    } else if *packed == 0 || packed % 16 != 0 || !(1..=8).contains(&(packed / 16)) {
+        return Err(malformed("trellis", format!(
+            "trellis last dim {packed} is not 16 x bits for 1..=8 bits (or 40, FITQ t2p5)")));
+    } else {
+        packed / 16
+    };
+    let (k, n) = (k16 * 16, n16 * 16);
+    let expected = trellis_bytes(k, n, bits) as u64;
+    let label = bits_tag(bits);
     if trellis.byte_length != expected {
-        return Err(malformed("trellis", format!("{} bytes for {k} x {n} at K{bits} (expected {expected})",
+        return Err(malformed("trellis", format!("{} bytes for {k} x {n} at K{label} (expected {expected})",
             trellis.byte_length)));
     }
-    if fitq && !matches!(bits, 2 | 3 | 4 | 6 | 8) {
-        return Err(unsupported("fitq", &format!("EXL3 FITQ codebook at K{bits} (FITQ defines t2, t3, t4, t6 and plain8)")));
+    if fitq && !matches!(bits, 2 | FITQ_T2P5 | 3 | 4 | 6 | 8) {
+        return Err(unsupported("fitq", &format!("EXL3 FITQ codebook at K{bits} (FITQ defines t2, t2p5, t3, t4, t6 and plain8)")));
     }
-    // The SyAv t2/t3 codes (#619) decode in the routed-expert kernel only: the dense
-    // core loader (`DenseTrellisCheckpoint`) runs t4, t6 and plain8.
-    if fitq && matches!(bits, 2 | 3) && !super::exl3_contract::routed(stem) {
+    // The SyAv t2/t2p5/t3 codes (#619, #631) decode in the routed-expert kernel only: the
+    // dense core loader (`DenseTrellisCheckpoint`) runs t4, t6 and plain8.
+    if fitq && matches!(bits, 2 | FITQ_T2P5 | 3) && !super::exl3_contract::routed(stem) {
         return Err(unsupported("fitq", &format!(
-            "EXL3 FITQ codebook at K{bits} outside routed experts (dense FITQ defines t4, t6 and plain8)")));
+            "EXL3 FITQ codebook at K{label} outside routed experts (dense FITQ defines t4, t6 and plain8)")));
     }
     let mut tensors = BTreeMap::new();
     tensors.insert("trellis".to_owned(), Exl3StoredTensor { dtype: DType::I16, shape: trellis.shape.clone() });
@@ -535,9 +588,9 @@ fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
                 ensure!(module.codebook == Exl3Codebook::Mul1, "{file} at {name}: declared multiplier disagrees with header codebook marker");
             }
             check_entry_code(module, entry.codebook.as_ref()).map_err(|reason| anyhow::anyhow!("{file} at {name}: {reason}"))?;
-            ensure!(entry.bits_per_weight.as_ref().and_then(Value::as_u64) == Some(module.bits as u64),
+            ensure!(entry.bits_per_weight.as_ref().is_some_and(|value| declares_bits(value, module.bits)),
                 "{file} disagrees with the safetensors headers at {name}: map K{} (bits_per_weight {}) headers K{}",
-                entry.bits_per_weight.as_ref().unwrap_or(&Value::Null), entry.bits_per_weight.as_ref().unwrap_or(&Value::Null), module.bits);
+                entry.bits_per_weight.as_ref().unwrap_or(&Value::Null), entry.bits_per_weight.as_ref().unwrap_or(&Value::Null), bits_tag(module.bits));
             let tensors = entry.stored_tensors.with_context(|| format!("{file} at {name}: no stored_tensors"))?;
             ensure!(tensors.len() == module.tensors.len(), "{file} disagrees with the safetensors headers at {name}: stored tensor count");
             for (tensor_name, tensor) in tensors {
@@ -679,10 +732,9 @@ pub fn parse_storage_map(file: &str, storage: &Value) -> Result<Exl3StorageMap, 
             return Err(map_error(module, "declared multiplier disagrees with header codebook marker".into()));
         }
         check_entry_code(&parsed, entry.get("codebook")).map_err(|reason| map_error(module, reason))?;
-        let declared = entry.get("bits_per_weight").and_then(Value::as_u64);
-        if declared != Some(parsed.bits as u64) {
+        if !entry.get("bits_per_weight").is_some_and(|value| declares_bits(value, parsed.bits)) {
             return Err(map_error(module, format!("bits_per_weight {} but its trellis is K{}",
-                entry.get("bits_per_weight").unwrap_or(&Value::Null), parsed.bits)));
+                entry.get("bits_per_weight").unwrap_or(&Value::Null), bits_tag(parsed.bits))));
         }
         map.insert(module.clone(), parsed);
     }
@@ -690,14 +742,14 @@ pub fn parse_storage_map(file: &str, storage: &Value) -> Result<Exl3StorageMap, 
 }
 
 /// A storage entry's `codebook` names the module's code: GPTQModel writes it
-/// for FITQ only (`fitq_t2`, `fitq_t3`, `fitq_t4`, `fitq_t6`, `fitq_plain8`,
+/// for FITQ only (`fitq_t2`, `fitq_t2p5`, `fitq_t3`, `fitq_t4`, `fitq_t6`, `fitq_plain8`,
 /// from the width), and a
 /// FITQ entry must carry it.
 fn check_entry_code(module: &Exl3Module, declared: Option<&Value>) -> Result<(), String> {
     let code = module.codebook.native_name(module.bits);
     match (module.codebook, declared) {
         (Exl3Codebook::Fitq, Some(value)) if value.as_str() == Some(code) => Ok(()),
-        (Exl3Codebook::Fitq, Some(value)) => Err(format!("storage codebook {value} disagrees with the K{} FITQ headers ({code})", module.bits)),
+        (Exl3Codebook::Fitq, Some(value)) => Err(format!("storage codebook {value} disagrees with the K{} FITQ headers ({code})", bits_tag(module.bits))),
         (Exl3Codebook::Fitq, None) => Err(format!("FITQ storage entry lacks its code (codebook {code})")),
         (_, Some(value)) => Err(format!("storage codebook {value} on a {} module (only FITQ entries name a code)",
             module.codebook.marker().to_ascii_uppercase())),
@@ -709,7 +761,7 @@ fn describe_module(module: &Exl3Module) -> String {
     let tensors: Vec<String> = module.tensors.iter()
         .map(|(suffix, t)| format!("{suffix} {} {:?}", dtype_label(&t.dtype), t.shape))
         .collect();
-    format!("K{} [{}]", module.bits, tensors.join(", "))
+    format!("K{} [{}]", bits_tag(module.bits), tensors.join(", "))
 }
 
 /// Checks a declared storage map against the one derived from the headers:
@@ -798,7 +850,7 @@ mod tests {
     /// One exllamav3 projection `[n, k]` at `bits` with the given marker shape.
     fn projection(stem: &str, n: usize, k: usize, bits: usize, mcg: &[usize]) -> Vec<SafetensorsTensorMetadata> {
         vec![
-            header(&format!("{stem}.trellis"), DType::I16, &[k / 16, n / 16, 16 * bits]),
+            header(&format!("{stem}.trellis"), DType::I16, &[k / 16, n / 16, trellis_width(bits)]),
             header(&format!("{stem}.suh"), DType::F16, &[k]),
             header(&format!("{stem}.svh"), DType::F16, &[n]),
             header(&format!("{stem}.mcg"), DType::I32, mcg),
@@ -1101,6 +1153,83 @@ mod tests {
                 &error else { panic!("{error}") };
             assert_eq!(named, tensor, "{error}");
             assert!(error.to_string().contains(text), "{error}");
+        }
+    }
+
+    /// FITQ t2p5 (#631): marker/code id 25, a 40-int16 (80-byte) tile, codebook `fitq_t2p5`
+    /// and `bits_per_weight` 2.5 in the storage map; routed experts only. The width key is
+    /// 25 everywhere and byte sizes come from the tile width. A 40-wide tile under another
+    /// marker, and t2p5 outside the routed experts, are refused; the marker payload (25 vs
+    /// 2/3) is checked where it is read (`V41Exl3Residency::trellis_marker`).
+    #[test]
+    fn fitq_t2p5_is_keyed_25_with_forty_int16_tiles_on_routed_experts_only() {
+        let stem = "model.layers.0.mlp.experts.7.down_proj";
+        let headers = fitq_projection(stem, 256, 512, FITQ_T2P5);
+        assert_eq!(headers[0].shape, [512 / 16, 256 / 16, 40]);
+        assert_eq!(headers[0].byte_length, 32 * 16 * 80);
+        let map = derive_storage_map(&headers).unwrap();
+        let module = &map[stem];
+        assert_eq!((module.codebook, module.bits), (Exl3Codebook::Fitq, FITQ_T2P5));
+        assert_eq!(module.codebook.native_name(FITQ_T2P5), "fitq_t2p5");
+        assert_eq!(module.codebook.marker_value(FITQ_T2P5), 25);
+        assert_eq!((trellis_width(FITQ_T2P5), tile_bytes(FITQ_T2P5), bits_per_weight(FITQ_T2P5)), (40, 80, 2.5));
+        assert_eq!(trellis_bytes(512, 256, FITQ_T2P5), 512 * 256 * 5 / 16);
+        // Integer widths keep k*n*K/8.
+        for bits in 1..=8 {
+            assert_eq!((trellis_width(bits), trellis_bytes(512, 256, bits)), (16 * bits, 512 * 256 * bits / 8));
+            assert_eq!(bits_tag(bits), bits.to_string());
+        }
+        assert_eq!((bits_tag(FITQ_T2P5), tier_tag(&FITQ_SYAV_T2P5_TIERS)), ("2p5".to_owned(), "2p53".to_owned()));
+        assert_eq!(Exl3Codebook::Fitq.package_name("qwen4moe", &FITQ_SYAV_T2P5_TIERS), "exl3-qwen4moe-k2p53-fitq");
+        assert_eq!(Exl3Codebook::Fitq.package_name("qwen4moe", &FITQ_SYAV_TIERS), "exl3-qwen4moe-k23-fitq");
+        // The storage map names the code and declares 2.5; integer codes keep integer widths.
+        let entry = |bits: Value, code: &str| serde_json::json!({"quant_format": "exl3", "bits_per_weight": bits,
+            "codebook": code, "stored_tensors": {
+                format!("{stem}.trellis"): {"torch_dtype": "int16", "shape": [32, 16, 40]},
+                format!("{stem}.suh"): {"torch_dtype": "float16", "shape": [512]},
+                format!("{stem}.svh"): {"torch_dtype": "float16", "shape": [256]},
+                format!("{stem}.fitq"): {"torch_dtype": "int32", "shape": []},
+                format!("{stem}.fitq_srow"): {"torch_dtype": "float16", "shape": [256]}}});
+        let check = |entry: Value| -> Result<(), String> {
+            let storage = serde_json::json!({stem: entry});
+            parse_storage_map("quantize_config.json", &storage).map_err(|e| e.to_string())?;
+            parse_storage_metadata(std::path::Path::new("quantize_config.json"),
+                &serde_json::to_vec(&serde_json::json!({"tensor_storage": storage})).unwrap(), Some(&map))
+                .map(|_| ()).map_err(|e| format!("{e:#}"))
+        };
+        check(entry(serde_json::json!(2.5), "fitq_t2p5")).unwrap();
+        for (bits, code, text) in [(serde_json::json!(2), "fitq_t2p5", "bits_per_weight"),
+            (serde_json::json!(3), "fitq_t2p5", "bits_per_weight"), (serde_json::json!("2.5"), "fitq_t2p5", "bits_per_weight"),
+            (serde_json::json!(2.5), "fitq_t2", "fitq_t2p5"), (serde_json::json!(2.5), "fitq_t3", "fitq_t2p5")] {
+            let error = check(entry(bits.clone(), code)).unwrap_err();
+            assert!(error.contains(text), "{bits} {code}: {error}");
+        }
+        // bits_per_weight 2.5 on a t2 module disagrees with its 32-wide headers.
+        let t2 = derive_storage_map(&fitq_projection(stem, 256, 512, 2)).unwrap();
+        let mut t2_entry = entry(serde_json::json!(2.5), "fitq_t2");
+        t2_entry["stored_tensors"][format!("{stem}.trellis")]["shape"] = serde_json::json!([32, 16, 32]);
+        let error = parse_storage_metadata(std::path::Path::new("quantize_config.json"),
+            &serde_json::to_vec(&serde_json::json!({"tensor_storage": {stem: t2_entry}})).unwrap(), Some(&t2)).unwrap_err();
+        assert!(format!("{error:#}").contains("bits_per_weight 2.5"), "{error:#}");
+        // A 40-int16 tile is FITQ's alone: MCG and MUL1 refuse it as a width.
+        for marker in ["mcg", "mul1"] {
+            let mut other = projection(stem, 256, 512, FITQ_T2P5, &[]);
+            other[3].name = format!("{stem}.{marker}");
+            let error = derive_storage_map(&other).unwrap_err();
+            assert!(matches!(&error, Exl3StorageError::Malformed { tensor, .. } if tensor == &format!("{stem}.trellis")), "{error}");
+            assert!(error.to_string().contains("last dim 40"), "{error}");
+        }
+        // A short tile (byte length for another width) fails closed.
+        let mut short = fitq_projection(stem, 256, 512, FITQ_T2P5);
+        short[0].byte_length -= 2;
+        assert!(derive_storage_map(&short).unwrap_err().to_string().contains("K2p5"));
+        // Routed experts only.
+        for stem in ["p", "model.layers.0.self_attn.q_proj", "model.layers.0.mlp.down_proj",
+            "model.layers.0.mlp.shared_expert.up_proj", "model.layers.0.mlp.experts.gate_up_proj"] {
+            let error = derive_storage_map(&fitq_projection(stem, 256, 512, FITQ_T2P5)).unwrap_err();
+            let Exl3StorageError::Unsupported { tensor, .. } = &error else { panic!("{error}") };
+            assert_eq!(tensor, &format!("{stem}.fitq"), "{error}");
+            assert!(error.to_string().contains("K2p5 outside routed experts"), "{error}");
         }
     }
 
