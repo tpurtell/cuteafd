@@ -62,6 +62,19 @@ pub(crate) struct StagedUnit {
     pub(crate) output: CuteafdDeviceBuffer,
     pub(crate) input_dtype: ExpertV2Dtype,
     pub(crate) output_dtype: ExpertV2Dtype,
+    /// With a decoded plane: the first plane row this member's input addresses
+    /// name (the backend decodes its slice there before a merged launch).
+    pub(crate) plane_row: usize,
+}
+
+/// A backend plane the row-address table names instead of the staged slices:
+/// a merged program that reads another row format (FITQ: BF16 rows decoded from
+/// each member's staged FP8 K32 rows, #659). Members take consecutive rows in
+/// staging order; a lone member still runs its own slice.
+#[derive(Clone, Copy)]
+pub(crate) struct DecodedPlane {
+    pub(crate) plane: CuteafdDeviceBuffer,
+    pub(crate) row_bytes: usize,
 }
 
 /// One launch over staged members, in staging order.
@@ -102,6 +115,9 @@ pub(crate) struct WaveStaging<'a> {
     unit_rows: usize,
     /// Rows of the widest merged wave (the address/route table extent).
     rows: usize,
+    /// Rows one merged launch may hold (at most `rows`; a program bound).
+    merge_rows: usize,
+    decoded: Option<DecodedPlane>,
     /// Members below this many rows launch alone (the package's recipe bound).
     minimum_rows: usize,
     max_units: usize,
@@ -183,10 +199,23 @@ impl<'a> WaveStaging<'a> {
             library,
             copy_stream: Rc::new(LoadStream { library, raw: library.cuda_stream_create()? }),
             copied: (0..units).map(|_| device::Event::new(device)).collect::<Result<_>>()?,
-            plane, row_bytes, unit_rows, rows, minimum_rows: minimum_rows.max(1), max_units: max_units as usize, topk, descriptors,
+            plane, row_bytes, unit_rows, rows, merge_rows: rows, decoded: None,
+            minimum_rows: minimum_rows.max(1), max_units: max_units as usize, topk, descriptors,
             device: [table(rows * 8)?, table(rows * topk * 4)?, table(rows * topk * 4)?, table(rows * 8)?],
             staged: Vec::with_capacity(units), poisoned: false, staged_units: 0, flushes: 0, merged: 0, bypassed: 0,
         }))
+    }
+
+    /// Address merged members in `decoded` and cap a merged launch at
+    /// `merge_rows` rows (the program's own bound, at most the table extent).
+    pub(crate) fn decode_into(&mut self, decoded: Option<DecodedPlane>, merge_rows: usize) -> Result<()> {
+        ensure!(merge_rows > 0 && merge_rows <= self.rows, "merged-wave row bound exceeds the staged table extent");
+        if let Some(plane) = decoded {
+            ensure!(plane.row_bytes > 0 && plane.row_bytes % 16 == 0 && plane.plane.ptr as usize % 16 == 0
+                && plane.plane.bytes >= merge_rows * plane.row_bytes, "decoded wave plane is smaller than a merged wave");
+        }
+        (self.decoded, self.merge_rows) = (decoded, merge_rows);
+        Ok(())
     }
 
     /// Groups on one owner stream share one copy stream.
@@ -251,8 +280,8 @@ impl<'a> WaveStaging<'a> {
         // terminal for this owner. Retain all storage but never resubmit it.
         self.poisoned = true;
         let rows: usize = self.staged.iter().map(|unit| unit.identity.2 as usize).sum();
-        ensure!(rows <= self.rows && self.staged.len() <= self.max_units,
-            "staged wave exceeds admitted rows");
+        ensure!((self.staged.len() == 1 || rows <= self.merge_rows) && rows <= self.rows
+            && self.staged.len() <= self.max_units, "staged wave exceeds admitted rows");
         self.flushes += 1;
         tracing::debug!(target: "cuteafd::spark_coalesce", staged_units = self.staged_units,
             flushes = self.flushes, segments = self.staged.len(), rows, "Spark staged flush");
@@ -331,7 +360,8 @@ impl<'a> WaveStaging<'a> {
             self.flush(pending, routes, stream, launch)?;
         }
         let staged_rows: usize = self.staged.iter().map(|unit| unit.identity.2 as usize).sum();
-        if staged_rows + rows > self.rows { self.flush(pending, routes, stream, launch)?; }
+        if staged_rows + rows > self.merge_rows { self.flush(pending, routes, stream, launch)?; }
+        let plane_row = staged_rows_after(&self.staged);
         let output_stride = request.output_row_bytes()? as usize;
         let (input, output) = (arrival.input, arrival.output);
         ensure!((input.ptr as usize) % 16 == 0 && (output.ptr as usize) % 16 == 0,
@@ -343,7 +373,10 @@ impl<'a> WaveStaging<'a> {
         let resident = device_part(self.plane, slot * self.unit_rows * self.row_bytes, rows * stride)?;
         let bytes = self.descriptors[slot].bytes_mut();
         for row in 0..rows {
-            let input_address = (resident.ptr as usize).checked_add(row * stride).context("input row address overflow")?;
+            let input_address = match self.decoded {
+                Some(decoded) => (decoded.plane.ptr as usize).checked_add((plane_row + row) * decoded.row_bytes),
+                None => (resident.ptr as usize).checked_add(row * stride),
+            }.context("input row address overflow")?;
             let output_address = (output.ptr as usize).checked_add(row * output_stride)
                 .context("output row address overflow")?;
             bytes[row * 8..row * 8 + 8].copy_from_slice(&(input_address as u64).to_le_bytes());
@@ -353,7 +386,7 @@ impl<'a> WaveStaging<'a> {
         ensure!(pending.reserve()? == slot, "staged slot reservation changed");
         self.staged.push(StagedUnit { slot, layer: arrival.layer, source_address: input.ptr as usize,
             identity: (request.request_id(), request.layer(), request.rows(), arrival.executor_id),
-            input: resident, output, input_dtype, output_dtype });
+            input: resident, output, input_dtype, output_dtype, plane_row });
         let copy = self.copy_stream.raw;
         // SAFETY: the reserved unit retains its mapped source, device slice and
         // event. The copy is host-triggered now, with no wait on future compute.
@@ -366,7 +399,7 @@ impl<'a> WaveStaging<'a> {
         tracing::debug!(target: "cuteafd::spark_coalesce", staged_units = self.staged_units,
             staged = self.staged.len(), rows, slot, "Spark unit copied and staged");
         let staged_rows = staged_rows_after(&self.staged);
-        let full = self.staged.len() == self.copied.len().min(self.max_units) || staged_rows >= self.rows;
+        let full = self.staged.len() == self.copied.len().min(self.max_units) || staged_rows >= self.merge_rows;
         if singleton || full { self.flush(pending, routes, stream, launch)?; }
         Ok(true)
     }
@@ -417,9 +450,9 @@ mod tests {
         assert!(!stage.contains("stream_idle") && !stage.contains("stream_query"));
         assert!(stage.contains("if singleton {\n            tracing::debug!"));
         assert!(stage.contains("unit.layer != arrival.layer"));
-        assert!(stage.contains("if staged_rows + rows > self.rows { self.flush("));
+        assert!(stage.contains("if staged_rows + rows > self.merge_rows { self.flush("));
         assert!(stage.contains("self.staged.len() == self.copied.len().min(self.max_units)"));
-        assert!(stage.contains("staged_rows >= self.rows"));
+        assert!(stage.contains("staged_rows >= self.merge_rows"));
         assert!(stage.contains("if singleton || full { self.flush("));
     }
 
@@ -433,5 +466,21 @@ mod tests {
         assert!(flush.find("cuda_stream_wait_event").unwrap() < flush.find("launch(&wave)").unwrap());
         assert!(flush.contains("first_unit.input"));
         assert!(stage.contains("(resident.ptr as usize)"));
+    }
+
+    #[test]
+    fn a_decoded_plane_addresses_members_in_wave_order_and_lone_units_keep_their_slice() {
+        let source = include_str!("waves.rs");
+        let stage = source.split("    pub(crate) fn stage(").nth(1).unwrap().split("\nfn staged_rows_after").next().unwrap();
+        // Each member names consecutive decoded rows after the members staged before it
+        // (computed after any boundary flush), and records them for the backend's decode.
+        let plane_row = stage.find("let plane_row = staged_rows_after(&self.staged);").unwrap();
+        assert!(stage.find("if staged_rows + rows > self.merge_rows { self.flush(").unwrap() < plane_row);
+        assert!(stage.contains("Some(decoded) => (decoded.plane.ptr as usize).checked_add((plane_row + row) * decoded.row_bytes)"));
+        assert!(stage.contains("output_dtype, plane_row });"));
+        // A lone member still launches its own staged slice, never the plane.
+        let flush = source.split("    pub(crate) fn flush(").nth(1).unwrap().split("    pub(crate) fn stage(").next().unwrap();
+        assert!(flush.contains("input: if segmented { self.device[0].buffer } else { first_unit.input }"));
+        assert!(flush.contains("(self.staged.len() == 1 || rows <= self.merge_rows)"));
     }
 }

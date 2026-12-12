@@ -161,6 +161,7 @@ class PackageProfileTests(unittest.TestCase):
         pinned.require_routed_fitq = Mock()
         pinned.supports_routed_fitq_ws_a8 = Mock(return_value=True)
         pinned.supports_routed_fitq_ws_a8_shared_rotation = Mock(return_value=True)
+        pinned.supports_routed_fitq_segments = Mock(return_value=True)
         exporter = ModuleType('export_b12x_exl3_aot')
         torch = ModuleType('torch')
         compute = [12, 1 if role == 'spark' and not loopback else 0]
@@ -232,6 +233,9 @@ class PackageProfileTests(unittest.TestCase):
             if options.get('row_addresses'):
                 meta['row_addresses'] = True
                 meta.setdefault('input_format', 'bf16')
+                if options.get('activations') == 'a8':
+                    meta['fitq_ws_a8']['fc2_split_rows'] = 6144
+                    meta['segment_geometry'] = dict(fitq_a8=dict(rotation_row_bytes=width, rotation_per_token=True))
             if 'token_major_rotation' in options:
                 meta['token_major_rotation'] = options['token_major_rotation']
             if 'route_block' in options:
@@ -1804,6 +1808,47 @@ class PackageProfileTests(unittest.TestCase):
                     self.build_fixture(Path(root), 'spark', (4, 6), geometry='glmf', capacities=(1,),
                                        codebook='fitq', **options)
         self.assertTrue(package.even_world('glmf', 8) and not package.even_world('glmf', 6))
+
+    def test_glmf_fitq_spark_package_ships_bf16_merged_wave_programs_and_their_a8_twins(self):
+        # #659: every even Spark world gets m8192-segments (A16) and m8192-segments-a8,
+        # BF16 row-address input (the worker decodes FP8 K32 per member), the m2752
+        # prefill unit's route block, dynamic claims, and the m<c>-a8 sibling options.
+        even = ('tp2-width1024', 'tp4-width512')
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, calls, _ = self.build_fixture(
+                Path(root), 'spark', (4, 6), geometry='glmf', capacities=(1, 2752), codebook='fitq',
+                profiles=even, segments=True)
+            layouts = {v['directory'].split('/')[0] for v in manifest['variants']}
+            self.assertEqual({v['directory'].split('/')[1] for v in manifest['variants']},
+                             {'m1', 'm2752', 'm2752-a8', 'm8192-segments', 'm8192-segments-a8'})
+            merged = [v for v in manifest['variants'] if v.get('row_addresses')]
+            self.assertEqual({v['directory'] for v in merged},
+                             {f'{layout}/m8192-{kind}' for layout in layouts for kind in ('segments', 'segments-a8')})
+            self.assertTrue(all(v['input_format'] == 'bf16' and 'schedule' not in v and v['ws_dynamic_tiles']
+                                and v['route_block'] == 64 and v['codebook'] == 'fitq' for v in merged))
+            self.assertEqual({v['directory'].rsplit('-', 1)[-1] for v in merged if v.get('activations') == 'a8'},
+                             {'a8'})
+            seg = [c for c in calls if c.kwargs.get('row_addresses')]
+            self.assertFalse(any(c.kwargs.get('wire_input') or c.kwargs.get('ws_input_stages') for c in seg))
+            for call in seg:
+                if call.kwargs.get('activations') == 'a8':
+                    twin = next(c for c in seg if c.args[1] == call.args[1] and 'activations' not in c.kwargs)
+                    self.assertEqual(call.kwargs, {**twin.kwargs, 'activations': 'a8', 'shared_fc1_rotation': True})
+            self.assertEqual(package.verify(out)['codebook'], 'fitq')
+        for supported in (True, False):
+            pinned = SimpleNamespace(supports_routed_fitq_segments=lambda: supported)
+            with patch.object(package, '_pinned_sparkinfer_module', return_value=pinned):
+                self.assertIsNone(package.segment_export_options('glmf', 'coordinator', 2048, codebook='fitq'))
+                self.assertIsNone(package.fitq_segment_export_options('glmf', 1024, compact=True))
+                options = package.segment_export_options('glmf', 'spark', 1024, codebook='fitq')
+            if not supported:
+                self.assertIsNone(options, 'an older pin has no FITQ row-address programs')
+                continue
+            self.assertEqual({k: options[k] for k in ('row_addresses', 'warp_specialized', 'codebook', 'route_block',
+                                                      'ws_dynamic_tiles')},
+                             dict(row_addresses=True, warp_specialized=True, codebook='fitq', route_block=64,
+                                  ws_dynamic_tiles=True))
+            self.assertFalse({'wire_input', 'ws_input_stages', 'compact_weights'} & set(options))
 
     def test_hy4f_geometry_profiles_and_mul1_only_contract(self):
         self.assertEqual(package.GEOMETRIES['hy4f'], (1536, 1536, 512, 16))

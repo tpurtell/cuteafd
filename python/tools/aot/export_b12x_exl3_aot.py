@@ -162,21 +162,39 @@ def fitq_ws_a8_record(launch, buffers, layouts: dict) -> dict:
     # Recorded only when set, so every other A8 export stays byte-identical.
     if getattr(launch, "fitq_ws_a8_shared_rotation", False):
         record["shared_fc1_rotation"] = True
+    if launch.row_addresses:
+        # Merged waves (#659): above this many rows FC2 needs per-half route tables
+        # (two token-range passes); 0 means one FC2 pass at every row count.
+        record["fc2_split_rows"] = int(launch.fitq_ws_a8_fc2_split_rows)
     return record
 
 
-def segment_buffer_layouts(geometry: dict) -> tuple[dict, list[dict], int]:
-    """Describe the live arena using the fork's authoritative region formula."""
+def segment_buffer_layouts(geometry: dict, launch=None) -> tuple[dict, list[dict], int]:
+    """Describe the live arena using the fork's authoritative region formula.
+
+    A FITQ WS A8 program (``launch`` given) takes the fork's A8 regions: INT8
+    rotation rows and their metadata, packed INT8 activations, the fixed-point
+    accumulator workspace, and its own ``fc2`` region (the FC2 token-range route
+    tables), in that same arena order with ``fc2`` last.
+    """
     from b12x.moe._shared.kernels.w4a16.host import exl3_ws_segment_scratch_regions
 
-    sizes = exl3_ws_segment_scratch_regions(**geometry)
     rows, routes = geometry['rows'], geometry['rows'] * geometry['topk']
     shapes = {'rotation_gate': [routes, geometry['hidden']],
               'fc1': [routes, 2 * geometry['intermediate']],
               'activated': [routes, geometry['intermediate']], 'output': [rows]}
+    if launch is None:
+        sizes = exl3_ws_segment_scratch_regions(**geometry)
+    else:
+        from b12x.moe._shared.kernels.w4a16.mixed_trellis import mixed_trellis_segment_scratch_regions
+
+        sizes = mixed_trellis_segment_scratch_regions(launch, rows=rows, sms=geometry['sms'])
+        stride = (geometry['intermediate'] + geometry['intermediate'] // 16 + 15) & ~15
+        shapes = {'rotation_gate': [sizes['rotation_gate'] // 2], 'fc1': [sizes['fc1'] // 2],
+                  'fc2': [sizes['fc2'] // 2], 'activated': [routes, stride // 2], 'output': [rows]}
     layouts, regions, offset = {}, [], 0
     for name, size in sizes.items():
-        dtype, element = (('torch.float16', 2) if name in ('rotation_gate', 'fc1', 'activated')
+        dtype, element = (('torch.float16', 2) if name in ('rotation_gate', 'fc1', 'activated', 'fc2')
                           else ('torch.int64', 8) if name == 'output'
                           else ('torch.float32', 4) if name.endswith('scratch')
                           else ('torch.int32', 4))
@@ -187,7 +205,8 @@ def segment_buffer_layouts(geometry: dict) -> tuple[dict, list[dict], int]:
                              zero_on_create=name == 'workspace')
         offset += aligned
     for name in ('rotation_up', 'fc2'):
-        layouts[name] = dict(layouts['rotation_gate'], allocation='rotation_gate')
+        if name not in sizes:
+            layouts[name] = dict(layouts['rotation_gate'], allocation='rotation_gate')
     layouts['input'] = dict(shape=[rows], dtype='torch.int64', bytes=8 * rows,
                             allocation='input', arena=False, external=True, zero_on_create=False)
     return layouts, regions, offset
@@ -317,9 +336,13 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     # resident per-expert weights (no compact, wire-input or row-address form).
     if codebook == "fitq":
         _pinned_sparkinfer.require_routed_fitq()
-        if sorted(bits) != [4, 6] or compact_weights or wire_input or row_addresses:
+        if sorted(bits) != [4, 6] or compact_weights or wire_input:
             raise ValueError("FITQ routed experts export K4/K6 tiers over resident "
-                             "BF16-input weights (no compact, wire-input or row-address form)")
+                             "BF16-input weights (no compact or wire-input form)")
+        # Merged waves (#659): the worker decodes each member's FP8 K32 rows to BF16
+        # with its singleton decoder, so the row-address program reads BF16 rows.
+        if row_addresses:
+            _pinned_sparkinfer.require_routed_fitq_segments()
     if row_addresses and (not warp_specialized or capacity != 8192
                           or output_dtype != 'bf16' or routing == 'direct'):
         raise ValueError('row addresses require warp-specialized packed capacity 8192 and BF16 output')
@@ -498,10 +521,18 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     segment_geometry = dict(rows=capacity, maximum=capacity, hidden=hidden,
                             intermediate=intermediate, topk=topk, experts=experts,
                             block=block_m, max_m_blocks=route_blocks, sms=workspace_sms)
+    fitq_a8_segments = row_addresses and activations == "a8"
     if row_addresses:
-        layouts, segment_regions, segment_bytes = segment_buffer_layouts(segment_geometry)
+        layouts, segment_regions, segment_bytes = segment_buffer_layouts(
+            segment_geometry, launch if fitq_a8_segments else None)
     else:
         layouts = collect_buffer_layouts(buffers, fc2_dtype=fc2_dtype)
+    if fitq_a8_segments:
+        # The scratch contract of the arena at its compiled maximum (meta tensors).
+        from b12x.moe._shared.kernels.w4a16.mixed_trellis import make_mixed_trellis_segment_buffers
+
+        buffers = make_mixed_trellis_segment_buffers(
+            launch, rows=capacity, device=torch.device("meta"), sms=workspace_sms)
     # The mixed executor's Python buffers cover exact live-capacity routes,
     # while the precompiled route packer rounds token capacity to its bucket.
     # Its initialization kernels write that entire bucket, including padding.
@@ -529,6 +560,21 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         "trellis_lut": {"file": "trellis_lut.bin", "bytes": len(lut_bytes),
             "sha256": hashlib.sha256(lut_bytes).hexdigest()},
         "native_execution_verified": False}
+    if fitq_a8_segments:
+        # Live-row extents of the A8 regions (core Exl3SegmentGeometry::regions):
+        # rotation rows are per token under the shared or broadcast SUH, else per
+        # route; the metadata is 1/16 of the rotation bytes; workspace and fc2 fix.
+        contract = buffers.ws_a8_contract
+        rotation_rows = capacity if launch.broadcast_suh else capacity * topk
+        if contract.fc1_rot_bytes % rotation_rows or contract.fc1_rot_bytes // 16 != contract.fc1_meta_bytes:
+            raise ValueError("FITQ WS A8 segment rotation extents are not per-row")
+        segment_geometry['fitq_a8'] = {
+            'rotation_row_bytes': contract.fc1_rot_bytes // rotation_rows,
+            'rotation_per_token': bool(launch.broadcast_suh),
+            'activated_stride_bytes': int(contract.activated_stride_bytes),
+            'workspace_words': int(contract.workspace_words),
+            'fc2_bytes': next(r['bytes'] for r in segment_regions if r['name'] == 'fc2'),
+        }
     if row_addresses:
         manifest.update(row_addresses=True, input_format='e4m3_k32' if wire_input else 'bf16',
                         segment_geometry={**segment_geometry, 'workspace_sms': workspace_sms},

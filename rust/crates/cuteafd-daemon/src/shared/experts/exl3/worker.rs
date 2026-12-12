@@ -195,8 +195,15 @@ fn launch_exl3_wave<'a>(executions: &mut [Exl3Execution<'a>], segments: &mut Opt
     unsafe {
         if let Some(timing) = worker_timing { timing.record(0, stream)?; }
         if wave.segmented {
-            segments.as_mut().context("EXL3 merged wave without its row-addressed program")?
-                .launch_layer_segments(wave.layer, [wave.input, wave.ids, wave.weights], wave.output, wave.rows, stream)?;
+            let program = segments.as_mut().context("EXL3 merged wave without its row-addressed program")?;
+            if program.decoded_plane().is_some() {
+                // FITQ (#659): each member's FP8 K32 rows decode to the BF16 rows its
+                // singleton launch reads, at the plane rows its addresses name.
+                for member in wave.members {
+                    program.decode_member(member.input, member.plane_row, member.identity.2 as usize, stream)?;
+                }
+            }
+            program.launch_layer_segments(wave.layer, [wave.input, wave.ids, wave.weights], wave.output, wave.rows, stream)?;
         } else {
             let required = row_policy.required_capacity(wave.rows);
             let index = reduction.execution_index(wave.rows, required, executions.iter().map(|e| e.capacity()))?;
@@ -449,7 +456,7 @@ impl<'a> Exl3Worker<'a> {
             pending: super::super::execution::timing::PendingUnits::new(library, 1)?,
             partial: None,
             reply_fused: (epilogue == Exl3Epilogue::Sum && !cuteafd_core::expert_geometry().fp32_combined_reply()).then(|| super::super::reply::Exl3Reply::load(library)).transpose()?,
-            segments_directory: Self::segments_directory_for_input(directory, epilogue, input_format),
+            segments_directory: Self::segments_directory_for_input(directory, epilogue, input_format, exports.prefill),
             weights,
             waves: None,
             segments: None,
@@ -509,18 +516,23 @@ impl<'a> Exl3Worker<'a> {
     }
 
     /// The layout's row-addressed merged-wave program, when its package ships
-    /// one (the weighted-sum epilogue only; partial replies never merge).
-    pub(crate) fn segments_directory(directory: &Path, epilogue: Exl3Epilogue) -> Option<std::path::PathBuf> {
+    /// one (the weighted-sum epilogue only; partial replies never merge). A
+    /// FITQ_PREFILL=int8 worker merges through the A8 twin `m8192-segments-a8`
+    /// (#659), so merged members run the activations of their singleton exports.
+    pub(crate) fn segments_directory(directory: &Path, epilogue: Exl3Epilogue, prefill: super::execution::Exl3Prefill)
+        -> Option<std::path::PathBuf> {
+        let rows = cuteafd_core::spark_executions::SEGMENT_MAX_ROWS;
         (epilogue == Exl3Epilogue::Sum)
-            .then(|| directory.join(format!("m{}-segments", cuteafd_core::spark_executions::SEGMENT_MAX_ROWS)))
+            .then(|| directory.join(if prefill.a8(rows) { format!("m{rows}-segments-a8") } else { format!("m{rows}-segments") }))
             .filter(|path| path.join("v41_exl3.json").is_file())
     }
 
     pub(crate) fn segments_directory_for_input(directory: &Path, epilogue: Exl3Epilogue,
-        format: Exl3InputFormat) -> Option<std::path::PathBuf> {
-        // Current row-addressed segment exports consume FP8 K32 wire rows.
+        format: Exl3InputFormat, prefill: super::execution::Exl3Prefill) -> Option<std::path::PathBuf> {
+        // Merged waves stage FP8 K32 wire rows: MCG/MUL1 programs read them in the
+        // core, FITQ programs read BF16 rows the worker decodes per member.
         // BF16 units use their own ordinary scalar-row package, never requantize.
-        if format == Exl3InputFormat::Bf16 { None } else { Self::segments_directory(directory, epilogue) }
+        if format == Exl3InputFormat::Bf16 { None } else { Self::segments_directory(directory, epilogue, prefill) }
     }
 
     /// Device bytes a prefill owner's merged waves add (planner and worker
@@ -530,12 +542,14 @@ impl<'a> Exl3Worker<'a> {
     pub(crate) fn wave_bytes(segments: Option<&Path>, extent: cuteafd_core::OwnerExtent) -> Result<usize> {
         let (Some(directory), Some(rows), Some(staged)) = (segments, extent.segment_rows(), extent.staged_rows())
             else { return Ok(0) };
-        let geometry = Exl3Execution::segment_geometry(directory)?;
-        let arena = geometry.layout(rows).context("EXL3 merged rows exceed the segments program")?.1;
+        let (geometry, bf16_rows) = Exl3Execution::segment_program(directory)?;
+        let arena = geometry.named_layout(rows).context("EXL3 merged rows exceed the segments program")?.1;
         let tables = super::super::execution::waves::WaveStaging::table_bytes(extent, Self::topk())
             .context("EXL3 wave table overflow")?;
+        // A FITQ program's BF16 plane holds the decoded members of the widest wave.
+        let decoded = if bf16_rows { rows as usize * Self::wire_row_bytes(Exl3InputFormat::Bf16) } else { 0 };
         Ok(usize::try_from(arena + cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES)?
-            + staged as usize * Self::wire_row_bytes(Exl3InputFormat::Fp8K32) + tables)
+            + staged as usize * Self::wire_row_bytes(Exl3InputFormat::Fp8K32) + tables + decoded)
     }
 
     /// Allocate a prefill owner's merged-wave program and staging (after
@@ -562,6 +576,13 @@ impl<'a> Exl3Worker<'a> {
             crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/staged_units"))?;
         // EXL3 has no recipe floor: any prefill unit may join a wave.
         self.waves = super::super::execution::waves::WaveStaging::new(self.library, extent, plane.buffer, row, 1)?;
+        if let (Some(waves), Some(segments)) = (&mut self.waves, &self.segments) {
+            // FITQ (#659): members' addresses name their decoded BF16 rows, and an A8
+            // wave stays within its single FC2 pass.
+            let decoded = segments.decoded_plane().map(|plane| super::super::execution::waves::DecodedPlane {
+                plane, row_bytes: Self::wire_row_bytes(Exl3InputFormat::Bf16) });
+            waves.decode_into(decoded, segments.merged_rows().min(waves.rows()))?;
+        }
         self.staged_plane = Some(plane);
         self.timing_units = std::collections::VecDeque::with_capacity(extent.buffered_units as usize);
         Ok(())

@@ -178,6 +178,23 @@ pub struct Exl3SegmentGeometry {
     pub max_m_blocks: u32,
     /// The export's workspace SM capacity (never the running device's).
     pub workspace_sms: u32,
+    /// A FITQ WS A8 program's own regions (#659); absent for every A16 program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitq_a8: Option<FitqA8SegmentExtents>,
+}
+
+/// The FITQ WS A8 merged-wave arena (fork `mixed_trellis_segment_scratch_regions`),
+/// as the exporter records it: INT8 rotation rows (one per token under the shared
+/// or broadcast SUH, else one per route) and their 1/16 metadata, packed INT8
+/// activations per route, the fixed-point accumulator workspace, and an `fc2`
+/// region of FC2 token-range route tables appended after the shared twelve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FitqA8SegmentExtents {
+    pub rotation_row_bytes: u64,
+    pub rotation_per_token: bool,
+    pub activated_stride_bytes: u64,
+    pub workspace_words: u64,
+    pub fc2_bytes: u64,
 }
 
 /// Region names of an EXL3 WS segment arena, in arena order.
@@ -207,7 +224,47 @@ impl Exl3SegmentGeometry {
         let bound = routes + u64::from(experts) * u64::from(BLOCK - 1);
         let slots = if routes < u64::from(experts) { (routes * u64::from(BLOCK)).min(bound) } else { bound };
         Self { maximum: SEGMENT_MAX_ROWS, hidden, intermediate: width, topk, experts, block: BLOCK,
-            max_m_blocks: u32::try_from(slots.div_ceil(u64::from(BLOCK))).unwrap_or(u32::MAX), workspace_sms: 48 }
+            max_m_blocks: u32::try_from(slots.div_ceil(u64::from(BLOCK))).unwrap_or(u32::MAX), workspace_sms: 48,
+            fitq_a8: None }
+    }
+
+    /// The shared Spark policy fields, without a codebook's own regions.
+    pub fn base(self) -> Self { Self { fitq_a8: None, ..self } }
+
+    /// Every region's name and byte size at `rows` live rows, in arena order:
+    /// the shared twelve ([`Self::regions`]), with a FITQ WS A8 program's
+    /// rotation, metadata, activation and workspace extents and its `fc2`
+    /// tables last. `None` on an invalid extent.
+    pub fn named_regions(self, rows: u32) -> Option<Vec<(&'static str, u64)>> {
+        let mut regions: Vec<(&'static str, u64)> = EXL3_SEGMENT_REGIONS.into_iter().zip(self.shared_regions(rows)?).collect();
+        let Some(a8) = self.fitq_a8 else { return Some(regions) };
+        if a8.activated_stride_bytes == 0 || a8.workspace_words == 0 || a8.rotation_row_bytes % 16 != 0 {
+            return None;
+        }
+        let routes = u64::from(rows) * u64::from(self.topk);
+        let rotation = if a8.rotation_per_token { u64::from(rows) } else { routes }.checked_mul(a8.rotation_row_bytes)?;
+        for (name, bytes) in regions.iter_mut() {
+            match *name {
+                "rotation_gate" => *bytes = rotation.max(16),
+                "fc1" => *bytes = (rotation / 16).max(16),
+                "activated" => *bytes = routes.checked_mul(a8.activated_stride_bytes)?,
+                "workspace" => *bytes = a8.workspace_words.checked_mul(4)?,
+                _ => {}
+            }
+        }
+        regions.push(("fc2", a8.fc2_bytes.max(16)));
+        Some(regions)
+    }
+
+    /// Each named region's offset and bytes, and the arena total, at `rows`.
+    pub fn named_layout(self, rows: u32) -> Option<(Vec<(&'static str, u64, u64)>, u64)> {
+        let mut at = 0u64;
+        let regions = self.named_regions(rows)?.into_iter().map(|(name, bytes)| {
+            let offset = at;
+            at = at.checked_add(bytes.div_ceil(256) * 256)?;
+            Some((name, offset, bytes))
+        }).collect::<Option<Vec<_>>>()?;
+        Some((regions, at))
     }
 
     /// Byte sizes of every region at `rows` live rows, in arena order (fork
@@ -215,7 +272,14 @@ impl Exl3SegmentGeometry {
     /// The route tables (block-expert ids, packed route indices) keep the
     /// compiled maximum: the route-pack program compiled at the maximum
     /// validates and initializes its whole bucket. `None` on an invalid extent.
+    /// The shared formula only: `None` for a FITQ WS A8 program, whose arena
+    /// is [`Self::named_regions`].
     pub fn regions(self, rows: u32) -> Option<[u64; 12]> {
+        if self.fitq_a8.is_some() { return None; }
+        self.shared_regions(rows)
+    }
+
+    fn shared_regions(self, rows: u32) -> Option<[u64; 12]> {
         if rows == 0 || rows > self.maximum || self.maximum > SEGMENT_MAX_ROWS
             || [self.hidden, self.intermediate, self.topk, self.experts, self.workspace_sms].contains(&0)
             || !matches!(self.block, 16 | 32 | 64) { return None; }
@@ -403,6 +467,41 @@ mod tests {
     const LADDER: [u32; 9] = crate::EXL3_CAPACITIES;
 
     #[test]
+    fn fitq_a8_segment_arena_matches_the_recorded_export_and_shrinks_with_live_rows() {
+        // GLM Flash TP2 width 1024 `m8192-segments-a8` (SM121 CPU export of the #657
+        // winner, shared FC1 rotation): the fork's regions and their 256-byte offsets.
+        let a8 = FitqA8SegmentExtents { rotation_row_bytes: 4096, rotation_per_token: true,
+            activated_stride_bytes: 1088, workspace_words: 4_202_880, fc2_bytes: 414_720 };
+        let geometry = Exl3SegmentGeometry { fitq_a8: Some(a8), ..Exl3SegmentGeometry::for_spark(4096, 1024, 8, 288) };
+        assert_eq!(geometry.base(), Exl3SegmentGeometry::for_spark(4096, 1024, 8, 288));
+        let (regions, total) = geometry.named_layout(8192).unwrap();
+        let recorded = [("block_expert_ids", 5232, 0), ("packed_route_indices", 334_720, 5376),
+            ("packed_route_count", 4, 340_224), ("expert_offsets", 1156, 340_480), ("expert_counts", 1152, 341_760),
+            ("rotation_gate", 33_554_432, 343_040), ("fc1", 2_097_152, 33_897_472), ("activated", 71_303_168, 35_994_624),
+            ("output", 65_536, 107_297_792), ("fc1_scratch", 4, 107_363_328), ("fc2_scratch", 4, 107_363_584),
+            ("workspace", 16_811_520, 107_363_840), ("fc2", 414_720, 124_175_360)];
+        assert_eq!(regions.iter().map(|&(name, offset, bytes)| (name, bytes, offset)).collect::<Vec<_>>(), recorded);
+        assert_eq!(total, 124_590_080);
+        // The shared formula refuses an A8 program instead of sizing the wrong arena.
+        assert_eq!((geometry.regions(8192), geometry.layout(8192)), (None, None));
+        // Two 2752-row units: rotation rows per token, activations per route, the
+        // accumulator workspace and FC2 tables fixed.
+        let live = geometry.named_regions(5504).unwrap().into_iter().collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!((live["rotation_gate"], live["fc1"], live["activated"], live["output"], live["workspace"], live["fc2"]),
+            (5504 * 4096, 5504 * 256, 5504 * 8 * 1088, 5504 * 8, 16_811_520, 414_720));
+        assert!(geometry.named_layout(5504).unwrap().1 < total);
+        // Per-route rotation rows and a program without prerotation.
+        let routed = Exl3SegmentGeometry { fitq_a8: Some(FitqA8SegmentExtents { rotation_per_token: false, ..a8 }), ..geometry };
+        assert_eq!(routed.named_regions(10).unwrap()[5], ("rotation_gate", 80 * 4096));
+        let inline = Exl3SegmentGeometry { fitq_a8: Some(FitqA8SegmentExtents { rotation_row_bytes: 0, ..a8 }), ..geometry };
+        assert_eq!(&inline.named_regions(10).unwrap()[5..7], &[("rotation_gate", 16), ("fc1", 16)]);
+        assert!(geometry.named_layout(8193).is_none());
+        // A16 programs keep the shared formula under the named layout.
+        let a16 = Exl3SegmentGeometry::for_spark(4096, 1024, 8, 288);
+        assert_eq!(a16.named_layout(5504).unwrap().1, a16.layout(5504).unwrap().1);
+    }
+
+    #[test]
     fn segmented_allocation_uses_live_sum_and_keeps_decode_unchanged() {
         let plan = SparkExecutions::admit(&[64], 4096, 2752, 3, &LADDER).unwrap();
         let owners = plan.owners().collect::<Vec<_>>();
@@ -426,7 +525,7 @@ mod tests {
         // fork's `exl3_ws_segment_scratch_bytes` (sparkinfer #342) at each size,
         // and the exported compiled-maximum arena (8192 rows).
         let glm = Exl3SegmentGeometry { maximum: 8192, hidden: 6144, intermediate: 512, topk: 8,
-            experts: 256, block: 64, max_m_blocks: 1276, workspace_sms: 48 };
+            experts: 256, block: 64, max_m_blocks: 1276, workspace_sms: 48, fitq_a8: None };
         for (rows, bytes) in [(2048, 252_010_496), (2752, 338_523_648), (4096, 503_685_120),
             (5504, 676_711_424), (8192, 1_007_034_368)] {
             assert_eq!(glm.layout(rows).unwrap().1, bytes, "rows {rows}");

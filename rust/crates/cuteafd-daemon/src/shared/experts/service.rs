@@ -1465,7 +1465,7 @@ mod tests {
             set_model(&mut config, 1024, false, 1);
             config.model_admission.as_mut().unwrap().executions = kimi_k3::spark_executions(3, 1024)?;
             let directory = package.join(format!("tp6-rank{rank}"));
-            let segments = Exl3Worker::segments_directory(&directory, Exl3Epilogue::Sum);
+            let segments = Exl3Worker::segments_directory(&directory, Exl3Epilogue::Sum, Default::default());
             let workspace = spark_execution_workspace(&config, |capacity, _, rows, extent| {
                 let waves = Exl3Worker::wave_bytes(segments.as_deref(), extent)?;
                 let descriptors = if waves > 0 { crate::shared::experts::execution::waves::WaveStaging::pinned_bytes(extent) } else { 0 };

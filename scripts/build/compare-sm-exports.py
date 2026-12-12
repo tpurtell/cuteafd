@@ -948,6 +948,12 @@ def _export_exl3(extra, output, compute=None):
                 recorded_construction(export, output / profile / f'm{package.SEGMENT_MAX_ROWS}-segments',
                                       width, experts, package.SEGMENT_MAX_ROWS, bits, 'auto', topk,
                                       'bf16', compile_only=True, **options)
+                # The FITQ merged-wave A8 twin (#659); a baseline that predates it has no selector.
+                twin = getattr(package, 'fitq_segment_a8_options', None)
+                if codebook == 'fitq' and twin is not None and (a8_options := twin(options)) is not None:
+                    recorded_construction(export, output / profile / f'm{package.SEGMENT_MAX_ROWS}-segments-a8',
+                                          width, experts, package.SEGMENT_MAX_ROWS, bits, 'auto', topk,
+                                          'bf16', compile_only=True, **a8_options)
 
 
 def export_exl3_routes(extra, output):

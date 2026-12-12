@@ -367,24 +367,28 @@ impl Manifest {
     /// at the compiled maximum to equal the shared formula exactly (a drifted
     /// formula or export refuses to load).
     fn segment_geometry(&self) -> Result<cuteafd_core::spark_executions::Exl3SegmentGeometry> {
-        use cuteafd_core::spark_executions::EXL3_SEGMENT_REGIONS;
         ensure!(self.trellis_lut.bytes as u64 == cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES,
             "EXL3 segment trellis LUT extent mismatch");
-        ensure!(self.row_addresses && !self.direct && self.wire_input()? && self.output_dtype == "bf16",
-            "EXL3 segment program must be row-addressed FP8 K32 input with BF16 output");
+        // MCG/MUL1 cores read the FP8 K32 wire rows; FITQ has no wire loader, so its
+        // merged waves read BF16 rows decoded per member by the singleton decoder (#659).
+        let fitq = self.codebook()? == cuteafd_loader::Exl3Codebook::Fitq;
+        ensure!(self.row_addresses && !self.direct && self.wire_input()? != fitq && self.output_dtype == "bf16",
+            "EXL3 segment program must be row-addressed with BF16 output, reading FP8 K32 rows (MCG/MUL1) or BF16 rows (FITQ)");
         let geometry = self.segment_geometry.context("EXL3 segment program lacks its geometry")?;
-        ensure!(geometry == cuteafd_core::spark_executions::Exl3SegmentGeometry::for_spark(
+        let a8 = self.activations.as_deref() == Some("a8");
+        ensure!(geometry.fitq_a8.is_some() == a8 && (!a8 || fitq),
+            "EXL3 segment geometry's FITQ WS A8 regions disagree with its activations");
+        ensure!(geometry.base() == cuteafd_core::spark_executions::Exl3SegmentGeometry::for_spark(
             geometry.hidden, geometry.intermediate, geometry.topk, geometry.experts),
             "EXL3 segment program differs from the planner's Spark segment policy");
         ensure!(geometry.maximum as usize == self.capacity && geometry.hidden as usize == self.hidden
             && geometry.intermediate as usize == self.intermediate && geometry.topk as usize == self.top_k
             && geometry.experts as usize == self.experts && geometry.block as usize == self.route_block
             && geometry.workspace_sms as usize == self.sms, "EXL3 segment geometry disagrees with its program");
-        let regions = geometry.regions(geometry.maximum).context("invalid EXL3 segment geometry")?;
-        let (offsets, _) = geometry.layout(geometry.maximum).context("invalid EXL3 segment geometry")?;
-        ensure!(self.segment_scratch_regions.len() == EXL3_SEGMENT_REGIONS.len()
-            && self.segment_scratch_regions.iter().zip(EXL3_SEGMENT_REGIONS).zip(regions.iter().zip(offsets))
-                .all(|((recorded, name), (&bytes, offset))| recorded.name == name
+        let (regions, _) = geometry.named_layout(geometry.maximum).context("invalid EXL3 segment geometry")?;
+        ensure!(self.segment_scratch_regions.len() == regions.len()
+            && self.segment_scratch_regions.iter().zip(&regions)
+                .all(|(recorded, &(name, offset, bytes))| recorded.name == name
                     && recorded.bytes == bytes && recorded.offset == offset),
             "EXL3 segment arena differs from the shared formula; re-export or update core");
         Ok(geometry)
@@ -464,7 +468,7 @@ impl Manifest {
             (None | Some("a16"), None) => Ok(None),
             (Some("a8"), Some(contract)) => {
                 ensure!(self.codebook()? == cuteafd_loader::Exl3Codebook::Fitq && !self.direct
-                    && !self.row_addresses && !self.wire_input()? && self.bits.len() == 2
+                    && self.row_addresses == contract.fc2_split_rows.is_some() && !self.wire_input()? && self.bits.len() == 2
                     && self.bits.iter().all(|bits| matches!(bits, 4 | 6))
                     && matches!(self.output_dtype.as_str(), "fp32" | "bf16"),
                     "FITQ WS A8 export must be a packed-route BF16-input FITQ T4/T6 program with FP32 or BF16 sums");
@@ -756,6 +760,8 @@ struct Table {
     pointers: Vec<*mut c_void>,
     scalars: Vec<i32>,
     live: usize,
+    /// A merged-wave A8 program's FC2 pass rows (every live row).
+    fc2_rows: Option<usize>,
     inputs: Vec<(usize, usize)>,
 }
 impl Table {
@@ -770,7 +776,7 @@ impl Table {
             let dynamic = match name.as_str() {
                 "rotation_input_ptr" => Some(0),
                 "raw_topk_ids" | "route_expert_ids_ptr" => Some(1),
-                "topk_weights_ptr" => Some(2),
+                "topk_weights_ptr" | "tail_topk_weights_ptr" => Some(2),
                 _ => None,
             };
             if let Some(slot) = dynamic {
@@ -800,10 +806,12 @@ impl Table {
             .iter()
             .position(|s| s == "active_m")
             .context("missing EXL3 live bound")?;
+        let fc2_rows = object.scalar_slots.iter().position(|s| s == "fc2_rows");
         Ok(Self {
             pointers: table,
             scalars,
             live,
+            fc2_rows,
             inputs,
         })
     }
@@ -812,6 +820,7 @@ impl Table {
             self.pointers[index] = inputs[slot].ptr;
         }
         self.scalars[self.live] = rows as i32;
+        if let Some(index) = self.fc2_rows { self.scalars[index] = rows as i32; }
     }
 }
 
@@ -970,8 +979,8 @@ impl<'a> Exl3Modules<'a> {
 enum Scratch<'a> {
     /// Per-execution allocations, or the lane's shared capacity arena.
     Owned(Option<Rc<Exl3Workspace<'a>>>),
-    /// One live-row arena of a row-addressed program (region name → offset).
-    Segment { arena: DeviceAllocation<'a>, regions: BTreeMap<String, usize>, rows: usize },
+    /// One live-row arena of a row-addressed program (region name → offset, live bytes).
+    Segment { arena: DeviceAllocation<'a>, regions: BTreeMap<String, (usize, usize)>, rows: usize },
 }
 
 pub(crate) struct Exl3Execution<'a> {
@@ -998,6 +1007,8 @@ pub(crate) struct Exl3Execution<'a> {
     group_rows: usize,
     topk: usize,
     library: &'a NativeLibrary,
+    /// A merged-wave FITQ WS A8 program's FC2 single-pass bound (`fc2_split_rows`).
+    merged_rows_cap: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1024,8 +1035,16 @@ impl<'a> Exl3Execution<'a> {
     /// A segments program's verified arena geometry, read from its manifest
     /// without loading code (planner and worker admission).
     pub(crate) fn segment_geometry(directory: &Path) -> Result<cuteafd_core::spark_executions::Exl3SegmentGeometry> {
+        Ok(Self::segment_program(directory)?.0)
+    }
+
+    /// [`Self::segment_geometry`], and whether the program reads BF16 rows (FITQ),
+    /// which an FP8 K32 worker decodes per member into a plane of the wave's rows.
+    pub(crate) fn segment_program(directory: &Path)
+        -> Result<(cuteafd_core::spark_executions::Exl3SegmentGeometry, bool)> {
         let meta: Manifest = serde_json::from_slice(&super::read_export_manifest_bytes(directory, None)?)?;
-        meta.segment_geometry()
+        meta.fitq_ws_a8()?;
+        Ok((meta.segment_geometry()?, !meta.wire_input()?))
     }
 
     pub(crate) fn validate_artifact(directory: &Path) -> Result<()> {
@@ -1115,11 +1134,11 @@ impl<'a> Exl3Execution<'a> {
     pub(crate) unsafe fn with_segment_arena(library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>,
         modules: Exl3Modules<'a>, rows: usize) -> Result<Self> {
         let geometry = modules.owner.meta.segment_geometry()?;
-        let (offsets, bytes) = geometry.layout(u32::try_from(rows)?).context("EXL3 segment rows exceed the program")?;
+        let (layout, bytes) = geometry.named_layout(u32::try_from(rows)?).context("EXL3 segment rows exceed the program")?;
         let arena = DeviceAllocation::new(library, usize::try_from(bytes)?, Tag::workspace("experts/exl3-segment-arena"))?;
         ensure!(arena.buffer.ptr as usize % 256 == 0, "EXL3 segment arena must be 256-byte aligned");
-        let regions = cuteafd_core::spark_executions::EXL3_SEGMENT_REGIONS.iter().zip(offsets)
-            .map(|(name, offset)| Ok(((*name).to_owned(), usize::try_from(offset)?)))
+        let regions = layout.into_iter()
+            .map(|(name, offset, bytes)| Ok((name.to_owned(), (usize::try_from(offset)?, usize::try_from(bytes)?))))
             .collect::<Result<BTreeMap<_, _>>>()?;
         // SAFETY: forwarded caller contract; the arena outlives every binding.
         unsafe { Self::bind(library, weights, modules, Exl3Epilogue::Sum,
@@ -1154,8 +1173,9 @@ impl<'a> Exl3Execution<'a> {
         // returns to zero: one private zero-on-create allocation per execution
         // (never a shared or segment arena), driven by the token-sum epilogue.
         let fitq_ws_a8 = meta.fitq_ws_a8()?.cloned();
-        ensure!(fitq_ws_a8.is_none() || (epilogue == Exl3Epilogue::Sum && matches!(scratch, Scratch::Owned(_))),
-            "FITQ WS A8 exports bind only an owned token-sum execution");
+        // A merged-wave A8 program's workspace is its own zeroed arena region.
+        ensure!(fitq_ws_a8.is_none() || epilogue == Exl3Epilogue::Sum,
+            "FITQ WS A8 exports bind only a token-sum execution");
         let device = library.cuda_get_device()?;
         for weight in weights.iter() {
             meta.validate_residency(&weight.layout, cuteafd_core::expert_geometry())?;
@@ -1174,18 +1194,11 @@ impl<'a> Exl3Execution<'a> {
             Scratch::Segment { arena, regions, rows } => (None, Some((arena, regions, rows))),
         };
         if let Some((arena, regions, rows)) = &segment {
-            let routes = rows * meta.top_k;
             for (name, spec) in &meta.buffers {
                 if name != &spec.allocation || name == "input" { continue; }
-                let offset = *regions.get(name).with_context(|| format!("EXL3 segment buffer {name} has no region"))?;
-                // Live-row extents: route-scaled planes shrink with admitted rows.
-                let bytes = match name.as_str() {
-                    "rotation_gate" => routes * meta.hidden * 2,
-                    "fc1" => routes * meta.intermediate * 4,
-                    "activated" => routes * meta.intermediate * 2,
-                    "output" => rows * 8,
-                    _ => spec.bytes,
-                };
+                // Live-row extents: row- and route-scaled planes shrink with admitted rows.
+                let (offset, bytes) = *regions.get(name).with_context(|| format!("EXL3 segment buffer {name} has no region"))?;
+                ensure!(bytes <= spec.bytes, "EXL3 segment region {name} exceeds its compiled extent");
                 ensure!(offset + bytes <= arena.buffer.bytes, "EXL3 segment region exceeds the arena");
                 let buffer = CuteafdDeviceBuffer { ptr: arena.buffer.ptr.cast::<u8>().wrapping_add(offset).cast(), bytes,
                     ..arena.buffer };
@@ -1196,6 +1209,17 @@ impl<'a> Exl3Execution<'a> {
                 if name == &spec.allocation || name == "input" { continue; }
                 let owner = *pointers.get(&spec.allocation).context("missing EXL3 segment alias owner")?;
                 pointers.insert(name.clone(), owner);
+            }
+            if fitq_ws_a8.is_some() {
+                // One FC2 pass over the merged route tables: the token-range split's
+                // half-wave tables are never used below `fc2_split_rows` (#659).
+                for (target, source) in [("fc2_routes_ptr", "packed_route_indices"), ("fc2_blocks_ptr", "block_expert_ids"),
+                    ("fc2_count_ptr", "packed_route_count"), ("tail_routes_ptr", "packed_route_indices"),
+                    ("tail_blocks_ptr", "block_expert_ids"), ("tail_count_ptr", "packed_route_count"),
+                    ("tail_activated_ptr", "activated"), ("tail_output_ptr", "output")] {
+                    let buffer = *pointers.get(source).with_context(|| format!("missing FITQ segment buffer {source}"))?;
+                    pointers.insert(target.into(), buffer);
+                }
             }
         }
         // Never resize to the current device's SM count: compiled grid barriers
@@ -1297,6 +1321,8 @@ impl<'a> Exl3Execution<'a> {
                 ),
             ]);
             if let Some(shift) = accum_shift { values.insert("accum_shift".into(), shift); }
+            // A merged-wave A8 program's one FC2 pass covers every live row.
+            values.insert("fc2_rows".into(), 1);
             for (tier, counts) in weight.layout.projection_counts.iter().enumerate() {
                 // validate_residency matched the export's codebook to this residency's.
                 for (field, source) in tier_weight_sources(weight.layout.codebook, tier) {
@@ -1379,18 +1405,22 @@ impl<'a> Exl3Execution<'a> {
                 route_bytes[index + 1] = buffer.bytes as u64;
             }
         }
+        // A FITQ merged wave's BF16 plane holds every member's decoded rows at the
+        // admitted merged rows (#659); a singleton decodes at its own capacity.
+        let decoded_rows = segment.as_ref().map_or(meta.capacity, |(_, _, rows)| *rows);
         let wire = if modules.owner.wire.is_some() {
-            Some(DeviceAllocation::new(library, meta.capacity * meta.hidden * 2, Tag::workspace("experts/exl3-wire"))?)
+            Some(DeviceAllocation::new(library, decoded_rows * meta.hidden * 2, Tag::workspace("experts/exl3-wire"))?)
         } else { None };
+        let merged_rows_cap = fitq_ws_a8.as_ref().and_then(|contract| contract.fc2_split_rows)
+            .filter(|&rows| rows > 0).map(|rows| rows as usize);
         if let Some((arena, _, rows)) = segment {
-            ensure!(wire.is_none(), "EXL3 segment programs read wire rows in the core");
             storage.push(arena);
             return Ok(Self {
                 wire, wire_rows: true, _storage: storage, _shared_workspace: None, _weights: weights, layers,
                 route_pointers, route_bytes, output_element_bytes: info.output_element_bytes,
                 fc2_dtype,
                 output: pointers.get("output").copied(), device, hidden: meta.hidden, capacity: rows,
-                group_rows, topk: meta.top_k, modules, library, row_addresses: true,
+                group_rows, topk: meta.top_k, modules, library, row_addresses: true, merged_rows_cap,
             });
         }
         Ok(Self {
@@ -1413,6 +1443,7 @@ impl<'a> Exl3Execution<'a> {
             topk: meta.top_k,
             modules,
             library,
+            merged_rows_cap: None,
         })
     }
 
@@ -1438,6 +1469,39 @@ impl<'a> Exl3Execution<'a> {
     /// decode pass (one read of each row), rather than in the core.
     pub(crate) fn decodes_wire_rows(&self) -> bool {
         self.wire.is_some()
+    }
+
+    /// A FITQ merged-wave program's BF16 plane (#659): its row-address table
+    /// points here, at each member's rows in wave order, and
+    /// `decode_member` fills it from the members' staged FP8 K32 rows.
+    pub(crate) fn decoded_plane(&self) -> Option<CuteafdDeviceBuffer> {
+        self.wire.as_ref().filter(|_| self.row_addresses).map(|plane| plane.buffer)
+    }
+
+    /// Rows a merged wave of this program may hold (the FITQ WS A8 single FC2
+    /// pass bound, else the admitted arena).
+    pub(crate) fn merged_rows(&self) -> usize {
+        self.merged_rows_cap.map_or(self.capacity, |cap| cap.min(self.capacity))
+    }
+
+    /// Decode one member's staged FP8 K32 rows into the decoded plane, starting
+    /// at wave row `first`, with the decoder its singleton launch uses.
+    ///
+    /// # Safety
+    /// `input` holds `rows` wire rows that stay live until this work on
+    /// `stream` completes; `stream` orders it before the merged launch.
+    pub(crate) unsafe fn decode_member(&self, input: CuteafdDeviceBuffer, first: usize, rows: usize,
+        stream: *mut c_void) -> Result<()> {
+        let plane = self.decoded_plane().context("EXL3 merged wave has no BF16 decode plane")?;
+        let decoder = self.modules.owner.wire.as_ref().context("missing retained EXL3 wire decoder")?;
+        let row = self.hidden * 2;
+        ensure!(rows > 0 && first + rows <= self.capacity && input.bytes >= rows * (self.hidden + self.hidden / 32),
+            "EXL3 merged member exceeds the decode plane or its staged rows");
+        let output = CuteafdDeviceBuffer { ptr: plane.ptr.cast::<u8>().wrapping_add(first * row).cast(),
+            bytes: rows * row, ..plane };
+        // SAFETY: forwarded caller contract; the plane slice is this member's alone.
+        unsafe { decoder.decode(CuteafdDeviceBuffer { bytes: rows * (self.hidden + self.hidden / 32), ..input },
+            output, rows, stream) }
     }
 
     /// Privately allocated payload; shared arenas are counted once by their planner.
@@ -1562,6 +1626,8 @@ impl<'a> Exl3Execution<'a> {
         outputs: CuteafdDeviceBuffer, rows: usize, stream: *mut c_void) -> Result<()> {
         ensure!(self.row_addresses, "EXL3 merged waves need a row-addressed program");
         ensure!(rows > 0 && rows <= self.capacity, "EXL3 merged rows exceed the admitted arena");
+        ensure!(self.merged_rows_cap.is_none_or(|cap| rows <= cap),
+            "FITQ WS A8 merged rows exceed the single FC2 pass bound (fc2_split_rows)");
         ensure!(self.library.cuda_get_device()? == self.device, "EXL3 execution on wrong device");
         for (buffer, bytes) in inputs.iter().zip([rows * 8, rows * self.topk * 4, rows * self.topk * 4]) {
             ensure!(!buffer.ptr.is_null() && buffer.ptr as usize % 8 == 0 && buffer.bytes >= bytes
@@ -1638,6 +1704,74 @@ mod shared_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GLM Flash TP2 FITQ merged-wave program (#659), as the CPU export of the
+    /// pinned fork records it: BF16 row-address input, and for A8 the fork's own
+    /// arena regions and the single-pass FC2 bound.
+    fn fitq_segment_manifest(a8: bool) -> serde_json::Value {
+        use cuteafd_core::spark_executions::{Exl3SegmentGeometry, FitqA8SegmentExtents};
+        let mut geometry = Exl3SegmentGeometry::for_spark(4096, 1024, 8, 288);
+        if a8 {
+            geometry.fitq_a8 = Some(FitqA8SegmentExtents { rotation_row_bytes: 4096, rotation_per_token: true,
+                activated_stride_bytes: 1088, workspace_words: 4_202_880, fc2_bytes: 414_720 });
+        }
+        let (layout, _) = geometry.named_layout(geometry.maximum).unwrap();
+        let regions: Vec<_> = layout.iter().map(|&(name, offset, bytes)|
+            serde_json::json!({"name": name, "offset": offset, "bytes": bytes})).collect();
+        let mut manifest = serde_json::json!({
+            "schema": "cuteafd.v41-exl3-aot.v1", "output_dtype": "bf16", "sparkinfer_revision": "test",
+            "hidden": 4096, "intermediate": 1024, "experts": 288, "capacity": 8192, "top_k": 8, "bits": [4, 6],
+            "codebook": "fitq", "swiglu_limit": null, "direct": false, "route_block": 64, "sms": 48,
+            "blocks_per_sm": 1, "objects": [], "row_addresses": true, "input_format": "bf16",
+            "buffers": {"workspace": {"bytes": layout[11].2, "dtype": "torch.int32", "allocation": "workspace",
+                "zero_on_create": true}},
+            "segment_geometry": geometry, "segment_scratch_regions": regions,
+            "trellis_lut": {"file": "trellis_lut.bin", "bytes": Exl3SegmentGeometry::LUT_BYTES, "sha256": "test"}});
+        if a8 {
+            manifest["activations"] = "a8".into();
+            manifest["fitq_ws_a8"] = serde_json::json!({"abi_version": super::super::fitq_ws_a8::ABI_VERSION,
+                "schedule": "fused", "accum_bits": 32, "workspace_words": 4_202_880, "tok_exp_off": 16_778_752,
+                "in_kernel_finalize": true, "activated_stride_bytes": 1088,
+                "sum_input": {"buffer": "fc2", "offset_bytes": 0}, "zero_initialized": true,
+                "exclusive_owner": true, "prefill_only": true, "shared_fc1_rotation": true, "fc2_split_rows": 6144});
+        }
+        manifest
+    }
+
+    #[test]
+    fn fitq_segment_programs_read_bf16_rows_and_carry_their_a8_arena() -> Result<()> {
+        let parse = |value: serde_json::Value| serde_json::from_value::<Manifest>(value);
+        for a8 in [false, true] {
+            let manifest = parse(fitq_segment_manifest(a8))?;
+            let geometry = manifest.segment_geometry()?;
+            assert_eq!(geometry.fitq_a8.is_some(), a8);
+            assert!(!manifest.wire_input()?, "FITQ merged waves read decoded BF16 rows");
+            let contract = manifest.fitq_ws_a8()?;
+            assert_eq!(contract.and_then(|contract| contract.fc2_split_rows), a8.then_some(6144));
+        }
+        // FITQ has no wire loader; MCG/MUL1 merged programs still read wire rows.
+        let mut wire = fitq_segment_manifest(false);
+        wire["input_format"] = "e4m3_k32".into();
+        assert!(parse(wire)?.segment_geometry().unwrap_err().to_string().contains("BF16 rows (FITQ)"));
+        let mut mcg = fitq_segment_manifest(false);
+        mcg["codebook"] = serde_json::Value::Null;
+        assert!(parse(mcg)?.segment_geometry().is_err(), "an MCG program must read FP8 K32 rows");
+        // The A8 regions travel with A8 activations only, and must equal the core formula.
+        let mut a16_regions = fitq_segment_manifest(true);
+        a16_regions.as_object_mut().unwrap().remove("activations");
+        a16_regions.as_object_mut().unwrap().remove("fitq_ws_a8");
+        assert!(parse(a16_regions)?.segment_geometry().unwrap_err().to_string().contains("disagree with its activations"));
+        let mut drifted = fitq_segment_manifest(true);
+        drifted["segment_scratch_regions"][12]["bytes"] = 16.into();
+        assert!(parse(drifted)?.segment_geometry().unwrap_err().to_string().contains("shared formula"));
+        let mut unbounded = fitq_segment_manifest(true);
+        unbounded["fitq_ws_a8"].as_object_mut().unwrap().remove("fc2_split_rows");
+        assert!(parse(unbounded)?.fitq_ws_a8().is_err(), "a row-address A8 contract records its FC2 pass bound");
+        let mut singleton = fitq_segment_manifest(true);
+        singleton["row_addresses"] = false.into();
+        assert!(parse(singleton)?.fitq_ws_a8().is_err(), "only a row-address A8 contract records an FC2 pass bound");
+        Ok(())
+    }
 
     #[test]
     fn serial_workspace_refuses_different_stream_or_device_with_typed_error() {

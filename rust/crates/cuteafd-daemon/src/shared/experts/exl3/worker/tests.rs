@@ -171,6 +171,32 @@ fn gb10_schedule_runs_the_glm_flash_decode_exports_and_refuses_mislabels() -> Re
     Ok(())
 }
 
+/// A FITQ worker merges through the merged-wave twin of its prefill activations (#659):
+/// `m8192-segments-a8` under FITQ_PREFILL=int8, `m8192-segments` under exact, and
+/// none when the package lacks it or the ingress is BF16.
+#[test]
+fn fitq_merged_waves_take_the_segments_twin_of_the_prefill_activations() -> Result<()> {
+    use super::super::execution::{Exl3InputFormat, Exl3Prefill};
+    let package = tempfile::tempdir()?;
+    let root = package.path().join("tp2-rank0");
+    let sum = Exl3Epilogue::Sum;
+    assert_eq!(Exl3Worker::segments_directory(&root, sum, Exl3Prefill::A8), None);
+    for name in ["m8192-segments", "m8192-segments-a8"] {
+        std::fs::create_dir_all(root.join(name))?;
+        std::fs::write(root.join(name).join("v41_exl3.json"), "{}")?;
+    }
+    assert_eq!(Exl3Worker::segments_directory(&root, sum, Exl3Prefill::A8), Some(root.join("m8192-segments-a8")));
+    assert_eq!(Exl3Worker::segments_directory(&root, sum, Exl3Prefill::A16), Some(root.join("m8192-segments")));
+    assert_eq!(Exl3Worker::segments_directory_for_input(&root, sum, Exl3InputFormat::Fp8K32, Exl3Prefill::A8),
+        Some(root.join("m8192-segments-a8")));
+    assert_eq!(Exl3Worker::segments_directory_for_input(&root, sum, Exl3InputFormat::Bf16, Exl3Prefill::A8), None);
+    assert_eq!(Exl3Worker::segments_directory(&root, Exl3Epilogue::PartialReplies, Exl3Prefill::A8), None);
+    std::fs::remove_file(root.join("m8192-segments-a8/v41_exl3.json"))?;
+    assert_eq!(Exl3Worker::segments_directory(&root, sum, Exl3Prefill::A8), None,
+        "an int8 worker never merges through the A16 program");
+    Ok(())
+}
+
 /// `--fitq-prefill int8` (#587): a FITQ worker runs the `m<capacity>-a8` FITQ WS A8
 /// siblings of its prefill capacities and the default (or gb10) decode exports, and
 /// refuses a missing or mislabeled sibling before any weight read.
@@ -380,7 +406,7 @@ fn merged_exl3_waves_publish_one_timing_span() {
 /// and flushed as one wave must write every member's reply byte-identical to
 /// that unit run alone through the same worker. One Spark.
 #[test]
-#[ignore = "requires an SM121 Spark, CUTEAFD_NATIVE_LIB, CUTEAFD_EXL3_SNAPSHOT, CUTEAFD_EXL3_LAYOUT (a Spark package layout directory with m8192-segments), CUTEAFD_EXL3_WORLD and CUTEAFD_EXL3_LAYER"]
+#[ignore = "requires an SM121 Spark, CUTEAFD_NATIVE_LIB, CUTEAFD_EXL3_SNAPSHOT, CUTEAFD_EXL3_LAYOUT (a Spark package layout directory with m8192-segments), CUTEAFD_EXL3_WORLD and CUTEAFD_EXL3_LAYER; CUTEAFD_EXL3_PREFILL=a8 runs a FITQ checkpoint's m<c>-a8 and m8192-segments-a8 exports"]
 fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     use crate::shared::experts::layer::ExpertLayer;
     use cuteafd_transport::{expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request,
@@ -399,8 +425,15 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     let rank: usize = std::env::var("CUTEAFD_EXL3_RANK").unwrap_or_else(|_| "0".into()).parse()?;
     let unit: u32 = std::env::var("CUTEAFD_EXL3_UNIT").unwrap_or_else(|_| "2752".into()).parse()?;
     ensure!(rank < world && matches!(unit, 2752 | 4096), "invalid wave test rank or unit");
-    ensure!(Exl3Worker::segments_directory(&directory, Exl3Epilogue::Sum).is_some(),
-        "layout {} ships no m8192-segments program", directory.display());
+    // FITQ (#659): A16 or the FITQ_PREFILL=int8 A8 exports, merged through BF16 rows
+    // decoded per member from the same FP8 K32 frames.
+    let exports = Exl3Exports { prefill: match std::env::var("CUTEAFD_EXL3_PREFILL").as_deref() {
+        Ok("a8") => super::super::execution::Exl3Prefill::A8,
+        Ok("a16") | Err(_) => super::super::execution::Exl3Prefill::A16,
+        Ok(other) => anyhow::bail!("CUTEAFD_EXL3_PREFILL must be a8 or a16, got {other}"),
+    }, ..Exl3Exports::default() };
+    ensure!(Exl3Worker::segments_directory(&directory, Exl3Epilogue::Sum, exports.prefill).is_some(),
+        "layout {} ships no {:?} m8192-segments program", directory.display(), exports.prefill);
     let weights = Rc::new(vec![Exl3Weights::load(&library, &catalog,
         ExpertLayer::BackboneExl3Tp { layer, rank, world }, usize::MAX)?]);
     // Expert timing on (as the expert-timing card profile runs it): a merged
@@ -413,7 +446,7 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     let extent = cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill,
         capacity: unit, compiled: unit, staging_rows: unit, buffered_units: 3 };
     let mut worker = Exl3Worker::new(&library, weights, &directory, unit, usize::MAX,
-        Exl3Exports::default(), Exl3Epilogue::Sum)?;
+        exports, Exl3Epilogue::Sum)?;
     worker.defer(3, unit as usize, cuteafd_core::ExecutionOwner::Prefill)?;
     if worker.weights[0].layout.unit_map.is_some() {
         let program = worker.segments_directory.take();

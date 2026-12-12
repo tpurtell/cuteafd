@@ -188,6 +188,20 @@ def require_routed_fitq_ws_a8_shared_rotation(source: Path = SOURCE, revision: s
         )
 
 
+def supports_routed_fitq_segments(source: Path = SOURCE) -> bool:
+    """True when the verified SparkInfer tree compiles row-address (merged-wave) FITQ WS
+    programs: A16 and the fused A8 in every FC1 rotation mode (#657 winner, #659)."""
+    mixed = source / "b12x" / "moe" / "_shared" / "kernels" / "w4a16" / "mixed_trellis.py"
+    return mixed.is_file() and "fitq_ws_a8_fc2_split_rows: int" in mixed.read_text(encoding="utf-8")
+
+
+def require_routed_fitq_segments(source: Path = SOURCE, revision: str = REVISION) -> None:
+    if not supports_routed_fitq_segments(source):
+        raise ValueError(
+            f"EXL3 FITQ merged-wave (row-address) programs require a newer SparkInfer pin (current revision {revision})"
+        )
+
+
 def require_routed_fitq(source: Path = SOURCE, revision: str = REVISION) -> None:
     if not supports_routed_fitq(source):
         raise ValueError(

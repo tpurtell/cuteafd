@@ -947,7 +947,7 @@ pub(super) fn load_exl3<'a>(
 
         let epilogue = Exl3Epilogue::for_catalog(catalog);
         let input_format = Exl3Worker::input_format(config.model_admission.as_ref())?;
-        let segments = Exl3Worker::segments_directory_for_input(&exl3_directory, epilogue, input_format);
+        let segments = Exl3Worker::segments_directory_for_input(&exl3_directory, epilogue, input_format, exports.prefill);
         spark_execution_workspace(config, |capacity, _, staging_rows, extent| {
             let device = Exl3Worker::plan_for_input(&exl3_directory, capacity, exports, epilogue, input_format)
                 .context("EXL3 checkpoint requires matching native AOT artifacts; set --exl3-aot-dir for a custom export")?;

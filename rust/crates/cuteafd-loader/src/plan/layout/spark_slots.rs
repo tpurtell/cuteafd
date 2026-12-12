@@ -212,7 +212,8 @@ pub(crate) fn catalog_owner_bytes(catalog: &crate::OfficialV41Catalog, family: &
         let segment_width = working.selected_ranks().contains(&rank)
             .then(|| exl3_segment_width(geometry, working.spark_ranks))
             .flatten();
-        return exl3_owner_bytes(family, geometry, extent, segment_width);
+        let fitq = catalog.exl3().is_some_and(|exl3| exl3.codebook() == crate::Exl3Codebook::Fitq);
+        return exl3_owner_bytes_for(family, geometry, extent, segment_width, fitq);
     }
     anyhow::ensure!(!working.spark_layers.is_empty(), "EXL3 worker has no retained layers");
     let package_family = match family {
@@ -322,6 +323,14 @@ pub(crate) fn nvfp4_owner_bytes_for(family: &str, geometry: cuteafd_core::Expert
 /// Packed routes stage per queued unit.
 pub(crate) fn exl3_owner_bytes(family: &str, geometry: cuteafd_core::ExpertGeometry, extent: cuteafd_core::OwnerExtent,
     segment_width: Option<u32>) -> anyhow::Result<cuteafd_core::OwnerBytes> {
+    exl3_owner_bytes_for(family, geometry, extent, segment_width, false)
+}
+
+/// [`exl3_owner_bytes`] for a checkpoint whose merged waves read BF16 rows decoded
+/// from the staged FP8 K32 rows (FITQ, #659): the decode plane of the widest wave.
+pub(crate) fn exl3_owner_bytes_for(family: &str, geometry: cuteafd_core::ExpertGeometry,
+    extent: cuteafd_core::OwnerExtent, segment_width: Option<u32>, decoded_rows: bool)
+    -> anyhow::Result<cuteafd_core::OwnerBytes> {
     const DECODE_SET: u64 = 51 * (1 << 20);
     const DECODE_SET_128: u64 = 76 * (1 << 20);
     let hidden = u64::from(geometry.hidden);
@@ -342,7 +351,7 @@ pub(crate) fn exl3_owner_bytes(family: &str, geometry: cuteafd_core::ExpertGeome
     let mut bytes = cuteafd_core::OwnerBytes { scratch, io: u64::from(extent.capacity) * row,
         pinned_staging: u64::from(extent.staging_rows) * topk * 8 };
     if let Some(width) = segment_width {
-        let waves = exl3_wave_bytes(geometry, width, extent).context("EXL3 merged-wave extent overflow")?;
+        let waves = exl3_wave_bytes_for(geometry, width, extent, decoded_rows).context("EXL3 merged-wave extent overflow")?;
         bytes.io += waves.0;
         bytes.pinned_staging += waves.1;
     }
@@ -374,13 +383,22 @@ pub(crate) fn exl3_segment_width(geometry: cuteafd_core::ExpertGeometry, world: 
 /// slice, the address and route tables.
 pub(crate) fn exl3_wave_bytes(geometry: cuteafd_core::ExpertGeometry, width: u32,
     extent: cuteafd_core::OwnerExtent) -> Option<(u64, u64)> {
+    exl3_wave_bytes_for(geometry, width, extent, false)
+}
+
+/// [`exl3_wave_bytes`], plus a FITQ program's BF16 plane of the widest wave
+/// (`Exl3Worker::wave_bytes`: FITQ merged waves read rows decoded per member).
+/// The shared A16 arena is charged for both FITQ programs; the A8 arena is smaller.
+pub(crate) fn exl3_wave_bytes_for(geometry: cuteafd_core::ExpertGeometry, width: u32,
+    extent: cuteafd_core::OwnerExtent, decoded_rows: bool) -> Option<(u64, u64)> {
     let (Some(rows), Some(staged)) = (extent.segment_rows(), extent.staged_rows()) else { return Some((0, 0)) };
     let segment = cuteafd_core::spark_executions::Exl3SegmentGeometry::for_spark(geometry.hidden, width,
         geometry.topk, geometry.experts);
     let arena = segment.layout(rows)?.1 + cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES;
     let hidden = u64::from(geometry.hidden);
     let tables = u64::from(rows) * (16 + 8 * u64::from(geometry.topk));
-    Some((arena + u64::from(staged) * (hidden + hidden / 32) + tables, u64::from(extent.staging_rows) * 16))
+    let decoded = if decoded_rows { u64::from(rows) * hidden * 2 } else { 0 };
+    Some((arena + u64::from(staged) * (hidden + hidden / 32) + tables + decoded, u64::from(extent.staging_rows) * 16))
 }
 
 /// Muse retains the widest installed TP slice of this world, never a refused
@@ -527,6 +545,7 @@ pub(crate) fn owner_bytes(input: &super::super::PlanInput, working: &SparkWorkin
         _ => None,
     };
     let family = family.to_owned();
+    let fitq = catalog.exl3().is_some_and(|exl3| exl3.codebook() == crate::Exl3Codebook::Fitq);
     Ok(move |extent| {
         if let Some(artifacts) = &artifacts {
             return mxfp4_owner_bytes(geometry, artifacts, coded, extent);
@@ -535,7 +554,7 @@ pub(crate) fn owner_bytes(input: &super::super::PlanInput, working: &SparkWorkin
             (Some((geometry, formats)), SparkBackend::Fp8) => fp8_owner_bytes(&family, *geometry, formats, extent),
             (_, SparkBackend::Exl3(_)) if family == "muse_spark" => muse_owner_bytes(world, extent),
             (_, SparkBackend::Exl3(_)) if family == "mistral_large4" => ml4_owner_bytes(world, extent),
-            (_, SparkBackend::Exl3(_)) => exl3_owner_bytes(&family, geometry, extent, segment_width),
+            (_, SparkBackend::Exl3(_)) => exl3_owner_bytes_for(&family, geometry, extent, segment_width, fitq),
             (_, SparkBackend::Pmul1xF16K1p5) =>
                 crate::families::kimi_k3::spark::pmul_owner_bytes(extent, unit_limit.context("missing PMUL1x Spark unit limit")?),
             (_, SparkBackend::Exlr8) => Ok(legacy_owner_bytes(&family, geometry, extent)),
