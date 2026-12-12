@@ -558,6 +558,22 @@ def test_glmf_documents_lazy_exact_rows_and_working_set_reserve():
     assert "twice the largest measured single-capture growth" in text
 
 
+def launcher_list(name: str) -> list[str]:
+    """A family list array of scripts/lib/family-keys.sh, in order."""
+    result = run_bash(f'printf "%s\\n" "${{{name}[@]}}"')
+    assert result.returncode == 0, result.stderr
+    return result.stdout.split()
+
+
+def matrix_cells(key: str) -> dict[str, str]:
+    """The family x key table's raw cells for one key, by column."""
+    for section, header, rows in tables(DOC.read_text().splitlines()):
+        if section == "Family support: launch keys" and header == ["Key", *COLUMNS]:
+            row = next(row for row in rows if row[0] == f"`{key}`")
+            return dict(zip(COLUMNS, row[1:]))
+    raise AssertionError("no family x key table")
+
+
 def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
     assert all("DECODE_GRAPH_BUCKETS" not in lever["keys"] for lever in LEVERS)
     assert DEFAULTS["DECODE_GRAPH_BUCKETS"] == "auto"
@@ -566,10 +582,24 @@ def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
         assert "DECODE_GRAPH_BUCKETS" in family_keys(family), family
     assert "`DECODE_GRAPH_BUCKETS=off`" in DOC.read_text()
 
-    # Qualified families (GLM Flash #299, MiniMax #321, DeepSeek V4 #317, V4.1 #383,
-    # GLM 5.3 / ML4 #315, Step-5 #319, MiMo V2.6 Pro #312, Qwen4 #313, Kimi K3 / K3.1 #316, ERNIE Flash #314):
-    # unset/auto resolve buckets on in serve; explicit values pass the launcher.
-    qualified_families = ("glm5_flash", "minimax_m3", "deepseek_v4", "deepseek_v41", "glm5", "step5", "mimo_v2", "qwen4", "qwen4_moe", "kimi_k3", "ernie55_flash")
+    # The launcher's lists are the source: qualified families resolve unset/auto to
+    # buckets in serve, wired ones capture them on explicit `on`, the rest stay exact-row.
+    qualified_families = launcher_list("DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES")
+    wired_families = launcher_list("DECODE_GRAPH_BUCKET_WIRED_FAMILIES")
+    assert qualified_families and wired_families and not set(qualified_families) & set(wired_families)
+    known = set(FAMILIES.values()) | {"qwen4_moe"}
+    assert set(qualified_families) | set(wired_families) <= known
+    unqualified_families = sorted(known - set(qualified_families) - set(wired_families))
+    assert unqualified_families
+
+    # The matrix row shows each column family's status (legend above the table).
+    status = {family: "✓" for family in qualified_families} | {family: "✓ (wired)" for family in wired_families}
+    assert matrix_cells("DECODE_GRAPH_BUCKETS") == {
+        column: status.get(family, "✓ (exact rows)") for column, family in FAMILIES.items()}
+    text = DOC.read_text()
+    for legend in ("a plain `✓` marks a family qualified", "`✓ (wired)`", "`✓ (exact rows)`"):
+        assert legend in " ".join(text.split()), legend
+
     for qualified_family in qualified_families:
         qualified = run_bash(f"family_supports_decode_graph_buckets {qualified_family}")
         assert qualified.returncode == 0, (qualified_family, qualified.stderr)
@@ -578,9 +608,7 @@ def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
             ok = run_bash(f'release_check_decode_graph_buckets {qualified_family} on "{value}"')
             assert ok.returncode == 0, (qualified_family, value, ok.stderr)
         assert run_bash(f"release_check_decode_graph_buckets {qualified_family} off on").returncode == 2
-    assert run_bash("family_wires_decode_graph_buckets muse_spark").returncode != 0
     # Ergo and LFM3 let the Rust planner and daemon resolve the launch profile.
-    wired_families = ("ergo", "lfm3")
     for wired_family in wired_families:
         assert run_bash(f"family_supports_decode_graph_buckets {wired_family}").returncode != 0
         assert run_bash(f"family_wires_decode_graph_buckets {wired_family}").returncode == 0
@@ -588,7 +616,7 @@ def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
             wired = run_bash(f'release_check_decode_graph_buckets {wired_family} on "{value}"')
             assert wired.returncode == 0, (wired_family, value, wired.stderr)
         assert run_bash(f"release_check_decode_graph_buckets {wired_family} off on").returncode == 2
-    for family in ("hy4", "muse_spark"):
+    for family in unqualified_families:
         unqualified = run_bash(f"family_supports_decode_graph_buckets {family}")
         assert unqualified.returncode != 0, family
         assert run_bash(f"family_wires_decode_graph_buckets {family}").returncode != 0, family

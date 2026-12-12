@@ -430,6 +430,62 @@ fn resolve_with_env(
     Ok(Some(ResolvedFamily { argv: ["cuteafd", command].into_iter().map(String::from).chain(args.args).collect(), view }))
 }
 
+/// `--decode-graph-buckets` (`DECODE_GRAPH_BUCKETS`, #300) on every family serve command.
+/// A serve command that declares it resolves it itself: the qualified families and the
+/// wired ones under qualification. Every other family still accepts it through
+/// [`command`], where `auto` and `off` keep its exact-row decode graphs and
+/// [`refuse_unresolved_decode_graph_buckets`] refuses `on`.
+const DECODE_GRAPH_BUCKETS: &str = "decode_graph_buckets";
+
+fn resolves_decode_graph_buckets(serve: &clap::Command) -> bool {
+    serve.get_arguments().any(|arg| arg.get_id() == DECODE_GRAPH_BUCKETS)
+}
+
+/// The families whose serve command resolves `--decode-graph-buckets`, in [`FAMILIES`] order.
+pub(crate) fn decode_graph_bucket_families() -> &'static [&'static str] {
+    static RESOLVED: OnceLock<Vec<&'static str>> = OnceLock::new();
+    RESOLVED.get_or_init(|| {
+        let cli = crate::cli::Cli::command();
+        FAMILIES.iter()
+            .filter(|(_, serve, _)| cli.find_subcommand(serve).is_some_and(resolves_decode_graph_buckets))
+            .map(|(id, ..)| *id)
+            .collect()
+    })
+}
+
+/// The command-line definition `cuteafd` parses: [`crate::cli::Cli`] with the shared
+/// `--decode-graph-buckets` added to each family serve command that does not resolve it.
+pub(crate) fn command() -> clap::Command {
+    use crate::shared::decode_graph::DecodeGraphBuckets;
+    FAMILIES.iter().fold(crate::cli::Cli::command(), |cli, &(_, serve, _)| cli.mut_subcommand(serve, |sub| {
+        if resolves_decode_graph_buckets(&sub) {
+            return sub;
+        }
+        sub.arg(clap::Arg::new(DECODE_GRAPH_BUCKETS)
+            .long("decode-graph-buckets")
+            .value_parser(clap::builder::EnumValueParser::<DecodeGraphBuckets>::new())
+            .default_value("auto")
+            .help("Zero-waste decode-graph buckets: not yet qualified for this family, so auto and off \
+                keep exact-row graphs and on is refused"))
+    }))
+}
+
+/// Refuses `--decode-graph-buckets on` on a family serve command that does not resolve it,
+/// whether reached directly or through `cuteafd serve`.
+pub(crate) fn refuse_unresolved_decode_graph_buckets(matches: &clap::ArgMatches) -> Result<()> {
+    use crate::shared::decode_graph::DecodeGraphBuckets;
+    let Some((name, sub)) = matches.subcommand() else { return Ok(()) };
+    let Some(&(family, ..)) = FAMILIES.iter().find(|(_, serve, _)| *serve == name) else { return Ok(()) };
+    let resolved = decode_graph_bucket_families();
+    if resolved.contains(&family)
+        || sub.try_get_one::<DecodeGraphBuckets>(DECODE_GRAPH_BUCKETS).ok().flatten() != Some(&DecodeGraphBuckets::On)
+    {
+        return Ok(());
+    }
+    bail!("--decode-graph-buckets on is not yet qualified for {family}: its serve keeps exact-row decode graphs \
+        (families that resolve it: {}); use auto or off", resolved.join(", "))
+}
+
 #[cfg(test)]
 fn argv(kind: Kind, args: FamilyArgs) -> Result<Option<Vec<String>>> {
     resolve_with_env(kind, args, None, None).map(|result| result.map(|resolved| resolved.argv))
@@ -519,17 +575,77 @@ mod tests {
         let forwarded = crate::cli::Cli::try_parse_from(argv).unwrap();
         assert_eq!(forwarded.memory.gpu_memory_cap, Some(32 << 30));
         for (_, serve, _) in FAMILIES {
-            let mut argv = vec!["cuteafd", *serve, "--snapshot", "/m", "--native-lib", "/lib.so",
-                "--gpu-memory-cap", "32GiB"];
-            if matches!(*serve, "serve-native" | "serve-mimo" | "serve-glm" | "serve-dsv4") {
-                argv.extend(["--peers", "127.0.0.1:9,127.0.0.1:10"]);
-            }
-            if matches!(*serve, "serve-step5" | "serve-muse") {
-                argv.extend(["--peers", "127.0.0.1:1,127.0.0.1:2,127.0.0.1:3,127.0.0.1:4"]);
-            }
+            let mut argv = serve_argv(serve);
+            argv.extend(["--gpu-memory-cap", "32GiB"]);
             let cli = crate::cli::Cli::try_parse_from(argv).unwrap();
             assert_eq!(cli.memory.gpu_memory_cap, Some(32 << 30), "{serve}");
         }
+    }
+
+    /// An argv every family serve command parses: snapshot, library and the peers it requires.
+    fn serve_argv(serve: &'static str) -> Vec<&'static str> {
+        let mut argv = vec!["cuteafd", serve, "--snapshot", "/m", "--native-lib", "/lib.so"];
+        if matches!(serve, "serve-native" | "serve-mimo" | "serve-glm" | "serve-dsv4") {
+            argv.extend(["--peers", "127.0.0.1:9,127.0.0.1:10"]);
+        }
+        if matches!(serve, "serve-step5" | "serve-muse") {
+            argv.extend(["--peers", "127.0.0.1:1,127.0.0.1:2,127.0.0.1:3,127.0.0.1:4"]);
+        }
+        argv
+    }
+
+    #[test]
+    fn serve_refuses_decode_graph_buckets_on_where_the_family_does_not_resolve_it() {
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        let resolved = decode_graph_bucket_families();
+        let unresolved: Vec<_> = FAMILIES.iter().map(|(id, ..)| *id).filter(|id| !resolved.contains(id)).collect();
+        assert!(!unresolved.is_empty() && unresolved.len() < FAMILIES.len(), "{unresolved:?}");
+        for &(family, serve, _) in FAMILIES {
+            let unset = command().try_get_matches_from(serve_argv(serve)).unwrap();
+            assert_eq!(unset.subcommand().unwrap().1.get_one::<DecodeGraphBuckets>(DECODE_GRAPH_BUCKETS),
+                Some(&DecodeGraphBuckets::Auto), "{serve}");
+            for value in ["auto", "off", "on"] {
+                let mut argv = serve_argv(serve);
+                argv.extend(["--decode-graph-buckets", value]);
+                let matches = command().try_get_matches_from(&argv)
+                    .unwrap_or_else(|error| panic!("{serve} {value}: {error}"));
+                // The family's own arguments still parse beside the shared option.
+                crate::cli::Cli::from_arg_matches(&matches).unwrap();
+                let refused = refuse_unresolved_decode_graph_buckets(&matches);
+                if value == "on" && unresolved.contains(&family) {
+                    let error = refused.unwrap_err().to_string();
+                    assert!(error.contains(&format!("--decode-graph-buckets on is not yet qualified for {family}")), "{error}");
+                    assert!(error.contains(&resolved.join(", ")), "{error}");
+                } else {
+                    refused.unwrap_or_else(|error| panic!("{serve} {value}: {error}"));
+                }
+            }
+        }
+        // `cuteafd serve` dispatches to the same refusal.
+        for &(family, serve, _) in FAMILIES.iter().filter(|(id, ..)| unresolved.contains(id)) {
+            let mut rest = serve_argv(serve).split_off(2);
+            rest.extend(["--decode-graph-buckets", "on"]);
+            let matches = command().try_get_matches_from(argv(Kind::Serve, args(Some(family), &rest)).unwrap().unwrap())
+                .unwrap();
+            assert!(refuse_unresolved_decode_graph_buckets(&matches).is_err(), "{family}");
+        }
+    }
+
+    #[test]
+    fn decode_graph_bucket_families_match_the_launcher() {
+        // run-family.sh forwards the option to exactly these families' serve commands.
+        let launcher = include_str!("../../../../../scripts/lib/family-keys.sh");
+        let list = |name: &str| -> Vec<&str> {
+            let line = launcher.lines().find_map(|line| line.strip_prefix(&format!("{name}=(")))
+                .unwrap_or_else(|| panic!("family-keys.sh has no {name}"));
+            line.strip_suffix(')').unwrap().split_whitespace().collect()
+        };
+        let launcher: std::collections::BTreeSet<_> = list("DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES").into_iter()
+            .chain(list("DECODE_GRAPH_BUCKET_WIRED_FAMILIES")).collect();
+        // Ling is served outside run-family.sh; its serve resolves the option for qualification.
+        let resolved: std::collections::BTreeSet<_> = decode_graph_bucket_families().iter().copied()
+            .filter(|family| *family != "ling3").collect();
+        assert_eq!(resolved, launcher);
     }
 
     #[test]
