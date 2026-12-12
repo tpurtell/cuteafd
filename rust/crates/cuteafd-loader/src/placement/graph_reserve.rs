@@ -366,8 +366,8 @@ const MIB: u64 = 1 << 20;
 /// - LFM3: RTX SM120 graph census (2026-12-06, LFM3-1.7B NVFP4), the max of
 ///   the 32K and native-context launches per TP; each row is the working-set
 ///   hard cap per rank (`lfm3_graphs`).
-/// - Ergo: provisional pre-census planning envelope (`ergo_graphs`), until GPU
-///   `W1` trace measurements establish a hardware census.
+/// - Ergo: RTX SM120 working-set census (#450, 2026-12-12), the hard cap per rank of
+///   the measured padded/live maximum (`ergo_graphs`).
 pub const ENVELOPES: &[(GraphFamily, usize, &[u64])] = &[
     (GraphFamily::Muse, 1, &[1_559_061_760]),
     (GraphFamily::Muse, 2, &[1_789_748_480, 1_804_428_544]),
@@ -403,8 +403,8 @@ pub const ENVELOPES: &[(GraphFamily, usize, &[u64])] = &[
     (GraphFamily::Ernie55Flash, 2, &[282 * MIB, 280 * MIB]),
     (GraphFamily::Lfm3, 1, &[122 * MIB]),
     (GraphFamily::Lfm3, 2, &[130 * MIB, 130 * MIB]),
-    (GraphFamily::Ergo, 1, &crate::serving_capacity::ergo_graphs::PROVISIONAL_1X),
-    (GraphFamily::Ergo, 2, &crate::serving_capacity::ergo_graphs::PROVISIONAL_2X),
+    (GraphFamily::Ergo, 1, &[298 * MIB]),
+    (GraphFamily::Ergo, 2, &[362 * MIB, 364 * MIB]),
 ];
 
 /// The envelope for `rank` of a `ranks`-GPU layout: the same rank count's row,

@@ -309,10 +309,6 @@ pub struct ProductionInput<'a> {
     pub local: LocalPackage,
     pub fixed: Vec<Demand>,
     pub decode_graphs: bool,
-    /// Immutable selected checkpoint-view fingerprint for measured graph sizing.
-    pub graph_checkpoint: Option<&'a str>,
-    pub graph_programs: Option<&'a str>,
-    pub graph_physical_sms: Option<[u32; 2]>,
     /// [`crate::families::ergo::weight_layout::target_mount_load`] for these RTX ranks.
     pub target_mount: crate::shared::dense_read::MountLoad,
     /// The served dSpark drafter's owners (`SPECULATOR=dspark`); `None` charges none.
@@ -746,9 +742,6 @@ impl<'a> ProductionInput<'a> {
             local,
             fixed,
             decode_graphs,
-            graph_checkpoint,
-            graph_programs,
-            graph_physical_sms,
             target_mount,
             draft,
         } = self;
@@ -1409,16 +1402,7 @@ impl<'a> ProductionInput<'a> {
                     }
                 }
             }
-            let census = graph_checkpoint.zip(graph_programs).zip(graph_physical_sms).map(|((checkpoint, programs), physical_sms)|
-                crate::serving_capacity::ergo_graphs::CensusLayout {
-                    checkpoint, programs, physical_sms, gpus, sparks: if count == routed_count { 0 } else { spark_ranks },
-                    onboard: count, full: full_format, sliding: sliding_format, decode_rows,
-                    slots, context, pool_tokens: pool.requested(), prefill_rows: prefill.unit_rows,
-                    reply_formats: partial_reply_formats,
-                    prefill_waves: prefill.waves,
-                    prefill_span_rows: prefill.span_rows,
-                });
-            let policies = crate::serving_capacity::ergo_graphs::reserve_policies(census, gpus, decode_graphs, decode_rows as usize)
+            let policies = crate::serving_capacity::ergo_graphs::reserve_policies(gpus, decode_graphs, decode_rows as usize)
                 .map_err(|error| anyhow_refusal(error.into()))?;
             let mut expert_components = Vec::new();
             for (gpu, &graph) in policies.iter().enumerate() {
@@ -2158,9 +2142,6 @@ mod tests {
                 local: LocalPackage::Installed(134_283_968),
                 fixed: Vec::new(),
                 decode_graphs: true,
-                graph_checkpoint: None,
-                graph_programs: None,
-                graph_physical_sms: None,
                 target_mount: crate::families::ergo::weight_layout::target_mount_load(cp, gpus).unwrap(),
                 draft: None,
             }
@@ -2469,9 +2450,6 @@ mod tests {
                 local: LocalPackage::Installed(134_283_968),
                 fixed: Vec::new(),
                 decode_graphs: false,
-                graph_checkpoint: None,
-                graph_programs: None,
-                graph_physical_sms: None,
                 target_mount: crate::families::ergo::weight_layout::target_mount_load(cp, gpus).unwrap(),
                 draft: Some(draft.clone()),
             }
@@ -2731,9 +2709,6 @@ mod tests {
                 local,
                 fixed: Vec::new(),
                 decode_graphs: true,
-                graph_checkpoint: None,
-                graph_programs: None,
-                graph_physical_sms: None,
                 target_mount: crate::families::ergo::weight_layout::target_mount_load(cp, 2).unwrap(),
                 draft: None,
             }

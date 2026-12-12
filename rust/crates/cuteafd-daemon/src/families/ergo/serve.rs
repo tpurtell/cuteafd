@@ -899,7 +899,6 @@ pub(super) fn with_runtime<T>(
     )
     .map_err(anyhow::Error::msg)?;
     let graphs = req.decode_graphs;
-    let graph_programs = cuteafd_loader::serving_capacity::ergo_graphs::qualified_manifest(req.manifest);
     let graph_physical_sms = [inventory.gpus[0].sms, inventory.gpus.get(1).map_or(0, |gpu| gpu.sms)];
     let prepared = fit::ProductionInput {
         full_format: kv.full,
@@ -921,9 +920,6 @@ pub(super) fn with_runtime<T>(
         local: local_package,
         fixed: vec![],
         decode_graphs: graphs,
-        graph_checkpoint: checkpoint.view.as_ref().map(|view| view.fingerprint()),
-        graph_programs: graph_programs.as_deref(),
-        graph_physical_sms: Some(graph_physical_sms),
         target_mount,
         draft: draft_owners.clone(),
     }

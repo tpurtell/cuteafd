@@ -847,9 +847,12 @@ multi-wave depth-three units, the path it takes at C1, as strict `C1 == C4`
 checks need. `GRAPH_PREWARM`
 defaults to `on`: startup runs scratch decode steps for every reachable decode row bucket
 until no new graph is captured (`off` skips this rank-local prewarm; every Ergo
-graph segment is rank-local). Decode graphs are charged the provisional,
-unmeasured planning envelope (1,536 MiB on one RTX, 1,792 MiB per rank on two)
-until an Ergo W1 trace census exists. Serving listens on
+graph segment is rank-local). Decode graphs are charged the measured working set
+(#450, 2026-12-12: graph arena high water W1 200 MiB on one RTX, 262/266 MiB per
+rank on two, the maximum over padded and live buckets) through the shared policy,
+W1 plus max(20%, 100 MB, 2x step growth) plus single-capture headroom: 298 MiB on
+one RTX and 362/364 MiB per rank on two (was a provisional 1,536 / 1,792 MiB).
+`DECODE_ROWS=128` scales it. Serving listens on
 `ADDR=127.0.0.1:8000` by default with exact prefix (`PREFIX_PARTIAL=off`)
 and no bundled media towers (`VISION=off`, `AUDIO=off`).
 

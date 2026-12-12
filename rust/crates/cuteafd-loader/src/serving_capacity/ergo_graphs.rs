@@ -1,200 +1,97 @@
-//! Provisional Ergo rank-local decode graph planning envelopes and shared policy lookup.
+//! Ergo rank-local decode graph reserve, shared by the planner and serving.
 //!
-//! No hardware RTX trace census exists yet for Ergo's 64-layer hybrid GQA+MoE
-//! graph working set; until hardware `W1` traces are collected and replaced here,
-//! `PROVISIONAL_1X` and `PROVISIONAL_2X` hold explicit 2 MiB-aligned conservative
-//! pre-census planning envelopes rather than borrowing another family's envelope.
+//! Measured RTX SM120 working sets (#450, dev eea95274c6 after #596, 2026-12-12): full gate
+//! cards with the shipping graph policy (`GRAPH_PREWARM=on`, dSpark verify, auto pool) and
+//! `GRAPH_TRACE`, padded (`DECODE_GRAPH_BUCKETS=off`) and live (`on`) where the core view
+//! has a live route, decode levels C1..C16 over two sweep passes. Prewarm captures every
+//! reachable key (layer x row bucket x section); the timed bands captured nothing more.
+//! Each rank keeps the maximum over the measured cards and modes: 1x over MXFP4 min, 2x
+//! over EXL3 K8 compact max (padded only: its trellis core has no live route) and the
+//! original view max (padded and live). The shared working-set policy then charges
+//! `W1 + max(20% W1, 100 MB, 2 x step)` plus the single-capture growth headroom, with no
+//! family-local margin.
 
-use crate::placement::graph_reserve::{self, Error, GraphFamily, Resolved, WorkingSet};
-use cuteafd_core::GqaRowServingLayout;
+use crate::placement::graph_reserve::{self, Error, Resolved, WorkingSet};
 
 const MIB: u64 = 1 << 20;
-const BASE_DECODE_ROWS: usize = crate::plan::decode_rows::DEFAULT_DECODE_ROWS as usize;
 
-/// Conservative provisional 1x RTX decode-graph envelope (`1.5 GiB`) before
-/// Ergo hardware `W1` trace census.
-pub const PROVISIONAL_1X: [u64; 1] = [1536 * MIB];
-
-/// Conservative provisional 2x RTX decode-graph envelope (`1.75 GiB` per rank)
-/// before Ergo hardware `W1` trace census.
-pub const PROVISIONAL_2X: [u64; 2] = [1792 * MIB, 1792 * MIB];
-
-/// Immutable scope of a graph working-set census. A fixed pool is an exact
-/// extent; None is an automatic pool policy (not a wildcard), requiring
-/// qualification across its fitted extents and reachable row/stride keys.
-/// One row is admitted only after both reachable graph modes, all eligible
-/// intake/embedding placements and card contexts are qualified for this
-/// exact shape. A change of selected checkpoint view cannot borrow a row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CensusLayout<'a> {
-    pub checkpoint: &'a str,
-    pub programs: &'a str,
-    pub physical_sms: [u32; 2],
-    pub gpus: usize,
-    pub sparks: usize,
-    pub onboard: usize,
-    pub full: GqaRowServingLayout,
-    pub sliding: GqaRowServingLayout,
-    pub decode_rows: u32,
-    pub slots: u64,
-    pub context: u64,
-    pub pool_tokens: Option<u64>,
-    pub prefill_rows: u64,
-    pub prefill_waves: u64,
-    pub prefill_span_rows: u64,
-    pub reply_formats: cuteafd_core::spark_reply::SparkReplyFormats,
+/// `w1`: the physical graph arena high water at the end of the card; `step_growth`:
+/// the largest one-bucket capture sum (an upper bound on one step's growth);
+/// `capture_growth`: the largest single capture.
+pub fn working_set(gpus: usize, rank: usize) -> Option<WorkingSet> {
+    MEASURED.iter().find(|(g, r, _)| (*g, *r) == (gpus, rank)).map(|(_, _, ws)| *ws)
 }
 
-/// No census qualified yet. Ready/shakedown high-water alone is neither
-/// the full-card W1 working set nor evidence of capture growth.
-/// Add measured rows only with the matched census and qualification report.
-const CENSUS: &[(CensusLayout<'static>, usize, WorkingSet)] = &[];
+const MEASURED: [(usize, usize, WorkingSet); 3] = [
+    // 1x: MXFP4 min padded 174 MiB, live 200 MiB (K8 compact min did not reach Ready).
+    (1, 0, WorkingSet { w1: 200 * MIB, step_growth: 36 * MIB, capture_growth: 148_635 }),
+    // 2x: K8 compact max padded 262/266 MiB; original max padded 220/218, live 254/254.
+    (2, 0, WorkingSet { w1: 262 * MIB, step_growth: 44 * MIB, capture_growth: 2 * MIB }),
+    (2, 1, WorkingSet { w1: 266 * MIB, step_growth: 46 * MIB, capture_growth: 196_608 }),
+];
 
-/// Exact full program manifest identity: an unrelated publication change may
-/// conservatively cause envelope fallback; never alias measured native code.
+/// Exact program manifest digest; the private reserve census records it.
 pub fn manifest_fingerprint(path: &std::path::Path) -> Option<String> {
     use sha2::{Digest, Sha256};
     let bytes = std::fs::read(path).ok()?;
     Some(format!("{:x}", Sha256::digest(bytes)))
 }
 
-/// Do not add filesystem reads to the provisional path.
-pub fn qualified_manifest(path: &std::path::Path) -> Option<String> {
-    (!CENSUS.is_empty()).then(|| manifest_fingerprint(path)).flatten()
+/// Per-rank reserve policies shared by the planner and serving.
+pub fn reserve_policies(gpus: usize, decode_graphs: bool, decode_rows: usize) -> Result<Vec<Resolved>, Error> {
+    (0..gpus).map(|rank| reserve_policy_for_rows(gpus, rank, decode_graphs, decode_rows)).collect()
 }
 
-/// A complete rank set is required: do not combine one measured rank with
-/// a provisional rank in a TP2 admission. Incomplete, duplicate or zero
-/// working sets cannot reclaim any memory.
-fn measured(layout: Option<CensusLayout<'_>>, gpus: usize,
-    table: &[(CensusLayout<'_>, usize, WorkingSet)]) -> Option<Vec<WorkingSet>> {
-    let layout = layout?;
-    if layout.gpus != gpus || !(1..=2).contains(&gpus)
-        || table.iter().filter(|(key, _, _)| *key == layout).count() != gpus {
-        return None;
-    }
-    let mut rows = Vec::with_capacity(gpus);
-    for rank in 0..gpus {
-        let mut matches = table.iter().filter(|(key, device, _)| *key == layout && *device == rank);
-        let (_, _, ws) = matches.next()?;
-        if matches.next().is_some() || ws.w1 == 0 {
-            return None;
-        }
-        rows.push(*ws);
-    }
-    Some(rows)
-}
-
-/// Share the exact ledger policy between planner and serving. Disabled
-/// graphs charge zero; the shared override grammar applies to the chosen
-/// policy, never to a family-local margin.
-pub fn reserve_policies(layout: Option<CensusLayout<'_>>, gpus: usize, decode_graphs: bool, decode_rows: usize)
-    -> Result<Vec<Resolved>, Error> {
-    if !decode_graphs {
-        return Ok((0..gpus).map(graph_reserve::disabled).collect());
-    }
-    match measured(layout.filter(|key| key.decode_rows as usize == decode_rows), gpus, CENSUS) {
-        Some(sets) => sets.into_iter().enumerate()
-            .map(|(rank, ws)| graph_reserve::current_working_set(rank, ws)).collect(),
-        None => (0..gpus).map(|rank| reserve_policy_for_rows(gpus, rank, true, decode_rows)).collect(),
-    }
-}
-
-/// Shared decode-graph reserve policy for Ergo at `DECODE_ROWS <= 64`.
-/// `decode_graphs = false` charges nothing (`graph_reserve::disabled(rank)`).
+/// Ergo decode-graph reserve at `DECODE_ROWS <= 64`; `decode_graphs = false` charges nothing.
 pub fn reserve_policy(gpus: usize, rank: usize, decode_graphs: bool) -> Result<Resolved, Error> {
-    reserve_policy_for_rows(gpus, rank, decode_graphs, BASE_DECODE_ROWS)
+    reserve_policy_for_rows(gpus, rank, decode_graphs, crate::plan::decode_rows::DEFAULT_DECODE_ROWS as usize)
 }
 
-/// [`reserve_policy`] scaled for `decode_rows`: `<= 64` keeps the exact
-/// `GraphFamily::Ergo` provisional envelope untouched; `> 64` scales the base
-/// envelope proportionally by `decode_rows / 64` rounded up to 2 MiB chunks so
-/// wide decode (`DECODE_ROWS=128`) never silently reuses `m64` residency while
-/// still honoring explicit `GPU_GRAPH_RESERVE*` overrides.
-pub fn reserve_policy_for_rows(
-    gpus: usize,
-    rank: usize,
-    decode_graphs: bool,
-    decode_rows: usize,
-) -> Result<Resolved, Error> {
+/// [`reserve_policy`] for `decode_rows`: `<= 64` charges the measured working set exactly;
+/// wider decode (`DECODE_ROWS=128`) scales it by `decode_rows / 64` (2 MiB aligned).
+/// Explicit `GPU_GRAPH_RESERVE` totals still apply.
+pub fn reserve_policy_for_rows(gpus: usize, rank: usize, decode_graphs: bool, decode_rows: usize)
+    -> Result<Resolved, Error> {
     if !decode_graphs {
         return Ok(graph_reserve::disabled(rank));
     }
-    if decode_rows <= BASE_DECODE_ROWS {
-        return graph_reserve::current_envelope(GraphFamily::Ergo, gpus, rank);
+    let rows = u32::try_from(decode_rows).map_err(|_| Error::Overflow { key: "GPU_GRAPH_RESERVE" })?;
+    match working_set(gpus, rank) {
+        Some(ws) => graph_reserve::current_working_set(rank, graph_reserve::scale_working_set_for_rows(ws, rows)),
+        None => {
+            let base = graph_reserve::envelope_bytes(graph_reserve::GraphFamily::Ergo, gpus, rank);
+            graph_reserve::current_envelope_bytes(rank, graph_reserve::scale_envelope_for_rows(base, rows))
+        }
     }
-    let base = graph_reserve::envelope_bytes(GraphFamily::Ergo, gpus, rank);
-    let raw = (u128::from(base) * u128::from(decode_rows as u64))
-        .div_ceil(u128::from(BASE_DECODE_ROWS as u64));
-    let scaled = u64::try_from(raw)
-        .ok()
-        .and_then(|bytes| bytes.checked_next_multiple_of(graph_reserve::GRAPH_CHUNK))
-        .ok_or(Error::Overflow { key: "GPU_GRAPH_RESERVE" })?;
-    graph_reserve::current_envelope_bytes(rank, scaled)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::placement::graph_reserve::{envelope_bytes, resolve_working_set, GraphFamily};
 
     #[test]
-    fn census_needs_exact_layout_and_complete_distinct_rank_rows() {
-        // Numeric policy fixture, not checkpoint measurement data.
-        let key = CensusLayout {
-            checkpoint: "unit-test-view", programs: "unit-test-programs", physical_sms: [1, 2],
-            gpus: 2, sparks: 4, onboard: 12,
-            full: GqaRowServingLayout::Fp8, sliding: GqaRowServingLayout::Fp8,
-            decode_rows: 64, slots: 16, context: 32768, pool_tokens: Some(32768),
-            prefill_rows: 2048, prefill_waves: 1, prefill_span_rows: 2048,
-            reply_formats: cuteafd_core::spark_reply::SparkReplyFormats::default(),
-        };
-        let a = WorkingSet { w1: 10 << 20, step_growth: 2 << 20, capture_growth: 2 << 20 };
-        let b = WorkingSet { w1: 12 << 20, ..a };
-        let rows = [(key, 0, a), (key, 1, b)];
-        assert_eq!(measured(Some(key), 2, &rows), Some(vec![a, b]));
-        assert_eq!(measured(Some(key), 2, &rows[..1]), None);
-        assert_eq!(measured(Some(key), 2, &[(key, 0, a), (key, 0, b)]), None);
-        assert_eq!(measured(Some(key), 1, &rows), None);
-        assert_eq!(measured(Some(key), 2, &[(key, 0, a), (key, 1, b), (key, 2, a)]), None);
-        for other in [
-            CensusLayout { checkpoint: "other-view", ..key },
-            CensusLayout { programs: "other-programs", ..key },
-            CensusLayout { physical_sms: [3, 4], ..key },
-            CensusLayout { pool_tokens: None, ..key },
-            CensusLayout { onboard: 13, ..key },
-            CensusLayout { context: 65536, ..key },
-            CensusLayout { sparks: 6, ..key },
-            CensusLayout { decode_rows: 32, ..key },
-        ] {
-            assert_eq!(measured(Some(other), 2, &rows), None);
-        }
-        assert_eq!(measured(Some(key), 2, CENSUS), None);
-    }
-
-    #[test]
-    fn provisional_envelope_resolves_nonzero_on_and_zero_off() {
+    fn measured_working_set_charges_the_shared_policy_and_the_envelope_row() {
         cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
-            for (gpus, expected) in [(1usize, &PROVISIONAL_1X[..]), (2usize, &PROVISIONAL_2X[..])] {
+            for gpus in [1usize, 2] {
                 for rank in 0..gpus {
-                    let on = reserve_policies(None, gpus, true, 64).unwrap()[rank];
-                    assert_eq!(on.bytes, expected[rank]);
-                    assert_eq!(on.source, "family × ranks envelope");
-                    assert_eq!(
-                        reserve_policies(None, gpus, false, 64).unwrap()[rank],
-                        graph_reserve::disabled(rank),
-                    );
-                    assert_eq!(reserve_policy_for_rows(gpus, rank, true, 64).unwrap(), on);
-                    assert_eq!(reserve_policy_for_rows(gpus, rank, false, 128).unwrap(),
-                        graph_reserve::disabled(rank));
-                    let wide = reserve_policies(None, gpus, true, 128).unwrap()[rank];
-                    assert_eq!(wide, reserve_policy_for_rows(gpus, rank, true, 128).unwrap());
-                    assert_eq!(wide.bytes, expected[rank] * 2);
-                    assert_eq!(wide.bytes % graph_reserve::GRAPH_CHUNK, 0);
-                    assert_eq!(wide.source, "family × ranks envelope");
-                    assert_eq!(reserve_policies(None, gpus, false, 128).unwrap()[rank],
-                        graph_reserve::disabled(rank));
+                    let ws = working_set(gpus, rank).unwrap();
+                    assert!(ws.w1 > 0 && ws.w1 % graph_reserve::GRAPH_CHUNK == 0 && ws.capture_growth > 0);
+                    let on = reserve_policy(gpus, rank, true).unwrap();
+                    assert_eq!(on, resolve_working_set(None, None, None, rank, ws).unwrap());
+                    assert_eq!(on.source, "working-set reserve");
+                    // The envelope row is the measured hard cap, not a second number.
+                    assert_eq!(envelope_bytes(GraphFamily::Ergo, gpus, rank), on.bytes);
+                    assert_eq!(reserve_policies(gpus, true, 64).unwrap()[rank], on);
+                    assert_eq!(reserve_policy(gpus, rank, false).unwrap(), graph_reserve::disabled(rank));
+                    assert_eq!(reserve_policies(gpus, false, 128).unwrap()[rank], graph_reserve::disabled(rank));
+                    let wide = reserve_policy_for_rows(gpus, rank, true, 128).unwrap();
+                    assert_eq!(wide, resolve_working_set(None, None, None, rank,
+                        graph_reserve::scale_working_set_for_rows(ws, 128)).unwrap());
+                    assert!(wide.bytes > on.bytes && wide.bytes % graph_reserve::GRAPH_CHUNK == 0);
                 }
             }
+            assert_eq!(working_set(3, 0), None);
         });
     }
 }

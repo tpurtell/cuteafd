@@ -1985,7 +1985,8 @@ fn check_ergo_decode_rows_128_and_stale_head_manifest(
             .sum()
     };
 
-    // 1. Official MXFP4 on 1x and 2x RTX: auto stays 64, explicit 128 admits and scales graph reserve 2x.
+    // 1. Official MXFP4 on 1x and 2x RTX: auto stays 64, explicit 128 admits and scales the
+    // measured graph working set to 128 rows.
     for (rtx, sparks) in [(1usize, 6usize), (2, 6)] {
         let mut opts64 = with_cluster(rtx, sparks, mxfp4_manifest);
         opts64.layout.as_mut().unwrap().context_tokens = 262_144;
@@ -2000,7 +2001,10 @@ fn check_ergo_decode_rows_128_and_stale_head_manifest(
         assert_eq!(report128.decode_rows, 128);
         for gpu in 0..rtx {
             assert!(graph_bytes(&report64, gpu) > 0);
-            assert_eq!(graph_bytes(&report128, gpu), graph_bytes(&report64, gpu) * 2);
+            let scaled = |rows| crate::serving_capacity::ergo_graphs::reserve_policy_for_rows(rtx, gpu, true, rows).unwrap().bytes;
+            assert_eq!(graph_bytes(&report64, gpu), scaled(64));
+            assert_eq!(graph_bytes(&report128, gpu), scaled(128));
+            assert!(graph_bytes(&report128, gpu) > graph_bytes(&report64, gpu));
             let dev = report128
                 .memory_layout
                 .as_ref()
