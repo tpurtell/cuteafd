@@ -8,10 +8,12 @@ The twins of every program a bucketed Inkling decode/verify section launches
 (``cuteafd-daemon`` ``families/inkling2/live.rs``), already in the worklist from
 ``export_b12x_dsv4_aot``'s Inkling programs, for one GPU and the two-GPU head split:
 
-- decode attention: local BF16 and global BF16/FP8 records, ``m{decode_rows}`` and
-  ``m128``, whole and ``_tp2`` head sets (never a prefill route);
-- the decode producer stems: F32 clips, gate, value norm, KV writers (BF16/FP8
-  records), the BF16 attention-input norm, the one-query residual mix and the router;
+- decode attention for every non-BMS record: local ``bf16``/``i8`` and global
+  ``bf16``/``fp8``/``i8``/``i8:i4``/``i4`` (the integer entries come from
+  ``export_b12x_p3d_k3``), ``m{decode_rows}`` and ``m128``, whole and ``_tp2`` head
+  sets (never a prefill route);
+- the decode producer stems: F32 clips, gate, value norm, the F32 KV writers of every
+  non-BMS record, the BF16 attention-input norm, the one-query residual mix and the router;
 - FIR: the strided bank and the replay sinks (``replay`` and ``replay_m128``);
 - the expert input quantizer;
 - the shared projection twins (``_shared.append_live_twins``): the section's
@@ -19,8 +21,9 @@ The twins of every program a bucketed Inkling decode/verify section launches
   trellis cores, never the vocabulary head (eager at exact rows) or the relative-bias
   ``k64_n1024`` projection (its documented exception keeps the exact program).
 
-Integer KV records (``i8``/``i8:i4``/``i4``), BMS pages and integer SWA records have
-no twins: those launches stay exact-row and ``on`` refuses them by name.
+BMS pages (``i4m``, ``i8:i4m``: their writers, readers and seals) have no twins: those
+launches stay exact-row and ``on`` refuses them by name. BF16-input KV writers are
+prefill-only and get none either.
 
 A twin is the exact entry's own ``functools.partial`` with ``live_rows=True``: the
 exact operands plus a trailing ``live_rows_ptr`` and the same scalars; the bucket
@@ -37,11 +40,15 @@ from live_programs import LiveExportContext
 from live_programs._shared import append_live_twins
 
 FAMILY = "inkling2"
-ATTENTION = re.compile(r"^(local_attention_decode_bf16|global_attention_decode_(bf16|fp8))_v2_m\d+(_tp2)?$")
+# Non-BMS record tags (``kv_format.replace(":", "_")``); BMS ``i4m`` / ``i8_i4m`` never match.
+GLOBAL_TAGS = "bf16|fp8|i8|i8_i4|i4"
+LOCAL_TAGS = "bf16|i8"
+ATTENTION = re.compile(
+    rf"^(local_attention_decode_({LOCAL_TAGS})|global_attention_decode_({GLOBAL_TAGS}))_v2_m\d+(_tp2)?$")
 FIR = re.compile(r"^conv_(static|dynamic)_h\d+_f32_(strided|replay|replay_m128)$")
 PRODUCERS = re.compile(
     r"^(clip_(local|global)_[qr]_f32(_tp2)?|clip_local_k_f32(_tp2)?|gate_h\d+_f32|norm_v_h\d+_d128_f32"
-    r"|kv_pack_(bf16|fp8)_f32_v2(_tp2)?|norm_h4608_bf16|residual_q1_keep|router_e384_k8)$")
+    rf"|kv_pack_({GLOBAL_TAGS})_f32_v2(_tp2)?|norm_h4608_bf16|residual_q1_keep|router_e384_k8)$")
 QUANT = "expert_input_quant"
 # Section projections: (K, N) of every target BF16 projection a section launches at
 # bucket rows, for one and two head parts (``live::section_projections``).

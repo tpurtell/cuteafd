@@ -62,21 +62,18 @@ pub(crate) struct LiveFacts {
     pub f32_add: bool,
 }
 
-/// Why this launch cannot bucket: BMS pages stay exact-row, global i8 KV has no live decode
-/// attention route (its verify kernel), integer records have no exported twins yet, and
-/// wide (`DECODE_ROWS > 64`) decode is unqualified. Graphs off and a zero reserve are the
-/// shared resolver's [`DecodeGraphState`] reasons.
+/// Why this launch cannot bucket: BMS pages stay exact-row and wide (`DECODE_ROWS > 64`)
+/// decode is unqualified. Every non-BMS global record (`bf16`, `fp8`, `i8`, `i8:i4`, `i4`,
+/// including the `i8` default) and both SWA records (`bf16`, the `i8` default) have decode
+/// attention and KV writer twins. Graphs off and a zero reserve are the shared resolver's
+/// [`DecodeGraphState`] reasons.
 pub(crate) fn ineligible(kv_format: Kv, swa_format: Kv, decode_rows: usize) -> Vec<String> {
     let mut out = Vec::new();
     if kv_format.bms_layout().is_some() {
         out.push(format!("BMS KV format {} requires exact-row execution (live_rows=False)", kv_format.label()));
-    } else if kv_format == Kv::I8 {
-        out.push("GQA_KV_CACHE=i8 has no live decode attention route (the i8 verify kernel); use bf16 or fp8".into());
-    } else if !matches!(kv_format, Kv::Bf16 | Kv::Fp8) {
-        out.push(format!("GQA_KV_CACHE={} has no exported *_live decode twins; use bf16 or fp8", kv_format.label()));
     }
-    if swa_format != Kv::Bf16 {
-        out.push(format!("SWA_KV_CACHE={} has no exported *_live decode twins; use bf16", swa_format.label()));
+    if !matches!(swa_format, Kv::Bf16 | Kv::I8) {
+        out.push(format!("SWA_KV_CACHE={} has no *_live decode twins; use i8 or bf16", swa_format.label()));
     }
     if decode_rows > LIVE_DECODE_ROWS {
         out.push(format!("DECODE_ROWS={decode_rows} live decode buckets are unqualified (the m128 *_live twins \
@@ -254,21 +251,22 @@ mod tests {
         Ok(())
     }
 
-    /// BMS pages, global i8 (no live attention route), integer records without twins and
-    /// wide decode refuse `on` by name and never probe.
+    /// BMS pages and wide decode refuse `on` by name and never probe; every non-BMS record,
+    /// including the `i8` / `i8` launcher defaults, is eligible.
     #[test]
     fn ineligible_launches_name_their_reason_and_never_probe() -> Result<()> {
         let unprobed = |_: &LiveFacts| -> Vec<String> { panic!("ineligible launch probed") };
-        for (kv, swa, rows, reason) in [(Kv::I8, Kv::Bf16, 64, "GQA_KV_CACHE=i8"), (Kv::I4m, Kv::Bf16, 64, "BMS"),
-            (Kv::I8I4, Kv::Bf16, 64, "GQA_KV_CACHE=i8:i4"), (Kv::Fp8, Kv::I8, 64, "SWA_KV_CACHE=i8"),
-            (Kv::Bf16, Kv::Bf16, 128, "DECODE_ROWS=128")] {
+        for (kv, swa, rows, reason) in [(Kv::I4m, Kv::I8, 64, "BMS"), (Kv::I8I4m, Kv::Bf16, 64, "BMS"),
+            (Kv::I8, Kv::I8, 128, "DECODE_ROWS=128")] {
             let facts = facts(DecodeGraphState::Captured, kv, swa, 1, rows)?;
             assert!(facts.ineligible.iter().any(|r| r.contains(reason)), "{:?}", facts.ineligible);
             let error = decide(DecodeGraphBuckets::On, &facts, &static_edges(), unprobed).unwrap_err().to_string();
             assert!(error.contains(reason), "{error}");
         }
-        for (kv, swa) in [(Kv::Bf16, Kv::Bf16), (Kv::Fp8, Kv::Bf16)] {
-            assert!(ineligible(kv, swa, 64).is_empty() && ineligible(kv, swa, 17).is_empty());
+        for kv in [Kv::Bf16, Kv::Fp8, Kv::I8, Kv::I8I4, Kv::I4] {
+            for swa in [Kv::Bf16, Kv::I8] {
+                assert!(ineligible(kv, swa, 64).is_empty() && ineligible(kv, swa, 17).is_empty(), "{kv:?}/{swa:?}");
+            }
         }
         Ok(())
     }
@@ -296,6 +294,24 @@ mod tests {
         }
         // One shared format packs once.
         assert_eq!(split.iter().filter(|name| name.contains("kv_pack")).count(), 1);
+        // The launcher defaults (`GQA_KV_CACHE=i8`, `SWA_KV_CACHE=i8`) and the other integer records.
+        for parts in [1, 2] {
+            let tp = if parts == 2 { "_tp2" } else { "" };
+            let default = required_programs(Kv::I8, Kv::I8, parts, 64)?;
+            for name in [format!("inkling2_kv_pack_i8_f32_v2{tp}_live"),
+                format!("inkling2_local_attention_decode_i8_v2_m64{tp}_live"),
+                format!("inkling2_global_attention_decode_i8_v2_m64{tp}_live")] {
+                assert!(default.contains(&name), "{name} not in {default:?}");
+            }
+            assert_eq!(default.iter().filter(|name| name.contains("kv_pack")).count(), 1);
+            for (kv, tag) in [(Kv::I8I4, "i8_i4"), (Kv::I4, "i4")] {
+                let integer = required_programs(kv, Kv::I8, parts, 64)?;
+                for name in [format!("inkling2_kv_pack_{tag}_f32_v2{tp}_live"), format!("inkling2_kv_pack_i8_f32_v2{tp}_live"),
+                    format!("inkling2_global_attention_decode_{tag}_v2_m64{tp}_live")] {
+                    assert!(integer.contains(&name), "{name} not in {integer:?}");
+                }
+            }
+        }
         Ok(())
     }
 

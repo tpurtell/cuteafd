@@ -15,6 +15,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 AOT = ROOT / "python" / "tools" / "aot"
+# Non-BMS record tags, including the ``i8`` / ``i8`` launcher defaults.
+GLOBAL = ("bf16", "fp8", "i8", "i8_i4", "i4")
+LOCAL = ("bf16", "i8")
 BUILDERS = ("inkling2_attention_programs", "inkling2_producer_programs", "inkling_fir_programs",
             "inkling2_input_quant_program")
 
@@ -50,7 +53,11 @@ def inkling(monkeypatch):
     stub("b12x")
     stub("b12x.integration")
     stub("b12x.integration.cuteafd", INKLING2_SMALL=_Geometry())
-    stub("b12x.integration.cuteafd.inkling2_attention", "compile_inkling2_attention_aot")
+    stub("b12x.integration.cuteafd.inkling2_attention", "compile_inkling2_attention_aot",
+         "compile_inkling2_bms_seal_aot", "compile_inkling2_bms_seal_from_launch_rows_aot")
+    stub("b12x.attention")
+    stub("b12x.attention._shared")
+    stub("b12x.attention._shared.gqa_int_cache", GQA_BMS_FORMATS=("i4m", "i8:i4m"))
     stub("b12x.integration.cuteafd.inkling2_convolution", "compile_inkling2_convolution_aot")
     stub("b12x.integration.cuteafd.inkling2_clip", "compile_inkling2_clip_aot")
     stub("b12x.integration.cuteafd.inkling2_residual", "compile_inkling2_residual_aot")
@@ -88,7 +95,10 @@ def inkling(monkeypatch):
     assert len(body) == len(BUILDERS)
     scope = {}
     exec(compile(ast.Module(body=body, type_ignores=[]), "<inkling>", "exec"), scope)
-    monkeypatch.delitem(sys.modules, "live_programs.inkling2", raising=False)
+    for name in ("live_programs.inkling2", "export_b12x_p3d_k3", "export_b12x_inkling_bms"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    import export_b12x_p3d_k3
+    scope["p3d_programs"] = export_b12x_p3d_k3.programs
     import live_programs.inkling2 as live
     return scope, live
 
@@ -102,6 +112,8 @@ def _worklist(scope, decode_rows=64):
         work.append((family, suffix.removeprefix("fir_") if family == "fir" else suffix, op, params, compile_))
     work.append(("inkling2", "expert_input_quant", "expert_input_quant", {"max_rows": 4096},
                  partial(scope["inkling2_input_quant_program"])))
+    # Integer and BMS records (``export_b12x_p3d_k3``, appended before the live namespaces).
+    work += scope["p3d_programs"](("inkling2",), decode_rows, 4096)
     # Shared entries as the exporter lists them (``inkling2_projection_shapes`` and the
     # Inkling native FP8 target shapes), plus another family's projection.
     for k, n in sorted({(4608, w // p) for w in (6144, 768, 1024, 48, 32) for p in (1, 2)}
@@ -116,7 +128,7 @@ def _worklist(scope, decode_rows=64):
 
 def _required(decode_rows):
     """The family twins ``cuteafd-daemon`` ``inkling2::live::required_programs`` names for
-    every eligible launch (global BF16/FP8 records, BF16 SWA, one or two head parts)."""
+    every eligible launch (every non-BMS global and SWA record, one or two head parts)."""
     cap = 64 if decode_rows <= 64 else 128
     out = set()
     for parts in (1, 2):
@@ -127,12 +139,12 @@ def _required(decode_rows):
                 "inkling2_router_e384_k8_live", "inkling2_expert_input_quant_live"}
         out |= {f"inkling2_clip_{kind}_{name}_f32{tp}_live"
                 for kind, name in (("local", "q"), ("global", "q"), ("local", "r"), ("global", "r"), ("local", "k"))}
-        out |= {f"inkling2_kv_pack_{fmt}_f32_v2{tp}_live" for fmt in ("bf16", "fp8")}
+        out |= {f"inkling2_kv_pack_{fmt}_f32_v2{tp}_live" for fmt in GLOBAL}
         for width, kind in ((4608, "static"), (kv, "static"), (kv, "dynamic")):
             out |= {f"inkling2_conv_{kind}_h{width}_f32_strided_live",
                     f"inkling2_conv_{kind}_h{width}_f32_replay{'' if cap == 64 else '_m128'}_live"}
-        out |= {f"inkling2_local_attention_decode_bf16_v2_m{cap}{tp}_live"}
-        out |= {f"inkling2_global_attention_decode_{fmt}_v2_m{cap}{tp}_live" for fmt in ("bf16", "fp8")}
+        out |= {f"inkling2_local_attention_decode_{fmt}_v2_m{cap}{tp}_live" for fmt in LOCAL}
+        out |= {f"inkling2_global_attention_decode_{fmt}_v2_m{cap}{tp}_live" for fmt in GLOBAL}
     return out
 
 
@@ -143,8 +155,12 @@ def test_inkling2_twins_cover_every_program_a_bucketed_section_launches(inkling)
     by_name = {f"{family}_{suffix}": (op, params, factory) for family, suffix, op, params, factory in twins}
     assert len(by_name) == len(twins), "deduplicated"
     # Exactly the daemon's required twins at both decode capacities: never a prefill
-    # attention, a BF16-wire or unused producer, a conv producer or the replay commit.
+    # attention, a BF16-wire or unused producer, a conv producer, the replay commit, or a
+    # BMS writer, reader or seal.
     assert set(by_name) == _required(64) | _required(128)
+    bms = {f"{family}_{suffix}" for family, suffix, *_ in work if "i4m" in suffix}
+    assert any("global_attention_decode_i4m" in name for name in bms) and any("bms_seal" in name for name in bms)
+    assert not {f"{name}_live" for name in bms} & set(by_name), "BMS stays exact-row"
     exact = {f"{family}_{suffix}": (op, params, factory) for family, suffix, op, params, factory in work}
     for name, (op, params, factory) in by_name.items():
         base_op, base_params, base_factory = exact[name.removesuffix("_live")]
