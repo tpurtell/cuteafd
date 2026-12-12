@@ -15,7 +15,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 LIVE = ROOT / "python" / "tools" / "aot" / "live_programs"
-LIVE_RS = ROOT / "rust" / "crates" / "cuteafd-daemon" / "src" / "families" / "hy4_common" / "live.rs"
 
 
 def _module(path: Path, name: str):
@@ -53,22 +52,31 @@ def test_hy4_namespaces_never_import_b12x_directly():
     assert "._shared" in _imports(LIVE / "_hy4.py")
 
 
-def test_default_exports_follow_qualification():
-    """The release CMake default and the WIP default export the Hy4 twins exactly when
-    the daemon's `QUALIFIED` lets `auto` use them; placement inputs list the modules."""
-    qualified = re.search(r"pub\(crate\) const QUALIFIED: bool = (true|false);", LIVE_RS.read_text())
-    assert qualified, "hy4_common/live.rs must declare QUALIFIED"
-    on = qualified.group(1) == "true"
+def test_default_exports_and_qualification_follow_the_launcher():
+    """Release and WIP builds export the Hy4 and Hy4-flash twins by default (wired families
+    export, #651); `auto` buckets exactly the families the launcher lists as qualified, and
+    each family's `BUCKETS_QUALIFIED` sits beside its graph census; placement inputs list
+    the modules."""
     cmake = re.search(r'set\(CUTEAFD_LIVE_ROW_FAMILIES "([^"]*)" CACHE STRING',
                       (ROOT / "native" / "CMakeLists.txt").read_text()).group(1).split(";")
     wip = re.search(r'live_row_families="\$\{CUTEAFD_WIP_LIVE_ROW_FAMILIES-([^}]*)\}"',
                     (ROOT / "scripts" / "build" / "build-wip-artifacts.sh").read_text()).group(1).split(",")
     for families in (cmake, wip):
-        assert ("hy4" in families) == on and ("hy4f" in families) == on, families
+        assert "hy4" in families and "hy4f" in families, families
+    keys = (ROOT / "scripts" / "lib" / "family-keys.sh").read_text()
+    launcher = {name: re.search(rf"^{name}=\(([^)]*)\)", keys, re.M).group(1).split()
+                for name in ("DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES", "DECODE_GRAPH_BUCKET_WIRED_FAMILIES")}
+    loader = ROOT / "rust" / "crates" / "cuteafd-loader" / "src"
+    for family, census in (("hy4", loader / "families" / "hy4" / "graph_reserve.rs"),
+                           ("hy4_flash", loader / "serving_capacity" / "hy4_graphs.rs")):
+        constant = re.search(r"pub const BUCKETS_QUALIFIED: bool = (true|false);", census.read_text())
+        assert constant, census
+        qualified = constant.group(1) == "true"
+        assert (family in launcher["DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES"]) == qualified, family
+        assert (family in launcher["DECODE_GRAPH_BUCKET_WIRED_FAMILIES"]) == (not qualified), family
     sources = json.dumps(json.loads((ROOT / "scripts" / "build" / "placement-sources.json").read_text()))
     for name in ("_hy4.py", "hy4.py", "hy4f.py"):
         assert f"python/tools/aot/live_programs/{name}" in sources
-
 
 def test_seal_mirrors_the_namespace_selection(scopes, hy4):
     assert scopes.HY4_LIVE_OPS == hy4._OPS
