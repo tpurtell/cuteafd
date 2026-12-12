@@ -380,8 +380,8 @@
       ],
       "checkpoints": [
         {
-          "model": "wrldsuksgo2mars/GLM-5.3-EXL3-K4-v1",
-          "revision": "47af23347db743b4666d952e2eb48f2b01c3fede",
+          "model": "wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC",
+          "revision": "2e42b53e61f0f59f664c915fe2424ce9c9fa5f8e",
           "routed_expert_bytes": 363331814400
         }
       ],
@@ -541,8 +541,8 @@
       ],
       "checkpoints": [
         {
-          "model": "wrldsuksgo2mars/GLM-5.3-EXL3-K4-v1",
-          "revision": "47af23347db743b4666d952e2eb48f2b01c3fede",
+          "model": "wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC",
+          "revision": "2e42b53e61f0f59f664c915fe2424ce9c9fa5f8e",
           "routed_expert_bytes": 363331814400
         }
       ],
@@ -653,12 +653,12 @@
       ],
       "checkpoints": [
         {
-          "model": "wrldsuksgo2mars/Step-5-Preview-EXL3-K4-Core-K6",
-          "revision": "83d47a384eabc07ea6fcfaac4779b0e5f013ce89",
+          "model": "wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC",
+          "revision": "aedda90d25bd02bb6520bcaf88e06e6c9bc932c4",
           "routed_expert_bytes": 298356157440
         }
       ],
-      "provenance_note": "Published safetensors headers at the pinned revision: 371712 routed tensors, 298356157440 bytes. Minimum 3 from the planner (2 Sparks need 138.9 GiB/rank), maximum 6 from the shared width cap (1536 / 256); real-header plans checked on #925.",
+      "provenance_note": "Published safetensors headers at the pinned MC revision: 371712 routed tensors, 298356157440 bytes (identical to the retired Core-K6 revision). Minimum 3 from the planner (2 Sparks need 138.9 GiB/rank), maximum 6 from the shared width cap (1536 / 256); real-header plans checked on #925.",
       "native_layout": {
         "unit_columns": 128,
         "storage_alignment": 1,
