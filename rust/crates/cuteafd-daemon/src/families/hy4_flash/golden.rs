@@ -435,6 +435,10 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
         let layout = cuteafd_loader::serving_capacity::hy4_graphs::Hy4GraphLayout::resolve(devices.len(), args.peers.len());
         engine.configure_graphs(layout, true)?;
     }
+    // Golden dumps run eagerly (`begin_batch` disables replay with a dump directory), so `on`
+    // would pass without exercising one bucketed graph: refuse the pair instead.
+    ensure!(!(args.dump_dir.is_some() && args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On),
+        "--decode-graph-buckets on needs graph replay, which --dump-dir disables; drop one of them");
     engine.configure_live_buckets(args.decode_graph_buckets, &programs)?;
 
     if args.verify_waves {
@@ -1115,6 +1119,13 @@ fn default_prefill_unit(max_seq: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn buckets_on_refuses_a_dump_directory() {
+        let prod = include_str!("golden.rs").split("#[cfg(test)]").next().unwrap();
+        let guard = prod.find("--decode-graph-buckets on needs graph replay, which --dump-dir disables").unwrap();
+        assert!(guard < prod.find("engine.configure_live_buckets(").unwrap());
+    }
+
     use clap::Parser;
 
     #[test]

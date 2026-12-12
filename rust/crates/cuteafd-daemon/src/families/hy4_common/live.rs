@@ -390,10 +390,13 @@ mod tests {
     #[test]
     fn capture_header_restores_on_unwind_and_refuses_nesting() -> Result<()> {
         let programs = LivePrograms::default();
-        let mut words = [3_u32; 64];
+        // `from_buffer` needs 16-byte alignment, which a bare `[u32; 64]` does not promise.
+        #[repr(C, align(16))]
+        struct Words([u32; 64]);
+        let mut words = Words([3_u32; 64]);
         let buffer = cuteafd_ffi::CuteafdDeviceBuffer {
-            ptr: words.as_mut_ptr().cast(),
-            bytes: std::mem::size_of_val(&words),
+            ptr: words.0.as_mut_ptr().cast(),
+            bytes: std::mem::size_of_val(&words.0),
             device_id: 0,
             flags: 0,
         };

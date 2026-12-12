@@ -1056,25 +1056,45 @@ def hy4_live_manifest_ok(manifest, family):
     TP1/TP2 programs or exactly the twins its live-rows namespace exports (#648).
 
     A CUTEAFD_LIVE_ROW_FAMILIES=...,hy4,hy4f build adds one twin (params.live_rows) of every
-    exact program `hy4_live_twinned` names; any other build adds none. A twin without its
-    exact program, a duplicate or a twin of any other program refuses the seal. Do not
-    import CUDA or exporter code here.
+    exact program `hy4_live_twinned` names; any other build adds none. Each twin must be its
+    exact program's ABI plus the trailing live-rows pointer: the same op, capacity and scalars,
+    the exact params plus `live_rows: True`, and the exact pointers plus one trailing `int32[1]`
+    input. A twin without its exact program, a duplicate, a twin of any other program or a
+    twin whose payload differs refuses the seal. Do not import CUDA or exporter code here.
     """
     programs = [p for p in manifest.get('programs', []) if p.get('family') in HY4_PROGRAM_FAMILIES[family]]
     live = lambda p: bool((p.get('params') or {}).get('live_rows'))
     # Per program family: a TP2 launch also ships the TP1 drafter programs, which take no twins.
     for group in {p.get('family') for p in programs}:
         members = [p for p in programs if p.get('family') == group]
-        twins = set()
+        twins = {}
         for p in members:
             name = str(p.get('name'))
             suffix = name[len(group) + 1:] if name.startswith(f'{group}_') else None
             if not live(p) and suffix and hy4_live_twinned(suffix, p.get('params')):
-                twins.add(f'{name}_live')
-        live_names = [p.get('name') for p in members if live(p)]
-        if len(live_names) != len(set(live_names)) or set(live_names) not in (set(), twins):
+                twins[f'{name}_live'] = p
+        live_programs = [p for p in members if live(p)]
+        live_names = [p.get('name') for p in live_programs]
+        if len(live_names) != len(set(live_names)) or set(live_names) not in (set(), set(twins)):
+            return False
+        if any(not _hy4_live_twin_of(twins[p.get('name')], p) for p in live_programs):
             return False
     return bool(programs)
+
+
+def _hy4_live_twin_of(exact, twin):
+    """Whether `twin` is `exact`'s ABI plus the trailing live-rows pointer (#648)."""
+    pointers = exact.get('pointers')
+    twin_pointers = twin.get('pointers')
+    if not isinstance(pointers, list) or not isinstance(twin_pointers, list) or len(twin_pointers) != len(pointers) + 1:
+        return False
+    tail = twin_pointers[-1] if isinstance(twin_pointers[-1], dict) else {}
+    return (twin.get('op') == exact.get('op')
+        and twin.get('capacity_rows') == exact.get('capacity_rows')
+        and twin.get('scalars') == exact.get('scalars')
+        and twin.get('params') == {**(exact.get('params') or {}), 'live_rows': True}
+        and twin_pointers[:-1] == pointers
+        and (tail.get('dtype'), tail.get('shape'), tail.get('role')) == ('int32', '[1]', 'in'))
 
 
 def lfm3_manifest_ok(manifest):

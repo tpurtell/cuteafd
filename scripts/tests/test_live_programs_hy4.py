@@ -103,9 +103,22 @@ def test_twins_cover_the_selected_geometry_only(monkeypatch, namespace, geometry
     assert build() == ("compile", "mla_dsa_decode_i8", {"live_rows": True})
 
 
+LIVE_PTR = {"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"}
+
+
 def _program(family, suffix, live=False, params=None):
     name = f"{family}_{suffix}" + ("_live" if live else "")
-    return {"name": name, "family": family, "params": {**(params or {}), **({"live_rows": True} if live else {})}}
+    pointers = [{"name": "x", "dtype": "bfloat16", "shape": "[rows, 4096]", "role": "in"}] + ([LIVE_PTR] if live else [])
+    return {"name": name, "family": family, "op": suffix, "capacity_rows": 64,
+            "scalars": [{"name": "rows", "dtype": "int32"}], "pointers": pointers,
+            "params": {**(params or {}), **({"live_rows": True} if live else {})}}
+
+
+def _twin(family, suffix, **change):
+    twin = _program(family, suffix, live=True)
+    for key, value in change.items():
+        twin[key] = value(twin) if callable(value) else value
+    return twin
 
 
 EXACT = [("hy4", "ihc_pre"), ("hy4", "mla_dsa_decode_i8"), ("hy4", "hc_head"), ("hy4", "router"),
@@ -151,6 +164,21 @@ def test_seal_accepts_no_twins_or_exactly_the_namespace_twins(scopes, family):
 ])
 def test_seal_refuses_any_other_twin_set(scopes, family, twins, extra):
     assert not scopes.hy4_live_manifest_ok(_manifest(twins, extra), family)
+
+
+@pytest.mark.parametrize("change", [
+    {"capacity_rows": 128},                                                 # stale capacity
+    {"op": "ihc_post"},                                                     # different operation
+    {"scalars": []},                                                        # different scalars
+    {"params": {"kv_cache": "fp8:bf16", "live_rows": True}},                # different params
+    {"pointers": lambda t: t["pointers"][:-1]},                             # no live-rows pointer
+    {"pointers": lambda t: t["pointers"][:-1] + [{**LIVE_PTR, "dtype": "int64"}]},
+])
+def test_seal_refuses_a_twin_whose_payload_is_not_the_exact_abi_plus_live_rows(scopes, change):
+    good = _manifest(HY4)
+    assert scopes.hy4_live_manifest_ok(good, "hy4")
+    bad = _manifest(HY4[1:], [_twin("hy4", "ihc_pre", **change)])
+    assert not scopes.hy4_live_manifest_ok(bad, "hy4")
 
 
 def test_check_programs_refuses_a_partial_hy4_twin_build(scopes, tmp_path):

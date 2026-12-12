@@ -874,8 +874,9 @@ struct RankRuntime<'a> {
     bf16_add: Bf16Add<'a>,
     f32_add: F32Add<'a>,
     bf16_f32_add: Bf16F32Add<'a>,
-    /// The bound F32 -> BF16 narrow (RNE, as `cuda_f32_to_bf16_async`) for live TP2 egress.
-    narrow: F32Bf16Narrow<'a>,
+    /// The F32 -> BF16 narrow (RNE, as `cuda_f32_to_bf16_async`) for live TP2 egress; bound only
+    /// once buckets resolve active, so exact-row launches never require its symbol.
+    narrow: Option<F32Bf16Narrow<'a>>,
     quantize_grid: Fp8QuantizeGrid,
     onboarded_experts: RefCell<Option<Exl3Tp2<'a>>>,
     /// A BMS launch's writer operands (RFC #402 C4); `None` for every other record.
@@ -1771,6 +1772,7 @@ impl<'a> RankRuntime<'a> {
         };
         let (a, b) = if rank == 0 { (local, peer) } else { (peer, local) };
         if let Some(header) = self.live.step_header() {
+            let narrow = self.narrow.as_ref().context("bucketed Hy4-flash capture requires the live F32 narrow")?;
             // Bucketed section: the live residual add and egress (or RNE narrow) of `rows` = bucket.
             // SAFETY: PeerExchange::wait ordered peer_f32_ptr before this kernel; all operands are
             // disjoint; the wave arena keeps the step header alive through every replay.
@@ -1780,10 +1782,10 @@ impl<'a> RankRuntime<'a> {
             }
             return match egress_stem.and_then(|s| self.weights.native.get(s)) {
                 Some(linear) => linear.egress_live(rows, self.shared.delta_sum_f32.buffer, out_bf16, Some(header),
-                    &self.narrow, self.stream.raw),
+                    narrow, self.stream.raw),
                 // SAFETY: f32_add precedes narrowing into the disjoint BF16 consumer buffer.
                 None => unsafe {
-                    self.narrow.launch_live(self.shared.delta_sum_f32.buffer.ptr, out_bf16.ptr, rows, width,
+                    narrow.launch_live(self.shared.delta_sum_f32.buffer.ptr, out_bf16.ptr, rows, width,
                         header.live_rows_ptr(), self.stream.raw)
                 },
             };
@@ -2436,7 +2438,6 @@ impl<'a> Hy4Engine<'a> {
             let bf16_add = device.run(|| device.library.bf16_add())?;
             let f32_add = device.run(|| device.library.f32_add())?;
             let bf16_f32_add = device.run(|| device.library.bf16_f32_add())?;
-            let narrow = device.run(|| device.library.f32_bf16_narrow())?;
             let quantize_grid = Fp8QuantizeGrid::new(sms, None)?;
             ranks.push(RankRuntime {
                 graphs: Hy4Graphs::new(),
@@ -2454,7 +2455,7 @@ impl<'a> Hy4Engine<'a> {
                 bf16_add,
                 f32_add,
                 bf16_f32_add,
-                narrow,
+                narrow: None,
                 quantize_grid,
                 onboarded_experts: RefCell::new(onboarded_experts[rank].take()),
                 bms: None,
@@ -2917,6 +2918,7 @@ impl<'a> Hy4Engine<'a> {
             for r in &mut self.ranks {
                 let live = r.device.run(|| LivePrograms::load(programs, &live_section_programs(&r.programs)))?;
                 r.live = live;
+                r.narrow = Some(r.device.run(|| r.device.library.f32_bf16_narrow())?);
             }
             tracing::info!(width, rungs = ?live::ladder(width), "Hy4-flash bucketed decode graphs active");
         }
@@ -7761,6 +7763,9 @@ mod tests {
         let resolved = configure.split("if let Some(width) = width {").nth(1).unwrap();
         assert_eq!(configure.matches("LivePrograms::load(").count(), 1);
         assert!(resolved.contains("LivePrograms::load("), "twins load only once buckets resolved active");
+        // Exact-row launches never require the live narrow's symbol (review #2052).
+        assert_eq!(prod.matches("f32_bf16_narrow()").count(), 1);
+        assert!(resolved.contains("f32_bf16_narrow()") && prod.contains("narrow: None,"));
         assert!(prod.contains("live: LivePrograms::default(),") && prod.contains("live_width: None,"));
         // Only a graphed step inside the resolved width is bucketed; exact steps keep `rows`.
         let begin = prod.split("fn begin_batch(").nth(1).unwrap().split("fn run_dsa_gathered_prefill(").next().unwrap();
