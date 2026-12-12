@@ -617,7 +617,7 @@ fn bms_with_mtp_charges_the_draft_layers_private_owners() {
 fn placement_head(gpus: usize) -> u8 { crate::families::ling3::weights::head_rank(gpus) as u8 }
 
 #[test]
-fn ling_k4_layer_rotation_catalog_residency_and_bank_plan_agree() {
+fn ling_k4_layer_rotation_catalog_and_residency_agree() {
     use crate::families::ling3::routed::*;
     use crate::V41Exl3Layer::Backbone;
     let dir = tempfile::tempdir().unwrap();
@@ -632,14 +632,10 @@ fn ling_k4_layer_rotation_catalog_residency_and_bank_plan_agree() {
     let cfg = Ling3Config::from_hf(&config).unwrap();
     let layers = (1..8).collect::<Vec<_>>();
     for world in 1..=4 {
-        let plan = crate::plan::experts::checkpoint_ling_bank_recipe(input.checkpoint(), world,
-            &layers, LingRoutedRole::Spark).unwrap();
-        assert_eq!(plan.rule, cuteafd_core::tp_units::layer_rule(4, world));
-        for (&layer, slices) in layers.iter().zip(&plan.layers) {
+        for &layer in &layers {
             let bytes = manifest.resident_arena_bytes_all_ranks(Backbone(layer), world, true).unwrap();
-            for (rank, &slice) in slices.iter().enumerate() {
-                let expected = LingLayerSlice::new(&cfg, layer, world, rank).unwrap();
-                assert_eq!(slice, expected);
+            for rank in 0..world {
+                let slice = LingLayerSlice::new(&cfg, layer, world, rank).unwrap();
                 let resident = manifest.balanced_residency(Backbone(layer), world, rank).unwrap();
                 assert_eq!(resident.ling_slice, Some(slice));
                 assert_eq!((resident.intermediate_start, resident.intermediate), (slice.first, slice.width));
@@ -656,8 +652,6 @@ fn ling_k4_layer_rotation_catalog_residency_and_bank_plan_agree() {
                 assert!(offsets[3] >= offsets[2] + 16 && offsets[4] >= offsets[3] + 16);
                 assert_eq!(resident.buffers[4].bytes, 16 * 2 * 256 * 2);
                 assert_eq!(resident.buffers[7].bytes, 16 * 2 * slice.width * 6);
-                assert!(plan.rank_layouts[rank].contains(&LingBankKey::new(slice, LingRoutedRole::Spark,
-                    LingRoutedFormat::Exl3K45Mul1).directory()));
                 for load in &resident.loads {
                     let source = catalog.exl3_tensor_slice_for_ling(&load.tensor, slice).unwrap();
                     assert_eq!(source.bytes(), load.bytes);
@@ -725,31 +719,17 @@ fn ling_k4_layer_rotation_catalog_residency_and_bank_plan_agree() {
     assert!(Builder::new(dir.path(), vec![arena_bytes as u64])
         .exl3_residency(&catalog, &bad, &offsets, target).is_err());
 
-    assert!(crate::plan::experts::checkpoint_ling_bank_recipe(input.checkpoint(), 3, &[6, 5], LingRoutedRole::Spark).is_err());
-    assert!(crate::plan::experts::checkpoint_ling_bank_recipe(input.checkpoint(), 3, &[0], LingRoutedRole::Spark).is_err());
-    assert!(crate::plan::experts::checkpoint_ling_bank_recipe(input.checkpoint(), 3, &[5], LingRoutedRole::Rtx).is_err());
     assert!(crate::plan::experts::spark_serving_recipe("ling3:exl3-k4", 512, 3).is_err());
 }
 
 #[test]
-fn ling_fp8_bank_paths_are_disjoint_from_exl3_and_role_specific() {
-    use crate::families::ling3::routed::*;
+fn tiny_ling_catalog_does_not_authorize_official_packages() {
+    use crate::plan::experts::{LingHome, checkpoint_ling_bank_recipe};
     let dir = tiny_snapshot(true);
     let input = PlanInput::open(dir.path()).unwrap();
-    let spark = crate::plan::experts::checkpoint_ling_bank_recipe(input.checkpoint(), 2,
-        &[5, 6], LingRoutedRole::Spark).unwrap();
-    let rtx = crate::plan::experts::checkpoint_ling_bank_recipe(input.checkpoint(), 2,
-        &[5, 6], LingRoutedRole::Rtx).unwrap();
-    assert_eq!(spark.layers, rtx.layers);
-    for rank in 0..2 {
-        assert_eq!(spark.rank_layouts[rank].len(), 2);
-        assert!(spark.rank_layouts[rank].is_disjoint(&rtx.rank_layouts[rank]));
-        for slice in spark.layers.iter().map(|layer| layer[rank]) {
-            assert!(spark.rank_layouts[rank].contains(&LingBankKey::new(slice, LingRoutedRole::Spark,
-                LingRoutedFormat::Fp8).directory()));
-            assert!(!spark.rank_layouts[rank].contains(&LingBankKey::new(slice, LingRoutedRole::Spark,
-                LingRoutedFormat::Exl3K45Mul1).directory()));
-        }
-    }
+    let layers = cfg().routed_layers();
+    let error = checkpoint_ling_bank_recipe(input.checkpoint(), LingHome::default(),
+        LingHome { world: 2, layers: &layers }).unwrap_err();
+    assert!(error.to_string().contains("Ling packages require"), "{error:#}");
     assert!(crate::plan::experts::spark_serving_recipe("ling3:fp8", 512, 2).is_err());
 }

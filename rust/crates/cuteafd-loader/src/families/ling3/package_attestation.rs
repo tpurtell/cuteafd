@@ -19,7 +19,7 @@ struct Identity {
 
 impl Identity {
     fn from_key(key: LingBankKey) -> Result<Self> {
-        let (format, role, world, width, class) = key.parts();
+        let (format, role, world, width, class) = (key.format(), key.role(), key.world(), key.width(), key.class());
         ensure!((1..=8).contains(&world) && (role != LingRoutedRole::Rtx || world <= 2)
             && [10 / world * 128, 10usize.div_ceil(world) * 128].contains(&width),
             "invalid Ling package world/width");
@@ -80,6 +80,25 @@ struct Receipt {
 }
 
 fn digest(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
+
+/// Match Python json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=True).
+/// The workspace enables preserve_order, so compact serialization alone would
+/// hash the producer's insertion order, including objects inside arrays.
+fn compile_key(inputs: &serde_json::Value) -> Result<String> {
+    use std::fmt::Write;
+    let mut sorted = inputs.clone();
+    sorted.sort_all_objects();
+    let json = serde_json::to_string(&sorted)?;
+    let mut ascii = String::with_capacity(json.len());
+    for unit in json.encode_utf16() {
+        if unit >= 0x7f {
+            write!(ascii, "\\u{unit:04x}")?;
+        } else {
+            ascii.push(unit as u8 as char);
+        }
+    }
+    Ok(digest(ascii.as_bytes()))
+}
 
 fn sha_file(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
@@ -184,7 +203,7 @@ pub fn verify_ling_decode_receipt(root: &Path, key: LingBankKey,
         && record["compile_inputs"]["target"] == serde_json::to_value(expected.compute)?
         && record["compile_inputs"]["abi_sha256"] == receipt.abi_sha256
         && record["compile_inputs"].is_object()
-        && digest(&serde_json::to_vec(&record["compile_inputs"])?) == receipt.compile_key,
+        && compile_key(&record["compile_inputs"])? == receipt.compile_key,
         "Ling kernel records disagree with receipt");
     Ok(VerifiedLingDecodeReceipt { library, library_sha256: receipt.library_sha256, identity: expected })
 }
@@ -196,6 +215,18 @@ mod tests {
     use serde_json::{json, Value};
 
     const FORK: &str = "1111111111111111111111111111111111111111";
+
+    #[test]
+    fn compile_key_matches_python_for_reordered_nested_objects() {
+        // hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        let expected = "a647928e6dce4cf91c64e673eb75c48789b907cf4a1acb41c4b52d259cca1f30";
+        let mut data = json!({"z": [{"β": "\x7f🐉", "a": 1}, "a"], "a": {"z": true, "A": "é\n"}});
+        let reordered = json!({"a": {"A": "é\n", "z": true}, "z": [{"a": 1, "β": "\x7f🐉"}, "a"]});
+        assert_eq!(compile_key(&data).unwrap(), expected);
+        assert_eq!(compile_key(&reordered).unwrap(), expected);
+        data["z"].as_array_mut().unwrap().reverse();
+        assert_ne!(compile_key(&data).unwrap(), expected);
+    }
 
     fn key(format: LingRoutedFormat, role: LingRoutedRole, layer: usize, world: usize, rank: usize) -> LingBankKey {
         let cfg = Ling3Config::from_hf(&serde_json::from_str(include_str!("fixtures/config.json")).unwrap()).unwrap();
@@ -222,7 +253,7 @@ mod tests {
         let object = digest(b"object-byte-fixture");
         let abi = digest(b"header-byte-fixture");
         let inputs = json!({"target": identity.compute, "abi_sha256": abi});
-        let compile_key = digest(&serde_json::to_vec(&inputs).unwrap());
+        let compile_key = compile_key(&inputs).unwrap();
         let cubins = vec![digest(b"cubin-byte-fixture")];
         let records = json!({(record_key.clone()): {"object_sha256": object, "cubin_sha256": cubins,
             "abi_sha256": abi, "compile_key": compile_key, "compile_inputs": inputs}});
