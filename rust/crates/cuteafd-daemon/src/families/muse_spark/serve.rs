@@ -254,7 +254,7 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
     // The census admission charges: the planner's rule on the requested mode
     // (`on` that cannot bucket fails here, before any weight loads).
     let graph_buckets = cuteafd_loader::serving_capacity::muse_graphs::buckets(args.decode_graph_buckets.into(),
-        args.decode_graphs, decode_rows, formats.full).map_err(anyhow::Error::msg)?;
+        args.decode_graphs, decode_rows, formats.full, gpus).map_err(anyhow::Error::msg)?;
     let built = startup::admit(startup::Options { decode_graphs: args.decode_graphs, graph_buckets, full_format: formats.full, sliding_format: formats.sliding, host: cuteafd_loader::placement::families::muse_spark::HostInput {
         total: host_total, available: host_available, reserve: args.prefix.host_cache_headroom_bytes,
         prefix_bytes: match args.prefix.host_cache_bytes {

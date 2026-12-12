@@ -87,14 +87,22 @@ pub const BUCKETS_QUALIFIED: bool = false;
 
 /// Whether a Muse launch runs bucketed decode graphs, planned from the requested
 /// mode with the engine's rules (`muse_spark::live_rows::resolve`): `off` keeps
-/// exact rows; `auto` buckets a qualified family when decode graphs are on, the
-/// row cap is within [`BUCKET_MAX_ROWS`] and the full layers are not BMS pages;
-/// `on` with any of those unmet fails closed here, as at engine startup. The
-/// `*_live` exports are probed only by the engine (`auto` then keeps exact rows).
+/// exact rows; `auto` buckets a qualified family when decode graphs are on with a
+/// non-zero graph reserve on some of the `ranks` coordinator GPUs, the row cap
+/// is within [`BUCKET_MAX_ROWS`] and the full layers are not BMS pages; `on` with
+/// any of those unmet fails closed here, as at engine startup. The `*_live`
+/// exports are probed only by the engine (`auto` then keeps exact rows).
 pub fn buckets(mode: super::decode_graph_buckets::BucketsMode, decode_graphs: bool, decode_rows: u32,
-    full: cuteafd_core::GqaRowServingLayout) -> Result<bool, String> {
+    full: cuteafd_core::GqaRowServingLayout, ranks: usize) -> Result<bool, String> {
     use super::decode_graph_buckets::BucketsMode;
+    if mode == BucketsMode::Off { return Ok(false); }
+    // The engine sees no graph reserve (`DecodeGraphState::NoReserve`) when every
+    // rank's resolved reserve is zero: an explicit GPU_GRAPH_RESERVE=0 on any layout.
+    let no_reserve = decode_graphs && (0..ranks.max(1)).map(|rank| policy(ranks.max(1), 0, rank, true, false)
+        .map(|policy| policy.bytes == 0)).collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Muse graph reserve: {error}"))?.into_iter().all(|zero| zero);
     let ineligible = if !decode_graphs { Some("requires --decode-graphs true".to_owned()) }
+        else if no_reserve { Some("requires a non-zero GPU_GRAPH_RESERVE".to_owned()) }
         else if !(1..=BUCKET_MAX_ROWS).contains(&decode_rows) {
             Some(format!("DECODE_ROWS={decode_rows} is above the qualified {BUCKET_MAX_ROWS}-row ladder"))
         } else if full.bms_layout().is_some() { Some(format!("BMS full pages ({}) stay exact-row", full.label())) }

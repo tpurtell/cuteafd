@@ -267,7 +267,7 @@ mod tests {
                         let reasons = ineligible(rows, full);
                         let engine = resolve(mode, QUALIFIED, graphs, rows,
                             || LiveDecodeRequirements::checked(reasons.clone(), Vec::new()), &[]);
-                        let planned = buckets(BucketsMode::from(mode), graphs, rows as u32, full);
+                        let planned = buckets(BucketsMode::from(mode), graphs, rows as u32, full, 1);
                         match (engine, planned) {
                             (Ok(engine), Ok(planned)) => assert_eq!(engine, planned, "{mode:?} {graphs} {rows} {full:?}"),
                             (Err(_), Err(_)) => (),

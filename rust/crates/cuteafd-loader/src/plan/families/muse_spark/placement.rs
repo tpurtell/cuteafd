@@ -199,7 +199,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         if component == Component::Vision { report.encoder = Some(encoder); } else { report.audio_encoder = Some(encoder); }
     }
     let graph_buckets = match crate::serving_capacity::muse_graphs::buckets(opts.decode_graph_buckets,
-        opts.decode_graphs, opts.decode_rows, opts.muse_kv.full) {
+        opts.decode_graphs, opts.decode_rows, opts.muse_kv.full, gpus) {
         Ok(buckets) => buckets,
         Err(error) => {
             report.refuse_placement(error, "Use DECODE_GRAPH_BUCKETS=auto or off.");
