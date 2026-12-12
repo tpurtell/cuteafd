@@ -45,7 +45,8 @@ pub fn apply_fidelity(info: &ServerInfo, check: &mut Check) {
     // A report graded where its checkpoint was on disk keeps that verdict when
     // it is re-read where the checkpoint is not: the metadata that set the
     // note cannot be consulted, so the stored note and status stand.
-    if check.status == CheckStatus::Info
+    if !aggregate_only
+        && check.status == CheckStatus::Info
         && check.note.as_deref() == Some(CALIBRATED_W4A4)
         && !checkpoint_readable(info)
     {
@@ -165,6 +166,27 @@ mod tests {
         let check = report.baseline.as_ref().unwrap().quality.check("fidelity").unwrap();
         assert_eq!(check.note.as_deref(), Some(CALIBRATED_W4A4));
         assert_eq!(check.status, CheckStatus::Info);
+    }
+
+    #[test]
+    fn stored_calibrated_note_never_overrides_the_minimax_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut report = nvfp4_card(tmp.path(), experts("NVFP4"));
+        report.server.family = Some("minimax_m3".into());
+        report.server.configuration.snapshot = Some(tmp.path().join("elsewhere").display().to_string());
+        let panel = crate::sample::full_report();
+        let mut run: crate::fidelity::Run = serde_json::from_value(
+            panel.panel("fidelity").unwrap().latest().unwrap()["decode"].clone()).unwrap();
+        run.precision = Some(crate::fidelity_precision::Precision::new(4.0, "nvfp4", false, "test").unwrap());
+        for p in &mut run.score.records { p.kl = 0.5; }
+        let check = report.baseline.as_mut().unwrap().quality.checks.iter_mut().find(|c| c.id == "fidelity").unwrap();
+        check.set("run", json!(run));
+        check.status = CheckStatus::Info;
+        check.note = Some(CALIBRATED_W4A4.into());
+        reconcile(&mut report);
+        let check = report.baseline.as_ref().unwrap().quality.check("fidelity").unwrap();
+        assert_eq!(check.note, None);
+        assert_eq!(check.status, CheckStatus::Fail);
     }
 
     #[test]
