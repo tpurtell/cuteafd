@@ -1085,20 +1085,25 @@ def inkling2_mini_fir_programs():
     return out
 
 
-def inkling2_mini_input_quant_program():
-    """Group-32 MXFP8 wire quantizer for Inkling 2 Mini layers 20-23 (H=2304, row_bytes=2376)."""
+def inkling2_mini_input_quant_program(*, live_rows: bool = False):
+    """Group-32 MXFP8 wire quantizer for Inkling 2 Mini layers 20-23 (H=2304, row_bytes=2376).
+
+    ``live_rows`` builds the zero-waste ``*_live`` twin (#650, ``live_programs.inkling2_mini``):
+    the same quantizer plus a trailing ``live_rows_ptr``, as Inkling 2 Small's."""
     import torch
     from b12x._lib.quant.mxfp8_rows import compile_mxfp8_rows_quant_aot
     from b12x.integration.cuteafd._common import AotProgram, Operand, Scalar
-    compiled = compile_mxfp8_rows_quant_aot(size_k=2304, expected_m=80, amax_floor=0., wire_rows=True)
-    return AotProgram(name="inkling2_mini_expert_input_quant", compiled=compiled,
-        operands=(Operand("source_ptr", torch.bfloat16, "[rows,2304]"),
+    from b12x.integration.cuteafd._live_rows import with_live_rows
+    compiled = compile_mxfp8_rows_quant_aot(size_k=2304, expected_m=80, amax_floor=0., wire_rows=True,
+                                            live_rows=live_rows)
+    return AotProgram(name="inkling2_mini_expert_input_quant" + ("_live" if live_rows else ""), compiled=compiled,
+        operands=with_live_rows((Operand("source_ptr", torch.bfloat16, "[rows,2304]"),
                   Operand("values_ptr", torch.uint32, "[rows,594]", "out"),
                   Operand("scale_rows_ptr", torch.uint8, "values_ptr+2304", "out", align=1),
-                  Operand("scale_mma_ptr", torch.uint8, "unused")),
+                  Operand("scale_mma_ptr", torch.uint8, "unused")), live_rows),
         scalars=(Scalar("m"), Scalar("grid_x")),
         geometry=dict(hidden=2304, row_bytes=2376, expected_m=80, amax_floor=0.,
-                      exact_row_cap=2**31-1))
+                      exact_row_cap=2**31-1, **({"live_rows": True} if live_rows else {})))
 
 
 def inkling2_mini_projection_shapes():
@@ -3899,7 +3904,7 @@ def build_worklist(args, props):
                 work.append(("inkling_draft", suffix, op, params, compile_))
                 existing_all.add(("inkling_draft", suffix))
         work.append(("inkling2_mini", "expert_input_quant", "expert_input_quant", {"max_rows": 4096},
-                     inkling2_mini_input_quant_program))
+                     functools.partial(inkling2_mini_input_quant_program)))
         bf16_shapes, f32_shapes = inkling2_mini_projection_shapes()
         for k, n in sorted(bf16_shapes):
             suffix = f"k{k}_n{n}"
