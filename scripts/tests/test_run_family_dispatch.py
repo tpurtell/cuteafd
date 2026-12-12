@@ -117,8 +117,8 @@ def test_kimi_native_exlr8_manifest_forwards_flags_and_rejects_v2_prefill_activa
 
 
 def _refused_by_the_real_launcher(tmp_path: Path, hf: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    """Run the checkout's run-family.sh with options that it refuses. Before it reads them, it removes stale
-    container markers from its HOME, and checks their containers with docker or ssh. So this has its own
+    """Run the checkout's run-family.sh with options that it refuses. Once it reads its configuration, it
+    removes stale container markers from its HOME, and checks their containers with docker or ssh. So this has its own
     HOME with no markers, and its PATH has only fake docker and ssh and the tools it needs. It must not
     use either fake or change any file."""
     own, outside, tools, calls = (tmp_path / name for name in ("own-home", "outside-home", "own-tools", "docker-or-ssh-calls"))
@@ -145,6 +145,70 @@ def _refused_by_the_real_launcher(tmp_path: Path, hf: Path, *args: str) -> subpr
     assert _files(own, folders=True) == before[0], "the launcher changed its own HOME"
     assert not calls.exists(), "the launcher used docker or ssh"
     return result
+
+
+def _write_cleanup_marker(folder: Path, entries: list[dict]) -> Path:
+    """Another instance's unconfirmed teardown, in the HOME of a launch in `folder` (see _launch_environment)."""
+    marker = folder / "home/.cache/cuteafd/instances/other-run/unconfirmed-containers.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text(json.dumps(entries))
+    return marker
+
+
+_GLMF_SPARKS = "RTX_GPUS=1\nSPECULATOR=off\nVISION=off\nAUDIO=off\nSPARK_COUNT={}\n"
+_DOWN_WORKER = {"host": "h1", "container": "cuteafd-spark-expert-h1-19441", "error": "removal unconfirmed"}
+
+
+@pytest.mark.parametrize("keys", [_GLMF_SPARKS.format(1), _GLMF_SPARKS.format(0) + "EXPERT_BACKEND=local\n"])
+def test_unconfirmed_teardown_on_an_unused_host_does_not_block_a_launch(tmp_path, keys):
+    """#682: a Spark that went down with another instance's worker on it blocks only launches that use it."""
+    marker = _write_cleanup_marker(tmp_path, [_DOWN_WORKER])
+    result = _family_launch_result(tmp_path, GLMF_CONFIG, "test/glmf", keys,
+                                   extra_env={"STUB_SSH_DOWN": "h1"})
+    assert result.returncode == 0, result.stderr
+    assert "other-run has unconfirmed container cuteafd-spark-expert-h1-19441 on host h1" in result.stderr
+    assert json.loads(marker.read_text()) == [_DOWN_WORKER], "an unverified entry stays for launches on h1"
+
+
+def test_unconfirmed_teardown_refuses_a_launch_on_its_host(tmp_path):
+    marker = _write_cleanup_marker(tmp_path, [_DOWN_WORKER])
+    result = _family_launch_result(tmp_path, GLMF_CONFIG, "test/glmf", _GLMF_SPARKS.format(2),
+                                   extra_env={"STUB_SSH_DOWN": "h1"})
+    assert result.returncode == 2, result.stderr
+    assert ("refusing launch on raptor, h0, h1: unconfirmed container teardown: instance other-run: "
+            "container cuteafd-spark-expert-h1-19441 on host h1") in result.stderr, result.stderr
+    assert "expertd-native" not in result.stderr
+    assert marker.exists()
+    # Reachable, but the container is still there: the refusal stays.
+    marker = _write_cleanup_marker(tmp_path / "present", [_DOWN_WORKER])
+    result = _family_launch_result(tmp_path / "present", GLMF_CONFIG, "test/glmf", _GLMF_SPARKS.format(2),
+                                   extra_env={"STUB_CONTAINER_PRESENT": "abc123"})
+    assert result.returncode == 2 and "host h1" in result.stderr, result.stderr
+    assert marker.exists()
+
+
+def test_recovered_host_clears_the_unconfirmed_teardown(tmp_path):
+    down = {"host": "h3", "container": "cuteafd-spark-expert-h3-19441"}
+    marker = _write_cleanup_marker(tmp_path, [_DOWN_WORKER, down])
+    result = _family_launch_result(tmp_path, GLMF_CONFIG, "test/glmf", _GLMF_SPARKS.format(2),
+                                   extra_env={"STUB_SSH_DOWN": "h3"})
+    assert result.returncode == 0, result.stderr
+    assert json.loads(marker.read_text()) == [down], "h1 answered without the container; h3 is still down"
+    marker = _write_cleanup_marker(tmp_path / "again", [down])
+    result = _family_launch_result(tmp_path / "again", GLMF_CONFIG, "test/glmf", _GLMF_SPARKS.format(2))
+    assert result.returncode == 0, result.stderr
+    assert not marker.exists()
+
+
+def test_unreadable_cleanup_marker_refuses_every_launch(tmp_path):
+    marker = _write_cleanup_marker(tmp_path, [])
+    marker.write_text("{truncated")
+    result = subprocess.run(["python3", "-I", str(ROOT / "scripts/lib/cleanup-markers.py"),
+                             "--instances", str(marker.parent.parent), "--hosts", "raptor"],
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 1
+    assert result.stdout.strip() == f"instance other-run: unreadable teardown marker {marker}"
+    assert marker.read_text() == "{truncated"
 
 
 def test_glm_flash_config_goes_to_run_family(tmp_path: Path) -> None:
@@ -780,6 +844,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                        cuda_total_bytes if cuda_total_bytes is not None else gpu_total_mib * 2**20)
     copy_input(ROOT / "scripts" / "lib" / "cdi-gpus.sh", repo / "scripts" / "lib")
     copy_input(ROOT / "scripts" / "lib" / "coordinator-gpus.py", repo / "scripts" / "lib")
+    copy_input(ROOT / "scripts" / "lib" / "cleanup-markers.py", repo / "scripts" / "lib")
     # release-common.sh stages serving_capacity.rs through shared_inputs.
     native_v41 = family_config.get("model_type") == "deepseek_v41"
     if native_v41:
@@ -864,6 +929,12 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
         # multiple write(2) calls for multiline args (declare -f) or long
         # lines (2016 B on Homebrew bash 5.3.20, 4096 B on system bash).
         (bin_dir / tool).write_text('#!/usr/bin/env bash\n' + stub_log
+                                    # The launch preflight's container checks: STUB_SSH_DOWN is unreachable,
+                                    # STUB_CONTAINER_PRESENT is still listed on every host.
+                                    + ('case "$*" in *"docker ps -aq --filter name=^"*) '
+                                       '[[ -z "${STUB_SSH_DOWN:-}" || " $* " != *" $STUB_SSH_DOWN "* ]] || exit 255; '
+                                       '[[ -z "${STUB_CONTAINER_PRESENT:-}" ]] || echo "$STUB_CONTAINER_PRESENT"; exit 0 ;; esac\n'
+                                       if tool == "ssh" else '')
                                     + ('case "$*" in *"python3 -I -"*) echo ' + repr(json.dumps({"bytes": 124211863552, "boot_id": "fixture", "age_seconds": 0, "cached": False})) + '; exit 0 ;; esac\n' if tool == "ssh" else '')
                                     + ('case "$*" in *"docker run --rm"*"python3"*) exit 2 ;; esac\n'
                                        if preflight_error and tool == "ssh" else '') +

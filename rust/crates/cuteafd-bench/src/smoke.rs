@@ -14,7 +14,7 @@ use crate::report::Report;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -1731,13 +1731,21 @@ fn teardown_until(name: &str, config: &HashMap<String, String>, log: &mut File, 
     });
     let failures = failures.into_inner().unwrap();
     let marker = cleanup_marker(config, &tools.instances);
+    let parent = marker.parent().context("cleanup marker parent")?;
     if failures.is_empty() {
-        if marker.exists() { std::fs::remove_file(&marker)?; }
+        if marker.exists() {
+            let _lock = lock_marker_dir(parent)?;
+            match std::fs::remove_file(&marker) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+                _ => {}
+            }
+        }
         let _ = writeln!(log, "teardown {name} ({coordinator})");
         Ok(())
     } else {
-        std::fs::create_dir_all(marker.parent().context("cleanup marker parent")?)?;
-        std::fs::write(&marker, serde_json::to_vec_pretty(&failures)?)?;
+        std::fs::create_dir_all(parent)?;
+        let _lock = lock_marker_dir(parent)?;
+        write_marker_atomic(&marker, &failures)?;
         bail!("unconfirmed container teardown: {} (marker {})", serde_json::to_string(&failures)?, marker.display());
     }
 }
@@ -1787,36 +1795,118 @@ fn wait_container_absent(host: &str, container: &str, tools: &Tools, deadline: O
     }
 }
 
-/// A bounded launch-time check; failures never count as absence.
-fn marker_container_absent(entry: &Value, tools: &Tools) -> bool {
-    let (Some(host), Some(container)) = (entry["host"].as_str(), entry["container"].as_str()) else { return false };
-    is_absent(&container_absence(host, container, tools, Duration::from_secs(INSPECT_S + 5)))
+/// Serializes marker rewrites (teardown, launch-time pruning) on the instance
+/// directory's flock: a prune re-reads under it, so a concurrent teardown's
+/// entries are never lost.
+fn lock_marker_dir(dir: &Path) -> Result<File> {
+    let lock = File::open(dir).with_context(|| format!("{}", dir.display()))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
-/// Refuses a launch while any instance has an unconfirmed-teardown marker,
-/// unless every container it lists is now verifiably absent (the marker was
-/// stale: a slow removal finished after teardown gave up); then it is deleted.
-fn check_cleanup_markers(tools: &Tools) -> Result<()> {
+/// Replaces the marker in one rename (readers never see a partial file).
+fn write_marker_atomic(marker: &Path, entries: &[Value]) -> Result<()> {
+    let mut temporary = tempfile::NamedTempFile::new_in(marker.parent().context("cleanup marker parent")?)?;
+    temporary.write_all(&serde_json::to_vec_pretty(entries)?)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(marker)?;
+    Ok(())
+}
+
+fn read_marker(marker: &Path) -> Option<Vec<Value>> {
+    std::fs::read_to_string(marker).ok().and_then(|text| serde_json::from_str(&text).ok())
+}
+
+fn marker_entry_key(entry: &Value) -> Option<(String, String)> {
+    let host = entry["host"].as_str().filter(|h| !h.is_empty())?;
+    let container = entry["container"].as_str().filter(|c| !c.is_empty())?;
+    Some((host.to_string(), container.to_string()))
+}
+
+/// Drops the verified-absent entries from the marker as it is now; deletes an
+/// emptied marker. Returns what remains (`None`: unreadable).
+fn prune_marker(marker: &Path, absent: &BTreeSet<(String, String)>) -> Result<Option<Vec<Value>>> {
+    let _lock = lock_marker_dir(marker.parent().context("cleanup marker parent")?)?;
+    if !marker.exists() { return Ok(Some(Vec::new())); }
+    let Some(entries) = read_marker(marker) else { return Ok(None) };
+    let count = entries.len();
+    let remaining: Vec<Value> = entries.into_iter()
+        .filter(|entry| marker_entry_key(entry).is_none_or(|key| !absent.contains(&key))).collect();
+    if remaining.is_empty() {
+        std::fs::remove_file(marker)?;
+    } else if remaining.len() != count {
+        write_marker_atomic(marker, &remaining)?;
+    }
+    Ok(Some(remaining))
+}
+
+/// The hosts a launch of `config` may use: raptor (its coordinator) plus every
+/// Spark it may select, a superset of the planner's pick. The same rule as
+/// run-family.sh's marker_launch_hosts; SPARK_COUNT and SPARK_HOSTS from the
+/// environment win, as in the launcher.
+fn launch_hosts(config: &HashMap<String, String>) -> BTreeSet<String> {
+    let get = |key: &str| {
+        matches!(key, "SPARK_COUNT" | "SPARK_HOSTS").then(|| std::env::var(key).ok()).flatten()
+            .or_else(|| config.get(key).cloned()).filter(|value| !value.is_empty())
+    };
+    let mut hosts = BTreeSet::from(["raptor".to_string()]);
+    if get("EXPERT_BACKEND").as_deref() == Some("local") { return hosts; }
+    let mut listed: Vec<String> = match get("SPARK_HOSTS") {
+        Some(csv) => csv.split(',').filter(|host| !host.is_empty()).map(String::from).collect(),
+        None => (0..8).map_while(|rank| get(&format!("SPARK_{rank}_HOST"))).collect(),
+    };
+    if let Some(count) = get("SPARK_COUNT").filter(|c| c.bytes().all(|b| b.is_ascii_digit())).and_then(|c| c.parse().ok()) {
+        listed.truncate(count);
+    }
+    hosts.extend(listed);
+    hosts
+}
+
+/// Launch preflight over every instance's unconfirmed-teardown marker. Each
+/// listed container is re-checked (in parallel, bounded; a failed check never
+/// counts as absence) and a verifiably absent one is cleared from its marker.
+/// A remaining entry refuses the launch only when its host is in `hosts` (an
+/// unreadable marker or an entry without a host refuses every launch).
+fn check_cleanup_markers(tools: &Tools, hosts: &BTreeSet<String>) -> Result<()> {
     let root = &tools.instances;
     if !root.exists() { return Ok(()); }
+    let mut markers = Vec::new();
     for instance in std::fs::read_dir(root)? {
         let marker = instance?.path().join("unconfirmed-containers.json");
-        if marker.exists() {
-            let listed = std::fs::read_to_string(&marker).ok().and_then(|text| serde_json::from_str::<Vec<Value>>(&text).ok());
-            if let Some(listed) = listed {
-                let count = listed.len();
-                let remaining: Vec<_> = listed.into_iter().filter(|entry| !marker_container_absent(entry, tools)).collect();
-                if remaining.is_empty() {
-                    std::fs::remove_file(&marker)?;
-                    eprintln!("cleared stale cleanup marker {}: all {count} listed containers are now absent", marker.display());
-                    continue;
-                }
-                if remaining.len() != count {
-                    std::fs::write(&marker, serde_json::to_vec_pretty(&remaining)?)?;
-                }
-            }
-            bail!("refusing launch: unconfirmed container teardown in {}: {}", marker.display(), std::fs::read_to_string(&marker)?);
+        if marker.exists() { markers.push(marker); }
+    }
+    markers.sort();
+    let keys: BTreeSet<(String, String)> = markers.iter().filter_map(|marker| read_marker(marker)).flatten()
+        .filter_map(|entry| marker_entry_key(&entry)).collect();
+    let absent: BTreeSet<(String, String)> = std::thread::scope(|scope| {
+        let checks: Vec<_> = keys.iter().map(|key| (key, scope.spawn(move ||
+            is_absent(&container_absence(&key.0, &key.1, tools, Duration::from_secs(INSPECT_S + 5)))))).collect();
+        checks.into_iter().filter_map(|(key, check)| check.join().unwrap_or(false).then(|| key.clone())).collect()
+    });
+    let mut refusals = Vec::new();
+    for marker in &markers {
+        let instance = marker.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let Some(remaining) = prune_marker(marker, &absent)? else {
+            refusals.push(format!("instance {instance}: unreadable teardown marker {}", marker.display()));
+            continue;
+        };
+        if remaining.is_empty() {
+            eprintln!("cleared cleanup marker {}: its containers are verifiably gone", marker.display());
+            continue;
         }
+        for entry in &remaining {
+            match marker_entry_key(entry) {
+                None => refusals.push(format!("instance {instance}: malformed entry {entry} in {}", marker.display())),
+                Some((host, container)) if hosts.contains(&host) => refusals.push(format!(
+                    "instance {instance}: container {container} on host {host} (removal unconfirmed; marker {})", marker.display())),
+                Some((host, container)) => eprintln!(
+                    "note: instance {instance} has unconfirmed container {container} on host {host}, which this launch does not use"),
+            }
+        }
+    }
+    if !refusals.is_empty() {
+        bail!("refusing launch on {}: unconfirmed container teardown: {}",
+            hosts.iter().cloned().collect::<Vec<_>>().join(", "), refusals.join("; "));
     }
     Ok(())
 }
@@ -1876,7 +1966,7 @@ fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: 
     let result = (|| -> Result<Option<Report>> {
         let config_path = write_config(entry, repo, configs, parallel)?;
         let config = read_config(&config_path)?;
-        check_cleanup_markers(&inflight.tools)?;
+        check_cleanup_markers(&inflight.tools, &launch_hosts(&config))?;
         let port = entry.port(&config);
         let mut command = Command::new(repo.join("run.sh"));
         command.arg("--config").arg(&config_path).arg("--restart").args(entry.run_args.clone().unwrap_or_default())
@@ -2906,7 +2996,7 @@ while True:
         assert!(error.contains("kiwi") && error.contains("cuteafd-spark-expert-kiwi-19441"), "{error}");
         let marker = cleanup_marker(&config, &inflight.tools.instances);
         assert!(marker.exists());
-        assert!(check_cleanup_markers(&inflight.tools).unwrap_err().to_string().contains("kiwi"));
+        assert!(check_cleanup_markers(&inflight.tools, &launch_hosts(&config)).unwrap_err().to_string().contains("kiwi"));
         // The bounded retry cannot silently unregister a still-unconfirmed host.
         assert!(inflight.cancel_all().is_empty());
         assert!(inflight.launches.lock().unwrap().contains_key("failed"));
@@ -2919,7 +3009,7 @@ while True:
         inflight.cancel_all();
         assert!(inflight.launches.lock().unwrap().is_empty());
         assert!(!marker.exists());
-        check_cleanup_markers(&inflight.tools).unwrap();
+        check_cleanup_markers(&inflight.tools, &launch_hosts(&config)).unwrap();
     }
 
     #[test]
@@ -3022,7 +3112,7 @@ while True:
         let marker = write_marker(&tools, serde_json::json!([
             {"host": "raptor", "container": "cuteafd-coordinator-stale"},
             {"host": "kiwi", "container": "cuteafd-spark-expert-kiwi-19441"}]));
-        check_cleanup_markers(&tools).unwrap();
+        check_cleanup_markers(&tools, &hosts(&["raptor", "kiwi"])).unwrap();
         assert!(!marker.exists());
     }
 
@@ -3034,7 +3124,7 @@ while True:
         let worker = serde_json::json!({"host": "kiwi", "container": "cuteafd-spark-expert-kiwi-19441"});
         let marker = write_marker(&tools, serde_json::json!([
             {"host": "raptor", "container": "cuteafd-coordinator-stale"}, worker]));
-        assert!(check_cleanup_markers(&tools).is_err());
+        assert!(check_cleanup_markers(&tools, &hosts(&["raptor", "kiwi"])).is_err());
         let remaining: Vec<Value> = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
         assert_eq!(remaining, vec![worker]);
     }
@@ -3045,13 +3135,60 @@ while True:
         let tools = fake_tools(root.path(), &root.path().join("calls.log"));
         let marker = write_marker(&tools, serde_json::json!([{"host": "raptor", "container": "cuteafd-coordinator-stale"}]));
         std::fs::write(&tools.docker, "#!/bin/sh\necho abc123\n").unwrap();
-        assert!(check_cleanup_markers(&tools).unwrap_err().to_string().contains("refusing launch"));
+        assert!(check_cleanup_markers(&tools, &hosts(&["raptor"])).unwrap_err().to_string().contains("refusing launch"));
         assert!(marker.exists());
         // Failed verification (ssh unreachable) is not evidence of absence.
         let marker = write_marker(&tools, serde_json::json!([{"host": "kiwi", "container": "cuteafd-spark-expert-kiwi-19441"}]));
         std::fs::write(&tools.ssh, "#!/bin/sh\nexit 255\n").unwrap();
-        assert!(check_cleanup_markers(&tools).is_err());
+        assert!(check_cleanup_markers(&tools, &hosts(&["raptor", "kiwi"])).is_err());
         assert!(marker.exists());
+        // A reachable Spark that still lists the container keeps the refusal.
+        std::fs::write(&tools.ssh, "#!/bin/sh\necho abc123\n").unwrap();
+        assert!(check_cleanup_markers(&tools, &hosts(&["raptor", "kiwi"])).is_err());
+        assert!(marker.exists());
+    }
+
+    fn hosts(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn config_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect()
+    }
+
+    #[test]
+    fn launch_hosts_follow_the_launchers_spark_selection() {
+        let pool = [("SPARK_0_HOST", "ostrich"), ("SPARK_1_HOST", "dodo"), ("SPARK_2_HOST", "emu")];
+        let with = |extra: &[(&str, &str)]| launch_hosts(&config_of(&[&pool[..], extra].concat()));
+        assert_eq!(with(&[]), hosts(&["raptor", "ostrich", "dodo", "emu"]));
+        assert_eq!(with(&[("SPARK_COUNT", "0")]), hosts(&["raptor"]));
+        assert_eq!(with(&[("SPARK_COUNT", "1")]), hosts(&["raptor", "ostrich"]));
+        assert_eq!(with(&[("EXPERT_BACKEND", "local")]), hosts(&["raptor"]));
+        assert_eq!(with(&[("SPARK_HOSTS", "emu,kiwi"), ("SPARK_COUNT", "2")]), hosts(&["raptor", "emu", "kiwi"]));
+    }
+
+    #[test]
+    fn unconfirmed_container_on_an_unused_host_does_not_block_other_launches() {
+        let root = tempfile::tempdir().unwrap();
+        let tools = fake_tools(root.path(), &root.path().join("calls.log"));
+        // dodo is down: its container can be neither removed nor checked.
+        std::fs::write(&tools.ssh, "#!/bin/sh\nexit 255\n").unwrap();
+        let worker = serde_json::json!({"host": "dodo", "container": "cuteafd-spark-expert-dodo-24530"});
+        let marker = write_marker(&tools, serde_json::json!([worker]));
+        let pool = [("SPARK_0_HOST", "ostrich"), ("SPARK_1_HOST", "dodo")];
+        // A 1-RTX card (no Sparks) and a card on ostrich alone launch.
+        let rtx_only = launch_hosts(&config_of(&[&pool[..], &[("SPARK_COUNT", "0"), ("EXPERT_BACKEND", "local")]].concat()));
+        check_cleanup_markers(&tools, &rtx_only).unwrap();
+        check_cleanup_markers(&tools, &launch_hosts(&config_of(&[&pool[..], &[("SPARK_COUNT", "1")]].concat()))).unwrap();
+        assert!(marker.exists(), "an unverified entry is kept for the launches that use its host");
+        // A card that may use dodo is refused, naming the instance, host and container.
+        let error = check_cleanup_markers(&tools, &launch_hosts(&config_of(&pool))).unwrap_err().to_string();
+        assert!(error.contains("instance stale") && error.contains("host dodo")
+            && error.contains("cuteafd-spark-expert-dodo-24530"), "{error}");
+        // dodo is back and the container is gone: the next launch clears the marker.
+        std::fs::write(&tools.ssh, "#!/bin/sh\nexit 0\n").unwrap();
+        check_cleanup_markers(&tools, &rtx_only).unwrap();
+        assert!(!marker.exists());
     }
 
     #[test]
