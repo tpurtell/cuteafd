@@ -95,8 +95,11 @@ pub const BUCKET_MAX_ROWS: u32 = 64;
 
 /// Whether Muse bucketed decode graphs have cleared the #300 qualification
 /// (bitwise lossless set, fidelity verdict, graph VRAM and the paired card bar).
-/// The engine's resolver and this planner rule read the same flag.
-pub const BUCKETS_QUALIFIED: bool = false;
+/// The engine's resolver and this planner rule read the same flag. Qualified
+/// (#649): K4-MC original min and max cards with DFlash2, 10/10 lossless and
+/// bitwise off/on parity, identical fidelity, graph VRAM -89%/-83%, matched
+/// pairs C1-C16 within 0.981-1.034.
+pub const BUCKETS_QUALIFIED: bool = true;
 
 /// Whether a Muse launch runs bucketed decode graphs, planned from the requested
 /// mode with the engine's rules (`muse_spark::live_rows::resolve`): `off` keeps

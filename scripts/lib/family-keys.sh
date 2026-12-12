@@ -536,13 +536,14 @@ family_prefill_mode() {
 # zero-waste `*d_live_rows` bucketed decode/verify graphs (#300): unset/auto
 # defaults to ON when *_live programs/ABI and thresholds align (glm5_flash #299,
 # minimax_m3 #321, deepseek_v4 #317, deepseek_v41 #383, glm5 [GLM 5.3 + ML4] #315,
-# step5 #319, mimo_v2 [V2.6 Pro] #312, qwen4/qwen4_moe #313, kimi_k3 [Kimi K3 / K3.1] #316, ernie55_flash #314).
+# step5 #319, mimo_v2 [V2.6 Pro] #312, qwen4/qwen4_moe #313, kimi_k3 [Kimi K3 / K3.1] #316, ernie55_flash #314,
+# muse_spark #649).
 # The single launcher list: docs/options.md's DECODE_GRAPH_BUCKETS matrix row and
 # the daemon's serve commands (commands/family.rs) are tested against it.
-DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES=(glm5_flash minimax_m3 deepseek_v4 deepseek_v41 glm5 step5 mimo_v2 qwen4 qwen4_moe kimi_k3 ernie55_flash)
-# Wired families under qualification (ergo, lfm3, muse_spark): `on` captures zero-waste
+DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES=(glm5_flash minimax_m3 deepseek_v4 deepseek_v41 glm5 step5 mimo_v2 qwen4 qwen4_moe kimi_k3 ernie55_flash muse_spark)
+# Wired families under qualification (ergo, lfm3): `on` captures zero-waste
 # buckets, auto and off keep the exact padded ladder outside a measured profile.
-DECODE_GRAPH_BUCKET_WIRED_FAMILIES=(ergo lfm3 muse_spark)
+DECODE_GRAPH_BUCKET_WIRED_FAMILIES=(ergo lfm3)
 family_supports_decode_graph_buckets() {
   local family
   for family in "${DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES[@]}"; do
