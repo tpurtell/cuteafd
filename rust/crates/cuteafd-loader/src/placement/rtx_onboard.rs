@@ -127,6 +127,36 @@ pub fn exl3_rank_package(catalog: &crate::OfficialV41Catalog, manifest: Option<&
     Ok(root.join(layout))
 }
 
+/// Whether an RTX package rank root (`<package>/rtx-tp<n>`) ships FITQ WS A8 prefill programs:
+/// any `m<capacity>-a8` export with its manifest. Which capacities need one is checked where
+/// they bind ([`routed_capacity_manifest`]).
+pub fn package_ships_a8(root: &std::path::Path) -> Result<bool> {
+    for entry in std::fs::read_dir(root).with_context(|| format!("read {}", root.display()))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let a8 = name.to_str().and_then(|name| name.strip_prefix('m')).and_then(|rest| rest.strip_suffix("-a8"))
+            .is_some_and(|capacity| !capacity.is_empty() && capacity.bytes().all(|b| b.is_ascii_digit()));
+        if a8 && entry.path().join("v41_exl3.json").is_file() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The routed prefill policy the RTX `tp` package of `catalog`'s experts runs under the
+/// requested `fitq_prefill`: [`crate::plan::fitq_prefill::Policy::routed_for`] of whether the
+/// installed package ships A8 prefill programs. Exact for MCG/MUL1 and for `exact` without
+/// reading the package.
+pub fn exl3_routed_prefill(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, tp: usize,
+    fitq_prefill: crate::plan::fitq_prefill::Policy) -> Result<crate::plan::fitq_prefill::Policy> {
+    use crate::plan::fitq_prefill::Policy;
+    let exl3 = catalog.exl3().context("EXL3 onboarding needs EXL3 expert headers")?;
+    if exl3.codebook() != crate::Exl3Codebook::Fitq || fitq_prefill == Policy::Exact {
+        return Ok(Policy::Exact);
+    }
+    Ok(fitq_prefill.routed_for(exl3.codebook(), package_ships_a8(&exl3_rank_package(catalog, manifest, tp)?)?))
+}
+
 /// The export manifest one routed capacity runs: `m<capacity>`, or a FITQ checkpoint's
 /// `m<capacity>-a8` prefill sibling under `FITQ_PREFILL=int8`. A missing or mislabeled
 /// sibling fails closed; it never sizes (or runs) another precision.
@@ -150,14 +180,14 @@ pub(crate) fn exl3_workspace_exact(catalog: &crate::OfficialV41Catalog, manifest
 }
 
 /// Physical workspace and F32 routed output of the selected RTX package. `fitq_prefill`
-/// selects a FITQ checkpoint's `m<capacity>-a8` prefill siblings (`FITQ_PREFILL=int8`; t4/t6
-/// and SyAv t2/t3), as the engine binds them; every other codebook and `exact` size the A16
-/// exports ([`crate::plan::fitq_prefill::Policy::routed_for`]).
+/// selects a FITQ checkpoint's `m<capacity>-a8` prefill siblings (`FITQ_PREFILL=int8`) when
+/// the package ships them, as the engine binds them; every other codebook, a FITQ package
+/// without A8 programs and `exact` size the A16 exports ([`exl3_routed_prefill`]).
 pub(crate) fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
     tp: usize, fitq_prefill: crate::plan::fitq_prefill::Policy) -> Result<Vec<(String, u64)>> {
     ensure!([1, 2].contains(&tp) && (1..=4096).contains(&rows), "RTX EXL3 workspace geometry");
     let exl3 = catalog.exl3().context("EXL3 onboarding needs EXL3 expert headers")?;
-    let fitq_prefill = fitq_prefill.routed_for(exl3.codebook(), exl3.decoder_tiers());
+    let fitq_prefill = exl3_routed_prefill(catalog, manifest, tp, fitq_prefill)?;
     let shape = catalog.routed_experts();
     let geometry = shape.geometry()?;
     let root = exl3_rank_package(catalog, manifest, tp)?;

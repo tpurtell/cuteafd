@@ -39,7 +39,8 @@ impl Exl3Rank {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exl3Experts {
     pub codebook: crate::Exl3Codebook,
-    /// The routed prefill policy the experts run (`Policy::routed_for` of the requested one).
+    /// The routed prefill policy the experts run: the requested one when the installed package
+    /// ships A8 prefill programs, else exact (`rtx_onboard::exl3_routed_prefill`).
     pub fitq_prefill: crate::plan::fitq_prefill::Policy,
     /// The bound capacity: `max(prefill unit rows, decode rows)`.
     pub rows: usize,
@@ -53,12 +54,12 @@ impl Exl3Experts {
     pub fn read(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, layers: usize,
         gpus: usize, rows: usize, fitq_prefill: crate::plan::fitq_prefill::Policy) -> Result<Self> {
         let exl3 = catalog.exl3().context("Qwen4 MoE MC routed experts need EXL3 headers")?;
-        let fitq_prefill = fitq_prefill.routed_for(exl3.codebook(), exl3.decoder_tiers());
         let shape = catalog.routed_experts();
         ensure!(shape.geometry()?.same_shape(&cuteafd_core::ExpertGeometry::QWEN4_MOE),
             "Qwen4 MoE EXL3 experts must have the qwen4moe routed geometry");
         ensure!((1..=2).contains(&gpus) && layers > 0 && shape.first_layer == 0 && layers <= shape.layers,
             "Qwen4 MoE EXL3 experts need 1 or 2 RTX ranks over the routed prefix");
+        let fitq_prefill = crate::placement::rtx_onboard::exl3_routed_prefill(catalog, manifest, gpus, fitq_prefill)?;
         let ranks = (0..gpus).map(|rank| -> Result<Exl3Rank> {
             let regions = (0..layers).map(|layer| -> Result<(String, usize)> {
                 let name = if gpus == 1 { format!("BackboneFull {{ layer: {layer} }}.0") }

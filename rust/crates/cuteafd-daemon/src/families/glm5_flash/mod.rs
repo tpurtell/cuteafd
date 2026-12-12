@@ -3277,8 +3277,7 @@ impl Opened {
             // direct-reduce (#587), which replies BF16 token sums: it has no rotated FC2 rows for
             // the fused compressed reply. Refuse the combination here, before any unit is sent.
             cuteafd_loader::plan::fitq_prefill::check_spark_replies(args.fitq_prefill,
-                self.experts.as_ref().and_then(|catalog| catalog.exl3()).map(|exl3| (exl3.codebook(), exl3.decoder_tiers())),
-                spark,
+                self.experts.as_ref().and_then(|catalog| catalog.exl3()).map(|exl3| exl3.codebook()), spark,
                 cuteafd_core::spark_reply::requested().prefill(false))?;
             if spark || args.skip_experts {
                 let mut expert_args = args.clone();

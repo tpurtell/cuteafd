@@ -491,3 +491,51 @@ fn mc_spark_placement_takes_k4_and_refuses_k2_k3_until_their_layouts_exist() -> 
     }
     Ok(())
 }
+
+/// FITQ_PREFILL=int8 follows the installed package's A8 prefill programs, not a width list
+/// (#680): every FITQ package that ships `m<capacity>-a8` siblings (t4/t6 and SyAv t2/t3)
+/// binds them, the same package without them (cooperative A16 only, as t2p5 ships, #631)
+/// resolves exact and prices the A16 owners, and MCG/MUL1 resolve exact whatever is installed.
+#[test]
+fn mc_routed_int8_prefill_follows_the_package_a8_programs() -> anyhow::Result<()> {
+    use crate::placement::families::qwen4::moe_plan::{tests::build_union_program_kit, Exl3Experts};
+    use crate::placement::rtx_onboard::package_ships_a8;
+    use crate::plan::fitq_prefill::Policy;
+    for quant in &QUANTS {
+        let (codebook, bits) = (quant.codebook, quant.bits);
+        let dir = snapshot(codebook, bits);
+        let catalog = crate::read_expert_catalog_view(&CheckpointView::select(dir.path(), CoreView::Original)?)?;
+        let kit = tempfile::tempdir()?;
+        let (manifest, _) = build_union_program_kit(kit.path(), false)?;
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, quant.tiers);
+        let package = manifest.parent().unwrap().join("exl3")
+            .join(quant.package.replace("qwen4moe:exl3-", "exl3-qwen4moe-"));
+        let read = |gpus, policy| Exl3Experts::read(&catalog, Some(&manifest), 40, gpus, 2048, policy);
+        for gpus in [1usize, 2] {
+            let root = package.join(format!("rtx-tp{gpus}"));
+            assert_eq!(package_ships_a8(&root)?, codebook == "fitq", "{codebook} K{bits} {gpus} RTX");
+            let int8 = read(gpus, Policy::Int8)?;
+            assert_eq!(int8.fitq_prefill, if codebook == "fitq" { Policy::Int8 } else { Policy::Exact },
+                "{codebook} K{bits} {gpus} RTX");
+            assert_eq!(read(gpus, Policy::Exact)?.fitq_prefill, Policy::Exact);
+        }
+        if codebook != "fitq" {
+            continue;
+        }
+        // Drop the A8 siblings: the package now ships A16 programs only and int8 resolves exact.
+        for gpus in [1usize, 2] {
+            let root = package.join(format!("rtx-tp{gpus}"));
+            for entry in std::fs::read_dir(&root)? {
+                let path = entry?.path();
+                if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("-a8")) {
+                    std::fs::remove_dir_all(path)?;
+                }
+            }
+            assert!(!package_ships_a8(&root)?);
+            let int8 = read(gpus, Policy::Int8)?;
+            assert_eq!(int8.fitq_prefill, Policy::Exact, "K{bits} {gpus} RTX without A8 programs");
+            assert_eq!(int8.ranks, read(gpus, Policy::Exact)?.ranks, "K{bits} {gpus} RTX");
+        }
+    }
+    Ok(())
+}
