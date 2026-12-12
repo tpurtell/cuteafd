@@ -45,7 +45,10 @@ enum Mode<'a> {
         bf16: Program<'a>,
         nvfp4: Program<'a>,
         fp8: Program<'a>,
+        /// Per-FIFO-slot pinned row maps (`slots * 3 * capacity * 4` bytes): a
+        /// queued unit's upload reads its own slot until that unit's fence.
         staging: crate::shared::memory::HostAllocation<'a>,
+        slots: usize,
     },
     ErgoChecked {
         program: Exl3RotPartial<'a>,
@@ -83,14 +86,23 @@ pub(crate) fn row_maps(plan: &PartialReplyPlan) -> [Vec<u32>; 3] {
     maps
 }
 
+/// Pinned Muse row-map staging: three u32 maps of `capacity` rows per FIFO slot.
+pub(crate) fn muse_staging_bytes(capacity: usize, slots: usize) -> Result<usize> {
+    slots.checked_mul(3 * 4).and_then(|bytes| bytes.checked_mul(capacity))
+        .context("Muse partial row-map staging overflow")
+}
+
 fn identity_image(capacity: usize) -> Result<Vec<u8>> {
     Ok((0..u32::try_from(capacity)?).flat_map(u32::to_le_bytes).collect())
 }
 
 impl<'a> PartialEpilogue<'a> {
     /// Resolve the three 6-pointer Muse programs before accepting requests
-    /// (startup refuses a missing or drifted export before any allocation of the worker).
-    pub(crate) fn load(library: &'a NativeLibrary, programs: &'a Programs<'a>, capacity: usize) -> Result<Self> {
+    /// (startup refuses a missing or drifted export before any allocation of
+    /// the worker). `slots` is the owner's queued-unit depth (`buffered_units`).
+    pub(crate) fn load(library: &'a NativeLibrary, programs: &'a Programs<'a>, capacity: usize, slots: usize)
+        -> Result<Self> {
+        ensure!(slots >= 1, "Muse partial epilogue needs at least one FIFO slot");
         let program = |name: &str| programs.program(name, &POINTERS)
             .with_context(|| format!("partial-reply epilogue {name}"));
         let bf16 = program("expert_partial_bf16")?;
@@ -103,11 +115,11 @@ impl<'a> PartialEpilogue<'a> {
         )?;
         let staging = crate::shared::memory::HostAllocation::new(
             library,
-            3 * capacity * 4,
+            muse_staging_bytes(capacity, slots)?,
             crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/partial_row_map_staging"),
         )?;
         Ok(Self {
-            mode: Mode::Muse { bf16, nvfp4, fp8, staging },
+            mode: Mode::Muse { bf16, nvfp4, fp8, staging, slots },
             row_maps,
             capacity,
             library,
@@ -191,13 +203,19 @@ impl<'a> PartialEpilogue<'a> {
         })
     }
 
-    /// Number of FIFO completion-status slots owned by a checked Ergo epilogue
-    /// (`None` for the unchecked 6-pointer Muse epilogue).
-    pub(crate) fn checked_slots(&self) -> Option<usize> {
+    /// FIFO slots this epilogue owns (per-slot row-map staging, and for a
+    /// checked Ergo epilogue its completion status): the owner's queue depth.
+    pub(crate) fn slots(&self) -> usize {
         match &self.mode {
-            Mode::Muse { .. } => None,
-            Mode::ErgoChecked { buffered_units, .. } => Some(*buffered_units),
+            Mode::Muse { slots, .. } => *slots,
+            Mode::ErgoChecked { buffered_units, .. } => *buffered_units,
         }
+    }
+
+    /// Whether merged-wave members may run this epilogue over a shared
+    /// row-addressed core ([`Self::launch_member`]): the unchecked Muse mode only.
+    pub(crate) fn merges_waves(&self) -> bool {
+        matches!(self.mode, Mode::Muse { .. })
     }
 
     /// Checked Ergo Spark workers only serve partial-reply requests.
@@ -336,7 +354,59 @@ impl<'a> PartialEpilogue<'a> {
         out: CuteafdDeviceBuffer,
         stream: *mut c_void,
     ) -> Result<()> {
+        // SAFETY: forwarded caller contract; the unit's rows are the whole source.
+        unsafe { self.launch_rows(slot, plan, rows, 0, rows, topk, width, partial_reference, sources, ids, out, stream) }
+    }
+
+    /// One member of a merged wave: its `rows` rows are wave rows
+    /// `first..first + rows` of the shared row-addressed core's FC2 and route
+    /// ids (`source_rows` live rows). The member's region maps name those wave
+    /// rows, so each record is the program's own gather of the row it would
+    /// read alone, written into the member's own reply payload `out`.
+    ///
+    /// # Safety
+    /// As [`Self::launch_slot`]; `sources` and `ids` span the whole wave.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn launch_member(
+        &mut self,
+        slot: usize,
+        plan: &PartialReplyPlan,
+        rows: usize,
+        first: usize,
+        source_rows: usize,
+        topk: usize,
+        width: usize,
+        sources: super::execution::PartialSources,
+        ids: CuteafdDeviceBuffer,
+        out: CuteafdDeviceBuffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        ensure!(self.merges_waves(), "this partial epilogue never runs merged waves");
+        // SAFETY: forwarded caller contract.
+        unsafe { self.launch_rows(slot, plan, rows, first, source_rows, topk, width, false, sources, ids, out, stream) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_rows(
+        &mut self,
+        slot: usize,
+        plan: &PartialReplyPlan,
+        rows: usize,
+        first: usize,
+        source_rows: usize,
+        topk: usize,
+        width: usize,
+        partial_reference: bool,
+        sources: super::execution::PartialSources,
+        ids: CuteafdDeviceBuffer,
+        out: CuteafdDeviceBuffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
         self.validate_request_before_launch(plan, rows, partial_reference, sources.fc2_dtype)?;
+        ensure!(first.checked_add(rows).is_some_and(|end| end <= source_rows)
+            && u32::try_from(source_rows).is_ok(),
+            "partial-reply member rows {first}+{rows} exceed the {source_rows}-row source");
+        ensure!(first == 0 || self.merges_waves(), "checked partial epilogues run whole units only");
         let layout = plan.layout(topk, width)?;
         ensure!(
             out.bytes >= layout.total,
@@ -349,12 +419,17 @@ impl<'a> PartialEpilogue<'a> {
         let capacity = self.capacity;
         let identity = self.identity;
         match &mut self.mode {
-            Mode::Muse { bf16, nvfp4, fp8, staging } => {
+            Mode::Muse { bf16, nvfp4, fp8, staging, slots } => {
+                ensure!(slot < *slots, "Muse partial FIFO slot {slot} exceeds {slots} queued units");
+                ensure!(!identity || first == 0, "identity partial maps cover whole units only");
+                let slot_base = slot * 3 * capacity * 4;
+                let offset = u32::try_from(first)?;
                 if !identity {
                     let staged = staging.bytes_mut();
                     for (index, map) in region_maps.iter().enumerate() {
                         for (i, row) in map.iter().enumerate() {
-                            staged[(index * capacity + i) * 4..][..4].copy_from_slice(&row.to_le_bytes());
+                            staged[slot_base + (index * capacity + i) * 4..][..4]
+                                .copy_from_slice(&(row + offset).to_le_bytes());
                         }
                     }
                 }
@@ -375,12 +450,13 @@ impl<'a> PartialEpilogue<'a> {
                     };
                     let source = CuteafdHostBuffer {
                         ptr: staging.buffer.ptr.cast::<u8>()
-                            .wrapping_add(index * capacity * 4).cast(),
+                            .wrapping_add(slot_base + index * capacity * 4).cast(),
                         bytes: map.len() * 4,
                         ..staging.buffer
                     };
-                    // SAFETY: pinned staging and the map buffer are this epilogue's own allocations; the
-                    // worker drains `stream` before the next request rewrites the staging.
+                    // SAFETY: pinned staging and the map buffer are this epilogue's own allocations;
+                    // this FIFO slot's staging is rewritten only after its unit fence completed, and
+                    // the shared device maps are rewritten only in `stream` order.
                     if !identity {
                         unsafe { self.library.copy_host_buffer_h2d_async(map_buffer, source, map.len() * 4, stream)?; }
                     }
@@ -388,7 +464,7 @@ impl<'a> PartialEpilogue<'a> {
                     let pointers = [sources.fc2.ptr, sources.svh.ptr, ids.ptr, sources.expert_map.ptr, map_buffer.ptr, region.ptr];
                     let scalars = [
                         Scalar::I32(i32::try_from(map.len())?),
-                        Scalar::I32(i32::try_from(rows)?),
+                        Scalar::I32(i32::try_from(source_rows)?),
                         Scalar::I32(i32::try_from(sources.local_experts)?),
                         Scalar::I32(i32::try_from(sources.experts)?),
                     ];
@@ -548,6 +624,10 @@ impl<'a> PartialEpilogue<'a> {
 mod tests {
     use super::*;
 
+    /// Tests that measure the process-wide `experts/workspace/partial_*`
+    /// ledger rows, or allocate them, run one at a time.
+    static PARTIAL_LEDGER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn immutable_identity_map_has_every_bf16_prefix() -> Result<()> {
         let image = identity_image(128)?;
@@ -557,6 +637,105 @@ mod tests {
                 .flat_map(|row| row.to_le_bytes()).collect::<Vec<_>>());
         }
         assert!(identity_image(u32::MAX as usize + 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn muse_members_gather_their_wave_rows_from_their_own_slot_staging() -> Result<()> {
+        let entry = |name: &str, record: usize| serde_json::json!({
+            "name": name, "op": "expert_partial",
+            "pointers": [
+                {"name": "fc2", "dtype": "float16", "shape": "[rows,8,4096]", "role": "in"},
+                {"name": "svh", "dtype": "float16", "shape": "[local_experts,4096]", "role": "in"},
+                {"name": "ids", "dtype": "int32", "shape": "[rows,8]", "role": "in"},
+                {"name": "expert_map", "dtype": "int32", "shape": "[experts]", "role": "in"},
+                {"name": "row_map", "dtype": "uint32", "shape": "[region_rows]", "role": "in"},
+                {"name": "out", "dtype": "uint8", "shape": format!("[region_rows,8,{record}]"), "role": "out"},
+            ],
+            "scalars": [
+                {"name": "region_rows", "type": "int32"}, {"name": "rows", "type": "int32"},
+                {"name": "local_experts", "type": "int32"}, {"name": "experts", "type": "int32"},
+            ],
+            "scratch_bytes_at_capacity": {}, "capacity_rows": 64,
+            "geometry": {"width": 4096, "topk": 8},
+        });
+        let _ledger = PARTIAL_LEDGER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entries = vec![entry("expert_partial_bf16", 8192), entry("expert_partial_nvfp4", 2304),
+            entry("expert_partial_fp8", 4224)];
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 256 << 20)?;
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.immediate_copies(&library)?;
+        library.cuda_set_device(0)?;
+        fixture.register_programs(&library, &entries)?;
+        for index in 0..entries.len() {
+            fixture.register_reply(&library, index as u32, 7, b'p')?;
+        }
+        fixture.record_program_launches(&library)?;
+        let programs = library.programs()?.with_manifest_value(serde_json::json!({ "programs": entries }))?;
+        let tagged = |space: cuteafd_ffi::memory_ledger::Space, device: i32| -> usize {
+            cuteafd_ffi::memory_ledger::snapshot().rows.into_iter()
+                .filter(|row| row.key.space == space && row.key.device == device
+                    && row.key.scope.starts_with("experts/workspace/partial_"))
+                .map(|row| row.bytes).sum()
+        };
+        let (dev0, pin0) = (tagged(cuteafd_ffi::memory_ledger::Space::Device, 0),
+            tagged(cuteafd_ffi::memory_ledger::Space::Pinned, -1));
+        let mut epilogue = PartialEpilogue::load(&library, &programs, 16, 2)?;
+        assert!(epilogue.merges_waves() && epilogue.slots() == 2);
+        // The backend's charge: device maps once, pinned maps per queued unit
+        // (the workspace sum multiplies the per-unit pinned term by the units).
+        let per_unit = muse_staging_bytes(16, 1)?;
+        assert_eq!(tagged(cuteafd_ffi::memory_ledger::Space::Device, 0) - dev0, per_unit);
+        assert_eq!(tagged(cuteafd_ffi::memory_ledger::Space::Pinned, -1) - pin0, 2 * per_unit);
+        let tag = |name| crate::shared::memory::Tag::workspace(name);
+        let (rows, topk, width) = (7usize, 8usize, 4096usize);
+        let fc2 = crate::shared::memory::DeviceAllocation::new(&library, rows * topk * width * 2, tag("test/fc2"))?;
+        library.copy_h2d(fc2.buffer, &7u32.to_le_bytes())?;
+        let svh = crate::shared::memory::DeviceAllocation::new(&library, 256 * width * 2, tag("test/svh"))?;
+        let ids = crate::shared::memory::DeviceAllocation::new(&library, rows * topk * 4, tag("test/ids"))?;
+        let map = crate::shared::memory::DeviceAllocation::new(&library, 256 * 4, tag("test/map"))?;
+        let outs = [crate::shared::memory::DeviceAllocation::new(&library, 4 * topk * width * 2 + 4096, tag("test/a"))?,
+            crate::shared::memory::DeviceAllocation::new(&library, 3 * topk * width * 2 + 4096, tag("test/b"))?];
+        let sources = super::super::execution::PartialSources { fc2: fc2.buffer, fc2_dtype: PartialFc2Dtype::Fp16,
+            svh: svh.buffer, expert_map: map.buffer, local_experts: 256, experts: 256 };
+        let stream = library.cuda_stream_create()?;
+        // Member A: wave rows 0..4 (BF16 and NVFP4); member B: wave rows 4..7 (NVFP4 and FP8).
+        let plans = [PartialReplyPlan { wide: PartialWire::Nvfp4, regions: vec![0, 1, 1, 0] },
+            PartialReplyPlan { wide: PartialWire::Nvfp4, regions: vec![1, 1, 2] }];
+        for (slot, (plan, first)) in plans.iter().zip([0, 4]).enumerate() {
+            // SAFETY: every operand is a live fixture allocation through the stream's end.
+            unsafe { epilogue.launch_member(slot, plan, plan.regions.len(), first, rows, topk, width, sources,
+                ids.buffer, outs[slot].buffer, stream)?; }
+        }
+        // Each slot keeps its own maps (wave rows) until its unit fence.
+        let Mode::Muse { staging, .. } = &epilogue.mode else { unreachable!() };
+        let word = |slot: usize, region: usize, i: usize| {
+            let at = slot * 3 * 16 * 4 + (region * 16 + i) * 4;
+            u32::from_le_bytes(staging.bytes()[at..at + 4].try_into().unwrap())
+        };
+        assert_eq!([word(0, 0, 0), word(0, 0, 1), word(0, 1, 0), word(0, 1, 1)], [0, 3, 1, 2]);
+        assert_eq!([word(1, 1, 0), word(1, 1, 1), word(1, 2, 0)], [4, 5, 6]);
+        let launches = fixture.program_launches(&library)?;
+        assert_eq!(launches.len(), 4, "one launch per non-empty member region");
+        for (launch, (out, region_rows)) in launches.iter().zip([(0usize, 2u64), (0, 2), (1, 2), (1, 1)]) {
+            assert_eq!(launch.ptrs[0], fc2.buffer.ptr as usize, "members read the shared wave FC2");
+            assert_eq!(launch.ptrs[2], ids.buffer.ptr as usize, "members read the shared wave routes");
+            assert!(launch.ptrs[5] >= outs[out].buffer.ptr as usize
+                && launch.ptrs[5] < outs[out].buffer.ptr as usize + outs[out].buffer.bytes);
+            assert_eq!(launch.scalars, vec![region_rows, rows as u64, 256, 256]);
+        }
+        // Rows outside the wave, an unowned slot and a referenced request are refused.
+        for (slot, first, reference) in [(0, 5, false), (2, 0, false), (0, 0, true)] {
+            // SAFETY: refused before any copy or launch.
+            let refused = unsafe { epilogue.launch_rows(slot, &plans[0], 4, first, rows, topk, width, reference,
+                sources, ids.buffer, outs[0].buffer, stream) };
+            assert!(refused.is_err(), "slot {slot} first {first} reference {reference}");
+        }
+        assert_eq!(fixture.program_launches(&library)?.len(), 4);
+        assert_eq!(muse_staging_bytes(2752, 3)?, 3 * 3 * 2752 * 4);
+        unsafe { library.cuda_stream_destroy(stream)?; }
         Ok(())
     }
 
@@ -613,6 +792,7 @@ mod tests {
             })
         };
 
+        let _ledger = PARTIAL_LEDGER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 256 << 20)?;
@@ -666,7 +846,7 @@ mod tests {
         let owners = ErgoPartialOwners::new(16, 3)?;
         assert_eq!(used_dev as u64, owners.device_bytes()?);
         assert_eq!(used_pin as u64, owners.pinned_bytes_total()?);
-        assert_eq!(epilogue.checked_slots(), Some(3));
+        assert_eq!(epilogue.slots(), 3);
         assert!(epilogue.requires_partial_requests());
 
         // Compressed phase refuses BF16 identity mode.

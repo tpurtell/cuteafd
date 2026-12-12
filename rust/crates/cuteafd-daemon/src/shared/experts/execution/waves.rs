@@ -62,6 +62,10 @@ pub(crate) struct StagedUnit {
     pub(crate) output: CuteafdDeviceBuffer,
     pub(crate) input_dtype: ExpertV2Dtype,
     pub(crate) output_dtype: ExpertV2Dtype,
+    /// The member's per-expert partial-reply regions; `output` is then its
+    /// whole partial payload, written by the backend's per-member epilogue
+    /// (never through the output-address table).
+    pub(crate) partial: Option<cuteafd_transport::PartialReplyPlan>,
 }
 
 /// One launch over staged members, in staging order.
@@ -127,7 +131,9 @@ pub(crate) enum Bypass {
     Ingress,
     /// Rows exceed one staged slice or the stride is not addressable.
     Extent,
-    /// Per-expert partial replies (the merged epilogue writes combined rows).
+    /// A reply mode this owner does not merge: partial replies on a backend
+    /// without a per-member partial epilogue, or a combined reply on a
+    /// partial-reply owner.
     PartialReply,
     /// Compressed (FP8/NVFP4) combined replies the row-addressed program refuses.
     CompressedReply,
@@ -263,8 +269,9 @@ impl<'a> WaveStaging<'a> {
         let topk = self.topk;
         let mut first = 0;
         for unit in &self.staged {
-            ensure!(unit.layer == layer && unit.input_dtype == input_dtype && unit.output_dtype == output_dtype,
-                "staged units have different layers or dtypes");
+            ensure!(unit.layer == layer && unit.input_dtype == input_dtype && unit.output_dtype == output_dtype
+                && unit.partial.is_some() == first_unit.partial.is_some(),
+                "staged units have different layers, dtypes or reply modes");
             let count = unit.identity.2 as usize;
             // SAFETY: every member's slice and mapped reply stay retained until
             // its fence below; the tables are overwritten only in stream order.
@@ -325,8 +332,10 @@ impl<'a> WaveStaging<'a> {
             tracing::debug!(target: "cuteafd::spark_coalesce", rows, reason = "singleton_recipe", "Spark staged boundary");
             self.flush(pending, routes, stream, launch)?;
         }
+        let partial = request.partial_plan()?;
         if self.staged.first().is_some_and(|unit| unit.layer != arrival.layer
-            || unit.input_dtype != input_dtype || unit.output_dtype != output_dtype) {
+            || unit.input_dtype != input_dtype || unit.output_dtype != output_dtype
+            || unit.partial.is_some() != partial.is_some()) {
             tracing::debug!(target: "cuteafd::spark_coalesce", reason = "different_layer", "Spark staged boundary");
             self.flush(pending, routes, stream, launch)?;
         }
@@ -353,7 +362,7 @@ impl<'a> WaveStaging<'a> {
         ensure!(pending.reserve()? == slot, "staged slot reservation changed");
         self.staged.push(StagedUnit { slot, layer: arrival.layer, source_address: input.ptr as usize,
             identity: (request.request_id(), request.layer(), request.rows(), arrival.executor_id),
-            input: resident, output, input_dtype, output_dtype });
+            input: resident, output, input_dtype, output_dtype, partial });
         let copy = self.copy_stream.raw;
         // SAFETY: the reserved unit retains its mapped source, device slice and
         // event. The copy is host-triggered now, with no wait on future compute.

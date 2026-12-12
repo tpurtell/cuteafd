@@ -286,11 +286,12 @@ class PackageProfileTests(unittest.TestCase):
         def compile_inline(payloads, _jobs):
             return [package.compile_variant(payload) for payload in payloads]
 
-        # Ordinary segment coverage opts in. Qualified compact layouts must
-        # always ship their merged program, including decode-only fixtures.
+        # Ordinary segment coverage opts in. Qualified compact and partial-reply
+        # layouts must always ship their merged program (verify requires it),
+        # including decode-only fixtures.
         real_policy = package.segment_export_options
         def segment_policy(*args, **kwargs):
-            if segments or kwargs.get('compact'):
+            if segments or kwargs.get('compact') or args[0] in package.PARTIAL_REPLY_GEOMETRIES:
                 return real_policy(*args, **kwargs)
             return None
         aot_target = ModuleType('b12x._lib.aot_target')
@@ -329,6 +330,7 @@ class PackageProfileTests(unittest.TestCase):
                 _, _, calls, _ = self.build_fixture(
                     Path(temporary), 'spark', (4, 5), geometry='muse',
                     capacities=(1024,), profiles=('tp4-width1024',))
+                calls = [call for call in calls if not call.kwargs.get('row_addresses')]
                 self.assertEqual(len(calls), 1)
                 paths.append(calls[0].args[0].parent.name)
         self.assertEqual(paths[0], paths[-1])
@@ -1655,6 +1657,88 @@ class PackageProfileTests(unittest.TestCase):
                 _, manifest, calls, capacities = self.build_fixture(Path(temporary), 'coordinator', bits)
                 self.assert_layouts(manifest, capacities, expected, bits)
                 self.assertEqual(len(calls), 2 * len(capacities))
+
+    def test_muse_partial_segments_ship_only_on_qualified_worlds_with_wire_contract(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output, manifest, calls, _ = self.build_fixture(
+                Path(temporary), 'spark', (4, 5), geometry='muse', capacities=(2752,),
+                profiles=('tp4-width1024', 'tp6-width768', 'tp6-width640'))
+            programs = [v for v in manifest['variants'] if v.get('row_addresses')]
+            # TP4 is qualified; TP6 (uneven, compact #661) never merges partial replies.
+            self.assertEqual({v['directory'] for v in programs},
+                             {f'tp4-rank{rank}/m8192-segments' for rank in range(4)})
+            self.assertEqual(sum(bool(c.kwargs.get('row_addresses')) for c in calls), 1)
+            segment = programs[0]
+            name = f"{segment['directory']}/v41_exl3.json"
+            meta = json.loads((output / name).read_text())
+            self.assertEqual((meta['input_format'], meta['tile'], meta['route_block'], meta['ws_input_stages']),
+                             ('e4m3_k32', [64, 256, 64, 256], 64, 3))
+            for key, bad in [('input_format', 'bf16'), ('tile', [64, 128, 64, 256]), ('route_block', 32),
+                             ('ws_input_stages', 4), ('direct', True), ('ws_dynamic_tiles', True)]:
+                original = (output / name).read_text()
+                (output / name).write_text(json.dumps({**meta, key: bad}))
+                manifest['files'][name] = dict(bytes=(output / name).stat().st_size,
+                                               sha256=package.digest(output / name))
+                variant = dict(segment)
+                for record in manifest['variants']:
+                    if record['directory'] == segment['directory'] and key in record:
+                        record[key] = bad
+                (output / 'manifest.json').write_text(json.dumps(manifest))
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'partial-reply segments|mismatch'):
+                    package.verify(output)
+                for record in manifest['variants']:
+                    if record['directory'] == segment['directory']:
+                        record.clear()
+                        record.update(variant)
+                (output / name).write_text(original)
+                manifest['files'][name] = dict(bytes=(output / name).stat().st_size,
+                                               sha256=package.digest(output / name))
+            (output / 'manifest.json').write_text(json.dumps(manifest))
+            package.verify(output)
+            pristine = {name: (output / name).read_bytes() for name in [*manifest['files'], 'manifest.json']}
+
+            def forge(directory, **fields):
+                """Rewrite one variant's export record and manifest entry consistently."""
+                forged = json.loads(json.dumps(manifest))
+                name = f'{directory}/v41_exl3.json'
+                record = {**json.loads((output / name).read_text()), **fields}
+                record = {key: value for key, value in record.items() if value is not None}
+                (output / name).write_text(json.dumps(record))
+                forged['files'][name] = dict(bytes=(output / name).stat().st_size, sha256=package.digest(output / name))
+                for variant in forged['variants']:
+                    if variant['directory'] == directory:
+                        variant.update({key: value for key, value in fields.items() if key in variant or value is not None})
+                        for key in [key for key, value in fields.items() if value is None]:
+                            variant.pop(key, None)
+                (output / 'manifest.json').write_text(json.dumps(forged))
+
+            def restore():
+                for name, text in pristine.items():
+                    (output / name).write_bytes(text)
+
+            # A consistently recorded wrong width cannot route a qualified layout
+            # around its required program: width comes from the layout's profile.
+            for directory in ('tp4-rank3/m2752', 'tp4-rank3/m8192-segments'):
+                forge(directory, intermediate=768)
+                with self.subTest(width=directory), self.assertRaisesRegex(ValueError, 'width differs from its Spark profile'):
+                    package.verify(output)
+                restore()
+            # A schedule sibling named `-segments` is not a row-addressed program.
+            forge('tp4-rank3/m8192-segments', row_addresses=None, schedule='segments',
+                  decode_schedule='l2=2,pf1=0,pf2=0,pdl=1')
+            with self.assertRaisesRegex(ValueError, 'missing partial-reply segments'):
+                package.verify(output)
+            restore()
+            package.verify(output)
+            # A package lacking even one admitted rank's program fails closed.
+            manifest['variants'].remove(programs[-1])
+            for file in list(manifest['files']):
+                if file.startswith(programs[-1]['directory'] + '/'):
+                    (output / file).unlink()
+                    del manifest['files'][file]
+            (output / 'manifest.json').write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, 'missing partial-reply segments'):
+                package.verify(output)
 
     def test_mul1_codebook_tracks_distinct_cache_and_manifest_while_mcg_stays_omitted(self):
         with tempfile.TemporaryDirectory() as mcg_dir, tempfile.TemporaryDirectory() as mul1_dir:

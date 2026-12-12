@@ -777,6 +777,7 @@
       }
     },
     "muse:exl3": {
+      "partial_segment_layouts": {"4": 1024},
       "intermediate": 4096,
       "minimum": 4,
       "maximum": 8,

@@ -1164,7 +1164,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     )?
                 } else {
                     crate::shared::experts::exl3::partial::PartialEpilogue::load(
-                        &library, programs, extent.capacity as usize)?
+                        &library, programs, extent.capacity as usize, usize::from(extent.buffered_units))?
                 };
                 worker.install_partial_epilogue(epilogue)?;
             }

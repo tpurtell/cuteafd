@@ -137,6 +137,8 @@ pub(crate) struct Exl3Worker<'a> {
     /// A deferred request whose expert timing publishes at [`Self::complete`]:
     /// (request id, layer, rows, executor id).
     pending: super::super::execution::timing::PendingUnits<'a>,
+    /// The owner's epilogue: partial-reply owners merge only partial requests.
+    epilogue: Exl3Epilogue,
     /// Per-expert partial replies (models with a per-expert output norm): the
     /// epilogue that replaces the weighted top-k sum for flagged requests.
     partial: Option<super::partial::PartialEpilogue<'a>>,
@@ -184,8 +186,11 @@ impl<'a> super::super::execution::waves::UnitRoutes<'a> for Exl3Routes<'_, 'a> {
 
 /// Queue one EXL3 wave's expert math (no copies or fences): a lone member
 /// runs the ordinary program on its staged slice, a merged wave the
-/// row-addressed program.
+/// row-addressed program. Partial-reply members run the core, then each
+/// member's own epilogue into its own reply payload.
+#[allow(clippy::too_many_arguments)]
 fn launch_exl3_wave<'a>(executions: &mut [Exl3Execution<'a>], segments: &mut Option<Exl3Execution<'a>>,
+    partial: &mut Option<super::partial::PartialEpilogue<'a>>,
     reduction: &Exl3ReductionPlan, row_policy: Exl3RowPolicy, stream: *mut std::ffi::c_void,
     worker_timing: &Option<super::super::execution::timing::WorkerTiming<'a>>,
     timing_units: &mut std::collections::VecDeque<bool>,
@@ -194,7 +199,28 @@ fn launch_exl3_wave<'a>(executions: &mut [Exl3Execution<'a>], segments: &mut Opt
     // retained through the member fences recorded after this launch.
     unsafe {
         if let Some(timing) = worker_timing { timing.record(0, stream)?; }
-        if wave.segmented {
+        if wave.members.first().is_some_and(|member| member.partial.is_some()) {
+            let epilogue = partial.as_mut().filter(|epilogue| epilogue.merges_waves())
+                .context("EXL3 partial-reply wave without a merging partial epilogue")?;
+            let inputs = [wave.input, wave.ids, wave.weights];
+            let sources = if wave.segmented {
+                segments.as_mut().context("EXL3 merged wave without its row-addressed program")?
+                    .launch_layer_segments_core(wave.layer, inputs, wave.rows, stream)?
+            } else {
+                let required = row_policy.required_capacity(wave.rows);
+                let index = reduction.execution_index(wave.rows, required, executions.iter().map(|e| e.capacity()))?;
+                executions[index].launch_layer_core(wave.layer, inputs, wave.rows, stream)?
+            };
+            let geometry = cuteafd_core::expert_geometry();
+            let mut first = 0;
+            for member in wave.members {
+                let plan = member.partial.as_ref().context("EXL3 wave mixes partial and combined replies")?;
+                let rows = member.identity.2 as usize;
+                epilogue.launch_member(member.slot, plan, rows, first, wave.rows, geometry.topk as usize,
+                    geometry.hidden as usize, sources, wave.ids, member.output, stream)?;
+                first += rows;
+            }
+        } else if wave.segmented {
             segments.as_mut().context("EXL3 merged wave without its row-addressed program")?
                 .launch_layer_segments(wave.layer, [wave.input, wave.ids, wave.weights], wave.output, wave.rows, stream)?;
         } else {
@@ -222,13 +248,12 @@ fn mapped_reply_fits(dtype: ExpertV2Dtype, device_response: bool, capacity: Opti
 impl<'a> Exl3Worker<'a> {
     /// Serve flagged partial-reply requests with `epilogue` (resolved at startup).
     pub(crate) fn install_partial_epilogue(&mut self, epilogue: super::partial::PartialEpilogue<'a>) -> Result<()> {
-        if let Some(slots) = epilogue.checked_slots() {
-            ensure!(
-                slots == self.pending.slots(),
-                "checked partial epilogue slot count ({slots}) differs from worker queue ({})",
-                self.pending.slots()
-            );
-        }
+        ensure!(
+            epilogue.slots() == self.pending.slots(),
+            "partial epilogue slot count ({}) differs from worker queue ({})",
+            epilogue.slots(),
+            self.pending.slots()
+        );
         self.partial = Some(epilogue);
         Ok(())
     }
@@ -447,9 +472,10 @@ impl<'a> Exl3Worker<'a> {
             executor_id,
             deferred: false,
             pending: super::super::execution::timing::PendingUnits::new(library, 1)?,
+            epilogue,
             partial: None,
             reply_fused: (epilogue == Exl3Epilogue::Sum && !cuteafd_core::expert_geometry().fp32_combined_reply()).then(|| super::super::reply::Exl3Reply::load(library)).transpose()?,
-            segments_directory: Self::segments_directory_for_input(directory, epilogue, input_format),
+            segments_directory: Self::segments_directory_for_input(directory, input_format),
             weights,
             waves: None,
             segments: None,
@@ -462,10 +488,10 @@ impl<'a> Exl3Worker<'a> {
     pub(crate) fn defer(&mut self, units: usize, staging_rows: usize, owner: cuteafd_core::ExecutionOwner) -> Result<()> {
         ensure!(self.pending.is_empty(), "cannot resize an active EXL3 queue");
         ensure!(staging_rows > 0 && staging_rows <= self.capacity, "EXL3 staging exceeds owner rows");
-        if let Some(slots) = self.partial.as_ref().and_then(|p| p.checked_slots()) {
+        if let Some(slots) = self.partial.as_ref().map(|p| p.slots()) {
             ensure!(
                 slots == units,
-                "EXL3 deferred queue depth ({units}) differs from checked partial epilogue slots ({slots})"
+                "EXL3 deferred queue depth ({units}) differs from partial epilogue slots ({slots})"
             );
         }
         self.pending = super::super::execution::timing::PendingUnits::for_owner(self.library, units, owner)?;
@@ -509,18 +535,18 @@ impl<'a> Exl3Worker<'a> {
     }
 
     /// The layout's row-addressed merged-wave program, when its package ships
-    /// one (the weighted-sum epilogue only; partial replies never merge).
-    pub(crate) fn segments_directory(directory: &Path, epilogue: Exl3Epilogue) -> Option<std::path::PathBuf> {
-        (epilogue == Exl3Epilogue::Sum)
-            .then(|| directory.join(format!("m{}-segments", cuteafd_core::spark_executions::SEGMENT_MAX_ROWS)))
+    /// one. A partial-reply owner runs only its core, then each member's own
+    /// epilogue; `prepare_waves` refuses one on an unqualified layout.
+    pub(crate) fn segments_directory(directory: &Path) -> Option<std::path::PathBuf> {
+        Some(directory.join(format!("m{}-segments", cuteafd_core::spark_executions::SEGMENT_MAX_ROWS)))
             .filter(|path| path.join("v41_exl3.json").is_file())
     }
 
-    pub(crate) fn segments_directory_for_input(directory: &Path, epilogue: Exl3Epilogue,
-        format: Exl3InputFormat) -> Option<std::path::PathBuf> {
+    pub(crate) fn segments_directory_for_input(directory: &Path, format: Exl3InputFormat)
+        -> Option<std::path::PathBuf> {
         // Current row-addressed segment exports consume FP8 K32 wire rows.
         // BF16 units use their own ordinary scalar-row package, never requantize.
-        if format == Exl3InputFormat::Bf16 { None } else { Self::segments_directory(directory, epilogue) }
+        if format == Exl3InputFormat::Bf16 { None } else { Self::segments_directory(directory) }
     }
 
     /// Device bytes a prefill owner's merged waves add (planner and worker
@@ -543,8 +569,16 @@ impl<'a> Exl3Worker<'a> {
     /// segments program keeps every unit a singleton.
     pub(crate) fn prepare_waves(&mut self, extent: cuteafd_core::OwnerExtent) -> Result<()> {
         let (Some(rows), Some(staged)) = (extent.segment_rows(), extent.staged_rows()) else { return Ok(()) };
-        let layout = &self.weights[0].layout;
-        if self.input_format == Exl3InputFormat::Fp8K32 && layout.unit_map.is_some() {
+        let layout = &self.weights.first().context("EXL3 worker has no layers")?.layout;
+        if self.epilogue == Exl3Epilogue::PartialReplies {
+            // Partial replies merge only on qualified noncompact FP8 K32 layouts.
+            let qualified = layout.unit_map.is_none() && self.input_format == Exl3InputFormat::Fp8K32
+                && cuteafd_core::spark_executions::Exl3SegmentGeometry::qualified_partial(
+                    cuteafd_core::expert_geometry(), layout.world, layout.intermediate);
+            ensure!(self.segments_directory.is_some() == qualified,
+                "partial-reply EXL3 TP{} width{} segments program disagrees with admission (expected={qualified}); rebuild the Spark package",
+                layout.world, layout.intermediate);
+        } else if self.input_format == Exl3InputFormat::Fp8K32 && layout.unit_map.is_some() {
             let qualified = cuteafd_core::spark_executions::Exl3SegmentGeometry::qualified_compact(
                 cuteafd_core::expert_geometry(), layout.world, layout.intermediate);
             ensure!(self.segments_directory.is_some() == qualified,
@@ -555,8 +589,13 @@ impl<'a> Exl3Worker<'a> {
         // SAFETY: the trusted package sits beside the worker's ordinary exports on this device.
         let modules = unsafe { Exl3Modules::load(self.library, &directory, Exl3InputFormat::Fp8K32)? };
         // SAFETY: this worker serializes the segments program on its own stream.
-        self.segments = Some(unsafe { Exl3Execution::with_segment_arena(self.library, self.weights.clone(),
-            modules, rows as usize)? });
+        let segments = unsafe { Exl3Execution::with_segment_arena(self.library, self.weights.clone(),
+            modules, rows as usize)? };
+        // Merged members run the same partial epilogue over the segments core's FC2.
+        ensure!(self.epilogue == Exl3Epilogue::Sum
+            || self.executions.iter().all(|execution| execution.fc2_dtype() == segments.fc2_dtype()),
+            "partial-reply EXL3 segments FC2 dtype differs from the singleton exports");
+        self.segments = Some(segments);
         let row = Self::wire_row_bytes(Exl3InputFormat::Fp8K32);
         let plane = DeviceAllocation::new(self.library, staged as usize * row,
             crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/staged_units"))?;
@@ -579,20 +618,29 @@ impl<'a> Exl3Worker<'a> {
     pub(crate) fn flush_staged(&mut self) -> Result<()> {
         let Some(waves) = &mut self.waves else { return Ok(()) };
         let routes = Exl3Routes { staging: &self.staging, weights_offset: self.weights_offset, library: self.library };
-        let (executions, segments, reduction, policy, timing, timing_units) = (&mut self.executions,
-            &mut self.segments, &self.reduction_plan, self.row_policy, &self.worker_timing, &mut self.timing_units);
+        let (executions, segments, partial, reduction, policy, timing, timing_units) = (&mut self.executions,
+            &mut self.segments, &mut self.partial, &self.reduction_plan, self.row_policy, &self.worker_timing,
+            &mut self.timing_units);
         let stream = self.stream.raw;
-        waves.flush(&mut self.pending, &routes, stream,
-            &mut |wave| launch_exl3_wave(executions, segments, reduction, policy, stream, timing, timing_units, wave))
+        waves.flush(&mut self.pending, &routes, stream, &mut |wave| launch_exl3_wave(executions, segments, partial,
+            reduction, policy, stream, timing, timing_units, wave))
     }
 
-    /// Stage a mapped FP8 K32 prefill unit with a BF16 combined reply; other
-    /// replies run alone, counted by bypass reason.
+    /// Stage a mapped FP8 K32 prefill unit with a BF16 combined reply, or on
+    /// a partial-reply owner a per-expert partial reply (validated here, before
+    /// any copy); other replies run alone, counted by bypass reason.
     fn stage(&mut self, request: &BackboneRequest<'_>, input: CuteafdDeviceBuffer, output: CuteafdDeviceBuffer,
         executor_id: u64) -> Result<bool> {
         use super::super::execution::waves::{Arrival, Bypass};
         let Some(waves) = &mut self.waves else { return Ok(false) };
-        if request.partial_plan()?.is_some() { waves.bypass(request.rows(), Bypass::PartialReply); return Ok(false) }
+        let merging = (self.epilogue == Exl3Epilogue::PartialReplies)
+            .then_some(self.partial.as_ref()).flatten().filter(|epilogue| epilogue.merges_waves());
+        match (request.partial_plan()?, merging, &self.segments) {
+            (Some(plan), Some(epilogue), Some(segments)) => epilogue.validate_request_before_launch(
+                &plan, request.rows() as usize, request.partial_reference(), segments.fc2_dtype())?,
+            (None, None, _) if self.epilogue == Exl3Epilogue::Sum => {}
+            _ => { waves.bypass(request.rows(), Bypass::PartialReply); return Ok(false) }
+        }
         if request.output_dtype() != ExpertV2Dtype::Bf16 {
             waves.bypass(request.rows(), Bypass::CompressedReply);
             return Ok(false)
@@ -602,11 +650,13 @@ impl<'a> Exl3Worker<'a> {
             return Ok(false)
         }
         let mut routes = Exl3Routes { staging: &self.staging, weights_offset: self.weights_offset, library: self.library };
-        let (executions, segments, reduction, policy, timing, timing_units) = (&mut self.executions,
-            &mut self.segments, &self.reduction_plan, self.row_policy, &self.worker_timing, &mut self.timing_units);
+        let (executions, segments, partial, reduction, policy, timing, timing_units) = (&mut self.executions,
+            &mut self.segments, &mut self.partial, &self.reduction_plan, self.row_policy, &self.worker_timing,
+            &mut self.timing_units);
         let stream = self.stream.raw;
         waves.stage(Arrival { request, input, output, layer: self.layer, executor_id }, &mut self.pending,
-            &mut routes, stream, &mut |wave| launch_exl3_wave(executions, segments, reduction, policy, stream, timing, timing_units, wave))
+            &mut routes, stream, &mut |wave| launch_exl3_wave(executions, segments, partial, reduction, policy,
+                stream, timing, timing_units, wave))
     }
 
     /// Whether every request queued on this execution's stream has completed.
