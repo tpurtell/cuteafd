@@ -293,20 +293,18 @@ impl<'r, 'a> MuseBackend<'r, 'a> {
         let traced = layout.map(|layout| cuteafd_loader::serving_capacity::muse_graphs::selected(layout, &bases)
             .into_iter().map(|entry| (entry.rows, entry.pin)).collect::<Vec<_>>());
         // Bucketed banks warm every ladder rung once (pinned where a traced width reaching
-        // it is), plus the traced exact widths when onboarded layers keep exact-row keys;
-        // exact-row banks warm their trace's widths.
+        // it is), plus the traced exact widths: the head (ExactRowOutsideGraph) and any
+        // onboarded layer keep exact-row keys. Exact-row banks warm their trace's widths.
         let selected = match (self.graphs.first().and_then(super::graphs::Graphs::bucketed), traced) {
             (Some(width), traced) => {
                 let traced = traced.unwrap_or_default();
                 let key = |rows| super::live_rows::graph_rows(Some(width), rows);
                 let mut selected: Vec<(usize, bool)> = super::live_rows::ladder(width).into_iter().map(|rung|
                     (rung, traced.iter().any(|&(rows, pin)| pin && rows <= width && key(rows) == rung))).collect();
-                if onboard_layers > 0 {
-                    for &(rows, pin) in &traced {
-                        match selected.iter_mut().find(|(seen, _)| *seen == rows) {
-                            Some(entry) => entry.1 |= pin,
-                            None => selected.push((rows, pin)),
-                        }
+                for &(rows, pin) in &traced {
+                    match selected.iter_mut().find(|(seen, _)| *seen == rows) {
+                        Some(entry) => entry.1 |= pin,
+                        None => selected.push((rows, pin)),
                     }
                 }
                 selected
@@ -338,7 +336,7 @@ impl<'r, 'a> MuseBackend<'r, 'a> {
                 for rank in self.ranks {
                     crate::shared::decode_graph::device::observe_device(self.library, rank.device.id)?;
                 }
-                // Pin the bucketed sections' rung and, for onboarded layers, the exact width.
+                // Pin the bucketed sections' rung and the exact-row keys' width.
                 if pin { for bank in &self.graphs { bank.pin_rows(rows); bank.pin_rows(bank.graph_rows(rows)); } }
                 self.step(&[(&mut placement, &tokens)], cuteafd_transport::ExpertV2SourceKind::Decode)?;
                 self.diagnostic_sync()?;
