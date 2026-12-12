@@ -129,7 +129,8 @@ pub(crate) enum Bypass {
     Extent,
     /// Per-expert partial replies (the merged epilogue writes combined rows).
     PartialReply,
-    /// Compressed (FP8/NVFP4) combined replies the row-addressed program refuses.
+    /// Combined replies at a precision the row-addressed program does not
+    /// write (compressed FP8/NVFP4, or BF16 vs native FP32).
     CompressedReply,
 }
 impl Bypass {

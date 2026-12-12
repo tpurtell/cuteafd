@@ -370,8 +370,12 @@ impl Manifest {
         use cuteafd_core::spark_executions::EXL3_SEGMENT_REGIONS;
         ensure!(self.trellis_lut.bytes as u64 == cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES,
             "EXL3 segment trellis LUT extent mismatch");
-        ensure!(self.row_addresses && !self.direct && self.wire_input()? && self.output_dtype == "bf16",
-            "EXL3 segment program must be row-addressed FP8 K32 input with BF16 output");
+        // The two shipped contracts: FP8 K32 wire rows in, BF16 sums out; or
+        // BF16 rows in, native FP32 sums out (FP32-reply families).
+        let wire = self.wire_input()?;
+        ensure!(self.row_addresses && !self.direct
+            && ((wire && self.output_dtype == "bf16") || (!wire && self.output_dtype == "fp32")),
+            "EXL3 segment program must be row-addressed FP8 K32 input with BF16 output, or BF16 input with FP32 output");
         let geometry = self.segment_geometry.context("EXL3 segment program lacks its geometry")?;
         ensure!(geometry == cuteafd_core::spark_executions::Exl3SegmentGeometry::for_spark(
             geometry.hidden, geometry.intermediate, geometry.topk, geometry.experts),
@@ -524,8 +528,12 @@ impl Manifest {
             );
         }
         if geometry.fp32_combined_reply() {
-            ensure!(self.output_dtype == "fp32" && !self.wire_input()? && !self.row_addresses,
-                "ERNIE EXL3 requires ordinary BF16 input and native FP32 output");
+            // Ordinary and row-addressed (merged-wave) programs alike.
+            ensure!(self.output_dtype == "fp32" && !self.wire_input()?,
+                "ERNIE EXL3 requires BF16 input and native FP32 output");
+        } else {
+            ensure!(!self.row_addresses || self.output_dtype == "bf16",
+                "only FP32-reply families ship FP32 segments programs");
         }
         let codebook = self.codebook()?;
         ensure!(codebook == layout.codebook,
@@ -1028,6 +1036,14 @@ impl<'a> Exl3Execution<'a> {
         meta.segment_geometry()
     }
 
+    /// The ingress a segments program reads (FP8 K32 wire or BF16 rows),
+    /// after the same contract check as [`Self::segment_geometry`].
+    pub(crate) fn segment_input_format(directory: &Path) -> Result<Exl3InputFormat> {
+        let meta: Manifest = serde_json::from_slice(&super::read_export_manifest_bytes(directory, None)?)?;
+        meta.segment_geometry()?;
+        Ok(if meta.wire_input()? { Exl3InputFormat::Fp8K32 } else { Exl3InputFormat::Bf16 })
+    }
+
     pub(crate) fn validate_artifact(directory: &Path) -> Result<()> {
         let meta: Manifest = serde_json::from_slice(&super::read_export_manifest_bytes(directory, None)?)?;
         meta.validate_native_contract()
@@ -1386,7 +1402,8 @@ impl<'a> Exl3Execution<'a> {
             ensure!(wire.is_none(), "EXL3 segment programs read wire rows in the core");
             storage.push(arena);
             return Ok(Self {
-                wire, wire_rows: true, _storage: storage, _shared_workspace: None, _weights: weights, layers,
+                wire, wire_rows: format == Exl3InputFormat::Fp8K32, _storage: storage, _shared_workspace: None,
+                _weights: weights, layers,
                 route_pointers, route_bytes, output_element_bytes: info.output_element_bytes,
                 fc2_dtype,
                 output: pointers.get("output").copied(), device, hidden: meta.hidden, capacity: rows,
@@ -1649,6 +1666,64 @@ mod tests {
             let error = arena.validate_stream(device, stream).unwrap_err();
             assert!(matches!(error.downcast_ref::<SharedWorkspaceError>(), Some(SharedWorkspaceError::ExecutionOwner)));
         }
+    }
+
+    #[test]
+    fn fp32_reply_segments_read_bf16_rows_and_write_fp32_sums() -> Result<()> {
+        use cuteafd_core::spark_executions::{Exl3SegmentGeometry, EXL3_SEGMENT_REGIONS};
+        use cuteafd_loader::{V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer};
+        let geometry = cuteafd_core::ExpertGeometry::ERNIE55_FLASH;
+        let residency = |experts: usize, codebook| V41Exl3Residency {
+            layer: V41Exl3Layer::Backbone(3), world: 2, rank: 0,
+            codebook, ergo_unit_major: false, ergo_spark_grouped: false,
+            ling_slice: None, intermediate_start: 0, experts, intermediate: 1024,
+            tiers: vec![4, 5], projection_counts: vec![], loads: vec![], unit_map: None,
+            buffers: vec![V41Exl3ResidentBuffer { name: "descriptor_map".into(), bytes: 3 * experts * 2 * 4,
+                initial_words: vec![0; 3 * experts * 2] }],
+        };
+        let layout = residency(geometry.experts as usize, cuteafd_loader::Exl3Codebook::Mul1);
+        let spec = Exl3SegmentGeometry::for_spark(geometry.hidden, 1024, geometry.topk, geometry.experts);
+        let (offsets, _) = spec.layout(spec.maximum).unwrap();
+        let regions: Vec<_> = EXL3_SEGMENT_REGIONS.into_iter().zip(offsets).zip(spec.regions(spec.maximum).unwrap())
+            .map(|((name, offset), bytes)| serde_json::json!({"name":name, "offset":offset, "bytes":bytes})).collect();
+        let segment = serde_json::json!({
+            "schema":"cuteafd.v41-exl3-aot.v1", "output_dtype":"fp32", "sparkinfer_revision":"test",
+            "hidden":geometry.hidden, "intermediate":1024, "experts":geometry.experts, "capacity":spec.maximum,
+            "top_k":geometry.topk, "bits":[4,5], "swiglu_limit":null, "activation":"situ", "codebook":"mul1",
+            "direct":false, "sms":48, "blocks_per_sm":1, "buffers":{}, "objects":[], "route_block":spec.block,
+            "row_addresses":true, "input_format":"bf16", "segment_geometry":spec,
+            "segment_scratch_regions":regions,
+            "trellis_lut":{"file":"lut","bytes":Exl3SegmentGeometry::LUT_BYTES,"sha256":"test"}
+        });
+        let manifest = |value: serde_json::Value| serde_json::from_value::<Manifest>(value);
+        manifest(segment.clone())?.validate_residency(&layout, geometry)?;
+        assert_eq!(manifest(segment.clone())?.segment_geometry()?, spec);
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("v41_exl3.json"), serde_json::to_vec(&segment)?)?;
+        assert!(Exl3Execution::segment_input_format(root.path())? == Exl3InputFormat::Bf16);
+        // Wire ingress or a BF16 reply is not ERNIE's contract, and an FP32
+        // program from wire rows is no shipped contract at all.
+        for (key, bad) in [("input_format", "e4m3_k32"), ("output_dtype", "bf16")] {
+            let mut invalid = segment.clone();
+            invalid[key] = bad.into();
+            assert!(manifest(invalid.clone())?.validate_residency(&layout, geometry).is_err(), "{key}");
+        }
+        let mut wire = segment.clone();
+        wire["input_format"] = "e4m3_k32".into();
+        assert!(manifest(wire)?.segment_geometry().is_err());
+        // Only FP32-reply families ship FP32 segments programs.
+        let glm = cuteafd_core::ExpertGeometry::GLM5;
+        let mut other = segment.clone();
+        for (key, value) in [("hidden", serde_json::json!(glm.hidden)), ("experts", glm.experts.into()),
+            ("top_k", glm.topk.into()), ("swiglu_limit", serde_json::json!(glm.swiglu_limit())),
+            ("activation", "silu".into())] {
+            other[key] = value;
+        }
+        other.as_object_mut().unwrap().remove("codebook");
+        let glm_layout = residency(glm.experts as usize, cuteafd_loader::Exl3Codebook::Mcg);
+        let error = manifest(other)?.validate_residency(&glm_layout, glm).unwrap_err();
+        assert!(error.to_string().contains("FP32-reply families"), "{error}");
+        Ok(())
     }
 
     #[test]

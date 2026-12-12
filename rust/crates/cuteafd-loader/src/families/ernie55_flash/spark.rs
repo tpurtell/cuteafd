@@ -45,7 +45,7 @@ pub(super) fn charge_worker(device: &mut cuteafd_core::memory_layout::DeviceLayo
     let width = *recipe.stored_widths.get(device.index as usize).context("ERNIE Spark rank outside recipe")?;
     let compact = recipe.rule == cuteafd_core::tp_units::UnitRule::Rotated;
     spark_slots::charge_owners(device, executions, |extent| spark_slots::recorded_exl3_owner_bytes(
-        spark_slots::exl3_census(), "ernie55_flash", geometry, width.try_into()?, compact.then_some(ranks), extent))
+        spark_slots::exl3_census(), "ernie55_flash", geometry, width.try_into()?, ranks, compact, extent))
 }
 
 #[cfg(test)]
@@ -54,6 +54,7 @@ mod tests {
     #[test]
     fn billed_worker_owners_cover_every_rank_of_ordinary_and_compact_worlds() -> anyhow::Result<()> {
         use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout};
+        use crate::plan::layout::spark_slots;
         let executions = admit_executions(16, 4096, 2)?;
         for ranks in 1..=8 {
             for rank in 0..ranks {
@@ -73,9 +74,28 @@ mod tests {
                     let io = (16 + 4096) * (2048 * 2 + 10 * 8);
                     assert_eq!(device.items[0].bytes, decode + prefill + io);
                 }
-                let pinned: u64 = executions.owners().map(|extent|
-                    u64::from(extent.staging_rows) * u64::from(extent.buffered_units) * 10 * 8).sum();
+                // Only the qualified TP2 prefill owner merges FP32-reply waves: its
+                // arena, staged BF16 rows and tables, plus row-address descriptors per unit.
+                let waves = executions.owners().map(|extent| if ranks == 2 {
+                    spark_slots::exl3_wave_bytes(ExpertGeometry::ERNIE55_FLASH, 1024, extent).unwrap()
+                } else { (0, 0) }).collect::<Vec<_>>();
+                assert_eq!(waves.iter().filter(|(device, _)| *device > 0).count(), usize::from(ranks == 2));
+                let pinned: u64 = executions.owners().zip(&waves).map(|(extent, waves)|
+                    (u64::from(extent.staging_rows) * 10 * 8 + waves.1) * u64::from(extent.buffered_units)).sum();
                 assert_eq!(device.items[1].bytes, pinned);
+                if ranks == 2 {
+                    let mut singleton = device.clone();
+                    spark_slots::charge_owners(&mut singleton, &executions, |extent| {
+                        let mut bytes = spark_slots::recorded_exl3_owner_bytes(spark_slots::exl3_census(),
+                            "ernie55_flash", ExpertGeometry::ERNIE55_FLASH, 1024, 2, false, extent)?;
+                        let (device, pinned) = spark_slots::exl3_wave_bytes(ExpertGeometry::ERNIE55_FLASH, 1024, extent).unwrap();
+                        bytes.io -= device;
+                        bytes.pinned_staging -= pinned;
+                        Ok(bytes)
+                    })?;
+                    let staged = waves.iter().map(|w| w.0).sum::<u64>();
+                    assert_eq!(device.items[0].bytes - singleton.items[0].bytes, staged);
+                }
             }
         }
         Ok(())

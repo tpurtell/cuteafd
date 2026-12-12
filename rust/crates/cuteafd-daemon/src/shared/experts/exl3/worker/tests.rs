@@ -376,9 +376,11 @@ fn merged_exl3_waves_publish_one_timing_span() {
 
 /// Merged-wave correctness of EXL3 staging over a real installed Spark
 /// layout and its row-addressed segments program (#2191 EXL3): one layer of
-/// real checkpoint weights for this TP rank; mapped FP8 K32 frames staged
-/// and flushed as one wave must write every member's reply byte-identical to
-/// that unit run alone through the same worker. One Spark.
+/// real checkpoint weights for this TP rank; mapped frames staged and flushed
+/// as one wave must write every member's reply byte-identical to that unit
+/// run alone through the same worker. FP8 K32 frames with BF16 replies, or
+/// for an FP32-reply family (ERNIE, #662) BF16 frames with native FP32
+/// replies. One Spark.
 #[test]
 #[ignore = "requires an SM121 Spark, CUTEAFD_NATIVE_LIB, CUTEAFD_EXL3_SNAPSHOT, CUTEAFD_EXL3_LAYOUT (a Spark package layout directory with m8192-segments), CUTEAFD_EXL3_WORLD and CUTEAFD_EXL3_LAYER"]
 fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
@@ -412,8 +414,11 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     std::env::set_var("CUTEAFD_PROFILE_HOST", "oracle");
     let extent = cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill,
         capacity: unit, compiled: unit, staging_rows: unit, buffered_units: 3 };
-    let mut worker = Exl3Worker::new(&library, weights, &directory, unit, usize::MAX,
-        Exl3Exports::default(), Exl3Epilogue::Sum)?;
+    // FP32-reply families stage BF16 ingress rows and write FP32 reply rows.
+    let fp32 = geometry.fp32_combined_reply();
+    let format = if fp32 { Exl3InputFormat::Bf16 } else { Exl3InputFormat::Fp8K32 };
+    let mut worker = Exl3Worker::with_modules(&library, weights, &directory, unit, usize::MAX,
+        Exl3Exports::default(), Exl3Epilogue::Sum, None, format)?;
     worker.defer(3, unit as usize, cuteafd_core::ExecutionOwner::Prefill)?;
     if worker.weights[0].layout.unit_map.is_some() {
         let program = worker.segments_directory.take();
@@ -423,10 +428,13 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     }
     worker.prepare_waves(extent)?;
     ensure!(worker.waves.is_some() && worker.segments.is_some(), "prefill owner did not prepare merged waves");
+    ensure!(worker.segments.as_ref().unwrap().output_element_bytes() == if fp32 { 4 } else { 2 },
+        "segments program replies at the wrong precision");
     worker.bind_layer(0)?;
     let executor = worker.executor_id;
     let (hidden, topk, experts) = (geometry.hidden as usize, geometry.topk as usize, geometry.experts as usize);
-    let pitch = hidden + hidden / 32;
+    let pitch = if fp32 { hidden * 2 } else { hidden + hidden / 32 };
+    let reply_row = geometry.reply_row_bytes().context("reply row bytes")?;
     let prefix = EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN;
     let rows = [unit, unit, 2487, 1900, 333];
     let mut frames = Vec::new();
@@ -439,9 +447,19 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
             if slot < 2 { slot as u32 } else {
                 (2 + (row * 13 + index * 29 + (slot - 2) * ((experts - 2) / topk).max(1)) % (experts - 2)) as u32 }
         }).collect::<Vec<_>>();
-        // FP8 E4M3 values with in-range UE8M0 scales (2^-8..2^-1).
         let mut wire = vec![0u8; count as usize * pitch];
         for (row, bytes) in wire.chunks_exact_mut(pitch).enumerate() {
+            if fp32 {
+                // Finite BF16 values of mixed sign across eight binades (2^-4..2^3).
+                for (column, value) in bytes.chunks_exact_mut(2).enumerate() {
+                    let mantissa = ((row * 31 + column * 7 + index * 977) % 128) as u16;
+                    let exponent = 123 + ((row + column / 32 + index) % 8) as u16;
+                    let sign = if (row + column) % 3 == 0 { 0x8000 } else { 0 };
+                    value.copy_from_slice(&(sign | exponent << 7 | mantissa).to_le_bytes());
+                }
+                continue;
+            }
+            // FP8 E4M3 values with in-range UE8M0 scales (2^-8..2^-1).
             for (column, value) in bytes[..hidden].iter_mut().enumerate() {
                 let code = ((row * 31 + column * 7 + index * 977) % 110) as u8 + 8;
                 *value = if (row + column) % 3 == 0 { code | 0x80 } else { code };
@@ -449,7 +467,7 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
             for (group, scale) in bytes[hidden..].iter_mut().enumerate() { *scale = 119 + ((row + group + index) % 8) as u8; }
         }
         let mut owned = ExpertProtocolV2Request::new(700 + index as u64, 17, layer as u32, geometry.hidden,
-            ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+            if fp32 { ExpertV2Dtype::Bf16 } else { ExpertV2Dtype::Fp8E4m3Ue8m0K32 },
             (0..count).map(|row| ExpertProtocolV2RowDescriptor { row_id: u64::from(row),
                 source_kind: ExpertV2SourceKind::Prefill, source_request_id: index as u64,
                 token_position: u64::from(row), route_offset: row * topk as u32, route_count: topk as u32 }).collect(),
@@ -461,7 +479,7 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
         let mut frame = HostAllocation::new(&library, encoded.len(), crate::shared::memory::TEST)?;
         frame.bytes_mut().copy_from_slice(&encoded);
         frames.push(frame);
-        replies.push(HostAllocation::new(&library, prefix + count as usize * hidden * 2 + 64, crate::shared::memory::TEST)?);
+        replies.push(HostAllocation::new(&library, prefix + count as usize * reply_row + 64, crate::shared::memory::TEST)?);
     }
     let mut exchange = HostExpertExchange::new(unit)?;
     let mut run = |members: &[usize], worker: &mut Exl3Worker<'_>| -> Result<Vec<Vec<u8>>> {
@@ -481,7 +499,7 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
         worker.synchronize()?;
         while !worker.pending.is_empty() { ensure!(worker.unit_ready()?, "drained unit not ready"); worker.complete()?; }
         members.iter().map(|&member| {
-            let end = prefix + rows[member] as usize * hidden * 2;
+            let end = prefix + rows[member] as usize * reply_row;
             let bytes = replies[member].bytes();
             ensure!(bytes[..prefix].iter().all(|&b| b == 0xa5) && bytes[end..].iter().all(|&b| b == 0xa5),
                 "reply guard overwritten");
@@ -490,7 +508,13 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     };
     let singles = (0..rows.len()).map(|member| run(&[member], &mut worker).map(|mut out| out.remove(0)))
         .collect::<Result<Vec<_>>>()?;
-    for single in &singles { ensure!(single.chunks_exact(2).any(|w| w != [0, 0]), "zero singleton reply"); }
+    for single in &singles {
+        ensure!(single.chunks_exact(2).any(|w| w != [0, 0]), "zero singleton reply");
+        if fp32 {
+            ensure!(single.chunks_exact(4).all(|w| f32::from_le_bytes(w.try_into().unwrap()).is_finite()),
+                "non-finite FP32 singleton reply");
+        }
+    }
     let merged_before = worker.waves.as_ref().unwrap().merged;
     for pair in [[0usize, 1], [1, 2], [2, 3], [3, 0], [0, 4], [4, 2]] {
         let merged = run(&pair, &mut worker)?;
@@ -681,5 +705,66 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
         let ok = PartialEpilogue::load_ergo(&library, &programs, 16, depth, prefill_reply)?;
         prefill_worker.install_partial_epilogue(ok)?;
     }
+    Ok(())
+}
+
+#[test]
+fn merged_waves_stage_only_the_programs_own_ingress_and_reply_precision() -> Result<()> {
+    use cuteafd_transport::ExpertV2Dtype::*;
+    // BF16 sums from FP8 K32 wire rows, or native FP32 sums from BF16 rows (#662).
+    assert_eq!(Exl3Worker::segment_dtypes(2, Exl3InputFormat::Fp8K32)?, (Bf16, Fp8E4m3Ue8m0K32));
+    assert_eq!(Exl3Worker::segment_dtypes(4, Exl3InputFormat::Bf16)?, (F32, Bf16));
+    for (bytes, format) in [(2, Exl3InputFormat::Bf16), (4, Exl3InputFormat::Fp8K32), (1, Exl3InputFormat::Bf16)] {
+        assert!(Exl3Worker::segment_dtypes(bytes, format).is_err(), "{bytes}-byte replies");
+    }
+    let source = include_str!("../worker.rs");
+    let stage = &source[source.find("    fn stage(&mut self").unwrap()..];
+    let stage = &stage[..stage.find("\n    }\n").unwrap()];
+    assert!(stage.contains("Self::segment_dtypes(program.output_element_bytes(), self.input_format)?"));
+    assert!(stage.find("request.output_dtype() != reply").unwrap() < stage.find("waves.stage(").unwrap());
+    assert!(stage.find("request.input_dtype() != ingress").unwrap() < stage.find("waves.stage(").unwrap());
+    // The staged plane and the segments modules use the worker's own ingress.
+    let prepare = &source[source.find("pub(crate) fn prepare_waves(").unwrap()..];
+    let prepare = &prepare[..prepare.find("\n    }\n").unwrap()];
+    assert!(prepare.contains("Exl3Modules::load(self.library, &directory, self.input_format)?"));
+    assert!(prepare.contains("let row = Self::wire_row_bytes(self.input_format);"));
+    assert!(prepare.contains("qualified_fp32("));
+    Ok(())
+}
+
+#[test]
+fn segments_program_follows_the_workers_ingress() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let program = root.path().join(format!("m{}-segments", cuteafd_core::spark_executions::SEGMENT_MAX_ROWS));
+    std::fs::create_dir_all(&program)?;
+    let write = |input: &str, output: &str| -> Result<()> {
+        let geometry = cuteafd_core::ExpertGeometry::ERNIE55_FLASH;
+        let spec = cuteafd_core::spark_executions::Exl3SegmentGeometry::for_spark(geometry.hidden, 1024,
+            geometry.topk, geometry.experts);
+        let (offsets, _) = spec.layout(spec.maximum).unwrap();
+        let regions: Vec<_> = cuteafd_core::spark_executions::EXL3_SEGMENT_REGIONS.into_iter().zip(offsets)
+            .zip(spec.regions(spec.maximum).unwrap())
+            .map(|((name, offset), bytes)| serde_json::json!({"name":name, "offset":offset, "bytes":bytes})).collect();
+        std::fs::write(program.join("v41_exl3.json"), serde_json::to_vec(&serde_json::json!({
+            "schema":"cuteafd.v41-exl3-aot.v1", "output_dtype":output, "sparkinfer_revision":"test",
+            "hidden":geometry.hidden, "intermediate":1024, "experts":geometry.experts, "capacity":spec.maximum,
+            "top_k":geometry.topk, "bits":[4,5], "swiglu_limit":null, "direct":false, "sms":48, "blocks_per_sm":1,
+            "buffers":{}, "objects":[], "route_block":spec.block, "row_addresses":true, "input_format":input,
+            "segment_geometry":spec, "segment_scratch_regions":regions,
+            "trellis_lut":{"file":"lut","bytes":cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES,"sha256":"test"}
+        }))?)?;
+        Ok(())
+    };
+    let selected = |format| Exl3Worker::segments_directory_for_input(root.path(), Exl3Epilogue::Sum, format);
+    write("bf16", "fp32")?;
+    assert_eq!(selected(Exl3InputFormat::Bf16), Some(program.clone()));
+    assert_eq!(selected(Exl3InputFormat::Fp8K32), None, "a wire worker never stages BF16 rows");
+    assert!(Exl3Worker::segments_directory_for_input(root.path(), Exl3Epilogue::PartialReplies, Exl3InputFormat::Bf16).is_none());
+    write("e4m3_k32", "bf16")?;
+    assert_eq!(selected(Exl3InputFormat::Fp8K32), Some(program.clone()));
+    assert_eq!(selected(Exl3InputFormat::Bf16), None, "BF16 units never requantize into a wire program");
+    // An unreadable program stays selected so loading it fails loudly.
+    write("e4m3_k32", "fp32")?;
+    assert_eq!(selected(Exl3InputFormat::Bf16), Some(program.clone()));
     Ok(())
 }

@@ -196,6 +196,14 @@ impl Exl3SegmentGeometry {
 
     /// Private trellis table bound alongside the arena, as recorded in the SM121 exports.
     pub const LUT_BYTES: u64 = 4096;
+    /// FP32-reply (BF16 ingress, native FP32 token sums) layouts whose merged
+    /// waves are measured byte-identical to singleton units. Keyed by TP
+    /// world and stored width (`fp32_segment_layouts` in the package ranges).
+    pub fn qualified_fp32(geometry: crate::ExpertGeometry, world: usize, width: usize) -> bool {
+        let Some(family) = geometry.family().filter(|_| geometry.fp32_combined_reply()) else { return false; };
+        let entry = crate::tp_units::spark_package_entry(&format!("{family}:exl3"));
+        entry["fp32_segment_layouts"][world.to_string()].as_u64() == Some(width as u64)
+    }
 
     /// The shipped Spark segments program for one rank's stored width: the
     /// exporter's fixed WS policy (64-row route blocks, the SM121 AOT

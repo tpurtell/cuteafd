@@ -320,9 +320,13 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         if sorted(bits) != [4, 6] or compact_weights or wire_input or row_addresses:
             raise ValueError("FITQ routed experts export K4/K6 tiers over resident "
                              "BF16-input weights (no compact, wire-input or row-address form)")
-    if row_addresses and (not warp_specialized or capacity != 8192
-                          or output_dtype != 'bf16' or routing == 'direct'):
-        raise ValueError('row addresses require warp-specialized packed capacity 8192 and BF16 output')
+    # Row-addressed replies: BF16 sums, or native FP32 sums (ERNIE) from BF16
+    # ingress; the top-k sum writes either precision through the row addresses.
+    if row_addresses and (not warp_specialized or capacity != 8192 or routing == 'direct'
+                          or output_dtype not in ('bf16', 'fp32')
+                          or (output_dtype == 'fp32' and (wire_input or compact_weights))):
+        raise ValueError('row addresses require warp-specialized packed capacity 8192 with BF16 output, '
+                         'or FP32 output from BF16 input rows')
     if compact_weights and row_addresses and not wire_input:
         raise ValueError('compact row addresses require FP8 K32 wire input')
     if len(bits) != 2 or len(set(bits)) != len(bits) or any(b not in range(2, 7) for b in bits):

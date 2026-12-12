@@ -83,6 +83,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
         raise ValueError('EXL3 CuTe runtime mismatch')
     required = set()
     required_segments = set()
+    required_fp32, shipped_fp32 = set(), set()
     seen = set()
     for variant in manifest['variants']:
         directory = variant['directory']
@@ -218,11 +219,37 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
         # Explicit schedule siblings must still carry a schedule and suffix.
         if variant.get('row_addresses', False) != segments:
             raise ValueError(f'EXL3 variant row-address mismatch: {directory}')
+        fp32_reply = manifest['geometry'] in FP32_REPLY_GEOMETRIES
         if segments and (manifest['role'] != 'spark' or meta['capacity'] != SEGMENT_MAX_ROWS
-                         or meta['output_dtype'] != 'bf16' or not meta.get('warp_specialized')
-                         or meta.get('input_format') not in ('bf16', 'e4m3_k32')
+                         or meta['output_dtype'] != ('fp32' if fp32_reply else 'bf16')
+                         or not meta.get('warp_specialized')
+                         or meta.get('input_format') not in (('bf16',) if fp32_reply else ('bf16', 'e4m3_k32'))
                          or variant.get('schedule') is not None):
             raise ValueError(f'EXL3 invalid segments contract: {directory}')
+        if fp32_reply and manifest['role'] == 'spark' and not compact:
+            # FP32-reply layouts merge only where qualified, and must then ship
+            # the program: the worker refuses a package that disagrees with admission.
+            # Qualification is keyed by the layout's canonical stored width, never by
+            # the width this package recorded (a wrong width must not drop the program).
+            layout = directory.split('/')[0]
+            canonical = {dest: width for _, width, *_, destinations in profiles_for_role('spark', manifest['geometry'])
+                         for dest in destinations}
+            if canonical.get(layout) != meta['intermediate']:
+                raise ValueError(f'EXL3 FP32-reply layout width differs from its Spark profile: {directory}')
+            recipe = segment_export_options(manifest['geometry'], 'spark', canonical[layout],
+                                            world=profile_world(layout), codebook=package_codebook)
+            if recipe is not None:
+                required_fp32.add(f'{layout}/m{SEGMENT_MAX_ROWS}-segments')
+            if segments and (recipe is None or meta.get('direct') is not False
+                             or not meta.get('requires_route_preparation')
+                             or meta.get('activations', 'a16') != 'a16' or meta.get('decode_schedule') is not None
+                             or meta.get('tile') != list(recipe['tile'])
+                             or meta.get('route_block') != recipe['route_block']
+                             or meta.get('ws_input_stages') != recipe['ws_input_stages']
+                             or meta.get('ws_dynamic_tiles', False)):
+                raise ValueError(f'EXL3 invalid FP32-reply segments contract: {directory}')
+            if segments:
+                shipped_fp32.add(directory)
         schedule = variant.get('schedule')
         a8 = meta.get('activations', 'a16') == 'a8'
         if variant.get('activations', 'a16') != meta.get('activations', 'a16'):
@@ -255,6 +282,10 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 raise ValueError('EXL3 route manifest mismatch')
     if missing := required_segments - seen:
         raise ValueError(f'EXL3 package is missing compact segments: {sorted(missing)}')
+    # Only validated row-addressed programs count: a schedule sibling named
+    # `-segments` is not the worker's merged-wave program.
+    if missing := required_fp32 - shipped_fp32:
+        raise ValueError(f'EXL3 package is missing FP32-reply segments: {sorted(missing)}')
     if not seen or not required.issubset(expected):
         raise ValueError('incomplete EXL3 package')
     # `requested_layouts` records what the build was asked to contain, so a partial
@@ -411,6 +442,9 @@ def even_world(geometry: str, world: int) -> bool:
 # Geometries whose routed experts reply per-expert partials (per-expert output
 # norm): partial replies never merge waves (`Exl3Worker::segments_directory`).
 PARTIAL_REPLY_GEOMETRIES = frozenset({'muse', 'ergo'})
+# Geometries whose Spark ranks reply native FP32 token sums from BF16 ingress:
+# their row-addressed program reads BF16 rows and writes FP32 reply rows, and
+# merges only on qualified layouts (`fp32_segment_layouts`).
 FP32_REPLY_GEOMETRIES = frozenset({'ernie55f'})
 # SwiGLU clamp per geometry; None is the unclamped SwiGLU (b12x const-expr
 # elides the clamp). DeepSeek clamps at 10.
@@ -1299,11 +1333,30 @@ def _compile_variants(payloads, jobs, context):
 SEGMENT_MAX_ROWS = 8192
 
 
+def profile_world(name: str) -> int | None:
+    """TP world of a Spark profile or layout name (`tp4-width1024`, `tp4-rank0`)."""
+    head = name.split('-')[0]
+    return int(head[2:]) if head.startswith('tp') and head[2:].isdigit() else None
+
+
+def fp32_segment_qualified(geometry: str, world: int | None, width: int) -> bool:
+    """An FP32-reply layout whose merged waves were measured byte-identical to
+    singleton units: BF16 rows in, FP32 weighted sums out through reply-row
+    addresses. Keyed by TP world and stored width."""
+    if geometry not in FP32_REPLY_GEOMETRIES or world is None:
+        return False
+    from spark_packages import package_entry
+    return package_entry(geometry, 'exl3').get('fp32_segment_layouts', {}).get(str(world)) == width
+
+
 def segment_export_options(geometry: str, role: str, width: int, *, compact: bool = False,
                            world: int | None = None, codebook: str = 'mcg') -> dict | None:
     """One format-matched row-address program per shipping WS Spark layout."""
     check_codebook(geometry, codebook)
-    if (codebook == 'fitq' or geometry not in GEOMETRIES or geometry in PARTIAL_REPLY_GEOMETRIES or geometry in FP32_REPLY_GEOMETRIES
+    fp32_reply = geometry in FP32_REPLY_GEOMETRIES
+    if fp32_reply and (compact or not fp32_segment_qualified(geometry, world, width)):
+        return None
+    if (codebook == 'fitq' or geometry not in GEOMETRIES or geometry in PARTIAL_REPLY_GEOMETRIES
             or role != 'spark' or GEOMETRIES[geometry][0] % 512
             or not any(warp_specialized(geometry, role, width, rows)
                        for rows in (256, 1024, 2048, 2752, 4096))):
@@ -1320,9 +1373,12 @@ def segment_export_options(geometry: str, role: str, width: int, *, compact: boo
         options.update(compact_weights=True, ws_dynamic_tiles=True, tile=(64, 192, 64, 256))
     if codebook != 'mcg':
         options['codebook'] = codebook
-    # Spark requests carry K32 wire even when ordinary cores decode to BF16.
+    # Spark requests carry K32 wire even when ordinary cores decode to BF16;
+    # FP32-reply families keep their BF16 ingress (the program reads it as is).
     if GEOMETRIES[geometry][0] % 512 == 0:
-        options.update(wire_input=True, ws_input_stages=3)
+        options['ws_input_stages'] = 3
+        if not fp32_reply:
+            options['wire_input'] = True
     if activation(geometry) != 'silu':
         options['activation'] = activation(geometry)
     if (limit := swiglu_limit(geometry)) != 10.0:
@@ -1468,9 +1524,10 @@ def build(args: argparse.Namespace) -> None:
                                     destinations, schedule, requested))
             segment_options = segment_export_options(
                 geometry, args.role, width, compact=compact, codebook=codebook,
-                world=int(profile.split('-')[0][2:]) if compact else None)
+                world=profile_world(profile))
             if segment_options is not None:
-                pending.append((width, experts, SEGMENT_MAX_ROWS, topk, 'bf16', segment_options,
+                # The program replies at the layout's own precision (FP32 for ERNIE).
+                pending.append((width, experts, SEGMENT_MAX_ROWS, topk, dtype, segment_options,
                                 destinations, 'segments', None))
         from _export_jobs import export_jobs
         jobs = min(export_jobs(), len(pending))
