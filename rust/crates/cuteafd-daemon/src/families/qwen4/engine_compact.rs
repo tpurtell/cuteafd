@@ -1,7 +1,9 @@
-//! The MC compact (K8/K6 trellis) core of a Qwen4 MoE engine (#610).
+//! The MC split core of a Qwen4 MoE engine: the compact (K8/K6 trellis) views (#610) and
+//! fp8-compact (#613, the original BF16 keep-list converted at load to block FP8).
 //!
-//! A compact layer runs its keep-list projections through the shared dense trellis programs
-//! and everything between them through the compact-core stage programs:
+//! A split layer runs its keep-list projections through the shared dense trellis programs
+//! (compact) or the shared native block-FP8 W8A16 programs (fp8-compact) and everything
+//! between them through the compact-core stage programs:
 //!
 //! - GDN: trellis `in_proj_qkv` and `in_proj_z` -> `qwen4moe_gdn_projected_{cap}` (the b|a
 //!   projection, conv, recurrence and gated norm over BF16 `w_ba`) -> trellis `out_proj`
@@ -11,7 +13,12 @@
 //!   `qwen4moe_attn_gate` -> trellis `o_proj` into `delta`.
 //! - Shared expert: trellis `gate`/`up` -> `qwen4moe_shared_act` (SwiGLU and the BF16 gate
 //!   logit) -> trellis `down` -> `qwen4moe_shared_gate` into `shared`.
-//! - LM head: the trellis head (F32 logits) in spans of its admitted rows.
+//! - LM head: the trellis or block-FP8 head (F32 logits) in spans of its admitted rows.
+//!
+//! fp8-compact binds, per `(K, N)`, the canonical GEMV stage of the decode width for the
+//! decode slot and its own capacity stage for the prefill slot: like FITQ A8, the program is
+//! chosen by the phase, never by the row count, so decode and verify rows stay bitwise one
+//! route. Every native FP8 program reads one 256-byte scratch plane (`fp8`).
 //!
 //! Each rank holds one [`Projection`] per `(K, N, codebook, bits)` of its layers, and a decode
 //! and a prefill slot of projection scratch and named stage planes, each exactly the extents
@@ -21,8 +28,10 @@
 //! decode graphs; bucketed live graphs are not qualified for them.
 use super::*;
 use crate::shared::dense_trellis::{codebook, CoreHead, CoreWeights, Projection, ProjectionLayout, ProjectionScratch};
-use cuteafd_ffi::{dense_trellis::TrellisDType, CuteafdDeviceBuffer as Buffer};
-use cuteafd_loader::families::qwen4::core_admission::{CoreCharges, CoreStageLayout};
+use crate::families::qwen4::weights::SplitWeights;
+use cuteafd_ffi::{dense_trellis::TrellisDType, draft_projection::ProjectionOutput,
+    native_attention::Fp8Projections, CuteafdDeviceBuffer as Buffer};
+use cuteafd_loader::families::qwen4::core_admission::{fp8_scratch, CoreCharges, CoreStageLayout, CoreWeight};
 use cuteafd_loader::formats::{exl3_storage::Exl3Codebook, trellis_core::ProjectionScratchLayout};
 use std::collections::BTreeMap;
 
@@ -53,32 +62,51 @@ impl Slot<'_> {
     }
 }
 
+/// A rank's bound projection programs.
+enum Backend<'a> {
+    /// One dense trellis [`Projection`] per `(K, N, codebook, bits)`.
+    Trellis(BTreeMap<Key, Projection<'a>>),
+    /// The native block-FP8 programs of every `(K, N)`: the decode slot's (`[0]`, the GEMV
+    /// stage of the decode width) and the prefill slot's (`[1]`).
+    Fp8([Fp8Projections<'a>; 2]),
+}
+
 struct Rank<'a> {
-    projections: BTreeMap<Key, Projection<'a>>,
+    backend: Backend<'a>,
     slots: [Slot<'a>; 2],
+}
+
+/// The LM head of a split core: the trellis head through its own admitted scratch, or the
+/// block-FP8 head's F32 GEMV programs and a scratch plane per head user.
+enum Head<'a> {
+    Trellis { target: CoreHead<'a>, draft: Option<CoreHead<'a>> },
+    Fp8 { programs: Fp8Projections<'a>, target: ProjectionScratch<'a>, draft: Option<ProjectionScratch<'a>>,
+        device: Device<'a> },
 }
 
 pub(super) struct CompactCore<'a> {
     ranks: Vec<Rank<'a>>,
-    /// The target's trellis LM head and its admitted row capacity.
-    head: CoreHead<'a>,
+    /// The target's LM head and the rows one head launch covers.
+    head: Head<'a>,
     head_rows: usize,
-    /// The external drafter's own scratch over the same head weights.
-    draft_head: Option<CoreHead<'a>>,
 }
 
 impl<'a> Qwen4Engine<'a> {
-    /// Binds the admitted compact core: loads `programs` (the dense trellis programs charged
-    /// as each rank's pending code), then each rank's projections and exactly the admitted
-    /// scratch and stage planes. A non-compact engine requires `charges` to be `None`.
+    /// Binds the admitted split core: loads `programs` (the dense trellis or native FP8
+    /// programs charged as each rank's pending code), then each rank's projections and exactly
+    /// the admitted scratch and stage planes. A fused-core engine requires `charges` to be `None`.
     pub(crate) fn bind_compact_core(&mut self, charges: Option<CoreCharges>, programs: &[String],
         fitq_prefill: cuteafd_loader::plan::fitq_prefill::Policy) -> Result<()> {
         ensure!(self.compact.is_none(), "Qwen4 MoE compact core bound twice");
         let compact = self.weights.layers.iter().any(Qwen4Layer::compact);
-        ensure!(compact == charges.is_some() && compact == matches!(self.weights.head, Qwen4Head::Trellis(_))
+        ensure!(compact == charges.is_some() && compact == self.weights.head.split()
             && self.weights.layers.iter().all(|layer| layer.compact() == compact),
-            "Qwen4 MoE compact weights, head and admission disagree");
+            "Qwen4 MoE split weights, head and admission disagree");
         let Some(charges) = charges else { return Ok(()) };
+        let fp8 = charges.fp8();
+        ensure!(fp8 == matches!(self.weights.head, Qwen4Head::BlockFp8 { .. })
+            && self.weights.layers.iter().all(|layer| layer.fp8_split() == fp8),
+            "Qwen4 MoE split representation differs from its admission");
         ensure!(charges.ranks.len() == self.gdn_banks.len(), "Qwen4 MoE compact admitted rank count");
         ensure!(charges.programs.iter().all(|name| programs.contains(name)),
             "Qwen4 MoE compact programs differ from the loaded-code charge");
@@ -94,21 +122,46 @@ impl<'a> Qwen4Engine<'a> {
                 .filter(|(index, _)| self.state_map.layers[*index].owner == rank).map(|(_, layer)| layer).collect::<Vec<_>>();
             ranks.push(device.run(|| self.compact_rank(rank, device, bank_programs, &layers, &charges, fitq_prefill))?);
         }
-        let Qwen4Head::Trellis(weights) = &self.weights.head else { unreachable!("checked above") };
         let device = self.gdn_banks[0].device;
         let stream = self.gdn_banks[0].stream;
-        let target = charges.ranks[0].target_head.as_ref().context("Qwen4 MoE trellis head scratch not admitted")?;
-        let head = CoreHead::new(self.gdn_banks[0].programs, weights, target.rows, device, stream, target,
-            Tag::workspace("qwen4moe/compact-target-head"))?;
-        let draft_head = charges.draft_head.as_ref().map(|layout| CoreHead::new(self.gdn_banks[0].programs, weights,
-            layout.rows, device, stream, layout, Tag::drafter_workspace("qwen4moe/compact-draft-head"))).transpose()?;
-        self.compact = Some(CompactCore { ranks, head, head_rows: target.rows, draft_head });
+        let target = charges.ranks[0].target_head.as_ref().context("Qwen4 MoE split head scratch not admitted")?;
+        let head = match &self.weights.head {
+            Qwen4Head::Trellis(weights) => Head::Trellis {
+                target: CoreHead::new(self.gdn_banks[0].programs, weights, target.rows, device, stream, target,
+                    Tag::workspace("qwen4moe/compact-target-head"))?,
+                draft: charges.draft_head.as_ref().map(|layout| CoreHead::new(self.gdn_banks[0].programs, weights,
+                    layout.rows, device, stream, layout, Tag::drafter_workspace("qwen4moe/compact-draft-head")))
+                    .transpose()?,
+            },
+            Qwen4Head::BlockFp8 { .. } => {
+                let (h, vocab) = (self.cfg.hidden, self.cfg.vocab_size);
+                let head_programs = device.run(|| Ok(Fp8Projections::load_decode_base_only(self.gdn_banks[0].programs,
+                    &[(h, vocab)], target.rows, ProjectionOutput::F32)?))?;
+                ensure!(head_programs.scratch_bytes(h, vocab)? == cuteafd_loader::families::qwen4::core_admission::FP8_SCRATCH_BYTES
+                    && *target == fp8_scratch(target.rows), "Qwen4 MoE block-FP8 head scratch differs from admission");
+                let scratch = |layout: &cuteafd_loader::formats::trellis_core::ProjectionScratchLayout, tag| -> Result<_> {
+                    ensure!(*layout == fp8_scratch(target.rows), "Qwen4 MoE block-FP8 head scratch differs from admission");
+                    // One native FP8 plane (no trellis pointer table): the packed form.
+                    ProjectionLayout { rows: layout.rows, extents: layout.extents.clone() }.allocate_packed(device, tag)
+                };
+                Head::Fp8 { programs: head_programs,
+                    target: scratch(target, Tag::workspace("qwen4moe/fp8-compact-target-head"))?,
+                    draft: charges.draft_head.as_ref().map(|layout|
+                        scratch(layout, Tag::drafter_workspace("qwen4moe/fp8-compact-draft-head"))).transpose()?,
+                    device }
+            }
+            _ => unreachable!("checked above: a split view's head is trellis or block FP8"),
+        };
+        self.compact = Some(CompactCore { ranks, head, head_rows: target.rows });
         Ok(())
     }
 
     fn compact_rank(&self, rank: usize, device: Device<'a>, programs: &'a Programs<'a>, layers: &[&Qwen4Layer<'a>],
         charges: &CoreCharges, fitq_prefill: cuteafd_loader::plan::fitq_prefill::Policy) -> Result<Rank<'a>> {
         let admitted = &charges.ranks[rank];
+        if charges.fp8() {
+            return self.fp8_rank(rank, device, programs, layers, charges);
+        }
         let body_rows = self.prefill_rows.max(self.decode_rows);
         let mut projections = BTreeMap::new();
         for weights in layers.iter().flat_map(|layer| layer.trellis_projections().map(|(_, w)| w)) {
@@ -122,8 +175,10 @@ impl<'a> Qwen4Engine<'a> {
             }
             projections.insert(k, projection);
         }
-        let mut admitted_body = admitted.body.iter().map(|w| (w.shape[1], w.shape[0], w.codebook.native_name(w.bits), w.bits))
-            .collect::<Vec<_>>();
+        let mut admitted_body = admitted.body.iter().map(|w| match w {
+            CoreWeight::Trellis(w) => Ok((w.shape[1], w.shape[0], w.codebook.native_name(w.bits), w.bits)),
+            CoreWeight::Fp8(w) => anyhow::bail!("{}: block FP8 in a trellis rank", w.stem),
+        }).collect::<Result<Vec<_>>>()?;
         admitted_body.sort_unstable();
         admitted_body.dedup();
         ensure!(admitted_body == projections.keys().copied().collect::<Vec<_>>(),
@@ -143,17 +198,66 @@ impl<'a> Qwen4Engine<'a> {
             let projection = actual.context("Qwen4 MoE compact rank without projections")?;
             ensure!(projection == admitted.projections[index],
                 "Qwen4 MoE rank {rank} loaded/admitted compact projection scratch differs");
-            let stages = CoreStageLayout::new(&self.cfg, rows)?;
-            ensure!(stages == admitted.stages[index], "Qwen4 MoE rank {rank} loaded/admitted compact stage planes differ");
-            let phase = if index == 0 { "decode" } else { "prefill" };
-            let projection = ProjectionLayout { rows: projection.rows, extents: projection.extents }
-                .allocate(device, Tag::workspace("qwen4moe/compact-projection"))?;
-            let stages = stages.extents.iter().map(|(&name, &bytes)| Ok((name,
-                Allocation::new(device, bytes, Tag::workspace(if phase == "decode" { "qwen4moe/compact-decode-stages" }
-                    else { "qwen4moe/compact-prefill-stages" }))?))).collect::<Result<_>>()?;
-            Ok(Slot { projection, stages, rows })
+            self.compact_slot_alloc(rank, device, admitted, index, rows, projection)
         };
-        Ok(Rank { slots: [slot(0)?, slot(1)?], projections })
+        Ok(Rank { slots: [slot(0)?, slot(1)?], backend: Backend::Trellis(projections) })
+    }
+
+    /// fp8-compact: every `(K, N)` of the rank's layers bound at the decode slot's GEMV stage
+    /// and the prefill slot's capacity stage, over exactly the admitted 256-byte scratch plane.
+    fn fp8_rank(&self, rank: usize, device: Device<'a>, programs: &'a Programs<'a>, layers: &[&Qwen4Layer<'a>],
+        charges: &CoreCharges) -> Result<Rank<'a>> {
+        let admitted = &charges.ranks[rank];
+        let mut shapes = layers.iter().flat_map(|layer| layer.split_projections()).map(|(name, w)| match w {
+            SplitWeights::Fp8 { shape: [n, k], .. } => Ok((*k, *n)),
+            SplitWeights::Trellis(_) => anyhow::bail!("{name}: trellis in an fp8-compact rank"),
+        }).collect::<Result<Vec<_>>>()?;
+        shapes.sort_unstable();
+        shapes.dedup();
+        let mut admitted_shapes = admitted.body.iter().map(|w| match w {
+            CoreWeight::Fp8(w) => Ok((w.shape[1], w.shape[0])),
+            CoreWeight::Trellis(w) => anyhow::bail!("{}: trellis in an fp8-compact rank", w.stem),
+        }).collect::<Result<Vec<_>>>()?;
+        admitted_shapes.sort_unstable();
+        admitted_shapes.dedup();
+        ensure!(shapes == admitted_shapes, "Qwen4 MoE rank {rank} fp8-compact projections differ from admission");
+        let decode = Fp8Projections::load_decode_base_only(programs, &shapes, self.decode_rows, ProjectionOutput::Bf16)?;
+        let prefill = Fp8Projections::load_base_only(programs, &shapes, self.prefill_rows, ProjectionOutput::Bf16)?;
+        let loaded = decode.program_names().chain(prefill.program_names()).map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>();
+        ensure!(loaded.iter().all(|name| charges.programs.contains(name)),
+            "Qwen4 MoE rank {rank} binds native FP8 programs outside its admitted charge");
+        for &(k, n) in &shapes {
+            ensure!(decode.scratch_bytes(k, n)? <= cuteafd_loader::families::qwen4::core_admission::FP8_SCRATCH_BYTES
+                && prefill.scratch_bytes(k, n)? <= cuteafd_loader::families::qwen4::core_admission::FP8_SCRATCH_BYTES,
+                "Qwen4 MoE native FP8 K{k} N{n} scratch exceeds its admitted plane");
+        }
+        let slot = |index: usize| -> Result<Slot<'a>> {
+            let rows = if index == 0 { self.decode_rows } else { self.prefill_rows };
+            let projection = fp8_scratch(rows);
+            ensure!(projection == admitted.projections[index],
+                "Qwen4 MoE rank {rank} loaded/admitted fp8-compact projection scratch differs");
+            self.compact_slot_alloc(rank, device, admitted, index, rows, projection)
+        };
+        Ok(Rank { slots: [slot(0)?, slot(1)?], backend: Backend::Fp8([decode, prefill]) })
+    }
+
+    /// One phase's slot: exactly the admitted projection scratch and stage planes.
+    fn compact_slot_alloc(&self, rank: usize, device: Device<'a>,
+        admitted: &cuteafd_loader::families::qwen4::core_admission::CoreRankLayout, index: usize, rows: usize,
+        projection: cuteafd_loader::formats::trellis_core::ProjectionScratchLayout) -> Result<Slot<'a>> {
+        let stages = CoreStageLayout::new(&self.cfg, rows)?;
+        ensure!(stages == admitted.stages[index], "Qwen4 MoE rank {rank} loaded/admitted compact stage planes differ");
+        let phase = if index == 0 { "decode" } else { "prefill" };
+        let fp8 = projection.extents.contains_key("fp8");
+        let projection = ProjectionLayout { rows: projection.rows, extents: projection.extents };
+        let tag = Tag::workspace("qwen4moe/compact-projection");
+        // fp8-compact's one 256-byte plane has no trellis pointer table: the packed form.
+        let projection = if fp8 { projection.allocate_packed(device, tag)? } else { projection.allocate(device, tag)? };
+        let stages = stages.extents.iter().map(|(&name, &bytes)| Ok((name,
+            Allocation::new(device, bytes, Tag::workspace(if phase == "decode" { "qwen4moe/compact-decode-stages" }
+                else { "qwen4moe/compact-prefill-stages" }))?))).collect::<Result<_>>()?;
+        Ok(Slot { projection, stages, rows })
     }
 
     fn compact_core(&self) -> Result<&CompactCore<'a>> {
@@ -172,13 +276,28 @@ impl<'a> Qwen4Engine<'a> {
         Buffer { ptr, bytes, device_id: self.gdn_banks[self.active_owner.get()].device.id, flags: 0 }
     }
 
-    /// `output = input @ W^T` through `layer`'s trellis projection `name` (BF16 rows).
+    /// `output = input @ W^T` through `layer`'s split projection `name` (BF16 rows).
     fn compact_linear(&self, w: &Workspace<'_>, layer: &Qwen4Layer<'_>, name: &str, input: *mut c_void,
         output: *mut c_void, rows: usize) -> Result<()> {
         ensure!(self.live_rows_ptr.get().is_null(), "Qwen4 MoE compact projections run exact-row graphs only");
-        let weights = layer.trellis(name)?;
         let (rank, slot) = self.compact_slot(w)?;
-        let projection = rank.projections.get(&key(weights)).with_context(|| format!("trellis {name} not bound"))?;
+        let weights = match (layer.split(name)?, &rank.backend) {
+            (SplitWeights::Trellis(weights), Backend::Trellis(_)) => weights,
+            // fp8-compact: the slot's phase picks the bound program (decode GEMV or prefill stage).
+            (SplitWeights::Fp8 { values, scales, shape: [n, k] }, Backend::Fp8(programs)) => {
+                let (n, k) = (*n, *k);
+                let program = fp8_phase_program(programs, w.decode);
+                let scratch = *slot.projection.buffers.get("fp8").context("fp8-compact projection scratch")?;
+                // SAFETY: `input` holds `rows` BF16 rows of K, `output` `rows` BF16 rows of N, both
+                // device planes of this rank's step; the weights and the slot scratch outlive the step.
+                return unsafe { program.launch(input, values.buffer.ptr, scales.buffer.ptr,
+                    self.buffer(output, rows * n * 2), scratch, rows, k, n, self.execution_stream()) }
+                    .with_context(|| format!("fp8-compact {name} K{k} N{n} at {rows} rows"));
+            }
+            _ => anyhow::bail!("{name}: the split projection differs from the rank's bound backend"),
+        };
+        let Backend::Trellis(projections) = &rank.backend else { unreachable!("matched above") };
+        let projection = projections.get(&key(weights)).with_context(|| format!("trellis {name} not bound"))?;
         let [n, k] = weights.shape;
         let (input, output) = (self.buffer(input, rows * k * 2), self.buffer(output, rows * n * 2));
         // FITQ A8 prefill: chosen by phase (the prefill slot), never by row count.
@@ -262,30 +381,85 @@ impl<'a> Qwen4Engine<'a> {
             ("out", w.live(&w.shared, h * 2))], &[rows])
     }
 
-    /// F32 logits of `rows` head inputs at `x` through the trellis head, in spans of its
-    /// admitted rows, into the workspace's logits rows from `w.logit_offset`.
-    pub(super) fn compact_logits(&self, w: &Workspace<'_>, weights: &CoreWeights<'_>, x: *mut c_void, rows: usize)
-        -> Result<()> {
+    /// F32 logits of `rows` head inputs at `x` through the split head (trellis or block FP8),
+    /// in spans of its admitted rows, into the workspace's logits rows from `w.logit_offset`.
+    pub(super) fn compact_logits(&self, w: &Workspace<'_>, x: *mut c_void, rows: usize) -> Result<()> {
         let core = self.compact_core()?;
         let (h, vocab) = (self.cfg.hidden, self.cfg.vocab_size);
         // The target head's own scratch is admitted for `head_rows` (the decode width; not prefill:
         // one F32 vocabulary row is ~1 MB), separate from the drafter's head scratch; the program
         // is validated for the widest of the two. Any row count runs as spans of at most that many.
-        for span in compact_head_spans(rows, core.head_rows)? {
-            let (first, n) = (span.start, span.len());
-            let input = self.buffer(x.cast::<u8>().wrapping_add(first * h * 2).cast(), n * h * 2);
-            let output = Self::region(&w.logits, (w.logit_offset.get() + first) * vocab * 4, n * vocab * 4);
-            core.head.launch(weights, input, output, n, self.execution_stream())?;
-        }
-        Ok(())
+        let output = Self::region(&w.logits, w.logit_offset.get() * vocab * 4, rows * vocab * 4);
+        head_spans_into(x.cast(), output.ptr.cast(), rows, core.head_rows, h, vocab, |input, logits, n|
+            self.split_head_launch(self.buffer(input, n * h * 2), self.buffer(logits, n * vocab * 4), n,
+                self.execution_stream()))
     }
 
-    /// The external drafter's view of the trellis head (its own admitted scratch).
-    pub(crate) fn compact_draft_head(&self) -> Result<crate::shared::speculation::dflash::TargetHead<'_>> {
-        let Qwen4Head::Trellis(weights) = &self.weights.head else { anyhow::bail!("Qwen4 MoE head is not trellis") };
-        let head = self.compact_core()?.draft_head.as_ref().context("Qwen4 MoE trellis draft head scratch not admitted")?;
-        Ok(head.target(weights))
+    /// One target head launch of at most `head_rows` rows through its admitted scratch.
+    fn split_head_launch(&self, input: Buffer, output: Buffer, rows: usize, stream: *mut c_void) -> Result<()> {
+        let core = self.compact_core()?;
+        match (&core.head, &self.weights.head) {
+            (Head::Trellis { target, .. }, Qwen4Head::Trellis(weights)) => target.launch(weights, input, output, rows, stream),
+            (Head::Fp8 { programs, target, device, .. }, Qwen4Head::BlockFp8 { values, scales }) =>
+                self.fp8_head_launch(programs, target, *device, [values, scales], input, output, rows, stream),
+            _ => anyhow::bail!("Qwen4 MoE split head differs from its bound programs"),
+        }
     }
+
+    /// F32 logits of at most `head_rows` BF16 rows through the block-FP8 head over `scratch`.
+    #[allow(clippy::too_many_arguments)]
+    fn fp8_head_launch(&self, programs: &Fp8Projections<'_>, scratch: &ProjectionScratch<'_>, device: Device<'_>,
+        [values, scales]: [&Allocation<'_>; 2], input: Buffer, output: Buffer, rows: usize, stream: *mut c_void)
+        -> Result<()> {
+        let core = self.compact_core()?;
+        ensure!((1..=core.head_rows).contains(&rows), "Qwen4 MoE block-FP8 head launch of {rows} rows exceeds {}",
+            core.head_rows);
+        let scratch = *scratch.buffers.get("fp8").context("block-FP8 head scratch")?;
+        let (h, vocab) = (self.cfg.hidden, self.cfg.vocab_size);
+        // SAFETY: `input` holds `rows` BF16 head inputs and `output` `rows` F32 vocabulary rows on
+        // the head's device; the head weights and the scratch outlive the queued launch.
+        device.run(|| Ok(unsafe { programs.launch(input.ptr, values.buffer.ptr, scales.buffer.ptr, output, scratch,
+            rows, h, vocab, stream) }?))
+    }
+
+    /// The external drafter's view of the split head through its own admitted scratch: the
+    /// trellis head at its block rows, the block-FP8 head in spans of the head's rows.
+    pub(crate) fn compact_draft_head(&self) -> Result<crate::shared::speculation::dflash::TargetHead<'_>> {
+        let core = self.compact_core()?;
+        match (&core.head, &self.weights.head) {
+            (Head::Trellis { draft, .. }, Qwen4Head::Trellis(weights)) =>
+                Ok(draft.as_ref().context("Qwen4 MoE trellis draft head scratch not admitted")?.target(weights)),
+            (Head::Fp8 { programs, draft, device, .. }, Qwen4Head::BlockFp8 { values, scales }) => {
+                let scratch = draft.as_ref().context("Qwen4 MoE block-FP8 draft head scratch not admitted")?;
+                let (h, vocab, device) = (self.cfg.hidden, self.cfg.vocab_size, *device);
+                Ok(crate::shared::speculation::dflash::TargetHead::Launch(Box::new(move |input, logits, rows, stream| {
+                    let buffer = |ptr: *mut c_void, bytes| Buffer { ptr, bytes, device_id: device.id, flags: 0 };
+                    head_spans_into(input.cast(), logits.cast(), rows, core.head_rows, h, vocab, |input, logits, n|
+                        self.fp8_head_launch(programs, scratch, device, [values, scales], buffer(input, n * h * 2),
+                            buffer(logits, n * vocab * 4), n, stream))
+                })))
+            }
+            _ => anyhow::bail!("Qwen4 MoE head is not a split view's head"),
+        }
+    }
+}
+
+/// fp8-compact's projection for a step: the decode slot's GEMV stage for decode and verify (so a
+/// verify row is bitwise the decode row), the prefill slot's stage for prefill; never the row count.
+fn fp8_phase_program<T>(programs: &[T; 2], decode: bool) -> &T {
+    &programs[usize::from(!decode)]
+}
+
+/// One head launch per span of at most `head_rows` rows, in row order: the span's BF16 inputs
+/// (`hidden` wide) from `input` and its F32 vocabulary rows into `output`, both at the span's
+/// first row. Target logits and the drafter's blocks both walk their rows through this.
+fn head_spans_into(input: *const u8, output: *mut u8, rows: usize, head_rows: usize, hidden: usize, vocab: usize,
+    mut launch: impl FnMut(*mut c_void, *mut c_void, usize) -> Result<()>) -> Result<()> {
+    for span in compact_head_spans(rows, head_rows)? {
+        launch(input.wrapping_add(span.start * hidden * 2).cast_mut().cast(),
+            output.wrapping_add(span.start * vocab * 4).cast(), span.len())?;
+    }
+    Ok(())
 }
 
 /// Contiguous spans covering `rows` logits rows, none wider than the admitted head capacity.
@@ -309,8 +483,75 @@ mod tests {
         assert!(super::compact_head_spans(4, 0).is_err(), "a zero-row head capacity is refused");
         let source = include_str!("engine_compact.rs");
         let logits = source.split("fn compact_logits(").nth(1).unwrap().split("fn compact_draft_head(").next().unwrap();
-        assert!(logits.contains("compact_head_spans(rows, core.head_rows)"),
+        assert!(logits.contains("head_spans_into(x.cast(), output.ptr.cast(), rows, core.head_rows,"),
             "trellis logits launch only spans bounded by the admitted head rows");
+    }
+
+    /// A stand-in head kernel over host memory: F32 logit `j` of a row is a function of that
+    /// row's own BF16 inputs, so a span written to the wrong rows or read from the wrong inputs shows.
+    fn host_head(hidden: usize, vocab: usize, head_rows: usize, launches: &mut Vec<usize>)
+        -> impl FnMut(*mut std::ffi::c_void, *mut std::ffi::c_void, usize) -> anyhow::Result<()> + '_ {
+        move |input, output, n| {
+            assert!((1..=head_rows).contains(&n), "a launch never exceeds the head rows");
+            launches.push(n);
+            // SAFETY: the caller passes `n` rows of `hidden` BF16 inputs and `vocab` F32 outputs.
+            let (x, y) = unsafe { (std::slice::from_raw_parts(input.cast::<u16>(), n * hidden),
+                std::slice::from_raw_parts_mut(output.cast::<f32>(), n * vocab)) };
+            for row in 0..n {
+                for j in 0..vocab { y[row * vocab + j] = f32::from(x[row * hidden + j % hidden]) * 1000.0 + j as f32; }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn split_head_spans_write_each_row_in_order_at_its_own_offset() -> anyhow::Result<()> {
+        // Target logits (at a logits offset) and DFlash2 drafter blocks run the same span walk:
+        // full head-row spans plus a short tail, every output row from its own input row.
+        let (hidden, vocab, head_rows) = (8, 24, 4);
+        for (rows, offset) in [(2 * head_rows + 3, 3usize), (head_rows, 0), (1, 5), (3 * head_rows, 1)] {
+            let input = (0..rows * hidden).map(|i| (i / hidden * 7 + i % hidden + 1) as u16).collect::<Vec<_>>();
+            let mut logits = vec![f32::NAN; (offset + rows + 2) * vocab];
+            let mut launches = Vec::new();
+            super::head_spans_into(input.as_ptr().cast(), logits[offset * vocab..].as_mut_ptr().cast(), rows,
+                head_rows, hidden, vocab, host_head(hidden, vocab, head_rows, &mut launches))?;
+            let mut expected = vec![head_rows; rows / head_rows];
+            if rows % head_rows != 0 { expected.push(rows % head_rows); }
+            assert_eq!(launches, expected, "{rows} rows: full spans then the tail");
+            for (row, values) in logits.chunks(vocab).enumerate() {
+                if row < offset || row >= offset + rows {
+                    assert!(values.iter().all(|v| v.is_nan()), "{rows} rows: row {row} outside the target is untouched");
+                    continue;
+                }
+                let source = row - offset;
+                for (j, v) in values.iter().enumerate() {
+                    assert_eq!(*v, f32::from(input[source * hidden + j % hidden]) * 1000.0 + j as f32,
+                        "{rows} rows: logits row {source} logit {j}");
+                }
+            }
+        }
+        assert!(super::head_spans_into(std::ptr::null(), std::ptr::null_mut(), 4, 0, 8, 24, |_, _, _| Ok(())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fp8_compact_decode_and_verify_rows_take_one_program() {
+        // The decode slot's GEMV stage and the prefill slot's stage round differently (a stand-in
+        // for their different reductions). Decode of one row and a verify block of many rows take
+        // the decode stage, so the shared row's output is identical; prefill takes its own stage.
+        let decode_stage = |x: f32| (x * 3.0).floor();
+        let prefill_stage = |x: f32| (x * 3.0).ceil();
+        let programs: [&dyn Fn(f32) -> f32; 2] = [&decode_stage, &prefill_stage];
+        let run = |decode: bool, rows: &[f32]| rows.iter().map(|&x| super::fp8_phase_program(&programs, decode)(x))
+            .collect::<Vec<_>>();
+        let row = 0.4_f32;
+        let decoded = run(true, &[row]);
+        let verified = run(true, &[row, 0.1, 0.7, 0.2, 0.9, 0.3, 0.5, 0.8]);
+        assert_eq!(decoded[0].to_bits(), verified[0].to_bits(), "verify reproduces the decode row bitwise");
+        assert_ne!(run(false, &[row])[0], decoded[0], "prefill binds the other stage");
+        // The row count never changes the route: one row and 4096 rows in each phase agree.
+        assert_eq!(run(false, &vec![row; 4096])[4095], run(false, &[row])[0]);
+        assert_eq!(run(true, &vec![row; 128])[127], decoded[0]);
     }
 
     #[test]

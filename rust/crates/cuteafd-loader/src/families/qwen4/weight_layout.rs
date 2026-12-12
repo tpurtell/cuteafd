@@ -94,9 +94,32 @@ pub fn compact_weight(projection: &CoreProjection) -> Result<CoreWeightLayout> {
     CoreWeightLayout::new(projection, TrellisSide::Output, 0, 1)
 }
 
+/// The keep-list a Qwen4 MoE MC `fp8-compact` view converts at load (#613; empty at every
+/// other view and for Flash Next): those projections' arena tensors are their E4M3 values
+/// and FP32 128x128 block scales ([`fp8_weight`]) instead of BF16 rows.
+pub fn fp8_core(checkpoint: &Checkpoint, cfg: &Qwen4Config) -> Result<BTreeMap<String, [usize; 2]>> {
+    if cfg.architecture != super::config::Qwen4Architecture::Moe
+        || checkpoint.core_view() != crate::plan::checkpoint::CoreView::Fp8Compact {
+        return Ok(BTreeMap::new());
+    }
+    super::core::fp8_projections(cfg, checkpoint)
+}
+
+/// The resident layout of one whole fp8-compact keep-list projection `stem` `[n, k]`.
+pub fn fp8_weight(stem: &str, shape: [usize; 2]) -> crate::formats::native_attention::NativeLayout {
+    crate::formats::native_attention::NativeLayout { stem: stem.to_owned(), shape, fp8: true, rank: 0, ranks: 1,
+        split: crate::formats::trellis_core::CoreSplit::Whole }
+}
+
+/// The arena tensor names of an fp8-compact projection's values and block scales.
+pub fn fp8_arena_names(stem: &str) -> [String; 2] {
+    [format!("{stem}.weight.fp8"), format!("{stem}.weight.scales")]
+}
+
 struct Requests<'a> {
     by_name: &'a HashMap<&'a str, &'a CheckpointTensor>,
     core: &'a BTreeMap<String, CoreProjection>,
+    fp8: &'a BTreeMap<String, [usize; 2]>,
     tensors: Vec<(String, usize)>,
 }
 impl<'a> Requests<'a> {
@@ -137,16 +160,25 @@ impl<'a> Requests<'a> {
         }
         Ok(())
     }
-    /// A compact keep-list projection's trellis owners; false when `stem` is BF16 here.
-    fn trellis(&mut self, stem: &str) -> Result<bool> {
-        let Some(projection) = self.core.get(stem) else { return Ok(false) };
-        self.tensors.extend(compact_weight(projection)?.arena_tensors(stem)?);
+    /// A split keep-list projection's owners (a compact view's trellis, or fp8-compact's
+    /// E4M3 values and block scales); false when `stem` is BF16 here.
+    fn split(&mut self, stem: &str) -> Result<bool> {
+        if let Some(projection) = self.core.get(stem) {
+            self.tensors.extend(compact_weight(projection)?.arena_tensors(stem)?);
+            return Ok(true);
+        }
+        let Some(&shape) = self.fp8.get(stem) else { return Ok(false) };
+        let extents = fp8_weight(stem, shape).allocation_extents()?;
+        for (name, bytes) in fp8_arena_names(stem).into_iter().zip(extents) {
+            self.tensors.push((name, usize::try_from(bytes)?));
+        }
         Ok(true)
     }
-    /// The LM head: a compact view's trellis, or the checkpoint's BF16 (or its E4M3 copy).
+    /// The LM head: a split view's trellis or block FP8, or the checkpoint's BF16 (or its
+    /// E4M3 copy).
     fn head(&mut self, cfg: &Qwen4Config, fp8: bool) -> Result<()> {
-        if self.trellis("lm_head")? {
-            ensure!(!fp8, "a compact view's trellis LM head has no FP8 copy");
+        if self.split("lm_head")? {
+            ensure!(!fp8, "a split core view's LM head has no separate FP8 copy");
             return Ok(());
         }
         let head = self.tensor("lm_head.weight")?;
@@ -176,10 +208,10 @@ impl<'a> Requests<'a> {
                 let a = format!("{p}.linear_attn");
                 for n in ["conv1d.weight", "A_log", "dt_bias"] { self.one(format!("{a}.{n}"), true)?; }
                 self.one(format!("{a}.norm.weight"), false)?;
-                // A compact layer: trellis qkv, z and out, and the BF16 b|a rows (`w_ba`).
-                if self.trellis(&format!("{a}.in_proj_qkv"))? {
+                // A split layer: trellis or block-FP8 qkv, z and out, and the BF16 b|a rows (`w_ba`).
+                if self.split(&format!("{a}.in_proj_qkv"))? {
                     for n in ["in_proj_z", "out_proj"] {
-                        ensure!(self.trellis(&format!("{a}.{n}"))?, "{a}.{n}: a compact GDN layer is trellis whole");
+                        ensure!(self.split(&format!("{a}.{n}"))?, "{a}.{n}: a split GDN layer is split whole");
                     }
                     self.rows(["in_proj_b", "in_proj_a"].map(|n| format!("{a}.{n}.weight")).to_vec(), 0, false)?;
                 } else {
@@ -193,9 +225,9 @@ impl<'a> Requests<'a> {
                 for n in ["q_norm", "k_norm", "indexer.q_layernorm", "indexer.k_layernorm"] {
                     self.one(format!("{a}.{n}.weight"), false)?;
                 }
-                if self.trellis(&format!("{a}.q_proj"))? {
+                if self.split(&format!("{a}.q_proj"))? {
                     for n in ["k_proj", "v_proj", "indexer.index_qk_proj", "o_proj"] {
-                        ensure!(self.trellis(&format!("{a}.{n}"))?, "{a}.{n}: a compact attention layer is trellis whole");
+                        ensure!(self.split(&format!("{a}.{n}"))?, "{a}.{n}: a split attention layer is split whole");
                     }
                 } else {
                     self.rows(["q_proj", "k_proj", "v_proj", "indexer.index_qk_proj"].map(|n|
@@ -205,10 +237,10 @@ impl<'a> Requests<'a> {
             }
         }
         self.one(format!("{p}.mlp.gate.weight"), false)?;
-        if self.trellis(&format!("{p}.mlp.shared_expert.gate_proj"))? {
+        if self.split(&format!("{p}.mlp.shared_expert.gate_proj"))? {
             for n in ["up_proj", "down_proj"] {
-                ensure!(self.trellis(&format!("{p}.mlp.shared_expert.{n}"))?,
-                    "{p}.mlp.shared_expert.{n}: a compact shared expert is trellis whole");
+                ensure!(self.split(&format!("{p}.mlp.shared_expert.{n}"))?,
+                    "{p}.mlp.shared_expert.{n}: a split shared expert is split whole");
             }
             self.one(format!("{p}.mlp.shared_expert_gate.weight"), false)?;
         } else {
@@ -247,20 +279,21 @@ impl CoordinatorArenaPlan {
         let by_name: HashMap<&str, &CheckpointTensor> =
             checkpoint.tensors.iter().map(|t| (t.meta.name.as_str(), t)).collect();
         let core = compact_core(checkpoint, cfg)?;
-        let mut prefix = Requests { by_name: &by_name, core: &core, tensors: Vec::new() };
+        let fp8 = fp8_core(checkpoint, cfg)?;
+        let mut prefix = Requests { by_name: &by_name, core: &core, fp8: &fp8, tensors: Vec::new() };
         prefix.head(cfg, selected.fp8_head)?;
         prefix.hc(&format!("{PREFIX}hyper_connection_mixer"), false)?;
         if embedding_bytes > 0 { prefix.tensors.push(("embedding.table".into(), embedding_bytes)); }
         let mut layers = Vec::with_capacity(cfg.layers);
         for layer in 0..cfg.layers {
-            let mut req = Requests { by_name: &by_name, core: &core, tensors: Vec::new() };
+            let mut req = Requests { by_name: &by_name, core: &core, fp8: &fp8, tensors: Vec::new() };
             req.layer(cfg, &format!("{PREFIX}layers.{layer}"), cfg.attention[layer],
                 cfg.ple_layers.contains(&layer), selected.fp8_projections)?;
             layers.push(req.tensors);
         }
         let mtp = if mtp {
             ensure!(cfg.mtp_layers == 1, "Qwen arena requires one MTP layer");
-            let mut req = Requests { by_name: &by_name, core: &core, tensors: Vec::new() };
+            let mut req = Requests { by_name: &by_name, core: &core, fp8: &fp8, tensors: Vec::new() };
             req.layer(cfg, "mtp.layers.0", Qwen4Attention::Full, false, selected.fp8_projections)?;
             for name in ["pre_fc_norm_hidden", "pre_fc_norm_embedding", "fc_hidden", "fc_embedding"] {
                 req.one(format!("mtp.{name}.weight"), false)?;
@@ -303,9 +336,10 @@ pub fn coordinator_arenas(checkpoint: &Checkpoint, cfg: &Qwen4Config, owners: &[
     let by_name: HashMap<&str, &CheckpointTensor> =
         checkpoint.tensors.iter().map(|t| (t.meta.name.as_str(), t)).collect();
     let core = compact_core(checkpoint, cfg)?;
+    let fp8 = fp8_core(checkpoint, cfg)?;
     let mut out = Vec::new();
     for rank in 0..ranks {
-        let mut requests = Requests { by_name: &by_name, core: &core, tensors: Vec::new() };
+        let mut requests = Requests { by_name: &by_name, core: &core, fp8: &fp8, tensors: Vec::new() };
         if rank == 0 {
             requests.head(cfg, selected.fp8_head)?;
             requests.hc(&format!("{PREFIX}hyper_connection_mixer"), false)?;
@@ -321,7 +355,7 @@ pub fn coordinator_arenas(checkpoint: &Checkpoint, cfg: &Qwen4Config, owners: &[
     }
     if mtp {
         ensure!(cfg.mtp_layers == 1, "Qwen arena requires one MTP layer");
-        let mut requests = Requests { by_name: &by_name, core: &core, tensors: Vec::new() };
+        let mut requests = Requests { by_name: &by_name, core: &core, fp8: &fp8, tensors: Vec::new() };
         requests.layer(cfg, "mtp.layers.0", Qwen4Attention::Full, false, selected.fp8_projections)?;
         for name in ["pre_fc_norm_hidden", "pre_fc_norm_embedding", "fc_hidden", "fc_embedding"] {
             requests.one(format!("mtp.{name}.weight"), false)?;

@@ -3,7 +3,8 @@
 //! pre-weight samples.
 use crate::families::qwen4::Qwen4Config;
 use crate::families::qwen4::moe_fp8::Publication;
-use crate::placement::families::qwen4::moe_plan::{CompactCore, Exl3Experts, Model, MountMode, ProgramKit, QwenMoe, Shape, DECODE_ROWS};
+use crate::placement::families::qwen4::moe_plan::{CompactCore, CorePrograms, Exl3Experts, ExpertPrograms, Model, MountMode,
+    ProgramKit, QwenMoe, Shape, DECODE_ROWS};
 use crate::placement::planner::{Baseline, Budget, Device, Domain, Location};
 use crate::placement::{AttentionPlacement, Onboard};
 use crate::plan::layout::qwen as qwen_layout;
@@ -134,6 +135,37 @@ pub(super) fn build_shape(
     }
 }
 
+/// One coordinator rank's offline code set, as the daemon's pending code loads it: the selected
+/// core and routed programs, rank 0's external drafter projections, and on every rank a split
+/// view's projection programs under that view's family (trellis or native FP8).
+pub(super) fn rank_programs(
+    model: &Model,
+    shape: &Shape,
+    expert: &ExpertPrograms,
+    core: &CorePrograms,
+    rank: usize,
+    drafter: Option<&crate::families::qwen4::draft_prefix::ParsedDrafter>,
+    compact: Option<&CompactCore>,
+) -> anyhow::Result<crate::placement::ProgramSet> {
+    use crate::placement::families::qwen4::moe_plan::MoeDrafter;
+    let selected = model.selected_programs(shape, expert, core, rank)?;
+    let selected = match drafter {
+        Some(config) if rank == 0 => {
+            let names = MoeDrafter::program_names(config);
+            selected.with_names(&[MoeDrafter::PROGRAM_FAMILY], names.iter().map(String::as_str))
+        }
+        _ => selected,
+    };
+    // After the selected set, so a kit without the stage programs refuses by their name first.
+    Ok(match compact {
+        Some(compact) => {
+            let names = compact.programs(model.geometry(), shape)?;
+            selected.with_names(&[compact.program_family()], names.iter().map(String::as_str))
+        }
+        None => selected,
+    })
+}
+
 pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: &mut PlanReport,
     opts: &mut crate::plan::layout::LayoutOptions, requested: ExpertPlacement) -> MemoryLayout {
     let ranks = requested.spark_ranks();
@@ -174,7 +206,7 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
         Ok(model) => model,
         Err(error) => return refused(report, format!("Qwen4 MoE checkpoint inventory refused: {error:#}"),
             "Serve the complete official Qwen4-35B-A3B-FP8 publication, or an MC EXL3 quant at CORE_VIEW=original, \
-             k8-compact or k6-compact."),
+             k8-compact, k6-compact or fp8-compact."),
     };
     let (total, available) = match crate::plan::layout::planner_host_memory(opts.host_memory,
         crate::plan::layout::HostMemorySample::Raw) {
@@ -281,15 +313,16 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
                 warm.map(WarmAdmission::layout),
             ).ok();
         }
+        // Split views (compact, fp8-compact): the core's scratch, stage planes and head beside the
+        // step workspaces; every rank also loads the view's projection programs (the daemon's
+        // pending code adds the same names under the same family).
+        let draft_rows = drafter_config.as_ref().map(|config|
+            crate::placement::families::qwen4::moe_plan::draft_head_rows(config.config().block, shape.sequences))
+            .transpose()?;
+        let compact = CompactCore::read(&model, &kit.manifest()?, opts.fitq_prefill, draft_rows)?;
         let code = arches.iter().enumerate().map(|(rank, arch)| {
-            let selected = model.selected_programs(&shape, &expert, &core, rank)?;
-            let selected = match &drafter_config {
-                Some(config) if rank == 0 => {
-                    let names = MoeDrafter::program_names(config);
-                    selected.with_names(&[MoeDrafter::PROGRAM_FAMILY], names.iter().map(String::as_str))
-                }
-                _ => selected,
-            };
+            let selected = rank_programs(&model, &shape, &expert, &core, rank, drafter_config.as_ref(),
+                compact.as_ref())?;
             Ok(crate::placement::inventory::loaded_code_allowance("qwen4moe", "fp8", gpus == 2, rank as u8, arch,
                 Some(&selected)).bytes)
         }).collect::<anyhow::Result<Vec<_>>>()?;
@@ -303,11 +336,7 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
                 opts.workspace_manifest.as_deref(), cfg.layers, gpus, shape.prefill_rows.max(shape.decode_rows),
                 opts.fitq_prefill)?)?,
         };
-        // Compact views: the trellis core's scratch, stage planes and head beside the step workspaces.
-        let draft_rows = drafter_config.as_ref().map(|config|
-            crate::placement::families::qwen4::moe_plan::draft_head_rows(config.config().block, shape.sequences))
-            .transpose()?;
-        let recipe = match CompactCore::read(&model, &kit.manifest()?, opts.fitq_prefill, draft_rows)? {
+        let recipe = match compact {
             Some(compact) => recipe.with_compact_core(compact)?,
             None => recipe,
         };

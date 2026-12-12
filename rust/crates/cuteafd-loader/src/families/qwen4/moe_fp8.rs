@@ -252,15 +252,19 @@ impl Qwen4MoeFp8 {
 /// (`model.language_model.layers.{L}.mlp.experts.{E}.{gate,up,down}_proj.*`). A compact
 /// view (`k8-compact`, `k6-compact`) stores the whole core keep-list
 /// ([`super::core::compact_core_shape`]) as trellis at the view's width in the routed
-/// codebook instead of BF16. The routed trellis storage itself is validated by the expert
-/// catalog; the native MTP layer's own routed experts are inventoried but not run (#615).
+/// codebook instead of BF16. `fp8-compact` reads the original view's BF16 keep-list, which
+/// the engine converts at load to block FP8 ([`super::core::fp8_projections`], #613). The
+/// routed trellis storage itself is validated by the expert catalog; the native MTP layer's
+/// own routed experts are inventoried but not run (#615).
 #[derive(Debug)]
 pub struct Qwen4MoeMc {
     pub geometry: Qwen4Config,
     pub codebook: Exl3Codebook,
     pub core_view: CoreView,
-    /// The compact view's trellis core by stem (empty at the original view).
+    /// The compact view's trellis core by stem (empty at the original and fp8-compact views).
     pub core: BTreeMap<String, CoreProjection>,
+    /// The fp8-compact view's converted keep-list, stem to `[out, in]` (empty otherwise).
+    pub fp8_core: BTreeMap<String, [usize; 2]>,
     pub source_bytes: SourceBytes,
     pub ple_table_rows: usize,
     /// Header-validated stored rows, excluding the layer-owned BF16 scale.
@@ -283,17 +287,19 @@ impl Qwen4MoeMc {
         }
         let codebook = Qwen4MoeFp8::mc_codebook(&checkpoint.config)?;
         let core_view = checkpoint.core_view();
-        let core = match core_view {
-            CoreView::Original => BTreeMap::new(),
-            CoreView::K8Compact | CoreView::K6Compact => super::core::compact_projections(&cfg, checkpoint, codebook)
-                .map_err(|e| Config(format!("{e:#}")))?,
-            CoreView::Fp8Compact => return Err(Config("CORE_VIEW=fp8-compact is not supported for Qwen4 MoE MC quants \
-                yet; serve original, k8-compact or k6-compact".into())),
+        let (core, fp8_core) = match core_view {
+            CoreView::Original => (BTreeMap::new(), BTreeMap::new()),
+            CoreView::K8Compact | CoreView::K6Compact => (super::core::compact_projections(&cfg, checkpoint, codebook)
+                .map_err(|e| Config(format!("{e:#}")))?, BTreeMap::new()),
+            // The original BF16 keep-list, converted at load (its headers check as BF16 below).
+            CoreView::Fp8Compact => (BTreeMap::new(), super::core::fp8_projections(&cfg, checkpoint)
+                .map_err(|e| Config(format!("{e:#}")))?),
         };
         let mut headers = Headers { checkpoint, consumed: BTreeSet::new(), excluded: None, routed: Publication::Exl3,
             core: &core };
         let (bytes, ple_table_rows, ple_table_bytes) = headers.publication(&cfg)?;
-        Ok(Self { geometry: cfg, codebook, core_view, core, source_bytes: bytes, ple_table_rows, ple_table_bytes })
+        Ok(Self { geometry: cfg, codebook, core_view, core, fp8_core, source_bytes: bytes, ple_table_rows,
+            ple_table_bytes })
     }
 }
 

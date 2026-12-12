@@ -2602,6 +2602,42 @@ def test_qwen4moe_compact_core_seams_export_only_on_pins_that_offer_them(exporte
     assert kit_mod.EXPECTED_COMPACT_CORE_SET <= {exporter.program_stem(*row[:3]) for row in full}
 
 
+def test_qwen4moe_fp8_compact_native_projections_match_the_engine_abi(exporter):
+    """#613: fp8-compact binds `native_attention_n{N}_k{K}_m{cap}[_f32]` (cuteafd-ffi
+    `native_attention::name_scheduled`, row-tiled): per keep-list shape the m64 decode GEMV
+    stage and the m4096 prefill stage in BF16, the F32 vocabulary head's m64 decode stage, and
+    the m128 GEMV stages only when the build's decode rows exceed 64. Every shape is whole
+    128x128 blocks, and another family's identical export is never duplicated."""
+    shapes = set(exporter.QWEN4MOE_FP8_CORE_SHAPES)
+    # The engine's keep-list (families/qwen4/core.rs compact_core_shape): H2048, GDN conv 8192,
+    # value 4096, attention 16x256 with the gate in q, KV 2x256, index (4+1)x128, shared I512.
+    assert shapes == {(8192, 2048), (4096, 2048), (2048, 4096), (512, 2048), (640, 2048), (2048, 512)}
+    assert exporter.QWEN4MOE_FP8_HEAD_SHAPE == (248320, 2048)
+    assert all(n % 128 == 0 and k % 128 == 0 for n, k in shapes | {exporter.QWEN4MOE_FP8_HEAD_SHAPE})
+
+    work = exporter.qwen4moe_native_fp8_work(64)
+    names = {f"{family}_{suffix}": (op, params, build) for family, suffix, op, params, build in work}
+    expected = {f"native_attention_n{n}_k{k}_m{rows}" for n, k in shapes for rows in (64, 4096)}
+    expected.add("native_attention_n248320_k2048_m64_f32")
+    assert set(names) == expected and len(work) == 13
+    for name, (op, params, build) in names.items():
+        n, k, rows = (int(part[1:]) for part in name.removeprefix("native_attention_").split("_")[:3])
+        assert op == "attention_projection" and params == {"max_rows": rows}
+        assert build.func is exporter.compile_native_attention_projection
+        assert build.args == (n, k, rows, "f32" if name.endswith("_f32") else "bf16") and not build.keywords
+
+    wide = exporter.qwen4moe_native_fp8_work(128)
+    wide_names = {f"{family}_{suffix}": params for family, suffix, _, params, _ in wide}
+    added = set(wide_names) - expected
+    assert added == {f"native_attention_n{n}_k{k}_m128" for n, k in shapes} | {"native_attention_n248320_k2048_m128_f32"}
+    assert all(wide_names[name] == {"max_rows": 128, "decode_rows": 128} for name in added)
+
+    # GLM/Muse already export n8192_k2048 at m64/m4096: those entries are not repeated.
+    shared = exporter.qwen4moe_native_fp8_work(64, {"n8192_k2048_m64", "n8192_k2048_m4096"})
+    assert {suffix for _, suffix, *_ in shared} == {name.removeprefix("native_attention_") for name in expected} \
+        - {"n8192_k2048_m64", "n8192_k2048_m4096"}
+
+
 def test_pinned_sparkinfer_qwen4_and_dense_qwen_bms_worklist_matches_rust_bindings():
     """CPU-only verification against the real pinned `third_party/sparkinfer` checkout: every one
     of the 40 BMS program names (`qwen4`, `qwen4moe`, `qwen35`, `qwen38` x 2 formats x 5 ops),
