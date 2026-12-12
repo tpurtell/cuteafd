@@ -132,6 +132,12 @@ pub struct V41ExpertReduction {
     pub fc1_k_stage: u32,
 }
 impl V41ExpertReduction {
+    /// The ordered STREAM original-route attestation (`version 2`): the
+    /// recipe the row-addressed segments program pins for merged prefill waves.
+    pub fn is_native_stream(&self) -> bool {
+        self.version == 2 && self.implementation == 3 && self.plane_fold == 4
+    }
+
     pub fn validate(&self, info: &V41ExpertInfo) -> Result<()> {
         if self.version == 2 {
             ensure!(self.slice_width == 128 && self.mma_k == 32 && self.block_threads == 256
@@ -1650,6 +1656,7 @@ mod tests {
             plane_count: 1, plane_fold: 4, implementation: 3, mma_k: 32,
             block_threads: 256, fc1_k_stage: 128 };
         recipe.validate(&info).unwrap();
+        assert!(recipe.is_native_stream());
         for bad in [V41ExpertReduction { plane_fold: 2, ..recipe },
             V41ExpertReduction { block_threads: 128, ..recipe },
             V41ExpertReduction { fc2_k_steps: 4, ..recipe },

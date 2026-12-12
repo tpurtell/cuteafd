@@ -386,7 +386,7 @@ impl ExpertReductionPlan {
             "native decode capacities must share one slice/fold recipe");
         let mut plan = Self::new(variants, decode_rows)?;
         plan.stream_capacities = variants.iter().filter_map(|(capacity, recipe)|
-            (recipe.implementation == 2).then_some((*capacity, *recipe))).collect();
+            recipe.is_native_stream().then_some((*capacity, *recipe))).collect();
         Ok(plan)
     }
 
@@ -464,11 +464,15 @@ mod reduction_tests {
         let slices = V41ExpertReduction { version: 1, slice_width: 128, fc2_k_steps: 4,
             plane_count: 3, plane_fold: 1, implementation: 1, mma_k: 32,
             block_threads: 128, fc1_k_stage: 128 };
-        let stream = V41ExpertReduction { implementation: 2, plane_fold: 3, ..slices };
-        let variants = [(4096, stream), (1, slices), (80, slices), (256, slices), (1024, stream)];
+        // The exact attestations the exporter writes: STREAM {2,128,k,1,4,3,32,256,128}
+        // and the experimental compact hybrid (fold 3, implementation 2).
+        let stream = V41ExpertReduction { version: 2, slice_width: 128, fc2_k_steps: 16, plane_count: 1,
+            plane_fold: 4, implementation: 3, mma_k: 32, block_threads: 256, fc1_k_stage: 128 };
+        let hybrid = V41ExpertReduction { implementation: 2, plane_fold: 3, ..slices };
+        let variants = [(4096, stream), (1, slices), (80, slices), (256, hybrid), (1024, stream)];
         let plan = ExpertReductionPlan::native_recipes(&variants, 80).unwrap();
         for (capacity, recipe) in variants {
-            assert_eq!(plan.merges_stream_capacity(capacity), recipe.implementation == 2);
+            assert_eq!(plan.merges_stream_capacity(capacity), recipe == stream, "capacity {capacity}");
         }
         assert!(!plan.merges_stream_capacity(8192));
         let stage = include_str!("experts/execution.rs").split("    fn stage(").nth(1).unwrap()

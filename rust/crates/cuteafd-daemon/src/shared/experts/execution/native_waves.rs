@@ -216,6 +216,16 @@ pub(super) fn route_plane(kind: cuteafd_ffi::V41ExpertOutputKind, ptr: *mut c_vo
 }
 
 
+/// Whether a native prefill unit may join a merged wave: its capacity runs
+/// the STREAM recipe the segments program pins (`recipe`), the segments
+/// program is admitted (`core` is whether its core-only sibling is too), and
+/// a compressed reply reads the singleton's FP32 route planes from the core.
+pub(super) fn merge_eligible(recipe: Option<cuteafd_ffi::V41ExpertReduction>, core: Option<bool>, compressed: bool,
+    output_kind: cuteafd_ffi::V41ExpertOutputKind) -> bool {
+    recipe.is_some_and(|recipe| recipe.is_native_stream()) && core.is_some_and(|core| !compressed
+        || (core && output_kind == cuteafd_ffi::V41ExpertOutputKind::Fp32Routes))
+}
+
 pub(super) fn same_recipe(left: Option<(u32, cuteafd_ffi::V41ExpertReduction)>,
     right: Option<(u32, cuteafd_ffi::V41ExpertReduction)>) -> bool {
     left.is_some() && left == right
@@ -242,10 +252,63 @@ mod tests {
         assert!(member_plane(plane, 0, 0, row).is_err());
         assert_eq!(core_name("v41", 512), "native_experts_v41_w512_segments_core");
     }
+    /// The installed V4 Flash TP4 width-512 package (#667 GB10 run): slice
+    /// decode capacities and STREAM prefill capacities, as exported. Every
+    /// reply dtype of a 4096-row member must merge, so a run of pairs flushes
+    /// one merged launch per pair.
+    #[test]
+    fn installed_stream_capacities_merge_pairs_for_every_reply_dtype() {
+        use cuteafd_ffi::{V41ExpertInfo, V41ExpertOutputKind, V41ExpertReduction};
+        use cuteafd_transport::ExpertV2Dtype;
+        let info = |capacity_rows| V41ExpertInfo { abi_version: 2, capacity_rows, logical_intermediate: 512,
+            kernel_intermediate: 512, ..Default::default() };
+        let slices = V41ExpertReduction { version: 1, slice_width: 128, fc2_k_steps: 4, plane_count: 4,
+            plane_fold: 1, implementation: 1, mma_k: 32, block_threads: 128, fc1_k_stage: 128 };
+        let stream = V41ExpertReduction { version: 2, slice_width: 128, fc2_k_steps: 16, plane_count: 1,
+            plane_fold: 4, implementation: 3, mma_k: 32, block_threads: 256, fc1_k_stage: 128 };
+        let variants = [(1, slices), (16, slices), (80, slices), (256, slices), (1024, slices), (4096, stream)];
+        for (capacity, recipe) in variants { recipe.validate(&info(capacity as u32)).unwrap(); }
+        let plan = crate::shared::experts::ExpertReductionPlan::native_recipes(&variants, 80).unwrap();
+        let recipe = plan.stream_recipe(4096);
+        assert_eq!(recipe, Some(stream), "4096 rows must run the merging STREAM recipe");
+        let identity = recipe.map(|recipe| (4096, recipe));
+        let pairs = [[4096u32, 4096], [4096, 2487], [2487, 1900], [1900, 1153]];
+        for dtype in [ExpertV2Dtype::Bf16, ExpertV2Dtype::Fp8E4m3Ue8m0K32, ExpertV2Dtype::Nvfp4E2m1Fp8E4m3] {
+            let compressed = dtype != ExpertV2Dtype::Bf16;
+            // The decisions stage() takes for each arrival: eligibility, the
+            // singleton boundary, and the recipe split against the staged one.
+            let mut merged = 0;
+            for pair in pairs {
+                let mut staged: Vec<u32> = Vec::new();
+                let mut staged_recipe = None;
+                for rows in pair {
+                    let eligible = merge_eligible(recipe, Some(true), compressed, V41ExpertOutputKind::Fp32Routes);
+                    let split = !staged.is_empty() && (!same_recipe(staged_recipe, identity)
+                        || super::super::waves::singleton_boundary(rows as usize, 1, eligible));
+                    if split { merged += usize::from(staged.len() > 1); staged.clear(); }
+                    staged.push(rows);
+                    staged_recipe = identity;
+                }
+                merged += usize::from(staged.len() > 1);
+            }
+            assert_eq!(merged, pairs.len(), "{dtype:?}: every pair flushes as one merged launch");
+        }
+        // Compressed members also need the core program and FP32 route planes;
+        // BF16 members need only the segments program.
+        assert!(merge_eligible(recipe, Some(false), false, V41ExpertOutputKind::Fp32Routes));
+        assert!(!merge_eligible(recipe, Some(false), true, V41ExpertOutputKind::Fp32Routes));
+        assert!(!merge_eligible(recipe, Some(true), true, V41ExpertOutputKind::Bf16Routes));
+        assert!(!merge_eligible(recipe, None, false, V41ExpertOutputKind::Fp32Routes));
+        // Slice and experimental compact hybrid capacities never join the STREAM program.
+        assert!(!merge_eligible(plan.stream_recipe(1024), Some(true), false, V41ExpertOutputKind::Fp32Routes));
+        let hybrid = V41ExpertReduction { plane_fold: 3, implementation: 2, ..slices };
+        assert!(!merge_eligible(Some(hybrid), Some(true), false, V41ExpertOutputKind::Fp32Routes));
+    }
+
     #[test]
     fn merged_members_require_equal_capacity_and_full_recipe() {
-        let recipe = cuteafd_ffi::V41ExpertReduction { implementation: 2, plane_fold: 3,
-            slice_width: 128, plane_count: 1, ..Default::default() };
+        let recipe = cuteafd_ffi::V41ExpertReduction { version: 2, slice_width: 128, fc2_k_steps: 16,
+            plane_count: 1, plane_fold: 4, implementation: 3, mma_k: 32, block_threads: 256, fc1_k_stage: 128 };
         assert!(same_recipe(Some((4096, recipe)), Some((4096, recipe))));
         assert!(!same_recipe(Some((4096, recipe)), Some((1024, recipe))));
         for other in [cuteafd_ffi::V41ExpertReduction { slice_width: 64, ..recipe },

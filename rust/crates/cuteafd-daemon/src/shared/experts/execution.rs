@@ -635,11 +635,9 @@ impl<'weights, 'library> ExpertExecution<'weights, 'library> {
         let (kernel, _, _) = self.execution_state(request.rows())?;
         let capacity = kernel.info().capacity_rows;
         let recipe = self.reduction_plan.as_ref().and_then(|plan| plan.stream_recipe(capacity as usize));
-        // Compressed members merge through the core program's FP32 route
-        // planes: the singleton's planes when it runs the same pipeline.
-        let eligible = recipe.is_some() && self.segments.as_ref().is_some_and(|segments| !compressed
-            || (segments.has_core(self.kernel.info().logical_intermediate as usize)
-                && kernel.output_kind() == cuteafd_ffi::V41ExpertOutputKind::Fp32Routes));
+        let width = self.kernel.info().logical_intermediate as usize;
+        let eligible = native_waves::merge_eligible(recipe,
+            self.segments.as_ref().map(|segments| segments.has_core(width)), compressed, kernel.output_kind());
         let identity = recipe.map(|recipe| (capacity, recipe));
         if self.has_staged() && !native_waves::same_recipe(self.staged_recipe, identity) { self.flush_staged()?; }
         self.staged_recipe = identity;

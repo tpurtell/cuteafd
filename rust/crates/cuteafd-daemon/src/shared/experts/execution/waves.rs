@@ -404,7 +404,7 @@ impl<'a> WaveStaging<'a> {
     }
 }
 
-fn singleton_boundary(rows: usize, minimum_rows: usize, merge_eligible: bool) -> bool {
+pub(super) fn singleton_boundary(rows: usize, minimum_rows: usize, merge_eligible: bool) -> bool {
     !merge_eligible || rows < minimum_rows
 }
 
