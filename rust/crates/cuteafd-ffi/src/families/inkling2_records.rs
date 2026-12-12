@@ -5,6 +5,20 @@ use cuteafd_core::{BmsPageLayout, GqaBmsKvLayout, GqaRowIntKvLayout,
 use serde_json::Value;
 
 pub fn validate_entry(name: &str, entry: &Value) -> Result<()> {
+    // A zero-waste `{exact}_live` twin (#650) keeps its exact program's whole integer record
+    // contract plus one trailing `live_rows_ptr` and `geometry.live_rows == true`: validate it
+    // as that exact program, never by parsing `_live` as part of the name. The pointer's dtype
+    // and role are the shared twin contract (`validate_live_twin`, checked at bind).
+    if let Some(exact) = name.strip_suffix("_live").filter(|_| name.starts_with("inkling2_")) {
+        let mut base = entry.clone();
+        let last = base["pointers"].as_array_mut().and_then(Vec::pop)
+            .with_context(|| format!("{name}: live twin has no pointers"))?;
+        ensure!(last["name"] == crate::LIVE_ROWS_POINTER, "{name}: live twin lacks its trailing live_rows_ptr");
+        ensure!(base["geometry"].as_object_mut().and_then(|geometry| geometry.remove("live_rows"))
+            == Some(Value::Bool(true)), "{name}: live twin geometry lacks live_rows: true");
+        base["name"] = exact.into();
+        return validate_entry(exact, &base).with_context(|| format!("{name}: live twin of {exact}"));
+    }
     let (core, mini) = if let Some(op) = name.strip_prefix("inkling2_mini_") {
         (op, true)
     } else if let Some(op) = name.strip_prefix("inkling2_") {
@@ -230,4 +244,61 @@ pub(crate) fn native_bms_reader_specs(family: &str) -> Vec<crate::programs::Prog
             scratch: serde_json::from_value(e["scratch_bytes_at_capacity"].clone()).unwrap(),
             geometry: e["geometry"].clone(),
         }).collect()
+}
+
+
+#[cfg(test)]
+mod live_twin_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The exact local i8 decode reader record the validator accepts, and its `_live` twin.
+    fn local_i8(mini: bool) -> (String, Value) {
+        let (heads, family) = if mini { (24, "inkling2_mini") } else { (48, "inkling2") };
+        let record = GqaRowIntKvLayout::I8.record_bytes(8, 128, 128);
+        let query = format!("[rows,{heads},128]");
+        let pointer = |name: &str, dtype: &str, shape: &str, role: &str|
+            json!({"name": name, "dtype": dtype, "shape": shape, "role": role});
+        let name = format!("{family}_local_attention_decode_{}_v2_m64", GqaRowIntKvLayout::I8.program_tag());
+        (name.clone(), json!({"name": name, "family": family, "op": "attention", "capacity_rows": 64,
+            "geometry": {"cache_abi": 2, "kv_format": "i8", "record_bytes": record, "scale_offset": 0,
+                "max_rows": 64, "kind": "local", "route": "decode", "heads": heads, "kv_heads": 8, "head_dim": 128,
+                "page_rows": 64, "ring_rows": 1088},
+            "pointers": [pointer("q", "bfloat16", &query, "in"), pointer("kv_step", "uint8", &format!("[rows,{record}]"), "in"),
+                pointer("ring", "uint8", &format!("[rings*1088,{record}]"), "inout"), pointer("positions", "int64", "[rows]", "in"),
+                pointer("ring_slots", "int64", "[rows]", "in"), pointer("seq_first", "int32", "[rows]", "in"),
+                pointer("tile_rows", "int32", "[tiles]", "in"), pointer("rel", "bfloat16", &format!("[rows,{heads},1024]"), "in"),
+                pointer("sinks", "float32", &format!("[rows,{heads}]"), "in"), pointer("out", "bfloat16", &query, "out"),
+                pointer("scratch", "uint8", "[attention_scratch_bytes]", "scratch")],
+            "scalars": [{"name": "rows", "type": "int32"}, {"name": "tiles", "type": "int32"}]}))
+    }
+
+    fn live(exact: &Value) -> Value {
+        let mut twin = exact.clone();
+        twin["name"] = format!("{}_live", exact["name"].as_str().unwrap()).into();
+        twin["pointers"].as_array_mut().unwrap()
+            .push(json!({"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"}));
+        twin["geometry"]["live_rows"] = true.into();
+        twin
+    }
+
+    #[test]
+    fn integer_live_twins_validate_as_their_exact_record_contract() {
+        for mini in [false, true] {
+            let (name, exact) = local_i8(mini);
+            validate_entry(&name, &exact).unwrap();
+            let twin = live(&exact);
+            let twin_name = format!("{name}_live");
+            validate_entry(&twin_name, &twin).unwrap();
+            let mut no_flag = twin.clone();
+            no_flag["geometry"].as_object_mut().unwrap().remove("live_rows");
+            assert!(validate_entry(&twin_name, &no_flag).is_err());
+            let mut no_pointer = twin.clone();
+            no_pointer["pointers"].as_array_mut().unwrap().pop();
+            assert!(validate_entry(&twin_name, &no_pointer).is_err());
+            let mut wrong_record = twin.clone();
+            wrong_record["geometry"]["record_bytes"] = 1.into();
+            assert!(validate_entry(&twin_name, &wrong_record).is_err(), "the exact record contract still applies");
+        }
+    }
 }
