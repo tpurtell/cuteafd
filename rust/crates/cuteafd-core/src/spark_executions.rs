@@ -282,7 +282,9 @@ pub fn segment_scratch_bytes(hidden: u32, experts: u32, topk: u32, arithmetic: S
 /// Bytes of one MXFP8 down-input row of a `slice`-wide intermediate: E4M3
 /// codes then UE8M0 per 32, padded to 16 bytes (SparkInfer `mxfp8_down_row_bytes`).
 pub fn mxfp8_act_row_bytes(slice: u32) -> Option<u32> {
-    (slice > 0 && slice % 32 == 0).then(|| (slice + slice / 32).div_ceil(16) * 16)
+    if slice == 0 || slice % 32 != 0 { return None; }
+    let bytes = (u64::from(slice) + u64::from(slice / 32)).div_ceil(16) * 16;
+    u32::try_from(bytes).ok()
 }
 
 /// Bytes one owner holds at its extents, from the planner's census or the
@@ -472,6 +474,9 @@ mod tests {
             assert_eq!(bytes - plain, (u64::from(rows) * 8 * 4).div_ceil(1024) * 1024);
         }
         assert!(mxfp8_act_row_bytes(0).is_none() && mxfp8_act_row_bytes(400).is_none());
+        // The largest 32-aligned slices pack past u32: refused, never wrapped.
+        assert!(mxfp8_act_row_bytes(u32::MAX - 31).is_none());
+        assert_eq!(mxfp8_act_row_bytes(4_160_749_536), Some(4_290_772_960));
     }
 
     #[test]

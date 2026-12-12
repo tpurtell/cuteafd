@@ -331,11 +331,13 @@ extern "C" int32_t cuteafd_fp8moe_arithmetic_route(uint32_t capacity, uint32_t f
 }}
 
 // Scratch of the capacity's largest form (callers size scratch before choosing).
+// Row-addressed programs are sized by the segment query, even at a shared capacity.
 extern "C" int32_t cuteafd_fp8moe_scratch_bytes(uint32_t capacity, uint64_t* bytes) {{
   if (!find(capacity, 0u) || !bytes) return cudaErrorInvalidValue;
   *bytes = 0;
   for (uint32_t i = 0; i < kCount; ++i)
-    if (kPrograms[i].capacity == capacity && kPrograms[i].scratch > *bytes) *bytes = kPrograms[i].scratch;
+    if (kPrograms[i].capacity == capacity && !kPrograms[i].segmented && kPrograms[i].scratch > *bytes)
+      *bytes = kPrograms[i].scratch;
   return cudaSuccess;
 }}
 

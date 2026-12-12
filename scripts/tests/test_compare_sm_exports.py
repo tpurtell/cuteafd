@@ -1527,6 +1527,54 @@ def test_spark_mxfp8_export_compares_one_segment_program_at_the_stream_scratch(t
     assert ("stream", package.SEGMENT_MAX_ROWS, True, "auto", package.SEGMENT_MAX_ROWS) in scratch_calls
 
 
+def _compiled_bridge(tmp_path, package, programs, info):
+    """The generated bridge, built against stub CUDA and program headers (no device work)."""
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("needs a C++ compiler")
+    (tmp_path / "cuda_runtime.h").write_text(
+        "#pragma once\n#include <cstdint>\ntypedef int cudaError_t; typedef void* cudaLibrary_t;\n"
+        "enum { cudaSuccess = 0, cudaErrorInvalidValue = 1 };\n"
+        "inline cudaError_t cudaLibraryUnload(cudaLibrary_t) { return 0; }\n"
+        "inline cudaError_t cudaGetDevice(int* d) { *d = 0; return 0; }\n")
+    for p in programs:
+        (tmp_path / f"{p['stem']}.h").write_text(
+            "#pragma once\n#include <cstdint>\n"
+            f"inline void _mlir_cuteafd_{p['stem']}_cuda_init(void**) {{}}\n"
+            f"inline void _mlir_cuteafd_{p['stem']}_cuda_load_to_device(void**) {{}}\n"
+            f"inline void {p['entry']}(void**, int32_t) {{}}\n")
+    (tmp_path / "bridge.cc").write_text(package.bridge_source(programs, info))
+    library = tmp_path / "libbridge.so"
+    subprocess.run([compiler, "-std=c++17", "-shared", "-fPIC", "-I", str(tmp_path), "-o", str(library),
+                    str(tmp_path / "bridge.cc")], check=True)
+    import ctypes
+    return ctypes.CDLL(str(library))
+
+
+def test_bridge_ordinary_scratch_excludes_a_segment_program_at_the_same_capacity(tmp_path):
+    """A --capacities list holding the segment bound: the ordinary scratch query and the
+    manifest's capacity_scratch agree, both leaving the row-addressed program out."""
+    import ctypes
+
+    package = compare_sm.load_file("bridge_scratch_policy", ROOT / "python/tools/aot/package_fp8_moe_aot.py")
+    bound = package.SEGMENT_MAX_ROWS
+    route = [{"end_rows": bound, "route_id": 3}]
+    grouping = {"contract": "exact_grouping", "segments": [{"end_rows": bound, "group_rows": 128}]}
+    programs = [dict(stem=f"p{i}", entry=f"entry{i}", capacity=bound, form="auto", scratch=scratch,
+                     segmented=segmented, minimum_rows=1 if segmented else 0, act_row_bytes=400,
+                     arithmetic_routes=route, weight_read_grouping=grouping)
+                for i, (scratch, segmented) in enumerate(((1 << 20, False), (1 << 30, True)))]
+    info = [6 << 8 | 1, 4608, 384, 384, 8, 2304, 6, 7, 0, 1, bound] + [0] * 7 + [0x3F800000, 0]
+    bridge = _compiled_bridge(tmp_path, package, programs, info)
+    value = ctypes.c_uint64()
+    assert bridge.cuteafd_fp8moe_scratch_bytes(ctypes.c_uint32(bound), ctypes.byref(value)) == 0
+    assert value.value == 1 << 20
+    assert package.capacity_scratch(programs) == [{"capacity": bound, "scratch_bytes": 1 << 20}]
+    # The segment query still sizes the merged program, with the MXFP8 route-weight plane.
+    assert bridge.cuteafd_fp8moe_segment_scratch_bytes(ctypes.c_uint32(5504), ctypes.byref(value)) == 0
+    assert value.value == 443_610_112
+
+
 def _fp8_package_dir(tmp_path, package, info):
     root = tmp_path / "pkg"
     (root / "tp6").mkdir(parents=True)
