@@ -1631,7 +1631,7 @@ def test_qwen4_moe_mc_draft_configs_serve_the_original_core_locally(codebook, si
 def test_qwen4_moe_mc_k2_k3_draft_configs_match_the_k4_drafts(codebook, bits, family, size) -> None:
     # #619: the K2/K3 MC quants (named Model-<CODEBOOK>-K<n>-MC) serve exactly like the
     # #610 K4 drafts, from their own routed package; unpublished, so not in the matrix.
-    # #631: FITQ t2p5 (K2p5) likewise, from the cooperative-only k2p53 package.
+    # #631: FITQ t2p5 (K2P5) likewise, from the cooperative-only k2p53 package.
     name = f"qwen4-35b-a3b-{codebook.lower()}-k{bits}-mc-{size}.config"
     path = EXAMPLES / name
     text = path.read_text()
@@ -1643,7 +1643,8 @@ def test_qwen4_moe_mc_k2_k3_draft_configs_match_the_k4_drafts(codebook, bits, fa
         assert token not in text.lower(), (name, token)
     assert f"CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES='{family}'" in text
     expected = keys(EXAMPLES / f"qwen4-35b-a3b-exl3-k4-mc-{size}.config")
-    expected["MODEL_ID"] = f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K{bits}-MC"
+    # MCQ spells a non-integer width with P in the repository name (quantization/mcq/naming.py).
+    expected["MODEL_ID"] = f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K{str(bits).upper()}-MC"
     assert keys(path) == expected
 
 

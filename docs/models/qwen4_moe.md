@@ -127,7 +127,7 @@ FITQ WS A8 exports (#629). Layouts as above
 [max](../../examples/configs/qwen4-35b-a3b-fitq-k3-mc-max.config)).
 
 FITQ t2p5 (2.5 bits per weight, #631) is the third SyAv code:
-`wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K2p5-MC`. Its `.fitq` marker holds the code
+`wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K2P5-MC`. Its `.fitq` marker holds the code
 id 25 (10 x the rate; integer codes keep K) and its trellis tiles are 40 int16
 (80 bytes); the storage map names `fitq_t2p5` with `bits_per_weight` 2.5. Routed
 widths that include t2p5 resolve the decoder tiers [25, 3] (t2p5, then an
@@ -136,7 +136,7 @@ t2p5, or SyAv beside t4/t6, is refused. The package runs the cooperative kernel
 only (no warp-specialized prefill and no A8 siblings), so routed prefill is A16
 and `FITQ_PREFILL` does not apply. Building it needs a SparkInfer pin that
 registers the t2p5 code; the packager refuses older pins. Layouts as above
-([FITQ-K2p5](../../examples/configs/qwen4-35b-a3b-fitq-k2p5-mc-min.config) /
+([FITQ-K2P5](../../examples/configs/qwen4-35b-a3b-fitq-k2p5-mc-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-fitq-k2p5-mc-max.config)).
 
 MC experts run on the RTX cards only. The packager builds Spark (SM121)
