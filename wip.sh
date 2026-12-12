@@ -421,6 +421,21 @@ wip_build_resource_release() {
   unset wip_build_resource_dir wip_granted_seed
 }
 
+# wip-cards bounds a build with build-process.py --timeout; the bound covers work,
+# not lease queueing. CUTEAFD_BUILD_PAUSE_FILE exists while a request is queued;
+# scripts/build/clock-resume, the first command under each grant, removes it.
+wip_clock_pause() { [[ -z "${CUTEAFD_BUILD_PAUSE_FILE:-}" ]] || : >"$CUTEAFD_BUILD_PAUSE_FILE"; }
+wip_clock_resume() { [[ -z "${CUTEAFD_BUILD_PAUSE_FILE:-}" ]] || rm -f -- "$CUTEAFD_BUILD_PAUSE_FILE"; }
+# peerswarm resource exec whose queue wait does not count against the build timer.
+# Usage: wip_lease_exec <resource exec args> -- "$repo_root/scripts/build/clock-resume" CMD...
+wip_lease_exec() {
+  local status=0
+  wip_clock_pause
+  "$(peerswarm_bin)" --root "$(peerswarm_repo_root)" resource exec "$@" || status=$?
+  wip_clock_resume
+  return "$status"
+}
+
 wip_build_resource_acquire() {
   [[ -z "${wip_build_resource_pid:-}" ]] || release_die "Spark build resource already held"
   # Multiple instances have disjoint containers, source trees and Cargo targets.
@@ -443,16 +458,19 @@ wip_build_resource_acquire() {
   else
     resource_args+=(--locks "$lock")
   fi
+  wip_clock_pause
   "$ps_bin" "${resource_args[@]}" &
   wip_build_resource_pid=$!
   trap wip_build_resource_release EXIT
   while [[ ! -s "$wip_build_resource_dir/granted" ]]; do
     if ! kill -0 "$wip_build_resource_pid" 2>/dev/null; then
+      wip_clock_resume
       wip_build_resource_release
       return 1
     fi
     sleep 1
   done
+  wip_clock_resume
   # For an explicit fabric seed the resource is "sparks", not its hostname.
   # For a pool grant require exactly the winning resource and its host identity.
   selected="$(python3 - "$wip_build_resource_dir/granted" "$requested" "$lock" "$pool" "${release_lan_seed_hosts[*]}" "${CUTEAFD_WIP_SEED_FALLBACK:-rhea,moa}" <<'PYGRANT'
@@ -1729,10 +1747,10 @@ wip_read_seed_artifact() {
   local rel="$1" dest="$2" command
   command="root=\$(docker inspect -f '{{range .Mounts}}{{if eq .Destination \"/wip\"}}{{.Source}}{{end}}{{end}}' '$spark_container') && test -n \"\$root\" && test -s \"\$root/$rel\" && cat \"\$root/$rel\""
   if release_is_lan_seed "$seed_host"; then
-    local -a args=(--root "$(peerswarm_repo_root)" resource exec --locks "$(wip_seed_lock "$seed_host")"
+    local -a args=(--locks "$(wip_seed_lock "$seed_host")"
       --wait "${CUTEAFD_WIP_EXPORT_WAIT_S:-14400}" --max-run 150 --owner wip-seed-artifact)
     [[ -n "${WIP_INSTANCE:-}" && "${CUTEAFD_SEED_BUILD_SLOTS:-}" != 1 ]] || args+=(--exclusive)
-    "$(peerswarm_bin)" "${args[@]}" -- bash -c 'timeout 120 ssh -o BatchMode=yes -o ConnectTimeout=10 "$1" "$2" >"$3"' read-seed "$seed_host" "$command" "$dest"
+    wip_lease_exec "${args[@]}" -- "$repo_root/scripts/build/clock-resume" bash -c 'timeout 120 ssh -o BatchMode=yes -o ConnectTimeout=10 "$1" "$2" >"$3"' read-seed "$seed_host" "$command" "$dest"
   else
     timeout 120 ssh -o BatchMode=yes -o ConnectTimeout=10 "$seed_host" "$command" >"$dest"
   fi
@@ -1834,8 +1852,8 @@ build_coordinator() {
     for attempt in 1 2; do
       rust_status=0
       if [[ "${CUTEAFD_WIP_BUILD_SLOT:-off}" == on ]]; then
-        "$(peerswarm_bin)" --root "$(peerswarm_repo_root)" resource exec --locks build --nice 19 --stop-grace 25 --owner "wip-rust" -- \
-          python3 "$repo_root/scripts/build/build-process.py" --pipe --grace 15 -- "${coordinator_build[@]:0:2}" -i "${coordinator_build[@]:2}" rust || rust_status=$?
+        wip_lease_exec --locks build --wait "${CUTEAFD_WIP_EXPORT_WAIT_S:-14400}" --nice 19 --stop-grace 25 --owner "wip-rust" -- \
+          "$repo_root/scripts/build/clock-resume" python3 "$repo_root/scripts/build/build-process.py" --pipe --grace 15 -- "${coordinator_build[@]:0:2}" -i "${coordinator_build[@]:2}" rust || rust_status=$?
       else
         wip_exec "${coordinator_build[@]}" rust || rust_status=$?
       fi
@@ -1873,8 +1891,8 @@ build_coordinator() {
       local native_locks native_status=0
       native_locks="$(wip_coordinator_native_locks)"
       echo "WIP coordinator export: CPU export inside a build slot ($native_locks)"
-      "$(peerswarm_bin)" --root "$(peerswarm_repo_root)" resource exec --locks "$native_locks" --nice 19 --stop-grace 25 --owner "wip-native" -- \
-        python3 "$repo_root/scripts/lib/wip_export_memory.py" exec-with-budget \
+      wip_lease_exec --locks "$native_locks" --wait "${CUTEAFD_WIP_EXPORT_WAIT_S:-14400}" --nice 19 --stop-grace 25 --owner "wip-native" -- \
+        "$repo_root/scripts/build/clock-resume" python3 "$repo_root/scripts/lib/wip_export_memory.py" exec-with-budget \
           "--memory-limit=${CUTEAFD_WIP_COORDINATOR_MEMORY_LIMIT:-}" \
           "--export-jobs=${CUTEAFD_EXPORT_JOBS:-}" \
           "--container-memory-bytes=$container_mem_bytes" -- \
@@ -2256,12 +2274,12 @@ wip_distribute_lan_seed() (
   trap 'exit 130' INT
   trap 'exit 129' HUP
   wip_write_distribute_job "$job" wip_distribute_lan_child
-  local -a args=(--root "$(peerswarm_repo_root)" resource exec --locks "$locks"
+  local -a args=(--locks "$locks"
     --wait "${CUTEAFD_WIP_DISTRIBUTE_WAIT_S:-14400}" --max-run "$(wip_distribute_bound "${wip_seed_slot_bytes:-}")" --owner wip-distribute)
   [[ -n "${WIP_INSTANCE:-}" && "${CUTEAFD_SEED_BUILD_SLOTS:-}" != 1 ]] || args+=(--exclusive)
   # No size probe or seed startup before this grant. Do not hold the
   # expert lease while requesting target serving locks.
-  "$(peerswarm_bin)" "${args[@]}" -- python3 "$repo_root/scripts/build/build-process.py" --grace 60 -- bash "$job" || status=$?
+  wip_lease_exec "${args[@]}" -- "$repo_root/scripts/build/clock-resume" python3 "$repo_root/scripts/build/build-process.py" --grace 60 -- bash "$job" || status=$?
   ((status == 0)) || release_die "Spark WIP distribution on $locks failed (exit $status)"
 )
 
@@ -2298,8 +2316,8 @@ wip_distribute_sealed_expert() (
   echo "WIP Spark distribution: waiting for a fair turn on $missing (wait ${wait_seconds}s; hold bounded at ${bound}s for ${bytes:-unknown} bytes)"
   # build-process.py owns the transfer's process group, so the bound's SIGTERM
   # stops every SSH stream before peerswarm releases the locks.
-  "$(peerswarm_bin)" --root "$(peerswarm_repo_root)" resource exec --locks "$missing" --wait "$wait_seconds" --max-run "$bound" --owner "wip-distribute" -- \
-    python3 "$repo_root/scripts/build/build-process.py" --grace 60 -- bash "$wip_distribute_job" || status=$?
+  wip_lease_exec --locks "$missing" --wait "$wait_seconds" --max-run "$bound" --owner "wip-distribute" -- \
+    "$repo_root/scripts/build/clock-resume" python3 "$repo_root/scripts/build/build-process.py" --grace 60 -- bash "$wip_distribute_job" || status=$?
   case "$status" in
     0) ;;
     75) release_die "no fair turn on $missing for Spark WIP slot distribution within ${wait_seconds}s" ;;

@@ -49,6 +49,7 @@ import threading
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -5943,7 +5944,7 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
         spark_cards = [card for card in cards if int((card['resolved_values'] if 'resolved_values' in card else {**config(card['config']), **card.get('set', {})}).get('SPARK_COUNT', len(card.get('sparks', [])))) > 0]
         build_role = 'both' if spark_cards else 'coordinator'
         arm['build_role'] = build_role
-        build_cmd = ['nice', '-n', '19', str(source / 'wip.sh'), '--slot', arm['slot'], '--role', build_role, '--config', str(state / ('build-' + name + '.config'))]
+        build_cmd = [str(CLOCK_RESUME), 'nice', '-n', '19', str(source / 'wip.sh'), '--slot', arm['slot'], '--role', build_role, '--config', str(state / ('build-' + name + '.config'))]
         # A wip.sh that takes a build slot around Cargo itself needs no outer build.lock:
         # staging, reuse, GPU export turns and distribution then never block other builds.
         arm['build_slot'] = build_slot_capable(revision)
@@ -5951,7 +5952,7 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
             print('# legacy arm: GPU lock held for the full build')
             # hwlock refuses to nest inside an enclosing hold (exit 77); one that covers gpu1 already holds it for us.
             if 'gpu1' not in held_by_ancestor():
-                build_cmd = hwlock.exec_argv(['gpu1'], build_cmd, wait=1800, owner='wip-cards-legacy-build')
+                build_cmd = hwlock.exec_argv(['gpu1'], build_cmd, wait=BUILD_LEASE_WAIT_S, owner='wip-cards-legacy-build')
         print('# build locking ' + name + ': ' + arm['build_lock_mode'])
         # Seed on an out-of-pool host; stage the sealed slot to the whole serving union.
         # The seed is wip.sh's own parameter (WIP_SEED_HOST), never a SPARK_* rank,
@@ -6018,7 +6019,7 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
         commands = [
             *prepare,
             [sys.executable, str(REPO / 'scripts/build/assert-build-filesystem.py'), str(root), str(source)],
-            build_cmd if arm['build_slot'] else hwlock.exec_argv(['build'], build_cmd, wait=1800, owner='wip-cards-build'),
+            build_cmd if arm['build_slot'] else hwlock.exec_argv(['build'], build_cmd, wait=BUILD_LEASE_WAIT_S, owner='wip-cards-build'),
         ]
         for cmd in commands:
             print(shlex.join(cmd))
@@ -6035,7 +6036,9 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
                     else:
                         env.pop('CUTEAFD_WIP_EXPORT_LOCKS', None)
                     save(state / ('build-' + name + '.json'), dict(revision=revision, lock_mode=arm['build_lock_mode'], scopes=scopes, command=cmd))
-                    if run_build(cmd, env=env, cwd=source, timeout=14400):
+                    # Lease wrappers here (build, legacy gpu1) queue with the timer paused;
+                    # clock-resume ends the pause at the grant, wip.sh pauses its own waits.
+                    if run_build(cmd, env=env, cwd=source, timeout=BUILD_RUN_TIMEOUT_S):
                         raise ValueError('build failed: ' + name)
                 else:
                     # Recursive submodule checkout of a fresh worktree outlasts run()'s 120 s.
@@ -6046,14 +6049,34 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
             print('# identical build scopes ' + json.dumps(scopes, sort_keys=True))
 
 
+BUILD_RUN_TIMEOUT_S = 14400  # build time, excluding lease queues
+BUILD_LEASE_WAIT_S = 1800  # this script's own build lease requests
+CLOCK_RESUME = REPO / 'scripts/build/clock-resume'
+
+
 def run_build(cmd, *, env=None, cwd=None, timeout):
-    """Forward cancellation during build (including historical arm checkouts)."""
+    """Forward cancellation during build (including historical arm checkouts).
+
+    timeout bounds the command's run time: build-process.py stops the clock while
+    CUTEAFD_BUILD_PAUSE_FILE exists. wip.sh creates it around its own lease requests.
+    A cmd that is not itself led by clock-resume sits inside lease wrappers from
+    this script, so it starts paused and clock-resume (innermost) ends the pause.
+    """
     if stopped_code():
         raise hwlock.Cancelled()
     supervisor = REPO / 'scripts/build/build-process.py'
-    process = subprocess.Popen([sys.executable, str(supervisor), '--grace', '85',
-                                '--timeout', str(timeout), '--', *cmd],
-                               env=env, cwd=cwd, start_new_session=True)
+    with tempfile.TemporaryDirectory(prefix='build-clock-') as clock_dir:
+        pause_file = Path(clock_dir) / 'paused'
+        if cmd[0] != str(CLOCK_RESUME) and str(CLOCK_RESUME) in cmd:
+            pause_file.touch()
+        child_env = {**(os.environ if env is None else env), 'CUTEAFD_BUILD_PAUSE_FILE': str(pause_file)}
+        return _run_build_process(
+            [sys.executable, str(supervisor), '--grace', '85', '--timeout', str(timeout),
+             '--pause-file', str(pause_file), '--', *cmd], child_env, cwd)
+
+
+def _run_build_process(argv, env, cwd):
+    process = subprocess.Popen(argv, env=env, cwd=cwd, start_new_session=True)
     with _LIVE_LOCK:
         _LIVE[id(process)] = process
     try:

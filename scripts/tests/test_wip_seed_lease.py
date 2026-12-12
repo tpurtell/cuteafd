@@ -280,7 +280,7 @@ def test_first_seed_host_access_precedes_all_remote_preparation():
     assert "if ((early_seed == 0)); then" in flow
     assert flow.index("wip_build_resource_release") < flow.index("wip_distribute_sealed_expert")
     distribution = WIP[WIP.index("wip_distribute_lan_seed() ("):WIP.index("wip_distribute_sealed_expert() (")]
-    assert "ssh " not in distribution and "resource exec --locks" in distribution
+    assert "ssh " not in distribution and "wip_lease_exec " in distribution
     assert all(signal in distribution for signal in ("TERM", "INT", "HUP"))
     child = WIP[WIP.index("wip_distribute_lan_child() ("):WIP.index("wip_distribute_lan_seed() (")]
     assert "timeout --kill-after=2 30 ssh -o BatchMode=yes -o ConnectTimeout=10" in child
