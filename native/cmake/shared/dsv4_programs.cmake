@@ -260,8 +260,13 @@ if(CUTEAFD_ENABLE_ERGO_AOT)
 endif()
 if(CUTEAFD_ENABLE_QWEN4_MOE_AOT)
   if(CUTEAFD_EXLR8_ROLE STREQUAL "coordinator")
-    # SM120 coordinator: 46 BF16 core templates + 32 widened coordinator routed W8A8 programs.
+    # SM120 coordinator: 46 BF16 core templates + 32 widened coordinator routed W8A8 programs,
+    # plus the MC compact views' K6/K8 dense trellis core shapes (#610).
     set(qwen4_moe_geometries "qwen4moe,qwen4moe_fp8")
+    list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES qwen4moe)
+    if(NOT CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)dense_trellis_k6(,|$)")
+      set(qwen4_moe_geometries "${qwen4_moe_geometries},dense_trellis_k6")
+    endif()
   else()
     # SM121 Spark: 32 widened Spark routed W8A8 programs only (no coordinator core).
     set(qwen4_moe_geometries "qwen4moe_fp8")

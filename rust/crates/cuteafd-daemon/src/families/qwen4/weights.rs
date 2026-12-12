@@ -17,8 +17,10 @@ use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::plan::checkpoint::{Checkpoint, CheckpointTensor};
 use cuteafd_loader::families::qwen4::resident::{self, fp8_operands, BF16_PROJECTION_OPERANDS};
 use cuteafd_loader::families::qwen4::{Qwen4Attention, Qwen4Config};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use crate::shared::dense_trellis::CoreWeights;
+use cuteafd_loader::formats::trellis_core::CoreProjection;
 use crate::shared::qwen::weights::WeightReader;
 
 #[path = "weights_arena.rs"]
@@ -30,6 +32,35 @@ pub(crate) const PREFIX: &str = "model.language_model.";
 pub(crate) struct Qwen4Layer<'a> {
     pub attention: Qwen4Attention,
     operands: HashMap<&'static str, Allocation<'a>>,
+    /// An MC compact view's trellis keep-list projections of this layer, by short name
+    /// ([`COMPACT_PROJECTIONS`]); empty for a BF16 (or FP8) layer.
+    core: BTreeMap<&'static str, CoreWeights<'a>>,
+}
+
+/// A compact layer's trellis projections: (short name, checkpoint stem under the layer).
+pub(crate) const COMPACT_PROJECTIONS: [(&str, &str); 11] = [
+    ("qkv", "linear_attn.in_proj_qkv"), ("z", "linear_attn.in_proj_z"), ("out", "linear_attn.out_proj"),
+    ("q", "self_attn.q_proj"), ("k", "self_attn.k_proj"), ("v", "self_attn.v_proj"),
+    ("index_qk", "self_attn.indexer.index_qk_proj"), ("o", "self_attn.o_proj"),
+    ("shared.gate", "mlp.shared_expert.gate_proj"), ("shared.up", "mlp.shared_expert.up_proj"),
+    ("shared.down", "mlp.shared_expert.down_proj"),
+];
+
+impl<'a> Qwen4Layer<'a> {
+    /// The trellis projection `name` of a compact layer.
+    pub fn trellis(&self, name: &str) -> Result<&CoreWeights<'a>> {
+        self.core.get(name).with_context(|| format!("compact layer has no trellis {name}"))
+    }
+
+    /// Whether the layer holds an MC compact view's trellis keep-list.
+    pub fn compact(&self) -> bool {
+        !self.core.is_empty()
+    }
+
+    /// Every trellis projection, by short name.
+    pub fn trellis_projections(&self) -> impl Iterator<Item = (&'static str, &CoreWeights<'a>)> {
+        self.core.iter().map(|(name, weights)| (*name, weights))
+    }
 }
 
 impl Qwen4Layer<'_> {
@@ -52,20 +83,46 @@ impl Qwen4Layer<'_> {
         self.operands.get(operand).map(|a| (a.buffer.ptr.cast_const(), a.buffer.bytes))
     }
 
+    fn allocations(&self) -> impl Iterator<Item = &Allocation<'_>> {
+        self.operands.values().chain(self.core.values().flat_map(|w| [&w.payload, &w.suh, &w.svh]))
+    }
+
     pub fn bytes(&self) -> usize {
-        self.operands.values().map(|a| a.buffer.bytes).sum()
+        self.allocations().map(|a| a.buffer.bytes).sum()
     }
 
     pub fn device(&self) -> Result<i32> {
         let device = self.operands.values().next().context("Qwen layer without operands")?.device.id;
-        ensure!(self.operands.values().all(|allocation| allocation.device.id == device),
+        ensure!(self.allocations().all(|allocation| allocation.device.id == device),
             "Qwen whole-width layer operands span devices");
         Ok(device)
+    }
+
+    /// A compact layer holds its attention's trellis keep-list, the shared expert's, and no
+    /// BF16 or E4M3 copy of any of them.
+    fn check_compact_residency(&self) -> Result<()> {
+        let attention: &[&str] = match self.attention {
+            Qwen4Attention::Gdn => &["qkv", "z", "out"],
+            Qwen4Attention::Full => &["q", "k", "v", "index_qk", "o"],
+        };
+        let expected = attention.iter().chain(&["shared.gate", "shared.up", "shared.down"]).copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        ensure!(self.core.keys().copied().collect::<std::collections::BTreeSet<_>>() == expected,
+            "compact layer trellis projections {:?} differ from {expected:?}", self.core.keys().collect::<Vec<_>>());
+        for name in BF16_PROJECTION_OPERANDS.iter().copied().chain(["shared.w_gate_up", "shared.w_down"]) {
+            let (q, s) = fp8_operands(name).unwrap_or((name, name));
+            ensure!(![name, q, s].iter().any(|n| self.operands.contains_key(n)),
+                "compact layer also holds {name} outside its trellis");
+        }
+        ensure!(self.has("shared.w_gate") && (self.attention == Qwen4Attention::Full || self.has("w_ba")),
+            "compact layer lacks its BF16 stage operands");
+        Ok(())
     }
 
     /// Bytes of the selectable projections, after checking that each is held in
     /// exactly one representation: BF16 only, or (`fp8`) E4M3 + scales only.
     pub fn check_single_residency(&self, fp8: bool) -> Result<usize> {
+        ensure!(self.core.is_empty(), "a compact layer's projections are trellis (check_compact_residency)");
         let names: Vec<&str> = self.operands.keys().copied().collect();
         projection_residency(&names, fp8)?;
         Ok(BF16_PROJECTION_OPERANDS.iter().flat_map(|&name| {
@@ -102,6 +159,8 @@ pub(crate) fn projection_residency(names: &[&str], fp8: bool) -> Result<()> {
 pub(crate) enum Qwen4Head<'a> {
     Bf16(Allocation<'a>),
     Fp8 { values: Allocation<'a>, scales: Allocation<'a> },
+    /// An MC compact view's trellis LM head (F32 logits through the dense trellis programs).
+    Trellis(CoreWeights<'a>),
 }
 
 impl Qwen4Head<'_> {
@@ -109,6 +168,7 @@ impl Qwen4Head<'_> {
         match self {
             Self::Bf16(w) => vec![w],
             Self::Fp8 { values, scales } => vec![values, scales],
+            Self::Trellis(w) => vec![&w.payload, &w.suh, &w.svh],
         }
     }
 
@@ -146,9 +206,21 @@ impl Qwen4Weights<'_> {
             let which = if index < self.layers.len() { format!("layer {index}") } else { "the MTP layer".into() };
             projections += layer.check_single_residency(fp8_projections).context(which)?;
         }
+        ensure!(!matches!(self.head, Qwen4Head::Trellis(_)), "a compact view's LM head is trellis");
         ensure!(self.head.is_fp8() == fp8_head, "the LM head is {} but {} was selected",
             if self.head.is_fp8() { "FP8" } else { "BF16" }, if fp8_head { "FP8" } else { "BF16" });
         Ok((projections, self.head.bytes()))
+    }
+
+    /// An MC compact view (#610): every target layer and the head hold the trellis keep-list
+    /// and nothing else in its place (the arenas fixed each owner's bytes).
+    pub fn check_compact_residency(&self) -> Result<()> {
+        ensure!(self.mtp.is_none(), "a compact view runs no native MTP layer");
+        for (index, layer) in self.layers.iter().enumerate() {
+            layer.check_compact_residency().with_context(|| format!("layer {index}"))?;
+        }
+        ensure!(matches!(self.head, Qwen4Head::Trellis(_)), "a compact view's LM head is trellis");
+        Ok(())
     }
 }
 
@@ -353,8 +425,82 @@ impl<'a> Qwen4Loader<'a> {
             self.one(&format!("{prefix}.input_mix_weight_up.weight"))?])
     }
 
-    pub fn layer(&self, cfg: &Qwen4Config, layer: usize) -> Result<Qwen4Layer<'a>> {
-        self.layer_at(cfg, &format!("{PREFIX}layers.{layer}"), cfg.attention[layer], cfg.ple_layers.contains(&layer))
+    /// Target layer `layer` over the view's compact keep-list `core` (empty: BF16 projections).
+    fn layer_in(&self, cfg: &Qwen4Config, core: &BTreeMap<String, CoreProjection>, layer: usize)
+        -> Result<Qwen4Layer<'a>> {
+        let p = format!("{PREFIX}layers.{layer}");
+        if core.contains_key(&format!("{p}.mlp.shared_expert.down_proj")) {
+            return self.compact_layer_at(core, &p, cfg.attention[layer], cfg.ple_layers.contains(&layer));
+        }
+        self.layer_at(cfg, &p, cfg.attention[layer], cfg.ple_layers.contains(&layer))
+    }
+
+    /// One whole trellis projection of the view's keep-list into this rank's target arena.
+    fn trellis(&self, core: &BTreeMap<String, CoreProjection>, stem: &str) -> Result<CoreWeights<'a>> {
+        let projection = core.get(stem).with_context(|| format!("{stem}: not in the compact keep-list"))?;
+        let layout = crate::shared::dense_trellis::CoreWeightLayout::from_shared(
+            cuteafd_loader::families::qwen4::weight_layout::compact_weight(projection)?);
+        layout.load_recorded_with(self.device()?, self.checkpoint, &self.dense, self.stream,
+            |name, bytes| self.allocate(name, bytes))
+    }
+
+    /// A compact layer under `p`: the hyper-connection sites, router, PLE and GDN/attention
+    /// vectors as the BF16 layer has them; the keep-list as trellis; the GDN `w_ba = [in_proj_b;
+    /// in_proj_a]` and the shared-expert gate `shared.w_gate` [1, H] in BF16.
+    fn compact_layer_at(&self, core: &BTreeMap<String, CoreProjection>, p: &str,
+        attention: Qwen4Attention, ple: bool) -> Result<Qwen4Layer<'a>> {
+        let mut ops: HashMap<&'static str, Allocation<'a>> = HashMap::new();
+        for (site, names) in [("attn_hyper_connection", ["attn.norm", "attn.w_di", "attn.w_up"]),
+            ("mlp_hyper_connection", ["mlp.norm", "mlp.w_di", "mlp.w_up"])] {
+            for (name, value) in names.into_iter().zip(self.hc(&format!("{p}.{site}"), true)?) {
+                ops.insert(name, value);
+            }
+        }
+        let mut trellis = BTreeMap::new();
+        let mut load = |names: &[&'static str]| -> Result<()> {
+            for &name in names {
+                let (_, stem) = COMPACT_PROJECTIONS.iter().find(|(short, _)| *short == name).expect("compact name");
+                trellis.insert(name, self.trellis(core, &format!("{p}.{stem}"))?);
+            }
+            Ok(())
+        };
+        match attention {
+            Qwen4Attention::Gdn => {
+                let a = |name: &str| format!("{p}.linear_attn.{name}");
+                load(&["qkv", "z"])?;
+                ops.insert("w_ba", self.rows(&[a("in_proj_b.weight"), a("in_proj_a.weight")], 0)?);
+                ops.insert("conv_w", self.f32(&a("conv1d.weight"))?);
+                ops.insert("a_log", self.f32(&a("A_log"))?);
+                ops.insert("dt_bias", self.f32(&a("dt_bias"))?);
+                ops.insert("norm_w", self.one(&a("norm.weight"))?);
+                load(&["out"])?;
+            }
+            Qwen4Attention::Full => {
+                let a = |name: &str| format!("{p}.self_attn.{name}");
+                ops.insert("q_norm", self.one(&a("q_norm.weight"))?);
+                ops.insert("k_norm", self.one(&a("k_norm.weight"))?);
+                ops.insert("iq_norm", self.one(&a("indexer.q_layernorm.weight"))?);
+                ops.insert("ik_norm", self.one(&a("indexer.k_layernorm.weight"))?);
+                load(&["q", "k", "v", "index_qk", "o"])?;
+            }
+        }
+        let m = |name: &str| format!("{p}.mlp.{name}");
+        ops.insert("gate", self.one(&m("gate.weight"))?);
+        load(&["shared.gate", "shared.up", "shared.down"])?;
+        ops.insert("shared.w_gate", self.one(&m("shared_expert_gate.weight"))?);
+        if ple { self.ple_operands(p, &mut ops)?; }
+        Ok(Qwen4Layer { attention, operands: ops, core: trellis })
+    }
+
+    fn ple_operands(&self, p: &str, ops: &mut HashMap<&'static str, Allocation<'a>>) -> Result<()> {
+        let e = |name: &str| format!("{p}.ple.{name}");
+        ops.insert("ple.w_kv", self.rows(&[e("key_proj.weight"), e("value_proj.weight")], 0)?);
+        ops.insert("ple.norm_key", self.one(&e("norm_key.weight"))?);
+        ops.insert("ple.norm_query", self.one(&e("norm_query.weight"))?);
+        ops.insert("ple.norm_conv", self.one(&e("norm_conv.weight"))?);
+        ops.insert("ple.conv_w", self.f32(&e("conv1d.weight"))?);
+        ops.insert("ple.scale", self.ple_scale(p)?);
+        Ok(())
     }
 
     /// The decoder layer under `p` (a target layer or `mtp.layers.0`).
@@ -413,16 +559,8 @@ impl<'a> Qwen4Loader<'a> {
         let layout = cuteafd_loader::families::qwen4::weight_layout::SharedGateUpLayout::new(cfg)?;
         ops.insert("shared.w_gate_up", self.rows(&shared, layout.padding_rows)?);
         ops.insert("shared.w_down", self.one(&m("shared_expert.down_proj.weight"))?);
-        if ple {
-            let e = |name: &str| format!("{p}.ple.{name}");
-            ops.insert("ple.w_kv", self.rows(&[e("key_proj.weight"), e("value_proj.weight")], 0)?);
-            ops.insert("ple.norm_key", self.one(&e("norm_key.weight"))?);
-            ops.insert("ple.norm_query", self.one(&e("norm_query.weight"))?);
-            ops.insert("ple.norm_conv", self.one(&e("norm_conv.weight"))?);
-            ops.insert("ple.conv_w", self.f32(&e("conv1d.weight"))?);
-            ops.insert("ple.scale", self.ple_scale(p)?);
-        }
-        Ok(Qwen4Layer { attention, operands: ops })
+        if ple { self.ple_operands(p, &mut ops)?; }
+        Ok(Qwen4Layer { attention, operands: ops, core: BTreeMap::new() })
     }
 
     /// Layers `0..layers` (all of them unless the caller stops early), the MTP
@@ -446,10 +584,14 @@ impl<'a> Qwen4Loader<'a> {
             return loader.model_placed(cfg, owners, ranks, mtp, fp8_head);
         }
         let _entry = ranks[0].0.enter()?;
-        let tensor = self.tensor("lm_head.weight")?;
-        ensure!(tensor.meta.dtype == DType::Bf16 && tensor.meta.shape == [cfg.vocab_size, cfg.hidden],
-            "lm_head must be BF16 [vocab, hidden]");
-        let head = if fp8_head {
+        let core = cuteafd_loader::families::qwen4::weight_layout::compact_core(self.checkpoint, cfg)?;
+        let head = if core.contains_key("lm_head") {
+            ensure!(!fp8_head, "a compact view's trellis LM head has no E4M3 copy");
+            Qwen4Head::Trellis(self.trellis(&core, "lm_head")?)
+        } else if fp8_head {
+            let tensor = self.tensor("lm_head.weight")?;
+            ensure!(tensor.meta.dtype == DType::Bf16 && tensor.meta.shape == [cfg.vocab_size, cfg.hidden],
+                "lm_head must be BF16 [vocab, hidden]");
             // Per-row x 128-K E4M3 (Row128) quantized on the GPU from staged rows.
             let (rows, cols) = (cfg.vocab_size, cfg.hidden);
             ensure!(cols % 128 == 0, "the FP8 head needs whole 128-K scale blocks");
@@ -472,6 +614,9 @@ impl<'a> Qwen4Loader<'a> {
             tracing::info!("LM head (target and MTP) quantized to E4M3 on the GPU; no BF16 head is resident");
             Qwen4Head::Fp8 { values, scales }
         } else {
+            let tensor = self.tensor("lm_head.weight")?;
+            ensure!(tensor.meta.dtype == DType::Bf16 && tensor.meta.shape == [cfg.vocab_size, cfg.hidden],
+                "lm_head must be BF16 [vocab, hidden]");
             Qwen4Head::Bf16(self.one("lm_head.weight")?)
         };
         let mtp = if mtp { Some(self.mtp(cfg)?) } else { None };
@@ -480,7 +625,7 @@ impl<'a> Qwen4Loader<'a> {
                 let (device, stream) = ranks[owner];
                 let loader = Qwen4Loader { library: self.library, checkpoint: self.checkpoint,
                     fp8_decode: self.fp8_decode, fp8_scales: self.fp8_scales, stream, dense: self.dense.clone(), arenas: self.arenas.clone() };
-                device.run(|| loader.layer(cfg, layer))
+                device.run(|| loader.layer_in(cfg, &core, layer))
             }).collect::<Result<_>>()?,
             mixer: self.hc(&format!("{PREFIX}hyper_connection_mixer"), false)?,
             head,

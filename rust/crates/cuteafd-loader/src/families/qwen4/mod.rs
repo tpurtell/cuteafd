@@ -3,6 +3,7 @@
 pub mod config;
 pub mod ngram;
 pub mod core;
+pub mod core_admission;
 pub mod moe_fp8;
 pub mod resident;
 pub mod weight_layout;

@@ -136,10 +136,25 @@ LIVE_CORE_BASES = frozenset(
 LIVE_CORE_SET = EXPECTED_CORE_SET | {f"{name}_live" for name in LIVE_CORE_BASES}
 LIVE_BMS_CORE_SET = LIVE_CORE_SET | EXPECTED_BMS_CORE_SET
 LIVE_BMS_RHT128_CORE_SET = LIVE_BMS_CORE_SET | EXPECTED_RHT128_CORE_SET
-VALID_EXACT_CORE_SETS = (EXPECTED_CORE_SET, BMS_CORE_SET, BMS_RHT128_CORE_SET)
-VALID_LIVE_CORE_SETS = (LIVE_CORE_SET, LIVE_BMS_CORE_SET, LIVE_BMS_RHT128_CORE_SET)
-LIVE_CORE_COUNTS = frozenset(len(s) for s in VALID_LIVE_CORE_SETS)
-ALL_CORE_NAMES_SET = LIVE_BMS_RHT128_CORE_SET
+# Optional MC compact-core (K8/K6 trellis) projection seams: present as a whole (with their
+# decode twins in a live kit) or absent. A kit without them still serves CORE_VIEW=original.
+EXPECTED_COMPACT_CORE_NAMES: tuple[str, ...] = (
+    "qwen4moe_attn_gate",
+    "qwen4moe_attn_pack",
+    "qwen4moe_gdn_projected_m128",
+    "qwen4moe_gdn_projected_m4096",
+    "qwen4moe_gdn_projected_m64",
+    "qwen4moe_shared_act",
+    "qwen4moe_shared_gate",
+)
+EXPECTED_COMPACT_CORE_SET = frozenset(EXPECTED_COMPACT_CORE_NAMES)
+LIVE_COMPACT_CORE_BASES = EXPECTED_COMPACT_CORE_SET - {"qwen4moe_gdn_projected_m4096"}
+LIVE_COMPACT_CORE_SET = EXPECTED_COMPACT_CORE_SET | {f"{name}_live" for name in LIVE_COMPACT_CORE_BASES}
+_BASE_EXACT_CORE_SETS = (EXPECTED_CORE_SET, BMS_CORE_SET, BMS_RHT128_CORE_SET)
+_BASE_LIVE_CORE_SETS = (LIVE_CORE_SET, LIVE_BMS_CORE_SET, LIVE_BMS_RHT128_CORE_SET)
+VALID_EXACT_CORE_SETS = _BASE_EXACT_CORE_SETS + tuple(s | EXPECTED_COMPACT_CORE_SET for s in _BASE_EXACT_CORE_SETS)
+VALID_LIVE_CORE_SETS = _BASE_LIVE_CORE_SETS + tuple(s | LIVE_COMPACT_CORE_SET for s in _BASE_LIVE_CORE_SETS)
+ALL_CORE_NAMES_SET = LIVE_BMS_RHT128_CORE_SET | LIVE_COMPACT_CORE_SET
 LIVE_ROWS_OPERAND = {"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"}
 
 
@@ -396,7 +411,8 @@ def validate_core_program(program: dict) -> dict:
 
 
 def bind_live_core(core_by_name: dict[str, dict], entries: list[dict]) -> None:
-    """Verify the 29 non-BMS decode twins against their exact programs and bind all 78 or 88 objects."""
+    """Verify the 29 non-BMS decode twins (plus the 6 compact-core twins when the optional compact
+    set is present) against their exact programs and bind every core object."""
     records = {entry["name"]: entry for entry in entries if entry["name"] in core_by_name}
     for name, core in core_by_name.items():
         record = records[name]
@@ -411,7 +427,9 @@ def bind_live_core(core_by_name: dict[str, dict], entries: list[dict]) -> None:
         core["record_json"] = canonical_json_bytes(record).decode("utf-8")
         core["entry"] = entry
         core["object_sha256"] = validate_sha256(record.get("object_sha256"), f"{name}: object_sha256")
-    for base_name in LIVE_CORE_BASES:
+    bases = LIVE_CORE_BASES | (LIVE_COMPACT_CORE_BASES if EXPECTED_COMPACT_CORE_SET <= core_by_name.keys()
+                               else frozenset())
+    for base_name in sorted(bases):
         name = f"{base_name}_live"
         base, live = core_by_name[base_name], core_by_name[name]
         require(live["capacity_rows"] == base["capacity_rows"]
@@ -426,9 +444,14 @@ def bind_live_core(core_by_name: dict[str, dict], entries: list[dict]) -> None:
                 f"{name}: incompatible live core ABI, geometry, capacity or scratch")
 
 
+def is_live_core(core: list[dict]) -> bool:
+    """A live coordinator inventory carries its `*_live` decode twins (validated as a whole set)."""
+    return any(row["name"].endswith("_live") for row in core)
+
+
 def core_receipt_rows(core: list[dict]) -> list[dict]:
     # Preserve the exact digest preimage across JSON readers' float and key-order conventions.
-    if len(core) in LIVE_CORE_COUNTS:
+    if is_live_core(core):
         return [{key: row[key] for key in ("name", "record_json", "record_sha256")} for row in core]
     return core
 
@@ -613,7 +636,7 @@ def package_kit(
     if objects_dir is not None:
         verify_objects_dir(objects_dir, routed, spec["elf_machine"])
 
-    live_core = len(core) in LIVE_CORE_COUNTS
+    live_core = is_live_core(core)
     if live_core:
         require(lock_info is not None and objects_dir is not None,
                 "live coordinator kit requires its SparkInfer lock and compiled objects")
@@ -883,7 +906,7 @@ def verify_kit(
         require(sha256_bytes(core_bytes) == core_meta.get("receipt_sha256"),
                 f"{core_path}: core receipt_sha256 mismatch with kit.json")
         core_doc = json.loads(core_bytes.decode("utf-8"))
-        live_core = len(core) in LIVE_CORE_COUNTS
+        live_core = is_live_core(core)
         require(not live_core or expected_lock is not None, f"{core_path}: missing live kit SparkInfer identity")
         require(isinstance(core_doc, dict)
                 and core_doc.get("schema") == (LIVE_CORE_RECEIPT_SCHEMA if live_core else CORE_RECEIPT_SCHEMA)

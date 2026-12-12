@@ -49,6 +49,9 @@ use std::sync::Arc;
 
 type Dev<'a> = Rc<Allocation<'a>>;
 
+#[path = "engine_compact.rs"]
+mod compact;
+
 pub(crate) const PAGE_ROWS: usize = 64;
 /// Views are 256-byte aligned; `PAGE_ROWS` rows of every supported record size
 /// (1040, 2048, 1072, 816 or 560 bytes) total a multiple of 256 bytes.
@@ -1322,6 +1325,7 @@ fn workspace_scratch_programs(
     kv_format: cuteafd_core::GqaRowServingLayout,
     ple: Option<WorkspacePle>,
     mtp_only: bool,
+    compact: bool,
 ) -> Result<(Vec<String>, Option<&'static str>)> {
     let cap = if !decode { "m4096" } else { decode_cap_for(decode_rows) };
     let namespace = prefix(arch);
@@ -1349,6 +1353,12 @@ fn workspace_scratch_programs(
         }
     }
     names.push(format!("{namespace}sparse_gqa{}_{cap}", kv_format.program_suffix()));
+    // An MC compact view's stages share the step scratch (`attn_pack` writes its prefix).
+    if compact {
+        ensure!(arch == Qwen4Architecture::Moe, "compact core stages are Qwen4 MoE programs");
+        names.extend(["attn_pack", "attn_gate", "shared_act", "shared_gate"].map(|op| format!("{namespace}{op}")));
+        names.push(format!("{namespace}gdn_projected_{cap}"));
+    }
     Ok((names, ple_program))
 }
 
@@ -1363,6 +1373,7 @@ struct WorkspaceFactory<'a, 'b> {
     kv_format: cuteafd_core::GqaRowServingLayout,
     ple: Option<WorkspacePle>,
     mtp_only: bool,
+    compact: bool,
     unit_prefill: bool,
     host: HostUploadFlags,
     bf16_lead_head: bool,
@@ -1417,7 +1428,8 @@ impl<'a> WorkspaceFactory<'a, '_> {
         let cap = if !decode { "m4096" } else { decode_cap_for(self.decode_rows) };
         let arch = self.cfg.architecture;
         let namespace = prefix(arch);
-        let (names, ple_program) = workspace_scratch_programs(arch, decode, self.decode_rows, self.kv_format, self.ple, self.mtp_only)?;
+        let (names, ple_program) = workspace_scratch_programs(arch, decode, self.decode_rows, self.kv_format, self.ple, self.mtp_only,
+            self.compact)?;
         let mut scratch = 0;
         for name in names {
             // Flash Next also probes optional FP8 exports across its supported weight modes.
@@ -1742,6 +1754,8 @@ pub(crate) struct Qwen4Engine<'a> {
     /// Rows of the running prefill call the drafter taps, as (first row, rows, first tap row)
     /// relative to the rows a layer entry covers; None taps the entry's tail from tap row 0.
     tap_spans: RefCell<Option<Vec<(usize, usize, usize)>>>,
+    /// An MC compact view's trellis core (#610), bound after admission.
+    compact: Option<compact::CompactCore<'a>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2115,7 +2129,7 @@ impl<'a> Qwen4Engine<'a> {
             l2: None, embedding,
             decode_rows,
             mtp_drafts,
-            dflash: std::cell::OnceCell::new(), tap_spans: RefCell::new(None),
+            dflash: std::cell::OnceCell::new(), tap_spans: RefCell::new(None), compact: None,
             attention_plan: cuteafd_core::coordinator_programs::AttentionReductionPlan::new(DECODE_ROWS, None, None)? })
     }
 
@@ -2691,9 +2705,14 @@ impl<'a> Qwen4Engine<'a> {
                     Qwen4Attention::Full => &["w_in", "q_norm", "k_norm", "iq_norm", "ik_norm", "w_o"],
                 };
                 let names: Vec<&str> = ["attn.norm", "attn.w_di", "attn.w_up"].iter().chain(attention)
-                    .chain(&["mlp.norm", "mlp.w_di", "mlp.w_up", "gate", "shared.w_gate_up", "shared.w_down"])
+                    .chain(&["w_ba", "mlp.norm", "mlp.w_di", "mlp.w_up", "gate", "shared.w_gate_up", "shared.w_down",
+                        "shared.w_gate"])
                     .copied().collect();
-                crate::shared::l2_prefetch::operands(&names, |n| next.range(n))
+                let mut ranges = crate::shared::l2_prefetch::operands(&names, |n| next.range(n));
+                // A compact layer's trellis payloads and H128 vectors.
+                ranges.extend(next.trellis_projections().flat_map(|(_, w)| [&w.payload, &w.suh, &w.svh])
+                    .map(|a| (a.buffer.ptr.cast_const(), a.buffer.bytes)));
+                ranges
             }
             None => self.weights.mixer.iter().chain(self.weights.head.allocations())
                 .map(|a| (a.buffer.ptr.cast_const(), a.buffer.bytes)).collect(),
@@ -3063,6 +3082,7 @@ impl<'a> Qwen4Engine<'a> {
             decode_rows: self.decode_rows, kv_format: self.kv_format,
             ple: workspace_ple_for_owner(&self.cfg.ple_layers, &self.state_map, owner, engine_ple, mtp_only),
             mtp_only,
+            compact: self.weights.layers.iter().any(Qwen4Layer::compact),
             unit_prefill: self.prefill_shape.is_some(), host: self.host_upload_flags(),
             bf16_lead_head: owner == 0 && matches!(self.weights.head, Qwen4Head::Bf16(_)),
         }.create(t, decode, logit_rows, span, terminal_rows, units)
@@ -4665,6 +4685,7 @@ impl<'a> Qwen4Engine<'a> {
                 crate::shared::target_head::launch(crate::shared::target_head::TargetHead::configured(), w.head.as_ref().context("BF16 head not constructed")?,
                     x.cast_const(), head.buffer.ptr.cast_const(), Self::region(&w.logits, w.logit_offset.get() * vocab * 4, rows * vocab * 4).ptr.cast(), rows, self.execution_stream())
             },
+            Qwen4Head::Trellis(weights) => self.compact_logits(w, weights, x, rows),
             Qwen4Head::Fp8 { values, scales } => {
                 ensure!(self.cfg.architecture == Qwen4Architecture::FlashNext, "Qwen4 MoE needs its checkpoint BF16 vocabulary head");
                 for (first, n) in fp8_head_spans(rows) {
@@ -5174,6 +5195,7 @@ impl<'a> Qwen4Engine<'a> {
 
     fn gdn(&self, w: &Workspace<'_>, index: usize, layer: &Qwen4Layer<'_>, rows: Scalar, cap: &str, spec: bool)
         -> Result<()> {
+        if layer.compact() { return self.compact_gdn(w, index, layer, rows, cap, spec); }
         let [conv, state, replay] = self.gdn_pools(index)?;
         let mut pointers = vec![("x", w.live(&w.x, self.cfg.hidden * 2))];
         pointers.extend(Self::projection(layer, "w_in")?);
@@ -5217,10 +5239,14 @@ impl<'a> Qwen4Engine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn attend(&self, w: &Workspace<'_>, global_layer: Option<usize>, layer: &Qwen4Layer<'_>, cache: *mut c_void, keys: *mut c_void,
         blocks: *mut c_void, rows: Scalar, cap: &str, tables: &StepTables, pages: AttentionTables, visit: Option<&super::bms::PreparedVisit<'_, '_, 'a>>) -> Result<()> {
-        let mut pointers = vec![("x", w.live(&w.x, self.cfg.hidden * 2))];
-        pointers.extend(Self::projection(layer, "w_in")?);
-        pointers.push(("scratch", w.scratch.buffer.ptr));
-        self.run(&self.program(layer, "attn_projection", cap), &pointers, &self.w8_scalars(layer, rows, cap))?;
+        if layer.compact() {
+            self.compact_attention_input(w, layer, rows)?;
+        } else {
+            let mut pointers = vec![("x", w.live(&w.x, self.cfg.hidden * 2))];
+            pointers.extend(Self::projection(layer, "w_in")?);
+            pointers.push(("scratch", w.scratch.buffer.ptr));
+            self.run(&self.program(layer, "attn_projection", cap), &pointers, &self.w8_scalars(layer, rows, cap))?;
+        }
         // The BF16 projection is the prefix of the same scratch allocation used by the fused producer.
         let mut post_pointers = vec![("proj", w.scratch.buffer.ptr), ("q_norm", layer.ptr("q_norm")?), ("k_norm", layer.ptr("k_norm")?),
             ("iq_norm", layer.ptr("iq_norm")?), ("ik_norm", layer.ptr("ik_norm")?),
@@ -5290,6 +5316,7 @@ impl<'a> Qwen4Engine<'a> {
                 bms.attention_seals(layer_idx, self.active_owner.get(), visit, false)?;
             }
         }
+        if layer.compact() { return self.compact_attention_output(w, layer, rows); }
         let mut pointers = vec![("attn", w.attn.buffer.ptr), ("gate", w.gate.buffer.ptr)];
         pointers.extend(Self::projection(layer, "w_o")?);
         pointers.extend([("out", w.live(&w.delta, self.cfg.hidden * 2)), ("scratch", w.scratch.buffer.ptr)]);
@@ -5357,6 +5384,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn shared(&self, w: &Workspace<'_>, layer: &Qwen4Layer<'_>, rows: Scalar) -> Result<()> {
+        if layer.compact() { return self.compact_shared(w, layer, rows); }
         self.run(FixedProgram::Shared.name(self.cfg.architecture), &[("x", w.live(&w.x, self.cfg.hidden * 2)), ("w_gate_up", layer.ptr("shared.w_gate_up")?),
             ("w_down", layer.ptr("shared.w_down")?), ("out", w.live(&w.shared, self.cfg.hidden * 2)), ("scratch", w.scratch.buffer.ptr)],
             &[rows])
@@ -6628,10 +6656,10 @@ mod prefill_unit_tests {
         // rank 1 omits it and drops back to `qwen4moe_hc_pre` (139,493,376 B), zero PLE inflation.
         for decode_rows in [64usize, 128] {
             let (r0_names, _) = workspace_scratch_programs(
-                Qwen4Architecture::Moe, true, decode_rows, GqaRowServingLayout::Fp8, r0_ple, false,
+                Qwen4Architecture::Moe, true, decode_rows, GqaRowServingLayout::Fp8, r0_ple, false, false,
             )?;
             let (r1_names, _) = workspace_scratch_programs(
-                Qwen4Architecture::Moe, true, decode_rows, GqaRowServingLayout::Fp8, r1_ple, false,
+                Qwen4Architecture::Moe, true, decode_rows, GqaRowServingLayout::Fp8, r1_ple, false, false,
             )?;
             assert!(r0_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
             assert!(!r1_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
@@ -6656,15 +6684,15 @@ mod prefill_unit_tests {
         // Prefill workspace: rank 1 omits `qwen4moe_ple_fp8`, `ple_rows`, and `local` PLE IDs;
         // MTP-only prefill also omits PLE and fails closed if handed `ple: Some(...)`.
         let (prefill_r1_names, _) = workspace_scratch_programs(
-            Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, r1_ple, false,
+            Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, r1_ple, false, false,
         )?;
         assert!(!prefill_r1_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
         let (mtp_names, _) = workspace_scratch_programs(
-            Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, None, true,
+            Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, None, true, false,
         )?;
         assert!(!mtp_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
         assert!(workspace_scratch_programs(
-            Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, engine_ple, true,
+            Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, engine_ple, true, false,
         ).is_err());
 
         let prefill_r0_req = qwen_step_workspace_requests(
@@ -6690,14 +6718,14 @@ mod prefill_unit_tests {
         // FlashNext non-PLE rank omits both `qwen4_ple_fp8` and `qwen4_ple_bf16` scratch.
         let (flash_r0_fp8, _) = workspace_scratch_programs(
             Qwen4Architecture::FlashNext, true, 64, GqaRowServingLayout::Fp8,
-            Some(WorkspacePle { fp8: true, row_bytes: 160 }), false,
+            Some(WorkspacePle { fp8: true, row_bytes: 160 }), false, false,
         )?;
         let (flash_r0_bf16, _) = workspace_scratch_programs(
             Qwen4Architecture::FlashNext, true, 64, GqaRowServingLayout::Fp8,
-            Some(WorkspacePle { fp8: false, row_bytes: 320 }), false,
+            Some(WorkspacePle { fp8: false, row_bytes: 320 }), false, false,
         )?;
         let (flash_r1_none, _) = workspace_scratch_programs(
-            Qwen4Architecture::FlashNext, true, 64, GqaRowServingLayout::Fp8, None, false,
+            Qwen4Architecture::FlashNext, true, 64, GqaRowServingLayout::Fp8, None, false, false,
         )?;
         let ple_names = |names: Vec<String>| names.into_iter().filter(|n| n.starts_with("qwen4_ple_")).collect::<Vec<_>>();
         assert_eq!(ple_names(flash_r0_fp8), ["qwen4_ple_fp8_decode"]);

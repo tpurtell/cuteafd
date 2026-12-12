@@ -107,9 +107,15 @@ Native MTP does not run with EXL3 experts yet: use the default external
 DFlash2 drafter or `SPECULATOR=off`. `k8-compact` and `k6-compact` store the
 whole core keep-list (`lm_head`; GDN `in_proj_qkv`/`in_proj_z`/`out_proj`;
 attention `q`/`k`/`v`/`index_qk`/`o_proj`; shared-expert `gate`/`up`/`down_proj`)
-as K8 or K6 trellis in the experts' codebook. `cuteafd plan` checks their
-headers, but they are refused at startup until the engine runs trellis cores
-(milestone 2).
+as K8 or K6 trellis in the experts' codebook. Both views serve on 1 and 2 RTX
+with whole-layer attention (milestone 2, unmeasured): the shared dense trellis
+programs run the keep-list between the program kit's compact-core stage programs
+(`qwen4moe_gdn_projected_m{64,128,4096}`, `qwen4moe_attn_pack`,
+`qwen4moe_attn_gate`, `qwen4moe_shared_act`, `qwen4moe_shared_gate`), and a kit
+without them refuses the view by name. `FITQ_PREFILL=int8` also runs FITQ core
+projections through their A8 prefill programs. The b|a projection and the
+shared-expert gate stay BF16. Compact views run exact-row decode graphs only; no
+Sparks and no native MTP. `fp8-compact` is refused.
 
 ## Changelog
 

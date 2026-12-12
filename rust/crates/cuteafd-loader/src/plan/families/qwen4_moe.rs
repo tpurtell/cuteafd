@@ -122,6 +122,11 @@ impl Family for Qwen4Moe {
     }
 
     fn classify(&self, _spec: &ModelSpec, name: &str) -> Option<TensorRole> {
+        // A compact view stores the head as one trellis module (`lm_head.{trellis, suh, svh,
+        // mcg|mul1|fitq}`), not `lm_head.weight`; `accepts` checks its storage.
+        if name.starts_with("lm_head.") {
+            return Some(TensorRole::new(Component::LmHead));
+        }
         classify(name)
     }
 

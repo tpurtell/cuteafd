@@ -75,6 +75,14 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
         ("gdn_commit", None | Some(128)) => ("state conv_state replay tables", b"iii", cap.unwrap_or(64)),
         ("gdn", Some(rows @ (64 | 128))) => ("x w_in conv_w a_log dt_bias norm_w w_out conv_state state slots seq_first out replay scratch", b"ii", rows),
         ("gdn", Some(4096)) => ("x w_in conv_w a_log dt_bias norm_w w_out conv_state state slots seq_first out scratch", b"i", 4096),
+        // MC compact core (#610): GDN over trellis-projected qkv | z rows, and the row stages
+        // between the trellis projections.
+        ("gdn_projected", Some(rows @ (64 | 128))) => ("x qkv z w_ba conv_w a_log dt_bias norm_w conv_state state slots seq_first out replay scratch", b"ii", rows),
+        ("gdn_projected", Some(4096)) => ("x qkv z w_ba conv_w a_log dt_bias norm_w conv_state state slots seq_first out scratch", b"i", 4096),
+        ("attn_pack", None) => ("q k v index_qk proj", b"i", 4096),
+        ("attn_gate", None) => ("attn gate out", b"i", 4096),
+        ("shared_act", None) => ("x gate up w_gate hidden logit scratch", b"i", 4096),
+        ("shared_gate", None) => ("logit down out", b"i", 4096),
         ("attn_projection", Some(rows)) => ("x w_in scratch", b"i", rows),
         ("attn_o", Some(rows)) => ("attn gate w_o out scratch", b"i", rows),
         ("attn_post", None) if is_rotated_i4mr => (
@@ -172,6 +180,72 @@ mod tests {
         }
         assert_eq!(union, specs.keys().map(String::as_str).collect());
         assert_eq!(union.len(), 49);
+        Ok(())
+    }
+
+    /// The MC compact-core stage programs (#610) in SparkInfer's ABI: the GDN layer over
+    /// projected rows keeps the fused layer's state, replay record and scratch at each capacity.
+    fn compact_exports(cfg: &Qwen4Config, specs: &BTreeMap<String, ProgramSpec>) -> BTreeMap<String, ProgramSpec> {
+        let mut out = BTreeMap::new();
+        for cap in [64, 128, 4096] {
+            let fused = &specs[&format!("qwen4moe_gdn_m{cap}")];
+            let mut geometry = fused.geometry.clone();
+            let object = geometry.as_object_mut().unwrap();
+            object.remove("fp8_weights");
+            object.remove("chunked_min_rows");
+            object.insert("projected_inputs".into(), true.into());
+            let mut pointers = "x qkv z w_ba conv_w a_log dt_bias norm_w conv_state state slots seq_first out"
+                .split(' ').map(str::to_owned).collect::<Vec<_>>();
+            if cap <= 128 { pointers.push("replay".into()); }
+            pointers.push("scratch".into());
+            let name = format!("qwen4moe_gdn_projected_m{cap}");
+            out.insert(name.clone(), ProgramSpec { name, pointers, scalar_kinds: fused.scalar_kinds.clone(),
+                capacity_rows: cap, geometry, scratch: fused.scratch.clone() });
+        }
+        let (attention, kv) = (cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim);
+        for (op, pointers, geometry, scratch) in [
+            ("attn_pack", "q k v index_qk proj", serde_json::json!({"widths": [2 * attention, kv, kv,
+                (cfg.index_heads + 1) * cfg.index_head_dim], "in_width": cfg.attn_in_width()}), None),
+            ("attn_gate", "attn gate out", serde_json::json!({"width": attention}), None),
+            ("shared_act", "x gate up w_gate hidden logit scratch",
+                serde_json::json!({"hidden": cfg.hidden, "inter": cfg.shared_intermediate}),
+                Some(4096 * 2 * cfg.shared_intermediate as u64 * 2)),
+            ("shared_gate", "logit down out", serde_json::json!({"hidden": cfg.hidden}), None),
+        ] {
+            let name = format!("qwen4moe_{op}");
+            out.insert(name.clone(), ProgramSpec { name, pointers: pointers.split(' ').map(str::to_owned).collect(),
+                scalar_kinds: b"i".to_vec(), capacity_rows: 4096, geometry,
+                scratch: scratch.map(|bytes| ("scratch".to_owned(), bytes)).into_iter().collect() });
+        }
+        out
+    }
+
+    #[test]
+    fn compact_core_stages_bind_beside_every_record_and_refuse_abi_drift() -> Result<()> {
+        let cfg = config()?;
+        let mut specs = exported()?;
+        let compact = compact_exports(&cfg, &specs);
+        assert_eq!(compact.len(), 7);
+        specs.extend(compact.clone());
+        for &layout in GqaRowServingLayout::ALL {
+            bind(&cfg, layout, &specs)?;
+            let selected_names = specs.keys().filter(|name| selected(cfg.architecture, name, layout))
+                .map(String::as_str).collect::<BTreeSet<_>>();
+            assert!(compact.keys().all(|name| selected_names.contains(name.as_str())));
+            packed_inventory(cfg.architecture, selected_names.iter().copied())?;
+        }
+        let drift: [(&str, fn(&mut ProgramSpec)); 5] = [
+            ("qwen4moe_gdn_projected_m64", |spec| spec.pointers.swap(1, 2)),
+            ("qwen4moe_gdn_projected_m4096", |spec| spec.geometry["projected_inputs"] = false.into()),
+            ("qwen4moe_attn_pack", |spec| spec.geometry["in_width"] = 13952.into()),
+            ("qwen4moe_shared_act", |spec| { spec.scratch.clear(); }),
+            ("qwen4moe_shared_gate", |spec| spec.capacity_rows = 64),
+        ];
+        for (name, break_abi) in drift {
+            let mut broken = specs.clone();
+            break_abi(broken.get_mut(name).unwrap());
+            assert!(bind(&cfg, GqaRowServingLayout::Fp8, &broken).is_err(), "{name}");
+        }
         Ok(())
     }
 

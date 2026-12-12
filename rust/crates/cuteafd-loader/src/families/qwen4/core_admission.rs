@@ -1,0 +1,263 @@
+//! Exact owners of a Qwen4 MoE MC compact core (`k8-compact`, `k6-compact`, #610) beside the
+//! step workspaces: per coordinator rank, the dense trellis projection scratch and the named
+//! BF16 stage planes of its decode and prefill slots, and on rank 0 the trellis LM head's
+//! scratch for the target (and, with an external drafter, the drafter's own). Every layer is
+//! placed whole, so every keep-list projection is one whole (side 1) trellis on its layer's
+//! owner. The runtime allocates exactly these extents and checks them against what it binds.
+use super::Qwen4Config;
+use crate::formats::{
+    dense_trellis::TrellisSide,
+    exl3_storage::Exl3Codebook,
+    trellis_core::{CoreProjection, CoreWeightLayout, ProjectionScratchLayout},
+};
+use anyhow::{ensure, Context, Result};
+use std::collections::{BTreeMap, BTreeSet};
+
+const LAYERS: &str = "model.language_model.layers.";
+
+/// The target layer a keep-list stem belongs to (`None` for `lm_head`).
+pub fn stem_layer(stem: &str) -> Option<usize> {
+    stem.strip_prefix(LAYERS)?.split_once('.')?.0.parse().ok()
+}
+
+/// The compact core's stage programs (row-generic stages at 4096 rows; the GDN layer over
+/// projected rows at each step capacity the engine launches).
+pub fn stage_program_names(decode_rows: usize) -> Vec<String> {
+    let mut names = vec!["qwen4moe_attn_pack".to_owned(), "qwen4moe_attn_gate".into(),
+        "qwen4moe_shared_act".into(), "qwen4moe_shared_gate".into(), "qwen4moe_gdn_projected_m4096".into(),
+        format!("qwen4moe_gdn_projected_m{}", super::decode_capacity(decode_rows))];
+    names.sort();
+    names
+}
+
+/// The BF16 row planes between a compact layer's trellis projections and its stages: the GDN
+/// `qkv` (the attention `q` reuses it), `z`, the attention `k`/`v`/`index_qk`, the
+/// out-projection input `values` (gated-norm GDN rows, gated attention rows), the shared
+/// expert's `gate`/`up`/`hidden`/`down` rows and its BF16 gate `logit` per row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreStageLayout {
+    pub rows: usize,
+    pub extents: BTreeMap<&'static str, usize>,
+}
+
+impl CoreStageLayout {
+    pub fn new(cfg: &Qwen4Config, rows: usize) -> Result<Self> {
+        ensure!((1..=4096).contains(&rows), "Qwen4 MoE compact stage rows {rows}");
+        let bf16 = |width: usize| rows.checked_mul(width).and_then(|n| n.checked_mul(2))
+            .context("Qwen4 MoE compact stage overflow");
+        let width = |a: usize, b: usize| a.checked_mul(b).context("Qwen4 MoE compact stage width overflow");
+        let attention = width(cfg.heads, cfg.head_dim)?;
+        let kv = width(cfg.kv_heads, cfg.head_dim)?;
+        let index_qk = width(cfg.index_heads.checked_add(1).context("Qwen4 MoE index heads overflow")?,
+            cfg.index_head_dim)?;
+        let shared = cfg.shared_intermediate;
+        // The GDN widths from their own fields, checked (the shared helpers multiply unchecked).
+        let gdn = cfg.gdn_geometry();
+        let gdn_value = width(gdn.value_heads, gdn.value_dim)?;
+        let gdn_conv = width(2, width(gdn.key_heads, gdn.key_dim)?)?.checked_add(gdn_value)
+            .context("Qwen4 MoE compact stage width overflow")?;
+        Ok(Self { rows, extents: BTreeMap::from([
+            ("qkv", bf16(gdn_conv.max(width(2, attention)?))?),
+            ("z", bf16(gdn_value)?),
+            ("k", bf16(kv)?),
+            ("v", bf16(kv)?),
+            ("index_qk", bf16(index_qk)?),
+            ("values", bf16(gdn_value.max(attention))?),
+            ("gate", bf16(shared)?),
+            ("up", bf16(shared)?),
+            ("hidden", bf16(shared)?),
+            ("down", bf16(cfg.hidden)?),
+            ("logit", bf16(1)?),
+        ]) })
+    }
+
+    pub fn bytes(&self) -> Result<usize> {
+        self.extents.values().try_fold(0usize, |sum, &bytes| sum.checked_add(bytes))
+            .context("Qwen4 MoE compact stage sum overflow")
+    }
+}
+
+/// One coordinator rank's compact owners: its whole trellis projections, and the decode
+/// (`[0]`) and prefill (`[1]`) slots' stage planes and projection scratch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreRankLayout {
+    pub body: Vec<CoreWeightLayout>,
+    pub stages: [CoreStageLayout; 2],
+    pub projections: [ProjectionScratchLayout; 2],
+    /// The trellis LM head's target scratch (rank 0 only), at the decode width.
+    pub target_head: Option<ProjectionScratchLayout>,
+}
+
+impl CoreRankLayout {
+    /// Every independent device request of this rank, by name: each slot's projection
+    /// storage owners and stage planes, then the target head's storage owners.
+    pub fn requests(&self) -> Result<Vec<(String, u64)>> {
+        let mut out = Vec::new();
+        for (phase, (stages, projection)) in ["decode", "prefill"].into_iter()
+            .zip(self.stages.iter().zip(&self.projections)) {
+            for (owner, bytes) in projection.storage()?.owners {
+                out.push((format!("{phase}.projection.{}", owner.replace(' ', "-")), bytes as u64));
+            }
+            for (&stage, &bytes) in &stages.extents {
+                out.push((format!("{phase}.stage.{stage}"), bytes as u64));
+            }
+        }
+        if let Some(head) = &self.target_head {
+            for (owner, bytes) in head.storage()?.owners {
+                out.push((format!("target-head.{}", owner.replace(' ', "-")), bytes as u64));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The compact core's owners on every coordinator rank and the dense trellis programs
+/// (with any FITQ A8 prefill bundles) they bind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreCharges {
+    pub ranks: Vec<CoreRankLayout>,
+    /// The trellis head's scratch for an external drafter (rank 0), at its block rows.
+    pub draft_head: Option<ProjectionScratchLayout>,
+    pub head: Option<CoreWeightLayout>,
+    pub programs: Vec<String>,
+}
+
+impl CoreCharges {
+    /// `core` is the compact view's keep-list (`super::core::compact_projections`), `owners`
+    /// the whole-layer owner of each loaded target layer. Decode slots hold `decode_rows`,
+    /// prefill slots `prefill_rows`; `draft_rows` is the external drafter's head capacity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_package(cfg: &Qwen4Config, core: &BTreeMap<String, CoreProjection>, owners: &[usize],
+        ranks: usize, decode_rows: usize, prefill_rows: usize, draft_rows: Option<usize>,
+        fitq_prefill: crate::plan::fitq_prefill::Policy, manifest: &serde_json::Value) -> Result<Self> {
+        ensure!(matches!(ranks, 1 | 2) && !owners.is_empty() && owners.len() <= cfg.layers
+            && owners.iter().all(|&rank| rank < ranks) && (0..ranks).all(|rank| owners.contains(&rank))
+            && (1..=128).contains(&decode_rows) && (1..=4096).contains(&prefill_rows),
+            "Qwen4 MoE compact core admission geometry");
+        let mut bodies = vec![Vec::new(); ranks];
+        let mut head = None;
+        for (stem, projection) in core {
+            match stem_layer(stem) {
+                Some(layer) if layer < owners.len() => bodies[owners[layer]]
+                    .push(CoreWeightLayout::new(projection, TrellisSide::Output, 0, 1)?),
+                Some(_) => {}
+                None => {
+                    ensure!(stem == "lm_head", "{stem}: not a Qwen4 MoE keep-list projection");
+                    head = Some(CoreWeightLayout::new(projection, TrellisSide::Output, 0, 1)?);
+                }
+            }
+        }
+        ensure!(bodies.iter().all(|body| !body.is_empty()), "every Qwen4 MoE coordinator owns a compact layer");
+        let body_rows = prefill_rows.max(decode_rows);
+        // The target head runs prefill logits in spans of `head_rows` (compact_logits): a prefill-wide
+        // head would charge 4096 F32 vocabulary rows (~4 GB) of scratch for rows that never need it.
+        let head_rows = decode_rows.max(draft_rows.unwrap_or(1));
+        let mut programs = BTreeSet::new();
+        let mut fused = BTreeSet::new();
+        let mut a8 = BTreeMap::new();
+        for (weight, is_head) in bodies.iter().flatten().map(|w| (w, false)).chain(head.iter().map(|w| (w, true))) {
+            let book = weight.codebook.native_name(weight.bits);
+            let [n, k] = weight.shape;
+            let resolved = cuteafd_ffi::dense_trellis::validate_package_geometry_bits(manifest, k, n, 1,
+                weight.bits, book, if is_head { head_rows } else { body_rows },
+                if is_head { cuteafd_ffi::dense_trellis::TrellisDType::F32 }
+                else { cuteafd_ffi::dense_trellis::TrellisDType::Bf16 })
+                .with_context(|| format!("{}: no installed dense trellis program ({book} K{k} N{n})", weight.stem))?;
+            if resolved.len() == 4 { fused.insert((k, n, weight.bits, book, is_head)); }
+            programs.extend(resolved);
+            // FITQ A8 prefill: a separate bundle, never part of the exact chain (the head never runs A8).
+            if fitq_prefill.dense() && !is_head && weight.codebook == Exl3Codebook::Fitq {
+                let bundle = cuteafd_ffi::dense_trellis::validate_package_a8(manifest, k, n, 1, weight.bits, book,
+                    body_rows)?.with_context(|| format!("FITQ_PREFILL=int8: the package has no FITQ A8 prefill \
+                        program for {} ({book} K{k} N{n}); use placement inputs exported with the A8 ABI or set \
+                        FITQ_PREFILL=exact", weight.stem))?;
+                a8.insert((k, n, weight.bits, book), bundle.scratch);
+                programs.insert(bundle.program);
+            }
+        }
+        let has_fused = |w: &CoreWeightLayout, is_head: bool|
+            fused.contains(&(w.shape[1], w.shape[0], w.bits, w.codebook.native_name(w.bits), is_head));
+        let projection = |body: &[CoreWeightLayout], rows: usize, prefill: bool| -> Result<ProjectionScratchLayout> {
+            let mut result: Option<ProjectionScratchLayout> = None;
+            for w in body {
+                let book = w.codebook.native_name(w.bits);
+                // The A8 scratch serves prefill only; where the A8 program replaces the exact
+                // core, prefill never runs that core.
+                let layout = match a8.get(&(w.shape[1], w.shape[0], w.bits, book)).filter(|_| prefill) {
+                    Some(&bytes) => ProjectionScratchLayout::new_with_fused(w.shape[1], w.shape[0], rows,
+                        has_fused(w, false))?.with_a8(bytes)?,
+                    None => ProjectionScratchLayout::for_exact_core(w.shape[1], w.shape[0], rows,
+                        has_fused(w, false), book, w.bits)?,
+                };
+                match &mut result { Some(result) => result.merge(&layout)?, None => result = Some(layout) }
+            }
+            result.context("Qwen4 MoE compact rank without projections")
+        };
+        // The head's exact core at its capacity (FITQ splits every row at K > 1024).
+        let head_scratch = |rows: usize| head.as_ref()
+            .map(|h| ProjectionScratchLayout::for_exact_core(h.shape[1], h.shape[0], rows, has_fused(h, true),
+                h.codebook.native_name(h.bits), h.bits))
+            .transpose();
+        let ranks = bodies.into_iter().enumerate().map(|(rank, body)| -> Result<CoreRankLayout> {
+            Ok(CoreRankLayout {
+                stages: [CoreStageLayout::new(cfg, decode_rows)?, CoreStageLayout::new(cfg, prefill_rows)?],
+                projections: [projection(&body, decode_rows, false)?, projection(&body, prefill_rows, true)?],
+                target_head: if rank == 0 { head_scratch(decode_rows)? } else { None },
+                body,
+            })
+        }).collect::<Result<Vec<_>>>()?;
+        let draft_head = draft_rows.map(head_scratch).transpose()?.flatten();
+        Ok(Self { ranks, draft_head, head, programs: programs.into_iter().collect() })
+    }
+
+    /// The external drafter's head scratch requests, by name (rank 0).
+    pub fn draft_requests(&self) -> Result<Vec<(String, u64)>> {
+        let Some(head) = &self.draft_head else { return Ok(Vec::new()) };
+        Ok(head.storage()?.owners.into_iter()
+            .map(|(owner, bytes)| (format!("draft-head.{}", owner.replace(' ', "-")), bytes as u64)).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> Result<Qwen4Config> {
+        let config = serde_json::from_str(include_str!("../../../tests/fixtures/qwen4_moe_text_config.json"))?;
+        Ok(Qwen4Config::from_moe_hf(&config)?)
+    }
+
+    #[test]
+    fn stages_cover_every_projection_and_stage_operand() -> Result<()> {
+        let cfg = cfg()?;
+        let stage = CoreStageLayout::new(&cfg, 64)?;
+        let row = |name: &str| stage.extents[name] / 64 / 2;
+        assert_eq!(row("qkv"), cfg.gdn_conv_width().max(2 * cfg.heads * cfg.head_dim));
+        assert_eq!(row("z"), cfg.gdn_value_width());
+        assert_eq!(row("values"), cfg.gdn_value_width().max(cfg.heads * cfg.head_dim));
+        assert_eq!(row("index_qk"), (cfg.index_heads + 1) * cfg.index_head_dim);
+        assert_eq!((row("gate"), row("down"), row("logit")), (cfg.shared_intermediate, cfg.hidden, 1));
+        assert_eq!(stage.bytes()?, stage.extents.values().sum::<usize>());
+        assert!(CoreStageLayout::new(&cfg, 0).is_err() && CoreStageLayout::new(&cfg, 4097).is_err());
+        // Unbounded config dimensions are refused as an error, never a wrapped or panicking extent.
+        for oversized in [Qwen4Config { heads: usize::MAX, ..cfg.clone() },
+            Qwen4Config { kv_heads: usize::MAX / 2, ..cfg.clone() },
+            Qwen4Config { index_heads: usize::MAX, ..cfg.clone() },
+            Qwen4Config { shared_intermediate: usize::MAX / 2, ..cfg.clone() },
+            Qwen4Config { gdn_value_heads: usize::MAX, ..cfg.clone() },
+            Qwen4Config { gdn_key_heads: usize::MAX / 2, ..cfg.clone() }] {
+            assert!(CoreStageLayout::new(&oversized, 64).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stems_name_their_layer_and_stage_programs_follow_the_decode_capacity() {
+        assert_eq!(stem_layer("model.language_model.layers.17.linear_attn.in_proj_qkv"), Some(17));
+        assert_eq!(stem_layer("lm_head"), None);
+        let names = stage_program_names(64);
+        assert!(names.contains(&"qwen4moe_gdn_projected_m64".to_owned())
+            && names.contains(&"qwen4moe_gdn_projected_m4096".to_owned()) && names.len() == 6);
+        assert!(stage_program_names(128).contains(&"qwen4moe_gdn_projected_m128".to_owned()));
+    }
+}

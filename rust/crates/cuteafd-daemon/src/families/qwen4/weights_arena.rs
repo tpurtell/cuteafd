@@ -173,6 +173,11 @@ impl Qwen4Weights<'_> {
             for (name, owner) in &part.operands {
                 owner.inventory(&mut inventory, &format!("layers.{layer}.{name}"))?;
             }
+            for (name, weights) in &part.core {
+                for (member, owner) in [("trellis", &weights.payload), ("suh", &weights.suh), ("svh", &weights.svh)] {
+                    owner.inventory(&mut inventory, &format!("layers.{layer}.{name}.{member}"))?;
+                }
+            }
         }
         for (index, owner) in self.mixer.iter().enumerate() { owner.inventory(&mut inventory, &format!("mixer.{index}"))?; }
         for (index, owner) in self.head.allocations().iter().enumerate() {
