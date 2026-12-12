@@ -286,7 +286,7 @@ impl<'a> Qwen4Engine<'a> {
             // fp8-compact: the slot's phase picks the bound program (decode GEMV or prefill stage).
             (SplitWeights::Fp8 { values, scales, shape: [n, k] }, Backend::Fp8(programs)) => {
                 let (n, k) = (*n, *k);
-                let program = &programs[usize::from(!w.decode)];
+                let program = fp8_phase_program(programs, w.decode);
                 let scratch = *slot.projection.buffers.get("fp8").context("fp8-compact projection scratch")?;
                 // SAFETY: `input` holds `rows` BF16 rows of K, `output` `rows` BF16 rows of N, both
                 // device planes of this rank's step; the weights and the slot scratch outlive the step.
@@ -389,13 +389,10 @@ impl<'a> Qwen4Engine<'a> {
         // The target head's own scratch is admitted for `head_rows` (the decode width; not prefill:
         // one F32 vocabulary row is ~1 MB), separate from the drafter's head scratch; the program
         // is validated for the widest of the two. Any row count runs as spans of at most that many.
-        for span in compact_head_spans(rows, core.head_rows)? {
-            let (first, n) = (span.start, span.len());
-            let input = self.buffer(x.cast::<u8>().wrapping_add(first * h * 2).cast(), n * h * 2);
-            let output = Self::region(&w.logits, (w.logit_offset.get() + first) * vocab * 4, n * vocab * 4);
-            self.split_head_launch(input, output, n, self.execution_stream())?;
-        }
-        Ok(())
+        let output = Self::region(&w.logits, w.logit_offset.get() * vocab * 4, rows * vocab * 4);
+        head_spans_into(x.cast(), output.ptr.cast(), rows, core.head_rows, h, vocab, |input, logits, n|
+            self.split_head_launch(self.buffer(input, n * h * 2), self.buffer(logits, n * vocab * 4), n,
+                self.execution_stream()))
     }
 
     /// One target head launch of at most `head_rows` rows through its admitted scratch.
@@ -436,19 +433,33 @@ impl<'a> Qwen4Engine<'a> {
                 let scratch = draft.as_ref().context("Qwen4 MoE block-FP8 draft head scratch not admitted")?;
                 let (h, vocab, device) = (self.cfg.hidden, self.cfg.vocab_size, *device);
                 Ok(crate::shared::speculation::dflash::TargetHead::Launch(Box::new(move |input, logits, rows, stream| {
-                    for span in compact_head_spans(rows, core.head_rows)? {
-                        let (first, n) = (span.start, span.len());
-                        let buffer = |ptr: *mut c_void, bytes| Buffer { ptr, bytes, device_id: device.id, flags: 0 };
-                        self.fp8_head_launch(programs, scratch, device, [values, scales],
-                            buffer(input.cast::<u8>().wrapping_add(first * h * 2).cast_mut().cast(), n * h * 2),
-                            buffer(logits.wrapping_add(first * vocab).cast(), n * vocab * 4), n, stream)?;
-                    }
-                    Ok(())
+                    let buffer = |ptr: *mut c_void, bytes| Buffer { ptr, bytes, device_id: device.id, flags: 0 };
+                    head_spans_into(input.cast(), logits.cast(), rows, core.head_rows, h, vocab, |input, logits, n|
+                        self.fp8_head_launch(programs, scratch, device, [values, scales], buffer(input, n * h * 2),
+                            buffer(logits, n * vocab * 4), n, stream))
                 })))
             }
             _ => anyhow::bail!("Qwen4 MoE head is not a split view's head"),
         }
     }
+}
+
+/// fp8-compact's projection for a step: the decode slot's GEMV stage for decode and verify (so a
+/// verify row is bitwise the decode row), the prefill slot's stage for prefill; never the row count.
+fn fp8_phase_program<T>(programs: &[T; 2], decode: bool) -> &T {
+    &programs[usize::from(!decode)]
+}
+
+/// One head launch per span of at most `head_rows` rows, in row order: the span's BF16 inputs
+/// (`hidden` wide) from `input` and its F32 vocabulary rows into `output`, both at the span's
+/// first row. Target logits and the drafter's blocks both walk their rows through this.
+fn head_spans_into(input: *const u8, output: *mut u8, rows: usize, head_rows: usize, hidden: usize, vocab: usize,
+    mut launch: impl FnMut(*mut c_void, *mut c_void, usize) -> Result<()>) -> Result<()> {
+    for span in compact_head_spans(rows, head_rows)? {
+        launch(input.wrapping_add(span.start * hidden * 2).cast_mut().cast(),
+            output.wrapping_add(span.start * vocab * 4).cast(), span.len())?;
+    }
+    Ok(())
 }
 
 /// Contiguous spans covering `rows` logits rows, none wider than the admitted head capacity.
@@ -472,27 +483,75 @@ mod tests {
         assert!(super::compact_head_spans(4, 0).is_err(), "a zero-row head capacity is refused");
         let source = include_str!("engine_compact.rs");
         let logits = source.split("fn compact_logits(").nth(1).unwrap().split("fn compact_draft_head(").next().unwrap();
-        assert!(logits.contains("compact_head_spans(rows, core.head_rows)"),
+        assert!(logits.contains("head_spans_into(x.cast(), output.ptr.cast(), rows, core.head_rows,"),
             "trellis logits launch only spans bounded by the admitted head rows");
     }
 
+    /// A stand-in head kernel over host memory: F32 logit `j` of a row is a function of that
+    /// row's own BF16 inputs, so a span written to the wrong rows or read from the wrong inputs shows.
+    fn host_head(hidden: usize, vocab: usize, head_rows: usize, launches: &mut Vec<usize>)
+        -> impl FnMut(*mut std::ffi::c_void, *mut std::ffi::c_void, usize) -> anyhow::Result<()> + '_ {
+        move |input, output, n| {
+            assert!((1..=head_rows).contains(&n), "a launch never exceeds the head rows");
+            launches.push(n);
+            // SAFETY: the caller passes `n` rows of `hidden` BF16 inputs and `vocab` F32 outputs.
+            let (x, y) = unsafe { (std::slice::from_raw_parts(input.cast::<u16>(), n * hidden),
+                std::slice::from_raw_parts_mut(output.cast::<f32>(), n * vocab)) };
+            for row in 0..n {
+                for j in 0..vocab { y[row * vocab + j] = f32::from(x[row * hidden + j % hidden]) * 1000.0 + j as f32; }
+            }
+            Ok(())
+        }
+    }
+
     #[test]
-    fn fp8_compact_routes_by_phase_and_spans_its_head() {
-        // fp8-compact (#613): the decode slot binds the GEMV stage of the decode width and the
-        // prefill slot its own stage; the projection picks by phase, never by the row count.
-        let source = include_str!("engine_compact.rs");
-        let linear = source.split("fn compact_linear(").nth(1).unwrap().split("fn compact_gdn(").next().unwrap();
-        assert!(linear.contains("&programs[usize::from(!w.decode)]"), "the FP8 program is chosen by the phase");
-        assert!(!linear.contains("rows <") && !linear.contains("rows >"), "the route never reads the row count");
-        let rank = source.split("fn fp8_rank(").nth(1).unwrap().split("fn compact_slot_alloc(").next().unwrap();
-        assert!(rank.contains("load_decode_base_only(programs, &shapes, self.decode_rows")
-            && rank.contains("load_base_only(programs, &shapes, self.prefill_rows")
-            && rank.contains("== admitted.projections[index]"));
-        // The block-FP8 head: target logits and drafter blocks both run spans of the head rows.
-        let head = source.split("fn compact_draft_head(").nth(1).unwrap();
-        assert!(head.contains("compact_head_spans(rows, core.head_rows)"));
-        let launch = source.split("fn fp8_head_launch(").nth(1).unwrap().split("fn compact_draft_head(").next().unwrap();
-        assert!(launch.contains("(1..=core.head_rows).contains(&rows)"));
+    fn split_head_spans_write_each_row_in_order_at_its_own_offset() -> anyhow::Result<()> {
+        // Target logits (at a logits offset) and DFlash2 drafter blocks run the same span walk:
+        // full head-row spans plus a short tail, every output row from its own input row.
+        let (hidden, vocab, head_rows) = (8, 24, 4);
+        for (rows, offset) in [(2 * head_rows + 3, 3usize), (head_rows, 0), (1, 5), (3 * head_rows, 1)] {
+            let input = (0..rows * hidden).map(|i| (i / hidden * 7 + i % hidden + 1) as u16).collect::<Vec<_>>();
+            let mut logits = vec![f32::NAN; (offset + rows + 2) * vocab];
+            let mut launches = Vec::new();
+            super::head_spans_into(input.as_ptr().cast(), logits[offset * vocab..].as_mut_ptr().cast(), rows,
+                head_rows, hidden, vocab, host_head(hidden, vocab, head_rows, &mut launches))?;
+            let mut expected = vec![head_rows; rows / head_rows];
+            if rows % head_rows != 0 { expected.push(rows % head_rows); }
+            assert_eq!(launches, expected, "{rows} rows: full spans then the tail");
+            for (row, values) in logits.chunks(vocab).enumerate() {
+                if row < offset || row >= offset + rows {
+                    assert!(values.iter().all(|v| v.is_nan()), "{rows} rows: row {row} outside the target is untouched");
+                    continue;
+                }
+                let source = row - offset;
+                for (j, v) in values.iter().enumerate() {
+                    assert_eq!(*v, f32::from(input[source * hidden + j % hidden]) * 1000.0 + j as f32,
+                        "{rows} rows: logits row {source} logit {j}");
+                }
+            }
+        }
+        assert!(super::head_spans_into(std::ptr::null(), std::ptr::null_mut(), 4, 0, 8, 24, |_, _, _| Ok(())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fp8_compact_decode_and_verify_rows_take_one_program() {
+        // The decode slot's GEMV stage and the prefill slot's stage round differently (a stand-in
+        // for their different reductions). Decode of one row and a verify block of many rows take
+        // the decode stage, so the shared row's output is identical; prefill takes its own stage.
+        let decode_stage = |x: f32| (x * 3.0).floor();
+        let prefill_stage = |x: f32| (x * 3.0).ceil();
+        let programs: [&dyn Fn(f32) -> f32; 2] = [&decode_stage, &prefill_stage];
+        let run = |decode: bool, rows: &[f32]| rows.iter().map(|&x| super::fp8_phase_program(&programs, decode)(x))
+            .collect::<Vec<_>>();
+        let row = 0.4_f32;
+        let decoded = run(true, &[row]);
+        let verified = run(true, &[row, 0.1, 0.7, 0.2, 0.9, 0.3, 0.5, 0.8]);
+        assert_eq!(decoded[0].to_bits(), verified[0].to_bits(), "verify reproduces the decode row bitwise");
+        assert_ne!(run(false, &[row])[0], decoded[0], "prefill binds the other stage");
+        // The row count never changes the route: one row and 4096 rows in each phase agree.
+        assert_eq!(run(false, &vec![row; 4096])[4095], run(false, &[row])[0]);
+        assert_eq!(run(true, &vec![row; 128])[127], decoded[0]);
     }
 
     #[test]

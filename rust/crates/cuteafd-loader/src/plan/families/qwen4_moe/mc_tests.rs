@@ -497,7 +497,7 @@ fn mc_fp8_compact_classifier_accepts_the_bf16_keep_list_only() -> anyhow::Result
 #[test]
 fn mc_fp8_compact_layouts_price_the_block_fp8_core_on_one_and_two_rtx() -> anyhow::Result<()> {
     use crate::families::qwen4::core_admission::{CoreCharges, CoreWeight, SplitCore};
-    use crate::placement::families::qwen4::moe_plan::{tests::build_union_program_kit_with, Model};
+    use crate::placement::families::qwen4::moe_plan::{tests::build_union_program_kit_with, CompactCore, Model};
     use crate::plan::{layout::LayoutOptions, MediaMode};
     use cuteafd_core::memory_layout::Category;
     let options = |rtx: usize, manifest: &std::path::Path| {
@@ -536,10 +536,31 @@ fn mc_fp8_compact_layouts_price_the_block_fp8_core_on_one_and_two_rtx() -> anyho
         let (manifest, _) = build_union_program_kit_with(kit.path(), false, Some(&programs))?;
         testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook);
         let installed: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+        let kit_handle = super::placement::program_kit(Some(&manifest)).expect("installed kit");
+        let (expert, core) = kit_handle.open(false)?;
         for rtx in [1usize, 2] {
-            let report = input.plan(&options(rtx, &manifest))?;
+            let opts = options(rtx, &manifest);
+            let report = input.plan(&opts)?;
             assert!(report.fits && report.native_serving_admitted, "{codebook} {rtx} RTX: {:?}", report.hints);
             let layout = report.memory_layout.as_ref().unwrap();
+            // Each rank's loaded-code forecast counts the native FP8 projections it loads beside
+            // the selected stage programs (the daemon's pending code adds the same names).
+            let shape = super::placement::build_shape(model.geometry(), opts.layout.as_ref().unwrap(), 0, 2048, 1);
+            let compact = CompactCore::read(&model, &kit_handle.manifest()?, crate::plan::fitq_prefill::Policy::Exact,
+                None)?.expect("fp8-compact split core");
+            let names = compact.programs(model.geometry(), &shape)?;
+            assert_eq!((compact.program_family(), names.len()), ("native_attention", 13));
+            for (rank, device) in layout.devices.iter().take(rtx).enumerate() {
+                let bare = super::placement::rank_programs(&model, &shape, &expert, &core, rank, None, None)?;
+                let set = super::placement::rank_programs(&model, &shape, &expert, &core, rank, None, Some(&compact))?;
+                assert!(names.iter().all(|name| set.names.contains(name)) && set.families.iter().any(|f| f == "native_attention"));
+                assert_eq!(set.names.len(), bare.names.len() + names.len());
+                assert!(set.module_bytes() > bare.module_bytes(), "{codebook} {rtx} RTX rank {rank}: the projections change the forecast");
+                let pending = device.items.iter()
+                    .filter(|item| item.group == format!("qwen4moe.rtx{rank}.pending-code (selected module forecast)"))
+                    .map(|item| item.bytes).collect::<Vec<_>>();
+                assert_eq!(pending, [set.module_bytes()], "{codebook} {rtx} RTX rank {rank}");
+            }
             let owners = if rtx == 1 { vec![0; 40] } else { (0..40).map(|layer| usize::from(layer >= 20)).collect() };
             let charges = CoreCharges::from_package(model.geometry(), SplitCore::Fp8(fp8), &owners, rtx, 64, 2048,
                 None, crate::plan::fitq_prefill::Policy::Exact, &installed)?;

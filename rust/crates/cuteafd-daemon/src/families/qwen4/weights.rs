@@ -783,6 +783,7 @@ mod tests {
         let cfg = Qwen4Config::from_moe_hf(&checkpoint.config)?;
         let keep = fp8_core(&checkpoint, &cfg)?;
         assert_eq!(keep.len(), 261);
+        let mut multi_step = false;
         let arenas = coordinator_arenas(&checkpoint, &cfg, &vec![0; cfg.layers], 1, false, Default::default(), 0)?;
         let views = arenas.iter().flat_map(|(_, layout)| layout.views().iter().map(|(name, v)| (name.clone(), v.bytes())))
             .collect::<BTreeMap<_, _>>();
@@ -797,20 +798,38 @@ mod tests {
             let records = attention_records(dir.path(), &checkpoint.projection(stem)?, CoreView::Fp8Compact, &layout,
                 cuteafd_loader::formats::native_attention::Fp8Role::exact("Qwen4 MoE keep-list projection", true),
                 crate::shared::fp8_linear::Fp8Scales::Amax, buffer(1 << 20, n * k), Some(buffer(1 << 40, n / 128 * (k / 128) * 4)))?;
-            let mut rows = 0;
+            // Steps stage contiguous 128-row source windows in order; each window's job reads
+            // staging-local rows 0..len and writes exactly that window's E4M3 rows and FP32
+            // block-scale rows, so the steps tile both arena slots once, with no gap or overlap.
+            let (q_base, scale_base, scale_row) = (1usize << 20, 1usize << 40, k / 128 * 4);
+            let mut next = 0;
+            let mut steps = 0;
             for record in records {
                 let AttentionRecord::Step(step) = record else { panic!("{stem}: BF16 sources convert in staged steps") };
-                assert!(step.rects.iter().all(|rect| rect.name == format!("{stem}.weight")));
-                for job in step.jobs {
-                    let Job::Quant { rows: window, layout, rule, target, .. } = job else { panic!("{stem}: quant job") };
-                    assert!(matches!(layout, crate::shared::fp8_load_quant::Layout::Block)
-                        && rule == crate::shared::fp8_linear::Fp8Scales::Amax, "{stem}");
-                    assert_eq!(target.q.bytes, window.len() * k);
-                    rows += window.len();
+                steps += 1;
+                let start = next;
+                for rect in &step.rects {
+                    assert_eq!((rect.name.as_str(), rect.row_bytes, rect.cols.clone()),
+                        (format!("{stem}.weight").as_str(), k * 2, 0..k * 2), "{stem}: whole BF16 source rows");
+                    assert_eq!(rect.rows.start, next, "{stem}: source windows are contiguous and in order");
+                    next = rect.rows.end;
                 }
+                assert!(start % 128 == 0 && next > start && (next % 128 == 0 || next == n), "{stem}: {start}..{next}");
+                let [job] = step.jobs.as_slice() else { panic!("{stem}: one quant job per step") };
+                let Job::Quant { rows: window, pitch, col0, cols, layout, rule, target } = job else { panic!("{stem}: quant job") };
+                assert!(matches!(layout, crate::shared::fp8_load_quant::Layout::Block)
+                    && *rule == crate::shared::fp8_linear::Fp8Scales::Amax, "{stem}");
+                assert_eq!((window.clone(), *pitch, *col0, *cols), (0..next - start, k, 0, k), "{stem}: staging-local rows");
+                assert_eq!((target.q.ptr as usize, target.q.bytes, target.q_stride), (q_base + start * k, (next - start) * k, k),
+                    "{stem}: values window {start}..{next}");
+                assert_eq!((target.scales.ptr as usize, target.scales.bytes),
+                    (scale_base + start / 128 * scale_row, (next - start).div_ceil(128) * scale_row),
+                    "{stem}: scale rows of window {start}..{next}");
             }
-            assert_eq!(rows, n, "{stem}: every source row quantizes once");
+            assert_eq!(next, n, "{stem}: every source row quantizes once");
+            multi_step |= steps > 1;
         }
+        assert!(multi_step, "a keep-list projection (the head) spans several staging steps");
         Ok(())
     }
 
