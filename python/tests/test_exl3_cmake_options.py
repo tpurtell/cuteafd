@@ -356,10 +356,12 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
 
     def test_qwen4moe_coordinator_configures_mcg_mul1_and_fitq_packages(self):
         # Qwen4-35B-A3B MC (1 RTX whole layer, 2 RTX TP2): four H128 blocks split evenly.
-        # K4 (#610) and K2/K3 (#619: MCG/MUL1 K2, FITQ SyAv t2/t3) packages.
+        # K4 (#610), K2/K3 (#619: MCG/MUL1 K2, FITQ SyAv t2/t3) and FITQ t2p5/t3 (#631: tag
+        # 2p53, width keys 25 and 3 in that order) packages.
         entries = {'qwen4moe:exl3-k45': ('4 5', ''), 'qwen4moe:exl3-k45-mul1': ('4 5', '-mul1'),
                    'qwen4moe:exl3-k46-fitq': ('4 6', '-fitq'), 'qwen4moe:exl3-k23': ('2 3', ''),
-                   'qwen4moe:exl3-k23-mul1': ('2 3', '-mul1'), 'qwen4moe:exl3-k23-fitq': ('2 3', '-fitq')}
+                   'qwen4moe:exl3-k23-mul1': ('2 3', '-mul1'), 'qwen4moe:exl3-k23-fitq': ('2 3', '-fitq'),
+                   'qwen4moe:exl3-k2p53-fitq': ('25 3', '-fitq')}
         with tempfile.TemporaryDirectory() as temporary:
             root, build = Path(temporary), Path(temporary) / 'build'
             (root / 'CMakeLists.txt').write_text(harness('120'))
@@ -381,6 +383,16 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES={invalid}')
                 self.assertNotEqual(result.returncode, 0, invalid)
                 self.assertIn('FITQ routed experts ship', ' '.join(result.stderr.split()))
+        # The 2p53 tag is the FITQ t2p5/t3 package's alone; other spellings are not tags.
+        for invalid in ('qwen4moe:exl3-k2p53', 'qwen4moe:exl3-k2p53-mul1', 'glmf:exl3-k2p53-fitq'):
+            with self.subTest(invalid=invalid):
+                result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES={invalid}')
+                self.assertNotEqual(result.returncode, 0, invalid)
+                self.assertIn('ship as qwen4moe:exl3-k2p53-fitq only', ' '.join(result.stderr.split()))
+        for invalid in ('qwen4moe:exl3-k32p5-fitq', 'qwen4moe:exl3-k25-fitq', 'qwen4moe:exl3-k2.53-fitq'):
+            with self.subTest(invalid=invalid):
+                result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES={invalid}')
+                self.assertNotEqual(result.returncode, 0, invalid)
 
 
 if __name__ == '__main__':

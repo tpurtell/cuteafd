@@ -147,7 +147,7 @@ class PackageProfileTests(unittest.TestCase):
 
     def build_fixture(self, root, role, bits, require=(), tiles=(), geometry='dsv4p',
                       capacities=(1, 80), compact=False, profiles=(), segments=False,
-                      codebook='mcg', loopback=False):
+                      codebook='mcg', loopback=False, t2p5_pin=True):
         args = argparse.Namespace(
             output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
             bits=list(bits), capacities=','.join(map(str, capacities)),
@@ -161,6 +161,11 @@ class PackageProfileTests(unittest.TestCase):
         pinned.require_routed_fitq = Mock()
         pinned.require_routed_fitq_syav = Mock()
         pinned.require_routed_fitq_syav_prefill = Mock()
+        # `t2p5_pin=False`: a pin without the FITQ t2p5 code (#631; the real probe is
+        # scripts/tests/test_exl3_family_root_verify.py), refused with its message.
+        pinned.require_routed_fitq_t2p5 = Mock(side_effect=None if t2p5_pin else ValueError(
+            'EXL3 routed-expert FITQ t2p5 (2.5 bpw SyAv, tiers 25/3) requires a newer SparkInfer pin '
+            '(current revision fixture-revision has no FITQ_T2P5 code)'))
         self.pinned = pinned
         pinned.supports_routed_fitq_ws_a8 = Mock(return_value=True)
         exporter = ModuleType('export_b12x_exl3_aot')
@@ -1759,16 +1764,23 @@ class PackageProfileTests(unittest.TestCase):
                           'tp3-width128': 128, 'tp4-width128': 128})
         self.assertEqual([package.package_name('qwen4moe', bits, codebook) for bits, codebook in
                           (([4, 5], 'mcg'), ([4, 5], 'mul1'), ([4, 6], 'fitq'),
-                           ([2, 3], 'mcg'), ([2, 3], 'mul1'), ([2, 3], 'fitq'))],
+                           ([2, 3], 'mcg'), ([2, 3], 'mul1'), ([2, 3], 'fitq'), ([25, 3], 'fitq'))],
                          ['exl3-qwen4moe-k45', 'exl3-qwen4moe-k45-mul1', 'exl3-qwen4moe-k46-fitq',
-                          'exl3-qwen4moe-k23', 'exl3-qwen4moe-k23-mul1', 'exl3-qwen4moe-k23-fitq'])
+                          'exl3-qwen4moe-k23', 'exl3-qwen4moe-k23-mul1', 'exl3-qwen4moe-k23-fitq',
+                          'exl3-qwen4moe-k2p53-fitq'])
         for role in ('coordinator', 'spark'):
             package.check_codebook('qwen4moe', 'fitq', [4, 6], role)
-            # FITQ SyAv t2/t3 (#619): Qwen4 MoE only.
+            # FITQ SyAv t2/t3 (#619) and t2p5/t3 (#631, width key 25 first): Qwen4 MoE only.
             package.check_codebook('qwen4moe', 'fitq', [2, 3], role)
+            package.check_codebook('qwen4moe', 'fitq', [25, 3], role)
         self.assertTrue(package.fitq_syav('fitq', [3, 2]))
         self.assertFalse(package.fitq_syav('fitq', [4, 6]) or package.fitq_syav('mcg', [2, 3]))
-        for geometry, bits in (('qwen4moe', [4, 5]), ('qwen4moe', [2, 4]), ('qwen4moe', [3, 4]), ('glmf', [2, 3])):
+        self.assertTrue(package.fitq_t2p5('fitq', [25, 3]))
+        self.assertFalse(package.fitq_t2p5('fitq', [3, 25]) or package.fitq_t2p5('mcg', [25, 3])
+                         or package.fitq_syav('fitq', [25, 3]))
+        for geometry, bits in (('qwen4moe', [4, 5]), ('qwen4moe', [2, 4]), ('qwen4moe', [3, 4]), ('glmf', [2, 3]),
+                               ('qwen4moe', [3, 25]), ('qwen4moe', [2, 25]), ('qwen4moe', [25, 4]),
+                               ('glmf', [25, 3])):
             with self.subTest(geometry=geometry, bits=bits):
                 with self.assertRaisesRegex(ValueError, 'FITQ routed experts ship GLM Flash'):
                     package.check_codebook(geometry, 'fitq', bits, 'coordinator')
@@ -1840,6 +1852,63 @@ class PackageProfileTests(unittest.TestCase):
             self.build_fixture(Path(root), 'coordinator', (4, 6), geometry='qwen4moe', capacities=(1,), codebook='fitq')
             self.pinned.require_routed_fitq_syav.assert_not_called()
             self.pinned.require_routed_fitq_syav_prefill.assert_not_called()
+
+    def test_qwen4moe_k2p53_fitq_packages_are_cooperative_a16_only(self):
+        # #631: FITQ t2p5/t3 (bits [25, 3], tag 2p53) runs the cooperative kernel only: no WS
+        # prefill and no A8 siblings. Its prefill route blocks reuse the k23 cooperative
+        # measurements (8 rows to m256, 64 from m1024 on the coordinator); decode keeps 8.
+        capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
+        for role, profiles, layouts, blocks in (
+                ('coordinator', (), {'rtx-tp1', 'rtx-tp2'}, {c: 64 if c >= 1024 else 8 for c in capacities}),
+                ('spark', ('tp1-width512', 'tp2-width256', 'tp4-width128'),
+                 {f'tp{w}-rank{r}' for w in (1, 2, 4) for r in range(w)}, {c: 8 for c in capacities})):
+            with self.subTest(role=role), tempfile.TemporaryDirectory() as root:
+                out, manifest, calls, _ = self.build_fixture(
+                    Path(root), role, (25, 3), geometry='qwen4moe', capacities=capacities, codebook='fitq',
+                    profiles=profiles)
+                self.assertEqual(manifest['codebook'], 'fitq')
+                self.assertTrue(all(v['bits'] == [25, 3] for v in manifest['variants']))
+                self.assertEqual({v['directory'].split('/')[0] for v in manifest['variants']}, layouts)
+                self.assertFalse(any(c.kwargs.get(key) for c in calls
+                                     for key in ('warp_specialized', 'wire_input', 'compact_weights',
+                                                 'row_addresses', 'decode_schedule', 'activations')))
+                self.assertTrue(all(tuple(c.args[4]) == (25, 3) for c in calls))
+                self.assertFalse([v for v in manifest['variants'] if v.get('activations') == 'a8'
+                                  or v['directory'].endswith('-a8')])
+                self.assertEqual({v['capacity']: v.get('route_block', 8) for v in manifest['variants']}, blocks)
+                self.pinned.require_routed_fitq_t2p5.assert_called_once_with()
+                self.pinned.require_routed_fitq_syav.assert_called_once_with()
+                self.pinned.require_routed_fitq_syav_prefill.assert_not_called()
+                self.assertEqual(package.verify(out)['codebook'], 'fitq')
+                # A t2p5 export claiming WS or A8 is refused on verify. Re-sign the record: the
+                # refusal is semantic, not by checksum.
+                variant = next(v for v in manifest['variants'] if v['capacity'] == 1024)
+                meta_path = out / variant['directory'] / 'v41_exl3.json'
+                original = meta_path.read_text()
+                for change in ({'warp_specialized': True}, {'activations': 'a8'}):
+                    meta_path.write_text(json.dumps({**json.loads(original), **change}))
+                    signed = json.loads(json.dumps(manifest))
+                    signed['files'][str(meta_path.relative_to(out))] = {'bytes': meta_path.stat().st_size,
+                                                                        'sha256': package.digest(meta_path)}
+                    (out / 'manifest.json').write_text(json.dumps(signed))
+                    with self.assertRaisesRegex(ValueError, 'FITQ t2p5 exports are cooperative A16 only'):
+                        package.verify(out)
+        # The k23 SyAv package keeps its WS prefill and A8 siblings beside it.
+        self.assertTrue(package.warp_specialized('qwen4moe', 'coordinator', 512, 1024))
+
+    def test_fitq_t2p5_builds_refuse_a_pin_without_the_t2p5_code(self):
+        # The t2p5 package needs a SparkInfer pin that registers FITQ_T2P5 (sparkinfer
+        # work/claude/fitq-t2p5-631): without it the build stops before any export.
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(ValueError, r'FITQ t2p5 .*requires a newer SparkInfer pin'):
+                self.build_fixture(Path(root), 'coordinator', (25, 3), geometry='qwen4moe',
+                                   capacities=(1, 1024), codebook='fitq', t2p5_pin=False)
+            self.assertFalse((Path(root) / 'package').exists())
+            self.assertFalse((Path(root) / 'build').exists() and any((Path(root) / 'build').iterdir()))
+        # Other FITQ packages never ask for it.
+        with tempfile.TemporaryDirectory() as root:
+            self.build_fixture(Path(root), 'coordinator', (2, 3), geometry='qwen4moe', capacities=(1,), codebook='fitq')
+            self.pinned.require_routed_fitq_t2p5.assert_not_called()
 
     def test_qwen4moe_spark_packages_cover_every_world_and_fitq_drops_the_uneven_one(self):
         ordinary = ('tp1-width512', 'tp2-width256', 'tp3-width256', 'tp3-width128', 'tp4-width128')

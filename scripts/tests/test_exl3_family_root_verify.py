@@ -528,3 +528,41 @@ def test_fitq_syav_prefill_probe_needs_ws_a16_and_fused_ws_a8_support(tmp_path, 
         assert not pinned.supports_routed_fitq_syav_prefill(partial), path
         with pytest.raises(ValueError, match="warp-specialized and A8 prefill requires a newer SparkInfer pin"):
             pinned.require_routed_fitq_syav_prefill(partial, "fixture")
+
+
+def test_fitq_t2p5_probe_needs_the_registered_t2p5_code(tmp_path, monkeypatch):
+    """#631: the t2p5 pin probe accepts a SparkInfer tree whose FITQ registry defines
+    `FITQ_T2P5 = "fitq_t2p5"`; a tree without that line (a commented or differently spelled
+    one included) refuses, as the current pin does until it moves."""
+    import sys
+
+    monkeypatch.syspath_prepend(str(REPO / "python" / "tools" / "lib"))
+    sys.modules.pop("_pinned_sparkinfer", None)
+    import _pinned_sparkinfer as pinned
+
+    def tree(name, text):
+        root = tmp_path / name
+        fitq = root / "b12x" / "gemm" / "trellis_linear" / "_fitq.py"
+        fitq.parent.mkdir(parents=True)
+        fitq.write_text(text, encoding="utf-8")
+        return root
+
+    registered = tree("registered", 'FITQ_T3 = "fitq_t3"\n    FITQ_T2P5 = "fitq_t2p5"  \nFITQ_T4 = "fitq_t4"\n')
+    assert pinned.supports_routed_fitq_t2p5(registered)
+    pinned.require_routed_fitq_t2p5(registered, "fixture")
+    for name, text in (("absent", 'FITQ_T3 = "fitq_t3"\n'), ("commented", '# FITQ_T2P5 = "fitq_t2p5"\n'),
+                       ("quoted", "FITQ_T2P5 = 'fitq_t2p5'\n"), ("other", 'FITQ_T2P5 = "fitq_t25"\n')):
+        unregistered = tree(name, text)
+        assert not pinned.supports_routed_fitq_t2p5(unregistered), name
+        with pytest.raises(ValueError, match=r"FITQ t2p5 .*requires a newer SparkInfer pin \(current revision fixture"):
+            pinned.require_routed_fitq_t2p5(unregistered, "fixture")
+    assert not pinned.supports_routed_fitq_t2p5(tmp_path / "missing")
+    # The pinned tree: refused with the pin message until it registers t2p5.
+    pinned_fitq = pinned.SOURCE / "b12x" / "gemm" / "trellis_linear" / "_fitq.py"
+    if pinned_fitq.is_file():
+        registers = any(line.strip() == 'FITQ_T2P5 = "fitq_t2p5"'
+                        for line in pinned_fitq.read_text(encoding="utf-8").splitlines())
+        assert pinned.supports_routed_fitq_t2p5() == registers
+        if not registers:
+            with pytest.raises(ValueError, match="requires a newer SparkInfer pin"):
+                pinned.require_routed_fitq_t2p5()

@@ -20,6 +20,11 @@ import re
 
 import _pinned_sparkinfer
 
+# FITQ t2p5 (#631): width key 25 (its code id, 10 x 2.5 bits per weight), decoded beside t3
+# in the tier order [25, 3]; its tiles are 40 int16, never 16 x 25.
+FITQ_T2P5 = 25
+FITQ_SYAV_T2P5_BITS = [FITQ_T2P5, 3]
+
 
 def write_bridge(output: Path, manifest: dict) -> None:
     """Generate a small owned-device C bridge; reject unfamiliar exported types."""
@@ -199,23 +204,32 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         _pinned_sparkinfer.require_routed_fitq_ws_a8()
     if codebook == "mul1" and hasattr(_pinned_sparkinfer, "require_routed_mul1"):
         _pinned_sparkinfer.require_routed_mul1()
-    # MC-FITQ routed experts: K4 (t4) and K6 (t6) tiers, or the SyAv K2 (t2) and
-    # K3 (t3) tiers (#619), whose per-output fitq_srow tables bind to the tiers'
-    # global-scale slots, over resident per-expert weights (no compact, wire-input
-    # or row-address form). SyAv warp-specialized and A8 prefill need #629.
+    # MC-FITQ routed experts: K4 (t4) and K6 (t6) tiers, the SyAv K2 (t2) and K3 (t3)
+    # tiers (#619), or the SyAv t2p5 (width key 25) and t3 tiers in that order (#631),
+    # whose per-output fitq_srow tables bind to the tiers' global-scale slots, over
+    # resident per-expert weights (no compact, wire-input or row-address form). SyAv
+    # warp-specialized and A8 prefill need #629; t2p5 runs the cooperative kernel only.
+    t2p5 = codebook == "fitq" and list(bits) == FITQ_SYAV_T2P5_BITS
     if codebook == "fitq":
         _pinned_sparkinfer.require_routed_fitq()
-        if sorted(bits) not in ([4, 6], [2, 3]) or compact_weights or wire_input or row_addresses:
-            raise ValueError("FITQ routed experts export K4/K6 or K2/K3 tiers over resident "
-                             "BF16-input weights (no compact, wire-input or row-address form)")
+        if ((sorted(bits) not in ([4, 6], [2, 3]) and not t2p5)
+                or compact_weights or wire_input or row_addresses):
+            raise ValueError("FITQ routed experts export K4/K6, K2/K3 or t2p5/K3 (bits 25 3) tiers over "
+                             "resident BF16-input weights (no compact, wire-input or row-address form)")
         if sorted(bits) == [2, 3]:
             _pinned_sparkinfer.require_routed_fitq_syav()
             if warp_specialized:
                 _pinned_sparkinfer.require_routed_fitq_syav_prefill()
+        if t2p5:
+            _pinned_sparkinfer.require_routed_fitq_syav()
+            _pinned_sparkinfer.require_routed_fitq_t2p5()
+            if warp_specialized or activations != "a16":
+                raise ValueError("FITQ t2p5 routed experts export the cooperative A16 kernel only "
+                                 "(no warp-specialized or A8 form)")
     if row_addresses and (not warp_specialized or capacity != 8192
                           or output_dtype != 'bf16' or compact_weights or routing == 'direct'):
         raise ValueError('row addresses require noncompact warp-specialized packed capacity 8192 and BF16 output')
-    if len(bits) != 2 or len(set(bits)) != len(bits) or any(b not in range(2, 7) for b in bits):
+    if len(bits) != 2 or len(set(bits)) != len(bits) or (not t2p5 and any(b not in range(2, 7) for b in bits)):
         raise ValueError("export requires two distinct K2..K6 decoder tiers")
     # The (fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n) tuple is b12x's own
     # geometry vocabulary: _projection_mixed_tile_config()/the compile path reject a

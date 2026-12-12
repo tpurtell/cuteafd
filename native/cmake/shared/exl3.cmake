@@ -47,7 +47,7 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   if(NOT entry MATCHES ":exl3-k")
     continue()
   endif()
-  if(NOT entry MATCHES "^(dsv4p|glm|glmf|qwen4|qwen4moe|kimik3|step5|muse|ml4|inkling2|hy4f|hy4|ernie55f):exl3-k([2-6][2-6])(-mul1|-fitq)?$")
+  if(NOT entry MATCHES "^(dsv4p|glm|glmf|qwen4|qwen4moe|kimik3|step5|muse|ml4|inkling2|hy4f|hy4|ernie55f):exl3-k([2-6][2-6]|2p53)(-mul1|-fitq)?$")
     message(FATAL_ERROR "EXL3 expert family ${entry} must be (dsv4p|glm|glmf|qwen4|qwen4moe|kimik3|step5|muse|ml4|inkling2|hy4f|hy4|ernie55f):exl3-k<tiers>[-mul1|-fitq], for example dsv4p:exl3-k23")
   endif()
   set(CUTEAFD_EXL3_GEOMETRY "${CMAKE_MATCH_1}")
@@ -56,12 +56,16 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   if((CUTEAFD_EXL3_GEOMETRY STREQUAL "hy4f" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "hy4" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "ernie55f") AND NOT CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-mul1")
     message(FATAL_ERROR "EXL3 expert family ${entry} requires -mul1 (${CUTEAFD_EXL3_GEOMETRY} ships MUL1 only)")
   endif()
-  # MC-FITQ ships one t4/t6 package per geometry (GLM Flash, Qwen4 MoE) and the Qwen4 MoE
-  # SyAv t2/t3 package (#619), with no compact Spark storage.
+  # MC-FITQ ships one t4/t6 package per geometry (GLM Flash, Qwen4 MoE), the Qwen4 MoE
+  # SyAv t2/t3 package (#619) and its t2p5/t3 package (#631, tag 2p53 = tiers 25 and 3),
+  # with no compact Spark storage. The 2p53 tag is FITQ's alone.
+  if(CUTEAFD_EXL3_FAMILY_TAG STREQUAL "2p53" AND NOT entry STREQUAL "qwen4moe:exl3-k2p53-fitq")
+    message(FATAL_ERROR "EXL3 expert family ${entry}: the t2p5/t3 tiers (k2p53) ship as qwen4moe:exl3-k2p53-fitq only")
+  endif()
   if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq"
      AND NOT entry STREQUAL "glmf:exl3-k46-fitq" AND NOT entry STREQUAL "qwen4moe:exl3-k46-fitq"
-     AND NOT entry STREQUAL "qwen4moe:exl3-k23-fitq")
-    message(FATAL_ERROR "EXL3 expert family ${entry}: FITQ routed experts ship glmf:exl3-k46-fitq, qwen4moe:exl3-k46-fitq or qwen4moe:exl3-k23-fitq only")
+     AND NOT entry STREQUAL "qwen4moe:exl3-k23-fitq" AND NOT entry STREQUAL "qwen4moe:exl3-k2p53-fitq")
+    message(FATAL_ERROR "EXL3 expert family ${entry}: FITQ routed experts ship glmf:exl3-k46-fitq, qwen4moe:exl3-k46-fitq, qwen4moe:exl3-k23-fitq or qwen4moe:exl3-k2p53-fitq only")
   endif()
   set(CUTEAFD_EXL3_STAMP_SUFFIX "")
   set(CUTEAFD_EXL3_CODEBOOK_ARGS)
@@ -70,8 +74,13 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     set(CUTEAFD_EXL3_STAMP_SUFFIX "_${CUTEAFD_EXL3_CODEBOOK}")
     set(CUTEAFD_EXL3_CODEBOOK_ARGS --codebook ${CUTEAFD_EXL3_CODEBOOK})
   endif()
-  string(REGEX REPLACE "([2-6])" "\\1;" CUTEAFD_EXL3_FAMILY_TIERS "${CUTEAFD_EXL3_FAMILY_TAG}")
-  list(FILTER CUTEAFD_EXL3_FAMILY_TIERS EXCLUDE REGEX "^$")
+  if(CUTEAFD_EXL3_FAMILY_TAG STREQUAL "2p53")
+    # FITQ t2p5's width key is 25 (its code id), decoded beside t3 in that tier order.
+    set(CUTEAFD_EXL3_FAMILY_TIERS 25 3)
+  else()
+    string(REGEX REPLACE "([2-6])" "\\1;" CUTEAFD_EXL3_FAMILY_TIERS "${CUTEAFD_EXL3_FAMILY_TAG}")
+    list(FILTER CUTEAFD_EXL3_FAMILY_TIERS EXCLUDE REGEX "^$")
+  endif()
   set(CUTEAFD_EXL3_COMPACT_ARGS)
   list(LENGTH CUTEAFD_EXL3_FAMILY_TIERS CUTEAFD_EXL3_TIER_COUNT)
   if(CUTEAFD_EXL3_ROLE STREQUAL "spark" AND CUTEAFD_EXL3_TIER_COUNT EQUAL 2

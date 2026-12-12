@@ -212,6 +212,22 @@ def require_routed_fitq_syav(source: Path = SOURCE, revision: str = REVISION) ->
         )
 
 
+def supports_routed_fitq_t2p5(source: Path = SOURCE) -> bool:
+    """True when the verified SparkInfer tree registers the FITQ t2p5 code (#631: width key 25,
+    40-int16 SyAv tiles) for the cooperative routed-expert kernel."""
+    fitq = source / "b12x" / "gemm" / "trellis_linear" / "_fitq.py"
+    return fitq.is_file() and any(line.strip() == 'FITQ_T2P5 = "fitq_t2p5"'
+                                  for line in fitq.read_text(encoding="utf-8").splitlines())
+
+
+def require_routed_fitq_t2p5(source: Path = SOURCE, revision: str = REVISION) -> None:
+    if not supports_routed_fitq_t2p5(source):
+        raise ValueError(
+            "EXL3 routed-expert FITQ t2p5 (2.5 bpw SyAv, tiers 25/3) requires a newer SparkInfer pin "
+            f"(current revision {revision} has no FITQ_T2P5 code)"
+        )
+
+
 def require_routed_fitq(source: Path = SOURCE, revision: str = REVISION) -> None:
     if not supports_routed_fitq(source):
         raise ValueError(

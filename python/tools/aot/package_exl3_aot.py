@@ -101,6 +101,9 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             raise ValueError(f"EXL3 geometry {manifest['geometry']} requires codebook 'mul1'")
         if package_codebook == 'fitq':
             check_codebook(manifest['geometry'], 'fitq', meta['bits'], manifest['role'])
+            if fitq_t2p5('fitq', meta['bits']) and (meta.get('warp_specialized')
+                                                    or meta.get('activations', 'a16') != 'a16'):
+                raise ValueError(f'EXL3 FITQ t2p5 exports are cooperative A16 only: {directory}')
         if meta.get('hidden') != GEOMETRIES[manifest['geometry']][0]:
             raise ValueError(f'EXL3 variant hidden size does not match the package geometry: {directory}')
         if manifest['geometry'] == 'ernie55f' and (
@@ -357,11 +360,22 @@ FITQ_BITS = [4, 6]
 # siblings (#629).
 FITQ_SYAV_GEOMETRIES = frozenset({'qwen4moe'})
 FITQ_SYAV_BITS = [2, 3]
+# MC-FITQ t2p5 routed experts (#631): width key 25 (FITQ's code id, 10 x 2.5 bits per
+# weight; 40-int16 tiles) beside t3, in that tier order. Qwen4 MoE only, on the cooperative
+# kernel alone: no warp-specialized prefill and no FITQ WS A8 siblings (routed prefill runs
+# A16, so FITQ_PREFILL does not apply).
+FITQ_T2P5 = 25
+FITQ_SYAV_T2P5_BITS = [FITQ_T2P5, 3]
 
 
 def fitq_syav(codebook: str, bits) -> bool:
     """Whether a package decodes FITQ's SyAv t2/t3 tiers."""
     return codebook == 'fitq' and sorted(bits) == FITQ_SYAV_BITS
+
+
+def fitq_t2p5(codebook: str, bits) -> bool:
+    """Whether a package decodes FITQ's t2p5/t3 tiers (cooperative A16 exports only)."""
+    return codebook == 'fitq' and list(bits) == FITQ_SYAV_T2P5_BITS
 
 
 def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = None) -> None:
@@ -370,12 +384,13 @@ def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = N
         raise ValueError(f'unsupported EXL3 codebook: {codebook}')
     if geometry in MUL1_ONLY_GEOMETRIES and codebook != 'mul1':
         raise ValueError(f"EXL3 geometry {geometry} requires --codebook mul1 (checkpoint ships no MCG)")
+    syav = geometry in FITQ_SYAV_GEOMETRIES and bits is not None and (
+        sorted(bits) == FITQ_SYAV_BITS or list(bits) == FITQ_SYAV_T2P5_BITS)
     if codebook == 'fitq' and (geometry not in FITQ_GEOMETRIES
-                               or (bits is not None and sorted(bits) != FITQ_BITS
-                                   and not (geometry in FITQ_SYAV_GEOMETRIES and sorted(bits) == FITQ_SYAV_BITS))
+                               or (bits is not None and sorted(bits) != FITQ_BITS and not syav)
                                or (role is not None and role not in ('coordinator', 'spark'))):
         raise ValueError('EXL3 FITQ routed experts ship GLM Flash (glmf) and Qwen4 MoE (qwen4moe) K4/K6 '
-                         'packages and Qwen4 MoE SyAv K2/K3 packages only')
+                         'packages and Qwen4 MoE SyAv K2/K3 and t2p5/K3 (bits 25 3) packages only')
 
 
 def even_world(geometry: str, world: int) -> bool:
@@ -409,6 +424,17 @@ def route_block(geometry: str, capacity: int, role: str) -> int:
         if geometry == 'dsv4p' and capacity == 2048:
             return 64
     return 8
+
+
+def fitq_t2p5_route_block(geometry: str, capacity: int, role: str) -> int:
+    """Cooperative packed-route M block of a FITQ t2p5/t3 export (#631). Not measured for
+    t2p5 yet: it reuses the k23 cooperative SyAv measurements (SM120 Qwen4 MoE coordinator,
+    #619: 8-row blocks win at m256, K2 239 vs 301 us; 64-row blocks from m1024 up, m1024 K2
+    449 vs 647 us, m4096 K2 1409 vs 2967 us). Decode capacities keep 8 rows."""
+    override = dict(item.split('=') for item in os.environ.get('CUTEAFD_EXL3_ROUTE_BLOCKS', '').split(',') if item)
+    if str(capacity) not in override and geometry == 'qwen4moe' and role == 'coordinator' and capacity >= 1024:
+        return 64
+    return route_block(geometry, capacity, role)
 
 
 def token_major_rotation(geometry: str, capacity: int, role: str) -> bool:
@@ -973,7 +999,8 @@ def package_name(geometry: str, bits: list[int], codebook: str = 'mcg') -> str:
     """Package directory for one tier family and codebook; mirrors the daemon's resolver."""
     if codebook not in CODEBOOKS:
         raise ValueError(f'unsupported EXL3 codebook: {codebook}')
-    tag = ''.join(map(str, bits))
+    # FITQ t2p5's width key 25 renders as 2p5 (exl3-qwen4moe-k2p53-fitq), as in Rust.
+    tag = ''.join('2p5' if bit == FITQ_T2P5 else str(bit) for bit in bits)
     suffix = '' if codebook == 'mcg' else f'-{codebook}'
     return f'exl3-{geometry}-k{tag}{suffix}'
 
@@ -1315,6 +1342,10 @@ def build(args: argparse.Namespace) -> None:
     if fitq_syav(codebook, args.bits):
         pinned_sparkinfer.require_routed_fitq_syav()
         pinned_sparkinfer.require_routed_fitq_syav_prefill()
+    t2p5 = fitq_t2p5(codebook, args.bits)
+    if t2p5:
+        pinned_sparkinfer.require_routed_fitq_syav()
+        pinned_sparkinfer.require_routed_fitq_t2p5()
     # --loopback: Spark layouts compiled for SM120, for worker tests on raptor;
     # the manifest records compute 12.0, so no Spark takes it.
     expected_compute = (12, 1) if args.role == 'spark' and not getattr(args, 'loopback', False) else (12, 0)
@@ -1341,9 +1372,11 @@ def build(args: argparse.Namespace) -> None:
                 if tile is not None:
                     options['tile'] = tile
                 options['hidden'] = hidden
-                block = route_block(geometry, capacity, args.role)
-                # Coordinator Kimi retains its independently qualified K2/K3 recipe.
-                ws = compact_ws or (not compact and len(args.bits) == 2
+                block = (fitq_t2p5_route_block(geometry, capacity, args.role) if t2p5
+                         else route_block(geometry, capacity, args.role))
+                # Coordinator Kimi retains its independently qualified K2/K3 recipe; FITQ
+                # t2p5 runs the cooperative kernel only (#631).
+                ws = compact_ws or (not compact and len(args.bits) == 2 and not t2p5
                                     and warp_specialized(geometry, args.role, width, capacity)
                                     and (geometry != 'kimik3' or args.role != 'coordinator'
                                          or tuple(args.bits) == (2, 3)))
