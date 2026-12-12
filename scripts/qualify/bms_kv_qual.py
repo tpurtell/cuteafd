@@ -6752,6 +6752,28 @@ def _invoke_fidelity_for_arm(
     }
 
 
+def _matched_g10_inputs(arm: ArmSpec) -> dict[str, Any]:
+    """Snapshot launch inputs before calibration, cold N=1 and batch (including in-place edits)."""
+    return {
+        "launch_command": tuple(arm.launch_command),
+        "launch_env": {**{key: os.environ.get(key) for key in ("PREFILL_PACKING", "PREFILL_WAVES")},
+                       **arm.launch_env},
+        "config_path": arm.config_path,
+        "config_sha256": hashlib.sha256(Path(arm.config_path).read_bytes()).hexdigest(),
+        "nonce_seed": arm.nonce_seed,
+        "kv_key": arm.kv_key,
+        "golden_control": arm.golden_control,
+    }
+
+
+def _require_matched_g10_inputs(arm: ArmSpec, reference: Mapping[str, Any]) -> None:
+    current = _matched_g10_inputs(arm)
+    changed = [key for key in current if current[key] != reference[key]]
+    if changed:
+        # Avoid logging command/environment values which may contain secrets.
+        raise ValueError(f"{arm.arm_id}: stale matched G10 reference, changed {', '.join(changed)}")
+
+
 def run_g10_fidelity_memory_stage(
     plan: BmsQualPlan,
     client: ServeHttpClient,
@@ -6767,6 +6789,7 @@ def run_g10_fidelity_memory_stage(
     arm_receipts: dict[str, dict[str, Any]] = {}
     golden_results: list[dict[str, Any]] = []
     n1_boundaries: dict[str, dict[int, dict[str, Any]]] = {}
+    matched_inputs: dict[str, dict[str, Any]] = {}
     control_errors: dict[str, str] = {}
 
     try:
@@ -6774,6 +6797,16 @@ def run_g10_fidelity_memory_stage(
             events_start = len(tracker.events)
             try:
                 try:
+                    matched = plan.golden_reference == "matched" and arm.role != "baseline"
+                    if matched:
+                        if arm.role == "golden_n1_ref":
+                            if arm.kv_format in matched_inputs:
+                                raise ValueError(f"{arm.arm_id}: duplicate matched G10 reference")
+                            matched_inputs[arm.kv_format] = _matched_g10_inputs(arm)
+                        elif arm.kv_format not in matched_inputs:
+                            raise ValueError(f"{arm.arm_id}: missing matched G10 reference")
+                        else:
+                            _require_matched_g10_inputs(arm, matched_inputs[arm.kv_format])
                     if any(part == f"PROBE_DUMP_ROOT={plan.g10_dump_root}" for part in arm.launch_command):
                         # The launcher mounts an existing directory; teardown removes it after the
                         # arm's server stops (registered first, so it runs after the stop).
@@ -6794,6 +6827,11 @@ def run_g10_fidelity_memory_stage(
                         client.get_memory_snapshot(),
                         require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
                     )
+
+                    if matched and arm.role != "golden_n1_ref":
+                        ref = arm_receipts.get(f"{arm.arm_id}-n1-ref")
+                        if ref is None or ref["served_model"] != served_model:
+                            raise ValueError(f"{arm.arm_id}: missing or stale matched G10 model reference")
 
                     if arm.role == "golden_n1_ref":
                         fmt_map = n1_boundaries.setdefault(arm.kv_format, {})
@@ -6848,6 +6886,7 @@ def run_g10_fidelity_memory_stage(
                             # Calibration sent each boundary prompt, and a matched launch keeps the prefix
                             # cache on: relaunch so every N=1 request meets the cold cache the batch arm's
                             # requests meet.
+                            _require_matched_g10_inputs(arm, matched_inputs[arm.kv_format])
                             ready_s = _launch_arm(
                                 arm,
                                 tracker,
@@ -6855,7 +6894,8 @@ def run_g10_fidelity_memory_stage(
                                 ready_timeout_s=plan.ready_timeout_s,
                                 run_subprocess=run_subprocess,
                             )
-                            served_model = client.get_model_id()
+                            if client.get_model_id() != served_model:
+                                raise ValueError(f"{arm.arm_id}: served model changed after G10 calibration")
                             mem_before = audit_bms_memory_ledger(
                                 client.get_memory_snapshot(),
                                 require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
@@ -6894,6 +6934,8 @@ def run_g10_fidelity_memory_stage(
                         leak_audit = check_bms_memory_leak(
                             mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
                         )
+                        if matched:
+                            _require_matched_g10_inputs(arm, matched_inputs[arm.kv_format])
                         arm_receipts[arm.arm_id] = {
                             "arm": asdict(arm),
                             "served_model": served_model,
@@ -7011,6 +7053,8 @@ def run_g10_fidelity_memory_stage(
                     leak_audit = check_bms_memory_leak(
                         mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
                     )
+                    if matched:
+                        _require_matched_g10_inputs(arm, matched_inputs[arm.kv_format])
                     arm_receipts[arm.arm_id] = {
                         "arm": asdict(arm),
                         "served_model": served_model,

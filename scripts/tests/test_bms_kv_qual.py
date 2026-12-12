@@ -3600,6 +3600,40 @@ def test_g10_matched_golden_reference_launches_exactly_as_the_batch_arm(tmp_path
     assert {c["prompt_len"] for c in checks} == {64, 65, 128, 8192}
     assert all(c["mode"] == "http-n1-vs-batch" and c["batch_n"] == 4 and not c["control"] for c in checks)
 
+@pytest.mark.parametrize("override", ["PREFILL_PACKING=exact", "PREFILL_WAVES=2"])
+def test_g10_matched_rejects_changed_launch_inputs(tmp_path: Path, override: str, monkeypatch):
+    monkeypatch.delenv(override.split("=")[0], raising=False)
+    mod = load_module()
+    cfg = tmp_path / "qwen.config"
+    cfg.write_bytes((ROOT / "examples/configs/qwen4-35b-a3b-fp8-min.config").read_bytes())
+    with cfg.open("a") as stream:
+        stream.write("\nINSTANCE=g10-535\nPREFILL_PACKING=unrestricted\nPREFILL_WAVES=1\n")
+    args = mod.build_parser().parse_args([
+        "--family", "qwen4_moe", "--config", str(cfg), "--wip", "slot-535",
+        "--dry-run", "--stages", "g10-fidelity-memory", "--bms-format", "i4m,i8:i4m",
+        "--output-dir", str(tmp_path / "out"), "--nonce-seed", "g10-535",
+    ])
+    plan = mod.build_bms_qual_plan(args, session_id="g10-535", env={"CUTEAFD_API_KEY": "test"}, repo_root=ROOT)
+    for fmt in ("i4m", "i8:i4m"):
+        ref, batch = [arm for arm in plan.g10_arms if arm.kv_format == fmt]
+        inputs = mod._matched_g10_inputs(ref)
+        mod._require_matched_g10_inputs(batch, inputs)
+        batch.launch_command.extend(["--set", override])
+        with pytest.raises(ValueError, match="changed launch_command"):
+            mod._require_matched_g10_inputs(batch, inputs)
+        del batch.launch_command[-2:]
+        key, value = override.split("=")
+        batch.launch_env[key] = value
+        with pytest.raises(ValueError, match="changed launch_env"):
+            mod._require_matched_g10_inputs(batch, inputs)
+        del batch.launch_env[key]
+        original = cfg.read_text()
+        cfg.write_text(original.replace(next(line for line in original.splitlines() if line.startswith(key + "=")), override))
+        with pytest.raises(ValueError, match="changed config_sha256"):
+            mod._require_matched_g10_inputs(batch, inputs)
+        cfg.write_text(original)
+
+
 def test_g10_exact_golden_reference_is_an_opt_in_packing_sensitivity_probe(tmp_path: Path):
     exact = _glmf_g10_dry_run(tmp_path, "--golden-reference", "exact")
     assert exact["golden_reference"] == "exact"
@@ -3660,7 +3694,8 @@ def test_g10_golden_control_format_plans_an_ungated_non_bms_pair(tmp_path: Path)
 def _run_g10_matched_with_control(tmp_path: Path, monkeypatch, *, control_launch_fails: bool = False,
                                   control_stop_fails: bool = False, control_port_stays_bound: bool = False,
                                   stages: str = "g10-fidelity-memory", boundary_template_tokens: int = 0,
-                                  golden_prompt_lens: str = "64,128", reference: str = "matched"):
+                                  golden_prompt_lens: str = "64,128", reference: str = "matched",
+                                  edit_after_calibration: bool = False):
     """Mocked muse_spark G10 with a reference and `--golden-control-format fp8`.
     Returns (results, log): log holds ("launch", label), ("chat", max_tokens) and ("fidelity", arm)
     in order, labels being i4m, fp8-control or fp8-baseline, plus ("stop", ok) and ("docker-ps",).
@@ -3701,6 +3736,9 @@ def _run_g10_matched_with_control(tmp_path: Path, monkeypatch, *, control_launch
                     state.force_prompt_tokens = 1 if label == "fp8-control" else None
                 return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
             if cmd_list[0].endswith("stop.sh"):
+                if edit_after_calibration and active["label"] == "i4m" and active["alive"]:
+                    with cfg.open("a") as stream:
+                        stream.write("\nPREFILL_WAVES=2\n")
                 ok = not (control_stop_fails and active["label"] == "fp8-control")
                 if ok and not (control_port_stays_bound and active["label"] == "fp8-control"):
                     active["alive"] = False
@@ -3742,6 +3780,14 @@ def _segments(log: list[tuple[str, Any]], label: str) -> list[list[tuple[str, An
             nxt = next((j for j in range(idx + 1, len(log)) if log[j][0] == "launch"), len(log))
             out.append([e for e in log[idx + 1 : nxt] if e[0] in ("chat", "fidelity")])
     return out
+
+
+def test_g10_matched_rejects_stale_calibration_before_batch(tmp_path: Path, monkeypatch):
+    results, log = _run_g10_matched_with_control(tmp_path, monkeypatch, edit_after_calibration=True)
+    stage = results["stages"]["g10-fidelity-memory"]
+    assert stage["verdict"] == "FAIL"
+    assert "changed config_sha256" in stage["error"]["message"]
+    assert log.count(("launch", "i4m")) == 2
 
 
 def test_g10_matched_reference_and_batch_arm_serve_the_same_requests_from_launch(tmp_path: Path, monkeypatch):
