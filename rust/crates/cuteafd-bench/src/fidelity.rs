@@ -625,6 +625,22 @@ const QUANT_SELECTION_SETTINGS: &[&str] = &[
 /// definition: the served model id and the snapshot path.
 const QUANT_SELECTION_SERVER_FIELDS: &[&str] = &["model", "snapshot"];
 
+/// Deployment-only settings any pair may change: the listen address and the console
+/// unlock-link command, which embeds that port. Neither reaches a scored row.
+const DEPLOYMENT_SETTINGS: &[&str] = &["listen", "CUTEAFD_CONSOLE_LINK_COMMAND"];
+
+/// The core view's settings. A compact core view frees device memory, so the KV pool the
+/// server sizes from what is left differs too: `CORE_VIEW_CAPACITY_SETTINGS` may change only
+/// beside a core-view change. On its own (or beside a KV format change) a pool change refuses.
+const CORE_VIEW_SETTINGS: &[&str] = &["core-view", "core-view-fingerprint", "CUTEAFD_CORE_VIEW"];
+const CORE_VIEW_CAPACITY_SETTINGS: &[&str] = &["pool-tokens"];
+
+/// The values a run's server recorded for `name` (normally one; duplicates are checked later).
+fn setting_values<'a>(server: &'a serde_json::Value, name: &str) -> Vec<&'a serde_json::Value> {
+    server["settings"].as_array().into_iter().flatten()
+        .filter(|s| s["name"].as_str() == Some(name)).map(|s| &s["value"]).collect()
+}
+
 // Layout/topology and non-numeric endpoint metadata only. Precision, reply format,
 // speculation, concurrency and unknown keys remain identical and fail closed.
 const LAYOUT_SETTINGS: &[&str] = &["split-device", "rtx-gpus", "peers", "spark-count",
@@ -688,7 +704,8 @@ fn comparison_settings(server: &serde_json::Value, cross_checkpoint: bool) -> Re
             }
             seen.insert(name.to_owned(), value.clone());
             // A listed name may also be absent on one arm (an option only one checkpoint takes).
-            if !PRECISION_SETTINGS.contains(&name) && !(cross_checkpoint && QUANT_SELECTION_SETTINGS.contains(&name)) {
+            if !PRECISION_SETTINGS.contains(&name) && !DEPLOYMENT_SETTINGS.contains(&name)
+                && !(cross_checkpoint && QUANT_SELECTION_SETTINGS.contains(&name)) {
                 fixed.insert(name.to_owned(), value.clone());
             }
         }
@@ -790,9 +807,14 @@ pub fn compare_paired(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootst
         Pairing::SameCheckpoint | Pairing::CodeChange | Pairing::LayoutChange => None,
         Pairing::CrossCheckpoint { hub } => Some(cross_checkpoints(a, b, hub)?),
     };
+    let core_view_changed = CORE_VIEW_SETTINGS.iter()
+        .any(|name| setting_values(&a.settings, name) != setting_values(&b.settings, name));
     let settings = |run: &Run| -> Result<serde_json::Value> {
         let mut value = comparison_settings(&run.settings, cross)?;
         if code { value.as_object_mut().unwrap().remove("build"); }
+        if let Some(fixed) = value.get_mut("settings").and_then(|s| s.as_object_mut()).filter(|_| core_view_changed) {
+            for name in CORE_VIEW_CAPACITY_SETTINGS { fixed.remove(*name); }
+        }
         Ok(value)
     };
     let layout_ab = if layout { Some(layout_comparison(a, b)?) } else { None };
@@ -1534,6 +1556,59 @@ mod tests {
             let mut changed = a.clone();
             changed.settings["settings"][index]["value"] = serde_json::json!(value);
             assert!(compare(&changed, &b, 0.005, 0.005, 100, 1).is_err());
+        }
+    }
+
+    #[test]
+    fn pairing_ignores_deployment_settings_and_core_view_pool_but_not_numerics() {
+        // The #610 shape: a K6 core view against the original on one sealed build, each arm on
+        // its own port; the compact view frees device memory, so the derived KV pool differs too.
+        let link = |port: u16| serde_json::json!(format!(
+            "echo \"http://raptor:{port}/console/unlock?token=$(cat ~/.cache/cuteafd/console/secret)\""));
+        let mut b = run(3, 8);
+        b.settings = serde_json::json!({"model": "checkpoint", "settings": [
+            {"name": "listen", "value": "0.0.0.0:8960", "source": "cli"},
+            {"name": "CUTEAFD_CONSOLE_LINK_COMMAND", "value": link(8960), "source": "env"},
+            {"name": "pool-tokens", "value": "5492480", "source": "resolved"},
+            {"name": "core-view", "value": "original", "source": "cli"},
+            {"name": "core-view-fingerprint", "value": "1fd51b2b", "source": "resolved"},
+            {"name": "kv-format", "value": "fp8", "source": "resolved"},
+            {"name": "draft-kv-cache", "value": "fp8", "source": "default"},
+            {"name": "attention-precision", "value": "bf16", "source": "default"},
+            {"name": "draft", "value": "dflash2", "source": "cli"}]});
+        let set = |run: &mut Run, index: usize, value: serde_json::Value| run.settings["settings"][index]["value"] = value;
+        // Another port (and the console link that embeds it) pairs with no other change.
+        let mut a = b.clone();
+        set(&mut a, 0, serde_json::json!("0.0.0.0:8974"));
+        set(&mut a, 1, link(8974));
+        assert!(compare(&a, &b, 0.005, 0.005, 100, 1).unwrap().pass);
+        // So does the pool a core-view change derives, on each scoring shape and in a full decision.
+        set(&mut a, 2, serde_json::json!("5598976"));
+        set(&mut a, 3, serde_json::json!("k6-compact"));
+        set(&mut a, 4, serde_json::json!("919ae148"));
+        assert!(compare(&a, &b, 0.005, 0.005, 100, 1).unwrap().pass);
+        let (mut a_prefill, mut b_prefill) = (a.clone(), b.clone());
+        for r in [&mut a_prefill, &mut b_prefill] {
+            r.path_shape = "prefill-shaped".into();
+            r.verify_rows = None;
+        }
+        assert!(compare_full(&a, &b, &a_prefill, &b_prefill, 100, 1).unwrap().pass);
+        // A pool change without a core-view change refuses, alone or beside a KV format change.
+        let mut pool = b.clone();
+        set(&mut pool, 2, serde_json::json!("5598976"));
+        let mut kv = pool.clone();
+        set(&mut kv, 5, serde_json::json!("i8"));
+        for bad in [&pool, &kv] {
+            let error = compare(bad, &b, 0.005, 0.005, 100, 1).unwrap_err().to_string();
+            assert!(error.contains("different nonprecision server settings"), "{error}");
+        }
+        // Numerics beside the core-view change still refuse: draft KV format, attention
+        // precision, the speculator.
+        for (index, value) in [(6, "bf16"), (7, "fp32"), (8, "mtp")] {
+            let mut bad = a.clone();
+            set(&mut bad, index, serde_json::json!(value));
+            let error = compare(&bad, &b, 0.005, 0.005, 100, 1).unwrap_err().to_string();
+            assert!(error.contains("different nonprecision server settings"), "{index}: {error}");
         }
     }
 
