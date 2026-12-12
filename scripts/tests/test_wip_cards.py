@@ -1849,3 +1849,37 @@ def test_claim_root_fails_closed_on_a_down_staged_spark(monkeypatch):
         _claim(monkeypatch, ['ostrich', 'dodo'], down={'dodo'})
     # An unreachable automatic seed outside the staged hosts is still skipped.
     assert _claim(monkeypatch, ['ostrich', 'emu'], down={'kakapo'})[-2:] == ['kakapo', 'cassowary']
+
+
+def _cleanup(monkeypatch, arm, down):
+    """cleanup()'s targets, with the hosts in `down` unreachable (ssh exit 255)."""
+    import subprocess
+    contacted = []
+
+    def fake_run(cmd, *args, **kwargs):
+        host = 'raptor' if cmd[0] != 'ssh' else cmd[3]
+        contacted.append(host)
+        if host in down:
+            raise subprocess.CalledProcessError(255, cmd, stderr=f'ssh: connect to host {host}: No route to host')
+        return subprocess.CompletedProcess(cmd, 0, 'verified absent', '')
+
+    monkeypatch.setattr(cards, 'run', fake_run)
+    monkeypatch.setattr(cards, 'cleanup_script', lambda *args, **kwargs: 'pass')
+    monkeypatch.setattr(cards, 'NEST_BUILD_AREA', Path('/nonexistent/sparknest/build-cache/wip'))
+    cards.cleanup({'base': {'instance': 'i682', 'slot': 'claude-i682', **arm}}, 'task-682', False)
+    return contacted
+
+
+def test_cleanup_skips_a_down_spark_the_build_did_not_stage_to(monkeypatch, capsys):
+    contacted = _cleanup(monkeypatch, {'staged_hosts': ['ostrich', 'emu']}, down={'dodo'})
+    assert 'dodo' in contacted and contacted[0] == 'raptor'
+    assert '# cleanup skips unreachable dodo: this build did not stage to it' in capsys.readouterr().out
+
+
+def test_cleanup_fails_closed_on_a_down_staged_spark_or_an_old_plan(monkeypatch):
+    import subprocess
+    with pytest.raises(subprocess.CalledProcessError):
+        _cleanup(monkeypatch, {'staged_hosts': ['ostrich', 'dodo']}, down={'dodo'})
+    # A plan from before staged_hosts was recorded cannot tell, so every host stays strict.
+    with pytest.raises(subprocess.CalledProcessError):
+        _cleanup(monkeypatch, {}, down={'dodo'})

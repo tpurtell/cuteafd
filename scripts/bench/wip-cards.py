@@ -5641,12 +5641,24 @@ def cleanup(arms, task, dry, seed=None):
         if 'wip_instance' in arm or 'release' in arm:
             continue  # External sealed builds and release images are never owned by this task.
         hosts = dict.fromkeys(('raptor', *HOSTS, *SEED_HOSTS, *arm.get('seed_candidates', []), *arm.get('cleanup_hosts', []), *([seed] if seed and seed != 'auto' else [])))
+        # Every host is swept, but only raptor and the hosts the slot was staged
+        # to must answer: a Spark the build never staged to (or a seed that did
+        # not compile it) holds none of this root, so while it is unreachable it
+        # is skipped with a note (#682). A plan from before staged_hosts was
+        # recorded keeps every host strict.
+        staged = arm.get('staged_hosts')
+        required = set(hosts) if staged is None else {'raptor', *staged, *([seed] if seed and seed != 'auto' else [])}
         for host in hosts:
             script = cleanup_script(arm, task, local=host == 'raptor')
             cmd = ['python3', '-c', script] if host == 'raptor' else ['ssh', '-o', 'BatchMode=yes', host, shlex.join(['python3', '-c', script])]
             print(shlex.join(cmd))
             if not dry:
-                print(run(cmd).stdout.strip())
+                try:
+                    print(run(cmd).stdout.strip())
+                except subprocess.CalledProcessError as error:
+                    if host in required or error.returncode != 255:
+                        raise
+                    print(f'# cleanup skips unreachable {host}: this build did not stage to it')
         # The instance's sparknest build area (sealed slot archives a non-RoCE seed
         # staged, wip.sh wip_nest_slot_dir) goes with it; it only ever holds ours.
         area = NEST_BUILD_AREA / arm['instance']
@@ -6002,13 +6014,15 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
         seed, arm['seed_explicit'], seed_candidates = resolve_seed(requested, revision, arm['seed_separate'])
         arm['seed_candidates'] = list(seed_candidates)
         arm['cleanup_hosts'] = list(dict.fromkeys(('raptor', *HOSTS, *seed_candidates, seed)))
+        # A coordinator-only slot stages to no Spark: SPARK_COUNT=0, no ranks named.
+        hosts = staging_hosts(union, seed, arm['seed_separate']) if build_role == 'both' else []
+        # Cleanup must reach these; another Spark it may skip while unreachable (#682).
+        arm['staged_hosts'] = list(hosts)
         if not dry:
             # Preserve ownership inventory even if compiling/sealing later fails.
             save(state / 'plan.json', {'task': task, 'arms': arms, 'jobs': []})
         if build_role == 'both' and arm['seed_separate'] and arm['seed_explicit']:
             build_cmd += ['--seed', seed]
-        # A coordinator-only slot stages to no Spark: SPARK_COUNT=0, no ranks named.
-        hosts = staging_hosts(union, seed, arm['seed_separate']) if build_role == 'both' else []
         if build_role == 'both' and len(hosts) > 6:
             raise ValueError(f'{name}: {revision} predates WIP_SEED_HOST, so its wip.sh builds on SPARK_0_HOST and '
                              f'{seed} plus the {len(union)}-Spark union makes {len(hosts)} ranks; use --seed rhea|moa '

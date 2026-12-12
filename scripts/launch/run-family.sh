@@ -134,6 +134,15 @@ marker_launch_hosts() {
   local IFS=,
   printf '%s' "raptor${listed[*]+,${listed[*]}}"
 }
+# A spread checkpoint keeps some files on one Spark only; while SparkNest cannot
+# reach that host, reading them blocks (the CPU planner reads every header).
+# Name the host before the planner instead of hanging until a caller's timeout.
+nest_snapshots_available() {
+  local helper="$repo_root/scripts/lib/nest-availability.py" missing
+  [[ -f "$helper" ]] || return 0
+  missing="$(python3 -I "$helper" "$@")" ||
+    release_die "checkpoint unavailable: ${missing:-SparkNest availability check failed}"
+}
 cleanup_markers=("$HOME"/.cache/cuteafd/instances/*/unconfirmed-containers.json)
 if [[ -e "${cleanup_markers[0]}" ]]; then
   marker_hosts="$(marker_launch_hosts)"
@@ -958,6 +967,7 @@ fi
 release_reject_unused_keys deepseek_v41 $(_v41_allowed_keys)
 readiness_args=(--require-ready)
 [[ -z "$wip_slot" ]] || readiness_args=()
+nest_snapshots_available "$(readlink -f "$hf_home/$snapshot_rel")"
 count_plan="$(docker run --rm --network none "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
   "${count_command[@]}" plan "$(readlink -f "$hf_home/$snapshot_rel")" --fp8-prefill "$(get FP8_PREFILL auto)" --vision "$VISION" --audio "$AUDIO" \
   --deployment "${readiness_args[@]}" "${count_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
@@ -3403,6 +3413,7 @@ audio_encoder_hash=""
       esac
     done < <(compgen -e CUTEAFD_DIAG_)
   fi
+  nest_snapshots_available "$snapshot" ${draft_snapshot:+"$draft_snapshot"}
   plan_json="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${lane_env_args[@]}" -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${chat_template_mounts[@]}" "${wip_mount_args[@]}" "${plan_config_mounts[@]}" \
     "$coordinator_image" cuteafd plan "$snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --attention-placement "$attention_placement" --vision "$vision" --audio "$audio" --deployment "${readiness_args[@]}" \
     "${deployment_args[@]}" "${count_args[@]}" "${exlr8_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \

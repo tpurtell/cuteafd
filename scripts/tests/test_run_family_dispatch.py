@@ -211,6 +211,47 @@ def test_unreadable_cleanup_marker_refuses_every_launch(tmp_path):
     assert marker.read_text() == "{truncated"
 
 
+def _fake_nest(folder: Path, down: dict[str, str], holders: dict[str, list[str]]) -> Path:
+    """A `nest` JSON answer: `down` nodes report errors; a listed file's holders come from the
+    first `holders` key in its name (default h0). The mount is `folder`."""
+    script = folder / "fake-nest.py"
+    script.write_text(f"""import json, os, sys
+down, holders, mount = {down!r}, {holders!r}, {str(folder)!r}
+args = sys.argv[1:]
+with open(os.path.join(mount, "nest-calls"), "a") as calls:
+    calls.write(" ".join(args[:2]) + "\\n")
+if args[:2] == ["--json", "status"]:
+    print(json.dumps({{"mountpoint": mount, "nodes": [{{"name": h, "error": e}} for h, e in down.items()]
+                      + [{{"name": "h0", "error": None}}]}}))
+elif args[:2] == ["--json", "ls"]:
+    entries = [{{"name": n, "kind": "regular", "size": 1 << 30,
+                 "hosts": next((v for k, v in holders.items() if k in n), ["h0"])}} for n in os.listdir(args[2])]
+    print(json.dumps({{"entries": entries}}))
+""")
+    return script
+
+
+def test_checkpoint_on_an_unreachable_spark_fails_fast_naming_the_host(tmp_path):
+    """#682: a spread checkpoint with files only on a down Spark hangs the CPU planner's header reads;
+    the launcher names the host before the planner instead."""
+    fake = _fake_nest(tmp_path, {"h1": "data unavailable: peer 3 unreachable: connect timeout"}, {"config": ["h1"]})
+    result = _family_launch_result(tmp_path, GLMF_CONFIG, "test/glmf", _GLMF_SPARKS.format(1),
+                                   extra_env={"STUB_NEST_JSON": str(fake)})
+    assert result.returncode == 2, result.stderr
+    assert "checkpoint unavailable: 1 file(s) (1.0 GiB) of " in result.stderr
+    assert "are stored only on h1, which SparkNest cannot reach (data unavailable: peer 3 unreachable" in result.stderr
+    assert not any("cuteafd plan" in line and "--deployment" in line for line in result.stderr.splitlines())
+
+
+def test_down_spark_holding_none_of_the_checkpoint_does_not_block(tmp_path):
+    fake = _fake_nest(tmp_path, {"h1": "data unavailable: peer 3 unreachable: connect timeout"},
+                      {"config": ["h0", "h1"]})
+    result = _family_launch_result(tmp_path, GLMF_CONFIG, "test/glmf", _GLMF_SPARKS.format(1),
+                                   extra_env={"STUB_NEST_JSON": str(fake)})
+    assert result.returncode == 0, result.stderr
+    assert "--json ls" in (tmp_path / "nest-calls").read_text(), "the down host made the launcher list the holders"
+
+
 def test_glm_flash_config_goes_to_run_family(tmp_path: Path) -> None:
     repo, hf = _repo(tmp_path), tmp_path / "hf"
     _snapshot(hf, "zai-org/GLM-5.3-Flash", {"model_type": "glm5_next", "num_hidden_layers": 45,
@@ -845,6 +886,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
     copy_input(ROOT / "scripts" / "lib" / "cdi-gpus.sh", repo / "scripts" / "lib")
     copy_input(ROOT / "scripts" / "lib" / "coordinator-gpus.py", repo / "scripts" / "lib")
     copy_input(ROOT / "scripts" / "lib" / "cleanup-markers.py", repo / "scripts" / "lib")
+    copy_input(ROOT / "scripts" / "lib" / "nest-availability.py", repo / "scripts" / "lib")
     # release-common.sh stages serving_capacity.rs through shared_inputs.
     native_v41 = family_config.get("model_type") == "deepseek_v41"
     if native_v41:
@@ -935,6 +977,10 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                                        '[[ -z "${STUB_SSH_DOWN:-}" || " $* " != *" $STUB_SSH_DOWN "* ]] || exit 255; '
                                        '[[ -z "${STUB_CONTAINER_PRESENT:-}" ]] || echo "$STUB_CONTAINER_PRESENT"; exit 0 ;; esac\n'
                                        if tool == "ssh" else '')
+                                    # SparkNest's view for the availability check (STUB_NEST_JSON answers it).
+                                    + ('case "$*" in "--json status"|"--json ls "*) '
+                                       '[[ -z "${STUB_NEST_JSON:-}" ]] || exec python3 "$STUB_NEST_JSON" "$@"; exit 1 ;; esac\n'
+                                       if tool == "nest" else '')
                                     + ('case "$*" in *"python3 -I -"*) echo ' + repr(json.dumps({"bytes": 124211863552, "boot_id": "fixture", "age_seconds": 0, "cached": False})) + '; exit 0 ;; esac\n' if tool == "ssh" else '')
                                     + ('case "$*" in *"docker run --rm"*"python3"*) exit 2 ;; esac\n'
                                        if preflight_error and tool == "ssh" else '') +
