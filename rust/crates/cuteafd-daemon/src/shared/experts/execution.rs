@@ -585,9 +585,7 @@ impl<'weights, 'library> ExpertExecution<'weights, 'library> {
     pub(crate) fn prepare_segments(&mut self, path: &std::path::Path, extent: cuteafd_core::OwnerExtent,
         widths: impl Iterator<Item = usize>) -> Result<()> {
         if !self._weights.is_nvfp4() && extent.segment_rows().is_some() {
-            let compressed = matches!(cuteafd_core::spark_reply::requested().prefill,
-                Some(cuteafd_core::SparkReplyFormat::Fp8 | cuteafd_core::SparkReplyFormat::Nvfp4));
-            self.segments = Some(native_waves::NativeSegments::load(self.library, path, widths, compressed)?);
+            self.segments = Some(native_waves::NativeSegments::load(self.library, path, widths)?);
         }
         Ok(())
     }

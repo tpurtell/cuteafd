@@ -27,11 +27,11 @@ pub(super) struct NativeSegments<'a> {
 }
 
 impl<'a> NativeSegments<'a> {
-    /// `compressed`: the owner's prefill replies are FP8/NVFP4, so every
-    /// width's core program is required (release builds ship it with the
-    /// producers); otherwise a present core program is bound unused.
-    pub(super) fn load(library: &'a NativeLibrary, path: &std::path::Path, widths: impl Iterator<Item = usize>,
-        compressed: bool) -> Result<Self> {
+    /// Bind every width's segments program, and its core-only sibling when
+    /// the bundle ships one. Without the core (bundles built before #667)
+    /// compressed replies keep their singleton units: see [`merge_eligible`].
+    pub(super) fn load(library: &'a NativeLibrary, path: &std::path::Path, widths: impl Iterator<Item = usize>)
+        -> Result<Self> {
         let programs = library.programs()?.with_manifest(path)?;
         let geometry = cuteafd_core::expert_geometry();
         let family = geometry.family().context("unknown native expert geometry")?;
@@ -39,22 +39,13 @@ impl<'a> NativeSegments<'a> {
         let mut bytes = 0;
         for width in widths {
             if loaded.contains_key(&width) { continue; }
-            let name = format!("native_experts_{family}_w{width}_segments");
-            let spec = programs.spec(&name)?;
-            let (layout, size) = cuteafd_loader::serving_capacity::spark_waves::native_segment_layout(spec, geometry, width)?;
-            let core_name = core_name(family, width);
-            let core = if programs.contains(&core_name) {
-                // One arena serves both: the core's planes must be the segments program's.
-                let (core_layout, core_size) = cuteafd_loader::serving_capacity::spark_waves::native_segment_layout(
-                    programs.spec(&core_name)?, geometry, width)?;
-                ensure!(core_layout == layout && core_size == size, "{core_name} scratch differs from {name}");
-                Some(programs.bound(&core_name, &POINTERS[..POINTERS.len() - 1])?)
-            } else {
-                ensure!(!compressed, "missing {core_name} for compressed Spark prefill replies; release builds include it");
-                None
-            };
-            bytes = bytes.max(size);
-            loaded.insert(width, WidthPrograms { segments: programs.bound(&name, &POINTERS)?, core, layout });
+            let lookup = |name: &str| programs.spec_optional(name);
+            let plan = width_plan(family, geometry, width, &lookup)?;
+            bytes = bytes.max(plan.size);
+            let core = plan.core.then(|| programs.bound(&core_name(family, width), &POINTERS[..POINTERS.len() - 1]))
+                .transpose()?;
+            loaded.insert(width, WidthPrograms { segments: programs.bound(&plan.segments, &POINTERS)?, core,
+                layout: plan.layout });
         }
         Ok(Self { programs: loaded, arena: DeviceAllocation::new(library, bytes.try_into()?,
             crate::shared::memory::Tag::workspace("experts/workspace/native_segments"))? })
@@ -216,6 +207,34 @@ pub(super) fn route_plane(kind: cuteafd_ffi::V41ExpertOutputKind, ptr: *mut c_vo
 }
 
 
+struct WidthPlan {
+    segments: String,
+    layout: Vec<(String, u64, u64)>,
+    size: u64,
+    core: bool,
+}
+
+/// One width's programs from the bundle manifest. The segments program is
+/// required; the core-only sibling is optional and, when present, must use the
+/// segments program's scratch planes exactly (one arena serves both).
+fn width_plan<'s>(family: &str, geometry: cuteafd_core::ExpertGeometry, width: usize,
+    lookup: &dyn Fn(&str) -> Result<Option<&'s cuteafd_ffi::programs::ProgramSpec>>) -> Result<WidthPlan> {
+    let segments = format!("native_experts_{family}_w{width}_segments");
+    let spec = lookup(&segments)?.with_context(|| format!("missing {segments}"))?;
+    let (layout, size) = cuteafd_loader::serving_capacity::spark_waves::native_segment_layout(spec, geometry, width)?;
+    let core = core_name(family, width);
+    let core = match lookup(&core)? {
+        Some(spec) => {
+            let (core_layout, core_size) =
+                cuteafd_loader::serving_capacity::spark_waves::native_segment_layout(spec, geometry, width)?;
+            ensure!(core_layout == layout && core_size == size, "{core} scratch differs from {segments}");
+            true
+        }
+        None => false,
+    };
+    Ok(WidthPlan { segments, layout, size, core })
+}
+
 /// Whether a native prefill unit may join a merged wave: its capacity runs
 /// the STREAM recipe the segments program pins (`recipe`), the segments
 /// program is admitted (`core` is whether its core-only sibling is too), and
@@ -303,6 +322,52 @@ mod tests {
         assert!(!merge_eligible(plan.stream_recipe(1024), Some(true), false, V41ExpertOutputKind::Fp32Routes));
         let hybrid = V41ExpertReduction { plane_fold: 3, implementation: 2, ..slices };
         assert!(!merge_eligible(Some(hybrid), Some(true), false, V41ExpertOutputKind::Fp32Routes));
+    }
+
+    /// A release bundle built before #667: FP8/NVFP4 reply producers and the
+    /// width's segments program, but no core-only sibling. The worker still
+    /// admits the segments program; its compressed units run as singletons
+    /// (BF16 units keep merging). A bundle with the core merges compressed
+    /// replies; a core whose scratch differs from its segments program is
+    /// refused at owner admission, never at a wave.
+    #[test]
+    fn release_bundles_without_the_core_keep_compressed_units_as_singletons() {
+        use cuteafd_ffi::{programs::ProgramSpec, V41ExpertOutputKind, V41ExpertReduction};
+        let geometry = cuteafd_core::ExpertGeometry::DEEPSEEK_V4_FLASH;
+        let family = geometry.family().unwrap();
+        let planes = [("meta", 4u64 << 10), ("pair_row", 196_608), ("pair_pos", 196_608), ("act", 30 << 20),
+            ("grouped_routing", 196_608), ("grouped_route", 196_608), ("partial", 805_306_368)];
+        let spec = |name: &str, pointers: usize, scratch: &[(&str, u64)]| ProgramSpec { name: name.into(),
+            pointers: (0..pointers).map(|index| format!("p{index}")).collect(), scalar_kinds: vec![b'i'],
+            scratch: scratch.iter().map(|&(plane, bytes)| (plane.to_owned(), bytes)).collect(), capacity_rows: 8192,
+            geometry: serde_json::json!({ "hidden": geometry.hidden, "intermediate": 512, "experts": geometry.experts,
+                "topk": geometry.topk, "row_addresses": true }) };
+        let segments = spec("native_experts_dsv4f_w512_segments", 15, &planes);
+        let producers = ["expert_reply_native_h4096_1", "expert_reply_native_h4096_2"]
+            .map(|name| ProgramSpec { capacity_rows: 8192, ..spec(name, 4, &[]) });
+        let built_before = [segments.clone(), producers[0].clone(), producers[1].clone()];
+        let plan = |bundle: &[ProgramSpec]| width_plan(family, geometry, 512,
+            &|name: &str| Ok(bundle.iter().find(|spec| spec.name == name)))
+            .map(|plan| (plan.core, plan.size, plan.segments));
+        let (core, size, name) = plan(&built_before).unwrap();
+        assert!(!core && size > 0 && name == "native_experts_dsv4f_w512_segments");
+        let stream = V41ExpertReduction { version: 2, slice_width: 128, fc2_k_steps: 16, plane_count: 1,
+            plane_fold: 4, implementation: 3, mma_k: 32, block_threads: 256, fc1_k_stage: 128 };
+        for compressed in [false, true] {
+            assert_eq!(merge_eligible(Some(stream), Some(core), compressed, V41ExpertOutputKind::Fp32Routes), !compressed);
+        }
+        // The same bundle rebuilt with #667 ships the core over identical planes.
+        let mut rebuilt = built_before.to_vec();
+        rebuilt.push(spec(&core_name(family, 512), 14, &planes));
+        assert!(plan(&rebuilt).unwrap().0);
+        assert!(merge_eligible(Some(stream), Some(true), true, V41ExpertOutputKind::Fp32Routes));
+        let mut skewed = built_before.to_vec();
+        let mut wide = planes;
+        wide[6].1 *= 2;
+        skewed.push(spec(&core_name(family, 512), 14, &wide));
+        assert!(plan(&skewed).is_err_and(|error| error.to_string().contains("scratch differs")));
+        // The segments program itself stays required.
+        assert!(plan(&producers).is_err_and(|error| error.to_string().contains("missing native_experts_dsv4f_w512_segments")));
     }
 
     #[test]
