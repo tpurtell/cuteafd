@@ -130,9 +130,9 @@ running. This does not change the baseline or goldens.
 For matched decode-level card qualification, the card runner supports
 `--adaptive-bar` and `--adaptive-margin` (one clean pair with margin, otherwise
 three paired ratios); see [wip-cards](wip-cards.md) for the evidence contract.
- The driver estimates the
-whole post-build serving lease from matching current card timing where the
-workload is modelled; otherwise it retains the hard-timeout sum. For private or
+The driver budgets the serving lease from matching current card reports or
+planned decode waves, using the hard-timeout sum for unmodelled work. The
+default whole-turn limit is capped at 14,400 s (4 hours). For private or
 complex workloads, `--expected-job CARD=SECONDS` supplies a per-launch elapsed
 estimate (all passes/retries/hooks included), with headroom. `--max-run SECONDS`
 explicitly sets the whole lease's hard limit, not an individual

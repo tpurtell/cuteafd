@@ -702,7 +702,7 @@ def test_serving_budget_short_plain_sweep_uses_measured_startup_and_rates():
     run_s = 6 * (2 + 128 / 80) + 2 * (15 + 4 * (4 + 128 / 80 + 1024 / 400))
     expected = 30 + run_s + 45
     assert budget['jobs'][0]['expected_s'] == pytest.approx(expected)
-    assert budget['max_run_s'] == 6 * (math.ceil(2 * expected) + 75)
+    assert budget['max_run_s'] == 6 * (math.ceil(1.5 * expected) + 75)
     assert budget['max_run_s'] < budget['worst_case_s'] / 10
     assert budget['jobs'][0]['source'] == 'receipt'
 
@@ -725,16 +725,15 @@ def test_serving_budget_retries_and_passes_scale_measured_work_not_startup():
     {'window': {'open': {'timeout_s': 300}}}, {'observer': {'timeout_s': 7200}},
     {'precheck': {'argv': ['custom'], 'timeout_s': 180}},
     {'set': {'MODEL_ID': 'model', 'MODEL_REVISION': 'revision', 'PROFILE': 'nsys'}},
-    {'set': {'MODEL_ID': 'model', 'MODEL_REVISION': 'revision', 'CORE_VIEW': 'k8-compact'}},
 ])
 def test_serving_budget_unknown_workloads_fall_back(entry):
     job = _budget_job(**entry)
     budget = cards.turn_budget([job], reports=[('receipt', _budget_report())])
-    assert budget['max_run_s'] == budget['worst_case_s']
+    assert budget['max_run_s'] == min(cards.DEFAULT_TURN_CAP_S, budget['worst_case_s'])
     assert budget['jobs'][0]['source'] == 'worst-case fallback'
 
 
-@pytest.mark.parametrize('mutation', ['revision', 'topology', 'incomplete', 'nan', 'missing', 'wrong-type'])
+@pytest.mark.parametrize('mutation', ['revision', 'topology', 'incomplete', 'nan', 'missing', 'wrong-type', 'view', 'null'])
 def test_serving_budget_bad_receipts_fall_back(mutation):
     report = _budget_report()
     if mutation == 'revision':
@@ -745,21 +744,51 @@ def test_serving_budget_bad_receipts_fall_back(mutation):
         report['status'] = 'failed'
     elif mutation == 'nan':
         report['server']['readiness_s'] = float('nan')
+    elif mutation == 'null':
+        report = None
+    elif mutation == 'view':
+        report['server']['configuration'] = {'settings': [{'name': 'core-view', 'value': 'k8-compact'}]}
     elif mutation == 'wrong-type':
         report['server'] = None
     else:
         del report['baseline']
     budget = cards.turn_budget([_budget_job()], reports=[('bad', report)])
-    assert budget['max_run_s'] == budget['worst_case_s']
+    assert budget == cards.turn_budget([_budget_job()])
+    assert budget['jobs'][0]['source'] == 'planned decode sweep'
+
+
+def test_serving_budget_unpublished_smoke_sweeps():
+    # #678, four launches with two passes each and no published card.
+    levels = [1, 4, 8, 16, 32, 48, 64]
+    job = _budget_job(profile='smoke', levels=levels, timeout_s=2400, run_timeout_s=3600)
+    del job['entry']['sweep_tokens']
+    budget = cards.turn_budget([job] * 4)
+    wave = sum(2 + 192 * math.sqrt(width) / 20 for width in levels)
+    # Cold startup, smoke panels, six prelude requests, one warm wave and
+    # up to three timed attempts per level per pass, then collection.
+    expected = 180 + 180 + 6 * (2 + 192 / 20) + 2 * (15 + 4 * wave) + 45
+    assert budget['jobs'][0]['expected_s'] == pytest.approx(expected)
+    assert budget['uncapped_s'] == 4 * (math.ceil(1.5 * expected) + 75)
+    assert budget['max_run_s'] == min(14400, budget['uncapped_s'])
+    assert cards.turn_budget([job])['max_run_s'] == budget['uncapped_s'] // 4
+
+
+def test_serving_budget_caps_whole_turn_including_unmodelled_work():
+    jobs = [_budget_job(profile='full')] * 4
+    budget = cards.turn_budget(jobs)
+    assert budget['uncapped_s'] == budget['worst_case_s'] > budget['max_run_s'] == 14400
+    assert cards.turn_budget(jobs, override=20000)['max_run_s'] == 20000
+    assert cards.turn_budget([])['max_run_s'] == 0
 
 
 def test_serving_budget_prefers_explicit_expected_and_caps_estimates():
     job = _budget_job(prefill_lengths=[131072], prefill_purge={'timeout_s': 300})
     budget = cards.turn_budget([job] * 4, expected={'tiny': 180})
-    assert budget['max_run_s'] == 4 * (360 + 75)
+    assert budget['max_run_s'] == 4 * (270 + 75)
     assert budget['jobs'][0]['source'] == 'explicit per-launch estimate'
     capped = cards.turn_budget([job], expected={'tiny': 99999})
-    assert capped['max_run_s'] == capped['worst_case_s']
+    assert capped['uncapped_s'] == capped['worst_case_s']
+    assert capped['max_run_s'] == cards.DEFAULT_TURN_CAP_S
     # Manual whole-turn limits are literal, not multiplied by number of arms.
     assert cards.turn_budget([job] * 4, override=600)['max_run_s'] == 600
     assert cards.turn_budget([job], override=999999)['max_run_s'] == 999999
@@ -774,7 +803,8 @@ def test_serving_budget_long_known_work_and_unknown_arm():
     known = cards.turn_budget([long_job, short_job], reports=[('r', report)])
     assert known['jobs'][0]['max_run_s'] > known['jobs'][1]['max_run_s']
     mixed = cards.turn_budget([long_job, unknown], reports=[('r', report)])
-    assert mixed['jobs'][1]['max_run_s'] == cards.job_max_run(unknown)
+    assert mixed['jobs'][1]['source'] == 'planned decode sweep'
+    assert mixed['jobs'][1]['expected_s'] == cards.sweep_job_estimate(unknown)
     assert mixed['max_run_s'] <= mixed['worst_case_s']
 
 

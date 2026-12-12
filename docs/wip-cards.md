@@ -27,17 +27,20 @@ a renewable estimate. Expiry stops the run, drains active smokes and reports
 failure (124); the individual startup, hook, panel and sweep deadlines are
 unchanged.
 
-For a plain closed-batch `--panels none --levels ...` sweep, the default lease
-uses the locally committed current card report when checkpoint, revision,
-RTX/Spark counts and core view match: measured readiness and decode rates
-size the prelude, all warm/timed waves, allowed dirty retries and same-server
-passes. The estimate includes ordinary launcher/collection overhead, receives
-2x headroom plus teardown allowance (at least 180 s per launch, capped by the
-old worst-case bound), and is summed across scheduled launches. It is a
-scheduling hint, not matched performance evidence; changed arms or cold
-startup can take longer. If there is no usable report or the workload is not
-modelled (e.g. long-context, prefill, custom observer, profiling, verify shapes,
-client or custom hooks), the previous sum-of-hard-timeouts bound is retained.
+For ordinary closed-batch decode sweeps with smoke panels or `--panels none`,
+the driver prefers a committed current card report matching the checkpoint,
+revision, RTX/Spark counts and core view. Without a match it budgets 180 s for
+startup and estimates aggregate throughput at 20 × √width tok/s. Both paths
+include the prelude, one untimed wave per level and pass, timed attempts,
+dirty retries, launcher and collection overhead, plus 180 s for smoke panels
+when selected. These are scheduling estimates. Cold launches or slower arms
+may need more time.
+
+Each launch receives 1.5× its estimate plus teardown allowance, with a 180 s
+minimum and the old worst case as its ceiling. Unmodelled workloads such as
+prefill and profiling contribute their full worst case. The sum across pending
+launches is **capped at 14,400 s (4 hours)** by default. For longer runs set
+`--max-run` explicitly or split the work.
 
 For private cards or complex workloads, supply an evidence-informed
 `--expected-job CARD=SECONDS` (repeat for multiple cards). This is expected
