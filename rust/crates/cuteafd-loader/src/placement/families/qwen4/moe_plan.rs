@@ -1322,10 +1322,9 @@ impl<'a> QwenMoe<'a> {
         ensure!(self.model.publication() == Publication::Exl3,
             "EXL3 routed owners need an MC EXL3 checkpoint");
         if s.sparks > 0 {
-            let package = match experts.codebook {
-                crate::Exl3Codebook::Fitq => "qwen4moe:exl3-k46-fitq".to_string(),
-                codebook => format!("qwen4moe:exl3-k45{}", codebook.package_suffix()),
-            };
+            // The exact package (codebook and routed width): the K2/K3 packages have no Spark
+            // layouts yet and are refused by name (#630); the K4 ones take 1, 2 or 4 Sparks (#614).
+            let package = experts.package();
             crate::plan::experts::spark_serving_recipe(&package, self.model.geometry().moe_intermediate, s.sparks)
                 .map_err(|refusal| anyhow::anyhow!("Qwen4 MoE MC Spark experts: {refusal}"))?;
         }

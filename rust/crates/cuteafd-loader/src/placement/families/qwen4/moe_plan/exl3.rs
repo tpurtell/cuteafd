@@ -39,6 +39,9 @@ impl Exl3Rank {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exl3Experts {
     pub codebook: crate::Exl3Codebook,
+    /// The decoder tiers the catalog resolved (K4/K5 MCG or MUL1, K2/K3, FITQ t4/t6 or t2/t3):
+    /// with the codebook they name the exl3-qwen4moe package ([`Self::package`]).
+    pub tiers: Vec<usize>,
     /// The routed prefill policy the experts run: the requested one when the installed package
     /// ships A8 prefill programs, else exact (`rtx_onboard::exl3_routed_prefill`).
     pub fitq_prefill: crate::plan::fitq_prefill::Policy,
@@ -70,7 +73,13 @@ impl Exl3Experts {
                 fitq_prefill)?;
             Ok(Exl3Rank { regions, workspace })
         }).collect::<Result<Vec<_>>>()?;
-        Ok(Self { codebook: exl3.codebook(), fitq_prefill, rows, layers, ranks })
+        Ok(Self { codebook: exl3.codebook(), tiers: exl3.decoder_tiers().to_vec(), fitq_prefill, rows, layers, ranks })
+    }
+
+    /// The routed package these experts run, as the planner names it (`qwen4moe:exl3-k<tiers>[-mul1|-fitq]`):
+    /// the codebook and the routed width together, so K2/K3 never resolve to a K4 package.
+    pub fn package(&self) -> String {
+        self.codebook.package_name("qwen4moe", &self.tiers).replacen("exl3-qwen4moe-", "qwen4moe:exl3-", 1)
     }
 
     fn workspace_id(rank: usize, name: &str) -> String {

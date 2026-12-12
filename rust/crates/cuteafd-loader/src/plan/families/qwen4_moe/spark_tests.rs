@@ -105,3 +105,40 @@ fn mc_spark_layouts_refuse_uneven_worlds() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Review #2364: the Spark recipe is the exact package of the checkpoint (codebook and routed
+/// width, and the FITQ trellis family), never the codebook's K4 package. Each quant resolves
+/// its own package; the K4 packages take Spark ranks, while MCG-K2, MUL1-K2, FITQ-K2 and
+/// FITQ-K3 are refused by name on the layout path too (#630), at every even world.
+#[test]
+fn mc_spark_layouts_use_each_quants_own_package() -> anyhow::Result<()> {
+    use crate::placement::families::qwen4::moe_plan::{tests::build_union_program_kit, Exl3Experts};
+    for (codebook, bits, tiers, package) in [("mcg", 4, [4, 5], "qwen4moe:exl3-k45"),
+        ("mul1", 4, [4, 5], "qwen4moe:exl3-k45-mul1"), ("fitq", 4, [4, 6], "qwen4moe:exl3-k46-fitq"),
+        ("mcg", 2, [2, 3], "qwen4moe:exl3-k23"), ("mul1", 2, [2, 3], "qwen4moe:exl3-k23-mul1"),
+        ("fitq", 2, [2, 3], "qwen4moe:exl3-k23-fitq"), ("fitq", 3, [2, 3], "qwen4moe:exl3-k23-fitq")] {
+        let label = format!("{codebook} K{bits}");
+        let dir = tempfile::tempdir()?;
+        testing::write_qwen4_moe_mc_snapshot(dir.path(), codebook, bits);
+        let input = PlanInput::open(dir.path())?;
+        let kit = tempfile::tempdir()?;
+        let (manifest, _) = build_union_program_kit(kit.path(), false)?;
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, tiers);
+        let catalog = crate::read_expert_catalog_view(&CheckpointView::select(dir.path(), CoreView::Original)?)?;
+        let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2048, Default::default())?;
+        assert_eq!((experts.package(), experts.tiers.as_slice()), (package.to_string(), &tiers[..]), "{label}");
+        for sparks in [1usize, 2, 4] {
+            let report = input.plan(&options(1, sparks, Some(0), &manifest))?;
+            let refusal = report.hints.iter().find(|h| h.what.contains("no Spark layouts yet"));
+            if bits == 4 {
+                assert!(report.native_serving_admitted && refusal.is_none(), "{label} {sparks} Sparks: {:?}",
+                    report.hints.iter().map(|h| &h.what).collect::<Vec<_>>());
+            } else {
+                assert!(!report.native_serving_admitted && refusal.is_some_and(|h| h.what.contains(package)
+                    && h.what.contains("#630")), "{label} {sparks} Sparks: {:?}",
+                    report.hints.iter().map(|h| &h.what).collect::<Vec<_>>());
+            }
+        }
+    }
+    Ok(())
+}
