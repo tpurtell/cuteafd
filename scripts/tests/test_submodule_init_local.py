@@ -44,10 +44,27 @@ def git(cwd, *args, env=None, check=True):
     return result
 
 
-def run_script(mirrors, worktree):
-    env = {**os.environ, **HERMETIC, "CUTEAFD_GIT_MIRRORS": str(mirrors)}
+def run_script(mirrors, worktree, env=None):
+    env = {**os.environ, **HERMETIC, "CUTEAFD_GIT_MIRRORS": str(mirrors), **(env or {})}
     return subprocess.run(
         [str(SCRIPT), str(worktree)], text=True, capture_output=True, env=env)
+
+
+def git_call_log(root):
+    """(env, log): a PATH whose git records every call to log before running."""
+    shim = root / "shim"
+    shim.mkdir()
+    log = root / "git-calls.log"
+    (shim / "git").write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> {log}\nexec {shutil.which("git")} "$@"\n')
+    (shim / "git").chmod(0o755)
+    return {"PATH": f"{shim}{os.pathsep}{os.environ['PATH']}"}, log
+
+
+def url_writes(log):
+    """Calls that set a submodule.*.url in a repository's config."""
+    return [line for line in log.read_text().splitlines()
+            if " config submodule." in f" {line}" and ".url " in line]
 
 
 @dataclass
@@ -122,40 +139,81 @@ class SubmoduleInitLocalTest(unittest.TestCase):
         # submodule gets a mirror of its own.
         self.assertTrue((fixture.mirrors / "modules-sub.git").is_dir())
         self.assertTrue((fixture.mirrors / "modules-sub-inner.git").is_dir())
-        # Both the recorded URL and the submodule's own remote are the upstream.
+        # The recorded URL is untouched (`submodule add` wrote the upstream), a
+        # nested one is never recorded, and each submodule's remote is the upstream.
         self.assertEqual(git(fixture.super_repo, "config",
                              "submodule.modules/sub.url").stdout.strip(), fixture.middle_url)
-        self.assertEqual(git(sub, "config", "submodule.inner.url").stdout.strip(),
-                         fixture.inner_url)
+        self.assertEqual(git(sub, "config", "submodule.inner.url", check=False).stdout, "")
         self.assertEqual(git(sub, "remote", "get-url", "origin").stdout.strip(),
                          fixture.middle_url)
         self.assertEqual(git(sub / "inner", "remote", "get-url", "origin").stdout.strip(),
                          fixture.inner_url)
         self.assertIn("at pins", result.stdout)
 
-    def test_mirror_url_is_never_written_to_the_superproject_config(self):
-        """Worktrees share one .git/config, so the mirror goes on the command line.
+    def test_no_submodule_url_is_written_to_any_config(self):
+        """Worktrees share one .git/config, so every URL goes on the command line.
 
-        A recorded mirror URL, even briefly, is read by a concurrent checkout in
-        another worktree as the submodule's upstream (#659 job 12795).
+        A recorded URL, even briefly, is read by a concurrent checkout in another
+        worktree as the submodule's upstream (#659 job 12795, review #2480).
         """
-        fixture = self.fixture()
-        shim = fixture.root / "shim"
-        shim.mkdir()
-        log = fixture.root / "git-calls.log"
-        real_git = shutil.which("git")
-        (shim / "git").write_text(
-            f'#!/bin/sh\nprintf "%s\\n" "$*" >> {log}\nexec {real_git} "$@"\n')
-        (shim / "git").chmod(0o755)
-        env = {**os.environ, **HERMETIC, "CUTEAFD_GIT_MIRRORS": str(fixture.mirrors),
-               "PATH": f"{shim}{os.pathsep}{os.environ['PATH']}"}
-        result = subprocess.run([str(SCRIPT), str(fixture.super_repo)], text=True,
-                                capture_output=True, env=env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        writes = [line for line in log.read_text().splitlines()
-                  if " config submodule." in f" {line}" and str(fixture.mirrors) in line]
-        self.assertEqual(writes, [])
-        self.assertIn(str(fixture.mirrors), log.read_text())
+        for mirrors in ("store", "off"):
+            with self.subTest(mirrors=mirrors):
+                fixture = self.fixture()
+                env, log = git_call_log(fixture.root)
+                store = fixture.mirrors if mirrors == "store" else "off"
+                result = run_script(store, fixture.super_repo, env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(url_writes(log), [])
+                self.assertEqual(
+                    git(fixture.super_repo / "modules/sub/inner", "rev-parse",
+                        "HEAD").stdout.strip(), fixture.inner_pin)
+
+    def test_worktrees_pinning_different_urls_each_use_their_own(self):
+        """A second worktree whose .gitmodules names another upstream for the same
+        submodule clones from that upstream, leaves the shared recorded URL alone,
+        and the first worktree still clones from its own (review #2480)."""
+        for mirrors in ("store", "off"):
+            with self.subTest(mirrors=mirrors):
+                fixture = self.fixture()
+                store = fixture.mirrors if mirrors == "store" else "off"
+                other_url = str(fixture.root / "middle-other.git")
+                git(fixture.root, "clone", "-q", "--bare", fixture.middle_url, other_url)
+                other = fixture.root / "other"
+                git(fixture.super_repo, "worktree", "add", "-q", "-b", "other", str(other))
+                git(other, "config", "-f", ".gitmodules", "submodule.modules/sub.url", other_url)
+                git(other, "commit", "-qam", "move the submodule upstream")
+                git(fixture.super_repo, "submodule", "deinit", "-f", "modules/sub")
+                shutil.rmtree(fixture.super_repo / ".git/modules/modules/sub")
+                # Shared config records the first worktree's upstream, as an older
+                # init of the main checkout leaves it (deinit dropped the record).
+                shared = ("config", "submodule.modules/sub.url")
+                git(fixture.super_repo, *shared, fixture.middle_url)
+
+                # The other worktree must not reach the first worktree's upstream.
+                Path(fixture.middle_url).rename(fixture.middle_url + ".away")
+                result = run_script(store, other)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(git(other / "modules/sub", "rev-parse", "HEAD").stdout.strip(),
+                                 fixture.middle_pin)
+                self.assertEqual(git(other / "modules/sub", "remote", "get-url",
+                                     "origin").stdout.strip(), other_url)
+                self.assertEqual(git(fixture.super_repo, *shared).stdout.strip(),
+                                 fixture.middle_url)
+
+                # And the first worktree must not reach the other's.
+                Path(fixture.middle_url + ".away").rename(fixture.middle_url)
+                Path(other_url).rename(other_url + ".away")
+                if mirrors == "store":
+                    shutil.rmtree(fixture.mirrors)
+                result = run_script(store, fixture.super_repo)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                sub = fixture.super_repo / "modules/sub"
+                self.assertEqual(git(sub, "rev-parse", "HEAD").stdout.strip(),
+                                 fixture.middle_pin)
+                self.assertEqual(git(sub, "remote", "get-url", "origin").stdout.strip(),
+                                 fixture.middle_url)
+                self.assertEqual(git(fixture.super_repo, *shared).stdout.strip(),
+                                 fixture.middle_url)
 
     def test_default_worktree_is_the_checkout_containing_the_script(self):
         fixture = self.fixture()

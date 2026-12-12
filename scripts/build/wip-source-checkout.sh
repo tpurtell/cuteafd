@@ -18,10 +18,13 @@ git -C "$repo" worktree add --detach "$dest" "$rev" >/dev/null
 
 # submodule_from_local SUPER PATH MODULES_DIR: initialize PATH inside SUPER from
 # MODULES_DIR/PATH when that store holds the pinned commit, else from its URL.
-# The upstream URL comes from SUPER's own .gitmodules, never from the recorded
-# submodule.<name>.url: worktrees share one .git/config, and a concurrent
-# submodule-init-local elsewhere may hold a mirror path there for a moment
-# (#659 job 12795 read it and failed the source lock's repository check).
+# The upstream URL comes from SUPER's own .gitmodules and goes on the command
+# line; the recorded submodule.<name>.url is neither read nor written: worktrees
+# share one .git/config, so another worktree may pin a different URL there (#659
+# job 12795 read a concurrent mirror path and failed the lock's repository
+# check). No `submodule init` either, since it would record the URL; the
+# submodule.<name>.active flag it would set (needed by `git submodule status`,
+# which wip-cards checks) is recorded only when missing and names no URL.
 submodule_from_local() {
   local super="$1" path="$2" modules="$3" pinned name url reference
   pinned="$(git -C "$super" ls-tree HEAD -- "$path" | awk '$2 == "commit" {print $3}')"
@@ -30,7 +33,6 @@ submodule_from_local() {
     awk -v p="$path" '$2 == p {sub(/^submodule\./, "", $1); sub(/\.path$/, "", $1); print $1; exit}')"
   [[ -n "$name" ]] || { echo "$path has no .gitmodules entry in $super" >&2; return 2; }
   url="$(git -C "$super" config -f .gitmodules --get "submodule.$name.url")"
-  git -C "$super" submodule init -q -- "$path"
   reference="$modules/$path"
   if [[ -d "$reference" ]] && git -C "$reference" cat-file -e "$pinned^{commit}" 2>/dev/null; then
     git -C "$super" -c protocol.file.allow=always -c "submodule.$name.url=$reference" \
@@ -41,6 +43,9 @@ submodule_from_local() {
     git -C "$super" -c "submodule.$name.url=$url" submodule update -q -- "$path"
   fi
   git -C "$super/$path" remote set-url origin "$url"
+  if [[ "$(git -C "$super" config --type=bool "submodule.$name.active" 2>/dev/null)" != true ]]; then
+    git -C "$super" config "submodule.$name.active" true
+  fi
 }
 
 submodule_from_local "$dest" third_party/sparkinfer "$common/modules"
