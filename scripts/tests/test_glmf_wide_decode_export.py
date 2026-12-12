@@ -2737,8 +2737,8 @@ print(json.dumps({
     assert payload["cuda_initialized"] is False
     assert payload["q4_live_bms"] == []
     assert payload["q4m_live_bms"] == []
-    assert payload["q4m_total"] == 62
-    assert payload["q4m_live_total"] == 29
+    assert payload["q4m_total"] == 62 + 7  # the pinned fork's MC compact-core seams (#610)
+    assert payload["q4m_live_total"] == 29 + 6  # and their six live decode twins
     bms = payload["bms"]
     expected = {}
     for tag, fmt in (("i4m", "i4m"), ("i8_i4m", "i8:i4m")):
