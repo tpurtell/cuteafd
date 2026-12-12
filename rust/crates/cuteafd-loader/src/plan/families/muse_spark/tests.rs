@@ -278,7 +278,7 @@ fn check_graph_reserve_override(name: &str, cases: &[(usize, usize)]) {
         assert!(report.fits);
         assert_eq!(report.onboard_layers, Some(placement.onboard_layers));
         for gpu in 0..gpus {
-            let policy = crate::serving_capacity::muse_graphs::policy(gpus, placement.onboard_layers, gpu, true).unwrap();
+            let policy = crate::serving_capacity::muse_graphs::policy(gpus, placement.onboard_layers, gpu, true, false).unwrap();
             let breakdown = crate::placement::reserve::breakdown(format!("gpu{gpu}"),
                 cuteafd_core::memory_policy::DeviceKind::Gpu, crate::placement::inventory::PRO_TOTAL_BYTES,
                 0, &placement.items[gpu]);
@@ -774,7 +774,7 @@ fn host_contract_admits_all_phases_and_preserves_host_refusal(input: &testing::B
             let peak_live = 1 + crate::push_load::COPY_STREAMS as u64 + 1;
             let slabs = crate::placement::planner::cuda_stream_slab_bytes(peak_live).unwrap();
             // The resident graph reserve (an untraced onboarding count charges the Muse x ranks envelope).
-            let graphs = crate::serving_capacity::muse_graphs::policy(2, placement.onboard_layers, gpu, true).unwrap().bytes;
+            let graphs = crate::serving_capacity::muse_graphs::policy(2, placement.onboard_layers, gpu, true, false).unwrap().bytes;
             assert_eq!(row.opaque, slabs + tails + mappings + graphs,
                 "driver stream slabs, target arena tail, physical pinned mappings and graph reserve at {:?}", row.phase);
         }

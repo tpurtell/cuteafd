@@ -32,9 +32,28 @@ pub(crate) const PREFIX: &str = "model.language_model.";
 pub(crate) struct Qwen4Layer<'a> {
     pub attention: Qwen4Attention,
     operands: HashMap<&'static str, Allocation<'a>>,
-    /// An MC compact view's trellis keep-list projections of this layer, by short name
-    /// ([`COMPACT_PROJECTIONS`]); empty for a BF16 (or FP8) layer.
-    core: BTreeMap<&'static str, CoreWeights<'a>>,
+    /// An MC split view's keep-list projections of this layer, by short name
+    /// ([`COMPACT_PROJECTIONS`]): all trellis (k8/k6-compact) or all block FP8 (fp8-compact);
+    /// empty for a fused BF16 (or Flash Next FP8) layer.
+    core: BTreeMap<&'static str, SplitWeights<'a>>,
+}
+
+/// One whole keep-list projection of a split layer.
+pub(crate) enum SplitWeights<'a> {
+    /// A compact view's trellis module.
+    Trellis(CoreWeights<'a>),
+    /// fp8-compact: row-major E4M3 `[n, k]` with FP32 `[n/128, k/128]` block scales, converted
+    /// from the original BF16 at load (the BF16 copy is never resident).
+    Fp8 { values: Allocation<'a>, scales: Allocation<'a>, shape: [usize; 2] },
+}
+
+impl<'a> SplitWeights<'a> {
+    fn allocations(&self) -> Vec<&Allocation<'a>> {
+        match self {
+            Self::Trellis(w) => vec![&w.payload, &w.suh, &w.svh],
+            Self::Fp8 { values, scales, .. } => vec![values, scales],
+        }
+    }
 }
 
 /// A compact layer's trellis projections: (short name, checkpoint stem under the layer).
@@ -47,18 +66,38 @@ pub(crate) const COMPACT_PROJECTIONS: [(&str, &str); 11] = [
 ];
 
 impl<'a> Qwen4Layer<'a> {
-    /// The trellis projection `name` of a compact layer.
-    pub fn trellis(&self, name: &str) -> Result<&CoreWeights<'a>> {
-        self.core.get(name).with_context(|| format!("compact layer has no trellis {name}"))
+    /// The split projection `name` of a compact or fp8-compact layer.
+    pub fn split(&self, name: &str) -> Result<&SplitWeights<'a>> {
+        self.core.get(name).with_context(|| format!("split layer has no projection {name}"))
     }
 
-    /// Whether the layer holds an MC compact view's trellis keep-list.
+    /// Whether the layer holds an MC split view's keep-list (trellis or block FP8) and runs
+    /// the stage programs between its projections.
     pub fn compact(&self) -> bool {
         !self.core.is_empty()
     }
 
+    /// Whether the split keep-list is block FP8 (fp8-compact).
+    pub fn fp8_split(&self) -> bool {
+        self.core.values().any(|w| matches!(w, SplitWeights::Fp8 { .. }))
+    }
+
     /// Every trellis projection, by short name.
     pub fn trellis_projections(&self) -> impl Iterator<Item = (&'static str, &CoreWeights<'a>)> {
+        self.core.iter().filter_map(|(name, weights)| match weights {
+            SplitWeights::Trellis(weights) => Some((*name, weights)),
+            SplitWeights::Fp8 { .. } => None,
+        })
+    }
+
+    /// The device ranges of every split projection's weights, in name order (L2 prefetch).
+    pub fn split_ranges(&self) -> Vec<crate::shared::l2_prefetch::Range> {
+        self.core.values().flat_map(SplitWeights::allocations)
+            .map(|a| (a.buffer.ptr.cast_const(), a.buffer.bytes)).collect()
+    }
+
+    /// Every split projection (trellis or block FP8), by short name.
+    pub fn split_projections(&self) -> impl Iterator<Item = (&'static str, &SplitWeights<'a>)> {
         self.core.iter().map(|(name, weights)| (*name, weights))
     }
 }
@@ -84,7 +123,7 @@ impl Qwen4Layer<'_> {
     }
 
     fn allocations(&self) -> impl Iterator<Item = &Allocation<'_>> {
-        self.operands.values().chain(self.core.values().flat_map(|w| [&w.payload, &w.suh, &w.svh]))
+        self.operands.values().chain(self.core.values().flat_map(SplitWeights::allocations))
     }
 
     pub fn bytes(&self) -> usize {
@@ -98,9 +137,12 @@ impl Qwen4Layer<'_> {
         Ok(device)
     }
 
-    /// A compact layer holds its attention's trellis keep-list, the shared expert's, and no
-    /// BF16 or E4M3 copy of any of them.
+    /// A split layer holds its attention's keep-list, the shared expert's, all in one split
+    /// representation, and no BF16 or fused E4M3 copy of any of them.
     fn check_compact_residency(&self) -> Result<()> {
+        let fp8 = self.fp8_split();
+        ensure!(self.core.values().all(|w| matches!(w, SplitWeights::Fp8 { .. }) == fp8),
+            "a split layer mixes trellis and block FP8 projections");
         let attention: &[&str] = match self.attention {
             Qwen4Attention::Gdn => &["qkv", "z", "out"],
             Qwen4Attention::Full => &["q", "k", "v", "index_qk", "o"],
@@ -108,7 +150,7 @@ impl Qwen4Layer<'_> {
         let expected = attention.iter().chain(&["shared.gate", "shared.up", "shared.down"]).copied()
             .collect::<std::collections::BTreeSet<_>>();
         ensure!(self.core.keys().copied().collect::<std::collections::BTreeSet<_>>() == expected,
-            "compact layer trellis projections {:?} differ from {expected:?}", self.core.keys().collect::<Vec<_>>());
+            "split layer projections {:?} differ from {expected:?}", self.core.keys().collect::<Vec<_>>());
         for name in BF16_PROJECTION_OPERANDS.iter().copied().chain(["shared.w_gate_up", "shared.w_down"]) {
             let (q, s) = fp8_operands(name).unwrap_or((name, name));
             ensure!(![name, q, s].iter().any(|n| self.operands.contains_key(n)),
@@ -161,15 +203,23 @@ pub(crate) enum Qwen4Head<'a> {
     Fp8 { values: Allocation<'a>, scales: Allocation<'a> },
     /// An MC compact view's trellis LM head (F32 logits through the dense trellis programs).
     Trellis(CoreWeights<'a>),
+    /// An MC fp8-compact view's LM head: row-major E4M3 with FP32 128x128 block scales (F32
+    /// logits through the native FP8 projection programs).
+    BlockFp8 { values: Allocation<'a>, scales: Allocation<'a> },
 }
 
 impl Qwen4Head<'_> {
     pub fn allocations(&self) -> Vec<&Allocation<'_>> {
         match self {
             Self::Bf16(w) => vec![w],
-            Self::Fp8 { values, scales } => vec![values, scales],
+            Self::Fp8 { values, scales } | Self::BlockFp8 { values, scales } => vec![values, scales],
             Self::Trellis(w) => vec![&w.payload, &w.suh, &w.svh],
         }
+    }
+
+    /// Whether the head belongs to an MC split view (trellis or block FP8).
+    pub fn split(&self) -> bool {
+        matches!(self, Self::Trellis(_) | Self::BlockFp8 { .. })
     }
 
     pub fn bytes(&self) -> usize {
@@ -206,20 +256,23 @@ impl Qwen4Weights<'_> {
             let which = if index < self.layers.len() { format!("layer {index}") } else { "the MTP layer".into() };
             projections += layer.check_single_residency(fp8_projections).context(which)?;
         }
-        ensure!(!matches!(self.head, Qwen4Head::Trellis(_)), "a compact view's LM head is trellis");
+        ensure!(!self.head.split(), "a split view's LM head is trellis or block FP8");
         ensure!(self.head.is_fp8() == fp8_head, "the LM head is {} but {} was selected",
             if self.head.is_fp8() { "FP8" } else { "BF16" }, if fp8_head { "FP8" } else { "BF16" });
         Ok((projections, self.head.bytes()))
     }
 
-    /// An MC compact view (#610): every target layer and the head hold the trellis keep-list
-    /// and nothing else in its place (the arenas fixed each owner's bytes).
+    /// An MC split view (compact #610, fp8-compact #613): every target layer and the head hold
+    /// the keep-list in the view's one split representation and nothing else in its place (the
+    /// arenas fixed each owner's bytes).
     pub fn check_compact_residency(&self) -> Result<()> {
-        ensure!(self.mtp.is_none(), "a compact view runs no native MTP layer");
+        ensure!(self.mtp.is_none(), "a split view runs no native MTP layer");
+        let fp8 = matches!(self.head, Qwen4Head::BlockFp8 { .. });
         for (index, layer) in self.layers.iter().enumerate() {
             layer.check_compact_residency().with_context(|| format!("layer {index}"))?;
+            ensure!(layer.fp8_split() == fp8, "layer {index}: split representation differs from the LM head's");
         }
-        ensure!(matches!(self.head, Qwen4Head::Trellis(_)), "a compact view's LM head is trellis");
+        ensure!(self.head.split(), "a split view's LM head is trellis or block FP8");
         Ok(())
     }
 }
@@ -425,14 +478,51 @@ impl<'a> Qwen4Loader<'a> {
             self.one(&format!("{prefix}.input_mix_weight_up.weight"))?])
     }
 
-    /// Target layer `layer` over the view's compact keep-list `core` (empty: BF16 projections).
-    fn layer_in(&self, cfg: &Qwen4Config, core: &BTreeMap<String, CoreProjection>, layer: usize)
-        -> Result<Qwen4Layer<'a>> {
+    /// Target layer `layer` over the view's split keep-list `core` (empty: BF16 projections).
+    fn layer_in(&self, cfg: &Qwen4Config, core: &SplitKeep, layer: usize) -> Result<Qwen4Layer<'a>> {
         let p = format!("{PREFIX}layers.{layer}");
-        if core.contains_key(&format!("{p}.mlp.shared_expert.down_proj")) {
+        if core.contains(&format!("{p}.mlp.shared_expert.down_proj")) {
             return self.compact_layer_at(core, &p, cfg.attention[layer], cfg.ple_layers.contains(&layer));
         }
         self.layer_at(cfg, &p, cfg.attention[layer], cfg.ple_layers.contains(&layer))
+    }
+
+    /// One whole keep-list projection of the view's split core into this rank's target arena:
+    /// a compact view's trellis module, or fp8-compact's block FP8 conversion of the original.
+    fn split(&self, core: &SplitKeep, stem: &str) -> Result<SplitWeights<'a>> {
+        if core.trellis.contains_key(stem) {
+            return Ok(SplitWeights::Trellis(self.trellis(&core.trellis, stem)?));
+        }
+        let shape = *core.fp8.get(stem).with_context(|| format!("{stem}: not in the split keep-list"))?;
+        let (values, scales) = self.block_fp8_projection(stem, shape)?;
+        Ok(SplitWeights::Fp8 { values, scales, shape })
+    }
+
+    /// The fp8-compact conversion of the BF16 keep-list projection `stem` `[n, k]` into its
+    /// final arena slots: row-major E4M3 and FP32 128x128 block scales by the shared push
+    /// loader's `FP8_RECIPE` (amax/448, round to nearest even). The BF16 rows are staged only.
+    fn block_fp8_projection(&self, stem: &str, shape: [usize; 2]) -> Result<(Allocation<'a>, Allocation<'a>)> {
+        use crate::shared::native_attention::{attention_records, AttentionRecord};
+        use cuteafd_loader::families::qwen4::weight_layout::{fp8_arena_names, fp8_weight};
+        let _memory_format = cuteafd_ffi::memory_ledger::format("fp8");
+        let name = format!("{stem}.weight");
+        ensure!(self.checkpoint.converts_to_fp8(&name), "{name}: fp8-compact does not select this projection");
+        let layout = fp8_weight(stem, shape);
+        let extents = layout.allocation_extents()?;
+        let [values_name, scales_name] = fp8_arena_names(stem);
+        let values = self.allocate(&values_name, usize::try_from(extents[0])?)?;
+        let scales = self.allocate(&scales_name, usize::try_from(extents[1])?)?;
+        let records = attention_records(&self.checkpoint.snapshot, &self.checkpoint.projection(stem)?,
+            cuteafd_loader::plan::checkpoint::CoreView::Fp8Compact, &layout,
+            cuteafd_loader::formats::native_attention::Fp8Role::exact("Qwen4 MoE keep-list projection", true),
+            crate::shared::fp8_linear::Fp8Scales::Amax, values.buffer, Some(scales.buffer))?;
+        for record in records {
+            match record {
+                AttentionRecord::Operand(operand) => self.dense.operand(operand)?,
+                AttentionRecord::Step(step) => self.dense.step(step, self.stream)?,
+            }
+        }
+        Ok((values, scales))
     }
 
     /// One whole trellis projection of the view's keep-list into this rank's target arena.
@@ -447,7 +537,7 @@ impl<'a> Qwen4Loader<'a> {
     /// A compact layer under `p`: the hyper-connection sites, router, PLE and GDN/attention
     /// vectors as the BF16 layer has them; the keep-list as trellis; the GDN `w_ba = [in_proj_b;
     /// in_proj_a]` and the shared-expert gate `shared.w_gate` [1, H] in BF16.
-    fn compact_layer_at(&self, core: &BTreeMap<String, CoreProjection>, p: &str,
+    fn compact_layer_at(&self, core: &SplitKeep, p: &str,
         attention: Qwen4Attention, ple: bool) -> Result<Qwen4Layer<'a>> {
         let mut ops: HashMap<&'static str, Allocation<'a>> = HashMap::new();
         for (site, names) in [("attn_hyper_connection", ["attn.norm", "attn.w_di", "attn.w_up"]),
@@ -456,11 +546,11 @@ impl<'a> Qwen4Loader<'a> {
                 ops.insert(name, value);
             }
         }
-        let mut trellis = BTreeMap::new();
+        let mut split = BTreeMap::new();
         let mut load = |names: &[&'static str]| -> Result<()> {
             for &name in names {
                 let (_, stem) = COMPACT_PROJECTIONS.iter().find(|(short, _)| *short == name).expect("compact name");
-                trellis.insert(name, self.trellis(core, &format!("{p}.{stem}"))?);
+                split.insert(name, self.split(core, &format!("{p}.{stem}"))?);
             }
             Ok(())
         };
@@ -489,7 +579,7 @@ impl<'a> Qwen4Loader<'a> {
         load(&["shared.gate", "shared.up", "shared.down"])?;
         ops.insert("shared.w_gate", self.one(&m("shared_expert_gate.weight"))?);
         if ple { self.ple_operands(p, &mut ops)?; }
-        Ok(Qwen4Layer { attention, operands: ops, core: trellis })
+        Ok(Qwen4Layer { attention, operands: ops, core: split })
     }
 
     fn ple_operands(&self, p: &str, ops: &mut HashMap<&'static str, Allocation<'a>>) -> Result<()> {
@@ -584,10 +674,19 @@ impl<'a> Qwen4Loader<'a> {
             return loader.model_placed(cfg, owners, ranks, mtp, fp8_head);
         }
         let _entry = ranks[0].0.enter()?;
-        let core = cuteafd_loader::families::qwen4::weight_layout::compact_core(self.checkpoint, cfg)?;
-        let head = if core.contains_key("lm_head") {
-            ensure!(!fp8_head, "a compact view's trellis LM head has no E4M3 copy");
-            Qwen4Head::Trellis(self.trellis(&core, "lm_head")?)
+        let core = SplitKeep {
+            trellis: cuteafd_loader::families::qwen4::weight_layout::compact_core(self.checkpoint, cfg)?,
+            fp8: cuteafd_loader::families::qwen4::weight_layout::fp8_core(self.checkpoint, cfg)?,
+        };
+        let head = if core.contains("lm_head") {
+            ensure!(!fp8_head, "a split view's LM head has no separate E4M3 copy");
+            match self.split(&core, "lm_head")? {
+                SplitWeights::Trellis(weights) => Qwen4Head::Trellis(weights),
+                SplitWeights::Fp8 { values, scales, shape } => {
+                    ensure!(shape == [cfg.vocab_size, cfg.hidden], "the fp8-compact LM head is [vocab, hidden]");
+                    Qwen4Head::BlockFp8 { values, scales }
+                }
+            }
         } else if fp8_head {
             let tensor = self.tensor("lm_head.weight")?;
             ensure!(tensor.meta.dtype == DType::Bf16 && tensor.meta.shape == [cfg.vocab_size, cfg.hidden],
@@ -647,6 +746,19 @@ impl<'a> Qwen4Loader<'a> {
     }
 }
 
+/// The split keep-list of the loaded view: a compact view's trellis modules or fp8-compact's
+/// converted BF16 shapes (both empty at the original view).
+struct SplitKeep {
+    trellis: BTreeMap<String, CoreProjection>,
+    fp8: BTreeMap<String, [usize; 2]>,
+}
+
+impl SplitKeep {
+    fn contains(&self, stem: &str) -> bool {
+        self.trellis.contains_key(stem) || self.fp8.contains_key(stem)
+    }
+}
+
 #[cfg(test)]
 #[path = "coordinator_golden_tests.rs"]
 mod coordinator_golden_tests;
@@ -654,6 +766,72 @@ mod coordinator_golden_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// fp8-compact (#613): the coordinator arena carries exactly one E4M3 values slot and one
+    /// FP32 block-scale slot per keep-list projection (no BF16 copy), and the shared push
+    /// loader's conversion records for each one quantize every source row once, by the
+    /// FP8_RECIPE (amax, 128x128 blocks), into exactly those slots.
+    #[test]
+    fn fp8_compact_keep_list_converts_into_its_admitted_arena_slots() -> Result<()> {
+        use crate::shared::experts::rtx::dense::Job;
+        use crate::shared::native_attention::{attention_records, AttentionRecord};
+        use cuteafd_loader::families::qwen4::weight_layout::{coordinator_arenas, fp8_arena_names, fp8_core, fp8_weight};
+        use cuteafd_loader::plan::checkpoint::{CheckpointView, CoreView};
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_qwen4_moe_mc_snapshot(dir.path(), "mcg", 4);
+        let checkpoint = Checkpoint::open_view(&CheckpointView::select(dir.path(), CoreView::Fp8Compact)?)?;
+        let cfg = Qwen4Config::from_moe_hf(&checkpoint.config)?;
+        let keep = fp8_core(&checkpoint, &cfg)?;
+        assert_eq!(keep.len(), 261);
+        let mut multi_step = false;
+        let arenas = coordinator_arenas(&checkpoint, &cfg, &vec![0; cfg.layers], 1, false, Default::default(), 0)?;
+        let views = arenas.iter().flat_map(|(_, layout)| layout.views().iter().map(|(name, v)| (name.clone(), v.bytes())))
+            .collect::<BTreeMap<_, _>>();
+        for (stem, &[n, k]) in &keep {
+            let [values, scales] = fp8_arena_names(stem);
+            assert_eq!(views.get(&values).copied(), Some((n * k).max(256)), "{stem}");
+            assert_eq!(views.get(&scales).copied(), Some((n / 128 * (k / 128) * 4).max(256)), "{stem}");
+            assert!(!views.keys().any(|name| name.starts_with(&format!("{stem}.weight")) && *name != values
+                && *name != scales), "{stem}: no BF16 copy is resident");
+            let layout = fp8_weight(stem, [n, k]);
+            let buffer = |ptr: usize, bytes| cuteafd_ffi::CuteafdDeviceBuffer { ptr: ptr as *mut _, bytes, device_id: 0, flags: 0 };
+            let records = attention_records(dir.path(), &checkpoint.projection(stem)?, CoreView::Fp8Compact, &layout,
+                cuteafd_loader::formats::native_attention::Fp8Role::exact("Qwen4 MoE keep-list projection", true),
+                crate::shared::fp8_linear::Fp8Scales::Amax, buffer(1 << 20, n * k), Some(buffer(1 << 40, n / 128 * (k / 128) * 4)))?;
+            // Steps stage contiguous 128-row source windows in order; each window's job reads
+            // staging-local rows 0..len and writes exactly that window's E4M3 rows and FP32
+            // block-scale rows, so the steps tile both arena slots once, with no gap or overlap.
+            let (q_base, scale_base, scale_row) = (1usize << 20, 1usize << 40, k / 128 * 4);
+            let mut next = 0;
+            let mut steps = 0;
+            for record in records {
+                let AttentionRecord::Step(step) = record else { panic!("{stem}: BF16 sources convert in staged steps") };
+                steps += 1;
+                let start = next;
+                for rect in &step.rects {
+                    assert_eq!((rect.name.as_str(), rect.row_bytes, rect.cols.clone()),
+                        (format!("{stem}.weight").as_str(), k * 2, 0..k * 2), "{stem}: whole BF16 source rows");
+                    assert_eq!(rect.rows.start, next, "{stem}: source windows are contiguous and in order");
+                    next = rect.rows.end;
+                }
+                assert!(start % 128 == 0 && next > start && (next % 128 == 0 || next == n), "{stem}: {start}..{next}");
+                let [job] = step.jobs.as_slice() else { panic!("{stem}: one quant job per step") };
+                let Job::Quant { rows: window, pitch, col0, cols, layout, rule, target } = job else { panic!("{stem}: quant job") };
+                assert!(matches!(layout, crate::shared::fp8_load_quant::Layout::Block)
+                    && *rule == crate::shared::fp8_linear::Fp8Scales::Amax, "{stem}");
+                assert_eq!((window.clone(), *pitch, *col0, *cols), (0..next - start, k, 0, k), "{stem}: staging-local rows");
+                assert_eq!((target.q.ptr as usize, target.q.bytes, target.q_stride), (q_base + start * k, (next - start) * k, k),
+                    "{stem}: values window {start}..{next}");
+                assert_eq!((target.scales.ptr as usize, target.scales.bytes),
+                    (scale_base + start / 128 * scale_row, (next - start).div_ceil(128) * scale_row),
+                    "{stem}: scale rows of window {start}..{next}");
+            }
+            assert_eq!(next, n, "{stem}: every source row quantizes once");
+            multi_step |= steps > 1;
+        }
+        assert!(multi_step, "a keep-list projection (the head) spans several staging steps");
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires an allocated CPU build slot and explicit NVMe fixture directory"]

@@ -352,8 +352,8 @@ def ref_names(directory: Path) -> dict[str, list[str]]:
     return names
 
 
-def resolve(refs: list[Ref], hub: Path) -> list[Pin]:
-    """Group the tree's refs into pins, attributing kind, full revision and cache state."""
+def identify(refs: list[Ref], hub: Path) -> list[Pin]:
+    """Attribute kind and full revision without opening refs or snapshot files."""
     by_sha: dict[str, list[tuple[str, str]]] = {}
     for directory in sorted(hub.glob("*--*")):
         kind = "dataset" if directory.name.startswith("datasets--") else "model"
@@ -393,7 +393,13 @@ def resolve(refs: list[Ref], hub: Path) -> list[Pin]:
                 full[0].sources += [s for s in pin.sources if s not in full[0].sources]
                 del pins[key]
 
-    for pin in pins.values():
+    return list(pins.values())
+
+
+def resolve(refs: list[Ref], hub: Path) -> list[Pin]:
+    """Group the tree's refs into pins, attributing kind, full revision and cache state."""
+    pins = identify(refs, hub)
+    for pin in pins:
         directory = repo_dir(hub, pin.kind, pin.repo)
         snapshot = directory / "snapshots" / pin.revision
         pin.refs = sorted(ref_names(directory).get(pin.revision, []))
@@ -405,7 +411,7 @@ def resolve(refs: list[Ref], hub: Path) -> list[Pin]:
             pin.state = "incomplete"
         else:
             pin.state = "main-only" if pin.refs else "unnamed"
-    return sorted(pins.values(), key=lambda p: (p.state, p.kind, p.repo.lower(), p.revision))
+    return sorted(pins, key=lambda p: (p.state, p.kind, p.repo.lower(), p.revision))
 
 
 def write_pin(hub: Path, pin: Pin) -> str:

@@ -350,8 +350,34 @@ struct Manifest {
     activations: Option<String>,
     #[serde(default)]
     fitq_ws_a8: Option<super::fitq_ws_a8::Contract>,
+    /// Present when the core's FC2 finalizes the exact top-k sum into the output
+    /// (SM121 FITQ WS A16 arrive-finalize, SparkInfer #647): the export ships no sum.
+    #[serde(default)]
+    fitq_ws_a16_fused_sum: Option<FusedSum>,
+    #[serde(default)]
+    warp_specialized: bool,
 }
 fn default_route_block() -> usize { 8 }
+
+/// The native launches of one layer binding (`Manifest::dispatch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Dispatch {
+    /// The separate weighted top-k sum object runs after the core.
+    sum: bool,
+    /// The core writes the token output (A8 direct-reduce, fused top-k sum).
+    core_output_slot: Option<usize>,
+    /// The sum object's output slot.
+    output_slot: Option<usize>,
+    /// The core reads the layer's down-projection svh (`down_svh_ptr`).
+    down_svh: bool,
+}
+
+/// The exporter's record of a fused top-k sum core (`fitq_ws_a16_fused_sum_record`).
+#[derive(Debug, Clone, Deserialize)]
+struct FusedSum {
+    /// Int32 claim and arrival counters the core re-arms in every launch.
+    workspace_words: usize,
+}
 
 #[derive(Deserialize)]
 struct SegmentRegion {
@@ -489,9 +515,55 @@ impl Manifest {
                 FITQ WS A8 contract (present: {})", contract.is_some()),
         }
     }
+    /// Whether the core finalizes the top-k sum itself, validated against the
+    /// export: a packed-route BF16-input FITQ WS A16 program whose only object is
+    /// the core, which reads `down_svh_ptr` and writes `output_ptr`.
+    fn fused_sum(&self) -> Result<bool> {
+        let Some(contract) = &self.fitq_ws_a16_fused_sum else { return Ok(false) };
+        let labels = self.objects.iter().map(|object| object.label.as_str()).collect::<Vec<_>>();
+        ensure!(self.codebook()? == cuteafd_loader::Exl3Codebook::Fitq && self.fitq_ws_a8()?.is_none()
+            && self.warp_specialized && !self.direct && !self.row_addresses && !self.wire_input()?
+            && self.fc2_dtype()? == PartialFc2Dtype::Fp16 && self.is_gated(),
+            "EXL3 fused top-k sum must be a packed-route BF16-input gated FITQ WS A16 program");
+        ensure!(labels == ["v41_exl3_core"]
+            && ["down_svh_ptr", "output_ptr"].iter().all(|slot| self.objects[0].pointer_slots.iter().any(|name| name == slot)),
+            "EXL3 fused top-k sum export must ship only a core with down_svh_ptr and output_ptr");
+        let workspace = self.buffers.get("workspace").filter(|buffer| buffer.allocation == "workspace")
+            .context("EXL3 fused top-k sum export lacks its workspace")?;
+        ensure!(contract.workspace_words > 0 && workspace.zero_on_create && workspace.dtype == "torch.int32"
+            && contract.workspace_words.checked_mul(4).is_some_and(|bytes| bytes <= workspace.bytes),
+            "EXL3 fused top-k sum workspace ({} bytes) cannot hold its {} counter words",
+            workspace.bytes, contract.workspace_words);
+        Ok(true)
+    }
+    /// What a layer binding of this export launches for `epilogue`, and where the token
+    /// output goes: the separate weighted sum (its `output_ptr` rebound per call), the A8
+    /// direct-reduce (core and sum both write the output), or a fused-sum core alone.
+    fn dispatch(&self, epilogue: Exl3Epilogue) -> Result<Dispatch> {
+        ensure!(self.objects.first().is_some_and(|object| object.label == "v41_exl3_core"),
+            "EXL3 object ordering mismatch");
+        let fused = self.fused_sum()?;
+        let a8 = self.fitq_ws_a8()?.is_some();
+        ensure!(!(fused || a8) || epilogue == Exl3Epilogue::Sum,
+            "FITQ WS A8 and fused top-k sum exports serve the weighted-sum epilogue only");
+        let sum = epilogue == Exl3Epilogue::Sum && !fused;
+        if sum {
+            ensure!(self.objects.len() == 2 && self.objects[1].label == "v41_exl3_sum",
+                "EXL3 object ordering mismatch");
+        }
+        let output = |object: &Object, what: &str| object.pointer_slots.iter().position(|name| name == "output_ptr")
+            .with_context(|| format!("EXL3 {what} lacks its output pointer slot"));
+        Ok(Dispatch {
+            sum,
+            core_output_slot: if a8 || fused { Some(output(&self.objects[0], "token-sum core")?) } else { None },
+            output_slot: if sum { Some(output(&self.objects[1], "weighted sum")?) } else { None },
+            down_svh: a8 || fused,
+        })
+    }
     fn validate_native_contract(&self) -> Result<()> {
         self.codebook()?;
         self.fitq_ws_a8()?;
+        self.fused_sum()?;
         self.fc2_dtype()?;
         let legacy = self.descriptor_rows.is_none_or(|rows| rows == 3)
             && self.native_info_version.is_none_or(|version| version == 2);
@@ -928,6 +1000,8 @@ impl<'a> Exl3Modules<'a> {
             // SAFETY: the caller trusts this native package; the device owner scopes destruction.
             let kernel = unsafe { V41Exl3Kernel::load(&paths.core)? };
             let info = kernel.info();
+            ensure!(kernel.fused_sum() == meta.fused_sum()?,
+                "EXL3 binary/manifest disagree on the fused top-k sum");
             ensure!(
                 info.version == meta.native_info_version.unwrap_or(2)
                     && info.hidden == meta.hidden
@@ -989,6 +1063,8 @@ enum Scratch<'a> {
 pub(crate) struct Exl3Execution<'a> {
     /// A row-addressed merged-wave program (`launch_layer_segments` only).
     row_addresses: bool,
+    /// The core finalizes the top-k sum (no sum launch, no FC2 rows after it).
+    fused_sum: bool,
     modules: Exl3Modules<'a>,
     wire: Option<DeviceAllocation<'a>>,
     /// Inputs arrive as wire rows (decoded by `wire`, or read by the core).
@@ -1168,6 +1244,13 @@ impl<'a> Exl3Execution<'a> {
         let fitq_ws_a8 = meta.fitq_ws_a8()?.cloned();
         ensure!(fitq_ws_a8.is_none() || (epilogue == Exl3Epilogue::Sum && matches!(scratch, Scratch::Owned(_))),
             "FITQ WS A8 exports bind only an owned token-sum execution");
+        // A fused-sum core writes the token output in FC2 and leaves its FC2 rows dead:
+        // it serves the weighted-sum epilogue only, from owned scratch (its counters sit
+        // in the zero-on-create workspace, which no arena shares).
+        let dispatch = meta.dispatch(epilogue)?;
+        let fused_sum = meta.fused_sum()?;
+        ensure!(!fused_sum || matches!(scratch, Scratch::Owned(_)),
+            "EXL3 fused top-k sum exports bind only an owned token-sum execution");
         let device = library.cuda_get_device()?;
         for weight in weights.iter() {
             meta.validate_residency(&weight.layout, cuteafd_core::expert_geometry())?;
@@ -1276,6 +1359,9 @@ impl<'a> Exl3Execution<'a> {
                 weight.buffer("gate_suh").ok(),
             )?;
             let mut pointers = layer_pointers(epilogue, &pointers)?;
+            if dispatch.down_svh {
+                pointers.insert("down_svh_ptr".into(), weight.buffer("down_svh")?);
+            }
             let mut accum_shift = None;
             if let Some(contract) = &fitq_ws_a8 {
                 if contract.shared_fc1_rotation {
@@ -1284,7 +1370,6 @@ impl<'a> Exl3Execution<'a> {
                 let bound = weight.fitq_ws_a8_bound(library, meta.hidden, &meta.bits)?;
                 accum_shift = Some(super::fitq_ws_a8::accum_shift(meta.intermediate, meta.top_k,
                     contract.accum_bits, bound)?);
-                pointers.insert("down_svh_ptr".into(), weight.buffer("down_svh")?);
                 if !contract.in_kernel_finalize {
                     let workspace = *pointers.get("workspace").context("missing FITQ WS A8 workspace")?;
                     let offset = super::fitq_ws_a8::SUM_INPUT_OFFSET;
@@ -1323,20 +1408,10 @@ impl<'a> Exl3Execution<'a> {
                     values.insert(format!("tier{tier}_{name}"), value as i32);
                 }
             }
-            // Only the object this epilogue runs is bound; a partial-reply
-            // family never builds the weighted sum or reads its output owner.
-            ensure!(
-                meta.objects.first().is_some_and(|object| object.label == "v41_exl3_core"),
-                "EXL3 object ordering mismatch"
-            );
-            if epilogue == Exl3Epilogue::Sum {
-                ensure!(
-                    meta.objects.len() == 2 && meta.objects[1].label == "v41_exl3_sum",
-                    "EXL3 object ordering mismatch"
-                );
-            }
+            // Only the objects this epilogue runs are bound; a partial-reply family never
+            // builds the weighted sum, and a fused-sum core has none.
             let core = Table::build(&meta.objects[0], &pointers, &values)?;
-            let sum = (epilogue == Exl3Epilogue::Sum)
+            let sum = dispatch.sum
                 .then(|| Table::build(&meta.objects[1], &pointers, &values))
                 .transpose()?;
             ensure!(
@@ -1353,17 +1428,8 @@ impl<'a> Exl3Execution<'a> {
                 fc2: *pointers.get("fc2").context("missing EXL3 FC2 workspace")?,
                 svh: weight.buffer("down_svh")?,
                 local_experts: weight.layout.experts,
-                core_output_slot: if fitq_ws_a8.is_some() {
-                    Some(meta.objects[0].pointer_slots.iter().position(|name| name == "output_ptr")
-                        .context("FITQ WS A8 core lacks its output pointer slot")?)
-                } else { None },
-                output_slot: if epilogue == Exl3Epilogue::Sum {
-                    Some(meta.objects[1]
-                        .pointer_slots
-                        .iter()
-                        .position(|name| name == "output_ptr")
-                        .context("missing EXL3 output pointer slot")?)
-                } else { None },
+                core_output_slot: dispatch.core_output_slot,
+                output_slot: dispatch.output_slot,
             });
         }
         let mut route_pointers = [std::ptr::null_mut(); 7];
@@ -1397,8 +1463,9 @@ impl<'a> Exl3Execution<'a> {
         if let Some((arena, _, rows)) = segment {
             ensure!(wire.is_none(), "EXL3 segment programs read wire rows in the core");
             storage.push(arena);
+            ensure!(!fused_sum, "EXL3 segment programs keep a separate top-k sum");
             return Ok(Self {
-                wire, wire_rows: true, _storage: storage, _shared_workspace: None, _weights: weights, layers,
+                fused_sum, wire, wire_rows: true, _storage: storage, _shared_workspace: None, _weights: weights, layers,
                 route_pointers, route_bytes, output_element_bytes: info.output_element_bytes,
                 fc2_dtype,
                 output: pointers.get("output").copied(), device, hidden: meta.hidden, capacity: rows,
@@ -1407,6 +1474,7 @@ impl<'a> Exl3Execution<'a> {
         }
         Ok(Self {
             row_addresses: false,
+            fused_sum,
             wire,
             wire_rows: format == Exl3InputFormat::Fp8K32,
             _storage: storage,
@@ -1434,7 +1502,14 @@ impl<'a> Exl3Execution<'a> {
     /// token output itself, so only the weighted-sum launch serves it (there are no
     /// rotated FC2 rows for a partial or compressed-reply epilogue).
     pub(crate) fn fitq_ws_a8(&self) -> bool {
-        self.layers.first().is_some_and(|layer| layer.core_output_slot.is_some())
+        !self.fused_sum && self.layers.first().is_some_and(|layer| layer.core_output_slot.is_some())
+    }
+
+    /// An SM121 FITQ WS A16 execution whose FC2 finalizes the exact top-k sum (#647):
+    /// the core alone writes the token output, and leaves no FC2 rows for a partial or
+    /// compressed-reply epilogue.
+    pub(crate) fn fused_sum(&self) -> bool {
+        self.fused_sum
     }
 
     pub(crate) fn capacity(&self) -> usize {
@@ -1544,10 +1619,17 @@ impl<'a> Exl3Execution<'a> {
         }
         binding.core.bind(&inputs, rows);
         if let Some(slot) = binding.core_output_slot { binding.core.pointers[slot] = output.ptr; }
-        let output_slot = binding.output_slot.context("EXL3 execution has no weighted sum epilogue")?;
-        let sum = binding.sum.as_mut().context("EXL3 execution has no weighted sum epilogue")?;
-        sum.bind(&inputs, rows);
-        sum.pointers[output_slot] = output.ptr;
+        let sum = if self.fused_sum {
+            ensure!(binding.core_output_slot.is_some() && binding.sum.is_none(),
+                "EXL3 fused top-k sum binding mismatch");
+            None
+        } else {
+            let output_slot = binding.output_slot.context("EXL3 execution has no weighted sum epilogue")?;
+            let sum = binding.sum.as_mut().context("EXL3 execution has no weighted sum epilogue")?;
+            sum.bind(&inputs, rows);
+            sum.pointers[output_slot] = output.ptr;
+            Some(sum)
+        };
         // The packed core is a full-grid cooperative launch (SMs * blocks_per_sm):
         // fork b12x/moe/_shared/kernels/w4a16/mixed_trellis.py:973-978;
         // its grid barriers are at :1142/:1314. See stream-wait redesign #104.
@@ -1556,8 +1638,10 @@ impl<'a> Exl3Execution<'a> {
         // prevent the entire cooperative grid from becoming resident forever.
         self.modules.owner.kernel
             .launch_core(&binding.core.pointers, &binding.core.scalars, stream)?;
-        self.modules.owner.kernel
-            .launch_sum(&sum.pointers, &sum.scalars, stream)?;
+        if let Some(sum) = sum {
+            self.modules.owner.kernel
+                .launch_sum(&sum.pointers, &sum.scalars, stream)?;
+        }
         output.bytes = rows * self.hidden * self.output_element_bytes;
         Ok(output)
     }
@@ -1623,8 +1707,10 @@ impl<'a> Exl3Execution<'a> {
                 "EXL3 input buffer contract mismatch");
         }
         let binding = self.layers.get_mut(layer).context("EXL3 layer is not bound")?;
-        // The fused direct-reduce leaves its accumulator for the finalize.
-        ensure!(binding.core_output_slot.is_none(), "FITQ WS A8 executions launch with their token sum");
+        // The A8 direct-reduce leaves its accumulator for the finalize, and a fused-sum
+        // core leaves no FC2 rows: neither serves a partial or compressed epilogue.
+        ensure!(binding.core_output_slot.is_none(),
+            "FITQ WS A8 and fused top-k sum executions launch with their token sum");
         if let Some(decoded) = &self.wire {
             self.modules.owner.wire.as_ref().context("missing retained EXL3 wire decoder")?.decode(inputs[0], decoded.buffer, rows, stream)?;
             inputs[0] = decoded.buffer;
@@ -2395,6 +2481,83 @@ mod tests {
         // Mismatched activation at m80 fails reduction plan.
         std::fs::write(dirs[2].join("v41_exl3.json"), serde_json::to_vec(&make_meta(80, Some("bf16"), "silu"))?)?;
         assert!(Exl3ReductionPlan::new(&dirs).is_err());
+        Ok(())
+    }
+    /// The SM121 GLM Flash FITQ TP2 m256 A16 core at pin 2b084e9d (#647): its FC2 finalizes
+    /// the top-k sum, so the core ships alone, reads `down_svh_ptr` and writes `output_ptr`.
+    /// Slot names are the exporter's, from the #679 CPU export.
+    const FUSED_CORE_SLOTS: [&str; 33] = ["rotation_input_ptr", "rotation_gate", "rotation_up",
+        "t0_w13_ptr", "t0_w2_ptr", "t0_w13_scales_ptr", "t0_w2_scales_ptr", "t0_w13_global_ptr", "t0_w2_global_ptr",
+        "t1_w13_ptr", "t1_w2_ptr", "t1_w13_scales_ptr", "t1_w2_scales_ptr", "t1_w13_global_ptr", "t1_w2_global_ptr",
+        "fc1", "activated", "fc2", "packed_route_indices", "raw_topk_ids", "block_expert_ids", "packed_route_count",
+        "descriptor_map_ptr", "global_to_combined_ptr", "topk_weights_ptr", "fc1_scratch", "fc2_scratch", "workspace",
+        "intermediate_rotations_ptr", "gate_suh_ptr", "up_suh_ptr", "trellis_lut_ptr", "down_svh_ptr"];
+    const SUM_SLOTS: [&str; 6] = ["fc2_ptr", "output_ptr", "topk_weights_ptr", "route_expert_ids_ptr", "expert_map_ptr", "svh_ptr"];
+
+    fn glmf_fitq_manifest(fused: bool) -> serde_json::Value {
+        let core = FUSED_CORE_SLOTS.iter().copied().take(if fused { 33 } else { 32 })
+            .chain(fused.then_some("output_ptr")).collect::<Vec<_>>();
+        let mut objects = vec![serde_json::json!({"label": "v41_exl3_core", "pointer_slots": core,
+            "scalar_slots": ["tier0_num_experts", "active_m", "grid_x"]})];
+        if !fused {
+            objects.push(serde_json::json!({"label": "v41_exl3_sum", "pointer_slots": SUM_SLOTS,
+                "scalar_slots": ["weight_num_experts", "route_num_experts", "active_m"]}));
+        }
+        let mut manifest = serde_json::json!({
+            "schema": "cuteafd.v41-exl3-aot.v1", "output_dtype": "bf16", "sparkinfer_revision": "test",
+            "hidden": 4096, "intermediate": 1024, "experts": 288, "capacity": 256, "top_k": 8, "bits": [4, 6],
+            "codebook": "fitq", "swiglu_limit": 10.0, "direct": false, "route_block": 64, "sms": 48,
+            "blocks_per_sm": 1, "warp_specialized": true,
+            "buffers": {"workspace": {"bytes": 16648, "dtype": "torch.int32", "allocation": "workspace",
+                "zero_on_create": true}},
+            "objects": objects, "trellis_lut": {"file": "lut", "bytes": 16, "sha256": "test"}});
+        if fused {
+            manifest["fitq_ws_a16_fused_sum"] = serde_json::json!({"workspace_words": 4160});
+        }
+        manifest
+    }
+
+    #[test]
+    fn fitq_ws_a16_fused_sum_cores_launch_alone_and_other_exports_keep_their_sum() -> Result<()> {
+        let parse = |value: serde_json::Value| -> Result<Manifest> { Ok(serde_json::from_value(value)?) };
+        // Separate sum (SM120, SM121 decode and m4096, every other codebook): core, then sum.
+        let separate = parse(glmf_fitq_manifest(false))?;
+        separate.validate_native_contract()?;
+        assert!(!separate.fused_sum()?);
+        assert_eq!(separate.dispatch(Exl3Epilogue::Sum)?,
+            Dispatch { sum: true, core_output_slot: None, output_slot: Some(1), down_svh: false });
+        assert_eq!(separate.dispatch(Exl3Epilogue::PartialReplies)?,
+            Dispatch { sum: false, core_output_slot: None, output_slot: None, down_svh: false });
+        // Fused sum: the core alone writes the token output (rebound per call) from down_svh.
+        let fused = parse(glmf_fitq_manifest(true))?;
+        fused.validate_native_contract()?;
+        assert!(fused.fused_sum()?);
+        assert_eq!(fused.dispatch(Exl3Epilogue::Sum)?,
+            Dispatch { sum: false, core_output_slot: Some(33), output_slot: None, down_svh: true });
+        // Its FC2 rows are dead after the launch: no partial-reply epilogue.
+        assert!(fused.dispatch(Exl3Epilogue::PartialReplies).unwrap_err().to_string().contains("weighted-sum epilogue only"));
+        // A core-only export without the record has no weighted sum to bind.
+        let mut unrecorded = glmf_fitq_manifest(true);
+        unrecorded.as_object_mut().unwrap().remove("fitq_ws_a16_fused_sum");
+        assert!(parse(unrecorded)?.dispatch(Exl3Epilogue::Sum).unwrap_err().to_string().contains("object ordering"));
+        // The record is refused on anything but a core-only gated packed BF16-input FITQ WS A16 program.
+        let refusals: [(&str, fn(&mut serde_json::Value)); 9] = [
+            ("ships the sum", |m| { m["objects"] = glmf_fitq_manifest(false)["objects"].clone(); }),
+            ("no output slot", |m| { m["objects"][0]["pointer_slots"].as_array_mut().unwrap().pop(); }),
+            ("mcg", |m| { m.as_object_mut().unwrap().remove("codebook"); }),
+            ("not warp specialized", |m| { m["warp_specialized"] = false.into(); }),
+            ("wire input", |m| { m["input_format"] = "e4m3_k32".into(); }),
+            ("direct", |m| { m["direct"] = true.into(); m["route_block"] = 8.into(); }),
+            ("small workspace", |m| { m["buffers"]["workspace"]["bytes"] = (4160 * 4 - 4).into(); }),
+            ("unzeroed workspace", |m| { m["buffers"]["workspace"]["zero_on_create"] = false.into(); }),
+            ("no counters", |m| { m["fitq_ws_a16_fused_sum"]["workspace_words"] = 0.into(); }),
+        ];
+        for (what, edit) in refusals {
+            let mut manifest = glmf_fitq_manifest(true);
+            edit(&mut manifest);
+            let manifest = parse(manifest)?;
+            assert!(manifest.validate_native_contract().is_err() && manifest.dispatch(Exl3Epilogue::Sum).is_err(), "{what}");
+        }
         Ok(())
     }
 }

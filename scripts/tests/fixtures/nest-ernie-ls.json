@@ -1,0 +1,126 @@
+[
+  {
+    "entries": [
+      {
+        "hosts": [],
+        "kind": "symlink",
+        "name": "config.json",
+        "sealed": false,
+        "size": 52,
+        "target": "../../blobs/15c481e967a4ca3651556f4727ee6ca75ded2893",
+        "writing_on": null
+      },
+      {
+        "hosts": [],
+        "kind": "symlink",
+        "name": "k6-compact-outer-0001.safetensors",
+        "sealed": false,
+        "size": 76,
+        "target": "../../blobs/00935a689b6f6c150ab2a790137cd5015f2bc3ae14e274d33778dfa3a84eddf3",
+        "writing_on": null
+      },
+      {
+        "hosts": [],
+        "kind": "symlink",
+        "name": "per-module-errors.csv",
+        "sealed": false,
+        "size": 76,
+        "target": "../../blobs/eb77478dddcff5785db21026d7a03b6654818e4e0bc8f171aed1dee189988acf",
+        "writing_on": null
+      },
+      {
+        "hosts": [],
+        "kind": "symlink",
+        "name": "quantize_config.k6.json",
+        "sealed": false,
+        "size": 76,
+        "target": "../../blobs/4030801b004eb089d5ed2e8696299553e33eb57740d9381fc10f975c0e500bef",
+        "writing_on": null
+      },
+      {
+        "hosts": [],
+        "kind": "symlink",
+        "name": "tokenizer.json",
+        "sealed": false,
+        "size": 76,
+        "target": "../../blobs/20e7c81f36fdfb90db664583fc6426d5c2ac6d6bcaf631c910941a8d8f30f2d9",
+        "writing_on": null
+      }
+    ],
+    "path": "/hf-home/hub/models--wrldsuksgo2mars--ERNIE-5.5-Flash-Preview-EXL3-K4-MC/snapshots/09ff8d43b2f40f687082bb4b6e5eb316bc7ee423"
+  },
+  {
+    "entries": [
+      {
+        "hosts": [
+          "rhea"
+        ],
+        "kind": "regular",
+        "name": "15c481e967a4ca3651556f4727ee6ca75ded2893",
+        "sealed": true,
+        "size": 2922,
+        "target": null,
+        "writing_on": null
+      },
+      {
+        "hosts": [
+          "dodo"
+        ],
+        "kind": "regular",
+        "name": "20e7c81f36fdfb90db664583fc6426d5c2ac6d6bcaf631c910941a8d8f30f2d9",
+        "sealed": true,
+        "size": 15883304,
+        "target": null,
+        "writing_on": null
+      },
+      {
+        "hosts": [
+          "dodo"
+        ],
+        "kind": "regular",
+        "name": "4030801b004eb089d5ed2e8696299553e33eb57740d9381fc10f975c0e500bef",
+        "sealed": true,
+        "size": 41922356,
+        "target": null,
+        "writing_on": null
+      },
+      {
+        "hosts": [
+          "dodo"
+        ],
+        "kind": "regular",
+        "name": "eb77478dddcff5785db21026d7a03b6654818e4e0bc8f171aed1dee189988acf",
+        "sealed": true,
+        "size": 171106410,
+        "target": null,
+        "writing_on": null
+      },
+      {
+        "hosts": [],
+        "kind": "symlink",
+        "name": "00935a689b6f6c150ab2a790137cd5015f2bc3ae14e274d33778dfa3a84eddf3",
+        "sealed": false,
+        "size": 79,
+        "target": "../../blobs/0a/0a2a6ba96682c9a29f891a78f377a7100fa67415cb9048190efe87ce427ef2f5",
+        "writing_on": null
+      }
+    ],
+    "path": "/hf-home/hub/models--wrldsuksgo2mars--ERNIE-5.5-Flash-Preview-EXL3-K4-MC/blobs"
+  },
+  {
+    "entries": [
+      {
+        "hosts": [
+          "raptor (D3)"
+        ],
+        "kind": "regular",
+        "name": "0a2a6ba96682c9a29f891a78f377a7100fa67415cb9048190efe87ce427ef2f5",
+        "sealed": true,
+        "size": 37781900,
+        "target": null,
+        "writing_on": null
+      }
+    ],
+    "path": "/hf-home/hub/blobs/0a"
+  }
+]

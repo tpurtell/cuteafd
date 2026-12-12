@@ -385,6 +385,38 @@ def qwen4moe_draft_bf16_shapes():
             (h, (heads + 2 * kv) * d), (h, 2 * kv * d), (heads * d, h)}
 
 
+# fp8-compact (#613): the Qwen4-35B-A3B MC keep-list converted at load to block FP8, [N, K].
+# GDN in_proj_qkv / attention q_proj, GDN in_proj_z, GDN out_proj / attention o_proj,
+# attention k/v_proj and shared gate/up_proj, the indexer's index_qk_proj, shared down_proj.
+QWEN4MOE_FP8_CORE_SHAPES = ((8192, 2048), (4096, 2048), (2048, 4096), (512, 2048), (640, 2048), (2048, 512))
+QWEN4MOE_FP8_HEAD_SHAPE = (248320, 2048)
+
+
+def qwen4moe_native_fp8_work(decode_rows, existing=()):
+    """The shared block-128 W8A16 projections an fp8-compact Qwen4 MoE core binds (#613).
+
+    Every keep-list shape exports its canonical GEMV decode stage (m64, plus m128 when the
+    build's decode rows exceed 64) and its m4096 prefill stage with BF16 output; the F32
+    vocabulary head exports the decode stages only (prefill logits run in head-width spans).
+    Suffixes already in `existing` (another family's identical export) are not duplicated.
+    """
+    from functools import partial
+    decode = (64, 128) if decode_rows > 64 else (64,)
+    wanted = [(n, k, rows, "bf16") for n, k in QWEN4MOE_FP8_CORE_SHAPES for rows in (*decode, 4096)]
+    wanted += [(*QWEN4MOE_FP8_HEAD_SHAPE, rows, "f32") for rows in decode]
+    seen = set(existing)
+    out = []
+    for n, k, rows, output in wanted:
+        suffix = f"n{n}_k{k}_m{rows}" + ("_f32" if output == "f32" else "")
+        if suffix in seen:
+            continue
+        seen.add(suffix)
+        params = {"max_rows": rows, "decode_rows": 128} if rows == 128 else {"max_rows": rows}
+        out.append(("native_attention", suffix, "attention_projection", params,
+                    partial(compile_native_attention_projection, n, k, rows, output)))
+    return out
+
+
 def ergo_only_draft_bf16_shapes():
     """Projection shapes only the Ergo dSpark drafter needs (#530)."""
     return sorted(shape for shape, families in draft_bf16_shapes().items() if families == ["dspark-ergo"])
@@ -4105,6 +4137,9 @@ def build_worklist(args, props):
                 if f"k{k}_n{n}" not in existing:
                     work.append(("draft_bf16", f"k{k}_n{n}", "bf16_projection", {"max_rows": 2048},
                                  lambda k=k, n=n: compile_draft_bf16_projection(k, n)))
+            # fp8-compact (#613): the native block-FP8 projections of the converted keep-list, appended.
+            work += qwen4moe_native_fp8_work(args.decode_rows,
+                {suffix for family, suffix, *_ in work if family == "native_attention"})
         manifest["family_capacities"]["qwen4moe"] = {"max_context": min(args.max_context, 1048576)}
     if "kimik31" in geometries and not args.context_split_only and props.minor == 0:
         work += [("kimi_pmul1x_k2_shared", *item) for item in kimi_pmul_k2_shared_programs()]
@@ -4454,6 +4489,9 @@ def main() -> None:
     output.mkdir(parents=True, exist_ok=True)
     selected = set(args.only.split(",")) if args.only else None
     manifest, work = build_worklist(args, props)
+    # Native builds and standalone comparisons need the ordered C dispatch
+    # table. Only placement workers consume the JSON manifest alone.
+    emit_table = not globals().get("_placement_mode", False)
     entries, includes = [], []
     print(f"program worklist setup: {time.monotonic() - setup_started:.6f} seconds", flush=True)
     if globals().get("_catalog_only"):
@@ -4646,8 +4684,9 @@ def main() -> None:
             plans.append({"sm_count": sms, "label": label, "geometry": dict(geometry),
                           "scratch_bytes_at_capacity": plan_scratch, "entry": checked["symbol"],
                           "object_sha256": object_sha256})
-            includes.append(f'#include "{label}.h"')
-            modules.append(f'_mlir_cuteafd_{label}_cuda_init, _mlir_cuteafd_{label}_cuda_load_to_device, {checked["symbol"]}')
+            if emit_table:
+                includes.append(f'#include "{label}.h"')
+                modules.append(f'_mlir_cuteafd_{label}_cuda_init, _mlir_cuteafd_{label}_cuda_load_to_device, {checked["symbol"]}')
         public_name, public_geometry, receipt_files = stem, plans[-1]["geometry"], {}
         if family == "qwen4moe" and op == "routed_w8a8":
             if len(plans) != 1:
@@ -4664,12 +4703,13 @@ def main() -> None:
             **({"card_plans": plans} if len(plans) > 1 else
                {"entry": plans[0]["entry"], "object_sha256": plans[0]["object_sha256"]}),
         })
-        extra = ", " + modules[1] if len(modules) > 1 else ""
-        entries.append(f'{{"{public_name}", {modules[0]}, {len(abi["pointers"])}, "{kinds}", {minimum_sms}{extra}}}')
+        if emit_table:
+            extra = ", " + modules[1] if len(modules) > 1 else ""
+            entries.append(f'{{"{public_name}", {modules[0]}, {len(abi["pointers"])}, "{kinds}", {minimum_sms}{extra}}}')
         print(f"exported {stem}: {len(abi['pointers'])} pointers, scalars '{kinds}', plans {plan_sms}", flush=True)
     if program_cache is not None:
         program_cache.report()
-    if not entries:
+    if not manifest["programs"]:
         raise SystemExit("no programs selected")
     if allow_nondet:
         diagnostic_manifest = {
@@ -4683,13 +4723,14 @@ def main() -> None:
             json.dumps(diagnostic_manifest, indent=2) + "\n"
         )
     else:
-        (output / "dsv4_programs.h").write_text("\n".join([
-            "#pragma once",
-            *includes,
-            f"#define CUTEAFD_DSV4_CC_MINOR {props.minor}",
-            "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join(entries),
-            "",
-        ]))
+        if emit_table:
+            (output / "dsv4_programs.h").write_text("\n".join([
+                "#pragma once",
+                *includes,
+                f"#define CUTEAFD_DSV4_CC_MINOR {props.minor}",
+                "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join(entries),
+                "",
+            ]))
         (output / "dsv4_programs.json").write_text(json.dumps(manifest, indent=2) + "\n")
     if torch.cuda.is_initialized():
         raise RuntimeError("offline dsv4 AOT export initialized CUDA")

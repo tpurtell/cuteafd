@@ -153,13 +153,6 @@ def test_publish_scheduler_orders_catalog_and_bounds_workers(tmp_path, monkeypat
                 lbl + ".o": {"object_sha256": "sha-" + lbl} for lbl in labels}, sort_keys=True))
             (output / "comparison-plans.json").write_text(json.dumps({lbl: {} for lbl in labels}))
             (output / "comparison-context.json").write_text(json.dumps({"seconds": 1, "source_reads_sha256": {}}))
-            (output / "dsv4_programs.h").write_text("\n".join([
-                "#pragma once",
-                *(f'#include "{lbl}.h"' for lbl in labels),
-                "#define CUTEAFD_DSV4_CC_MINOR 0",
-                "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join('{"' + g["name"] + '", entry}' for g in group_objs),
-                "",
-            ]))
             for lbl in labels:
                 (output / (lbl + ".o")).write_bytes(lbl.encode())
                 (output / (lbl + ".h")).write_text(lbl)
@@ -424,10 +417,6 @@ def test_w2_work_stealing_drains_fast_chunks_while_slow_chunk_runs(tmp_path, mon
                 lbl + ".o": {"object_sha256": "sha-" + lbl} for lbl in labels}, sort_keys=True))
             (output / "comparison-plans.json").write_text(json.dumps({lbl: {} for lbl in labels}))
             (output / "comparison-context.json").write_text(json.dumps({"seconds": 1, "source_reads_sha256": {}}))
-            (output / "dsv4_programs.h").write_text("\n".join([
-                "#pragma once", *(f'#include "{lbl}.h"' for lbl in labels),
-                "#define CUTEAFD_DSV4_CC_MINOR 0",
-                "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join('{"' + lbl + '", entry}' for lbl in labels), ""]))
             for lbl in labels:
                 (output / (lbl + ".o")).write_bytes(lbl.encode())
                 (output / (lbl + ".h")).write_text(lbl)
@@ -610,10 +599,6 @@ def test_batch_failure_across_more_than_two_batches_blocks_seal_and_retains_reco
                 lbl + ".o": {"object_sha256": "primary-" + lbl} for lbl in labels}, sort_keys=True))
             (output / "comparison-plans.json").write_text(json.dumps({lbl: {} for lbl in labels}))
             (output / "comparison-context.json").write_text(json.dumps({"seconds": 1, "source_reads_sha256": {}}))
-            (output / "dsv4_programs.h").write_text("\n".join([
-                "#pragma once", *(f'#include "{lbl}.h"' for lbl in labels),
-                "#define CUTEAFD_DSV4_CC_MINOR 0",
-                "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join('{"' + lbl + '", entry}' for lbl in labels), ""]))
             for lbl in labels:
                 (output / (lbl + ".o")).write_bytes(lbl.encode())
                 (output / (lbl + ".h")).write_text(lbl)

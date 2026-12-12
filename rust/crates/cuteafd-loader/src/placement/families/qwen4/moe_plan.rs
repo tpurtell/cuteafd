@@ -340,8 +340,10 @@ pub struct Inventory {
     pub geometry: Qwen4Config,
     pub source_bytes: SourceBytes,
     pub publication: Publication,
-    /// A compact MC view's trellis keep-list by stem (empty at the original view).
+    /// A compact MC view's trellis keep-list by stem (empty at other views).
     core: BTreeMap<String, crate::formats::trellis_core::CoreProjection>,
+    /// The fp8-compact view's converted keep-list, stem to `[out, in]` (empty at other views).
+    fp8_core: BTreeMap<String, [usize; 2]>,
     mapped: crate::formats::mapped_preload::MappedPlacement,
 }
 
@@ -349,14 +351,14 @@ impl Inventory {
     fn fp8(model: Qwen4MoeFp8) -> Self {
         let mapped = model.mapped_placement();
         Self { geometry: model.geometry, source_bytes: model.source_bytes, publication: Publication::Fp8, mapped,
-            core: BTreeMap::new() }
+            core: BTreeMap::new(), fp8_core: BTreeMap::new() }
     }
 
     /// A compact view's trellis core is priced in the core arenas and by [`CompactCore`].
     fn mc(model: Qwen4MoeMc) -> Self {
         let mapped = model.mapped_placement();
         Self { geometry: model.geometry, source_bytes: model.source_bytes, publication: Publication::Exl3, mapped,
-            core: model.core }
+            core: model.core, fp8_core: model.fp8_core }
     }
 
     /// The unit-major FP8 sets one physical rank holds (official FP8 publication only).
@@ -644,14 +646,26 @@ impl Model {
         &self.model.geometry
     }
 
-    /// A compact MC view's trellis keep-list (`None` at the original view).
+    /// A compact MC view's trellis keep-list (`None` at other views).
     pub fn compact_core(&self) -> Option<&BTreeMap<String, crate::formats::trellis_core::CoreProjection>> {
         (!self.model.core.is_empty()).then_some(&self.model.core)
     }
 
+    /// The fp8-compact view's converted keep-list (`None` at other views).
+    pub fn fp8_core(&self) -> Option<&BTreeMap<String, [usize; 2]>> {
+        (!self.model.fp8_core.is_empty()).then_some(&self.model.fp8_core)
+    }
+
+    /// The split keep-list (compact trellis or fp8-compact) the stage programs run between its
+    /// projections; `None` at the original view (fused BF16 programs).
+    pub fn split_core(&self) -> Option<crate::families::qwen4::core_admission::SplitCore<'_>> {
+        use crate::families::qwen4::core_admission::SplitCore;
+        self.compact_core().map(SplitCore::Trellis).or_else(|| self.fp8_core().map(SplitCore::Fp8))
+    }
+
     /// The coordinator core programs this view launches ([`CorePrograms::selected_names`]).
     pub fn selected_core_names<'c>(&self, shape: &Shape, core: &'c CorePrograms) -> Result<BTreeSet<&'c str>> {
-        core.selected_names(shape, self.compact_core().is_some())
+        core.selected_names(shape, self.split_core().is_some())
     }
 
     /// Only this checkpoint, SM120 selected objects and capture geometry have a live census.
@@ -1218,9 +1232,12 @@ impl<'a> QwenMoe<'a> {
         ensure!(s.embedding_home == EmbeddingHome::Device(0) || !s.graphs,
             "Qwen4 MoE host embedding has no qualified decode graph reserve");
         model.selected_core_names(s, core)?;
-        // The compact core lives on the RTX coordinators; Spark ranks (#614) hold routed experts only.
-        ensure!(model.compact_core().is_none() || !s.mtp && !s.live_core,
-            "Qwen4 MoE compact core views run on 1 or 2 RTX without native MTP, with exact-row decode graphs");
+        // Split core views live on the RTX coordinators. The trellis compact views also plan with
+        // Spark ranks holding routed experts only (#614); fp8-compact stays RTX-only (#613).
+        ensure!(model.split_core().is_none() || !s.mtp && !s.live_core
+            && (s.sparks == 0 || model.compact_core().is_some()),
+            "Qwen4 MoE split core views (compact, fp8-compact) run on the RTX coordinators without native MTP, \
+             with exact-row decode graphs; fp8-compact has no Spark layout");
         ensure!(
             (1..=2).contains(&s.rtx)
                 && s.sparks <= 8
@@ -1337,9 +1354,9 @@ impl<'a> QwenMoe<'a> {
         Ok(self)
     }
 
-    /// Price a compact MC view's trellis core owners ([`CompactCore`], #610).
+    /// Price a split MC view's core owners ([`CompactCore`]: compact trellis #610, fp8-compact #613).
     pub fn with_compact_core(mut self, compact: CompactCore) -> Result<Self> {
-        ensure!(self.model.compact_core().is_some(), "compact core owners need a compact MC core view");
+        ensure!(self.model.split_core().is_some(), "split core owners need a compact or fp8-compact MC core view");
         self.compact = Some(compact);
         Ok(self)
     }
@@ -1512,8 +1529,8 @@ impl<'a> QwenMoe<'a> {
     fn solve(&self) -> Result<ResolvedPlan> {
         ensure!((self.model.publication() == Publication::Exl3) == self.exl3.is_some(),
             "Qwen4 MoE MC EXL3 checkpoints admit their routed experts through with_exl3_experts");
-        ensure!(self.model.compact_core().is_some() == self.compact.is_some(),
-            "a Qwen4 MoE compact core view admits its trellis core owners through with_compact_core");
+        ensure!(self.model.split_core().is_some() == self.compact.is_some(),
+            "a Qwen4 MoE split core view admits its core owners through with_compact_core");
         ensure!(!self.shape.live_core || !self.has_active_vision_candidate(),
             "Qwen4 MoE live decode requires vision off");
         if matches!(self.graph_census, GraphReserveSource::GoldenCensusTrial { .. }) {
@@ -2727,7 +2744,7 @@ impl Model {
                     ple,
                     rank == 0,
                     s.mtp && rank == 0,
-                    self.compact_core().is_some(),
+                    self.split_core().is_some(),
                     s.kv_format,
                     !decode,
                 )?;

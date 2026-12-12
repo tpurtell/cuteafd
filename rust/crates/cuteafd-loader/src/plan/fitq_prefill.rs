@@ -77,18 +77,19 @@ pub fn manifest_a8(manifest: &serde_json::Value) -> anyhow::Result<bool> {
     }
 }
 
-/// The FITQ WS A8 fused direct-reduce writes BF16 token sums and leaves no rotated FC2
-/// rows, so Spark workers running it cannot produce a compressed prefill reply. Shared by
-/// the offline plan and engine startup, on the solved placement: a launch whose routed
-/// layers all end up on the RTX lanes is not refused. Every FITQ package with Spark layouts
-/// ships the Spark A8 siblings (GLM Flash and Qwen4 MoE FITQ t4/t6), so `int8` with a FITQ
-/// `codebook` is A8 there.
+/// Spark FITQ prefill programs write the token sums in their core and leave no rotated FC2
+/// rows, so Spark workers cannot produce a compressed prefill reply from them: the FITQ WS A8
+/// fused direct-reduce (`int8`), and on SM121 the FITQ WS A16 arrive-finalize FC2 (#647,
+/// `exact`, at the prefill capacities its FC2 fits). Shared by the offline plan and engine
+/// startup, on the solved placement: a launch whose routed layers all end up on the RTX lanes
+/// is not refused.
 pub fn check_spark_replies(policy: Policy, codebook: Option<crate::Exl3Codebook>, spark_layers: bool,
     prefill_reply: cuteafd_core::SparkReplyFormat) -> anyhow::Result<()> {
-    let a8 = policy.routed() && codebook == Some(crate::Exl3Codebook::Fitq);
-    anyhow::ensure!(!(a8 && spark_layers) || prefill_reply == cuteafd_core::SparkReplyFormat::Bf16,
-        "SPARK_PREFILL_REPLY_FORMAT compresses Spark prefill replies, which FITQ routed int8 prefill \
-         cannot produce; set {KEY}=exact or leave the prefill reply format unset (BF16)");
+    let fitq = codebook == Some(crate::Exl3Codebook::Fitq);
+    anyhow::ensure!(!(fitq && spark_layers) || prefill_reply == cuteafd_core::SparkReplyFormat::Bf16,
+        "SPARK_PREFILL_REPLY_FORMAT compresses Spark prefill replies, which FITQ routed prefill \
+         ({KEY}={policy}) cannot produce: its Spark programs write token sums in the core and keep \
+         no FC2 rows; leave the prefill reply format unset (BF16)");
     Ok(())
 }
 
@@ -143,22 +144,28 @@ mod tests {
         }
     }
 
-    /// FITQ int8 with routed layers on the Sparks refuses `SPARK_PREFILL_REPLY_FORMAT=fp8|nvfp4`
-    /// before anything starts (plan and engine startup call this on the solved placement).
+    /// FITQ with routed layers on the Sparks refuses `SPARK_PREFILL_REPLY_FORMAT=fp8|nvfp4`
+    /// before anything starts (plan and engine startup call this on the solved placement), under
+    /// both policies: int8 runs the A8 direct-reduce, and exact runs the SM121 A16 programs whose
+    /// FC2 finalizes the top-k sum (#647). Neither leaves FC2 rows for a compressed reply.
     #[test]
-    fn fitq_int8_refuses_compressed_spark_prefill_replies_only_with_spark_layers() {
+    fn fitq_refuses_compressed_spark_prefill_replies_only_with_spark_layers() {
         use crate::Exl3Codebook::{Fitq, Mcg, Mul1};
         use cuteafd_core::SparkReplyFormat::{Bf16, Fp8, Nvfp4};
         for format in [Fp8, Nvfp4] {
-            let error = check_spark_replies(Policy::Int8, Some(Fitq), true, format).unwrap_err().to_string();
-            assert!(error.contains("SPARK_PREFILL_REPLY_FORMAT") && error.contains("FITQ_PREFILL=exact"), "{error}");
-            // The opt-out, a placement with no routed layer on a Spark, and other codebooks.
-            check_spark_replies(Policy::Exact, Some(Fitq), true, format).unwrap();
-            check_spark_replies(Policy::Int8, Some(Fitq), false, format).unwrap();
-            for codebook in [Some(Mcg), Some(Mul1), None] {
-                check_spark_replies(Policy::Int8, codebook, true, format).unwrap();
+            for policy in [Policy::Int8, Policy::Exact] {
+                let error = check_spark_replies(policy, Some(Fitq), true, format).unwrap_err().to_string();
+                assert!(error.contains("SPARK_PREFILL_REPLY_FORMAT") && error.contains(&format!("FITQ_PREFILL={policy}"))
+                    && error.contains("no FC2 rows"), "{error}");
+                // A placement with no routed layer on a Spark, and other codebooks.
+                check_spark_replies(policy, Some(Fitq), false, format).unwrap();
+                for codebook in [Some(Mcg), Some(Mul1), None] {
+                    check_spark_replies(policy, codebook, true, format).unwrap();
+                }
             }
         }
-        check_spark_replies(Policy::Int8, Some(Fitq), true, Bf16).unwrap();
+        for policy in [Policy::Int8, Policy::Exact] {
+            check_spark_replies(policy, Some(Fitq), true, Bf16).unwrap();
+        }
     }
 }

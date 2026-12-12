@@ -196,6 +196,7 @@ class PackageProfileTests(unittest.TestCase):
                         compute=compute, sparkinfer_revision=pinned.REVISION)
             for label in ('v41_exl3_core', 'v41_exl3_sum'):
                 (raw / f'{label}.o').write_bytes(image)
+            meta['objects'] = [dict(label=label) for label in ('v41_exl3_core', 'v41_exl3_sum')]
             # Preserve the policy's options in the fake export record.
             allowed = {'tile', 'blocks_per_sm', 'route_block',
                        'hidden', 'swiglu_limit', 'decode_schedule',

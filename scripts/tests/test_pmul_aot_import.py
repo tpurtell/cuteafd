@@ -88,9 +88,10 @@ def test_embedded_spill_cannot_be_hidden_by_manifest(tmp_path, field):
     manifest = json.loads((directory / "manifest.json").read_bytes())
     entry = next(e for e in manifest["programs"] if e["name"].endswith("_decode_group"))
     claimed = copy.deepcopy(entry)
-    claimed["resources"][0][field] = 16
-    with pytest.raises(ValueError, match="resources differ from native audit"):
-        importer.object_entry(directory, claimed, 120, "x86_64")
+    for invalid in (16, False):
+        claimed["resources"][0][field] = invalid
+        with pytest.raises(ValueError, match="resources differ from native audit"):
+            importer.object_entry(directory, claimed, 120, "x86_64")
 
     obj = bytearray((directory / (entry["name"] + ".o")).read_bytes())
     start, image = next(importer.inspect_object.cuda_images(bytes(obj)))
@@ -129,3 +130,93 @@ def test_embedded_spill_cannot_be_hidden_by_manifest(tmp_path, field):
         entry["resources"][0][field] = claimed_bytes
         with pytest.raises(ValueError, match=expected):
             importer.object_entry(tmp_path, entry, 120, "x86_64")
+
+
+def test_native_table_rejects_missing_duplicate_and_reordered_macros(tmp_path):
+    from test_compare_sm_exports import removal_exports
+
+    base, _ = removal_exports(tmp_path)
+    union = dict(json.loads((base / "table.json").read_bytes()), capability=[12, 0])
+    table = (base / "dsv4_programs.h").read_text().splitlines()
+    index = importer._native_table(table, union)
+    for invalid in (table[:index], table + [" " + table[index]], table + [table[index - 1]],
+                    [line.replace("CC_MINOR 0", "CC_MINOR 1") for line in table]):
+        with pytest.raises(ValueError, match="table or CC_MINOR"):
+            importer._native_table(invalid, union)
+    with pytest.raises(ValueError, match="names differ"):
+        importer._native_table(table, dict(union, programs=union["programs"][::-1]))
+
+
+@pytest.mark.parametrize(("sm", "host"), [(120, "x86_64"), (121, "aarch64")])
+def test_native_only_emits_after_checks_and_appends_exact_dispatch_abi(tmp_path, sm, host):
+    from test_compare_sm_exports import removal_exports
+
+    root = os.getenv("CUTEAFD_PMUL_AOT_ROOT")
+    if not root:
+        pytest.skip("requires the two native role exports at the engine pin")
+    pin, contract = importer.package.verified_authority(
+        ROOT, ROOT / "third_party/sparkinfer", ROOT / "third_party/sparkinfer.lock.json")
+    packet = importer._verify_export(Path(root) / f"sm{sm}", sm, host, pin, contract)
+    base, _ = removal_exports(tmp_path)
+    union = dict(json.loads((base / "table.json").read_bytes()), schema=1,
+                 sparkinfer_revision=pin, capability=[12, sm - 120])
+    primary = base / "dsv4_programs.json"
+    primary.write_text(json.dumps(union))
+    path = base / "dsv4_programs.h"
+    table = path.read_text().replace("CC_MINOR 0", f"CC_MINOR {sm - 120}")
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        importer._emit_native(base, packet, pin, contract)
+    path.write_text(table)
+    collision = base / next(reversed(packet.files))
+    collision.touch()
+    with pytest.raises(ValueError, match="already contains"):
+        importer._emit_native(base, packet, pin, contract)
+    assert path.read_text() == table and json.loads(primary.read_bytes()) == union
+    assert list(base.glob(importer.package.PREFIX + "*")) == [collision]
+    collision.unlink()
+    importer._emit_native(base, packet, pin, contract)
+    merged = json.loads(primary.read_bytes())
+    assert merged["programs"] == union["programs"] + packet.programs
+    assert all((base / name).read_bytes() == data for name, data in packet.files.items())
+    invalid = path.read_text().replace('"ii", 0}', '"iii", 0}')
+    with pytest.raises(ValueError, match="PMUL ABI"):
+        importer._native_table(invalid.splitlines(), merged)
+
+
+def test_placement_union_matches_full_native_inventory_and_does_not_mutate_replay():
+    paths = [os.getenv(key) for key in ("CUTEAFD_PMUL_AOT_ROOT", "CUTEAFD_PMUL_SPARK_PROGRAMS",
+                                        "CUTEAFD_PMUL_TEST_RTX_PROGRAMS")]
+    if not all(paths):
+        pytest.skip("requires the two standalone packets and both integrated native unions")
+    root, worker, source = map(Path, paths)
+    expected = {sm: importer.sha((root / sm / "manifest.json").read_bytes()) for sm in ("sm120", "sm121")}
+    expected["worker_union"] = importer.sha(worker.read_bytes())
+    native = json.loads(source.read_bytes())
+    generic = dict(native, programs=native["programs"][:-6])
+    args = generic, root, worker, ROOT / "third_party/sparkinfer", ROOT / "third_party/sparkinfer.lock.json"
+    merged, data, entries = importer.placement_union(*args, expected)
+    assert merged == native and data == worker.read_bytes()
+    assert len(entries) == 6 and entries == importer.package.entries(native)
+    assert generic["programs"] == native["programs"][:-6]
+    with pytest.raises(ValueError, match="changed during placement"):
+        importer.placement_union(*args, dict(expected, worker_union=expected["sm121"]))
+    with pytest.raises(ValueError, match="reserved PMUL"):
+        importer.placement_union(native, *args[1:], expected)
+
+
+def test_individual_header_tamper_even_if_packet_claims_new_hash(tmp_path):
+    root = os.getenv("CUTEAFD_PMUL_AOT_ROOT")
+    if not root:
+        pytest.skip("requires the standalone SM120 export")
+    source = Path(root) / "sm120"
+    entry = json.loads((source / "manifest.json").read_bytes())["programs"][0]
+    name = entry["name"]
+    obj, hdr = name + ".o", name + ".h"
+    (tmp_path / obj).write_bytes((source / obj).read_bytes())
+    corrupt = (source / hdr).read_bytes().replace(b"int32_t rows", b"int64_t rows")
+    (tmp_path / hdr).write_bytes(corrupt)
+    with pytest.raises(ValueError, match="object/header differs"):
+        importer.object_entry(tmp_path, entry, 120, "x86_64")
+    with pytest.raises(ValueError, match="wrapper differs"):
+        importer.object_entry(tmp_path, dict(entry, header_sha256=importer.sha(corrupt)), 120, "x86_64")

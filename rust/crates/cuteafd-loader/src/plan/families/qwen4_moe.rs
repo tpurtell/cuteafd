@@ -2,7 +2,8 @@
 //! full-attention layer every fourth, hyper-connections, PLE) with 256 per-expert routed
 //! experts top-8: the official FP8 release (unit-major `qwen4moe:fp8` W8A8), or an MC EXL3
 //! quant (MCG, MUL1 or FITQ K4 experts, MCG or MUL1 K2, FITQ SyAv K2/K3, on the shared EXL3
-//! executor) with a BF16 original or K8/K6 compact trellis core view (#610, #619). Placement
+//! executor) with a BF16 original or K8/K6 compact trellis core view (#610, #619), or the
+//! original BF16 keep-list converted to block FP8 at load (fp8-compact, #613). Placement
 //! is the shared `QwenMoe` recipe; serving admission stays
 //! refused until its device-measured owners qualify.
 use super::qwen::{classify, vision_shape};
@@ -319,6 +320,17 @@ impl FamilyModel for Model {
                     declares {}", codebook.marker(), declared.marker()))?;
                 require(operand.logical == shape, || format!("{stem}: trellis core is {shape:?}, found {}",
                     describe(operand)))
+            }
+            // fp8-compact converts the original view's BF16 keep-list at load (row-major E4M3,
+            // FP32 128x128 block scales): each source must be the BF16 [out, in] matrix itself.
+            _ if self.core_view == crate::plan::checkpoint::CoreView::Fp8Compact
+                && crate::families::qwen4::core::compact_core_shape(&self.cfg, stem).is_some() => {
+                let shape = crate::families::qwen4::core::compact_core_shape(&self.cfg, stem).expect("keep-list stem");
+                require(self.codebook.is_some(), || format!("{stem}: CORE_VIEW=fp8-compact needs an MC EXL3 \
+                    checkpoint (the official FP8 publication has no fp8-compact view)"))?;
+                require(operand.is_plain(&[Encoding::Bf16]) && operand.logical == shape, || format!(
+                    "{stem}: CORE_VIEW=fp8-compact converts the BF16 {shape:?} keep-list projection to block FP8; \
+                     found {}", describe(operand)))
             }
             // A compact view stores the whole keep-list as trellis: a native operand there is
             // not the view the engine would select.

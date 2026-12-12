@@ -27,32 +27,6 @@ cleanup_wip_ephemeral_dirs() {
 trap cleanup_wip_ephemeral_dirs EXIT
 trap 'cleanup_wip_ephemeral_dirs; trap - INT; kill -INT $$' INT
 trap 'cleanup_wip_ephemeral_dirs; trap - TERM; kill -TERM $$' TERM
-# A failed bounded smoke teardown must be resolved before another launch or
-# dry-run preflight can reuse this coordinator/fabric.
-# A marker whose listed containers are all verifiably absent now (a slow
-# removal finished after teardown gave up) is stale: delete it and go on.
-marker_stale() {
-  local line host container out
-  line="$(python3 -I -c 'import json,sys
-for e in json.load(open(sys.argv[1])): print(e["host"], e["container"])' "$1" 2>/dev/null)" || return 1
-  [[ -n "$line" ]] || return 1
-  while read -r host container; do
-    if [[ "$host" == raptor ]]; then
-      out="$(timeout 10 docker ps -aq --filter "name=^${container}\$" 2>/dev/null)" || return 1
-    else
-      out="$(timeout 15 ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" docker ps -aq --filter "name=^${container}\$" 2>/dev/null)" || return 1
-    fi
-    [[ -z "$out" ]] || return 1
-  done <<<"$line"
-}
-for cleanup_marker in "$HOME"/.cache/cuteafd/instances/*/unconfirmed-containers.json; do
-  [[ -e "$cleanup_marker" ]] || continue
-  if marker_stale "$cleanup_marker"; then
-    echo "cleared stale cleanup marker $cleanup_marker: listed containers are absent" >&2
-    rm -f "$cleanup_marker"
-  fi
-  [[ ! -e "$cleanup_marker" ]] || release_die "unconfirmed container teardown: $cleanup_marker: $(cat "$cleanup_marker")"
-done
 namespace_root="$(readlink -f "${CUTEAFD_NAMESPACE_ROOT:-/mnt/sparknest}")"
 namespace_hf_home="$namespace_root/hf-home"
 # SparkNest is preferred whenever the selected namespace has a hub. An absent
@@ -134,6 +108,53 @@ for key in "${!cfg[@]}"; do
   fi
 done
 get() { printf '%s' "${cfg[$1]:-${2:-}}"; }
+# A bounded smoke teardown that could not confirm a container's removal leaves
+# <instances>/<instance>/unconfirmed-containers.json. Before this launch or
+# dry-run preflight, every listed container is re-checked: one verifiably gone
+# (its host answers and lists no such container) is cleared from its marker. A
+# remaining entry refuses the launch only when its host is one this launch may
+# use: raptor, plus every Spark it may select (a superset of the planner's
+# pick; an unreachable host never counts as cleaned up). Dense Qwen and LFM3
+# are RTX-only whatever the Spark inventory (the topology below forces 0 ranks).
+marker_launch_hosts() {
+  local count rank host
+  local -a listed=()
+  if [[ "$(get EXPERT_BACKEND auto)" != local && "$family" != qwen3_5 && "$family" != lfm3 ]]; then
+    if [[ -n "$(get SPARK_HOSTS)" ]]; then
+      IFS=, read -r -a listed <<<"$(get SPARK_HOSTS)"
+    else
+      for rank in {0..7}; do
+        host="$(get "SPARK_${rank}_HOST")"
+        [[ -n "$host" ]] || break
+        listed+=("$host")
+      done
+    fi
+    count="$(get SPARK_COUNT)"
+    [[ ! "$count" =~ ^[0-9]+$ ]] || listed=(${listed[@]+"${listed[@]:0:count}"})
+  fi
+  local IFS=,
+  printf '%s' "raptor${listed[*]+,${listed[*]}}"
+}
+# A spread checkpoint keeps some files on one Spark only; while SparkNest cannot
+# reach that host, reading them blocks (the CPU planner reads every header).
+# Name the host before the planner instead of hanging until a caller's timeout.
+nest_snapshots_available() {
+  local helper="$repo_root/scripts/lib/nest-availability.py" missing
+  [[ -f "$helper" ]] || return 0
+  missing="$(timeout -k 5 120 python3 -I "$helper" "$@")" ||
+    release_die "checkpoint unavailable: ${missing:-SparkNest availability check failed}"
+}
+# Any marker (not only the first: a concurrent launch may have just cleared it)
+# runs the check, which reads them all.
+for cleanup_marker in "$HOME"/.cache/cuteafd/instances/*/unconfirmed-containers.json; do
+  [[ -e "$cleanup_marker" ]] || continue
+  marker_hosts="$(marker_launch_hosts)"
+  if ! marker_refusal="$(python3 -I "$repo_root/scripts/lib/cleanup-markers.py" \
+      --instances "$HOME/.cache/cuteafd/instances" --hosts "$marker_hosts")"; then
+    release_die "refusing launch on ${marker_hosts//,/, }: unconfirmed container teardown: ${marker_refusal:-marker check failed}"
+  fi
+  break
+done
 # Attention compute never inherits a weight or cache format.
 attention_precision="$(get ATTENTION_PRECISION)"
 attention_precision_args=()
@@ -950,6 +971,7 @@ fi
 release_reject_unused_keys deepseek_v41 $(_v41_allowed_keys)
 readiness_args=(--require-ready)
 [[ -z "$wip_slot" ]] || readiness_args=()
+nest_snapshots_available "$(readlink -f "$hf_home/$snapshot_rel")"
 count_plan="$(docker run --rm --network none "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
   "${count_command[@]}" plan "$(readlink -f "$hf_home/$snapshot_rel")" --fp8-prefill "$(get FP8_PREFILL auto)" --vision "$VISION" --audio "$AUDIO" \
   --deployment "${readiness_args[@]}" "${count_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
@@ -3236,6 +3258,7 @@ audio_encoder_hash=""
   if [[ "$family" == muse_spark ]]; then
     plan_draft_args+=(--gqa-kv-cache "$muse_kv_cache")
     [[ -z "$(get SWA_KV_CACHE)" ]] || plan_draft_args+=(--swa-kv-cache "$muse_swa_kv")
+    [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
     # The serve command's partial-reply overrides and drafter rings, so plan == serve admission.
@@ -3394,6 +3417,7 @@ audio_encoder_hash=""
       esac
     done < <(compgen -e CUTEAFD_DIAG_)
   fi
+  nest_snapshots_available "$snapshot" ${draft_snapshot:+"$draft_snapshot"}
   plan_json="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${lane_env_args[@]}" -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${chat_template_mounts[@]}" "${wip_mount_args[@]}" "${plan_config_mounts[@]}" \
     "$coordinator_image" cuteafd plan "$snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --attention-placement "$attention_placement" --vision "$vision" --audio "$audio" --deployment "${readiness_args[@]}" \
     "${deployment_args[@]}" "${count_args[@]}" "${exlr8_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \

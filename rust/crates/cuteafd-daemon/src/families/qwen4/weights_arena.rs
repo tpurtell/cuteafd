@@ -174,7 +174,11 @@ impl Qwen4Weights<'_> {
                 owner.inventory(&mut inventory, &format!("layers.{layer}.{name}"))?;
             }
             for (name, weights) in &part.core {
-                for (member, owner) in [("trellis", &weights.payload), ("suh", &weights.suh), ("svh", &weights.svh)] {
+                let members = match weights {
+                    super::SplitWeights::Trellis(w) => vec![("trellis", &w.payload), ("suh", &w.suh), ("svh", &w.svh)],
+                    super::SplitWeights::Fp8 { values, scales, .. } => vec![("fp8", values), ("scales", scales)],
+                };
+                for (member, owner) in members {
                     owner.inventory(&mut inventory, &format!("layers.{layer}.{name}.{member}"))?;
                 }
             }

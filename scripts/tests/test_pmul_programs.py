@@ -100,3 +100,34 @@ def test_kimi_k2_shared_aot_exports_match_pinned_sparkinfer_contract():
         geom = spec.geometry()
         assert geom["abi_version"] == 1 and geom["sm"] == 120 and geom["role"] == "coordinator"
         assert geom["max_rows"] == (64 if spec.live else 4096)
+
+
+def test_reject_duplicate_keys_even_inside_program_descriptors():
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        package.loads(b'{"programs":[{"header":{"symbol":"first","symbol":"last"}}]}')
+
+
+def test_linked_worker_requires_exact_order_and_typed_record_equality(tmp_path):
+    root, source = os.getenv("CUTEAFD_PMUL_AOT_ROOT"), os.getenv("CUTEAFD_PMUL_SPARK_PROGRAMS")
+    if not (root and source):
+        pytest.skip("requires the native SM121 packet and linked worker")
+    pin, contract = package.verified_authority(
+        ROOT, ROOT / "third_party/sparkinfer", ROOT / "third_party/sparkinfer.lock.json")
+    _, manifest = package.load_union(Path(root) / "sm121/manifest.json")
+    raw, worker = package.load_union(Path(source))
+    expected = manifest["programs"]
+    assert package.verified_worker(Path(source), pin, contract, expected) == raw
+    path = tmp_path / "PROGRAMS.json"
+    prefix = [p for p in worker["programs"] if not p["name"].startswith(package.PREFIX)]
+    path.write_text(json.dumps({**worker, "programs": prefix + expected[::-1]}))
+    with pytest.raises(ValueError, match="linked worker union differs"):
+        package.verified_worker(path, pin, contract, expected)
+    entry = package.entries(worker)[0]
+    entry["entry"] += "é"
+    with pytest.raises(ValueError, match="no native entry"):
+        package.verify(worker, "spark", pin, contract)
+    entry["entry"] = entry["entry"][:-1]
+    entry["resources"][0]["stack"] = False
+    path.write_text(json.dumps(worker))
+    with pytest.raises(ValueError, match="linked worker union differs"):
+        package.verified_worker(path, pin, contract, expected)

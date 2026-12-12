@@ -605,6 +605,21 @@ mod launch_argv_tests {
                 CoreView::K8Compact,
                 GqaRowServingLayout::I8,
             ),
+            (
+                "1rtx_local_mc_fp8_compact",
+                &[
+                    "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/opt/cuteafd/lib/libcuteafd_native.so",
+                    "--coordinator-weight-budget-gib", "80", "--listen", "0.0.0.0:8000", "--max-sequences", "16",
+                    "--max-context-tokens", "auto", "--attention-precision", "bf16", "--embedding-placement", "gpu",
+                    "--core-view", "fp8-compact", "--gqa-kv-cache", "fp8", "--pool-tokens", "0", "--device", "0",
+                    "--local-experts", "--prefill-rows", "4096", "--prefill-waves", "1",
+                ],
+                None,
+                true,
+                None,
+                CoreView::Fp8Compact,
+                GqaRowServingLayout::Fp8,
+            ),
         ];
         for &(label, argv, split_device, local_experts, peers, core_view, kv_format) in cases {
             let cli = crate::cli::Cli::try_parse_from(argv).unwrap_or_else(|err| panic!("{label}: {err}"));

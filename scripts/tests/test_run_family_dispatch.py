@@ -117,8 +117,8 @@ def test_kimi_native_exlr8_manifest_forwards_flags_and_rejects_v2_prefill_activa
 
 
 def _refused_by_the_real_launcher(tmp_path: Path, hf: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    """Run the checkout's run-family.sh with options that it refuses. Before it reads them, it removes stale
-    container markers from its HOME, and checks their containers with docker or ssh. So this has its own
+    """Run the checkout's run-family.sh with options that it refuses. Once it reads its configuration, it
+    removes stale container markers from its HOME, and checks their containers with docker or ssh. So this has its own
     HOME with no markers, and its PATH has only fake docker and ssh and the tools it needs. It must not
     use either fake or change any file."""
     own, outside, tools, calls = (tmp_path / name for name in ("own-home", "outside-home", "own-tools", "docker-or-ssh-calls"))
@@ -145,6 +145,202 @@ def _refused_by_the_real_launcher(tmp_path: Path, hf: Path, *args: str) -> subpr
     assert _files(own, folders=True) == before[0], "the launcher changed its own HOME"
     assert not calls.exists(), "the launcher used docker or ssh"
     return result
+
+
+def _write_cleanup_marker(folder: Path, entries: list[dict]) -> Path:
+    """Another instance's unconfirmed teardown, in the HOME of a launch in `folder` (see _launch_environment)."""
+    marker = folder / "home/.cache/cuteafd/instances/other-run/unconfirmed-containers.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text(json.dumps(entries))
+    return marker
+
+
+_GLMF_SPARKS = "RTX_GPUS=1\nSPECULATOR=off\nVISION=off\nAUDIO=off\nSPARK_COUNT={}\n"
+_DOWN_WORKER = {"host": "h1", "container": "cuteafd-spark-expert-h1-19441", "error": "removal unconfirmed"}
+
+
+@pytest.mark.parametrize("keys", [_GLMF_SPARKS.format(1), _GLMF_SPARKS.format(0) + "EXPERT_BACKEND=local\n"])
+def test_unconfirmed_teardown_on_an_unused_host_does_not_block_a_launch(tmp_path, keys):
+    """#682: a Spark that went down with another instance's worker on it blocks only launches that use it."""
+    marker = _write_cleanup_marker(tmp_path, [_DOWN_WORKER])
+    result = _family_launch_result(tmp_path, GLMF_CONFIG, "test/glmf", keys,
+                                   extra_env={"STUB_SSH_DOWN": "h1"})
+    assert result.returncode == 0, result.stderr
+    assert "other-run has unconfirmed container cuteafd-spark-expert-h1-19441 on host h1" in result.stderr
+    assert json.loads(marker.read_text()) == [_DOWN_WORKER], "an unverified entry stays for launches on h1"
+
+
+def test_unconfirmed_teardown_refuses_a_launch_on_its_host(tmp_path):
+    marker = _write_cleanup_marker(tmp_path, [_DOWN_WORKER])
+    result = _family_launch_result(tmp_path, GLMF_CONFIG, "test/glmf", _GLMF_SPARKS.format(2),
+                                   extra_env={"STUB_SSH_DOWN": "h1"})
+    assert result.returncode == 2, result.stderr
+    assert ("refusing launch on raptor, h0, h1: unconfirmed container teardown: instance other-run: "
+            "container cuteafd-spark-expert-h1-19441 on host h1") in result.stderr, result.stderr
+    assert "expertd-native" not in result.stderr
+    assert marker.exists()
+    # Reachable, but the container is still there: the refusal stays.
+    marker = _write_cleanup_marker(tmp_path / "present", [_DOWN_WORKER])
+    result = _family_launch_result(tmp_path / "present", GLMF_CONFIG, "test/glmf", _GLMF_SPARKS.format(2),
+                                   extra_env={"STUB_CONTAINER_PRESENT": "abc123"})
+    assert result.returncode == 2 and "host h1" in result.stderr, result.stderr
+    assert marker.exists()
+
+
+def test_recovered_host_clears_the_unconfirmed_teardown(tmp_path):
+    down = {"host": "h3", "container": "cuteafd-spark-expert-h3-19441"}
+    marker = _write_cleanup_marker(tmp_path, [_DOWN_WORKER, down])
+    result = _family_launch_result(tmp_path, GLMF_CONFIG, "test/glmf", _GLMF_SPARKS.format(2),
+                                   extra_env={"STUB_SSH_DOWN": "h3"})
+    assert result.returncode == 0, result.stderr
+    assert json.loads(marker.read_text()) == [down], "h1 answered without the container; h3 is still down"
+    marker = _write_cleanup_marker(tmp_path / "again", [down])
+    result = _family_launch_result(tmp_path / "again", GLMF_CONFIG, "test/glmf", _GLMF_SPARKS.format(2))
+    assert result.returncode == 0, result.stderr
+    assert not marker.exists()
+
+
+def test_cleanup_marker_rewritten_after_the_probe_is_kept(tmp_path):
+    """A verdict applies only to the marker generation it was probed against: a teardown that
+    rewrote the marker since (a fresh failure for the same container) keeps it whole."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("cleanup_markers", ROOT / "scripts/lib/cleanup-markers.py")
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    marker = _write_cleanup_marker(tmp_path, [_DOWN_WORKER])
+    probed = helper.generation(marker)
+    fresh = marker.with_name("fresh")
+    fresh.write_text(json.dumps([_DOWN_WORKER]))
+    fresh.replace(marker)
+    absent = {(_DOWN_WORKER["host"], _DOWN_WORKER["container"])}
+    assert helper.prune(marker, absent, probed) == [_DOWN_WORKER]
+    assert marker.exists()
+    assert helper.prune(marker, absent, helper.generation(marker)) == []
+    assert not marker.exists()
+
+
+def test_unreadable_cleanup_marker_refuses_every_launch(tmp_path):
+    marker = _write_cleanup_marker(tmp_path, [])
+    marker.write_text("{truncated")
+    result = subprocess.run(["python3", "-I", str(ROOT / "scripts/lib/cleanup-markers.py"),
+                             "--instances", str(marker.parent.parent), "--hosts", "raptor"],
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 1
+    assert result.stdout.strip() == f"instance other-run: unreadable teardown marker {marker}"
+    assert marker.read_text() == "{truncated"
+
+
+def _fake_nest(folder: Path, down: dict[str, str], holders: dict[str, list[str]]) -> Path:
+    """A `nest` JSON answer: `down` nodes report errors; a listed file's holders come from the
+    first `holders` key in its name (default h0). The mount is `folder`."""
+    script = folder / "fake-nest.py"
+    script.write_text(f"""import json, os, sys
+down, holders, mount = {down!r}, {holders!r}, {str(folder)!r}
+args = sys.argv[1:]
+with open(os.path.join(mount, "nest-calls"), "a") as calls:
+    calls.write(" ".join(args[:2]) + "\\n")
+if args[:2] == ["--json", "status"]:
+    print(json.dumps({{"mountpoint": mount, "nodes": [{{"name": h, "error": e}} for h, e in down.items()]
+                      + [{{"name": "h0", "error": None}}]}}))
+elif args[:2] == ["--json", "ls"]:
+    entries = [{{"name": n, "kind": "regular", "size": 1 << 30,
+                 "hosts": next((v for k, v in holders.items() if k in n), ["h0"])}} for n in os.listdir(args[2])]
+    print(json.dumps({{"entries": entries}}))
+""")
+    return script
+
+
+def test_checkpoint_on_an_unreachable_spark_fails_fast_naming_the_host(tmp_path):
+    """#682: a spread checkpoint with files only on a down Spark hangs the CPU planner's header reads;
+    the launcher names the host before the planner instead."""
+    fake = _fake_nest(tmp_path, {"h1": "data unavailable: peer 3 unreachable: connect timeout"}, {"config": ["h1"]})
+    result = _family_launch_result(tmp_path, GLMF_CONFIG, "test/glmf", _GLMF_SPARKS.format(1),
+                                   extra_env={"STUB_NEST_JSON": str(fake)})
+    assert result.returncode == 2, result.stderr
+    assert "checkpoint unavailable: 1 file(s) (1.0 GiB) of " in result.stderr
+    assert "are stored only on h1, which SparkNest cannot reach (data unavailable: peer 3 unreachable" in result.stderr
+    assert not any("cuteafd plan" in line and "--deployment" in line for line in result.stderr.splitlines())
+
+
+def test_down_spark_holding_none_of_the_checkpoint_does_not_block(tmp_path):
+    fake = _fake_nest(tmp_path, {"h1": "data unavailable: peer 3 unreachable: connect timeout"},
+                      {"config": ["h0", "h1"]})
+    result = _family_launch_result(tmp_path, GLMF_CONFIG, "test/glmf", _GLMF_SPARKS.format(1),
+                                   extra_env={"STUB_NEST_JSON": str(fake)})
+    assert result.returncode == 0, result.stderr
+    assert "--json ls" in (tmp_path / "nest-calls").read_text(), "the down host made the launcher list the holders"
+
+
+def _nest_helper(tmp_path, monkeypatch, status: str, listing: str):
+    """nest-availability.py in-process, with a `nest` on PATH that answers `status` and `ls` (JSON,
+    or "fail") and a SparkNest namespace at tmp_path/nest holding one snapshot file."""
+    import importlib.util
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "nest").write_text("#!/usr/bin/env bash\n"
+                                'case "$2" in status) answer="$FAKE_NEST_STATUS" ;; *) answer="$FAKE_NEST_LS" ;; esac\n'
+                                '[[ "$answer" != fail ]] || { echo "nest: peer 3 unreachable" >&2; exit 1; }\n'
+                                'printf "%s\\n" "$answer"\n')
+    (tools / "nest").chmod(0o755)
+    namespace = tmp_path / "nest"
+    snapshot = namespace / "hf-home/hub/models--x--y/snapshots/abc"
+    snapshot.mkdir(parents=True)
+    (snapshot / "model.safetensors").write_text("x")
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(namespace))
+    monkeypatch.setenv("FAKE_NEST_STATUS", status)
+    monkeypatch.setenv("FAKE_NEST_LS", listing)
+    spec = importlib.util.spec_from_file_location("nest_availability", ROOT / "scripts/lib/nest-availability.py")
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    helper.DEADLINE = time.monotonic() + 20
+    return helper, str(snapshot.resolve())
+
+
+_DODO_DOWN = json.dumps({"nodes": [{"name": "dodo", "error": "data unavailable: peer 3 unreachable"}]})
+
+
+def test_nest_availability_unknown_refuses_only_snapshots_on_sparknest(tmp_path, monkeypatch):
+    """#682 review: a failed `nest status` is unknown, not healthy, for a checkpoint on SparkNest."""
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, "fail", "fail")
+    found = helper.problems([snapshot])
+    assert len(found) == 1 and "availability of" in found[0] and "is unknown: `nest status` failed" in found[0]
+    # A snapshot elsewhere (a site HF_HOME) does not depend on SparkNest.
+    elsewhere = tmp_path / "site-hub"
+    elsewhere.mkdir()
+    assert helper.problems([str(elsewhere)]) == []
+    # Invalid JSON is unknown too.
+    monkeypatch.setenv("FAKE_NEST_STATUS", "not json")
+    assert "returned no JSON object" in helper.problems([snapshot])[0]
+
+
+def test_nest_availability_failed_listing_with_a_down_host_is_unknown(tmp_path, monkeypatch):
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, _DODO_DOWN, "fail")
+    found = helper.problems([snapshot])
+    assert len(found) == 1 and "may be held only by dodo" in found[0] and "dodo: data unavailable" in found[0]
+    # Healthy listing, file held by a reachable host: nothing to report.
+    monkeypatch.setenv("FAKE_NEST_LS", json.dumps({"entries": [{"name": "model.safetensors", "hosts": ["moa"]}]}))
+    assert helper.problems([snapshot]) == []
+
+
+def test_nest_availability_unreadable_snapshot_is_unknown(tmp_path, monkeypatch):
+    """A walk error must not leave a partial (possibly empty) file set that reports no problem."""
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, _DODO_DOWN, json.dumps({"entries": []}))
+    found = helper.problems([snapshot + "-missing"])
+    assert len(found) == 1 and "is unknown" in found[0] and "No such file or directory" in found[0], found
+    usage = subprocess.run(["python3", "-I", str(ROOT / "scripts/lib/nest-availability.py")],
+                           capture_output=True, text=True, timeout=60)
+    assert usage.returncode == 2 and "usage:" in usage.stderr
+
+
+def test_nest_availability_hung_mount_cannot_hang_the_launcher(tmp_path, monkeypatch):
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, _DODO_DOWN, "fail")
+    helper.DEADLINE = time.monotonic() + 0.5
+    monkeypatch.setattr(helper, "resolve", lambda *args: time.sleep(30))
+    started = time.monotonic()
+    found = helper.problems([snapshot])
+    assert time.monotonic() - started < 10
+    assert len(found) == 1 and "did not answer in time" in found[0]
 
 
 def test_glm_flash_config_goes_to_run_family(tmp_path: Path) -> None:
@@ -780,6 +976,8 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                        cuda_total_bytes if cuda_total_bytes is not None else gpu_total_mib * 2**20)
     copy_input(ROOT / "scripts" / "lib" / "cdi-gpus.sh", repo / "scripts" / "lib")
     copy_input(ROOT / "scripts" / "lib" / "coordinator-gpus.py", repo / "scripts" / "lib")
+    copy_input(ROOT / "scripts" / "lib" / "cleanup-markers.py", repo / "scripts" / "lib")
+    copy_input(ROOT / "scripts" / "lib" / "nest-availability.py", repo / "scripts" / "lib")
     # release-common.sh stages serving_capacity.rs through shared_inputs.
     native_v41 = family_config.get("model_type") == "deepseek_v41"
     if native_v41:
@@ -864,6 +1062,17 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
         # multiple write(2) calls for multiline args (declare -f) or long
         # lines (2016 B on Homebrew bash 5.3.20, 4096 B on system bash).
         (bin_dir / tool).write_text('#!/usr/bin/env bash\n' + stub_log
+                                    # The launch preflight's container checks: STUB_SSH_DOWN is unreachable,
+                                    # STUB_CONTAINER_PRESENT is still listed on every host.
+                                    + ('case "$*" in *"docker ps -aq --filter name=^"*) '
+                                       '[[ -z "${STUB_SSH_DOWN:-}" || " $* " != *" $STUB_SSH_DOWN "* ]] || exit 255; '
+                                       '[[ -z "${STUB_CONTAINER_PRESENT:-}" ]] || echo "$STUB_CONTAINER_PRESENT"; exit 0 ;; esac\n'
+                                       if tool == "ssh" else '')
+                                    # SparkNest's view for the availability check (STUB_NEST_JSON answers it).
+                                    + ('case "$*" in "--json status"|"--json ls "*) '
+                                       '[[ -z "${STUB_NEST_JSON:-}" ]] || exec python3 "$STUB_NEST_JSON" "$@"; '
+                                       'echo \'{"nodes": []}\'; exit 0 ;; esac\n'
+                                       if tool == "nest" else '')
                                     + ('case "$*" in *"python3 -I -"*) echo ' + repr(json.dumps({"bytes": 124211863552, "boot_id": "fixture", "age_seconds": 0, "cached": False})) + '; exit 0 ;; esac\n' if tool == "ssh" else '')
                                     + ('case "$*" in *"docker run --rm"*"python3"*) exit 2 ;; esac\n'
                                        if preflight_error and tool == "ssh" else '') +

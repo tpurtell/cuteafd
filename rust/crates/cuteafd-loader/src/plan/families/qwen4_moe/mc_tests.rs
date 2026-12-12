@@ -1,8 +1,8 @@
 //! MC EXL3 quants of Qwen4-35B-A3B over a synthetic checkpoint in the #607 contract: MCG,
 //! MUL1 and FITQ K4 experts (#610), MCG and MUL1 K2 and FITQ SyAv K2/K3 (#619), each with
 //! K4 MTP-layer experts. The loader, catalog, plan and the QwenMoe recipe's EXL3 routed
-//! owners at CORE_VIEW=original on 1 and 2 RTX, and the K8/K6 compact trellis core views'
-//! header inventory and plan acceptance.
+//! owners at CORE_VIEW=original on 1 and 2 RTX, the K8/K6 compact trellis core views'
+//! header inventory and plan acceptance, and fp8-compact's block-FP8 keep-list (#613).
 use super::*;
 use crate::families::qwen4::moe_fp8::{InventoryError, Publication, Qwen4MoeMc};
 use crate::plan::checkpoint::{CheckpointView, CoreView};
@@ -198,7 +198,7 @@ fn mc_views_plan_with_every_tensor_classified() -> anyhow::Result<()> {
     for quant in &QUANTS {
         let codebook = format!("{} K{}", quant.codebook, quant.bits);
         let dir = snapshot(quant.codebook, quant.bits);
-        for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact] {
+        for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact, CoreView::Fp8Compact] {
             let input = crate::plan::PlanInput::open_view(&CheckpointView::select(dir.path(), view)?)?;
             let report = input.plan(&crate::plan::PlanOptions::default())?;
             assert!(report.unclassified.is_empty(), "{codebook} {view:?}: {:?}", report.unclassified);
@@ -422,7 +422,8 @@ fn mc_compact_layouts_price_the_trellis_core_on_one_and_two_rtx() -> anyhow::Res
                 if let (1, Some(core)) = (rtx, model.compact_core()) {
                     let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
                     let charges = crate::families::qwen4::core_admission::CoreCharges::from_package(model.geometry(),
-                        core, &vec![0; 40], 1, 64, 2048, None, crate::plan::fitq_prefill::Policy::Exact, &manifest)?;
+                        crate::families::qwen4::core_admission::SplitCore::Trellis(core), &vec![0; 40], 1, 64, 2048,
+                        None, crate::plan::fitq_prefill::Policy::Exact, &manifest)?;
                     let expected = charges.ranks[0].requests()?.iter().map(|(_, bytes)| bytes).sum::<u64>();
                     let charged = layout.devices[0].items.iter().filter(|item| item.group == "compact core")
                         .map(|item| item.bytes).sum::<u64>();
@@ -536,6 +537,246 @@ fn mc_routed_int8_prefill_follows_the_package_a8_programs() -> anyhow::Result<()
             assert_eq!(int8.fitq_prefill, Policy::Exact, "K{bits} {gpus} RTX without A8 programs");
             assert_eq!(int8.ranks, read(gpus, Policy::Exact)?.ranks, "K{bits} {gpus} RTX");
         }
+    }
+    Ok(())
+}
+
+/// fp8-compact (#613) reads the original view's BF16 keep-list and converts exactly the MC
+/// manifest's original `core_tensors` (the 261 keep-list projections, the head included):
+/// every narrow and routing tensor stays BF16, the inventory charges no trellis core, and a
+/// keep-list source that is not BF16 is refused before any weight is read.
+#[test]
+fn mc_fp8_compact_inventory_converts_exactly_the_keep_list() -> anyhow::Result<()> {
+    use crate::families::qwen4::core::{expected, fp8_projections};
+    for codebook in CODEBOOKS {
+        let dir = snapshot(codebook, 4);
+        let view = CheckpointView::select(dir.path(), CoreView::Fp8Compact)?;
+        let checkpoint = Checkpoint::open_view(&view)?;
+        let mc = Qwen4MoeMc::from_checkpoint(&checkpoint)?;
+        assert_eq!(mc.core_view, CoreView::Fp8Compact);
+        assert!(mc.core.is_empty(), "{codebook}: fp8-compact stores no trellis core");
+        let cfg = &mc.geometry;
+        let keep = expected(cfg);
+        assert_eq!((mc.fp8_core.len(), keep.len()), (261, 261), "{codebook}");
+        for (name, shape) in &keep {
+            let stem = name.strip_suffix(".weight").unwrap();
+            assert_eq!(mc.fp8_core.get(stem).map(|s| s.to_vec()), Some(shape.clone()), "{codebook} {stem}");
+            assert!(checkpoint.converts_to_fp8(name), "{codebook} {name}");
+        }
+        assert_eq!(mc.fp8_core["lm_head"], [cfg.vocab_size, cfg.hidden]);
+        for kept in ["model.language_model.layers.0.linear_attn.in_proj_a.weight",
+            "model.language_model.layers.0.linear_attn.in_proj_b.weight",
+            "model.language_model.layers.3.mlp.shared_expert_gate.weight", "model.language_model.layers.3.mlp.gate.weight",
+            "mtp.layers.0.self_attn.q_proj.weight", "model.language_model.embed_tokens.weight"] {
+            assert!(!checkpoint.converts_to_fp8(kept), "{codebook}: {kept} stays BF16");
+        }
+        // The same keep-list and source bytes as the original view; nothing else changes.
+        let original = Qwen4MoeMc::from_checkpoint(&Checkpoint::open_view(&CheckpointView::select(dir.path(),
+            CoreView::Original)?)?)?;
+        assert_eq!(original.source_bytes.target, mc.source_bytes.target, "{codebook}");
+        assert!(original.fp8_core.is_empty());
+        // An already-E4M3 (or otherwise non-BF16) keep-list source is refused.
+        let mut broken = Checkpoint::open_view(&view)?;
+        let name = "model.language_model.layers.3.self_attn.o_proj.weight";
+        let at = broken.tensors.iter().position(|t| t.meta.name == name).unwrap();
+        broken.tensors[at].meta.dtype = cuteafd_core::DType::F8E4M3;
+        let error = format!("{:#}", fp8_projections(cfg, &broken).unwrap_err());
+        assert!(error.contains("o_proj") && error.contains("BF16"), "{codebook}: {error}");
+        // Other views convert nothing.
+        assert!(fp8_projections(cfg, &Checkpoint::open_view(&CheckpointView::select(dir.path(),
+            CoreView::K8Compact)?)?).is_err());
+    }
+    Ok(())
+}
+
+/// The planner classifier at fp8-compact: every keep-list operand is the BF16 original it
+/// converts (the head included); trellis or a mis-shaped source is refused by name.
+#[test]
+fn mc_fp8_compact_classifier_accepts_the_bf16_keep_list_only() -> anyhow::Result<()> {
+    let dir = snapshot("mcg", 4);
+    let checkpoint = Checkpoint::open_view(&CheckpointView::select(dir.path(), CoreView::Fp8Compact)?)?;
+    let model = QWEN4_MOE.open(&checkpoint)?;
+    let input = crate::plan::PlanInput::open_view(&CheckpointView::select(dir.path(), CoreView::Fp8Compact)?)?;
+    let report = input.plan(&crate::plan::PlanOptions::default())?;
+    let head = report.components.iter().find(|c| c.component == Component::LmHead).unwrap();
+    assert_eq!(head.rejected, 0, "{:?}", head.rejections);
+    let role = QWEN4_MOE.classify(model.spec(), "lm_head.weight").unwrap();
+    let members = checkpoint.tensors.iter().filter(|t| t.meta.name.starts_with("lm_head.")).cloned()
+        .collect::<Vec<_>>();
+    let mut operand = crate::plan::format::detect(crate::plan::format::group_by_stem(&members).values().next()
+        .unwrap()).unwrap();
+    assert_eq!(operand.encoding, crate::plan::format::Encoding::Bf16);
+    model.accepts(&role, "lm_head", &mut operand).map_err(anyhow::Error::msg)?;
+    let mut wrong = operand.clone();
+    wrong.logical = vec![248320, 1024];
+    let error = model.accepts(&role, "lm_head", &mut wrong).unwrap_err();
+    assert!(error.contains("fp8-compact") && error.contains("BF16"), "{error}");
+    let mut trellis = operand.clone();
+    trellis.encoding = crate::plan::format::Encoding::Exl3 { bits: 8 };
+    let error = model.accepts(&role, "lm_head", &mut trellis).unwrap_err();
+    assert!(error.contains("fp8-compact"), "{error}");
+    Ok(())
+}
+
+/// fp8-compact (#613) end to end through the offline `--layout` plan on 1 and 2 RTX for every
+/// codebook: the converted keep-list prices E4M3 values plus 128x128 block scales in the core
+/// arenas (smaller than the original BF16 core, larger than K6), and the split core's owners
+/// (each rank's 256-byte FP8 scratch plane and stage planes per slot, rank 0's head plane) come
+/// from the installed native FP8 projections beside a kit carrying the stage programs. Without
+/// those projections the plan refuses by name.
+#[test]
+fn mc_fp8_compact_layouts_price_the_block_fp8_core_on_one_and_two_rtx() -> anyhow::Result<()> {
+    use crate::families::qwen4::core_admission::{CoreCharges, CoreWeight, SplitCore};
+    use crate::placement::families::qwen4::moe_plan::{tests::build_union_program_kit_with, CompactCore, Model};
+    use crate::plan::{layout::LayoutOptions, MediaMode};
+    use cuteafd_core::memory_layout::Category;
+    let options = |rtx: usize, manifest: &std::path::Path| {
+        let mut layout = LayoutOptions::default();
+        layout.rtx_bytes = vec![crate::placement::inventory::PRO_TOTAL_BYTES; rtx];
+        layout.head_split = rtx == 2;
+        layout.host_memory = Some(testing::SimulatedHost::raptor().host_ram);
+        layout.native_mtp_layers = 0;
+        layout.concurrency = 16;
+        layout.prefill_rows = 2048;
+        layout.decode_graphs = false;
+        layout.workspace_manifest = Some(manifest.to_path_buf());
+        layout.fitq_prefill = crate::plan::fitq_prefill::Policy::Exact;
+        PlanOptions { placement: crate::plan::ExpertPlacement::Local, vision: MediaMode::Off, audio: MediaMode::Off,
+            draft_ownership: Some(crate::plan::spec::DraftOwnership::None), layout: Some(layout), ..Default::default() }
+    };
+    let core_arena = |report: &crate::plan::PlanReport| report.memory_layout.as_ref().unwrap().devices[0].items.iter()
+        .filter(|item| item.group == "weight arena" && item.category != Category::Experts).map(|item| item.bytes)
+        .sum::<u64>();
+    for codebook in CODEBOOKS {
+        let dir = snapshot(codebook, 4);
+        let model = Model::open_view(dir.path(), CoreView::Fp8Compact)?;
+        let fp8 = model.fp8_core().expect("fp8-compact keep-list");
+        assert!(model.compact_core().is_none() && matches!(model.split_core(), Some(SplitCore::Fp8(_))));
+        let input = PlanInput::open_view(&CheckpointView::select(dir.path(), CoreView::Fp8Compact)?)?;
+        // A kit with the stage programs but without the native FP8 projections refuses by name.
+        let bare = tempfile::tempdir()?;
+        let (manifest, _) = build_union_program_kit_with(bare.path(), false,
+            Some(&serde_json::json!({"families": {}, "programs": []})))?;
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
+        let refused = input.plan(&options(1, &manifest))?;
+        assert!(!refused.native_serving_admitted && refused.hints.iter().any(|h| h.what.contains("native FP8")),
+            "{codebook}: {:?}", refused.hints.iter().map(|h| &h.what).collect::<Vec<_>>());
+        let kit = tempfile::tempdir()?;
+        let programs = testing::qwen4_moe_fp8_programs(fp8, false);
+        let (manifest, _) = build_union_program_kit_with(kit.path(), false, Some(&programs))?;
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
+        let installed: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+        let kit_handle = super::placement::program_kit(Some(&manifest)).expect("installed kit");
+        let (expert, core) = kit_handle.open(false)?;
+        for rtx in [1usize, 2] {
+            let opts = options(rtx, &manifest);
+            let report = input.plan(&opts)?;
+            assert!(report.fits && report.native_serving_admitted, "{codebook} {rtx} RTX: {:?}", report.hints);
+            let layout = report.memory_layout.as_ref().unwrap();
+            // Each rank's loaded-code forecast counts the native FP8 projections it loads beside
+            // the selected stage programs (the daemon's pending code adds the same names).
+            let shape = super::placement::build_shape(model.geometry(), opts.layout.as_ref().unwrap(), 0, 2048, 1);
+            let compact = CompactCore::read(&model, &kit_handle.manifest()?, crate::plan::fitq_prefill::Policy::Exact,
+                None)?.expect("fp8-compact split core");
+            let names = compact.programs(model.geometry(), &shape)?;
+            assert_eq!((compact.program_family(), names.len()), ("native_attention", 13));
+            for (rank, device) in layout.devices.iter().take(rtx).enumerate() {
+                let bare = super::placement::rank_programs(&model, &shape, &expert, &core, rank, None, None)?;
+                let set = super::placement::rank_programs(&model, &shape, &expert, &core, rank, None, Some(&compact))?;
+                assert!(names.iter().all(|name| set.names.contains(name)) && set.families.iter().any(|f| f == "native_attention"));
+                assert_eq!(set.names.len(), bare.names.len() + names.len());
+                assert!(set.module_bytes() > bare.module_bytes(), "{codebook} {rtx} RTX rank {rank}: the projections change the forecast");
+                let pending = device.items.iter()
+                    .filter(|item| item.group == format!("qwen4moe.rtx{rank}.pending-code (selected module forecast)"))
+                    .map(|item| item.bytes).collect::<Vec<_>>();
+                assert_eq!(pending, [set.module_bytes()], "{codebook} {rtx} RTX rank {rank}");
+            }
+            let owners = if rtx == 1 { vec![0; 40] } else { (0..40).map(|layer| usize::from(layer >= 20)).collect() };
+            let charges = CoreCharges::from_package(model.geometry(), SplitCore::Fp8(fp8), &owners, rtx, 64, 2048,
+                None, crate::plan::fitq_prefill::Policy::Exact, &installed)?;
+            assert!(charges.fp8() && charges.ranks.iter().all(|rank| rank.body.iter().all(|w| matches!(w, CoreWeight::Fp8(_)))));
+            // Six BF16 shapes at m64 + m4096 and the F32 head at m64.
+            assert_eq!(charges.programs.len(), 13, "{:?}", charges.programs);
+            assert!(charges.programs.contains(&"native_attention_n248320_k2048_m64_f32".to_owned()));
+            for (rank, device) in layout.devices.iter().enumerate() {
+                let charged = device.items.iter().filter(|item| item.group == "compact core").map(|item| item.bytes)
+                    .sum::<u64>();
+                let expected = charges.ranks.get(rank).map_or(0, |rank| rank.requests().unwrap().iter()
+                    .map(|(_, bytes)| bytes).sum::<u64>());
+                assert!(expected > 0 && charged >= expected, "{codebook} {rtx} RTX rank {rank}: {charged} < {expected}");
+                let projection = charges.ranks[rank].requests()?.into_iter()
+                    .filter(|(name, _)| name.contains(".projection.")).collect::<Vec<_>>();
+                assert_eq!(projection, vec![("decode.projection.fp8".into(), 256), ("prefill.projection.fp8".into(), 256)]);
+            }
+        }
+        // The converted keep-list: smaller than the original BF16 core, larger than K6 trellis.
+        let fp8_arena = core_arena(&input.plan(&options(1, &manifest))?);
+        let original_report = PlanInput::open_view(&CheckpointView::select(dir.path(), CoreView::Original)?)?
+            .plan(&options(1, &manifest))?;
+        let k6_model = Model::open_view(dir.path(), CoreView::K6Compact)?;
+        let k6_kit = tempfile::tempdir()?;
+        let (k6_manifest, _) = build_union_program_kit_with(k6_kit.path(), false,
+            k6_model.compact_core().map(testing::qwen4_moe_compact_programs).as_ref())?;
+        testing::install_qwen4_moe_exl3_rtx_package(&k6_manifest, codebook, k4_tiers(codebook));
+        let k6_report = PlanInput::open_view(&CheckpointView::select(dir.path(), CoreView::K6Compact)?)?
+            .plan(&options(1, &k6_manifest))?;
+        let (original, k6) = (core_arena(&original_report), core_arena(&k6_report));
+        // E4M3 halves each keep-list projection's BF16 bytes, plus its FP32 block scales.
+        let bf16 = fp8.values().map(|[n, k]| (n * k * 2) as u64).sum::<u64>();
+        let converted = fp8.values().map(|[n, k]| (n * k + n / 128 * (k / 128) * 4) as u64).sum::<u64>();
+        assert!(original > fp8_arena && fp8_arena > k6, "{codebook}: {original} {fp8_arena} {k6}");
+        let saved = original - fp8_arena;
+        assert!(saved.abs_diff(bf16 - converted) < 64 << 20, "{codebook}: saved {saved}, expected {}", bf16 - converted);
+    }
+    Ok(())
+}
+
+/// DECODE_ROWS above 64 binds the canonical m128 GEMV stage for decode and the head (never the
+/// prefill stage), and a package without it refuses.
+#[test]
+fn mc_fp8_compact_wide_decode_binds_the_m128_gemv_stage() -> anyhow::Result<()> {
+    use crate::families::qwen4::core_admission::{fp8_head_rows, CoreCharges, SplitCore};
+    let dir = snapshot("mcg", 4);
+    let model = crate::placement::families::qwen4::moe_plan::Model::open_view(dir.path(), CoreView::Fp8Compact)?;
+    let fp8 = model.fp8_core().unwrap();
+    let charge = |programs: &serde_json::Value, decode| CoreCharges::from_package(model.geometry(),
+        SplitCore::Fp8(fp8), &vec![0; 40], 1, decode, 2048, Some(128), crate::plan::fitq_prefill::Policy::Exact,
+        programs);
+    let narrow = testing::qwen4_moe_fp8_programs(fp8, false);
+    assert!(format!("{:#}", charge(&narrow, 128).unwrap_err()).contains("native FP8 decode"));
+    let wide = testing::qwen4_moe_fp8_programs(fp8, true);
+    let charges = charge(&wide, 128)?;
+    assert!(charges.programs.contains(&"native_attention_n248320_k2048_m128_f32".to_owned())
+        && charges.programs.contains(&"native_attention_n8192_k2048_m128".to_owned())
+        && charges.programs.contains(&"native_attention_n8192_k2048_m4096".to_owned())
+        && !charges.programs.iter().any(|name| name.ends_with("_m64") || name.ends_with("_m64_f32")),
+        "{:?}", charges.programs);
+    assert_eq!((fp8_head_rows(64)?, fp8_head_rows(65)?, fp8_head_rows(128)?), (64, 128, 128));
+    let head = charges.ranks[0].target_head.as_ref().unwrap();
+    assert_eq!((head.rows, charges.draft_head.as_ref().unwrap().rows), (128, 128));
+    Ok(())
+}
+
+/// The three real MC publications' headers at fp8-compact, planned end to end: nothing
+/// unclassified, the whole 261-projection keep-list converted from BF16, and only the native
+/// MTP experts (not run with EXL3 routed experts) rejected, exactly as at the original view.
+#[test]
+#[ignore = "requires CUTEAFD_QWEN4_MC_SNAPSHOTS: colon-separated installed Qwen4-35B-A3B MC snapshots"]
+fn installed_mc_snapshots_plan_fp8_compact() -> anyhow::Result<()> {
+    let paths = std::env::var("CUTEAFD_QWEN4_MC_SNAPSHOTS").expect("CUTEAFD_QWEN4_MC_SNAPSHOTS");
+    for path in paths.split(':').filter(|p| !p.is_empty()) {
+        let snapshot = std::path::Path::new(path);
+        let view = CheckpointView::select(snapshot, CoreView::Fp8Compact)?;
+        let mc = Qwen4MoeMc::from_checkpoint(&Checkpoint::open_view(&view)?)?;
+        assert_eq!(mc.fp8_core.len(), 261, "{path}");
+        let report = PlanInput::open_view(&view)?.plan(&PlanOptions::default())?;
+        assert!(report.unclassified.is_empty(), "{path}: {:?}", report.unclassified);
+        let rejected = report.components.iter()
+            .filter(|c| c.rejected > 0 && c.component != Component::SpeculatorExpert)
+            .map(|c| (c.component, c.rejections.first())).collect::<Vec<_>>();
+        assert!(rejected.is_empty(), "{path}: {rejected:?}");
+        let model = crate::placement::families::qwen4::moe_plan::Model::open_view(snapshot, CoreView::Fp8Compact)?;
+        assert_eq!(model.fp8_core().map(|core| core.len()), Some(261), "{path}");
     }
     Ok(())
 }

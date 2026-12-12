@@ -1,15 +1,19 @@
-//! Exact owners of a Qwen4 MoE MC compact core (`k8-compact`, `k6-compact`, #610) beside the
-//! step workspaces: per coordinator rank, the dense trellis projection scratch and the named
-//! BF16 stage planes of its decode and prefill slots, and on rank 0 the trellis LM head's
-//! scratch for the target (and, with an external drafter, the drafter's own). Every layer is
-//! placed whole, so every keep-list projection is one whole (side 1) trellis on its layer's
-//! owner. The runtime allocates exactly these extents and checks them against what it binds.
+//! Exact owners of a Qwen4 MoE MC split core beside the step workspaces: a compact view
+//! (`k8-compact`, `k6-compact`, #610) whose keep-list is trellis, or `fp8-compact` (#613) whose
+//! keep-list is converted at load to block FP8. Per coordinator rank: the projection scratch
+//! (dense trellis, or the native FP8 programs' one 256-byte plane) and the named BF16 stage
+//! planes of its decode and prefill slots, and on rank 0 the LM head's scratch for the target
+//! (and, with an external drafter, the drafter's own). Every layer is placed whole, so every
+//! keep-list projection is one whole projection on its layer's owner. The runtime allocates
+//! exactly these extents and checks them against what it binds.
 use super::Qwen4Config;
 use crate::formats::{
     dense_trellis::TrellisSide,
     exl3_storage::Exl3Codebook,
+    native_attention::NativeLayout,
     trellis_core::{CoreProjection, CoreWeightLayout, ProjectionScratchLayout},
 };
+use cuteafd_ffi::draft_projection::ProjectionOutput;
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,6 +22,45 @@ const LAYERS: &str = "model.language_model.layers.";
 /// The target layer a keep-list stem belongs to (`None` for `lm_head`).
 pub fn stem_layer(stem: &str) -> Option<usize> {
     stem.strip_prefix(LAYERS)?.split_once('.')?.0.parse().ok()
+}
+
+/// How a split core view stores its keep-list.
+#[derive(Debug, Clone, Copy)]
+pub enum SplitCore<'c> {
+    /// `k8-compact` / `k6-compact`: one whole trellis module per projection, by stem.
+    Trellis(&'c BTreeMap<String, CoreProjection>),
+    /// `fp8-compact`: every projection converted at load to row-major E4M3 with FP32 128x128
+    /// block scales, stem to `[out, in]`.
+    Fp8(&'c BTreeMap<String, [usize; 2]>),
+}
+
+/// One resident whole keep-list projection of a split core.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreWeight {
+    Trellis(CoreWeightLayout),
+    Fp8(NativeLayout),
+}
+
+impl CoreWeight {
+    /// The logical `[out, in]` shape.
+    pub fn shape(&self) -> [usize; 2] {
+        match self { Self::Trellis(w) => w.shape, Self::Fp8(w) => w.shape }
+    }
+}
+
+/// The native FP8 projection programs' one scratch plane (`native_attention_*`, block-128
+/// W8A16): every exported stage declares exactly these bytes.
+pub const FP8_SCRATCH_BYTES: usize = 256;
+
+/// The fp8-compact projection scratch of a slot: one plane of [`FP8_SCRATCH_BYTES`].
+pub fn fp8_scratch(rows: usize) -> ProjectionScratchLayout {
+    ProjectionScratchLayout { rows, extents: BTreeMap::from([("fp8", FP8_SCRATCH_BYTES)]) }
+}
+
+/// The rows one block-FP8 LM head launch covers: the canonical GEMV stage of the decode width
+/// (64, or 128 above 64 decode rows). Prefill logits and drafter blocks run in spans of it.
+pub fn fp8_head_rows(decode_rows: usize) -> Result<usize> {
+    Ok(cuteafd_ffi::native_attention::decode_capacity(decode_rows)?)
 }
 
 /// The compact core's stage programs (row-generic stages at 4096 rows; the GDN layer over
@@ -77,14 +120,16 @@ impl CoreStageLayout {
     }
 }
 
-/// One coordinator rank's compact owners: its whole trellis projections, and the decode
-/// (`[0]`) and prefill (`[1]`) slots' stage planes and projection scratch.
+/// One coordinator rank's split-core owners: its whole keep-list projections (all trellis or
+/// all block FP8), and the decode (`[0]`) and prefill (`[1]`) slots' stage planes and
+/// projection scratch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreRankLayout {
-    pub body: Vec<CoreWeightLayout>,
+    pub body: Vec<CoreWeight>,
     pub stages: [CoreStageLayout; 2],
     pub projections: [ProjectionScratchLayout; 2],
-    /// The trellis LM head's target scratch (rank 0 only), at the decode width.
+    /// The LM head's target scratch (rank 0 only): the trellis head at the decode width, the
+    /// block-FP8 head at its span ([`fp8_head_rows`]).
     pub target_head: Option<ProjectionScratchLayout>,
 }
 
@@ -111,29 +156,36 @@ impl CoreRankLayout {
     }
 }
 
-/// The compact core's owners on every coordinator rank and the dense trellis programs
-/// (with any FITQ A8 prefill bundles) they bind.
+/// The split core's owners on every coordinator rank and the programs they bind: the dense
+/// trellis programs (with any FITQ A8 prefill bundles), or the native FP8 projections.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreCharges {
     pub ranks: Vec<CoreRankLayout>,
-    /// The trellis head's scratch for an external drafter (rank 0), at its block rows.
+    /// The head's scratch for an external drafter (rank 0): the trellis head at the drafter's
+    /// block rows, the block-FP8 head at its span.
     pub draft_head: Option<ProjectionScratchLayout>,
-    pub head: Option<CoreWeightLayout>,
+    pub head: Option<CoreWeight>,
     pub programs: Vec<String>,
 }
 
 impl CoreCharges {
-    /// `core` is the compact view's keep-list (`super::core::compact_projections`), `owners`
-    /// the whole-layer owner of each loaded target layer. Decode slots hold `decode_rows`,
-    /// prefill slots `prefill_rows`; `draft_rows` is the external drafter's head capacity.
+    /// `core` is the view's split keep-list (`super::core::compact_projections` or
+    /// `super::core::fp8_projections`), `owners` the whole-layer owner of each loaded target
+    /// layer. Decode slots hold `decode_rows`, prefill slots `prefill_rows`; `draft_rows` is
+    /// the external drafter's head capacity.
     #[allow(clippy::too_many_arguments)]
-    pub fn from_package(cfg: &Qwen4Config, core: &BTreeMap<String, CoreProjection>, owners: &[usize],
+    pub fn from_package(cfg: &Qwen4Config, core: SplitCore<'_>, owners: &[usize],
         ranks: usize, decode_rows: usize, prefill_rows: usize, draft_rows: Option<usize>,
         fitq_prefill: crate::plan::fitq_prefill::Policy, manifest: &serde_json::Value) -> Result<Self> {
         ensure!(matches!(ranks, 1 | 2) && !owners.is_empty() && owners.len() <= cfg.layers
             && owners.iter().all(|&rank| rank < ranks) && (0..ranks).all(|rank| owners.contains(&rank))
             && (1..=128).contains(&decode_rows) && (1..=4096).contains(&prefill_rows),
-            "Qwen4 MoE compact core admission geometry");
+            "Qwen4 MoE split core admission geometry");
+        let core = match core {
+            SplitCore::Trellis(core) => core,
+            SplitCore::Fp8(core) => return Self::from_fp8_package(cfg, core, owners, ranks, decode_rows,
+                prefill_rows, draft_rows, manifest),
+        };
         let mut bodies = vec![Vec::new(); ranks];
         let mut head = None;
         for (stem, projection) in core {
@@ -203,11 +255,71 @@ impl CoreCharges {
                 stages: [CoreStageLayout::new(cfg, decode_rows)?, CoreStageLayout::new(cfg, prefill_rows)?],
                 projections: [projection(&body, decode_rows, false)?, projection(&body, prefill_rows, true)?],
                 target_head: if rank == 0 { head_scratch(decode_rows)? } else { None },
-                body,
+                body: body.into_iter().map(CoreWeight::Trellis).collect(),
             })
         }).collect::<Result<Vec<_>>>()?;
         let draft_head = draft_rows.map(head_scratch).transpose()?.flatten();
-        Ok(Self { ranks, draft_head, head, programs: programs.into_iter().collect() })
+        Ok(Self { ranks, draft_head, head: head.map(CoreWeight::Trellis), programs: programs.into_iter().collect() })
+    }
+
+    /// `fp8-compact`: each body projection binds the canonical block-128 W8A16 GEMV stage of
+    /// the decode width (`m64`, or `m128` above 64 rows) for decode and verify, and its own
+    /// capacity stage for prefill; the route is chosen by the phase, never by the row count.
+    /// The F32 head runs spans of the decode GEMV stage. Every program declares the one
+    /// 256-byte scratch plane, so each slot (and each head) charges exactly that.
+    #[allow(clippy::too_many_arguments)]
+    fn from_fp8_package(cfg: &Qwen4Config, core: &BTreeMap<String, [usize; 2]>, owners: &[usize],
+        ranks: usize, decode_rows: usize, prefill_rows: usize, draft_rows: Option<usize>,
+        manifest: &serde_json::Value) -> Result<Self> {
+        use cuteafd_ffi::native_attention::{validate_decode_package_geometry, validate_package_geometry};
+        let mut bodies = vec![Vec::new(); ranks];
+        let mut head = None;
+        for (stem, &shape) in core {
+            let layout = super::weight_layout::fp8_weight(stem, shape);
+            match stem_layer(stem) {
+                Some(layer) if layer < owners.len() => bodies[owners[layer]].push(layout),
+                Some(_) => {}
+                None => {
+                    ensure!(stem == "lm_head", "{stem}: not a Qwen4 MoE keep-list projection");
+                    head = Some(layout);
+                }
+            }
+        }
+        ensure!(bodies.iter().all(|body| !body.is_empty()), "every Qwen4 MoE coordinator owns an fp8-compact layer");
+        let head = head.context("Qwen4 MoE fp8-compact converts the LM head with the keep-list")?;
+        let head_rows = fp8_head_rows(decode_rows)?;
+        let checked = |stem: &str, phase: &str, resolved: std::result::Result<(String, usize),
+            cuteafd_ffi::native_attention::NativeProjectionError>| -> Result<String> {
+            let (name, scratch) = resolved.with_context(|| format!("{stem}: no installed native FP8 {phase}                 projection; export the placement inputs with the Qwen4 MoE native_attention shapes"))?;
+            ensure!(scratch == FP8_SCRATCH_BYTES, "{name}: native FP8 scratch {scratch} B, admitted                 {FP8_SCRATCH_BYTES} B");
+            Ok(name)
+        };
+        let mut programs = BTreeSet::new();
+        for weight in bodies.iter().flatten() {
+            let [n, k] = weight.shape;
+            programs.insert(checked(&weight.stem, "decode",
+                validate_decode_package_geometry(manifest, k, n, decode_rows, ProjectionOutput::Bf16))?);
+            programs.insert(checked(&weight.stem, "prefill",
+                validate_package_geometry(manifest, k, n, prefill_rows, ProjectionOutput::Bf16))?);
+        }
+        let [n, k] = head.shape;
+        programs.insert(checked("lm_head", "head",
+            validate_decode_package_geometry(manifest, k, n, head_rows, ProjectionOutput::F32))?);
+        let ranks = bodies.into_iter().enumerate().map(|(rank, body)| -> Result<CoreRankLayout> {
+            Ok(CoreRankLayout {
+                stages: [CoreStageLayout::new(cfg, decode_rows)?, CoreStageLayout::new(cfg, prefill_rows)?],
+                projections: [fp8_scratch(decode_rows), fp8_scratch(prefill_rows)],
+                target_head: (rank == 0).then(|| fp8_scratch(head_rows)),
+                body: body.into_iter().map(CoreWeight::Fp8).collect(),
+            })
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(Self { ranks, draft_head: draft_rows.map(|_| fp8_scratch(head_rows)), head: Some(CoreWeight::Fp8(head)),
+            programs: programs.into_iter().collect() })
+    }
+
+    /// Whether the keep-list is block FP8 (`fp8-compact`) rather than trellis.
+    pub fn fp8(&self) -> bool {
+        matches!(self.head, Some(CoreWeight::Fp8(_)))
     }
 
     /// The external drafter's head scratch requests, by name (rank 0).

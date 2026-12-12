@@ -115,7 +115,14 @@ programs run the keep-list between the program kit's compact-core stage programs
 without them refuses the view by name. `FITQ_PREFILL=int8` also runs FITQ core
 projections through their A8 prefill programs. The b|a projection and the
 shared-expert gate stay BF16. Compact views run exact-row decode graphs only and
-no native MTP. `fp8-compact` is refused.
+no native MTP. `fp8-compact` (#613, unmeasured) reads the original
+view and converts exactly that keep-list at load to row-major E4M3 with FP32
+128x128 block scales (no BF16 copy stays resident); the shared native FP8
+projections (`native_attention_n{N}_k{K}_m{64,4096}`, the F32 head at `m64`,
+`m128` above 64 decode rows) run it between the same stage programs. Decode and
+verify bind the GEMV stage and prefill its own stage, chosen by phase. A build
+without those exports refuses the view by name. fp8-compact runs on the RTX only (no
+Spark layout).
 
 **Spark experts (#614, unmeasured).** The MC quants also run their K4 routed
 experts on GB10 Sparks beside the RTX coordinator, as GLM Flash MC does: the

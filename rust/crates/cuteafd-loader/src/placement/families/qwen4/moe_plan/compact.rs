@@ -1,11 +1,12 @@
-//! An MC compact core view (`k8-compact`, `k6-compact`) on the `QwenMoe` recipe (#610). The
-//! trellis weights themselves sit in each rank's packed core arena
+//! An MC split core view on the `QwenMoe` recipe: a compact view (`k8-compact`, `k6-compact`,
+//! #610) with a trellis keep-list, or `fp8-compact` (#613) converting the keep-list to block
+//! FP8 at load. The weights themselves sit in each rank's packed core arena
 //! ([`crate::families::qwen4::weight_layout`]); this prices the runtime owners beside them,
 //! [`CoreCharges`], once per attention profile: every rank's decode and prefill projection
-//! scratch and stage planes, rank 0's trellis LM head scratch, and an external drafter's own
-//! head scratch. Each request is one named allocation, charged once with its request tail.
+//! scratch and stage planes, rank 0's LM head scratch, and an external drafter's own head
+//! scratch. Each request is one named allocation, charged once with its request tail.
 use super::{Shape, DRAFT};
-use crate::families::qwen4::{core_admission::CoreCharges, Qwen4Config};
+use crate::families::qwen4::{core_admission::{CoreCharges, SplitCore}, Qwen4Config};
 use crate::formats::trellis_core::CoreProjection;
 use crate::placement::planner::{Activation, Allocation, ByteCurve, Component, Contract, Lifetime, Location,
     ResolvedPlan};
@@ -22,10 +23,17 @@ pub fn draft_head_rows(block: usize, sequences: u32) -> Result<usize> {
         "Qwen4 MoE drafter head rows overflow: drafter dflash_config.block_size {block} x {sequences} sequences"))
 }
 
-/// The compact keep-list and the installed package that prices and binds it.
+/// A split view's keep-list, owned.
+#[derive(Debug, Clone)]
+enum Keep {
+    Trellis(BTreeMap<String, CoreProjection>),
+    Fp8(BTreeMap<String, [usize; 2]>),
+}
+
+/// The split keep-list and the installed package that prices and binds it.
 #[derive(Debug, Clone)]
 pub struct CompactCore {
-    core: BTreeMap<String, CoreProjection>,
+    core: Keep,
     manifest: serde_json::Value,
     fitq_prefill: crate::plan::fitq_prefill::Policy,
     /// The external drafter's head rows (block x drafting sequences), when one is attached.
@@ -33,25 +41,38 @@ pub struct CompactCore {
 }
 
 impl CompactCore {
-    /// The compact core of `model`'s view (`None` at the original view), priced from the
-    /// dense trellis programs of `manifest` (PROGRAMS.json).
+    /// The split core of `model`'s view (`None` at the original view), priced from the dense
+    /// trellis or native FP8 programs of `manifest` (PROGRAMS.json).
     pub fn read(model: &super::Model, manifest: &std::path::Path, fitq_prefill: crate::plan::fitq_prefill::Policy,
         draft_rows: Option<usize>) -> Result<Option<Self>> {
-        let Some(core) = model.compact_core() else { return Ok(None) };
+        let core = match model.split_core() {
+            None => return Ok(None),
+            Some(SplitCore::Trellis(core)) => Keep::Trellis(core.clone()),
+            Some(SplitCore::Fp8(core)) => Keep::Fp8(core.clone()),
+        };
         let manifest = serde_json::from_slice(&std::fs::read(manifest)
             .with_context(|| format!("read {}", manifest.display()))?)?;
-        Ok(Some(Self { core: core.clone(), manifest, fitq_prefill, draft_rows }))
+        Ok(Some(Self { core, manifest, fitq_prefill, draft_rows }))
+    }
+
+    fn split(&self) -> SplitCore<'_> {
+        match &self.core { Keep::Trellis(core) => SplitCore::Trellis(core), Keep::Fp8(core) => SplitCore::Fp8(core) }
+    }
+
+    /// The program family the bound projections load from (`pending_code` charges it).
+    pub fn program_family(&self) -> &'static str {
+        match self.core { Keep::Trellis(_) => "dense_trellis_k6", Keep::Fp8(_) => "native_attention" }
     }
 
     /// The owners for one whole-layer placement.
     pub fn charges(&self, cfg: &Qwen4Config, s: &Shape, owners: &[usize]) -> Result<CoreCharges> {
-        CoreCharges::from_package(cfg, &self.core, owners, s.rtx, s.decode_rows, s.prefill_rows, self.draft_rows,
+        CoreCharges::from_package(cfg, self.split(), owners, s.rtx, s.decode_rows, s.prefill_rows, self.draft_rows,
             self.fitq_prefill, &self.manifest)
     }
 
-    /// The dense trellis programs every rank loads (all of the view's geometries).
+    /// The projection programs every rank loads (all of the view's geometries).
     pub fn programs(&self, cfg: &Qwen4Config, s: &Shape) -> Result<Vec<String>> {
-        Ok(CoreCharges::from_package(cfg, &self.core, &vec![0; cfg.layers], 1, s.decode_rows, s.prefill_rows,
+        Ok(CoreCharges::from_package(cfg, self.split(), &vec![0; cfg.layers], 1, s.decode_rows, s.prefill_rows,
             self.draft_rows, self.fitq_prefill, &self.manifest)?.programs)
     }
 

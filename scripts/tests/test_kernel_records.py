@@ -269,6 +269,9 @@ def test_orchestration_edits_keep_all_publication_jobs_reusable(tmp_path, compil
     # identity must not need retired checkpoints in this synthetic source tree.
     monkeypatch.setattr(publisher, "live_configs", lambda: [])
     jobs = publisher.export_jobs()
+    for kind in ("all", "v4"):
+        assert {"scripts/build/import-pmul-aot.py", "scripts/build/package-pmul-programs.py"} <= set(
+            publisher.placement_sources()["compiled"][kind])
     for _, name, _ in jobs:
         (exporter.parent / name).write_bytes(exporter.read_bytes())
     previous = []
@@ -277,7 +280,7 @@ def test_orchestration_edits_keep_all_publication_jobs_reusable(tmp_path, compil
         previous.append((job, {"stage0_inputs": records.stage0_inputs(tmp_path, job, (12, 0)),
             "source_reads_sha256": {str(exporter.relative_to(tmp_path)): records.digest(exporter.read_bytes())}}))
     for script in ("kernel-records.py", "compare-sm-exports.py", "export-placement-inputs.py",
-                   "build-wip-artifacts.sh", "wip-native-store.sh"):
+                   "build-wip-artifacts.sh", "wip-native-store.sh", "import-pmul-aot.py", "package-pmul-programs.py"):
         (tmp_path / "scripts/build" / script).write_text("def report():\n    return 'new rsync/reporting'\n")
         for job, prior in previous:
             assert records.job_candidates(tmp_path, prior, records.stage0_inputs(tmp_path, job, (12, 0))) == []
@@ -494,13 +497,12 @@ def test_job_reads_include_helpers_after_last_program(tmp_path, fake_worker):
     summary = json.loads((output / "comparison-context.json").read_text())
     assert {"recipe.py", "after.py", "scripts/build/compare-sm-exports.py",
             "scripts/build/kernel-records.py"} <= summary["source_reads_sha256"].keys()
-    for script in ("compare-sm-exports.py", "kernel-records.py"):
+    for script, policy in (("compare-sm-exports.py", 'os.environ["CUTEAFD_EXPORT_NARROW_AOT"] = "1"'),
+                           ("kernel-records.py", '"ir_kind": "original_mlir"')):
         path = tmp_path / "scripts/build" / script
         original = path.read_text()
-        path.write_text(original.replace("def worker(payload):", "def worker(payload):\n    compile_policy = 'changed'", 1)
-                        if script == "compare-sm-exports.py" else original.replace(
-                            "def construct(self, function, *args, **kwargs):",
-                            "def construct(self, function, *args, **kwargs):\n        compile_policy = 'changed'", 1))
+        assert policy in original
+        path.write_text(original.replace(policy, policy[:-1] + '-changed"', 1))
         assert records.job_candidates(tmp_path, summary, summary["stage0_inputs"]) == [f"scripts/build/{script}"]
         path.write_text(original)
 
@@ -595,6 +597,17 @@ def test_job_replay_checksums_and_verify_skips_reject_ir_drift(tmp_path, monkeyp
         publisher.verified_job_files(previous, "programs")
 
 
+@pytest.mark.parametrize("supplied", ["CUTEAFD_PMUL_AOT_ROOT", "CUTEAFD_PMUL_SPARK_PROGRAMS"])
+def test_pmul_requires_complete_selection_before_opening_packets(monkeypatch, supplied):
+    publisher = _publisher("pmul_selection")
+    for key in ("CUTEAFD_PMUL_AOT_ROOT", "CUTEAFD_PMUL_SPARK_PROGRAMS"):
+        monkeypatch.delenv(key, raising=False)
+    assert publisher.pmul_inputs() == {}
+    monkeypatch.setenv(supplied, "does-not-exist")
+    with pytest.raises(ValueError, match="requires both"):
+        publisher.pmul_inputs()
+
+
 def test_export_policy_environment_changes_invalidate_identity(monkeypatch):
     monkeypatch.delenv("CUTEAFD_BUILD_KIND", raising=False)
     monkeypatch.delenv("CUTEAFD_EXL3_ROUTE_BLOCKS", raising=False)
@@ -623,7 +636,7 @@ def test_export_environment_covers_every_source_read(monkeypatch, tmp_path):
         # file contents. Those paths do not enter the generic CUDA compiler.
         assembly_nodes = {child for f in tree.body if isinstance(f, ast.FunctionDef)
                           and path.name == "export-placement-inputs.py"
-                          and f.name in {"pmul_inputs", "publish_pmul"} for child in ast.walk(f)}
+                          and f.name in {"pmul_inputs", "verified_pmul"} for child in ast.walk(f)}
         # The host grant receipt is parent-only, removed from compiler children.
         admission_nodes = {child for f in tree.body if isinstance(f, ast.FunctionDef)
                            and path.name == "export-placement-inputs.py"
@@ -769,8 +782,10 @@ def test_publisher_writes_report_before_sealing(tmp_path, monkeypatch, case):
     monkeypatch.setattr(publisher, "require_job_specs", lambda: None)
     monkeypatch.setattr(publisher, "admitted_placement_workers", lambda requested: requested)
     lock = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text())
-    def worker(job, staging, *args, replay, runs):
-        assert replay
+    monkeypatch.setattr(publisher, "verified_generic", lambda *args: ({"programs": []}, "test-receipt"))
+    monkeypatch.delenv("CUTEAFD_PMUL_AOT_ROOT", raising=False)
+    monkeypatch.delenv("CUTEAFD_PMUL_SPARK_PROGRAMS", raising=False)
+    def worker(job, staging, *args, runs):
         directory = staging / "programs"
         directory.mkdir()
         (directory / "dsv4_programs.json").write_text('{"programs": []}')
@@ -1017,7 +1032,9 @@ def test_program_merge_matches_serial_bytes_and_checksums(tmp_path, order, layou
     def write_part(directory, groups):
         directory.mkdir()
         labels = [label for group in groups for label in group["labels"]]
-        programs = [{"name": group["name"], "plans": group["labels"]} for group in groups]
+        programs = [{"name": group["name"],
+                     **({"card_plans": [{"label": label} for label in group["labels"]]}
+                        if len(group["labels"]) > 1 else {})} for group in groups]
         (directory / "dsv4_programs.json").write_text(json.dumps({**manifest, "programs": programs}, indent=2) + "\n")
         (directory / "program-records.json").write_text(json.dumps(
             {label + ".o": {"object_sha256": records.digest(label.encode()),
@@ -1025,9 +1042,6 @@ def test_program_merge_matches_serial_bytes_and_checksums(tmp_path, order, layou
                             "ir_sha256": "ir-" + label} for label in labels}, indent=2, sort_keys=True) + "\n")
         (directory / "comparison-plans.json").write_text(json.dumps({label: {"geometry": {}} for label in labels}, indent=2) + "\n")
         (directory / "comparison-context.json").write_text(json.dumps({"seconds": 1, "source_reads_sha256": {"x": "hash", **{label + ".py": "digest-" + label for label in labels}}}))
-        (directory / "dsv4_programs.h").write_text("\n".join([
-            "#pragma once", *[f'#include "{label}.h"' for label in labels], "#define CUTEAFD_DSV4_CC_MINOR 0",
-            "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join('{"' + group["name"] + '", entry}' for group in groups), ""]))
         for label in labels:
             (directory / (label + ".o")).write_bytes(label.encode())
             (directory / (label + ".h")).write_text("header " + label)
@@ -1094,21 +1108,28 @@ def test_program_merge_matches_serial_bytes_and_checksums(tmp_path, order, layou
         publisher.merge_program_shards(catalog, parts, swapped, requested)
     json0.write_text(orig_json0)
     json1.write_text(orig_json1)
-    header = parts[0] / "dsv4_programs.h"
-    original = header.read_text()
-    include = next(line for line in original.splitlines() if line.startswith("#include"))
-    header.write_text(original + include + "\n")
-    duplicate = tmp_path / "duplicate-include"
+    assert not (merged / "dsv4_programs.h").exists()
+    reordered = json.loads(orig_json0)
+    reordered["programs"][0]["card_plans"].reverse()
+    json0.write_text(json.dumps(reordered))
+    out = tmp_path / "reordered-plans"
+    out.mkdir()
+    with pytest.raises(ValueError, match="catalog plan order"):
+        publisher.merge_program_shards(catalog, parts, out, requested)
+    json0.write_text(orig_json0)
+    duplicate = tmp_path / "duplicate-json"
     duplicate.mkdir()
-    with pytest.raises(ValueError, match="duplicate shard include"):
+    json0.write_text(orig_json0.replace('"schema": 1', '"schema": 1, "schema": 1'))
+    with pytest.raises(ValueError, match="duplicate JSON key"):
         publisher.merge_program_shards(catalog, parts, duplicate, requested)
-    first = original.split("#define CUTEAFD_DSV4_PROGRAMS ", 1)[1].split("}, ")[0] + "}"
-    header.write_text(original.rstrip() + ", " + first + "\n")
-    duplicate = tmp_path / "duplicate-header"
-    duplicate.mkdir()
-    with pytest.raises(ValueError, match="duplicate shard header entry"):
-        publisher.merge_program_shards(catalog, parts, duplicate, requested)
-    header.write_text(original)
+    json0.write_text(orig_json0)
+    individual = parts[0] / "a_sm170.h"
+    individual.unlink()
+    out = tmp_path / "missing-header"
+    out.mkdir()
+    with pytest.raises(ValueError, match="artifacts differ"):
+        publisher.merge_program_shards(catalog, parts, out, requested)
+    individual.write_text("header a_sm170")
     bad_context = parts[1] / "comparison-context.json"
     corrupt = json.loads(bad_context.read_text())
     corrupt["source_reads_sha256"]["x"] = "conflicting"
@@ -1238,3 +1259,242 @@ def test_publication_keeps_program_records_once(tmp_path):
     copied = sorted(str(path.relative_to(destination)) for path in destination.rglob("*.json"))
     assert copied == [".workers/exl3/x/comparison-context.json", ".workers/exl3/x/nested/program-records.json",
                       ".workers/programs/comparison-context.json", ".workers/programs/nested/program-records.json"]
+
+
+@pytest.fixture
+def generic_job(tmp_path, monkeypatch):
+    """Record a paired-card job without a compiler or archived placement inputs."""
+    from types import SimpleNamespace
+
+    publisher = _publisher("generic_publisher")
+    monkeypatch.delenv("CUTEAFD_PMUL_AOT_ROOT", raising=False)
+    monkeypatch.delenv("CUTEAFD_PMUL_SPARK_PROGRAMS", raising=False)
+    lock = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_bytes())
+    job = ("programs", "export_b12x_dsv4_aot.py", ["--geometry", "flash"])
+    source = "python/tools/aot/" + job[1]
+    reads = {source: records.digest((ROOT / source).read_bytes())}
+    summary = dict(exporter=job[1], args=job[2], exporter_sha256=reads[source], export_sources_sha256=reads,
+                   comparison_script_sha256=records.digest((ROOT / "scripts/build/compare-sm-exports.py").read_bytes()),
+                   build_kind="development", capability=[12, 0], sms=188, toolchain={}, environment={},
+                   sparkinfer_revision=lock["revision"], source_tree_sha256=lock["source_tree_sha256"],
+                   cuda_initialized=False, source_reads_sha256=reads, stage0_inputs={"global_sources": reads},
+                   execution_stats=dict(stage0_skipped=False, verified_skip=False))
+    directory = tmp_path / "stage/programs"
+    directory.mkdir(parents=True)
+    recorder = records.Recorder(ROOT, directory)
+    cards, plans, blob = [], {}, cuda_elf()
+    program = dict(name="paired", family="flash", capacity_rows=64, card_plans=cards,
+                   pointers=[], scalars=[], scratch_bytes_at_capacity={"workspace": 188})
+    for sms in (170, 188):
+        label = f"paired_sm{sms}"
+        symbol = f"_mlir_cuteafd_{label}_kernel"
+        (directory / (label + ".o")).write_bytes(blob)
+        (directory / (label + ".h")).write_text(f"void {symbol}(void);\n")
+        geometry = {"sm_count": sms}
+        plans[label] = dict(geometry=geometry, abi=dict(pointers=[], scalars=[]))
+        cards.append(dict(label=label, sm_count=sms, entry=symbol, geometry=geometry,
+                          object_sha256=records.digest(blob), scratch_bytes_at_capacity={"workspace": sms}))
+        recorder.exports[label + ".o"] = dict(export_prefix="cuteafd_" + label,
+                                              ir_sha256=records.stable_hash(plans[label]))
+    raw = recorder.finish(SimpleNamespace(cuda_images=lambda blob: [(0, blob)]), summary, plans)
+    for record in raw.values():
+        record["sm170_object_sha256"] = record["object_sha256"]
+    (directory / publisher.WORKER_RECORDS).write_bytes(publisher.worker_records_bytes(raw))
+    (directory / "comparison-plans.json").write_text(json.dumps(plans))
+    (directory / "comparison-context.json").write_text(json.dumps(summary))
+    manifest = dict(schema=1, sparkinfer_revision=lock["revision"], capability=[12, 0], programs=[program])
+    (directory / "dsv4_programs.json").write_text(json.dumps(manifest))
+    return publisher, job, summary, lock
+
+
+def _seal_generic(tmp_path, generic_job):
+    publisher, job, summary, lock = generic_job
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    publisher.publish_compiled(seed, tmp_path / "stage", [job], [summary], publisher.source_hashes(), lock,
+                               "test", publisher.pmul_inputs(), None, None, publisher.time.monotonic())
+    return seed
+
+
+def test_generic_replay_checks_receipt_and_producer_pin(tmp_path, monkeypatch, generic_job):
+    publisher, job, summary, lock = generic_job
+    seed = _seal_generic(tmp_path, generic_job)
+    prior = publisher.previous_publication(seed)
+    monkeypatch.setattr(publisher.kernel_records, "stage0_inputs", lambda *_: summary["stage0_inputs"])
+    monkeypatch.setattr(publisher, "run_worker", lambda *_: pytest.fail("unexpected compile"))
+    stage = tmp_path / "replay"
+    replay = publisher.compile_job(job, stage, prior, lock, 1)
+    assert replay["execution_stats"]["stage0_skipped"]
+    assert not list(stage.rglob("*.h")) and not list(stage.rglob("*.o"))
+    current = publisher.publication_records(stage, [job])
+    args = (stage / "programs", job, replay, current, lock["revision"])
+    _, receipt = publisher.verified_generic(*args, prior.metadata)
+    assert receipt == prior.metadata["generic_replay_sha256"]
+    del prior.metadata["generic_replay_sha256"]
+    with pytest.raises(ValueError, match="sealed placement records"):
+        publisher.verified_generic(*args, prior.metadata)
+    prior.metadata["generic_replay_sha256"] = receipt
+    prior.metadata["program_records"]["programs/paired_sm170.o"]["planner_metadata"]["capacity_rows"] = 64.0
+    with pytest.raises(ValueError, match="sealed placement records"):
+        publisher.verified_generic(*args, prior.metadata)
+    for filename in ("comparison-context.json", "dsv4_programs.json"):
+        rel = ".workers/programs/" + filename
+        path = seed / rel
+        original = path.read_bytes()
+        path.write_text(json.dumps({**json.loads(original), "sparkinfer_revision": "changed"}))
+        prior.metadata["files"][rel] = records.digest(path.read_bytes())
+        with pytest.raises(ValueError, match="producer pin differs: " + filename):
+            publisher.verified_job_files(prior, "programs")
+        path.write_bytes(original)
+        prior.metadata["files"][rel] = records.digest(original)
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("name", "reserved PMUL"), ("companion", "reserved PMUL"), ("reverse", "program order"),
+    ("split", "split or reordered"), ("scratch", "scratch differs"), ("object", "measured export"),
+    ("header", "measured export"), ("sm170", "SM 170 / 188 OBJECT MISMATCH"),
+    ("geometry", "measured export"),
+])
+def test_generic_rejects_drift(tmp_path, generic_job, case, reason):
+    publisher, *_ = generic_job
+    directory = tmp_path / "stage/programs"
+    manifest = directory / "dsv4_programs.json"
+    generic = json.loads(manifest.read_bytes())
+    program = generic["programs"][0]
+    if case == "name":
+        program["name"] = publisher.pmul_package.PREFIX + "reserved"
+    elif case == "companion":
+        (directory / "PROGRAMS.spark.json").touch()
+    elif case == "reverse":
+        program["card_plans"].reverse()
+    elif case == "split":
+        program["card_plans"].pop()
+        for filename, key in (("comparison-plans.json", "paired_sm188"), (publisher.WORKER_RECORDS, "paired_sm188.o")):
+            path = directory / filename
+            payload = json.loads(path.read_bytes())
+            del payload[key]
+            path.write_text(json.dumps(payload))
+    elif case == "geometry":
+        program["card_plans"][0]["geometry"]["sm_count"] = 170.0
+    elif case == "scratch":
+        program["scratch_bytes_at_capacity"]["workspace"] += 1
+    elif case in ("object", "header"):
+        (directory / ("paired_sm170.o" if case == "object" else "paired_sm170.h")).write_bytes(b"changed")
+    elif case == "sm170":
+        path = directory / publisher.WORKER_RECORDS
+        raw = json.loads(path.read_bytes())
+        raw["paired_sm170.o"]["sm170_object_sha256"] = records.digest(b"changed")
+        path.write_bytes(publisher.worker_records_bytes(raw))
+    manifest.write_text(json.dumps(generic))
+    with pytest.raises(ValueError, match=reason):
+        _seal_generic(tmp_path, generic_job)
+    assert not (tmp_path / "seed/INPUTS.json").exists()
+
+
+@pytest.mark.parametrize("location", ["primary", "records"])
+def test_reattest_rejects_boolean_pmul_stack(tmp_path, monkeypatch, generic_job, location):
+    from types import SimpleNamespace
+
+    publisher, *_ = generic_job
+    name = publisher.pmul_package.PREFIX + "kernel"
+    key = f"pmul/{name}.o"
+    entry = dict(name=name, resources=[{"stack": 0}])
+    monkeypatch.setattr(publisher.compare, "load_file", lambda *_: SimpleNamespace(check_path=lambda _: None))
+    monkeypatch.setattr(publisher, "pmul_inputs", lambda: {"worker_union": records.digest(b"{}")})
+    monkeypatch.setattr(publisher, "verified_pmul", lambda generic, _: (
+        {**generic, "programs": generic["programs"] + [entry]}, b"{}", {key: entry}))
+    seed = _seal_generic(tmp_path, generic_job)
+    publisher.reattest(tmp_path / "ok", seed)
+    metadata = json.loads((seed / "INPUTS.json").read_bytes())
+    if location == "primary":
+        primary = seed / "share/PROGRAMS.json"
+        merged = json.loads(primary.read_bytes())
+        merged["programs"][-1]["resources"][0]["stack"] = False
+        primary.write_text(json.dumps(merged))
+        metadata["files"]["share/PROGRAMS.json"] = records.digest(primary.read_bytes())
+    else:
+        metadata["program_records"][key]["resources"][0]["stack"] = False
+    (seed / "INPUTS.json").write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match="PMUL reattestation differs"):
+        publisher.reattest(tmp_path / "rejected", seed)
+    assert not (tmp_path / "rejected/INPUTS.json").exists()
+
+
+def test_pmul_replays_verified_generic_without_original_staging(tmp_path, monkeypatch):
+    """Use a real recorded CPU export and its source checkout, with no AOT subprocesses."""
+    import os
+    import time
+
+    paths = [os.getenv(key) for key in ("CUTEAFD_PMUL_TEST_GENERIC_DIR", "CUTEAFD_PMUL_TEST_RTX_PROGRAMS",
+                                        "CUTEAFD_PMUL_SPARK_PROGRAMS", "CUTEAFD_PMUL_AOT_ROOT")]
+    if not all(paths):
+        pytest.skip("requires recorded generic AOT, integrated coordinator, linked worker and both PMUL packets")
+    directory, native, worker, _ = map(Path, paths)
+    publisher = _publisher("pmul_replay")
+    context = json.loads((directory / "comparison-context.json").read_bytes())
+    job = ("programs", context["exporter"], context["args"])
+    context["execution_stats"] = {"stage0_skipped": False, "verified_skip": False}
+    lock = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_bytes())
+    previous = tmp_path / "seed"
+    previous.mkdir()
+    original_open = Path.open
+
+    def audited_open(path, *args, **kwargs):
+        assert path.name != "dsv4_programs.h"
+        if sealed:
+            assert not path.is_relative_to(directory)
+        return original_open(path, *args, **kwargs)
+
+    sealed = False
+    monkeypatch.setattr(Path, "open", audited_open)
+    publisher.publish_compiled(previous, directory.parent, [job], [context], publisher.source_hashes(), lock,
+                               "test", publisher.pmul_inputs(), None, None, time.monotonic())
+    sealed = True
+    assert (previous / "share/PROGRAMS.json").read_bytes() == native.read_bytes()
+    assert (previous / "share/PROGRAMS.spark.json").read_bytes() == worker.read_bytes()
+    assert not list(previous.rglob("*.h")) and not list(previous.rglob("*.o"))
+
+    # The export may predate these changes. Evaluate the recorded compiler
+    # identity and all source queries against its own exact checkout.
+    snapshot = Path(os.getenv("CUTEAFD_PMUL_TEST_GENERIC_SOURCE", ROOT))
+    recorder = publisher.kernel_records
+    stage0, candidates = recorder.stage0_inputs, recorder.job_candidates
+    monkeypatch.setattr(recorder, "compiler_identity", lambda *_: context["stage0_inputs"]["identity"])
+    monkeypatch.setattr(recorder, "stage0_inputs", lambda root, *args: stage0(snapshot, *args))
+    monkeypatch.setattr(recorder, "job_candidates", lambda root, *args: candidates(snapshot, *args))
+    monkeypatch.setattr(publisher, "admitted_placement_workers", lambda workers: workers)
+    monkeypatch.setattr(publisher, "require_job_specs", lambda: None)
+    monkeypatch.setattr(publisher, "export_jobs", lambda: [job])
+    monkeypatch.setattr(publisher, "run_worker", lambda *a, **kw: pytest.fail("unexpected generic compile"))
+    replacement = tmp_path / "replacement.json"
+    replacement.write_bytes(worker.read_bytes() + b"\n")
+    monkeypatch.setenv("CUTEAFD_PMUL_SPARK_PROGRAMS", str(replacement))
+    for workers in (1, 2):
+        output, stage = tmp_path / f"out{workers}", tmp_path / f"stage{workers}"
+        publisher.publish(output, stage, 30, workers, previous=previous)
+        assert (output / "share/PROGRAMS.json").read_bytes() == native.read_bytes()
+        assert (output / "share/PROGRAMS.spark.json").read_bytes() == replacement.read_bytes()
+        assert not list(stage.rglob("*.h")) and not list(stage.rglob("*.o"))
+        report = json.loads((output / "CHANGES.json").read_text())
+        assert all(not report[field] for field in ("changed", "added", "removed", "sm170_mismatches"))
+        receipt = json.loads((output / "INPUTS.json").read_bytes())
+        assert receipt["exports"][0]["execution_stats"]["stage0_skipped"] is True
+        assert receipt["pmul_aot_inputs"] == publisher.pmul_inputs()
+        assert sum(v["group"] == "pmul" for v in receipt["program_records"].values()) == 6
+        del receipt
+
+    copied = tmp_path / "reattested"
+    publisher.reattest(copied, output)
+    assert (copied / "share/PROGRAMS.spark.json").read_bytes() == replacement.read_bytes()
+
+    # Changing an auxiliary record leaves the worker manifest and plans untouched.
+    # It must still fail, even if the mutated row advertises matching cubin IDs.
+    meta = json.loads((previous / "INPUTS.json").read_bytes())
+    record = next(v for v in meta["program_records"].values() if v["group"] == "programs")
+    first = next(iter(record["resources"][0]["kernels"].values()))
+    first["registers"] += 1
+    (previous / "INPUTS.json").write_text(json.dumps(meta))
+    del meta
+    with pytest.raises(ValueError, match="generic replay differs"):
+        publisher.publish(tmp_path / "bad", tmp_path / "bad-stage", 30, 1, previous=previous)
+    assert not (tmp_path / "bad/INPUTS.json").exists()
