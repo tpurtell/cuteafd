@@ -1,8 +1,8 @@
 //! Qwen4-35B-A3B (qwen4_moe): the hybrid Qwen backbone (Gated DeltaNet with a QSA
 //! full-attention layer every fourth, hyper-connections, PLE) with 256 per-expert routed
 //! experts top-8: the official FP8 release (unit-major `qwen4moe:fp8` W8A8), or an MC EXL3
-//! quant (MCG, MUL1 or FITQ K4 experts, MCG or MUL1 K2, FITQ SyAv K2/K3, on the shared EXL3
-//! executor) at its BF16 original core view (#610, #619). Placement is the shared `QwenMoe` recipe; serving admission stays
+//! quant (MCG, MUL1 or FITQ K4 experts, MCG or MUL1 K2, FITQ SyAv K2/K3 or K2.5, on the shared
+//! EXL3 executor) at its BF16 original core view (#610, #619, #631). Placement is the shared `QwenMoe` recipe; serving admission stays
 //! refused until its device-measured owners qualify.
 use super::qwen::{classify, vision_shape};
 use super::{bf16, bf16_or_f32, describe, leaf, require};
@@ -116,7 +116,7 @@ impl Family for Qwen4Moe {
                 }
             )],
         };
-        Ok(Box::new(Model { cfg, spec, publication }))
+        Ok(Box::new(Model { cfg, spec, publication, fitq_t2p5: routed_fitq_t2p5(checkpoint) }))
     }
 
     fn classify(&self, _spec: &ModelSpec, name: &str) -> Option<TensorRole> {
@@ -158,6 +158,18 @@ struct Model {
     cfg: Qwen4Config,
     spec: ModelSpec,
     publication: Publication,
+    /// Whether any routed expert stores FITQ t2p5 (#631): its t3 projections then decode in
+    /// the t2p5/t3 package, as the expert catalog resolves the checkpoint's tiers.
+    fitq_t2p5: bool,
+}
+
+/// Whether a routed-expert trellis header has FITQ t2p5's 40-int16 tile. Only a `.fitq`
+/// module takes that width (any other marker refuses it at operand detection).
+fn routed_fitq_t2p5(checkpoint: &Checkpoint) -> bool {
+    use crate::formats::exl3_storage::{trellis_width, FITQ_T2P5};
+    checkpoint.tensors.iter().any(|tensor| tensor.meta.name.strip_suffix(".trellis")
+        .is_some_and(|stem| crate::formats::exl3_contract::routed(stem))
+        && tensor.meta.shape.last() == Some(&trellis_width(FITQ_T2P5)))
 }
 
 impl FamilyModel for Model {
@@ -268,10 +280,10 @@ impl FamilyModel for Model {
                     Publication::Fp8 => require(operand.is_fp8_block(128, &[ScaleEncoding::F32]), ||
                         format!("{PACKAGE} runs E4M3 with FP32 128x128 scales; found {}", describe(operand))),
                     Publication::Exl3 => require(operand.exl3_codebook()
-                        .is_some_and(|(bits, codebook)| mc_package(bits, codebook).is_some()), || format!(
+                        .is_some_and(|(bits, codebook)| mc_package(bits, codebook, self.fitq_t2p5).is_some()), || format!(
                         "MC routed experts run EXL3 K4/K5 MCG or MUL1 (qwen4moe:exl3-k45[-mul1]), K2 MCG or MUL1 \
-                         (qwen4moe:exl3-k23[-mul1]), FITQ t4/t6 (qwen4moe:exl3-k46-fitq) or FITQ SyAv t2/t3 \
-                         (qwen4moe:exl3-k23-fitq); found {}", describe(operand))),
+                         (qwen4moe:exl3-k23[-mul1]), FITQ t4/t6 (qwen4moe:exl3-k46-fitq), FITQ SyAv t2/t3 \
+                         (qwen4moe:exl3-k23-fitq) or t2p5/t3 (qwen4moe:exl3-k2p53-fitq); found {}", describe(operand))),
                 }
             }
             // Compact core views store trellis projections the BF16 coordinator programs cannot run.
@@ -307,7 +319,7 @@ impl FamilyModel for Model {
         }
         if let Some((bits, codebook)) = operand.exl3_codebook().filter(|_| self.publication == Publication::Exl3) {
             return Some(ExpertContract {
-                package: mc_package(bits, codebook)?,
+                package: mc_package(bits, codebook, self.fitq_t2p5)?,
                 block: 128,
                 // Spark EXL3 layouts are a follow-up: every routed layer stays on the RTX coordinators.
                 spark_worlds: Vec::new(),
@@ -328,14 +340,18 @@ impl FamilyModel for Model {
 
 /// The `qwen4moe` routed package decoding an MC expert projection of `bits` in `codebook`,
 /// at the decoder tiers the expert catalog resolves from the target layers: K4/K5 MCG or
-/// MUL1 (k45), K2 MCG or MUL1 (k23, an empty K3 tier), FITQ t4/t6 (k46) and FITQ SyAv t2/t3
-/// (k23, #619). Other widths have no package.
-fn mc_package(bits: usize, codebook: crate::Exl3Codebook) -> Option<String> {
+/// MUL1 (k45), K2 MCG or MUL1 (k23, an empty K3 tier), FITQ t4/t6 (k46), FITQ SyAv t2/t3
+/// (k23, #619) and FITQ SyAv t2p5/t3 (k2p53, #631; t3 joins it when the checkpoint's routed
+/// experts include t2p5, `fitq_t2p5`). Other widths have no package.
+fn mc_package(bits: usize, codebook: crate::Exl3Codebook, fitq_t2p5: bool) -> Option<String> {
+    use crate::formats::exl3_storage::FITQ_T2P5;
     use crate::Exl3Codebook::Fitq;
     let tiers = match (bits, codebook) {
         (4 | 5, codebook) if codebook != Fitq => "k45",
         (2, codebook) if codebook != Fitq => "k23",
         (4 | 6, Fitq) => "k46",
+        (FITQ_T2P5, Fitq) => "k2p53",
+        (3, Fitq) if fitq_t2p5 => "k2p53",
         (2 | 3, Fitq) => "k23",
         _ => return None,
     };

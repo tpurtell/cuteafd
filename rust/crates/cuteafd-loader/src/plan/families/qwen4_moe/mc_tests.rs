@@ -1,6 +1,6 @@
 //! MC EXL3 quants of Qwen4-35B-A3B over a synthetic checkpoint in the #607 contract: MCG,
-//! MUL1 and FITQ K4 experts (#610 milestone 1), MCG and MUL1 K2 and FITQ SyAv K2/K3 (#619),
-//! each with K4 MTP-layer experts. The loader, catalog, plan and the QwenMoe recipe's EXL3
+//! MUL1 and FITQ K4 experts (#610 milestone 1), MCG and MUL1 K2 and FITQ SyAv K2/K3 (#619)
+//! and K2.5 (t2p5, width key 25, #631), each with K4 MTP-layer experts. The loader, catalog, plan and the QwenMoe recipe's EXL3
 //! routed owners at CORE_VIEW=original on 1 and 2 RTX.
 use super::*;
 use crate::families::qwen4::moe_fp8::{InventoryError, Publication, Qwen4MoeMc};
@@ -18,7 +18,7 @@ struct Quant {
     package: &'static str,
 }
 
-const QUANTS: [Quant; 7] = [
+const QUANTS: [Quant; 8] = [
     Quant { codebook: "mcg", bits: 4, tiers: [4, 5], package: "qwen4moe:exl3-k45" },
     Quant { codebook: "mul1", bits: 4, tiers: [4, 5], package: "qwen4moe:exl3-k45-mul1" },
     Quant { codebook: "fitq", bits: 4, tiers: [4, 6], package: "qwen4moe:exl3-k46-fitq" },
@@ -26,7 +26,13 @@ const QUANTS: [Quant; 7] = [
     Quant { codebook: "mul1", bits: 2, tiers: [2, 3], package: "qwen4moe:exl3-k23-mul1" },
     Quant { codebook: "fitq", bits: 2, tiers: [2, 3], package: "qwen4moe:exl3-k23-fitq" },
     Quant { codebook: "fitq", bits: 3, tiers: [2, 3], package: "qwen4moe:exl3-k23-fitq" },
+    Quant { codebook: "fitq", bits: FITQ_T2P5, tiers: [FITQ_T2P5, 3], package: "qwen4moe:exl3-k2p53-fitq" },
 ];
+
+use crate::formats::exl3_storage::FITQ_T2P5;
+
+/// Whether a quant's package is FITQ t2p5/t3 (#631): cooperative A16, no A8 prefill.
+fn t2p5(quant: &Quant) -> bool { quant.tiers[0] == FITQ_T2P5 }
 
 fn snapshot(codebook: &'static str, bits: usize) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -116,9 +122,9 @@ fn mc_expert_catalog_selects_the_qwen4moe_package_per_quant() -> anyhow::Result<
             .map(|p| p.bits).collect::<std::collections::BTreeSet<_>>();
         assert_eq!(widths("model.language_model.layers."), std::collections::BTreeSet::from([bits]));
         assert_eq!(widths("mtp.layers.0."), std::collections::BTreeSet::from([4]), "{codebook} K{bits}");
-        // FITQ SyAv projections are the t2/t3 codes, with their row scales.
+        // FITQ SyAv projections are the t2/t2p5/t3 codes, with their row scales.
         if codebook == "fitq" {
-            let code = format!("fitq_t{bits}");
+            let code = if bits == FITQ_T2P5 { "fitq_t2p5".to_owned() } else { format!("fitq_t{bits}") };
             assert!(exl3.projections.values().filter(|p| p.name.starts_with("model.")).all(|p|
                 p.codebook.native_name(p.bits) == code));
         }
@@ -134,9 +140,19 @@ fn mc_package_follows_the_routed_width_family() {
         (2, Mcg, Some("qwen4moe:exl3-k23")), (2, Mul1, Some("qwen4moe:exl3-k23-mul1")),
         (4, Fitq, Some("qwen4moe:exl3-k46-fitq")), (6, Fitq, Some("qwen4moe:exl3-k46-fitq")),
         (2, Fitq, Some("qwen4moe:exl3-k23-fitq")), (3, Fitq, Some("qwen4moe:exl3-k23-fitq")),
-        // No shipped package: uniform MCG/MUL1 K3 resolves k34, FITQ K5/plain8 has no routed tier.
-        (3, Mcg, None), (3, Mul1, None), (6, Mcg, None), (5, Fitq, None), (8, Fitq, None)] {
-        assert_eq!(mc_package(bits, codebook).as_deref(), package, "K{bits} {codebook:?}");
+        (FITQ_T2P5, Fitq, Some("qwen4moe:exl3-k2p53-fitq")),
+        // No shipped package: uniform MCG/MUL1 K3 resolves k34, FITQ K5/plain8 has no routed tier,
+        // and 2.5 is FITQ's alone.
+        (3, Mcg, None), (3, Mul1, None), (6, Mcg, None), (5, Fitq, None), (8, Fitq, None),
+        (FITQ_T2P5, Mcg, None), (FITQ_T2P5, Mul1, None)] {
+        assert_eq!(mc_package(bits, codebook, false).as_deref(), package, "K{bits} {codebook:?}");
+    }
+    // Beside t2p5 routed experts, t3 projections decode in the t2p5/t3 package (#631); the
+    // split and MCG/MUL1 packages do not move.
+    for (bits, codebook, package) in [(3, Fitq, Some("qwen4moe:exl3-k2p53-fitq")),
+        (FITQ_T2P5, Fitq, Some("qwen4moe:exl3-k2p53-fitq")), (4, Fitq, Some("qwen4moe:exl3-k46-fitq")),
+        (2, Mcg, Some("qwen4moe:exl3-k23"))] {
+        assert_eq!(mc_package(bits, codebook, true).as_deref(), package, "K{bits} {codebook:?} beside t2p5");
     }
 }
 
@@ -234,9 +250,10 @@ fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
                 }
             }
         }
-        // FITQ_PREFILL=int8 sizes the FITQ A8 prefill exports; other codebooks ignore it.
+        // FITQ_PREFILL=int8 sizes the FITQ A8 prefill exports; other codebooks, and the
+        // cooperative-only FITQ t2p5/t3 package (#631), ignore it.
         if workspace.len() == 2 {
-            assert_eq!(workspace[0] != workspace[1], codebook == "fitq",
+            assert_eq!(workspace[0] != workspace[1], codebook == "fitq" && !t2p5(quant),
                 "{codebook} K{bits}: {workspace:?}");
         }
     }

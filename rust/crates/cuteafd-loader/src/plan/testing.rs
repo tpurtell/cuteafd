@@ -1248,8 +1248,13 @@ pub fn exl3_manifest(compact: &Value, projections: &[(String, usize, usize, usiz
     let storage: serde_json::Map<String, Value> = projections
         .iter()
         .map(|(name, bits, k, n)| {
-            let mut entry = json!({"quant_format": "exl3", "bits_per_weight": bits, "stored_tensors": {
-                format!("{name}.trellis"): {"torch_dtype": "int16", "shape": [k / 16, n / 16, 16 * bits]},
+            // FITQ t2p5 (#631, width key 25) declares 2.5 over its 40-int16 tile.
+            let bits_per_weight = if *bits == crate::formats::exl3_storage::FITQ_T2P5 {
+                json!(crate::formats::exl3_storage::bits_per_weight(*bits))
+            } else { json!(bits) };
+            let mut entry = json!({"quant_format": "exl3", "bits_per_weight": bits_per_weight, "stored_tensors": {
+                format!("{name}.trellis"): {"torch_dtype": "int16", "shape": [k / 16, n / 16,
+                    crate::formats::exl3_storage::trellis_width(*bits)]},
                 format!("{name}.suh"): {"torch_dtype": "float16", "shape": [k]},
                 format!("{name}.svh"): {"torch_dtype": "float16", "shape": [n]},
                 format!("{name}.{marker}"): {"torch_dtype": "int32", "shape": []}}});
@@ -2285,8 +2290,11 @@ pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor]
         let weights: BTreeMap<_, _> = active().map(|(name, ..)| (name.clone(),
             if compact_mtp(name) { "compact-mtp.safetensors" }
             else if core_set.contains(name) { core_shard.as_str() } else { shard })).collect();
+        // The width key of each trellis: 16 x K, or FITQ t2p5's 40 (key 25, #631).
+        let key = |width: usize| if width == crate::formats::exl3_storage::trellis_width(crate::formats::exl3_storage::FITQ_T2P5)
+            && codebook == "fitq" { crate::formats::exl3_storage::FITQ_T2P5 } else { width / 16 };
         let projections = active().filter_map(|(name, _, shape)| name.strip_suffix(".trellis")
-            .map(|stem| (stem.to_owned(), shape[2]/16, shape[0]*16, shape[1]*16))).collect::<Vec<_>>();
+            .map(|stem| (stem.to_owned(), key(shape[2]), shape[0]*16, shape[1]*16))).collect::<Vec<_>>();
         let mut cfg = config.clone();
         let mut compact = exl3_compact(4);
         if let Some(source) = config.get("quantization_config").and_then(Value::as_object) {
@@ -2711,7 +2719,11 @@ pub fn qwen4_moe_mc_config(codebook: &str, bits: usize) -> Value {
     let excerpt: Value = serde_json::from_str(include_str!("../../tests/fixtures/qwen4_moe_fp8_first_expert.json"))
         .expect("qwen4_moe FP8 excerpt fixture");
     config["vision_config"] = excerpt["vision_config"].clone();
-    let mut declaration = json!({"quant_method": "exl3", "format": "exl3", "checkpoint_format": "exl3", "bits": bits,
+    // FITQ t2p5 (width key 25, #631) declares its 2.5 bits per weight.
+    let declared = if bits == crate::formats::exl3_storage::FITQ_T2P5 {
+        json!(crate::formats::exl3_storage::bits_per_weight(bits))
+    } else { json!(bits) };
+    let mut declaration = json!({"quant_method": "exl3", "format": "exl3", "checkpoint_format": "exl3", "bits": declared,
         "codebook": codebook});
     if let Some(multiplier) = match codebook { "mul1" => Some(0x83DC_D12Du64), _ => None } {
         declaration["codebook_multiplier"] = json!(multiplier);
@@ -2727,7 +2739,7 @@ pub fn exl3_codebook(name: &str, n: usize, k: usize, bits: usize, codebook: &str
         "mcg" => exl3(name, n, k, bits),
         "mul1" => exl3_mul1(name, n, k, bits),
         "fitq" => vec![
-            t(format!("{name}.trellis"), "I16", &[k / 16, n / 16, 16 * bits]),
+            t(format!("{name}.trellis"), "I16", &[k / 16, n / 16, crate::formats::exl3_storage::trellis_width(bits)]),
             t(format!("{name}.suh"), "F16", &[k]),
             t(format!("{name}.svh"), "F16", &[n]),
             t(format!("{name}.fitq_srow"), "F16", &[n]),
@@ -2863,11 +2875,12 @@ fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, bits: usize)
 /// The installed `exl3-qwen4moe-k<tiers>[-mul1|-fitq]` RTX package beside `manifest`
 /// (PROGRAMS.json): `rtx-tp1` (I512) and `rtx-tp2` (I256) BF16-input FP32-sum exports at every
 /// capacity, plus the FITQ (t4/t6 and SyAv t2/t3, #629) `m<capacity>-a8` prefill siblings
-/// above the decode capacities.
+/// above the decode capacities (none for the cooperative-only t2p5/t3 package, #631).
 pub fn install_qwen4_moe_exl3_rtx_package(manifest: &Path, codebook: &str, bits: [usize; 2]) {
     let book = crate::Exl3Codebook::from_marker(codebook).expect("EXL3 codebook");
     let package = book.package_name("qwen4moe", &bits);
-    let a8 = book == crate::Exl3Codebook::Fitq;
+    // FITQ t2p5/t3 (#631) is cooperative A16 only: no A8 siblings.
+    let a8 = book == crate::Exl3Codebook::Fitq && bits != crate::formats::exl3_storage::FITQ_SYAV_T2P5_TIERS;
     for (tp, intermediate) in [(1u64, 512u64), (2, 256)] {
         let root = manifest.parent().unwrap().join(format!("exl3/{package}/rtx-tp{tp}"));
         for capacity in crate::placement::inventory::exl3_capacities(4096) {
