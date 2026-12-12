@@ -53,6 +53,14 @@ fn native_compressed_merged_waves_are_byte_identical_to_singleton_units() -> Res
             "PROGRAMS.json has no {}; build it with CUTEAFD_BUILD_KIND=release", native_waves::core_name(
                 geometry.family().context("native family")?, width));
     }
+    // Every member must select the stream recipe the merged program matches.
+    for rows in [unit, 1153] {
+        let (kernel, _, _) = execution.execution_state(rows)?;
+        let (capacity, output_kind) = (kernel.info().capacity_rows, kernel.output_kind());
+        let recipe = execution.reduction_plan.as_ref().map(|plan| plan.stream_recipe(capacity as usize));
+        ensure!(matches!(recipe, Some(Some(_))), "{rows} rows run capacity {capacity} ({output_kind:?}) without a \
+            merging stream recipe: plan {recipe:?}");
+    }
     let (hidden, topk, experts) = (geometry.hidden as usize, geometry.topk as usize, geometry.experts as usize);
     let pitch = hidden + hidden / 32;
     let reply_row = dtype.row_bytes(hidden)?;
