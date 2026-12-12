@@ -72,7 +72,11 @@ def packed_specs(codebook, module, bits):
     inputs, outputs = module.in_features, module.stored_out_features
     if not codebook.supports(bits) or inputs <= 0 or inputs % 128 or module.out_features <= 0:
         raise ValueError(f"codebook {codebook.name} cannot store {module.name} at K{bits}")
-    specs = {"trellis": ("I16", [inputs // 16, outputs // 16, bits * 16]),
+    # int16 per tile: 16 * bits, which a codebook with a non-integer width (FITQ t2p5: 40) states itself.
+    width = codebook.tile_width(bits) if hasattr(codebook, "tile_width") else bits * 16
+    if type(width) is not int or width != 16 * bits:
+        raise ValueError(f"codebook {codebook.name} K{bits} tiles are not {16 * bits} int16 wide")
+    specs = {"trellis": ("I16", [inputs // 16, outputs // 16, width]),
              "suh": ("F16", [inputs]), "svh": ("F16", [outputs])}
     marker = codebook.marker(bits)
     if marker is not None:

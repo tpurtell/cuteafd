@@ -389,7 +389,7 @@ def golden_decode(plan, codebook, output, module, bits, *, device, reference=Non
     import numpy as np
     reference = reference or engine_reference(codebook)
     entry = plan.entries["shared" if module.expert else VIEW_BITS[bits], module.name + ".trellis"]
-    count, tile_bytes = entry.shape[0] * entry.shape[1], bits * 32
+    count, tile_bytes = entry.shape[0] * entry.shape[1], entry.shape[2] * 2   # 32 * bits; t2p5: 80
     indices = sorted({0, count - 1, *(i * (count - 1) // 7 for i in range(8))})
     chosen = (indices * 8)[:8]       # the plugin decodes groups of eight output tiles
     reader = Package(output, plan)

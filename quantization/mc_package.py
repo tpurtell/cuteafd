@@ -56,8 +56,9 @@ def gptqmodel_mc_view(config, metadata, *, bits, core_bits=None, module_include,
                        bits=bits, per_module_metadata=previous['per_module_metadata'])
     if codebook not in (*CODEBOOK_MULTIPLIERS, 'fitq'):
         raise ValueError('unknown GPTQModel MC codebook')
-    # FITQ markers hold each module's width, so FITQ declares no multiplier;
-    # each FITQ storage entry names its code (fitq_t4, fitq_t6, fitq_plain8).
+    # FITQ markers hold each module's code id, so FITQ declares no multiplier;
+    # each FITQ storage entry names its code (fitq_t2, fitq_t2p5, fitq_t3, fitq_t4,
+    # fitq_t6, fitq_plain8), and ``bits`` may be the non-integer t2p5 rate 2.5.
     if codebook == 'fitq':
         declaration.update(codebook=codebook)
     elif codebook != 'mcg':

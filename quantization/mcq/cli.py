@@ -60,14 +60,15 @@ class Recipe:
         codebooks = document["codebooks"]
         # An entry is a codebook name (routed experts at ``expert_bits``) or a table
         # {codebook = NAME, expert_bits = K} for a package whose experts take another width.
+        # A width is an integer or a non-integer rate with whole int16 tiles (FITQ t2p5: 2.5).
         valid = isinstance(codebooks, list) and bool(codebooks) and all(
             (isinstance(entry, str) and entry) or (
                 isinstance(entry, dict) and entry.keys() == {"codebook", "expert_bits"}
-                and isinstance(entry["codebook"], str) and entry["codebook"] and type(entry["expert_bits"]) is int)
+                and isinstance(entry["codebook"], str) and entry["codebook"] and naming.is_width(entry["expert_bits"]))
             for entry in codebooks)
         variants = [_variant(entry, bits) for entry in codebooks] if valid else []
         if (not isinstance(widths, list) or any(type(width) is not int for width in widths)
-                or len(set(widths)) != len(widths) or type(bits) is not int
+                or len(set(widths)) != len(widths) or not naming.is_width(bits)
                 or not valid or len(set(variants)) != len(variants)
                 or not all(isinstance(document[key], str) and document[key]
                            for key in ("adapter", "source", "panel_revision", "output"))):
@@ -203,7 +204,7 @@ def _output_key(recipe, package):
     when that differs from the recipe's (two packages of one codebook)."""
     if package.expert_bits == recipe.expert_bits:
         return package.codebook
-    return f"{package.codebook}-k{package.expert_bits}"
+    return f"{package.codebook}-k{naming.width_tag(package.expert_bits)}"
 
 
 def _planned(adapter_class, source, recipe, adapter, units, bits):

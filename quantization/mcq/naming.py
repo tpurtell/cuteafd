@@ -2,7 +2,8 @@
 
 The codebook takes the place of the old ``EXL3`` token: ``<Model>-<CODEBOOK>-K<bits>-MC`` for an MC
 package and ``<Model>-<CODEBOOK>-K<bits>`` for a plain one, for example
-``Qwen4-35B-A3B-MCG-K4-MC``. ``<Model>`` is the source repository's name without a ``-BF16`` suffix.
+``Qwen4-35B-A3B-MCG-K4-MC``; a non-integer width is spelled with ``P`` (FITQ t2p5: ``-FITQ-K2P5-MC``).
+``<Model>`` is the source repository's name without a ``-BF16`` suffix.
 The same name is the package directory under the recipe's ``output`` and the repository under
 ``ORGANIZATION``.
 """
@@ -23,10 +24,25 @@ def model_name(source_repo):
     return name
 
 
+def is_width(bits):
+    """A routed-expert width: a positive integer, or a non-integer rate whose 16x16 tile is a whole number of int16
+    (16 * bits), such as FITQ t2p5's 2.5. Whether a codebook encodes it is the codebook's call."""
+    if type(bits) is int:
+        return bits > 0
+    return type(bits) is float and bits > 0 and not bits.is_integer() and (16 * bits).is_integer()
+
+
+def width_tag(bits):
+    """``bits`` in names and keys: ``4`` -> ``"4"``, ``2.5`` -> ``"2p5"`` (no dot in a name or a path)."""
+    if not is_width(bits):
+        raise ValueError(f"invalid expert width {bits!r}")
+    return str(bits) if type(bits) is int else str(bits).replace(".", "p")
+
+
 def package_name(source_repo, codebook, expert_bits, *, mc):
-    if not re.fullmatch(r"[a-z0-9]+", codebook) or type(expert_bits) is not int or expert_bits <= 0:
+    if not re.fullmatch(r"[a-z0-9]+", codebook) or not is_width(expert_bits):
         raise ValueError(f"invalid codebook {codebook!r} or expert width {expert_bits!r}")
-    return f"{model_name(source_repo)}-{codebook.upper()}-K{expert_bits}" + ("-MC" if mc else "")
+    return f"{model_name(source_repo)}-{codebook.upper()}-K{width_tag(expert_bits).upper()}" + ("-MC" if mc else "")
 
 
 def repo_id(source_repo, codebook, expert_bits, *, mc):
