@@ -278,12 +278,17 @@ impl<'a> SourceCache<'a> {
         // metadata before a new owner becomes usable.
         Ok(())
     }
-    pub fn reset(&self, slot: usize) -> Result<()> {
+    pub fn reset(&mut self, slot: usize) -> Result<()> {
         self.ensure_idle(slot)?;
         self.lengths
             .library
             .copy_h2d(slice(self.lengths.buffer, slot * 8, 8), &[0; 8])?;
         if let Some(replica)=&self.replica { replica.storage.install_metadata(slot,&[],0)?; }
+        // The device length is zero; the host binding must agree, or a later bind of the
+        // same pages/rows would skip the length write and expose rows the device says are
+        // uninitialized.
+        self.pages[slot].clear();
+        self.rows[slot] = 0;
         Ok(())
     }
     /// Bind `pages` (physical, in row order) to a fresh slot or extend its binding, and publish
@@ -554,6 +559,27 @@ mod tests {
             let error = plan_appends(&tables, &[300, 256], writing, &appends).err().unwrap();
             assert!(error.downcast_ref::<SourcePoolExhausted>().is_none(), "{appends:?}");
         }
+    }
+
+    #[test]
+    fn reset_clears_host_binding_so_rebind_republishes_length() -> Result<()> {
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let stream = LoadStream { library: &library, raw: library.cuda_stream_create()? };
+        let mut cache = SourceCache::new(&library, 6, 3)?;
+        cache.bind(0, &[0], 0)?;
+        append(&mut cache, 0, 0, 10, 0x11, stream.raw)?;
+        // reset() without a preceding release(): the slot still holds a host binding.
+        cache.reset(0)?;
+        cache.bind(0, &[0], 10)?;
+        let view = cache.view(0, 10);
+        let mut device_rows = [0u8; 8];
+        library.copy_d2h_quiescent(&mut device_rows, view.device_rows)?;
+        assert_eq!(u64::from_ne_bytes(device_rows), 10,
+            "reset must clear the host binding so a rebind republishes the device length");
+        Ok(())
     }
 
     #[test]
