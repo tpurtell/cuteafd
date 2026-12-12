@@ -725,7 +725,17 @@ mod tests {
             assert_eq!(one.scratch, scratch);
             let mut queued = extent(2752, 4096);
             queued.buffered_units = 3;
-            assert_eq!(fp8_owner_bytes("inkling2", geometry, &[(format, 1152)], queued)?, one);
+            let merged = fp8_owner_bytes("inkling2", geometry, &[(format, 1152)], queued)?;
+            if format == ExpertFormat::Mxfp8 {
+                // MXFP8 merges two units into its m8192 segments program (1152-wide act rows of 1200 bytes).
+                let segment = cuteafd_core::spark_executions::segment_scratch_bytes(geometry.hidden, geometry.experts,
+                    geometry.topk, cuteafd_core::spark_executions::SegmentArithmetic::Mxfp8 { act_row_bytes: 1200 },
+                    5504, 8192).unwrap();
+                assert_eq!(merged.scratch, one.scratch.max(segment));
+            } else {
+                // Dynamic-amax NVFP4 has no row-addressed program: buffering charges nothing more.
+                assert_eq!(merged, one);
+            }
         }
         let both = fp8_owner_bytes("inkling2", geometry,
             &[(ExpertFormat::Mxfp8, 1152), (ExpertFormat::Nvfp4, 1152)], extent(2752, 4096))?;
