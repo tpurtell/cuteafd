@@ -91,19 +91,21 @@ init_repo() {
       degraded=1
       continue
     fi
-    # The mirror is a local path, so this clone needs the file transport allowed.
-    git -C "$repo" config "submodule.$name.url" "$(mirror_path "$full")"
     if [ -e "$repo/$path/.git" ]; then
       # An initialized submodule fetches the pin from its own origin, not from
       # the recorded URL, so point origin at the mirror too; restore_urls puts
       # the upstream back afterwards.
       git -C "$repo/$path" remote set-url origin "$(mirror_path "$full")"
     fi
-    git -C "$repo" -c protocol.file.allow=always submodule update --init \
-      --reference "$(mirror_path "$full")" -- "$path"
-    # Restore the upstream URL as soon as this submodule is done: the clone that
-    # just ran recorded the mirror as origin, and a failure later in the walk
-    # must not leave it there.
+    # The mirror URL goes on the command line only: a worktree shares its
+    # .git/config with every other worktree, so writing the mirror there would
+    # show it to a concurrent checkout reading submodule.<name>.url (#659 job
+    # 12795). The mirror is a local path, so the clone needs file transport.
+    git -C "$repo" -c protocol.file.allow=always -c "submodule.$name.url=$(mirror_path "$full")" \
+      submodule update --init --reference "$(mirror_path "$full")" -- "$path"
+    # Record the upstream URL and restore it as origin as soon as this submodule
+    # is done: the clone that just ran recorded the mirror as origin, and a
+    # failure later in the walk must not leave it there.
     git -C "$repo" config "submodule.$name.url" "$url"
     if [ -e "$repo/$path/.git" ]; then
       git -C "$repo/$path" remote set-url origin "$url"

@@ -133,6 +133,30 @@ class SubmoduleInitLocalTest(unittest.TestCase):
                          fixture.inner_url)
         self.assertIn("at pins", result.stdout)
 
+    def test_mirror_url_is_never_written_to_the_superproject_config(self):
+        """Worktrees share one .git/config, so the mirror goes on the command line.
+
+        A recorded mirror URL, even briefly, is read by a concurrent checkout in
+        another worktree as the submodule's upstream (#659 job 12795).
+        """
+        fixture = self.fixture()
+        shim = fixture.root / "shim"
+        shim.mkdir()
+        log = fixture.root / "git-calls.log"
+        real_git = shutil.which("git")
+        (shim / "git").write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> {log}\nexec {real_git} "$@"\n')
+        (shim / "git").chmod(0o755)
+        env = {**os.environ, **HERMETIC, "CUTEAFD_GIT_MIRRORS": str(fixture.mirrors),
+               "PATH": f"{shim}{os.pathsep}{os.environ['PATH']}"}
+        result = subprocess.run([str(SCRIPT), str(fixture.super_repo)], text=True,
+                                capture_output=True, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        writes = [line for line in log.read_text().splitlines()
+                  if " config submodule." in f" {line}" and str(fixture.mirrors) in line]
+        self.assertEqual(writes, [])
+        self.assertIn(str(fixture.mirrors), log.read_text())
+
     def test_default_worktree_is_the_checkout_containing_the_script(self):
         fixture = self.fixture()
         script = fixture.super_repo / "scripts/dev/submodule-init-local"
