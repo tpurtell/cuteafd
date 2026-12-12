@@ -106,8 +106,11 @@ pub const BUCKETS_QUALIFIED: bool = true;
 /// exact rows; `auto` buckets a qualified family when decode graphs are on with a
 /// non-zero graph reserve on some of the `ranks` coordinator GPUs, the row cap
 /// is within [`BUCKET_MAX_ROWS`] and the full layers are not BMS pages; `on` with
-/// any of those unmet fails closed here, as at engine startup. The `*_live`
-/// exports are probed only by the engine (`auto` then keeps exact rows).
+/// any of those unmet fails closed here, as at engine startup. This plan reads no
+/// program package: serve admission then resolves the engine's rule on the
+/// package's `*_live` twins and route edges (daemon `muse_spark::live_rows::
+/// admitted_buckets`, #693), so an `auto` launch that falls back to exact rows
+/// charges the exact-row census it runs.
 pub fn buckets(mode: super::decode_graph_buckets::BucketsMode, decode_graphs: bool, decode_rows: u32,
     full: cuteafd_core::GqaRowServingLayout, ranks: usize) -> Result<bool, String> {
     use super::decode_graph_buckets::BucketsMode;

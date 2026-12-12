@@ -236,8 +236,9 @@ impl<'r, 'a> MuseBackend<'r, 'a> {
     pub(crate) fn bms(&self) -> bool { self.sealer.is_some() }
 
     /// Attaches the rank graph banks and resolves `--decode-graph-buckets` (`buckets`)
-    /// on this engine's facts (`live_rows::resolve`); `charged` is the bucketed census
-    /// admission charged (`muse_graphs::buckets`), the reserve every bank attaches with.
+    /// on this engine's bound programs (`live_rows::resolve_launch`); `charged` is the
+    /// bucketed census admission charged on the same package (`live_rows::admitted_buckets`),
+    /// the reserve every bank attaches with (`live_rows::check_charged`).
     pub(crate) fn configure_graphs(&mut self, enabled: bool, buckets: crate::shared::decode_graph::DecodeGraphBuckets,
         charged: bool, onboard_layers: usize) -> Result<()> {
         let ranks = self.ranks.len();
@@ -245,28 +246,16 @@ impl<'r, 'a> MuseBackend<'r, 'a> {
             cuteafd_loader::serving_capacity::muse_graphs::policy(ranks, onboard_layers, rank, enabled, charged))
             .collect::<Result<Vec<_>, _>>()?;
         let state = crate::shared::decode_graph::DecodeGraphState::effective(enabled, policies);
-        let mut program_edges = Vec::new();
-        let mut core_edges = Vec::new();
+        let mut probe = super::live_rows::Probe::default();
         for rank in self.ranks {
-            program_edges.extend(rank.programs.route_edges(self.decode_rows));
-            core_edges.extend(rank.core.route_edges(self.decode_rows)?);
+            probe.merge(super::live_rows::Probe { missing: rank.programs.missing_live(),
+                program_edges: rank.programs.route_edges(self.decode_rows), core_edges: Vec::new() });
+            probe.merge(super::live_rows::Probe { missing: rank.core.missing_live(self.decode_rows),
+                program_edges: Vec::new(), core_edges: rank.core.route_edges(self.decode_rows)? });
         }
-        for edges in [&mut program_edges, &mut core_edges] { edges.sort_unstable(); edges.dedup(); }
         let full = self.ranks[0].programs.full_format();
-        let active = super::live_rows::resolve(buckets, super::live_rows::QUALIFIED, state, self.decode_rows, || {
-            let ineligible = super::live_rows::ineligible(self.decode_rows, full);
-            if !ineligible.is_empty() {
-                return crate::shared::decode_graph::LiveDecodeRequirements::checked(ineligible, Vec::new());
-            }
-            let mut missing = self.ranks.iter().flat_map(|rank|
-                rank.programs.missing_live().into_iter().chain(rank.core.missing_live(self.decode_rows))).collect::<Vec<_>>();
-            missing.sort();
-            missing.dedup();
-            crate::shared::decode_graph::LiveDecodeRequirements::checked(Vec::new(), missing)
-        }, &super::live_rows::thresholds(&program_edges, &core_edges))?;
-        if active != charged {
-            tracing::warn!(active, charged, "Muse decode graph buckets differ from the census admission charged");
-        }
+        let active = super::live_rows::resolve_launch(buckets, state, self.decode_rows, full, &probe)?;
+        super::live_rows::check_charged(active, charged)?;
         if enabled {
             for ((local, rank), &stream) in self.local.borrow_mut().iter_mut().zip(self.ranks).zip(&self.streams) {
                 rank.device.run(|| local.epilogue.initialize_identity(stream))?;

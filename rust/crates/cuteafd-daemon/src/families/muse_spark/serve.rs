@@ -245,16 +245,17 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
         cuteafd_loader::placement::Onboard::Layers(0) => None,
         _ => local_package.as_ref().ok().map(|(path, _)| path.clone()),
     };
-    let expert_modules = preload_modules(&devices, &programs, &projections, prefill.unit_rows,
-        package_path.as_deref(), formats.full, formats.sliding)?;
+    let (expert_modules, live_probe) = preload_modules(&devices, &programs, &projections, prefill.unit_rows,
+        package_path.as_deref(), formats.full, formats.sliding, decode_rows as usize)?;
     let inventory = RuntimeInventory::measure(&library, &device_ids, InventoryPhase::PreWeight,
         |_| Ok(()))?;
     crate::shared::inventory::startup_probe(&library, &device_ids, "muse-preweight", Default::default())?;
     let (host_total, host_available) = cuteafd_loader::formats::mapped_preload::host_memory()?;
-    // The census admission charges: the planner's rule on the requested mode
-    // (`on` that cannot bucket fails here, before any weight loads).
-    let graph_buckets = cuteafd_loader::serving_capacity::muse_graphs::buckets(args.decode_graph_buckets.into(),
-        args.decode_graphs, decode_rows, formats.full, gpus).map_err(anyhow::Error::msg)?;
+    // The census admission charges: the mode the engine will run, resolved on the
+    // package's live twins and route edges (`on` that cannot bucket fails here,
+    // before any weight loads; `auto` that will fall back charges exact rows, #693).
+    let graph_buckets = super::live_rows::admitted_buckets(args.decode_graph_buckets, args.decode_graphs,
+        decode_rows as usize, formats.full, gpus, &live_probe)?;
     let built = startup::admit(startup::Options { decode_graphs: args.decode_graphs, graph_buckets, full_format: formats.full, sliding_format: formats.sliding, host: cuteafd_loader::placement::families::muse_spark::HostInput {
         total: host_total, available: host_available, reserve: args.prefix.host_cache_headroom_bytes,
         prefix_bytes: match args.prefix.host_cache_bytes {
@@ -525,30 +526,36 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
 /// table builder, the K6 and native projection programs, and — when the layout
 /// may onboard expert layers — the retained EXL3 package capacities onboarding
 /// reuses. The native loader caches modules per device, so these bindings are
-/// the process's whole module footprint and none of them reload later.
+/// the process's whole module footprint and none of them reload later. Also
+/// returns what a bucketed decode at `decode_rows` lacks and must check on these
+/// programs (`live_rows::Probe`), which admission resolves its census on (#693).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn preload_modules<'a>(devices: &[crate::shared::memory::device::Device<'a>],
     programs: &[cuteafd_ffi::programs::Programs<'a>],
     projections: &[cuteafd_loader::families::muse_spark::weight_layout::RankProjections],
     unit_rows: u64, package: Option<&std::path::Path>,
-    full: cuteafd_core::GqaRowServingLayout, sliding: cuteafd_core::GqaRowServingLayout)
-    -> Result<Vec<Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>>> {
+    full: cuteafd_core::GqaRowServingLayout, sliding: cuteafd_core::GqaRowServingLayout, decode_rows: usize)
+    -> Result<(Vec<Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>>, super::live_rows::Probe)> {
     use crate::shared::experts::rtx::{exl3::Exl3Tp2, RtxSelectionPolicy};
     let ranks = devices.len();
     ensure!(programs.len() == ranks && projections.len() == ranks, "Muse preload device count");
+    let mut probe = super::live_rows::Probe::default();
     for (rank, device) in devices.iter().enumerate() {
         let rank_programs = programs.get(rank).context("Muse preload programs")?;
         let admitted = projections.get(rank).context("Muse preload projections")?;
-        device.run(|| {
+        probe.merge(device.run(|| {
             super::programs::bind_with_formats(rank_programs, ranks, full, sliding)?;
             if let Some([seal, rows]) = super::programs::bms_seal_names(ranks, full)? {
                 rank_programs.bound(&seal, crate::shared::bms_kernels::SEAL_POINTERS)?;
                 rank_programs.bound(&rows, crate::shared::bms_kernels::SEAL_FROM_POINTERS)?;
             }
             rank_programs.program(super::programs::ROPE_TABLES, &["cos", "sin"])?;
-            super::core::CorePrograms::preload(rank_programs, *device, admitted)
-        }).with_context(|| format!("Muse module preload on GPU {}", device.id))?;
+            let mut probe = super::device::RankPrograms::probe(rank_programs, ranks, full, sliding, decode_rows)?;
+            probe.merge(super::core::CorePrograms::preload(rank_programs, *device, admitted, decode_rows)?);
+            Ok(probe)
+        }).with_context(|| format!("Muse module preload on GPU {}", device.id))?);
     }
-    let Some(package) = package else { return Ok(Vec::new()); };
+    let Some(package) = package else { return Ok((Vec::new(), probe)); };
     let rows = usize::try_from(unit_rows)?;
     devices.iter().map(|device| {
         let modules = if ranks == 2 {
@@ -559,7 +566,7 @@ fn preload_modules<'a>(devices: &[crate::shared::memory::device::Device<'a>],
                 RtxSelectionPolicy::CanonicalDecode)?
         };
         Ok(Some(modules))
-    }).collect()
+    }).collect::<Result<_>>().map(|modules| (modules, probe))
 }
 
 fn log_worker_error(error: &anyhow::Error) {

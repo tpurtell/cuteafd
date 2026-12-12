@@ -115,8 +115,14 @@ impl<'a> CorePrograms<'a> {
     /// Every admitted K6 and native projection program, bound without the lane
     /// scratch. Startup runs this before the measured pre-weight sample so the
     /// module footprint is part of the resident process, not late growth (#1554).
-    pub(crate) fn preload(programs: &'a Programs<'a>, device: Device<'a>, admitted: &RankProjections) -> Result<()> {
-        Self::bind(programs, device, admitted).map(|_| ())
+    /// Returns what a bucketed section at up to `rows` rows lacks and must check on
+    /// these bindings ([`Self::missing_live`], [`Self::route_edges`]), for admission (#693).
+    pub(crate) fn preload(programs: &'a Programs<'a>, device: Device<'a>, admitted: &RankProjections, rows: usize)
+        -> Result<super::live_rows::Probe> {
+        let (projections, _, exact_cap, native, _) = Self::bind(programs, device, admitted)?;
+        let bound = Self { projections, scratch: None, exact_cap, native, native_head: None };
+        Ok(super::live_rows::Probe { missing: bound.missing_live(rows), program_edges: Vec::new(),
+            core_edges: bound.route_edges(rows)? })
     }
 
     /// The program bindings `load` needs, their scratch layouts and the native

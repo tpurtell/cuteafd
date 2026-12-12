@@ -150,6 +150,27 @@ impl<'a> RankPrograms<'a> {
             swa_decode_splits })
     }
 
+    /// Admission's view of [`Self::missing_live`] and [`Self::route_edges`], read from the
+    /// package specs before anything binds (#693): the section twins a bucketed decode
+    /// lacks and the route edges below `max_rows` the section programs declare. A twin
+    /// spec that `bind_with_formats` would refuse fails here too.
+    pub(crate) fn probe(programs: &Programs<'_>, ranks: usize, full: cuteafd_core::GqaRowServingLayout,
+        sliding: cuteafd_core::GqaRowServingLayout, max_rows: usize) -> Result<super::live_rows::Probe> {
+        let prefix = programs::prefix(ranks)?;
+        let mut probe = super::live_rows::Probe::default();
+        for name in programs::SECTION_STEMS.iter().filter_map(|stem| programs::name_for_formats(prefix, stem, full, sliding)) {
+            let exact = programs.spec(&name)?;
+            probe.program_edges.extend(super::live_rows::program_edges(&exact.geometry, max_rows));
+            let live_name = cuteafd_ffi::live_program_name(&name);
+            // BMS writers and readers have no twins: `bind_with_formats` binds none.
+            match programs.spec_optional(&live_name)?.filter(|_| full.bms_layout().is_none()) {
+                Some(spec) => cuteafd_ffi::validate_live_twin(exact, spec, &[])?,
+                None => probe.missing.push(live_name),
+            }
+        }
+        Ok(probe)
+    }
+
     /// The full-layer KV serving format these programs were bound for.
     pub(crate) fn full_format(&self) -> cuteafd_core::GqaRowServingLayout { self.full_format }
 
