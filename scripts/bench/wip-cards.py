@@ -5934,16 +5934,22 @@ def inline_check_error(error, host, what, instance=None):
     return ValueError(f'{host}: {what} check failed: {tail}')
 
 
-def claim_root(root, task, arm, revision, seed_candidates, dry=False):
+def claim_root(root, task, arm, revision, seed_candidates, staged, dry=False):
     """Write this task's owner marker before any build work touches the root: on
-    raptor and, for a both-role build, every host the slot is staged to plus any
-    seed that may compile it. A coordinator-only export claims raptor alone. An
-    unreachable automatic seed is skipped (wip.sh would not choose it either);
-    any other failure stops the build. Claiming first keeps a root that a failed
-    or interrupted run leaves behind owned by this task, so a later --resume never
-    has to adopt an unowned root."""
-    seed_hosts = [h for h in seed_candidates if h not in HOSTS]
-    hosts = ('raptor', *HOSTS, *seed_hosts) if arm['build_role'] == 'both' else ('raptor',)
+    raptor and, for a both-role build, every host the slot is staged to
+    (`staged`, the staging config's Spark ranks) plus any seed that may compile
+    it. A coordinator-only export claims raptor alone. A pool Spark the build
+    does not stage to is never touched (#682: one Spark down must not stop builds
+    that skip it). An unreachable automatic seed is skipped (wip.sh would not
+    choose it either); any other failure, including an unreachable staged host,
+    stops the build. Claiming first keeps a root that a failed or interrupted run
+    leaves behind owned by this task, so a later --resume never has to adopt an
+    unowned root."""
+    seed_hosts = [h for h in seed_candidates if h not in staged]
+    hosts = tuple(dict.fromkeys(('raptor', *staged, *seed_hosts))) if arm['build_role'] == 'both' else ('raptor',)
+    unused = [h for h in HOSTS if h not in hosts]
+    if arm['build_role'] == 'both' and unused:
+        print(f"# owner marker skips Sparks this build does not stage to: {','.join(unused)}")
     for host in hosts:
         if dry:
             continue
@@ -6033,7 +6039,7 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
             lane_a, lane_b = seed_lanes(host, dry)
             values.update({f'SPARK_{i}_HOST': host, f'SPARK_{i}_LANE_A': lane_a, f'SPARK_{i}_LANE_B': lane_b})
         build_config.write_text(''.join(f'{k}={v}\n' for k, v in sorted(values.items())))
-        claim_root(root, task, arm, revision, seed_candidates, dry)
+        claim_root(root, task, arm, revision, seed_candidates, hosts, dry)
         # Only the submodules a WIP build reads, from the local module stores
         # (scripts/build/wip-source-checkout.sh, verified against the tree locks).
         checkout = REPO / 'scripts/build/wip-source-checkout.sh'
