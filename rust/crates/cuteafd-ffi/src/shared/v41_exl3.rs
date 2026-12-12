@@ -18,6 +18,8 @@ pub struct V41Exl3Info {
     pub bits: [u32; 4],
     pub core_pointers: usize,
     pub core_scalars: usize,
+    /// Both zero for a core that finalizes the top-k sum itself (SM121 FITQ WS
+    /// A16, `fitq_ws_a16_fused_sum`): its module has no `cuteafd_exl3_sum`.
     pub sum_pointers: usize,
     pub sum_scalars: usize,
 }
@@ -39,6 +41,11 @@ pub fn exl3_shard_widths(geometry: cuteafd_core::ExpertGeometry) -> Vec<u32> {
 }
 
 impl V41Exl3Info {
+    /// A core that finalizes the exact top-k sum itself ships no sum object.
+    pub fn fused_sum(&self) -> bool {
+        self.sum_pointers == 0 && self.sum_scalars == 0
+    }
+
     fn from_words(words: [u32; 16]) -> Result<Self> {
         Self::from_words_for_geometry(words, cuteafd_core::expert_geometry())
     }
@@ -67,8 +74,10 @@ impl V41Exl3Info {
                     .all(|(i, bit)| !bits[..i].contains(bit)),
             "invalid EXL3 native tier bits"
         );
+        // A fused-sum core has no sum entry: both sum counts are zero together.
         ensure!(
-            words[7..11].iter().all(|count| *count > 0 && *count <= 64),
+            words[7..9].iter().all(|count| *count > 0 && *count <= 64)
+                && (words[9..11] == [0, 0] || words[9..11].iter().all(|count| *count > 0 && *count <= 64)),
             "invalid EXL3 pointer/scalar ABI"
         );
         Ok(Self {
@@ -98,7 +107,8 @@ pub struct V41Exl3Kernel {
     context: NonNull<c_void>,
     info: V41Exl3Info,
     core: Launch,
-    sum: Launch,
+    /// Absent exactly when the core finalizes the top-k sum (`sum_pointers == 0`).
+    sum: Option<Launch>,
     destroy: Destroy,
     _owner_thread: PhantomData<Rc<()>>,
 }
@@ -115,11 +125,17 @@ impl V41Exl3Kernel {
         let create =
             *library.get::<unsafe extern "C" fn(*mut *mut c_void) -> i32>(b"cuteafd_exl3_create")?;
         let core = *library.get::<Launch>(b"cuteafd_exl3_core")?;
-        let sum = *library.get::<Launch>(b"cuteafd_exl3_sum")?;
         let destroy = *library.get::<Destroy>(b"cuteafd_exl3_destroy")?;
         let mut words = [0; 16];
         ensure!(query(words.as_mut_ptr(), 16) == 0, "EXL3 native info query failed");
         let info = V41Exl3Info::from_words(words)?;
+        let sum = if info.fused_sum() {
+            ensure!(library.get::<Launch>(b"cuteafd_exl3_sum").is_err(),
+                "EXL3 fused-sum module exports a top-k sum entry");
+            None
+        } else {
+            Some(*library.get::<Launch>(b"cuteafd_exl3_sum")?)
+        };
         let mut context = std::ptr::null_mut();
         let status = create(&mut context);
         ensure!(
@@ -140,6 +156,11 @@ impl V41Exl3Kernel {
 
     pub fn info(&self) -> V41Exl3Info {
         self.info
+    }
+
+    /// The core writes the token output itself; `launch_sum` is refused.
+    pub fn fused_sum(&self) -> bool {
+        self.sum.is_none()
     }
 
     /// # Safety
@@ -175,11 +196,12 @@ impl V41Exl3Kernel {
         scalars: &[i32],
         stream: *mut c_void,
     ) -> Result<()> {
+        let sum = self.sum.context("EXL3 fused-sum module has no top-k sum launch")?;
         ensure!(
             pointers.len() == self.info.sum_pointers && scalars.len() == self.info.sum_scalars,
             "EXL3 sum argument count mismatch"
         );
-        let status = (self.sum)(
+        let status = sum(
             self.context.as_ptr(),
             pointers.as_ptr(),
             scalars.as_ptr(),
@@ -412,5 +434,23 @@ mod info_tests {
         let mut nonzero_padding = valid;
         nonzero_padding[13] = 4;
         assert!(V41Exl3Info::from_words(nonzero_padding).is_err());
+    }
+
+    #[test]
+    fn fused_sum_cores_report_zero_sum_slots_together() {
+        let separate = [2, 4096, 1024, 288, 256, 8, 2, 46, 13, 6, 3, 4, 6, 0, 0, 2];
+        let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
+        assert!(!V41Exl3Info::from_words_for_geometry(separate, geometry).unwrap().fused_sum());
+        let mut fused = separate;
+        fused[9] = 0;
+        fused[10] = 0;
+        let info = V41Exl3Info::from_words_for_geometry(fused, geometry).unwrap();
+        assert!(info.fused_sum() && info.core_pointers == 46 && info.core_scalars == 13);
+        // One zero sum count alone, or a zero core count, is a broken ABI.
+        for (index, value) in [(9, 0), (10, 0), (7, 0), (8, 0)] {
+            let mut words = separate;
+            words[index] = value;
+            assert!(V41Exl3Info::from_words_for_geometry(words, geometry).is_err(), "{index}");
+        }
     }
 }

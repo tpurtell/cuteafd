@@ -752,6 +752,8 @@ impl<'a> Exl3Worker<'a> {
         // Refused before any copy, arrive, or launch is staged on the stream.
         if self.executions[selected].fitq_ws_a8() {
             fitq_ws_a8_reply(request.output_dtype(), partial.is_some())?;
+        } else if self.executions[selected].fused_sum() {
+            fused_sum_reply(request.output_dtype(), partial.is_some())?;
         }
         if let Some(plan) = &partial {
             ensure!(destination.is_some(), "partial-reply requests are served into a mapped reply slot only");
@@ -1024,6 +1026,17 @@ fn fitq_ws_a8_reply(output: ExpertV2Dtype, partial: bool) -> Result<()> {
     ensure!(output == ExpertV2Dtype::Bf16 && !partial,
         "FITQ routed int8 prefill replies BF16 sums only (requested {output:?}{}); set FITQ_PREFILL=exact \
          for partial, compressed or FP32 Spark replies", if partial { ", partial" } else { "" });
+    Ok(())
+}
+
+/// An SM121 FITQ WS A16 unit whose FC2 finalizes the top-k sum (#647) writes token sums in
+/// the core and keeps no FC2 rows: partial and fused compressed replies are refused before
+/// device work, like the A8 direct-reduce.
+fn fused_sum_reply(output: ExpertV2Dtype, partial: bool) -> Result<()> {
+    ensure!(!partial && !matches!(output, ExpertV2Dtype::Fp8E4m3Ue8m0K32 | ExpertV2Dtype::Nvfp4E2m1Fp8E4m3),
+        "FITQ routed A16 prefill on this unit finalizes the top-k sum in FC2 and keeps no FC2 rows, so it \
+         replies token sums only (requested {output:?}{}); leave SPARK_PREFILL_REPLY_FORMAT unset",
+        if partial { ", partial" } else { "" });
     Ok(())
 }
 

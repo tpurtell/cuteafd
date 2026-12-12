@@ -259,7 +259,7 @@ def test_ergo_packager_verify_enforces_fc2_dtype_and_zero_non_ergo_drift(exl3_to
                     "allocation": fc2_alloc, "zero_on_create": False,
                 },
             },
-            "objects": [],
+            "objects": [{"label": "v41_exl3_core"}, {"label": "v41_exl3_sum"}],
             "trellis_lut": {"file": "trellis_lut.bin", "bytes": 16, "sha256": _sha256(lut)},
         }
         if codebook is not None:
