@@ -230,7 +230,7 @@ pub(crate) fn step<'a>(cfg: &MuseSparkConfig, ranks: &[RankResources<'a>], strea
         };
         if let Some(graphs) = graphs.get(last).filter(|_| !prefill && planes[last].trace.is_none()) {
             graphs.run(super::graphs::Key { layer: cfg.layers, rows: head_rows.len(), stride: head_rows.start,
-                section: super::graphs::Section::Head }, streams[last], launch)?;
+                section: super::graphs::Section::Head, bucketed: false }, streams[last], launch)?;
         } else { let mut launch = launch; launch()?; }
         // Replay does not execute the closure: head's persistent stored plane is the output.
         let (stored, _) = ranks[last].head.as_ref().context("Muse head planes absent")?;

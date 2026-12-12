@@ -303,9 +303,11 @@ impl RankDevice<'_, '_> {
         match graphs.bucket(rows).filter(|_| bucketable) {
             Some((rung, header)) => {
                 let _live = super::live_rows::scope(Some(header));
-                graphs.run(super::graphs::Key { layer, rows: rung, stride, section }, self.stream, || launch(rung))
+                graphs.run(super::graphs::Key { layer, rows: rung, stride, section, bucketed: true }, self.stream,
+                    || launch(rung))
             }
-            None => graphs.run(super::graphs::Key { layer, rows, stride, section }, self.stream, || launch(rows)),
+            None => graphs.run(super::graphs::Key { layer, rows, stride, section, bucketed: false }, self.stream,
+                || launch(rows)),
         }
     }
 
