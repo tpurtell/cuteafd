@@ -5680,8 +5680,8 @@ def cleanup(arms, task, dry, seed=None):
         # and the seeds that may hold a root of this task must answer: a Spark the
         # build never staged to (or claimed) holds none of it, so while it is
         # unreachable it is skipped with a note (#682). Those seeds (#692) are the
-        # one that compiled it (seed_used) and every candidate claim_root marked
-        # whose root a sealed build could not release (seed_claims). A plan from
+        # one that compiled it (seed_used) and every candidate claim_root may have
+        # marked whose release was not confirmed (seed_claims). A plan from
         # before seed_claims keeps every candidate of a Spark build strict, and
         # one from before staged_hosts keeps every host strict.
         staged = arm.get('staged_hosts')
@@ -5997,14 +5997,12 @@ def claim_root(root, task, arm, revision, seed_candidates, staged, dry=False):
     choose it either); any other failure, including an unreachable staged host,
     stops the build. Claiming first keeps a root that a failed or interrupted run
     leaves behind owned by this task, so a later --resume never has to adopt an
-    unowned root. Returns the seed candidates outside `staged` it marked: each
-    holds a task-owned root until a sealed build releases it (#692)."""
+    unowned root."""
     seed_hosts = [h for h in seed_candidates if h not in staged]
     hosts = tuple(dict.fromkeys(('raptor', *staged, *seed_hosts))) if arm['build_role'] == 'both' else ('raptor',)
     unused = [h for h in HOSTS if h not in hosts]
     if arm['build_role'] == 'both' and unused:
         print(f"# owner marker skips Sparks this build does not stage to: {','.join(unused)}")
-    claimed = []
     for host in hosts:
         if dry:
             continue
@@ -6017,10 +6015,6 @@ def claim_root(root, task, arm, revision, seed_candidates, staged, dry=False):
             if arm['seed_explicit'] or host not in seed_hosts or error.returncode != 255:
                 raise inline_check_error(error, host, 'owner marker', arm['instance']) from None
             print(f'# build seed {host} unreachable; wip.sh will not choose it')
-            continue
-        if arm['build_role'] == 'both' and host in seed_hosts:
-            claimed.append(host)
-    return claimed
 
 
 def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
@@ -6100,9 +6094,13 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
             lane_a, lane_b = seed_lanes(host, dry)
             values.update({f'SPARK_{i}_HOST': host, f'SPARK_{i}_LANE_A': lane_a, f'SPARK_{i}_LANE_B': lane_b})
         build_config.write_text(''.join(f'{k}={v}\n' for k, v in sorted(values.items())))
-        arm['seed_claims'] = claim_root(root, task, arm, revision, seed_candidates, hosts, dry)
+        # Every seed candidate claim_root may mark, recorded before it contacts any:
+        # an unreachable answer does not prove no marker was written (#692). Only a
+        # confirmed release (release_unused_claims) clears one.
+        arm['seed_claims'] = [h for h in seed_candidates if h not in hosts] if build_role == 'both' else []
         if not dry:
             save(state / 'plan.json', {'task': task, 'arms': arms, 'jobs': []})
+        claim_root(root, task, arm, revision, seed_candidates, hosts, dry)
         # Only the submodules a WIP build reads, from the local module stores
         # (scripts/build/wip-source-checkout.sh, verified against the tree locks).
         checkout = REPO / 'scripts/build/wip-source-checkout.sh'
