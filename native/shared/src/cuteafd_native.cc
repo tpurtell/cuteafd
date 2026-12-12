@@ -1696,7 +1696,13 @@ extern "C" cuteafd_status_t cuteafd_cuda_event_record(void* cuda_event, void* cu
   auto event = reinterpret_cast<cudaEvent_t>(cuda_event);
   cudaError_t err = cudaEventRecord(event, reinterpret_cast<cudaStream_t>(cuda_stream));
   if (err != cudaSuccess) {
-    return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaEventRecord failed", err);
+    const cuteafd_status_t status =
+        fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaEventRecord failed", err);
+    // The phase clock swallows a failed record (it is a measurement, not a
+    // correctness path). Do not leak that error into the next kernel's
+    // launch-status check on this host thread (same rule as cudaGraphExecUpdate).
+    (void)cudaGetLastError();
+    return status;
   }
   note_event_stream_record(event, cuda_stream);
   return ok();
@@ -1726,7 +1732,12 @@ extern "C" cuteafd_status_t cuteafd_cuda_event_record_external(void* cuda_event,
       ? cudaEventRecordDefault : cudaEventRecordExternal;
   err = cudaEventRecordWithFlags(event, stream, flags);
   if (err != cudaSuccess) {
-    return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaEventRecordWithFlags failed", err);
+    const cuteafd_status_t status =
+        fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaEventRecordWithFlags failed", err);
+    // As cudaEventRecord: a swallowed record must not poison the thread's
+    // launch-status check.
+    (void)cudaGetLastError();
+    return status;
   }
   note_event_stream_record(event, cuda_stream);
   return ok();
@@ -1880,7 +1891,12 @@ extern "C" cuteafd_status_t cuteafd_cuda_event_elapsed_ms(void* start_event, voi
   cudaError_t err = cudaEventElapsedTime(out_ms, reinterpret_cast<cudaEvent_t>(start_event),
                                          reinterpret_cast<cudaEvent_t>(end_event));
   if (err != cudaSuccess) {
-    return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaEventElapsedTime failed", err);
+    const cuteafd_status_t status =
+        fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaEventElapsedTime failed", err);
+    // read_and_accumulate swallows a not-ready/invalid elapsed read; do not
+    // leak it into the next kernel's launch-status check on this host thread.
+    (void)cudaGetLastError();
+    return status;
   }
   return ok();
 #else

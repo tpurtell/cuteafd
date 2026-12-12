@@ -4,6 +4,7 @@
 #include "cuteafd_graph_diagnostics.h"
 
 #include <cuda_runtime_api.h>
+#include <cuda.h>
 
 #include <algorithm>
 #include <array>
@@ -3844,6 +3845,38 @@ void test_peer_copy_optional_query_failure_is_recoverable() {
   free_buffer(&source);
 }
 
+void test_cuda_event_record_clears_sticky_error() {
+  // A failed cudaEventRecord must not leave its error in the thread's
+  // last-error slot: the phase clock swallows the record failure, and the next
+  // cudaGetLastError() (in cuteafd_v41_kv_store) would otherwise report the
+  // stale 400 as "native KV store status 400".
+  cudaEvent_t event = nullptr;
+  require_cuda(cudaEventCreateWithFlags(&event, cudaEventDefault), "sticky event create");
+  // Record the primary-context event on a stream from a second context. That
+  // fails with cudaErrorInvalidResourceHandle without dereferencing a freed
+  // handle (recording on a destroyed stream crashes in libcuda on some
+  // drivers instead of returning an error).
+  CUcontext foreign_context = nullptr;
+  require_cuda(static_cast<cudaError_t>(cuCtxCreate(&foreign_context, nullptr, CU_CTX_SCHED_AUTO, 0)),
+               "sticky foreign context create");
+  CUstream foreign_stream = nullptr;
+  require_cuda(static_cast<cudaError_t>(cuStreamCreate(&foreign_stream, CU_STREAM_NON_BLOCKING)),
+               "sticky foreign stream create");
+  require_cuda(static_cast<cudaError_t>(cuCtxPopCurrent(nullptr)), "sticky foreign context pop");
+  const cuteafd_status_t status =
+      cuteafd_cuda_event_record(reinterpret_cast<void*>(event), reinterpret_cast<void*>(foreign_stream));
+  if (status == CUTEAFD_STATUS_OK) {
+    std::cerr << "event record on a foreign-context stream unexpectedly succeeded\n";
+    std::abort();
+  }
+  if (cudaPeekAtLastError() != cudaSuccess) {
+    std::cerr << "event record failure leaked into the thread's last-error slot\n";
+    std::abort();
+  }
+  require_cuda(cudaEventDestroy(event), "sticky event destroy");
+  require_cuda(static_cast<cudaError_t>(cuCtxDestroy(foreign_context)), "sticky foreign context destroy");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3943,6 +3976,7 @@ int main(int argc, char** argv) {
   test_cuda_mla_kv_mxfp4_pack_roundtrip_matches_representable_values();
   test_cuda_graph_topology_chain_and_fork();
   test_cuda_graph_programmatic_edges_and_diagnostic_recovery();
+  test_cuda_event_record_clears_sticky_error();
   test_cuda_graph_source_transfer_rewrites_all_kernel_pointers();
   test_cuda_graph_source_transfer_rewrites_d2d_memcpy_pointers();
   test_cuda_graph_source_transfer_rewrites_1d_memset_pointers();
