@@ -1066,7 +1066,8 @@ def test_spark_exl3_groups_include_all_sum_epilogue_exl3_families():
 
 
 @pytest.mark.parametrize('supports_segments', [False, True])
-def test_exl3_spark_segments_match_packager_and_keep_baseline_api(tmp_path, monkeypatch, supports_segments):
+@pytest.mark.parametrize('compact', [False, True])
+def test_exl3_spark_segments_match_packager_and_keep_baseline_api(tmp_path, monkeypatch, supports_segments, compact):
     spec = importlib.util.spec_from_file_location('package_exl3_aot', ROOT / 'python/tools/aot/package_exl3_aot.py')
     package = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(package)
@@ -1082,15 +1083,19 @@ def test_exl3_spark_segments_match_packager_and_keep_baseline_api(tmp_path, monk
     monkeypatch.setitem(sys.modules, 'export_b12x_exl3_aot', SimpleNamespace(export=export))
     monkeypatch.setattr(compare_sm, 'recorded_construction', lambda function, *args, **kwargs: function(*args, **kwargs))
     compare_sm._export_exl3(['--geometry', 'glm', '--capacities', '80,2752', '--bits', '4,5',
-                            '--role', 'spark', '--source-package-layouts'], tmp_path)
+                            '--role', 'spark', '--compact-companions' if compact else '--source-package-layouts'], tmp_path)
     profiles = package.build_profiles('spark', 'glm')
+    if compact:
+        profiles = package.compact_profiles('glm', profiles)
     segments = [(args, options) for args, options in calls if args[0].name.endswith('-segments')]
-    assert len(segments) == (len(profiles) if supports_segments else 0)
-    assert len(calls) == len(profiles) * (3 if supports_segments else 2)
+    expected = {'tp6-compact-width384'} if compact else {profile for profile, *_ in profiles}
+    assert {args[0].parent.name for args, _ in segments} == (expected if supports_segments else set())
+    assert len(calls) == len(profiles) * 2 + (len(expected) if supports_segments else 0)
     for args, options in segments:
         assert args[3] == 8192 and args[7] == 'bf16'
-        assert options == dict(package.segment_export_options('glm', 'spark', args[1]), compile_only=True,
-                               row_addresses=True)
+        recipe = package.segment_export_options('glm', 'spark', args[1], compact=compact,
+                                                world=6 if compact else None)
+        assert options == dict(recipe, compile_only=True, row_addresses=True)
     assert all('row_addresses' not in options or options['row_addresses'] is False
                for args, options in calls if not args[0].name.endswith('-segments'))
 

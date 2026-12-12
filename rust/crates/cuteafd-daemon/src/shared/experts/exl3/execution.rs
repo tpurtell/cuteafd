@@ -1696,6 +1696,16 @@ mod tests {
                 segment["trellis_lut"]["bytes"] = Exl3SegmentGeometry::LUT_BYTES.into();
                 let validate = |value| serde_json::from_value::<Manifest>(value)?.validate_residency(&layout, geometry);
                 validate(segment.clone())?;
+                for (field, bad, expected) in [
+                    ("trellis_lut", serde_json::json!({"file":"lut","bytes":16,"sha256":"test"}), "LUT extent"),
+                    ("codebook", "fitq".into(), "gated MCG or MUL1"),
+                    ("activation", "relu2".into(), "gated MCG or MUL1"),
+                ] {
+                    let mut invalid = segment.clone();
+                    invalid[field] = bad;
+                    let error = serde_json::from_value::<Manifest>(invalid)?.validate_native_contract().unwrap_err();
+                    assert!(error.to_string().contains(expected), "{field}: {error}");
+                }
                 for (key, bad) in [("descriptor_rows", 3.into()), ("native_info_version", 2.into()),
                     ("row_addresses", false.into()), ("input_format", "bf16".into()), ("direct", true.into()),
                     ("capacity", 4096.into()), ("route_block", 32.into()), ("output_dtype", "fp32".into()),

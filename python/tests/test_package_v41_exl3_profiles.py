@@ -282,8 +282,13 @@ class PackageProfileTests(unittest.TestCase):
         def compile_inline(payloads, _jobs):
             return [package.compile_variant(payload) for payload in payloads]
 
-        # Most tests isolate ordinary recipes; segment coverage opts in explicitly.
-        segment_policy = package.segment_export_options if segments else lambda *a, **k: None
+        # Ordinary segment coverage opts in. Qualified compact layouts must
+        # always ship their merged program, including decode-only fixtures.
+        real_policy = package.segment_export_options
+        def segment_policy(*args, **kwargs):
+            if segments or kwargs.get('compact'):
+                return real_policy(*args, **kwargs)
+            return None
         aot_target = ModuleType('b12x._lib.aot_target')
         aot_target.describe_target = Mock(return_value=SimpleNamespace(capability=tuple(compute)))
         with patch.object(package, 'segment_export_options', side_effect=segment_policy), \
@@ -331,8 +336,9 @@ class PackageProfileTests(unittest.TestCase):
             output, manifest, calls, capacities = self.build_fixture(
                 root, 'spark', (4, 5), geometry='glm', capacities=(1, 16),
                 compact=True, profiles=('tp6-width256',))
-            self.assertEqual(len(calls), 4)  # one fixed and one compact per capacity
-            compact_calls = [call for call in calls if call.kwargs.get('compact_weights')]
+            self.assertEqual(len(calls), 5)  # fixed and compact per capacity plus one segment
+            compact_calls = [call for call in calls if call.kwargs.get('compact_weights')
+                             and not call.kwargs.get('row_addresses')]
             self.assertEqual(len(compact_calls), 2)
             for call in compact_calls:
                 self.assertEqual(call.args[1], 384)
@@ -344,7 +350,7 @@ class PackageProfileTests(unittest.TestCase):
             self.assertEqual(manifest['requested_layouts'],
                              [f'tp6-compact-rank{rank}' for rank in range(6)])
             self.assertEqual(manifest['requested_capacities'], [1, 16])
-            self.assertEqual(len(manifest['variants']), 16)
+            self.assertEqual(len(manifest['variants']), 22)
             for variant in manifest['variants']:
                 compact = '-compact-' in variant['directory']
                 self.assertEqual(variant.get('descriptor_rows'), 7 if compact else None)
@@ -541,7 +547,7 @@ class PackageProfileTests(unittest.TestCase):
                 root, 'spark', (4, 5), geometry='glm', capacities=(256, 1024, 4096),
                 compact=True, profiles=('tp6-width256',))
             ws_calls = [call for call in calls if call.kwargs.get('compact_weights')
-                        and call.kwargs.get('warp_specialized')]
+                        and call.kwargs.get('warp_specialized') and not call.kwargs.get('row_addresses')]
             self.assertEqual({call.args[3]: call.kwargs['route_block'] for call in ws_calls},
                              {256: 32, 1024: 64, 4096: 64})
             tiles = {call.args[3]: call.kwargs['tile'] for call in ws_calls}
@@ -660,6 +666,26 @@ class PackageProfileTests(unittest.TestCase):
                         package.verify(output)
                     segment.clear()
                     segment.update(original)
+
+    def test_compact_segments_require_the_qualified_world_and_complete_inventory(self):
+        for geometry, codebook in [('glm', 'mcg'), ('hy4', 'mul1')]:
+            with self.subTest(geometry=geometry), tempfile.TemporaryDirectory() as temporary:
+                output, manifest, _, _ = self.build_fixture(Path(temporary), 'spark', (4, 5),
+                    geometry=geometry, codebook=codebook, capacities=(2752,), compact=True,
+                    profiles=('tp6-width384', 'tp7-width384'))
+                programs = [v for v in manifest['variants'] if v.get('row_addresses')]
+                self.assertEqual({v['directory'] for v in programs},
+                                 {f'tp6-compact-rank{rank}/m8192-segments' for rank in range(6)})
+                # A pre-change package lacking even one admitted program must fail,
+                # even if its remaining files and signatures are consistent.
+                manifest['variants'].remove(programs[-1])
+                for name in list(manifest['files']):
+                    if name.startswith(programs[-1]['directory'] + '/'):
+                        (output / name).unlink()
+                        del manifest['files'][name]
+                (output / 'manifest.json').write_text(json.dumps(manifest))
+                with self.assertRaisesRegex(ValueError, 'missing compact segments'):
+                    package.verify(output)
 
     def test_compact_decode_preserves_cooperative_cache_keys(self):
         with tempfile.TemporaryDirectory() as temporary:

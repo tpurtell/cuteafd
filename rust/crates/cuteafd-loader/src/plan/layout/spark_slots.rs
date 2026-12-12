@@ -210,7 +210,7 @@ pub(crate) fn catalog_owner_bytes(catalog: &crate::OfficialV41Catalog, family: &
     let rows = exl3_census();
     if !rows.iter().any(|row| row["family"] == family && row["format"] == "exl3" && row["width"].is_number()) {
         let segment_width = working.selected_ranks().contains(&rank)
-            .then(|| exl3_segment_width(family, geometry, working.spark_ranks))
+            .then(|| exl3_segment_width(geometry, working.spark_ranks))
             .flatten();
         return exl3_owner_bytes(family, geometry, extent, segment_width);
     }
@@ -230,7 +230,7 @@ pub(crate) fn catalog_owner_bytes(catalog: &crate::OfficialV41Catalog, family: &
         geometry.intermediate as usize, working.spark_ranks)?;
     let width = *recipe.stored_widths.get(rank).context("EXL3 worker rank outside recipe")?;
     let compact = recipe.rule == cuteafd_core::tp_units::UnitRule::Rotated;
-    recorded_exl3_owner_bytes(rows, family, geometry, width.try_into()?, compact, extent)
+    recorded_exl3_owner_bytes(rows, family, geometry, width.try_into()?, compact.then_some(working.spark_ranks), extent)
 }
 
 pub(crate) fn exl3_census() -> &'static [serde_json::Value] {
@@ -240,8 +240,9 @@ pub(crate) fn exl3_census() -> &'static [serde_json::Value] {
 }
 
 pub(crate) fn recorded_exl3_owner_bytes(rows: &[serde_json::Value], family: &str,
-    geometry: cuteafd_core::ExpertGeometry, width: u32, compact: bool, extent: cuteafd_core::OwnerExtent)
+    geometry: cuteafd_core::ExpertGeometry, width: u32, compact_world: Option<usize>, extent: cuteafd_core::OwnerExtent)
     -> anyhow::Result<cuteafd_core::OwnerBytes> {
+    let compact = compact_world.is_some();
     let row = rows.iter().find(|row| row["family"] == family && row["format"] == "exl3"
         && row["width"].as_u64() == Some(u64::from(width))
         && row["compact"].as_bool().unwrap_or(false) == compact)
@@ -271,7 +272,7 @@ pub(crate) fn recorded_exl3_owner_bytes(rows: &[serde_json::Value], family: &str
         + u64::from(geometry.topk) * 8).context("EXL3 owner I/O overflow")?;
     let mut bytes = cuteafd_core::OwnerBytes { scratch, io,
         pinned_staging: u64::from(extent.staging_rows) * u64::from(geometry.topk) * 8 };
-    if exl3_has_segments(geometry, width, compact) {
+    if exl3_has_segments(geometry, width, compact_world) {
         let waves = exl3_wave_bytes(geometry, width, extent).context("EXL3 merged-wave extent overflow")?;
         bytes.io += waves.0;
         bytes.pinned_staging += waves.1;
@@ -348,28 +349,22 @@ pub(crate) fn exl3_owner_bytes(family: &str, geometry: cuteafd_core::ExpertGeome
     Ok(bytes)
 }
 
-/// Mirror `package_exl3_aot.segment_export_options` for both recorded and
-/// derived owner sizes. Compact WS qualification is keyed by the stored H128
-/// pitch, shared by all ranks of the world, even when live expert widths vary.
-fn exl3_has_segments(geometry: cuteafd_core::ExpertGeometry, width: u32, compact: bool) -> bool {
-    if geometry.partial_replies() || geometry.fp32_combined_reply() || geometry.hidden % 512 != 0 {
-        return false;
-    }
-    if !compact { return true; }
-    let Some(family) = geometry.family() else { return false; };
-    let entry = cuteafd_core::tp_units::spark_package_entry(&format!("{family}:exl3"));
-    entry["compact_segment_widths"].as_array().is_some_and(|widths|
-        widths.iter().any(|value| value.as_u64() == Some(u64::from(width))))
+/// Mirror the packager for both recorded and derived owner sizes. A
+/// compact world shares one stored pitch even when live expert widths vary.
+fn exl3_has_segments(geometry: cuteafd_core::ExpertGeometry, width: u32, compact_world: Option<usize>) -> bool {
+    !geometry.partial_replies() && !geometry.fp32_combined_reply() && geometry.hidden % 512 == 0
+        && compact_world.is_none_or(|world|
+            cuteafd_core::spark_executions::Exl3SegmentGeometry::qualified_compact(geometry, world, width as usize))
 }
 
-pub(crate) fn exl3_segment_width(family: &str, geometry: cuteafd_core::ExpertGeometry, world: usize) -> Option<u32> {
-    let world = u32::try_from(world).ok()?;
+pub(crate) fn exl3_segment_width(geometry: cuteafd_core::ExpertGeometry, world: usize) -> Option<u32> {
+    let ranks = u32::try_from(world).ok()?;
     let blocks = geometry.intermediate / 128;
-    if family == "muse_spark" || world == 0 || world > blocks || geometry.intermediate % 128 != 0 {
+    if ranks == 0 || ranks > blocks || geometry.intermediate % 128 != 0 {
         return None;
     }
-    let width = blocks.div_ceil(world) * 128;
-    exl3_has_segments(geometry, width, blocks % world != 0).then_some(width)
+    let width = blocks.div_ceil(ranks) * 128;
+    exl3_has_segments(geometry, width, (blocks % ranks != 0).then_some(world)).then_some(width)
 }
 
 /// A prefill owner's merged EXL3 waves on a layout that ships a segments
@@ -440,7 +435,7 @@ pub(crate) fn ml4_owner_bytes(world: usize, extent: cuteafd_core::OwnerExtent)
     let wire_routes = u64::from(geometry.hidden) * 33 / 32 + u64::from(geometry.topk) * 8;
     let mut bytes = cuteafd_core::OwnerBytes { scratch: retained, io: u64::from(extent.capacity) * wire_routes,
         pinned_staging: u64::from(extent.staging_rows) * u64::from(geometry.topk) * 8 };
-    if let Some(width) = exl3_segment_width("mistral_large4", geometry, world) {
+    if let Some(width) = exl3_segment_width(geometry, world) {
         let waves = exl3_wave_bytes(geometry, width, extent).context("EXL3 merged-wave extent overflow")?;
         bytes.io += waves.0;
         bytes.pinned_staging += waves.1;
@@ -528,7 +523,7 @@ pub(crate) fn owner_bytes(input: &super::super::PlanInput, working: &SparkWorkin
     let coded = catalog.mxfp4_scale_codes();
     let segment_width = match backend {
         SparkBackend::Exl3(_) if working.selected_ranks().contains(&rank) =>
-            exl3_segment_width(family, geometry, world),
+            exl3_segment_width(geometry, world),
         _ => None,
     };
     let family = family.to_owned();
@@ -754,17 +749,17 @@ mod tests {
         let geometry = cuteafd_core::ExpertGeometry::INKLING2;
         for (width, expected) in [(256, 520_807_236), (384, 545_973_060), (512, 571_138_884),
             (640, 596_304_708), (768, 621_470_532), (1152, 696_968_004), (2304, 923_460_420)] {
-            let owner = recorded_exl3_owner_bytes(&rows, "inkling2", geometry, width, false, extent(4096,4096))?;
+            let owner = recorded_exl3_owner_bytes(&rows, "inkling2", geometry, width, None, extent(4096,4096))?;
             assert_eq!(owner.scratch, expected);
             assert_eq!(owner.io, 4096*(4608+144+64));
         }
-        for (width, expected) in [(384, 545_973_060), (512, 571_138_884), (640, 596_304_708)] {
-            assert_eq!(recorded_exl3_owner_bytes(&rows, "inkling2", geometry, width, true,
+        for (world, width, expected) in [(7, 384, 545_973_060), (5, 512, 571_138_884), (4, 640, 596_304_708)] {
+            assert_eq!(recorded_exl3_owner_bytes(&rows, "inkling2", geometry, width, Some(world),
                 extent(4096,4096))?.scratch, expected);
         }
-        assert!(recorded_exl3_owner_bytes(&rows, "inkling2", geometry, 256, true, extent(4096,4096)).is_err(),
+        assert!(recorded_exl3_owner_bytes(&rows, "inkling2", geometry, 256, Some(8), extent(4096,4096)).is_err(),
             "same width's noncompact export is not compact ABI evidence");
-        assert!(recorded_exl3_owner_bytes(&rows, "inkling2", geometry, 320, false, extent(4096,4096)).is_err());
+        assert!(recorded_exl3_owner_bytes(&rows, "inkling2", geometry, 320, None, extent(4096,4096)).is_err());
         Ok(())
     }
 
@@ -893,7 +888,7 @@ mod tests {
                 let buffered = ml4_owner_bytes(world, buffered_extent)?;
                 assert_eq!(buffered.scratch, owner.scratch, "retained arenas are not per wave");
                 let geometry = cuteafd_core::ExpertGeometry::MISTRAL_LARGE4;
-                let (wave_dev, wave_pin) = exl3_segment_width("mistral_large4", geometry, world)
+                let (wave_dev, wave_pin) = exl3_segment_width(geometry, world)
                     .map_or((0, 0), |w| exl3_wave_bytes(geometry, w, buffered_extent).unwrap());
                 assert_eq!(buffered.io, owner.io + wave_dev);
                 assert_eq!(buffered.pinned_staging, owner.pinned_staging + wave_pin);
@@ -1319,25 +1314,25 @@ mod tests {
             ("hy4_flash", ExpertGeometry::HY4_FLASH, 4, 5),
             ("hy4", ExpertGeometry::HY4, 4, 6),
         ] {
-            let width = exl3_segment_width(family, geometry, noncompact_world)
+            let width = exl3_segment_width(geometry, noncompact_world)
                 .with_context(|| format!("{family} TP{noncompact_world} should ship segments"))?;
             assert_eq!(width, geometry.intermediate / noncompact_world as u32);
             let compact_width = (geometry.intermediate / 128).div_ceil(compact_world as u32) * 128;
             let qualified = matches!(family, "glm5" | "hy4" | "inkling2" | "mistral_large4");
-            assert_eq!(exl3_segment_width(family, geometry, compact_world), qualified.then_some(compact_width),
+            assert_eq!(exl3_segment_width(geometry, compact_world), qualified.then_some(compact_width),
                 "{family} TP{compact_world} compact qualification");
             let (dev, pin) = exl3_wave_bytes(geometry, width, prefill).unwrap();
             assert!(dev > 0 && pin == 2752 * 16, "{family}: positive merged-wave charge");
             assert_eq!(exl3_wave_bytes(geometry, width, singleton), Some((0, 0)));
             assert_eq!(exl3_wave_bytes(geometry, width, decode), Some((0, 0)));
             if matches!(family, "inkling2" | "hy4_flash") {
-                let nc_single = recorded_exl3_owner_bytes(&rows, family, geometry, width, false, singleton)?;
-                let nc_waves = recorded_exl3_owner_bytes(&rows, family, geometry, width, false, prefill)?;
+                let nc_single = recorded_exl3_owner_bytes(&rows, family, geometry, width, None, singleton)?;
+                let nc_waves = recorded_exl3_owner_bytes(&rows, family, geometry, width, None, prefill)?;
                 assert_eq!(nc_waves.scratch, nc_single.scratch);
                 assert_eq!(nc_waves.io - nc_single.io, dev);
                 assert_eq!(nc_waves.pinned_staging - nc_single.pinned_staging, pin);
-                let c_single = recorded_exl3_owner_bytes(&rows, family, geometry, compact_width, true, singleton)?;
-                let c_waves = recorded_exl3_owner_bytes(&rows, family, geometry, compact_width, true, prefill)?;
+                let c_single = recorded_exl3_owner_bytes(&rows, family, geometry, compact_width, Some(compact_world), singleton)?;
+                let c_waves = recorded_exl3_owner_bytes(&rows, family, geometry, compact_width, Some(compact_world), prefill)?;
                 let (dev, pin) = if qualified { exl3_wave_bytes(geometry, compact_width, prefill).unwrap() }
                     else { (0, 0) };
                 assert_eq!(c_waves.scratch, c_single.scratch);
@@ -1345,11 +1340,18 @@ mod tests {
                 assert_eq!(c_waves.pinned_staging - c_single.pinned_staging, pin);
             }
         }
-        assert_eq!(exl3_segment_width("glm5", ExpertGeometry::GLM5, 3), None);
-        assert_eq!(exl3_segment_width("inkling2", ExpertGeometry::INKLING2, 5), None);
+        assert_eq!(exl3_segment_width(ExpertGeometry::GLM5, 3), None);
+        assert_eq!(exl3_segment_width(ExpertGeometry::INKLING2, 5), None);
+        for geometry in [ExpertGeometry::GLM5, ExpertGeometry::HY4] {
+            assert_eq!(exl3_segment_width(geometry, 7), None, "unmeasured TP7 shares TP6 pitch");
+            assert!(!exl3_has_segments(geometry, 512, Some(6)), "wrong pitch for TP6");
+        }
+        for world in 1..=8 {
+            assert_eq!(exl3_segment_width(ExpertGeometry::ERNIE55_FLASH, world), None, "FP32 reply");
+        }
         // Muse Spark uses PartialReplies and never loads m8192-segments.
-        assert_eq!(exl3_segment_width("muse_spark", ExpertGeometry::MUSE_SPARK, 4), None);
-        assert_eq!(exl3_segment_width("muse_spark", ExpertGeometry::MUSE_SPARK, 8), None);
+        assert_eq!(exl3_segment_width(ExpertGeometry::MUSE_SPARK, 4), None);
+        assert_eq!(exl3_segment_width(ExpertGeometry::MUSE_SPARK, 8), None);
         Ok(())
     }
 

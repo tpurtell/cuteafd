@@ -20,7 +20,7 @@ pub fn owner_bytes(world: usize, extent: OwnerExtent) -> Result<OwnerBytes> {
         io: u64::from(extent.capacity) * (3584 + 3584 / 32 + 16 * 8),
         pinned_staging: u64::from(extent.staging_rows) * 16 * 8,
     };
-    if let Some(width) = crate::plan::layout::spark_slots::exl3_segment_width("kimi_k3", geometry, world) {
+    if let Some(width) = crate::plan::layout::spark_slots::exl3_segment_width(geometry, world) {
         let waves = crate::plan::layout::spark_slots::exl3_wave_bytes(geometry, width, extent)
             .context("Kimi EXL3 merged-wave extent overflow")?;
         bytes.io += waves.0;
@@ -79,7 +79,7 @@ mod tests {
             + cuteafd_core::memory_layout::SPARK_WORKER_PROCESS_RESIDENT_BYTES + 4096);
         for world in [1, 2, 3, 4, 5, 7, 8] {
             let expected = super::super::spark_reserve_bytes(3, 1024)?
-                + crate::plan::layout::spark_slots::exl3_segment_width("kimi_k3", geometry, world)
+                + crate::plan::layout::spark_slots::exl3_segment_width(geometry, world)
                     .map_or(0, |w| {
                         let (dev, pin) = crate::plan::layout::spark_slots::exl3_wave_bytes(geometry, w, prefill).unwrap();
                         dev + 3 * pin

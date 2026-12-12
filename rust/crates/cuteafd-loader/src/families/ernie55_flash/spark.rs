@@ -45,7 +45,7 @@ pub(super) fn charge_worker(device: &mut cuteafd_core::memory_layout::DeviceLayo
     let width = *recipe.stored_widths.get(device.index as usize).context("ERNIE Spark rank outside recipe")?;
     let compact = recipe.rule == cuteafd_core::tp_units::UnitRule::Rotated;
     spark_slots::charge_owners(device, executions, |extent| spark_slots::recorded_exl3_owner_bytes(
-        spark_slots::exl3_census(), "ernie55_flash", geometry, width.try_into()?, compact, extent))
+        spark_slots::exl3_census(), "ernie55_flash", geometry, width.try_into()?, compact.then_some(ranks), extent))
 }
 
 #[cfg(test)]

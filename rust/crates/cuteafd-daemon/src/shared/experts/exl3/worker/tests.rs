@@ -396,10 +396,13 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     let directory = std::path::PathBuf::from(std::env::var("CUTEAFD_EXL3_LAYOUT")?);
     let world: usize = std::env::var("CUTEAFD_EXL3_WORLD")?.parse()?;
     let layer: usize = std::env::var("CUTEAFD_EXL3_LAYER")?.parse()?;
+    let rank: usize = std::env::var("CUTEAFD_EXL3_RANK").unwrap_or_else(|_| "0".into()).parse()?;
+    let unit: u32 = std::env::var("CUTEAFD_EXL3_UNIT").unwrap_or_else(|_| "2752".into()).parse()?;
+    ensure!(rank < world && matches!(unit, 2752 | 4096), "invalid wave test rank or unit");
     ensure!(Exl3Worker::segments_directory(&directory, Exl3Epilogue::Sum).is_some(),
         "layout {} ships no m8192-segments program", directory.display());
     let weights = Rc::new(vec![Exl3Weights::load(&library, &catalog,
-        ExpertLayer::BackboneExl3Tp { layer, rank: 0, world }, usize::MAX)?]);
+        ExpertLayer::BackboneExl3Tp { layer, rank, world }, usize::MAX)?]);
     // Expert timing on (as the expert-timing card profile runs it): a merged
     // wave records one span, published once, never from unrecorded events.
     let timing_dir = std::env::temp_dir().join(format!("exl3-wave-timing-{}", std::process::id()));
@@ -407,12 +410,17 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     std::env::set_var("CUTEAFD_EXPERT_TIMING", "1");
     std::env::set_var("CUTEAFD_PROFILE_DIR", &timing_dir);
     std::env::set_var("CUTEAFD_PROFILE_HOST", "oracle");
-    let unit = 2752usize;
     let extent = cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill,
-        capacity: unit as u32, compiled: 4096, staging_rows: unit as u32, buffered_units: 3 };
-    let mut worker = Exl3Worker::new(&library, weights, &directory, unit as u32, usize::MAX,
+        capacity: unit, compiled: unit, staging_rows: unit, buffered_units: 3 };
+    let mut worker = Exl3Worker::new(&library, weights, &directory, unit, usize::MAX,
         Exl3Exports::default(), Exl3Epilogue::Sum)?;
-    worker.defer(3, unit, cuteafd_core::ExecutionOwner::Prefill)?;
+    worker.defer(3, unit as usize, cuteafd_core::ExecutionOwner::Prefill)?;
+    if worker.weights[0].layout.unit_map.is_some() {
+        let program = worker.segments_directory.take();
+        let error = worker.prepare_waves(extent).expect_err("compact package without its admitted segment program");
+        ensure!(error.to_string().contains("disagrees with admission"), "{error}");
+        worker.segments_directory = program;
+    }
     worker.prepare_waves(extent)?;
     ensure!(worker.waves.is_some() && worker.segments.is_some(), "prefill owner did not prepare merged waves");
     worker.bind_layer(0)?;
@@ -420,7 +428,7 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     let (hidden, topk, experts) = (geometry.hidden as usize, geometry.topk as usize, geometry.experts as usize);
     let pitch = hidden + hidden / 32;
     let prefix = EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN;
-    let rows = [2752u32, 2752, 2487, 1900, 333];
+    let rows = [unit, unit, 2487, 1900, 333];
     let mut frames = Vec::new();
     let mut replies = Vec::new();
     for (index, &count) in rows.iter().enumerate() {
@@ -455,12 +463,12 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
         frames.push(frame);
         replies.push(HostAllocation::new(&library, prefix + count as usize * hidden * 2 + 64, crate::shared::memory::TEST)?);
     }
-    let mut exchange = HostExpertExchange::new(unit as u32)?;
+    let mut exchange = HostExpertExchange::new(unit)?;
     let mut run = |members: &[usize], worker: &mut Exl3Worker<'_>| -> Result<Vec<Vec<u8>>> {
         for &member in members {
             replies[member].bytes_mut().fill(0xa5);
             let view = ExpertProtocolV2RequestView::parse(frames[member].bytes())?;
-            let request = BackboneRequest::parse(frames[member].bytes(), unit as u32)?;
+            let request = BackboneRequest::parse(frames[member].bytes(), unit)?;
             let alias = library.cuda_host_buffer_device_alias(frames[member].buffer)?;
             let mapped = ProtocolV2RequestDevicePayload {
                 hidden_payload: CuteafdDeviceBuffer { ptr: view.hidden_payload().as_ptr().cast_mut().cast(),
@@ -495,7 +503,7 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     }
     ensure!(worker.waves.as_ref().unwrap().merged - merged_before == 6, "every pair must flush as one merged launch");
     drop(worker);
-    let samples = std::fs::read_to_string(timing_dir.join("expert-timing-oracle-rank0.jsonl"))?;
+    let samples = std::fs::read_to_string(timing_dir.join(format!("expert-timing-oracle-rank{rank}.jsonl")))?;
     let samples = samples.lines().map(serde_json::from_str::<serde_json::Value>).collect::<Result<Vec<_>, _>>()?;
     let published = samples.iter().map(|sample| sample["request_id"].as_u64().unwrap_or(u64::MAX)).collect::<Vec<_>>();
     ensure!(published == [700, 701, 702, 703, 704, 700, 701, 702, 703, 700, 704],

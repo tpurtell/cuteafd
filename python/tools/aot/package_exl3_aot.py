@@ -82,6 +82,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
     if runtime is not None and digest(runtime) != manifest['runtime']['sha256']:
         raise ValueError('EXL3 CuTe runtime mismatch')
     required = set()
+    required_segments = set()
     seen = set()
     for variant in manifest['variants']:
         directory = variant['directory']
@@ -157,11 +158,14 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                     or (ws and (meta.get('token_major_rotation', False)
                                 or meta.get('fused_input_rotation', False)))):
                 raise ValueError(f'EXL3 invalid compact geometry or execution contract: {directory}')
+            layout = directory.split('/')[0]
+            world = int(layout.split('-')[0][2:])
+            recipe = segment_export_options(geometry, 'spark', width, compact=True,
+                                            world=world, codebook=package_codebook)
+            if recipe:
+                required_segments.add(f'{layout}/m{SEGMENT_MAX_ROWS}-segments')
             if segments:
-                # Merged programs have their own measured recipe, independent of
-                # the nearest BF16 singleton capacity's tile and route block.
-                recipe = segment_export_options(geometry, 'spark', width, compact=True,
-                                                codebook=package_codebook)
+                # Independent of the nearest BF16 singleton's tile and block.
                 if (not recipe or not ws or meta.get('direct') is not False
                         or not meta.get('requires_route_preparation')
                         or meta.get('decode_schedule') is not None
@@ -249,6 +253,8 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                             ('v41_exl3_routes.json', 'libv41_exl3_routes.so'))
             if digest(package / directory / meta['route_preparation']['manifest']) != meta['route_preparation']['sha256']:
                 raise ValueError('EXL3 route manifest mismatch')
+    if missing := required_segments - seen:
+        raise ValueError(f'EXL3 package is missing compact segments: {sorted(missing)}')
     if not seen or not required.issubset(expected):
         raise ValueError('incomplete EXL3 package')
     # `requested_layouts` records what the build was asked to contain, so a partial
@@ -749,11 +755,9 @@ def compact_ws_tile(geometry: str, role: str, width: int, capacity: int) -> tupl
 # Warp-specialized tile (fc1_k, fc1_n, fc2_k, fc2_n) of widths that are odd
 # multiples of 128 and multiples of 192 (GLM 5.3 TP6 width 384).
 TILE_384 = (64, 192, 64, 256)
-# Compact widths are live at 256/384 H128 blocks, so FC1 keeps 128-wide N
-# tiles (a 192 tile straddles the live edge); FC2 widens over hidden size.
+# Compact singleton recipes use N128 or measured N192 cells. Merged
+# programs qualify N192 separately, including masked H128 tails.
 TILE_384_COMPACT = (64, 128, 64, 256)
-# The measured 192-wide compact FC1 tile: only the cells whose width is a
-# whole multiple of 192 and whose large capacities were measured with it.
 TILE_384_COMPACT_N192 = (64, 192, 64, 256)
 
 
@@ -1274,7 +1278,7 @@ SEGMENT_MAX_ROWS = 8192
 
 
 def segment_export_options(geometry: str, role: str, width: int, *, compact: bool = False,
-                           codebook: str = 'mcg') -> dict | None:
+                           world: int | None = None, codebook: str = 'mcg') -> dict | None:
     """One format-matched row-address program per shipping WS Spark layout."""
     check_codebook(geometry, codebook)
     if (codebook == 'fitq' or geometry not in GEOMETRIES or geometry in PARTIAL_REPLY_GEOMETRIES or geometry in FP32_REPLY_GEOMETRIES
@@ -1287,9 +1291,9 @@ def segment_export_options(geometry: str, role: str, width: int, *, compact: boo
                    tile=(64, 256 if width % 256 == 0 else 128, 64, 256))
     if compact:
         from spark_packages import package_entry
-        # The planner charges a segment arena for exactly these GB10 widths.
-        # N192 wins at 2x2752 and 2x4096, including the masked H128 tails.
-        if width not in package_entry(geometry, 'exl3').get('compact_segment_widths', ()):
+        # A shared pitch does not qualify a different TP rotation (TP6 vs TP7).
+        layouts = package_entry(geometry, 'exl3').get('compact_segment_layouts', {})
+        if layouts.get(str(world)) != width:
             return None
         options.update(compact_weights=True, ws_dynamic_tiles=True, tile=(64, 192, 64, 256))
     if codebook != 'mcg':
@@ -1441,7 +1445,8 @@ def build(args: argparse.Namespace) -> None:
                     pending.append((width, experts, capacity, topk, dtype, run_options,
                                     destinations, schedule, requested))
             segment_options = segment_export_options(
-                geometry, args.role, width, compact=compact, codebook=codebook)
+                geometry, args.role, width, compact=compact, codebook=codebook,
+                world=int(profile.split('-')[0][2:]) if compact else None)
             if segment_options is not None:
                 pending.append((width, experts, SEGMENT_MAX_ROWS, topk, 'bf16', segment_options,
                                 destinations, 'segments', None))

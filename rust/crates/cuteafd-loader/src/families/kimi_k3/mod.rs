@@ -57,7 +57,7 @@ pub fn spark_owner_bytes(extent: cuteafd_core::OwnerExtent) -> anyhow::Result<cu
 /// once on the prefill owner; compact worlds (TP7) stay singleton.
 pub fn spark_owner_bytes_for_world(world: usize, extent: cuteafd_core::OwnerExtent) -> anyhow::Result<cuteafd_core::OwnerBytes> {
     let geometry = cuteafd_core::ExpertGeometry::KIMI_K3;
-    let segment_width = crate::plan::layout::spark_slots::exl3_segment_width("kimi_k3", geometry, world);
+    let segment_width = crate::plan::layout::spark_slots::exl3_segment_width(geometry, world);
     crate::plan::layout::spark_slots::exl3_owner_bytes("kimi_k3", geometry, extent, segment_width)
 }
 

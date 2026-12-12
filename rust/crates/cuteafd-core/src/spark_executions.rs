@@ -186,6 +186,14 @@ pub const EXL3_SEGMENT_REGIONS: [&str; 12] = ["block_expert_ids", "packed_route_
     "fc2_scratch", "workspace"];
 
 impl Exl3SegmentGeometry {
+    /// The measured compact pairs are keyed by TP world and stored H128
+    /// pitch. Different rotations can share a pitch (GLM TP6 and TP7).
+    pub fn qualified_compact(geometry: crate::ExpertGeometry, world: usize, width: usize) -> bool {
+        let Some(family) = geometry.family() else { return false; };
+        let entry = crate::tp_units::spark_package_entry(&format!("{family}:exl3"));
+        entry["compact_segment_layouts"][world.to_string()].as_u64() == Some(width as u64)
+    }
+
     /// Private trellis table bound alongside the arena, as recorded in the SM121 exports.
     pub const LUT_BYTES: u64 = 4096;
 
