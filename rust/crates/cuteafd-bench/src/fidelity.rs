@@ -812,6 +812,8 @@ pub fn compare_paired(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootst
     let settings = |run: &Run| -> Result<serde_json::Value> {
         let mut value = comparison_settings(&run.settings, cross)?;
         if code { value.as_object_mut().unwrap().remove("build"); }
+        // The core-view keys themselves are PRECISION_SETTINGS, already dropped above;
+        // only the capacity they derive is dropped here, and only when they differ.
         if let Some(fixed) = value.get_mut("settings").and_then(|s| s.as_object_mut()).filter(|_| core_view_changed) {
             for name in CORE_VIEW_CAPACITY_SETTINGS { fixed.remove(*name); }
         }
@@ -1575,7 +1577,8 @@ mod tests {
             {"name": "kv-format", "value": "fp8", "source": "resolved"},
             {"name": "draft-kv-cache", "value": "fp8", "source": "default"},
             {"name": "attention-precision", "value": "bf16", "source": "default"},
-            {"name": "draft", "value": "dflash2", "source": "cli"}]});
+            {"name": "draft", "value": "dflash2", "source": "cli"},
+            {"name": "CUTEAFD_CORE_VIEW", "value": "original", "source": "env"}]});
         let set = |run: &mut Run, index: usize, value: serde_json::Value| run.settings["settings"][index]["value"] = value;
         // Another port (and the console link that embeds it) pairs with no other change.
         let mut a = b.clone();
@@ -1586,7 +1589,15 @@ mod tests {
         set(&mut a, 2, serde_json::json!("5598976"));
         set(&mut a, 3, serde_json::json!("k6-compact"));
         set(&mut a, 4, serde_json::json!("919ae148"));
+        set(&mut a, 9, serde_json::json!("k6-compact"));
         assert!(compare(&a, &b, 0.005, 0.005, 100, 1).unwrap().pass);
+        // Each core-view key alone is a core-view change that admits the derived pool.
+        for index in [3, 4, 9] {
+            let mut one = b.clone();
+            set(&mut one, 2, serde_json::json!("5598976"));
+            set(&mut one, index, a.settings["settings"][index]["value"].clone());
+            assert!(compare(&one, &b, 0.005, 0.005, 100, 1).unwrap().pass, "{index}");
+        }
         let (mut a_prefill, mut b_prefill) = (a.clone(), b.clone());
         for r in [&mut a_prefill, &mut b_prefill] {
             r.path_shape = "prefill-shaped".into();
