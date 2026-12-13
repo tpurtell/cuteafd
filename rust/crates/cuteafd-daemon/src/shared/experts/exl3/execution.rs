@@ -801,16 +801,18 @@ impl<'a> Exl3Workspace<'a> {
             format == Exl3InputFormat::Fp8K32, epilogue)?)?)
     }
 
-    /// Same-capacity class banks over one arena planned from `shared` (the
+    /// Class banks over one arena planned from one manifest per capacity (the
     /// banks' widest shared buffers): that scratch once, plus each bank's
     /// private storage.
-    pub(crate) fn plan_banks(shared: &serde_json::Value, banks: &[serde_json::Value], format: Exl3InputFormat,
+    pub(crate) fn plan_banks(shared: &[serde_json::Value], banks: &[serde_json::Value], format: Exl3InputFormat,
         epilogue: Exl3Epilogue) -> Result<usize> {
-        let scratch = |manifest: &serde_json::Value| -> Result<usize> {
-            Ok(Self::layout(std::slice::from_ref(manifest), epilogue)?.values().map(|(bytes, _)| bytes).sum())
+        let scratch = |manifests: &[serde_json::Value]| -> Result<usize> {
+            Self::layout(manifests, epilogue)?.values().try_fold(0usize, |total, (bytes, _)|
+                total.checked_add(*bytes).context("EXL3 shared bank workspace overflow"))
         };
         banks.iter().try_fold(scratch(shared)?, |total, bank| {
-            let private = Self::plan_manifests(std::slice::from_ref(bank), format, epilogue)?.checked_sub(scratch(bank)?)
+            let program = std::slice::from_ref(bank);
+            let private = Self::plan_manifests(program, format, epilogue)?.checked_sub(scratch(program)?)
                 .context("EXL3 bank plan is smaller than its shared arena")?;
             total.checked_add(private).context("EXL3 bank workspace overflow")
         })
@@ -2516,7 +2518,7 @@ mod tests {
         let banks = [bank("silu"), bank("silu_post_clamp")];
         let one = Exl3Workspace::plan_manifests(&banks[..1], Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
         assert_eq!(one, 4096 + 1280 + 32);
-        assert_eq!(Exl3Workspace::plan_banks(&banks[0], &banks, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?,
+        assert_eq!(Exl3Workspace::plan_banks(&banks[..1], &banks, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?,
             one + 32);
         Ok(())
     }

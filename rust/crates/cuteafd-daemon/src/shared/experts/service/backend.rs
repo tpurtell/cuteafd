@@ -945,9 +945,8 @@ pub(super) fn load_exl3<'a>(
     let ergo = catalog.routed_experts().geometry()?.family() == Some("ergo");
     let ergo_grouped = super::modules::is_ergo_spark_grouped(catalog, config.world)?;
     let workspace = if let super::modules::WarmModules::LingExl3(ling) = modules {
-        // Every owner runs the same fixed m80 banks; no capacity ladder or merged waves.
-        let device = Exl3Worker::plan_banks(&ling.banks, &ling.store, config.world)?.budget;
-        spark_execution_workspace(config, |_, _, staging_rows, _| {
+        spark_execution_workspace(config, |_, compiled, staging_rows, _| {
+            let device = Exl3Worker::plan_banks(&ling.banks, &ling.store, config.world, compiled)?.budget;
             let staging = (staging_rows as usize).checked_mul(cuteafd_core::expert_geometry().topk as usize * 8)
                 .context("EXL3 route staging overflow")?;
             Ok((device, 0, staging))

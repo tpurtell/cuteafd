@@ -25,7 +25,7 @@ pub(super) enum WarmModules<'a> {
 pub(super) struct LingModules<'a> {
     pub store: LingBankStore,
     pub banks: LingRankBanks,
-    pub modules: Vec<std::rc::Rc<Exl3Modules<'a>>>,
+    pub modules: super::super::exl3::worker::BankModules<'a>,
 }
 
 impl<'a> LingModules<'a> {
