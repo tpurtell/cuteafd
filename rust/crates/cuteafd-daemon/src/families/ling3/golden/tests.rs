@@ -69,6 +69,8 @@ fn rows_come_from_windows_long_enough_for_every_check() -> Result<()> {
     for (flags, reason) in [(&["--resume-at", "1000", "--prefix-cache-entries", "0"][..], "needs the prefix cache"),
         (&[], "needs --identity"), (&["--identity", "--max-sequences", "2"], "--max-sequences 2"),
         (&["--identity", "--decode-graphs", "false"], "graph decode"), (&["--identity", "--prompt-rows", "1800"], "windows of 1864"),
+        (&["--identity", "--prompt-rows", "18446744073709551615"], "--prompt-rows overflows"),
+        (&["--resume-at", "18446744073709551615"], "--resume-at overflows"),
         (&["--nll", "--window", "z"], "no window \"z\""), (&["--identity", "--baseline", "/missing.json"], "/missing.json")] {
         let error = format!("{:#}", selected(flags, windows()).err().with_context(|| format!("{flags:?} must refuse"))?);
         assert!(error.contains(reason), "{flags:?}: {error}");

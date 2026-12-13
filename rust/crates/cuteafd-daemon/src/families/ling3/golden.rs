@@ -105,9 +105,12 @@ fn cases(args: &GoldenArgs, resolved: &super::options::Resolved, prefix: &Prefix
     ensure!(resolved.concurrency >= slots, "these checks use {slots} sequence slots: --max-sequences {} is too few",
         resolved.concurrency);
     let decode = resolved.decode_rows;
-    let shapes = if args.identity { args.prompt_rows + decode } else { 0 };
+    let shapes = if args.identity { args.prompt_rows.checked_add(decode).context("--prompt-rows overflows")? } else { 0 };
     // A restore's continuation and its per-case token shift.
-    let resumed = args.resume_at.iter().max().map_or(0, |at| at + 2 * PAGE_ROWS + 2 * args.resume_at.len());
+    let resumed = match args.resume_at.iter().max() {
+        Some(at) => at.checked_add(2 * PAGE_ROWS + 2 * args.resume_at.len()).context("--resume-at overflows")?,
+        None => 0,
+    };
     let (rows, count) = (shapes.max(resumed), if args.identity { BATCH } else { 1 });
     ensure!(rows <= resolved.context, "the checks read {rows} rows, over the served context");
     let prompts = reference.windows.iter().filter(|w| w.tokens.len() >= rows).take(count)
@@ -257,11 +260,16 @@ impl Runner for Mounted<'_, '_, '_> {
         -> Result<(Placement, usize, Option<Vec<f32>>)> {
         let tier = self.tier;
         let (cache, family) = self.cache()?;
-        // Evicting the device copies waits for their host copies; the hit must then come from the host.
+        // `clear` evicts the device snapshots only, each once its host copy is complete: the hit
+        // must then come from the host.
         if tier == Tier::Host { cache.clear(family)?; }
         let retained = cache.admit(family, tokens, capacity, true,
             |pages| Placement { slot, pages, ..Default::default() })?;
-        let source = retained.source.context("the prefix cache had no match")?;
+        let source = retained.source.with_context(|| {
+            let stats = cache.stats();
+            format!("the prefix cache had no match ({} host copies skipped, {} dropped at eviction)",
+                stats.host_store_skips, stats.host_evict_uncached)
+        })?;
         ensure!(source.host == (tier == Tier::Host), "a {tier:?}-tier restore came from the other tier: {source:?}");
         ensure!(!source.partial && source.approximate_from.is_none(), "the restore was not exact: {source:?}");
         Ok((retained.placement, retained.resume, retained.after.and_then(|after| after.logits).map(|row| row.to_vec())))
