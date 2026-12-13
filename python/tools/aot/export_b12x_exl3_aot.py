@@ -26,7 +26,7 @@ FITQ_T2P5 = 25
 # #751 research builds: FITQ K2/K3 tiers decode the experimental code of this value function
 # (2 = Q2, 3 = Q3; SparkInfer width key 10vK) instead of SyAv t2/t3, on the cooperative kernel only.
 # Keep it equal to FITQ_VALUE_FUNCTION in exl3_storage.rs.
-FITQ_VALUE_FUNCTION = 2
+FITQ_VALUE_FUNCTION = 3
 FITQ_SYAV_T2P5_BITS = [FITQ_T2P5, 3]
 
 
