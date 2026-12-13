@@ -73,6 +73,7 @@ pub struct Settings {
     /// Device-resident retained marks.
     pub marks: u64,
     pub decode_rows: u64,
+    pub device_sampling: bool,
     pub prefill: p::PrefillShape,
     pub record: cuteafd_core::MlaKvLayout,
     pub state: KdaState,
@@ -213,7 +214,7 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
     }
     components.extend(p::serving::SelectorOwners { location: Location::coordinator(head as u8),
         capacity: usize::try_from(s.decode_rows).map_err(|_| Refusal::Overflow("ling3 selector"))?,
-        vocab: cfg.vocab, device_sampling: true }
+        vocab: cfg.vocab, device_sampling: s.device_sampling }
         .allocations("selector", p::serving::ServingOwners::LIFETIME)?.into_iter()
         .map(|owner| { let bytes = owner.bytes; Component::allocation(owner, ByteCurve::fixed(bytes, maximum), false, maximum) }));
     if let Some((quota, chunk)) = s.host_prefix {

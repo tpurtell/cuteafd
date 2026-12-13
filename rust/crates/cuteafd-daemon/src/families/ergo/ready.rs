@@ -18,13 +18,7 @@ pub(crate) fn publish_inputs(
     policies: &[Resolved],
     graphs: bool,
 ) -> Result<()> {
-    use sha2::{Digest, Sha256};
-    let hash = |path: &Path| -> Result<String> {
-        let mut file = std::fs::File::open(path)?;
-        let mut hash = Sha256::new();
-        std::io::copy(&mut file, &mut hash)?;
-        Ok(format!("{:x}", hash.finalize()))
-    };
+    use crate::shared::memory_report::ready::hash_file as hash;
     ensure!(
         !inventory.gpus.is_empty() && inventory.gpus.len() == policies.len(),
         "Ergo readiness provenance lacks preweight inventory"
@@ -90,152 +84,12 @@ pub(crate) fn console_layout(
     Ok(layout)
 }
 
-fn selector_receipt_key(id: &str) -> Result<String> {
-    use anyhow::Context;
-    if let Some(key) = id.strip_prefix("selector.sampler.") {
-        return Ok(format!(
-            "selector.next.sampler.{}",
-            cuteafd_core::target_sampler_receipt_key(key)
-                .with_context(|| format!("unknown Ergo target sampler owner {key}"))?
-        ));
-    }
-    let leaf = id
-        .strip_prefix("selector.")
-        .context("Ergo planned selector owner prefix")?;
-    ensure!(
-        matches!(leaf, "output" | "landing"),
-        "Ergo unclassified selector owner {id}"
-    );
-    Ok(format!("selector.next.{leaf}"))
-}
-
-/// Reconcile the shared selector after every lazy owner is reserved, before
-/// publishing readiness. It must be allocated on the true vocabulary rank.
-pub(crate) fn selector_ready(
-    selector: &mut crate::shared::token_io::TokenSelector<'_>,
-    physical: &[i32],
-    planned: &[cuteafd_loader::placement::planner::Allocation],
-) -> Result<()> {
-    use crate::shared::memory::receipts::Inventory;
-    use anyhow::Context;
-    use cuteafd_loader::placement::planner::{
-        CoordinatorDevices, Location, serving::ServingOwners,
-    };
-    ensure!(
-        !planned.is_empty(),
-        "Ergo selector missing from allocating plan"
-    );
-    selector.reserve_sampler()?;
-    let mut inventory = Inventory::new(
-        CoordinatorDevices::new(physical)?,
-        "selector",
-        ServingOwners::LIFETIME,
-        cuteafd_core::memory_layout::Category::Workspace,
-        "Ergo selector",
-    );
-    selector.allocation_receipts(&mut inventory, "next")?;
-    let mut actual = std::collections::BTreeMap::new();
-    for receipt in inventory
-        .receipts
-        .iter()
-        .filter(|r| r.allocation.location != Location::HOST)
-    {
-        ensure!(
-            actual
-                .insert(receipt.allocation.id.as_str(), receipt)
-                .is_none(),
-            "duplicate Ergo selector receipt {}",
-            receipt.allocation.id
-        );
-    }
-    for owner in planned
-        .iter()
-        .filter(|owner| owner.location != Location::HOST)
-    {
-        let id = selector_receipt_key(&owner.id)?;
-        let r = actual
-            .remove(id.as_str())
-            .with_context(|| format!("missing Ergo selector owner {id}"))?;
-        ensure!(
-            r.address != 0
-                && r.allocation.location == owner.location
-                && r.allocation.bytes == owner.bytes
-                && r.allocation.lifetime == owner.lifetime,
-            "Ergo selector physical owner differs for {id}"
-        );
-    }
-    ensure!(actual.is_empty(), "unexpected Ergo selector owners");
-    Ok(())
-}
-
-fn check_sample_bounds(
-    plan: &cuteafd_loader::placement::planner::ResolvedPlan,
-    rank: usize,
-    device: i32,
-    observed: u64,
-    tracked: u64,
-) -> Result<()> {
-    use cuteafd_loader::placement::planner::{Phase, reconcile_usage};
-    let budget = format!("rtx{rank}");
-    reconcile_usage(plan, &budget, Phase::Ready, observed)?;
-    let charge = plan
-        .phases
-        .iter()
-        .find(|p| p.budget == budget && p.phase == Phase::Ready)
-        .ok_or_else(|| anyhow::anyhow!("Ergo allocating Ready phase missing"))?;
-    let bound = charge
-        .owned
-        .checked_add(charge.opaque)
-        .ok_or_else(|| anyhow::anyhow!("Ergo Ready bound overflow"))?;
-    ensure!(
-        tracked <= bound,
-        "Ergo Ready device ledger tracked {tracked} B exceeds allocating bound {bound} B on {budget} (gpu {device})"
-    );
-    tracing::info!(
-        rank,
-        device,
-        observed,
-        owned = charge.owned,
-        opaque = charge.opaque,
-        tracked,
-        "Ergo measured Ready usage bounded by allocating fit"
-    );
-    Ok(())
-}
-
-/// A real post-load CUDA sample bounds actual occupied bytes and tracked device
-/// allocations against the same sampled-baseline allocating fit before
-/// signaling readiness, failing closed on any capacity overrun. The allocation
-/// ledger also retains every named owner (and shared Ready/First reports emit
-/// diagnostic reconciliation provenance). Not a GPU numerical or latency check.
-pub(crate) fn check_usage(
-    library: &cuteafd_ffi::NativeLibrary,
-    physical: &[i32],
-    plan: &cuteafd_loader::placement::planner::ResolvedPlan,
-) -> Result<()> {
-    use crate::shared::inventory::InventoryPhase;
-    use cuteafd_ffi::memory_ledger::{self, Space};
-    let measured =
-        RuntimeInventory::measure(library, physical, InventoryPhase::PostLoad, |_| Ok(()))?;
-    let ledger = memory_ledger::snapshot();
-    for (rank, gpu) in measured.gpus.iter().enumerate() {
-        let observed = gpu
-            .total_bytes
-            .checked_sub(gpu.free_bytes)
-            .ok_or_else(|| anyhow::anyhow!("invalid Ergo Ready physical sample"))?;
-        let tracked = u64::try_from(ledger.total(Space::Device, gpu.device))?;
-        check_sample_bounds(plan, rank, gpu.device, observed, tracked)?;
-    }
-    Ok(())
-}
+pub(crate) use crate::shared::memory_report::ready::{check_usage, selector_ready};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::placement::planner::{
-        Location,
-        serving::{SelectorOwners, ServingOwners},
-    };
+    use crate::shared::memory_report::ready::check_sample_bounds;
     #[test]
     fn publication_uses_allocating_plan_before_weights_and_retains_shared_sampling() {
         let serve = include_str!("serve.rs");
@@ -397,36 +251,6 @@ mod tests {
         assert_eq!(json["extra"]["kv_heads_per_rank"], 4);
         assert!(json["speculator"].is_null());
         assert_eq!(layout.steps[0].rows[0].0, "round.cycle");
-        Ok(())
-    }
-
-    #[test]
-    fn selector_keys_follow_generic_allocating_recipe_not_family_private_prefix() -> Result<()> {
-        for (rank, rows) in [(0, 16), (1, 64)] {
-            let owners = SelectorOwners {
-                location: Location::coordinator(rank),
-                capacity: rows,
-                vocab: 262144,
-                device_sampling: true,
-            }
-            .allocations("selector", ServingOwners::LIFETIME)?;
-            let keys = owners
-                .iter()
-                .map(|owner| selector_receipt_key(&owner.id))
-                .collect::<Result<std::collections::BTreeSet<_>>>()?;
-            assert_eq!(keys.len(), owners.len());
-            assert!(
-                keys.contains("selector.next.output") && keys.contains("selector.next.landing")
-            );
-            assert!(
-                keys.iter()
-                    .filter(|s| s.starts_with("selector.next.sampler."))
-                    .count()
-                    > 1
-            );
-            assert!(owners.iter().all(|o| o.lifetime == ServingOwners::LIFETIME));
-            assert!(selector_receipt_key("selector.next.output").is_err());
-        }
         Ok(())
     }
 }

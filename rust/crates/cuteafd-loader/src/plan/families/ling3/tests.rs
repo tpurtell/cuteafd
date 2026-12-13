@@ -210,6 +210,7 @@ fn tiny_layouts_fit_rankwise_and_stay_sizing_only() {
 
 fn settings(cfg: &Ling3Config, slots: u64, marks: u64, decode_rows: u64, record: cuteafd_core::MlaKvLayout) -> recipe::Settings {
     recipe::Settings { context: p::Context::resolve(cfg.max_position, None), pool: None, target: None, slots, marks,
+        device_sampling: true,
         decode_rows, prefill: p::PrefillShape { rows: 1024, waves: 2 }, record, state: KdaState::F32,
         onboard: p::Pin::Auto, mtp: true, vision: false, graphs: true, host_prefix: None,
         replies: Default::default(), weight_limit: None, peer_diagnostics: false }
@@ -788,4 +789,29 @@ fn tiny_ling_catalog_does_not_authorize_official_packages() {
         LingHome { world: 2, layers: &layers }).unwrap_err();
     assert!(error.to_string().contains("Ling packages require"), "{error:#}");
     assert!(crate::plan::experts::spark_serving_recipe("ling3:fp8", 512, 2).is_err());
+}
+
+#[test]
+fn serving_breakdown_names_all_owners_and_reserves_only_the_selected_sampler() {
+    use cuteafd_core::memory_policy::DeviceKind;
+    let mut s = settings(&cfg(), 16, 0, 64, cuteafd_core::MlaKvLayout::Fp8);
+    s.mtp = false;
+    for device_sampling in [true, false] {
+        s.device_sampling = device_sampling;
+        let plan = solve(1, 4, &s, 110 * GIB).unwrap();
+        for budget in &plan.budgets {
+            let location = budget.locations[0];
+            let kind = match location.device {
+                p::Device::Coordinator(_) => DeviceKind::Gpu,
+                p::Device::Spark(_) => DeviceKind::Spark,
+                p::Device::Host => continue,
+            };
+            let items = plan.items_at(location, p::Phase::Growth).unwrap();
+            let owners = crate::placement::reserve::breakdown(&budget.id, kind, budget.physical_bytes, budget.headroom, &items);
+            assert_eq!(owners.other_bytes, 0, "{}", budget.id);
+        }
+        assert_eq!(owner(&plan, "selector.output"), 64 * 12);
+        assert_eq!(owner(&plan, "selector.landing"), 64 * 12);
+        assert_eq!(plan.facts.allocations.iter().any(|a| a.id.starts_with("selector.sampler.")), device_sampling);
+    }
 }

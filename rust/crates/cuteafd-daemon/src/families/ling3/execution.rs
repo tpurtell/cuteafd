@@ -341,6 +341,7 @@ pub(crate) struct LingExecution<'a> {
     /// Declared first: executables are destroyed before the operands they captured.
     graphs: Option<JoinedGraphs<'a>>,
     core: Core<'a>,
+    selector_owners: Vec<cuteafd_loader::placement::planner::Allocation>,
     experts: RoutedExperts<'a>,
     /// The native NextN drafter, when mounted.
     mtp: Option<LingMtp<'a>>,
@@ -358,7 +359,8 @@ fn ffn_route(cfg: &Ling3Config, experts: &RoutedExperts<'_>, layer: usize) -> Ff
 }
 
 impl<'a> LingExecution<'a> {
-    pub(crate) fn new(cfg: &Ling3Config, resolved: &Resolved, mounts: Vec<Mount<'a>>, experts: RoutedExperts<'a>)
+    pub(crate) fn new(cfg: &Ling3Config, resolved: &Resolved, mounts: Vec<Mount<'a>>, experts: RoutedExperts<'a>,
+        selector_owners: Vec<cuteafd_loader::placement::planner::Allocation>)
         -> Result<Self> {
         check_launch(resolved)?;
         let count = mounts.len();
@@ -453,7 +455,7 @@ impl<'a> LingExecution<'a> {
         let logits = Allocation::new(device, decode_rows * cfg.vocab * 4, Tag::workspace("ling3.head.logits"))?;
         let core = Core { cfg: cfg.clone(), resolved: resolved.clone(), library, ranks, peer, plan, head,
             _head_workspace: head_workspace, logits };
-        Ok(Self { graphs, core, experts, mtp: None, unit_rows: vec![None; waves], verified: None, graph_active: false,
+        Ok(Self { graphs, core, selector_owners, experts, mtp: None, unit_rows: vec![None; waves], verified: None, graph_active: false,
             terminal: Terminal::Live })
     }
 
@@ -762,8 +764,7 @@ impl<'a> Execution<'a> for LingExecution<'a> {
     }
 
     fn selector_ready(&mut self, selector: &mut TokenSelector<'a>) -> Result<()> {
-        // Placement receipt reconciliation joins the serve startup.
-        selector.reserve_sampler()
+        super::ready::selector_ready(selector, &self.core.resolved.devices, &self.selector_owners)
     }
 
     fn route(&self, layer: usize) -> FfnRoute {

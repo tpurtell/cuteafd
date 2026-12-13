@@ -130,6 +130,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
         _ => p::Pin::Auto,
     };
     let settings = recipe::Settings {
+        device_sampling: true,
         context: p::Context::resolve(context, (opts.context_tokens > 0).then_some(context)),
         pool: opts.pool_tokens, target: opts.target_pool_tokens, slots, marks, decode_rows, prefill: shape,
         record: opts.mla_kv, state, onboard, mtp, vision: report.vision != crate::plan::MediaMode::Off,

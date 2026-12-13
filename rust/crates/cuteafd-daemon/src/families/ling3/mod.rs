@@ -25,6 +25,7 @@ pub(crate) mod options;
 pub(crate) mod plan;
 pub(crate) mod prefix;
 pub(crate) mod programs;
+mod ready;
 pub(crate) mod rope;
 pub(crate) mod scheduler;
 pub(crate) mod serve;

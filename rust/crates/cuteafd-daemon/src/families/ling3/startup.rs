@@ -112,6 +112,7 @@ fn settings(args: &ServeArgs, resolved: &Resolved, prefix: PrefixOwners) -> reci
     let context = resolved.context as u64;
     let pinned = args.engine.max_context.is_some_and(|tokens| tokens > 0);
     recipe::Settings {
+        device_sampling: args.token_select == crate::shared::token_io::SelectPlacement::Device,
         context: p::Context::resolve(context, pinned.then_some(context)),
         pool: args.pool_tokens, target: None, slots: resolved.concurrency as u64, marks: prefix.marks,
         decode_rows: resolved.decode_rows as u64,
@@ -219,7 +220,6 @@ pub(super) fn serve(request: Request<'_>, initialized: impl FnOnce(usize) -> Res
     ensure!(spark_bytes.len() == peers.len(), "Ling Spark budgets cover {} of {} ranks", spark_bytes.len(), peers.len());
     let (solved, placed) = place(cfg, checkpoint, &settings, peers.len(),
         budgets(&inventory.gpus[0], &spark_bytes, host, prefix.host_cache_headroom_bytes))?;
-    placement::reserve::log_plan(&solved, "ling3");
     resolved.context = usize::try_from(solved.served_context())?;
     cuteafd_bench::context::ResolvedSettings::placement(&placed)
         .value("max-context-tokens", resolved.context)
@@ -229,6 +229,11 @@ pub(super) fn serve(request: Request<'_>, initialized: impl FnOnce(usize) -> Res
     let unit_rows = u32::try_from(resolved.prefill.unit_rows)?;
     let config = TcpTransportConfig::default();
     let (model, working) = spark_request(cfg, geometry, &resolved, peers.len(), config.max_frame_bytes)?;
+    let reserve = if resolved.decode_graphs {
+        graph_reserve::current_envelope_bytes(0, recipe::PROVISIONAL_GRAPHS[0])?
+    } else { graph_reserve::disabled(0) };
+    let quota = settings.host_prefix.map_or(0, |(quota, _)| quota);
+    super::ready::publish_inputs(args, library.loaded_path(), &inventory, &solved, &resolved, &working, quota, reserve)?;
     let pending = SparkAdmission::plan_view(view, geometry, Some(catalog), &working, peers.len(), model, None)?
         .start(peers)?;
     let weights = load_while_admitting(Some(pending), || RankWeights::load(device, checkpoint, cfg, 0, 1))?;
@@ -250,21 +255,21 @@ pub(super) fn serve(request: Request<'_>, initialized: impl FnOnce(usize) -> Res
     device.run(|| link.bootstrap(&shape))?;
     let spark = SparkExperts::new(link, SparkIngress::Bf16, PLACEMENT_VERSION, cfg.hidden, cfg.topk, cfg.experts)?;
 
-    let reserve = if resolved.decode_graphs {
-        graph_reserve::current_envelope_bytes(0, recipe::PROVISIONAL_GRAPHS[0])?
-    } else { graph_reserve::disabled(0) };
     let mount = Mount { programs: &programs, weights, kda: Rc::clone(&kda), mla: Rc::clone(&mla),
         stream: Rc::clone(&stream), graph_reserve: reserve };
+    let selector_owners = solved.facts.allocations.iter().filter(|a| a.id.starts_with("selector.")).cloned().collect();
     let execution = device.run(|| LingExecution::new(cfg, &resolved, vec![mount],
-        RoutedExperts { rtx: None, spark: Some(spark) }))?;
+        RoutedExperts { rtx: None, spark: Some(spark) }, selector_owners))?;
     let owners = scheduler::Owners { kda: vec![kda], mla: vec![mla],
         readers: vec![vec![Reader { device: device.id, stream: stream.raw }]], mtp: None };
-    let quota = settings.host_prefix.map_or(0, |(quota, _)| quota);
     let adapter = scheduler::Adapter::new(cfg, owners, execution, scheduler::Shape::new(&resolved, quota)?)?;
     crate::shared::memory_report::release_load_staging(&library)?;
     library.cuda_set_device(device.id)?;
     scheduler::schedule(&adapter, &args.snapshot, receive, stats, resolved.concurrency, eos, &prefix, args.decode_share,
-        args.loop_abort.config(), args.token_select, || initialized(resolved.context))
+        args.loop_abort.config(), args.token_select, || {
+            super::ready::check_usage(&library, &physical, &solved)?;
+            initialized(resolved.context)
+        })
 }
 
 #[cfg(test)]
