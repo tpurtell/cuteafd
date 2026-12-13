@@ -19,14 +19,14 @@ fn working_set(rank: usize, ranks: usize) -> Option<u64> {
 pub const BUCKETS_QUALIFIED: bool = true;
 
 /// Zero-waste bucketed sections (#650) key the shared rung instead of the exact row count.
-/// EXL3 K4 MC original, 1 RTX + 4 Sparks, dSpark, i8/i8 KV, C16, 64 decode rows (#650): the
-/// charged arena settled at 138 MiB from the first window to the last of a C1/C8/C16 sweep
-/// with 0 captures, misses, evictions and donor rekeys, where the exact-row arm sat at its
-/// 376 MiB cap and rekeyed donors in every window. 2 RTX has no bucketed census and charges
-/// the exact-row table (an upper bound).
+/// EXL3 K4 MC original, 1 RTX + 4 Sparks, dSpark, i8/i8 KV, C16, 64 decode rows: the 16-case
+/// C16 lossless set with drafts on and off charged 152 MiB (23 of the 29 section, mode and
+/// rung sets C16 can reach, at most 7.4 MiB each). All 29 are bounded by 213 MiB, inside the
+/// 248 MiB this resolves to. C64 adds 6 decode sets (257 MiB), where the bank may evict. 2 RTX
+/// has no bucketed census and charges the exact-row table (an upper bound).
 fn bucketed_working_set(rank: usize, ranks: usize) -> Option<u64> {
     match (ranks, rank) {
-        (1, 0) => Some(138 * MIB),
+        (1, 0) => Some(152 * MIB),
         _ => None,
     }
 }
@@ -86,8 +86,10 @@ mod tests {
     #[test]
     fn bucketed_census_charges_where_measured_and_exact_rows_elsewhere() {
         let bucketed = resolve(0, 1, true, true, None, None, None).unwrap();
-        assert_eq!(bucketed.base_bytes, 138 * MIB);
-        assert_eq!(bucketed.bytes, (138 + 96) * MIB);
+        assert_eq!(bucketed.base_bytes, 152 * MIB);
+        assert_eq!(bucketed.bytes, (152 + 96) * MIB);
+        // Every set C16 can reach: 7 route rungs, and 4 decode + 7 verify rungs of both other sections.
+        assert!(bucketed.bytes > (7 + 2 * (4 + 7)) * 48 * 160_215);
         assert!(bucketed.bytes < resolve(0, 1, true, false, None, None, None).unwrap().bytes);
         for rank in 0..2 {
             assert_eq!(resolve(rank, 2, true, true, None, None, None).unwrap(),
