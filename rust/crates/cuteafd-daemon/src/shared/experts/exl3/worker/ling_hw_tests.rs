@@ -15,7 +15,7 @@ const STRIPE: usize = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY;
 
 #[test]
 #[ignore = "requires an SM121 Spark, CUTEAFD_NATIVE_LIB, CUTEAFD_LING_K4_SNAPSHOT (Ling-3.2-flash-EXL3-K4), \
-    CUTEAFD_LING_PROGRAMS (PROGRAMS.json beside ling3/spark/kit.json), CUTEAFD_LING_ORACLE \
+    CUTEAFD_LING_PROGRAMS (PROGRAMS.json with ling3_spark banks), CUTEAFD_LING_ORACLE \
     (scripts/dev/ling505_owner_oracle.py), CUTEAFD_LING_WORLD and CUTEAFD_LING_RANK; CUTEAFD_LING_REPORT collects JSON"]
 fn ling_exl3_bank_worker_real_layers_match_oracle_and_are_batch_invariant() -> Result<()> {
     let snapshot = ling_hw::env_path("CUTEAFD_LING_K4_SNAPSHOT")?;

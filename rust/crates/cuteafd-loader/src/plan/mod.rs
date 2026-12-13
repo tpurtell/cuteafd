@@ -1910,6 +1910,7 @@ fn place(report: &mut PlanReport, options: &PlanOptions, spec: &ModelSpec, model
             let i = intermediate?;
             let recipe = match experts::spark_package_recipe(&contract.package, i, ranks) {
                 Ok(experts::SparkPackageRecipe::FixedWidth(recipe)) => recipe,
+                Ok(experts::SparkPackageRecipe::LingBanks { widest }) => return Some(widest as f64 / i as f64),
                 Ok(experts::SparkPackageRecipe::UnitLookup(recipe)) => return Some(recipe.widest_share()),
                 Err(_) => return experts::stored_slice(i, contract.block, ranks)
                     .map(|slice| slice as f64 / i as f64),

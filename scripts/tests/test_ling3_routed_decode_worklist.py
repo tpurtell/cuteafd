@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from test_compare_sm_exports import compare_sm, cuda_elf
-from test_ling3_decode_package import ROOT, ling, manifest
+from test_ling3_decode_package import ROOT, _script, ling, manifest
 
 
 PIN = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text())
@@ -333,3 +333,53 @@ def test_publish_kit_refuses_missing_unlisted_or_substituted_inputs(tmp_path, ca
     with pytest.raises(ValueError):
         ling.publish_kit("spark", root, listed)
     assert not (root / "spark").exists() or not any((root / "spark").iterdir())
+
+def test_spark_union_installs_and_verifies_all_class_receipts(tmp_path, monkeypatch):
+    spark = _script("scripts/build/package-ling3-spark.py", "_ling_spark_union")
+    worlds = [2, 3, 4, 6]
+    path = tmp_path / "PROGRAMS.json"
+    original = dict(schema=1, capability=[12, 1], sparkinfer_revision=REV, programs=[dict(name="existing")])
+    write_json(path, original)
+
+    def build(identity, work, root, links, revision, tree):
+        assert (revision, tree) == (REV, TREE)
+        payload, images = capture_fixture(work, identity, small_prefix=True)
+        plan = ling.prepare_link(payload, root, links)
+        install_linked(plan, images)
+        ling.seal_link_receipt(payload, root, links, plan)
+
+    monkeypatch.setattr(spark, "build_bank", build)
+    monkeypatch.setattr(spark, "link_args", lambda _: LINK_ARGS)
+    spark.package(path, worlds, tmp_path)
+    union = json.loads(path.read_text())
+    kit = spark.verify(path, worlds)
+    assert union == dict(original, ling3_spark=kit)
+    assert not (tmp_path / "ling3/spark/kit.json").exists()
+    assert len(kit["banks"]) == 14
+    for world, widths in {2: [640], 3: [384, 512], 4: [256, 384], 6: [128, 256]}.items():
+        for width in widths:
+            for cls in ling.CLASSES:
+                key = dict(role="spark", format="exl3-k45-mul1", world=world, width=width, activation_class=cls)
+                bank, = [b for b in kit["banks"] if b["key"] == key]
+                identity = ling.LingDecodeIdentity(**key)
+                assert bank["native_words"] == identity.native_words()
+                assert bank["identity"] == identity.identity()
+                assert bank["directory"] == identity.artifact_directory
+    subprocess.run([sys.executable, str(ROOT / "scripts/build/package-ling3-spark.py"),
+                    "--verify", "--manifest", str(path), "--worlds", "2,3,4,6"], check=True)
+    scopes = _script("scripts/lib/wip_aot_scopes.py", "_ling_wip_scopes")
+    monkeypatch.setenv("CUTEAFD_WIP_LING3_SPARK_WORLDS", "2,3,4,6")
+    write_json(path, dict(union, programs=[]))
+    scopes.check_programs("ling3", path, role="spark")
+    with pytest.raises(ValueError, match="inventory mismatch"):
+        spark.verify(path, [2, 3, 4])
+    union["ling3_spark"]["banks"].pop()
+    write_json(path, union)
+    with pytest.raises(ValueError, match="cannot seal Ling Spark slot"):
+        scopes.check_programs("ling3", path, role="spark")
+    with pytest.raises(ValueError, match="does not match"):
+        spark.verify(path, worlds)
+    write_json(path, dict(original, ling3_spark=kit))
+    (tmp_path / "ling3" / kit["banks"][0]["directory"] / "trellis_lut.bin").write_bytes(b"altered")
+    with pytest.raises(ValueError, match="differ from"):
+        spark.verify(path, worlds)

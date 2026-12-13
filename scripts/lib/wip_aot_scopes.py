@@ -710,6 +710,7 @@ def family_scopes(cards, config_reader):
     # coordinator scopes, and a Spark card's TP count is keyed to its own family
     # (FAMILY=COUNT, read by native/cmake/shared/{exl3,fp8_moe}.cmake), so one
     # card's geometry is never exported at another card's TP.
+    ling_worlds = set()
     scopes, spark_scopes, roles, counts, env = set(), set(), set(), set(), {}
     for card in cards:
         family = card.get('family')
@@ -725,15 +726,11 @@ def family_scopes(cards, config_reader):
                 raise ValueError('LFM3 is RTX-only and has no Spark layout')
             env['CUTEAFD_WIP_LFM3_AOT'] = 'ON'
         if family == 'ling3':
-            # The coordinator's programs, and on the Sparks the routed class banks of this
-            # world (share/ling3/spark/kit.json), not a generic expert family package.
             env['CUTEAFD_WIP_LING3_AOT'] = 'ON'
+            if not 0 <= count <= 8:
+                raise ValueError(f'invalid Ling Spark TP {count}')
             if count:
-                # One slot holds one kit, whose banks are cut for one rank count.
-                world = env.setdefault('CUTEAFD_WIP_LING3_SPARK_WORLD', str(count))
-                if world != str(count):
-                    raise ValueError(f'one WIP slot packages Ling class banks for one Spark count, not {world} and {count}; '
-                                     'build a slot per count')
+                ling_worlds.add(count)
         scopes_before = set(scopes)
         scopes = set()
         if family == 'deepseek_v41':
@@ -946,6 +943,8 @@ def family_scopes(cards, config_reader):
         card_scopes, scopes = scopes, scopes_before | scopes
         if count:
             spark_scopes |= {scope for scope in card_scopes if not scope.startswith(('glmfdense:', 'inkling2_mini:'))}
+    if ling_worlds:
+        env['CUTEAFD_WIP_LING3_SPARK_WORLDS'] = ','.join(map(str, sorted(ling_worlds)))
     env.update(CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES=';'.join(sorted(scopes)),
                CUTEAFD_WIP_GENERIC_SPARK_COUNTS=';'.join(sorted(counts)),
                CUTEAFD_WIP_EXPERT_FAMILIES=';'.join(sorted(spark_scopes)),
@@ -1346,6 +1345,20 @@ def check_programs(family, path, role='coordinator', *,
     except (OSError, ValueError, AttributeError):
         programs = None
     slot_label = 'Spark expert' if role in ('spark', 'expert', 'spark-expert') else 'coordinator'
+    if family == 'ling3' and slot_label == 'Spark expert':
+        # A Ling-only Spark union can have an empty native program table.
+        if not isinstance(programs, list):
+            raise ValueError(f'cannot seal Ling Spark slot: invalid manifest {path}')
+        try:
+            worlds = os.environ.get('CUTEAFD_WIP_LING3_SPARK_WORLDS')
+            if not worlds:
+                worlds = ','.join(sorted({str(b['key']['world']) for b in manifest['ling3_spark']['banks']}))
+            tool = Path(__file__).resolve().parents[1] / 'build/package-ling3-spark.py'
+            subprocess.run([sys.executable, str(tool), '--verify', '--worlds', worlds,
+                            '--manifest', str(path)], check=True)
+        except (KeyError, TypeError, subprocess.CalledProcessError) as error:
+            raise ValueError(f'cannot seal Ling Spark slot: missing or invalid banks in {path}') from error
+        return
     if not isinstance(programs, list) or not programs:
         raise ValueError(f'cannot seal {slot_label} slot for {family}: {path} has no programs; '
                          f'enable CUTEAFD_WIP_{switch}_AOT=ON (or remove its OFF override) and rebuild')

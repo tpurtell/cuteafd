@@ -114,10 +114,10 @@ lfm3_aot="${CUTEAFD_WIP_LFM3_AOT:-OFF}"
 case "$lfm3_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_LFM3_AOT must be ON or OFF, got: $lfm3_aot" >&2; exit 2 ;; esac
 ling3_aot="${CUTEAFD_WIP_LING3_AOT:-OFF}"
 case "$ling3_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_LING3_AOT must be ON or OFF, got: $ling3_aot" >&2; exit 2 ;; esac
-# Ling's Spark class banks (scripts/build/package-ling3-decode-kit.py) for this many ranks.
-ling3_spark_world="${CUTEAFD_WIP_LING3_SPARK_WORLD:-}"
-[[ "$ling3_spark_world" =~ ^[1-8]?$ ]] || { echo "CUTEAFD_WIP_LING3_SPARK_WORLD must be 1 to 8, got: $ling3_spark_world" >&2; exit 2; }
-[[ "$role" == expert ]] || ling3_spark_world=""
+ling3_spark_worlds="${CUTEAFD_WIP_LING3_SPARK_WORLDS:-}"
+[[ -z "$ling3_spark_worlds" || "$ling3_spark_worlds" =~ ^[1-8](,[1-8])*$ ]] ||
+  { echo "invalid CUTEAFD_WIP_LING3_SPARK_WORLDS: $ling3_spark_worlds" >&2; exit 2; }
+[[ "$role" == expert ]] || ling3_spark_worlds=""
 # Ergo programs (wip_aot_scopes.py derives ON for Ergo configs): coordinator
 # exports attention/MXFP4/EXL3/TP/dense-core programs; Spark exports MXFP4/EXL3.
 ergo_aot="${CUTEAFD_WIP_ERGO_AOT:-OFF}"
@@ -261,7 +261,7 @@ native_store_root="${CUTEAFD_WIP_NATIVE_STORE:-$(dirname "$build_dir")/../cache/
 native_store_root="$(realpath -m "$native_store_root")"
 native_items=(libcuteafd_native.so lib-variants PROGRAMS.json V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json V41_EXPERT_WORKSPACES exl3 fp8)
 [[ "$qwen4_moe_aot" != ON ]] || native_items+=(qwen4moe)
-[[ -z "$ling3_spark_world" ]] || native_items+=(ling3)
+[[ -z "$ling3_spark_worlds" ]] || native_items+=(ling3)
 source "$source_dir/scripts/build/wip-native-store.sh"
 _wip_sorted_tokens() {
   local raw="${1//,/;}"
@@ -346,11 +346,11 @@ wip_native_key() {
       printf 'exlr8-families %s\n' "$(_wip_sorted_tokens "${CUTEAFD_WIP_EXLR8_FAMILIES:-}")"
     fi
     if [[ "$role" == expert ]]; then
-      printf 'bf16-families %s\nspark-tp-roles %s\ngeneric-spark-counts %s\nling3-spark-world %s\n' \
+      printf 'bf16-families %s\nspark-tp-roles %s\ngeneric-spark-counts %s\nling3-spark-worlds %s\n' \
         "$(_wip_sorted_tokens "$bf16_families")" \
         "$(_wip_sorted_tokens "$spark_tp_roles")" \
         "$(_wip_sorted_tokens "${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}")" \
-        "${ling3_spark_world:-}"
+        "${ling3_spark_worlds:-}"
     else
       printf 'coordinator-families %s\ncontext-split %s\nmimo-geometries %s\nglmf-wide %s\ndsv4-max-context %s\nlive-rows %s\n' \
         "${active_families[*]}" "$context_split_effective" "$mimo_geoms" "$glmf_wide" "$max_ctx" "$live_rows_effective"
@@ -362,6 +362,11 @@ wip_native_key() {
     if [[ -n "${CUTEAFD_PMUL_AOT_DIR:-}" ]]; then
       sha256sum <"$CUTEAFD_PMUL_AOT_DIR/manifest.json"
       (cd "$source_dir" && sha256sum scripts/build/kernel-records.py scripts/qualify/deepseek_v41/inspect-cute-object.py)
+    fi
+    if [[ -n "$ling3_spark_worlds" ]]; then
+      # Class captures use the comparison worker and kernel recorder, which
+      # the normal native key excludes from unrelated family builds.
+      (cd "$source_dir" && sha256sum scripts/build/{compare-sm-exports,kernel-records}.py scripts/qualify/deepseek_v41/inspect-cute-object.py)
     fi
     wip_native_required_items | LC_ALL=C sort
     # Only submodule locks consumed by the native phase (never Rust-only transformers
@@ -469,6 +474,7 @@ cmake \
   -DCUTEAFD_ENABLE_HY4_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_HY4_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_ERNIE55F_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_ERNIE55F_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_LFM3_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_LFM3_AOT:-OFF}" || echo OFF)" \
+  -DCUTEAFD_ENABLE_LING3_SPARK_AOT="$( [[ -n "$ling3_spark_worlds" ]] && echo ON || echo OFF)" \
   -DCUTEAFD_ENABLE_LING3_AOT="$( [[ "$role" == coordinator ]] && echo "$ling3_aot" || echo OFF)" \
   -DCUTEAFD_ENABLE_ERGO_AOT="$ergo_aot" \
   -DCUTEAFD_ENABLE_QWEN4_MOE_AOT="$qwen4_moe_aot" \
@@ -646,6 +652,13 @@ elif [[ -n "${CUTEAFD_PMUL_AOT_DIR:-}" || "${v41_expert_aot:-OFF}" == ON || ( "$
 else
   printf '%s\n' '{"schema":1,"programs":[]}' >"$output_dir/PROGRAMS.json"
 fi
+# Finalize the union before other packages bind its digest.
+if [[ -n "$ling3_spark_worlds" ]]; then
+  ling3_mode=(--build-dir "$build_dir/native")
+  ((${native_hit:-0} == 0)) || ling3_mode=(--verify)
+  python3 "$source_dir/scripts/build/package-ling3-spark.py" --worlds "$ling3_spark_worlds" \
+    --manifest "$output_dir/PROGRAMS.json" "${ling3_mode[@]}"
+fi
 if [[ "${qwen4_moe_aot:-OFF}" == ON ]]; then
   qwen4_moe_role="$([[ "$role" == coordinator ]] && echo coordinator || echo spark)"
   if ((${native_hit:-0} == 0)); then
@@ -663,10 +676,6 @@ if [[ "${qwen4_moe_aot:-OFF}" == ON ]]; then
     --native-lib "$output_dir/libcuteafd_native.so" \
     --sparkinfer-lock "$source_dir/third_party/sparkinfer.lock.json" \
     --kit "$output_dir/qwen4moe"
-fi
-if [[ -n "$ling3_spark_world" ]] && ((${native_hit:-0} == 0)); then
-  python3 "$source_dir/scripts/build/package-ling3-decode-kit.py" --world "$ling3_spark_world" \
-    --work "$build_dir/ling3-kit" --output "$output_dir/ling3"
 fi
 # Publish this build's native outputs for the next build with the same key.
 if [[ -n "${CUTEAFD_PMUL_AOT_DIR:-}" ]] && ! grep -q kimi_pmul1x_k1p5_ "$output_dir/PROGRAMS.json"; then
