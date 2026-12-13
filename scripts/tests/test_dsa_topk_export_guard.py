@@ -1014,7 +1014,10 @@ def test_dsv4_exporter_main_guards_fresh_and_cached_programs_and_keeps_ab_uncach
         def start(self):
             pass
 
-        def scope(self):
+        def scope(self, recipe=None):
+            return contextlib.nullcontext()
+
+        def pause_execution_tracking(self):
             return contextlib.nullcontext()
 
         def lookup(self, identity, *, validate_metadata=None):

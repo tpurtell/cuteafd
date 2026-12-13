@@ -148,44 +148,58 @@ def main():
         if torch.cuda.is_initialized():
             raise RuntimeError("offline vision export initialized CUDA")
         return
-    for dim in (64, 72):
-        stem = f"vision_attention_d{dim}"
-        symbol = "cuteafd_" + stem
-        manifest_path = destination / (stem + ".json")
-        manifest_path.unlink(missing_ok=True)
-        tile = tile_for_head_dim(dim)
-        shape = (CAPACITY, HEADS, dim)
-        pointers = [make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16) for _ in range(4)]
-        pointers += [make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4)]
-        pointers += [make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4) for _ in range(2)]
-        pointers += [make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4)]
-        program = b12x_compile(VisionAttentionLaunch(dim, tile), *pointers,
-                               cutlass.Float32(1.0), cutlass.Int32(0), cuda.CUstream(0))
-        program.export_to_c(str(destination), stem, symbol)
-        header = (destination / (stem + ".h")).read_text()
-        signature = re.search(r"static inline int32_t cute_dsl_" + symbol + r"_wrapper\(([^)]*)\)", header)
-        if signature is None:
-            raise ValueError("missing generated vision attention wrapper")
-        # Every pointer is opaque; cumulative lengths delimit the live image rows.
-        expected = [symbol + "_Kernel_Module_t *module"]
-        pointers = ["q_ptr", "k_ptr", "v_ptr", "o_ptr", "lse_ptr", "cu_seqlens_q_ptr", "cu_seqlens_k_ptr", "attention_sink_bias_ptr"]
-        expected += ["void *" + name for name in pointers]
-        expected += ["float softmax_scale", "int32_t l2_cache_size", "cudaStream_t current_stream"]
-        if re.sub(r"\s+", "", signature[1]) != re.sub(r"\s+", "", ",".join(expected)):
-            raise ValueError("unexpected generated vision attention ABI: " + signature[1])
-        artifacts = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in sorted(destination.glob(stem + ".*")) if p.is_file() and p != manifest_path}
-        manifest = dict(schema=1, sparkinfer_revision=_pinned_sparkinfer.REVISION,
-            source_tree_sha256=_pinned_sparkinfer.LOCK_DATA["source_tree_sha256"],
-            capability=list(capability), geometry=dict(heads=HEADS, head_dim=dim,
-            capacity=CAPACITY, tile_m=tile[0], tile_n=tile[1], causal=False),
-            dtype="BF16", live_rows="cu_seqlens [0,n]; host validates n <= capacity",
-            lse_bytes=CAPACITY * HEADS * 4,
-            abi=dict(pointers=pointers, f32=["softmax_scale"], i32=["l2_cache_size"],
-                     stream="current_stream"),
-            artifacts=artifacts)
-        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
-        print(manifest_path, flush=True)
+    _ec = sys.modules.get("_export_cache")
+    program_cache = _ec.standalone_program_cache(destination) if _ec else None
+    try:
+        for dim in (64, 72):
+            stem = f"vision_attention_d{dim}"
+            symbol = "cuteafd_" + stem
+            manifest_path = destination / (stem + ".json")
+            manifest_path.unlink(missing_ok=True)
+            tile = tile_for_head_dim(dim)
+            identity = {"exporter": "vision_legacy", "stem": stem, "dim": dim, "tile": list(tile),
+                        "capacity": CAPACITY, "heads": HEADS, "capability": list(capability)}
+            reused = program_cache.lookup(identity) if program_cache is not None else None
+            if reused is None:
+                pointers = [make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16) for _ in range(4)]
+                pointers += [make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4)]
+                pointers += [make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4) for _ in range(2)]
+                pointers += [make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4)]
+                import contextlib
+                with (program_cache.scope(recipe=VisionAttentionLaunch) if program_cache is not None else contextlib.nullcontext()) as scope:
+                    program = b12x_compile(VisionAttentionLaunch(dim, tile), *pointers,
+                                           cutlass.Float32(1.0), cutlass.Int32(0), cuda.CUstream(0))
+                    program.export_to_c(str(destination), stem, symbol)
+            header = (destination / (stem + ".h")).read_text()
+            signature = re.search(r"static inline int32_t cute_dsl_" + symbol + r"_wrapper\(([^)]*)\)", header)
+            if signature is None:
+                raise ValueError("missing generated vision attention wrapper")
+            # Every pointer is opaque; cumulative lengths delimit the live image rows.
+            expected = [symbol + "_Kernel_Module_t *module"]
+            pointers = ["q_ptr", "k_ptr", "v_ptr", "o_ptr", "lse_ptr", "cu_seqlens_q_ptr", "cu_seqlens_k_ptr", "attention_sink_bias_ptr"]
+            expected += ["void *" + name for name in pointers]
+            expected += ["float softmax_scale", "int32_t l2_cache_size", "cudaStream_t current_stream"]
+            if re.sub(r"\s+", "", signature[1]) != re.sub(r"\s+", "", ",".join(expected)):
+                raise ValueError("unexpected generated vision attention ABI: " + signature[1])
+            if reused is None and program_cache is not None:
+                program_cache.store_program(identity, scope, [stem + ".o", stem + ".h"], {"stem": stem})
+            artifacts = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in sorted(destination.glob(stem + ".*")) if p.is_file() and p != manifest_path}
+            manifest = dict(schema=1, sparkinfer_revision=_pinned_sparkinfer.REVISION,
+                source_tree_sha256=_pinned_sparkinfer.LOCK_DATA["source_tree_sha256"],
+                capability=list(capability), geometry=dict(heads=HEADS, head_dim=dim,
+                capacity=CAPACITY, tile_m=tile[0], tile_n=tile[1], causal=False),
+                dtype="BF16", live_rows="cu_seqlens [0,n]; host validates n <= capacity",
+                lse_bytes=CAPACITY * HEADS * 4,
+                abi=dict(pointers=pointers, f32=["softmax_scale"], i32=["l2_cache_size"],
+                         stream="current_stream"),
+                artifacts=artifacts)
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+            print(manifest_path, flush=True)
+    finally:
+        if program_cache is not None:
+            program_cache.report()
+            program_cache.close()
     if torch.cuda.is_initialized():
         raise RuntimeError("offline vision export initialized CUDA")
 
@@ -248,19 +262,48 @@ def builders(group, *, head_dim=96, hidden=1536, bf16_products=False,
 
 def export_programs(destination, prefix, declarations):
     """Emit the shared raw-pointer ABI and validate every generated signature."""
+    import contextlib
+    import torch
     from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
+    props = torch.cuda.get_device_properties(0)
+    device = [props.major, props.minor, props.multi_processor_count]
+    _ec = sys.modules.get("_export_cache")
+    program_cache = _ec.standalone_program_cache(destination) if _ec else None
     records = []
-    for name, build in declarations.items():
-        stem = f"{prefix}_{name}"
-        with exportable_compilation():
-            program = build()
-        symbol = "cuteafd_" + stem
-        program.export_to_c(str(destination), stem, symbol)
-        validate_exported_header(program, destination / (stem + ".h"), symbol)
-        records.append(dict(name=stem, geometry=dict(program.geometry), abi=program.abi,
-            artifacts={stem + ext: hashlib.sha256((destination / (stem + ext)).read_bytes()).hexdigest()
-                       for ext in (".o", ".h")}))
-        print(stem, flush=True)
+    try:
+        for name, build in declarations.items():
+            stem = f"{prefix}_{name}"
+            symbol = "cuteafd_" + stem
+            recipe = None
+            if program_cache is not None:
+                try:
+                    recipe = _ec.recipe_identity(build)
+                except _ec.Unidentifiable as error:
+                    program_cache.unidentified.append(f"{stem}: {error}")
+            identity = {"exporter": "vision_programs", "prefix": prefix, "stem": stem,
+                        "device": device, "recipe": recipe}
+            reused = program_cache.lookup(identity) if (program_cache is not None and recipe is not None) else None
+            if reused is not None:
+                geometry, abi = reused["geometry"], reused["abi"]
+            else:
+                with (program_cache.scope(recipe=build) if program_cache is not None else contextlib.nullcontext()) as scope:
+                    with exportable_compilation():
+                        program = build()
+                    program.export_to_c(str(destination), stem, symbol)
+                    validate_exported_header(program, destination / (stem + ".h"), symbol)
+                geometry = json.loads(json.dumps(dict(program.geometry)))
+                abi = json.loads(json.dumps(program.abi))
+                if program_cache is not None and recipe is not None:
+                    program_cache.store_program(identity, scope, [stem + ".o", stem + ".h"],
+                                                {"geometry": geometry, "abi": abi})
+            records.append(dict(name=stem, geometry=geometry, abi=abi,
+                artifacts={stem + ext: hashlib.sha256((destination / (stem + ext)).read_bytes()).hexdigest()
+                           for ext in (".o", ".h")}))
+            print(stem, flush=True)
+    finally:
+        if program_cache is not None:
+            program_cache.report()
+            program_cache.close()
     (destination / (prefix + ".json")).write_text(json.dumps(dict(schema=1, programs=records), indent=2) + "\n")
 
 

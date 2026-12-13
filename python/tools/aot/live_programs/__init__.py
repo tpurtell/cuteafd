@@ -49,6 +49,10 @@ def available_namespaces() -> tuple[str, ...]:
     )
 
 
+def _namespace_exists(namespace: str) -> bool:
+    return bool(_NAMESPACE_RE.fullmatch(namespace)) and (PACKAGE_DIR / f"{namespace}.py").is_file()
+
+
 def parse_live_rows_namespaces(raw: str | None) -> tuple[str, ...]:
     """Parse ``--live-rows`` into a deduplicated tuple of validated namespaces.
 
@@ -60,28 +64,33 @@ def parse_live_rows_namespaces(raw: str | None) -> tuple[str, ...]:
     stripped = raw.strip()
     if not stripped or stripped.lower() in ("off", "none"):
         return ()
-    available = available_namespaces()
-    available_set = set(available)
     tokens = [token.strip() for token in re.split(r"[,;]", stripped)]
     if any(not token for token in tokens):
         raise ValueError(f"--live-rows contains an empty namespace entry: {raw!r}")
+    # Only scan the directory when 'all' is requested or an unknown token needs
+    # diagnostics: explicit namespaces must not depend on unrelated sibling files.
+    available: tuple[str, ...] | None = None
     out: list[str] = []
     seen: set[str] = set()
     unknown: list[str] = []
     for token in tokens:
         if token.lower() == "all":
+            if available is None:
+                available = available_namespaces()
             for ns in available:
                 if ns not in seen:
                     seen.add(ns)
                     out.append(ns)
             continue
-        if token not in available_set:
+        if not _namespace_exists(token):
             unknown.append(token)
             continue
         if token not in seen:
             seen.add(token)
             out.append(token)
     if unknown:
+        if available is None:
+            available = available_namespaces()
         avail_text = ", ".join(available) if available else "none"
         raise ValueError(
             f"--live-rows unknown namespace(s): {', '.join(unknown)} (available: {avail_text})"
@@ -91,8 +100,8 @@ def parse_live_rows_namespaces(raw: str | None) -> tuple[str, ...]:
 
 def load_namespace(namespace: str) -> ModuleType:
     """Import one validated ``live_programs.<namespace>`` module."""
-    available = available_namespaces()
-    if namespace not in available:
+    if not _namespace_exists(namespace):
+        available = available_namespaces()
         avail_text = ", ".join(available) if available else "none"
         raise ValueError(
             f"unknown live-program namespace {namespace!r} (available: {avail_text})"

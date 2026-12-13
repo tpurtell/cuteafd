@@ -42,7 +42,7 @@ os.environ["B12X_COMPILE_DISK_CACHE"] = "0"
 os.environ["B12X_COMPILE_MEMORY_CACHE"] = "0"
 import _dsa_topk_guard
 import _pinned_sparkinfer
-from export_b12x_ergo_aot import FAMILIES as ERGO_AOT_FAMILIES
+ERGO_AOT_FAMILIES = ("ergo_attention", "ergo_exl3", "ergo_mxfp4", "ergo_tp")
 import live_programs
 import contextlib
 # Present only when the export cache's recorder runs this process (sitecustomize).
@@ -4295,21 +4295,21 @@ def compile_program_task(payload: tuple) -> dict:
             stem, op=op, family=family, params=params,
             allow_nondeterministic=allow_nondet,
         )
-        def construct():
+        with (program_cache.scope(recipe=thunk) if program_cache is not None else contextlib.nullcontext()) as scope:
             with _dsa_topk_guard.allow_nondeterministic_dsa_topk(allow_nondet), exportable_compilation():
                 program = thunk() if sms is None else thunk(sm_count=sms)
             # Include scratch callbacks in the measured dependency set.
-            return program, program.scratch_bytes(capacity)
-        with (program_cache.scope() if program_cache is not None else contextlib.nullcontext()) as scope:
-            program, plan_scratch = construct()
-            # The serving-table and deterministic top-k gates precede writing any object.
-            raw_geometry = getattr(program, "geometry", None)
-            if isinstance(raw_geometry, Mapping):
-                validate_table_residency(stem, raw_geometry, diagnostic=diagnostic)
-            _dsa_topk_guard.validate_dsa_topk_program(
-                stem, raw_geometry, op=op, family=family, params=params,
-                allow_nondeterministic=allow_nondet,
-            )
+            plan_scratch = program.scratch_bytes(capacity)
+            # The serving-table and deterministic top-k gates precede writing any object;
+            # they also run on cache hits, so exclude their validation frames from execution tracking.
+            with (program_cache.pause_execution_tracking() if program_cache is not None else contextlib.nullcontext()):
+                raw_geometry = getattr(program, "geometry", None)
+                if isinstance(raw_geometry, Mapping):
+                    validate_table_residency(stem, raw_geometry, diagnostic=diagnostic)
+                _dsa_topk_guard.validate_dsa_topk_program(
+                    stem, raw_geometry, op=op, family=family, params=params,
+                    allow_nondeterministic=allow_nondet,
+                )
             program.export_to_c(str(output), label, "cuteafd_" + label)
             checked = validate_exported_header(program, output / f"{label}.h", "cuteafd_" + label)
         geometry = json.loads(json.dumps(dict(program.geometry)))
@@ -4657,21 +4657,26 @@ def main() -> None:
                 )
             else:
                 thunk = spec["thunk"]
-                def construct():
-                    with _dsa_topk_guard.allow_nondeterministic_dsa_topk(allow_nondet), exportable_compilation():
-                        program = thunk() if sms is None else thunk(sm_count=sms)
-                    # Include scratch callbacks in the measured dependency set.
-                    return program, program.scratch_bytes(capacity)
-                with (program_cache.scope() if program_cache is not None else contextlib.nullcontext()) as scope:
-                    program, plan_scratch = (record_construction or (lambda fn: fn()))(construct)
+                with (program_cache.scope(recipe=thunk) if program_cache is not None else contextlib.nullcontext()) as scope:
+                    if record_construction is not None:
+                        def construct():
+                            with _dsa_topk_guard.allow_nondeterministic_dsa_topk(allow_nondet), exportable_compilation():
+                                prog = thunk() if sms is None else thunk(sm_count=sms)
+                            return prog, prog.scratch_bytes(capacity)
+                        program, plan_scratch = record_construction(construct)
+                    else:
+                        with _dsa_topk_guard.allow_nondeterministic_dsa_topk(allow_nondet), exportable_compilation():
+                            program = thunk() if sms is None else thunk(sm_count=sms)
+                        plan_scratch = program.scratch_bytes(capacity)
                     # The serving-table and deterministic top-k gates precede writing any object.
-                    raw_geometry = getattr(program, "geometry", None)
-                    if isinstance(raw_geometry, Mapping):
-                        validate_table_residency(stem, raw_geometry, diagnostic=diagnostic)
-                    _dsa_topk_guard.validate_dsa_topk_program(
-                        stem, raw_geometry, op=op, family=family, params=params,
-                        allow_nondeterministic=allow_nondet,
-                    )
+                    with (program_cache.pause_execution_tracking() if program_cache is not None else contextlib.nullcontext()):
+                        raw_geometry = getattr(program, "geometry", None)
+                        if isinstance(raw_geometry, Mapping):
+                            validate_table_residency(stem, raw_geometry, diagnostic=diagnostic)
+                        _dsa_topk_guard.validate_dsa_topk_program(
+                            stem, raw_geometry, op=op, family=family, params=params,
+                            allow_nondeterministic=allow_nondet,
+                        )
                     program.export_to_c(str(output), label, "cuteafd_" + label)
                     checked = validate_exported_header(program, output / f"{label}.h", "cuteafd_" + label)
                 # The JSON form, as a reused program carries it, so plans compare alike.

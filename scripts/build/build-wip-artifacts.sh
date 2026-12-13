@@ -209,18 +209,23 @@ cargo_features="${CUTEAFD_WIP_CARGO_FEATURES:-}"
 cargo_feature_args=()
 [[ -z "$cargo_features" ]] || cargo_feature_args=(--features "$cargo_features")
 wip_rust_fingerprint="$(printf '%s %s features=%s\n' "$(wip_tree_fingerprint "$source_dir/rust")" "$transformers_source_digest" "$cargo_features" | sha256sum | awk '{print $1}')"
-wip_native_fingerprint="$(wip_tree_fingerprint "$source_dir/native" "$source_dir/python")"
+wip_native_cpp_fingerprint="$(wip_tree_fingerprint "$source_dir/native")"
+wip_native_aot_fingerprint="$(wip_tree_fingerprint "$source_dir/python/tools/aot" "$source_dir/python/tools/lib")"
 wip_fingerprint_marker="$build_dir/.source-content-fingerprint"
 wip_previous_fingerprint="$(cat "$wip_fingerprint_marker" 2>/dev/null || true)"
 wip_previous_rust="$(cut -d' ' -f1 <<<"$wip_previous_fingerprint")"
-wip_previous_native="$(cut -d' ' -f2 <<<"$wip_previous_fingerprint")"
+wip_previous_native_cpp="$(cut -d' ' -f2 <<<"$wip_previous_fingerprint")"
+wip_previous_native_aot="$(cut -d' ' -f3 <<<"$wip_previous_fingerprint")"
 if [[ -z "$wip_previous_fingerprint" || "$wip_previous_rust" != "$wip_rust_fingerprint" ]]; then
   find "$source_dir/rust" "$source_dir/third_party/transformers/src" -type f -exec touch {} +
 fi
-if [[ -z "$wip_previous_fingerprint" || "$wip_previous_native" != "$wip_native_fingerprint" ]]; then
-  find "$source_dir/native" "$source_dir/python" -type f -exec touch {} +
+if [[ -z "$wip_previous_fingerprint" || "$wip_previous_native_cpp" != "$wip_native_cpp_fingerprint" ]]; then
+  find "$source_dir/native" -type f -exec touch {} +
 fi
-wip_current_fingerprint="$wip_rust_fingerprint $wip_native_fingerprint"
+if [[ -z "$wip_previous_fingerprint" || "$wip_previous_native_aot" != "$wip_native_aot_fingerprint" ]]; then
+  find "$source_dir/python/tools/aot" "$source_dir/python/tools/lib" -type f -exec touch {} +
+fi
+wip_current_fingerprint="$wip_rust_fingerprint $wip_native_cpp_fingerprint $wip_native_aot_fingerprint"
 
 renice -n 19 -p "$$" >/dev/null 2>&1 || true
 if [[ -z "${CARGO_BUILD_JOBS:-}" ]]; then
@@ -251,32 +256,111 @@ native_store_root="$(realpath -m "$native_store_root")"
 native_items=(libcuteafd_native.so lib-variants PROGRAMS.json V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json V41_EXPERT_WORKSPACES exl3 fp8)
 [[ "$qwen4_moe_aot" != ON ]] || native_items+=(qwen4moe)
 source "$source_dir/scripts/build/wip-native-store.sh"
+_wip_sorted_tokens() {
+  local raw="${1//,/;}"
+  [[ -n "$raw" ]] || return 0
+  tr ';' '\n' <<<"$raw" | sed '/^$/d' | LC_ALL=C sort -u | paste -sd';' -
+}
+_wip_ordered_tokens() {
+  local raw="${1//,/;}"
+  [[ -n "$raw" ]] || return 0
+  tr ';' '\n' <<<"$raw" | sed '/^$/d' | awk '!seen[$0]++' | paste -sd';' -
+}
 wip_native_key() {
+  local family_var active_families=() active_live_rows=()
+  local context_split_effective=OFF mimo_geoms="" glmf_wide="" max_ctx="" live_rows_effective=""
+  if [[ "$role" == coordinator ]]; then
+    for family_var in \
+      DSV4 ERNIE55F GLM GLMF HY4 HY4F INKLING2 INKLING2_MINI KIMIK3 LFM3 MIMO MINIMAX ML4 MUSE QWEN4 QWEN_DENSE STEP5; do
+      local var_name="CUTEAFD_WIP_${family_var}_AOT"
+      [[ "${!var_name:-OFF}" != ON ]] || active_families+=("$family_var")
+    done
+    if [[ "${CUTEAFD_WIP_GLM_AOT:-OFF}" == ON || "${CUTEAFD_WIP_GLMF_AOT:-OFF}" == ON || "${CUTEAFD_WIP_DSV4_AOT:-OFF}" == ON || "${CUTEAFD_WIP_ML4_AOT:-OFF}" == ON ]]; then
+      context_split_effective="${CUTEAFD_WIP_CONTEXT_SPLIT_AOT:-ON}"
+    fi
+    [[ "${CUTEAFD_WIP_MIMO_AOT:-OFF}" != ON ]] || mimo_geoms="$(_wip_ordered_tokens "${CUTEAFD_WIP_MIMO_GEOMETRIES:-mimo}")"
+    [[ "${CUTEAFD_WIP_GLMF_AOT:-OFF}" != ON ]] || glmf_wide="${CUTEAFD_WIP_GLMF_WIDE_DECODE_ROWS:-128}"
+    if ((${#active_families[@]} > 0)) || [[ "$v41_coordinator_aot" == ON || "$ergo_aot" == ON || "$qwen4_moe_aot" == ON || "$exlr8_aot" == ON ]]; then
+      max_ctx="${CUTEAFD_WIP_DSV4_MAX_CONTEXT:-1048576}"
+    fi
+    if [[ "$context_split_effective" != only ]]; then
+      local live_lower="${live_row_families,,}"
+      if [[ "$live_lower" == all ]]; then
+        live_rows_effective="all"
+      elif [[ -n "$live_lower" && "$live_lower" != off && "$live_lower" != none && "$live_lower" != false && "$live_lower" != 0 ]]; then
+        local ns active_ns
+        local -a live_candidates
+        IFS=';' read -ra live_candidates <<<"$(_wip_ordered_tokens "$live_row_families")"
+        for ns in "${live_candidates[@]}"; do
+          active_ns=0
+          case "$ns" in
+            dsv4) [[ "${CUTEAFD_WIP_DSV4_AOT:-OFF}" == ON ]] && active_ns=1 ;;
+            glm) [[ "${CUTEAFD_WIP_GLM_AOT:-OFF}" == ON || "$exlr8_aot" == ON ]] && active_ns=1 ;;
+            glmf) [[ "${CUTEAFD_WIP_GLMF_AOT:-OFF}" == ON ]] && active_ns=1 ;;
+            mimo) [[ "${CUTEAFD_WIP_MIMO_AOT:-OFF}" == ON ]] && active_ns=1 ;;
+            qwen4) [[ "${CUTEAFD_WIP_QWEN4_AOT:-OFF}" == ON ]] && active_ns=1 ;;
+            qwen35) [[ "${CUTEAFD_WIP_QWEN_DENSE_AOT:-OFF}" == ON ]] && active_ns=1 ;;
+            qwen4moe) [[ "$qwen4_moe_aot" == ON ]] && active_ns=1 ;;
+            step5) [[ "${CUTEAFD_WIP_STEP5_AOT:-OFF}" == ON ]] && active_ns=1 ;;
+            kimik3) [[ "${CUTEAFD_WIP_KIMIK3_AOT:-OFF}" == ON || -n "${CUTEAFD_PMUL_AOT_DIR:-}" ]] && active_ns=1 ;;
+            muse) [[ "${CUTEAFD_WIP_MUSE_AOT:-OFF}" == ON ]] && active_ns=1 ;;
+            ml4) [[ "${CUTEAFD_WIP_ML4_AOT:-OFF}" == ON ]] && active_ns=1 ;;
+            minimax) [[ "${CUTEAFD_WIP_MINIMAX_AOT:-OFF}" == ON ]] && active_ns=1 ;;
+            inkling2) [[ "${CUTEAFD_WIP_INKLING2_AOT:-OFF}" == ON ]] && active_ns=1 ;;
+            inkling2_mini) [[ "${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF}" == ON ]] && active_ns=1 ;;
+            hy4f) [[ "${CUTEAFD_WIP_HY4F_AOT:-OFF}" == ON ]] && active_ns=1 ;;
+            hy4) [[ "${CUTEAFD_WIP_HY4_AOT:-OFF}" == ON ]] && active_ns=1 ;;
+            ernie55f) [[ "${CUTEAFD_WIP_ERNIE55F_AOT:-OFF}" == ON ]] && active_ns=1 ;;
+            lfm3) [[ "${CUTEAFD_WIP_LFM3_AOT:-OFF}" == ON ]] && active_ns=1 ;;
+            ergo) [[ "$ergo_aot" == ON ]] && active_ns=1 ;;
+            *) active_ns=1 ;;
+          esac
+          ((active_ns == 0)) || active_live_rows+=("$ns")
+        done
+        if ((${#active_live_rows[@]} > 0)); then
+          live_rows_effective="$(IFS=';'; echo "${active_live_rows[*]}")"
+        fi
+      fi
+    fi
+  fi
   {
-    printf 'schema 2\nrole %s\narch %s %s\n' "$role" "$cuda_arch" "$(uname -m)"
+    printf 'schema 3\nrole %s\narch %s %s\n' "$role" "$cuda_arch" "$(uname -m)"
     # The dev image (wip.sh passes its ID) fixes CUDA, CuTe-DSL, Triton and torch.
     printf 'image %s\n' "${CUTEAFD_WIP_DEV_IMAGE_ID:?the native cache needs the dev image ID}"
-    # Every scope switch that reaches CMake or an exporter.
-    env | grep -E '^CUTEAFD_WIP_[A-Z0-9_]+=' |
-      grep -vE '^CUTEAFD_WIP_(KIMIK3|MUSE|ML4|INKLING2|HY4F|HY4|ERNIE55F|LFM3|ERGO|QWEN4_MOE)_AOT=OFF$' |
-      grep -vE '^CUTEAFD_WIP_(CARGO_FEATURES|EXPORT_LOCKS|EXPORT_LOCK_FILES|HOST_EXPORT_TURN|SEED_WAIT_S|EXPORT_WAIT_S|NATIVE_STORE|NATIVE_CACHE|EXPORT_CACHE|NATIVE_REQUIRE_HIT|DEV_IMAGE_ID|QWEN4_MOE_SPARK_ROLE_RECEIPT)=' |
+    # Canonical resolved bundle membership + effective features (never raw CUTEAFD_WIP_* dumps).
+    printf 'features coordinator_aot=%s xgrammar=%s audio=%s exl3=%s nvfp4=%s v41_expert=%s v41_coord=%s v41_nvfp4=%s vision=%s exlr8=%s ergo=%s qwen4_moe=%s lineinfo=%s\n' \
+      "$coordinator_aot" "$xgrammar" "$audio_aot" "$exl3_aot" "$nvfp4_aot" \
+      "$v41_expert_aot" "$v41_coordinator_aot" "$v41_nvfp4_aot" "$vision_attention_aot" \
+      "$exlr8_aot" "$ergo_aot" "$qwen4_moe_aot" "${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}"
+    printf 'host-isas %s\n' "${host_isas[*]}"
+    printf 'expert-families %s\n' "$(_wip_sorted_tokens "$expert_families")"
+    if [[ "$exlr8_aot" == ON ]]; then
+      printf 'exlr8-families %s\n' "$(_wip_sorted_tokens "${CUTEAFD_WIP_EXLR8_FAMILIES:-}")"
+    fi
+    if [[ "$role" == expert ]]; then
+      printf 'bf16-families %s\nspark-tp-roles %s\ngeneric-spark-counts %s\n' \
+        "$(_wip_sorted_tokens "$bf16_families")" \
+        "$(_wip_sorted_tokens "$spark_tp_roles")" \
+        "$(_wip_sorted_tokens "${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}")"
+    else
+      printf 'coordinator-families %s\ncontext-split %s\nmimo-geometries %s\nglmf-wide %s\ndsv4-max-context %s\nlive-rows %s\n' \
+        "${active_families[*]}" "$context_split_effective" "$mimo_geoms" "$glmf_wide" "$max_ctx" "$live_rows_effective"
+    fi
+    # Codegen-affecting env overrides (never host/memory/slot/pairing knobs).
+    env | { grep -E '^(CUTEAFD_EXL3_ROUTE_BLOCKS|CUTEAFD_EXPORT_NARROW_AOT|CUTEAFD_EXPORT_HC_LAGGED|B12X_DSA_TOPK_DETERMINISTIC|CUTE_DSL_|CUTLASS_|NVCC_|PTXAS_|TRITON_)' || true; } |
+      { grep -vE '^(TRITON_CACHE_DIR|CUTE_DSL_CACHE_DIR)=' || true; } |
       LC_ALL=C sort
-    printf 'audio %s exl3 %s nvfp4 %s coordinator_aot %s xgrammar %s v41 %s %s %s vision %s\n' "$audio_aot" "$exl3_aot" "$nvfp4_aot" \
-      "$coordinator_aot" "$xgrammar" "$v41_expert_aot" "$v41_coordinator_aot" "$v41_nvfp4_aot" "$vision_attention_aot"
-    # Bind the resolved scope, even when these are shell defaults rather than
-    # exported environment variables. Packages installed below use this scope.
-    printf 'expert-families %s\nbf16-families %s\nspark-tp-roles %s\nhost-isas %s\n' \
-      "$expert_families" "$bf16_families" "$spark_tp_roles" "${host_isas[*]}"
     if [[ -n "${CUTEAFD_PMUL_AOT_DIR:-}" ]]; then
       sha256sum <"$CUTEAFD_PMUL_AOT_DIR/manifest.json"
       (cd "$source_dir" && sha256sum scripts/build/kernel-records.py scripts/qualify/deepseek_v41/inspect-cute-object.py)
     fi
-    wip_native_required_items
-    # Pinned submodule trees by their verified lock digests (sparkinfer, xgrammar,
-    # transformers), then every native, exporter and build-helper file that is a
-    # build input: kernel-input-rules.json's ignore list (tests, benchmarks, docs,
-    # records/comparison/placement tooling) never invalidates an entry.
-    cat "$source_dir/third_party/"*.lock.json
+    wip_native_required_items | LC_ALL=C sort
+    # Only submodule locks consumed by the native phase (never Rust-only transformers
+    # or host-only tools; xgrammar only when enabled).
+    cat "$source_dir/third_party/sparkinfer.lock.json"
+    if [[ "$xgrammar" == ON ]]; then
+      cat "$source_dir/third_party/xgrammar.lock.json"
+    fi
     python3 "$source_dir/scripts/build/native-key-files.py" "$source_dir"
   } | sha256sum | awk '{print $1}'
 }
@@ -330,8 +414,8 @@ if ((native_hit)); then
   # Only native files are restored: the daemon and its provenance come from Cargo.
   cp -a "$native_entry/output/." "$output_dir/"
   touch "$native_entry/COMPLETE"
-  # The build tree is untouched: keep its native fingerprint, record the new Rust one.
-  printf '%s %s' "$wip_rust_fingerprint" "$wip_previous_native" >"$wip_fingerprint_marker"
+  # The build tree is untouched: keep its native fingerprints, record the new Rust one.
+  printf '%s %s %s' "$wip_rust_fingerprint" "$wip_previous_native_cpp" "$wip_previous_native_aot" >"$wip_fingerprint_marker"
 else
 # Hardware admission and lifetime are owned by wip.sh on the host.
 cmake \

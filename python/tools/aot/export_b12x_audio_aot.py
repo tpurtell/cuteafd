@@ -8977,19 +8977,34 @@ def main():
         if torch.cuda.is_initialized():
             raise RuntimeError("offline audio export initialized CUDA")
         return
+    import contextlib
     manifest_path = destination / "audio_support.json"
     manifest_path.unlink(missing_ok=True)
     pointers = [make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4) for _ in range(5)]
     pointers.append(make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4))
-    for _, op, width, kernel, stride in OPERATIONS:
-        AudioQuery(operation=op, width=width, kernel=kernel, stride=stride)
-        stem = f"audio_{op}_{width}_{kernel}_{stride}"
-        symbol = "cuteafd_" + stem
-        program = compile_cute(AudioSupport(op, width, kernel, stride), *pointers,
-            cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(0), cutlass.Float32(1e-5), cuda.CUstream(0))
-        program.export_to_c(str(destination), stem, symbol)
-        check_wrapper((destination / (stem + ".h")).read_text(), symbol)
-        print(stem, flush=True)
+    _ec = sys.modules.get("_export_cache")
+    program_cache = _ec.standalone_program_cache(destination) if _ec else None
+    try:
+        for _, op, width, kernel, stride in OPERATIONS:
+            AudioQuery(operation=op, width=width, kernel=kernel, stride=stride)
+            stem = f"audio_{op}_{width}_{kernel}_{stride}"
+            symbol = "cuteafd_" + stem
+            identity = {"exporter": "audio_legacy", "stem": stem, "op": op, "width": width,
+                        "kernel": kernel, "stride": stride, "capability": list(capability)}
+            reused = program_cache.lookup(identity) if program_cache is not None else None
+            if reused is None:
+                with (program_cache.scope(recipe=AudioSupport) if program_cache is not None else contextlib.nullcontext()) as scope:
+                    program = compile_cute(AudioSupport(op, width, kernel, stride), *pointers,
+                        cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(0), cutlass.Float32(1e-5), cuda.CUstream(0))
+                    program.export_to_c(str(destination), stem, symbol)
+            check_wrapper((destination / (stem + ".h")).read_text(), symbol)
+            if reused is None and program_cache is not None:
+                program_cache.store_program(identity, scope, [stem + ".o", stem + ".h"], {"stem": stem})
+            print(stem, flush=True)
+    finally:
+        if program_cache is not None:
+            program_cache.report()
+            program_cache.close()
     write_dispatcher(destination)
     table_hashes = write_tables(destination)
     files = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(destination.iterdir())

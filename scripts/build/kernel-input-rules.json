@@ -1,6 +1,6 @@
 {
   "schema": 1,
   "ignore": ["**/tests/**", "**/test_*.py", "**/docs/**", "**/benchmarks/**", "**/bench/**", "**/README*", "**/*.md", "**/__pycache__/**", "**/*.pyc", "scripts/build/kernel-records.py", "scripts/build/compare-sm-exports.py", "scripts/build/export-placement-inputs.py"],
-  "global_ignore": ["scripts/build/build-wip-artifacts.sh", "scripts/build/wip-native-store.sh", "scripts/build/import-pmul-aot.py", "scripts/build/package-pmul-programs.py"],
-  "global": ["third_party/sparkinfer/b12x/_lib/**", "third_party/sparkinfer/b12x/__init__.py", "python/tools/lib/**", "scripts/build/**", "docker/**"]
+  "global_ignore": [],
+  "global": ["third_party/sparkinfer/b12x/_lib/**", "third_party/sparkinfer/b12x/__init__.py", "python/tools/lib/_pinned_sparkinfer.py", "python/tools/lib/_dsa_topk_guard.py", "python/tools/lib/v41_capacities.py", "scripts/build/mxfp4-layouts.json", "scripts/build/spark-package-ranges.json"]
 }

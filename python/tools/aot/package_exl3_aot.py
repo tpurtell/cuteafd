@@ -1359,7 +1359,53 @@ def variant_link_commands(args, raw: Path, destination: Path, requires_routes: b
     return commands
 
 
+_WORKER_PROGRAM_CACHE = None
+
+
+def _exl3_variant_cache_identity(args, target_compute, width, experts, capacity, topk, dtype, run_options, _ec):
+    cxx_raw = str(args.cxx)
+    cxx = _ec.resolve_compiler_shim(cxx_raw) or (os.path.realpath(cxx_raw) if os.path.exists(cxx_raw) else cxx_raw)
+    runtime_raw = str(getattr(args, 'runtime', '') or '')
+    runtime = os.path.realpath(runtime_raw) if runtime_raw and os.path.exists(runtime_raw) else runtime_raw
+    return {
+        'exporter': 'exl3_variant',
+        'compute': list(target_compute),
+        'bits': list(args.bits),
+        'width': width,
+        'experts': experts,
+        'capacity': capacity,
+        'topk': topk,
+        'dtype': dtype,
+        'options': json.loads(json.dumps(run_options, sort_keys=True)),
+        'cxx': cxx,
+        'runtime': runtime,
+    }
+
+
+def _restore_exl3_variant_manifests(raw: Path, cached: dict, target_compute, revision: str):
+    meta = json.loads(json.dumps(cached['meta']))
+    runtime_files = list(cached['runtime_files'])
+    for name in runtime_files:
+        if name.endswith('.so'):
+            verify_object_target(raw / name, target_compute)
+    if meta.get('requires_route_preparation'):
+        route_meta = json.loads(json.dumps(cached['route_meta']))
+        route_meta['sparkinfer_revision'] = revision
+        route_path = raw / 'routes/v41_exl3_routes.json'
+        route_path.parent.mkdir(parents=True, exist_ok=True)
+        route_path.write_text(json.dumps(route_meta, indent=2) + '\n')
+        meta['route_preparation'] = {
+            'manifest': 'routes/v41_exl3_routes.json',
+            'sha256': digest(route_path),
+        }
+    meta['sparkinfer_revision'] = revision
+    (raw / 'v41_exl3.json').write_text(json.dumps(meta, indent=2) + '\n')
+    return meta, runtime_files
+
+
 def compile_variant(payload):
+    global _WORKER_PROGRAM_CACHE
+    import contextlib
     args, target_compute, raw, width, experts, capacity, topk, dtype, run_options = payload
     _pinned_sparkinfer_module()
     from b12x._lib.aot_target import describe_target
@@ -1368,27 +1414,48 @@ def compile_variant(payload):
     import torch
 
     describe_target(tuple(target_compute))
+    _ec = _sys.modules.get('_export_cache')
+    worker_cache = None
+    if _ec is not None:
+        if _WORKER_PROGRAM_CACHE is None:
+            _WORKER_PROGRAM_CACHE = _ec.standalone_program_cache(args.build_dir)
+        worker_cache = _WORKER_PROGRAM_CACHE
     with export_slot():
         if torch.cuda.get_device_capability(0) != tuple(target_compute):
             raise ValueError(f'EXL3 worker cannot target {target_compute}')
         export_options = dict(run_options)
         routing = export_options.pop('routing', 'auto')
-        meta = export(raw, width, experts, capacity, tuple(args.bits), routing, topk, dtype, **export_options)
-        if meta['compute'] != list(target_compute):
-            raise ValueError('EXL3 worker exported the wrong compute target')
-        labels = export_objects(meta)
-        if tuple(entry['label'] for entry in meta['objects']) != labels:
-            raise ValueError(f'EXL3 export objects disagree with its fused-sum record: {raw}')
-        for label in labels:
-            verify_object_target(raw / f'{label}.o', target_compute)
-        for command in variant_link_commands(args, raw, raw, meta['requires_route_preparation'], labels):
-            subprocess.run(command, check=True)
-        runtime_files = ['v41_exl3.json', 'trellis_lut.bin', 'libcuteafd_exl3.so']
-        if meta['requires_route_preparation']:
-            runtime_files += ['routes/v41_exl3_routes.json', 'routes/libv41_exl3_routes.so']
-        for name in runtime_files:
-            if name.endswith('.so'):
-                verify_object_target(raw / name, target_compute)
+        with (worker_cache.scope() if worker_cache is not None else contextlib.nullcontext()) as scope:
+            meta = export(raw, width, experts, capacity, tuple(args.bits), routing, topk, dtype, **export_options)
+            if meta['compute'] != list(target_compute):
+                raise ValueError('EXL3 worker exported the wrong compute target')
+            labels = export_objects(meta)
+            if tuple(entry['label'] for entry in meta['objects']) != labels:
+                raise ValueError(f'EXL3 export objects disagree with its fused-sum record: {raw}')
+            for label in labels:
+                verify_object_target(raw / f'{label}.o', target_compute)
+            for command in variant_link_commands(args, raw, raw, meta['requires_route_preparation'], labels):
+                subprocess.run(command, check=True)
+            runtime_files = ['v41_exl3.json', 'trellis_lut.bin', 'libcuteafd_exl3.so']
+            if meta['requires_route_preparation']:
+                runtime_files += ['routes/v41_exl3_routes.json', 'routes/libv41_exl3_routes.so']
+            for name in runtime_files:
+                if name.endswith('.so'):
+                    verify_object_target(raw / name, target_compute)
+        if worker_cache is not None:
+            cache_id = _exl3_variant_cache_identity(
+                args, target_compute, width, experts, capacity, topk, dtype, run_options, _ec
+            )
+            cached_files = ['trellis_lut.bin', 'libcuteafd_exl3.so']
+            route_meta = None
+            if meta['requires_route_preparation']:
+                cached_files.append('routes/libv41_exl3_routes.so')
+                route_meta = json.loads((raw / 'routes/v41_exl3_routes.json').read_text())
+            worker_cache.store_program(
+                cache_id, scope, cached_files,
+                {'meta': json.loads(json.dumps(meta)), 'runtime_files': runtime_files, 'route_meta': route_meta},
+                output_dir=raw,
+            )
         gc.collect()
         if torch.cuda.is_initialized():
             raise RuntimeError('EXL3 worker initialized CUDA during CPU export')
@@ -1731,8 +1798,38 @@ def build(args: argparse.Namespace) -> None:
             identity = json.dumps([geometry, args.role, args.bits, expected_compute, key], sort_keys=True)
             raw = args.build_dir / f'width{item[0]}-{hashlib.sha256(identity.encode()).hexdigest()[:20]}' / f'm{item[2]}'
             unique[key] = (raw, *item)
-        payloads = [(args, expected_compute, *item[:7]) for item in unique.values()]
-        compiled = dict(zip(unique, compile_variants(payloads, jobs)))
+        _ec = _sys.modules.get('_export_cache')
+        program_cache = _ec.standalone_program_cache(args.build_dir) if _ec else None
+        compiled = {}
+        miss_keys = []
+        miss_payloads = []
+        try:
+            for key, item in unique.items():
+                raw, width, experts, capacity, topk, dtype, run_options = item[:7]
+                if program_cache is not None:
+                    cache_id = _exl3_variant_cache_identity(
+                        args, expected_compute, width, experts, capacity, topk, dtype, run_options, _ec
+                    )
+                    cached = program_cache.lookup(cache_id, output_dir=raw)
+                    if cached is not None:
+                        compiled[key] = _restore_exl3_variant_manifests(
+                            raw, cached, expected_compute, pinned_sparkinfer.REVISION
+                        )
+                        continue
+                miss_keys.append(key)
+                miss_payloads.append((args, expected_compute, *item[:7]))
+            if miss_payloads:
+                miss_jobs = min(jobs, len(miss_payloads))
+                if program_cache is not None and program_cache.hits:
+                    print(f'EXL3 variants: {len(miss_payloads)} exports to compile, {miss_jobs} workers ({program_cache.hits} cached)', flush=True)
+                for key, result in zip(miss_keys, compile_variants(miss_payloads, miss_jobs)):
+                    compiled[key] = result
+                if program_cache is not None:
+                    program_cache.misses += len(miss_keys)
+        finally:
+            if program_cache is not None:
+                program_cache.report()
+                program_cache.close()
         for item, key in zip(pending, keys):
             meta, runtime_files = compiled[key]
             source = unique[key][0]

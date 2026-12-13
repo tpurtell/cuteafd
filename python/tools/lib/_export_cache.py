@@ -34,7 +34,7 @@ import sys
 import tempfile
 import threading
 
-SCHEMA = 2
+SCHEMA = 3
 READS_ENV = "CUTEAFD_EXPORT_CACHE_READS"
 ROOT_ENV = "CUTEAFD_EXPORT_CACHE_SOURCE_ROOT"
 BUILD_ENV = "CUTEAFD_EXPORT_CACHE_BUILD_DIR"
@@ -54,13 +54,18 @@ CUTEAFD_EXPORT_WORKER_RAM_MIB CUTEAFD_EXPORT_CONTEXT_SPACING_S CUTEAFD_EXPORT_GP
 CUTEAFD_EXPORT_CACHE CUTEAFD_EXPORT_CACHE_READS CUTEAFD_EXPORT_CACHE_SOURCE_ROOT
 CUTEAFD_EXPORT_CACHE_BUILD_DIR CUTEAFD_EXPORT_CACHE_STATS CUTEAFD_EXPORT_CACHE_REQUIRE_HIT CUTEAFD_EXPORT_CACHE_OUTPUTS CUTEAFD_EXPORT_CACHE_TRACE
 CUTEAFD_EXPORT_IMAGE_ID CUTEAFD_SOURCE_ROOT CUTEAFD_SPARKINFER_SOURCE_DIR CUTEAFD_SPARKINFER_LOCK_FILE
-CUTEAFD_BUILD_CACHES
+CUTEAFD_BUILD_CACHES CUTEAFD_BUILD_COMMIT CUTEAFD_BUILD_DIRTY CUTEAFD_BUILD_ROOT CUTEAFD_CACHE_ROOT
+CUTEAFD_MODEL_ID CUTEAFD_MODEL_REVISION
+CUTEAFD_PMUL_AOT_DIR CUTEAFD_PMUL_AOT_ROOT CUTEAFD_PMUL_SPARK_PROGRAMS
 B12X_COMPILE_DISK_CACHE B12X_COMPILE_MEMORY_CACHE B12X_COMPILE_CACHE_DIR B12X_LOG_CUTE_COMPILES
 B12X_PRINT_COMPILE_PROGRESS B12X_ROCE_CACHE_DIR TRITON_CACHE_DIR CUTE_DSL_CACHE_DIR
 """.split())
-# Driver scope/root switches and compiler-cache plumbing never change AOT kernel codegen;
-# CUTEAFD_RELEASE_BUILD_ROOT and CUTEAFD_KACHE_{SHIM,WARNING}_DIR embed per-build temp paths.
-NEUTRAL_ENV_PREFIXES = ("CUTEAFD_WIP_", "CUTEAFD_RELEASE_", "CUTEAFD_KACHE", "CUTEAFD_SCCACHE")
+# Driver scope/root switches, dev container paths and compiler-cache plumbing
+# never change AOT kernel codegen.
+NEUTRAL_ENV_PREFIXES = (
+    "CUTEAFD_WIP_", "CUTEAFD_RELEASE_", "CUTEAFD_KACHE", "CUTEAFD_SCCACHE",
+    "CUTEAFD_DEV_", "CUTEAFD_ROLE_",
+)
 RECORDED_ENV_PREFIXES = ("CUTEAFD_", "B12X_", "CUTE_", "CUTLASS_", "TRITON_", "NVCC_", "PTXAS_")
 # Read in C by the toolchain, never through os.environ: part of every identity.
 STATIC_ENV_PREFIXES = ("CUTE_DSL_", "CUTLASS_", "NVCC_", "PTXAS_", "TRITON_", "CUDA_")
@@ -92,12 +97,29 @@ def stat_kind(path) -> str:
     return "file" if stat.S_ISREG(mode) else "dir" if stat.S_ISDIR(mode) else "other"
 
 
+def _is_bytecode_path(resolved: str) -> bool:
+    return (
+        "/__pycache__/" in resolved
+        or resolved.endswith("/__pycache__")
+        or resolved.endswith((".pyc", ".pyo"))
+    )
+
+
 def listing(path) -> str | None:
     try:
         # Metadata discovery lists sys.path entries, including interpreter debris
         # that differs between otherwise identical source checkouts.
         return stable(sorted(name for name in os.listdir(path)
-                             if name != "__pycache__" and not name.endswith(".pyc")))
+                             if name != "__pycache__" and not name.endswith((".pyc", ".pyo"))))
+    except OSError:
+        return None
+
+
+def dist_listing(path) -> str | None:
+    """Only installed-package metadata entries in a sys.path directory (importlib.metadata)."""
+    try:
+        return stable(sorted(name for name in os.listdir(path)
+                             if name.endswith((".dist-info", ".egg-info", ".egg"))))
     except OSError:
         return None
 
@@ -107,7 +129,11 @@ def import_probe(directory, tail) -> str | None:
         names = os.listdir(directory)
     except OSError:
         return None
-    return stable(sorted(name for name in names if name == tail or name.startswith(tail + ".")))
+    return stable(sorted(
+        name for name in names
+        if (name == tail or name.startswith(tail + "."))
+        and name != "__pycache__" and not name.endswith((".pyc", ".pyo"))
+    ))
 
 
 def static_environment(environ=os.environ) -> dict:
@@ -172,6 +198,7 @@ class Roots:
         # Temporary directories: a file there is an input unless this export made it.
         temporary = {tempfile.gettempdir(), os.environ.get("TMPDIR", ""), "/tmp", "/var/tmp", "/dev/shm"}
         self.temporary = tuple(sorted({str(Path(path).resolve()) for path in temporary if path}))
+        self._triton_cached: tuple[str | None, str | None] = (None, None)
 
     @staticmethod
     def _under(path: str, roots) -> bool:
@@ -179,9 +206,16 @@ class Roots:
 
     def tool_cache(self, resolved: str) -> bool:
         """A tool-keyed cache, including one an exporter points Triton at after start (#1531)."""
+        if self._under(resolved, self.scratch):
+            return True
         triton = os.environ.get("TRITON_CACHE_DIR")
-        live = (os.path.realpath(triton),) if triton else ()
-        return self._under(resolved, self.scratch) or self._under(resolved, live)
+        if not triton:
+            return False
+        cached_raw, cached_real = self._triton_cached
+        if triton != cached_raw:
+            cached_real = os.path.realpath(triton)
+            self._triton_cached = (triton, cached_real)
+        return resolved == cached_real or resolved.startswith(cached_real.rstrip("/") + "/")
 
     def aliases(self):
         """Other mount points of the source tree (the dev shell's /workspace/cuteafd)."""
@@ -195,14 +229,9 @@ class Roots:
                     pass
         return self._aliases
 
-    def name(self, path) -> str | None:
-        """'src:<rel>' or 'build:<rel>'; None outside both (and for tool caches inside them)."""
-        try:
-            resolved = os.path.realpath(os.fsdecode(path))
-        except (TypeError, ValueError):
-            return None
-        if self.tool_cache(resolved):
-            return None  # a tool-keyed cache, even one placed in the build tree
+    def _name_resolved(self, resolved: str) -> str | None:
+        if _is_bytecode_path(resolved) or self.tool_cache(resolved):
+            return None  # bytecode debris or a tool-keyed cache, even inside source/build trees
         for alias in self.aliases():
             if resolved == alias or resolved.startswith(alias + "/"):
                 resolved = str(self.source) + resolved[len(alias):]
@@ -218,16 +247,22 @@ class Roots:
                 return prefix + resolved[len(root) + 1:]
         return None
 
+    def name(self, path) -> str | None:
+        """'src:<rel>' or 'build:<rel>'; None outside both (and for bytecode/tool caches inside them)."""
+        try:
+            resolved = os.path.realpath(os.fsdecode(path))
+        except (TypeError, ValueError):
+            return None
+        return self._name_resolved(resolved)
+
     def classify(self, path) -> tuple[str, str | None]:
         """('src'|'build', name), ('toolchain'|'scratch', None) or ('foreign', resolved)."""
-        name = self.name(path)
+        resolved = os.path.realpath(os.fsdecode(path))
+        if _is_bytecode_path(resolved) or self.tool_cache(resolved):
+            return "scratch", None
+        name = self._name_resolved(resolved)
         if name is not None:
             return name.partition(":")[0], name
-        resolved = os.path.realpath(os.fsdecode(path))
-        if "/__pycache__/" in resolved:
-            return "scratch", None
-        if self.tool_cache(resolved):
-            return "scratch", None
         if self._under(resolved, self.temporary):
             return "temp", resolved
         if self._under(resolved, self.toolchain) or "/site-packages/" in resolved or "/dist-packages/" in resolved:
@@ -255,6 +290,159 @@ def user_magic_present():
     return any(os.path.lexists(os.path.expanduser(name)) for name in ("~/.magic", "~/.magic.mgc"))
 
 
+_AST_CACHE: dict[str, object] = {}
+
+
+def _parse_ast_cached(path: Path):
+    """Parse a Python source file, cached by its content SHA-256."""
+    import ast
+    digest_val = file_digest(path)
+    if digest_val is None:
+        return None
+    cached = _AST_CACHE.get(digest_val)
+    if cached is not None:
+        return cached
+    try:
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+    except (OSError, SyntaxError, ValueError):
+        return None
+    if len(_AST_CACHE) > 256:
+        _AST_CACHE.clear()
+    _AST_CACHE[digest_val] = tree
+    return tree
+
+
+def _assign_target_names(node) -> set[str]:
+    import ast
+    names: set[str] = set()
+    if isinstance(node, ast.Name):
+        names.add(node.id)
+    elif isinstance(node, (ast.Tuple, ast.List)):
+        for elt in node.elts:
+            names.update(_assign_target_names(elt))
+    elif isinstance(node, ast.Starred):
+        names.update(_assign_target_names(node.value))
+    return names
+
+
+def _body_writes_name(nodes, name: str) -> bool:
+    """True when any statement nested under control flow binds or mutates ``name``."""
+    import ast
+    for node in nodes:
+        for child in ast.walk(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if child.name == name:
+                    return True
+            elif isinstance(child, ast.Assign):
+                if any(name in _assign_target_names(t) for t in child.targets):
+                    return True
+            elif isinstance(child, (ast.AnnAssign, ast.AugAssign)):
+                if name in _assign_target_names(child.target):
+                    return True
+            elif isinstance(child, ast.Delete):
+                if any(name in _assign_target_names(t) for t in child.targets):
+                    return True
+            elif isinstance(child, ast.Subscript) and isinstance(child.ctx, (ast.Store, ast.Del)):
+                if isinstance(child.value, ast.Name) and child.value.id == name:
+                    return True
+            elif isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute):
+                if isinstance(child.func.value, ast.Name) and child.func.value.id == name:
+                    return True
+    return False
+
+
+def _top_level_symbol_nodes(tree, name: str):
+    """Return the exact top-level AST statements defining/assigning ``name``, or None if ambiguous."""
+    import ast
+    matched = []
+    control = []
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if stmt.name == name:
+                matched.append(stmt)
+        elif isinstance(stmt, ast.Assign):
+            if any(name in _assign_target_names(t) for t in stmt.targets):
+                matched.append(stmt)
+            elif any(isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id == name
+                     for t in stmt.targets):
+                matched.append(stmt)
+        elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+            if name in _assign_target_names(stmt.target):
+                matched.append(stmt)
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            fn = stmt.value.func
+            if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id == name:
+                matched.append(stmt)
+        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for alias in stmt.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                if bound == name:
+                    matched.append(stmt)
+                    break
+        else:
+            control.append(stmt)
+    if not matched or _body_writes_name(control, name):
+        return None
+    return matched
+
+
+def _find_nested_def(parent, name: str):
+    """Find a unique FunctionDef/AsyncFunctionDef/ClassDef named ``name`` inside ``parent``."""
+    import ast
+    found = []
+
+    def walk(stmts):
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if stmt.name == name:
+                    found.append(stmt)
+                continue
+            for attr in ("body", "orelse", "finalbody"):
+                sub = getattr(stmt, attr, None)
+                if isinstance(sub, list):
+                    walk(sub)
+            for handler in getattr(stmt, "handlers", ()) or ():
+                walk(handler.body)
+            for case in getattr(stmt, "cases", ()) or ():
+                walk(case.body)
+
+    walk(parent.body)
+    return found[0] if len(found) == 1 else None
+
+
+def _resolve_pydef_nodes(tree, qualname: str):
+    """Resolve ``qualname`` inside ``tree`` to its AST node(s), or None if missing/ambiguous."""
+    import ast
+    parts = [part for part in qualname.split(".") if part and part != "<locals>"]
+    if not parts:
+        return None
+    top = _top_level_symbol_nodes(tree, parts[0])
+    if top is None:
+        return None
+    if len(parts) == 1:
+        return top
+    if len(top) != 1 or not isinstance(top[0], (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return None
+    current = top[0]
+    for part in parts[1:]:
+        current = _find_nested_def(current, part)
+        if current is None:
+            return None
+    return [current]
+
+
+def pydef_digest(path: Path, qualname: str) -> str | None:
+    """Line-number-independent AST digest of one Python definition or top-level binding."""
+    import ast
+    tree = _parse_ast_cached(path)
+    if tree is None:
+        return None
+    nodes = _resolve_pydef_nodes(tree, qualname)
+    if nodes is None:
+        return None
+    return digest("\n".join(ast.dump(node, include_attributes=False) for node in nodes).encode())
+
+
 def evaluate(roots: Roots, check: str):
     """The current value of one recorded check."""
     kind, _, rest = check.partition("|")
@@ -264,9 +452,14 @@ def evaluate(roots: Roots, check: str):
         return stat_kind(roots.path(rest))
     if kind == "list":
         return listing(roots.path(rest))
+    if kind == "dist":
+        return dist_listing(roots.path(rest))
     if kind == "import":
         directory, _, tail = rest.rpartition("|")
         return import_probe(roots.path(directory), tail)
+    if kind == "pydef":
+        location, _, qualname = rest.rpartition("|")
+        return pydef_digest(roots.path(location), qualname)
     if kind == "env":
         return os.environ.get(rest)
     if kind == "file-user-magic":
@@ -313,18 +506,32 @@ class Recorder:
         self.made_dirs: set[str] = set()
         self.temp_read: set[str] = set()
         self.temp_written: set[str] = set()
+        self.module_checks: dict[str, set[str]] = {}
+        self.import_checks: dict[str, set[str]] = {}
+        self.toplevel_checks: set[str] = set()
+        self._noted_module_files: set[str] = set()
         self.lock = threading.RLock()
         self.local = threading.local()
         self.active = False
         self.paused = 0
 
     # Observations -----------------------------------------------------------------
-    def _observe(self, check, value_fn):
+    def _observe(self, check, value_fn, *, import_fullname: str | None = None):
         with self.lock:
             if check not in self.checks:
                 self.checks[check] = value_fn()
             for scope in self.scopes:
                 scope.checks.add(check)
+            importing = getattr(self.local, "importing", 0)
+            imp_name = import_fullname or (getattr(self.local, "importing_name", None) if importing else None)
+            if imp_name:
+                self.import_checks.setdefault(imp_name, set()).add(check)
+            exec_stack = getattr(self.local, "exec_stack", None)
+            if exec_stack:
+                if not importing or import_fullname is not None:
+                    self.module_checks.setdefault(exec_stack[-1], set()).add(check)
+            elif not self.scopes and not importing and import_fullname is None:
+                self.toplevel_checks.add(check)
 
     def scope(self, closing=None):
         """Context collecting every observation (repeated or first) until it closes.
@@ -350,15 +557,16 @@ class Recorder:
     def recording(self) -> bool:
         return self.active and not self.paused and not getattr(self.local, "busy", False)
 
-    def guarded(self, method, *args) -> None:
+    def guarded(self, method, *args, **kwargs) -> None:
         """Run one observation with recording off for its own filesystem calls."""
+        previous = getattr(self.local, "busy", False)
         self.local.busy = True
         try:
-            method(*args)
+            method(*args, **kwargs)
         except Exception as error:
             self.unknown.add(f"recorder-error:{method.__name__}:{type(error).__name__}")
         finally:
-            self.local.busy = False
+            self.local.busy = previous
 
     def note_read(self, path) -> None:
         kind, name = self.roots.classify(path)
@@ -458,6 +666,15 @@ class Recorder:
             if not self.owned(resolved):
                 self._observe("list|" + name, lambda: listing(resolved))
 
+    def note_dist_listing(self, path) -> None:
+        kind, name = self.roots.classify(path)
+        if kind == "foreign":
+            self.unknown.add("list:" + name)
+        elif name is not None:
+            resolved = os.path.realpath(os.fsdecode(path))
+            if not self.owned(resolved):
+                self._observe("dist|" + name, lambda: dist_listing(resolved))
+
     def note_stat(self, path, kind_value) -> None:
         kind, name = self.roots.classify(path)
         if name is None or kind not in ("src", "build"):
@@ -467,12 +684,26 @@ class Recorder:
             return
         self._observe("stat|" + name, lambda: kind_value)
 
-    def note_import(self, directory, tail) -> None:
+    def note_import(self, directory, tail, *, fullname: str | None = None) -> None:
         kind, name = self.roots.classify(directory)
         if kind == "foreign":
             self.unknown.add("import-dir:" + name)
         elif name is not None:
-            self._observe("import|" + name + "|" + tail, lambda: import_probe(directory, tail))
+            self._observe("import|" + name + "|" + tail, lambda: import_probe(directory, tail),
+                          import_fullname=fullname)
+
+    def note_pydef(self, path, qualname: str) -> str | None:
+        """Record a pydef| check for ``qualname`` in ``path``; return the check key or None."""
+        kind, name = self.roots.classify(path)
+        if kind != "src" or name is None:
+            return None
+        resolved = Path(os.path.realpath(os.fsdecode(path)))
+        value = pydef_digest(resolved, qualname)
+        if value is None:
+            return None
+        check = f"pydef|{name}|{qualname}"
+        self._observe(check, lambda: value)
+        return check
 
     def note_env(self, name, value) -> None:
         if name in self.env_written:
@@ -693,27 +924,54 @@ class Recorder:
             setattr(os, function, patched)
 
     def _patch_imports(self):
-        from importlib.machinery import FileFinder
+        from importlib.machinery import FileFinder, SourceFileLoader
         recorder = self
         original = FileFinder.find_spec
 
         def find_spec(self, fullname, target=None):
             local = recorder.local
+            previous = getattr(local, "importing_name", None)
             local.importing = getattr(local, "importing", 0) + 1
+            local.importing_name = fullname
             try:
                 spec = original(self, fullname, target)
             finally:
                 local.importing -= 1
+                local.importing_name = previous
             if recorder.recording():
-                recorder.guarded(recorder.note_import, self.path, fullname.rpartition(".")[2])
+                recorder.guarded(recorder.note_import, self.path, fullname.rpartition(".")[2], fullname=fullname)
             return spec
         FileFinder.find_spec = find_spec
 
+        original_exec = SourceFileLoader.exec_module
+
+        def exec_module(self, module):
+            path = getattr(self, "path", None)
+            resolved = os.path.realpath(path) if isinstance(path, str) else None
+            stack = getattr(recorder.local, "exec_stack", None)
+            if stack is None:
+                stack = []
+                recorder.local.exec_stack = stack
+            pushed = resolved is not None and recorder.roots.name(resolved) is not None
+            if pushed:
+                stack.append(resolved)
+            try:
+                return original_exec(self, module)
+            finally:
+                if pushed:
+                    stack.pop()
+        SourceFileLoader.exec_module = exec_module
+
     # Results ----------------------------------------------------------------------
     def modules(self):
+        toolchain = self.roots.toolchain
         for module in list(sys.modules.values()):
             filename = getattr(module, "__file__", None)
-            if isinstance(filename, str):
+            if isinstance(filename, str) and filename not in self._noted_module_files:
+                self._noted_module_files.add(filename)
+                if ("/site-packages/" in filename or "/dist-packages/" in filename
+                        or self.roots._under(filename, toolchain)):
+                    continue
                 self.note_read(filename)
 
     def snapshot(self) -> dict:
@@ -758,11 +1016,31 @@ def note_read(path) -> None:
 BOOKKEEPING = {"b12x._lib.compiler": ("_compute_b12x_package_fingerprint",)}
 
 
+def _wrap_importlib_metadata(module) -> None:
+    fast_path = getattr(module, "FastPath", None)
+    if fast_path is None or getattr(fast_path.children, "_export_cache_wrapped", False):
+        return
+    original = fast_path.children
+
+    def children(self):
+        with paused():
+            result = original(self)
+        if ACTIVE is not None and ACTIVE.recording():
+            ACTIVE.guarded(ACTIVE.note_dist_listing, self.root or ".")
+        return result
+
+    children._export_cache_wrapped = True
+    fast_path.children = children
+
+
 def install_bookkeeping_pauses() -> None:
     import importlib.abc
     import importlib.util
 
     def wrap(module):
+        if module.__name__ == "importlib.metadata":
+            _wrap_importlib_metadata(module)
+            return
         for name in BOOKKEEPING.get(module.__name__, ()):
             original = getattr(module, name, None)
             if original is None or getattr(original, "_export_cache_paused", False):
@@ -774,9 +1052,11 @@ def install_bookkeeping_pauses() -> None:
             paused_call._export_cache_paused = True
             setattr(module, name, paused_call)
 
+    watched = set(BOOKKEEPING) | {"importlib.metadata"}
+
     class Finder(importlib.abc.MetaPathFinder):
         def find_spec(self, fullname, path, target=None):
-            if fullname not in BOOKKEEPING:
+            if fullname not in watched:
                 return None
             sys.meta_path.remove(self)
             try:
@@ -793,7 +1073,7 @@ def install_bookkeeping_pauses() -> None:
                 wrap(module)
             loader.exec_module = exec_module
             return spec
-    for name in BOOKKEEPING:
+    for name in watched:
         if name in sys.modules:
             wrap(sys.modules[name])
     sys.meta_path.insert(0, Finder())
@@ -931,17 +1211,22 @@ class Store:
         temporary.write_text(json.dumps(value))
         os.replace(temporary, path)
 
-    def lookup(self, identity_key: str, roots: Roots):
-        """(entry, checks) of the newest candidate whose checks all hold now, else None."""
+    def lookup_with_reason(self, identity_key: str, roots: Roots):
+        """Return ((entry, checks), None) on hit, or (None, reason_dict) on miss."""
         index = self.root / "identities" / identity_key[:2] / identity_key
         if not index.is_dir():
-            return None
+            return None, {"miss_reason": "no-entry"}
         candidates = sorted(index.glob("*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+        if not candidates:
+            return None, {"miss_reason": "no-entry"}
         values: dict[str, object] = {}
+        first_reason = None
         for candidate in candidates:
             try:
                 recorded = json.loads(candidate.read_text())
             except (OSError, ValueError):
+                if first_reason is None:
+                    first_reason = {"miss_reason": "corrupt-entry"}
                 continue
             for check, expected in recorded["checks"].items():
                 if check not in values:
@@ -950,16 +1235,25 @@ class Store:
                     except ValueError:
                         values[check] = object()
                 if values[check] != expected:
+                    if first_reason is None:
+                        first_reason = {"miss_reason": "check-changed", "first_diff": check}
                     break
             else:
                 entry = self.root / "entries" / recorded["entry"][:2] / (recorded["entry"] + ".json")
                 try:
                     value = json.loads(entry.read_text())
                 except (OSError, ValueError):
+                    if first_reason is None:
+                        first_reason = {"miss_reason": "corrupt-entry"}
                     continue
                 os.utime(candidate)
-                return value, recorded["checks"]
-        return None
+                return (value, recorded["checks"]), None
+        return None, (first_reason or {"miss_reason": "no-entry"})
+
+    def lookup(self, identity_key: str, roots: Roots):
+        """(entry, checks) of the newest candidate whose checks all hold now, else None."""
+        found, _ = self.lookup_with_reason(identity_key, roots)
+        return found
 
     def record(self, identity_key: str, checks: dict, entry: dict) -> str:
         entry_key = stable({"identity": identity_key, "checks": checks})
@@ -972,7 +1266,7 @@ class Store:
 def still_valid(roots: Roots, checks: dict) -> bool:
     """Source observations must not have changed while the export ran."""
     for check, expected in checks.items():
-        if check.startswith(("file|src:", "list|src:", "import|src:", "stat|src:")):
+        if check.startswith(("file|src:", "list|src:", "dist|src:", "import|src:", "stat|src:", "pydef|src:")):
             actual = evaluate(roots, check)
             if actual != expected:
                 stats("source-check-changed", check=check, expected=expected, actual=actual)
@@ -996,22 +1290,140 @@ def stats(event: str, **fields) -> None:
 
 
 FORK_MODULE = "file|src:third_party/sparkinfer/b12x/"
+# Cache/verification/scheduling plumbing never changes how an individual kernel compiles.
+CACHE_PLUMBING = frozenset({
+    "src:python/tools/lib/_export_cache.py",
+    "src:python/tools/lib/export_cache_site/sitecustomize.py",
+    "src:python/tools/lib/_export_jobs.py",
+    "src:python/tools/lib/_pinned_sparkinfer.py",
+    "src:scripts/build/verify-sparkinfer-source.py",
+    "src:scripts/build/kernel-records.py",
+})
 
 
 def is_fork_module(check: str) -> bool:
     return check.startswith(FORK_MODULE) and check.endswith(".py")
 
 
-class Executed:
-    """The fork sources one program's compilation depended on.
+def _is_compiler_prelude_name(name: str) -> bool:
+    return (
+        name == "src:third_party/sparkinfer/b12x/__init__.py"
+        or (name.startswith("src:third_party/sparkinfer/b12x/_lib/") and name.endswith(".py"))
+    )
 
-    Every file whose code ran while it compiled (sys.monitoring PY_START,
-    re-armed per program), each file's static import closure (module-level and
-    function-local imports: a constant used by running code was imported from
-    somewhere), and every module first imported meanwhile. A running module that
-    imports by computed name (import_module, __import__, a package __getattr__)
-    pulls in every loaded module of its package, so a lazily resolved constant
-    is still keyed.
+
+def _is_aot_driver_name(name: str) -> bool:
+    return name.startswith("src:python/tools/aot/") and name.endswith(".py")
+
+
+def _collect_code_globals(code) -> set[str]:
+    """All global names loaded by ``code`` or any nested code object it contains."""
+    import dis
+    import types
+    names: set[str] = set()
+    pending = [code]
+    while pending:
+        current = pending.pop()
+        for instr in dis.get_instructions(current):
+            if instr.opname in ("LOAD_GLOBAL", "LOAD_NAME") and isinstance(instr.argval, str):
+                names.add(instr.argval)
+        for const in current.co_consts:
+            if isinstance(const, types.CodeType):
+                pending.append(const)
+    return names
+
+
+def _node_free_globals(node) -> tuple[set[str], bool]:
+    """Return (free_global_names, dynamic_or_unsafe) for an AST definition or statement list."""
+    import ast
+    import builtins
+    builtin_names = set(dir(builtins))
+    nodes = node if isinstance(node, list) else [node]
+    bound: set[str] = set()
+    loaded: set[str] = set()
+    dynamic = False
+
+    def collect_bound(target):
+        if isinstance(target, ast.Name):
+            bound.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                collect_bound(elt)
+        elif isinstance(target, ast.Starred):
+            collect_bound(target.value)
+
+    for root_node in nodes:
+        for child in ast.walk(root_node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if child is not root_node:
+                    bound.add(child.name)
+                for arg in (*child.args.posonlyargs, *child.args.args, *child.args.kwonlyargs):
+                    bound.add(arg.arg)
+                if child.args.vararg:
+                    bound.add(child.args.vararg.arg)
+                if child.args.kwarg:
+                    bound.add(child.args.kwarg.arg)
+            elif isinstance(child, ast.ClassDef):
+                if child is not root_node:
+                    bound.add(child.name)
+            elif isinstance(child, ast.Lambda):
+                for arg in (*child.args.posonlyargs, *child.args.args, *child.args.kwonlyargs):
+                    bound.add(arg.arg)
+                if child.args.vararg:
+                    bound.add(child.args.vararg.arg)
+                if child.args.kwarg:
+                    bound.add(child.args.kwarg.arg)
+            elif isinstance(child, ast.Name):
+                if isinstance(child.ctx, (ast.Store, ast.Del)):
+                    bound.add(child.id)
+                elif isinstance(child.ctx, ast.Load):
+                    loaded.add(child.id)
+            elif isinstance(child, ast.NamedExpr):
+                collect_bound(child.target)
+            elif isinstance(child, ast.ExceptHandler) and child.name:
+                bound.add(child.name)
+            elif isinstance(child, (ast.Import, ast.ImportFrom)):
+                for alias in child.names:
+                    bound.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(child, ast.Call):
+                fn = child.func
+                if isinstance(fn, ast.Name) and fn.id in ("exec", "eval", "globals", "locals", "__import__"):
+                    dynamic = True
+                elif isinstance(fn, ast.Attribute) and fn.attr in ("spec_from_file_location", "import_module"):
+                    dynamic = True
+    return loaded - bound - builtin_names, dynamic
+
+
+def _top_level_import_map(tree) -> dict[str, list[tuple[int, str, str]]]:
+    """Map top-level imported local names to [(level, module, attr_or_empty), ...]."""
+    import ast
+    mapping: dict[str, list[tuple[int, str, str]]] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                local = alias.asname or alias.name.split(".")[0]
+                mapping.setdefault(local, []).append((0, alias.name, ""))
+        elif isinstance(stmt, ast.ImportFrom):
+            mod = stmt.module or ""
+            for alias in stmt.names:
+                if alias.name == "*":
+                    continue
+                local = alias.asname or alias.name
+                mapping.setdefault(local, []).append((stmt.level or 0, mod, alias.name))
+    return mapping
+
+
+class Executed:
+    """The repo sources one program's compilation depended on.
+
+    Every repo file whose code ran while it compiled (sys.monitoring PY_START,
+    re-armed per program), every module first imported meanwhile, every module
+    referenced by the program recipe (including pre-instantiated dataclasses,
+    classes and enums), and each file's transitive static + dynamic import
+    closure. Monolithic AOT driver scripts (python/tools/aot/*.py) are narrowed
+    to their actually-executed definitions via line-independent ``pydef|``
+    checks, failing closed to whole-file checks whenever anything is dynamic
+    or ambiguous.
     """
 
     TOOL_NAME = "cuteafd-export-cache"
@@ -1025,6 +1437,12 @@ class Executed:
                 sys.monitoring.use_tool_id(tool, self.TOOL_NAME)
                 self.tool = tool
                 break
+        self._file_names: dict[str, str | None] = {}
+        self._cached_sys_path: tuple[str, ...] | None = None
+        self._cached_search_roots: tuple[Path, ...] = ()
+        self._cached_top_names: set[str] = set()
+        self._module_file_cache: dict[tuple[str, tuple[Path, ...]], str | None] = {}
+        self.codes: set[tuple[str, str, str]] = set()
         self.files: set[str] = set()
         self.last_files: set[str] = set()
         self.closures: dict[str, frozenset] = {}
@@ -1035,94 +1453,444 @@ class Executed:
     def available(self) -> bool:
         return self.tool is not None
 
+    def _source_info(self, filename: str) -> tuple[str | None, str | None]:
+        """Return (realpath, src_name) for a trackable repo source file, else (None, None)."""
+        if not filename or filename.startswith("<"):
+            return None, None
+        cached = self._file_names.get(filename)
+        if cached is not None or filename in self._file_names:
+            return cached if cached is not None else (None, None)
+        resolved = os.path.realpath(filename)
+        name = self.roots.name(resolved)
+        if name is None or not name.startswith("src:") or name in CACHE_PLUMBING:
+            self._file_names[filename] = None
+            return None, None
+        info = (resolved, name)
+        self._file_names[filename] = info
+        return info
+
     def _start(self, code, offset):
-        filename = code.co_filename
-        if filename.startswith(self.fork):
-            self.files.add(filename)
+        resolved, _ = self._source_info(code.co_filename)
+        if resolved is not None:
+            self.files.add(resolved)
+            self.codes.add((resolved, code.co_qualname, code.co_name))
         return sys.monitoring.DISABLE
 
     def begin(self) -> None:
         self.files = set()
+        self.codes = set()
         self.loaded = {name for name, module in sys.modules.items() if getattr(module, "__file__", None)}
         if self.tool is not None:
             sys.monitoring.register_callback(self.tool, sys.monitoring.events.PY_START, self._start)
             sys.monitoring.set_events(self.tool, sys.monitoring.events.PY_START)
             sys.monitoring.restart_events()
 
-    def end(self) -> set[str]:
+    def pause(self) -> None:
+        if self.tool is not None:
+            sys.monitoring.set_events(self.tool, 0)
+
+    def resume(self) -> None:
+        if self.tool is not None:
+            sys.monitoring.set_events(self.tool, sys.monitoring.events.PY_START)
+            sys.monitoring.restart_events()
+
+    def close(self) -> None:
+        if self.tool is not None:
+            sys.monitoring.set_events(self.tool, 0)
+            sys.monitoring.free_tool_id(self.tool)
+            self.tool = None
+
+    def end(self, recipe=None) -> tuple[set[str], set[tuple[str, str]], set[str]]:
+        """Return (whole_files, driver_pydefs, driver_files_touched)."""
         if self.tool is None:
-            # No monitoring slot: every loaded fork module counts (coarse, sound).
-            return {module.__file__ for module in list(sys.modules.values())
-                    if isinstance(getattr(module, "__file__", None), str) and module.__file__.startswith(self.fork)}
+            # No monitoring slot: every loaded repo module counts (coarse, sound).
+            whole = set()
+            for module in list(sys.modules.values()):
+                filename = getattr(module, "__file__", None)
+                if isinstance(filename, str):
+                    resolved, _ = self._source_info(filename)
+                    if resolved is not None:
+                        whole.add(resolved)
+            return whole, set(), set()
         sys.monitoring.set_events(self.tool, 0)
-        result = set(self.files)
         self.last_files = set(self.files)
+        whole_files: set[str] = set()
+        driver_codes: dict[str, set[tuple[str, str]]] = {}
+        newly_imported: set[str] = set()
+
         for name, module in list(sys.modules.items()):
             filename = getattr(module, "__file__", None)
-            if name not in self.loaded and isinstance(filename, str) and filename.startswith(self.fork):
-                result.add(filename)
-        pending = list(result)
+            if name not in self.loaded and isinstance(filename, str):
+                resolved, _ = self._source_info(filename)
+                if resolved is not None:
+                    newly_imported.add(resolved)
+                    whole_files.add(resolved)
+
+        recipe_whole, recipe_driver_fns = recipe_sources(recipe, self.roots)
+        whole_files.update(recipe_whole)
+        recipe_lambda_codes = {
+            (os.path.realpath(fn.__code__.co_filename), fn.__code__.co_qualname): fn
+            for fn in recipe_driver_fns if fn.__code__.co_name == "<lambda>"
+        }
+        for fn in recipe_driver_fns:
+            resolved, src_name = self._source_info(fn.__code__.co_filename)
+            if resolved is not None and _is_aot_driver_name(src_name):
+                driver_codes.setdefault(resolved, set()).add((fn.__code__.co_qualname, fn.__code__.co_name))
+
+        for resolved, qualname, co_name in self.codes:
+            _, src_name = self._source_info(resolved)
+            if src_name is not None and _is_aot_driver_name(src_name) and resolved not in newly_imported:
+                driver_codes.setdefault(resolved, set()).add((qualname, co_name))
+            else:
+                whole_files.add(resolved)
+
+        driver_pydefs: set[tuple[str, str]] = set()
+        driver_files_touched: set[str] = set()
+        executed_by_file: dict[str, set[str]] = {}
+        for resolved, qualname, co_name in self.codes:
+            if co_name != "<module>":
+                executed_by_file.setdefault(resolved, set()).add(qualname)
+
+        for driver_path, code_entries in driver_codes.items():
+            if driver_path in whole_files:
+                continue
+            resolved_defs, imported_files = self._resolve_driver_defs(
+                driver_path, code_entries, recipe_lambda_codes
+            )
+            if resolved_defs is None:
+                whole_files.add(driver_path)
+            else:
+                driver_files_touched.add(driver_path)
+                for sym in resolved_defs:
+                    driver_pydefs.add((driver_path, sym))
+                whole_files.update(imported_files)
+
+        pending = list(whole_files)
         while pending:
             path = pending.pop()
-            for dependency in self.closure(path):
-                if dependency not in result:
-                    result.add(dependency)
+            deps = set(self.closure(path))
+            # Also include function-local imports inside functions that actually executed in `path`.
+            exec_quals = executed_by_file.get(path)
+            if exec_quals:
+                deps.update(self._executed_func_imports(path, exec_quals))
+            for dependency in deps:
+                if dependency not in whole_files:
+                    whole_files.add(dependency)
                     pending.append(dependency)
-        return result
+        return whole_files, driver_pydefs, driver_files_touched
+
+    def _resolve_driver_defs(self, driver_path: str, code_entries: set[tuple[str, str]],
+                             recipe_lambda_codes: dict) -> tuple[set[str] | None, set[str]]:
+        """Resolve executed defs in a python/tools/aot driver into pydef symbols + imported repo files.
+
+        Returns (None, empty) to fail closed to whole-file hashing whenever any
+        executed definition is dynamic, top-level, missing or ambiguous.
+        """
+        import builtins
+        import types
+        tree = _parse_ast_cached(Path(driver_path))
+        if tree is None:
+            return None, set()
+        import_map = _top_level_import_map(tree)
+        builtin_names = set(dir(builtins))
+        pending_syms: list[str] = []
+        seen_syms: set[str] = set()
+        imported_files: set[str] = set()
+
+        def resolve_import_entries(entries):
+            for level, mod, attr in entries:
+                for dep in self._resolve_import(driver_path, level, mod, (attr,) if attr else ()):
+                    imported_files.add(dep)
+
+        for qualname, co_name in code_entries:
+            if co_name == "<module>":
+                return None, set()
+            if co_name == "<lambda>":
+                fn = recipe_lambda_codes.get((driver_path, qualname))
+                if fn is not None:
+                    # The lambda's own bytecode is in recipe_identity; key its globals.
+                    for gname in _collect_code_globals(fn.__code__):
+                        if gname in builtin_names:
+                            continue
+                        if gname in import_map:
+                            resolve_import_entries(import_map[gname])
+                        elif gname in fn.__globals__:
+                            val = fn.__globals__[gname]
+                            if isinstance(val, types.ModuleType):
+                                mod_file = getattr(val, "__file__", None)
+                                if isinstance(mod_file, str):
+                                    dep, _ = self._source_info(mod_file)
+                                    if dep is not None:
+                                        imported_files.add(dep)
+                            elif isinstance(val, (types.FunctionType, type)):
+                                mod = sys.modules.get(getattr(val, "__module__", ""))
+                                mod_file = getattr(mod, "__file__", None) if mod else None
+                                dep, _ = self._source_info(mod_file) if isinstance(mod_file, str) else (None, None)
+                                if dep == driver_path:
+                                    pending_syms.append(val.__qualname__)
+                                elif dep is not None:
+                                    imported_files.add(dep)
+                            else:
+                                if _top_level_symbol_nodes(tree, gname) is None:
+                                    return None, set()
+                                pending_syms.append(gname)
+                        else:
+                            if _top_level_symbol_nodes(tree, gname) is None:
+                                return None, set()
+                            pending_syms.append(gname)
+                else:
+                    top = qualname.split(".")[0]
+                    if not top or top == "<lambda>":
+                        return None, set()
+                    pending_syms.append(top)
+            else:
+                pending_syms.append(qualname)
+
+        while pending_syms:
+            sym = pending_syms.pop()
+            if sym in seen_syms:
+                continue
+            nodes = _resolve_pydef_nodes(tree, sym)
+            if nodes is None:
+                if "<locals>" in sym:
+                    enclosing = sym.split(".")[0]
+                    if enclosing and enclosing != sym:
+                        pending_syms.append(enclosing)
+                        continue
+                return None, set()
+            free_names, dynamic = _node_free_globals(nodes)
+            if dynamic:
+                return None, set()
+            unresolved = []
+            for gname in free_names:
+                if gname in import_map:
+                    resolve_import_entries(import_map[gname])
+                elif _top_level_symbol_nodes(tree, gname) is not None:
+                    if gname not in seen_syms:
+                        pending_syms.append(gname)
+                else:
+                    unresolved.append(gname)
+            if unresolved:
+                if "<locals>" in sym:
+                    enclosing = sym.split(".")[0]
+                    if enclosing and enclosing != sym:
+                        pending_syms.append(enclosing)
+                        continue
+                return None, set()
+            seen_syms.add(sym)
+            for node in nodes:
+                imported_files.update(self._imports_from_node(driver_path, node))
+        return seen_syms, imported_files
 
     def closure(self, path: str) -> frozenset:
         # The parsed imports never change; dynamic imports keep accruing.
         if path not in self.closures:
             self.closures[path] = frozenset(self._imports(path))
-        result = self.closures[path] | frozenset(DYNAMIC_IMPORTS.get(path, ()))
+        dynamic = set()
+        for target in DYNAMIC_IMPORTS.get(path, ()):
+            resolved, _ = self._source_info(target)
+            if resolved is not None:
+                dynamic.add(resolved)
+        result = self.closures[path] | frozenset(dynamic)
         if path in self.unparsed:
             result |= frozenset(self._package_modules(path))  # loaded by now, not when parsed
         return result
 
-    def _module_file(self, name: str):
-        parts = name.split(".")
-        if not parts or parts[0] != "b12x":
+    def _base_roots_and_top_names(self) -> tuple[tuple[Path, ...], set[str]]:
+        current_path = tuple(sys.path)
+        if self._cached_sys_path == current_path:
+            return self._cached_search_roots, self._cached_top_names
+        roots = [self.roots.sparkinfer, self.roots.source / "python/tools/aot",
+                 self.roots.source / "python/tools/lib", self.roots.source / "scripts/build"]
+        for entry in current_path:
+            if not entry:
+                continue
+            resolved = os.path.realpath(entry)
+            name = self.roots._name_resolved(resolved)
+            if name is not None and name.startswith("src:"):
+                roots.append(Path(resolved))
+        seen: set[str] = set()
+        ordered: list[Path] = []
+        top_names: set[str] = set()
+        for root in roots:
+            key = str(root)
+            if key not in seen and root.is_dir():
+                seen.add(key)
+                ordered.append(root)
+                try:
+                    for item in os.listdir(root):
+                        if item == "__pycache__" or item.startswith("."):
+                            continue
+                        top_names.add(item[:-3] if item.endswith(".py") else item)
+                except OSError:
+                    pass
+        self._cached_sys_path = current_path
+        self._cached_search_roots = tuple(ordered)
+        self._cached_top_names = top_names
+        self._module_file_cache.clear()
+        return self._cached_search_roots, self._cached_top_names
+
+    def _module_file(self, name: str) -> str | None:
+        if not name:
             return None
-        base = Path(self.fork).parent.joinpath(*parts)
-        for candidate in (base / "__init__.py", base.with_suffix(".py")):
-            if candidate.is_file():
-                return str(candidate)
-        return None
+        base_roots, top_names = self._base_roots_and_top_names()
+        head = name.split(".", 1)[0]
+        if head not in top_names:
+            return None
+        cache_key = (name, base_roots)
+        if cache_key in self._module_file_cache:
+            return self._module_file_cache[cache_key]
+        parts = name.split(".")
+        result = None
+        for root in base_roots:
+            base = root.joinpath(*parts)
+            for candidate in (base / "__init__.py", base.with_suffix(".py")):
+                if candidate.is_file():
+                    resolved, _ = self._source_info(str(candidate))
+                    if resolved is not None:
+                        result = resolved
+                        break
+            if result is not None:
+                break
+        self._module_file_cache[cache_key] = result
+        return result
 
-    def _imports(self, path: str):
-        import ast
-        try:
-            text = Path(path).read_text()
-            tree = ast.parse(text)
-        except (OSError, SyntaxError, ValueError):
-            self.unparsed.add(path)  # unreadable: everything loaded near it counts
-            return set()
-        relative = Path(path).relative_to(Path(self.fork).parent).with_suffix("")
-        parts = list(relative.parts)
-        package = parts[:-1] if parts[-1] != "__init__" else parts[:-1]
-        if parts[-1] == "__init__":
-            package = parts[:-1]
-        found = set()
+    def _package_parts(self, path: str, search_roots: tuple[Path, ...]) -> list[str]:
+        p = Path(path)
+        for root in search_roots:
+            try:
+                relative = p.relative_to(root).with_suffix("")
+            except ValueError:
+                continue
+            parts = list(relative.parts)
+            return parts[:-1]
+        return []
 
-        def add(name):
-            pieces = name.split(".")
+    def _resolve_import(self, origin_path: str, level: int, module: str, names) -> set[str]:
+        base_roots, _ = self._base_roots_and_top_names()
+        found: set[str] = set()
+
+        def add(dotted: str):
+            pieces = [piece for piece in dotted.split(".") if piece]
             for index in range(1, len(pieces) + 1):
                 file = self._module_file(".".join(pieces[:index]))
                 if file:
                     found.add(file)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    add(alias.name)
-            elif isinstance(node, ast.ImportFrom):
-                if node.level:
-                    base = package[:len(package) - (node.level - 1)] if node.level > 1 else package
-                    module = ".".join(base + ([node.module] if node.module else []))
+
+        if level:
+            package = self._package_parts(origin_path, base_roots)
+            base = package[:len(package) - (level - 1)] if level > 1 else package
+            target_mod = ".".join(base + ([module] if module else []))
+            rel_dir = Path(origin_path).parent
+            for _ in range(level - 1):
+                rel_dir = rel_dir.parent
+            if module:
+                rel_base = rel_dir.joinpath(*module.split("."))
+                for candidate in (rel_base / "__init__.py", rel_base.with_suffix(".py")):
+                    if candidate.is_file():
+                        dep, _ = self._source_info(str(candidate))
+                        if dep is not None:
+                            found.add(dep)
+            for alias_name in names:
+                if alias_name and alias_name != "*":
+                    sub_base = (rel_dir.joinpath(*module.split(".")) if module else rel_dir) / alias_name
+                    for candidate in (sub_base / "__init__.py", sub_base.with_suffix(".py")):
+                        if candidate.is_file():
+                            dep, _ = self._source_info(str(candidate))
+                            if dep is not None:
+                                found.add(dep)
+        else:
+            target_mod = module
+        add(target_mod)
+        for alias_name in names:
+            if alias_name and alias_name != "*":
+                add((target_mod + "." if target_mod else "") + alias_name)
+        return found
+
+    def _imports_from_node(self, path: str, node) -> set[str]:
+        import ast
+        found: set[str] = set()
+        for child in ast.walk(node):
+            if isinstance(child, ast.Import):
+                for alias in child.names:
+                    found.update(self._resolve_import(path, 0, alias.name, ()))
+            elif isinstance(child, ast.ImportFrom):
+                found.update(self._resolve_import(
+                    path, child.level or 0, child.module or "",
+                    tuple(alias.name for alias in child.names),
+                ))
+        return found
+
+    @staticmethod
+    def _is_cached_decorator(decorator) -> bool:
+        import ast
+        if isinstance(decorator, ast.Call):
+            decorator = decorator.func
+        if isinstance(decorator, ast.Name):
+            return decorator.id in ("lru_cache", "cache", "cached_property")
+        if isinstance(decorator, ast.Attribute):
+            return decorator.attr in ("lru_cache", "cache", "cached_property")
+        return False
+
+    def _module_level_imports(self, path: str, tree) -> set[str]:
+        """Walk module-level, class-body, and @*cache-decorated function imports (never unrelated unexecuted functions)."""
+        import ast
+        found: set[str] = set()
+
+        def walk_scope(stmts):
+            for stmt in stmts:
+                if isinstance(stmt, ast.Import):
+                    for alias in stmt.names:
+                        found.update(self._resolve_import(path, 0, alias.name, ()))
+                elif isinstance(stmt, ast.ImportFrom):
+                    found.update(self._resolve_import(
+                        path, stmt.level or 0, stmt.module or "",
+                        tuple(alias.name for alias in stmt.names),
+                    ))
+                elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if any(self._is_cached_decorator(d) for d in stmt.decorator_list):
+                        found.update(self._imports_from_node(path, stmt))
+                elif isinstance(stmt, ast.ClassDef):
+                    walk_scope(stmt.body)
                 else:
-                    module = node.module or ""
-                add(module)
-                for alias in node.names:
-                    add(module + "." + alias.name)
+                    for attr in ("body", "orelse", "finalbody"):
+                        sub = getattr(stmt, attr, None)
+                        if isinstance(sub, list):
+                            walk_scope(sub)
+                    for handler in getattr(stmt, "handlers", ()) or ():
+                        walk_scope(handler.body)
+                    for case in getattr(stmt, "cases", ()) or ():
+                        walk_scope(case.body)
+
+        walk_scope(tree.body)
+        return found
+
+    def _executed_func_imports(self, path: str, qualnames: set[str]) -> set[str]:
+        """Function-local imports inside functions that actually executed in ``path``."""
+        tree = _parse_ast_cached(Path(path))
+        if tree is None:
+            return set()
+        found: set[str] = set()
+        for qualname in qualnames:
+            nodes = _resolve_pydef_nodes(tree, qualname)
+            if nodes is None and "<locals>" in qualname:
+                nodes = _resolve_pydef_nodes(tree, qualname.split(".")[0])
+            if nodes is None:
+                continue
+            for node in nodes:
+                found.update(self._imports_from_node(path, node))
+        return found
+
+    def _imports(self, path: str):
+        try:
+            text = Path(path).read_text()
+            tree = _parse_ast_cached(Path(path))
+            if tree is None:
+                raise ValueError("unparseable")
+        except (OSError, SyntaxError, ValueError):
+            self.unparsed.add(path)  # unreadable: everything loaded near it counts
+            return set()
+        found = self._module_level_imports(path, tree)
         # Imports by computed name: every module this file's code ever imported
         # through importlib.import_module (prelude or program; recorded by the
         # wrapper installed at bootstrap). Lazy package __getattr__ resolves
@@ -1133,32 +1901,39 @@ class Executed:
 
     def _package_modules(self, path: str):
         directory = os.path.dirname(path)
-        return {module.__file__ for module in list(sys.modules.values())
-                if isinstance(getattr(module, "__file__", None), str)
-                and module.__file__.startswith(directory + "/")}
+        result = set()
+        for module in list(sys.modules.values()):
+            filename = getattr(module, "__file__", None)
+            if isinstance(filename, str):
+                resolved = os.path.realpath(filename)
+                if resolved.startswith(directory + "/"):
+                    dep, _ = self._source_info(resolved)
+                    if dep is not None:
+                        result.add(dep)
+        return result
 
 
-# A fork pin bump rewrites the lock, which manifests embed, so whole-command
-# entries key it. An exported program does not embed it: the fork files it
-# compiled from are keyed by content (and lock verification proves the tree is
-# the locked one), so one kernel edit re-exports only the programs that read it.
-# CUTEAFD_BUILD_KIND selects which programs an invocation exports, never how any
-# single program compiles, so WIP and release share identical per-program entries.
+# A fork pin bump rewrites the lock and pyproject.toml, which manifests embed, so
+# whole-command entries key them. An exported program does not embed them: the
+# fork files it compiled from are keyed by content (and lock verification proves
+# the tree is the locked one), so one kernel edit re-exports only the programs
+# that read it. CUTEAFD_BUILD_KIND selects which programs an invocation exports,
+# never how any single program compiles, so WIP and release share entries.
 PROGRAM_NEUTRAL_CHECKS = frozenset({
     "file|src:third_party/sparkinfer.lock.json",
+    "file|src:third_party/sparkinfer/pyproject.toml",
     "env|CUTEAFD_BUILD_KIND",
 })
 
 
 class ProgramCache:
-    """Per-program reuse inside one recorded export (export_b12x_dsv4_aot.py).
+    """Per-program reuse inside one recorded export (dsv4, vision, audio, fp8_moe, exl3, v41_fp8).
 
-    A program's key is its identity (what the exporter passes: names, row
-    capacities, geometry and the arguments its recipe can read) plus every
-    observation the process had made before the program loop (the exporter and
-    the modules it imported) and every observation made while the program
-    compiled, including the source of every module loaded by then. Available
-    only under a live recorder: without one nothing is reused or stored.
+    A program's key is its static identity plus ONLY the minimal compiler-runtime
+    prelude (``b12x/_lib`` bootstrap + top-level compile env/data reads) and the
+    exact repo sources, import-time checks, shadow-import probes and observations
+    that compiling this single program depended on. Available only under a live
+    recorder: without one nothing is reused or stored.
     """
 
     def __init__(self, output_dir):
@@ -1170,47 +1945,164 @@ class ProgramCache:
         self.prelude: set[str] = set()
         self.hits = self.misses = self.uncacheable = 0
         self.unidentified: list[str] = []
+        self.miss_reasons: dict[str, int] = {}
+        self.first_diffs: dict[str, int] = {}
+        self._file_to_modules: dict[str, set[str]] = {}
+        self._indexed_modules: set[str] = set()
+        self._sys_path_snapshot: tuple[str, ...] | None = None
+        self._src_sys_path: list[tuple[str, str]] = []
+        self._shadow_probes_cache: dict[str, set[str]] = {}
+
+    def _refresh_module_index(self) -> None:
+        roots = self.recorder.roots
+        toolchain = roots.toolchain
+        for modname, module in list(sys.modules.items()):
+            if modname in self._indexed_modules:
+                continue
+            filename = getattr(module, "__file__", None)
+            if not isinstance(filename, str):
+                continue
+            self._indexed_modules.add(modname)
+            if "/site-packages/" in filename or "/dist-packages/" in filename or roots._under(filename, toolchain):
+                continue
+            resolved = os.path.realpath(filename)
+            if roots._name_resolved(resolved) is not None:
+                self._file_to_modules.setdefault(resolved, set()).add(modname)
+
+    def _source_sys_path(self) -> list[tuple[str, str]]:
+        current = tuple(sys.path)
+        if self._sys_path_snapshot == current:
+            return self._src_sys_path
+        roots = self.recorder.roots
+        entries: list[tuple[str, str]] = []
+        for entry in current:
+            if not entry:
+                continue
+            dir_resolved = os.path.realpath(entry)
+            name = roots._name_resolved(dir_resolved)
+            if name is not None and name.startswith("src:"):
+                entries.append((dir_resolved, name))
+        self._sys_path_snapshot = current
+        self._src_sys_path = entries
+        self._shadow_probes_cache.clear()
+        return entries
+
+    def _import_checks_for_file(self, resolved: str) -> set[str]:
+        checks: set[str] = set()
+        modnames = self._file_to_modules.get(resolved, ())
+        with self.recorder.lock:
+            for modname in modnames:
+                parts = modname.split(".")
+                for i in range(1, len(parts) + 1):
+                    checks.update(self.recorder.import_checks.get(".".join(parts[:i]), ()))
+        # Also synthesize shadow-import probes for source sys.path entries preceding this file's root.
+        src_paths = self._source_sys_path()
+        for modname in modnames:
+            top_pkg = modname.split(".")[0]
+            if not top_pkg or top_pkg == "__main__":
+                continue
+            cached_probes = self._shadow_probes_cache.get(top_pkg)
+            if cached_probes is not None:
+                checks.update(cached_probes)
+                continue
+            probes: set[str] = set()
+            for dir_resolved, name in src_paths:
+                self.recorder.guarded(self.recorder.note_import, dir_resolved, top_pkg)
+                probes.add(f"import|{name}|{top_pkg}")
+                if resolved.startswith(dir_resolved + "/"):
+                    break
+            self._shadow_probes_cache[top_pkg] = probes
+            checks.update(probes)
+        return checks
 
     def start(self) -> None:
         if self.enabled:
             self.recorder.modules()
+            self._refresh_module_index()
             with self.recorder.lock:
-                # Fork modules key a program only through what that program ran
-                # (Executed below); everything else the exporter read keys all.
-                self.prelude = {check for check in self.recorder.checks if not is_fork_module(check)}
                 if set(self.recorder.unknown):
                     self.enabled = False  # the prelude itself escaped the record
+                    return
+                prelude: set[str] = set()
+                # Minimal compiler-runtime prelude: b12x/_lib bootstrap modules + their import-time checks.
+                for check in list(self.recorder.checks):
+                    if check.startswith("file|") and _is_compiler_prelude_name(check[5:]):
+                        prelude.add(check)
+                        resolved = str(self.recorder.roots.path(check[5:]).resolve())
+                        prelude.update(self.recorder.module_checks.get(resolved, ()))
+                        for modname in self._file_to_modules.get(resolved, ()):
+                            parts = modname.split(".")
+                            for i in range(1, len(parts) + 1):
+                                prelude.update(self.recorder.import_checks.get(".".join(parts[:i]), ()))
+                # Top-level env vars and non-.py data files (e.g. LUT JSON / capacity constants)
+                # read directly before start() so cached startup reads never escape per-program keys.
+                for check in self.recorder.toplevel_checks:
+                    if check.startswith(("env|", "file-user-magic|")):
+                        prelude.add(check)
+                    elif check.startswith("file|src:") and not check.endswith(".py"):
+                        prelude.add(check)
+                self.prelude = prelude - PROGRAM_NEUTRAL_CHECKS
             self.executed = Executed(self.recorder.roots)
+
+    def close(self) -> None:
+        executed = getattr(self, "executed", None)
+        if executed is not None:
+            executed.close()
+
+    def pause_execution_tracking(self):
+        """Suspend execution tracking and recording around post-compile validators."""
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _pause():
+            if not self.enabled:
+                yield
+                return
+            self.executed.pause()
+            with paused():
+                try:
+                    yield
+                finally:
+                    self.executed.resume()
+        return _pause()
 
     def key(self, identity: dict) -> str:
         return stable({"schema": SCHEMA, "layer": "program", "toolchain": self.toolchain, **identity})
 
-    def lookup(self, identity: dict, *, validate_metadata=None):
+    def lookup(self, identity: dict, *, validate_metadata=None, output_dir=None):
         """Restore a hit's files into the output directory; return its metadata, else None.
 
         When ``validate_metadata`` is supplied, it runs on the cached metadata
-        before any blob is restored into ``self.output``: raising aborts the
+        before any blob is restored into ``output_dir``: raising aborts the
         lookup fail-closed with zero files written; returning ``False`` treats
         the entry as a cache miss without restoring files.
         """
         if not self.enabled:
             return None
+        target_dir = Path(output_dir).resolve() if output_dir is not None else self.output
         key = self.key(identity)
         with paused():
-            found = self.store.lookup(key, self.recorder.roots)
+            found, miss_info = self.store.lookup_with_reason(key, self.recorder.roots)
         if found is None:
+            reason = (miss_info or {}).get("miss_reason", "no-entry")
+            self.miss_reasons[reason] = self.miss_reasons.get(reason, 0) + 1
+            first_diff = (miss_info or {}).get("first_diff")
+            if first_diff:
+                self.first_diffs[first_diff] = self.first_diffs.get(first_diff, 0) + 1
             return None
         entry, checks = found
         metadata = entry["metadata"]
         if validate_metadata is not None and validate_metadata(metadata) is False:
+            self.miss_reasons["metadata-rejected"] = self.miss_reasons.get("metadata-rejected", 0) + 1
             return None
         with paused():
             for name, item in entry["files"].items():
-                if not self.store.get_blob(item["blob"], self.output / name, item["mode"]):
+                if not self.store.get_blob(item["blob"], target_dir / name, item["mode"]):
+                    self.miss_reasons["missing-blob"] = self.miss_reasons.get("missing-blob", 0) + 1
                     return None
         # Restored files are this export's outputs exactly as if it had written them.
         for name in entry["files"]:
-            self.recorder.guarded(self.recorder.note_write, self.output / name)
+            self.recorder.guarded(self.recorder.note_write, target_dir / name)
         # Keep the reused program's inputs in the invocation's record.
         with self.recorder.lock:
             for check, value in checks.items():
@@ -1218,56 +2110,223 @@ class ProgramCache:
         self.hits += 1
         return metadata
 
-    def scope(self):
+    def scope(self, recipe=None):
         if not self.enabled:
             from contextlib import nullcontext
             return nullcontext(None)
         self.executed.begin()
 
         def closing(scope):
-            for path in self.executed.end():
+            whole_files, driver_pydefs, driver_files = self.executed.end(recipe=recipe)
+            self._refresh_module_index()
+            for path in whole_files:
                 self.recorder.note_read(path)
+                with self.recorder.lock:
+                    mod_checks = set(self.recorder.module_checks.get(path, ()))
+                scope.checks.update(mod_checks)
+                scope.checks.update(self._import_checks_for_file(path))
+            for path, sym in driver_pydefs:
+                if self.recorder.note_pydef(path, sym) is None:
+                    self.recorder.note_read(path)
+            for path in driver_files:
+                with self.recorder.lock:
+                    mod_checks = {
+                        c for c in self.recorder.module_checks.get(path, ())
+                        if not (c.startswith("file|src:") and c.endswith(".py"))
+                    }
+                scope.checks.update(mod_checks)
+                scope.checks.update(self._import_checks_for_file(path))
         return self.recorder.scope(closing)
 
-    def store_program(self, identity: dict, scope, files, metadata) -> None:
+    def store_program(self, identity: dict, scope, files, metadata, *, output_dir=None) -> None:
         if not self.enabled or scope is None:
             return
+        target_dir = Path(output_dir).resolve() if output_dir is not None else self.output
         trace = os.environ.get("CUTEAFD_EXPORT_CACHE_TRACE")
-        if trace:  # diagnostics: which fork sources key each program
+        if trace:  # diagnostics: which sources key each program
             with open(trace, "a") as handle:
-                handle.write(json.dumps({"label": identity.get("label"), "executed": sorted(self.executed.last_files),
-                                         "keyed": sorted(name for name in scope.checks if is_fork_module(name))}) + "\n")
+                handle.write(json.dumps({
+                    "label": identity.get("label") or identity.get("stem"),
+                    "executed": sorted(self.executed.last_files),
+                    "keyed": sorted(name for name in scope.checks if name.startswith(("file|src:", "pydef|src:"))),
+                }) + "\n")
         if scope.unknown:
             self.uncacheable += 1
             return
         with self.recorder.lock:
             names = (self.prelude | scope.checks) - PROGRAM_NEUTRAL_CHECKS
-            checks = {name: self.recorder.checks[name] for name in names if name in self.recorder.checks}
+            checks = {
+                name: self.recorder.checks[name]
+                for name in names
+                if name in self.recorder.checks
+                and not (name.startswith("file|") and name[5:] in CACHE_PLUMBING)
+            }
         stored = {}
         with paused():
             for name in files:
-                path = self.output / name
+                path = target_dir / name
                 stored[name] = {"blob": self.store.put_blob(path), "mode": path.stat().st_mode & 0o777}
             self.store.record(self.key(identity), checks, {"files": stored, "metadata": metadata})
         self.misses += 1
 
     def report(self) -> None:
         if self.enabled:
+            extra = {}
+            if self.unidentified:
+                extra["example"] = self.unidentified[0].replace(" ", "_")
+            if self.miss_reasons:
+                extra["miss_reasons"] = ",".join(f"{k}:{v}" for k, v in sorted(self.miss_reasons.items()))
+            if self.first_diffs:
+                top_check, top_count = max(self.first_diffs.items(), key=lambda item: (item[1], item[0]))
+                extra["top_diff"] = f"{top_check}({top_count})"
             stats("programs", layer="program", hits=self.hits, misses=self.misses, uncacheable=self.uncacheable,
-                  unidentified=len(self.unidentified),
-                  **({"example": self.unidentified[0].replace(" ", "_")} if self.unidentified else {}))
+                  unidentified=len(self.unidentified), **extra)
+
+
+def standalone_program_cache(output_dir) -> ProgramCache | None:
+    """Return a started ProgramCache for standalone exporters outside compare-sm-exports.py."""
+    main_mod = sys.modules.get("__main__")
+    if getattr(main_mod, "PROGRAM_RECORDER", None) is not None or getattr(main_mod, "PROGRAM_PLANS", None) is not None:
+        return None
+    cache = ProgramCache(output_dir)
+    if not cache.enabled:
+        return None
+    cache.start()
+    return cache if cache.enabled else None
 
 
 class Unidentifiable(Exception):
     """A recipe captured a value the cache cannot name; that program is never reused."""
 
 
+def _const_fingerprint(value, depth=0):
+    import types
+    if depth > 8:
+        return repr(value)
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return [type(value).__name__, value]
+    if isinstance(value, bytes):
+        return ["bytes", value.hex()]
+    if value is Ellipsis:
+        return ["ellipsis"]
+    if isinstance(value, (tuple, frozenset)):
+        items = [_const_fingerprint(item, depth + 1) for item in value]
+        return [type(value).__name__, sorted(items, key=stable) if isinstance(value, frozenset) else items]
+    if isinstance(value, types.CodeType):
+        return _code_fingerprint(value, depth + 1)
+    return ["repr", type(value).__name__, repr(value)]
+
+
+def _code_fingerprint(code, depth=0) -> list:
+    """Line-number-independent identity of a Python code object."""
+    return [
+        code.co_code.hex(),
+        [_const_fingerprint(c, depth) for c in code.co_consts],
+        list(code.co_names),
+        list(code.co_varnames),
+        list(code.co_freevars),
+        list(code.co_cellvars),
+        code.co_argcount,
+        code.co_posonlyargcount,
+        code.co_kwonlyargcount,
+        code.co_flags,
+        code.co_exceptiontable.hex(),
+    ]
+
+
+def recipe_sources(value, roots: Roots, depth=0) -> tuple[set[str], list]:
+    """Return (whole_source_files, aot_driver_functions) referenced by a program recipe."""
+    import dataclasses
+    import enum
+    import functools
+    import types
+    whole: set[str] = set()
+    driver_fns: list = []
+
+    def add_module_file(modname: str | None) -> None:
+        if not modname:
+            return
+        mod = sys.modules.get(modname)
+        filename = getattr(mod, "__file__", None) if mod is not None else None
+        if isinstance(filename, str):
+            resolved = os.path.realpath(filename)
+            name = roots.name(resolved)
+            if name is not None and name.startswith("src:") and name not in CACHE_PLUMBING:
+                if not _is_aot_driver_name(name):
+                    whole.add(resolved)
+
+    def walk(item, level: int) -> None:
+        if level > 12 or item is None or isinstance(item, (bool, int, float, str, bytes)):
+            return
+        if isinstance(item, (list, tuple, frozenset, set)):
+            for elem in item:
+                walk(elem, level + 1)
+            return
+        if isinstance(item, dict):
+            for k, v in item.items():
+                walk(k, level + 1)
+                walk(v, level + 1)
+            return
+        if isinstance(item, functools.partial):
+            walk(item.func, level + 1)
+            walk(item.args, level + 1)
+            walk(item.keywords, level + 1)
+            return
+        if isinstance(item, types.MethodType):
+            walk(item.__func__, level + 1)
+            walk(item.__self__, level + 1)
+            return
+        if isinstance(item, types.FunctionType):
+            co_file = item.__code__.co_filename
+            if isinstance(co_file, str) and not co_file.startswith("<"):
+                resolved = os.path.realpath(co_file)
+                name = roots.name(resolved)
+                if name is not None and name.startswith("src:") and name not in CACHE_PLUMBING:
+                    if _is_aot_driver_name(name):
+                        driver_fns.append(item)
+                    else:
+                        whole.add(resolved)
+            for cell in (item.__closure__ or ()):
+                walk(cell.cell_contents, level + 1)
+            walk(item.__defaults__, level + 1)
+            walk(item.__kwdefaults__, level + 1)
+            return
+        if isinstance(item, types.ModuleType):
+            filename = getattr(item, "__file__", None)
+            if isinstance(filename, str):
+                resolved = os.path.realpath(filename)
+                name = roots.name(resolved)
+                if name is not None and name.startswith("src:") and name not in CACHE_PLUMBING:
+                    whole.add(resolved)
+            return
+        if isinstance(item, type):
+            for cls in item.__mro__:
+                add_module_file(getattr(cls, "__module__", None))
+            return
+        if isinstance(item, enum.Enum):
+            for cls in type(item).__mro__:
+                add_module_file(getattr(cls, "__module__", None))
+            return
+        if dataclasses.is_dataclass(item) and not isinstance(item, type):
+            for cls in type(item).__mro__:
+                add_module_file(getattr(cls, "__module__", None))
+            for field in dataclasses.fields(item):
+                walk(getattr(item, field.name), level + 1)
+            return
+        for cls in type(item).__mro__:
+            add_module_file(getattr(cls, "__module__", None))
+
+    walk(value, depth)
+    return whole, driver_fns
+
+
 def recipe_identity(value, depth=0):
     """A stable description of what a program recipe (a closure) captured.
 
-    Functions and classes are named, not hashed: their code is a recorded file
-    read. Plain data, dataclasses, enums, dtypes and partials are described by
-    value. Anything else (an object whose repr is an address) is unidentifiable.
+    Functions carry their line-independent bytecode fingerprint plus captured
+    closure and default values. Classes and modules are named; plain data,
+    dataclasses, enums, dtypes and partials are described by value. Anything
+    else (an object whose repr is an address) is unidentifiable.
     """
     import dataclasses
     import enum
@@ -1296,7 +2355,7 @@ def recipe_identity(value, depth=0):
         return ["method", recipe_identity(value.__func__, depth + 1), recipe_identity(value.__self__, depth + 1)]
     if isinstance(value, types.FunctionType):
         closure = [recipe_identity(cell.cell_contents, depth + 1) for cell in (value.__closure__ or ())]
-        return ["function", value.__module__, value.__qualname__, closure,
+        return ["function", value.__module__, value.__qualname__, _code_fingerprint(value.__code__), closure,
                 recipe_identity(value.__defaults__, depth + 1), recipe_identity(value.__kwdefaults__, depth + 1)]
     if isinstance(value, (type, types.ModuleType, types.BuiltinFunctionType)):
         return ["named", getattr(value, "__module__", None) or "", getattr(value, "__qualname__", None) or value.__name__]

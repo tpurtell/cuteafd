@@ -136,15 +136,19 @@ def run(args) -> int:
     identity_key = cache.stable(identity)
     label = Path(next((part for part in command if part.endswith(".py")), command[0])).name
     started = time.monotonic()
-    found = store.lookup(identity_key, roots)
+    found, miss_info = store.lookup_with_reason(identity_key, roots)
     if found is not None:
         entry, _ = found
         if restore(store, entry, roots):
             cache.stats("hit", layer="invocation", exporter=label, files=len(entry["files"]),
                         seconds=round(time.monotonic() - started, 3))
             return 0
+        miss_info = {"miss_reason": "missing-blob"}
     if os.environ.get("CUTEAFD_EXPORT_CACHE_REQUIRE_HIT") == "1":
-        cache.stats("required-hit-missed", layer="invocation", exporter=label)
+        extra_req = {"miss_reason": miss_info["miss_reason"]} if miss_info else {}
+        if miss_info and "first_diff" in miss_info:
+            extra_req["first_diff"] = miss_info["first_diff"]
+        cache.stats("required-hit-missed", layer="invocation", exporter=label, **extra_req)
         return 3
     watched = ([Path(os.path.realpath(path)) for path in args.output]
                if args.output else output_roots(command, roots.build))
@@ -203,8 +207,11 @@ def run(args) -> int:
     # the pin (manifests, and digests of them compiled into headers), so outputs
     # are never carried across a pin bump. Programs are (ProgramCache).
     store.record(identity_key, record["checks"], entry)
+    extra_miss = {"miss_reason": miss_info["miss_reason"]} if miss_info else {}
+    if miss_info and "first_diff" in miss_info:
+        extra_miss["first_diff"] = miss_info["first_diff"]
     cache.stats("miss", layer="invocation", exporter=label, checks=len(record["checks"]),
-                files=len(files), seconds=seconds)
+                files=len(files), seconds=seconds, **extra_miss)
     return 0
 
 
@@ -231,6 +238,7 @@ def restore(store, entry, roots: cache.Roots) -> bool:
 def summarise(path: Path) -> int:
     events = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
     rows = {("invocation", kind): (0, 0.0) for kind in ("hit", "miss", "bypassed")}
+    miss_diffs: dict[str, int] = {}
     for event in events:
         if event["event"] == "programs":
             for field, kind in (("hits", "hit"), ("misses", "miss"),
@@ -238,12 +246,20 @@ def summarise(path: Path) -> int:
                 key = ("program", kind)
                 count, seconds = rows.get(key, (0, 0.0))
                 rows[key] = (count + int(event.get(field, 0)), seconds)
+            if event.get("top_diff"):
+                diff = str(event["top_diff"])
+                miss_diffs[diff] = miss_diffs.get(diff, 0) + 1
         else:
             key = (event.get("layer"), event["event"])
             count, seconds = rows.get(key, (0, 0.0))
             rows[key] = (count + 1, seconds + float(event.get("seconds", 0)))
+            if event["event"] == "miss" and event.get("first_diff"):
+                diff = str(event["first_diff"])
+                miss_diffs[diff] = miss_diffs.get(diff, 0) + 1
     for (layer, kind), (count, seconds) in sorted(rows.items()):
         print(f"{layer}\t{kind}\t{count}\t{seconds:.1f}s")
+    for diff, count in sorted(miss_diffs.items(), key=lambda item: (-item[1], item[0]))[:10]:
+        print(f"miss_diff\t{diff}\t{count}")
     return 0
 
 

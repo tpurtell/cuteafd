@@ -318,14 +318,37 @@ def test_compile_inputs_still_invalidate_stage0(tmp_path, monkeypatch, compiler_
     elif changed == "args":
         payload = {**payload, "args": ["--geometry", "glm"]}
     elif changed == "global":
-        (tmp_path / "scripts/build/geometry.json").write_text('{"tile": 128}')
+        (tmp_path / "scripts/build/mxfp4-layouts.json").write_text('{"tile": 128}')
     elif changed == "helper":
-        (tmp_path / "scripts/build/dev-toolchain.py").write_text("TOOLCHAIN = 'changed'\n")
+        lib = tmp_path / "python/tools/lib"
+        lib.mkdir(parents=True, exist_ok=True)
+        (lib / "_pinned_sparkinfer.py").write_text("PIN = 'changed'\n")
     elif changed == "environment":
         monkeypatch.setenv("CUTEAFD_EXL3_ROUTE_BLOCKS", "changed")
     else:
         monkeypatch.setenv("CUTEAFD_EXPORT_IMAGE_ID", "sha256:new-toolchain")
     assert records.job_candidates(tmp_path, prior, records.stage0_inputs(tmp_path, payload, (12, 0))) == ["job-global-inputs"]
+
+
+def test_unrelated_scripts_docker_and_placement_jobs_do_not_invalidate_stage0(tmp_path, compiler_inputs):
+    payload, exporter = compiler_inputs
+    inputs = records.stage0_inputs(tmp_path, payload, (12, 0))
+    prior = {"stage0_inputs": inputs, "source_reads_sha256": {
+        str(exporter.relative_to(tmp_path)): records.digest(exporter.read_bytes())}}
+    # Adding/editing placement-jobs.json, unrelated build scripts, docker files,
+    # or non-codegen python/tools/lib files must never bust Stage-0 replay.
+    for rel, content in (
+        ("scripts/build/placement-jobs.json", '{"all": [["new_expert", "package_fp8_moe_aot.py", []]]}\n'),
+        ("scripts/build/placement-sources.json", '{"schema": 1}\n'),
+        ("scripts/build/stage-release-source.sh", "echo edited\n"),
+        ("docker/Dockerfile.release", "FROM scratch\n"),
+        ("python/tools/lib/deepseek_v4_benchmark.py", "BENCH = 2\n"),
+        ("python/tools/lib/_export_cache.py", "SCHEMA = 99\n"),
+    ):
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+        assert records.job_candidates(tmp_path, prior, records.stage0_inputs(tmp_path, payload, (12, 0))) == []
 
 
 @pytest.fixture
