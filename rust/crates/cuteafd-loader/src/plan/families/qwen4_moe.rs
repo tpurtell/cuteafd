@@ -247,7 +247,7 @@ impl FamilyModel for Model {
     fn cache_geometry(&self, options: crate::serving_capacity::CacheOptions)
         -> Result<Option<crate::serving_capacity::FamilyCacheGeometry>, crate::serving_capacity::CacheGeometryError> {
         use crate::serving_capacity::{
-            qwen_cache_geometry_rows, qwen_graphs::qwen_cache_geometry_placed_rows, CacheGeometryError,
+            qwen_cache_geometry_rows_for_moe_rht128, qwen_graphs::qwen_cache_geometry_placed_rows, CacheGeometryError,
         };
         if !(1..=2).contains(&options.coordinator_ranks) || options.native_mtp_layers > 1 {
             return Err(CacheGeometryError::Unsupported {
@@ -257,7 +257,9 @@ impl FamilyModel for Model {
         }
         let mtp = options.native_mtp_layers == 1;
         if options.coordinator_ranks == 1 {
-            qwen_cache_geometry_rows(&self.cfg, self.cfg.layers, mtp, options.qwen_kv, 64)
+            qwen_cache_geometry_rows_for_moe_rht128(
+                &self.cfg, self.cfg.layers, mtp, options.qwen_kv, 64, 1, 0,
+            )
                 .map_err(|error| CacheGeometryError::Unsupported {
                     family: "qwen4_moe",
                     what: if error.to_string().contains("kv") { "unsupported Qwen4 MoE KV format" } else { "invalid Qwen4 MoE cache geometry" },

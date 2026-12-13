@@ -1875,7 +1875,7 @@ if [[ -n "$p3_check_phase" ]]; then
     release_kv_cache p3_check_value "$key"
     p3_check_settings+=("$key=$p3_check_value")
     [[ "$p3_check_value" == "$default" ]] || p3_candidate=1
-    if [[ "$family" == qwen3_5 && "$key" == GQA_KV_CACHE && "$p3_check_value" == i4mr ]]; then
+    if [[ ( "$family" == qwen3_5 || "$family" == qwen4_moe ) && "$key" == GQA_KV_CACHE && "$p3_check_value" == i4mr ]]; then
       p3_check_rtx_needed=1
     fi
     if [[ "$family" == qwen3_5 && "$key" == DRAFT_KV_CACHE && "$(get SPECULATOR)" == mtp && "$p3_check_value" != bf16 ]]; then
@@ -1910,6 +1910,11 @@ if [[ -n "$p3_check_phase" ]]; then
     if [[ -n "$(get DECODE_ROWS)" ]]; then
       p3_check_settings+=("DECODE_ROWS=$(get DECODE_ROWS)")
     fi
+    if [[ "$family" == qwen4_moe ]]; then
+      for key in SPARK_COUNT SPARK_HOSTS DECODE_GRAPH_BUCKETS VISION; do
+        [[ -z "$(get "$key")" ]] || p3_check_settings+=("$key=$(get "$key")")
+      done
+    fi
   fi
 fi
 if ((p3_candidate)); then
@@ -1922,6 +1927,12 @@ if ((p3_candidate)); then
     p3_check_speculator="$(get SPECULATOR auto)"
   fi
   if [[ "$family" == qwen3_5 && "$(get SPECULATOR)" == mtp ]]; then p3_check_speculator=mtp; fi
+  if ((p3_check_rtx_needed)) && [[ "$family" == qwen4_moe ]]; then
+    p3_qwen4_spec="$(get SPECULATOR)"
+    if [[ "$p3_qwen4_spec" == mtp || "$p3_qwen4_spec" == dflash2 ]]; then
+      p3_check_speculator="$p3_qwen4_spec"
+    fi
+  fi
   kv_check_rc=0
   docker run --rm --network none -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" \
     -v "$kv_check_config:/run/cuteafd-${p3_check_phase}-kv-check.config:ro" "$coordinator_image" cuteafd plan "$snapshot" \
@@ -1942,8 +1953,9 @@ if ((standalone_family)) && [[ -n "$wip_slot" ]]; then
     release_die "WIP slot $wip_slot has no '$serve' command; build the slot from a commit that serves $family"
 fi
 
-# GQA_KV_CACHE: fp8 (default), bf16, K1 integer records, or opt-in unrotated BMS pages
-# (i4m, i8:i4m; rotated i4mr/i8:i4mr stay refused).
+# GQA_KV_CACHE: fp8 (default), bf16, K1 integer records, opt-in unrotated BMS pages
+# (i4m, i8:i4m), or opt-in rotated BMS i4mr on 1x RTX 0-Spark Qwen4 MoE (qwen4 FlashNext,
+# 2x RTX, Sparks, and i8:i4mr stay refused).
 if [[ "$family" == qwen4 || "$family" == qwen4_moe ]]; then
   release_kv_cache kv_cache GQA_KV_CACHE
 fi

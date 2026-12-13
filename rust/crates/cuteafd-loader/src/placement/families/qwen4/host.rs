@@ -335,8 +335,26 @@ pub fn unsolved_ledger(host: &QwenHost, media_cache: u64, pages: u64)
 /// the aggregate a dual executor's concatenated snapshot also stores.
 pub fn prefix_geometry(cfg: &Qwen4Config, layers: usize, mtp: bool,
     kv: cuteafd_core::GqaRowServingLayout) -> Result<cuteafd_core::prefix::HostCacheGeometry, Refusal> {
-    let cache = crate::serving_capacity::qwen_cache_geometry(cfg, layers, mtp, kv)
-        .map_err(|error| Refusal::InvalidFact(format!("Qwen host prefix geometry: {error:#}")))?;
+    prefix_geometry_for_moe_rht128(cfg, layers, mtp, kv, false)
+}
+
+/// Header-only host prefix geometry allowing rotated BMS `i4mr` when the caller
+/// has already admitted the qualified 1-RTX 0-Spark Qwen4 MoE topology.
+pub fn prefix_geometry_for_moe_rht128(
+    cfg: &Qwen4Config,
+    layers: usize,
+    mtp: bool,
+    kv: cuteafd_core::GqaRowServingLayout,
+    allow_rotated_i4mr: bool,
+) -> Result<cuteafd_core::prefix::HostCacheGeometry, Refusal> {
+    let cache = if allow_rotated_i4mr {
+        crate::serving_capacity::qwen_cache_geometry_rows_bms_candidate(
+            cfg, layers, mtp, kv, crate::families::qwen4::VERIFY_ROWS,
+        )
+    } else {
+        crate::serving_capacity::qwen_cache_geometry(cfg, layers, mtp, kv)
+    }
+    .map_err(|error| Refusal::InvalidFact(format!("Qwen host prefix geometry: {error:#}")))?;
     let rank = cache.ranks.first().ok_or_else(|| Refusal::InvalidFact("Qwen host cache has no owner".into()))?;
     Ok(cuteafd_core::prefix::HostCacheGeometry { unit_rows: cache.logical_unit_rows,
         page_bytes: rank.persistent_unit_bytes, mark_bytes: rank.retained_mark_bytes, draft_bytes: 0, draft_page_bytes: 0 })

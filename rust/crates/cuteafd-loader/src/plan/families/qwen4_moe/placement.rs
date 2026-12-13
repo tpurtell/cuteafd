@@ -286,8 +286,9 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
         use crate::placement::families::qwen4::moe_plan::MoeDrafter;
         // One validated descriptor serves program selection and owner geometry.
         let drafter_config = opts.qwen4_moe_drafter_snapshot.as_deref().map(ParsedDrafter::read).transpose()?;
-        let mark = crate::serving_capacity::qwen_cache_geometry_rows(cfg, cfg.layers, shape.mtp,
-            shape.kv_format, shape.decode_rows)?.ranks[0].retained_mark_bytes;
+        let mark = crate::serving_capacity::qwen_cache_geometry_rows_for_moe_rht128(
+            cfg, cfg.layers, shape.mtp, shape.kv_format, shape.decode_rows, shape.rtx, shape.sparks,
+        )?.ranks[0].retained_mark_bytes;
         let entries = opts.prefix_entries(cfg.family_id());
         let warm = opts.qwen4_moe_warm_hf_home.as_ref().map(|home| -> anyhow::Result<_> {
             anyhow::ensure!(shape.rtx == 1 && !shape.mtp && shape.kv_format.bms_layout().is_none(),

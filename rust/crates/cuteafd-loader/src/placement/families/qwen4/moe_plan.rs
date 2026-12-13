@@ -23,7 +23,8 @@ use super::{
     encoder::QwenEncoders,
     experts::QwenExperts,
     host::{
-        mtp_pinned_logits_bytes, pinned_logits_bytes_rows, prefix_geometry, prefix_quota, scoring_logits_bytes_rows,
+        mtp_pinned_logits_bytes, pinned_logits_bytes_rows, prefix_geometry, prefix_geometry_for_moe_rht128,
+        prefix_quota, scoring_logits_bytes_rows,
         HostMemory, PleHost, QwenHost, UploadInputs,
     },
     moe_experts::{
@@ -880,6 +881,24 @@ pub(crate) fn host_owners_with_warm(
     remote: bool,
     warm: Option<WarmRingLayout>,
 ) -> Result<QwenHost> {
+    host_owners_inner(
+        cfg, s, table, embedding_bytes, memory, context, remote, warm,
+        is_public_rht128_i4mr(s.rtx, s.sparks, s.kv_format),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn host_owners_inner(
+    cfg: &Qwen4Config,
+    s: &Shape,
+    table: &crate::formats::mapped_preload::MappedPlacement,
+    embedding_bytes: u64,
+    memory: HostMemory,
+    context: u64,
+    remote: bool,
+    warm: Option<WarmRingLayout>,
+    allow_rotated_i4mr: bool,
+) -> Result<QwenHost> {
     let vocab = cfg.vocab_size as u64;
     let mapped = cfg.ple_layers.first().is_some_and(|&layer| layer < cfg.layers);
     ensure!(mapped && table.mapped == 1 && table.table_bytes > 0 && table.preloaded == 0 && table.preloaded_bytes == 0,
@@ -905,7 +924,7 @@ pub(crate) fn host_owners_with_warm(
     let (prefix_quota, prefix_chunk) = if s.host_cache_bytes == Some(0) {
         (0, 0)
     } else {
-        let target = prefix_geometry(cfg, cfg.layers, s.mtp, s.kv_format)?;
+        let target = prefix_geometry_for_moe_rht128(cfg, cfg.layers, s.mtp, s.kv_format, allow_rotated_i4mr)?;
         let geometry = match warm {
             Some(layout) => layout.host_geometry(target)?,
             None => target,
@@ -1200,6 +1219,18 @@ pub struct QwenMoe<'a> {
     compact: Option<CompactCore>,
 }
 
+/// True iff `(rtx, sparks, kv_format)` is in the publicly promoted `1×RTX` Qwen4 MoE
+/// rotated-BMS (`i4mr`) opt-in scope (#493): single RTX coordinator, zero Sparks, uniform
+/// `GQA_KV_CACHE=i4mr`. Every other tuple (`i8:i4mr`, `2×RTX`, Spark topologies, etc.)
+/// returns `false` and stays fail-closed (`NeedsBmsRollout`).
+pub fn is_public_rht128_i4mr(
+    rtx: usize,
+    sparks: usize,
+    kv_format: GqaRowServingLayout,
+) -> bool {
+    rtx == 1 && sparks == 0 && kv_format == GqaRowServingLayout::I4mr
+}
+
 impl<'a> QwenMoe<'a> {
     /// `pending_code[rank]` is the loaded-code owner of coordinator `rank`'s own
     /// `Model::selected_programs`, measured (runtime) or forecast (planner).
@@ -1212,7 +1243,8 @@ impl<'a> QwenMoe<'a> {
         pending_code: Vec<u64>,
         blas_head: BlasHead,
     ) -> Result<Self> {
-        Self::new_inner(model, shape, budgets, expert, core, pending_code, blas_head, false)
+        let allow_rotated_i4mr = is_public_rht128_i4mr(shape.rtx, shape.sparks, shape.kv_format);
+        Self::new_inner(model, shape, budgets, expert, core, pending_code, blas_head, allow_rotated_i4mr)
     }
 
     /// Crate-private BMS candidate constructor admitting rotated `i4mr` while keeping public `new()`
@@ -1803,7 +1835,7 @@ impl<'a> QwenMoe<'a> {
         }
 
         let hop_spec = self.hop_spec();
-        let host_cache = host_owners_with_warm(cfg, s, table, embedding_bytes, memory, context, false, self.warm_mark_layout())?.prefix_quota > 0;
+        let host_cache = host_owners_inner(cfg, s, table, embedding_bytes, memory, context, false, self.warm_mark_layout(), self.allow_rotated_i4mr)?.prefix_quota > 0;
         let ple_layer = cfg.ple_layers.first().copied().filter(|&layer| layer < layers);
         let emb = if s.embedding_home == EmbeddingHome::Device(0) {
             usize::try_from(self.embedding_bytes)?
@@ -1893,7 +1925,7 @@ impl<'a> QwenMoe<'a> {
         for (choice, &prefix) in self.counts.iter().enumerate() {
             let act = Activation::choice(1, choice);
             let remote = s.sparks > 0 && (prefix < layers || s.mtp_on_sparks);
-            for mut component in host_owners_with_warm(cfg, s, table, embedding_bytes, memory, context, remote, self.warm_mark_layout())?.components(max)? {
+            for mut component in host_owners_inner(cfg, s, table, embedding_bytes, memory, context, remote, self.warm_mark_layout(), self.allow_rotated_i4mr)?.components(max)? {
                 component.activation = act.clone();
                 c.components.push(component);
             }
@@ -2482,7 +2514,7 @@ impl<'a> QwenMoe<'a> {
             Pin::Auto => self.context.maximum,
         };
         let remote = s.sparks > 0 && (local.len() < cfg.layers || s.mtp_on_sparks);
-        let host = host_owners_with_warm(cfg, s, table, embedding_bytes, memory, context, remote, self.warm_mark_layout())?;
+        let host = host_owners_inner(cfg, s, table, embedding_bytes, memory, context, remote, self.warm_mark_layout(), self.allow_rotated_i4mr)?;
         self.verify_embedding_owners(solved, embedding_bytes)?;
         let emb = if s.embedding_home == EmbeddingHome::Device(0) {
             usize::try_from(embedding_bytes)?
@@ -6634,12 +6666,23 @@ pub(crate) mod tests {
         let core_59 = core.with_bms_rht128_exports();
         let core_87 = core.with_live_and_bms_rht128_exports();
 
-        // 1. Public QwenMoe::new MUST stay fail-closed (NeedsBmsRollout) on i4mr and i8:i4mr even on 62/91 kits.
-        for rotated in [GqaRowServingLayout::I4mr, GqaRowServingLayout::I8I4mr] {
-            let s = text(1, 0, Some(40), false, 4096, 1, rotated);
-            let err = recipe(&model, &s, sampled_budgets(&s), &expert, &core_59).err()
-                .expect("public QwenMoe::new must refuse rotated BMS");
-            assert!(err.to_string().contains("BMS page format"), "{rotated}: {err:#}");
+        // 1. Public QwenMoe::new admits 1-RTX 0-Spark i4mr on 59/87 kits while keeping
+        //    i8:i4mr, 2-RTX i4mr, and Spark i4mr fail-closed (NeedsBmsRollout).
+        let s_pub_ok = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::I4mr);
+        let pub_solved = recipe(&model, &s_pub_ok, sampled_budgets(&s_pub_ok), &expert, &core_59)?.admit()?;
+        assert!(pub_solved.facts.allocations.iter().any(|a|
+            a.location == Location::coordinator(0)
+            && a.group == cuteafd_core::RHT128_SIGN_TABLES_OWNER
+            && a.bytes == 5_120
+        ), "public 1-RTX 0-Spark i4mr must charge exact 5,120 B rht128-sign-tables");
+        for bad in [
+            text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::I8I4mr),
+            text(2, 0, Some(40), false, 4096, 1, GqaRowServingLayout::I4mr),
+            text(1, 1, Some(40), false, 4096, 1, GqaRowServingLayout::I4mr),
+        ] {
+            let err = recipe(&model, &bad, sampled_budgets(&bad), &expert, &core_59).err()
+                .expect("public QwenMoe::new must refuse i8:i4mr, 2-RTX i4mr, and Spark i4mr");
+            assert!(err.to_string().contains("BMS page format"), "{bad:?}: {err:#}");
         }
 
         // 2. Private candidate refuses i8:i4mr, native MTP, live_core, and 56-kit missing the 3 i4mr exports.

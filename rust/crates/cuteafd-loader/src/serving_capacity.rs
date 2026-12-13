@@ -940,6 +940,23 @@ pub fn qwen_cache_geometry_rows(
     qwen_cache_geometry_rows_inner(cfg, layers, mtp, kv_format, decode_rows, false)
 }
 
+/// Qwen4 MoE cache geometry honoring `moe_plan::is_public_rht128_i4mr(rtx, sparks, kv_format)`.
+/// Keeps `i8:i4mr`, `2×RTX`, Spark topologies, native MTP, and `decode_rows > 64` fail-closed.
+pub fn qwen_cache_geometry_rows_for_moe_rht128(
+    cfg: &Qwen4Config,
+    layers: usize,
+    mtp: bool,
+    kv_format: GqaRowServingLayout,
+    decode_rows: usize,
+    rtx: usize,
+    sparks: usize,
+) -> Result<FamilyCacheGeometry, CacheGeometryError> {
+    let allow_rotated_i4mr =
+        cfg.architecture == crate::families::qwen4::config::Qwen4Architecture::Moe
+            && crate::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(rtx, sparks, kv_format);
+    qwen_cache_geometry_rows_inner(cfg, layers, mtp, kv_format, decode_rows, allow_rotated_i4mr)
+}
+
 /// Crate-private BMS candidate geometry admitting rotated `i4mr` while keeping `i8:i4mr`,
 /// native MTP, and `decode_rows > 64` fail-closed. Public callers must use
 /// [`qwen_cache_geometry_rows`].

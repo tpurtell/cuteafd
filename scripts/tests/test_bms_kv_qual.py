@@ -352,7 +352,9 @@ def test_family_registry_matches_repo_family_keys_sh():
     with pytest.raises(ValueError, match="unsupported"):
         mod.parse_bms_formats("i8:i4m", mod.resolve_family_spec("glm5"))
     with pytest.raises(ValueError, match="unsupported"):
-        mod.parse_bms_formats("i4mr", mod.resolve_family_spec("qwen4_moe"))
+        mod.parse_bms_formats("i8:i4mr", mod.resolve_family_spec("qwen4_moe"))
+    with pytest.raises(ValueError, match="unsupported"):
+        mod.parse_bms_formats("i4mr", mod.resolve_family_spec("qwen4"))
 
     # hy4_flash integer/BMS pairing emits SWA_KV_CACHE=i8 automatically.
     assert mod._kv_launch_pairs(mod.resolve_family_spec("hy4_flash"), "i4m") == [
@@ -631,7 +633,7 @@ def test_g8_exactness_invariance_and_exact_refusal_matching(tmp_path: Path):
         live_fail_closed=False,
     )
     by_id = {c.case_id: c for c in checks}
-    assert "refuse_rotated_i4mr" in by_id
+    assert "refuse_rotated_i4mr" not in by_id
     assert "refuse_rotated_i8_i4mr" in by_id
     assert "refuse_native_mtp_with_bms" in by_id
     assert "refuse_decode_rows_gt_64" in by_id
@@ -660,7 +662,6 @@ def test_g8_exactness_invariance_and_exact_refusal_matching(tmp_path: Path):
 
     # Exact verbatim refusal outputs MUST pass!
     exact_outputs = {
-        "refuse_rotated_i4mr": "GQA_KV_CACHE=i4mr is not a qwen4_moe KV cache format (supported: fp8, bf16, i8, i8:i4, i4, i8:i4m, i4m)",
         "refuse_rotated_i8_i4mr": "GQA KV cache i8:i4mr is a BMS page format (Design B i4m) that no family serves in this build yet",
         "refuse_native_mtp_with_bms": "Error: qwen4_moe BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off",
         "refuse_decode_rows_gt_64": "Error: BMS KV pages need DECODE_ROWS of at most 64 (got 128)",
@@ -4121,34 +4122,42 @@ def test_allow_rotated_bms_opt_in_admits_i4mr_with_rht128_owner_and_keeps_i8_i4m
     q4moe = mod.resolve_family_spec("qwen4_moe")
     glm5 = mod.resolve_family_spec("glm5")
 
-    # Wave 1 public promotion: 1xRTX qwen3_8 and qwen3_5 accept i4mr without --allow-rotated-bms
-    # while keeping i8:i4mr refused; still-private families (qwen4_moe) remain strictly fail-closed.
+    # Public promotion (#493): 1xRTX qwen3_8, qwen3_5, and 1xRTX 0-Spark qwen4_moe accept i4mr
+    # without --allow-rotated-bms while keeping i8:i4mr refused; still-private families (qwen4, lfm3)
+    # remain strictly fail-closed.
+    q4 = mod.resolve_family_spec("qwen4")
     assert mod.parse_bms_formats("i4mr,i4m", q38) == ["i4mr", "i4m"]
     assert mod.parse_bms_formats("i4mr,i4m", q35) == ["i4mr", "i4m"]
+    assert mod.parse_bms_formats("i4mr,i4m", q4moe) == ["i4mr", "i4m"]
     with pytest.raises(ValueError, match="unsupported"):
         mod.parse_bms_formats("i8:i4mr", q38)
     with pytest.raises(ValueError, match="unsupported"):
         mod.parse_bms_formats("i8:i4mr", q35)
     with pytest.raises(ValueError, match="unsupported"):
-        mod.parse_bms_formats("i4mr", q4moe)
+        mod.parse_bms_formats("i8:i4mr", q4moe)
+    with pytest.raises(ValueError, match="unsupported"):
+        mod.parse_bms_formats("i4mr", q4)
     with pytest.raises(ValueError, match="unsupported"):
         mod.parse_bms_formats("i4mr", mod.resolve_family_spec("lfm3"))
 
     # Opt-in accepts i4mr on still-private GQA families while keeping i8:i4mr and MLA i4mr refused.
-    assert mod.parse_bms_formats("i4mr,i4m", q4moe, allow_rotated_bms=True) == ["i4mr", "i4m"]
+    assert mod.parse_bms_formats("i4mr,i4m", q4, allow_rotated_bms=True) == ["i4mr", "i4m"]
     with pytest.raises(ValueError, match="unsupported"):
         mod.parse_bms_formats("i8:i4mr", q38, allow_rotated_bms=True)
     with pytest.raises(ValueError, match="unsupported"):
         mod.parse_bms_formats("i8:i4mr", q35, allow_rotated_bms=True)
     with pytest.raises(ValueError, match="unsupported"):
+        mod.parse_bms_formats("i8:i4mr", q4moe, allow_rotated_bms=True)
+    with pytest.raises(ValueError, match="unsupported"):
         mod.parse_bms_formats("i4mr", glm5, allow_rotated_bms=True)
 
-    # 1xRTX qwen3_8 and qwen3_5 both build full i4mr plans without --allow-rotated-bms,
+    # 1xRTX 0-Spark qwen3_8, qwen3_5, and qwen4_moe build full i4mr plans without --allow-rotated-bms,
     # while 2xRTX, 3xRTX, and Spark configs stay refused unless --allow-rotated-bms is passed.
     plan = None
     for fam, model_id, base_fmt, base_port in [
         ("qwen3_8", "Qwen/Qwen3.8-27B-FP8", "fp8", 8797),
         ("qwen3_5", "Qwen/Qwen3.5-9B", "i8", 8810),
+        ("qwen4_moe", "Qwen/Qwen4-35B-A3B-FP8", "fp8", 8798),
     ]:
         fam_dir = tmp_path / fam
         fam_dir.mkdir()
@@ -4626,10 +4635,12 @@ def test_wave2_minimax_i4mr_and_mimo_i8_i4mr_public_optin_contract(tmp_path: Pat
     assert mod.parse_bms_formats("i4mr,i4m", minimax) == ["i4mr", "i4m"]
     assert mod.parse_bms_formats("i8:i4mr,i8:i4m", mimo) == ["i8:i4mr", "i8:i4m"]
     # Unpromoted families and unsupported partner formats stay refused publicly.
+    q4 = mod.resolve_family_spec("qwen4")
     for fmt, spec in [
         ("i8:i4mr", minimax),
         ("i4mr", mimo),
-        ("i4mr", q4moe),
+        ("i8:i4mr", q4moe),
+        ("i4mr", q4),
         ("i4mr", lfm3),
     ]:
         with pytest.raises(ValueError, match="unsupported"):

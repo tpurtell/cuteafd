@@ -1957,9 +1957,13 @@ impl<'a> Qwen4Engine<'a> {
         prefill_rows: usize, prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,
         pages: usize, slots: usize, decode_rows: usize,
         kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
+        let allow_rotated_i4mr = cfg.architecture == Qwen4Architecture::Moe
+            && cuteafd_loader::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
+                ranks.len(), 0, kv_format,
+            );
         Self::new_placed_with_decode_rows_inner(
             library, cfg, weights, ple, owners, ranks, max_context, prefill_rows, prefill_shape,
-            pages, slots, decode_rows, kv_format, embedding, false,
+            pages, slots, decode_rows, kv_format, embedding, allow_rotated_i4mr,
         )
     }
 
@@ -2362,6 +2366,16 @@ impl<'a> Qwen4Engine<'a> {
             if let Some(layers) = mtp.layers() {
                 ensure!(layers == [self.cfg.layers], "Qwen MTP expert layer IDs differ from model");
             }
+        }
+        if self.kv_format == cuteafd_core::GqaRowServingLayout::I4mr {
+            let sparks = experts.transport.len();
+            ensure!(
+                self.cfg.architecture == Qwen4Architecture::Moe
+                    && cuteafd_loader::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
+                        self.gdn_banks.len(), sparks, self.kv_format,
+                    ),
+                "Qwen4 MoE GQA_KV_CACHE=i4mr requires 1x RTX with local experts (0 Sparks)"
+            );
         }
         if self.gdn_banks.len() == 2 {
             let ranks = [0, 1].map(|rank| crate::shared::peer_split::RankDevice {

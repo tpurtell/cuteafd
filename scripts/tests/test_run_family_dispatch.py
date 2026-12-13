@@ -1456,6 +1456,26 @@ if "--resolve-settings-only" in args:
             if decode_rows.isdigit() and int(decode_rows) > 64:
                 print(f"Error: unsupported --decode-rows={decode_rows} for qwen3_5 (supported up to 64)", file=sys.stderr)
                 sys.exit(1)
+        if model_type == "qwen4_moe" and named.get("GQA_KV_CACHE") == "i4mr":
+            rtx_gpus = int(named.get("RTX_GPUS", "1"))
+            spark_count = int(named.get("SPARK_COUNT", "0")) if named.get("SPARK_COUNT", "").isdigit() else 0
+            has_sparks = spark_count > 0 or bool(named.get("SPARK_HOSTS", "").strip()) or named.get("VISION") == "spark"
+            if rtx_gpus != 1 or has_sparks:
+                print("Error: GQA KV cache i4mr is a BMS page format (Design B i4m) that no family serves in this build yet", file=sys.stderr)
+                sys.exit(2)
+            if drafter == "mtp":
+                print("Error: Qwen4 MoE BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off", file=sys.stderr)
+                sys.exit(2)
+            if drafter == "dflash2":
+                print("Error: Qwen4 MoE BMS KV cache refuses external DFlash2; set SPECULATOR=off", file=sys.stderr)
+                sys.exit(2)
+            decode_rows = named.get("DECODE_ROWS", "")
+            if decode_rows.isdigit() and int(decode_rows) > 64:
+                print(f"Error: unsupported --decode-rows={decode_rows} for qwen4_moe (supported up to 64)", file=sys.stderr)
+                sys.exit(1)
+            if named.get("DECODE_GRAPH_BUCKETS") == "on":
+                print("Error: Qwen4 BMS live decode is unqualified", file=sys.stderr)
+                sys.exit(2)
         if model_type == "minimax_m3_vl" and named.get("GQA_KV_CACHE") in ("i4m", "i8:i4m", "i4mr"):
             decode_rows = named.get("DECODE_ROWS", "")
             if decode_rows.isdigit() and int(decode_rows) > 64:
@@ -4309,16 +4329,52 @@ def test_qwen4_and_dense_qwen_bms_kv_cache_reaches_plan_and_serve(tmp_path, fami
 
 
 @pytest.mark.parametrize("family,setting", [
-    ("qwen4_moe", "i4mr"),
+    ("qwen4", "i4mr"),
+    ("qwen4", "i8:i4mr"),
     ("qwen4_moe", "i8:i4mr"),
     ("qwen3_5", "i8:i4mr"),
 ])
 def test_qwen4_moe_and_dense_qwen_refuse_rotated_bms_before_launch(tmp_path, family, setting):
-    config = _qwen4_moe_config() if family == "qwen4_moe" else DENSE_CONFIG
-    model = "Qwen/Qwen4-35B-A3B-FP8" if family == "qwen4_moe" else "Qwen/Qwen3.5-9B"
+    config = SPLIT_CONFIGS["qwen4"] if family == "qwen4" else (_qwen4_moe_config() if family == "qwen4_moe" else DENSE_CONFIG)
+    model = "Qwen/Qwen3.8-Flash-Next" if family == "qwen4" else ("Qwen/Qwen4-35B-A3B-FP8" if family == "qwen4_moe" else "Qwen/Qwen3.5-9B")
     result = _family_launch_result(tmp_path, config, model, f"SPARK_COUNT=0\nSPECULATOR=off\nGQA_KV_CACHE={setting}\n")
     assert result.returncode == 2
     assert f"GQA_KV_CACHE={setting} is not a {family} KV cache format" in result.stderr
+    assert "docker run -d" not in result.stderr
+
+
+@pytest.mark.parametrize("setting", ["i4mr", "i4mr:i4mr"])
+def test_qwen4_moe_1rtx_rotated_i4mr_reaches_plan_and_serve(tmp_path, setting):
+    """#493: 1×RTX 0-Spark Qwen4 MoE accepts GQA_KV_CACHE=i4mr (and i4mr:i4mr),
+    validates via settings-only P3-D preflight, and forwards `--gqa-kv-cache i4mr` to plan and serve."""
+    keys = f"RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nGQA_KV_CACHE={setting}\n"
+    result = _family_launch_result(tmp_path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8", keys)
+    assert result.returncode == 0, result.stderr
+    assert "cuteafd-p3d-kv-check.config" in result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    assert _kv_flag(plan, "--gqa-kv-cache") == "i4mr"
+    assert _kv_flag(serve, "--gqa-kv-cache") == "i4mr"
+
+
+@pytest.mark.parametrize("label,extra_keys,expected_err", [
+    ("2rtx", "RTX_GPUS=2\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\n", "BMS page format"),
+    ("coord_pair", "COORDINATOR_GPUS=0,1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\n", "BMS page format"),
+    ("spark1", "RTX_GPUS=1\nSPARK_COUNT=1\nEXPERT_BACKEND=auto\nSPECULATOR=off\n", "BMS page format"),
+    ("mtp", "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=mtp\n", "refuses native MTP"),
+    ("dflash2", "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=dflash2\n", "refuses external DFlash2"),
+    ("decode_rows_128", "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nDECODE_ROWS=128\n", "supported up to 64"),
+    ("buckets_on", "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nDECODE_GRAPH_BUCKETS=on\n", "live decode is unqualified"),
+])
+def test_qwen4_moe_i4mr_refuses_out_of_scope_tuples_at_p3d_preflight(tmp_path, label, extra_keys, expected_err):
+    result = _family_launch_result(
+        tmp_path / label,
+        _qwen4_moe_config(),
+        "Qwen/Qwen4-35B-A3B-FP8",
+        f"VISION=off\nGQA_KV_CACHE=i4mr\n{extra_keys}",
+    )
+    assert result.returncode == 2, (label, result.returncode, result.stderr)
+    assert expected_err in result.stderr, (label, result.stderr)
     assert "docker run -d" not in result.stderr
 
 

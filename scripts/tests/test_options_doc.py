@@ -471,6 +471,15 @@ def test_optional_levers_are_default_off_and_documented():
                 assert "`GQA_KV_CACHE=i4mr`" in lever["enable"]
                 assert "default `i8` unchanged" in lever["enable"]
                 assert kv_caches("qwen3_5")[key] == ["i8", "bf16", "fp8", "i8:i4", "i4", "i4m", "i8:i4m", "i4mr"]
+            elif key == "GQA_KV_CACHE" and lever["families"] == ["Qwen4 MoE"]:
+                # Qwen4 MoE defaults to fp8; #493 unlocks opt-in rotated i4mr on 1× RTX 0-Spark only.
+                assert default == "family default"
+                assert "`GQA_KV_CACHE=i4mr`" in lever["enable"]
+                assert "default `fp8` unchanged" in lever["enable"]
+                assert key in family_keys("qwen4_moe")
+                assert kv_caches("qwen4_moe")[key] == ["fp8", "bf16", "i8", "i8:i4", "i4", "i4m", "i8:i4m", "i4mr"]
+                assert MATRIX[key]["Qwen4"]
+                continue
             elif key == "GQA_KV_CACHE" and lever["families"] == ["MiniMax"]:
                 # MiniMax defaults to fp8; Wave 2 unlocks opt-in rotated i4mr (DECODE_ROWS <= 64).
                 assert default == "family default"
@@ -753,8 +762,12 @@ def test_kv_cache_key_table_matches_the_launcher_registry(column: str):
     registry = kv_caches(family)
     for key in KV_KEYS:
         cell = KV_CACHES[key][column]
-        # GLM 5.3 / ML4 share a column; the ML4 note follows the GLM 5.3 values.
+        # GLM 5.3 / ML4 and Qwen4 / Qwen4 MoE share columns; secondary variant notes follow `; <label>: `.
         main, _, note = cell.partition("; ML4: ")
+        note_target = (family, "mistral_large4") if note else None
+        if not note:
+            main, _, note = cell.partition("; Qwen4 MoE: ")
+            note_target = ("qwen4_moe", "qwen4_moe") if note else None
         assert (main == "✗") == (key not in registry), (column, key, cell)
         assert MATRIX[key][column] == (key in registry), (column, key)
         if key not in registry:
@@ -763,8 +776,8 @@ def test_kv_cache_key_table_matches_the_launcher_registry(column: str):
         values = [value for value in re.findall(r"`([^`]+)`", main) if not value.isupper()]
         assert values == registry[key], (column, key, values, registry[key])
         assert ("(fixed" in main) == (len(values) == 1), cell
-        if note:
-            assert [value for value in re.findall(r"`([^`]+)`", note)] == kv_caches(family, "mistral_large4")[key]
+        if note and note_target:
+            assert [value for value in re.findall(r"`([^`]+)`", note)] == kv_caches(*note_target)[key]
 
 
 @pytest.mark.parametrize("column", [column for column in COLUMNS if FAMILIES[column] != "deepseek_v41"])
@@ -922,29 +935,31 @@ def test_qwen4_and_dense_qwen_bms_pages_are_opt_in_with_defaults_unchanged():
     (`fp8`, `fp8`, `i8`), Qwen4/Qwen4-MoE rotated values (`i4mr`, `i8:i4mr`), dense Qwen
     `i8:i4mr`, and `DRAFT_KV_CACHE` stay unchanged."""
     assert kv_caches("qwen4") == {"GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4", "i4m", "i8:i4m"]}
-    assert kv_caches("qwen4_moe") == {"GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4", "i4m", "i8:i4m"],
+    assert kv_caches("qwen4_moe") == {"GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4", "i4m", "i8:i4m", "i4mr"],
                                       "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
     assert kv_caches("qwen3_5") == {
         "GQA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i4", "i4", "i4m", "i8:i4m", "i4mr"],
         "DRAFT_KV_CACHE": ["i8", "bf16", "fp8"],
     }
-    assert KV_CACHES["GQA_KV_CACHE"]["Qwen4"].endswith("`i4m`, `i8:i4m` (opt-in BMS pages)")
+    assert "`i4m`, `i8:i4m` (opt-in BMS pages); Qwen4 MoE: `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`, `i4m`, `i8:i4m`, `i4mr` (opt-in rotated BMS; 1× RTX, 0 Sparks only)" in KV_CACHES["GQA_KV_CACHE"]["Qwen4"]
     assert "`i4m`, `i8:i4m` (opt-in BMS pages), `i4mr` (opt-in rotated BMS; 1× RTX Qwen3.8-27B and Qwen3.5-9B only)" in KV_CACHES["GQA_KV_CACHE"]["Qwen dense"]
-    # Dense Qwen accepts uniform i4mr / i4mr:i4mr (canonicalizing to i4mr) and keeps i8:i4mr refused.
-    for value in ("i4mr", "i4mr:i4mr"):
-        script = ('family=qwen3_5; checkpoint_family=qwen3_5; declare -A cfg=([GQA_KV_CACHE]="$1"); '
-                  'get() { printf %s "${cfg[$1]:-${2:-}}"; }; release_kv_cache selected GQA_KV_CACHE; printf %s "$selected"')
-        res = subprocess.run(["bash", "-c", BASH_PRELUDE + script, "_", value], cwd=ROOT, capture_output=True, text=True)
-        assert res.returncode == 0 and res.stdout == "i4mr", (value, res.stdout, res.stderr)
-    for family, rotated_list in (("qwen4", ("i4mr", "i8:i4mr")), ("qwen4_moe", ("i4mr", "i8:i4mr")), ("qwen3_5", ("i8:i4mr",))):
+    # Dense Qwen and Qwen4 MoE accept uniform i4mr / i4mr:i4mr (canonicalizing to i4mr) and keep i8:i4mr refused.
+    for family in ("qwen3_5", "qwen4_moe"):
+        for value in ("i4mr", "i4mr:i4mr"):
+            script = (f'family={family}; checkpoint_family={family}; declare -A cfg=([GQA_KV_CACHE]="$1"); '
+                      'get() { printf %s "${cfg[$1]:-${2:-}}"; }; release_kv_cache selected GQA_KV_CACHE; printf %s "$selected"')
+            res = subprocess.run(["bash", "-c", BASH_PRELUDE + script, "_", value], cwd=ROOT, capture_output=True, text=True)
+            assert res.returncode == 0 and res.stdout == "i4mr", (family, value, res.stdout, res.stderr)
+    for family, rotated_list in (("qwen4", ("i4mr", "i8:i4mr")), ("qwen4_moe", ("i8:i4mr",)), ("qwen3_5", ("i8:i4mr",))):
         for rotated in rotated_list:
             script = (f'family={family}; checkpoint_family={family}; declare -A cfg=([GQA_KV_CACHE]="$1"); '
                       'get() { printf %s "${cfg[$1]:-${2:-}}"; }; release_kv_cache selected GQA_KV_CACHE')
             res = subprocess.run(["bash", "-c", BASH_PRELUDE + script, "_", rotated], cwd=ROOT, capture_output=True, text=True)
             assert res.returncode == 2, (family, rotated, res.stdout, res.stderr)
     prose = " ".join(DOC.read_text().split())
-    assert "Qwen4 / Qwen4-MoE (`GQA_KV_CACHE=i4m`, `i8:i4m`; below) and dense Qwen (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr` on 1× RTX Qwen3.8-27B and Qwen3.5-9B only; below)" in prose
-    assert "The Qwen4 (`qwen4`/`qwen4_moe`) and dense Qwen (`qwen3_5`/`qwen3_8`) launchers also accept opt-in unrotated BMS `GQA_KV_CACHE=i4m` and `i8:i4m`, and the dense Qwen launcher additionally accepts opt-in rotated BMS `GQA_KV_CACHE=i4mr` for `1× RTX` Qwen3.8-27B and Qwen3.5-9B" in prose
+    assert "Qwen4 / Qwen4-MoE (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr` on 1× RTX 0-Spark Qwen4-MoE only; below) and dense Qwen (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr` on 1× RTX Qwen3.8-27B and Qwen3.5-9B only; below)" in prose
+    assert "the `qwen4_moe` launcher additionally accepts opt-in rotated BMS `GQA_KV_CACHE=i4mr` for `1× RTX`, `0 Sparks`" in prose
+    assert "and the dense Qwen launcher additionally accepts opt-in rotated BMS `GQA_KV_CACHE=i4mr` for `1× RTX` Qwen3.8-27B and Qwen3.5-9B" in prose
     assert "Qwen4 / Qwen4-MoE BMS entries have no `*_live` twins, so `DECODE_GRAPH_BUCKETS=auto` keeps a BMS launch exact-row." in prose
     assert "BmsEngineNotWired" not in prose
 

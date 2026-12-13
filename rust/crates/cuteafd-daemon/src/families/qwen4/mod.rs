@@ -477,8 +477,18 @@ fn validate_moe_startup_args_for(
         attention, families::qwen4::{self, moe_plan}, AttentionPlacement, Onboard,
     };
     ensure!(cfg.architecture == Qwen4Architecture::Moe, "expected Qwen4Architecture::Moe");
-    cuteafd_core::require_p3d_row_serving(cfg.family_id(), args.kv_format, None)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut devices = vec![args.device];
+    if let Some(peer) = args.split_device {
+        ensure!(peer != args.device, "Qwen4 MoE dual devices must differ");
+        devices.push(peer);
+    }
+    let rtx = devices.len();
+    let sparks = args.peers.as_deref().map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
+    let allow_rht128_i4mr = moe_plan::is_public_rht128_i4mr(rtx, sparks, args.kv_format);
+    if !allow_rht128_i4mr {
+        cuteafd_core::require_p3d_row_serving(cfg.family_id(), args.kv_format, None)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
     let requested = attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
     ensure!(
         requested.is_none() || requested == Some(AttentionPlacement::Layers),
@@ -506,14 +516,7 @@ fn validate_moe_startup_args_for(
         !args.fp8_decode && !args.fp8_prefill_w8a8 && !args.mtp_fp8_head,
         "Qwen4 MoE core projections and shared lm_head are BF16-only; disable --fp8-decode / --mtp-fp8-head"
     );
-    let mut devices = vec![args.device];
-    if let Some(peer) = args.split_device {
-        ensure!(peer != args.device, "Qwen4 MoE dual devices must differ");
-        devices.push(peer);
-    }
-    let rtx = devices.len();
     cuteafd_loader::placement::families::QWEN4_MOE.check_attention(requested, rtx, rtx == 2)?;
-    let sparks = args.peers.as_deref().map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
     ensure!(
         sparks > 0 || args.local_experts,
         "Qwen4 MoE requires --peers (Spark ranks) or --local-experts for routed experts"
@@ -579,8 +582,8 @@ fn validate_moe_startup_args_for(
         ensure!(decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
             "{}", cuteafd_core::BmsError::DecodeRows(decode_rows));
     }
-    let geometry = cuteafd_loader::serving_capacity::qwen_cache_geometry_rows(
-        cfg, cfg.layers, mtp, args.kv_format, decode_rows,
+    let geometry = cuteafd_loader::serving_capacity::qwen_cache_geometry_rows_for_moe_rht128(
+        cfg, cfg.layers, mtp, args.kv_format, decode_rows, rtx, sparks,
     )?;
     let mark_bytes = geometry.ranks[0].retained_mark_bytes;
     let retained_marks = u32::try_from(match args.warm_prefix {
@@ -1324,6 +1327,16 @@ fn expert_catalog(args: &EngineArgs) -> Result<Option<cuteafd_loader::OfficialV4
 }
 
 fn parse_qwen4_kv_layout(value: &str) -> std::result::Result<cuteafd_core::GqaRowServingLayout, String> {
+    {
+        use cuteafd_core::{GqaKvFormat, GqaRowServingLayout, KvPrecision};
+        let parsed = value.parse::<GqaKvFormat>().map_err(|e| e.to_string())?;
+        if parsed == GqaKvFormat::uniform(KvPrecision::I4mr) {
+            // Accepted syntactically here; `open()` and `validate_moe_startup_args_for()`
+            // enforce the 1x RTX, 0-Spark Qwen4 MoE opt-in boundary and refuse FlashNext,
+            // 2x RTX, and Spark topologies fail-closed.
+            return Ok(GqaRowServingLayout::I4mr);
+        }
+    }
     let layout = cuteafd_core::GqaRowServingLayout::parse_unrotated_bms(value).map_err(|e| e.to_string())?;
     cuteafd_core::require_p3d_row_serving("qwen4", layout, None).map_err(|e| e.to_string())?;
     Ok(layout)
@@ -1331,7 +1344,13 @@ fn parse_qwen4_kv_layout(value: &str) -> std::result::Result<cuteafd_core::GqaRo
 
 pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
     let cfg = Qwen4Config::read(&args.snapshot)?;
-    cuteafd_core::require_p3d_row_serving(cfg.family_id(), args.kv_format, None)?;
+    let rtx = 1 + usize::from(args.split_device.is_some());
+    let sparks = args.peers.as_deref().map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
+    let allow_rht128_i4mr = cfg.architecture == Qwen4Architecture::Moe
+        && cuteafd_loader::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(rtx, sparks, args.kv_format);
+    if !allow_rht128_i4mr {
+        cuteafd_core::require_p3d_row_serving(cfg.family_id(), args.kv_format, None)?;
+    }
     if args.kv_format.bms_layout().is_some() {
         ensure!(args.decode_graph_buckets != crate::shared::decode_graph::DecodeGraphBuckets::On,
             "Qwen4 BMS live decode is unqualified");

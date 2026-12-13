@@ -246,9 +246,8 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_baseline="fp8",
         allowed_baselines=("fp8", "bf16", "i8", "i8:i4", "i4"),
         default_bms="i4m",
-        supported_bms=("i4m", "i8:i4m"),
-        rotated_refusal_formats=("i4mr", "i8:i4mr"),
-        candidate_rotated_bms=("i4mr",),
+        supported_bms=("i4m", "i8:i4m", "i4mr"),
+        rotated_refusal_formats=("i8:i4mr",),
         draft_key="DRAFT_KV_CACHE",
         native_mtp_refused_with_bms=True,
         default_g8_speculator="off",
@@ -2041,7 +2040,7 @@ def build_bms_qual_plan(
         api_key_file_override=args.api_key_file,
     )
     if (
-        spec.family in ("qwen3_8", "qwen3_5")
+        spec.family in ("qwen3_8", "qwen3_5", "qwen4_moe")
         and "i4mr" in bms_formats
         and not allow_rotated_bms
         and (
@@ -7867,7 +7866,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Private qualification opt-in for candidate rotated BMS formats "
-            "(i4mr on Qwen4/LFM3 and 2x RTX dense Qwen; "
+            "(i4mr on Qwen4 FlashNext/LFM3, 2x RTX dense Qwen, and 2x RTX/Spark Qwen4-MoE; "
             "keeps unsupported rotated formats refused and requires rht128-sign-tables owner)"
         ),
     )
