@@ -17,7 +17,7 @@
 //! | `ling3.r{g}.experts.{n}` | onboarding GPUs | header-exact routed layers `[..n]` (whole, or TP2 halves) |
 //! | `ling3.spark{r}.experts.{n}` | Spark ranks | header-exact LayerShard slices of layers `[n..]` |
 //! | `ling3.spark{r}.experts.{n}.execution`, `.staging` | Spark ranks | K4 class banks and pinned routes |
-//! | `ling3.spark{r}.io.*` | Spark ranks | worker intake, exchange, indices, rings and response prefix |
+//! | `ling3.spark{r}.io.*` | Spark ranks | worker exchange, indices, rings and response prefix |
 //! | `ling3.spark{r}.runtime` | Spark ranks | shared worker residual |
 //! | `ling3.vision.*` | Spark rank 0, else GPU 0 | header-exact tower + projector arena and scratch |
 //! | graph envelope | each GPU | provisional assumed allowance until the W1 census |
@@ -393,10 +393,7 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             spark_ranks: inv.sparks, prefill_lanes: 1 };
         let rings = links.first().ok_or_else(|| invalid("missing Ling Spark endpoint"))?.geometry().endpoints.rings;
         for rank in working.selected_ranks() {
-            let io = working.rank_endpoints_io(rank, geometry(cfg), &endpoints, rings)
-                .map_err(|error| invalid(format!("Ling Spark worker transport: {error:?}")))?;
-            for (name, bytes) in [("intake", io.intake), ("exchange", io.host_exchange),
-                ("indices", io.row_indices), ("rings", io.mapped_rings), ("prefix", io.endpoint_staging)] {
+            for (name, bytes) in worker_transport(&working, rank, geometry(cfg), &endpoints, rings)? {
                 components.extend(fixed(format!("ling3.spark{rank}.io.{name}"), spark(rank), bytes,
                     live, Category::Transport, name, maximum));
             }
@@ -525,11 +522,30 @@ pub fn geometry(cfg: &Ling3Config) -> cuteafd_core::ExpertGeometry {
         activation: cuteafd_core::ExpertActivation::SiluUnclamped }
 }
 
+/// The EXL3 workspace already owns input, routes and output. Match the four
+/// additional allocations in spark_admission_budget_for_geometry.
+pub(crate) fn worker_transport(working: &placement::SparkWorkingSet, rank: usize,
+    geometry: cuteafd_core::ExpertGeometry, endpoints: &[cuteafd_core::SparkEndpoint],
+    rings: cuteafd_core::SparkRings) -> Result<[(&'static str, u64); 4], Refusal> {
+    let io = working.rank_endpoints_io(rank, geometry, endpoints, rings)
+        .map_err(|error| invalid(format!("Ling Spark worker transport: {error:?}")))?;
+    Ok([("rdma-rings", io.mapped_rings), ("host-expert-exchange", io.host_exchange),
+        ("expert-row-indices", io.row_indices), ("endpoint-response-prefixes", io.endpoint_staging)])
+}
+
 /// The Spark endpoint on GPU 0 at the admitted unit (BF16 ingress).
 pub fn spark_link(cfg: &Ling3Config, ranks: usize, s: &Settings) -> Result<Vec<placement::PreparedSparkLink>, Refusal> {
     use placement::{PreparedSparkLink, SparkEndpointOwners, SparkIntakeCandidates};
     let geometry = geometry(cfg);
-    let rings = crate::plan::layout::spark_ring_geometry(1);
+    let mut rings = crate::plan::layout::spark_ring_geometry(1);
+    // Match the environment overrides accepted by daemon shared::placement::spark_rings.
+    for (key, field) in [("CUTEAFD_VERBS_HOST_RING_DEPTH", &mut rings.depth),
+        ("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES", &mut rings.slot_bytes)] {
+        if let Some(value) = std::env::var_os(key) {
+            *field = value.to_str().and_then(|s| s.parse().ok())
+                .ok_or_else(|| invalid(format!("invalid {key}")))?;
+        }
+    }
     Ok(vec![PreparedSparkLink::endpoint("ling3.spark", 0, SparkEndpointOwners { ranks, geometry,
         endpoint: cuteafd_core::SparkEndpoint { ring_depth: None,
             capacity: u32::try_from(s.prefill.rows).map_err(|_| Refusal::Overflow("ling3 transport rows"))?,

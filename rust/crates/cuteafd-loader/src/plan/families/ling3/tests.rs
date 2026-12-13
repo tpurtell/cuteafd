@@ -876,26 +876,27 @@ fn serving_breakdown_names_all_owners_and_reserves_only_the_selected_sampler() {
 
 #[test]
 fn worker_transport_matches_admission_once_per_rank() {
-    let cfg = cfg();
+    let release = Ling3Config::from_hf(&serde_json::from_str(include_str!(
+        "../../../families/ling3/fixtures/config.json")).unwrap()).unwrap();
+    let rings = cuteafd_core::SparkRings { max_frame_bytes: 64 << 20, depth: 8,
+        slot_bytes: 8 << 20, alignment: 4096 };
     for ranks in [2, 3, 4] {
-        for rows in [64, 2752] {
-            let mut s = settings(&cfg, 16, 2, 64, cuteafd_core::MlaKvLayout::Fp8);
-            s.prefill.rows = rows;
-            let plan = solve(1, ranks, &s, 110 * GIB).unwrap();
-            let working = crate::placement::SparkWorkingSet { rtx_layers: vec![], spark_layers: cfg.routed_layers(),
-                spark_ranks: ranks, prefill_lanes: 1 };
-            let endpoint = cuteafd_core::SparkEndpoint { capacity: rows as u32, ring_depth: None,
+        let working = crate::placement::SparkWorkingSet { rtx_layers: vec![], spark_layers: release.routed_layers(),
+            spark_ranks: ranks, prefill_lanes: 1 };
+        for (capacity, expected) in [(64, [134_217_728, 528_384, 256, 384]),
+            (2752, [363_823_104, 22_720_512, 11_008, 11_136])] {
+            let endpoint = cuteafd_core::SparkEndpoint { capacity, ring_depth: None,
                 ingress: cuteafd_core::SparkIngress::Bf16, partial_reply_bytes: None };
-            let rings = crate::plan::layout::spark_ring_geometry(1);
             for rank in 0..ranks {
-                let io = working.rank_endpoints_io(rank, recipe::geometry(&cfg), &[endpoint],
-                    cuteafd_core::SparkRings { max_frame_bytes: rings.max_frame_bytes, depth: rings.depth,
-                        slot_bytes: rings.slot_bytes, alignment: rings.alignment }).unwrap();
+                let owners = recipe::worker_transport(&working, rank, recipe::geometry(&release), &[endpoint], rings).unwrap();
+                assert_eq!(owners.map(|(_, bytes)| bytes), expected);
+            }
+            let mut s = settings(&cfg(), 16, 2, 64, cuteafd_core::MlaKvLayout::Fp8);
+            s.prefill.rows = u64::from(capacity);
+            let plan = solve(1, ranks, &s, 110 * GIB).unwrap();
+            for rank in 0..ranks {
                 let prefix = format!("ling3.spark{rank}.io.");
-                let total: u64 = plan.facts.allocations.iter().filter(|a| a.id.starts_with(&prefix))
-                    .map(|a| a.bytes).sum();
-                assert_eq!(total, io.mapped_rings + io.host_exchange + io.row_indices + io.intake + io.endpoint_staging);
-                assert_eq!(owner(&plan, &format!("{prefix}rings")), io.mapped_rings);
+                assert_eq!(plan.facts.allocations.iter().filter(|a| a.id.starts_with(&prefix)).count(), 4);
             }
         }
     }
