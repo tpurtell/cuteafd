@@ -953,6 +953,11 @@ fn rtx_vs_spark_results(placed: &[Placed], matrix: &Matrix, rows: &[Row]) -> Res
         let index = matrix.rows.iter().position(|row| row.family == entry.family && row.checkpoint == entry.checkpoint)
             .with_context(|| format!("{}/{}: missing main matrix row for rtx_vs_spark", entry.family, entry.checkpoint))?;
         let local = &rows[index].cells[0];
+        let local_view = match local {
+            Resolved::Card(lp) => lp.report.server.setting("core-view")
+                .or_else(|| lp.report.server.setting("CUTEAFD_CORE_VIEW")),
+            _ => None,
+        };
         let spark = match entry.spark.status {
             Status::Current => {
                 let dir = entry.spark.report.as_ref().context("rtx_vs_spark card needs a pinned report")?;
@@ -961,8 +966,13 @@ fn rtx_vs_spark_results(placed: &[Placed], matrix: &Matrix, rows: &[Row]) -> Res
                     && p.report.server.hardware.sparks.len() == entry.spark_ranks
                     && !p.report.server.column_5090() && !p.report.server.simulated_5090()
                     && p.report.server.family.as_deref() == Some(entry.family.as_str())
-                    && p.report.server.checkpoint() == entry.checkpoint)
-                    .with_context(|| format!("{}: no measured report for the rtx_vs_spark layout", dir.display()))?;
+                    && p.report.server.checkpoint() == entry.checkpoint
+                    && p.report.server.configuration.settings.iter()
+                        .find(|s| s.name == "rtx-expert-layers" && s.source == "resolved")
+                        .and_then(|s| s.value.as_deref()) == Some("0")
+                    && (local_view.is_none() || p.report.server.setting("core-view")
+                        .or_else(|| p.report.server.setting("CUTEAFD_CORE_VIEW")) == local_view))
+                    .with_context(|| format!("{}: no measured RTX_EXPERT_LAYERS=0 report matching the rtx_vs_spark layout and core view", dir.display()))?;
                 Resolved::Card(p)
             }
             Status::Pending => Resolved::Pending(entry.spark.reason.clone()),
@@ -1861,12 +1871,21 @@ mod tests {
         local.report.server.model = "Qwen/Qwen4-35B-A3B-FP8".into();
         local.report.server.configuration.snapshot = None;
         local.report.server.hardware.sparks.clear();
+        local.report.server.configuration.settings.push(crate::report::Setting {
+            name: "core-view".into(), value: Some("original".into()), default: None, source: "resolved".into(),
+        });
         let mut spark = marked("qwen4-spark", 1, None);
         spark.dir = PathBuf::from("benchmarks/qwen4_moe/qwen4-spark");
         spark.report.server.family = Some("qwen4_moe".into());
         spark.report.server.model = "Qwen/Qwen4-35B-A3B-FP8".into();
         spark.report.server.configuration.snapshot = None;
         spark.report.server.hardware.sparks.truncate(1);
+        spark.report.server.configuration.settings.push(crate::report::Setting {
+            name: "rtx-expert-layers".into(), value: Some("0".into()), default: None, source: "resolved".into(),
+        });
+        spark.report.server.configuration.settings.push(crate::report::Setting {
+            name: "core-view".into(), value: Some("original".into()), default: None, source: "resolved".into(),
+        });
         let doc = serde_json::json!({"schema": MATRIX_SCHEMA,
             "cells": [{"family": "qwen4_moe", "checkpoint": "Qwen/Qwen4-35B-A3B-FP8",
                 "1rtx": {"status": "current", "report": local.dir},
@@ -1879,6 +1898,16 @@ mod tests {
         assert!(section.contains("qwen4-local/card.svg"), "{section}");
         assert!(section.contains("qwen4-spark/card.svg"), "{section}");
         assert!(section.contains("1× RTX vs 1× RTX + 1× Spark"), "{section}");
+        // Nonzero resolved rtx-expert-layers on the Spark card is refused.
+        let mut onboarded = spark.clone();
+        onboarded.report.server.configuration.settings.iter_mut()
+            .find(|s| s.name == "rtx-expert-layers").unwrap().value = Some("40".into());
+        assert!(results(&[local.clone(), onboarded], &Matrix::parse(&doc.to_string()).unwrap()).is_err());
+        // Mismatched core-view between local and Spark cards is refused.
+        let mut wrong_view = spark.clone();
+        wrong_view.report.server.configuration.settings.iter_mut()
+            .find(|s| s.name == "core-view").unwrap().value = Some("k8-compact".into());
+        assert!(results(&[local.clone(), wrong_view], &Matrix::parse(&doc.to_string()).unwrap()).is_err());
         // Same report as 1rtx main is refused.
         let mut same = doc.clone();
         same["rtx_vs_spark"][0]["1rtx_spark"]["report"] = serde_json::json!(local.dir);

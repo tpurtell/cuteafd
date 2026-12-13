@@ -864,13 +864,22 @@ fn assert_unique_deployment_devices(deployment: &serde_json::Value, name: &str) 
     let report = &deployment["report"];
     let admitted = report["fits"] == true && report["placement_supported"] == true
         && deployment["wip_launchable"] == true;
-    if !admitted {
+    let awaiting_physical_sample = report["fits"] == false
+        && report["placement_supported"] == true
+        && deployment["wip_launchable"] == true
+        && report["hints"].as_array().is_some_and(|hints| hints.iter().any(|hint|
+            hint["what"].as_str().is_some_and(|what|
+                what.contains("requires a physical device sample"))));
+    if !admitted && !awaiting_physical_sample {
         assert!(devices.is_empty(), "{name}: refused deployment retains device allocations");
         assert_eq!(report["fits"], false, "{name}: non-admitted deployment is not a refusal");
         assert!(report["hints"].as_array().is_some_and(|hints| hints.iter().any(|hint|
             hint["what"].as_str().is_some_and(|what| !what.trim().is_empty()))),
             "{name}: refused deployment has no diagnostic hint");
         return;
+    }
+    if awaiting_physical_sample {
+        assert!(!devices.is_empty(), "{name}: PMUL physical-sample deployment has no device ledger");
     }
     for role in deployment["spark_roles"].as_array().expect("solved Spark roles") {
         let rank = role["rank"].as_u64().unwrap();
@@ -924,6 +933,33 @@ fn deployment_device_audit_accepts_real_v41_missing_export_refusal() {
         }
         assert!(std::panic::catch_unwind(|| assert_unique_deployment_devices(&invalid, field)).is_err());
     }
+}
+
+#[test]
+fn deployment_device_audit_accepts_pmul_awaiting_physical_sample_and_checks_ledgers() {
+    let base = serde_json::json!({
+        "memory_layout": {"devices": [
+            {"kind": "rtx", "index": 0, "worker_budget_bytes": 1024},
+            {"kind": "spark", "index": 0, "worker_budget_bytes": 2048}
+        ]},
+        "report": {
+            "fits": false,
+            "placement_supported": true,
+            "hints": [{"what": "CUDA residency of the selected PMUL1x programs requires a physical device sample"}]
+        },
+        "wip_launchable": true,
+        "spark_roles": [{"rank": 0, "experts": true}]
+    });
+    assert_unique_deployment_devices(&base, "pmul physical sample");
+    let mut missing_hint = base.clone();
+    missing_hint["report"]["hints"] = serde_json::json!([{"what": "unrelated failure"}]);
+    assert!(std::panic::catch_unwind(|| assert_unique_deployment_devices(&missing_hint, "no sample hint")).is_err());
+    let mut unsupported = base.clone();
+    unsupported["report"]["placement_supported"] = serde_json::json!(false);
+    assert!(std::panic::catch_unwind(|| assert_unique_deployment_devices(&unsupported, "unsupported")).is_err());
+    let mut missing_spark = base;
+    missing_spark["memory_layout"]["devices"].as_array_mut().unwrap().pop();
+    assert!(std::panic::catch_unwind(|| assert_unique_deployment_devices(&missing_spark, "missing spark")).is_err());
 }
 
 fn assert_v41_sim5090_head_pools(root: &std::path::Path, snapshot: &std::path::Path,
@@ -1161,7 +1197,7 @@ capture_v41_real_planner_launch(*map(Path, sys.argv[2:]))
                 .arg(&programs).arg(&hf_home).arg(temporary.path()).output().unwrap();
             assert!(output.status.success(), "{name} real launcher: {}", String::from_utf8_lossy(&output.stderr));
         }
-        if name.starts_with("kimi-k3-") {
+        if name.starts_with("kimi-k31-exl3-k2-mc-") {
             let temporary = tempfile::tempdir().unwrap();
             let interpreter = std::env::var_os("CUTEAFD_TEST_PYTHON")
                 .expect("CUTEAFD_TEST_PYTHON must name the gate's venv Python for launcher checks");
