@@ -3309,6 +3309,11 @@ audio_encoder_hash=""
   if [[ "$family" == ergo ]]; then
     plan_draft_args+=(--gqa-kv-cache "$ergo_kv" --swa-kv-cache "$ergo_swa_kv"
       --prefix-cache-entries "$effective_prefix_entries")
+    # The server's and the workers' own keys that change memory or the Spark backend.
+    for pair in ERGO_SPARK_EXL3:--ergo-spark-exl3 ERGO_EXPERT_ACTIVATIONS:--ergo-expert-activations; do
+      [[ -z "$(get "${pair%%:*}")" ]] || plan_draft_args+=("${pair#*:}" "$(get "${pair%%:*}")")
+    done
+    [[ "$speculator" != dspark ]] || plan_draft_args+=(--draft-kv-cache "$ergo_draft_kv")
     [[ -z "${cfg_file[EMBEDDING]:-}" ]] || plan_draft_args+=(--embedding-placement "$embedding")
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")

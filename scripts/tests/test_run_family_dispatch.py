@@ -3733,6 +3733,38 @@ def test_spark_reply_transform_refuses_everything_but_off_before_launch(tmp_path
     assert "docker run" not in result.stderr
 
 
+@pytest.mark.parametrize("key,value,plan_flag,serve,worker", [
+    ("ERGO_SPARK_EXL3", "rank", "--ergo-spark-exl3", "CUTEAFD_ERGO_SPARK_EXL3=rank", True),
+    ("ERGO_SPARK_EXL3", "grouped", "--ergo-spark-exl3", "CUTEAFD_ERGO_SPARK_EXL3=grouped", True),
+    ("ERGO_EXPERT_ACTIVATIONS", "a4", "--ergo-expert-activations", "CUTEAFD_ERGO_EXPERT_ACTIVATIONS=a4", True),
+    ("DRAFT_KV_CACHE", "bf16", "--draft-kv-cache", "--draft-kv-cache bf16", False),
+    ("DRAFT_KV_CACHE", "i8", "--draft-kv-cache", "--draft-kv-cache i8", False),
+])
+def test_ergo_memory_and_placement_keys_reach_the_deployment_plan(tmp_path, key, value, plan_flag, serve, worker):
+    # The plan sizes and admits the launch, so it needs every key that changes the memory or
+    # the backend of the server and the workers. It has no config fallback for these.
+    result = _ergo_launch(tmp_path, f"RTX_GPUS=1\nSPARK_COUNT=6\n{key}={value}\n")
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.replace("\\", "").splitlines()
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert _kv_flag(plan, plan_flag) == value
+    assert serve in next(line for line in lines if "serve-ergo --snapshot" in line)
+    workers = [line for line in lines if "cuteafd expertd-native" in line]
+    assert len(workers) == 6 and all((serve in line) == worker for line in workers)
+
+
+@pytest.mark.parametrize("speculator", ["dspark", "off"])
+def test_ergo_plan_defaults_match_the_server(tmp_path, speculator):
+    result = _ergo_launch(tmp_path, f"RTX_GPUS=1\nSPARK_COUNT=6\nSPECULATOR={speculator}\n")
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in lines if "serve-ergo --snapshot" in line)
+    assert "--ergo-" not in plan and "CUTEAFD_ERGO_" not in serve
+    draft_kv = "fp8" if speculator == "dspark" else None
+    assert _kv_flag(plan, "--draft-kv-cache") == _kv_flag(serve, "--draft-kv-cache") == draft_kv
+
+
 @pytest.mark.parametrize("rtx", [1, 2])
 def test_ergo_decode_rows_128_forwards_and_refuses_above_128(tmp_path, rtx):
     if rtx == 1:
