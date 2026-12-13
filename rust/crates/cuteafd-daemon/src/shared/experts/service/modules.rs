@@ -21,11 +21,11 @@ pub(super) enum WarmModules<'a> {
     Qwen4Moe(&'a cuteafd_ffi::programs::Programs<'a>),
 }
 /// One Ling rank's authenticated class banks and their warmed modules, in
-/// `banks.required()` order; the first execution slot takes the modules.
+/// `banks.required()` order. Prefill and every decode lane retain the same set.
 pub(super) struct LingModules<'a> {
     pub store: LingBankStore,
     pub banks: LingRankBanks,
-    pub modules: Option<Vec<Exl3Modules<'a>>>,
+    pub modules: Vec<std::rc::Rc<Exl3Modules<'a>>>,
 }
 
 impl<'a> LingModules<'a> {
@@ -36,12 +36,9 @@ impl<'a> LingModules<'a> {
         ensure!(format == Exl3InputFormat::Bf16, "Ling Spark class banks read BF16 rows only");
         let manifest = config.library.parent().context("native library directory")?.join("../share/PROGRAMS.json");
         let store = LingBankStore::open(&manifest, LingRoutedRole::Spark, &banks)?;
-        let modules = banks.required().iter().map(|&key| {
-            // SAFETY: the store authenticated this bank; no arenas or weights are allocated.
-            unsafe { Exl3Modules::load_sealed(library, store.exl3(key)?, format) }
-        }).collect::<Result<Vec<_>>>()?;
+        let modules = Exl3Worker::warm_banks(library, &banks, &store)?;
         tracing::info!(rank = config.rank, banks = ?banks.required(), "Ling Spark class banks warmed");
-        Ok(Self { store, banks, modules: Some(modules) })
+        Ok(Self { store, banks, modules })
     }
 }
 
@@ -314,7 +311,7 @@ impl<'a> WarmModules<'a> {
         match self { Self::Qwen4Moe(programs) => Ok(*programs),
             _ => anyhow::bail!("Qwen4 MoE module owner/backend mismatch") }
     }
-    pub(super) fn ling_exl3(&mut self) -> Result<&mut LingModules<'a>> {
+    pub(super) fn ling_exl3(&self) -> Result<&LingModules<'a>> {
         match self { Self::LingExl3(modules) => Ok(modules),
             _ => anyhow::bail!("Ling EXL3 module owner/backend mismatch") }
     }

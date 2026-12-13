@@ -1062,7 +1062,8 @@ impl PartialSources {
 }
 
 /// Native contexts retained from inventory through the last execution/graph.
-/// Each capacity and independently scheduled lane owns a distinct instance.
+/// Ling's sealed BF16 banks share these immutable handles on one device thread.
+/// Launch arguments, streams and scratch belong to individual executions.
 pub(crate) struct Exl3Modules<'a> {
     owner: crate::shared::memory::device::DeviceOwner<'a, LoadedModules<'a>>,
 }
@@ -1261,7 +1262,7 @@ pub(crate) struct Exl3Execution<'a> {
     row_addresses: bool,
     /// The core finalizes the top-k sum (no sum launch, no FC2 rows after it).
     fused_sum: bool,
-    modules: Exl3Modules<'a>,
+    modules: Rc<Exl3Modules<'a>>,
     wire: Option<DeviceAllocation<'a>>,
     /// Inputs arrive as wire rows (decoded by `wire`, or read by the core).
     wire_rows: bool,
@@ -1407,7 +1408,7 @@ impl<'a> Exl3Execution<'a> {
     ) -> Result<Self> {
         ensure!(!modules.owner.meta.row_addresses, "EXL3 segment programs bind through with_segment_arena");
         // SAFETY: forwarded caller contract.
-        unsafe { Self::bind(library, weights, None, modules, epilogue, Scratch::Owned(shared)) }
+        unsafe { Self::bind(library, weights, None, Rc::new(modules), epilogue, Scratch::Owned(shared)) }
     }
 
     /// One sealed class bank over `members` (ascending indices into
@@ -1418,7 +1419,7 @@ impl<'a> Exl3Execution<'a> {
     /// # Safety
     /// As `with_modules`; every bank sharing the workspace serializes.
     pub(crate) unsafe fn with_bank(library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>,
-        members: Vec<usize>, modules: Exl3Modules<'a>, shared: Rc<Exl3Workspace<'a>>) -> Result<Self> {
+        members: Vec<usize>, modules: Rc<Exl3Modules<'a>>, shared: Rc<Exl3Workspace<'a>>) -> Result<Self> {
         ensure!(!modules.owner.meta.row_addresses, "EXL3 class banks bind fixed decode exports only");
         ensure!(modules.owner.sealed.is_some(), "EXL3 class banks bind authenticated exports only");
         // SAFETY: forwarded caller contract.
@@ -1444,7 +1445,7 @@ impl<'a> Exl3Execution<'a> {
             .map(|(name, offset, bytes)| Ok((name.to_owned(), (usize::try_from(offset)?, usize::try_from(bytes)?))))
             .collect::<Result<BTreeMap<_, _>>>()?;
         // SAFETY: forwarded caller contract; the arena outlives every binding.
-        unsafe { Self::bind(library, weights, None, modules, Exl3Epilogue::Sum,
+        unsafe { Self::bind(library, weights, None, Rc::new(modules), Exl3Epilogue::Sum,
             Scratch::Segment { arena, regions, rows }) }
     }
 
@@ -1452,7 +1453,7 @@ impl<'a> Exl3Execution<'a> {
         library: &'a NativeLibrary,
         weights: Rc<Vec<Exl3Weights<'a>>>,
         bank: Option<Vec<usize>>,
-        modules: Exl3Modules<'a>,
+        modules: Rc<Exl3Modules<'a>>,
         epilogue: Exl3Epilogue,
         scratch: Scratch<'a>,
     ) -> Result<Self> {
