@@ -467,32 +467,43 @@ impl ThpSystem for LinuxThpSystem {
         ptr: *mut c_void,
         bytes: usize,
     ) -> Result<CollapseOutcome, ThpArenaError> {
-        // Retry briefly only on transient EAGAIN; report ENOMEM distinctly so chunked Spark
-        // collapse can bisect/skip fragmented PMDs while still propagating fatal errors
-        // (`EFAULT`, `EACCES`, persistent `EAGAIN`, etc.).
-        for attempt in 0..3 {
+        // Retry briefly on transient EAGAIN, then treat persistent EAGAIN like ENOMEM (#757,
+        // relaxing #407) so chunked Spark collapse skips those PMDs onto normal pages instead of
+        // aborting startup; strict mode and fatal errors (`EFAULT`, `EACCES`, `EPERM`) still fail.
+        collapse_slice_with_retry(|| {
             // SAFETY: caller guarantees `[ptr, ptr + bytes)` is a live 2 MiB-aligned RW VMA slice.
             if unsafe { libc::madvise(ptr, bytes, MADV_COLLAPSE) } == 0 {
-                return Ok(CollapseOutcome::Collapsed);
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
             }
-            let err = io::Error::last_os_error();
-            match err.raw_os_error() {
+        })
+    }
+}
+
+fn collapse_slice_with_retry(
+    mut madvise_fn: impl FnMut() -> io::Result<()>,
+) -> Result<CollapseOutcome, ThpArenaError> {
+    for attempt in 0..3 {
+        match madvise_fn() {
+            Ok(()) => return Ok(CollapseOutcome::Collapsed),
+            Err(err) => match err.raw_os_error() {
                 Some(libc::EINVAL) => return Ok(CollapseOutcome::Unsupported),
                 Some(libc::EAGAIN) if attempt < 2 => {
                     std::thread::yield_now();
                     continue;
                 }
-                Some(libc::ENOMEM) => return Ok(CollapseOutcome::NoContiguousMemory),
+                Some(libc::ENOMEM | libc::EAGAIN) => return Ok(CollapseOutcome::NoContiguousMemory),
                 _ => {
                     return Err(ThpArenaError::SyscallFailed {
                         op: "madvise(MADV_COLLAPSE)",
                         detail: err.to_string(),
                     });
                 }
-            }
+            },
         }
-        unreachable!()
     }
+    unreachable!()
 }
 
 /// Validates `/sys/kernel/mm/transparent_hugepage/enabled` text.
@@ -3039,6 +3050,7 @@ VmFlags: rd wr mr mw me ac hg\n",
         uncollapsible_pmds: std::collections::BTreeSet<usize>,
         fatal_collapse_error: Option<String>,
         unsupported_collapse: bool,
+        always_eagain: bool,
         arena_base: std::sync::atomic::AtomicUsize,
         collapsed_pmds: Mutex<std::collections::BTreeSet<usize>>,
         collapse_calls: Mutex<Vec<(usize, usize)>>,
@@ -3070,6 +3082,7 @@ VmFlags: rd wr mr mw me ac hg\n",
                 uncollapsible_pmds: uncollapsible_pmds.into_iter().collect(),
                 fatal_collapse_error: None,
                 unsupported_collapse: false,
+                always_eagain: false,
                 arena_base: std::sync::atomic::AtomicUsize::new(0),
                 collapse_calls: Mutex::new(Vec::new()),
             }
@@ -3170,6 +3183,11 @@ VmFlags: {flags}\n",
                 return Err(ThpArenaError::SyscallFailed {
                     op: "madvise(MADV_COLLAPSE)",
                     detail: detail.clone(),
+                });
+            }
+            if self.always_eagain {
+                return collapse_slice_with_retry(|| {
+                    Err(io::Error::from_raw_os_error(libc::EAGAIN))
                 });
             }
             if self.unsupported_collapse {
@@ -3684,5 +3702,61 @@ Committed_AS:     1000000 kB\n"
                 assert_eq!(in_flight_thp_reservation_bytes(), 0);
             }
         }
+    }
+
+    #[test]
+    fn persistent_eagain_falls_back_like_enomem_after_retries_while_strict_and_efault_fail() {
+        let _ledger = memory_ledger::test_guard();
+        let eagain = || Err(io::Error::from_raw_os_error(libc::EAGAIN));
+
+        let mut calls = 0usize;
+        assert_eq!(
+            collapse_slice_with_retry(|| {
+                calls += 1;
+                if calls < 3 { eagain() } else { Ok(()) }
+            })
+            .unwrap(),
+            CollapseOutcome::Collapsed
+        );
+        assert_eq!(calls, 3);
+
+        calls = 0;
+        assert_eq!(
+            collapse_slice_with_retry(|| {
+                calls += 1;
+                eagain()
+            })
+            .unwrap(),
+            CollapseOutcome::NoContiguousMemory
+        );
+        assert_eq!(calls, 3);
+
+        assert_eq!(
+            collapse_slice_with_retry(|| Err(io::Error::from_raw_os_error(libc::ENOMEM))).unwrap(),
+            CollapseOutcome::NoContiguousMemory
+        );
+        assert!(matches!(
+            collapse_slice_with_retry(|| Err(io::Error::from_raw_os_error(libc::EFAULT))),
+            Err(ThpArenaError::SyscallFailed { op: "madvise(MADV_COLLAPSE)", .. })
+        ));
+
+        let mut sys = FragmentedSparkThpSystem::new([], []);
+        sys.always_eagain = true;
+        let tag = RemoteArenaOwner::Engram.tag();
+        let bytes = 2 * REMOTE_ARENA_THP_BYTES;
+        assert!(ThpHostArena::allocate_with_system(tag, bytes, &sys).is_err());
+
+        let arena = ThpHostArena::allocate_spark_remote_arena_with_system(tag, bytes, &sys)
+            .expect("SparkBestEffort must start with normal pages on persistent EAGAIN");
+        assert!(!arena.is_thp_backed());
+        assert_eq!(arena.smaps_check().anon_huge_kib, 0);
+        assert_eq!(arena.smaps_check().rss_kib, (bytes / 1024) as u64);
+        assert_eq!(
+            arena.admission().registration_estimate_bytes,
+            registration_overhead_bytes_for_backing(bytes as u64, 0, 4096).unwrap()
+        );
+        drop(arena);
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
     }
 }
