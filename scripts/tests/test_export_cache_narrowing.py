@@ -1317,6 +1317,11 @@ def test_r2_finding4_exl3_linker_inputs_invalidate_cache_and_scan_temp(tmp_path,
         assert look_pc.lookup(make_id(base_args)) is None
         crt_h.unlink()
         assert look_pc.lookup(make_id(base_args)) == {"ok": True}
+        # Unrelated non-header file under cuda_include must not bust the cache (Review #2728 F1).
+        readme = inc_a / "README.txt"
+        readme.write_text("docs\n")
+        assert look_pc.lookup(make_id(base_args)) == {"ok": True}
+        readme.unlink()
 
         # In-place mutation of runtime library content -> MISS!
         rt_a.write_bytes(b"runtime-a-mutated-contents")

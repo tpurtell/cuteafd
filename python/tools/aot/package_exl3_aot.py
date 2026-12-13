@@ -1386,6 +1386,14 @@ def _resolve_library_in_dir(libdir: str, lib_name: str, _ec) -> tuple[str | None
     return None, None
 
 
+_CUDA_HEADER_SUFFIXES = ('.h', '.hpp', '.hh', '.hxx', '.cuh', '.inc', '.inl', '.tcc')
+
+
+def _is_cuda_header_file(name: str) -> bool:
+    """True for C/C++/CUDA header files (including extensionless standard headers like cuda/std/*)."""
+    return name.endswith(_CUDA_HEADER_SUFFIXES) or '.' not in name
+
+
 def _cuda_include_tree_digest(cuda_include: str, _ec) -> str | None:
     """Digest all header files recursively under ``cuda_include`` (covering transitive ``crt/`` headers)."""
     if not cuda_include or not os.path.isdir(cuda_include):
@@ -1408,6 +1416,8 @@ def _cuda_include_tree_digest(cuda_include: str, _ec) -> str | None:
             dirnames.sort()
             rel_dir = os.path.relpath(dirpath, cuda_include)
             for name in sorted(filenames):
+                if not _is_cuda_header_file(name):
+                    continue
                 full = os.path.join(dirpath, name)
                 if not os.path.isfile(full):
                     continue
