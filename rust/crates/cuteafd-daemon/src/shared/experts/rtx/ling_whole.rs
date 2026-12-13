@@ -250,6 +250,9 @@ impl RtxExpertLayer for LingWhole<'_> {
 }
 
 #[cfg(test)]
+mod hw_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::shared::experts::ling_banks::tests::all_layers;

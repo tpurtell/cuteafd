@@ -15,6 +15,8 @@ pub(crate) mod fp8;
 pub(crate) mod qwen4_moe;
 pub(crate) mod layer;
 pub(crate) mod ling_banks;
+#[cfg(test)]
+pub(crate) mod ling_hw;
 pub(crate) mod local;
 pub(crate) mod paired_load;
 pub(crate) mod rtx;

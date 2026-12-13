@@ -1399,3 +1399,5 @@ fn fused_sum_reply(output: ExpertV2Dtype, partial: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod ling_hw_tests;

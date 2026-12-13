@@ -1,0 +1,201 @@
+//! Shared support for the ignored Ling (#505) routed-owner hardware gates: the
+//! oracle file `scripts/dev/ling505_owner_oracle.py` writes (authentic L1b rows
+//! and same-format oracles from the fork's kernel-oracle helpers), the row
+//! byte-invariance sweep over live batches 1..=128 in eager and graph modes,
+//! the stop-bar metrics, and the clean-teardown check.
+use anyhow::{ensure, Context, Result};
+use cuteafd_ffi::{memory_ledger, NativeLibrary};
+use std::{collections::BTreeMap, path::{Path, PathBuf}};
+
+pub(crate) const HIDDEN: usize = 4096;
+pub(crate) const TOPK: usize = 8;
+pub(crate) const ROWS: usize = 128;
+pub(crate) const ROW_BYTES: usize = HIDDEN * 2;
+/// Layers with authentic rows: 63 (once0), 64 and 71 (post10).
+pub(crate) const LAYERS: [usize; 3] = [63, 64, 71];
+pub(crate) const REL_L2_BAR: f64 = 0.005;
+pub(crate) const LINF_BAR: f64 = 0.02;
+
+pub(crate) fn env(name: &str) -> Result<String> {
+    std::env::var(name).with_context(|| format!("{name} is required"))
+}
+
+pub(crate) fn env_path(name: &str) -> Result<PathBuf> { env(name).map(PathBuf::from) }
+
+/// One tensor of the oracle file.
+pub(crate) struct Tensor { pub dtype: String, pub shape: Vec<usize>, pub bytes: Vec<u8> }
+
+pub(crate) struct Oracle { tensors: BTreeMap<String, Tensor>, pub sha256: String }
+
+impl Oracle {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let size = u64::from_le_bytes(bytes.get(..8).context("short oracle")?.try_into()?) as usize;
+        let header: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(bytes.get(8..8 + size).context("short oracle header")?)?;
+        let base = 8 + size;
+        let mut tensors = BTreeMap::new();
+        for (name, meta) in header {
+            if name == "__metadata__" { continue; }
+            let offsets = meta["data_offsets"].as_array().context("oracle offsets")?;
+            let (start, stop) = (offsets[0].as_u64().context("offset")? as usize, offsets[1].as_u64().context("offset")? as usize);
+            let shape = meta["shape"].as_array().context("oracle shape")?.iter()
+                .map(|d| d.as_u64().map(|d| d as usize).context("dim")).collect::<Result<Vec<_>>>()?;
+            tensors.insert(name, Tensor { dtype: meta["dtype"].as_str().context("dtype")?.to_owned(), shape,
+                bytes: bytes.get(base + start..base + stop).context("oracle tensor out of range")?.to_vec() });
+        }
+        Ok(Self { tensors, sha256 })
+    }
+
+    pub(crate) fn tensor(&self, name: &str, dtype: &str, shape: &[usize]) -> Result<&Tensor> {
+        let tensor = self.tensors.get(name).with_context(|| format!("oracle lacks {name}"))?;
+        ensure!(tensor.dtype == dtype && tensor.shape == shape, "oracle {name} is {} {:?}, expected {dtype} {shape:?}",
+            tensor.dtype, tensor.shape);
+        Ok(tensor)
+    }
+
+    pub(crate) fn rows(&self, layer: usize) -> Result<Rows> {
+        let x = self.tensor(&format!("rows/{layer}/x"), "BF16", &[ROWS, HIDDEN])?.bytes.clone();
+        let ids = self.tensor(&format!("rows/{layer}/ids"), "I32", &[ROWS, TOPK])?.bytes.chunks_exact(4)
+            .map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
+        let weights = self.tensor(&format!("rows/{layer}/weights"), "F32", &[ROWS, TOPK])?.bytes.chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        Ok(Rows { x, ids, weights })
+    }
+
+    /// The reference rows as F64: BF16 (FP8 chain) or F64 (EXL3 forward).
+    pub(crate) fn reference(&self, name: &str) -> Result<Vec<f64>> {
+        let tensor = self.tensors.get(name).with_context(|| format!("oracle lacks {name}"))?;
+        ensure!(tensor.shape == [ROWS, HIDDEN], "oracle {name} shape {:?}", tensor.shape);
+        Ok(match tensor.dtype.as_str() {
+            "BF16" => bf16_values(&tensor.bytes),
+            "F64" => tensor.bytes.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().unwrap())).collect(),
+            other => anyhow::bail!("oracle {name} dtype {other}"),
+        })
+    }
+}
+
+/// Authentic rows of one layer (BF16 x, top-8 ids and F32 route weights).
+pub(crate) struct Rows { pub x: Vec<u8>, pub ids: Vec<i32>, pub weights: Vec<f32> }
+
+impl Rows {
+    pub(crate) fn x(&self, first: usize, rows: usize) -> &[u8] { &self.x[first * ROW_BYTES..(first + rows) * ROW_BYTES] }
+    pub(crate) fn ids_bytes(&self, first: usize, rows: usize) -> Vec<u8> {
+        self.ids[first * TOPK..(first + rows) * TOPK].iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+    pub(crate) fn weight_bytes(&self, first: usize, rows: usize) -> Vec<u8> {
+        self.weights[first * TOPK..(first + rows) * TOPK].iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+}
+
+pub(crate) fn bf16_values(bytes: &[u8]) -> Vec<f64> {
+    bytes.chunks_exact(2).map(|b| f64::from(f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))).collect()
+}
+
+/// Relative L2 and normalized L_inf (`||err||inf / ||ref||inf`) in F64, as the fork's `tensor_metrics`.
+pub(crate) fn metrics(actual: &[f64], reference: &[f64]) -> serde_json::Value {
+    let finite = actual.iter().chain(reference).all(|v| v.is_finite());
+    let (mut err2, mut ref2, mut err_inf, mut ref_inf) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for (a, r) in actual.iter().zip(reference) {
+        let e = a - r;
+        err2 += e * e;
+        ref2 += r * r;
+        err_inf = err_inf.max(e.abs());
+        ref_inf = ref_inf.max(r.abs());
+    }
+    let rel_l2 = err2.sqrt() / ref2.sqrt();
+    let linf_norm = err_inf / ref_inf;
+    serde_json::json!({"finite": finite, "rel_l2": rel_l2, "linf_norm": linf_norm, "max_abs": err_inf,
+        "ref_rms": (ref2 / reference.len() as f64).sqrt(),
+        "pass": finite && rel_l2 <= REL_L2_BAR && linf_norm <= LINF_BAR})
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode { Eager, Graph }
+
+/// Every row of every live batch 1..=128, issued as host-guarded `stripe`-row
+/// launches exactly as the runtime chunks them, in both modes, against the
+/// batch-128 eager reference. `run(first, rows, mode)` returns those rows' BF16 bytes.
+pub(crate) fn sweep(stripe: usize, mut run: impl FnMut(usize, usize, Mode) -> Result<Vec<u8>>)
+    -> Result<(Vec<u8>, serde_json::Value)> {
+    let mut reference = Vec::with_capacity(ROWS * ROW_BYTES);
+    for first in (0..ROWS).step_by(stripe) {
+        reference.extend(run(first, stripe.min(ROWS - first), Mode::Eager)?);
+    }
+    ensure!(reference.chunks_exact(2).any(|v| v != [0, 0]), "zero owner output");
+    let mut result = serde_json::Map::new();
+    for mode in [Mode::Eager, Mode::Graph] {
+        let (mut compared, mut mismatched, mut first_mismatch) = (0usize, 0usize, None);
+        for batch in 1..=ROWS {
+            for first in (0..batch).step_by(stripe) {
+                let rows = stripe.min(batch - first);
+                let out = run(first, rows, mode)?;
+                ensure!(out.len() == rows * ROW_BYTES, "owner returned {} bytes for {rows} rows", out.len());
+                for row in 0..rows {
+                    compared += 1;
+                    let at = (first + row) * ROW_BYTES;
+                    if out[row * ROW_BYTES..(row + 1) * ROW_BYTES] != reference[at..at + ROW_BYTES] {
+                        mismatched += 1;
+                        first_mismatch.get_or_insert((batch, first + row));
+                    }
+                }
+            }
+        }
+        result.insert(format!("{mode:?}").to_lowercase(), serde_json::json!({"rows_compared": compared,
+            "rows_mismatched": mismatched, "first_mismatch": first_mismatch}));
+    }
+    Ok((reference, serde_json::Value::Object(result)))
+}
+
+/// Ledger and driver free bytes before any owner exists on this device.
+pub(crate) struct Baseline { device: i32, ledger: [usize; 2], free: usize }
+
+impl Baseline {
+    pub(crate) fn take(library: &NativeLibrary, device: i32) -> Result<Self> {
+        library.cuda_device_synchronize()?;
+        Ok(Self { device, ledger: Self::ledger(device), free: library.cuda_allocatable_memory_info()?.0 })
+    }
+
+    fn ledger(device: i32) -> [usize; 2] {
+        [memory_ledger::current_bytes(memory_ledger::Space::Device, device),
+            memory_ledger::current_bytes(memory_ledger::Space::Pinned, device)]
+    }
+
+    /// Every owner dropped: the device drains, every ledgered device and pinned
+    /// byte is released and the driver returns the memory (to 64 MiB).
+    pub(crate) fn teardown(&self, library: &NativeLibrary) -> Result<serde_json::Value> {
+        library.cuda_device_synchronize()?;
+        let ledger = Self::ledger(self.device);
+        let free = library.cuda_allocatable_memory_info()?.0;
+        let clean = ledger == self.ledger && free + (64 << 20) >= self.free;
+        let record = serde_json::json!({"clean": clean, "ledger_device_pinned_before": self.ledger,
+            "ledger_device_pinned_after": ledger, "free_before": self.free, "free_after": free});
+        ensure!(clean, "unclean teardown: {record}");
+        Ok(record)
+    }
+}
+
+/// Append one JSON record to `$CUTEAFD_LING_REPORT` (a .jsonl path) when set.
+pub(crate) fn report(record: &serde_json::Value) -> Result<()> {
+    eprintln!("LING505-HW {record}");
+    if let Ok(path) = std::env::var("CUTEAFD_LING_REPORT") {
+        use std::io::Write;
+        let path = PathBuf::from(path);
+        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+        writeln!(std::fs::OpenOptions::new().create(true).append(true).open(&path)?, "{record}")?;
+    }
+    Ok(())
+}
+
+/// The Ling config of an installed snapshot.
+pub(crate) fn config(snapshot: &Path) -> Result<cuteafd_loader::families::ling3::Ling3Config> {
+    cuteafd_loader::families::ling3::Ling3Config::from_hf(&serde_json::from_slice::<serde_json::Value>(
+        &std::fs::read(snapshot.join("config.json"))?)?)
+}
+
+/// Every routed layer except the gated ones (the other home of the recipe).
+pub(crate) fn other_layers(cfg: &cuteafd_loader::families::ling3::Ling3Config) -> Vec<usize> {
+    cfg.routed_layers().into_iter().filter(|layer| !LAYERS.contains(layer)).collect()
+}
