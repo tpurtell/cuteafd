@@ -15,22 +15,6 @@ This enables `CUTEAFD_RELEASE_LING3_AOT=ON` for one RTX and packages Spark TP2,
 TP3, TP4 and TP6 together. The default shipping matrix leaves it off.
 Ling remains planned pending qualification.
 
-With Spark experts, Ling prefills in units of up to 2,752 rows, three in flight.
-Units of 80 rows or fewer run the 80-row decode program. Planned for the EXL3 K4
-checkpoint at `CONCURRENCY=16` with fp8 MLA KV, text only, every expert layer on
-the Sparks (planner figures, not measured):
-
-| Layout | Prefill unit | KV pool | Fullest Spark |
-| --- | --- | --- | --- |
-| 1 RTX + 3 Sparks | 2,752 rows (default) | 12.13M tokens | 89.2 GiB |
-| 1 RTX + 3 Sparks | 64 rows | 12.46M tokens | 88.7 GiB |
-| 1 RTX + 4 Sparks | 2,752 rows (default) | 12.12M tokens | 67.6 GiB |
-| 1 RTX + 4 Sparks | 64 rows | 12.46M tokens | 67.1 GiB |
-
-`--prefill-rows 64` gives back that KV and about 0.5 GiB per Spark, at the cost
-of much slower prefill on long prompts. One RTX + 2 Sparks does not fit until
-expert layers can run on the RTX: each Spark would need 131.4 GiB.
-
 `CUTEAFD_EXPORT_MEMORY` (unset by default; no behavior change when unset outside managed durable jobs) is an
 opt-in coordinator-only hard memory cap for `./build.sh`'s CPU-only AOT export
 container (`--memory` and `--memory-swap` set to canonical integer bytes, no
@@ -1487,7 +1471,7 @@ when the server has no drafter or its effective draft policy is `off`.
 | --- | --- | --- | --- |
 | `PREFILL_PACKING` | engine default | `unrestricted`, `exact` | Pack short prompts directly; `exact` preserves expert arithmetic routes. GLM Flash uses this option alone (default `unrestricted`), currently on one RTX only; TP2 packing is tracked in #1865. Qwen4 MoE packs on one RTX and, with local experts, no Sparks and no MTP, across a 2-RTX whole-layer split: both attention owners lease their decode page tables and each pack crosses the cut through the admitted residual hop. With local RTX experts `exact` packs nothing (the RTX expert trait publishes no route-boundary metadata), so each request prefills alone. |
 | `PREFILL_BATCH_TOKENS` | `2048` | 80–4096 | Prefill chunk size. GLM 5.3 / ML4 use `PREFILL_ROWS` for per-unit rows. |
-| `PREFILL_ROWS` | planner | multiple of 64, ≤4096 | Per-unit rows override. |
+| `PREFILL_ROWS` | planner | multiple of 64, ≤4096 | Per-unit rows override. Ling with Spark experts allows up to 2,752 (its default); 64 saves about 0.5 GiB per Spark but slows long prompts. |
 | `PREFILL_WAVES` | planner | 0–4 | Units in flight. |
 | `PREFILL_SPAN_ROWS` | planner | positive int | GLM/MiMo shared span. |
 | `TARGET_HEAD` | `tensor` | `tensor`, `exact` | BF16 target head: tensor cores with FP32 accumulation, or the exact FP32 GEMM diagnostic. ERNIE requires `tensor`; its diagnostic GEMM is measurably row-count dependent and is refused to preserve strict speculative parity. Ergo always runs its native head program (no cuBLAS head) and refuses `exact`. |
