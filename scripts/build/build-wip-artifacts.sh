@@ -529,13 +529,16 @@ for host_isa in "${host_isas[@]:1}"; do
   install -D -m 0755 "$(cuteafd_host_isa_daemon "$CARGO_TARGET_DIR" "$host_isa")" "$output_dir/bin-variants/$host_isa/cuteafd"
 done
 fi
-if [[ "${phase:-all}" == export ]]; then
-  :
-elif [[ -n "${CUTEAFD_KACHE:-}${CUTEAFD_KACHE_REQUESTED:-}" ]]; then
-  python3 "$(dirname "${BASH_SOURCE[0]}")/write-compiler-provenance.py" \
-    "$source_dir" "$output_dir/cuteafd" "$output_dir/COMPILER_PROVENANCE.json"
-elif [[ -f "$output_dir/COMPILER_PROVENANCE.json" ]]; then
-  rm -f "$output_dir/COMPILER_PROVENANCE.json"
+if [[ "${phase:-all}" != export ]]; then
+  # Atomic replace via a sibling temp file so a hardlinked clone (wip-slot-reuse.py `cp -al`) is never mutated in place.
+  prov_tmp="$(mktemp "$output_dir/.COMPILER_PROVENANCE.json.XXXXXX")"
+  if ! python3 "$(dirname "${BASH_SOURCE[0]}")/write-compiler-provenance.py" \
+      "$source_dir" "$output_dir/cuteafd" "$prov_tmp"; then
+    rm -f "$prov_tmp"
+    exit 1
+  fi
+  chmod 0644 "$prov_tmp"
+  mv -f "$prov_tmp" "$output_dir/COMPILER_PROVENANCE.json"
 fi
 # Generic-family tables must come from this build, not an earlier role/opt-in.
 # A native-cache hit restored the table with the rest of the native outputs.

@@ -870,7 +870,8 @@ fn verify_reference_row_coverage(
 /// Derived evidence names the source it was computed by, so an unidentified build refuses.
 /// Only the packaged file counts: a runtime CUTEAFD_ENGINE_COMMIT cannot change it.
 fn code_provenance(build: &BuildIdentity) -> Result<(&str, bool)> {
-    build.commit.as_deref().zip(build.dirty)
+    let commit = build.commit.as_deref().map(str::trim).filter(|c| !c.is_empty() && *c != "unknown");
+    commit.zip(build.dirty)
         .context("unknown build commit or dirty state (no COMPILER_PROVENANCE.json beside this build); \
             refusing derivation without provenance: run it from a WIP slot")
 }
@@ -2001,6 +2002,12 @@ mod tests {
             verify_direct: Some(direct_path),
             dataset_cache: Some(cache_root.clone()),
         };
+        if cuteafd_core::build_identity().commit.is_none() {
+            // Even through derive_standard() (which reads build_identity()), CUTEAFD_ENGINE_COMMIT
+            // must never supply derivation provenance.
+            let err = derive_standard(&args).unwrap_err().to_string();
+            assert!(err.contains("unknown build commit") && !out_path.exists(), "{err}");
+        }
         let err = derive_standard_as(&args, &BuildIdentity::default()).unwrap_err().to_string();
         assert!(err.contains("unknown build commit") && !out_path.exists(), "{err}");
         assert!(derive_standard_as(&args, &build).unwrap());
@@ -2202,6 +2209,9 @@ mod tests {
     fn derivation_needs_both_the_commit_and_the_dirty_state() {
         let build = |commit: Option<&str>, dirty| BuildIdentity { commit: commit.map(Into::into), dirty, remote: None };
         assert!(code_provenance(&build(None, Some(false))).is_err());
+        assert!(code_provenance(&build(Some(""), Some(false))).is_err());
+        assert!(code_provenance(&build(Some("   "), Some(false))).is_err());
+        assert!(code_provenance(&build(Some("unknown"), Some(false))).is_err());
         assert!(code_provenance(&build(Some("abc123"), None)).is_err());
         assert_eq!(code_provenance(&build(Some("abc123"), Some(true))).unwrap(), ("abc123", true));
     }
