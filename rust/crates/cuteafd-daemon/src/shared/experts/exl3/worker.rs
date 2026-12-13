@@ -576,11 +576,12 @@ impl<'a> Exl3Worker<'a> {
         banks.verify_bound(&bound)?;
         let selection = Exl3Banks::new(CAPACITY, layer_ids.len(), &groups)?;
         let (epilogue, input_format) = (Exl3Epilogue::Sum, Exl3InputFormat::Bf16);
-        let budget = Exl3Workspace::plan_manifests(&manifests, input_format, epilogue)?
+        let workspace = std::slice::from_ref(Self::bank_workspace(&manifests)?);
+        let budget = Exl3Workspace::plan_manifests(workspace, input_format, epilogue)?
             .checked_add(CAPACITY * (Self::wire_row_bytes(input_format) + Self::topk() * 8))
             .context("Ling EXL3 worker workspace overflow")?;
         ensure!(budget <= available_bytes, "Ling EXL3 worker workspace exceeds device budget");
-        let arena = Exl3Workspace::with_manifests(library, &manifests, epilogue)?;
+        let arena = Exl3Workspace::with_manifests(library, workspace, epilogue)?;
         let mut modules = modules.map(Vec::into_iter);
         if let Some(modules) = &modules {
             ensure!(modules.len() == exports.len(), "Ling EXL3 warmed bank count mismatch");
@@ -606,6 +607,17 @@ impl<'a> Exl3Worker<'a> {
         }
         Self::assemble(library, weights, layer_ids, executions, Exl3Selection::Banks(selection), arena, budget,
             CAPACITY as u32, input_format, epilogue, false, None)
+    }
+
+    /// Class banks of one fixed capacity share one workspace, planned from one
+    /// export: they must lay out identical buffers (only the activation differs).
+    fn bank_workspace(manifests: &[serde_json::Value]) -> Result<&serde_json::Value> {
+        let first = manifests.first().context("Ling EXL3 worker has no banks")?;
+        for manifest in &manifests[1..] {
+            ensure!(manifest["capacity"] == first["capacity"] && manifest["buffers"] == first["buffers"],
+                "Ling EXL3 class banks lay out different workspace buffers; one shared workspace cannot serve both");
+        }
+        Ok(first)
     }
 
     /// Each required bank's resident layer indices, from the rank's bank table.

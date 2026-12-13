@@ -1123,3 +1123,17 @@ fn ling_banks_select_by_layer_at_fixed_m80_and_refuse_wider_sends() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn ling_class_banks_share_one_workspace_only_when_their_buffers_match() -> Result<()> {
+    let manifest = |capacity: u64, bytes: u64, activation: &str| serde_json::json!({"capacity": capacity,
+        "activation": activation, "buffers": {"output": {"bytes": bytes, "dtype": "torch.bfloat16",
+            "allocation": "output", "zero_on_create": false}}});
+    let banks = [manifest(80, 655360, "silu"), manifest(80, 655360, "silu_post_clamp")];
+    assert_eq!(Exl3Worker::bank_workspace(&banks)?, &banks[0]);
+    for other in [manifest(80, 655361, "silu_post_clamp"), manifest(64, 655360, "silu_post_clamp")] {
+        assert!(Exl3Worker::bank_workspace(&[banks[0].clone(), other]).is_err());
+    }
+    assert!(Exl3Worker::bank_workspace(&[]).is_err());
+    Ok(())
+}
