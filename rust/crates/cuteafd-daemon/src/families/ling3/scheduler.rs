@@ -96,6 +96,8 @@ pub(crate) trait Execution<'a> {
     fn verify_bucket_rows(&self, rows: usize) -> usize;
     fn verify_explore_bucket(&self, rows: usize) -> Option<usize>;
     fn coverage(&self) -> Option<Rc<LaunchCoverage>>;
+    /// Graph sections replayed from an earlier capture so far.
+    fn replayed(&self) -> u64 { 0 }
     /// Embed `tokens` (the unit's rows) at positions from `p.len + unit.rows.start`.
     fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()>;
     fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()>;
@@ -358,6 +360,15 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
 
     /// The cache owners, for the golden to read a sequence's state back.
     pub(super) fn owners(&self) -> &Owners<'a> { &self.owners }
+    pub(super) fn replayed(&self) -> u64 { self.execution.borrow().replayed() }
+    /// The prefix cache over these owners with at most `host_bytes` of host tier. The page pool
+    /// and marks are the launch's own, so only one cache over them may live at a time.
+    pub(super) fn cache_with_host(&self, args: &PrefixArgs, lanes: usize, host_bytes: u64)
+        -> Result<(LingPrefix<'a>, PrefixCache<HostCopyEngine<'a>, ()>)> {
+        LingPrefix::create_cache(self.cfg, self.shape.context, self.shape.rope, self.owners.kda.clone(), self.owners.mla.clone(),
+            self.owners.readers.clone(), self.owners.mtp.clone(), args, lanes, host_bytes)
+    }
+    pub(super) fn host_prefix_bytes(&self) -> u64 { self.shape.host_prefix_bytes }
     pub(super) fn config(&self) -> &Ling3Config { self.cfg }
 
     /// Each sequence's NextN chain at its frontier from its anchor (`depth` 0: none).
@@ -424,8 +435,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         self.submit(|e| e.selector_ready(selector))
     }
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, ()>)> {
-        LingPrefix::create_cache(self.cfg, self.shape.context, self.shape.rope, self.owners.kda.clone(), self.owners.mla.clone(),
-            self.owners.readers.clone(), self.owners.mtp.clone(), args, lanes, self.shape.host_prefix_bytes)
+        self.cache_with_host(args, lanes, self.shape.host_prefix_bytes)
     }
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(common::Prompt, RequestMedia, Vec<EncodeJob>)> {
         ensure!(job.media.is_empty() && job.image_groups.is_empty() && job.audio.is_empty(),

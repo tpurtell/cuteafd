@@ -37,13 +37,17 @@ pub(super) trait Runner {
     fn prefill(&mut self, s: &mut Self::Sequence, tokens: &[u32], waves: usize, rows: usize) -> Result<Rows>;
     /// One committed decode step: the logits of every row, in sequence order.
     fn step(&mut self, s: &mut [(&mut Self::Sequence, &[u32])], route: Route) -> Result<Rows>;
+    /// Decode sections replayed from a captured graph so far.
+    fn replayed(&self) -> u64;
     /// Every recurrent state and cache record of the committed rows.
     fn state(&mut self, s: &Self::Sequence) -> Result<Vec<Part>>;
+    /// Retain prefixes on `tier` alone from here on. No sequence is open.
+    fn retain_on(&mut self, tier: Tier) -> Result<()>;
     /// Keep `s`, which holds exactly `tokens`, in the prefix cache with the row that follows it.
     fn retain(&mut self, s: &Self::Sequence, tokens: &[u32], last: &[f32]) -> Result<()>;
-    /// Resume `tokens` in `slot` at the deepest retained prefix, read from `tier`: the
+    /// Resume `tokens` in `slot` at the deepest retained prefix of the current tier: the
     /// sequence, its committed rows and, when nothing follows the prefix, its last row.
-    fn restore(&mut self, slot: usize, tokens: &[u32], capacity: usize, tier: Tier)
+    fn restore(&mut self, slot: usize, tokens: &[u32], capacity: usize)
         -> Result<(Self::Sequence, usize, Option<Vec<f32>>)>;
     fn close(&mut self, s: Self::Sequence) -> Result<()>;
 }
@@ -62,7 +66,7 @@ pub(super) struct Report {
 impl Report {
     fn push(&mut self, name: impl Into<String>, gated: bool, differences: Vec<String>) {
         let check = Check { name: name.into(), pass: differences.is_empty(), gated,
-            detail: if differences.is_empty() { "byte-identical".into() } else { differences.join("; ") } };
+            detail: if differences.is_empty() { "ok".into() } else { differences.join("; ") } };
         println!("ling3-golden {} {}{}: {}", if check.pass { "PASS" } else { "FAIL" }, check.name,
             if gated { "" } else { " (reported, not gated)" }, check.detail);
         self.checks.push(check);
@@ -119,6 +123,11 @@ fn row_differences(actual: &[Vec<f32>], expected: &[Vec<f32>]) -> Vec<String> {
     vec![format!("{} of {} logits rows differ, first {first}, largest difference {worst:.3e}", rows.len(), expected.len())]
 }
 
+/// Without a replay since `before`, a graph decode only compared eager steps.
+fn unreplayed<R: Runner>(runner: &R, before: u64) -> Vec<String> {
+    if runner.replayed() > before { Vec::new() } else { vec!["no captured graph was replayed".to_owned()] }
+}
+
 /// What the checks run.
 #[derive(Clone, Debug)]
 pub(super) struct Cases {
@@ -141,11 +150,15 @@ pub(super) struct Cases {
 /// Rows a restored sequence prefills before it decodes, crossing a page.
 const RESUME_PREFILL: usize = 100;
 const RESUME_DECODE: usize = 16;
+/// A section runs eagerly, then is captured, then replays: how often a decode shape is run
+/// until one of its own sections replayed.
+const GRAPH_RUNS: usize = 4;
 
 impl Cases {
     fn prefilled(&self, prompt: usize) -> usize { self.prefill.saturating_sub(17 * prompt) }
 
-    pub(super) fn validate(&self) -> Result<()> {
+    /// What [`shapes`] needs.
+    fn validate_shapes(&self) -> Result<()> {
         ensure!(!self.prompts.is_empty() && self.waves > 0 && (1..=64).contains(&self.decode_rows),
             "ling3-golden needs prompts, waves and decode rows");
         ensure!(self.decode >= self.decode_rows, "{} decode rows do not fill one {}-row step", self.decode, self.decode_rows);
@@ -155,6 +168,12 @@ impl Cases {
             ensure!(prompt.len() >= self.prefilled(i) + self.decode, "prompt {i} has {} tokens, the checks read {}",
                 prompt.len(), self.prefilled(i) + self.decode);
         }
+        Ok(())
+    }
+
+    /// What [`restores`] needs.
+    fn validate_restores(&self) -> Result<()> {
+        ensure!(!self.prompts.is_empty() && self.waves > 0, "ling3-golden restores need a prompt and waves");
         for &at in &self.resume_at {
             // Each restore starts one token later in the prompt.
             let rows = self.resume_at.len() * self.tiers.len() + at + RESUME_PREFILL + RESUME_DECODE;
@@ -162,6 +181,18 @@ impl Cases {
                 self.prompts[0].len());
         }
         Ok(())
+    }
+
+    pub(super) fn validate(&self, shapes: bool) -> Result<()> {
+        if shapes { self.validate_shapes()?; }
+        self.validate_restores()
+    }
+
+    /// Where the second prefill call starts: on a page boundary, and off one. Both leave rows
+    /// for each call whatever the prompt's length.
+    fn cuts(&self) -> [(usize, bool); 2] {
+        let aligned = self.prefill / 2 / PAGE_ROWS * PAGE_ROWS;
+        [(aligned, true), (aligned + PAGE_ROWS / 2 - 1, false)]
     }
 }
 
@@ -184,16 +215,18 @@ fn prefill<R: Runner>(runner: &mut R, tokens: &[u32], split: usize, waves: usize
 
 /// Prefill shapes, decode shapes and batches of the same rows.
 pub(super) fn shapes<R: Runner>(runner: &mut R, cases: &Cases, report: &mut Report) -> Result<()> {
-    cases.validate()?;
+    cases.validate_shapes()?;
     let (prompt, at, capacity) = (&cases.prompts[0], cases.prefill, cases.prefill + cases.decode);
     let (head, tail) = (&prompt[..at], &prompt[at..capacity]);
     // The logits of the last two pages of rows: several units, a partial one included.
     let scored = at.min(2 * PAGE_ROWS);
 
     let (mut s, reference) = prefill(runner, head, 0, 1, scored, capacity)?;
+    let replayed = runner.replayed();
     let rows = decode(runner, &mut s, tail, 1, Route::Graph)?;
     let decoded = Outcome { rows, state: runner.state(&s)? };
     runner.close(s)?;
+    report.push("the reference decode replays captured graphs", true, unreplayed(runner, replayed));
     report.output(format!("prefill of {at} rows"), &reference);
     report.output(format!("decode of {} rows", cases.decode), &decoded);
 
@@ -203,8 +236,7 @@ pub(super) fn shapes<R: Runner>(runner: &mut R, cases: &Cases, report: &mut Repo
         report.push(format!("prefill with {} units in flight equals one", cases.waves), true, differences(&run, &reference));
     }
     // The scheduler cuts a prompt into calls at page boundaries; only a restored prefix starts elsewhere.
-    let aligned = (at - scored) / PAGE_ROWS * PAGE_ROWS;
-    for (split, gated) in [(aligned, true), (at - scored + PAGE_ROWS / 2 - 1, false)] {
+    for (split, gated) in cases.cuts() {
         let rows = scored.min(at - split);
         let (s, run) = prefill(runner, head, split, cases.waves, rows, capacity)?;
         runner.close(s)?;
@@ -216,11 +248,24 @@ pub(super) fn shapes<R: Runner>(runner: &mut R, cases: &Cases, report: &mut Repo
         (8, Route::Graph, "decode at 8 rows per step equals one row per step".to_owned()),
         (cases.decode_rows, Route::Graph, format!("decode at {} rows per step equals one row per step", cases.decode_rows)),
         (cases.decode_rows, Route::Eager, format!("eager decode at {} rows per step equals graph decode", cases.decode_rows))] {
-        let (mut s, _) = prefill(runner, head, 0, cases.waves, 1, capacity)?;
-        let rows = decode(runner, &mut s, tail, width, route)?;
-        let run = Outcome { rows, state: runner.state(&s)? };
-        runner.close(s)?;
-        report.push(name, true, differences(&run, &decoded));
+        // A wide step runs once per decode, so its graphs replay only in a later decode.
+        let mut found = Vec::new();
+        for attempt in 1..=GRAPH_RUNS {
+            let replayed = runner.replayed();
+            let (mut s, _) = prefill(runner, head, 0, cases.waves, 1, capacity)?;
+            let rows = decode(runner, &mut s, tail, width, route)?;
+            let run = Outcome { rows, state: runner.state(&s)? };
+            runner.close(s)?;
+            found.extend(differences(&run, &decoded));
+            if route == Route::Eager {
+                if runner.replayed() != replayed { found.push("eager steps replayed graphs".to_owned()); }
+                break;
+            }
+            let missing = unreplayed(runner, replayed);
+            if missing.is_empty() { break; }
+            if attempt == GRAPH_RUNS { found.extend(missing); }
+        }
+        report.push(name, true, found);
     }
     batch(runner, cases, decoded, report)
 }
@@ -247,6 +292,7 @@ fn batch<R: Runner>(runner: &mut R, cases: &Cases, first: Outcome, report: &mut 
         runner.prefill(&mut s, head, cases.waves, 1)?;
         sequences.push(s);
     }
+    let replayed = runner.replayed();
     let mut rows: Vec<Rows> = vec![Vec::new(); count];
     for step in 0..cases.decode {
         let mut inputs = sequences.iter_mut().enumerate().map(|(i, s)| (s, &split(i).1[step..step + 1])).collect::<Vec<_>>();
@@ -255,6 +301,7 @@ fn batch<R: Runner>(runner: &mut R, cases: &Cases, first: Outcome, report: &mut 
         ensure!(logits.len() == count, "a batch of {count} rows returned {} logits rows", logits.len());
         for (position, row) in logits.into_iter().enumerate() { rows[(position + step) % count].push(row); }
     }
+    report.push(format!("a batch of {count} replays captured graphs"), true, unreplayed(runner, replayed));
     for (i, (s, rows)) in sequences.into_iter().zip(rows).enumerate() {
         let run = Outcome { rows, state: runner.state(&s)? };
         runner.close(s)?;
@@ -266,10 +313,11 @@ fn batch<R: Runner>(runner: &mut R, cases: &Cases, first: Outcome, report: &mut 
 /// Retain and restore each `resume_at` prefix from each tier. The host tier keeps every
 /// snapshot, so each case reads its own tokens: no earlier prefix matches them.
 pub(super) fn restores<R: Runner>(runner: &mut R, cases: &Cases, report: &mut Report) -> Result<()> {
-    cases.validate()?;
+    cases.validate_restores()?;
     let mut shift = 0;
-    for &at in &cases.resume_at {
-        for &tier in &cases.tiers {
+    for &tier in &cases.tiers {
+        runner.retain_on(tier)?;
+        for &at in &cases.resume_at {
             let prompt = &cases.prompts[0][shift..];
             shift += 1;
             let name = format!("restore at row {at} from the {} tier", if tier == Tier::Device { "device" } else { "host" });
@@ -277,7 +325,7 @@ pub(super) fn restores<R: Runner>(runner: &mut R, cases: &Cases, report: &mut Re
             let (mut source, retained) = prefill(runner, &prompt[..at], 0, cases.waves, 1, capacity)?;
             runner.retain(&source, &prompt[..at], retained.rows.first().context("retained prefix has no last row")?)?;
             let restore = |runner: &mut R, slot: usize, tokens: usize| -> Result<(R::Sequence, Vec<String>)> {
-                let (s, rows, last) = runner.restore(slot, &prompt[..tokens], capacity, tier)
+                let (s, rows, last) = runner.restore(slot, &prompt[..tokens], capacity)
                     .with_context(|| name.clone())?;
                 ensure!(rows == at, "{name}: resumed at row {rows}");
                 let expected = Outcome { rows: if tokens == at { retained.rows.clone() } else { vec![] },

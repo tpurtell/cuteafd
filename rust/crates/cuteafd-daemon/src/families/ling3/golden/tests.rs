@@ -1,6 +1,5 @@
 use super::*;
 use clap::Parser as _;
-use cuteafd_bench::reference::CompactPosition;
 
 #[derive(clap::Parser)]
 struct Cmd {
@@ -15,21 +14,16 @@ fn parse(flags: &[&str]) -> Result<GoldenArgs, clap::Error> {
     Cmd::try_parse_from(LAUNCH.iter().chain(flags)).map(|cmd| cmd.args)
 }
 
-/// A window of `tokens` distinct ids whose reference is certain of every next token.
+/// Tokens only: choosing rows reads no reference logits.
 fn window(id: &str, tokens: usize, score_from: usize) -> Window {
-    let tokens = (0..tokens as u32).map(|i| (i * 7 + id.len() as u32) % VOCAB as u32).collect::<Vec<_>>();
-    let positions = (score_from..tokens.len()).map(|pos| CompactPosition { pos, next: tokens[pos], next_lp: 0.0,
-        top: vec![cuteafd_bench::reference::Top { id: tokens[pos], lp: 0.0 }], tail_lp: f64::NEG_INFINITY }).collect();
+    let tokens = (0..tokens as u32).map(|i| i * 7 + id.len() as u32).collect::<Vec<_>>();
     Window { id: id.into(), block: "A".into(), bucket: "short".into(), roles: vec!["gen".into(); tokens.len()], tokens,
-        score_from, top_k: 1, positions, media: vec![] }
+        score_from, top_k: 0, positions: vec![], media: vec![] }
 }
 
-const VOCAB: usize = 512;
-
 fn reference(windows: Vec<Window>) -> Reference {
-    let empty = serde_json::json!({"name": "ling", "models": [], "vocab": VOCAB, "expect": {"top1_min": 0.9, "kl_max": 0.06}});
-    // A certain row's tail is minus infinity, which JSON cannot carry.
-    Reference { windows, ..serde_json::from_value(empty).unwrap() }
+    serde_json::from_value(serde_json::json!({"name": "ling", "models": [], "vocab": 157_184, "windows": windows,
+        "expect": {"top1_min": 0.9, "kl_max": 0.06}})).unwrap()
 }
 
 fn selected(flags: &[&str], windows: Vec<Window>) -> Result<Selected> {
@@ -63,15 +57,13 @@ fn the_family_command_reaches_the_golden_with_serve_options() -> Result<()> {
 #[test]
 fn rows_come_from_windows_long_enough_for_every_check() -> Result<()> {
     let one = selected(&["--identity", "--resume-at", "1000,1024"], windows())?;
+    assert_eq!(one.windows.len(), 0);
+    let cases = one.cases.context("identity cases")?;
     // 1,024 restored rows, two pages of continuation and one token of shift per case.
-    assert_eq!(one.cases.prompts.iter().map(Vec::len).collect::<Vec<_>>(), [1156; 4]);
-    assert_eq!(one.cases.prompts[0][..8], windows()[1].tokens[..8], "the 600-token window is skipped");
-    assert_eq!(one.cases.tiers, [Tier::Device, Tier::Host]);
-    assert_eq!((one.cases.waves, one.cases.decode_rows, one.windows.len()), (3, 64, 0));
-    let device = selected(&["--resume-at", "1000", "--host-cache-bytes", "0"], windows())?;
-    assert_eq!(device.cases.tiers, [Tier::Device]);
-    assert_eq!(selected(&["--nll", "--window", "bb,a"], windows())?.windows.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(),
-        ["bb", "a"]);
+    assert_eq!(cases.prompts.iter().map(Vec::len).collect::<Vec<_>>(), [1156; 4]);
+    assert_eq!(cases.prompts[0][..8], windows()[1].tokens[..8], "the 600-token window is skipped");
+    assert_eq!(cases.tiers, [Tier::Device, Tier::Host]);
+    assert_eq!((cases.waves, cases.decode_rows), (3, 64));
     // The prefix cache may be off, except for a restore.
     assert!(selected(&["--identity", "--prefix-cache-entries", "0"], windows()).is_ok());
     for (flags, reason) in [(&["--resume-at", "1000", "--prefix-cache-entries", "0"][..], "needs the prefix cache"),
@@ -84,48 +76,101 @@ fn rows_come_from_windows_long_enough_for_every_check() -> Result<()> {
     Ok(())
 }
 
-/// Knows every window's text: the row after token `i` is certain of token `i + 1 + shift`.
-struct Oracle { windows: Vec<Window>, shift: usize, steps: Vec<usize> }
-
-impl Runner for Oracle {
-    type Sequence = Vec<u32>;
-    fn open(&mut self, _: usize, _: usize) -> Result<Vec<u32>> { Ok(vec![]) }
-    fn prefill(&mut self, s: &mut Vec<u32>, tokens: &[u32], _: usize, rows: usize) -> Result<Rows> {
-        let mut all = Rows::new();
-        for &token in tokens {
-            s.push(token);
-            let text = &self.windows.iter().find(|w| w.tokens.starts_with(s)).context("a known window")?.tokens;
-            let mut row = vec![-50.0; VOCAB];
-            row[text[(s.len() + self.shift).min(text.len() - 1)] as usize] = 50.0;
-            all.push(row);
-        }
-        Ok(all.split_off(tokens.len() - rows))
+#[test]
+fn each_mode_asks_only_for_what_it_runs() -> Result<()> {
+    // Scoring runs one sequence, at any window length.
+    let nll = selected(&["--nll", "--window", "bb,short", "--max-sequences", "1", "--decode-graphs", "false",
+        "--prefix-cache-entries", "0"], windows())?;
+    assert!(nll.cases.is_none());
+    assert_eq!(nll.windows.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["bb", "short"]);
+    // A restore reads one prompt in three slots, whatever --identity would prefill.
+    let one = [window("only", 700, 600)].to_vec();
+    let restore = selected(&["--resume-at", "500", "--max-sequences", "3", "--host-cache-bytes", "0"], one.clone())?
+        .cases.context("restore cases")?;
+    assert_eq!((restore.prompts.len(), restore.prompts[0].len(), restore.tiers.as_slice()), (1, 630, &[Tier::Device][..]));
+    for (flags, reason) in [(&["--resume-at", "500", "--max-sequences", "2"][..], "use 3 sequence slots"),
+        (&["--resume-at", "500", "--identity"], "0 windows of 1064")] {
+        let error = format!("{:#}", selected(flags, one.clone()).err().with_context(|| format!("{flags:?} must refuse"))?);
+        assert!(error.contains(reason), "{flags:?}: {error}");
     }
-    fn step(&mut self, s: &mut [(&mut Vec<u32>, &[u32])], _: Route) -> Result<Rows> {
-        self.steps.push(s[0].1.len());
-        let tokens = s[0].1;
-        self.prefill(s[0].0, tokens, 1, tokens.len())
-    }
-    fn state(&mut self, _: &Vec<u32>) -> Result<Vec<Part>> { unreachable!() }
-    fn retain(&mut self, _: &Vec<u32>, _: &[u32], _: &[f32]) -> Result<()> { unreachable!() }
-    fn restore(&mut self, _: usize, _: &[u32], _: usize, _: Tier) -> Result<(Vec<u32>, usize, Option<Vec<f32>>)> { unreachable!() }
-    fn close(&mut self, _: Vec<u32>) -> Result<()> { Ok(()) }
+    Ok(())
 }
 
-/// Both paths score the row that predicts each position, from the first token on.
+/// Serves one known text: the logits after its first `n` tokens are `row(n)`.
+struct Text<'t> { tokens: &'t [u32], row: &'t dyn Fn(usize) -> Vec<f32>, steps: Vec<usize> }
+
+impl Text<'_> {
+    fn rows(&self, s: &mut usize, tokens: &[u32], rows: usize) -> Result<Rows> {
+        ensure!(self.tokens[*s..].starts_with(tokens), "tokens after {s} are not the text's");
+        *s += tokens.len();
+        Ok((*s + 1 - rows..=*s).map(self.row).collect())
+    }
+}
+
+impl Runner for Text<'_> {
+    type Sequence = usize;
+    fn open(&mut self, _: usize, _: usize) -> Result<usize> { Ok(0) }
+    fn prefill(&mut self, s: &mut usize, tokens: &[u32], _: usize, rows: usize) -> Result<Rows> { self.rows(s, tokens, rows) }
+    fn step(&mut self, s: &mut [(&mut usize, &[u32])], _: Route) -> Result<Rows> {
+        let (s, tokens) = &mut s[0];
+        self.steps.push(tokens.len());
+        self.rows(s, tokens, tokens.len())
+    }
+    fn replayed(&self) -> u64 { unreachable!() }
+    fn state(&mut self, _: &usize) -> Result<Vec<Part>> { unreachable!() }
+    fn retain_on(&mut self, _: Tier) -> Result<()> { unreachable!() }
+    fn retain(&mut self, _: &usize, _: &[u32], _: &[f32]) -> Result<()> { unreachable!() }
+    fn restore(&mut self, _: usize, _: &[u32], _: usize) -> Result<(usize, usize, Option<Vec<f32>>)> { unreachable!() }
+    fn close(&mut self, _: usize) -> Result<()> { Ok(()) }
+}
+
+/// Both paths return the row that follows the tokens before each scored one, from the first on.
 #[test]
 fn both_paths_score_the_row_before_each_position() -> Result<()> {
-    let scored = vec![window("a", 300, 280), window("bb", 40, 1)];
-    for (shift, top1) in [(0, 1.0), (1, 0.0)] {
-        let mut oracle = Oracle { windows: scored.clone(), shift, steps: vec![] };
+    let tokens = (0..300).collect::<Vec<u32>>();
+    for (score_from, len, steps) in [(280, 300, &[8, 8, 4][..]), (1, 40, &[8, 8, 8, 8, 7])] {
+        let mut text = Text { tokens: &tokens[..len], row: &|n| vec![n as f32], steps: vec![] };
+        let expected = (score_from..len).map(|pos| vec![pos as f32]).collect::<Rows>();
         for decode in [false, true] {
-            let fidelity = score(&mut oracle, &scored, VOCAB, 3, decode)?;
-            assert_eq!(fidelity.positions, 20 + 39);
-            // The last scored row of a window has no token further on to be shifted to.
-            let right = fidelity.records.iter().filter(|p| p.agree).count();
-            assert_eq!(right, if top1 == 1.0 { 59 } else { 2 }, "decode={decode} shift={shift}");
+            assert_eq!(scored_rows(&mut text, &tokens[..len], score_from, 3, decode)?, expected, "decode={decode}");
         }
-        assert_eq!(oracle.steps, [8, 8, 4, 8, 8, 8, 8, 7]);
+        assert_eq!(text.steps.iter().sum::<usize>(), len - score_from);
+        assert_eq!(text.steps, steps);
+    }
+    Ok(())
+}
+
+/// The published reference scored against its own recorded distributions: a perfect verdict, and
+/// a clear miss once every row is taken one token late.
+#[test]
+#[ignore = "requires the published Ling fidelity dataset in ~/.cache/cuteafd/fidelity"]
+fn installed_ling_reference_scores_its_own_rows_as_perfect() -> Result<()> {
+    let root = std::path::PathBuf::from(std::env::var("HOME")?).join(".cache/cuteafd/fidelity/wrldsuksgo2mars--cuteafd-fidelity")
+        .join(fidelity_dataset::LING3_REVISION).join(fidelity_dataset::LING3_CONFIG);
+    let vocab = 157_184;
+    let reference = load_published_reference(&root, vocab, fidelity_dataset::LING3_CONFIG,
+        fidelity_dataset::LING3_MANIFEST_SHA256, "Ling")?;
+    let mut window = reference.windows.iter().min_by_key(|w| w.tokens.len()).context("a reference window")?.clone();
+    // Enough rows for a verdict, few enough to hold as full logits.
+    window.tokens.truncate(window.score_from + 64);
+    window.roles.truncate(window.tokens.len());
+    window.positions.retain(|p| p.pos < window.tokens.len());
+    assert_eq!(window.positions.len(), 64);
+    for late in [0, 1] {
+        let row = |n: usize| {
+            let at = window.positions.iter().find(|p| p.pos == (n + late).min(window.tokens.len() - 1)).expect("a scored row");
+            let tail = at.tail_lp - ((vocab - at.top.len()) as f64).ln();
+            let mut row = vec![tail as f32; vocab];
+            for top in &at.top { row[top.id as usize] = top.lp as f32; }
+            row
+        };
+        let mut text = Text { tokens: &window.tokens, row: &row, steps: vec![] };
+        for decode in [false, true] {
+            let fidelity = score(&mut text, std::slice::from_ref(&window), vocab, 3, decode)?;
+            assert_eq!(fidelity.positions, 64);
+            if late == 0 { assert!(fidelity.top1 == 1.0 && fidelity.kl < 1e-4, "{} {}", fidelity.top1, fidelity.kl); }
+            else { assert!(fidelity.top1 < 0.5 && fidelity.kl > 1.0, "{} {}", fidelity.top1, fidelity.kl); }
+        }
     }
     Ok(())
 }

@@ -75,6 +75,7 @@ struct RankGraphs<'a> {
     touched: RefCell<HashSet<Key>>,
     first_touch_pending: Cell<bool>,
     progress: Cell<u64>,
+    replayed: Cell<u64>,
     cycle: Cell<Cycle>,
     coverage: Rc<LaunchCoverage>,
 }
@@ -89,10 +90,12 @@ impl<'a> RankGraphs<'a> {
         decode_graph::device::set_reserve_policy(device.id, reserve)?;
         Ok(Self { rank, mode: if ranks == 2 { "tp2" } else { "tp1" }, device, bank: RefCell::new(bank),
             eager: RefCell::new(HashSet::new()), touched: RefCell::new(HashSet::new()),
-            first_touch_pending: Cell::new(false), progress: Cell::new(0), cycle: Cell::new(Cycle::Other), coverage })
+            first_touch_pending: Cell::new(false), progress: Cell::new(0), replayed: Cell::new(0),
+            cycle: Cell::new(Cycle::Other), coverage })
     }
 
     fn note(&self, key: Key, launch: Launch, reason: &'static str) {
+        if launch == Launch::Replay { self.replayed.set(self.replayed.get() + 1); }
         self.coverage.record(self.mode, "segment", self.rank, 0, key.rows, launch, reason);
     }
 
@@ -252,6 +255,9 @@ impl<'a> JoinedGraphs<'a> {
 
     /// First touches and committed captures across ranks so far.
     pub(crate) fn progress(&self) -> u64 { self.ranks.iter().map(|rank| rank.progress.get()).sum() }
+
+    /// Sections replayed from an earlier capture across ranks so far.
+    pub(crate) fn replayed(&self) -> u64 { self.ranks.iter().map(|rank| rank.replayed.get()).sum() }
 
     pub(crate) fn first_touch_pending(&self) -> bool { self.ranks.iter().any(|rank| rank.first_touch_pending.get()) }
 

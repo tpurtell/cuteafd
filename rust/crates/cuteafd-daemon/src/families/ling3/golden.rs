@@ -67,7 +67,8 @@ pub(crate) struct GoldenArgs {
 struct Selected {
     reference: Reference,
     windows: Vec<Window>,
-    cases: Cases,
+    /// With `--identity` or `--resume-at`.
+    cases: Option<Cases>,
     baseline: Option<Report>,
 }
 
@@ -75,11 +76,9 @@ fn select(args: &GoldenArgs, resolved: &super::options::Resolved, prefix: &Prefi
     -> Result<Selected> {
     ensure!(args.identity || args.nll || !args.resume_at.is_empty(),
         "ling3-golden needs --identity, --resume-at or --nll");
-    ensure!(resolved.decode_graphs || !args.identity, "--identity compares graph decode with eager decode: keep --decode-graphs on");
+    ensure!(resolved.decode_graphs || !args.identity,
+        "--identity compares graph decode with eager decode: keep --decode-graphs on");
     ensure!(prefix.prefix_cache_entries > 0 || args.resume_at.is_empty(), "--resume-at needs the prefix cache");
-    // The restore checks hold a source and two copies of it.
-    ensure!(resolved.concurrency >= BATCH, "ling3-golden runs {BATCH} sequences: --max-sequences {} is too few",
-        resolved.concurrency);
     let windows = if !args.nll { Vec::new() }
         else if args.window.is_empty() { fidelity_dataset::quick_windows(&reference)? }
         else {
@@ -88,17 +87,8 @@ fn select(args: &GoldenArgs, resolved: &super::options::Resolved, prefix: &Prefi
         };
     ensure!(windows.iter().all(|w| w.score_from > 0 && w.tokens.len() <= resolved.context),
         "a Ling reference window is longer than the served context");
-    let (decode, resumed) = (resolved.decode_rows, args.resume_at.iter().max().copied().unwrap_or(0));
-    // Room for the longest restore's continuation and its per-case token shift.
-    let rows = (args.prompt_rows + decode).max(if resumed > 0 { resumed + 2 * PAGE_ROWS + 2 * args.resume_at.len() } else { 0 });
-    let prompts = reference.windows.iter().filter(|w| w.tokens.len() >= rows).take(BATCH).map(|w| w.tokens[..rows].to_vec())
-        .collect::<Vec<_>>();
-    ensure!(prompts.len() == BATCH, "the Ling reference has {} windows of {rows} tokens, the checks read {BATCH}", prompts.len());
-    ensure!(rows <= resolved.context, "the checks read {rows} rows, over the served context");
-    let cases = Cases { prompts, prefill: args.prompt_rows, decode, waves: usize::try_from(resolved.prefill.waves)?,
-        decode_rows: resolved.decode_rows, resume_at: args.resume_at.clone(),
-        tiers: if prefix.host_cache_bytes.enabled() { vec![Tier::Device, Tier::Host] } else { vec![Tier::Device] } };
-    cases.validate()?;
+    let cases = if args.identity || !args.resume_at.is_empty() { Some(cases(args, resolved, prefix, &reference)?) }
+        else { None };
     let baseline = args.baseline.as_ref().map(|path| -> Result<Report> {
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path)
             .with_context(|| format!("reading {}", path.display()))?)?;
@@ -107,12 +97,40 @@ fn select(args: &GoldenArgs, resolved: &super::options::Resolved, prefix: &Prefi
     Ok(Selected { reference, windows, cases, baseline })
 }
 
-/// The mounted adapter and its prefix cache, as the scheduler holds them.
+/// The byte checks' tokens, from the reference windows long enough for all of them.
+fn cases(args: &GoldenArgs, resolved: &super::options::Resolved, prefix: &PrefixArgs, reference: &Reference)
+    -> Result<Cases> {
+    // The batch check runs four sequences; the restore checks use slots 0 to 2.
+    let slots = if args.identity { BATCH } else { 3 };
+    ensure!(resolved.concurrency >= slots, "these checks use {slots} sequence slots: --max-sequences {} is too few",
+        resolved.concurrency);
+    let decode = resolved.decode_rows;
+    let shapes = if args.identity { args.prompt_rows + decode } else { 0 };
+    // A restore's continuation and its per-case token shift.
+    let resumed = args.resume_at.iter().max().map_or(0, |at| at + 2 * PAGE_ROWS + 2 * args.resume_at.len());
+    let (rows, count) = (shapes.max(resumed), if args.identity { BATCH } else { 1 });
+    ensure!(rows <= resolved.context, "the checks read {rows} rows, over the served context");
+    let prompts = reference.windows.iter().filter(|w| w.tokens.len() >= rows).take(count)
+        .map(|w| w.tokens[..rows].to_vec()).collect::<Vec<_>>();
+    ensure!(prompts.len() == count, "the Ling reference has {} windows of {rows} tokens, the checks read {count}",
+        prompts.len());
+    let cases = Cases { prompts, prefill: args.prompt_rows, decode, waves: usize::try_from(resolved.prefill.waves)?,
+        decode_rows: decode, resume_at: args.resume_at.clone(),
+        tiers: if prefix.host_cache_bytes.enabled() { vec![Tier::Device, Tier::Host] } else { vec![Tier::Device] } };
+    cases.validate(args.identity)?;
+    Ok(cases)
+}
+
+type Cache<'a> = PrefixCache<HostCopyEngine<'a>, ()>;
+
+/// The mounted adapter and a prefix cache over its owners.
 struct Mounted<'m, 'r, 'a> {
     adapter: &'m scheduler::Adapter<'r, 'a, LingExecution<'a>>,
-    /// Before `family`: host copies end before the owners they read are released.
-    cache: PrefixCache<HostCopyEngine<'a>, ()>,
-    family: LingPrefix<'a>,
+    prefix: &'m PrefixArgs,
+    lanes: usize,
+    tier: Tier,
+    /// The cache first: its host copies end before the owners they read are released.
+    cache: Option<(Cache<'a>, LingPrefix<'a>)>,
     /// Host copy of one state buffer.
     scratch: Vec<u8>,
 }
@@ -133,7 +151,34 @@ impl RowConsumer for Collect {
 /// The leading rows of `page` (its index in the sequence) that hold committed records.
 fn page_rows(len: usize, page: usize) -> usize { (len - page * PAGE_ROWS).min(PAGE_ROWS) }
 
-impl<'a> Mounted<'_, '_, 'a> {
+impl<'m, 'r, 'a> Mounted<'m, 'r, 'a> {
+    /// Starts on the device tier alone.
+    fn new(adapter: &'m scheduler::Adapter<'r, 'a, LingExecution<'a>>, prefix: &'m PrefixArgs, lanes: usize)
+        -> Result<Self> {
+        let mut mounted = Self { adapter, prefix, lanes, tier: Tier::Device, cache: None, scratch: Vec::new() };
+        mounted.mount(Tier::Device)?;
+        Ok(mounted)
+    }
+
+    /// Without a host tier every mark stays on the GPU; with one, marks are staged to the host.
+    fn mount(&mut self, tier: Tier) -> Result<()> {
+        // One cache at a time owns the page pool and the marks.
+        if let Some((mut cache, family)) = self.cache.take() {
+            cache.clear(&family)?;
+            drop(cache);
+        }
+        let host_bytes = if tier == Tier::Host { self.adapter.host_prefix_bytes() } else { 0 };
+        ensure!(tier == Tier::Device || host_bytes > 0, "the launch admitted no host prefix tier");
+        let (family, cache) = self.adapter.cache_with_host(self.prefix, self.lanes, host_bytes)?;
+        (self.tier, self.cache) = (tier, Some((cache, family)));
+        Ok(())
+    }
+
+    fn cache(&mut self) -> Result<(&mut Cache<'a>, &LingPrefix<'a>)> {
+        let (cache, family) = self.cache.as_mut().context("the Ling golden has no prefix cache")?;
+        Ok((cache, family))
+    }
+
     fn read(&mut self, rank: usize, buffer: CuteafdDeviceBuffer, hash: &mut Sha256) -> Result<()> {
         self.scratch.resize(buffer.bytes, 0);
         let device = self.adapter.owners().kda[rank].stream.device;
@@ -149,30 +194,35 @@ impl Runner for Mounted<'_, '_, '_> {
     type Sequence = Placement;
 
     fn open(&mut self, slot: usize, capacity: usize) -> Result<Placement> {
-        Ok(self.cache.admit_cold(&self.family, capacity, capacity, |pages| Placement { slot, pages, ..Default::default() })?
+        let (cache, family) = self.cache()?;
+        Ok(cache.admit_cold(family, capacity, capacity, |pages| Placement { slot, pages, ..Default::default() })?
             .placement)
     }
 
     fn prefill(&mut self, p: &mut Placement, tokens: &[u32], waves: usize, rows: usize) -> Result<Rows> {
         let collect = Collect(RefCell::new(Vec::with_capacity(rows)));
-        self.adapter.prefill_rows(p, tokens, waves, rows, &collect, self.cache.pool())?;
+        let adapter = self.adapter;
+        adapter.prefill_rows(p, tokens, waves, rows, &collect, self.cache()?.0.pool())?;
         let got = collect.0.into_inner();
         ensure!(got.len() == rows, "Ling prefill returned {} of {rows} logits rows", got.len());
         Ok(got)
     }
 
     fn step(&mut self, s: &mut [(&mut Placement, &[u32])], route: Route) -> Result<Rows> {
-        let pool = self.cache.pool();
+        let adapter = self.adapter;
+        let pool = self.cache()?.0.pool();
         let logits = match route {
-            Route::Graph => self.adapter.verify_device(s, false, pool)?,
-            Route::Eager => self.adapter.score_device(s, pool)?,
+            Route::Graph => adapter.verify_device(s, false, pool)?,
+            Route::Eager => adapter.score_device(s, pool)?,
         }.context("a Ling decode step returned no logits")?;
-        Ok(logits.to_host(self.adapter.library())?.chunks_exact(logits.vocab).map(<[f32]>::to_vec).collect())
+        Ok(logits.to_host(adapter.library())?.chunks_exact(logits.vocab).map(<[f32]>::to_vec).collect())
     }
+
+    fn replayed(&self) -> u64 { self.adapter.replayed() }
 
     fn state(&mut self, p: &Placement) -> Result<Vec<Part>> {
         // Fences the lane streams and every queued prefix copy.
-        self.family.drain().map_err(anyhow::Error::from_boxed)?;
+        self.cache()?.1.drain().map_err(anyhow::Error::from_boxed)?;
         let mut parts = Vec::new();
         for rank in 0..self.adapter.owners().kda.len() {
             let (kda, mla) = (self.adapter.owners().kda[rank].clone(), self.adapter.owners().mla[rank].clone());
@@ -194,49 +244,63 @@ impl Runner for Mounted<'_, '_, '_> {
         Ok(parts)
     }
 
+    fn retain_on(&mut self, tier: Tier) -> Result<()> { self.mount(tier) }
+
     fn retain(&mut self, p: &Placement, tokens: &[u32], last: &[f32]) -> Result<()> {
-        ensure!(self.cache.capture(&self.family, SnapshotKind::Prompt, tokens, p, After::from_logits(last, true))?,
+        let (cache, family) = self.cache()?;
+        ensure!(cache.capture(family, SnapshotKind::Prompt, tokens, p, After::from_logits(last, true))?,
             "the prefix cache did not retain {} rows", tokens.len());
         Ok(())
     }
 
-    fn restore(&mut self, slot: usize, tokens: &[u32], capacity: usize, tier: Tier) 
+    fn restore(&mut self, slot: usize, tokens: &[u32], capacity: usize)
         -> Result<(Placement, usize, Option<Vec<f32>>)> {
+        let tier = self.tier;
+        let (cache, family) = self.cache()?;
         // Evicting the device copies waits for their host copies; the hit must then come from the host.
-        if tier == Tier::Host { self.cache.clear(&self.family)?; }
-        let retained = self.cache.admit(&self.family, tokens, capacity, true,
+        if tier == Tier::Host { cache.clear(family)?; }
+        let retained = cache.admit(family, tokens, capacity, true,
             |pages| Placement { slot, pages, ..Default::default() })?;
         let source = retained.source.context("the prefix cache had no match")?;
-        ensure!(tier == Tier::Device || source.host, "the restore did not read the host tier");
+        ensure!(source.host == (tier == Tier::Host), "a {tier:?}-tier restore came from the other tier: {source:?}");
         ensure!(!source.partial && source.approximate_from.is_none(), "the restore was not exact: {source:?}");
         Ok((retained.placement, retained.resume, retained.after.and_then(|after| after.logits).map(|row| row.to_vec())))
     }
 
     fn close(&mut self, p: Placement) -> Result<()> {
         self.adapter.cancel(&p)?;
-        Ok(self.cache.release(&self.family, &p.pages)?)
+        let (cache, family) = self.cache()?;
+        Ok(cache.release(family, &p.pages)?)
     }
+}
+
+/// The logits row that predicts each token from `score_from` on, by one path.
+fn scored_rows<R: Runner>(runner: &mut R, tokens: &[u32], score_from: usize, waves: usize, decode: bool) -> Result<Rows> {
+    let (first, end) = (score_from - 1, tokens.len() - 1);
+    let mut s = runner.open(0, tokens.len())?;
+    // Row `i` predicts token `i + 1`; the last token has nothing to score.
+    let rows = if decode {
+        if first > 0 { runner.prefill(&mut s, &tokens[..first], waves, 0)?; }
+        let mut rows = Rows::with_capacity(end - first);
+        for step in tokens[first..end].chunks(SCORE_ROWS) {
+            rows.extend(runner.step(&mut [(&mut s, step)], Route::Eager)?);
+        }
+        rows
+    } else { runner.prefill(&mut s, &tokens[..end], waves, end - first)? };
+    runner.close(s)?;
+    Ok(rows)
 }
 
 /// Score `windows` by one path; their records in window order.
 fn score<R: Runner>(runner: &mut R, windows: &[Window], vocab: usize, waves: usize, decode: bool) -> Result<Fidelity> {
     let mut records = Vec::new();
     for w in windows {
-        let (first, end) = (w.score_from - 1, w.tokens.len() - 1);
-        let mut s = runner.open(0, w.tokens.len())?;
-        // Row `i` predicts token `i + 1`; the last token has nothing to score.
-        let mut rows = if decode {
-            if first > 0 { runner.prefill(&mut s, &w.tokens[..first], waves, 0)?; }
-            let mut rows = Rows::with_capacity(end - first);
-            for step in w.tokens[first..end].chunks(SCORE_ROWS) { rows.extend(runner.step(&mut [(&mut s, step)], Route::Eager)?); }
-            rows
-        } else { runner.prefill(&mut s, &w.tokens[..end], waves, end - first)? };
-        runner.close(s)?;
-        let wanted = w.positions.iter().map(|p| {
+        let mut rows = scored_rows(runner, &w.tokens, w.score_from, waves, decode)?;
+        let rows = w.positions.iter().map(|p| {
             let row = p.pos.checked_sub(w.score_from).and_then(|row| rows.get_mut(row)).map(std::mem::take);
             Ok((p.pos, row.with_context(|| format!("window {} scores row {} outside its tokens", w.id, p.pos))?))
         }).collect::<Result<Vec<_>>>()?;
-        let fidelity = score_window_direct_tail(w, &wanted, vocab);
+        let fidelity = score_window_direct_tail(w, &rows, vocab);
         println!("ling3-golden {} window {}: {} rows, top-1 {:.2}%, KL {:.6}", if decode { "decode" } else { "prefill" },
             w.id, fidelity.positions, fidelity.top1 * 100.0, fidelity.kl);
         records.extend(fidelity.records);
@@ -277,26 +341,28 @@ fn run(args: &GoldenArgs) -> Result<()> {
         fidelity_dataset::LING3_MANIFEST_SHA256, "Ling")?;
     let selected = select(args, &resolved, &prefix, reference)?;
     if args.check_headers {
-        println!("ling3-golden check-headers OK: {} windows to score, {} prompts of {} rows, restores at {:?} from {:?}",
-            selected.windows.len(), selected.cases.prompts.len(), selected.cases.prompts[0].len(), selected.cases.resume_at,
-            selected.cases.tiers);
+        println!("ling3-golden check-headers OK: {} windows to score", selected.windows.len());
+        if let Some(cases) = &selected.cases {
+            println!("ling3-golden check-headers OK: {} prompts of {} rows, restores at {:?} from {:?}", cases.prompts.len(),
+                cases.prompts[0].len(), cases.resume_at, cases.tiers);
+        }
         return Ok(());
     }
     let mut report = Report::default();
     let mut fidelity = Vec::new();
     let request = startup::Request { args: &args.serve, input: &input, cfg: &cfg, resolved, prefix };
     let finished = startup::with_runtime(request, |runtime| {
-        let (family, cache) = runtime.adapter.prefix_cache(runtime.prefix, runtime.resolved.concurrency)?;
-        let mut mounted = Mounted { adapter: runtime.adapter, family, cache, scratch: Vec::new() };
-        if args.identity {
-            identity::shapes(&mut mounted, &selected.cases, &mut report)?;
+        let mut mounted = Mounted::new(runtime.adapter, runtime.prefix, runtime.resolved.concurrency)?;
+        if let Some(cases) = &selected.cases {
+            if args.identity { identity::shapes(&mut mounted, cases, &mut report)?; }
             if let Some(baseline) = &selected.baseline { report.compare(baseline); }
+            if !args.resume_at.is_empty() { identity::restores(&mut mounted, cases, &mut report)?; }
         }
-        if !args.resume_at.is_empty() { identity::restores(&mut mounted, &selected.cases, &mut report)?; }
         if args.nll {
+            let waves = usize::try_from(runtime.resolved.prefill.waves)?;
             for decode in [false, true] {
                 let started = std::time::Instant::now();
-                let scored = score(&mut mounted, &selected.windows, cfg.vocab, selected.cases.waves, decode)?;
+                let scored = score(&mut mounted, &selected.windows, cfg.vocab, waves, decode)?;
                 let run = fidelity_run(args, &selected, runtime.resolved, scored, decode, started.elapsed().as_secs_f64())?;
                 let decision = verdict(&run);
                 println!("ling3-golden {} verdict: pass={} over {} generated rows, top-1 {:.2}% (min {:.2}%), KL {:.6} \

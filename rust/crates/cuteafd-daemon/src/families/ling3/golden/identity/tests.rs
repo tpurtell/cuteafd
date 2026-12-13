@@ -11,6 +11,8 @@ enum Fault {
     /// A prefill call restarts its fold at a page boundary.
     Calls,
     Eager,
+    /// The graph bank never attached (a zero reserve): every graph step runs eagerly.
+    NoGraphs,
     /// A step of several rows of one sequence folds differently.
     Width,
     /// A row's logits depend on its position in the batch.
@@ -35,11 +37,15 @@ struct Sequence { model: Model, capacity: usize, restored: bool }
 struct Host {
     fault: Fault,
     open: usize,
+    tier: Option<Tier>,
+    /// Steps by their rows: the first runs eagerly, the second is captured, later ones replay.
+    touched: BTreeMap<usize, usize>,
+    replayed: u64,
     retained: BTreeMap<Vec<u32>, (Model, Vec<f32>)>,
 }
 
 impl Host {
-    fn new(fault: Fault) -> Self { Self { fault, open: 0, retained: BTreeMap::new() } }
+    fn new(fault: Fault) -> Self { Self { fault, open: 0, tier: None, touched: BTreeMap::new(), replayed: 0, retained: BTreeMap::new() } }
 
     fn fold(model: &mut Model, token: u32) -> Vec<f32> {
         model.fold = model.fold.wrapping_mul(0x100_0000_01b3) ^ u64::from(token);
@@ -71,6 +77,11 @@ impl Runner for Host {
     }
     fn step(&mut self, s: &mut [(&mut Sequence, &[u32])], route: Route) -> Result<Rows> {
         ensure!(s.iter().map(|(_, tokens)| tokens.len()).sum::<usize>() <= 64, "over DECODE_ROWS");
+        if route == Route::Graph && self.fault != Fault::NoGraphs {
+            let launches = self.touched.entry(s.iter().map(|(_, tokens)| tokens.len()).sum()).or_default();
+            *launches += 1;
+            self.replayed += u64::from(*launches > 2);
+        }
         let mut rows = Rows::new();
         for (position, (s, tokens)) in s.iter_mut().enumerate() {
             if self.fault == Fault::Width && tokens.len() > 1 { s.model.fold ^= 1; }
@@ -85,6 +96,13 @@ impl Runner for Host {
         }
         Ok(rows)
     }
+    fn replayed(&self) -> u64 { self.replayed }
+    fn retain_on(&mut self, tier: Tier) -> Result<()> {
+        ensure!(self.open == 0, "a sequence is open while the cache changes");
+        self.tier = Some(tier);
+        self.retained.clear();
+        Ok(())
+    }
     fn state(&mut self, s: &Sequence) -> Result<Vec<Part>> {
         let part = |name: &str, bytes: &[u8]| Part { name: name.into(), sha256: hex(Sha256::new_with_prefix(bytes)) };
         let records = s.model.records.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<_>>();
@@ -95,12 +113,12 @@ impl Runner for Host {
         self.retained.insert(tokens.to_vec(), (s.model.clone(), last.to_vec()));
         Ok(())
     }
-    fn restore(&mut self, _: usize, tokens: &[u32], capacity: usize, tier: Tier) -> Result<(Sequence, usize, Option<Vec<f32>>)> {
+    fn restore(&mut self, _: usize, tokens: &[u32], capacity: usize) -> Result<(Sequence, usize, Option<Vec<f32>>)> {
         let hit = self.retained.iter().filter(|(prefix, _)| tokens.starts_with(prefix)).max_by_key(|(prefix, _)| prefix.len());
         let (_, (model, last)) = hit.context("no retained prefix")?;
         let (mut model, mut last) = (model.clone(), last.clone());
         let mut rows = model.records.len();
-        if self.fault == Fault::Tail(tier) {
+        if self.tier.is_some_and(|tier| self.fault == Fault::Tail(tier)) {
             let tail = rows / PAGE_ROWS * PAGE_ROWS;
             model.records[tail..].fill(0);
         }
@@ -134,9 +152,9 @@ fn an_exact_engine_passes_every_check_and_closes_every_sequence() -> Result<()> 
     let (report, open) = run(Fault::None)?;
     assert_eq!(open, 0);
     assert!(report.failed().is_empty() && report.checks.iter().all(|check| check.pass));
-    // One wave shape, two call cuts, four decode routes, four batched sequences, then three
-    // checks for each of two prefixes on two tiers.
-    assert_eq!(report.checks.len(), 1 + 2 + 4 + 4 + 3 * 2 * 2);
+    // Two replay checks, one wave shape, two call cuts, four decode routes, four batched
+    // sequences, then three checks for each of two prefixes on two tiers.
+    assert_eq!(report.checks.len(), 2 + 1 + 2 + 4 + 4 + 3 * 2 * 2);
     assert_eq!(report.checks.iter().filter(|check| !check.gated).count(), 1);
     assert_eq!(report.outputs.len(), 4);
     Ok(())
@@ -144,10 +162,13 @@ fn an_exact_engine_passes_every_check_and_closes_every_sequence() -> Result<()> 
 
 #[test]
 fn each_fault_fails_the_checks_that_exist_for_it() -> Result<()> {
-    let expected: [(Fault, &[&str]); 8] = [
+    let expected: [(Fault, &[&str]); 9] = [
         (Fault::Waves, &["prefill with 3 units in flight equals one"]),
-        (Fault::Calls, &["prefill in two calls, cut at row 832"]),
+        (Fault::Calls, &["prefill in two calls, cut at row 448"]),
         (Fault::Eager, &["eager decode equals graph decode", "eager decode at 64 rows per step equals graph decode"]),
+        (Fault::NoGraphs, &["the reference decode replays captured graphs",
+            "decode at 8 rows per step equals one row per step", "decode at 64 rows per step equals one row per step",
+            "a batch of 4 replays captured graphs"]),
         (Fault::Width, &["decode at 8 rows per step equals one row per step",
             "decode at 64 rows per step equals one row per step", "eager decode at 64 rows per step equals graph decode"]),
         (Fault::Position, &["sequence 0 in a batch of 4 equals it alone", "sequence 1 in a batch of 4 equals it alone",
@@ -159,8 +180,8 @@ fn each_fault_fails_the_checks_that_exist_for_it() -> Result<()> {
             "restore at row 1000 from the host tier, then 100 prefilled and 16 decoded rows",
             "restore at row 1000 from the host tier, again after both continued"]),
         (Fault::Shared, &["restore at row 1000 from the device tier, again after both continued",
-            "restore at row 1000 from the host tier, again after both continued",
             "restore at row 1024 from the device tier, again after both continued",
+            "restore at row 1000 from the host tier, again after both continued",
             "restore at row 1024 from the host tier, again after both continued"]),
     ];
     for (fault, names) in expected {
@@ -210,10 +231,29 @@ fn another_launch_is_compared_by_its_reference_outputs() -> Result<()> {
 
 #[test]
 fn cases_the_prompts_cannot_cover_are_refused() {
-    assert!(cases().validate().is_ok());
-    for bad in [Cases { prompts: vec![], ..cases() }, Cases { decode: 32, ..cases() }, Cases { prefill: 150, ..cases() },
-        Cases { prefill: 1390, ..cases() }, Cases { resume_at: vec![1300], ..cases() }, Cases { resume_at: vec![0], ..cases() },
-        Cases { waves: 0, ..cases() }] {
-        assert!(bad.validate().is_err(), "{bad:?}");
+    assert!(cases().validate(true).is_ok());
+    for bad in [Cases { prompts: vec![], ..cases() }, Cases { resume_at: vec![1300], ..cases() },
+        Cases { resume_at: vec![0], ..cases() }, Cases { waves: 0, ..cases() }] {
+        assert!(bad.validate(true).is_err() && bad.validate(false).is_err(), "{bad:?}");
     }
+    // The shape checks' own needs do not stop a restore.
+    for bad in [Cases { decode: 32, ..cases() }, Cases { prefill: 150, ..cases() }, Cases { prefill: 1390, ..cases() }] {
+        assert!(bad.validate(true).is_err() && bad.validate(false).is_ok(), "{bad:?}");
+    }
+}
+
+/// Both calls always have rows, the gated cut is on a page boundary and the reported one is not,
+/// at every prompt length the checks accept.
+#[test]
+fn both_cuts_split_every_accepted_prompt() {
+    let mut accepted = 0;
+    for prefill in 1..=1300 {
+        let cases = Cases { prefill, ..cases() };
+        if cases.validate(true).is_err() { continue; }
+        accepted += 1;
+        let [(aligned, gated), (off, reported)] = cases.cuts();
+        assert!(gated && !reported && aligned % PAGE_ROWS == 0 && off % PAGE_ROWS != 0, "{prefill}");
+        assert!(0 < aligned && aligned < prefill && 0 < off && off < prefill, "{prefill}: {aligned} {off}");
+    }
+    assert_eq!(accepted, 1300 - 179);
 }

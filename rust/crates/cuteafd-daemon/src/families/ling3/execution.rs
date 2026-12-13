@@ -778,6 +778,7 @@ impl<'a> Execution<'a> for LingExecution<'a> {
     fn verify_bucket_rows(&self, rows: usize) -> usize { rows }
     fn verify_explore_bucket(&self, _: usize) -> Option<usize> { None }
     fn coverage(&self) -> Option<Rc<LaunchCoverage>> { self.graphs.as_ref().map(JoinedGraphs::coverage) }
+    fn replayed(&self) -> u64 { self.graphs.as_ref().map_or(0, JoinedGraphs::replayed) }
 
     fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
         let capacity = self.core.ranks[0].units.get(unit.slot).context("Ling unit slot outside the admitted waves")?.rows;

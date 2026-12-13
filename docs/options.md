@@ -1083,14 +1083,15 @@ options and mounts the layout they serve. `--golden DIR` names the published Lin
 fidelity set, whose windows are the tokens of every check. `--identity` byte-compares
 logits, KDA state and MLA records across prefill waves, page-aligned prefill calls,
 graph and eager decode, 1, 8 and `DECODE_ROWS` rows per step, and four sequences alone
-and batched. A prefill cut off a page boundary is reported, not gated.
-`--resume-at P1,P2` does the same for prefixes restored from the device and host tiers,
-before and after both copies continue. `--nll [--window ID,...]` scores windows through
+and batched. The graph checks fail unless captured graphs were replayed. A prefill cut off
+a page boundary is reported, not gated. `--resume-at P1,P2` does the same for prefixes
+restored from the device tier alone and from the host tier, before and after both copies
+continue. `--nll [--window ID,...]` scores windows through
 prefill and decode with the generated-row verdict (default: the quick tier's windows).
 `--report FILE` writes the results; `--baseline FILE` requires `--identity`'s reference
 digests to equal an earlier report's, so a launch with `--prefix-cache-entries 0` can be
-compared with a cached one. The restore and batch checks need `--max-sequences` 4 or
-more. No check runs speculative commits: Ling mounts no drafter. `--check-headers`
+compared with a cached one. `--identity` needs `--max-sequences` 4 or more, `--resume-at`
+3 and `--nll` 1. No check runs speculative commits: Ling mounts no drafter. `--check-headers`
 validates the launch and the selected rows without CUDA.
 
 `cuteafd kimi-golden --rtx-expert-layers auto|all|N` defaults to `auto`, using
