@@ -1,10 +1,8 @@
-"""Opt-in Ling routed decode class exports, never part of legacy registries.
+"""Opt-in Ling routed class exports.
 
-Only physical m80 EXL3 and m64 FP8 decode are described here. Prefill and
-core/reply/segment producers are separate qualification work, not inferred
-from these receipts. The worklist lists aliases, not claims of binary dedup.
-Linked banks are sealed by seal_link_receipt; publish_kit then emits the
-role kit (ling3/<role>/kit.json) the Rust reader authenticates.
+Spark EXL3 pairs m80 decode with m2752 warp-specialized BF16 prefill.
+RTX EXL3 and FP8 retain their decode-only exports. The worklist lists
+logical aliases. Each program carries an independent linked receipt.
 """
 from __future__ import annotations
 
@@ -48,6 +46,16 @@ class LingDecodeIdentity:
     @property
     def capacity(self):
         return PREFILL_CAPACITY if self.prefill else 80 if self.format == FORMATS[0] else 64
+
+    @property
+    def route_block(self):
+        return 64 if self.prefill else 8
+
+    @property
+    def tile(self):
+        if not self.prefill:
+            return (64, 128, 64, 128)
+        return (64, 256 if self.width % 256 == 0 else 192 if self.width % 192 == 0 else 128, 64, 256)
 
     @property
     def compute(self):
@@ -103,12 +111,12 @@ class LingDecodeIdentity:
                 0 if self.once else 0x41200000, 1, 64] + [0] * 7 + [0x3f800000, 0]
 
     def exl3_options(self):
-        if self.format != FORMATS[0] or self.prefill:
-            raise ValueError("not an EXL3 decode class")
+        if self.format != FORMATS[0]:
+            raise ValueError("not an EXL3 class")
         return dict(hidden=4096, intermediate=self.width, experts=512, topk=8, bits=(4, 5),
-                    capacity=80, routing="packed", route_block=8, output_dtype="bf16",
-                    tile=(64, 128, 64, 128), activation=self.activation, swiglu_limit=self.limit,
-                    codebook="mul1")
+                    capacity=self.capacity, routing="packed", route_block=self.route_block, output_dtype="bf16",
+                    tile=self.tile, activation=self.activation, swiglu_limit=self.limit, codebook="mul1",
+                    warp_specialized=self.prefill, ws_dynamic_tiles=self.prefill)
 
     def fp8_options(self):
         if self.format != "fp8":
@@ -118,37 +126,37 @@ class LingDecodeIdentity:
 
 
 def worklist():
-    return [LingDecodeIdentity(fmt, role, world, width, activation_class)
+    return [LingDecodeIdentity(fmt, role, world, width, activation_class, prefill)
             for fmt in FORMATS for role in ROLES
             for world in range(1, 9 if role == "spark" else 3)
             for width in sorted({128 * (10 // world), 128 * ((10 + world - 1) // world)})
-            for activation_class in CLASSES]
+            for activation_class in CLASSES
+            for prefill in ((False, True) if (fmt, role) == (FORMATS[0], "spark") else (False,))]
 
 
 # Only the explicit comparison worker consumes these jobs. Never append
 # them to a shipping placement/export registry or infer them from dimensions.
 WORKER_EXPORTER = "ling3_decode_package.py"
-WORKER_FLAGS = ("--format", "--role", "--world", "--width", "--activation-class",
+WORKER_FLAGS = ("--format", "--role", "--world", "--width", "--activation-class", "--phase",
                 "--fork-revision", "--source-tree-sha256")
+PHASES = ("decode", "prefill")
 
 
 def worker_args(identity: LingDecodeIdentity, revision: str, tree: str):
     if not re.fullmatch(r"[0-9a-f]{40}", revision) or not re.fullmatch(r"[0-9a-f]{64}", tree):
         raise ValueError("Ling worker requires exact fork and tree identity")
-    if identity.prefill:
-        raise ValueError("prefill requires a separate producer")
     values = (identity.format, identity.role, str(identity.world), str(identity.width),
-              identity.activation_class, revision, tree)
+              identity.activation_class, PHASES[identity.prefill], revision, tree)
     return [item for pair in zip(WORKER_FLAGS, values) for item in pair]
 
 
 def parse_worker_args(args):
     if not isinstance(args, list) or len(args) != 2 * len(WORKER_FLAGS) or tuple(args[::2]) != WORKER_FLAGS:
         raise ValueError("Ling worker requires canonical explicit class arguments")
-    fmt, role, world, width, cls, revision, tree = args[1::2]
+    fmt, role, world, width, cls, phase, revision, tree = args[1::2]
     if not all(isinstance(v, str) for v in args[1::2]):
         raise ValueError("Ling worker argument values must be strings")
-    identity = LingDecodeIdentity(fmt, role, int(world), int(width), cls)
+    identity = LingDecodeIdentity(fmt, role, int(world), int(width), cls, phase == PHASES[1])
     if args != worker_args(identity, revision, tree):
         raise ValueError("noncanonical Ling worker identity")
     return identity, revision, tree
@@ -294,15 +302,16 @@ def validate_export_descriptor(identity: LingDecodeIdentity, manifest: dict):
         raise ValueError("Ling emitted class descriptor mismatch")
     if identity.format == FORMATS[0]:
         required = dict(hidden=4096, intermediate=identity.width, experts=512, top_k=8,
-                        capacity=80, bits=[4, 5], codebook="mul1", tile=[64, 128, 64, 128],
+                        capacity=identity.capacity, decode_capacity=not identity.prefill, bits=[4, 5], codebook="mul1", tile=list(identity.tile),
                         compute=identity.compute, output_dtype="bf16", direct=False)
         if (any(manifest.get(k) != v for k, v in required.items())
                 or manifest.get("activation", "silu") != identity.activation
                 or "swiglu_limit" not in manifest or manifest["swiglu_limit"] != identity.limit
-                or manifest.get("route_block", 8) != 8
+                or manifest.get("route_block", 8) != identity.route_block
+                or any(manifest.get(v, False) is not identity.prefill for v in ("warp_specialized", "ws_dynamic_tiles"))
                 or manifest.get("activations", "a16") != "a16" or "fitq_ws_a8" in manifest
-                or any(manifest.get(v) for v in ("warp_specialized", "descriptor_rows", "row_addresses",
-                                                "token_major_rotation", "wire_input"))):
+                or any(manifest.get(v) for v in ("descriptor_rows", "row_addresses", "token_major_rotation",
+                                                "wire_input", "input_format", "ws_input_stages"))):
             raise ValueError("Ling EXL3 emitted native geometry/activation mismatch")
     elif (manifest.get("native_words") != identity.native_words()
             or manifest.get("arithmetic_routes") != [{"end_rows": 64, "route_id": 1}]
@@ -417,7 +426,8 @@ def _capture_info(payload):
             raise ValueError("Ling EXL3 manifest does not bind route preparation/LUT")
         route = json.loads(documents[routes_name])
         dims = dict(schema="cuteafd.v41-exl3-routes-aot.v1", sparkinfer_revision=revision,
-                    compute=identity.compute, capacity=80, topk=8, experts=512, block_size=8)
+                    compute=identity.compute, capacity=identity.capacity, topk=8, experts=512,
+                    block_size=identity.route_block)
         if any(route.get(k) != v for k, v in dims.items()) or type(route.get("small_prefix")) is not bool:
             raise ValueError("Ling packed route geometry mismatch")
         stages = ["small_prefix", "sort"] if route["small_prefix"] else ["count", "prefix", "post_prefix", "sort"]
