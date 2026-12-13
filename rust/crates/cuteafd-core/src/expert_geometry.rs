@@ -228,23 +228,23 @@ pub struct SparkRuntimeInventory {
     pub pinned_workspace_bytes: u64,
 }
 
-/// Outcome of Spark-side Remote Engram host-arena push during model admission (Item #570).
+/// Outcome of Spark-side Remote Engram host-arena loading during model admission (Item #570).
 ///
 /// Carried as a required field on [`ModelAdmissionResponse`] (same-build peers, no compat shim)
-/// so every Spark rank settles the coordinated push group before acknowledging readiness
-/// without killing the worker process on a clean push-group decline.
+/// so every Spark rank settles Engram population (single-pass SparkNest bulk push or Spark-local
+/// parallel mount read) before acknowledging readiness without killing the worker process on a
+/// clean resource/THP decline.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RemoteEngramAdmissionOutcome {
-    /// Remote Engram host-arena push was not requested for this admission (inactive or
-    /// `CoordinatorRdmaWrite` fill mode).
+    /// Remote Engram host-arena loading was not requested for this admission (inactive).
     #[default]
     NotRequested,
-    /// Every SparkNest host-arena push pass committed, delivered byte count matched, and the
-    /// backing converted to a 2 MiB `ThpHostArena` prior to `ModelAdmissionResponse` ack.
+    /// Remote Engram columns were loaded/interleaved, verified, and converted to a 2 MiB
+    /// `ThpHostArena` prior to `ModelAdmissionResponse` ack.
     Accepted,
-    /// The SparkNest push group declined or aborted cleanly; every rank dropped/unmapped its
-    /// host-arena backing prior to ack (`0` bytes retained in `prepopulated_engram`).
+    /// Remote Engram loading declined cleanly; the rank dropped/unmapped its host-arena backing
+    /// prior to ack (`0` bytes retained in `prepopulated_engram`).
     Declined { reason: String },
 }
 

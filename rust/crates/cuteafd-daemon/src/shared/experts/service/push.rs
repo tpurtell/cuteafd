@@ -119,8 +119,8 @@ pub(super) fn admit(library: &NativeLibrary, rank: usize, admitted: &SparkAdmiss
         admitted.serve_peak_for(resident, headroom)?)
 }
 
-/// Published, coverage-verified Spark host arena holding Remote Engram rows after ALL
-/// SparkNest host-push passes committed (Decision #163).
+/// Published, coverage-verified Spark host arena holding Remote Engram rows after the single
+/// SparkNest host-push pass commits (Decision #163).
 ///
 /// Retained by the Spark worker for the lifetime of serving (both normal expert serving
 /// and empty-selection workers); never constructed on partial delivery or pass abort.
@@ -213,15 +213,16 @@ fn decline_before_offer(
     }
 }
 
-/// Receives all SparkNest host-arena push passes (`Interleaved` or paired `Weights` + `Scales`)
-/// for Remote Engram into a 2 MiB THP Spark host arena, verifying per-rank delivered bytes AND
-/// converting to [`cuteafd_ffi::thp_arena::ThpHostArena`] INSIDE the final pass before
+/// Receives the single contiguous SparkNest host-arena push pass (`Interleaved` directly or
+/// `PairedBlocks` followed by multi-core in-place block interleave) for Remote Engram into a
+/// 2 MiB THP Spark host arena, verifying per-rank delivered bytes, interleaving if paired, AND
+/// converting to [`cuteafd_ffi::thp_arena::ThpHostArena`] INSIDE the push pass before
 /// `Frame::Completed` and before `ModelAdmissionResponse` ack (Decision #163, Item #570,
 /// Review `#1714 (1)`).
 ///
-/// Any pre-offer catalog/planning/THP allocation error, sibling decline, pass abort, final-pass
-/// byte-count mismatch, or THP conversion failure settles the push group cleanly, unmaps every
-/// rank's arena immediately, and returns `Ok(RemoteEngramPushOutcome::Declined { reason })`.
+/// Any pre-offer catalog/planning/THP allocation error, sibling decline, pass abort, delivered-byte
+/// mismatch, interleave error, or THP conversion failure settles the push group cleanly, unmaps
+/// every rank's arena immediately, and returns `Ok(RemoteEngramPushOutcome::Declined { reason })`.
 /// Returns `Err` only for unrecoverable control-stream framing/transport or failed-drain errors.
 pub(super) fn load_remote_engram_host_arena(
     library: &NativeLibrary,
@@ -278,7 +279,154 @@ pub(super) fn load_remote_engram_host_arena(
     )
 }
 
-/// Core multi-pass Spark worker Remote Engram host-arena push receiver using a pre-allocated
+fn default_engram_load_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(8, usize::from)
+        .clamp(1, cuteafd_loader::push_load::builder::ENGRAM_MAX_LOAD_THREADS)
+}
+
+/// Reads this Spark rank's assigned Remote Engram columns directly in parallel from the local/NFS
+/// checkpoint mount into a 2 MiB THP host arena (zero coordinator data-plane involvement).
+///
+/// - Missing, unreadable, or truncated Engram shards fail closed (`Err`) naming the exact shard
+///   path BEFORE any 2 MiB THP allocation occurs (matching the expert loader's fail-closed
+///   contract).
+/// - THP / headroom / `RLIMIT_MEMLOCK` allocation refusal returns
+///   `Ok(RemoteEngramPushOutcome::Declined { reason })` with `0` bytes retained so
+///   `ENGRAM_PLACEMENT=auto` can cleanly fall back to mapped-only local Engram while
+///   `ENGRAM_PLACEMENT=spark` fails closed.
+pub(super) fn load_remote_engram_local_mount(
+    config: &NativeExpertServiceConfig,
+    remote_engram: cuteafd_transport::worker_selection::RemoteEngramSelection,
+) -> Result<RemoteEngramPushOutcome<cuteafd_ffi::thp_arena::ThpHostArena>> {
+    use cuteafd_core::remote_arena::EngramColumnMap;
+    use cuteafd_loader::push_load::builder::EngramLayerSource;
+
+    ensure!(
+        !remote_engram.push_host_arena,
+        "load_remote_engram_local_mount called when push_host_arena is true"
+    );
+    let engram_catalog = cuteafd_loader::read_official_v41_engram_catalog(&config.snapshot)
+        .context("read V4.1 Engram header inventory for Spark local-mount load")?;
+    let layers = EngramLayerSource::from_v41_catalog(&engram_catalog)
+        .context("extract V4.1 Engram layer sources for Spark local-mount load")?;
+    ensure!(
+        !layers.is_empty() && layers[0].encoding().row_bytes() == remote_engram.row_bytes as usize,
+        "Spark Engram checkpoint row width differs from coordinator selection ({} B)",
+        remote_engram.row_bytes
+    );
+    let column_map = EngramColumnMap::for_v41(remote_engram.row_bytes as usize, config.world)?;
+    load_remote_engram_local_mount_with(
+        &column_map,
+        &layers,
+        config.rank,
+        |bytes| {
+            allocate_remote_engram_host_arena_with_system(
+                bytes,
+                &cuteafd_ffi::thp_arena::LinuxThpSystem,
+            )
+        },
+        crate::shared::memory::push_host_arena::HostArenaBacking::into_thp,
+        default_engram_load_threads(),
+    )
+}
+
+/// Injectable core of [`load_remote_engram_local_mount`] shared by production and deterministic CPU
+/// unit tests.
+pub(crate) fn load_remote_engram_local_mount_with<T>(
+    column_map: &cuteafd_core::remote_arena::EngramColumnMap,
+    layers: &[cuteafd_loader::push_load::builder::EngramLayerSource],
+    rank_id: usize,
+    allocate: impl FnOnce(usize) -> Result<crate::shared::memory::push_host_arena::HostArenaBacking>,
+    finalize_arena: impl FnOnce(crate::shared::memory::push_host_arena::HostArenaBacking) -> Result<T>,
+    worker_threads: usize,
+) -> Result<RemoteEngramPushOutcome<T>> {
+    use cuteafd_loader::push_load::builder::{
+        load_rank_engram_from_opened_shards, open_and_validate_rank_engram_shards,
+    };
+
+    let total_started = std::time::Instant::now();
+    let arena_bytes_usize = column_map.per_rank_arena_bytes();
+    let arena_bytes = arena_bytes_usize as u64;
+    let rank_used_bytes = column_map
+        .rank_used_bytes(rank_id)
+        .with_context(|| format!("Spark rank {rank_id} outside Engram column map"))?;
+    let interleaved = layers.first().is_some_and(|l| l.is_interleaved());
+
+    // Validate & open every required shard BEFORE allocating THP so missing/unreadable/truncated
+    // shards fail closed immediately by exact shard path with zero allocated arena bytes.
+    let open_started = std::time::Instant::now();
+    let opened = open_and_validate_rank_engram_shards(column_map, layers, rank_id)
+        .with_context(|| format!("Spark rank {rank_id} failed to open required Engram shards"))?;
+    let open_ms = open_started.elapsed().as_millis() as u64;
+
+    let mut backing = match allocate(arena_bytes_usize) {
+        Ok(backing) => backing,
+        Err(error) => {
+            let reason = format!("{error:#}");
+            tracing::warn!(
+                rank = rank_id,
+                arena_bytes,
+                %reason,
+                "Spark Remote Engram local-mount THP arena allocation declined"
+            );
+            return Ok(RemoteEngramPushOutcome::Declined { reason });
+        }
+    };
+    ensure!(
+        backing.len() as u64 == arena_bytes,
+        "Spark rank {rank_id} host arena length {} B differs from planned {arena_bytes} B",
+        backing.len()
+    );
+
+    let read_started = std::time::Instant::now();
+    let stats = load_rank_engram_from_opened_shards(
+        backing.as_mut_slice(),
+        column_map,
+        layers,
+        &opened,
+        worker_threads,
+    )
+    .with_context(|| {
+        format!("Spark rank {rank_id} failed reading Engram shards from local/NFS mount")
+    })?;
+    let bytes_loaded = stats.bytes;
+    let read_interleave_elapsed = read_started.elapsed();
+    ensure!(
+        bytes_loaded == rank_used_bytes,
+        "Spark rank {rank_id} local-mount Engram loaded {bytes_loaded} B differs from planned {rank_used_bytes} B"
+    );
+
+    let arena = finalize_arena(backing)?;
+    let total_elapsed = total_started.elapsed();
+    let gbps = if total_elapsed.as_secs_f64() > 0.0 {
+        bytes_loaded as f64 / total_elapsed.as_secs_f64() / 1e9
+    } else {
+        0.0
+    };
+    tracing::info!(
+        rank = rank_id,
+        interleaved,
+        delivered_bytes = bytes_loaded,
+        rows = stats.rows,
+        blocks = stats.blocks,
+        arena_bytes,
+        open_ms,
+        read_interleave_ms = read_interleave_elapsed.as_millis() as u64,
+        total_ms = total_elapsed.as_millis() as u64,
+        gbps = format_args!("{gbps:.2}"),
+        threads = stats.threads,
+        "Spark Remote Engram host arena loaded in parallel from local/NFS mount"
+    );
+    Ok(RemoteEngramPushOutcome::Accepted {
+        arena,
+        arena_bytes: arena_bytes_usize,
+        delivered_bytes: bytes_loaded,
+        passes_committed: 1,
+    })
+}
+
+/// Core single-pass Spark worker Remote Engram host-arena push receiver using a pre-allocated
 /// backing (test convenience wrapper around [`receive_remote_engram_host_arena_passes_with`]).
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -332,16 +480,18 @@ pub(crate) fn receive_remote_engram_host_arena_passes(
     }
 }
 
-/// Atomic multi-pass Spark worker Remote Engram host-arena push receiver with fallible pre-offer
-/// allocation and in-final-pass finalization (Review `#1714 (1)`).
+/// Atomic single-pass Spark worker Remote Engram host-arena push receiver with fallible pre-offer
+/// allocation, parallel in-place block interleave (for paired checkpoints), and in-pass
+/// finalization (Review `#1714 (1)`).
 ///
 /// - Allocates the host arena inside the pre-offer fallible block so an OOM/THP failure sends
 ///   `Frame::Offer { offer: None, reason }` and settles the group cleanly across all siblings.
-/// - Verifies `total_delivered == rank_used_bytes` AND runs `finalize_arena` (in production:
-///   `HostArenaBacking::into_thp`) **inside the final pass BEFORE `Frame::Completed`**. Any
-///   mismatch or finalization error reports `Completed { success: false }`, triggering whole-group
-///   `Commit { success: false }` so EVERY rank drops/unmaps its arena before `Drained` and settles
-///   as `RemoteEngramPushOutcome::Declined`.
+/// - Verifies `delivered_bytes == rank_used_bytes`, runs multi-core in-place block interleave for
+///   `PairedBlocks` (zero-copy direct pass for `Interleaved`), AND runs `finalize_arena` (in
+///   production: `HostArenaBacking::into_thp`) **inside the push pass BEFORE `Frame::Completed`**.
+///   Any mismatch, interleave error, or finalization error reports `Completed { success: false }`,
+///   triggering whole-group `Commit { success: false }` so EVERY rank drops/unmaps its arena
+///   before `Drained` and settles as `RemoteEngramPushOutcome::Declined`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn receive_remote_engram_host_arena_passes_with<T>(
     library: &NativeLibrary,
@@ -359,48 +509,50 @@ pub(crate) fn receive_remote_engram_host_arena_passes_with<T>(
     slot_bytes: usize,
 ) -> Result<RemoteEngramPushOutcome<T>> {
     use crate::shared::experts::rtx::push::PushStartupError;
-    use crate::shared::memory::push_host_arena::{
-        HostArenaBacking, expected_coverages_for_passes,
-    };
+    use crate::shared::memory::push_host_arena::expected_coverages_for_passes;
     use cuteafd_loader::push_load::builder::{
-        CheckedPlan, EngramFillRoute, build_engram_host_push_plan, select_engram_fill_route_with,
+        EngramLoadRoute, EngramPushPassKind, build_engram_host_push_plan,
+        interleave_rank_paired_blocks_parallel, select_engram_load_route_with,
     };
 
     let arena_bytes_usize = column_map.per_rank_arena_bytes();
     let arena_bytes = arena_bytes_usize as u64;
 
-    // Plan, validate every pass, AND allocate the host arena before sending the first offer so
-    // any local planning or THP OOM failure sends `Offer { offer: None, reason }` and settles the
-    // push group cleanly across every sibling rank (zero leaked arenas, zero killed workers).
+    // Plan, validate the single contiguous pass, AND allocate the host arena before sending the
+    // offer so any local planning or THP OOM failure sends `Offer { offer: None, reason }` and
+    // settles the push group cleanly across every sibling rank (zero leaked arenas, zero killed
+    // workers).
     let planned = (|| -> Result<_> {
         let rank_used_bytes = column_map
             .rank_used_bytes(rank_id)
             .with_context(|| format!("Spark rank {rank_id} outside Engram column map"))?;
         let rank_u32 = u32::try_from(rank_id)?;
-        let route = select_engram_fill_route_with(snapshot, layers, namespace, is_push_shard)
+        let route = select_engram_load_route_with(snapshot, layers, namespace, is_push_shard)
             .context("discover SparkNest namespace for Remote Engram host push")?;
-        let EngramFillRoute::SparkNestPush { mount, host } = route else {
+        let EngramLoadRoute::SparkNestPush { mount, host } = route else {
             anyhow::bail!("Remote Engram snapshot is not pushable via SparkNest on rank {rank_id}");
         };
         let push_plan = build_engram_host_push_plan(&mount, column_map, layers)
             .context("build Spark worker Remote Engram host-push plan")?;
-        ensure!(
-            !push_plan.passes.is_empty(),
-            "Spark worker Remote Engram host-push plan has zero passes on rank {rank_id}"
-        );
-        let pass_refs: Vec<&CheckedPlan> = push_plan.passes.iter().map(|p| &p.plan).collect();
-        let coverages =
-            expected_coverages_for_passes(&pass_refs, rank_u32, arena_bytes, rank_used_bytes)?;
+        let expected = expected_coverages_for_passes(
+            &[&push_plan.plan],
+            rank_u32,
+            arena_bytes,
+            rank_used_bytes,
+        )?
+        .into_iter()
+        .next()
+        .expect("single-pass coverage vec has exactly 1 entry");
         let backing = allocate(arena_bytes_usize)?;
         ensure!(
             backing.len() as u64 == arena_bytes,
             "Spark rank {rank_id} host arena length {} B differs from planned {arena_bytes} B",
             backing.len()
         );
-        Ok((host, push_plan, coverages, rank_used_bytes, backing))
+        Ok((host, push_plan, expected, rank_used_bytes, backing))
     })();
 
-    let (host, push_plan, coverages, rank_used_bytes, mut backing) = match planned {
+    let (host, push_plan, expected, rank_used_bytes, backing) = match planned {
         Ok(planned) => planned,
         Err(error) => {
             let cause = decline_before_offer(stream, error)?;
@@ -408,118 +560,110 @@ pub(crate) fn receive_remote_engram_host_arena_passes_with<T>(
         }
     };
 
-    enum PassCarry<U> {
-        Continue(HostArenaBacking, u64),
-        Final(U, u64),
-    }
+    let offer = Offer {
+        rank: rank_id,
+        host,
+        arena_bytes,
+        placement: Vec::new(),
+    };
+    let credentials = match push::offer_with(stream, Ok(offer))
+        .map_err(PushStartupError::Delivery)?
+    {
+        push::Begin::Join(credentials) => credentials,
+        push::Begin::Declined(cause) => {
+            // Drop `backing` immediately so no partial or sibling arena escapes on decline.
+            drop(backing);
+            return Ok(RemoteEngramPushOutcome::Declined { reason: cause });
+        }
+    };
 
-    let mut total_delivered = 0u64;
-    let total_passes = push_plan.passes.len();
-    let mut finalize_arena = Some(finalize_arena);
+    let push_started = std::time::Instant::now();
+    let pass_kind = push_plan.kind;
+    let encoding = push_plan.encoding;
+    let worker_threads = default_engram_load_threads();
+    let pass_outcome = receive_host_arena_with_ring_and_finalize(
+        library,
+        backing,
+        expected,
+        rank_id,
+        client,
+        stream,
+        credentials,
+        slots,
+        slot_bytes,
+        |delivered| {
+            let push_elapsed = push_started.elapsed();
+            let delivered_bytes = delivered.delivered_bytes();
+            ensure!(
+                delivered_bytes == rank_used_bytes,
+                "Spark rank {rank_id} Remote Engram delivered {delivered_bytes} B differs from planned {rank_used_bytes} B"
+            );
+            let mut backing = delivered.into_backing();
+            let interleave_started = std::time::Instant::now();
+            if let EngramPushPassKind::PairedBlocks { block_rows } = pass_kind {
+                interleave_rank_paired_blocks_parallel(
+                    backing.as_mut_slice(),
+                    column_map,
+                    rank_id,
+                    encoding,
+                    block_rows,
+                    worker_threads,
+                )
+                .with_context(|| {
+                    format!("Spark rank {rank_id} parallel in-place Engram interleave failed")
+                })?;
+            }
+            let interleave_elapsed = interleave_started.elapsed();
+            let finalized = finalize_arena(backing)?;
+            let total_elapsed = push_started.elapsed();
+            let push_gbps = if push_elapsed.as_secs_f64() > 0.0 {
+                delivered_bytes as f64 / push_elapsed.as_secs_f64() / 1e9
+            } else {
+                0.0
+            };
+            let total_gbps = if total_elapsed.as_secs_f64() > 0.0 {
+                delivered_bytes as f64 / total_elapsed.as_secs_f64() / 1e9
+            } else {
+                0.0
+            };
+            tracing::info!(
+                rank = rank_id,
+                kind = ?pass_kind,
+                delivered_bytes,
+                arena_bytes,
+                push_ms = push_elapsed.as_millis() as u64,
+                interleave_ms = interleave_elapsed.as_millis() as u64,
+                total_ms = total_elapsed.as_millis() as u64,
+                push_gbps = format_args!("{push_gbps:.2}"),
+                total_gbps = format_args!("{total_gbps:.2}"),
+                threads = worker_threads,
+                "Spark Remote Engram host arena pushed, interleaved, and finalized"
+            );
+            Ok((finalized, delivered_bytes))
+        },
+    )?;
 
-    for (pass_idx, (pass, expected)) in push_plan.passes.iter().zip(coverages).enumerate() {
-        let is_final_pass = pass_idx + 1 == total_passes;
-        let offer = Offer {
-            rank: rank_id,
-            host: host.clone(),
-            arena_bytes,
-            placement: Vec::new(),
-        };
-        let credentials = match push::offer_with(stream, Ok(offer))
-            .map_err(PushStartupError::Delivery)?
-        {
-            push::Begin::Join(credentials) => credentials,
-            push::Begin::Declined(cause) => {
-                // Drop `backing` immediately so no partial or sibling arena escapes on decline.
-                drop(backing);
-                return Ok(RemoteEngramPushOutcome::Declined { reason: cause });
-            }
-        };
-        let pass_outcome = receive_host_arena_with_ring_and_finalize(
-            library,
-            backing,
-            expected,
-            rank_id,
-            client,
-            stream,
-            credentials,
-            slots,
-            slot_bytes,
-            |delivered| {
-                let pass_bytes = delivered.delivered_bytes();
-                let next_total = total_delivered
-                    .checked_add(pass_bytes)
-                    .context("Remote Engram multi-pass delivered byte overflow")?;
-                if is_final_pass {
-                    ensure!(
-                        next_total == rank_used_bytes,
-                        "Spark rank {rank_id} Remote Engram delivered {next_total} B differs from planned {rank_used_bytes} B"
-                    );
-                    let finalized = finalize_arena
-                        .take()
-                        .expect("final pass finalizer invoked once")(
-                        delivered.into_backing()
-                    )?;
-                    Ok(PassCarry::Final(finalized, next_total))
-                } else {
-                    Ok(PassCarry::Continue(delivered.into_backing(), next_total))
-                }
-            },
-        )?;
-        match pass_outcome {
-            HostArenaPassOutcome::Committed(PassCarry::Continue(next_backing, next_total)) => {
-                let pass_bytes = next_total - total_delivered;
-                total_delivered = next_total;
-                tracing::info!(
-                    rank = rank_id,
-                    pass = pass_idx + 1,
-                    total_passes,
-                    kind = ?pass.kind,
-                    pass_bytes,
-                    total_delivered,
-                    "Spark Remote Engram host-arena push pass committed"
-                );
-                backing = next_backing;
-            }
-            HostArenaPassOutcome::Committed(PassCarry::Final(arena, final_total)) => {
-                let pass_bytes = final_total - total_delivered;
-                total_delivered = final_total;
-                tracing::info!(
-                    rank = rank_id,
-                    pass = pass_idx + 1,
-                    total_passes,
-                    kind = ?pass.kind,
-                    pass_bytes,
-                    total_delivered,
-                    arena_bytes,
-                    "Spark Remote Engram host arena finalized and published after all push passes committed"
-                );
-                return Ok(RemoteEngramPushOutcome::Accepted {
-                    arena,
-                    arena_bytes: arena_bytes_usize,
-                    delivered_bytes: total_delivered,
-                    passes_committed: total_passes,
-                });
-            }
-            HostArenaPassOutcome::Aborted { own_error } => {
-                let reason = match own_error {
-                    Some(err) => format!(
-                        "Spark rank {rank_id} Remote Engram host-push pass {}/{total_passes} ({:?}) failed before group commit: {err}",
-                        pass_idx + 1,
-                        pass.kind,
-                    ),
-                    None => format!(
-                        "Spark rank {rank_id} Remote Engram host-push pass {}/{total_passes} ({:?}) aborted/drained by group commit; arena unmapped",
-                        pass_idx + 1,
-                        pass.kind,
-                    ),
-                };
-                return Ok(RemoteEngramPushOutcome::Declined { reason });
-            }
+    match pass_outcome {
+        HostArenaPassOutcome::Committed((arena, delivered_bytes)) => {
+            Ok(RemoteEngramPushOutcome::Accepted {
+                arena,
+                arena_bytes: arena_bytes_usize,
+                delivered_bytes,
+                passes_committed: 1,
+            })
+        }
+        HostArenaPassOutcome::Aborted { own_error } => {
+            let reason = match own_error {
+                Some(err) => format!(
+                    "Spark rank {rank_id} Remote Engram host-push ({pass_kind:?}) failed before group commit: {err}",
+                ),
+                None => format!(
+                    "Spark rank {rank_id} Remote Engram host-push ({pass_kind:?}) aborted/drained by group commit; arena unmapped",
+                ),
+            };
+            Ok(RemoteEngramPushOutcome::Declined { reason })
         }
     }
-
-    unreachable!("non-empty Remote Engram push plan returns on final pass or earlier decline")
 }
 
 /// Join a SparkNest host-arena push pass (e.g. Remote Engram into a Spark `ThpHostArena`),

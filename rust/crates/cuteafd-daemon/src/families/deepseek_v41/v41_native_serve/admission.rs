@@ -46,12 +46,12 @@ pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
         &args.snapshot, cuteafd_loader::plan::checkpoint::CoreView::Original)?, catalog, local_layers, args.peers.len(), capacity, slots,
         args.resolved_decode_lanes(), args.resolved_decode_rows())?;
     if spark_engram_active {
-        let engram_fill = crate::shared::memory::push_engram::EngramFillCoordinatorPlan::for_v41(
+        let engram_load = crate::shared::memory::push_engram::EngramLoadCoordinatorPlan::for_v41(
             &args.snapshot,
             catalog,
             args.peers.len(),
         )?;
-        admission = admission.with_remote_engram(engram_fill)?;
+        admission = admission.with_remote_engram(engram_load)?;
     }
     Ok(Some(admission))
 }
@@ -2635,12 +2635,12 @@ mod admission_tests {
         assert_eq!(unpreloaded_ok.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
         assert!(unpreloaded_ok.host.spark_engram_active);
 
-        // Non-SparkNest tempdir snapshot now plans the live CoordinatorRdmaWrite fallback
-        // cleanly (since ENGRAM_FILL RDMA rank targets and registered staging are wired end-to-end).
+        // Non-SparkNest tempdir snapshot plans the Spark-local parallel mount read route cleanly
+        // (zero coordinator data-plane involvement; each Spark reads its own Engram columns).
         unpreloaded_auto.prefill_batch_tokens = 256;
         unpreloaded_auto.prefill_waves = 2;
         let planned = plan_sparks(&unpreloaded_auto, &catalog, 0, 256, true, false)?
-            .expect("non-SparkNest Remote Engram snapshot must plan live CoordinatorRdmaWrite fallback");
+            .expect("non-SparkNest Remote Engram snapshot must plan Spark-local parallel mount read");
         let (planned_layers, _) = planned.admitted();
         assert_eq!(planned_layers.len(), 40);
 
@@ -4214,33 +4214,32 @@ mod admission_tests {
     }
 
     #[test]
-    fn auto_fallback_on_coordinator_rdma_write_path_releases_and_falls_back() -> Result<()> {
-        use crate::shared::memory::push_engram::EngramFillCoordinatorPlan;
-        use crate::shared::placement::CompletedEngramAdmission;
-        use crate::shared::remote_arena_session::{SparkEngramAttachOutcome, SparkEngramServingSession};
-        use cuteafd_core::remote_arena::{
-            EngramColumnMap, RemoteArenaDecision, ResolvedEngramPlacement, ENGRAM_FP8_ROW_BYTES,
+    fn engram_warm_planner_and_daemon_admission_parity_on_1xrtx_4xspark() -> Result<()> {
+        use cuteafd_core::remote_arena::{EngramPlacementMode, ResolvedEngramPlacement};
+        use cuteafd_loader::placement::OnboardSetting;
+        use cuteafd_loader::plan::{
+            layout::LayoutOptions, plan as run_plan, ExpertPlacement, MediaMode, PlanOptions,
         };
-        use cuteafd_loader::push_load::builder::EngramFillRoute;
-        use cuteafd_transport::remote_arena::control::test_fabric::{
-            LoopbackSparkControlServer, MockControlFabric,
-        };
-        use cuteafd_transport::remote_arena::{SparkControlPeer, SparkRemoteArenaHost};
 
-        let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
         let dir = tempfile::tempdir()?;
         cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
+        let manifest = cuteafd_loader::plan::testing::write_v41_workspaces(dir.path());
         let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let host_128g = (128u64 << 30, 120u64 << 30);
+
         let mut a = args(dir.path());
         a.peers = (1..=4)
             .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
             .collect();
-        a.rtx_expert_layers = LocalLayers::Count(10);
+        a.rtx_expert_layers = LocalLayers::Count(4);
         a.engram_placement = crate::cli::EngramPlacementArg::Auto;
-        a.mapped_scale_preload_gib = 8.0;
+        a.engram_warm = true;
+
+        // 1. Daemon admission under `ENGRAM_PLACEMENT=auto` + `ENGRAM_WARM=on`:
+        //    must keep Engram local with the exact ENGRAM_WARM reason.
         let memory = vec![(80usize << 30, 96usize << 30)];
-        let commit = RemoteArenaDecision::Commit;
-        let mut pool = resolve_with_owners_for_host_with_catalog(
+        let commit = cuteafd_core::remote_arena::RemoteArenaDecision::Commit;
+        let admitted = resolve_with_owners_for_host_with_catalog(
             &a,
             &memory,
             no_experts(),
@@ -4252,98 +4251,108 @@ mod admission_tests {
             &[],
             None,
             &[],
-            (128u64 << 30, 120u64 << 30),
+            host_128g,
             Some(&commit),
             Some(&catalog),
         )?;
-        assert!(pool.host.spark_engram_active);
-
-        // Stand up a live 4-rank `MockControlFabric` for the `CoordinatorRdmaWrite` path where
-        // rank 2 refuses THP allocation on `attach_engram_fill`, verifying confirmed all-rank
-        // `discard_prepopulated=true` release -> `DeclinedAndReleased` -> mapped-only local
-        // fallback + `ResolvedSettings` republish (`engram-placement = local`).
-        let fabric = MockControlFabric::new();
-        let mut servers = Vec::new();
-        let mut control_peers = Vec::new();
-        for rank in 0..4usize {
-            let session_id = 0x5700 + rank as u64;
-            let host = std::sync::Arc::new(SparkRemoteArenaHost::new(
-                rank,
-                session_id,
-                fabric.responder_driver(rank, rank == 2),
-                None,
-            ));
-            let server = LoopbackSparkControlServer::spawn(host);
-            control_peers.push(SparkControlPeer {
-                rank,
-                addr: server.addr,
-                worker_session_id: session_id,
-            });
-            servers.push(server);
-        }
-
-        let layer_cols = [1200u64; 4];
-        let column_map = EngramColumnMap::from_layer_columns(
-            &[&layer_cols[..], &layer_cols[..]],
-            ENGRAM_FP8_ROW_BYTES,
-            4,
-        )?;
-        let initiator = fabric.initiator_driver();
-        let completed = CompletedEngramAdmission::CoordinatorRdmaWrite {
-            plan: EngramFillCoordinatorPlan {
-                route: EngramFillRoute::CoordinatorRdmaWrite {
-                    reason: "non-SparkNest test snapshot".into(),
-                },
-                column_map,
-                push_plan: None,
-            },
-        };
-        let outcome = SparkEngramServingSession::attach_with_driver_outcome(
-            std::sync::Arc::clone(&initiator),
-            std::sync::Arc::clone(&initiator),
-            None,
-            &control_peers,
-            completed,
-            || anyhow::bail!("open_fill_tables must not run after rank 2 fill-attach refusal"),
-            std::time::Duration::from_secs(5),
-        );
+        assert_eq!(admitted.host.engram_decision.requested, EngramPlacementMode::Auto);
+        assert_eq!(admitted.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+        assert!(!admitted.host.spark_engram_active);
         assert!(
-            matches!(outcome, SparkEngramAttachOutcome::DeclinedAndReleased { .. }),
-            "CoordinatorRdmaWrite rank-2 THP refusal must roll back all ranks and return DeclinedAndReleased"
+            admitted.host.engram_decision.reason.contains("ENGRAM_WARM=on"),
+            "unexpected daemon reason: {}",
+            admitted.host.engram_decision.reason
         );
-        // Every rank's Engram slot MUST be released (ranks 0 and 1 rolled back with discard_prepopulated).
-        for (rank, server) in servers.iter().enumerate() {
-            assert!(
-                !server.host.has_committed_engram(),
-                "rank {rank} Engram slot must be released after CoordinatorRdmaWrite rollback"
-            );
-            assert!(
-                !server.host.has_prepopulated_engram(),
-                "rank {rank} must retain zero prepopulated Engram bytes"
-            );
-        }
-        fabric.settle(|f| f.live_remote_mr_count() == 0);
-        assert_eq!(fabric.live_remote_mr_count(), 0);
-        drop(servers);
 
-        let (session_res, facts) = cuteafd_bench::context::capture_resolved(|| {
-            super::super::resolve_live_spark_engram_outcome(&mut pool, outcome)
-        });
-        assert!(session_res?.is_none());
-        assert!(!pool.host.spark_engram_active);
-        assert_eq!(pool.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
-        assert_eq!(pool.host.mapped.preloaded_bytes, 0);
-        let mut ctx = cuteafd_bench::context::ServerContext::default();
-        ctx.require_resolved("engram-placement");
-        facts.apply(&mut ctx);
-        assert_eq!(ctx.validate_resolved(), Ok(()));
-        assert_eq!(
-            ctx.settings
-                .iter()
-                .find(|s| s.name == "engram-placement")
-                .and_then(|s| s.value.as_deref()),
-            Some("local")
+        let build_plan = |engram_mode: EngramPlacementMode, engram_warm: bool| {
+            let opts = PlanOptions {
+                vision: MediaMode::Off,
+                audio: MediaMode::Off,
+                placement: ExpertPlacement::from_spark_ranks(4),
+                coordinator_gpu_budget_bytes: 96u64 << 30,
+                inventory_host_memory: Some(host_128g),
+                layout: Some(LayoutOptions {
+                    host_memory: Some(host_128g),
+                    rtx_bytes: vec![96u64 << 30],
+                    spark_rank_parts:
+                        cuteafd_loader::serving_capacity::spark_memory::serving_parts_for(4),
+                    spark_rank_bytes:
+                        cuteafd_loader::serving_capacity::spark_memory::serving_bytes_for(4),
+                    engram_placement: engram_mode,
+                    engram_warm,
+                    onboard: Some(OnboardSetting::Layers(4)),
+                    prefill_rows: 2048,
+                    prefill_waves: 2,
+                    prefill_lanes: 2,
+                    decode_lanes: 1,
+                    decode_rows: 64,
+                    context_tokens: 262_144,
+                    concurrency: 16,
+                    mimo_prefix_entries: 20,
+                    expert_usage: true,
+                    native_mtp_layers: 0,
+                    physical_sms: Some(188),
+                    workspace_manifest: Some(manifest.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            run_plan(dir.path(), &opts)
+        };
+
+        // 2. `cuteafd plan` layout with `engram_warm: true` on the identical 1xRTX + 4xSpark
+        //    FP8 topology MUST agree identically with the serving daemon (`Local`, same reason,
+        //    not pending Spark Engram live commit), whereas `engram_warm: false` resolves to `Spark`!
+        let planned_warm = build_plan(EngramPlacementMode::Auto, true)?;
+        let planned_warm_decision = planned_warm
+            .engram_placement
+            .as_ref()
+            .expect("V4.1 plan must carry engram_placement decision");
+        assert_eq!(planned_warm_decision.resolved, admitted.host.engram_decision.resolved);
+        assert_eq!(planned_warm_decision.reason, admitted.host.engram_decision.reason);
+        assert!(!planned_warm_decision.pending_live_commit);
+        assert_eq!(planned_warm_decision.status, "local");
+
+        let planned_cold = build_plan(EngramPlacementMode::Auto, false)?;
+        let planned_cold_decision = planned_cold
+            .engram_placement
+            .as_ref()
+            .expect("V4.1 plan must carry engram_placement decision");
+        assert_eq!(planned_cold_decision.resolved, ResolvedEngramPlacement::Spark);
+        assert!(planned_cold_decision.pending_live_commit);
+        assert_eq!(planned_cold_decision.status, "spark (pending live commit)");
+
+        // 3. Explicit `ENGRAM_PLACEMENT=spark` + `ENGRAM_WARM=on` refuses placement in BOTH planner & daemon.
+        let conflict_plan = build_plan(EngramPlacementMode::Spark, true)?;
+        assert!(!conflict_plan.fits);
+        assert!(!conflict_plan.placement_supported);
+        assert!(
+            conflict_plan.hints.iter().any(|h| {
+                h.what
+                    .contains("ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on")
+            }),
+            "expected ENGRAM_WARM conflict refusal hint, got: {:?}",
+            conflict_plan.hints
         );
+        let mut conflict_args = a;
+        conflict_args.engram_placement = crate::cli::EngramPlacementArg::Spark;
+        assert!(resolve_with_owners_for_host_with_catalog(
+            &conflict_args,
+            &memory,
+            no_experts(),
+            0,
+            &[0],
+            0,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+            host_128g,
+            Some(&commit),
+            Some(&catalog),
+        )
+        .is_err());
         Ok(())
     }
 
@@ -4630,7 +4639,7 @@ mod admission_tests {
     /// 1. Candidate genuinely selects Spark initially (`spark_engram_active == true`,
     ///    `ResolvedSettings` = `"spark"`, `preloaded_bytes == 0`),
     /// 2. Target Spark rank 3 declines on `MockControlFabric` (exercising prepopulated
-    ///    `SparkNestPushed` attach rollback with `discard_prepopulated=true`),
+    ///    `SparkPrepopulated` attach rollback with `discard_prepopulated=true`),
     /// 3. All 4 Spark ranks confirm full arena release (`!has_committed_engram`,
     ///    `!has_prepopulated_engram`, `live_remote_mr_count == 0`),
     /// 4. Coordinator falls back cleanly to mapped-only Local (`preloaded_bytes == 0`,
@@ -4703,7 +4712,7 @@ mod admission_tests {
         let cache_bytes_before = pool.cache_bytes.clone();
         let onboard_before = pool.placement.onboard_layers;
 
-        // Transition 2 & 3: 4-rank SparkNestPushed attach where rank 3 refuses; rollback guard
+        // Transition 2 & 3: 4-rank SparkPrepopulated attach where rank 3 refuses; rollback guard
         // issues `discard_prepopulated=true` across ALL 4 ranks and unmaps every sibling arena!
         let layer_cols = [1200u64; 4];
         let column_map = EngramColumnMap::from_layer_columns(
@@ -4755,8 +4764,7 @@ mod admission_tests {
             std::sync::Arc::clone(&initiator),
             None,
             &control_peers,
-            CompletedEngramAdmission::SparkNestPushed { column_map },
-            || unreachable!("SparkNestPushed path must not open fill tables"),
+            CompletedEngramAdmission::SparkPrepopulated { column_map },
             std::time::Duration::from_secs(5),
         );
         assert!(

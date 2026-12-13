@@ -1200,10 +1200,10 @@ VmFlags: rd wr mr mw me ac sd hg\n",
     }
 
     #[test]
-    fn two_phase_engram_commit_and_readonly_reregistration_and_accounting() {
-        // RFC §1, §2, §4b: Engram starts with ENGRAM_FILL (LOCAL_WRITE|REMOTE_WRITE), commits,
-        // transitions to ENGRAM_SERVING (REMOTE_READ only, fresh rkey), reports named owners
-        // (`remote-arena/engram` + `remote-arena/registration`, 0 other_bytes), then releases cleanly.
+    fn two_phase_engram_prepopulated_readonly_commit_and_accounting() {
+        // RFC §1, §2, §4b: Engram adopts a Spark-prepopulated 2 MiB THP arena directly as
+        // ENGRAM_SERVING (REMOTE_READ only), reports named owners (`remote-arena/engram` +
+        // `remote-arena/registration`, 0 other_bytes), and restores unregistered accounting on abort.
         let _lifecycle = thp_lifecycle_test_guard();
         assert_eq!(unregistered_thp_bytes(), 0);
         let registrar = MockArenaRegistrar::new();
@@ -1211,22 +1211,31 @@ VmFlags: rd wr mr mw me ac sd hg\n",
             owner: RemoteArenaOwner::Engram,
             bytes: REMOTE_ARENA_THP_BYTES,
         };
-        let staged = StagedRemoteArena::allocate_with_system(
-            grant.owner,
+        let prepop = cuteafd_ffi::thp_arena::ThpHostArena::allocate_spark_remote_arena_with_system(
+            grant.owner.tag(),
             grant.bytes,
             &SyntheticThpSystem,
+        )
+        .expect("prepopulated Engram ThpHostArena must succeed");
+        assert_eq!(unregistered_thp_bytes(), REMOTE_ARENA_THP_BYTES as u64);
+
+        let staged = StagedRemoteArena::from_prepopulated_thp(
+            grant.owner,
+            prepop,
+            RemoteArenaAccess::ENGRAM_SERVING,
             Arc::clone(&registrar),
         )
-        .expect("Engram staged allocation must succeed");
+        .map_err(|(refusal, _)| refusal)
+        .expect("Engram staged adoption must succeed");
         assert!(staged.is_mr_registered());
         assert_eq!(unregistered_thp_bytes(), 0);
         let ptr = staged.ptr();
-        let fill_mr = staged.mr();
-        assert_eq!(fill_mr.access, RemoteArenaAccess::ENGRAM_FILL);
+        let serving_mr = staged.mr();
+        assert_eq!(serving_mr.access, RemoteArenaAccess::ENGRAM_SERVING);
 
         let mut committed = resolve_cluster_two_phase(grant, 1, vec![(0, Ok(staged))])
             .expect("single-rank commit should succeed");
-        let (_, mut engram_arena): (usize, CommittedRemoteArena<_>) = committed.pop().unwrap();
+        let (_, engram_arena): (usize, CommittedRemoteArena<_>) = committed.pop().unwrap();
         assert!(engram_arena.is_mr_registered());
         assert_eq!(unregistered_thp_bytes(), 0);
         let acc = engram_arena.accounting();
@@ -1239,35 +1248,33 @@ VmFlags: rd wr mr mw me ac sd hg\n",
             vec![OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION]
         );
 
-        let serving_mr = engram_arena.transition_engram_to_serving().unwrap();
-        assert_eq!(serving_mr.access, RemoteArenaAccess::ENGRAM_SERVING);
-        assert_ne!(serving_mr.rkey, fill_mr.rkey);
-        assert!(engram_arena.is_mr_registered());
-        assert_eq!(unregistered_thp_bytes(), 0);
-        assert_eq!(registrar.live_count(), 1);
-        assert_eq!(registrar.deregister_count(), 1);
-
         engram_arena.release().unwrap();
         assert_eq!(registrar.live_count(), 0);
-        assert_eq!(registrar.deregister_count(), 2);
+        assert_eq!(registrar.deregister_count(), 1);
         assert_eq!(memory_ledger::tag_of(ptr), None);
         assert_eq!(unregistered_thp_bytes(), 0);
 
-        // If re-registration fails mid-transition after deregister succeeded, the arena stays
-        // tracked in `unregistered_thp_bytes` until dropped so RLIMIT_MEMLOCK never undercounts.
-        let staged2 = StagedRemoteArena::allocate_with_system(
-            grant.owner,
+        // If registration fails while adopting a prepopulated arena, it is returned untouched
+        // with `unregistered_thp_bytes` preserved until dropped so RLIMIT_MEMLOCK never undercounts.
+        let prepop2 = cuteafd_ffi::thp_arena::ThpHostArena::allocate_spark_remote_arena_with_system(
+            grant.owner.tag(),
             grant.bytes,
             &SyntheticThpSystem,
-            Arc::clone(&registrar),
         )
         .unwrap();
-        let mut engram2 = staged2.commit();
-        registrar.fail_next_register("simulated serving re-register ENOMEM");
-        assert!(engram2.transition_engram_to_serving().is_err());
-        assert!(!engram2.is_mr_registered());
+        registrar.fail_next_register("simulated serving register ENOMEM");
+        let (refusal, returned) = StagedRemoteArena::from_prepopulated_thp(
+            grant.owner,
+            prepop2,
+            RemoteArenaAccess::ENGRAM_SERVING,
+            Arc::clone(&registrar),
+        )
+        .err()
+        .expect("injected registration failure must return prepopulated arena");
+        assert!(matches!(refusal, RemoteArenaRefusal::RegistrationFailed { .. }));
+        assert!(!returned.is_mr_registered());
         assert_eq!(unregistered_thp_bytes(), REMOTE_ARENA_THP_BYTES as u64);
-        drop(engram2);
+        drop(returned);
         assert_eq!(unregistered_thp_bytes(), 0);
     }
 

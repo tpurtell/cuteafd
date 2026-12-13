@@ -47,7 +47,7 @@ pub use cuteafd_ffi::thp_arena::{
 pub use control::{
     configure_control_stream, peek_is_remote_arena_control, read_len_frame,
     release_remote_arena_peers_with_deadline, write_len_frame,
-    AttachedEngramFillRank, AttachedEngramServingRank, AttachedKvRank, EngramArenaMode,
+    AttachedEngramServingRank, AttachedKvRank,
     NativeRemoteArenaInitiatorDriver, NativeRemoteArenaResponderDriver, NativeResponderQpSet,
     ReadyQpSets, RemoteArenaClusterClient, RemoteArenaControlError, RemoteArenaControlRequest,
     RemoteArenaControlResponse, RemoteArenaInitiatorDriver, RemoteArenaResponderDriver,
@@ -61,9 +61,9 @@ pub use engine::{
     RemoteArenaBackend, RemoteArenaEngine, TerminalState, TransferHold, TransferOp,
 };
 pub use engram::{
-    fill_spark_engram, spot_check_spark_engram, EngramFillReport, EngramRemoteError,
-    EngramSpotCheckReport, RegisteredHostBuffer, RegisteredRowCacheMr, RegisteredScratchPool,
-    RemoteEngramLayerReader, ScratchLease, SparkRankFillTarget, SparkRankServingTarget,
+    spot_check_spark_engram, EngramRemoteError, EngramSpotCheckReport, RegisteredHostBuffer,
+    RegisteredRowCacheMr, RegisteredScratchPool, RemoteEngramLayerReader, ScratchLease,
+    SparkRankServingTarget,
 };
 pub use error::{BackendPostError, RemoteArenaError};
 pub use lifecycle::{

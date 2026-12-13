@@ -328,15 +328,14 @@ fn spark_transport(
 const ENGRAM_WARM_READERS: usize = 8;
 
 /// Finishes Spark worker admission and, when Remote Engram is active, attaches the live
-/// coordinator RDMA `ENGRAM_SERVING` session (directly for SparkNest host-pushed arenas, or via
-/// `ENGRAM_FILL` -> `fill_spark_engram` -> `EngramFillComplete` -> `ENGRAM_SERVING` for
-/// non-SparkNest snapshots), returning a typed [`SparkEngramAttachOutcome`] so only confirmed
-/// zero-leak declines can ever trigger `ENGRAM_PLACEMENT=auto` local fallback.
+/// coordinator RDMA `ENGRAM_SERVING` session (directly against each Spark's prepopulated THP
+/// arena from either SparkNest bulk push or Spark-local parallel mount read), returning a typed
+/// [`SparkEngramAttachOutcome`] so only confirmed zero-leak declines can ever trigger
+/// `ENGRAM_PLACEMENT=auto` local fallback.
 fn complete_spark_engram_admission(
     library: std::sync::Arc<NativeLibrary>,
     peers: &[std::net::SocketAddr],
     pending: crate::shared::placement::PendingSparkAdmission,
-    catalog: &cuteafd_loader::OfficialV41Catalog,
 ) -> crate::shared::remote_arena_session::SparkEngramAttachOutcome {
     let completed = match pending.wait_with_engram_admission() {
         Ok(completed) => completed,
@@ -347,7 +346,6 @@ fn complete_spark_engram_admission(
     crate::shared::remote_arena_session::SparkEngramServingSession::attach_native_outcome(
         library,
         peers,
-        catalog,
         completed,
         cuteafd_transport::remote_arena::DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
     )
@@ -420,9 +418,9 @@ fn resolve_live_spark_engram_outcome<
 
 /// Enforces that a deferred Spark admission wait on a local-Engram launch (`!spark_engram_active`)
 /// returned `CompletedEngramAdmission::Inactive`. If an invariant violation ever returns an active
-/// Remote Engram admission (`SparkNestPushed` or `CoordinatorRdmaWrite`), issues a best-effort
-/// `discard_prepopulated` release across all resolvable Spark peers before failing closed so zero
-/// Spark Engram arenas can leak (Review `#1734 Important #1`).
+/// Remote Engram admission (`SparkPrepopulated`), issues a best-effort `discard_prepopulated`
+/// release across all resolvable Spark peers before failing closed so zero Spark Engram arenas can
+/// leak (Review `#1734 Important #1`).
 fn ensure_inactive_spark_engram_admission(
     peers: &[std::net::SocketAddr],
     completed: crate::shared::placement::CompletedEngramAdmission,
@@ -447,8 +445,7 @@ fn ensure_inactive_spark_engram_admission_with(
                 "Spark admission returned Declined Remote Engram while admission kept Engram local: {reason}"
             );
         }
-        CompletedEngramAdmission::SparkNestPushed { .. }
-        | CompletedEngramAdmission::CoordinatorRdmaWrite { .. } => {
+        CompletedEngramAdmission::SparkPrepopulated { .. } => {
             let reason = "unexpected active Remote Engram while admission kept Engram local";
             let mut control_peers = Vec::with_capacity(peers.len());
             let mut cleanup_errors = Vec::new();
@@ -926,7 +923,6 @@ fn worker(
                 std::sync::Arc::clone(&lib),
                 &args.peers,
                 pending,
-                &catalog,
             );
             resolve_live_spark_engram_outcome(&mut pool, outcome)?
         } else {
@@ -1757,12 +1753,12 @@ mod tests {
 
         let err = super::ensure_inactive_spark_engram_admission_with(
             &[s0.addr],
-            CompletedEngramAdmission::SparkNestPushed {
+            CompletedEngramAdmission::SparkPrepopulated {
                 column_map: col_map,
             },
             |addr| Ok((addr == s0.addr).then_some(7400)),
         )
-        .expect_err("unexpected SparkNestPushed must fail closed");
+        .expect_err("unexpected SparkPrepopulated must fail closed");
         let msg = format!("{err:#}");
         assert!(
             msg.contains("unexpected active Remote Engram")
@@ -1771,7 +1767,7 @@ mod tests {
         );
         assert!(
             !s0.host.has_prepopulated_engram(),
-            "unexpected SparkNestPushed must discard prepopulated THP arena before returning Err"
+            "unexpected SparkPrepopulated must discard prepopulated THP arena before returning Err"
         );
         assert_eq!(
             unregistered_thp_bytes(),

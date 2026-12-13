@@ -1,45 +1,42 @@
-//! Coordinator-side Remote Engram fill route selection, SparkNest host-arena push driver,
-//! and M2c coordinator `RDMA_WRITE` fallback orchestration (Decision #163).
+//! Coordinator-side Remote Engram load route selection and single-pass contiguous SparkNest
+//! host-arena push driver (Decision #163, Item #570).
 //!
-//! - Pushable SparkNest checkpoints (`select_engram_fill_route == SparkNestPush`): builds
-//!   the checked host-arena push plan (`build_engram_host_push_plan`) and drives all passes
-//!   sequentially across Spark ranks (`Interleaved` for pre-interleaved checkpoints; `Weights`
-//!   then `Scales` for OG non-strided FP8/NVFP4 checkpoints). Fails closed on any pass abort
-//!   so partial arenas are never published.
-//! - Non-pushable checkpoints (local disk / HF / non-SparkNest): seamlessly retains M2c's
-//!   `fill_spark_engram` coordinator one-sided `RDMA_WRITE` route.
+//! - Pushable SparkNest checkpoints (`select_engram_load_route == SparkNestPush`): builds the
+//!   single-pass contiguous host-arena push plan (`build_engram_host_push_plan`) and drives it
+//!   across Spark ranks (`Interleaved` directly for pre-interleaved checkpoints; `PairedBlocks`
+//!   contiguous `[W_block | S_block]` blocks followed by multi-core in-place interleave on each
+//!   Spark for non-strided FP8/NVFP4 checkpoints). Fails closed on any abort so partial arenas are
+//!   never published.
+//! - Non-pushable checkpoints (local disk / NFS / non-SparkNest): selects `SparkLocalMount`, where
+//!   each Spark opens its required Engram shards directly at its snapshot path and reads/interleaves
+//!   its own columns in parallel with zero coordinator data-plane involvement.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use cuteafd_core::push_outcome::Outcome;
 use cuteafd_core::remote_arena::EngramColumnMap;
 use cuteafd_loader::push_load::builder::{
-    EngramFillRoute, EngramHostPushPlan, EngramLayerSource, EngramPushPass, EngramPushPassKind,
-    build_engram_host_push_plan, select_engram_fill_route,
+    EngramHostPushPlan, EngramLayerSource, EngramLoadRoute, EngramPushPassKind,
+    build_engram_host_push_plan, select_engram_load_route,
 };
 #[cfg(test)]
-use cuteafd_loader::push_load::builder::select_engram_fill_route_with;
+use cuteafd_loader::push_load::builder::select_engram_load_route_with;
 use cuteafd_loader::push_load::{PushClient, PushGroup, proto::RankSpec};
-use cuteafd_loader::{EngramEncoding, EngramTable, OfficialV41Catalog};
-use cuteafd_transport::remote_arena::{
-    EngramFillReport, RegisteredHostBuffer, RemoteArenaBackend, SparkRankFillTarget,
-    fill_spark_engram,
-};
+use cuteafd_loader::{EngramEncoding, OfficialV41Catalog};
 use cuteafd_transport::worker_selection::push::Offer;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
-use std::time::Duration;
 
-/// Coordinator plan for filling Spark-resident Remote Engram arenas across `world` ranks.
+/// Coordinator plan for loading Spark-resident Remote Engram arenas across `world` ranks.
 #[derive(Debug)]
-pub(crate) struct EngramFillCoordinatorPlan {
-    pub route: EngramFillRoute,
+pub(crate) struct EngramLoadCoordinatorPlan {
+    pub route: EngramLoadRoute,
     pub column_map: EngramColumnMap,
     pub push_plan: Option<EngramHostPushPlan>,
 }
 
-impl EngramFillCoordinatorPlan {
-    /// Plans Remote Engram fill for a V4.1 checkpoint across `world` Spark ranks using live
+impl EngramLoadCoordinatorPlan {
+    /// Plans Remote Engram loading for a V4.1 checkpoint across `world` Spark ranks using live
     /// SparkNest namespace and shard xattr discovery.
     pub(crate) fn for_v41(
         snapshot: &Path,
@@ -47,11 +44,11 @@ impl EngramFillCoordinatorPlan {
         world: usize,
     ) -> Result<Self> {
         let layers = EngramLayerSource::from_v41_catalog(catalog)
-            .context("extract V4.1 Engram layer sources for Spark fill")?;
+            .context("extract V4.1 Engram layer sources for Spark load")?;
         ensure!(!layers.is_empty(), "V4.1 checkpoint has zero Engram layers");
         let column_map = EngramColumnMap::for_v41(layers[0].encoding().row_bytes(), world)?;
-        let route = select_engram_fill_route(snapshot, &layers)
-            .context("select V4.1 Remote Engram fill route")?;
+        let route = select_engram_load_route(snapshot, &layers)
+            .context("select V4.1 Remote Engram load route")?;
         Self::from_route(route, column_map, &layers)
     }
 
@@ -64,27 +61,27 @@ impl EngramFillCoordinatorPlan {
         namespace: std::io::Result<(PathBuf, String)>,
         is_push_shard: impl FnMut(&Path) -> bool,
     ) -> Result<Self> {
-        let route = select_engram_fill_route_with(snapshot, layers, namespace, is_push_shard)
-            .context("select Remote Engram fill route")?;
+        let route = select_engram_load_route_with(snapshot, layers, namespace, is_push_shard)
+            .context("select Remote Engram load route")?;
         Self::from_route(route, column_map, layers)
     }
 
     fn from_route(
-        route: EngramFillRoute,
+        route: EngramLoadRoute,
         column_map: EngramColumnMap,
         layers: &[EngramLayerSource],
     ) -> Result<Self> {
         let push_plan = match &route {
-            EngramFillRoute::SparkNestPush { mount, .. } => Some(
+            EngramLoadRoute::SparkNestPush { mount, .. } => Some(
                 build_engram_host_push_plan(mount, &column_map, layers)
                     .context("build SparkNest Remote Engram host-arena push plan")?,
             ),
-            EngramFillRoute::CoordinatorRdmaWrite { reason } => {
+            EngramLoadRoute::SparkLocalMount { reason } => {
                 tracing::info!(
                     %reason,
                     ranks = column_map.num_ranks(),
                     row_bytes = column_map.row_bytes(),
-                    "Remote Engram selected coordinator RDMA_WRITE fill route"
+                    "Remote Engram selected Spark-local parallel mount read route"
                 );
                 None
             }
@@ -103,39 +100,29 @@ impl EngramFillCoordinatorPlan {
     pub(crate) fn push_plan(&self) -> Result<&EngramHostPushPlan> {
         self.push_plan
             .as_ref()
-            .context("Remote Engram fill plan selected coordinator RDMA_WRITE, not SparkNest push")
+            .context("Remote Engram load plan selected Spark-local mount read, not SparkNest push")
     }
 }
 
-/// Summary of a completed SparkNest host-arena push fill across all passes and Spark ranks.
+/// Summary of a completed single-pass SparkNest host-arena push across all Spark ranks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EngramHostPushReport {
     pub encoding: EngramEncoding,
     pub interleaved: bool,
-    pub passes_committed: Vec<EngramPushPassKind>,
+    pub pass_kind: EngramPushPassKind,
     pub total_bytes: u64,
     pub per_rank_bytes: Vec<u64>,
+    pub elapsed_ms: u64,
 }
 
-/// Unified outcome of [`execute_engram_fill`], distinguishing SparkNest host-push from M2c
-/// coordinator one-sided `RDMA_WRITE` fallback.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum EngramFillExecutionReport {
-    SparkNestPush(EngramHostPushReport),
-    CoordinatorRdmaWrite {
-        reason: String,
-        report: EngramFillReport,
-    },
-}
-
-/// Validates per-rank host-arena offers for one Engram push pass and opens the hub [`PushGroup`].
+/// Validates per-rank host-arena offers for the single Engram push pass and opens the hub [`PushGroup`].
 pub(crate) fn prepare_pass(
     client: &PushClient,
-    pass: &EngramPushPass,
-    expected_arena_bytes: u64,
+    plan: &EngramHostPushPlan,
     world: usize,
     offers: &[Offer],
 ) -> Result<PushGroup> {
+    let expected_arena_bytes = plan.per_rank_arena_bytes;
     ensure!(
         world > 0 && offers.len() == world,
         "Remote Engram host-push offer count {} differs from Spark world {world}",
@@ -164,28 +151,26 @@ pub(crate) fn prepare_pass(
         });
     }
     client
-        .create(specs, &pass.plan.plan)
-        .with_context(|| format!("create SparkNest push group for Remote Engram {:?} pass", pass.kind))
+        .create(specs, &plan.plan.plan)
+        .with_context(|| format!("create SparkNest push group for Remote Engram {:?} pass", plan.kind))
 }
 
-/// Settled outcome of driving SparkNest host-arena push passes across all Spark ranks.
+/// Settled outcome of driving the single SparkNest host-arena push pass across all Spark ranks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EngramHostPushOutcome {
-    /// Every pass committed across all ranks.
+    /// Pass committed across all ranks.
     Committed(EngramHostPushReport),
-    /// A pass declined or aborted cleanly across the whole push group (workers dropped/unmapped
+    /// Pass declined or aborted cleanly across the whole push group (workers dropped/unmapped
     /// their host arenas and stay alive to acknowledge `ModelAdmissionResponse::Declined`).
     Declined {
-        pass_index: usize,
-        total_passes: usize,
         kind: EngramPushPassKind,
         group: Option<u64>,
         reason: String,
     },
 }
 
-/// Drives every SparkNest host-arena push pass in `plan` (`[Interleaved]` or `[Weights, Scales]`)
-/// sequentially across all `world` Spark ranks, settling cleanly on `Outcome::Fallback` without
+/// Drives the single contiguous SparkNest host-arena push pass in `plan` (`Interleaved` or
+/// `PairedBlocks`) across all `world` Spark ranks, settling cleanly on `Outcome::Fallback` without
 /// aborting the admission stream so every worker can send `ModelAdmissionResponse::Declined`.
 pub(crate) fn drive_spark_host_push_outcome(
     client: &PushClient,
@@ -196,86 +181,78 @@ pub(crate) fn drive_spark_host_push_outcome(
         &mut dyn FnMut(&[Offer]) -> Result<PushGroup>,
     ) -> Result<Outcome>,
 ) -> Result<EngramHostPushOutcome> {
-    ensure!(
-        !plan.passes.is_empty(),
-        "Remote Engram host-push plan has zero passes"
-    );
-    let mut passes_committed = Vec::with_capacity(plan.passes.len());
-    for (idx, pass) in plan.passes.iter().enumerate() {
-        let outcome = run_pass(pass.kind, &mut |offers| {
-            prepare_pass(client, pass, plan.per_rank_arena_bytes, world, offers)
-        })
+    let started = std::time::Instant::now();
+    let outcome = run_pass(plan.kind, &mut |offers| prepare_pass(client, plan, world, offers))
         .with_context(|| {
             format!(
-                "Remote Engram host-push pass {}/{} ({:?}) transport error",
-                idx + 1,
-                plan.passes.len(),
-                pass.kind
+                "Remote Engram host-push ({:?}) transport error",
+                plan.kind
             )
         })?;
-        match outcome {
-            Outcome::Committed { group, ranks } => {
-                ensure!(
-                    ranks == world,
-                    "Remote Engram host-push {:?} pass committed {ranks} ranks, expected {world}",
-                    pass.kind
-                );
-                tracing::info!(
-                    group,
-                    pass = idx + 1,
-                    total_passes = plan.passes.len(),
-                    kind = ?pass.kind,
-                    ranks,
-                    "Remote Engram SparkNest host-arena push pass committed"
-                );
-                passes_committed.push(pass.kind);
-            }
-            Outcome::Fallback { group, failures } => {
-                let summary = failures
-                    .iter()
-                    .map(|(rank, reason)| match rank {
-                        Some(r) => format!("rank {r}: {reason}"),
-                        None => reason.clone(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                let reason = format!(
-                    "Remote Engram SparkNest host-push pass {}/{} ({:?}, group={group:?}) declined/aborted; refusing partial publication: {summary}",
-                    idx + 1,
-                    plan.passes.len(),
-                    pass.kind
-                );
-                tracing::warn!(
-                    group,
-                    pass = idx + 1,
-                    total_passes = plan.passes.len(),
-                    kind = ?pass.kind,
-                    %summary,
-                    "Remote Engram SparkNest host-arena push group settled as declined"
-                );
-                return Ok(EngramHostPushOutcome::Declined {
-                    pass_index: idx + 1,
-                    total_passes: plan.passes.len(),
-                    kind: pass.kind,
-                    group,
-                    reason,
-                });
-            }
+    let elapsed = started.elapsed();
+    let total_bytes = plan.total_bytes();
+    let aggregate_gbps = if elapsed.as_secs_f64() > 0.0 {
+        total_bytes as f64 / elapsed.as_secs_f64() / 1e9
+    } else {
+        0.0
+    };
+    match outcome {
+        Outcome::Committed { group, ranks } => {
+            ensure!(
+                ranks == world,
+                "Remote Engram host-push {:?} pass committed {ranks} ranks, expected {world}",
+                plan.kind
+            );
+            let per_rank_bytes = (0..world).map(|r| plan.rank_total_bytes(r)).collect();
+            tracing::info!(
+                group,
+                kind = ?plan.kind,
+                ranks,
+                total_bytes,
+                elapsed_ms = elapsed.as_millis() as u64,
+                aggregate_gbps = format_args!("{aggregate_gbps:.2}"),
+                "Remote Engram SparkNest host-arena push committed"
+            );
+            Ok(EngramHostPushOutcome::Committed(EngramHostPushReport {
+                encoding: plan.encoding,
+                interleaved: plan.interleaved,
+                pass_kind: plan.kind,
+                total_bytes,
+                per_rank_bytes,
+                elapsed_ms: elapsed.as_millis() as u64,
+            }))
+        }
+        Outcome::Fallback { group, failures } => {
+            let summary = failures
+                .iter()
+                .map(|(rank, reason)| match rank {
+                    Some(r) => format!("rank {r}: {reason}"),
+                    None => reason.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            let reason = format!(
+                "Remote Engram SparkNest host-push ({:?}, group={group:?}) declined/aborted; refusing partial publication: {summary}",
+                plan.kind
+            );
+            tracing::warn!(
+                group,
+                kind = ?plan.kind,
+                %summary,
+                "Remote Engram SparkNest host-arena push group settled as declined"
+            );
+            Ok(EngramHostPushOutcome::Declined {
+                kind: plan.kind,
+                group,
+                reason,
+            })
         }
     }
-    let per_rank_bytes = (0..world).map(|r| plan.rank_total_bytes(r)).collect();
-    Ok(EngramHostPushOutcome::Committed(EngramHostPushReport {
-        encoding: plan.encoding,
-        interleaved: plan.interleaved,
-        passes_committed,
-        total_bytes: plan.total_bytes(),
-        per_rank_bytes,
-    }))
 }
 
-/// Drives every SparkNest host-arena push pass in `plan` (`[Interleaved]` or `[Weights, Scales]`)
-/// sequentially across all `world` Spark ranks, failing closed immediately if any pass declines
-/// or aborts so partial arenas are never published.
+/// Drives the single SparkNest host-arena push pass in `plan`, failing closed immediately if it
+/// declines or aborts so partial arenas are never published.
+#[cfg(test)]
 pub(crate) fn drive_spark_host_push(
     client: &PushClient,
     plan: &EngramHostPushPlan,
@@ -287,64 +264,7 @@ pub(crate) fn drive_spark_host_push(
 ) -> Result<EngramHostPushReport> {
     match drive_spark_host_push_outcome(client, plan, world, run_pass)? {
         EngramHostPushOutcome::Committed(report) => Ok(report),
-        EngramHostPushOutcome::Declined { reason, .. } => bail!("{reason}"),
-    }
-}
-
-/// Production Remote Engram fill dispatcher:
-/// - Executes SparkNest host-arena push (`drive_spark_host_push`) when `plan` selected
-///   `EngramFillRoute::SparkNestPush`, publishing only after every pass commits.
-/// - Retains M2c's coordinator one-sided `RDMA_WRITE` fill (`fill_spark_engram`) when `plan`
-///   selected `EngramFillRoute::CoordinatorRdmaWrite` (non-SparkNest / local disk / HF snapshots).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_engram_fill<B: RemoteArenaBackend>(
-    plan: &EngramFillCoordinatorPlan,
-    push_client: &PushClient,
-    run_push_pass: impl FnMut(
-        EngramPushPassKind,
-        &mut dyn FnMut(&[Offer]) -> Result<PushGroup>,
-    ) -> Result<Outcome>,
-    tables: &[&EngramTable],
-    rdma_targets: &mut [SparkRankFillTarget<'_, B>],
-    rdma_staging: Option<&mut RegisteredHostBuffer>,
-    rdma_timeout: Duration,
-) -> Result<EngramFillExecutionReport> {
-    match &plan.route {
-        EngramFillRoute::SparkNestPush { .. } => {
-            let push_plan = plan.push_plan()?;
-            let report = drive_spark_host_push(
-                push_client,
-                push_plan,
-                plan.column_map.num_ranks(),
-                run_push_pass,
-            )?;
-            Ok(EngramFillExecutionReport::SparkNestPush(report))
-        }
-        EngramFillRoute::CoordinatorRdmaWrite { reason } => {
-            let rdma_staging = rdma_staging.with_context(|| {
-                format!(
-                    "Remote Engram selected coordinator RDMA_WRITE fallback ({reason}), but no registered host staging buffer is attached"
-                )
-            })?;
-            ensure!(
-                rdma_targets.len() == plan.column_map.num_ranks(),
-                "Remote Engram selected coordinator RDMA_WRITE fallback ({reason}), but only {} of {} ENGRAM_FILL RDMA rank targets are attached",
-                rdma_targets.len(),
-                plan.column_map.num_ranks()
-            );
-            let report = fill_spark_engram(
-                tables,
-                &plan.column_map,
-                rdma_targets,
-                rdma_staging,
-                rdma_timeout,
-            )
-            .context("Remote Engram coordinator RDMA_WRITE fallback fill failed")?;
-            Ok(EngramFillExecutionReport::CoordinatorRdmaWrite {
-                reason: reason.clone(),
-                report,
-            })
-        }
+        EngramHostPushOutcome::Declined { reason, .. } => anyhow::bail!("{reason}"),
     }
 }
 
@@ -352,33 +272,26 @@ pub(crate) fn execute_engram_fill<B: RemoteArenaBackend>(
 mod tests {
     use super::*;
     use crate::shared::experts::service::push::{
-        PublishedRemoteEngramArena, RemoteEngramPushOutcome,
+        PublishedRemoteEngramArena, RemoteEngramPushOutcome, load_remote_engram_local_mount_with,
         receive_remote_engram_host_arena_passes,
     };
     use crate::shared::memory::push_host_arena::HostArenaBacking;
+    use anyhow::bail;
     use cuteafd_core::DType;
-    use cuteafd_core::remote_arena::{ENGRAM_FP8_ROW_BYTES, REMOTE_ARENA_THP_BYTES};
+    use cuteafd_core::remote_arena::ENGRAM_FP8_ROW_BYTES;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_ffi::remote_arena::{
-        CUTEAFD_REMOTE_ARENA_OP_WRITE, CUTEAFD_REMOTE_ARENA_WC_SUCCESS, CuteafdRemoteArenaOp,
-        CuteafdRemoteArenaWc, RemoteArenaAccess, RemoteArenaOpcode,
-    };
     use cuteafd_loader::push_load::{
         Listener,
         proto::{Event, Request},
         slot,
     };
-    use cuteafd_loader::{MappedTable, RowFormat};
-    use cuteafd_transport::remote_arena::{
-        ArenaRegistrar, BackendPostError, EngineConfig, RegisteredMr, RemoteArenaEngine,
-        RemoteArenaError,
-    };
+    use cuteafd_loader::{EngramTable, MappedTable, RowFormat};
     use cuteafd_transport::worker_selection::push::coordinate_outcome;
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::HashMap;
     use std::fs::File;
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::fs::FileExt;
-    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     fn control_pair() -> Result<(TcpStream, TcpStream)> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -530,119 +443,6 @@ mod tests {
         }))
     }
 
-    struct InMemRegistrar {
-        next_region: Mutex<u32>,
-        regions: Mutex<HashMap<u32, (usize, usize)>>,
-    }
-    impl InMemRegistrar {
-        fn new() -> Self {
-            Self {
-                next_region: Mutex::new(1),
-                regions: Mutex::new(HashMap::new()),
-            }
-        }
-    }
-    impl ArenaRegistrar for InMemRegistrar {
-        unsafe fn register_host(
-            &self,
-            ptr: *mut std::ffi::c_void,
-            bytes: usize,
-            access: RemoteArenaAccess,
-            _iova_zero: bool,
-        ) -> std::result::Result<RegisteredMr, RemoteArenaError> {
-            let mut next = self.next_region.lock().unwrap();
-            let id = *next;
-            *next += 1;
-            self.regions.lock().unwrap().insert(id, (ptr as usize, bytes));
-            Ok(RegisteredMr {
-                region: id,
-                lkey: id * 10 + 1,
-                rkey: id * 10 + 2,
-                access,
-            })
-        }
-        fn deregister(&self, region: u32) -> std::result::Result<(), RemoteArenaError> {
-            self.regions.lock().unwrap().remove(&region);
-            Ok(())
-        }
-    }
-
-    struct InMemWriteBackend {
-        registrar: Arc<InMemRegistrar>,
-        arena: Arc<Mutex<Vec<u8>>>,
-        cq: VecDeque<CuteafdRemoteArenaWc>,
-    }
-    impl RemoteArenaBackend for InMemWriteBackend {
-        fn num_qps(&self) -> usize {
-            1
-        }
-        fn qp_nums(&self) -> Vec<u32> {
-            vec![1]
-        }
-        fn window_per_qp(&self) -> usize {
-            64
-        }
-        fn max_msg_sz(&self) -> u32 {
-            REMOTE_ARENA_THP_BYTES as u32
-        }
-        fn post(
-            &mut self,
-            qp_idx: usize,
-            opcode: RemoteArenaOpcode,
-            ops: &[CuteafdRemoteArenaOp],
-        ) -> std::result::Result<u32, BackendPostError> {
-            assert_eq!(qp_idx, 0);
-            assert_eq!(opcode, RemoteArenaOpcode::Write);
-            let regions = self.registrar.regions.lock().unwrap();
-            let mut arena = self.arena.lock().unwrap();
-            for (i, op) in ops.iter().enumerate() {
-                let &(base, len) = regions.get(&op.local_region).expect("registered staging");
-                let local_off = op.local_offset as usize;
-                let n = op.bytes as usize;
-                assert!(local_off + n <= len);
-                // SAFETY: staging buffer stays live for the duration of `fill_spark_engram`.
-                let src = unsafe { std::slice::from_raw_parts((base + local_off) as *const u8, n) };
-                let dst_off = op.remote_offset as usize;
-                arena[dst_off..dst_off + n].copy_from_slice(src);
-                if i + 1 == ops.len() {
-                    self.cq.push_back(CuteafdRemoteArenaWc {
-                        wr_id: op.wr_id,
-                        status: CUTEAFD_REMOTE_ARENA_WC_SUCCESS,
-                        opcode: CUTEAFD_REMOTE_ARENA_OP_WRITE,
-                        qp_num: 1,
-                        vendor_err: 0,
-                    });
-                }
-            }
-            Ok(ops.len() as u32)
-        }
-        fn poll(
-            &mut self,
-            out: &mut [CuteafdRemoteArenaWc],
-        ) -> std::result::Result<usize, RemoteArenaError> {
-            let mut n = 0;
-            while n < out.len() {
-                if let Some(wc) = self.cq.pop_front() {
-                    out[n] = wc;
-                    n += 1;
-                } else {
-                    break;
-                }
-            }
-            Ok(n)
-        }
-        fn drain_qp(
-            &mut self,
-            _qp_idx: usize,
-            _drain_wr_id: u64,
-        ) -> std::result::Result<(), RemoteArenaError> {
-            Ok(())
-        }
-        fn destroy_set(&mut self) -> std::result::Result<(), RemoteArenaError> {
-            Ok(())
-        }
-    }
-
     fn build_synthetic_tables(
         dir: &Path,
         layer_cols: &[&[u64]],
@@ -701,15 +501,15 @@ mod tests {
     }
 
     #[test]
-    fn production_engram_fill_switches_between_sparknest_push_and_rdma_write_and_fails_closed_on_pass2() -> Result<()> {
+    fn production_engram_load_handles_sparknest_bulk_push_local_mount_and_fail_closed() -> Result<()> {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let dir = tempfile::tempdir()?;
         let slot_bytes = 4096usize;
         let slots = 4usize;
 
-        // 1. Pushable OG paired FP8 & NVFP4 (two passes: Weights -> Scales) AND pre-interleaved
-        //    FP8 (one contiguous pass + empty-selection rank 2 with 0 assigned bytes).
+        // 1. Pushable OG paired FP8 & NVFP4 (SINGLE contiguous PairedBlocks pass + parallel
+        //    in-place interleave!) AND pre-interleaved FP8 (single contiguous pass + empty rank 2).
         for (case, encoding, interleaved, layer_cols, num_ranks) in [
             (
                 "paired_fp8",
@@ -742,7 +542,7 @@ mod tests {
                 encoding.row_bytes(),
                 num_ranks,
             )?;
-            let plan = EngramFillCoordinatorPlan::with_route_probe(
+            let plan = EngramLoadCoordinatorPlan::with_route_probe(
                 &sub,
                 map.clone(),
                 &sources,
@@ -750,14 +550,16 @@ mod tests {
                 |_| true,
             )?;
             assert!(plan.uses_sparknest_push(), "{case} must select SparkNest push");
-            let expected_passes = if interleaved { 1 } else { 2 };
-            assert_eq!(plan.push_plan()?.passes.len(), expected_passes);
+            assert!(
+                plan.push_plan()?.plan.plan.patterns.iter().all(|p| p.dims.is_empty()),
+                "{case} must emit 100% contiguous bulk patterns (zero per-row scatter)"
+            );
 
             let socket = format!(
                 "@cuteafd-engram-test-{}-{case}",
                 std::process::id()
             );
-            let hub = spawn_fake_hub(socket.clone(), sub.clone(), expected_passes, None)?;
+            let hub = spawn_fake_hub(socket.clone(), sub.clone(), 1, None)?;
 
             let mut coord_streams = Vec::with_capacity(num_ranks);
             let mut worker_streams = Vec::with_capacity(num_ranks);
@@ -807,21 +609,14 @@ mod tests {
                     .collect();
 
                 let coord_client = PushClient::at(socket.clone(), Duration::from_secs(5))?;
-                let table_refs: Vec<&EngramTable> = tables.iter().collect();
-                let exec = execute_engram_fill::<InMemWriteBackend>(
-                    &plan,
+                let report = drive_spark_host_push(
                     &coord_client,
+                    plan.push_plan()?,
+                    map.num_ranks(),
                     |_kind, prepare| coordinate_outcome(&mut coord_streams, prepare),
-                    &table_refs,
-                    &mut [],
-                    None,
-                    Duration::from_secs(5),
                 )?;
-                let EngramFillExecutionReport::SparkNestPush(report) = exec else {
-                    bail!("{case}: expected SparkNestPush execution report");
-                };
-                assert_eq!(report.passes_committed.len(), expected_passes);
                 assert_eq!(report.total_bytes, map.total_payload_bytes());
+                assert_eq!(report.interleaved, interleaved);
 
                 let mut out = Vec::with_capacity(num_ranks);
                 for w in workers {
@@ -831,7 +626,7 @@ mod tests {
             })?;
             hub.join().expect("hub panicked")?;
 
-            // Verify byte-for-byte parity against M2c's `pack_row_range` across every row!
+            // Verify byte-for-byte parity against `EngramTable::pack_row_range` across every row!
             for (layer, table) in tables.iter().enumerate() {
                 let rows = map.layer_rows(layer).unwrap();
                 let mut expected_rows = vec![0u8; rows as usize * encoding.row_bytes()];
@@ -853,17 +648,16 @@ mod tests {
             }
         }
 
-        // 2. Fail-closed paired pass 2 abort: Pass 1 (Weights) commits, Pass 2 (Scales) aborts
-        //    -> push group settles as Declined on coordinator AND EVERY worker drops its arena
-        //    and returns Declined (zero partial publication, zero worker kill)!
+        // 2. Fail-closed single-pass abort: rank 0 receives truncated delivery -> push group
+        //    settles as Declined on coordinator AND EVERY worker drops its arena cleanly!
         {
-            let sub = dir.path().join("pass2_abort");
+            let sub = dir.path().join("pass_abort");
             std::fs::create_dir_all(&sub)?;
             let cols: [&[u64]; 2] = [&[4, 5], &[3, 6]];
-            let (tables, sources) =
+            let (_tables, sources) =
                 build_synthetic_tables(&sub, &cols, EngramEncoding::Fp8, false)?;
             let map = EngramColumnMap::from_layer_columns(&cols, ENGRAM_FP8_ROW_BYTES, 2)?;
-            let plan = EngramFillCoordinatorPlan::with_route_probe(
+            let plan = EngramLoadCoordinatorPlan::with_route_probe(
                 &sub,
                 map.clone(),
                 &sources,
@@ -871,10 +665,10 @@ mod tests {
                 |_| true,
             )?;
             let socket = format!(
-                "@cuteafd-engram-test-{}-pass2-abort",
+                "@cuteafd-engram-test-{}-pass-abort",
                 std::process::id()
             );
-            let hub = spawn_fake_hub(socket.clone(), sub.clone(), 2, Some(1))?;
+            let hub = spawn_fake_hub(socket.clone(), sub.clone(), 1, Some(0))?;
             let mut coord_streams = Vec::new();
             let mut worker_streams = Vec::new();
             for _ in 0..2 {
@@ -918,19 +712,15 @@ mod tests {
                     .collect();
 
                 let coord_client = PushClient::at(socket.clone(), Duration::from_secs(5))?;
-                let table_refs: Vec<&EngramTable> = tables.iter().collect();
-                let err = execute_engram_fill::<InMemWriteBackend>(
-                    &plan,
+                let err = drive_spark_host_push(
                     &coord_client,
+                    plan.push_plan()?,
+                    2,
                     |_kind, prepare| coordinate_outcome(&mut coord_streams, prepare),
-                    &table_refs,
-                    &mut [],
-                    None,
-                    Duration::from_secs(5),
                 )
                 .unwrap_err();
                 assert!(
-                    format!("{err:#}").contains("Scales")
+                    format!("{err:#}").contains("PairedBlocks")
                         && format!("{err:#}").contains("refusing partial publication"),
                     "{err:#}"
                 );
@@ -938,7 +728,7 @@ mod tests {
                     let outcome = w.join().expect("worker panicked")?;
                     assert!(
                         matches!(outcome, RemoteEngramPushOutcome::Declined { .. }),
-                        "worker must settle cleanly as Declined (arena unmapped) when Scales pass aborts"
+                        "worker must settle cleanly as Declined (arena unmapped) when pass aborts"
                     );
                 }
                 Ok(())
@@ -946,87 +736,100 @@ mod tests {
             hub.join().expect("hub panicked")?;
         }
 
-        // 3. Non-pushable snapshot (outside SparkNest) retains M2c coordinator RDMA_WRITE fallback!
+        // 3. Non-SparkNest snapshot selects SparkLocalMount: each Spark reads & interleaves its
+        //    assigned columns directly in parallel (zero coordinator RDMA write, zero push), AND
+        //    missing shards fail closed naming the exact missing shard!
         {
-            let sub = dir.path().join("rdma_fallback");
-            std::fs::create_dir_all(&sub)?;
-            let cols: [&[u64]; 2] = [&[5, 4], &[6, 3]];
-            let (tables, sources) =
-                build_synthetic_tables(&sub, &cols, EngramEncoding::Fp8, false)?;
-            let map = EngramColumnMap::from_layer_columns(&cols, ENGRAM_FP8_ROW_BYTES, 2)?;
-            let plan = EngramFillCoordinatorPlan::with_route_probe(
-                &sub,
-                map.clone(),
-                &sources,
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "not a SparkNest namespace",
-                )),
-                |_| false,
-            )?;
-            assert!(!plan.uses_sparknest_push());
-            let registrar = Arc::new(InMemRegistrar::new());
-            let mut staging = RegisteredHostBuffer::allocate_and_register(
-                REMOTE_ARENA_THP_BYTES,
-                Arc::clone(&registrar),
-            )?;
-            let mut arenas = Vec::new();
-            let mut engines = Vec::new();
-            for _ in 0..2 {
-                let buf = Arc::new(Mutex::new(vec![0u8; map.per_rank_arena_bytes()]));
-                let backend = InMemWriteBackend {
-                    registrar: Arc::clone(&registrar),
-                    arena: Arc::clone(&buf),
-                    cq: VecDeque::new(),
-                };
-                let engine = RemoteArenaEngine::new(
-                    backend,
-                    EngineConfig {
-                        max_inflight_write_bytes: Some(REMOTE_ARENA_THP_BYTES * 4),
-                        ..EngineConfig::default()
-                    },
+            for (case, encoding, interleaved) in [
+                ("local_mount_fp8", EngramEncoding::Fp8, false),
+                ("local_mount_nvfp4", EngramEncoding::Nvfp4, false),
+                ("local_mount_strided", EngramEncoding::Fp8, true),
+            ] {
+                let sub = dir.path().join(case);
+                std::fs::create_dir_all(&sub)?;
+                let cols: [&[u64]; 2] = [&[5, 4, 7], &[6, 3, 5]];
+                let (tables, sources) =
+                    build_synthetic_tables(&sub, &cols, encoding, interleaved)?;
+                let map = EngramColumnMap::from_layer_columns(&cols, encoding.row_bytes(), 2)?;
+                let plan = EngramLoadCoordinatorPlan::with_route_probe(
+                    &sub,
+                    map.clone(),
+                    &sources,
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "not a SparkNest namespace",
+                    )),
+                    |_| false,
                 )?;
-                arenas.push(buf);
-                engines.push(engine);
-            }
-            let mut targets: Vec<SparkRankFillTarget<'_, InMemWriteBackend>> = engines
-                .iter_mut()
-                .map(|engine| SparkRankFillTarget {
-                    engine,
-                    fill_rkey: 0xBEEF,
-                })
-                .collect();
-            let table_refs: Vec<&EngramTable> = tables.iter().collect();
-            let unused_client = PushClient::default();
-            let exec = execute_engram_fill(
-                &plan,
-                &unused_client,
-                |_, _| panic!("non-pushable route must not invoke SparkNest push"),
-                &table_refs,
-                &mut targets,
-                Some(&mut staging),
-                Duration::from_secs(5),
-            )?;
-            let EngramFillExecutionReport::CoordinatorRdmaWrite { reason, report } = exec else {
-                bail!("expected CoordinatorRdmaWrite fallback");
-            };
-            assert!(reason.contains("not inside a SparkNest namespace"), "{reason}");
-            assert_eq!(report.total_bytes, map.total_payload_bytes());
-            for (layer, table) in tables.iter().enumerate() {
-                let rows = map.layer_rows(layer).unwrap();
-                let mut expected_rows = vec![0u8; rows as usize * ENGRAM_FP8_ROW_BYTES];
-                table.pack_row_range(0, rows as usize, &mut expected_rows, false)?;
-                for row in 0..rows {
-                    let loc = map.locate(layer, row)?;
-                    let off = loc.remote_offset as usize;
-                    let guard = arenas[loc.rank].lock().unwrap();
-                    assert_eq!(
-                        &guard[off..off + ENGRAM_FP8_ROW_BYTES],
-                        &expected_rows[row as usize * ENGRAM_FP8_ROW_BYTES
-                            ..(row as usize + 1) * ENGRAM_FP8_ROW_BYTES]
-                    );
+                assert!(!plan.uses_sparknest_push());
+                assert!(matches!(plan.route, EngramLoadRoute::SparkLocalMount { .. }));
+
+                let mut rank_arenas = Vec::with_capacity(2);
+                for rank in 0..2 {
+                    let outcome = load_remote_engram_local_mount_with(
+                        &map,
+                        &sources,
+                        rank,
+                        |bytes| Ok(HostArenaBacking::from_owned(vec![0xCCu8; bytes])),
+                        HostArenaBacking::into_vec,
+                        4,
+                    )?;
+                    let RemoteEngramPushOutcome::Accepted {
+                        arena,
+                        delivered_bytes,
+                        ..
+                    } = outcome
+                    else {
+                        bail!("{case} rank {rank} local-mount unexpectedly declined");
+                    };
+                    assert_eq!(delivered_bytes, map.rank_used_bytes(rank).unwrap());
+                    rank_arenas.push(arena);
+                }
+                for (layer, table) in tables.iter().enumerate() {
+                    let rows = map.layer_rows(layer).unwrap();
+                    let mut expected_rows = vec![0u8; rows as usize * encoding.row_bytes()];
+                    table.pack_row_range(0, rows as usize, &mut expected_rows, false)?;
+                    for row in 0..rows {
+                        let loc = map.locate(layer, row)?;
+                        let off = loc.remote_offset as usize;
+                        assert_eq!(
+                            &rank_arenas[loc.rank][off..off + encoding.row_bytes()],
+                            &expected_rows[row as usize * encoding.row_bytes()
+                                ..(row as usize + 1) * encoding.row_bytes()],
+                            "{case} layer {layer} row {row} mismatch"
+                        );
+                    }
                 }
             }
+
+            // Missing shard on SparkLocalMount fails closed naming the missing shard BEFORE alloc.
+            let sub_missing = dir.path().join("local_mount_missing");
+            std::fs::create_dir_all(&sub_missing)?;
+            let cols: [&[u64]; 1] = [&[4, 4]];
+            let (_tables, sources) =
+                build_synthetic_tables(&sub_missing, &cols, EngramEncoding::Fp8, false)?;
+            let map = EngramColumnMap::from_layer_columns(&cols, ENGRAM_FP8_ROW_BYTES, 2)?;
+            let missing_file = sub_missing.join("Fp8_l0_s.bin");
+            std::fs::remove_file(&missing_file)?;
+            let mut allocated = false;
+            let err = load_remote_engram_local_mount_with(
+                &map,
+                &sources,
+                0,
+                |bytes| {
+                    allocated = true;
+                    Ok(HostArenaBacking::from_owned(vec![0u8; bytes]))
+                },
+                HostArenaBacking::into_vec,
+                2,
+            )
+            .err()
+            .expect("missing Engram shard on SparkLocalMount must fail closed");
+            assert!(!allocated, "missing shard must fail closed before THP allocation");
+            assert!(
+                format!("{err:#}").contains("Fp8_l0_s.bin"),
+                "missing-shard error must name missing shard: {err:#}"
+            );
         }
         Ok(())
     }
@@ -1065,7 +868,7 @@ mod tests {
             let (_tables, sources) =
                 build_synthetic_tables(&sub, &cols, EngramEncoding::Fp8, true)?;
             let map = EngramColumnMap::from_layer_columns(&cols, ENGRAM_FP8_ROW_BYTES, 4)?;
-            let plan = EngramFillCoordinatorPlan::with_route_probe(
+            let plan = EngramLoadCoordinatorPlan::with_route_probe(
                 &sub,
                 map.clone(),
                 &sources,
@@ -1170,15 +973,15 @@ mod tests {
             );
         }
 
-        // --- Part 2: 2-pass non-strided pass-2 abort unmaps real ThpHostArenas on ALL ranks ---
+        // --- Part 2: single-pass PairedBlocks abort unmaps real ThpHostArenas on ALL ranks ---
         {
-            let sub = dir.path().join("pass2_abort_thp_unmap");
+            let sub = dir.path().join("pass_abort_thp_unmap");
             std::fs::create_dir_all(&sub)?;
             let cols: [&[u64]; 2] = [&[4, 5], &[3, 6]];
             let (_tables, sources) =
                 build_synthetic_tables(&sub, &cols, EngramEncoding::Fp8, false)?;
             let map = EngramColumnMap::from_layer_columns(&cols, ENGRAM_FP8_ROW_BYTES, 2)?;
-            let plan = EngramFillCoordinatorPlan::with_route_probe(
+            let plan = EngramLoadCoordinatorPlan::with_route_probe(
                 &sub,
                 map.clone(),
                 &sources,
@@ -1186,10 +989,10 @@ mod tests {
                 |_| true,
             )?;
             let socket = format!(
-                "@cuteafd-engram-test-{}-pass2-thp-unmap",
+                "@cuteafd-engram-test-{}-pass-thp-unmap",
                 std::process::id()
             );
-            let hub = spawn_fake_hub(socket.clone(), sub.clone(), 2, Some(1))?;
+            let hub = spawn_fake_hub(socket.clone(), sub.clone(), 1, Some(0))?;
             let mut coord_streams = Vec::new();
             let mut worker_streams = Vec::new();
             for _ in 0..2 {
@@ -1254,11 +1057,11 @@ mod tests {
                         matches!(
                             coord_outcome,
                             EngramHostPushOutcome::Declined {
-                                kind: EngramPushPassKind::Scales,
+                                kind: EngramPushPassKind::PairedBlocks { .. },
                                 ..
                             }
                         ),
-                        "expected pass-2 Scales group decline, got {coord_outcome:?}"
+                        "expected PairedBlocks group decline, got {coord_outcome:?}"
                     );
                     worker_results.into_iter().collect::<Result<Vec<_>>>()
                 })?;
@@ -1308,7 +1111,7 @@ mod tests {
             let (_tables, sources) =
                 build_synthetic_tables(&sub, &cols, EngramEncoding::Fp8, false)?;
             let map = EngramColumnMap::from_layer_columns(&cols, ENGRAM_FP8_ROW_BYTES, 2)?;
-            let plan = EngramFillCoordinatorPlan::with_route_probe(
+            let plan = EngramLoadCoordinatorPlan::with_route_probe(
                 &sub,
                 map.clone(),
                 &sources,
@@ -1319,7 +1122,7 @@ mod tests {
                 "@cuteafd-engram-test-{}-final-pass-thp-fail",
                 std::process::id()
             );
-            let hub = spawn_fake_hub(socket.clone(), sub.clone(), 2, None)?;
+            let hub = spawn_fake_hub(socket.clone(), sub.clone(), 1, None)?;
             let mut coord_streams = Vec::new();
             let mut worker_streams = Vec::new();
             for _ in 0..2 {
@@ -1387,7 +1190,7 @@ mod tests {
                         .collect();
                     match coord_result? {
                         EngramHostPushOutcome::Declined { kind, reason, .. } => {
-                            assert_eq!(kind, EngramPushPassKind::Scales);
+                            assert!(matches!(kind, EngramPushPassKind::PairedBlocks { .. }));
                             assert!(
                                 reason.contains("rank 1") && reason.contains("not a ThpHostArena"),
                                 "expected rank 1 final-pass into_thp error: {reason}"
@@ -1419,7 +1222,7 @@ mod tests {
             let (_tables, sources) =
                 build_synthetic_tables(&sub, &cols, EngramEncoding::Fp8, true)?;
             let map = EngramColumnMap::from_layer_columns(&cols, ENGRAM_FP8_ROW_BYTES, 2)?;
-            let plan = EngramFillCoordinatorPlan::with_route_probe(
+            let plan = EngramLoadCoordinatorPlan::with_route_probe(
                 &sub,
                 map.clone(),
                 &sources,
@@ -1438,7 +1241,7 @@ mod tests {
                 coord_streams.push(c);
                 worker_streams.push(w);
             }
-            let pass = &plan.push_plan()?.passes[0];
+            let pass_plan = &plan.push_plan()?.plan;
             let arena_bytes = map.per_rank_arena_bytes();
 
             std::thread::scope(|scope| -> Result<()> {
@@ -1448,7 +1251,7 @@ mod tests {
                     .map(|(rank, mut stream)| {
                         let lib = &library;
                         let socket = socket.clone();
-                        let expected = ExpectedCoverage::from_plan(&pass.plan, rank as u32).unwrap();
+                        let expected = ExpectedCoverage::from_plan(pass_plan, rank as u32).unwrap();
                         let rank_used = map.rank_used_bytes(rank).unwrap();
                         scope.spawn(move || -> Result<HostArenaPassOutcome<ThpHostArena>> {
                             let client = PushClient::at(socket, Duration::from_secs(5))?;

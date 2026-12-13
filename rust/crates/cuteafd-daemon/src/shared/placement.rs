@@ -30,9 +30,10 @@ pub(crate) struct SparkAdmission {
     push_manifest: Option<String>,
     /// Qwen4 MoE Spark ranks: the contiguous target layers each rank's arena holds.
     qwen4moe: Option<std::ops::Range<usize>>,
-    /// Optional Remote Engram fill plan (SparkNest host-push or M2c RDMA_WRITE fallback).
-    engram_fill: Option<super::memory::push_engram::EngramFillCoordinatorPlan>,
-    engram_pushed_map: Option<cuteafd_core::remote_arena::EngramColumnMap>,
+    /// Optional Remote Engram load plan (SparkNest bulk host-push or Spark-local parallel mount read).
+    engram_load: Option<super::memory::push_engram::EngramLoadCoordinatorPlan>,
+    engram_prepopulated_map: Option<cuteafd_core::remote_arena::EngramColumnMap>,
+    engram_is_local_mount: bool,
     view: cuteafd_loader::plan::checkpoint::CheckpointView,
 }
 
@@ -166,7 +167,7 @@ impl SparkAdmission {
         } else { None };
         let selection = if push_snapshot.is_some() { selection.with_push_weights() } else { selection };
         Ok(Self { selection, assignments, execution_owners: None, push_snapshot, push_manifest: manifest.map(str::to_owned),
-            qwen4moe: None, engram_fill: None, engram_pushed_map: None, view: view.clone() })
+            qwen4moe: None, engram_load: None, engram_prepopulated_map: None, engram_is_local_mount: false, view: view.clone() })
     }
 
     /// Qwen4 MoE ranks, from the model geometry alone (it has no expert catalog): each
@@ -203,7 +204,7 @@ impl SparkAdmission {
             == crate::shared::experts::rtx::push::PushPolicy::Required).then(|| view.snapshot().to_path_buf());
         let selection = if push_snapshot.is_some() { selection.with_push_weights() } else { selection };
         Ok(Self { selection, assignments, execution_owners: None, push_snapshot, push_manifest: None,
-            qwen4moe: layers, engram_fill: None, engram_pushed_map: None, view: view.clone() })
+            qwen4moe: layers, engram_load: None, engram_prepopulated_map: None, engram_is_local_mount: false, view: view.clone() })
     }
 
     fn selection(view: &cuteafd_loader::plan::checkpoint::CheckpointView, geometry: ExpertGeometry,
@@ -274,17 +275,18 @@ impl SparkAdmission {
         Ok(self)
     }
 
-    /// Attaches a Remote Engram fill plan to this Spark admission. When `plan` selected
-    /// SparkNest host-arena push, every Spark worker receives the paired/interleaved host-arena
-    /// passes during admission before acknowledging; otherwise M2c's coordinator `RDMA_WRITE`
-    /// fallback plan is returned from [`PendingSparkAdmission::wait_with_engram_plan`].
+    /// Attaches a Remote Engram load plan to this Spark admission. When `plan` selected
+    /// `SparkNestPush`, every Spark worker receives the single contiguous host-arena push pass
+    /// during admission before acknowledging; when `plan` selected `SparkLocalMount`, every Spark
+    /// reads and interleaves its assigned Engram columns directly in parallel from its local/NFS
+    /// snapshot path before acknowledging.
     pub(crate) fn with_remote_engram(
         mut self,
-        plan: super::memory::push_engram::EngramFillCoordinatorPlan,
+        plan: super::memory::push_engram::EngramLoadCoordinatorPlan,
     ) -> Result<Self> {
         ensure!(
             plan.column_map.num_ranks() == self.assignments.len(),
-            "Remote Engram fill rank count {} differs from admitted Spark world {}",
+            "Remote Engram load rank count {} differs from admitted Spark world {}",
             plan.column_map.num_ranks(),
             self.assignments.len()
         );
@@ -294,7 +296,8 @@ impl SparkAdmission {
             row_bytes,
             push_host_arena: plan.uses_sparknest_push(),
         })?;
-        self.engram_fill = Some(plan);
+        self.engram_is_local_mount = !plan.uses_sparknest_push();
+        self.engram_load = Some(plan);
         Ok(self)
     }
 
@@ -347,17 +350,17 @@ impl SparkAdmission {
             .with_context(|| format!("Spark worker admission start failed (timeout {} s)", timeout.as_secs()))?;
         ensure!(coordinator.is_none() || self.qwen4moe.is_none(),
             "Qwen4 MoE coordinator sets push in their own group");
-        let engram_push_plan = if self
-            .engram_fill
-            .as_ref()
-            .is_some_and(|plan| plan.uses_sparknest_push())
-        {
-            let plan = self.engram_fill.take().expect("checked is_some");
-            self.engram_pushed_map = Some(plan.column_map.clone());
-            Some(plan)
+        let engram_push_plan = if let Some(plan) = self.engram_load.take() {
+            self.engram_prepopulated_map = Some(plan.column_map.clone());
+            if plan.uses_sparknest_push() {
+                Some(plan)
+            } else {
+                None
+            }
         } else {
             None
         };
+        let engram_requested = self.engram_prepopulated_map.is_some();
         let pending = if self.push_snapshot.is_some() || engram_push_plan.is_some() {
             let snapshot = self.push_snapshot.clone();
             let qwen4moe = self.qwen4moe.clone();
@@ -424,7 +427,7 @@ impl SparkAdmission {
                         )
                     });
                 }
-                finish_plain_admission_wait(pending, false)
+                finish_plain_admission_wait(pending, engram_requested)
             })) })
         } else {
             // Callers add coordinator ranks only when this admission pushes.
@@ -519,9 +522,10 @@ fn finish_engram_push_and_wait(
             tracing::info!(
                 encoding = ?report.encoding,
                 interleaved = report.interleaved,
-                passes = ?report.passes_committed,
+                pass_kind = ?report.pass_kind,
                 total_bytes = report.total_bytes,
                 per_rank_bytes = ?report.per_rank_bytes,
+                elapsed_ms = report.elapsed_ms,
                 "Remote Engram SparkNest host-arena push committed across all Spark ranks"
             );
             None
@@ -594,35 +598,34 @@ pub(crate) struct PendingSparkAdmission {
 pub(crate) enum CompletedEngramAdmission {
     /// Remote Engram was not active for this Spark admission.
     Inactive,
-    /// SparkNest host-arena push already delivered and verified every Engram column on all Sparks;
-    /// coordinator attaches directly as `REMOTE_READ`-only `ENGRAM_SERVING` (zero fill MR).
-    SparkNestPushed {
+    /// Every Spark rank prepopulated and verified its Engram THP arena (either via single-pass
+    /// contiguous SparkNest push or Spark-local parallel mount read); coordinator attaches
+    /// directly as `REMOTE_READ`-only `ENGRAM_SERVING`.
+    SparkPrepopulated {
         column_map: cuteafd_core::remote_arena::EngramColumnMap,
     },
-    /// Every Spark rank settled the SparkNest push group as declined and unmapped its host arena
-    /// prior to `ModelAdmissionResponse` ack (`0` bytes retained on Sparks, workers still alive).
+    /// Remote Engram declined cleanly and every Spark rank has `0` Engram THP bytes retained
+    /// (workers remain alive so `ENGRAM_PLACEMENT=auto` can fall back cleanly to local Engram).
     Declined {
         reason: String,
-    },
-    /// Non-pushable snapshot: coordinator must attach `ENGRAM_FILL`, stream `fill_spark_engram`,
-    /// then execute `EngramFillComplete` -> `ENGRAM_SERVING`.
-    CoordinatorRdmaWrite {
-        plan: super::memory::push_engram::EngramFillCoordinatorPlan,
     },
 }
 
 /// Reconciles per-rank `ModelAdmissionResponse.remote_engram` outcomes against the coordinator's
-/// push-group result.
+/// load route and push-group result.
 ///
-/// - All `Accepted` (and no coordinator push decline) -> `SparkNestPushed`.
-/// - All `Declined` (zero `Accepted`) -> `Declined { reason }`.
-/// - Mixed outcome (any rank `Accepted` while another rank `Declined`/`NotRequested` or the
-///   coordinator recorded a push decline): sends `RemoteArenaRelease { owner: Engram,
-///   discard_prepopulated: true }` via `discard_accepted_ranks` to EVERY `Accepted` rank BEFORE
-///   failing closed (Review `#1714 (1)`).
-pub(crate) fn reconcile_engram_push_outcomes(
+/// - All `Accepted` (and no coordinator push decline) -> `SparkPrepopulated`.
+/// - All `Declined` (zero `Accepted`, zero `NotRequested`) -> `Declined { reason }`.
+/// - Mixed `Accepted` + `Declined` on `SparkLocalMount` (`is_local_mount == true`, zero
+///   `NotRequested`, no coordinator push decline): sends `RemoteArenaRelease { owner: Engram,
+///   discard_prepopulated: true }` via `discard_accepted_ranks` to every `Accepted` rank; once
+///   all confirm unmap, settles cleanly as `Declined { reason }` (`0` bytes left on Sparks).
+/// - Mixed outcome on `SparkNestPush` (or any `NotRequested` / push-decline inconsistency):
+///   discards all `Accepted` ranks via `discard_accepted_ranks` BEFORE failing closed (Review `#1714 (1)`).
+pub(crate) fn reconcile_engram_admission_outcomes(
     reports: &[ModelAdmissionResponse],
     column_map: cuteafd_core::remote_arena::EngramColumnMap,
+    is_local_mount: bool,
     push_declined_reason: Option<String>,
     discard_accepted_ranks: impl FnOnce(&[usize], &str) -> Result<()>,
 ) -> Result<CompletedEngramAdmission> {
@@ -643,7 +646,7 @@ pub(crate) fn reconcile_engram_push_outcomes(
     }
 
     if accepted_ranks.len() == reports.len() && push_declined_reason.is_none() {
-        return Ok(CompletedEngramAdmission::SparkNestPushed { column_map });
+        return Ok(CompletedEngramAdmission::SparkPrepopulated { column_map });
     }
     if accepted_ranks.is_empty()
         && not_requested_ranks.is_empty()
@@ -656,6 +659,29 @@ pub(crate) fn reconcile_engram_push_outcomes(
                 .collect::<Vec<_>>()
                 .join("; ")
         });
+        return Ok(CompletedEngramAdmission::Declined { reason });
+    }
+
+    // On SparkLocalMount, ranks allocate THP arenas independently without a SparkNest pre-offer
+    // barrier: if some ranks succeeded while one or more declined THP/headroom (and zero reported
+    // `NotRequested`), discard all accepted ranks' prepopulated arenas and settle cleanly as
+    // `Declined` once every accepted rank confirms unmap.
+    if is_local_mount
+        && not_requested_ranks.is_empty()
+        && push_declined_reason.is_none()
+        && !declined.is_empty()
+        && !accepted_ranks.is_empty()
+    {
+        let reason = declined
+            .iter()
+            .map(|(rank, cause)| format!("rank {rank}: {cause}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        if let Err(release_err) = discard_accepted_ranks(&accepted_ranks, &reason) {
+            anyhow::bail!(
+                "SparkLocalMount Remote Engram declined ({reason}); discard_prepopulated release on accepted ranks {accepted_ranks:?} failed: {release_err:#}"
+            );
+        }
         return Ok(CompletedEngramAdmission::Declined { reason });
     }
 
@@ -865,8 +891,8 @@ impl PendingSparkAdmission {
     }
 
     /// Waits for Spark admission reconciliation and reports whether Remote Engram was inactive,
-    /// already host-pushed via SparkNest, cleanly declined across all ranks, or deferred to
-    /// coordinator `RDMA_WRITE` fill.
+    /// prepopulated across all Sparks (SparkNest push or Spark-local mount read), or cleanly
+    /// declined across all ranks with zero retained Spark Engram bytes.
     pub(crate) fn wait_with_engram_admission(self) -> Result<CompletedEngramAdmission> {
         let Self {
             mut plan,
@@ -874,12 +900,12 @@ impl PendingSparkAdmission {
             pending,
             timeout,
         } = self;
-        let engram_push_requested = plan.engram_pushed_map.is_some();
+        let engram_requested = plan.engram_prepopulated_map.is_some();
         let wait_result = match pending {
             AdmissionWait::Mount(pending) => {
-                finish_plain_admission_wait(pending, engram_push_requested)
+                finish_plain_admission_wait(pending, engram_requested)
             }
-            AdmissionWait::Push(driver) => driver.wait(engram_push_requested),
+            AdmissionWait::Push(driver) => driver.wait(engram_requested),
         };
         let (reports, push_declined_reason) = match wait_result {
             PushDriverWaitResult::Completed {
@@ -939,34 +965,12 @@ impl PendingSparkAdmission {
                 remote_engram = ?report.remote_engram,
                 slices = ?report.slices, "Spark checkpoint assignment reconciled before transport connection");
         }
-        if let Some(engram_plan) = plan.engram_fill.take() {
-            if !reports.iter().all(|r| {
-                r.remote_engram == cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested
-            }) {
-                let err = anyhow::anyhow!(
-                    "CoordinatorRdmaWrite Spark admission received unexpected SparkNest push outcome"
-                );
-                let accepted = accepted_candidates_from_reports(&reports);
-                if !accepted.is_empty() {
-                    if let Err(release_err) = discard_accepted_engram_ranks(
-                        &peers,
-                        &plan.selection,
-                        &accepted,
-                        &format!("{err:#}"),
-                    ) {
-                        return Err(err.context(format!(
-                            "discard_prepopulated release on unexpected accepted Engram ranks also failed: {release_err:#}"
-                        )));
-                    }
-                }
-                return Err(err);
-            }
-            Ok(CompletedEngramAdmission::CoordinatorRdmaWrite { plan: engram_plan })
-        } else if let Some(column_map) = plan.engram_pushed_map.take() {
+        if let Some(column_map) = plan.engram_prepopulated_map.take() {
             let selection = &plan.selection;
-            reconcile_engram_push_outcomes(
+            reconcile_engram_admission_outcomes(
                 &reports,
                 column_map,
+                plan.engram_is_local_mount,
                 push_declined_reason,
                 |accepted_ranks, reason| {
                     let candidates: Vec<EngramCleanupCandidate> = accepted_ranks
@@ -1921,9 +1925,10 @@ mod tests {
         all_declined[1].remote_engram = RemoteEngramAdmissionOutcome::Declined {
             reason: "THP OOM on rank 1".into(),
         };
-        let settled = reconcile_engram_push_outcomes(
+        let settled = reconcile_engram_admission_outcomes(
             &all_declined,
             col_map.clone(),
+            false,
             Some("rank 1: no push offer: THP OOM".into()),
             |_, _| panic!("all-declined settlement must not send post-ack discard release"),
         )?;
@@ -1979,9 +1984,10 @@ mod tests {
             reason: "post-pass anomaly".into(),
         };
         let mut discarded_ranks = Vec::new();
-        let err = reconcile_engram_push_outcomes(
+        let err = reconcile_engram_admission_outcomes(
             &mixed,
-            col_map,
+            col_map.clone(),
+            false,
             None,
             |accepted_ranks, reason| {
                 discarded_ranks.extend_from_slice(accepted_ranks);
@@ -2000,7 +2006,7 @@ mod tests {
             },
         )
         .err()
-        .expect("mixed Remote Engram admission outcome must fail closed");
+        .expect("mixed SparkNestPush Remote Engram admission outcome must fail closed");
         let msg = format!("{err:#}");
         assert!(msg.contains("mixed Spark Remote Engram push admission outcomes"), "{msg}");
         assert_eq!(discarded_ranks, vec![0]);
@@ -2015,6 +2021,55 @@ mod tests {
         );
         drop(s0);
         drop(s1);
+
+        // 3. Mixed outcome on SparkLocalMount (rank 0 Accepted, rank 1 THP Declined):
+        //    discards rank 0's prepopulated THP arena cleanly AND settles to `Declined` (so
+        //    `ENGRAM_PLACEMENT=auto` falls back cleanly with 0 B leaked on Sparks).
+        let prepop0_local = ThpHostArena::allocate_with_system(
+            RemoteArenaOwner::Engram.tag(),
+            rank_bytes,
+            &SyntheticThpSystem,
+        )?;
+        let thp_local_before = unregistered_thp_bytes();
+        let l0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            0,
+            7150,
+            fabric.responder_driver(0, false),
+            Some(prepop0_local),
+        )));
+        let local_peer0 = SparkControlPeer {
+            rank: 0,
+            addr: l0.addr,
+            worker_session_id: 7150,
+        };
+        let mut local_discarded = Vec::new();
+        let settled_local = reconcile_engram_admission_outcomes(
+            &mixed,
+            col_map,
+            true,
+            None,
+            |accepted_ranks, reason| {
+                local_discarded.extend_from_slice(accepted_ranks);
+                release_remote_arena_peers_with_deadline(
+                    &[local_peer0],
+                    RemoteArenaOwner::Engram,
+                    reason,
+                    true,
+                    Duration::from_secs(5),
+                )
+                .map_err(anyhow::Error::from)
+            },
+        )?;
+        match settled_local {
+            CompletedEngramAdmission::Declined { reason } => {
+                assert!(reason.contains("rank 1") && reason.contains("post-pass anomaly"), "{reason}");
+            }
+            _ => anyhow::bail!("expected SparkLocalMount mixed THP decline to settle to Declined"),
+        }
+        assert_eq!(local_discarded, vec![0]);
+        assert!(!l0.host.has_prepopulated_engram());
+        assert_eq!(unregistered_thp_bytes(), thp_local_before - rank_bytes as u64);
+        drop(l0);
         Ok(())
     }
 
@@ -2165,7 +2220,7 @@ mod tests {
                 row_bytes: ENGRAM_FP8_ROW_BYTES as u32,
                 push_host_arena: true,
             })?;
-            plan.engram_pushed_map = Some(col_map.clone());
+            plan.engram_prepopulated_map = Some(col_map.clone());
             let timeout = Duration::from_secs(10);
             let pending = start_model_admission(&peers, &plan.selection, timeout)?;
             let admission = PendingSparkAdmission {
@@ -2229,7 +2284,7 @@ mod tests {
                 row_bytes: ENGRAM_FP8_ROW_BYTES as u32,
                 push_host_arena: true,
             })?;
-            plan.engram_pushed_map = Some(col_map.clone());
+            plan.engram_prepopulated_map = Some(col_map.clone());
             let timeout = Duration::from_secs(10);
             let pending = start_model_admission(&peers, &plan.selection, timeout)?;
             let cancel = pending.cancellation_handle();
@@ -2286,7 +2341,7 @@ mod tests {
                 row_bytes: ENGRAM_FP8_ROW_BYTES as u32,
                 push_host_arena: true,
             })?;
-            plan.engram_pushed_map = Some(col_map);
+            plan.engram_prepopulated_map = Some(col_map);
             let timeout = Duration::from_secs(10);
             let pending = start_model_admission(&peers, &plan.selection, timeout)?;
             let cancel = pending.cancellation_handle();

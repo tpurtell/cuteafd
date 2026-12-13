@@ -3958,6 +3958,26 @@ def test_v41_validates_and_forwards_engram_placement_to_plan_and_serve(tmp_path:
             assert f"--engram-placement {mode}" in command, command
 
 
+@pytest.mark.parametrize("warm", ["off", "on"])
+def test_v41_forwards_engram_warm_to_both_plan_and_serve(tmp_path: Path, warm: str) -> None:
+    """Item #570 (Review #2708 F1): launch_deepseek_v41 forwards ENGRAM_WARM to both cuteafd plan and serve-native."""
+    result = _family_launch_result(
+        tmp_path,
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        f"SPARK_COUNT=4\nVISION=off\nENGRAM_WARM={warm}\n",
+        extra_args=("--wip", "v41-engram-warm-test"),
+    )
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if " plan " in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-native " in line)
+    for command in (plan, serve):
+        if warm == "on":
+            assert "--engram-warm" in command, command
+        else:
+            assert "--engram-warm" not in command, command
+
+
 @pytest.mark.parametrize("preload_gib", ["6", "189", "0.5"])
 def test_v41_refuses_explicit_spark_engram_with_nonzero_mapped_scale_preload(
     tmp_path: Path, preload_gib: str

@@ -215,8 +215,12 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
     let prefix_enabled = options.host_cache_bytes != Some(0) && turns > 0;
     let host_cache_mode = options.host_cache_placement;
     let engram_placement = options.engram_placement;
+    let engram_warm = options.engram_warm;
     let preload_cap = report.mapped_placement.cap_bytes;
     let preload_budget = Some(report.mapped_placement.host_budget_bytes);
+    if engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark && engram_warm {
+        anyhow::bail!("ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on");
+    }
     if engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark && preload_cap > 0 {
         return Err(admission::SparkEngramPreloadConflict {
             preload_cap_bytes: preload_cap,
@@ -411,7 +415,7 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
         preload_budget,
         host_cache_mode,
         engram_placement,
-        false,
+        engram_warm,
         (!spark_leftovers.is_empty()).then_some(spark_leftovers.as_slice()),
         spark_engram_commit,
         spark_engram_unavailable_reason.as_deref(),

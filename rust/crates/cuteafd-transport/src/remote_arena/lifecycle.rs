@@ -189,9 +189,9 @@ pub const fn phase1_responder_access(owner: RemoteArenaOwner) -> RemoteArenaAcce
     match owner {
         // KV arena: LOCAL_WRITE | REMOTE_READ | REMOTE_WRITE (RFC B3).
         RemoteArenaOwner::Kv => RemoteArenaAccess::KV_ARENA,
-        // Engram arena starts with temporary fill MR (LOCAL_WRITE | REMOTE_WRITE), then
-        // re-registers REMOTE_READ only after coordinator fill completes (RFC §1, §4b).
-        RemoteArenaOwner::Engram => RemoteArenaAccess::ENGRAM_FILL,
+        // Engram arena is always populated on Spark prior to RDMA registration and
+        // exposed strictly as immutable REMOTE_READ-only (RFC §1, §4b).
+        RemoteArenaOwner::Engram => RemoteArenaAccess::ENGRAM_SERVING,
     }
 }
 
@@ -555,50 +555,6 @@ impl<R: ArenaRegistrar> CommittedRemoteArena<R> {
             .map_or(&mut [], ThpHostArena::as_mut_slice)
     }
 
-    /// RFC §1 & §4b: transitions a committed Engram arena from its temporary fill MR
-    /// (`LOCAL_WRITE | REMOTE_WRITE`) to an immutable `REMOTE_READ`-only serving MR with a
-    /// fresh `rkey`.
-    pub fn transition_engram_to_serving(&mut self) -> Result<RegisteredMr, RemoteArenaError> {
-        if self.owner != RemoteArenaOwner::Engram {
-            return Err(RemoteArenaError::InvalidArgument(
-                "read-only serving re-registration applies only to Engram arenas".into(),
-            ));
-        }
-        let current = self.mr.ok_or_else(|| {
-            RemoteArenaError::InvalidArgument("Engram arena has no active MR".into())
-        })?;
-        if current.access == RemoteArenaAccess::ENGRAM_SERVING {
-            return Ok(current);
-        }
-
-        // Step 1: deregister temporary writable fill MR and transition to unregistered atomically
-        // under `THP_ADMISSION_LOCK` so concurrent admission sees neither double-count nor gap.
-        let arena = self.arena.as_mut().ok_or_else(|| {
-            RemoteArenaError::InvalidArgument("Engram arena backing missing".into())
-        })?;
-        arena.transition_mr_registration(false, |_ptr, _len| {
-            self.registrar.deregister(current.region)
-        })?;
-        self.mr = None;
-        release_registration_ledger(&mut self.registration_ledger_ptr);
-
-        // Step 2: re-register the exact same 2 MiB THP backing as REMOTE_READ only at IOVA 0,
-        // clearing `UNREGISTERED_THP_BYTES` atomically upon registration success.
-        // SAFETY: `arena` remains live and pinned until deregistered in `release`/`Drop`.
-        let new_mr = arena.transition_mr_registration(true, |ptr, len| unsafe {
-            self.registrar.register_host(
-                ptr,
-                len,
-                RemoteArenaAccess::ENGRAM_SERVING,
-                true,
-            )
-        })?;
-        self.registration_ledger_ptr =
-            record_registration_ledger(arena.as_ptr() as usize, self.registration_bytes);
-        self.mr = Some(new_mr);
-        Ok(new_mr)
-    }
-
     /// Cleanly deregisters the MR and `munmap`s the 2 MiB THP backing (retiring `memory_ledger`).
     pub fn release(mut self) -> Result<(), RemoteArenaError> {
         self.teardown_inner()
@@ -902,18 +858,26 @@ VmFlags: rd wr mr mw me ac hg\n",
         assert_eq!(ledger_reg_bytes(), 0);
         assert_eq!(registrar.live_count(), 0);
 
-        // 1. Engram CoordinatorRdmaWrite path (PMD 1 uncollapsible -> 4 MiB THP + 2 MiB base pages):
+        // 1. Engram Spark prepopulated path (PMD 1 uncollapsible -> 4 MiB THP + 2 MiB base pages):
         //    must charge exact 73,728 B (NOT 4,096 B) in admission, phase1_report, accounting,
         //    and Spark `memory_ledger` (`remote-arena/registration`).
         let engram_sys = LifecycleThpSystem::fragmented([1]);
-        let staged = StagedRemoteArena::allocate_with_system(
-            RemoteArenaOwner::Engram,
+        let prepop = ThpHostArena::allocate_spark_remote_arena_with_system(
+            RemoteArenaOwner::Engram.tag(),
             bytes,
             &engram_sys,
+        )
+        .expect("Spark prepopulated Engram ThpHostArena must succeed on fragmented PMD ENOMEM");
+        let staged = StagedRemoteArena::from_prepopulated_thp(
+            RemoteArenaOwner::Engram,
+            prepop,
+            RemoteArenaAccess::ENGRAM_SERVING,
             Arc::clone(&registrar),
         )
-        .expect("Spark StagedRemoteArena must succeed on fragmented PMD ENOMEM");
+        .map_err(|(refusal, _)| refusal)
+        .expect("Spark StagedRemoteArena must adopt prepopulated Engram arena");
         assert!(staged.is_mr_registered());
+        assert_eq!(staged.mr().access, RemoteArenaAccess::ENGRAM_SERVING);
         assert!(!staged.is_thp_backed());
         assert_eq!(unregistered_thp_bytes(), 0);
         assert_eq!(in_flight_thp_reservation_bytes(), 0);
@@ -948,10 +912,9 @@ VmFlags: rd wr mr mw me ac hg\n",
             vec![OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION]
         );
 
-        let mut committed = staged.commit();
+        let committed = staged.commit();
         assert!(!committed.is_thp_backed());
-        let serving_mr = committed.transition_engram_to_serving().unwrap();
-        assert_eq!(serving_mr.access, RemoteArenaAccess::ENGRAM_SERVING);
+        assert_eq!(committed.mr().unwrap().access, RemoteArenaAccess::ENGRAM_SERVING);
         assert_eq!(committed.registration_bytes(), expected_reg_engram);
         assert_eq!(ledger_reg_bytes(), expected_reg_engram as usize);
         committed.release().unwrap();

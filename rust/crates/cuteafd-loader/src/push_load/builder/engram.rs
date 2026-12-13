@@ -1,26 +1,59 @@
-//! SparkNest host-arena push plans for Remote Engram (Decision #163).
+//! SparkNest host-arena push plans and Spark-local parallel loaders for Remote Engram
+//! (Decision #163, Item #570).
 //!
-//! Reuses [`cuteafd_core::remote_arena::EngramColumnMap`] to pack `[weight|scale]` rows directly
-//! into each Spark rank's host-backed RemoteArena with zero SparkNest wire-protocol changes:
-//! - **OG non-strided checkpoints** (`weight` and `scale` stored separately): emits two strided
-//!   [`CheckedPlan`] passes targeting the same host arena (`Weights` at `+0` with `run = W,
-//!   dst_stride = W + S`, then `Scales` at `+W` with `run = S, dst_stride = W + S` — FP8:
-//!   `256/8/264`, NVFP4: `128/16/144`). Splitting into two passes keeps every pass's bounding
-//!   extents strictly disjoint under `nest_push::plan::Plan::check` on the existing SparkNest hub
-//!   while producing a host arena image byte-for-byte identical to M2c's coordinator `RDMA_WRITE`
-//!   packer (`EngramTable::pack_row_range`).
-//! - **Pre-interleaved checkpoints** (`strided_*`): emits a single contiguous [`CheckedPlan`]
-//!   pass directly into the host arena.
-//! - **Non-SparkNest / local disk / HF fallback**: [`select_engram_fill_route`] selects
-//!   [`EngramFillRoute::CoordinatorRdmaWrite`] whenever the snapshot is outside a SparkNest
-//!   namespace or any Engram shard is not pushable, preserving M2c's coordinator `RDMA_WRITE`
-//!   fill intact.
+//! Both routes populate the exact same 2 MiB THP Spark host arena layout defined by
+//! [`cuteafd_core::remote_arena::EngramColumnMap`] (`[weight|scale]` packed rows: FP8 `256+8=264 B`,
+//! NVFP4 `128+16=144 B`) with zero coordinator data plane involvement:
+//!
+//! - **Pre-interleaved checkpoints (`strided_*`)**:
+//!   - SparkNest (`EngramLoadRoute::SparkNestPush`): emits a single 100% contiguous
+//!     [`CheckedPlan`] directly into the Spark host arena (zero interleave copy).
+//!   - Local/NFS mount (`EngramLoadRoute::SparkLocalMount`): parallel positioned `pread`
+//!     directly into the Spark host arena (zero temp buffer, zero interleave copy).
+//! - **OG paired checkpoints (`weight` + `scale` stored separately)**:
+//!   - SparkNest (`EngramLoadRoute::SparkNestPush`): partitions each column into disjoint
+//!     `ENGRAM_PAIRED_BLOCK_ROWS`-row blocks laid out contiguously as `[W_block | S_block]` inside
+//!     the column's final arena slice and transfers them in a **single** 100% contiguous SparkNest
+//!     pass (eliminating per-row strided fragment overhead), followed by multi-core in-place block
+//!     interleaving with bounded per-thread scale scratch (`4 MiB` FP8 / `8 MiB` NVFP4 per thread).
+//!   - Local/NFS mount (`EngramLoadRoute::SparkLocalMount`): opens and validates every required
+//!     shard upfront (failing closed by shard path on any missing/truncated file), then reads
+//!     contiguous weight/scale chunks in parallel with `POSIX_FADV_DONTNEED` cache drop and
+//!     interleaves directly into the Spark host arena in a single write pass.
 
 use super::{BuildError, Builder, CheckedPlan, Destination, Result, Source, add, invalid, mul};
 use crate::{EngramEncoding, EngramTable, OfficialV41Catalog, TablePart};
+use anyhow::{Context, ensure};
 use cuteafd_core::remote_arena::{EngramColumnAssignment, EngramColumnMap};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Rows per contiguous `[W_block | S_block]` block in paired SparkNest host-arena push plans.
+///
+/// At 524,288 rows (512 Ki):
+/// - FP8: `128 MiB` contiguous weights + `4 MiB` contiguous scales per block (`4 MiB` per-thread
+///   scratch during parallel in-place interleave, `<= 64 MiB` transient across 16 threads, and
+///   ~3,072 total contiguous SparkNest plan entries across 4 Sparks).
+/// - NVFP4: `64 MiB` contiguous weights + `8 MiB` contiguous scales per block (`8 MiB` scratch).
+pub const ENGRAM_PAIRED_BLOCK_ROWS: u64 = 524_288;
+
+/// Rows per sub-chunk when reading paired shards directly from local disk / NFS on a Spark worker
+/// (`4 MiB` weights + `128 KiB` scales per thread for FP8; `2 MiB` + `256 KiB` for NVFP4).
+pub const ENGRAM_LOCAL_READ_CHUNK_ROWS: usize = 16_384;
+
+/// Chunk size (bytes) for direct contiguous pre-interleaved (`strided_*`) local reads before
+/// issuing `POSIX_FADV_DONTNEED`.
+const ENGRAM_LOCAL_INTERLEAVED_READ_BYTES: usize = 8 * 1024 * 1024;
+
+/// Upper bound on concurrent Spark CPU worker threads for Engram parallel interleave / local read,
+/// keeping transient scratch tightly bounded (`<= 64 MiB` FP8 / `<= 128 MiB` NVFP4 SparkNest
+/// interleave, `<= 66 MiB` mount).
+pub const ENGRAM_MAX_LOAD_THREADS: usize = 16;
 
 /// Checkpoint source layout for one Engram layer (`layer 1` or `layer 14`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,87 +216,85 @@ fn sum_part_rows(parts: &[TablePart]) -> Result<u64> {
     Ok(total)
 }
 
-/// Logical role of one SparkNest host-arena push pass for Remote Engram.
+/// Logical layout of the single contiguous SparkNest host-arena push pass for Remote Engram.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngramPushPassKind {
-    /// Single contiguous pass for pre-interleaved checkpoints.
+    /// Pre-interleaved checkpoint (`strided_*`): contiguous `[weight|scale]` rows straight into
+    /// the Spark host arena (zero interleave copy).
     Interleaved,
-    /// Pass 1 of OG non-strided checkpoints: strided weight bytes at `+0`, `dst_stride = row_bytes`.
-    Weights,
-    /// Pass 2 of OG non-strided checkpoints: strided scale bytes at `+weight_bytes`, `dst_stride = row_bytes`.
-    Scales,
+    /// Paired (`weight` + `scale`) checkpoint: each column is partitioned into disjoint
+    /// `block_rows`-row blocks pushed contiguously as `[W_block | S_block]` into the column's
+    /// final arena slice, then interleaved in place across CPU cores.
+    PairedBlocks { block_rows: u64 },
 }
 
-/// One validated SparkNest push pass targeting the Spark Engram host arena.
-#[derive(Debug)]
-pub struct EngramPushPass {
-    pub kind: EngramPushPassKind,
-    pub plan: CheckedPlan,
-}
-
-/// Complete SparkNest host-arena push plan for Remote Engram across all Spark ranks.
+/// Complete single-pass SparkNest host-arena push plan for Remote Engram across all Spark ranks.
 #[derive(Debug)]
 pub struct EngramHostPushPlan {
     pub encoding: EngramEncoding,
     pub interleaved: bool,
     pub per_rank_arena_bytes: u64,
-    pub passes: Vec<EngramPushPass>,
+    pub kind: EngramPushPassKind,
+    pub plan: CheckedPlan,
 }
 
 impl EngramHostPushPlan {
-    /// Total bytes delivered to `rank` across all passes (matches `EngramColumnMap::rank_used_bytes`).
+    /// Total bytes delivered to `rank` (matches `EngramColumnMap::rank_used_bytes`).
     pub fn rank_total_bytes(&self, rank: usize) -> u64 {
-        self.passes
-            .iter()
-            .filter_map(|pass| pass.plan.totals.rank_bytes.get(rank).copied())
-            .sum()
+        self.plan.totals.rank_bytes.get(rank).copied().unwrap_or(0)
     }
 
-    /// Total payload bytes across all passes and ranks.
+    /// Total payload bytes across all ranks.
     pub fn total_bytes(&self) -> u64 {
-        self.passes
-            .iter()
-            .flat_map(|pass| pass.plan.totals.rank_bytes.iter().copied())
-            .sum()
+        self.plan.totals.rank_bytes.iter().copied().sum()
     }
 }
 
-/// Selected Spark Remote Engram fill route: SparkNest host-push when available, or M2c
-/// coordinator one-sided `RDMA_WRITE` fallback for non-SparkNest / local disk / HF snapshots.
+/// Selected Spark-side Remote Engram load route: SparkNest host-destination push when the
+/// snapshot and all Engram shards live in a SparkNest namespace, or direct parallel Spark-local
+/// reads from each Spark's snapshot mount (local disk / NFS) otherwise.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EngramFillRoute {
+pub enum EngramLoadRoute {
     SparkNestPush { mount: PathBuf, host: String },
-    CoordinatorRdmaWrite { reason: String },
+    SparkLocalMount { reason: String },
 }
 
-/// Selects between SparkNest host-destination push and M2c coordinator `RDMA_WRITE` fallback
-/// using the live SparkNest namespace and shard xattrs.
-pub fn select_engram_fill_route(
+/// Selects between SparkNest host-destination push and direct Spark-local parallel mount reading
+/// using the live SparkNest namespace, shard xattrs, and push socket availability.
+pub fn select_engram_load_route(
     snapshot: &Path,
     layers: &[EngramLayerSource],
-) -> std::io::Result<EngramFillRoute> {
-    select_engram_fill_route_with(
+) -> std::io::Result<EngramLoadRoute> {
+    let route = select_engram_load_route_with(
         snapshot,
         layers,
         crate::push_load::namespace(snapshot),
         crate::push_load::is_push_shard,
-    )
+    )?;
+    if matches!(route, EngramLoadRoute::SparkNestPush { .. })
+        && !crate::push_load::PushClient::default().socket_available()
+    {
+        return Ok(EngramLoadRoute::SparkLocalMount {
+            reason: "SparkNest push socket is unavailable".into(),
+        });
+    }
+    Ok(route)
 }
 
-/// Injectable variant of [`select_engram_fill_route`] for deterministic CPU tests.
-pub fn select_engram_fill_route_with(
+/// Injectable variant of [`select_engram_load_route`] for deterministic CPU tests.
+pub fn select_engram_load_route_with(
     snapshot: &Path,
     layers: &[EngramLayerSource],
     namespace: std::io::Result<(PathBuf, String)>,
     mut is_push_shard: impl FnMut(&Path) -> bool,
-) -> std::io::Result<EngramFillRoute> {
+) -> std::io::Result<EngramLoadRoute> {
     let Some((mount, host)) = crate::push_load::required_namespace(snapshot, namespace)? else {
-        return Ok(EngramFillRoute::CoordinatorRdmaWrite {
+        return Ok(EngramLoadRoute::SparkLocalMount {
             reason: "snapshot is not inside a SparkNest namespace".into(),
         });
     };
     if layers.is_empty() {
-        return Ok(EngramFillRoute::CoordinatorRdmaWrite {
+        return Ok(EngramLoadRoute::SparkLocalMount {
             reason: "no Engram layers configured for push".into(),
         });
     }
@@ -272,7 +303,7 @@ pub fn select_engram_fill_route_with(
         for shard in layer.shard_paths() {
             shard_count += 1;
             if !is_push_shard(shard) {
-                return Ok(EngramFillRoute::CoordinatorRdmaWrite {
+                return Ok(EngramLoadRoute::SparkLocalMount {
                     reason: format!(
                         "Engram shard {} is not a SparkNest push shard",
                         shard.display()
@@ -282,41 +313,29 @@ pub fn select_engram_fill_route_with(
         }
     }
     if shard_count == 0 {
-        return Ok(EngramFillRoute::CoordinatorRdmaWrite {
+        return Ok(EngramLoadRoute::SparkLocalMount {
             reason: "no Engram source shards present".into(),
         });
     }
-    Ok(EngramFillRoute::SparkNestPush { mount, host })
+    Ok(EngramLoadRoute::SparkNestPush { mount, host })
 }
 
 impl Builder {
-    /// Emits source-to-host-arena entries for one [`EngramColumnAssignment`] from ordered
-    /// [`TablePart`] slices:
-    /// - When `row_width == dst_row_stride && dst_field_offset == 0` (pre-interleaved), emits a
-    ///   contiguous pattern (`Builder::contiguous`).
-    /// - When `row_width < dst_row_stride` (OG non-strided weight or scale field), emits a
-    ///   strided pattern (`run = row_width`, `src_stride = row_width`, `dst_stride = dst_row_stride`)
-    ///   at `col.remote_base_offset + dst_field_offset`.
-    pub fn engram_column(
+    /// Emits 100% contiguous entries covering `[row_start, row_start + row_count)` of width
+    /// `row_width` from ordered `parts` into `[dst_base, dst_base + row_count * row_width)`.
+    fn engram_contiguous_slice(
         &mut self,
         parts: &[TablePart],
-        col: &EngramColumnAssignment,
-        row_width: u32,
-        dst_field_offset: u64,
-        dst_row_stride: u64,
+        row_start: u64,
+        row_count: u64,
+        row_width: u64,
+        rank: u32,
+        dst_base: u64,
     ) -> Result<()> {
-        if col.row_count == 0 || row_width == 0 || dst_row_stride == 0 {
-            return Err(invalid("Engram column push requires positive rows, width, and stride"));
+        if row_count == 0 || row_width == 0 {
+            return Err(invalid("Engram contiguous slice requires positive rows and width"));
         }
-        let width_u64 = u64::from(row_width);
-        if add(dst_field_offset, width_u64)? > dst_row_stride {
-            return Err(invalid("Engram field exceeds packed row stride"));
-        }
-        if col.byte_len != mul(col.row_count, dst_row_stride)? {
-            return Err(invalid("Engram column byte_len differs from row_count * row_stride"));
-        }
-        let rank = u32::try_from(col.rank).map_err(|_| invalid("Engram rank exceeds u32"))?;
-        let col_end = add(col.row_start, col.row_count)?;
+        let slice_end = add(row_start, row_count)?;
         let mut part_start = 0u64;
         let mut covered_rows = 0u64;
 
@@ -325,63 +344,112 @@ impl Builder {
                 return Err(invalid("Engram source part has zero rows"));
             }
             let part_end = add(part_start, part.rows)?;
-            let overlap_start = col.row_start.max(part_start);
-            let overlap_end = col_end.min(part_end);
+            let overlap_start = row_start.max(part_start);
+            let overlap_end = slice_end.min(part_end);
             if overlap_start < overlap_end {
-                let slice_rows = overlap_end - overlap_start;
+                let take_rows = overlap_end - overlap_start;
                 let part_local_row = overlap_start - part_start;
-                let col_local_row = overlap_start - col.row_start;
+                let slice_local_row = overlap_start - row_start;
                 let source = Source {
                     path: part.path.clone(),
                     offset: part.offset,
-                    bytes: mul(part.rows, width_u64)?,
+                    bytes: mul(part.rows, row_width)?,
                 };
-                let mut done = 0u64;
-                while done < slice_rows {
-                    let take = (slice_rows - done).min(u64::from(u32::MAX));
-                    let src_rel = mul(add(part_local_row, done)?, width_u64)?;
-                    let dst_off = add(
-                        add(
-                            col.remote_base_offset,
-                            mul(add(col_local_row, done)?, dst_row_stride)?,
-                        )?,
-                        dst_field_offset,
-                    )?;
-                    let dst_extent = add(mul(take - 1, dst_row_stride)?, width_u64)?;
-                    self.rows(
-                        &source,
-                        src_rel,
-                        take as u32,
-                        row_width,
-                        width_u64,
-                        dst_row_stride,
-                        Destination {
-                            rank,
-                            offset: dst_off,
-                            bytes: dst_extent,
-                        },
-                    )?;
-                    done += take;
-                }
-                covered_rows = add(covered_rows, slice_rows)?;
+                let src_rel = mul(part_local_row, row_width)?;
+                let bytes = mul(take_rows, row_width)?;
+                let dst_off = add(dst_base, mul(slice_local_row, row_width)?)?;
+                self.contiguous(
+                    &source,
+                    src_rel,
+                    bytes,
+                    Destination {
+                        rank,
+                        offset: dst_off,
+                        bytes,
+                    },
+                )?;
+                covered_rows = add(covered_rows, take_rows)?;
             }
             part_start = part_end;
         }
 
-        if covered_rows != col.row_count {
+        if covered_rows != row_count {
             return Err(invalid("Engram source parts do not cover assigned column rows"));
+        }
+        Ok(())
+    }
+
+    /// Emits contiguous entries for one pre-interleaved (`strided_*`) column.
+    pub fn engram_interleaved_column(
+        &mut self,
+        parts: &[TablePart],
+        col: &EngramColumnAssignment,
+        row_bytes: u64,
+    ) -> Result<()> {
+        if col.row_count == 0 || row_bytes == 0 {
+            return Err(invalid("Engram column push requires positive rows and width"));
+        }
+        if col.byte_len != mul(col.row_count, row_bytes)? {
+            return Err(invalid("Engram column byte_len differs from row_count * row_bytes"));
+        }
+        let rank = u32::try_from(col.rank).map_err(|_| invalid("Engram rank exceeds u32"))?;
+        self.engram_contiguous_slice(
+            parts,
+            col.row_start,
+            col.row_count,
+            row_bytes,
+            rank,
+            col.remote_base_offset,
+        )
+    }
+
+    /// Emits contiguous `[W_block | S_block]` block entries for one paired (`weight` + `scale`)
+    /// column, keeping every entry 100% contiguous inside `[col.remote_base_offset, +col.byte_len)`
+    /// so all weights and scales transfer in a single SparkNest pass with zero strided fragments.
+    pub fn engram_paired_column_blocks(
+        &mut self,
+        weights: &[TablePart],
+        scales: &[TablePart],
+        col: &EngramColumnAssignment,
+        weight_bytes: u64,
+        scale_bytes: u64,
+        block_rows: u64,
+    ) -> Result<()> {
+        if col.row_count == 0 || weight_bytes == 0 || scale_bytes == 0 || block_rows == 0 {
+            return Err(invalid(
+                "Engram paired block push requires positive rows, field widths, and block_rows",
+            ));
+        }
+        let row_bytes = add(weight_bytes, scale_bytes)?;
+        if col.byte_len != mul(col.row_count, row_bytes)? {
+            return Err(invalid("Engram column byte_len differs from row_count * row_bytes"));
+        }
+        let rank = u32::try_from(col.rank).map_err(|_| invalid("Engram rank exceeds u32"))?;
+        let mut block_offset = 0u64;
+        while block_offset < col.row_count {
+            let take = (col.row_count - block_offset).min(block_rows);
+            let block_dst = add(col.remote_base_offset, mul(block_offset, row_bytes)?)?;
+            let w_len = mul(take, weight_bytes)?;
+            let global_row = add(col.row_start, block_offset)?;
+            self.engram_contiguous_slice(weights, global_row, take, weight_bytes, rank, block_dst)?;
+            self.engram_contiguous_slice(
+                scales,
+                global_row,
+                take,
+                scale_bytes,
+                rank,
+                add(block_dst, w_len)?,
+            )?;
+            block_offset = add(block_offset, take)?;
         }
         Ok(())
     }
 }
 
-/// Builds a checked SparkNest host-arena push plan for all Engram layers and Spark ranks in
-/// `column_map` (Decision #163).
-pub fn build_engram_host_push_plan(
-    mount: &Path,
+fn validate_engram_sources_against_map(
     column_map: &EngramColumnMap,
     layers: &[EngramLayerSource],
-) -> Result<EngramHostPushPlan> {
+) -> Result<(EngramEncoding, bool)> {
     if layers.len() != column_map.num_layers() {
         return Err(BuildError::Layout(format!(
             "Engram source layer count {} differs from column map layer count {}",
@@ -420,34 +488,51 @@ pub fn build_engram_host_push_plan(
             )));
         }
     }
+    Ok((encoding, interleaved))
+}
 
+/// Builds a checked single-pass SparkNest host-arena push plan for all Engram layers and Spark
+/// ranks in `column_map` using the default [`ENGRAM_PAIRED_BLOCK_ROWS`] block size.
+pub fn build_engram_host_push_plan(
+    mount: &Path,
+    column_map: &EngramColumnMap,
+    layers: &[EngramLayerSource],
+) -> Result<EngramHostPushPlan> {
+    build_engram_host_push_plan_with_block_rows(
+        mount,
+        column_map,
+        layers,
+        ENGRAM_PAIRED_BLOCK_ROWS,
+    )
+}
+
+/// Builds a checked single-pass SparkNest host-arena push plan with an explicit paired `block_rows`.
+pub fn build_engram_host_push_plan_with_block_rows(
+    mount: &Path,
+    column_map: &EngramColumnMap,
+    layers: &[EngramLayerSource],
+    block_rows: u64,
+) -> Result<EngramHostPushPlan> {
+    if block_rows == 0 {
+        return Err(invalid("Engram paired block_rows must be positive"));
+    }
+    let (encoding, interleaved) = validate_engram_sources_against_map(column_map, layers)?;
     let per_rank_arena_bytes = column_map.per_rank_arena_bytes() as u64;
     let arenas = vec![per_rank_arena_bytes; column_map.num_ranks()];
-    let row_bytes_u64 = row_bytes as u64;
+    let mut builder = Builder::new(mount, arenas);
 
-    let passes = if interleaved {
-        let mut builder = Builder::new(mount, arenas);
-        let row_width = u32::try_from(row_bytes).map_err(|_| invalid("row_bytes exceeds u32"))?;
+    let kind = if interleaved {
+        let row_bytes_u64 = encoding.row_bytes() as u64;
         for col in column_map.all_columns() {
             let EngramLayerSource::Interleaved { rows, .. } = &layers[col.layer] else {
                 unreachable!("validated uniform interleaved layout");
             };
-            builder.engram_column(rows, col, row_width, 0, row_bytes_u64)?;
+            builder.engram_interleaved_column(rows, col, row_bytes_u64)?;
         }
-        let plan = builder.finish()?;
-        vec![EngramPushPass {
-            kind: EngramPushPassKind::Interleaved,
-            plan,
-        }]
+        EngramPushPassKind::Interleaved
     } else {
-        let weight_bytes = encoding.weight_bytes();
-        let scale_bytes = encoding.scale_bytes();
-        let weight_u32 =
-            u32::try_from(weight_bytes).map_err(|_| invalid("weight_bytes exceeds u32"))?;
-        let scale_u32 =
-            u32::try_from(scale_bytes).map_err(|_| invalid("scale_bytes exceeds u32"))?;
-        let mut weight_builder = Builder::new(mount, arenas.clone());
-        let mut scale_builder = Builder::new(mount, arenas);
+        let weight_bytes = encoding.weight_bytes() as u64;
+        let scale_bytes = encoding.scale_bytes() as u64;
         for col in column_map.all_columns() {
             let EngramLayerSource::Paired {
                 weights, scales, ..
@@ -455,32 +540,25 @@ pub fn build_engram_host_push_plan(
             else {
                 unreachable!("validated uniform paired layout");
             };
-            weight_builder.engram_column(weights, col, weight_u32, 0, row_bytes_u64)?;
-            scale_builder.engram_column(
+            builder.engram_paired_column_blocks(
+                weights,
                 scales,
                 col,
-                scale_u32,
-                weight_bytes as u64,
-                row_bytes_u64,
+                weight_bytes,
+                scale_bytes,
+                block_rows,
             )?;
         }
-        vec![
-            EngramPushPass {
-                kind: EngramPushPassKind::Weights,
-                plan: weight_builder.finish()?,
-            },
-            EngramPushPass {
-                kind: EngramPushPassKind::Scales,
-                plan: scale_builder.finish()?,
-            },
-        ]
+        EngramPushPassKind::PairedBlocks { block_rows }
     };
 
+    let plan = builder.finish()?;
     let result = EngramHostPushPlan {
         encoding,
         interleaved,
         per_rank_arena_bytes,
-        passes,
+        kind,
+        plan,
     };
 
     // Fail-closed accounting invariant: total planned bytes per rank MUST equal `rank_used_bytes`.
@@ -496,46 +574,887 @@ pub fn build_engram_host_push_plan(
     Ok(result)
 }
 
+/// Interleaves contiguous `weights` (`rows * weight_bytes`) and `scales` (`rows * scale_bytes`)
+/// into `dst` (`rows * (weight_bytes + scale_bytes)`) in `[weight | scale]` row order.
+pub fn interleave_paired_chunk_into(
+    dst: &mut [u8],
+    weights: &[u8],
+    scales: &[u8],
+    rows: usize,
+    weight_bytes: usize,
+    scale_bytes: usize,
+) -> anyhow::Result<()> {
+    let row_bytes = weight_bytes
+        .checked_add(scale_bytes)
+        .context("interleave row width overflow")?;
+    ensure!(
+        weight_bytes > 0 && scale_bytes > 0,
+        "interleave requires positive weight and scale widths"
+    );
+    ensure!(
+        weights.len() == rows.checked_mul(weight_bytes).context("weight len overflow")?,
+        "interleave weights length {} != rows ({rows}) * weight_bytes ({weight_bytes})",
+        weights.len()
+    );
+    ensure!(
+        scales.len() == rows.checked_mul(scale_bytes).context("scale len overflow")?,
+        "interleave scales length {} != rows ({rows}) * scale_bytes ({scale_bytes})",
+        scales.len()
+    );
+    ensure!(
+        dst.len() == rows.checked_mul(row_bytes).context("dst len overflow")?,
+        "interleave dst length {} != rows ({rows}) * row_bytes ({row_bytes})",
+        dst.len()
+    );
+    if rows == 0 {
+        return Ok(());
+    }
+    match (weight_bytes, scale_bytes) {
+        (256, 8) => {
+            for ((out, w), s) in dst
+                .chunks_exact_mut(264)
+                .zip(weights.chunks_exact(256))
+                .zip(scales.chunks_exact(8))
+            {
+                out[..256].copy_from_slice(w);
+                out[256..264].copy_from_slice(s);
+            }
+        }
+        (128, 16) => {
+            for ((out, w), s) in dst
+                .chunks_exact_mut(144)
+                .zip(weights.chunks_exact(128))
+                .zip(scales.chunks_exact(16))
+            {
+                out[..128].copy_from_slice(w);
+                out[128..144].copy_from_slice(s);
+            }
+        }
+        _ => {
+            for ((out, w), s) in dst
+                .chunks_exact_mut(row_bytes)
+                .zip(weights.chunks_exact(weight_bytes))
+                .zip(scales.chunks_exact(scale_bytes))
+            {
+                out[..weight_bytes].copy_from_slice(w);
+                out[weight_bytes..row_bytes].copy_from_slice(s);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Converts a single `[W_block(rows * W) | S_block(rows * S)]` buffer in place into
+/// `[w[0] | s[0] | w[1] | s[1] | ... | w[rows-1] | s[rows-1]]` using `scale_scratch`
+/// (`>= rows * scale_bytes`), with zero heap allocation and zero `unsafe`.
+pub fn interleave_paired_block_in_place(
+    block: &mut [u8],
+    rows: usize,
+    weight_bytes: usize,
+    scale_bytes: usize,
+    scale_scratch: &mut [u8],
+) -> anyhow::Result<()> {
+    let row_bytes = weight_bytes
+        .checked_add(scale_bytes)
+        .context("in-place interleave row width overflow")?;
+    ensure!(
+        weight_bytes > 0 && scale_bytes > 0,
+        "in-place interleave requires positive weight and scale widths"
+    );
+    let expected_len = rows
+        .checked_mul(row_bytes)
+        .context("in-place interleave block length overflow")?;
+    ensure!(
+        block.len() == expected_len,
+        "in-place interleave block length {} != expected {expected_len}",
+        block.len()
+    );
+    if rows == 0 {
+        return Ok(());
+    }
+    let w_total = rows * weight_bytes;
+    let s_total = rows * scale_bytes;
+    ensure!(
+        scale_scratch.len() >= s_total,
+        "in-place interleave scale scratch {} B < required {s_total} B",
+        scale_scratch.len()
+    );
+    let scales = &mut scale_scratch[..s_total];
+    scales.copy_from_slice(&block[w_total..expected_len]);
+
+    // Walk backwards from `rows - 1` down to `1`.
+    // Invariant before iteration `i`:
+    //   - `w[0..=i]` is intact in `block[0 .. (i + 1) * weight_bytes]`.
+    //   - Because `dst_w = i * (W + S) >= i * W`, writing `[dst_w .. dst_w + W + S]` never
+    //     touches `w[0..i]`.
+    //   - Whenever `i * S >= W`, `src_w + W <= dst_w` so source and destination are strictly
+    //     disjoint and `split_at_mut(dst_w)` lets LLVM emit non-overlapping SIMD copies.
+    let disjoint_start = weight_bytes.div_ceil(scale_bytes);
+    match (weight_bytes, scale_bytes) {
+        (256, 8) => {
+            for i in (disjoint_start.min(rows)..rows).rev() {
+                let src_w = i * 256;
+                let dst_w = i * 264;
+                let (src_part, dst_part) = block.split_at_mut(dst_w);
+                dst_part[..256].copy_from_slice(&src_part[src_w..src_w + 256]);
+                dst_part[256..264].copy_from_slice(&scales[i * 8..i * 8 + 8]);
+            }
+            for i in (1..disjoint_start.min(rows)).rev() {
+                let src_w = i * 256;
+                let dst_w = i * 264;
+                block.copy_within(src_w..src_w + 256, dst_w);
+                block[dst_w + 256..dst_w + 264].copy_from_slice(&scales[i * 8..i * 8 + 8]);
+            }
+            // Row 0's weight is already at `0..256`.
+            block[256..264].copy_from_slice(&scales[..8]);
+        }
+        (128, 16) => {
+            for i in (disjoint_start.min(rows)..rows).rev() {
+                let src_w = i * 128;
+                let dst_w = i * 144;
+                let (src_part, dst_part) = block.split_at_mut(dst_w);
+                dst_part[..128].copy_from_slice(&src_part[src_w..src_w + 128]);
+                dst_part[128..144].copy_from_slice(&scales[i * 16..i * 16 + 16]);
+            }
+            for i in (1..disjoint_start.min(rows)).rev() {
+                let src_w = i * 128;
+                let dst_w = i * 144;
+                block.copy_within(src_w..src_w + 128, dst_w);
+                block[dst_w + 128..dst_w + 144].copy_from_slice(&scales[i * 16..i * 16 + 16]);
+            }
+            // Row 0's weight is already at `0..128`.
+            block[128..144].copy_from_slice(&scales[..16]);
+        }
+        _ => {
+            for i in (disjoint_start.min(rows)..rows).rev() {
+                let src_w = i * weight_bytes;
+                let dst_w = i * row_bytes;
+                let (src_part, dst_part) = block.split_at_mut(dst_w);
+                dst_part[..weight_bytes].copy_from_slice(&src_part[src_w..src_w + weight_bytes]);
+                dst_part[weight_bytes..row_bytes]
+                    .copy_from_slice(&scales[i * scale_bytes..(i + 1) * scale_bytes]);
+            }
+            for i in (1..disjoint_start.min(rows)).rev() {
+                let src_w = i * weight_bytes;
+                let dst_w = i * row_bytes;
+                block.copy_within(src_w..src_w + weight_bytes, dst_w);
+                block[dst_w + weight_bytes..dst_w + row_bytes]
+                    .copy_from_slice(&scales[i * scale_bytes..(i + 1) * scale_bytes]);
+            }
+            // Row 0's weight is already at `0..weight_bytes`.
+            block[weight_bytes..row_bytes].copy_from_slice(&scales[..scale_bytes]);
+        }
+    }
+    Ok(())
+}
+
+/// Summary of parallel in-place paired-block interleaving on one Spark rank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngramInterleaveStats {
+    pub blocks: usize,
+    pub rows: u64,
+    pub bytes: u64,
+    pub threads: usize,
+}
+
+fn rank_columns_sorted(
+    column_map: &EngramColumnMap,
+    rank: usize,
+) -> anyhow::Result<Vec<EngramColumnAssignment>> {
+    ensure!(
+        rank < column_map.num_ranks(),
+        "Spark rank {rank} outside Engram column map ({} ranks)",
+        column_map.num_ranks()
+    );
+    let mut cols: Vec<EngramColumnAssignment> = column_map
+        .all_columns()
+        .filter(|col| col.rank == rank)
+        .copied()
+        .collect();
+    cols.sort_by_key(|col| col.remote_base_offset);
+    Ok(cols)
+}
+
+/// Interleaves all `[W_block | S_block]` paired blocks delivered to `rank`'s host arena in place
+/// across up to `threads` CPU cores (clamped to `1..=ENGRAM_MAX_LOAD_THREADS`), using only a
+/// bounded `block_rows * scale_bytes` scratch buffer per worker thread.
+pub fn interleave_rank_paired_blocks_parallel(
+    arena: &mut [u8],
+    column_map: &EngramColumnMap,
+    rank: usize,
+    encoding: EngramEncoding,
+    block_rows: u64,
+    threads: usize,
+) -> anyhow::Result<EngramInterleaveStats> {
+    ensure!(block_rows > 0, "paired interleave block_rows must be positive");
+    let weight_bytes = encoding.weight_bytes();
+    let scale_bytes = encoding.scale_bytes();
+    let row_bytes = encoding.row_bytes();
+    ensure!(
+        row_bytes == column_map.row_bytes(),
+        "Engram encoding {encoding:?} row_bytes {row_bytes} differs from column map {}",
+        column_map.row_bytes()
+    );
+    let cols = rank_columns_sorted(column_map, rank)?;
+    if cols.is_empty() {
+        return Ok(EngramInterleaveStats {
+            blocks: 0,
+            rows: 0,
+            bytes: 0,
+            threads: 0,
+        });
+    }
+
+    // Split `arena` into strictly disjoint `&mut [u8]` block slices upfront (100% safe Rust).
+    let mut tasks: Vec<(&mut [u8], usize)> = Vec::new();
+    let mut total_rows = 0u64;
+    let mut total_bytes = 0u64;
+    let mut max_rows = 0usize;
+    let mut cursor_byte = 0usize;
+    let mut rest = arena;
+
+    for col in &cols {
+        let col_base = usize::try_from(col.remote_base_offset)
+            .context("Engram column remote_base_offset exceeds usize")?;
+        let col_len = usize::try_from(col.byte_len)
+            .context("Engram column byte_len exceeds usize")?;
+        ensure!(
+            col_base >= cursor_byte,
+            "overlapping Engram column at offset {col_base} < {cursor_byte} on rank {rank}"
+        );
+        let gap = col_base - cursor_byte;
+        ensure!(
+            gap <= rest.len(),
+            "Engram column offset {col_base} exceeds rank {rank} arena"
+        );
+        let (_, after_gap) = rest.split_at_mut(gap);
+        ensure!(
+            col_len <= after_gap.len(),
+            "Engram column [{col_base}, +{col_len}) exceeds rank {rank} arena"
+        );
+        let (mut col_slice, after_col) = after_gap.split_at_mut(col_len);
+        rest = after_col;
+        cursor_byte = col_base + col_len;
+
+        let mut remaining_rows = col.row_count;
+        while remaining_rows > 0 {
+            let take_u64 = remaining_rows.min(block_rows);
+            let take = usize::try_from(take_u64).context("paired block row count exceeds usize")?;
+            let bytes = take
+                .checked_mul(row_bytes)
+                .context("paired block byte length overflow")?;
+            let (block_slice, tail) = col_slice.split_at_mut(bytes);
+            col_slice = tail;
+            tasks.push((block_slice, take));
+            total_rows += take_u64;
+            total_bytes += bytes as u64;
+            max_rows = max_rows.max(take);
+            remaining_rows -= take_u64;
+        }
+        debug_assert!(col_slice.is_empty());
+    }
+
+    let blocks = tasks.len();
+    let worker_count = threads.clamp(1, ENGRAM_MAX_LOAD_THREADS).min(blocks.max(1));
+    let scratch_bytes = max_rows
+        .checked_mul(scale_bytes)
+        .context("paired interleave scratch size overflow")?;
+
+    if worker_count == 1 {
+        let mut scratch = vec![0u8; scratch_bytes];
+        for (block_slice, rows) in tasks {
+            interleave_paired_block_in_place(
+                block_slice,
+                rows,
+                weight_bytes,
+                scale_bytes,
+                &mut scratch,
+            )?;
+        }
+    } else {
+        let queue = Mutex::new(tasks.into_iter());
+        let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        let abort = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    let mut scratch = vec![0u8; scratch_bytes];
+                    loop {
+                        if abort.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let next = queue.lock().unwrap_or_else(|p| p.into_inner()).next();
+                        let Some((block_slice, rows)) = next else {
+                            break;
+                        };
+                        if let Err(err) = interleave_paired_block_in_place(
+                            block_slice,
+                            rows,
+                            weight_bytes,
+                            scale_bytes,
+                            &mut scratch,
+                        ) {
+                            abort.store(true, Ordering::Release);
+                            let mut slot = first_err.lock().unwrap_or_else(|p| p.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(err);
+        }
+    }
+
+    Ok(EngramInterleaveStats {
+        blocks,
+        rows: total_rows,
+        bytes: total_bytes,
+        threads: worker_count,
+    })
+}
+
+/// Validated, pre-opened shard files required by one Spark rank's local-mount Engram load.
+pub struct OpenedRankEngramShards {
+    rank: usize,
+    encoding: EngramEncoding,
+    interleaved: bool,
+    files: HashMap<PathBuf, Arc<File>>,
+}
+
+impl OpenedRankEngramShards {
+    pub fn encoding(&self) -> EngramEncoding {
+        self.encoding
+    }
+
+    pub fn is_interleaved(&self) -> bool {
+        self.interleaved
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.files.len()
+    }
+}
+
+fn open_and_check_parts(
+    rank: usize,
+    parts: &[TablePart],
+    row_start: u64,
+    row_count: u64,
+    row_width: u64,
+    files: &mut HashMap<PathBuf, Arc<File>>,
+    lengths: &mut HashMap<PathBuf, u64>,
+) -> anyhow::Result<()> {
+    let slice_end = row_start
+        .checked_add(row_count)
+        .context("Engram local shard slice end overflow")?;
+    let mut part_start = 0u64;
+    let mut covered = 0u64;
+    for part in parts {
+        ensure!(part.rows > 0, "Engram source part has zero rows");
+        let part_end = part_start
+            .checked_add(part.rows)
+            .context("Engram part end overflow")?;
+        let overlap_start = row_start.max(part_start);
+        let overlap_end = slice_end.min(part_end);
+        if overlap_start < overlap_end {
+            let file_len = if let Some(&len) = lengths.get(&part.path) {
+                len
+            } else {
+                let file = File::open(&part.path).with_context(|| {
+                    format!(
+                        "Spark rank {rank} cannot open required Engram shard {}",
+                        part.path.display()
+                    )
+                })?;
+                let len = file
+                    .metadata()
+                    .with_context(|| {
+                        format!(
+                            "Spark rank {rank} cannot stat required Engram shard {}",
+                            part.path.display()
+                        )
+                    })?
+                    .len();
+                files.insert(part.path.clone(), Arc::new(file));
+                lengths.insert(part.path.clone(), len);
+                len
+            };
+            let local_end = overlap_end - part_start;
+            let needed_end = part
+                .offset
+                .checked_add(
+                    local_end
+                        .checked_mul(row_width)
+                        .context("Engram part byte end overflow")?,
+                )
+                .context("Engram part offset overflow")?;
+            ensure!(
+                needed_end <= file_len,
+                "Spark rank {rank} required Engram shard {} is truncated ({file_len} B < needed {needed_end} B)",
+                part.path.display()
+            );
+            covered += overlap_end - overlap_start;
+        }
+        part_start = part_end;
+    }
+    ensure!(
+        covered == row_count,
+        "Spark rank {rank} Engram source parts cover {covered} of {row_count} rows"
+    );
+    Ok(())
+}
+
+/// Validates and opens EVERY Engram shard file required by `rank` BEFORE allocating the 2 MiB THP
+/// host arena, failing closed by exact shard path on any missing, unreadable, or truncated shard.
+pub fn open_and_validate_rank_engram_shards(
+    column_map: &EngramColumnMap,
+    layers: &[EngramLayerSource],
+    rank: usize,
+) -> anyhow::Result<OpenedRankEngramShards> {
+    let (encoding, interleaved) = validate_engram_sources_against_map(column_map, layers)?;
+    let cols = rank_columns_sorted(column_map, rank)?;
+    let mut files = HashMap::new();
+    let mut lengths = HashMap::new();
+
+    for col in &cols {
+        match &layers[col.layer] {
+            EngramLayerSource::Interleaved { rows, .. } => {
+                open_and_check_parts(
+                    rank,
+                    rows,
+                    col.row_start,
+                    col.row_count,
+                    encoding.row_bytes() as u64,
+                    &mut files,
+                    &mut lengths,
+                )?;
+            }
+            EngramLayerSource::Paired {
+                weights, scales, ..
+            } => {
+                open_and_check_parts(
+                    rank,
+                    weights,
+                    col.row_start,
+                    col.row_count,
+                    encoding.weight_bytes() as u64,
+                    &mut files,
+                    &mut lengths,
+                )?;
+                open_and_check_parts(
+                    rank,
+                    scales,
+                    col.row_start,
+                    col.row_count,
+                    encoding.scale_bytes() as u64,
+                    &mut files,
+                    &mut lengths,
+                )?;
+            }
+        }
+    }
+
+    Ok(OpenedRankEngramShards {
+        rank,
+        encoding,
+        interleaved,
+        files,
+    })
+}
+
+/// Summary of a completed Spark-local parallel mount Engram load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalEngramLoadStats {
+    pub blocks: usize,
+    pub rows: u64,
+    pub bytes: u64,
+    pub threads: usize,
+    pub interleaved: bool,
+}
+
+#[derive(Clone)]
+struct ReadRun {
+    file: Arc<File>,
+    path: PathBuf,
+    file_offset: u64,
+    byte_len: usize,
+}
+
+fn build_read_runs(
+    parts: &[TablePart],
+    files: &HashMap<PathBuf, Arc<File>>,
+    row_start: u64,
+    row_count: u64,
+    row_width: u64,
+) -> anyhow::Result<Vec<ReadRun>> {
+    let slice_end = row_start
+        .checked_add(row_count)
+        .context("Engram local read end overflow")?;
+    let mut part_start = 0u64;
+    let mut covered = 0u64;
+    let mut runs = Vec::new();
+    for part in parts {
+        let part_end = part_start + part.rows;
+        let overlap_start = row_start.max(part_start);
+        let overlap_end = slice_end.min(part_end);
+        if overlap_start < overlap_end {
+            let take_rows = overlap_end - overlap_start;
+            let file_offset = part.offset + (overlap_start - part_start) * row_width;
+            let byte_len = usize::try_from(take_rows * row_width)
+                .context("Engram local read run length exceeds usize")?;
+            let file = Arc::clone(files.get(&part.path).with_context(|| {
+                format!("missing pre-opened Engram shard {}", part.path.display())
+            })?);
+            runs.push(ReadRun {
+                file,
+                path: part.path.clone(),
+                file_offset,
+                byte_len,
+            });
+            covered += take_rows;
+        }
+        part_start = part_end;
+    }
+    ensure!(
+        covered == row_count,
+        "Engram local read runs cover {covered} of {row_count} rows"
+    );
+    Ok(runs)
+}
+
+fn drop_file_cache_range(file: &File, offset: u64, length: usize) {
+    if length == 0 {
+        return;
+    }
+    // SAFETY: `posix_fadvise(POSIX_FADV_DONTNEED)` only advises the kernel to release clean
+    // page-cache pages for this open descriptor; no memory is dereferenced.
+    unsafe {
+        libc::posix_fadvise(
+            file.as_raw_fd(),
+            offset as libc::off_t,
+            length as libc::off_t,
+            libc::POSIX_FADV_DONTNEED,
+        );
+    }
+}
+
+fn read_runs_into_exact(
+    rank: usize,
+    runs: &[ReadRun],
+    dst: &mut [u8],
+    abort: &AtomicBool,
+    chunk_limit: usize,
+) -> anyhow::Result<()> {
+    let mut dst_pos = 0usize;
+    for run in runs {
+        let mut done = 0usize;
+        while done < run.byte_len {
+            if abort.load(Ordering::Acquire) {
+                anyhow::bail!("Spark rank {rank} local Engram read aborted after sibling error");
+            }
+            let take = (run.byte_len - done).min(chunk_limit.max(1));
+            let file_off = run.file_offset + done as u64;
+            run.file
+                .read_exact_at(&mut dst[dst_pos..dst_pos + take], file_off)
+                .with_context(|| {
+                    format!(
+                        "Spark rank {rank} failed reading Engram shard {} at offset {file_off} (+{take} B)",
+                        run.path.display()
+                    )
+                })?;
+            drop_file_cache_range(&run.file, file_off, take);
+            dst_pos += take;
+            done += take;
+        }
+    }
+    ensure!(
+        dst_pos == dst.len(),
+        "Spark rank {rank} local Engram read wrote {dst_pos} B, expected {} B",
+        dst.len()
+    );
+    Ok(())
+}
+
+/// Reads all Engram columns assigned to `opened.rank` directly in parallel from the pre-opened
+/// local/NFS shard files into `arena`:
+/// - Pre-interleaved (`strided_*`): direct parallel `pread` into `arena` (zero copy / interleave).
+/// - Paired (`weight` + `scale`): parallel `pread` into bounded per-thread chunk buffers followed
+///   by [`interleave_paired_chunk_into`] directly into `arena` (single DRAM write pass).
+///
+/// Drops clean OS page cache behind every read slice (`POSIX_FADV_DONTNEED`) so unified-memory
+/// Sparks do not double-buffer 47+ GiB of file cache alongside the resident THP arena.
+pub fn load_rank_engram_from_opened_shards(
+    arena: &mut [u8],
+    column_map: &EngramColumnMap,
+    layers: &[EngramLayerSource],
+    opened: &OpenedRankEngramShards,
+    threads: usize,
+) -> anyhow::Result<LocalEngramLoadStats> {
+    let rank = opened.rank;
+    let encoding = opened.encoding;
+    let interleaved = opened.interleaved;
+    let weight_bytes = encoding.weight_bytes();
+    let scale_bytes = encoding.scale_bytes();
+    let row_bytes = encoding.row_bytes();
+    ensure!(
+        row_bytes == column_map.row_bytes(),
+        "Engram encoding {encoding:?} row_bytes {row_bytes} differs from column map {}",
+        column_map.row_bytes()
+    );
+    let cols = rank_columns_sorted(column_map, rank)?;
+    if cols.is_empty() {
+        return Ok(LocalEngramLoadStats {
+            blocks: 0,
+            rows: 0,
+            bytes: 0,
+            threads: 0,
+            interleaved,
+        });
+    }
+
+    struct LocalBlockTask<'a> {
+        dst: &'a mut [u8],
+        layer: usize,
+        row_start: u64,
+        row_count: usize,
+    }
+
+    let block_rows = if interleaved {
+        ENGRAM_PAIRED_BLOCK_ROWS
+    } else {
+        ENGRAM_LOCAL_READ_CHUNK_ROWS as u64
+    };
+    let mut tasks: Vec<LocalBlockTask<'_>> = Vec::new();
+    let mut total_rows = 0u64;
+    let mut total_bytes = 0u64;
+    let mut cursor_byte = 0usize;
+    let mut rest = arena;
+
+    for col in &cols {
+        let col_base = usize::try_from(col.remote_base_offset)
+            .context("Engram column remote_base_offset exceeds usize")?;
+        let col_len = usize::try_from(col.byte_len)
+            .context("Engram column byte_len exceeds usize")?;
+        ensure!(
+            col_base >= cursor_byte,
+            "overlapping Engram column at offset {col_base} < {cursor_byte} on rank {rank}"
+        );
+        let gap = col_base - cursor_byte;
+        ensure!(
+            gap <= rest.len(),
+            "Engram column offset {col_base} exceeds rank {rank} arena"
+        );
+        let (_, after_gap) = rest.split_at_mut(gap);
+        ensure!(
+            col_len <= after_gap.len(),
+            "Engram column [{col_base}, +{col_len}) exceeds rank {rank} arena"
+        );
+        let (mut col_slice, after_col) = after_gap.split_at_mut(col_len);
+        rest = after_col;
+        cursor_byte = col_base + col_len;
+
+        let mut offset_rows = 0u64;
+        while offset_rows < col.row_count {
+            let take_u64 = (col.row_count - offset_rows).min(block_rows);
+            let take = usize::try_from(take_u64).context("local read block rows exceeds usize")?;
+            let bytes = take
+                .checked_mul(row_bytes)
+                .context("local read block bytes overflow")?;
+            let (block_dst, tail) = col_slice.split_at_mut(bytes);
+            col_slice = tail;
+            tasks.push(LocalBlockTask {
+                dst: block_dst,
+                layer: col.layer,
+                row_start: col.row_start + offset_rows,
+                row_count: take,
+            });
+            total_rows += take_u64;
+            total_bytes += bytes as u64;
+            offset_rows += take_u64;
+        }
+        debug_assert!(col_slice.is_empty());
+    }
+
+    let expected_rank_bytes = column_map
+        .rank_used_bytes(rank)
+        .with_context(|| format!("missing rank_used_bytes for Spark rank {rank}"))?;
+    ensure!(
+        total_bytes == expected_rank_bytes,
+        "Spark rank {rank} local Engram load planned {total_bytes} B != expected {expected_rank_bytes} B"
+    );
+
+    let blocks = tasks.len();
+    let worker_count = threads.clamp(1, ENGRAM_MAX_LOAD_THREADS).min(blocks.max(1));
+    let queue = Mutex::new(tasks.into_iter());
+    let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let abort = AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                let mut w_buf = if interleaved {
+                    Vec::new()
+                } else {
+                    vec![0u8; ENGRAM_LOCAL_READ_CHUNK_ROWS * weight_bytes]
+                };
+                let mut s_buf = if interleaved {
+                    Vec::new()
+                } else {
+                    vec![0u8; ENGRAM_LOCAL_READ_CHUNK_ROWS * scale_bytes]
+                };
+                loop {
+                    if abort.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let next = queue.lock().unwrap_or_else(|p| p.into_inner()).next();
+                    let Some(task) = next else {
+                        break;
+                    };
+                    let step: anyhow::Result<()> = match &layers[task.layer] {
+                        EngramLayerSource::Interleaved { rows, .. } => {
+                            let runs = build_read_runs(
+                                rows,
+                                &opened.files,
+                                task.row_start,
+                                task.row_count as u64,
+                                row_bytes as u64,
+                            );
+                            runs.and_then(|runs| {
+                                read_runs_into_exact(
+                                    rank,
+                                    &runs,
+                                    task.dst,
+                                    &abort,
+                                    ENGRAM_LOCAL_INTERLEAVED_READ_BYTES,
+                                )
+                            })
+                        }
+                        EngramLayerSource::Paired {
+                            weights, scales, ..
+                        } => (|| {
+                            let w_len = task.row_count * weight_bytes;
+                            let s_len = task.row_count * scale_bytes;
+                            let w_runs = build_read_runs(
+                                weights,
+                                &opened.files,
+                                task.row_start,
+                                task.row_count as u64,
+                                weight_bytes as u64,
+                            )?;
+                            let s_runs = build_read_runs(
+                                scales,
+                                &opened.files,
+                                task.row_start,
+                                task.row_count as u64,
+                                scale_bytes as u64,
+                            )?;
+                            read_runs_into_exact(
+                                rank,
+                                &w_runs,
+                                &mut w_buf[..w_len],
+                                &abort,
+                                w_len,
+                            )?;
+                            read_runs_into_exact(
+                                rank,
+                                &s_runs,
+                                &mut s_buf[..s_len],
+                                &abort,
+                                s_len,
+                            )?;
+                            interleave_paired_chunk_into(
+                                task.dst,
+                                &w_buf[..w_len],
+                                &s_buf[..s_len],
+                                task.row_count,
+                                weight_bytes,
+                                scale_bytes,
+                            )
+                        })(),
+                    };
+                    if let Err(err) = step {
+                        abort.store(true, Ordering::Release);
+                        let mut slot = first_err.lock().unwrap_or_else(|p| p.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(err);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        return Err(err);
+    }
+
+    Ok(LocalEngramLoadStats {
+        blocks,
+        rows: total_rows,
+        bytes: total_bytes,
+        threads: worker_count,
+        interleaved,
+    })
+}
+
+/// Convenience helper combining [`open_and_validate_rank_engram_shards`] and
+/// [`load_rank_engram_from_opened_shards`].
+pub fn load_rank_engram_from_local_mount(
+    arena: &mut [u8],
+    column_map: &EngramColumnMap,
+    layers: &[EngramLayerSource],
+    rank: usize,
+    threads: usize,
+) -> anyhow::Result<LocalEngramLoadStats> {
+    let opened = open_and_validate_rank_engram_shards(column_map, layers, rank)?;
+    load_rank_engram_from_opened_shards(arena, column_map, layers, &opened, threads)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{MappedTable, RowFormat};
     use cuteafd_core::DType;
     use cuteafd_core::remote_arena::{ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES};
-    use nest_push::plan::{Dim, Steps};
 
     fn write_bytes(path: &Path, bytes: &[u8]) {
         std::fs::write(path, bytes).unwrap();
     }
 
-    fn replay_passes_for_rank(
+    fn replay_plan_for_rank(
         mount: &Path,
         plan: &EngramHostPushPlan,
         rank: u32,
         arena_len: usize,
     ) -> Vec<u8> {
         let mut arena = vec![0u8; arena_len];
-        for pass in &plan.passes {
-            for entry in pass.plan.plan.entries.iter().filter(|e| e.rank == rank) {
-                let file_path = mount.join(&pass.plan.plan.files[entry.file as usize]);
-                let source = std::fs::read(&file_path).unwrap();
-                let pattern = &pass.plan.plan.patterns[entry.pattern as usize];
-                for (src, dst) in pattern.runs() {
-                    let s0 = (entry.src_base + src) as usize;
-                    let s1 = s0 + pattern.run as usize;
-                    let d0 = (entry.dst_base + dst) as usize;
-                    let d1 = d0 + pattern.run as usize;
-                    arena[d0..d1].copy_from_slice(&source[s0..s1]);
-                }
+        for entry in plan.plan.plan.entries.iter().filter(|e| e.rank == rank) {
+            let file_path = mount.join(&plan.plan.plan.files[entry.file as usize]);
+            let source = std::fs::read(&file_path).unwrap();
+            let pattern = &plan.plan.plan.patterns[entry.pattern as usize];
+            for (src, dst) in pattern.runs() {
+                let s0 = (entry.src_base + src) as usize;
+                let s1 = s0 + pattern.run as usize;
+                let d0 = (entry.dst_base + dst) as usize;
+                let d1 = d0 + pattern.run as usize;
+                arena[d0..d1].copy_from_slice(&source[s0..s1]);
             }
         }
         arena
     }
 
     #[test]
-    fn paired_fp8_and_nvfp4_plans_match_m2c_row_packer_byte_for_byte_across_ranks() {
+    fn paired_fp8_and_nvfp4_single_pass_block_push_and_local_mount_match_reference_bit_exact() {
         let dir = tempfile::tempdir().unwrap();
-        let layer_cols: [&[u64]; 2] = [&[5, 7, 3, 6], &[4, 8, 2, 5]];
+        // Exercise small, overlap-boundary (<32, ==32, 33), and multi-block column row counts
+        // across 2 layers and 4 Spark ranks.
+        let layer_cols: [&[u64]; 2] = [&[1, 31, 32, 33, 70], &[2, 17, 64, 65, 130]];
 
         for (encoding, row_bytes, w_dtype, s_dtype) in [
             (
@@ -551,7 +1470,7 @@ mod tests {
                 DType::F8E4M3,
             ),
         ] {
-            let map = EngramColumnMap::from_layer_columns(&layer_cols, row_bytes, 3).unwrap();
+            let map = EngramColumnMap::from_layer_columns(&layer_cols, row_bytes, 4).unwrap();
             let w_bytes = encoding.weight_bytes();
             let s_bytes = encoding.scale_bytes();
             let mut tables = Vec::new();
@@ -559,33 +1478,79 @@ mod tests {
 
             for layer in 0..2 {
                 let rows = map.layer_rows(layer).unwrap();
-                let w_path = dir.path().join(format!("{encoding:?}_l{layer}_w.bin"));
-                let s_path = dir.path().join(format!("{encoding:?}_l{layer}_s.bin"));
-                // Non-zero leading header padding inside each shard file to exercise `part.offset`.
-                let w_hdr = 64usize;
-                let s_hdr = 32usize;
-                let mut w_data = vec![0xEEu8; w_hdr + rows as usize * w_bytes];
-                let mut s_data = vec![0xDDu8; s_hdr + rows as usize * s_bytes];
-                for r in 0..rows as usize {
-                    for b in 0..w_bytes {
-                        w_data[w_hdr + r * w_bytes + b] =
-                            ((layer * 97 + r * 31 + b * 7 + 1) % 251) as u8;
+                // Split layer 1 across 2 shards mid-column to verify multi-part slicing.
+                let (w_parts, s_parts) = if layer == 1 {
+                    let split = rows / 2;
+                    let w0_path = dir.path().join(format!("{encoding:?}_l{layer}_w0.bin"));
+                    let w1_path = dir.path().join(format!("{encoding:?}_l{layer}_w1.bin"));
+                    let s0_path = dir.path().join(format!("{encoding:?}_l{layer}_s0.bin"));
+                    let s1_path = dir.path().join(format!("{encoding:?}_l{layer}_s1.bin"));
+                    let mut w0 = vec![0xEEu8; 64 + split as usize * w_bytes];
+                    let mut w1 = vec![0xEEu8; 16 + (rows - split) as usize * w_bytes];
+                    let mut s0 = vec![0xDDu8; 32 + split as usize * s_bytes];
+                    let mut s1 = vec![0xDDu8; 8 + (rows - split) as usize * s_bytes];
+                    for r in 0..rows as usize {
+                        for b in 0..w_bytes {
+                            let val = ((layer * 97 + r * 31 + b * 7 + 1) % 251) as u8;
+                            if (r as u64) < split {
+                                w0[64 + r * w_bytes + b] = val;
+                            } else {
+                                w1[16 + (r - split as usize) * w_bytes + b] = val;
+                            }
+                        }
+                        for b in 0..s_bytes {
+                            let val = ((layer * 53 + r * 19 + b * 13 + 3) % 241) as u8;
+                            if (r as u64) < split {
+                                s0[32 + r * s_bytes + b] = val;
+                            } else {
+                                s1[8 + (r - split as usize) * s_bytes + b] = val;
+                            }
+                        }
                     }
-                    for b in 0..s_bytes {
-                        s_data[s_hdr + r * s_bytes + b] =
-                            ((layer * 53 + r * 19 + b * 13 + 3) % 241) as u8;
+                    write_bytes(&w0_path, &w0);
+                    write_bytes(&w1_path, &w1);
+                    write_bytes(&s0_path, &s0);
+                    write_bytes(&s1_path, &s1);
+                    (
+                        vec![
+                            TablePart { path: w0_path, offset: 64, rows: split },
+                            TablePart { path: w1_path, offset: 16, rows: rows - split },
+                        ],
+                        vec![
+                            TablePart { path: s0_path, offset: 32, rows: split },
+                            TablePart { path: s1_path, offset: 8, rows: rows - split },
+                        ],
+                    )
+                } else {
+                    let w_path = dir.path().join(format!("{encoding:?}_l{layer}_w.bin"));
+                    let s_path = dir.path().join(format!("{encoding:?}_l{layer}_s.bin"));
+                    let mut w_data = vec![0xEEu8; 64 + rows as usize * w_bytes];
+                    let mut s_data = vec![0xDDu8; 32 + rows as usize * s_bytes];
+                    for r in 0..rows as usize {
+                        for b in 0..w_bytes {
+                            w_data[64 + r * w_bytes + b] =
+                                ((layer * 97 + r * 31 + b * 7 + 1) % 251) as u8;
+                        }
+                        for b in 0..s_bytes {
+                            s_data[32 + r * s_bytes + b] =
+                                ((layer * 53 + r * 19 + b * 13 + 3) % 241) as u8;
+                        }
                     }
-                }
-                write_bytes(&w_path, &w_data);
-                write_bytes(&s_path, &s_data);
+                    write_bytes(&w_path, &w_data);
+                    write_bytes(&s_path, &s_data);
+                    (
+                        vec![TablePart { path: w_path, offset: 64, rows }],
+                        vec![TablePart { path: s_path, offset: 32, rows }],
+                    )
+                };
 
                 // SAFETY: immutable temp files outlive the MappedTables in this test.
                 let wt = unsafe {
-                    MappedTable::single(&w_path, w_hdr as u64, rows, RowFormat::of(w_dtype.clone(), w_bytes).unwrap())
+                    MappedTable::open(&w_parts, RowFormat::of(w_dtype.clone(), w_bytes).unwrap())
                         .unwrap()
                 };
                 let st = unsafe {
-                    MappedTable::single(&s_path, s_hdr as u64, rows, RowFormat::of(s_dtype.clone(), s_bytes).unwrap())
+                    MappedTable::open(&s_parts, RowFormat::of(s_dtype.clone(), s_bytes).unwrap())
                         .unwrap()
                 };
                 let table = match encoding {
@@ -596,54 +1561,85 @@ mod tests {
                 tables.push(table);
             }
 
-            let push_plan = build_engram_host_push_plan(dir.path(), &map, &sources).unwrap();
-            assert!(!push_plan.interleaved);
-            assert_eq!(push_plan.encoding, encoding);
-            assert_eq!(push_plan.passes.len(), 2);
-            assert_eq!(push_plan.passes[0].kind, EngramPushPassKind::Weights);
-            assert_eq!(push_plan.passes[1].kind, EngramPushPassKind::Scales);
+            // Reference packed bytes from `EngramTable::pack_row_range`.
+            let reference: Vec<Vec<u8>> = (0..2)
+                .map(|layer| {
+                    let rows = map.layer_rows(layer).unwrap() as usize;
+                    let mut buf = vec![0u8; rows * row_bytes];
+                    tables[layer].pack_row_range(0, rows, &mut buf, false).unwrap();
+                    buf
+                })
+                .collect();
 
-            // Verify exact strided Pattern shapes emitted for weights and scales.
-            for pat in &push_plan.passes[0].plan.plan.patterns {
-                assert_eq!(pat.run as usize, w_bytes);
-                assert_eq!(pat.dims.len(), 1);
-                assert_eq!(pat.dims[0].src_stride as usize, w_bytes);
-                assert_eq!(pat.dims[0].dst_stride as usize, row_bytes);
-                assert!(matches!(pat.dims[0].steps, Steps::Count(_)));
-            }
-            for pat in &push_plan.passes[1].plan.plan.patterns {
-                assert_eq!(pat.run as usize, s_bytes);
-                assert_eq!(pat.dims.len(), 1);
-                assert_eq!(pat.dims[0].src_stride as usize, s_bytes);
-                assert_eq!(pat.dims[0].dst_stride as usize, row_bytes);
-                assert!(matches!(pat.dims[0].steps, Steps::Count(_)));
+            // 1. Test multiple block sizes (1, 16, 32, 33, 64, default) for SparkNest single-pass
+            //    contiguous push + multi-core in-place interleave.
+            for block_rows in [1u64, 16, 32, 33, 64, ENGRAM_PAIRED_BLOCK_ROWS] {
+                let push_plan =
+                    build_engram_host_push_plan_with_block_rows(dir.path(), &map, &sources, block_rows)
+                        .unwrap();
+                assert!(!push_plan.interleaved);
+                assert_eq!(push_plan.encoding, encoding);
+                assert_eq!(push_plan.kind, EngramPushPassKind::PairedBlocks { block_rows });
+                // Every single SparkNest pattern MUST be 100% contiguous (zero strided patterns!).
+                for pat in &push_plan.plan.plan.patterns {
+                    assert!(
+                        pat.dims.is_empty(),
+                        "expected 100% contiguous pattern for block_rows={block_rows}, got {pat:?}"
+                    );
+                }
+
+                let mut rank_arenas: Vec<Vec<u8>> = (0..4u32)
+                    .map(|r| {
+                        let used = map.rank_used_bytes(r as usize).unwrap() as usize;
+                        replay_plan_for_rank(dir.path(), &push_plan, r, used)
+                    })
+                    .collect();
+
+                for (rank, arena) in rank_arenas.iter_mut().enumerate() {
+                    let stats = interleave_rank_paired_blocks_parallel(
+                        arena, &map, rank, encoding, block_rows, 4,
+                    )
+                    .unwrap();
+                    assert_eq!(stats.bytes, map.rank_used_bytes(rank).unwrap());
+                }
+
+                for layer in 0..2 {
+                    let rows = map.layer_rows(layer).unwrap();
+                    for row in 0..rows {
+                        let loc = map.locate(layer, row).unwrap();
+                        let off = loc.remote_offset as usize;
+                        assert_eq!(
+                            &rank_arenas[loc.rank][off..off + row_bytes],
+                            &reference[layer][row as usize * row_bytes..(row as usize + 1) * row_bytes],
+                            "SparkNest PairedBlocks(block_rows={block_rows}) {encoding:?} layer {layer} row {row} mismatch"
+                        );
+                    }
+                }
             }
 
-            // Replay all ranks and verify every single row matches M2c `EngramTable::pack_row_range`
-            // at exact `EngramColumnMap::locate(layer, row)` offsets!
-            let rank_arenas: Vec<Vec<u8>> = (0..3u32)
-                .map(|r| {
-                    let used = map.rank_used_bytes(r as usize).unwrap() as usize;
-                    replay_passes_for_rank(dir.path(), &push_plan, r, used)
+            // 2. Test direct Spark-local parallel mount loader across 4 threads.
+            let local_arenas: Vec<Vec<u8>> = (0..4)
+                .map(|rank| {
+                    let used = map.rank_used_bytes(rank).unwrap() as usize;
+                    let mut arena = vec![0xAAu8; used];
+                    let stats =
+                        load_rank_engram_from_local_mount(&mut arena, &map, &sources, rank, 4)
+                            .unwrap();
+                    assert_eq!(stats.bytes, used as u64);
+                    assert!(!stats.interleaved);
+                    arena
                 })
                 .collect();
 
             for layer in 0..2 {
                 let rows = map.layer_rows(layer).unwrap();
-                let mut m2c_packed = vec![0u8; rows as usize * row_bytes];
-                tables[layer]
-                    .pack_row_range(0, rows as usize, &mut m2c_packed, false)
-                    .unwrap();
                 for row in 0..rows {
                     let loc = map.locate(layer, row).unwrap();
                     let off = loc.remote_offset as usize;
-                    let actual = &rank_arenas[loc.rank][off..off + row_bytes];
-                    let expected =
-                        &m2c_packed[row as usize * row_bytes..(row as usize + 1) * row_bytes];
                     assert_eq!(
-                        actual, expected,
-                        "{encoding:?} layer {layer} row {row} (rank {}, off {off}) mismatch",
-                        loc.rank
+                        &local_arenas[loc.rank][off..off + row_bytes],
+                        &reference[layer][row as usize * row_bytes..(row as usize + 1) * row_bytes],
+                        "SparkLocalMount {encoding:?} layer {layer} row {row} mismatch"
                     );
                 }
             }
@@ -651,9 +1647,8 @@ mod tests {
     }
 
     #[test]
-    fn pre_interleaved_multipart_plan_emits_single_contiguous_pass_matching_m2c_packer() {
+    fn pre_interleaved_multipart_plan_and_local_mount_fast_path_match_reference() {
         let dir = tempfile::tempdir().unwrap();
-        // Layer 0 split across two shards mid-column (7 + 9 = 16 rows over columns [5, 6, 5]).
         let layer_cols: [&[u64]; 1] = [&[5, 6, 5]];
         let map = EngramColumnMap::from_layer_columns(&layer_cols, ENGRAM_FP8_ROW_BYTES, 2).unwrap();
 
@@ -673,16 +1668,8 @@ mod tests {
         write_bytes(&p1_path, &make_rows(7, 9));
 
         let parts = vec![
-            TablePart {
-                path: p0_path,
-                offset: 0,
-                rows: 7,
-            },
-            TablePart {
-                path: p1_path,
-                offset: 0,
-                rows: 9,
-            },
+            TablePart { path: p0_path, offset: 0, rows: 7 },
+            TablePart { path: p1_path, offset: 0, rows: 9 },
         ];
         // SAFETY: immutable temp files live for this test.
         let mt = unsafe {
@@ -693,19 +1680,18 @@ mod tests {
         let sources = vec![EngramLayerSource::from_engram_table(&table)];
         let plan = build_engram_host_push_plan(dir.path(), &map, &sources).unwrap();
         assert!(plan.interleaved);
-        assert_eq!(plan.passes.len(), 1);
-        assert_eq!(plan.passes[0].kind, EngramPushPassKind::Interleaved);
-        // Contiguous entries have zero strided dims (single contiguous run per slice).
-        for pat in &plan.passes[0].plan.plan.patterns {
+        assert_eq!(plan.kind, EngramPushPassKind::Interleaved);
+        for pat in &plan.plan.plan.patterns {
             assert!(pat.dims.is_empty(), "expected contiguous run, got {pat:?}");
         }
 
         let mut expected_all = vec![0u8; 16 * ENGRAM_FP8_ROW_BYTES];
         table.pack_row_range(0, 16, &mut expected_all, false).unwrap();
 
-        let arenas: Vec<Vec<u8>> = (0..2u32)
+        // SparkNest contiguous fast-path (zero interleave).
+        let pushed_arenas: Vec<Vec<u8>> = (0..2u32)
             .map(|r| {
-                replay_passes_for_rank(
+                replay_plan_for_rank(
                     dir.path(),
                     &plan,
                     r,
@@ -713,19 +1699,71 @@ mod tests {
                 )
             })
             .collect();
+        // Spark-local direct pread fast-path (zero interleave).
+        let local_arenas: Vec<Vec<u8>> = (0..2)
+            .map(|r| {
+                let used = map.rank_used_bytes(r).unwrap() as usize;
+                let mut arena = vec![0x55u8; used];
+                let stats = load_rank_engram_from_local_mount(&mut arena, &map, &sources, r, 4).unwrap();
+                assert!(stats.interleaved);
+                assert_eq!(stats.bytes, used as u64);
+                arena
+            })
+            .collect();
+
         for row in 0..16u64 {
             let loc = map.locate(0, row).unwrap();
             let off = loc.remote_offset as usize;
-            assert_eq!(
-                &arenas[loc.rank][off..off + ENGRAM_FP8_ROW_BYTES],
-                &expected_all[row as usize * ENGRAM_FP8_ROW_BYTES
-                    ..(row as usize + 1) * ENGRAM_FP8_ROW_BYTES]
-            );
+            let expected = &expected_all
+                [row as usize * ENGRAM_FP8_ROW_BYTES..(row as usize + 1) * ENGRAM_FP8_ROW_BYTES];
+            assert_eq!(&pushed_arenas[loc.rank][off..off + ENGRAM_FP8_ROW_BYTES], expected);
+            assert_eq!(&local_arenas[loc.rank][off..off + ENGRAM_FP8_ROW_BYTES], expected);
         }
     }
 
     #[test]
-    fn route_selection_uses_sparknest_push_or_falls_back_to_coordinator_rdma_write() {
+    fn spark_local_mount_refuses_missing_or_truncated_shard_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let w_present = dir.path().join("engram_weights_present.safetensors");
+        let s_missing = dir.path().join("engram_scales_missing.safetensors");
+        write_bytes(&w_present, &[0u8; 4 * 256]);
+        let cols: [&[u64]; 1] = [&[4]];
+        let map = EngramColumnMap::from_layer_columns(&cols, ENGRAM_FP8_ROW_BYTES, 1).unwrap();
+        let missing_layers = vec![EngramLayerSource::Paired {
+            encoding: EngramEncoding::Fp8,
+            weights: vec![TablePart { path: w_present.clone(), offset: 0, rows: 4 }],
+            scales: vec![TablePart { path: s_missing.clone(), offset: 0, rows: 4 }],
+        }];
+
+        let err = open_and_validate_rank_engram_shards(&map, &missing_layers, 0)
+            .err()
+            .expect("missing Engram shard must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("engram_scales_missing.safetensors"),
+            "missing-shard refusal must name exact shard path: {msg}"
+        );
+
+        // Truncated shard also refuses cleanly by exact shard path before reading.
+        let s_trunc = dir.path().join("engram_scales_truncated.safetensors");
+        write_bytes(&s_trunc, &[0u8; 3 * 8]); // 1 row short!
+        let trunc_layers = vec![EngramLayerSource::Paired {
+            encoding: EngramEncoding::Fp8,
+            weights: vec![TablePart { path: w_present, offset: 0, rows: 4 }],
+            scales: vec![TablePart { path: s_trunc, offset: 0, rows: 4 }],
+        }];
+        let err = open_and_validate_rank_engram_shards(&map, &trunc_layers, 0)
+            .err()
+            .expect("truncated Engram shard must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("engram_scales_truncated.safetensors") && msg.contains("truncated"),
+            "truncated-shard refusal must name exact shard path: {msg}"
+        );
+    }
+
+    #[test]
+    fn route_selection_chooses_sparknest_push_or_spark_local_mount() {
         let dir = tempfile::tempdir().unwrap();
         let shard_a = dir.path().join("a.safetensors");
         let shard_b = dir.path().join("b.safetensors");
@@ -733,20 +1771,12 @@ mod tests {
         write_bytes(&shard_b, &[0u8; 16]);
         let layers = vec![EngramLayerSource::Paired {
             encoding: EngramEncoding::Fp8,
-            weights: vec![TablePart {
-                path: shard_a.clone(),
-                offset: 0,
-                rows: 1,
-            }],
-            scales: vec![TablePart {
-                path: shard_b.clone(),
-                offset: 0,
-                rows: 1,
-            }],
+            weights: vec![TablePart { path: shard_a.clone(), offset: 0, rows: 1 }],
+            scales: vec![TablePart { path: shard_b, offset: 0, rows: 1 }],
         }];
 
-        // Non-SparkNest existing directory -> clean fallback to CoordinatorRdmaWrite.
-        let non_ns = select_engram_fill_route_with(
+        // Non-SparkNest existing directory -> SparkLocalMount.
+        let non_ns = select_engram_load_route_with(
             dir.path(),
             &layers,
             Err(std::io::Error::new(
@@ -756,20 +1786,20 @@ mod tests {
             |_| true,
         )
         .unwrap();
-        assert!(matches!(non_ns, EngramFillRoute::CoordinatorRdmaWrite { .. }));
+        assert!(matches!(non_ns, EngramLoadRoute::SparkLocalMount { .. }));
 
-        // SparkNest namespace where one shard lacks xattr -> clean fallback to CoordinatorRdmaWrite.
-        let partial = select_engram_fill_route_with(
+        // SparkNest namespace where one shard lacks xattr -> SparkLocalMount.
+        let partial = select_engram_load_route_with(
             dir.path(),
             &layers,
             Ok((dir.path().to_path_buf(), "spark0".into())),
             |p| p == shard_a.as_path(),
         )
         .unwrap();
-        assert!(matches!(partial, EngramFillRoute::CoordinatorRdmaWrite { .. }));
+        assert!(matches!(partial, EngramLoadRoute::SparkLocalMount { .. }));
 
         // SparkNest namespace where all shards are pushable -> SparkNestPush!
-        let push = select_engram_fill_route_with(
+        let push = select_engram_load_route_with(
             dir.path(),
             &layers,
             Ok((dir.path().to_path_buf(), "spark0".into())),
@@ -778,7 +1808,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             push,
-            EngramFillRoute::SparkNestPush {
+            EngramLoadRoute::SparkNestPush {
                 mount: dir.path().to_path_buf(),
                 host: "spark0".into(),
             }
@@ -786,66 +1816,23 @@ mod tests {
     }
 
     #[test]
-    fn invalid_engram_push_plan_inputs_and_overlapping_patterns_fail_closed() {
+    fn invalid_engram_push_plan_inputs_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("data.bin");
         write_bytes(&file, &[0u8; 4096]);
         let cols: [&[u64]; 1] = [&[4]];
         let map = EngramColumnMap::from_layer_columns(&cols, ENGRAM_FP8_ROW_BYTES, 2).unwrap();
 
-        // Row count mismatch fails closed.
         let bad_rows = vec![EngramLayerSource::Interleaved {
             encoding: EngramEncoding::Fp8,
-            rows: vec![TablePart {
-                path: file.clone(),
-                offset: 0,
-                rows: 3,
-            }],
+            rows: vec![TablePart { path: file.clone(), offset: 0, rows: 3 }],
         }];
         assert!(build_engram_host_push_plan(dir.path(), &map, &bad_rows).is_err());
 
-        // Encoding row width mismatch (NVFP4 source against FP8 map) fails closed.
         let bad_enc = vec![EngramLayerSource::Interleaved {
             encoding: EngramEncoding::Nvfp4,
-            rows: vec![TablePart {
-                path: file.clone(),
-                offset: 0,
-                rows: 4,
-            }],
+            rows: vec![TablePart { path: file, offset: 0, rows: 4 }],
         }];
         assert!(build_engram_host_push_plan(dir.path(), &map, &bad_enc).is_err());
-
-        // Single Plan attempting overlapping strided weight+scale entries is rejected by Plan::check.
-        let mut builder = Builder::new(dir.path(), vec![4096]);
-        let col = map.layer_columns(0).unwrap()[0];
-        let part = TablePart {
-            path: file,
-            offset: 0,
-            rows: 4,
-        };
-        builder
-            .engram_column(std::slice::from_ref(&part), &col, 256, 0, 264)
-            .unwrap();
-        builder
-            .engram_column(std::slice::from_ref(&part), &col, 8, 256, 264)
-            .unwrap();
-        let err = builder.finish().unwrap_err();
-        assert!(
-            matches!(err, BuildError::Check(nest_push::plan::PlanError::Overlap(0, 1, 0))),
-            "expected Overlap error, got {err:?}"
-        );
-
-        // Strided pattern whose stride is smaller than run fails closed in Builder::rows.
-        let _ = Dim {
-            steps: Steps::Count(2),
-            src_stride: 256,
-            dst_stride: 200,
-        };
-        let mut b2 = Builder::new(dir.path(), vec![4096]);
-        let bad_col = EngramColumnAssignment {
-            byte_len: 4 * 264,
-            ..col
-        };
-        assert!(b2.engram_column(&[part], &bad_col, 256, 20, 264).is_err());
     }
 }

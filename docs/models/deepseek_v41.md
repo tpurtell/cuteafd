@@ -52,23 +52,40 @@ There is no separate scale-only preload. `ENGRAM_WARM` warms the whole mapped ta
   fully preloaded locally, `ENGRAM_WARM=off`, and Spark leftovers fit after
   `remote-arena/kv` (`HOST_CACHE_PLACEMENT=spark` always reserves KV first);
   if a Spark declines during startup, every sibling unmaps cleanly and
-  serving falls back to mapped-only local (`preloaded_bytes=0`). Unqualified
-  topologies (`2× RTX + 4× Spark`, `6× Spark`, `3× Spark`, `0× Spark`) and
-  `NVFP4` remain `local` under `auto` with an explicit reason. Sealed Cell 1
-  (`1× RTX + 4× Spark`, `DeepSeek-V4.1-Flash-1017`, FP8, `SparkNestPush`)
-  RFC `#425` qualification results: G2 exactness/fidelity `KL delta = 0.0`
-  (`4/4` greedy byte-exact, `10/10` `spec_lossless_set`, `cache_exact` PASS,
-  `other_bytes = 0`); G3 decode C1 `1.015×` (95% CI `[1.006×, 1.025×]`),
-  C8 `1.046×` (median `1.030×`), C16 `1.009×` (median `1.020×`) with zero
-  steady-state graph captures and zero thermal confounds; G3 prefill 8K
-  `0.973×` (w56 `0.994×`) / 32K `0.987×` (w56 `0.992×`) with `6/6` exact
-  text; G4 interference `1.338 µs/rank` decode RDMA READ (`≤ 50 µs` budget),
-  `-0.30%` Spark CPU delta (`< 2%` budget), `-8.11%` MoE TPOT p99 (`38.19` vs
-  `41.56 ms`, `≤ +5%` budget); G5(a) mid-burst Spark kill `drain_ms = 9.19 ms`
-  (`≤ 500 ms`), `0` hung requests, `0` HTTP 500s, `/health` HTTP 503; G5(b)
-  real Spark memory refusal `4/4` transitions PASS (selected Spark -> genuine
-  headroom decline -> siblings released `0 B` -> mapped-only local fallback
-  `preloaded_bytes = 0`, `other_bytes = 0`); G6 exact accounting
+  serving falls back to mapped-only local (`preloaded_bytes=0`). Spark
+  arenas populate via single-pass contiguous SparkNest bulk push on
+  SparkNest checkpoints (`PairedBlocks` with 16-core in-place interleave in
+  `~0.73 s`/Spark on paired FP8, cutting cold start from `173.0 s` to
+  `105.5 s` vs `57.9 s` local; zero-interleave `Interleaved` on `StridedPLE`
+  at `75.9 s` total / `12.5 s` push at `16.2 GB/s` aggregate) and via
+  Spark-local parallel mount reads (`9.8–10.7 s` read+interleave at
+  `19.0 GB/s` aggregate, fail-closed by missing shard path) on local/NFS
+  checkpoints. Unqualified topologies
+  (`2× RTX + 4× Spark`, `6× Spark`, `3× Spark`, `0× Spark`) and encodings
+  (`NVFP4`, `EXL3`) remain `local` under `auto` with an explicit reason;
+  Cell 1 qualification receipts are on 96 GB RTX PRO 6000 cards (on 32 GB
+  cards such as RTX 5090, `auto` only promotes when Spark leftovers fit
+  after vision/experts/KV). Sealed Cell 1 (`1× RTX PRO 6000 96 GB +
+  4× Spark`, `DeepSeek-V4.1-Flash-1017`, FP8, `SparkNestPush` and
+  `SparkLocalMount`) RFC `#425` qualification results: G2 exactness/fidelity
+  `KL delta = 0.0` (`10/10` greedy byte-exact across `local`, `SparkNestPush`,
+  and `SparkLocalMount`, `10/10` `spec_lossless_set`, `cache_exact` PASS,
+  `other_bytes = 0`); G3 decode C1 `1.015×` geomean (95% CI
+  `[1.006×, 1.025×]`), C8 `1.046×` geomean (`1.030×` paired median), C16
+  `1.009×` geomean (`1.020×` paired median) with zero steady-state graph
+  captures and zero thermal confounds; G3 prefill 8K matched pair
+  `1.001×` paired median / `0.995×` geomean (`0/0` steady-state graph
+  captures, `0.0 s` thermal slowdown / hw brake, `6/6` exact text; prior
+  `w75` 3-pair `0.973×` geomean / `0.968×` paired median) and 32K `0.987×`
+  geomean / `0.977×` paired median (`w56` `0.992×` geomean / `0.978×`
+  paired median); G4 interference
+  `1.338 µs/rank` decode RDMA READ (`≤ 50 µs` budget), `-0.30%` Spark CPU
+  delta (`< 2%` budget), `-8.11%` MoE TPOT p99 (`38.19` vs `41.56 ms`,
+  `≤ +5%` budget); G5(a) mid-burst Spark kill `drain_ms = 5.25–5.36 ms`
+  (`≤ 500 ms`), `0` hung requests, `0` HTTP 500s, `/health` HTTP 503;
+  G5(b) real Spark memory refusal `4/4` transitions PASS (selected Spark ->
+  genuine headroom decline -> siblings released `0 B` -> mapped-only local
+  fallback `preloaded_bytes = 0`, `other_bytes = 0`); G6 exact accounting
   `other_bytes = 0` active and post-fallback.
 - Routed experts run on 2, 3, 4 or 6 Spark ranks over `expertd-native`
   (MXFP4, EXL3 K2–K4, or ModelOpt NVFP4); mHC hyper-connections mix the

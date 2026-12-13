@@ -75,11 +75,7 @@ impl RemoteArenaAccess {
             | CUTEAFD_REMOTE_ARENA_ACCESS_REMOTE_READ
             | CUTEAFD_REMOTE_ARENA_ACCESS_REMOTE_WRITE,
     );
-    /// Temporary Spark Engram fill MR before read-only re-registration (RFC §1, §4b).
-    pub const ENGRAM_FILL: Self = Self(
-        CUTEAFD_REMOTE_ARENA_ACCESS_LOCAL_WRITE | CUTEAFD_REMOTE_ARENA_ACCESS_REMOTE_WRITE,
-    );
-    /// Immutable Spark Engram serving MR after fill completes (RFC §1, §4b).
+    /// Immutable Spark Engram serving MR (`REMOTE_READ` only, RFC §1, §4b).
     pub const ENGRAM_SERVING: Self = Self(CUTEAFD_REMOTE_ARENA_ACCESS_REMOTE_READ);
 
     pub const fn from_bits(bits: u32) -> Option<Self> {
@@ -475,13 +471,6 @@ mod tests {
         assert_eq!(
             RemoteArenaAccess::from_bits(CUTEAFD_REMOTE_ARENA_ACCESS_REMOTE_READ),
             Some(RemoteArenaAccess::ENGRAM_SERVING)
-        );
-        assert_eq!(
-            RemoteArenaAccess::from_bits(
-                CUTEAFD_REMOTE_ARENA_ACCESS_LOCAL_WRITE
-                    | CUTEAFD_REMOTE_ARENA_ACCESS_REMOTE_WRITE
-            ),
-            Some(RemoteArenaAccess::ENGRAM_FILL)
         );
         assert_eq!(
             RemoteArenaAccess::from_bits(

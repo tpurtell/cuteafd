@@ -40,6 +40,14 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
     let mapped_scale_preload_bytes =
         cuteafd_loader::plan::mapped_scale_preload_bytes(args.mapped_scale_preload_gib)?;
     if args.engram_placement.into_mode() == cuteafd_core::remote_arena::EngramPlacementMode::Spark
+        && args.engram_warm
+    {
+        return Err(PlanError::InvalidOption {
+            option: "--engram-warm",
+            reason: "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on".into(),
+        });
+    }
+    if args.engram_placement.into_mode() == cuteafd_core::remote_arena::EngramPlacementMode::Spark
         && mapped_scale_preload_bytes > 0
     {
         return Err(PlanError::InvalidOption {
@@ -82,6 +90,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 },
                 host_cache_placement: args.host_cache_placement.into_mode(),
                 engram_placement: args.engram_placement.into_mode(),
+                engram_warm: args.engram_warm,
                 media_cache_bytes: args.media_cache_bytes,
                 rtx_bytes: vec![coordinator_bytes(args); args.rtx],
                 spark_allocation_budget_bytes: args.memory.spark_memory_cap,
@@ -907,6 +916,12 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
                 .map_err(|_| anyhow::anyhow!("ENGRAM_PLACEMENT must be auto, local or spark"))?;
         }
     }
+    if !args.explicit_settings.contains("engram_warm") {
+        if let Some(value) = get("ENGRAM_WARM") {
+            anyhow::ensure!(matches!(value.as_str(), "on" | "off"), "ENGRAM_WARM must be on or off");
+            args.engram_warm = value == "on";
+        }
+    }
     if args.rtx_expert_layers.is_none() { args.rtx_expert_layers = get("RTX_EXPERT_LAYERS").filter(|v| *v != "auto").map(|v| v.parse().map_err(anyhow::Error::msg)).transpose()?; }
     Ok(())
 }
@@ -1335,6 +1350,12 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
                 && !args.explicit_settings.contains("engram_placement")
                 && get("ENGRAM_PLACEMENT").is_none(),
             "ENGRAM_PLACEMENT is only supported for DeepSeek V4.1"
+        );
+        anyhow::ensure!(
+            !args.engram_warm
+                && !args.explicit_settings.contains("engram_warm")
+                && get("ENGRAM_WARM").is_none(),
+            "ENGRAM_WARM is only supported for DeepSeek V4.1"
         );
     }
     resolve_kv_config(args, family, cfg)?;
@@ -5718,6 +5739,7 @@ mod tests {
             host_cache_bytes: crate::shared::prefix::HostBudget::Auto,
             host_cache_placement: crate::shared::prefix::HostCachePlacementArg::Auto,
             engram_placement: crate::cli::EngramPlacementArg::Auto,
+            engram_warm: false,
             media_cache_bytes: None,
             prefix_cache_entries: None,
             prefix_cache_mark_mib: 2048,
@@ -8292,10 +8314,29 @@ mod tests {
             "{err}"
         );
 
-        // 5. Config family scope: non-V4.1 rejects ENGRAM_PLACEMENT and HOST_CACHE_PLACEMENT=spark.
+        // 4b. Explicit --engram-placement spark + --engram-warm refuses cleanly, while
+        //     `ENGRAM_PLACEMENT=auto` + `--engram-warm` forwards `engram_warm: true`.
+        let mut warm_conflict = a.clone();
+        warm_conflict.engram_warm = true;
+        let err = options(&warm_conflict).unwrap_err();
+        assert!(
+            err.to_string().contains("ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"),
+            "{err}"
+        );
+        let mut warm_auto = a.clone();
+        warm_auto.engram_placement = crate::cli::EngramPlacementArg::Auto;
+        warm_auto.engram_warm = true;
+        assert!(options(&warm_auto).unwrap().layout.unwrap().engram_warm);
+
+        // 5. Config family scope: non-V4.1 rejects ENGRAM_PLACEMENT, ENGRAM_WARM, and HOST_CACHE_PLACEMENT=spark.
         let mut non_v41 = args(model, 4, false);
         non_v41.engram_placement = crate::cli::EngramPlacementArg::Spark;
         let err = resolve_family_config(&mut non_v41, "glm5", &empty_cfg).unwrap_err();
+        assert!(err.to_string().contains("DeepSeek V4.1"), "{err}");
+
+        let mut non_v41_warm = args(model, 4, false);
+        non_v41_warm.engram_warm = true;
+        let err = resolve_family_config(&mut non_v41_warm, "glm5", &empty_cfg).unwrap_err();
         assert!(err.to_string().contains("DeepSeek V4.1"), "{err}");
 
         let mut non_v41_hc = args(model, 4, false);
@@ -8307,5 +8348,12 @@ mod tests {
         v41_ok.engram_placement = crate::cli::EngramPlacementArg::Spark;
         v41_ok.host_cache_placement = crate::shared::prefix::HostCachePlacementArg::Spark;
         resolve_family_config(&mut v41_ok, "deepseek_v41", &empty_cfg).unwrap();
+
+        let mut v41_warm_cfg = args(model, 4, false);
+        let mut warm_cfg = std::collections::BTreeMap::new();
+        warm_cfg.insert("ENGRAM_WARM".into(), "on".into());
+        resolve_config(&mut v41_warm_cfg, &warm_cfg).unwrap();
+        assert!(v41_warm_cfg.engram_warm);
+        resolve_family_config(&mut v41_warm_cfg, "deepseek_v41", &warm_cfg).unwrap();
     }
 }

@@ -498,7 +498,6 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             std::sync::Arc::clone(&lib),
             &args.peers,
             pending,
-            &catalog,
         );
         super::resolve_live_spark_engram_outcome(&mut pool, outcome)?
     } else {

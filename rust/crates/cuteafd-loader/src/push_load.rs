@@ -252,6 +252,12 @@ impl PushClient {
         Ok(Self { socket, timeout, setting: "push socket" })
     }
 
+    /// Whether the configured SparkNest push endpoint is present on this host
+    /// (abstract `@...` endpoints are treated as available; filesystem paths must exist).
+    pub fn socket_available(&self) -> bool {
+        self.socket.starts_with('@') || Path::new(&self.socket).exists()
+    }
+
     /// Open the hub group(s) for `plan` and upload it. A plan whose `Create`
     /// request would pass the push message limit is split by rank into
     /// several hub groups (see [`setup`]); each rank joins its own part. A

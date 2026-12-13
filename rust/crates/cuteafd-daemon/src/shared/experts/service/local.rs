@@ -469,7 +469,7 @@ fn spawn_classified_connection<D, F>(
     }
 }
 
-struct SettledRemoteEngramPush {
+struct SettledRemoteEngramLoad {
     arena: Option<cuteafd_ffi::thp_arena::ThpHostArena>,
     outcome: cuteafd_core::RemoteEngramAdmissionOutcome,
     arena_bytes: usize,
@@ -477,18 +477,19 @@ struct SettledRemoteEngramPush {
     passes_committed: usize,
 }
 
-/// Settles any requested SparkNest Remote Engram host-arena push prior to `ModelAdmissionResponse`
-/// ack across both empty-selection and expert-serving Spark workers, keeping outcome mapping and
+/// Settles any requested Remote Engram host-arena load (either SparkNest contiguous bulk push or
+/// Spark-local parallel mount read) prior to `ModelAdmissionResponse` ack across both
+/// empty-selection and expert-serving Spark workers, keeping outcome mapping and
 /// warning/rejection behavior identical across both worker paths (Review `#1729 Nit 1`).
-fn settle_remote_engram_push(
+fn settle_remote_engram_load(
     library: &NativeLibrary,
     config: &NativeExpertServiceConfig,
     stream: &mut std::net::TcpStream,
     remote_engram: Option<cuteafd_transport::worker_selection::RemoteEngramSelection>,
     worker_role: &'static str,
-) -> Result<SettledRemoteEngramPush> {
-    let Some(engram) = remote_engram.filter(|engram| engram.push_host_arena) else {
-        return Ok(SettledRemoteEngramPush {
+) -> Result<SettledRemoteEngramLoad> {
+    let Some(engram) = remote_engram else {
+        return Ok(SettledRemoteEngramLoad {
             arena: None,
             outcome: cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested,
             arena_bytes: 0,
@@ -496,18 +497,27 @@ fn settle_remote_engram_push(
             passes_committed: 0,
         });
     };
-    // Settle the SparkNest push group AND convert to `ThpHostArena` BEFORE
-    // acknowledging `ModelAdmissionResponse` (Review #1714 (1)).
-    let pushed = super::push::catch_startup("Remote Engram host-arena push", || {
-        super::push::load_remote_engram_host_arena(library, config, engram, stream)
-    });
-    match pushed {
+    let loaded = if engram.push_host_arena {
+        // Settle the SparkNest push group, interleave if paired, AND convert to `ThpHostArena`
+        // BEFORE acknowledging `ModelAdmissionResponse` (Review #1714 (1)).
+        super::push::catch_startup("Remote Engram host-arena push", || {
+            super::push::load_remote_engram_host_arena(library, config, engram, stream)
+        })
+    } else {
+        // Non-SparkNest local/NFS snapshot: each Spark opens its required Engram shards directly
+        // and reads/interleaves its assigned columns in parallel (zero coordinator involvement;
+        // missing/truncated shards fail closed by exact shard path).
+        super::push::catch_startup("Remote Engram local-mount load", || {
+            super::push::load_remote_engram_local_mount(config, engram)
+        })
+    };
+    match loaded {
         Ok(super::push::RemoteEngramPushOutcome::Accepted {
             arena,
             arena_bytes,
             delivered_bytes,
             passes_committed,
-        }) => Ok(SettledRemoteEngramPush {
+        }) => Ok(SettledRemoteEngramLoad {
             arena: Some(arena),
             outcome: cuteafd_core::RemoteEngramAdmissionOutcome::Accepted,
             arena_bytes,
@@ -518,10 +528,11 @@ fn settle_remote_engram_push(
             tracing::warn!(
                 rank = config.rank,
                 worker_role,
+                push_host_arena = engram.push_host_arena,
                 %reason,
-                "Spark worker Remote Engram host-arena push declined cleanly; continuing without prepopulated arena"
+                "Spark worker Remote Engram host-arena load declined cleanly; continuing without prepopulated arena"
             );
-            Ok(SettledRemoteEngramPush {
+            Ok(SettledRemoteEngramLoad {
                 arena: None,
                 outcome: cuteafd_core::RemoteEngramAdmissionOutcome::Declined { reason },
                 arena_bytes: 0,
@@ -967,7 +978,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     return Err(error);
                 }
             };
-            let settled_engram = settle_remote_engram_push(
+            let settled_engram = settle_remote_engram_load(
                 &library,
                 &config,
                 &mut stream,
@@ -1274,7 +1285,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 return Err(error);
             }
         };
-        let settled_engram = settle_remote_engram_push(
+        let settled_engram = settle_remote_engram_load(
             &library,
             &config,
             &mut stream,

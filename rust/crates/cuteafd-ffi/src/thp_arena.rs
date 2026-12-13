@@ -1005,12 +1005,22 @@ struct CollapseChunkStats {
     collapsed_chunks: usize,
     skipped_pmds: usize,
     unsupported: bool,
+    capped_early: bool,
 }
 
+/// Bound synchronous kernel `MADV_COLLAPSE` compaction retries once contiguous 2 MiB buddy
+/// blocks are demonstrably exhausted on a fragmented UMA Spark: avoids spending 20-35s per
+/// startup repeating thousands of failed direct-reclaim/compaction sweeps after `MADV_HUGEPAGE`
+/// fault-in has already claimed available 2 MiB PMDs.
+const SPARK_COLLAPSE_MAX_CONSECUTIVE_ENOMEM: usize = 32;
+const SPARK_COLLAPSE_MAX_SKIPPED_PMDS: usize = 128;
+
 /// Sweeps `[ptr, ptr + bytes)` in [`SPARK_COLLAPSE_CHUNK_BYTES`] (64 MiB) chunks, falling back to
-/// 2 MiB sub-chunks inside any chunk that returns `ENOMEM`, skipping only 2 MiB PMDs that genuinely
-/// return `ENOMEM`, breaking immediately on `EINVAL` (pre-6.1 kernel), and propagating fatal errors
-/// (`EFAULT`, `EACCES`, etc.) immediately.
+/// 2 MiB sub-chunks inside any chunk that returns `ENOMEM`, skipping 2 MiB PMDs that genuinely
+/// return `ENOMEM`, stopping early once contiguous 2 MiB memory is exhausted
+/// (`SPARK_COLLAPSE_MAX_CONSECUTIVE_ENOMEM` consecutive or `SPARK_COLLAPSE_MAX_SKIPPED_PMDS`
+/// total `ENOMEM` PMDs), breaking immediately on `EINVAL` (pre-6.1 kernel), and propagating fatal
+/// errors (`EFAULT`, `EACCES`, etc.) immediately.
 ///
 /// # Safety
 /// `[ptr, ptr + bytes)` must be a live, 2 MiB-aligned RW anonymous VMA owned exclusively by caller.
@@ -1025,6 +1035,7 @@ unsafe fn collapse_huge_pages_chunked(
     let mut stats = CollapseChunkStats::default();
     let base = ptr as usize;
     let mut offset = 0usize;
+    let mut consecutive_enomem = 0usize;
 
     while offset < bytes {
         let chunk_len = (bytes - offset).min(SPARK_COLLAPSE_CHUNK_BYTES);
@@ -1033,6 +1044,7 @@ unsafe fn collapse_huge_pages_chunked(
         match unsafe { sys.collapse_huge_pages_chunk(chunk_ptr, chunk_len)? } {
             CollapseOutcome::Collapsed => {
                 stats.collapsed_chunks += 1;
+                consecutive_enomem = 0;
             }
             CollapseOutcome::Unsupported => {
                 stats.unsupported = true;
@@ -1041,6 +1053,15 @@ unsafe fn collapse_huge_pages_chunked(
             CollapseOutcome::NoContiguousMemory => {
                 if chunk_len == REMOTE_ARENA_THP_BYTES {
                     stats.skipped_pmds += 1;
+                    consecutive_enomem += 1;
+                    if consecutive_enomem >= SPARK_COLLAPSE_MAX_CONSECUTIVE_ENOMEM
+                        || stats.skipped_pmds >= SPARK_COLLAPSE_MAX_SKIPPED_PMDS
+                    {
+                        let next_offset = offset + REMOTE_ARENA_THP_BYTES;
+                        stats.skipped_pmds += (bytes - next_offset) / REMOTE_ARENA_THP_BYTES;
+                        stats.capped_early = true;
+                        return Ok(stats);
+                    }
                 } else {
                     let mut sub_offset = 0usize;
                     while sub_offset < chunk_len {
@@ -1051,9 +1072,20 @@ unsafe fn collapse_huge_pages_chunked(
                         } {
                             CollapseOutcome::Collapsed => {
                                 stats.collapsed_chunks += 1;
+                                consecutive_enomem = 0;
                             }
                             CollapseOutcome::NoContiguousMemory => {
                                 stats.skipped_pmds += 1;
+                                consecutive_enomem += 1;
+                                if consecutive_enomem >= SPARK_COLLAPSE_MAX_CONSECUTIVE_ENOMEM
+                                    || stats.skipped_pmds >= SPARK_COLLAPSE_MAX_SKIPPED_PMDS
+                                {
+                                    let next_offset = offset + sub_offset + REMOTE_ARENA_THP_BYTES;
+                                    stats.skipped_pmds +=
+                                        (bytes - next_offset) / REMOTE_ARENA_THP_BYTES;
+                                    stats.capped_early = true;
+                                    return Ok(stats);
+                                }
                             }
                             CollapseOutcome::Unsupported => {
                                 stats.unsupported = true;
@@ -1388,14 +1420,49 @@ impl ThpHostArena {
         before_fault_in();
 
         // Fault every base page deterministically (zero-filled anonymous memory) before collapse.
-        let mut offset = 0usize;
-        while offset < bytes {
-            // SAFETY: `offset < bytes` and `[data_ptr, data_ptr + bytes)` is RW and owned exclusively.
-            unsafe {
-                std::ptr::write_volatile((inner_addr as *mut u8).add(offset), 0u8);
+        // For multi-chunk arenas (>= 64 MiB), partition along 2 MiB boundaries across CPU cores to
+        // avoid a single-threaded page-fault stall on 50+ GiB Spark arenas (wall time still depends
+        // on host page-cache reclaim).
+        let fault_started = std::time::Instant::now();
+        if bytes >= SPARK_COLLAPSE_CHUNK_BYTES {
+            let total_pmds = bytes / huge;
+            let threads = std::thread::available_parallelism()
+                .map_or(8, usize::from)
+                .clamp(1, 16)
+                .min(total_pmds.max(1));
+            let pmds_per_thread = total_pmds.div_ceil(threads);
+            std::thread::scope(|scope| {
+                for t in 0..threads {
+                    let start_pmd = t * pmds_per_thread;
+                    if start_pmd >= total_pmds {
+                        break;
+                    }
+                    let end_pmd = (start_pmd + pmds_per_thread).min(total_pmds);
+                    let slice_start = inner_addr + start_pmd * huge;
+                    let slice_len = (end_pmd - start_pmd) * huge;
+                    scope.spawn(move || {
+                        let mut off = 0usize;
+                        while off < slice_len {
+                            // SAFETY: disjoint 2 MiB-aligned subrange of caller's live RW VMA.
+                            unsafe {
+                                std::ptr::write_volatile((slice_start as *mut u8).add(off), 0u8);
+                            }
+                            off += base_page;
+                        }
+                    });
+                }
+            });
+        } else {
+            let mut offset = 0usize;
+            while offset < bytes {
+                // SAFETY: `offset < bytes` and `[data_ptr, data_ptr + bytes)` is RW and owned exclusively.
+                unsafe {
+                    std::ptr::write_volatile((inner_addr as *mut u8).add(offset), 0u8);
+                }
+                offset += base_page;
             }
-            offset += base_page;
         }
+        let fault_ms = fault_started.elapsed().as_millis() as u64;
 
         after_fault_in();
 
@@ -1422,6 +1489,8 @@ impl ThpHostArena {
                 })
         };
 
+        let mut spark_initial_thp_pct: Option<f64> = None;
+        let mut spark_collapse_ms: u64 = 0;
         let (smaps, thp_backed, spark_collapse_stats) = match policy {
             ThpAllocationPolicy::Strict => {
                 // Certify 100% 2 MiB THP backing via /proc/self/smaps. If MADV_HUGEPAGE fault-in
@@ -1460,9 +1529,15 @@ impl ThpHostArena {
                             let pre_check =
                                 verify_smaps_spark_resident(&initial_smaps, inner_addr, bytes)?;
                             debug_assert!(pre_check.anon_huge_kib < pre_check.rss_kib);
+                            spark_initial_thp_pct = Some(
+                                (pre_check.anon_huge_kib as f64 * 100.0)
+                                    / (pre_check.rss_kib as f64),
+                            );
+                            let collapse_started = std::time::Instant::now();
                             // SAFETY: `[data_ptr, data_ptr + bytes)` is a live 2 MiB-aligned RW VMA.
                             let stats =
                                 unsafe { collapse_huge_pages_chunked(sys, data_ptr, bytes)? };
+                            spark_collapse_ms = collapse_started.elapsed().as_millis() as u64;
                             drop(collapse_scratch_guard);
                             let smaps_text = sys.read_self_smaps_for(inner_addr, bytes)?;
                             let check =
@@ -1601,9 +1676,13 @@ impl ThpHostArena {
                     anon_huge_mib,
                     total_mib,
                     thp_pct,
+                    initial_thp_pct = spark_initial_thp_pct.unwrap_or(100.0),
+                    fault_ms,
+                    collapse_ms = spark_collapse_ms,
                     registration_estimate_bytes = admission.registration_estimate_bytes,
                     collapsed_chunks = stats.collapsed_chunks,
                     skipped_pmds = stats.skipped_pmds,
+                    capped_early = stats.capped_early,
                     "Spark RemoteArena allocated with 100% 2 MiB THP backing"
                 );
             } else {
@@ -1613,9 +1692,13 @@ impl ThpHostArena {
                     anon_huge_mib,
                     total_mib,
                     thp_pct,
+                    initial_thp_pct = spark_initial_thp_pct.unwrap_or(thp_pct),
+                    fault_ms,
+                    collapse_ms = spark_collapse_ms,
                     registration_estimate_bytes = admission.registration_estimate_bytes,
                     collapsed_chunks = stats.collapsed_chunks,
                     skipped_pmds = stats.skipped_pmds,
+                    capped_early = stats.capped_early,
                     collapse_unsupported = stats.unsupported,
                     "Spark RemoteArena allocated with partial 2 MiB THP backing after chunked MADV_COLLAPSE"
                 );
@@ -3466,6 +3549,37 @@ Committed_AS:    1000 kB\n"
         assert_eq!(arena_einval.admission().registration_estimate_bytes, 73_728);
         assert_eq!(pre_61.calls().len(), 1);
         drop(arena_einval);
+        assert_eq!(unregistered_thp_bytes(), 0);
+
+        // 5. Exhausted contiguous memory: once 32 consecutive 2 MiB PMDs return ENOMEM, chunked
+        //    collapse stops cleanly instead of hammering every remaining PMD with synchronous
+        //    kernel compaction sweeps, while preserving exact smaps + registration accounting.
+        let total_128 = 128usize; // 256 MiB = 4 x 64 MiB chunks
+        let bytes_256m = total_128 * REMOTE_ARENA_THP_BYTES;
+        let exhausted = FragmentedSparkThpSystem::new(0..10usize, 10..total_128);
+        let arena_capped =
+            ThpHostArena::allocate_spark_remote_arena_with_system(tag, bytes_256m, &exhausted)
+                .expect("exhausted Spark arena must stop compaction sweep early and succeed");
+        assert!(!arena_capped.is_thp_backed());
+        assert_eq!(
+            arena_capped.smaps_check().anon_huge_kib,
+            (10 * REMOTE_ARENA_THP_BYTES / 1024) as u64
+        );
+        let capped_calls = exhausted.calls();
+        // Chunk 0: 1 x 64 MiB (ENOMEM) + 10 collapsible + 22 ENOMEM;
+        // Chunk 1: 1 x 64 MiB (ENOMEM) + 10 ENOMEM -> hits 32 consecutive ENOMEM and stops!
+        // Chunks 2 and 3 (64 PMDs) are NEVER touched with MADV_COLLAPSE.
+        assert_eq!(capped_calls.len(), 1 + 32 + 1 + 10);
+        assert_eq!(
+            arena_capped.admission().registration_estimate_bytes,
+            registration_overhead_bytes_for_backing(
+                bytes_256m as u64,
+                (10 * REMOTE_ARENA_THP_BYTES) as u64,
+                4096,
+            )
+            .unwrap()
+        );
+        drop(arena_capped);
         assert_eq!(unregistered_thp_bytes(), 0);
     }
 

@@ -759,6 +759,10 @@ pub(crate) struct PlanArgs {
     /// reason); `spark` plans Spark RemoteArena Engram and refuses nonzero `--mapped-scale-preload-gib`.
     #[arg(long, value_enum, default_value_t = EngramPlacementArg::Auto)]
     pub(crate) engram_placement: EngramPlacementArg,
+    /// V4.1 opt-in background Engram page-cache warming (`ENGRAM_WARM=on`) for --layout parity.
+    /// Keeps `ENGRAM_PLACEMENT=auto` local and fails closed when combined with `--engram-placement spark`.
+    #[arg(long)]
+    pub(crate) engram_warm: bool,
     /// Host media embedding-cache quota for --layout (default min(8GiB, 5% RAM)).
     #[arg(long, value_parser = crate::shared::prefix::parse_bytes)]
     pub(crate) media_cache_bytes: Option<u64>,
@@ -1486,7 +1490,7 @@ mod tests {
     }
 
     #[test]
-    fn engram_warm_is_an_opt_in_native_serve_switch() {
+    fn engram_warm_is_an_opt_in_v41_switch_on_serve_and_plan() {
         use clap::Parser;
         let base = ["cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so"];
         for (flags, warm) in [(vec![], false), (vec!["--engram-warm"], true)] {
@@ -1494,9 +1498,20 @@ mod tests {
                 .unwrap().command else { panic!("expected native serve"); };
             assert_eq!(args.engram_warm, warm);
         }
-        // A switch, not a value; native serve only.
+        for (flags, warm) in [(vec![], false), (vec!["--engram-warm"], true)] {
+            let super::Commands::Plan(args) = super::Cli::try_parse_from(
+                ["cuteafd", "plan", "/model"].into_iter().chain(flags),
+            )
+            .unwrap()
+            .command
+            else {
+                panic!("expected plan");
+            };
+            assert_eq!(args.engram_warm, warm);
+        }
+        // A switch, not a value.
         assert!(super::Cli::try_parse_from(base.into_iter().chain(["--engram-warm", "on"])).is_err());
-        assert!(super::Cli::try_parse_from(["cuteafd", "plan", "/model", "--engram-warm"]).is_err());
+        assert!(super::Cli::try_parse_from(["cuteafd", "plan", "/model", "--engram-warm", "on"]).is_err());
     }
 
     #[test]

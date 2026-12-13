@@ -36,6 +36,8 @@ pub struct LayoutOptions {
     pub host_cache_placement: cuteafd_core::remote_arena::HostCachePlacementMode,
     /// V4.1 Engram table placement (`--engram-placement`, `ENGRAM_PLACEMENT`).
     pub engram_placement: cuteafd_core::remote_arena::EngramPlacementMode,
+    /// V4.1 Engram background page-cache warm (`--engram-warm`, `ENGRAM_WARM`).
+    pub engram_warm: bool,
     /// Shared requested reply policy. Omission preserves Muse NVFP4/combined BF16.
     pub spark_reply_formats: cuteafd_core::spark_reply::SparkReplyFormats,
     /// None selects min(8 GiB, 5% host total) when a supported media tower is loaded.
@@ -388,6 +390,7 @@ impl Default for LayoutOptions {
             host_cache_bytes: None,
             host_cache_placement: cuteafd_core::remote_arena::HostCachePlacementMode::Auto,
             engram_placement: cuteafd_core::remote_arena::EngramPlacementMode::Auto,
+            engram_warm: false,
             spark_reply_formats: cuteafd_core::spark_reply::requested(),
             media_cache_bytes: None,
             #[cfg(test)]

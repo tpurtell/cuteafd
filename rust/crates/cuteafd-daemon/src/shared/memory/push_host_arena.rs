@@ -319,7 +319,8 @@ mod tests {
     use cuteafd_ffi::push_ring::RegisteredRing;
     use cuteafd_ffi::thp_arena::{ThpArenaError, ThpSystem};
     use cuteafd_loader::push_load::builder::{
-        Builder, Destination, EngramLayerSource, Source, build_engram_host_push_plan,
+        Builder, Destination, EngramLayerSource, EngramPushPassKind, Source,
+        build_engram_host_push_plan, interleave_rank_paired_blocks_parallel,
     };
     use cuteafd_loader::push_load::{
         Conn, Poll,
@@ -522,32 +523,43 @@ mod tests {
             }
 
             let push_plan = build_engram_host_push_plan(dir.path(), &map, &sources)?;
-            let pass_refs: Vec<&CheckedPlan> = push_plan.passes.iter().map(|p| &p.plan).collect();
+            let EngramPushPassKind::PairedBlocks { block_rows } = push_plan.kind else {
+                bail!("expected PairedBlocks pass kind for OG {encoding:?}");
+            };
             let arena_bytes = map.per_rank_arena_bytes();
 
-            // Stream BOTH passes (Weights then Scales) into each Spark rank's HostArenaPushDestination.
+            // Stream the single contiguous bulk pass into each Spark rank's HostArenaPushDestination,
+            // then run multi-core in-place block interleave.
             let mut rank_arenas = Vec::with_capacity(num_ranks);
             for rank in 0..num_ranks {
                 let rank_u32 = rank as u32;
                 let expected_total = map.rank_used_bytes(rank).unwrap();
                 let coverages = expected_coverages_for_passes(
-                    &pass_refs,
+                    &[&push_plan.plan],
                     rank_u32,
                     arena_bytes as u64,
                     expected_total,
                 )?;
-                let mut backing = HostArenaBacking::from_owned(vec![0xA5u8; arena_bytes]);
-                let mut total_delivered = 0u64;
-                for (pass, expected) in push_plan.passes.iter().zip(coverages) {
-                    let dest = HostArenaPushDestination::new(device, backing, expected)?;
-                    assert_eq!(dest.device_bytes(), 0);
-                    assert_eq!(dest.logical_bytes(), arena_bytes);
-                    let slots = pack_rank_slots(dir.path(), &pass.plan, rank_u32, slot_bytes);
-                    let delivered = run_consume_session(device, dest, slots, slot_bytes)?;
-                    total_delivered += delivered.delivered_bytes();
-                    backing = delivered.into_backing();
-                }
-                assert_eq!(total_delivered, expected_total);
+                let backing = HostArenaBacking::from_owned(vec![0xA5u8; arena_bytes]);
+                let dest = HostArenaPushDestination::new(
+                    device,
+                    backing,
+                    coverages.into_iter().next().unwrap(),
+                )?;
+                assert_eq!(dest.device_bytes(), 0);
+                assert_eq!(dest.logical_bytes(), arena_bytes);
+                let slots = pack_rank_slots(dir.path(), &push_plan.plan, rank_u32, slot_bytes);
+                let delivered = run_consume_session(device, dest, slots, slot_bytes)?;
+                assert_eq!(delivered.delivered_bytes(), expected_total);
+                let mut backing = delivered.into_backing();
+                interleave_rank_paired_blocks_parallel(
+                    backing.as_mut_slice(),
+                    &map,
+                    rank,
+                    encoding,
+                    block_rows,
+                    4,
+                )?;
                 // Trailing THP slack past `rank_used_bytes` remained untouched (never written!).
                 assert!(
                     backing.as_slice()[expected_total as usize..].iter().all(|&b| b == 0xA5),
@@ -603,7 +615,7 @@ mod tests {
         let table = EngramTable::new_strided(mt)?;
         let sources = vec![EngramLayerSource::from_engram_table(&table)];
         let plan = build_engram_host_push_plan(dir.path(), &map, &sources)?;
-        assert_eq!(plan.passes.len(), 1);
+        assert_eq!(plan.kind, EngramPushPassKind::Interleaved);
         let arena_bytes = map.per_rank_arena_bytes();
 
         let mut rank_arenas = Vec::new();
@@ -611,10 +623,10 @@ mod tests {
             let dest = HostArenaPushDestination::from_plan(
                 device,
                 HostArenaBacking::from_owned(vec![0u8; arena_bytes]),
-                &plan.passes[0].plan,
+                &plan.plan,
                 rank,
             )?;
-            let slots = pack_rank_slots(dir.path(), &plan.passes[0].plan, rank, 4096);
+            let slots = pack_rank_slots(dir.path(), &plan.plan, rank, 4096);
             if rank == 2 {
                 assert!(slots.is_empty(), "empty-selection rank must produce zero slots");
             }
@@ -725,8 +737,8 @@ Committed_AS:    10000000 kB\n"
         )?;
         let backing = HostArenaBacking::from_thp(thp)?;
         assert!(backing.is_thp());
-        let dest = HostArenaPushDestination::from_plan(device, backing, &plan.passes[0].plan, 0)?;
-        let slots = pack_rank_slots(dir.path(), &plan.passes[0].plan, 0, 4096);
+        let dest = HostArenaPushDestination::from_plan(device, backing, &plan.plan, 0)?;
+        let slots = pack_rank_slots(dir.path(), &plan.plan, 0, 4096);
         let delivered = run_consume_session(device, dest, slots, 4096)?;
         assert_eq!(delivered.delivered_bytes(), payload.len() as u64);
         assert_eq!(&delivered.as_slice()[..payload.len()], &payload[..]);

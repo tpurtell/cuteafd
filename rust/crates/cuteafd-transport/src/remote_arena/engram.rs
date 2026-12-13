@@ -3,11 +3,8 @@
 //! Implements:
 //! - Registered host staging, per-lane Uncached scratch (`17.4 MB` FP8 per layer), and
 //!   `RowCache` local landing MR lifecycle.
-//! - Coordinator RDMA Engram fill (`fill_spark_engram`) packing `[weight|scale]` rows for
-//!   BOTH FP8 (`264 B/row`, paired or strided) and NVFP4 (`144 B/row`, paired) into Spark
-//!   `ENGRAM_FILL` MRs (`LOCAL_WRITE | REMOTE_WRITE`).
-//! - Post-fill 1,024-row per-column byte-exact spot-check (`spot_check_spark_engram`) over
-//!   re-registered `REMOTE_READ`-only `ENGRAM_SERVING` MRs, followed by `MappedTable::drop_cached`.
+//! - Post-load 1,024-row per-column byte-exact spot-check (`spot_check_spark_engram`) over
+//!   `REMOTE_READ`-only `ENGRAM_SERVING` MRs, followed by `MappedTable::drop_cached`.
 //! - Runtime [`RemoteEngramLayerReader`] implementing [`cuteafd_loader::SparkEngramReader`],
 //!   landing cached rows directly into `RowCache` slots under [`DmaHold`], uncached rows into
 //!   the per-lane registered scratch pool, and failing over cleanly on `#408` rank death.
@@ -22,7 +19,7 @@ use cuteafd_core::remote_arena::{
 use cuteafd_ffi::remote_arena::{RemoteArenaAccess, RemoteArenaOpcode};
 use cuteafd_loader::formats::mapped_table::row_cache::{DmaHold, RowCache};
 use cuteafd_loader::formats::mapped_table::ReadPriority;
-use cuteafd_loader::{EngramEncoding, EngramTable, SparkEngramRead, SparkEngramReader};
+use cuteafd_loader::{EngramTable, SparkEngramRead, SparkEngramReader};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -378,157 +375,7 @@ impl Drop for ScratchLease {
     }
 }
 
-/// One Spark rank target during coordinator RDMA Engram fill (`ENGRAM_FILL` MR, RFC §4b).
-pub struct SparkRankFillTarget<'a, B: RemoteArenaBackend> {
-    pub engine: &'a mut RemoteArenaEngine<B>,
-    pub fill_rkey: u32,
-}
-
-/// Summary of one completed coordinator RDMA Engram fill pass.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EngramFillReport {
-    pub encoding: EngramEncoding,
-    pub row_bytes: usize,
-    pub total_columns: usize,
-    pub total_rows: u64,
-    pub total_bytes: u64,
-    pub per_rank_bytes: Vec<u64>,
-    pub chunks_written: usize,
-}
-
-/// Coordinator one-sided `RDMA_WRITE` Engram fill into Spark `ENGRAM_FILL` MRs (RFC #425 R2 §4b).
-///
-/// Packs `[weight|scale]` rows from each local [`EngramTable`] for BOTH FP8 (`264 B/row`,
-/// paired or strided) and NVFP4 (`144 B/row`, paired) into `staging`, streams batched
-/// `RDMA_WRITE`s into each rank's assigned column ranges, drops clean local page cache behind
-/// every chunk, and executes `release_barrier` on every rank before returning so the Spark
-/// workers can safely deregister `ENGRAM_FILL` and re-register `REMOTE_READ`-only `ENGRAM_SERVING`.
-pub fn fill_spark_engram<B: RemoteArenaBackend>(
-    tables: &[&EngramTable],
-    column_map: &EngramColumnMap,
-    ranks: &mut [SparkRankFillTarget<'_, B>],
-    staging: &mut RegisteredHostBuffer,
-    timeout: Duration,
-) -> Result<EngramFillReport, EngramRemoteError> {
-    if tables.len() != column_map.num_layers() {
-        return Err(EngramRemoteError::InvalidArgument(format!(
-            "table count {} differs from column map layer count {}",
-            tables.len(),
-            column_map.num_layers()
-        )));
-    }
-    if ranks.len() != column_map.num_ranks() {
-        return Err(EngramRemoteError::InvalidArgument(format!(
-            "rank target count {} differs from column map rank count {}",
-            ranks.len(),
-            column_map.num_ranks()
-        )));
-    }
-    let row_bytes = column_map.row_bytes();
-    if staging.len() < row_bytes {
-        return Err(EngramRemoteError::InvalidArgument(format!(
-            "staging buffer {} B smaller than one Engram row ({row_bytes} B)",
-            staging.len()
-        )));
-    }
-    let encoding = tables[0].encoding();
-    for (layer, table) in tables.iter().enumerate() {
-        if table.encoding() != encoding {
-            return Err(EngramRemoteError::InvalidArgument(format!(
-                "layer {layer} encoding {:?} differs from layer 0 encoding {encoding:?}",
-                table.encoding()
-            )));
-        }
-        if table.row_width() != row_bytes {
-            return Err(EngramRemoteError::InvalidArgument(format!(
-                "layer {layer} row width {} differs from column map row_bytes {row_bytes}",
-                table.row_width()
-            )));
-        }
-        let expected_rows = column_map.layer_rows(layer).unwrap_or(0);
-        if table.weights().rows() != expected_rows {
-            return Err(EngramRemoteError::InvalidArgument(format!(
-                "layer {layer} rows {} differs from column map rows {expected_rows}",
-                table.weights().rows()
-            )));
-        }
-    }
-
-    let rows_per_chunk = (staging.len() / row_bytes).max(1);
-    let staging_region = staging.region();
-    let mut per_rank_bytes = vec![0u64; ranks.len()];
-    let mut total_rows = 0u64;
-    let mut total_bytes = 0u64;
-    let mut total_columns = 0usize;
-    let mut chunks_written = 0usize;
-
-    for col in column_map.all_columns() {
-        total_columns += 1;
-        let table = tables[col.layer];
-        let mut offset_rows = 0u64;
-        while offset_rows < col.row_count {
-            let take = (col.row_count - offset_rows).min(rows_per_chunk as u64) as usize;
-            let byte_len = take * row_bytes;
-            table
-                .pack_row_range(
-                    col.row_start + offset_rows,
-                    take,
-                    &mut staging.as_mut_slice()[..byte_len],
-                    true,
-                )
-                .map_err(|e| EngramRemoteError::LocalTable(format!("{e:#}")))?;
-
-            let target = &mut ranks[col.rank];
-            let max_msg = (target.engine.backend().max_msg_sz() as usize).max(1);
-            let mut ops = Vec::with_capacity(byte_len.div_ceil(max_msg));
-            let base_remote = col.remote_base_offset + offset_rows * row_bytes as u64;
-            let mut cursor = 0usize;
-            while cursor < byte_len {
-                let seg = (byte_len - cursor).min(max_msg);
-                ops.push(TransferOp {
-                    local_region: staging_region,
-                    local_offset: cursor as u64,
-                    remote_offset: base_remote + cursor as u64,
-                    rkey: target.fill_rkey,
-                    bytes: seg as u32,
-                });
-                cursor += seg;
-            }
-            let tid = target
-                .engine
-                .submit(RemoteArenaOpcode::Write, ops, None)?;
-            let done = target.engine.wait(tid, timeout)?;
-            if !done {
-                return Err(EngramRemoteError::Timeout {
-                    operation: "engram_fill_write",
-                    rank: col.rank,
-                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                });
-            }
-            per_rank_bytes[col.rank] += byte_len as u64;
-            total_rows += take as u64;
-            total_bytes += byte_len as u64;
-            chunks_written += 1;
-            offset_rows += take as u64;
-        }
-    }
-
-    for target in ranks.iter_mut() {
-        target.engine.release_barrier(timeout)?;
-    }
-
-    Ok(EngramFillReport {
-        encoding,
-        row_bytes,
-        total_columns,
-        total_rows,
-        total_bytes,
-        per_rank_bytes,
-        chunks_written,
-    })
-}
-
-/// One Spark rank target for post-fill spot-check over the `REMOTE_READ`-only `ENGRAM_SERVING` MR.
+/// One Spark rank target for post-load spot-check over the `REMOTE_READ`-only `ENGRAM_SERVING` MR.
 pub struct SparkRankServingTarget<'a, B: RemoteArenaBackend> {
     pub engine: &'a mut RemoteArenaEngine<B>,
     pub serving_rkey: u32,
@@ -1246,7 +1093,7 @@ Committed_AS:     1000000 kB\n"
     }
 
     /// Real-pointer in-memory MR table shared by coordinator local regions and simulated Spark
-    /// responder arenas; strictly enforces MR `rkey`, access flags (`ENGRAM_FILL` vs
+    /// responder arenas; strictly enforces MR `rkey`, access flags (`ENGRAM_SERVING` vs
     /// `ENGRAM_SERVING`), and bounds just like an InfiniBand HCA!
     struct LiveHostRegistrar {
         next_region: Mutex<u32>,
@@ -1717,22 +1564,42 @@ Committed_AS:     1000000 kB\n"
         (files, [t0, t1], column_map)
     }
 
-    fn setup_spark_arenas(
+    use cuteafd_loader::EngramEncoding;
+
+    fn setup_prepopulated_spark_arenas(
+        tables: &[&EngramTable],
         column_map: &EngramColumnMap,
         remote_reg: &Arc<LiveHostRegistrar>,
     ) -> Vec<CommittedRemoteArena<LiveHostRegistrar>> {
         let grant = column_map.per_rank_grant();
+        let sources: Vec<_> = tables
+            .iter()
+            .map(|table| cuteafd_loader::push_load::builder::EngramLayerSource::from_engram_table(table))
+            .collect();
         let staged: Vec<_> = (0..column_map.num_ranks())
             .map(|rank| {
-                (
-                    rank,
-                    StagedRemoteArena::allocate_with_system(
-                        RemoteArenaOwner::Engram,
-                        grant.bytes,
-                        &TestThpSystem,
-                        Arc::clone(remote_reg),
-                    ),
+                let mut arena = cuteafd_ffi::thp_arena::ThpHostArena::allocate_spark_remote_arena_with_system(
+                    RemoteArenaOwner::Engram.tag(),
+                    grant.bytes,
+                    &TestThpSystem,
                 )
+                .expect("test prepopulated Engram ThpHostArena");
+                cuteafd_loader::push_load::builder::load_rank_engram_from_local_mount(
+                    arena.as_mut_slice(),
+                    column_map,
+                    &sources,
+                    rank,
+                    2,
+                )
+                .expect("populate test Spark Engram arena locally");
+                let staged = StagedRemoteArena::from_prepopulated_thp(
+                    RemoteArenaOwner::Engram,
+                    arena,
+                    RemoteArenaAccess::ENGRAM_SERVING,
+                    Arc::clone(remote_reg),
+                )
+                .map_err(|(refusal, _)| refusal);
+                (rank, staged)
             })
             .collect();
         resolve_cluster_two_phase(grant, column_map.num_ranks(), staged)
@@ -1743,7 +1610,7 @@ Committed_AS:     1000000 kB\n"
     }
 
     #[test]
-    fn fp8_paired_strided_and_nvfp4_fill_transition_spot_check_and_readback_are_byte_exact() {
+    fn fp8_paired_strided_and_nvfp4_prepopulated_spot_check_and_readback_are_byte_exact() {
         let _lifecycle = crate::remote_arena::mock::thp_lifecycle_test_guard();
         assert_eq!(EngramEncoding::Fp8.row_bytes(), ENGRAM_FP8_ROW_BYTES);
         assert_eq!(EngramEncoding::Nvfp4.row_bytes(), ENGRAM_NVFP4_ROW_BYTES);
@@ -1756,16 +1623,15 @@ Committed_AS:     1000000 kB\n"
             // multi-op WR splitting; the other 23 columns have 32 rows each across all 48 columns / 3 ranks.
             let mut cols_per_layer = vec![32u64; 24];
             cols_per_layer[0] = 1100;
-            let rows_per_layer: u64 = cols_per_layer.iter().sum();
             let (_files, tables, column_map) =
                 make_compact_engram_tables_with_cols(encoding, strided, &cols_per_layer);
             let local_reg = LiveHostRegistrar::new();
             let remote_reg = LiveHostRegistrar::new();
-            let mut spark_arenas = setup_spark_arenas(&column_map, &remote_reg);
+            let spark_arenas =
+                setup_prepopulated_spark_arenas(&[&tables[0], &tables[1]], &column_map, &remote_reg);
             let (sink, failures) = test_failure_sink();
 
-            // 1. Coordinator RDMA fill into Spark ENGRAM_FILL MRs (LOCAL_WRITE | REMOTE_WRITE).
-            let mut fill_engines: Vec<_> = (0..column_map.num_ranks())
+            let mut read_engines: Vec<_> = (0..column_map.num_ranks())
                 .map(|_| {
                     RemoteArenaEngine::with_failure_sink(
                         LiveMemoryRdmaBackend::new(
@@ -1781,53 +1647,20 @@ Committed_AS:     1000000 kB\n"
                     .unwrap()
                 })
                 .collect();
-            let fill_rkeys: Vec<u32> = spark_arenas
+            let serving_rkeys: Vec<u32> = spark_arenas
                 .iter()
                 .map(|a| {
                     let mr = a.mr().unwrap();
-                    assert_eq!(mr.access, RemoteArenaAccess::ENGRAM_FILL);
+                    assert_eq!(mr.access, RemoteArenaAccess::ENGRAM_SERVING);
                     mr.rkey
                 })
                 .collect();
-            let mut staging =
+            let staging =
                 RegisteredHostBuffer::allocate_and_register(256 * 1024, Arc::clone(&local_reg))
                     .unwrap();
-            let mut targets: Vec<_> = fill_engines
-                .iter_mut()
-                .zip(&fill_rkeys)
-                .map(|(engine, &fill_rkey)| SparkRankFillTarget { engine, fill_rkey })
-                .collect();
-            let fill_report = fill_spark_engram(
-                &[&tables[0], &tables[1]],
-                &column_map,
-                &mut targets,
-                &mut staging,
-                Duration::from_secs(5),
-            )
-            .unwrap();
-            assert_eq!(fill_report.encoding, encoding);
-            assert_eq!(fill_report.row_bytes, encoding.row_bytes());
-            assert_eq!(fill_report.total_columns, 48);
-            assert_eq!(fill_report.total_rows, 2 * rows_per_layer);
-            assert_eq!(
-                fill_report.total_bytes,
-                2 * rows_per_layer * encoding.row_bytes() as u64
-            );
             assert_eq!(failures.load(Ordering::Acquire), 0);
 
-            // 2. Transition every Spark arena from ENGRAM_FILL -> REMOTE_READ-only ENGRAM_SERVING (new rkey).
-            let mut serving_rkeys = Vec::new();
-            for (rank, arena) in spark_arenas.iter_mut().enumerate() {
-                let new_mr = arena.transition_engram_to_serving().unwrap();
-                assert_eq!(new_mr.access, RemoteArenaAccess::ENGRAM_SERVING);
-                assert_ne!(
-                    new_mr.rkey, fill_rkeys[rank],
-                    "serving MR must receive a fresh rkey"
-                );
-                serving_rkeys.push(new_mr.rkey);
-            }
-
-            // Negative check: old fill rkey is deregistered and serving rkey refuses RDMA_WRITE!
+            // Negative check: serving rkey refuses RDMA_WRITE!
             let mut probe_engine = RemoteArenaEngine::with_failure_sink(
                 LiveMemoryRdmaBackend::new(
                     Arc::clone(&local_reg),
@@ -1859,11 +1692,11 @@ Committed_AS:     1000000 kB\n"
                 "ENGRAM_SERVING MR must reject RDMA_WRITE"
             );
 
-            // 3. 1,024-row per-column byte-exact spot-check + drop_cached!
+            // 1,024-row per-column byte-exact spot-check + drop_cached!
             let mut readback =
                 RegisteredHostBuffer::allocate_and_register(512 * 1024, Arc::clone(&local_reg))
                     .unwrap();
-            let mut serving_targets: Vec<_> = fill_engines
+            let mut serving_targets: Vec<_> = read_engines
                 .iter_mut()
                 .zip(&serving_rkeys)
                 .map(|(engine, &serving_rkey)| SparkRankServingTarget {
@@ -2017,7 +1850,8 @@ Committed_AS:     1000000 kB\n"
         let (_files, tables, column_map) = make_compact_engram_tables(EngramEncoding::Fp8, false, 64);
         let local_reg = LiveHostRegistrar::new();
         let remote_reg = LiveHostRegistrar::new();
-        let mut spark_arenas = setup_spark_arenas(&column_map, &remote_reg);
+        let mut spark_arenas =
+            setup_prepopulated_spark_arenas(&[&tables[0], &tables[1]], &column_map, &remote_reg);
         let (sink, _) = test_failure_sink();
 
         let mut engines: Vec<_> = (0..column_map.num_ranks())
@@ -2036,28 +1870,7 @@ Committed_AS:     1000000 kB\n"
                 .unwrap()
             })
             .collect();
-        let fill_rkeys: Vec<u32> = spark_arenas.iter().map(|a| a.mr().unwrap().rkey).collect();
-        let mut staging =
-            RegisteredHostBuffer::allocate_and_register(128 * 1024, Arc::clone(&local_reg))
-                .unwrap();
-        let mut fill_targets: Vec<_> = engines
-            .iter_mut()
-            .zip(&fill_rkeys)
-            .map(|(engine, &fill_rkey)| SparkRankFillTarget { engine, fill_rkey })
-            .collect();
-        fill_spark_engram(
-            &[&tables[0], &tables[1]],
-            &column_map,
-            &mut fill_targets,
-            &mut staging,
-            Duration::from_secs(5),
-        )
-        .unwrap();
-
-        let serving_rkeys: Vec<u32> = spark_arenas
-            .iter_mut()
-            .map(|a| a.transition_engram_to_serving().unwrap().rkey)
-            .collect();
+        let serving_rkeys: Vec<u32> = spark_arenas.iter().map(|a| a.mr().unwrap().rkey).collect();
 
         // Corrupt 1 single bit in layer 1, column 7, row 19 on its assigned Spark rank!
         let target_col = &column_map.layer_columns(1).unwrap()[7];
@@ -2495,46 +2308,10 @@ Committed_AS:     1000000 kB\n"
         let (_files, tables, column_map) = make_compact_engram_tables(EngramEncoding::Fp8, false, 32);
         let local_reg = LiveHostRegistrar::new();
         let remote_reg = LiveHostRegistrar::new();
-        let mut spark_arenas = setup_spark_arenas(&column_map, &remote_reg);
+        let spark_arenas =
+            setup_prepopulated_spark_arenas(&[&tables[0], &tables[1]], &column_map, &remote_reg);
         let (sink, _) = test_failure_sink();
-
-        // Fill + transition to serving.
-        let mut fill_engines: Vec<_> = (0..3)
-            .map(|_| {
-                RemoteArenaEngine::with_failure_sink(
-                    LiveMemoryRdmaBackend::new(
-                        Arc::clone(&local_reg),
-                        Arc::clone(&remote_reg),
-                        2,
-                        32,
-                        64 * 1024,
-                    ),
-                    EngineConfig::default(),
-                    Arc::clone(&sink),
-                )
-                .unwrap()
-            })
-            .collect();
-        let fill_rkeys: Vec<u32> = spark_arenas.iter().map(|a| a.mr().unwrap().rkey).collect();
-        let mut staging =
-            RegisteredHostBuffer::allocate_and_register(64 * 1024, Arc::clone(&local_reg)).unwrap();
-        let mut fill_targets: Vec<_> = fill_engines
-            .iter_mut()
-            .zip(&fill_rkeys)
-            .map(|(engine, &fill_rkey)| SparkRankFillTarget { engine, fill_rkey })
-            .collect();
-        fill_spark_engram(
-            &[&tables[0], &tables[1]],
-            &column_map,
-            &mut fill_targets,
-            &mut staging,
-            Duration::from_secs(5),
-        )
-        .unwrap();
-        let serving_rkeys: Vec<u32> = spark_arenas
-            .iter_mut()
-            .map(|a| a.transition_engram_to_serving().unwrap().rkey)
-            .collect();
+        let serving_rkeys: Vec<u32> = spark_arenas.iter().map(|a| a.mr().unwrap().rkey).collect();
 
         // Create deferred-completion read engines (`auto_complete = false`).
         let deferred_engines: Vec<_> = (0..3)
@@ -2638,44 +2415,10 @@ Committed_AS:     1000000 kB\n"
         let (_files, tables, column_map) = make_compact_engram_tables(EngramEncoding::Fp8, false, col_rows);
         let local_reg = LiveHostRegistrar::new();
         let remote_reg = LiveHostRegistrar::new();
-        let mut spark_arenas = setup_spark_arenas(&column_map, &remote_reg);
+        let spark_arenas =
+            setup_prepopulated_spark_arenas(&[&tables[0], &tables[1]], &column_map, &remote_reg);
         let (sink, _) = test_failure_sink();
-        let mut fill_engines: Vec<_> = (0..column_map.num_ranks())
-            .map(|_| {
-                RemoteArenaEngine::with_failure_sink(
-                    LiveMemoryRdmaBackend::new(
-                        Arc::clone(&local_reg),
-                        Arc::clone(&remote_reg),
-                        2,
-                        32,
-                        64 * 1024,
-                    ),
-                    EngineConfig::default(),
-                    Arc::clone(&sink),
-                )
-                .unwrap()
-            })
-            .collect();
-        let fill_rkeys: Vec<u32> = spark_arenas.iter().map(|a| a.mr().unwrap().rkey).collect();
-        let mut staging =
-            RegisteredHostBuffer::allocate_and_register(64 * 1024, Arc::clone(&local_reg)).unwrap();
-        let mut targets: Vec<_> = fill_engines
-            .iter_mut()
-            .zip(&fill_rkeys)
-            .map(|(engine, &fill_rkey)| SparkRankFillTarget { engine, fill_rkey })
-            .collect();
-        fill_spark_engram(
-            &[&tables[0], &tables[1]],
-            &column_map,
-            &mut targets,
-            &mut staging,
-            Duration::from_secs(5),
-        )
-        .unwrap();
-        let serving_rkeys: Vec<u32> = spark_arenas
-            .iter_mut()
-            .map(|a| a.transition_engram_to_serving().unwrap().rkey)
-            .collect();
+        let serving_rkeys: Vec<u32> = spark_arenas.iter().map(|a| a.mr().unwrap().rkey).collect();
         FilledSparkFixture {
             _files,
             tables,
