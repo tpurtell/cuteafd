@@ -355,19 +355,19 @@ class FitqReference:
     """MC-FITQ tiles through the engine's bit-serial oracle: FP32 format values at unit row scale."""
     dtype, comparison = "float32", "plugin-FP32-unit-scale-vs-engine-reference-exact"
 
-    def __init__(self):
-        self.oracle = _reference_module("fitq_trellis.py")
+    def __init__(self, codebook):
+        self.oracle, self.code = _reference_module("fitq_trellis.py"), codebook.code
 
     def decode_tiles(self, data, bits):
-        code = next(name for name, width in self.oracle.BITS.items() if width == bits)
+        code = self.code(bits)
         codes = self.oracle.tile_matrix(self.oracle.decode_codes(data, code))
         return self.oracle.format_weight(codes, torch.ones((), dtype=torch.float32), code).numpy()
 
 
 def engine_reference(codebook):
     """The engine's independent decode oracle for the codebook (no kernel or quantizer imports)."""
-    if codebook.name == "fitq":
-        return FitqReference()
+    if codebook.marker_suffix == "fitq":
+        return FitqReference(codebook)
     return _reference_module("native_trellis.py").Reference(codebook.name)
 
 
@@ -382,6 +382,10 @@ def plugin_tiles(codebook, raw, bits, device):
     elif codebook.name == "fitq":
         output = fork_module("exllamav3.modules.quant.exl3_lib.fitq").reconstruct_rotated(
             packed, torch.ones(128, dtype=torch.float16, device=device))
+    elif codebook.marker_suffix == "fitq":
+        split = fork_module("exllamav3.modules.quant.exl3_lib.fitq_split_exp")
+        output = split.reconstruct_rotated(packed, torch.ones(128, device=device),
+                                           split.get_registered_code(codebook.value_family, bits))
     else:
         output = torch.empty((16, 128), dtype=torch.float16, device=device)
         fork_module("exllamav3.modules.quant.exl3_lib.quantize").ext.reconstruct(
