@@ -1,0 +1,13 @@
+{
+  "entries": [
+    {
+      "name": "ling3-export",
+      "family": "ling3",
+      "set": {
+        "MODEL_ID": "wrldsuksgo2mars/Ling-3.2-flash-EXL3-K4",
+        "RTX_GPUS": "1",
+        "SPARK_COUNT": "4"
+      }
+    }
+  ]
+}
