@@ -124,28 +124,56 @@ int main() {
     }
     UploadSync(gate,h_gate.data(),h_gate.size());
     UploadSync(up,h_up.data(),h_up.size());
-    if(cuteafd_peer_copy_rows_live_async(dst,gate,width,bucket,2*width,width,
-           reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(live_rows)+1),stream)!=cudaErrorInvalidValue)
-      throw std::runtime_error("unaligned live_rows_ptr accepted");
-    cudaGraph_t graph;cudaGraphExec_t executable;
-    Check(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
-    Check(static_cast<cudaError_t>(cuteafd_peer_copy_rows_live_async(dst,gate,width,bucket,2*width,width,live_rows,stream)));
-    Check(static_cast<cudaError_t>(cuteafd_peer_copy_rows_live_async(dst+width,up,width,bucket,2*width,width,live_rows,stream)));
-    Check(cudaStreamEndCapture(stream,&graph));Check(cudaGraphInstantiate(&executable,graph,nullptr,nullptr,0));
-    for(uint32_t live: {0u,1u,5u,8u,9u}) {
-      FillSync(dst,0xa5,guard_rows*2*width);
-      UploadSync(live_rows,&live,sizeof(uint32_t));
-      Check(cudaGraphLaunch(executable,stream));Check(cudaStreamSynchronize(stream));
-      Check(cudaMemcpy(h_dst.data(),dst,h_dst.size(),cudaMemcpyDeviceToHost));
-      const size_t copied=size_t(live)<bucket?size_t(live):bucket;
-      for(size_t row=0;row<guard_rows;++row)for(size_t col=0;col<width;++col) {
-        const uint8_t want_gate=row<copied?h_gate[row*width+col]:uint8_t(0xa5);
-        const uint8_t want_up=row<copied?h_up[row*width+col]:uint8_t(0xa5);
-        if(h_dst[row*2*width+col]!=want_gate || h_dst[row*2*width+width+col]!=want_up)
-          throw std::runtime_error("live pitched interleave payload or inactive/guard-row mismatch");
+    // The fenced peer entry and the same-device entry move the same bytes.
+    for(const auto copy_live: {cuteafd_peer_copy_rows_live_async,cuteafd_copy_rows_live_async}) {
+      if(copy_live(dst,gate,width,bucket,2*width,width,
+             reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(live_rows)+1),stream)!=cudaErrorInvalidValue)
+        throw std::runtime_error("unaligned live_rows_ptr accepted");
+      cudaGraph_t graph;cudaGraphExec_t executable;
+      Check(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
+      Check(static_cast<cudaError_t>(copy_live(dst,gate,width,bucket,2*width,width,live_rows,stream)));
+      Check(static_cast<cudaError_t>(copy_live(dst+width,up,width,bucket,2*width,width,live_rows,stream)));
+      Check(cudaStreamEndCapture(stream,&graph));Check(cudaGraphInstantiate(&executable,graph,nullptr,nullptr,0));
+      for(uint32_t live: {0u,1u,5u,8u,9u}) {
+        FillSync(dst,0xa5,guard_rows*2*width);
+        UploadSync(live_rows,&live,sizeof(uint32_t));
+        Check(cudaGraphLaunch(executable,stream));Check(cudaStreamSynchronize(stream));
+        Check(cudaMemcpy(h_dst.data(),dst,h_dst.size(),cudaMemcpyDeviceToHost));
+        const size_t copied=size_t(live)<bucket?size_t(live):bucket;
+        for(size_t row=0;row<guard_rows;++row)for(size_t col=0;col<width;++col) {
+          const uint8_t want_gate=row<copied?h_gate[row*width+col]:uint8_t(0xa5);
+          const uint8_t want_up=row<copied?h_up[row*width+col]:uint8_t(0xa5);
+          if(h_dst[row*2*width+col]!=want_gate || h_dst[row*2*width+width+col]!=want_up)
+            throw std::runtime_error("live pitched interleave payload or inactive/guard-row mismatch");
+        }
       }
+      Check(cudaGraphExecDestroy(executable));Check(cudaGraphDestroy(graph));
     }
-    Check(cudaGraphExecDestroy(executable));Check(cudaGraphDestroy(graph));
+    if(cuteafd_copy_rows_live_async(dst,nullptr,width,bucket,2*width,width,live_rows,stream)!=cudaErrorInvalidValue ||
+       cuteafd_copy_rows_live_async(dst,gate,width,bucket,2*width,width,nullptr,stream)!=cudaErrorInvalidValue ||
+       cuteafd_copy_rows_live_async(dst,gate,width,bucket,2*width,width,reinterpret_cast<uint32_t*>(dst),stream)!=cudaErrorInvalidValue)
+      throw std::runtime_error("invalid same-device live copy accepted");
+    // Byte, word and 16-byte element widths, and more elements than one pass of the launch grid holds.
+    for(const size_t unit: {size_t(1),size_t(4),size_t(16)}) {
+      const size_t wide=unit==1?3001:unit*4096,span=wide+unit;
+      uint8_t *src,*out;Check(cudaMalloc(&src,bucket*span));Check(cudaMalloc(&out,guard_rows*span));
+      std::vector<uint8_t> h_src(bucket*span),h_out(guard_rows*span);
+      for(size_t i=0;i<h_src.size();++i)h_src[i]=uint8_t((i*31+i/251)%0xa5);
+      UploadSync(src,h_src.data(),h_src.size());
+      for(uint32_t live: {0u,1u,5u,8u,9u})for(const bool zero: {false,true}) {
+        FillSync(out,0xa5,h_out.size());UploadSync(live_rows,&live,sizeof(uint32_t));
+        Check(static_cast<cudaError_t>(zero?cuteafd_zero_rows_live_async(out,wide,bucket,span,live_rows,stream)
+            :cuteafd_copy_rows_live_async(out,src,wide,bucket,span,span,live_rows,stream)));
+        Check(cudaStreamSynchronize(stream));
+        Check(cudaMemcpy(h_out.data(),out,h_out.size(),cudaMemcpyDeviceToHost));
+        const size_t copied=size_t(live)<bucket?size_t(live):bucket;
+        for(size_t row=0;row<guard_rows;++row)for(size_t col=0;col<span;++col) {
+          const uint8_t want=row<copied && col<wide?(zero?uint8_t(0):h_src[row*span+col]):uint8_t(0xa5);
+          if(h_out[row*span+col]!=want)throw std::runtime_error("same-device live rows mismatch");
+        }
+      }
+      Check(cudaFree(src));Check(cudaFree(out));
+    }
     // Single-launch fused fence-free `cuteafd_interleave_bf16_live_async`:
     // verify uint4/uint32/uint16 widths across graph replay with guard row.
     if(cuteafd_interleave_bf16_live_async(dst,gate,up,width,bucket,
@@ -153,6 +181,7 @@ int main() {
        cuteafd_interleave_bf16_live_async(dst,gate,up,width+1,bucket,live_rows,stream)!=cudaErrorInvalidValue ||
        cuteafd_interleave_bf16_live_async(dst,dst,up,width,bucket,live_rows,stream)!=cudaErrorInvalidValue)
       throw std::runtime_error("invalid fused live interleave accepted");
+    cudaGraph_t graph;cudaGraphExec_t executable;
     Check(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
     Check(static_cast<cudaError_t>(cuteafd_interleave_bf16_live_async(dst,gate,up,width,bucket,live_rows,stream)));
     Check(cudaStreamEndCapture(stream,&graph));Check(cudaGraphInstantiate(&executable,graph,nullptr,nullptr,0));

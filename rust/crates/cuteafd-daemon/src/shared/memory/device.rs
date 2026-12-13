@@ -658,7 +658,7 @@ pub(crate) unsafe fn copy_device_ordered(library: &NativeLibrary, destination: C
 
 /// Rows form of [`copy_device_ordered`] for zero-waste `*d_live_rows` bucketed
 /// decode graphs (`shared::decode_graph`): with a live header it records the
-/// shared live row copy (`cuteafd_peer_copy_rows_live_async`), so every replay of
+/// shared live row copy (`cuteafd_copy_rows_live_async`), so every replay of
 /// a capture at the bucket's `rows` copies only the live rows; a null header is
 /// the exact-row [`copy_device_ordered`] of `rows * row_bytes`.
 ///

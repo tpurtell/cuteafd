@@ -343,7 +343,7 @@ mod tests {
         TAIL_CAPTURE_POLICY.validate(TAP_SEGMENT,
             Some(&LiveTailEvidence { requirements: &clean, bitwise_gate_ref: TAP_BITWISE_GATE })).unwrap();
         assert!(TAIL_CAPTURE_POLICY.validate(TAP_SEGMENT, None).is_err());
-        let missing = LiveDecodeRequirements::checked(Vec::new(), vec!["cuteafd_peer_copy_rows_live_async".into()]);
+        let missing = LiveDecodeRequirements::checked(Vec::new(), vec!["cuteafd_copy_rows_live_async".into()]);
         assert!(TAIL_CAPTURE_POLICY.validate(TAP_SEGMENT,
             Some(&LiveTailEvidence { requirements: &missing, bitwise_gate_ref: TAP_BITWISE_GATE })).is_err());
         assert!(abi().load_narrow_f32_bf16 && abi().copy_rows, "the taps' live kernels are required ABI");

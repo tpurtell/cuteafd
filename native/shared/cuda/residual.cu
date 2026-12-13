@@ -1,5 +1,6 @@
 #include "memory_failure.h"
 #include "common.h"
+#include "live_rows.cuh"
 
 #include <cuda_fp8.h>
 
@@ -17,12 +18,14 @@ __global__ void residual_add_f32_kernel(const float* residual, const float* delt
 // Zero-waste twin: elements of rows at or above `*live_rows_ptr` are untouched.
 __global__ void residual_add_f32_live_kernel(const float* residual, const float* delta, float* out,
                                              uint32_t rows, uint32_t width, const uint32_t* live_rows_ptr) {
-  const uint32_t live = min(rows, *live_rows_ptr);
-  const size_t count = size_t(live) * width;
-  for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < count;
-       idx += size_t(gridDim.x) * blockDim.x) {
-    out[idx] = residual[idx] + delta[idx];
-  }
+  const uint32_t header = cuteafd::held_load(live_rows_ptr);
+  size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= size_t(rows) * width) return;
+  const float first_residual = cuteafd::held_load(residual + idx), first_delta = cuteafd::held_load(delta + idx);
+  const size_t count = size_t(min(rows, header)) * width;
+  if (idx >= count) return;
+  out[idx] = first_residual + first_delta;
+  while ((idx += size_t(gridDim.x) * blockDim.x) < count) out[idx] = residual[idx] + delta[idx];
 }
 
 __global__ void residual_add_bf16_kernel(const uint16_t* residual, const uint16_t* delta,

@@ -1,6 +1,7 @@
 // SM-issued peer reads keep lane-local waits off the shared DMA copy queue.
 #include "cuteafd_peer_copy.h"
 #include "peer_copy_internal.h"
+#include "live_rows.cuh"
 #include <cuda_runtime.h>
 #include <stdint.h>
 namespace {
@@ -39,14 +40,21 @@ template<class T> __global__ void copy_rows(T* destination,const T* source,uint6
   }
 }
 // Zero-waste bucketed-graph rows: a capture records the rung, every replay moves
-// only `min(rows, *live_rows_ptr)` rows. A null source writes zeros.
+// only `min(rows, *live_rows_ptr)` rows. A null source writes zeros. Same-device
+// data, so no system fence (`copy_rows_live` is the one a peer flag may follow).
 template<class T> __global__ void rows_live(T* destination,const T* source,uint64_t width,
     uint64_t rows,uint64_t destination_pitch,uint64_t source_pitch,const uint32_t* live_rows_ptr) {
-  const uint64_t header=*live_rows_ptr,live=header<rows?header:rows;
-  const uint64_t tid=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
+  const uint64_t header=cuteafd::held_load(live_rows_ptr);
   const uint64_t stride=uint64_t(gridDim.x)*blockDim.x;
-  for(uint64_t i=tid;i<live*width;i+=stride) {
-    const uint64_t row=i/width,col=i%width;
+  uint64_t i=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
+  if(i>=rows*width)return;
+  uint64_t row=i/width,col=i%width;
+  T value=source?cuteafd::held_load(source+row*source_pitch+col):T{};
+  const uint64_t total=(header<rows?header:rows)*width;
+  if(i>=total)return;
+  destination[row*destination_pitch+col]=value;
+  while((i+=stride)<total) {
+    row=i/width;col=i%width;
     destination[row*destination_pitch+col]=source?source[row*source_pitch+col]:T{};
   }
 }
@@ -66,17 +74,20 @@ template<class T> __global__ void copy_rows_live(T* destination,const T* source,
 // Local intra-GPU fused gate/up interleave: no peer consumers, so no system fence.
 template<class T> __global__ void interleave_rows_live(T* destination,const T* gate,const T* up,
     uint64_t row_units,uint64_t rows,const uint32_t* live_rows_ptr) {
-  const uint64_t live=live_rows_ptr?(*live_rows_ptr<rows?uint64_t(*live_rows_ptr):rows):rows;
+  const uint64_t header=live_rows_ptr?uint64_t(cuteafd::held_load(live_rows_ptr)):rows;
   const uint64_t dst_pitch=row_units*2;
-  const uint64_t total=live*dst_pitch;
-  const uint64_t tid=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
   const uint64_t stride=uint64_t(gridDim.x)*blockDim.x;
-  for(uint64_t i=tid;i<total;i+=stride) {
+  const auto at=[&](uint64_t i) {
     const uint64_t row=i/dst_pitch,col=i%dst_pitch;
-    const bool is_up=col>=row_units;
-    const uint64_t src_col=is_up?(col-row_units):col;
-    destination[i]=(is_up?up:gate)[row*row_units+src_col];
-  }
+    return col>=row_units?up+row*row_units+(col-row_units):gate+row*row_units+col;
+  };
+  uint64_t i=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
+  if(i>=rows*dst_pitch)return;
+  const T first=cuteafd::held_load(at(i));
+  const uint64_t total=(header<rows?header:rows)*dst_pitch;
+  if(i>=total)return;
+  destination[i]=first;
+  while((i+=stride)<total)destination[i]=*at(i);
 }
 bool extent(uint64_t width,uint64_t rows,uint64_t pitch,uint64_t& bytes) {
   if(!width || width>(1ull<<40) || !rows || rows>4096 || pitch<width ||
@@ -93,7 +104,7 @@ template<class T> int32_t dispatch_rows(void* destination,const void* source,uin
       destination_pitch/sizeof(T),source_pitch/sizeof(T));
   return cudaGetLastError();
 }
-template<class T> int32_t dispatch_zero_rows_live(void* destination,const void* source,uint64_t width,
+template<class T> int32_t dispatch_local_rows_live(void* destination,const void* source,uint64_t width,
     uint64_t rows,uint64_t destination_pitch,uint64_t source_pitch,const uint32_t* live_rows_ptr,void* stream) {
   // Sized for the rung; threads past the live rows exit at once.
   const uint64_t blocks=(width/sizeof(T)*rows+255)/256;
@@ -111,13 +122,16 @@ int32_t rows_live_checked(void* destination,const void* source,uint64_t width,ui
   if(!stream || !dst || !live_rows_ptr || reinterpret_cast<uintptr_t>(live_rows_ptr)%4 ||
       !extent(width,rows,destination_pitch,dst_bytes) || dst>UINTPTR_MAX-dst_bytes)
     return cudaErrorInvalidValue;
+  const auto live=reinterpret_cast<uintptr_t>(live_rows_ptr);
+  if(live>UINTPTR_MAX-sizeof(uint32_t) || !(dst+dst_bytes<=live || live+sizeof(uint32_t)<=dst))
+    return cudaErrorInvalidValue;
   if(src && (!extent(width,rows,source_pitch,src_bytes) || src>UINTPTR_MAX-src_bytes ||
       !(dst+dst_bytes<=src || src+src_bytes<=dst)))
     return cudaErrorInvalidValue;
   const auto alignment=dst|src|width|destination_pitch|(src?source_pitch:0);
-  if((alignment&15)==0)return dispatch_zero_rows_live<uint4>(destination,source,width,rows,destination_pitch,source_pitch,live_rows_ptr,stream);
-  if((alignment&3)==0)return dispatch_zero_rows_live<uint32_t>(destination,source,width,rows,destination_pitch,source_pitch,live_rows_ptr,stream);
-  return dispatch_zero_rows_live<uint8_t>(destination,source,width,rows,destination_pitch,source_pitch,live_rows_ptr,stream);
+  if((alignment&15)==0)return dispatch_local_rows_live<uint4>(destination,source,width,rows,destination_pitch,source_pitch,live_rows_ptr,stream);
+  if((alignment&3)==0)return dispatch_local_rows_live<uint32_t>(destination,source,width,rows,destination_pitch,source_pitch,live_rows_ptr,stream);
+  return dispatch_local_rows_live<uint8_t>(destination,source,width,rows,destination_pitch,source_pitch,live_rows_ptr,stream);
 }
 template<class T> int32_t dispatch_rows_live(void* destination,const void* source,uint64_t width,
     uint64_t rows,uint64_t destination_pitch,uint64_t source_pitch,const uint32_t* live_rows_ptr,
@@ -271,6 +285,13 @@ extern "C" int32_t cuteafd_peer_copy_rows_live_async(void* destination, const vo
     const uint32_t* live_rows_ptr, void* stream) {
   return cuteafd::peer_copy_rows_live_with_query(destination, source, width, rows,
       destination_pitch, source_pitch, live_rows_ptr, stream, cudaDeviceGetAttribute);
+}
+extern "C" int32_t cuteafd_copy_rows_live_async(void* destination, const void* source,
+    uint64_t width, uint64_t rows, uint64_t destination_pitch, uint64_t source_pitch,
+    const uint32_t* live_rows_ptr, void* stream) {
+  if (!source) return cudaErrorInvalidValue;
+  return rows_live_checked(destination, source, width, rows, destination_pitch, source_pitch,
+      live_rows_ptr, stream);
 }
 extern "C" int32_t cuteafd_zero_rows_live_async(void* destination, uint64_t width, uint64_t rows,
     uint64_t pitch, const uint32_t* live_rows_ptr, void* stream) {

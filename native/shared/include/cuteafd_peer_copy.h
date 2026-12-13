@@ -25,6 +25,11 @@ int32_t cuteafd_peer_copy_rows_async(void* destination,const void* source,
 int32_t cuteafd_peer_copy_rows_live_async(void* destination,const void* source,
     uint64_t width,uint64_t rows,uint64_t destination_pitch,uint64_t source_pitch,
     const uint32_t* live_rows_ptr,void* stream);
+// The same copy between buffers of one device, without the system fence a peer
+// flag publish needs. The header is required.
+int32_t cuteafd_copy_rows_live_async(void* destination,const void* source,
+    uint64_t width,uint64_t rows,uint64_t destination_pitch,uint64_t source_pitch,
+    const uint32_t* live_rows_ptr,void* stream);
 int32_t cuteafd_zero_rows_live_async(void* destination,uint64_t width,uint64_t rows,
     uint64_t pitch,const uint32_t* live_rows_ptr,void* stream);
 // Intra-GPU fused BF16 gate/up row interleave without system-scope fences:

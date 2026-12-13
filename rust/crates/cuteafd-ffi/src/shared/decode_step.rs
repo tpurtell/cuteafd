@@ -201,7 +201,7 @@ pub enum LiveDecodeAbiSymbol {
     LoadNarrowF32Bf16,
     /// `cuteafd_bf16_f32_add_live_async` (BF16 + F32 -> F32 fused add).
     Bf16F32Add,
-    /// `cuteafd_peer_copy_rows_live_async` (pitched row copy / BF16 gate-up interleave).
+    /// `cuteafd_copy_rows_live_async` (same-device pitched row copy / BF16 gate-up interleave).
     CopyRows,
     /// `cuteafd_zero_rows_live_async` (same-device row zeroing).
     ZeroRows,
@@ -241,7 +241,7 @@ impl LiveDecodeAbiSymbol {
             Self::PeerAddBf16 => "cuteafd_peer_add_bf16_live_async",
             Self::LoadNarrowF32Bf16 => "cuteafd_load_narrow_f32_bf16_live",
             Self::Bf16F32Add => "cuteafd_bf16_f32_add_live_async",
-            Self::CopyRows => "cuteafd_peer_copy_rows_live_async",
+            Self::CopyRows => "cuteafd_copy_rows_live_async",
             Self::ZeroRows => "cuteafd_zero_rows_live_async",
         }
     }
@@ -656,7 +656,7 @@ mod tests {
             (
                 LiveDecodeAbiRequirements { copy_rows: true, ..Default::default() },
                 LiveDecodeAbiSymbol::CopyRows,
-                "cuteafd_peer_copy_rows_live_async",
+                "cuteafd_copy_rows_live_async",
             ),
             (
                 LiveDecodeAbiRequirements { zero_rows: true, ..Default::default() },

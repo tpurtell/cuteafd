@@ -1166,6 +1166,11 @@ int cuteafd_peer_copy_rows_live_async(void *dst, const void *src, uint64_t width
     return fixture_rows_live(dst, src, width, rows, dst_pitch, src_pitch, live_rows_ptr, stream);
 }
 
+int cuteafd_copy_rows_live_async(void *dst, const void *src, uint64_t width, uint64_t rows,
+    uint64_t dst_pitch, uint64_t src_pitch, const uint32_t *live_rows_ptr, void *stream) {
+    return cuteafd_peer_copy_rows_live_async(dst, src, width, rows, dst_pitch, src_pitch, live_rows_ptr, stream);
+}
+
 int cuteafd_zero_rows_live_async(void *dst, uint64_t width, uint64_t rows, uint64_t pitch,
     const uint32_t *live_rows_ptr, void *stream) {
     return fixture_rows_live(dst, NULL, width, rows, pitch, 0, live_rows_ptr, stream);

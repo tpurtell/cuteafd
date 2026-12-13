@@ -17,6 +17,11 @@
 extern "C" int32_t cuteafd_fp8_load_quant(const void* jobs, int32_t count, void* stream);
 extern "C" int32_t cuteafd_fp8_load_quant_abi(uint64_t* job_bytes, uint64_t* segment_bytes, uint64_t* max_cols);
 extern "C" int32_t cuteafd_load_widen_bf16_f32(const void* src, void* dst, int64_t n, void* stream);
+extern "C" int32_t cuteafd_load_narrow_f32_bf16_live(const void* src, void* dst, uint32_t rows, uint32_t width,
+                                                     int32_t sms, const uint32_t* live_rows_ptr, void* stream);
+extern "C" int32_t cuteafd_bf16_f32_add_live_async(const uint16_t* a, const uint16_t* b, float* dst,
+                                                   uint32_t rows, uint32_t width, int32_t sms,
+                                                   const uint32_t* live_rows_ptr, void* stream);
 extern "C" int32_t cuteafd_load_narrow_i64_i32(const void* src, void* dst, int64_t n,
                                                uint32_t* invalid, void* stream);
 extern "C" int32_t cuteafd_load_kvb_absorb(const void* kv_b, void* uk, void* uv, int64_t h0, int64_t heads,
@@ -51,6 +56,56 @@ T take(const std::vector<uint8_t>& bytes, size_t& at) {
   } while (0)
 
 int split_fp8();
+
+// Live-row narrow and add against the host definitions: rows past the live count
+// (and a guard row past the bucket) keep their bytes, for launches whose grid
+// covers the bucket in one pass and for ones whose threads loop (sms 1).
+int live_rows() {
+  constexpr uint32_t bucket = 8, width = 2304;
+  constexpr size_t n = size_t(bucket) * width, guarded = n + width;
+  std::vector<uint32_t> wide(n);
+  std::vector<uint16_t> a(n), b(n);
+  uint32_t state = 728;
+  for (size_t i = 0; i < n; ++i) {
+    state = state * 1664525u + 1013904223u;
+    const float x = float(int32_t(state)) * 1e-7f;
+    std::memcpy(&wide[i], &x, 4);
+    a[i] = uint16_t(wide[i] >> 16);
+    b[i] = uint16_t(wide[(i * 7 + 3) % (i + 1)] >> 16);
+  }
+  uint32_t *d_wide, *d_live;
+  uint16_t *d_a, *d_b, *d_narrow;
+  float* d_sum;
+  CHECK(cudaMalloc(&d_wide, n * 4)); CHECK(cudaMalloc(&d_live, 4));
+  CHECK(cudaMalloc(&d_a, n * 2)); CHECK(cudaMalloc(&d_b, n * 2));
+  CHECK(cudaMalloc(&d_narrow, guarded * 2)); CHECK(cudaMalloc(&d_sum, guarded * 4));
+  CHECK(cudaMemcpy(d_wide, wide.data(), n * 4, cudaMemcpyHostToDevice));
+  CHECK(cudaMemcpy(d_a, a.data(), n * 2, cudaMemcpyHostToDevice));
+  CHECK(cudaMemcpy(d_b, b.data(), n * 2, cudaMemcpyHostToDevice));
+  std::vector<uint16_t> narrow(guarded);
+  std::vector<uint32_t> sum(guarded);
+  for (int sms : {1, 188}) for (uint32_t live : {0u, 1u, 5u, 8u, 9u}) {
+    CHECK(cudaMemcpy(d_live, &live, 4, cudaMemcpyHostToDevice));
+    CHECK(cudaMemset(d_narrow, 0xa5, guarded * 2)); CHECK(cudaMemset(d_sum, 0xa5, guarded * 4));
+    CHECK(cudaError_t(cuteafd_load_narrow_f32_bf16_live(d_wide, d_narrow, bucket, width, sms, d_live, nullptr)));
+    CHECK(cudaError_t(cuteafd_bf16_f32_add_live_async(d_a, d_b, d_sum, bucket, width, sms, d_live, nullptr)));
+    CHECK(cudaDeviceSynchronize());
+    CHECK(cudaMemcpy(narrow.data(), d_narrow, guarded * 2, cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(sum.data(), d_sum, guarded * 4, cudaMemcpyDeviceToHost));
+    const size_t done = size_t(std::min(live, bucket)) * width;
+    for (size_t i = 0; i < guarded; ++i) {
+      uint32_t added = 0xa5a5a5a5u;
+      if (i < done) { const float v = lq::partial_add_bf16_f32(a[i], b[i]); std::memcpy(&added, &v, 4); }
+      if (narrow[i] != (i < done ? lq::narrow_f32(wide[i]) : uint16_t(0xa5a5)) || sum[i] != added) {
+        std::fprintf(stderr, "live narrow/add differs: sms %d live %u element %zu\n", sms, live, i);
+        return 1;
+      }
+    }
+  }
+  for (void* p : {(void*)d_wide, (void*)d_live, (void*)d_a, (void*)d_b, (void*)d_narrow, (void*)d_sum}) cudaFree(p);
+  std::printf("live-row narrow and add: exact live rows, untouched padding\n");
+  return 0;
+}
 
 // BF16 widening and kv_b absorption from mapped host memory against the
 // header's host definitions (every BF16 bit pattern; a two-rank head split).
@@ -265,5 +320,6 @@ int main(int argc, char** argv) {
     cudaFreeHost(host);
   }
   std::printf("GPU fp8 load quant: %u cases byte-exact from fragmented host memory\n", cases);
-  return transforms();
+  const int live_status = live_rows();
+  return live_status ? live_status : transforms();
 }

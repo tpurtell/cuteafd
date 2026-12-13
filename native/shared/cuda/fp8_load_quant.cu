@@ -10,6 +10,7 @@
 #include <algorithm>
 
 #include "fp8_load_quant.h"
+#include "live_rows.cuh"
 
 namespace lq = cuteafd_load_quant;
 
@@ -166,10 +167,14 @@ __global__ void narrow_kernel(const uint32_t* src, uint16_t* dst, int64_t n) {
 }
 __global__ void narrow_live_kernel(const uint32_t* src, uint16_t* dst, uint32_t rows, uint32_t width,
                                    const uint32_t* live_rows_ptr) {
-  const uint32_t live = live_rows_ptr ? min(rows, *live_rows_ptr) : rows;
-  const int64_t n = int64_t(live) * width;
-  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += int64_t(gridDim.x) * blockDim.x)
-    dst[i] = lq::narrow_f32(src[i]);
+  const uint32_t header = cuteafd::held_load(live_rows_ptr);
+  int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= int64_t(rows) * width) return;
+  const uint32_t first = cuteafd::held_load(src + i);
+  const int64_t n = int64_t(min(rows, header)) * width;
+  if (i >= n) return;
+  dst[i] = lq::narrow_f32(first);
+  while ((i += int64_t(gridDim.x) * blockDim.x) < n) dst[i] = lq::narrow_f32(src[i]);
 }
 __global__ void narrow_i64_kernel(const int64_t* src, int32_t* dst, int64_t n, uint32_t* invalid) {
   for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += int64_t(gridDim.x) * blockDim.x)
@@ -181,10 +186,14 @@ __global__ void partial_add_kernel(const uint16_t* a, const uint16_t* b, float* 
 }
 __global__ void partial_add_live_kernel(const uint16_t* a, const uint16_t* b, float* dst, uint32_t rows,
                                         uint32_t width, const uint32_t* live_rows_ptr) {
-  const uint32_t live = live_rows_ptr ? min(rows, *live_rows_ptr) : rows;
-  const int64_t n = int64_t(live) * width;
-  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += int64_t(gridDim.x) * blockDim.x)
-    dst[i] = lq::partial_add_bf16_f32(a[i], b[i]);
+  const uint32_t header = cuteafd::held_load(live_rows_ptr);
+  int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= int64_t(rows) * width) return;
+  const uint16_t first_a = cuteafd::held_load(a + i), first_b = cuteafd::held_load(b + i);
+  const int64_t n = int64_t(min(rows, header)) * width;
+  if (i >= n) return;
+  dst[i] = lq::partial_add_bf16_f32(first_a, first_b);
+  while ((i += int64_t(gridDim.x) * blockDim.x) < n) dst[i] = lq::partial_add_bf16_f32(a[i], b[i]);
 }
 __global__ void absorb_kernel(const uint16_t* kv_b, uint16_t* uk, uint16_t* uv, int64_t h0, int64_t heads,
                               int64_t nope, int64_t v, int64_t lat) {

@@ -10,7 +10,7 @@
 //! `cuteafd_router_select_live` form, all at `B` rows with the rank's
 //! `DecodeStepHeader` (uploaded per step on the lane stream, `transaction`) as
 //! `live_rows_ptr`. Copies and memsets in a section go through the shared
-//! live row copy and zeroing (`cuteafd_peer_copy_rows_live_async`,
+//! live row copy and zeroing (`cuteafd_copy_rows_live_async`,
 //! `cuteafd_zero_rows_live_async`), so a replay touches live rows only. KV
 //! commits, TP2 joins and exchanges, the head and MTP stay eager at the host
 //! live count, so the tail follows the shared

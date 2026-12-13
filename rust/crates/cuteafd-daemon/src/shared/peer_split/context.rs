@@ -464,8 +464,8 @@ impl<'a> ContextExchange<'a> {
                     )?;
                 }
             }
-            // SAFETY: every prior `launch_rows_live` executes `__threadfence_system()` before
-            // completing on this exact stream; this 0-row signal launch publishes the sequence
+            // SAFETY: every prior `launch_rows_live` into the peer executes `__threadfence_system()`
+            // before completing on this exact stream (planes kept on this device are read only here); this 0-row signal launch publishes the sequence
             // to `flag` with system-scope release semantics on the same link as `push`.
             unsafe {
                 self.library.peer_push_planes(&SIGNAL_ONLY, Some(link), 1, stream)
