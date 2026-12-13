@@ -175,11 +175,11 @@ impl Baseline {
         self.live.set([d.max(device), p.max(pinned)]);
     }
 
-    /// Every owner dropped: the device drains, every ledgered device and pinned
-    /// byte is released and the driver returns the memory (to 64 MiB). On an
-    /// integrated device (GB10) the driver figure is the host's MemAvailable,
-    /// so this process's own resident host growth (heap the allocator keeps)
-    /// is not device memory and is allowed for.
+    /// Every owner dropped: the device drains and every ledgered device and
+    /// pinned byte is released. A discrete device must also return the memory
+    /// to the driver (to 64 MiB). On an integrated device (GB10) the driver
+    /// figure is the host's MemAvailable, which page cache moves, so only the
+    /// ledger judges; free and RSS are recorded as diagnostics.
     pub(crate) fn teardown(&self, library: &NativeLibrary) -> Result<serde_json::Value> {
         library.cuda_device_synchronize()?;
         // The library's reusable pinned window behind the test's own blocking
@@ -188,9 +188,9 @@ impl Baseline {
         let ledger = Self::ledger(self.device);
         let free = library.cuda_allocatable_memory_info()?.0;
         let rss = rss()?;
-        let host = if self.integrated { rss.saturating_sub(self.rss) } else { 0 };
         let live = self.live.get();
-        let clean = ledger == self.ledger && live[0] > self.ledger[0] && free + host + (64 << 20) >= self.free;
+        let driver = self.integrated || free + (64 << 20) >= self.free;
+        let clean = ledger == self.ledger && live[0] > self.ledger[0] && driver;
         let record = serde_json::json!({"clean": clean, "integrated": self.integrated, "sync_h2d_staging_released": staging,
             "ledger_device_pinned_before": self.ledger, "ledger_device_pinned_live": live,
             "ledger_device_pinned_after": ledger, "free_before": self.free, "free_after": free,
