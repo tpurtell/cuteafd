@@ -17,6 +17,22 @@ pub fn write_role_kit(manifest: &Path, role: LingRoutedRole, keys: &BTreeSet<Lin
     write_document(manifest, role, kit_document(role, &fork, &tree, banks));
 }
 
+/// [`write_role_kit`] for Spark EXL3 banks holding both programs; `content` also takes the capacity.
+pub fn write_spark_programs(manifest: &Path, keys: &BTreeSet<LingBankKey>,
+    content: &dyn Fn(LingBankKey, u32, &str) -> Option<Vec<u8>>) {
+    let ling = manifest.parent().expect("manifest directory").join(KIT_DIRECTORY);
+    let (fork, tree) = pinned_fork().unwrap();
+    let mut banks = Vec::new();
+    for &key in keys {
+        for identity in [Identity::from_key(key).unwrap(), Identity::program(key, SPARK_PREFILL_CAPACITY).unwrap()] {
+            let files = install_program(&ling, key, identity.clone(), &fork, &tree,
+                &|key, name| content(key, identity.capacity, name));
+            banks.push(program_entry(key, identity, &files));
+        }
+    }
+    write_document(manifest, LingRoutedRole::Spark, kit_document(LingRoutedRole::Spark, &fork, &tree, banks));
+}
+
 pub(super) fn write_document(manifest: &Path, role: LingRoutedRole, kit: Value) {
     let path = LingKit::path(manifest, role).unwrap();
     fs::create_dir_all(path.parent().unwrap()).unwrap();

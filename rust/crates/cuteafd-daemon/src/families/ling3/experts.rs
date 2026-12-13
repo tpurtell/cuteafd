@@ -19,6 +19,7 @@ use crate::shared::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::SparkIngress;
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
+use cuteafd_loader::families::ling3::kit::SPARK_PREFILL_CAPACITY;
 use cuteafd_transport::{protocol_v2::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request,
     ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind};
 use std::ffi::c_void;
@@ -33,13 +34,18 @@ pub(crate) enum ExpertsError {
     Wire,
     #[error("Ling routed layer {0} has neither an RTX-onboarded owner nor a Spark link")]
     Unowned(usize),
-    #[error("Ling Spark class banks run the fixed m{SPARK_ROWS} decode export; a {0}-row send is refused before \
-        staging")]
-    SparkRows(usize),
+    #[error("Ling Spark class banks take at most {limit} {kind:?} rows; a {rows}-row send is refused before staging")]
+    SparkRows { rows: usize, limit: usize, kind: ExpertV2SourceKind },
 }
 
-/// Rows of one Spark send: the fixed m80 EXL3 decode brick, never a capacity ladder.
+/// Rows of one Spark decode send: the fixed m80 EXL3 decode brick.
 pub(crate) const SPARK_ROWS: usize = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY;
+
+/// Refuse a send no Spark program of its owner covers: only prefill units run the wide one.
+fn check_rows(rows: usize, kind: ExpertV2SourceKind) -> Result<(), ExpertsError> {
+    let limit = if kind == ExpertV2SourceKind::Prefill { SPARK_PREFILL_CAPACITY as usize } else { SPARK_ROWS };
+    if (1..=limit).contains(&rows) { Ok(()) } else { Err(ExpertsError::SparkRows { rows, limit, kind }) }
+}
 
 /// `[first, first + n)` launches of at most `chunk` rows, in order, covering `rows`.
 fn chunks(rows: usize, chunk: usize) -> impl Iterator<Item = (usize, usize)> {
@@ -156,7 +162,7 @@ impl<'a> RoutedExperts<'a> {
     /// `input`, `ids` and `weights` hold `rows` rows written on `stream` (read there in order).
     pub(crate) unsafe fn send(&mut self, layer: usize, rows: usize, kind: ExpertV2SourceKind, input: Buffer,
         (ids, weights): (Buffer, Buffer), stream: *mut c_void) -> Result<Wave> {
-        ensure!((1..=SPARK_ROWS).contains(&rows), ExpertsError::SparkRows(rows));
+        check_rows(rows, kind)?;
         let spark = self.spark.as_mut().context("Ling has no Spark link")?;
         let sequence = spark.sequence.checked_add(1).context("Ling Spark request sequence overflow")?;
         let (hidden, topk, experts, version) = (spark.hidden, spark.topk, spark.experts, spark.placement_version);
@@ -224,8 +230,13 @@ mod tests {
         assert_eq!(split(4096, usize::MAX), [(0, 4096)]);
         assert_eq!(split(80, 80), [(0, 80)]);
         assert_eq!(split(81, 80), [(0, 80), (80, 1)]);
-        assert_eq!(SPARK_ROWS, 80);
-        assert!(ExpertsError::SparkRows(81).to_string().contains("m80"));
+        use ExpertV2SourceKind::{Decode, Prefill};
+        for (rows, kind) in [(1, Decode), (80, Decode), (1, Prefill), (81, Prefill), (2752, Prefill)] {
+            check_rows(rows, kind).unwrap();
+        }
+        for (rows, kind) in [(0, Decode), (81, Decode), (0, Prefill), (2753, Prefill)] {
+            assert!(check_rows(rows, kind).is_err(), "{rows} {kind:?}");
+        }
     }
 
     #[test]

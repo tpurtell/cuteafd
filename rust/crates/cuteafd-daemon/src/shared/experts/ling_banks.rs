@@ -334,6 +334,28 @@ pub(crate) mod tests {
         Kit { _root: root, manifest }
     }
 
+    /// [`write_kit`] with every Spark bank's decode and wide program, whose manifests carry `buffers`
+    /// (by width, then capacity) as the exporter lays them out.
+    pub(crate) fn write_spark_programs(banks: &LingRankBanks, buffers: &serde_json::Value) -> Kit {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = root.path().join("PROGRAMS.json");
+        cuteafd_loader::families::ling3::kit::fixture::write_spark_programs(&manifest,
+            &banks.required().iter().copied().collect(), &|key, capacity, name| (name == EXL3_MANIFEST).then(|| {
+                let mut value = export_manifest(key.class(), key.width());
+                let layout = &buffers[key.width().to_string()][capacity.to_string()];
+                value["buffers"] = layout["buffers"].clone();
+                value["trellis_lut"] = layout["trellis_lut"].clone();
+                if capacity > 80 {
+                    value["capacity"] = capacity.into();
+                    value["decode_capacity"] = false.into();
+                    value["route_block"] = 64.into();
+                    value["warp_specialized"] = true.into();
+                }
+                serde_json::to_vec(&value).unwrap()
+            }));
+        Kit { _root: root, manifest }
+    }
+
     #[test]
     fn rtx_fp8_kit_selects_once0_through_63_and_post10_from_64() {
         use LingRoutedClass::{Once0, Post10};

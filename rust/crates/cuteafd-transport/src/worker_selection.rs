@@ -513,8 +513,8 @@ pub enum ExpertGroupingSelector {
     Native { exports: cuteafd_core::spark_executions::ExpertExportCapacities },
     Exl3Nearest,
     Exl3GlmFlashK64,
-    /// One fixed compiled EXL3 export runs every live row count (Ling class banks).
-    Exl3Fixed { capacity: u32 },
+    /// Ling class banks: the listed compiled EXL3 exports, the smallest covering one per live row count.
+    Exl3Banks { capacities: Vec<u32> },
     Fp8Nearest,
 }
 
@@ -640,14 +640,16 @@ impl InstalledExpertGrouping {
                 } else { cuteafd_core::Exl3RowPolicy::GlmFlashK64 };
                 policy.capacities(self.capacity)?.into_iter().map(|c| c as usize).collect()
             }
-            ExpertGroupingSelector::Exl3Fixed { capacity } => {
-                ensure!(cuteafd_core::EXL3_CAPACITIES.contains(capacity) && *capacity as usize >= self.capacity,
-                    "fixed EXL3 export m{capacity} does not cover live capacity {}", self.capacity);
+            ExpertGroupingSelector::Exl3Banks { capacities } => {
+                let widest = *capacities.last().context("EXL3 class banks list no exports")?;
+                ensure!(capacities.iter().all(|rows| cuteafd_core::EXL3_CAPACITIES.contains(rows))
+                    && widest as usize >= self.capacity,
+                    "EXL3 class bank exports {capacities:?} do not cover live capacity {}", self.capacity);
                 if let Some(model) = self.loaded.model() {
-                    ensure!(*capacity == model.compiled_capacity(),
-                        "installed fixed EXL3 export differs from ModelAdmission compiled capacity");
+                    ensure!(widest == model.compiled_capacity(),
+                        "installed EXL3 class banks differ from ModelAdmission compiled capacity");
                 }
-                vec![*capacity as usize]
+                capacities.iter().map(|&rows| rows as usize).collect()
             }
         };
         ensure!(capacities == expected, "installed expert capacities disagree with launch selector");
@@ -3530,13 +3532,19 @@ mod tests {
     }
 
     #[test]
-    fn a_fixed_exl3_export_reports_live_rows_below_its_compiled_capacity() {
+    fn exl3_class_banks_report_the_smallest_covering_export() {
         let variant = |capacity| InstalledExpertVariant::from_queries(capacity, |_| Ok(64)).unwrap();
-        let fixed = |capacity| ExpertGroupingSelector::Exl3Fixed { capacity };
+        let fixed = |capacity| ExpertGroupingSelector::Exl3Banks { capacities: vec![capacity] };
         let loaded = WorkerSelection::new(identity(), &[13]).unwrap();
         let report = InstalledExpertGrouping::new(loaded.clone(), 0, 64, fixed(80), vec![variant(80)]).unwrap();
         for rows in [0, 1, 16, 64] { assert_eq!(report.group_rows(rows).unwrap(), 64); }
         assert!(report.group_rows(65).is_err());
+        let decode = InstalledExpertVariant::from_queries(80, |_| Ok(8)).unwrap();
+        let both = || ExpertGroupingSelector::Exl3Banks { capacities: vec![80, 2752] };
+        let wide = InstalledExpertGrouping::new(loaded.clone(), 0, 1024, both(), vec![decode.clone(), variant(2752)]).unwrap();
+        assert_eq!([1, 80, 81, 1024, 0].map(|rows| wide.group_rows(rows).unwrap()), [8, 8, 64, 64, 64]);
+        assert!(wide.group_rows(1025).is_err());
+        assert!(InstalledExpertGrouping::new(loaded.clone(), 0, 1024, both(), vec![decode]).is_err());
         // A ladder, another export, rows past the export and an uncompiled capacity are refused.
         for (rows, selector, variants) in [(64, fixed(80), vec![variant(16), variant(80)]),
             (64, fixed(80), vec![variant(256)]), (81, fixed(80), vec![variant(80)]), (64, fixed(64), vec![variant(64)]),

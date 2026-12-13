@@ -776,7 +776,7 @@ mod tests {
         let resolved = super::super::options::resolve(&clap_args(&[]), &super::super::options::tests::config(), 6)?;
         let shape = Shape::new(&resolved, 7)?;
         assert_eq!((shape.unit_rows, shape.waves, shape.decode_rows, shape.slots, shape.context),
-            (64, 3, 64, 16, 262_144), "Spark class banks take 64-row prefill units");
+            (2752, 3, 64, 16, 262_144), "Spark class banks take the wide prefill unit");
         for bad in [Shape { decode_rows: 96, ..SHAPE }, Shape { waves: 4, ..SHAPE }, Shape { unit_rows: 1000, ..SHAPE },
             Shape { slots: 65, decode_rows: 64, ..SHAPE }, Shape { unit_rows: 8192, ..SHAPE }] {
             assert!(bad.validate().is_err(), "{bad:?}");
