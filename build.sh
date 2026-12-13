@@ -1206,9 +1206,11 @@ docker cp \
 docker rm "$container" >/dev/null
 trap - EXIT
 REMOTE
-release_sync --delete \
+release_sync --delete -H \
   "$seed_host:$remote_dir/dist/spark-expert/" \
   "$repo_root/dist/spark-expert/"
+python3 "$repo_root/scripts/lib/link_identical_files.py" --check \
+  "$repo_root/dist/spark-expert/exl3" "$repo_root/dist/spark-expert/fp8"
 dist_source_manifest=()
 release_sync "$seed_host:$remote_dir/.cuteafd-release/$export_container-expert.dev-image.json" \
   "$release_leg_log_dir/spark-dev-image.json"

@@ -2007,6 +2007,11 @@ build_expert() (
     /wip/source/scripts/build/finalize-wip-slot.sh \
     /wip/source spark-expert "$slot" /wip/output/expert \
     "$image_id" "$image_id" "$(printf '%q' "$image_layers")"
+  wip_pipe --timeout 330 -- ssh -T -o BatchMode=yes "$seed_host" docker exec -i "$spark_container" \
+    python3 /wip/source/scripts/lib/link_identical_files.py --check \
+      "/wip/slots/$slot/spark-expert/workspace/.cuteafd-wip/exl3" \
+      "/wip/slots/$slot/spark-expert/workspace/.cuteafd-wip/fp8" ||
+    release_die "Spark WIP slot library link check on $seed_host failed"
 )
 
 # Role builders end here.
