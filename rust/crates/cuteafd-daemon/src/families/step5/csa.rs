@@ -1328,12 +1328,21 @@ mod tests {
             .device
             .run(|| chain.stream.device.library.copy_h2d(buffer, bytes))
     }
-    fn score_bytes(chain: &CsaLayer<'_>, queries: usize, columns: usize) -> Result<Vec<u8>> {
+    /// The scores each query can see, `position / 8` regions per group; the scorer may leave later columns unwritten.
+    fn score_bytes(chain: &CsaLayer<'_>, start: usize, queries: usize) -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        for row in 0..queries * 4 {
-            out.extend(read(chain, SCORES, row * CAPACITY * 4, columns * 4)?);
+        for row in (0..queries * 4).filter(|row| start + row / 4 >= 8) {
+            let visible = (start + row / 4) / 8;
+            out.extend(read(chain, SCORES, row * CAPACITY * 4, visible * 4)?);
         }
         Ok(out)
+    }
+    /// The same columns of fixture scores laid out as `[queries, 4, columns]`.
+    fn visible_scores(scores: &[u8], start: usize, columns: usize) -> Vec<u8> {
+        let rows = scores.chunks_exact(columns * 4).enumerate();
+        rows.flat_map(|(row, bytes)| &bytes[..(start + row / 4) / 8 * 4])
+            .copied()
+            .collect()
     }
     fn check_scores(actual: &[u8], expected: &[u8]) -> Result<()> {
         ensure!(actual.len() == expected.len(), "CSA score length");
@@ -1343,17 +1352,13 @@ mod tests {
         for (actual, expected) in actual.chunks_exact(4).zip(expected.chunks_exact(4)) {
             let x = f32::from_le_bytes(actual.try_into().unwrap());
             let y = f32::from_le_bytes(expected.try_into().unwrap());
-            if y.is_infinite() {
-                ensure!(x == y, "CSA score visibility mismatch");
-            } else {
-                ensure!(
-                    x.is_finite() && y.is_finite(),
-                    "CSA nonfinite visible score"
-                );
-                maximum = maximum.max((x - y).abs() as f64);
-                a.extend(actual);
-                b.extend(expected);
-            }
+            ensure!(
+                x.is_finite() && y.is_finite(),
+                "CSA nonfinite visible score"
+            );
+            maximum = maximum.max((x - y).abs() as f64);
+            a.extend(actual);
+            b.extend(expected);
         }
         if !a.is_empty() {
             let relative = metrics(&a, &b, 4, 4, a.len() / 4)?;
@@ -1774,7 +1779,7 @@ mod tests {
                 0,
                 read(&chain, SELECTED, 0, last_count * SELECT * 4)?,
             ));
-            let eager_scores = score_bytes(&chain, last_count, (rows / 8).max(1))?;
+            let eager_scores = score_bytes(&chain, last_start, last_count)?;
             device.run(|| {
                 // SAFETY: the stream is idle and the complete owner is pinned below.
                 unsafe { library.cuda_graph_begin_capture(chain.stream.get()?.raw) }
@@ -1804,7 +1809,7 @@ mod tests {
                 );
             }
             ensure!(
-                score_bytes(graph.pins, last_count, (rows / 8).max(1))? == eager_scores,
+                score_bytes(graph.pins, last_start, last_count)? == eager_scores,
                 "CSA score eager/replay"
             );
             drop(graph);
@@ -1940,10 +1945,15 @@ mod tests {
                 let position = start + offset;
                 chain.score_select(position, live)?;
                 chain.stream.drain()?;
-                let scores = score_bytes(&chain, live, columns)?;
+                let scores = score_bytes(&chain, position, live)?;
                 check_scores(
                     &scores,
-                    &expected_scores[offset * 4 * columns * 4..(offset + live) * 4 * columns * 4],
+                    &visible_scores(
+                        &expected_scores
+                            [offset * 4 * columns * 4..(offset + live) * 4 * columns * 4],
+                        position,
+                        columns,
+                    ),
                 )?;
                 ensure!(
                     read(&chain, SELECTED, 0, live * SELECT * 4)?
