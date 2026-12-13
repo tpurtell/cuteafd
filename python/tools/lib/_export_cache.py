@@ -325,13 +325,22 @@ def _assign_target_names(node) -> set[str]:
     return names
 
 
-def _root_target_name(node) -> str | None:
-    """Return the root Name.id for an Attribute/Subscript target chain, else None."""
+def _root_target_names(node) -> set[str]:
+    """Return all root Name.id symbols mutated by a target (including nested destructuring)."""
     import ast
+    names: set[str] = set()
+    if isinstance(node, (ast.Tuple, ast.List)):
+        for elt in node.elts:
+            names.update(_root_target_names(elt))
+        return names
+    if isinstance(node, ast.Starred):
+        return _root_target_names(node.value)
     cur = node
     while isinstance(cur, (ast.Attribute, ast.Subscript)):
         cur = cur.value
-    return cur.id if isinstance(cur, ast.Name) else None
+    if isinstance(cur, ast.Name):
+        names.add(cur.id)
+    return names
 
 
 def _body_writes_name(nodes, name: str) -> bool:
@@ -348,13 +357,23 @@ def _body_writes_name(nodes, name: str) -> bool:
                     return True
             return False
         if isinstance(node, ast.Assign):
-            if any(name in _assign_target_names(t) or _root_target_name(t) == name for t in node.targets):
+            if any(name in _assign_target_names(t) or name in _root_target_names(t) for t in node.targets):
                 return True
         elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
-            if name in _assign_target_names(node.target) or _root_target_name(node.target) == name:
+            if name in _assign_target_names(node.target) or name in _root_target_names(node.target):
                 return True
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            if name in _assign_target_names(node.target) or name in _root_target_names(node.target):
+                return True
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None and (
+                    name in _assign_target_names(item.optional_vars)
+                    or name in _root_target_names(item.optional_vars)
+                ):
+                    return True
         elif isinstance(node, ast.Delete):
-            if any(name in _assign_target_names(t) or _root_target_name(t) == name for t in node.targets):
+            if any(name in _assign_target_names(t) or name in _root_target_names(t) for t in node.targets):
                 return True
         elif isinstance(node, ast.Import):
             if any((alias.asname or alias.name.split(".")[0]) == name for alias in node.names):
@@ -366,7 +385,7 @@ def _body_writes_name(nodes, name: str) -> bool:
             if name in _assign_target_names(node.target):
                 return True
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if _root_target_name(node.func.value) == name:
+            if name in _root_target_names(node.func.value):
                 return True
         for child in ast.iter_child_nodes(node):
             if walk_stmt(child):
@@ -386,17 +405,17 @@ def _top_level_symbol_nodes(tree, name: str):
             if stmt.name == name:
                 matched.append(stmt)
         elif isinstance(stmt, ast.Assign):
-            if any(name in _assign_target_names(t) or _root_target_name(t) == name for t in stmt.targets):
+            if any(name in _assign_target_names(t) or name in _root_target_names(t) for t in stmt.targets):
                 matched.append(stmt)
         elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
-            if name in _assign_target_names(stmt.target) or _root_target_name(stmt.target) == name:
+            if name in _assign_target_names(stmt.target) or name in _root_target_names(stmt.target):
                 matched.append(stmt)
         elif isinstance(stmt, ast.Delete):
-            if any(name in _assign_target_names(t) or _root_target_name(t) == name for t in stmt.targets):
+            if any(name in _assign_target_names(t) or name in _root_target_names(t) for t in stmt.targets):
                 matched.append(stmt)
         elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
             fn = stmt.value.func
-            if isinstance(fn, ast.Attribute) and _root_target_name(fn.value) == name:
+            if isinstance(fn, ast.Attribute) and name in _root_target_names(fn.value):
                 matched.append(stmt)
         elif isinstance(stmt, ast.Import):
             matching = [alias for alias in stmt.names if (alias.asname or alias.name.split(".")[0]) == name]

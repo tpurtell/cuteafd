@@ -1374,21 +1374,55 @@ def _link_file_digest(path: str, _ec) -> str | None:
         return _ec.file_digest(path)
 
 
+def _resolve_library_in_dir(libdir: str, lib_name: str, _ec) -> tuple[str | None, str | None]:
+    """Resolve ``-l<lib_name>`` in ``libdir`` (preferring ``.so`` then ``.a`` like ld) and digest it."""
+    if not libdir or not os.path.isdir(libdir):
+        return None, None
+    for suffix in ('.so', '.a'):
+        candidate = os.path.join(libdir, f'lib{lib_name}{suffix}')
+        if os.path.exists(candidate):
+            resolved = os.path.realpath(candidate)
+            return resolved, _link_file_digest(resolved, _ec)
+    return None, None
+
+
+def _cuda_include_digests(cuda_include: str, _ec) -> dict[str, str]:
+    """Digest core CUDA headers under ``cuda_include`` when present."""
+    if not cuda_include or not os.path.isdir(cuda_include):
+        return {}
+    digests = {}
+    for header in ('cuda.h', 'cuda_runtime.h', 'cuda_runtime_api.h', 'driver_types.h'):
+        candidate = os.path.join(cuda_include, header)
+        if os.path.exists(candidate):
+            digest = _link_file_digest(os.path.realpath(candidate), _ec)
+            if digest is not None:
+                digests[header] = digest
+    return digests
+
+
 def _exl3_link_identity(args, _ec) -> dict:
     cxx_raw = str(args.cxx)
     cxx_found = shutil.which(cxx_raw) if cxx_raw and not os.path.exists(cxx_raw) else cxx_raw
     cxx = _ec.resolve_compiler_shim(cxx_found or cxx_raw) or _resolved_link_input(cxx_found or cxx_raw)
     runtime = _resolved_link_input(getattr(args, 'runtime', ''))
+    runtime_dir = _resolved_link_input(Path(args.runtime).parent) if getattr(args, 'runtime', None) else ''
     cuda_include = _resolved_link_input(getattr(args, 'cuda_include', ''))
     cuda_libdir = _resolved_link_input(getattr(args, 'cuda_libdir', ''))
     cuda_driver = _resolved_link_input(getattr(args, 'cuda_driver', ''))
+    cudart_path, cudart_sha256 = _resolve_library_in_dir(cuda_libdir, 'cudart', _ec)
+    dsl_rt_path, dsl_rt_sha256 = _resolve_library_in_dir(runtime_dir, 'cute_dsl_runtime', _ec)
     return {
         'cxx': cxx,
         'cxx_sha256': _link_file_digest(cxx, _ec),
         'runtime': runtime,
         'runtime_sha256': _link_file_digest(runtime, _ec),
+        'cute_dsl_runtime': dsl_rt_path,
+        'cute_dsl_runtime_sha256': dsl_rt_sha256,
         'cuda_include': cuda_include,
+        'cuda_include_sha256': _cuda_include_digests(cuda_include, _ec),
         'cuda_libdir': cuda_libdir,
+        'cudart': cudart_path,
+        'cudart_sha256': cudart_sha256,
         'cuda_driver': cuda_driver,
         'cuda_driver_sha256': _link_file_digest(cuda_driver, _ec),
     }

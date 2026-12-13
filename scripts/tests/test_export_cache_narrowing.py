@@ -1221,6 +1221,10 @@ def test_r2_finding4_exl3_linker_inputs_invalidate_cache_and_scan_temp(tmp_path,
     lib_b = tmp_path / "cuda_b/lib64"
     for d in (inc_a, inc_b, lib_a, lib_b):
         d.mkdir(parents=True)
+    cudart_a = lib_a / "libcudart.so"
+    cudart_a.write_bytes(b"cudart-a-v1")
+    cuda_rt_h = inc_a / "cuda_runtime.h"
+    cuda_rt_h.write_text("#define CUDART_VER 1\n")
     inc_link = tmp_path / "cuda_inc_link"
     inc_link.symlink_to(inc_a)
     drv_a = tmp_path / "cuda_a/libcuda.so"
@@ -1296,11 +1300,36 @@ def test_r2_finding4_exl3_linker_inputs_invalidate_cache_and_scan_temp(tmp_path,
         drv_a.write_bytes(b"driver-a")
         assert look_pc.lookup(make_id(base_args)) == {"ok": True}
 
+        # In-place mutation of libcudart.so in cuda_libdir -> MISS! (Review #2726 F1)
+        cudart_a.write_bytes(b"cudart-a-v2-replaced-in-place")
+        assert look_pc.lookup(make_id(base_args)) is None
+        cudart_a.write_bytes(b"cudart-a-v1")
+        assert look_pc.lookup(make_id(base_args)) == {"ok": True}
+
+        # In-place mutation of cuda_runtime.h in cuda_include -> MISS! (Review #2726 F1)
+        cuda_rt_h.write_text("#define CUDART_VER 2\n")
+        assert look_pc.lookup(make_id(base_args)) is None
+        cuda_rt_h.write_text("#define CUDART_VER 1\n")
+        assert look_pc.lookup(make_id(base_args)) == {"ok": True}
+
         # In-place mutation of runtime library content -> MISS!
         rt_a.write_bytes(b"runtime-a-mutated-contents")
         assert look_pc.lookup(make_id(base_args)) is None
         rt_a.write_bytes(b"runtime-a")
         assert look_pc.lookup(make_id(base_args)) == {"ok": True}
+
+        # Review #2726 F2: destructuring attribute/subscript writes under control flow fail closed.
+        import ast
+        for snippet in (
+            "CONFIG = Obj()\nif flag:\n    (CONFIG.field, _) = values\n",
+            "CONFIG = {}\nif flag:\n    [_, CONFIG['k']] = values\n",
+            "CONFIG = Obj()\nfor CONFIG.field, _ in items:\n    pass\n",
+            "CONFIG = Obj()\nwith ctx() as (CONFIG.field, _):\n    pass\n",
+        ):
+            assert ec._top_level_symbol_nodes(ast.parse(snippet), "CONFIG") is None, snippet
+        top_destr = "CONFIG = Obj()\n(CONFIG.field, _) = (1, 2)\n"
+        nodes = ec._top_level_symbol_nodes(ast.parse(top_destr), "CONFIG")
+        assert nodes is not None and len(nodes) == 2
 
         # _scan_compiler also fails closed on unowned temp -I/-L search paths.
         rec = ec.Recorder(ec.Roots(ROOT, build))
