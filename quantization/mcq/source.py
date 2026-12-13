@@ -507,8 +507,8 @@ class Prefetcher:
     def _unlink(self, index):
         """Delete one scratch file unless close() already did (called with the lock held)."""
         if index in self._files:
-            self._files.remove(index)
             self._path(index).unlink(missing_ok=True)
+            self._files.remove(index)       # only now: close() retries a deletion that failed
 
     def _halted(self):
         return self._stop or self._error is not None
@@ -665,11 +665,12 @@ class Prefetcher:
             finally:
                 wait(futures)   # a running load still uses the descriptor and the buffer
                 os.close(fd)
+            with self._cv:
+                self._unlink(index)
         except BaseException:
             self._release(buffer, None)
             raise
         with self._cv:
-            self._unlink(index)
             self._disk -= unit.buffer_bytes
             self._stats["bytes_loaded"] += unit.nbytes
             self._stats["load_seconds"] += time.monotonic() - loading
@@ -739,7 +740,9 @@ class Prefetcher:
 
         Source reads in flight get ``CLOSE_SECONDS`` to return. The copier of a stalled source is
         left behind as a daemon: it can only write to its deleted file, and it closes its
-        descriptors if the read ever returns."""
+        descriptors if the read ever returns. A file that cannot be deleted raises after the rest
+        is cleaned up; the next prefetcher on the directory clears it."""
+        failures = []
         with self._cv:
             if self._stop:
                 return
@@ -747,13 +750,21 @@ class Prefetcher:
             self._cv.notify_all()
             # The copier makes files under this lock and none after a stop, so none can follow.
             for index in list(self._files):
-                self._unlink(index)
+                try:
+                    self._unlink(index)
+                except OSError as error:
+                    failures.append(error)
+            self._files.clear()     # the names belong to the next prefetcher once the directory is unlocked
             self._staged.clear()
-        self._thread.join(CLOSE_SECONDS)
-        self._load_pool.shutdown(wait=True)
-        with self._cv:
-            self._free.clear()
-        os.close(self._directory)
+        try:
+            self._thread.join(CLOSE_SECONDS)
+            self._load_pool.shutdown(wait=True)
+            with self._cv:
+                self._free.clear()
+        finally:
+            os.close(self._directory)
+        if failures:
+            raise failures[0]
 
     def __enter__(self):
         return self

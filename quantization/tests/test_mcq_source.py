@@ -559,3 +559,51 @@ def test_a_scratch_directory_in_use_is_refused_and_left_alone(snapshot, tmp_path
             source.open(plan, scratch)
         assert sorted(scratch.iterdir()) == staged
         prefetcher.take(plan[0].id).release()
+
+
+@pytest.fixture
+def undeletable(monkeypatch):
+    """Scratch file names whose deletion fails while they are in this set."""
+    names, unlink = set(), Path.unlink
+
+    def refused(path, missing_ok=False):
+        if path.name in names:
+            raise PermissionError(errno.EACCES, "injected", str(path))
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", refused)
+    return names
+
+
+def test_a_take_that_cannot_delete_its_file_returns_the_buffer_and_close_retries(snapshot, tmp_path, undeletable):
+    root, _ = snapshot
+    source = src.SnapshotSource(root)
+    plan, scratch = plan_for(source)[1:3], tmp_path / "scratch"      # two equal units, RAM for one
+    undeletable.add("unit-000000.mcq")
+    with source.open(plan, scratch, ram_bytes=plan[0].buffer_bytes) as prefetcher:
+        with pytest.raises(PermissionError):
+            prefetcher.take(plan[0].id)
+        reader = threading.Thread(target=lambda: prefetcher.take(plan[1].id).release(), daemon=True)
+        reader.start()
+        reader.join(10)
+        assert not reader.is_alive()
+        undeletable.clear()
+    assert list(scratch.iterdir()) == []
+
+
+def test_close_that_cannot_delete_a_file_still_deletes_the_rest_and_frees_the_directory(
+        snapshot, tmp_path, undeletable):
+    root, _ = snapshot
+    source = src.SnapshotSource(root)
+    plan, scratch = plan_for(source), tmp_path / "scratch"
+    prefetcher = source.open(plan, scratch)
+    wait_until(lambda: prefetcher.stats()["units"] == 4)
+    undeletable.add("unit-000000.mcq")
+    with pytest.raises(PermissionError):
+        prefetcher.close()
+    assert [path.name for path in scratch.iterdir()] == ["unit-000000.mcq"]
+    with pytest.raises(RuntimeError):
+        prefetcher._load_pool.submit(int)
+    undeletable.clear()
+    drain(source, plan, scratch)            # the next run gets the directory and clears the file
+    assert list(scratch.iterdir()) == []
