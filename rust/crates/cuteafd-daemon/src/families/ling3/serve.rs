@@ -69,16 +69,22 @@ fn launch(args: &ServeArgs, cfg: &Ling3Config) -> Result<(options::Resolved, Pre
     Ok((resolved, prefix))
 }
 
+/// Check the launch for serving and golden runs before loading the native library.
+pub(super) fn checked(args: &ServeArgs, input: &PlanInput, cfg: &Ling3Config) -> Result<(options::Resolved, PrefixArgs)> {
+    let (resolved, prefix) = launch(args, cfg)?;
+    startup::check(&resolved, &startup::Layout { peers: &args.peers, onboard: args.rtx_expert_layers,
+        exl3: input.expert_catalog()?.exl3().is_some_and(|manifest| manifest.ling3().is_some()),
+        replies: cuteafd_core::spark_reply::requested() })?;
+    Ok((resolved, prefix))
+}
+
 /// Resolve and check the launch, then build the owners and serve. Nothing loads
 /// or allocates before every launch-time refusal has run.
 fn start(args: &ServeArgs, input: &PlanInput, eos: Vec<u32>, receive: &mut tokio::sync::mpsc::Receiver<NativeRequest>,
     stats: &Mutex<serde_json::Value>,
     initialized: impl FnOnce(&Ling3Config, &options::Resolved, usize) -> Result<()>) -> Result<()> {
     let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
-    let (resolved, prefix) = launch(args, &cfg)?;
-    startup::check(&resolved, &startup::Layout { peers: &args.peers, onboard: args.rtx_expert_layers,
-        exl3: input.expert_catalog()?.exl3().is_some_and(|manifest| manifest.ling3().is_some()),
-        replies: cuteafd_core::spark_reply::requested() })?;
+    let (resolved, prefix) = checked(args, input, &cfg)?;
     startup::serve(startup::Request { args, input, cfg: &cfg, resolved, prefix }, eos, receive, stats,
         |resolved, onboard| initialized(&cfg, resolved, onboard))
 }
@@ -245,9 +251,11 @@ mod tests {
     #[test]
     fn every_launch_refusal_runs_before_the_native_library_loads() {
         let source = include_str!("serve.rs").split("\n#[cfg(test)]").next().unwrap();
+        let checked = source.split_once("fn checked(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(checked.find("launch(args").unwrap() < checked.find("startup::check(").unwrap());
         let start = source.split_once("fn start(").unwrap().1.split_once("\n}\n").unwrap().0;
         let at = |needle: &str| start.find(needle).unwrap_or_else(|| panic!("start lacks {needle}"));
-        assert!(at("launch(args") < at("startup::check(") && at("startup::check(") < at("startup::serve("));
+        assert!(at("checked(args, input, &cfg)") < at("startup::serve("));
         assert!(!source.contains("NativeLibrary::load"), "only startup loads the library");
         let startup = include_str!("startup.rs");
         let (body, serve) = startup.split_once("pub(super) fn with_runtime<T>(").unwrap().1
