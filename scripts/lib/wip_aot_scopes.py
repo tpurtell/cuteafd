@@ -38,6 +38,12 @@ ERGO_RELEASES = ('Amazon-FMR/Ergo', 'wrldsuksgo2mars/Ergo-EXL3-K4-MC')
 QWEN4_MOE_RELEASES = ('Qwen/Qwen4-35B-A3B-FP8', 'wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K4-MC',
                       'wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC', 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC',
                       'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC')
+QWEN4_MOE_RELEASE_BITS = {
+    'wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K4-MC': 4,
+    'wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC': 4,
+    'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC': 4,
+    'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC': 3,
+}
 PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm5_flash='GLMF', mimo_v2='MIMO', qwen4='QWEN4',
                         qwen4_moe='QWEN4_MOE', qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3',
                         muse_spark='MUSE', mistral_large4='ML4', minimax_m3='MINIMAX',
@@ -614,10 +620,22 @@ def model_id_format(model):
 
 def qwen4_moe_exl3_bits(values):
     """Routed width a Qwen4 MoE MC checkpoint declares (`quantization_config.bits`):
-    4 (#610), or 2/3 from the K2/K3 pass (#619)."""
-    config = checkpoint_config(values, default_model='') or {}
-    quant = config.get('quantization_config') or (config.get('text_config') or {}).get('quantization_config') or {}
-    bits = quant.get('bits', 4)
+    4 (#610), or 2/3 from the K2/K3 pass (#619). Without local config.json, uses the
+    recorded width for known releases and fails closed for unknown checkpoints."""
+    config = checkpoint_config(values, default_model='')
+    if config is not None:
+        quant = config.get('quantization_config') or (config.get('text_config') or {}).get('quantization_config') or {}
+        if 'bits' in quant:
+            bits = quant['bits']
+        else:
+            bits = 4
+    else:
+        model = str(values.get('MODEL_ID') or values.get('MODEL') or '').strip()
+        if model not in QWEN4_MOE_RELEASE_BITS:
+            raise ValueError(
+                f'cannot derive Qwen4 MoE EXL3 width for {model or "missing MODEL_ID"}: '
+                'checkpoint config.json is missing; download its metadata')
+        bits = QWEN4_MOE_RELEASE_BITS[model]
     if bits not in (2, 3, 4):
         raise ValueError(f'Qwen4 MoE MC EXL3 experts are K2, K3 or K4, not bits={bits!r}')
     return bits
