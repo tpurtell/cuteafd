@@ -361,6 +361,29 @@ def seed_checkpoint_metadata(hf):
             "num_hidden_layers": 93, "first_k_dense_replace": 1}},
         "wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC": {"model_type": "kimi_k31", "text_config": {
             "model_type": "kimi_linear", "num_hidden_layers": 93, "first_k_dense_replace": 1}},
+        "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5": {"model_type": "kimi_k31", "text_config": {
+            "model_type": "kimi_linear", "num_hidden_layers": 93, "first_k_dense_replace": 1}},
+        "wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16": {
+            "model_type": "kimi_k31",
+            "text_config": {
+                "model_type": "kimi_linear",
+                "num_hidden_layers": 93,
+                "first_k_dense_replace": 1,
+                "quantization_config": {
+                    "quant_method": "exlr8",
+                    "format": "exlr8-v4",
+                    "checkpoint_format": "exlr8-v4",
+                    "routed_experts": {
+                        "format": "exlr8-v4",
+                        "bits": 1.5,
+                        "width": "k1p5",
+                        "codebook": "pmul1x-f16",
+                        "layout": "native-unit",
+                        "tensor_namespace": "language_model.model.layers.{layer}.block_sparse_moe.experts.exlr8.",
+                    },
+                },
+            },
+        },
         "MiniMaxAI/MiniMax-M3.1-Flash": {"model_type": "minimax_m3_vl", "text_config": {
             "num_hidden_layers": 3, "moe_layer_freq": [0, 1, 1]}},
         "thinkingmachines/Inkling-2-Small-MXFP8": {"model_type": "inkling2", "text_config": {
@@ -426,6 +449,42 @@ def seed_checkpoint_metadata(hf):
                                 stem="model.language_model.layers.1.mlp.experts.0.gate_proj")
             else:
                 seed_exl3_index(hf, name, revision="fixture", codebook=codebook)
+        elif name == "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5":
+            import struct
+            experts = snapshot / "experts"
+            experts.mkdir(exist_ok=True)
+            header = json.dumps({"__metadata__": {
+                "format": "exlr8-v4", "scheme": "exlr8-trellis-v4", "model": "KimiK31ForConditionalGeneration",
+            }}).encode()
+            (experts / "exlr8-layer-001.index.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
+            manifests = snapshot / "manifests"
+            manifests.mkdir(exist_ok=True)
+            (manifests / "exlr8-manifest-k1p5.json").write_text(json.dumps({
+                "format": "exlr8-v4-manifest", "name": "k1p5", "version": "1",
+                "requires": {"trellis": ["k1p5 pmul1x-f16", "k2 pmul1x-f16"]},
+            }))
+        elif name == "wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16":
+            import hashlib
+            import importlib.util
+            mc_spec = importlib.util.spec_from_file_location("sandbox_mc_manifest", repo / "scripts/lib/mc_manifest.py")
+            mc_mod = importlib.util.module_from_spec(mc_spec)
+            mc_spec.loader.exec_module(mc_mod)
+            shared_digest = "0" * 64
+            variants = []
+            for view_name, cfg_name in (("original", "config.json"), ("k6-compact", "config.k6.json"), ("k8-compact", "config.k8.json")):
+                raw = json.dumps(config).encode()
+                (snapshot / cfg_name).write_bytes(raw)
+                digests = {cfg_name: hashlib.sha256(raw).hexdigest()}
+                variants.append({
+                    "name": view_name, "config": cfg_name, "metadata_sha256": digests,
+                    "fingerprint": mc_mod.view_fingerprint(view_name, shared_digest, digests),
+                })
+            (snapshot / "cuteafd-mc.json").write_text(json.dumps({
+                "schema": "cuteafd-mc-v1",
+                "required_features": ["exlr8-pmul1x-f16-k1p5"],
+                "shared_inventory_sha256": shared_digest,
+                "variants": variants,
+            }))
     for path in (repo / "examples/configs").glob("*.config"):
         values = dict(line.split("=", 1) for line in path.read_text().splitlines()
                       if line and not line.startswith("#") and "=" in line)

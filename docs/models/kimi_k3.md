@@ -1,8 +1,11 @@
 # Kimi K3
 
-The v7 card set keeps K3 Core-K6 on 2 RTX + 6 Sparks. K3.1 MC uses K8
-compact on both its one- and two-RTX cards (6 Sparks each). The
-v7 drops the original, K6 compact and FP8 compact comparison (TJ 2026-11-28); its last cards stay pinned in the [comparison matrix](../../scripts/bench/release-smoke-v7-mc-compact.json)'s retired list.
+The v9 card set retires K3 Core-K6 (its v8.0.0 2 RTX + 6 Sparks card moves to
+Retired; serving support remains) and carries Kimi K3.1: `Kimi-K3.1-Pro-EXL3-K2-MC`
+(K8 compact on 1 and 2 RTX + 6 Sparks) plus the 1.5 bpw `pmul1x-f16` checkpoints
+below. The v7 release dropped the original, K6 compact and FP8 compact comparison
+(TJ 2026-11-28); its last cards stay pinned in the
+[comparison matrix](../../scripts/bench/release-smoke-v7-mc-compact.json)'s retired list.
 
 Automatic KV sizing uses the shared 2M-token target on every card, including
 32 GB / RTX 5090. Placement and expert onboarding are fixed at that target;
@@ -76,6 +79,25 @@ states exact, zero mismatches, with matching Serve/Golden admission. This is
 
 `VISION=auto` keeps the bundled still tower when the KV pool can still meet
 `KV_MIN_TOKENS`; use `VISION=off` for text-only serving.
+
+### Kimi K3.1 Pro 1.5 bpw (`pmul1x-f16`, EXLR8 v4)
+
+Two 1.5 bpw Kimi K3.1 checkpoints run native `pmul1x-f16` routed experts on the
+Sparks (~478 GiB across 92 layers) with zero repacking:
+
+- Official [`kindlingai/Kimi-K3.1-Pro-exlr8-k1p5`](https://huggingface.co/kindlingai/Kimi-K3.1-Pro-exlr8-k1p5)
+  (revision `84b2e312cd722750104c1730ec89d468ef56760b`, `EXLR8_MANIFEST=k1p5`,
+  `CORE_VIEW=original`): recovered BF16 dense trunk (83.6 GiB) + native K2
+  `pmul1x-f16` shared experts (2.8 GiB) + K1.5 routed experts, no vision tower.
+  Its 86.4 GiB BF16+K2 coordinator weights exceed one RTX PRO 6000, so it runs
+  on 2 RTX + 6 Sparks only ([max](../../examples/configs/kimi-k31-exlr8-k1p5-max.config)).
+- Multi-core [`wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16`](https://huggingface.co/wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16)
+  (revision `958dfca181066f3e63873bba2b96c2e8b70cb2c2`): pairs the K3.1 MC dense
+  core views (`CORE_VIEW=k8-compact` on the v9 cards) and bundled vision tower
+  with the 1.5 bpw `pmul1x-f16` routed experts. Natural minimum is 1 RTX + 5 Sparks
+  (4 Sparks exceeds the default 108 GiB Spark cap), and max is 2 RTX + 6 Sparks:
+  [min](../../examples/configs/kimi-k31-mc-exlr8-k1p5-min.config) ·
+  [max](../../examples/configs/kimi-k31-mc-exlr8-k1p5-max.config).
 
 ## Core views
 

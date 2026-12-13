@@ -9,7 +9,9 @@ media tower and no speculator, so `SPECULATOR` stays `off`.
 
 Complete release builds carry the LFM3 coordinator programs
 (`CUTEAFD_RELEASE_LFM3_AOT=ON`), and `serve-lfm3` serves from the release
-image. Options and limits: [options](../options.md).
+image. The v9 release matrix schedules the 1× RTX TP1 card (`2× RTX` TP2 stays
+`n/a` in the release matrix while the 2-RTX starting config remains supported).
+Options and limits: [options](../options.md).
 
 | Layout | Starting config |
 |---|---|

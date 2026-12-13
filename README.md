@@ -119,19 +119,19 @@ concurrency point is that limit.
 
 ### Multi-core views
 
-Each multi-core checkpoint shares one set of routed experts across four core precisions selectable via `CORE_VIEW`. The two-RTX `k8-compact` card is the comparison base.
+Each multi-core checkpoint shares one set of routed experts across four core precisions selectable via `CORE_VIEW`. Each row's `k8-compact` main card is the comparison base.
 
 <table>
 <tr><th>Model · quant</th><th>k8-compact</th><th>original</th><th>k6-compact</th><th>fp8-compact</th></tr>
 <tr>
-<td width="20%" valign="top"><b>wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC</b><br><sub>2× RTX</sub></td>
-<td width="20%" valign="top"><a href="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max/card.svg"><img src="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC (k8-compact) on 2× RTX"></a></td>
-<td width="20%" valign="top"><a href="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-original-max/card.svg"><img src="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-original-max/card.svg" alt="wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC (original) on 2× RTX"></a></td>
-<td width="20%" valign="top"><a href="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k6-compact-max/card.svg"><img src="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k6-compact-max/card.svg" alt="wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC (k6-compact) on 2× RTX"></a></td>
-<td width="20%" valign="top"><a href="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-fp8-compact-max/card.svg"><img src="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-fp8-compact-max/card.svg" alt="wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC (fp8-compact) on 2× RTX"></a></td>
+<td width="20%" valign="top"><b>wrldsuksgo2mars/Ergo-EXL3-K4-MC</b><br><sub>2× RTX</sub></td>
+<td width="20%" valign="top">pending</td>
+<td width="20%" valign="top">pending</td>
+<td width="20%" valign="top">pending</td>
+<td width="20%" valign="top">pending</td>
 </tr>
 <tr>
-<td width="20%" valign="top"><b>wrldsuksgo2mars/Ergo-EXL3-K4-MC</b><br><sub>2× RTX</sub></td>
+<td width="20%" valign="top"><b>wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC</b><br><sub>1× RTX</sub></td>
 <td width="20%" valign="top">pending</td>
 <td width="20%" valign="top">pending</td>
 <td width="20%" valign="top">pending</td>
@@ -152,24 +152,24 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 <td width="27%" valign="top"><a href="benchmarks/deepseek_v4/2026-12-04-smoke-deepseek-v4-pro-0813-exl3-k2-calibrated-v1-2rtx-6spark-v4-pro-exl3-max/card.svg"><img src="benchmarks/deepseek_v4/2026-12-04-smoke-deepseek-v4-pro-0813-exl3-k2-calibrated-v1-2rtx-6spark-v4-pro-exl3-max/card.svg" alt="wrldsuksgo2mars/DeepSeek-V4-Pro-0813-EXL3-K2-calibrated-v1 on 2× RTX PRO 6000 @ gpu-powerd 425/425 W (250–525) + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub></td>
 </tr>
 <tr>
-<td width="19%" valign="top"><a href="docs/models/kimi_k3.md"><b>Kimi K3</b></a><br><sub>wrldsuksgo2mars/Kimi-K3-EXL3-K2-Core-K6</sub><br><sub>exl3-k2</sub></td>
-<td width="27%" valign="top">n/a<br><sub>retired from the v6 card set (2026-11-18); the last card is under Retired</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-exl3-k2-core-k6-2rtx-6spark-kimi-k3-max/card.svg"><img src="benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-exl3-k2-core-k6-2rtx-6spark-kimi-k3-max/card.svg" alt="wrldsuksgo2mars/Kimi-K3-EXL3-K2-Core-K6 on 2× RTX PRO 6000 @ gpu-powerd 430/415 W (150–600) + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub></td>
-</tr>
-<tr>
 <td width="19%" valign="top"><a href="docs/models/kimi_k3.md"><b>Kimi K3</b></a><br><sub>wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC</sub><br><sub>exl3-k2</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-1-pro-exl3-k2-mc-1rtx-6spark-kimi-k31-mc-k8-compact-min/card.svg"><img src="benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-1-pro-exl3-k2-mc-1rtx-6spark-kimi-k31-mc-k8-compact-min/card.svg" alt="wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC on 1× RTX PRO 6000 @ gpu-powerd 475 W (425–600) + 6× DGX Spark"></a><br><sub>1× RTX + 6× Spark</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-1-pro-exl3-k2-mc-2rtx-6spark-kimi-k31-mc-k8-compact-max/card.svg"><img src="benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-1-pro-exl3-k2-mc-2rtx-6spark-kimi-k31-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W (250–525) + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub></td>
 </tr>
 <tr>
+<td width="19%" valign="top"><a href="docs/models/kimi_k3.md"><b>Kimi K3</b></a><br><sub>kindlingai/Kimi-K3.1-Pro-exlr8-k1p5</sub><br><sub></sub></td>
+<td width="27%" valign="top">n/a<br><sub>BF16 dense core (83.6 GiB) + K2 shared experts (2.8 GiB) exceeds 1x RTX PRO 6000 capacity (2x RTX only; use MC-EXLR8-K1P5 k8-compact for 1x RTX)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (official EXLR8 v4 K1.5, --exlr8-manifest k1p5, 2x RTX + 6 Sparks)</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/kimi_k3.md"><b>Kimi K3</b></a><br><sub>wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact core + K1.5 pmul1x-f16 experts, 1x RTX + 5 Sparks)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact core + K1.5 pmul1x-f16 experts, 2x RTX + 6 Sparks)</sub></td>
+</tr>
+<tr>
 <td width="19%" valign="top"><a href="docs/models/glm5.md"><b>GLM 5.3</b></a><br><sub>wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC</sub><br><sub>exl3-k4</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/glm5/2026-12-05-smoke-glm-5-3-exl3-k4-mc-1rtx-4spark-glm53-mc-k8-compact-min/card.svg"><img src="benchmarks/glm5/2026-12-05-smoke-glm-5-3-exl3-k4-mc-1rtx-4spark-glm53-mc-k8-compact-min/card.svg" alt="wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 440 W (425–600) + 4× DGX Spark"></a><br><sub>1× RTX + 4× Spark</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/glm5/2026-12-05-smoke-glm-5-3-exl3-k4-mc-2rtx-6spark-glm53-mc-k8-compact-max/card.svg"><img src="benchmarks/glm5/2026-12-05-smoke-glm-5-3-exl3-k4-mc-2rtx-6spark-glm53-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W (250–525) + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub></td>
-</tr>
-<tr>
-<td width="19%" valign="top"><a href="docs/models/glm5_flash.md"><b>GLM 5.3 Flash</b></a><br><sub>wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC</sub><br><sub>exl3-k4</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-12-12-smoke-glm-5-3-flash-exl3-k4-mc-1rtx-2spark-glmf-mc-k8-compact-min/card.svg"><img src="benchmarks/glm5_flash/2026-12-12-smoke-glm-5-3-flash-exl3-k4-mc-1rtx-2spark-glmf-mc-k8-compact-min/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 430 W (425–600) + 2× DGX Spark"></a><br><sub>1× RTX + 2× Spark</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-12-12-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-k8-compact-max/card.svg"><img src="benchmarks/glm5_flash/2026-12-12-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W"></a><br><sub>2× RTX</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/glm5_flash.md"><b>GLM 5.3 Flash</b></a><br><sub>wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1</sub><br><sub>exl3-k4</sub></td>
@@ -180,11 +180,6 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 <td width="19%" valign="top"><a href="docs/models/glm5_flash.md"><b>GLM 5.3 Flash</b></a><br><sub>wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-FITQ</sub><br><sub>exl3-k4</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-12-13-smoke-glm-5-3-flash-exl3-k4-mc-fitq-1rtx-2spark-glmf-mc-fitq-k8-compact-min/card.svg"><img src="benchmarks/glm5_flash/2026-12-13-smoke-glm-5-3-flash-exl3-k4-mc-fitq-1rtx-2spark-glmf-mc-fitq-k8-compact-min/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-FITQ on 1× RTX PRO 6000 @ gpu-powerd 425 W (425–600) + 2× DGX Spark"></a><br><sub>1× RTX + 2× Spark</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-12-13-smoke-glm-5-3-flash-exl3-k4-mc-fitq-2rtx-glmf-mc-fitq-k8-compact-max/card.svg"><img src="benchmarks/glm5_flash/2026-12-13-smoke-glm-5-3-flash-exl3-k4-mc-fitq-2rtx-glmf-mc-fitq-k8-compact-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-FITQ on 2× RTX PRO 6000 @ gpu-powerd 425/425 W"></a><br><sub>2× RTX</sub></td>
-</tr>
-<tr>
-<td width="19%" valign="top"><a href="docs/models/glm5_flash.md"><b>GLM 5.3 Flash</b></a><br><sub>wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC</sub><br><sub>exl3-k3+exl3-k4</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-12-11-smoke-glm-5-3-flash-exl3-k3-25-mc-1rtx-2spark-glm53f-k325-mc-min/card.svg"><img src="benchmarks/glm5_flash/2026-12-11-smoke-glm-5-3-flash-exl3-k3-25-mc-1rtx-2spark-glm53f-k325-mc-min/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC on 1× RTX PRO 6000 @ gpu-powerd 425 W (425–600) + 2× DGX Spark"></a><br><sub>1× RTX + 2× Spark</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-12-11-smoke-glm-5-3-flash-exl3-k3-25-mc-2rtx-glmf-k325-mc-k8-compact-max/card.svg"><img src="benchmarks/glm5_flash/2026-12-11-smoke-glm-5-3-flash-exl3-k3-25-mc-2rtx-glmf-k325-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W"></a><br><sub>2× RTX</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/mimo_v2.md"><b>MiMo V2</b></a><br><sub>XiaomiMiMo/MiMo-V2.6-Flash-MOPD</sub><br><sub>mxfp4-g32</sub></td>
@@ -205,6 +200,21 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 <td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>Qwen/Qwen4-35B-A3B-FP8</sub><br><sub>fp8-block128x128/f32</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-12-smoke-qwen4-35b-a3b-fp8-1rtx-qwen4-35b-a3b-fp8-min/card.svg"><img src="benchmarks/qwen4_moe/2026-12-12-smoke-qwen4-35b-a3b-fp8-1rtx-qwen4-35b-a3b-fp8-min/card.svg" alt="Qwen/Qwen4-35B-A3B-FP8 on 1× RTX PRO 6000 @ gpu-powerd 430 W (425–525)"></a><br><sub>1× RTX</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-12-smoke-qwen4-35b-a3b-fp8-2rtx-qwen4-35b-a3b-fp8-max/card.svg"><img src="benchmarks/qwen4_moe/2026-12-12-smoke-qwen4-35b-a3b-fp8-2rtx-qwen4-35b-a3b-fp8-max/card.svg" alt="Qwen/Qwen4-35B-A3B-FP8 on 2× RTX PRO 6000 @ gpu-powerd 420/425 W (350–440)"></a><br><sub>2× RTX</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact, 1x RTX, 0 Sparks)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact, 2x RTX, 0 Sparks)</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact, 1x RTX, 0 Sparks)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact, 2x RTX, 0 Sparks)</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact, 1x RTX, 0 Sparks)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact, 2x RTX, 0 Sparks)</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/mistral_large4.md"><b>Mistral Large 4</b></a><br><sub>wrldsuksgo2mars/Mistral-Large-4-EXL3-K4</sub><br><sub>exl3-k4</sub></td>
@@ -252,9 +262,14 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 <td width="27%" valign="top"><a href="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max/card.svg"><img src="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/420 W (350–495)"></a><br><sub>2× RTX</sub></td>
 </tr>
 <tr>
+<td width="19%" valign="top"><a href="docs/models/lfm3.md"><b>LFM3</b></a><br><sub>LiquidAI/LFM3-1.7B-NVFP4</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (1x RTX TP1, 0 Sparks)</sub></td>
+<td width="27%" valign="top">n/a<br><sub>TP1 only (1x RTX, 0 Sparks)</sub></td>
+</tr>
+<tr>
 <td width="19%" valign="top"><a href="docs/models/ergo.md"><b>Ergo</b></a><br><sub>Amazon-FMR/Ergo</sub><br><sub></sub></td>
 <td width="27%" valign="top">pending<br><sub>Pending v9 WIP card ergo-mxfp4-min (vendor MXFP4, 1x RTX + 6 Sparks)</sub></td>
-<td width="27%" valign="top">n/a<br><sub>Vendor MXFP4 runs the min card only; the max card is EXL3-K4-MC</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 WIP card ergo-mxfp4-max (vendor MXFP4, 2x RTX + 6 Sparks)</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/ergo.md"><b>Ergo</b></a><br><sub>wrldsuksgo2mars/Ergo-EXL3-K4-MC</sub><br><sub></sub></td>
@@ -269,6 +284,34 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 <tr><th>Model · quant</th><th>Layout</th><th>Card</th></tr>
 <tr><td>wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC</td><td>1× RTX + 1× Spark</td><td width="27%" valign="top"><a href="benchmarks/hy4_flash/2026-12-04-smoke-hy4-flash-exl3-k4-mc-1rtx-1spark-hy4-flash-1rtx-1spark/card.svg"><img src="benchmarks/hy4_flash/2026-12-04-smoke-hy4-flash-exl3-k4-mc-1rtx-1spark-hy4-flash-1rtx-1spark/card.svg" alt="wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 430 W (425–525) + 1× DGX Spark"></a><br><sub>1× RTX + 1× Spark</sub></td></tr>
 <tr><td>wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC</td><td>1× RTX + 4× Sparks</td><td width="27%" valign="top"><a href="benchmarks/hy4_flash/2026-12-04-smoke-hy4-flash-exl3-k4-mc-1rtx-4spark-hy4-flash-1rtx-4spark/card.svg"><img src="benchmarks/hy4_flash/2026-12-04-smoke-hy4-flash-exl3-k4-mc-1rtx-4spark-hy4-flash-1rtx-4spark/card.svg" alt="wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 445 W (425–600) + 4× DGX Spark"></a><br><sub>1× RTX + 4× Spark</sub></td></tr>
+</table>
+
+### RTX vs Spark expert comparison
+
+One-time v9 comparison of local RTX experts against Spark-only routed experts (`RTX_EXPERT_LAYERS=0`) on the same single-RTX coordinator. The `1× RTX (local)` column reuses each checkpoint's main card.
+
+<table>
+<tr><th>Model · quant</th><th>1× RTX (local)</th><th>1× RTX + Spark (RTX_EXPERT_LAYERS=0)</th></tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>Qwen/Qwen4-35B-A3B-FP8</sub><br><sub>1× RTX vs 1× RTX + 1× Spark</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-12-smoke-qwen4-35b-a3b-fp8-1rtx-qwen4-35b-a3b-fp8-min/card.svg"><img src="benchmarks/qwen4_moe/2026-12-12-smoke-qwen4-35b-a3b-fp8-1rtx-qwen4-35b-a3b-fp8-min/card.svg" alt="Qwen/Qwen4-35B-A3B-FP8 on 1× RTX PRO 6000 @ gpu-powerd 430 W (425–525)"></a><br><sub>1× RTX</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 comparison card (1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0)</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC</sub><br><sub>1× RTX vs 1× RTX + 1× Spark</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact, 1x RTX, 0 Sparks)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 comparison card (K8 compact, 1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0)</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC</sub><br><sub>1× RTX vs 1× RTX + 1× Spark</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact, 1x RTX, 0 Sparks)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 comparison card (K8 compact, 1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0)</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC</sub><br><sub>1× RTX vs 1× RTX + 1× Spark</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact, 1x RTX, 0 Sparks)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 comparison card (K8 compact, 1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0; awaits qwen4moe:exl3-k23-fitq Spark layout/census/scope enablement)</sub></td>
+</tr>
 </table>
 
 Each card is one launch of the basic profile: tok/s for C1 decode and concurrent decode with thinking off (each stream its own prompt; earlier cards sent one code prompt to every stream, which shares experts and drafts and reads higher), cold exactly-8,192-token prefill, logit fidelity against the family golden reference, prefix-cache restore exactness and lossless speculation. Older releases, other profiles and every report: [benchmarks](benchmarks/README.md).
@@ -332,6 +375,11 @@ Last Release-smoke cards for retired configurations; no new measurements. Versio
 <tr><td>Qwen/Qwen3.5-9B</td><td><a href="examples/configs/qwen35-9b-bf16-min.config">qwen35-9b-bf16-min</a><br><sub>1× RTX</sub></td><td title="build v6.0.0-rc1; commit b73a72f268905007412bc374aea36928668fb414; retired for v7 (TJ 2026-11-24)">v6.0.0</td><td><a href="benchmarks/qwen3_5/2026-11-19-smoke-qwen3-5-9b-1rtx-qwen35-9b-bf16-min/card.svg"><img width="360" src="benchmarks/qwen3_5/2026-11-19-smoke-qwen3-5-9b-1rtx-qwen35-9b-bf16-min/card.svg" alt="qwen35-9b-bf16-min"></a></td></tr>
 <tr><td>Qwen/Qwen3.8-27B</td><td><a href="examples/configs/qwen38-27b-bf16-min.config">qwen38-27b-bf16-min</a><br><sub>1× RTX</sub></td><td title="build v6.0.0-rc1; commit b73a72f268905007412bc374aea36928668fb414; retired for v7 (TJ 2026-11-24)">v6.0.0</td><td><a href="benchmarks/qwen3_5/2026-11-19-smoke-qwen3-8-27b-1rtx-qwen38-27b-bf16-min/card.svg"><img width="360" src="benchmarks/qwen3_5/2026-11-19-smoke-qwen3-8-27b-1rtx-qwen38-27b-bf16-min/card.svg" alt="qwen38-27b-bf16-min"></a></td></tr>
 <tr><td>Qwen/Qwen3.8-27B-FP8</td><td><a href="examples/configs/qwen38-27b-fp8-min.config">qwen38-27b-fp8-min</a><br><sub>1× RTX</sub></td><td title="build v6.0.0-rc1; commit b73a72f268905007412bc374aea36928668fb414; retired for v7 (TJ 2026-11-24)">v6.0.0</td><td><a href="benchmarks/qwen3_5/2026-11-19-smoke-qwen3-8-27b-fp8-1rtx-qwen38-27b-fp8-min/card.svg"><img width="360" src="benchmarks/qwen3_5/2026-11-19-smoke-qwen3-8-27b-fp8-1rtx-qwen38-27b-fp8-min/card.svg" alt="qwen38-27b-fp8-min"></a></td></tr>
+<tr><td>wrldsuksgo2mars/Kimi-K3-EXL3-K2-Core-K6</td><td><a href="examples/configs/kimi-k3-exl3-k6-max.config">kimi-k3-max</a><br><sub>2× RTX + 6× Spark</sub></td><td title="build v8.0.0-rc1; commit 17842d85fc6b86bfdc3aee4570be9bc174d0be8b; Retired from the v9 card set (TJ 2026-12-13); Kimi K3.1 carries the family&#39;s cards. Serving support remains.">v8.0.0</td><td><a href="benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-exl3-k2-core-k6-2rtx-6spark-kimi-k3-max/card.svg"><img width="360" src="benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-exl3-k2-core-k6-2rtx-6spark-kimi-k3-max/card.svg" alt="kimi-k3-max"></a></td></tr>
+<tr><td>wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC</td><td><a href="examples/configs/glm53-flash-exl3-k4-mc-min.config">glmf-mc-k8-compact-min</a><br><sub>1× RTX + 2× Spark</sub></td><td title="build 96e1f48e44f9; commit 96e1f48e44f9ab16d61f7c46716f42a677765a1d; Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-13); K4 MUL1 and K4 FITQ carry GLM 5.3 Flash&#39;s v9 cards. Serving support remains.">v9 dev 2026-12-12</td><td><a href="benchmarks/glm5_flash/2026-12-12-smoke-glm-5-3-flash-exl3-k4-mc-1rtx-2spark-glmf-mc-k8-compact-min/card.svg"><img width="360" src="benchmarks/glm5_flash/2026-12-12-smoke-glm-5-3-flash-exl3-k4-mc-1rtx-2spark-glmf-mc-k8-compact-min/card.svg" alt="glmf-mc-k8-compact-min"></a></td></tr>
+<tr><td>wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC</td><td><a href="examples/configs/glm53-flash-exl3-k4-mc-max.config">glmf-mc-k8-compact-max</a><br><sub>2× RTX</sub></td><td title="build 96e1f48e44f9; commit 96e1f48e44f9ab16d61f7c46716f42a677765a1d; Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-13); K4 MUL1 and K4 FITQ carry GLM 5.3 Flash&#39;s v9 cards. Serving support remains.">v9 dev 2026-12-12</td><td><a href="benchmarks/glm5_flash/2026-12-12-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-k8-compact-max/card.svg"><img width="360" src="benchmarks/glm5_flash/2026-12-12-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-k8-compact-max/card.svg" alt="glmf-mc-k8-compact-max"></a></td></tr>
+<tr><td>wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC</td><td><a href="examples/configs/glm53-flash-exl3-k325-mc-min.config">glmf-k325-mc-k8-compact-min</a><br><sub>1× RTX + 2× Spark</sub></td><td title="build 9b8aed08f6fd; commit 9b8aed08f6fdf3ec41c76de504a42a5ae75b776c; Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-13); K4 MUL1 and K4 FITQ carry GLM 5.3 Flash&#39;s v9 cards. Serving support remains.">v9 dev 2026-12-11</td><td><a href="benchmarks/glm5_flash/2026-12-11-smoke-glm-5-3-flash-exl3-k3-25-mc-1rtx-2spark-glm53f-k325-mc-min/card.svg"><img width="360" src="benchmarks/glm5_flash/2026-12-11-smoke-glm-5-3-flash-exl3-k3-25-mc-1rtx-2spark-glm53f-k325-mc-min/card.svg" alt="glmf-k325-mc-k8-compact-min"></a></td></tr>
+<tr><td>wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC</td><td><a href="examples/configs/glm53-flash-exl3-k325-mc-max.config">glmf-k325-mc-k8-compact-max</a><br><sub>2× RTX</sub></td><td title="build 9b8aed08f6fd; commit 9b8aed08f6fdf3ec41c76de504a42a5ae75b776c; Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-13); K4 MUL1 and K4 FITQ carry GLM 5.3 Flash&#39;s v9 cards. Serving support remains.">v9 dev 2026-12-11</td><td><a href="benchmarks/glm5_flash/2026-12-11-smoke-glm-5-3-flash-exl3-k3-25-mc-2rtx-glmf-k325-mc-k8-compact-max/card.svg"><img width="360" src="benchmarks/glm5_flash/2026-12-11-smoke-glm-5-3-flash-exl3-k3-25-mc-2rtx-glmf-k325-mc-k8-compact-max/card.svg" alt="glmf-k325-mc-k8-compact-max"></a></td></tr>
 </table>
 
 <!-- results:end -->

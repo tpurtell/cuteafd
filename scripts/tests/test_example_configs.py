@@ -33,9 +33,11 @@ QUALIFICATION = {"lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
                  "ergo-mxfp4-min.config", "ergo-mxfp4-max.config",
                  "ergo-exl3-k4-mc-min.config", "ergo-exl3-k4-mc-max.config",
                  "qwen4-35b-a3b-fp8-min.config", "qwen4-35b-a3b-fp8-max.config",
-                 "qwen4-35b-a3b-fp8-1rtx-6spark.config",
+                 "qwen4-35b-a3b-fp8-1rtx-1spark.config", "qwen4-35b-a3b-fp8-1rtx-6spark.config",
                  *(f"qwen4-35b-a3b-exl3-k4-mc{codebook}-{size}.config"
                    for codebook in ("", "-mul1", "-fitq") for size in ("min", "max", "1rtx-2spark", "2rtx-4spark")),
+                 "qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config",
+                 "qwen4-35b-a3b-exl3-k4-mc-fitq-1rtx-1spark.config",
                  *(f"qwen4-35b-a3b-{quant}-mc-{size}.config"
                    for quant in ("mcg-k2", "mul1-k2", "fitq-k2", "fitq-k3", "fitq-k2p5") for size in ("min", "max")),
                  "inkling2-mxfp8-min.config", "inkling2-mxfp8-max.config",
@@ -48,7 +50,10 @@ QUALIFICATION = {"lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
                  "hy4-exl3-k4-mc-min.config", "hy4-exl3-k4-mc-max.config",
                  "hy4-exl3-k4-mc-k8-max.config", "hy4-exl3-k4-mc-k6-max.config",
                  "hy4-exl3-k4-mc-fp8-max.config",
-                 "kimi-k31-exl3-k2-mc-min.config", "kimi-k31-exl3-k2-mc-max.config", "minimax-m31-flash-nvfp4-min.config", "minimax-m31-flash-nvfp4-max.config", "kimi-k3-exl3-k6-min.config", "kimi-k3-exl3-k6-max.config", "step5-fp8-max.config",
+                 "kimi-k31-exl3-k2-mc-min.config", "kimi-k31-exl3-k2-mc-max.config",
+                 "kimi-k31-exlr8-k1p5-max.config",
+                 "kimi-k31-mc-exlr8-k1p5-min.config", "kimi-k31-mc-exlr8-k1p5-max.config",
+                 "minimax-m31-flash-nvfp4-min.config", "minimax-m31-flash-nvfp4-max.config", "kimi-k3-exl3-k6-min.config", "kimi-k3-exl3-k6-max.config", "step5-fp8-max.config",
                  "glm53-flash-exl3-k4-mc-k6-min.config", "glm53-flash-exl3-k4-mc-k6-max.config"} | ML4_QUALIFICATION | NEW_PUBLICATIONS
 V4_PREP = {"qwen35-9b-bf16-min.config",
            "qwen38-27b-bf16-min.config", "qwen38-27b-fp8-min.config"}
@@ -810,21 +815,47 @@ V7_COMPARED = {"wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC", GLMF_MUL1, HY4_MC, HY
 ERNIE_MC = "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC"
 ERGO_MXFP4 = "Amazon-FMR/Ergo"
 ERGO_MC = "wrldsuksgo2mars/Ergo-EXL3-K4-MC"
+LFM3_NVFP4 = "LiquidAI/LFM3-1.7B-NVFP4"
 QWEN4_MOE_FP8 = "Qwen/Qwen4-35B-A3B-FP8"
+QWEN4_MOE_MUL1_K4 = "wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC"
+QWEN4_MOE_FITQ_K4 = "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC"
+QWEN4_MOE_FITQ_K3 = "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC"
+KIMI_K31_EXLR8_K1P5 = "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5"
+KIMI_K31_MC_K1P5 = "wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16"
 GLMF_FITQ = "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-FITQ"
-# Published after v7 from their own card runs; the v7 smoke matrices do not schedule them.
-# Ergo is a WIP family: its cards run from the gate kit (matrix-ergo.json). The
-# Qwen4 MoE FP8 cards ran from the WIP card kit (#658, TJ Ask #237). The GLM Flash
-# FITQ K8 cards complete the #448 MCG/MUL1/FITQ set from the #674 card kit.
-POST_V7 = {("ernie55_flash", ERNIE_MC), ("ergo", ERGO_MXFP4), ("ergo", ERGO_MC),
-           ("qwen4_moe", QWEN4_MOE_FP8), ("glm5_flash", GLMF_FITQ)}
+V9_RETIREMENTS = {
+    "kimi-k3-max",
+    "glmf-mc-k8-compact-min", "glmf-mc-k8-compact-max",
+    "glmf-k325-mc-k8-compact-min", "glmf-k325-mc-k8-compact-max",
+}
+V9_RETIRED_CELLS = {
+    ("kimi_k3", "wrldsuksgo2mars/Kimi-K3-EXL3-K2-Core-K6"),
+    ("glm5_flash", "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC"),
+    ("glm5_flash", "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC"),
+}
+# Published or scheduled after v7 from their own card runs; the v7 smoke matrices do not schedule them.
+POST_V7 = {
+    ("ernie55_flash", ERNIE_MC), ("lfm3", LFM3_NVFP4),
+    ("ergo", ERGO_MXFP4), ("ergo", ERGO_MC),
+    ("qwen4_moe", QWEN4_MOE_FP8), ("qwen4_moe", QWEN4_MOE_MUL1_K4),
+    ("qwen4_moe", QWEN4_MOE_FITQ_K4), ("qwen4_moe", QWEN4_MOE_FITQ_K3),
+    ("kimi_k3", KIMI_K31_EXLR8_K1P5), ("kimi_k3", KIMI_K31_MC_K1P5),
+    ("glm5_flash", GLMF_FITQ),
+}
 
 
 def test_v7_release_cards_match_live_and_retired_inventory():
     v6 = json.loads((ROOT / V6).read_text())
     v7 = json.loads((ROOT / V7).read_text())
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
-    assert v7["retired"] == published["retired"]
+    assert published["retired"][:len(v7["retired"])] == v7["retired"]
+    v9_removed = published["retired"][len(v7["retired"]):]
+    assert {entry["name"] for entry in v9_removed} == V9_RETIREMENTS
+    for entry in v9_removed:
+        assert_archived_config(entry)
+        report = json.loads((ROOT / entry["report"] / "report.json").read_text())
+        assert report["profile"] == "smoke" and report.get("baseline")
+        assert_retired_release(entry, report)
     assert [(e["name"], e["report"]) for e in v7["retired"][:len(v6["retired"])]] == [
         (e["name"], e["report"]) for e in v6["retired"]]
     removed = v7["retired"][len(v6["retired"]):]
@@ -865,7 +896,7 @@ def test_v7_release_cards_match_live_and_retired_inventory():
         ("hy4", HY4_FULL_MC, 1, 4),
         ("hy4", HY4_FULL_MC, 2, 6),
     }
-    primary = {(f, m, g) for f, m, g, n in cards if m != HY4_MC or n == 0}
+    primary = {(f, m, g) for f, m, g, n in cards if (m != HY4_MC or n == 0) and (f, m) not in V9_RETIRED_CELLS}
     assert primary == {(row["family"], row["checkpoint"], g) for row in published["cells"]
                        if (row["family"], row["checkpoint"]) not in POST_V7
                        for g in (1, 2) if row[f"{g}rtx"]["status"] != "na"}
@@ -929,18 +960,18 @@ def test_v7_comparisons_change_only_view_and_endpoints_from_the_k8_max():
         assert entry["name"].split("-mc-")[1].removesuffix("-max") == settings["core-view"]
         assert keys(ROOT / entry["config"])["MODEL_ID"] not in V7_COMPARED
     assert len(compact["retired"]) == 18
-    # TJ 2026-12-05: the v7 studies are retired from the published matrix; the
-    # post-v7 ERNIE and Ergo studies are the only current core-view comparisons.
+    # TJ 2026-12-13 (#719): the v7 and ERNIE max studies are retired from the published matrix;
+    # the v9 Ergo max and Qwen4 MoE MUL1 min studies are the current core-view comparisons.
     assert all((study["family"], study["checkpoint"]) in POST_V7 for study in published["mc_views"])
 
 
 def test_ergo_gate_cards_match_the_pending_matrix_rows():
-    # TJ 2026-12-07 (#240): vendor MXFP4 min as served; EXL3-K4-MC K8 min and max;
-    # the usual core-view comparison on the max layout.
+    # TJ 2026-12-13 (#719): vendor MXFP4 min and max; EXL3-K4-MC K8 min and max;
+    # the core-view comparison on the EXL3-K4-MC max layout.
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     matrix = json.loads((ROOT / "scripts/bench/kits/gate/matrix-ergo.json").read_text())
     entries = {entry["name"]: entry for entry in matrix["entries"]}
-    assert set(entries) == {"ergo-mxfp4-min", "ergo-mc-k8-compact-min", "ergo-mc-k8-compact-max",
+    assert set(entries) == {"ergo-mxfp4-min", "ergo-mxfp4-max", "ergo-mc-k8-compact-min", "ergo-mc-k8-compact-max",
                             "ergo-mc-original-max", "ergo-mc-k6-compact-max", "ergo-mc-fp8-compact-max"}
     revisions = {ERGO_MXFP4: "746d7568105afa62f08e88f7632cef007897e1be",
                  ERGO_MC: "d3406adb334406347a1360670d5501c3f89fb84d"}
@@ -970,7 +1001,7 @@ def test_ergo_gate_cards_match_the_pending_matrix_rows():
         assert {k: v for k, v in entry["set"].items() if k not in ("ADDR", "EXPERT_PORT", "CORE_VIEW")} == base
     rows = {row["checkpoint"]: row for row in published["cells"] if row["family"] == "ergo"}
     assert set(rows) == {ERGO_MXFP4, ERGO_MC}
-    assert rows[ERGO_MXFP4]["1rtx"]["status"] == "pending" and rows[ERGO_MXFP4]["2rtx"]["status"] == "na"
+    assert all(rows[ERGO_MXFP4][column]["status"] == "pending" for column in ("1rtx", "2rtx"))
     assert all(rows[ERGO_MC][column]["status"] == "pending" for column in ("1rtx", "2rtx"))
     for checkpoint, row in rows.items():
         for column in ("1rtx", "2rtx"):
@@ -981,17 +1012,20 @@ def test_ergo_gate_cards_match_the_pending_matrix_rows():
     assert study["checkpoint"] == ERGO_MC and set(study["views"]) == {"k8-compact", "original", "k6-compact", "fp8-compact"}
 
 
-def test_ernie_cards_pin_the_k8_main_cards_and_every_core_view():
+def test_ernie_cards_pin_the_k8_main_cards_and_archive_core_view_study():
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     row, = [row for row in published["cells"] if (row["family"], row["checkpoint"]) == ("ernie55_flash", ERNIE_MC)]
-    study, = [study for study in published["mc_views"] if study["checkpoint"] == ERNIE_MC]
-    assert study["family"] == "ernie55_flash"
-    assert set(study["views"]) == {"k8-compact", "original", "k6-compact", "fp8-compact"}
-    assert study["views"]["k8-compact"] == row["2rtx"]["report"]
-    assert len(set(study["views"].values())) == 4
+    # TJ 2026-12-13 (#719): ERNIE max mc_views study retires for v9; main K8 cards stay current
+    # and the archived v8 view reports stay on disk under benchmarks/ernie55_flash/.
+    assert not [study for study in published["mc_views"] if study["checkpoint"] == ERNIE_MC]
     layouts = {"1rtx": ("min", 1, 2), "2rtx": ("max", 2, 0)}
+    archived_views = {
+        "original": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-original-max",
+        "k6-compact": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k6-compact-max",
+        "fp8-compact": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-fp8-compact-max",
+    }
     reports = {(column, "k8-compact"): row[column]["report"] for column in layouts}
-    reports.update({("2rtx", view): directory for view, directory in study["views"].items()})
+    reports.update({("2rtx", view): directory for view, directory in archived_views.items()})
     for (column, view), directory in reports.items():
         assert row[column]["status"] == "current"
         size, gpus, sparks = layouts[column]
@@ -1400,7 +1434,7 @@ def test_new_publications_preserve_pinned_recipe_layouts(name: str) -> None:
     if not ml4:
         assert all(view in path.read_text() for view in ("k8-compact", "k6-compact"))
     matrix = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
-    assert name not in json.dumps(matrix), "Unbenchmarked publications are not release cards"
+    assert name not in json.dumps(matrix["cells"]), "Unbenchmarked publications are not release cards"
 
 
 def test_ml4_smoke_entries_use_published_examples_and_minimum_sparks() -> None:
@@ -1509,30 +1543,43 @@ def test_lfm3_configs_are_rtx_only_and_exported_by_release_builds(profile, rtx, 
     assert not any(k.startswith("SPARK_") and k != "SPARK_COUNT" for k in values)
     assert name in QUALIFICATION
     assert "docs/models/lfm3.md" in text and "calibrated W4A4" in text and "92.78%" in text
-    # Release builds export LFM3 from export-only recipes; no card is published yet.
+    # Release builds export LFM3 from export-only recipes; v9 schedules 1x RTX TP1 only.
     release = json.loads((ROOT / "scripts/bench/release-smoke-v7.json").read_text())
     exports = {entry["config"]: entry["family"] for entry in release["export_only_entries"]}
     assert exports[f"examples/configs/{name}"] == "lfm3"
     assert not any(entry["family"] == "lfm3" for entry in release["entries"])
     matrix = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
-    assert "lfm3" not in json.dumps(matrix).lower()
+    lfm3_row, = [row for row in matrix["cells"] if row["family"] == "lfm3"]
+    assert lfm3_row["checkpoint"] == LFM3_NVFP4
+    assert lfm3_row["1rtx"]["status"] == "pending" and lfm3_row["2rtx"]["status"] == "na"
 
 
-def test_qwen4_moe_fp8_configs_are_private_v9_and_only_fp8_is_in_matrix() -> None:
-    # #658 (TJ Ask #237): the FP8 min and max cards are published; the MC quants are not.
+def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
+    # #658 (FP8 current) + #719 (MUL1-K4, FITQ-K4, FITQ-K3 pending K8 + MUL1 1rtx mc_views + 4 rtx_vs_spark pairs).
     matrix = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     rows = [row for row in matrix["cells"] if row["family"] == "qwen4_moe"]
-    assert [row["checkpoint"] for row in rows] == [QWEN4_MOE_FP8]
+    assert [row["checkpoint"] for row in rows] == [
+        QWEN4_MOE_FP8, QWEN4_MOE_MUL1_K4, QWEN4_MOE_FITQ_K4, QWEN4_MOE_FITQ_K3,
+    ]
     for column, suffix in (("1rtx", "1rtx-qwen4-35b-a3b-fp8-min"), ("2rtx", "2rtx-qwen4-35b-a3b-fp8-max")):
         assert rows[0][column]["status"] == "current"
         assert rows[0][column]["report"].startswith("benchmarks/qwen4_moe/") and rows[0][column]["report"].endswith(suffix)
-    other = json.dumps({key: value for key, value in matrix.items() if key != "cells"})
-    assert "qwen4_moe" not in other and "Qwen4-35B-A3B" not in other
+    for row in rows[1:]:
+        assert row["1rtx"]["status"] == row["2rtx"]["status"] == "pending"
+    study, = [study for study in matrix["mc_views"] if study["family"] == "qwen4_moe"]
+    assert study["checkpoint"] == QWEN4_MOE_MUL1_K4 and study["column"] == "1rtx"
+    assert study["views"] == {"k8-compact": None, "original": None, "k6-compact": None, "fp8-compact": None}
+    assert [(entry["family"], entry["checkpoint"], entry["spark_ranks"], entry["1rtx_spark"]["status"])
+            for entry in matrix["rtx_vs_spark"]] == [
+        ("qwen4_moe", cp, 1, "pending")
+        for cp in (QWEN4_MOE_FP8, QWEN4_MOE_MUL1_K4, QWEN4_MOE_FITQ_K4, QWEN4_MOE_FITQ_K3)
+    ]
     readme = (EXAMPLES / "README.md").read_text()
     qual_section = readme.split("## Families under qualification", 1)[1]
     expected_profiles = {
         "qwen4-35b-a3b-fp8-min.config": ("1", "0", "local", None),
         "qwen4-35b-a3b-fp8-max.config": ("2", "0", "local", "layers"),
+        "qwen4-35b-a3b-fp8-1rtx-1spark.config": ("1", "1", "spark", None),
         "qwen4-35b-a3b-fp8-1rtx-6spark.config": ("1", "6", "spark", None),
     }
     for name, (rtx, sparks, backend, attn) in expected_profiles.items():
@@ -1878,13 +1925,14 @@ def test_glmf_mc_comparison_keeps_compact_modes_supplementary() -> None:
     assert not any(entry["set"].get("MODEL_ID") == old_model for entry in release["entries"])
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     assert not any(row["checkpoint"] == old_model for row in published["cells"])
-    current = next(row for row in published["cells"] if row["checkpoint"] == config["MODEL_ID"])
-    # #2675: v7 main cards are K8 compact on both columns.
-    assert current["1rtx"]["status"] == current["2rtx"]["status"] == "current"
-    for column in ("1rtx", "2rtx"):
-        report = json.loads((ROOT / current[column]["report"] / "report.json").read_text())
+    # TJ 2026-12-13 (#719): GLM Flash MCG K4 and K3.25 MC cards retire for v9; MUL1 and FITQ K8 carry the family.
+    assert not any(row["checkpoint"] == config["MODEL_ID"] for row in published["cells"])
+    assert {row["checkpoint"] for row in published["cells"] if row["family"] == "glm5_flash"} == {GLMF_MUL1, GLMF_FITQ}
+    for size in ("min", "max"):
+        retired = next(entry for entry in published["retired"] if entry["name"] == f"glmf-mc-k8-compact-{size}")
+        report = json.loads((ROOT / retired["report"] / "report.json").read_text())
         settings = {item["name"]: item["value"] for item in report["server"]["configuration"]["settings"]}
-        assert settings["core-view"] == "k8-compact", column
+        assert settings["core-view"] == "k8-compact", size
     for suffix in ("5090", "min", "max"):
         retired = next(entry for entry in published["retired"] if entry["name"] == f"glm53f-exl3-k6-{suffix}")
         assert retired["release_note"] == "replaced by K4 MC original"
@@ -1978,7 +2026,114 @@ def test_kimi_k31_mc_cards_keep_original_primary_and_k6_supplementary() -> None:
     retired = {entry["name"]: entry["report"] for entry in v7_compact["retired"]}
     for view in ("k6-compact", "fp8-compact"):
         assert retired[f"kimi-k31-mc-{view}-max"].endswith(f"-kimi-k31-mc-{view}-max")
-    assert any(row["checkpoint"] == "wrldsuksgo2mars/Kimi-K3-EXL3-K2-Core-K6" for row in published["cells"])
+    # TJ 2026-12-13 (#719): old Kimi K3 Core-K6 retires for v9; its v8.0.0 max card moves to Retired.
+    assert not any(row["checkpoint"] == "wrldsuksgo2mars/Kimi-K3-EXL3-K2-Core-K6" for row in published["cells"])
+    kimi_retired = next(entry for entry in published["retired"] if entry["name"] == "kimi-k3-max")
+    assert kimi_retired["release"] == "v8.0.0" and (ROOT / kimi_retired["config"]).is_file()
+
+
+def test_v9_matrix_inventory_and_secondary_comparisons() -> None:
+    published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
+    assert len(published["cells"]) == 27
+    active_main = sum(
+        row[col]["status"] != "na"
+        for row in published["cells"] for col in ("1rtx", "2rtx")
+    )
+    # 27 rows, 47 active main cards (official kindlingai Kimi K1.5 is 2x RTX only: 86.4 GiB BF16+K2 core exceeds 1x RTX).
+    assert active_main == 47
+    kimi_exlr8, = [row for row in published["cells"] if row["checkpoint"] == KIMI_K31_EXLR8_K1P5]
+    assert kimi_exlr8["1rtx"]["status"] == "na" and kimi_exlr8["2rtx"]["status"] == "pending"
+    kimi_mc_k1p5, = [row for row in published["cells"] if row["checkpoint"] == KIMI_K31_MC_K1P5]
+    assert kimi_mc_k1p5["1rtx"]["status"] == kimi_mc_k1p5["2rtx"]["status"] == "pending"
+    assert [(s["family"], s["checkpoint"], s.get("column", "2rtx")) for s in published["mc_views"]] == [
+        ("ergo", ERGO_MC, "2rtx"),
+        ("qwen4_moe", QWEN4_MOE_MUL1_K4, "1rtx"),
+    ]
+    assert len(published["rtx_vs_spark"]) == 4
+    assert len(published["supplemental"]) == 2
+
+
+@pytest.mark.parametrize("name,model,revision,manifest,view,rtx,gpus,sparks,vision", [
+    ("kimi-k31-exlr8-k1p5-max.config", KIMI_K31_EXLR8_K1P5,
+     "84b2e312cd722750104c1730ec89d468ef56760b", "k1p5", "original", "2", "0,1", 6, "off"),
+    ("kimi-k31-mc-exlr8-k1p5-min.config", KIMI_K31_MC_K1P5,
+     "958dfca181066f3e63873bba2b96c2e8b70cb2c2", None, "k8-compact", "1", "0", 5, "auto"),
+    ("kimi-k31-mc-exlr8-k1p5-max.config", KIMI_K31_MC_K1P5,
+     "958dfca181066f3e63873bba2b96c2e8b70cb2c2", None, "k8-compact", "2", "0,1", 6, "auto"),
+])
+def test_kimi_k31_k1p5_configs_pin_revisions_and_spark_counts(
+    name: str, model: str, revision: str, manifest: str | None, view: str,
+    rtx: str, gpus: str, sparks: int, vision: str,
+) -> None:
+    path = EXAMPLES / name
+    text = path.read_text()
+    assert name in QUALIFICATION
+    assert not any(token in text.lower() for token in PRIVATE), name
+    assert f"./run.sh --config examples/configs/{name} --wip SLOT --dry-run" in text
+    assert f"({name})" in (EXAMPLES / "README.md").read_text()
+    assert f"../../examples/configs/{name}" in (ROOT / "docs/models/kimi_k3.md").read_text()
+    release = keys(ROOT / "cuteafd.config")
+    expected = {
+        "MODEL_ID": model,
+        "MODEL_REVISION": revision,
+        "CORE_VIEW": view,
+        "SPECULATOR": "auto",
+        "POOL_TOKENS": "auto",
+        "EXPERT_BACKEND": "spark",
+        "VISION": vision,
+        "AUDIO": "off",
+        "RTX_GPUS": rtx,
+        "COORDINATOR_GPUS": gpus,
+        "SPARK_COUNT": str(sparks),
+        "COORDINATOR_DOCKER_INFERENCE": release["COORDINATOR_DOCKER_INFERENCE"],
+        "SPARK_EXPERT_DOCKER_INFERENCE": release["SPARK_EXPERT_DOCKER_INFERENCE"],
+        **{f"SPARK_{rank}_HOST": f"REPLACE-ME-spark-{rank}" for rank in range(sparks)},
+        **{f"SPARK_{rank}_LANE_A": f"192.0.2.{rank + 1}" for rank in range(sparks)},
+    }
+    if manifest is not None:
+        expected["EXLR8_MANIFEST"] = manifest
+    assert keys(path) == expected
+
+
+@pytest.mark.parametrize("codebook,revision", [
+    ("MUL1", "037120cc1c8e7da51d4e30f6d0073008990ee775"),
+    ("FITQ", "a2e24cd3cd95bc9d732c015948a6495860947d7d"),
+])
+def test_qwen4_moe_k8_1rtx_1spark_comparison_configs(codebook: str, revision: str) -> None:
+    name = f"qwen4-35b-a3b-exl3-k4-mc-{codebook.lower()}-1rtx-1spark.config"
+    path = EXAMPLES / name
+    text = path.read_text()
+    assert name in QUALIFICATION
+    assert not any(token in text.lower() for token in PRIVATE), name
+    assert f"({name})" in (EXAMPLES / "README.md").read_text().split("## Families under qualification", 1)[1]
+    assert f"../../examples/configs/{name}" in (ROOT / "docs/models/qwen4_moe.md").read_text()
+    release = keys(ROOT / "cuteafd.config")
+    expected = {
+        "MODEL_ID": f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K4-MC",
+        "MODEL_REVISION": revision,
+        "CORE_VIEW": "k8-compact",
+        "SPECULATOR": "off",
+        "GQA_KV_CACHE": "fp8",
+        "DECODE_GRAPHS": "off",
+        "VISION": "off",
+        "AUDIO": "off",
+        "EMBEDDING": "gpu",
+        "POOL_TOKENS": "auto",
+        "HOST_CACHE_BYTES": "auto",
+        "EXPERT_BACKEND": "spark",
+        "RTX_EXPERT_LAYERS": "0",
+        "RTX_GPUS": "1",
+        "COORDINATOR_GPUS": "0",
+        "SPARK_COUNT": "1",
+        "SPARK_0_HOST": "REPLACE-ME-spark-0",
+        "SPARK_0_LANE_A": "192.0.2.1",
+        "COORDINATOR_DOCKER_INFERENCE": release["COORDINATOR_DOCKER_INFERENCE"],
+        "SPARK_EXPERT_DOCKER_INFERENCE": release["SPARK_EXPERT_DOCKER_INFERENCE"],
+    }
+    assert keys(path) == expected
+    revisions = {entry["model"]: entry["revision"] for entry in json.loads(
+        (ROOT / "scripts/build/spark-package-ranges.json").read_text())["entries"]["qwen4moe:exl3"]["checkpoints"]}
+    assert revisions[expected["MODEL_ID"]] == revision
 
 
 def test_launcher_capture_cache_keys_include_complete_config(launcher_capture):

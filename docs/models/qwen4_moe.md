@@ -46,7 +46,12 @@ qualification. In particular, the graph census, additional KV
 formats, multi-wave prefill, MTP, bundled vision, exact prefix restores
 and broader fidelity/benchmark gates remain required before release.
 
-**v9 release intent (#327):** 1× RTX and 2× RTX, both with zero Sparks.
+**v9 release intent (#327, #719):** 1× RTX and 2× RTX, both with zero Sparks,
+across official FP8 (`Qwen/Qwen4-35B-A3B-FP8`) and three `CORE_VIEW=k8-compact`
+multi-core EXL3 checkpoints (`MUL1-K4-MC`, `FITQ-K4-MC` and `FITQ-K3-MC`), plus
+a 4-view `1× RTX` multi-core comparison on `MUL1-K4-MC` and a one-time v9
+RTX-vs-Spark expert quality comparison (`1× RTX` local vs `1× RTX + 1 Spark`,
+`RTX_EXPERT_LAYERS=0`) across all four checkpoints.
 The [min](../../examples/configs/qwen4-35b-a3b-fp8-min.config) and
 [max](../../examples/configs/qwen4-35b-a3b-fp8-max.config) configurations
 are WIP qualification recipes. Their first release-smoke cards (dev
@@ -55,8 +60,10 @@ are WIP qualification recipes. Their first release-smoke cards (dev
 (KL 0.0196, top-1 95.96%); max 551.9, 1047 and 7363
 (KL 0.01781, top-1 96.22%). Both explicitly set `DECODE_GRAPHS=off` pending
 #324; admission and package checks remain fail-closed. The
+[1 RTX + 1 Spark](../../examples/configs/qwen4-35b-a3b-fp8-1rtx-1spark.config)
+recipe covers the one-time v9 RTX-vs-Spark expert comparison, while
 [1 RTX + 6 Sparks](../../examples/configs/qwen4-35b-a3b-fp8-1rtx-6spark.config)
-recipe is a separate wide-TP experiment, not a v9 card target. No
+is a separate wide-TP experiment, not a v9 card target. No
 configuration here bypasses the Planned runtime status or the normal
 readiness/placement checks.
 
@@ -143,12 +150,16 @@ load-phase mount/push staging, SM121 decode/prefill execution owners (including
 A8 siblings under `FITQ_PREFILL=int8`), and RDMA/exchange transport, reconciling
 1-to-1 against runtime `SparkAdmission`. The configs put every routed layer on the
 Sparks (`RTX_EXPERT_LAYERS=0`), since the K4 experts fit one RTX and automatic
-onboarding would leave the Sparks idle: 1 RTX + 2 Sparks
-([MCG](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-1rtx-2spark.config),
+onboarding would leave the Sparks idle: 1 RTX + 1 Spark (`k8-compact`, for the
+one-time v9 RTX-vs-Spark comparison:
+[MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config),
+[FITQ](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-1rtx-1spark.config)),
+1 RTX + 2 Sparks (`original`:
+[MCG](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-1rtx-2spark.config),
 [MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-2spark.config),
 [FITQ](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-1rtx-2spark.config))
-and 2 RTX + 4 Sparks
-([MCG](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-2rtx-4spark.config),
+and 2 RTX + 4 Sparks (`original`:
+[MCG](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-2rtx-4spark.config),
 [MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-2rtx-4spark.config),
 [FITQ](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-2rtx-4spark.config)).
 Speculation is off there: native MTP has no EXL3 experts yet and the external
@@ -197,12 +208,14 @@ registers the t2p5 code; the packager refuses older pins. Layouts as above
 ([FITQ-K2P5](../../examples/configs/qwen4-35b-a3b-fitq-k2p5-mc-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-fitq-k2p5-mc-max.config)).
 
-The K2/K3 and t2p5 experts run on the RTX cards only. The packager builds Spark (SM121)
-exports of the K2/K3 packages when asked for explicit profiles; FITQ SyAv t2/t3
-(and t2p5/t3) takes the same even worlds as FITQ t4/t6 (TP1, TP2, TP4), since FITQ has no
-compact storage. The planner and the WIP build scope refuse Spark ranks for the
-K2/K3 and t2p5 packages by name until their Spark layouts exist (#630); the K4 packages
-take them (#614, #691).
+The K2/K3 and t2p5 experts run on the RTX cards only today. `#630` verified SM121
+bitwise kernels and packager exports for the K2/K3 packages (FITQ SyAv t2/t3 and
+t2p5/t3 take the same even worlds as FITQ t4/t6: TP1, TP2, TP4, since FITQ has no
+compact storage), while the planner (`plan/experts.rs`), Spark slot census
+(`spark_slot_census.json`), and WIP build scope (`wip_aot_scopes.py`) still refuse
+Spark ranks for K2/K3 and t2p5 by name pending follow-up enablement; the K4
+packages take them (#614, #691). Accordingly, `FITQ-K3-MC`'s 1× RTX + 1 Spark
+comparison row remains pending that enablement with no live Spark example config yet.
 
 ## Changelog
 

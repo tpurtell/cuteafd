@@ -27,18 +27,6 @@
     },
     {
       "family": "kimi_k3",
-      "checkpoint": "wrldsuksgo2mars/Kimi-K3-EXL3-K2-Core-K6",
-      "1rtx": {
-        "status": "na",
-        "reason": "retired from the v6 card set (2026-11-18); the last card is under Retired"
-      },
-      "2rtx": {
-        "status": "current",
-        "report": "benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-exl3-k2-core-k6-2rtx-6spark-kimi-k3-max"
-      }
-    },
-    {
-      "family": "kimi_k3",
       "checkpoint": "wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC",
       "1rtx": {
         "status": "current",
@@ -47,6 +35,30 @@
       "2rtx": {
         "status": "current",
         "report": "benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-1-pro-exl3-k2-mc-2rtx-6spark-kimi-k31-mc-k8-compact-max"
+      }
+    },
+    {
+      "family": "kimi_k3",
+      "checkpoint": "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5",
+      "1rtx": {
+        "status": "na",
+        "reason": "BF16 dense core (83.6 GiB) + K2 shared experts (2.8 GiB) exceeds 1x RTX PRO 6000 capacity (2x RTX only; use MC-EXLR8-K1P5 k8-compact for 1x RTX)"
+      },
+      "2rtx": {
+        "status": "pending",
+        "reason": "Pending v9 card (official EXLR8 v4 K1.5, --exlr8-manifest k1p5, 2x RTX + 6 Sparks)"
+      }
+    },
+    {
+      "family": "kimi_k3",
+      "checkpoint": "wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16",
+      "1rtx": {
+        "status": "pending",
+        "reason": "Pending v9 card (K8 compact core + K1.5 pmul1x-f16 experts, 1x RTX + 5 Sparks)"
+      },
+      "2rtx": {
+        "status": "pending",
+        "reason": "Pending v9 card (K8 compact core + K1.5 pmul1x-f16 experts, 2x RTX + 6 Sparks)"
       }
     },
     {
@@ -59,18 +71,6 @@
       "2rtx": {
         "status": "current",
         "report": "benchmarks/glm5/2026-12-05-smoke-glm-5-3-exl3-k4-mc-2rtx-6spark-glm53-mc-k8-compact-max"
-      }
-    },
-    {
-      "family": "glm5_flash",
-      "checkpoint": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC",
-      "1rtx": {
-        "status": "current",
-        "report": "benchmarks/glm5_flash/2026-12-12-smoke-glm-5-3-flash-exl3-k4-mc-1rtx-2spark-glmf-mc-k8-compact-min"
-      },
-      "2rtx": {
-        "status": "current",
-        "report": "benchmarks/glm5_flash/2026-12-12-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-k8-compact-max"
       }
     },
     {
@@ -95,18 +95,6 @@
       "2rtx": {
         "status": "current",
         "report": "benchmarks/glm5_flash/2026-12-13-smoke-glm-5-3-flash-exl3-k4-mc-fitq-2rtx-glmf-mc-fitq-k8-compact-max"
-      }
-    },
-    {
-      "family": "glm5_flash",
-      "checkpoint": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC",
-      "1rtx": {
-        "status": "current",
-        "report": "benchmarks/glm5_flash/2026-12-11-smoke-glm-5-3-flash-exl3-k3-25-mc-1rtx-2spark-glm53f-k325-mc-min"
-      },
-      "2rtx": {
-        "status": "current",
-        "report": "benchmarks/glm5_flash/2026-12-11-smoke-glm-5-3-flash-exl3-k3-25-mc-2rtx-glmf-k325-mc-k8-compact-max"
       }
     },
     {
@@ -155,6 +143,42 @@
       "2rtx": {
         "status": "current",
         "report": "benchmarks/qwen4_moe/2026-12-12-smoke-qwen4-35b-a3b-fp8-2rtx-qwen4-35b-a3b-fp8-max"
+      }
+    },
+    {
+      "family": "qwen4_moe",
+      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC",
+      "1rtx": {
+        "status": "pending",
+        "reason": "Pending v9 card (K8 compact, 1x RTX, 0 Sparks)"
+      },
+      "2rtx": {
+        "status": "pending",
+        "reason": "Pending v9 card (K8 compact, 2x RTX, 0 Sparks)"
+      }
+    },
+    {
+      "family": "qwen4_moe",
+      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC",
+      "1rtx": {
+        "status": "pending",
+        "reason": "Pending v9 card (K8 compact, 1x RTX, 0 Sparks)"
+      },
+      "2rtx": {
+        "status": "pending",
+        "reason": "Pending v9 card (K8 compact, 2x RTX, 0 Sparks)"
+      }
+    },
+    {
+      "family": "qwen4_moe",
+      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC",
+      "1rtx": {
+        "status": "pending",
+        "reason": "Pending v9 card (K8 compact, 1x RTX, 0 Sparks)"
+      },
+      "2rtx": {
+        "status": "pending",
+        "reason": "Pending v9 card (K8 compact, 2x RTX, 0 Sparks)"
       }
     },
     {
@@ -266,6 +290,18 @@
       }
     },
     {
+      "family": "lfm3",
+      "checkpoint": "LiquidAI/LFM3-1.7B-NVFP4",
+      "1rtx": {
+        "status": "pending",
+        "reason": "Pending v9 card (1x RTX TP1, 0 Sparks)"
+      },
+      "2rtx": {
+        "status": "na",
+        "reason": "TP1 only (1x RTX, 0 Sparks)"
+      }
+    },
+    {
       "family": "ergo",
       "checkpoint": "Amazon-FMR/Ergo",
       "1rtx": {
@@ -273,8 +309,8 @@
         "reason": "Pending v9 WIP card ergo-mxfp4-min (vendor MXFP4, 1x RTX + 6 Sparks)"
       },
       "2rtx": {
-        "status": "na",
-        "reason": "Vendor MXFP4 runs the min card only; the max card is EXL3-K4-MC"
+        "status": "pending",
+        "reason": "Pending v9 WIP card ergo-mxfp4-max (vendor MXFP4, 2x RTX + 6 Sparks)"
       }
     },
     {
@@ -292,18 +328,19 @@
   ],
   "mc_views": [
     {
-      "family": "ernie55_flash",
-      "checkpoint": "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC",
+      "family": "ergo",
+      "checkpoint": "wrldsuksgo2mars/Ergo-EXL3-K4-MC",
       "views": {
-        "k8-compact": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max",
-        "original": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-original-max",
-        "k6-compact": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k6-compact-max",
-        "fp8-compact": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-fp8-compact-max"
+        "k8-compact": null,
+        "original": null,
+        "k6-compact": null,
+        "fp8-compact": null
       }
     },
     {
-      "family": "ergo",
-      "checkpoint": "wrldsuksgo2mars/Ergo-EXL3-K4-MC",
+      "family": "qwen4_moe",
+      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC",
+      "column": "1rtx",
       "views": {
         "k8-compact": null,
         "original": null,
@@ -683,6 +720,41 @@
       "report": "benchmarks/qwen3_5/2026-11-19-smoke-qwen3-8-27b-fp8-1rtx-qwen38-27b-fp8-min",
       "release": "v6.0.0",
       "release_note": "retired for v7 (TJ 2026-11-24)"
+    },
+    {
+      "name": "kimi-k3-max",
+      "config": "examples/configs/kimi-k3-exl3-k6-max.config",
+      "report": "benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-exl3-k2-core-k6-2rtx-6spark-kimi-k3-max",
+      "release": "v8.0.0",
+      "release_note": "Retired from the v9 card set (TJ 2026-12-13); Kimi K3.1 carries the family's cards. Serving support remains."
+    },
+    {
+      "name": "glmf-mc-k8-compact-min",
+      "config": "examples/configs/glm53-flash-exl3-k4-mc-min.config",
+      "report": "benchmarks/glm5_flash/2026-12-12-smoke-glm-5-3-flash-exl3-k4-mc-1rtx-2spark-glmf-mc-k8-compact-min",
+      "release": "v9 dev 2026-12-12",
+      "release_note": "Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-13); K4 MUL1 and K4 FITQ carry GLM 5.3 Flash's v9 cards. Serving support remains."
+    },
+    {
+      "name": "glmf-mc-k8-compact-max",
+      "config": "examples/configs/glm53-flash-exl3-k4-mc-max.config",
+      "report": "benchmarks/glm5_flash/2026-12-12-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-k8-compact-max",
+      "release": "v9 dev 2026-12-12",
+      "release_note": "Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-13); K4 MUL1 and K4 FITQ carry GLM 5.3 Flash's v9 cards. Serving support remains."
+    },
+    {
+      "name": "glmf-k325-mc-k8-compact-min",
+      "config": "examples/configs/glm53-flash-exl3-k325-mc-min.config",
+      "report": "benchmarks/glm5_flash/2026-12-11-smoke-glm-5-3-flash-exl3-k3-25-mc-1rtx-2spark-glm53f-k325-mc-min",
+      "release": "v9 dev 2026-12-11",
+      "release_note": "Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-13); K4 MUL1 and K4 FITQ carry GLM 5.3 Flash's v9 cards. Serving support remains."
+    },
+    {
+      "name": "glmf-k325-mc-k8-compact-max",
+      "config": "examples/configs/glm53-flash-exl3-k325-mc-max.config",
+      "report": "benchmarks/glm5_flash/2026-12-11-smoke-glm-5-3-flash-exl3-k3-25-mc-2rtx-glmf-k325-mc-k8-compact-max",
+      "release": "v9 dev 2026-12-11",
+      "release_note": "Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-13); K4 MUL1 and K4 FITQ carry GLM 5.3 Flash's v9 cards. Serving support remains."
     }
   ],
   "supplemental": [
@@ -702,6 +774,44 @@
       "1rtx": {
         "status": "current",
         "report": "benchmarks/hy4_flash/2026-12-04-smoke-hy4-flash-exl3-k4-mc-1rtx-4spark-hy4-flash-1rtx-4spark"
+      }
+    }
+  ],
+  "rtx_vs_spark": [
+    {
+      "family": "qwen4_moe",
+      "checkpoint": "Qwen/Qwen4-35B-A3B-FP8",
+      "spark_ranks": 1,
+      "1rtx_spark": {
+        "status": "pending",
+        "reason": "Pending v9 comparison card (1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0)"
+      }
+    },
+    {
+      "family": "qwen4_moe",
+      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC",
+      "spark_ranks": 1,
+      "1rtx_spark": {
+        "status": "pending",
+        "reason": "Pending v9 comparison card (K8 compact, 1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0)"
+      }
+    },
+    {
+      "family": "qwen4_moe",
+      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC",
+      "spark_ranks": 1,
+      "1rtx_spark": {
+        "status": "pending",
+        "reason": "Pending v9 comparison card (K8 compact, 1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0)"
+      }
+    },
+    {
+      "family": "qwen4_moe",
+      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC",
+      "spark_ranks": 1,
+      "1rtx_spark": {
+        "status": "pending",
+        "reason": "Pending v9 comparison card (K8 compact, 1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0; awaits qwen4moe:exl3-k23-fitq Spark layout/census/scope enablement)"
       }
     }
   ]

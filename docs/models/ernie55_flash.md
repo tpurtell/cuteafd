@@ -24,8 +24,10 @@ decode, and an 8% smaller KV pool. Options and limits:
 ## Core-view comparison
 
 The max card also ran with `CORE_VIEW=original`, `k6-compact` and
-`fp8-compact` on the same two-RTX layout, changing only the view. README's
-multi-core views table links the cards. Each view is one launch, not
+`fp8-compact` on the same two-RTX layout for v8, changing only the view. The
+4-view study retires from the active v9 multi-core views table while the min and
+max `k8-compact` cards remain current and all four v8 reports remain archived in
+the [benchmarks index](../../benchmarks/README.md#ernie-55-flash). Each view is one launch, not
 interleaved, so the table shows where each view lands, not an A/B verdict. Some C8 and C16 cells ran under the shared 850 W power budget (about
 425 W per GPU). `original` and `fp8-compact` ran on dev `b22f45ad`, which lets
 the bundled drafter's BF16 projection admit the full prefill unit; on

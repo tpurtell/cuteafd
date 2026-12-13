@@ -120,14 +120,14 @@ The cards run through `scripts/bench/wip-cards.py` from the in-repo gate kit
 | Card | Layout | Starting config |
 | --- | --- | --- |
 | `ergo-mxfp4-min` | vendor MXFP4, 1 RTX PRO 6000 + 6 Sparks | [Min](../../examples/configs/ergo-mxfp4-min.config) |
+| `ergo-mxfp4-max` | vendor MXFP4, 2 RTX PRO 6000 + 6 Sparks | [Max](../../examples/configs/ergo-mxfp4-max.config) |
 | `ergo-mc-k8-compact-min` | EXL3-K4-MC `k8-compact`, 1 RTX + 6 Sparks | [Min](../../examples/configs/ergo-exl3-k4-mc-min.config) |
 | `ergo-mc-k8-compact-max` | EXL3-K4-MC `k8-compact`, 2 RTX + 6 Sparks | [Max](../../examples/configs/ergo-exl3-k4-mc-max.config) |
 | `ergo-mc-original-max`, `ergo-mc-k6-compact-max`, `ergo-mc-fp8-compact-max` | the other `CORE_VIEW`s on the max layout | [Max](../../examples/configs/ergo-exl3-k4-mc-max.config) with `CORE_VIEW` set |
 
 MXFP4 has no 1 RTX + 4 Spark fit and no TP5 recipe, so its natural minimum
-is six Sparks; the vendor MXFP4 checkpoint has the min card only.
-[MXFP4 max](../../examples/configs/ergo-mxfp4-max.config) stays a starting
-config for qualification.
+is six Sparks; the v9 card set schedules both min and max for vendor MXFP4 and
+EXL3-K4-MC.
 
 ## Quality
 

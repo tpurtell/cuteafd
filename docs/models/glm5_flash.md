@@ -1,9 +1,12 @@
 # GLM 5.3 Flash
 
-The K4 MC and K4 MC MUL1 checkpoints use K8 compact for v7 Release smoke. Their
-two-RTX, zero-Spark cards were the bases for the original, K6 compact and FP8 compact
-[comparisons](../../scripts/bench/release-smoke-v7-mc-compact.json); those comparisons are
-retired (TJ 2026-12-05) and their last cards stay in the
+The v9 card set carries `GLM-5.3-Flash-EXL3-K4-MC-MUL1` and
+`GLM-5.3-Flash-EXL3-K4-MC-FITQ` (both `k8-compact`, 1 RTX + 2 Sparks min and
+2 RTX max). The MCG K4 (`GLM-5.3-Flash-EXL3-K4-MC`) and K3.25 MC
+(`GLM-5.3-Flash-EXL3-K3.25-MC`) cards retire for v9 (TJ 2026-12-13; moved to
+Retired, serving support unchanged). The v7 two-RTX core-view
+[comparisons](../../scripts/bench/release-smoke-v7-mc-compact.json) were retired
+earlier (TJ 2026-12-05) and their last cards stay in the
 [benchmarks index](../../benchmarks/README.md#glm-53-flash). The K3.25 MC comparison was retired earlier (TJ 2026-11-28). The v6 EXLR8 card is retired; the checkpoint and configs remain
 supported.
 

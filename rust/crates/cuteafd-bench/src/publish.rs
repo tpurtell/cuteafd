@@ -46,6 +46,7 @@ pub fn family_title(family: &str) -> &str {
         "inkling2_mini" => "Inkling 2 Mini",
         "minimax_m3" => "MiniMax M3.1 Flash",
         "ernie55_flash" => "ERNIE 5.5 Flash",
+        "lfm3" => "LFM3",
         "ergo" => "Ergo",
         other => other,
     }
@@ -172,15 +173,58 @@ pub struct Matrix {
     pub rows: Vec<MatrixRow>,
     pub mc_views: Vec<McViews>,
     supplemental: Vec<Supplemental>,
+    pub rtx_vs_spark: Vec<RtxVsSpark>,
     pub retired: Vec<Retired>,
 }
 
-/// A checkpoint's four views on its max layout. Null means not measured yet.
+/// Which reference column an `mc_views` row uses as its `k8-compact` base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+pub enum McViewColumn {
+    #[serde(rename = "1rtx")]
+    OneRtx,
+    #[default]
+    #[serde(rename = "2rtx")]
+    TwoRtx,
+}
+
+impl McViewColumn {
+    fn column(self) -> Column {
+        match self {
+            McViewColumn::OneRtx => Column::OneRtx,
+            McViewColumn::TwoRtx => Column::TwoRtx,
+        }
+    }
+
+    fn cell_index(self) -> usize {
+        match self {
+            McViewColumn::OneRtx => 0,
+            McViewColumn::TwoRtx => 1,
+        }
+    }
+
+    fn gpus(self) -> usize {
+        match self {
+            McViewColumn::OneRtx => 1,
+            McViewColumn::TwoRtx => 2,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            McViewColumn::OneRtx => "1× RTX",
+            McViewColumn::TwoRtx => "2× RTX",
+        }
+    }
+}
+
+/// A checkpoint's four views on one reference column (`2rtx` by default). Null means not measured yet.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McViews {
     family: String,
     checkpoint: String,
+    #[serde(default)]
+    column: McViewColumn,
     views: McViewReports,
 }
 
@@ -222,14 +266,15 @@ fn validate_mc_views(rows: &[MatrixRow], entries: &[McViews]) -> Result<()> {
                 bail!("{checkpoint} {view}: each MC view needs a distinct report");
             }
         }
-        let max = rows.iter().find(|row| &row.family == family && &row.checkpoint == checkpoint)
-            .map(|row| &row.cells[1]);
-        if !max.is_some_and(|cell| match cell.status {
+        let base = rows.iter().find(|row| &row.family == family && &row.checkpoint == checkpoint)
+            .map(|row| &row.cells[entry.column.cell_index()]);
+        if !base.is_some_and(|cell| match cell.status {
             Status::Current => cell.report.is_some() && cell.report == entry.views.k8_compact,
             Status::Pending => entry.views.k8_compact.is_none(),
             _ => false,
         }) {
-            bail!("{family}/{checkpoint}: k8-compact must match the 2rtx cell's current report or pending status");
+            bail!("{family}/{checkpoint}: k8-compact must match the {} cell's current report or pending status",
+                entry.column.column().key());
         }
     }
     Ok(())
@@ -283,6 +328,8 @@ struct RawMatrix {
     #[serde(default)]
     supplemental: Vec<RawSupplemental>,
     #[serde(default)]
+    rtx_vs_spark: Vec<RawRtxVsSpark>,
+    #[serde(default)]
     retired: Vec<Retired>,
 }
 
@@ -302,6 +349,26 @@ struct RawSupplemental {
     spark_ranks: usize,
     #[serde(rename = "1rtx")]
     one_rtx: RawCell,
+}
+
+/// One-time RTX-vs-Spark expert comparison row: compares the main `1rtx` card
+/// against a `1rtx + spark_ranks` Spark-only (`RTX_EXPERT_LAYERS=0`) card.
+#[derive(Debug, Clone)]
+pub struct RtxVsSpark {
+    pub family: String,
+    pub checkpoint: String,
+    pub spark_ranks: usize,
+    pub spark: Cell,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRtxVsSpark {
+    family: String,
+    checkpoint: String,
+    spark_ranks: usize,
+    #[serde(rename = "1rtx_spark")]
+    one_rtx_spark: RawCell,
 }
 
 #[derive(Deserialize)]
@@ -386,7 +453,27 @@ impl Matrix {
                 "{family}/{checkpoint}: current supplemental card needs a pinned report");
             supplemental.push(Supplemental { family, checkpoint, spark_ranks, cell });
         }
-        Ok(Matrix { rows, mc_views: raw.mc_views, supplemental, retired: raw.retired })
+        let mut rtx_vs_spark = Vec::new();
+        let mut comparisons = BTreeSet::new();
+        for RawRtxVsSpark { family, checkpoint, spark_ranks, one_rtx_spark } in raw.rtx_vs_spark {
+            let base = rows.iter().find(|row| row.family == family && row.checkpoint == checkpoint);
+            anyhow::ensure!((1..=8).contains(&spark_ranks)
+                && base.is_some()
+                && comparisons.insert((family.clone(), checkpoint.clone(), spark_ranks)),
+                "invalid or duplicate rtx_vs_spark comparison: {family}/{checkpoint}, {spark_ranks} Sparks");
+            let spark = cell(Column::OneRtx, one_rtx_spark, &family, &checkpoint)?;
+            anyhow::ensure!(spark.status != Status::Current || spark.report.is_some(),
+                "{family}/{checkpoint}: current rtx_vs_spark card needs a pinned report");
+            if let Some(report) = &spark.report {
+                let parent = Path::new("benchmarks").join(&family);
+                anyhow::ensure!(report.parent() == Some(parent.as_path()),
+                    "{family}/{checkpoint}: rtx_vs_spark report must be benchmarks/{family}/<directory>");
+                anyhow::ensure!(base.unwrap().cells[0].report.as_ref() != Some(report),
+                    "{family}/{checkpoint}: rtx_vs_spark Spark card must be distinct from the 1rtx main card");
+            }
+            rtx_vs_spark.push(RtxVsSpark { family, checkpoint, spark_ranks, spark });
+        }
+        Ok(Matrix { rows, mc_views: raw.mc_views, supplemental, rtx_vs_spark, retired: raw.retired })
     }
 }
 
@@ -617,9 +704,9 @@ fn link(dir: &Path, file: &str) -> String {
 }
 
 /// Family display order.
-const FAMILIES: [&str; 19] = ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "mistral_large4",
+const FAMILIES: [&str; 20] = ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "mistral_large4",
     "mimo_v2", "qwen4", "qwen4_moe", "kimi_k3", "step5", "muse_spark", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3", "hy4_flash", "hy4",
-    "ernie55_flash", "ergo"];
+    "ernie55_flash", "lfm3", "ergo"];
 
 fn without_release_candidate(name: &str) -> &str {
     name.rsplit_once("-rc").filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -817,6 +904,7 @@ fn render_results(placed: &[Placed], matrix: &Matrix, rows: &[Row]) -> Result<St
     }
     out.push_str("</table>\n\n");
     out.push_str(&supplemental_results(placed, &matrix.supplemental)?);
+    out.push_str(&rtx_vs_spark_results(placed, matrix, rows)?);
     out.push_str("Each card is one launch of the basic profile: tok/s for C1 decode and concurrent decode with thinking \
         off (each stream its own prompt; earlier cards sent one code prompt to every stream, which shares experts and \
         drafts and reads higher), cold exactly-8,192-token prefill, logit fidelity against the family golden reference, prefix-cache \
@@ -854,12 +942,49 @@ fn supplemental_results(placed: &[Placed], entries: &[Supplemental]) -> Result<S
     Ok(out)
 }
 
+fn rtx_vs_spark_results(placed: &[Placed], matrix: &Matrix, rows: &[Row]) -> Result<String> {
+    if matrix.rtx_vs_spark.is_empty() { return Ok(String::new()); }
+    let escape = crate::render::svg::escape;
+    let mut out = String::from("### RTX vs Spark expert comparison\n\nOne-time v9 comparison of local RTX experts \
+        against Spark-only routed experts (`RTX_EXPERT_LAYERS=0`) on the same single-RTX coordinator. \
+        The `1× RTX (local)` column reuses each checkpoint's main card.\n\n\
+        <table>\n<tr><th>Model · quant</th><th>1× RTX (local)</th><th>1× RTX + Spark (RTX_EXPERT_LAYERS=0)</th></tr>\n");
+    for entry in &matrix.rtx_vs_spark {
+        let index = matrix.rows.iter().position(|row| row.family == entry.family && row.checkpoint == entry.checkpoint)
+            .with_context(|| format!("{}/{}: missing main matrix row for rtx_vs_spark", entry.family, entry.checkpoint))?;
+        let local = &rows[index].cells[0];
+        let spark = match entry.spark.status {
+            Status::Current => {
+                let dir = entry.spark.report.as_ref().context("rtx_vs_spark card needs a pinned report")?;
+                let p = placed.iter().find(|p| &p.dir == dir && accepted(&p.report)
+                    && p.report.server.hardware.used_gpus() == 1
+                    && p.report.server.hardware.sparks.len() == entry.spark_ranks
+                    && !p.report.server.column_5090() && !p.report.server.simulated_5090()
+                    && p.report.server.family.as_deref() == Some(entry.family.as_str())
+                    && p.report.server.checkpoint() == entry.checkpoint)
+                    .with_context(|| format!("{}: no measured report for the rtx_vs_spark layout", dir.display()))?;
+                Resolved::Card(p)
+            }
+            Status::Pending => Resolved::Pending(entry.spark.reason.clone()),
+            Status::Held => Resolved::Held(entry.spark.reason.clone()),
+            Status::Na => Resolved::Na(entry.spark.reason.clone()),
+        };
+        out.push_str(&format!("<tr>\n<td width=\"19%\" valign=\"top\"><a href=\"docs/models/{}.md\"><b>{}</b></a>\
+            <br><sub>{}</sub><br><sub>1× RTX vs 1× RTX + {}× Spark{}</sub></td>\n{}\n{}\n</tr>\n",
+            entry.family, family_title(&entry.family), escape(&entry.checkpoint),
+            entry.spark_ranks, if entry.spark_ranks == 1 { "" } else { "s" },
+            grid_cell(local), grid_cell(&spark)));
+    }
+    out.push_str("</table>\n\n");
+    Ok(out)
+}
+
 fn mc_view_results(placed: &[Placed], matrix: &Matrix) -> Result<String> {
     validate_mc_views(&matrix.rows, &matrix.mc_views)?;
     if matrix.mc_views.is_empty() { return Ok(String::new()); }
     let escape = crate::render::svg::escape;
     let mut out = String::from("\n### Multi-core views\n\nEach multi-core checkpoint shares one set of routed experts \
-        across four core precisions selectable via `CORE_VIEW`. The two-RTX `k8-compact` card is the comparison base.\n\n\
+        across four core precisions selectable via `CORE_VIEW`. Each row's `k8-compact` main card is the comparison base.\n\n\
         <table>\n<tr><th>Model · quant</th><th>k8-compact</th><th>original</th><th>k6-compact</th><th>fp8-compact</th></tr>\n");
     for entry in &matrix.mc_views {
         let checkpoint = &entry.checkpoint;
@@ -871,17 +996,17 @@ fn mc_view_results(placed: &[Placed], matrix: &Matrix) -> Result<String> {
                 .with_context(|| format!("{checkpoint} {view}: missing MC report {}", dir.display()))?;
             let report = &p.report;
             let server = &report.server;
-            if report.profile != "smoke" || report.baseline.is_none() || server.hardware.used_gpus() != 2
+            if report.profile != "smoke" || report.baseline.is_none() || server.hardware.used_gpus() != entry.column.gpus()
                 || server.simulated_5090() || server.column_5090()
                 || server.family.as_deref() != Some(entry.family.as_str()) || server.checkpoint() != *checkpoint
                 || server.setting("core-view").or_else(|| server.setting("CUTEAFD_CORE_VIEW")) != Some(view) {
-                bail!("{checkpoint} {view}: {} must be a measured two-RTX Release-smoke report for this checkpoint and view",
-                    dir.display());
+                bail!("{checkpoint} {view}: {} must be a measured {} Release-smoke report for this checkpoint and view",
+                    dir.display(), entry.column.label());
             }
             reports.push((view, Some(p)));
         }
         let reference = reports.iter().find_map(|(_, p)| *p);
-        let hardware = reference.map_or_else(|| "2× RTX".into(), |p| short_hardware(&p.report));
+        let hardware = reference.map_or_else(|| entry.column.label().into(), |p| short_hardware(&p.report));
         out.push_str(&format!("<tr>\n<td width=\"20%\" valign=\"top\"><b>{}</b><br><sub>{}</sub></td>\n",
             escape(checkpoint), escape(&hardware)));
         for (view, p) in reports {
@@ -1094,6 +1219,13 @@ pub fn publish(root: &Path, dirs: &[PathBuf], matrix_path: &Path) -> Result<(Pat
     for row in &rows {
         for cell in &row.cells {
             if let Resolved::Card(p) = cell {
+                rerender(&root.join(&p.dir), &p.report)?;
+            }
+        }
+    }
+    for entry in &matrix.rtx_vs_spark {
+        if let Some(dir) = &entry.spark.report {
+            if let Some(p) = placed.iter().find(|p| &p.dir == dir) {
                 rerender(&root.join(&p.dir), &p.report)?;
             }
         }
@@ -1691,6 +1823,80 @@ mod tests {
     }
 
     #[test]
+    fn mc_views_support_one_rtx_column_base() {
+        let mut reports: Vec<_> = ["original", "k8-compact", "k6-compact", "fp8-compact"].into_iter()
+            .map(|view| {
+                let mut p = marked(view, 1, Some(("core-view", view)));
+                p.report.profile = "smoke".into();
+                p.report.server.model = "org/MC-1rtx".into();
+                p.report.server.configuration.snapshot = None;
+                p
+            }).collect();
+        let mut doc = serde_json::json!({"schema": MATRIX_SCHEMA,
+            "cells": [{"family": "deepseek_v41", "checkpoint": "org/MC-1rtx",
+                "1rtx": {"status": "current", "report": reports[1].dir},
+                "2rtx": {"status": "pending", "reason": "not measured"}}],
+            "mc_views": [{"family": "deepseek_v41", "checkpoint": "org/MC-1rtx", "column": "1rtx",
+                "views": {"original": reports[0].dir, "k8-compact": reports[1].dir,
+                    "k6-compact": reports[2].dir, "fp8-compact": reports[3].dir}}]});
+        let html = results(&reports, &Matrix::parse(&doc.to_string()).unwrap()).unwrap();
+        assert!(html.contains("<b>org/MC-1rtx</b><br><sub>1× RTX"), "{html}");
+        // A 2-RTX report is rejected for a 1rtx mc_views base.
+        let gpu = reports[0].report.server.hardware.gpus[0].clone();
+        reports[0].report.server.hardware.gpus.push(gpu);
+        assert!(results(&reports, &Matrix::parse(&doc.to_string()).unwrap()).unwrap_err()
+            .to_string().contains("measured 1× RTX"));
+        // Pending 1rtx mc_views renders "1× RTX" when no views are measured yet.
+        doc["cells"][0]["1rtx"] = serde_json::json!({"status": "pending", "reason": "not measured"});
+        doc["mc_views"][0]["views"] = serde_json::json!({"original": null, "k8-compact": null, "k6-compact": null, "fp8-compact": null});
+        let pending_html = results(&[], &Matrix::parse(&doc.to_string()).unwrap()).unwrap();
+        assert!(pending_html.contains("<b>org/MC-1rtx</b><br><sub>1× RTX</sub>"), "{pending_html}");
+    }
+
+    #[test]
+    fn rtx_vs_spark_validates_and_renders_local_beside_spark() {
+        let mut local = marked("qwen4-local", 1, None);
+        local.dir = PathBuf::from("benchmarks/qwen4_moe/qwen4-local");
+        local.report.server.family = Some("qwen4_moe".into());
+        local.report.server.model = "Qwen/Qwen4-35B-A3B-FP8".into();
+        local.report.server.configuration.snapshot = None;
+        local.report.server.hardware.sparks.clear();
+        let mut spark = marked("qwen4-spark", 1, None);
+        spark.dir = PathBuf::from("benchmarks/qwen4_moe/qwen4-spark");
+        spark.report.server.family = Some("qwen4_moe".into());
+        spark.report.server.model = "Qwen/Qwen4-35B-A3B-FP8".into();
+        spark.report.server.configuration.snapshot = None;
+        spark.report.server.hardware.sparks.truncate(1);
+        let doc = serde_json::json!({"schema": MATRIX_SCHEMA,
+            "cells": [{"family": "qwen4_moe", "checkpoint": "Qwen/Qwen4-35B-A3B-FP8",
+                "1rtx": {"status": "current", "report": local.dir},
+                "2rtx": {"status": "pending", "reason": "pending"}}],
+            "rtx_vs_spark": [{"family": "qwen4_moe", "checkpoint": "Qwen/Qwen4-35B-A3B-FP8",
+                "spark_ranks": 1,
+                "1rtx_spark": {"status": "current", "report": spark.dir}}]});
+        let html = results(&[local.clone(), spark.clone()], &Matrix::parse(&doc.to_string()).unwrap()).unwrap();
+        let (_, section) = html.split_once("### RTX vs Spark expert comparison").unwrap();
+        assert!(section.contains("qwen4-local/card.svg"), "{section}");
+        assert!(section.contains("qwen4-spark/card.svg"), "{section}");
+        assert!(section.contains("1× RTX vs 1× RTX + 1× Spark"), "{section}");
+        // Same report as 1rtx main is refused.
+        let mut same = doc.clone();
+        same["rtx_vs_spark"][0]["1rtx_spark"]["report"] = serde_json::json!(local.dir);
+        assert!(Matrix::parse(&same.to_string()).unwrap_err().to_string().contains("distinct from the 1rtx main card"));
+        // Zero sparks or duplicate entry is refused.
+        let mut zero = doc.clone();
+        zero["rtx_vs_spark"][0]["spark_ranks"] = 0.into();
+        assert!(Matrix::parse(&zero.to_string()).is_err());
+        let mut dup = doc.clone();
+        dup["rtx_vs_spark"].as_array_mut().unwrap().push(doc["rtx_vs_spark"][0].clone());
+        assert!(Matrix::parse(&dup.to_string()).is_err());
+        // Missing main row is refused.
+        let mut orphan = doc;
+        orphan["rtx_vs_spark"][0]["checkpoint"] = "Qwen/Other".into();
+        assert!(Matrix::parse(&orphan.to_string()).is_err());
+    }
+
+    #[test]
     fn current_exports_dry_render_matches_the_published_results() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let matrix = Matrix::load(&root.join(MATRIX_FILE)).unwrap();
@@ -1716,6 +1922,9 @@ mod tests {
             }
             for entry in &matrix.supplemental {
                 if let Some(dir) = &entry.cell.report { dirs.insert(dir.clone()); }
+            }
+            for entry in &matrix.rtx_vs_spark {
+                if let Some(dir) = &entry.spark.report { dirs.insert(dir.clone()); }
             }
             for entry in &matrix.retired { dirs.insert(entry.report.clone()); }
             for entry in &old.retired {
@@ -1760,6 +1969,10 @@ mod tests {
                 assert_eq!(row.label, source.checkpoint);
             }
         }
+        assert_eq!(family_title("lfm3"), "LFM3");
+        assert!(FAMILIES.contains(&"lfm3"));
+        assert!(root.join("docs/models/lfm3.md").is_file());
+        assert!(rendered.contains("<a href=\"docs/models/lfm3.md\"><b>LFM3</b></a><br><sub>LiquidAI/LFM3-1.7B-NVFP4</sub>"));
         assert_eq!(family_title("ergo"), "Ergo");
         assert!(FAMILIES.contains(&"ergo"));
         assert!(root.join("docs/models/ergo.md").is_file());
@@ -1776,6 +1989,7 @@ mod tests {
         assert_eq!(mc.matches("<img ").count(), measured.len());
         assert_eq!(mc.matches(">pending</td>").count(), pending);
         assert!(rest.contains("### Supplemental layouts"));
+        assert!(rest.contains("### RTX vs Spark expert comparison"));
         let index = std::fs::read_to_string(root.join("benchmarks/README.md")).unwrap();
         for dir in measured {
             assert!(root.join(dir).join("card.svg").is_file());
@@ -1844,7 +2058,13 @@ mod tests {
             !matches!(name.as_str(), "ml4-exl3-min" | "ml4-exl3-max")).collect();
         let current_pins = pins(&current.retired);
         let published_pins = pins(&matrix.retired);
-        assert_eq!(published_pins, current_pins);
+        for (name, report) in &current_pins { assert_eq!(published_pins.get(name), Some(report)); }
+        let v9_retirements = published_pins.keys().filter(|name| !current_pins.contains_key(*name))
+            .map(String::as_str).collect::<BTreeSet<_>>();
+        assert_eq!(v9_retirements, BTreeSet::from([
+            "kimi-k3-max", "glmf-mc-k8-compact-min", "glmf-mc-k8-compact-max",
+            "glmf-k325-mc-k8-compact-min", "glmf-k325-mc-k8-compact-max",
+        ]));
         for (name, report) in &old_pins { assert_eq!(published_pins.get(name), Some(report)); }
         let additions = published_pins.keys().filter(|name| !old_pins.contains_key(*name))
             .map(String::as_str).collect::<BTreeSet<_>>();
@@ -1860,7 +2080,10 @@ mod tests {
             "glm53f-exl3-min", "glm53f-exl3-max",
             // v7 retirements.
             "v41-flash-min", "v41-flash-max", "v4-flash-min", "glm53-exlr8-min", "glmf-exlr8-k4-max",
-            "inkling2-nvfp4-min", "inkling2-mxfp8-max", "qwen35-9b-bf16-min", "qwen38-27b-bf16-min", "qwen38-27b-fp8-min"]));
+            "inkling2-nvfp4-min", "inkling2-mxfp8-max", "qwen35-9b-bf16-min", "qwen38-27b-bf16-min", "qwen38-27b-fp8-min",
+            // v9 retirements.
+            "kimi-k3-max", "glmf-mc-k8-compact-min", "glmf-mc-k8-compact-max",
+            "glmf-k325-mc-k8-compact-min", "glmf-k325-mc-k8-compact-max"]));
     }
 
     /// Writes `benchmarks/current-matrix.json` from rows: the real file, re-parsed by the real loader.
