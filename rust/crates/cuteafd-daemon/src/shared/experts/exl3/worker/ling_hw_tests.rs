@@ -98,7 +98,7 @@ fn ling_exl3_bank_worker_real_layers_match_oracle_and_are_batch_invariant() -> R
             };
             let (output, invariance) = ling_hw::sweep(STRIPE, &mut run)?;
             let reference = format!("exl3/{layer}/w{}r{}", slice.width, slice.first / slice.width);
-            let numerics = ling_hw::metrics(&ling_hw::bf16_values(&output), &oracle.reference(&reference)?);
+            let numerics = ling_hw::metrics(&ling_hw::bf16_values(&output), &oracle.reference(&reference)?)?;
             records.push(serde_json::json!({"gate": "ling505-c3-exl3-banks", "layer": layer, "world": world,
                 "rank": rank, "class": binding.key.class().tag(), "slice": [slice.first, slice.width],
                 "bank": binding.bank_index, "oracle_tensor": reference, "kit": kit, "oracle": oracle.sha256,

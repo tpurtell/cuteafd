@@ -25,6 +25,17 @@ pub(crate) fn env_path(name: &str) -> Result<PathBuf> { env(name).map(PathBuf::f
 /// One tensor of the oracle file.
 pub(crate) struct Tensor { pub dtype: String, pub shape: Vec<usize>, pub bytes: Vec<u8> }
 
+impl Tensor {
+    /// The payload must hold exactly the shape's element count of `dtype`.
+    fn new(dtype: &str, shape: Vec<usize>, payload: &[u8]) -> Result<Self> {
+        let width = match dtype { "BF16" => 2, "F32" | "I32" => 4, "F64" => 8, other => anyhow::bail!("dtype {other}") };
+        let elements = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d)).context("shape overflow")?;
+        ensure!(Some(payload.len()) == elements.checked_mul(width),
+            "{dtype} {shape:?} needs {elements} elements, payload holds {} bytes", payload.len());
+        Ok(Self { dtype: dtype.to_owned(), shape, bytes: payload.to_vec() })
+    }
+}
+
 pub(crate) struct Oracle { tensors: BTreeMap<String, Tensor>, pub sha256: String }
 
 impl Oracle {
@@ -43,8 +54,10 @@ impl Oracle {
             let (start, stop) = (offsets[0].as_u64().context("offset")? as usize, offsets[1].as_u64().context("offset")? as usize);
             let shape = meta["shape"].as_array().context("oracle shape")?.iter()
                 .map(|d| d.as_u64().map(|d| d as usize).context("dim")).collect::<Result<Vec<_>>>()?;
-            tensors.insert(name, Tensor { dtype: meta["dtype"].as_str().context("dtype")?.to_owned(), shape,
-                bytes: bytes.get(base + start..base + stop).context("oracle tensor out of range")?.to_vec() });
+            let payload = bytes.get(base + start..base + stop).context("oracle tensor out of range")?;
+            let tensor = Tensor::new(meta["dtype"].as_str().context("dtype")?, shape, payload)
+                .with_context(|| format!("oracle tensor {name}"))?;
+            tensors.insert(name, tensor);
         }
         Ok(Self { tensors, sha256 })
     }
@@ -95,7 +108,9 @@ pub(crate) fn bf16_values(bytes: &[u8]) -> Vec<f64> {
 }
 
 /// Relative L2 and normalized L_inf (`||err||inf / ||ref||inf`) in F64, as the fork's `tensor_metrics`.
-pub(crate) fn metrics(actual: &[f64], reference: &[f64]) -> serde_json::Value {
+pub(crate) fn metrics(actual: &[f64], reference: &[f64]) -> Result<serde_json::Value> {
+    ensure!(!reference.is_empty() && actual.len() == reference.len(),
+        "metric length mismatch: {} owner values vs {} reference values", actual.len(), reference.len());
     let finite = actual.iter().chain(reference).all(|v| v.is_finite());
     let (mut err2, mut ref2, mut err_inf, mut ref_inf) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     for (a, r) in actual.iter().zip(reference) {
@@ -107,9 +122,9 @@ pub(crate) fn metrics(actual: &[f64], reference: &[f64]) -> serde_json::Value {
     }
     let rel_l2 = err2.sqrt() / ref2.sqrt();
     let linf_norm = err_inf / ref_inf;
-    serde_json::json!({"finite": finite, "rel_l2": rel_l2, "linf_norm": linf_norm, "max_abs": err_inf,
+    Ok(serde_json::json!({"finite": finite, "rel_l2": rel_l2, "linf_norm": linf_norm, "max_abs": err_inf,
         "ref_rms": (ref2 / reference.len() as f64).sqrt(),
-        "pass": finite && rel_l2 <= REL_L2_BAR && linf_norm <= LINF_BAR})
+        "pass": finite && rel_l2 <= REL_L2_BAR && linf_norm <= LINF_BAR}))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +235,10 @@ pub(crate) fn report(record: &serde_json::Value) -> Result<()> {
     if let Ok(path) = std::env::var("CUTEAFD_LING_REPORT") {
         use std::io::Write;
         let path = PathBuf::from(path);
-        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+        // A bare file name has an empty parent: the current directory.
+        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
         writeln!(std::fs::OpenOptions::new().create(true).append(true).open(&path)?, "{record}")?;
     }
     Ok(())
@@ -235,4 +253,46 @@ pub(crate) fn config(snapshot: &Path) -> Result<cuteafd_loader::families::ling3:
 /// Every routed layer except the gated ones (the other home of the recipe).
 pub(crate) fn other_layers(cfg: &cuteafd_loader::families::ling3::Ling3Config) -> Vec<usize> {
     cfg.routed_layers().into_iter().filter(|layer| !LAYERS.contains(layer)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_oracle(dir: &Path, dtype: &str, shape: &[usize], payload: &[u8]) -> Result<PathBuf> {
+        let header = serde_json::json!({"t": {"dtype": dtype, "shape": shape, "data_offsets": [0, payload.len()]}})
+            .to_string();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header.as_bytes());
+        bytes.extend(payload);
+        let path = dir.join("oracle.safetensors");
+        std::fs::write(&path, bytes)?;
+        Ok(path)
+    }
+
+    #[test]
+    fn oracle_refuses_a_payload_whose_length_is_not_the_shapes_element_count() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exact = Oracle::open(&write_oracle(dir.path(), "F64", &[2, 3], &[0; 48])?)?;
+        assert_eq!(exact.tensors["t"].bytes.len(), 48);
+        for (dtype, payload) in [("F64", 40), ("F64", 56), ("BF16", 10), ("I32", 20), ("F32", 28)] {
+            let error = Oracle::open(&write_oracle(dir.path(), dtype, &[2, 3], &vec![0; payload])?).err()
+                .with_context(|| format!("{dtype} with {payload} bytes was accepted"))?;
+            assert!(format!("{error:#}").contains("needs 6 elements"), "{error:#}");
+        }
+        assert!(format!("{:#}", Oracle::open(&write_oracle(dir.path(), "U8", &[6], &[0; 6])?).err()
+            .context("unknown dtype accepted")?).contains("dtype U8"));
+        Ok(())
+    }
+
+    #[test]
+    fn metrics_refuse_unequal_or_empty_inputs() -> Result<()> {
+        let reference = [1.0, -2.0, 0.5];
+        assert_eq!(metrics(&reference, &reference)?["pass"], true);
+        for actual in [&reference[..2], &[1.0, -2.0, 0.5, 9.0][..]] {
+            assert!(metrics(actual, &reference).unwrap_err().to_string().contains("metric length mismatch"));
+        }
+        assert!(metrics(&[], &[]).is_err());
+        Ok(())
+    }
 }

@@ -83,7 +83,7 @@ fn ling_fp8_whole_owner_real_layers_match_oracle_and_are_batch_invariant() -> Re
             };
             let (output, invariance) = ling_hw::sweep(ROWS, &mut run)?;
             let numerics = ling_hw::metrics(&ling_hw::bf16_values(&output),
-                &oracle.reference(&format!("fp8/{layer}/out"))?);
+                &oracle.reference(&format!("fp8/{layer}/out"))?)?;
             records.push(serde_json::json!({"gate": "ling505-c3-fp8-whole", "layer": layer,
                 "class": banks.layer(layer).context("bank")?.key.class().tag(), "bank": bank,
                 "kit": kit, "oracle": oracle.sha256, "device": id, "stripe": ROWS,
