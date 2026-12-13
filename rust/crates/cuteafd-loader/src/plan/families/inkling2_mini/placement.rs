@@ -116,7 +116,9 @@ pub(super) fn layout(
     });
 
     let decode_graph_buckets = crate::families::inkling2::buckets_resolved(true, opts.decode_graph_buckets,
-        opts.decode_graphs, opts.decode_rows, opts.inkling_kv, opts.inkling_swa_kv, 1, manifest.as_deref());
+        opts.decode_graphs, opts.decode_rows, opts.inkling_kv, opts.inkling_swa_kv,
+        || crate::families::inkling2_mini::live_twins::proof(manifest.as_deref(), opts.inkling_kv, opts.inkling_swa_kv,
+            opts.decode_rows as usize));
     let request = FactsRequest {
         vision: report.vision,
         vision_replicas: opts.vision_replicas,

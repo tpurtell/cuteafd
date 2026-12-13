@@ -417,15 +417,15 @@ impl SelectedWeights {
     }
 }
 
-/// Gather every admitted owner fact into the shared recipe.
-pub fn gather(request: &FactsRequest<'_>) -> Result<InklingInputs, Refused> {
-    let weights = SelectedWeights::new(request.checkpoint, request.cfg, request.coordinator.gpus(),
-        request.attention, request.drafter.is_some()).map_err(|error| refused(
+/// The launch's selected target and drafter arenas, or the planner's refusal.
+pub fn select_weights(checkpoint: &crate::plan::Checkpoint, cfg: &Inkling2Config, gpus: usize,
+    attention: crate::placement::AttentionPlacement, draft: bool) -> Result<SelectedWeights, Refused> {
+    SelectedWeights::new(checkpoint, cfg, gpus, attention, draft).map_err(|error| refused(
         format!("Inkling 2 target or drafter arena inventory refused: {error:#}"),
-        "Provide complete core headers for the selected view."))?;
-    gather_with_weights(request, weights)
+        "Provide complete core headers for the selected view."))
 }
 
+/// Gather every admitted owner fact into the shared recipe.
 pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights) -> Result<InklingInputs, Refused> {
     gather_target(request,weights,None)
 }

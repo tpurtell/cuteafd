@@ -15,8 +15,8 @@ pub(crate) struct ServeArgs {
     pub decode_graphs: bool,
     /// Zero-waste `*d_live_rows` decode graph buckets (#650): `on` binds the `*_live` twins
     /// and keys the monolithic decode/verify step on the shared ladder, failing closed when
-    /// it cannot (BMS KV, `DECODE_ROWS` above 64, missing twins); `auto` keeps exact-row
-    /// graphs until Inkling 2 Mini qualifies; `off` keeps exact-row graphs.
+    /// it cannot (BMS KV, `DECODE_ROWS` above 64, missing twins); `auto` does the same
+    /// but keeps exact-row graphs where `on` refuses; `off` keeps exact-row graphs.
     #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
     pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     #[command(flatten)]

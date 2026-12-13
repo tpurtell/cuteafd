@@ -134,7 +134,7 @@ def _worklist(scope, decode_rows=64):
 
 
 def _required():
-    """The family twins ``cuteafd-daemon`` ``inkling2_mini::live::required_programs`` names
+    """The family twins ``cuteafd-loader`` ``inkling2_mini::live_twins::section_programs`` names
     across every eligible launch (every non-BMS global and SWA record, ``DECODE_ROWS <= 64``)."""
     out = {f"inkling2_mini_{name}_live" for name in (
         "fast_norm_h2304_bf16", "residual_norm_q1_c5", "residual_norm_q3_c5", "residual_pair_norm_s1",

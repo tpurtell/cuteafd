@@ -1,9 +1,9 @@
 //! Inkling 2 `cuteafd plan --layout` over the shared contract planner.
 //! Facts come from the one gatherer serving startup also calls
-//! ([`crate::families::inkling2::admission::gather`]); the planned edge
+//! ([`crate::families::inkling2::admission::gather_with_weights`]); the planned edge
 //! differs only in its coordinator baseline. This module renders the solve.
 use super::{ExpertStorage, Model};
-use crate::families::inkling2::admission::{gather, Coordinator, FactsRequest};
+use crate::families::inkling2::admission::{gather_with_weights, select_weights, Coordinator, FactsRequest};
 use crate::placement::families::inkling2::LocalPackage;
 use crate::placement::planner::{Operation, PrefillShape};
 use crate::placement::{AttentionPlacement, Onboard, ResidentWeights};
@@ -93,8 +93,14 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         sms: opts.physical_sms.unwrap_or(crate::placement::ArchContext::for_device("sm_120",
             cards.last().map_or(96 << 30, |card| card.physical_bytes)).sms) as usize,
     });
+    let weights = match select_weights(input.checkpoint(), cfg, gpus, attention, drafter.is_some()) {
+        Ok(weights) => weights,
+        Err(refused) => { report.refuse_placement(refused.what, refused.how); return empty(notes); }
+    };
     let decode_graph_buckets = crate::families::inkling2::buckets_resolved(false, opts.decode_graph_buckets,
-        opts.decode_graphs, opts.decode_rows, opts.inkling_kv, opts.inkling_swa_kv, gpus, manifest.as_deref());
+        opts.decode_graphs, opts.decode_rows, opts.inkling_kv, opts.inkling_swa_kv,
+        || crate::families::inkling2::live_twins::proof(manifest.as_deref(), opts.inkling_kv, opts.inkling_swa_kv,
+            opts.decode_rows as usize, &weights.targets));
     let request = FactsRequest { target_pool_tokens: opts.target_pool_tokens, vision: report.vision, vision_replicas: opts.vision_replicas,
         media_cache_bytes: opts.media_cache_bytes, checkpoint: input.checkpoint(), catalog, cfg, kv_format: opts.inkling_kv, swa_format: opts.inkling_swa_kv, drafter, manifest_path: manifest_path.as_deref(),
         manifest, coordinator: Coordinator::Planned { cards: cards.clone() }, attention, spark_ranks: ranks,
@@ -103,7 +109,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         prefix_mark_budget: opts.mimo_prefix_mark_bytes,
         replies: opts.spark_reply_formats, head: opts.bf16_target_head, expert_usage: opts.expert_usage,
         resident_weight_limit: ResidentWeights(opts.weight_budget_bytes) };
-    let mut inputs = match gather(&request) {
+    let mut inputs = match gather_with_weights(&request, weights) {
         Ok(inputs) => inputs,
         Err(refused) => { report.refuse_placement(refused.what, refused.how); return empty(notes); }
     };

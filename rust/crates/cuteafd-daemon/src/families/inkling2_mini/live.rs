@@ -27,13 +27,13 @@
 //!   padded attention tiles never read their rows.
 //! - The drafter's mid-step entry taps (visits 5, 23, 41) narrow and copy on the native live
 //!   kernels inside the graph: the [`TAIL_CAPTURE_POLICY`] `LiveInsideGraph` exception.
-use crate::shared::decode_graph::{check_bucket_thresholds, effective_zero_waste_row_buckets,
-    resolve_decode_graph_buckets_with_preflight, BucketReason, BucketedTailCapturePolicy, DecodeGraphBuckets,
+use crate::shared::decode_graph::{check_bucket_thresholds, effective_zero_waste_row_buckets, publish_bucket_resolution,
+    resolve_bucket_resolution, BucketReason, BucketResolution, BucketedTailCapturePolicy, DecodeGraphBuckets,
     DecodeGraphState, LiveDecodeRequirements, LiveTailEvidence, ProjectionThreshold};
 use anyhow::Result;
 use cuteafd_core::GqaRowServingLayout as Kv;
-use cuteafd_ffi::{draft_projection::ProjectionOutput, inkling2::producers::Precision,
-    inkling2_mini::producers::Op, LiveDecodeAbiRequirements};
+use cuteafd_ffi::LiveDecodeAbiRequirements;
+use cuteafd_loader::families::inkling2_mini::live_twins::{self, LIVE_DECODE_ROWS};
 use std::collections::BTreeSet;
 
 /// Family name the shared resolver logs and errors with.
@@ -57,14 +57,6 @@ pub(crate) const TAP_SEGMENT: &str = "inkling2_mini drafter entry taps";
 pub(crate) const TAP_BITWISE_GATE: &str =
     "#650 Inkling 2 Mini bucketed spec == decode (dSpark taps inside the monolithic graph)";
 
-/// The export capacity of the decode programs the twins mirror.
-const LIVE_DECODE_ROWS: usize = 64;
-
-/// The BF16 projections the graph launches at bucket rows: `wo` and the router logits.
-/// The relative-bias `(64, 1024)` projection keeps its exact program ([`super::layers::begin_visit`]).
-pub(crate) const SECTION_PROJECTIONS: [(usize, usize, ProjectionOutput); 2] =
-    [(3072, 2304, ProjectionOutput::Bf16), (2304, 128, ProjectionOutput::F32)];
-
 /// The mode Mini resolves: `auto` on an unqualified family stays exact-row and probes nothing.
 pub(crate) fn effective_mode(requested: DecodeGraphBuckets) -> DecodeGraphBuckets {
     match requested {
@@ -73,21 +65,18 @@ pub(crate) fn effective_mode(requested: DecodeGraphBuckets) -> DecodeGraphBucket
     }
 }
 
-/// Everything the Mini bucket decision reads: whether graphs capture, why this launch
-/// cannot bucket, and the `*_live` programs and native live ABI the graph launches.
+/// Everything the Mini bucket decision reads. The package half (`missing`, `edges`) is the
+/// planner's own proof ([`live_twins::proof`]); startup adds the native live ABI, the routed
+/// expert packages' route edges and any twin that did not load ([`super::startup`]), all
+/// before admission.
 pub(crate) struct LiveFacts {
     pub graphs: DecodeGraphState,
     pub decode_rows: usize,
     pub ineligible: Vec<String>,
-    pub required: BTreeSet<String>,
-    pub abi: LiveDecodeAbiRequirements,
-}
-
-/// Whether the visit's attention input runs the fused `attn_prep` (local `bf16`, global
-/// `bf16` / `fp8`); the integer records run the unfused clip / FIR / norm / KV-writer chain.
-/// The same predicate as [`super::layers::begin_visit`]'s fused branch.
-pub(crate) fn fused_attention_input(local: bool, kv_format: Kv, swa_format: Kv) -> bool {
-    if local { swa_format == Kv::Bf16 } else { kv_format.legacy().is_some() }
+    /// `*_live` programs and native live ABI the graph needs and this build lacks.
+    pub missing: Vec<String>,
+    /// Route edges of the graph's exact programs the bucket ladder may never straddle.
+    pub edges: Vec<ProjectionThreshold>,
 }
 
 /// Why this launch cannot bucket: BMS pages stay exact-row and wide (`DECODE_ROWS > 64`)
@@ -110,157 +99,74 @@ pub(crate) fn ineligible(kv_format: Kv, swa_format: Kv, decode_rows: usize) -> V
     out
 }
 
-/// The producer ops the bucketed graph launches for these formats; every one has a `*_live` twin.
-pub(crate) fn section_ops(kv_format: Kv, swa_format: Kv) -> Vec<Op> {
-    let mut ops = vec![
-        Op::FastNorm,
-        Op::ResidualNorm { queries: 1 },
-        Op::ResidualNorm { queries: 3 },
-        Op::AttnCrossPairNorm { broadcast_dest: true },
-        Op::AttnCrossPairNorm { broadcast_dest: false },
-        Op::ResidualPairNorm,
-        Op::LoopBlendNormFast { slots: 1, broadcast_dest: false, broadcast_weight: false },
-        Op::LoopBlendNormFast { slots: 3, broadcast_dest: true, broadcast_weight: true },
-        Op::LoopBlendNormFast { slots: 3, broadcast_dest: false, broadcast_weight: false },
-        Op::ControllerDown,
-        Op::ControllerUp,
-        Op::AttnInProjLocal,
-        Op::AttnInProjGlobal,
-        Op::Gate { precision: Precision::Bf16 },
-        Op::Router,
-    ];
-    for replay in [true, false] {
-        for starts_block in [true, false] {
-            ops.push(Op::PostAttnConv { starts_block, replay });
-        }
-        ops.push(Op::PostMlpConvResidual { replay });
-    }
-    let mut unfused = false;
-    for local in [true, false] {
-        if fused_attention_input(local, kv_format, swa_format) {
-            for replay in [true, false] {
-                ops.push(Op::AttnPrep { local, fp8: !local && kv_format == Kv::Fp8, replay });
-            }
-            continue;
-        }
-        unfused = true;
-        ops.push(Op::Clip { relative: false, key: false, global: !local, precision: Precision::Bf16 });
-        ops.push(Op::Clip { relative: true, key: false, global: !local, precision: Precision::Bf16 });
-        let pack = Op::KvPack { precision: Precision::Bf16, format: if local { swa_format } else { kv_format } };
-        if !ops.contains(&pack) { ops.push(pack); }
-    }
-    if unfused {
-        ops.push(Op::Clip { relative: false, key: true, global: false, precision: Precision::Bf16 });
-        ops.push(Op::Norm { value: true, precision: Precision::Bf16 });
-    }
-    ops
-}
-
-/// The `(width, global)` FIR (strided and replay) the unfused integer-KV attention input
-/// launches: static `h1024` for local, dynamic `h1024` for global.
-pub(crate) fn section_convolutions(kv_format: Kv, swa_format: Kv) -> Vec<(usize, bool)> {
-    [true, false].into_iter().filter(|&local| !fused_attention_input(local, kv_format, swa_format))
-        .map(|local| (1024, !local)).collect()
-}
-
-/// Every family `*_live` twin the bucketed graph launches for these formats (`DECODE_ROWS <= 64`),
-/// plus the BF16 projection twins.
-pub(crate) fn required_programs(kv_format: Kv, swa_format: Kv) -> Result<BTreeSet<String>> {
-    let live = |name: String| cuteafd_ffi::live_program_name(&name);
-    let mut required = BTreeSet::new();
-    for op in section_ops(kv_format, swa_format) {
-        required.insert(live(op.name()?));
-    }
-    for (width, global) in section_convolutions(kv_format, swa_format) {
-        let kind = if global { "dynamic" } else { "static" };
-        required.insert(live(format!("inkling2_conv_{kind}_h{width}_f32_strided")));
-        required.insert(live(format!("inkling2_conv_{kind}_h{width}_f32_replay")));
-    }
-    required.insert(live(format!("inkling2_mini_local_attention_decode_{}_v2_m{LIVE_DECODE_ROWS}",
-        swa_format.program_tag())));
-    required.insert(live(format!("inkling2_mini_global_attention_decode_{}_v2_m{LIVE_DECODE_ROWS}",
-        kv_format.program_tag())));
-    required.insert(live("inkling2_mini_expert_input_quant".into()));
-    for (k, n, output) in SECTION_PROJECTIONS {
-        required.insert(live(output.program_name(k, n)));
-    }
-    Ok(required)
-}
-
 /// The native live ABI the graph calls: narrow (taps, K/V FIR input), BF16 + F32 widen and
 /// row copies (residual arena, loop boundaries, taps).
-pub(crate) fn abi() -> LiveDecodeAbiRequirements {
+fn abi() -> LiveDecodeAbiRequirements {
     LiveDecodeAbiRequirements { load_narrow_f32_bf16: true, bf16_f32_add: true, copy_rows: true, ..Default::default() }
 }
 
-/// This launch's startup [`LiveFacts`].
-pub(crate) fn facts(graphs: DecodeGraphState, kv_format: Kv, swa_format: Kv, decode_rows: usize) -> Result<LiveFacts> {
-    Ok(LiveFacts { graphs, decode_rows, ineligible: ineligible(kv_format, swa_format, decode_rows),
-        required: required_programs(kv_format, swa_format)?, abi: abi() })
+/// What of the native live ABI `library` lacks.
+pub(crate) fn missing_abi(library: &cuteafd_ffi::NativeLibrary) -> Vec<String> {
+    library.missing_live_decode_abi(abi()).into_iter().map(str::to_owned).collect()
 }
 
-/// What `facts` needs that the loaded build lacks: native live ABI symbols, and required
-/// programs that are missing or lack the trailing `live_rows_ptr` ABI.
-pub(crate) fn missing_live(facts: &LiveFacts, programs: &cuteafd_ffi::programs::Programs<'_>,
-    library: &cuteafd_ffi::NativeLibrary) -> Vec<String> {
-    let mut missing = library.missing_live_decode_abi(facts.abi).into_iter().map(str::to_owned).collect::<Vec<_>>();
-    for name in &facts.required {
-        match programs.spec_optional(name) {
-            Ok(Some(spec)) if spec.pointers.last().map(String::as_str) == Some(cuteafd_ffi::LIVE_ROWS_POINTER)
-                && spec.geometry["live_rows"].as_bool() == Some(true) => (),
-            Ok(Some(_)) => missing.push(format!("{name} has an incompatible live-row ABI")),
-            Ok(None) => missing.push(name.clone()),
-            Err(err) => missing.push(format!("{name}: {err:#}")),
-        }
+/// This launch's package [`LiveFacts`].
+pub(crate) fn facts(graphs: DecodeGraphState, manifest: &serde_json::Value, kv_format: Kv, swa_format: Kv,
+    decode_rows: usize) -> LiveFacts {
+    let ineligible = ineligible(kv_format, swa_format, decode_rows);
+    let proof = if ineligible.is_empty() {
+        live_twins::proof(Some(manifest), kv_format, swa_format, decode_rows)
+    } else {
+        Default::default()
+    };
+    LiveFacts { graphs, decode_rows, ineligible, missing: proof.missing,
+        edges: proof.edges.into_iter().map(|(name, skinny_rows)| ProjectionThreshold { name, skinny_rows }).collect() }
+}
+
+/// The one Mini bucket rule: `off` stays exact-row; `on` fails closed unless graphs capture,
+/// the launch is eligible, nothing is `missing` and the route `edges` sit on the ladder;
+/// `auto` ([`QUALIFIED`]) checks the same and falls back to exact rows instead of failing.
+/// Publishes nothing: startup reads it to pick the twins to bind.
+pub(crate) fn resolve(requested: DecodeGraphBuckets, facts: &LiveFacts) -> Result<BucketResolution> {
+    resolve_bucket_resolution(FAMILY, requested, facts.graphs, &effective_zero_waste_row_buckets(facts.decode_rows),
+        (effective_mode(requested) != requested).then_some(BucketReason::FamilyUnqualified),
+        || requirements(facts), |buckets| check_bucket_thresholds(buckets, &facts.edges))
+}
+
+fn requirements(facts: &LiveFacts) -> LiveDecodeRequirements {
+    if facts.ineligible.is_empty() {
+        LiveDecodeRequirements::checked(Vec::new(), facts.missing.clone())
+    } else {
+        LiveDecodeRequirements::checked(facts.ineligible.clone(), Vec::new())
     }
-    missing
 }
 
-/// The one Mini bucket decision: `off` stays exact-row without probing; `on` fails closed
-/// unless graphs capture, the launch is eligible, nothing is `missing` and the route
-/// thresholds (`edges`) sit on the ladder; `auto` ([`QUALIFIED`]) checks the same and
-/// falls back to exact rows instead of failing. With a drafter (`taps`) an active decision
-/// also validates the in-graph tap segment under [`TAIL_CAPTURE_POLICY`].
-pub(crate) fn decide(requested: DecodeGraphBuckets, facts: &LiveFacts, edges: &[ProjectionThreshold], taps: bool,
-    missing: impl FnOnce(&LiveFacts) -> Vec<String>) -> Result<bool> {
-    let mode = effective_mode(requested);
-    // The (ineligible, missing) lists the resolver checked, for the tap segment's evidence.
-    let checked = std::cell::RefCell::new(None);
-    let active = resolve_decode_graph_buckets_with_preflight(FAMILY, requested, facts.graphs,
-        &effective_zero_waste_row_buckets(facts.decode_rows),
-        (mode != requested).then_some(BucketReason::FamilyUnqualified),
-        || {
-            let lists = if facts.ineligible.is_empty() {
-                (Vec::new(), missing(facts))
-            } else {
-                (facts.ineligible.clone(), Vec::new())
-            };
-            *checked.borrow_mut() = Some(lists.clone());
-            LiveDecodeRequirements::checked(lists.0, lists.1)
-        },
-        |buckets| check_bucket_thresholds(buckets, edges))?;
+/// Publish the launch's one authoritative decision, [`resolve`]d after startup bound the
+/// twins (so `facts.missing` holds any that failed) and before admission fixes the graph
+/// reserve: an `auto` launch that could not bind is admitted, and charged, at exact rows.
+/// With a drafter (`taps`) an active decision also validates the in-graph tap segment under
+/// [`TAIL_CAPTURE_POLICY`].
+pub(crate) fn decide(requested: DecodeGraphBuckets, facts: &LiveFacts, taps: bool) -> Result<bool> {
+    let decision = resolve(requested, facts)?;
+    let active = decision.active();
     if active && taps {
-        let (ineligible, missing) = checked.into_inner()
-            .unwrap_or_else(|| (vec!["the tap requirements were never checked".into()], Vec::new()));
-        let requirements = LiveDecodeRequirements::checked(ineligible, missing);
         TAIL_CAPTURE_POLICY.validate(TAP_SEGMENT,
-            Some(&LiveTailEvidence { requirements: &requirements, bitwise_gate_ref: TAP_BITWISE_GATE }))?;
+            Some(&LiveTailEvidence { requirements: &requirements(facts), bitwise_gate_ref: TAP_BITWISE_GATE }))?;
     }
+    publish_bucket_resolution(decision);
     Ok(active)
 }
 
-/// Route edges the ladder may never straddle, fixed in the pinned kernels and absent from
-/// their export geometry: the controller-down split-K decode route (`decode_limit=16` in
-/// `inkling2_loop_controller.py`) and the fused attention-input projections' stock TMA tile
-/// (`STOCK_TILES` rows 16 in `inkling2_mini_projections.py`).
-pub(crate) fn static_edges() -> Vec<ProjectionThreshold> {
-    vec![ProjectionThreshold { name: "Inkling 2 Mini controller down decode route", skinny_rows: 16 },
-        ProjectionThreshold { name: "Inkling 2 Mini attention-input stock tile", skinny_rows: 16 }]
-}
-
-/// Row-tile edges below `max_rows` a program declares (`tiles_by_rows`).
-pub(crate) fn tile_edges(spec: &cuteafd_ffi::programs::ProgramSpec, max_rows: usize) -> Vec<usize> {
-    crate::families::inkling2::live::tile_edges(spec, max_rows)
+/// [`expert_edges`] of every loaded routed-expert package; the graph needs at least one.
+pub(crate) fn package_edges(modules: &[cuteafd_ffi::fp8_moe::Fp8MoeModule], decode_rows: usize)
+    -> Result<Vec<ProjectionThreshold>> {
+    anyhow::ensure!(!modules.is_empty(), "Inkling 2 Mini bucketed decode requires its routed expert packages");
+    let mut edges = Vec::new();
+    for module in modules {
+        edges.extend(expert_edges(&module.info().capacities, decode_rows,
+            |capacity, rows| module.arithmetic_route_for_capacity(capacity, rows))?);
+    }
+    Ok(edges)
 }
 
 /// Route edges of the routed-expert packages the graph launches at bucket rows: every
@@ -293,50 +199,92 @@ mod tests {
     use super::*;
     use crate::shared::decode_graph::{zero_waste_row_bucket, zero_waste_row_buckets};
     use cuteafd_loader::placement::graph_reserve::disabled;
+    use cuteafd_loader::serving_capacity::decode_graph_buckets::{twinned_manifest, without_program};
 
+    /// A package carrying every section program and its twin.
+    fn package() -> serde_json::Value {
+        twinned_manifest(live_twins::section_programs(Kv::I8, Kv::I8).unwrap())
+    }
     fn ready(graphs: DecodeGraphState) -> LiveFacts {
-        facts(graphs, Kv::Fp8, Kv::Bf16, 64).unwrap()
+        facts(graphs, &package(), Kv::I8, Kv::I8, 64)
     }
 
     /// The default `auto` (qualified) resolves like `on` but falls back to exact rows on
-    /// everything `on` refuses; `off` never probes.
+    /// everything `on` refuses.
     #[test]
     fn qualified_auto_buckets_and_falls_back_where_on_fails_closed() -> Result<()> {
         assert!(QUALIFIED);
         assert_eq!(DecodeGraphBuckets::default(), DecodeGraphBuckets::Auto);
         assert_eq!(effective_mode(DecodeGraphBuckets::Auto), DecodeGraphBuckets::Auto);
         assert_eq!(effective_mode(DecodeGraphBuckets::On), DecodeGraphBuckets::On);
-        let unprobed = |_: &LiveFacts| -> Vec<String> { panic!("this decision must not probe live programs") };
-        let nothing = |_: &LiveFacts| Vec::new();
-        let edges = static_edges();
         let zero = DecodeGraphState::effective(true, [disabled(0)]);
         assert_eq!(zero, DecodeGraphState::NoReserve);
         for graphs in [DecodeGraphState::Captured, zero, DecodeGraphState::Off] {
-            for taps in [false, true] {
-                assert!(!decide(DecodeGraphBuckets::Off, &ready(graphs), &edges, taps, unprobed)?);
-            }
+            assert!(!decide(DecodeGraphBuckets::Off, &ready(graphs), true)?);
         }
         for mode in [DecodeGraphBuckets::Auto, DecodeGraphBuckets::On] {
-            for taps in [false, true] {
-                assert!(decide(mode, &ready(DecodeGraphState::Captured), &edges, taps, nothing)?);
-            }
+            assert!(decide(mode, &ready(DecodeGraphState::Captured), true)?);
         }
-        let error = decide(DecodeGraphBuckets::On, &ready(zero), &edges, true, nothing).unwrap_err().to_string();
-        assert!(error.contains("GPU_GRAPH_RESERVE") && error.contains(FAMILY), "{error}");
-        assert!(!decide(DecodeGraphBuckets::Auto, &ready(zero), &edges, true, nothing)?);
-        let error = decide(DecodeGraphBuckets::On, &ready(DecodeGraphState::Off), &edges, true, nothing).unwrap_err().to_string();
-        assert!(error.contains("--decode-graphs true"), "{error}");
-        assert!(!decide(DecodeGraphBuckets::Auto, &ready(DecodeGraphState::Off), &edges, true, nothing)?);
-        let missing = |_: &LiveFacts| vec!["inkling2_mini_router_e128_k8_live".to_string()];
-        let error = decide(DecodeGraphBuckets::On, &ready(DecodeGraphState::Captured), &edges, true, missing)
-            .unwrap_err().to_string();
-        assert!(error.contains("inkling2_mini_router_e128_k8_live"), "{error}");
-        assert!(!decide(DecodeGraphBuckets::Auto, &ready(DecodeGraphState::Captured), &edges, true, missing)?);
-        let straddled = [ProjectionThreshold { name: "Inkling 2 Mini test tile", skinny_rows: 20 }];
-        let error = decide(DecodeGraphBuckets::On, &ready(DecodeGraphState::Captured), &straddled, false, nothing)
-            .unwrap_err().to_string();
-        assert!(error.contains("Inkling 2 Mini test tile"), "{error}");
-        assert!(!decide(DecodeGraphBuckets::Auto, &ready(DecodeGraphState::Captured), &straddled, false, nothing)?);
+        let mut missing = ready(DecodeGraphState::Captured);
+        missing.missing.push("inkling2_mini_router_e128_k8_live (load failed)".into());
+        let mut straddled = ready(DecodeGraphState::Captured);
+        straddled.edges.push(ProjectionThreshold { name: "Inkling 2 Mini test tile", skinny_rows: 20 });
+        for (facts, reason) in [(ready(zero), "GPU_GRAPH_RESERVE"), (ready(DecodeGraphState::Off), "--decode-graphs true"),
+            (missing, "inkling2_mini_router_e128_k8_live (load failed)"), (straddled, "Inkling 2 Mini test tile")] {
+            let error = decide(DecodeGraphBuckets::On, &facts, true).unwrap_err().to_string();
+            assert!(error.contains(reason) && error.contains(FAMILY), "{error}");
+            assert!(!decide(DecodeGraphBuckets::Auto, &facts, true)?);
+        }
+        Ok(())
+    }
+
+    /// The planner and startup read one proof, so they charge the bucketed graph census for
+    /// the same packages: every twin installed, and not with any one of them absent.
+    #[test]
+    fn planner_and_startup_agree_on_every_partial_package() -> Result<()> {
+        use cuteafd_loader::serving_capacity::decode_graph_buckets::BucketsMode;
+        let planned = |manifest: &serde_json::Value| cuteafd_loader::families::inkling2::buckets_resolved(
+            true, BucketsMode::Auto, true, 64, Kv::I8, Kv::I8,
+            || live_twins::proof(Some(manifest), Kv::I8, Kv::I8, 64));
+        let full = package();
+        let programs = live_twins::section_programs(Kv::I8, Kv::I8)?;
+        let complete = facts(DecodeGraphState::Captured, &full, Kv::I8, Kv::I8, 64);
+        assert!(planned(&full) && decide(DecodeGraphBuckets::Auto, &complete, true)?);
+        for name in &programs {
+            let twin = cuteafd_ffi::live_program_name(name);
+            let partial = without_program(&full, &twin);
+            let facts = facts(DecodeGraphState::Captured, &partial, Kv::I8, Kv::I8, 64);
+            assert!(!planned(&partial) && !decide(DecodeGraphBuckets::Auto, &facts, true)?, "{twin}");
+            let error = decide(DecodeGraphBuckets::On, &facts, true).unwrap_err().to_string();
+            assert!(error.contains(&twin), "{error}");
+        }
+        Ok(())
+    }
+
+    /// A twin that resolves but does not bind (its module fails to load), or a routed-expert
+    /// package off the ladder, settles before admission: `auto` is admitted and charged at
+    /// exact rows, `on` refuses to start. Nothing is left to bind once the reserve is charged.
+    #[test]
+    fn bind_failures_fall_back_before_admission() -> Result<()> {
+        for taps in [false, true] {
+            let mut facts = ready(DecodeGraphState::Captured);
+            for mode in [DecodeGraphBuckets::Auto, DecodeGraphBuckets::On] { assert!(resolve(mode, &facts)?.active()); }
+            facts.edges.extend(expert_edges(&[1, 24, 80], 64, |_, _| Ok(None))?);
+            assert!(!decide(DecodeGraphBuckets::Auto, &facts, taps)?);
+            assert!(decide(DecodeGraphBuckets::On, &facts, taps).is_err());
+            facts.missing.push("inkling2_mini_gate_h3072_bf16_live (load failed)".into());
+            assert!(!decide(DecodeGraphBuckets::Auto, &facts, taps)?);
+            assert!(decide(DecodeGraphBuckets::On, &facts, taps).unwrap_err().to_string().contains("gate_h3072_bf16_live"));
+        }
+        assert!(package_edges(&[], 64).is_err(), "a bucketed graph needs its routed expert packages");
+
+        let startup = include_str!("startup.rs").split("#[cfg(test)]").next().unwrap();
+        let at = |text: &str| { assert_eq!(startup.matches(text).count(), 1, "{text}"); startup.find(text).unwrap() };
+        assert!(at("live::resolve(options.decode_graph_buckets") < at("live_facts.missing.extend(bound.bind_live(programs))"));
+        assert!(at("live_facts.missing.extend(bound.bind_live(programs))") < at("live::package_edges(&module_pins"));
+        assert!(at("live::package_edges(&module_pins") < at("live::decide(options.decode_graph_buckets"));
+        assert!(at("live::decide(options.decode_graph_buckets") < at("let request = FactsRequest {"));
+        assert!(!include_str!("engine.rs").contains("bind_live"));
         Ok(())
     }
 
@@ -374,76 +322,19 @@ mod tests {
     /// including the `i8` / `i8` launcher defaults, is eligible.
     #[test]
     fn ineligible_launches_name_their_reason_and_never_probe() -> Result<()> {
-        let unprobed = |_: &LiveFacts| -> Vec<String> { panic!("ineligible launch probed") };
         for (kv, swa, rows, reason) in [(Kv::I4m, Kv::I8, 64, "BMS"), (Kv::I8I4m, Kv::Bf16, 64, "BMS"),
             (Kv::I8, Kv::I8, 128, "DECODE_ROWS=128"), (Kv::Bf16, Kv::Bf16, 65, "DECODE_ROWS=65")] {
-            let facts = facts(DecodeGraphState::Captured, kv, swa, rows)?;
+            let facts = facts(DecodeGraphState::Captured, &package(), kv, swa, rows);
             assert!(facts.ineligible.iter().any(|r| r.contains(reason)), "{:?}", facts.ineligible);
-            let error = decide(DecodeGraphBuckets::On, &facts, &static_edges(), true, unprobed).unwrap_err().to_string();
+            let error = decide(DecodeGraphBuckets::On, &facts, true).unwrap_err().to_string();
             assert!(error.contains(reason), "{error}");
-            assert!(!decide(DecodeGraphBuckets::Auto, &facts, &static_edges(), true, unprobed)?);
+            assert!(!decide(DecodeGraphBuckets::Auto, &facts, true)?);
         }
         for kv in [Kv::Bf16, Kv::Fp8, Kv::I8, Kv::I8I4, Kv::I4] {
             for swa in [Kv::Bf16, Kv::I8] {
                 assert!(ineligible(kv, swa, 64).is_empty() && ineligible(kv, swa, 17).is_empty(), "{kv:?}/{swa:?}");
             }
         }
-        Ok(())
-    }
-
-    /// The twins name the exact programs `MiniKernels` binds: the fused glue on every launch,
-    /// `attn_prep` for the fused records and the BF16 clip / norm / KV writer / `h1024` FIR
-    /// chain for the integer ones, both decode attentions at `m64`, the quantizer and the
-    /// two BF16 projections (never the relative-bias projection).
-    #[test]
-    fn required_twins_follow_formats() -> Result<()> {
-        let always = ["inkling2_mini_fast_norm_h2304_bf16_live", "inkling2_mini_residual_norm_q1_c5_live",
-            "inkling2_mini_residual_norm_q3_c5_live", "inkling2_mini_attn_cross_pair_norm_live",
-            "inkling2_mini_attn_cross_pair_norm_bcast_live", "inkling2_mini_residual_pair_norm_s1_live",
-            "inkling2_mini_loop_blend_norm_fast_s1_live", "inkling2_mini_loop_blend_norm_fast_s3_live",
-            "inkling2_mini_loop_blend_norm_fast_s3_bcast_live", "inkling2_mini_controller_down_live",
-            "inkling2_mini_controller_up_live", "inkling2_mini_attn_in_proj_local_live",
-            "inkling2_mini_attn_in_proj_global_live", "inkling2_mini_gate_h3072_bf16_live",
-            "inkling2_mini_router_e128_k8_live", "inkling2_mini_post_attn_conv_start_replay_live",
-            "inkling2_mini_post_attn_conv_cont_strided_live", "inkling2_mini_post_mlp_conv_residual_replay_live",
-            "inkling2_mini_post_mlp_conv_residual_strided_live", "inkling2_mini_expert_input_quant_live",
-            "draft_bf16_k3072_n2304_live", "draft_bf16_k2304_n128_f32_live"];
-        // Fused records: `attn_prep` packs, so no clip, value norm, KV writer or FIR twin.
-        let fused = required_programs(Kv::Fp8, Kv::Bf16)?;
-        for name in always.iter().copied().chain(["inkling2_mini_attn_prep_local_bf16_replay_live",
-            "inkling2_mini_attn_prep_local_bf16_strided_live", "inkling2_mini_attn_prep_global_fp8_replay_live",
-            "inkling2_mini_attn_prep_global_fp8_strided_live", "inkling2_mini_local_attention_decode_bf16_v2_m64_live",
-            "inkling2_mini_global_attention_decode_fp8_v2_m64_live"]) {
-            assert!(fused.contains(name), "{name} not in {fused:?}");
-        }
-        assert!(!fused.iter().any(|name| name.contains("clip") || name.contains("kv_pack") || name.contains("inkling2_conv_")
-            || name.contains("norm_v") || name.contains("k64_n1024") || name.contains("m128") || name.contains("fast_router")));
-        assert_eq!(required_programs(Kv::Bf16, Kv::Bf16)?.iter().filter(|n| n.contains("attn_prep_global_bf16")).count(), 2);
-        // The launcher defaults (`GQA_KV_CACHE=i8`, `SWA_KV_CACHE=i8`): no `attn_prep`.
-        let default = required_programs(Kv::I8, Kv::I8)?;
-        for name in always.iter().copied().chain(["inkling2_mini_clip_local_q_bf16_live",
-            "inkling2_mini_clip_local_r_bf16_live", "inkling2_mini_clip_global_q_bf16_live",
-            "inkling2_mini_clip_global_r_bf16_live", "inkling2_mini_clip_local_k_bf16_live",
-            "inkling2_mini_norm_v_h8_d128_bf16_live", "inkling2_mini_kv_pack_i8_bf16_v2_live",
-            "inkling2_conv_static_h1024_f32_strided_live", "inkling2_conv_static_h1024_f32_replay_live",
-            "inkling2_conv_dynamic_h1024_f32_strided_live", "inkling2_conv_dynamic_h1024_f32_replay_live",
-            "inkling2_mini_local_attention_decode_i8_v2_m64_live", "inkling2_mini_global_attention_decode_i8_v2_m64_live"]) {
-            assert!(default.contains(name), "{name} not in {default:?}");
-        }
-        assert!(!default.iter().any(|name| name.contains("attn_prep") || name.contains("h2304_f32")));
-        assert_eq!(default.iter().filter(|name| name.contains("kv_pack")).count(), 1, "one shared i8 writer");
-        // Mixed: a fused local ring with an integer global record, and the reverse.
-        let mixed = required_programs(Kv::I8I4, Kv::Bf16)?;
-        assert!(mixed.contains("inkling2_mini_attn_prep_local_bf16_strided_live")
-            && mixed.contains("inkling2_mini_kv_pack_i8_i4_bf16_v2_live")
-            && mixed.contains("inkling2_conv_dynamic_h1024_f32_replay_live")
-            && !mixed.iter().any(|name| name.contains("conv_static") || name.contains("clip_local_q")));
-        let reverse = required_programs(Kv::Fp8, Kv::I8)?;
-        assert!(reverse.contains("inkling2_mini_attn_prep_global_fp8_replay_live")
-            && reverse.contains("inkling2_mini_kv_pack_i8_bf16_v2_live")
-            && reverse.contains("inkling2_conv_static_h1024_f32_strided_live")
-            && !reverse.iter().any(|name| name.contains("conv_dynamic") || name.contains("clip_global")));
-        assert_eq!(required_programs(Kv::I4, Kv::I8)?.iter().filter(|name| name.contains("kv_pack")).count(), 2);
         Ok(())
     }
 
@@ -455,7 +346,7 @@ mod tests {
         for (local, kv, swa, fused) in [(true, Kv::I8, Kv::Bf16, true), (true, Kv::Bf16, Kv::I8, false),
             (false, Kv::Fp8, Kv::I8, true), (false, Kv::Bf16, Kv::I8, true), (false, Kv::I8, Kv::Bf16, false),
             (false, Kv::I8I4, Kv::Bf16, false), (false, Kv::I4, Kv::Bf16, false)] {
-            assert_eq!(fused_attention_input(local, kv, swa), fused, "{local} {kv:?} {swa:?}");
+            assert_eq!(live_twins::fused_attention_input(local, kv, swa), fused, "{local} {kv:?} {swa:?}");
         }
     }
 
@@ -498,7 +389,7 @@ mod tests {
         assert_eq!(effective_zero_waste_row_buckets(64), zero_waste_row_buckets(64));
         for rows in [1, 17, 40, 64] {
             let ladder = effective_zero_waste_row_buckets(rows);
-            check_bucket_thresholds(&ladder, &static_edges()).unwrap();
+            check_bucket_thresholds(&ladder, &ready(DecodeGraphState::Captured).edges).unwrap();
             for live in 1..=rows {
                 assert!(ladder.contains(&zero_waste_row_bucket(live, rows)));
             }

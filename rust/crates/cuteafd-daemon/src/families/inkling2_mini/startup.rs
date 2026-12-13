@@ -39,7 +39,8 @@ pub(crate) struct Options<'a> {
     pub decode_graphs: bool,
     /// `--decode-graph-buckets` (#650): `on` binds the `*_live` twins before any module
     /// loads and keys the monolithic decode step on zero-waste buckets, failing closed when
-    /// it cannot; `auto` stays exact-row until Mini qualifies ([`super::live::QUALIFIED`]).
+    /// it cannot; a qualified `auto` ([`super::live::QUALIFIED`]) does the same but keeps
+    /// exact rows instead.
     pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
 }
 
@@ -122,20 +123,19 @@ pub(crate) fn prepare<'a>(
     let selected_weights = SelectedWeights::new(checkpoint, cfg, options.drafter.is_some())?;
     let recurrent = selected_weights.drafter.as_ref().zip(options.drafter).map(|((cfg, _, _), format)|
         (format, cfg.transformer.kv_heads));
-    // #650: decide before any module loads, so the twins a bucketed launch binds are part of
-    // the sampled pre-weight code. Off probes nothing; on fails closed and auto falls back to exact rows.
+    // #650: resolve before any module loads, so the twins a bucketed launch binds are part of
+    // the sampled pre-weight code; `decide` publishes the decision once they bound.
     let taps = options.drafter.is_some() || options.dflash.is_some();
-    let bucketed = {
-        use crate::shared::decode_graph::DecodeGraphState;
+    let mut live_facts = {
         use cuteafd_loader::serving_capacity::inkling2_mini_graphs;
         let keys = inkling2_mini_graphs::KeySpace::for_config(options.sequences, options.decode_rows as usize, taps);
         // Graph state only reads whether a reserve is charged; the exact-row census decides it.
         let policy = inkling2_mini_graphs::policy(0, keys, options.decode_graphs)?;
-        let facts = super::live::facts(DecodeGraphState::effective(options.decode_graphs, [policy]),
-            options.kv_format, options.swa_format, options.decode_rows as usize)?;
-        super::live::decide(options.decode_graph_buckets, &facts, &super::live::static_edges(), taps,
-            |facts| super::live::missing_live(facts, programs, library))?
+        super::live::facts(crate::shared::decode_graph::DecodeGraphState::effective(options.decode_graphs, [policy]),
+            &manifest, options.kv_format, options.swa_format, options.decode_rows as usize)
     };
+    live_facts.missing.extend(super::live::missing_abi(library));
+    let bind_live = super::live::resolve(options.decode_graph_buckets, &live_facts)?.active();
     let mut kernels = None;
     let mut module_pins = Vec::new();
     let load_128 = cuteafd_loader::families::inkling2_mini::execution::replay_capacity(options.decode_rows as usize) == 128;
@@ -150,7 +150,7 @@ pub(crate) fn prepare<'a>(
             ensure!(loaded==names.len(),"Mini BMS selected code not fully loaded before sample");
         } else {
             let mut bound = MiniKernels::bind_formats(programs, options.kv_format, options.swa_format, options.decode_rows as usize)?;
-            if bucketed { bound.bind_live(programs)?; }
+            if bind_live { live_facts.missing.extend(bound.bind_live(programs)); }
             kernels = Some(bound);
         }
         if options.drafter.is_some() || options.dflash.is_some() {
@@ -172,6 +172,14 @@ pub(crate) fn prepare<'a>(
         Ok(())
     })?;
     let kernels = kernels.context("Mini kernels not initialized")?;
+    if bind_live {
+        match super::live::package_edges(&module_pins, options.decode_rows as usize) {
+            Ok(edges) => live_facts.edges.extend(edges),
+            Err(error) => live_facts.missing.push(format!("{error:#}")),
+        }
+    }
+    // Settled before admission fixes the graph reserve: `auto` falls back here, `on` refuses.
+    let bucketed = super::live::decide(options.decode_graph_buckets, &live_facts, taps)?;
     let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
     let sample = &runtime.gpus[0];
     let host = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
@@ -486,10 +494,7 @@ pub(crate) fn whole<'a>(
         "Mini graph cache disagrees with admission"
     );
     execution.graphs = super::graphs::DecodeGraphs::new(&execution.requests.decode.stream, graph_policy)?;
-    if bucketed {
-        execution.bind_buckets(programs, &module_pins, decode_graphs, graph_policy,
-            inputs.drafter.is_some() || inputs.dflash.is_some())?;
-    }
+    if bucketed { execution.bucket_graphs()?; }
     drop(module_pins);
     let bind_secs = t_bind.elapsed().as_secs_f64();
     phase.log("inkling2_mini request owners and graph attachment");

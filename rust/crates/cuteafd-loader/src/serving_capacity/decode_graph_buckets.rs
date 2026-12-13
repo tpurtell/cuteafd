@@ -58,6 +58,103 @@ pub fn zero_waste_row_bucket(rows: usize, max_rows: usize) -> usize {
     candidate.min(max_rows)
 }
 
+/// The first `(below, bucket)` step of `buckets` that moves rows across `edge`, the last row
+/// count of an arithmetic route: rows `below + 1..=edge` would pad past it to `bucket`.
+pub fn straddled(buckets: &[usize], edge: usize) -> Option<(usize, usize)> {
+    let mut below = 0;
+    buckets.iter().copied().find_map(|bucket| {
+        let step = (below, bucket);
+        below = bucket;
+        (step.0 < edge && edge < bucket).then_some(step)
+    })
+}
+
+/// What an installed package lacks for one bucketed launch, proven from `PROGRAMS.json`
+/// before any native library loads. The planner and the engine's startup decision read the
+/// same proof, so they charge the bucketed graph census for the same launches; the engine
+/// additionally needs the native live ABI and a successful load of every twin.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveProof {
+    /// Absent or incompatible `*_live` twins, each with its reason.
+    pub missing: Vec<String>,
+    /// Named row edges where an exact program a section launches switches route.
+    pub edges: Vec<(&'static str, usize)>,
+}
+
+impl LiveProof {
+    /// Whether every twin is installed and no bucket for `decode_rows` straddles an edge.
+    pub fn holds(&self, decode_rows: usize) -> bool {
+        let ladder = effective_zero_waste_row_buckets(decode_rows);
+        self.missing.is_empty() && self.edges.iter().all(|&(_, edge)| straddled(&ladder, edge).is_none())
+    }
+}
+
+/// The programs of one `PROGRAMS.json`, by name, for proving `*_live` twins.
+pub struct PackagedTwins<'a>(std::collections::BTreeMap<&'a str, &'a serde_json::Value>);
+
+impl<'a> PackagedTwins<'a> {
+    /// Every entry is named and listed once: a duplicate could hide the entry checked.
+    pub fn new(manifest: &'a serde_json::Value) -> Result<Self, String> {
+        let mut by_name = std::collections::BTreeMap::new();
+        for entry in manifest["programs"].as_array().ok_or("PROGRAMS.json has no programs")? {
+            let name = entry["name"].as_str().ok_or("PROGRAMS.json entry without a name")?;
+            if by_name.insert(name, entry).is_some() {
+                return Err(format!("PROGRAMS.json lists {name} twice"));
+            }
+        }
+        Ok(Self(by_name))
+    }
+
+    pub fn contains(&self, name: &str) -> bool { self.0.contains_key(name) }
+
+    pub fn spec(&self, name: &str) -> Result<cuteafd_ffi::programs::ProgramSpec, String> {
+        let entry = self.0.get(name).ok_or_else(|| format!("{name} missing"))?;
+        crate::placement::inventory::ProgramEntry::from_manifest(entry).map(|entry| entry.spec)
+            .map_err(|error| format!("{name}: {error:#}"))
+    }
+
+    /// Proves the `*_live` twin of exact program `exact`: installed, marked
+    /// `params.live_rows = true`, and the exact ABI plus the trailing live-rows pointer.
+    pub fn check(&self, exact: &str) -> Result<(), String> {
+        let name = cuteafd_ffi::live_program_name(exact);
+        let twin = self.0.get(name.as_str()).ok_or_else(|| format!("{name} missing"))?;
+        if twin["params"]["live_rows"].as_bool() != Some(true) {
+            return Err(format!("{name} is not marked params.live_rows"));
+        }
+        cuteafd_ffi::validate_live_twin(&self.spec(exact)?, &self.spec(&name)?, &[])
+            .map_err(|error| format!("{name}: {error:#}"))
+    }
+}
+
+/// A `PROGRAMS.json` listing each of `programs` and its `*_live` twin, for proof tests.
+#[cfg(any(test, feature = "test-support"))]
+pub fn twinned_manifest(programs: impl IntoIterator<Item = String>) -> serde_json::Value {
+    use serde_json::json;
+    let entries = programs.into_iter().flat_map(|name| {
+        let geometry = json!({"tiles_by_rows": [[16, 1, 4], [32, 2, 2], [64, 2, 2], [4096, 4, 4]], "small_row_max": 16});
+        let exact = json!({"name": name, "params": {}, "pointers": [{"name": "x"}], "scalars": [{"type": "int32"}],
+            "scratch_bytes_at_capacity": {}, "capacity_rows": 4096, "geometry": geometry});
+        let mut live = exact.clone();
+        live["name"] = json!(cuteafd_ffi::live_program_name(&name));
+        live["params"]["live_rows"] = json!(true);
+        live["geometry"]["live_rows"] = json!(true);
+        live["pointers"].as_array_mut().unwrap().push(json!({"name": cuteafd_ffi::LIVE_ROWS_POINTER}));
+        [exact, live]
+    }).collect::<Vec<_>>();
+    json!({"programs": entries})
+}
+
+/// `manifest` with program `name` left out.
+#[cfg(any(test, feature = "test-support"))]
+pub fn without_program(manifest: &serde_json::Value, name: &str) -> serde_json::Value {
+    let mut manifest = manifest.clone();
+    let programs = manifest["programs"].as_array_mut().unwrap();
+    let before = programs.len();
+    programs.retain(|entry| entry["name"].as_str() != Some(name));
+    assert_eq!(programs.len() + 1, before, "{name} is not listed once");
+    manifest
+}
+
 /// The requested `DECODE_GRAPH_BUCKETS` (`--decode-graph-buckets`) mode as
 /// placement sees it, before any native library loads. The daemon's CLI enum
 /// converts into it; each family's planner resolves it with the engine's rules.

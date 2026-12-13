@@ -18,7 +18,7 @@ use cuteafd_ffi::{
     programs::Programs,
     CuteafdDeviceBuffer as Buffer,
 };
-use cuteafd_loader::families::inkling2_mini::{execution::{residual_site, DECODE_TILE_ROWS, PREFILL_TILE_ROWS}, Inkling2MiniConfig, LoopVisit};
+use cuteafd_loader::families::inkling2_mini::{execution::{residual_site, DECODE_TILE_ROWS, PREFILL_TILE_ROWS}, live_twins, Inkling2MiniConfig, LoopVisit};
 use cuteafd_core::GqaRowServingLayout;
 use std::collections::BTreeMap;
 
@@ -601,19 +601,23 @@ impl<'a> MiniKernels<'a> {
     }
 
     /// Bind every family `*_live` twin a bucketed step launches for the bound formats
-    /// ([`super::live::section_ops`]): producers, the integer-KV FIR, both decode attentions,
+    /// ([`live_twins::section_ops`]): producers, the integer-KV FIR, both decode attentions,
     /// the expert-input quantizer and the BF16 projections' twins (never the relative-bias
-    /// projection's). Fails closed naming every missing or malformed twin.
-    pub(crate) fn bind_live(&mut self, programs: &'a Programs<'a>) -> Result<()> {
+    /// projection's). Returns every missing, malformed or unloadable twin; the exact programs
+    /// stay bound either way.
+    pub(crate) fn bind_live(&mut self, programs: &'a Programs<'a>) -> Vec<String> {
         let mut issues = Vec::new();
-        for op in super::live::section_ops(self.kv_format, self.swa_format) {
-            let name = op.name()?;
+        for op in live_twins::section_ops(self.kv_format, self.swa_format) {
+            let name = match op.name() {
+                Ok(name) => name,
+                Err(error) => { issues.push(format!("{error:#}")); continue; }
+            };
             match self.producers.get_mut(&name) {
                 Some(producer) => if let Err(error) = producer.bind_live(programs) { issues.push(format!("{error:#}")); },
                 None => issues.push(format!("{name} is not bound")),
             }
         }
-        for (width, global) in super::live::section_convolutions(self.kv_format, self.swa_format) {
+        for (width, global) in live_twins::section_convolutions(self.kv_format, self.swa_format) {
             for result in [self.strided.get_mut(&(width, global)).map(|p| p.bind_live(programs)),
                 self.replay.get_mut(&(width, global)).map(|p| p.bind_live(programs))] {
                 match result {
@@ -639,34 +643,7 @@ impl<'a> MiniKernels<'a> {
         let relative = cuteafd_ffi::live_program_name(&ProjectionOutput::Bf16.program_name(64, 1024));
         issues.extend(self.projections_bf16.bind_live(programs).into_iter().filter(|issue| !issue.starts_with(&relative)));
         issues.extend(self.projections_f32.bind_live(programs));
-        ensure!(issues.is_empty(), "Inkling 2 Mini bucketed decode lacks zero-waste programs: {}", issues.join(", "));
-        Ok(())
-    }
-
-    /// Row-count route edges a bucket may never straddle: the BF16 projections' and the
-    /// controller up's row tiles, the fused attention-input projections' small-row kernel
-    /// limit, and the fixed controller-down and attention-input stock tile limits
-    /// ([`super::live::static_edges`]). The relative-bias projection runs its exact program
-    /// at `rows * heads` and is exempt (ordered-K16 keeps every row's bits on every tile).
-    pub(crate) fn route_edges(&self, programs: &Programs<'a>, max_rows: usize)
-        -> Result<Vec<crate::shared::decode_graph::ProjectionThreshold>> {
-        use crate::shared::decode_graph::ProjectionThreshold;
-        let mut edges = super::live::static_edges();
-        for (k, n, output) in super::live::SECTION_PROJECTIONS {
-            let spec = programs.spec(&output.program_name(k, n))?;
-            edges.extend(super::live::tile_edges(spec, max_rows).into_iter()
-                .map(|skinny_rows| ProjectionThreshold { name: "Inkling 2 Mini BF16 projection tile", skinny_rows }));
-        }
-        let up = programs.spec(&Op::ControllerUp.name()?)?;
-        edges.extend(super::live::tile_edges(up, max_rows).into_iter()
-            .map(|skinny_rows| ProjectionThreshold { name: "Inkling 2 Mini controller up tile", skinny_rows }));
-        for op in [Op::AttnInProjLocal, Op::AttnInProjGlobal] {
-            let spec = programs.spec(&op.name()?)?;
-            let small = spec.geometry["small_row_max"].as_u64().and_then(|rows| usize::try_from(rows).ok())
-                .context("Inkling 2 Mini attention-input projection lacks small_row_max")?;
-            edges.push(ProjectionThreshold { name: "Inkling 2 Mini attention-input small-row kernel", skinny_rows: small });
-        }
-        Ok(edges)
+        issues
     }
 }
 

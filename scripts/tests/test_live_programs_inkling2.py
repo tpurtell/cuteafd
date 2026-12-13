@@ -127,7 +127,7 @@ def _worklist(scope, decode_rows=64):
 
 
 def _required(decode_rows):
-    """The family twins ``cuteafd-daemon`` ``inkling2::live::required_programs`` names for
+    """The family twins ``cuteafd-loader`` ``inkling2::live_twins::section_programs`` names for
     every eligible launch (every non-BMS global and SWA record, one or two head parts)."""
     cap = 64 if decode_rows <= 64 else 128
     out = set()

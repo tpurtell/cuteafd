@@ -10,7 +10,7 @@ use std::rc::Rc;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{draft_projection::{DraftProjections, ProjectionOutput}, inkling2::{Attention, Kind, Route},
     inkling2::producers::{Op, Precision, Producer}, programs::Programs, CuteafdDeviceBuffer as Buffer};
-use cuteafd_loader::families::inkling2::{execution::ResidualSite, Inkling2Config};
+use cuteafd_loader::families::inkling2::{execution::ResidualSite, live_twins, Inkling2Config};
 use std::collections::BTreeMap;
 
 pub(crate) struct Kernels<'a> {
@@ -73,7 +73,8 @@ impl<'a> CompactProjections<'a> {
                 let mut policy = DenseTrellisPolicy::from_package_geometry_bits(programs, k, n, side, bits, book)?;
                 // The recurrent drafter shares the geometry but requests BF16 egress.
                 policy.output_program = format!("dense_trellis_k6_trellis_output_n{n}_f32");
-                Ok(Projection { program: DenseTrellisDispatch::load(programs, policy, live, TrellisDType::F32)? })
+                // A bucketed launch binds the twins itself ([`Kernels::bind_compact_live`]).
+                Ok(Projection { program: DenseTrellisDispatch::load_base_only(programs, policy, live, TrellisDType::F32)? })
             }).with_context(|| format!("Inkling trellis program for {}", l.stem))?;
             trellis.insert(key, projection);
         }
@@ -437,11 +438,15 @@ impl<'a> Kernels<'a> {
 
     /// Bind every family `*_live` twin a bucketed section launches (producers, FIR, decode
     /// attention, the expert-input quantizer) and the BF16 projections' twins, on the
-    /// caller's current device. Fails closed naming every missing or malformed twin.
-    pub(crate) fn bind_live(&mut self, programs: &'a Programs<'a>) -> Result<()> {
+    /// caller's current device. Returns every missing, malformed or unloadable twin; the
+    /// exact programs stay bound either way.
+    pub(crate) fn bind_live(&mut self, programs: &'a Programs<'a>) -> Vec<String> {
         let mut issues = Vec::new();
-        for op in super::live::section_ops(self.kv_format, self.swa_format) {
-            let name = op.rank_name(self.head_parts)?;
+        for op in live_twins::section_ops(self.kv_format, self.swa_format) {
+            let name = match op.rank_name(self.head_parts) {
+                Ok(name) => name,
+                Err(error) => { issues.push(format!("{error:#}")); continue; }
+            };
             match self.producers.get_mut(&name) {
                 Some(producer) => if let Err(error) = producer.bind_live(programs) { issues.push(format!("{error:#}")); },
                 None => issues.push(format!("{name} is not bound")),
@@ -468,8 +473,7 @@ impl<'a> Kernels<'a> {
         }
         let relative = cuteafd_ffi::live_program_name(&ProjectionOutput::F32.program_name(64, 1024));
         issues.extend(self.projections.bind_live(programs).into_iter().filter(|issue| !issue.starts_with(&relative)));
-        ensure!(issues.is_empty(), "Inkling bucketed decode lacks zero-waste programs: {}", issues.join(", "));
-        Ok(())
+        issues
     }
 
     /// Bind the compact (trellis / FP8) projections' `*_live` twins for `buckets` after
@@ -486,9 +490,7 @@ impl<'a> Kernels<'a> {
                 issues.push(format!("{}: trellis projection not bound", l.stem));
                 continue;
             };
-            // A TP2 input-sharded W_O writes its F32 core for the peer reduction.
-            let route = if l.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input { TrellisRoute::Core }
-                else { TrellisRoute::Local };
+            let route = live_twins::trellis_route(l.side);
             let missing = |projection: &Projection<'a>| buckets.iter()
                 .flat_map(|&rows| projection.missing_live(route, rows)).collect::<Vec<_>>();
             if missing(projection).is_empty() { continue; }
@@ -506,31 +508,6 @@ impl<'a> Kernels<'a> {
         issues.sort();
         issues.dedup();
         issues
-    }
-
-    /// Row-count route edges a bucket may never straddle on this rank: the FP8 decode route,
-    /// the BF16 section projections' row tiles and the compact trellis routes. The
-    /// relative-bias projection runs its exact program at `rows * heads` and is exempt
-    /// (ordered-K16 keeps every row's bits on every tile; see [`attend_heads`]).
-    pub(crate) fn route_edges(&self, programs: &Programs<'a>, target: &CoordinatorWeights, max_rows: usize)
-        -> Result<Vec<crate::shared::decode_graph::ProjectionThreshold>> {
-        use crate::shared::decode_graph::ProjectionThreshold;
-        let mut edges = super::live::static_edges();
-        for (k, n) in super::live::section_projections(self.head_parts) {
-            let spec = programs.spec(&ProjectionOutput::F32.program_name(k, n))?;
-            edges.extend(super::live::tile_edges(spec, max_rows).into_iter()
-                .map(|skinny_rows| ProjectionThreshold { name: "Inkling BF16 projection tile", skinny_rows }));
-        }
-        if let Some(c) = &self.compact {
-            for l in target.core.values().filter(|l| l.stem != HEAD) {
-                let Some(projection) = c.trellis.get(&trellis_geometry(l.shape, l.side, l.bits, l.codebook)) else { continue };
-                let route = if l.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input {
-                    cuteafd_ffi::dense_trellis::TrellisRoute::Core } else { cuteafd_ffi::dense_trellis::TrellisRoute::Local };
-                edges.extend(projection.program.decode_route_thresholds(route, max_rows)?.into_iter()
-                    .map(|skinny_rows| ProjectionThreshold { name: "Inkling trellis route", skinny_rows }));
-            }
-        }
-        Ok(edges)
     }
 }
 

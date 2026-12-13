@@ -34,7 +34,7 @@ pub(crate) struct Options<'a> {
     pub decode_graphs: bool,
     /// `--decode-graph-buckets` (#650): `on` binds the `*_live` twins before any module
     /// loads and keys decode sections on zero-waste buckets, failing closed when it cannot;
-    /// `auto` stays exact-row until Inkling qualifies ([`super::live::QUALIFIED`]).
+    /// a qualified `auto` ([`super::live::QUALIFIED`]) does the same but keeps exact rows instead.
     pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
 }
 
@@ -140,18 +140,6 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     }).transpose()?;
     let devices = std::iter::once(options.device).chain(peers).collect::<Vec<_>>();
     let gpus = devices.len();
-    // #650: decide before any module loads, so the twins a bucketed launch binds are part of
-    // the sampled pre-weight code. Off probes nothing; on fails closed and auto falls back to exact rows.
-    let bucketed = {
-        use crate::shared::decode_graph::DecodeGraphState;
-        // Graph state only reads whether a reserve is charged; the exact-row census decides it.
-        let policies = (0..gpus).map(|rank| cuteafd_loader::serving_capacity::inkling2_graphs::policy(
-            rank, gpus, options.decode_graphs, false)).collect::<std::result::Result<Vec<_>, _>>()?;
-        let facts = super::live::facts(DecodeGraphState::effective(options.decode_graphs, policies),
-            options.kv_format, options.swa_format, gpus, options.decode_rows as usize)?;
-        super::live::decide(options.decode_graph_buckets, &facts, &super::live::static_edges(),
-            |facts| super::live::missing_live(facts, programs, library))?
-    };
     let bms_prototype=bms_layout.map(|layout|CandidateAdmission::small(cfg,gpus,layout,options.swa_format,
         bms_plan::shape(options.sequences,if options.context_tokens==0 {cfg.max_position as u64} else {options.context_tokens},
             options.decode_rows,options.prefill,0,1)?)).transpose()?;
@@ -160,6 +148,17 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
         for rank in &prototype.ranks {rank.require_linked_programs(programs)?;}
     }
     let selected_weights = SelectedWeights::new(checkpoint, cfg, gpus, AttentionPlacement::Heads, options.drafter.is_some())?;
+    // #650: resolve before any module loads, so the twins a bucketed launch binds are part of
+    // the sampled pre-weight code; `decide` publishes the decision once they bound.
+    let mut live_facts = {
+        // Graph state only reads whether a reserve is charged; the exact-row census decides it.
+        let policies = (0..gpus).map(|rank| cuteafd_loader::serving_capacity::inkling2_graphs::policy(
+            rank, gpus, options.decode_graphs, false)).collect::<std::result::Result<Vec<_>, _>>()?;
+        super::live::facts(crate::shared::decode_graph::DecodeGraphState::effective(options.decode_graphs, policies),
+            &manifest, &selected_weights.targets, options.kv_format, options.swa_format, options.decode_rows as usize)
+    };
+    live_facts.missing.extend(super::live::missing_abi(library));
+    let bind_live = super::live::resolve(options.decode_graph_buckets, &live_facts)?.active();
     let recurrent = selected_weights.drafter.as_ref().zip(options.drafter).map(|((cfg, _, _), format)|
         (format, cfg.transformer.kv_heads / gpus));
     let body_rows = options.prefill.rows.max(u64::from(options.decode_rows)) as usize;
@@ -182,15 +181,19 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
             ensure!(loaded==names.len(),"Inkling private BMS selected code not fully loaded before sample");
         } else {
             kernels.push(Kernels::bind_rank_formats(programs, options.kv_format, options.swa_format, gpus, options.decode_rows as usize)?);
-            if bucketed { kernels.last_mut().context("Inkling rank kernels absent")?.bind_live(programs)?; }
+            if bind_live {
+                live_facts.missing.extend(kernels.last_mut().context("Inkling rank kernels absent")?.bind_live(programs));
+            }
         }
         let names = &compact_programs[rank];
         let (loaded, _) = programs.load_matching(|name| names.contains(name))?;
         ensure!(loaded == names.len(), "Inkling compact pre-weight program inventory differs from manifest");
-        if bucketed {
+        if bind_live {
             // The compact projections' exported twins load with their exact programs; the
-            // placed execution binds the ones its sections launch and fails closed on gaps.
-            programs.load_matching(|name| name.strip_suffix("_live").is_some_and(|exact| names.contains(exact)))?;
+            // placed execution binds the ones its sections launch.
+            if let Err(error) = programs.load_matching(|name| name.strip_suffix("_live").is_some_and(|exact| names.contains(exact))) {
+                live_facts.missing.push(format!("compact projection twins: {error:#}"));
+            }
         }
         if options.drafter.is_some(){
             programs.load_matching(|name|cuteafd_loader::families::inkling2::selected_draft_program(name, recurrent)
@@ -216,6 +219,8 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
         }
         Ok(())
     })?;
+    // Settled before admission fixes the graph reserve: `auto` falls back here, `on` refuses.
+    let bucketed = super::live::decide(options.decode_graph_buckets, &live_facts)?;
     let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
     let samples = runtime.gpus.iter().map(|sample| (sample.total_bytes,
         policy.gpu_cap_bytes(sample.total_bytes), sample.free_bytes)).collect();
@@ -453,7 +458,7 @@ pub(crate) fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<
     };
     execution.graphs = attach(0, &execution.requests.decode.stream)?;
     if let Some(peer) = &mut execution.peer { peer.graphs = attach(1, &peer.requests.decode.stream)?; }
-    if bucketed { execution.bind_buckets(programs, &inputs.targets, decode_graphs, &policies)?; }
+    if bucketed { execution.bind_buckets(programs, &inputs.targets)?; }
     execution.enable_graph_cycles()?;
     // Runtime backends now retain the same code sampled before weights.
     drop(module_pins); drop(exl3_modules);

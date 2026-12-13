@@ -5,7 +5,7 @@ Namespace ``inkling2`` (``--live-rows inkling2``; in the default
 exports are unchanged. Never Inkling 2 Mini (geometry ``inkling2_mini``).
 
 The twins of every program a bucketed Inkling decode/verify section launches
-(``cuteafd-daemon`` ``families/inkling2/live.rs``), already in the worklist from
+(``cuteafd-loader`` ``families/inkling2/live_twins.rs``), already in the worklist from
 ``export_b12x_dsv4_aot``'s Inkling programs, for one GPU and the two-GPU head split:
 
 - decode attention for every non-BMS record: local ``bf16``/``i8`` and global

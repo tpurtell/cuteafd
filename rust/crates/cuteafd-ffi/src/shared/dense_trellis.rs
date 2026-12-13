@@ -1166,6 +1166,72 @@ pub fn validate_package_geometry_bits_with_egress(manifest: &serde_json::Value, 
     Ok(names)
 }
 
+/// What a bucketed section needs from the package to launch one projection's `route`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackageLiveRoute {
+    /// `*_live` twins that are absent, malformed or too narrow, each with its reason.
+    pub missing: Vec<String>,
+    /// Row edges below the widest bucket where the route switches arithmetic.
+    pub edges: Vec<usize>,
+}
+
+/// The bucket-admission rule of [`DenseTrellisDispatch::missing_live`] and
+/// [`DenseTrellisDispatch::decode_route_thresholds`], read from `PROGRAMS.json` without
+/// loading a native library: buckets the exact fused K8 program covers need its fused twin,
+/// any other bucket the non-fused input and core twins, plus the egress twin for `Local`.
+#[allow(clippy::too_many_arguments)]
+pub fn package_live_route(manifest: &serde_json::Value, input: usize, output: usize, side: usize,
+    bits: usize, codebook: &str, output_dtype: TrellisDType, egress: Option<&str>, route: TrellisRoute,
+    buckets: &[usize]) -> Result<PackageLiveRoute> {
+    let widest = buckets.iter().copied().max().ok_or(DenseTrellisError::Invalid("empty live bucket set"))?;
+    let policy = DenseTrellisPolicy::from_geometry_metadata(&manifest["families"]["dense_trellis_k6"],
+        input, output, side, bits, codebook)?;
+    let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
+    let geometry = DenseTrellisGeometry { input, output, bits, side, rows: widest,
+        input_dtype: TrellisDType::Bf16, output_dtype };
+    let core = parse_manifest_spec(entries, &policy.native)?;
+    let fused = policy.fused_program_for(output_dtype).map(|name| {
+        let spec = parse_manifest_spec(entries, name)?;
+        let rows = validate_fused_manifest(&spec, geometry, codebook)?;
+        Ok::<_, DenseTrellisError>((spec, rows))
+    }).transpose()?;
+    let raw_f32 = side == 2;
+    let edges = thresholds_from_specs(fused.as_ref().map(|(spec, rows)| (spec, *rows, raw_f32)), &core,
+        route, widest, true)?;
+    let mut missing = Vec::new();
+    if route == TrellisRoute::Local && side == 2 {
+        missing.push(format!("{}: K-split projections have no local route", policy.native));
+        return Ok(PackageLiveRoute { missing, edges });
+    }
+    let fused = fused.filter(|_| raw_f32 == (route == TrellisRoute::Core));
+    let fused_rows = fused.as_ref().map_or(0, |(_, rows)| *rows);
+    let mut twin = |name: &str, bucket: usize, capacity: &dyn Fn(&ProgramSpec, &ProgramSpec) -> Result<usize>| {
+        let live_name = crate::live_program_name(name);
+        match parse_manifest_spec(entries, name).and_then(|exact|
+            capacity(&exact, &parse_manifest_spec(entries, &live_name)?)) {
+            Ok(rows) if rows >= bucket => (),
+            Ok(rows) => missing.push(format!("{live_name} (capacity {rows} below required bucket {bucket})")),
+            Err(error) => missing.push(format!("{live_name} ({error})")),
+        }
+    };
+    if let (Some((spec, _)), Some(bucket)) = (&fused, buckets.iter().copied().filter(|&b| b <= fused_rows).max()) {
+        twin(&spec.name, bucket, &|exact, live| validate_fused_live_manifest(live, exact, geometry, codebook, fused_rows));
+    }
+    if let Some(bucket) = buckets.iter().copied().filter(|&b| b > fused_rows).max() {
+        let same_abi = |exact: &ProgramSpec, live: &ProgramSpec| {
+            crate::validate_live_twin(exact, live, &[])?;
+            Ok(live.capacity_rows as usize)
+        };
+        twin(&policy.native_input, bucket, &same_abi);
+        twin(&policy.native, bucket, &|exact, live| {
+            validate_live_core_spec(exact, live)?;
+            Ok(unfused_live_max_bucket(live.capacity_rows as usize, TRELLIS_LIVE_WIDE_ADMITTED))
+        });
+        if route == TrellisRoute::Local { twin(egress.unwrap_or(&policy.output_program), bucket, &same_abi); }
+    }
+    Ok(PackageLiveRoute { missing, edges })
+}
+
 fn matching_rotated_dtype(input: &serde_json::Value, core: &serde_json::Value) -> bool {
     let input_dtype = input.get("output_dtype").map_or(Some("f16"), serde_json::Value::as_str);
     let core_dtype = core.get("input_dtype").map_or(Some("f16"), serde_json::Value::as_str);
@@ -1372,6 +1438,70 @@ mod tests {
         validate_manifest([&s[0], &s[1], &s[2]], g, "mcg", w).unwrap();
         s[2].geometry["output_dtype"] = json!("bf16");
         assert!(validate_manifest([&s[0], &s[1], &s[2]], g, "mcg", w).is_err());
+    }
+
+    /// The manifest rule names what `bind_live` / `missing_live` would lack: the non-fused
+    /// chain's twins for K6, only the fused twin where the exact fused K8 program covers every
+    /// bucket, and no egress twin for a K-split raw core.
+    #[test]
+    fn package_live_route_names_the_twins_each_route_launches() {
+        let entry = |spec: &ProgramSpec| json!({"name": spec.name,
+            "pointers": spec.pointers.iter().map(|name| json!({"name": name})).collect::<Vec<_>>(),
+            "scalars": spec.scalar_kinds.iter().map(|_| json!({"type": "int32"})).collect::<Vec<_>>(),
+            "scratch_bytes_at_capacity": spec.scratch, "capacity_rows": spec.capacity_rows, "geometry": spec.geometry});
+        let buckets = [1, 4, 8, 16, 32, 48, 64];
+        let names = ["trellis_input_k7168_bf16", "trellis_x_mcg", "trellis_output_n6144_f32"];
+        for (bits, side, route) in [(6, 1, TrellisRoute::Local), (6, 2, TrellisRoute::Core),
+            (8, 1, TrellisRoute::Local), (8, 2, TrellisRoute::Core)] {
+            let g = DenseTrellisGeometry { rows: 4096, bits, side, ..geometry() };
+            let mut exact = specs(g);
+            for (spec, name) in exact.iter_mut().zip(names) { spec.name = format!("dense_trellis_k6_{name}"); }
+            exact[1].geometry["decode_route_thresholds"] = json!([8, 16, 32]);
+            let live = live_specs(&exact, 64);
+            let mut policy = json!({"shape": "x", "input_features": 7168, "output_features": 6144, "sharded_side": side,
+                "bits": bits, "codebook": "mcg", "native_program": names[1], "native_input": names[0],
+                "output_program": "trellis_output_n6144_bf16"});
+            let mut programs = exact.iter().chain(&live).map(&entry).collect::<Vec<_>>();
+            let fused = format!("dense_trellis_k6_{}_fused", names[1]);
+            if bits == 8 {
+                policy["fused_program"] = json!(format!("{}_fused", names[1]));
+                if side == 1 { policy["fused_f32_program"] = policy["fused_program"].clone(); }
+                let pointers = if side == 2 { FUSED_RAW } else { FUSED_EGRESS };
+                programs.push(entry(&ProgramSpec { name: fused.clone(),
+                    pointers: pointers.iter().map(|name| name.to_string()).collect(), scalar_kinds: b"ii".to_vec(),
+                    scratch: HashMap::from([("scratch".into(), fused_scratch_bytes(129, 7168, 6144).unwrap() as u64)]),
+                    capacity_rows: 129, geometry: json!({"abi_version": 1, "fused_transform": true,
+                        "input_features": 7168, "output_features": 6144, "bits": 8, "codebook": "mcg", "sharded_side": side,
+                        "max_rows": 129, "split_k_blocks": 8, "splits": 7, "input_dtype": "bf16",
+                        "output_dtype": if side == 2 { "raw_f32" } else { "f32" }, "ctas_per_sm": 4, "exact_row_cap": 129,
+                        "decode_route_thresholds": []}) }));
+            }
+            let resolve = |programs: &[serde_json::Value]| package_live_route(
+                &json!({"families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": [policy.clone()]}}, "programs": programs}),
+                7168, 6144, side, bits, "mcg", TrellisDType::F32, Some(&exact[2].name), route, &buckets).unwrap();
+            let without = |name: &str| programs.iter().filter(|p| p["name"].as_str() != Some(name)).cloned().collect::<Vec<_>>();
+            if bits == 8 {
+                // The exact route is fused at every bucket, so non-fused twins never stand in.
+                let gap = resolve(&programs);
+                assert!(gap.missing.len() == 1 && gap.missing[0].starts_with(&format!("{fused}_live")), "{:?}", gap.missing);
+                assert_eq!(gap.edges, Vec::<usize>::new());
+                let mut twin = programs.last().unwrap().clone();
+                twin["name"] = json!(format!("{fused}_live"));
+                twin["pointers"].as_array_mut().unwrap().push(json!({"name": "live_rows_ptr"}));
+                twin["geometry"]["live_rows"] = json!(true);
+                assert_eq!(resolve(&[programs.clone(), vec![twin]].concat()), PackageLiveRoute::default());
+                continue;
+            }
+            assert_eq!(resolve(&programs), PackageLiveRoute { missing: vec![], edges: vec![8, 16, 32] });
+            for (i, spec) in live.iter().enumerate() {
+                let gap = resolve(&without(&spec.name)).missing;
+                if i == 2 && side == 2 { assert!(gap.is_empty(), "a raw core has no egress: {gap:?}"); continue; }
+                assert!(gap.len() == 1 && gap[0].starts_with(&spec.name), "{gap:?}");
+            }
+            let mut narrow = without(&live[1].name);
+            narrow.push(entry(&live_specs(&exact, 32)[1]));
+            assert!(resolve(&narrow).missing[0].contains("capacity 32 below required bucket 64"));
+        }
     }
 
     #[test]

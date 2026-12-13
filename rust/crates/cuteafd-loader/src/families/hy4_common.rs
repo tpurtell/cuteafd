@@ -408,24 +408,7 @@ pub fn live_twins_proof(manifest: Option<&std::path::Path>, geometry: &str) -> s
     let text = std::fs::read_to_string(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
     let manifest: Value = serde_json::from_str(&text).map_err(|error| format!("parsing {}: {error}", path.display()))?;
     let programs = manifest["programs"].as_array().ok_or("PROGRAMS.json has no programs")?;
-    // Every entry is named and listed once: a duplicate could hide the entry checked.
-    let mut by_name: BTreeMap<&str, &Value> = BTreeMap::new();
-    for entry in programs {
-        let name = entry["name"].as_str().ok_or("PROGRAMS.json entry without a name")?;
-        if by_name.insert(name, entry).is_some() {
-            return Err(format!("PROGRAMS.json lists {name} twice"));
-        }
-    }
-    let twin_of = |exact_name: &str, exact: &Value| -> std::result::Result<(), String> {
-        let name = cuteafd_ffi::live_program_name(exact_name);
-        let twin = by_name.get(name.as_str()).ok_or_else(|| format!("{name} missing"))?;
-        if twin["params"]["live_rows"].as_bool() != Some(true) {
-            return Err(format!("{name} is not marked params.live_rows"));
-        }
-        let exact = crate::placement::inventory::ProgramEntry::from_manifest(exact).map_err(|error| format!("{exact_name}: {error:#}"))?;
-        let twin = crate::placement::inventory::ProgramEntry::from_manifest(twin).map_err(|error| format!("{name}: {error:#}"))?;
-        cuteafd_ffi::validate_live_twin(&exact.spec, &twin.spec, &[]).map_err(|error| format!("{name}: {error:#}"))
-    };
+    let twins = crate::serving_capacity::decode_graph_buckets::PackagedTwins::new(&manifest)?;
     let mut required = 0;
     for entry in programs.iter().filter(|entry| entry["family"].as_str() == Some(geometry)) {
         let name = entry["name"].as_str().ok_or("unnamed program")?;
@@ -434,10 +417,10 @@ pub fn live_twins_proof(manifest: Option<&std::path::Path>, geometry: &str) -> s
         if entry["params"]["live_rows"].as_bool() == Some(true) || !live_twinned(suffix, &entry["params"]) {
             continue;
         }
-        twin_of(name, entry)?;
+        twins.check(name)?;
         required += 1;
     }
-    if !by_name.contains_key(format!("{geometry}_router").as_str()) || required == 0 {
+    if !twins.contains(&format!("{geometry}_router")) || required == 0 {
         return Err(format!("no {geometry} router program"));
     }
     // The target projections' generic trellis input/output programs (head, drafter and
@@ -456,8 +439,8 @@ pub fn live_twins_proof(manifest: Option<&std::path::Path>, geometry: &str) -> s
         for key in ["native_input", "output_program"] {
             let program = policy[key].as_str().ok_or_else(|| format!("row policy {shape} has no {key}"))?;
             let exact_name = format!("dense_trellis_k6_{program}");
-            let exact = by_name.get(exact_name.as_str()).ok_or_else(|| format!("{exact_name} missing"))?;
-            twin_of(&exact_name, exact)?;
+            twins.spec(&exact_name)?;
+            twins.check(&exact_name)?;
         }
         projections += 1;
     }

@@ -5,7 +5,7 @@ Namespace ``inkling2_mini`` (``--live-rows inkling2_mini``; in the default
 unchanged. Never Inkling 2 Small (geometry ``inkling2``, namespace ``inkling2``).
 
 The twins of every program the monolithic 48-visit bucketed decode/verify graph launches
-(``cuteafd-daemon`` ``families/inkling2_mini/live.rs``), already in the worklist from
+(``cuteafd-loader`` ``families/inkling2_mini/live_twins.rs``), already in the worklist from
 ``export_b12x_dsv4_aot``'s Mini programs, at the ``DECODE_ROWS <= 64`` decode capacity:
 
 - decode attention ``m64`` for every non-BMS record: local ``bf16``/``i8`` and global

@@ -675,13 +675,29 @@ fn installed_inkling_mc_views_have_native_target_and_draft_programs() -> anyhow:
     let snapshot = crate::model_cache_dir(&home, "wrldsuksgo2mars/Inkling-2-Small-EXL3-K4-MC")
         .join("snapshots/6caa0ba08eb564ddc88b98df06ac73e853cc559e");
     let manifest = std::path::PathBuf::from(std::env::var("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?);
-    let exports = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+    let exports: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
     for mode in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact, CoreView::Fp8Compact] {
         let view = CheckpointView::select(&snapshot, mode)?;
         let checkpoint = Checkpoint::open_view(&view)?;
         let cfg = Inkling2Config::from_hf(&checkpoint.config)?;
         let target = CoordinatorWeights::plan(&checkpoint, &cfg, 1,
             &layer_modes(&cfg, 1, AttentionPlacement::Heads))?.remove(0);
+        // #650: an export with the section twins buckets every view but `k8`, whose fused
+        // trellis projections have none; the planner and startup both keep that one exact-row.
+        for gpus in [1, 2] {
+            use crate::families::inkling2::live_twins;
+            let targets = CoordinatorWeights::plan(&checkpoint, &cfg, gpus, &layer_modes(&cfg, gpus, AttentionPlacement::Heads))?;
+            let record = cuteafd_core::GqaRowServingLayout::I8;
+            let names = live_twins::section_programs(record, record, gpus, 64)?;
+            let listed = |name: &str| serde_json::Value::as_array(&exports["programs"]).unwrap().iter().any(|p| p["name"] == name);
+            if !names.iter().all(|name| listed(&cuteafd_ffi::live_program_name(name))) { continue; }
+            let proof = live_twins::proof(Some(&exports), record, record, 64, &targets);
+            if mode == CoreView::K8Compact {
+                assert!(!proof.missing.is_empty() && proof.missing.iter().all(|gap| gap.contains("_k8_fused")), "{gpus}: {proof:?}");
+            } else {
+                assert!(proof.holds(64) && proof.holds(17), "{mode:?}/{gpus}: {proof:?}");
+            }
+        }
         let drafts = DraftLayout::new(&view, 1, 16, 8, 262144, 2_097_152, 2048, 3, 188,
             cuteafd_core::GqaPlaneKvLayout::Fp8, Some(&exports))?;
         let draft = &drafts.weights[0];
