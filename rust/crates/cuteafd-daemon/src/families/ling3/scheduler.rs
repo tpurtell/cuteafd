@@ -56,7 +56,6 @@ impl VerifyMode {
         use cuteafd_transport::ExpertV2SourceKind::*;
         match self { Self::Decode => Decode, Self::Verify => MtpVerify, Self::Score => Prefill }
     }
-    pub(crate) fn eager(self) -> bool { self == Self::Score }
 }
 
 /// One decode/verify step as the execution receives it.
@@ -763,7 +762,13 @@ mod tests {
         assert_eq!(VerifyMode::Decode.source_kind(), Decode);
         assert_eq!(VerifyMode::Verify.source_kind(), MtpVerify);
         assert_eq!(VerifyMode::Score.source_kind(), Prefill);
-        assert!(VerifyMode::Score.eager() && !VerifyMode::Decode.eager() && !VerifyMode::Verify.eager());
+        use crate::shared::decode_graph::device::Cycle;
+        for mode in [VerifyMode::Decode, VerifyMode::Verify, VerifyMode::Score] {
+            assert_eq!(mode.graph_cycle(false), None);
+        }
+        assert_eq!(VerifyMode::Score.graph_cycle(true), None);
+        assert_eq!(VerifyMode::Decode.graph_cycle(true), Some(Cycle::Decode));
+        assert_eq!(VerifyMode::Verify.graph_cycle(true), Some(Cycle::Verify));
     }
 
     #[test]
@@ -862,6 +867,56 @@ mod tests {
             assert!(calls(adapter).is_empty());
             Ok(())
         })
+    }
+
+    #[test]
+    fn streamed_suffix_crosses_units_without_repeating_norm_or_losing_nextn_rows() -> Result<()> {
+        use super::super::execution::prefill_norm_rows;
+        for nextn in [false, true] {
+            with_drafter(4, 1, nextn, |adapter| {
+                let mut pool = RefPagePool::new(64, 64);
+                let mut p = placement(&mut pool, 3, 35)?;
+                let truth = nextn_host::tokens(2121);
+                // Skip unit 0. Score 67 rows in unit 1 and 71 in unit 2.
+                // No selected host reads: the recorder exposes no device pointers.
+                let result = adapter.prefill_scoring(&mut p, &truth[..2119], 138, 1982, &None, &pool)?;
+                assert!(matches!(result, Some(probe::ScoreLogits::Recorded)));
+                let events = calls(adapter);
+                let mut heads = Vec::new();
+                let mut normalized = Vec::new();
+                let mut open = None;
+                for event in &events {
+                    match event {
+                        Call::End(unit) => open = Some(*unit),
+                        Call::Head(unit, rows) => {
+                            assert_eq!(open, Some(*unit));
+                            heads.push((*unit, rows.clone()));
+                            let base = unit * SHAPE.unit_rows;
+                            let len = (p.len - base).min(SHAPE.unit_rows);
+                            if let Some((first, count)) = prefill_norm_rows(len, rows, nextn)? {
+                                normalized.extend(base + first..base + first + count);
+                            }
+                        }
+                        Call::Commit(unit) => assert_eq!(open.take(), Some(*unit)),
+                        Call::Verify(..) => panic!("scored prefill entered decode"),
+                        _ => {}
+                    }
+                }
+                assert_eq!(heads, [(1, 957..1021), (1, 1021..1024), (2, 0..64), (2, 64..71)]);
+                assert_eq!(normalized, if nextn { vec![] } else { (1981..2119).collect::<Vec<usize>>() });
+                assert_eq!(events.last(), Some(&Call::Complete));
+                adapter.score_device(&mut [(&mut p, &truth[2119..2120])], &pool)?;
+                let scored = calls(adapter);
+                let Call::Verify(step, _) = &scored[0] else { panic!("missing scored step") };
+                assert_eq!(step.mode.graph_cycle(true), None, "a warm one-row head must stay unused");
+                if nextn {
+                    assert_eq!(host_cache(adapter, 3)?, (nextn_host::cold(&truth[..2120]),
+                        nextn_host::Source::Target(2119)));
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     #[test]

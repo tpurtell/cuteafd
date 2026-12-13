@@ -280,12 +280,13 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
     let mount = Mount { programs: &programs, weights, kda: Rc::clone(&kda), mla: Rc::clone(&mla),
         stream: Rc::clone(&stream), graph_reserve: reserve };
     let selector_owners = solved.facts.allocations.iter().filter(|a| a.id.starts_with("selector.")).cloned().collect();
-    let execution = device.run(|| LingExecution::new(cfg, &resolved, vec![mount],
+    let mut execution = device.run(|| LingExecution::new(cfg, &resolved, vec![mount],
         RoutedExperts { rtx: None, spark: Some(spark) }, selector_owners))?;
+    crate::shared::memory_report::release_load_staging(&library)?;
+    execution.prewarm_graphs()?;
     let owners = scheduler::Owners { kda: vec![kda], mla: vec![mla],
         readers: vec![vec![Reader { device: device.id, stream: stream.raw }]], mtp: None };
     let adapter = scheduler::Adapter::new(cfg, owners, execution, scheduler::Shape::new(&resolved, quota)?)?;
-    crate::shared::memory_report::release_load_staging(&library)?;
     library.cuda_set_device(device.id)?;
     run(Runtime { adapter: &adapter, resolved: &resolved, prefix: &prefix, onboard_layers: placed.onboard_layers,
         check_usage: &|| super::ready::check_usage(&library, &physical, &solved) })

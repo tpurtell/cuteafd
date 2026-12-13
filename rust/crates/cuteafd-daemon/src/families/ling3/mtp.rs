@@ -31,7 +31,7 @@
 //! embedding and the Spark link live on rank 0, which [`MtpError::Pair`] names.
 use super::{
     experts::RoutedExperts,
-    graphs::{self, JoinedGraphs},
+    graphs::{self, JoinedGraphs, Route},
     layers::{Kernels, Layer, MlaBatch},
     plan::Local,
     programs::{self, MtpPrograms},
@@ -62,11 +62,6 @@ use std::{ffi::c_void, rc::Rc};
 pub(crate) const DRAFTS: usize = 3;
 
 const PAGE: usize = cache::PAGE_ROWS as usize;
-
-/// Graph section positions of the NextN step, past every plan position of the target.
-const OP_RECORDS: usize = usize::MAX;
-const OP_BLOCK: usize = usize::MAX - 1;
-const OP_TAIL: usize = usize::MAX - 2;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MtpError {
@@ -403,13 +398,15 @@ impl<'a> LingMtp<'a> {
     }
 
     /// `run` a section through the graph bank when a cycle is open, else eagerly.
-    fn section(&self, t: &Target<'_, 'a>, op: usize, rows: usize, width: usize,
+    fn section(&self, t: &Target<'_, 'a>, route: Route, rows: usize, width: usize,
         run: &mut dyn FnMut() -> Result<()>) -> Result<()> {
         match t.graphs {
             None => run(),
             Some(graphs) => {
-                let key = graphs::Key { layer: self.cfg.mtp_layer(), op, rows, verify: false,
-                    geometry: GraphGeometry::paged(width, width, true) };
+                // Each draft route is one section. Only the attention block
+                // reads the page table; catch-up writes via per-row slots.
+                let key = graphs::Key { layer: self.cfg.mtp_layer(), op: 0, rows, route,
+                    geometry: GraphGeometry::paged(width, width, route == Route::DraftBlock) };
                 let mut section = |_: &mut ()| run();
                 // SAFETY: a section holds only the drafter's own launches on its stream; every
                 // operand is a plane of its workspace, its page backing or a weight, fixed for the
@@ -445,10 +442,49 @@ impl<'a> LingMtp<'a> {
         self.stage(t, tables, inputs, source)?;
         let rows = tables.tokens.len();
         let l = self.layer(t.library, rows, tables.width)?;
-        self.section(t, OP_RECORDS, rows, tables.width, &mut || {
-            self.glue(&l)?;
+        self.record_section(t, &l, rows, tables.width)
+    }
+
+    fn record_section(&self, t: &Target<'_, 'a>, l: &Layer<'_, 'a>, rows: usize, width: usize) -> Result<()> {
+        self.section(t, Route::DraftRecords, rows, width, &mut || {
+            self.glue(l)?;
             l.mla_records(self.cfg.mtp_layer())
         })
+    }
+
+    fn block_section(&self, t: &Target<'_, 'a>, l: &Layer<'_, 'a>, rows: usize, width: usize) -> Result<()> {
+        let layer = self.cfg.mtp_layer();
+        self.section(t, Route::DraftBlock, rows, width, &mut || {
+            self.glue(l)?;
+            // The target's MLA and MoE layer order (`plan`): the routed experts join after.
+            for local in [Local::Mla, Local::ResidualAttn, Local::NormPost, Local::Router, Local::Shared] {
+                l.run(layer, local)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn tail_section(&self, t: &Target<'_, 'a>, l: &Layer<'_, 'a>, rows: usize) -> Result<()> {
+        self.section(t, Route::DraftTail, rows, 0, &mut || {
+            l.run(self.cfg.mtp_layer(), Local::ResidualFfn)?;
+            let x = self.ws.rows("x", 0, rows, self.cfg.hidden, 2)?;
+            l.norm_with(self.ws.rows("hidden", 0, rows, self.cfg.hidden, 2)?, self.nextn.final_norm, x)?;
+            ensure!(t.logits.bytes >= rows * t.vocab * 4, "Ling MTP head rows exceed the logits owner");
+            // SAFETY: features, target head weight and logits outlive the stream and its graph.
+            unsafe { target_head::launch(TargetHead::configured(), t.head, x.ptr, t.head_weight.ptr,
+                t.logits.ptr.cast(), rows, l.stream) }
+        })
+    }
+
+    pub(crate) fn prewarm(&self, t: &Target<'_, 'a>, rows: usize, width: usize, draft: bool) -> Result<()> {
+        ensure!(t.graphs.is_some_and(JoinedGraphs::warming), "Ling NextN prewarm outside startup");
+        let l = self.layer(t.library, rows, width)?;
+        if draft {
+            self.block_section(t, &l, rows, width)?;
+            self.tail_section(t, &l, rows)
+        } else {
+            self.record_section(t, &l, rows, width)
+        }
     }
 
     /// The full NextN step: records, the layer's output, its MoE, `final_layernorm` and the head.
@@ -457,14 +493,7 @@ impl<'a> LingMtp<'a> {
         self.stage(t, tables, inputs, source)?;
         let (layer, rows, width) = (self.cfg.mtp_layer(), tables.tokens.len(), tables.width);
         let l = self.layer(t.library, rows, width)?;
-        self.section(t, OP_BLOCK, rows, width, &mut || {
-            self.glue(&l)?;
-            // The target's MLA and MoE layer order (`plan`): the routed experts join after.
-            for local in [Local::Mla, Local::ResidualAttn, Local::NormPost, Local::Router, Local::Shared] {
-                l.run(layer, local)?;
-            }
-            Ok(())
-        })?;
+        self.block_section(t, &l, rows, width)?;
         let (ids, weights) = l.routes()?;
         if experts.onboarded(layer) {
             let input = l.input()?;
@@ -479,16 +508,7 @@ impl<'a> LingMtp<'a> {
                 (ids, weights), l.stream)? };
             unsafe { experts.land(wave, l.shared_output()?, l.delta()?, l.stream)? };
         }
-        self.section(t, OP_TAIL, rows, width, &mut || {
-            l.run(layer, Local::ResidualFfn)?;
-            l.norm_with(self.ws.rows("hidden", 0, rows, self.cfg.hidden, 2)?, self.nextn.final_norm,
-                self.ws.rows("x", 0, rows, self.cfg.hidden, 2)?)
-        })?;
-        let x = self.ws.rows("x", 0, rows, self.cfg.hidden, 2)?;
-        ensure!(t.logits.bytes >= rows * t.vocab * 4, "Ling MTP head rows exceed the logits owner");
-        // SAFETY: the features, the target head weight and the logits owner outlive the stream.
-        unsafe { target_head::launch(TargetHead::configured(), t.head, x.ptr, t.head_weight.ptr, t.logits.ptr.cast(),
-            rows, l.stream)? };
+        self.tail_section(t, &l, rows)?;
         Ok(DeviceLogits { ptr: t.logits.ptr, rows, vocab: t.vocab, stride: t.vocab, stream: l.stream, greedy: None })
     }
 

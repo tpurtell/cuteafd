@@ -27,7 +27,7 @@
 //!   weight or (on a pair) the lane's receive slot, all fixed for the launch.
 //!
 //! Token ids, step tables and the step header are uploaded outside the
-//! sections; the head runs outside at the live rows. With bucketed graphs
+//! sections; the final norm and head share an exact-row section. With bucketed graphs
 //! ([`super::live_rows`]) sections launch the `*_live` twins at the rung with
 //! the workspace's `step_header` as `live_rows_ptr`, the tables padded with
 //! masked rows; joins always move the live rows only.
@@ -358,6 +358,36 @@ fn ffn_route(cfg: &Ling3Config, experts: &RoutedExperts<'_>, layer: usize) -> Ff
     else if experts.onboarded(layer) { Ffn::Local } else { Ffn::Spark }
 }
 
+impl VerifyMode {
+    /// Scoring never participates in a serving cycle, even if its exact
+    /// shape already has a prewarmed decode or verify executable.
+    pub(super) fn graph_cycle(self, attached: bool) -> Option<Cycle> {
+        if !attached { return None; }
+        match self {
+            Self::Score => None,
+            Self::Decode => Some(Cycle::Decode),
+            Self::Verify => Some(Cycle::Verify),
+        }
+    }
+}
+
+/// Short contexts first. A step can pack one row per decode slot or a
+/// complete chain per verify slot; the head always needs every live width.
+fn warm_steps(slots: usize, capacity: usize, drafts: usize, pool: usize, table: usize)
+    -> Vec<(usize, VerifyMode, usize)> {
+    let mut steps = Vec::new();
+    let mut width = decode_page_stride(1, pool, table);
+    while width > 0 {
+        for rows in 1..=capacity.min(slots * (drafts + 1)) {
+            if rows <= slots { steps.push((width, VerifyMode::Decode, rows)); }
+            if drafts > 0 { steps.push((width, VerifyMode::Verify, rows)); }
+        }
+        if width == pool.min(table) { break; }
+        width = decode_page_stride(width + 1, pool, table);
+    }
+    steps
+}
+
 impl<'a> LingExecution<'a> {
     pub(crate) fn new(cfg: &Ling3Config, resolved: &Resolved, mounts: Vec<Mount<'a>>, experts: RoutedExperts<'a>,
         selector_owners: Vec<cuteafd_loader::placement::planner::Allocation>)
@@ -510,25 +540,64 @@ impl<'a> LingExecution<'a> {
         Ok(())
     }
 
+    /// Record only local sections over their final persistent operands. No
+    /// scratch requests, KDA writes, expert waves or peer publications.
+    pub(crate) fn prewarm_graphs(&mut self) -> Result<()> {
+        let Some(graphs) = self.graphs.as_ref().filter(|g| g.attached()) else { return Ok(()) };
+        let Some(_startup) = decode_graph::sites::startup(graphs::spans()) else { return Ok(()) };
+        let bucketed = graphs.live();
+        let pool = self.core.ranks.iter().map(|rank| rank.mla.layout().pages()).min().unwrap_or(0);
+        let resolved = &self.core.resolved;
+        let slots = resolved.concurrency.min(pool);
+        let steps = warm_steps(slots, resolved.decode_rows, self.drafter(), pool, resolved.context.div_ceil(PAGE));
+        self.drain()?;
+        for (width, mode, live) in steps {
+            let graphs = self.graphs.as_mut().context("Ling graph owner absent")?;
+            let rows = graphs.bucket_rows(live);
+            let speculative = mode == VerifyMode::Verify;
+            let cycle = mode.graph_cycle(true).context("Ling scoring step in startup ladder")?;
+            // SAFETY: same permanent lanes as serving, before scheduler startup.
+            unsafe { graphs.begin_warm(cycle)?; }
+            self.graph_active = true;
+            let scope = Scope { unit: None, lane: self.unit_rows.len(), rows, live, sequences: live.min(slots),
+                batch: rows, width, speculative, bucketed, kind: mode.source_kind() };
+            self.step(scope)?;
+            if let Some(mtp) = &self.mtp {
+                let target = target(&self.core, self.graphs.as_ref())?;
+                mtp.prewarm(&target, live, width, !speculative)?;
+            }
+            self.complete()?;
+        }
+        tracing::info!(captures = self.graphs.as_ref().map_or(0, JoinedGraphs::progress), "Ling graph prewarm complete");
+        Ok(())
+    }
+
     /// Run the whole decode/verify plan: sections through the graph cache, joins eagerly.
     fn step(&mut self, scope: Scope) -> Result<()> {
         let core = &self.core;
         let mut wave = None;
+        let active = self.graphs.as_ref().filter(|_| self.graph_active);
         for chunk in &core.plan.step {
             let Chunk { rank, range, section } = chunk;
             let entries = &core.plan.ranks[*rank][range.clone()];
             if !section {
+                if active.is_some_and(JoinedGraphs::warming) { continue; }
                 let Op::Join(join) = entries[0].op else { anyhow::bail!("Ling plan join chunk holds a launch") };
                 core.join(&mut self.experts, &mut wave, *rank, scope, entries[0].layer, join)?;
                 continue;
             }
+            // The head has no live-row ABI. Its independent exact-row
+            // section never reads padding or bakes a bucket's live count.
+            let (scope, tail) = section_scope(entries, scope);
             let mut section = |_: &mut ()| -> Result<()> {
                 entries.iter().try_for_each(|entry| match entry.op {
                     Op::Local(local) => core.local(*rank, scope, entry.layer, local),
                     Op::Join(_) => anyhow::bail!("Ling plan section holds a host join"),
-                })
+                })?;
+                if tail { core.head(scope, 0..scope.live)?; }
+                Ok(())
             };
-            match self.graphs.as_ref().filter(|_| self.graph_active) {
+            match active {
                 None => section(&mut ())?,
                 Some(graphs) => {
                     let key = section_key(entries, range.start, scope);
@@ -575,11 +644,21 @@ impl<'a> LingExecution<'a> {
     fn drain(&self) -> Result<()> { self.core.ranks.iter().try_for_each(|rank| rank.stream.drain()) }
 }
 
+fn section_scope(entries: &[plan::Entry], scope: Scope) -> (Scope, bool) {
+    if entries.last().is_some_and(|entry| entry.phase == plan::Phase::Tail) {
+        (Scope { rows: scope.live, bucketed: false, ..scope }, true)
+    } else { (scope, false) }
+}
+
 /// What a section's capture bakes: its plan position and launch rows, the speculative flag
 /// when it holds a KDA core and the page-table stride when it holds an MLA.
 fn section_key(entries: &[plan::Entry], op: usize, scope: Scope) -> graphs::Key {
     let holds = |local: Local| entries.iter().any(|entry| entry.op == Op::Local(local));
-    graphs::Key { layer: entries[0].layer, op, rows: scope.rows, verify: scope.speculative && holds(Local::Kda),
+    use graphs::Route;
+    let route = if holds(Local::NormFinal) { Route::Head }
+        else if !holds(Local::Kda) { Route::Shared }
+        else if scope.speculative { Route::Verify } else { Route::Decode };
+    graphs::Key { layer: entries[0].layer, op, rows: scope.rows, route,
         geometry: GraphGeometry::paged(scope.width, scope.width, holds(Local::Mla)) }
 }
 
@@ -740,9 +819,21 @@ impl<'a> Core<'a> {
         // SAFETY: normalized rows, the arena head and the logits owner outlive the lane stream.
         rank.stream.device.run(|| unsafe { target_head::launch(TargetHead::configured(), &self.head, x.ptr, weight.ptr,
             self.logits.buffer.ptr.cast(), rows.len(), rank.stream.raw) })?;
-        Ok(DeviceLogits { ptr: self.logits.buffer.ptr, rows: rows.len(), vocab: self.cfg.vocab, stride: self.cfg.vocab,
-            stream: rank.stream.raw, greedy: None })
+        Ok(self.logits(rows.len()))
     }
+
+    // Replaying the head skips its host closure. Its output descriptor is fixed.
+    fn logits(&self, rows: usize) -> DeviceLogits {
+        DeviceLogits { ptr: self.logits.buffer.ptr, rows, vocab: self.cfg.vocab, stride: self.cfg.vocab,
+            stream: self.ranks[self.ranks.len() - 1].stream.raw, greedy: None }
+    }
+}
+
+/// Unit-local (first, count) for both BF16 planes and the final RMSNorm launch.
+/// NextN already normalized the whole unit in end_unit on the sole rank's stream.
+pub(super) fn prefill_norm_rows(unit_rows: usize, rows: &std::ops::Range<usize>, nextn: bool) -> Result<Option<(usize, usize)>> {
+    ensure!(!rows.is_empty() && rows.end <= unit_rows, "Ling head rows outside the unit");
+    Ok((!nextn).then_some((rows.start, rows.len())))
 }
 
 impl<'a> Execution<'a> for LingExecution<'a> {
@@ -821,6 +912,7 @@ impl<'a> Execution<'a> for LingExecution<'a> {
 
     fn end_unit(&mut self, unit: &Unit) -> Result<()> {
         let scope = self.unit_scope(unit)?;
+        self.hook(scope, self.core.cfg.layers, plan::Phase::Exit, &mut None)?;
         let Some(mtp) = &self.mtp else { return Ok(()) };
         // The NextN input of every unit row: its final-normed hidden, kept for the call's catch-up.
         let core = &self.core;
@@ -836,10 +928,17 @@ impl<'a> Execution<'a> for LingExecution<'a> {
 
     fn head(&mut self, unit: &Unit, rows: std::ops::Range<usize>) -> Result<DeviceLogits> {
         let scope = self.unit_scope(unit)?;
-        ensure!(rows.end <= scope.rows, "Ling head rows outside the unit");
-        // The final norm of rows `0..rows.end`, then the head of `rows`.
-        let norm = Scope { rows: rows.end, live: rows.end, ..scope };
-        self.core.local(self.core.ranks.len() - 1, norm, self.core.cfg.layers, Local::NormFinal)?;
+        let core = &self.core;
+        if let Some((first, count)) = prefill_norm_rows(scope.rows, &rows, self.mtp.is_some())? {
+            let index = core.ranks.len() - 1;
+            let norm = Scope { rows: count, live: count, ..scope };
+            let step = core.layer(index, norm, core.cfg.layers)?;
+            let slice = |plane| step.ws.rows(plane, first, count, core.cfg.hidden, 2);
+            // Keep x at the unit offset consumed by the head on this same stream.
+            core.ranks[index].stream.device.run(|| {
+                step.norm_with(slice("hidden")?, step.w.final_norm()?, slice("x")?)
+            })?;
+        }
         self.core.head(scope, rows)
     }
 
@@ -861,24 +960,22 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         let tables = Tables::decode(&rows, pool, self.core.resolved.context.div_ceil(PAGE))?;
         ensure!(tables.rows() == step.rows, "Ling verify rows differ from the step");
         let tokens: Vec<u32> = sequences.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect();
-        let cycle = if speculative { Cycle::Verify } else { Cycle::Decode };
-        // Scoring keeps no graph: it runs eagerly at its exact rows.
-        let graphs = self.graphs.as_ref().filter(|graphs| graphs.attached() && step.mode != VerifyMode::Score);
+        let cycle = step.mode.graph_cycle(self.graphs.as_ref().is_some_and(JoinedGraphs::attached));
+        let graphs = self.graphs.as_ref().filter(|_| cycle.is_some());
         let bucketed = graphs.is_some_and(JoinedGraphs::live);
         let launch = graphs.map_or(step.rows, |graphs| graphs.bucket_rows(step.rows));
-        let captures = graphs.is_some();
         let tables = if bucketed { tables.padded(launch)? } else { tables };
         let scope = Scope { unit: None, lane: self.unit_rows.len(), rows: launch, live: step.rows, sequences: sequences.len(),
             batch: tables.batch(),
             width: tables.width, speculative, bucketed, kind: step.mode.source_kind() };
         self.core.upload(scope, &tables)?;
         self.core.embed(scope, &tokens)?;
-        if captures {
+        if let Some(cycle) = cycle {
             // SAFETY: the lane streams and banks are live and this execution's alone.
             unsafe { self.graphs.as_mut().context("Ling graph owner absent")?.begin(cycle)?; }
             self.graph_active = true;
         }
-        let result = self.step(scope).and_then(|()| self.core.head(scope, 0..step.rows));
+        let result = self.step(scope).map(|()| self.core.logits(step.rows));
         if result.is_err() && self.graph_active {
             // Terminal: `shutdown` releases wait words, then drains.
             if let Some(graphs) = &mut self.graphs { graphs.abandon(); }
@@ -924,18 +1021,17 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         ensure!(self.unit_rows.iter().all(Option::is_none), "Ling step completes with a unit still open");
         if !self.graph_active { return Ok(()); }
         let graphs = self.graphs.as_mut().context("Ling graph owner absent")?;
-        let first_touch = graphs.first_touch_pending();
+        let warming = graphs.warming();
         // SAFETY: every rank submission of the round (accept or cancel included) is queued.
         unsafe { graphs.complete()?; }
         self.graph_active = false;
-        if first_touch || (decode_graph::census::enabled() && graphs.needs_boundary()) {
-            // A first touch settles lazy storage before the next step captures over it.
+        if warming || (decode_graph::census::enabled() && graphs.needs_boundary()) {
+            // Settle capture charges before admitting the next startup geometry.
             let started = std::time::Instant::now();
             self.drain()?;
             let graphs = self.graphs.as_mut().context("Ling graph owner absent")?;
             graphs.record_drain(started.elapsed());
             graphs.poll()?;
-            graphs.observed();
         }
         Ok(())
     }
@@ -1010,6 +1106,24 @@ impl Drop for LingExecution<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn prefill_norm_covers_only_the_scored_rows_once() -> Result<()> {
+        let mut covered = Vec::new();
+        for chunk in [3..7, 7..11, 11..13] {
+            let (first, count) = prefill_norm_rows(13, &chunk, false)?.unwrap();
+            covered.extend(first..first + count);
+            assert_eq!(prefill_norm_rows(13, &chunk, true)?, None);
+        }
+        assert_eq!(covered, (3..13).collect::<Vec<_>>());
+        assert_eq!(prefill_norm_rows(8192, &(8191..8192), false)?, Some((8191, 1)));
+        assert_eq!(prefill_norm_rows(1, &(0..1), false)?, Some((0, 1)));
+        for nextn in [false, true] {
+            assert!(prefill_norm_rows(13, &(3..3), nextn).is_err());
+            assert!(prefill_norm_rows(13, &(12..14), nextn).is_err());
+        }
+        Ok(())
+    }
+
     /// Per-row KDA slots and first rows, physical MLA record slots, M-RoPE positions,
     /// zero-padded page tables and cumulative query lengths of a two-sequence unit.
     #[test]
@@ -1077,6 +1191,50 @@ mod tests {
         assert!(live.padded(2).is_err());
         // A packed prefill unit is never padded.
         assert!(Tables::build(&[(2, 126, &a, 3)])?.padded(8).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_covers_live_heads_and_clamped_page_strides() {
+        use VerifyMode::{Decode, Verify};
+        assert_eq!(warm_steps(2, 64, 0, 32, 128), [(32, Decode, 1), (32, Decode, 2)]);
+        let steps = warm_steps(2, 7, mtp::DRAFTS, 512, 193);
+        assert_eq!(steps.len(), 3 * (2 + 7));
+        for width in [64, 128, 193] {
+            for rows in 1..=7 {
+                assert_eq!(steps.contains(&(width, Decode, rows)), rows <= 2);
+                assert!(steps.contains(&(width, Verify, rows)));
+            }
+        }
+        assert!(warm_steps(2, 7, 3, 0, 193).is_empty());
+    }
+
+    #[test]
+    fn bucketed_startup_and_serving_share_exact_live_tail_keys() -> Result<()> {
+        let cfg = super::super::options::tests::config();
+        let plan = Plan::build(&cfg, 1, |layer| if layer < cfg.first_dense { Ffn::Dense } else { Ffn::Spark })?;
+        let ladder = live_rows::ladder(64);
+        let mut heads = std::collections::HashSet::new();
+        for (width, mode, live) in warm_steps(16, 64, mtp::DRAFTS, 512, 128) {
+            let rows = graphs::bucket_rows(live, &ladder);
+            let scope = Scope { unit: None, lane: 3, rows, live, sequences: live.min(16), batch: rows, width,
+                speculative: mode == VerifyMode::Verify, bucketed: true, kind: mode.source_kind() };
+            let mut count = 0;
+            for chunk in plan.step.iter().filter(|c| c.section) {
+                let entries = &plan.ranks[chunk.rank][chunk.range.clone()];
+                let (launch, tail) = section_scope(entries, scope);
+                let key = section_key(entries, chunk.range.start, launch);
+                assert_eq!(tail, key.route == graphs::Route::Head);
+                assert_eq!(launch.bucketed, !tail);
+                assert_eq!(key.rows, if tail { live } else { rows });
+                if tail {
+                    count += 1;
+                    heads.insert(key);
+                }
+            }
+            assert_eq!(count, 1);
+        }
+        assert_eq!(heads.len(), 64, "one exact head per live width across strides and modes");
         Ok(())
     }
 

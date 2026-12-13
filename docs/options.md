@@ -1852,6 +1852,16 @@ tested, not quality scores. GLM 5.3 and ML4 serve `fp8` (default), `bf16`,
 NoPE layer's record is named by its launch's string with RoPE dims 0
 (`mla-i8:bf16-v1[512+0]`), not K1's bare NoPE `i8`.
 
+Ling records rank-local decode graphs at startup with `GRAPH_PREWARM=on`.
+It visits short page-table strides first and keeps the residual, final norm
+and vocabulary head at exact live widths even with explicit buckets.
+`GRAPH_PREWARM=off` defers capture to the first serving miss. The shared
+cache may decline captures under pressure. `DECODE_GRAPH_BUCKETS=auto`
+keeps exact rows pending hardware qualification. To inspect graph usage,
+run `scripts/dev/graph-prewarm-from-trace.py --family ling3 --ranks 1 --trace
+trace.json --output census.json` on a settled `GRAPH_TRACE` snapshot.
+The reported physical charge is specific to that run.
+
 `MLA_KV_CACHE=i4m`/`i4m:i8` and `GQA_KV_CACHE=i4m`/`i8:i4m` name the Design B
 block-mean (BMS) page formats: K1 `i4` token records plus one `sealkv_i4` mean header
 per 16 tokens on every `i4` component (MLA latent; GQA K and V for `i4m`, V for
