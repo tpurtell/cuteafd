@@ -318,7 +318,8 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         )
     }
 
-    fn prefill(&self, p: &mut Placement, tokens: &[u32], logit_rows: usize, sink: PrefillSink<'_>)
+    /// `waves` units in flight: the launch's, or fewer for the golden.
+    fn prefill(&self, p: &mut Placement, tokens: &[u32], waves: usize, logit_rows: usize, sink: PrefillSink<'_>)
         -> Result<Option<DeviceLogits>> {
         ensure!(logit_rows <= tokens.len() && (!matches!(sink, PrefillSink::Last) || logit_rows <= 1),
             "Ling prefill logit extent");
@@ -326,11 +327,13 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         ensure!(end <= self.shape.context && end.div_ceil(PAGE_ROWS) <= p.pages.len(),
             "Ling prefill outside its pages or context");
         if tokens.is_empty() { return Ok(None); }
-        let units = self.shape.units(tokens.len(), self.cfg.layers)?;
+        ensure!((1..=self.shape.waves).contains(&waves), "Ling prefill of {waves} units in flight, {} admitted",
+            self.shape.waves);
+        let units = Shape { waves, ..self.shape }.units(tokens.len(), self.cfg.layers)?;
         let logits = self.submit(|execution| {
             let mut hooks = Hooks { execution, placement: p, tokens, logit_rows, head_rows: self.shape.decode_rows,
                 sink, logits: None, library: self.library };
-            prefill_pipeline::run_prefill_units(&mut hooks, &units, self.shape.waves)?;
+            prefill_pipeline::run_prefill_units(&mut hooks, &units, waves)?;
             let logits = hooks.logits.take();
             drop(hooks);
             if execution.drafter() > 0 {
@@ -343,6 +346,19 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         p.len = end;
         Ok(logits)
     }
+
+    /// The golden's prefill: `waves` units in flight, and the logits of the last `rows` rows
+    /// handed to `consumer` at positions `0..rows`.
+    pub(super) fn prefill_rows(&self, p: &mut Placement, tokens: &[u32], waves: usize, rows: usize,
+        consumer: &dyn probe::RowConsumer, pool: &RefPagePool) -> Result<()> {
+        validate_append(pool, p, tokens.len())?;
+        self.prefill(p, tokens, waves, rows, PrefillSink::Scoring(probe::ScoringRows { consumer, position: 0 }))?;
+        Ok(())
+    }
+
+    /// The cache owners, for the golden to read a sequence's state back.
+    pub(super) fn owners(&self) -> &Owners<'a> { &self.owners }
+    pub(super) fn config(&self) -> &Ling3Config { self.cfg }
 
     /// Each sequence's NextN chain at its frontier from its anchor (`depth` 0: none).
     fn propose(&self, sequences: &[common::DraftSeq<'_, Placement, LingDraft>],
@@ -442,17 +458,18 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
     fn prefill_device(&self, p: &mut Placement, tokens: &[u32], rows: usize, pool: &RefPagePool)
         -> Result<Option<DeviceLogits>> {
         validate_append(pool, p, tokens.len())?;
-        self.prefill(p, tokens, rows, PrefillSink::Last)
+        self.prefill(p, tokens, self.shape.waves, rows, PrefillSink::Last)
     }
     fn streamed_prefill_scoring(&self) -> bool { true }
     fn prefill_scoring(&self, p: &mut Placement, tokens: &[u32], rows: usize, position: usize,
         probe: &probe::ProbeRef, pool: &RefPagePool) -> Result<Option<probe::ScoreLogits>> {
         validate_append(pool, p, tokens.len())?;
         if rows > 1 {
-            self.prefill(p, tokens, rows, PrefillSink::Scoring(probe::ScoringRows { consumer: probe, position }))?;
+            self.prefill(p, tokens, self.shape.waves, rows,
+                PrefillSink::Scoring(probe::ScoringRows { consumer: probe, position }))?;
             Ok(Some(probe::ScoreLogits::Recorded))
         } else {
-            Ok(self.prefill(p, tokens, rows, PrefillSink::Last)?.map(probe::ScoreLogits::Device))
+            Ok(self.prefill(p, tokens, self.shape.waves, rows, PrefillSink::Last)?.map(probe::ScoreLogits::Device))
         }
     }
     fn verify_device(&self, s: &mut [(&mut Placement, &[u32])], speculative: bool, pool: &RefPagePool)
@@ -801,6 +818,38 @@ mod tests {
             assert!(at(&Call::Commit(0)) < at(&Call::Commit(1)) && at(&Call::Commit(1)) < at(&Call::Commit(2)));
             // Unit 1 attends a layer only after unit 0 attended it.
             for layer in 0..6 { assert!(at(&Call::Attention(layer, 0)) < at(&Call::Attention(layer, 1))); }
+            Ok(())
+        })
+    }
+
+    /// The golden's prefill runs fewer units in flight than the launch, never more, and scores
+    /// exactly the last rows at most `DECODE_ROWS` at a time.
+    #[test]
+    fn golden_prefill_takes_its_own_wave_count_and_scores_the_last_rows() -> Result<()> {
+        struct Nothing;
+        impl probe::RowConsumer for Nothing {
+            fn wants(&self, position: usize) -> bool { assert!(position < 1100); false }
+            fn row(&self, _: usize, _: &[f32]) -> Result<()> { unreachable!() }
+        }
+        with_adapter(3, 1, |adapter| {
+            let mut pool = RefPagePool::new(128, 64);
+            for waves in [1, 3] {
+                let mut p = placement(&mut pool, 0, 47)?;
+                adapter.prefill_rows(&mut p, &[7; 3000], waves, 1100, &Nothing, &pool)?;
+                assert_eq!(p.len, 3000);
+                let calls = calls(adapter);
+                let second = calls.iter().position(|c| matches!(c, Call::Begin { unit: 1, .. })).unwrap();
+                let first = calls.iter().position(|c| *c == Call::Commit(0)).unwrap();
+                assert_eq!(first < second, waves == 1, "{waves} units in flight");
+                let scored = calls.iter().filter_map(|c| match c { Call::Head(unit, rows) => Some((*unit, rows.clone())),
+                    _ => None }).collect::<Vec<_>>();
+                assert_eq!((scored.first(), scored.last()), (Some(&(1, 876..940)), Some(&(2, 896..952))));
+                assert!(scored.iter().all(|(_, rows)| rows.len() <= 64));
+                assert_eq!(scored.iter().map(|(_, rows)| rows.len()).sum::<usize>(), 1100);
+            }
+            let mut p = placement(&mut pool, 0, 2)?;
+            for waves in [0, 4] { assert!(adapter.prefill_rows(&mut p, &[7; 64], waves, 1, &Nothing, &pool).is_err()); }
+            assert!(calls(adapter).is_empty());
             Ok(())
         })
     }

@@ -29,7 +29,7 @@ pub(crate) const FAMILIES: &[(&str, &str, Option<&str>)] = &[
     ("hy4", "serve-hy4", Some("hy4-golden")),
     ("ernie55_flash", "serve-ernie55f", None),
     ("ergo", "serve-ergo", Some("ergo-golden")),
-    ("ling3", "serve-ling3", None),
+    ("ling3", "serve-ling3", Some("ling3-golden")),
     ("lfm3", "serve-lfm3", Some("lfm3-golden")),
 ];
 
