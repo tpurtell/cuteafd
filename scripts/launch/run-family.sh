@@ -1760,11 +1760,9 @@ if [[ "$family" == ling3 ]]; then
   attention_precision_args=()
   [[ "$(get PREFIX_PARTIAL off)" == off ]] || release_die "Ling requires exact prefix frontiers (PREFIX_PARTIAL=off)"
   [[ "$(get PREFILL_WAVES 1)" =~ ^[1-3]$ ]] || release_die "Ling PREFILL_WAVES must be 1 to 3"
-  # Serve binds every routed layer on the Sparks; the plan gets the same pin.
-  case "$(get RTX_EXPERT_LAYERS auto)" in
-    auto|0) cfg[RTX_EXPERT_LAYERS]=0 ;;
-    *) release_die "Ling serves every routed layer from the Sparks (RTX_EXPERT_LAYERS=auto or 0)" ;;
-  esac
+  ling_local_layers="$(get RTX_EXPERT_LAYERS auto)"
+  [[ "$ling_local_layers" == auto || "$ling_local_layers" == all || "$ling_local_layers" =~ ^[0-9]+$ ]] ||
+    release_die "Ling RTX_EXPERT_LAYERS is auto, all or a fixed routed-layer count, not $ling_local_layers"
 fi
 if [[ "$family" == qwen4_moe ]]; then
   case "$audio" in
@@ -1838,7 +1836,7 @@ if [[ "$family" == ergo ]]; then
   count_explicit=1
 fi
 if [[ "$family" == ling3 ]]; then
-  [[ "$backend" != local && "$ranks" =~ ^[1-8]$ ]] || release_die "Ling needs 1–8 Spark ranks for its routed experts"
+  [[ "$ranks" =~ ^[0-8]$ ]] || release_die "Ling supports 0–8 Spark ranks"
   count_explicit=1
 fi
 if [[ "$family" == qwen4_moe ]]; then
@@ -2706,7 +2704,7 @@ if [[ $family == ergo ]]; then
 fi
 if [[ $family == ling3 ]]; then
   release_kv_cache ling_kv MLA_KV_CACHE
-  family_args+=(--mla-kv-cache "$ling_kv" --rtx-expert-layers "$(get RTX_EXPERT_LAYERS)" --prefix-partial off)
+  family_args+=(--mla-kv-cache "$ling_kv" --rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)" --prefix-partial off)
 fi
 if [[ $family == minimax_m3 ]]; then
   release_kv_cache minimax_kv GQA_KV_CACHE
@@ -2860,7 +2858,7 @@ fi
 split_hint=""
 split_opt_in=""
 case "$family:$model_type" in
-  deepseek_v4:*|glm5:*|glm5_flash:*|mimo_v2:mimo_v2|mimo_v2:mimo_v2_flash|kimi_k3:*|step5:*|muse_spark:*|minimax_m3:*|inkling2:*|hy4_flash:*|hy4:*|ernie55_flash:*|lfm3:*|ergo:*) ;;
+  deepseek_v4:*|glm5:*|glm5_flash:*|mimo_v2:mimo_v2|mimo_v2:mimo_v2_flash|kimi_k3:*|step5:*|muse_spark:*|minimax_m3:*|inkling2:*|hy4_flash:*|hy4:*|ernie55_flash:*|lfm3:*|ergo:*|ling3:*) ;;
   qwen4:*|qwen4_moe:*|qwen3_5:*) ;; # Shared admission selects contiguous whole-layer owners.
   mimo_v2:*) split_hint="add MiMo head-split attention/projection kernels for $model_type" ;;
   *) split_hint="add coordinator head-split kernels for $model_type" ;;
@@ -2886,6 +2884,10 @@ if [[ -n "$second" && "$split" != off ]]; then
       [[ "$attention_placement" != heads ]] || release_die "Qwen dual owns whole layers; head-split attention is not implemented"
       attention_placement=layers
     fi
+    if [[ "$family" == ling3 ]]; then
+      [[ "$attention_placement" != heads ]] || release_die "Ling on two RTX places MLA in alternating whole layers; ATTENTION_PLACEMENT=heads is unsupported (leave auto or use layers)"
+      attention_placement=layers
+    fi
     coordinator_uuids=("${RELEASE_COORDINATOR_GPU_UUIDS[@]:0:2}")
     head_split=1
     family_args+=(--device 0 --split-device 1)
@@ -2904,7 +2906,6 @@ if [[ "$family" == lfm3 ]]; then
   [[ -z "$decode_lanes" || "$decode_lanes" == 1 ]] || release_die "LFM3 supports one decode lane"
 fi
 if [[ "$family" == ling3 ]]; then
-  ((explicit_split == 0 && head_split == 0)) || release_die "Ling serves from one coordinator GPU (RTX_GPUS=1)"
   [[ -z "$decode_lanes" || "$decode_lanes" == 1 ]] || release_die "Ling supports one decode lane"
 fi
 if [[ "$family" == ergo ]]; then

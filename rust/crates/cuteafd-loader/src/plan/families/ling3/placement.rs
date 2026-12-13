@@ -129,11 +129,16 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
         Some(placement::Onboard::Layers(count)) => p::Pin::Exact(count as u64),
         _ => p::Pin::Auto,
     };
+    let spark_ingress = if report.experts.as_ref().is_some_and(|experts| experts.package == super::PACKAGE_FP8) {
+        cuteafd_core::SparkIngress::Fp8K32
+    } else {
+        cuteafd_core::SparkIngress::Bf16
+    };
     let settings = recipe::Settings {
         context: p::Context::resolve(context, (opts.context_tokens > 0).then_some(context)),
         pool: opts.pool_tokens, target: opts.target_pool_tokens, slots, marks, decode_rows, prefill: shape,
         record: opts.mla_kv, state, onboard, mtp, vision: report.vision != crate::plan::MediaMode::Off,
-        graphs: opts.decode_graphs, host_prefix, replies: opts.spark_reply_formats,
+        graphs: opts.decode_graphs, host_prefix, replies: opts.spark_reply_formats, spark_ingress,
         weight_limit: (opts.weight_budget_bytes > 0).then_some(placement::ResidentWeights(opts.weight_budget_bytes)),
         peer_diagnostics: crate::serving_capacity::peer_wait_diagnostics(),
     };
@@ -180,9 +185,20 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     // A fit is a memory result; the descriptor stays Planned, so a release launch stays refused.
     report.sizing_admitted = report.fits && report.placement_supported;
     // A WIP launch runs the layouts `serve-ling3` binds owners for (its startup check refuses the rest).
-    let served = gpus == 1 && sparks > 0 && onboarded == 0 && !settings.mtp && !settings.vision
-        && decode_rows <= cache::DECODE_ROWS && !settings.replies.can_compress() && !settings.record.is_bms()
-        && report.experts.as_ref().is_some_and(|experts| experts.package == super::PACKAGE_EXL3);
+    let package = report.experts.as_ref().map(|experts| experts.package.as_str());
+    let supported_package = matches!(package, Some(super::PACKAGE_EXL3 | super::PACKAGE_FP8));
+    let max_decode_rows = if sparks == 0 {
+        cache::WIDE_DECODE_ROWS
+    } else if package == Some(super::PACKAGE_FP8) {
+        cuteafd_core::expert_geometry::LingFixed64::FP8_CAPACITY as u64
+    } else {
+        cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY as u64
+    };
+    let routed_partition_ok = (sparks == 0 && onboarded == inv.routed.len())
+        || (sparks > 0 && onboarded < inv.routed.len());
+    let served = matches!(gpus, 1 | 2) && routed_partition_ok && !settings.mtp && !settings.vision
+        && decode_rows <= max_decode_rows && !settings.replies.can_compress() && !settings.record.is_bms()
+        && supported_package;
     report.native_serving_admitted = report.sizing_admitted && served;
     let notes = vec![
         format!("Ling-3.2-flash shared contract (#502 L6): {gpus} RTX ({}), {sparks} Spark ranks; pool {} tokens; \
@@ -196,7 +212,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
         "Provisional owners (labelled, estimated): KDA/MLA/FFN/MTP step workspaces, decode graphs, Spark execution and \
             vision scratch, until the ling3 programs publish their census (#503/#505/#506/#508/#510).".into(),
         if served { "serve-ling3 binds this layout for WIP launches; Ling-3.2-flash stays Planned until it is qualified (#506)." }
-            else { "Sizing only: serve-ling3 binds one RTX with every routed layer on EXL3 K4 Sparks, no MTP or vision (#506)." }.into(),
+            else { "Sizing only: serve-ling3 binds 1–2 RTX with EXL3 K4 or official FP8 experts (RTX onboarding + 0–8 Sparks), no MTP, vision, BMS or compressed replies (#506/#768)." }.into(),
     ];
     Ok(MemoryLayout { devices, pool_tokens: plan.pool_tokens, waste: Vec::new(), notes })
 }

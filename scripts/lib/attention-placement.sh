@@ -33,12 +33,13 @@ release_check_attention_placement() {
       release_die "dense Qwen $attention_placement attention is unbuilt: native half-head GDN/GQA and dense FFN exports, shared reductions, and context KV/softmax merge are needed (#2133); use layers" ;;
     auto:minimax_m3|heads:minimax_m3|layers:minimax_m3) ;;
     *:minimax_m3) release_die "MiniMax attention placement is auto or heads on one RTX and auto, layers or heads on two RTX" ;;
-    auto:step5|heads:step5|auto:muse_spark|heads:muse_spark|auto:inkling2|heads:inkling2|auto:inkling2_mini|heads:inkling2_mini|auto:lfm3|heads:lfm3|auto:ling3|heads:ling3) ;;
+    auto:ling3|heads:ling3|layers:ling3) ;;
+    *:ling3) release_die "Ling attention placement is auto or heads on one RTX and auto or layers on two RTX; context is not implemented" ;;
+    auto:step5|heads:step5|auto:muse_spark|heads:muse_spark|auto:inkling2|heads:inkling2|auto:inkling2_mini|heads:inkling2_mini|auto:lfm3|heads:lfm3) ;;
     *:step5) release_die "Step-5 has no context/layers attention executor: SWA splits heads and CSA uses whole owners" ;;
     *:muse_spark) release_die "Muse has no context/layers attention executor: native attention splits heads" ;;
     *:inkling2) release_die "inkling2 supports heads attention only; context and layers are not implemented" ;;
     *:inkling2_mini) release_die "inkling2_mini attention placement is TP1-only (heads); context and layers are not implemented" ;;
-    *:ling3) release_die "Ling serves from one RTX with heads attention; context and layers are not implemented" ;;
     *:lfm3) release_die "LFM3 supports heads attention only (1 RTX or 2 RTX TP2); context and layers are not implemented" ;;
     layers:hy4_flash) release_die "hy4_flash supports context (2-GPU default) or explicit heads attention; layers is not implemented" ;;
     layers:hy4) release_die "hy4 supports context (2-GPU default) or explicit heads attention; layers is not implemented" ;;

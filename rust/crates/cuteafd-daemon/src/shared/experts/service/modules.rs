@@ -4,7 +4,7 @@ use super::*;
 use crate::shared::experts::{
     exl3::{execution::{Exl3Epilogue, Exl3InputFormat, Exl3Modules}, worker::Exl3Worker},
     fp8::{self, Fp8Modules},
-    ling_banks::LingBankStore,
+    ling_banks::{self, Fp8Bank, LingBankStore},
 };
 use cuteafd_loader::{families::ling3::routed::LingRoutedRole, plan::experts::LingRankBanks};
 
@@ -59,6 +59,77 @@ pub(super) struct Fp8Group {
 }
 
 impl Fp8Group {
+    /// Authenticated Ling FP8 Spark class banks: one `Fp8Group` per required
+    /// `(world, width, activation_class)` bank, verified through the sealed
+    /// role kit (`ling3/spark/kit.json`) before any module or weight loads.
+    fn plan_ling_spark(
+        catalog: &OfficialV41Catalog,
+        config: &NativeExpertServiceConfig,
+        banks: LingRankBanks,
+    ) -> Result<Vec<Self>> {
+        use cuteafd_core::expert_geometry::LingFixed64;
+        use cuteafd_loader::formats::fp8_experts::Slicing;
+        ensure!(config.fp8_package.is_none(), "Ling FP8 Spark experts load from the role kit beside PROGRAMS.json, not --fp8-package");
+        ensure!(!cuteafd_core::spark_reply::requested().can_compress(), "Ling Spark class banks reply BF16 sums only");
+        let tensors = catalog.fp8().context("Ling FP8 Spark worker requires FP8 expert tensors")?;
+        config.spark_world()?;
+        let capacity = config.capacity as usize;
+        ensure!(
+            (1..=LingFixed64::FP8_CAPACITY).contains(&capacity),
+            "Ling FP8 Spark class banks serve at most {} rows, got {capacity}",
+            LingFixed64::FP8_CAPACITY
+        );
+        let manifest = config.library.parent().context("native library directory")?.join("../share/PROGRAMS.json");
+        let store = LingBankStore::open(&manifest, LingRoutedRole::Spark, &banks)?;
+        let kit = banks.required().iter().map(|&key| store.fp8(key)).collect::<Result<Vec<_>>>()?;
+        // SAFETY: authenticated kit images; opening reads static ABI without CUDA state.
+        let packages = kit.iter().map(|bank| unsafe { Fp8Bank::open(bank) }).collect::<Result<Vec<_>>>()?;
+        ling_banks::verify_fp8_banks(
+            banks.required(),
+            &packages.iter().map(|package| &package.metadata().info).collect::<Vec<_>>(),
+            LingRoutedRole::Spark,
+        )?;
+        let mut by_bank: Vec<Vec<usize>> = vec![Vec::new(); banks.required().len()];
+        for (layer, binding) in banks.layers() {
+            ensure!(
+                binding.slice.world == config.world && binding.slice.rank == config.rank,
+                "Ling FP8 Spark bank slice {:?} differs from TP{} rank {}",
+                binding.slice, config.world, config.rank
+            );
+            by_bank[binding.bank_index].push(layer);
+        }
+        let slicing = Slicing::Blocks(128);
+        let mut groups = Vec::with_capacity(packages.len());
+        for ((bank, package), layers) in kit.into_iter().zip(packages).zip(by_bank) {
+            ensure!(!layers.is_empty(), "unused Ling FP8 Spark class bank {:?}", bank.key());
+            let info = &package.metadata().info;
+            ensure!(
+                info.wire_input && !info.nvfp4_input && info.validate_launch_capacity(LingFixed64::FP8_CAPACITY, 1).is_ok(),
+                "Ling FP8 Spark bank {:?} lacks the fixed m{} FP8-K32 wire-input brick",
+                bank.key(), LingFixed64::FP8_CAPACITY
+            );
+            let group_tensors = tensors.for_layer(layers[0])?;
+            fp8::validate_checkpoint_contract(info, &group_tensors, &layers, config.world, config.rank, slicing)
+                .with_context(|| format!("Ling FP8 Spark bank {:?}", bank.key()))?;
+            let scratch = cuteafd_ffi::fp8_moe::fp8_slot_scratch_bytes(package.metadata().scratch_layout(), capacity)?;
+            let io = super::backend::native_slot_io_bytes(info, false, capacity)?;
+            // SAFETY: authenticated bank code loaded on the current worker device.
+            let module = unsafe { package.module()? };
+            groups.push(Self {
+                tensors: group_tensors,
+                layers,
+                directory: bank.directory().to_path_buf(),
+                bf16_directory: None,
+                slicing,
+                scratch,
+                io,
+                modules: Some(Fp8Modules::from_sealed(bank.directory(), module)),
+            });
+        }
+        tracing::info!(rank = config.rank, banks = ?banks.required(), "Ling FP8 Spark class banks warmed");
+        Ok(groups)
+    }
+
     fn plan(catalog: &OfficialV41Catalog, config: &NativeExpertServiceConfig) -> Result<Vec<Self>> {
         Self::plan_for_family(catalog, config, cuteafd_core::expert_geometry().family())
     }
@@ -207,7 +278,10 @@ impl<'a> WarmModules<'a> {
         if let Some(banks) = crate::shared::spark_topology::ling_spark_banks(catalog, config.world,
             &config.resident_layers(catalog.routed_experts().layers)?)? {
             let banks = banks.into_iter().nth(config.rank).context("Ling bank table has no such rank")?;
-            return Ok(Self::LingExl3(LingModules::load(library, config, banks)?));
+            if catalog.exl3().is_some() {
+                return Ok(Self::LingExl3(LingModules::load(library, config, banks)?));
+            }
+            return Ok(Self::Fp8(Some(Fp8Group::plan_ling_spark(catalog, config, banks)?)));
         }
         let partial_replies = Exl3Epilogue::for_catalog(catalog) == Exl3Epilogue::PartialReplies;
         if partial_replies {

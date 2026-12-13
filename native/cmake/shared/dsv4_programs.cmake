@@ -225,8 +225,8 @@ if(CUTEAFD_ENABLE_LFM3_AOT)
   string(REGEX REPLACE "^," "" CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY}")
 endif()
 if(CUTEAFD_ENABLE_LING3_AOT)
-  # ling3 = Ling-3.2-flash on one GPU; the TP2 geometry ling32 joins with its serve path.
-  string(APPEND CUTEAFD_PROGRAM_GEOMETRY ",ling3")
+  # ling3 = Ling-3.2-flash on one GPU; ling32 = TP2 coordinator (half KDA/FFN + F32 partials).
+  string(APPEND CUTEAFD_PROGRAM_GEOMETRY ",ling3,ling32")
   string(REGEX REPLACE "^," "" CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY}")
 endif()
 if(CUTEAFD_ENABLE_ERNIE55F_AOT)

@@ -26,6 +26,7 @@ pub(crate) mod exlr8;
 pub(crate) mod pmul1x;
 pub(crate) mod fp8moe;
 pub(crate) mod landed;
+pub(crate) mod ling_exl3;
 pub(crate) mod ling_whole;
 pub(crate) mod native;
 pub(crate) mod pair;

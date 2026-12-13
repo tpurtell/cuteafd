@@ -1130,4 +1130,4 @@ mod tests {
 }
 
 mod ling;
-pub use ling::{LingHome, LingLayerBankRecipe, LingLayerBinding, LingRankBanks, checkpoint_ling_bank_recipe, ling_bank_recipe};
+pub use ling::{LingHome, LingLayerBankRecipe, LingLayerBinding, LingRankBanks, checkpoint_ling_bank_recipe, ling_bank_recipe, ling_rank_banks};

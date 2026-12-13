@@ -45,6 +45,9 @@ wip_native_required_items() {
     fi
   done
   [[ -z "${ling3_spark_world:-}" ]] || printf 'dir ling3\nfile ling3/spark/kit.json\n'
+  if [[ "$role" == coordinator && "${ling3_aot:-${CUTEAFD_WIP_LING3_AOT:-OFF}}" == ON ]]; then
+    printf 'dir ling3\nfile ling3/rtx/kit.json\n'
+  fi
   if [[ "${qwen4_moe_aot:-${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}}" == ON ]]; then
     printf 'dir qwen4moe\nfile qwen4moe/kit.json\n'
     if [[ "$role" == coordinator ]]; then

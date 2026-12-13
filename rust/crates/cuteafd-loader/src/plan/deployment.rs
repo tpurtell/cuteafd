@@ -172,10 +172,12 @@ impl<'a> DeploymentSpec<'a> {
                     // fp8/ or exl3/ package directory.
                     if family == "ergo" { continue; }
                     // Ling workers open their class banks from the sealed role kit
-                    // (ling3/spark/kit.json); only the EXL3 K4 banks have a Spark backend.
+                    // (ling3/spark/kit.json), supporting both EXL3 K4 and official FP8.
                     if family == "ling3" {
-                        ensure!(package == super::families::ling3::PACKAGE_EXL3,
-                            "Ling Spark workers serve the EXL3 K4 class banks only, not {package}");
+                        ensure!(
+                            matches!(package, super::families::ling3::PACKAGE_EXL3 | super::families::ling3::PACKAGE_FP8),
+                            "Ling Spark workers serve EXL3 K4 or official FP8 class banks only, not {package}"
+                        );
                         continue;
                     }
                     // Unit-lookup ranks bind programs from the sealed ProgramKit the

@@ -256,7 +256,7 @@ native_store_root="${CUTEAFD_WIP_NATIVE_STORE:-$(dirname "$build_dir")/../cache/
 native_store_root="$(realpath -m "$native_store_root")"
 native_items=(libcuteafd_native.so lib-variants PROGRAMS.json V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json V41_EXPERT_WORKSPACES exl3 fp8)
 [[ "$qwen4_moe_aot" != ON ]] || native_items+=(qwen4moe)
-[[ -z "$ling3_spark_world" ]] || native_items+=(ling3)
+[[ -n "$ling3_spark_world" || ( "$role" == coordinator && "$ling3_aot" == ON ) ]] && native_items+=(ling3) || true
 source "$source_dir/scripts/build/wip-native-store.sh"
 wip_native_key() {
   {
@@ -578,8 +578,11 @@ if [[ "${qwen4_moe_aot:-OFF}" == ON ]]; then
     --sparkinfer-lock "$source_dir/third_party/sparkinfer.lock.json" \
     --kit "$output_dir/qwen4moe"
 fi
-if [[ -n "$ling3_spark_world" ]] && ((${native_hit:-0} == 0)); then
-  python3 "$source_dir/scripts/build/package-ling3-decode-kit.py" --world "$ling3_spark_world" \
+if [[ "$role" == coordinator && "$ling3_aot" == ON ]] && ((${native_hit:-0} == 0)); then
+  python3 "$source_dir/scripts/build/package-ling3-decode-kit.py" --role rtx \
+    --work "$build_dir/ling3-kit" --output "$output_dir/ling3"
+elif [[ -n "$ling3_spark_world" ]] && ((${native_hit:-0} == 0)); then
+  python3 "$source_dir/scripts/build/package-ling3-decode-kit.py" --role spark --world "$ling3_spark_world" \
     --work "$build_dir/ling3-kit" --output "$output_dir/ling3"
 fi
 # Publish this build's native outputs for the next build with the same key.

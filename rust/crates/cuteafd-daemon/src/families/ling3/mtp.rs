@@ -470,13 +470,13 @@ impl<'a> LingMtp<'a> {
             let input = l.input()?;
             // SAFETY: input, routes and the shared output were written on this stream; `x` is free
             // as the F32 narrowing target once the owner read its rows (stream order).
-            unsafe { experts.local(l.library, &l.k.add, layer, rows, input, (ids, weights), l.shared_output()?,
+            unsafe { experts.local(0, l.library, &l.k.add, layer, rows, input, (ids, weights), Some(l.shared_output()?),
                 l.delta()?, input, self.cfg.hidden, l.stream)? };
         } else {
             // SAFETY: the normalized rows and routes were written on this stream, which the staging
             // copies follow; the landing reduces into this workspace's planes on the same stream.
             let wave = unsafe { experts.send(layer, rows, cuteafd_transport::ExpertV2SourceKind::Decode, l.input()?,
-                (ids, weights), l.stream)? };
+                (ids, weights), l.delta()?, l.stream)? };
             unsafe { experts.land(wave, l.shared_output()?, l.delta()?, l.stream)? };
         }
         self.section(t, OP_TAIL, rows, width, &mut || {

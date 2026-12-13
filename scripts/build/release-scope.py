@@ -306,7 +306,7 @@ def requirements(repo, matrix, scope):
         elif family == 'lfm3':
             programs = {'lfm3'}
         elif family == 'ling3':
-            programs = {'ling3'}
+            programs = {'ling3'} | ({'ling32'} if dual else set())
         elif family == 'ergo':
             programs = {'ergo_attention', 'ergo_mxfp4', 'ergo_exl3', 'ergo_tp', 'dense_trellis_k6'}
         elif family == 'muse_spark':

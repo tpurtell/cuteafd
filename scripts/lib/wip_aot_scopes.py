@@ -1359,9 +1359,14 @@ def check_programs(family, path, role='coordinator', *,
                          f'twins other than exactly the hy4/hy4f live-rows namespace set')
     if family == 'lfm3' and not lfm3_manifest_ok(manifest):
         raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks the fused SM120 LFM3 programs')
-    if family == 'ling3' and not any(isinstance(p, dict) and p.get('family') == 'ling3' for p in programs):
-        raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks the Ling-3.2-flash programs; '
-                         'enable CUTEAFD_WIP_LING3_AOT=ON and rebuild')
+    if family == 'ling3':
+        present = {p.get('family') for p in programs if isinstance(p, dict)}
+        missing = {'ling3', 'ling32'} - present
+        if missing:
+            raise ValueError(
+                f'cannot seal coordinator slot for {family}: {path} lacks Ling-3.2-flash program families '
+                f'{sorted(missing)}; enable CUTEAFD_WIP_LING3_AOT=ON and rebuild'
+            )
     if family == 'ergo':
         present = {p.get('family') for p in programs if isinstance(p, dict)}
         missing = {'ergo_attention', 'ergo_mxfp4', 'ergo_exl3', 'ergo_tp', 'dense_trellis_k6'} - present

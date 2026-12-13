@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Build the Ling-3.2-flash Spark class banks and their role kit for one world.
+"""Build the Ling-3.2-flash class banks and their role kit (RTX or Spark).
 
-    package-ling3-decode-kit.py --world N --work DIR --output DIR/ling3
+    package-ling3-decode-kit.py --role rtx --work DIR --output DIR/ling3
+    package-ling3-decode-kit.py --role spark --world N --work DIR --output DIR/ling3
 
-Run from the source tree inside the Spark development container, without a GPU. Each bank
-(exact width x SwiGLU class) is captured, linked and sealed by its own exporter
+Run from the source tree inside the matching development container, without a GPU. Each bank
+(format x exact width x SwiGLU class) is captured, linked and sealed by its own exporter
 (python/tools/aot/ling3_decode_package.py); the kit then lists exactly those banks. OUTPUT is
 the directory a slot installs as share/ling3, beside PROGRAMS.json.
 """
@@ -24,15 +25,23 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "python/tools/lib"), str(ROOT / "python/tools/aot")]
 import ling3_decode_package as ling  # noqa: E402
 
-FORMAT = "exl3-k45-mul1"
+FORMATS = ling.FORMATS
 
 
 def spark_banks(world: int):
-    """Every bank a `world`-rank Spark group can hold: each whole-block width, both classes."""
+    """Every bank a `world`-rank Spark group can hold: both EXL3 and FP8 formats, all widths and classes."""
     banks = [bank for bank in ling.worklist()
-             if (bank.format, bank.role, bank.world) == (FORMAT, "spark", world)]
+             if bank.format in FORMATS and (bank.role, bank.world) == ("spark", world)]
     if not banks:
         raise SystemExit(f"Ling has no Spark class banks for a world of {world}")
+    return banks
+
+
+def rtx_banks():
+    """Every RTX onboarding bank: TP1 (w1280) and TP2 (w640) across both EXL3 and FP8 formats."""
+    banks = [bank for bank in ling.worklist() if bank.format in FORMATS and bank.role == "rtx"]
+    if not banks:
+        raise SystemExit("Ling has no RTX class banks")
     return banks
 
 
@@ -67,11 +76,19 @@ def build_bank(bank, work: Path, output: Path, links, revision: str, tree: str):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--world", type=int, required=True)
+    parser.add_argument("--role", choices=ling.ROLES, default="spark")
+    parser.add_argument("--world", type=int, default=None, help="Spark rank count (required for --role spark)")
     parser.add_argument("--work", type=Path, required=True, help="private capture directory, replaced")
     parser.add_argument("--output", type=Path, required=True, help="the kit directory, replaced")
     args = parser.parse_args()
-    banks = spark_banks(args.world)
+    if args.role == "spark":
+        if args.world is None:
+            raise SystemExit("--role spark requires --world N")
+        banks = spark_banks(args.world)
+    else:
+        if args.world is not None:
+            raise SystemExit("--role rtx packages both TP1 and TP2; omit --world")
+        banks = rtx_banks()
     links = link_args(platform.machine())
     missing = [str(path) for path in (links.cuda_include, links.cuda_libdir / "libcudart.so", links.cuda_driver,
                                       links.runtime) if not path.exists()]
@@ -84,9 +101,9 @@ def main():
     lock = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text())
     for bank in banks:
         build_bank(bank, work, output, links, lock["revision"], lock["source_tree_sha256"])
-    _, digest = ling.publish_kit("spark", output, banks)
+    _, digest = ling.publish_kit(args.role, output, banks)
     shutil.rmtree(work)
-    print(f"Ling Spark kit {digest}: {', '.join(bank.directory for bank in banks)}")
+    print(f"Ling {args.role} kit {digest}: {', '.join(bank.directory for bank in banks)}")
 
 
 if __name__ == "__main__":

@@ -339,11 +339,17 @@ pub fn prefill_limits(spark_ranks: usize) -> PrefillLimits {
     PrefillLimits { max_unit_rows: cache::PAGE_ROWS, capacities: &[cache::PAGE_ROWS as u32], ..shared }
 }
 
-/// The Spark workers' typed executions: decode and every prefill unit run the one m80 export.
+/// The Spark workers' typed executions for one fixed class-bank export capacity
+/// (`LingFixed64::EXL3_CAPACITY = 80` for EXL3 K4, `LingFixed64::FP8_CAPACITY = 64` for FP8).
+pub fn spark_executions_for(export: u32, decode_rows: u32, unit_rows: u64, waves: u64)
+    -> Result<cuteafd_core::spark_executions::SparkExecutions> {
+    crate::plan::spark_executions::admit_family("ling3", &[export], Some(decode_rows), unit_rows, waves)
+}
+
+/// The Spark workers' typed executions for EXL3 K4 class banks (fixed m80 export).
 pub fn spark_executions(decode_rows: u32, unit_rows: u64, waves: u64)
     -> Result<cuteafd_core::spark_executions::SparkExecutions> {
-    let export = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY as u32;
-    crate::plan::spark_executions::admit_family("ling3", &[export], Some(decode_rows), unit_rows, waves)
+    spark_executions_for(cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY as u32, decode_rows, unit_rows, waves)
 }
 
 impl Family for Ling3 {

@@ -183,6 +183,7 @@ pub struct Fp8ExpertTensors {
     /// projection members are contiguous and absent from this map.
     source_pitches: Arc<HashMap<String, usize>>,
     activations: Vec<cuteafd_core::FfnActivation>,
+    ling3: Option<crate::families::ling3::Ling3Config>,
     slice_layer: usize,
     coordinator: bool,
 }
@@ -571,12 +572,15 @@ impl Fp8ExpertTensors {
                 }
             }
         }
+        let mut ling3 = None;
         let activations = match crate::plan::family::detect(&checkpoint) {
             Some(family) if family.id() == "ling3" => {
                 let cfg = crate::families::ling3::Ling3Config::from_hf(&checkpoint.config)?;
                 let mtp = checkpoint.contains_tensor(&format!("model.layers.{}.eh_proj.weight", cfg.layers));
-                (0..cfg.layers + usize::from(mtp)).map(|layer| cfg.activation(layer, layer < cfg.first_dense, mtp)
-                    .with_context(|| format!("missing Ling activation at layer {layer}"))).collect::<Result<Vec<_>>>()?
+                let out = (0..cfg.layers + usize::from(mtp)).map(|layer| cfg.activation(layer, layer < cfg.first_dense, mtp)
+                    .with_context(|| format!("missing Ling activation at layer {layer}"))).collect::<Result<Vec<_>>>()?;
+                ling3 = Some(cfg);
+                out
             }
             Some(family) if family.id() == "step5" => {
                 crate::plan::families::step5::Config::parse(&checkpoint)?.activation
@@ -603,7 +607,7 @@ impl Fp8ExpertTensors {
         };
         let mut catalog = Self { reader: Default::default(), snapshot: snapshot.to_path_buf(), shape, prefix: prefix.to_string(), mtp_layers, compressed_nvfp4, dynamic_nvfp4: false,
             format: ExpertFormat::Fp8Block128, package_family: crate::plan::family::detect(&checkpoint).map(|family| family.id()),
-            tensors: Arc::new(tensors), source_pitches: Arc::new(source_pitches), activations,
+            tensors: Arc::new(tensors), source_pitches: Arc::new(source_pitches), activations, ling3,
             slice_layer: first_selected_layer(shape, layers), coordinator: false };
         let first_layer = layers.and_then(|selected| selected.first().copied()).unwrap_or(shape.first_layer);
         let first = catalog.name(first_layer, 0, catalog.first_projection());
@@ -684,6 +688,10 @@ impl Fp8ExpertTensors {
 
     pub fn format(&self) -> ExpertFormat {
         self.format
+    }
+
+    pub fn ling3(&self) -> Option<&crate::families::ling3::Ling3Config> {
+        self.ling3.as_ref()
     }
 
     pub fn dynamic_nvfp4(&self) -> bool { self.dynamic_nvfp4 }
@@ -1759,7 +1767,7 @@ mod tests {
     fn catalog(format: ExpertFormat, intermediate: usize) -> Fp8ExpertTensors {
         let shape = RoutedExpertShape { layers: 78, first_layer: 3, experts: 256, topk: 8, hidden: 6144, intermediate,
             draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::SiluUnclamped };
-        Fp8ExpertTensors { reader: Default::default(), snapshot: PathBuf::new(), shape, prefix: "model.".into(), mtp_layers: false, compressed_nvfp4: false, dynamic_nvfp4: false, format, package_family: None,
+        Fp8ExpertTensors { reader: Default::default(), snapshot: PathBuf::new(), shape, prefix: "model.".into(), mtp_layers: false, compressed_nvfp4: false, dynamic_nvfp4: false, format, package_family: None, ling3: None,
             tensors: Arc::new(HashMap::new()), source_pitches: Default::default(), activations: Vec::new(), slice_layer: 0, coordinator: false }
     }
 

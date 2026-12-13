@@ -212,7 +212,8 @@ fn settings(cfg: &Ling3Config, slots: u64, marks: u64, decode_rows: u64, record:
     recipe::Settings { context: p::Context::resolve(cfg.max_position, None), pool: None, target: None, slots, marks,
         decode_rows, prefill: p::PrefillShape { rows: 1024, waves: 2 }, record, state: KdaState::F32,
         onboard: p::Pin::Auto, mtp: true, vision: false, graphs: true, host_prefix: None,
-        replies: Default::default(), weight_limit: None, peer_diagnostics: false }
+        replies: Default::default(), spark_ingress: cuteafd_core::SparkIngress::Bf16,
+        weight_limit: None, peer_diagnostics: false }
 }
 
 fn budgets(gpus: usize, sparks: usize, spark_bytes: u64) -> Vec<p::Budget> {
@@ -467,9 +468,25 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
     assert_eq!(spec["artifact_requirements"]["spark_packages"], json!({}));
     assert_eq!(spec["spark_roles"][0]["layers"].as_array().unwrap().len(), 68);
     assert_eq!((&spec["executable"], &spec["wip_launchable"]), (&json!(false), &json!(true)), "Planned: WIP launches only");
-    // Layouts serve binds no owners for stay sizing-only.
+    // Layouts served by #768: 1 or 2 RTX, RTX onboarding (including TP2), and official FP8.
     use crate::plan::MediaMode::{Auto, Off};
-    for (gpus, sparks, onboard, mtp, vision) in [(1, 4, 1, 0, Off), (1, 4, 0, 1, Off), (2, 4, 0, 0, Off), (1, 4, 0, 0, Auto)] {
+    for (gpus, sparks, onboard) in [(1, 4, 1), (2, 4, 0), (2, 4, 2)] {
+        let mut options = cluster(gpus, sparks);
+        options.vision = Off;
+        let layout = options.layout.as_mut().unwrap();
+        (layout.native_mtp_layers, layout.onboard) = (0, Some(crate::placement::OnboardSetting::Layers(onboard)));
+        let report = input.plan(&options).unwrap();
+        assert!(report.sizing_admitted && report.wip_launchable(),
+            "{gpus} RTX + {sparks} Sparks onboard {onboard}: {:?}", report.hints);
+        assert_eq!(report.onboard_layers, Some(onboard));
+        assert_eq!(report.attention_placement, if gpus == 1 {
+            crate::placement::AttentionPlacement::Heads
+        } else {
+            crate::placement::AttentionPlacement::Layers
+        });
+    }
+    // Layouts serve binds no owners for (MTP, vision) stay sizing-only.
+    for (gpus, sparks, onboard, mtp, vision) in [(1, 4, 0, 1, Off), (1, 4, 0, 0, Auto)] {
         let mut options = cluster(gpus, sparks);
         options.vision = vision;
         let layout = options.layout.as_mut().unwrap();
@@ -501,10 +518,27 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
     for record in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
         assert!(!launchable(SparkReplyFormats::default(), record), "{record:?}");
     }
-    // The official FP8 experts have no Spark backend.
+    // Official FP8 class banks are admitted in deployment alongside EXL3 K4; unknown packages stay refused.
     served.experts.as_mut().unwrap().package = super::PACKAGE_FP8.into();
+    let fp8_spec = serde_json::to_value(
+        crate::plan::deployment::DeploymentSpec::from_report(&served, &deployment).unwrap()
+    ).unwrap();
+    assert_eq!(fp8_spec["spark_expert_world"], 4);
+    assert_eq!(fp8_spec["artifact_requirements"]["spark_packages"], json!({}));
+    served.experts.as_mut().unwrap().package = "ling3:unknown".into();
     let refusal = crate::plan::deployment::DeploymentSpec::from_report(&served, &deployment).err().unwrap();
-    assert!(refusal.to_string().contains("EXL3 K4 class banks only"), "{refusal}");
+    assert!(refusal.to_string().contains("EXL3 K4 or official FP8"), "{refusal}");
+    // Official FP8 inventory on 2x RTX + 8 Sparks admits with auto onboarding and Layers attention.
+    let mut fp8_opts = cluster(2, 8);
+    fp8_opts.vision = Off;
+    let fp8_layout = fp8_opts.layout.as_mut().unwrap();
+    fp8_layout.native_mtp_layers = 0;
+    fp8_layout.onboard = Some(crate::placement::OnboardSetting::Auto);
+    let fp8_report = source.plan(&fp8_opts).unwrap();
+    assert!(fp8_report.fits && fp8_report.sizing_admitted && fp8_report.wip_launchable(),
+        "FP8 2xRTX + 8 Sparks: {:?}", fp8_report.hints);
+    assert_eq!(fp8_report.attention_placement, crate::placement::AttentionPlacement::Layers);
+    assert!(fp8_report.onboard_layers.unwrap_or(0) > 0, "auto onboarding places routed layers on 2x RTX");
 }
 
 // Review #1483 R1 findings, one named test each.
@@ -788,4 +822,35 @@ fn tiny_ling_catalog_does_not_authorize_official_packages() {
         LingHome { world: 2, layers: &layers }).unwrap_err();
     assert!(error.to_string().contains("Ling packages require"), "{error:#}");
     assert!(crate::plan::experts::spark_serving_recipe("ling3:fp8", 512, 2).is_err());
+}
+
+#[test]
+fn tp2_stream_slabs_charge_peer_abort_stream_on_both_coordinator_gpus() {
+    let dir = tiny_snapshot(false);
+    let input = PlanInput::open(dir.path()).unwrap();
+    let c = cfg();
+    // Exact live stream counts per GPU across 1x/2x RTX, 0/4 Sparks, host prefix off/on.
+    assert_eq!(recipe::live_streams(1, 0, 4, true), 6);
+    assert_eq!(recipe::live_streams(1, 0, 4, false), 4);
+    assert_eq!(recipe::live_streams(1, 0, 0, true), 5);
+    assert_eq!(recipe::live_streams(2, 0, 4, true), 7);
+    assert_eq!(recipe::live_streams(2, 1, 4, true), 6);
+    assert_eq!(recipe::live_streams(2, 0, 4, false), 5);
+    assert_eq!(recipe::live_streams(2, 1, 4, false), 4);
+    assert_eq!(recipe::live_streams(2, 0, 0, true), 6);
+    assert_eq!(recipe::live_streams(2, 1, 0, true), 6);
+    // In 2x RTX + 4 Sparks + host prefix, GPU 1 crosses the 5 -> 6 stream slab boundary (4 MiB).
+    let inv = header_inventory(&c, input.checkpoint(), false, 2, 4).unwrap();
+    let mut s = settings(&c, 16, 4, 64, cuteafd_core::MlaKvLayout::Fp8);
+    s.host_prefix = Some((64 << 20, 16 << 20));
+    let contract = recipe::contract(&c, &inv, &s, 1024).unwrap();
+    for (gpu, expected_streams, expected_mib) in [(0usize, 7u64, 4u64), (1, 6, 4)] {
+        let allowance = contract.components.iter().find_map(|component| match &component.kind {
+            p::ComponentKind::Allowance(a) if a.location == p::Location::coordinator(gpu as u8)
+                && a.source.starts_with("ling3/driver-stream-slabs/") => Some(a),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing stream-slab allowance for gpu {gpu}"));
+        assert!(allowance.source.contains(&format!("({expected_streams} live streams)")), "{}", allowance.source);
+        assert_eq!(allowance.bytes, expected_mib << 20, "gpu {gpu}");
+    }
 }

@@ -479,8 +479,16 @@ pub(crate) struct Fp8Modules {
     bf16_directory: Option<PathBuf>,
     module: Fp8MoeModule,
     bf16: Option<Fp8MoeModule>,
+    /// True when `module` came from an authenticated role kit (e.g., Ling FP8
+    /// Spark class banks), so `prepare_with_modules` checks `module.info()`
+    /// directly without re-opening `directory` unsealed.
+    sealed: bool,
 }
 impl Fp8Modules {
+    pub(crate) fn from_sealed(directory: &Path, module: Fp8MoeModule) -> Self {
+        Self { directory: directory.into(), bf16_directory: None, module, bf16: None, sealed: true }
+    }
+
     pub(crate) fn segment_pinned_bytes(&self, extent: cuteafd_core::OwnerExtent) -> Result<usize> {
         Ok(if segment_rows(&self.module, extent).is_some() { extent.staging_rows as usize * 16 } else { 0 })
     }
@@ -510,7 +518,7 @@ impl Fp8Modules {
         // SAFETY: the sibling has the same trusted-package/current-device contract.
         let bf16 = bf16_directory.map(|path| unsafe { load_module(path, policy) }).transpose()?;
         Ok(Self { directory: directory.into(), bf16_directory: bf16_directory.map(Path::to_owned),
-            module, bf16 })
+            module, bf16, sealed: false })
     }
 }
 
@@ -642,9 +650,12 @@ impl<'a> Fp8Weights<'a> {
         for &layer in layers {
             tensors.validate_layer(layer)?;
         }
-        package_metadata(directory, tensors, layers, tp, rank, slicing)?;
-        if let Some(directory) = bf16_directory {
+        let is_sealed = modules.as_ref().is_some_and(|m| m.sealed);
+        if !is_sealed {
             package_metadata(directory, tensors, layers, tp, rank, slicing)?;
+            if let Some(directory) = bf16_directory {
+                package_metadata(directory, tensors, layers, tp, rank, slicing)?;
+            }
         }
         let modules = match modules {
             Some(modules) => modules,

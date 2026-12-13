@@ -416,13 +416,19 @@ impl<'a> Layer<'_, 'a> {
         }
     }
 
-    /// Copy the peer's landed BF16 rows in `recv` into this rank's `plane`.
+    /// Copy the peer's landed BF16 rows in `recv` into this rank's `plane`: live rows only
+    /// in bucketed decode (`copy_rows_live_async`), and SM-ordered on decode-sized payloads.
     fn adopt(&self, recv: Buffer, plane: &'static str) -> Result<()> {
         let dst = self.hidden(plane)?;
         let src = crate::shared::prefix::view(recv, 0, dst.bytes)?;
         // SAFETY: the rows landed before this stream's matching wait; the receive slot and the
-        // plane are disjoint owners of this rank's device, ordered on its stream.
-        unsafe { self.library.copy_d2d_async(dst, src, dst.bytes, self.stream) }
+        // plane are disjoint owners of this rank's device, ordered on its stream, and a non-null
+        // live step header lives on this device for every replay of its capture.
+        unsafe {
+            crate::shared::memory::device::copy_device_rows_ordered(
+                self.library, dst, src, self.cfg.hidden * 2, self.rows, self.live, self.stream,
+            )
+        }
     }
 }
 
@@ -445,6 +451,14 @@ impl Layer<'_, '_> {
             Local::Dense => self.dense(layer),
             Local::Shared => self.shared(layer),
             Local::ReduceShared => self.reduce(self.peer()?.ffn, self.shared_output()?),
+            Local::ReduceLocalFfn => {
+                let peer = self.peer()?;
+                ensure!(peer.rank == 0, "Ling ReduceLocalFfn runs on rank 0");
+                let routed_peer = crate::shared::prefix::view(peer.ffn, 0, self.rows * self.cfg.hidden * 2)?;
+                let scratch = self.hidden("x")?;
+                self.add(self.delta()?, routed_peer, scratch)?;
+                self.add(scratch, self.shared_output()?, self.delta()?)
+            }
             Local::Router => self.router(layer),
             Local::ResidualFfn => self.residual(true),
             Local::ResidualFfnPeer => {
@@ -644,5 +658,23 @@ mod tests {
         assert_eq!(whole, [(4096, 4096), (4096, 640), (4096, 5120), (1536, 12288), (8192, 4096)]);
         // A rank that owns no MLA layer binds no MLA projection.
         assert!(!projection_shapes(&cfg, 2, false).0.contains(&(1536, 12288)));
+    }
+
+    /// TP2 peer adoption (`AdoptHidden` / `AdoptUpdate`) and peer FFN reductions must never copy
+    /// padded bucket tails: `adopt` routes through `copy_device_rows_ordered` (live-row copy in
+    /// bucketed decode, SM-ordered copy on exact decode), and `ReduceLocalFfn`/`ResidualFfnPeer`
+    /// launch through `self.add` (`launch_live` when bucketed).
+    #[test]
+    fn tp2_adoption_and_local_ffn_reduction_honor_live_rows_contract() {
+        let source = include_str!("layers.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let adopt = source.split("fn adopt(&self,").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(adopt.contains("copy_device_rows_ordered("), "adopt must use ordered live-row copy");
+        assert!(!adopt.contains("copy_d2d_async("), "adopt must not perform full-rung D2D copies");
+        assert!(adopt.contains("self.cfg.hidden * 2, self.rows, self.live, self.stream"));
+        let reduce_local = source.split("Local::ReduceLocalFfn => {").nth(1).unwrap().split("\n            }\n").next().unwrap();
+        assert!(reduce_local.contains("self.add(self.delta()?, routed_peer, scratch)?"));
+        assert!(reduce_local.contains("self.add(scratch, self.shared_output()?, self.delta()?)"));
+        let residual_peer = source.split("Local::ResidualFfnPeer => {").nth(1).unwrap().split("\n            }\n").next().unwrap();
+        assert!(residual_peer.contains("self.add(self.hidden(\"update\")?, delta, self.hidden(\"hidden\")?)"));
     }
 }

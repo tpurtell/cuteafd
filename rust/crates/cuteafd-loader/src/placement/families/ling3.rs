@@ -84,6 +84,8 @@ pub struct Settings {
     /// Host-tier prefix quota and chunk.
     pub host_prefix: Option<(u64, u64)>,
     pub replies: cuteafd_core::spark_reply::SparkReplyFormats,
+    /// Wire ingress for Spark-hosted routed layers (`Bf16` for EXL3 K4, `Fp8K32` for official FP8).
+    pub spark_ingress: cuteafd_core::SparkIngress,
     pub weight_limit: Option<placement::ResidentWeights>,
     pub peer_diagnostics: bool,
 }
@@ -117,6 +119,14 @@ pub fn page_bytes(cfg: &Ling3Config, s: &Settings, gpu: usize, gpus: usize) -> u
     let mla = MlaPages::new(cfg, gpu, gpus, s.record);
     let mtp = if s.mtp && gpu == head_rank(gpus) { cache::mtp_page_bytes(cfg, s.record) } else { 0 };
     mla.page_bytes() + mtp
+}
+
+/// Peak live CUDA streams per coordinator GPU: compute lane, KDA zeroing,
+/// PrefixCopies, plus PeerExchange abort publisher on a pair, Spark intake
+/// on GPU 0 when Sparks serve, and HostCopyEngine store/restore on every GPU
+/// when host prefix offload is active.
+pub fn live_streams(gpus: usize, gpu: usize, sparks: usize, host_prefix: bool) -> u64 {
+    3 + u64::from(gpus == 2) + u64::from(gpu == 0 && sparks > 0) + 2 * u64::from(host_prefix)
 }
 
 /// Coordinator and Spark components, variables and requirements of one request.
@@ -196,6 +206,14 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             components.push(Component::allocation(Allocation::buffer(&id, location, bytes, live, Category::Kv,
                 "MLA records"), mla_curve(bytes, mla.layers, maximum), false, maximum));
         }
+        // Compute, KDA zeroing and PrefixCopies live even without retention.
+        // PeerExchange adds one abort publisher stream per GPU on a pair;
+        // Spark intake adds one on GPU 0 when Sparks serve; host prefix adds
+        // its store/restore pair on every GPU.
+        let streams = live_streams(gpus, gpu, inv.sparks, s.host_prefix.is_some());
+        allowances.push(p::Allowance { location, bytes: p::cuda_stream_slab_bytes(streams)?,
+            lifetime: Lifetime::RESIDENT, assumed: false,
+            source: format!("ling3/driver-stream-slabs/gpu{gpu} ({streams} live streams)") });
         if s.graphs {
             allowances.push(p::Allowance { location, bytes: PROVISIONAL_GRAPHS[gpus - 1],
                 lifetime: Lifetime { first: Phase::Warmup, last: Phase::Growth },
@@ -454,7 +472,7 @@ pub fn geometry(cfg: &Ling3Config) -> cuteafd_core::ExpertGeometry {
         activation: cuteafd_core::ExpertActivation::SiluUnclamped }
 }
 
-/// The Spark endpoint on GPU 0 at the admitted unit (BF16 ingress).
+/// The Spark endpoint on GPU 0 at the admitted unit (`Bf16` for EXL3, `Fp8K32` for official FP8).
 pub fn spark_link(cfg: &Ling3Config, ranks: usize, s: &Settings) -> Result<Vec<placement::PreparedSparkLink>, Refusal> {
     use placement::{PreparedSparkLink, SparkEndpointOwners, SparkIntakeCandidates};
     let geometry = geometry(cfg);
@@ -462,7 +480,7 @@ pub fn spark_link(cfg: &Ling3Config, ranks: usize, s: &Settings) -> Result<Vec<p
     Ok(vec![PreparedSparkLink::endpoint("ling3.spark", 0, SparkEndpointOwners { ranks, geometry,
         endpoint: cuteafd_core::SparkEndpoint { ring_depth: None,
             capacity: u32::try_from(s.prefill.rows).map_err(|_| Refusal::Overflow("ling3 transport rows"))?,
-            ingress: cuteafd_core::SparkIngress::Bf16, partial_reply_bytes: None },
+            ingress: s.spark_ingress, partial_reply_bytes: None },
         rings: cuteafd_core::SparkRings { max_frame_bytes: rings.max_frame_bytes, depth: rings.depth,
             slot_bytes: rings.slot_bytes, alignment: rings.alignment } },
         usize::try_from(s.prefill.waves).map_err(|_| Refusal::Overflow("ling3 transport waves"))?,
