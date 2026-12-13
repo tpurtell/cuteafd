@@ -829,3 +829,50 @@ fn mtp_experts_never_select_the_fitq_t2p5_package() {
     assert!(routed_fitq_t2p5(&checkpoint(FITQ_T2P5, 4)));
     assert!(!routed_fitq_t2p5(&checkpoint(3, 4)));
 }
+
+fn drafter_snapshot(codebook: &'static str, bits: usize) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    testing::write_qwen4_moe_mc_snapshot_with_drafter(dir.path(), codebook, bits);
+    dir
+}
+
+/// Match MCQ pilot #13908's full MCG K4 inventory and exercise the same
+/// gate/up/down geometry with K2 routed experts in both compact views.
+#[test]
+fn mc_drafter_fixture_follows_the_pilot_and_package_width() -> anyhow::Result<()> {
+    use cuteafd_core::DType::{Bf16, F16, I16, I32};
+    const PREFIX: &str = "mtp.layers.0.mlp.experts.";
+    for bits in [4, 2] {
+        let dir = drafter_snapshot("mcg", bits);
+        let mut compact_shard = None;
+        for view in [CoreView::Original, CoreView::Fp8Compact, CoreView::K8Compact, CoreView::K6Compact] {
+            let selected = CheckpointView::select(dir.path(), view)?;
+            let cp = Checkpoint::open_view(&selected)?;
+            let experts = cp.tensors.iter().filter_map(|t| t.meta.name.strip_prefix(PREFIX)
+                .map(|key| (key, t))).collect::<std::collections::BTreeMap<_, _>>();
+            if !view.compact() {
+                assert_eq!(experts.len(), 2);
+                for (name, shape) in [("gate_up_proj", [256, 1024, 2048]), ("down_proj", [256, 2048, 512])] {
+                    let meta = &experts[name].meta;
+                    assert_eq!(meta.dtype, Bf16);
+                    assert_eq!(meta.shape, shape);
+                }
+                continue;
+            }
+            assert_eq!(experts.len(), 256 * 3 * 4);
+            for expert in 0..256 {
+                for (proj, n, k) in [("gate", 512, 2048), ("up", 512, 2048), ("down", 2048, 512)] {
+                    for (suffix, dtype, shape) in [("trellis", I16, vec![k / 16, n / 16, 16 * bits]),
+                        ("suh", F16, vec![k]), ("svh", F16, vec![n]), ("mcg", I32, vec![])] {
+                        let key = format!("{expert}.{proj}_proj.{suffix}");
+                        let tensor = experts[key.as_str()];
+                        assert_eq!(tensor.meta.dtype, dtype, "{key}");
+                        assert_eq!(tensor.meta.shape, shape, "{key}");
+                        assert_eq!(compact_shard.get_or_insert_with(|| tensor.shard.clone()), &tensor.shard);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}

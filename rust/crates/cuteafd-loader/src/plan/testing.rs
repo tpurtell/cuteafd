@@ -2166,6 +2166,15 @@ pub fn write_mc_snapshot(dir: &Path, config: &Value, tensors: &[Tensor],
 pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor],
     target: &std::collections::BTreeMap<String, Vec<usize>>,
     mtp: &std::collections::BTreeMap<String, Vec<usize>>) {
+    write_mc_views(dir, config, tensors, target, mtp, &[], &[]);
+}
+
+// The drafter experts in #718 change both their names and their packing across
+// views. They cannot be represented by the one-to-one dense-core conversion.
+fn write_mc_views(dir: &Path, config: &Value, tensors: &[Tensor],
+    target: &std::collections::BTreeMap<String, Vec<usize>>,
+    mtp: &std::collections::BTreeMap<String, Vec<usize>>,
+    native_draft: &[Tensor], compact_draft: &[Tensor]) {
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
     let shapes = target.iter().chain(mtp).map(|(name, shape)| (name.clone(), shape.clone())).collect::<BTreeMap<_, _>>();
@@ -2184,6 +2193,7 @@ pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor]
     let shared_names = shared.iter().map(|(name, ..)| name.as_str()).collect::<BTreeSet<_>>();
     for name in shared_names { h.update(format!("{name}\0{shard}\n")); }
     let shared_digest = format!("{:x}", h.finalize());
+    let draft_names = compact_draft.iter().map(|t| t.0.as_str()).collect::<BTreeSet<_>>();
     let mut variants = Vec::new();
     let codebook = config.get("quantization_config")
         .and_then(|q| q.get("codebook"))
@@ -2208,15 +2218,19 @@ pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor]
                 generated_core.push(tensor);
             }
         }
+        let draft = if bits == 16 { native_draft } else { compact_draft };
+        core.extend(draft.iter().map(|t| t.0.clone()));
+        generated_core.extend_from_slice(draft);
         // The view needs the same ordered shared and private descriptors;
         // it does not need three owned copies of the shared expert inventory.
         let active = || shared.iter().chain(generated_core.iter());
         let core_shard = format!("core{suffix}.safetensors");
         let core_set = core.iter().collect::<std::collections::BTreeSet<_>>();
-        let compact_mtp = |name: &str| bits != 16 && has_member_prefix(&mtp_stems, name);
+        let compact_mtp = |name: &str| bits != 16 && (has_member_prefix(&mtp_stems, name)
+            || draft_names.contains(name));
         write_safetensors(&dir.join(&core_shard), &active().filter(|t|
             core_set.contains(&t.0) && !compact_mtp(&t.0)).cloned().collect::<Vec<_>>());
-        if bits != 16 && !mtp.is_empty() {
+        if (bits != 16 && !mtp.is_empty()) || (bits == 8 && !compact_draft.is_empty()) {
             write_safetensors(&dir.join("compact-mtp.safetensors"), &active()
                 .filter(|t| compact_mtp(&t.0)).cloned().collect::<Vec<_>>());
         }
@@ -2237,7 +2251,17 @@ pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor]
         if bits == 16 && !mtp.is_empty() { compact.as_object_mut().unwrap().remove("mtp_bits"); }
         cfg["quantization_config"] = compact.clone();
         cfg["transformers_weights"] = json!(index_name);
-        let quant = exl3_manifest(&compact, &projections);
+        let mut quant = exl3_manifest(&compact, &projections);
+        if bits == 16 {
+            for (name, dtype, shape) in native_draft {
+                quant["retained_native_tensors"][name] = json!({"dtype":dtype, "shape":shape});
+            }
+        } else if !compact_draft.is_empty() {
+            for (stem, _, k, n) in projections.iter().filter(|(stem, ..)| stem.starts_with("mtp.")) {
+                quant["tensor_storage"][stem]["in_features"] = json!(k);
+                quant["tensor_storage"][stem]["out_features"] = json!(n);
+            }
+        }
         let mut hashes = BTreeMap::new();
         for (name, value) in [(&config_name, cfg), (&quant_name, quant), (&index_name, json!({"weight_map":weights}))] {
             let bytes = serde_json::to_vec(&value).unwrap();
@@ -2691,11 +2715,21 @@ pub fn exl3_codebook(name: &str, n: usize, k: usize, bits: usize, codebook: &str
 /// original, K6/K8 trellis over the keep-list). Headers only: payloads are sparse holes.
 pub fn write_qwen4_moe_mc_snapshot(dir: &Path, codebook: &'static str, bits: usize) {
     header_templates::snapshot(dir, &format!("qwen4-moe-mc-{codebook}-k{bits}-v2"), |dir| {
-        write_qwen4_moe_mc_snapshot_uncached(dir, codebook, bits)
+        write_qwen4_moe_mc_snapshot_uncached(dir, codebook, bits, false)
     });
 }
 
-fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, bits: usize) {
+/// MCQ #718: retain the two BF16 stacks in original and index one packed
+/// expert shard from both compact views at the target package's routed width.
+pub fn write_qwen4_moe_mc_snapshot_with_drafter(dir: &Path, codebook: &'static str, bits: usize) {
+    header_templates::snapshot(dir, &format!("qwen4-moe-mc-{codebook}-k{bits}-drafter-v1"), |dir| {
+        write_qwen4_moe_mc_snapshot_uncached(dir, codebook, bits, true)
+    });
+}
+
+fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, bits: usize, drafter: bool) {
+    let mut native_draft = Vec::new();
+    let mut compact_draft = Vec::new();
     use crate::families::qwen4::{Qwen4Attention, Qwen4Config};
     let config = qwen4_moe_mc_config(codebook, bits);
     let cfg = Qwen4Config::from_moe_hf(&config).expect("qwen4_moe geometry");
@@ -2744,14 +2778,16 @@ fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, bits: usize)
                 }
                 tensors.push(t(name, "BF16", &shape));
             }
-            if root == "mtp" {
-                tensors.push(t(format!("{stem}.mlp.experts.gate_up_proj"), "BF16", &[cfg.experts, 2 * i, h]));
-                tensors.push(t(format!("{stem}.mlp.experts.down_proj"), "BF16", &[cfg.experts, h, i]));
-                continue;
-            }
+            let routed = if root == "mtp" {
+                let original = if drafter { &mut native_draft } else { &mut tensors };
+                original.push(t(format!("{stem}.mlp.experts.gate_up_proj"), "BF16", &[cfg.experts, 2 * i, h]));
+                original.push(t(format!("{stem}.mlp.experts.down_proj"), "BF16", &[cfg.experts, h, i]));
+                if !drafter { continue; }
+                &mut compact_draft
+            } else { &mut tensors };
             for expert in 0..cfg.experts {
                 for (proj, n, k) in [("gate", i, h), ("up", i, h), ("down", h, i)] {
-                    tensors.extend(exl3_codebook(&format!("{stem}.mlp.experts.{expert}.{proj}_proj"), n, k, bits,
+                    routed.extend(exl3_codebook(&format!("{stem}.mlp.experts.{expert}.{proj}_proj"), n, k, bits,
                         codebook));
                 }
             }
@@ -2797,7 +2833,7 @@ fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, bits: usize)
             tensors.push(t(format!("{root}.{norm}.bias"), "BF16", &[1152]));
         }
     }
-    write_mc_snapshot(dir, &config, &tensors, &core);
+    write_mc_views(dir, &config, &tensors, &core, &Default::default(), &native_draft, &compact_draft);
     // The manifest's codebook declaration (#607 contract 5.1): MCG/MUL1 name their multiplier,
     // FITQ requires its feature and declares none.
     let path = dir.join(super::checkpoint::mc::MC_MANIFEST);
