@@ -1,6 +1,6 @@
 //! #560 Qwen4 MoE warm DFlash2 mark contract. No allocator or copy submission lives here.
-//! The warm option remains unavailable until the combined device/host admission and
-//! ordered capture/restore are installed together.
+//! The target is any immutable Qwen4 MoE publication in the trusted HF cache (the official
+//! FP8 release or an MC quant at any served core view, #616); the drafter stays pinned.
 use crate::families::glm5::draft_physical::{GlmDflashConfig, RING};
 use crate::plan::checkpoint::CoreView;
 use anyhow::{Context, Result, ensure};
@@ -18,8 +18,6 @@ const KV_HEADS: usize = 2;
 const HEAD_DIM: usize = 128;
 const MODEL_ID: &str = "RadixArk/Qwen4-35B-A3B-Dflash2";
 const REVISION: &str = "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8";
-const TARGET_MODEL: &str = "Qwen/Qwen4-35B-A3B-FP8";
-const TARGET_REVISION: &str = "96ea0a8503cae69ab63ba4710bce595e50d2998e";
 /// B10's next-layer mixed-input tap, checkpoint-native BF16 body, K then V raw planes,
 /// same modulo positions in the live ring and the saved mark. A semantic/layout change
 /// must bump this discriminant, even when the byte extents happen to match.
@@ -422,7 +420,8 @@ impl WarmTargetIdentity {
     /// Bind the actual published target's selected metadata and every indexed
     /// weight blob, including its PLE and expert tensors. Under the trusted
     /// HF/SparkNest immutable blob contract, no target body scan is needed.
-    /// Initial qualification is confined to the original official FP8 target.
+    /// Any Qwen4 MoE publication at a commit revision of the trusted cache: the
+    /// official FP8 release or an MC quant (its manifest too) at the served core view.
     pub fn from_checkpoint(
         checkpoint: &crate::plan::checkpoint::Checkpoint,
         trusted_hf_home: &Path,
@@ -432,13 +431,9 @@ impl WarmTargetIdentity {
         ensure!(cfg.architecture == super::config::Qwen4Architecture::Moe
             && kv.bms_layout().is_none(), "warm DFlash2 requires non-BMS Qwen4 MoE");
         let view = checkpoint.view.as_ref().context("warm DFlash2 requires a validated target view")?;
-        ensure!(view.mode() == CoreView::Original && !view.is_mc(),
-            "warm DFlash2 initially requires the original official target core");
-        let repo = crate::model_cache_dir(trusted_hf_home, TARGET_MODEL);
-        let expected = repo.join("snapshots").join(TARGET_REVISION);
-        ensure!(checkpoint.snapshot == expected && view.snapshot() == expected,
-            "warm DFlash2 requires {TARGET_MODEL}@{TARGET_REVISION} in the trusted cache");
-        let meta = fs::symlink_metadata(&expected)?;
+        let (repo, publication, revision) = trusted_publication(trusted_hf_home, &checkpoint.snapshot)?;
+        ensure!(view.snapshot() == checkpoint.snapshot, "warm DFlash2 target view belongs to another snapshot");
+        let meta = fs::symlink_metadata(&checkpoint.snapshot)?;
         ensure!(meta.is_dir() && !meta.file_type().is_symlink(),
             "warm DFlash2 target requires immutable revision directory");
         ensure!(super::Qwen4Config::from_config(&checkpoint.config)? == *cfg,
@@ -446,21 +441,22 @@ impl WarmTargetIdentity {
         ensure!(!checkpoint.weight_map.is_empty(), "warm DFlash2 target weight index is absent");
         let files: std::collections::BTreeSet<&str> = checkpoint.weight_map.values().map(String::as_str)
             .chain([view.config_name(), view.index_name()])
+            .chain(view.is_mc().then_some(crate::plan::checkpoint::mc::MC_MANIFEST))
             .chain(view.quant_names().iter().map(String::as_str)).collect();
         let mut hash = Sha256::new();
-        for field in [b"qwen4-warm-target-v1".as_slice(), TARGET_MODEL.as_bytes(), TARGET_REVISION.as_bytes(),
+        for field in [b"qwen4-warm-target-v2".as_slice(), publication.as_bytes(), revision.as_bytes(),
             view.fingerprint().as_bytes(), view.mode().name().as_bytes()] {
             frame(&mut hash, field);
         }
         for name in files {
             ensure!(Path::new(name).components().count() == 1 && !name.starts_with('.'),
                 "unsupported warm DFlash2 target shard/metadata path {name}");
-            let file = expected.join(name);
+            let file = checkpoint.snapshot.join(name);
             let link = fs::read_link(&file).with_context(|| format!("target blob {name}"))?;
             let id = link.file_name().and_then(|n| n.to_str()).context("target blob identity absent")?;
             ensure!(matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
                 "invalid target blob identity for {name}");
-            let blob = published_blob(&repo, &file, id)?;
+            let blob = published_blob(repo, &file, id)?;
             frame(&mut hash, name.as_bytes());
             frame(&mut hash, blob.as_bytes());
             // Bind SparkNest's resolved immutable content key as well as the
@@ -478,6 +474,25 @@ impl WarmTargetIdentity {
                 .with_split(cuteafd_core::KvSplit::layers(1)),
         })
     }
+}
+
+/// The publication a target snapshot path names inside the trusted cache:
+/// `<hf_home>/hub/models--<org>--<name>/snapshots/<commit>`. Returns the repo
+/// directory, its cache name and the commit; anything else (a mutable local
+/// copy, a branch-named directory, another cache) is refused.
+fn trusted_publication<'p>(trusted_hf_home: &Path, snapshot: &'p Path) -> Result<(&'p Path, &'p str, &'p str)> {
+    let refused = || format!("warm DFlash2 target {} must be a commit snapshot in the trusted cache {}",
+        snapshot.display(), trusted_hf_home.display());
+    let revision = snapshot.file_name().and_then(|n| n.to_str()).with_context(refused)?;
+    ensure!(revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "{}", refused());
+    let snapshots = snapshot.parent().filter(|p| p.file_name() == Some(std::ffi::OsStr::new("snapshots"))).with_context(refused)?;
+    let repo = snapshots.parent().with_context(refused)?;
+    let publication = repo.file_name().and_then(|n| n.to_str())
+        .filter(|name| name.strip_prefix("models--").is_some_and(|id| id.contains("--")))
+        .with_context(refused)?;
+    ensure!(repo.parent() == Some(trusted_hf_home.join("hub").as_path()), "{}", refused());
+    Ok((repo, publication, revision))
 }
 
 /// One typed warm launch witness shared by the actual planner and runtime.
@@ -600,6 +615,10 @@ mod tests {
     use super::*;
     use crate::families::qwen4::Qwen4Config;
     use crate::placement::families::qwen4::host::prefix_geometry;
+
+    /// The first qualified target publication (#560), used by the explicit installed checks.
+    const TARGET_MODEL: &str = "Qwen/Qwen4-35B-A3B-FP8";
+    const TARGET_REVISION: &str = "96ea0a8503cae69ab63ba4710bce595e50d2998e";
 
     fn drafter_value() -> serde_json::Value {
         serde_json::from_str(include_str!(
@@ -806,6 +825,85 @@ mod tests {
         Ok(())
     }
 
+    /// A synthetic MC quant of Qwen4-35B-A3B laid out as the HF cache does: every
+    /// snapshot file a `../../blobs/<id>` link to its own regular blob.
+    fn cached_mc_target(home: &Path, codebook: &'static str) -> Result<PathBuf> {
+        let repo = crate::model_cache_dir(home, &format!("org/Qwen4-35B-A3B-{codebook}-K4-MC"));
+        let snapshot = repo.join("snapshots").join("a2e24cd3cd95bc9d732c015948a6495860947d7d");
+        fs::create_dir_all(repo.join("blobs"))?;
+        crate::plan::testing::write_qwen4_moe_mc_snapshot(&snapshot, codebook, 4);
+        for (index, entry) in fs::read_dir(&snapshot)?.enumerate() {
+            let path = entry?.path();
+            let id = format!("{index:040x}");
+            fs::rename(&path, repo.join("blobs").join(&id))?;
+            std::os::unix::fs::symlink(Path::new("../../blobs").join(&id), &path)?;
+        }
+        Ok(snapshot)
+    }
+
+    fn mc_target_identity(home: &Path, snapshot: &Path, view: CoreView) -> Result<WarmTargetIdentity> {
+        let selected = crate::plan::checkpoint::CheckpointView::select(snapshot, view)?;
+        let checkpoint = crate::plan::checkpoint::Checkpoint::inventory_view(&selected)?;
+        let cfg = Qwen4Config::from_config(&checkpoint.config)?;
+        WarmTargetIdentity::from_checkpoint(&checkpoint, home, &cfg, cuteafd_core::GqaRowServingLayout::Fp8)
+    }
+
+    /// #616: an MC quant in the trusted cache is a warm target at every served core view.
+    /// Each view, codebook and blob is its own identity, so a mark saved under one never
+    /// restores warm under another; the target record identity is the view-independent one.
+    #[test]
+    fn warm_dflash2_mc_targets_bind_codebook_view_and_blobs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("hf");
+        let mut seen = Vec::new();
+        for codebook in ["mcg", "fitq"] {
+            let snapshot = cached_mc_target(&home, codebook)?;
+            for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact] {
+                let id = mc_target_identity(&home, &snapshot, view)?;
+                assert_eq!(id.core_view, view);
+                assert_eq!(id, mc_target_identity(&home, &snapshot, view)?, "identity is deterministic");
+                assert!(seen.iter().all(|other: &WarmTargetIdentity| other.checkpoint != id.checkpoint),
+                    "{codebook} {view:?} shares an identity");
+                if let Some(first) = seen.first() { assert_eq!(id.records, first.records); }
+                seen.push(id);
+            }
+        }
+        // Re-pointing one shard at another published blob changes the identity.
+        let snapshot = home.join("hub/models--org--Qwen4-35B-A3B-fitq-K4-MC/snapshots")
+            .join("a2e24cd3cd95bc9d732c015948a6495860947d7d");
+        let before = mc_target_identity(&home, &snapshot, CoreView::K6Compact)?;
+        let shard = snapshot.join("original-00001-of-00001.safetensors");
+        let blob = snapshot.join(fs::read_link(&shard)?);
+        let moved = blob.with_file_name(format!("{:040x}", 0xffff));
+        fs::rename(&blob, &moved)?;
+        fs::remove_file(&shard)?;
+        std::os::unix::fs::symlink(Path::new("../../blobs").join(moved.file_name().unwrap()), &shard)?;
+        assert_ne!(mc_target_identity(&home, &snapshot, CoreView::K6Compact)?.checkpoint, before.checkpoint);
+        // A mutable local copy of a shard is refused.
+        fs::remove_file(&shard)?;
+        fs::copy(&moved, &shard)?;
+        assert!(mc_target_identity(&home, &snapshot, CoreView::K6Compact).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn warm_dflash2_target_must_be_a_commit_snapshot_of_the_trusted_cache() -> Result<()> {
+        let home = Path::new("/hf");
+        let ok = home.join("hub/models--org--name/snapshots/a2e24cd3cd95bc9d732c015948a6495860947d7d");
+        let (repo, publication, revision) = trusted_publication(home, &ok)?;
+        assert_eq!((repo, publication, revision), (home.join("hub/models--org--name").as_path(),
+            "models--org--name", "a2e24cd3cd95bc9d732c015948a6495860947d7d"));
+        for refused in ["hub/models--org--name/snapshots/main", "hub/models--org--name/snapshots/A2E24CD3CD95BC9D732C015948A6495860947D7D",
+            "hub/models--org--name/refs/a2e24cd3cd95bc9d732c015948a6495860947d7d",
+            "hub/datasets--org--name/snapshots/a2e24cd3cd95bc9d732c015948a6495860947d7d",
+            "hub/models--name/snapshots/a2e24cd3cd95bc9d732c015948a6495860947d7d",
+            "other/models--org--name/snapshots/a2e24cd3cd95bc9d732c015948a6495860947d7d"] {
+            assert!(trusted_publication(home, &home.join(refused)).is_err(), "{refused}");
+        }
+        assert!(trusted_publication(Path::new("/other"), &ok).is_err());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "explicit real installed target/draft and sealed placement kit forecast; CPU only"]
     fn published_qwen560_warm_forecast_charges_combined_device_and_host_marks() -> Result<()> {
@@ -877,6 +975,35 @@ mod tests {
         }
         assert!(WarmTargetIdentity::from_checkpoint(&target, &home.join("wrong"),
             &cfg, cuteafd_core::GqaRowServingLayout::Fp8).is_err());
+        Ok(())
+    }
+
+    /// #616: the installed MC K4 quants (refs/main of each repo) admit a warm witness at
+    /// every compact core view with the same combined mark rule as the FP8 target.
+    #[test]
+    #[ignore = "explicit real installed MC targets and pinned drafter; header-only, no weights loaded"]
+    fn published_qwen616_mc_warm_witness_binds_each_view() -> Result<()> {
+        let home = PathBuf::from(std::env::var("CUTEAFD_QWEN616_HF_HOME")?);
+        let parsed = ParsedDrafter::read(&crate::model_cache_dir(&home, MODEL_ID).join("snapshots").join(REVISION))?;
+        let rule = WarmMarkRule { lanes: 4, entries: 32, budget_bytes: 2048 << 20, host: false, explicit_slots: None };
+        let mut seen = Vec::new();
+        for repo in ["MCG-K4-MC", "MUL1-K4-MC", "FITQ-K4-MC"] {
+            let cache = crate::model_cache_dir(&home, &format!("wrldsuksgo2mars/Qwen4-35B-A3B-{repo}"));
+            let snapshot = cache.join("snapshots").join(fs::read_to_string(cache.join("refs/main"))?.trim());
+            for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact] {
+                let selected = crate::plan::checkpoint::CheckpointView::select(&snapshot, view)?;
+                let target = crate::plan::checkpoint::Checkpoint::inventory_view(&selected)?;
+                let cfg = Qwen4Config::from_config(&target.config)?;
+                let warm = WarmAdmission::resolve(&parsed, &target, &home, &cfg,
+                    cuteafd_core::GqaRowServingLayout::Fp8, GqaPlaneKvLayout::Fp8, rule)?;
+                assert_eq!(warm.identity.target().core_view, view);
+                assert_eq!(warm.marks.slots, 30);
+                assert!(!seen.contains(&warm.identity.target().checkpoint), "{repo} {view:?}");
+                seen.push(warm.identity.target().checkpoint);
+                println!("{repo} {view:?}: target identity {:02x?} stride {} slots {}",
+                    &warm.identity.target().checkpoint[..8], warm.marks.mark_bytes, warm.marks.slots);
+            }
+        }
         Ok(())
     }
 

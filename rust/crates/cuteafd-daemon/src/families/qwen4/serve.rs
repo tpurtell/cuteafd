@@ -115,9 +115,8 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     if args.qwen4_moe_prefix_draft {
         super::check_draft_target(cfg.architecture, &args.engine)?;
         anyhow::ensure!(cfg.architecture == Qwen4Architecture::Moe && args.engine.draft.is_some()
-            && args.engine.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original
             && !args.engine.mtp_fp8_head && args.prefix.prefix_partial == Toggle::Off,
-            "--qwen4-moe-prefix-draft requires the original Qwen4 MoE external DFlash2 exact-prefix route");
+            "--qwen4-moe-prefix-draft requires the Qwen4 MoE external DFlash2 exact-prefix route");
     }
     let block_drafts = if let Some(snapshot) = &args.engine.draft {
         super::check_draft_target(cfg.architecture, &args.engine)?;

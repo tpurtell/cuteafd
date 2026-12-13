@@ -107,7 +107,8 @@ with `ATTENTION_PLACEMENT=layers`, all experts local, no Sparks
 [FITQ](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-max.config)).
 Native MTP does not run with EXL3 experts yet: use the default external
-DFlash2 drafter or `SPECULATOR=off`. `k8-compact` and `k6-compact` store the
+DFlash2 drafter or `SPECULATOR=off`. `QWEN4_MOE_PREFIX_DRAFT=on` keeps the
+drafter's ring marks on MC quants too, at every served view (#616). `k8-compact` and `k6-compact` store the
 whole core keep-list (`lm_head`; GDN `in_proj_qkv`/`in_proj_z`/`out_proj`;
 attention `q`/`k`/`v`/`index_qk`/`o_proj`; shared-expert `gate`/`up`/`down_proj`)
 as K8 or K6 trellis in the experts' codebook. Both views serve on 1 and 2 RTX

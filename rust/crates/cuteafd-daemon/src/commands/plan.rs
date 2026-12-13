@@ -1590,10 +1590,8 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     let requested_speculator = args.speculator.clone();
     resolve_speculator(&mut args, &snapshot, family, &cfg)?;
     if args.qwen4_moe_prefix_draft {
-        anyhow::ensure!(family == "qwen4_moe" && args.speculator == "dflash2"
-            && args.attention.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original
-            && args.kv.qwen.bms_layout().is_none(),
-            "QWEN4_MOE_PREFIX_DRAFT requires the original Qwen4 MoE external DFlash2 non-BMS route");
+        anyhow::ensure!(family == "qwen4_moe" && args.speculator == "dflash2" && args.kv.qwen.bms_layout().is_none(),
+            "QWEN4_MOE_PREFIX_DRAFT requires the Qwen4 MoE external DFlash2 non-BMS route");
     }
     let replay_explicit = args.replay_records;
     let mut settings = resolve_settings(&mut args, family, &cfg)?;

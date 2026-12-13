@@ -1736,8 +1736,7 @@ impl Opened {
         // One parsed drafter config serves its programs here and its admitted owners below.
         let draft_config = args.resolve_drafter()?;
         if let Some(warm) = args.warm_prefix {
-            ensure!(graph_census_trial_cap.is_none() && args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original,
-                "warm DFlash2 requires original serving target, not a graph census trial");
+            ensure!(graph_census_trial_cap.is_none(), "warm DFlash2 requires a serving target, not a graph census trial");
             let target = cuteafd_loader::families::qwen4::draft_prefix::WarmTargetIdentity::from_checkpoint(
                 &self.checkpoint, &cuteafd_loader::default_hf_home(), &self.cfg, args.kv_format)?;
             ensure!(warm.identity.target() == target, "warm DFlash2 target changed after preflight");
