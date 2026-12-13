@@ -31,7 +31,7 @@ pub(crate) const FAMILY: &str = "ling3";
 /// exact-row keys; only an explicit `on` captures live buckets.
 pub(crate) const QUALIFIED: bool = false;
 
-/// The final norm's consumers (head, greedy, sampling) stay outside the graphs at exact rows.
+/// Norm and head share an exact-row graph outside the bucket. Selection stays eager.
 pub(crate) const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy = BucketedTailCapturePolicy::ExactRowOutsideGraph;
 
 /// The mode Ling resolves: `auto` on an unqualified family stays off.

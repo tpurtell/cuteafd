@@ -268,7 +268,7 @@ mod tests {
         let order = ["set_expert_geometry(", "NativeLibrary::load_for_experts(", "check_device(",
             "InventoryPhase::PreWeight", "place(",
             "SparkAdmission::plan_view(", "RankWeights::load(", "StateLayout::new(", "SparkLink::prepared(", "LingExecution::new(",
-            "release_load_staging(", "run(Runtime {"];
+            "release_load_staging(", "execution.prewarm_graphs()", "run(Runtime {"];
         assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])), "startup order");
         let at = |needle: &str| serve.find(needle).unwrap_or_else(|| panic!("serve lacks {needle}"));
         let order = ["with_runtime(request", "scheduler::schedule(", "(runtime.check_usage)()?", "initialized("];
