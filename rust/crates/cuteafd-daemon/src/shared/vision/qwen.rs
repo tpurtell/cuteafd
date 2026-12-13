@@ -124,7 +124,16 @@ mod tests {
 
     fn snapshot(kind: &str, width: usize) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = serde_json::json!({"model_type":kind,"text_config":{"hidden_size":width,"hc_count":4},"vision_config":{
+        // Bind the same official profile as the ctypes packer.
+        let (arch, vision_type) = match kind {
+            "qwen4_exp" => ("Qwen4ExpForConditionalGeneration", "qwen4_exp"),
+            "qwen4_moe" => ("Qwen4MoeForConditionalGeneration", "qwen4_moe_vision"),
+            _ => panic!("unknown Qwen test profile {kind}"),
+        };
+        let cfg = serde_json::json!({"model_type":kind, "architectures":[arch],
+            "image_token_id":248056, "vision_start_token_id":248053, "vision_end_token_id":248054,
+            "text_config":{"hidden_size":width,"hc_count":4},"vision_config":{
+            "model_type":vision_type,
             "depth":27,"hidden_size":1152,"intermediate_size":4304,"num_heads":16,
             "num_position_embeddings":2304,"out_hidden_size":width,"patch_size":16,
             "temporal_patch_size":2,"spatial_merge_size":2,"hidden_act":"gelu_pytorch_tanh","deepstack_visual_indexes":[]}});
