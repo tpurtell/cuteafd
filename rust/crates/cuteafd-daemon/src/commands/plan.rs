@@ -2130,11 +2130,12 @@ fn qwen4_moe_mtp_layout_qualified(args: &PlanArgs) -> bool {
     args.rtx == 1 && !args.spark_range && args.spark_ranks.unwrap_or(args.available_sparks) == 0
 }
 
-fn qwen4_moe_auto_mtp(snapshot: &std::path::Path) -> Result<bool> {
+fn qwen4_moe_auto_mtp(snapshot: &std::path::Path, core_view: cuteafd_loader::plan::checkpoint::CoreView) -> Result<bool> {
     use cuteafd_loader::families::qwen4::{Qwen4Config, moe_fp8::{Publication, Qwen4MoeFp8}};
-    let config = cuteafd_loader::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?;
-    // Only official FP8 has passed Gate A. MC compact MTP remains explicit-only.
-    Ok(Qwen4MoeFp8::publication(&config)? == Publication::Fp8 && Qwen4Config::from_config(&config)?.mtp_layers == 1)
+    let config = cuteafd_loader::plan::checkpoint::CheckpointView::select_config(snapshot, core_view)?;
+    // Only official FP8 has passed Gate A. Leave unsupported publications to PlanInput's config report.
+    Ok(matches!(Qwen4MoeFp8::publication(&config), Ok(Publication::Fp8))
+        && Qwen4Config::from_config(&config)?.mtp_layers == 1)
 }
 
 fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &str,
@@ -2179,8 +2180,10 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         "qwen4" | "step5" if args.native_mtp_layers > 0 => "mtp",
         // Qwen4 MoE drafts with its native MTP by default only on qualified layouts (#551), and
         // only for the single-MTP-layer checkpoints its planner and resident loader accept.
-        "qwen4_moe" if args.native_mtp_layers > 0 && qwen4_moe_mtp_layout_qualified(args)
-            && qwen4_moe_auto_mtp(snapshot)? => "mtp",
+        "qwen4_moe" if !args.no_speculator && args.speculator == "auto"
+            && cfg.get("SPECULATOR").is_none_or(|value| value == "auto")
+            && args.native_mtp_layers > 0 && qwen4_moe_mtp_layout_qualified(args)
+            && qwen4_moe_auto_mtp(snapshot, args.attention.core_view)? => "mtp",
         "deepseek_v4" | "deepseek_v41" if args.native_mtp_layers > 0 => "dspark",
         // The bundled 3-stage dSpark (width 7) is ERNIE's drafter; the planner charges its
         // weights, experts and context rings.
@@ -5958,19 +5961,24 @@ mod tests {
     #[test]
     fn qwen4_moe_mc_mtp_requires_explicit_opt_in_on_gate_a_layout() {
         let target = tempfile::tempdir().unwrap();
-        let mut config = qwen4_moe_fp8_config();
-        for (publication, auto) in [("fp8", "mtp"), ("exl3", "off")] {
-            if publication == "exl3" {
+        for (publication, auto) in [("fp8", "mtp"), ("exl3", "off"), ("bf16", "off")] {
+            let mut config = qwen4_moe_fp8_config();
+            if publication == "bf16" {
+                config.as_object_mut().unwrap().remove("quantization_config");
+            } else if publication == "exl3" {
                 config["quantization_config"] = serde_json::json!({"quant_method": "exl3", "codebook": "mcg"});
             }
             std::fs::write(target.path().join("config.json"), config.to_string()).unwrap();
-            for (cli, setting, expected) in [
-                ("auto", None, auto), ("auto", Some("auto"), auto),
-                ("auto", Some("mtp"), "mtp"), ("mtp", None, "mtp"),
+            for (cli, setting, disabled, expected) in [
+                ("auto", None, false, auto), ("auto", Some("auto"), false, auto),
+                ("auto", Some("mtp"), false, "mtp"), ("mtp", None, false, "mtp"),
+                ("auto", Some("off"), false, "off"), ("off", None, false, "off"),
+                ("auto", None, true, "off"),
             ] {
                 let mut request = args(target.path(), 0, false);
                 request.rtx = 1;
                 request.spark_ranks = Some(0);
+                request.no_speculator = disabled;
                 request.speculator = cli.into();
                 let cfg = setting.map(|v| std::collections::BTreeMap::from([("SPECULATOR".into(), v.into())]))
                     .unwrap_or_default();
