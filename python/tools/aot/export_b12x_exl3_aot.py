@@ -129,7 +129,8 @@ def write_bridge(output: Path, manifest: dict) -> None:
         from ling3_decode_package import LingDecodeIdentity, validate_export_descriptor
         descriptor = manifest['ling_class']
         identity = LingDecodeIdentity(**{k: descriptor[k] for k in
-            ('format', 'role', 'world', 'width', 'activation_class')})
+            ('format', 'role', 'world', 'width', 'activation_class')},
+            prefill=descriptor['policy'] == 'ling-prefill-v1')
         validate_export_descriptor(identity, manifest)
         words = identity.native_words()
         if identity.format != 'exl3-k45-mul1':
@@ -345,13 +346,13 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         actual = dict(hidden=hidden, intermediate=intermediate, experts=experts, topk=topk,
                       bits=bits, capacity=capacity, routing=routing, route_block=route_block,
                       output_dtype=output_dtype, tile=tile, activation=activation,
-                      swiglu_limit=swiglu_limit, codebook=codebook)
+                      swiglu_limit=swiglu_limit, codebook=codebook,
+                      warp_specialized=warp_specialized, ws_dynamic_tiles=ws_dynamic_tiles)
         if (actual != ling_identity.exl3_options() or activations != "a16" or fc2_dtype != "fp16" or any((token_major_rotation,
-                warp_specialized, wire_input, ws_dynamic_tiles, compact_weights, row_addresses,
-                shared_fc1_rotation))
+                wire_input, compact_weights, row_addresses, shared_fc1_rotation))
                 or ws_input_stages is not None or decode_schedule is not None
                 or blocks_per_sm is not None):
-            raise ValueError("Ling FIXED64 decode options differ from explicit class")
+            raise ValueError("Ling EXL3 options differ from explicit class")
     if codebook not in ("mcg", "mul1", "fitq"):
         raise ValueError("EXL3 codebook must be mcg, mul1 or fitq")
     # FITQ WS A8 (#490): INT8 activations into the fused direct-reduce FC2, for
@@ -532,7 +533,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         route_ids_dtype=torch.int32)
     if activation != "silu":
         options["activation"] = activation
-    if ling_identity is not None:
+    if ling_identity is not None and not ling_identity.prefill:
         options["ling_fixed64"] = True
     if fc2_dtype != "fp16":
         options["fc2_dtype"] = fc2_dtype

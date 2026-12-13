@@ -968,7 +968,7 @@ def test_ling_release_installed_spark(ling_release, tmp_path, monkeypatch):
     root = sealed_banks(manifest.parent, banks)
     kit = spark.bank_index(root, banks, REV, TREE)
     entries = kit["banks"]
-    assert len(entries) == 14
+    assert len(entries) == 28
     union = dict(schema=1, programs=[], capability=[12, 1], sparkinfer_revision=REV, ling3_spark=kit)
     manifest.write_text(json.dumps(union))
     assert spark.verify(manifest, worlds) == kit
