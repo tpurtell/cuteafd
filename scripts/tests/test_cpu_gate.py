@@ -62,7 +62,7 @@ def _fake(monkeypatch, outputs):
         calls.append(cmd)
         Path(log_path).write_text(text)
         return code, 1.0
-    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env, **k: dict(env))
     monkeypatch.setattr(gate, 'nextest_for', lambda env: None)
     monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
     monkeypatch.setattr(gate, 'run_logged', run_logged)
@@ -320,7 +320,7 @@ def test_installed_deployment_inventory_is_enabled_for_both_tiers(tmp_path, monk
         Path(path).write_text(BUILD_OK if len(calls) == 1 else
                               'test result: ok. 1 passed; 0 failed; 0 ignored\n')
         return 0, 1.
-    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env, **k: dict(env))
     monkeypatch.setattr(gate, 'nextest_for', lambda env: None)
     monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
     monkeypatch.setattr(gate, 'run_logged', run_logged)
@@ -411,7 +411,7 @@ def test_benches_flag_runs_only_the_bench_suite(tmp_path, monkeypatch):
     seen = []
     monkeypatch.setattr(gate, 'prepare', lambda source, root, owned=False: None)
     monkeypatch.setattr(gate, 'checked', lambda cmd, **k: 'abc' if 'rev-parse' in cmd else '')
-    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env, **k: dict(env))
     monkeypatch.setattr(gate, 'build_cargo', lambda *a, **k: pytest.fail('cargo built'))
     monkeypatch.setattr(gate, 'run_cargo_tests', lambda *a, **k: pytest.fail('cargo ran'))
     monkeypatch.setattr(gate, 'scripts', lambda *a, **k: pytest.fail('scripts ran'))
@@ -532,7 +532,7 @@ def test_suites_overlap_without_changing_receipt_order(tmp_path, monkeypatch):
     monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
     monkeypatch.setattr(gate, 'prepare', lambda *a, **k: None)
     monkeypatch.setattr(gate, 'checked', lambda cmd, **k: 'abc' if 'rev-parse' in cmd else '')
-    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env, **k: dict(env))
     def run(name):
         barrier.wait()
         return {'suite': name, 'status': 'pass'}
@@ -658,7 +658,7 @@ def test_primary_target_reused_and_preserved_across_sequential_runs(tmp_path, mo
             Path(log_path).write_text(text)
             return code, 1.0
 
-        monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env, e=extra_env: {**env, **e})
+        monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env, e=extra_env, **k: {**env, **e})
         monkeypatch.setattr(gate, 'nextest_for', lambda env: None)
         monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
         monkeypatch.setattr(gate, 'run_logged', run_logged)
@@ -716,7 +716,7 @@ def test_kache_and_plain_targets_are_strictly_separated(tmp_path, monkeypatch):
             Path(log_path).write_text(BUILD_OK if len(seen) == 1 else ok)
             return 0, 1.0
 
-        monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+        monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env, **k: dict(env))
         monkeypatch.setattr(gate, 'nextest_for', lambda env: None)
         monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
         monkeypatch.setattr(gate, 'run_logged', run_logged)
@@ -762,7 +762,7 @@ def test_primary_target_flock_contention_uses_overflow_and_cleans_up_on_exit(tmp
             time.sleep(0.01)
 
         monkeypatch.setattr(gate, 'compiler_cache_env',
-                            lambda source, root, env: {**env, 'CUTEAFD_KACHE_ACTIVE': '/bin/true'})
+                            lambda source, root, env, **k: {**env, 'CUTEAFD_KACHE_ACTIVE': '/bin/true'})
         monkeypatch.setattr(gate, 'nextest_for', lambda env: None)
         monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
         monkeypatch.setattr(gate, 'validate_full_test_ids', lambda *a: {})
@@ -1164,6 +1164,274 @@ def test_missing_compiler_cache_is_fail_soft(tmp_path, capsys):
     configured = gate.compiler_cache_env(ROOT, tmp_path, env)
     assert not configured.get('RUSTC_WRAPPER')
     assert 'using plain compilers' in capsys.readouterr().err
+
+
+def test_prepared_rust_target_keeps_stable_wrapper_paths_and_isolates_per_run_telemetry(tmp_path):
+    """Repeated runs of one task reuse identical wrapper/compiler paths while isolating per-run telemetry."""
+    import concurrent.futures
+    import shlex
+    import stat as _stat
+
+    kache_log = tmp_path / 'kache-invocations.jsonl'
+    kache = tmp_path / 'fake-kache'
+    kache.write_text(
+        '#!/usr/bin/env python3\n'
+        'import json, os, subprocess, sys\n'
+        'if sys.argv[1:] == ["--version"]:\n'
+        '    sys.exit(0)\n'
+        'if sys.argv[1:3] == ["--json", "stats"]:\n'
+        '    with open(os.environ["TEST_KACHE_LOG"], "a") as out:\n'
+        '        out.write(json.dumps({"kind": "stats", "argv": sys.argv[1:]}) + "\\n")\n'
+        '    print(json.dumps({"summary": {"local_hits": 1, "remote_hits": 0, "prefetch_hits": 0, "misses": 0}}))\n'
+        '    sys.exit(0)\n'
+        'with open(os.environ["TEST_KACHE_LOG"], "a") as out:\n'
+        '    out.write(json.dumps({\n'
+        '        "kind": "compile",\n'
+        '        "event_root": os.environ.get("KACHE_EVENT_ROOT"),\n'
+        '        "config": os.environ.get("KACHE_CONFIG"),\n'
+        '        "warning_dir": os.environ.get("CUTEAFD_KACHE_WARNING_DIR"),\n'
+        '        "argv": sys.argv[1:],\n'
+        '    }) + "\\n")\n'
+        'if os.environ.get("TEST_KACHE_FAIL") == "1":\n'
+        '    sys.exit(2)\n'
+        'sys.exit(subprocess.call(sys.argv[1:]))\n'
+    )
+    kache.chmod(0o755)
+
+    head = tmp_path / 'task' / 'head'
+    base_env, _ = gate.scrub_compiler_cache_env(os.environ)
+    base_env.update(
+        HOME=str(tmp_path),
+        CUTEAFD_KACHE=str(kache),
+        CUTEAFD_KACHE_CACHE_DIR=str(tmp_path / 'cache'),
+        TEST_KACHE_LOG=str(kache_log),
+    )
+
+    with gate.prepared_rust_target(ROOT, head, ARGS, base_env, 'target-cpu-gate') as (env1, target1, run1, _):
+        cc1_mtime = Path(env1['CC']).stat().st_mtime_ns
+        launcher1_mtime = Path(env1['RUSTC_WRAPPER']).stat().st_mtime_ns
+        # Run 1 fails kache once -> fallback recorded strictly inside run1.
+        r1 = subprocess.run([env1['CC'], '--version'], env={**env1, 'TEST_KACHE_FAIL': '1'},
+                            capture_output=True, text=True)
+        assert r1.returncode == 0
+        receipt1 = gate.compiler_cache_receipt(env1, target1, run1)
+
+    with gate.prepared_rust_target(ROOT, head, ARGS, base_env, 'target-cpu-gate') as (env2, target2, run2, _):
+        # Run 2 invokes via CMake launcher + CC shim: must wrap the real compiler ONCE through kache
+        # and stay cached despite run1's fallback record.
+        r2 = subprocess.run([env2['CMAKE_C_COMPILER_LAUNCHER'], env2['CC'], '--version'], env=env2,
+                            capture_output=True, text=True)
+        assert r2.returncode == 0
+        receipt2 = gate.compiler_cache_receipt(env2, target2, run2)
+
+    wrappers = head / 'compiler-cache-wrappers'
+    assert target1 == target2 == head / 'target-cpu-gate-kache'
+    assert _stat.S_IMODE(wrappers.stat().st_mode) == 0o700
+    assert _stat.S_IMODE(run1.stat().st_mode) == 0o700
+    assert _stat.S_IMODE(run2.stat().st_mode) == 0o700
+
+    # All compiler and launcher paths are byte-for-byte identical across runs and live outside compiler-cache-runs/.
+    for key in ('CC', 'CXX', 'CUTEAFD_KACHE_SHIM_DIR', 'RUSTC_WRAPPER',
+                'CMAKE_C_COMPILER_LAUNCHER', 'CMAKE_CXX_COMPILER_LAUNCHER'):
+        assert env1[key] == env2[key], f'{key} changed across runs: {env1[key]} != {env2[key]}'
+        assert 'compiler-cache-runs' not in env1[key]
+        assert Path(env1[key]).resolve().is_relative_to(wrappers.resolve())
+    assert env1['RUSTC_WRAPPER'] == str((wrappers / 'compiler-cache.sh').resolve())
+    assert Path(env2['CC']).stat().st_mtime_ns == cc1_mtime
+    assert Path(env2['RUSTC_WRAPPER']).stat().st_mtime_ns == launcher1_mtime
+
+    # Shim body matches _export_cache.resolve_compiler_shim contract: `exec <.../compiler-cache.sh> <real_cc> "$@"`.
+    exec_line = next(line for line in Path(env1['CC']).read_text().splitlines() if line.startswith('exec '))
+    parts = shlex.split(exec_line)
+    assert parts[1] == env1['RUSTC_WRAPPER'] and parts[1].endswith('/compiler-cache.sh')
+    assert Path(parts[2]).is_file()
+
+    # Per-run telemetry, config, and failure records remain completely isolated.
+    assert run1 != run2
+    assert env1['KACHE_EVENT_ROOT'] == str(run1.resolve())
+    assert env2['KACHE_EVENT_ROOT'] == str(run2.resolve())
+    assert env1['KACHE_CONFIG'] != env2['KACHE_CONFIG']
+    assert env1['CUTEAFD_KACHE_WARNING_DIR'] != env2['CUTEAFD_KACHE_WARNING_DIR']
+    assert receipt1['mode'] == 'fallback' and receipt1['event_root'] == str(run1) and receipt1['hits'] == 1
+    assert receipt2['mode'] == 'kache' and receipt2['event_root'] == str(run2) and receipt2['hits'] == 1
+
+    events = [json.loads(line) for line in kache_log.read_text().splitlines()]
+    compiles = [e for e in events if e['kind'] == 'compile']
+    stats_queries = [e for e in events if e['kind'] == 'stats']
+    assert len(compiles) == 2
+    assert compiles[0]['event_root'] == str(run1.resolve())
+    assert compiles[1]['event_root'] == str(run2.resolve())
+    assert compiles[1]['argv'][0] == parts[2]  # wrapped real compiler once, not the shim script
+    assert [q['argv'] for q in stats_queries] == [
+        ['--json', 'stats', '--root', str(run1), '--full'],
+        ['--json', 'stats', '--root', str(run2), '--full'],
+    ]
+
+    # Concurrent cold setup sharing the same wrapper_root is race-free (unique temp files + os.replace).
+    cold_wrappers = tmp_path / 'concurrent' / 'compiler-cache-wrappers'
+    def setup_one(idx):
+        return gate.compiler_cache_env(ROOT, tmp_path / 'concurrent' / 'runs' / f'r{idx}', base_env,
+                                       wrapper_root=cold_wrappers)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(setup_one, range(4)))
+    assert len({r['CC'] for r in results}) == 1
+    assert len({r['RUSTC_WRAPPER'] for r in results}) == 1
+    assert not list(cold_wrappers.rglob('*.tmp'))
+
+
+def test_stable_wrapper_survives_deleted_synced_source_checkout(tmp_path):
+    """Synced remote checkouts change path every job; staged wrappers remain identical and runnable after GC."""
+    kache = tmp_path / 'kache'
+    kache.write_text('#!/bin/sh\n[ "$1" = --version ] && exit 0\nexec "$@"\n')
+    kache.chmod(0o755)
+
+    def make_source(name):
+        src = tmp_path / name
+        for rel in ('scripts/build/compiler-cache.sh', 'scripts/build/assert-build-filesystem.py',
+                    'scripts/build/kache-max-size.py', 'scripts/lib/peerswarm.sh'):
+            dst = src / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, dst)
+        return src
+
+    gen1 = make_source('sync-gen-1')
+    gen2 = make_source('sync-gen-2')
+    head = tmp_path / 'task' / 'head'
+    base_env, _ = gate.scrub_compiler_cache_env(os.environ)
+    base_env.update(HOME=str(tmp_path), CUTEAFD_KACHE=str(kache),
+                    CUTEAFD_KACHE_CACHE_DIR=str(tmp_path / 'cache'))
+
+    with gate.prepared_rust_target(gen1, head, ARGS, base_env, 'target-cpu-gate') as (env1, _, _, _):
+        pass
+    # Delete gen1 as remote sync GC would between jobs.
+    shutil.rmtree(gen1)
+    assert subprocess.run([env1['CMAKE_C_COMPILER_LAUNCHER'], env1['CC'], '--version'],
+                          env=env1, capture_output=True).returncode == 0
+
+    with gate.prepared_rust_target(gen2, head, ARGS, base_env, 'target-cpu-gate') as (env2, _, _, _):
+        for key in ('CC', 'CXX', 'CUTEAFD_KACHE_SHIM_DIR', 'RUSTC_WRAPPER',
+                    'CMAKE_C_COMPILER_LAUNCHER', 'CMAKE_CXX_COMPILER_LAUNCHER'):
+            assert env1[key] == env2[key]
+        assert subprocess.run([env2['CMAKE_C_COMPILER_LAUNCHER'], env2['CC'], '--version'],
+                              env=env2, capture_output=True).returncode == 0
+
+
+def test_reused_task_cmake_install_prefix_preserved_and_stale_cache_self_heals(tmp_path):
+    """Real CMake repro of turbojpeg-sys #758: pre-fix stale caches self-heal once, then stay stable across runs."""
+    cmake_bin = shutil.which('cmake')
+    assert cmake_bin, 'cmake is required for cpu-gate script tests'
+
+    kache = tmp_path / 'kache'
+    kache.write_text('#!/bin/sh\n[ "$1" = --version ] && exit 0\nexec "$@"\n')
+    kache.chmod(0o755)
+
+    # Minimal libjpeg-turbo-style CMakeLists.txt: overrides CMAKE_INSTALL_PREFIX to an unwritable
+    # default path whenever CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT is true (which CMake
+    # re-triggers when CMAKE_C_COMPILER changes over an existing CMakeCache.txt).
+    src = tmp_path / 'libjpeg_repro'
+    src.mkdir()
+    (src / 'CMakeLists.txt').write_text(
+        'cmake_minimum_required(VERSION 3.10)\n'
+        'project(repro C)\n'
+        'if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)\n'
+        '  set(CMAKE_INSTALL_PREFIX "/opt/libjpeg-turbo" CACHE PATH "" FORCE)\n'
+        'endif()\n'
+        'add_library(repro STATIC a.c)\n'
+        'install(TARGETS repro ARCHIVE DESTINATION lib)\n'
+    )
+    (src / 'a.c').write_text('int repro_ok(void) { return 0; }\n')
+
+    head = tmp_path / 'task' / 'head'
+    base_env, _ = gate.scrub_compiler_cache_env(os.environ)
+    base_env.update(HOME=str(tmp_path), CUTEAFD_KACHE=str(kache),
+                    CUTEAFD_KACHE_CACHE_DIR=str(tmp_path / 'cache'))
+
+    # Seed a pre-fix CMakeCache.txt inside target-cpu-gate-kache pointing at an old per-run shim path.
+    out_dir = head / 'target-cpu-gate-kache' / 'debug' / 'build' / 'turbojpeg-sys-deadbeef' / 'out'
+    bld_dir = out_dir / 'build'
+    bld_dir.mkdir(parents=True)
+    old_shim = head / 'compiler-cache-runs' / 'oldrun000000' / 'compiler-cache' / 'bin' / '0000' / 'cc'
+    old_shim.parent.mkdir(parents=True)
+    old_shim.write_text('#!/bin/sh\nexec /usr/bin/cc "$@"\n')
+    old_shim.chmod(0o755)
+    subprocess.run([cmake_bin, str(src), f'-DCMAKE_INSTALL_PREFIX={out_dir}', f'-DCMAKE_C_COMPILER={old_shim}'],
+                   cwd=bld_dir, env=base_env, check=True, capture_output=True)
+    shutil.rmtree(head / 'compiler-cache-runs' / 'oldrun000000')
+
+    # Run 1 (transition from pre-fix layout): stale CMakeCache.txt is cleared before Cargo runs,
+    # so cmake-rs configures cleanly with the stable wrapper and preserves CMAKE_INSTALL_PREFIX.
+    with gate.prepared_rust_target(ROOT, head, ARGS, base_env, 'target-cpu-gate') as (env1, target1, _, _):
+        assert target1 == head / 'target-cpu-gate-kache'
+        assert not (bld_dir / 'CMakeCache.txt').exists()
+        assert not (bld_dir / 'CMakeFiles').exists()
+        cfg1 = subprocess.run(
+            [cmake_bin, str(src), f'-DCMAKE_INSTALL_PREFIX={out_dir}', f'-DCMAKE_C_COMPILER={env1["CC"]}'],
+            cwd=bld_dir, env=env1, capture_output=True, text=True, check=True,
+        )
+        assert 'You have changed variables' not in cfg1.stderr
+        subprocess.run([cmake_bin, '--build', '.', '--target', 'install'],
+                       cwd=bld_dir, env=env1, check=True, capture_output=True)
+        assert (out_dir / 'lib' / 'librepro.a').is_file()
+
+    # Run 2 (reused task slug, new run_id): CMakeCache.txt matches the stable wrapper, is NOT
+    # purged, and re-running cmake preserves CMAKE_INSTALL_PREFIX without wiping the cache.
+    cache_before = (bld_dir / 'CMakeCache.txt').read_text()
+    assert f'CMAKE_INSTALL_PREFIX:PATH={out_dir}' in cache_before
+    with gate.prepared_rust_target(ROOT, head, ARGS, base_env, 'target-cpu-gate') as (env2, target2, _, _):
+        assert target2 == target1
+        assert (bld_dir / 'CMakeCache.txt').is_file()
+        assert (bld_dir / 'CMakeFiles').is_dir()
+        cfg2 = subprocess.run(
+            [cmake_bin, str(src), f'-DCMAKE_INSTALL_PREFIX={out_dir}', f'-DCMAKE_C_COMPILER={env2["CC"]}'],
+            cwd=bld_dir, env=env2, capture_output=True, text=True, check=True,
+        )
+        assert 'You have changed variables' not in cfg2.stderr
+        assert '/opt/libjpeg-turbo' not in (bld_dir / 'CMakeCache.txt').read_text()
+        subprocess.run([cmake_bin, '--build', '.', '--target', 'install'],
+                       cwd=bld_dir, env=env2, check=True, capture_output=True)
+        assert (out_dir / 'lib' / 'librepro.a').is_file()
+
+
+def test_purge_stale_cmake_caches_handles_launcher_change_and_plain_mode(tmp_path):
+    """purge_stale_cmake_caches removes only caches whose compiler/launcher changed and leaves matching ones alone."""
+    cc_a = tmp_path / 'bin' / 'cc-a'
+    cc_b = tmp_path / 'bin' / 'cc-b'
+    launcher_a = tmp_path / 'bin' / 'launcher-a.sh'
+    launcher_b = tmp_path / 'bin' / 'launcher-b.sh'
+    for path in (cc_a, cc_b, launcher_a, launcher_b):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('#!/bin/sh\n')
+        path.chmod(0o755)
+
+    target = tmp_path / 'target'
+    def seed(crate, text):
+        bld = target / 'debug' / 'build' / crate / 'out' / 'build'
+        (bld / 'CMakeFiles').mkdir(parents=True)
+        (bld / 'CMakeFiles' / 'stamp').write_text('x')
+        (bld / 'CMakeCache.txt').write_text(text)
+        return bld
+
+    same = seed('same-1', f'CMAKE_C_COMPILER:FILEPATH={cc_a}\nCMAKE_C_COMPILER_LAUNCHER:STRING={launcher_a}\n')
+    stale_cc = seed('stale-cc-2', f'CMAKE_C_COMPILER:FILEPATH={cc_b}\nCMAKE_C_COMPILER_LAUNCHER:STRING={launcher_a}\n')
+    stale_launcher = seed('stale-launcher-3', f'CMAKE_C_COMPILER:FILEPATH={cc_a}\nCMAKE_C_COMPILER_LAUNCHER:STRING={launcher_b}\n')
+
+    env = {'PATH': os.environ['PATH'], 'CC': str(cc_a), 'CMAKE_C_COMPILER_LAUNCHER': str(launcher_a)}
+    purged = gate.purge_stale_cmake_caches(target, env)
+    assert set(purged) == {str(stale_cc), str(stale_launcher)}
+    assert (same / 'CMakeCache.txt').is_file() and (same / 'CMakeFiles').is_dir()
+    assert not (stale_cc / 'CMakeCache.txt').exists() and not (stale_cc / 'CMakeFiles').exists()
+    assert not (stale_launcher / 'CMakeCache.txt').exists() and not (stale_launcher / 'CMakeFiles').exists()
+
+    # Plain mode (CC/launcher unset): matching system cc cache is untouched; stale launcher entry is cleared.
+    sys_cc = shutil.which('cc')
+    assert sys_cc
+    plain_ok = seed('plain-ok-4', f'CMAKE_C_COMPILER:FILEPATH={sys_cc}\n')
+    plain_stale = seed('plain-stale-5', f'CMAKE_C_COMPILER:FILEPATH={sys_cc}\nCMAKE_C_COMPILER_LAUNCHER:STRING={launcher_a}\n')
+    purged_plain = gate.purge_stale_cmake_caches(target, {'PATH': os.environ['PATH']})
+    assert str(plain_stale) in purged_plain
+    assert str(plain_ok) not in purged_plain
+    assert (plain_ok / 'CMakeCache.txt').is_file()
+    assert not (plain_stale / 'CMakeCache.txt').exists()
 
 
 def test_build_leg_notification_records_termination(tmp_path):
@@ -2069,7 +2337,7 @@ def test_phase_a_build_lease_acquired_and_released_strictly_before_cpu_gate_leas
     monkeypatch.setattr(gate, 'run_logged', fake_run_logged)
     monkeypatch.setattr(gate, 'gate_lease', fake_gate_lease)
     monkeypatch.setattr(gate, 'scripts', fake_scripts)
-    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env, **k: dict(env))
     monkeypatch.setattr(gate, 'compiler_cache_receipt', lambda *a: {'mode': 'plain', 'hits': None, 'misses': None})
     monkeypatch.setattr(gate, 'nextest_for', lambda env: '/tools/cargo-nextest')
     monkeypatch.setattr(gate, 'parse_nextest', lambda report: ([(10, 0, 0)], []))
@@ -2092,7 +2360,7 @@ def test_compile_failure_never_acquires_cpu_gate_lease(tmp_path, monkeypatch, mo
     """Failed Phase A compiles never acquire cpu-gate/base and explicitly report skipped suites in the receipt."""
     monkeypatch.setattr(gate, 'gate_lease', lambda *a, **k: pytest.fail('compile failure acquired cpu-gate lease'))
     monkeypatch.setattr(gate, 'scripts', lambda *a, **k: pytest.fail('compile failure ran scripts suite'))
-    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env, **k: dict(env))
     monkeypatch.setattr(gate, 'compiler_cache_receipt', lambda *a: {'mode': 'plain', 'hits': None, 'misses': None})
     monkeypatch.setattr(gate, 'nextest_for', lambda env: None)
     monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
@@ -2178,7 +2446,7 @@ def test_partial_bench_compile_failure_fails_phase_a_without_cpu_gate_lease(tmp_
     monkeypatch.setattr(gate, 'BENCHES', two_benches)
     monkeypatch.setattr(gate, 'gate_lease', lambda *a, **k: pytest.fail('partial bench compile failure acquired cpu-gate'))
     monkeypatch.setattr(gate, 'scripts', lambda *a, **k: pytest.fail('partial bench compile failure ran scripts'))
-    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env, **k: dict(env))
     monkeypatch.setattr(gate, 'compiler_cache_receipt', lambda *a: {'mode': 'plain', 'hits': None, 'misses': None})
     monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
     monkeypatch.setattr(gate, 'prepare', lambda *a, **k: None)
@@ -2271,7 +2539,7 @@ def test_base_mode_builds_both_sides_in_phase_a_then_shares_one_cpu_gate_lease(t
     monkeypatch.setattr(gate.HWLOCK, 'exec_argv', fake_exec_argv)
     monkeypatch.setattr(gate, 'run_logged', fake_run_logged)
     monkeypatch.setattr(gate, 'gate_lease', fake_gate_lease)
-    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env, **k: dict(env))
     monkeypatch.setattr(gate, 'compiler_cache_receipt', lambda *a: {'mode': 'plain', 'hits': None, 'misses': None})
     monkeypatch.setattr(gate, 'nextest_for', lambda env: None)
     monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
@@ -2326,7 +2594,7 @@ def test_base_mode_base_phase_a_compile_failure_never_acquires_cpu_gate_lease(tm
     """If head compiles in Phase A but base fails Phase A, never acquire cpu-gate and record skipped head suites."""
     monkeypatch.setattr(gate, 'gate_lease', lambda *a, **k: pytest.fail('base compile failure acquired cpu-gate'))
     monkeypatch.setattr(gate, 'scripts', lambda *a, **k: pytest.fail('base compile failure ran scripts'))
-    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env, **k: dict(env))
     monkeypatch.setattr(gate, 'compiler_cache_receipt', lambda *a: {'mode': 'plain', 'hits': None, 'misses': None})
     monkeypatch.setattr(gate, 'nextest_for', lambda env: None)
     monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
@@ -2517,7 +2785,7 @@ def test_slow_prebuilds_package_selections_in_phase_a_under_build_lock(tmp_path,
     monkeypatch.setattr(gate.HWLOCK, 'exec_argv', fake_exec_argv)
     monkeypatch.setattr(gate, 'run_logged', fake_run_logged)
     monkeypatch.setattr(gate, 'gate_lease', fake_gate_lease)
-    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env, **k: dict(env))
     monkeypatch.setattr(gate, 'compiler_cache_receipt', lambda *a: {'mode': 'plain', 'hits': None, 'misses': None})
     monkeypatch.setattr(gate, 'nextest_for', lambda env: '/tools/cargo-nextest')
     monkeypatch.setattr(gate, 'parse_nextest', lambda report: ([(5, 0, len(gate.SLOW_TESTS))], []))
@@ -2557,7 +2825,7 @@ def test_slow_prebuild_failure_fails_phase_a_without_acquiring_cpu_gate_lease(tm
     failing_crate = slow_crates[-1]
     monkeypatch.setattr(gate, 'gate_lease', lambda *a, **k: pytest.fail('slow prebuild failure acquired cpu-gate lease'))
     monkeypatch.setattr(gate, 'scripts', lambda *a, **k: pytest.fail('slow prebuild failure ran scripts'))
-    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env, **k: dict(env))
     monkeypatch.setattr(gate, 'compiler_cache_receipt', lambda *a: {'mode': 'plain', 'hits': None, 'misses': None})
     monkeypatch.setattr(gate, 'nextest_for', lambda env: None)
     monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))

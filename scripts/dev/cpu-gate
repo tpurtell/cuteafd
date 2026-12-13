@@ -184,7 +184,9 @@ withheld. --base compares full ids in memory, and fails when it cannot tell them
 apart. A failing id counts only when pytest lists exactly one test that the line
 fits; any other line is uncertain. When something is withheld, read the private log.
 The compiler cache's own records (full compiler arguments) are in a 0700 folder per
-run, compiler-cache-runs/<run>/.
+run, compiler-cache-runs/<run>/; its executable wrappers live in the stable per-side
+0700 folder compiler-cache-wrappers/ so reused Cargo targets keep identical compiler
+and launcher paths across runs.
 
 The verdict comes from the parsed test summaries, never from an exit code
 alone: a suite passes only when its summaries report more than zero tests and
@@ -1559,8 +1561,8 @@ def listed(names):
     return sorted(set(names) & {*privacy.SETTINGS, *privacy.CACHE_OUTPUTS})
 
 
-def compiler_cache_env(source, root, env):
-    """Use the shipping fail-soft wrapper, with per-run config and local arch stores."""
+def compiler_cache_env(source, root, env, *, wrapper_root=None):
+    """Use the shipping fail-soft wrapper, with per-run config/telemetry and optional stable wrappers."""
     env = dict(env)
     env.setdefault('CARGO_HOME', str(persistent_cargo_home(lookup_env(env))))
     if env.get('CUTEAFD_BUILD_CACHES') == 'off':
@@ -1580,16 +1582,22 @@ def compiler_cache_env(source, root, env):
     helper = str(source / 'scripts/build/compiler-cache.sh')
     # Return only the names the helper exports, on a pipe of its own. Anything else it
     # prints, on any path through it, is saved privately and never read back or logged.
-    command = ('source "$1" >&2; cuteafd_compiler_cache_setup "$2" >&2; exec python3 -I -c '
+    command = ('source "$1" >&2; '
+               'if [[ -n "$3" ]]; then cuteafd_compiler_cache_setup "$2" "$3" >&2; '
+               'else cuteafd_compiler_cache_setup "$2" >&2; fi; '
+               'exec python3 -I -c '
                "'import json,os,sys; json.dump({k: os.environ[k] for k in sys.argv[1].split(\",\") if k in os.environ}, sys.stdout)'"
-               ' "$3"')
+               ' "$4"')
     reason = raw = None
     try:
         # The wrapper writes full compiler arguments under root (warned/first-failure and
         # timeouts/*) with the normal umask. root is made 0700 before the helper or a
         # compiler can write there, so those records are never readable by others.
         privacy.private_directory(root)
+        if wrapper_root is not None:
+            privacy.private_directory(wrapper_root)
         result = subprocess.run(['bash', '--noprofile', '--norc', '-c', command, 'cpu-gate', helper, str(root),
+                                 str(wrapper_root) if wrapper_root is not None else '',
                                  ','.join(privacy.CACHE_OUTPUTS)], env=env, capture_output=True, timeout=30)
         raw = (result.stdout, result.stderr)  # private log only
         if result.returncode:
@@ -2179,16 +2187,153 @@ def prepare_nextest_reuse(source, root, args, env, nextest):
     return dict(cargo_metadata=cargo_meta, binaries_metadata=bins_meta, nextest_meta_s=round(meta_s + bins_s))
 
 
+def _parse_cmake_cache(path):
+    values = {}
+    try:
+        text = path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith('CMAKE_') and ':' in line and '=' in line:
+            key, value = line.split('=', 1)
+            values[key.split(':', 1)[0]] = value
+    return values
+
+
+def _cmake_cache_compiler_stale(values, env):
+    path_env = env.get('PATH')
+    for language, var, default in (('C', 'CC', 'cc'), ('CXX', 'CXX', 'c++')):
+        cached = values.get(f'CMAKE_{language}_COMPILER')
+        if not cached or cached.endswith('-NOTFOUND'):
+            continue
+        explicit = env.get(var)
+        current = explicit or default
+        resolved = shutil.which(current, path=path_env)
+        if not resolved and os.path.isabs(current) and os.path.isfile(current):
+            resolved = current
+        if not os.path.isfile(cached):
+            return True
+        if explicit and os.path.isabs(explicit):
+            if os.path.normpath(cached) != os.path.normpath(explicit):
+                return True
+        elif resolved:
+            try:
+                if Path(cached).resolve() != Path(resolved).resolve():
+                    return True
+            except OSError:
+                return True
+    for language in ('C', 'CXX'):
+        key = f'CMAKE_{language}_COMPILER_LAUNCHER'
+        cached = values.get(key)
+        if not cached or cached.endswith('-NOTFOUND'):
+            continue
+        current = env.get(key) or ''
+        if not current or not os.path.isfile(cached):
+            return True
+        if os.path.isabs(current):
+            if os.path.normpath(cached) != os.path.normpath(current):
+                return True
+        else:
+            resolved = shutil.which(current, path=path_env)
+            if not resolved:
+                return True
+            try:
+                if Path(cached).resolve() != Path(resolved).resolve():
+                    return True
+            except OSError:
+                return True
+    return False
+
+
+def _cargo_cmake_caches(target):
+    """Find CMakeCache.txt files under Cargo build-script out dirs without walking deps/."""
+    if not target.is_dir() or target.is_symlink():
+        return []
+    build_dirs = []
+    try:
+        top_entries = sorted(target.iterdir())
+    except OSError:
+        return []
+    for entry in top_entries:
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        direct = entry / 'build'
+        if direct.is_dir() and not direct.is_symlink():
+            build_dirs.append(direct)
+        else:
+            try:
+                sub_entries = sorted(entry.iterdir())
+            except OSError:
+                continue
+            for sub in sub_entries:
+                if sub.is_symlink() or not sub.is_dir():
+                    continue
+                nested = sub / 'build'
+                if nested.is_dir() and not nested.is_symlink():
+                    build_dirs.append(nested)
+    caches = []
+    for build_dir in build_dirs:
+        try:
+            crates = sorted(build_dir.iterdir())
+        except OSError:
+            continue
+        for crate in crates:
+            out_dir = crate / 'out'
+            if out_dir.is_symlink() or not out_dir.is_dir():
+                continue
+            direct_cache = out_dir / 'CMakeCache.txt'
+            if direct_cache.is_file() and not direct_cache.is_symlink():
+                caches.append(direct_cache)
+            try:
+                out_subs = sorted(out_dir.iterdir())
+            except OSError:
+                continue
+            for out_sub in out_subs:
+                if out_sub.is_symlink() or not out_sub.is_dir():
+                    continue
+                sub_cache = out_sub / 'CMakeCache.txt'
+                if sub_cache.is_file() and not sub_cache.is_symlink():
+                    caches.append(sub_cache)
+    return caches
+
+
+def purge_stale_cmake_caches(target, env):
+    """Remove Cargo build-script CMakeCache.txt/CMakeFiles whose compiler or launcher changed.
+
+    When CMAKE_{C,CXX}_COMPILER changes over an existing CMake build dir, CMake deletes its
+    cache and re-runs without preserving CMAKE_INSTALL_PREFIX (breaking crates such as
+    turbojpeg-sys). Clearing stale configure metadata beforehand lets cmake-rs reconfigure
+    cleanly on one-time transitions (pre-fix per-run wrapper paths, toolchain upgrades, or
+    deleted launcher checkouts) while leaving matching caches untouched.
+    """
+    purged = []
+    for cache in _cargo_cmake_caches(target):
+        values = _parse_cmake_cache(cache)
+        if values is None or not _cmake_cache_compiler_stale(values, env):
+            continue
+        cache_dir = cache.parent
+        remove_tree(cache)
+        cmake_files = cache_dir / 'CMakeFiles'
+        if cmake_files.exists() or cmake_files.is_symlink():
+            remove_tree(cmake_files)
+        purged.append(str(cache_dir))
+    return purged
+
+
 @contextmanager
 def prepared_rust_target(source, root, args, env, target_prefix):
     """Scrub lease state, configure compiler cache, verify build folder, and lock a Cargo target dir."""
     env, scrubbed_lease = scrub_lease_env(env)  # before anything can run project code
     run_id = uuid.uuid4().hex[:12]
     cache_run = root / 'compiler-cache-runs' / run_id
-    env = compiler_cache_env(source, cache_run, env)
+    wrapper_root = root / 'compiler-cache-wrappers'
+    env = compiler_cache_env(source, cache_run, env, wrapper_root=wrapper_root)
     mode = 'kache' if env.get('CUTEAFD_KACHE_ACTIVE') else 'plain'
     build_folder(root, env)
     with acquire_target_dir(root, target_prefix, mode, run_id, keep=getattr(args, 'keep', False)) as target:
+        purged = purge_stale_cmake_caches(target, env)
+        if purged:
+            log(f'cmake: cleared {len(purged)} stale CMake build cache(s) after compiler path change')
         yield env, target, cache_run, scrubbed_lease
 
 

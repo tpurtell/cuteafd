@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Source and call cuteafd_compiler_cache_setup BUILD_DIR, or use as a compiler wrapper.
+# Source and call cuteafd_compiler_cache_setup BUILD_DIR [WRAPPER_DIR], or use as a compiler wrapper.
 
 cuteafd_compiler_cache_warn() {
   if [[ "${cuteafd_cache_warned:-0}" == 0 ]]; then
@@ -10,7 +10,7 @@ cuteafd_compiler_cache_warn() {
 
 cuteafd_compiler_cache_setup() {
   cuteafd_sccache_cuda_setup "$1"
-  cuteafd_kache_setup "$1"
+  cuteafd_kache_setup "$1" "${2:-}"
 }
 
 # The cache root: the checkout's (scripts/lib/peerswarm.sh), else the explicit
@@ -58,7 +58,7 @@ cuteafd_sccache_cuda_setup() {
 cuteafd_kache_setup() {
   [[ -n "${CUTEAFD_KACHE:-}" ]] || return 0
   export CUTEAFD_KACHE_MODE=disabled
-  local build_dir="$1" wrapper cache config remote="${CUTEAFD_KACHE_REMOTE:-}"
+  local build_dir="$1" wrapper_dir="${2:-}" wrapper cache config remote="${CUTEAFD_KACHE_REMOTE:-}"
   wrapper="$(command -v -- "$( [[ "$CUTEAFD_KACHE" == 1 ]] && printf kache || printf '%s' "$CUTEAFD_KACHE" )" 2>/dev/null)" || {
     cuteafd_compiler_cache_warn "kache not found ($CUTEAFD_KACHE)"; return 0;
   }
@@ -122,37 +122,74 @@ PY
     cuteafd_compiler_cache_warn 'cannot write cache configuration'; return 0
   fi
   # cc recognizes this basename; cmake-rs otherwise drops the cc wrapper.
-  local launcher
-  launcher="$(realpath "${BASH_SOURCE[0]}")"
-  if [[ "$launcher" == *[[:space:]]* || "$wrapper" == *[[:space:]]* ]]; then
+  local source_launcher
+  source_launcher="$(realpath "${BASH_SOURCE[0]}")"
+  if [[ "$source_launcher" == *[[:space:]]* || "$wrapper" == *[[:space:]]* || "$wrapper_dir" == *[[:space:]]* ]]; then
     cuteafd_compiler_cache_warn 'wrapper paths contain whitespace'; return 0
   fi
   # Some AOT exporters exec CC/CXX as a single path, not a shell command.
   # Keep shims build-local so concurrent toolchains cannot overwrite each other.
-  local shim_dir
-  if ! shim_dir="$(python3 - "$build_dir/compiler-cache/bin" "$launcher" "${CC:-cc}" "${CXX:-c++}" <<'PY'
-import hashlib, os, shlex, shutil, sys
+  # When a caller passes WRAPPER_DIR (e.g. cpu-gate isolating per-run telemetry
+  # under BUILD_DIR while reusing a Cargo target), stage both the launcher copy
+  # and compiler shims atomically under WRAPPER_DIR so compiler paths stay stable.
+  local launcher shim_dir shim_output
+  if ! shim_output="$(python3 - "$build_dir/compiler-cache/bin" "$wrapper_dir" "$source_launcher" "${CC:-cc}" "${CXX:-c++}" <<'PY'
+import hashlib, os, shlex, shutil, sys, tempfile
 from pathlib import Path
-compilers = [shutil.which(name) for name in sys.argv[3:]]
+
+def atomic_write_exec(path: Path, data: bytes) -> None:
+    try:
+        if not path.is_symlink() and path.is_file() and os.access(path, os.X_OK) and path.read_bytes() == data:
+            return
+    except OSError:
+        pass
+    fd, tmp = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            out.write(data)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+compilers = [shutil.which(name) for name in sys.argv[4:]]
 if not all(compilers):
     raise SystemExit('cannot resolve C/C++ compilers')
 compilers = [str(Path(compiler).resolve()) for compiler in compilers]
+source_launcher = Path(sys.argv[3]).resolve()
+if sys.argv[2]:
+    wrapper_root = Path(sys.argv[2]).resolve()
+    wrapper_root.mkdir(parents=True, exist_ok=True)
+    launcher = wrapper_root / 'compiler-cache.sh'
+    atomic_write_exec(launcher, source_launcher.read_bytes())
+    shim_base = wrapper_root / 'bin'
+else:
+    launcher = source_launcher
+    shim_base = Path(sys.argv[1]).resolve()
 # A new toolchain needs a new shim path so CMake's compiler-change check sees it.
 identity = hashlib.sha256('\n'.join(compilers).encode()).hexdigest()[:16]
-root = Path(sys.argv[1]).resolve() / identity
+root = shim_base / identity
 root.mkdir(parents=True, exist_ok=True)
 for name, compiler in zip(('cc', 'c++'), compilers):
-    path = root / name
-    text = '#!/bin/sh\nexec ' + shlex.quote(sys.argv[2]) + ' ' + shlex.quote(str(Path(compiler).resolve())) + ' "$@"\n'
-    if not path.exists() or path.read_text() != text:
-        stage = path.with_suffix('.tmp')
-        stage.write_text(text)
-        stage.chmod(0o755)
-        os.replace(stage, path)
+    text = '#!/bin/sh\nexec ' + shlex.quote(str(launcher)) + ' ' + shlex.quote(compiler) + ' "$@"\n'
+    atomic_write_exec(root / name, text.encode('utf-8'))
+print(launcher)
 print(root)
 PY
 )"; then
     cuteafd_compiler_cache_warn 'cannot create compiler shims'; return 0
+  fi
+  if [[ "$shim_output" != *$'\n'* ]]; then
+    cuteafd_compiler_cache_warn 'cannot create compiler shims'; return 0
+  fi
+  launcher="${shim_output%%$'\n'*}"
+  shim_dir="${shim_output#*$'\n'}"
+  if [[ -z "$launcher" || -z "$shim_dir" || "$launcher" == *[[:space:]]* || "$shim_dir" == *[[:space:]]* ]]; then
+    cuteafd_compiler_cache_warn 'wrapper paths contain whitespace'; return 0
   fi
   export CUTEAFD_KACHE_ACTIVE="$wrapper" KACHE_CONFIG="$config" KACHE_HOST_CONFIG=
   # Nested per-invocation gate configs must not inherit kache's nearest Cargo root.

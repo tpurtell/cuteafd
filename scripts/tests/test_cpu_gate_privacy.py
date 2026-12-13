@@ -732,7 +732,7 @@ def test_planner_failure_text_becomes_a_code(tmp_path, monkeypatch, nextest, tex
         status, output = next(outputs)
         Path(path).write_text(output)
         return status, 1.
-    for name, value in {'run_logged': run_logged, 'compiler_cache_env': lambda source, root, env: dict(env),
+    for name, value in {'run_logged': run_logged, 'compiler_cache_env': lambda source, root, env, **k: dict(env),
                         'nextest_for': lambda env: '/nextest' if nextest else None, 'checked': lambda cmd, **k: '',
                         'python_for': lambda source: Path('/python'), 'validate_full_test_ids': lambda *a: {},
                         'prepare_nextest_reuse': lambda source, root, args, env, nextest: dict(
@@ -764,7 +764,7 @@ def test_nextest_report_is_private_and_its_text_is_not_shared(tmp_path, monkeypa
         Path(path).write_text('{"reason":"build-finished","success":true}\n' if '--no-run' in cmd else
                               'test result: ok. 1 passed; 0 failed; 0 ignored\n')
         return 100 if 'nextest' in cmd else 0, 1.
-    for name, value in {'run_logged': run_logged, 'compiler_cache_env': lambda source, root, env: dict(env),
+    for name, value in {'run_logged': run_logged, 'compiler_cache_env': lambda source, root, env, **k: dict(env),
                         'nextest_for': lambda env: '/nextest', 'checked': lambda cmd, **k: '',
                         'python_for': lambda source: Path('/python'), 'validate_full_test_ids': lambda *a: {},
                         'prepare_nextest_reuse': lambda source, root, args, env, nextest: dict(
@@ -884,7 +884,7 @@ def _rust_steps(monkeypatch, tmp_path, on_command, nextest=True, after=lambda nu
         after(len(started) - 1)
         return 0, 1.
     for name, value in {'BUILDS': link, 'run_logged': run_logged, 'assert_build_filesystem': lambda path: None,
-                        'compiler_cache_env': lambda source, root, env: dict(env),
+                        'compiler_cache_env': lambda source, root, env, **k: dict(env),
                         'compiler_cache_receipt': lambda env, target, run: {},
                         'nextest_for': lambda env: '/nextest' if nextest else None,
                         'python_for': lambda source: Path('/python'),
@@ -1159,6 +1159,54 @@ def test_the_cache_receipt_never_publishes_a_source_checkouts_own_paths(tmp_path
     own = gate.compiler_cache_receipt({'KACHE_CONFIG': str(run / 'compiler-cache/config.toml'),
                                        'CUTEAFD_KACHE_WARNING_DIR': str(run / 'compiler-cache/warned')}, target, run)
     assert own['event_root'] == str(run) and own['mode'] == 'plain' and 'paths_error' not in own
+
+
+def test_compiler_cache_wrappers_root_must_be_private_and_old_helper_stays_compatible(tmp_path, monkeypatch, capsys):
+    """Non-private or symlinked compiler-cache-wrappers falls back fail-soft; legacy 1-arg helpers keep working."""
+    monkeypatch.setattr(gate, 'HELPER_LOGS', tmp_path / 'logs/private-test')
+    kache = _write(tmp_path / 'kache', '#!/bin/sh\n[ "$1" = --version ] && exit 0\nexit 1\n', 0o755)
+    base_env, _ = gate.scrub_compiler_cache_env(os.environ)
+    base_env.update(HOME=str(tmp_path), CUTEAFD_KACHE=str(kache),
+                    CUTEAFD_KACHE_CACHE_DIR=str(tmp_path / 'cache'))
+
+    # 1. Symlinked wrapper_root is refused fail-soft before writing anything through it.
+    outside = tmp_path / 'outside'
+    outside.mkdir(mode=0o700)
+    symlink_wrappers = tmp_path / 'head/compiler-cache-wrappers'
+    symlink_wrappers.parent.mkdir(parents=True)
+    symlink_wrappers.symlink_to(outside)
+    fallback = gate.compiler_cache_env(ROOT, tmp_path / 'head/compiler-cache-runs/r1', base_env,
+                                       wrapper_root=symlink_wrappers)
+    assert not fallback.get('CUTEAFD_KACHE_ACTIVE') and not fallback.get('RUSTC_WRAPPER')
+    assert list(outside.iterdir()) == []
+    assert 'using plain compilers' in capsys.readouterr().err
+
+    # 2. Group/other-accessible wrapper_root is refused fail-soft.
+    broad_wrappers = tmp_path / 'head2/compiler-cache-wrappers'
+    broad_wrappers.mkdir(parents=True)
+    broad_wrappers.chmod(0o755)
+    fallback2 = gate.compiler_cache_env(ROOT, tmp_path / 'head2/compiler-cache-runs/r1', base_env,
+                                        wrapper_root=broad_wrappers)
+    assert not fallback2.get('CUTEAFD_KACHE_ACTIVE') and not fallback2.get('RUSTC_WRAPPER')
+    assert 'using plain compilers' in capsys.readouterr().err
+
+    # 3. Legacy 1-arg compiler-cache.sh (e.g. pre-fix --base checkout) still works with wrapper_root passed.
+    old_source = tmp_path / 'old-source'
+    _write(old_source / 'scripts/build/compiler-cache.sh',
+           'cuteafd_compiler_cache_setup() {\n'
+           '  mkdir -p "$1/compiler-cache"\n'
+           '  export CUTEAFD_KACHE_ACTIVE="$CUTEAFD_KACHE" CUTEAFD_KACHE_MODE=enabled\n'
+           '  export KACHE_CONFIG="$1/compiler-cache/config.toml"\n'
+           '  export CUTEAFD_KACHE_WARNING_DIR="$1/compiler-cache/warned"\n'
+           '}\n')
+    legacy_run = tmp_path / 'head3/compiler-cache-runs/r1'
+    legacy_wrappers = tmp_path / 'head3/compiler-cache-wrappers'
+    legacy_env = gate.compiler_cache_env(old_source, legacy_run, base_env, wrapper_root=legacy_wrappers)
+    assert legacy_env['CUTEAFD_KACHE_ACTIVE'] == str(kache)
+    assert stat.S_IMODE(legacy_wrappers.stat().st_mode) == 0o700
+    assert stat.S_IMODE(legacy_run.stat().st_mode) == 0o700
+    receipt = gate.compiler_cache_receipt(legacy_env, tmp_path / 'head3/target', legacy_run)
+    assert receipt['mode'] == 'kache' and receipt['event_root'] == str(legacy_run)
 
 
 FAILING_KACHE = '''#!/bin/sh
