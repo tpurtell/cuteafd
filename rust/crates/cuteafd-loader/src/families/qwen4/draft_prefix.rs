@@ -872,7 +872,7 @@ mod tests {
         let snapshot = home.join("hub/models--org--Qwen4-35B-A3B-fitq-K4-MC/snapshots")
             .join("a2e24cd3cd95bc9d732c015948a6495860947d7d");
         let before = mc_target_identity(&home, &snapshot, CoreView::K6Compact)?;
-        let shard = snapshot.join("original-00001-of-00001.safetensors");
+        let shard = snapshot.join("core.k6.safetensors");
         let blob = snapshot.join(fs::read_link(&shard)?);
         let moved = blob.with_file_name(format!("{:040x}", 0xffff));
         fs::rename(&blob, &moved)?;
