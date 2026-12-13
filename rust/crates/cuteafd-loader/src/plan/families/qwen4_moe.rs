@@ -42,6 +42,11 @@ pub fn prefill_limits(local: bool) -> crate::serving_capacity::prefill_waves::Pr
 }
 
 impl Family for Qwen4Moe {
+    // MCQ keeps the two source expert stacks private to original. They are not
+    // target projections and the derived FP8 view must leave them in BF16.
+    fn fp8_native_tensor(&self, _config: &serde_json::Value, name: &str) -> bool {
+        matches!(name, "mtp.layers.0.mlp.experts.gate_up_proj" | "mtp.layers.0.mlp.experts.down_proj")
+    }
     fn whole_expert_combine(&self) -> crate::plan::family::WholeExpertCombine {
         crate::plan::family::WholeExpertCombine::RoundRoutedThenAdd
     }

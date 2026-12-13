@@ -854,6 +854,7 @@ fn mc_drafter_fixture_follows_the_pilot_and_package_width() -> anyhow::Result<()
                 assert_eq!(experts.len(), 2);
                 for (name, shape) in [("gate_up_proj", [256, 1024, 2048]), ("down_proj", [256, 2048, 512])] {
                     let meta = &experts[name].meta;
+                    assert!(!cp.converts_to_fp8(&meta.name));
                     assert_eq!(meta.dtype, Bf16);
                     assert_eq!(meta.shape, shape);
                 }
