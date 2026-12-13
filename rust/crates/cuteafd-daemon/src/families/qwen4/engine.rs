@@ -1967,9 +1967,10 @@ impl<'a> Qwen4Engine<'a> {
         )
     }
 
-    /// Private BMS candidate constructor admitting rotated `i4mr` while keeping public
-    /// [`Self::new_placed_with_decode_rows`] fail-closed (`NeedsBmsRollout`) and keeping
-    /// `i8:i4mr`, native MTP, and `decode_rows > 64` refused everywhere. Compiled only with
+    /// Private BMS candidate constructor admitting rotated `i4mr` across all layouts while public
+    /// [`Self::new_placed_with_decode_rows`] restricts `i4mr` to `1×RTX 0-Spark` Qwen4 MoE
+    /// (`is_public_rht128_i4mr`) and keeps FlashNext, `2×RTX`, Spark `i4mr`, `i8:i4mr`, native
+    /// MTP, and `decode_rows > 64` refused everywhere. Compiled only with
     /// `--features bms-rht128-candidate`.
     #[cfg(feature = "bms-rht128-candidate")]
     #[allow(dead_code, clippy::too_many_arguments)]

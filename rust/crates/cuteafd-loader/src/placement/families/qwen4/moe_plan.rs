@@ -1247,9 +1247,9 @@ impl<'a> QwenMoe<'a> {
         Self::new_inner(model, shape, budgets, expert, core, pending_code, blas_head, allow_rotated_i4mr)
     }
 
-    /// Crate-private BMS candidate constructor admitting rotated `i4mr` while keeping public `new()`
-    /// fail-closed (`NeedsBmsRollout`) and keeping `i8:i4mr`, native MTP, `live_core`, and
-    /// `decode_rows > 64` refused everywhere.
+    /// Crate-private BMS candidate constructor admitting rotated `i4mr` across all layouts for
+    /// tests while public `new()` restricts `i4mr` to `1×RTX 0-Spark` (`is_public_rht128_i4mr`)
+    /// and keeps `i8:i4mr`, native MTP, `live_core`, and `decode_rows > 64` refused everywhere.
     #[cfg(test)]
     pub(crate) fn new_bms_candidate(
         model: &'a Model,
@@ -6660,7 +6660,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn qwen4_moe_rht128_i4mr_stays_fail_closed_publicly_and_admits_via_candidate_on_59_and_87_kits() -> Result<()> {
+    fn qwen4_moe_rht128_i4mr_admits_1rtx_0spark_publicly_and_keeps_other_topologies_fail_closed_on_59_and_87_kits() -> Result<()> {
         let (_dir, expert, core, model) = fixture()?;
         let core_56 = core.with_bms_exports();
         let core_59 = core.with_bms_rht128_exports();

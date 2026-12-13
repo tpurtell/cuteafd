@@ -929,11 +929,11 @@ def test_mimo_and_minimax_bms_pages_are_opt_in_with_defaults_unchanged():
 
 
 def test_qwen4_and_dense_qwen_bms_pages_are_opt_in_with_defaults_unchanged():
-    """#412 & #493 Wave 1: Qwen4, Qwen4-MoE and dense Qwen accept unrotated BMS pages (`i4m`,
-    `i8:i4m`) as opt-in `GQA_KV_CACHE` values, and dense Qwen additionally accepts opt-in rotated
-    `i4mr` (restricted to 1× RTX Qwen3.8-27B and Qwen3.5-9B by the Rust resolver); defaults
-    (`fp8`, `fp8`, `i8`), Qwen4/Qwen4-MoE rotated values (`i4mr`, `i8:i4mr`), dense Qwen
-    `i8:i4mr`, and `DRAFT_KV_CACHE` stay unchanged."""
+    """#412 & #493: Qwen4, Qwen4-MoE and dense Qwen accept unrotated BMS pages (`i4m`, `i8:i4m`) as
+    opt-in `GQA_KV_CACHE` values; dense Qwen and Qwen4-MoE additionally accept opt-in rotated `i4mr`
+    (restricted to 1× RTX Qwen3.8-27B / Qwen3.5-9B and 1× RTX 0-Spark Qwen4-MoE by the Rust
+    resolver); defaults (`fp8`, `fp8`, `i8`), Qwen4 FlashNext rotated values (`i4mr`, `i8:i4mr`),
+    `i8:i4mr` on Qwen4-MoE / dense Qwen, and `DRAFT_KV_CACHE` stay unchanged."""
     assert kv_caches("qwen4") == {"GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4", "i4m", "i8:i4m"]}
     assert kv_caches("qwen4_moe") == {"GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4", "i4m", "i8:i4m", "i4mr"],
                                       "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}

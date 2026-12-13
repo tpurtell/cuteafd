@@ -1022,6 +1022,25 @@ fn resolve_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::
 }
 
 /// [`resolve_kv_config`] with the K2 switches given.
+fn effective_rtx_sparks(args: &PlanArgs, cfg: &std::collections::BTreeMap<String, String>) -> (usize, usize) {
+    let effective_rtx = if args.explicit_settings.contains("rtx") {
+        args.rtx
+    } else {
+        cfg.get("RTX_GPUS").filter(|v| !v.is_empty() && *v != "auto")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(args.rtx)
+    };
+    let effective_sparks = if args.explicit_settings.contains("spark_ranks") {
+        args.spark_ranks.unwrap_or(0)
+    } else {
+        cfg.get("SPARK_COUNT").filter(|v| !v.is_empty() && *v != "auto")
+            .and_then(|v| v.parse::<usize>().ok())
+            .or(args.spark_ranks)
+            .unwrap_or(0)
+    };
+    (effective_rtx, effective_sparks)
+}
+
 fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>,
     serving: K2Serving) -> Result<()> {
     use cuteafd_core::{KvPrecision, PhysicalKvLayout};
@@ -1046,21 +1065,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             this key selects (its KV cache keys: {})",
             if keys.is_empty() { "none".to_string() } else { keys.join(", ") });
     }
-    let effective_rtx = if args.explicit_settings.contains("rtx") {
-        args.rtx
-    } else {
-        cfg.get("RTX_GPUS").filter(|v| !v.is_empty() && *v != "auto")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(args.rtx)
-    };
-    let effective_sparks = if args.explicit_settings.contains("spark_ranks") {
-        args.spark_ranks.unwrap_or(0)
-    } else {
-        cfg.get("SPARK_COUNT").filter(|v| !v.is_empty() && *v != "auto")
-            .and_then(|v| v.parse::<usize>().ok())
-            .or(args.spark_ranks)
-            .unwrap_or(0)
-    };
+    let (effective_rtx, effective_sparks) = effective_rtx_sparks(args, cfg);
     let has_spark_hosts = cfg.get("SPARK_HOSTS").is_some_and(|v| !v.trim().is_empty());
     let dense_qwen_public_i4mr = family == "qwen3_5"
         && effective_rtx == 1
@@ -1593,24 +1598,9 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         }
     }
     if family == "qwen4_moe" && args.kv.qwen == cuteafd_core::GqaRowServingLayout::I4mr {
-        let effective_rtx = if args.explicit_settings.contains("rtx") {
-            args.rtx
-        } else {
-            cfg.get("RTX_GPUS").filter(|v| !v.is_empty() && *v != "auto")
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(args.rtx)
-        };
-        let effective_sparks = if args.explicit_settings.contains("spark_ranks") {
-            args.spark_ranks.unwrap_or(0)
-        } else {
-            cfg.get("SPARK_COUNT").filter(|v| !v.is_empty() && *v != "auto")
-                .and_then(|v| v.parse::<usize>().ok())
-                .or(args.spark_ranks)
-                .unwrap_or(0)
-        };
+        let (effective_rtx, effective_sparks) = effective_rtx_sparks(&args, &cfg);
         let has_sparks = effective_sparks > 0
-            || cfg.get("SPARK_HOSTS").is_some_and(|v| !v.trim().is_empty())
-            || matches!(args.vision, cuteafd_loader::plan::MediaMode::Spark(_));
+            || cfg.get("SPARK_HOSTS").is_some_and(|v| !v.trim().is_empty());
         if has_sparks
             || !cuteafd_loader::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
                 effective_rtx, 0, args.kv.qwen,
@@ -7936,20 +7926,20 @@ mod tests {
             assert!(has_typed, "{context}: expected NeedsBmsRollout, got {err:#}");
         };
 
-        // Positive: 1xRTX 0-Spark qwen4_moe i4mr and i4mr:i4mr, DECODE_ROWS<=64, SPECULATOR=off.
+        // Positive: 1xRTX 0-Spark qwen4_moe i4mr and i4mr:i4mr, DECODE_ROWS<=64, SPECULATOR=off (including VISION=spark, matching i4m).
         run_settings_only(&["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=0"]).unwrap();
         run_settings_only(
             &["--speculator", "off"],
             &["GQA_KV_CACHE=i4mr:i4mr", "RTX_GPUS=1", "SPARK_COUNT=0", "DECODE_ROWS=64", "DECODE_GRAPH_BUCKETS=off"],
         ).unwrap();
+        run_settings_only(&["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "VISION=spark"]).unwrap();
 
-        // Negative: 2xRTX, Sparks, Spark hosts, Spark vision, and i8:i4mr fail closed.
+        // Negative: 2xRTX, Sparks, Spark hosts, and i8:i4mr fail closed.
         for (label, extra, cfg) in [
             ("2xRTX cfg", &["--speculator", "off"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=2"][..]),
             ("2xRTX cli", &["--rtx", "2", "--speculator", "off"][..], &["GQA_KV_CACHE=i4mr"][..]),
             ("spark1 cfg", &["--speculator", "off"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=1"][..]),
             ("spark_hosts cfg", &["--speculator", "off"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_HOSTS=ostrich"][..]),
-            ("spark vision", &["--speculator", "off"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "VISION=spark"][..]),
             ("i8:i4mr", &["--speculator", "off"][..], &["GQA_KV_CACHE=i8:i4mr", "RTX_GPUS=1"][..]),
         ] {
             assert_needs_bms_rollout(run_settings_only(extra, cfg).unwrap_err(), label);

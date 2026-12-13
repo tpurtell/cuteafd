@@ -27,9 +27,19 @@ qualification evidence; compact core views are not a serving commitment.
   prefix-cache restores remain byte-identical at a fixed split point while
   logits can differ across unaligned prompt split points versus straight
   prefill.
-- KV precision: `GQA_KV_CACHE=fp8|bf16|i8|i8:i4|i4` (default `fp8`), forwarded
-  as `--gqa-kv-cache`. Every layout admits with its own native record programs
-  and record bytes; only FP8 has fidelity evidence.
+- KV precision: `GQA_KV_CACHE=fp8|bf16|i8|i8:i4|i4|i4m|i8:i4m|i4mr` (default
+  `fp8`), forwarded as `--gqa-kv-cache`. Every layout admits with its own native
+  record programs and record bytes. Opt-in rotated BMS `i4mr` is restricted to
+  1× RTX, 0 Sparks, `SPECULATOR=off`, `DECODE_ROWS <= 64`, and
+  `DECODE_GRAPH_BUCKETS != on` (MC quants and compact views are accepted on
+  that layout, unmeasured). On `Qwen/Qwen4-35B-A3B-FP8` (`1× RTX`, `0 Sparks`,
+  qualification commit `f5af44a49d` / SparkInfer `eb9e8c7d`), Standard-v2
+  generated-row fidelity passes strict tier for `fp8` (decode top-1 `0.9611` /
+  KL `0.0141`, prefill `0.9613` / `0.0137`), `i4m` (decode `0.9553` / `0.0171`,
+  prefill `0.9581` / `0.0159`), and `i4mr` (decode `0.9559` / `0.0168`, prefill
+  `0.9603` / `0.0155`, passing paired non-inferiority vs `i4m`), with `1.4852×`
+  admitted KV pool headroom (`4.21M -> 6.25M` tokens); quiet-host `i4mr`-vs-`fp8`
+  speed is unmeasured (`#493`).
 - Native Qwen4 MoE chat/tokenizer protocol accepts thinking off, low, high
   and xhigh, with the matching output parser. Bench/probe family metadata
   is distinct from Flash Next.
