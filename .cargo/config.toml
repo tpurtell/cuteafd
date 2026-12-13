@@ -1,0 +1,3 @@
+# Link with LLD on every host; see the script for the lookup and the fallback.
+[target.'cfg(target_os = "linux")']
+linker = ".cargo/link-with-lld.sh"
