@@ -1039,6 +1039,84 @@ pub fn resolve_engram_placement(
     Ok(decision)
 }
 
+/// Exact `(rtx_ranks, spark_ranks)` topologies promoted for default `ENGRAM_PLACEMENT=auto`
+/// Spark RemoteArena offload (Item #570 PR 2, RFC `#425` G1–G6, Reviews `#1714` & `#1715`).
+///
+/// Only exact cells with sealed G1–G6 qualification receipts are promoted under `auto`:
+/// - Cell 1: `1x RTX + 4x Spark`, FP8 / StridedPLE (`264 B/row`, non-NVFP4, non-EXL3).
+///
+/// All unqualified topologies (`2x RTX + 4x Spark`, `1x/2x RTX + 6x Spark`, `3x Spark`,
+/// `0x Spark`) and encodings (`NVFP4`, `EXL3`) stay `Local` under `ENGRAM_PLACEMENT=auto`
+/// with an explicit typed reason until separately hardware-qualified.
+pub const QUALIFIED_AUTO_ENGRAM_TOPOLOGIES: &[(usize, usize)] = &[(1, 4)];
+
+/// Single shared candidate-eligibility decision for `ENGRAM_PLACEMENT=auto|local|spark`,
+/// called verbatim by BOTH offline `cuteafd plan` (`plan/layout/v41.rs`) and live daemon
+/// startup admission (`v41_native_serve/admission.rs`) so planner and server never diverge
+/// (Item #570 PR 2, Reviews `#1714 (4)-(5)` & `#1715`).
+pub fn evaluate_spark_engram_candidate(
+    mode: cuteafd_core::remote_arena::EngramPlacementMode,
+    engram_row_bytes: usize,
+    catalog_nvfp4: bool,
+    catalog_exl3: bool,
+    rtx_ranks: usize,
+    spark_ranks: usize,
+) -> (
+    Option<cuteafd_core::remote_arena::RemoteArenaDecision>,
+    Option<String>,
+) {
+    use cuteafd_core::remote_arena::{
+        EngramPlacementMode, RemoteArenaDecision, ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES,
+    };
+    match mode {
+        EngramPlacementMode::Local => (None, None),
+        EngramPlacementMode::Spark => (Some(RemoteArenaDecision::Commit), None),
+        EngramPlacementMode::Auto => {
+            if spark_ranks == 0 {
+                return (None, None);
+            }
+            if catalog_nvfp4 || engram_row_bytes == ENGRAM_NVFP4_ROW_BYTES {
+                return (
+                    None,
+                    Some(format!(
+                        "ENGRAM_PLACEMENT=auto stays local: NVFP4 checkpoint ({engram_row_bytes} B/row Engram) is not yet hardware-qualified"
+                    )),
+                );
+            }
+            if catalog_exl3 {
+                return (
+                    None,
+                    Some(format!(
+                        "ENGRAM_PLACEMENT=auto stays local: EXL3 checkpoint ({engram_row_bytes} B/row Engram) is not yet hardware-qualified"
+                    )),
+                );
+            }
+            if engram_row_bytes != ENGRAM_FP8_ROW_BYTES {
+                return (
+                    None,
+                    Some(format!(
+                        "ENGRAM_PLACEMENT=auto stays local: unqualified Engram encoding ({engram_row_bytes} B/row) is not yet hardware-qualified"
+                    )),
+                );
+            }
+            if !QUALIFIED_AUTO_ENGRAM_TOPOLOGIES.contains(&(rtx_ranks, spark_ranks)) {
+                let qualified = QUALIFIED_AUTO_ENGRAM_TOPOLOGIES
+                    .iter()
+                    .map(|(rtx, sparks)| format!("{rtx}xRTX+{sparks}xSpark"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return (
+                    None,
+                    Some(format!(
+                        "ENGRAM_PLACEMENT=auto stays local: {rtx_ranks}xRTX+{spark_ranks}xSpark topology is not yet hardware-qualified (qualified topologies: {qualified})"
+                    )),
+                );
+            }
+            (Some(RemoteArenaDecision::Commit), None)
+        }
+    }
+}
+
 /// Typed refusal when explicit `ENGRAM_PLACEMENT=spark` is combined with a nonzero
 /// `MAPPED_SCALE_PRELOAD_GIB` cap (Item #570 / `#1712 I5`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -4291,5 +4369,118 @@ mod measured_adoption_tests {
         assert_eq!(auto_preloaded.engram_decision.resolved, ResolvedEngramPlacement::Local);
         assert!(auto_preloaded.mapped.tables_preloaded());
         Ok(())
+    }
+
+    #[test]
+    fn evaluate_spark_engram_candidate_promotes_only_qualified_cell1() {
+        use cuteafd_core::remote_arena::{
+            EngramPlacementMode, RemoteArenaDecision, ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES,
+        };
+
+        assert_eq!(QUALIFIED_AUTO_ENGRAM_TOPOLOGIES, &[(1, 4)]);
+
+        // Qualified Cell 1: 1xRTX + 4xSpark, FP8 / StridedPLE (264 B/row, non-NVFP4, non-EXL3).
+        assert_eq!(
+            evaluate_spark_engram_candidate(
+                EngramPlacementMode::Auto,
+                ENGRAM_FP8_ROW_BYTES,
+                false,
+                false,
+                1,
+                4,
+            ),
+            (Some(RemoteArenaDecision::Commit), None)
+        );
+
+        // Unqualified topologies stay Local with explicit typed reason.
+        for (rtx, sparks) in [(2, 4), (1, 6), (2, 6), (1, 3), (2, 3), (1, 2)] {
+            let (decision, reason) = evaluate_spark_engram_candidate(
+                EngramPlacementMode::Auto,
+                ENGRAM_FP8_ROW_BYTES,
+                false,
+                false,
+                rtx,
+                sparks,
+            );
+            assert!(decision.is_none(), "{rtx}xRTX+{sparks}xSpark must stay Local");
+            let reason = reason.expect("unqualified topology must provide explicit reason");
+            assert!(
+                reason.contains(&format!("{rtx}xRTX+{sparks}xSpark"))
+                    && reason.contains("not yet hardware-qualified")
+                    && reason.contains("1xRTX+4xSpark"),
+                "unexpected reason for {rtx}xRTX+{sparks}xSpark: {reason}"
+            );
+        }
+
+        // Unqualified encodings stay Local with explicit typed reason, even on 1xRTX + 4xSpark.
+        let (nvfp4_dec, nvfp4_reason) = evaluate_spark_engram_candidate(
+            EngramPlacementMode::Auto,
+            ENGRAM_NVFP4_ROW_BYTES,
+            true,
+            false,
+            1,
+            4,
+        );
+        assert!(nvfp4_dec.is_none());
+        assert!(nvfp4_reason.unwrap().contains("NVFP4"));
+
+        let (exl3_dec, exl3_reason) = evaluate_spark_engram_candidate(
+            EngramPlacementMode::Auto,
+            ENGRAM_FP8_ROW_BYTES,
+            false,
+            true,
+            1,
+            4,
+        );
+        assert!(exl3_dec.is_none());
+        assert!(exl3_reason.unwrap().contains("EXL3"));
+
+        let (odd_dec, odd_reason) = evaluate_spark_engram_candidate(
+            EngramPlacementMode::Auto,
+            512,
+            false,
+            false,
+            1,
+            4,
+        );
+        assert!(odd_dec.is_none());
+        assert!(odd_reason.unwrap().contains("unqualified Engram encoding (512 B/row)"));
+
+        // 0 Sparks defers cleanly to resolve_engram_placement's "no Spark ranks available".
+        assert_eq!(
+            evaluate_spark_engram_candidate(
+                EngramPlacementMode::Auto,
+                ENGRAM_FP8_ROW_BYTES,
+                false,
+                false,
+                1,
+                0,
+            ),
+            (None, None)
+        );
+
+        // Explicit Spark/Local override regardless of cell qualification.
+        assert_eq!(
+            evaluate_spark_engram_candidate(
+                EngramPlacementMode::Spark,
+                ENGRAM_NVFP4_ROW_BYTES,
+                true,
+                false,
+                2,
+                6,
+            ),
+            (Some(RemoteArenaDecision::Commit), None)
+        );
+        assert_eq!(
+            evaluate_spark_engram_candidate(
+                EngramPlacementMode::Local,
+                ENGRAM_FP8_ROW_BYTES,
+                false,
+                false,
+                1,
+                4,
+            ),
+            (None, None)
+        );
     }
 }

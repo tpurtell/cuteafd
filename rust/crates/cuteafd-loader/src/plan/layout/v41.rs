@@ -302,11 +302,19 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
     //    onboarding count.
     // 2. Compute exact per-rank Spark leftovers via the ONE shared `v41_spark_leftover_bytes`
     //    (including exact Spark vision tower deduction on hosting ranks and capped carveout),
-    //    evaluate RemoteArena HostFacts, and re-solve once with the admitted encoder pinned.
-    let explicit_spark_commit = cuteafd_core::remote_arena::RemoteArenaDecision::Commit;
-    let spark_engram_commit = (engram_placement
-        == cuteafd_core::remote_arena::EngramPlacementMode::Spark)
-        .then_some(&explicit_spark_commit);
+    //    evaluate RemoteArena HostFacts using the ONE shared `evaluate_spark_engram_candidate`
+    //    policy, and re-solve once with the admitted encoder pinned.
+    let engram_row_bytes = admission::engram_row_bytes_from_headers(&header_refs)?;
+    let (policy_commit, spark_engram_unavailable_reason) =
+        admission::evaluate_spark_engram_candidate(
+            engram_placement,
+            engram_row_bytes,
+            catalog.nvfp4().is_some(),
+            catalog.exl3().is_some(),
+            ranks,
+            spark_ranks,
+        );
+    let spark_engram_commit = policy_commit.as_ref();
     let probe_host = admission::HostFacts::prepare_with_spark_plan(
         &checkpoint.config,
         &header_refs,
@@ -406,7 +414,7 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
         false,
         (!spark_leftovers.is_empty()).then_some(spark_leftovers.as_slice()),
         spark_engram_commit,
-        None,
+        spark_engram_unavailable_reason.as_deref(),
     )?;
     if spark_host_cache_requested {
         let spark_plan = host_facts.spark_remote_arena_plan.as_ref().context(

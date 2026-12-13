@@ -5786,6 +5786,9 @@ fn v41_vision_off_removes_only_the_tower_from_fixed_layout() {
     options.vision = MediaMode::Auto;
     options.layout = Some(layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![32 << 30], context_tokens: 512, pool_tokens: Some(512),
         onboard: Some(crate::placement::OnboardSetting::Layers(0)), native_mtp_layers: 0, prefill_rows: 256,
+        // Pin Engram local so removing Spark rank 0's vision tower does not cross the 47.21 GiB
+        // Cell-1 Spark leftover threshold and flip `ENGRAM_PLACEMENT=auto` from Local to Spark.
+        engram_placement: cuteafd_core::remote_arena::EngramPlacementMode::Local,
         workspace_manifest: v41_workspace(dir.path()), ..Default::default() });
     use super::encoder::EncoderKind;
     let auto_report = input.plan(&options).unwrap();

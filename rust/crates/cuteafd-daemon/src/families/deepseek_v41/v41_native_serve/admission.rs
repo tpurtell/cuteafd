@@ -634,77 +634,6 @@ pub(super) fn resolve(
     resolve_with_owners(args, memory, experts, workspace, deferred, minimum, &[], &[], &[], draft, &[])
 }
 
-/// Qualified Spark rank counts eligible for `ENGRAM_PLACEMENT=auto` Spark candidate admission
-/// under `--features dev-engram-auto-candidate` (Item #570, Review `#1714 (4)-(5)` & `#1715`).
-const QUALIFIED_AUTO_ENGRAM_SPARK_COUNTS: &[usize] = &[4];
-
-/// Single feature-gated decision site for `ENGRAM_PLACEMENT=auto` Spark candidate enablement
-/// (Review `#1714 (4)`):
-/// - Default builds keep `ENGRAM_PLACEMENT=auto` conservatively `Local` while keeping 100% of the
-///   push-group, rollback, local fallback, and `ResolvedSettings` machinery compiled and tested.
-/// - `--features dev-engram-auto-candidate` enables candidate Spark admission ONLY for qualified
-///   `(encoding, spark_ranks)` cells (FP8/StridedPLE on 4 Sparks); NVFP4 and unqualified Spark
-///   counts stay `Local` with an explicit reason string (`#1715`).
-fn evaluate_spark_engram_candidate(
-    mode: cuteafd_core::remote_arena::EngramPlacementMode,
-    engram_row_bytes: usize,
-    catalog_nvfp4: bool,
-    catalog_exl3: bool,
-    spark_ranks: usize,
-) -> (
-    Option<cuteafd_core::remote_arena::RemoteArenaDecision>,
-    Option<String>,
-) {
-    use cuteafd_core::remote_arena::{
-        EngramPlacementMode, RemoteArenaDecision, ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES,
-    };
-    match mode {
-        EngramPlacementMode::Local => (None, None),
-        EngramPlacementMode::Spark => (Some(RemoteArenaDecision::Commit), None),
-        EngramPlacementMode::Auto => {
-            if !cfg!(feature = "dev-engram-auto-candidate") {
-                return (None, None);
-            }
-            if spark_ranks == 0 {
-                return (None, None);
-            }
-            if catalog_nvfp4 || engram_row_bytes == ENGRAM_NVFP4_ROW_BYTES {
-                return (
-                    None,
-                    Some(format!(
-                        "ENGRAM_PLACEMENT=auto stays local: NVFP4 checkpoint ({engram_row_bytes} B/row Engram) is not yet hardware-qualified"
-                    )),
-                );
-            }
-            if catalog_exl3 {
-                return (
-                    None,
-                    Some(format!(
-                        "ENGRAM_PLACEMENT=auto stays local: EXL3 checkpoint ({engram_row_bytes} B/row Engram) is not yet hardware-qualified"
-                    )),
-                );
-            }
-            if engram_row_bytes != ENGRAM_FP8_ROW_BYTES {
-                return (
-                    None,
-                    Some(format!(
-                        "ENGRAM_PLACEMENT=auto stays local: unqualified Engram encoding ({engram_row_bytes} B/row) is not yet hardware-qualified"
-                    )),
-                );
-            }
-            if !QUALIFIED_AUTO_ENGRAM_SPARK_COUNTS.contains(&spark_ranks) {
-                return (
-                    None,
-                    Some(format!(
-                        "ENGRAM_PLACEMENT=auto stays local: {spark_ranks}-Spark topology is not yet hardware-qualified (qualified Spark counts: {QUALIFIED_AUTO_ENGRAM_SPARK_COUNTS:?})"
-                    )),
-                );
-            }
-            (Some(RemoteArenaDecision::Commit), None)
-        }
-    }
-}
-
 enum SparkEngramCommitSelection {
     Policy,
     #[cfg(test)]
@@ -741,8 +670,8 @@ pub(super) fn resolve_with_owners(
     // (Decision #163 A2) ONLY when `HOST_CACHE_PLACEMENT` resolves to `spark`; when it resolves
     // to `local` (including `auto -> local`), `0` bytes are deducted for `remote-arena/kv` on
     // Sparks so 100% of Spark leftover RAM remains available for `remote-arena/engram` (#568).
-    // `SparkEngramCommitSelection::Policy` routes `ENGRAM_PLACEMENT=auto` through the single
-    // feature-gated candidate site (`evaluate_spark_engram_candidate`).
+    // `SparkEngramCommitSelection::Policy` routes `ENGRAM_PLACEMENT=auto` through the ONE shared
+    // loader policy (`admission::evaluate_spark_engram_candidate`, shared with `plan/layout/v41.rs`).
     resolve_with_owners_for_host_with_catalog_policy(
         args,
         memory,
@@ -989,11 +918,12 @@ fn resolve_with_owners_for_host_with_catalog_policy(
     let headers = catalog.tensors().iter().map(|tensor| &tensor.metadata).collect::<Vec<_>>();
     let engram_row_bytes = admission::engram_row_bytes_from_headers(&headers)?;
     let (policy_commit, spark_engram_unavailable_reason) = match spark_engram_commit_selection {
-        SparkEngramCommitSelection::Policy => evaluate_spark_engram_candidate(
+        SparkEngramCommitSelection::Policy => admission::evaluate_spark_engram_candidate(
             engram_placement,
             engram_row_bytes,
             catalog.nvfp4().is_some(),
             catalog.exl3().is_some(),
+            ranks,
             args.peers.len(),
         ),
         #[cfg(test)]
@@ -3246,19 +3176,23 @@ mod admission_tests {
     /// resolved Engram decision AND the exact host owners (`host_ledger`) across:
     /// 1. 4 Sparks + `VISION=spark:0` (Lane B `10.55.1.1:19541` -> rank 0) + `ENGRAM_PLACEMENT=spark`
     ///    (`cuteafd plan` marks `spark (pending live commit)`),
-    /// 2. 4 Sparks + `VISION=spark:0` + `ENGRAM_PLACEMENT=auto` (PR 1a conservative `Local`),
-    /// 3. Tight 4-Spark `#568` `HOST_CACHE_PLACEMENT=spark` ordering (`remote-arena/kv` first;
-    ///    `auto` falls back to local Engram with HostCache reason; explicit `spark` refuses),
+    /// 2. Cell 1 (`1xRTX + 4xSpark`, FP8) + `VISION=spark:0` + `ENGRAM_PLACEMENT=auto` (PR 2
+    ///    promotes qualified Cell 1 to `Spark` in BOTH `cuteafd plan` and `cuteafd-daemon`!),
+    /// 3. Tight and ample 4-Spark `#568` `HOST_CACHE_PLACEMENT=spark` ordering (`remote-arena/kv`
+    ///    strictly first; tight cap falls back `auto` to `Local` with HostCache reason and refuses
+    ///    explicit `spark`; ample cap admits BOTH `remote-arena/kv` first and `remote-arena/engram`
+    ///    second under `auto`),
     /// 4. Tight Spark vision boundary where placing vision on rank 0 flips `ENGRAM_PLACEMENT=spark`
     ///    from ADMIT (vision off / idle non-expert Spark) to REFUSE in BOTH plan and daemon,
     /// 5. `Onboard::Auto` parity (`rtx_expert_layers = auto` solves the same `onboard_layers`,
-    ///    `spark_leftover_bytes`, Engram decision, and host owners in both plan and daemon).
+    ///    `spark_leftover_bytes`, Engram decision, and host owners in both plan and daemon under
+    ///    both explicit `spark` and `auto`).
     #[test]
     fn v41_spark_leftover_daemon_and_plan_parity() -> Result<()> {
         use crate::cli::EngramPlacementArg;
         use crate::shared::prefix::HostCachePlacementArg;
         use cuteafd_core::remote_arena::{
-            EngramColumnMap, EngramPlacementMode, HostCachePlacementMode, RemoteArenaDecision,
+            EngramColumnMap, EngramPlacementMode, HostCachePlacementMode,
             ResolvedEngramPlacement, ENGRAM_FP8_ROW_BYTES, OWNER_V41_ENGRAM_ROW_CACHE,
             OWNER_V41_ENGRAM_UNCACHED_SCRATCH,
         };
@@ -3358,7 +3292,6 @@ mod admission_tests {
         let mod_bytes = programs.modules(u64::from(decode_rows), u64::from(prefill_rows), 1, None)?[0].module_bytes();
         let preweight_used = arch_ctx + mod_bytes + cuteafd_loader::placement::reserve::gpu("deepseek_v41");
         let memory = vec![(rtx_total - usize::try_from(preweight_used)?, rtx_total)];
-        let commit = RemoteArenaDecision::Commit;
 
         let canonical_host_owners = |ledger: &cuteafd_core::memory_layout::HostLayout| -> Vec<(String, u64)> {
             let mut entries: Vec<(String, u64)> = ledger
@@ -3454,14 +3387,13 @@ mod admission_tests {
             daemon_args.vision_peers = vision_peers.map(str::to_owned);
             daemon_args.mapped_scale_preload_gib = 0.0;
 
-            let daemon_commit = (engram_mode == EngramPlacementMode::Spark).then_some(&commit);
             let policy = cuteafd_core::memory_policy::MemoryPolicy {
                 spark_cap,
                 ..Default::default()
             };
             let plan_res = policy.scoped(|| run_plan(dir.path(), &plan_opts)).map_err(anyhow::Error::from);
             let daemon_res = policy.scoped(|| {
-                resolve_with_owners_for_host_with_catalog(
+                resolve_with_owners_for_host_with_catalog_policy(
                     &daemon_args,
                     &memory,
                     experts.clone(),
@@ -3474,7 +3406,7 @@ mod admission_tests {
                     None,
                     &[preweight_used],
                     host_128g,
-                    daemon_commit,
+                    SparkEngramCommitSelection::Policy,
                     Some(&catalog),
                 )
             });
@@ -3604,7 +3536,9 @@ mod admission_tests {
         assert!(plan_host_items.iter().any(|i| i.group == OWNER_V41_ENGRAM_UNCACHED_SCRATCH));
         assert!(daemon_spark.spark_leftover_bytes[0] < daemon_spark.spark_leftover_bytes[1]);
 
-        // 2. Same 4 Sparks + VISION=spark:0 + ENGRAM_PLACEMENT=auto: PR 1a keeps auto Local in BOTH.
+        // 2. Qualified Cell 1 (1xRTX + 4xSpark FP8) + VISION=spark:0 + 4 onboarded layers +
+        //    ENGRAM_PLACEMENT=auto: PR 2 promotes auto -> Spark in BOTH plan and daemon with
+        //    identical leftovers, RemoteArena plan, Engram decision, and pinned host owners!
         let (plan_auto, daemon_auto) = run_pair(
             EngramPlacementMode::Auto,
             HostCachePlacementMode::Auto,
@@ -3616,8 +3550,10 @@ mod admission_tests {
         )?;
         let plan_auto = plan_auto?;
         let daemon_auto = daemon_auto?;
-        assert_parity("case2-auto-stays-local", &plan_auto, &daemon_auto, ResolvedEngramPlacement::Local);
+        assert_parity("case2-auto-cell1-promotes-spark", &plan_auto, &daemon_auto, ResolvedEngramPlacement::Spark);
         assert_eq!(plan_auto.spark_leftover_bytes, plan_spark.spark_leftover_bytes);
+        assert_eq!(plan_auto.mapped_placement.preloaded_bytes, 0);
+        assert_eq!(daemon_auto.host.mapped.preloaded_bytes, 0);
 
         // 3. Tight 4-Spark cap giving 49 GiB/Spark leftover: HOST_CACHE_PLACEMENT=spark reserves
         //    8 GiB/Spark FIRST (#568), leaving 41 GiB/Spark (< ~47.25 GiB/Spark Engram demand):
@@ -3668,6 +3604,43 @@ mod admission_tests {
         assert_parity("case3-hc-spark-auto", &plan_hc_auto, &daemon_hc_auto, ResolvedEngramPlacement::Local);
         assert_eq!(plan_hc_auto.host_ledger.as_ref().unwrap().host_budget_bytes, 0);
         assert_eq!(daemon_hc_auto.host_ledger.host_budget_bytes, 0);
+        assert!(
+            daemon_hc_auto.host.engram_decision.reason.contains("HostCache"),
+            "expected HostCache shortfall reason: {}",
+            daemon_hc_auto.host.engram_decision.reason
+        );
+        assert_eq!(
+            daemon_hc_auto.host.spark_remote_arena_plan.as_ref().unwrap().kv.granted_cluster_bytes,
+            32u64 << 30
+        );
+
+        // 3b. Ample 4-Spark cap giving 60 GiB/Spark leftover: HOST_CACHE_PLACEMENT=spark reserves
+        //     8 GiB/Spark FIRST (Decision #163 A2), leaving 52 GiB/Spark >= ~47.25 GiB/Spark, so
+        //     BOTH plan and daemon grant remote-arena/kv (32 GiB) FIRST AND remote-arena/engram
+        //     SECOND under ENGRAM_PLACEMENT=auto!
+        let cap_60g_leftover = used_per_rank + (60u64 << 30);
+        let (plan_hc_ample, daemon_hc_ample) = run_pair(
+            EngramPlacementMode::Auto,
+            HostCachePlacementMode::Spark,
+            Some(32u64 << 30),
+            MediaMode::Off,
+            None,
+            LocalLayers::Count(0),
+            Some(cap_60g_leftover),
+        )?;
+        let plan_hc_ample = plan_hc_ample?;
+        let daemon_hc_ample = daemon_hc_ample?;
+        assert_parity(
+            "case3b-hc-spark-ample-admits-kv-then-engram",
+            &plan_hc_ample,
+            &daemon_hc_ample,
+            ResolvedEngramPlacement::Spark,
+        );
+        assert_eq!(
+            daemon_hc_ample.host.spark_remote_arena_plan.as_ref().unwrap().kv.granted_cluster_bytes,
+            32u64 << 30
+        );
+        assert_eq!(daemon_hc_ample.host_ledger.host_budget_bytes, 0);
 
         let (plan_hc_spark, daemon_hc_spark) = run_pair(
             EngramPlacementMode::Spark,
@@ -3725,25 +3698,31 @@ mod admission_tests {
         );
 
         // 5. Onboard::Auto parity: both solve identical onboard_layers > 0, identical leftovers
-        //    for `solved_onboard..40`, identical Engram decision, and identical host owners!
-        let (plan_onboard_auto, daemon_onboard_auto) = run_pair(
-            EngramPlacementMode::Spark,
-            HostCachePlacementMode::Auto,
-            None,
-            MediaMode::Spark(Some(0)),
-            Some("ostrich:19541"),
-            LocalLayers::Auto,
-            None,
-        )?;
-        let plan_onboard_auto = plan_onboard_auto?;
-        let daemon_onboard_auto = daemon_onboard_auto?;
-        assert!(daemon_onboard_auto.placement.onboard_layers > 0);
-        assert_parity(
-            "case5-onboard-auto-parity",
-            &plan_onboard_auto,
-            &daemon_onboard_auto,
-            ResolvedEngramPlacement::Spark,
-        );
+        //    for `solved_onboard..40`, identical Engram decision, and identical host owners under
+        //    both explicit `spark` and promoted `auto`!
+        for (label, mode) in [
+            ("case5a-onboard-auto-explicit-spark", EngramPlacementMode::Spark),
+            ("case5b-onboard-auto-engram-auto", EngramPlacementMode::Auto),
+        ] {
+            let (plan_onboard_auto, daemon_onboard_auto) = run_pair(
+                mode,
+                HostCachePlacementMode::Auto,
+                None,
+                MediaMode::Spark(Some(0)),
+                Some("ostrich:19541"),
+                LocalLayers::Auto,
+                None,
+            )?;
+            let plan_onboard_auto = plan_onboard_auto?;
+            let daemon_onboard_auto = daemon_onboard_auto?;
+            assert!(daemon_onboard_auto.placement.onboard_layers > 0);
+            assert_parity(
+                label,
+                &plan_onboard_auto,
+                &daemon_onboard_auto,
+                ResolvedEngramPlacement::Spark,
+            );
+        }
         let _ = config;
         Ok(())
     }
@@ -4369,44 +4348,326 @@ mod admission_tests {
     }
 
     #[test]
-    fn engram_auto_candidate_feature_gate_and_qualified_cells() -> Result<()> {
-        use cuteafd_core::remote_arena::ResolvedEngramPlacement;
+    fn engram_auto_cell1_promotion_and_unqualified_cells_stay_local() -> Result<()> {
+        use cuteafd_core::remote_arena::{
+            EngramPlacementMode, ResolvedEngramPlacement, OWNER_V41_ENGRAM_ROW_CACHE,
+            OWNER_V41_ENGRAM_UNCACHED_SCRATCH,
+        };
+        use cuteafd_loader::placement::OnboardSetting;
+        use cuteafd_loader::plan::{
+            layout::LayoutOptions, plan as run_plan, ExpertPlacement, MediaMode, PlanOptions,
+        };
 
         let fp8_dir = tempfile::tempdir()?;
         cuteafd_loader::plan::testing::write_v41_snapshot(fp8_dir.path());
+        let fp8_manifest = cuteafd_loader::plan::testing::write_v41_workspaces(fp8_dir.path());
         let fp8_catalog = cuteafd_loader::read_expert_catalog(fp8_dir.path())?;
 
         let strided_dir = tempfile::tempdir()?;
         write_v41_strided_snapshot(strided_dir.path())?;
+        let strided_manifest = cuteafd_loader::plan::testing::write_v41_workspaces(strided_dir.path());
         let strided_catalog = cuteafd_loader::read_expert_catalog(strided_dir.path())?;
         assert!(strided_catalog.config().strided_engram());
 
         let nvfp4_dir = tempfile::tempdir()?;
         cuteafd_loader::plan::testing::write_v41_nvfp4_snapshot(nvfp4_dir.path());
+        let nvfp4_manifest = cuteafd_loader::plan::testing::write_v41_workspaces(nvfp4_dir.path());
         let nvfp4_catalog = cuteafd_loader::read_expert_catalog(nvfp4_dir.path())?;
 
-        let memory = vec![(80usize << 30, 96usize << 30)];
-        let run_auto_policy = |label: &str,
+        let host_128g = (128u64 << 30, 120u64 << 30);
+        let host_512g = (512u64 << 30, 480u64 << 30);
+
+        let run_daemon_auto = |label: &str,
                                snapshot: &std::path::Path,
                                catalog: &cuteafd_loader::OfficialV41Catalog,
-                               spark_ranks: usize|
+                               rtx_gpus: usize,
+                               spark_ranks: usize,
+                               host_memory: (u64, u64),
+                               preload_gib: f64,
+                               spark_cap: Option<u64>|
          -> Result<Admitted> {
             let mut a = args(snapshot);
+            a.rtx_gpus = rtx_gpus as u32;
             a.peers = (1..=spark_ranks)
                 .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
                 .collect();
-            a.rtx_expert_layers = match spark_ranks {
-                0 => LocalLayers::All,
-                // 3 Sparks with 10 onboarded layers physically lacks RAM for 3-way Engram (~67.6 GiB);
-                // onboard 25 layers so 3-Spark RAM fits and the topology qualification reason is tested.
-                3 => LocalLayers::Count(25),
-                _ => LocalLayers::Count(10),
+            a.rtx_expert_layers = if spark_ranks == 0 {
+                LocalLayers::All
+            } else {
+                LocalLayers::Count(4)
             };
             a.engram_placement = crate::cli::EngramPlacementArg::Auto;
-            // Use 0 preload so 1 TiB test host RAM never masks Spark candidate admission via
-            // full local preload.
-            a.mapped_scale_preload_gib = 0.0;
-            resolve_with_owners_with_catalog(
+            a.mapped_scale_preload_gib = preload_gib;
+            let memory = vec![(80usize << 30, 96usize << 30); rtx_gpus];
+            let deferred = vec![0u64; rtx_gpus];
+            let policy = cuteafd_core::memory_policy::MemoryPolicy {
+                spark_cap,
+                ..Default::default()
+            };
+            policy
+                .scoped(|| {
+                    resolve_with_owners_for_host_with_catalog_policy(
+                        &a,
+                        &memory,
+                        no_experts(),
+                        0,
+                        &deferred,
+                        0,
+                        &[],
+                        &[],
+                        &[],
+                        None,
+                        &[],
+                        host_memory,
+                        SparkEngramCommitSelection::Policy,
+                        Some(catalog),
+                    )
+                })
+                .with_context(|| format!("auto policy cell {label} ({rtx_gpus}xRTX+{spark_ranks}xSpark)"))
+        };
+
+        let run_plan_auto = |snapshot: &std::path::Path,
+                             manifest: &std::path::Path,
+                             rtx_gpus: usize,
+                             spark_ranks: usize,
+                             preload_bytes: u64,
+                             engram_mode: EngramPlacementMode,
+                             spark_cap: Option<u64>|
+         -> Result<cuteafd_loader::plan::PlanReport> {
+            let opts = PlanOptions {
+                vision: MediaMode::Off,
+                audio: MediaMode::Off,
+                placement: ExpertPlacement::from_spark_ranks(spark_ranks),
+                spark_budget_bytes: spark_cap,
+                coordinator_gpu_budget_bytes: 96u64 << 30,
+                inventory_host_memory: Some(host_128g),
+                mapped_scale_preload_bytes: preload_bytes,
+                layout: Some(LayoutOptions {
+                    host_memory: Some(host_128g),
+                    rtx_bytes: vec![96u64 << 30; rtx_gpus],
+                    spark_allocation_budget_bytes: spark_cap,
+                    spark_rank_parts: if spark_cap.is_some() {
+                        Vec::new()
+                    } else {
+                        cuteafd_loader::serving_capacity::spark_memory::serving_parts_for(spark_ranks)
+                    },
+                    spark_rank_bytes: if spark_cap.is_some() {
+                        Vec::new()
+                    } else {
+                        cuteafd_loader::serving_capacity::spark_memory::serving_bytes_for(spark_ranks)
+                    },
+                    engram_placement: engram_mode,
+                    onboard: Some(if spark_ranks == 0 {
+                        OnboardSetting::All
+                    } else {
+                        OnboardSetting::Layers(4)
+                    }),
+                    prefill_rows: 2048,
+                    prefill_waves: 2,
+                    prefill_lanes: 2,
+                    decode_lanes: 1,
+                    decode_rows: 64,
+                    context_tokens: 262_144,
+                    concurrency: 16,
+                    mimo_prefix_entries: 20,
+                    expert_usage: true,
+                    native_mtp_layers: 0,
+                    physical_sms: Some(188),
+                    workspace_manifest: Some(manifest.to_path_buf()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let policy = cuteafd_core::memory_policy::MemoryPolicy {
+                spark_cap,
+                ..Default::default()
+            };
+            Ok(policy.scoped(|| run_plan(snapshot, &opts))?)
+        };
+
+        // 1. Qualified Cell 1 (1xRTX + 4xSpark, FP8 and StridedPLE): default build promotes
+        //    ENGRAM_PLACEMENT=auto -> Spark cleanly in BOTH daemon and offline `cuteafd plan`!
+        for (label, dir, manifest, catalog) in [
+            ("cell1-fp8-1x4", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog),
+            ("cell1-strided-1x4", strided_dir.path(), strided_manifest.as_path(), &strided_catalog),
+        ] {
+            let daemon = run_daemon_auto(label, dir, catalog, 1, 4, host_128g, 0.0, None)?;
+            assert_eq!(
+                daemon.host.engram_decision.resolved,
+                ResolvedEngramPlacement::Spark,
+                "default build must promote ENGRAM_PLACEMENT=auto to Spark on {label}: {}",
+                daemon.host.engram_decision.reason
+            );
+            assert!(daemon.host.spark_engram_active, "{label}");
+            assert_eq!(daemon.host.mapped.preloaded_bytes, 0, "{label}");
+            assert!(daemon.host_ledger.items.iter().any(|i| i.group == OWNER_V41_ENGRAM_ROW_CACHE));
+            assert!(daemon.host_ledger.items.iter().any(|i| i.group == OWNER_V41_ENGRAM_UNCACHED_SCRATCH));
+
+            let plan_report = run_plan_auto(dir, manifest, 1, 4, 0, EngramPlacementMode::Auto, None)?;
+            let planned = plan_report
+                .engram_placement
+                .as_ref()
+                .unwrap_or_else(|| panic!("{label}: missing planned engram; hints={:?}", plan_report.hints));
+            assert_eq!(planned.resolved, ResolvedEngramPlacement::Spark, "{label} plan");
+            assert_eq!(planned.status, "spark (pending live commit)", "{label} plan");
+            assert!(planned.pending_live_commit, "{label} plan");
+        }
+
+        // 2. Unqualified topologies (2xRTX+4xSpark, 1xRTX+6xSpark, 2xRTX+6xSpark, 1xRTX+3xSpark)
+        //    stay strictly Local with explicit typed reason in BOTH daemon and `cuteafd plan`!
+        for (label, dir, manifest, catalog, rtx, sparks, spark_cap, expected_tag) in [
+            ("fp8-2x4", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, 2, 4, None, "2xRTX+4xSpark"),
+            ("strided-2x4", strided_dir.path(), strided_manifest.as_path(), &strided_catalog, 2, 4, None, "2xRTX+4xSpark"),
+            ("fp8-1x6", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, 1, 6, None, "1xRTX+6xSpark"),
+            ("fp8-2x6", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, 2, 6, None, "2xRTX+6xSpark"),
+            // 3 Sparks with real 128 GiB RAM lacks room for 3-way Engram (~62.95 GiB) at 4 onboarded
+            // layers; use a synthetic 170 GiB Spark cap so RAM fits and BOTH daemon and plan surface
+            // the explicit unqualified-topology reason (`1xRTX+3xSpark`).
+            ("fp8-1x3", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, 1, 3, Some(170u64 << 30), "1xRTX+3xSpark"),
+        ] {
+            let daemon = run_daemon_auto(label, dir, catalog, rtx, sparks, host_128g, 0.0, spark_cap)?;
+            assert_eq!(daemon.host.engram_decision.resolved, ResolvedEngramPlacement::Local, "{label}");
+            assert!(!daemon.host.spark_engram_active, "{label}");
+            assert!(
+                daemon.host.engram_decision.reason.contains(expected_tag)
+                    && daemon.host.engram_decision.reason.contains("not yet hardware-qualified"),
+                "{label} daemon reason: {}",
+                daemon.host.engram_decision.reason
+            );
+
+            let plan_report = run_plan_auto(dir, manifest, rtx, sparks, 0, EngramPlacementMode::Auto, spark_cap)?;
+            let planned = plan_report
+                .engram_placement
+                .as_ref()
+                .unwrap_or_else(|| panic!("{label}: missing planned engram; hints={:?}", plan_report.hints));
+            assert_eq!(planned.resolved, ResolvedEngramPlacement::Local, "{label} plan");
+            assert_eq!(planned.status, "local", "{label} plan");
+            assert!(!planned.pending_live_commit, "{label} plan");
+            assert_eq!(planned.reason, daemon.host.engram_decision.reason, "{label} reason parity");
+        }
+
+        // 3. Unqualified NVFP4 encoding on 1xRTX + 4xSpark stays strictly Local in BOTH daemon & plan.
+        //    Use a 140 GiB Spark cap so 36 NVFP4 routed layers still leave > 50.7 GiB/Spark and BOTH
+        //    daemon and plan surface the explicit unqualified-NVFP4 reason instead of a RAM shortfall.
+        let nvfp4_cap = Some(140u64 << 30);
+        let nvfp4_daemon = run_daemon_auto("nvfp4-1x4", nvfp4_dir.path(), &nvfp4_catalog, 1, 4, host_128g, 0.0, nvfp4_cap)?;
+        assert_eq!(nvfp4_daemon.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+        assert!(!nvfp4_daemon.host.spark_engram_active);
+        assert!(
+            nvfp4_daemon.host.engram_decision.reason.contains("NVFP4")
+                && nvfp4_daemon.host.engram_decision.reason.contains("not yet hardware-qualified"),
+            "nvfp4 reason: {}",
+            nvfp4_daemon.host.engram_decision.reason
+        );
+        let nvfp4_plan = run_plan_auto(nvfp4_dir.path(), nvfp4_manifest.as_path(), 1, 4, 0, EngramPlacementMode::Auto, nvfp4_cap)?;
+        let nvfp4_planned = nvfp4_plan
+            .engram_placement
+            .as_ref()
+            .unwrap_or_else(|| panic!("nvfp4: missing planned engram; hints={:?}", nvfp4_plan.hints));
+        assert_eq!(nvfp4_planned.resolved, ResolvedEngramPlacement::Local);
+        assert_eq!(nvfp4_planned.reason, nvfp4_daemon.host.engram_decision.reason);
+
+        // 4. 0 Sparks stays Local with "no Spark ranks available".
+        let fp8_0 = run_daemon_auto("fp8-1x0", fp8_dir.path(), &fp8_catalog, 1, 0, host_128g, 0.0, None)?;
+        assert_eq!(fp8_0.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+        assert!(!fp8_0.host.spark_engram_active);
+
+        // 5. Locked operator #16840 MAPPED_SCALE_PRELOAD_GIB rules:
+        //    (a) Cell 1 non-strided + ENGRAM_PLACEMENT=auto + scale cap (8 GiB): Spark offload wins
+        //        and forces preloaded_bytes == 0.
+        let cell1_scale_cap = run_daemon_auto("cell1-fp8-scale-cap", fp8_dir.path(), &fp8_catalog, 1, 4, host_128g, 8.0, None)?;
+        assert_eq!(cell1_scale_cap.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+        assert_eq!(cell1_scale_cap.host.mapped.preloaded_bytes, 0);
+        //    (b) Non-strided staying Local (2x4) + scale cap (8 GiB): honors local scale preload!
+        let local_non_strided_scale = run_daemon_auto("fp8-2x4-scale-cap", fp8_dir.path(), &fp8_catalog, 2, 4, host_128g, 8.0, None)?;
+        assert_eq!(local_non_strided_scale.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+        assert!(local_non_strided_scale.host.mapped.preloaded_bytes > 0);
+        assert!(!local_non_strided_scale.host.mapped.tables_preloaded());
+        //    (c) Strided staying Local (2x4) + scale cap (8 GiB): scale-only preload stays 0.
+        let local_strided_scale = run_daemon_auto("strided-2x4-scale-cap", strided_dir.path(), &strided_catalog, 2, 4, host_128g, 8.0, None)?;
+        assert_eq!(local_strided_scale.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+        assert_eq!(local_strided_scale.host.mapped.preloaded_bytes, 0);
+        //    (d) Full-table preload (>= 189 GiB on ample 512 GiB host RAM) keeps auto Local on both
+        //        FP8 and StridedPLE (tables_preloaded() == true).
+        for (label, dir, catalog) in [
+            ("cell1-fp8-full-preload", fp8_dir.path(), &fp8_catalog),
+            ("cell1-strided-full-preload", strided_dir.path(), &strided_catalog),
+        ] {
+            let full = run_daemon_auto(label, dir, catalog, 1, 4, host_512g, 200.0, None)?;
+            assert_eq!(full.host.engram_decision.resolved, ResolvedEngramPlacement::Local, "{label}");
+            assert!(!full.host.spark_engram_active, "{label}");
+            assert!(full.host.mapped.tables_preloaded(), "{label}");
+        }
+        //    (e) Explicit ENGRAM_PLACEMENT=spark + nonzero MAPPED_SCALE_PRELOAD_GIB refuses in `cuteafd plan`!
+        let plan_conflict = run_plan_auto(
+            fp8_dir.path(),
+            fp8_manifest.as_path(),
+            1,
+            4,
+            6u64 << 30,
+            EngramPlacementMode::Spark,
+            None,
+        )?;
+        assert!(!plan_conflict.fits && !plan_conflict.placement_supported);
+        let expected_conflict = families::deepseek_v41::admission::SparkEngramPreloadConflict {
+            preload_cap_bytes: 6u64 << 30,
+        }
+        .to_string();
+        assert!(
+            plan_conflict
+                .hints
+                .iter()
+                .any(|h| h.what.contains(&expected_conflict)),
+            "expected SparkEngramPreloadConflict in plan hints, got: {:?}",
+            plan_conflict.hints
+        );
+        Ok(())
+    }
+
+    /// G5(b) end-to-end default-build CPU proof (RFC #570 PR 2, Review `#1715`):
+    /// Under default build `ENGRAM_PLACEMENT=auto` on Cell 1 (`1xRTX + 4xSpark`, FP8,
+    /// `SparkEngramCommitSelection::Policy` with zero feature flags or test-only overrides):
+    /// 1. Candidate genuinely selects Spark initially (`spark_engram_active == true`,
+    ///    `ResolvedSettings` = `"spark"`, `preloaded_bytes == 0`),
+    /// 2. Target Spark rank 3 declines on `MockControlFabric` (exercising prepopulated
+    ///    `SparkNestPushed` attach rollback with `discard_prepopulated=true`),
+    /// 3. All 4 Spark ranks confirm full arena release (`!has_committed_engram`,
+    ///    `!has_prepopulated_engram`, `live_remote_mr_count == 0`),
+    /// 4. Coordinator falls back cleanly to mapped-only Local (`preloaded_bytes == 0`,
+    ///    `other_bytes == 0`, `v41/engram-uncached-scratch` dropped, `ResolvedSettings`
+    ///    republished to `"local"`, GPU/KV/expert grants untouched).
+    #[test]
+    fn g5b_default_auto_cell1_decline_cleans_all_ranks_and_falls_back_local() -> Result<()> {
+        use crate::shared::placement::CompletedEngramAdmission;
+        use crate::shared::remote_arena_session::{SparkEngramAttachOutcome, SparkEngramServingSession};
+        use cuteafd_core::remote_arena::{
+            EngramColumnMap, RemoteArenaOwner, ResolvedEngramPlacement, ENGRAM_FP8_ROW_BYTES,
+            OWNER_V41_ENGRAM_ROW_CACHE, OWNER_V41_ENGRAM_UNCACHED_SCRATCH,
+        };
+        use cuteafd_ffi::thp_arena::ThpHostArena;
+        use cuteafd_transport::remote_arena::control::test_fabric::{
+            LoopbackSparkControlServer, MockControlFabric, SyntheticThpSystem,
+        };
+        use cuteafd_transport::remote_arena::{SparkControlPeer, SparkRemoteArenaHost};
+
+        let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let mut a = args(dir.path());
+        a.rtx_gpus = 1;
+        a.peers = (1..=4)
+            .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
+            .collect();
+        a.rtx_expert_layers = LocalLayers::Count(10);
+        a.engram_placement = crate::cli::EngramPlacementArg::Auto;
+        // Nonzero scale preload cap proves fallback stays strictly mapped-only (#16840 / #1712 I2).
+        a.mapped_scale_preload_gib = 8.0;
+        let memory = vec![(80usize << 30, 96usize << 30)];
+
+        // Transition 1: Default build `SparkEngramCommitSelection::Policy` selects Spark on Cell 1!
+        let (pool_res, initial_facts) = cuteafd_bench::context::capture_resolved(|| {
+            resolve_with_owners_for_host_with_catalog_policy(
                 &a,
                 &memory,
                 no_experts(),
@@ -4418,76 +4679,122 @@ mod admission_tests {
                 &[],
                 None,
                 &[],
-                catalog,
+                (128u64 << 30, 120u64 << 30),
+                SparkEngramCommitSelection::Policy,
+                Some(&catalog),
             )
-            .with_context(|| format!("auto policy cell {label} (sparks={spark_ranks})"))
-        };
+        });
+        let mut pool = pool_res?;
+        assert!(pool.host.spark_engram_active);
+        assert_eq!(pool.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+        assert_eq!(pool.host.mapped.preloaded_bytes, 0);
+        let mut ctx = cuteafd_bench::context::ServerContext::default();
+        ctx.require_resolved("engram-placement");
+        initial_facts.apply(&mut ctx);
+        assert_eq!(
+            ctx.settings
+                .iter()
+                .find(|s| s.name == "engram-placement")
+                .and_then(|s| s.value.as_deref()),
+            Some("spark")
+        );
 
-        let fp8_4 = run_auto_policy("fp8-4spark", fp8_dir.path(), &fp8_catalog, 4)?;
-        let strided_4 = run_auto_policy("strided-4spark", strided_dir.path(), &strided_catalog, 4)?;
-        let nvfp4_4 = run_auto_policy("nvfp4-4spark", nvfp4_dir.path(), &nvfp4_catalog, 4)?;
-        let fp8_6 = run_auto_policy("fp8-6spark", fp8_dir.path(), &fp8_catalog, 6)?;
-        let fp8_3 = run_auto_policy("fp8-3spark", fp8_dir.path(), &fp8_catalog, 3)?;
-        let fp8_0 = run_auto_policy("fp8-0spark", fp8_dir.path(), &fp8_catalog, 0)?;
+        let pages_before = pool.pages;
+        let cache_bytes_before = pool.cache_bytes.clone();
+        let onboard_before = pool.placement.onboard_layers;
 
-        #[cfg(not(feature = "dev-engram-auto-candidate"))]
-        {
-            // Default builds keep ENGRAM_PLACEMENT=auto conservatively Local across all cells.
-            for (label, admitted) in [
-                ("fp8-4spark", &fp8_4),
-                ("strided-4spark", &strided_4),
-                ("nvfp4-4spark", &nvfp4_4),
-                ("fp8-6spark", &fp8_6),
-                ("fp8-3spark", &fp8_3),
-                ("fp8-0spark", &fp8_0),
-            ] {
-                assert_eq!(
-                    admitted.host.engram_decision.resolved,
-                    ResolvedEngramPlacement::Local,
-                    "default build must keep ENGRAM_PLACEMENT=auto Local for {label}"
-                );
-                assert!(!admitted.host.spark_engram_active, "{label}");
-            }
-        }
-
-        #[cfg(feature = "dev-engram-auto-candidate")]
-        {
-            // `--features dev-engram-auto-candidate` enables candidate Spark Engram ONLY on
-            // qualified FP8 / StridedPLE 4-Spark cells...
-            for (label, admitted) in [("fp8-4spark", &fp8_4), ("strided-4spark", &strided_4)] {
-                assert_eq!(
-                    admitted.host.engram_decision.resolved,
-                    ResolvedEngramPlacement::Spark,
-                    "dev-engram-auto-candidate must enable Spark Engram candidate for {label}: {}",
-                    admitted.host.engram_decision.reason
-                );
-                assert!(admitted.host.spark_engram_active, "{label}");
-            }
-            // ...while keeping NVFP4 and unqualified Spark counts Local with explicit reason!
-            assert_eq!(nvfp4_4.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
-            assert!(!nvfp4_4.host.spark_engram_active);
-            assert!(
-                nvfp4_4.host.engram_decision.reason.contains("NVFP4")
-                    && nvfp4_4.host.engram_decision.reason.contains("not yet hardware-qualified"),
-                "nvfp4 reason: {}",
-                nvfp4_4.host.engram_decision.reason
+        // Transition 2 & 3: 4-rank SparkNestPushed attach where rank 3 refuses; rollback guard
+        // issues `discard_prepopulated=true` across ALL 4 ranks and unmaps every sibling arena!
+        let layer_cols = [1200u64; 4];
+        let column_map = EngramColumnMap::from_layer_columns(
+            &[&layer_cols[..], &layer_cols[..]],
+            ENGRAM_FP8_ROW_BYTES,
+            4,
+        )?;
+        let rank_bytes = column_map.per_rank_arena_bytes();
+        let fabric = MockControlFabric::new();
+        let mut servers = Vec::new();
+        let mut control_peers = Vec::new();
+        for rank in 0..4usize {
+            let session_id = 0x5720 + rank as u64;
+            // Ranks 0..3 hold prepopulated SparkNest THP arenas; rank 3 omits its prepopulated
+            // arena so `RemoteArenaStart(SparkNestPush)` genuinely declines with `Refused` and
+            // triggers `discard_prepopulated=true` cleanup across ALL 4 ranks!
+            let prepop = if rank == 3 {
+                None
+            } else {
+                Some(ThpHostArena::allocate_with_system(
+                    RemoteArenaOwner::Engram.tag(),
+                    rank_bytes,
+                    &SyntheticThpSystem,
+                )?)
+            };
+            let host = std::sync::Arc::new(SparkRemoteArenaHost::new(
+                rank,
+                session_id,
+                fabric.responder_driver(rank, false),
+                prepop,
+            ));
+            assert_eq!(
+                host.has_prepopulated_engram(),
+                rank != 3,
+                "rank {rank} pre-attach prepopulated arena"
             );
-            for (label, admitted, count_str) in [
-                ("fp8-6spark", &fp8_6, "6-Spark"),
-                ("fp8-3spark", &fp8_3, "3-Spark"),
-            ] {
-                assert_eq!(admitted.host.engram_decision.resolved, ResolvedEngramPlacement::Local, "{label}");
-                assert!(!admitted.host.spark_engram_active, "{label}");
-                assert!(
-                    admitted.host.engram_decision.reason.contains(count_str)
-                        && admitted.host.engram_decision.reason.contains("not yet hardware-qualified"),
-                    "{label} reason: {}",
-                    admitted.host.engram_decision.reason
-                );
-            }
-            assert_eq!(fp8_0.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
-            assert!(!fp8_0.host.spark_engram_active);
+            let server = LoopbackSparkControlServer::spawn(host);
+            control_peers.push(SparkControlPeer {
+                rank,
+                addr: server.addr,
+                worker_session_id: session_id,
+            });
+            servers.push(server);
         }
+
+        let initiator = fabric.initiator_driver();
+        let outcome = SparkEngramServingSession::attach_with_driver_outcome(
+            std::sync::Arc::clone(&initiator),
+            std::sync::Arc::clone(&initiator),
+            None,
+            &control_peers,
+            CompletedEngramAdmission::SparkNestPushed { column_map },
+            || unreachable!("SparkNestPushed path must not open fill tables"),
+            std::time::Duration::from_secs(5),
+        );
+        assert!(
+            matches!(outcome, SparkEngramAttachOutcome::DeclinedAndReleased { .. }),
+            "rank 3 decline with confirmed all-rank cleanup must return DeclinedAndReleased"
+        );
+        for (rank, server) in servers.iter().enumerate() {
+            assert!(!server.host.has_committed_engram(), "rank {rank} committed Engram leaked");
+            assert!(!server.host.has_prepopulated_engram(), "rank {rank} prepopulated Engram leaked");
+        }
+        fabric.settle(|f| f.live_remote_mr_count() == 0);
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        drop(servers);
+
+        // Transition 4: Clean mapped-only local fallback + ResolvedSettings republish!
+        let (session_res, fallback_facts) = cuteafd_bench::context::capture_resolved(|| {
+            super::super::resolve_live_spark_engram_outcome(&mut pool, outcome)
+        });
+        assert!(session_res?.is_none());
+        assert!(!pool.host.spark_engram_active);
+        assert_eq!(pool.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+        assert_eq!(pool.host.mapped.preloaded_bytes, 0);
+        assert!(!pool.host_ledger.items.iter().any(|i| i.group == OWNER_V41_ENGRAM_UNCACHED_SCRATCH));
+        assert!(pool.host_ledger.items.iter().any(|i| i.group == OWNER_V41_ENGRAM_ROW_CACHE));
+        assert!(pool.host_ledger.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")));
+        assert_eq!(pool.pages, pages_before);
+        assert_eq!(pool.cache_bytes, cache_bytes_before);
+        assert_eq!(pool.placement.onboard_layers, onboard_before);
+
+        fallback_facts.apply(&mut ctx);
+        assert_eq!(ctx.validate_resolved(), Ok(()));
+        assert_eq!(
+            ctx.settings
+                .iter()
+                .find(|s| s.name == "engram-placement")
+                .and_then(|s| s.value.as_deref()),
+            Some("local")
+        );
         Ok(())
     }
 }

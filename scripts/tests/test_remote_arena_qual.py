@@ -2330,7 +2330,7 @@ def test_lease_command_preserves_every_non_dry_run_parser_option(tmp_path: Path)
         "stages": ["--stages", "g2-engram,g3-hostcache,g4-hygiene"],
         "engram_fill": ["--engram-fill", "both"],
         "engram_encoding": ["--engram-encoding", "strided-ple"],
-        "wip_cargo_features": ["--wip-cargo-features", "dev-engram-auto-candidate"],
+        "wip_cargo_features": ["--wip-cargo-features", "jemalloc"],
         "candidate_auto": ["--candidate-auto"],
         "g2_max_kl_delta": ["--g2-max-kl-delta", "0.001"],
         "g3_perf_mode": ["--g3-perf-mode", "ab-8k"],
@@ -2723,8 +2723,6 @@ def test_g2_g6_cli_parsing_and_dry_run_plan_matrix(tmp_path: Path, capsys):
                         encoding,
                         "--engram-fill",
                         fill,
-                        "--wip-cargo-features",
-                        "dev-engram-auto-candidate",
                         "--nonce-seed",
                         "seed-570-matrix",
                         "--output-dir",
@@ -2740,17 +2738,17 @@ def test_g2_g6_cli_parsing_and_dry_run_plan_matrix(tmp_path: Path, capsys):
                 assert plan["required_locks"] == expected_locks
                 assert plan["topology_summary"]["label"] == f"{rtx_gpus}xRTX+4xSpark"
                 assert plan["topology_summary"]["encoding"] == encoding
-                assert plan["topology_summary"]["qualified_for_engram_auto"] is True
+                assert plan["topology_summary"]["qualified_for_engram_auto"] is (rtx_gpus == 1)
                 assert plan["topology_summary"]["expected_engram_bytes_per_rank"] == 50_690_260_992
-                assert plan["wip_cargo_features"] == "dev-engram-auto-candidate"
+                assert plan["wip_cargo_features"] is None
 
-                # G2 Fidelity arms: local baseline + candidate(s) with ENABLE_BENCH=on and cargo feature wiring.
+                # G2 Fidelity arms: local baseline + candidate(s) with ENABLE_BENCH=on on default build.
                 expected_g2_arms = 3 if fill == "both" else 2
                 assert len(plan["g2_fidelity_arms"]) == expected_g2_arms
                 for arm in plan["g2_fidelity_arms"]:
                     assert "ENABLE_BENCH=on" in arm["launch_command"]
                     if arm["role"] == "candidate":
-                        assert arm["launch_env"]["CUTEAFD_WIP_CARGO_FEATURES"] == "dev-engram-auto-candidate"
+                        assert "CUTEAFD_WIP_CARGO_FEATURES" not in arm["launch_env"]
                         if arm["engram_fill"] == "rdma":
                             assert arm["launch_env"]["CUTEAFD_SPARKNEST_RUN_DIR"] == "/nonexistent/remote-arena-rdma-fill"
 
@@ -2784,16 +2782,16 @@ def test_g2_g6_cli_parsing_and_dry_run_plan_matrix(tmp_path: Path, capsys):
                     "spark-3",
                 ]
 
-                # G5 Fault: G5(a) kill + G5(b) real memory refusal with dev-engram-auto-candidate & ZERO synthetic hooks.
+                # G5 Fault: G5(a) kill + G5(b) real memory refusal on default build & ZERO synthetic hooks.
                 g5 = plan["g5_fault_plan"]
                 assert g5["g5a_mid_burst_kill"]["max_drain_ms"] == 500.0
                 assert g5["g5a_mid_burst_kill"]["target_spark_host"] == "spark-3"
                 g5b = g5["g5b_real_memory_refusal"]
                 assert g5b["synthetic_refusal_hooks_allowed"] is False
-                assert g5b["wip_cargo_features"] == "dev-engram-auto-candidate"
-                assert g5b["wip_build_env"]["CUTEAFD_WIP_CARGO_FEATURES"] == "dev-engram-auto-candidate"
+                assert g5b["wip_cargo_features"] is None
+                assert g5b["wip_build_env"] == {}
                 assert "ENGRAM_PLACEMENT=auto" in g5b["arm"]["launch_command"]
-                assert g5b["arm"]["launch_env"]["CUTEAFD_WIP_CARGO_FEATURES"] == "dev-engram-auto-candidate"
+                assert "CUTEAFD_WIP_CARGO_FEATURES" not in g5b["arm"]["launch_env"]
                 assert g5b["occupier"]["host"] == "spark-3"
                 assert "timeout" in g5b["occupier"]["launch_command"][-1]
                 assert "SIGTERM" in g5b["occupier"]["launch_command"][-1]
@@ -3173,9 +3171,8 @@ def test_g5b_real_memory_refusal_4_transition_verifier():
     def _make_good_receipt() -> dict[str, Any]:
         return {
             "engram_placement_requested": "auto",
-            "wip_cargo_features": "dev-engram-auto-candidate",
+            "wip_cargo_features": None,
             "launch_env": {
-                "CUTEAFD_WIP_CARGO_FEATURES": "dev-engram-auto-candidate",
                 "CUTEAFD_BENCH_NONCE_SEED": "seed-g5b",
             },
             "occupier": {
@@ -3707,8 +3704,6 @@ def test_e2e_mocked_g2_fidelity_g5_fault_and_g6_accounting_with_occupier_cleanup
                 "g2-fidelity,g5-fault,g6-accounting",
                 "--engram-encoding",
                 "strided-ple",
-                "--wip-cargo-features",
-                "dev-engram-auto-candidate",
                 "--nonce-seed",
                 "e2e-seed-570",
                 "--g2-prompts",
@@ -7187,7 +7182,7 @@ def test_g4_baseline_and_candidate_share_identical_feature_env_differing_only_in
                 "--engram-fill",
                 fill_mode,
                 "--wip-cargo-features",
-                "dev-engram-auto-candidate",
+                "jemalloc",
                 "--rdma-hf-home",
                 str(rdma_hf_mirror),
                 "--nonce-seed",
@@ -7205,7 +7200,7 @@ def test_g4_baseline_and_candidate_share_identical_feature_env_differing_only_in
 
             # Launch envs must be byte-for-byte identical (including cargo features, nonce seed, and RDMA overrides).
             assert base_arm["launch_env"] == cand_arm["launch_env"]
-            assert base_arm["launch_env"]["CUTEAFD_WIP_CARGO_FEATURES"] == "dev-engram-auto-candidate"
+            assert base_arm["launch_env"]["CUTEAFD_WIP_CARGO_FEATURES"] == "jemalloc"
             assert base_arm["launch_env"]["CUTEAFD_BENCH_NONCE_SEED"] == cand_arm["launch_env"]["CUTEAFD_BENCH_NONCE_SEED"]
             if fill_mode == "rdma":
                 assert base_arm["launch_env"]["CUTEAFD_SPARKNEST_RUN_DIR"] == "/nonexistent/remote-arena-rdma-fill"
