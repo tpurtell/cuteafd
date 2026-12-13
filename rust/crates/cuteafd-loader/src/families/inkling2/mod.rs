@@ -395,9 +395,9 @@ mod bucket_census_tests {
         let mini = |manifest: Option<&Value>, mode| buckets_resolved(true, mode, true, 64, Kv::I8, Kv::I8,
             || mini_twins::proof(manifest, Kv::I8, Kv::I8, 64));
         let full = twinned_manifest(mini_twins::section_programs(Kv::I8, Kv::I8).unwrap());
-        assert!(mini(Some(&full), Auto) && mini(Some(&full), On) && !mini(Some(&full), Off) && !mini(None, Auto));
+        assert!(mini(Some(&full), On) && !mini(Some(&full), Auto) && !mini(Some(&full), Off) && !mini(None, On), "only `on` buckets Mini");
         let other = twinned_manifest(live_twins::section_programs(Kv::I8, Kv::I8, 1, 64).unwrap());
-        assert!(!mini(Some(&other), Auto), "Small twins never prove Mini");
+        assert!(!mini(Some(&other), On), "Small twins never prove Mini");
     }
 
     /// A partial package (any one twin absent, unmarked or with another ABI, whichever it is)
@@ -426,7 +426,7 @@ mod bucket_census_tests {
                 check(live_twins::section_programs(kv, swa, parts, 64).unwrap(),
                     &|manifest| small(Some(manifest), Auto, true, 64, kv, swa, &targets));
             }
-            check(mini_twins::section_programs(kv, swa).unwrap(), &|manifest| buckets_resolved(true, Auto, true, 64, kv, swa,
+            check(mini_twins::section_programs(kv, swa).unwrap(), &|manifest| buckets_resolved(true, On, true, 64, kv, swa,
                 || mini_twins::proof(Some(manifest), kv, swa, 64)));
         }
     }

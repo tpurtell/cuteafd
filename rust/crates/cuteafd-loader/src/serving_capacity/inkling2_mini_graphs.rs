@@ -17,10 +17,10 @@ const MIB: u64 = 1 << 20;
 ///   128 keys crossed five 2 MiB slabs, 83 crossed four, 25 crossed three).
 pub const PER_KEY_BYTES: u64 = 1_063_256_064 / 128;
 
-/// Whether `--decode-graph-buckets auto` buckets Inkling 2 Mini (#650): bitwise
-/// `spec == decode`, lossless, fidelity, graph-memory and ABBA qualification passed on
-/// inkling2-mini-1x-rtx.
-pub const BUCKETS_QUALIFIED: bool = true;
+/// Whether `--decode-graph-buckets auto` buckets Inkling 2 Mini (#650). Buckets pass bitwise
+/// `spec == decode`, lossless and fidelity, but C1 decode on inkling2-mini-1x-rtx is 2.3%
+/// slower (three matched pairs) for 0.8% more KV pool, so only `on` buckets.
+pub const BUCKETS_QUALIFIED: bool = false;
 pub const STEP_GROWTH_BYTES: u64 = 10 * MIB;
 pub const CAPTURE_GROWTH_BYTES: u64 = 10 * MIB;
 

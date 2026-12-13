@@ -39,9 +39,9 @@ use std::collections::BTreeSet;
 /// Family name the shared resolver logs and errors with.
 pub(crate) const FAMILY: &str = "inkling2_mini";
 
-/// Inkling 2 Mini bucketed decode graphs cleared bitwise `spec == decode`, lossless,
-/// fidelity, graph-memory and ABBA qualification on the inkling2-mini-1x-rtx card (#650), so
-/// the default `auto` resolves like `on` and falls back to exact rows instead of failing.
+/// Inkling 2 Mini bucketed decode graphs are bitwise `spec == decode`, lossless and keep
+/// fidelity on the inkling2-mini-1x-rtx card (#650), but decode slower at C1, so the default
+/// `auto` stays exact-row and `on` selects them.
 pub(crate) const QUALIFIED: bool = cuteafd_loader::serving_capacity::inkling2_mini_graphs::BUCKETS_QUALIFIED;
 
 /// The drafter's mid-step entry taps run inside the monolithic graph on the native live
@@ -53,7 +53,7 @@ pub(crate) const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy = BucketedTailCa
 pub(crate) const TAP_SEGMENT: &str = "inkling2_mini drafter entry taps";
 
 /// The bitwise `spec == decode` gate the in-graph taps are qualified by: the family's own
-/// dSpark bucketed qualification (#650), which [`QUALIFIED`] records.
+/// dSpark bucketed qualification (#650).
 pub(crate) const TAP_BITWISE_GATE: &str =
     "#650 Inkling 2 Mini bucketed spec == decode (dSpark taps inside the monolithic graph)";
 
@@ -125,7 +125,7 @@ pub(crate) fn facts(graphs: DecodeGraphState, manifest: &serde_json::Value, kv_f
 
 /// The one Mini bucket rule: `off` stays exact-row; `on` fails closed unless graphs capture,
 /// the launch is eligible, nothing is `missing` and the route `edges` sit on the ladder;
-/// `auto` ([`QUALIFIED`]) checks the same and falls back to exact rows instead of failing.
+/// `auto` stays exact-row until [`QUALIFIED`], then falls back where `on` fails.
 /// Publishes nothing: startup reads it to pick the twins to bind.
 pub(crate) fn resolve(requested: DecodeGraphBuckets, facts: &LiveFacts) -> Result<BucketResolution> {
     resolve_bucket_resolution(FAMILY, requested, facts.graphs, &effective_zero_waste_row_buckets(facts.decode_rows),
@@ -209,28 +209,28 @@ mod tests {
         facts(graphs, &package(), Kv::I8, Kv::I8, 64)
     }
 
-    /// The default `auto` (qualified) resolves like `on` but falls back to exact rows on
-    /// everything `on` refuses.
+    /// The default `auto` stays exact-row for the family's own reason; `on` buckets and fails
+    /// closed on everything a bucketed graph cannot run.
     #[test]
-    fn qualified_auto_buckets_and_falls_back_where_on_fails_closed() -> Result<()> {
-        assert!(QUALIFIED);
+    fn auto_stays_exact_and_on_fails_closed() -> Result<()> {
+        assert!(!QUALIFIED);
         assert_eq!(DecodeGraphBuckets::default(), DecodeGraphBuckets::Auto);
-        assert_eq!(effective_mode(DecodeGraphBuckets::Auto), DecodeGraphBuckets::Auto);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Auto), DecodeGraphBuckets::Off);
         assert_eq!(effective_mode(DecodeGraphBuckets::On), DecodeGraphBuckets::On);
         let zero = DecodeGraphState::effective(true, [disabled(0)]);
         assert_eq!(zero, DecodeGraphState::NoReserve);
         for graphs in [DecodeGraphState::Captured, zero, DecodeGraphState::Off] {
-            assert!(!decide(DecodeGraphBuckets::Off, &ready(graphs), true)?);
+            for mode in [DecodeGraphBuckets::Off, DecodeGraphBuckets::Auto] {
+                for taps in [false, true] { assert!(!decide(mode, &ready(graphs), taps)?); }
+            }
         }
-        for mode in [DecodeGraphBuckets::Auto, DecodeGraphBuckets::On] {
-            assert!(decide(mode, &ready(DecodeGraphState::Captured), true)?);
-        }
+        for taps in [false, true] { assert!(decide(DecodeGraphBuckets::On, &ready(DecodeGraphState::Captured), taps)?); }
         let mut missing = ready(DecodeGraphState::Captured);
         missing.missing.push("inkling2_mini_router_e128_k8_live (load failed)".into());
         let mut straddled = ready(DecodeGraphState::Captured);
         straddled.edges.push(ProjectionThreshold { name: "Inkling 2 Mini test tile", skinny_rows: 20 });
         for (facts, reason) in [(ready(zero), "GPU_GRAPH_RESERVE"), (ready(DecodeGraphState::Off), "--decode-graphs true"),
-            (missing, "inkling2_mini_router_e128_k8_live (load failed)"), (straddled, "Inkling 2 Mini test tile")] {
+            (missing, "inkling2_mini_router_e128_k8_live"), (straddled, "Inkling 2 Mini test tile")] {
             let error = decide(DecodeGraphBuckets::On, &facts, true).unwrap_err().to_string();
             assert!(error.contains(reason) && error.contains(FAMILY), "{error}");
             assert!(!decide(DecodeGraphBuckets::Auto, &facts, true)?);
@@ -244,17 +244,17 @@ mod tests {
     fn planner_and_startup_agree_on_every_partial_package() -> Result<()> {
         use cuteafd_loader::serving_capacity::decode_graph_buckets::BucketsMode;
         let planned = |manifest: &serde_json::Value| cuteafd_loader::families::inkling2::buckets_resolved(
-            true, BucketsMode::Auto, true, 64, Kv::I8, Kv::I8,
+            true, BucketsMode::On, true, 64, Kv::I8, Kv::I8,
             || live_twins::proof(Some(manifest), Kv::I8, Kv::I8, 64));
         let full = package();
         let programs = live_twins::section_programs(Kv::I8, Kv::I8)?;
         let complete = facts(DecodeGraphState::Captured, &full, Kv::I8, Kv::I8, 64);
-        assert!(planned(&full) && decide(DecodeGraphBuckets::Auto, &complete, true)?);
+        assert!(planned(&full) && decide(DecodeGraphBuckets::On, &complete, true)?);
         for name in &programs {
             let twin = cuteafd_ffi::live_program_name(name);
             let partial = without_program(&full, &twin);
             let facts = facts(DecodeGraphState::Captured, &partial, Kv::I8, Kv::I8, 64);
-            assert!(!planned(&partial) && !decide(DecodeGraphBuckets::Auto, &facts, true)?, "{twin}");
+            assert!(!planned(&partial), "{twin}");
             let error = decide(DecodeGraphBuckets::On, &facts, true).unwrap_err().to_string();
             assert!(error.contains(&twin), "{error}");
         }
@@ -262,13 +262,13 @@ mod tests {
     }
 
     /// A twin that resolves but does not bind (its module fails to load), or a routed-expert
-    /// package off the ladder, settles before admission: `auto` is admitted and charged at
-    /// exact rows, `on` refuses to start. Nothing is left to bind once the reserve is charged.
+    /// package off the ladder, settles before admission: `on` refuses to start and the default
+    /// runs exact rows. Nothing is left to bind once the reserve is charged.
     #[test]
-    fn bind_failures_fall_back_before_admission() -> Result<()> {
+    fn bind_failures_settle_before_admission() -> Result<()> {
         for taps in [false, true] {
             let mut facts = ready(DecodeGraphState::Captured);
-            for mode in [DecodeGraphBuckets::Auto, DecodeGraphBuckets::On] { assert!(resolve(mode, &facts)?.active()); }
+            assert!(resolve(DecodeGraphBuckets::On, &facts)?.active());
             facts.edges.extend(expert_edges(&[1, 24, 80], 64, |_, _| Ok(None))?);
             assert!(!decide(DecodeGraphBuckets::Auto, &facts, taps)?);
             assert!(decide(DecodeGraphBuckets::On, &facts, taps).is_err());

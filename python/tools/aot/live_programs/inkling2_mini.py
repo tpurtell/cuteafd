@@ -1,11 +1,11 @@
 """Zero-waste ``*_live`` decode programs for Inkling 2 Mini (#650).
 
-Namespace ``inkling2_mini`` (``--live-rows inkling2_mini``; in the default
-``CUTEAFD_LIVE_ROW_FAMILIES`` since Inkling 2 Mini qualified): without it Mini exports are
+Namespace ``inkling2_mini`` (``--live-rows inkling2_mini``; opt-in, not in the default
+``CUTEAFD_LIVE_ROW_FAMILIES`` until Inkling 2 Mini qualifies): without it Mini exports are
 unchanged. Never Inkling 2 Small (geometry ``inkling2``, namespace ``inkling2``).
 
 The twins of every program the monolithic 48-visit bucketed decode/verify graph launches
-(``cuteafd-loader`` ``families/inkling2_mini/live_twins.rs``), already in the worklist from
+(``cuteafd-daemon`` ``families/inkling2_mini/live.rs``), already in the worklist from
 ``export_b12x_dsv4_aot``'s Mini programs, at the ``DECODE_ROWS <= 64`` decode capacity:
 
 - decode attention ``m64`` for every non-BMS record: local ``bf16``/``i8`` and global

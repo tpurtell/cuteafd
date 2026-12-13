@@ -233,7 +233,7 @@ def test_mini_twins_are_scoped_idempotent_and_opt_in(mini):
     assert "inkling2_mini" in live_programs.available_namespaces()
     cmake_defaults = (ROOT / "native/CMakeLists.txt").read_text().split(
         'set(CUTEAFD_LIVE_ROW_FAMILIES "', 1)[1].split('"', 1)[0].split(";")
-    assert "inkling2_mini" in cmake_defaults, "Inkling 2 Mini qualified (#650): its twins export by default"
+    assert "inkling2_mini" not in cmake_defaults, "opt-in: bucketed C1 decode is slower (#650)"
     text = json.dumps(json.loads((ROOT / "scripts/build/placement-sources.json").read_text()))
     assert text.count("python/tools/aot/live_programs/inkling2_mini.py") == text.count(
         "python/tools/aot/live_programs/glmf.py") >= 2

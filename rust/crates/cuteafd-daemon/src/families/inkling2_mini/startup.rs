@@ -39,8 +39,7 @@ pub(crate) struct Options<'a> {
     pub decode_graphs: bool,
     /// `--decode-graph-buckets` (#650): `on` binds the `*_live` twins before any module
     /// loads and keys the monolithic decode step on zero-waste buckets, failing closed when
-    /// it cannot; a qualified `auto` ([`super::live::QUALIFIED`]) does the same but keeps
-    /// exact rows instead.
+    /// it cannot; `auto` stays exact-row ([`super::live::QUALIFIED`]).
     pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
 }
 
@@ -178,7 +177,7 @@ pub(crate) fn prepare<'a>(
             Err(error) => live_facts.missing.push(format!("{error:#}")),
         }
     }
-    // Settled before admission fixes the graph reserve: `auto` falls back here, `on` refuses.
+    // Settled before admission fixes the graph reserve, so a refused bind never charges it.
     let bucketed = super::live::decide(options.decode_graph_buckets, &live_facts, taps)?;
     let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
     let sample = &runtime.gpus[0];
