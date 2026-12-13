@@ -71,12 +71,12 @@ The [min](../../examples/configs/qwen4-35b-a3b-fp8-min.config) and
 are WIP qualification recipes. Their first release-smoke cards (dev
 `eea95274`, 2026-12-12, #658) are in the README results table: min
 (DFlash2) 462.2 tok/s at C1, 845.7 at C8 and 6947 tok/s 8K prefill
-(KL 0.0196, top-1 95.96%); max 551.9, 1047 and 7363
-(KL 0.01781, top-1 96.22%). Their `Drafter` line was corrected after the runs:
-it first printed `none`, because this server does not yet report DFlash2 to the
-benchmark, although both reports record the loaded drafter and its drafts. The
-launch logs are gone, so the line names only DFlash2, not its GPU or size. Both
-cards explicitly set `DECODE_GRAPHS=off` pending
+(KL 0.0196, top-1 95.96%); max (DFlash2) 551.9, 1047 and 7363
+(KL 0.01781, top-1 96.22%). Both cards originally printed `Drafter: none`
+(`#774`); because the original launch logs are gone, their `Drafter`
+layout (`GPU 0`, `1,171,105,984` bytes / `1.17 GB`) was computed after
+the run by running `cuteafd plan --layout --json` on the sealed
+`eea95274` binary with the recorded settings. Both explicitly set `DECODE_GRAPHS=off` pending
 #324; admission and package checks remain fail-closed. The
 [1 RTX + 1 Spark](../../examples/configs/qwen4-35b-a3b-fp8-1rtx-1spark.config)
 recipe covers the one-time v9 RTX-vs-Spark expert comparison, while

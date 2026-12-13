@@ -970,14 +970,10 @@ impl<'a, E: Execution<'a>> Drop for Adapter<'_, 'a, E> {
 pub(crate) fn model_profile(
     snapshot: &Path,
     model: String,
-    args: &crate::shared::api::ApiPolicy,
 ) -> Result<(ModelProfile, Vec<u32>)> {
     let encoding = ModelEncoding::Ergo(Arc::new(ErgoEncoding::from_snapshot(snapshot)?));
     let eos = encoding.eos_token_ids();
-    Ok((
-        args.serve(ModelProfile::new(model, encoding), snapshot)?,
-        eos,
-    ))
+    Ok((ModelProfile::new(model, encoding), eos))
 }
 
 /// Invoke the very same scheduler as the other hybrid families. It owns the

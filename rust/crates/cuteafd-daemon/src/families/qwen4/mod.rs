@@ -2031,8 +2031,8 @@ impl Opened {
             "Qwen4 MoE admitted phase ledger"
         );
         cuteafd_loader::placement::reserve::log_plan(&solved, self.cfg.family_id());
-        if plan.mtp {
-            crate::shared::draft::report::publish(admission::moe_mtp_report(&plan.devices, &solved)?);
+        if let Some(layout) = admission::moe_drafter_report(plan.mtp, draft_config.is_some(), &plan.devices, &solved)? {
+            crate::shared::draft::report::publish(layout);
         }
         admission::publish_reconciliation_for_family_with_witness(
             self.cfg.family_id(),

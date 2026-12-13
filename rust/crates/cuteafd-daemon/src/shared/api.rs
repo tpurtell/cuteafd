@@ -120,8 +120,14 @@ impl ApiPolicy {
         cuteafd_bench::context::set_thinking_off(profile.encoding.supports_thinking_off());
         let profile = profile.with_tokenizer(snapshot)?;
         let mut profile = profile_with_health(profile);
-        let mut drafter = cuteafd_bench::context::drafter().unwrap_or(cuteafd_bench::report::DrafterLayout::NONE);
-        if let Ok(visible) = std::env::var("CUDA_VISIBLE_DEVICES") { drafter.bind_visible_gpus(&visible); }
+        let visible = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+        let (drafter, missing) = crate::shared::draft::report::resolve_serving(
+            &cuteafd_bench::context::get(),
+            visible.as_deref(),
+        );
+        if let Some(warning) = missing {
+            tracing::error!("{warning}");
+        }
         tracing::info!(layout = %drafter.label(), gpu_uuids = ?drafter.gpu_uuids, "resolved serving drafter");
         cuteafd_bench::context::set_drafter(drafter);
         profile.stats_diagnostics = Some(collect_stats);

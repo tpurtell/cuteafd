@@ -292,6 +292,33 @@ pub(super) fn moe_mtp_report(
     report::from_plan(Kind::Mtp, Placement::Whole, 0, devices, plan, is_mtp)
 }
 
+/// Qwen4 MoE external DFlash2 drafter projection over `QwenMoe` solved owners:
+/// always `Placement::Whole` on lead rank 0 (both 1-RTX and 2-RTX, beside the
+/// target embedding and head).
+pub(super) fn moe_dflash_report(
+    devices: &[i32],
+    plan: &cuteafd_loader::placement::planner::ResolvedPlan,
+) -> Result<crate::shared::draft::report::DrafterLayout> {
+    use crate::shared::draft::report::{self, Kind, Placement};
+    report::admitted(Kind::Dflash2, Placement::Whole, 0, devices, plan)
+}
+
+/// Project the admitted Qwen4 MoE drafter (`MTP` or external `DFlash2`) for publication.
+pub(super) fn moe_drafter_report(
+    mtp: bool,
+    dflash: bool,
+    devices: &[i32],
+    plan: &cuteafd_loader::placement::planner::ResolvedPlan,
+) -> Result<Option<crate::shared::draft::report::DrafterLayout>> {
+    if mtp {
+        Ok(Some(moe_mtp_report(devices, plan)?))
+    } else if dflash {
+        Ok(Some(moe_dflash_report(devices, plan)?))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Publish the admission identity the shared Ready and first-request memory
 /// reconciliation reads (`shared::memory_report::reconcile`).
 pub(super) fn publish_reconciliation(args: &EngineArgs, devices: &[RuntimeSample],
@@ -1894,6 +1921,71 @@ mod tests {
             ),
         ]);
         assert!(super::moe_mtp_report(&[0], &bad_spark).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn moe_dflash_report_projects_whole_rank0_with_tails_and_is_wired_into_startup() -> anyhow::Result<()> {
+        use crate::shared::draft::report::{self, Kind, Placement, Rank};
+        use cuteafd_core::memory_layout::Category;
+        use cuteafd_loader::placement::planner::{
+            self as p, Allocation, Lifetime, Location, Phase,
+        };
+        let draft_life = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
+        let alloc = |id: &str, rank: u8, bytes: u64, cat: Category| {
+            Allocation::buffer(id, Location::coordinator(rank), bytes, draft_life, cat, "qwen4_moe dflash2")
+        };
+        let target_alloc = Allocation::buffer(
+            "qwen4moe:fp8.rtx.rank0.serial.scratch",
+            Location::coordinator(0),
+            999 << 20,
+            Lifetime::RESIDENT,
+            Category::Workspace,
+            "target slot",
+        );
+        let weights = alloc("qwen4moe.rtx0.dflash2.weights", 0, (2 << 20) + 1, Category::Drafter);
+        let state = alloc("qwen4moe.rtx0.dflash2.state", 0, 256 << 20, Category::Drafter);
+        let scratch = alloc("qwen4moe.rtx0.dflash2.scratch", 0, 64 << 20, Category::Drafter);
+        let compact_head = alloc("qwen4moe.rtx0.compact-core.draft_head", 0, 16 << 20, Category::Drafter);
+        let mut rank0_only = report::tests::plan(vec![
+            target_alloc,
+            weights.clone(),
+            state,
+            scratch,
+            compact_head,
+        ]);
+        rank0_only.facts.allocation_granularity.push(p::AllocationGranularity {
+            id: "qwen4moe.rtx0.dflash2.weights.tail".into(),
+            location: weights.location,
+            lifetime: weights.lifetime,
+            evidence: p::GranularityEvidence::Forecast,
+            backings: vec![p::GranularityBacking { backing: weights.id, requests: vec![weights.bytes] }],
+        });
+        let expected_bytes = (4 + 256 + 64 + 16) << 20;
+        for devices in [&[0i32][..], &[0, 1][..], &[5, 2][..]] {
+            let whole = super::moe_drafter_report(false, true, devices, &rank0_only)?
+                .expect("DFlash2 must emit a DrafterLayout");
+            assert_eq!(whole.kind, Kind::Dflash2);
+            assert_eq!(whole.placement, Some(Placement::Whole), "devices={devices:?}");
+            assert_eq!(whole.ranks, vec![Rank::CudaRank(devices[0])], "devices={devices:?}");
+            assert_eq!(whole.lead, Some(Rank::CudaRank(devices[0])), "devices={devices:?}");
+            assert_eq!(whole.arena_bytes, vec![expected_bytes], "devices={devices:?}");
+        }
+        assert_eq!(super::moe_drafter_report(false, false, &[0], &rank0_only)?, None);
+
+        // Verify Qwen4 MoE startup publishes the projected layout for both MTP and DFlash2.
+        let body = include_str!("mod.rs")
+            .split_once("\n    fn with_moe_engine_media_for<T>(")
+            .unwrap()
+            .1
+            .split_once("\n    fn load_moe_owners<'a>(")
+            .unwrap()
+            .0;
+        let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains("ifletSome(layout)=admission::moe_drafter_report(plan.mtp,draft_config.is_some(),&plan.devices,&solved)?{crate::shared::draft::report::publish(layout);}"),
+            "Qwen4 MoE startup must publish moe_drafter_report for both MTP and DFlash2"
+        );
         Ok(())
     }
 

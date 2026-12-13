@@ -568,6 +568,9 @@ fn start(
                 policies,
                 graphs,
             )?;
+            if args.draft.is_some() {
+                crate::shared::draft::report::publish(drafter_report(&physical, &admitted.solved)?);
+            }
             inventory.record(
                 "ergo",
                 &inventory
@@ -1254,6 +1257,19 @@ fn publish_resolved_settings(
         .publish();
 }
 
+/// Admitted dSpark drafter projection: whole on the head rank (GPU 0 on 1 RTX,
+/// GPU 1 on 2 RTX), including the paged draft K/V planes planned under `Category::Kv`.
+fn drafter_report(
+    devices: &[i32],
+    plan: &cuteafd_loader::placement::planner::ResolvedPlan,
+) -> Result<crate::shared::draft::report::DrafterLayout> {
+    use crate::shared::draft::report::{self, Kind, Placement};
+    let lead = fit::draft::home(devices.len())?;
+    report::from_plan(Kind::Dspark, Placement::Whole, lead, devices, plan, |owner| {
+        owner.id.starts_with("ergo.draft.kv.")
+    })
+}
+
 pub(crate) async fn run(args: ServeArgs) -> Result<()> {
     let kv = args.validate()?;
     let _ = kv;
@@ -1271,7 +1287,7 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
         .or_else(|| cuteafd_api::openai::snapshot_model_id(&args.snapshot))
         .context("Ergo snapshot needs --model-id")?;
     let api = args.api.load()?;
-    let (profile, eos) = scheduler::model_profile(&args.snapshot, model.clone(), &api)?;
+    let (profile, eos) = scheduler::model_profile(&args.snapshot, model.clone())?;
     let (queue, mut receive) = tokio::sync::mpsc::channel(cuteafd_core::concurrency::queue_depth(
         args.max_sequences as u64,
     ) as usize);
@@ -1337,7 +1353,7 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
         stats,
         std::time::Duration::from_secs(25),
         hub.clone(),
-        profile,
+        api.serve(profile, &args.snapshot)?,
     );
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     cuteafd_bench::ready(&listener);
@@ -1845,6 +1861,97 @@ mod tests {
             |_, _| Ok(None),
         )?;
         assert_eq!(mxfp4_tp4.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn ergo_dspark_report_includes_draft_kv_on_the_head_rank_and_serves_after_ready() -> Result<()> {
+        use crate::shared::draft::report::{Kind, Placement, Rank, tests::{owner, plan}};
+        use cuteafd_core::memory_layout::Category;
+        use cuteafd_loader::placement::planner::{
+            self as p, Allocation, Lifetime, Location, Phase,
+        };
+        let draft_kv = |id: &str, rank: u8, bytes: u64| {
+            Allocation::buffer(
+                id,
+                Location::coordinator(rank),
+                bytes,
+                Lifetime::TARGET,
+                Category::Kv,
+                "Ergo dSpark paged draft K/V plane (per 64-row target page)",
+            )
+        };
+        let target_kv = |id: &str, rank: u8, bytes: u64| {
+            Allocation::buffer(
+                id,
+                Location::coordinator(rank),
+                bytes,
+                Lifetime::TARGET,
+                Category::Kv,
+                "Ergo target K/V",
+            )
+        };
+        let mut load_scratch = owner(0, 64 << 20);
+        load_scratch.id = "ergo.draft.load.push.scratch".into();
+        load_scratch.lifetime = Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad };
+
+        // 1 RTX: whole on logical rank 0 (physical GPU 5), counting weights + draft KV + exclusive tail.
+        let mut weights = owner(0, (2 << 20) + 1);
+        weights.id = "ergo.draft.weights".into();
+        let mut tp1 = plan(vec![
+            weights.clone(),
+            draft_kv("ergo.draft.kv.0.k", 0, 128 << 20),
+            draft_kv("ergo.draft.kv.0.v", 0, 128 << 20),
+            target_kv("ergo.kv.0.k", 0, 512 << 20),
+            load_scratch,
+        ]);
+        tp1.facts.allocation_granularity.push(p::AllocationGranularity {
+            id: "ergo.draft.weights.tail".into(),
+            location: weights.location,
+            lifetime: weights.lifetime,
+            evidence: p::GranularityEvidence::Forecast,
+            backings: vec![p::GranularityBacking { backing: weights.id, requests: vec![weights.bytes] }],
+        });
+        let layout = drafter_report(&[5], &tp1)?;
+        assert_eq!(layout.kind, Kind::Dspark);
+        assert_eq!(layout.placement, Some(Placement::Whole));
+        assert_eq!(layout.ranks, [Rank::CudaRank(5)]);
+        assert_eq!(layout.lead, Some(Rank::CudaRank(5)));
+        assert_eq!(layout.arena_bytes, [(4 << 20) + (256 << 20)]);
+
+        // 2 RTX: whole on the head rank (logical rank 1 -> physical GPU 2), ignoring rank 0 gather/target KV.
+        let mut rank0_input = owner(0, 4 << 20);
+        rank0_input.id = "ergo.draft.input.f32".into();
+        let mut rank1_weights = owner(1, 512 << 20);
+        rank1_weights.id = "ergo.draft.weights".into();
+        let tp2 = plan(vec![
+            rank0_input,
+            target_kv("ergo.kv.0.k", 1, 512 << 20),
+            rank1_weights,
+            draft_kv("ergo.draft.kv.0.k", 1, 64 << 20),
+            draft_kv("ergo.draft.kv.0.v", 1, 64 << 20),
+        ]);
+        let layout = drafter_report(&[5, 2], &tp2)?;
+        assert_eq!(layout.kind, Kind::Dspark);
+        assert_eq!(layout.placement, Some(Placement::Whole));
+        assert_eq!(layout.ranks, [Rank::CudaRank(2)]);
+        assert_eq!(layout.lead, Some(Rank::CudaRank(2)));
+        assert_eq!(layout.arena_bytes, [(512 + 128) << 20]);
+
+        // api.serve must run after ready_rx.await (and never inside model_profile before startup),
+        // so the published layout is visible at readiness.
+        let source = include_str!("serve.rs").split("\n#[cfg(test)]").next().unwrap();
+        let run_fn = source.split("pub(crate) async fn run(").nth(1).unwrap();
+        let compact: String = run_fn.chars().filter(|c| !c.is_whitespace()).collect();
+        let ready_await = compact.find("ready_rx.await").expect("run awaits ready_rx");
+        let serve = compact.find("api.serve(").expect("run calls api.serve");
+        assert!(ready_await < serve, "Ergo must call api.serve after ready_rx.await");
+        let scheduler_src = include_str!("scheduler.rs").split("\n#[cfg(test)]").next().unwrap();
+        assert!(
+            !scheduler_src.contains(".serve("),
+            "Ergo model_profile must not call api.serve before startup"
+        );
+        assert!(source.contains("crate::shared::draft::report::publish(drafter_report("));
         Ok(())
     }
 }

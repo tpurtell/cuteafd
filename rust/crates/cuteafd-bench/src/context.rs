@@ -57,6 +57,16 @@ impl ServerContext {
                 else { "no speculation" })
     }
 
+    /// Active speculator configured for this server, or `None` when speculation
+    /// is off (including when `draft-mode` resolved to `"no speculation"`).
+    pub fn active_speculator(&self) -> Option<String> {
+        if self.settings.iter().any(|setting| setting.name == "draft-mode" && setting.source == "resolved"
+            && setting.value.as_deref() == Some("no speculation")) {
+            return None;
+        }
+        crate::server::speculator(self.family.as_deref(), &self.settings)
+    }
+
     pub fn resolve(&mut self, name: &str, value: &str) {
         apply_resolved(&mut self.settings, name, value);
     }
@@ -488,6 +498,23 @@ mod tests {
         assert!(settings.iter().any(|s| s.name == "concurrency"));
         apply_resolved(&mut settings, "pool-tokens", "1024");
         assert_eq!(settings.iter().filter(|s| s.name == "pool-tokens").count(), 1);
+    }
+
+    #[test]
+    fn active_speculator_respects_resolved_no_speculation() {
+        let mut context = ServerContext {
+            family: Some("ergo".into()),
+            settings: vec![Setting {
+                name: "draft".into(),
+                value: Some("/hf/models--Amazon-FMR--Ergo-dspark/snapshots/abc1234".into()),
+                default: None,
+                source: "cli".into(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(context.active_speculator().as_deref(), Some("dSpark (abc1234)"));
+        context.resolve("draft-mode", "no speculation");
+        assert_eq!(context.active_speculator(), None);
     }
 }
 

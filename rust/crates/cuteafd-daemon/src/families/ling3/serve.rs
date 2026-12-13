@@ -52,11 +52,11 @@ pub(crate) struct ServeArgs {
 }
 
 /// The API profile from the checkpoint's own chat template and its EOS set.
-pub(crate) fn model_profile(snapshot: &Path, model: String, api: &crate::shared::api::ApiPolicy)
+pub(crate) fn model_profile(snapshot: &Path, model: String)
     -> Result<(ModelProfile, Vec<u32>)> {
     let encoding = ModelEncoding::Ling3(Arc::new(LingEncoding::from_snapshot(snapshot)?));
     let eos = encoding.eos_token_ids();
-    Ok((api.serve(ModelProfile::new(model, encoding), snapshot)?, eos))
+    Ok((ModelProfile::new(model, encoding), eos))
 }
 
 /// Every launch-time decision and refusal, published to the run report; pure CPU.
@@ -100,7 +100,7 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
         .context("Ling snapshot needs --model-id")?;
     let api = args.api.load()?;
     // The chat template and EOS set parse before the worker starts; the router binds them at readiness.
-    let (profile, eos) = model_profile(&args.snapshot, model.clone(), &api)?;
+    let (profile, eos) = model_profile(&args.snapshot, model.clone())?;
     let (queue, mut receive) = tokio::sync::mpsc::channel::<NativeRequest>(
         cuteafd_core::concurrency::queue_depth(u64::from(args.engine.max_sequences)) as usize);
     let stats = Arc::new(Mutex::new(serde_json::Value::Null));
@@ -126,7 +126,7 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
     let limits = args.engine.prefix.reserve.limits(context)?;
     let hub = crate::shared::console::hub(args.console.console_text, || Ok(console_layout(&args, model, eos)));
     let router = cuteafd_api::openai::router_for_model(queue, limits, stats, std::time::Duration::from_secs(25),
-        hub.clone(), profile);
+        hub.clone(), api.serve(profile, &args.snapshot)?);
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     cuteafd_bench::ready(&listener);
     crate::shared::memory_report::log("ready");
@@ -215,6 +215,19 @@ mod tests {
         assert_eq!((resolved.decode_rows, resolved.concurrency, resolved.context), (64, 16, 262_144));
         assert_eq!(prefix.prefix_cache_entries, cuteafd_core::concurrency::prefix_entries(16) as usize);
         Ok(())
+    }
+
+    #[test]
+    fn api_serve_runs_after_readiness_wait() {
+        let source = include_str!("serve.rs").split("\n#[cfg(test)]").next().unwrap();
+        let profile_fn = source.split("pub(crate) fn model_profile(").nth(1)
+            .unwrap().split("\n/// ").next().unwrap();
+        assert!(!profile_fn.contains(".serve("), "Ling model_profile must not call api.serve before startup");
+        let run_fn = source.split("pub(crate) async fn run(").nth(1).unwrap();
+        let compact: String = run_fn.chars().filter(|c| !c.is_whitespace()).collect();
+        let ready_await = compact.find("ready_rx.await").expect("run awaits ready_rx");
+        let serve = compact.find("api.serve(").expect("run calls api.serve");
+        assert!(ready_await < serve, "Ling must call api.serve after ready_rx.await");
     }
 }
 

@@ -45,6 +45,33 @@ pub(crate) fn publish(layout: DrafterLayout) {
     cuteafd_bench::context::set_drafter(layout);
 }
 
+/// Resolve the serving drafter layout at API readiness.
+/// Returns the layout to publish (with visible GPU UUIDs bound) and, when an active
+/// speculator is configured without a published non-`None` layout, a diagnostic message
+/// so readiness logs an error instead of silently printing `Drafter: none` while still
+/// allowing serving to proceed.
+pub(crate) fn resolve_serving(
+    context: &cuteafd_bench::context::ServerContext,
+    visible: Option<&str>,
+) -> (DrafterLayout, Option<String>) {
+    let mut layout = match context.drafter.clone() {
+        Some(layout) if layout.kind != Kind::None => layout,
+        other => {
+            let missing = context.active_speculator().map(|speculator| {
+                format!(
+                    "serving speculator configured ({speculator}) without publishing a DrafterLayout \
+                     via shared::draft::report::publish; reporting Drafter: none"
+                )
+            });
+            return (other.unwrap_or(DrafterLayout::NONE), missing);
+        }
+    };
+    if let Some(visible) = visible {
+        layout.bind_visible_gpus(visible);
+    }
+    (layout, None)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -86,6 +113,76 @@ pub(crate) mod tests {
         assert_eq!(layout.ranks, [Rank::CudaRank(5), Rank::CudaRank(2)]);
         assert_eq!(layout.lead, Some(Rank::CudaRank(2)));
         assert_eq!(layout.arena_bytes, [4 << 20, 256]);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_serving_warns_when_configured_speculator_omits_layout() -> Result<()> {
+        use cuteafd_bench::{context::ServerContext, report::Setting};
+        let setting = |name: &str, value: &str, source: &str| Setting {
+            name: name.into(),
+            value: Some(value.into()),
+            default: None,
+            source: source.into(),
+        };
+
+        // Plain server with no drafter configured reports NONE without warning.
+        let plain = ServerContext::default();
+        assert_eq!(resolve_serving(&plain, None), (DrafterLayout::NONE, None));
+
+        // Configured speculator without a published layout warns clearly and still returns NONE
+        // so normal serving is never aborted over a card label.
+        for (family, settings) in [
+            ("ergo", vec![setting("draft", "/hf/models--Amazon-FMR--Ergo-dspark/snapshots/deadbeef", "cli")]),
+            ("qwen4_moe", vec![setting("draft", "/hf/models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots/162f0a55", "cli")]),
+            ("qwen4", vec![setting("mtp", "3", "resolved")]),
+            ("minimax_m3", vec![setting("dspark", "true", "default")]),
+            ("hy4_flash", vec![setting("speculator", "dfly2", "resolved")]),
+        ] {
+            for published in [None, Some(DrafterLayout::NONE)] {
+                let configured = ServerContext {
+                    family: Some(family.into()),
+                    settings: settings.clone(),
+                    drafter: published,
+                    ..Default::default()
+                };
+                let (layout, warning) = resolve_serving(&configured, None);
+                assert_eq!(layout, DrafterLayout::NONE, "{family}");
+                let warning = warning.expect("missing drafter layout warning");
+                assert!(warning.contains("serving speculator configured"), "{family}: {warning}");
+            }
+        }
+
+        // Explicitly disabled speculation (`draft-mode=no speculation`) resolves to NONE without warning
+        // (e.g. default-on bundled flag disabled at admission).
+        let mut disabled = ServerContext {
+            family: Some("ernie55_flash".into()),
+            settings: vec![setting("dspark", "true", "default")],
+            drafter: Some(DrafterLayout::NONE),
+            ..Default::default()
+        };
+        disabled.resolve("draft-mode", "no speculation");
+        assert_eq!(resolve_serving(&disabled, None), (DrafterLayout::NONE, None));
+
+        // A published non-None layout passes without warning and binds visible GPU UUIDs.
+        let published = admitted(Kind::Dflash2, Placement::Whole, 0, &[0, 1], &plan(vec![owner(0, 1024)]))?;
+        let ok_ctx = ServerContext {
+            family: Some("qwen4_moe".into()),
+            settings: vec![setting("draft", "/hf/dflash2", "cli")],
+            drafter: Some(published),
+            ..Default::default()
+        };
+        let (resolved, warning) = resolve_serving(
+            &ok_ctx,
+            Some("GPU-00000000-0000-0000-0000-000000000001,GPU-00000000-0000-0000-0000-000000000002"),
+        );
+        assert_eq!(warning, None);
+        assert_eq!(resolved.kind, Kind::Dflash2);
+        assert_eq!(resolved.arena_bytes, [1024]);
+        assert_eq!(
+            resolved.gpu_uuids.get(&0).map(String::as_str),
+            Some("GPU-00000000-0000-0000-0000-000000000001")
+        );
         Ok(())
     }
 }

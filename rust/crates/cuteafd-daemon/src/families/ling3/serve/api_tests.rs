@@ -16,7 +16,7 @@ async fn installed_ling_streams_constrained_calls_after_reasoning() -> Result<()
     let cfg = Ling3Config::from_hf(&serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?)?;
     let api = ApiArgs { usage: Some("off".into()), ..Default::default() }.load()?;
     let model = "inclusionAI/Ling-3.2-flash";
-    let (profile, eos) = model_profile(&snapshot, model.to_owned(), &api)?;
+    let (profile, eos) = model_profile(&snapshot, model.to_owned())?;
     assert_eq!(eos, [156892, 156895]);
     let tokenizer = cuteafd_loader::cached_tokenizer(&snapshot)?;
     let mut compiler = crate::shared::constraints::Compiler::with_vocab(
@@ -25,7 +25,7 @@ async fn installed_ling_streams_constrained_calls_after_reasoning() -> Result<()
     let hub = openai::ConsoleHub::disabled();
     let timeout = std::time::Duration::from_secs(30);
     let router = openai::router_for_model(tx, Default::default(), Arc::new(Mutex::new(Value::Null)),
-        timeout, hub.clone(), profile);
+        timeout, hub.clone(), api.serve(profile, &snapshot)?);
     let app = api.app(router, hub);
 
     let schema = json!({"type":"object","properties":{"code":{"type":"string"},"count":{"type":"integer"}},
