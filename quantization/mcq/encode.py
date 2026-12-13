@@ -18,6 +18,7 @@ import functools
 import math
 import queue
 import threading
+import time
 from typing import Any, Protocol
 
 import torch
@@ -376,8 +377,14 @@ def encode_stage(experts, weights, raws, parts, fitted, *, spec, math, targets, 
             bits = spec.bits if target.bits is None else target.bits
             if not target.codec.supports(bits):
                 raise ValueError(f"codebook {target.codec.name} does not support K{bits}")
+            # #751 research: what each code costs. Other slots share the GPU, so a pass of one code is the clean number.
+            begin = time.perf_counter()
             encoded = target.codec.encode_many([(weights[expert][part], raws[expert]) for expert, part in jobs],
                                                bits, device)
+            if device.type == "cuda":
+                torch.cuda.current_stream(device).synchronize()
+            print(f"[encode] {target.name} K{bits} {jobs[0][1]} {len(jobs)} projections "
+                  f"{time.perf_counter() - begin:.2f} s", flush=True)
             if len(encoded) != len(jobs):
                 raise ValueError(f"codebook {target.codec.name} returned {len(encoded)} encodes for {len(jobs)}")
             for (expert, part), (packed, record) in zip(jobs, encoded):
