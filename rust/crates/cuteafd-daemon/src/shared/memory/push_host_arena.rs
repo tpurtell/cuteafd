@@ -636,6 +636,7 @@ mod tests {
 
     #[test]
     fn thp_host_arena_backing_works_end_to_end_through_push_consumer() -> Result<()> {
+        let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
         struct SyntheticThpSystem;
         impl ThpSystem for SyntheticThpSystem {
             fn base_page_size(&self) -> std::result::Result<usize, ThpArenaError> { Ok(4096) }

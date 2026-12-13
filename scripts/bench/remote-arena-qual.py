@@ -14,7 +14,7 @@ prefix restore), plus:
     latency, `< 2%` Spark CPU delta, `<= 5%` MoE TPOT p99 regression, `/v1/thermal` snapshots).
   - G5 (`g5-fault`): (a) mid-burst Spark kill (`#408` drain `<= 500 ms` + local `MappedTable`
     failover + zero hung requests); (b) real Spark memory-occupancy refusal under
-    `ENGRAM_PLACEMENT=auto` (`CUTEAFD_WIP_CARGO_FEATURES=dev-engram-auto-candidate`, ZERO test-only
+    `ENGRAM_PLACEMENT=auto` (default build on qualified Cell 1, ZERO test-only
     refusal hooks) with strict 4-transition `#1715` receipt verification.
   - G6 (`g6-accounting`): Exact coordinator GPU/host + Spark `other_bytes == 0`, zero retained
     Engram bytes after shutdown/fallback, and `RemoteArenaTelemetryGuard` owner reconciliation.
@@ -97,7 +97,6 @@ VALID_G3_PERF_MODES: tuple[str, ...] = (*G3_PERF_ATOMIC_MODES, "all")
 VALID_G3_PAIR_ORDERS: tuple[str, ...] = ("abba", "alternating")
 VALID_G5_SUBTESTS: tuple[str, ...] = ("kill", "memory-refusal", "both")
 
-DEV_ENGRAM_AUTO_CANDIDATE_FEATURE = "dev-engram-auto-candidate"
 WIP_CARGO_FEATURE_RE = re.compile(r"^(?:jemalloc|dev-[a-z0-9-]+)$")
 
 # Forbidden test-only refusal hooks / fault-injection switches that MUST NEVER be used for G5(b).
@@ -111,10 +110,11 @@ FORBIDDEN_SYNTHETIC_REFUSAL_HOOKS: tuple[str, ...] = (
     "inject_engram_refusal",
 )
 
-# Qualified (rtx_count, spark_count) cells for Item #570 RFC #425 G2-G6 qualification.
+# Promoted (rtx_count, spark_count) cells for default ENGRAM_PLACEMENT=auto (Item #570 PR 2).
+# Must stay in lockstep with `QUALIFIED_AUTO_ENGRAM_TOPOLOGIES` in
+# `rust/crates/cuteafd-loader/src/placement/families/deepseek_v41/admission.rs`.
 QUALIFIED_ENGRAM_TOPOLOGIES: tuple[tuple[int, int], ...] = (
     (1, 4),
-    (2, 4),
 )
 
 OWNER_REMOTE_ARENA_ENGRAM = "remote-arena/engram"
@@ -1788,8 +1788,6 @@ def build_qual_plan(
         getattr(args, "wip_cargo_features", None),
         forbid_fault_hooks=forbid_fault_hooks,
     )
-    if candidate_auto and wip_cargo_features is None:
-        wip_cargo_features = DEV_ENGRAM_AUTO_CANDIDATE_FEATURE
 
     g2_max_kl_delta = float(getattr(args, "g2_max_kl_delta", 0.0))
     if not math.isfinite(g2_max_kl_delta) or g2_max_kl_delta < 0.0:
@@ -2541,13 +2539,9 @@ def build_qual_plan(
 
         g5b_plan: dict[str, Any] | None = None
         if g5_subtests in ("memory-refusal", "both"):
-            # G5(b) ALWAYS wires the executable default-off dev candidate Cargo feature and NEVER uses synthetic hooks.
-            g5b_features = wip_cargo_features or DEV_ENGRAM_AUTO_CANDIDATE_FEATURE
-            feat_tokens = [t.strip() for t in g5b_features.split(",") if t.strip()]
-            if DEV_ENGRAM_AUTO_CANDIDATE_FEATURE not in feat_tokens:
-                feat_tokens.append(DEV_ENGRAM_AUTO_CANDIDATE_FEATURE)
-            g5b_features_csv = validate_wip_cargo_features(",".join(feat_tokens), forbid_fault_hooks=True)
-            assert g5b_features_csv is not None
+            # G5(b) runs ENGRAM_PLACEMENT=auto on the default build (plus any optional non-fault
+            # --wip-cargo-features) and NEVER uses synthetic refusal hooks.
+            g5b_features_csv = validate_wip_cargo_features(wip_cargo_features, forbid_fault_hooks=True)
             occ_launch, occ_cleanup, occ_pid_file = build_spark_memory_occupier_commands(
                 host=target_spark,
                 session_id=session_id,
@@ -2556,11 +2550,12 @@ def build_qual_plan(
                 ttl_s=g5_occupy_ttl_s,
                 worker_container=target_worker_container,
             )
-            g5b_extra = {
+            g5b_extra: dict[str, str] = {
                 **rdma_env,
                 "CUTEAFD_BENCH_NONCE_SEED": f"{g5_seed}-g5b",
-                "CUTEAFD_WIP_CARGO_FEATURES": g5b_features_csv,
             }
+            if g5b_features_csv:
+                g5b_extra["CUTEAFD_WIP_CARGO_FEATURES"] = g5b_features_csv
             if primary_fill == "rdma":
                 g5b_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-rdma-fill"
                 if args.rdma_hf_home:
@@ -2601,7 +2596,7 @@ def build_qual_plan(
                 "arm": asdict(g5b_arm),
                 "wip_cargo_features": g5b_features_csv,
                 "wip_build_command": [str(repo_root / "wip.sh"), "--slot", args.wip, "--role", "both"],
-                "wip_build_env": {"CUTEAFD_WIP_CARGO_FEATURES": g5b_features_csv},
+                "wip_build_env": ({"CUTEAFD_WIP_CARGO_FEATURES": g5b_features_csv} if g5b_features_csv else {}),
                 "synthetic_refusal_hooks_allowed": False,
                 "target_spark_host": target_spark,
                 "target_spark_rank": target_rank,
@@ -5446,17 +5441,11 @@ def verify_g5b_real_memory_refusal_receipt(
     if hooks_found:
         violations.append(f"forbidden synthetic refusal hook detected: {hooks_found}")
 
-    # Pre-check B: ENGRAM_PLACEMENT=auto + dev-engram-auto-candidate feature + real occupier ran & cleaned up.
+    # Pre-check B: ENGRAM_PLACEMENT=auto + real occupier ran & cleaned up (works on default builds
+    # after PR 2 promotion as well as historical sealed `dev-engram-auto-candidate` receipts).
     req_mode = str(receipt.get("engram_placement_requested") or "").lower()
     if req_mode != "auto":
         violations.append(f"G5(b) must run ENGRAM_PLACEMENT=auto, got {req_mode!r}")
-
-    feat_str = str(receipt.get("wip_cargo_features") or "")
-    feat_tokens = {tok.strip() for tok in feat_str.split(",") if tok.strip()}
-    if DEV_ENGRAM_AUTO_CANDIDATE_FEATURE not in feat_tokens:
-        violations.append(
-            f"G5(b) requires `{DEV_ENGRAM_AUTO_CANDIDATE_FEATURE}` in wip_cargo_features, got {feat_str!r}"
-        )
 
     occ = receipt.get("occupier")
     if not isinstance(occ, Mapping):
@@ -10334,12 +10323,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--wip-cargo-features",
         default=None,
-        help="Optional CUTEAFD_WIP_CARGO_FEATURES forwarded to candidate runs (e.g. dev-engram-auto-candidate)",
+        help="Optional CUTEAFD_WIP_CARGO_FEATURES forwarded to candidate runs (e.g. jemalloc)",
     )
     parser.add_argument(
         "--candidate-auto",
         action="store_true",
-        help="Launch G2/G3/G4/G6 candidate arms with ENGRAM_PLACEMENT=auto + dev-engram-auto-candidate instead of explicit spark",
+        help="Launch G2/G3/G4/G6 candidate arms with ENGRAM_PLACEMENT=auto instead of explicit spark",
     )
     parser.add_argument(
         "--g2-max-kl-delta",

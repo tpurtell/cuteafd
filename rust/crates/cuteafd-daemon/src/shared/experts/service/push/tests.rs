@@ -430,6 +430,7 @@ fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> R
 #[test]
 fn spark_remote_engram_host_arena_tolerates_fragmented_collapse_and_fails_closed_on_misconfig()
 -> Result<()> {
+    let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
     use cuteafd_core::remote_arena::{
         registration_overhead_bytes_for_backing, RemoteArenaOwner, REMOTE_ARENA_THP_BYTES,
     };

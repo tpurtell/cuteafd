@@ -761,9 +761,10 @@ v41_l2_prefetch="$(get L2_PREFETCH)"
 v41_mapped_scale_preload_gib="$(get MAPPED_SCALE_PRELOAD_GIB 0)"
 v41_engram_warm="$(get ENGRAM_WARM off)"
 case "$v41_engram_warm" in on|off) ;; *) release_die "ENGRAM_WARM must be on or off" ;; esac
-# ENGRAM_PLACEMENT (auto|local|spark; default auto): auto uses Spark RemoteArenas only when
-# local preload leaves Engram bytes un-preloaded and every Spark commits; spark refuses
-# ENGRAM_WARM=on and nonzero MAPPED_SCALE_PRELOAD_GIB (RFC #425 R2 §5, #1712 I5).
+# ENGRAM_PLACEMENT (auto|local|spark; default auto): auto uses Spark RemoteArenas on the
+# qualified 1x RTX + 4x Spark FP8/StridedPLE cell when local preload leaves Engram bytes
+# un-preloaded and every Spark commits (keeping unqualified cells local); spark refuses
+# ENGRAM_WARM=on and nonzero MAPPED_SCALE_PRELOAD_GIB (RFC #425 R2 §5, #1712 I5, #570 PR 2).
 v41_engram_placement="$(get ENGRAM_PLACEMENT auto)"
 case "$v41_engram_placement" in auto|local|spark) ;; *) release_die "ENGRAM_PLACEMENT must be auto, local or spark" ;; esac
 [[ "$v41_engram_placement" != spark || "$v41_engram_warm" != on ]] ||

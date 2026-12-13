@@ -753,8 +753,10 @@ pub(crate) struct PlanArgs {
     #[arg(long, env = "CUTEAFD_HOST_CACHE_PLACEMENT", value_enum, default_value_t = crate::shared::prefix::HostCachePlacementArg::Auto)]
     pub(crate) host_cache_placement: crate::shared::prefix::HostCachePlacementArg,
     /// V4.1 Engram table placement (`auto`, `local`, or `spark`) for --layout (RFC #425 R2 §5).
-    /// `spark` plans Spark RemoteArena Engram (`spark (pending live commit)`) and refuses
-    /// nonzero `--mapped-scale-preload-gib`.
+    /// `auto` selects Spark RemoteArena Engram (`spark (pending live commit)`) on the qualified
+    /// `1xRTX + 4xSpark` FP8/StridedPLE cell when local preload leaves Engram bytes un-preloaded
+    /// and Spark leftovers fit (keeping unqualified topologies/encodings `local` with an explicit
+    /// reason); `spark` plans Spark RemoteArena Engram and refuses nonzero `--mapped-scale-preload-gib`.
     #[arg(long, value_enum, default_value_t = EngramPlacementArg::Auto)]
     pub(crate) engram_placement: EngramPlacementArg,
     /// Host media embedding-cache quota for --layout (default min(8GiB, 5% RAM)).
@@ -2127,8 +2129,10 @@ pub(crate) struct NativeServeArgs {
     #[arg(long)]
     pub engram_warm: bool,
     /// V4.1 Engram table placement (`ENGRAM_PLACEMENT`): `auto`, `local`, or `spark` (default `auto`).
-    /// `auto` uses `spark` only when local preload leaves Engram bytes un-preloaded and every Spark commits;
-    /// `spark` refuses `--engram-warm` and nonzero `--mapped-scale-preload-gib`.
+    /// `auto` uses `spark` on the qualified `1xRTX + 4xSpark` FP8/StridedPLE cell when local preload
+    /// leaves Engram bytes un-preloaded, `--engram-warm` is off, and every Spark commits (keeping
+    /// unqualified topologies/encodings `local` with an explicit reason); `spark` refuses
+    /// `--engram-warm` and nonzero `--mapped-scale-preload-gib`.
     #[arg(long, value_enum, default_value_t = EngramPlacementArg::Auto)]
     pub engram_placement: EngramPlacementArg,
     /// Checked Spark vision replicas; omitted for local RTX fallback.
