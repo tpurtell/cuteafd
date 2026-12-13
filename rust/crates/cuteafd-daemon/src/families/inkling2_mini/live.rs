@@ -39,10 +39,10 @@ use std::collections::BTreeSet;
 /// Family name the shared resolver logs and errors with.
 pub(crate) const FAMILY: &str = "inkling2_mini";
 
-/// Whether Inkling 2 Mini bucketed decode graphs have cleared bitwise `spec == decode`,
-/// lossless and ABBA qualification on hardware. Until then the default `auto` keeps
-/// exact-row keys; only an explicit `on` captures live buckets.
-pub(crate) const QUALIFIED: bool = false;
+/// Inkling 2 Mini bucketed decode graphs cleared bitwise `spec == decode`, lossless,
+/// fidelity, graph-memory and ABBA qualification on the inkling2-mini-1x-rtx card (#650), so
+/// the default `auto` resolves like `on` and falls back to exact rows instead of failing.
+pub(crate) const QUALIFIED: bool = true;
 
 /// The drafter's mid-step entry taps run inside the monolithic graph on the native live
 /// narrow and row-copy kernels (the head, greedy selection and the drafter forward stay
@@ -53,7 +53,7 @@ pub(crate) const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy = BucketedTailCa
 pub(crate) const TAP_SEGMENT: &str = "inkling2_mini drafter entry taps";
 
 /// The bitwise `spec == decode` gate the in-graph taps are qualified by: the family's own
-/// dSpark bucketed qualification (#650), which an explicit `on` runs and [`QUALIFIED`] records.
+/// dSpark bucketed qualification (#650), which [`QUALIFIED`] records.
 pub(crate) const TAP_BITWISE_GATE: &str =
     "#650 Inkling 2 Mini bucketed spec == decode (dSpark taps inside the monolithic graph)";
 
@@ -65,7 +65,7 @@ const LIVE_DECODE_ROWS: usize = 64;
 pub(crate) const SECTION_PROJECTIONS: [(usize, usize, ProjectionOutput); 2] =
     [(3072, 2304, ProjectionOutput::Bf16), (2304, 128, ProjectionOutput::F32)];
 
-/// The mode Mini resolves: `auto` on an unqualified build stays exact-row and probes nothing.
+/// The mode Mini resolves: `auto` on an unqualified family stays exact-row and probes nothing.
 pub(crate) fn effective_mode(requested: DecodeGraphBuckets) -> DecodeGraphBuckets {
     match requested {
         DecodeGraphBuckets::Auto if !QUALIFIED => DecodeGraphBuckets::Off,
@@ -218,7 +218,7 @@ pub(crate) fn missing_live(facts: &LiveFacts, programs: &cuteafd_ffi::programs::
 
 /// The one Mini bucket decision: `off` stays exact-row without probing; `on` fails closed
 /// unless graphs capture, the launch is eligible, nothing is `missing` and the route
-/// thresholds (`edges`) sit on the ladder; an `auto` (once qualified) checks the same and
+/// thresholds (`edges`) sit on the ladder; `auto` ([`QUALIFIED`]) checks the same and
 /// falls back to exact rows instead of failing. With a drafter (`taps`) an active decision
 /// also validates the in-graph tap segment under [`TAIL_CAPTURE_POLICY`].
 pub(crate) fn decide(requested: DecodeGraphBuckets, facts: &LiveFacts, edges: &[ProjectionThreshold], taps: bool,
@@ -298,12 +298,13 @@ mod tests {
         facts(graphs, Kv::Fp8, Kv::Bf16, 64).unwrap()
     }
 
-    /// `auto` stays exact until qualified and never probes; `off` never probes; only an
-    /// explicit `on` captures buckets and it fails closed on everything it cannot honor.
+    /// The default `auto` (qualified) resolves like `on` but falls back to exact rows on
+    /// everything `on` refuses; `off` never probes.
     #[test]
-    fn auto_stays_exact_until_qualified_and_on_fails_closed() -> Result<()> {
-        assert!(!QUALIFIED);
-        assert_eq!(effective_mode(DecodeGraphBuckets::Auto), DecodeGraphBuckets::Off);
+    fn qualified_auto_buckets_and_falls_back_where_on_fails_closed() -> Result<()> {
+        assert!(QUALIFIED);
+        assert_eq!(DecodeGraphBuckets::default(), DecodeGraphBuckets::Auto);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Auto), DecodeGraphBuckets::Auto);
         assert_eq!(effective_mode(DecodeGraphBuckets::On), DecodeGraphBuckets::On);
         let unprobed = |_: &LiveFacts| -> Vec<String> { panic!("this decision must not probe live programs") };
         let nothing = |_: &LiveFacts| Vec::new();
@@ -311,26 +312,31 @@ mod tests {
         let zero = DecodeGraphState::effective(true, [disabled(0)]);
         assert_eq!(zero, DecodeGraphState::NoReserve);
         for graphs in [DecodeGraphState::Captured, zero, DecodeGraphState::Off] {
-            for mode in [DecodeGraphBuckets::Auto, DecodeGraphBuckets::Off] {
-                for taps in [false, true] {
-                    assert!(!decide(mode, &ready(graphs), &edges, taps, unprobed)?);
-                }
+            for taps in [false, true] {
+                assert!(!decide(DecodeGraphBuckets::Off, &ready(graphs), &edges, taps, unprobed)?);
             }
         }
-        for taps in [false, true] {
-            assert!(decide(DecodeGraphBuckets::On, &ready(DecodeGraphState::Captured), &edges, taps, nothing)?);
+        for mode in [DecodeGraphBuckets::Auto, DecodeGraphBuckets::On] {
+            for taps in [false, true] {
+                assert!(decide(mode, &ready(DecodeGraphState::Captured), &edges, taps, nothing)?);
+            }
         }
         let error = decide(DecodeGraphBuckets::On, &ready(zero), &edges, true, nothing).unwrap_err().to_string();
         assert!(error.contains("GPU_GRAPH_RESERVE") && error.contains(FAMILY), "{error}");
+        assert!(!decide(DecodeGraphBuckets::Auto, &ready(zero), &edges, true, nothing)?);
         let error = decide(DecodeGraphBuckets::On, &ready(DecodeGraphState::Off), &edges, true, nothing).unwrap_err().to_string();
         assert!(error.contains("--decode-graphs true"), "{error}");
-        let error = decide(DecodeGraphBuckets::On, &ready(DecodeGraphState::Captured), &edges, true,
-            |_| vec!["inkling2_mini_router_e128_k8_live".into()]).unwrap_err().to_string();
+        assert!(!decide(DecodeGraphBuckets::Auto, &ready(DecodeGraphState::Off), &edges, true, nothing)?);
+        let missing = |_: &LiveFacts| vec!["inkling2_mini_router_e128_k8_live".to_string()];
+        let error = decide(DecodeGraphBuckets::On, &ready(DecodeGraphState::Captured), &edges, true, missing)
+            .unwrap_err().to_string();
         assert!(error.contains("inkling2_mini_router_e128_k8_live"), "{error}");
+        assert!(!decide(DecodeGraphBuckets::Auto, &ready(DecodeGraphState::Captured), &edges, true, missing)?);
         let straddled = [ProjectionThreshold { name: "Inkling 2 Mini test tile", skinny_rows: 20 }];
         let error = decide(DecodeGraphBuckets::On, &ready(DecodeGraphState::Captured), &straddled, false, nothing)
             .unwrap_err().to_string();
         assert!(error.contains("Inkling 2 Mini test tile"), "{error}");
+        assert!(!decide(DecodeGraphBuckets::Auto, &ready(DecodeGraphState::Captured), &straddled, false, nothing)?);
         Ok(())
     }
 
@@ -362,6 +368,7 @@ mod tests {
             assert!(facts.ineligible.iter().any(|r| r.contains(reason)), "{:?}", facts.ineligible);
             let error = decide(DecodeGraphBuckets::On, &facts, &static_edges(), true, unprobed).unwrap_err().to_string();
             assert!(error.contains(reason), "{error}");
+            assert!(!decide(DecodeGraphBuckets::Auto, &facts, &static_edges(), true, unprobed)?);
         }
         for kv in [Kv::Bf16, Kv::Fp8, Kv::I8, Kv::I8I4, Kv::I4] {
             for swa in [Kv::Bf16, Kv::I8] {

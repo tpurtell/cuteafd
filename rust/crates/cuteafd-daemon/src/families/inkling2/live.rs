@@ -27,10 +27,10 @@ use std::collections::BTreeSet;
 /// Family name the shared resolver logs and errors with.
 pub(crate) const FAMILY: &str = "inkling2";
 
-/// Whether Inkling 2 bucketed decode graphs have cleared bitwise `spec == decode`, lossless
-/// and ABBA qualification on hardware. Until then the default `auto` keeps exact-row keys;
-/// only an explicit `on` captures live buckets.
-pub(crate) const QUALIFIED: bool = false;
+/// Inkling 2 bucketed decode graphs cleared bitwise `spec == decode`, lossless, fidelity,
+/// graph-memory and ABBA qualification on the inkling2-exl3-min card (#650), so the default
+/// `auto` resolves like `on` and falls back to exact rows instead of failing.
+pub(crate) const QUALIFIED: bool = true;
 
 /// The head, greedy selection and drafter taps stay outside the graphs at exact rows.
 pub(crate) const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy = BucketedTailCapturePolicy::ExactRowOutsideGraph;
@@ -38,7 +38,7 @@ pub(crate) const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy = BucketedTailCa
 /// The export capacity of the decode programs the twins mirror.
 const LIVE_DECODE_ROWS: usize = 64;
 
-/// The mode Inkling resolves: `auto` on an unqualified build stays exact-row and probes nothing.
+/// The mode Inkling resolves: `auto` on an unqualified family stays exact-row and probes nothing.
 pub(crate) fn effective_mode(requested: DecodeGraphBuckets) -> DecodeGraphBuckets {
     match requested {
         DecodeGraphBuckets::Auto if !QUALIFIED => DecodeGraphBuckets::Off,
@@ -172,8 +172,8 @@ pub(crate) fn missing_live(facts: &LiveFacts, programs: &cuteafd_ffi::programs::
 
 /// The one Inkling bucket decision: `off` stays exact-row without probing; `on` fails closed
 /// unless graphs capture, the launch is eligible, nothing is `missing` and the route
-/// thresholds (`edges`) sit on the ladder; an `auto` (once qualified) checks the same and
-/// falls back to exact rows instead of failing.
+/// thresholds (`edges`) sit on the ladder; `auto` ([`QUALIFIED`]) checks the same and falls
+/// back to exact rows instead of failing.
 pub(crate) fn decide(requested: DecodeGraphBuckets, facts: &LiveFacts, edges: &[ProjectionThreshold],
     missing: impl FnOnce(&LiveFacts) -> Vec<String>) -> Result<bool> {
     let mode = effective_mode(requested);
@@ -218,12 +218,13 @@ mod tests {
         facts(graphs, Kv::Fp8, Kv::Bf16, 1, 64).unwrap()
     }
 
-    /// `auto` stays exact until qualified and never probes; `off` never probes; only an
-    /// explicit `on` captures buckets and it fails closed on everything it cannot honor.
+    /// The default `auto` (qualified) resolves like `on` but falls back to exact rows on
+    /// everything `on` refuses; `off` never probes.
     #[test]
-    fn auto_stays_exact_until_qualified_and_on_fails_closed() -> Result<()> {
-        assert!(!QUALIFIED);
-        assert_eq!(effective_mode(DecodeGraphBuckets::Auto), DecodeGraphBuckets::Off);
+    fn qualified_auto_buckets_and_falls_back_where_on_fails_closed() -> Result<()> {
+        assert!(QUALIFIED);
+        assert_eq!(DecodeGraphBuckets::default(), DecodeGraphBuckets::Auto);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Auto), DecodeGraphBuckets::Auto);
         assert_eq!(effective_mode(DecodeGraphBuckets::On), DecodeGraphBuckets::On);
         let unprobed = |_: &LiveFacts| -> Vec<String> { panic!("this decision must not probe live programs") };
         let nothing = |_: &LiveFacts| Vec::new();
@@ -231,28 +232,33 @@ mod tests {
         let zero = DecodeGraphState::effective(true, [disabled(0), disabled(1)]);
         assert_eq!(zero, DecodeGraphState::NoReserve);
         for graphs in [DecodeGraphState::Captured, zero, DecodeGraphState::Off] {
-            for mode in [DecodeGraphBuckets::Auto, DecodeGraphBuckets::Off] {
-                assert!(!decide(mode, &ready(graphs), &edges, unprobed)?);
-            }
+            assert!(!decide(DecodeGraphBuckets::Off, &ready(graphs), &edges, unprobed)?);
         }
-        assert!(decide(DecodeGraphBuckets::On, &ready(DecodeGraphState::Captured), &edges, nothing)?);
+        for mode in [DecodeGraphBuckets::Auto, DecodeGraphBuckets::On] {
+            assert!(decide(mode, &ready(DecodeGraphState::Captured), &edges, nothing)?);
+        }
         let error = decide(DecodeGraphBuckets::On, &ready(zero), &edges, nothing).unwrap_err().to_string();
         assert!(error.contains("GPU_GRAPH_RESERVE") && error.contains(FAMILY), "{error}");
+        assert!(!decide(DecodeGraphBuckets::Auto, &ready(zero), &edges, nothing)?);
         let error = decide(DecodeGraphBuckets::On, &ready(DecodeGraphState::Off), &edges, nothing).unwrap_err().to_string();
         assert!(error.contains("--decode-graphs true"), "{error}");
-        let error = decide(DecodeGraphBuckets::On, &ready(DecodeGraphState::Captured), &edges,
-            |_| vec!["inkling2_router_e384_k8_live".into()]).unwrap_err().to_string();
+        assert!(!decide(DecodeGraphBuckets::Auto, &ready(DecodeGraphState::Off), &edges, nothing)?);
+        let missing = |_: &LiveFacts| vec!["inkling2_router_e384_k8_live".to_string()];
+        let error = decide(DecodeGraphBuckets::On, &ready(DecodeGraphState::Captured), &edges, missing)
+            .unwrap_err().to_string();
         assert!(error.contains("inkling2_router_e384_k8_live"), "{error}");
+        assert!(!decide(DecodeGraphBuckets::Auto, &ready(DecodeGraphState::Captured), &edges, missing)?);
         let straddled = [ProjectionThreshold { name: "Inkling test tile", skinny_rows: 20 }];
         let error = decide(DecodeGraphBuckets::On, &ready(DecodeGraphState::Captured), &straddled, nothing)
             .unwrap_err().to_string();
         assert!(error.contains("Inkling test tile"), "{error}");
+        assert!(!decide(DecodeGraphBuckets::Auto, &ready(DecodeGraphState::Captured), &straddled, nothing)?);
         assert!(!TAIL_CAPTURE_POLICY.captures_in_bucketed_graph());
         Ok(())
     }
 
-    /// BMS pages and wide decode refuse `on` by name and never probe; every non-BMS record,
-    /// including the `i8` / `i8` launcher defaults, is eligible.
+    /// BMS pages and wide decode refuse `on` by name, keep `auto` exact and never probe; every
+    /// non-BMS record, including the `i8` / `i8` launcher defaults, is eligible.
     #[test]
     fn ineligible_launches_name_their_reason_and_never_probe() -> Result<()> {
         let unprobed = |_: &LiveFacts| -> Vec<String> { panic!("ineligible launch probed") };
@@ -262,6 +268,7 @@ mod tests {
             assert!(facts.ineligible.iter().any(|r| r.contains(reason)), "{:?}", facts.ineligible);
             let error = decide(DecodeGraphBuckets::On, &facts, &static_edges(), unprobed).unwrap_err().to_string();
             assert!(error.contains(reason), "{error}");
+            assert!(!decide(DecodeGraphBuckets::Auto, &facts, &static_edges(), unprobed)?);
         }
         for kv in [Kv::Bf16, Kv::Fp8, Kv::I8, Kv::I8I4, Kv::I4] {
             for swa in [Kv::Bf16, Kv::I8] {
@@ -321,7 +328,7 @@ mod tests {
             .map(str::to_owned).collect()
     }
 
-    /// The exact-row (`off` / unqualified `auto`) path is dev's: every bucketed deviation in
+    /// The exact-row (`off` / `auto` fallback) path is unchanged: every bucketed deviation in
     /// the launch bodies and the decode hooks sits behind one of these guards, each live match
     /// keeps the exact launch as its `None` arm, and the exact-only bodies never name the live path.
     #[test]

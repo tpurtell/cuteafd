@@ -1,7 +1,7 @@
 """Zero-waste ``*_live`` decode programs for Inkling 2 (Small) (#650).
 
-Namespace ``inkling2`` (``--live-rows inkling2``; opt-in, not in the default
-``CUTEAFD_LIVE_ROW_FAMILIES`` until Inkling 2 qualifies): without it Inkling
+Namespace ``inkling2`` (``--live-rows inkling2``; in the default
+``CUTEAFD_LIVE_ROW_FAMILIES`` since Inkling 2 qualified): without it Inkling
 exports are unchanged. Never Inkling 2 Mini (geometry ``inkling2_mini``).
 
 The twins of every program a bucketed Inkling decode/verify section launches

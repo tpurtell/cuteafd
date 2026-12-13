@@ -222,7 +222,7 @@ def test_inkling2_twins_are_scoped_idempotent_and_opt_in(inkling):
     assert "inkling2" in live_programs.available_namespaces()
     cmake_defaults = (ROOT / "native/CMakeLists.txt").read_text().split(
         'set(CUTEAFD_LIVE_ROW_FAMILIES "', 1)[1].split('"', 1)[0].split(";")
-    assert "inkling2" not in cmake_defaults, "opt-in until Inkling 2 qualifies"
+    assert "inkling2" in cmake_defaults, "Inkling 2 qualified (#650): its twins export by default"
     text = json.dumps(json.loads((ROOT / "scripts/build/placement-sources.json").read_text()))
     assert text.count("python/tools/aot/live_programs/inkling2.py") == text.count(
         "python/tools/aot/live_programs/glmf.py") >= 2

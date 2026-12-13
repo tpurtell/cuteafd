@@ -1,7 +1,7 @@
 """Zero-waste ``*_live`` decode programs for Inkling 2 Mini (#650).
 
-Namespace ``inkling2_mini`` (``--live-rows inkling2_mini``; opt-in, not in the default
-``CUTEAFD_LIVE_ROW_FAMILIES`` until Inkling 2 Mini qualifies): without it Mini exports are
+Namespace ``inkling2_mini`` (``--live-rows inkling2_mini``; in the default
+``CUTEAFD_LIVE_ROW_FAMILIES`` since Inkling 2 Mini qualified): without it Mini exports are
 unchanged. Never Inkling 2 Small (geometry ``inkling2``, namespace ``inkling2``).
 
 The twins of every program the monolithic 48-visit bucketed decode/verify graph launches

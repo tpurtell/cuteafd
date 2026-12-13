@@ -123,7 +123,7 @@ pub(crate) fn prepare<'a>(
     let recurrent = selected_weights.drafter.as_ref().zip(options.drafter).map(|((cfg, _, _), format)|
         (format, cfg.transformer.kv_heads));
     // #650: decide before any module loads, so the twins a bucketed launch binds are part of
-    // the sampled pre-weight code. Off and an unqualified auto probe nothing; on fails closed.
+    // the sampled pre-weight code. Off probes nothing; on fails closed and auto falls back to exact rows.
     let taps = options.drafter.is_some() || options.dflash.is_some();
     let bucketed = {
         use crate::shared::decode_graph::DecodeGraphState;

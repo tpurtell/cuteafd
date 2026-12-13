@@ -141,7 +141,7 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     let devices = std::iter::once(options.device).chain(peers).collect::<Vec<_>>();
     let gpus = devices.len();
     // #650: decide before any module loads, so the twins a bucketed launch binds are part of
-    // the sampled pre-weight code. Off and an unqualified auto probe nothing; on fails closed.
+    // the sampled pre-weight code. Off probes nothing; on fails closed and auto falls back to exact rows.
     let bucketed = {
         use crate::shared::decode_graph::DecodeGraphState;
         let policies = (0..gpus).map(|rank| cuteafd_loader::serving_capacity::inkling2_graphs::policy(
