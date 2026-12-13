@@ -19,6 +19,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap, BTreeSet}, fs, io, path::{Path, PathBuf}};
 
+pub const SPARK_PREFILL_CAPACITY: u32 = 2752;
 pub const KIT_SCHEMA: &str = "cuteafd.ling3-kit.v1";
 pub const LINKED_CAPTURE_SCHEMA: &str = "cuteafd.ling3-linked-capture.v1";
 /// Directory beside `PROGRAMS.json` holding role kits and banks.
@@ -65,6 +66,21 @@ impl Identity {
         })
     }
 
+    fn program(key: LingBankKey, capacity: u32) -> Result<Self> {
+        let mut identity = Self::from_key(key)?;
+        if capacity != identity.capacity {
+            ensure!(identity.exl3() && key.role() == LingRoutedRole::Spark
+                && capacity == SPARK_PREFILL_CAPACITY, "unsupported Ling program m{capacity} for {key:?}");
+            identity.capacity = capacity;
+            identity.policy = "ling-prefill-v1".into();
+        }
+        Ok(identity)
+    }
+
+    fn directory(&self, key: LingBankKey) -> String {
+        if self.exl3() { format!("{}/m{}", key.directory(), self.capacity) } else { key.directory() }
+    }
+
     fn exl3(&self) -> bool { self.format == "exl3-k45-mul1" }
 
     fn library(&self) -> &'static str {
@@ -79,7 +95,7 @@ impl Identity {
             ensure!(self.limit_bits == if once { None } else { Some(0x41200000) },
                 "Ling EXL3 absent/limit contract mismatch");
             Ok(vec![1, 1, if once { 1 } else { 2 }, u32::from(!once),
-                self.limit_bits.unwrap_or(0), self.width as u32, 1, 80])
+                self.limit_bits.unwrap_or(0), self.width as u32, 1, self.capacity])
         } else {
             let limit = self.limit_bits.context("Ling FP8 requires explicit limit bits")?;
             ensure!(limit == if once { 0 } else { 0x41200000 }, "Ling FP8 class limit mismatch");
@@ -200,10 +216,11 @@ struct LinkedReceipt {
     objects: Vec<String>,
 }
 
-/// One authenticated installed class bank.
+/// One authenticated program of an installed class bank.
 #[derive(Debug)]
 pub struct LingBank {
     key: LingBankKey,
+    capacity: u32,
     directory: PathBuf,
     files: BTreeMap<String, String>,
     library: &'static str,
@@ -212,6 +229,8 @@ pub struct LingBank {
 
 impl LingBank {
     pub fn key(&self) -> LingBankKey { self.key }
+
+    pub fn capacity(&self) -> u32 { self.capacity }
 
     pub fn directory(&self) -> &Path { &self.directory }
 
@@ -270,7 +289,7 @@ pub struct LingKit {
     digest: String,
     fork_revision: String,
     source_tree_sha256: String,
-    banks: BTreeMap<LingBankKey, LingBank>,
+    banks: BTreeMap<LingBankKey, BTreeMap<u32, LingBank>>,
 }
 
 impl LingKit {
@@ -309,7 +328,11 @@ impl LingKit {
                 "Ling kit banks must be sorted by directory and unique");
             previous = Some(bank.directory.clone());
             let (key, bank) = Self::bank_entry(&root, role, bank)?;
-            ensure!(listed.insert(key, bank).is_none(), "duplicate Ling kit bank {key:?}");
+            let programs = listed.entry(key).or_insert_with(BTreeMap::new);
+            ensure!(programs.insert(bank.capacity, bank).is_none(), "duplicate Ling program for {key:?}");
+        }
+        for (&key, programs) in &listed {
+            ensure!(programs.contains_key(&Identity::from_key(key)?.capacity), "missing Ling decode program for {key:?}");
         }
         ensure!(banks.required().iter().all(|key| key.role() == role),
             "Ling {role:?} kit cannot serve another role's banks");
@@ -317,8 +340,10 @@ impl LingKit {
         let mut selected = BTreeMap::new();
         for key in banks.required() {
             let bank = listed.remove(key).expect("coverage verified");
-            verify_installed(&bank, &fork, &tree)
-                .with_context(|| format!("Ling bank {}", key.artifact_directory()))?;
+            for program in bank.values() {
+                verify_installed(program, &fork, &tree)
+                    .with_context(|| format!("Ling program {}", program.directory.display()))?;
+            }
             selected.insert(*key, bank);
         }
         Ok(Self { role, digest: canonical_sha256(&value)?, fork_revision: fork,
@@ -330,9 +355,10 @@ impl LingKit {
         let key = LingBankKey::from_parts(LingRoutedRole::from_tag(&k.role)?, LingRoutedFormat::from_tag(&k.format)?,
             k.world, k.width, LingRoutedClass::from_tag(&k.activation_class)?)?;
         ensure!(key.role() == role, "Ling {role:?} kit lists a {:?} bank", key.role());
-        ensure!(bank.directory == key.artifact_directory(),
-            "Ling bank directory {:?} is not {:?}", bank.directory, key.artifact_directory());
-        let identity = Identity::from_key(key)?;
+        let capacity = serde_json::from_value(bank.identity["capacity"].clone()).context("Ling program capacity")?;
+        let identity = Identity::program(key, capacity)?;
+        ensure!(bank.directory == identity.directory(key),
+            "Ling bank directory {:?} is not {:?}", bank.directory, identity.directory(key));
         ensure!(bank.identity == serde_json::to_value(&identity)?,
             "Ling bank {} identity disagrees with its key", bank.directory);
         let native_words = identity.native_words()?;
@@ -340,7 +366,7 @@ impl LingKit {
         ensure!(bank.files.keys().map(String::as_str).collect::<BTreeSet<_>>() == identity.files(),
             "Ling bank {} file table is not the exact installed set", bank.directory);
         ensure!(bank.files.values().all(|sha| hex(sha, 64)), "Ling bank {} has a malformed digest", bank.directory);
-        Ok((key, LingBank { key, directory: root.join(&bank.directory), files: bank.files,
+        Ok((key, LingBank { key, capacity, directory: root.join(&bank.directory), files: bank.files,
             library: identity.library(), native_words }))
     }
 
@@ -353,8 +379,13 @@ impl LingKit {
 
     pub fn source_tree_sha256(&self) -> &str { &self.source_tree_sha256 }
 
-    /// A bank this rank requires; other listed banks were never authenticated.
+    /// The decode program of a bank this rank requires.
     pub fn bank(&self, key: LingBankKey) -> Result<&LingBank> {
+        self.programs(key)?.get(&Identity::from_key(key)?.capacity).context("missing Ling decode program")
+    }
+
+    /// All authenticated programs in numeric capacity order, independent of path order.
+    pub fn programs(&self, key: LingBankKey) -> Result<&BTreeMap<u32, LingBank>> {
         self.banks.get(&key).with_context(|| format!("Ling bank {key:?} is not required by this rank"))
     }
 }
@@ -400,7 +431,7 @@ fn verify_installed(bank: &LingBank, fork: &str, tree: &str) -> Result<()> {
     for (name, expected) in &bank.files {
         ensure!(sha_file(&bank.directory.join(name))? == *expected, "SHA-256 mismatch: {name}");
     }
-    let identity = Identity::from_key(bank.key)?;
+    let identity = Identity::program(bank.key, bank.capacity)?;
     let receipt: LinkedReceipt = serde_json::from_slice(&bank.read_verified(LINK_RECEIPT)?)?;
     let installed = bank.files.iter().filter(|(name, _)| !name.starts_with("LING-LINK-RECEIPT/"))
         .map(|(name, sha)| (name.clone(), sha.clone())).collect::<BTreeMap<_, _>>();

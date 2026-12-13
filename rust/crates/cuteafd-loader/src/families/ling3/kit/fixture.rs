@@ -35,9 +35,13 @@ pub(super) fn bytes(value: &Value) -> Vec<u8> {
 /// return its full files table. `content` may supply a file's bytes (for
 /// example a parseable export manifest); others get a tagged placeholder.
 pub(super) fn install_bank(ling: &Path, key: LingBankKey, fork: &str, tree: &str, content: Content) -> BTreeMap<String, String> {
-    let identity = Identity::from_key(key).unwrap();
-    let dir = ling.join(key.artifact_directory());
-    let tag = key.artifact_directory();
+    install_program(ling, key, Identity::from_key(key).unwrap(), fork, tree, content)
+}
+
+pub(super) fn install_program(ling: &Path, key: LingBankKey, identity: Identity, fork: &str, tree: &str,
+    content: Content) -> BTreeMap<String, String> {
+    let tag = identity.directory(key);
+    let dir = ling.join(&tag);
     let mut installed = BTreeMap::new();
     for name in identity.files() {
         if name.starts_with("LING-LINK-RECEIPT/") { continue; }
@@ -89,10 +93,13 @@ pub(super) fn install_bank(ling: &Path, key: LingBankKey, fork: &str, tree: &str
 
 /// One kit bank entry, as the Python publisher emits it.
 pub(super) fn bank_entry(key: LingBankKey, files: &BTreeMap<String, String>) -> Value {
-    let identity = Identity::from_key(key).unwrap();
+    program_entry(key, Identity::from_key(key).unwrap(), files)
+}
+
+pub(super) fn program_entry(key: LingBankKey, identity: Identity, files: &BTreeMap<String, String>) -> Value {
     json!({"key": {"format": key.format().tag(), "role": key.role().tag(), "world": key.world(),
             "width": key.width(), "activation_class": key.class().tag()},
-        "directory": key.artifact_directory(), "identity": identity,
+        "directory": identity.directory(key), "identity": identity,
         "native_words": identity.native_words().unwrap(), "files": files})
 }
 

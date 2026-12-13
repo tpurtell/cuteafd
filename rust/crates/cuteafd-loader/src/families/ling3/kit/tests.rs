@@ -369,3 +369,41 @@ fn spark_union_resolves_every_rank_and_activation_class() {
     fs::write(&manifest, bytes(&json!({"schema": 1, "programs": []}))).unwrap();
     assert!(LingKit::open(&manifest, Spark, &Fixture::new(Exl3K45Mul1, Spark, 2).recipe.ranks(Spark)[0]).is_err());
 }
+
+#[test]
+fn spark_class_programs_are_authenticated_and_ordered_by_capacity() -> Result<()> {
+    let mut f = Fixture::new(Exl3K45Mul1, Spark, 4);
+    let key = f.key(0);
+    let (fork, tree) = pinned_fork()?;
+    let mut entries = f.kit["banks"].as_array().unwrap().clone();
+    {
+        let capacity = SPARK_PREFILL_CAPACITY;
+        let identity = Identity::program(key, capacity)?;
+        let files = fixture::install_program(&f.ling, key, identity.clone(), &fork, &tree, &|_, _| None);
+        entries.push(fixture::program_entry(key, identity, &files));
+    }
+    f.kit = kit_document(Spark, &fork, &tree, entries.clone());
+    f.write_kit();
+    let kit = f.open(0)?;
+    assert_eq!(kit.bank(key)?.capacity(), 80);
+    let programs = kit.programs(key)?;
+    assert_eq!(programs.keys().copied().collect::<Vec<_>>(), [80, 2752]);
+    for (&capacity, program) in programs {
+        assert!(program.directory().ends_with(format!("m{capacity}")));
+        assert_eq!(program.native_words()[7], capacity);
+    }
+    let mut missing = entries.clone();
+    missing.retain(|entry| entry["directory"] != key.artifact_directory());
+    let mut duplicate = entries.clone();
+    duplicate.push(entries.last().unwrap().clone());
+    let mut alias = entries.clone();
+    alias.last_mut().unwrap()["identity"]["capacity"] = json!(80);
+    for invalid in [missing, duplicate, alias] {
+        fixture::write_document(&f.manifest, Spark, kit_document(Spark, &fork, &tree, invalid));
+        assert!(f.open(0).is_err());
+    }
+    f.write_kit();
+    fs::write(programs[&2752].directory().join(TRELLIS_LUT), b"substituted")?;
+    assert!(f.open(0).is_err());
+    Ok(())
+}
