@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -380,3 +381,181 @@ def test_close_with_units_still_staged_leaves_no_scratch(snapshot, tmp_path):
     assert list(scratch.iterdir()) == []
     with pytest.raises(RuntimeError, match="closed"):
         prefetcher.take("L3/core")
+
+
+class Gate:
+    """Holds the call that reaches it until ``go``; ``reached`` says that it is waiting there."""
+    def __init__(self):
+        self.reached, self.go = threading.Event(), threading.Event()
+
+    def wait(self):
+        self.reached.set()
+        assert self.go.wait(30)
+
+
+class StalledIO(src.PosixIO):
+    """A source whose read at ``offset`` does not return until the gate opens. Counts open shards."""
+    def __init__(self):
+        self.gate, self.offset, self.opened = Gate(), None, 0
+
+    def open(self, path):
+        self.opened += 1
+        return src.PosixIO.open(path)
+
+    def close(self, fd):
+        self.opened -= 1
+        src.PosixIO.close(fd)
+
+    def preadv(self, fd, buffers, offset):
+        if offset == self.offset:
+            self.gate.wait()
+        return os.preadv(fd, buffers, offset)
+
+
+def wait_until(condition):
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+
+
+def test_close_during_a_copy_removes_its_partial_file(snapshot, tmp_path, monkeypatch):
+    root, _ = snapshot
+    monkeypatch.setattr(src, "COPY_CHUNK_BYTES", 256)
+    gate, pwrite = Gate(), os.pwrite
+
+    def paused(fd, data, offset):
+        written = pwrite(fd, data, offset)
+        if os.readlink(f"/proc/self/fd/{fd}").endswith("unit-000002.mcq"):
+            gate.wait()                     # the first chunk is written, the rest of the unit is not
+        return written
+
+    monkeypatch.setattr(os, "pwrite", paused)
+    source = src.SnapshotSource(root)
+    scratch = tmp_path / "scratch"
+    prefetcher = source.open(plan_for(source), scratch)
+    assert gate.reached.wait(10)
+    closer = threading.Thread(target=prefetcher.close)
+    closer.start()
+    wait_until(lambda: prefetcher._stop)
+    gate.go.set()
+    closer.join(10)
+    assert not closer.is_alive() and list(scratch.iterdir()) == []
+    with pytest.raises(RuntimeError, match="closed"):
+        prefetcher.take("L0/experts-2")
+
+
+def test_close_does_not_wait_for_a_stalled_source(snapshot, tmp_path, monkeypatch):
+    root, _ = snapshot
+    monkeypatch.setattr(src, "CLOSE_SECONDS", 0.2)
+    io = StalledIO()
+    source = src.SnapshotSource(root, io=io)
+    plan, scratch = plan_for(source), tmp_path / "scratch"
+    io.offset = plan[1].extents[0].offset
+    prefetcher = source.open(plan, scratch)
+    assert io.gate.reached.wait(10)
+    started = time.monotonic()
+    prefetcher.close()
+    assert time.monotonic() - started < 5
+    assert list(scratch.iterdir()) == [] and io.opened == 1
+    with source.open(plan[4:], scratch) as following:      # the next run owns the directory now
+        following.take(plan[4].id).release()
+        io.gate.go.set()
+        wait_until(lambda: not prefetcher._thread.is_alive())
+        following.take(plan[5].id).release()
+    assert list(scratch.iterdir()) == [] and io.opened == 0
+
+
+def test_a_stalled_source_does_not_hold_up_interpreter_exit(snapshot, tmp_path):
+    root, _ = snapshot
+    code = f"""
+import sys, threading
+sys.path.insert(0, {str(Path(src.__file__).parents[1])!r})
+from mcq import source as src
+src.CLOSE_SECONDS = 0.1
+source = src.SnapshotSource({str(root)!r})
+reached = threading.Event()
+def stalled(fd, buffers, offset):
+    reached.set()
+    threading.Event().wait()
+source.io.preadv = stalled
+with source.open([src.ReadUnit("all", tuple(source.inventory().values()))], {str(tmp_path / "scratch")!r}):
+    assert reached.wait(10)
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
+    assert list((tmp_path / "scratch").iterdir()) == []
+
+
+def test_a_failed_stripe_surfaces_while_another_is_stalled(snapshot, tmp_path, monkeypatch):
+    root, _ = snapshot
+    monkeypatch.setattr(src, "CLOSE_SECONDS", 0.2)
+    io = StalledIO()
+    source = src.SnapshotSource(root, io=io)
+    plan, scratch = plan_for(source), tmp_path / "scratch"
+    stalled, failing = plan[1].extents
+    io.offset = stalled.offset
+    preadv = io.preadv
+
+    def faulty(fd, buffers, offset):
+        if offset == failing.offset:
+            assert io.gate.reached.wait(10)
+            return 0
+        return preadv(fd, buffers, offset)
+
+    io.preadv = faulty
+    written, pwrite = [], os.pwrite
+
+    def recorded(fd, data, offset):
+        written.append(os.readlink(f"/proc/self/fd/{fd}"))
+        return pwrite(fd, data, offset)
+
+    monkeypatch.setattr(os, "pwrite", recorded)
+    with source.open(plan, scratch) as prefetcher:
+        prefetcher.take(plan[0].id).release()
+        with pytest.raises(src.SourceChanged, match="shorter"):
+            prefetcher.take(plan[1].id)
+    assert list(scratch.iterdir()) == []
+    written.clear()
+    io.gate.go.set()
+    wait_until(lambda: not prefetcher._thread.is_alive())
+    # The late stripe wrote to its own removed file, not to whatever reused the descriptor.
+    assert [Path(path).name for path in written] == ["unit-000001.mcq (deleted)"]
+
+
+def test_a_second_reader_of_one_unit_is_refused(snapshot, tmp_path):
+    root, _ = snapshot
+    io = StalledIO()
+    source = src.SnapshotSource(root, io=io)
+    plan = plan_for(source)
+    io.offset = plan[1].extents[0].offset
+    results = []
+
+    def read():
+        try:
+            results.append(prefetcher.take(plan[1].id))
+        except KeyError as error:
+            results.append(error)
+
+    with source.open(plan, tmp_path / "scratch") as prefetcher:
+        readers = [threading.Thread(target=read, daemon=True) for _ in range(2)]
+        for reader in readers:
+            reader.start()
+        assert io.gate.reached.wait(10)
+        time.sleep(0.05)                    # both readers wait for the same unit
+        io.gate.go.set()
+        for reader in readers:
+            reader.join(10)
+        assert sorted(type(result).__name__ for result in results) == ["KeyError", "Lease"]
+
+
+def test_a_scratch_directory_in_use_is_refused_and_left_alone(snapshot, tmp_path):
+    root, _ = snapshot
+    source = src.SnapshotSource(root)
+    plan, scratch = plan_for(source), tmp_path / "scratch"
+    with source.open(plan, scratch) as prefetcher:
+        wait_until(lambda: prefetcher.stats()["units"] == 4)
+        staged = sorted(scratch.iterdir())
+        with pytest.raises(RuntimeError, match="in use"):
+            source.open(plan, scratch)
+        assert sorted(scratch.iterdir()) == staged
+        prefetcher.take(plan[0].id).release()

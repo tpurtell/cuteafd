@@ -25,13 +25,15 @@ from __future__ import annotations
 import argparse
 import bisect
 import collections
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
+import fcntl
 import json
 import math
 import mmap
 import os
 from pathlib import Path
+import queue
 import re
 import struct
 import threading
@@ -45,6 +47,7 @@ RAM_CAP_BYTES = 16 << 30
 ALIGNMENT = 64
 HEADER_LIMIT = 64 << 20
 CANCEL_POLL_SECONDS = 0.05            # how often a cancellable take() looks at its cancel event
+CLOSE_SECONDS = 10.0                  # how long close() waits for source reads already in flight
 ITEM_BYTES = {"BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1, "F8_E8M0": 1,
               "I16": 2, "U16": 2, "BF16": 2, "F16": 2, "I32": 4, "U32": 4, "F32": 4,
               "I64": 8, "U64": 8, "F64": 8}
@@ -417,6 +420,33 @@ class Lease:
             self.release()
 
 
+class _DaemonPool:
+    """Copy threads that, unlike an executor's, do not hold up interpreter exit: a read from a
+    stalled source may never return."""
+
+    def __init__(self, count, name):
+        self._tasks, self._count = queue.SimpleQueue(), count
+        for index in range(count):
+            threading.Thread(target=self._run, name=f"{name}-{index}", daemon=True).start()
+
+    def submit(self, function, *args):
+        future = Future()
+        self._tasks.put((future, function, args))
+        return future
+
+    def _run(self):
+        while (task := self._tasks.get()) is not None:
+            future, function, args = task
+            try:
+                future.set_result(function(*args))
+            except BaseException as error:
+                future.set_exception(error)
+
+    def shutdown(self):
+        for _ in range(self._count):
+            self._tasks.put(None)
+
+
 class Prefetcher:
     """Stage a plan on local disk ahead of the encoder; load one unit at a time into leased RAM."""
 
@@ -438,19 +468,30 @@ class Prefetcher:
                                         f"{cap}-byte {label} window: split it or raise the window")
         self.scratch = Path(scratch)
         self.scratch.mkdir(parents=True, exist_ok=True)
-        for stale in self.scratch.glob("unit-*.mcq"):
-            stale.unlink()  # a killed run's look-ahead; the source is read again
-        usage = os.statvfs(self.scratch)
-        if usage.f_bavail * usage.f_frsize < self.disk_bytes:
-            raise OSError(f"{self.scratch} has {usage.f_bavail * usage.f_frsize} free bytes, "
-                          f"less than the {self.disk_bytes}-byte prefetch window")
+        # Locked until close(): the scratch files in this directory are all this prefetcher's.
+        self._directory = os.open(self.scratch, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                fcntl.flock(self._directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError(f"{self.scratch} is in use by another prefetcher") from None
+            for stale in self.scratch.glob("unit-*.mcq"):
+                stale.unlink()  # a killed run's look-ahead; the source is read again
+            usage = os.statvfs(self.scratch)
+            if usage.f_bavail * usage.f_frsize < self.disk_bytes:
+                raise OSError(f"{self.scratch} has {usage.f_bavail * usage.f_frsize} free bytes, "
+                              f"less than the {self.disk_bytes}-byte prefetch window")
+        except BaseException:
+            os.close(self._directory)
+            raise
         self._pin, self._retry_seconds = pin, retry_seconds
         self._cv = threading.Condition()
         self._free, self._pending, self._staged = [], collections.deque(), {}
         self._ram = self._ram_peak = self._disk = self._disk_peak = 0
         self._taken, self._error, self._stop = set(), None, False
+        self._files = set()     # plan indices with a scratch file, complete or not
         self._fds = {}
-        self._copy_pool = ThreadPoolExecutor(max(1, stripes), thread_name_prefix="mcq-copy")
+        self._copy_pool = _DaemonPool(max(1, stripes), "mcq-copy")
         self._load_pool = ThreadPoolExecutor(max(1, stripes), thread_name_prefix="mcq-load")
         self._local = threading.local()
         self._stats = dict(bytes_copied=0, copy_seconds=0.0, copier_blocked_seconds=0.0, retries=0,
@@ -462,6 +503,20 @@ class Prefetcher:
 
     def _path(self, index):
         return self.scratch / f"unit-{index:06d}.mcq"
+
+    def _unlink(self, index):
+        """Delete one scratch file unless close() already did (called with the lock held)."""
+        if index in self._files:
+            self._files.remove(index)
+            self._path(index).unlink(missing_ok=True)
+
+    def _halted(self):
+        return self._stop or self._error is not None
+
+    def _fail(self, error):
+        with self._cv:
+            self._error = self._error or error
+            self._cv.notify_all()
 
     # Copier: source -> local scratch, in plan order, at most disk_bytes staged.
     def _run(self):
@@ -478,8 +533,10 @@ class Prefetcher:
                         self._stats["copier_blocked_seconds"] += time.monotonic() - blocked
                     self._disk += unit.buffer_bytes
                     self._disk_peak = max(self._disk_peak, self._disk)
+                    out = os.open(self._path(index), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    self._files.add(index)
                 started = time.monotonic()
-                self._copy(unit, self._path(index))
+                self._copy(unit, out)
                 with self._cv:
                     self._stats["copy_seconds"] += time.monotonic() - started
                     self._stats["bytes_copied"] += unit.nbytes
@@ -487,9 +544,13 @@ class Prefetcher:
                     self._staged[unit.id] = index
                     self._cv.notify_all()
         except BaseException as error:
-            with self._cv:
-                self._error = error
-                self._cv.notify_all()
+            self._fail(error)
+        finally:
+            # Here and not in close(), which may give up on a stalled source: no stripe is running.
+            self._copy_pool.shutdown()
+            for fd in self._fds.values():
+                self.source.io.close(fd)
+            self._fds.clear()
 
     def _fd(self, shard):
         if shard not in self._fds:
@@ -505,8 +566,7 @@ class Prefetcher:
             cursor += _padded(extent.nbytes)
         return layout
 
-    def _copy(self, unit, path):
-        out = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    def _copy(self, unit, out):
         try:
             os.truncate(out, unit.buffer_bytes)
             stripes = []
@@ -515,7 +575,12 @@ class Prefetcher:
                 for done in range(0, extent.nbytes, STRIPE_BYTES):
                     size = min(STRIPE_BYTES, extent.nbytes - done)
                     stripes.append((fd, extent.offset + done, out, start + done, size, extent.name))
-            for future in [self._copy_pool.submit(self._stripe, *stripe) for stripe in stripes]:
+            futures = [self._copy_pool.submit(self._stripe, *stripe) for stripe in stripes]
+            for future in wait(futures, return_when=FIRST_EXCEPTION).done:
+                if future.exception() is not None:
+                    self._fail(future.exception())      # readers see it now, and the other stripes stop
+            wait(futures)       # a running stripe still uses the descriptors
+            for future in futures:
                 future.result()
             # Clean pages can be dropped: the look-ahead must not occupy RAM.
             os.fdatasync(out)
@@ -530,8 +595,8 @@ class Prefetcher:
         started = time.monotonic()
         done, delay, failing = 0, 0.05, None
         while done < size:
-            if self._stop:
-                raise RuntimeError("prefetch stopped")
+            if self._halted():
+                raise RuntimeError("prefetcher is closed")
             view = self._local.chunk[:min(COPY_CHUNK_BYTES, size - done)]
             try:
                 got = self.source.io.preadv(fd, [view], offset + done)
@@ -542,7 +607,7 @@ class Prefetcher:
                                   f"{self._retry_seconds:g} s: {error}") from error
                 with self._cv:
                     self._stats["retries"] += 1
-                time.sleep(delay)
+                    self._cv.wait_for(self._halted, delay)
                 delay = min(delay * 2, 5.0)
                 continue
             if got <= 0:
@@ -563,9 +628,10 @@ class Prefetcher:
         ``cancel`` (an Event, polled while the unit is not yet staged) is set."""
         started = time.monotonic()
         with self._cv:
-            if unit_id in self._taken or all(unit.id != unit_id for unit in self.plan):
-                raise KeyError(f"unit {unit_id} is not in the read plan or was already taken")
+            known = any(unit.id == unit_id for unit in self.plan)
             while unit_id not in self._staged:
+                if not known or unit_id in self._taken:     # perhaps by another reader, during the wait
+                    raise KeyError(f"unit {unit_id} is not in the read plan or was already taken")
                 if self._error is not None:
                     raise self._error
                 if self._stop:
@@ -578,25 +644,32 @@ class Prefetcher:
             waited = time.monotonic() - started
             self._stats["wait_seconds"] += waited
             self._stats["worst_wait_seconds"] = max(self._stats["worst_wait_seconds"], waited)
-        unit, path = self.plan[index], self._path(index)
+        unit = self.plan[index]
         buffer = self._acquire(unit.buffer_bytes)
         loading = time.monotonic()
         try:
             layout = self._layout(unit)
-            fd = os.open(path, os.O_RDONLY)
+            with self._cv:
+                if self._stop:
+                    raise RuntimeError("prefetcher is closed")
+                fd = os.open(self._path(index), os.O_RDONLY)
+            futures = []
             try:
                 ranges = [(fd, start + done, buffer.view[start + done:start + min(extent.nbytes, done + STRIPE_BYTES)])
                           for extent, start in layout for done in range(0, extent.nbytes, STRIPE_BYTES)]
-                for future in [self._load_pool.submit(self._load, *item) for item in ranges]:
+                for item in ranges:
+                    futures.append(self._load_pool.submit(self._load, *item))
+                for future in futures:
                     future.result()
                 PosixIO.drop_cache(fd, 0, unit.buffer_bytes)
             finally:
+                wait(futures)   # a running load still uses the descriptor and the buffer
                 os.close(fd)
-            path.unlink()
         except BaseException:
             self._release(buffer, None)
             raise
         with self._cv:
+            self._unlink(index)
             self._disk -= unit.buffer_bytes
             self._stats["bytes_loaded"] += unit.nbytes
             self._stats["load_seconds"] += time.monotonic() - loading
@@ -662,21 +735,25 @@ class Prefetcher:
         return result
 
     def close(self):
+        """Stop staging and delete every scratch file this prefetcher made, a partial one included.
+
+        Source reads in flight get ``CLOSE_SECONDS`` to return. The copier of a stalled source is
+        left behind as a daemon: it can only write to its deleted file, and it closes its
+        descriptors if the read ever returns."""
         with self._cv:
+            if self._stop:
+                return
             self._stop = True
             self._cv.notify_all()
-        self._thread.join()
-        self._copy_pool.shutdown(wait=True)
+            # The copier makes files under this lock and none after a stop, so none can follow.
+            for index in list(self._files):
+                self._unlink(index)
+            self._staged.clear()
+        self._thread.join(CLOSE_SECONDS)
         self._load_pool.shutdown(wait=True)
-        for fd in self._fds.values():
-            self.source.io.close(fd)
-        self._fds.clear()
         with self._cv:
             self._free.clear()
-            leftovers = list(self._staged.values())
-            self._staged.clear()
-        for index in leftovers:
-            self._path(index).unlink(missing_ok=True)
+        os.close(self._directory)
 
     def __enter__(self):
         return self
