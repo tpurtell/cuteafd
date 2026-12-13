@@ -451,10 +451,12 @@ impl Bench {
         let info = self.info.lock().ok().and_then(|i| i.clone());
         let fingerprint = info.as_ref().map(crate::server::fingerprint);
         let baseline = fingerprint.as_ref().and_then(|f| self.baselines.lock().ok()?.get(f).cloned());
+        let packaged = cuteafd_core::build_identity();
         json!({
             "active": active.as_ref().map(|a| json!({"id": a.id, "panel": a.panel, "fraction": a.fraction,
                 "eta_s": a.eta_s, "elapsed_s": a.started.elapsed().as_secs_f64()})),
             "server_instance": self.instance,
+            "build_identity": {"commit": packaged.commit(), "dirty": packaged.dirty()},
             "readiness_s": crate::context::readiness_s(),
             "prefill_scoring": if crate::fidelity_dataset::prefill_admitted(&crate::context::get().settings) { Some("streamed") } else { None },
             "draft": crate::context::get().draft_mode(),
@@ -1076,5 +1078,14 @@ mod tests {
     #[test]
     fn panel_eta_never_goes_negative() {
         assert!(close(panel_eta_s(0.0, 1, 1, 1.0, 10.0), 0.0));
+    }
+
+    #[test]
+    fn status_exposes_packaged_build_identity() {
+        let bench = super::Bench::new(crate::store::Store::memory().unwrap());
+        let status = bench.status();
+        let packaged = cuteafd_core::build_identity();
+        assert_eq!(status["build_identity"]["commit"].as_str(), Some(packaged.commit()));
+        assert_eq!(status["build_identity"]["dirty"].as_str(), Some(packaged.dirty()));
     }
 }

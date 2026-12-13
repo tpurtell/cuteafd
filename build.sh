@@ -633,6 +633,10 @@ python3 "$repo_root/scripts/build/assert-build-filesystem.py" "$release_log_root
 mkdir -p "$release_log_root"
 release_leg_log_dir="$(mktemp -d "$release_log_root/build-legs.XXXXXXXX")"
 release_dev_reuse_manifest="$release_leg_log_dir/coordinator-dev-image.json"
+release_build_identity="$release_leg_log_dir/BUILD_IDENTITY.json"
+release_identity_dirty=false
+if ((engine_source_dirty)) || [[ "$engine_commit" == *-dirty-* ]]; then release_identity_dirty=true; fi
+printf '{"commit": "%s", "dirty": %s}\n' "${engine_commit%%-dirty-*}" "$release_identity_dirty" >"$release_build_identity"
 pmul_coord_mount=()
 if [[ -n "${CUTEAFD_PMUL_AOT_ROOT:-}" ]]; then
   python3 "$repo_root/scripts/build/import-pmul-aot.py" --sm 120 --host x86_64 \
@@ -695,6 +699,7 @@ python3 "$repo_root/scripts/build/assert-build-filesystem.py" "$release_source_p
 mkdir -p "$release_source_parent"
 release_source_dir="$(mktemp -d "$release_source_parent/coordinator-source.XXXXXXXX")"
 "$repo_root/scripts/build/stage-release-source.sh" "$repo_root" "$release_source_dir"
+install -D -m 0644 "$release_build_identity" "$release_source_dir/.cuteafd-release/BUILD_IDENTITY.json"
 coordinator_export_container="$export_container-coordinator"
 echo "== coordinator AOT export on $(hostname) at $(date -Is): CPU-only, no hardware lock =="
 release_build_user_args=()
@@ -830,6 +835,7 @@ release_sync --delete --delete-excluded \
   "$repo_root/third_party/xgrammar/" \
   "$seed_host:$remote_dir/third_party/xgrammar/"
 verify_remote_source_manifest
+release_ssh "$seed_host" "mkdir -p $(printf '%q' "$remote_dir/.cuteafd-release") && cat >$(printf '%q' "$remote_dir/.cuteafd-release/BUILD_IDENTITY.json")" <"$release_build_identity"
 
 # Prepared before the leg below so the quoted heredoc region stays exactly the
 # argument transport it is tested as: creating and probing the root is a host-side

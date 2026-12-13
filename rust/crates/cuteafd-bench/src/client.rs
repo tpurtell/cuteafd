@@ -124,7 +124,7 @@ impl Client {
         if self.cancelled() { Err(Cancelled.into()) } else { Ok(()) }
     }
 
-    fn get(&self, path: &str) -> Result<Value> {
+    pub(crate) fn get(&self, path: &str) -> Result<Value> {
         let response = self.authorize(self.agent.get(&format!("{}{path}", self.base))).call()
             .with_context(|| format!("GET {path}"))?;
         Ok(response.into_json()?)

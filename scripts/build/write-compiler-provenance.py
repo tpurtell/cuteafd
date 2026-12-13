@@ -15,10 +15,14 @@ def output(*args, cwd=None):
 
 def seal(source, binary):
     identity = {}
-    try:
-        identity = json.loads((source / "BUILD_IDENTITY.json").read_text())
-    except (OSError, ValueError):
-        pass
+    for candidate in (source / ".cuteafd-release" / "BUILD_IDENTITY.json", source / "BUILD_IDENTITY.json"):
+        try:
+            loaded = json.loads(candidate.read_text())
+            if isinstance(loaded, dict) and loaded.get("commit"):
+                identity = loaded
+                break
+        except (OSError, ValueError):
+            pass
     if not identity.get("commit"):
         commit = output("git", "rev-parse", "HEAD", cwd=source)
         if commit:

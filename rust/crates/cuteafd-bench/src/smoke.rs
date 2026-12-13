@@ -2150,6 +2150,7 @@ fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: 
         let (prelude, prelude_path) = {
             let key = api_key.as_deref().map(cuteafd_api::openai::auth::ApiKey::new).transpose().map_err(anyhow::Error::msg)?;
             let mut client = crate::client::Client::new(&url, None, Arc::new(AtomicBool::new(false))).with_api_key(key);
+            verify_build_identity(&client.get("/v1/bench/status").context("verify server build identity via /v1/bench/status")?)?;
             let tokens = entry.sweep_tokens.unwrap_or(crate::sweep::TOKENS);
             let tokens = if tokens == 0 { crate::sweep::TOKENS } else { tokens };
             if entry.matched_panel_window == Some(true) {
@@ -2396,6 +2397,15 @@ fn coordinator_name(entry: &Entry, parallel: bool) -> String {
 
 fn health(url: &str) -> bool {
     ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build().get(&format!("{url}/health")).call().is_ok()
+}
+
+fn verify_build_identity(status: &Value) -> Result<()> {
+    let Some(identity) = status.get("build_identity").filter(|v| !v.is_null()) else { return Ok(()) };
+    let commit = identity.get("commit").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    if commit.is_empty() || commit.eq_ignore_ascii_case("unknown") {
+        bail!("/v1/bench/status build_identity reported unknown build commit ({commit:?}); missing COMPILER_PROVENANCE.json?");
+    }
+    Ok(())
 }
 
 /// The matrix entries as JSON (for `--dry-run` tooling).
@@ -3659,5 +3669,23 @@ while True:
         assert!(!config.contains_key("BENCH_HARDWARE_CLASS"));
         assert_eq!(config.get("MODEL_ID").map(String::as_str), Some("a/b"));
         assert_eq!(config.get("ENABLE_BENCH").map(String::as_str), Some("on"));
+    }
+
+    #[test]
+    fn verify_build_identity_allows_absent_and_known_and_rejects_unknown() {
+        use serde_json::json;
+        verify_build_identity(&json!({"server_instance": "v8"})).unwrap();
+        verify_build_identity(&json!({"build_identity": null})).unwrap();
+        verify_build_identity(&json!({
+            "build_identity": {"commit": "0ed03836808c660bef30dc8078928d065b66c913", "dirty": "0"}
+        })).unwrap();
+        for bad in [
+            json!({"build_identity": {"commit": "unknown", "dirty": "unknown"}}),
+            json!({"build_identity": {"commit": "", "dirty": "0"}}),
+            json!({"build_identity": {"commit": "   ", "dirty": "0"}}),
+            json!({"build_identity": {}}),
+        ] {
+            assert!(verify_build_identity(&bad).is_err(), "{bad}");
+        }
     }
 }

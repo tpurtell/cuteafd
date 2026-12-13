@@ -327,10 +327,14 @@ cmake --build "$build_root/native" -- "${native_build_args[@]}"
 
 install -d "$output_dir"
 cuteafd_host_isa_install "$output_dir" "$build_root/native" "$cargo_target_dir" "${host_isas[@]}"
-if [[ -n "${CUTEAFD_KACHE:-}${CUTEAFD_KACHE_REQUESTED:-}" ]]; then
-  python3 "$(dirname "${BASH_SOURCE[0]}")/write-compiler-provenance.py" \
-    "$source_dir" "$output_dir/cuteafd" "$output_dir/COMPILER_PROVENANCE.json"
+prov_tmp="$(mktemp "$output_dir/.COMPILER_PROVENANCE.json.XXXXXX")"
+if ! python3 "$(dirname "${BASH_SOURCE[0]}")/write-compiler-provenance.py" \
+    "$source_dir" "$output_dir/cuteafd" "$prov_tmp"; then
+  rm -f "$prov_tmp"
+  exit 1
 fi
+chmod 0644 "$prov_tmp"
+mv -f "$prov_tmp" "$output_dir/COMPILER_PROVENANCE.json"
 IFS=';' read -ra release_family_list <<<"$expert_families"
 # Like fp8/, the exl3/ directory always exists so the release image can COPY it
 # when the scope ships no EXL3 family (a deepseek_v41-scoped build has none).
