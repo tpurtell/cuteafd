@@ -37,6 +37,8 @@ def link_args(build_dir):
 
 
 def build_bank(bank, work: Path, output: Path, links, revision: str, tree: str):
+    if bank.prefill_capacity:
+        raise ValueError("Ling decode producer cannot build prefill programs")
     payload, = ling.candidate_worklist(work, revision, tree, format=bank.format, role=bank.role, world=bank.world,
                                        width=bank.width, activation_class=bank.activation_class)
     subprocess.run([sys.executable, str(ROOT / "scripts/build/compare-sm-exports.py"), "--_worker", json.dumps(payload)],

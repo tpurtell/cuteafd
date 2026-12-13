@@ -20,6 +20,7 @@ import tempfile
 CLASSES = ("once0-v1", "post10-v1")
 FORMATS = ("exl3-k45-mul1", "fp8")
 ROLES = ("spark", "rtx")
+SPARK_PREFILL_CAPACITY = 2752
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,7 @@ class LingDecodeIdentity:
     world: int
     width: int
     activation_class: str
+    prefill_capacity: int | None = None
 
     def __post_init__(self):
         if (self.format not in FORMATS or self.role not in ROLES
@@ -36,13 +38,17 @@ class LingDecodeIdentity:
                 or type(self.world) is not int
                 or not 1 <= self.world <= (8 if self.role == "spark" else 2)):
             raise ValueError("unsupported Ling decode class identity")
+        if self.prefill_capacity is not None and (
+                self.format != FORMATS[0] or self.role != "spark" or type(self.prefill_capacity) is not int
+                or self.prefill_capacity != SPARK_PREFILL_CAPACITY):
+            raise ValueError("unsupported Ling Spark prefill identity")
         widths = {128 * (10 // self.world), 128 * ((10 + self.world - 1) // self.world)}
         if type(self.width) is not int or self.width not in widths:
             raise ValueError("Ling exact width does not belong to this world")
 
     @property
     def capacity(self):
-        return 80 if self.format == FORMATS[0] else 64
+        return self.prefill_capacity or (80 if self.format == FORMATS[0] else 64)
 
     @property
     def compute(self):
@@ -84,7 +90,8 @@ class LingDecodeIdentity:
                     activation_class=self.activation_class, capacity=self.capacity,
                     compute=self.compute, input=self.input, projection="bf16",
                     activation=self.activation, limit_bits=None if self.limit is None else
-                    0 if self.once else 0x41200000, policy="ling-fixed64-v1")
+                    0 if self.once else 0x41200000,
+                    policy="ling-prefill-v1" if self.prefill_capacity else "ling-fixed64-v1")
 
     def native_words(self):
         # EXL3 additive static query; world is an alias, not a kernel flag.
@@ -97,8 +104,8 @@ class LingDecodeIdentity:
                 0 if self.once else 0x41200000, 1, 64] + [0] * 7 + [0x3f800000, 0]
 
     def exl3_options(self):
-        if self.format != FORMATS[0]:
-            raise ValueError("not an EXL3 class")
+        if self.format != FORMATS[0] or self.prefill_capacity:
+            raise ValueError("not an EXL3 decode class")
         return dict(hidden=4096, intermediate=self.width, experts=512, topk=8, bits=(4, 5),
                     capacity=80, routing="packed", route_block=8, output_dtype="bf16",
                     tile=(64, 128, 64, 128), activation=self.activation, swiglu_limit=self.limit,
@@ -129,6 +136,8 @@ WORKER_FLAGS = ("--format", "--role", "--world", "--width", "--activation-class"
 def worker_args(identity: LingDecodeIdentity, revision: str, tree: str):
     if not re.fullmatch(r"[0-9a-f]{40}", revision) or not re.fullmatch(r"[0-9a-f]{64}", tree):
         raise ValueError("Ling worker requires exact fork and tree identity")
+    if identity.prefill_capacity:
+        raise ValueError("prefill requires a separate producer")
     values = (identity.format, identity.role, str(identity.world), str(identity.width),
               identity.activation_class, revision, tree)
     return [item for pair in zip(WORKER_FLAGS, values) for item in pair]
@@ -563,6 +572,12 @@ def kit_document(role: str, fork_revision: str, source_tree_sha256: str, entries
     banks = sorted(entries, key=lambda entry: entry["directory"])
     if len({entry["directory"] for entry in banks}) != len(banks):
         raise ValueError("Ling kit lists a bank twice")
+    # v1 stores one receipt per directory. Multiple capacities repeat the class
+    # key, preserving existing decode receipts and their canonical digests.
+    decode = {entry["directory"] for entry in banks if entry["identity"]["capacity"] == 80}
+    for entry in banks:
+        if entry["identity"]["capacity"] > 80 and entry["directory"].rsplit("/", 1)[0] + "/m80" not in decode:
+            raise ValueError("Ling Spark prefill bank lacks its m80 decode program")
     return dict(schema=KIT_SCHEMA, role=role, fork_revision=fork_revision,
                 source_tree_sha256=source_tree_sha256, banks=banks)
 
@@ -587,8 +602,6 @@ def _sealed_bank_files(root: Path, identity: LingDecodeIdentity, revision: str, 
     directory = root / identity.artifact_directory
     if directory.resolve() != directory or not directory.is_dir():
         raise ValueError(f"Ling bank is missing or not a private directory: {identity.artifact_directory}")
-    if identity.format == FORMATS[0] and [p.name for p in directory.parent.iterdir()] != ["m80"]:
-        raise ValueError(f"Ling EXL3 bank holds more than its m80 export: {identity.directory}")
     installed = _installed_files(directory)
     receipt_bytes = _capture_bytes(directory, ENVELOPE[0])
     receipt = json.loads(receipt_bytes)
@@ -631,6 +644,11 @@ def publish_kit(role: str, package_root: Path, identities):
     lock = json.loads((Path(__file__).resolve().parents[3] / "third_party/sparkinfer.lock.json").read_text())
     revision, tree = lock["revision"], lock["source_tree_sha256"]
     listed = {i.directory for i in identities}
+    for directory in listed:
+        programs = {i.artifact_directory for i in identities if i.directory == directory}
+        if directory not in programs and (not (root / directory).is_dir()
+                or {f"{directory}/{p.name}" for p in (root / directory).iterdir()} != programs):
+            raise ValueError(f"Ling EXL3 program inventory mismatch: {directory}")
     for fmt_root in ("exl3-ling3-k45-mul1", "fp8-ling3"):
         base = root / fmt_root / role
         if base.is_dir():
