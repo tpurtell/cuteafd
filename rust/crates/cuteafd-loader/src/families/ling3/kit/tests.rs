@@ -390,7 +390,7 @@ fn spark_class_programs_are_authenticated_and_ordered_by_capacity() -> Result<()
     assert_eq!(programs.keys().copied().collect::<Vec<_>>(), [80, 2752]);
     for (&capacity, program) in programs {
         assert!(program.directory().ends_with(format!("m{capacity}")));
-        assert_eq!(program.native_words()[7], capacity);
+        assert_eq!(&program.native_words()[6..], &[u32::from(capacity == 80), capacity]);
     }
     let mut missing = entries.clone();
     missing.retain(|entry| entry["directory"] != key.artifact_directory());

@@ -295,7 +295,7 @@ def test_the_launch_family_table_names_ling():
 def test_spark_index_keeps_one_receipt_per_class_and_capacity():
     key = ("exl3-k45-mul1", "spark", 4, 384, "once0-v1")
     decode = ling.LingDecodeIdentity(*key)
-    programs = [decode, ling.LingDecodeIdentity(*key, 2752)]
+    programs = [decode, ling.LingDecodeIdentity(*key, prefill=True)]
     entries = [ling.kit_entry(i, dict.fromkeys(ling.bank_files(i))) for i in programs]
     kit = ling.kit_document("spark", "1" * 40, "2" * 64, entries)
     assert len(kit["banks"]) == 2
@@ -303,7 +303,7 @@ def test_spark_index_keeps_one_receipt_per_class_and_capacity():
         rows = entry["identity"]["capacity"]
         assert entry["key"] == entries[0]["key"]
         assert entry["directory"] == f"{decode.directory}/m{rows}"
-        assert entry["native_words"][-1] == rows
+        assert entry["native_words"][-2:] == [int(rows == 80), rows]
         assert entry["identity"]["policy"] == ("ling-fixed64-v1" if rows == 80 else "ling-prefill-v1")
     for invalid in (entries[1:], entries + entries[-1:]):
         with pytest.raises(ValueError):
