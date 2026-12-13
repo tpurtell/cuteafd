@@ -432,7 +432,7 @@ mod tests {
     // Replay the pre-capture ledger from #506 run-14626. Pin its pool so a
     // graph allowance cannot change the number of resident MLA pages.
     #[test]
-    #[ignore = "needs CUTEAFD_LING3_K4_SNAPSHOT and GPU_GRAPH_RESERVE=0"]
+    #[ignore = "needs CUTEAFD_LING3_K4_SNAPSHOT and CUTEAFD_GPU_GRAPH_RESERVE=0"]
     fn installed_k4_ready_without_graph_headroom() -> Result<()> {
         use crate::shared::memory_report::ready::check_sample_bounds;
         let snapshot = std::env::var_os("CUTEAFD_LING3_K4_SNAPSHOT").context("CUTEAFD_LING3_K4_SNAPSHOT")?;
@@ -458,6 +458,7 @@ mod tests {
             assert_eq!(charge(p::SUB_MIB_POOL_GROUP), 1_365_248);
             check_sample_bounds(&plan, 0, 0, 100_257_759_232, 99_531_520_256)?;
             let row = plan.phases.iter().find(|r| r.budget == "rtx0" && r.phase == p::Phase::Ready).unwrap();
+            eprintln!("decode_graphs={graphs}, graph reserve 0 B, Ready bound {} B", row.owned + row.opaque);
             assert!(check_sample_bounds(&plan, 0, 0, row.owned + row.opaque + 1, 0).is_err());
         }
         Ok(())
