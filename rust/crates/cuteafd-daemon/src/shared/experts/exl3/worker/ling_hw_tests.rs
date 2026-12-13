@@ -41,8 +41,15 @@ fn ling_exl3_bank_worker_real_layers_match_oracle_and_are_batch_invariant() -> R
     {
         let weights = Rc::new(ling_hw::LAYERS.iter().map(|&layer| Exl3Weights::load(&library, &catalog,
             ExpertLayer::BackboneExl3Tp { layer, rank, world }, usize::MAX)).collect::<Result<Vec<_>>>()?);
+        let modules = Exl3Worker::warm_banks(&library, banks, &store)?;
         let budget = library.cuda_allocatable_memory_info()?.0;
-        let mut worker = Exl3Worker::with_banks(&library, weights, banks, &store, STRIPE, budget, None)?;
+        let prefill = Exl3Worker::with_banks(&library, weights.clone(), banks, &store, STRIPE, budget, &modules)?;
+        let budget = library.cuda_allocatable_memory_info()?.0;
+        let mut worker = Exl3Worker::with_banks(&library, weights, banks, &store, STRIPE, budget, &modules)?;
+        assert!(modules.iter().all(|m| Rc::strong_count(m) == 3));
+        drop(prefill);
+        assert!(modules.iter().all(|m| Rc::strong_count(m) == 2));
+        drop(modules); // The remaining worker must keep both banks live through the oracle run.
         ensure!(worker.capacity == STRIPE, "Ling bank worker capacity {}", worker.capacity);
         let mut exchange = HostExpertExchange::new(STRIPE as u32)?;
         let poison = vec![0xffu8; STRIPE * ROW_BYTES];

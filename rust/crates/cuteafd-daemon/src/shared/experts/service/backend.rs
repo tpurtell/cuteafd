@@ -317,7 +317,7 @@ impl<'a> Weights<'a> {
             Self::Exl3(weights) if weights.first().is_some_and(|w| w.layout.ling_slice.is_some()) => {
                 let ling = modules.ling_exl3()?;
                 Execution::Exl3(Exl3Worker::with_banks(library, weights.clone(), &ling.banks, &ling.store,
-                    config.capacity as usize, remaining, ling.modules.take())?)
+                    config.capacity as usize, remaining, &ling.modules)?)
             }
             Self::Exl3(weights) => {
                 let execution = Exl3Worker::with_modules(

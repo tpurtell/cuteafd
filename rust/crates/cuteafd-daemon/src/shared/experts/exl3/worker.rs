@@ -569,6 +569,15 @@ impl<'a> Exl3Worker<'a> {
             arena, budget, capacity, input_format, epilogue, fused_replies, segments_directory)
     }
 
+    /// Load once at rank inventory, before any execution workspace is charged.
+    pub(crate) fn warm_banks(library: &'a NativeLibrary, banks: &cuteafd_loader::plan::experts::LingRankBanks,
+        store: &crate::shared::experts::ling_banks::LingBankStore) -> Result<Vec<Rc<Exl3Modules<'a>>>> {
+        banks.required().iter().map(|&key| {
+            // SAFETY: the store authenticated this bank on the current owner device.
+            unsafe { Exl3Modules::load_sealed(library, store.exl3(key)?, Self::BANK_INPUT) }.map(Rc::new)
+        }).collect()
+    }
+
     /// Ling class banks over one rank arena: one fixed m80 BF16 decode export
     /// per required bank (no capacity ladder, no ladder reduction plan), each
     /// binding only its own layers, all sharing this worker's stream, inputs
@@ -577,7 +586,7 @@ impl<'a> Exl3Worker<'a> {
     /// owner admits `rows` live rows; its arena always holds the whole export.
     pub(crate) fn with_banks(library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>,
         banks: &cuteafd_loader::plan::experts::LingRankBanks, store: &crate::shared::experts::ling_banks::LingBankStore,
-        rows: usize, available_bytes: usize, modules: Option<Vec<Exl3Modules<'a>>>) -> Result<Self> {
+        rows: usize, available_bytes: usize, modules: &[Rc<Exl3Modules<'a>>]) -> Result<Self> {
         const CAPACITY: usize = BANK_CAPACITY;
         ensure!((1..=CAPACITY).contains(&rows), Exl3BankError::Rows { rows, capacity: CAPACITY });
         let layer_ids = Self::resident_layers_for(weights.iter().map(|weight| &weight.layout), true)?;
@@ -588,24 +597,13 @@ impl<'a> Exl3Worker<'a> {
         let (epilogue, input_format) = (Self::BANK_EPILOGUE, Self::BANK_INPUT);
         ensure!(budget <= available_bytes, "Ling EXL3 worker workspace exceeds device budget");
         let arena = Exl3Workspace::with_manifests(library, std::slice::from_ref(&shared), epilogue)?;
-        let mut modules = modules.map(Vec::into_iter);
-        if let Some(modules) = &modules {
-            ensure!(modules.len() == exports.len(), "Ling EXL3 warmed bank count mismatch");
-        }
+        ensure!(modules.len() == exports.len(), "Ling EXL3 warmed bank count mismatch");
         let mut executions = Vec::with_capacity(exports.len());
-        for ((export, key), members) in exports.iter().zip(banks.required()).zip(groups) {
-            let module = match modules.as_mut() {
-                Some(modules) => {
-                    let module = modules.next().context("missing warmed Ling EXL3 bank")?;
-                    ensure!(module.sealed_export() == Some(export.directory()),
-                        "warmed Ling EXL3 module for {key:?} was not loaded from its authenticated bank");
-                    module
-                }
-                // SAFETY: trusted kit bank code on the current owner device.
-                None => unsafe { Exl3Modules::load_sealed(library, *export, input_format)? },
-            };
+        for (((export, key), members), module) in exports.iter().zip(banks.required()).zip(groups).zip(modules) {
+            ensure!(module.sealed_export() == Some(export.directory()),
+                "warmed Ling EXL3 module for {key:?} was not loaded from its authenticated bank");
             // SAFETY: this worker serializes every bank execution sharing the arena.
-            let execution = unsafe { Exl3Execution::with_bank(library, weights.clone(), members, module,
+            let execution = unsafe { Exl3Execution::with_bank(library, weights.clone(), members, module.clone(),
                 arena.clone())? };
             ensure!(execution.capacity() == CAPACITY && execution.output_element_bytes() == 2,
                 "Ling EXL3 bank {key:?} is not the fixed m{CAPACITY} BF16-output decode export");
