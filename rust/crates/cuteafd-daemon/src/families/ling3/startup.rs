@@ -171,22 +171,29 @@ fn spark_request(cfg: &Ling3Config, geometry: cuteafd_core::ExpertGeometry, reso
     Ok((model, working))
 }
 
-/// The launch's checkpoint, options and the API edge's queue ends.
+/// The checked checkpoint and launch settings shared by serving and golden runs.
 pub(super) struct Request<'a> {
     pub args: &'a ServeArgs,
     pub input: &'a PlanInput,
     pub cfg: &'a Ling3Config,
     pub resolved: Resolved,
     pub prefix: PrefixArgs,
-    pub eos: Vec<u32>,
-    pub receive: &'a mut tokio::sync::mpsc::Receiver<NativeRequest>,
-    pub stats: &'a Mutex<serde_json::Value>,
 }
 
-/// Build the checked launch's owners and serve until the queue closes. `initialized` takes the
-/// served context once the scheduler is ready.
-pub(super) fn serve(request: Request<'_>, initialized: impl FnOnce(usize) -> Result<()>) -> Result<()> {
-    let Request { args, input, cfg, mut resolved, prefix, eos, receive, stats } = request;
+/// The mounted serving runtime, for the scheduler and the golden.
+pub(super) struct Runtime<'r, 'a> {
+    pub adapter: &'r scheduler::Adapter<'r, 'a, LingExecution<'a>>,
+    /// Includes the context the placement served.
+    pub resolved: &'r Resolved,
+    pub prefix: &'r PrefixArgs,
+    /// Run once the caller has allocated its selector and prefix owners.
+    pub check_usage: &'r dyn Fn() -> Result<()>,
+}
+
+/// Mount one checked launch and keep every backing alive through the callback.
+pub(super) fn with_runtime<T>(request: Request<'_>,
+    run: impl for<'r, 'a> FnOnce(Runtime<'r, 'a>) -> Result<T>) -> Result<T> {
+    let Request { args, input, cfg, mut resolved, prefix } = request;
     let checkpoint = input.checkpoint();
     let view = checkpoint.view.as_ref().context("Ling serve needs a selected checkpoint view")?;
     let catalog = input.expert_catalog()?;
@@ -265,11 +272,22 @@ pub(super) fn serve(request: Request<'_>, initialized: impl FnOnce(usize) -> Res
     let adapter = scheduler::Adapter::new(cfg, owners, execution, scheduler::Shape::new(&resolved, quota)?)?;
     crate::shared::memory_report::release_load_staging(&library)?;
     library.cuda_set_device(device.id)?;
-    scheduler::schedule(&adapter, &args.snapshot, receive, stats, resolved.concurrency, eos, &prefix, args.decode_share,
-        args.loop_abort.config(), args.token_select, || {
-            super::ready::check_usage(&library, &physical, &solved)?;
-            initialized(resolved.context)
-        })
+    run(Runtime { adapter: &adapter, resolved: &resolved, prefix: &prefix,
+        check_usage: &|| super::ready::check_usage(&library, &physical, &solved) })
+}
+
+/// Serve until the queue closes. Forward the served context only after scheduler initialization
+/// and the post-load memory check both succeed.
+pub(super) fn serve(request: Request<'_>, eos: Vec<u32>, receive: &mut tokio::sync::mpsc::Receiver<NativeRequest>,
+    stats: &Mutex<serde_json::Value>, initialized: impl FnOnce(usize) -> Result<()>) -> Result<()> {
+    let args = request.args;
+    with_runtime(request, |runtime| {
+        scheduler::schedule(runtime.adapter, &args.snapshot, receive, stats, runtime.resolved.concurrency, eos,
+            runtime.prefix, args.decode_share, args.loop_abort.config(), args.token_select, || {
+                (runtime.check_usage)()?;
+                initialized(runtime.resolved.context)
+            })
+    })
 }
 
 #[cfg(test)]

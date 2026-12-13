@@ -78,7 +78,7 @@ fn start(args: &ServeArgs, input: &PlanInput, eos: Vec<u32>, receive: &mut tokio
     startup::check(&resolved, &startup::Layout { peers: &args.peers, onboard: args.rtx_expert_layers,
         exl3: input.expert_catalog()?.exl3().is_some_and(|manifest| manifest.ling3().is_some()),
         replies: cuteafd_core::spark_reply::requested() })?;
-    startup::serve(startup::Request { args, input, cfg: &cfg, resolved, prefix, eos, receive, stats }, initialized)
+    startup::serve(startup::Request { args, input, cfg: &cfg, resolved, prefix }, eos, receive, stats, initialized)
 }
 
 /// The live console's hardware and step layout.
@@ -197,12 +197,16 @@ mod tests {
         assert!(at("launch(args") < at("startup::check(") && at("startup::check(") < at("startup::serve("));
         assert!(!source.contains("NativeLibrary::load"), "only startup loads the library");
         let startup = include_str!("startup.rs");
-        let body = startup.split_once("pub(super) fn serve(").unwrap().1;
+        let (body, serve) = startup.split_once("pub(super) fn with_runtime<T>(").unwrap().1
+            .split_once("pub(super) fn serve(").unwrap();
         let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("startup lacks {needle}"));
         let order = ["set_expert_geometry(", "NativeLibrary::load_for_experts(", "InventoryPhase::PreWeight", "place(",
             "SparkAdmission::plan_view(", "RankWeights::load(", "StateLayout::new(", "SparkLink::prepared(", "LingExecution::new(",
-            "release_load_staging(", "scheduler::schedule("];
+            "release_load_staging(", "run(Runtime {"];
         assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])), "startup order");
+        let at = |needle: &str| serve.find(needle).unwrap_or_else(|| panic!("serve lacks {needle}"));
+        let order = ["with_runtime(request", "scheduler::schedule(", "(runtime.check_usage)()?", "initialized("];
+        assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])), "scheduler readiness order");
     }
 
     #[test]
