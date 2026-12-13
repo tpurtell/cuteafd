@@ -95,7 +95,7 @@ impl Identity {
             ensure!(self.limit_bits == if once { None } else { Some(0x41200000) },
                 "Ling EXL3 absent/limit contract mismatch");
             Ok(vec![1, 1, if once { 1 } else { 2 }, u32::from(!once),
-                self.limit_bits.unwrap_or(0), self.width as u32, 1, self.capacity])
+                self.limit_bits.unwrap_or(0), self.width as u32, u32::from(self.capacity == 80), self.capacity])
         } else {
             let limit = self.limit_bits.context("Ling FP8 requires explicit limit bits")?;
             ensure!(limit == if once { 0 } else { 0x41200000 }, "Ling FP8 class limit mismatch");

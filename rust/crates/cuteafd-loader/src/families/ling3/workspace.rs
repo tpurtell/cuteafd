@@ -335,3 +335,17 @@ mod tests {
         assert_eq!(one.unit_bytes(2752).unwrap(), unit.iter().map(|p| align(p.bytes)).sum::<u64>());
     }
 }
+
+#[test]
+fn ling_spark_endpoint_ledger_at_wide_capacity() -> Result<()> {
+    let geometry = cuteafd_core::ExpertGeometry::ling3("once0-v1").map_err(anyhow::Error::msg)?;
+    let working = crate::placement::SparkWorkingSet {
+        rtx_layers: vec![], spark_layers: vec![4], spark_ranks: 4, prefill_lanes: 3,
+    };
+    for (rows, rings, exchange) in [(64, 134_217_728, 1_581_696), (2752, 363_823_104, 68_007_552)] {
+        let io = working.rank_io(0, geometry, rows, true, crate::plan::layout::spark_ring_geometry(1))?;
+        assert_eq!(io.mapped_rings, rings);
+        assert_eq!(io.intake + io.host_exchange + io.row_indices + io.endpoint_staging, exchange);
+    }
+    Ok(())
+}

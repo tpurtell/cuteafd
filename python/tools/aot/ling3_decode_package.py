@@ -20,7 +20,8 @@ import tempfile
 CLASSES = ("once0-v1", "post10-v1")
 FORMATS = ("exl3-k45-mul1", "fp8")
 ROLES = ("spark", "rtx")
-SPARK_PREFILL_CAPACITY = 2752
+# The shared three-wave prefill unit (cuteafd-core EXL3_CAPACITIES).
+PREFILL_CAPACITY = 2752
 
 
 @dataclass(frozen=True)
@@ -30,25 +31,23 @@ class LingDecodeIdentity:
     world: int
     width: int
     activation_class: str
-    prefill_capacity: int | None = None
+    prefill: bool = False
 
     def __post_init__(self):
+        if type(self.prefill) is not bool or self.prefill and (self.format, self.role) != (FORMATS[0], "spark"):
+            raise ValueError("Ling wide prefill programs are Spark EXL3 only")
         if (self.format not in FORMATS or self.role not in ROLES
                 or self.activation_class not in CLASSES
                 or type(self.world) is not int
                 or not 1 <= self.world <= (8 if self.role == "spark" else 2)):
             raise ValueError("unsupported Ling decode class identity")
-        if self.prefill_capacity is not None and (
-                self.format != FORMATS[0] or self.role != "spark" or type(self.prefill_capacity) is not int
-                or self.prefill_capacity != SPARK_PREFILL_CAPACITY):
-            raise ValueError("unsupported Ling Spark prefill identity")
         widths = {128 * (10 // self.world), 128 * ((10 + self.world - 1) // self.world)}
         if type(self.width) is not int or self.width not in widths:
             raise ValueError("Ling exact width does not belong to this world")
 
     @property
     def capacity(self):
-        return self.prefill_capacity or (80 if self.format == FORMATS[0] else 64)
+        return PREFILL_CAPACITY if self.prefill else 80 if self.format == FORMATS[0] else 64
 
     @property
     def compute(self):
@@ -91,20 +90,20 @@ class LingDecodeIdentity:
                     compute=self.compute, input=self.input, projection="bf16",
                     activation=self.activation, limit_bits=None if self.limit is None else
                     0 if self.once else 0x41200000,
-                    policy="ling-prefill-v1" if self.prefill_capacity else "ling-fixed64-v1")
+                    policy="ling-prefill-v1" if self.prefill else "ling-fixed64-v1")
 
     def native_words(self):
         # EXL3 additive static query; world is an alias, not a kernel flag.
         # FP8 existing ABI7 info words include TP and ingress.
         if self.format == FORMATS[0]:
             return [1, 1, 1 if self.once else 2, 0 if self.once else 1,
-                    0 if self.once else 0x41200000, self.width, 1, self.capacity]
+                    0 if self.once else 0x41200000, self.width, int(not self.prefill), self.capacity]
         abi = 7 | 1 << 8 | (6 if self.once else 2) << 16 | 1 << 24
         return [abi, 4096, self.width, 512, 8, 1280, self.world, 7 if self.input == "wire" else 1,
                 0 if self.once else 0x41200000, 1, 64] + [0] * 7 + [0x3f800000, 0]
 
     def exl3_options(self):
-        if self.format != FORMATS[0] or self.prefill_capacity:
+        if self.format != FORMATS[0] or self.prefill:
             raise ValueError("not an EXL3 decode class")
         return dict(hidden=4096, intermediate=self.width, experts=512, topk=8, bits=(4, 5),
                     capacity=80, routing="packed", route_block=8, output_dtype="bf16",
@@ -136,7 +135,7 @@ WORKER_FLAGS = ("--format", "--role", "--world", "--width", "--activation-class"
 def worker_args(identity: LingDecodeIdentity, revision: str, tree: str):
     if not re.fullmatch(r"[0-9a-f]{40}", revision) or not re.fullmatch(r"[0-9a-f]{64}", tree):
         raise ValueError("Ling worker requires exact fork and tree identity")
-    if identity.prefill_capacity:
+    if identity.prefill:
         raise ValueError("prefill requires a separate producer")
     values = (identity.format, identity.role, str(identity.world), str(identity.width),
               identity.activation_class, revision, tree)
@@ -169,11 +168,11 @@ def candidate_root(path: Path):
 
 
 def candidate_worklist(output: Path, revision: str, tree: str, *,
-                       format=None, role=None, world=None, width=None, activation_class=None):
+                       format=None, role=None, world=None, width=None, activation_class=None, prefill=None):
     """One independent raw capture for each logical alias; planning has no writes."""
     root = candidate_root(output)
     filters = dict(format=format, role=role, world=world, width=width,
-                   activation_class=activation_class)
+                   activation_class=activation_class, prefill=prefill)
     identities = [i for i in worklist()
                   if all(value is None or getattr(i, field) == value for field, value in filters.items())]
     if not identities:
