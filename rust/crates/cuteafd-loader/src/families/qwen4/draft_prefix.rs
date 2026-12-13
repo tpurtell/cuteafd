@@ -433,9 +433,13 @@ impl WarmTargetIdentity {
         let view = checkpoint.view.as_ref().context("warm DFlash2 requires a validated target view")?;
         let (repo, publication, revision) = trusted_publication(trusted_hf_home, &checkpoint.snapshot)?;
         ensure!(view.snapshot() == checkpoint.snapshot, "warm DFlash2 target view belongs to another snapshot");
-        let meta = fs::symlink_metadata(&checkpoint.snapshot)?;
-        ensure!(meta.is_dir() && !meta.file_type().is_symlink(),
-            "warm DFlash2 target requires immutable revision directory");
+        // The snapshot's `../../blobs/<id>` links resolve under the lexical repo only when the
+        // repo, `snapshots` and revision directories are real directories, not redirections.
+        for dir in [repo, checkpoint.snapshot.parent().context("missing snapshots directory")?, checkpoint.snapshot.as_path()] {
+            let meta = fs::symlink_metadata(dir)?;
+            ensure!(meta.is_dir() && !meta.file_type().is_symlink(),
+                "warm DFlash2 target requires real cache directories, not a link at {}", dir.display());
+        }
         ensure!(super::Qwen4Config::from_config(&checkpoint.config)? == *cfg,
             "warm DFlash2 target descriptor differs from checkpoint config");
         ensure!(!checkpoint.weight_map.is_empty(), "warm DFlash2 target weight index is absent");
@@ -883,6 +887,17 @@ mod tests {
         fs::remove_file(&shard)?;
         fs::copy(&moved, &shard)?;
         assert!(mc_target_identity(&home, &snapshot, CoreView::K6Compact).is_err());
+        // A redirected `snapshots` directory is refused: its blob links would open another
+        // repo's blobs while the identity names this one's.
+        let repo = home.join("hub/models--org--Qwen4-35B-A3B-mcg-K4-MC");
+        let elsewhere = root.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere)?;
+        fs::rename(repo.join("snapshots"), elsewhere.join("snapshots"))?;
+        std::os::unix::fs::symlink(elsewhere.join("snapshots"), repo.join("snapshots"))?;
+        std::os::unix::fs::symlink(repo.join("blobs"), elsewhere.join("blobs"))?;
+        let redirected = repo.join("snapshots/a2e24cd3cd95bc9d732c015948a6495860947d7d");
+        let error = mc_target_identity(&home, &redirected, CoreView::Original).unwrap_err().to_string();
+        assert!(error.contains("real cache directories"), "{error}");
         Ok(())
     }
 
