@@ -52,7 +52,7 @@ impl LingBankStore {
         self.kit.bank(key)
     }
 
-    /// The bank's fixed m80 decode export; no capacity ladder.
+    /// The bank's m80 decode export.
     pub(crate) fn exl3(&self, key: LingBankKey) -> Result<&LingBank> {
         ensure!(key.format() == LingRoutedFormat::Exl3K45Mul1, LingBankError::Format(key));
         self.kit.bank(key)
@@ -173,7 +173,7 @@ pub(crate) fn verify_fp8_banks(required: &[LingBankKey], infos: &[&Fp8MoeInfo], 
     Ok(())
 }
 
-/// The bank an installed EXL3 decode export implements, from its manifest.
+/// The bank an installed EXL3 program implements, from its manifest.
 /// `world` comes from the installed layout: EXL3 manifests record width only.
 pub(crate) fn exl3_bank_key(manifest: &serde_json::Value, world: usize, capacity: usize) -> Result<LingBankKey> {
     let activation = manifest.get("activation").and_then(|value| value.as_str());
@@ -186,15 +186,18 @@ pub(crate) fn exl3_bank_key(manifest: &serde_json::Value, world: usize, capacity
     };
     let field = |name: &str| manifest.get(name).and_then(|value| value.as_u64()).map(|value| value as usize);
     let expected = class.expert_geometry();
+    let decode = capacity == cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY;
+    let prefill = capacity == cuteafd_loader::families::ling3::kit::SPARK_PREFILL_CAPACITY as usize;
     let geometry = (field("hidden"), field("experts"), field("top_k"), field("capacity"));
     ensure!(geometry == (Some(expected.hidden as usize), Some(expected.experts as usize),
             Some(expected.topk as usize), Some(capacity))
-        && manifest.get("decode_capacity").and_then(|value| value.as_bool()) == Some(true)
+        && manifest.get("decode_capacity").and_then(|value| value.as_bool()) == Some(decode)
+        && (decode || (prefill && manifest["warp_specialized"] == true && field("route_block") == Some(64)))
         && matches!(manifest.get("input_format").and_then(|value| value.as_str()), None | Some("bf16"))
         && manifest.get("output_dtype").and_then(|value| value.as_str()) == Some("bf16")
         && manifest.get("row_addresses").and_then(|value| value.as_bool()) != Some(true),
         LingBankError::Geometry { format: LingRoutedFormat::Exl3K45Mul1,
-            detail: format!("{geometry:?} (fixed m{capacity} BF16 decode export required)") });
+            detail: format!("{geometry:?} (m{capacity} BF16 export required)") });
     let width = field("intermediate").context("Ling EXL3 export lacks its width")?;
     LingBankKey::from_parts(LingRoutedRole::Spark, LingRoutedFormat::Exl3K45Mul1, world, width, class)
 }
@@ -302,6 +305,15 @@ pub(crate) mod tests {
             manifest[key] = value;
             assert!(exl3_bank_key(&manifest, 6, 80).is_err(), "{key}");
         }
+        let mut prefill = export_manifest(Post10, 256);
+        prefill["capacity"] = 2752.into();
+        prefill["decode_capacity"] = false.into();
+        prefill["route_block"] = 64.into();
+        prefill["warp_specialized"] = true.into();
+        assert_eq!(exl3_bank_key(&prefill, 6, 2752).unwrap().class(), Post10);
+        assert!(exl3_bank_key(&prefill, 6, 80).is_err());
+        prefill["decode_capacity"] = true.into();
+        assert!(exl3_bank_key(&prefill, 6, 2752).is_err());
         let mut unlimited = export_manifest(Post10, 256);
         unlimited["swiglu_limit"] = serde_json::Value::Null;
         assert!(exl3_bank_key(&unlimited, 6, 80).is_err());

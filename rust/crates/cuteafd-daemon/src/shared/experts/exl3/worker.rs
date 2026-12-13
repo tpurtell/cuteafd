@@ -203,14 +203,17 @@ pub(crate) enum Exl3BankError {
     Slice { layer: usize, detail: String },
 }
 
-/// Rows of every Ling class bank: one fixed decode export, no capacity ladder.
+/// The decode program every Ling class bank must provide.
 const BANK_CAPACITY: usize = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY;
 
-/// One Ling rank's opened class banks, the manifest sizing their shared arena,
+/// Each rank-local bank owns immutable handles for each authenticated capacity.
+pub(crate) type BankModules<'a> = Vec<std::collections::BTreeMap<u32, Rc<Exl3Modules<'a>>>>;
+
+/// One Ling rank's opened class banks, the manifests sizing their shared arena,
 /// and the whole worker's device workspace bytes.
 pub(crate) struct BankPlan<'s> {
     exports: Vec<&'s cuteafd_loader::families::ling3::kit::LingBank>,
-    shared: serde_json::Value,
+    shared: Vec<serde_json::Value>,
     pub budget: usize,
 }
 
@@ -584,35 +587,39 @@ impl<'a> Exl3Worker<'a> {
 
     /// Load once at rank inventory, before any execution workspace is charged.
     pub(crate) fn warm_banks(library: &'a NativeLibrary, banks: &cuteafd_loader::plan::experts::LingRankBanks,
-        store: &crate::shared::experts::ling_banks::LingBankStore) -> Result<Vec<Rc<Exl3Modules<'a>>>> {
+        store: &crate::shared::experts::ling_banks::LingBankStore) -> Result<BankModules<'a>> {
+        use crate::shared::experts::ling_banks;
         banks.required().iter().map(|&key| {
-            // SAFETY: the store authenticated this bank on the current owner device.
-            unsafe { Exl3Modules::load_sealed(library, store.exl3(key)?, Self::BANK_INPUT) }.map(Rc::new)
+            store.kit().programs(key)?.iter().map(|(&capacity, export)| {
+                let manifest = ling_banks::exl3_manifest(export)?;
+                ensure!(ling_banks::exl3_bank_key(&manifest, key.world(), capacity as usize)? == key,
+                    "Ling EXL3 m{capacity} manifest does not implement {key:?}");
+                // SAFETY: the store authenticated this program on the current owner device.
+                let module = unsafe { Exl3Modules::load_sealed(library, export, Self::BANK_INPUT)? };
+                Ok((capacity, Rc::new(module)))
+            }).collect()
         }).collect()
     }
 
-    /// Ling class banks over one rank arena: one fixed m80 BF16 decode export
-    /// per required bank (no capacity ladder, no ladder reduction plan), each
-    /// binding only its own layers, all sharing this worker's stream, inputs
-    /// and one workspace holding the union of the banks' named buffers.
-    /// `modules` are the warmed bank modules in `banks.required()` order. The
-    /// owner admits `rows` live rows; its arena always holds the whole export.
+    /// The current scheduler admits only m80. Wider programs in the rank
+    /// inventory do not allocate execution state on a decode-only owner.
     pub(crate) fn with_banks(library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>,
         banks: &cuteafd_loader::plan::experts::LingRankBanks, store: &crate::shared::experts::ling_banks::LingBankStore,
-        rows: usize, available_bytes: usize, modules: &[Rc<Exl3Modules<'a>>]) -> Result<Self> {
+        rows: usize, available_bytes: usize, modules: &BankModules<'a>) -> Result<Self> {
         const CAPACITY: usize = BANK_CAPACITY;
         ensure!((1..=CAPACITY).contains(&rows), Exl3BankError::Rows { rows, capacity: CAPACITY });
         let layer_ids = Self::resident_layers_for(weights.iter().map(|weight| &weight.layout), true)?;
         let groups = Self::bank_groups(banks, &weights, &layer_ids)?;
         let world = weights[0].layout.world;
-        let BankPlan { exports, shared, budget } = Self::plan_banks(banks, store, world)?;
+        let BankPlan { exports, shared, budget } = Self::plan_banks(banks, store, world, CAPACITY as u32)?;
         let selection = Exl3Banks::new(CAPACITY, layer_ids.len(), &groups)?;
         let (epilogue, input_format) = (Self::BANK_EPILOGUE, Self::BANK_INPUT);
         ensure!(budget <= available_bytes, "Ling EXL3 worker workspace exceeds device budget");
-        let arena = Exl3Workspace::with_manifests(library, std::slice::from_ref(&shared), epilogue)?;
+        let arena = Exl3Workspace::with_manifests(library, &shared, epilogue)?;
         ensure!(modules.len() == exports.len(), "Ling EXL3 warmed bank count mismatch");
         let mut executions = Vec::with_capacity(exports.len());
         for (((export, key), members), module) in exports.iter().zip(banks.required()).zip(groups).zip(modules) {
+            let module = module.get(&export.capacity()).context("missing warmed Ling program")?;
             ensure!(module.sealed_export() == Some(export.directory()),
                 "warmed Ling EXL3 module for {key:?} was not loaded from its authenticated bank");
             // SAFETY: this worker serializes every bank execution sharing the arena.
@@ -634,24 +641,36 @@ impl<'a> Exl3Worker<'a> {
     /// Check `banks` against their opened exports and size one worker over them,
     /// before any device allocation. Startup admission and [`Self::with_banks`] share it.
     pub(crate) fn plan_banks<'s>(banks: &cuteafd_loader::plan::experts::LingRankBanks,
-        store: &'s crate::shared::experts::ling_banks::LingBankStore, world: usize) -> Result<BankPlan<'s>> {
+        store: &'s crate::shared::experts::ling_banks::LingBankStore, world: usize, compiled: u32) -> Result<BankPlan<'s>> {
         use crate::shared::experts::ling_banks;
-        let exports = banks.required().iter().map(|&key| store.exl3(key)).collect::<Result<Vec<_>>>()?;
-        // Staging and replies are sized by the process geometry: every bank must share its shape.
+        use cuteafd_loader::families::ling3::kit::SPARK_PREFILL_CAPACITY;
+        let decode = BANK_CAPACITY as u32;
+        ensure!(compiled == decode || compiled == SPARK_PREFILL_CAPACITY, "unsupported Ling capacity m{compiled}");
+        let mut exports = Vec::new();
+        let mut manifests = Vec::new();
+        let mut shared = Vec::new();
         let process = cuteafd_core::expert_geometry();
-        for export in &exports {
-            let bank = export.geometry();
-            ensure!((bank.hidden, bank.experts, bank.topk) == (process.hidden, process.experts, process.topk),
-                "Ling EXL3 bank {:?} geometry {bank:?} differs from the process expert geometry {process:?}",
-                export.key());
+        // Capacity-major order keeps every group in the resident bank table's
+        // order. Merge widths first; aliases may differ between capacities.
+        for capacity in [decode, SPARK_PREFILL_CAPACITY].into_iter().filter(|&rows| rows <= compiled) {
+            let mut bound = Vec::new();
+            let start = manifests.len();
+            for &key in banks.required() {
+                let export = store.kit().programs(key)?.get(&capacity)
+                    .with_context(|| format!("missing Ling EXL3 m{capacity} for {key:?}"))?;
+                let bank = export.geometry();
+                ensure!((bank.hidden, bank.experts, bank.topk) == (process.hidden, process.experts, process.topk),
+                    "Ling EXL3 bank {key:?} geometry {bank:?} differs from the process expert geometry {process:?}");
+                let manifest = ling_banks::exl3_manifest(export)?;
+                bound.push(ling_banks::exl3_bank_key(&manifest, world, capacity as usize)?);
+                exports.push(export);
+                manifests.push(manifest);
+            }
+            banks.verify_bound(&bound)?;
+            shared.push(Self::bank_workspace(&manifests[start..])?);
         }
-        let manifests = exports.iter().map(|export| ling_banks::exl3_manifest(export)).collect::<Result<Vec<_>>>()?;
-        let bound = manifests.iter().map(|manifest| ling_banks::exl3_bank_key(manifest, world, BANK_CAPACITY))
-            .collect::<Result<Vec<_>>>()?;
-        banks.verify_bound(&bound)?;
-        let shared = Self::bank_workspace(&manifests)?;
         let budget = Exl3Workspace::plan_banks(&shared, &manifests, Self::BANK_INPUT, Self::BANK_EPILOGUE)?
-            .checked_add(BANK_CAPACITY * (Self::wire_row_bytes(Self::BANK_INPUT) + Self::topk() * 8))
+            .checked_add(compiled as usize * (Self::wire_row_bytes(Self::BANK_INPUT) + Self::topk() * 8))
             .context("Ling EXL3 worker workspace overflow")?;
         Ok(BankPlan { exports, shared, budget })
     }
