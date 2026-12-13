@@ -44,3 +44,28 @@ peerswarm_ephemeral_memory_cap() {
   local repo_root="$1" requested="${2:-}" meminfo="${3:-/proc/meminfo}"
   python3 "$repo_root/scripts/lib/peerswarm-ephemeral-memory.py" "$requested" "$meminfo"
 }
+
+# Called once immediately before a managed docker run. Each attempt has a
+# unique cidfile. A crash before Docker writes it leaves the obligation open.
+peerswarm_ephemeral_admit() {
+  local cap="$1" requested="${2:-}" reply attempt cid
+  local -a flags=()
+  PEERSWARM_ADMITTED_CAP="$cap"
+  PEERSWARM_RECEIPT_ARGS=()
+  [[ -n "${PEERSWARM_JOB_GEN:-}" ]] || return 0
+  if [[ -n "${PEERSWARM_EPHEMERAL_REMOTE:-}" ]]; then
+    [[ "$PEERSWARM_EPHEMERAL_REMOTE" == "${PEERSWARM_REMOTE_EXIT:?}.launches" ]] || return 2
+    attempt="$(mktemp -d -- "$PEERSWARM_EPHEMERAL_REMOTE/attempt.XXXXXXXX")" || return 2
+    cid="$attempt/cid"
+  elif [[ -n "${PEERSWARM_EPHEMERAL_CLI:-}" ]]; then
+    [[ -n "$requested" ]] || flags+=(--auto)
+    reply="$("$PEERSWARM_EPHEMERAL_CLI" --root "${PEERSWARM_ROOT:?}" resource ephemeral-admit --cap "$cap" "${flags[@]}")" || return 2
+    [[ "$reply" =~ ^([1-9][0-9]*)\ (/.*)$ && "$reply" != *$'\n'* ]] || return 2
+    PEERSWARM_ADMITTED_CAP="${BASH_REMATCH[1]}"
+    cid="${BASH_REMATCH[2]}"
+  else
+    # PR1 launchers have no pre-dispatch protocol or CPU grace exception.
+    return 0
+  fi
+  PEERSWARM_RECEIPT_ARGS=(--cidfile "$cid")
+}

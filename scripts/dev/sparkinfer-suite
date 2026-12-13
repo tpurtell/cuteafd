@@ -138,7 +138,9 @@ while IFS='=' read -r name value; do
 done < <(env)
 if [[ -n "${PEERSWARM_JOB_GEN:-}" ]]; then
   suite_memory_cap="$(peerswarm_ephemeral_memory_cap "$repo_root" "${CUTEAFD_DEV_MEMORY:-}")" || exit 2
-  args+=("${PEERSWARM_EPHEMERAL_ARGS[@]}" --memory "$suite_memory_cap" --memory-swap "$suite_memory_cap")
+  peerswarm_ephemeral_admit "$suite_memory_cap" "${CUTEAFD_DEV_MEMORY:-}" || exit 2
+  suite_memory_cap="$PEERSWARM_ADMITTED_CAP"
+  args+=("${PEERSWARM_RECEIPT_ARGS[@]}" "${PEERSWARM_EPHEMERAL_ARGS[@]}" --memory "$suite_memory_cap" --memory-swap "$suite_memory_cap")
 fi
 status=0
 docker run "${args[@]}" "$image" bash /out/state/runner.sh /out/state/files.txt "$workers" "$timeout_s" || status=$?

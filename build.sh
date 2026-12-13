@@ -711,7 +711,9 @@ mapfile -t export_cache_args < <(cuteafd_export_cache_docker_args "$COORDINATOR_
 # physical endpoint and is not enrolled by this caller's local job generation.
 if [[ -n "${PEERSWARM_JOB_GEN:-}" ]]; then
   managed_export_cap="$(peerswarm_ephemeral_memory_cap "$repo_root" "${CUTEAFD_EXPORT_MEMORY:-}")" || exit 2
-  release_export_memory_resolve "$managed_export_cap" "$native_build_jobs" "${CUTEAFD_EXPORT_JOBS:-}" || exit 2
+  peerswarm_ephemeral_admit "$managed_export_cap" "${CUTEAFD_EXPORT_MEMORY:-}" || exit 2
+  PEERSWARM_EPHEMERAL_ARGS+=("${PEERSWARM_RECEIPT_ARGS[@]}")
+  release_export_memory_resolve "$PEERSWARM_ADMITTED_CAP" "$native_build_jobs" "${CUTEAFD_EXPORT_JOBS:-}" || exit 2
 fi
 timeout --foreground "$export_timeout" docker run --rm --name "$coordinator_export_container" \
   "${PEERSWARM_EPHEMERAL_ARGS[@]}" \
