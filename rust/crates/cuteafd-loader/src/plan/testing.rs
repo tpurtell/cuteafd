@@ -2252,9 +2252,14 @@ fn write_mc_views(dir: &Path, config: &Value, tensors: &[Tensor],
         cfg["quantization_config"] = compact.clone();
         cfg["transformers_weights"] = json!(index_name);
         let mut quant = exl3_manifest(&compact, &projections);
-        if bits == 16 {
-            for (name, dtype, shape) in native_draft {
-                quant["retained_native_tensors"][name] = json!({"dtype":dtype, "shape":shape});
+        if bits == 16 && !native_draft.is_empty() {
+            // A retained-native manifest is exhaustive. Include every native header
+            // in the selected view, not just the two original MTP stacks.
+            let modules = projections.iter().map(|(stem, ..)| stem.as_str()).collect::<BTreeSet<_>>();
+            for (name, dtype, shape) in active() {
+                if !name.rsplit_once('.').is_some_and(|(stem, _)| modules.contains(stem)) {
+                    quant["retained_native_tensors"][name] = json!({"dtype":dtype, "shape":shape});
+                }
             }
         } else if !compact_draft.is_empty() {
             for (stem, _, k, n) in projections.iter().filter(|(stem, ..)| stem.starts_with("mtp.")) {
@@ -2722,7 +2727,7 @@ pub fn write_qwen4_moe_mc_snapshot(dir: &Path, codebook: &'static str, bits: usi
 /// MCQ #718: retain the two BF16 stacks in original and index one packed
 /// expert shard from both compact views at the target package's routed width.
 pub fn write_qwen4_moe_mc_snapshot_with_drafter(dir: &Path, codebook: &'static str, bits: usize) {
-    header_templates::snapshot(dir, &format!("qwen4-moe-mc-{codebook}-k{bits}-drafter-v1"), |dir| {
+    header_templates::snapshot(dir, &format!("qwen4-moe-mc-{codebook}-k{bits}-drafter-v2"), |dir| {
         write_qwen4_moe_mc_snapshot_uncached(dir, codebook, bits, true)
     });
 }

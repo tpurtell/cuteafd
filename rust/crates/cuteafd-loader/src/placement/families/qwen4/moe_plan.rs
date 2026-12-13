@@ -1244,7 +1244,9 @@ impl<'a> QwenMoe<'a> {
         model.selected_core_names(s, core)?;
         // Split core views live on the RTX coordinators. The trellis compact views also plan with
         // Spark ranks holding routed experts only (#614); fp8-compact stays RTX-only (#613).
-        ensure!(model.split_core().is_none() || (!s.mtp || model.compact_core().is_some()) && !s.live_core
+        ensure!(!s.mtp || model.publication() != Publication::Exl3 || model.compact_core().is_some(),
+            "Qwen4 MoE native MTP requires compact EXL3 experts; BF16 fused stacks require DFlash2 or off");
+        ensure!(model.split_core().is_none() || !s.live_core
             && (s.sparks == 0 || model.compact_core().is_some()),
             "Qwen4 MoE split core views (compact, fp8-compact) run on the RTX coordinators, \
              with exact-row decode graphs; fp8-compact has no Spark layout");

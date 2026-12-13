@@ -97,14 +97,9 @@ impl Exl3SparkRank {
     }
 
     fn mount_staging(&self, prefix: usize) -> (u64, u64) {
-        self.layers[prefix..]
-            .iter()
-            .fold((0u64, 0u64), |(pinned, scratch), layer| {
-                (
-                    pinned.max(layer.mount_pinned_bytes),
-                    scratch.max(layer.mount_read_scratch_bytes),
-                )
-            })
+        self.layers[prefix..].iter().fold((0u64, 0u64), |(pinned, scratch), layer| {
+            (pinned.max(layer.mount_pinned_bytes), scratch.max(layer.mount_read_scratch_bytes))
+        })
     }
 
     fn push_validation(&self, prefix: usize) -> Result<u64> {
@@ -196,21 +191,14 @@ impl Exl3Experts {
         rows: usize,
         fitq_prefill: crate::plan::fitq_prefill::Policy,
     ) -> Result<Self> {
-        let exl3 = catalog
-            .exl3()
-            .context("Qwen4 MoE MC routed experts need EXL3 headers")?;
+        let exl3 = catalog.exl3().context("Qwen4 MoE MC routed experts need EXL3 headers")?;
         let shape = catalog.routed_experts();
         ensure!(
-            shape
-                .geometry()?
-                .same_shape(&cuteafd_core::ExpertGeometry::QWEN4_MOE),
+            shape.geometry()?.same_shape(&cuteafd_core::ExpertGeometry::QWEN4_MOE),
             "Qwen4 MoE EXL3 experts must have the qwen4moe routed geometry"
         );
         ensure!(
-            (1..=2).contains(&gpus)
-                && layers > 0
-                && shape.first_layer == 0
-                && layers <= shape.layers,
+            (1..=2).contains(&gpus) && layers > 0 && shape.first_layer == 0 && layers <= shape.layers,
             "Qwen4 MoE EXL3 experts need 1 or 2 RTX ranks over the routed prefix"
         );
         let fitq_prefill = crate::placement::rtx_onboard::exl3_routed_prefill(
@@ -335,9 +323,8 @@ impl Exl3Experts {
             "Qwen4 MoE EXL3 Spark experts must have the qwen4moe routed geometry"
         );
         let package = self.package();
-        let recipe =
-            crate::plan::experts::spark_serving_recipe(&package, shape.intermediate, sparks)
-                .map_err(|refusal| anyhow::anyhow!("Qwen4 MoE MC Spark experts: {refusal}"))?;
+        let recipe = crate::plan::experts::spark_serving_recipe(&package, shape.intermediate, sparks)
+            .map_err(|refusal| anyhow::anyhow!("Qwen4 MoE MC Spark experts: {refusal}"))?;
         ensure!(
             recipe.stored_widths.len() == sparks
                 && recipe.rule == cuteafd_core::tp_units::UnitRule::Contiguous,
@@ -349,12 +336,13 @@ impl Exl3Experts {
             "Qwen4 MoE EXL3 Spark bound rows ({bound_rows}) differ from coordinator rows ({})",
             self.rows
         );
-        let spark_fitq_prefill =
-            if self.codebook == crate::Exl3Codebook::Fitq && requested_fitq_prefill.routed() {
-                crate::plan::fitq_prefill::Policy::Int8
-            } else {
-                crate::plan::fitq_prefill::Policy::Exact
-            };
+        let spark_fitq_prefill = if self.codebook == crate::Exl3Codebook::Fitq
+            && requested_fitq_prefill.routed()
+        {
+            crate::plan::fitq_prefill::Policy::Int8
+        } else {
+            crate::plan::fitq_prefill::Policy::Exact
+        };
         let backend = crate::plan::spark_executions::SparkBackend::Exl3(
             cuteafd_core::Exl3RowPolicy::for_geometry(geometry),
         );
@@ -582,10 +570,7 @@ impl Exl3Experts {
         if prefix >= self.layers {
             return Ok(());
         }
-        let load_life = Lifetime {
-            first: Phase::Load,
-            last: Phase::Load,
-        };
+        let load_life = Lifetime { first: Phase::Load, last: Phase::Load };
         for (rank, owner) in spark.ranks.iter().enumerate() {
             let location = spark_location(rank);
             let arena = owner.arena(rank, prefix)?;
@@ -700,21 +685,9 @@ impl Exl3Experts {
             // 5. Serving worker transport (`Lifetime::TARGET`, PostTargetKv..Growth).
             for (suffix, group, bytes) in [
                 ("rdma-rings", "EXL3 Spark RDMA rings", spark.io.mapped_rings),
-                (
-                    "host-exchange",
-                    "EXL3 Spark host exchange",
-                    spark.io.host_exchange,
-                ),
-                (
-                    "row-indices",
-                    "EXL3 Spark row indices",
-                    spark.io.row_indices,
-                ),
-                (
-                    "endpoint-staging",
-                    "EXL3 Spark endpoint staging",
-                    spark.io.endpoint_staging,
-                ),
+                ("host-exchange", "EXL3 Spark host exchange", spark.io.host_exchange),
+                ("row-indices", "EXL3 Spark row indices", spark.io.row_indices),
+                ("endpoint-staging", "EXL3 Spark endpoint staging", spark.io.endpoint_staging),
             ] {
                 push_alloc(
                     c,
@@ -901,10 +874,7 @@ impl Exl3Experts {
                 .allocations
                 .iter()
                 .filter(|a| {
-                    a.view.is_none()
-                        && a.id == id
-                        && a.location == location
-                        && a.lifetime == lifetime
+                    a.view.is_none() && a.id == id && a.location == location && a.lifetime == lifetime
                 })
                 .collect();
             ensure!(
@@ -914,10 +884,7 @@ impl Exl3Experts {
             );
             Ok(matches[0].bytes)
         };
-        let load_life = Lifetime {
-            first: Phase::Load,
-            last: Phase::Load,
-        };
+        let load_life = Lifetime { first: Phase::Load, last: Phase::Load };
         let mut admitted = Vec::with_capacity(spark.ranks.len());
         for (rank, owner) in spark.ranks.iter().enumerate() {
             let location = spark_location(rank);
@@ -1079,7 +1046,7 @@ impl Exl3Experts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::placement::planner::PhaseOrder;
+    use crate::placement::planner::{PhaseOrder, PrefillShape, Variable};
     use crate::plan::checkpoint::{CheckpointView, CoreView};
 
     #[test]
@@ -1112,11 +1079,14 @@ mod tests {
                 pool_page_multiple: 1,
                 maximum_pages: 16,
                 gpus,
-                variables: vec![],
+                variables: vec![
+                    Variable::Prefill(vec![PrefillShape { rows: 2048, waves: 1 }]),
+                    Variable::Lanes(vec![1]),
+                ],
                 requires: vec![],
                 components: both.coordinator_components(40, 16)?,
             };
-            let facts = contract.facts(&[], 8)?;
+            let facts = contract.facts(&[0, 0], 8)?;
             both.check_ledger(&facts, 40)?;
             assert!(target.check_ledger(&facts, 40).is_err());
             assert!(both.check_ledger(&facts, 39).is_err());
