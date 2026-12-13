@@ -139,6 +139,11 @@ else:
         # A plain recipe has no compact view: the whole drafter stays native, read by the head.
         plain = qwen4_moe.Adapter(adapter.source, tiny.prompts(), core_widths=())
         assert plain.units()[-1] == "head" and plain.preflight_units()[-1] == "head"
+        # The drafter needs a next token for every row: a one-token prompt is refused up front.
+        short = [*tiny.prompts(), torch.tensor([7])]
+        with pytest.raises(ValueError, match="two or more"):
+            qwen4_moe.Adapter(adapter.source, short)
+        assert qwen4_moe.Adapter(adapter.source, short, units=["embed", "layer-00"]).units() == ["embed", "layer-00"]
         assert all(plain.role(name) == "native" for name in mtp)
 
     def test_audit_assigns_every_tensor_and_refuses_what_the_vendor_modules_do_not_hold(snapshot, tmp_path):

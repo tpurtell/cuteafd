@@ -216,6 +216,15 @@ class Plan:
                     for suffix, (dtype, shape) in packed_specs(codebook, module, bits).items():
                         entries.append(Entry(kind, f"{module.name}.{suffix}", dtype, tuple(shape),
                                              _nbytes(dtype, shape), unit))
+        # A drafter's source tensors are kept whole in original: every one of them, once any drafter
+        # expert is planned or the pass is the whole checkpoint.
+        drafter = {name for name in adapter.inventory if adapter.role(name) == "drafter"}
+        if drafter and (adapter.complete or any(module.drafter for module in self.modules.values())):
+            if self.plain:
+                raise ValueError(f"a plain package keeps the drafter native: {sorted(drafter)[0]} is drafter")
+            missing = drafter - {entry.name for entry in entries if entry.kind == "original"}
+            if missing:
+                raise ValueError(f"the drafter's source tensors are not all kept in original: {sorted(missing)[:4]}")
         # Every native tensor the package shares across views: source tensors and extras.
         self.native = frozenset(native)
         stacks = {}

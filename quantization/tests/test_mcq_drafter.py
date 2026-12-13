@@ -306,6 +306,18 @@ def test_the_plan_packs_drafter_experts_in_the_compact_views_and_keeps_their_sta
     assert len(digests) == 1
 
 
+def test_the_plan_refuses_a_drafter_whose_source_stacks_are_not_all_kept(snapshot):
+    class Partial(Adapter):
+        def read_plan(self, unit):
+            plan = super().read_plan(unit)
+            if unit != "mtp":
+                return plan
+            core = tuple(extent for extent in plan[0].extents if extent.name != DRAFT + "experts.down")
+            return [sourcing.ReadUnit(plan[0].id, core, unit), *plan[1:]]
+    with pytest.raises(ValueError, match="not all kept in original.*mtp.layers.0.experts.down"):
+        writer.Plan(Partial(sourcing.SnapshotSource(snapshot), prompts()), tiny.Codebook("mul1"))
+
+
 def test_a_plain_package_keeps_the_drafter_native(snapshot):
     adapter = Adapter(sourcing.SnapshotSource(snapshot), prompts(), core_widths=())
     with pytest.raises(ValueError, match="plain package keeps the drafter native"):

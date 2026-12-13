@@ -416,6 +416,8 @@ class Adapter:
         self._units = list(self._all if units is None else units)
         if [unit for unit in self._all if unit in self._units] != self._units or self._units[:1] != ["embed"]:
             raise ValueError("units must start at the embedding and keep the causal order")
+        if DRAFTER in self._units and any(ids.numel() < 2 for ids in self.prompts):
+            raise ValueError("the MTP drafter pairs each position with the next token: every prompt needs two or more")
         self._shards = self._ple_shards()
         self._roles, self._owners = self._assign_roles()
 
