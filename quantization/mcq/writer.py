@@ -168,9 +168,9 @@ class Plan:
         stored, extras = adapter_stored(adapter), adapter_extras(adapter)
         for unit in adapter.units():
             # Tensors the package holds that the source does not (a conversion's scale) come first.
-            for name, tensor in extras(unit).items():
-                if self.plain:
-                    raise ValueError(f"a plain package keeps the source tensors byte for byte: {name} is an extra")
+            # #751 research: a plain pass holds its routed experts alone; assemble_experts.py puts them into a
+            # finished package, which has every other tensor.
+            for name, tensor in ({} if self.plain else extras(unit)).items():
                 if name in adapter.inventory or name in seen:
                     raise ValueError(f"an extra package tensor repeats a source tensor: {name}")
                 seen.add(name)
@@ -178,7 +178,8 @@ class Plan:
                 entries.append(Entry("shared", name, dtype, tuple(tensor.shape), _nbytes(dtype, tensor.shape), unit))
                 native.append(name)
             reads = adapter.read_plan(unit)
-            for extent in (extent for read in reads if read is reads[0] or read.native or read.keep_original
+            for extent in (extent for read in reads if not self.plain
+                           and (read is reads[0] or read.native or read.keep_original)
                            for extent in read.extents):
                 if extent.name in seen:
                     continue      # read again for its arithmetic; written once, by its first unit
@@ -219,7 +220,7 @@ class Plan:
                                              _nbytes(dtype, shape), unit))
         # A drafter's source tensors are kept whole in original: every one of them, once any drafter
         # expert is planned or the pass is the whole checkpoint.
-        drafter = {name for name in adapter.inventory if adapter.role(name) == "drafter"}
+        drafter = set() if self.plain else {name for name in adapter.inventory if adapter.role(name) == "drafter"}
         if drafter and (adapter.complete or any(module.drafter for module in self.modules.values())):
             if self.plain:
                 raise ValueError(f"a plain package keeps the drafter native: {sorted(drafter)[0]} is drafter")
@@ -396,6 +397,8 @@ class Writer:
     def original(self, unit, lease):
         """The native tensors of one lease (the unit's core lease or a native one), in plan order;
         the unit's extra tensors before its first lease."""
+        if self.plan.plain:
+            return
         if unit not in self._extras_done:
             self._extras_done.add(unit)
             for name, tensor in self._extras(unit).items():
