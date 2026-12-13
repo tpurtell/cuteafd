@@ -147,7 +147,7 @@ pub const FITQ_T2P5: usize = 25;
 /// #751 research builds: FITQ K2/K3 modules hold the experimental code of this value function
 /// (2 = Q2, 3 = Q3; marker 10vK) instead of SyAv t2/t3, and the k23-fitq package decodes it.
 /// Keep it equal to FITQ_VALUE_FUNCTION in export_b12x_exl3_aot.py.
-pub const FITQ_VALUE_FUNCTION: usize = 2;
+pub const FITQ_VALUE_FUNCTION: usize = 3;
 /// The routed-expert decoder tiers of a FITQ SyAv checkpoint whose routed widths include
 /// t2p5 (#631): t2p5 then t3, a uniform t2p5 checkpoint leaving t3 empty. One package
 /// (`exl3-<family>-k2p53-fitq`) decodes both; t2 beside t2p5 is refused.
