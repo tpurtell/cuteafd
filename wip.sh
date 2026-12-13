@@ -1991,6 +1991,11 @@ build_expert() (
   fi
   native_store_sync "$seed_host" "$seed_root" aarch64 expert publish
   native_store_nest "$seed_host" aarch64 "$seed_root" expert publish
+  # The slot stores each expert library once; tar, `cp -a` and `docker cp` carry
+  # the hard links on to the Sparks.
+  wip_pipe --timeout 330 -- ssh -T -o BatchMode=yes "$seed_host" docker exec -i "$spark_container" \
+    python3 /wip/source/scripts/lib/link_identical_files.py /wip/output/expert/exl3 /wip/output/expert/fp8 ||
+    release_die "Spark WIP library linking on $seed_host failed"
   # ssh joins argv into one remote shell string: quote values such as
   # CUTEAFD_WIP_EXLR8_FAMILIES=glm;glmf so the remote shell keeps them whole.
   local exlr8_remote=() qwen4_remote=()

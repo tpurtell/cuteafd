@@ -1002,6 +1002,9 @@ fi
 if [[ "$phase" == image ]]; then
 python3 scripts/build/select-dev-image.py labels --manifest "$dev_manifest" >"$dev_manifest.labels"
 mapfile -t release_dev_reuse_label_args <"$dev_manifest.labels"
+# Every rank of every cluster size names its own copy of the expert libraries.
+# One COPY keeps hard links, so the image stores each library once.
+python3 scripts/lib/link_identical_files.py .cuteafd-release-image/exl3 .cuteafd-release-image/fp8
 DOCKER_BUILDKIT=1 docker build \
   "${release_source_label_args[@]}" \
   "${release_dev_reuse_label_args[@]}" \
