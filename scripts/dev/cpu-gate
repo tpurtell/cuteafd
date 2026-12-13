@@ -230,6 +230,7 @@ import os
 import platform
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import shutil
 import signal
@@ -2216,30 +2217,68 @@ def _is_managed_compiler_cache_launcher(path_str):
     return norm.endswith('/compiler-cache.sh') or _is_managed_compiler_cache_compiler(norm)
 
 
+def _managed_shim_real_compiler(path_str):
+    """If path_str is an existing cpu-gate compiler-cache shim, return its resolved real compiler."""
+    if not _is_managed_compiler_cache_compiler(path_str):
+        return None
+    path = Path(path_str)
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
+            if line.startswith('exec '):
+                parts = shlex.split(line)
+                if len(parts) >= 3 and parts[1].endswith('/compiler-cache.sh') and os.path.isabs(parts[2]):
+                    return os.path.realpath(parts[2])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _same_real_compiler(cached, wrapped_real, path_env):
+    candidate = cached if os.path.isabs(cached) else shutil.which(cached, path=path_env)
+    if not candidate:
+        return False
+    try:
+        return os.path.realpath(candidate) == wrapped_real
+    except OSError:
+        return False
+
+
 def _cmake_cache_compiler_stale(values, env):
+    path_env = env.get('PATH')
     for language, var in (('C', 'CC'), ('CXX', 'CXX')):
         cached = values.get(f'CMAKE_{language}_COMPILER')
         if not cached or cached.endswith('-NOTFOUND'):
             continue
-        if not _is_managed_compiler_cache_compiler(cached):
-            continue
         current = env.get(var) or ''
-        if not current or not os.path.isabs(current) or not os.path.isfile(cached):
-            return True
-        if os.path.normpath(cached) != os.path.normpath(current):
-            return True
+        if _is_managed_compiler_cache_compiler(cached):
+            if not current or not os.path.isabs(current) or not os.path.isfile(cached):
+                return True
+            if os.path.normpath(cached) != os.path.normpath(current):
+                return True
+        elif _is_managed_compiler_cache_compiler(current):
+            # Plain-to-managed transition: cached plain compiler matches the real compiler our
+            # active shim wraps, so cmake-rs passing -DCMAKE_<LANG>_COMPILER=<shim> would reset
+            # CMakeCache.txt. Unrelated custom project compilers (e.g. clang/cross) are preserved.
+            wrapped_real = _managed_shim_real_compiler(current)
+            if wrapped_real and _same_real_compiler(cached, wrapped_real, path_env):
+                return True
     for language in ('C', 'CXX'):
         key = f'CMAKE_{language}_COMPILER_LAUNCHER'
-        cached = values.get(key)
-        if not cached or cached.endswith('-NOTFOUND'):
-            continue
-        if not _is_managed_compiler_cache_launcher(cached):
-            continue
+        cached = values.get(key) or ''
         current = env.get(key) or ''
-        if not current or not os.path.isabs(current) or not os.path.isfile(cached):
-            return True
-        if os.path.normpath(cached) != os.path.normpath(current):
-            return True
+        if cached and not cached.endswith('-NOTFOUND'):
+            if not _is_managed_compiler_cache_launcher(cached):
+                continue
+            if not current or not os.path.isabs(current) or not os.path.isfile(cached):
+                return True
+            if os.path.normpath(cached) != os.path.normpath(current):
+                return True
+        elif _is_managed_compiler_cache_launcher(current):
+            cached_compiler = values.get(f'CMAKE_{language}_COMPILER') or ''
+            if cached_compiler and not cached_compiler.endswith('-NOTFOUND') and _is_managed_compiler_cache_compiler(cached_compiler):
+                return True
     return False
 
 

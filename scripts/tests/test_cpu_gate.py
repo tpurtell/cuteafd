@@ -1441,16 +1441,24 @@ def test_purge_stale_cmake_caches_handles_managed_transitions_and_plain_mode(tmp
 
 def test_purge_stale_cmake_caches_preserves_custom_project_compilers_and_launchers(tmp_path):
     """Build-script/project-selected compilers and launchers outside cpu-gate management are never purged."""
+    import shlex
+
+    sys_cc = shutil.which('cc')
+    assert sys_cc
+    sys_cc_real = os.path.realpath(sys_cc)
     head = tmp_path / 'head'
     cc_managed = head / 'compiler-cache-wrappers' / 'bin' / 'aaaa1111bbbb2222' / 'cc'
     launcher_managed = head / 'compiler-cache-wrappers' / 'compiler-cache.sh'
     custom_clang = tmp_path / 'toolchains' / 'llvm' / 'bin' / 'clang'
     custom_cross = tmp_path / 'toolchains' / 'cross' / 'bin' / 'aarch64-linux-gnu-gcc'
     custom_launcher = tmp_path / 'tools' / 'ccache'
-    for path in (cc_managed, launcher_managed, custom_clang, custom_cross, custom_launcher):
+    for path in (launcher_managed, custom_clang, custom_cross, custom_launcher):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('#!/bin/sh\n')
         path.chmod(0o755)
+    cc_managed.parent.mkdir(parents=True, exist_ok=True)
+    cc_managed.write_text(f'#!/bin/sh\nexec {shlex.quote(str(launcher_managed))} {shlex.quote(sys_cc_real)} "$@"\n')
+    cc_managed.chmod(0o755)
 
     target = head / 'target-cpu-gate-kache'
     def seed(crate, text):
@@ -1465,13 +1473,81 @@ def test_purge_stale_cmake_caches_preserves_custom_project_compilers_and_launche
         'custom-cross-2',
         f'CMAKE_C_COMPILER:FILEPATH={custom_cross}\nCMAKE_C_COMPILER_LAUNCHER:STRING={custom_launcher}\n',
     )
+    custom_launcher_on_managed = seed(
+        'custom-launcher-3',
+        f'CMAKE_C_COMPILER:FILEPATH={cc_managed}\nCMAKE_C_COMPILER_LAUNCHER:STRING={custom_launcher}\n',
+    )
 
     kache_env = {'PATH': os.environ['PATH'], 'CC': str(cc_managed), 'CMAKE_C_COMPILER_LAUNCHER': str(launcher_managed)}
     assert gate.purge_stale_cmake_caches(target, kache_env) == []
-    assert gate.purge_stale_cmake_caches(target, {'PATH': os.environ['PATH']}) == []
+    for bld in (clang_bld, cross_bld, custom_launcher_on_managed):
+        assert (bld / 'CMakeCache.txt').is_file()
+        assert (bld / 'CMakeFiles' / 'stamp').read_text() == 'keep'
+
+    # In plain mode, custom project compilers/launchers still remain untouched (while managed cc is purged).
+    assert gate.purge_stale_cmake_caches(target, {'PATH': os.environ['PATH']}) == [str(custom_launcher_on_managed)]
     for bld in (clang_bld, cross_bld):
         assert (bld / 'CMakeCache.txt').is_file()
         assert (bld / 'CMakeFiles' / 'stamp').read_text() == 'keep'
+
+
+def test_purge_stale_cmake_caches_handles_plain_to_managed_transition(tmp_path):
+    """Plain-to-managed transitions purge caches whose plain compiler matches the active shim's real compiler."""
+    import shlex
+
+    sys_cc = shutil.which('cc')
+    assert sys_cc
+    sys_cc_real = os.path.realpath(sys_cc)
+    head = tmp_path / 'head'
+    launcher_managed = head / 'compiler-cache-wrappers' / 'compiler-cache.sh'
+    cc_managed = head / 'compiler-cache-wrappers' / 'bin' / 'aaaa1111bbbb2222' / 'cc'
+    cxx_managed = head / 'compiler-cache-wrappers' / 'bin' / 'aaaa1111bbbb2222' / 'c++'
+    custom_clang = tmp_path / 'toolchains' / 'llvm' / 'bin' / 'clang'
+    custom_ccache = tmp_path / 'tools' / 'ccache'
+    for path in (launcher_managed, custom_clang, custom_ccache):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('#!/bin/sh\n')
+        path.chmod(0o755)
+    cc_managed.parent.mkdir(parents=True, exist_ok=True)
+    cc_managed.write_text(f'#!/bin/sh\nexec {shlex.quote(str(launcher_managed))} {shlex.quote(sys_cc_real)} "$@"\n')
+    cc_managed.chmod(0o755)
+    cxx_managed.write_text(f'#!/bin/sh\nexec {shlex.quote(str(launcher_managed))} {shlex.quote(sys_cc_real)} "$@"\n')
+    cxx_managed.chmod(0o755)
+
+    target = head / 'target-cpu-gate-kache'
+    def seed(crate, text):
+        bld = target / 'debug' / 'build' / crate / 'out' / 'build'
+        (bld / 'CMakeFiles').mkdir(parents=True)
+        (bld / 'CMakeFiles' / 'stamp').write_text('x')
+        (bld / 'CMakeCache.txt').write_text(text)
+        return bld
+
+    plain_symlink_cc = seed('plain-symlink-cc', f'CMAKE_C_COMPILER:FILEPATH={sys_cc}\n')
+    plain_real_cc = seed('plain-real-cc', f'CMAKE_C_COMPILER:FILEPATH={sys_cc_real}\n')
+    managed_missing_launcher = seed('managed-no-launcher', f'CMAKE_C_COMPILER:FILEPATH={cc_managed}\n')
+    managed_c_only_ok = seed(
+        'managed-c-only-ok',
+        f'CMAKE_C_COMPILER:FILEPATH={cc_managed}\nCMAKE_C_COMPILER_LAUNCHER:STRING={launcher_managed}\n',
+    )
+    custom_clang_ccache = seed(
+        'custom-clang-ccache',
+        f'CMAKE_C_COMPILER:FILEPATH={custom_clang}\nCMAKE_C_COMPILER_LAUNCHER:STRING={custom_ccache}\n',
+    )
+
+    kache_env = {
+        'PATH': os.environ['PATH'],
+        'CC': str(cc_managed),
+        'CXX': str(cxx_managed),
+        'CMAKE_C_COMPILER_LAUNCHER': str(launcher_managed),
+        'CMAKE_CXX_COMPILER_LAUNCHER': str(launcher_managed),
+    }
+    purged = gate.purge_stale_cmake_caches(target, kache_env)
+    assert set(purged) == {str(plain_symlink_cc), str(plain_real_cc), str(managed_missing_launcher)}
+    for stale in (plain_symlink_cc, plain_real_cc, managed_missing_launcher):
+        assert not (stale / 'CMakeCache.txt').exists() and not (stale / 'CMakeFiles').exists()
+    # Steady-state C-only managed cache (even with CXX launcher in env) and custom clang+ccache are preserved.
+    for kept in (managed_c_only_ok, custom_clang_ccache):
+        assert (kept / 'CMakeCache.txt').is_file() and (kept / 'CMakeFiles').is_dir()
 
 
 def test_purge_stale_cmake_caches_skips_symlinks_at_every_level(tmp_path):
