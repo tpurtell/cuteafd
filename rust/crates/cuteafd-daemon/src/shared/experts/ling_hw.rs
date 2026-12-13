@@ -182,13 +182,16 @@ impl Baseline {
     /// is not device memory and is allowed for.
     pub(crate) fn teardown(&self, library: &NativeLibrary) -> Result<serde_json::Value> {
         library.cuda_device_synchronize()?;
+        // The library's reusable pinned window behind the test's own blocking
+        // `copy_h2d` (graph-mode poison) lives with the library, not an owner.
+        let staging = library.release_sync_h2d_staging()?;
         let ledger = Self::ledger(self.device);
         let free = library.cuda_allocatable_memory_info()?.0;
         let rss = rss()?;
         let host = if self.integrated { rss.saturating_sub(self.rss) } else { 0 };
         let live = self.live.get();
         let clean = ledger == self.ledger && live[0] > self.ledger[0] && free + host + (64 << 20) >= self.free;
-        let record = serde_json::json!({"clean": clean, "integrated": self.integrated,
+        let record = serde_json::json!({"clean": clean, "integrated": self.integrated, "sync_h2d_staging_released": staging,
             "ledger_device_pinned_before": self.ledger, "ledger_device_pinned_live": live,
             "ledger_device_pinned_after": ledger, "free_before": self.free, "free_after": free,
             "rss_before": self.rss, "rss_after": rss});
