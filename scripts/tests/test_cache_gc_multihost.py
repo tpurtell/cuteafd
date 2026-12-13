@@ -6989,6 +6989,22 @@ def test_nondumpable_sshd_handshake_settle_root_parent_and_spoof_fail_closed(tmp
             )
         assert sorted(p['pid'] for p in scan_spoof) == [40301, 40302], scan_spoof
         assert sorted(p['pid'] for p in tgt_spoof) == [40301, 40302], tgt_spoof
+
+        # 4. gpg-agent started by systemd or by gpg itself is allowed; any other command line under that name is not.
+        proc_gpg = tmp_path / 'proc_gpg_agent'
+        for pid, cmd in (
+            (40401, b'/usr/bin/gpg-agent\x00--supervised\x00'),
+            (40402, b'gpg-agent\x00--homedir\x00/home/tj/.gnupg\x00--use-standard-socket\x00--daemon\x00'),
+            (40403, b'/usr/bin/gpg-agent\x00--server\x00'),
+            (40404, b'/tmp/evil-cargo-build\x00--daemon\x00'),
+        ):
+            created.append(_make_fake_proc_entry(proc_gpg, pid, comm='gpg-agent', cmdline=cmd, unreadable=True))
+        with monkeypatch.context() as mp:
+            mp.setattr(agent.time, 'sleep', lambda _s: None)
+            _, _, scan_gpg = _REAL_SCAN_PROCESSES_DETAILED(cache_root, proc_root=proc_gpg)
+            _, tgt_gpg = _REAL_PROC_CHECK_TARGET(target_dir, cache_root=cache_root, proc_root=proc_gpg)
+        assert sorted(p['pid'] for p in scan_gpg) == [40403, 40404], scan_gpg
+        assert sorted(p['pid'] for p in tgt_gpg) == [40403, 40404], tgt_gpg
     finally:
         _restore_fake_proc_perms(created)
 

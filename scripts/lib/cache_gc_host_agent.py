@@ -1158,6 +1158,9 @@ def _known_non_dumpable_infra_proc(
             return True
         if len(nonempty) == 1 and nonempty[0].endswith(b'ssh-agent'):
             return True
+    if comm == 'gpg-agent' and nonempty and nonempty[0] in (b'/usr/bin/gpg-agent', b'gpg-agent'):
+        if b'--supervised' in nonempty or b'--daemon' in nonempty:
+            return True
     if nonempty:
         if nonempty[:2] in ([b'/usr/lib/systemd/systemd', b'--user'], [b'/lib/systemd/systemd', b'--user']):
             return True
