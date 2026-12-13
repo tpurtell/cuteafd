@@ -482,6 +482,14 @@ pub fn exl3_rank_io_bytes(rows: usize, fp8_ingress: bool) -> Result<usize> {
     rows.checked_mul(per_row).context("Ergo EXL3 owner I/O overflow")
 }
 
+/// Bytes per merged-wave row a prefill rank owner holds beyond its per-launch
+/// capacity: the member route tables, the restored-F32 FC2 plane every member's
+/// reply epilogue reads, and (wire ingress) the decoded BF16 row. The gather,
+/// rank output and wire landing stay at the per-launch capacity.
+pub const fn exl3_rank_wave_row_bytes(fp8_ingress: bool) -> usize {
+    (2 * TOPK + 1) * 4 + TOPK * HIDDEN * 4 + if fp8_ingress { HIDDEN * 2 } else { 0 }
+}
+
 #[derive(Clone, Copy)]
 enum OperandAccess {
     Read,

@@ -160,45 +160,62 @@ impl<'a> RouteStaging<'a> {
             capacity,
         })
     }
-    /// # Safety
-    /// The caller's shared pending-unit queue must own this slot exclusively
-    /// until the unit fence; this function neither waits nor makes allocations.
-    unsafe fn upload(
-        &mut self,
-        groups: &RouteGroups,
-        device: Buffer,
-        stream: *mut c_void,
-    ) -> Result<(Buffer, Buffer, Buffer)> {
+    /// Pack `groups` into this slot's pinned tables (ids, grouped slots, row
+    /// map). The caller's shared pending-unit queue owns the slot exclusively
+    /// until its unit fence, so no queued copy still reads these bytes.
+    pub(crate) fn pack(&mut self, groups: &RouteGroups) -> Result<()> {
         ensure!(groups.rows <= self.capacity, "Ergo route staging too small");
         let route_bytes = self.capacity * TOPK * 4;
         let route_live = groups.ids.len() * 4;
-        let dest = [
-            sub(device, 0, route_live)?,
-            sub(device, route_bytes, route_live)?,
-            sub(device, 2 * route_bytes, groups.rows * 4)?,
-        ];
-        {
-            let bytes = self.bytes.bytes_mut();
-            for (dst, value) in bytes[..route_live].chunks_exact_mut(4).zip(&groups.ids) {
-                dst.copy_from_slice(&value.to_le_bytes());
-            }
-            for (dst, value) in bytes[route_bytes..route_bytes + route_live]
-                .chunks_exact_mut(4)
-                .zip(&groups.slots)
-            {
-                dst.copy_from_slice(&value.to_le_bytes());
-            }
-            for (row, dst) in bytes[2 * route_bytes..2 * route_bytes + groups.rows * 4]
-                .chunks_exact_mut(4)
-                .enumerate()
-            {
-                dst.copy_from_slice(&(row as u32).to_le_bytes());
-            }
+        let bytes = self.bytes.bytes_mut();
+        for (dst, value) in bytes[..route_live].chunks_exact_mut(4).zip(&groups.ids) {
+            dst.copy_from_slice(&value.to_le_bytes());
         }
+        for (dst, value) in bytes[route_bytes..route_bytes + route_live]
+            .chunks_exact_mut(4)
+            .zip(&groups.slots)
+        {
+            dst.copy_from_slice(&value.to_le_bytes());
+        }
+        for (row, dst) in bytes[2 * route_bytes..2 * route_bytes + groups.rows * 4]
+            .chunks_exact_mut(4)
+            .enumerate()
+        {
+            dst.copy_from_slice(&(row as u32).to_le_bytes());
+        }
+        Ok(())
+    }
+
+    /// Queue the upload of the packed tables of `rows` rows into the rank's
+    /// device tables (planes of `plane_rows` rows) at wave row `first`.
+    ///
+    /// # Safety
+    /// The slot stays owned until its unit fence; device destinations are
+    /// reused on one stream. This function neither waits nor allocates.
+    unsafe fn upload(
+        &self,
+        rows: usize,
+        device: Buffer,
+        plane_rows: usize,
+        first: usize,
+        stream: *mut c_void,
+    ) -> Result<(Buffer, Buffer, Buffer)> {
+        ensure!(
+            rows <= self.capacity && first.checked_add(rows).is_some_and(|end| end <= plane_rows),
+            "Ergo route staging outside its member rows"
+        );
+        let route_bytes = self.capacity * TOPK * 4;
+        let plane = plane_rows * TOPK * 4;
+        let route_live = rows * TOPK * 4;
+        let dest = [
+            sub(device, first * TOPK * 4, route_live)?,
+            sub(device, plane + first * TOPK * 4, route_live)?,
+            sub(device, 2 * plane + first * 4, rows * 4)?,
+        ];
         let source = [
             host_sub(self.bytes.buffer, 0, route_live)?,
             host_sub(self.bytes.buffer, route_bytes, route_live)?,
-            host_sub(self.bytes.buffer, 2 * route_bytes, groups.rows * 4)?,
+            host_sub(self.bytes.buffer, 2 * route_bytes, rows * 4)?,
         ];
         // SAFETY: the worker retains the three disjoint pinned sources until
         // its unit fence; device destinations are reused on one stream.
@@ -206,7 +223,7 @@ impl<'a> RouteStaging<'a> {
             self.bytes.library.copy_host_buffers_h2d_batch_async(
                 &dest,
                 &source,
-                &[route_live, route_live, groups.rows * 4],
+                &[route_live, route_live, rows * 4],
                 stream,
             )?;
         }
@@ -290,6 +307,34 @@ fn bind_plane_geometry<T>(
     Ok(planes)
 }
 
+/// One expert's rank launches over a wave's members: each launch holds at
+/// most `capacity` rows, listed as `(member, group start, rows, gathered
+/// row)` parts in member order, then its total rows. A lone member whose
+/// group fits is exactly its singleton launch; a group above the capacity
+/// splits (the rank arithmetic is per row, independent of the row count).
+pub(crate) fn expert_chunks(groups: &[&RouteGroups], expert: usize, capacity: usize)
+    -> Vec<(Vec<(usize, usize, usize, usize)>, usize)> {
+    let mut chunks = Vec::new();
+    let (mut parts, mut filled) = (Vec::new(), 0);
+    for (member, groups) in groups.iter().enumerate() {
+        let group = groups.group(expert);
+        let mut start = group.start;
+        while start < group.end {
+            let take = (group.end - start).min(capacity - filled);
+            parts.push((member, start, take, filled));
+            (start, filled) = (start + take, filled + take);
+            if filled == capacity {
+                chunks.push((std::mem::take(&mut parts), filled));
+                filled = 0;
+            }
+        }
+    }
+    if filled > 0 {
+        chunks.push((parts, filled));
+    }
+    chunks
+}
+
 /// One immutable checkpoint-derived resident layer, with exact projection
 /// views. The borrow pins its weight arena through launch/graph retirement.
 pub(crate) struct PackedLayer<'w, 'a> {
@@ -350,9 +395,24 @@ pub(crate) struct ErgoRank<'a> {
     gathered: DeviceAllocation<'a>,
     restored: DeviceAllocation<'a>,
     fc2: DeviceAllocation<'a>,
+    /// Rows of one launch: the gather, rank and restored planes.
     capacity: usize,
+    /// Rows of the widest wave (at least `capacity`): the route tables, the
+    /// decoded input and the FC2 plane every member's reply reads.
+    wave_rows: usize,
     world: usize,
     cta_limit: usize,
+}
+
+/// One unit of a rank wave: its host-grouped routes and packed pinned tables,
+/// its own input rows (K32 wire or BF16) and reply payload, and its first wave
+/// row. Members occupy consecutive wave rows in staging order.
+pub(crate) struct RankMember<'s, 'a> {
+    pub(crate) groups: &'s RouteGroups,
+    pub(crate) staging: &'s RouteStaging<'a>,
+    pub(crate) input: Buffer,
+    pub(crate) output: Buffer,
+    pub(crate) first: usize,
 }
 
 impl<'a> ErgoRank<'a> {
@@ -391,14 +451,16 @@ impl<'a> ErgoRank<'a> {
         library: &'a NativeLibrary,
         world: usize,
         capacity: usize,
+        wave_rows: usize,
         ingress: SparkIngress,
         formats: &[PartialFormat],
         cta_limit: usize,
         budget: usize,
     ) -> Result<Self> {
         ensure!(
-            (1..=MAX_ROWS).contains(&capacity) && (1..=i32::MAX as usize).contains(&cta_limit),
-            "Ergo rank capacity/device limit invalid"
+            (1..=MAX_ROWS).contains(&capacity) && (1..=i32::MAX as usize).contains(&cta_limit)
+                && wave_rows >= capacity,
+            "Ergo rank capacity/wave rows/device limit invalid"
         );
         ensure!(
             !formats.is_empty(),
@@ -445,8 +507,9 @@ impl<'a> ErgoRank<'a> {
         let largest = *widths.last().context("Ergo rank widths empty")?;
         let extents = exl3_rank_scratch_extents(largest, capacity)?;
         let fp8 = ingress == SparkIngress::Fp8K32;
-        let bytes =
-            extents.iter().sum::<usize>() + cuteafd_ffi::ergo::exl3_rank_io_bytes(capacity, fp8)?;
+        let bytes = extents.iter().sum::<usize>()
+            + cuteafd_ffi::ergo::exl3_rank_io_bytes(capacity, fp8)?
+            + (wave_rows - capacity) * cuteafd_ffi::ergo::exl3_rank_wave_row_bytes(fp8);
         ensure!(
             bytes <= budget,
             "Ergo EXL3 rank scratch {bytes} exceeds admitted {budget}"
@@ -485,7 +548,7 @@ impl<'a> ErgoRank<'a> {
             .collect::<Result<Vec<_>>>()?;
         let route_tables = DeviceAllocation::new(
             library,
-            RouteStaging::bytes(capacity),
+            RouteStaging::bytes(wave_rows),
             Tag::workspace("experts/ergo-exl3-route-tables"),
         )?;
         let (wire, input, decoded) = if fp8 {
@@ -498,7 +561,7 @@ impl<'a> ErgoRank<'a> {
                 )?),
                 Some(DeviceAllocation::new(
                     library,
-                    capacity * HIDDEN * 2,
+                    wave_rows * HIDDEN * 2,
                     Tag::workspace("experts/ergo-exl3-decoded"),
                 )?),
             )
@@ -528,185 +591,299 @@ impl<'a> ErgoRank<'a> {
             )?,
             fc2: DeviceAllocation::new(
                 library,
-                capacity * TOPK * HIDDEN * 4,
+                wave_rows * TOPK * HIDDEN * 4,
                 Tag::workspace("experts/ergo-exl3-fc2"),
             )?,
             capacity,
+            wave_rows,
             world,
             cta_limit,
         })
     }
 
-    /// Submit the entire rank on the caller's shared owner stream.
+    /// The decoded BF16 plane of the widest wave (wire ingress only): merged
+    /// members decode into their own consecutive rows of it.
+    pub(crate) fn decoded_plane(&self) -> Option<Buffer> {
+        self.decoded.as_ref().map(|plane| plane.buffer)
+    }
+
+    /// Submit one wave of `members` on the caller's shared owner stream: each
+    /// member's input is decoded into its own wave rows and gathered by its
+    /// own region and slots; every expert's rank runs once over the members'
+    /// concatenated rows (in chunks of at most the per-launch capacity) and
+    /// scatters back into each member's own FC2 rows; then each member's
+    /// reply epilogue writes its own payload. The rank arithmetic is one fixed
+    /// M16 route at every row count, so a member's reply equals its singleton
+    /// launch byte for byte (a lone member is exactly the singleton launch).
     ///
     /// # Safety
-    /// The program, packed weights, slot-pinned staging and both input/output
-    /// views remain live until the unit fence. All scratch consumers are
-    /// ordered on this stream; no host wait or device allocation occurs here.
-    /// Host-known routes only (e.g. Spark wire requests or explicit device
-    /// qualification panels), not a captured local router.
+    /// The program, packed weights, every member's slot-pinned staging and
+    /// input/output views remain live until the members' unit fences. All
+    /// scratch consumers are ordered on this stream; no host wait or device
+    /// allocation occurs here. Host-known routes only (e.g. Spark wire
+    /// requests or explicit device qualification panels), not a captured
+    /// local router.
     pub(crate) unsafe fn enqueue(
         &self,
         layer: &PackedLayer<'_, 'a>,
-        groups: &RouteGroups,
-        staging: &mut RouteStaging<'a>,
-        input: Buffer,
-        output: Buffer,
+        members: &[RankMember<'_, 'a>],
         format: PartialFormat,
         stream: *mut c_void,
     ) -> Result<()> {
-        let rows = groups.rows();
         ensure!(
-            layer.weights.layout.world == self.world && rows <= self.capacity,
-            "Ergo rank layer/world/live extent mismatch"
-        );
-        ensure!(
-            input.device_id == self.route_tables.buffer.device_id
-                && output.device_id == input.device_id
-                && matches!(
-                    output.flags,
-                    0 | cuteafd_ffi::CUTEAFD_DEVICE_BUFFER_FLAG_MAPPED_HOST
-                )
-                && output.bytes >= rows * TOPK * format.row_bytes(),
-            "Ergo rank output/input device/extent contract violated"
+            layer.weights.layout.world == self.world && !members.is_empty(),
+            "Ergo rank layer/world mismatch or empty wave"
         );
         let partial = self
             .partials
             .iter()
             .find(|(f, _)| *f == format)
             .context("Ergo reply format not admitted")?;
-        let x = if let Some(wire) = &self.wire {
-            let bytes = rows * HIDDEN * 33 / 32;
+        let mut sources = Vec::with_capacity(members.len());
+        let mut next = 0;
+        for member in members {
+            let (rows, input, output) = (member.groups.rows(), member.input, member.output);
             ensure!(
-                input.bytes >= bytes,
-                "Ergo FP8 input shorter than request extent"
+                member.first == next && rows <= self.capacity
+                    && member.first.checked_add(rows).is_some_and(|end| end <= self.wave_rows),
+                "Ergo rank members must take consecutive wave rows within the admitted extent"
             );
-            let wire_input = self
-                .input
-                .as_ref()
-                .context("Ergo wire owner missing")?
-                .buffer;
-            let decoded = self
-                .decoded
-                .as_ref()
-                .context("Ergo decoded owner missing")?
-                .buffer;
-            // Prefer a direct native device input. A mapped request's flags
-            // or alignment can require a stream-ordered device copy.
-            let native = if input.flags == 0 && input.ptr as usize % 16 == 0 {
-                input
-            } else {
+            next += rows;
+            ensure!(
+                input.device_id == self.route_tables.buffer.device_id
+                    && output.device_id == input.device_id
+                    && matches!(
+                        output.flags,
+                        0 | cuteafd_ffi::CUTEAFD_DEVICE_BUFFER_FLAG_MAPPED_HOST
+                    )
+                    && output.bytes >= rows * TOPK * format.row_bytes(),
+                "Ergo rank output/input device/extent contract violated"
+            );
+            let x = if let Some(wire) = &self.wire {
+                let bytes = rows * HIDDEN * 33 / 32;
+                ensure!(
+                    input.bytes >= bytes,
+                    "Ergo FP8 input shorter than request extent"
+                );
+                let wire_input = self
+                    .input
+                    .as_ref()
+                    .context("Ergo wire owner missing")?
+                    .buffer;
+                let decoded = sub(
+                    self.decoded.as_ref().context("Ergo decoded owner missing")?.buffer,
+                    member.first * HIDDEN * 2,
+                    rows * HIDDEN * 2,
+                )?;
+                // Prefer a direct native device input. A mapped request's flags
+                // or alignment can require a stream-ordered device copy.
+                let native = if input.flags == 0 && input.ptr as usize % 16 == 0 {
+                    input
+                } else {
+                    unsafe {
+                        self.library
+                            .copy_d2d_async(wire_input, input, bytes, stream)?;
+                    }
+                    wire_input
+                };
                 unsafe {
-                    self.library
-                        .copy_d2d_async(wire_input, input, bytes, stream)?;
+                    wire.decode(native, decoded, rows, stream)?;
                 }
-                wire_input
+                decoded
+            } else {
+                input
             };
-            unsafe {
-                wire.decode(native, decoded, rows, stream)?;
-            }
-            decoded
-        } else {
-            input
-        };
-
-        let (ids, slots, row_map) =
-            unsafe { staging.upload(groups, self.route_tables.buffer, stream)? };
+            let (ids, slots, row_map) = unsafe {
+                member.staging.upload(rows, self.route_tables.buffer, self.wave_rows, member.first, stream)?
+            };
+            let fc2 = sub(self.fc2.buffer, member.first * TOPK * HIDDEN * 4, rows * TOPK * HIDDEN * 4)?;
+            sources.push((x, ids, slots, row_map, fc2));
+        }
         // Every slot is uniquely initialized through scatter; no masked
         // routing slots are legal in the canonical protocol.
+        let groups = members.iter().map(|member| member.groups).collect::<Vec<_>>();
         for (expert, p) in layer.planes.iter().enumerate() {
-            let group = groups.group(expert);
-            if group.is_empty() {
-                continue;
-            }
-            let n = group.len();
-            let slots = sub(slots, group.start * 4, n * 4)?;
             let kernel = self
                 .kernels
                 .iter()
                 .find(|k| k.width() == p.width)
                 .context("Ergo packed expert width not admitted")?;
+            for (parts, rows) in expert_chunks(&groups, expert, self.capacity) {
+                unsafe { self.launch_chunk(kernel, p, members, &sources, &parts, rows, stream)? };
+            }
+        }
+        // Restored F32 rank output: Exl3Partial's rotated=false program writes
+        // only the selected phase's unweighted wire records. No double rotation.
+        for (member, &(_, ids, _, row_map, fc2)) in members.iter().zip(&sources) {
+            let rows = member.groups.rows();
             unsafe {
-                self.gather.launch(
-                    &Exl3RouteBatch {
-                        rows: n,
+                partial.1.launch(
+                    &Exl3PartialBatch {
                         region_rows: rows,
-                        cta_limit: self.cta_limit,
-                        source: x,
-                        slots,
-                        output: self.gathered.buffer,
-                    },
-                    stream,
-                )?;
-                let s = |i: usize| self.scratch[i].buffer;
-                kernel.launch(
-                    &Exl3RankBatch {
-                        rows: n,
-                        cta_limit: self.cta_limit,
-                        x: self.gathered.buffer,
-                        up_trellis: p.up_trellis,
-                        up_suh: p.up_suh,
-                        up_svh: p.up_svh,
-                        down_trellis: p.down_trellis,
-                        down_suh: p.down_suh,
-                        down_svh: p.down_svh,
-                        up_rotated: s(0),
-                        down_rotated: s(1),
-                        rotation_table: s(2),
-                        up_scales: s(3),
-                        down_scales: s(4),
-                        partial: s(5),
-                        up_accum: s(6),
-                        activation: s(7),
-                        down_accum: s(8),
-                        output: self.restored.buffer,
-                    },
-                    stream,
-                )?;
-                self.scatter.launch(
-                    &Exl3RouteBatch {
-                        rows: n,
-                        region_rows: rows,
-                        cta_limit: self.cta_limit,
-                        source: self.restored.buffer,
-                        slots,
-                        output: self.fc2.buffer,
+                        rows,
+                        local_experts: EXPERTS,
+                        fc2,
+                        svh: layer.svh,
+                        ids,
+                        expert_map: layer.expert_map,
+                        row_map,
+                        out: member.output,
                     },
                     stream,
                 )?;
             }
         }
-        // Restored F32 rank output: Exl3Partial's rotated=false program writes
-        // only the selected phase's unweighted wire records. No double rotation.
+        Ok(())
+    }
+
+    /// One expert's rank over `rows` gathered rows: each `(member, group
+    /// start, rows, gathered row)` part gathers from its member's region and
+    /// scatters back into its member's FC2.
+    ///
+    /// # Safety
+    /// As [`Self::enqueue`].
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_chunk(
+        &self,
+        kernel: &Exl3Rank<'a>,
+        p: &ExpertPlanes,
+        members: &[RankMember<'_, 'a>],
+        sources: &[(Buffer, Buffer, Buffer, Buffer, Buffer)],
+        parts: &[(usize, usize, usize, usize)],
+        rows: usize,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        for &(member, start, n, at) in parts {
+            let (x, _, slots, _, _) = sources[member];
+            unsafe {
+                self.gather.launch(
+                    &Exl3RouteBatch {
+                        rows: n,
+                        region_rows: members[member].groups.rows(),
+                        cta_limit: self.cta_limit,
+                        source: x,
+                        slots: sub(slots, start * 4, n * 4)?,
+                        output: sub(self.gathered.buffer, at * HIDDEN * 2, n * HIDDEN * 2)?,
+                    },
+                    stream,
+                )?;
+            }
+        }
+        let s = |i: usize| self.scratch[i].buffer;
         unsafe {
-            partial.1.launch(
-                &Exl3PartialBatch {
-                    region_rows: rows,
+            kernel.launch(
+                &Exl3RankBatch {
                     rows,
-                    local_experts: EXPERTS,
-                    fc2: self.fc2.buffer,
-                    svh: layer.svh,
-                    ids,
-                    expert_map: layer.expert_map,
-                    row_map,
-                    out: output,
+                    cta_limit: self.cta_limit,
+                    x: self.gathered.buffer,
+                    up_trellis: p.up_trellis,
+                    up_suh: p.up_suh,
+                    up_svh: p.up_svh,
+                    down_trellis: p.down_trellis,
+                    down_suh: p.down_suh,
+                    down_svh: p.down_svh,
+                    up_rotated: s(0),
+                    down_rotated: s(1),
+                    rotation_table: s(2),
+                    up_scales: s(3),
+                    down_scales: s(4),
+                    partial: s(5),
+                    up_accum: s(6),
+                    activation: s(7),
+                    down_accum: s(8),
+                    output: self.restored.buffer,
                 },
                 stream,
-            )
+            )?;
         }
+        for &(member, start, n, at) in parts {
+            let (_, _, slots, _, fc2) = sources[member];
+            unsafe {
+                self.scatter.launch(
+                    &Exl3RouteBatch {
+                        rows: n,
+                        region_rows: members[member].groups.rows(),
+                        cta_limit: self.cta_limit,
+                        source: sub(self.restored.buffer, at * HIDDEN * 4, n * HIDDEN * 4)?,
+                        slots: sub(slots, start * 4, n * 4)?,
+                        output: fc2,
+                    },
+                    stream,
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
+/// One queued unit's pinned route tables and its host grouping (read again
+/// by a merged wave's per-expert launches).
+pub(crate) struct RouteSlot<'a> {
+    staging: RouteStaging<'a>,
+    groups: Option<RouteGroups>,
+}
+
+/// Ergo's per-slot host grouping as shared wave-staging routes: `pack`
+/// groups and packs each staged unit's routes into its own pinned slot. The
+/// rank launch uploads each member's grouped tables at its own wave rows, and
+/// route weights belong exclusively to CoordinatorCombine, so the shared
+/// id/weight planes carry nothing for Ergo.
+struct ErgoRoutes<'s, 'a> {
+    slots: &'s std::cell::RefCell<Vec<RouteSlot<'a>>>,
+}
+
+impl<'a> super::super::execution::waves::UnitRoutes<'a> for ErgoRoutes<'_, 'a> {
+    fn pack(&mut self, slot: usize, request: &cuteafd_transport::expert::BackboneRequest<'_>) -> Result<()> {
+        let groups = RouteGroups::from_request(request)?;
+        let mut slots = self.slots.borrow_mut();
+        let entry = slots.get_mut(slot).context("Ergo route staging slot")?;
+        entry.staging.pack(&groups)?;
+        entry.groups = Some(groups);
+        Ok(())
+    }
+    unsafe fn upload(&self, slot: usize, count: usize, _ids: Buffer, _weights: Buffer,
+        _stream: *mut c_void) -> Result<()> {
+        let slots = self.slots.borrow();
+        let groups = slots.get(slot).and_then(|entry| entry.groups.as_ref()).context("Ergo staged slot has no routes")?;
+        ensure!(groups.rows() * TOPK == count, "Ergo staged routes differ from the packed slot");
+        Ok(())
+    }
+}
+
+/// Queue one Ergo wave: every member's rows run through the shared rank
+/// launch, a lone member exactly as its singleton unit.
+fn launch_ergo_wave<'a>(rank: &ErgoRank<'a>, layers: &[PackedLayer<'_, 'a>],
+    slots: &std::cell::RefCell<Vec<RouteSlot<'a>>>, format: PartialFormat, stream: *mut c_void,
+    wave: &super::super::execution::waves::Wave<'_>) -> Result<()> {
+    let slots = slots.borrow();
+    let members = wave.member_rows().map(|(member, first, rows)| {
+        let entry = slots.get(member.slot).context("Ergo wave member slot")?;
+        let groups = entry.groups.as_ref().context("Ergo wave member has no packed routes")?;
+        ensure!(groups.rows() == rows && member.partial.is_some(),
+            "Ergo wave member rows or reply mode differ from its staged unit");
+        Ok(RankMember { groups, staging: &entry.staging, input: member.input, output: member.output, first })
+    }).collect::<Result<Vec<_>>>()?;
+    let layer = layers.get(wave.layer).context("Ergo wave layer is not resident")?;
+    // SAFETY: every member's staged slice, reply and pinned slot stay retained
+    // through the member fences the shared staging records after this launch.
+    unsafe { rank.enqueue(layer, &members, format, stream) }
+}
+
 /// Spark's EXL3 adapter reuses the worker service's pending-unit FIFO and
-/// phase owner. Units queue separately (no invented row-addressed merged
-/// export), retaining each request/send slot until its own shared fence.
+/// phase owner, retaining each request/send slot until its own shared fence.
+/// A prefill owner stages units in the shared wave staging (#664): a merged
+/// wave reads every expert's weights once for both members.
 pub(crate) struct SparkWorker<'w, 'a> {
     // Stream first: cancellation drains before any borrowed weight or staging
     // owner is released.
     stream: crate::shared::memory::LoadStream<'a>,
+    /// Merged-wave staging (prefill owner only); its copy stream drains with it.
+    waves: Option<super::super::execution::waves::WaveStaging<'a>>,
+    /// Staged wire rows of every buffered unit (owner of `waves`' plane).
+    staged_plane: Option<DeviceAllocation<'a>>,
     rank: ErgoRank<'a>,
     pending: super::super::execution::timing::PendingUnits<'a>,
-    staging: Vec<RouteStaging<'a>>,
+    slots: std::cell::RefCell<Vec<RouteSlot<'a>>>,
     layers: Vec<PackedLayer<'w, 'a>>,
     layer: usize,
     extent: cuteafd_core::OwnerExtent,
@@ -715,6 +892,9 @@ pub(crate) struct SparkWorker<'w, 'a> {
 }
 
 impl<'w, 'a> SparkWorker<'w, 'a> {
+    /// K32 wire bytes of one staged row.
+    const WIRE_ROW: usize = HIDDEN * 33 / 32;
+
     pub(crate) fn new(
         programs: &'a Programs<'a>,
         library: &'a NativeLibrary,
@@ -734,25 +914,31 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
         let prefill = matches!(extent.owner, cuteafd_core::ExecutionOwner::Prefill);
         let reply = crate::families::ergo::operators::Reply::spark(policy, prefill);
         let format = PartialFormat::from_reply_format(policy.phase_format(prefill).into())?;
+        // The planner's own merged-wave terms: staging is allocated at
+        // `prepare_waves`, the rank's wave planes here.
+        let waves = cuteafd_loader::placement::families::ergo::exl3_rank_waves(extent)?;
         let rank = ErgoRank::load(
             programs,
             library,
             world,
             extent.capacity as usize,
+            usize::try_from(waves.rows)?,
             SparkIngress::Fp8K32,
             &[format],
             library
                 .sm_count()?
                 .checked_mul(4)
                 .context("Ergo CTA limit overflow")?,
-            admitted,
+            admitted
+                .checked_sub(Self::staging_bytes(extent)?)
+                .context("Ergo EXL3 wave staging exceeds the admitted budget")?,
         )?;
         let layers = weights
             .iter()
             .map(PackedLayer::bind)
             .collect::<Result<Vec<_>>>()?;
-        let staging = (0..extent.buffered_units as usize)
-            .map(|_| RouteStaging::new(library, extent.staging_rows as usize))
+        let slots = (0..extent.buffered_units as usize)
+            .map(|_| Ok(RouteSlot { staging: RouteStaging::new(library, extent.staging_rows as usize)?, groups: None }))
             .collect::<Result<Vec<_>>>()?;
         let pending = super::super::execution::timing::PendingUnits::for_owner(
             library,
@@ -765,15 +951,25 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
         };
         Ok(Self {
             stream,
+            waves: None,
+            staged_plane: None,
             rank,
             pending,
-            staging,
+            slots: std::cell::RefCell::new(slots),
             layers,
             layer: 0,
             extent,
             reply,
             format,
         })
+    }
+
+    /// Device bytes of the shared wave staging (staged wire slices and the
+    /// address/route tables); zero for an owner that never merges.
+    fn staging_bytes(extent: cuteafd_core::OwnerExtent) -> Result<usize> {
+        let layout = cuteafd_core::spark_executions::wave_staging_layout(extent, u32::try_from(Self::WIRE_ROW)?,
+            TOPK as u32, cuteafd_core::spark_executions::MAX_MERGED_UNITS).context("Ergo EXL3 wave staging layout")?;
+        Ok(usize::try_from(layout.plane_bytes + layout.table_bytes)?)
     }
 
     pub(crate) fn defer(
@@ -790,6 +986,44 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
         );
         Ok(())
     }
+
+    /// Allocate a prefill owner's merged-wave staging (after `defer`). Members
+    /// decode into consecutive rows of the rank's decoded plane, and a merged
+    /// wave holds at most the rank's wave rows.
+    pub(crate) fn prepare_waves(&mut self, extent: cuteafd_core::OwnerExtent) -> Result<()> {
+        ensure!(extent == self.extent, "Ergo Spark wave extent differs from sealed extent");
+        let Some(staged) = extent.staged_rows() else { return Ok(()) };
+        let library = self.stream.library;
+        let plane = DeviceAllocation::new(library, staged as usize * Self::WIRE_ROW,
+            Tag::workspace("experts/workspace/staged_units"))?;
+        // Ergo has no recipe floor: any prefill unit may join a wave.
+        let mut waves = super::super::execution::waves::WaveStaging::new(library, extent, plane.buffer,
+            Self::WIRE_ROW, 1)?.context("Ergo prefill owner with staged rows has no wave layout")?;
+        let decoded = self.rank.decoded_plane().context("Ergo wire owner has no decoded plane")?;
+        waves.decode_into(Some(super::super::execution::waves::DecodedPlane { plane: decoded, row_bytes: HIDDEN * 2 }),
+            waves.rows().min(self.rank.wave_rows))?;
+        self.waves = Some(waves);
+        self.staged_plane = Some(plane);
+        Ok(())
+    }
+
+    pub(crate) fn has_staged(&self) -> bool {
+        self.waves.as_ref().is_some_and(super::super::execution::waves::WaveStaging::has_staged)
+    }
+
+    pub(crate) fn cancel_staged(&mut self, input_address: usize) -> Result<bool> {
+        let Some(waves) = &mut self.waves else { return Ok(false) };
+        waves.cancel(&mut self.pending, input_address)
+    }
+
+    /// Launch every staged unit (shared wave staging, `execution::waves`).
+    pub(crate) fn flush_staged(&mut self) -> Result<()> {
+        let Some(waves) = &mut self.waves else { return Ok(()) };
+        let (rank, layers, slots, format, stream) = (&self.rank, &self.layers, &self.slots, self.format, self.stream.raw);
+        waves.flush(&mut self.pending, &ErgoRoutes { slots }, stream,
+            &mut |wave| launch_ergo_wave(rank, layers, slots, format, stream, wave))
+    }
+
     pub(crate) fn bind_layer(&mut self, index: usize) -> Result<()> {
         ensure!(
             index < self.layers.len(),
@@ -809,8 +1043,13 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
         unsafe { self.stream.library.cuda_stream_query(self.stream.raw) }
     }
     pub(crate) fn synchronize(&self) -> Result<()> {
-        // SAFETY: the owned stream and scratch are live.
-        unsafe { self.stream.library.cuda_stream_synchronize(self.stream.raw) }
+        // SAFETY: the owned streams and scratch are live.
+        unsafe {
+            if let Some(waves) = &self.waves {
+                self.stream.library.cuda_stream_synchronize(waves.copy_stream())?;
+            }
+            self.stream.library.cuda_stream_synchronize(self.stream.raw)
+        }
     }
     /// All partial replies need a retained device-visible mapped response; no
     /// host-copy fallback (identical contract to shared EXL3 partial replies).
@@ -853,6 +1092,19 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
         }
         let output = sub(slot, prefix, bytes)?;
         let response = request.response_device(executor_id, output)?;
+        if self.waves.is_some() && input.ptr as usize % 16 == 0 && output.ptr as usize % 16 == 0 {
+            let arrival = super::super::execution::waves::Arrival { request, input, output, layer: self.layer,
+                executor_id };
+            let (rank, layers, slots, format, stream) = (&self.rank, &self.layers, &self.slots, self.format,
+                self.stream.raw);
+            let waves = self.waves.as_mut().context("Ergo wave staging")?;
+            if waves.stage(arrival, &mut self.pending, &mut ErgoRoutes { slots }, stream,
+                &mut |wave| launch_ergo_wave(rank, layers, slots, format, stream, wave))? {
+                return Ok(Some(response));
+            }
+        }
+        // A singleton queues behind any staged predecessor on this stream.
+        self.flush_staged()?;
         let groups = RouteGroups::from_request(request)?;
         let index = self.pending.next_slot()?;
         // SAFETY: the shared service retains input, response slot and pinned
@@ -862,15 +1114,12 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
             self.pending
                 .arrive(self.stream.raw)
                 .and_then(|()| {
-                    self.rank.enqueue(
-                        &self.layers[self.layer],
-                        &groups,
-                        &mut self.staging[index],
-                        input,
-                        output,
-                        self.format,
-                        self.stream.raw,
-                    )
+                    let mut slots = self.slots.borrow_mut();
+                    let entry = slots.get_mut(index).context("Ergo route staging slot")?;
+                    entry.staging.pack(&groups)?;
+                    entry.groups = None;
+                    let member = RankMember { groups: &groups, staging: &entry.staging, input, output, first: 0 };
+                    self.rank.enqueue(&self.layers[self.layer], &[member], self.format, self.stream.raw)
                 })
                 .and_then(|()| {
                     self.pending.record(
@@ -1006,6 +1255,58 @@ mod tests {
         assert!(widths(5).is_err());
         Ok(())
     }
+    #[test]
+    fn merged_wave_chunks_keep_member_order_and_split_only_above_capacity() -> Result<()> {
+        // Member A routes rows 0..3 to experts {0..8}, row 3 also to 9..; B
+        // sends every row to expert 0 (a hot expert above the capacity).
+        let a = RouteGroups::from_ids(&(0..4).flat_map(|row| (0..TOPK).map(move |k| (row + k) as i32)).collect::<Vec<_>>(), 4)?;
+        let b = RouteGroups::from_ids(&(0..6).flat_map(|_| (0..TOPK).map(|k| k as i32)).collect::<Vec<_>>(), 6)?;
+        // A lone member whose group fits is its singleton launch.
+        assert_eq!(expert_chunks(&[&a], 3, 4), vec![(vec![(0, a.group(3).start, 4, 0)], 4)]);
+        assert!(expert_chunks(&[&a], 200, 4).is_empty());
+        // Both members of expert 0: A's row then B's six, at capacity 4.
+        let chunks = expert_chunks(&[&a, &b], 0, 4);
+        let b0 = b.group(0).start;
+        assert_eq!(chunks, vec![
+            (vec![(0, a.group(0).start, 1, 0), (1, b0, 3, 1)], 4),
+            (vec![(1, b0 + 3, 3, 0)], 3),
+        ]);
+        // At a capacity covering the wave, one launch reads the expert once.
+        assert_eq!(expert_chunks(&[&a, &b], 0, 4096), vec![(vec![(0, a.group(0).start, 1, 0), (1, b0, 6, 1)], 7)]);
+        // Every member slot of every expert is covered exactly once.
+        for capacity in [1, 3, 4096] {
+            for expert in 0..EXPERTS {
+                let covered: usize = expert_chunks(&[&a, &b], expert, capacity).iter()
+                    .inspect(|(parts, rows)| assert!(*rows <= capacity && parts.iter().map(|p| p.2).sum::<usize>() == *rows))
+                    .map(|(_, rows)| rows).sum();
+                assert_eq!(covered, a.group(expert).len() + b.group(expert).len());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_wave_bytes_equal_the_planner_owner_terms() -> Result<()> {
+        use cuteafd_core::{ExecutionOwner, OwnerExtent};
+        let prefill = OwnerExtent { owner: ExecutionOwner::Prefill, capacity: 2752, compiled: 4096,
+            staging_rows: 2752, buffered_units: 3 };
+        let waves = cuteafd_loader::placement::families::ergo::exl3_rank_waves(prefill)?;
+        assert_eq!(waves.rows, 5504);
+        let planes = (5504 - 2752) * cuteafd_ffi::ergo::exl3_rank_wave_row_bytes(true);
+        assert_eq!(waves.device as usize, SparkWorker::staging_bytes(prefill)? + planes);
+        // Every buffered unit's wire slice plus the address/route tables of the widest wave.
+        assert_eq!(SparkWorker::staging_bytes(prefill)?, 3 * 2752 * 8448 + 5504 * (16 + TOPK * 8));
+        assert_eq!(waves.pinned_per_unit, 2752 * 16);
+        // Decode owners and single-unit prefill owners never merge.
+        for extent in [OwnerExtent { buffered_units: 1, ..prefill },
+            OwnerExtent { owner: ExecutionOwner::Decode(0), capacity: 64, compiled: 80, staging_rows: 64, buffered_units: 3 }] {
+            let none = cuteafd_loader::placement::families::ergo::exl3_rank_waves(extent)?;
+            assert_eq!((none.rows, none.device, none.pinned_per_unit), (u64::from(extent.capacity), 0, 0));
+            assert_eq!(SparkWorker::staging_bytes(extent)?, 0);
+        }
+        Ok(())
+    }
+
     #[test]
     fn grouping_covers_exact_slots_and_rejects_duplicates() -> Result<()> {
         // Exhaustive canonical route-slot geometry, not a numerical fixture.

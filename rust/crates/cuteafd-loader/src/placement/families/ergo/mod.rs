@@ -613,9 +613,10 @@ pub fn owner_bytes(
                 .try_fold(0usize, usize::checked_add)
                 .context("Ergo EXL3 rank scratch sum overflow")? as u64;
         // Includes the complete restored-F32 scatter plane, separate
-        // gather/result and wire reconstruction, plus packed slot tables.
+        // gather/result and wire reconstruction, plus packed slot tables;
+        // a merging prefill owner adds its wave rows and staging.
         let io_planes = cuteafd_ffi::ergo::exl3_rank_io_bytes(usize::try_from(capacity)?, true)? as u64;
-        (rank_scratch, io_planes)
+        (rank_scratch, io_planes + exl3_rank_waves(extent)?.device)
     } else {
         let widest = (geometry.intermediate as usize / 32).div_ceil(world) * 32;
         let scratch = cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(
@@ -629,7 +630,41 @@ pub fn owner_bytes(
         scratch,
         io: extra_io,
         pinned_staging: u64::from(extent.staging_rows)
-            * if exl3 { (2 * topk + 1) * 4 } else { topk * 4 },
+            * if exl3 { (2 * topk + 1) * 4 } else { topk * 4 }
+            + if exl3 { exl3_rank_waves(extent)?.pinned_per_unit } else { 0 },
+    })
+}
+
+/// A prefill rank owner's merged EXL3 waves (#664): the shared wave staging
+/// (every buffered unit's wire slice, the address and route tables, one
+/// row-address descriptor per queued unit) and the rank's planes at the widest
+/// merged wave beyond its per-launch capacity. Zero for owners that never merge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Exl3RankWaves {
+    /// Rows of the rank's FC2, decoded-input and route-table planes.
+    pub rows: u64,
+    pub device: u64,
+    pub pinned_per_unit: u64,
+}
+
+pub fn exl3_rank_waves(extent: cuteafd_core::OwnerExtent) -> Result<Exl3RankWaves> {
+    let geometry = cuteafd_core::ExpertGeometry::ERGO;
+    let wire = cuteafd_core::SparkIngress::Fp8K32.request_row_bytes(geometry.hidden as usize);
+    let layout = cuteafd_core::spark_executions::wave_staging_layout(extent, u32::try_from(wire)?,
+        geometry.topk, cuteafd_core::spark_executions::MAX_MERGED_UNITS)
+        .context("Ergo EXL3 wave staging layout")?;
+    let capacity = u64::from(extent.capacity);
+    if layout.rows == 0 {
+        return Ok(Exl3RankWaves { rows: capacity, ..Default::default() });
+    }
+    let rows = u64::from(layout.rows).max(capacity);
+    let planes = (rows - capacity)
+        .checked_mul(cuteafd_ffi::ergo::exl3_rank_wave_row_bytes(true) as u64)
+        .context("Ergo EXL3 wave planes overflow")?;
+    Ok(Exl3RankWaves {
+        rows,
+        device: layout.plane_bytes + layout.table_bytes + planes,
+        pinned_per_unit: layout.pinned_per_unit,
     })
 }
 
@@ -888,6 +923,29 @@ mod runtime_geometry_tests {
             compiled:2752,staging_rows:2752,buffered_units:1};
         assert_eq!(io.intake,owner_bytes(false,4,extent)?.io);
         assert_eq!(io.intake,2752*(8192*33/32+8*4+4));
+        Ok(())
+    }
+
+    /// A merging EXL3 rank prefill owner (#664) adds exactly its wave terms:
+    /// staged wire slices, address/route tables, FC2/decoded/route planes of
+    /// the widest wave beyond capacity, and one descriptor block per unit.
+    /// MXFP4, decode and single-unit owners are unchanged.
+    #[test]
+    fn merging_exl3_rank_prefill_owner_charges_its_wave_terms() -> Result<()> {
+        let prefill=cuteafd_core::OwnerExtent {owner:cuteafd_core::ExecutionOwner::Prefill,capacity:2752,
+            compiled:4096,staging_rows:2752,buffered_units:3};
+        let single=cuteafd_core::OwnerExtent {buffered_units:1,..prefill};
+        let (merging,alone)=(owner_bytes(true,6,prefill)?,owner_bytes(true,6,single)?);
+        let rows=2752*2;
+        let row=(2*8+1)*4+8*8192*4+8192*2;
+        assert_eq!(merging.scratch,alone.scratch);
+        assert_eq!(merging.io-alone.io,3*2752*8448+rows*(16+8*8)+(rows-2752)*row);
+        assert_eq!(merging.pinned_staging-alone.pinned_staging,2752*16);
+        assert_eq!(exl3_rank_waves(prefill)?.rows,rows);
+        assert_eq!(owner_bytes(false,6,prefill)?,owner_bytes(false,6,single)?);
+        let decode=cuteafd_core::OwnerExtent {owner:cuteafd_core::ExecutionOwner::Decode(0),capacity:64,
+            compiled:80,staging_rows:64,buffered_units:3};
+        assert_eq!(exl3_rank_waves(decode)?,Exl3RankWaves {rows:64,..Default::default()});
         Ok(())
     }
 
