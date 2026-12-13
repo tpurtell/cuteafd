@@ -22,7 +22,7 @@ use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::{
     families::ling3::{cache::{self, KdaLayout}, Ling3Config},
     placement::{self, families::ling3 as recipe, graph_reserve, planner as p, OnboardSetting, SparkWorkingSet},
-    plan::{families::ling3 as plan, Checkpoint, PlanInput},
+    plan::{families::ling3 as plan, PlanInput},
     OfficialV41Catalog,
 };
 use cuteafd_transport::{expert::{SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
@@ -148,9 +148,9 @@ fn geometry(cfg: &Ling3Config, catalog: &OfficialV41Catalog) -> Result<ExpertGeo
 }
 
 /// The one placement solve of a launch, and the executable placement it resolved.
-fn place(cfg: &Ling3Config, checkpoint: &Checkpoint, settings: &recipe::Settings, sparks: usize, budgets: Vec<p::Budget>)
+fn place(cfg: &Ling3Config, input: &PlanInput, settings: &recipe::Settings, sparks: usize, budgets: Vec<p::Budget>)
     -> Result<(p::ResolvedPlan, placement::Placement)> {
-    let facts = plan::header_inventory(cfg, checkpoint, false, 1, sparks)?;
+    let facts = plan::header_inventory(cfg, input, false, 1, sparks)?;
     let refused = |refusal: p::Refusal| anyhow::anyhow!("Ling placement refused: {refusal}");
     let solved = recipe::solve(cfg, &facts, settings, budgets).map_err(refused)?;
     let placed = recipe::execution(cfg, &facts, settings, &solved).map_err(refused)?;
@@ -234,7 +234,7 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
     let spark_bytes = cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(
         &peers.iter().map(ToString::to_string).collect::<Vec<_>>())?;
     ensure!(spark_bytes.len() == peers.len(), "Ling Spark budgets cover {} of {} ranks", spark_bytes.len(), peers.len());
-    let (solved, placed) = place(cfg, checkpoint, &settings, peers.len(),
+    let (solved, placed) = place(cfg, input, &settings, peers.len(),
         budgets(&inventory.gpus[0], &spark_bytes, host, prefix.host_cache_headroom_bytes))?;
     resolved.context = usize::try_from(solved.served_context())?;
     cuteafd_bench::context::ResolvedSettings::placement(&placed)
@@ -251,6 +251,7 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
     let quota = settings.host_prefix.map_or(0, |(quota, _)| quota);
     super::ready::publish_inputs(args, library.loaded_path(), &inventory, &solved, &resolved, &working, quota, reserve)?;
     let pending = SparkAdmission::plan_view(view, geometry, Some(catalog), &working, peers.len(), model, None)?
+        .with_execution_owners(recipe::spark_execution_owners(&solved, peers.len(), placed.onboard_layers)?)?
         .start(peers)?;
     let weights = load_while_admitting(Some(pending), || RankWeights::load(device, checkpoint, cfg, 0, 1))?;
 
@@ -458,8 +459,17 @@ mod tests {
         prefix.resolve_entries(resolved.concurrency);
         let host = (256 * GIB, 200 * GIB);
         let settings = settings(&args, &resolved, PrefixOwners::resolve(&cfg, &resolved, &prefix, host.0)?);
-        let (solved, placed) = place(&cfg, input.checkpoint(), &settings, 4,
+        let (solved, placed) = place(&cfg, &input, &settings, 4,
             budgets(&rtx6000(), &[115 * GIB; 4], host, prefix.host_cache_headroom_bytes))?;
+        let owners = recipe::spark_execution_owners(&solved, 4, 0)?;
+        for (assignment, owner) in admission.assignments_for_test().iter().zip(&owners) {
+            let id = format!("ling3.spark{}.experts.0", assignment.rank);
+            let charged = solved.facts.allocations.iter().find(|a| a.id == id).context("missing expert arena")?;
+            assert_eq!(charged.bytes, assignment.resident_bytes);
+            assert_eq!(*owner, cuteafd_loader::families::ling3::workspace::spark_k4_workspace(
+                &banks[assignment.rank as usize], &admission.selection_for_test().model().unwrap().executions)?);
+        }
+        admission.with_execution_owners(owners)?;
         eprintln!("pool {} tokens, served context {}", solved.pool_tokens, solved.served_context());
         assert_eq!(placed.onboard_layers, 0);
         assert_eq!(solved.served_context(), 262_144);

@@ -182,7 +182,40 @@ pub fn rtx_expert_bytes(cfg: &Ling3Config, rows: u64, width: u64) -> u64 {
     align(rows * cfg.topk as u64 * (2 * 2 * width + 4 * cfg.hidden as u64))
 }
 
-/// Spark execution owners for one rank (provisional until the L7c census):
+/// SM121 m80 K45 class-bank owner census. The coordinator has no worker DSOs.
+/// The worker independently sizes its authenticated manifests in Exl3Worker::plan_banks
+/// and SparkAdmission checks the retained device and pinned bytes separately.
+pub fn spark_k4_workspace(banks: &crate::plan::experts::LingRankBanks, executions: &cuteafd_core::SparkExecutions)
+    -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
+    use cuteafd_core::expert_geometry::LingFixed64;
+    const ROWS: u64 = LingFixed64::EXL3_CAPACITY as u64;
+    const HIDDEN: u64 = 4096;
+    const TOPK: u64 = 8;
+    const EXPERTS: u64 = 512;
+    let width = banks.required().iter().map(|bank| bank.width() as u64).max().context("empty Ling Spark rank")?;
+    let routes = ROWS * TOPK;
+    // Both rotations (FC2 aliases gate), FC1 gate/up, activated and BF16 output.
+    let planes = routes * (2 * HIDDEN + 3 * width) * 2 + ROWS * HIDDEN * 2;
+    // SparkInfer route_pack_capacity buckets m80 to 128 tokens and allows
+    // seven padding slots per expert. Only the route tables use this bucket.
+    const BLOCK: u64 = 8;
+    let slots = ROWS.next_power_of_two() * TOPK + EXPERTS * (BLOCK - 1);
+    let blocks = slots.div_ceil(BLOCK);
+    // Indices, block IDs, expert offsets and counts, plus the route count
+    // (minimum allocation 16). FC1 and FC2 have separate 3 MiB scratch.
+    let routing = (slots + blocks + 2 * EXPERTS + 1) * 4 + 16;
+    let shared = planes + routing + 2 * (3 << 20);
+    // Private zeroed workspace and trellis LUT for every retained bank.
+    let private = banks.required().len() as u64 * (776 + 4096);
+    let inputs = ROWS * (HIDDEN * 2 + TOPK * 8);
+    executions.workspace_bytes(|extent| {
+        ensure!(u64::from(extent.compiled) == ROWS, "Ling class banks require the m80 export");
+        Ok::<_, anyhow::Error>(cuteafd_core::OwnerBytes { scratch: shared + private, io: inputs,
+            pinned_staging: u64::from(extent.staging_rows) * TOPK * 8 })
+    })?.context("Ling Spark execution workspace overflow")
+}
+
+/// Sizing-only forecast outside the fixed m80 K4 execution contract:
 /// every admitted prefill wave plus one decode lane of routed rows, each with
 /// the rank's widest slice of gate|up (BF16) and an F32 partial reply.
 pub fn spark_execution_bytes(cfg: &Ling3Config, unit_rows: u64, waves: u64, decode_rows: u64, width: u64) -> u64 {
@@ -214,6 +247,29 @@ mod tests {
     fn step(cfg: &Ling3Config, ranks: usize, mla: bool, drafter: bool) -> RankStep<'_> {
         RankStep { cfg, kda: KdaLayout::new(cfg, ranks, KdaState::F32).unwrap(), ranks: ranks as u64, mla,
             context: 262_144, drafter }
+    }
+
+    #[test]
+    fn spark_workspace_matches_the_m80_bank_census() -> Result<()> {
+        use crate::families::ling3::routed::{LingRoutedFormat, LingRoutedRole};
+        use crate::plan::experts::{ling_bank_recipe, LingHome};
+        let cfg = cfg();
+        let layers = cfg.routed_layers();
+        // Device totals from the linked TP2/TP4 SM121 manifests, one decode
+        // and one prefill owner. Only pinned route staging scales with waves.
+        for (world, device_bytes) in [(2, 41_170_504), (4, 39_223_912)] {
+            let recipe = ling_bank_recipe(&cfg, LingRoutedFormat::Exl3K45Mul1, LingHome::default(),
+                LingHome { world, layers: &layers })?;
+            for waves in [1, 3] {
+                let executions = crate::plan::families::ling3::spark_executions(16, 64, waves)?;
+                for banks in recipe.ranks(LingRoutedRole::Spark) {
+                    let owner = spark_k4_workspace(banks, &executions)?;
+                    assert_eq!(owner.device_bytes, device_bytes);
+                    assert_eq!(owner.pinned_bytes, (16 + waves * 64) * 8 * 8);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

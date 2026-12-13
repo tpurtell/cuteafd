@@ -149,7 +149,7 @@ impl V41Exl3Residency {
             && self.world == slice.world && self.rank == slice.rank
             && self.intermediate_start == slice.first && self.intermediate == slice.width
             && self.unit_map.is_none() && self.codebook == crate::Exl3Codebook::Mul1
-            && self.tiers == [4, 5], "Ling EXL3 resident slice does not match owner");
+            && self.tiers == [4] && self.projection_counts == [[self.experts; 3]], "Ling EXL3 resident slice does not match owner");
         Ok(())
     }
 
@@ -643,7 +643,12 @@ impl V41Exl3Manifest {
         // (actual K4 payload stored once, zero K5 weights, no `gate_suh`).
         let is_ergo = shape.geometry()?.family() == Some("ergo");
         let ergo_unit_major = is_ergo && !ergo_spark_grouped;
-        let tiers = if is_ergo {
+        let ling_slice = self.ling_slice(layer, world, rank)?;
+        let tiers = if ling_slice.is_some() {
+            // Ling binds K4-only class banks. The K45 export accepts a zero
+            // K5 extent, so its descriptor and rotation stride is just E.
+            vec![4]
+        } else if is_ergo {
             ensure!(self.codebook == crate::Exl3Codebook::Mul1
                 && projections.iter().flatten().all(|projection| projection.bits == 4),
                 "Ergo EXL3 residency requires all expert projections K4 MUL1");
@@ -659,7 +664,6 @@ impl V41Exl3Manifest {
             ensure!(!ergo_spark_grouped, "Ergo Spark grouped residency is valid for Ergo geometry only");
             self.decoder_tiers.clone()
         };
-        let ling_slice = self.ling_slice(layer, world, rank)?;
         let partition = if let Some(slice) = ling_slice { slice.range() }
             else { projections[0][0].intermediate_partition(world, rank)? };
         let width = partition.end - partition.start;

@@ -637,6 +637,14 @@ impl Manifest {
         ensure!(legacy || compact, "EXL3 descriptor/version mismatch");
         Ok(())
     }
+    fn tier_binding(&self, layout: &cuteafd_loader::V41Exl3Residency, tier: usize)
+        -> Result<(usize, usize, [usize; 3])> {
+        if layout.ling_slice.is_some() && tier == 1 {
+            return Ok((0, 0, [0; 3]));
+        }
+        Ok((tier, self.experts, *layout.projection_counts.get(tier).context("missing EXL3 projection counts")?))
+    }
+
     fn validate_residency(&self, layout: &cuteafd_loader::V41Exl3Residency,
         geometry: cuteafd_core::ExpertGeometry) -> Result<()> {
         ensure!(!layout.ergo_unit_major, "Ergo exact unit-major weights require the Ergo rank program, not the legacy EXL3 executor");
@@ -692,13 +700,20 @@ impl Manifest {
             "EXL3 compact storage/native contract mismatch");
         let descriptor = layout.buffers.iter().find(|buffer| buffer.name == "descriptor_map")
             .context("EXL3 residency lacks descriptor map")?;
-        let bytes = rows.checked_mul(self.experts).and_then(|n| n.checked_mul(self.bits.len()))
+        if layout.ling_slice.is_some() {
+            ensure!(self.bits == [4, 5] && codebook == cuteafd_loader::Exl3Codebook::Mul1
+                && layout.tiers == [4] && layout.projection_counts == [[layout.experts; 3]],
+                "Ling K45 banks require exactly one resident K4 MUL1 tier");
+        } else {
+            ensure!(self.bits == layout.tiers, "EXL3 export/residency geometry mismatch");
+        }
+        let bytes = rows.checked_mul(self.experts).and_then(|n| n.checked_mul(layout.tiers.len()))
             .and_then(|n| n.checked_mul(4)).context("EXL3 descriptor extent overflow")?;
         ensure!(descriptor.bytes == bytes && descriptor.initial_words.len() == bytes / 4,
             "EXL3 resident descriptor extent mismatch");
         ensure!(self.hidden == geometry.hidden as usize
                 && self.intermediate == layout.intermediate
-                && self.experts == layout.experts && self.bits == layout.tiers
+                && self.experts == layout.experts
                 && self.swiglu_limit == geometry.swiglu_limit(),
             "EXL3 export/residency geometry mismatch");
         ensure!(self.activation.as_deref().unwrap_or("silu") == exl3_activation(geometry.activation())?,
@@ -1628,19 +1643,22 @@ impl<'a> Exl3Execution<'a> {
                 ("route_num_experts".into(), meta.experts as i32),
                 (
                     "weight_num_experts".into(),
-                    (meta.experts * meta.bits.len()) as i32,
+                    (meta.experts * weight.layout.tiers.len()) as i32,
                 ),
             ]);
             if let Some(shift) = accum_shift { values.insert("accum_shift".into(), shift); }
             // A merged-wave A8 program's one FC2 pass covers every live row.
             values.insert("fc2_rows".into(), 1);
-            for (tier, counts) in weight.layout.projection_counts.iter().enumerate() {
-                // validate_residency matched the export's codebook to this residency's.
-                for (field, source) in tier_weight_sources(weight.layout.codebook, tier) {
+            for tier in 0..meta.bits.len() {
+                // The mixed-trellis kernel strides descriptors and rotations by
+                // the sum of tierN_num_experts. Bind the empty Ling decoder to
+                // valid pointers with all extents zero, including its stride.
+                let (source_tier, experts, counts) = meta.tier_binding(&weight.layout, tier)?;
+                for (field, source) in tier_weight_sources(weight.layout.codebook, source_tier) {
                     pointers.insert(format!("t{tier}_{field}_ptr"), weight.buffer(&source)?);
                 }
                 for (name, value) in [
-                    ("num_experts", meta.experts),
+                    ("num_experts", experts),
                     ("fc2_experts", counts[2]),
                     ("gate_experts", counts[0]),
                     ("up_experts", counts[1]),
@@ -2764,9 +2782,9 @@ mod tests {
             cuteafd_loader::V41Exl3Residency { layer: cuteafd_loader::V41Exl3Layer::Backbone(layer), world: 2, rank: 0,
                 codebook: cuteafd_loader::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false,
                 ling_slice: Some(slice), intermediate_start: slice.first, experts: 512, intermediate: slice.width,
-                tiers: vec![4, 5], projection_counts: vec![[512; 3], [0; 3]], unit_map: None, loads: vec![],
+                tiers: vec![4], projection_counts: vec![[512; 3]], unit_map: None, loads: vec![],
                 buffers: vec![cuteafd_loader::V41Exl3ResidentBuffer { name: "descriptor_map".into(),
-                    bytes: 3 * 512 * 2 * 4, initial_words: vec![0; 3 * 512 * 2] }] }
+                    bytes: 3 * 512 * 4, initial_words: vec![0; 3 * 512] }] }
         };
         let manifest = |activation: &str, limit: Option<f32>| -> Result<Manifest> {
             Ok(serde_json::from_value(serde_json::json!({
@@ -2779,6 +2797,11 @@ mod tests {
         };
         let (once, post) = (manifest("silu", None)?, manifest("silu_post_clamp", Some(10.0))?);
         once.validate_residency(&layout(63), once0)?;
+        assert_eq!(once.tier_binding(&layout(63), 0)?, (0, 512, [512; 3]));
+        assert_eq!(once.tier_binding(&layout(63), 1)?, (0, 0, [0; 3]));
+        let mut wrong = layout(63);
+        wrong.tiers.push(5);
+        assert!(once.validate_residency(&wrong, once0).is_err());
         post.validate_residency(&layout(64), post10)?;
         // Swapped classes and a plain-SiLU geometry refuse post10.
         assert!(once.validate_residency(&layout(63), post10).is_err());

@@ -19,12 +19,13 @@ fn empty(notes: Vec<String>) -> MemoryLayout {
 
 /// The header-exact inventories for `gpus` coordinator GPUs and `sparks` Spark ranks.
 pub(super) fn inventory(model: &Model, input: &PlanInput, gpus: usize, sparks: usize) -> Result<recipe::Inventory> {
-    header_inventory(model.cfg(), input.checkpoint(), model.has_mtp(), gpus, sparks)
+    header_inventory(model.cfg(), input, model.has_mtp(), gpus, sparks)
 }
 
 /// [`inventory`] from a checkpoint's headers alone (plan and serve); `mtp` adds the NextN drafter.
-pub fn header_inventory(cfg: &Ling3Config, checkpoint: &crate::plan::Checkpoint, mtp: bool, gpus: usize, sparks: usize)
+pub fn header_inventory(cfg: &Ling3Config, input: &PlanInput, mtp: bool, gpus: usize, sparks: usize)
     -> Result<recipe::Inventory> {
+    let checkpoint = input.checkpoint();
     ensure!(checkpoint.missing_shards.is_empty(),
         "Ling owners are header-exact: {} shards are not readable (first {})", checkpoint.missing_shards.len(),
         checkpoint.missing_shards[0]);
@@ -34,7 +35,8 @@ pub fn header_inventory(cfg: &Ling3Config, checkpoint: &crate::plan::Checkpoint,
     let targets = (0..gpus).map(|gpu| WeightArenaLayout::new(format!("ling3.r{gpu}.weights"),
         weights::target_regions(cfg, &tensors, gpu, gpus)?.into_iter().map(|region| (region.name, region.bytes))))
         .collect::<Result<Vec<_>>>()?;
-    let (routed, next) = weights::routed_layers(cfg, &tensors, sparks, mtp)?;
+    let exl3 = if sparks > 0 { input.expert_catalog()?.exl3() } else { None };
+    let (routed, next) = weights::routed_layers(cfg, &tensors, sparks, mtp, exl3)?;
     let mtp = match next {
         // The runtime's own NextN arena (fused like a target MLA layer), whole on the head GPU.
         Some(experts) => Some((WeightArenaLayout::new("ling3.mtp.weights", weights::mtp_regions(cfg, &tensors, gpus)?
@@ -45,7 +47,7 @@ pub fn header_inventory(cfg: &Ling3Config, checkpoint: &crate::plan::Checkpoint,
         .filter(|(name, _, _)| weights::part(cfg, name) == Some(weights::Part::Vision))
         .map(|(name, _, bytes)| Ok((name.clone(), usize::try_from(*bytes)?))).collect::<Result<_>>()?;
     let vision = (!vision.is_empty()).then(|| WeightArenaLayout::new("ling3.vision.weights", vision)).transpose()?;
-    Ok(recipe::Inventory { gpus, sparks, targets, routed, mtp, vision })
+    Ok(recipe::Inventory { gpus, sparks, targets, routed, mtp, vision, spark_k4: exl3.is_some() })
 }
 
 pub(super) fn layout(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut LayoutOptions,
@@ -194,7 +196,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
             if gpus == 1 { "whole layers" } else { "TP2 halves" }),
         format!("Spark: LayerShard slices of routed layers {}..={}; widest rank {:.1} GiB",
             inv.routed.get(onboarded).map_or(cfg.layers, |l| l.layer), cfg.layers - 1, widest as f64 / GIB),
-        "Provisional owners (labelled, estimated): KDA/MLA/FFN/MTP step workspaces, decode graphs, Spark execution and \
+        "Provisional owners include step workspaces, default decode graphs, Spark execution outside K4 m80 and \
             vision scratch, until the ling3 programs publish their census (#503/#505/#506/#508/#510).".into(),
         if served { "serve-ling3 binds this layout for WIP launches; Ling-3.2-flash stays Planned until it is qualified (#506)." }
             else { "Sizing only: serve-ling3 binds one RTX with every routed layer on EXL3 K4 Sparks, no MTP or vision (#506)." }.into(),

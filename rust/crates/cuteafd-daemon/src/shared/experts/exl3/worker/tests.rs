@@ -1066,7 +1066,7 @@ fn ling_layout(layer: usize, world: usize, rank: usize) -> cuteafd_loader::V41Ex
         layer: cuteafd_loader::V41Exl3Layer::Backbone(layer), world, rank,
         codebook: cuteafd_loader::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false,
         ling_slice: Some(slice), intermediate_start: slice.first, experts: 512, intermediate: slice.width,
-        tiers: vec![4, 5], projection_counts: vec![[512; 3], [0; 3]], unit_map: None, buffers: vec![], loads: vec![],
+        tiers: vec![4], projection_counts: vec![[512; 3]], unit_map: None, buffers: vec![], loads: vec![],
     }
 }
 
@@ -1089,7 +1089,7 @@ fn ling_banks_keep_each_rotated_window_and_refuse_unchecked_slices() -> Result<(
             2 => second.ling_slice = None,
             3 => second.ling_slice.as_mut().unwrap().layer += 1,
             4 => second.rank = 2,
-            _ => second.tiers = vec![4],
+            _ => second.tiers = vec![4, 5],
         }
         assert!(Exl3Worker::resident_layers_for(&layouts, true).is_err(), "{change}");
     }
@@ -1161,5 +1161,38 @@ fn ling_class_banks_share_one_workspace_at_their_widest_buffers() -> Result<()> 
         assert!(Exl3Worker::bank_workspace(&[banks[0].clone(), other]).is_err());
     }
     assert!(Exl3Worker::bank_workspace(&[]).is_err());
+    Ok(())
+}
+
+/// Validate the single-tier storage against the actual K45 export and compare
+/// its private/shared workspace plan with the coordinator's SM121 census.
+#[test]
+#[ignore = "needs CUTEAFD_LING3_K4_SNAPSHOT and CUTEAFD_LING3_BANK_TP{2,4} linked roots"]
+fn installed_ling_k4_class_banks_match_residency_and_workspace() -> Result<()> {
+    use cuteafd_loader::{V41Exl3Layer, families::ling3::{Ling3Config, workspace}, plan::PlanInput};
+    let input = PlanInput::open(Path::new(&std::env::var("CUTEAFD_LING3_K4_SNAPSHOT")?))?;
+    let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
+    let catalog = input.expert_catalog()?;
+    let executions = cuteafd_loader::plan::families::ling3::spark_executions(64, 64, 3)?;
+    for world in [2, 4] {
+        let root = std::env::var(format!("CUTEAFD_LING3_BANK_TP{world}"))?;
+        let ranks = crate::shared::spark_topology::ling_spark_banks(catalog, world, &cfg.routed_layers())?
+            .context("Ling Spark banks")?;
+        for (rank, banks) in ranks.iter().enumerate() {
+            let mut manifests = Vec::new();
+            for key in banks.required() {
+                let dir = Path::new(&root).join(key.artifact_directory());
+                let (layer, _) = banks.layers().find(|(_, binding)| binding.key == *key).context("bank layer")?;
+                let layout = catalog.exl3_spark_residency(V41Exl3Layer::Backbone(layer), world, rank)?;
+                Exl3Execution::validate_planned_residency(&dir, &layout, key.class().expert_geometry())?;
+                manifests.push(serde_json::from_slice(&std::fs::read(dir.join("v41_exl3.json"))?)?);
+            }
+            let bytes = Exl3Workspace::plan_banks(&Exl3Worker::bank_workspace(&manifests)?, &manifests,
+                Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
+            let charged = workspace::spark_k4_workspace(banks, &executions)?;
+            assert_eq!(charged.device_bytes, 2 * (bytes as u64 + 80 * (4096 * 2 + 8 * 8)));
+            assert_eq!(charged.pinned_bytes, 4 * 64 * 8 * 8);
+        }
+    }
     Ok(())
 }

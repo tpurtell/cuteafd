@@ -187,8 +187,8 @@ pub struct RoutedLayer {
 
 /// The routed-expert inventory for `world` Spark ranks, by routed layer (and
 /// the MTP layer's experts last when `mtp`), from the headers alone.
-pub fn routed_layers(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], world: usize, mtp: bool)
-    -> Result<(Vec<RoutedLayer>, Option<RoutedLayer>)> {
+pub fn routed_layers(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], world: usize, mtp: bool,
+    exl3: Option<&crate::V41Exl3Manifest>) -> Result<(Vec<RoutedLayer>, Option<RoutedLayer>)> {
     let intermediate = cfg.moe_intermediate;
     let mut layers: Vec<RoutedLayer> = cfg.routed_layers().into_iter()
         .map(|layer| RoutedLayer { layer, spark: vec![Packed::default(); world], ..Default::default() }).collect();
@@ -210,7 +210,8 @@ pub fn routed_layers(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], w
         found += 1;
         entry.whole.push(*bytes);
         entry.halves.push(slice_bytes(name, shape, *bytes, intermediate, half)?);
-        if world > 0 {
+        // The K4 backbone packs by decoder tier. NextN retains its native FP8 slices.
+        if world > 0 && (exl3.is_none() || layer == cfg.mtp_layer()) {
             let widths: &Vec<usize> = match widths.entry(layer) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => entry.insert(shards(layer)?),
@@ -221,7 +222,11 @@ pub fn routed_layers(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], w
         }
     }
     ensure!(found > 0, "Ling checkpoint has no routed expert headers");
-    for entry in &layers {
+    for entry in &mut layers {
+        if let Some(manifest) = exl3 {
+            let bytes = manifest.resident_arena_bytes_all_ranks(crate::V41Exl3Layer::Backbone(entry.layer), world, true)?;
+            for (rank, bytes) in entry.spark.iter_mut().zip(bytes) { rank.push(bytes); }
+        }
         ensure!(entry.whole.padded > 0, "Ling routed layer {} has no expert headers", entry.layer);
     }
     Ok((layers, (mtp && next.whole.padded > 0).then_some(next)))

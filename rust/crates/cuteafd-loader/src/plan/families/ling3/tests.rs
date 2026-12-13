@@ -246,10 +246,18 @@ fn owners_bind_exact_layouts_per_rank_and_reconcile() {
     for (gpus, rows) in [(1usize, 64u64), (1, 128), (2, 64), (2, 128)] {
         let s = settings(&cfg, 64, 80, rows, cuteafd_core::MlaKvLayout::Fp8);
         let plan = solve(gpus, 2, &s, 110 * GIB).unwrap();
+        assert_eq!(owner(&plan, "ling3.head.blas"), cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE as u64);
+        assert!(!plan.facts.allocations.iter().any(|a| a.id.ends_with(".hops")));
+        assert!(recipe::spark_execution_owners(&plan, 2, 0).is_err(), "no execution receipt from FP8 forecasts");
         let kda = KdaLayout::new(&cfg, gpus, KdaState::F32).unwrap();
         // Six KDA layers x heads/rank x 128 x 128 x 4 per slot.
         assert_eq!(kda.recurrent_slot_bytes().unwrap(), 6 * (4 / gpus as u64) * 128 * 128 * 4);
         for gpu in 0..gpus {
+            let graph = crate::placement::graph_reserve::current_envelope_bytes(gpu,
+                recipe::PROVISIONAL_GRAPHS[gpus - 1]).unwrap();
+            let charged: u64 = plan.facts.allowances.iter().filter(|a| a.location == p::Location::coordinator(gpu as u8)
+                && crate::placement::graph_reserve::is_source(&a.source)).map(|a| a.bytes).sum();
+            assert_eq!(charged, graph.bytes);
             let at = |name: &str| format!("ling3.r{gpu}.{name}");
             assert_eq!(owner(&plan, &at("kda.state")), 64 * kda.recurrent_slot_bytes().unwrap());
             assert_eq!(owner(&plan, &at("kda.conv")), 64 * kda.conv_slot_bytes().unwrap());
@@ -346,7 +354,8 @@ fn exl3_k4_routed_experts_are_accepted_and_sliced_from_headers() {
     assert_eq!(layer.whole.padded, 16 * 3 * 67_328);
     assert!(layer.whole.padded - layer.whole.bytes() < 256);
     assert_eq!(layer.halves.padded, 16 * 3 * 34_048);
-    assert_eq!(layer.spark, vec![layer.halves; 2]);
+    assert_eq!(layer.spark.iter().map(|packed| packed.bytes()).collect::<Vec<_>>(),
+        manifest.resident_arena_bytes_all_ranks(crate::V41Exl3Layer::Backbone(layer.layer), 2, true).unwrap());
     let s = settings(&cfg(), 16, 2, 64, cuteafd_core::MlaKvLayout::Fp8);
     recipe::solve(model.cfg(), &inv, &s, budgets(1, 2, 110 * GIB)).unwrap();
 }
@@ -697,18 +706,16 @@ fn ling_k4_layer_rotation_catalog_and_residency_agree() {
                 assert_eq!(resident.ling_slice, Some(slice));
                 assert_eq!((resident.intermediate_start, resident.intermediate), (slice.first, slice.width));
                 assert!(resident.unit_map.is_none());
-                assert_eq!(resident.projection_counts, vec![[16; 3], [0; 3]]);
-                assert_eq!(resident.tiers, [4, 5]);
+                assert_eq!(resident.projection_counts, vec![[16; 3]]);
+                assert_eq!(resident.tiers, [4]);
                 let payload = 16 * 256 * slice.width / 2;
                 assert_eq!(resident.buffers[0].bytes, 2 * payload);
                 assert_eq!(resident.buffers[1].bytes, payload);
-                assert_eq!(resident.buffers[2].bytes, 0);
-                assert_eq!(resident.buffers[3].bytes, 0);
-                let (offsets, arena) = resident.device_arena_layout().unwrap();
+                assert!(resident.buffers.iter().all(|b| !b.name.starts_with("tier1")));
+                let (_, arena) = resident.device_arena_layout().unwrap();
                 assert_eq!(arena as u64, bytes[rank]);
-                assert!(offsets[3] >= offsets[2] + 16 && offsets[4] >= offsets[3] + 16);
-                assert_eq!(resident.buffers[4].bytes, 16 * 2 * 256 * 2);
-                assert_eq!(resident.buffers[7].bytes, 16 * 2 * slice.width * 6);
+                assert_eq!(resident.buffers[2].bytes, 16 * 256 * 2);
+                assert_eq!(resident.buffers[5].bytes, 16 * slice.width * 6);
                 for load in &resident.loads {
                     let source = catalog.exl3_tensor_slice_for_ling(&load.tensor, slice).unwrap();
                     assert_eq!(source.bytes(), load.bytes);
