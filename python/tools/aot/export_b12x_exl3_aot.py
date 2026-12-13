@@ -562,8 +562,14 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     output.mkdir(parents=True, exist_ok=True)
     objects = []
     # SM121 FITQ WS A16 (#647): FC2 finalizes the exact top-k sum into the output
-    # and the pinned top-k sum program is an empty host stub. Export the core only.
-    fused_sum = bool(getattr(launch, "fitq_ws_a16_fused_out", False))
+    # only when arrive-finalize is active (af_workspace_words > 0), where the
+    # pinned top-k sum program is an empty host stub. When large M runs wide512
+    # FC2 instead (SyAv K2/K3, af_workspace_words == 0), the separate top-k sum
+    # kernel finalizes the output while the core keeps its ABI tail pointers unused.
+    fused_sum = (
+        bool(getattr(launch, "fitq_ws_a16_fused_out", False))
+        and int(getattr(launch, "fitq_ws_a16_af_workspace_words", 0)) > 0
+    )
     programs = [("v41_exl3_core", launch.compiled)]
     if not fused_sum:
         programs.append(("v41_exl3_sum", launch.topk_sum.compiled))

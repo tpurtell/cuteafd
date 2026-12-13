@@ -811,7 +811,7 @@
       "spark_ranks": 1,
       "1rtx_spark": {
         "status": "pending",
-        "reason": "Pending v9 comparison card (K8 compact, 1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0; awaits qwen4moe:exl3-k23-fitq Spark layout/census/scope enablement)"
+        "reason": "Pending v9 comparison card (K8 compact, 1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0)"
       }
     }
   ]

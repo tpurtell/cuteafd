@@ -1,7 +1,7 @@
-//! MC EXL3 routed experts on the `QwenMoe` recipe (#610, #614, #691): an MC quant's K4
-//! routed experts run the shared EXL3 whole (1 RTX) and TP2 (2 RTX) executor on the
-//! coordinators' onboarded prefix and, with Spark ranks at an even world (1, 2 or 4; no
-//! compact storage), the shared EXL3 Spark worker on the remaining routed suffix.
+//! MC EXL3 routed experts on the `QwenMoe` recipe (#610, #614, #691, #726): an MC quant's
+//! K4 and FITQ SyAv K2/K3 routed experts run the shared EXL3 whole (1 RTX) and TP2 (2 RTX)
+//! executor on the coordinators' onboarded prefix and, with Spark ranks at an even world
+//! (1, 2 or 4; no compact storage), the shared EXL3 Spark worker on the remaining routed suffix.
 //!
 //! Coordinator ranks price one packed weight arena over `0..prefix` and the `rtx-tp{1,2}`
 //! package workspace with its FP32 routed output. Spark ranks price, over `prefix..layers`,

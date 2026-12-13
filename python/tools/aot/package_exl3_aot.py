@@ -107,6 +107,9 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             if fitq_t2p5('fitq', meta['bits']) and (meta.get('warp_specialized')
                                                     or meta.get('activations', 'a16') != 'a16'):
                 raise ValueError(f'EXL3 FITQ t2p5 exports are cooperative A16 only: {directory}')
+            if meta.get('row_addresses') and (fitq_syav('fitq', meta['bits'])
+                                              or fitq_t2p5('fitq', meta['bits'])):
+                raise ValueError(f'EXL3 FITQ SyAv and t2p5 exports have no row-addressed segment form: {directory}')
         if meta.get('hidden') != GEOMETRIES[manifest['geometry']][0]:
             raise ValueError(f'EXL3 variant hidden size does not match the package geometry: {directory}')
         if manifest['geometry'] == 'ernie55f' and (
@@ -1474,9 +1477,9 @@ def partial_segment_qualified(geometry: str, world: int | None, width: int) -> b
 
 
 def segment_export_options(geometry: str, role: str, width: int, *, compact: bool = False,
-                           world: int | None = None, codebook: str = 'mcg') -> dict | None:
+                           world: int | None = None, codebook: str = 'mcg', bits=None) -> dict | None:
     """One format-matched row-address program per shipping WS Spark layout."""
-    check_codebook(geometry, codebook)
+    check_codebook(geometry, codebook, bits=bits)
     fp32_reply = geometry in FP32_REPLY_GEOMETRIES
     if fp32_reply and (compact or codebook == 'fitq' or not fp32_segment_qualified(geometry, world, width)):
         return None
@@ -1489,7 +1492,7 @@ def segment_export_options(geometry: str, role: str, width: int, *, compact: boo
                        for rows in (256, 1024, 2048, 2752, 4096))):
         return None
     if codebook == 'fitq':
-        return fitq_segment_export_options(geometry, width, compact=compact)
+        return fitq_segment_export_options(geometry, width, compact=compact, bits=bits)
     options = dict(hidden=GEOMETRIES[geometry][0], warp_specialized=True,
                    row_addresses=True, route_block=64,
                    tile=(64, 256 if width % 256 == 0 else 128, 64, 256))
@@ -1515,7 +1518,7 @@ def segment_export_options(geometry: str, role: str, width: int, *, compact: boo
     return options
 
 
-def fitq_segment_export_options(geometry: str, width: int, *, compact: bool = False) -> dict | None:
+def fitq_segment_export_options(geometry: str, width: int, *, compact: bool = False, bits=None) -> dict | None:
     """The A16 FITQ merged-wave program (#659) of a Spark layout, or None.
 
     BF16 row-address input: FITQ has no wire-input loader, and the worker decodes
@@ -1524,9 +1527,12 @@ def fitq_segment_export_options(geometry: str, width: int, *, compact: bool = Fa
     route block (the m2752 export) with dynamic tile claims, which the pinned
     compiler forces for row-address FITQ: adjacent claims keep an expert's
     weights in L2 across both members. Its `a8` twin is
-    `fitq_segment_a8_options`.
+    `fitq_segment_a8_options`. FITQ SyAv (t2/t3) and t2p5 tiers have no
+    row-addressed (merged-wave) kernel form.
     """
-    if compact or not _pinned_sparkinfer_module().supports_routed_fitq_segments():
+    if (compact
+            or (bits is not None and (fitq_syav('fitq', bits) or fitq_t2p5('fitq', bits)))
+            or not _pinned_sparkinfer_module().supports_routed_fitq_segments()):
         return None
     options = dict(hidden=GEOMETRIES[geometry][0], warp_specialized=True, row_addresses=True,
                    route_block=ws_route_block(geometry, 'spark', width, FITQ_SEGMENT_UNIT_ROWS),
@@ -1700,7 +1706,7 @@ def build(args: argparse.Namespace) -> None:
                                     destinations, schedule, requested))
             segment_options = segment_export_options(
                 geometry, args.role, width, compact=compact, codebook=codebook,
-                world=profile_world(profile))
+                world=profile_world(profile), bits=args.bits)
             if segment_options is not None:
                 # The program replies at the layout's own precision (FP32 for ERNIE).
                 pending.append((width, experts, SEGMENT_MAX_ROWS, topk, dtype, segment_options,

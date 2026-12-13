@@ -137,9 +137,9 @@ verify bind the GEMV stage and prefill its own stage, chosen by phase. A build
 without those exports refuses the view by name. fp8-compact runs on the RTX only (no
 Spark layout).
 
-**Spark experts (#614, priced in #691).** The MC quants also run their K4 routed
-experts on GB10 Sparks beside the RTX coordinator, as GLM Flash MC does: the
-RTX keeps the core and attention (and any onboarded prefix), and the Spark
+**Spark experts (#614, priced in #691; FITQ SyAv K2/K3 in #726).** The MC quants also run their
+K4 and FITQ SyAv K2/K3 routed experts on GB10 Sparks beside the RTX coordinator, as GLM Flash MC
+does: the RTX keeps the core and attention (and any onboarded prefix), and the Spark
 workers read the same catalog and run the `exl3-qwen4moe` Spark package
 (BF16 rows in, BF16 replies; FITQ adds the `m<capacity>-a8` prefill siblings,
 with the #622 shared FC1 rotation and dynamic tile claims). Only the worlds that split the four H128
@@ -149,11 +149,12 @@ rank's packed EXL3 weight arena over the routed suffix, arena driver overhead,
 load-phase mount/push staging, SM121 decode/prefill execution owners (including
 A8 siblings under `FITQ_PREFILL=int8`), and RDMA/exchange transport, reconciling
 1-to-1 against runtime `SparkAdmission`. The configs put every routed layer on the
-Sparks (`RTX_EXPERT_LAYERS=0`), since the K4 experts fit one RTX and automatic
+Sparks (`RTX_EXPERT_LAYERS=0`), since the experts fit one RTX and automatic
 onboarding would leave the Sparks idle: 1 RTX + 1 Spark (`k8-compact`, for the
 one-time v9 RTX-vs-Spark comparison:
-[MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config),
-[FITQ](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-1rtx-1spark.config)),
+[MUL1-K4](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config),
+[FITQ-K4](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-1rtx-1spark.config),
+[FITQ-K3](../../examples/configs/qwen4-35b-a3b-fitq-k3-mc-1rtx-1spark.config)),
 1 RTX + 2 Sparks (`original`:
 [MCG](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-1rtx-2spark.config),
 [MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-2spark.config),
@@ -172,9 +173,9 @@ not byte-exact with TP1 RTX-only, while generated-row fidelity passes within
 noise (MCG TP2 decode KL 0.016743 / top-1 95.40%, prefill KL 0.017118 / top-1
 95.76%; MCG TP4 decode KL 0.017383 / top-1 95.45%, prefill KL 0.017182 / top-1
 95.84%; FITQ `FITQ_PREFILL=int8` TP2 decode KL 0.017060 / top-1 95.37%, prefill
-KL 0.016961 / top-1 95.88%; #691). The K2/K3 quants below
-stay RTX-only: their packages have no Spark layouts yet (#630), and the planner
-and the WIP build scope refuse Spark ranks for them by name.
+KL 0.016961 / top-1 95.88%; #691). MCG/MUL1 K2 and FITQ t2p5 stay RTX-only:
+their packages have no Spark layouts yet (#630, #631), and the planner and WIP
+build scope refuse Spark ranks for them by name.
 
 The second MCQ pass (#619) adds 2-bit quants of every codebook and one 3-bit
 FITQ point: `wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K2-MC`, `-MUL1-K2-MC`,
@@ -193,7 +194,8 @@ routed prefill units above 128 rows on the FITQ WS A8 exports (#629). Core views
 [FITQ-K2](../../examples/configs/qwen4-35b-a3b-fitq-k2-mc-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-fitq-k2-mc-max.config),
 [FITQ-K3](../../examples/configs/qwen4-35b-a3b-fitq-k3-mc-min.config) /
-[max](../../examples/configs/qwen4-35b-a3b-fitq-k3-mc-max.config)).
+[max](../../examples/configs/qwen4-35b-a3b-fitq-k3-mc-max.config) /
+[1 RTX + 1 Spark](../../examples/configs/qwen4-35b-a3b-fitq-k3-mc-1rtx-1spark.config)).
 
 FITQ t2p5 (2.5 bits per weight, #631) is the third SyAv code:
 `wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K2P5-MC`. Its `.fitq` marker holds the code
@@ -208,14 +210,14 @@ registers the t2p5 code; the packager refuses older pins. Layouts as above
 ([FITQ-K2P5](../../examples/configs/qwen4-35b-a3b-fitq-k2p5-mc-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-fitq-k2p5-mc-max.config)).
 
-The K2/K3 and t2p5 experts run on the RTX cards only today. `#630` verified SM121
-bitwise kernels and packager exports for the K2/K3 packages (FITQ SyAv t2/t3 and
-t2p5/t3 take the same even worlds as FITQ t4/t6: TP1, TP2, TP4, since FITQ has no
-compact storage), while the planner (`plan/experts.rs`), Spark slot census
-(`spark_slot_census.json`), and WIP build scope (`wip_aot_scopes.py`) still refuse
-Spark ranks for K2/K3 and t2p5 by name pending follow-up enablement; the K4
-packages take them (#614, #691). Accordingly, `FITQ-K3-MC`'s 1× RTX + 1 Spark
-comparison row remains pending that enablement with no live Spark example config yet.
+`#630` verified SM121 bitwise kernels and packager exports for the K2/K3 packages,
+and `#726` wired `qwen4moe:exl3-k23-fitq` into the planner (`plan/experts.rs`),
+SM121 Spark slot census (`spark_slot_census.json`), and WIP build scope
+(`wip_aot_scopes.py`) on the same even worlds as FITQ t4/t6 (TP1, TP2, TP4; no
+compact storage), unlocking the `FITQ-K3-MC` 1× RTX + 1 Spark comparison config.
+MCG/MUL1 K2 (`qwen4moe:exl3-k23`, `qwen4moe:exl3-k23-mul1`) and FITQ t2p5
+(`qwen4moe:exl3-k2p53-fitq`, #631) remain RTX-only and are refused on Spark ranks
+by name.
 
 ## Changelog
 

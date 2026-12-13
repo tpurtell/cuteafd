@@ -310,7 +310,7 @@ One-time v9 comparison of local RTX experts against Spark-only routed experts (`
 <tr>
 <td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC</sub><br><sub>1× RTX vs 1× RTX + 1× Spark</sub></td>
 <td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact, 1x RTX, 0 Sparks)</sub></td>
-<td width="27%" valign="top">pending<br><sub>Pending v9 comparison card (K8 compact, 1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0; awaits qwen4moe:exl3-k23-fitq Spark layout/census/scope enablement)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 comparison card (K8 compact, 1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0)</sub></td>
 </tr>
 </table>
 

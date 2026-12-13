@@ -38,6 +38,7 @@ QUALIFICATION = {"lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
                    for codebook in ("", "-mul1", "-fitq") for size in ("min", "max", "1rtx-2spark", "2rtx-4spark")),
                  "qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config",
                  "qwen4-35b-a3b-exl3-k4-mc-fitq-1rtx-1spark.config",
+                 "qwen4-35b-a3b-fitq-k3-mc-1rtx-1spark.config",
                  *(f"qwen4-35b-a3b-{quant}-mc-{size}.config"
                    for quant in ("mcg-k2", "mul1-k2", "fitq-k2", "fitq-k3", "fitq-k2p5") for size in ("min", "max")),
                  "inkling2-mxfp8-min.config", "inkling2-mxfp8-max.config",
@@ -2095,12 +2096,18 @@ def test_kimi_k31_k1p5_configs_pin_revisions_and_spark_counts(
     assert keys(path) == expected
 
 
-@pytest.mark.parametrize("codebook,revision", [
-    ("MUL1", "037120cc1c8e7da51d4e30f6d0073008990ee775"),
-    ("FITQ", "a2e24cd3cd95bc9d732c015948a6495860947d7d"),
+@pytest.mark.parametrize("name,model_id,revision", [
+    ("qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config",
+     "wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC",
+     "037120cc1c8e7da51d4e30f6d0073008990ee775"),
+    ("qwen4-35b-a3b-exl3-k4-mc-fitq-1rtx-1spark.config",
+     "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC",
+     "a2e24cd3cd95bc9d732c015948a6495860947d7d"),
+    ("qwen4-35b-a3b-fitq-k3-mc-1rtx-1spark.config",
+     "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC",
+     "2d68fa3fd0121564a6088a4d7509b4aa888bc577"),
 ])
-def test_qwen4_moe_k8_1rtx_1spark_comparison_configs(codebook: str, revision: str) -> None:
-    name = f"qwen4-35b-a3b-exl3-k4-mc-{codebook.lower()}-1rtx-1spark.config"
+def test_qwen4_moe_k8_1rtx_1spark_comparison_configs(name: str, model_id: str, revision: str) -> None:
     path = EXAMPLES / name
     text = path.read_text()
     assert name in QUALIFICATION
@@ -2109,7 +2116,7 @@ def test_qwen4_moe_k8_1rtx_1spark_comparison_configs(codebook: str, revision: st
     assert f"../../examples/configs/{name}" in (ROOT / "docs/models/qwen4_moe.md").read_text()
     release = keys(ROOT / "cuteafd.config")
     expected = {
-        "MODEL_ID": f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K4-MC",
+        "MODEL_ID": model_id,
         "MODEL_REVISION": revision,
         "CORE_VIEW": "k8-compact",
         "SPECULATOR": "off",

@@ -286,9 +286,9 @@ fn mc_plan_routes_experts_to_the_quant_package_and_accepts_compact_views() -> an
         assert_eq!(report.family.as_deref(), Some("qwen4_moe"));
         let contract = report.experts.as_ref().expect("routed expert contract");
         assert_eq!(contract.package, quant.package, "{codebook} K{bits}");
-        // Spark ranks take the K4 packages' even worlds only (no compact storage); the K2/K3
-        // packages have no Spark layouts yet (#630). RTX runs every layer locally either way.
-        let worlds: &[usize] = if bits == 4 { &[1, 2, 4] } else { &[] };
+        // Spark ranks take the K4 and FITQ SyAv K2/K3 packages' even worlds only (no compact
+        // storage); MCG/MUL1 K2 and FITQ t2p5 have no Spark layouts yet (#630, #631).
+        let worlds: &[usize] = if bits == 4 || (codebook == "fitq" && !t2p5(quant)) { &[1, 2, 4] } else { &[] };
         assert!(contract.spark_worlds == worlds && contract.local.is_ok(), "{codebook} K{bits}: {contract:?}");
         let routed = report.components.iter().find(|c| c.component == Component::RoutedExpert).unwrap();
         assert_eq!(routed.rejected, 0, "{codebook} K{bits}: {:?}", routed.rejections);
@@ -488,9 +488,9 @@ fn mc_routed_owners_bind_128_decode_rows_on_a16() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Spark placement by format: the K4 packages take Spark ranks at 1, 2 or 4 (#614,
-/// spark_tests), while the K2/K3 packages (MCG/MUL1 K2 and the FITQ SyAv t2/t3 package whose
-/// SM121 kernels exist, #630) are refused by name until their Spark layouts exist.
+/// Spark placement by format: the K4 packages (#614) and FITQ SyAv K2/K3 (#726) take Spark
+/// ranks at 1, 2 or 4, while MCG/MUL1 K2 and FITQ t2p5 remain refused by name until their Spark
+/// layouts exist (#630, #631).
 #[test]
 fn mc_spark_placement_takes_k4_and_refuses_k2_k3_until_their_layouts_exist() -> anyhow::Result<()> {
     for quant in &QUANTS {
@@ -500,8 +500,8 @@ fn mc_spark_placement_takes_k4_and_refuses_k2_k3_until_their_layouts_exist() -> 
             let options = PlanOptions { placement: crate::plan::ExpertPlacement::Sparks { ranks }, ..Default::default() };
             let report = input.plan(&options)?;
             let refusal = report.hints.iter().find(|hint| hint.what.contains("no Spark layouts yet"));
-            if quant.bits == 4 {
-                assert!(refusal.is_none(), "{} K4 {ranks} Sparks: {:?}", quant.codebook, report.hints);
+            if quant.bits == 4 || (quant.codebook == "fitq" && !t2p5(quant)) {
+                assert!(refusal.is_none(), "{} K{} {ranks} Sparks: {:?}", quant.codebook, quant.bits, report.hints);
                 continue;
             }
             assert!(!report.placement_supported && refusal.is_some_and(|hint|

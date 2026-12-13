@@ -988,10 +988,10 @@ def test_routed_fitq_markers_select_the_glm_flash_k46_fitq_package(tmp_path, mon
 
 
 def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tmp_path, monkeypatch):
-    """Qwen4 MoE MC quants (#610, #614) scope their exl3-qwen4moe package on the coordinator and,
-    with Sparks, on the Spark workers at that card's even world (1, 2 or 4; no compact storage).
-    The declared routed width picks the package: K2 MCG/MUL1 and FITQ SyAv K2/K3 run the
-    K2/K3 packages (#619), RTX-only until they have Spark layouts (#630)."""
+    """Qwen4 MoE MC quants (#610, #614, #726) scope their exl3-qwen4moe package on the coordinator
+    and, with Sparks, on the Spark workers at that card's even world (1, 2 or 4; no compact
+    storage) for K4 (MCG/MUL1/FITQ) and FITQ SyAv K2/K3 (#726). MCG/MUL1 K2 stay RTX-only until
+    they have Spark layouts (#630)."""
     import json
     import pytest
     monkeypatch.setenv('HF_HOME', str(tmp_path))
@@ -1009,22 +1009,26 @@ def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tm
         values = dict(MODEL_ID=model, MODEL_REVISION='rev', SPARK_COUNT=str(sparks), RTX_GPUS='1')
         return aot.family_scopes([dict(family='qwen4_moe', name='card', config=None)], lambda _: values)
 
-    for codebook, package in (('mcg', 'qwen4moe:exl3-k45'), ('mul1', 'qwen4moe:exl3-k45-mul1'),
-                              ('fitq', 'qwen4moe:exl3-k46-fitq')):
-        local = scopes(codebook, 0)
+    for codebook, bits, package in (
+        ('mcg', 4, 'qwen4moe:exl3-k45'),
+        ('mul1', 4, 'qwen4moe:exl3-k45-mul1'),
+        ('fitq', 4, 'qwen4moe:exl3-k46-fitq'),
+        ('fitq', 2, 'qwen4moe:exl3-k23-fitq'),
+        ('fitq', 3, 'qwen4moe:exl3-k23-fitq'),
+    ):
+        local = scopes(codebook, 0, bits)
         assert local['CUTEAFD_WIP_QWEN4_MOE_AOT'] == 'ON'
         assert local['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == package
         assert local['CUTEAFD_WIP_EXPERT_FAMILIES'] == '' and local['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == ''
         for sparks in (1, 2, 4):
-            spark = scopes(codebook, sparks)
+            spark = scopes(codebook, sparks, bits)
             assert spark['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == package
             assert spark['CUTEAFD_WIP_EXPERT_FAMILIES'] == package
             assert spark['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == f'qwen4moe={sparks}'
         for sparks in (3, 6):
             with pytest.raises(ValueError, match='need 1, 2 or 4 Sparks'):
-                scopes(codebook, sparks)
-    for codebook, bits, package in (('mcg', 2, 'qwen4moe:exl3-k23'), ('mul1', 2, 'qwen4moe:exl3-k23-mul1'),
-                                    ('fitq', 2, 'qwen4moe:exl3-k23-fitq'), ('fitq', 3, 'qwen4moe:exl3-k23-fitq')):
+                scopes(codebook, sparks, bits)
+    for codebook, bits, package in (('mcg', 2, 'qwen4moe:exl3-k23'), ('mul1', 2, 'qwen4moe:exl3-k23-mul1')):
         local = scopes(codebook, 0, bits)
         assert local['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == package
         assert local['CUTEAFD_WIP_EXPERT_FAMILIES'] == '' and local['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == ''

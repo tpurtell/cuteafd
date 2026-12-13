@@ -277,6 +277,7 @@ fn select_recorded_exl3_manifests(
     width: u32,
     compact: bool,
     codebook: Option<crate::Exl3Codebook>,
+    tiers: Option<&[usize]>,
     capacities: &[u32],
     fitq_prefill: crate::plan::fitq_prefill::Policy,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
@@ -287,18 +288,40 @@ fn select_recorded_exl3_manifests(
             && row["compact"].as_bool().unwrap_or(false) == compact
     };
     let keyed_by_codebook = rows.iter().filter(matches_shape).any(|row| row.get("codebook").is_some());
-    let row = if keyed_by_codebook {
+    let matching: Vec<&serde_json::Value> = if keyed_by_codebook {
         let cb = codebook.with_context(|| format!(
             "EXL3 owner census for {family} width{width} compact={compact} requires an explicit codebook"
         ))?;
-        rows.iter().find(|row| matches_shape(row) && row["codebook"] == cb.marker())
-            .with_context(|| format!(
-                "no EXL3 owner census for {family} {} width{width} compact={compact}",
-                cb.marker()
-            ))?
+        rows.iter().filter(|row| matches_shape(row) && row["codebook"] == cb.marker()).collect()
     } else {
-        rows.iter().find(matches_shape)
-            .with_context(|| format!("no EXL3 owner census for {family} width{width} compact={compact}"))?
+        rows.iter().filter(matches_shape).collect()
+    };
+    let row = if matching.len() > 1 {
+        let t = tiers.with_context(|| format!(
+            "EXL3 owner census for {family} {} width{width} compact={compact} requires explicit tiers",
+            codebook.map_or("default", crate::Exl3Codebook::marker)
+        ))?;
+        let target = serde_json::json!(t);
+        let mut by_tiers = matching.into_iter().filter(|row| {
+            row["manifests"].as_array()
+                .and_then(|manifests| manifests.first())
+                .is_some_and(|manifest| manifest["bits"] == target)
+        });
+        let matched = by_tiers.next().with_context(|| format!(
+            "no EXL3 owner census for {family} {} tiers={t:?} width{width} compact={compact}",
+            codebook.map_or("default", crate::Exl3Codebook::marker)
+        ))?;
+        anyhow::ensure!(
+            by_tiers.next().is_none(),
+            "duplicate EXL3 owner census for {family} {} tiers={t:?} width{width} compact={compact}",
+            codebook.map_or("default", crate::Exl3Codebook::marker)
+        );
+        matched
+    } else {
+        matching.into_iter().next().with_context(|| format!(
+            "no EXL3 owner census for {family} {} width{width} compact={compact}",
+            codebook.map_or("default", crate::Exl3Codebook::marker)
+        ))?
     };
     let a16_pool = row["manifests"].as_array().context("EXL3 census manifests absent")?;
     let a8_pool = row.get("a8_manifests").and_then(serde_json::Value::as_array);
@@ -418,7 +441,7 @@ pub(crate) fn recorded_exl3_owner_bytes_for(rows: &[serde_json::Value], family: 
     let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(extent.capacity as usize)?;
     anyhow::ensure!(capacities.last() == Some(&extent.compiled), "EXL3 retained exports differ from owner extent");
     let manifests = select_recorded_exl3_manifests(
-        rows, family, geometry, width, compact, codebook, &capacities, fitq_prefill,
+        rows, family, geometry, width, compact, codebook, tiers, &capacities, fitq_prefill,
     )?;
     validate_exl3_owner_manifests(&manifests, geometry, width, compact, codebook, tiers, &capacities, fitq_prefill)?;
     exl3_owner_bytes_from_manifests(&manifests, geometry, width, world, compact, extent)
@@ -431,12 +454,13 @@ pub(crate) fn recorded_exl3_manifests(
     width: u32,
     compact: bool,
     codebook: crate::Exl3Codebook,
+    tiers: Option<&[usize]>,
     capacity: u32,
     fitq_prefill: crate::plan::fitq_prefill::Policy,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
     let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(capacity as usize)?;
     select_recorded_exl3_manifests(
-        exl3_census(), family, geometry, width, compact, Some(codebook), &capacities, fitq_prefill,
+        exl3_census(), family, geometry, width, compact, Some(codebook), tiers, &capacities, fitq_prefill,
     )
 }
 
@@ -1703,11 +1727,45 @@ mod tests {
                 assert_eq!(dec_default.io, expected_io_64, "{codebook} TP{world} decode BF16 io");
             }
         }
-        // K2/K3 tiers never resolve to the K4 SM121 census.
+        // FITQ SyAv K2/K3 (#726) resolves its own SM121 census row across all even worlds
+        // (TP4 Exact scratch is -194_560 bytes vs K4/K6 across m256/m1024/m2048/m2752 because
+        // SyAv uses tile_fc2=256 and half the private arrive-finalize counters), while missing
+        // tiers, MCG/MUL1 K2/K3, and FITQ t2p5 fail closed.
+        for (bits, exact_by_world, a8_by_world) in [
+            (2usize, [(1usize, 198_722_628u64), (2, 164_971_076), (4, 148_150_340)],
+                [(1usize, 54_186_804u64), (2, 47_149_876), (4, 43_807_540)]),
+            (3usize, [(1, 198_722_628), (2, 164_971_076), (4, 148_150_340)],
+                [(1, 54_186_804), (2, 47_149_876), (4, 43_807_540)]),
+        ] {
+            let snap = tempfile::tempdir()?;
+            testing::write_qwen4_moe_mc_snapshot(snap.path(), "fitq", bits);
+            let catalog = crate::read_expert_catalog_view(&CheckpointView::select(snap.path(), CoreView::Original)?)?;
+            for ((world, exact_scratch), (_, int8_scratch)) in exact_by_world.into_iter().zip(a8_by_world) {
+                let working = SparkWorkingSet { rtx_layers: vec![], spark_layers: vec![0],
+                    spark_ranks: world, prefill_lanes: 1 };
+                let default_pref = catalog_owner_bytes(&catalog, "qwen4_moe", &working, 0, prefill)?;
+                assert_eq!((default_pref.scratch, default_pref.io), (int8_scratch, expected_io_2752),
+                    "fitq K{bits} TP{world} default");
+                let exact_pref = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, prefill,
+                    Policy::Exact, None)?;
+                assert_eq!((exact_pref.scratch, exact_pref.io), (exact_scratch, expected_io_2752),
+                    "fitq K{bits} TP{world} exact");
+                let dec_default = catalog_owner_bytes(&catalog, "qwen4_moe", &working, 0, decode)?;
+                let dec_exact = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, decode,
+                    Policy::Exact, None)?;
+                assert_eq!(dec_default, dec_exact, "fitq K{bits} TP{world} decode");
+                assert_eq!(dec_default.io, expected_io_64, "fitq K{bits} TP{world} decode BF16 io");
+            }
+        }
+        // Missing tiers on tier-keyed FITQ, MCG/MUL1 K2/K3, and FITQ t2p5 all fail closed.
         assert!(recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,
-            Some(Exl3Codebook::Fitq), Some(&[2, 3]), Policy::Int8, prefill).is_err());
+            Some(Exl3Codebook::Fitq), None, Policy::Int8, prefill).is_err());
+        assert!(recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,
+            Some(Exl3Codebook::Fitq), Some(&[25, 3]), Policy::Exact, prefill).is_err());
         assert!(recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,
             Some(Exl3Codebook::Mcg), Some(&[2, 3]), Policy::Exact, prefill).is_err());
+        assert!(recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,
+            Some(Exl3Codebook::Mul1), Some(&[2, 3]), Policy::Exact, prefill).is_err());
         Ok(())
     }
 

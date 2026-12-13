@@ -2249,6 +2249,28 @@ class PackageProfileTests(unittest.TestCase):
                         self.build_fixture(Path(root), 'spark', bits, geometry='qwen4moe', capacities=(1,),
                                            codebook='fitq', **options)
 
+    def test_qwen4moe_fitq_syav_and_t2p5_spark_builds_omit_row_addressed_segments(self):
+        # FITQ SyAv (t2/t3) and t2p5/t3 have no row-addressed (merged-wave) kernel form;
+        # even when the pinned SparkInfer supports routed FITQ segments for K4/K6, building
+        # a Spark package for SyAv/t2p5 must never schedule m8192-segments*.
+        even = ('tp1-width512', 'tp2-width256', 'tp4-width128')
+        pinned = SimpleNamespace(supports_routed_fitq_segments=lambda: True)
+        for bits in ((2, 3), (25, 3)):
+            with self.subTest(bits=bits), tempfile.TemporaryDirectory() as root:
+                with patch.object(package, '_pinned_sparkinfer_module', return_value=pinned):
+                    self.assertIsNone(package.segment_export_options(
+                        'qwen4moe', 'spark', 512, world=1, codebook='fitq', bits=bits))
+                    self.assertIsNone(package.fitq_segment_export_options('qwen4moe', 512, bits=bits))
+                out, manifest, calls, _ = self.build_fixture(
+                    Path(root), 'spark', bits, geometry='qwen4moe', capacities=(1, 256),
+                    codebook='fitq', profiles=even, segments=True)
+                self.assertFalse(any(c.kwargs.get('row_addresses') for c in calls))
+                self.assertFalse(any(v.get('row_addresses') for v in manifest['variants']))
+                self.assertEqual(package.verify(out)['codebook'], 'fitq')
+        with patch.object(package, '_pinned_sparkinfer_module', return_value=pinned):
+            self.assertIsNotNone(package.segment_export_options(
+                'qwen4moe', 'spark', 512, world=1, codebook='fitq', bits=(4, 6)))
+
 
 if __name__ == '__main__':
     unittest.main()

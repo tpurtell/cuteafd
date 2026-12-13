@@ -571,6 +571,10 @@ impl Manifest {
     /// What a layer binding of this export launches for `epilogue`, and where the token
     /// output goes: the separate weighted sum (its `output_ptr` rebound per call), the A8
     /// direct-reduce (core and sum both write the output), or a fused-sum core alone.
+    /// SM121 FITQ SyAv K2/K3 WS A16 large-M exports (wide512 FC2, separate top-k sum)
+    /// retain unused `down_svh_ptr` and `output_ptr` ABI tail slots on the core, which
+    /// bind to the layer's `down_svh` and execution `output` workspace without making the
+    /// core a token-sum writer.
     fn dispatch(&self, epilogue: Exl3Epilogue) -> Result<Dispatch> {
         ensure!(self.objects.first().is_some_and(|object| object.label == "v41_exl3_core"),
             "EXL3 object ordering mismatch");
@@ -583,13 +587,37 @@ impl Manifest {
             ensure!(self.objects.len() == 2 && self.objects[1].label == "v41_exl3_sum",
                 "EXL3 object ordering mismatch");
         }
+        let core_has_svh = self.objects[0].pointer_slots.iter().any(|name| name == "down_svh_ptr");
+        let core_has_out = self.objects[0].pointer_slots.iter().any(|name| name == "output_ptr");
+        let syav_ws_a16_tail = !fused && !a8 && (core_has_svh || core_has_out);
+        if syav_ws_a16_tail {
+            let mut bits = self.bits.clone();
+            bits.sort_unstable();
+            ensure!(
+                core_has_svh
+                    && core_has_out
+                    && self.codebook()? == cuteafd_loader::Exl3Codebook::Fitq
+                    && bits == [2, 3]
+                    && self.warp_specialized
+                    && !self.direct
+                    && !self.row_addresses
+                    && !self.wire_input()?
+                    && self.fc2_dtype()? == PartialFc2Dtype::Fp16
+                    && self.is_gated(),
+                "unexpected down_svh_ptr/output_ptr on a non-fused EXL3 core"
+            );
+            ensure!(
+                epilogue == Exl3Epilogue::Sum,
+                "FITQ SyAv WS A16 cores with unused ABI output slots serve the weighted-sum epilogue only"
+            );
+        }
         let output = |object: &Object, what: &str| object.pointer_slots.iter().position(|name| name == "output_ptr")
             .with_context(|| format!("EXL3 {what} lacks its output pointer slot"));
         Ok(Dispatch {
             sum,
             core_output_slot: if a8 || fused { Some(output(&self.objects[0], "token-sum core")?) } else { None },
             output_slot: if sum { Some(output(&self.objects[1], "weighted sum")?) } else { None },
-            down_svh: a8 || fused,
+            down_svh: a8 || fused || syav_ws_a16_tail,
         })
     }
     fn validate_native_contract(&self) -> Result<()> {
@@ -3018,6 +3046,31 @@ mod tests {
             let manifest = parse(manifest)?;
             assert!(manifest.validate_native_contract().is_err() && manifest.dispatch(Exl3Epilogue::Sum).is_err(), "{what}");
         }
+        // SM121 FITQ SyAv K2/K3 WS A16 large-M exports (wide512 FC2, af_workspace_words == 0)
+        // ship core + separate sum while retaining unused down_svh_ptr and output_ptr ABI slots
+        // on the core: down_svh binds, core_output_slot stays None, and v41_exl3_sum writes output.
+        let mut syav_wide = glmf_fitq_manifest(false);
+        syav_wide["hidden"] = 2048.into();
+        syav_wide["intermediate"] = 512.into();
+        syav_wide["experts"] = 256.into();
+        syav_wide["capacity"] = 2048.into();
+        syav_wide["bits"] = serde_json::json!([2, 3]);
+        syav_wide["objects"][0]["pointer_slots"] = serde_json::json!(
+            FUSED_CORE_SLOTS.iter().copied().chain(std::iter::once("output_ptr")).collect::<Vec<_>>()
+        );
+        let syav = parse(syav_wide.clone())?;
+        syav.validate_native_contract()?;
+        assert!(!syav.fused_sum()?);
+        assert_eq!(syav.dispatch(Exl3Epilogue::Sum)?,
+            Dispatch { sum: true, core_output_slot: None, output_slot: Some(1), down_svh: true });
+        assert!(syav.dispatch(Exl3Epilogue::PartialReplies).is_err());
+        // Fail closed if only one ABI tail slot appears or on non-SyAv tiers (e.g. K4/K6).
+        let mut half_tail = syav_wide.clone();
+        half_tail["objects"][0]["pointer_slots"].as_array_mut().unwrap().pop();
+        assert!(parse(half_tail)?.dispatch(Exl3Epilogue::Sum).is_err());
+        let mut k46_tail = syav_wide;
+        k46_tail["bits"] = serde_json::json!([4, 6]);
+        assert!(parse(k46_tail)?.dispatch(Exl3Epilogue::Sum).is_err());
         Ok(())
     }
 }

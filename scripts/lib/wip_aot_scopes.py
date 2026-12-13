@@ -34,9 +34,10 @@ V41_RELEASES = ('deepseek-ai/DeepSeek-V4.1-Flash', 'deepseek-ai/DeepSeek-V4.1-Fl
 LFM3_RELEASES = ('LiquidAI/LFM3-1.7B-NVFP4',)
 # Official and draft Ergo checkpoints, for offline scope derivation without local config.json.
 ERGO_RELEASES = ('Amazon-FMR/Ergo', 'wrldsuksgo2mars/Ergo-EXL3-K4-MC')
-# Official Qwen4-35B-A3B-FP8 release, for offline scope derivation without local config.json.
+# Official Qwen4-35B-A3B releases, for offline scope derivation without local config.json.
 QWEN4_MOE_RELEASES = ('Qwen/Qwen4-35B-A3B-FP8', 'wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K4-MC',
-                      'wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC', 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC')
+                      'wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC', 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC',
+                      'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC')
 PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm5_flash='GLMF', mimo_v2='MIMO', qwen4='QWEN4',
                         qwen4_moe='QWEN4_MOE', qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3',
                         muse_spark='MUSE', mistral_large4='ML4', minimax_m3='MINIMAX',
@@ -830,20 +831,22 @@ def family_scopes(cards, config_reader):
             # Qwen4-35B-A3B-FP8 coordinator (46 BF16 core templates + 32 widened SM120
             # routed W8A8 programs) and Spark (32 widened SM121 routed W8A8 programs)
             # live in the union PROGRAMS.json table, with no external fp8/ or exl3/
-            # expert packages. MC EXL3 quants (#610, #614) add their routed
-            # exl3-qwen4moe package: K4 on the two-tier K4/K5 MCG or MUL1 package, or
-            # FITQ t4/t6, on the coordinator and, at an even Spark world (1, 2 or 4:
-            # no compact storage), on the Spark workers. The K2/K3 pass (#619) runs the
-            # K2/K3 packages on the coordinator only (no Spark layouts yet, #630).
+            # expert packages. MC EXL3 quants (#610, #614, #726) add their routed
+            # exl3-qwen4moe package: K4 (MCG/MUL1 K4/K5 or FITQ t4/t6) and FITQ SyAv
+            # K2/K3 (t2/t3) run on the coordinator and, at an even Spark world (1, 2
+            # or 4: no compact storage), on the Spark workers. MCG/MUL1 K2 stay on
+            # the coordinator only (no Spark layouts yet, #630).
             if not 0 <= count <= 8:
                 raise ValueError(f'invalid Spark TP {count}')
             env['CUTEAFD_WIP_QWEN4_MOE_AOT'] = 'ON'
             if expert_format(family, values) == 'exl3':
                 suffix = exl3_codebook_suffix(family, values)
-                scopes.add(qwen4_moe_exl3_package(values, suffix))
+                package = qwen4_moe_exl3_package(values, suffix)
+                scopes.add(package)
                 if count:
-                    if qwen4_moe_exl3_bits(values) != 4:
-                        raise ValueError(f'Qwen4 MoE MC K2/K3 EXL3 experts have no Spark layout yet (#630; Spark TP {count})')
+                    if package not in ('qwen4moe:exl3-k45', 'qwen4moe:exl3-k45-mul1',
+                                       'qwen4moe:exl3-k46-fitq', 'qwen4moe:exl3-k23-fitq'):
+                        raise ValueError(f'Qwen4 MoE MC {package} experts have no Spark layout yet (#630; Spark TP {count})')
                     if count not in (1, 2, 4):
                         raise ValueError(f'Qwen4 MoE MC EXL3 Spark experts need 1, 2 or 4 Sparks, not {count}')
                     counts.add(f'qwen4moe={count}')
