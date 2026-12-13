@@ -254,10 +254,9 @@ impl Qwen4MoeFp8 {
 /// ([`super::core::compact_core_shape`]) as trellis at the view's width in the routed
 /// codebook instead of BF16. `fp8-compact` reads the original view's BF16 keep-list, which
 /// the engine converts at load to block FP8 ([`super::core::fp8_projections`], #613). The
-/// routed trellis storage itself is validated by the expert catalog. The native MTP module
-/// stays in source BF16, its routed experts as two fused stacks
-/// (`mtp.layers.0.mlp.experts.{gate_up,down}_proj`): inventoried, never run (#615; DFlash2
-/// speculates).
+/// routed trellis storage itself is validated by the expert catalog. The native MTP layer's
+/// own routed experts (`mtp.layers.0.mlp.experts.*`) take the same per-expert EXL3 check and
+/// run whole on RTX rank 0 from the target's package (#615).
 #[derive(Debug)]
 pub struct Qwen4MoeMc {
     pub geometry: Qwen4Config,
@@ -558,7 +557,15 @@ impl Headers<'_> {
     fn experts(&mut self, root: &str, cfg: &Qwen4Config, mtp: bool) -> Result<u64, InventoryError> {
         match self.routed {
             Publication::Fp8 => self.fp8_experts(root, cfg),
-            Publication::Exl3 if mtp => Ok(self.consume_prefix(&format!("{root}.mlp.experts."))),
+            // Original and legacy compact views retain exactly two source BF16 stacks.
+            // Any partial EXL3 inventory (including a missing first trellis) must fail.
+            Publication::Exl3 if mtp && self.checkpoint.header(&format!("{root}.mlp.experts.gate_up_proj")).is_some() => {
+                let (h, i) = (cfg.hidden, cfg.moe_intermediate);
+                self.bf16(&format!("{root}.mlp.experts"), &[
+                    ("gate_up_proj", &[cfg.experts, 2 * i, h]),
+                    ("down_proj", &[cfg.experts, h, i]),
+                ])
+            }
             Publication::Exl3 => self.exl3_experts(root, cfg),
         }
     }
@@ -604,21 +611,6 @@ impl Headers<'_> {
             return Err(InventoryError::Unexpected(name.clone()));
         }
         Ok(bytes)
-    }
-
-    /// Consume every header under `prefix` (the MTP layer's routed experts, not run).
-    fn consume_prefix(&mut self, prefix: &str) -> u64 {
-        let checkpoint = self.checkpoint;
-        let mut bytes = 0;
-        for t in &checkpoint.tensors {
-            if t.meta.name.starts_with(prefix) && self.consumed.insert(&t.meta.name) {
-                bytes += t.meta.byte_length;
-            }
-        }
-        for name in checkpoint.weight_map.keys().filter(|name| name.starts_with(prefix)) {
-            self.consumed.insert(name);
-        }
-        bytes
     }
 
     fn vision(&mut self, h: usize) -> Result<u64, InventoryError> {

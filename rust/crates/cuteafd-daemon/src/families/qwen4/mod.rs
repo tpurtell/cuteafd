@@ -1368,11 +1368,13 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
                 // fp8-compact converts the original BF16 keep-list to block FP8 at load and runs
                 // it through the shared native FP8 programs between the same stages (#613).
                 cuteafd_loader::families::qwen4::moe_fp8::Publication::Exl3 => {
-                    ensure!(args.mtp == 0, "Qwen4 MoE MC quants keep the native MTP layer's routed experts in source \
-                        BF16 fused stacks, which have no engine path; set SPECULATOR=dflash2 or off");
+                    ensure!(args.mtp == 0 || matches!(args.core_view,
+                        cuteafd_loader::plan::checkpoint::CoreView::K8Compact |
+                        cuteafd_loader::plan::checkpoint::CoreView::K6Compact),
+                        "Qwen4 MoE native MTP needs quantized MTP experts in a compact view; BF16 fused stacks require DFlash2 or off");
                     checkpoint = cuteafd_loader::plan::files::open_role_view(&view,
                         cuteafd_loader::plan::files::ReadRole::Coordinator { local_experts: args.local_experts,
-                            speculator: false })?;
+                            speculator: args.mtp > 0 })?;
                     (cuteafd_core::ExpertGeometry::QWEN4_MOE, None)
                 }
             }
@@ -1947,6 +1949,7 @@ impl Opened {
                     plan.shape.prefill_rows.max(plan.shape.decode_rows),
                     args.fitq_prefill,
                 )?
+                .with_mtp(catalog, Some(&args.manifest), plan.shape.mtp)?
                 .with_sparks(
                     catalog,
                     Some(&args.manifest),
@@ -2279,7 +2282,8 @@ impl Opened {
             moe_experts: exec.exl3.is_none().then(|| admitted_experts.clone()),
             exl3_spark: (!exec.exl3_spark.is_empty()).then(|| exec.exl3_spark.clone()),
             spark_sessions: spark_sessions.map(|sessions| sessions.to_vec()),
-            draft_budget: 0,
+            // An MC checkpoint's native MTP routed owner (arena plus workspace) on rank 0.
+            draft_budget: exec.exl3_mtp.as_ref().map_or(Ok(0), |mtp| usize::try_from(mtp.budget))?,
         };
         let raw_streams: Vec<_> = streams.iter().map(|s| s.raw).collect();
         let program_refs: Vec<_> = programs.iter().collect();

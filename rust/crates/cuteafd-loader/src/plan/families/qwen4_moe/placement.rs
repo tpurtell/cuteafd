@@ -344,6 +344,7 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
                     shape.prefill_rows.max(shape.decode_rows),
                     opts.fitq_prefill,
                 )?
+                .with_mtp(catalog, opts.workspace_manifest.as_deref(), shape.mtp)?
                 .with_sparks(
                     catalog,
                     opts.workspace_manifest.as_deref(),

@@ -110,8 +110,8 @@ impl<'a> Qwen4Engine<'a> {
         ensure!(charges.ranks.len() == self.gdn_banks.len(), "Qwen4 MoE compact admitted rank count");
         ensure!(charges.programs.iter().all(|name| programs.contains(name)),
             "Qwen4 MoE compact programs differ from the loaded-code charge");
-        ensure!(!self.bucketed && self.weights.mtp.is_none(),
-            "Qwen4 MoE compact views run exact-row decode graphs without native MTP");
+        ensure!(!self.bucketed,
+            "Qwen4 MoE compact views run exact-row decode graphs");
         let mut ranks = Vec::with_capacity(self.gdn_banks.len());
         for rank in 0..self.gdn_banks.len() {
             let bank = &self.gdn_banks[rank];
