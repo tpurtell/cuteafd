@@ -2684,12 +2684,13 @@ pub fn exl3_codebook(name: &str, n: usize, k: usize, bits: usize, codebook: &str
 
 /// A complete synthetic MC checkpoint of Qwen4-35B-A3B in the #607 contract (section 5):
 /// every tensor of the official publication at its exact header, with the target layers'
-/// routed experts as per-expert uniform K`bits` EXL3 in `codebook` (the MTP layer's experts
-/// stay K4, as MCQ writes the K2/K3 passes, #619), the PLE table as 128 unscaled E4M3 shards
-/// plus one BF16 scale, and three core views (BF16 original, K6/K8 trellis over the
-/// keep-list). Headers only: payloads are sparse holes.
+/// routed experts as per-expert uniform K`bits` EXL3 in `codebook`, the MTP module in source
+/// BF16 with its routed experts as the two fused HF stacks every published MC quant keeps
+/// (`mtp.layers.0.mlp.experts.gate_up_proj` [E, 2I, H] and `down_proj` [E, H, I]), the PLE
+/// table as 128 unscaled E4M3 shards plus one BF16 scale, and three core views (BF16
+/// original, K6/K8 trellis over the keep-list). Headers only: payloads are sparse holes.
 pub fn write_qwen4_moe_mc_snapshot(dir: &Path, codebook: &'static str, bits: usize) {
-    header_templates::snapshot(dir, &format!("qwen4-moe-mc-{codebook}-k{bits}-v1"), |dir| {
+    header_templates::snapshot(dir, &format!("qwen4-moe-mc-{codebook}-k{bits}-v2"), |dir| {
         write_qwen4_moe_mc_snapshot_uncached(dir, codebook, bits)
     });
 }
@@ -2743,10 +2744,14 @@ fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, bits: usize)
                 }
                 tensors.push(t(name, "BF16", &shape));
             }
-            let width = if root == "mtp" { 4 } else { bits };
+            if root == "mtp" {
+                tensors.push(t(format!("{stem}.mlp.experts.gate_up_proj"), "BF16", &[cfg.experts, 2 * i, h]));
+                tensors.push(t(format!("{stem}.mlp.experts.down_proj"), "BF16", &[cfg.experts, h, i]));
+                continue;
+            }
             for expert in 0..cfg.experts {
                 for (proj, n, k) in [("gate", i, h), ("up", i, h), ("down", h, i)] {
-                    tensors.extend(exl3_codebook(&format!("{stem}.mlp.experts.{expert}.{proj}_proj"), n, k, width,
+                    tensors.extend(exl3_codebook(&format!("{stem}.mlp.experts.{expert}.{proj}_proj"), n, k, bits,
                         codebook));
                 }
             }

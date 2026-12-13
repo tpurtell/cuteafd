@@ -1367,8 +1367,8 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
                 // fp8-compact converts the original BF16 keep-list to block FP8 at load and runs
                 // it through the shared native FP8 programs between the same stages (#613).
                 cuteafd_loader::families::qwen4::moe_fp8::Publication::Exl3 => {
-                    ensure!(args.mtp == 0, "Qwen4 MoE native MTP is not run with MC EXL3 routed experts; set \
-                        SPECULATOR=off or DFlash2");
+                    ensure!(args.mtp == 0, "Qwen4 MoE MC quants keep the native MTP layer's routed experts in source \
+                        BF16 fused stacks, which have no engine path; set SPECULATOR=dflash2 or off");
                     checkpoint = cuteafd_loader::plan::files::open_role_view(&view,
                         cuteafd_loader::plan::files::ReadRole::Coordinator { local_experts: args.local_experts,
                             speculator: false })?;

@@ -254,8 +254,10 @@ impl Qwen4MoeFp8 {
 /// ([`super::core::compact_core_shape`]) as trellis at the view's width in the routed
 /// codebook instead of BF16. `fp8-compact` reads the original view's BF16 keep-list, which
 /// the engine converts at load to block FP8 ([`super::core::fp8_projections`], #613). The
-/// routed trellis storage itself is validated by the expert catalog; the native MTP layer's
-/// own routed experts are inventoried but not run (#615).
+/// routed trellis storage itself is validated by the expert catalog. The native MTP module
+/// stays in source BF16, its routed experts as two fused stacks
+/// (`mtp.layers.0.mlp.experts.{gate_up,down}_proj`): inventoried, never run (#615; DFlash2
+/// speculates).
 #[derive(Debug)]
 pub struct Qwen4MoeMc {
     pub geometry: Qwen4Config,

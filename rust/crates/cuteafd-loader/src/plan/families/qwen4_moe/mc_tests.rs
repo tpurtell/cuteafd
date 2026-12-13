@@ -1,9 +1,10 @@
 //! MC EXL3 quants of Qwen4-35B-A3B over a synthetic checkpoint in the #607 contract: MCG,
 //! MUL1 and FITQ K4 experts (#610), MCG and MUL1 K2 and FITQ SyAv K2/K3 (#619)
-//! and K2.5 (t2p5, width key 25, #631), each with
-//! K4 MTP-layer experts. The loader, catalog, plan and the QwenMoe recipe's EXL3 routed
-//! owners at CORE_VIEW=original on 1 and 2 RTX, the K8/K6 compact trellis core views'
-//! header inventory and plan acceptance, and fp8-compact's block-FP8 keep-list (#613).
+//! and K2.5 (t2p5, width key 25, #631), each with the MTP module's routed experts in
+//! source BF16 fused stacks (no engine path: DFlash2 speculates). The loader, catalog,
+//! plan and the QwenMoe recipe's EXL3 routed owners at CORE_VIEW=original on 1 and 2 RTX,
+//! the K8/K6 compact trellis core views' header inventory and plan acceptance, and
+//! fp8-compact's block-FP8 keep-list (#613).
 use super::*;
 use crate::families::qwen4::moe_fp8::{InventoryError, Publication, Qwen4MoeMc};
 use crate::plan::checkpoint::{CheckpointView, CoreView};
@@ -212,7 +213,7 @@ fn mc_views_plan_with_every_tensor_classified() -> anyhow::Result<()> {
             let head = report.components.iter().find(|c| c.component == Component::LmHead)
                 .unwrap_or_else(|| panic!("{codebook} {view:?}: no lm_head component"));
             assert_eq!(head.rejected, 0, "{codebook} {view:?}: {:?}", head.rejections);
-            // Native MTP experts are refused with EXL3 routed experts (DFlash2 speculates).
+            // The BF16 fused native MTP experts are refused (DFlash2 speculates).
             let rejected = report.components.iter()
                 .filter(|c| c.rejected > 0 && c.component != Component::SpeculatorExpert)
                 .map(|c| (c.component, c.rejections.first())).collect::<Vec<_>>();
@@ -223,7 +224,7 @@ fn mc_views_plan_with_every_tensor_classified() -> anyhow::Result<()> {
 }
 
 /// Each quant's target-layer widths select its package's decoder tiers; the MTP layer's
-/// K4 experts sit in the catalog as draft stage 0 without widening them (#619).
+/// BF16 fused experts are no EXL3 module, so the catalog holds no draft stage (#615).
 #[test]
 fn mc_expert_catalog_selects_the_qwen4moe_package_per_quant() -> anyhow::Result<()> {
     for quant in &QUANTS {
@@ -241,7 +242,7 @@ fn mc_expert_catalog_selects_the_qwen4moe_package_per_quant() -> anyhow::Result<
         let widths = |prefix: &str| exl3.projections.values().filter(|p| p.name.starts_with(prefix))
             .map(|p| p.bits).collect::<std::collections::BTreeSet<_>>();
         assert_eq!(widths("model.language_model.layers."), std::collections::BTreeSet::from([bits]));
-        assert_eq!(widths("mtp.layers.0."), std::collections::BTreeSet::from([4]), "{codebook} K{bits}");
+        assert!(widths("mtp.").is_empty() && shape.draft_stages == 0, "{codebook} K{bits}");
         // FITQ SyAv projections are the t2/t2p5/t3 codes, with their row scales.
         if codebook == "fitq" {
             let code = if bits == FITQ_T2P5 { "fitq_t2p5".to_owned() } else { format!("fitq_t{bits}") };
@@ -291,7 +292,7 @@ fn mc_plan_routes_experts_to_the_quant_package_and_accepts_compact_views() -> an
         assert!(contract.spark_worlds == worlds && contract.local.is_ok(), "{codebook} K{bits}: {contract:?}");
         let routed = report.components.iter().find(|c| c.component == Component::RoutedExpert).unwrap();
         assert_eq!(routed.rejected, 0, "{codebook} K{bits}: {:?}", routed.rejections);
-        // The native MTP layer's EXL3 experts are not run (optional; DFlash2 speculates).
+        // The native MTP layer's BF16 fused experts have no engine path (optional; DFlash2 speculates).
         let mtp = report.components.iter().find(|c| c.component == Component::SpeculatorExpert).unwrap();
         assert!(mtp.rejections.iter().any(|r| r.reason.contains("DFlash2")), "{:?}", mtp.rejections);
         // Compact views: every keep-list trellis module is accepted at every routed width; only
@@ -785,7 +786,7 @@ fn mc_fp8_compact_wide_decode_binds_the_m128_gemv_stage() -> anyhow::Result<()> 
 
 /// The three real MC publications' headers at fp8-compact, planned end to end: nothing
 /// unclassified, the whole 261-projection keep-list converted from BF16, and only the native
-/// MTP experts (not run with EXL3 routed experts) rejected, exactly as at the original view.
+/// MTP experts (source BF16 fused stacks, no engine path) rejected, exactly as at the original view.
 #[test]
 #[ignore = "requires CUTEAFD_QWEN4_MC_SNAPSHOTS: colon-separated installed Qwen4-35B-A3B MC snapshots"]
 fn installed_mc_snapshots_plan_fp8_compact() -> anyhow::Result<()> {

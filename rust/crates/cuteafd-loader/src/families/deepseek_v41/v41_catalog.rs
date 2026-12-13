@@ -1512,9 +1512,10 @@ fn read_qwen4_expert_catalog(snapshot: &Path, config: &serde_json::Value,
 /// per-expert EXL3 projections (`model.language_model.layers.{L}.mlp.experts.{E}.{gate,up,down}_proj`):
 /// uniform K4 MCG or MUL1 (`qwen4moe:exl3-k45[-mul1]`), K2 MCG or MUL1
 /// (`qwen4moe:exl3-k23[-mul1]`), FITQ t4 (`qwen4moe:exl3-k46-fitq`) or FITQ SyAv t2/t3
-/// (`qwen4moe:exl3-k23-fitq`). The native MTP layer's experts (K4 in every quant) are not a
-/// routed owner and do not select the decoder tiers. The official FP8 release's experts
-/// are the unit-major `qwen4moe:fp8` sets (`moe_experts::mount::ExpertSources`).
+/// (`qwen4moe:exl3-k23-fitq`). Every quant keeps the native MTP layer's experts in source
+/// BF16 fused stacks (`mtp.layers.0.mlp.experts.{gate_up,down}_proj`), no EXL3 module: they
+/// are no routed owner and never select the decoder tiers. The official FP8 release's
+/// experts are the unit-major `qwen4moe:fp8` sets (`moe_experts::mount::ExpertSources`).
 fn read_qwen4_moe_expert_catalog(snapshot: &Path, config: &serde_json::Value,
     checkpoint: Option<&crate::plan::Checkpoint>) -> Result<OfficialV41Catalog> {
     let cfg = crate::families::qwen4::Qwen4Config::from_moe_hf(config)?;

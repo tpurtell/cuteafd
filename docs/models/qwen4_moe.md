@@ -106,8 +106,10 @@ with `ATTENTION_PLACEMENT=layers`, all experts local, no Sparks
 [max](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-max.config),
 [FITQ](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-max.config)).
-Native MTP does not run with EXL3 experts yet: use the default external
-DFlash2 drafter or `SPECULATOR=off`. `k8-compact` and `k6-compact` store the
+Every MC quant keeps the MTP module in source BF16, its routed experts as two
+fused stacks (`mtp.layers.0.mlp.experts.gate_up_proj` and `down_proj`), which have
+no engine path: native MTP is refused by name, so use the default external
+DFlash2 drafter or `SPECULATOR=off` (#615). `k8-compact` and `k6-compact` store the
 whole core keep-list (`lm_head`; GDN `in_proj_qkv`/`in_proj_z`/`out_proj`;
 attention `q`/`k`/`v`/`index_qk`/`o_proj`; shared-expert `gate`/`up`/`down_proj`)
 as K8 or K6 trellis in the experts' codebook. Both views serve on 1 and 2 RTX
@@ -144,13 +146,13 @@ recipe at all yet (#630).
 The second MCQ pass (#619) adds 2-bit quants of every codebook and one 3-bit
 FITQ point: `wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K2-MC`, `-MUL1-K2-MC`,
 `-FITQ-K2-MC` and `-FITQ-K3-MC`. Their target layers' routed experts are K2
-(MCG, MUL1) or FITQ SyAv t2/t3; the MTP layer's experts stay K4 and do not
-select the package. The routed packages are `exl3-qwen4moe-k23`,
-`exl3-qwen4moe-k23-mul1` and `exl3-qwen4moe-k23-fitq` (one package for FITQ
-K2 and K3). FITQ SyAv decodes in the cooperative kernel and prefills on the
-warp-specialized kernel, with the same `m<capacity>-a8` siblings as FITQ K4, so
-`FITQ_PREFILL=int8` (default) runs routed prefill units above 128 rows on the
-FITQ WS A8 exports (#629). Core views (original, k8-compact, k6-compact) and RTX layouts as above
+(MCG, MUL1) or FITQ SyAv t2/t3; the MTP layer's experts stay BF16 as above. The
+routed packages are `exl3-qwen4moe-k23`, `exl3-qwen4moe-k23-mul1` and
+`exl3-qwen4moe-k23-fitq` (one package for FITQ K2 and K3). FITQ SyAv decodes in
+the cooperative kernel and prefills on the warp-specialized kernel, with the
+same `m<capacity>-a8` siblings as FITQ K4, so `FITQ_PREFILL=int8` (default) runs
+routed prefill units above 128 rows on the FITQ WS A8 exports (#629). Core views
+(original, k8-compact, k6-compact) and RTX layouts as above
 ([MCG-K2](../../examples/configs/qwen4-35b-a3b-mcg-k2-mc-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-mcg-k2-mc-max.config),
 [MUL1-K2](../../examples/configs/qwen4-35b-a3b-mul1-k2-mc-min.config) /

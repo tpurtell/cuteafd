@@ -285,7 +285,8 @@ impl FamilyModel for Model {
                     format!("{stem} needs BF16 {shape:?}, found {}", describe(operand)))
             }
             Component::SpeculatorExpert if self.publication == Publication::Exl3 => Err(
-                "Qwen4 MoE native MTP is not run with MC EXL3 routed experts yet; speculate with DFlash2".into()),
+                "Qwen4 MoE MC quants keep the native MTP layer's routed experts in source BF16 fused stacks, which \
+                    have no engine path; speculate with DFlash2".into()),
             Component::SpeculatorExpert => {
                 if self.cfg.mtp_layers != 1 {
                     return Err(format!("Qwen4 MoE native MTP requires exactly 1 MTP layer, found {}", self.cfg.mtp_layers));

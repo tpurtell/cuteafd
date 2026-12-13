@@ -283,9 +283,10 @@ impl Opened {
         let whole_package = |args: &EngineArgs, catalog: &OfficialV41Catalog| if moe {
             cuteafd_loader::placement::rtx_onboard::exl3_rank_package(catalog, Some(&args.manifest), 1)
         } else { whole_package(args, catalog) };
-        // Native MTP is refused for MC EXL3 experts at admission (#610 follow-up).
+        // MC quants' MTP experts are source BF16 fused stacks with no engine path: native MTP is
+        // refused at admission (#615).
         ensure!(!moe || (admitted.draft_budget == 0 && args.mtp == 0),
-            "Qwen4 MoE native MTP is not run with MC EXL3 routed experts");
+            "Qwen4 MoE MC quants run no native MTP (BF16 fused MTP experts); speculate with DFlash2");
         let gpus = devices.len();
         ensure!((1..=2).contains(&gpus) && streams.len() == gpus, "Qwen hybrid device/stream owners differ");
         let source = args.experts_snapshot.as_deref().unwrap_or(&args.snapshot);

@@ -1360,7 +1360,8 @@ impl<'a> QwenMoe<'a> {
             // The K4 recipes exist (#614), but this contract charges no Spark-side owner yet.
             return Err(Exl3SparkUnpriced { package, sparks: s.sparks }.into());
         }
-        ensure!(!s.mtp, "Qwen4 MoE native MTP is not run with MC EXL3 routed experts; set SPECULATOR=off or DFlash2");
+        ensure!(!s.mtp, "Qwen4 MoE MC quants keep the native MTP layer's routed experts in source BF16 fused stacks, \
+            which have no engine path; set SPECULATOR=dflash2 or off");
         ensure!(experts.ranks.len() == s.rtx && experts.layers == self.model.geometry().layers
             && experts.rows == s.prefill_rows.max(s.decode_rows),
             "Qwen4 MoE EXL3 owners differ from the admitted shape ({} ranks, {} layers, {} rows)",
