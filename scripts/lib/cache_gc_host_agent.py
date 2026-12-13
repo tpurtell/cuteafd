@@ -69,6 +69,9 @@ import tokenize
 DEFAULT_DAYS = 1.0
 REMOTE_CACHE_REL = 'Developer/cuteafd/peerswarm.state/caches'
 AUDIT_LOG_FILE = 'cache-gc-audit.jsonl'
+# Times to list and inspect all containers when one vanishes between the two commands.
+DOCKER_SNAPSHOT_ATTEMPTS = 5
+_NO_SUCH_OBJECT_RE = re.compile(r'(?:error: )?no such object: (\S+)', re.IGNORECASE)
 
 WIP_CONTAINER_RE = re.compile(
     r'^cuteafd-(coordinator|spark-expert)-wip(?:-([A-Za-z0-9][A-Za-z0-9._-]*))?$'
@@ -1843,22 +1846,66 @@ def docker_available(docker_bin: str = 'docker') -> bool:
     return shutil.which(docker_bin) is not None
 
 
+def _only_vanished_containers(stderr: str, ids: list[str]) -> bool:
+    """True when every error line of a failed `docker inspect` is "no such object" for an id we asked for."""
+    matches = [_NO_SUCH_OBJECT_RE.fullmatch(line.strip()) for line in stderr.splitlines() if line.strip()]
+    return bool(matches) and all(m is not None and m.group(1) in ids for m in matches)
+
+
+def _list_and_inspect(
+    docker_bin: str,
+    *inspect_args: str,
+    ps_timeout: int = 30,
+    inspect_timeout: int = 60,
+) -> tuple[list[str], str | None, str]:
+    """`docker ps -a`, then one `docker inspect` of every listed id. Returns (ids, stdout_or_None, error_msg).
+
+    A container that exits between the two commands makes inspect fail with "no such object". It is gone, but
+    the rest of that output is not used: the container may have been recreated under a new id with the same
+    mounts, and the old listing does not name the new one. List and inspect again instead, up to
+    DOCKER_SNAPSHOT_ATTEMPTS times. So a result always describes every container that existed at its own
+    listing, the same guarantee as when nothing vanishes. Containers started later are left to the mount and
+    /proc re-checks before each deletion, as before. Any other error fails at once.
+    """
+    error = ''
+    for _ in range(DOCKER_SNAPSHOT_ATTEMPTS):
+        try:
+            listed = subprocess.run(
+                [docker_bin, 'ps', '-a', '-q', '--no-trunc'],
+                capture_output=True, text=True, timeout=ps_timeout,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return [], None, f'docker ps failed: {exc}'
+        if listed.returncode != 0:
+            return [], None, f'docker ps exited {listed.returncode}: {listed.stderr.strip()}'
+        ids = listed.stdout.split()
+        if not ids:
+            return [], '', ''
+        try:
+            inspected = subprocess.run(
+                [docker_bin, 'inspect', *inspect_args, *ids],
+                capture_output=True, text=True, timeout=inspect_timeout,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return ids, None, f'docker inspect failed: {exc}'
+        if inspected.returncode == 0:
+            return ids, inspected.stdout, ''
+        error = f'docker inspect exited {inspected.returncode}: {inspected.stderr.strip()}'
+        if not _only_vanished_containers(inspected.stderr, ids):
+            break
+    return ids, None, error
+
+
 def docker_mounts(docker_bin: str = 'docker'):
     """Single-host compatibility API: mount sources of every container (None on docker failure)."""
     if not docker_available(docker_bin):
         return []
-    listed = subprocess.run([docker_bin, 'ps', '-a', '-q', '--no-trunc'], capture_output=True, text=True, timeout=60)
-    if listed.returncode:
+    _, stdout, _ = _list_and_inspect(
+        docker_bin, '--format', '{{range .Mounts}}{{.Source}}{{"\\n"}}{{end}}', ps_timeout=60,
+    )
+    if stdout is None:
         return None
-    ids = listed.stdout.split()
-    if not ids:
-        return []
-    inspected = subprocess.run([docker_bin, 'inspect', '--format',
-                                '{{range .Mounts}}{{.Source}}{{"\\n"}}{{end}}', *ids],
-                               capture_output=True, text=True, timeout=60)
-    if inspected.returncode:
-        return None
-    return sorted({real(line) for line in inspected.stdout.splitlines() if line.startswith('/')})
+    return sorted({real(line) for line in stdout.splitlines() if line.startswith('/')})
 
 
 def _parse_container_inspect_item(item: dict) -> ContainerInfo:
@@ -1934,29 +1981,13 @@ def _inspect_containers(
         if require_docker:
             return False, None, f'docker CLI not found ({docker_bin!r}); expected-docker host failing closed'
         return False, [], ''
-    try:
-        listed = subprocess.run(
-            [docker_bin, 'ps', '-a', '-q', '--no-trunc'],
-            capture_output=True, text=True, timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        return True, None, f'docker ps failed: {error}'
-    if listed.returncode != 0:
-        return True, None, f'docker ps exited {listed.returncode}: {listed.stderr.strip()}'
-    ids = listed.stdout.split()
+    ids, stdout, error_msg = _list_and_inspect(docker_bin)
+    if stdout is None:
+        return True, None, error_msg
     if not ids:
         return True, [], ''
     try:
-        inspected = subprocess.run(
-            [docker_bin, 'inspect', *ids],
-            capture_output=True, text=True, timeout=60,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        return True, None, f'docker inspect failed: {error}'
-    if inspected.returncode != 0:
-        return True, None, f'docker inspect exited {inspected.returncode}: {inspected.stderr.strip()}'
-    try:
-        raw_list = json.loads(inspected.stdout)
+        raw_list = json.loads(stdout)
     except ValueError as error:
         return True, None, f'docker inspect returned invalid JSON: {error}'
     if not isinstance(raw_list, list):
@@ -2019,29 +2050,13 @@ def _query_live_docker_mounts(
         if require_docker:
             return None, f'docker CLI not found ({docker_bin!r})'
         return [], ''
-    try:
-        listed = subprocess.run(
-            [docker_bin, 'ps', '-a', '-q', '--no-trunc'],
-            capture_output=True, text=True, timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        return None, f'docker ps failed: {error}'
-    if listed.returncode != 0:
-        return None, f'docker ps exited {listed.returncode}: {listed.stderr.strip()}'
-    ids = listed.stdout.split()
-    if not ids:
-        return [], ''
-    try:
-        inspected = subprocess.run(
-            [docker_bin, 'inspect', '--format',
-             '{{range .Mounts}}{{.Source}}{{"\\t"}}{{$.Name}}{{"\\n"}}{{end}}', *ids],
-            capture_output=True, text=True, timeout=45,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        return None, f'docker inspect mounts failed: {error}'
-    if inspected.returncode != 0:
-        return None, f'docker inspect mounts exited {inspected.returncode}: {inspected.stderr.strip()}'
-    stdout = inspected.stdout.strip()
+    _, output, error_msg = _list_and_inspect(
+        docker_bin, '--format', '{{range .Mounts}}{{.Source}}{{"\\t"}}{{$.Name}}{{"\\n"}}{{end}}',
+        inspect_timeout=45,
+    )
+    if output is None:
+        return None, error_msg
+    stdout = output.strip()
     if not stdout:
         return [], ''
     mounts: list[tuple[Path, str]] = []

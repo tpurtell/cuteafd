@@ -193,6 +193,30 @@ def test_run_deletes_idle_keeps_mounted_and_logs_one_line(cache, tmp_path):
     assert 'kept 1' in log[0]
 
 
+def test_docker_mounts_lists_again_when_a_container_vanishes(tmp_path):
+    """#585: "no such object" for a listed container means list again; with any other error it is a failure."""
+    docker = tmp_path / 'docker'
+    (tmp_path / 'kept').mkdir()
+
+    def run(extra=''):
+        (tmp_path / 'calls').write_text('')
+        docker.write_text(f"""#!/bin/sh
+if [ "$1" = ps ]; then
+    echo x >> {tmp_path}/calls
+    echo aaa
+    [ "$(wc -l < {tmp_path}/calls)" -gt 1 ] || echo bbb
+    exit 0
+fi
+echo {tmp_path}/kept
+case "$*" in *bbb*) echo "error: no such object: bbb" >&2; {extra} exit 1 ;; esac
+""")
+        docker.chmod(0o755)
+        return gc.docker_mounts(str(docker)), len((tmp_path / 'calls').read_text().split())
+
+    assert run() == ([tmp_path / 'kept'], 2)
+    assert run('echo "Error response from daemon: server error" >&2;') == (None, 1)
+
+
 def test_docker_failure_aborts_without_deleting(cache, tmp_path):
     result = run_script(cache, path=fake_docker(tmp_path, [], fail=True))
     assert result.returncode == 2

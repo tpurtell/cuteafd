@@ -336,14 +336,22 @@ def _make_fake_docker(
     top_map: dict[str, tuple[int, str]] | None = None,
     fail_ps: bool = False,
     fail_rm_ids: list[str] | None = None,
+    after_ps: list[dict] | None = None,
+    inspect_stderr: str = '',
 ) -> Path:
-    """Create a stateful fake `docker` executable supporting ps, inspect, top, stop, rm [-v]."""
+    """Create a stateful fake `docker` executable supporting ps, inspect, top, stop, rm [-v].
+
+    after_ps[n] changes the containers right after the n-th `ps` printed its list: ids under 'remove'
+    disappear and containers under 'add' start. inspect_stderr makes every inspect fail with that text too.
+    """
     bin_dir.mkdir(parents=True, exist_ok=True)
     state_file.write_text(json.dumps({
         'containers': containers,
         'top_map': top_map or {},
         'fail_ps': fail_ps,
         'fail_rm_ids': list(fail_rm_ids or []),
+        'after_ps': list(after_ps or []),
+        'inspect_stderr': inspect_stderr,
         'stopped': [],
         'removed': [],
         'rm_argvs': [],
@@ -367,6 +375,12 @@ def _make_fake_docker(
                 sys.exit(1)
             for c in state['containers']:
                 print(c['Id'])
+            if state.get('after_ps'):
+                change = state['after_ps'].pop(0)
+                state['containers'] = [
+                    c for c in state['containers'] if c['Id'] not in change.get('remove', [])
+                ] + change.get('add', [])
+                state_path.write_text(json.dumps(state, indent=2), encoding='utf-8')
             sys.exit(0)
         if cmd == 'inspect':
             # Strip optional --format <fmt> flags to find target IDs.
@@ -386,7 +400,12 @@ def _make_fake_docker(
             wanted = set(ids)
             out = [c for c in state['containers'] if c['Id'] in wanted or c['Name'].lstrip('/') in wanted]
             print(json.dumps(out))
-            sys.exit(0)
+            known = {{c['Id'] for c in out}} | {{c['Name'].lstrip('/') for c in out}}
+            errors = [f'error: no such object: {{i}}\\n' for i in ids if i not in known]
+            if state.get('inspect_stderr'):
+                errors.append(state['inspect_stderr'] + '\\n')
+            sys.stderr.write(''.join(errors))
+            sys.exit(1 if errors else 0)
         if cmd == 'top':
             cid = args[1]
             rc, txt = state.get('top_map', {{}}).get(cid, [0, 'PID PPID COMMAND COMMAND\\n101 100 sleep sleep infinity\\n'])
@@ -2000,6 +2019,131 @@ def test_phase2_rechecks_newly_mounted_ro_container_mid_loop(cluster, monkeypatc
     assert (wip_b / 'slot').exists()
     kept = {k['rel']: k['reasons'] for k in res['kept']}
     assert any('rechecked:mounted_by_container' in r for r in kept['builds/wip-bb-mounted-midloop'])
+
+
+def _apply_raptor(cluster, fake_dk):
+    return agent.run_host_agent({
+        'host': 'raptor',
+        'role': 'coordinator',
+        'mode': 'apply',
+        'actor': 'agy',
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0,
+        'no_placement_prune': True,
+        'cache_root': str(cluster['raptor_cache']),
+        'docker_bin': str(fake_dk),
+    })
+
+
+def test_container_vanishing_between_list_and_inspect_does_not_stop_the_cleanup(cluster):
+    """#585: a short-lived container exits between `docker ps` and `docker inspect` in the first pass, the
+    pass after the container phase and the re-check before a deletion. The cleanup still finishes."""
+    old = cluster['raptor_cache'] / 'builds/old-vanish'
+    _make_file(old / 'a')
+    _backdate_tree(old)
+    idle = _container_obj('1' * 64, 'cuteafd-coordinator-wip-old-idle', running=False, wip_instance='old-idle')
+    short = [_container_obj(c * 64, f'gate-{c}', running=True, cmd=['/bin/true']) for c in 'abc']
+    dk_state = cluster['tmp'] / 'dk_vanish.json'
+    fake_dk = _make_fake_docker(
+        cluster['tmp'] / 'dk_vanish_bin', dk_state, [idle, *short],
+        after_ps=[{'remove': ['a' * 64]}, {}, {'remove': ['b' * 64]}, {}, {'remove': ['c' * 64]}, {}],
+    )
+    res = _apply_raptor(cluster, fake_dk)
+    assert res['status'] == 'ok', res
+    assert not old.exists()
+    state = json.loads(dk_state.read_text())
+    assert state['removed'] == ['1' * 64]
+    # All three passes hit the race: the failed inspects still named the vanished container.
+    assert state['after_ps'] == [] and state['containers'] == []
+    assert [sum(c * 64 in ids for ids in state['inspect_calls']) for c in 'abc'] == [1, 3, 5]
+
+
+def test_container_recreated_between_list_and_inspect_still_protects_its_mount(cluster):
+    """#585: a container that vanishes and comes back under a new id keeps its mount protected."""
+    old = cluster['raptor_cache'] / 'builds/old-recreated'
+    _make_file(old / 'a')
+    _backdate_tree(old)
+    before = _container_obj('a' * 64, 'seal', running=True, cmd=['/bin/true'])
+    after = _container_obj('b' * 64, 'seal', running=True, cmd=['/bin/true'], extra_mounts=[(old, '/ro')])
+    # ps calls: first pass, after the container phase, then the re-check before the deletion.
+    fake_dk = _make_fake_docker(
+        cluster['tmp'] / 'dk_recreate_bin', cluster['tmp'] / 'dk_recreate.json', [before],
+        after_ps=[{}, {}, {'remove': ['a' * 64], 'add': [after]}],
+    )
+    res = _apply_raptor(cluster, fake_dk)
+    assert res['status'] == 'ok', res
+    assert (old / 'a').exists()
+    kept = {k['rel']: k['reasons'] for k in res['kept']}
+    assert any('rechecked:mounted_by_container' in r for r in kept['builds/old-recreated'])
+
+
+@pytest.mark.parametrize('remove, left', [('b', 'ac'), ('abc', '')])
+def test_docker_queries_list_again_when_containers_vanish(tmp_path, remove, left):
+    containers = [_container_obj(c * 64, f'n-{c}', running=True, extra_mounts=[(tmp_path / c, '/m')]) for c in 'abc']
+    for query in ('containers', 'mounts'):
+        fake_dk = _make_fake_docker(
+            tmp_path / query, tmp_path / f'{query}.json', containers,
+            after_ps=[{'remove': [c * 64 for c in remove]}],
+        )
+        if query == 'containers':
+            present, found, err = agent._inspect_containers(str(fake_dk))
+            assert (present, err, [c.name for c in found]) == (True, '', [f'n-{c}' for c in left])
+        else:
+            mounts, err = agent._query_live_docker_mounts(str(fake_dk))
+            assert err == '' and mounts == [(tmp_path / c, f'n-{c}') for c in left]
+
+
+@pytest.mark.parametrize('stderr', [
+    'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?',
+    'Error response from daemon: server error',
+    'error: no such object: ' + 'f' * 64,  # an id that was never asked for
+])
+def test_docker_inspect_errors_beside_a_vanished_container_still_abort(cluster, stderr):
+    old = cluster['raptor_cache'] / 'builds/old-mixed'
+    _make_file(old / 'a')
+    _backdate_tree(old)
+    containers = [_container_obj(c * 64, f'n-{c}', running=True) for c in 'ab']
+    dk_state = cluster['tmp'] / 'dk_mixed.json'
+    fake_dk = _make_fake_docker(
+        cluster['tmp'] / 'dk_mixed_bin', dk_state, containers,
+        after_ps=[{'remove': ['a' * 64]}], inspect_stderr=stderr,
+    )
+    res = _apply_raptor(cluster, fake_dk)
+    assert res['status'] == 'error' and stderr in res['error'], res
+    assert agent._query_live_docker_mounts(str(fake_dk))[0] is None
+    assert (old / 'a').exists()
+    assert len(json.loads(dk_state.read_text())['inspect_calls']) == 2  # one per query: no second try
+
+
+def test_docker_queries_give_up_when_containers_keep_vanishing_or_docker_goes_down(tmp_path):
+    tries = agent.DOCKER_SNAPSHOT_ATTEMPTS
+    ids = [f'{n:064x}' for n in range(tries + 1)]
+    containers = [_container_obj(i, f'n-{i[-2:]}', running=True) for i in ids]
+    dk_state = tmp_path / 'churn.json'
+    fake_dk = _make_fake_docker(
+        tmp_path / 'churn', dk_state, containers, after_ps=[{'remove': [i]} for i in ids],
+    )
+    mounts, err = agent._query_live_docker_mounts(str(fake_dk))
+    assert mounts is None and 'no such object' in err
+    assert len(json.loads(dk_state.read_text())['inspect_calls']) == tries
+
+    # Docker stops answering between the failed inspect and the second listing.
+    down = tmp_path / 'down'
+    down.mkdir()
+    (down / 'docker').write_text(textwrap.dedent(f"""\
+        #!/bin/sh
+        if [ "$1" = ps ]; then
+            [ -e {tmp_path}/listed ] && {{ echo "Cannot connect to the Docker daemon" >&2; exit 1; }}
+            touch {tmp_path}/listed
+            echo {ids[0]}
+            exit 0
+        fi
+        echo "error: no such object: {ids[0]}" >&2
+        exit 1
+    """))
+    (down / 'docker').chmod(0o755)
+    present, found, err = agent._inspect_containers(str(down / 'docker'))
+    assert (present, found) == (True, None) and 'docker ps exited 1: Cannot connect' in err
 
 
 def test_live_driver_processes_protect_remote_seed_containers(cluster):
