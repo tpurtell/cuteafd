@@ -576,8 +576,9 @@ impl<'a> Exl3Worker<'a> {
         banks.verify_bound(&bound)?;
         let selection = Exl3Banks::new(CAPACITY, layer_ids.len(), &groups)?;
         let (epilogue, input_format) = (Exl3Epilogue::Sum, Exl3InputFormat::Bf16);
-        let workspace = std::slice::from_ref(Self::bank_workspace(&manifests)?);
-        let budget = Exl3Workspace::plan_manifests(workspace, input_format, epilogue)?
+        let shared = Self::bank_workspace(&manifests)?;
+        let workspace = std::slice::from_ref(shared);
+        let budget = Exl3Workspace::plan_banks(shared, &manifests, input_format, epilogue)?
             .checked_add(CAPACITY * (Self::wire_row_bytes(input_format) + Self::topk() * 8))
             .context("Ling EXL3 worker workspace overflow")?;
         ensure!(budget <= available_bytes, "Ling EXL3 worker workspace exceeds device budget");

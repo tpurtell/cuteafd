@@ -758,6 +758,18 @@ impl<'a> Exl3Workspace<'a> {
             format == Exl3InputFormat::Fp8K32, epilogue)?)?)
     }
 
+    /// Same-capacity class banks over one arena planned from `shared` (one of
+    /// the banks): the shared scratch once, plus each bank's private storage.
+    pub(crate) fn plan_banks(shared: &serde_json::Value, banks: &[serde_json::Value], format: Exl3InputFormat,
+        epilogue: Exl3Epilogue) -> Result<usize> {
+        let arena = Self::layout(std::slice::from_ref(shared), epilogue)?.values().map(|(bytes, _)| bytes).sum::<usize>();
+        banks.iter().try_fold(arena, |total, bank| {
+            let private = Self::plan_manifests(std::slice::from_ref(bank), format, epilogue)?.checked_sub(arena)
+                .context("EXL3 bank plan is smaller than its shared arena")?;
+            total.checked_add(private).context("EXL3 bank workspace overflow")
+        })
+    }
+
     pub(crate) fn new(library: &'a NativeLibrary, directories: &[PathBuf],
         epilogue: Exl3Epilogue) -> Result<Rc<Self>> {
         Self::with_manifests(library, &Self::manifests(directories)?, epilogue)
@@ -2434,6 +2446,28 @@ mod tests {
         assert_eq!(sum.get("scratch"), partial.get("scratch"));
         assert_eq!(Exl3Workspace::plan(&directories, Exl3InputFormat::Bf16, Exl3Epilogue::PartialReplies)? + 16 * 64,
             Exl3Workspace::plan(&directories, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?);
+        Ok(())
+    }
+
+    /// Ling class banks share one m80 arena: the scratch is planned once and
+    /// each bank adds only its private LUT.
+    #[test]
+    fn same_capacity_class_banks_plan_one_arena_and_each_banks_lut() -> Result<()> {
+        let bank = |activation: &str| serde_json::json!({
+            "schema": "cuteafd.v41-exl3-aot.v1", "output_dtype": "bf16", "activation": activation,
+            "sparkinfer_revision": "test", "hidden": 8, "intermediate": 16,
+            "experts": 1, "capacity": 80, "top_k": 1, "bits": [4, 5],
+            "swiglu_limit": serde_json::Value::Null, "direct": false, "sms": 48,
+            "blocks_per_sm": 1, "objects": [],
+            "trellis_lut": {"file": "lut", "bytes": 32, "sha256": "test"},
+            "buffers": {
+                "scratch": {"bytes": 4096, "allocation": "scratch", "dtype": "f16", "zero_on_create": false},
+                "output": {"bytes": 1280, "allocation": "output", "dtype": "bf16", "zero_on_create": false}}});
+        let banks = [bank("silu"), bank("silu_post_clamp")];
+        let one = Exl3Workspace::plan_manifests(&banks[..1], Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
+        assert_eq!(one, 4096 + 1280 + 32);
+        assert_eq!(Exl3Workspace::plan_banks(&banks[0], &banks, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?,
+            one + 32);
         Ok(())
     }
 
