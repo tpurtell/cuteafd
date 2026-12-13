@@ -2720,7 +2720,7 @@ pub fn exl3_codebook(name: &str, n: usize, k: usize, bits: usize, codebook: &str
 /// original, K6/K8 trellis over the keep-list). Headers only: payloads are sparse holes.
 pub fn write_qwen4_moe_mc_snapshot(dir: &Path, codebook: &'static str, bits: usize) {
     header_templates::snapshot(dir, &format!("qwen4-moe-mc-{codebook}-k{bits}-v2"), |dir| {
-        write_qwen4_moe_mc_snapshot_uncached(dir, codebook, bits, false)
+        write_qwen4_moe_mc_snapshot_uncached(dir, codebook, bits, None)
     });
 }
 
@@ -2728,11 +2728,12 @@ pub fn write_qwen4_moe_mc_snapshot(dir: &Path, codebook: &'static str, bits: usi
 /// expert shard from both compact views at the target package's routed width.
 pub fn write_qwen4_moe_mc_snapshot_with_drafter(dir: &Path, codebook: &'static str, bits: usize) {
     header_templates::snapshot(dir, &format!("qwen4-moe-mc-{codebook}-k{bits}-drafter-v2"), |dir| {
-        write_qwen4_moe_mc_snapshot_uncached(dir, codebook, bits, true)
+        write_qwen4_moe_mc_snapshot_uncached(dir, codebook, bits, Some(bits))
     });
 }
 
-fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, bits: usize, drafter: bool) {
+pub(crate) fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, bits: usize, draft_bits: Option<usize>) {
+    let drafter = draft_bits.is_some();
     let mut native_draft = Vec::new();
     let mut compact_draft = Vec::new();
     use crate::families::qwen4::{Qwen4Attention, Qwen4Config};
@@ -2783,6 +2784,7 @@ fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, bits: usize,
                 }
                 tensors.push(t(name, "BF16", &shape));
             }
+            let bits = if root == "mtp" { draft_bits.unwrap_or(bits) } else { bits };
             let routed = if root == "mtp" {
                 let original = if drafter { &mut native_draft } else { &mut tensors };
                 original.push(t(format!("{stem}.mlp.experts.gate_up_proj"), "BF16", &[cfg.experts, 2 * i, h]));

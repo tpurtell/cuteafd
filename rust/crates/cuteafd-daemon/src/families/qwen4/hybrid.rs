@@ -290,6 +290,15 @@ impl Opened {
         ensure!((1..=2).contains(&gpus) && streams.len() == gpus, "Qwen hybrid device/stream owners differ");
         let source = args.experts_snapshot.as_deref().unwrap_or(&args.snapshot);
         let policy = PushPolicy::for_snapshot(source)?;
+        // The expert source can differ from the planned snapshot. Check before the
+        // empty-prefix shortcut as the whole draft is always resident on rank zero.
+        if moe && admitted.draft_budget > 0 {
+            use cuteafd_loader::placement::families::qwen4::moe_plan::MountMode;
+            match policy {
+                PushPolicy::Required => MountMode::PushGroup,
+                PushPolicy::Mount => MountMode::DirectMount,
+            }.check_exl3_mtp()?;
+        }
         let pushed = if let Some(experts) = push_plan(catalog, &layers, gpus, rows, args, Some(candidate))? {
             match policy.plan(|| CoordinatorPush::prepare_alone(source, Some(catalog), gpus, Some(experts)))? {
                 Some(push) => {

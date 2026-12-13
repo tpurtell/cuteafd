@@ -274,9 +274,9 @@ impl Exl3Experts {
         {
             ensure!(
                 self.tiers.contains(&p.bits),
-                "Qwen4 MoE MTP {} width {} is not in {}",
+                "Qwen4 MoE MTP {} width t{} is not in {}",
                 p.name,
-                p.bits,
+                crate::formats::exl3_storage::bits_tag(p.bits),
                 self.package()
             );
         }
@@ -1048,6 +1048,73 @@ mod tests {
     use super::*;
     use crate::placement::planner::{PhaseOrder, PrefillShape, Variable};
     use crate::plan::checkpoint::{CheckpointView, CoreView};
+
+    #[test]
+    fn qwen4_moe_mtp_refuses_mixed_package() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        crate::plan::testing::write_qwen4_moe_mc_snapshot_uncached(dir.path(), "mcg", 2, Some(4));
+        let catalog = crate::read_expert_catalog_view(&CheckpointView::select(
+            dir.path(),
+            CoreView::K8Compact,
+        )?)?;
+        let kit = tempfile::tempdir()?;
+        let manifest = kit.path().join("PROGRAMS.json");
+        crate::plan::testing::install_qwen4_moe_exl3_rtx_package(&manifest, "mcg", [2, 3]);
+        let mut target = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2048, Default::default())?;
+        let err = target.clone().with_mtp(&catalog, Some(&manifest), true).unwrap_err();
+        assert!(err.to_string().contains("width t4 is not in qwen4moe:exl3-k23"), "{err}");
+        target.codebook = crate::Exl3Codebook::Mul1;
+        let err = target.with_mtp(&catalog, Some(&manifest), true).unwrap_err();
+        assert!(err.to_string().contains("catalog disagrees with target package"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_moe_mtp_stays_local_with_spark_suffix() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        crate::plan::testing::write_qwen4_moe_mc_snapshot_with_drafter(dir.path(), "mcg", 4);
+        let catalog = crate::read_expert_catalog_view(&CheckpointView::select(
+            dir.path(),
+            CoreView::K8Compact,
+        )?)?;
+        let kit = tempfile::tempdir()?;
+        let manifest = kit.path().join("PROGRAMS.json");
+        crate::plan::testing::install_qwen4_moe_exl3_rtx_package(&manifest, "mcg", [4, 5]);
+        let both = Exl3Experts::read(&catalog, Some(&manifest), 40, 2, 2048, Default::default())?
+            .with_mtp(&catalog, Some(&manifest), true)?
+            .with_sparks(&catalog, Some(&manifest), 2, 2048, 1, 64, MountMode::DirectMount, Default::default())?;
+        for prefix in [0, 20] {
+            let mut contract = Contract {
+                phase_order: PhaseOrder::TARGET_THEN_DRAFT,
+                spark_reply_formats: None,
+                resident_weight_limit: None,
+                page_rows: 256,
+                pool_page_multiple: 1,
+                maximum_pages: 16,
+                gpus: 2,
+                variables: vec![
+                    Variable::Prefill(vec![PrefillShape { rows: 2048, waves: 1 }]),
+                    Variable::Lanes(vec![1]),
+                ],
+                requires: vec![],
+                components: vec![],
+            };
+            both.extend(&mut contract, &Activation::always(), prefix)?;
+            let facts = contract.facts(&[0, 0], 8)?;
+            both.check_ledger(&facts, prefix)?;
+            assert!(facts.allocations.iter().any(|a| a.category == Category::Drafter));
+            for a in &facts.allocations {
+                if a.category == Category::Drafter || a.id.contains(".mtp.") {
+                    assert_eq!(a.location.device, Device::Coordinator(0), "{}", a.id);
+                }
+            }
+            for rank in 0..2 {
+                assert!(facts.allocations.iter().any(|a| a.location == spark_location(rank)
+                    && a.category == Category::Experts && a.bytes > 0));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn qwen4_moe_mtp_checks_payloads_and_physical_requests() -> Result<()> {

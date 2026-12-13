@@ -2130,6 +2130,13 @@ fn qwen4_moe_mtp_layout_qualified(args: &PlanArgs) -> bool {
     args.rtx == 1 && !args.spark_range && args.spark_ranks.unwrap_or(args.available_sparks) == 0
 }
 
+fn qwen4_moe_auto_mtp(snapshot: &std::path::Path) -> Result<bool> {
+    use cuteafd_loader::families::qwen4::{Qwen4Config, moe_fp8::{Publication, Qwen4MoeFp8}};
+    let config = cuteafd_loader::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?;
+    // Only official FP8 has passed Gate A. MC compact MTP remains explicit-only.
+    Ok(Qwen4MoeFp8::publication(&config)? == Publication::Fp8 && Qwen4Config::from_config(&config)?.mtp_layers == 1)
+}
+
 fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &str,
     cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
     if family == "kimi_k3" {
@@ -2173,7 +2180,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         // Qwen4 MoE drafts with its native MTP by default only on qualified layouts (#551), and
         // only for the single-MTP-layer checkpoints its planner and resident loader accept.
         "qwen4_moe" if args.native_mtp_layers > 0 && qwen4_moe_mtp_layout_qualified(args)
-            && cuteafd_loader::families::qwen4::Qwen4Config::read(snapshot)?.mtp_layers == 1 => "mtp",
+            && qwen4_moe_auto_mtp(snapshot)? => "mtp",
         "deepseek_v4" | "deepseek_v41" if args.native_mtp_layers > 0 => "dspark",
         // The bundled 3-stage dSpark (width 7) is ERNIE's drafter; the planner charges its
         // weights, experts and context rings.
@@ -5939,10 +5946,44 @@ mod tests {
         assert_eq!(file_args(off, target.path()).unwrap().speculator, "off");
     }
 
+    fn qwen4_moe_fp8_config() -> serde_json::Value {
+        let mut cfg: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json")).unwrap();
+        let fp8: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../cuteafd-loader/tests/fixtures/qwen4_moe_fp8_first_expert.json")).unwrap();
+        cfg["quantization_config"] = fp8["quantization_config"].clone();
+        cfg
+    }
+
+    #[test]
+    fn qwen4_moe_mc_mtp_requires_explicit_opt_in_on_gate_a_layout() {
+        let target = tempfile::tempdir().unwrap();
+        let mut config = qwen4_moe_fp8_config();
+        for (publication, auto) in [("fp8", "mtp"), ("exl3", "off")] {
+            if publication == "exl3" {
+                config["quantization_config"] = serde_json::json!({"quant_method": "exl3", "codebook": "mcg"});
+            }
+            std::fs::write(target.path().join("config.json"), config.to_string()).unwrap();
+            for (cli, setting, expected) in [
+                ("auto", None, auto), ("auto", Some("auto"), auto),
+                ("auto", Some("mtp"), "mtp"), ("mtp", None, "mtp"),
+            ] {
+                let mut request = args(target.path(), 0, false);
+                request.rtx = 1;
+                request.spark_ranks = Some(0);
+                request.speculator = cli.into();
+                let cfg = setting.map(|v| std::collections::BTreeMap::from([("SPECULATOR".into(), v.into())]))
+                    .unwrap_or_default();
+                resolve_speculator(&mut request, target.path(), "qwen4_moe", &cfg).unwrap();
+                assert_eq!(request.speculator, expected, "{publication} {cli} {setting:?}");
+                assert_eq!(request.native_mtp_layers, if expected == "mtp" { 3 } else { 0 });
+            }
+        }
+    }
+
     #[test]
     fn qwen4_moe_auto_speculator_follows_checkpoint_mtp_layers_on_qualified_layouts() {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-            "/../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))).unwrap();
+        let fixture: serde_json::Value = qwen4_moe_fp8_config();
         // Two MTP layers are refused by the Qwen4 MoE planner/loader, so auto falls back to off;
         // explicit mtp keeps the planner's existing validation (resolution alone does not refuse it).
         for mtp_layers in [1, 0, 2] {
@@ -5975,8 +6016,7 @@ mod tests {
         // run-family picks the speculator from SPECULATOR alone (#595): neither the drafter
         // checkpoint key nor the removed DRAFT_MODEL_ID spelling turns Qwen4 MoE auto into DFlash2.
         let target = tempfile::tempdir().unwrap();
-        let mut config: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-            "/../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))).unwrap();
+        let mut config: serde_json::Value = qwen4_moe_fp8_config();
         config["text_config"]["mtp_num_hidden_layers"] = 1.into();
         std::fs::write(target.path().join("config.json"), config.to_string()).unwrap();
         for key in ["SPECULATOR_MODEL_ID", "DRAFT_MODEL_ID"] {
@@ -5993,7 +6033,7 @@ mod tests {
     fn qwen4_moe_auto_mtp_default_is_scoped_to_qualified_layouts() {
         let target = tempfile::tempdir().unwrap();
         std::fs::write(target.path().join("config.json"),
-            include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json")).unwrap();
+            qwen4_moe_fp8_config().to_string()).unwrap();
         // (rtx, exact Spark ranks, available Sparks, header-only range) -> auto result.
         // Only 1 RTX with no Spark experts is qualified (#333 Gate A); explicit mtp still plans.
         for (rtx, ranks, available, range, expected) in [
@@ -7398,7 +7438,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.json"),
-            include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"),
+            qwen4_moe_fp8_config().to_string(),
         ).unwrap();
         assert_eq!(kv_cache_keys("qwen4_moe"), &[GQA_KV_CACHE, DRAFT_KV_CACHE]);
         assert_eq!(kv_cache_keys("qwen4"), &[GQA_KV_CACHE]);
@@ -7467,7 +7507,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.json"),
-            include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"),
+            qwen4_moe_fp8_config().to_string(),
         ).unwrap();
 
         // 1. The default (auto) on the qualified 1 RTX/0 Spark layout drafts with the checkpoint's

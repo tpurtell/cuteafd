@@ -3081,7 +3081,7 @@ impl<'a> Qwen4Engine<'a> {
             decode_rows: self.decode_rows, kv_format: self.kv_format,
             ple: workspace_ple_for_owner(&self.cfg.ple_layers, &self.state_map, owner, engine_ple, mtp_only),
             mtp_only,
-            compact: self.weights.layers.iter().any(Qwen4Layer::compact),
+            compact: !mtp_only && self.weights.layers.iter().any(Qwen4Layer::compact),
             unit_prefill: self.prefill_shape.is_some(), host: self.host_upload_flags(),
             bf16_lead_head: owner == 0 && matches!(self.weights.head, Qwen4Head::Bf16(_)),
         }.create(t, decode, logit_rows, span, terminal_rows, units)

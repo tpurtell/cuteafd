@@ -98,6 +98,15 @@ pub enum MountMode {
     PushGroup,
 }
 
+impl MountMode {
+    /// Coordinator push currently transports only the MC backbone, even at zero RTX prefix.
+    pub fn check_exl3_mtp(self) -> Result<()> {
+        ensure!(self == Self::DirectMount,
+            "Qwen4 MoE MC EXL3 native MTP requires direct mount; SparkNest draft push is unsupported");
+        Ok(())
+    }
+}
+
 fn default_decode_rows() -> usize {
     DECODE_ROWS
 }
@@ -1246,6 +1255,9 @@ impl<'a> QwenMoe<'a> {
         // Spark ranks holding routed experts only (#614); fp8-compact stays RTX-only (#613).
         ensure!(!s.mtp || model.publication() != Publication::Exl3 || model.compact_core().is_some(),
             "Qwen4 MoE native MTP requires compact EXL3 experts; BF16 fused stacks require DFlash2 or off");
+        if s.mtp && model.publication() == Publication::Exl3 {
+            s.mount_mode.check_exl3_mtp()?;
+        }
         ensure!(model.split_core().is_none() || !s.live_core
             && (s.sparks == 0 || model.compact_core().is_some()),
             "Qwen4 MoE split core views (compact, fp8-compact) run on the RTX coordinators, \
@@ -1410,7 +1422,7 @@ impl<'a> QwenMoe<'a> {
             self.graph_census = GraphReserveSource::Default;
         }
         ensure!((1..=2).contains(&s.rtx) && !s.mtp && s.kv_format.bms_layout().is_none(),
-            "Qwen4 MoE DFlash2 needs one or two RTX coordinators or BMS KV");
+            "Qwen4 MoE DFlash2 needs one or two RTX coordinators without native MTP or BMS KV");
         ensure!(drafter.context_slots >= s.sequences as usize && drafter.sequences >= 1,
             "Qwen4 MoE DFlash2 context slots below the admitted sequences");
         if let Some((layout, marks)) = drafter.warm {
@@ -3404,6 +3416,13 @@ pub(crate) mod fixture {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[test]
+    fn qwen4_moe_mc_mtp_refuses_unpriced_draft_push() {
+        MountMode::DirectMount.check_exl3_mtp().unwrap();
+        let err = MountMode::PushGroup.check_exl3_mtp().unwrap_err();
+        assert!(err.to_string().contains("SparkNest draft push is unsupported"));
+    }
+
     pub(crate) use super::fixture::{build_union_program_kit, build_union_program_kit_with,
         synthetic_qwen4_moe_checkpoint};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};

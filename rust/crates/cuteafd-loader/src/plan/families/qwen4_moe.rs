@@ -413,8 +413,8 @@ impl FamilyModel for Model {
 fn mc_routed(operand: &QuantOperand, fitq_t2p5: bool, what: &str) -> Result<(), String> {
     require(operand.exl3_codebook().is_some_and(|(bits, codebook)| mc_package(bits, codebook, fitq_t2p5).is_some()), || format!(
         "{what} run EXL3 K4/K5 MCG or MUL1 (qwen4moe:exl3-k45[-mul1]), K2 MCG or MUL1 \
-         (qwen4moe:exl3-k23[-mul1]), FITQ t4/t6 (qwen4moe:exl3-k46-fitq) or FITQ SyAv t2/t3 \
-         (qwen4moe:exl3-k23-fitq); found {}", describe(operand)))
+         (qwen4moe:exl3-k23[-mul1]), FITQ t4/t6 (qwen4moe:exl3-k46-fitq), FITQ SyAv t2/t3 \
+         (qwen4moe:exl3-k23-fitq) or FITQ SyAv t2p5/t3 (qwen4moe:exl3-k2p53-fitq); found {}", describe(operand)))
 }
 
 /// The `qwen4moe` routed package decoding an MC expert projection of `bits` in `codebook`,
