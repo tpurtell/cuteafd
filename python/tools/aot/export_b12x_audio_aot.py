@@ -8935,6 +8935,23 @@ def write_identity(destination, manifest):
     return identity
 
 
+def _compile_legacy_audio_program(destination: Path, stem: str, symbol: str,
+                                  op: str, width: int, kernel: int, stride: int) -> None:
+    """Compile and export one legacy audio support kernel (tracked recipe for ProgramCache)."""
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_ptr
+    from cuda.bindings import driver as cuda
+    from b12x._lib.compiler import compile as compile_cute
+    from b12x.norm.audio import AudioSupport
+
+    pointers = [make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4) for _ in range(5)]
+    pointers.append(make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4))
+    program = compile_cute(AudioSupport(op, width, kernel, stride), *pointers,
+        cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(0), cutlass.Float32(1e-5), cuda.CUstream(0))
+    program.export_to_c(str(destination), stem, symbol)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -8960,12 +8977,7 @@ def main():
     capability = (args.capability // 10, args.capability % 10)
     describe_target(capability)
     import torch
-    import cutlass
-    import cutlass.cute as cute
-    from cutlass.cute.runtime import make_ptr
-    from cuda.bindings import driver as cuda
-    from b12x._lib.compiler import compile as compile_cute
-    from b12x.norm.audio import AudioQuery, AudioSupport
+    from b12x.norm.audio import AudioQuery
     destination = args.output_dir
     destination.mkdir(parents=True, exist_ok=True)
     if args.group == "pcm":
@@ -8980,8 +8992,6 @@ def main():
     import contextlib
     manifest_path = destination / "audio_support.json"
     manifest_path.unlink(missing_ok=True)
-    pointers = [make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4) for _ in range(5)]
-    pointers.append(make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4))
     _ec = sys.modules.get("_export_cache")
     program_cache = _ec.standalone_program_cache(destination) if _ec else None
     try:
@@ -8993,10 +9003,8 @@ def main():
                         "kernel": kernel, "stride": stride, "capability": list(capability)}
             reused = program_cache.lookup(identity) if program_cache is not None else None
             if reused is None:
-                with (program_cache.scope(recipe=AudioSupport) if program_cache is not None else contextlib.nullcontext()) as scope:
-                    program = compile_cute(AudioSupport(op, width, kernel, stride), *pointers,
-                        cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(0), cutlass.Float32(1e-5), cuda.CUstream(0))
-                    program.export_to_c(str(destination), stem, symbol)
+                with (program_cache.scope(recipe=_compile_legacy_audio_program) if program_cache is not None else contextlib.nullcontext()) as scope:
+                    _compile_legacy_audio_program(destination, stem, symbol, op, width, kernel, stride)
             check_wrapper((destination / (stem + ".h")).read_text(), symbol)
             if reused is None and program_cache is not None:
                 program_cache.store_program(identity, scope, [stem + ".o", stem + ".h"], {"stem": stem})

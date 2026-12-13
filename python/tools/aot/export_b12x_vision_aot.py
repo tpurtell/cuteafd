@@ -50,6 +50,48 @@ def tile_for_head_dim(head_dim):
     return (128, 128 if head_dim <= 64 else 64)
 
 
+def _compile_legacy_vision_attention(destination: Path, stem: str, symbol: str,
+                                     dim: int, tile: tuple[int, int]) -> None:
+    """Compile and export one legacy BF16 vision attention kernel (tracked recipe for ProgramCache)."""
+    import torch
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_ptr
+    from cuda.bindings import driver as cuda
+    from b12x._lib.compiler import compile as b12x_compile
+    from b12x.attention._shared.contiguous.api import _VarlenAttentionForwardLaunch
+
+    class VisionAttentionLaunch:
+        def __init__(self, dim, tile):
+            shape = (CAPACITY, HEADS, dim)
+            self.launch = _VarlenAttentionForwardLaunch(q_shape=shape, k_shape=shape, v_shape=shape,
+                cu_seqlens_q_shape=(2,), cu_seqlens_k_shape=(2,), dtype=torch.bfloat16,
+                causal=False, window_size_left=-1, window_size_right=-1,
+                has_attention_sink_bias=False, max_seqlen_q=CAPACITY, max_seqlen_k=CAPACITY,
+                tile_m=tile[0], tile_n=tile[1])
+
+        @cute.jit
+        def __call__(self, q_ptr: cute.Pointer, k_ptr: cute.Pointer,
+                     v_ptr: cute.Pointer, o_ptr: cute.Pointer, lse_ptr: cute.Pointer,
+                     cu_seqlens_q_ptr: cute.Pointer, cu_seqlens_k_ptr: cute.Pointer,
+                     attention_sink_bias_ptr: cute.Pointer, softmax_scale: cutlass.Float32,
+                     l2_cache_size: cutlass.Int32, current_stream: cuda.CUstream):
+            # The library launch annotates scale as Python float, unsupported by
+            # export_to_c. This ABI-only adapter preserves its kernel arithmetic.
+            # l2_cache_size is the launcher's runtime cudaDevAttrL2CacheSize.
+            self.launch(q_ptr, k_ptr, v_ptr, o_ptr, lse_ptr, cu_seqlens_q_ptr,
+                        cu_seqlens_k_ptr, attention_sink_bias_ptr, softmax_scale,
+                        l2_cache_size, current_stream)
+
+    pointers = [make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16) for _ in range(4)]
+    pointers += [make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4)]
+    pointers += [make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4) for _ in range(2)]
+    pointers += [make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4)]
+    program = b12x_compile(VisionAttentionLaunch(dim, tile), *pointers,
+                           cutlass.Float32(1.0), cutlass.Int32(0), cuda.CUstream(0))
+    program.export_to_c(str(destination), stem, symbol)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path)
@@ -93,34 +135,6 @@ def main():
     capability = (args.capability // 10, args.capability % 10)
     describe_target(capability)
     import torch
-    import cutlass
-    import cutlass.cute as cute
-    from cutlass.cute.runtime import make_ptr
-    from cuda.bindings import driver as cuda
-    from b12x._lib.compiler import compile as b12x_compile
-    from b12x.attention._shared.contiguous.api import _VarlenAttentionForwardLaunch
-
-    class VisionAttentionLaunch:
-        def __init__(self, dim, tile):
-            shape = (CAPACITY, HEADS, dim)
-            self.launch = _VarlenAttentionForwardLaunch(q_shape=shape, k_shape=shape, v_shape=shape,
-                cu_seqlens_q_shape=(2,), cu_seqlens_k_shape=(2,), dtype=torch.bfloat16,
-                causal=False, window_size_left=-1, window_size_right=-1,
-                has_attention_sink_bias=False, max_seqlen_q=CAPACITY, max_seqlen_k=CAPACITY,
-                tile_m=tile[0], tile_n=tile[1])
-
-        @cute.jit
-        def __call__(self, q_ptr: cute.Pointer, k_ptr: cute.Pointer,
-                     v_ptr: cute.Pointer, o_ptr: cute.Pointer, lse_ptr: cute.Pointer,
-                     cu_seqlens_q_ptr: cute.Pointer, cu_seqlens_k_ptr: cute.Pointer,
-                     attention_sink_bias_ptr: cute.Pointer, softmax_scale: cutlass.Float32,
-                     l2_cache_size: cutlass.Int32, current_stream: cuda.CUstream):
-            # The library launch annotates scale as Python float, unsupported by
-            # export_to_c. This ABI-only adapter preserves its kernel arithmetic.
-            # l2_cache_size is the launcher's runtime cudaDevAttrL2CacheSize.
-            self.launch(q_ptr, k_ptr, v_ptr, o_ptr, lse_ptr, cu_seqlens_q_ptr,
-                        cu_seqlens_k_ptr, attention_sink_bias_ptr, softmax_scale,
-                        l2_cache_size, current_stream)
 
     destination = args.output_dir
     destination.mkdir(parents=True, exist_ok=True)
@@ -148,6 +162,7 @@ def main():
         if torch.cuda.is_initialized():
             raise RuntimeError("offline vision export initialized CUDA")
         return
+    import contextlib
     _ec = sys.modules.get("_export_cache")
     program_cache = _ec.standalone_program_cache(destination) if _ec else None
     try:
@@ -161,15 +176,8 @@ def main():
                         "capacity": CAPACITY, "heads": HEADS, "capability": list(capability)}
             reused = program_cache.lookup(identity) if program_cache is not None else None
             if reused is None:
-                pointers = [make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16) for _ in range(4)]
-                pointers += [make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4)]
-                pointers += [make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4) for _ in range(2)]
-                pointers += [make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4)]
-                import contextlib
-                with (program_cache.scope(recipe=VisionAttentionLaunch) if program_cache is not None else contextlib.nullcontext()) as scope:
-                    program = b12x_compile(VisionAttentionLaunch(dim, tile), *pointers,
-                                           cutlass.Float32(1.0), cutlass.Int32(0), cuda.CUstream(0))
-                    program.export_to_c(str(destination), stem, symbol)
+                with (program_cache.scope(recipe=_compile_legacy_vision_attention) if program_cache is not None else contextlib.nullcontext()) as scope:
+                    _compile_legacy_vision_attention(destination, stem, symbol, dim, tile)
             header = (destination / (stem + ".h")).read_text()
             signature = re.search(r"static inline int32_t cute_dsl_" + symbol + r"_wrapper\(([^)]*)\)", header)
             if signature is None:

@@ -97,6 +97,85 @@ def dispatch_header(output: Path, manifest: dict) -> None:
     (output / 'v41_fp8_variants.h').write_text('\n'.join(lines) + '\n')
 
 
+def _compile_v41_fp8_variant(output: Path, name: str, n: int, k: int, capacity: int,
+                             groups: int, plan_sms: int, expected_m: int, all_m: bool,
+                             decode_mode: bool, decode_only: bool, fixed_output: bool,
+                             fixed_narrow: bool, label: str, device) -> dict:
+    """Compile one V4.1 FP8 projection variant and build its manifest entry (tracked recipe)."""
+    import torch
+    from b12x._lib.dense_gemm import compile_dense_gemm_mxfp8_aot
+    from b12x._lib.quant.mxfp8_rows import compile_mxfp8_rows_quant_aot
+    from b12x.gemm.wo_projection._quant_cute import compile_wo_grouped_quant_aot
+    from b12x.gemm._shared.block_fp8 import _block_fp8_linear_scratch_layout
+
+    quant = (compile_wo_grouped_quant_aot(groups=groups, group_width=k // groups)
+             if groups > 1 else compile_mxfp8_rows_quant_aot(
+                 size_k=k, scale_block_size=32, expected_m=expected_m, amax_floor=1e-4))
+    quant.export_to_c(str(output), label + '_quant', 'cuteafd_' + label + '_quant')
+    if groups > 1:
+        rope_quant = compile_wo_grouped_quant_aot(groups=groups, group_width=k // groups, row_frequencies=True)
+        rope_quant.export_to_c(str(output), label + '_quant_rope', 'cuteafd_' + label + '_quant_rope')
+    gemm, split_k = compile_dense_gemm_mxfp8_aot(size_m=capacity, size_n=n // groups, size_k=k // groups, num_groups=groups,
+                                      expected_m=expected_m, sfb_k_replicated=False, device=device,
+                                      return_split_k_metadata=True, sm_count=plan_sms,
+                                      **({"split_k_all_m": True} if all_m else {}))
+    if fixed_output and split_k != 1:
+        raise ValueError('decode output projection requires the unsplit m16 recipe')
+    if fixed_narrow and split_k != 4:
+        raise ValueError('decode narrow q_a/kv projection requires the uniform 4-slice split-K recipe')
+    if name in ("q_a", "kv") and not decode_mode and split_k != 1:
+        raise ValueError('prefill narrow q_a/kv projection must retain the unsplit recipe')
+    gemm.export_to_c(str(output), label + '_gemm', 'cuteafd_' + label + '_gemm')
+    layout = _block_fp8_linear_scratch_layout(tokens=capacity, in_features=k,
+                                            out_features=n, output_dtype=torch.bfloat16)
+    split_offset = ((layout.nbytes + 255) // 256) * 256 if split_k > 1 else 0
+    split_bytes = split_k * capacity * n * 4 if split_k > 1 else 0
+    group_layout = {}
+    if groups > 1:
+        values_bytes = capacity * k
+        row_scale_offset = (values_bytes + 255) // 256 * 256
+        mma_offset = (row_scale_offset + capacity * k // 32 + 255) // 256 * 256
+        mma_bytes = groups * ((capacity + 127) // 128) * 512 * (k // groups // 128)
+        output_offset = (mma_offset + mma_bytes + 255) // 256 * 256
+        group_layout = dict(groups=groups, activation_values_offset=0,
+                            activation_row_scales_offset=row_scale_offset,
+                            activation_mma_scales_offset=mma_offset,
+                            grouped_output_offset=output_offset,
+                            activation_scratch_bytes=output_offset,
+                            scratch_bytes=output_offset + capacity * n * 2,
+                            activation_mma_scale_shape=[32, 4, (capacity + 127) // 128, 4, k // groups // 128, groups])
+    variant_entry = {'capacity': capacity, 'plan_sms': 0, 'expected_m': expected_m, 'split_k_all_m': all_m, 'all_rows': fixed_output or fixed_narrow or capacity == 1, 'decode_only': decode_only, 'label': label, 'input_dim': k, 'output_dim': n,
+        'activation_scratch_bytes': layout.nbytes,
+        'scratch_bytes': split_offset + split_bytes if split_k > 1 else layout.nbytes,
+        'split_k_offset': split_offset, 'split_k_bytes': split_bytes,
+        'activation_values_offset': layout.x_values_offset_bytes,
+        'activation_row_scales_offset': layout.x_scale_rows_offset_bytes,
+        'activation_mma_scales_offset': layout.x_scale_mma_offset_bytes,
+        'activation_mma_scale_shape': list(layout.x_scale_mma_physical_shape),
+        'split_k_slices': split_k, 'gemm_output_dtype': 'FP32' if split_k > 1 else 'BF16', 'output_dtype': 'BF16', 'output_bytes': capacity * n * 2,
+        'quant_abi': validate_abi(output / (label + '_quant.h'), label + '_quant', 'group_quant' if groups > 1 else 'quant'),
+        'gemm_abi': validate_abi(output / (label + '_gemm.h'), label + '_gemm', 'gemm'), **group_layout}
+    if groups > 1:
+        variant_entry['quant_rope_abi'] = validate_abi(output / (label + '_quant_rope.h'), label + '_quant_rope', 'group_quant')
+    return variant_entry
+
+
+def _compile_v41_hc_project(output: Path) -> dict:
+    """Compile V4.1 hyper-connection projection kernel (tracked recipe for ProgramCache)."""
+    from b12x.norm.mhc._v41_project import compile_v41_mhc_project_aot
+    compile_v41_mhc_project_aot().export_to_c(str(output), 'v41_hc_project', 'cuteafd_v41_hc_project')
+    return {'split_k': 8, 'scratch_bytes_per_row': 1536,
+            'abi': validate_abi(output / 'v41_hc_project.h', 'v41_hc_project', 'hc_project')}
+
+
+def _compile_v41_hc_lagged(output: Path) -> dict:
+    """Compile V4.1 lagged hyper-connection kernel (tracked recipe for ProgramCache)."""
+    from b12x.norm.mhc._v41_lagged_aot import compile_v41_lagged_aot
+    compile_v41_lagged_aot().export_to_c(str(output), 'v41_hc_lagged', 'cuteafd_v41_hc_lagged')
+    return {'scratch_bytes_per_row': 8000, 'max_rows': 256,
+            'abi': validate_abi(output / 'v41_hc_lagged.h', 'v41_hc_lagged', 'hc_lagged')}
+
+
 def export(output: Path, rows: tuple[int, ...], projections=PROJECTIONS) -> None:
     os.environ['B12X_COMPILE_DISK_CACHE'] = '0'
     os.environ['B12X_COMPILE_MEMORY_CACHE'] = '0'
@@ -105,10 +184,6 @@ def export(output: Path, rows: tuple[int, ...], projections=PROJECTIONS) -> None
     describe_target('sm120')
     reference_sms = target_for('sm120').multi_processor_count
     import torch
-    from b12x._lib.dense_gemm import compile_dense_gemm_mxfp8_aot
-    from b12x._lib.quant.mxfp8_rows import compile_mxfp8_rows_quant_aot
-    from b12x.gemm.wo_projection._quant_cute import compile_wo_grouped_quant_aot
-    from b12x.gemm._shared.block_fp8 import _block_fp8_linear_scratch_layout
 
     device = torch.device('cuda', torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
@@ -165,6 +240,7 @@ def export(output: Path, rows: tuple[int, ...], projections=PROJECTIONS) -> None
                     'exporter': 'v41_fp8', 'label': label, 'name': name, 'n': n, 'k': k,
                     'capacity': capacity, 'groups': groups, 'plan_sms': plan_sms,
                     'expected_m': expected_m, 'all_m': all_m, 'decode_mode': decode_mode,
+                    'decode_only': decode_only, 'fixed_output': fixed_output, 'fixed_narrow': fixed_narrow,
                     'capability': [props.major, props.minor],
                 }
                 cached = program_cache.lookup(prog_identity) if program_cache is not None else None
@@ -172,56 +248,11 @@ def export(output: Path, rows: tuple[int, ...], projections=PROJECTIONS) -> None
                     manifest['variants'].append(cached)
                     print(f'exported {label}', flush=True)
                     continue
-                with (program_cache.scope() if program_cache is not None else contextlib.nullcontext()) as scope:
-                    quant = (compile_wo_grouped_quant_aot(groups=groups, group_width=k // groups)
-                             if groups > 1 else compile_mxfp8_rows_quant_aot(
-                                 size_k=k, scale_block_size=32, expected_m=expected_m, amax_floor=1e-4))
-                    quant.export_to_c(str(output), label + '_quant', 'cuteafd_' + label + '_quant')
-                    if groups > 1:
-                        rope_quant = compile_wo_grouped_quant_aot(groups=groups, group_width=k // groups, row_frequencies=True)
-                        rope_quant.export_to_c(str(output), label + '_quant_rope', 'cuteafd_' + label + '_quant_rope')
-                    gemm, split_k = compile_dense_gemm_mxfp8_aot(size_m=capacity, size_n=n // groups, size_k=k // groups, num_groups=groups,
-                                                      expected_m=expected_m, sfb_k_replicated=False, device=device,
-                                                      return_split_k_metadata=True, sm_count=plan_sms,
-                                                      **({"split_k_all_m": True} if all_m else {}))
-                    if fixed_output and split_k != 1:
-                        raise ValueError('decode output projection requires the unsplit m16 recipe')
-                    if fixed_narrow and split_k != 4:
-                        raise ValueError('decode narrow q_a/kv projection requires the uniform 4-slice split-K recipe')
-                    if name in ("q_a", "kv") and not decode_mode and split_k != 1:
-                        raise ValueError('prefill narrow q_a/kv projection must retain the unsplit recipe')
-                    gemm.export_to_c(str(output), label + '_gemm', 'cuteafd_' + label + '_gemm')
-                    layout = _block_fp8_linear_scratch_layout(tokens=capacity, in_features=k,
-                                                            out_features=n, output_dtype=torch.bfloat16)
-                    split_offset = ((layout.nbytes + 255) // 256) * 256 if split_k > 1 else 0
-                    split_bytes = split_k * capacity * n * 4 if split_k > 1 else 0
-                    group_layout = {}
-                    if groups > 1:
-                        values_bytes = capacity * k
-                        row_scale_offset = (values_bytes + 255) // 256 * 256
-                        mma_offset = (row_scale_offset + capacity * k // 32 + 255) // 256 * 256
-                        mma_bytes = groups * ((capacity + 127) // 128) * 512 * (k // groups // 128)
-                        output_offset = (mma_offset + mma_bytes + 255) // 256 * 256
-                        group_layout = dict(groups=groups, activation_values_offset=0,
-                                            activation_row_scales_offset=row_scale_offset,
-                                            activation_mma_scales_offset=mma_offset,
-                                            grouped_output_offset=output_offset,
-                                            activation_scratch_bytes=output_offset,
-                                            scratch_bytes=output_offset + capacity * n * 2,
-                                            activation_mma_scale_shape=[32, 4, (capacity + 127) // 128, 4, k // groups // 128, groups])
-                    variant_entry = {'capacity': capacity, 'plan_sms': 0, 'expected_m': expected_m, 'split_k_all_m': all_m, 'all_rows': fixed_output or fixed_narrow or capacity == 1, 'decode_only': decode_only, 'label': label, 'input_dim': k, 'output_dim': n,
-                        'activation_scratch_bytes': layout.nbytes,
-                        'scratch_bytes': split_offset + split_bytes if split_k > 1 else layout.nbytes,
-                        'split_k_offset': split_offset, 'split_k_bytes': split_bytes,
-                        'activation_values_offset': layout.x_values_offset_bytes,
-                        'activation_row_scales_offset': layout.x_scale_rows_offset_bytes,
-                        'activation_mma_scales_offset': layout.x_scale_mma_offset_bytes,
-                        'activation_mma_scale_shape': list(layout.x_scale_mma_physical_shape),
-                        'split_k_slices': split_k, 'gemm_output_dtype': 'FP32' if split_k > 1 else 'BF16', 'output_dtype': 'BF16', 'output_bytes': capacity * n * 2,
-                        'quant_abi': validate_abi(output / (label + '_quant.h'), label + '_quant', 'group_quant' if groups > 1 else 'quant'),
-                        'gemm_abi': validate_abi(output / (label + '_gemm.h'), label + '_gemm', 'gemm'), **group_layout}
-                    if groups > 1:
-                        variant_entry['quant_rope_abi'] = validate_abi(output / (label + '_quant_rope.h'), label + '_quant_rope', 'group_quant')
+                with (program_cache.scope(recipe=_compile_v41_fp8_variant) if program_cache is not None else contextlib.nullcontext()) as scope:
+                    variant_entry = _compile_v41_fp8_variant(
+                        output, name, n, k, capacity, groups, plan_sms, expected_m, all_m,
+                        decode_mode, decode_only, fixed_output, fixed_narrow, label, device,
+                    )
                 variant_entry = json.loads(json.dumps(variant_entry))
                 if program_cache is not None:
                     prog_files = [label + '_quant.o', label + '_quant.h', label + '_gemm.o', label + '_gemm.h']
@@ -235,11 +266,8 @@ def export(output: Path, rows: tuple[int, ...], projections=PROJECTIONS) -> None
       if cached_hc_proj is not None:
         manifest['hc_project'] = cached_hc_proj
       else:
-        with (program_cache.scope() if program_cache is not None else contextlib.nullcontext()) as scope:
-            from b12x.norm.mhc._v41_project import compile_v41_mhc_project_aot
-            compile_v41_mhc_project_aot().export_to_c(str(output), 'v41_hc_project', 'cuteafd_v41_hc_project')
-            hc_proj_meta = {'split_k': 8, 'scratch_bytes_per_row': 1536,
-                'abi': validate_abi(output / 'v41_hc_project.h', 'v41_hc_project', 'hc_project')}
+        with (program_cache.scope(recipe=_compile_v41_hc_project) if program_cache is not None else contextlib.nullcontext()) as scope:
+            hc_proj_meta = _compile_v41_hc_project(output)
         hc_proj_meta = json.loads(json.dumps(hc_proj_meta))
         if program_cache is not None:
             program_cache.store_program(hc_proj_id, scope, ['v41_hc_project.o', 'v41_hc_project.h'], hc_proj_meta)
@@ -250,11 +278,8 @@ def export(output: Path, rows: tuple[int, ...], projections=PROJECTIONS) -> None
         if cached_hc_lag is not None:
             manifest['hc_lagged'] = cached_hc_lag
         else:
-            with (program_cache.scope() if program_cache is not None else contextlib.nullcontext()) as scope:
-                from b12x.norm.mhc._v41_lagged_aot import compile_v41_lagged_aot
-                compile_v41_lagged_aot().export_to_c(str(output), 'v41_hc_lagged', 'cuteafd_v41_hc_lagged')
-                hc_lag_meta = {'scratch_bytes_per_row': 8000, 'max_rows': 256,
-                    'abi': validate_abi(output / 'v41_hc_lagged.h', 'v41_hc_lagged', 'hc_lagged')}
+            with (program_cache.scope(recipe=_compile_v41_hc_lagged) if program_cache is not None else contextlib.nullcontext()) as scope:
+                hc_lag_meta = _compile_v41_hc_lagged(output)
             hc_lag_meta = json.loads(json.dumps(hc_lag_meta))
             if program_cache is not None:
                 program_cache.store_program(hc_lag_id, scope, ['v41_hc_lagged.o', 'v41_hc_lagged.h'], hc_lag_meta)

@@ -807,3 +807,610 @@ def test_live_config_edit_without_and_with_new_expert_preserves_unchanged_jobs(t
     )
     assert kr.job_candidates(src, prior, kr.stage0_inputs(src, existing_job, (12, 0))) == []
 
+
+def _load_export_cache_module():
+    lib_dir = str(ROOT / "python/tools/lib")
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    import _export_cache as ec
+    return ec
+
+
+def test_r2_finding1_lexical_scope_outer_global_vs_inner_local(tmp_path):
+    """Review #2724 Finding 1: inner-scope local bindings must never mask outer-scope global reads."""
+    import ast
+    ec = _load_export_cache_module()
+
+    # Unit checks across Python lexical scoping rules.
+    cases = [
+        ("def outer():\n    x = TILE\n    def inner():\n        TILE = 32\n        return TILE\n    return x + inner()\n", True),
+        ("def outer():\n    TILE = 32\n    def inner():\n        return TILE\n    return inner()\n", False),
+        ("def outer():\n    return [TILE for TILE in TILE]\n", True),
+        ("def outer():\n    return [TILE for TILE in range(3)]\n", False),
+        ("class C:\n    TILE = 32\n    def m(self):\n        return TILE\n", True),
+        ("class C:\n    TILE = TILE + 1\n", True),
+        ("def outer(TILE=TILE):\n    return TILE\n", True),
+        ("def outer():\n    TILE = 1\n    def inner():\n        global TILE\n        return TILE\n    return inner()\n", True),
+    ]
+    for code, expect_tile in cases:
+        node = ast.parse(code).body[0]
+        free_names, dynamic = ec._node_free_globals(node)
+        assert not dynamic, code
+        assert ("TILE" in free_names) is expect_tile, (code, free_names, expect_tile)
+
+    # End-to-end cached subprocess proof: changing outer TILE invalidates even when inner binds local TILE.
+    source = tmp_path / "source"
+    _copy_cache_plumbing(source)
+    (source / "third_party/sparkinfer/b12x/_lib").mkdir(parents=True)
+    (source / "third_party/sparkinfer/b12x/__init__.py").write_text("")
+    (source / "third_party/sparkinfer/b12x/_lib/__init__.py").write_text("")
+    aot = source / "python/tools/aot"
+    aot.mkdir(parents=True)
+    driver = aot / "export_scope.py"
+    driver.write_text('''
+import argparse, contextlib, sys
+from pathlib import Path
+_ec = sys.modules.get("_export_cache")
+TILE = 16
+
+def unrelated():
+    return "v1"
+
+def build_kernel():
+    outer_tile = TILE
+    def inner():
+        TILE = 32
+        return TILE
+    return f"outer={outer_tile}:inner={inner()}"
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--output-dir", type=Path, required=True)
+    a = p.parse_args()
+    a.output_dir.mkdir(parents=True, exist_ok=True)
+    pc = _ec.standalone_program_cache(a.output_dir) if _ec else None
+    identity = {"exporter": "scope_test", "stem": "k0"}
+    reused = pc.lookup(identity) if pc is not None else None
+    if reused is None:
+        with (pc.scope(recipe=build_kernel) if pc is not None else contextlib.nullcontext()) as scope:
+            payload = build_kernel()
+            (a.output_dir / "k0.o").write_text(payload)
+        if pc is not None:
+            pc.store_program(identity, scope, ["k0.o"], {"len": len(payload)})
+    if pc is not None:
+        pc.report()
+        pc.close()
+
+if __name__ == "__main__":
+    main()
+''')
+    build, store, stats = tmp_path / "build", tmp_path / "store", tmp_path / "stats.jsonl"
+    build.mkdir()
+    out = build / "out"
+
+    _, (ev0, _), prog0 = _run_cached(source, build, store, stats, "python/tools/aot/export_scope.py", "--output-dir", str(out))
+    assert ev0 == "miss" and _parse_kv(prog0)["misses"] == "1"
+    assert (out / "k0.o").read_text() == "outer=16:inner=32"
+
+    # Unrelated edit still gets 100% program hit.
+    driver.write_text(driver.read_text().replace('return "v1"', 'return "v2"'))
+    shutil.rmtree(out)
+    _, (ev1, _), prog1 = _run_cached(source, build, store, stats, "python/tools/aot/export_scope.py", "--output-dir", str(out))
+    assert ev1 == "miss" and _parse_kv(prog1)["hits"] == "1" and _parse_kv(prog1)["misses"] == "0"
+
+    # Editing module-level TILE MUST invalidate and match fresh cold output!
+    driver.write_text(driver.read_text().replace("TILE = 16", "TILE = 64"))
+    shutil.rmtree(out)
+    _, (ev2, _), prog2 = _run_cached(source, build, store, stats, "python/tools/aot/export_scope.py", "--output-dir", str(out))
+    assert ev2 == "miss" and _parse_kv(prog2)["hits"] == "0" and _parse_kv(prog2)["misses"] == "1"
+    assert (out / "k0.o").read_text() == "outer=64:inner=32"
+
+
+@pytest.mark.parametrize("mutation", [
+    "class_attr",
+    "base_class_attr",
+    "base_class_swap",
+    "class_decorator",
+    "post_class_attr_assign",
+    "imported_base_file",
+])
+def test_r2_finding2_driver_class_mro_attributes_bases_decorators(tmp_path, mutation):
+    """Review #2724 Finding 2: AOT-driver classes & MRO attributes/bases/decorators invalidate cleanly."""
+    source = tmp_path / "source"
+    _copy_cache_plumbing(source)
+    (source / "third_party/sparkinfer/b12x/_lib").mkdir(parents=True)
+    (source / "third_party/sparkinfer/b12x/__init__.py").write_text("")
+    (source / "third_party/sparkinfer/b12x/_lib/__init__.py").write_text("")
+    aot = source / "python/tools/aot"
+    aot.mkdir(parents=True)
+    ext_base = aot / "ext_base.py"
+    ext_base.write_text("class ImportedBase:\n    IMP = 100\n")
+    driver = aot / "export_cls.py"
+    driver.write_text('''
+import argparse, contextlib, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ext_base import ImportedBase
+_ec = sys.modules.get("_export_cache")
+
+def unrelated():
+    return "u1"
+
+def attach_tag(cls):
+    cls.TAG = "dec_v1"
+    return cls
+
+class BaseLauncher(ImportedBase):
+    BASE_SCALE = 2
+
+class AltBaseLauncher(ImportedBase):
+    BASE_SCALE = 99
+
+@attach_tag
+class MyLauncher(BaseLauncher):
+    TILE = 16
+    def run(self):
+        return f"tile={self.TILE}:base={self.BASE_SCALE}:tag={self.TAG}:extra={self.EXTRA}:imp={self.IMP}"
+
+MyLauncher.EXTRA = 7
+
+def launch_recipe():
+    return MyLauncher().run()
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--output-dir", type=Path, required=True)
+    a = p.parse_args()
+    a.output_dir.mkdir(parents=True, exist_ok=True)
+    pc = _ec.standalone_program_cache(a.output_dir) if _ec else None
+    # Program 1: method invoked inside helper; Program 2: pre-instantiated object passed in recipe.
+    inst = MyLauncher()
+    for name, rec, fn in (("m", launch_recipe, launch_recipe), ("inst", (inst, inst.run), inst.run)):
+        identity = {"exporter": "cls_test", "stem": name}
+        reused = pc.lookup(identity) if pc is not None else None
+        if reused is None:
+            with (pc.scope(recipe=rec) if pc is not None else contextlib.nullcontext()) as scope:
+                payload = fn()
+                (a.output_dir / f"{name}.o").write_text(payload)
+            if pc is not None:
+                pc.store_program(identity, scope, [f"{name}.o"], {"len": len(payload)})
+    if pc is not None:
+        pc.report()
+        pc.close()
+
+if __name__ == "__main__":
+    main()
+''')
+    build, store, stats = tmp_path / "build", tmp_path / "store", tmp_path / "stats.jsonl"
+    build.mkdir()
+    warm_out, cold_out = build / "warm", build / "cold"
+
+    _, (ev0, _), prog0 = _run_cached(source, build, store, stats, "python/tools/aot/export_cls.py", "--output-dir", str(warm_out))
+    assert ev0 == "miss" and _parse_kv(prog0)["misses"] == "2"
+
+    # Unrelated edit -> 2/2 program hits.
+    driver.write_text(driver.read_text().replace('return "u1"', 'return "u2"'))
+    shutil.rmtree(warm_out)
+    _, (_, _), prog_hit = _run_cached(source, build, store, stats, "python/tools/aot/export_cls.py", "--output-dir", str(warm_out))
+    assert _parse_kv(prog_hit)["hits"] == "2" and _parse_kv(prog_hit)["misses"] == "0"
+
+    # Apply the target class/MRO/decorator mutation.
+    if mutation == "class_attr":
+        driver.write_text(driver.read_text().replace("TILE = 16", "TILE = 32"))
+    elif mutation == "base_class_attr":
+        driver.write_text(driver.read_text().replace("BASE_SCALE = 2", "BASE_SCALE = 5"))
+    elif mutation == "base_class_swap":
+        driver.write_text(driver.read_text().replace("class MyLauncher(BaseLauncher):", "class MyLauncher(AltBaseLauncher):"))
+    elif mutation == "class_decorator":
+        driver.write_text(driver.read_text().replace('cls.TAG = "dec_v1"', 'cls.TAG = "dec_v2"'))
+    elif mutation == "post_class_attr_assign":
+        driver.write_text(driver.read_text().replace("MyLauncher.EXTRA = 7", "MyLauncher.EXTRA = 42"))
+    elif mutation == "imported_base_file":
+        ext_base.write_text("class ImportedBase:\n    IMP = 200\n")
+    else:
+        raise AssertionError(mutation)
+
+    shutil.rmtree(warm_out)
+    _, (ev_warm, _), prog_warm = _run_cached(source, build, store, stats, "python/tools/aot/export_cls.py", "--output-dir", str(warm_out))
+    assert ev_warm == "miss"
+    kv = _parse_kv(prog_warm)
+    assert kv["hits"] == "0" and kv["misses"] == "2", (mutation, kv)
+
+    _, _, _ = _run_cached(source, build, tmp_path / "cold-store", tmp_path / "cold.jsonl",
+                          "python/tools/aot/export_cls.py", "--output-dir", str(cold_out))
+    assert _tree_hashes(warm_out) == _tree_hashes(cold_out)
+
+
+@pytest.mark.parametrize("exporter_case", [
+    "audio_eps",
+    "audio_align",
+    "vision_scale",
+    "vision_align",
+    "v41_fp8_amax_floor",
+    "v41_fp8_hc_project_split_k",
+    "v41_fp8_hc_lagged_max_rows",
+    "fp8_moe_route_and_abi",
+    "exl3_compile_body",
+    "inline_scope_no_recipe_caller_capture",
+    "inline_scope_class_recipe_caller_capture",
+])
+def test_r2_finding3_inline_compile_literals_all_exporters_and_caller_frame(tmp_path, exporter_case):
+    """Review #2724 Finding 3: inline compile literals in audio/vision/v41_fp8/fp8_moe/exl3 and caller-frame fallback."""
+    ec = _load_export_cache_module()
+
+    if exporter_case in ("inline_scope_no_recipe_caller_capture", "inline_scope_class_recipe_caller_capture"):
+        source = tmp_path / "source"
+        _copy_cache_plumbing(source)
+        (source / "third_party/sparkinfer/b12x/_lib").mkdir(parents=True)
+        (source / "third_party/sparkinfer/b12x/__init__.py").write_text("")
+        (source / "third_party/sparkinfer/b12x/_lib/__init__.py").write_text("")
+        aot = source / "python/tools/aot"
+        aot.mkdir(parents=True)
+        recipe_arg = "" if exporter_case == "inline_scope_no_recipe_caller_capture" else "recipe=DummyLaunch"
+        driver = aot / "export_inline.py"
+        driver.write_text(f'''
+import argparse, contextlib, sys
+from pathlib import Path
+_ec = sys.modules.get("_export_cache")
+
+class DummyLaunch:
+    def run(self, eps):
+        return f"eps={{eps}}"
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--output-dir", type=Path, required=True)
+    a = p.parse_args()
+    a.output_dir.mkdir(parents=True, exist_ok=True)
+    pc = _ec.standalone_program_cache(a.output_dir) if _ec else None
+    identity = {{"exporter": "inline_test", "stem": "k0"}}
+    reused = pc.lookup(identity) if pc is not None else None
+    if reused is None:
+        with (pc.scope({recipe_arg}) if pc is not None else contextlib.nullcontext()) as scope:
+            payload = DummyLaunch().run(1e-5)
+            (a.output_dir / "k0.o").write_text(payload)
+        if pc is not None:
+            pc.store_program(identity, scope, ["k0.o"], {{"len": len(payload)}})
+    if pc is not None:
+        pc.report()
+        pc.close()
+
+if __name__ == "__main__":
+    main()
+''')
+        build, store, stats = tmp_path / "build", tmp_path / "store", tmp_path / "stats.jsonl"
+        build.mkdir()
+        out = build / "out"
+        _, _, prog0 = _run_cached(source, build, store, stats, "python/tools/aot/export_inline.py", "--output-dir", str(out))
+        assert _parse_kv(prog0)["misses"] == "1" and (out / "k0.o").read_text() == "eps=1e-05"
+
+        # Editing inline literal inside already-running main() MUST miss & recompile!
+        driver.write_text(driver.read_text().replace("1e-5", "1e-6"))
+        shutil.rmtree(out)
+        _, _, prog1 = _run_cached(source, build, store, stats, "python/tools/aot/export_inline.py", "--output-dir", str(out))
+        assert _parse_kv(prog1)["hits"] == "0" and _parse_kv(prog1)["misses"] == "1"
+        assert (out / "k0.o").read_text() == "eps=1e-06"
+        return
+
+    # Real exporter source-level + ProgramCache pydef invalidation checks for all 5 exporters.
+    case_map = {
+        "audio_eps": (
+            "python/tools/aot/export_b12x_audio_aot.py",
+            "_compile_legacy_audio_program",
+            "cutlass.Float32(1e-5)",
+            "cutlass.Float32(1e-6)",
+            "audio_identity.h",
+            "audio_identity_alt.h",
+        ),
+        "audio_align": (
+            "python/tools/aot/export_b12x_audio_aot.py",
+            "_compile_legacy_audio_program",
+            "assumed_align=4",
+            "assumed_align=16",
+            "audio_identity.h",
+            "audio_identity_alt.h",
+        ),
+        "vision_scale": (
+            "python/tools/aot/export_b12x_vision_aot.py",
+            "_compile_legacy_vision_attention",
+            "cutlass.Float32(1.0)",
+            "cutlass.Float32(2.0)",
+            "vision_attention_d",
+            "vision_attention_alt_d",
+        ),
+        "vision_align": (
+            "python/tools/aot/export_b12x_vision_aot.py",
+            "_compile_legacy_vision_attention",
+            "assumed_align=16",
+            "assumed_align=8",
+            "vision_attention_d",
+            "vision_attention_alt_d",
+        ),
+        "v41_fp8_amax_floor": (
+            "python/tools/aot/export_b12x_v41_fp8_aot.py",
+            "_compile_v41_fp8_variant",
+            "amax_floor=1e-4",
+            "amax_floor=1e-3",
+            "v41_fp8_variants.h",
+            "v41_fp8_variants_alt.h",
+        ),
+        "v41_fp8_hc_project_split_k": (
+            "python/tools/aot/export_b12x_v41_fp8_aot.py",
+            "_compile_v41_hc_project",
+            "'split_k': 8",
+            "'split_k': 4",
+            "v41_fp8_variants.h",
+            "v41_fp8_variants_alt.h",
+        ),
+        "v41_fp8_hc_lagged_max_rows": (
+            "python/tools/aot/export_b12x_v41_fp8_aot.py",
+            "_compile_v41_hc_lagged",
+            "'max_rows': 256",
+            "'max_rows': 512",
+            "v41_fp8_variants.h",
+            "v41_fp8_variants_alt.h",
+        ),
+        "fp8_moe_route_and_abi": (
+            "python/tools/aot/package_fp8_moe_aot.py",
+            "_compile_fp8_moe_program",
+            'route="stream" if segmented else "auto"',
+            'route="decode" if segmented else "auto"',
+            "offline FP8 MoE packaging initialized CUDA",
+            "offline FP8 MoE packaging initialized CUDA!",
+        ),
+        "exl3_compile_body": (
+            "python/tools/aot/package_exl3_aot.py",
+            "_compile_exl3_variant",
+            "EXL3 worker exported the wrong compute target",
+            "EXL3 worker exported the wrong compute target!",
+            "EXL3 worker initialized CUDA during CPU export",
+            "EXL3 worker initialized CUDA during CPU export!",
+        ),
+    }
+    rel, sym, old_lit, new_lit, unr_old, unr_new = case_map[exporter_case]
+
+    source = tmp_path / "source"
+    _copy_cache_plumbing(source)
+    (source / "third_party/sparkinfer/b12x/_lib").mkdir(parents=True)
+    (source / "third_party/sparkinfer/b12x/__init__.py").write_text("")
+    (source / "third_party/sparkinfer/b12x/_lib/__init__.py").write_text("")
+    dst = source / rel
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    src_text = (ROOT / rel).read_text()
+    assert f"recipe={sym}" in src_text or f", {sym})" in src_text, (rel, sym)
+    assert old_lit in src_text, (rel, old_lit)
+    dst.write_text(src_text)
+
+    # Verify the tracked recipe symbol resolves cleanly (not falling back to whole-file) AND
+    # that editing an unrelated function keeps pydef identical while editing the inline literal invalidates!
+    roots = ec.Roots(source, tmp_path / "build")
+    ex = ec.Executed(roots)
+    try:
+        resolved_defs, _ = ex._resolve_driver_defs(str(dst.resolve()), {(sym, sym)}, {})
+        assert resolved_defs is not None and sym in resolved_defs, (rel, sym, resolved_defs)
+    finally:
+        ex.close()
+
+    check_key = f"pydef|src:{rel}|{sym}"
+    d_base = ec.evaluate(roots, check_key)
+    assert d_base is not None
+
+    # Unrelated edit in the same exporter file leaves the tracked recipe pydef unchanged.
+    assert unr_old in src_text
+    dst.write_text(src_text.replace(unr_old, unr_new, 1))
+    assert ec.evaluate(roots, check_key) == d_base
+
+    # Editing the inline compile literal MUST change the tracked recipe pydef!
+    dst.write_text(src_text.replace(old_lit, new_lit, 1))
+    d_mut = ec.evaluate(roots, check_key)
+    assert d_mut is not None and d_mut != d_base
+
+
+def test_r2_finding4_exl3_linker_inputs_invalidate_cache_and_scan_temp(tmp_path, monkeypatch):
+    """Review #2724 Finding 4: EXL3 .so cache identity keys cuda_include/cuda_libdir/cuda_driver/cxx/runtime."""
+    ec = _load_export_cache_module()
+    aot_dir = str(ROOT / "python/tools/aot")
+    if aot_dir not in sys.path:
+        sys.path.insert(0, aot_dir)
+    import package_exl3_aot as exl3
+
+    # Create isolated fake linker inputs (two CUDA include dirs, two libdirs, two drivers, symlinks).
+    inc_a = tmp_path / "cuda_a/include"
+    inc_b = tmp_path / "cuda_b/include"
+    lib_a = tmp_path / "cuda_a/lib64"
+    lib_b = tmp_path / "cuda_b/lib64"
+    for d in (inc_a, inc_b, lib_a, lib_b):
+        d.mkdir(parents=True)
+    inc_link = tmp_path / "cuda_inc_link"
+    inc_link.symlink_to(inc_a)
+    drv_a = tmp_path / "cuda_a/libcuda.so"
+    drv_b = tmp_path / "cuda_b/libcuda.so"
+    drv_a.write_bytes(b"driver-a")
+    drv_b.write_bytes(b"driver-b")
+    rt_a = tmp_path / "rt_a/libcute_dsl_runtime.so"
+    rt_a.parent.mkdir(parents=True)
+    rt_a.write_bytes(b"runtime-a")
+    cxx_a = tmp_path / "bin/c++"
+    cxx_a.parent.mkdir(parents=True)
+    cxx_a.write_bytes(b"#!/bin/sh\n")
+
+    class Args:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    base_args = Args(
+        bits=[4, 5], cxx=cxx_a, runtime=rt_a,
+        cuda_include=inc_link, cuda_libdir=lib_a, cuda_driver=drv_a,
+    )
+
+    build = tmp_path / "build"
+    store_dir = tmp_path / "store"
+    seed_out = build / "seed"
+    target_out = build / "target"
+    seed_out.mkdir(parents=True)
+    target_out.mkdir(parents=True)
+
+    monkeypatch.setenv("CUTEAFD_EXPORT_CACHE", str(store_dir))
+    monkeypatch.setenv("CUTEAFD_EXPORT_IMAGE_ID", "sha256:" + "0" * 64)
+    recorder = ec.Recorder(ec.Roots(ROOT, build))
+    recorder.active = True
+    monkeypatch.setattr(ec, "ACTIVE", recorder)
+
+    seed_pc = ec.ProgramCache(seed_out)
+    look_pc = ec.ProgramCache(target_out)
+    try:
+        seed_pc.start()
+        look_pc.start()
+        (seed_out / "libcuteafd_exl3.so").write_bytes(b"linked-so-a")
+        (seed_out / "trellis_lut.bin").write_bytes(b"lut-a")
+
+        def make_id(a):
+            return exl3._exl3_variant_cache_identity(a, (12, 0), 256, 64, 1, 8, "bf16", {}, ec)
+
+        id0 = make_id(base_args)
+        assert id0["cuda_include"] == str(inc_a.resolve())
+        assert id0["cuda_libdir"] == str(lib_a.resolve())
+        assert id0["cuda_driver"] == str(drv_a.resolve())
+        assert id0["cuda_driver_sha256"] == ec.file_digest(drv_a)
+
+        seed_pc.store_program(id0, ec.Scope(), ["libcuteafd_exl3.so", "trellis_lut.bin"], {"ok": True})
+        assert look_pc.lookup(make_id(base_args)) == {"ok": True}
+
+        # Changing cuda_include path -> MISS.
+        assert look_pc.lookup(make_id(Args(**{**base_args.__dict__, "cuda_include": inc_b}))) is None
+        # Repointing cuda_include symlink -> MISS.
+        inc_link.unlink()
+        inc_link.symlink_to(inc_b)
+        assert look_pc.lookup(make_id(base_args)) is None
+        inc_link.unlink()
+        inc_link.symlink_to(inc_a)
+        assert look_pc.lookup(make_id(base_args)) == {"ok": True}
+
+        # Changing cuda_libdir -> MISS.
+        assert look_pc.lookup(make_id(Args(**{**base_args.__dict__, "cuda_libdir": lib_b}))) is None
+        # Changing cuda_driver path -> MISS.
+        assert look_pc.lookup(make_id(Args(**{**base_args.__dict__, "cuda_driver": drv_b}))) is None
+        # In-place mutation of cuda_driver content -> MISS!
+        drv_a.write_bytes(b"driver-a-mutated-contents")
+        assert look_pc.lookup(make_id(base_args)) is None
+        drv_a.write_bytes(b"driver-a")
+        assert look_pc.lookup(make_id(base_args)) == {"ok": True}
+
+        # In-place mutation of runtime library content -> MISS!
+        rt_a.write_bytes(b"runtime-a-mutated-contents")
+        assert look_pc.lookup(make_id(base_args)) is None
+        rt_a.write_bytes(b"runtime-a")
+        assert look_pc.lookup(make_id(base_args)) == {"ok": True}
+
+        # _scan_compiler also fails closed on unowned temp -I/-L search paths.
+        rec = ec.Recorder(ec.Roots(ROOT, build))
+        rec._scan_compiler("c++", ["-shared", f"-I{inc_a}", f"-L{lib_a}"])
+        assert any("c++-search-path:" in u for u in rec.unknown), rec.unknown
+    finally:
+        seed_pc.close()
+        look_pc.close()
+
+
+def test_r2_finding5_realiased_import_binding_invalidates_both_paths(tmp_path):
+    """Review #2724 Finding 5: re-aliasing imports invalidates both regular and recipe-lambda paths."""
+    source = tmp_path / "source"
+    _copy_cache_plumbing(source)
+    (source / "third_party/sparkinfer/b12x/_lib").mkdir(parents=True)
+    (source / "third_party/sparkinfer/b12x/__init__.py").write_text("")
+    (source / "third_party/sparkinfer/b12x/_lib/__init__.py").write_text("")
+    aot = source / "python/tools/aot"
+    aot.mkdir(parents=True)
+    (aot / "recipes.py").write_text(
+        "def build_a():\n    return 'FROM_A'\n"
+        "def build_b():\n    return 'FROM_B'\n"
+        "def other_helper():\n    return 'OTHER'\n"
+        "def extra_unused():\n    return 'EXTRA'\n"
+    )
+    driver = aot / "export_alias.py"
+    driver.write_text('''
+import argparse, contextlib, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import recipes
+from recipes import build_a as build_fn, build_a as build_lam, other_helper
+_ec = sys.modules.get("_export_cache")
+alias_ref = recipes.build_a
+
+def run_fn():
+    return build_fn()
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--output-dir", type=Path, required=True)
+    a = p.parse_args()
+    a.output_dir.mkdir(parents=True, exist_ok=True)
+    pc = _ec.standalone_program_cache(a.output_dir) if _ec else None
+    work = [
+        ("fn", run_fn),
+        ("lam", lambda: build_lam()),
+        ("assign", lambda: alias_ref()),
+    ]
+    for name, thunk in work:
+        rec_id = _ec.recipe_identity(thunk) if pc is not None else None
+        identity = {"exporter": "alias_test", "stem": name, "recipe": rec_id}
+        reused = pc.lookup(identity) if pc is not None else None
+        if reused is None:
+            with (pc.scope(recipe=thunk) if pc is not None else contextlib.nullcontext()) as scope:
+                payload = thunk()
+                (a.output_dir / f"{name}.o").write_text(payload)
+            if pc is not None:
+                pc.store_program(identity, scope, [f"{name}.o"], {"len": len(payload)})
+    if pc is not None:
+        pc.report()
+        pc.close()
+
+if __name__ == "__main__":
+    main()
+''')
+    build, store, stats = tmp_path / "build", tmp_path / "store", tmp_path / "stats.jsonl"
+    build.mkdir()
+    warm_out, cold_out = build / "warm", build / "cold"
+
+    # Seed cache
+    _, _, prog0 = _run_cached(source, build, store, stats, "python/tools/aot/export_alias.py", "--output-dir", str(warm_out))
+    assert _parse_kv(prog0)["misses"] == "3"
+    assert all((warm_out / f"{k}.o").read_text() == "FROM_A" for k in ("fn", "lam", "assign"))
+
+    # Adding an unrelated name to the same `from recipes import ...` line still gets 3/3 program hits!
+    driver.write_text(driver.read_text().replace(
+        "from recipes import build_a as build_fn, build_a as build_lam, other_helper",
+        "from recipes import build_a as build_fn, build_a as build_lam, other_helper, extra_unused",
+    ))
+    shutil.rmtree(warm_out)
+    _, _, prog_hit = _run_cached(source, build, store, stats, "python/tools/aot/export_alias.py", "--output-dir", str(warm_out))
+    assert _parse_kv(prog_hit)["hits"] == "3" and _parse_kv(prog_hit)["misses"] == "0"
+
+    # 1. Re-alias normal function import: build_a as build_fn -> build_b as build_fn (recipes.py untouched!).
+    driver.write_text(driver.read_text().replace("build_a as build_fn", "build_b as build_fn"))
+    shutil.rmtree(warm_out)
+    _, _, prog_fn = _run_cached(source, build, store, stats, "python/tools/aot/export_alias.py", "--output-dir", str(warm_out))
+    assert _parse_kv(prog_fn)["hits"] == "2" and _parse_kv(prog_fn)["misses"] == "1"
+    assert (warm_out / "fn.o").read_text() == "FROM_B"
+    assert (warm_out / "lam.o").read_text() == "FROM_A"
+    assert (warm_out / "assign.o").read_text() == "FROM_A"
+
+    # 2. Re-alias recipe-lambda import: build_a as build_lam -> build_b as build_lam (recipes.py untouched!).
+    driver.write_text(driver.read_text().replace("build_a as build_lam", "build_b as build_lam"))
+    shutil.rmtree(warm_out)
+    _, _, prog_lam = _run_cached(source, build, store, stats, "python/tools/aot/export_alias.py", "--output-dir", str(warm_out))
+    assert _parse_kv(prog_lam)["hits"] == "2" and _parse_kv(prog_lam)["misses"] == "1"
+    assert (warm_out / "lam.o").read_text() == "FROM_B"
+
+    # 3. Re-bind module-level alias assignment used by recipe-lambda: recipes.build_a -> recipes.build_b.
+    driver.write_text(driver.read_text().replace("alias_ref = recipes.build_a", "alias_ref = recipes.build_b"))
+    shutil.rmtree(warm_out)
+    _, _, prog_asgn = _run_cached(source, build, store, stats, "python/tools/aot/export_alias.py", "--output-dir", str(warm_out))
+    assert _parse_kv(prog_asgn)["hits"] == "2" and _parse_kv(prog_asgn)["misses"] == "1"
+    assert (warm_out / "assign.o").read_text() == "FROM_B"
+
+    # Cold parity check
+    _, _, _ = _run_cached(source, build, tmp_path / "cold-store", tmp_path / "cold.jsonl",
+                          "python/tools/aot/export_alias.py", "--output-dir", str(cold_out))
+    assert _tree_hashes(warm_out) == _tree_hashes(cold_out)
+
+

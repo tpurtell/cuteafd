@@ -325,30 +325,55 @@ def _assign_target_names(node) -> set[str]:
     return names
 
 
+def _root_target_name(node) -> str | None:
+    """Return the root Name.id for an Attribute/Subscript target chain, else None."""
+    import ast
+    cur = node
+    while isinstance(cur, (ast.Attribute, ast.Subscript)):
+        cur = cur.value
+    return cur.id if isinstance(cur, ast.Name) else None
+
+
 def _body_writes_name(nodes, name: str) -> bool:
     """True when any statement nested under control flow binds or mutates ``name``."""
     import ast
-    for node in nodes:
-        for child in ast.walk(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if child.name == name:
+
+    def walk_stmt(node) -> bool:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name == name:
+                return True
+            # Only explicit ``global name`` inside a nested def can rebind module-level ``name``.
+            for child in ast.walk(node):
+                if isinstance(child, ast.Global) and name in child.names:
                     return True
-            elif isinstance(child, ast.Assign):
-                if any(name in _assign_target_names(t) for t in child.targets):
-                    return True
-            elif isinstance(child, (ast.AnnAssign, ast.AugAssign)):
-                if name in _assign_target_names(child.target):
-                    return True
-            elif isinstance(child, ast.Delete):
-                if any(name in _assign_target_names(t) for t in child.targets):
-                    return True
-            elif isinstance(child, ast.Subscript) and isinstance(child.ctx, (ast.Store, ast.Del)):
-                if isinstance(child.value, ast.Name) and child.value.id == name:
-                    return True
-            elif isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute):
-                if isinstance(child.func.value, ast.Name) and child.func.value.id == name:
-                    return True
-    return False
+            return False
+        if isinstance(node, ast.Assign):
+            if any(name in _assign_target_names(t) or _root_target_name(t) == name for t in node.targets):
+                return True
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            if name in _assign_target_names(node.target) or _root_target_name(node.target) == name:
+                return True
+        elif isinstance(node, ast.Delete):
+            if any(name in _assign_target_names(t) or _root_target_name(t) == name for t in node.targets):
+                return True
+        elif isinstance(node, ast.Import):
+            if any((alias.asname or alias.name.split(".")[0]) == name for alias in node.names):
+                return True
+        elif isinstance(node, ast.ImportFrom):
+            if any(alias.name == "*" or (alias.asname or alias.name) == name for alias in node.names):
+                return True
+        elif isinstance(node, ast.NamedExpr):
+            if name in _assign_target_names(node.target):
+                return True
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if _root_target_name(node.func.value) == name:
+                return True
+        for child in ast.iter_child_nodes(node):
+            if walk_stmt(child):
+                return True
+        return False
+
+    return any(walk_stmt(node) for node in nodes)
 
 
 def _top_level_symbol_nodes(tree, name: str):
@@ -361,29 +386,46 @@ def _top_level_symbol_nodes(tree, name: str):
             if stmt.name == name:
                 matched.append(stmt)
         elif isinstance(stmt, ast.Assign):
-            if any(name in _assign_target_names(t) for t in stmt.targets):
-                matched.append(stmt)
-            elif any(isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id == name
-                     for t in stmt.targets):
+            if any(name in _assign_target_names(t) or _root_target_name(t) == name for t in stmt.targets):
                 matched.append(stmt)
         elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
-            if name in _assign_target_names(stmt.target):
+            if name in _assign_target_names(stmt.target) or _root_target_name(stmt.target) == name:
+                matched.append(stmt)
+        elif isinstance(stmt, ast.Delete):
+            if any(name in _assign_target_names(t) or _root_target_name(t) == name for t in stmt.targets):
                 matched.append(stmt)
         elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
             fn = stmt.value.func
-            if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id == name:
+            if isinstance(fn, ast.Attribute) and _root_target_name(fn.value) == name:
                 matched.append(stmt)
-        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
-            for alias in stmt.names:
-                bound = alias.asname or alias.name.split(".")[0]
-                if bound == name:
-                    matched.append(stmt)
-                    break
+        elif isinstance(stmt, ast.Import):
+            matching = [alias for alias in stmt.names if (alias.asname or alias.name.split(".")[0]) == name]
+            if matching:
+                matched.append(ast.Import(names=matching))
+        elif isinstance(stmt, ast.ImportFrom):
+            if any(alias.name == "*" for alias in stmt.names):
+                return None
+            matching = [alias for alias in stmt.names if (alias.asname or alias.name) == name]
+            if matching:
+                matched.append(ast.ImportFrom(module=stmt.module, names=matching, level=stmt.level))
         else:
             control.append(stmt)
     if not matched or _body_writes_name(control, name):
         return None
     return matched
+
+
+def _promote_driver_symbol(tree, qualname: str) -> str:
+    """Promote nested locals and class methods to their enclosing class/def symbol."""
+    import ast
+    if "<locals>" in qualname:
+        return qualname.split(".", 1)[0]
+    parts = [part for part in qualname.split(".") if part]
+    if len(parts) > 1:
+        top = _top_level_symbol_nodes(tree, parts[0])
+        if top is not None and any(isinstance(node, ast.ClassDef) for node in top):
+            return parts[0]
+    return qualname
 
 
 def _find_nested_def(parent, name: str):
@@ -777,7 +819,9 @@ class Recorder:
                 kind, name = self.roots.classify(value)
                 resolved = os.path.realpath(value)
                 generated = any(item.startswith(resolved + "/") for item in self.written)
-                if kind == "src" or kind == "foreign" or (kind == "build" and not generated):
+                if (kind == "src" or kind == "foreign"
+                        or (kind == "build" and not generated)
+                        or (kind == "temp" and not self._temp_made_here(resolved))):
                     self.unknown.add(f"{program}-search-path:{name or value}")
             elif not token.startswith("-"):
                 positional.append(token)
@@ -1333,65 +1377,376 @@ def _collect_code_globals(code) -> set[str]:
     return names
 
 
-def _node_free_globals(node) -> tuple[set[str], bool]:
-    """Return (free_global_names, dynamic_or_unsafe) for an AST definition or statement list."""
+def _collect_scope_bindings(nodes) -> tuple[set[str], set[str], set[str], bool]:
+    """Collect (local_bound, explicit_globals, explicit_nonlocals, dynamic) for one lexical scope."""
     import ast
-    import builtins
-    builtin_names = set(dir(builtins))
-    nodes = node if isinstance(node, list) else [node]
-    bound: set[str] = set()
-    loaded: set[str] = set()
+    local_bound: set[str] = set()
+    explicit_globals: set[str] = set()
+    explicit_nonlocals: set[str] = set()
     dynamic = False
 
-    def collect_bound(target):
-        if isinstance(target, ast.Name):
-            bound.add(target.id)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            for elt in target.elts:
-                collect_bound(elt)
-        elif isinstance(target, ast.Starred):
-            collect_bound(target.value)
+    def collect_walrus_in_comp(expr) -> None:
+        if expr is None or isinstance(expr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return
+        if isinstance(expr, ast.NamedExpr):
+            local_bound.update(_assign_target_names(expr.target))
+            collect_walrus_in_comp(expr.value)
+            return
+        for child in ast.iter_child_nodes(expr):
+            collect_walrus_in_comp(child)
+
+    def scan(n) -> None:
+        nonlocal dynamic
+        if n is None:
+            return
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            local_bound.add(n.name)
+            for dec in n.decorator_list:
+                scan(dec)
+            for d in n.args.defaults:
+                scan(d)
+            for d in n.args.kw_defaults:
+                if d is not None:
+                    scan(d)
+            for arg in (*n.args.posonlyargs, *n.args.args, *n.args.kwonlyargs):
+                if arg.annotation is not None:
+                    scan(arg.annotation)
+            if n.args.vararg and n.args.vararg.annotation is not None:
+                scan(n.args.vararg.annotation)
+            if n.args.kwarg and n.args.kwarg.annotation is not None:
+                scan(n.args.kwarg.annotation)
+            if n.returns is not None:
+                scan(n.returns)
+            return
+        if isinstance(n, ast.ClassDef):
+            local_bound.add(n.name)
+            for dec in n.decorator_list:
+                scan(dec)
+            for base in n.bases:
+                scan(base)
+            for kw in n.keywords:
+                scan(kw.value)
+            return
+        if isinstance(n, ast.Lambda):
+            for d in n.args.defaults:
+                scan(d)
+            for d in n.args.kw_defaults:
+                if d is not None:
+                    scan(d)
+            return
+        if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            if n.generators:
+                scan(n.generators[0].iter)
+            collect_walrus_in_comp(n)
+            return
+        if isinstance(n, ast.Global):
+            explicit_globals.update(n.names)
+            return
+        if isinstance(n, ast.Nonlocal):
+            explicit_nonlocals.update(n.names)
+            return
+        if isinstance(n, ast.Name):
+            if isinstance(n.ctx, (ast.Store, ast.Del)):
+                local_bound.add(n.id)
+            return
+        if isinstance(n, ast.NamedExpr):
+            local_bound.update(_assign_target_names(n.target))
+            scan(n.value)
+            return
+        if isinstance(n, ast.ExceptHandler):
+            if n.name:
+                local_bound.add(n.name)
+            if n.type is not None:
+                scan(n.type)
+            for stmt in n.body:
+                scan(stmt)
+            return
+        if isinstance(n, ast.Import):
+            for alias in n.names:
+                local_bound.add(alias.asname or alias.name.split(".")[0])
+            return
+        if isinstance(n, ast.ImportFrom):
+            for alias in n.names:
+                if alias.name == "*":
+                    dynamic = True
+                else:
+                    local_bound.add(alias.asname or alias.name)
+            return
+        if hasattr(ast, "TypeAlias") and isinstance(n, ast.TypeAlias):
+            if isinstance(n.name, ast.Name):
+                local_bound.add(n.name.id)
+            return
+        if hasattr(ast, "MatchAs") and isinstance(n, ast.MatchAs):
+            if n.name:
+                local_bound.add(n.name)
+            if n.pattern is not None:
+                scan(n.pattern)
+            return
+        if hasattr(ast, "MatchStar") and isinstance(n, ast.MatchStar):
+            if n.name:
+                local_bound.add(n.name)
+            return
+        if hasattr(ast, "MatchMapping") and isinstance(n, ast.MatchMapping):
+            if n.rest:
+                local_bound.add(n.rest)
+            for k in n.keys:
+                scan(k)
+            for p in n.patterns:
+                scan(p)
+            return
+        for child in ast.iter_child_nodes(n):
+            scan(child)
+
+    for item in nodes:
+        scan(item)
+    return local_bound, explicit_globals, explicit_nonlocals, dynamic
+
+
+def _node_free_globals(node) -> tuple[set[str], bool]:
+    """Return (free_global_names, dynamic_or_unsafe) using Python lexical scopes."""
+    import ast
+    nodes = node if isinstance(node, list) else [node]
+    free_globals: set[str] = set()
+    dynamic = False
+
+    def arg_names(args: ast.arguments) -> set[str]:
+        names = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+        if args.vararg:
+            names.add(args.vararg.arg)
+        if args.kwarg:
+            names.add(args.kwarg.arg)
+        return names
+
+    def visit_type_params(type_params, local_env, enclosing_env, enclosing_for_nested, explicit_globals):
+        tp_names: set[str] = set()
+        for tp in type_params or ():
+            name = getattr(tp, "name", None)
+            if isinstance(name, str):
+                tp_names.add(name)
+        tp_local = local_env | tp_names
+        tp_nested = enclosing_for_nested | tp_names
+        for tp in type_params or ():
+            for attr in ("bound", "default_value"):
+                sub = getattr(tp, attr, None)
+                if sub is not None:
+                    visit(sub, tp_local, enclosing_env, tp_nested, explicit_globals)
+        return tp_names
+
+    def visit(n, local_env, enclosing_env: frozenset[str],
+              enclosing_for_nested: frozenset[str], explicit_globals: frozenset[str]) -> None:
+        nonlocal dynamic
+        if n is None:
+            return
+        if isinstance(n, ast.Name):
+            if isinstance(n.ctx, ast.Load):
+                if n.id in explicit_globals or (n.id not in local_env and n.id not in enclosing_env):
+                    free_globals.add(n.id)
+            elif isinstance(n.ctx, (ast.Store, ast.Del)) and n.id in explicit_globals:
+                free_globals.add(n.id)
+            return
+        if isinstance(n, ast.Call):
+            fn = n.func
+            if isinstance(fn, ast.Name) and fn.id in ("exec", "eval", "globals", "locals", "__import__"):
+                dynamic = True
+            elif isinstance(fn, ast.Name) and fn.id == "vars" and not n.args and not n.keywords:
+                dynamic = True
+            elif isinstance(fn, ast.Attribute) and fn.attr in ("spec_from_file_location", "import_module"):
+                dynamic = True
+            visit(n.func, local_env, enclosing_env, enclosing_for_nested, explicit_globals)
+            for arg in n.args:
+                visit(arg, local_env, enclosing_env, enclosing_for_nested, explicit_globals)
+            for kw in n.keywords:
+                visit(kw.value, local_env, enclosing_env, enclosing_for_nested, explicit_globals)
+            return
+        if isinstance(n, ast.ImportFrom):
+            if any(alias.name == "*" for alias in n.names):
+                dynamic = True
+            return
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in n.decorator_list:
+                visit(dec, local_env, enclosing_env, enclosing_for_nested, explicit_globals)
+            for d in n.args.defaults:
+                visit(d, local_env, enclosing_env, enclosing_for_nested, explicit_globals)
+            for d in n.args.kw_defaults:
+                if d is not None:
+                    visit(d, local_env, enclosing_env, enclosing_for_nested, explicit_globals)
+            tp_names = visit_type_params(
+                getattr(n, "type_params", ()), local_env, enclosing_env, enclosing_for_nested, explicit_globals
+            )
+            ann_local = local_env | tp_names
+            ann_nested = enclosing_for_nested | tp_names
+            for arg in (*n.args.posonlyargs, *n.args.args, *n.args.kwonlyargs):
+                if arg.annotation is not None:
+                    visit(arg.annotation, ann_local, enclosing_env, ann_nested, explicit_globals)
+            if n.args.vararg and n.args.vararg.annotation is not None:
+                visit(n.args.vararg.annotation, ann_local, enclosing_env, ann_nested, explicit_globals)
+            if n.args.kwarg and n.args.kwarg.annotation is not None:
+                visit(n.args.kwarg.annotation, ann_local, enclosing_env, ann_nested, explicit_globals)
+            if n.returns is not None:
+                visit(n.returns, ann_local, enclosing_env, ann_nested, explicit_globals)
+
+            body_bound, fn_globals, fn_nonlocals, body_dyn = _collect_scope_bindings(n.body)
+            if body_dyn:
+                dynamic = True
+            # CuTe JIT factories may declare ``global cute, ...`` solely to publish their own
+            # unconditional local import statements for deferred annotation evaluation.
+            self_imported_globals: set[str] = set()
+            if fn_globals:
+                seen_before_import: set[str] = set()
+                for stmt in n.body:
+                    if isinstance(stmt, ast.Import):
+                        for alias in stmt.names:
+                            bname = alias.asname or alias.name.split(".")[0]
+                            if bname in fn_globals and bname not in seen_before_import:
+                                self_imported_globals.add(bname)
+                    elif isinstance(stmt, ast.ImportFrom):
+                        for alias in stmt.names:
+                            if alias.name != "*":
+                                bname = alias.asname or alias.name
+                                if bname in fn_globals and bname not in seen_before_import:
+                                    self_imported_globals.add(bname)
+                    elif not isinstance(stmt, ast.Global):
+                        for child in ast.walk(stmt):
+                            if isinstance(child, ast.Name):
+                                seen_before_import.add(child.id)
+            effective_fn_globals = fn_globals - self_imported_globals
+            fn_enclosing = enclosing_for_nested | tp_names
+            fn_locals = (arg_names(n.args) | body_bound | self_imported_globals) - effective_fn_globals - fn_nonlocals
+            free_globals.update(effective_fn_globals)
+            for nl in fn_nonlocals:
+                if nl not in fn_enclosing:
+                    free_globals.add(nl)
+            fn_for_nested = fn_enclosing | fn_locals
+            fn_explicit_globals = frozenset(effective_fn_globals)
+            for stmt in n.body:
+                visit(stmt, fn_locals, fn_enclosing, fn_for_nested, fn_explicit_globals)
+            return
+        if isinstance(n, ast.Lambda):
+            for d in n.args.defaults:
+                visit(d, local_env, enclosing_env, enclosing_for_nested, explicit_globals)
+            for d in n.args.kw_defaults:
+                if d is not None:
+                    visit(d, local_env, enclosing_env, enclosing_for_nested, explicit_globals)
+            body_bound, lam_globals, lam_nonlocals, body_dyn = _collect_scope_bindings([n.body])
+            if body_dyn:
+                dynamic = True
+            lam_locals = (arg_names(n.args) | body_bound) - lam_globals - lam_nonlocals
+            lam_for_nested = enclosing_for_nested | lam_locals
+            visit(n.body, lam_locals, enclosing_for_nested, lam_for_nested, frozenset())
+            return
+        if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            comp_bound: set[str] = set()
+            for idx, gen in enumerate(n.generators):
+                if idx == 0:
+                    visit(gen.iter, local_env, enclosing_env, enclosing_for_nested, explicit_globals)
+                else:
+                    visit(gen.iter, comp_bound, enclosing_for_nested, enclosing_for_nested | comp_bound, frozenset())
+                comp_bound.update(_assign_target_names(gen.target))
+                visit(gen.target, comp_bound, enclosing_for_nested, enclosing_for_nested | comp_bound, frozenset())
+                for cond in gen.ifs:
+                    visit(cond, comp_bound, enclosing_for_nested, enclosing_for_nested | comp_bound, frozenset())
+            comp_nested = enclosing_for_nested | comp_bound
+            if isinstance(n, ast.DictComp):
+                visit(n.key, comp_bound, enclosing_for_nested, comp_nested, frozenset())
+                visit(n.value, comp_bound, enclosing_for_nested, comp_nested, frozenset())
+            else:
+                visit(n.elt, comp_bound, enclosing_for_nested, comp_nested, frozenset())
+            return
+        if isinstance(n, ast.ClassDef):
+            for dec in n.decorator_list:
+                visit(dec, local_env, enclosing_env, enclosing_for_nested, explicit_globals)
+            tp_names = visit_type_params(
+                getattr(n, "type_params", ()), local_env, enclosing_env, enclosing_for_nested, explicit_globals
+            )
+            cls_enclosing = enclosing_for_nested | tp_names
+            for base in n.bases:
+                visit(base, local_env | tp_names, enclosing_env, cls_enclosing, explicit_globals)
+            for kw in n.keywords:
+                visit(kw.value, local_env | tp_names, enclosing_env, cls_enclosing, explicit_globals)
+
+            _, cls_globals, cls_nonlocals, cls_dyn = _collect_scope_bindings(n.body)
+            if cls_dyn:
+                dynamic = True
+            free_globals.update(cls_globals)
+            for nl in cls_nonlocals:
+                if nl not in cls_enclosing:
+                    free_globals.add(nl)
+            cls_explicit_globals = frozenset(cls_globals)
+            cls_bound: set[str] = set()
+            for stmt in n.body:
+                if isinstance(stmt, ast.Assign):
+                    visit(stmt.value, cls_bound, cls_enclosing, cls_enclosing, cls_explicit_globals)
+                    for target in stmt.targets:
+                        visit(target, cls_bound, cls_enclosing, cls_enclosing, cls_explicit_globals)
+                        for bname in _assign_target_names(target):
+                            if bname not in cls_explicit_globals and bname not in cls_nonlocals:
+                                cls_bound.add(bname)
+                elif isinstance(stmt, ast.AnnAssign):
+                    visit(stmt.annotation, cls_bound, cls_enclosing, cls_enclosing, cls_explicit_globals)
+                    if stmt.value is not None:
+                        visit(stmt.value, cls_bound, cls_enclosing, cls_enclosing, cls_explicit_globals)
+                    visit(stmt.target, cls_bound, cls_enclosing, cls_enclosing, cls_explicit_globals)
+                    if stmt.value is not None:
+                        for bname in _assign_target_names(stmt.target):
+                            if bname not in cls_explicit_globals and bname not in cls_nonlocals:
+                                cls_bound.add(bname)
+                elif isinstance(stmt, ast.AugAssign):
+                    if isinstance(stmt.target, ast.Name):
+                        tid = stmt.target.id
+                        if tid in cls_explicit_globals or (tid not in cls_bound and tid not in cls_enclosing):
+                            free_globals.add(tid)
+                    else:
+                        visit(stmt.target, cls_bound, cls_enclosing, cls_enclosing, cls_explicit_globals)
+                    visit(stmt.value, cls_bound, cls_enclosing, cls_enclosing, cls_explicit_globals)
+                    if isinstance(stmt.target, ast.Name):
+                        if stmt.target.id not in cls_explicit_globals and stmt.target.id not in cls_nonlocals:
+                            cls_bound.add(stmt.target.id)
+                elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    visit(stmt, cls_bound, cls_enclosing, cls_enclosing, cls_explicit_globals)
+                    if stmt.name not in cls_explicit_globals and stmt.name not in cls_nonlocals:
+                        cls_bound.add(stmt.name)
+                elif isinstance(stmt, ast.Import):
+                    for alias in stmt.names:
+                        bname = alias.asname or alias.name.split(".")[0]
+                        if bname not in cls_explicit_globals and bname not in cls_nonlocals:
+                            cls_bound.add(bname)
+                elif isinstance(stmt, ast.ImportFrom):
+                    if any(alias.name == "*" for alias in stmt.names):
+                        dynamic = True
+                    else:
+                        for alias in stmt.names:
+                            bname = alias.asname or alias.name
+                            if bname not in cls_explicit_globals and bname not in cls_nonlocals:
+                                cls_bound.add(bname)
+                elif isinstance(stmt, ast.Delete):
+                    for target in stmt.targets:
+                        visit(target, cls_bound, cls_enclosing, cls_enclosing, cls_explicit_globals)
+                        for bname in _assign_target_names(target):
+                            cls_bound.discard(bname)
+                else:
+                    visit(stmt, cls_bound, cls_enclosing, cls_enclosing, cls_explicit_globals)
+            return
+        if isinstance(n, ast.AugAssign):
+            if isinstance(n.target, ast.Name):
+                tid = n.target.id
+                if tid in explicit_globals or (tid not in local_env and tid not in enclosing_env):
+                    free_globals.add(tid)
+            else:
+                visit(n.target, local_env, enclosing_env, enclosing_for_nested, explicit_globals)
+            visit(n.value, local_env, enclosing_env, enclosing_for_nested, explicit_globals)
+            return
+        if hasattr(ast, "TypeAlias") and isinstance(n, ast.TypeAlias):
+            tp_names = visit_type_params(
+                getattr(n, "type_params", ()), local_env, enclosing_env, enclosing_for_nested, explicit_globals
+            )
+            visit(n.value, local_env | tp_names, enclosing_env, enclosing_for_nested | tp_names, explicit_globals)
+            return
+        for child in ast.iter_child_nodes(n):
+            visit(child, local_env, enclosing_env, enclosing_for_nested, explicit_globals)
 
     for root_node in nodes:
-        for child in ast.walk(root_node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if child is not root_node:
-                    bound.add(child.name)
-                for arg in (*child.args.posonlyargs, *child.args.args, *child.args.kwonlyargs):
-                    bound.add(arg.arg)
-                if child.args.vararg:
-                    bound.add(child.args.vararg.arg)
-                if child.args.kwarg:
-                    bound.add(child.args.kwarg.arg)
-            elif isinstance(child, ast.ClassDef):
-                if child is not root_node:
-                    bound.add(child.name)
-            elif isinstance(child, ast.Lambda):
-                for arg in (*child.args.posonlyargs, *child.args.args, *child.args.kwonlyargs):
-                    bound.add(arg.arg)
-                if child.args.vararg:
-                    bound.add(child.args.vararg.arg)
-                if child.args.kwarg:
-                    bound.add(child.args.kwarg.arg)
-            elif isinstance(child, ast.Name):
-                if isinstance(child.ctx, (ast.Store, ast.Del)):
-                    bound.add(child.id)
-                elif isinstance(child.ctx, ast.Load):
-                    loaded.add(child.id)
-            elif isinstance(child, ast.NamedExpr):
-                collect_bound(child.target)
-            elif isinstance(child, ast.ExceptHandler) and child.name:
-                bound.add(child.name)
-            elif isinstance(child, (ast.Import, ast.ImportFrom)):
-                for alias in child.names:
-                    bound.add(alias.asname or alias.name.split(".")[0])
-            elif isinstance(child, ast.Call):
-                fn = child.func
-                if isinstance(fn, ast.Name) and fn.id in ("exec", "eval", "globals", "locals", "__import__"):
-                    dynamic = True
-                elif isinstance(fn, ast.Attribute) and fn.attr in ("spec_from_file_location", "import_module"):
-                    dynamic = True
-    return loaded - bound - builtin_names, dynamic
+        visit(root_node, frozenset(), frozenset(), frozenset(), frozenset())
+    return free_globals, dynamic
 
 
 def _top_level_import_map(tree) -> dict[str, list[tuple[int, str, str]]]:
@@ -1469,11 +1824,14 @@ class Executed:
         self._file_names[filename] = info
         return info
 
-    def _start(self, code, offset):
+    def note_code(self, code) -> None:
         resolved, _ = self._source_info(code.co_filename)
         if resolved is not None:
             self.files.add(resolved)
             self.codes.add((resolved, code.co_qualname, code.co_name))
+
+    def _start(self, code, offset):
+        self.note_code(code)
         return sys.monitoring.DISABLE
 
     def begin(self) -> None:
@@ -1526,7 +1884,7 @@ class Executed:
                     newly_imported.add(resolved)
                     whole_files.add(resolved)
 
-        recipe_whole, recipe_driver_fns = recipe_sources(recipe, self.roots)
+        recipe_whole, recipe_driver_fns, recipe_driver_syms = recipe_sources(recipe, self.roots)
         whole_files.update(recipe_whole)
         recipe_lambda_codes = {
             (os.path.realpath(fn.__code__.co_filename), fn.__code__.co_qualname): fn
@@ -1536,6 +1894,8 @@ class Executed:
             resolved, src_name = self._source_info(fn.__code__.co_filename)
             if resolved is not None and _is_aot_driver_name(src_name):
                 driver_codes.setdefault(resolved, set()).add((fn.__code__.co_qualname, fn.__code__.co_name))
+        for resolved, qualname in recipe_driver_syms:
+            driver_codes.setdefault(resolved, set()).add((qualname, qualname.rsplit(".", 1)[-1]))
 
         for resolved, qualname, co_name in self.codes:
             _, src_name = self._source_info(resolved)
@@ -1608,13 +1968,21 @@ class Executed:
             if co_name == "<lambda>":
                 fn = recipe_lambda_codes.get((driver_path, qualname))
                 if fn is not None:
-                    # The lambda's own bytecode is in recipe_identity; key its globals.
+                    # The lambda's own bytecode is in recipe_identity; key its globals
+                    # AND their top-level binding statements (including re-aliased imports).
                     for gname in _collect_code_globals(fn.__code__):
-                        if gname in builtin_names:
+                        if gname in ("exec", "eval", "globals", "locals", "__import__", "vars"):
+                            return None, set()
+                        in_import_map = gname in import_map
+                        top_nodes = _top_level_symbol_nodes(tree, gname)
+                        if gname in builtin_names and not in_import_map and top_nodes is None:
                             continue
-                        if gname in import_map:
+                        if top_nodes is None:
+                            return None, set()
+                        pending_syms.append(gname)
+                        if in_import_map:
                             resolve_import_entries(import_map[gname])
-                        elif gname in fn.__globals__:
+                        if gname in fn.__globals__:
                             val = fn.__globals__[gname]
                             if isinstance(val, types.ModuleType):
                                 mod_file = getattr(val, "__file__", None)
@@ -1622,7 +1990,19 @@ class Executed:
                                     dep, _ = self._source_info(mod_file)
                                     if dep is not None:
                                         imported_files.add(dep)
-                            elif isinstance(val, (types.FunctionType, type)):
+                            elif isinstance(val, type):
+                                for cls in val.__mro__:
+                                    mod = sys.modules.get(getattr(cls, "__module__", ""))
+                                    mod_file = getattr(mod, "__file__", None) if mod else None
+                                    dep, _ = self._source_info(mod_file) if isinstance(mod_file, str) else (None, None)
+                                    if dep == driver_path:
+                                        cls_qual = getattr(cls, "__qualname__", "")
+                                        if not cls_qual:
+                                            return None, set()
+                                        pending_syms.append(cls_qual)
+                                    elif dep is not None:
+                                        imported_files.add(dep)
+                            elif isinstance(val, types.FunctionType):
                                 mod = sys.modules.get(getattr(val, "__module__", ""))
                                 mod_file = getattr(mod, "__file__", None) if mod else None
                                 dep, _ = self._source_info(mod_file) if isinstance(mod_file, str) else (None, None)
@@ -1630,14 +2010,6 @@ class Executed:
                                     pending_syms.append(val.__qualname__)
                                 elif dep is not None:
                                     imported_files.add(dep)
-                            else:
-                                if _top_level_symbol_nodes(tree, gname) is None:
-                                    return None, set()
-                                pending_syms.append(gname)
-                        else:
-                            if _top_level_symbol_nodes(tree, gname) is None:
-                                return None, set()
-                            pending_syms.append(gname)
                 else:
                     top = qualname.split(".")[0]
                     if not top or top == "<lambda>":
@@ -1647,36 +2019,26 @@ class Executed:
                 pending_syms.append(qualname)
 
         while pending_syms:
-            sym = pending_syms.pop()
+            sym = _promote_driver_symbol(tree, pending_syms.pop())
             if sym in seen_syms:
                 continue
             nodes = _resolve_pydef_nodes(tree, sym)
             if nodes is None:
-                if "<locals>" in sym:
-                    enclosing = sym.split(".")[0]
-                    if enclosing and enclosing != sym:
-                        pending_syms.append(enclosing)
-                        continue
                 return None, set()
             free_names, dynamic = _node_free_globals(nodes)
             if dynamic:
                 return None, set()
-            unresolved = []
             for gname in free_names:
-                if gname in import_map:
+                in_import_map = gname in import_map
+                top_nodes = _top_level_symbol_nodes(tree, gname)
+                if gname in builtin_names and not in_import_map and top_nodes is None:
+                    continue
+                if top_nodes is None:
+                    return None, set()
+                if in_import_map:
                     resolve_import_entries(import_map[gname])
-                elif _top_level_symbol_nodes(tree, gname) is not None:
-                    if gname not in seen_syms:
-                        pending_syms.append(gname)
-                else:
-                    unresolved.append(gname)
-            if unresolved:
-                if "<locals>" in sym:
-                    enclosing = sym.split(".")[0]
-                    if enclosing and enclosing != sym:
-                        pending_syms.append(enclosing)
-                        continue
-                return None, set()
+                if gname not in seen_syms:
+                    pending_syms.append(gname)
             seen_syms.add(sym)
             for node in nodes:
                 imported_files.update(self._imports_from_node(driver_path, node))
@@ -2111,10 +2473,25 @@ class ProgramCache:
         return metadata
 
     def scope(self, recipe=None):
+        """Track one program's compilation sources.
+
+        ``recipe`` should name the callable encapsulating the program's construction
+        and compile arguments (or a tuple containing it alongside pre-instantiated
+        inputs). When ``recipe`` is omitted or carries no callable function, the
+        already-running caller frame is recorded automatically so inline compile
+        literals in the caller cannot escape the cache key.
+        """
         if not self.enabled:
             from contextlib import nullcontext
             return nullcontext(None)
         self.executed.begin()
+        if not _has_callable_recipe(recipe):
+            try:
+                caller_code = sys._getframe(1).f_code
+            except ValueError:
+                caller_code = None
+            if caller_code is not None:
+                self.executed.note_code(caller_code)
 
         def closing(scope):
             whole_files, driver_pydefs, driver_files = self.executed.end(recipe=recipe)
@@ -2234,26 +2611,49 @@ def _code_fingerprint(code, depth=0) -> list:
     ]
 
 
-def recipe_sources(value, roots: Roots, depth=0) -> tuple[set[str], list]:
-    """Return (whole_source_files, aot_driver_functions) referenced by a program recipe."""
+def _has_callable_recipe(value, depth: int = 0) -> bool:
+    """True when ``value`` contains a function/method/partial encapsulating program construction."""
+    import functools
+    import types
+    if depth > 8 or value is None:
+        return False
+    if isinstance(value, (types.FunctionType, types.MethodType, functools.partial)):
+        return True
+    if isinstance(value, (tuple, list)):
+        return any(_has_callable_recipe(item, depth + 1) for item in value)
+    return False
+
+
+def recipe_sources(value, roots: Roots, depth=0) -> tuple[set[str], list, list[tuple[str, str]]]:
+    """Return (whole_source_files, aot_driver_functions, aot_driver_class_syms) referenced by a recipe."""
     import dataclasses
     import enum
     import functools
     import types
     whole: set[str] = set()
     driver_fns: list = []
+    driver_syms: list[tuple[str, str]] = []
 
-    def add_module_file(modname: str | None) -> None:
+    def add_class(cls: type) -> None:
+        modname = getattr(cls, "__module__", None)
         if not modname:
             return
         mod = sys.modules.get(modname)
         filename = getattr(mod, "__file__", None) if mod is not None else None
-        if isinstance(filename, str):
-            resolved = os.path.realpath(filename)
-            name = roots.name(resolved)
-            if name is not None and name.startswith("src:") and name not in CACHE_PLUMBING:
-                if not _is_aot_driver_name(name):
-                    whole.add(resolved)
+        if not isinstance(filename, str):
+            return
+        resolved = os.path.realpath(filename)
+        name = roots.name(resolved)
+        if name is None or not name.startswith("src:") or name in CACHE_PLUMBING:
+            return
+        if not _is_aot_driver_name(name):
+            whole.add(resolved)
+            return
+        qualname = getattr(cls, "__qualname__", "")
+        if qualname:
+            driver_syms.append((resolved, qualname))
+        else:
+            whole.add(resolved)
 
     def walk(item, level: int) -> None:
         if level > 12 or item is None or isinstance(item, (bool, int, float, str, bytes)):
@@ -2301,23 +2701,23 @@ def recipe_sources(value, roots: Roots, depth=0) -> tuple[set[str], list]:
             return
         if isinstance(item, type):
             for cls in item.__mro__:
-                add_module_file(getattr(cls, "__module__", None))
+                add_class(cls)
             return
         if isinstance(item, enum.Enum):
             for cls in type(item).__mro__:
-                add_module_file(getattr(cls, "__module__", None))
+                add_class(cls)
             return
         if dataclasses.is_dataclass(item) and not isinstance(item, type):
             for cls in type(item).__mro__:
-                add_module_file(getattr(cls, "__module__", None))
+                add_class(cls)
             for field in dataclasses.fields(item):
                 walk(getattr(item, field.name), level + 1)
             return
         for cls in type(item).__mro__:
-            add_module_file(getattr(cls, "__module__", None))
+            add_class(cls)
 
     walk(value, depth)
-    return whole, driver_fns
+    return whole, driver_fns, driver_syms
 
 
 def recipe_identity(value, depth=0):

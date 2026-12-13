@@ -633,6 +633,51 @@ def variant_link_command(args, raw: Path, object_root: Path, target: Path, stems
             "-Wl,-z,defs", "-o", str(target)]
 
 
+def _compile_fp8_moe_program(raw: Path, stem: str, g, capacity: int, form: str,
+                             segmented: bool, core_only: bool, wire: bool, fork_kind: str | None) -> dict:
+    """Compile one FP8 MoE program and assemble its manifest metadata (tracked recipe)."""
+    from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
+    from b12x.integration.cuteafd.fp8_moe import (
+        auto_large_rows, compile_fp8_moe_aot, fp8_moe_reply_layout,
+        fp8_moe_scratch_bytes, nvfp4_a4_fused,
+    )
+    with exportable_compilation():
+        program = compile_fp8_moe_aot(g, route="stream" if segmented else "auto",
+                                      max_rows=capacity, wire=wire, prefill=form, row_addresses=segmented, core_only=core_only,
+                                      **({"input_kind": fork_kind} if fork_kind else {}))
+    program.export_to_c(str(raw), stem, "cuteafd_" + stem)
+    checked = validate_exported_header(program, raw / f"{stem}.h", "cuteafd_" + stem)
+    if checked["argument_count"] != POINTERS + 2:
+        raise ValueError(f"{stem}: unexpected ABI arity {checked['argument_count']}")
+    entry = {"stem": stem, "capacity": capacity, "entry": checked["symbol"], "form": form,
+             "scratch": (segment_scratch_bytes(g, capacity, form, wire, fork_kind) if segmented
+                         else fp8_moe_scratch_bytes(g, "auto", capacity, wire, form,
+                                                   **({"input_kind": fork_kind} if fork_kind else {}))),
+             "segmented": segmented, "core_only": core_only,
+             "minimum_rows": auto_large_rows(wire, g.kind, form) + 1 if segmented else 0,
+             "act_row_bytes": ((g.slice + g.slice // 32 + 15) // 16 * 16
+                               if program.geometry["mxfp4_down_a8"] or g.weights == "mxfp8"
+                               else 2 * g.slice),
+             "weight_read_grouping": program.geometry["weight_read_grouping"],
+             "arithmetic_routes": program.geometry["arithmetic_routes"]}
+    if core_only:
+        reply_layouts = []
+        ends = ([capacity] if segmented else
+                [v["end_rows"] for v in program.geometry["arithmetic_routes"]])
+        for end in ends:
+            reply_layout = fp8_moe_reply_layout(g, route="stream" if segmented else "auto",
+                rows=end, max_rows=capacity, wire=wire, prefill=form, row_addresses=segmented,
+                **({"input_kind": fork_kind} if fork_kind else {}))
+            # pair_row is the first region following the metadata reservation.
+            pair_rows = (end * g.top_k if reply_layout["route"] in ("decode", "stream") else
+                         64 * ((end * g.top_k + 63) // 64 + min(g.experts, end * g.top_k)))
+            metadata = reply_layout["pair_pos_offset"] - (4 * pair_rows + 1023) // 1024 * 1024
+            reply_layouts.append(dict(end_rows=end, route={"decode": 1, "prefill": 2, "stream": 3}[reply_layout["route"]],
+                metadata_bytes=metadata, a4_split=int(not nvfp4_a4_fused())))
+        entry["reply_layouts"] = reply_layouts
+    return entry
+
+
 def build(args: argparse.Namespace) -> None:
     import _pinned_sparkinfer
     from b12x._lib.aot_target import describe_target
@@ -759,41 +804,8 @@ def build(args: argparse.Namespace) -> None:
                     programs.append(cached)
                     print(f"exported {stem} (scratch {programs[-1]['scratch']} B)", flush=True)
                     continue
-                with (program_cache.scope(recipe=(g, compile_fp8_moe_aot)) if program_cache is not None else contextlib.nullcontext()) as scope:
-                    with exportable_compilation():
-                        program = compile_fp8_moe_aot(g, route="stream" if segmented else "auto",
-                                                      max_rows=capacity, wire=wire, prefill=form, row_addresses=segmented, core_only=core_only,
-                                                      **({"input_kind": fork_kind} if fork_kind else {}))
-                    program.export_to_c(str(raw), stem, "cuteafd_" + stem)
-                    checked = validate_exported_header(program, raw / f"{stem}.h", "cuteafd_" + stem)
-                    if checked["argument_count"] != POINTERS + 2:
-                        raise ValueError(f"{stem}: unexpected ABI arity {checked['argument_count']}")
-                    entry = {"stem": stem, "capacity": capacity, "entry": checked["symbol"], "form": form,
-                             "scratch": (segment_scratch_bytes(g, capacity, form, wire, fork_kind) if segmented
-                                         else fp8_moe_scratch_bytes(g, "auto", capacity, wire, form,
-                                                                   **({"input_kind": fork_kind} if fork_kind else {}))),
-                             "segmented": segmented, "core_only": core_only,
-                             "minimum_rows": auto_large_rows(wire, g.kind, form) + 1 if segmented else 0,
-                             "act_row_bytes": ((g.slice + g.slice // 32 + 15) // 16 * 16
-                                               if program.geometry["mxfp4_down_a8"] or g.weights == "mxfp8"
-                                               else 2 * g.slice),
-                             "weight_read_grouping": program.geometry["weight_read_grouping"],
-                             "arithmetic_routes": program.geometry["arithmetic_routes"]}
-                    if core_only:
-                        reply_layouts = []
-                        ends = ([capacity] if segmented else
-                                [v["end_rows"] for v in program.geometry["arithmetic_routes"]])
-                        for end in ends:
-                            reply_layout = fp8_moe_reply_layout(g, route="stream" if segmented else "auto",
-                                rows=end, max_rows=capacity, wire=wire, prefill=form, row_addresses=segmented,
-                                **({"input_kind": fork_kind} if fork_kind else {}))
-                            # pair_row is the first region following the metadata reservation.
-                            pair_rows = (end * g.top_k if reply_layout["route"] in ("decode", "stream") else
-                                         64 * ((end * g.top_k + 63) // 64 + min(g.experts, end * g.top_k)))
-                            metadata = reply_layout["pair_pos_offset"] - (4 * pair_rows + 1023) // 1024 * 1024
-                            reply_layouts.append(dict(end_rows=end, route={"decode": 1, "prefill": 2, "stream": 3}[reply_layout["route"]],
-                                metadata_bytes=metadata, a4_split=int(not nvfp4_a4_fused())))
-                        entry["reply_layouts"] = reply_layouts
+                with (program_cache.scope(recipe=(g, _compile_fp8_moe_program)) if program_cache is not None else contextlib.nullcontext()) as scope:
+                    entry = _compile_fp8_moe_program(raw, stem, g, capacity, form, segmented, core_only, wire, fork_kind)
                 entry = json.loads(json.dumps(entry))
                 if program_cache is not None:
                     program_cache.store_program(prog_identity, scope, [f"{stem}.o", f"{stem}.h"], entry, output_dir=raw)
