@@ -180,12 +180,20 @@ pub(super) struct Request<'a> {
     pub prefix: PrefixArgs,
 }
 
+fn check_device(info: &cuteafd_ffi::CuteafdCudaDeviceInfo) -> Result<()> {
+    ensure!(info.cuda_available != 0 && info.integrated == 0
+        && (info.compute_capability_major, info.compute_capability_minor) == (12, 0),
+        "Ling requires a discrete SM120 RTX on every coordinator rank");
+    Ok(())
+}
+
 /// The mounted serving runtime, for the scheduler and the golden.
 pub(super) struct Runtime<'r, 'a> {
     pub adapter: &'r scheduler::Adapter<'r, 'a, LingExecution<'a>>,
     /// Includes the context the placement served.
     pub resolved: &'r Resolved,
     pub prefix: &'r PrefixArgs,
+    pub onboard_layers: usize,
     /// Run once the caller has allocated its selector and prefix owners.
     pub check_usage: &'r dyn Fn() -> Result<()>,
 }
@@ -208,6 +216,7 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
     // process geometry its expert entry points read was fixed above.
     let library = Arc::new(unsafe { NativeLibrary::load_for_experts(&args.native_lib, geometry)? });
     let physical = resolved.devices.clone();
+    for &id in &physical { check_device(&library.cuda_device_info(id)?)?; }
     let device = Device { library: &library, id: physical[0] };
     let programs = device.run(|| library.programs()?.with_manifest(&args.manifest))?;
     // The `*_live` twins are optional (`LingExecution::new` reports them when buckets are asked for).
@@ -272,20 +281,20 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
     let adapter = scheduler::Adapter::new(cfg, owners, execution, scheduler::Shape::new(&resolved, quota)?)?;
     crate::shared::memory_report::release_load_staging(&library)?;
     library.cuda_set_device(device.id)?;
-    run(Runtime { adapter: &adapter, resolved: &resolved, prefix: &prefix,
+    run(Runtime { adapter: &adapter, resolved: &resolved, prefix: &prefix, onboard_layers: placed.onboard_layers,
         check_usage: &|| super::ready::check_usage(&library, &physical, &solved) })
 }
 
 /// Serve until the queue closes. Forward the served context only after scheduler initialization
 /// and the post-load memory check both succeed.
 pub(super) fn serve(request: Request<'_>, eos: Vec<u32>, receive: &mut tokio::sync::mpsc::Receiver<NativeRequest>,
-    stats: &Mutex<serde_json::Value>, initialized: impl FnOnce(usize) -> Result<()>) -> Result<()> {
+    stats: &Mutex<serde_json::Value>, initialized: impl FnOnce(&Resolved, usize) -> Result<()>) -> Result<()> {
     let args = request.args;
     with_runtime(request, |runtime| {
         scheduler::schedule(runtime.adapter, &args.snapshot, receive, stats, runtime.resolved.concurrency, eos,
             runtime.prefix, args.decode_share, args.loop_abort.config(), args.token_select, || {
                 (runtime.check_usage)()?;
-                initialized(runtime.resolved.context)
+                initialized(runtime.resolved, runtime.onboard_layers)
             })
     })
 }
@@ -313,6 +322,23 @@ mod tests {
     fn rtx6000() -> cuteafd_core::RuntimeSample {
         cuteafd_core::RuntimeSample { device: 0, total_bytes: 95 * GIB, free_bytes: 94 * GIB, context_bytes: GIB / 2,
             module_bytes: GIB / 2, sms: 188, arch: "sm_120".into(), driver: "test".into() }
+    }
+
+    #[test]
+    fn coordinator_requires_discrete_sm120() -> Result<()> {
+        let mut info = cuteafd_ffi::CuteafdCudaDeviceInfo {
+            cuda_available: 1, compute_capability_major: 12, ..Default::default()
+        };
+        check_device(&info)?;
+        info.integrated = 1;
+        assert!(check_device(&info).is_err());
+        info.integrated = 0;
+        info.compute_capability_minor = 1;
+        assert!(check_device(&info).is_err());
+        info.compute_capability_minor = 0;
+        info.cuda_available = 0;
+        assert!(check_device(&info).is_err());
+        Ok(())
     }
 
     #[test]

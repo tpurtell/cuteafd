@@ -72,22 +72,35 @@ fn launch(args: &ServeArgs, cfg: &Ling3Config) -> Result<(options::Resolved, Pre
 /// Resolve and check the launch, then build the owners and serve. Nothing loads
 /// or allocates before every launch-time refusal has run.
 fn start(args: &ServeArgs, input: &PlanInput, eos: Vec<u32>, receive: &mut tokio::sync::mpsc::Receiver<NativeRequest>,
-    stats: &Mutex<serde_json::Value>, initialized: impl FnOnce(usize) -> Result<()>) -> Result<()> {
+    stats: &Mutex<serde_json::Value>,
+    initialized: impl FnOnce(&Ling3Config, &options::Resolved, usize) -> Result<()>) -> Result<()> {
     let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
     let (resolved, prefix) = launch(args, &cfg)?;
     startup::check(&resolved, &startup::Layout { peers: &args.peers, onboard: args.rtx_expert_layers,
         exl3: input.expert_catalog()?.exl3().is_some_and(|manifest| manifest.ling3().is_some()),
         replies: cuteafd_core::spark_reply::requested() })?;
-    startup::serve(startup::Request { args, input, cfg: &cfg, resolved, prefix }, eos, receive, stats, initialized)
+    startup::serve(startup::Request { args, input, cfg: &cfg, resolved, prefix }, eos, receive, stats,
+        |resolved, onboard| initialized(&cfg, resolved, onboard))
 }
 
 /// The live console's hardware and step layout.
-fn console_layout(args: &ServeArgs, model: String, eos: Vec<u32>) -> crate::shared::console::Layout {
+fn console_layout(args: &ServeArgs, model: String, eos: Vec<u32>, cfg: &Ling3Config, resolved: &options::Resolved,
+    onboard: usize) -> crate::shared::console::Layout {
     use crate::shared::console::{self, Color, StepGroup};
     let mut layout = console::Layout::new("ling3", model, args.snapshot.clone());
-    layout.hardware = console::hardware(1, args.peers.len(), false);
+    let ranks = resolved.ranks();
+    let routed = cfg.layers - cfg.first_dense;
+    layout.hardware = console::hardware(ranks, args.peers.len(), onboard > 0);
+    layout.split = (ranks == 2).then(|| "TP2 KDA head split, whole MLA layers".into());
+    // No speculator is mounted by the text scheduler.
+    layout.extra = serde_json::json!({
+        "routed_layers": routed, "rtx_resident_layers": onboard, "spark_routed_layers": routed - onboard,
+        "kda_layers": cfg.kda_layers().len(), "mla_layers": cfg.mla_layers().len(),
+        "kda_heads_per_rank": cfg.heads / ranks, "max_context_tokens": resolved.context,
+        "mla_kv_cache": resolved.record.label(),
+    });
     layout.lanes = 1;
-    layout.concurrency = usize::from(args.engine.max_sequences);
+    layout.concurrency = resolved.concurrency;
     layout.eos = eos;
     layout.steps = vec![StepGroup::new("Decode step", "host clock", &[("round.cycle", "step", Color::Target),
         ("verify", "verify", Color::Target), ("emit", "emit", Color::Accepted), ("commit", "commit", Color::Target)]),
@@ -95,7 +108,14 @@ fn console_layout(args: &ServeArgs, model: String, eos: Vec<u32>) -> crate::shar
     layout
 }
 
+fn check_listener(args: &ServeArgs) -> Result<()> {
+    anyhow::ensure!(args.listen.ip().is_loopback() || args.api.api_key_file.is_some(),
+        "Ling requires --api-key-file for a non-loopback listener");
+    Ok(())
+}
+
 pub(crate) async fn run(args: ServeArgs) -> Result<()> {
+    check_listener(&args)?;
     let model = args.model_id.clone().or_else(|| cuteafd_api::openai::snapshot_model_id(&args.snapshot))
         .context("Ling snapshot needs --model-id")?;
     let api = args.api.load()?;
@@ -104,15 +124,16 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
     let (queue, mut receive) = tokio::sync::mpsc::channel::<NativeRequest>(
         cuteafd_core::concurrency::queue_depth(u64::from(args.engine.max_sequences)) as usize);
     let stats = Arc::new(Mutex::new(serde_json::Value::Null));
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<usize>>();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(usize, crate::shared::console::Layout)>>();
     let (worker_args, worker_stats, worker_eos) = (args.clone(), Arc::clone(&stats), eos.clone());
     let worker = tokio::task::spawn_blocking(move || {
         let mut ready = Some(ready_tx);
         let result = (|| {
             cuteafd_bench::context::set_family("ling3");
             let input = PlanInput::open(&worker_args.snapshot)?;
-            start(&worker_args, &input, worker_eos, &mut receive, &worker_stats, |context| {
-                let _ = ready.take().context("Ling duplicate readiness")?.send(Ok(context));
+            start(&worker_args, &input, worker_eos, &mut receive, &worker_stats, |cfg, resolved, onboard| {
+                let layout = console_layout(&worker_args, model, eos, cfg, resolved, onboard);
+                let _ = ready.take().context("Ling duplicate readiness")?.send(Ok((resolved.context, layout)));
                 Ok(())
             })
         })();
@@ -122,9 +143,9 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
                 Ok(_) => unreachable!("sent error"),
             }))
     });
-    let context = ready_rx.await.context("Ling worker exited before readiness")??;
+    let (context, layout) = ready_rx.await.context("Ling worker exited before readiness")??;
     let limits = args.engine.prefix.reserve.limits(context)?;
-    let hub = crate::shared::console::hub(args.console.console_text, || Ok(console_layout(&args, model, eos)));
+    let hub = crate::shared::console::hub(args.console.console_text, || Ok(layout));
     let router = cuteafd_api::openai::router_for_model(queue, limits, stats, std::time::Duration::from_secs(25),
         hub.clone(), profile);
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
@@ -156,6 +177,38 @@ mod tests {
         assert_eq!(cmd.args.engine.kv_cache.label(), "fp8");
         assert_eq!(cmd.args.rtx_expert_layers, OnboardSetting::Auto);
         assert!(cmd.args.engine.decode_graphs);
+        Ok(())
+    }
+
+    #[test]
+    fn only_loopback_may_omit_the_api_key_file() -> Result<()> {
+        let mut args = Cmd::try_parse_from(["ling3", "--snapshot", "fixture", "--native-lib", "fixture.so"])?.args;
+        for addr in ["127.0.0.1:8000", "[::1]:8000"] {
+            args.listen = addr.parse()?;
+            check_listener(&args)?;
+        }
+        for addr in ["0.0.0.0:8000", "[::]:8000", "192.0.2.1:8000"] {
+            args.listen = addr.parse()?;
+            assert!(check_listener(&args).is_err());
+        }
+        args.api.api_key_file = Some("key".into());
+        check_listener(&args)
+    }
+
+    #[test]
+    fn console_reports_the_admitted_launch() -> Result<()> {
+        let args = Cmd::try_parse_from(["ling3", "--snapshot", "fixture", "--native-lib", "fixture.so",
+            "--peers", "192.0.2.1:8000,192.0.2.2:8000"])?.args;
+        let cfg = options::tests::config();
+        let mut resolved = options::resolve(&args.engine, &cfg, args.peers.len())?;
+        resolved.context = 8192;
+        let layout = console_layout(&args, "Ling".into(), vec![2, 3], &cfg, &resolved, 0);
+        assert_eq!(layout.hardware, "1×RTX + 2 Spark");
+        assert!(layout.split.is_none() && layout.speculator.is_none());
+        assert_eq!(layout.eos, [2, 3]);
+        assert_eq!(layout.extra["max_context_tokens"], 8192);
+        assert_eq!(layout.extra["spark_routed_layers"], cfg.routed_layers().len());
+        assert_eq!(layout.extra["rtx_resident_layers"], 0);
         Ok(())
     }
 
@@ -200,7 +253,8 @@ mod tests {
         let (body, serve) = startup.split_once("pub(super) fn with_runtime<T>(").unwrap().1
             .split_once("pub(super) fn serve(").unwrap();
         let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("startup lacks {needle}"));
-        let order = ["set_expert_geometry(", "NativeLibrary::load_for_experts(", "InventoryPhase::PreWeight", "place(",
+        let order = ["set_expert_geometry(", "NativeLibrary::load_for_experts(", "check_device(",
+            "InventoryPhase::PreWeight", "place(",
             "SparkAdmission::plan_view(", "RankWeights::load(", "StateLayout::new(", "SparkLink::prepared(", "LingExecution::new(",
             "release_load_staging(", "run(Runtime {"];
         assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])), "startup order");

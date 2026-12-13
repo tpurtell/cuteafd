@@ -1832,6 +1832,9 @@ tested, not quality scores. GLM 5.3 and ML4 serve `fp8` (default), `bf16`,
 (`i8:bf16`, `i8:i8`, `i4:bf16`, `i4:i8`) with the record's latent and RoPE dims; a
 NoPE layer's record is named by its launch's string with RoPE dims 0
 (`mla-i8:bf16-v1[512+0]`), not K1's bare NoPE `i8`.
+The experimental Ling daemon rejects `MLA_KV_CACHE=i4m` and `i4m:i8` even at
+64 decode rows because its serving path lacks the BMS page writers.
+
 `MLA_KV_CACHE=i4m`/`i4m:i8` and `GQA_KV_CACHE=i4m`/`i8:i4m` name the Design B
 block-mean (BMS) page formats: K1 `i4` token records plus one `sealkv_i4` mean header
 per 16 tokens on every `i4` component (MLA latent; GQA K and V for `i4m`, V for

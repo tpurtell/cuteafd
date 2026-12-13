@@ -36,8 +36,7 @@ pub(crate) struct Args {
     /// `CONCURRENCY`: live requests, each owning one KDA recurrent-state slot.
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u8).range(1..=64))]
     pub max_sequences: u8,
-    /// `MLA_KV_CACHE`: MLA latent records (`bf16`, `fp8`, `i8[:i8]`, `i4[:i8]`; BMS `i4m[:i8]`
-    /// opt-in at `DECODE_ROWS` 64).
+    /// `MLA_KV_CACHE`: MLA latent records (`bf16`, `fp8`, `i8[:i8]`, `i4[:i8]`).
     #[arg(long = "mla-kv-cache", default_value = "fp8", value_parser = parse_kv_cache)]
     pub kv_cache: MlaKvLayout,
     /// KDA recurrent-state precision (`fp32` or `bf16`).
@@ -72,7 +71,9 @@ pub(crate) struct Args {
 }
 
 fn parse_kv_cache(raw: &str) -> Result<MlaKvLayout, String> {
-    cuteafd_ffi::ling3::parse_kv_mode(raw).map_err(|error| error.to_string())
+    let record = cuteafd_ffi::ling3::parse_kv_mode(raw).map_err(|error| error.to_string())?;
+    if record.is_bms() { return Err("Ling serving does not bind BMS page writers".into()); }
+    Ok(record)
 }
 
 fn parse_kda_state(raw: &str) -> Result<KdaState, String> {
@@ -253,20 +254,16 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn every_kv_record_parses_and_bms_refuses_wide_decode_naming_decode_rows() {
+    fn serve_accepts_only_records_with_bound_writers() {
         for (raw, record) in [("bf16", MlaKvLayout::Bf16), ("fp8", MlaKvLayout::Fp8), ("i8", MlaKvLayout::I8),
-            ("i8:i8", MlaKvLayout::I8RopeI8), ("i4", MlaKvLayout::I4), ("i4:i8", MlaKvLayout::I4RopeI8),
-            ("i4m", MlaKvLayout::I4m), ("i4m:i8", MlaKvLayout::I4mRopeI8)] {
+            ("i8:i8", MlaKvLayout::I8RopeI8), ("i4", MlaKvLayout::I4), ("i4:i8", MlaKvLayout::I4RopeI8)] {
             let r = resolved(&["--mla-kv-cache", raw]).unwrap();
             assert_eq!(r.record, record, "{raw}");
             let wide = resolved(&["--mla-kv-cache", raw, "--decode-rows", "128", "--max-sequences", "32"]);
-            if record.is_bms() {
-                let error = wide.unwrap_err();
-                assert!(matches!(error, OptionError::Record(_)));
-                assert!(error.to_string().contains("DECODE_ROWS 128"), "{error}");
-            } else {
-                assert_eq!(wide.unwrap().decode_rows, 128, "{raw}");
-            }
+            assert_eq!(wide.unwrap().decode_rows, 128, "{raw}");
+        }
+        for raw in ["i4m", "i4m:i8"] {
+            assert!(Cli::try_parse_from(["ling3", "--mla-kv-cache", raw]).is_err());
         }
         assert!(Cli::try_parse_from(["ling3", "--mla-kv-cache", "i4mr"]).is_err());
         assert!(Cli::try_parse_from(["ling3", "--mla-kv-cache", "q3"]).is_err());
