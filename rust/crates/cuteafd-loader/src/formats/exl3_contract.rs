@@ -10,8 +10,11 @@ pub(crate) fn check_native_quantization_config(quant: &Value) -> Result<()> {
     let object = value.as_object().context("EXL3 native_quantization_config must be an object")?;
     for key in object.keys() {
         ensure!(matches!(key.as_str(), "quant_method" | "activation_scheme" | "weight_block_size"
-            | "modules_to_not_convert"), "EXL3 native_quantization_config unexpected key {key}");
+            | "modules_to_not_convert" | "fmt"), "EXL3 native_quantization_config unexpected key {key}");
     }
+    // Optional; official FP8 configs that carry it (Ling 3.2) name E4M3.
+    ensure!(value.get("fmt").is_none_or(|fmt| fmt.as_str() == Some("e4m3")),
+        "EXL3 native_quantization_config unsupported fmt: {}", value["fmt"]);
     for (key, expected) in [("quant_method", serde_json::json!("fp8")),
         ("activation_scheme", serde_json::json!("dynamic")),
         ("weight_block_size", serde_json::json!([128, 128]))] {
@@ -525,6 +528,21 @@ mod tests {
         compact.as_object_mut().unwrap().remove("native_quantization_config");
         assert!(check_gptqmodel_manifest(&compact, &manifest, &storage(), 2).unwrap_err().to_string()
             .contains("compact/full"));
+    }
+
+    #[test]
+    fn native_fp8_claim_accepts_only_the_e4m3_fmt_official_ling_configs_carry() {
+        let mut claim = serde_json::json!({"quantization_config": {"quant_method": "fp8",
+            "activation_scheme": "dynamic", "weight_block_size": [128, 128], "fmt": "e4m3",
+            "modules_to_not_convert": ["lm_head", "model.layers.4.mlp.gate"]}});
+        let wrap = |claim: &Value| serde_json::json!({"native_quantization_config": claim["quantization_config"]});
+        check_native_quantization_config(&wrap(&claim)).unwrap();
+        claim["quantization_config"]["fmt"] = "e5m2".into();
+        assert!(check_native_quantization_config(&wrap(&claim)).unwrap_err().to_string().contains("fmt"));
+        claim["quantization_config"].as_object_mut().unwrap().remove("fmt");
+        check_native_quantization_config(&wrap(&claim)).unwrap();
+        claim["quantization_config"]["format"] = "e4m3".into();
+        assert!(check_native_quantization_config(&wrap(&claim)).unwrap_err().to_string().contains("unexpected key format"));
     }
 
     #[test]
