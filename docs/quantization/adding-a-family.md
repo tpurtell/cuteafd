@@ -34,7 +34,7 @@ Each method's contract is its docstring in `_template.py`. The calibration types
 - [ ] MLA: `q_a_proj`, `q_b_proj`, `kv_a_proj_with_mqa` and `o_proj` are core; only the absorbed `kv_b_proj` is native. An indexer's own `wq_b` is a different tensor and stays native with the indexer.
 - [ ] Top-k, the routing function (softmax or sigmoid, biases, scaling) and the ranking score are taken from the reference, not from another family.
 - [ ] Thinking mode and template date are in `chat`, as values the checkpoint's template accepts.
-- [ ] Drafter units (MTP and similar) are in `units()` after the head; their native envelope is listed; `original` keeps them byte for byte.
+- [ ] Drafter units (MTP and similar) are in `units()` after the head and are calibrated from the target's hidden states (the head passes them on); their native envelope is listed. Their routed experts are `Module(..., expert=True, drafter=True)` and their stacked source tensors take the `drafter` role: per-expert EXL3 in the compact views, and `original` keeps the BF16 copy byte for byte (ask #250).
 - [ ] `probes` returns real held-out tails that reach every code path. A sparse attention selection needs a probe at least as long as its cutoff (GLM Flash needs 2,052 tokens and the windowed corpus caps records at 2,048, so its `probes` joins consecutive held-out windows of one long-context record).
 - [ ] `preflight_units` reaches every block kind, the head and any drafter unit.
 - [ ] `exact(unit)` is True wherever the calibration path can equal the vendor forward bit for bit; the routed sum is the usual exception and is held to `reference_bar`.

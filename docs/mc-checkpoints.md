@@ -11,7 +11,10 @@ mutually exclusive dense-core variants. Non-core tensors (including embeddings,
 kept-native projections, towers and independent drafters) are stored once.
 Bundled MTP core is variant-dependent: repaired original views restore its
 source BF16 matrices, while stored compact views retain their existing K4
-MTP matrices. MTP routed expert encodes remain in the shared inventory. An index exposes
+MTP matrices. MTP routed expert encodes remain in the shared inventory, except
+in MCQ packages with a drafter unit (ask #250): there the compact views index one
+per-expert EXL3 copy of the drafter's routed experts and `original` keeps their
+BF16 source stacks, each listed in its variants' `core_tensors`. An index exposes
 exactly one variant; unselected tensors are never inventoried or loaded. A
 referenced shard may physically hold unselected core tensors: GLM Flash and
 Muse share expert shards with K6 core buffers, allowing server-side shard copies

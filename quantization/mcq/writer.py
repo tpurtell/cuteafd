@@ -14,10 +14,18 @@ Two package kinds, chosen by the recipe's core widths:
 The plan follows ``file_layout`` (ask #132): routed experts at most one file
 per layer, core at most one file per layer and stack, files of 2 to 5 GB
 holding whole layers, and the stacks (shared native, shared experts, original
-core, each compact core) never mixed. Packed sizes follow from geometry and
-bits, so each file's safetensors header, with every tensor's offset, is known
-up front. ``file_layout`` decides which tensors share a file; inside a file
-the tensors lie in the order the causal pass produces them.
+core, each compact core) never mixed.
+
+A drafter's routed experts (an MTP layer's, ask #250) are the one exception to
+"experts are shared": the compact views hold them packed at the expert width
+(one copy, in the first compact view's stack, which the other compact views
+index too), and ``original`` keeps the source tensors byte for byte in its own
+stack. A plain package has no compact view and keeps the drafter native.
+
+Packed sizes follow from geometry and bits, so each file's safetensors header,
+with every tensor's offset, is known up front. ``file_layout`` decides which
+tensors share a file; inside a file the tensors lie in the order the causal
+pass produces them.
 
 Bytes go through ``Journal.file``: appended as modules and expert groups
 finish, committed when the layer seals, truncated to the committed length on
@@ -59,6 +67,15 @@ ERROR_CSV = "per-module-errors.csv"
 MANIFEST = package.mc_manifest.MANIFEST
 PLAIN_INDEX, PLAIN_CONFIG, PLAIN_QUANTIZE = "model.safetensors.index.json", "config.json", "quantize_config.json"
 PLAIN_STORAGE = f"{PLAIN_QUANTIZE}:tensor_storage"
+# The plan entry kind of a drafter's packed routed experts: every view but ``original`` indexes them.
+COMPACT = "compact"
+
+
+def packed_kind(module, bits):
+    """The plan entry kind of one module's packed tensors at ``bits``."""
+    if module.drafter:
+        return COMPACT
+    return "shared" if module.expert else VIEW_BITS[bits]
 
 
 def packed_specs(codebook, module, bits):
@@ -113,7 +130,7 @@ def _nbytes(dtype, shape):
 @dataclass(frozen=True)
 class Entry:
     """One tensor of the package: where it lives and which unit writes it."""
-    kind: str             # "shared" (every view) or the one view that indexes it
+    kind: str             # "shared" (every view), COMPACT (every view but original) or the one view that indexes it
     name: str
     dtype: str
     shape: tuple
@@ -147,7 +164,7 @@ class Plan:
             self.views = ("original", *(VIEW_BITS[bits] for bits in sorted(widths, reverse=True)))
             self.upstream = VIEW_BITS[widths[0]]
         entries, self.modules, native = [], {}, []
-        seen = set()
+        seen, drafted = set(), set()
         stored, extras = adapter_stored(adapter), adapter_extras(adapter)
         for unit in adapter.units():
             # Tensors the package holds that the source does not (a conversion's scale) come first.
@@ -170,6 +187,10 @@ class Plan:
                     raise ValueError(f"routed expert in a core read unit: {extent.name}")
                 if role == "core" and self.plain:
                     raise ValueError(f"a plain package keeps every core tensor native: {extent.name} is core")
+                if role == "drafter":
+                    if self.plain:
+                        raise ValueError(f"a plain package keeps the drafter native: {extent.name} is drafter")
+                    drafted.add(unit)
                 kept = stored(extent.name)
                 if kept is not None and role != "native":
                     raise ValueError(f"only a native tensor is stored converted: {extent.name}")
@@ -177,18 +198,21 @@ class Plan:
                     raise ValueError(f"a plain package keeps the source tensors byte for byte: {extent.name} "
                                      "is stored converted")
                 dtype, shape = (extent.dtype, tuple(extent.shape)) if kept is None else (kept.dtype, tuple(kept.shape))
-                entries.append(Entry("original" if role == "core" else "shared", extent.name, dtype, shape,
+                original = role in ("core", "drafter")
+                entries.append(Entry("original" if original else "shared", extent.name, dtype, shape,
                                      _nbytes(dtype, shape), unit))
-                if role != "core":
+                if not original:
                     native.append(extent.name)
             for module in adapter.modules(unit):
                 if module.name in self.modules or (not module.expert and module.source not in seen):
                     raise ValueError(f"module is planned twice or its source is never read: {module.name}")
                 if self.plain and not module.expert:
                     raise ValueError(f"a plain package quantizes routed experts only: {module.name}")
+                if module.drafter and unit not in drafted:
+                    raise ValueError(f"a drafter expert's unit keeps no drafter source in original: {module.name}")
                 self.modules[module.name] = module
                 for bits in module.bits:
-                    kind = "shared" if module.expert else VIEW_BITS[bits]
+                    kind = packed_kind(module, bits)
                     for suffix, (dtype, shape) in packed_specs(codebook, module, bits).items():
                         entries.append(Entry(kind, f"{module.name}.{suffix}", dtype, tuple(shape),
                                              _nbytes(dtype, shape), unit))
@@ -196,7 +220,7 @@ class Plan:
         self.native = frozenset(native)
         stacks = {}
         for entry in entries:
-            stack = file_layout.tensor_stack(entry.name, shared=entry.kind == "shared", view=entry.kind)
+            stack = self._stack(entry)
             if entry.name in stacks.setdefault(stack, {}):
                 raise ValueError(f"tensor is planned twice in one stack: {entry.name}")
             stacks[stack][entry.name] = entry.nbytes
@@ -209,8 +233,7 @@ class Plan:
         # Inside a file the tensors lie in the order the causal pass writes them.
         members = {filename: [] for filename in files}
         for entry in entries:
-            stack = file_layout.tensor_stack(entry.name, shared=entry.kind == "shared", view=entry.kind)
-            members[home[stack, entry.name]].append(entry)
+            members[home[self._stack(entry), entry.name]].append(entry)
         self.headers, self.sizes, self.entries, self.unit_lengths = {}, {}, {}, {}
         for filename, rows in members.items():
             header, cursor = {"__metadata__": {"format": "pt"}}, 0
@@ -232,15 +255,27 @@ class Plan:
         self.files = sorted(files)
         self.units = adapter.units()
 
+    def _stack(self, entry):
+        """A drafter's packed experts lie in the first compact view's stack: the stack the layout
+        checker assigns a tensor that every view but ``original`` maps to one file."""
+        view = self.views[1] if entry.kind == COMPACT else entry.kind
+        return file_layout.tensor_stack(entry.name, shared=entry.kind == "shared", view=view)
+
+    @staticmethod
+    def kinds(view):
+        """The entry kinds one view indexes."""
+        return ("shared", view) if view in (None, "original") else ("shared", COMPACT, view)
+
     def weight_map(self, view=None):
         """The view's index; a plain package's single index is ``weight_map()``."""
-        return {name: entry.file for (kind, name), entry in self.entries.items() if kind in ("shared", view)}
+        return {name: entry.file for (kind, name), entry in self.entries.items() if kind in self.kinds(view)}
 
     def core_tensors(self, view):
-        return sorted(name for kind, name in self.entries if kind == view)
+        """The view's own tensors: everything it indexes that not every view shares."""
+        return sorted(name for kind, name in self.entries if kind != "shared" and kind in self.kinds(view))
 
     def payload(self, view=None):
-        return sum(entry.nbytes for (kind, _), entry in self.entries.items() if kind in ("shared", view))
+        return sum(entry.nbytes for (kind, _), entry in self.entries.items() if kind in self.kinds(view))
 
     @property
     def total_bytes(self):
@@ -357,7 +392,7 @@ class Writer:
                 self._append(unit, self.plan.entries["shared", name], tensor_bytes(tensor))
         for extent in lease.unit.extents:
             role = self.adapter.role(extent.name)
-            entry = self.plan.entries["original" if role == "core" else "shared", extent.name]
+            entry = self.plan.entries["original" if role in ("core", "drafter") else "shared", extent.name]
             if entry.unit != unit:
                 continue
             kept = self._stored(extent.name)
@@ -394,7 +429,7 @@ class Writer:
             module = self.plan.modules[name]
             if not module.expert:
                 raise ValueError(f"{name} is not a routed expert")
-            self._packed(unit, "shared", name, module.bits[0], tensors)
+            self._packed(unit, packed_kind(module, module.bits[0]), name, module.bits[0], tensors)
         # An adapter that picks its recovery candidates under its own contract names it; the
         # pass's default label is the ungrouped ``calibrate.candidate_routes``.
         contract = getattr(self.adapter, "candidate_gamma_contract", None)
@@ -438,10 +473,17 @@ class Writer:
         plan, name = self.plan, self.codebook.name
         modules = list(plan.modules.values())
         core = [module for module in modules if not module.expert]
-        expert_storage = {m.name: self._storage(m, m.bits[0]) for m in modules if m.expert}
+        drafter = sorted((m for m in modules if m.drafter), key=lambda m: m.name)
+        expert_storage = {m.name: self._storage(m, m.bits[0]) for m in modules if m.expert and not m.drafter}
+        drafter_storage = {m.name: self._storage(m, m.bits[0]) for m in drafter}
         native = {entry.name: dict(dtype=entry.dtype, shape=list(entry.shape))
                   for (kind, _), entry in plan.entries.items()
                   if kind == "shared" and entry.name in plan.native}
+        # The drafter's source tensors, kept byte for byte in original beside the native core.
+        sources = {module.source for module in core}
+        drafter_sources = {name: dict(dtype=entry.dtype, shape=list(entry.shape))
+                           for (kind, name), entry in plan.entries.items()
+                           if kind == "original" and name not in sources}
         multiplier = package.CODEBOOK_MULTIPLIERS.get(name)
         expert_bits = sorted({m.bits[0] for m in modules if m.expert})
         if len(expert_bits) > 1:
@@ -461,9 +503,12 @@ class Writer:
                 for module in core:
                     retained[module.source] = dict(dtype=self.adapter.original_core_dtype,
                                                    shape=[module.out_features, module.in_features])
+                retained.update(drafter_sources)
             else:
                 storage.update({m.name: self._storage(m, bits) for m in core})
+                storage.update(drafter_storage)
                 patterns.extend("^" + re.escape(m.name) + "$" for m in sorted(core, key=lambda m: m.name))
+                patterns.extend("^" + re.escape(m.name) + "$" for m in drafter)
             metadata = package.quantize_config_for_view(
                 declaration, tensor_storage=storage, retained_native_tensors=retained, provenance=self.provenance,
                 core_view=view, upstream_activations=plan.upstream)

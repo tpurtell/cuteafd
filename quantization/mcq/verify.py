@@ -9,7 +9,8 @@
 - ``package``: the file layout rule, the ``cuteafd-mc-v1`` manifest with its
   shared-inventory digests, ``required_features`` against the codebook, every
   header and index against the plan, every module in every view (the bundled
-  drafter native in ``original`` and packed in the compact views), codebook
+  drafter, its routed experts included, native in ``original`` and packed in the
+  compact views), codebook
   markers, and the shared native and ``original`` core bytes against the source (a
   converted native tensor against its conversion of the source, an extra tensor
   against the adapter's).
@@ -38,7 +39,7 @@ import torch
 from . import calibrate, encode, journal as journaling, plain
 from .fork import REPOSITORY, fork_module
 from .journal import tensor_bytes
-from .writer import (MANIFEST, VIEW_BITS, adapter_extras, adapter_stored, file_layout, package as mc_package,
+from .writer import (MANIFEST, adapter_extras, adapter_stored, file_layout, package as mc_package, packed_kind,
                      packed_specs, required_features, storage_entry)
 
 SAMPLE_BYTES = 1 << 20
@@ -76,7 +77,7 @@ class Package:
         return torch.frombuffer(raw, dtype=TORCH_DTYPES[entry.dtype]).reshape(entry.shape)
 
     def packed(self, codebook, module, bits):
-        kind = "shared" if module.expert else VIEW_BITS[bits]
+        kind = packed_kind(module, bits)
         return {suffix: self.read(kind, f"{module.name}.{suffix}") for suffix in packed_specs(codebook, module, bits)}
 
     def close(self):
@@ -254,12 +255,17 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
             if weights != plan.weight_map(view):
                 raise ValueError(f"{view} index differs from the plan")
             # Every module in every view: native core in original, packed core in the compact
-            # views (the bundled drafter included), shared experts in all of them.
+            # views (the bundled drafter included), shared experts in all of them, a drafter's
+            # experts packed in the compact views only (original keeps their source stacks).
             for module in plan.modules.values():
                 width = module.bits[0] if module.expert else bits
-                names = ([module.source] if view == "original" and not module.expert else
-                         [f"{module.name}.{suffix}" for suffix in packed_specs(codebook, module, width)])
-                if not set(names) <= weights.keys() or (module.expert and module.source in weights):
+                if view == "original" and not module.expert:
+                    names, absent = [module.source], []
+                else:
+                    packed = [f"{module.name}.{suffix}" for suffix in packed_specs(codebook, module, width)]
+                    names, absent = (([], packed) if module.drafter and view == "original" else
+                                     (packed, [module.source]))
+                if not set(names) <= weights.keys() or weights.keys() & set(absent):
                     raise ValueError(f"{view} does not hold {module.name} as planned")
         _markers(plan, codebook, reader)
         stored, extras = adapter_stored(adapter), {}
@@ -293,8 +299,7 @@ def _markers(plan, codebook, reader):
         for bits in module.bits:
             marker = codebook.marker(bits)
             if marker is not None:
-                stored = reader.read("shared" if module.expert else VIEW_BITS[bits],
-                                     f"{module.name}.{marker[0].removeprefix('.')}")
+                stored = reader.read(packed_kind(module, bits), f"{module.name}.{marker[0].removeprefix('.')}")
                 if int(stored.view(torch.uint32).item()) != marker[1]:
                     raise ValueError(f"{module.name} K{bits} codebook marker differs")
 
@@ -388,7 +393,7 @@ def golden_decode(plan, codebook, output, module, bits, *, device, reference=Non
     """Sampled real tiles of one module: plugin decode against the engine reference, bit for bit."""
     import numpy as np
     reference = reference or engine_reference(codebook)
-    entry = plan.entries["shared" if module.expert else VIEW_BITS[bits], module.name + ".trellis"]
+    entry = plan.entries[packed_kind(module, bits), module.name + ".trellis"]
     count, tile_bytes = entry.shape[0] * entry.shape[1], entry.shape[2] * 2   # 32 * bits; t2p5: 80
     indices = sorted({0, count - 1, *(i * (count - 1) // 7 for i in range(8))})
     chosen = (indices * 8)[:8]       # the plugin decodes groups of eight output tiles

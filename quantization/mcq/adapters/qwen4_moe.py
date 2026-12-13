@@ -18,9 +18,15 @@ the vendor PLE arithmetic runs on them unchanged. The package stores that table 
 FP8 release does (``stored``, ``extras``).
 
 Units, in causal order: ``embed`` (token embedding and the native vision tower), ``layer-00`` ..
-``layer-NN`` and ``head`` (the final hyper-connection mixer, the vocabulary head and the whole
-MTP drafter, which is kept native byte for byte). Boundaries are the vendor's flattened stream
-layout ``[1, T, hc_count * hidden]`` in BF16; ``head`` writes an empty one.
+``layer-NN``, ``head`` (the final hyper-connection mixer and the vocabulary head) and, in an MC
+recipe, ``mtp`` (the MTP drafter, ask #250). Boundaries are the vendor's flattened stream layout
+``[1, T, hc_count * hidden]`` in BF16. ``head`` passes the target's last decoder output on to
+``mtp``, which runs the vendor ``MtpLayerHC`` as its drafting step does (that output at positions
+0..T-2 beside the embedding of tokens 1..T-1) and writes the drafter's output. The drafter's
+routed experts are calibrated from those target hidden states and packed at the expert width in
+the compact views; ``original`` keeps their BF16 stacks byte for byte, and the rest of the drafter
+stays native. A plain recipe has no compact view: there ``head`` also holds the whole drafter,
+native, and writes an empty boundary.
 """
 from __future__ import annotations
 
@@ -43,6 +49,8 @@ from . import Module, Stored
 
 PREFIX = "model.language_model."
 MTP = "mtp."
+MTP_LAYER = MTP + "layers.0."
+DRAFTER = "mtp"                    # the drafter's unit
 VISUAL = "model.visual."
 EMBEDDING, HEAD = PREFIX + "embed_tokens.weight", "lm_head.weight"
 MIXER = PREFIX + "hyper_connection_mixer."
@@ -88,6 +96,12 @@ CHAT = dict(tokenize=True, add_generation_prompt=True, return_dict=False, paddin
             tools=[], reasoning_effort="high", preserve_thinking=True)
 ORIGINAL_CORE_DTYPE = "BF16"
 DTYPES = {torch.bfloat16: "BF16", torch.float32: "BF16", torch.int64: "I64"}   # meta modules build in FP32
+
+
+def _mtp_name(key):
+    """The checkpoint name under ``mtp.`` of one vendor ``MtpLayerHC`` state key."""
+    head, _, rest = key.partition(".")
+    return f"layers.0.{rest}" if head == "mtp_block" else f"{MTP_ENVELOPE[head]}.{rest}"
 
 
 def _vendor():
@@ -243,6 +257,16 @@ class _Layer:
     rows: _Rows | None = None
 
 
+@dataclass
+class _Drafter:
+    """The built MTP drafter: the vendor ``MtpLayerHC`` (its decoder block's routed experts on meta
+    until loaded), the target's rotary embedding and token embedding, which the drafter shares."""
+    envelope: torch.nn.Module
+    block: torch.nn.Module
+    rotary: torch.nn.Module
+    embedding: torch.Tensor
+
+
 class _Workspace:
     """One worker's native SwiGLU buffers, shared by fitting, replay and held-out rows."""
 
@@ -384,8 +408,11 @@ class Adapter:
         # One-indexed in the config: decoder layer ple_layer_ids[0] - 1 carries the PLE.
         self.ple = c.ple_layer_ids[0] - 1 if c.ple_layer_ids else None
         self.core_widths, self.expert_bits = tuple(core_widths), expert_bits
+        # An MC recipe packs the drafter's routed experts in the compact views; a plain one keeps it native.
+        self.drafter = bool(self.core_widths)
         self.prompts = [ids.reshape(1, -1).to(torch.int64) for ids in prompts]
-        self._all = ["embed", *[self._unit(i) for i in range(self.layers)], "head"]
+        self._all = ["embed", *[self._unit(i) for i in range(self.layers)], "head",
+                     *([DRAFTER] if self.drafter else [])]
         self._units = list(self._all if units is None else units)
         if [unit for unit in self._all if unit in self._units] != self._units or self._units[:1] != ["embed"]:
             raise ValueError("units must start at the embedding and keep the causal order")
@@ -408,6 +435,10 @@ class Adapter:
     def _prefix(self, index):
         return f"{PREFIX}layers.{index}."
 
+    def _unit_prefix(self, unit):
+        """The tensor prefix of a routed unit: a decoder layer's or the drafter's."""
+        return MTP_LAYER if unit == DRAFTER else self._prefix(self._index(unit))
+
     def _captures(self, index):
         """A layer's quantized core, grouped by shared input, in capture order."""
         return (*CORE[self.kinds[index]], *SHARED) if self.core_widths else ()
@@ -421,14 +452,20 @@ class Adapter:
         return self._units == self._all
 
     def tokens(self, unit):
-        return sum(ids.numel() for ids in self.prompts)
+        # The drafter pairs each target position with the next token: one row fewer per prompt.
+        shift = int(unit == DRAFTER)
+        return sum(ids.numel() - shift for ids in self.prompts)
 
     def modules(self, unit):
-        """Every quantized module of ``unit`` in sealing order: core captures, then experts ascending."""
+        """Every quantized module of ``unit`` in sealing order: core captures, then experts ascending.
+        The drafter's dense part stays native: only its routed experts are quantized."""
         if unit == "embed":
             return []
         if unit == "head":
             return [self._core("lm_head")] if self.core_widths else []
+        if unit == DRAFTER:
+            return [self._expert(MTP_LAYER, expert, part, drafter=True)
+                    for expert in range(self.config.num_experts) for part in PARTS]
         index = self._index(unit)
         prefix = self._prefix(index)
         rows = [self._core(prefix + leaf) for leaves in self._captures(index) for leaf in leaves]
@@ -441,7 +478,7 @@ class Adapter:
             raise ValueError(f"missing or unreviewed projection: {name}")
         return Module(name, extent.shape[1], extent.shape[0], self.core_widths)
 
-    def _expert(self, prefix, expert, part):
+    def _expert(self, prefix, expert, part, drafter=False):
         c = self.config
         shapes = {STACKED[0]: (c.num_experts, 2 * c.moe_intermediate_size, c.hidden_size),
                   STACKED[1]: (c.num_experts, c.hidden_size, c.moe_intermediate_size)}
@@ -453,7 +490,7 @@ class Adapter:
         if width % 128 or intermediate % 128:
             raise ValueError("unreviewed routed expert geometry")
         inputs, outputs = (intermediate, width) if part == "down_proj" else (width, intermediate)
-        return Module(f"{prefix}mlp.experts.{expert}.{part}", inputs, outputs, (self.expert_bits,), True)
+        return Module(f"{prefix}mlp.experts.{expert}.{part}", inputs, outputs, (self.expert_bits,), True, drafter)
 
     # Audit: every source tensor gets exactly one role and one owning unit.
     def _assign_roles(self):
@@ -463,6 +500,9 @@ class Adapter:
                 roles[name], owners[name] = "native", "embed"
             elif name == HEAD:
                 roles[name], owners[name] = "core" if self.core_widths else "native", "head"
+            elif name.startswith(MTP) and self.drafter:
+                roles[name] = "drafter" if name.removeprefix(MTP_LAYER) in STACKED else "native"
+                owners[name] = DRAFTER
             elif name.startswith((MIXER, MTP)):
                 roles[name], owners[name] = "native", "head"
             elif name.startswith(PREFIX + "layers."):
@@ -480,7 +520,8 @@ class Adapter:
 
     def role(self, name):
         """``core`` (quantized per view), ``expert`` (a stacked routed tensor: quantized per expert,
-        never stored) or ``native`` (kept, shared)."""
+        never stored), ``drafter`` (the drafter's stacked routed tensors: quantized per expert in the
+        compact views, kept in original) or ``native`` (kept, shared)."""
         return self._roles[name]
 
     def _ple_shards(self):
@@ -528,22 +569,16 @@ class Adapter:
             for index in range(self.layers):
                 add(self._prefix(index), modeling.Qwen4MoeTextDecoderLayer(self.config, index), checkpoint)
             add(MIXER, modeling.Qwen4MoeTextGatedResidual(self.config, use_combine=False), plain)
-            drafter = self._mtp_config()
-            envelope = MtpLayerHC(drafter, modeling.Qwen4MoeTextDecoderLayer, modeling.Qwen4MoeTextRMSNorm,
+            envelope = MtpLayerHC(self._mtp_config, modeling.Qwen4MoeTextDecoderLayer, modeling.Qwen4MoeTextRMSNorm,
                                   mixer_cls=modeling.Qwen4MoeTextGatedResidual, layer_idx=0)
-
-            def mtp(key, shape):
-                head, _, rest = key.partition(".")
-                if head == "mtp_block":
-                    return [(f"layers.0.{rest}", shape)]
-                return [(f"{MTP_ENVELOPE[head]}.{rest}", shape)]
-            add(MTP, envelope, mtp)
+            add(MTP, envelope, lambda key, shape: [(_mtp_name(key), shape)])
             add(VISUAL, modeling.Qwen4MoeVisionModel._from_config(self.vendor_config.vision_config), plain)
         c = self.config
         expected[EMBEDDING] = ((c.vocab_size, c.hidden_size), "BF16")
         expected[HEAD] = ((c.vocab_size, c.hidden_size), "BF16")
         return expected
 
+    @cached_property
     def _mtp_config(self):
         """The drafter's decoder config: one indexed-attention layer without PLE."""
         drafter = copy.deepcopy(self.config)
@@ -567,6 +602,7 @@ class Adapter:
             counts[role] = counts.get(role, 0) + 1
             sizes[role] = sizes.get(role, 0) + self.inventory[name].nbytes
         report = dict(adapter=self.name, layers=self.layers, units=len(self._all), tensors=counts,
+                      drafter=DRAFTER if self.drafter else None,
                       source_bytes=sizes, prompts=len(self.prompts), tokens=sum(ids.numel() for ids in self.prompts))
         if self.ple is not None:
             report["ple"] = dict(layer=self.ple, shards=len(self._shards), stored="F8_E4M3",
@@ -598,6 +634,10 @@ class Adapter:
         core = sorted((self.inventory[name] for name, owner in self._owners.items()
                        if owner == unit and self._roles[name] != "expert" and name not in self._shards),
                       key=lambda extent: (extent.file, extent.offset))
+        if unit == DRAFTER:
+            # The drafter's input pairs the target's hidden state with the next token's embedding; the
+            # embedding is written once, by ``embed``.
+            core.append(self.inventory[EMBEDDING])
         plan = [sourcing.ReadUnit(f"{unit}/core", tuple(core), unit)]
         index = self._index(unit)
         if index is not None and index == self.ple:
@@ -613,7 +653,7 @@ class Adapter:
             plan.append(sourcing.ReadUnit(f"{unit}/ple-{len(plan) - 1:03d}", tuple(batch), unit, native=True))
         spec = self.expert_groups(unit)
         if spec is not None:
-            prefix = self._prefix(index)
+            prefix = self._unit_prefix(unit)
             for start in range(0, spec.count, spec.group_size):
                 stop = min(start + spec.group_size, spec.count)
                 extents = tuple(self.inventory[prefix + leaf].rows(start, stop, _slice(prefix + leaf, start, stop))
@@ -687,6 +727,18 @@ class Adapter:
                 mixer = modeling.Qwen4MoeTextGatedResidual(self.config, use_combine=False)
             self._load(mixer, {key: owned(MIXER + key) for key in mixer.state_dict()}, set())
             return SimpleNamespace(mixer=mixer, head=owned(HEAD))
+        if unit == DRAFTER:
+            from transformers.modeling_layers import MtpLayerHC
+            with torch.device("meta"):
+                envelope = MtpLayerHC(self._mtp_config, modeling.Qwen4MoeTextDecoderLayer,
+                                      modeling.Qwen4MoeTextRMSNorm, mixer_cls=modeling.Qwen4MoeTextGatedResidual,
+                                      layer_idx=0)
+            left = {"mtp_block." + leaf for leaf in STACKED}
+            self._load(envelope, {key: owned(MTP + _mtp_name(key)) for key in envelope.state_dict()
+                                  if key not in left}, left)
+            # MtpModel shares the target's rotary embedding and token embedding.
+            return _Drafter(envelope, envelope.mtp_block, modeling.Qwen4MoeTextRotaryEmbedding(self.config).to(device),
+                            owned(EMBEDDING))
         index = self._index(unit)
         prefix = self._prefix(index)
         with torch.device("meta"):
@@ -743,14 +795,36 @@ class Adapter:
                                                                    attention_mask=None, cache=None),
                     conv_mask=None, cache=None)
 
+    def _drafter_inputs(self, drafter, hidden, ids):
+        """What ``MtpModel.forward_layer`` passes the vendor ``MtpLayerHC`` for one text prompt in
+        prefill: the target's last decoder output at positions 0..T-2 beside the embedding of tokens
+        1..T-1, the rotary embedding of those tokens' 3D text positions, and the compression mask of
+        an empty cache. Returns the positional and keyword arguments."""
+        embeds = F.embedding(ids[:, 1:], drafter.embedding)
+        batch, length = embeds.shape[:2]
+        positions = torch.arange(1, length + 1, device=embeds.device).view(1, 1, -1).expand(4, batch, -1)
+        mask = _masking().create_compression_mask(config=self._mtp_config, inputs_embeds=embeds, attention_mask=None,
+                                                  cache=None)
+        return (embeds, hidden[:, :-1]), dict(position_embeddings=drafter.rotary(embeds, positions[1:]),
+                                              attention_mask=mask, position_ids=positions[0], cache=None)
+
+    def _run(self, module, hidden, ids):
+        """The vendor forward of one built unit (a decoder layer or the drafter) for one prompt."""
+        if isinstance(module, _Drafter):
+            args, kwargs = self._drafter_inputs(module, hidden, ids)
+            return lambda: module.envelope(*args, **kwargs)
+        return lambda: module.block(hidden, ple_input_ids=ids, **self._inputs(module, hidden))
+
     @staticmethod
     def _attention(block):
         return ("linear_attn", block.linear_attn) if block.layer_type == GDN else ("self_attn", block.self_attn)
 
-    def _record(self, layer, hidden, ids):
+    def _record(self, module, hidden, ids):
         """One vendor forward up to the router, recording the attention output and the MoE input,
-        and with core widths the core projections' inputs."""
-        block, seen = layer.block, {}
+        and with core widths the core projections' inputs (a decoder layer's: the drafter's dense
+        part is native)."""
+        block, seen = module.block, {}
+        core = bool(self.core_widths) and not isinstance(module, _Drafter)
         _, attention = self._attention(block)
         first = attention.in_proj_qkv if block.layer_type == GDN else attention.q_proj
         last = attention.out_proj if block.layer_type == GDN else attention.o_proj
@@ -764,11 +838,11 @@ class Adapter:
                      "attention", output[0] if isinstance(output, tuple) else output)),
                  block.mlp.register_forward_pre_hook(keep("normalized")),
                  block.mlp.gate.register_forward_pre_hook(stop)]
-        if self.core_widths:
+        if core:
             hooks += [first.register_forward_pre_hook(keep("x")), last.register_forward_pre_hook(keep("o")),
                       block.mlp.shared_expert.down_proj.register_forward_pre_hook(keep("down"))]
         try:
-            block(hidden, ple_input_ids=ids, **self._inputs(layer, hidden))
+            self._run(module, hidden, ids)()
             raise ValueError("the vendor layer did not reach its router")
         except _Stop:
             pass
@@ -777,20 +851,22 @@ class Adapter:
                 hook.remove()
         return seen
 
-    def _forward(self, layer, hidden, ids, kept, routed):
-        """The vendor layer forward with the recorded attention output and the given routed sum."""
-        block = layer.block
+    def _forward(self, module, hidden, ids, kept, routed):
+        """The vendor forward of a decoder layer or the drafter with the recorded attention output and
+        the given routed sum."""
+        block = module.block
         name, attention = self._attention(block)
         experts = block.mlp.experts
+        label = "the MTP drafter" if isinstance(module, _Drafter) else f"layer {module.index}"
 
-        def same(module, args):
+        def same(_, args):
             if not torch.equal(args[0], kept["normalized"]):
-                raise ValueError(f"layer {layer.index} MoE input is not reproducible on this device")
+                raise ValueError(f"{label} MoE input is not reproducible on this device")
         setattr(block, name, _Given(kept["attention"], pair=name == "self_attn"))
         block.mlp.experts = _Given(routed)
         hook = block.mlp.register_forward_pre_hook(same)
         try:
-            return block(hidden, ple_input_ids=ids, **self._inputs(layer, hidden))
+            return self._run(module, hidden, ids)()
         finally:
             hook.remove()
             setattr(block, name, attention)
@@ -805,6 +881,15 @@ class Adapter:
                 yield calibrate.Capture(
                     modules={"lm_head": module.head}, widths=self.core_widths,
                     rows=lambda: (module.mixer(record["hidden"]) for _, record in context.edge("hidden")))
+            return
+        if unit == DRAFTER:
+            # Only the routed phase's inputs: the drafter's dense part is native.
+            store = context.scratch("mlp")
+            for (_, state), ids in zip(context.edge("hidden"), self.prompts, strict=True):
+                seen = self._record(module, state["hidden"], ids.to(device))
+                store.append({key: seen[key] for key in ("attention", "normalized")})
+            store.complete()
+            context.state["mlp"] = store
             return
         layer, prefix = module, self._prefix(module.index)
         block = layer.block
@@ -836,7 +921,7 @@ class Adapter:
                 shutil.rmtree(kept.directory)
 
     def expert_groups(self, unit):
-        if self._index(unit) is None:
+        if self._index(unit) is None and unit != DRAFTER:
             return None
         c = self.config
         return calibrate.ExpertSpec(
@@ -858,7 +943,7 @@ class Adapter:
 
     def expert_math(self, module, context):
         c = self.config
-        return _Experts(self._prefix(module.index), self.width, c.moe_intermediate_size, c.num_experts)
+        return _Experts(self._unit_prefix(context.unit), self.width, c.moe_intermediate_size, c.num_experts)
 
     def finish(self, module, context, combined, bank):
         unit, device = context.unit, context.device
@@ -868,21 +953,26 @@ class Adapter:
                 yield dict(hidden=F.embedding(ids.to(device), module.embedding).repeat(1, 1, self.config.hc_count))
             return
         if unit == "head":
+            # The drafter's input: the target's last decoder output, before the final mixer.
+            if self.drafter:
+                for _, record in context.edge("hidden"):
+                    yield dict(hidden=record["hidden"])
             return
         if combined is None:
             raise ValueError(f"{unit} is routed and needs the routed sum")
-        offset = 0
+        offset, shift = 0, int(unit == DRAFTER)
         for (_, state), (_, kept), ids in zip(context.edge("hidden"), context.state["mlp"].records("attention", "normalized", device=device),
                                               self.prompts, strict=True):
-            length = ids.numel()
+            length = ids.numel() - shift
             routed = combined.narrow(0, offset, length).to(torch.bfloat16)
             offset += length
             yield dict(hidden=self._forward(module, state["hidden"], ids.to(device), kept, routed))
 
     # Package metadata.
     def expert_patterns(self):
-        """One anchored pattern for every routed expert projection of the pass."""
-        layers = [self._index(unit) for unit in self._units if self.expert_groups(unit) is not None]
+        """One anchored pattern for every decoder layer's routed expert projection of the pass (the
+        drafter's are named by the writer in the compact views)."""
+        layers = [self._index(unit) for unit in self._units if unit.startswith("layer-")]
         if not layers:
             return []
         experts = "|".join(map(str, range(self.config.num_experts)))
@@ -912,13 +1002,14 @@ class Adapter:
 
     def preflight_units(self):
         """The shortest causal prefix that reaches a gated DeltaNet, the PLE layer and an indexed
-        attention layer, then the head."""
+        attention layer, then the head and any drafter."""
         firsts = [self.kinds.index(kind) for kind in (GDN, ATTENTION) if kind in self.kinds]
         last = max([*firsts, *([] if self.ple is None else [self.ple])])
-        return ["embed", *[self._unit(i) for i in range(last + 1)], "head"]
+        return ["embed", *[self._unit(i) for i in range(last + 1)], "head", *([DRAFTER] if self.drafter else [])]
 
     def exact(self, unit):
-        """Every decoder layer is routed: its ordered FP32 routed sum is held to ``reference_bar``."""
+        """Every decoder layer and the drafter is routed: its ordered FP32 routed sum is held to
+        ``reference_bar``."""
         return self.expert_groups(unit) is None
 
     def load_experts(self, module, tensors):
@@ -935,12 +1026,12 @@ class Adapter:
             getattr(experts, stacked.rsplit(".", 1)[-1])[start:stop].copy_(value)
 
     def reference(self, unit, module, context):
-        """The vendor decoder layer forward of each input record, routed experts loaded. The head
-        writes an empty boundary (its input is still kept for the held-out ``lm_head`` rows)."""
+        """The vendor forward of each input record (a decoder layer's or the drafter's, routed experts
+        loaded). The head passes its input on to the drafter, or writes an empty boundary without one
+        (its input is still kept for the held-out ``lm_head`` rows)."""
         if unit == "embed":
             return None
         if unit == "head":
-            return iter(())
-        return (dict(hidden=module.block(state["hidden"], ple_input_ids=ids.to(context.device),
-                                         **self._inputs(module, state["hidden"])))
+            return (dict(hidden=record["hidden"]) for _, record in context.edge("hidden")) if self.drafter else iter(())
+        return (dict(hidden=self._run(module, state["hidden"], ids.to(context.device))())
                 for (_, state), ids in zip(context.edge("hidden"), self.prompts, strict=True))

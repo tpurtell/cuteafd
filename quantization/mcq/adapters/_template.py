@@ -19,9 +19,19 @@ is the smallest runnable one. Rules that every adapter keeps:
   config shape runs the same code in the CPU suite.
 - Every source tensor gets exactly one role: ``core`` (a quantized projection,
   stored at each core width and natively in ``original``), ``expert`` (a routed
-  projection, stored once at the expert width for every view) or ``native``
-  (kept byte for byte and shared). ``audit`` fails on a tensor without a role
-  and compares each layer's native leaves with the vendor module's own state.
+  projection, stored once at the expert width for every view), ``drafter`` (a
+  bundled drafter's routed experts: packed at the expert width in the compact
+  views and kept byte for byte in ``original``) or ``native`` (kept byte for
+  byte and shared). ``audit`` fails on a tensor without a role and compares each
+  layer's native leaves with the vendor module's own state.
+- A bundled drafter (an MTP layer) is a unit after ``head``, calibrated from the
+  target's hidden states: ``head`` writes the boundary the drafter reads (the
+  target's last decoder output), and the drafter unit pairs it with the next
+  token's embedding as the vendor drafting step does. Its routed experts are
+  ``Module(..., expert=True, drafter=True)`` in ``modules`` and ``expert_groups``
+  like a target layer's; the ``drafter`` source tensors are in its core read unit
+  (written to ``original`` from there) and read again as expert groups. A plain
+  recipe has no compact view: there the drafter stays ``native``.
 - A plain recipe (``core_widths=()``) has no core modules: every non-expert
   tensor is ``native``, an FP8 core keeping its block scales. A routed expert's
   FP8 block scales are ``expert`` tensors, read with its weight in the expert
@@ -80,7 +90,8 @@ class Adapter:
     # 1. What the checkpoint holds.
     def units(self) -> list[str]:
         """Unit names in causal order: the embedding first, layers, then head and drafter units.
-        Layer tensors must be named so ``file_layout.layer_unit`` finds their layer."""
+        Layer tensors must be named so ``file_layout.layer_unit`` finds their layer (a drafter's
+        under ``mtp.layers.N.`` or the decoder's own container)."""
         raise NotImplementedError
 
     @property
@@ -95,12 +106,12 @@ class Adapter:
     def modules(self, unit) -> list[Module]:
         """Every quantized projection of ``unit`` in the exact order it is sealed: core modules
         in capture order (``bits=core_widths``), then experts ascending, each expert's parts in
-        ``ExpertSpec.stages`` order (``bits=(expert_bits,)``, ``expert=True``). The writer plans
-        file offsets from this order and refuses any other."""
+        ``ExpertSpec.stages`` order (``bits=(expert_bits,)``, ``expert=True``; a drafter unit's
+        also ``drafter=True``). The writer plans file offsets from this order and refuses any other."""
         raise NotImplementedError
 
     def role(self, name) -> str:
-        """``core``, ``expert`` or ``native`` for one source tensor."""
+        """``core``, ``expert``, ``drafter`` or ``native`` for one source tensor."""
         raise NotImplementedError
 
     def audit(self) -> dict:
@@ -190,5 +201,6 @@ class Adapter:
         return config
 
     def expert_patterns(self) -> list[str]:
-        """Anchored regular expressions that together match every routed expert projection."""
+        """Anchored regular expressions that together match every routed expert projection every
+        view stores packed: not a drafter's experts, which the writer names in the compact views."""
         raise NotImplementedError

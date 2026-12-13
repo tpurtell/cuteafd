@@ -35,6 +35,7 @@ if os.environ.get(INNER) != "1":
         assert result.returncode == 0, result.stdout[-12000:] + result.stderr[-4000:]
 
 else:
+    import copy
     import hashlib
     import shutil
 
@@ -78,7 +79,7 @@ else:
     # 1. What the checkpoint holds.
     def test_units_modules_and_the_core_keep_list_follow_the_engine_contract(adapter):
         assert load("qwen4_moe") is qwen4_moe.Adapter
-        assert adapter.units() == ["embed", *[f"layer-{i:02d}" for i in range(tiny.LAYERS)], "head"]
+        assert adapter.units() == ["embed", *[f"layer-{i:02d}" for i in range(tiny.LAYERS)], "head", "mtp"]
         gdn = [module.name.split("layers.0.")[1] for module in adapter.modules("layer-00")[:6]]
         assert gdn == ["linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj",
                        "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj"]
@@ -116,18 +117,34 @@ else:
                      "ple.ple_embedding.ngram_embedding.shard_3.weight"):
             assert adapter.role(f"{PREFIX}layers.1.{leaf}") == "native", leaf
         assert adapter.role(f"{PREFIX}layers.3.self_attn.indexer.q_layernorm.weight") == "native"
+        # The drafter (ask #250): its stacked routed experts are drafter tensors (packed in the compact
+        # views, kept in original), quantized per expert at the expert width; the rest of it is native.
         mtp = [name for name in adapter.inventory if name.startswith("mtp.")]
-        assert mtp and all(adapter.role(name) == "native" for name in mtp)
-        assert "mtp.layers.0.mlp.experts.gate_up_proj" in mtp and "mtp.fc_embedding.weight" in mtp
+        stacked = {"mtp.layers.0.mlp.experts.gate_up_proj", "mtp.layers.0.mlp.experts.down_proj"}
+        assert stacked <= set(mtp) and "mtp.fc_embedding.weight" in mtp
+        assert all(adapter.role(name) == ("drafter" if name in stacked else "native") for name in mtp)
+        drafter = adapter.modules("mtp")
+        assert len(drafter) == 3 * tiny.EXPERTS and all(m.expert and m.drafter and m.bits == (4,) for m in drafter)
+        assert [m.name for m in drafter[:3]] == [
+            "mtp.layers.0.mlp.experts.0.gate_proj", "mtp.layers.0.mlp.experts.0.up_proj",
+            "mtp.layers.0.mlp.experts.0.down_proj"]
+        assert [(m.in_features, m.out_features) for m in drafter[:3]] == [(128, 128)] * 3
+        assert not any(m.drafter for m in experts)
+        assert adapter.tokens("mtp") == sum(tiny.PROMPTS) - len(tiny.PROMPTS)
         assert adapter.role(PREFIX + "embed_tokens.weight") == "native"
         assert adapter.role(PREFIX + "hyper_connection_mixer.input_mix_weight_up.weight") == "native"
         assert adapter.role("model.visual.blocks.0.attn.qkv.bias") == "native"
         assert adapter.tokens("layer-03") == sum(tiny.PROMPTS)
-        assert adapter.preflight_units() == ["embed", "layer-00", "layer-01", "layer-02", "layer-03", "head"]
+        assert adapter.preflight_units() == ["embed", "layer-00", "layer-01", "layer-02", "layer-03", "head", "mtp"]
+        # A plain recipe has no compact view: the whole drafter stays native, read by the head.
+        plain = qwen4_moe.Adapter(adapter.source, tiny.prompts(), core_widths=())
+        assert plain.units()[-1] == "head" and plain.preflight_units()[-1] == "head"
+        assert all(plain.role(name) == "native" for name in mtp)
 
     def test_audit_assigns_every_tensor_and_refuses_what_the_vendor_modules_do_not_hold(snapshot, tmp_path):
         report = qwen4_moe.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts()).audit()
         assert report["tensors"]["expert"] == 2 * tiny.LAYERS and report["tensors"]["core"] == 4 * 6 + 8 + 1
+        assert report["tensors"]["drafter"] == 2 and report["drafter"] == "mtp"
         assert sum(report["tensors"].values()) == len(sourcing.SnapshotSource(snapshot).inventory())
         assert report["ple"]["shards"] == tiny.SHARDS and report["ple"]["scale"]["value"] == tiny.SCALE
         cases = {
@@ -150,7 +167,8 @@ else:
         names = [extent.name for unit in adapter.units() for read in adapter.read_plan(unit) for extent in read.extents]
         stacked = {name for name in adapter.inventory if adapter.role(name) == "expert"}
         assert sorted(set(names) - {n for n in names if "[" in n}) == sorted(set(adapter.inventory) - stacked)
-        assert len(names) == len(set(names))
+        # Read once each, but the token embedding: the drafter reads it again for its next-token input.
+        assert len(names) == len(set(names)) + 1 and names.count(PREFIX + "embed_tokens.weight") == 2
         shards = [f"{PREFIX}layers.1.ple.ple_embedding.ngram_embedding.shard_{k}.weight" for k in range(tiny.SHARDS)]
         plan = adapter.read_plan("layer-01")
         assert [read.native for read in plan] == [False, True, False, False]
@@ -168,8 +186,17 @@ else:
         assert group.extents[0] == gate_up.rows(16, 32, f"{PREFIX}layers.1.mlp.experts.gate_up_proj[16:32]")
         assert adapter.read_plan("head")[0].extents and len(adapter.read_plan("head")) == 1
         assert {extent.name for extent in adapter.read_plan("head")[0].extents} == {
-            name for name in adapter.inventory if name.startswith(("mtp.", PREFIX + "hyper_connection_mixer."))
+            name for name in adapter.inventory if name.startswith(PREFIX + "hyper_connection_mixer.")
         } | {"lm_head.weight"}
+        # The drafter: every mtp tensor (its stacked experts too, written to original from here) and the
+        # embedding in its core unit, then its experts as stacked row slices.
+        plan = adapter.read_plan("mtp")
+        assert {extent.name for extent in plan[0].extents} == {
+            name for name in adapter.inventory if name.startswith("mtp.")} | {PREFIX + "embed_tokens.weight"}
+        assert [read.id for read in plan[1:]] == ["mtp/experts-000", "mtp/experts-016"]
+        assert [extent.name for extent in plan[2].extents] == [
+            "mtp.layers.0.mlp.experts.gate_up_proj[16:32]", "mtp.layers.0.mlp.experts.down_proj[16:32]"]
+        assert adapter.expert_groups("mtp") == adapter.expert_groups("layer-03")
         spec = adapter.expert_groups("layer-03")
         assert (spec.count, spec.top_k, spec.group_size, spec.stages, spec.input_dtype) == (
             32, 8, 16, (("gate_proj", "up_proj"), ("down_proj",)), torch.bfloat16)
@@ -180,13 +207,22 @@ else:
         group = adapter.read_plan("layer-02")[2]
         with source.open([group], snapshot.parents[3] / "expert-scratch") as prefetcher, \
                 prefetcher.take(group.id) as lease:
-            weights = adapter.expert_math(qwen4_moe._Layer(2, None, None), None).weights(lease.tensors, 21)
+            context = calibrate.UnitContext("layer-02", torch.device("cpu"), None, None)
+            weights = adapter.expert_math(None, context).weights(lease.tensors, 21)
             weights = {part: value.clone() for part, value in weights.items()}
-        full = load_file(str(next(path for path in sorted(snapshot.glob("model-*.safetensors"))
-                                  if f"{PREFIX}layers.2.mlp.experts.gate_up_proj" in load_file(str(path)))))
-        gate_up = full[f"{PREFIX}layers.2.mlp.experts.gate_up_proj"][21]
-        gate, up = gate_up.chunk(2, dim=0)
-        assert torch.equal(weights["gate_proj"], gate) and torch.equal(weights["up_proj"], up)
+        group = adapter.read_plan("mtp")[2]
+        with source.open([group], snapshot.parents[3] / "drafter-scratch") as prefetcher, \
+                prefetcher.take(group.id) as lease:
+            math = adapter.expert_math(None, calibrate.UnitContext("mtp", torch.device("cpu"), None, None))
+            drafted = {part: value.clone() for part, value in math.weights(lease.tensors, 21).items()}
+        assert math.name(21, "down_proj") == "mtp.layers.0.mlp.experts.21.down_proj"
+        full = {}
+        for path in sorted(snapshot.glob("model-*.safetensors")):
+            full.update(load_file(str(path)))
+        for prefix, split in ((f"{PREFIX}layers.2.", weights), ("mtp.layers.0.", drafted)):
+            gate, up = full[prefix + "mlp.experts.gate_up_proj"][21].chunk(2, dim=0)
+            assert torch.equal(split["gate_proj"], gate) and torch.equal(split["up_proj"], up)
+            assert torch.equal(split["down_proj"], full[prefix + "mlp.experts.down_proj"][21])
 
     # 2. The package's PLE table: the official FP8 release's format.
     def test_ple_shards_are_stored_as_the_official_fp8_release_with_its_scale(adapter, snapshot, tmp_path):
@@ -300,6 +336,17 @@ else:
             snapshot, local_files_only=True, dtype=torch.bfloat16, attn_implementation="eager",
             experts_implementation="eager").eval()
         language = model.model.language_model
+        # The vendor drafter over the main model; 5.26 maps no mtp checkpoint names, so its layer takes
+        # the state the adapter loaded under the checkpoint names (MTP_ENVELOPE). MtpModel takes its norm
+        # class from the last decoder layer, an attention layer in the real checkpoint but gated DeltaNet
+        # here: it is built over a copy of the model (it ties and initializes the shared modules) with
+        # this config's attention layer last.
+        from transformers.modeling_layers import MtpModel
+        main = copy.deepcopy(model)
+        layers = main.model.language_model.layers
+        layers[-1] = layers[adapter.kinds.index(qwen4_moe.ATTENTION)]
+        mtp = MtpModel(main, 1).eval()
+        mtp.layers[0].to(torch.bfloat16).load_state_dict(units["mtp"].envelope.state_dict())
         for ids in rows:
             ids, seen = ids.reshape(1, -1), {}
             hooks = [layer.register_forward_hook(lambda module, args, output, i=i: seen.__setitem__(i, output))
@@ -319,6 +366,14 @@ else:
                     ours = layer.block(hidden, ple_input_ids=ids, **adapter._inputs(layer, hidden))
                     assert torch.equal(ours, seen[index]), index
                 assert torch.equal(units["head"].mixer(seen[tiny.LAYERS - 1]), seen["head"])
+                # The drafter as the vendor drafting step runs it (MtpModel.forward_layer, sharing the
+                # target's embedding and rotary): the last decoder output at positions 0..T-2 and the
+                # next tokens at positions 1..T-1.
+                drafter = units["mtp"]
+                positions = torch.arange(1, ids.shape[1]).view(1, 1, -1).expand(4, 1, -1)
+                vendor = mtp.forward_layer(0, seen[tiny.LAYERS - 1][:, :-1], positions, None, input_ids=ids[:, 1:])
+                args, kwargs = adapter._drafter_inputs(drafter, seen[tiny.LAYERS - 1], ids)
+                assert torch.equal(drafter.envelope(*args, **kwargs), vendor)
 
     def test_the_layer_decomposition_is_the_vendor_forward_bit_for_bit_given_the_vendor_routed_sum(snapshot, tmp_path):
         """Hooks record the core inputs, then the vendor layer with the attention output and routed sum
@@ -344,6 +399,21 @@ else:
                     ours = adapter._forward(layer, hidden, ids, {key: seen[key] for key in ("attention", "normalized")},
                                             routed)
                     assert torch.equal(ours, vendor), unit
+        # The drafter on the target's last decoder output: no core input is recorded (its dense part is
+        # native), and with the vendor's routed sum it is the vendor MtpLayerHC forward exactly.
+        drafter = _built(adapter, "mtp", tmp_path / "mtp")
+        with torch.inference_mode():
+            for record, ids in zip(boundaries["head"], rows, strict=True):
+                hidden, ids = record["hidden"], ids.reshape(1, -1)
+                args, kwargs = adapter._drafter_inputs(drafter, hidden, ids)
+                vendor = drafter.envelope(*args, **kwargs)
+                seen = adapter._record(drafter, hidden, ids)
+                assert seen.keys() == {"attention", "normalized"} and seen["normalized"].shape[1] == ids.shape[1] - 1
+                mlp = drafter.block.mlp
+                flat = seen["normalized"].reshape(-1, tiny.WIDTH)
+                _, weights, chosen = mlp.gate(flat)
+                ours = adapter._forward(drafter, hidden, ids, seen, mlp.experts(flat, chosen, weights))
+                assert ours.shape == (1, ids.shape[1] - 1, tiny.WIDTH) and torch.equal(ours, vendor)
 
     def test_without_core_widths_only_the_routed_inputs_are_recorded_and_the_boundaries_hold(snapshot, tmp_path):
         """``core_widths = []`` records no core projection inputs (nothing captures them), and the
@@ -351,9 +421,15 @@ else:
         rows = probes()
         with_core = _boundaries(snapshot, rows, tmp_path / "core")
         without = _boundaries(snapshot, rows, tmp_path / "plain", core_widths=())
-        assert with_core.keys() == without.keys()
-        for unit, records in with_core.items():
-            for ours, theirs in zip(without[unit], records, strict=True):
+        # Without core widths there is no drafter unit, and the head writes an empty boundary; with them
+        # the head passes the last decoder output on to the drafter.
+        assert with_core.keys() == without.keys() | {"mtp"} and without["head"] == []
+        last = f"layer-{tiny.LAYERS - 1:02d}"
+        for ours, theirs in zip(with_core["head"], with_core[last], strict=True):
+            assert torch.equal(ours["hidden"], theirs["hidden"])
+        assert [record["hidden"].shape[1] for record in with_core["mtp"]] == [n - 1 for n in tiny.HELDOUT]
+        for unit, records in without.items():
+            for ours, theirs in zip(records, with_core[unit] if unit != "head" else [], strict=True):
                 assert torch.equal(ours["hidden"], theirs["hidden"]), unit
         adapter = qwen4_moe.Adapter(sourcing.SnapshotSource(snapshot), rows, core_widths=())
         layer = _built(adapter, "layer-01", tmp_path / "layer")
@@ -392,10 +468,11 @@ else:
         source = sourcing.SnapshotSource(snapshot)
         report = preflight.run(qwen4_moe.Adapter, source, probes(), tmp_path, device="cpu")
         assert report["status"] == "passed"
-        assert report["units"] == ["embed", "layer-00", "layer-01", "layer-02", "layer-03", "head"]
+        assert report["units"] == ["embed", "layer-00", "layer-01", "layer-02", "layer-03", "head", "mtp"]
         checks = {row["unit"]: row for row in report["checks"]}
-        assert sorted(checks) == ["head", "layer-00", "layer-01", "layer-02", "layer-03"]
-        assert checks.pop("head")["records"] == 0          # the head writes an empty boundary
+        assert sorted(checks) == ["head", "layer-00", "layer-01", "layer-02", "layer-03", "mtp"]
+        head = checks.pop("head")                           # the head passes its input on to the drafter
+        assert head["exact"] and head["equal"] and head["records"] == 3
         for row in checks.values():
             assert not row["exact"] and 0 <= row["nmse"] <= qwen4_moe.REFERENCE_BAR and row["records"] == 3
         print("preflight NMSE", {unit: row["nmse"] for unit, row in checks.items()})
@@ -461,11 +538,28 @@ else:
             assert torch.equal(tensor(name).view(torch.uint8), original(name).view(torch.uint8)), name
         assert f"{PREFIX}layers.3.mlp.experts.7.down_proj.trellis" in weight_map
         assert f"{PREFIX}layers.3.mlp.experts.gate_up_proj" not in weight_map
+        # The drafter's routed experts (ask #250): original keeps the BF16 stacks (compared byte for byte
+        # with every other mtp tensor above); both compact views index one per-expert packed copy.
+        k6 = json.loads((package / "model.k6.safetensors.index.json").read_text())["weight_map"]
+        stacks = ("mtp.layers.0.mlp.experts.gate_up_proj", "mtp.layers.0.mlp.experts.down_proj")
+        assert all(name in weight_map for name in stacks)
+        assert "mtp.layers.0.mlp.experts.7.down_proj.trellis" not in weight_map
         assert f"{PREFIX}layers.0.linear_attn.in_proj_qkv.weight" in weight_map       # original view: BF16 core
         k8 = json.loads((package / "model.k8.safetensors.index.json").read_text())["weight_map"]
         assert f"{PREFIX}layers.0.linear_attn.in_proj_qkv.trellis" in k8 and "lm_head.trellis" in k8
         assert f"{PREFIX}layers.3.self_attn.indexer.index_qk_proj.trellis" in k8
         assert f"{PREFIX}layers.0.linear_attn.in_proj_b.weight" in k8 and "mtp.fc_embedding.weight" in k8
+        for expert in range(tiny.EXPERTS):
+            for part in qwen4_moe.PARTS:
+                stem = f"mtp.layers.0.mlp.experts.{expert}.{part}"
+                assert k8[stem + ".trellis"] == k6[stem + ".trellis"] and stem + ".mul1" in k8
+        assert not any(name in k8 or name in k6 for name in stacks)
+        quantize = {view: json.loads((package / name).read_text()) for view, name in
+                    (("original", "quantize_config.json"), ("k8", "quantize_config.k8.json"))}
+        assert "mtp.layers.0.mlp.experts.3.up_proj" in quantize["k8"]["tensor_storage"]
+        assert "mtp.layers.0.mlp.experts.3.up_proj" not in quantize["original"]["tensor_storage"]
+        assert quantize["original"]["retained_native_tensors"]["mtp.layers.0.mlp.experts.down_proj"] == dict(
+            dtype="BF16", shape=[tiny.EXPERTS, tiny.WIDTH, 128])
         for asset in qwen4_moe.ASSETS:
             assert (package / asset).read_bytes() == (snapshot / asset).read_bytes()
         # Held-out bars from the packed bytes on the preflight units, then the package checks: the
@@ -480,7 +574,8 @@ else:
         core = {(m.name, bits) for unit in probe.units() for m in probe.modules(unit) if not m.expert
                 for bits in m.bits}
         assert {(row["module"], row["bits"]) for row in rows} >= core
-        assert len(rows) == len(core) + 4 * 3                     # one expert in each routed layer
+        assert len(rows) == len(core) + 5 * 3                     # one expert in each routed layer and the drafter
+        assert any(row["module"].startswith("mtp.layers.0.mlp.experts.") for row in rows)
         assert all(0 < row["heldout_nmse"] <= row["heldout_bar"] for row in rows)
         checked = verify.package(subject, plan, codec.codebook, package, exhaustive=True)
         assert checked["views"] == ["original", "k8-compact", "k6-compact"]

@@ -19,13 +19,20 @@ class Module:
 
     Core modules carry the recipe's core widths (one stack per width, native
     bytes in ``original``); a routed expert carries the single expert width and
-    is shared by every view.
+    is shared by every view. A drafter's routed expert (``drafter``, an MTP
+    layer's) is packed at the expert width in the compact views only: the
+    ``original`` view keeps its source tensors byte for byte (role ``drafter``).
     """
     name: str
     in_features: int
     out_features: int
     bits: tuple[int, ...]
     expert: bool = False
+    drafter: bool = False
+
+    def __post_init__(self):
+        if self.drafter and not self.expert:
+            raise ValueError(f"a drafter module is a routed expert: {self.name}")
 
     @property
     def source(self):
