@@ -56,7 +56,11 @@ impl Exl3Codebook {
     /// The four marker bytes a `bits`-wide module of this codebook stores: FITQ's is the
     /// code id (its width key, [`FITQ_T2P5`] for t2p5).
     pub fn marker_value(self, bits: usize) -> u32 {
-        match self { Self::Fitq => bits as u32, _ => self.multiplier() }
+        match self {
+            Self::Fitq if matches!(bits, 2 | 3) => (1000 + 10 * FITQ_VALUE_FUNCTION + bits) as u32,
+            Self::Fitq => bits as u32,
+            _ => self.multiplier(),
+        }
     }
     /// The native trellis kernel codebook id of a `bits`-wide module. FITQ's
     /// code follows from the width (t2/t3: the SyAv family; t4/t6: split;
@@ -64,9 +68,9 @@ impl Exl3Codebook {
     /// program carries.
     pub fn native_name(self, bits: usize) -> &'static str {
         match (self, bits) {
-            (Self::Fitq, 2) => "fitq_t2",
+            (Self::Fitq, 2) => ["fitq_q2k2", "fitq_q3k2"][FITQ_VALUE_FUNCTION - 2],
             (Self::Fitq, FITQ_T2P5) => "fitq_t2p5",
-            (Self::Fitq, 3) => "fitq_t3",
+            (Self::Fitq, 3) => ["fitq_q2k3", "fitq_q3k3"][FITQ_VALUE_FUNCTION - 2],
             (Self::Fitq, 4) => "fitq_t4",
             (Self::Fitq, 6) => "fitq_t6",
             (Self::Fitq, 8) => "fitq_plain8",
@@ -140,6 +144,10 @@ pub const FITQ_SYAV_TIERS: [usize; 2] = [2, 3];
 /// keep id = K <= 8, so ids never collide). Its `.fitq` marker holds 25 and its trellis
 /// tile is 40 int16 (80 bytes); byte sizes come from [`trellis_width`], never `key / 8`.
 pub const FITQ_T2P5: usize = 25;
+/// #751 research builds: FITQ K2/K3 modules hold the experimental code of this value function
+/// (2 = Q2, 3 = Q3; marker 10vK) instead of SyAv t2/t3, and the k23-fitq package decodes it.
+/// Keep it equal to FITQ_VALUE_FUNCTION in export_b12x_exl3_aot.py.
+pub const FITQ_VALUE_FUNCTION: usize = 2;
 /// The routed-expert decoder tiers of a FITQ SyAv checkpoint whose routed widths include
 /// t2p5 (#631): t2p5 then t3, a uniform t2p5 checkpoint leaving t3 empty. One package
 /// (`exl3-<family>-k2p53-fitq`) decodes both; t2 beside t2p5 is refused.

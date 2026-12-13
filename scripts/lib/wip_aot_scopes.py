@@ -648,8 +648,6 @@ def qwen4_moe_exl3_package(values, suffix):
     bits = qwen4_moe_exl3_bits(values)
     if bits == 4:
         return 'qwen4moe:exl3-k46-fitq' if suffix == '-fitq' else 'qwen4moe:exl3-k45' + suffix
-    if bits == 3 and suffix != '-fitq':
-        raise ValueError('Qwen4 MoE MC K3 routed experts ship for FITQ only (qwen4moe:exl3-k23-fitq)')
     return 'qwen4moe:exl3-k23' + suffix
 
 

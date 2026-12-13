@@ -428,7 +428,7 @@ fn mc_package(bits: usize, codebook: crate::Exl3Codebook, fitq_t2p5: bool) -> Op
     use crate::Exl3Codebook::Fitq;
     let tiers = match (bits, codebook) {
         (4 | 5, codebook) if codebook != Fitq => "k45",
-        (2, codebook) if codebook != Fitq => "k23",
+        (2 | 3, codebook) if codebook != Fitq => "k23",
         (4 | 6, Fitq) => "k46",
         (FITQ_T2P5, Fitq) => "k2p53",
         (3, Fitq) if fitq_t2p5 => "k2p53",

@@ -1618,12 +1618,9 @@ def build(args: argparse.Namespace) -> None:
         pinned_sparkinfer.require_routed_fitq()
     if fitq_syav(codebook, args.bits):
         pinned_sparkinfer.require_routed_fitq_syav()
-        # The SyAv WS A16 and WS A8 kernels serve only the capacities that export warp-specialized
-        # (prefill) variants; a decode-only build runs the cooperative kernel alone (review #2396).
-        if any(warp_specialized(geometry, args.role, width, capacity)
-               for _, width, *_ in profiles for capacity in capacities):
-            pinned_sparkinfer.require_routed_fitq_syav_prefill()
     t2p5 = fitq_t2p5(codebook, args.bits)
+    # #751: the experimental K2/K3 codes take t2p5's recipe (the cooperative kernel only).
+    cooperative = t2p5 or fitq_syav(codebook, args.bits)
     if t2p5:
         pinned_sparkinfer.require_routed_fitq_syav()
         pinned_sparkinfer.require_routed_fitq_t2p5()
@@ -1657,11 +1654,11 @@ def build(args: argparse.Namespace) -> None:
                 if tile is not None:
                     options['tile'] = tile
                 options['hidden'] = hidden
-                block = (fitq_t2p5_route_block(geometry, capacity, args.role) if t2p5
+                block = (fitq_t2p5_route_block(geometry, capacity, args.role) if cooperative
                          else route_block(geometry, capacity, args.role))
                 # Coordinator Kimi retains its independently qualified K2/K3 recipe; FITQ
                 # t2p5 runs the cooperative kernel only (#631).
-                ws = compact_ws or (not compact and len(args.bits) == 2 and not t2p5
+                ws = compact_ws or (not compact and len(args.bits) == 2 and not cooperative
                                     and warp_specialized(geometry, args.role, width, capacity)
                                     and (geometry != 'kimik3' or args.role != 'coordinator'
                                          or tuple(args.bits) == (2, 3)))

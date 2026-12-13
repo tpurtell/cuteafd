@@ -23,6 +23,10 @@ import _pinned_sparkinfer
 # FITQ t2p5 (#631): width key 25 (its code id, 10 x 2.5 bits per weight), decoded beside t3
 # in the tier order [25, 3]; its tiles are 40 int16, never 16 x 25.
 FITQ_T2P5 = 25
+# #751 research builds: FITQ K2/K3 tiers decode the experimental code of this value function
+# (2 = Q2, 3 = Q3; SparkInfer width key 10vK) instead of SyAv t2/t3, on the cooperative kernel only.
+# Keep it equal to FITQ_VALUE_FUNCTION in exl3_storage.rs.
+FITQ_VALUE_FUNCTION = 2
 FITQ_SYAV_T2P5_BITS = [FITQ_T2P5, 3]
 
 
@@ -145,6 +149,12 @@ def write_bridge(output: Path, manifest: dict) -> None:
 # when the core does not finalize in-kernel (run_bound_mixed_trellis: the
 # top-k sum reads workspace + 1536).
 FITQ_WS_A8_SUM_INPUT_OFFSET = 1536
+
+
+def code_key(codebook: str, bits, tier: int) -> int:
+    """SparkInfer's width key of a tier."""
+    bit = bits[tier]
+    return 1000 + 10 * FITQ_VALUE_FUNCTION + bit if codebook == "fitq" and sorted(bits) == [2, 3] else bit
 
 
 def fitq_ws_a8_record(launch, buffers, layouts: dict) -> dict:
@@ -386,9 +396,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         if sorted(bits) == [2, 3]:
             if row_addresses:
                 raise ValueError("FITQ SyAv (K2/K3) tiers have no row-address (merged-wave) form")
-            _pinned_sparkinfer.require_routed_fitq_syav()
-            if warp_specialized:
-                _pinned_sparkinfer.require_routed_fitq_syav_prefill()
+            if warp_specialized or activations != "a16":
+                raise ValueError("the #751 FITQ codes export the cooperative A16 kernel only")
         if t2p5:
             _pinned_sparkinfer.require_routed_fitq_syav()
             _pinned_sparkinfer.require_routed_fitq_t2p5()
@@ -527,7 +536,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         max_shared_mem=props.shared_memory_per_block_optin,
         force_tile_config=_projection_mixed_tile_config(tile, hidden_size=hidden,
             intermediate_size=intermediate, token_count=capacity, direct_topk_routes=direct),
-        tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook=codebook, swiglu_limit=swiglu_limit,
+        tier0_bits=code_key(codebook, bits, 0), tier1_bits=code_key(codebook, bits, 1), trellis_codebook=codebook, swiglu_limit=swiglu_limit,
         moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype=output_dtype,
         route_ids_dtype=torch.int32)
     if activation != "silu":
