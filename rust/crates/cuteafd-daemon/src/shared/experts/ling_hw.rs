@@ -192,7 +192,13 @@ impl Baseline {
             "ledger_device_pinned_before": self.ledger, "ledger_device_pinned_live": live,
             "ledger_device_pinned_after": ledger, "free_before": self.free, "free_after": free,
             "rss_before": self.rss, "rss_after": rss});
-        ensure!(clean, "unclean teardown: {record}");
+        if !clean {
+            // Name what is still ledgered on this device or in process pinned memory.
+            let held = memory_ledger::allocations().into_iter().filter(|held| matches!((held.key.space, held.key.device),
+                (memory_ledger::Space::Device, d) if d == self.device) || held.key.space == memory_ledger::Space::Pinned)
+                .map(|held| format!("{:?} {} bytes", held.key, held.bytes)).collect::<Vec<_>>();
+            anyhow::bail!("unclean teardown: {record}; still ledgered: {held:#?}");
+        }
         Ok(record)
     }
 }
