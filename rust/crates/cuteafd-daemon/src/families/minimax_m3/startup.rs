@@ -358,8 +358,8 @@ fn publish_provenance(native_lib: &Path, manifest: &Path, runtime: &RuntimeInven
     cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
         "memory_reconciliation_provenance": {
             "schema_version": 1, "family": "minimax_m3",
-            "source_commit": env!("CUTEAFD_BUILD_COMMIT"),
-            "source_dirty": env!("CUTEAFD_BUILD_DIRTY"), "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
+            "source_commit": cuteafd_core::build_identity().commit(),
+            "source_dirty": cuteafd_core::build_identity().dirty(), "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
             "native_sha256": hash(native_lib)?, "programs_sha256": hash(manifest)?,
             "layout": format!("{} RTX/{spark_world} Sparks; {}; context/{}; slots/{}",
                 runtime.gpus.len(), if runtime.gpus.len() == 2 { "split-fp32" } else { "whole" },

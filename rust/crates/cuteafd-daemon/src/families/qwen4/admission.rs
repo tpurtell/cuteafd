@@ -357,7 +357,7 @@ fn build_reconciliation_provenance(
         args.snapshot.display(), args.max_context, args.slots, args.kv_format,
         solved.decisions.prefill.rows, solved.decisions.prefill.waves);
     Ok(reconciliation_provenance_for_family(
-        family, env!("CUTEAFD_BUILD_COMMIT"), env!("CUTEAFD_BUILD_DIRTY"), env!("CUTEAFD_BUILD_TOOLCHAIN"),
+        family, cuteafd_core::build_identity().commit(), cuteafd_core::build_identity().dirty(), env!("CUTEAFD_BUILD_TOOLCHAIN"),
         &hash(&args.native_lib)?, &hash(&args.manifest)?, &layout, devices, spark_world,
         &solved.decisions.onboard_layers, solved.decisions.prefill,
         bound_spark_sessions, spark_preweight, serving_encoder,

@@ -313,8 +313,8 @@ fn publish_provenance(
         "memory_reconciliation_provenance": {
             "schema_version": 1,
             "family": "hy4_flash",
-            "source_commit": env!("CUTEAFD_BUILD_COMMIT"),
-            "source_dirty": env!("CUTEAFD_BUILD_DIRTY"),
+            "source_commit": cuteafd_core::build_identity().commit(),
+            "source_dirty": cuteafd_core::build_identity().dirty(),
             "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
             "native_sha256": hash(&args.native_lib)?,
             "programs_sha256": hash(&args.manifest)?,

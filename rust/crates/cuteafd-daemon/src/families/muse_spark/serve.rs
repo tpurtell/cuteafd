@@ -314,7 +314,7 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
         cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
             "memory_reconciliation_provenance": {
                 "schema_version": 1, "family": "muse_spark",
-                "source_commit": env!("CUTEAFD_BUILD_COMMIT"), "source_dirty": env!("CUTEAFD_BUILD_DIRTY"),
+                "source_commit": cuteafd_core::build_identity().commit(), "source_dirty": cuteafd_core::build_identity().dirty(),
                 "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
                 "native_sha256": hash(library.loaded_path())?, "programs_sha256": hash(&args.manifest)?,
                 "layout": format!("snapshot/{}; draft/{:?}; ranks/{}; sparks/{}; C{}; pool/{}",

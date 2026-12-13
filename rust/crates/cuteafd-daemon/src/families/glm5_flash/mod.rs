@@ -1783,8 +1783,8 @@ fn reconciliation_provenance(manifest: &std::path::Path, native_lib: &std::path:
         Ok(format!("{:x}", digest.finalize()))
     };
     Ok(serde_json::json!({
-        "schema_version": 1, "family": "glm5_flash", "source_commit": env!("CUTEAFD_BUILD_COMMIT"),
-        "source_dirty": env!("CUTEAFD_BUILD_DIRTY"), "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
+        "schema_version": 1, "family": "glm5_flash", "source_commit": cuteafd_core::build_identity().commit(),
+        "source_dirty": cuteafd_core::build_identity().dirty(), "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
         "native_sha256": hash(native_lib)?, "programs_sha256": hash(manifest)?,
         "layout": layout, "devices": devices, "spark_world": spark_world,
         "onboard_layers": onboard_layers, "prefill": prefill,

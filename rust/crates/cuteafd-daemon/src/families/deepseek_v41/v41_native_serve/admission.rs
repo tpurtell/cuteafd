@@ -1373,7 +1373,7 @@ pub(super) fn publish_provenance(args: &crate::cli::NativeServeArgs,
     cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
         "memory_reconciliation_provenance": {
             "schema_version": 1, "family": "deepseek_v41",
-            "source_commit": env!("CUTEAFD_BUILD_COMMIT"), "source_dirty": env!("CUTEAFD_BUILD_DIRTY"),
+            "source_commit": cuteafd_core::build_identity().commit(), "source_dirty": cuteafd_core::build_identity().dirty(),
             "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"), "native_sha256": hash(&args.native_lib)?,
             "programs_sha256": programs_hash, "programs_hash_method": "sha256 canonical serde_json manifest",
             "layout": {"snapshot": args.snapshot, "ranks": inventory.gpus.len(), "concurrency": args.concurrency,

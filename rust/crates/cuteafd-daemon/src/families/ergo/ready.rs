@@ -36,7 +36,7 @@ pub(crate) fn publish_inputs(
     cuteafd_loader::placement::reserve::log_plan(&admitted.solved, "ergo");
     cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
         "memory_reconciliation_provenance": {
-            "schema_version":1,"family":"ergo","source_commit":env!("CUTEAFD_BUILD_COMMIT"),"source_dirty":env!("CUTEAFD_BUILD_DIRTY"),
+            "schema_version":1,"family":"ergo","source_commit":cuteafd_core::build_identity().commit(),"source_dirty":cuteafd_core::build_identity().dirty(),
             "toolchain":env!("CUTEAFD_BUILD_TOOLCHAIN"),"native_sha256":hash(native)?,"programs_sha256":hash(manifest)?,
             "layout":format!("snapshot/{}; ranks/{}; sparks/{}; C{}; pool/{}",snapshot.display(),inventory.gpus.len(),sparks,shape.slots,placement.pool_tokens),
             "devices":inventory.gpus,"device_sample_phase":"after native preload before weight allocation",

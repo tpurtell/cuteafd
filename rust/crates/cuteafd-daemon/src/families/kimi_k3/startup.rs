@@ -599,8 +599,8 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
         cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
             "memory_reconciliation_provenance": {
                 "schema_version": 1, "family": "kimi_k3",
-                "source_commit": env!("CUTEAFD_BUILD_COMMIT"),
-                "source_dirty": env!("CUTEAFD_BUILD_DIRTY"), "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
+                "source_commit": cuteafd_core::build_identity().commit(),
+                "source_dirty": cuteafd_core::build_identity().dirty(), "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
                 "native_sha256": hash(options.native_lib)?, "programs_sha256": programs_sha256,
                 "layout": format!("{RANKS} RTX/{spark_ranks} Sparks; attention/{:?}; context/{}; slots/{}",
                     options.attention, options.max_context, options.slots),

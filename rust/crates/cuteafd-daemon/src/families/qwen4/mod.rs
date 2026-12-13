@@ -1906,9 +1906,9 @@ impl Opened {
             pending_code.push(pending);
             if graph_census_trial_cap.is_some() {
                 use sha2::{Digest, Sha256};
-                let source_commit = env!("CUTEAFD_BUILD_COMMIT");
+                let source_commit = cuteafd_core::build_identity().commit();
                 ensure!(!plan.shape.live_core || (devices.len() == 1 && rank == 0 && source_commit.len() == 40
-                    && source_commit.bytes().all(|b| b.is_ascii_hexdigit()) && env!("CUTEAFD_BUILD_DIRTY") == "0"),
+                    && source_commit.bytes().all(|b| b.is_ascii_hexdigit()) && cuteafd_core::build_identity().dirty() == "0"),
                     "Qwen4 MoE live graph census requires a clean source-stamped single-rank build");
                 census_owners.push(graph_census::CensusOwner {
                     live_core: plan.shape.live_core,

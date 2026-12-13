@@ -6,17 +6,17 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::process::Command;
 
-/// Build identity: runtime release environment first, then what the build baked in.
+/// Build identity: runtime release environment first, then the packaged build's file.
 pub fn build_info() -> BuildInfo {
-    let baked = |value: &'static str| (!value.is_empty()).then(|| value.to_string());
+    let packaged = cuteafd_core::build_identity().clone();
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let mut build = BuildInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         release: env("CUTEAFD_RELEASE_VERSION"),
         image: env("CUTEAFD_IMAGE"),
-        remote: env("CUTEAFD_GIT_REMOTE").or_else(|| baked(env!("CUTEAFD_BUILD_REMOTE"))),
-        commit: baked(env!("CUTEAFD_BUILD_COMMIT")),
-        dirty: match env!("CUTEAFD_BUILD_DIRTY") { "true" => Some(true), "false" => Some(false), _ => None },
+        remote: env("CUTEAFD_GIT_REMOTE").or_else(|| packaged.remote),
+        commit: packaged.commit,
+        dirty: packaged.dirty,
     };
     // Release images: `REV` or `REV-dirty-MANIFEST12`.
     if let Some(engine) = env("CUTEAFD_ENGINE_COMMIT") {

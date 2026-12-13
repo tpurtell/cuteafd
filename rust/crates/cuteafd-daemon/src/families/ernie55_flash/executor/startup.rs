@@ -114,7 +114,7 @@ fn publish_allocating_fit(fit: &fit::Fit, request: &fit::FitRequest, measured: &
     })).collect();
     let provenance = json!({
         "schema_version": 1, "family": "ernie55_flash",
-        "source_commit": env!("CUTEAFD_BUILD_COMMIT"), "source_dirty": env!("CUTEAFD_BUILD_DIRTY"),
+        "source_commit": cuteafd_core::build_identity().commit(), "source_dirty": cuteafd_core::build_identity().dirty(),
         "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
         "native_sha256": artifact_hash(library.loaded_path(), "native"),
         "programs_sha256": artifact_hash(manifest, "PROGRAMS manifest"),

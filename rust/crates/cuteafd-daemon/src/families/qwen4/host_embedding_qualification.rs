@@ -190,7 +190,7 @@ fn prepare(args: &GoldenArgs, ticket: &Ticket) -> Result<(Model, MoeStartupPlan,
         "checkpoint":args.engine.snapshot, "reference_sha256":mtp_golden::MOE_REFERENCE_SHA256,
         "window":window.id,"score_from":window.score_from,"generated_rows":window.positions.len(),
         "set_sha256":reference.set_sha256,"mount":ticket.mount,"manifest_sha256":ticket.manifest_sha256,
-        "native_sha256":ticket.native_sha256,"test_build":env!("CUTEAFD_BUILD_COMMIT"),
+        "native_sha256":ticket.native_sha256,"test_build":cuteafd_core::build_identity().commit(),
         "requested_build":ticket.source_commit,
     }));
     Ok((model, plan, reference))
@@ -273,8 +273,8 @@ fn host_embedding_qualification_physical() -> Result<()> {
     ensure!(std::env::var("CUTEAFD_QWEN_HOST_QUAL_PHYSICAL").as_deref() == Ok("granted"),
         "explicit physical grant required");
     let ticket = ticket()?;
-    ensure!(ticket.source_commit == env!("CUTEAFD_BUILD_COMMIT")
-        && ticket.source_commit.len() == 40 && env!("CUTEAFD_BUILD_DIRTY") == "0",
+    ensure!(ticket.source_commit == cuteafd_core::build_identity().commit()
+        && ticket.source_commit.len() == 40 && cuteafd_core::build_identity().dirty() == "0",
         "qualification requires the ticket's exact clean built source");
     let args = parse(&ticket)?;
     let (_, plan, reference) = prepare(&args, &ticket)?;

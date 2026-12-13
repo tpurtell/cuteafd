@@ -257,8 +257,8 @@ fn publish_allocating_plan(prepared: &Prepared<'_>, options: &Options<'_>,
     cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
         "memory_reconciliation_provenance": {
             "schema_version": 1, "family": "inkling2_mini",
-            "source_commit": env!("CUTEAFD_BUILD_COMMIT"),
-            "source_dirty": env!("CUTEAFD_BUILD_DIRTY"),
+            "source_commit": cuteafd_core::build_identity().commit(),
+            "source_dirty": cuteafd_core::build_identity().dirty(),
             "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
             "native_sha256": artifact_hash(library.loaded_path(), "native"),
             "programs_sha256": artifact_hash(options.manifest, "PROGRAMS manifest"),

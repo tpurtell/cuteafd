@@ -236,7 +236,7 @@ impl Provenance {
     pub fn value(&self) -> serde_json::Value {
         serde_json::json!({
             "schema_version": 1, "family": "deepseek_v4",
-            "source_commit": env!("CUTEAFD_BUILD_COMMIT"), "source_dirty": env!("CUTEAFD_BUILD_DIRTY"),
+            "source_commit": cuteafd_core::build_identity().commit(), "source_dirty": cuteafd_core::build_identity().dirty(),
             "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
             "native_sha256": self.native_sha256, "programs_sha256": self.programs_sha256,
             "layout": self.layout, "devices": &self.gpus, "spark_world": self.spark_world,

@@ -369,8 +369,8 @@ impl<'a> DenseEngine<'a> {
         cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
             "memory_reconciliation_provenance": {
                 "schema_version": 1, "family": "qwen3_5",
-                "source_commit": env!("CUTEAFD_BUILD_COMMIT"),
-                "source_dirty": env!("CUTEAFD_BUILD_DIRTY"),
+                "source_commit": cuteafd_core::build_identity().commit(),
+                "source_dirty": cuteafd_core::build_identity().dirty(),
                 "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
                 "layout": graph_variant, "devices": std::iter::once(device.id).chain(peer_programs.map(|(device, _)| device.id)).map(|device| serde_json::json!({"device": device})).collect::<Vec<_>>(),
                 "graph_basis": "uncalibrated bytes, rank-local whole-layer segments"

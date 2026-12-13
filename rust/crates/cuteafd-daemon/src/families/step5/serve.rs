@@ -702,8 +702,8 @@ pub(super) fn publish_reconciliation(args: &ServeArgs, ids: &[i32],
     let formats = args.kv_formats()?;
     cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
         "memory_reconciliation_provenance": {
-            "schema_version": 1, "family": "step5", "source_commit": env!("CUTEAFD_BUILD_COMMIT"),
-            "source_dirty": env!("CUTEAFD_BUILD_DIRTY"), "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
+            "schema_version": 1, "family": "step5", "source_commit": cuteafd_core::build_identity().commit(),
+            "source_dirty": cuteafd_core::build_identity().dirty(), "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
             "native_sha256": hash(&args.native_lib)?, "programs_sha256": hash(&args.manifest)?,
             "devices": reconciliation_devices(ids),
             "spark_world": args.peers.len(), "onboard_layers": solved.decisions.onboard_layers,

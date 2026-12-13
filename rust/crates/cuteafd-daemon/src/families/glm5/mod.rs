@@ -2325,8 +2325,8 @@ impl Opened {
                 glm::figure_records(self.cfg.kv_cache, ml4_draft.as_ref().map(|layout| layout.lead().cache_format())));
             cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
                 "memory_reconciliation_provenance": {
-                    "schema_version": 1, "family": "glm5", "source_commit": env!("CUTEAFD_BUILD_COMMIT"),
-                    "source_dirty": env!("CUTEAFD_BUILD_DIRTY"), "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
+                    "schema_version": 1, "family": "glm5", "source_commit": cuteafd_core::build_identity().commit(),
+                    "source_dirty": cuteafd_core::build_identity().dirty(), "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
                     "native_sha256": native_hash, "programs_sha256": programs_hash,
                     "layout": layout, "devices": inventory.gpus,
                     "spark_world": spark_ranks, "onboard_layers": admitted.solved.decisions.onboard_layers,

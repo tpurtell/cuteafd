@@ -158,16 +158,15 @@ impl Layout {
 }
 
 /// The running build: a release tag when the image carries one, the engine
-/// commit (the image's, else the one this binary was compiled from) and
+/// commit (the image's, else the packaged build's) and
 /// whether that source had uncommitted changes.
 pub(crate) fn build() -> Value {
     let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty() && value != "unknown");
     let release = env("CUTEAFD_RELEASE_VERSION");
-    let compiled = option_env!("CUTEAFD_BUILD_COMMIT").filter(|commit| !commit.is_empty());
+    let packaged = cuteafd_core::build_identity();
     let commit = env("CUTEAFD_CONSOLE_REVISION").or_else(|| env("CUTEAFD_ENGINE_COMMIT"))
-        .or_else(|| compiled.map(str::to_string));
-    let dirty = option_env!("CUTEAFD_BUILD_DIRTY") == Some("1");
-    json!({"release": release, "commit": commit, "dirty": dirty})
+        .unwrap_or_else(|| packaged.commit().to_string());
+    json!({"release": release, "commit": commit, "dirty": packaged.dirty == Some(true)})
 }
 
 #[cfg(test)]

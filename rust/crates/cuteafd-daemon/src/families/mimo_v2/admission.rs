@@ -634,8 +634,8 @@ fn preflight_shape(
             cuteafd_core::spark_reply::requested());
         cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
             "memory_reconciliation_provenance": {
-                "schema_version": 1, "family": "mimo_v2", "source_commit": env!("CUTEAFD_BUILD_COMMIT"),
-                "source_dirty": env!("CUTEAFD_BUILD_DIRTY"), "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
+                "schema_version": 1, "family": "mimo_v2", "source_commit": cuteafd_core::build_identity().commit(),
+                "source_dirty": cuteafd_core::build_identity().dirty(), "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
                 "native_sha256": hash(library.loaded_path())?, "programs_sha256": hash(&args.manifest)?,
                 "layout": layout, "devices": memory, "spark_world": working.spark_ranks,
                 "onboard_layers": admitted.solved.decisions.onboard_layers,

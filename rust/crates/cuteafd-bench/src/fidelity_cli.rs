@@ -2,6 +2,7 @@
 use crate::fidelity::{compare_dual_paired, compare_paired, CrossCheckpoints, FullComparison, Pairing, Run, PAIRED_BOOTSTRAP, PAIRED_SEED};
 use crate::reference::{Fidelity, Reference};
 use anyhow::{bail, ensure, Context, Result};
+use cuteafd_core::BuildIdentity;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -866,30 +867,12 @@ fn verify_reference_row_coverage(
     Ok(())
 }
 
-fn parse_baked_code_provenance(commit: Option<&str>, dirty: Option<&str>, version: &str) -> Result<(String, bool, String)> {
-    let commit = commit
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "unknown")
-        .context("missing or unknown baked CUTEAFD_BUILD_COMMIT; refusing derivation without binary provenance")?;
-    let dirty = match dirty.map(str::trim) {
-        Some("true") => true,
-        Some("false") => false,
-        other => bail!(
-            "missing or invalid baked CUTEAFD_BUILD_DIRTY ({other:?}); refusing derivation without binary provenance"
-        ),
-    };
-    let version = version.trim();
-    ensure!(!version.is_empty(), "missing baked CARGO_PKG_VERSION");
-    Ok((commit.to_string(), dirty, version.to_string()))
-}
-
-fn baked_code_provenance() -> Result<(String, bool, String)> {
-    // Strictly compile-time baked binary identity — immune to runtime CUTEAFD_ENGINE_COMMIT overrides.
-    parse_baked_code_provenance(
-        option_env!("CUTEAFD_BUILD_COMMIT"),
-        option_env!("CUTEAFD_BUILD_DIRTY"),
-        env!("CARGO_PKG_VERSION"),
-    )
+/// Derived evidence names the source it was computed by, so an unidentified build refuses.
+/// Only the packaged file counts: a runtime CUTEAFD_ENGINE_COMMIT cannot change it.
+fn code_provenance(build: &BuildIdentity) -> Result<(&str, bool)> {
+    build.commit.as_deref().zip(build.dirty)
+        .context("unknown build commit or dirty state (no COMPILER_PROVENANCE.json beside this build); \
+            refusing derivation without provenance: run it from a WIP slot")
 }
 
 fn extract_subset_records(records: &[crate::reference::Position], selected_ids: &[String]) -> Result<Vec<crate::reference::Position>> {
@@ -1044,6 +1027,10 @@ fn verify_direct_path(path_name: &str, derived: &Run, direct: &Run) -> Result<us
 }
 
 pub fn derive_standard(args: &DeriveStandardArgs) -> Result<bool> {
+    derive_standard_as(args, cuteafd_core::build_identity())
+}
+
+fn derive_standard_as(args: &DeriveStandardArgs, build: &BuildIdentity) -> Result<bool> {
     let (full_decode, full_decode_sha256) = load_full_run(&args.full_decode, "decode-shaped")?;
     let (full_prefill, full_prefill_sha256) = load_full_run(&args.full_prefill, "prefill-shaped")?;
     ensure_full_pair_identity(&full_decode, &full_prefill)?;
@@ -1124,7 +1111,7 @@ pub fn derive_standard(args: &DeriveStandardArgs) -> Result<bool> {
         });
     }
 
-    let (code_commit, code_dirty, code_version) = baked_code_provenance()?;
+    let (code_commit, code_dirty) = code_provenance(build)?;
     let mut output = crate::panels::fidelity::record(&std_decode, None);
     for (key, value) in crate::panels::fidelity::record(&std_prefill, None).as_object().unwrap() {
         if key.starts_with("prefill") {
@@ -1142,7 +1129,7 @@ pub fn derive_standard(args: &DeriveStandardArgs) -> Result<bool> {
         "standard_subset": std_dataset["standard_subset"],
         "code_commit": code_commit,
         "code_dirty": code_dirty,
-        "code_version": code_version,
+        "code_version": env!("CARGO_PKG_VERSION"),
         "reference_verified": true,
     });
     if !verified_direct.is_null() {
@@ -1986,7 +1973,7 @@ mod tests {
         write_json(&fp_path, &full_prefill);
         write_json(&direct_path, &direct_report);
 
-        // Proving runtime CUTEAFD_ENGINE_COMMIT override cannot alter baked derivation provenance.
+        // A runtime CUTEAFD_ENGINE_COMMIT override cannot alter derivation provenance.
         struct EnvGuard(Option<std::ffi::OsString>);
         impl Drop for EnvGuard {
             fn drop(&mut self) {
@@ -2005,8 +1992,7 @@ mod tests {
             "sanity check: build_info() honors runtime override"
         );
 
-        let (expected_commit, expected_dirty, expected_version) = baked_code_provenance().unwrap();
-        assert_ne!(expected_commit, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+        let build = BuildIdentity { commit: Some("a".repeat(40)), dirty: Some(false), remote: None };
 
         let args = DeriveStandardArgs {
             full_decode: fd_path.clone(),
@@ -2015,7 +2001,9 @@ mod tests {
             verify_direct: Some(direct_path),
             dataset_cache: Some(cache_root.clone()),
         };
-        assert!(derive_standard(&args).unwrap());
+        let err = derive_standard_as(&args, &BuildIdentity::default()).unwrap_err().to_string();
+        assert!(err.contains("unknown build commit") && !out_path.exists(), "{err}");
+        assert!(derive_standard_as(&args, &build).unwrap());
 
         let derived: Value = serde_json::from_slice(&std::fs::read(&out_path).unwrap()).unwrap();
         assert_eq!(derived["tier"], crate::fidelity_dataset::STANDARD_TIER);
@@ -2024,9 +2012,9 @@ mod tests {
         assert_eq!(derived["prefill_verdict"]["pass"], true);
         assert_eq!(derived["derivation"]["derived_from_full"], true);
         assert_eq!(derived["derivation"]["reference_verified"], true);
-        assert_eq!(derived["derivation"]["code_commit"], expected_commit);
-        assert_eq!(derived["derivation"]["code_dirty"], expected_dirty);
-        assert_eq!(derived["derivation"]["code_version"], expected_version);
+        assert_eq!(derived["derivation"]["code_commit"], "a".repeat(40));
+        assert_eq!(derived["derivation"]["code_dirty"], false);
+        assert_eq!(derived["derivation"]["code_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(derived["derivation"]["standard_subset"]["sha256"], crate::fidelity_dataset::STANDARD_SPLIT_SHA256);
         assert_eq!(derived["derivation"]["full_decode_sha256"].as_str().unwrap().len(), 64);
         assert_eq!(derived["derivation"]["full_prefill_sha256"].as_str().unwrap().len(), 64);
@@ -2211,19 +2199,11 @@ mod tests {
     }
 
     #[test]
-    fn derive_standard_baked_provenance_rejects_missing_or_unknown_identity() {
-        assert!(parse_baked_code_provenance(None, Some("false"), "0.1.0").is_err());
-        assert!(parse_baked_code_provenance(Some(""), Some("false"), "0.1.0").is_err());
-        assert!(parse_baked_code_provenance(Some("   "), Some("false"), "0.1.0").is_err());
-        assert!(parse_baked_code_provenance(Some("unknown"), Some("false"), "0.1.0").is_err());
-        assert!(parse_baked_code_provenance(Some("abc123"), None, "0.1.0").is_err());
-        assert!(parse_baked_code_provenance(Some("abc123"), Some(""), "0.1.0").is_err());
-        assert!(parse_baked_code_provenance(Some("abc123"), Some("maybe"), "0.1.0").is_err());
-        assert!(parse_baked_code_provenance(Some("abc123"), Some("false"), "").is_err());
-        assert_eq!(
-            parse_baked_code_provenance(Some("abc123"), Some("true"), "0.1.0").unwrap(),
-            ("abc123".to_string(), true, "0.1.0".to_string())
-        );
+    fn derivation_needs_both_the_commit_and_the_dirty_state() {
+        let build = |commit: Option<&str>, dirty| BuildIdentity { commit: commit.map(Into::into), dirty, remote: None };
+        assert!(code_provenance(&build(None, Some(false))).is_err());
+        assert!(code_provenance(&build(Some("abc123"), None)).is_err());
+        assert_eq!(code_provenance(&build(Some("abc123"), Some(true))).unwrap(), ("abc123", true));
     }
 
     // Artifact and pairing guards run *before* the reference loader.  Test

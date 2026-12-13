@@ -627,7 +627,7 @@ fn worker_reconciliation_provenance(config: &NativeExpertServiceConfig) -> serde
         "programs_sha256": programs.as_deref().and_then(hash),
         "snapshot": config.snapshot, "rank": config.rank, "world": config.world,
         "capacity": config.capacity, "selected_layers": config.selected_layers,
-        "source_commit": env!("CUTEAFD_BUILD_COMMIT"), "source_dirty": env!("CUTEAFD_BUILD_DIRTY"),
+        "source_commit": cuteafd_core::build_identity().commit(), "source_dirty": cuteafd_core::build_identity().dirty(),
         "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN")})
 }
 
@@ -730,7 +730,7 @@ fn measured_worker_runtime(library: &NativeLibrary,
         "cuda_measurement": "raw CUDA physical total minus free; not NVML; page cache may differ",
         "device": device, "arch": sample.arch, "driver": sample.driver,
         "worker_session_id": worker_session_id,
-        "source_commit": env!("CUTEAFD_BUILD_COMMIT"), "source_dirty": env!("CUTEAFD_BUILD_DIRTY"),
+        "source_commit": cuteafd_core::build_identity().commit(), "source_dirty": cuteafd_core::build_identity().dirty(),
         "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
         "provenance": worker_reconciliation_provenance(config),
         "graph_capture_sites": [], "graph_status": "live worker Execution::launch uses eager execution; no capture/replay call sites"
