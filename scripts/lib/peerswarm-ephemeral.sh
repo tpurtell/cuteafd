@@ -6,8 +6,21 @@
 peerswarm_ephemeral_prepare() {
   PEERSWARM_EPHEMERAL_ARGS=()
   [[ -n "${PEERSWARM_JOB_GEN:-}" ]] || return 0
+  # A v2 launch cannot go through a PR1 caller (no pre-dispatch mark) or
+  # library (strict 64-hex validation). Keep the raw digest in Docker labels.
+  local workspace="${PEERSWARM_JOB_WORKSPACE:-}"
+  if [[ "$workspace" == v2:* ]]; then
+    [[ "${1:-}" == v2 ]] || { echo 'PeerSwarm admission requires updated wrapper scripts' >&2; return 2; }
+    workspace="${workspace#v2:}"
+    if [[ -n "${PEERSWARM_EPHEMERAL_REMOTE:-}" ]]; then
+      [[ "$PEERSWARM_EPHEMERAL_REMOTE" == "${PEERSWARM_REMOTE_EXIT:?}.launches" &&
+         "$PEERSWARM_REMOTE_EXIT" == */"${PEERSWARM_JOB_UNIT%.service}".exit ]] || return 2
+    else
+      [[ "${PEERSWARM_EPHEMERAL_CLI:-}" == /* ]] || return 2
+    fi
+  fi
   if [[ ! "$PEERSWARM_JOB_GEN" =~ ^[0-9a-f]{32}$ ||
-      ! "${PEERSWARM_JOB_WORKSPACE:-}" =~ ^[0-9a-f]{64}$ ||
+      ! "$workspace" =~ ^[0-9a-f]{64}$ ||
       ! "${PEERSWARM_JOB_ID:-}" =~ ^[1-9][0-9]*$ ||
       ! "${PEERSWARM_JOB_UNIT:-}" =~ ^[a-zA-Z0-9_.-]+-r1-${PEERSWARM_JOB_GEN}\.service$ ]]; then
     echo 'PeerSwarm ephemeral enrollment: incomplete or invalid job identity' >&2
@@ -25,7 +38,7 @@ peerswarm_ephemeral_prepare() {
   export DOCKER_HOST=unix:///var/run/docker.sock
   PEERSWARM_EPHEMERAL_ARGS=(--restart=no
     --label io.peerswarm.managed=ephemeral-job
-    --label "io.peerswarm.workspace=$PEERSWARM_JOB_WORKSPACE"
+    --label "io.peerswarm.workspace=$workspace"
     --label "io.peerswarm.job_id=$PEERSWARM_JOB_ID"
     --label "io.peerswarm.unit=$PEERSWARM_JOB_UNIT"
     --label "io.peerswarm.generation=$PEERSWARM_JOB_GEN")
@@ -65,6 +78,7 @@ peerswarm_ephemeral_admit() {
     cid="${BASH_REMATCH[2]}"
   else
     # PR1 launchers have no pre-dispatch protocol or CPU grace exception.
+    [[ "${PEERSWARM_JOB_WORKSPACE:-}" != v2:* ]] || return 2
     return 0
   fi
   PEERSWARM_RECEIPT_ARGS=(--cidfile "$cid")

@@ -104,3 +104,26 @@ def test_remote_attempt_is_durable_before_cid(tmp_path):
     out = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
     cid = Path(out.stdout.strip())
     assert cid.parent.parent == parent and cid.parent.is_dir() and not cid.exists()
+
+
+def test_partial_rollout_preserves_labels_and_blocks_old_callers():
+    identity = {'PEERSWARM_JOB_GEN': GEN, 'PEERSWARM_JOB_WORKSPACE': 'v2:'+WS,
+                'PEERSWARM_JOB_UNIT': UNIT, 'PEERSWARM_JOB_ID': '99', 'PATH': '/usr/bin:/bin'}
+    cli = {'PEERSWARM_EPHEMERAL_CLI': '/opt/peerswarm'}
+    # An older script calling the new library without declaring admission.
+    assert run_prepare(**identity, **cli).returncode == 2
+    cmd = ['bash', '-euc', 'source "$1"; peerswarm_ephemeral_prepare v2; '
+           'printf "%s\\n" "${PEERSWARM_EPHEMERAL_ARGS[@]}"', 'test', str(LIB)]
+    def prepare(**env):
+        return subprocess.run(cmd, env={**identity, **env}, capture_output=True, text=True)
+    assert prepare().returncode == 2
+    assert prepare(PEERSWARM_JOB_WORKSPACE='v3:'+WS, **cli).returncode == 2
+    assert prepare(PEERSWARM_EPHEMERAL_REMOTE='/other.launches',
+                   PEERSWARM_REMOTE_EXIT='/other').returncode == 2
+    remote_exit = '/job/'+UNIT.removesuffix('.service')+'.exit'
+    remote = prepare(PEERSWARM_EPHEMERAL_REMOTE=remote_exit+'.launches',
+                     PEERSWARM_REMOTE_EXIT=remote_exit)
+    for out in (prepare(PEERSWARM_JOB_WORKSPACE=WS), prepare(**cli), remote):
+        assert out.returncode == 0, out.stderr
+        assert 'io.peerswarm.workspace='+WS in out.stdout.splitlines()
+        assert 'v2:' not in out.stdout

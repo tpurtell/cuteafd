@@ -7,7 +7,7 @@ source "$repo_root/scripts/build/compiler-cache.sh"
 source "$repo_root/scripts/build/build-caches.sh"
 source "$repo_root/scripts/build/release-export-memory.sh"
 source "$repo_root/scripts/lib/peerswarm-ephemeral.sh"
-peerswarm_ephemeral_prepare || exit 2
+peerswarm_ephemeral_prepare v2 || exit 2
 cuteafd_build_cache_defaults
 native_build_jobs="${CUTEAFD_RELEASE_NATIVE_BUILD_JOBS:-}"
 [[ -z "$native_build_jobs" || "$native_build_jobs" =~ ^[1-9][0-9]*$ ]] ||

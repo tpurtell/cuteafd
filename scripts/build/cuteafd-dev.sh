@@ -29,7 +29,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 hf_home="${HF_HOME:-$HOME/.cache/huggingface}"
 source "$repo_root/scripts/lib/release-common.sh"
 source "$repo_root/scripts/lib/peerswarm-ephemeral.sh"
-peerswarm_ephemeral_prepare || exit 2
+peerswarm_ephemeral_prepare v2 || exit 2
 placement_export="${CUTEAFD_PLACEMENT_EXPORT:-0}"
 if [[ "$placement_export" == 1 ]]; then
   if [[ "$role" != cpu || -z "${PEERSWARM_JOB_GEN:-}" ||
@@ -184,7 +184,6 @@ if [[ "$placement_export" == 1 ]]; then
     -e CUDA_VISIBLE_DEVICES= -e NVIDIA_VISIBLE_DEVICES=void)
 elif [[ -n "${PEERSWARM_JOB_GEN:-}" ]]; then
   dev_memory_cap="$(peerswarm_ephemeral_memory_cap "$repo_root" "${CUTEAFD_DEV_MEMORY:-}")" || exit 2
-
 elif [[ -n "${CUTEAFD_DEV_MEMORY:-}" ]]; then
   [[ "$CUTEAFD_DEV_MEMORY" =~ ^[0-9]+[kmg]?$ ]] || { echo "CUTEAFD_DEV_MEMORY must be a docker size such as 16g: $CUTEAFD_DEV_MEMORY" >&2; exit 2; }
   docker_args+=(--memory "$CUTEAFD_DEV_MEMORY" --memory-swap "$CUTEAFD_DEV_MEMORY")

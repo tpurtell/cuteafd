@@ -37,7 +37,7 @@
 set -euo pipefail
 repo_root=$(cd "$(dirname "$0")/../.." && pwd -P)
 source "$repo_root/scripts/lib/peerswarm-ephemeral.sh"
-peerswarm_ephemeral_prepare || exit 2
+peerswarm_ephemeral_prepare v2 || exit 2
 source="$repo_root/third_party/sparkinfer"; out=""; workers=8; timeout_s=1200; gpu=all
 image=""; files=""; hf_home="${HF_HOME:-}"; fresh=0; extra_env=(FIR_BASELINE_SOURCE)
 while [[ $# -gt 0 ]]; do
