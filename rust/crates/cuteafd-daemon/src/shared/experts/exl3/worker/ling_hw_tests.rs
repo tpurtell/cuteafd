@@ -105,6 +105,7 @@ fn ling_exl3_bank_worker_real_layers_match_oracle_and_are_batch_invariant() -> R
                 "stripe": STRIPE, "invariance": invariance, "bar2": numerics}));
             ling_hw::report(records.last().unwrap())?;
         }
+        baseline.sample_live();
         drop(worker);
     }
     drop(catalog);

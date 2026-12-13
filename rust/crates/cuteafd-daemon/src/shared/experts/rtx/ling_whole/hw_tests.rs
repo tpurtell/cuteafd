@@ -90,6 +90,7 @@ fn ling_fp8_whole_owner_real_layers_match_oracle_and_are_batch_invariant() -> Re
                 "invariance": invariance, "bar2": numerics}));
             ling_hw::report(records.last().unwrap())?;
         }
+        baseline.sample_live();
         drop(input); drop(ids); drop(weights);
         stream.destroy()?;
     }

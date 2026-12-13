@@ -150,31 +150,59 @@ pub(crate) fn sweep(stripe: usize, mut run: impl FnMut(usize, usize, Mode) -> Re
 }
 
 /// Ledger and driver free bytes before any owner exists on this device.
-pub(crate) struct Baseline { device: i32, ledger: [usize; 2], free: usize }
+pub(crate) struct Baseline { device: i32, integrated: bool, ledger: [usize; 2], free: usize, rss: usize,
+    live: std::cell::Cell<[usize; 2]> }
 
 impl Baseline {
     pub(crate) fn take(library: &NativeLibrary, device: i32) -> Result<Self> {
         library.cuda_device_synchronize()?;
-        Ok(Self { device, ledger: Self::ledger(device), free: library.cuda_allocatable_memory_info()?.0 })
+        let integrated = library.cuda_device_info(device)?.integrated != 0;
+        Ok(Self { device, integrated, ledger: Self::ledger(device), free: library.cuda_allocatable_memory_info()?.0,
+            rss: rss()?, live: std::cell::Cell::new([0; 2]) })
     }
 
     fn ledger(device: i32) -> [usize; 2] {
         [memory_ledger::current_bytes(memory_ledger::Space::Device, device),
-            memory_ledger::current_bytes(memory_ledger::Space::Pinned, device)]
+            // Pinned host allocations are ledgered process-wide (device -1).
+            memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1)]
+    }
+
+    /// Sample the ledger while the owners are alive, so the teardown record
+    /// shows the ledger saw their allocations (largest sample kept).
+    pub(crate) fn sample_live(&self) {
+        let [device, pinned] = Self::ledger(self.device);
+        let [d, p] = self.live.get();
+        self.live.set([d.max(device), p.max(pinned)]);
     }
 
     /// Every owner dropped: the device drains, every ledgered device and pinned
-    /// byte is released and the driver returns the memory (to 64 MiB).
+    /// byte is released and the driver returns the memory (to 64 MiB). On an
+    /// integrated device (GB10) the driver figure is the host's MemAvailable,
+    /// so this process's own resident host growth (heap the allocator keeps)
+    /// is not device memory and is allowed for.
     pub(crate) fn teardown(&self, library: &NativeLibrary) -> Result<serde_json::Value> {
         library.cuda_device_synchronize()?;
         let ledger = Self::ledger(self.device);
         let free = library.cuda_allocatable_memory_info()?.0;
-        let clean = ledger == self.ledger && free + (64 << 20) >= self.free;
-        let record = serde_json::json!({"clean": clean, "ledger_device_pinned_before": self.ledger,
-            "ledger_device_pinned_after": ledger, "free_before": self.free, "free_after": free});
+        let rss = rss()?;
+        let host = if self.integrated { rss.saturating_sub(self.rss) } else { 0 };
+        let live = self.live.get();
+        let clean = ledger == self.ledger && live[0] > self.ledger[0] && free + host + (64 << 20) >= self.free;
+        let record = serde_json::json!({"clean": clean, "integrated": self.integrated,
+            "ledger_device_pinned_before": self.ledger, "ledger_device_pinned_live": live,
+            "ledger_device_pinned_after": ledger, "free_before": self.free, "free_after": free,
+            "rss_before": self.rss, "rss_after": rss});
         ensure!(clean, "unclean teardown: {record}");
         Ok(record)
     }
+}
+
+/// This process's resident set, bytes (`VmRSS`).
+fn rss() -> Result<usize> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let kib = status.lines().find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|value| value.trim().strip_suffix("kB")).context("VmRSS missing")?.trim().parse::<usize>()?;
+    Ok(kib << 10)
 }
 
 /// Append one JSON record to `$CUTEAFD_LING_REPORT` (a .jsonl path) when set.
