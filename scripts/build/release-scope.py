@@ -14,10 +14,11 @@ import sys
 import tempfile
 import io
 import re
+import runpy
 import tarfile
 
 PREFIX = 'CUTEAFD_RELEASE_'
-SWITCHES = ('DSV4', 'GLM', 'GLMF', 'MIMO', 'QWEN4', 'QWEN4_MOE', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'AUDIO', 'CONTEXT_SPLIT', 'EXLR8', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F', 'LFM3', 'ERGO')
+SWITCHES = ('DSV4', 'GLM', 'GLMF', 'MIMO', 'QWEN4', 'QWEN4_MOE', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'AUDIO', 'CONTEXT_SPLIT', 'EXLR8', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F', 'LFM3', 'LING3', 'ERGO')
 LISTS = ('EXPERT_FAMILIES', 'GENERIC_SPARK_COUNTS', 'SPARK_TP_ROLES', 'MIMO_GEOMETRIES',
          'FP8_MOE_BF16_FAMILIES', 'EXLR8_FAMILIES')
 # v2.0.0 shipped set: complete releases retain this previous-release floor.
@@ -249,6 +250,22 @@ def derive(repo, matrix, scope='all', environ=None):
     return result, entries
 
 
+LING_WORLDS = (2, 3, 4, 6)
+LING_EXPORTER = 'python/tools/aot/ling3_decode_package.py'
+
+
+def ling_spark_contract(repo):
+    # Send only the digest of the exact bank layout at the build revision.
+    # The stdin-only Spark checker receives no checkout or Python dependencies.
+    ling = runpy.run_path(str(repo / LING_EXPORTER))
+    lock = read_json(repo / 'third_party/sparkinfer.lock.json')
+    banks = [ling['kit_entry'](bank, dict.fromkeys(ling['bank_files'](bank)))
+             for bank in ling['worklist']() if bank.role == 'spark'
+             and bank.format == 'exl3-k45-mul1' and bank.world in LING_WORLDS]
+    kit = ling['kit_document']('spark', lock['revision'], lock['source_tree_sha256'], banks)
+    return ling['kit_digest'](kit)
+
+
 def requirements(repo, matrix, scope):
     packages = spark_packages_module()
     result = []
@@ -306,7 +323,9 @@ def requirements(repo, matrix, scope):
         elif family == 'lfm3':
             programs = {'lfm3'}
         elif family == 'ling3':
-            programs = {'ling3'}
+            require(values.get('RTX_GPUS', '1') == '1' and count in LING_WORLDS,
+                    f'Ling release requires one RTX and Spark TP in {LING_WORLDS}')
+            programs = {'ling3', 'native_attention'}
         elif family == 'ergo':
             programs = {'ergo_attention', 'ergo_mxfp4', 'ergo_exl3', 'ergo_tp', 'dense_trellis_k6'}
         elif family == 'muse_spark':
@@ -330,6 +349,8 @@ def requirements(repo, matrix, scope):
                             audio=scopes.get('CUTEAFD_WIP_AUDIO_AOT') == 'ON',
                             exlr8=scopes.get('CUTEAFD_WIP_EXLR8_AOT') == 'ON',
                             context_split=family in ('deepseek_v4', 'glm5', 'glm5_flash') and dual)
+        if family == 'ling3':
+            entry_record['ling_spark_contract'] = ling_spark_contract(repo)
         if family == 'qwen4_moe':
             entry_record['qwen4_moe_inventory'] = scopes_module(repo).qwen4_moe_role_contract(repo)
         result.append(entry_record)
@@ -362,7 +383,10 @@ def require(condition, detail):
 
 
 def native_symbols(root):
-    library = root / 'lib/libcuteafd_native.so'
+    return library_symbols(root / 'lib/libcuteafd_native.so')
+
+
+def library_symbols(library):
     output = subprocess.run(['nm', '-D', '--defined-only', str(library)], check=True,
                             capture_output=True, text=True).stdout
     return {line.split()[-1] for line in output.splitlines() if line.split()}
@@ -444,6 +468,85 @@ def _qwen4_moe_manifest_ok(manifest, role_key, contract):
     return core_seen == expected_core and routed_seen == set(expected_routed)
 
 
+def ling_coordinator_names():
+    # Exact-row TP1 floor. Optional live twins may coexist with these entries.
+    names = {'mla_bms_latent', 'expert_input_quant', 'rmsnorm_h4096', 'post_silu_split_w1280_c10',
+             'swiglu_split_i10240', 'swiglu_split_i1280', 'bf16_projection_k8192_n4096',
+             'bf16_projection_k4096_n64', 'bf16_projection_k4096_n512_f32',
+             'bf16_projection_k4096_n512_f32_comp'}
+    names.update(f'kda_{op}_m{rows}{state}' for state in ('', '_bf16')
+                 for op in ('core', 'commit') for rows in (64, 128, 4096)
+                 if op != 'commit' or rows != 4096)
+    names.update(f'mla_{op}_fp8_h64_{mode}' for op in ('q_absorb', 'uv', 'gate_uv')
+                 for mode in ('decode', 'prefill'))
+    for tag in ('bf16', 'fp8', 'i8', 'i8_i8', 'i4', 'i4_i8', 'i4m', 'i4m_i8'):
+        names.update((f'mla_rank_norm_pack_{tag}', f'dense_mla_decode_h64_{tag}_m64',
+                      f'dense_mla_extend_h64_{tag}_m4096'))
+        if tag.startswith('i4m'):
+            names.update(f'mla_bms_{op}_{tag}' for op in ('open_write', 'seal', 'seal_from'))
+        else:
+            names.add(f'dense_mla_decode_h64_{tag}_m128')
+    projections = ((2176, 4096), (4096, 8192), (12288, 1536), (8192, 4096),
+                   (10240, 4096), (4096, 10240), (1280, 4096), (4096, 1280))
+    return {f'ling3_{name}' for name in names} | {
+        f'native_attention_n{n}_k{k}_m{rows}' for n, k in projections for rows in (64, 128, 4096)}
+
+
+def check_ling_coordinator(manifest, symbols):
+    require(manifest.get('schema') == 1 and manifest.get('capability') == [12, 0],
+            'expected SM120 Ling coordinator')
+    missing = ling_coordinator_names()
+    for program in manifest['programs']:
+        name = program['name']
+        if name not in missing and program.get('family') != 'ling3':
+            continue
+        require(program['family'] == ('ling3' if name.startswith('ling3_') else 'native_attention'),
+                f'wrong family for {name}')
+        missing.discard(name)
+        plans = program.get('card_plans', [program])
+        require(plans, f'empty card plans for {name}')
+        for plan in plans:
+            label = plan.get('label', name)
+            prefix = f'_mlir_cuteafd_{label}_'
+            symbol = plan['entry']
+            require((label == name or label == f"{name}_sm{plan.get('sm_count')}")
+                    and symbol.startswith(prefix + '_mlir_ciface_')
+                    and {symbol, prefix + 'cuda_init', prefix + 'cuda_load_to_device'} <= symbols,
+                    f'missing installed Ling symbols for {label}')
+    require(not missing, f'missing Ling programs {sorted(missing)}')
+
+
+def check_ling_spark(share, contract):
+    manifest = read_json(share / 'PROGRAMS.json')
+    kit = manifest['ling3_spark']
+    require(manifest.get('schema') == 1 and manifest.get('capability') == [12, 1]
+            and manifest.get('sparkinfer_revision') == kit['fork_revision'], 'wrong Ling Spark target')
+    # Authenticate every path and class before opening any bank files.
+    layout = dict(kit, banks=[dict(bank, files=dict.fromkeys(bank['files'])) for bank in kit['banks']])
+    encoded = json.dumps(layout, sort_keys=True, separators=(',', ':')).encode()
+    require(hashlib.sha256(encoded).hexdigest() == contract, 'wrong Ling Spark bank inventory')
+    root = share / 'ling3'
+    for bank in kit['banks']:
+        directory = root / bank['directory']
+        for name, digest in bank['files'].items():
+            path = directory / name
+            require(path.resolve() == path.absolute() and path.is_file()
+                    and hashlib.sha256(path.read_bytes()).hexdigest() == digest,
+                    f'missing or corrupt Ling Spark file {path}')
+        receipt = read_json(directory / 'LING-LINK-RECEIPT/LING-LINKED-CLASS.json')
+        require(receipt.get('identity') == bank['identity'] and receipt.get('native_words') == bank['native_words']
+                and receipt.get('fork_revision') == kit['fork_revision']
+                and receipt.get('source_tree_sha256') == kit['source_tree_sha256'],
+                f'wrong Ling Spark class receipt in {directory}')
+        for library, suffixes in (
+            ('libcuteafd_exl3.so', ('class_info_v1', 'info', 'create', 'core', 'sum', 'destroy')),
+            ('routes/libv41_exl3_routes.so', ('routes_create', 'routes_launch', 'routes_destroy')),
+        ):
+            symbols = library_symbols(directory / library)
+            require(all('cuteafd_exl3_' + suffix in symbols for suffix in suffixes),
+                    f'missing Ling Spark symbols in {directory / library}')
+
+
 def check_inventory(root, role, wanted, symbols=None):
     symbols = native_symbols(root) if symbols is None else symbols
     share = root / 'share'
@@ -465,6 +568,8 @@ def check_inventory(root, role, wanted, symbols=None):
                     # coordinator inventory, never the stdin-only Spark leg.
                     require(scopes_module(Path(__file__).resolve().parents[2]).ernie55_target_manifest_ok(manifest),
                             'PROGRAMS.json lacks the target-only ERNIE programs and dense scope')
+                if entry['family'] == 'ling3':
+                    check_ling_coordinator(manifest, symbols)
                 if entry['family'] == 'lfm3':
                     require(scopes_module(Path(__file__).resolve().parents[2]).lfm3_manifest_ok(manifest),
                             'PROGRAMS.json lacks the fused SM120 LFM3 programs')
@@ -488,6 +593,11 @@ def check_inventory(root, role, wanted, symbols=None):
                     require(any(p.get('op') == 'scored_index_topk'
                                 for p in programs if p.get('family') in context_families),
                             'PROGRAMS.json missing context-split programs')
+            if role == 'expert' and entry['family'] == 'ling3':
+                contract = entry['ling_spark_contract']
+                if contract not in verified:
+                    check_ling_spark(share, contract)
+                    verified.add(contract)
             if role == 'expert' and entry['family'] == 'ergo':
                 manifest = read_json(share / 'PROGRAMS.json')
                 present = {p.get('family') for p in manifest.get('programs', [])}
@@ -614,9 +724,12 @@ def revision_requirements(repo, revision):
     matrices = [path for path in (DEFAULT_MATRIX, V6_MATRIX) if subprocess.run(
         ['git', '-C', str(repo), 'cat-file', '-e', f'{revision}:{path}'], capture_output=True).returncode == 0]
     require(matrices, 'build revision is missing its shipping matrix')
+    ling_inputs = subprocess.check_output([
+        'git', '-C', str(repo), 'ls-tree', '--name-only', revision, '--',
+        LING_EXPORTER, 'third_party/sparkinfer.lock.json'], text=True).splitlines()
     archive = subprocess.check_output(['git', '-C', str(repo), 'archive', revision, '--',
                                        'scripts/lib', 'examples/configs', 'cuteafd.config', *matrices,
-                                       *policy['shared_inputs']])
+                                       *policy['shared_inputs'], *ling_inputs])
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         with tarfile.open(fileobj=io.BytesIO(archive)) as tree:

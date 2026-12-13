@@ -894,3 +894,106 @@ def test_exported_ling3_manifest_contract():
             assert g["round_qk"] is True
             assert g["kda_qk_round"] == "bf16"
             assert g["norm_eps"] == pytest.approx(1e-6)
+
+
+@pytest.fixture()
+def ling_release(monkeypatch, tmp_path):
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    spec = importlib.util.spec_from_file_location("ling_release", ROOT / "scripts/build/release-scope.py")
+    release = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(release)
+    matrix = ROOT / "scripts/bench/release-smoke-ling3.json"
+    return release, matrix
+
+
+def test_ling_release_scope_and_placement(ling_release, tmp_path):
+    release, matrix = ling_release
+    key = "CUTEAFD_RELEASE_LING3_AOT"
+    assert release.derive(ROOT, matrix, "explicit", {})[0][key] == "OFF"
+    assert release.derive(ROOT, matrix, "explicit", {key: "ON"})[0][key] == "ON"
+    assert release.derive(ROOT, matrix, "ling3", {key: "OFF"})[0][key] == "ON"
+    jobs = json.loads((ROOT / "scripts/build/placement-jobs.json").read_text())
+    _, _, args = jobs["all"][0]
+    assert "ling3" in args[args.index("--geometry") + 1].split(",")
+    assert "ling3" not in json.dumps(jobs["v4"])
+    payload = json.loads(matrix.read_text())
+    candidate = tmp_path / "matrix.json"
+    for world in (2, 3, 4, 6, 5):
+        payload["entries"][0]["set"]["SPARK_COUNT"] = str(world)
+        candidate.write_text(json.dumps(payload))
+        if world == 5:
+            with pytest.raises(ValueError, match="Spark TP"):
+                release.requirements(ROOT, candidate, "ling3")
+            continue
+        entry, = release.requirements(ROOT, candidate, "ling3")
+        assert entry["spark_tp"] == world
+        assert entry["programs"] == ["ling3", "native_attention"]
+        assert entry["ling_spark_contract"] == release.ling_spark_contract(ROOT)
+
+
+def test_ling_release_installed_coordinator(ling_release, ling3_env, tmp_path):
+    release, matrix = ling_release
+    exporter, _, _ = ling3_env
+    work = exporter.programs()
+    exporter.append_ling3_native_fp8_projections(work, compile_fp8=lambda: None)
+    symbols, programs = set(), []
+    for family, suffix, *_ in work:
+        name = f"{family}_{suffix}"
+        prefix = f"_mlir_cuteafd_{name}_"
+        entry = prefix + "_mlir_ciface_cutlass"
+        symbols.update((entry, prefix + "cuda_init", prefix + "cuda_load_to_device"))
+        programs.append(dict(family=family, name=name, entry=entry))
+    assert {p["name"] for p in programs} == release.ling_coordinator_names()
+    manifest = tmp_path / "share/PROGRAMS.json"
+    manifest.parent.mkdir()
+    manifest.write_text(json.dumps(dict(schema=1, capability=[12, 0], programs=programs)))
+    wanted = release.requirements(ROOT, matrix, "ling3")
+    release.check_inventory(tmp_path, "coordinator", wanted, symbols)
+    with pytest.raises(ValueError, match="installed Ling symbols"):
+        release.check_inventory(tmp_path, "coordinator", wanted, symbols - {programs[0]["entry"]})
+    manifest.write_text(json.dumps(dict(schema=1, capability=[12, 0], programs=programs[:-1])))
+    with pytest.raises(ValueError, match="missing Ling programs"):
+        release.check_inventory(tmp_path, "coordinator", wanted, symbols)
+
+
+def test_ling_release_installed_spark(ling_release, tmp_path, monkeypatch):
+    from test_ling3_routed_decode_worklist import REV, TREE, _script, sealed_banks
+
+    release, matrix = ling_release
+    wanted = release.requirements(ROOT, matrix, "ling3")
+    spark = _script("scripts/build/package-ling3-spark.py", "_ling_spark_release")
+    worlds = [2, 3, 4, 6]
+    manifest = tmp_path / "share/PROGRAMS.json"
+    banks = spark.spark_banks(worlds)
+    root = sealed_banks(manifest.parent, banks)
+    kit = spark.bank_index(root, banks, REV, TREE)
+    entries = kit["banks"]
+    assert len(entries) == 14
+    union = dict(schema=1, programs=[], capability=[12, 1], sparkinfer_revision=REV, ling3_spark=kit)
+    manifest.write_text(json.dumps(union))
+    assert spark.verify(manifest, worlds) == kit
+    symbols = {"cuteafd_exl3_" + name for name in (
+        "class_info_v1", "info", "create", "core", "sum", "destroy",
+        "routes_create", "routes_launch", "routes_destroy")}
+    monkeypatch.setattr(release, "library_symbols", lambda path: symbols)
+    release.check_inventory(tmp_path, "expert", wanted, set())
+    for world in (2, 3, 4, 6):
+        kit["banks"] = [entry for entry in entries if entry["key"]["world"] != world]
+        manifest.write_text(json.dumps(union))
+        with pytest.raises(ValueError, match="bank inventory"):
+            release.check_inventory(tmp_path, "expert", wanted, set())
+    kit["banks"] = entries
+    first, second = kit["banks"][:2]
+    first["files"], second["files"] = second["files"], first["files"]
+    manifest.write_text(json.dumps(union))
+    with pytest.raises(ValueError, match="missing or corrupt"):
+        release.check_inventory(tmp_path, "expert", wanted, set())
+    first["files"], second["files"] = second["files"], first["files"]
+    manifest.write_text(json.dumps(union))
+    symbols.remove("cuteafd_exl3_class_info_v1")
+    with pytest.raises(ValueError, match="missing Ling Spark symbols"):
+        release.check_inventory(tmp_path, "expert", wanted, set())
+    symbols.add("cuteafd_exl3_class_info_v1")
+    (root / entries[0]["directory"] / "libcuteafd_exl3.so").unlink()
+    with pytest.raises(ValueError, match="missing or corrupt"):
+        release.check_inventory(tmp_path, "expert", wanted, set())

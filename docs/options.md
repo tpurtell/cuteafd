@@ -9,6 +9,12 @@ by `scripts/build/release-scope.py default-matrix`. `CUTEAFD_RELEASE_MATRIX`
 overrides that default; `--scope` selects families or cards for development builds,
 while publication requires `all` and complete image inventories.
 
+For Ling development builds, run
+`CUTEAFD_RELEASE_MATRIX=scripts/bench/release-smoke-ling3.json ./build.sh --scope ling3`.
+This enables `CUTEAFD_RELEASE_LING3_AOT=ON` for one RTX and packages Spark TP2,
+TP3, TP4 and TP6 together. The default shipping matrix leaves it off.
+Ling remains planned pending qualification.
+
 `CUTEAFD_EXPORT_MEMORY` (unset by default; no behavior change when unset outside managed durable jobs) is an
 opt-in coordinator-only hard memory cap for `./build.sh`'s CPU-only AOT export
 container (`--memory` and `--memory-swap` set to canonical integer bytes, no
