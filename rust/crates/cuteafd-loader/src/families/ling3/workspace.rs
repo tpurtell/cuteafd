@@ -182,35 +182,36 @@ pub fn rtx_expert_bytes(cfg: &Ling3Config, rows: u64, width: u64) -> u64 {
     align(rows * cfg.topk as u64 * (2 * 2 * width + 4 * cfg.hidden as u64))
 }
 
-/// SM121 m80 K45 class-bank owner census. The coordinator has no worker DSOs.
+/// SM121 K45 class-bank owner census. The coordinator has no worker DSOs.
 /// The worker independently sizes its authenticated manifests in Exl3Worker::plan_banks
 /// and SparkAdmission checks the retained device and pinned bytes separately.
 pub fn spark_k4_workspace(banks: &crate::plan::experts::LingRankBanks, executions: &cuteafd_core::SparkExecutions)
     -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
     use cuteafd_core::expert_geometry::LingFixed64;
-    const ROWS: u64 = LingFixed64::EXL3_CAPACITY as u64;
+    use super::kit::SPARK_PREFILL_CAPACITY;
+    const DECODE: u64 = LingFixed64::EXL3_CAPACITY as u64;
     const HIDDEN: u64 = 4096;
     const TOPK: u64 = 8;
     const EXPERTS: u64 = 512;
     let width = banks.required().iter().map(|bank| bank.width() as u64).max().context("empty Ling Spark rank")?;
-    let routes = ROWS * TOPK;
-    // Both rotations (FC2 aliases gate), FC1 gate/up, activated and BF16 output.
-    let planes = routes * (2 * HIDDEN + 3 * width) * 2 + ROWS * HIDDEN * 2;
-    // SparkInfer route_pack_capacity buckets m80 to 128 tokens and allows
-    // seven padding slots per expert. Only the route tables use this bucket.
-    const BLOCK: u64 = 8;
-    let slots = ROWS.next_power_of_two() * TOPK + EXPERTS * (BLOCK - 1);
-    let blocks = slots.div_ceil(BLOCK);
-    // Indices, block IDs, expert offsets and counts, plus the route count
-    // (minimum allocation 16). FC1 and FC2 have separate 3 MiB scratch.
-    let routing = (slots + blocks + 2 * EXPERTS + 1) * 4 + 16;
-    let shared = planes + routing + 2 * (3 << 20);
-    // Private zeroed workspace and trellis LUT for every retained bank.
-    let private = banks.required().len() as u64 * (776 + 4096);
-    let inputs = ROWS * (HIDDEN * 2 + TOPK * 8);
     executions.workspace_bytes(|extent| {
-        ensure!(u64::from(extent.compiled) == ROWS, "Ling class banks require the m80 export");
-        Ok::<_, anyhow::Error>(cuteafd_core::OwnerBytes { scratch: shared + private, io: inputs,
+        let rows = u64::from(extent.compiled);
+        let wide = extent.compiled == SPARK_PREFILL_CAPACITY && extent.owner == cuteafd_core::ExecutionOwner::Prefill;
+        ensure!(rows == DECODE || wide, "unsupported Ling Spark owner {extent:?}");
+        // Per-name maxima across the SM121 programs. m2752 aliases rotation_up
+        // to rotation_gate, so only m80 needs a distinct up plane. Both alias FC2.
+        let planes = (rows * TOPK * (HIDDEN + 3 * width) + DECODE * TOPK * HIDDEN + rows * HIDDEN) * 2;
+        // route_pack_capacity buckets only the metadata. The block size and
+        // packed_gemm_scratch_elements cap differ for warp-specialized prefill.
+        let block = if wide { 64 } else { 8 };
+        let slots = rows.next_power_of_two() * TOPK + EXPERTS * (block - 1);
+        let routing = (slots + slots.div_ceil(block) + 2 * EXPERTS + 1) * 4 + 16;
+        let shared = planes + routing + 2 * (if wide { 12 } else { 3 } << 20);
+        // A wide owner retains m80 too. Each program has its own zeroed
+        // counters and LUT. Executions share immutable code, never workspace.
+        let programs = 1 + u64::from(wide);
+        let private = banks.required().len() as u64 * programs * (776 + 4096);
+        Ok::<_, anyhow::Error>(cuteafd_core::OwnerBytes { scratch: shared + private, io: rows * (HIDDEN * 2 + TOPK * 8),
             pinned_staging: u64::from(extent.staging_rows) * TOPK * 8 })
     })?.context("Ling Spark execution workspace overflow")
 }
@@ -266,6 +267,18 @@ mod tests {
                     let owner = spark_k4_workspace(banks, &executions)?;
                     assert_eq!(owner.device_bytes, device_bytes);
                     assert_eq!(owner.pinned_bytes, (16 + waves * 64) * 8 * 8);
+                    if world == 4 {
+                        // TP4 exports from #755 job 15308, both classes at widths 256/384.
+                        let mut wide = executions.clone();
+                        wide.prefill.capacity = 2752;
+                        wide.prefill.unit_rows = 2752;
+                        wide.prefill.compiled_capacity = 2752;
+                        let owner = spark_k4_workspace(banks, &wide)?;
+                        assert_eq!(owner.device_bytes, 19_611_956 + 307_060_788);
+                        assert_eq!(owner.pinned_bytes, (16 + waves * 2752) * 8 * 8);
+                        wide.decode[0].compiled_capacity = 2752;
+                        assert!(spark_k4_workspace(banks, &wide).is_err());
+                    }
                 }
             }
         }
