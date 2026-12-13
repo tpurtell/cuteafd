@@ -14,9 +14,17 @@ pub fn write_role_kit(manifest: &Path, role: LingRoutedRole, keys: &BTreeSet<Lin
     let ling = manifest.parent().expect("manifest directory").join(KIT_DIRECTORY);
     let (fork, tree) = pinned_fork().unwrap();
     let banks = keys.iter().map(|&key| bank_entry(key, &install_bank(&ling, key, &fork, &tree, content))).collect();
+    write_document(manifest, role, kit_document(role, &fork, &tree, banks));
+}
+
+pub(super) fn write_document(manifest: &Path, role: LingRoutedRole, kit: Value) {
     let path = LingKit::path(manifest, role).unwrap();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, bytes(&kit_document(role, &fork, &tree, banks))).unwrap();
+    let document = match role {
+        LingRoutedRole::Spark => json!({"schema": 1, "programs": [], "ling3_spark": kit}),
+        LingRoutedRole::Rtx => kit,
+    };
+    fs::write(path, bytes(&document)).unwrap();
 }
 
 pub(super) fn bytes(value: &Value) -> Vec<u8> {

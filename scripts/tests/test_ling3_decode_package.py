@@ -244,13 +244,13 @@ def _script(path, name):
 def test_spark_kit_builds_every_bank_its_world_can_hold():
     """A slot's kit covers each whole-block width of the world in both classes, and only the
     Spark EXL3 format; the widths are LayerShard's floor and ceiling of ten 128-row blocks."""
-    kit = _script("scripts/build/package-ling3-decode-kit.py", "_ling3_decode_kit")
-    for world, widths in {1: [1280], 2: [640], 4: [256, 384], 5: [256], 6: [128, 256], 8: [128, 256]}.items():
-        banks = kit.spark_banks(world)
+    kit = _script("scripts/build/package-ling3-spark.py", "_ling3_decode_kit")
+    for world, widths in {1: [1280], 2: [640], 3: [384, 512], 4: [256, 384], 5: [256], 6: [128, 256], 8: [128, 256]}.items():
+        banks = kit.spark_banks([world])
         assert [(b.width, b.activation_class) for b in banks] == [(w, c) for w in widths for c in ling.CLASSES]
         assert all((b.format, b.role, b.world) == ("exl3-k45-mul1", "spark", world) for b in banks)
-    with pytest.raises(SystemExit):
-        kit.spark_banks(9)
+    with pytest.raises(ValueError):
+        kit.spark_banks([2, 9])
 
 
 def test_wip_build_scope_carries_the_spark_world_and_every_stage_keeps_the_kit():
@@ -258,26 +258,27 @@ def test_wip_build_scope_carries_the_spark_world_and_every_stage_keeps_the_kit()
     import wip_aot_scopes
     card = dict(family="ling3", name="", config=None)
     scopes = lambda sparks: wip_aot_scopes.family_scopes([card], lambda _: dict(SPARK_COUNT=str(sparks), RTX_GPUS="1"))
-    assert scopes(4)["CUTEAFD_WIP_LING3_SPARK_WORLD"] == "4"
-    assert "CUTEAFD_WIP_LING3_SPARK_WORLD" not in scopes(0)
+    assert scopes(4)["CUTEAFD_WIP_LING3_SPARK_WORLDS"] == "4"
+    assert "CUTEAFD_WIP_LING3_SPARK_WORLDS" not in scopes(0)
     assert scopes(4)["CUTEAFD_WIP_LING3_AOT"] == scopes(0)["CUTEAFD_WIP_LING3_AOT"] == "ON"
-    # One slot holds one kit: cards of two Spark counts are refused in either order.
     worlds = lambda *counts: wip_aot_scopes.family_scopes(
         [dict(card, resolved_values=dict(SPARK_COUNT=str(count), RTX_GPUS="1")) for count in counts], None)
-    for counts in ((2, 4), (4, 2), (0, 4, 2)):
-        with pytest.raises(ValueError, match="one Spark count"):
-            worlds(*counts)
+    for counts in ((2, 3, 4, 6), (6, 4, 3, 2), (0, 4, 2, 3, 4, 6)):
+        assert worlds(*counts)["CUTEAFD_WIP_LING3_SPARK_WORLDS"] == "2,3,4,6"
+    with pytest.raises(ValueError, match="invalid Ling Spark TP"):
+        worlds(2, 9)
     for counts in ((4, 4), (0, 4), (4, 0)):
-        assert worlds(*counts)["CUTEAFD_WIP_LING3_SPARK_WORLD"] == "4"
+        assert worlds(*counts)["CUTEAFD_WIP_LING3_SPARK_WORLDS"] == "4"
     build = (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
-    assert '[[ "$role" == expert ]] || ling3_spark_world=""' in build
+    assert '[[ "$role" == expert ]] || ling3_spark_worlds=""' in build
     assert "native_items+=(ling3)" in build and "find ling3 -type f" in build
-    assert "file ling3/spark/kit.json" in (ROOT / "scripts/build/wip-native-store.sh").read_text()
+    assert build.index("package-ling3-spark.py") < build.index("package-qwen4moe-program-kit.py")
+    assert "dir ling3" in (ROOT / "scripts/build/wip-native-store.sh").read_text()
     assert 'cp -a "$build_output/ling3" "$incoming/workspace/.cuteafd-wip/ling3"' in (
         ROOT / "scripts/build/finalize-wip-slot.sh").read_text()
     wip = (ROOT / "wip.sh").read_text()
-    assert "-e 'CUTEAFD_WIP_LING3_SPARK_WORLD=$CUTEAFD_WIP_LING3_SPARK_WORLD'" in wip
-    assert "printf 'CUTEAFD_WIP_LING3_SPARK_WORLD=%s" in wip
+    assert "-e 'CUTEAFD_WIP_LING3_SPARK_WORLDS=$CUTEAFD_WIP_LING3_SPARK_WORLDS'" in wip
+    assert "printf 'CUTEAFD_WIP_LING3_SPARK_WORLDS=%s" in wip
 
 
 def test_the_launch_family_table_names_ling():

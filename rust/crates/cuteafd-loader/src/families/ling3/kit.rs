@@ -1,10 +1,6 @@
-//! Ling routed-expert role kit: the sealed manifest of every class bank one
-//! role (RTX or Spark) may load, installed beside `PROGRAMS.json` as
-//! `ling3/<role>/kit.json` with banks under `ling3/<bank directory>`.
-//!
-//! One file per role: RTX (SM120, x86_64) and Spark (SM121, aarch64) banks are
-//! linked and published on different hosts, so each role's kit is emitted
-//! atomically without rewriting the other's, and a host needs only its own.
+//! Ling routed-expert class banks under `ling3/<bank directory>`.
+//! The Spark union indexes every packaged world in `PROGRAMS.json`'s
+//! `ling3_spark` field. The RTX kit lives in `ling3/rtx/kit.json`.
 //!
 //! Banks are keyed by (fork revision, source tree, role, [`LingBankKey`]) and
 //! never by rank: a rank's [`LingRankBanks`] selects the keys it needs. Each
@@ -278,13 +274,14 @@ pub struct LingKit {
 }
 
 impl LingKit {
-    /// `ling3/<role>/kit.json` beside `manifest` (a `PROGRAMS.json` path).
+    /// Spark banks are indexed directly by the union.
     pub fn path(manifest: &Path, role: LingRoutedRole) -> Result<PathBuf> {
+        if role == LingRoutedRole::Spark { return Ok(manifest.to_path_buf()); }
         Ok(manifest.parent().context("Ling kit manifest has no parent directory")?
             .join(KIT_DIRECTORY).join(role.tag()).join("kit.json"))
     }
 
-    /// Open and authenticate the role kit beside `manifest` for one rank.
+    /// Open and authenticate the role kit for one rank.
     /// Every listed bank is validated against its key; every bank `banks`
     /// requires must be listed, and its directory must hold exactly the
     /// listed files with the listed digests and a consistent linked receipt.
@@ -292,7 +289,11 @@ impl LingKit {
         let (fork, tree) = pinned_fork()?;
         let path = Self::path(manifest, role)?;
         let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-        let value: Value = serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
+        let mut value: Value = serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
+        if role == LingRoutedRole::Spark {
+            ensure!(value["schema"] == 1 && value["programs"].is_array(), "invalid Spark PROGRAMS.json");
+            value = value.get_mut("ling3_spark").context("missing Ling Spark union banks")?.take();
+        }
         let document: KitDocument = serde_json::from_value(value.clone())
             .with_context(|| format!("{}: Ling kit schema", path.display()))?;
         ensure!(document.schema == KIT_SCHEMA, "Ling kit schema {:?}, expected {KIT_SCHEMA}", document.schema);
@@ -300,7 +301,7 @@ impl LingKit {
         ensure!(document.fork_revision == fork && document.source_tree_sha256 == tree,
             "Ling kit fork {} tree {} differs from pinned SparkInfer {fork} tree {tree}",
             document.fork_revision, document.source_tree_sha256);
-        let root = path.parent().and_then(Path::parent).context("Ling kit root")?.to_path_buf();
+        let root = manifest.parent().context("Ling kit root")?.join(KIT_DIRECTORY);
         let mut listed = BTreeMap::new();
         let mut previous: Option<String> = None;
         for bank in document.banks {
@@ -345,7 +346,7 @@ impl LingKit {
 
     pub fn role(&self) -> LingRoutedRole { self.role }
 
-    /// Python-parity canonical SHA-256 of `kit.json`, for binding to trusted provenance.
+    /// Python-parity canonical SHA-256 of the role document, for binding to trusted provenance.
     pub fn digest(&self) -> &str { &self.digest }
 
     pub fn fork_revision(&self) -> &str { &self.fork_revision }
