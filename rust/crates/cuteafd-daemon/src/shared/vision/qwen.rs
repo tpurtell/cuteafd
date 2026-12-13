@@ -1,19 +1,32 @@
 //! Qwen's header-only, biased LayerNorm/GELU tower plan.
 use super::*;
+use cuteafd_loader::placement::families::qwen4::encoder;
 
 impl TowerSpec {
+    #[cfg(test)]
     pub fn qwen(snapshot: &Path, max_tokens: usize) -> Result<Self> {
         let cfg: serde_json::Value = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
+        Self::qwen_from_config(snapshot, &cfg, max_tokens)
+    }
+
+    pub(crate) fn qwen_from_config(snapshot: &Path, cfg: &serde_json::Value, max_tokens: usize) -> Result<Self> {
         let v = &cfg["vision_config"];
         let output_width = match cfg["model_type"].as_str() {
-            Some("qwen4_exp") => 2560,
-            Some("qwen4_moe") => 2048,
+            Some("qwen4_exp") => encoder::QWEN4_FLASH_NEXT_VISION_OUTPUT_WIDTH,
+            Some("qwen4_moe") => encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH,
             other => return Err(VisionError::Unsupported(format!("Qwen tower model_type {other:?}"))),
         };
+        // The processor emits RGB and the native patch projection consumes
+        // [3, 2, 16, 16]. Omitted channel counts use the checkpoint default.
+        if let Some(channels) = v.get("in_channels") {
+            if channels.as_u64() != Some(3) {
+                return Err(VisionError::Unsupported(format!("vision_config.in_channels={channels}; need 3")));
+            }
+        }
         for (name, want) in [
             ("depth", 27), ("hidden_size", 1152), ("intermediate_size", 4304),
             ("num_heads", 16), ("num_position_embeddings", 2304),
-            ("out_hidden_size", output_width), ("patch_size", 16),
+            ("out_hidden_size", output_width as u64), ("patch_size", 16),
             ("temporal_patch_size", 2), ("spatial_merge_size", 2),
         ] {
             if v[name].as_u64() != Some(want) {
@@ -22,7 +35,7 @@ impl TowerSpec {
                 )));
             }
         }
-        if cfg["text_config"]["hidden_size"].as_u64() != Some(output_width)
+        if cfg["text_config"]["hidden_size"].as_u64() != Some(output_width as u64)
             || cfg["text_config"]["hc_count"] != 4
             || v["hidden_act"] != "gelu_pytorch_tanh"
             || !v["deepstack_visual_indexes"].as_array().is_some_and(Vec::is_empty)
@@ -86,8 +99,8 @@ impl TowerSpec {
         native.merger_norm_bias = put("merger.norm.bias", &[1152], true)?;
         native.merger_fc1 = put("merger.linear_fc1.weight", &[4608, 4608], false)?;
         native.merger_fc1_bias = put("merger.linear_fc1.bias", &[4608], true)?;
-        native.merger_fc2 = put("merger.linear_fc2.weight", &[output_width as usize, 4608], false)?;
-        native.merger_fc2_bias = put("merger.linear_fc2.bias", &[output_width as usize], true)?;
+        native.merger_fc2 = put("merger.linear_fc2.weight", &[output_width, 4608], false)?;
+        native.merger_fc2_bias = put("merger.linear_fc2.bias", &[output_width], true)?;
         drop(put);
         if reads.len() != tensors.len() {
             let known: BTreeSet<_> = reads.iter().map(|r| r.metadata.name.as_str()).collect();
@@ -185,6 +198,21 @@ mod tests {
         std::fs::write(&p, serde_json::to_vec(&cfg).unwrap()).unwrap();
         assert!(TowerSpec::qwen(dir.path(), 1024).unwrap_err().to_string().contains("intermediate_size"));
     }
+    #[test]
+    fn qwen_rejects_non_rgb_config_before_reading_tower_shards() {
+        for (kind, width) in [("qwen4_exp", 2560), ("qwen4_moe", 2048)] {
+            let dir = snapshot(kind, width);
+            let path = dir.path().join("config.json");
+            let mut cfg: serde_json::Value = cuteafd_loader::read_json_file(&path).unwrap();
+            for channels in [serde_json::json!(1), serde_json::json!(4), serde_json::json!("3"), serde_json::Value::Null] {
+                cfg["vision_config"]["in_channels"] = channels;
+                std::fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+                let error = TowerSpec::from_snapshot(dir.path(), 1024).unwrap_err();
+                assert!(error.to_string().contains("vision_config.in_channels"), "{error}");
+            }
+        }
+    }
+
     #[test]
     fn qwen_moe_tower_requires_its_text_and_merger_width() {
         let dir = snapshot("qwen4_moe", 2048);

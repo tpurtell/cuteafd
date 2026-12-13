@@ -10,7 +10,7 @@ use crate::shared::qwen::Encoder;
 
 fn vision_config(mode: MediaMode, snapshot: &std::path::Path) -> Result<Option<serde_json::Value>> {
     if mode == MediaMode::Off { return Ok(None); }
-    let config: serde_json::Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
+    let config: serde_json::Value = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
     Ok(config.get("vision_config").is_some().then_some(config))
 }
 
@@ -111,7 +111,7 @@ fn validated_tower_spec(
     };
     let max_tokens = cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS;
     // Header-only on the coordinator: remote tower payload stays on its Spark.
-    let spec = crate::shared::vision::TowerSpec::qwen(snapshot, max_tokens)?;
+    let spec = crate::shared::vision::TowerSpec::qwen_from_config(snapshot, &config, max_tokens)?;
     let width = config["text_config"]["hidden_size"]
         .as_u64()
         .context("Qwen hidden_size")? as usize;
@@ -130,6 +130,20 @@ fn validated_tower_spec(
         arch,
     );
     Ok(Some((spec, width)))
+}
+
+/// Reconcile the header-derived packed arena and native workspace with
+/// the planner before accepting a local or remote encoder placement.
+fn tower_bytes(spec: &cuteafd_ffi::vision::VisionSpec, ledger: cuteafd_ffi::vision::VisionLedger) -> Result<(u64, u64)> {
+    use cuteafd_loader::placement::families::qwen4::encoder;
+    let width = spec.output_width as usize;
+    let weights = encoder::qwen_vision_weight_bytes(width);
+    let scratch = encoder::qwen_vision_scratch_bytes(u64::from(spec.max_tokens), width);
+    let actual = ledger.scratch.checked_add(ledger.blas_workspace).context("Qwen vision ledger scratch overflow")?;
+    anyhow::ensure!(spec.weight_bytes == weights && ledger.weights == weights && actual == scratch,
+        "Qwen vision header {} weights and native ledger ({} weights / {actual} scratch) differ from planner ({weights} / {scratch})",
+        spec.weight_bytes, ledger.weights);
+    Ok((ledger.weights, actual))
 }
 
 pub(super) struct ReadyVision {
@@ -166,11 +180,10 @@ impl ReadyVision {
                 .context("Qwen vision device is outside the target topology")?;
             (EncoderKind::Rtx { gpu: rank }, vec![])
         };
-        let scratch = ledger.scratch.checked_add(ledger.blas_workspace)
-            .context("Qwen vision ledger scratch overflow")?;
+        let (weights, scratch) = tower_bytes(&spec.native, ledger)?;
         Ok(Some(EncoderPlacement {
             kind,
-            weights: ledger.weights,
+            weights,
             scratch,
             replicas,
             reason: "launcher-resolved bundled encoder".into(),
@@ -230,11 +243,10 @@ impl ReadyVision {
             "Qwen tower capacity is {max_tokens} tokens per image");
         warn_cache_capacity(cache_bytes, preparer.config().max_image_tokens, width)?;
         let ledger = cuteafd_ffi::vision::NativeVision::required(&args.native_lib, &spec.native)?;
-        anyhow::ensure!(
-            ledger.weights == admitted.weights && ledger.total_bytes() == admitted.admitted_bytes(),
-            "Qwen vision allocation ({} weights / {} total) differs from admitted physical owners ({} / {})",
-            ledger.weights, ledger.total_bytes(), admitted.weights, admitted.admitted_bytes(),
-        );
+        let (weights, scratch) = tower_bytes(&spec.native, ledger)?;
+        anyhow::ensure!((weights, scratch) == (admitted.weights, admitted.scratch),
+            "Qwen vision allocation ({weights} weights / {scratch} scratch) differs from admitted physical owners ({} / {})",
+            admitted.weights, admitted.scratch);
         library.cuda_set_device(gpu)?;
         let admitted_bytes = admitted.admitted_bytes();
         let loaded = crate::shared::vision::EncoderService::start_coordinator(
@@ -924,6 +936,31 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("expected 2560"), "unexpected error: {msg}");
     }
+    #[test]
+    #[ignore = "CPU only, requires both Qwen FP8 snapshots and a vision-enabled native library"]
+    fn installed_qwen_towers_match_planner_and_native_ledger() -> Result<()> {
+        use cuteafd_loader::families::qwen4::config::Qwen4Architecture::{FlashNext, Moe};
+        let library = std::path::PathBuf::from(std::env::var("CUTEAFD_NATIVE_LIB")?);
+        for (arch, key) in [(FlashNext, "CUTEAFD_QWEN4_FLASH_TEST_SNAPSHOT"), (Moe, "CUTEAFD_QWEN4_MOE_FP8_SNAPSHOT")] {
+            let root = std::path::PathBuf::from(std::env::var(key)?);
+            let (spec, width) = validated_tower_spec(&root, arch, MediaMode::Auto)?.context("missing Qwen tower")?;
+            let ledger = cuteafd_ffi::vision::NativeVision::required(&library, &spec.native)?;
+            let (weights, scratch) = tower_bytes(&spec.native, ledger)?;
+            println!("{arch:?} width={width} depth={} weights={weights} scratch={scratch}", spec.native.depth);
+            assert_eq!(ledger.device_allocations, 0);
+            assert_eq!(spec.native.depth, 27);
+            let mut short = ledger;
+            short.scratch -= 1;
+            assert!(tower_bytes(&spec.native, short).is_err());
+            let mut shifted = ledger;
+            shifted.weights += 1;
+            shifted.scratch -= 1;
+            assert_eq!(shifted.total_bytes(), ledger.total_bytes());
+            assert!(tower_bytes(&spec.native, shifted).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn official_qwen_prompt_rebuilds_rotary_metadata_from_native_ids_not_keys() {
         let config = serde_json::json!({"vision_config": {"spatial_merge_size": 2},
