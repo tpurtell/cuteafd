@@ -43,9 +43,9 @@ fn ling_exl3_bank_worker_real_layers_match_oracle_and_are_batch_invariant() -> R
             ExpertLayer::BackboneExl3Tp { layer, rank, world }, usize::MAX)).collect::<Result<Vec<_>>>()?);
         let modules = Exl3Worker::warm_banks(&library, banks, &store)?;
         let budget = library.cuda_allocatable_memory_info()?.0;
-        let prefill = Exl3Worker::with_banks(&library, weights.clone(), banks, &store, STRIPE, budget, &modules)?;
+        let prefill = Exl3Worker::with_banks(&library, weights.clone(), banks, &store, STRIPE, STRIPE as u32, budget, &modules)?;
         let budget = library.cuda_allocatable_memory_info()?.0;
-        let mut worker = Exl3Worker::with_banks(&library, weights, banks, &store, STRIPE, budget, &modules)?;
+        let mut worker = Exl3Worker::with_banks(&library, weights, banks, &store, STRIPE, STRIPE as u32, budget, &modules)?;
         assert!(modules.iter().all(|m| Rc::strong_count(&m[&80]) == 3));
         drop(prefill);
         assert!(modules.iter().all(|m| Rc::strong_count(&m[&80]) == 2));

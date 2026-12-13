@@ -15,6 +15,22 @@ This enables `CUTEAFD_RELEASE_LING3_AOT=ON` for one RTX and packages Spark TP2,
 TP3, TP4 and TP6 together. The default shipping matrix leaves it off.
 Ling remains planned pending qualification.
 
+With Spark experts, Ling prefills in units of up to 2,752 rows, three in flight.
+Units of 80 rows or fewer run the 80-row decode program. Planned for the EXL3 K4
+checkpoint at `CONCURRENCY=16` with fp8 MLA KV, text only, every expert layer on
+the Sparks (planner figures, not measured):
+
+| Layout | Prefill unit | KV pool | Fullest Spark |
+| --- | --- | --- | --- |
+| 1 RTX + 3 Sparks | 2,752 rows (default) | 12.13M tokens | 89.2 GiB |
+| 1 RTX + 3 Sparks | 64 rows | 12.46M tokens | 88.7 GiB |
+| 1 RTX + 4 Sparks | 2,752 rows (default) | 12.12M tokens | 67.6 GiB |
+| 1 RTX + 4 Sparks | 64 rows | 12.46M tokens | 67.1 GiB |
+
+`--prefill-rows 64` gives back that KV and about 0.5 GiB per Spark, at the cost
+of much slower prefill on long prompts. One RTX + 2 Sparks does not fit until
+expert layers can run on the RTX: each Spark would need 131.4 GiB.
+
 `CUTEAFD_EXPORT_MEMORY` (unset by default; no behavior change when unset outside managed durable jobs) is an
 opt-in coordinator-only hard memory cap for `./build.sh`'s CPU-only AOT export
 container (`--memory` and `--memory-swap` set to canonical integer bytes, no

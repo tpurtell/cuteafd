@@ -158,7 +158,7 @@ fn place(cfg: &Ling3Config, input: &PlanInput, settings: &recipe::Settings, spar
     Ok((solved, placed))
 }
 
-/// What every Spark rank is asked to run and hold: BF16 endpoints on the one m80 export, all routed layers.
+/// What every Spark rank is asked to run and hold: BF16 endpoints on the class banks, all routed layers.
 fn spark_request(cfg: &Ling3Config, geometry: cuteafd_core::ExpertGeometry, resolved: &Resolved, sparks: usize,
     max_frame_bytes: usize) -> Result<(ModelAdmission, SparkWorkingSet)> {
     let endpoint = SparkEndpoint { ring_depth: None, capacity: u32::try_from(resolved.prefill.unit_rows)?,
@@ -366,7 +366,7 @@ mod tests {
         let request = settings(&args, &resolved, PrefixOwners { marks: 2, host: None });
         assert_eq!(request.onboard, p::Pin::Exact(0));
         assert!(!request.mtp && !request.vision && request.graphs);
-        assert_eq!((request.prefill.rows, request.prefill.waves, request.decode_rows), (64, 3, 64));
+        assert_eq!((request.prefill.rows, request.prefill.waves, request.decode_rows), (2752, 3, 64));
         assert_eq!(request.context.pin, p::Pin::Auto, "an unset context follows the pool");
         let (args, resolved) = launch(&["--max-context-tokens", "8192"], 4)?;
         let request = settings(&args, &resolved, PrefixOwners { marks: 2, host: None });
@@ -375,11 +375,14 @@ mod tests {
     }
 
     #[test]
-    fn spark_executions_run_decode_and_prefill_on_the_one_m80_export() -> Result<()> {
-        let executions = plan::spark_executions(64, 64, 3)?;
-        assert!(executions.decode.iter().all(|lane| (lane.capacity, lane.compiled_capacity) == (64, 80)));
-        assert_eq!((executions.prefill.capacity, executions.prefill.compiled_capacity), (64, 80));
-        assert!(plan::spark_executions(128, 64, 3).is_err(), "no wider decode export exists");
+    fn spark_executions_decode_on_m80_and_prefill_on_the_covering_export() -> Result<()> {
+        for (unit, compiled) in [(64, 80), (128, 2752), (2752, 2752)] {
+            let executions = plan::spark_executions(64, unit, 3)?;
+            assert!(executions.decode.iter().all(|lane| (lane.capacity, lane.compiled_capacity) == (64, 80)));
+            assert_eq!((executions.prefill.capacity as u64, executions.prefill.compiled_capacity), (unit, compiled));
+        }
+        assert!(plan::spark_executions(64, 2816, 3).is_err());
+        assert!(plan::spark_executions(128, 2752, 3).is_err(), "no wider decode export exists");
         Ok(())
     }
 
@@ -389,24 +392,29 @@ mod tests {
         use cuteafd_transport::worker_selection::InstalledExpertGrouping;
         let owners = &selection.model().context("typed admission")?.executions;
         let prefill = owners.owners().last().context("prefill owner")?;
-        assert_eq!((prefill.capacity, prefill.compiled), (64, 80), "the handshake reports the prefill owner");
-        let compiled = prefill.compiled as usize;
-        let banks = crate::shared::experts::exl3::worker::Exl3Banks::new(compiled, 4, &[vec![0, 2], vec![1], vec![3]])?;
-        let report = |rank, rows| banks.installed_grouping(selection.clone(), rank, rows, &[64; 3]);
-        let reports = (0..ranks).map(|rank| report(rank, prefill.capacity as usize)).collect::<Result<Vec<_>>>()?;
+        // The handshake reports the prefill owner: m80 groups routes by 8, the wide program by 64.
+        let (live, compiled) = (prefill.capacity as usize, prefill.compiled as usize);
+        let capacities = [80, 2752].into_iter().filter(|&rows| rows <= compiled).collect::<Vec<_>>();
+        let groups = [8, 8, 8, 64, 64, 64][..3 * capacities.len()].to_vec();
+        let banks = crate::shared::experts::exl3::worker::Exl3Banks::new(capacities, 4, &[vec![0, 2], vec![1], vec![3]])?;
+        let report = |rank, rows| banks.installed_grouping(selection.clone(), rank, rows, &groups);
+        let reports = (0..ranks).map(|rank| report(rank, live)).collect::<Result<Vec<_>>>()?;
         let wire: Vec<InstalledExpertGrouping> = serde_json::from_slice(&serde_json::to_vec(&reports)?)?;
         assert_eq!(wire, reports);
         InstalledExpertGrouping::validate_ranks(&wire)?;
         for (rank, installed) in wire.iter().enumerate() {
-            for &layer in layers { installed.validate_for(selection.identity(), rank, 64, layer..layer + 1)?; }
-            assert!(installed.validate_for(selection.identity(), rank, 65, layers[0]..layers[0] + 1).is_err());
-            for rows in [0, 1, 16, 17, 64] { assert_eq!(installed.group_rows(rows)?, 64, "{rows}"); }
-            assert!(installed.group_rows(65).is_err(), "rows above the admission");
+            for &layer in layers { installed.validate_for(selection.identity(), rank, live, layer..layer + 1)?; }
+            assert!(installed.validate_for(selection.identity(), rank, live + 1, layers[0]..layers[0] + 1).is_err());
+            for rows in [1, 16, 64] { assert_eq!(installed.group_rows(rows)?, 8, "{rows}"); }
+            assert_eq!(installed.group_rows(live)?, if live > 80 { 64 } else { 8 });
+            assert!(installed.group_rows(live + 1).is_err(), "rows above the admission");
         }
-        // The export's own 80 rows are not the live capacity this launch admitted.
-        assert!(report(0, compiled).is_err());
-        assert!(banks.installed_grouping(selection.clone(), 0, 64, &[64, 16, 64]).is_err(), "banks group alike");
-        assert!(banks.installed_grouping(selection.clone(), 0, 64, &[]).is_err());
+        // Only the live capacity this launch admitted is reported.
+        assert!(report(0, live - 1).is_err());
+        let mut mixed = groups.clone();
+        mixed[1] = 16;
+        assert!(banks.installed_grouping(selection.clone(), 0, live, &mixed).is_err(), "banks group alike");
+        assert!(banks.installed_grouping(selection.clone(), 0, live, &[]).is_err());
         Ok(())
     }
 
@@ -414,14 +422,19 @@ mod tests {
     fn class_bank_workers_answer_the_launch_selection() -> Result<()> {
         use cuteafd_transport::worker_selection::{WorkerIdentity, WorkerSelection};
         let cfg = super::super::options::tests::config();
-        let (_, resolved) = launch(&[], 4)?;
         let geometry = cuteafd_core::ExpertGeometry::ling3("once0-v1").map_err(anyhow::Error::msg)?;
-        let (model, _) = spark_request(&cfg, geometry, &resolved, 4, TcpTransportConfig::default().max_frame_bytes)?;
         let identity: WorkerIdentity = serde_json::from_value(serde_json::json!({ "checkpoint": "0".repeat(64),
             "geometry": [geometry.hidden, geometry.experts, geometry.topk, geometry.intermediate, geometry.layers],
             "world": 4 }))?;
         let layers = cfg.routed_layers();
-        handshake(&WorkerSelection::new(identity, &layers)?.with_model(model)?, 4, &layers)
+        // The rings follow the unit: 16 slots of one request or reply.
+        for (flags, rings) in [(&["--prefill-rows", "64"][..], 134_217_728), (&[], 363_823_104)] {
+            let (_, resolved) = launch(flags, 4)?;
+            let (model, _) = spark_request(&cfg, geometry, &resolved, 4, TcpTransportConfig::default().max_frame_bytes)?;
+            assert_eq!(model.ring_bytes(geometry)?, rings, "{flags:?}");
+            handshake(&WorkerSelection::new(identity.clone(), &layers)?.with_model(model)?, 4, &layers)?;
+        }
+        Ok(())
     }
 
     /// The whole CPU side of a first launch over the installed K4 package: catalog geometry,

@@ -473,7 +473,7 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
         peers: (0..4).map(|rank| format!("worker-{rank}:19441")).collect(), ..Default::default() };
     let spec = serde_json::to_value(crate::plan::deployment::DeploymentSpec::from_report(&served, &deployment).unwrap()).unwrap();
     assert_eq!(spec["spark_expert_world"], 4);
-    assert_eq!((&spec["prefill_unit_rows"], &spec["prefill_waves"]), (&json!(64), &json!(3)));
+    assert_eq!((&spec["prefill_unit_rows"], &spec["prefill_waves"]), (&json!(2752), &json!(3)));
     assert_eq!(spec["artifact_requirements"]["spark_packages"], json!({}));
     assert_eq!(spec["spark_roles"][0]["layers"].as_array().unwrap().len(), 68);
     assert_eq!((&spec["executable"], &spec["wip_launchable"]), (&json!(false), &json!(true)), "Planned: WIP launches only");

@@ -53,7 +53,7 @@ pub(crate) struct Args {
     pub max_context: Option<usize>,
     #[arg(long, value_enum, default_value_t = RopeScaling::None)]
     pub rope_scaling: RopeScaling,
-    /// Prefill unit rows: 64 with Spark experts (their fixed m80 export), else at most 4096;
+    /// Prefill unit rows: at most 2752 with Spark experts (their widest program), else 4096;
     /// unset follows the shared wave policy.
     #[arg(long)]
     pub prefill_rows: Option<usize>,
@@ -302,13 +302,13 @@ pub(super) mod tests {
 
     #[test]
     fn prefill_shape_follows_the_shared_policy_with_three_waves_at_most() {
-        // Spark sends run the fixed m80 class banks: one 64-row page a unit.
         let r = resolve(&args(&[]), &config(), 6).unwrap();
-        assert_eq!((r.prefill.waves, r.prefill.unit_rows, r.prefill.span_rows), (3, 64, 192));
+        assert_eq!((r.prefill.waves, r.prefill.unit_rows, r.prefill.span_rows), (3, 2752, 8256));
         let pinned = resolve(&args(&["--prefill-rows", "64", "--prefill-waves", "2"]), &config(), 6).unwrap();
         assert_eq!((pinned.prefill.waves, pinned.prefill.unit_rows, pinned.prefill.span_rows), (2, 64, 128));
-        for rows in ["128", "1024", "1000"] {
-            assert!(matches!(resolve(&args(&["--prefill-rows", rows]), &config(), 6), Err(OptionError::Prefill(_))), "{rows}");
+        for rows in ["2816", "4096", "1000"] {
+            assert!(matches!(resolve(&args(&["--prefill-rows", rows, "--prefill-waves", "1"]), &config(), 6),
+                Err(OptionError::Prefill(_))), "{rows}");
         }
         let local = resolved(&["--prefill-rows", "1024", "--prefill-waves", "2"]).unwrap();
         assert_eq!((local.prefill.waves, local.prefill.unit_rows), (2, 1024));

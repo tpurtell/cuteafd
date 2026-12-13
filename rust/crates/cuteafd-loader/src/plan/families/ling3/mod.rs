@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use anyhow::{ensure, Result};
 use cuteafd_core::FfnActivation;
 
-use crate::families::ling3::{cache, weights, Ling3Attention, Ling3Config};
+use crate::families::ling3::{cache, kit::SPARK_PREFILL_CAPACITY, weights, Ling3Attention, Ling3Config};
 use crate::formats::exl3_storage::Exl3Codebook;
 use crate::plan::{checkpoint::Checkpoint, family::*, format::{self, QuantOperand}, spec::*};
 use crate::serving_capacity::prefill_waves::PrefillLimits;
@@ -330,20 +330,23 @@ fn spec(cfg: &Ling3Config, mtp: bool, vision: bool, checkpoint: &Checkpoint) -> 
 /// Prefill units the Ling executor keeps in flight (the shared depth; four is refused).
 pub const MAX_PREFILL_WAVES: u64 = 3;
 
-/// The executor's prefill capacities with `spark_ranks` expert ranks. The Spark class banks are the
-/// fixed m80 decode export with no prefill ladder, so every unit sent to a Spark is one 64-row page;
-/// without Sparks the family's shared limits apply.
+/// The executor's prefill capacities with `spark_ranks` expert ranks: the Spark class banks' one wide
+/// program bounds the unit (its time follows the live rows, so no narrower one exists, #755); without
+/// Sparks the family's shared limits apply.
 pub fn prefill_limits(spark_ranks: usize) -> PrefillLimits {
     let shared = PrefillLimits { max_waves: MAX_PREFILL_WAVES, ..Family::prefill_limits(&LING3) };
     if spark_ranks == 0 { return shared; }
-    PrefillLimits { max_unit_rows: cache::PAGE_ROWS, capacities: &[cache::PAGE_ROWS as u32], ..shared }
+    PrefillLimits { max_unit_rows: SPARK_PREFILL_CAPACITY.into(), capacities: &[SPARK_PREFILL_CAPACITY], ..shared }
 }
 
-/// The Spark workers' typed executions: decode and every prefill unit run the one m80 export.
+/// The Spark workers' typed executions: decode runs the fixed m80 export, prefill units the m80 or
+/// wide export that covers them.
 pub fn spark_executions(decode_rows: u32, unit_rows: u64, waves: u64)
     -> Result<cuteafd_core::spark_executions::SparkExecutions> {
-    let export = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY as u32;
-    crate::plan::spark_executions::admit_family("ling3", &[export], Some(decode_rows), unit_rows, waves)
+    let decode = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY as u32;
+    ensure!(decode_rows <= decode, "Ling Spark banks decode at most {decode} rows, not {decode_rows}");
+    crate::plan::spark_executions::admit_family("ling3", &[decode, SPARK_PREFILL_CAPACITY], Some(decode_rows),
+        unit_rows, waves)
 }
 
 impl Family for Ling3 {
