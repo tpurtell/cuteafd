@@ -366,7 +366,7 @@ class FitqReference:
 
 def engine_reference(codebook):
     """The engine's independent decode oracle for the codebook (no kernel or quantizer imports)."""
-    if codebook.marker_suffix == "fitq":
+    if codebook.name.startswith("fitq"):
         return FitqReference(codebook)
     return _reference_module("native_trellis.py").Reference(codebook.name)
 
@@ -382,7 +382,7 @@ def plugin_tiles(codebook, raw, bits, device):
     elif codebook.name == "fitq":
         output = fork_module("exllamav3.modules.quant.exl3_lib.fitq").reconstruct_rotated(
             packed, torch.ones(128, dtype=torch.float16, device=device))
-    elif codebook.marker_suffix == "fitq":
+    elif codebook.name.startswith("fitq"):
         split = fork_module("exllamav3.modules.quant.exl3_lib.fitq_split_exp")
         output = split.reconstruct_rotated(packed, torch.ones(128, device=device),
                                            split.get_registered_code(codebook.value_family, bits))
