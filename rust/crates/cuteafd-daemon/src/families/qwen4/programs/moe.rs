@@ -192,7 +192,6 @@ mod tests {
             let mut geometry = fused.geometry.clone();
             let object = geometry.as_object_mut().unwrap();
             object.remove("fp8_weights");
-            object.remove("chunked_min_rows");
             object.insert("projected_inputs".into(), true.into());
             let mut pointers = "x qkv z w_ba conv_w a_log dt_bias norm_w conv_state state slots seq_first out"
                 .split(' ').map(str::to_owned).collect::<Vec<_>>();
@@ -234,9 +233,12 @@ mod tests {
             assert!(compact.keys().all(|name| selected_names.contains(name.as_str())));
             packed_inventory(cfg.architecture, selected_names.iter().copied())?;
         }
-        let drift: [(&str, fn(&mut ProgramSpec)); 5] = [
+        let drift: [(&str, fn(&mut ProgramSpec)); 8] = [
             ("qwen4moe_gdn_projected_m64", |spec| spec.pointers.swap(1, 2)),
+            ("qwen4moe_gdn_projected_m64", |spec| spec.geometry["chunked_min_rows"] = 64.into()),
             ("qwen4moe_gdn_projected_m4096", |spec| spec.geometry["projected_inputs"] = false.into()),
+            ("qwen4moe_gdn_projected_m4096", |spec| spec.geometry["chunked_min_rows"] = serde_json::Value::Null),
+            ("qwen4moe_gdn_m4096", |spec| spec.geometry["chunked_min_rows"] = serde_json::Value::Null),
             ("qwen4moe_attn_pack", |spec| spec.geometry["in_width"] = 13952.into()),
             ("qwen4moe_shared_act", |spec| { spec.scratch.clear(); }),
             ("qwen4moe_shared_gate", |spec| spec.capacity_rows = 64),

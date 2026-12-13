@@ -6695,10 +6695,10 @@ mod prefill_unit_tests {
         ).is_err());
 
         let prefill_r0_req = qwen_step_workspace_requests(
-            &cfg, 4096, 1, false, 0, r0_ple.map(|p| p.row_bytes as u64), 235_405_312, 0,
+            &cfg, 4096, 1, false, 0, r0_ple.map(|p| p.row_bytes as u64), 310_230_016, 0,
         );
         let prefill_r1_req = qwen_step_workspace_requests(
-            &cfg, 4096, 1, false, 0, r1_ple.map(|p| p.row_bytes as u64), 235_405_312, 0,
+            &cfg, 4096, 1, false, 0, r1_ple.map(|p| p.row_bytes as u64), 310_230_016, 0,
         );
         assert_eq!(prefill_r0_req.activation.len() - prefill_r1_req.activation.len(), 2);
         assert_eq!(
@@ -7311,6 +7311,7 @@ mod verify_invariance_tests {
             "../../../tests/fixtures/qwen4_moe_core_programs.json"
         ))?;
         let mut saw_gdn_m64 = false;
+        let mut saw_gdn_m4096 = false;
         let mut saw_sparse_gqa_m64 = 0usize;
         let mut saw_router = false;
         for entry in &rows {
@@ -7322,6 +7323,10 @@ mod verify_invariance_tests {
                 assert_eq!(cap, DECODE_ROWS);
                 assert!(geom["chunked_min_rows"].is_null(), "qwen4moe_gdn_m64 must never switch to chunked recurrence");
                 assert_eq!(geom["replay_rows"].as_u64(), Some(DECODE_ROWS as u64));
+            } else if name == "qwen4moe_gdn_m4096" {
+                saw_gdn_m4096 = true;
+                assert_eq!(cap, 4096);
+                assert_eq!(geom["chunked_min_rows"].as_u64(), Some(64), "qwen4moe_gdn_m4096 must enable chunked recurrence above 64 rows");
             } else if name.starts_with("qwen4moe_sparse_gqa") && name.ends_with("_m64") {
                 saw_sparse_gqa_m64 += 1;
                 assert_eq!(cap, DECODE_ROWS);
@@ -7332,7 +7337,7 @@ mod verify_invariance_tests {
                 assert_eq!(geom["logits_rounding"].as_str(), Some("bf16_before_fp32_softmax"));
             }
         }
-        assert!(saw_gdn_m64 && saw_sparse_gqa_m64 == GqaRowServingLayout::ALL.len() && saw_router);
+        assert!(saw_gdn_m64 && saw_gdn_m4096 && saw_sparse_gqa_m64 == GqaRowServingLayout::ALL.len() && saw_router);
         Ok(())
     }
 

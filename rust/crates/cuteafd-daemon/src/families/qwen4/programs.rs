@@ -229,6 +229,9 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
             if matches!(stem, "gdn" | "gdn_projected") {
                 geometry["replay_rows"] = if is_decode { json!(rows) } else { Value::Null };
                 geometry["replay_bytes"] = if is_decode { json!(replay) } else { Value::Null };
+                if cfg.architecture == Qwen4Architecture::Moe {
+                    geometry["chunked_min_rows"] = if is_decode { Value::Null } else { json!(64) };
+                }
             }
         }
     }
@@ -268,7 +271,6 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
         match stem {
             "router_scores" => geometry["logits_rounding"] = json!("bf16_before_fp32_softmax"),
             "sparse_gqa" => geometry["reduction"] = json!("direct"),
-            "gdn" => geometry["chunked_min_rows"] = Value::Null,
             _ => {}
         }
     }
