@@ -85,7 +85,8 @@ def assemble(template, experts, shards, bits, code, output, provenance=None):
     for shard in old_shards:
         for name in header(template / shard)[0]:
             if name != "__metadata__":
-                files.setdefault(layout[name], []).append(name)
+                module = name.rpartition(".")[0]     # the codebooks' companion tensors have other names
+                files.setdefault(layout.get(name) or layout[module + ".trellis"], []).append(name)
     skip = {*old_shards, "README.md", "cuteafd-mc.json", "per-module-errors.csv",
             *(f"{stem}{view}.json" for view in VIEWS for stem in ("config", "quantize_config")),
             *(f"model{view}.safetensors.index.json" for view in VIEWS)}
