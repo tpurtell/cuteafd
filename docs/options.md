@@ -435,6 +435,9 @@ A launch reads one plain `KEY=VALUE` config file (`cuteafd.config` by default):
 - `--set KEY=VALUE` appends an override to a copy of the file, so it gets the
   same validation. `SPARK_COUNT`, `SPARK_HOSTS`, `WIP_INSTANCE`, `WIP_ROOT` and
   `API_KEY_FILE` may also come from the environment.
+- The experimental Ling daemon requires a readable `API_KEY_FILE` for any
+  non-loopback listener, including the default `ADDR=0.0.0.0:8000`. For local
+  serving without a key, set `ADDR=127.0.0.1:8000`.
 - `CONCURRENCY` unset is a boot-time memory derivation; all C-dependent sizes
   follow it. Set it only to pin a value.
 
@@ -1832,8 +1835,6 @@ tested, not quality scores. GLM 5.3 and ML4 serve `fp8` (default), `bf16`,
 (`i8:bf16`, `i8:i8`, `i4:bf16`, `i4:i8`) with the record's latent and RoPE dims; a
 NoPE layer's record is named by its launch's string with RoPE dims 0
 (`mla-i8:bf16-v1[512+0]`), not K1's bare NoPE `i8`.
-The experimental Ling daemon rejects `MLA_KV_CACHE=i4m` and `i4m:i8` even at
-64 decode rows because its serving path lacks the BMS page writers.
 
 `MLA_KV_CACHE=i4m`/`i4m:i8` and `GQA_KV_CACHE=i4m`/`i8:i4m` name the Design B
 block-mean (BMS) page formats: K1 `i4` token records plus one `sealkv_i4` mean header
@@ -1936,6 +1937,9 @@ lifecycle are integrated and qualified. `SWA_KV_CACHE` and `DRAFT_KV_CACHE` refu
 position `p` (no verify window crosses a page end), seals each page once when it
 fills, charges its open-page staging as `kv bms open pages`, and its prefix identity
 is its own (`i4m:bf16`, `gqa_rows-i4m-v1`), so BMS and K1 snapshots never cross-restore.
+
+The experimental Ling daemon rejects `MLA_KV_CACHE=i4m` and `i4m:i8` even at
+64 decode rows because its serving path lacks the BMS page writers.
 
 `GQA_KV_CACHE` BMS values by family, served once the family's BMS kernels are exported
 (RHT-128 needs every rotated dim to be a multiple of 128):

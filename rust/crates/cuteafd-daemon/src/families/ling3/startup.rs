@@ -50,6 +50,8 @@ pub(crate) enum LayoutError {
     Experts,
     #[error("Ling Spark class banks run at most {SPARK_ROWS} rows: --decode-rows {0} is refused with Spark experts")]
     DecodeRows(usize),
+    #[error("Ling Spark class banks run at most {SPARK_ROWS} rows: --prefill-rows {0} is refused with Spark experts")]
+    PrefillRows(u64),
     #[error("Ling Spark class banks reply BF16 sums only: compressed Spark reply formats are refused")]
     Replies,
 }
@@ -73,6 +75,9 @@ pub(super) fn check(resolved: &Resolved, layout: &Layout<'_>) -> Result<(), Layo
     }
     if !layout.exl3 { return Err(LayoutError::Experts); }
     if resolved.decode_rows > SPARK_ROWS { return Err(LayoutError::DecodeRows(resolved.decode_rows)); }
+    if resolved.prefill.unit_rows > SPARK_ROWS as u64 {
+        return Err(LayoutError::PrefillRows(resolved.prefill.unit_rows));
+    }
     if layout.replies.can_compress() { return Err(LayoutError::Replies); }
     Ok(())
 }
@@ -422,6 +427,40 @@ mod tests {
             "world": 4 }))?;
         let layers = cfg.routed_layers();
         handshake(&WorkerSelection::new(identity, &layers)?.with_model(model)?, 4, &layers)
+    }
+
+    // Replay the pre-capture ledger from #506 run-14626. Pin its pool so a
+    // graph allowance cannot change the number of resident MLA pages.
+    #[test]
+    #[ignore = "needs CUTEAFD_LING3_K4_SNAPSHOT and GPU_GRAPH_RESERVE=0"]
+    fn installed_k4_ready_without_graph_headroom() -> Result<()> {
+        use crate::shared::memory_report::ready::check_sample_bounds;
+        let snapshot = std::env::var_os("CUTEAFD_LING3_K4_SNAPSHOT").context("CUTEAFD_LING3_K4_SNAPSHOT")?;
+        let input = PlanInput::open(std::path::Path::new(&snapshot))?;
+        let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
+        let sample = cuteafd_core::RuntimeSample { total_bytes: 101_973_491_712, free_bytes: 101_298_995_200,
+            context_bytes: 674_496_512, module_bytes: 88_080_384, ..rtx6000() };
+        let host = (256 * GIB, 200 * GIB);
+        for graphs in ["false", "true"] {
+            let (args, resolved) = launch(&["--max-sequences", "4", "--decode-graphs", graphs], 4)?;
+            let mut prefix = args.engine.prefix.clone();
+            prefix.resolve_entries(resolved.concurrency);
+            let mut request = settings(&args, &resolved, PrefixOwners::resolve(&cfg, &resolved, &prefix, host.0)?);
+            request.pool = Some(13_011_264);
+            let (plan, _) = place(&cfg, &input, &request, 4,
+                budgets(&sample, &[115 * GIB; 4], host, prefix.host_cache_headroom_bytes))?;
+            assert_eq!(plan.pool_tokens, 13_011_264);
+            let charge = |source: &str| plan.facts.allowances.iter().filter(|a|
+                a.location == p::Location::coordinator(0) && a.source.starts_with(source)
+                && a.lifetime.contains(p::Phase::Ready, plan.facts.phase_order)).map(|a| a.bytes).sum::<u64>();
+            assert_eq!(charge("graph reserve:"), 0);
+            assert_eq!(charge("ling3/driver-stream-slabs"), 4 << 20);
+            assert_eq!(charge(p::SUB_MIB_POOL_GROUP), 1_365_248);
+            check_sample_bounds(&plan, 0, 0, 100_257_759_232, 99_531_520_256)?;
+            let row = plan.phases.iter().find(|r| r.budget == "rtx0" && r.phase == p::Phase::Ready).unwrap();
+            assert!(check_sample_bounds(&plan, 0, 0, row.owned + row.opaque + 1, 0).is_err());
+        }
+        Ok(())
     }
 
     /// The whole CPU side of a first launch over the installed K4 package: catalog geometry,

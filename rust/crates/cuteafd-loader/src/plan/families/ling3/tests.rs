@@ -237,6 +237,32 @@ fn owner(plan: &p::ResolvedPlan, id: &str) -> u64 {
     plan.facts.allocations.iter().find(|a| a.id == id).unwrap_or_else(|| panic!("{id} not charged")).bytes
 }
 
+#[test]
+fn eager_ready_accounts_for_streams_and_shared_small_requests_without_prefix() {
+    let mut request = settings(&cfg(), 4, 0, 64, cuteafd_core::MlaKvLayout::Fp8);
+    request.graphs = false;
+    request.mtp = false;
+    request.onboard = p::Pin::Exact(0);
+    request.prefill = p::PrefillShape { rows: 64, waves: 3 };
+    for device in [false, true] {
+        request.device_sampling = device;
+        let plan = solve(1, 2, &request, 110 * GIB).unwrap();
+        let ready = |life: p::Lifetime| life.contains(p::Phase::Ready, plan.facts.phase_order);
+        let gpu = p::Location::coordinator(0);
+        let small: u64 = plan.facts.allocations.iter().filter(|a| a.location == gpu && ready(a.lifetime)
+            && a.view.is_none() && !p::independent_request(a.bytes)).map(|a| a.bytes).sum();
+        let charge = |prefix: &str| plan.facts.allowances.iter().filter(|a|
+            a.location == gpu && ready(a.lifetime) && a.source.starts_with(prefix)).map(|a| a.bytes).sum::<u64>();
+        assert!(small > 0);
+        assert_eq!(charge(p::SUB_MIB_POOL_GROUP), small.next_multiple_of(2 << 20) - small);
+        assert_eq!(charge("ling3/driver-stream-slabs"), 2 << 20);
+        assert_eq!(charge("graph reserve:"), 0);
+        assert!(!plan.facts.allocations.iter().any(|a| a.id.ends_with(".kda.marks")));
+        let row = plan.phases.iter().find(|r| r.budget == "rtx0" && r.phase == p::Phase::Ready).unwrap();
+        p::reconcile_usage(&plan, "rtx0", p::Phase::Ready, row.owned + row.opaque).unwrap();
+    }
+}
+
 /// Every KDA/MLA owner is charged per rank from the layout objects, at
 /// C64 with 80 retained marks and both verify widths; the two-RTX head split
 /// halves each KDA owner and gives each MLA layer one owner.
