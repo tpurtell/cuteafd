@@ -1386,18 +1386,39 @@ def _resolve_library_in_dir(libdir: str, lib_name: str, _ec) -> tuple[str | None
     return None, None
 
 
-def _cuda_include_digests(cuda_include: str, _ec) -> dict[str, str]:
-    """Digest core CUDA headers under ``cuda_include`` when present."""
+def _cuda_include_tree_digest(cuda_include: str, _ec) -> str | None:
+    """Digest all header files recursively under ``cuda_include`` (covering transitive ``crt/`` headers)."""
     if not cuda_include or not os.path.isdir(cuda_include):
-        return {}
-    digests = {}
-    for header in ('cuda.h', 'cuda_runtime.h', 'cuda_runtime_api.h', 'driver_types.h'):
-        candidate = os.path.join(cuda_include, header)
-        if os.path.exists(candidate):
-            digest = _link_file_digest(os.path.realpath(candidate), _ec)
-            if digest is not None:
-                digests[header] = digest
-    return digests
+        return None
+    hasher = hashlib.sha256()
+    seen_dirs: set[tuple[int, int]] = set()
+    entries: list[tuple[str, str]] = []
+    with _ec.paused():
+        for dirpath, dirnames, filenames in os.walk(cuda_include, followlinks=True):
+            try:
+                st = os.stat(dirpath)
+            except OSError:
+                dirnames[:] = []
+                continue
+            key = (st.st_dev, st.st_ino)
+            if key in seen_dirs:
+                dirnames[:] = []
+                continue
+            seen_dirs.add(key)
+            dirnames.sort()
+            rel_dir = os.path.relpath(dirpath, cuda_include)
+            for name in sorted(filenames):
+                full = os.path.join(dirpath, name)
+                if not os.path.isfile(full):
+                    continue
+                rel = name if rel_dir == '.' else os.path.join(rel_dir, name)
+                entries.append((rel, _ec.file_digest(full)))
+    for rel, digest in sorted(entries):
+        hasher.update(rel.encode('utf-8'))
+        hasher.update(b'\0')
+        hasher.update(digest.encode('ascii'))
+        hasher.update(b'\n')
+    return hasher.hexdigest()
 
 
 def _exl3_link_identity(args, _ec) -> dict:
@@ -1419,7 +1440,7 @@ def _exl3_link_identity(args, _ec) -> dict:
         'cute_dsl_runtime': dsl_rt_path,
         'cute_dsl_runtime_sha256': dsl_rt_sha256,
         'cuda_include': cuda_include,
-        'cuda_include_sha256': _cuda_include_digests(cuda_include, _ec),
+        'cuda_include_tree_sha256': _cuda_include_tree_digest(cuda_include, _ec),
         'cuda_libdir': cuda_libdir,
         'cudart': cudart_path,
         'cudart_sha256': cudart_sha256,

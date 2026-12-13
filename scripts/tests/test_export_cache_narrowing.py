@@ -1306,10 +1306,16 @@ def test_r2_finding4_exl3_linker_inputs_invalidate_cache_and_scan_temp(tmp_path,
         cudart_a.write_bytes(b"cudart-a-v1")
         assert look_pc.lookup(make_id(base_args)) == {"ok": True}
 
-        # In-place mutation of cuda_runtime.h in cuda_include -> MISS! (Review #2726 F1)
+        # In-place mutation of cuda_runtime.h and transitive crt/ header in cuda_include -> MISS! (Review #2727 F1)
         cuda_rt_h.write_text("#define CUDART_VER 2\n")
         assert look_pc.lookup(make_id(base_args)) is None
         cuda_rt_h.write_text("#define CUDART_VER 1\n")
+        assert look_pc.lookup(make_id(base_args)) == {"ok": True}
+        crt_h = inc_a / "crt/host_defines.h"
+        crt_h.parent.mkdir(parents=True, exist_ok=True)
+        crt_h.write_text("#define HOST_DEF 1\n")
+        assert look_pc.lookup(make_id(base_args)) is None
+        crt_h.unlink()
         assert look_pc.lookup(make_id(base_args)) == {"ok": True}
 
         # In-place mutation of runtime library content -> MISS!
