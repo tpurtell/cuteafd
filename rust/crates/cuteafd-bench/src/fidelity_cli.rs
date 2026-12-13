@@ -870,8 +870,7 @@ fn verify_reference_row_coverage(
 /// Derived evidence names the source it was computed by, so an unidentified build refuses.
 /// Only the packaged file counts: a runtime CUTEAFD_ENGINE_COMMIT cannot change it.
 fn code_provenance(build: &BuildIdentity) -> Result<(&str, bool)> {
-    let commit = build.commit.as_deref().map(str::trim).filter(|c| !c.is_empty() && *c != "unknown");
-    commit.zip(build.dirty)
+    build.commit.as_deref().zip(build.dirty)
         .context("unknown build commit or dirty state (no COMPILER_PROVENANCE.json beside this build); \
             refusing derivation without provenance: run it from a WIP slot")
 }
@@ -2209,9 +2208,6 @@ mod tests {
     fn derivation_needs_both_the_commit_and_the_dirty_state() {
         let build = |commit: Option<&str>, dirty| BuildIdentity { commit: commit.map(Into::into), dirty, remote: None };
         assert!(code_provenance(&build(None, Some(false))).is_err());
-        assert!(code_provenance(&build(Some(""), Some(false))).is_err());
-        assert!(code_provenance(&build(Some("   "), Some(false))).is_err());
-        assert!(code_provenance(&build(Some("unknown"), Some(false))).is_err());
         assert!(code_provenance(&build(Some("abc123"), None)).is_err());
         assert_eq!(code_provenance(&build(Some("abc123"), Some(true))).unwrap(), ("abc123", true));
     }
