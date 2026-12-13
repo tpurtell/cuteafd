@@ -1,15 +1,21 @@
-//! Additive Ling decode-class query. Legacy load/query ABIs are untouched.
+//! Additive Ling routed-class query. Legacy load/query ABIs are untouched.
 use super::sealed_library::SealedLibrary;
 use anyhow::{ensure, Result};
 
+fn check_exl3_descriptor(expected: &[u32]) -> Result<()> {
+    ensure!(expected.len() == 8 && expected[0..2] == [1, 1]
+        && matches!(&expected[2..5], [1, 0, 0] | [2, 1, 0x41200000])
+        && [128, 256, 384, 512, 640, 1280].contains(&expected[5])
+        && matches!(&expected[6..8], [1, 80] | [0, 2752]), "invalid expected Ling EXL3 class descriptor");
+    Ok(())
+}
+
 fn check(exl3: bool, expected: &[u32], class: Option<&[u32]>, legacy: &[u32]) -> Result<()> {
     if exl3 {
-        ensure!(expected.len() == 8 && expected[0..2] == [1, 1]
-            && matches!(&expected[2..5], [1, 0, 0] | [2, 1, 0x41200000])
-            && expected[6..8] == [1, 80]
-            && class == Some(expected), "Ling EXL3 class symbol is missing or differs");
+        check_exl3_descriptor(expected)?;
+        ensure!(class == Some(expected), "Ling EXL3 class symbol is missing or differs");
         ensure!(legacy.len() == 16 && legacy[0] == 2 && legacy[1] == 4096
-            && legacy[2] == expected[5] && legacy[3..7] == [512, 80, 8, 2]
+            && legacy[2] == expected[5] && legacy[3..7] == [512, expected[7], 8, 2]
             && legacy[7..11].iter().all(|n| (1..=64).contains(n))
             && legacy[11..16] == [4, 5, 0, 0, 2], "Ling EXL3 legacy info disagrees with class");
     } else {
@@ -34,10 +40,7 @@ fn check(exl3: bool, expected: &[u32], class: Option<&[u32]>, legacy: &[u32]) ->
 pub unsafe fn verify_ling_decode_info(library: &SealedLibrary, exl3: bool, expected: &[u32]) -> Result<()> {
     type Query = unsafe extern "C" fn(*mut u32, u32) -> i32;
     if exl3 {
-        ensure!(expected.len() == 8 && expected[0..2] == [1, 1]
-            && matches!(&expected[2..5], [1, 0, 0] | [2, 1, 0x41200000])
-            && [128, 256, 384, 512, 640, 1280].contains(&expected[5])
-            && expected[6..8] == [1, 80], "invalid expected Ling EXL3 class descriptor");
+        check_exl3_descriptor(expected)?;
     } else {
         check(false, expected, None, expected)?;
     }
@@ -69,6 +72,15 @@ mod tests {
         let legacy = [2, 4096, 384, 512, 80, 8, 2, 16, 4, 4, 2, 4, 5, 0, 0, 2];
         check(true, &once, Some(&once), &legacy).unwrap();
         check(true, &post, Some(&post), &legacy).unwrap();
+        let mut wide = post;
+        wide[6..8].copy_from_slice(&[0, 2752]);
+        let mut wide_legacy = legacy;
+        wide_legacy[4] = 2752;
+        check(true, &wide, Some(&wide), &wide_legacy).unwrap();
+        assert!(check(true, &wide, Some(&wide), &legacy).is_err());
+        assert!(check(true, &post, Some(&wide), &wide_legacy).is_err());
+        wide[6] = 1;
+        assert!(check(true, &wide, Some(&wide), &wide_legacy).is_err());
         assert!(check(true, &once, None, &legacy).is_err());
         assert!(check(true, &once, Some(&post), &legacy).is_err());
         for (slot, value) in [(2, 512), (4, 128), (11, 3), (15, 4)] {
