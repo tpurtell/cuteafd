@@ -1392,18 +1392,20 @@ def test_reused_task_cmake_install_prefix_preserved_and_stale_cache_self_heals(t
         assert (out_dir / 'lib' / 'librepro.a').is_file()
 
 
-def test_purge_stale_cmake_caches_handles_launcher_change_and_plain_mode(tmp_path):
-    """purge_stale_cmake_caches removes only caches whose compiler/launcher changed and leaves matching ones alone."""
-    cc_a = tmp_path / 'bin' / 'cc-a'
-    cc_b = tmp_path / 'bin' / 'cc-b'
-    launcher_a = tmp_path / 'bin' / 'launcher-a.sh'
-    launcher_b = tmp_path / 'bin' / 'launcher-b.sh'
-    for path in (cc_a, cc_b, launcher_a, launcher_b):
+def test_purge_stale_cmake_caches_handles_managed_transitions_and_plain_mode(tmp_path):
+    """purge_stale_cmake_caches removes only stale cpu-gate-managed caches and leaves matching ones alone."""
+    head = tmp_path / 'head'
+    cc_cur = head / 'compiler-cache-wrappers' / 'bin' / 'aaaa1111bbbb2222' / 'cc'
+    cc_old_sha = head / 'compiler-cache-wrappers' / 'bin' / '0000111122223333' / 'cc'
+    cc_old_run = head / 'compiler-cache-runs' / 'oldrun123456' / 'compiler-cache' / 'bin' / 'aaaa1111bbbb2222' / 'cc'
+    launcher_cur = head / 'compiler-cache-wrappers' / 'compiler-cache.sh'
+    launcher_old_sync = tmp_path / 'sync-gen-1' / 'scripts' / 'build' / 'compiler-cache.sh'
+    for path in (cc_cur, cc_old_sha, cc_old_run, launcher_cur, launcher_old_sync):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('#!/bin/sh\n')
         path.chmod(0o755)
 
-    target = tmp_path / 'target'
+    target = head / 'target-cpu-gate-kache'
     def seed(crate, text):
         bld = target / 'debug' / 'build' / crate / 'out' / 'build'
         (bld / 'CMakeFiles').mkdir(parents=True)
@@ -1411,27 +1413,134 @@ def test_purge_stale_cmake_caches_handles_launcher_change_and_plain_mode(tmp_pat
         (bld / 'CMakeCache.txt').write_text(text)
         return bld
 
-    same = seed('same-1', f'CMAKE_C_COMPILER:FILEPATH={cc_a}\nCMAKE_C_COMPILER_LAUNCHER:STRING={launcher_a}\n')
-    stale_cc = seed('stale-cc-2', f'CMAKE_C_COMPILER:FILEPATH={cc_b}\nCMAKE_C_COMPILER_LAUNCHER:STRING={launcher_a}\n')
-    stale_launcher = seed('stale-launcher-3', f'CMAKE_C_COMPILER:FILEPATH={cc_a}\nCMAKE_C_COMPILER_LAUNCHER:STRING={launcher_b}\n')
+    same = seed('same-1', f'CMAKE_C_COMPILER:FILEPATH={cc_cur}\nCMAKE_C_COMPILER_LAUNCHER:STRING={launcher_cur}\n')
+    stale_run = seed('stale-run-2', f'CMAKE_C_COMPILER:FILEPATH={cc_old_run}\nCMAKE_C_COMPILER_LAUNCHER:STRING={launcher_cur}\n')
+    stale_sha = seed('stale-sha-3', f'CMAKE_C_COMPILER:FILEPATH={cc_old_sha}\nCMAKE_C_COMPILER_LAUNCHER:STRING={launcher_cur}\n')
+    stale_launcher = seed('stale-launcher-4', f'CMAKE_C_COMPILER:FILEPATH={cc_cur}\nCMAKE_C_COMPILER_LAUNCHER:STRING={launcher_old_sync}\n')
 
-    env = {'PATH': os.environ['PATH'], 'CC': str(cc_a), 'CMAKE_C_COMPILER_LAUNCHER': str(launcher_a)}
+    env = {'PATH': os.environ['PATH'], 'CC': str(cc_cur), 'CMAKE_C_COMPILER_LAUNCHER': str(launcher_cur)}
     purged = gate.purge_stale_cmake_caches(target, env)
-    assert set(purged) == {str(stale_cc), str(stale_launcher)}
+    assert set(purged) == {str(stale_run), str(stale_sha), str(stale_launcher)}
     assert (same / 'CMakeCache.txt').is_file() and (same / 'CMakeFiles').is_dir()
-    assert not (stale_cc / 'CMakeCache.txt').exists() and not (stale_cc / 'CMakeFiles').exists()
-    assert not (stale_launcher / 'CMakeCache.txt').exists() and not (stale_launcher / 'CMakeFiles').exists()
+    for stale in (stale_run, stale_sha, stale_launcher):
+        assert not (stale / 'CMakeCache.txt').exists() and not (stale / 'CMakeFiles').exists()
 
-    # Plain mode (CC/launcher unset): matching system cc cache is untouched; stale launcher entry is cleared.
+    # Plain mode (CC/launcher unset): plain system cc stays untouched; any remaining cpu-gate-managed
+    # compiler wrapper or compiler-cache.sh launcher is purged.
     sys_cc = shutil.which('cc')
     assert sys_cc
-    plain_ok = seed('plain-ok-4', f'CMAKE_C_COMPILER:FILEPATH={sys_cc}\n')
-    plain_stale = seed('plain-stale-5', f'CMAKE_C_COMPILER:FILEPATH={sys_cc}\nCMAKE_C_COMPILER_LAUNCHER:STRING={launcher_a}\n')
+    plain_ok = seed('plain-ok-5', f'CMAKE_C_COMPILER:FILEPATH={sys_cc}\n')
+    plain_stale_launcher = seed('plain-stale-6', f'CMAKE_C_COMPILER:FILEPATH={sys_cc}\nCMAKE_C_COMPILER_LAUNCHER:STRING={launcher_cur}\n')
+    plain_stale_cc = seed('plain-stale-7', f'CMAKE_C_COMPILER:FILEPATH={cc_cur}\n')
     purged_plain = gate.purge_stale_cmake_caches(target, {'PATH': os.environ['PATH']})
-    assert str(plain_stale) in purged_plain
-    assert str(plain_ok) not in purged_plain
-    assert (plain_ok / 'CMakeCache.txt').is_file()
-    assert not (plain_stale / 'CMakeCache.txt').exists()
+    assert set(purged_plain) == {str(same), str(plain_stale_launcher), str(plain_stale_cc)}
+    assert (plain_ok / 'CMakeCache.txt').is_file() and (plain_ok / 'CMakeFiles').is_dir()
+    for stale in (same, plain_stale_launcher, plain_stale_cc):
+        assert not (stale / 'CMakeCache.txt').exists() and not (stale / 'CMakeFiles').exists()
+
+
+def test_purge_stale_cmake_caches_preserves_custom_project_compilers_and_launchers(tmp_path):
+    """Build-script/project-selected compilers and launchers outside cpu-gate management are never purged."""
+    head = tmp_path / 'head'
+    cc_managed = head / 'compiler-cache-wrappers' / 'bin' / 'aaaa1111bbbb2222' / 'cc'
+    launcher_managed = head / 'compiler-cache-wrappers' / 'compiler-cache.sh'
+    custom_clang = tmp_path / 'toolchains' / 'llvm' / 'bin' / 'clang'
+    custom_cross = tmp_path / 'toolchains' / 'cross' / 'bin' / 'aarch64-linux-gnu-gcc'
+    custom_launcher = tmp_path / 'tools' / 'ccache'
+    for path in (cc_managed, launcher_managed, custom_clang, custom_cross, custom_launcher):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('#!/bin/sh\n')
+        path.chmod(0o755)
+
+    target = head / 'target-cpu-gate-kache'
+    def seed(crate, text):
+        bld = target / 'debug' / 'build' / crate / 'out' / 'build'
+        (bld / 'CMakeFiles').mkdir(parents=True)
+        (bld / 'CMakeFiles' / 'stamp').write_text('keep')
+        (bld / 'CMakeCache.txt').write_text(text)
+        return bld
+
+    clang_bld = seed('custom-clang-1', f'CMAKE_C_COMPILER:FILEPATH={custom_clang}\n')
+    cross_bld = seed(
+        'custom-cross-2',
+        f'CMAKE_C_COMPILER:FILEPATH={custom_cross}\nCMAKE_C_COMPILER_LAUNCHER:STRING={custom_launcher}\n',
+    )
+
+    kache_env = {'PATH': os.environ['PATH'], 'CC': str(cc_managed), 'CMAKE_C_COMPILER_LAUNCHER': str(launcher_managed)}
+    assert gate.purge_stale_cmake_caches(target, kache_env) == []
+    assert gate.purge_stale_cmake_caches(target, {'PATH': os.environ['PATH']}) == []
+    for bld in (clang_bld, cross_bld):
+        assert (bld / 'CMakeCache.txt').is_file()
+        assert (bld / 'CMakeFiles' / 'stamp').read_text() == 'keep'
+
+
+def test_purge_stale_cmake_caches_skips_symlinks_at_every_level(tmp_path):
+    """Symlinks at any segment under target are skipped so purge_stale_cmake_caches never touches external paths."""
+    head = tmp_path / 'head'
+    stale_cc = head / 'compiler-cache-runs' / 'oldrun000000' / 'compiler-cache' / 'bin' / '0000' / 'cc'
+    cur_cc = head / 'compiler-cache-wrappers' / 'bin' / 'aaaa1111bbbb2222' / 'cc'
+    cur_cc.parent.mkdir(parents=True)
+    cur_cc.write_text('#!/bin/sh\n')
+    cur_cc.chmod(0o755)
+    stale_text = f'CMAKE_C_COMPILER:FILEPATH={stale_cc}\n'
+    env = {'PATH': os.environ['PATH'], 'CC': str(cur_cc)}
+
+    outside = tmp_path / 'outside'
+    def make_external_cache(rel):
+        bld = outside / rel
+        (bld / 'CMakeFiles').mkdir(parents=True)
+        (bld / 'CMakeFiles' / 'stamp').write_text('external')
+        (bld / 'CMakeCache.txt').write_text(stale_text)
+        return bld
+
+    ext_profile = make_external_cache('profile/build/crate-p/out/build')
+    ext_build = make_external_cache('build-dir/crate-b/out/build')
+    ext_crate = make_external_cache('crate-dir/out/build')
+    ext_out = make_external_cache('out-dir/build')
+    ext_out_sub = make_external_cache('out-sub')
+    ext_cache_holder = make_external_cache('cache-file')
+    ext_cmf_holder = make_external_cache('cmf-only')
+
+    target = head / 'target-cpu-gate-kache'
+    (target / 'debug' / 'build').mkdir(parents=True)
+    (target / 'release').mkdir(parents=True)
+
+    # Plant symlinks at every single directory/file level inside target.
+    (target / 'symlink-profile').symlink_to(outside / 'profile')
+    (target / 'release' / 'build').symlink_to(outside / 'build-dir')
+    (target / 'debug' / 'build' / 'crate-link').symlink_to(outside / 'crate-dir')
+
+    (target / 'debug' / 'build' / 'crate-out-link').mkdir()
+    (target / 'debug' / 'build' / 'crate-out-link' / 'out').symlink_to(outside / 'out-dir')
+
+    (target / 'debug' / 'build' / 'crate-sub-link' / 'out').mkdir(parents=True)
+    (target / 'debug' / 'build' / 'crate-sub-link' / 'out' / 'build').symlink_to(ext_out_sub)
+
+    cache_link_bld = target / 'debug' / 'build' / 'crate-cache-link' / 'out' / 'build'
+    cache_link_bld.mkdir(parents=True)
+    (cache_link_bld / 'CMakeCache.txt').symlink_to(ext_cache_holder / 'CMakeCache.txt')
+
+    cmf_link_bld = target / 'debug' / 'build' / 'crate-cmf-link' / 'out' / 'build'
+    cmf_link_bld.mkdir(parents=True)
+    (cmf_link_bld / 'CMakeCache.txt').write_text(stale_text)
+    (cmf_link_bld / 'CMakeFiles').symlink_to(ext_cmf_holder / 'CMakeFiles')
+
+    purged = gate.purge_stale_cmake_caches(target, env)
+    # Only the genuine non-symlinked CMakeCache.txt inside target may be purged; its symlinked CMakeFiles is untouched.
+    assert purged == [str(cmf_link_bld)]
+    assert not (cmf_link_bld / 'CMakeCache.txt').exists()
+    assert (cmf_link_bld / 'CMakeFiles').is_symlink()
+
+    # Every external file outside target remains completely intact.
+    for ext in (ext_profile, ext_build, ext_crate, ext_out, ext_out_sub, ext_cache_holder, ext_cmf_holder):
+        assert (ext / 'CMakeCache.txt').is_file()
+        assert (ext / 'CMakeFiles' / 'stamp').read_text() == 'external'
+
+    # A symlinked target directory itself is refused without touching its destination.
+    target_link = head / 'target-symlink'
+    target_link.symlink_to(outside)
+    assert gate.purge_stale_cmake_caches(target_link, env) == []
+    assert (ext_profile / 'CMakeCache.txt').is_file()
 
 
 def test_build_leg_notification_records_termination(tmp_path):

@@ -2200,54 +2200,72 @@ def _parse_cmake_cache(path):
     return values
 
 
+def _is_managed_compiler_cache_compiler(path_str):
+    """True iff path_str points into a cpu-gate compiler-cache wrapper or run directory."""
+    if not path_str or not os.path.isabs(path_str):
+        return False
+    parts = Path(os.path.normpath(path_str)).parts
+    return 'compiler-cache-runs' in parts or 'compiler-cache-wrappers' in parts
+
+
+def _is_managed_compiler_cache_launcher(path_str):
+    """True iff path_str is a cpu-gate / compiler-cache.sh managed launcher."""
+    if not path_str:
+        return False
+    norm = os.path.normpath(path_str)
+    return norm.endswith('/compiler-cache.sh') or _is_managed_compiler_cache_compiler(norm)
+
+
 def _cmake_cache_compiler_stale(values, env):
-    path_env = env.get('PATH')
-    for language, var, default in (('C', 'CC', 'cc'), ('CXX', 'CXX', 'c++')):
+    for language, var in (('C', 'CC'), ('CXX', 'CXX')):
         cached = values.get(f'CMAKE_{language}_COMPILER')
         if not cached or cached.endswith('-NOTFOUND'):
             continue
-        explicit = env.get(var)
-        current = explicit or default
-        resolved = shutil.which(current, path=path_env)
-        if not resolved and os.path.isabs(current) and os.path.isfile(current):
-            resolved = current
-        if not os.path.isfile(cached):
+        if not _is_managed_compiler_cache_compiler(cached):
+            continue
+        current = env.get(var) or ''
+        if not current or not os.path.isabs(current) or not os.path.isfile(cached):
             return True
-        if explicit and os.path.isabs(explicit):
-            if os.path.normpath(cached) != os.path.normpath(explicit):
-                return True
-        elif resolved:
-            try:
-                if Path(cached).resolve() != Path(resolved).resolve():
-                    return True
-            except OSError:
-                return True
+        if os.path.normpath(cached) != os.path.normpath(current):
+            return True
     for language in ('C', 'CXX'):
         key = f'CMAKE_{language}_COMPILER_LAUNCHER'
         cached = values.get(key)
         if not cached or cached.endswith('-NOTFOUND'):
             continue
+        if not _is_managed_compiler_cache_launcher(cached):
+            continue
         current = env.get(key) or ''
-        if not current or not os.path.isfile(cached):
+        if not current or not os.path.isabs(current) or not os.path.isfile(cached):
             return True
-        if os.path.isabs(current):
-            if os.path.normpath(cached) != os.path.normpath(current):
-                return True
-        else:
-            resolved = shutil.which(current, path=path_env)
-            if not resolved:
-                return True
-            try:
-                if Path(cached).resolve() != Path(resolved).resolve():
-                    return True
-            except OSError:
-                return True
+        if os.path.normpath(cached) != os.path.normpath(current):
+            return True
     return False
 
 
+def _is_safe_target_entry(path, target, target_real):
+    """True iff path stays strictly inside target with no symlink in any segment from target down."""
+    try:
+        rel = path.relative_to(target)
+    except ValueError:
+        return False
+    if not rel.parts or target.is_symlink():
+        return False
+    current = target
+    for part in rel.parts:
+        current = current / part
+        if current.is_symlink():
+            return False
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    return resolved != target_real and resolved.is_relative_to(target_real)
+
+
 def _cargo_cmake_caches(target):
-    """Find CMakeCache.txt files under Cargo build-script out dirs without walking deps/."""
-    if not target.is_dir() or target.is_symlink():
+    """Find CMakeCache.txt files under Cargo build-script out dirs without walking deps/ or symlinks."""
+    if target.is_symlink() or not target.is_dir():
         return []
     build_dirs = []
     try:
@@ -2258,7 +2276,7 @@ def _cargo_cmake_caches(target):
         if entry.is_symlink() or not entry.is_dir():
             continue
         direct = entry / 'build'
-        if direct.is_dir() and not direct.is_symlink():
+        if not direct.is_symlink() and direct.is_dir():
             build_dirs.append(direct)
         else:
             try:
@@ -2269,7 +2287,7 @@ def _cargo_cmake_caches(target):
                 if sub.is_symlink() or not sub.is_dir():
                     continue
                 nested = sub / 'build'
-                if nested.is_dir() and not nested.is_symlink():
+                if not nested.is_symlink() and nested.is_dir():
                     build_dirs.append(nested)
     caches = []
     for build_dir in build_dirs:
@@ -2278,11 +2296,13 @@ def _cargo_cmake_caches(target):
         except OSError:
             continue
         for crate in crates:
+            if crate.is_symlink() or not crate.is_dir():
+                continue
             out_dir = crate / 'out'
             if out_dir.is_symlink() or not out_dir.is_dir():
                 continue
             direct_cache = out_dir / 'CMakeCache.txt'
-            if direct_cache.is_file() and not direct_cache.is_symlink():
+            if not direct_cache.is_symlink() and direct_cache.is_file():
                 caches.append(direct_cache)
             try:
                 out_subs = sorted(out_dir.iterdir())
@@ -2292,29 +2312,40 @@ def _cargo_cmake_caches(target):
                 if out_sub.is_symlink() or not out_sub.is_dir():
                     continue
                 sub_cache = out_sub / 'CMakeCache.txt'
-                if sub_cache.is_file() and not sub_cache.is_symlink():
+                if not sub_cache.is_symlink() and sub_cache.is_file():
                     caches.append(sub_cache)
     return caches
 
 
 def purge_stale_cmake_caches(target, env):
-    """Remove Cargo build-script CMakeCache.txt/CMakeFiles whose compiler or launcher changed.
+    """Remove Cargo build-script CMakeCache.txt/CMakeFiles for stale cpu-gate-managed wrappers.
 
-    When CMAKE_{C,CXX}_COMPILER changes over an existing CMake build dir, CMake deletes its
-    cache and re-runs without preserving CMAKE_INSTALL_PREFIX (breaking crates such as
-    turbojpeg-sys). Clearing stale configure metadata beforehand lets cmake-rs reconfigure
-    cleanly on one-time transitions (pre-fix per-run wrapper paths, toolchain upgrades, or
-    deleted launcher checkouts) while leaving matching caches untouched.
+    When a cpu-gate-managed CMAKE_{C,CXX}_COMPILER changes over an existing CMake build dir,
+    CMake deletes its cache and re-runs without preserving CMAKE_INSTALL_PREFIX (breaking crates
+    such as turbojpeg-sys). Clearing stale configure metadata for cpu-gate-managed wrappers or
+    launchers beforehand lets cmake-rs reconfigure cleanly on one-time transitions (pre-fix
+    per-run wrapper paths, toolchain upgrades, plain-mode switches, or deleted launcher checkouts)
+    while leaving matching caches and independently chosen project compilers/launchers untouched.
     """
+    if target.is_symlink() or not target.is_dir():
+        return []
+    try:
+        target_real = target.resolve()
+    except OSError:
+        return []
     purged = []
     for cache in _cargo_cmake_caches(target):
+        if not _is_safe_target_entry(cache, target, target_real) or not cache.is_file():
+            continue
         values = _parse_cmake_cache(cache)
         if values is None or not _cmake_cache_compiler_stale(values, env):
             continue
         cache_dir = cache.parent
-        remove_tree(cache)
+        if not _is_safe_target_entry(cache_dir, target, target_real):
+            continue
+        cache.unlink()
         cmake_files = cache_dir / 'CMakeFiles'
-        if cmake_files.exists() or cmake_files.is_symlink():
+        if _is_safe_target_entry(cmake_files, target, target_real) and cmake_files.is_dir():
             remove_tree(cmake_files)
         purged.append(str(cache_dir))
     return purged
