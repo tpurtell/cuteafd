@@ -503,6 +503,15 @@ fn ngram_history(eos: u32, ngram_size: usize, tokens: &[u32]) -> NgramHistory {
     NgramHistory(history.split_off(history.len() - context))
 }
 
+/// Per-unit prefill row width (`prefill_shape.unit_rows` when unit prefill is active,
+/// otherwise the monolithic `prefill_rows`).
+pub(super) fn prefill_unit_rows_for(
+    prefill_rows: usize,
+    prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,
+) -> usize {
+    prefill_shape.map_or(prefill_rows, |shape| shape.unit_rows as usize)
+}
+
 /// Packed prefill limits. `packs` is the shared `qwen4::packs_prefill`
 /// predicate (host pricing and admission use the same one). One owner packs
 /// without residual hops; two MoE owners pack across their admitted hop link
@@ -2278,7 +2287,7 @@ impl<'a> Qwen4Engine<'a> {
 
     /// Per-unit prefill row width (`prefill_shape.unit_rows` when unit prefill is active).
     pub(super) fn prefill_unit_rows(&self) -> usize {
-        self.prefill_shape.map_or(self.prefill_rows, |shape| shape.unit_rows as usize)
+        prefill_unit_rows_for(self.prefill_rows, self.prefill_shape)
     }
 
     /// Prefill pipeline depth in waves (`1` locally, `1..=4` with Sparks).

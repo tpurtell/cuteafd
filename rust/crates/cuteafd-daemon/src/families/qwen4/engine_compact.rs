@@ -49,6 +49,32 @@ fn row_count(rows: Scalar) -> Result<usize> {
     }
 }
 
+/// Per-rank row extents of a split core, matching [`CoreCharges::from_package`]:
+/// decode slots hold `decode_rows`, prefill slots hold one prefill unit
+/// (`prefill_unit_rows`, never the multi-wave span `prefill_rows`), and dense
+/// trellis body programs bind for `prefill_unit_rows.max(decode_rows)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CompactRowSizing {
+    decode_rows: usize,
+    prefill_rows: usize,
+    body_rows: usize,
+}
+
+impl CompactRowSizing {
+    fn from_engine(
+        prefill_rows: usize,
+        prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,
+        decode_rows: usize,
+    ) -> Self {
+        let prefill_rows = prefill_unit_rows_for(prefill_rows, prefill_shape);
+        Self { decode_rows, prefill_rows, body_rows: prefill_rows.max(decode_rows) }
+    }
+
+    fn slot_rows(self, index: usize) -> usize {
+        if index == 0 { self.decode_rows } else { self.prefill_rows }
+    }
+}
+
 /// One phase's (decode `[0]`, prefill `[1]`) projection scratch and stage planes on a rank.
 struct Slot<'a> {
     projection: ProjectionScratch<'a>,
@@ -156,18 +182,22 @@ impl<'a> Qwen4Engine<'a> {
         Ok(())
     }
 
+    fn compact_row_sizing(&self) -> CompactRowSizing {
+        CompactRowSizing::from_engine(self.prefill_rows, self.prefill_shape, self.decode_rows)
+    }
+
     fn compact_rank(&self, rank: usize, device: Device<'a>, programs: &'a Programs<'a>, layers: &[&Qwen4Layer<'a>],
         charges: &CoreCharges, fitq_prefill: cuteafd_loader::plan::fitq_prefill::Policy) -> Result<Rank<'a>> {
         let admitted = &charges.ranks[rank];
         if charges.fp8() {
             return self.fp8_rank(rank, device, programs, layers, charges);
         }
-        let body_rows = self.prefill_rows.max(self.decode_rows);
+        let sizing = self.compact_row_sizing();
         let mut projections = BTreeMap::new();
         for weights in layers.iter().flat_map(|layer| layer.trellis_projections().map(|(_, w)| w)) {
             let k = key(weights);
             if projections.contains_key(&k) { continue; }
-            let mut projection = Projection::load_geometry_bits(programs, k.0, k.1, 1, k.3, k.2, body_rows,
+            let mut projection = Projection::load_geometry_bits(programs, k.0, k.1, 1, k.3, k.2, sizing.body_rows,
                 TrellisDType::Bf16)?;
             if fitq_prefill.dense() && weights.codebook == Exl3Codebook::Fitq {
                 projection.program.bind_a8(programs)
@@ -184,7 +214,7 @@ impl<'a> Qwen4Engine<'a> {
         ensure!(admitted_body == projections.keys().copied().collect::<Vec<_>>(),
             "Qwen4 MoE rank {rank} compact projections differ from admission");
         let slot = |index: usize| -> Result<Slot<'a>> {
-            let rows = if index == 0 { self.decode_rows } else { self.prefill_rows };
+            let rows = sizing.slot_rows(index);
             let mut actual: Option<ProjectionScratchLayout> = None;
             for (&(k, n, book, bits), projection) in &projections {
                 let program = &projection.program;
@@ -208,6 +238,7 @@ impl<'a> Qwen4Engine<'a> {
     fn fp8_rank(&self, rank: usize, device: Device<'a>, programs: &'a Programs<'a>, layers: &[&Qwen4Layer<'a>],
         charges: &CoreCharges) -> Result<Rank<'a>> {
         let admitted = &charges.ranks[rank];
+        let sizing = self.compact_row_sizing();
         let mut shapes = layers.iter().flat_map(|layer| layer.split_projections()).map(|(name, w)| match w {
             SplitWeights::Fp8 { shape: [n, k], .. } => Ok((*k, *n)),
             SplitWeights::Trellis(_) => anyhow::bail!("{name}: trellis in an fp8-compact rank"),
@@ -221,8 +252,8 @@ impl<'a> Qwen4Engine<'a> {
         admitted_shapes.sort_unstable();
         admitted_shapes.dedup();
         ensure!(shapes == admitted_shapes, "Qwen4 MoE rank {rank} fp8-compact projections differ from admission");
-        let decode = Fp8Projections::load_decode_base_only(programs, &shapes, self.decode_rows, ProjectionOutput::Bf16)?;
-        let prefill = Fp8Projections::load_base_only(programs, &shapes, self.prefill_rows, ProjectionOutput::Bf16)?;
+        let decode = Fp8Projections::load_decode_base_only(programs, &shapes, sizing.decode_rows, ProjectionOutput::Bf16)?;
+        let prefill = Fp8Projections::load_base_only(programs, &shapes, sizing.prefill_rows, ProjectionOutput::Bf16)?;
         let loaded = decode.program_names().chain(prefill.program_names()).map(str::to_owned)
             .collect::<std::collections::BTreeSet<_>>();
         ensure!(loaded.iter().all(|name| charges.programs.contains(name)),
@@ -233,7 +264,7 @@ impl<'a> Qwen4Engine<'a> {
                 "Qwen4 MoE native FP8 K{k} N{n} scratch exceeds its admitted plane");
         }
         let slot = |index: usize| -> Result<Slot<'a>> {
-            let rows = if index == 0 { self.decode_rows } else { self.prefill_rows };
+            let rows = sizing.slot_rows(index);
             let projection = fp8_scratch(rows);
             ensure!(projection == admitted.projections[index],
                 "Qwen4 MoE rank {rank} loaded/admitted fp8-compact projection scratch differs");
@@ -565,5 +596,147 @@ mod tests {
         assert!(rank.contains("fitq_prefill.dense() && weights.codebook == Exl3Codebook::Fitq"));
         assert!(rank.contains("== admitted.projections[index]") && rank.contains("== admitted.stages[index]"),
             "every slot is the admitted extent before it allocates");
+    }
+
+    #[test]
+    fn multi_wave_compact_and_fp8_sizing_uses_unit_rows_matching_admission() -> anyhow::Result<()> {
+        use cuteafd_ffi::{
+            dense_trellis::{validate_package_geometry_bits, TrellisDType},
+            draft_projection::ProjectionOutput,
+            native_attention::validate_package_geometry,
+        };
+        use cuteafd_loader::families::qwen4::{
+            core_admission::{fp8_scratch, CoreCharges, CoreStageLayout, SplitCore},
+            Qwen4Config,
+        };
+        use cuteafd_loader::formats::{
+            exl3_storage::Exl3Codebook,
+            trellis_core::{CoreProjection, CoreSplit, ProjectionScratchLayout},
+        };
+        use cuteafd_loader::plan::testing::{qwen4_moe_compact_programs, qwen4_moe_fp8_programs};
+        use cuteafd_loader::serving_capacity::PrefillShape;
+        use std::collections::BTreeMap;
+
+        let hf = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
+        ))?;
+        let cfg = Qwen4Config::from_moe_hf(&hf)?;
+
+        // Multi-wave Spark prefill: span_rows = 8256, unit_rows = 2752, waves = 3, decode_rows = 64.
+        let shape = PrefillShape { unit_rows: 2752, waves: 3 };
+        let sizing = super::CompactRowSizing::from_engine(8256, Some(shape), 64);
+        assert_eq!(sizing.decode_rows, 64);
+        assert_eq!(sizing.prefill_rows, 2752);
+        assert_eq!(sizing.body_rows, 2752);
+        assert_eq!((sizing.slot_rows(0), sizing.slot_rows(1)), (64, 2752));
+
+        // 1. Dense-trellis compact_rank parity against CoreCharges::from_package at unit_rows = 2752.
+        let trellis_proj = |stem: &str, n: usize, k: usize| -> CoreProjection {
+            CoreProjection {
+                stem: stem.to_owned(),
+                bits: 8,
+                codebook: Exl3Codebook::Fitq,
+                shape: [n, k],
+                stored_outputs: n,
+                split: CoreSplit::Whole,
+                source_bytes: (n * k) as u64,
+            }
+        };
+        let trellis_core = BTreeMap::from([
+            (
+                "model.language_model.layers.0.linear_attn.in_proj_qkv".to_owned(),
+                trellis_proj("model.language_model.layers.0.linear_attn.in_proj_qkv", 8192, 2048),
+            ),
+            ("lm_head".to_owned(), trellis_proj("lm_head", cfg.vocab_size, 2048)),
+        ]);
+        let trellis_manifest = qwen4_moe_compact_programs(&trellis_core);
+        let trellis_charges = CoreCharges::from_package(
+            &cfg,
+            SplitCore::Trellis(&trellis_core),
+            &[0],
+            1,
+            64,
+            2752,
+            None,
+            cuteafd_loader::plan::fitq_prefill::Policy::Exact,
+            &trellis_manifest,
+        )?;
+        let book = Exl3Codebook::Fitq.native_name(8);
+        assert!(validate_package_geometry_bits(
+            &trellis_manifest, 2048, 8192, 1, 8, book, sizing.body_rows, TrellisDType::Bf16
+        ).is_ok());
+        let span_err = format!(
+            "{:#}",
+            validate_package_geometry_bits(
+                &trellis_manifest, 2048, 8192, 1, 8, book, 8256, TrellisDType::Bf16
+            ).unwrap_err()
+        );
+        assert!(span_err.contains("row-policy live rows"), "span rows (8256) must be rejected: {span_err}");
+        for index in 0..2 {
+            let rows = sizing.slot_rows(index);
+            assert_eq!(CoreStageLayout::new(&cfg, rows)?, trellis_charges.ranks[0].stages[index]);
+            assert_eq!(
+                ProjectionScratchLayout::for_exact_core(2048, 8192, rows, false, book, 8)?,
+                trellis_charges.ranks[0].projections[index],
+            );
+        }
+        assert!(CoreStageLayout::new(&cfg, 8256).is_err(), "span rows (8256) exceed the 4096-row compact stage ceiling");
+
+        // 2. Native block-FP8 fp8_rank parity against CoreCharges::from_package at unit_rows = 2752.
+        let fp8_core = BTreeMap::from([
+            ("model.language_model.layers.0.linear_attn.in_proj_qkv".to_owned(), [8192, 2048]),
+            ("lm_head".to_owned(), [cfg.vocab_size, 2048]),
+        ]);
+        let fp8_manifest = qwen4_moe_fp8_programs(&fp8_core, false);
+        let fp8_charges = CoreCharges::from_package(
+            &cfg,
+            SplitCore::Fp8(&fp8_core),
+            &[0],
+            1,
+            64,
+            2752,
+            None,
+            cuteafd_loader::plan::fitq_prefill::Policy::Exact,
+            &fp8_manifest,
+        )?;
+        assert!(validate_package_geometry(&fp8_manifest, 2048, 8192, sizing.prefill_rows, ProjectionOutput::Bf16).is_ok());
+        assert!(validate_package_geometry(&fp8_manifest, 2048, 8192, 8256, ProjectionOutput::Bf16).is_err());
+        for index in 0..2 {
+            let rows = sizing.slot_rows(index);
+            assert_eq!(CoreStageLayout::new(&cfg, rows)?, fp8_charges.ranks[0].stages[index]);
+            assert_eq!(fp8_scratch(rows), fp8_charges.ranks[0].projections[index]);
+        }
+
+        // Narrow unit prefill where unit_rows < decode_rows: body_rows still honors max(unit_rows, decode_rows),
+        // while the prefill slot keeps unit_rows to match CoreCharges::from_package.
+        let narrow = super::CompactRowSizing::from_engine(64, Some(PrefillShape { unit_rows: 32, waves: 2 }), 64);
+        assert_eq!((narrow.decode_rows, narrow.prefill_rows, narrow.body_rows), (64, 32, 64));
+        assert_eq!((narrow.slot_rows(0), narrow.slot_rows(1)), (64, 32));
+
+        // Monolithic / no prefill_shape fallback uses prefill_rows directly.
+        let mono = super::CompactRowSizing::from_engine(4096, None, 64);
+        assert_eq!((mono.decode_rows, mono.prefill_rows, mono.body_rows), (64, 4096, 4096));
+        assert_eq!((mono.slot_rows(0), mono.slot_rows(1)), (64, 4096));
+        Ok(())
+    }
+
+    #[test]
+    fn compact_and_fp8_ranks_bind_prefill_unit_rows_never_span_rows() {
+        let source = include_str!("engine_compact.rs");
+        let prod = source.split("#[cfg(test)]").next().unwrap();
+        let compact_rank = prod.split("fn compact_rank(").nth(1).unwrap().split("fn fp8_rank(").next().unwrap();
+        let fp8_rank = prod.split("fn fp8_rank(").nth(1).unwrap().split("fn compact_slot_alloc(").next().unwrap();
+        for (name, body) in [("compact_rank", compact_rank), ("fp8_rank", fp8_rank)] {
+            assert!(!body.contains("self.prefill_rows"),
+                "{name} must size against prefill_unit_rows(), never multi-wave span self.prefill_rows");
+            assert!(body.contains("let sizing = self.compact_row_sizing();"),
+                "{name} must derive row extents from compact_row_sizing()");
+            assert!(body.contains("let rows = sizing.slot_rows(index);"),
+                "{name} must size slots via sizing.slot_rows(index)");
+        }
+        assert!(compact_rank.contains("sizing.body_rows"),
+            "compact_rank must bind dense trellis projections at sizing.body_rows");
+        assert!(fp8_rank.contains("Fp8Projections::load_base_only(programs, &shapes, sizing.prefill_rows,"),
+            "fp8_rank must bind native FP8 prefill projections at sizing.prefill_rows");
     }
 }
