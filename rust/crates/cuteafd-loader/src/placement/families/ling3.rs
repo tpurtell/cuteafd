@@ -17,6 +17,7 @@
 //! | `ling3.r{g}.experts.{n}` | onboarding GPUs | header-exact routed layers `[..n]` (whole, or TP2 halves) |
 //! | `ling3.spark{r}.experts.{n}` | Spark ranks | header-exact LayerShard slices of layers `[n..]` |
 //! | `ling3.spark{r}.experts.{n}.execution`, `.staging` | Spark ranks | K4 class banks and pinned routes |
+//! | `ling3.spark{r}.io.*` | Spark ranks | worker intake, exchange, indices, rings and response prefix |
 //! | `ling3.spark{r}.runtime` | Spark ranks | shared worker residual |
 //! | `ling3.vision.*` | Spark rank 0, else GPU 0 | header-exact tower + projector arena and scratch |
 //! | graph envelope | each GPU | provisional assumed allowance until the W1 census |
@@ -384,7 +385,23 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             components.extend(fixed(format!("ling3.spark{rank}.runtime"), spark(rank), runtime, Lifetime::RESIDENT,
                 Category::Runtime, cuteafd_core::memory_layout::spark_runtime_reserve_group(), maximum));
         }
-        for link in spark_link(cfg, inv.sparks, s)? {
+        // Prepared links charge coordinator buffers. Each selected worker also
+        // owns rings and a shared intake/exchange across its connections.
+        let links = spark_link(cfg, inv.sparks, s)?;
+        let endpoints: Vec<_> = links.iter().map(|link| link.geometry().endpoints.endpoint).collect();
+        let working = placement::SparkWorkingSet { rtx_layers: Vec::new(), spark_layers: layers,
+            spark_ranks: inv.sparks, prefill_lanes: 1 };
+        let rings = links.first().ok_or_else(|| invalid("missing Ling Spark endpoint"))?.geometry().endpoints.rings;
+        for rank in working.selected_ranks() {
+            let io = working.rank_endpoints_io(rank, geometry(cfg), &endpoints, rings)
+                .map_err(|error| invalid(format!("Ling Spark worker transport: {error:?}")))?;
+            for (name, bytes) in [("intake", io.intake), ("exchange", io.host_exchange),
+                ("indices", io.row_indices), ("rings", io.mapped_rings), ("prefix", io.endpoint_staging)] {
+                components.extend(fixed(format!("ling3.spark{rank}.io.{name}"), spark(rank), bytes,
+                    live, Category::Transport, name, maximum));
+            }
+        }
+        for link in links {
             components.extend(link.components(maximum)?);
         }
     }
