@@ -129,6 +129,7 @@ pub(crate) fn prepare<'a>(
         use crate::shared::decode_graph::DecodeGraphState;
         use cuteafd_loader::serving_capacity::inkling2_mini_graphs;
         let keys = inkling2_mini_graphs::KeySpace::for_config(options.sequences, options.decode_rows as usize, taps);
+        // Graph state only reads whether a reserve is charged; the exact-row census decides it.
         let policy = inkling2_mini_graphs::policy(0, keys, options.decode_graphs)?;
         let facts = super::live::facts(DecodeGraphState::effective(options.decode_graphs, [policy]),
             options.kv_format, options.swa_format, options.decode_rows as usize)?;
@@ -199,6 +200,7 @@ pub(crate) fn prepare<'a>(
         },
         prefill: options.prefill,
         decode_graphs: options.decode_graphs,
+        decode_graph_buckets: bucketed,
         decode_rows: options.decode_rows,
         context_tokens: options.context_tokens,
         pool_tokens: options.pool_tokens,
@@ -477,7 +479,7 @@ pub(crate) fn whole<'a>(
         inputs.sequences,
         decode_rows,
         inputs.drafter.is_some() || inputs.dflash.is_some(),
-    );
+    ).bucketed(decode_rows, bucketed);
     let graph_policy = cuteafd_loader::serving_capacity::inkling2_mini_graphs::policy(0, graph_keys, decode_graphs)?;
     ensure!(
         inputs.graph_reserve == graph_policy.bytes,

@@ -115,6 +115,8 @@ pub(super) fn layout(
             .unwrap_or(ArchContext::for_device("sm_120", card.physical_bytes).sms) as usize,
     });
 
+    let decode_graph_buckets = crate::families::inkling2::buckets_resolved(true, opts.decode_graph_buckets,
+        opts.decode_graphs, opts.decode_rows, opts.inkling_kv, opts.inkling_swa_kv, 1, manifest.as_deref());
     let request = FactsRequest {
         vision: report.vision,
         vision_replicas: opts.vision_replicas,
@@ -132,7 +134,7 @@ pub(super) fn layout(
         manifest,
         coordinator: Coordinator::Planned { card },
         prefill: shape,
-        decode_graphs: opts.decode_graphs, decode_rows: opts.decode_rows,
+        decode_graphs: opts.decode_graphs, decode_graph_buckets, decode_rows: opts.decode_rows,
         context_tokens: opts.context_tokens,
         pool_tokens: opts.pool_tokens,
         target_pool_tokens: opts.target_pool_tokens,

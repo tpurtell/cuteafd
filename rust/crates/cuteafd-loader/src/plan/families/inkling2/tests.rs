@@ -1139,7 +1139,7 @@ fn inkling_bms_private_full_solver_small_tp1_tp2() -> anyhow::Result<()> {
                 manifest_path:None,manifest:Some(manifest.clone()),
                 coordinator:Coordinator::Measured {samples:vec![(96<<30,96<<30,95<<30);gpus],loaded_code:vec![0;gpus]},
                 attention:AttentionPlacement::Heads,spark_ranks:2,spark_bytes:1<<40,
-                prefill:shape,decode_graphs:false,decode_rows:64,context_tokens:4096,pool_tokens:Some(8192),target_pool_tokens:None,
+                prefill:shape,decode_graphs:false,decode_graph_buckets:false,decode_rows:64,context_tokens:4096,pool_tokens:Some(8192),target_pool_tokens:None,
                 sequences:4,host:(512<<30,480<<30),host_cache_bytes:Some(512<<20),prefix_entries:8,prefix_mark_budget:2<<30,
                 replies:cuteafd_core::spark_reply::SparkReplyFormats::default(),
                 head:crate::plan::layout::LayoutOptions::default().bf16_target_head,expert_usage:false,

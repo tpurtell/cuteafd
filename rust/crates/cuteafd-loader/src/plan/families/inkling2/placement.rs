@@ -93,10 +93,12 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         sms: opts.physical_sms.unwrap_or(crate::placement::ArchContext::for_device("sm_120",
             cards.last().map_or(96 << 30, |card| card.physical_bytes)).sms) as usize,
     });
+    let decode_graph_buckets = crate::families::inkling2::buckets_resolved(false, opts.decode_graph_buckets,
+        opts.decode_graphs, opts.decode_rows, opts.inkling_kv, opts.inkling_swa_kv, gpus, manifest.as_deref());
     let request = FactsRequest { target_pool_tokens: opts.target_pool_tokens, vision: report.vision, vision_replicas: opts.vision_replicas,
         media_cache_bytes: opts.media_cache_bytes, checkpoint: input.checkpoint(), catalog, cfg, kv_format: opts.inkling_kv, swa_format: opts.inkling_swa_kv, drafter, manifest_path: manifest_path.as_deref(),
         manifest, coordinator: Coordinator::Planned { cards: cards.clone() }, attention, spark_ranks: ranks,
-        spark_bytes, prefill: shape, decode_graphs: opts.decode_graphs, decode_rows: opts.decode_rows, context_tokens: opts.context_tokens, pool_tokens: opts.pool_tokens, sequences,
+        spark_bytes, prefill: shape, decode_graphs: opts.decode_graphs, decode_graph_buckets, decode_rows: opts.decode_rows, context_tokens: opts.context_tokens, pool_tokens: opts.pool_tokens, sequences,
         host, host_cache_bytes: opts.host_cache_bytes, prefix_entries: opts.prefix_entries("inkling2"),
         prefix_mark_budget: opts.mimo_prefix_mark_bytes,
         replies: opts.spark_reply_formats, head: opts.bf16_target_head, expert_usage: opts.expert_usage,

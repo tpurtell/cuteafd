@@ -17,6 +17,37 @@ pub const DEFAULT_KV: cuteafd_core::GqaRowServingLayout = cuteafd_core::GqaRowSe
 /// Sliding-window ring records for Inkling 2 Small and Inkling 2 Mini when a launch names none (`SWA_KV_CACHE=i8`).
 pub const DEFAULT_SWA_KV: cuteafd_core::GqaRowServingLayout = cuteafd_core::GqaRowServingLayout::I8;
 
+/// Whether an Inkling 2 (`mini == false`) or Inkling 2 Mini launch resolves zero-waste
+/// bucketed decode graphs (#650), so admission charges the bucketed graph census. This is
+/// the engine's pre-weight rule (`cuteafd-daemon` `families/inkling2*/live.rs` `decide`):
+/// graphs on, `on` or a qualified `auto`, at most 64 decode rows, a non-BMS global record,
+/// an `i8` / `bf16` SWA record, and the family's decode attention twin in the installed
+/// `PROGRAMS.json` (no manifest proves nothing, so the exact-row census is charged).
+pub fn buckets_resolved(mini: bool, mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
+    decode_graphs: bool, decode_rows: u32, global: cuteafd_core::GqaRowServingLayout,
+    swa: cuteafd_core::GqaRowServingLayout, parts: usize, manifest: Option<&serde_json::Value>) -> bool {
+    use crate::serving_capacity::decode_graph_buckets::BucketsMode;
+    let qualified = if mini { crate::serving_capacity::inkling2_mini_graphs::BUCKETS_QUALIFIED }
+        else { crate::serving_capacity::inkling2_graphs::BUCKETS_QUALIFIED };
+    let requested = match mode { BucketsMode::Off => false, BucketsMode::Auto => qualified, BucketsMode::On => true };
+    if !(requested && decode_graphs && buckets_eligible(global, swa, decode_rows as usize)) {
+        return false;
+    }
+    let family = if mini { "inkling2_mini" } else { "inkling2" };
+    let tp = if parts == 2 { "_tp2" } else { "" };
+    let twin = format!("{family}_global_attention_decode_{}_v2_m64{tp}_live", global.program_tag());
+    manifest.and_then(|manifest| manifest["programs"].as_array()).is_some_and(|programs| programs.iter()
+        .any(|entry| entry["name"].as_str() == Some(twin.as_str()) && entry["params"]["live_rows"].as_bool() == Some(true)))
+}
+
+/// The record and width rule both Inkling families bucket under (#650): BMS pages, SWA
+/// records other than `i8` / `bf16` and more than 64 decode rows stay exact-row.
+pub fn buckets_eligible(global: cuteafd_core::GqaRowServingLayout, swa: cuteafd_core::GqaRowServingLayout,
+    decode_rows: usize) -> bool {
+    use cuteafd_core::GqaRowServingLayout as Layout;
+    global.bms_layout().is_none() && matches!(swa, Layout::Bf16 | Layout::I8) && decode_rows <= 64
+}
+
 /// Record-dependent target exports must agree with the selected global
 /// format, independently selected local ring, head partition and bound decode capacities.
 /// Other target operations retain the existing offline code-estimate policy.
@@ -321,5 +352,40 @@ mod program_selection_tests {
             }
         }
         assert!(!selected_draft_program("inkling_draft_kv_store_k8_bf16", None));
+    }
+}
+
+#[cfg(test)]
+mod bucket_census_tests {
+    use super::buckets_resolved;
+    use crate::serving_capacity::decode_graph_buckets::BucketsMode::{Auto, Off, On};
+    use cuteafd_core::GqaRowServingLayout as Kv;
+
+    fn manifest(names: &[&str]) -> serde_json::Value {
+        serde_json::json!({"programs": names.iter().map(|name| serde_json::json!({
+            "name": name, "params": {"live_rows": name.ends_with("_live")}})).collect::<Vec<_>>()})
+    }
+
+    /// The bucketed census is charged only where the engine resolves buckets: graphs on,
+    /// `on` or qualified `auto`, an eligible record and width, and the twin installed.
+    #[test]
+    fn buckets_charge_only_where_the_engine_resolves_them() {
+        let small = manifest(&["inkling2_global_attention_decode_i8_v2_m64_live",
+            "inkling2_global_attention_decode_i8_v2_m64_tp2_live"]);
+        let mini = manifest(&["inkling2_mini_global_attention_decode_i8_v2_m64_live"]);
+        for mode in [Auto, On] {
+            assert!(buckets_resolved(false, mode, true, 64, Kv::I8, Kv::I8, 1, Some(&small)));
+            assert!(buckets_resolved(false, mode, true, 16, Kv::I8, Kv::I8, 2, Some(&small)));
+            assert!(buckets_resolved(true, mode, true, 64, Kv::I8, Kv::I8, 1, Some(&mini)));
+        }
+        assert!(!buckets_resolved(false, Off, true, 64, Kv::I8, Kv::I8, 1, Some(&small)));
+        assert!(!buckets_resolved(false, Auto, false, 64, Kv::I8, Kv::I8, 1, Some(&small)));
+        assert!(!buckets_resolved(false, Auto, true, 128, Kv::I8, Kv::I8, 1, Some(&small)));
+        assert!(!buckets_resolved(false, Auto, true, 64, Kv::I4m, Kv::I8, 1, Some(&small)));
+        assert!(!buckets_resolved(false, Auto, true, 64, Kv::Fp8, Kv::I8, 1, Some(&small)), "no fp8 twin installed");
+        assert!(!buckets_resolved(false, Auto, true, 64, Kv::I8, Kv::I8, 1, None));
+        assert!(!buckets_resolved(true, Auto, true, 64, Kv::I8, Kv::I8, 1, Some(&small)), "Small twins never prove Mini");
+        assert!(!buckets_resolved(false, Auto, true, 64, Kv::I8, Kv::I8, 1,
+            Some(&manifest(&["inkling2_global_attention_decode_i8_v2_m64"]))), "an exact program is no twin");
     }
 }

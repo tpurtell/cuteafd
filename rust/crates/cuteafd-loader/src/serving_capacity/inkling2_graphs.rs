@@ -14,10 +14,28 @@ fn working_set(rank: usize, ranks: usize) -> Option<u64> {
     }
 }
 
-fn resolve(rank: usize, ranks: usize, enabled: bool, total: Option<&str>,
+/// Whether `--decode-graph-buckets auto` buckets Inkling 2 (#650): bitwise `spec == decode`,
+/// lossless, fidelity, graph-memory and ABBA qualification passed on inkling2-exl3-min.
+pub const BUCKETS_QUALIFIED: bool = true;
+
+/// Zero-waste bucketed sections (#650) key the shared rung instead of the exact row count.
+/// EXL3 K4 MC original, 1 RTX + 4 Sparks, dSpark, i8/i8 KV, C16, 64 decode rows (#650): the
+/// charged arena settled at 138 MiB from the first window to the last of a C1/C8/C16 sweep
+/// with 0 captures, misses, evictions and donor rekeys, where the exact-row arm sat at its
+/// 376 MiB cap and rekeyed donors in every window. 2 RTX has no bucketed census and charges
+/// the exact-row table (an upper bound).
+fn bucketed_working_set(rank: usize, ranks: usize) -> Option<u64> {
+    match (ranks, rank) {
+        (1, 0) => Some(138 * MIB),
+        _ => None,
+    }
+}
+
+fn resolve(rank: usize, ranks: usize, enabled: bool, buckets: bool, total: Option<&str>,
     extra: Option<&str>, cap: Option<&str>) -> Result<Resolved, Error> {
     if !enabled { return Ok(graph_reserve::disabled(rank)); }
-    let Some(base) = working_set(rank, ranks) else {
+    let measured = buckets.then(|| bucketed_working_set(rank, ranks)).flatten().or_else(|| working_set(rank, ranks));
+    let Some(base) = measured else {
         return graph_reserve::resolve_envelope(total, extra, cap, rank,
             graph_reserve::envelope_bytes(graph_reserve::GraphFamily::Inkling2, ranks, rank));
     };
@@ -35,17 +53,19 @@ fn resolve(rank: usize, ranks: usize, enabled: bool, total: Option<&str>,
     Ok(policy)
 }
 
-/// `decode_graphs` is `--decode-graphs` (default on); off charges nothing.
-pub fn policy(rank: usize, ranks: usize, decode_graphs: bool) -> Result<Resolved, Error> {
+/// `decode_graphs` is `--decode-graphs` (default on); off charges nothing. `buckets` (from
+/// [`crate::families::inkling2::buckets_resolved`], or the engine's startup decision) charges
+/// the bucketed census where one was measured for the layout and rank.
+pub fn policy(rank: usize, ranks: usize, decode_graphs: bool, buckets: bool) -> Result<Resolved, Error> {
     if !decode_graphs {
-        return resolve(rank, ranks, false, None, None, None);
+        return resolve(rank, ranks, false, buckets, None, None, None);
     }
     let read = |key: &'static str| match std::env::var(format!("CUTEAFD_{key}")) {
         Ok(value) => Ok(Some(value)),
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(_) => Err(Error::Environment { key }),
     };
-    resolve(rank, ranks, true, read("GPU_GRAPH_RESERVE")?.as_deref(),
+    resolve(rank, ranks, true, buckets, read("GPU_GRAPH_RESERVE")?.as_deref(),
         read("GPU_GRAPH_RESERVE_EXTRA")?.as_deref(), read("GPU_GRAPH_RESERVE_EXTRA_CAP")?.as_deref())
 }
 
@@ -56,7 +76,7 @@ mod tests {
     #[test]
     fn measured_working_sets_charge_one_margin() {
         for (ranks, rank, base, total) in [(1, 0, 302, 398), (2, 0, 358, 454), (2, 1, 144, 240)] {
-            let policy = resolve(rank, ranks, true, None, None, None).unwrap();
+            let policy = resolve(rank, ranks, true, false, None, None, None).unwrap();
             assert_eq!(policy.base_bytes, base * MIB);
             assert_eq!(policy.effective_extra_bytes, 96 * MIB);
             assert_eq!(policy.bytes, total * MIB);
@@ -64,16 +84,30 @@ mod tests {
     }
 
     #[test]
+    fn bucketed_census_charges_where_measured_and_exact_rows_elsewhere() {
+        let bucketed = resolve(0, 1, true, true, None, None, None).unwrap();
+        assert_eq!(bucketed.base_bytes, 138 * MIB);
+        assert_eq!(bucketed.bytes, (138 + 96) * MIB);
+        assert!(bucketed.bytes < resolve(0, 1, true, false, None, None, None).unwrap().bytes);
+        for rank in 0..2 {
+            assert_eq!(resolve(rank, 2, true, true, None, None, None).unwrap(),
+                resolve(rank, 2, true, false, None, None, None).unwrap(), "2 RTX has no bucketed census");
+        }
+        assert_eq!(resolve(0, 1, false, true, None, None, None).unwrap().bytes, 0);
+        assert_eq!(resolve(0, 1, true, true, Some("62MiB"), None, None).unwrap().bytes, 62 * MIB);
+    }
+
+    #[test]
     fn graph_off_and_user_overrides_keep_shared_semantics() {
-        let pick = |rank, enabled, total, extra, cap| resolve(rank, 2, enabled, total, extra, cap).unwrap().bytes / MIB;
+        let pick = |rank, enabled, total, extra, cap| resolve(rank, 2, enabled, false, total, extra, cap).unwrap().bytes / MIB;
         assert_eq!(pick(0, false, Some("4GiB"), None, None), 0);
         assert_eq!(pick(0, true, Some("0"), None, None), 0);
         assert_eq!(pick(1, true, Some("gpu0=0,gpu1=62MiB"), None, None), 62);
         assert_eq!(pick(0, true, Some("gpu1=62MiB"), None, None), 454);
         assert_eq!(pick(0, true, None, Some("gpu1=20MiB"), Some("10MiB")), 368);
         assert_eq!(pick(1, true, None, Some("20MiB"), Some("15MiB")), 159);
-        assert!(resolve(0, 1, true, Some("0"), Some("30MiB"), None).is_err());
+        assert!(resolve(0, 1, true, false, Some("0"), Some("30MiB"), None).is_err());
         // A rank count without a census charges the family envelope, never 0.
-        assert_eq!(resolve(2, 3, true, None, None, None).unwrap().bytes, 454 * MIB);
+        assert_eq!(resolve(2, 3, true, false, None, None, None).unwrap().bytes, 454 * MIB);
     }
 }

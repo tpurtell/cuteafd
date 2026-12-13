@@ -144,8 +144,9 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     // the sampled pre-weight code. Off probes nothing; on fails closed and auto falls back to exact rows.
     let bucketed = {
         use crate::shared::decode_graph::DecodeGraphState;
+        // Graph state only reads whether a reserve is charged; the exact-row census decides it.
         let policies = (0..gpus).map(|rank| cuteafd_loader::serving_capacity::inkling2_graphs::policy(
-            rank, gpus, options.decode_graphs)).collect::<std::result::Result<Vec<_>, _>>()?;
+            rank, gpus, options.decode_graphs, false)).collect::<std::result::Result<Vec<_>, _>>()?;
         let facts = super::live::facts(DecodeGraphState::effective(options.decode_graphs, policies),
             options.kv_format, options.swa_format, gpus, options.decode_rows as usize)?;
         super::live::decide(options.decode_graph_buckets, &facts, &super::live::static_edges(),
@@ -228,7 +229,7 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
         kv_cache,sms:library.sm_count().unwrap_or(1) as usize}), checkpoint, catalog: &catalog, cfg, manifest_path: Some(options.manifest), manifest: Some(manifest),
         coordinator: Coordinator::Measured { samples, loaded_code: vec![0; gpus] }, attention: AttentionPlacement::Heads,
         spark_ranks: options.peers.len(), spark_bytes: cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(&options.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?.into_iter().max().unwrap_or(0),
-        prefill: options.prefill, decode_graphs: options.decode_graphs, decode_rows: options.decode_rows, context_tokens: options.context_tokens, pool_tokens: options.pool_tokens,
+        prefill: options.prefill, decode_graphs: options.decode_graphs, decode_graph_buckets: bucketed, decode_rows: options.decode_rows, context_tokens: options.context_tokens, pool_tokens: options.pool_tokens,
         sequences: options.sequences, host, host_cache_bytes,
         prefix_entries: options.prefix.prefix_cache_entries as u64,
         prefix_mark_budget: options.prefix.prefix_cache_mark_mib as u64 * (1 << 20),
@@ -443,7 +444,7 @@ pub(crate) fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<
     // graph controller starts from the same non-graph allocation baseline.
     use super::graphs::DecodeGraphs;
     use cuteafd_loader::serving_capacity::inkling2_graphs;
-    let policies = (0..inputs.gpus).map(|rank| inkling2_graphs::policy(rank, inputs.gpus, decode_graphs))
+    let policies = (0..inputs.gpus).map(|rank| inkling2_graphs::policy(rank, inputs.gpus, decode_graphs, bucketed))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let attach = |rank: usize, stream: &crate::shared::memory::device::Stream<'a>| {
         let policy = policies[rank];

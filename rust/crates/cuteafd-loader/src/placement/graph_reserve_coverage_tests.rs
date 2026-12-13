@@ -310,7 +310,7 @@ fn measured_maxima() -> Vec<(GraphFamily, usize, Vec<u64>)> {
         let ergo_values = (0..ranks).map(|rank| crate::serving_capacity::ergo_graphs::reserve_policy(ranks, rank, true).unwrap().bytes)
             .collect::<Vec<_>>();
         push(Ergo, ergo_values);
-        push(Inkling2, (0..ranks).map(|rank| crate::serving_capacity::inkling2_graphs::policy(rank, ranks, true).unwrap().bytes).collect());
+        push(Inkling2, (0..ranks).map(|rank| crate::serving_capacity::inkling2_graphs::policy(rank, ranks, true, false).unwrap().bytes).collect());
     }
     for (gpus, attention, wire) in [(1, AttentionPlacement::Heads, None), (2, AttentionPlacement::Heads, None),
         (2, AttentionPlacement::Layers, Some(crate::families::minimax_m3::execution::WirePrecision::F32))] {
@@ -385,7 +385,7 @@ fn reachable_resolver_inputs_never_yield_zero_with_graphs_on() {
                     assert!(crate::serving_capacity::ernie55_graphs::reserve_policy(None, ranks, rank, true).unwrap().bytes > 0,
                         "ERNIE 5.5 Flash envelope {ranks}x + {sparks} Sparks");
                 }
-                assert!(crate::serving_capacity::inkling2_graphs::policy(rank, ranks, true).unwrap().bytes > 0);
+                assert!(crate::serving_capacity::inkling2_graphs::policy(rank, ranks, true, false).unwrap().bytes > 0);
                 assert!(crate::serving_capacity::ergo_graphs::reserve_policy(ranks, rank, true).unwrap().bytes > 0);
                 assert_eq!(
                     crate::serving_capacity::ergo_graphs::reserve_policy(ranks, rank, false).unwrap(),

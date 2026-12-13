@@ -66,6 +66,10 @@ pub struct FactsRequest<'a> {
     pub prefill: PrefillShape,
     /// `--decode-graphs` (default on): off charges no graph reserve.
     pub decode_graphs: bool,
+    /// Whether the launch resolves zero-waste bucketed decode graphs (#650): the engine's
+    /// startup decision at serve, [`crate::families::inkling2::buckets_resolved`] when
+    /// planning. Charges the bucketed graph census.
+    pub decode_graph_buckets: bool,
     /// Admitted per-lane decode/verify row budget (`DECODE_ROWS`, 1..=128).
     pub decode_rows: u32,
     pub context_tokens: u64,
@@ -315,7 +319,7 @@ fn gather_target(request: &FactsRequest<'_>, weights: SelectedWeights,
         request.sequences,
         decode_rows as usize,
         request.drafter.is_some() || request.dflash.is_some(),
-    );
+    ).bucketed(decode_rows as usize, request.decode_graph_buckets);
     let graph_reserve = crate::serving_capacity::inkling2_mini_graphs::policy(0, graph_keys, request.decode_graphs)
         .map_err(|error| refused(format!("Inkling 2 Mini graph reserve refused: {error}"), "Fix GPU_GRAPH_RESERVE."))?
         .bytes;

@@ -16,6 +16,11 @@ const MIB: u64 = 1 << 20;
 /// - Largest single capture and step growth: `10 MiB` (`10,485,760 B`; 20 of
 ///   128 keys crossed five 2 MiB slabs, 83 crossed four, 25 crossed three).
 pub const PER_KEY_BYTES: u64 = 1_063_256_064 / 128;
+
+/// Whether `--decode-graph-buckets auto` buckets Inkling 2 Mini (#650): bitwise
+/// `spec == decode`, lossless, fidelity, graph-memory and ABBA qualification passed on
+/// inkling2-mini-1x-rtx.
+pub const BUCKETS_QUALIFIED: bool = true;
 pub const STEP_GROWTH_BYTES: u64 = 10 * MIB;
 pub const CAPTURE_GROWTH_BYTES: u64 = 10 * MIB;
 
@@ -29,9 +34,13 @@ pub struct KeySpace {
     pub decode_keys: usize,
     /// Speculative verify row keys `1..=verify_keys` (`decode_rows` with drafter, `0` without).
     pub verify_keys: usize,
+    /// Zero-waste buckets (#650): the bank captures one key per distinct rung of the shared
+    /// ladder (clamped at `decode_rows`) those rows map to, not one per row.
+    pub buckets: Option<usize>,
 }
 
 impl KeySpace {
+    /// Exact-row keys for this configuration.
     pub const fn for_config(max_sequences: u64, decode_rows: usize, has_draft: bool) -> Self {
         let cap = if decode_rows == 0 { 1 } else { decode_rows };
         let decode_keys = if max_sequences == 0 {
@@ -44,11 +53,22 @@ impl KeySpace {
         Self {
             decode_keys,
             verify_keys: if has_draft { decode_rows } else { 0 },
+            buckets: None,
         }
     }
 
-    pub const fn total_keys(self) -> usize {
-        self.decode_keys + self.verify_keys
+    /// The same rows keyed on zero-waste buckets when `buckets` (the bank's mode).
+    pub fn bucketed(self, decode_rows: usize, buckets: bool) -> Self {
+        Self { buckets: buckets.then_some(decode_rows.max(1)), ..self }
+    }
+
+    /// Graph keys the bank captures: every exact row key, or each distinct rung.
+    pub fn total_keys(self) -> usize {
+        let Some(decode_rows) = self.buckets else { return self.decode_keys + self.verify_keys };
+        let rungs = |keys: usize| (1..=keys.min(decode_rows))
+            .map(|rows| super::decode_graph_buckets::zero_waste_row_bucket(rows, decode_rows))
+            .collect::<std::collections::BTreeSet<_>>().len();
+        rungs(self.decode_keys) + rungs(self.verify_keys)
     }
 }
 
@@ -123,11 +143,11 @@ mod tests {
             let keys = KeySpace::for_config(sequences, decode_rows, has_draft);
             assert_eq!(keys.total_keys(), total_keys);
             if sequences == 64 && decode_rows == 128 && has_draft {
-                assert_eq!(keys, KeySpace { decode_keys: 64, verify_keys: 128 });
+                assert_eq!(keys, KeySpace { decode_keys: 64, verify_keys: 128, buckets: None });
                 assert_eq!(keys.total_keys() as u64 * PER_KEY_BYTES, 1_594_884_096);
             }
             if sequences == 64 && decode_rows == 128 && !has_draft {
-                assert_eq!(keys, KeySpace { decode_keys: 64, verify_keys: 0 });
+                assert_eq!(keys, KeySpace { decode_keys: 64, verify_keys: 0, buckets: None });
             }
             let ws = working_set(keys);
             assert_eq!(ws.w1, w1_mib * MIB, "seq={sequences} rows={decode_rows} draft={has_draft}");
@@ -140,10 +160,32 @@ mod tests {
         }
     }
 
+    /// Bucketed banks capture one key per rung: C16 with a drafter is 4 decode rungs
+    /// (1, 4, 8, 16) plus 7 verify rungs, the 11 graphs the #650 qualification captured
+    /// (69.2 MB charged, under this 88 MiB W1).
+    #[test]
+    fn bucketed_key_space_counts_rungs() {
+        for (sequences, decode_rows, has_draft, keys, w1_mib, hard_mib) in [
+            (16, 64, true, 11, 88, 204),
+            (1, 64, true, 8, 64, 180),
+            (64, 64, true, 14, 112, 228),
+            (16, 64, false, 4, 32, 148),
+            (24, 24, true, 10, 80, 196),
+        ] {
+            let space = KeySpace::for_config(sequences, decode_rows, has_draft).bucketed(decode_rows, true);
+            assert_eq!(space.total_keys(), keys, "seq={sequences} rows={decode_rows} draft={has_draft}");
+            assert_eq!(working_set(space).w1, w1_mib * MIB);
+            assert_eq!(resolve(0, space, true, None, None, None).unwrap().bytes, hard_mib * MIB);
+            let exact = KeySpace::for_config(sequences, decode_rows, has_draft);
+            assert_eq!(exact.bucketed(decode_rows, false), exact);
+            assert!(space.total_keys() <= exact.total_keys());
+        }
+    }
+
     #[test]
     fn mini_working_set_clamps_sequences_and_honors_overrides() {
-        assert_eq!(KeySpace::for_config(0, 64, true), KeySpace { decode_keys: 1, verify_keys: 64 });
-        assert_eq!(KeySpace::for_config(128, 64, true), KeySpace { decode_keys: 64, verify_keys: 64 });
+        assert_eq!(KeySpace::for_config(0, 64, true), KeySpace { decode_keys: 1, verify_keys: 64, buckets: None });
+        assert_eq!(KeySpace::for_config(128, 64, true), KeySpace { decode_keys: 64, verify_keys: 64, buckets: None });
         let keys = KeySpace::for_config(64, 64, true);
         assert_eq!(resolve(0, keys, false, Some("2GiB"), None, None).unwrap().bytes, 0);
         assert_eq!(resolve(0, keys, true, Some("0"), None, None).unwrap().bytes, 0);

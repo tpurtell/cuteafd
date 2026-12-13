@@ -42,7 +42,7 @@ pub(crate) const FAMILY: &str = "inkling2_mini";
 /// Inkling 2 Mini bucketed decode graphs cleared bitwise `spec == decode`, lossless,
 /// fidelity, graph-memory and ABBA qualification on the inkling2-mini-1x-rtx card (#650), so
 /// the default `auto` resolves like `on` and falls back to exact rows instead of failing.
-pub(crate) const QUALIFIED: bool = true;
+pub(crate) const QUALIFIED: bool = cuteafd_loader::serving_capacity::inkling2_mini_graphs::BUCKETS_QUALIFIED;
 
 /// The drafter's mid-step entry taps run inside the monolithic graph on the native live
 /// narrow and row-copy kernels (the head, greedy selection and the drafter forward stay
@@ -355,6 +355,19 @@ mod tests {
         assert!(abi().load_narrow_f32_bf16 && abi().copy_rows, "the taps' live kernels are required ABI");
         let taps = include_str!("draft_taps.rs");
         assert!(taps.contains("f32_bf16_narrow()?.launch_live(") && taps.contains("copy.launch_rows_live("));
+    }
+
+    /// Planning charges the bucketed census under the engine's record and width rule (#650).
+    #[test]
+    fn planner_eligibility_matches_the_engine() {
+        for kv in [Kv::Bf16, Kv::Fp8, Kv::I8, Kv::I8I4, Kv::I4, Kv::I4m, Kv::I8I4m] {
+            for swa in [Kv::Bf16, Kv::I8, Kv::Fp8] {
+                for rows in [1, 17, 64, 65, 128] {
+                    assert_eq!(ineligible(kv, swa, rows).is_empty(),
+                        cuteafd_loader::families::inkling2::buckets_eligible(kv, swa, rows), "{kv:?}/{swa:?}/{rows}");
+                }
+            }
+        }
     }
 
     /// BMS pages and wide decode refuse `on` by name and never probe; every non-BMS record,
