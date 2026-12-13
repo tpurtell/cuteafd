@@ -258,6 +258,8 @@ pub(super) fn mtp_report(devices: &[i32], plan: &cuteafd_loader::placement::plan
     use crate::shared::draft::report::{self, Kind, Placement};
     report::from_plan(Kind::Mtp, Placement::Whole, 0, devices, plan, |owner|
         matches!(owner.id.as_str(), "qwen.records.mtp" | "qwen.owner0.mtp.records" | "qwen.owner0.mtp.pending")
+            || owner.id.starts_with("qwen4moe:exl3.rtx0.mtp.")
+            || (owner.id.starts_with("experts.exl3.") && owner.category == cuteafd_core::memory_layout::Category::Drafter)
             || owner.group.starts_with("MTP ") || owner.group == "prefill MTP step"
             || expert_arenas.iter().any(|arena| arena.id() == owner.id))
 }
@@ -1808,6 +1810,13 @@ mod tests {
             assert_eq!(whole.ranks, vec![Rank::CudaRank(0)], "devices={devices:?}");
             assert_eq!(whole.arena_bytes, vec![expected_bytes], "devices={devices:?}");
         }
+
+        let mc = report::tests::plan(vec![
+            alloc("experts.exl3.gpu.0.target", 0, 500 << 20, Category::Experts),
+            alloc("experts.exl3.gpu.0.draft", 0, 400 << 20, Category::Drafter),
+            alloc("qwen4moe:exl3.rtx0.mtp.scratch", 0, 12 << 20, Category::Drafter),
+        ]);
+        assert_eq!(super::moe_mtp_report(&[0, 1], &mc)?.arena_bytes, vec![412 << 20]);
 
         // Fail closed if any non-zero RTX rank or Spark rank carries an MTP allocation.
         let bad_rank1 = report::tests::plan(vec![

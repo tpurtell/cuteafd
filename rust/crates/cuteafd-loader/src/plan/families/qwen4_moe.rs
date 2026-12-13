@@ -404,7 +404,7 @@ impl FamilyModel for Model {
 
 /// An MC EXL3 routed operand (target or MTP layer) at a width some qwen4moe package decodes
 /// ([`mc_package`]); whether the target's package decodes the MTP layer's width is checked
-/// where the package is known (`moe_plan::Exl3Experts::read`).
+/// where the package is known (`moe_plan::Exl3Experts::with_mtp`).
 fn mc_routed(operand: &QuantOperand, fitq_t2p5: bool, what: &str) -> Result<(), String> {
     require(operand.exl3_codebook().is_some_and(|(bits, codebook)| mc_package(bits, codebook, fitq_t2p5).is_some()), || format!(
         "{what} run EXL3 K4/K5 MCG or MUL1 (qwen4moe:exl3-k45[-mul1]), K2 MCG or MUL1 \

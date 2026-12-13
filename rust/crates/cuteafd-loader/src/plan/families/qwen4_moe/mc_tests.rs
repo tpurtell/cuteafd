@@ -876,3 +876,164 @@ fn mc_drafter_fixture_follows_the_pilot_and_package_width() -> anyhow::Result<()
     }
     Ok(())
 }
+
+fn mtp_layout_options(rtx: usize, manifest: &std::path::Path, mtp: bool)
+    -> PlanOptions {
+    use crate::plan::{layout::LayoutOptions, spec::DraftOwnership, MediaMode};
+    let mut layout = LayoutOptions::default();
+    layout.rtx_bytes = vec![crate::placement::inventory::PRO_TOTAL_BYTES; rtx];
+    layout.head_split = rtx == 2;
+    layout.host_memory = Some(testing::SimulatedHost::raptor().host_ram);
+    layout.native_mtp_layers = usize::from(mtp);
+    layout.concurrency = 16;
+    layout.prefill_rows = 2048;
+    layout.decode_graphs = false;
+    layout.workspace_manifest = Some(manifest.to_path_buf());
+    layout.fitq_prefill = crate::plan::fitq_prefill::Policy::Exact;
+    PlanOptions { placement: crate::plan::ExpertPlacement::Local, vision: MediaMode::Off, audio: MediaMode::Off,
+        draft_ownership: Some(if mtp { DraftOwnership::NativeMtp } else { DraftOwnership::None }),
+        layout: Some(layout), ..Default::default() }
+}
+
+/// The compact drafter is one unsplit expert layer in the target package,
+/// including when K2/K3 is the only installed tier family (#727).
+#[test]
+fn mc_native_mtp_compact_uses_package_width_and_rank_zero() -> anyhow::Result<()> {
+    use crate::placement::families::qwen4::moe_plan::{tests::build_union_program_kit_with, Model};
+    use cuteafd_core::memory_layout::{Category, DeviceLayout};
+    let group = |device: &DeviceLayout, name: &str| device.items.iter()
+        .filter(|item| item.group == name).map(|item| item.bytes).sum::<u64>();
+    let drafter = |device: &DeviceLayout| device.items.iter()
+        .filter(|item| item.group == "weight arena" && item.category == Category::Drafter)
+        .map(|item| item.bytes).sum::<u64>();
+    for quant in &QUANTS {
+        let (codebook, bits) = (quant.codebook, quant.bits);
+        let dir = drafter_snapshot(codebook, bits);
+        let mut workspace_bytes = None;
+        for view in [CoreView::K6Compact, CoreView::K8Compact] {
+            let selected = CheckpointView::select(dir.path(), view)?;
+            let input = PlanInput::open_view(&selected)?;
+            let catalog = input.expert_catalog()?;
+            let exl3 = catalog.exl3().unwrap();
+            assert_eq!(catalog.routed_experts().draft_stages, 1);
+            assert_eq!(exl3.decoder_tiers(), &quant.tiers[..]);
+            let mut draft = exl3.projections.values().filter(|p| p.name.starts_with("mtp.layers.0.mlp.experts."));
+            assert_eq!(draft.clone().count(), 768);
+            assert!(draft.all(|p| p.bits == bits));
+            let arena = |layer| -> anyhow::Result<u64> {
+                Ok(exl3.residency(layer, 1, 0)?.device_arena_layout()?.1 as u64)
+            };
+            let draft_bytes = arena(crate::V41Exl3Layer::Dspark(0))?;
+            assert_eq!(draft_bytes, arena(crate::V41Exl3Layer::Backbone(39))?);
+            assert!(exl3.residency(crate::V41Exl3Layer::Dspark(1), 1, 0).is_err());
+
+            let model = Model::open_view(dir.path(), view)?;
+            let dense = model.compact_core().map(testing::qwen4_moe_compact_programs);
+            let kit = tempfile::tempdir()?;
+            let (manifest, _) = build_union_program_kit_with(kit.path(), false, dense.as_ref())?;
+            testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, quant.tiers);
+            for rtx in [1usize, 2] {
+                let off = input.plan(&mtp_layout_options(rtx, &manifest, false))?;
+                let on = input.plan(&mtp_layout_options(rtx, &manifest, true))?;
+                for plan in [&off, &on] {
+                    assert!(plan.fits && plan.placement_supported && plan.native_serving_admitted,
+                        "{codebook} K{bits} {view} {rtx} RTX: {:?}", plan.hints);
+                    assert_eq!(plan.onboard_layers, Some(40));
+                }
+                let (off, on) = (off.memory_layout.unwrap(), on.memory_layout.unwrap());
+                assert!(drafter(&on.devices[0]) > draft_bytes);
+                let workspace = group(&on.devices[0], "EXL3 MTP workspace");
+                assert!(workspace > 0);
+                assert_eq!(*workspace_bytes.get_or_insert(workspace), workspace);
+                for rank in 0..rtx {
+                    let (a, b) = (&off.devices[rank], &on.devices[rank]);
+                    assert_eq!((drafter(a), group(a, "EXL3 MTP workspace")), (0, 0));
+                    assert_eq!(group(a, "EXL3 routed workspace"), group(b, "EXL3 routed workspace"));
+                    if rank != 0 {
+                        assert_eq!((drafter(b), group(b, "EXL3 MTP workspace")), (0, 0));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mc_native_mtp_rejects_incomplete_packed_experts() -> anyhow::Result<()> {
+    let dir = drafter_snapshot("mcg", 2);
+    let selected = CheckpointView::select(dir.path(), CoreView::K8Compact)?;
+    for name in ["mtp.layers.0.mlp.experts.0.gate_proj.trellis", "mtp.layers.0.mlp.experts.9.up_proj.trellis"] {
+        let mut cp = Checkpoint::open_view(&selected)?;
+        Qwen4MoeMc::from_checkpoint(&cp)?;
+        cp.tensors.retain(|t| t.meta.name != name);
+        cp.weight_map.remove(name);
+        assert!(matches!(Qwen4MoeMc::from_checkpoint(&cp), Err(InventoryError::Missing(n)) if n == name));
+    }
+    Ok(())
+}
+
+/// Neither a legacy BF16-only compact view nor original-backed views of the
+/// dual publication admit native MTP. The target remains usable without it.
+#[test]
+fn mc_native_mtp_refuses_bf16_stacks_without_blocking_target() -> anyhow::Result<()> {
+    use crate::placement::families::qwen4::moe_plan::{tests::build_union_program_kit_with, Model};
+    let legacy = snapshot("mcg", 2);
+    let dual = drafter_snapshot("mcg", 2);
+    for (dir, view) in [(&legacy, CoreView::K8Compact), (&legacy, CoreView::K6Compact),
+        (&dual, CoreView::Original), (&dual, CoreView::Fp8Compact)] {
+        let input = PlanInput::open_view(&CheckpointView::select(dir.path(), view)?)?;
+        let model = Model::open_view(dir.path(), view)?;
+        let dense = model.compact_core().map(testing::qwen4_moe_compact_programs)
+            .or_else(|| model.fp8_core().map(|core| testing::qwen4_moe_fp8_programs(core, false)));
+        let kit = tempfile::tempdir()?;
+        let (manifest, _) = build_union_program_kit_with(kit.path(), false, dense.as_ref())?;
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, "mcg", [2, 3]);
+        let off = input.plan(&mtp_layout_options(1, &manifest, false))?;
+        assert!(off.fits && off.native_serving_admitted, "{view}: {:?}", off.hints);
+        let on = input.plan(&mtp_layout_options(1, &manifest, true))?;
+        assert!(!on.native_serving_admitted);
+        for reason in ["BF16 fused", "DFlash2"] {
+            assert!(on.hints.iter().any(|h| h.what.contains(reason) || h.how.contains(reason)),
+                "{view}: {:?}", on.hints);
+        }
+    }
+    Ok(())
+}
+
+/// Explicit CPU replay of installed MC headers. The original always preserves the
+/// BF16 source. Compact views may carry either that copy or one complete draft stage.
+#[test]
+#[ignore = "requires CUTEAFD_QWEN4_MC_SNAPSHOTS with installed MC checkpoints"]
+fn installed_qwen4_mc_native_mtp_inventory() -> anyhow::Result<()> {
+    let paths = std::env::var("CUTEAFD_QWEN4_MC_SNAPSHOTS")?;
+    let mut checked = 0;
+    for snapshot in std::env::split_paths(&paths) {
+        let mut compact = None;
+        for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact] {
+            let selected = CheckpointView::select(&snapshot, view)?;
+            let inventory = Qwen4MoeMc::from_checkpoint(&Checkpoint::open_view(&selected)?)?;
+            let input = PlanInput::open_view(&selected)?;
+            let catalog = input.expert_catalog()?;
+            let shape = catalog.routed_experts();
+            let exl3 = catalog.exl3().unwrap();
+            let draft = exl3.residency(crate::V41Exl3Layer::Dspark(0), 1, 0);
+            if shape.draft_stages == 0 {
+                assert!(draft.is_err());
+                assert_eq!(inventory.source_bytes.mtp_experts, 1_610_612_736);
+            } else {
+                assert_ne!(view, CoreView::Original);
+                assert_eq!((shape.draft_stages, shape.draft_experts), (1, 256));
+                draft?.device_arena_layout()?;
+            }
+            if view != CoreView::Original {
+                assert_eq!(*compact.get_or_insert(shape.draft_stages), shape.draft_stages);
+            }
+            println!("{} {view} tiers={:?} draft_stages={}", snapshot.display(),
+                exl3.decoder_tiers(), shape.draft_stages);
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
+    Ok(())
+}

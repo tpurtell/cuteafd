@@ -266,7 +266,12 @@ impl Qwen4Weights<'_> {
     /// the keep-list in the view's one split representation and nothing else in its place (the
     /// arenas fixed each owner's bytes).
     pub fn check_compact_residency(&self) -> Result<()> {
-        ensure!(self.mtp.is_none(), "a split view runs no native MTP layer");
+        // The compact keep-list covers only the target. Native MTP retains
+        // one BF16 core layer and shares the target's trellis head.
+        if let Some(mtp) = &self.mtp {
+            ensure!(matches!(self.head, Qwen4Head::Trellis(_)), "MC native MTP requires a trellis core");
+            mtp.layer.check_single_residency(false).context("the MC MTP layer")?;
+        }
         let fp8 = matches!(self.head, Qwen4Head::BlockFp8 { .. });
         for (index, layer) in self.layers.iter().enumerate() {
             layer.check_compact_residency().with_context(|| format!("layer {index}"))?;

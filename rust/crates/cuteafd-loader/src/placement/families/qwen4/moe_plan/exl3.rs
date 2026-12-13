@@ -276,6 +276,9 @@ impl Exl3Experts {
                 && self.tiers == draft.decoder_tiers(),
             "Qwen4 MoE MTP catalog disagrees with target package"
         );
+        let shape = catalog.routed_experts();
+        ensure!(shape.draft_stages == 1 && shape.draft_experts == shape.experts,
+            "Qwen4 MoE native MTP requires one full EXL3 draft stage; BF16 fused stacks require DFlash2 or off");
         for p in draft
             .projections
             .values()

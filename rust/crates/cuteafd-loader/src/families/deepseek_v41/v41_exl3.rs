@@ -463,9 +463,8 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
         crate::plan::families::mistral_large4::check_native_headers(snapshot, &config, &derived, &headers)?;
     }
     let ernie = crate::families::ernie55_flash::Ernie55FlashConfig::detect(&config);
-    // Qwen4 MoE MC quants keep the native MTP layer's routed experts at K4 beside K2/K3
-    // target layers (#619). Native MTP never runs them on the routed packages, so only the
-    // target layers select the decoder tiers.
+    // Qwen4 MoE selects its package from the target alone. Native MTP may
+    // use that package only if it already covers every stored draft width.
     let scope = if config.get("model_type").and_then(Value::as_str) == Some("qwen4_moe") {
         TierScope::Backbone
     } else {
