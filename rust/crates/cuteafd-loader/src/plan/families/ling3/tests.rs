@@ -514,7 +514,8 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
     // The official FP8 experts have no Spark backend.
     served.experts.as_mut().unwrap().package = super::PACKAGE_FP8.into();
     let refusal = crate::plan::deployment::DeploymentSpec::from_report(&served, &deployment).err().unwrap();
-    assert!(refusal.to_string().contains("EXL3 K4 class banks only"), "{refusal}");
+    assert_eq!(refusal.downcast_ref::<crate::plan::experts::SparkRecipeRefusal>(),
+        Some(&crate::plan::experts::SparkRecipeRefusal::UnknownPackage(super::PACKAGE_FP8.into())));
 }
 
 // Review #1483 R1 findings, one named test each.
