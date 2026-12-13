@@ -202,6 +202,12 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             components.push(Component::allocation(Allocation::buffer(&id, location, bytes, live, Category::Kv,
                 "MLA records"), mla_curve(bytes, mla.layers, maximum), false, maximum));
         }
+        // Compute, KDA zeroing and PrefixCopies live even without retention. One
+        // Spark intake on GPU 0 and the host store/restore pair are conditional.
+        let streams = 3 + u64::from(gpu == 0 && inv.sparks > 0) + 2 * u64::from(s.host_prefix.is_some());
+        allowances.push(p::Allowance { location, bytes: p::cuda_stream_slab_bytes(streams)?,
+            lifetime: Lifetime::RESIDENT, assumed: false,
+            source: format!("ling3/driver-stream-slabs/gpu{gpu} ({streams} live streams)") });
         if s.graphs {
             let graph = placement::graph_reserve::current_envelope_bytes(gpu, PROVISIONAL_GRAPHS[gpus - 1])
                 .map_err(|error| invalid(format!("ling3 graph reserve: {error}")))?;
@@ -403,6 +409,10 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
         }
     }
     p::fixed_request_tails(&mut components, maximum, &["weight arena", "MLA records", "MTP MLA records"])?;
+    // Large selector planes already have independent tails above. The remaining
+    // planes share driver blocks with all other small requests in this selection.
+    components.extend(p::pooled_small_request_selections(&components, &variables,
+        p::PhaseOrder::TARGET_THEN_DRAFT, maximum)?);
     let mut contract = p::Contract {
         phase_order: p::PhaseOrder::TARGET_THEN_DRAFT,
         spark_reply_formats: (inv.sparks > 0).then(|| cuteafd_core::spark_reply::SparkReplyFormats {
