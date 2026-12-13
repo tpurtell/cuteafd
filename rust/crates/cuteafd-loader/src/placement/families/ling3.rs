@@ -308,10 +308,12 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
     let width = |layer: usize, rank: usize| cuteafd_core::tp_units::LayerShard::new(cfg.moe_intermediate,
         crate::families::ling3::weights::BLOCK, layer, inv.sparks, rank).map(|shard| shard.width as u64)
         .map_err(|error| invalid(format!("ling3 Spark slice: {error:?}")));
-    // Only the fixed m80 K4 export serves today. Wider rows, non-package
-    // geometries and FP8 are sizing-only and keep their explicit forecast.
+    // Decode stays on m80. The family decides which prefill capacities
+    // are admitted; unsupported geometries retain the sizing-only forecast.
+    let decode = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY as u64;
+    let prefill = crate::plan::families::ling3::prefill_limits(inv.sparks).max_unit_rows;
     let k4 = if inv.spark_k4 && (cfg.hidden, cfg.experts, cfg.topk, cfg.moe_intermediate) == (4096, 512, 8, 1280)
-        && rows.max(s.decode_rows) <= cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY as u64 {
+        && s.decode_rows <= decode && rows <= decode.max(prefill) {
         Some(crate::plan::families::ling3::spark_executions(s.decode_rows as u32, rows, s.prefill.waves)
             .map_err(refusal)?)
     } else { None };
@@ -349,7 +351,7 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
                     let workspace = workspace::spark_k4_workspace(banks, executions).map_err(refusal)?;
                     for (name, bytes) in [("execution", workspace.device_bytes), ("staging", workspace.pinned_bytes)] {
                         components.extend(when(fixed(format!("ling3.spark{rank}.experts.{count}.{name}"), spark(rank), bytes,
-                            live, Category::Workspace, "Ling m80 class banks and route staging", maximum)
+                            live, Category::Workspace, "Ling class programs and route staging", maximum)
                             .into_iter().collect(), &activation));
                     }
                 }
