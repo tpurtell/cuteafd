@@ -229,12 +229,19 @@ impl<'a> Execution<'a> for HostLing<'a> {
         -> Result<Vec<Vec<u32>>> {
         let cache = self.drafter.as_ref().context("drafter")?;
         let frontiers: BTreeMap<usize, usize> = proposals.iter().map(|p| (p.slot, p.frontier)).collect();
+        // Each chain's row in the previous step: a feedback input must read that one.
+        let mut previous: BTreeMap<usize, usize> = BTreeMap::new();
         mtp::draft_chains(cache, proposals, &mut |rows, inputs| {
             let (records, sidecars) = &mut *cache.order().0.borrow_mut();
+            let step = std::mem::replace(&mut previous,
+                rows.iter().enumerate().map(|(index, (row, _))| (row.slot, index)).collect());
             rows.iter().zip(inputs).map(|((row, pages), input)| {
                 let (hidden, canonical) = match *input {
                     Input::Sidecar(page) => (sidecars[&page], true),
-                    Input::Feedback(n) => (n as u64, false),
+                    Input::Feedback(n) => {
+                        assert_eq!(step.get(&row.slot), Some(&n), "slot {} feeds back another chain's row", row.slot);
+                        (n as u64, false)
+                    }
                     Input::Source(_) => unreachable!(),
                 };
                 records.insert(row.destination, Drafted { hidden, token: row.token, position: row.position, canonical });
