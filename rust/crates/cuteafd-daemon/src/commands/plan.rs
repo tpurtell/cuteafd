@@ -1364,7 +1364,7 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
     if glm && !args.explicit_settings.contains("prefill_span_rows") {
         if let Some(value) = get("PREFILL_SPAN_ROWS") { args.prefill_span_rows = value.parse().context("PREFILL_SPAN_ROWS")?; }
     }
-    if matches!(family, "qwen4" | "qwen4_moe" | "step5") && !args.explicit_settings.contains("native_mtp_layers") {
+    if matches!(family, "qwen4" | "qwen4_moe" | "step5" | "ling3") && !args.explicit_settings.contains("native_mtp_layers") {
         if let Some(value) = get("SPECULATOR_DEPTH") { args.native_mtp_layers = value.parse().context("SPECULATOR_DEPTH")?; }
     }
     Ok(())
@@ -2275,7 +2275,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     }
     let enabled = match (family, args.speculator.as_str()) {
         (_, "off") | ("hy4" | "hy4_flash", "dfly2") | ("qwen3_5", "dspark" | "mtp") | ("kimi_k3", "dflash2"|"dspark") | ("muse_spark" | "inkling2_mini", "dflash2") | ("glm5", "dflash2") | ("glm5_flash", "dflash2" | "dspark")
-        | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5", "mtp") | ("qwen4_moe", "dflash2")
+        | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5" | "ling3", "mtp") | ("qwen4_moe", "dflash2")
         | ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini" | "ernie55_flash" | "ergo", "dspark") => true,
         _ => false,
     };

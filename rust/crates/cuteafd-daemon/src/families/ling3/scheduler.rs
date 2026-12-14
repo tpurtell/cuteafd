@@ -573,6 +573,9 @@ pub(crate) fn schedule<'a, E: Execution<'a>>(
 }
 
 #[cfg(test)]
+mod parity;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use common::Backend;

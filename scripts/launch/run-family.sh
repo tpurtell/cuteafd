@@ -2037,8 +2037,8 @@ fi
 #            (e.g. incoai/GLM-5.3-DFlash2, incoai/GLM-5.3-Flash-DFlash2);
 #            MiMo V2.6 Flash/Pro: the snapshot's own dflash/ drafter unless
 #            SPECULATOR_MODEL_ID names one (Pro needs SPARK_COUNT=6)
-#   mtp      MiMo V2 Flash, Qwen 3.8, Step-5 (opt-in): the checkpoint's native MTP layers,
-#            SPECULATOR_DEPTH drafts (Qwen default 3; otherwise 1)
+#   mtp      MiMo V2 Flash, Qwen 3.8, Step-5, Ling (opt-in): the checkpoint's native MTP layers,
+#            SPECULATOR_DEPTH drafts (Qwen, Step-5 and Ling default 3; otherwise 1)
 #   dspark   DeepSeek V4 (its own drafter); GLM 5.3 Flash: the dSpark
 #            checkpoint SPECULATOR_MODEL_ID (RedHatAI/GLM-5.3-Flash-speculator.dspark-preview)
 # Official Flash MOPD's bundled drafter defaults to single-copy FP8 (measured
@@ -2137,7 +2137,7 @@ case "$family:$speculator" in
   qwen4:mtp|qwen4:auto|qwen4_moe:mtp|qwen4_moe:auto|qwen4_moe:dflash2) ;;
   glm5:dspark) [[ "$checkpoint_family" == mistral_large4 ]] ||
     { echo "SPECULATOR=dspark does not apply to $family" >&2; exit 2; } ;; # The MTP layer's experts stay local even with Spark backbone experts.
-  *:off|ergo:dspark|qwen3_5:dspark|qwen3_5:mtp|glm5:dflash2|glm5_flash:dflash2|glm5_flash:dspark|mimo_v2:dflash2|mimo_v2:mtp|kimi_k3:dflash2|kimi_k3:dspark|step5:mtp|muse_spark:dflash2|deepseek_v4:dspark) ;;
+  *:off|ergo:dspark|qwen3_5:dspark|qwen3_5:mtp|ling3:mtp|glm5:dflash2|glm5_flash:dflash2|glm5_flash:dspark|mimo_v2:dflash2|mimo_v2:mtp|kimi_k3:dflash2|kimi_k3:dspark|step5:mtp|muse_spark:dflash2|deepseek_v4:dspark) ;;
   *) echo "SPECULATOR=$speculator does not apply to $family" >&2; exit 2 ;;
 esac
 draft_args=()
@@ -2333,7 +2333,7 @@ if [[ $family == mimo_v2 ]]; then
   done
 fi
 mtp_depth=1
-[[ "$family" != step5 ]] || mtp_depth=3
+[[ "$family" != step5 && "$family" != ling3 ]] || mtp_depth=3
 case "$speculator" in
   off)
     [[ "$family" != step5 ]] || family_args+=(--mtp 0) ;;
@@ -2433,11 +2433,6 @@ if [[ "$family" == kimi_k3 ]]; then
 fi
 shared_draft_policy_args
 draft_args+=("${draft_policy_args[@]}")
-if [[ "$family" == ling3 && ${#draft_args[@]} -gt 0 ]]; then
-  # serve-ling3 has no drafter and no draft options.
-  echo "note: DRAFT_POLICY and DRAFT_LENGTH are ignored with SPECULATOR=off" >&2
-  draft_args=()
-fi
 # Prefix cache (MiMo, GLM 5.3, GLM 5.3 Flash, Qwen 3.8, DeepSeek V4): PREFIX_CACHE_ENTRIES
 # snapshots per bank (prompts, turns; 0 = off), HOST_CACHE_BYTES of pinned host memory for
 # retention (auto by default, e.g. 64GiB explicitly; 0 = off). POOL_TOKENS: paged KV tokens shared by
@@ -2905,6 +2900,7 @@ if [[ "$family" == lfm3 ]]; then
 fi
 if [[ "$family" == ling3 ]]; then
   ((explicit_split == 0 && head_split == 0)) || release_die "Ling serves from one coordinator GPU (RTX_GPUS=1)"
+  [[ "$speculator" != mtp || "$(get SPECULATOR_DEPTH "$mtp_depth")" =~ ^[1-3]$ ]] || release_die "Ling SPECULATOR_DEPTH must be 1 to 3"
   [[ -z "$decode_lanes" || "$decode_lanes" == 1 ]] || release_die "Ling supports one decode lane"
 fi
 if [[ "$family" == ergo ]]; then
@@ -3312,6 +3308,7 @@ audio_encoder_hash=""
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
   fi
   if [[ "$family" == ling3 ]]; then
+    [[ "$speculator" != mtp ]] || plan_draft_args+=(--native-mtp-layers "$(get SPECULATOR_DEPTH "$mtp_depth")")
     plan_draft_args+=(--mla-kv-cache "$ling_kv" --prefix-cache-entries "$effective_prefix_entries")
     [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")

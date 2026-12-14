@@ -3605,14 +3605,24 @@ def test_ling_launch_overrides_forward_to_plan_and_serve(tmp_path):
     result = _ling_launch(tmp_path, "MLA_KV_CACHE=i8:i8\nPREFIX_CACHE_MARK_MIB=256\nDECODE_GRAPH_BUCKETS=on\n"
                           "ATTENTION_PRECISION=bf16\nRTX_EXPERT_LAYERS=0\nGPU_GRAPH_RESERVE=512MiB\nDRAFT_POLICY=off\nDRAFT_LENGTH=2\n")
     assert result.returncode == 0, result.stderr
-    assert "DRAFT_POLICY and DRAFT_LENGTH are ignored" in result.stderr
-    assert "--draft-policy" not in result.stderr.split("serve-ling3 --snapshot")[-1]
     lines = result.stderr.splitlines()
     serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
     plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
     for token in ("--mla-kv-cache i8:i8", "--prefix-cache-mark-mib 256", "--decode-graph-buckets on",
                   "CUTEAFD_GPU_GRAPH_RESERVE=512MiB"):
         assert token in serve and token in plan, token
+    assert "--draft-policy off" in serve and "--draft-length 2" in serve and "--mtp" not in serve
+
+
+@pytest.mark.parametrize("extra,depth", [("", "3"), ("SPECULATOR_DEPTH=2\n", "2")])
+def test_ling_native_mtp_reaches_plan_and_serve(tmp_path, extra, depth):
+    result = _ling_launch(tmp_path, "SPECULATOR=mtp\n" + extra)
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert _kv_flag(serve, "--mtp") == _kv_flag(plan, "--native-mtp-layers") == depth
+    assert "--speculator mtp" in plan
 
 
 @pytest.mark.parametrize("extra,message", [
@@ -3625,7 +3635,8 @@ def test_ling_launch_overrides_forward_to_plan_and_serve(tmp_path):
     ("MLA_KV_CACHE=i4m\n", "is not a ling3 KV cache format"),
     ("GQA_KV_CACHE=fp8\n", "GQA_KV_CACHE does not apply to ling3"),
     ("DECODE_LANES=2\n", "Ling supports one decode lane"),
-    ("SPECULATOR=mtp\n", "SPECULATOR=mtp does not apply to ling3"),
+    ("SPECULATOR=dspark\n", "SPECULATOR=dspark does not apply to ling3"),
+    ("SPECULATOR=mtp\nSPECULATOR_DEPTH=4\n", "Ling SPECULATOR_DEPTH must be 1 to 3"),
     ("VISION=spark\n", "Ling has no bundled media execution owner"),
     ("EMBEDDING=host\n", "ling3 serves GPU token embeddings only"),
     ("PREFIX_PARTIAL=on\n", "Ling requires exact prefix frontiers"),
