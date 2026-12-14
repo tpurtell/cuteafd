@@ -11,6 +11,10 @@ use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 
 const PAGE_ROWS: usize = cuteafd_loader::families::ling3::cache::PAGE_ROWS as usize;
+/// The widest Ling decode step: the m128 verify programs.
+const WIDE_ROWS: usize = cuteafd_loader::families::ling3::cache::WIDE_DECODE_ROWS as usize;
+/// The narrow step every launch also decodes at.
+const NARROW_ROWS: usize = 8;
 
 /// How a decode step runs: the serving graphs, or the eager scoring route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,9 +163,11 @@ impl Cases {
 
     /// What [`shapes`] needs.
     fn validate_shapes(&self) -> Result<()> {
-        ensure!(!self.prompts.is_empty() && self.waves > 0 && (1..=64).contains(&self.decode_rows),
+        ensure!(!self.prompts.is_empty() && self.waves > 0 && (1..=WIDE_ROWS).contains(&self.decode_rows),
             "ling3-golden needs prompts, waves and decode rows");
-        ensure!(self.decode >= self.decode_rows, "{} decode rows do not fill one {}-row step", self.decode, self.decode_rows);
+        // Each width's first step is full, so every advertised width runs.
+        let widest = self.decode_rows.max(NARROW_ROWS);
+        ensure!(self.decode >= widest, "{} decode rows do not fill one {widest}-row step", self.decode);
         ensure!(self.prefilled(self.prompts.len() - 1) > 2 * PAGE_ROWS, "{} prefilled rows are under three pages for \
             every prompt", self.prefill);
         for (i, prompt) in self.prompts.iter().enumerate() {
@@ -245,7 +251,7 @@ pub(super) fn shapes<R: Runner>(runner: &mut R, cases: &Cases, report: &mut Repo
     }
 
     for (width, route, name) in [(1, Route::Eager, "eager decode equals graph decode".to_owned()),
-        (8, Route::Graph, "decode at 8 rows per step equals one row per step".to_owned()),
+        (NARROW_ROWS, Route::Graph, format!("decode at {NARROW_ROWS} rows per step equals one row per step")),
         (cases.decode_rows, Route::Graph, format!("decode at {} rows per step equals one row per step", cases.decode_rows)),
         (cases.decode_rows, Route::Eager, format!("eager decode at {} rows per step equals graph decode", cases.decode_rows))] {
         // A wide step runs once per decode, so its graphs replay only in a later decode.

@@ -42,10 +42,13 @@ struct Host {
     touched: BTreeMap<usize, usize>,
     replayed: u64,
     retained: BTreeMap<Vec<u32>, (Model, Vec<f32>)>,
+    /// Rows one step may carry: the launch's DECODE_ROWS.
+    limit: usize,
 }
 
 impl Host {
-    fn new(fault: Fault) -> Self { Self { fault, open: 0, tier: None, touched: BTreeMap::new(), replayed: 0, retained: BTreeMap::new() } }
+    fn new(fault: Fault) -> Self { Self { fault, open: 0, tier: None, touched: BTreeMap::new(), replayed: 0, retained: BTreeMap::new(),
+        limit: 64 } }
 
     fn fold(model: &mut Model, token: u32) -> Vec<f32> {
         model.fold = model.fold.wrapping_mul(0x100_0000_01b3) ^ u64::from(token);
@@ -76,7 +79,7 @@ impl Runner for Host {
         Ok(logits.split_off(tokens.len() - rows))
     }
     fn step(&mut self, s: &mut [(&mut Sequence, &[u32])], route: Route) -> Result<Rows> {
-        ensure!(s.iter().map(|(_, tokens)| tokens.len()).sum::<usize>() <= 64, "over DECODE_ROWS");
+        ensure!(s.iter().map(|(_, tokens)| tokens.len()).sum::<usize>() <= self.limit, "over DECODE_ROWS");
         if route == Route::Graph && self.fault != Fault::NoGraphs {
             let launches = self.touched.entry(s.iter().map(|(_, tokens)| tokens.len()).sum()).or_default();
             *launches += 1;
@@ -236,10 +239,29 @@ fn cases_the_prompts_cannot_cover_are_refused() {
         Cases { resume_at: vec![0], ..cases() }, Cases { waves: 0, ..cases() }] {
         assert!(bad.validate(true).is_err() && bad.validate(false).is_err(), "{bad:?}");
     }
-    // The shape checks' own needs do not stop a restore.
-    for bad in [Cases { decode: 32, ..cases() }, Cases { prefill: 150, ..cases() }, Cases { prefill: 1390, ..cases() }] {
+    // The shape checks' own needs do not stop a restore. A launch narrower than eight rows
+    // still decodes eight rows per step, so its tokens must fill that step.
+    for bad in [Cases { decode: 32, ..cases() }, Cases { prefill: 150, ..cases() }, Cases { prefill: 1390, ..cases() },
+        Cases { decode: 4, decode_rows: 4, ..cases() }, Cases { decode: 128, decode_rows: 256, ..cases() }] {
         assert!(bad.validate(true).is_err() && bad.validate(false).is_ok(), "{bad:?}");
     }
+}
+
+/// A DECODE_ROWS 128 launch runs every check at its own width.
+#[test]
+fn a_wide_launch_checks_its_128_row_steps() -> Result<()> {
+    let wide = Cases { decode: 128, decode_rows: 128, ..cases() };
+    wide.validate(true)?;
+    let (mut host, mut report) = (Host::new(Fault::None), Report::default());
+    host.limit = 128;
+    shapes(&mut host, &wide, &mut report)?;
+    assert!(report.failed().is_empty(), "{:?}", report.failed());
+    let names = report.checks.iter().map(|check| check.name.as_str()).collect::<Vec<_>>();
+    for name in ["decode at 8 rows per step equals one row per step", "decode at 128 rows per step equals one row per step",
+        "eager decode at 128 rows per step equals graph decode"] {
+        assert!(names.contains(&name), "{name} missing from {names:?}");
+    }
+    Ok(())
 }
 
 /// Both calls always have rows, the gated cut is on a page boundary and the reported one is not,
