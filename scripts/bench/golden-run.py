@@ -3,7 +3,7 @@
 on raptor's RTX GPUs, optionally against real expert workers on Sparks, or a native
 test or command on one Spark's GB10 GPU (SM121, --sm121-host).
 
-  scripts/bench/golden-run.py --task NAME --family dsv4|glm|glmf|mimo|qwen4|qwen35|step5|kimi|muse|minimax|ergo|lfm3 \\
+  scripts/bench/golden-run.py --task NAME --family dsv4|glm|glmf|mimo|qwen4|qwen35|step5|kimi|muse|minimax|ergo|ling3|lfm3 \\
       --model HF_ID_OR_SNAPSHOT_DIR --arm A=WIP_INSTANCE:SLOT [--arm B=...] \\
       [--arm-env A:KEY=VALUE] [--arm-arg A:TOKEN] [--env KEY=VALUE] [--gpus 0,1] [--repeats N] \\
       [--timeout SECONDS] [--preflight CMD] [--compare-logits A:B] \\
@@ -144,7 +144,7 @@ SUBCOMMANDS = {'dsv4': 'dsv4-golden', 'v41': 'v41-golden', 'glm': 'glm-golden', 
                'step5': 'step5-golden', 'muse': 'muse-golden', 'kimi': 'kimi-golden',
                'minimax': 'minimax-golden', 'inkling2': 'inkling2-golden',
                'inkling2_mini': 'inkling2-mini-golden', 'hy4f': 'hy4f-golden', 'hy4': 'hy4-golden',
-               'ergo': 'ergo-golden', 'lfm3': 'lfm3-golden'}
+               'ergo': 'ergo-golden', 'ling3': 'ling3-golden', 'lfm3': 'lfm3-golden'}
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*\Z')
 ROW_FILE = re.compile(r'row-[0-9]+\.safetensors\Z')
 ENV_KEY = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
@@ -164,7 +164,7 @@ GPU_CHECK_EXIT = 86
 HIDDEN_FLAGS = ('--skip-routed-experts', '--skip-experts', '--resume-cold',
                 '--resume-poison-unit0', '--independent-decode-lanes')
 HIDDEN_OPTIONS = ('--save-logits', '--kda-nvfp4-gate', '--draft-window-marks')
-WRITERS = ('--dump-dir', '--save-logits', '--bench-dump', '--replay-dump', '--geometry-trace')
+WRITERS = ('--dump-dir', '--save-logits', '--report', '--bench-dump', '--replay-dump', '--geometry-trace')
 CONTAINER_HOME = '/tmp/cuteafd-home'
 OUT = '/out'
 SLOT_LIB, SLOT_BIN, SLOT_SHARE = '/opt/cuteafd/lib', '/opt/cuteafd/bin', '/opt/cuteafd/share'

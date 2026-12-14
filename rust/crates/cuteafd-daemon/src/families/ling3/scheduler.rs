@@ -56,7 +56,6 @@ impl VerifyMode {
         use cuteafd_transport::ExpertV2SourceKind::*;
         match self { Self::Decode => Decode, Self::Verify => MtpVerify, Self::Score => Prefill }
     }
-    pub(crate) fn eager(self) -> bool { self == Self::Score }
 }
 
 /// One decode/verify step as the execution receives it.
@@ -96,6 +95,8 @@ pub(crate) trait Execution<'a> {
     fn verify_bucket_rows(&self, rows: usize) -> usize;
     fn verify_explore_bucket(&self, rows: usize) -> Option<usize>;
     fn coverage(&self) -> Option<Rc<LaunchCoverage>>;
+    /// Graph sections replayed from an earlier capture so far.
+    fn replayed(&self) -> u64 { 0 }
     /// Embed `tokens` (the unit's rows) at positions from `p.len + unit.rows.start`.
     fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()>;
     fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()>;
@@ -318,7 +319,8 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         )
     }
 
-    fn prefill(&self, p: &mut Placement, tokens: &[u32], logit_rows: usize, sink: PrefillSink<'_>)
+    /// `waves` units in flight: the launch's, or fewer for the golden.
+    fn prefill(&self, p: &mut Placement, tokens: &[u32], waves: usize, logit_rows: usize, sink: PrefillSink<'_>)
         -> Result<Option<DeviceLogits>> {
         ensure!(logit_rows <= tokens.len() && (!matches!(sink, PrefillSink::Last) || logit_rows <= 1),
             "Ling prefill logit extent");
@@ -326,11 +328,13 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         ensure!(end <= self.shape.context && end.div_ceil(PAGE_ROWS) <= p.pages.len(),
             "Ling prefill outside its pages or context");
         if tokens.is_empty() { return Ok(None); }
-        let units = self.shape.units(tokens.len(), self.cfg.layers)?;
+        ensure!((1..=self.shape.waves).contains(&waves), "Ling prefill of {waves} units in flight, {} admitted",
+            self.shape.waves);
+        let units = Shape { waves, ..self.shape }.units(tokens.len(), self.cfg.layers)?;
         let logits = self.submit(|execution| {
             let mut hooks = Hooks { execution, placement: p, tokens, logit_rows, head_rows: self.shape.decode_rows,
                 sink, logits: None, library: self.library };
-            prefill_pipeline::run_prefill_units(&mut hooks, &units, self.shape.waves)?;
+            prefill_pipeline::run_prefill_units(&mut hooks, &units, waves)?;
             let logits = hooks.logits.take();
             drop(hooks);
             if execution.drafter() > 0 {
@@ -343,6 +347,28 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         p.len = end;
         Ok(logits)
     }
+
+    /// The golden's prefill: `waves` units in flight, and the logits of the last `rows` rows
+    /// handed to `consumer` at positions `0..rows`.
+    pub(super) fn prefill_rows(&self, p: &mut Placement, tokens: &[u32], waves: usize, rows: usize,
+        consumer: &dyn probe::RowConsumer, pool: &RefPagePool) -> Result<()> {
+        validate_append(pool, p, tokens.len())?;
+        self.prefill(p, tokens, waves, rows, PrefillSink::Scoring(probe::ScoringRows { consumer, position: 0 }))?;
+        Ok(())
+    }
+
+    /// The cache owners, for the golden to read a sequence's state back.
+    pub(super) fn owners(&self) -> &Owners<'a> { &self.owners }
+    pub(super) fn replayed(&self) -> u64 { self.execution.borrow().replayed() }
+    /// The prefix cache over these owners with at most `host_bytes` of host tier. The page pool
+    /// and marks are the launch's own, so only one cache over them may live at a time.
+    pub(super) fn cache_with_host(&self, args: &PrefixArgs, lanes: usize, host_bytes: u64)
+        -> Result<(LingPrefix<'a>, PrefixCache<HostCopyEngine<'a>, ()>)> {
+        LingPrefix::create_cache(self.cfg, self.shape.context, self.shape.rope, self.owners.kda.clone(), self.owners.mla.clone(),
+            self.owners.readers.clone(), self.owners.mtp.clone(), args, lanes, host_bytes)
+    }
+    pub(super) fn host_prefix_bytes(&self) -> u64 { self.shape.host_prefix_bytes }
+    pub(super) fn config(&self) -> &Ling3Config { self.cfg }
 
     /// Each sequence's NextN chain at its frontier from its anchor (`depth` 0: none).
     fn propose(&self, sequences: &[common::DraftSeq<'_, Placement, LingDraft>],
@@ -408,8 +434,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         self.submit(|e| e.selector_ready(selector))
     }
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, ()>)> {
-        LingPrefix::create_cache(self.cfg, self.shape.context, self.shape.rope, self.owners.kda.clone(), self.owners.mla.clone(),
-            self.owners.readers.clone(), self.owners.mtp.clone(), args, lanes, self.shape.host_prefix_bytes)
+        self.cache_with_host(args, lanes, self.shape.host_prefix_bytes)
     }
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(common::Prompt, RequestMedia, Vec<EncodeJob>)> {
         ensure!(job.media.is_empty() && job.image_groups.is_empty() && job.audio.is_empty(),
@@ -442,17 +467,18 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
     fn prefill_device(&self, p: &mut Placement, tokens: &[u32], rows: usize, pool: &RefPagePool)
         -> Result<Option<DeviceLogits>> {
         validate_append(pool, p, tokens.len())?;
-        self.prefill(p, tokens, rows, PrefillSink::Last)
+        self.prefill(p, tokens, self.shape.waves, rows, PrefillSink::Last)
     }
     fn streamed_prefill_scoring(&self) -> bool { true }
     fn prefill_scoring(&self, p: &mut Placement, tokens: &[u32], rows: usize, position: usize,
         probe: &probe::ProbeRef, pool: &RefPagePool) -> Result<Option<probe::ScoreLogits>> {
         validate_append(pool, p, tokens.len())?;
         if rows > 1 {
-            self.prefill(p, tokens, rows, PrefillSink::Scoring(probe::ScoringRows { consumer: probe, position }))?;
+            self.prefill(p, tokens, self.shape.waves, rows,
+                PrefillSink::Scoring(probe::ScoringRows { consumer: probe, position }))?;
             Ok(Some(probe::ScoreLogits::Recorded))
         } else {
-            Ok(self.prefill(p, tokens, rows, PrefillSink::Last)?.map(probe::ScoreLogits::Device))
+            Ok(self.prefill(p, tokens, self.shape.waves, rows, PrefillSink::Last)?.map(probe::ScoreLogits::Device))
         }
     }
     fn verify_device(&self, s: &mut [(&mut Placement, &[u32])], speculative: bool, pool: &RefPagePool)
@@ -736,7 +762,13 @@ mod tests {
         assert_eq!(VerifyMode::Decode.source_kind(), Decode);
         assert_eq!(VerifyMode::Verify.source_kind(), MtpVerify);
         assert_eq!(VerifyMode::Score.source_kind(), Prefill);
-        assert!(VerifyMode::Score.eager() && !VerifyMode::Decode.eager() && !VerifyMode::Verify.eager());
+        use crate::shared::decode_graph::device::Cycle;
+        for mode in [VerifyMode::Decode, VerifyMode::Verify, VerifyMode::Score] {
+            assert_eq!(mode.graph_cycle(false), None);
+        }
+        assert_eq!(VerifyMode::Score.graph_cycle(true), None);
+        assert_eq!(VerifyMode::Decode.graph_cycle(true), Some(Cycle::Decode));
+        assert_eq!(VerifyMode::Verify.graph_cycle(true), Some(Cycle::Verify));
     }
 
     #[test]
@@ -803,6 +835,88 @@ mod tests {
             for layer in 0..6 { assert!(at(&Call::Attention(layer, 0)) < at(&Call::Attention(layer, 1))); }
             Ok(())
         })
+    }
+
+    /// The golden's prefill runs fewer units in flight than the launch, never more, and scores
+    /// exactly the last rows at most `DECODE_ROWS` at a time.
+    #[test]
+    fn golden_prefill_takes_its_own_wave_count_and_scores_the_last_rows() -> Result<()> {
+        struct Nothing;
+        impl probe::RowConsumer for Nothing {
+            fn wants(&self, position: usize) -> bool { assert!(position < 1100); false }
+            fn row(&self, _: usize, _: &[f32]) -> Result<()> { unreachable!() }
+        }
+        with_adapter(3, 1, |adapter| {
+            let mut pool = RefPagePool::new(128, 64);
+            for waves in [1, 3] {
+                let mut p = placement(&mut pool, 0, 47)?;
+                adapter.prefill_rows(&mut p, &[7; 3000], waves, 1100, &Nothing, &pool)?;
+                assert_eq!(p.len, 3000);
+                let calls = calls(adapter);
+                let second = calls.iter().position(|c| matches!(c, Call::Begin { unit: 1, .. })).unwrap();
+                let first = calls.iter().position(|c| *c == Call::Commit(0)).unwrap();
+                assert_eq!(first < second, waves == 1, "{waves} units in flight");
+                let scored = calls.iter().filter_map(|c| match c { Call::Head(unit, rows) => Some((*unit, rows.clone())),
+                    _ => None }).collect::<Vec<_>>();
+                assert_eq!((scored.first(), scored.last()), (Some(&(1, 876..940)), Some(&(2, 896..952))));
+                assert!(scored.iter().all(|(_, rows)| rows.len() <= 64));
+                assert_eq!(scored.iter().map(|(_, rows)| rows.len()).sum::<usize>(), 1100);
+            }
+            let mut p = placement(&mut pool, 0, 2)?;
+            for waves in [0, 4] { assert!(adapter.prefill_rows(&mut p, &[7; 64], waves, 1, &Nothing, &pool).is_err()); }
+            assert!(calls(adapter).is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn streamed_suffix_crosses_units_without_repeating_norm_or_losing_nextn_rows() -> Result<()> {
+        use super::super::execution::prefill_norm_rows;
+        for nextn in [false, true] {
+            with_drafter(4, 1, nextn, |adapter| {
+                let mut pool = RefPagePool::new(64, 64);
+                let mut p = placement(&mut pool, 3, 35)?;
+                let truth = nextn_host::tokens(2121);
+                // Skip unit 0. Score 67 rows in unit 1 and 71 in unit 2.
+                // No selected host reads: the recorder exposes no device pointers.
+                let result = adapter.prefill_scoring(&mut p, &truth[..2119], 138, 1982, &None, &pool)?;
+                assert!(matches!(result, Some(probe::ScoreLogits::Recorded)));
+                let events = calls(adapter);
+                let mut heads = Vec::new();
+                let mut normalized = Vec::new();
+                let mut open = None;
+                for event in &events {
+                    match event {
+                        Call::End(unit) => open = Some(*unit),
+                        Call::Head(unit, rows) => {
+                            assert_eq!(open, Some(*unit));
+                            heads.push((*unit, rows.clone()));
+                            let base = unit * SHAPE.unit_rows;
+                            let len = (p.len - base).min(SHAPE.unit_rows);
+                            if let Some((first, count)) = prefill_norm_rows(len, rows, nextn)? {
+                                normalized.extend(base + first..base + first + count);
+                            }
+                        }
+                        Call::Commit(unit) => assert_eq!(open.take(), Some(*unit)),
+                        Call::Verify(..) => panic!("scored prefill entered decode"),
+                        _ => {}
+                    }
+                }
+                assert_eq!(heads, [(1, 957..1021), (1, 1021..1024), (2, 0..64), (2, 64..71)]);
+                assert_eq!(normalized, if nextn { vec![] } else { (1981..2119).collect::<Vec<usize>>() });
+                assert_eq!(events.last(), Some(&Call::Complete));
+                adapter.score_device(&mut [(&mut p, &truth[2119..2120])], &pool)?;
+                let scored = calls(adapter);
+                let Call::Verify(step, _) = &scored[0] else { panic!("missing scored step") };
+                assert_eq!(step.mode.graph_cycle(true), None, "a warm one-row head must stay unused");
+                if nextn {
+                    assert_eq!(host_cache(adapter, 3)?, (nextn_host::cold(&truth[..2120]),
+                        nextn_host::Source::Target(2119)));
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     #[test]

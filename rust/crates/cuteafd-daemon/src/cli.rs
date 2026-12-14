@@ -329,6 +329,9 @@ pub(crate) enum Commands {
     /// Ling-3.2-flash text serving through the shared scheduler (refuses until its routed-expert owners exist).
     #[command(name = "serve-ling3", hide = true)]
     ServeLing3(crate::families::ling3::serve::ServeArgs),
+    /// Qualify a served Ling launch: byte identity of its shapes and prefix restores, and the fidelity verdict.
+    #[command(name = "ling3-golden", hide = true)]
+    Ling3Golden(crate::families::ling3::golden::GoldenArgs),
     /// Serve ERNIE 5.5 Flash text through the shared scheduler.
     #[command(name = "serve-ernie55f")]
     ServeErnie55f(crate::families::ernie55_flash::serve::ServeArgs),

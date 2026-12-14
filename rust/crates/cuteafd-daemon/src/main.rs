@@ -211,6 +211,7 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
         Commands::MuseGolden(args) => Some(("muse_spark", &args.engine.prefix)),
         Commands::ServeErgo(args) => Some(("ergo", &args.prefix)),
         Commands::ServeLing3(args) => Some(("ling3", &args.engine.prefix)),
+        Commands::Ling3Golden(args) => Some(("ling3", &args.serve.engine.prefix)),
         Commands::ServeErnie55f(args) => Some(("ernie55_flash", &args.prefix)),
         Commands::ServeInkling2(args) => Some(("inkling2", &args.prefix)),
         Commands::Inkling2Golden(args) => Some(("inkling2", &args.prefix)),
@@ -833,7 +834,7 @@ async fn run() -> Result<()> {
         anyhow::ensure!(matches!(&command, Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_)
             | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm(_)
             | Commands::ServeDsv4(_) | Commands::V41Golden(_) | Commands::Dsv4Golden(_) | Commands::GlmGolden(_)
-            | Commands::Lfm3Golden(_) | Commands::MimoGolden(_) | Commands::GlmfGolden(_) | Commands::Qwen4Golden(_) | Commands::Qwen35Golden(_) | Commands::Step5Golden(_) | Commands::KimiGolden(_) | Commands::MinimaxGolden(_) | Commands::Inkling2Golden(_) | Commands::Inkling2MiniGolden(_) | Commands::Hy4fGolden(_) | Commands::Hy4Golden(_) | Commands::ErgoGolden(_) | Commands::MuseGolden(_)),
+            | Commands::Lfm3Golden(_) | Commands::MimoGolden(_) | Commands::GlmfGolden(_) | Commands::Qwen4Golden(_) | Commands::Qwen35Golden(_) | Commands::Step5Golden(_) | Commands::KimiGolden(_) | Commands::MinimaxGolden(_) | Commands::Inkling2Golden(_) | Commands::Inkling2MiniGolden(_) | Commands::Hy4fGolden(_) | Commands::Hy4Golden(_) | Commands::ErgoGolden(_) | Commands::Ling3Golden(_) | Commands::MuseGolden(_)),
             "--gpu-memory-cap applies only to coordinator serve/golden and plan commands");
         cuteafd_ffi::set_coordinator_gpu_budget(cap)?;
         tracing::info!(bytes = cap, "installed per-GPU memory cap; SM count and L2 unchanged");
@@ -896,6 +897,7 @@ async fn run() -> Result<()> {
         Commands::ServeHy4(args) => families::hy4::serve::run(args).await,
         Commands::ServeErgo(args) => families::ergo::serve::run(args).await,
         Commands::ServeLing3(args) => families::ling3::serve::run(args).await,
+        Commands::Ling3Golden(args) => families::ling3::golden::run_golden(args).await,
         Commands::ErgoGolden(args) => families::ergo::golden::run_golden(args).await,
         Commands::ServeErnie55f(args) => families::ernie55_flash::serve::run(args).await,
         Commands::ServeInkling2(args) => families::inkling2::serve::run(args).await,

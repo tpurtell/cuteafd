@@ -1186,6 +1186,31 @@ fn draft_pressure_evicts_only_retention_and_guarantees_live_proposal_credit() {
     assert_eq!(fake.draft.borrow().as_ref().unwrap().pool.free(), 12);
 }
 
+/// `clear` right after a capture, with no tick between and the source still running, finishes the
+/// host copy before it evicts the device snapshot; a promoted snapshot is evicted the same way.
+#[test]
+fn clearing_the_device_keeps_a_just_captured_snapshot_on_the_host() {
+    let fake = Fake::new(40, 4, 8);
+    let mut cache = cache(&fake, 8, 1 << 20);
+    let prompt = seq(100, 26);
+    let (_, _, source) = serve(&mut cache, &fake, 0, &prompt, &[], 30);
+    assert_eq!(cache.stats().host.unwrap().stores_completed, 0, "the copy is still in flight");
+    let mut open = vec![source];
+    let mut longer = prompt.clone();
+    longer.push(7);
+    for (ring, tokens) in [(1, &prompt), (2, &longer)] {
+        cache.clear(&fake).unwrap();
+        assert_eq!(cache.stats().host_evict_uncached, 0);
+        let admitted = cache.admit(&fake, tokens, 30, true,
+            |pages| Placement { pages, ring, len: 0, ring_from: 0 }).unwrap();
+        assert_eq!(admitted.resume, prompt.len());
+        assert!(admitted.source.unwrap().host);
+        open.push(admitted.placement);
+    }
+    assert_eq!(cache.stats().host_promotions, 2);
+    for p in open { cache.release(&fake, &p.pages).unwrap(); }
+}
+
 #[test]
 fn typed_draft_pages_follow_target_device_and_host_restores_exactly() {
     for frontier in [63usize, 64, 65] {

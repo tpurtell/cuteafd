@@ -17,6 +17,7 @@
 #![allow(dead_code)]
 pub(crate) mod execution;
 pub(crate) mod experts;
+pub(crate) mod golden;
 pub(crate) mod graphs;
 pub(crate) mod layers;
 pub(crate) mod live_rows;

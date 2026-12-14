@@ -2475,3 +2475,36 @@ def test_inkling_rejects_missing_ranks_or_inflated_and_spanning_hits():
     spanning["graphs"][0]["spans_devices"] = True
     with pytest.raises(ValueError, match="invalid or duplicate"):
         MODULE.generate_inkling2([("C1", 10, [spanning])], "tp1", 1)
+
+
+def test_ling_census_keeps_cold_siblings_and_exact_routes(tmp_path, monkeypatch):
+    def section(route, width, hits):
+        return {"site": "ling3.segment", "device": 0, "spans_devices": False, "captures": 1,
+                "hits": hits, "capture_bytes": 0, "nodes": 3, "evictions": 0, "recaptures": 0,
+                "shape": f"Key {{ layer: 0, op: 1, rows: 4, route: {route}, geometry: GraphGeometry "
+                         f"{{ pool_width: {width}, page_stride: {width}, pool_stride: 0, long: false }} }}"}
+
+    document = trace()
+    document.update(schema_version=2, graphs=[section("Decode", 64, 4), section("Verify", 64, 2),
+                    section("Shared", 0, 4), section("Head", 0, 6), section("DraftBlock", 128, 1),
+                    section("DraftTail", 0, 1), section("DraftRecords", 0, 0)])
+    document["cache"].update(hard_stopped=False, pending_capture=0)
+    path, out = tmp_path / "trace.json", tmp_path / "inventory.json"
+    path.write_text(json.dumps(document))
+    monkeypatch.setattr("sys.argv", [str(SCRIPT), "--family", "ling3", "--ranks", "1",
+                                     "--trace", str(path), "--output", str(out)])
+    MODULE.main()
+    rank, = json.loads(out.read_text())["ranks"]
+    assert rank["charged_bytes"] == document["cache"]["charged"]
+    assert {e["route"]: e["replay_hits"] for e in rank["entries"]} == {
+        "Decode": 4, "Verify": 2, "Shared": 4, "Head": 6, "DraftBlock": 1, "DraftTail": 1, "DraftRecords": 0}
+    with pytest.raises(ValueError, match="distinct devices"):
+        MODULE.generate_ling3([document, document], 2)
+    for change in ({"spans_devices": True}, {"shape": "not a key"}, {"capture_bytes": None}, {"nodes": 2}):
+        invalid = copy.deepcopy(document)
+        invalid["graphs"][0].update(change)
+        with pytest.raises(ValueError):
+            MODULE.generate_ling3([invalid], 1)
+    document["cache"]["pending_capture"] = 1
+    with pytest.raises(ValueError, match="settled"):
+        MODULE.generate_ling3([document], 1)

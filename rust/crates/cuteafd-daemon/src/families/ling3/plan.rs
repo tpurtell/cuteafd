@@ -13,7 +13,7 @@
 //!   rank runs until it reaches a wait whose push its peer has not queued yet,
 //!   so every wait follows its push in host order (the exchange's deadlock
 //!   rule, `shared::peer_split::order`). A run of consecutive locals on one
-//!   rank is one section (`graphs`); sections cross layer boundaries.
+//!   rank is one section (`graphs`) until the exact-row norm + head tail.
 //! * [`Plan::hook`]: the same entries cut by prefill hook ([`Phase`]); every
 //!   hook queues each of its waits after its push, so hooks of different
 //!   units interleave freely on the rank streams.
@@ -157,6 +157,8 @@ pub(crate) enum Phase {
     Land,
     /// The final norm of a decode/verify step (a prefill unit norms in `head`).
     Tail,
+    /// Pair reuse fence after the last read (end_unit in prefill).
+    Exit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,19 +216,17 @@ impl Plan {
                     Some(_) => put(rank, layer, phase, &[J(Wait(Slot::Attention)), L(AdoptUpdate), L(NormPost)]),
                 }
             }
-            let last = match route(layer) {
+            match route(layer) {
                 Ffn::Dense => {
                     for rank in 0..ranks {
                         put(rank, layer, Phase::Ffn, &[L(Dense)]);
                         if pair { put(rank, layer, Phase::Ffn, &exchange(Slot::Ffn)); }
                         put(rank, layer, Phase::Ffn, &[L(ResidualFfn)]);
                     }
-                    Phase::Ffn
                 }
                 Ffn::Local => {
                     if pair { return Err(PlanError::PairOnboarding(layer)); }
                     put(0, layer, Phase::Ffn, &[L(Router), L(Shared), J(LocalExperts), L(ResidualFfn)]);
-                    Phase::Ffn
                 }
                 Ffn::Spark => {
                     put(0, layer, Phase::Send, &[L(Router), J(SparkSend), L(Shared)]);
@@ -238,15 +238,17 @@ impl Plan {
                     } else {
                         put(0, layer, Phase::Land, &[J(SparkLand), L(ResidualFfn)]);
                     }
-                    Phase::Land
                 }
             };
-            if pair && layer + 1 == cfg.layers {
-                put(1, layer, last, &[J(Signal(Slot::Attention))]);
-                put(0, layer, last, &[J(Wait(Slot::Attention))]);
-            }
         }
+        // Keep the last residual, norm and vocabulary head on the same
+        // stream before the pair reuse fence. Native capture discards graphs
+        // of two nodes or fewer. Prefill issues the fence in end_unit.
         put(ranks - 1, cfg.layers, Phase::Tail, &[L(NormFinal)]);
+        if pair {
+            put(1, cfg.layers, Phase::Exit, &[J(Signal(Slot::Attention))]);
+            put(0, cfg.layers, Phase::Exit, &[J(Wait(Slot::Attention))]);
+        }
         let spans: Vec<Range<usize>> = steps.iter().map(|entries| 0..entries.len()).collect();
         let (step, _) = order(&steps, &spans).map_err(|(a, b)| PlanError::Deadlock(a, b))?;
         let mut keys: Vec<(usize, Phase)> = Vec::new();
@@ -351,7 +353,8 @@ fn order(steps: &[Vec<Entry>], spans: &[Range<usize>]) -> Result<(Vec<Chunk>, bo
                 let index = at[rank];
                 match steps[rank][index].op {
                     Op::Local(_) => match chunks.last_mut() {
-                        Some(chunk) if chunk.section && chunk.rank == rank && chunk.range.end == index => {
+                        Some(chunk) if chunk.section && chunk.rank == rank && chunk.range.end == index
+                            && steps[rank].get(index + 1).is_none_or(|next| next.phase != Phase::Tail) => {
                             chunk.range.end += 1;
                         }
                         _ => chunks.push(Chunk { rank, range: index..index + 1, section: true }),
@@ -416,6 +419,7 @@ mod tests {
         // the next router between every send and land.
         let sections: Vec<&Chunk> = plan.step.iter().filter(|chunk| chunk.section).collect();
         assert_eq!(sections.len(), 2 * moe + 1);
+        assert_eq!(sections.last().unwrap().range.len(), 2);
         assert_eq!(sections[0].range, 0..6 * cfg.first_dense + 5);
         assert!(plan.step.iter().all(|chunk| chunk.rank == 0));
         assert_eq!(plan.step.iter().map(|chunk| chunk.range.len()).sum::<usize>(), plan.ranks[0].len());
@@ -475,6 +479,12 @@ mod tests {
                 if chunk.section { assert!(entries.iter().all(|entry| matches!(entry.op, Op::Local(_)))); }
                 else { assert!(entries.len() == 1 && matches!(entries[0].op, Op::Join(_))); }
             }
+            let tail = plan.step.iter().find(|chunk| chunk.section &&
+                plan.ranks[chunk.rank][chunk.range.end - 1].phase == Phase::Tail).unwrap();
+            assert_eq!(tail.rank, ranks - 1);
+            assert_eq!(tail.range.len(), 2);
+            assert_eq!(plan.ranks[tail.rank][tail.range.start].op, Op::Local(
+                if ranks == 1 { Local::ResidualFfn } else { Local::ResidualFfnPeer }));
             assert_eq!(covered, plan.ranks.iter().map(Vec::len).collect::<Vec<_>>());
         }
     }
@@ -516,6 +526,7 @@ mod tests {
                 // Lands in reverse: the order of landings is the pipeline's, not the plan's.
                 for lane in (0..lanes).rev() { record(&mut prefill, &plan, plan.hook(layer, Phase::Land), lane); }
             }
+            for lane in 0..lanes { record(&mut prefill, &plan, plan.hook(cfg.layers, Phase::Exit), lane); }
             prefill.end_request();
             check(&prefill).unwrap();
         }
@@ -530,8 +541,7 @@ mod tests {
         plan.check_reuse().unwrap();
         for rank in 0..2 {
             plan.ranks[rank].retain(|entry| !matches!(entry.op,
-                Op::Join(Join::Signal(_) | Join::Wait(Slot::Attention)) if entry.layer + 1 == cfg.layers
-                    && entry.phase == Phase::Land));
+                Op::Join(Join::Signal(_) | Join::Wait(Slot::Attention)) if entry.phase == Phase::Exit));
         }
         let error = plan.check_reuse().unwrap_err();
         assert!(matches!(error, PlanError::SlotReuse { rank: 1, slot: Slot::Ffn, .. }), "{error}");
