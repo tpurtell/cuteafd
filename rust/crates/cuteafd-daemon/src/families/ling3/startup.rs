@@ -645,7 +645,7 @@ mod tests {
             ("ling3.mtp.scratch".to_owned(), step.bytes() as u64)]);
         for (id, layout) in [("ling3.mtp.weights", layer), ("ling3.mtp.experts", experts)] {
             let arena = DeviceWeightArena::new(device, layout, super::super::weights::MTP_TAG)?;
-            real.insert(id.to_owned(), arena.allocation_buffer().bytes as u64);
+            real.insert(id.to_owned(), arena.allocation().buffer.bytes as u64);
         }
         // `with_runtime` refuses an expert package whose workspace is not these two.
         let (scratch, output) = workspace::rtx_fp8_workspace(&cfg);
