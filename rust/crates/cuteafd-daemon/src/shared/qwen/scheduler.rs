@@ -2969,7 +2969,8 @@ mod probed_decode_tests {
     #[test]
     fn scheduler_prefills_fewest_rows_left_first_with_unchanged_chunks() -> Result<()> {
         let dir = super::loop_abort_tests::byte_tokenizer();
-        let mut queue = prefill_queue::<Placed, Draft>(DecodeShareArgs { decode_share: 0.2 })?;
+        // One unbounded round: the order under test is priority, not the round's deadline.
+        let mut queue = prefill_queue::<Placed, Draft>(DecodeShareArgs { decode_share: 0.2 })?.unbounded_rounds();
         let mut receivers = Vec::new();
         for (slot, (rows, chunks)) in std::iter::repeat_n((132, vec![68, 132]), 4).chain([(36, vec![36])]).enumerate() {
             let (active, rx) = request(&dir, slot as i32, None);

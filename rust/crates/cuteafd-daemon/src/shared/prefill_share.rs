@@ -198,6 +198,13 @@ impl<P> PrefillQueue<P> {
         self
     }
 
+    /// Rounds never run out of time: a test drains a queue in one round whatever the clock does.
+    #[cfg(test)]
+    pub(crate) fn unbounded_rounds(mut self) -> Self {
+        self.round_s = f64::INFINITY;
+        self
+    }
+
     /// Limit a family round to one completed wave without changing its row plan.
     pub fn one_wave_rounds(mut self) -> Self {
         self.round_s = 0.0;
@@ -415,13 +422,17 @@ impl<P> PrefillQueue<P> {
         let mut out = Vec::new();
         let mut steps = 0;
         loop {
-            let mut order: Vec<usize> = (0..pool.len()).filter(|&i| pool[i].is_some()).collect();
-            if order.is_empty() { break; }
+            // Each live prompt's rows left, read once per step: a key may change between reads
+            // (a client leaving), and the sort needs one consistent order. Ties go to the oldest.
+            let mut keyed: Vec<(usize, usize)> = (0..pool.len())
+                .filter_map(|i| pool[i].as_ref().map(|prompt| (remaining(prompt), i))).collect();
+            if keyed.is_empty() { break; }
             let spent = !whole && steps > 0
                 && started.elapsed().saturating_sub(excluded.get()).as_secs_f64() >= self.round_s;
             // Index 0 is the oldest prompt of the round; it is gone only once it finished.
             if spent && ran[0] { break; }
-            order.sort_by_key(|&i| remaining(pool[i].as_ref().expect("live prompt")));
+            keyed.sort_unstable();
+            let order: Vec<usize> = keyed.into_iter().map(|(_, i)| i).collect();
             let lead = if spent { 0 } else { order[0] };
             let mut members = vec![lead];
             let mut group = vec![pool[lead].take().expect("live prompt")];
@@ -1014,7 +1025,7 @@ mod tests {
         assert_eq!(log, [vec![1, 3], vec![0, 2]]);
         assert_eq!(finished.into_iter().map(|(p, result)| { result.unwrap(); p.id }).collect::<Vec<_>>(), [1, 3]);
         assert_eq!(queue.iter().map(|p| (p.id, p.left)).collect::<Vec<_>>(), [(0, 2), (2, 1)]);
-        let mut queue = PrefillQueue::new(0.2).shortest_first(left);
+        let mut queue = PrefillQueue::new(0.2).unbounded_rounds().shortest_first(left);
         for id in 0..7 { queue.push(Prompt { id, left: 1 }); }
         let mut log = Vec::new();
         queue.round_groups(3, |group, next| next.id != 3 && group.iter().all(|p| p.id != 3),
@@ -1039,7 +1050,7 @@ mod tests {
     #[test]
     fn shortest_first_counts_prompt_rounds_and_reports_failures() {
         static STATS: round_stats::RoundStats = round_stats::RoundStats::new();
-        let mut queue = PrefillQueue::new(0.2).counted_by(&STATS).shortest_first(left);
+        let mut queue = PrefillQueue::new(0.2).counted_by(&STATS).unbounded_rounds().shortest_first(left);
         queue.push(Prompt { id: 0, left: 3 });
         queue.push(Prompt { id: 1, left: 4 });
         let mut log = Vec::new();
@@ -1056,6 +1067,40 @@ mod tests {
         });
         assert_eq!(finished.iter().map(|(p, r)| (p.id, r.is_ok())).collect::<Vec<_>>(), [(1, false), (2, false)]);
         assert_eq!(queue.iter().map(|p| (p.id, p.left)).collect::<Vec<_>>(), [(0, 1)]);
+    }
+
+    /// A prompt whose rows left changes on every read (as a client leaving changes Qwen's key):
+    /// each step reads every live key exactly once, so the sort sees one consistent order.
+    #[test]
+    fn shortest_first_reads_each_key_once_per_step() {
+        struct Flaky { id: usize, left: usize, reads: std::rc::Rc<Cell<usize>> }
+        fn flaky(p: &Flaky) -> usize {
+            p.reads.set(p.reads.get() + 1);
+            // Odd reads see the real rows left, even reads a client that just left.
+            if p.reads.get() % 2 == 1 { p.left } else { 0 }
+        }
+        let reads = std::rc::Rc::new(Cell::new(0));
+        let mut queue = PrefillQueue::new(0.0).shortest_first(flaky);
+        for (id, left) in [4, 3, 2, 1, 5, 2, 3].into_iter().enumerate() {
+            queue.push(Flaky { id, left, reads: reads.clone() });
+        }
+        let mut steps = Vec::new();
+        let mut live = Vec::new();
+        let finished = queue.round(|p| {
+            live.push(reads.get());
+            steps.push(p.id);
+            p.left -= 1;
+            Ok(if p.left == 0 { Chunk::Done } else { Chunk::More })
+        });
+        assert_eq!(finished.len(), 7);
+        // Before the k-th step (0-based) there were `live` prompts, so `reads` grew by exactly that.
+        let mut expected = 0;
+        let mut remaining = 7;
+        for (step, &id) in steps.iter().enumerate() {
+            expected += remaining;
+            assert_eq!(live[step], expected, "step {step}: one read per live prompt");
+            if steps[step + 1..].iter().all(|&later| later != id) { remaining -= 1; }
+        }
     }
 
     #[test]
