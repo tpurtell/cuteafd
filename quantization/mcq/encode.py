@@ -52,8 +52,9 @@ class ForkCodec:
     width and any extra tensors come from the registry entry.
     """
 
-    def __init__(self, name, *, seed=SEED, sigma=SIGMA):
+    def __init__(self, name, *, seed=SEED, sigma=SIGMA, refit_scales=0):
         self.name, self.seed, self.sigma = name, seed, sigma
+        self.options = {"refit_scales": refit_scales} if refit_scales else {}
         self.codebook = fork.codebook(name)
 
     def supports(self, bits):
@@ -61,7 +62,8 @@ class ForkCodec:
 
     def encode(self, weight, raw, bits, device):
         packed, metrics, evidence = fork.fork_module("utils.glm5_core").quantize_projection(
-            weight, raw, bits=bits, seed=self.seed, sigma=self.sigma, device=str(device), codebook=self.name)
+            weight, raw, bits=bits, seed=self.seed, sigma=self.sigma, device=str(device), codebook=self.name,
+            **self.options)
         return packed, self._record(metrics, evidence, bits)
 
     def encode_many(self, items, bits, device):
@@ -69,7 +71,7 @@ class ForkCodec:
         batched quantizer runs each chunk of same-shape projections in lockstep."""
         results = fork.fork_module("utils.glm5_core").quantize_projections(
             items, bits=bits, seed=self.seed, sigma=self.sigma, device=str(device), codebook=self.name,
-            max_batch=EXPERT_BATCH)
+            max_batch=EXPERT_BATCH, **self.options)
         return [(packed, self._record(metrics, evidence, bits)) for packed, metrics, evidence in results]
 
     def _record(self, metrics, evidence, bits):

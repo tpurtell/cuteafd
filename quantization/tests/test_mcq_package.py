@@ -546,6 +546,14 @@ def test_recipe_is_exactly_the_documented_fields(snapshot, tmp_path):
         path.write_text(change)
         with pytest.raises(ValueError, match=message):
             cli.Recipe.load(path)
+    for value, message in (("-1", "number of rounds"), ("true", "number of rounds"), ("1.5", "number of rounds")):
+        path.write_text(f"refit_scales = {value}\n" + text)
+        with pytest.raises(ValueError, match=message):
+            cli.Recipe.load(path)
+    path.write_text("refit_scales = 0\n" + text)
+    assert cli.Recipe.load(path).identity() == recipe.identity()      # off: the same runs as before the option
+    path.write_text("refit_scales = 4\n" + text)
+    assert cli.Recipe.load(path).identity() == dict(recipe.identity(), refit_scales=4)
     path.write_text(text.replace("k128", "k2048"))
     with pytest.raises(ValueError, match="unknown covariance contract"):
         cli.Recipe.load(path).contract()

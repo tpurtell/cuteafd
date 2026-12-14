@@ -38,6 +38,8 @@ import hub_lfs
 from mc_postpublish import package_fence
 
 RECIPE_KEYS = ("adapter", "source", "codebooks", "expert_bits", "core_widths", "panel_revision", "numerics", "output")
+# Besides these a recipe may set ``refit_scales`` (#780, research; default 0): rounds of GPTQModel's refit of the
+# serialized scales once the codes are fixed. It is part of the identity only when it is on.
 
 
 @dataclass(frozen=True)
@@ -50,11 +52,15 @@ class Recipe:
     panel_revision: str
     numerics: dict
     output: Path
+    refit_scales: int = 0
 
     @classmethod
     def load(cls, path):
         from .calibrate import NumericContract
         document = tomllib.loads(Path(path).read_text())
+        refit = document.pop("refit_scales", 0)
+        if type(refit) is not int or refit < 0:
+            raise ValueError("refit_scales is a number of rounds, 0 or more")
         if tuple(sorted(document)) != tuple(sorted(RECIPE_KEYS)):
             raise ValueError(f"a recipe has exactly these keys: {', '.join(RECIPE_KEYS)}; "
                              f"got {', '.join(sorted(document))}")
@@ -80,7 +86,8 @@ class Recipe:
             raise ValueError(f"[numerics] pins covariance and host_class, and may pin {sorted(allowed)}")
         return cls(document["adapter"], Path(document["source"]),
                    tuple(entry if isinstance(entry, str) else dict(entry) for entry in codebooks), bits, tuple(widths),
-                   document["panel_revision"], dict(numerics), Path(document["output"]))
+                   document["panel_revision"], dict(numerics), Path(document["output"]),
+                   refit)
 
     def contract(self):
         from .calibrate import NumericContract
@@ -94,7 +101,8 @@ class Recipe:
         """The recipe as the numeric identity sees it: no locations."""
         from .calibrate import ACTIVATIONS
         return dict(adapter=self.adapter, codebooks=list(self.codebooks), expert_bits=self.expert_bits,
-                    core_widths=list(self.core_widths), panel_revision=self.panel_revision, activations=ACTIVATIONS)
+                    core_widths=list(self.core_widths), panel_revision=self.panel_revision, activations=ACTIVATIONS,
+                    **({"refit_scales": self.refit_scales} if self.refit_scales else {}))
 
 
 def _variant(entry, bits):
@@ -415,7 +423,7 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, reply_r
     contract = recipe.contract()
     profile = profiles.profile(contract.host_class)
     rows = packages(recipe, source, root)
-    codecs = {row.codebook: encode.ForkCodec(row.codebook) for row in rows}
+    codecs = {row.codebook: encode.ForkCodec(row.codebook, refit_scales=recipe.refit_scales) for row in rows}
     plans = {row.name: _plan(recipe, _planned(adapter_class, source, recipe, adapter, scope, row.expert_bits),
                              codecs[row.codebook].codebook) for row in rows}
     reply = None

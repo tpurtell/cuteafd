@@ -93,6 +93,24 @@ def test_fork_codec_is_generic_over_registered_codebooks(monkeypatch, name):
     assert record.get("marker") == (None if MARKERS[name] is None else {MARKERS[name][0][1:]: MARKERS[name][1]})
 
 
+def test_the_scale_refit_reaches_the_fork_only_when_it_is_on(monkeypatch):
+    seen = []
+
+    def quantizer(items_or_weight, *args, **options):
+        seen.append(options.get("refit_scales"))
+        result = {}, {"hessian_weighted_relative_error": 0.0}, {}
+        return [result] if isinstance(items_or_weight, list) else result
+    stub_fork(monkeypatch)
+    module = fork.fork_module("utils.glm5_core")
+    monkeypatch.setattr(module, "quantize_projection", quantizer)
+    monkeypatch.setattr(module, "quantize_projections", quantizer)
+    for options in ({}, {"refit_scales": 0}, {"refit_scales": 4}):
+        codec = encode.ForkCodec("mul1", **options)
+        codec.encode(torch.zeros(1), {}, 4, "cpu")
+        codec.encode_many([(torch.zeros(1), {})], 4, "cpu")
+    assert seen == [None] * 4 + [4] * 2
+
+
 def test_one_hessian_feeds_every_codebook_module_and_width(monkeypatch):
     calls = stub_fork(monkeypatch)
     codecs = tuple(encode.ForkCodec(name) for name in ("mcg", "mul1", "fitq"))
