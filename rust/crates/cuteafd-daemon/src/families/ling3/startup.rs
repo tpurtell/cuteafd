@@ -50,8 +50,6 @@ pub(crate) enum LayoutError {
     Experts,
     #[error("Ling Spark class banks run at most {SPARK_ROWS} rows: --decode-rows {0} is refused with Spark experts")]
     DecodeRows(usize),
-    #[error("Ling Spark class banks run at most {SPARK_ROWS} rows: --prefill-rows {0} is refused with Spark experts")]
-    PrefillRows(u64),
     #[error("Ling Spark class banks reply BF16 sums only: compressed Spark reply formats are refused")]
     Replies,
 }
@@ -75,9 +73,6 @@ pub(super) fn check(resolved: &Resolved, layout: &Layout<'_>) -> Result<(), Layo
     }
     if !layout.exl3 { return Err(LayoutError::Experts); }
     if resolved.decode_rows > SPARK_ROWS { return Err(LayoutError::DecodeRows(resolved.decode_rows)); }
-    if resolved.prefill.unit_rows > SPARK_ROWS as u64 {
-        return Err(LayoutError::PrefillRows(resolved.prefill.unit_rows));
-    }
     if layout.replies.can_compress() { return Err(LayoutError::Replies); }
     Ok(())
 }

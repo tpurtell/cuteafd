@@ -243,10 +243,6 @@ mod tests {
         assert_eq!(check(&single, &Layout { exl3: false, ..wired }), Err(LayoutError::Experts));
         let wide = resolve(&["--decode-rows", "128", "--max-sequences", "32"])?;
         assert_eq!(check(&wide, &wired), Err(LayoutError::DecodeRows(128)));
-        let mut wide_prefill = wide;
-        wide_prefill.decode_rows = 64;
-        wide_prefill.prefill.unit_rows = 81;
-        assert_eq!(check(&wide_prefill, &wired), Err(LayoutError::PrefillRows(81)));
         let compressed = SparkReplyFormats { prefill: Some(SparkReplyFormat::Nvfp4), decode: None };
         assert_eq!(check(&single, &Layout { replies: compressed, ..wired }), Err(LayoutError::Replies));
         Ok(())
