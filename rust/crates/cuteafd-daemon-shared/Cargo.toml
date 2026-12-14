@@ -1,0 +1,60 @@
+[package]
+name = "cuteafd-daemon-shared"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
+dev-fault-hooks = ["cuteafd-loader/dev-fault-hooks"]
+test-support = [
+  "cuteafd-bench/test-support",
+  "cuteafd-loader/test-support",
+  "cuteafd-ffi/test-support",
+  "cuteafd-transport/test-support",
+  "dep:async-stream",
+  "dep:tempfile",
+  "dep:tower",
+]
+
+[dependencies]
+anyhow.workspace = true
+async-stream = { workspace = true, optional = true }
+axum.workspace = true
+bincode.workspace = true
+bytes.workspace = true
+clap.workspace = true
+cuteafd-api = { path = "../cuteafd-api" }
+cuteafd-bench = { path = "../cuteafd-bench" }
+cuteafd-usage = { path = "../cuteafd-usage" }
+cuteafd-core = { path = "../cuteafd-core" }
+cuteafd-ffi = { path = "../cuteafd-ffi" }
+cuteafd-hostcache = { path = "../cuteafd-hostcache" }
+cuteafd-engine = { path = "../cuteafd-engine" }
+cuteafd-loader = { path = "../cuteafd-loader" }
+cuteafd-transport = { path = "../cuteafd-transport" }
+io-uring.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio.workspace = true
+tower = { workspace = true, optional = true }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url = "=2.5.8"
+tikv-jemalloc-ctl = { version = "0.6.1", optional = true, features = ["stats", "use_std"] }
+tikv-jemallocator = { version = "0.6.1", optional = true, features = ["stats"] }
+
+[dev-dependencies]
+async-stream.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+cuteafd-bench = { path = "../cuteafd-bench", features = ["test-support"] }
+cuteafd-loader = { path = "../cuteafd-loader", features = ["test-support"] }
+cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
+cuteafd-transport = { path = "../cuteafd-transport", features = ["test-support"] }
+tempfile.workspace = true
+tower.workspace = true

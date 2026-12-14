@@ -491,13 +491,13 @@ def test_native_family_decode_uses_one_wide_recipe_and_shared_admission() -> Non
     assert "let name = family_symbol(name)?;" in attestation
     for prefix in ("v41", "v41_local", "v41_tp2", "v41_spark_tp2", "v41_spark_tp3", "v41_spark_tp6"):
         assert f"cuteafd_{prefix}_expert_info_reduction" in attestation
-    shared = ROOT / "rust/crates/cuteafd-daemon/src/shared"
+    shared = ROOT / "rust/crates/cuteafd-daemon-shared/src/shared"
     execution = (shared / "experts/execution.rs").read_text()
     admission = execution.split("fn native_reduction_plan", 1)[1].split("#[derive", 1)[0]
     assert "expert_geometry().family()" not in admission
     assert "ExpertReductionPlan::native" in admission
     assert "ExpertReductionPlan::native" in (shared / "experts/rtx/native.rs").read_text()
-    assert "ExpertReductionPlan::native" in (ROOT / "rust/crates/cuteafd-daemon/src/families/deepseek_v4/local.rs").read_text()
+    assert "ExpertReductionPlan::native" in (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/experts/exl3/local.rs").read_text()
 
 
 def test_native_m1_fc2_partition_changes_launch_only() -> None:

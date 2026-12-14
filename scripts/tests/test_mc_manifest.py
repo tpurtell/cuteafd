@@ -138,8 +138,10 @@ def test_selected_metadata_tamper_and_shared_drift(tmp_path):
 def test_resolved_core_identity_is_precision_only(family):
     """Every family publishes its core identity through the one shared publisher, which reports it
     only for checkpoints that declare views (#1755); those names stay precision-only for pairing."""
-    source = (ROOT / "rust/crates/cuteafd-daemon/src/families" / family).read_text()
-    cli = (ROOT / "rust/crates/cuteafd-daemon/src/cli.rs").read_text()
+    from daemon_sources import family_dir, shared_dir
+    fam, rel = family.split("/", 1)
+    source = (family_dir(ROOT, fam) / rel).read_text()
+    cli = (shared_dir(ROOT) / "cli.rs").read_text()
     bench = (ROOT / "rust/crates/cuteafd-bench/src/fidelity.rs").read_text()
     precision = re.search(r"const PRECISION_SETTINGS:.*?= &\[(.*?)\];", bench, re.S)
     assert precision is not None

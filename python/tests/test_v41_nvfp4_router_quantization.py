@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_nvfp4_router_skips_fp8_producer():
-    source = (ROOT / "rust/crates/cuteafd-daemon/src/families/deepseek_v41/v41_backbone_router.rs").read_text()
+    source = (ROOT / "rust/crates/cuteafd-family-deepseek-v41/src/families/deepseek_v41/v41_backbone_router.rs").read_text()
     enqueue = source.split("unsafe fn enqueue(", 1)[1].split("pub unsafe fn execute(", 1)[0]
     assert "if !self.weights.nvfp4 {\n                self.input_quantizer" in enqueue
     assert enqueue.count("self.input_quantizer") == 1
@@ -27,7 +27,7 @@ def test_nvfp4_router_skips_fp8_producer():
 
 
 def test_router_rebind_rejects_quantization_format_change():
-    source = (ROOT / "rust/crates/cuteafd-daemon/src/families/deepseek_v41/v41_backbone_router.rs").read_text()
+    source = (ROOT / "rust/crates/cuteafd-family-deepseek-v41/src/families/deepseek_v41/v41_backbone_router.rs").read_text()
     assert "self.weights.nvfp4 == weights.nvfp4" in source
 
 
@@ -77,7 +77,7 @@ def test_static_nvfp4_rejects_invalid_scale(scale):
 
 def test_nvfp4_calibration_has_no_runtime_or_export_switch():
     for path in ["run.sh", "scripts/lib/release-common.sh",
-                 "rust/crates/cuteafd-daemon/src/shared/experts/layer/nvfp4.rs"]:
+                 "rust/crates/cuteafd-daemon-shared/src/shared/experts/layer/nvfp4.rs"]:
         source = (ROOT / path).read_text()
         assert "V41_NVFP4_INPUT_SCALE" not in source
         assert "SharedMax" not in source

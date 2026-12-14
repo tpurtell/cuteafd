@@ -51,19 +51,33 @@ fn sources(root: &Path, dir: &Path, out: &mut Vec<String>) {
 
 #[test]
 fn every_bms_family_declares_where_its_open_page_rows_live() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
-    sources(&root, &root, &mut files);
+    for (family, dir) in crate::shared::source_paths::all_family_src_dirs() {
+        let mut family_files = Vec::new();
+        sources(&dir, &dir, &mut family_files);
+        for rel in family_files {
+            files.push((format!("families/{family}/{rel}"), dir.join(&rel)));
+        }
+    }
     // A family writes BMS pages through the shared write frontier (by any path or import of
     // `cuteafd_core::bms_write_frontier`); each source that calls it is listed.
     let call = ["bms_", "write_frontier("].concat();
-    let mut writers: Vec<String> = files.into_iter().filter(|file| source(&root.join(file)).contains(&call)).collect();
+    let mut writers: Vec<String> = files
+        .iter()
+        .filter(|(_, path)| source(path).contains(&call))
+        .map(|(rel, _)| rel.clone())
+        .collect();
     writers.sort();
     let mut listed: Vec<String> = DECLARATIONS.iter().map(|(file, _)| (*file).to_owned()).collect();
     listed.sort();
     assert_eq!(writers, listed, "every BMS family's prefix source declares its open page rows here");
     for (file, declaration) in DECLARATIONS {
-        assert!(source(&root.join(file)).contains(&format!("open_page: cuteafd_core::prefix::{declaration}")),
+        let path = files
+            .iter()
+            .find(|(rel, _)| rel == file)
+            .map(|(_, path)| path)
+            .unwrap_or_else(|| panic!("missing declared BMS source {file}"));
+        assert!(source(path).contains(&format!("open_page: cuteafd_core::prefix::{declaration}")),
             "{file} must declare open_page: {declaration}");
     }
 }

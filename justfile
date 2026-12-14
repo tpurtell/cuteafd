@@ -30,12 +30,12 @@ test-rust-fast:
     RUSTFLAGS="${RUSTFLAGS:--Awarnings}" \
       CUTEAFD_DISABLE_NATIVE_AUTO_DISCOVERY=1 \
       scripts/lib/run-with-python-env.sh \
-      cargo test --manifest-path rust/Cargo.toml --workspace --exclude cuteafd-daemon
+      cargo test --manifest-path rust/Cargo.toml --workspace --exclude cuteafd-daemon --exclude cuteafd-daemon-shared --exclude 'cuteafd-family-*'
     RUSTFLAGS="${RUSTFLAGS:--Awarnings}" \
       env -u CUTEAFD_NATIVE_LIB -u CUTEAFD_REAL_FULL_CUDA_REFERENCE_KERNELS -u CUTEAFD_B12X \
       CUTEAFD_DISABLE_NATIVE_AUTO_DISCOVERY=1 \
       scripts/lib/run-with-python-env.sh \
-      cargo test --manifest-path rust/Cargo.toml -p cuteafd-daemon -- \
+      cargo test --manifest-path rust/Cargo.toml -p cuteafd-daemon -p cuteafd-daemon-shared -p 'cuteafd-family-*' -- \
         --skip real_checkpoint \
         --skip when_available \
         --skip when_cuda_available \

@@ -26,7 +26,7 @@ def test_shipped_boundary_matches_rust(period, length, position, rule):
 
 
 def test_fixture_is_the_full_rust_fixture():
-    fixture = ROOT / "rust/crates/cuteafd-daemon/src/shared/repeat_guard_fixture.json"
+    fixture = ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/repeat_guard_fixture.json"
     assert harness.run_fixture(fixture) == 0
 
 

@@ -13,13 +13,17 @@ path = "src/main.rs"
 # Optional allocator instrumentation (2026-10-26): jemalloc as the global
 # allocator so the coordinator's host heap can be measured with jemalloc's
 # stats.  Off by default; the default build keeps glibc + malloc_tune.
-jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
+jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl", "cuteafd-daemon-shared/jemalloc"]
 # Test-only request-local fault hooks (#1817, src/shared/fault.rs) for WIP
 # hardware checks via CUTEAFD_WIP_CARGO_FEATURES; release builds refuse dev-*.
-dev-fault-hooks = ["cuteafd-loader/dev-fault-hooks"]
+dev-fault-hooks = ["cuteafd-loader/dev-fault-hooks", "cuteafd-daemon-shared/dev-fault-hooks"]
 # Private opt-in RHT-128 (`i4mr`) candidate engine constructors for hardware
 # qualification (#493); disabled unless explicitly requested via --features.
-bms-rht128-candidate = ["cuteafd-loader/bms-rht128-candidate"]
+bms-rht128-candidate = [
+  "cuteafd-loader/bms-rht128-candidate",
+  "cuteafd-family-qwen3-5/bms-rht128-candidate",
+  "cuteafd-family-qwen4/bms-rht128-candidate",
+]
 
 [dependencies]
 anyhow.workspace = true
@@ -31,6 +35,24 @@ cuteafd-api = { path = "../cuteafd-api" }
 cuteafd-bench = { path = "../cuteafd-bench" }
 cuteafd-usage = { path = "../cuteafd-usage" }
 cuteafd-core = { path = "../cuteafd-core" }
+cuteafd-daemon-shared = { path = "../cuteafd-daemon-shared" }
+cuteafd-family-deepseek-v4 = { path = "../cuteafd-family-deepseek-v4" }
+cuteafd-family-deepseek-v41 = { path = "../cuteafd-family-deepseek-v41" }
+cuteafd-family-ergo = { path = "../cuteafd-family-ergo" }
+cuteafd-family-ernie55-flash = { path = "../cuteafd-family-ernie55-flash" }
+cuteafd-family-glm5 = { path = "../cuteafd-family-glm5" }
+cuteafd-family-glm5-flash = { path = "../cuteafd-family-glm5-flash" }
+cuteafd-family-hy4 = { path = "../cuteafd-family-hy4" }
+cuteafd-family-inkling2 = { path = "../cuteafd-family-inkling2" }
+cuteafd-family-kimi-k3 = { path = "../cuteafd-family-kimi-k3" }
+cuteafd-family-lfm3 = { path = "../cuteafd-family-lfm3" }
+cuteafd-family-ling3 = { path = "../cuteafd-family-ling3" }
+cuteafd-family-mimo-v2 = { path = "../cuteafd-family-mimo-v2" }
+cuteafd-family-minimax-m3 = { path = "../cuteafd-family-minimax-m3" }
+cuteafd-family-muse-spark = { path = "../cuteafd-family-muse-spark" }
+cuteafd-family-qwen3-5 = { path = "../cuteafd-family-qwen3-5" }
+cuteafd-family-qwen4 = { path = "../cuteafd-family-qwen4" }
+cuteafd-family-step5 = { path = "../cuteafd-family-step5" }
 cuteafd-ffi = { path = "../cuteafd-ffi" }
 cuteafd-hostcache = { path = "../cuteafd-hostcache" }
 cuteafd-engine = { path = "../cuteafd-engine" }
@@ -53,6 +75,7 @@ tikv-jemallocator = { version = "0.6.1", optional = true, features = ["stats"] }
 async-stream.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 cuteafd-bench = { path = "../cuteafd-bench", features = ["test-support"] }
+cuteafd-daemon-shared = { path = "../cuteafd-daemon-shared", features = ["test-support"] }
 cuteafd-loader = { path = "../cuteafd-loader", features = ["test-support"] }
 cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
 cuteafd-transport = { path = "../cuteafd-transport", features = ["test-support"] }

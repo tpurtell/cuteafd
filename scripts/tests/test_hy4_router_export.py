@@ -181,7 +181,7 @@ def test_hy4_and_hy4_flash_wide_decode_router_exports_128_cap(hy4_exporter, tp):
     [("hy4", 6144, 256), ("hy4_flash", 3072, 512)],
 )
 def test_hy4_program_loaders_require_router_logits_abi(family, hidden, experts):
-    src = (ROOT / f"rust/crates/cuteafd-daemon/src/families/{family}/programs.rs").read_text()
+    src = (ROOT / f"rust/crates/cuteafd-family-hy4/src/families/{family}/programs.rs").read_text()
     assert 'load("router", &["x", "w", "logits"])?' in src
     assert f"validate_router_spec(proj_router.spec(), {hidden}, {experts})?" in src
     assert 'load("router_m128", &["x", "w", "logits"])?' in src

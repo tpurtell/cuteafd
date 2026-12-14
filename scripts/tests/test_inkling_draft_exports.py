@@ -91,8 +91,8 @@ def test_mini_exports_cover_gqa_dflash2():
 
 
 def test_mini_external_draft_uses_target_embedding_norm():
-    binding = (ROOT / "rust/crates/cuteafd-daemon/src/families/inkling2_mini/draft.rs").read_text()
-    shared = (ROOT / "rust/crates/cuteafd-daemon/src/shared/speculation/dflash.rs").read_text()
+    binding = (ROOT / "rust/crates/cuteafd-family-inkling2/src/families/inkling2_mini/draft.rs").read_text()
+    shared = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/speculation/dflash.rs").read_text()
     assert "draft_normalized_table(rows, embed, norm, gqa.embed_eps" in binding
     branch = shared.split("DraftInput::NormalizedTable { table, norm, eps } => {", 1)[1].split("DraftInput::Launch", 1)[0]
     assert "draft_input_ids(sequences, c.mask_token, block)" in branch

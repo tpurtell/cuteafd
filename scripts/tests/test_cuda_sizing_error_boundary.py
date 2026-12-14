@@ -113,7 +113,7 @@ int main() {
     rust_path = "src/shared/l2_prefetch.rs"
     crates = ROOT / "rust/crates"
     ffi = (crates / "cuteafd-ffi" / rust_path).read_text()
-    daemon = (crates / "cuteafd-daemon" / rust_path).read_text()
+    daemon = (crates / "cuteafd-daemon-shared" / rust_path).read_text()
     assert 'ensure!(n > 0, "multiprocessor count query failed")' in ffi
     assert "library.sm_count().unwrap_or(128)" in daemon
     assert 'ensure!(l2 > 0, "--l2-prefetch auto: the device reports no L2 size")' in daemon

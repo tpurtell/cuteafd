@@ -1388,9 +1388,9 @@ def test_refusal_patterns_exist_verbatim_in_live_repo_sources():
         ROOT / "rust/crates/cuteafd-loader/src/placement/families/deepseek_v41/admission.rs"
     ).read_text(encoding="utf-8")
     daemon_v41_admission_rs = (
-        ROOT / "rust/crates/cuteafd-daemon/src/families/deepseek_v41/v41_native_serve/admission.rs"
+        ROOT / "rust/crates/cuteafd-family-deepseek-v41/src/families/deepseek_v41/v41_native_serve/admission.rs"
     ).read_text(encoding="utf-8")
-    host_copy_rs = (ROOT / "rust/crates/cuteafd-daemon/src/shared/prefix/host_copy.rs").read_text(encoding="utf-8")
+    host_copy_rs = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/prefix/host_copy.rs").read_text(encoding="utf-8")
 
     # Direct checks against scripts/launch/run-family.sh and rust/crates/cuteafd-core/src/remote_arena.rs.
     assert "ENGRAM_PLACEMENT must be auto, local or spark" in run_family_src
@@ -4865,7 +4865,7 @@ def test_blocker2_g5b_post_probe_occupier_sequencing_and_unconditional_cleanup(t
     for trig in mod.G5B_POST_PROBE_LAUNCH_TRIGGERS:
         trig_pos = run_family_src.find(trig, probe_pos)
         assert trig_pos > probe_pos, f"post-probe trigger {trig!r} missing after release_spark_memory_samples in run-family.sh"
-    experts_dir = live_repo / "rust" / "crates" / "cuteafd-daemon" / "src" / "shared" / "experts"
+    experts_dir = live_repo / "rust" / "crates" / "cuteafd-daemon-shared" / "src" / "shared" / "experts"
     experts_corpus = "\n".join(p.read_text(encoding="utf-8") for p in sorted(experts_dir.rglob("*.rs")))
     for wmk in mod.G5B_WORKER_EXPERT_LOAD_MARKERS:
         assert wmk in experts_corpus, f"Phase 2 worker marker {wmk!r} missing from Rust Spark worker sources"

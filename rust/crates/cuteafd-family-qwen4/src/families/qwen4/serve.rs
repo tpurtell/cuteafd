@@ -1,0 +1,678 @@
+//! OpenAI-compatible API over the Qwen 3.8 Flash Next engine: continuous
+//! batching with one prefill per admitted request and one decode-shaped step
+//! for every active sequence, verifying native MTP drafts (`--mtp N`) under
+//! the shared resource policy. History copies only extend a fully agreeing
+//! neural window.
+//!
+//! Verify-by-replay: a step that verifies drafts runs speculatively (GDN and
+//! PLE record each row's replay inputs and keep their state); the accepted
+//! rows are then committed in one launch, the placement and n-gram history
+//! rewound (K/V records past them are rewritten when those positions come
+//! again). With MTP the kept rows' pre-mixer streams wait in the MTP stash
+//! for the next cycle's draft step (see `speculate`).
+//!
+//! Prefix cache (`cuteafd_engine::prefix` over `super::prefix::Qwen4Prefix`):
+//! admission restores the deepest retained snapshot whose tokens prefix the
+//! prompt (shared units, the copied tail unit, the GDN/PLE state mark; the
+//! n-gram history is recomputed from the tokens) and prefills only the rest;
+//! a whole-prompt hit takes its first token from the retained logits. The
+//! prompt is retained at prompt end (unless it was a whole hit), the
+//! conversation at a normal finish (`Turn`; its kept rows are committed to
+//! the state first), a prefill whose client left is parked at its last chunk;
+//! a decode whose client left is not retained. Drafting hits require canonical
+//! MTP history and restore the final pending hidden row with the target mark.
+//! `prompt_cache_hit_tokens` reports the restored rows; `/v1/stats` carries
+//! the cache's counters.
+use super::engine::{Qwen4Engine, DECODE_ROWS};
+use super::prefix::Qwen4Prefix;
+use super::open;
+use crate::shared::{console, probe, qwen::scheduler::{self, Backend, Drafts}, prefix::HostCopyEngine,
+    prefill_share::DecodeShareArgs};
+pub use crate::shared::prefix::{PrefixArgs, Toggle};
+use cuteafd_engine::{media::{EmbeddingCache, MediaAdmission}, prefix::{MarkArena, PrefixCache, PrefixConfig, PrefixFamily}};
+use anyhow::{Context, Result};
+use cuteafd_api::openai::{chat::{qwen4::QwenEncoding, qwen4_moe::Qwen4MoeEncoding}, ModelEncoding, ModelProfile, NativeRequest};
+use cuteafd_loader::families::qwen4::{config::Qwen4Architecture, Qwen4Config};
+use std::{path::PathBuf, sync::{Arc, Mutex}, time::Duration};
+use tokio::sync::mpsc;
+
+#[derive(Debug, clap::Args)]
+pub struct ServeArgs {
+    #[command(flatten)]
+    pub draft_length: crate::shared::draft::length::DraftLength,
+    #[command(flatten)]
+    pub engine: super::EngineArgs,
+    #[arg(long, default_value = "0.0.0.0:8000")]
+    pub listen: String,
+    /// Active sequences decoding at once; retained snapshots use the prefix budget.
+    #[arg(long, default_value_t = 4)]
+    pub max_sequences: usize,
+    /// Public model id; defaults to the snapshot's Hugging Face id.
+    #[arg(long)]
+    pub model_id: Option<String>,
+    #[command(flatten)]
+    pub decode_share: DecodeShareArgs,
+    #[command(flatten)]
+    pub prefix: PrefixArgs,
+    /// Experimental exact retained DFlash2 ring marks (off by default).
+    #[arg(long)]
+    pub qwen4_moe_prefix_draft: bool,
+    #[command(flatten)]
+    pub loop_abort: crate::shared::loop_abort::LoopAbortArgs,
+    #[command(flatten)]
+    pub console: console::ConsoleArgs,
+    #[command(flatten)]
+    pub api: crate::shared::api::ApiArgs,
+    /// Resolved global vision policy, assigned before dispatch.
+    #[arg(skip = cuteafd_loader::plan::MediaMode::Auto)]
+    pub vision: cuteafd_loader::plan::MediaMode,
+    /// Original operator vision policy, when the launcher selected a concrete encoder.
+    #[arg(long, hide = true)]
+    pub requested_vision: Option<cuteafd_loader::plan::MediaMode>,
+    /// Host embedding-cache quota; default min(8 GiB, 5% RAM).
+    #[arg(long, value_parser = crate::shared::prefix::parse_bytes)]
+    pub media_cache_bytes: Option<u64>,
+    /// Admitted resident Spark encoder endpoints, in replica order.
+    #[arg(long)]
+    pub vision_peers: Option<String>,
+    /// Physical Spark ranks matching `--vision-peers` in replica order (from planner).
+    #[arg(long, requires = "vision_peers")]
+    pub vision_peer_ranks: Option<String>,
+    /// Shared planner admission hash (required with --vision-peers).
+    #[arg(long, requires = "vision_peers")]
+    pub encoder_plan_hash: Option<String>,
+    /// Snapshot revision used in the encoder handshake.
+    #[arg(long, requires = "vision_peers")]
+    pub encoder_revision: Option<String>,
+}
+
+fn model_id(snapshot: &std::path::Path) -> Option<String> {
+    snapshot.ancestors().find_map(|dir| {
+        let name = dir.file_name()?.to_str()?.strip_prefix("models--")?;
+        let (org, model) = name.split_once("--")?;
+        Some(format!("{org}/{model}"))
+    })
+}
+
+/// A launcher may refine Auto or an unpinned encoder to the selected concrete
+/// placement, but cannot turn an explicit non-Off intent into an Off intent.
+pub fn requested_vision_off(vision: cuteafd_loader::plan::MediaMode, requested: Option<cuteafd_loader::plan::MediaMode>) -> Result<bool> {
+    use cuteafd_loader::plan::MediaMode;
+    let intent = requested.unwrap_or(vision);
+    anyhow::ensure!(match (intent, vision) {
+        (MediaMode::Auto, _) => true,
+        (MediaMode::Rtx(None), MediaMode::Rtx(_)) | (MediaMode::Spark(None), MediaMode::Spark(_)) => true,
+        (intent, resolved) => intent == resolved,
+    }, "requested vision policy disagrees with the resolved encoder placement");
+    Ok(intent == MediaMode::Off)
+}
+
+pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
+    args.draft_length.report_inactive(args.engine.mtp > 0 || args.engine.draft.is_some());
+    let snapshot: PathBuf = args.engine.snapshot.clone();
+    let cfg = Qwen4Config::read(&snapshot)?;
+    let family = cfg.family_id();
+    if args.qwen4_moe_prefix_draft {
+        super::check_draft_target(cfg.architecture, &args.engine)?;
+        anyhow::ensure!(cfg.architecture == Qwen4Architecture::Moe && args.engine.draft.is_some()
+            && args.engine.kv_format.bms_layout().is_none()
+            && !args.engine.mtp_fp8_head && args.prefix.prefix_partial == Toggle::Off,
+            "--qwen4-moe-prefix-draft requires the Qwen4 MoE external DFlash2 non-BMS exact-prefix route");
+    }
+    let block_drafts = if let Some(snapshot) = &args.engine.draft {
+        super::check_draft_target(cfg.architecture, &args.engine)?;
+        let parsed = cuteafd_loader::families::qwen4::draft_prefix::ParsedDrafter::read(snapshot)?;
+        let config = parsed.config();
+        super::dflash::check_config(config, cfg.hidden, cfg.vocab_size, cfg.layers)?;
+        let drafts = config.block - 1;
+        args.engine.parsed_drafter = Some(parsed);
+        Some(drafts)
+    } else { None };
+    if args.engine.kv_format.bms_layout().is_some() {
+        anyhow::ensure!(args.engine.mtp == 0,
+            "{family} BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR={}",
+            if cfg.architecture == Qwen4Architecture::Moe { "dflash2 or off" } else { "off" });
+    }
+    cuteafd_core::concurrency::validate(family, args.max_sequences as u64)?;
+    args.prefix.resolve_entries(args.max_sequences as usize);
+    let api = args.api.load()?;
+    let (model_encoding, eos) = match cfg.architecture {
+        Qwen4Architecture::FlashNext => {
+            let encoding = Arc::new(QwenEncoding::from_snapshot(&snapshot)?);
+            let eos = encoding.tokens().eos.clone();
+            (ModelEncoding::Qwen(encoding), eos)
+        }
+        Qwen4Architecture::Moe => {
+            let encoding = Arc::new(Qwen4MoeEncoding::from_snapshot(&snapshot)?);
+            let eos = encoding.stop_token_ids().to_vec();
+            (ModelEncoding::Qwen4Moe(encoding), eos)
+        }
+    };
+    let mut profile = ModelProfile::new(
+        args.model_id.clone().or_else(|| model_id(&snapshot)).context("model id")?,
+        model_encoding,
+    );
+    let (queue, receive) = mpsc::channel::<NativeRequest>(cuteafd_core::concurrency::queue_depth(args.max_sequences as u64) as usize);
+    let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let mut engine_args = args.engine.clone();
+    engine_args.requested_vision_off = requested_vision_off(args.vision, args.requested_vision)?;
+    engine_args.slots = cuteafd_core::concurrency::state_slots(args.max_sequences as u64) as usize;
+    let decode_rows = engine_args.resolved_decode_rows_for(family, args.max_sequences as u64)?;
+    cuteafd_bench::context::set_resolved("slots", &engine_args.slots.to_string());
+    cuteafd_bench::context::set_resolved("decode-rows", &decode_rows.to_string());
+    cuteafd_bench::context::set_resolved("mtp", &engine_args.mtp.min(DECODE_ROWS - 1).to_string());
+    let (worker_stats, max_sequences, decode_share) = (stats.clone(), args.max_sequences, args.decode_share);
+    let drafts = if let Some(depth) = block_drafts {
+        Drafts::Neural { depth }
+    } else if engine_args.mtp > 0 {
+        Drafts::Neural { depth: engine_args.mtp.min(DECODE_ROWS - 1) }
+    } else { Drafts::None };
+    let prefix = args.prefix.clone();
+    let hub = console::hub(args.console.console_text, || Ok(console_layout(&args, family, &profile.id, drafts, &eos)));
+    let vision = args.vision;
+    let remote = super::media::RemoteVision::from_args(&args)?;
+    let media_cache_bytes = args.media_cache_bytes;
+    let worker = tokio::task::spawn_blocking(move ||
+        serve_loop(engine_args, receive, ready_tx, worker_stats, max_sequences, drafts, args.draft_length, eos, decode_share, prefix,
+            vision, media_cache_bytes, remote, args.loop_abort.config(), args.qwen4_moe_prefix_draft));
+    let (max_context, media) = ready_rx.await.context("engine failed before it was ready")??;
+    let limits = args.prefix.reserve.limits(max_context)?;
+    if let Some((preparer, health)) = media {
+        profile = profile.with_loaded_vision(preparer);
+        profile.vision_health = health;
+    }
+    cuteafd_bench::context::phase("engine loaded");
+    let router = cuteafd_api::openai::router_for_model(queue, limits, stats, Duration::from_secs(25),
+        hub.clone(), api.serve(profile.clone(), &snapshot)?);
+    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    cuteafd_bench::ready(&listener);
+    // The ready ledger (placement gate): one report at readiness, before any request captures
+    // lazy graphs or loads more code.
+    crate::shared::memory_report::log("ready");
+    let label = match cfg.architecture {
+        Qwen4Architecture::FlashNext => "Qwen 3.8 Flash Next API is ready",
+        Qwen4Architecture::Moe => "Qwen4 MoE API is ready",
+    };
+    tracing::info!(listen = %args.listen, model = %profile.id, family, "{label}");
+    let mut worker = Some(worker);
+    tokio::select! {
+        served = crate::shared::api::serve_http(listener, api.app(router, hub), family) => served?,
+        _ = crate::shared::api::watch_scheduler(&mut worker) => unreachable!(),
+    }
+    crate::shared::api::finish_scheduler(&mut worker, family).await?;
+    Ok(())
+}
+
+/// What the live console shows for Qwen4 (Flash Next or MoE).
+fn console_layout(args: &ServeArgs, family: &'static str, model: &str, drafts: Drafts, eos: &[u32]) -> console::Layout {
+    use console::{Color::*, StepGroup};
+    let mut layout = console::Layout::new(family, model.into(), args.engine.snapshot.clone());
+    let gpus = 1 + usize::from(args.engine.split_device.is_some());
+    let sparks = args.engine.peers.as_deref().map_or(0, |peers| peers.split(',').count());
+    layout.hardware = console::hardware(gpus, sparks, args.engine.local_experts || args.engine.shared_only);
+    layout.concurrency = args.max_sequences;
+    layout.eos = eos.to_vec();
+    layout.speculator = match drafts {
+        Drafts::None => None,
+        Drafts::Neural { depth } => Some(console::Speculator {
+            name: if args.engine.draft.is_some() { "DFlash2" } else { "MTP" }.into(), positions: depth,
+            policy: args.draft_length.label(depth) }),
+    };
+    layout.steps = vec![
+        StepGroup::new("Decode step", "host clock", &[("round.cycle", "step", Target),
+            ("draft", "draft plan + MTP / copy drafts", Accepted), ("verify", "verify pass + token selection", Target),
+            ("emit", "accept + stream", Ink), ("commit", "commit kept rows + MTP stash", Accepted)]),
+        StepGroup::new("Verify pass", "host clock, engine phases", &[
+            ("gpu", "GPU until expert exchanges", Rtx), ("experts", "expert exchanges", Spark)]),
+        StepGroup::layers(),
+        StepGroup::admission(false),
+    ];
+    layout.layers = Some(console::Layers::host_clock());
+    layout
+}
+
+type VisionReady = Option<(Arc<cuteafd_api::openai::media::MediaPreparer>, Option<Arc<std::sync::atomic::AtomicBool>>)>;
+
+#[allow(clippy::too_many_arguments)]
+fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeRequest>,
+    ready: tokio::sync::oneshot::Sender<Result<(usize, VisionReady)>>, stats: Arc<Mutex<serde_json::Value>>, max_sequences: usize,
+    draft: Drafts,
+    length: crate::shared::draft::length::DraftLength, eos: Vec<u32>, decode_share: DecodeShareArgs, prefix: PrefixArgs,
+    vision: cuteafd_loader::plan::MediaMode, media_cache_bytes: Option<u64>, remote: Option<super::media::RemoteVision>,
+    loop_abort: crate::shared::loop_abort::LoopAbortConfig, warm_prefix: bool) -> Result<()> {
+    let opened = match open(&args) {
+        Ok(opened) => opened,
+        Err(error) => {
+            let _ = ready.send(Err(anyhow::anyhow!("{error:#}")));
+            return Ok(());
+        }
+    };
+    if let Err(error) = cuteafd_core::concurrency::validate(opened.cfg.family_id(), max_sequences as u64) {
+        let _ = ready.send(Err(anyhow::anyhow!("{error:#}")));
+        return Ok(());
+    }
+    // Keep Auto as the operator requested it. Qualification sees the original
+    // vision intent even if the launcher or encoder planner resolved Auto to Off.
+    if opened.cfg.architecture == Qwen4Architecture::Moe && !args.requested_vision_off
+        && args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On {
+        let _ = ready.send(Err(anyhow::anyhow!("Qwen4 MoE live decode requires explicit vision off")));
+        return Ok(());
+    }
+    args.serving_encoder = match super::media::ReadyVision::plan(
+        &args, opened.cfg.architecture, vision, remote.as_ref(),
+    ) {
+        Ok(encoder) => encoder,
+        Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
+    };
+    let (prefix, bytes) = if args.serving_encoder.is_some() {
+        match prefix.with_media_headroom(media_cache_bytes) {
+            Ok(resolved) => resolved,
+            Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
+        }
+    } else {
+        (prefix, 0)
+    };
+    // Two-phase load: local RTX vision is NOT pre-allocated before pre-weight sampling;
+    // the shared recipe prices `args.serving_encoder` once, then `ReadyVision::load` runs
+    // inside `with_engine_media` immediately after admission succeeds.
+    args.planner_media_weights = None;
+    args.planner_media_cache_bytes = bytes as u64;
+    // The MoE named mark arena is part of the shared solve even with a
+    // pinned KV pool. Use the same runtime mark rule before either solve.
+    if args.pool_tokens == 0 || opened.cfg.architecture == Qwen4Architecture::Moe {
+        args.planner_mark_rule = Some(prefix.mark_rule(max_sequences));
+    }
+    args.planner_host_prefix = Some((prefix.clone(), max_sequences));
+    if warm_prefix {
+        use cuteafd_loader::families::qwen4::draft_prefix::{WarmAdmission, WarmMarkRule};
+        let rule = prefix.mark_rule(max_sequences);
+        let warm = args.parsed_drafter.as_ref().context("warm DFlash2 requires a validated drafter")
+            .and_then(|parsed| WarmAdmission::resolve(parsed, &opened.checkpoint, &cuteafd_loader::default_hf_home(),
+                &opened.cfg, args.kv_format, args.draft_kv_cache, WarmMarkRule {
+                    lanes: rule.lanes as u64, entries: rule.entries as u64, budget_bytes: rule.budget_bytes,
+                    host: rule.host, explicit_slots: None,
+                }));
+        match warm {
+            Ok(witness) => {
+                tracing::info!(mark_bytes = witness.marks.mark_bytes, slots = witness.marks.slots,
+                    owner_bytes = witness.marks.owner_bytes, "Qwen4 exact warm DFlash2 prefix opt-in");
+                args.warm_prefix = Some(witness);
+            }
+            Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
+        }
+    }
+    let prepared = std::cell::RefCell::new(None);
+    let mut ready = Some(ready);
+    let result = opened.with_engine_media(&args, || {
+        let vision = super::media::ReadyVision::load(
+            &args, &opened.library, opened.cfg.architecture, vision, bytes, remote,
+        )?;
+        let records = vision.as_ref().map(|vision| vision.push.records()).unwrap_or_default();
+        *prepared.borrow_mut() = vision;
+        Ok(records)
+    }, |engine| {
+        let mut vision = prepared.borrow_mut().take();
+        let media_push = vision.as_mut().map(|vision| std::mem::take(&mut vision.push)).unwrap_or_default();
+        media_push.commit()?;
+        let preparer = vision.as_ref().map(|vision| vision.preparer.clone());
+        let encoder = vision.map_or(crate::shared::qwen::Encoder::Off, |vision| vision.encoder);
+        let health = encoder.health_handle();
+        let mut media = MediaAdmission::new(EmbeddingCache::new(bytes), encoder, 16);
+        anyhow::ensure!(engine.weights.layers.len() == engine.cfg.layers, "serve-qwen4 needs every layer");
+        anyhow::ensure!(engine.experts().is_some(),
+            "serve-qwen4 needs --peers (or --local-experts) for the routed experts");
+        console::layer_classes(engine.weights.layers.iter().enumerate().map(|(layer, _)|
+            console::layer_class(false, engine.spark_layer(layer))).collect());
+        if matches!(engine.experts(), Some(super::engine::Experts::SharedOnly)) {
+            tracing::warn!("serve-qwen4 --shared-only: replies do not match the model (plumbing and cache gates only)");
+        }
+        engine.prepare_serving_workspaces()?;
+        crate::shared::memory_report::log("qwen4/workspaces");
+        let reserves = engine.configure_graph_cache()?;
+        // Report the admitted route, not the original Auto intent (which may
+        // resolve to exact graphs before an Auto encoder is selected).
+        cuteafd_bench::context::set_resolved("decode-graph-buckets", if engine.bucketed { "on" } else { "off" });
+        tracing::info!(reserves = ?reserves, "Qwen graph reserves");
+        engine.warm_decode_graphs(max_sequences, !matches!(draft, Drafts::None))?;
+        crate::shared::memory_report::log("qwen4/graphs");
+        if let Ok(path) = std::env::var("CUTEAFD_QWEN4_PADDING_TOKENS") {
+            let bytes = std::fs::read(&path).with_context(|| format!("Qwen graph parity tokens {path}"))?;
+            anyhow::ensure!(bytes.len() % 4 == 0, "Qwen graph parity token file is not U32-aligned");
+            let tokens: Vec<_> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            engine.check_decode_graphs(&tokens)?;
+        }
+        scheduler::schedule(&Qwen4Backend { engine, opened: &opened }, &args.snapshot, &mut receive, &stats, max_sequences, draft, length, eos,
+            decode_share, &prefix, loop_abort, args.token_io.token_select, &mut media, preparer.as_deref(), || {
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(Ok((engine.max_context, preparer.clone().map(|p| (p, health.clone())))));
+                }
+                Ok(())
+            })
+    });
+    crate::shared::serve::forward_initialization(result, ready.is_some(), "Qwen initialization failed", |error| {
+        ready.take().expect("pending readiness").send(Err(error)).map_err(|result| match result { Err(error) => error, Ok(_) => unreachable!("sent an error") })
+    })
+}
+
+/// The prefix cache over `engine` (always present: with zero entries it is the page allocator),
+/// its mark arena sized for `lanes` decoding sequences.
+fn prefix_cache<'e, 'a>(engine: &'e Qwen4Engine<'a>, args: &PrefixArgs, lanes: usize)
+    -> Result<(Qwen4Prefix<'e, 'a>, PrefixCache<HostCopyEngine<'a>, super::prefix::Frontier>)> {
+    let entries = args.prefix_cache_entries;
+    let label = match engine.cfg.architecture {
+        cuteafd_loader::families::qwen4::config::Qwen4Architecture::Moe => "Qwen4 MoE",
+        cuteafd_loader::families::qwen4::config::Qwen4Architecture::FlashNext => "Qwen 3.8 Flash Next",
+    };
+    anyhow::ensure!(args.prefix_partial == Toggle::Off, "{label} restores exact snapshots only (GDN state)");
+    let family = Qwen4Prefix::new(engine, |mark| args.mark_rule(lanes).slots(mark))?;
+    let host = engine.host_prefix_config.clone().map(|config|
+        HostCopyEngine::registered_owned(engine.library, family.snapshot_owners()).map(|copy| (config, copy)))
+        .transpose()?;
+    let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
+    let layout = family.layout();
+    let config = PrefixConfig { entries, mark_slots: family.slots(), keep_logits: true,
+        min_tokens: args.prefix_cache_min_tokens };
+    let cache = PrefixCache::new(layout, config, host)?;
+    tracing::info!(family = engine.cfg.family_id(), entries, mark_slots = family.slots(), mark_bytes = family.mark_bytes(), page_bytes = layout.page_bytes,
+        pages = layout.pages, page_rows = layout.page_rows, kv_format = %engine.kv_format, host_bytes, points = ?args.points(),
+        "{label} prefix cache");
+    cuteafd_bench::context::set_kv((layout.pages * layout.page_rows) as u64, Some((layout.pages * layout.page_rows) as u64), layout.pages as u64,
+        &cuteafd_engine::prefix::PrefixFamily::record_format(&family).to_string(), host_bytes);
+    Ok((family, cache))
+}
+
+
+struct Qwen4Backend<'e, 'a> {
+    engine: &'e Qwen4Engine<'a>,
+    opened: &'e super::Opened,
+}
+
+impl Qwen4Backend<'_, '_> {
+    /// The external block drafter (DFlash2) drafts for this launch, instead of native MTP.
+    fn block(&self) -> bool { self.engine.dflash().is_some() }
+}
+
+impl scheduler::Placement for super::engine::Qwen4Placement {
+    fn len(&self) -> usize { self.len }
+    fn set_len(&mut self, len: usize) { self.len = len; }
+    fn units(&self) -> &[u32] { &self.units }
+    fn slot(&self) -> i32 { self.slot }
+    fn spans(&self) -> &[cuteafd_core::MediaSpan] { self.media.as_ref().map_or(&[], |media| media.spans()) }
+}
+
+impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
+    type Placement = super::engine::Qwen4Placement;
+    type Draft = super::speculate::MtpSeq;
+    type History = cuteafd_loader::families::qwen4::NgramHistory;
+    type Coordinates = cuteafd_loader::families::qwen4::RopePositions;
+    type Encoder = crate::shared::qwen::Encoder;
+    type Meta = super::prefix::Frontier;
+    type Prefix = Qwen4Prefix<'e, 'a>;
+
+    fn restore_draft(&self, placement: &Self::Placement, frontier: usize, tokens: &[u32],
+        draft: &mut Self::Draft) -> Result<()> {
+        if self.block() { return super::dflash::restore(self.engine, placement, frontier, draft); }
+        super::speculate::restore_pending(self.engine, placement, frontier, tokens.get(frontier).copied(), draft)
+    }
+    // Only the MTP's canonical history is part of a snapshot; a block drafter restarts cold.
+    fn needs_snapshot_filter(&self, neural: bool) -> bool { neural && !self.block() }
+    fn snapshot_compatible(&self, saved: &Self::Meta, frontier: usize, neural: bool) -> bool {
+        !neural || self.block() || saved.supports_predictors(frontier)
+    }
+
+    fn geometry(&self) -> scheduler::Geometry {
+        scheduler::Geometry { family: self.engine.cfg.family_id(), vocab_size: self.engine.cfg.vocab_size,
+            max_context: self.engine.max_context, slots: self.engine.slots, decode_rows: self.engine.decode_rows,
+            prefill_rows: self.engine.prefill_rows }
+    }
+    fn library(&self) -> &'a cuteafd_ffi::NativeLibrary { self.engine.library }
+    fn profile(&self) -> &std::cell::RefCell<[f64; 2]> { &self.engine.profile }
+    fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, super::prefix::Frontier>)> {
+        prefix_cache(self.engine, args, lanes)
+    }
+    fn prepare(&self, job: NativeRequest, tokens: Vec<u32>)
+        -> Result<(scheduler::Prompt, cuteafd_engine::media::RequestMedia, Vec<cuteafd_engine::media::EncodeJob>)> {
+        super::media::prepare(job, tokens, &self.opened.checkpoint.config,
+            self.engine.cfg.vocab_size, self.engine.cfg.hidden, self.engine.max_context)
+    }
+    fn probe_features(&self, prompt: &scheduler::Prompt, media: &mut cuteafd_engine::media::RequestMedia,
+        cache: &mut EmbeddingCache, snapshot: &std::path::Path) -> Result<()> {
+        super::media::probe_features(prompt, media, cache, snapshot, self.engine.cfg.architecture)
+    }
+    fn coordinates(&self, tokens: &[u32], job: &NativeRequest, media: &cuteafd_engine::media::RequestMedia)
+        -> Result<Self::Coordinates> {
+        super::media::rope_positions(tokens, job, media, &self.opened.checkpoint.config)
+    }
+    fn placement(&self, units: Vec<u32>, slot: i32) -> Self::Placement {
+        // The placement factory runs before either exact cache restore or a
+        // cold bind, including neural-off requests that skip restore_draft.
+        if let Some(draft) = self.engine.dflash() { draft.invalidate_binding(slot); }
+        Self::Placement::new(units, slot, super::engine::history_of(&self.engine.cfg, &[]))
+    }
+    fn bind_request(&self, placement: &mut Self::Placement, coordinates: Self::Coordinates,
+        media: cuteafd_engine::media::RequestMedia, tokens: &[u32], resume: usize) -> Result<()> {
+        placement.rope = coordinates;
+        placement.media = Some(media);
+        placement.history = super::engine::history_of(&self.engine.cfg, &tokens[..resume]);
+        Ok(())
+    }
+    fn history(&self, placement: &Self::Placement) -> Self::History { placement.history.clone() }
+    fn read_ahead(&self, placement: &Self::Placement, tokens: &[u32], resume: usize, chunk_ends: &[usize])
+        -> Option<cuteafd_loader::LookaheadHandle> {
+        self.engine.read_ahead_ple(&placement.history, tokens, resume, chunk_ends)
+    }
+    fn prefetch_decode(&self, members: &[(&[u32], &[u32])]) { self.engine.prefetch_ple_decode(members); }
+    fn require_live(&self) -> Result<()> { self.engine.require_live() }
+    fn log_table_stats(&self, phase: &str) { self.engine.log_table_stats(phase); }
+    fn prefill_device(&self, placement: &mut Self::Placement, tokens: &[u32], rows: usize,
+        _pool: &cuteafd_engine::prefix::RefPagePool)
+        -> Result<Option<crate::shared::token_io::DeviceLogits>> {
+        self.engine.prefill_device(placement, tokens, None, None, rows)
+    }
+    fn streamed_prefill_scoring(&self) -> bool { true }
+    fn prefill_scoring(&self, placement: &mut Self::Placement, tokens: &[u32], rows: usize,
+        position: usize, probe: &crate::shared::probe::ProbeRef, _pool: &cuteafd_engine::prefix::RefPagePool)
+        -> Result<Option<crate::shared::probe::ScoreLogits>> {
+        self.engine.prefill_scoring(placement, tokens, rows, position, probe)
+    }
+    fn packed_limits(&self) -> Option<crate::shared::prefill_packing::Limits> {
+        self.engine.packed_limits()
+    }
+    fn packed_table_budget(&self) -> Option<crate::shared::prefill_packing::TableBudget> {
+        Some(self.engine.packed_table_budget())
+    }
+    fn packed_table_entries(&self, placement: &Self::Placement) -> [usize; 2] {
+        placement.packed_table_entries()
+    }
+    fn prefill_packed(&self, sequences: &mut [scheduler::PrefillSeq<'_, Self::Placement, Self::Draft>],
+        _pool: &cuteafd_engine::prefix::RefPagePool,
+        on_logits: &mut dyn FnMut(usize, crate::shared::token_io::DeviceLogits)
+            -> crate::shared::prefill_packing::MemberOutcome) -> Result<Vec<Result<()>>> {
+        self.engine.prefill_packed(sequences, on_logits)
+    }
+    fn verify_device(&self, sequences: &mut [(&mut Self::Placement, &[u32])], speculative: bool,
+        _pool: &cuteafd_engine::prefix::RefPagePool)
+        -> Result<Option<crate::shared::token_io::DeviceLogits>> {
+        self.engine.verify_device(sequences, speculative)
+    }
+    fn score_device(&self, sequences: &mut [(&mut Self::Placement, &[u32])],
+        _pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<crate::shared::token_io::DeviceLogits>> {
+        if !self.block() { return self.engine.verify_device_ungraphed(sequences, false); }
+        let appended = sequences.iter().map(|(placement, tokens)|
+            Ok((usize::try_from(placement.slot)?, placement.len, tokens.len()))).collect::<Result<Vec<_>>>()?;
+        let logits = self.engine.verify_device_ungraphed(sequences, false)?;
+        super::dflash::score_rows(self.engine, &appended)?;
+        Ok(logits)
+    }
+    fn verify_bucket_rows(&self, rows: usize, speculative: bool) -> usize {
+        self.engine.last_verify_rows(rows, speculative)
+    }
+    // A seven-draft block over exact-row graphs would capture a graph set per row count.
+    fn verify_row_shape(&self, rows: usize, anchors: usize) -> usize {
+        if self.block() && self.engine.exact_row_graphs() { scheduler::exact_row_shape(rows, anchors) } else { rows }
+    }
+    fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
+        self.engine.verify_attention_trace(contexts, rows)
+    }
+    fn prefill_draft(&self, placement: &Self::Placement, start: usize, chunk: &[u32], next: Option<u32>, draft: &mut Self::Draft)
+        -> Result<()> {
+        if self.block() { return super::dflash::prefill_chunk(self.engine, placement, start, chunk, next, draft); }
+        super::speculate::prefill_chunk(self.engine, placement, start, chunk, next, draft)
+    }
+    fn draft(&self, sequences: &mut [scheduler::DraftSeq<'_, Self::Placement, Self::Draft>], timing: &mut scheduler::DraftTiming, _selector: &mut crate::shared::token_io::TokenSelector<'_>)
+        -> Result<Vec<Vec<u32>>> {
+        if self.block() { return super::dflash::draft(self.engine, sequences, timing); }
+        super::speculate::draft(self.engine, sequences, timing)
+    }
+    fn draft_head_kind(&self) -> cuteafd_core::HeadScore {
+        self.engine.dflash().map_or(cuteafd_core::HeadScore::None, |draft| draft.score_source())
+    }
+    fn configure_draft_scores(&self, traced: bool, scored: bool) {
+        if let Some(draft) = self.engine.dflash() { draft.set_score_readback(traced, scored); }
+    }
+    fn draft_head<'d>(&self, draft: &'d Self::Draft) -> Option<&'d [f32]> {
+        self.block().then_some(draft.block.scores.as_slice())
+    }
+    fn accept(&self, verified: &mut [scheduler::Verified<'_, Self::Placement, Self::Draft, Self::History>],
+        speculative: bool) -> Result<()> {
+        if self.block() { return super::dflash::accept(self.engine, verified, speculative); }
+        super::speculate::accept(self.engine, verified, speculative)
+    }
+    fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
+        self.engine.bms_sealer()
+    }
+}
+
+#[cfg(test)]
+mod launch_argv_tests {
+    use clap::Parser;
+    use cuteafd_core::GqaRowServingLayout;
+    use cuteafd_loader::plan::checkpoint::CoreView;
+
+    #[test]
+    fn qwen4_moe_launcher_argv_parses_across_topologies_and_core_views() {
+        let cases: &[(&str, &[&str], Option<i32>, bool, Option<&str>, CoreView, GqaRowServingLayout)] = &[
+            (
+                "1rtx_local_native_fp8",
+                &[
+                    "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/opt/cuteafd/lib/libcuteafd_native.so",
+                    "--coordinator-weight-budget-gib", "80", "--listen", "0.0.0.0:8000", "--max-sequences", "8",
+                    "--max-context-tokens", "auto", "--max-output-tokens", "131072",
+                    "--attention-precision", "bf16", "--embedding-placement", "gpu", "--core-view", "original",
+                    "--prefix-cache-entries", "20", "--host-cache-bytes", "auto", "--decode-graphs", "true",
+                    "--gqa-kv-cache", "fp8", "--pool-tokens", "0", "--local-experts",
+                    "--prefill-rows", "4096", "--prefill-waves", "1",
+                ],
+                None,
+                true,
+                None,
+                CoreView::Original,
+                GqaRowServingLayout::Fp8,
+            ),
+            (
+                "1rtx_6spark_zero_onboard",
+                &[
+                    "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/opt/cuteafd/lib/libcuteafd_native.so",
+                    "--coordinator-weight-budget-gib", "80",
+                    "--peers", "192.0.2.1:19441,192.0.2.2:19441,192.0.2.3:19441,192.0.2.4:19441,192.0.2.5:19441,192.0.2.6:19441",
+                    "--listen", "0.0.0.0:8000", "--max-sequences", "8", "--max-context-tokens", "auto",
+                    "--max-output-tokens", "131072", "--attention-precision", "bf16", "--embedding-placement", "gpu",
+                    "--core-view", "original", "--prefix-cache-entries", "20", "--host-cache-bytes", "auto",
+                    "--decode-graphs", "true", "--gqa-kv-cache", "fp8", "--pool-tokens", "0",
+                    "--rtx-expert-layers", "0", "--prefill-rows", "4096", "--prefill-waves", "1",
+                ],
+                None,
+                false,
+                Some("192.0.2.1:19441,192.0.2.2:19441,192.0.2.3:19441,192.0.2.4:19441,192.0.2.5:19441,192.0.2.6:19441"),
+                CoreView::Original,
+                GqaRowServingLayout::Fp8,
+            ),
+            (
+                "2rtx_local_mc_k8_compact",
+                &[
+                    "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/opt/cuteafd/lib/libcuteafd_native.so",
+                    "--coordinator-weight-budget-gib", "80", "--listen", "0.0.0.0:8000", "--max-sequences", "8",
+                    "--max-context-tokens", "auto", "--max-output-tokens", "131072",
+                    "--attention-precision", "bf16", "--embedding-placement", "gpu", "--core-view", "k8-compact",
+                    "--prefix-cache-entries", "20", "--host-cache-bytes", "auto", "--decode-graphs", "true",
+                    "--prefill-packing", "unrestricted", "--gqa-kv-cache", "i8", "--pool-tokens", "0",
+                    "--device", "0", "--split-device", "1", "--local-experts",
+                    "--decode-rows", "64", "--prefill-rows", "4096", "--prefill-waves", "1",
+                ],
+                Some(1),
+                true,
+                None,
+                CoreView::K8Compact,
+                GqaRowServingLayout::I8,
+            ),
+            (
+                "1rtx_local_mc_fp8_compact",
+                &[
+                    "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/opt/cuteafd/lib/libcuteafd_native.so",
+                    "--coordinator-weight-budget-gib", "80", "--listen", "0.0.0.0:8000", "--max-sequences", "16",
+                    "--max-context-tokens", "auto", "--attention-precision", "bf16", "--embedding-placement", "gpu",
+                    "--core-view", "fp8-compact", "--gqa-kv-cache", "fp8", "--pool-tokens", "0", "--device", "0",
+                    "--local-experts", "--prefill-rows", "4096", "--prefill-waves", "1",
+                ],
+                None,
+                true,
+                None,
+                CoreView::Fp8Compact,
+                GqaRowServingLayout::Fp8,
+            ),
+        ];
+        for &(label, argv, split_device, local_experts, peers, core_view, kv_format) in cases {
+            let cli = crate::cli::Cli::try_parse_from(argv).unwrap_or_else(|err| panic!("{label}: {err}"));
+            let crate::cli::Commands::ServeQwen4(args) = cli.command else { panic!("{label}: expected ServeQwen4"); };
+            assert_eq!(args.engine.split_device, split_device, "{label}");
+            assert_eq!(args.engine.local_experts, local_experts, "{label}");
+            assert_eq!(args.engine.peers.as_deref(), peers, "{label}");
+            assert_eq!(args.engine.core_view, core_view, "{label}");
+            assert_eq!(args.engine.kv_format, kv_format, "{label}");
+            assert_eq!(args.engine.pool_tokens, 0, "{label}");
+            assert_eq!(args.engine.prefill_rows, 4096, "{label}");
+            assert_eq!(args.engine.prefill_waves, 1, "{label}");
+        }
+        // The retired physical-receipt flag no longer parses.
+        assert!(crate::cli::Cli::try_parse_from([
+            "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/opt/cuteafd/lib/libcuteafd_native.so",
+            "--local-experts", "--qwen4-moe-receipts", "/var/lib/qwen4moe-witness.json",
+        ]).is_err());
+
+        // Remote vision with explicit --vision-peer-ranks and zero media cache parses cleanly.
+        let hash = "ab".repeat(32);
+        let cli = crate::cli::Cli::try_parse_from([
+            "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/opt/cuteafd/lib/libcuteafd_native.so",
+            "--peers", "192.0.2.1:19441,192.0.2.2:19441,192.0.2.3:19441",
+            "--vision-peers", "192.0.2.3:19442",
+            "--vision-peer-ranks", "2",
+            "--encoder-plan-hash", &hash,
+            "--encoder-revision", "96ea0a8503cae69ab63ba4710bce595e50d2998e",
+            "--media-cache-bytes", "0",
+        ]).unwrap();
+        let crate::cli::Commands::ServeQwen4(args) = cli.command else { panic!("expected ServeQwen4"); };
+        assert_eq!(args.vision_peer_ranks.as_deref(), Some("2"));
+        assert_eq!(args.media_cache_bytes, Some(0));
+    }
+}
+
+#[cfg(test)]
+mod bucket_vision_intent_tests {
+    use super::requested_vision_off;
+    use cuteafd_loader::plan::MediaMode::*;
+
+    #[test]
+    fn bucket_vision_intent_survives_encoder_fallback() -> anyhow::Result<()> {
+        assert!(!requested_vision_off(Off, Some(Auto))?);
+        assert!(!requested_vision_off(Rtx(Some(0)), Some(Auto))?);
+        assert!(!requested_vision_off(Spark(Some(1)), Some(Spark(None)))?);
+        assert!(requested_vision_off(Off, None)?);
+        assert!(!requested_vision_off(Auto, None)?);
+        assert!(requested_vision_off(Off, Some(Off))?);
+        assert!(requested_vision_off(Auto, Some(Off)).is_err());
+        assert!(requested_vision_off(Off, Some(Rtx(None))).is_err());
+        assert!(requested_vision_off(Rtx(Some(0)), Some(Rtx(Some(1)))).is_err());
+        Ok(())
+    }
+}

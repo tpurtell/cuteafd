@@ -345,9 +345,9 @@ def test_native_dense_scope_preserves_existing_table_metadata():
 
 
 def test_native_shared_owner_is_family_neutral_and_glm_keeps_its_buffers():
-    shared = (ROOT / "rust/crates/cuteafd-daemon/src/shared/experts/exlr8/shared.rs").read_text()
-    engine = (ROOT / "rust/crates/cuteafd-daemon/src/families/glm5/engine.rs").read_text()
-    family = (ROOT / "rust/crates/cuteafd-daemon/src/families/glm5/mod.rs").read_text()
+    shared = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/experts/exlr8/shared.rs").read_text()
+    engine = (ROOT / "rust/crates/cuteafd-family-glm5/src/families/glm5/engine.rs").read_text()
+    family = (ROOT / "rust/crates/cuteafd-family-glm5/src/families/glm5/mod.rs").read_text()
     assert "family: KernelFamily" in shared
     assert "shared_workspace_bytes(programs, family, ROWS)" in shared
     assert "programs, self.family, ROWS, self.workspace" in shared

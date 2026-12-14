@@ -198,7 +198,7 @@ def test_layer_clock_failed_timing_is_invalid(tmp_path):
     rustc = shutil.which("rustc")
     if not rustc:
         pytest.skip("Rust compiler unavailable")
-    clock = ROOT / "rust/crates/cuteafd-daemon/src/shared/draft/clock.rs"
+    clock = ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/draft/clock.rs"
     source = tmp_path / "clock_mock.rs"
     source.write_text(r'''
 extern crate self as anyhow;

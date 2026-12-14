@@ -124,7 +124,7 @@ def test_serving_and_glue_export_inventory():
 
 
 def test_native_worker_times_requests_without_adding_waits():
-    worker = (ROOT / "rust/crates/cuteafd-daemon/src/shared/experts/service/exlr8.rs").read_text()
+    worker = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/experts/service/exlr8.rs").read_text()
     assert "WorkerTiming::from_env(library, config.rank)?" in worker
     # Mapped requests queue every chunk back to back (no per-chunk drain):
     # timing brackets the whole request and publishes when it completes.
@@ -145,7 +145,7 @@ def test_native_worker_times_requests_without_adding_waits():
 
 
 def test_local_tp2_input_contract_is_independent_of_partial_dtype():
-    rtx = ROOT / "rust/crates/cuteafd-daemon/src/shared/experts/rtx"
+    rtx = ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/experts/rtx"
     native = (rtx / "exlr8.rs").read_text()
     assert "fn partial(&self) -> PartialDtype { PartialDtype::Bf16 }" in native
     assert "fn uses_fp8_input(&self) -> bool { true }" in native
@@ -153,7 +153,7 @@ def test_local_tp2_input_contract_is_independent_of_partial_dtype():
     assert "fn uses_fp8_input(&self) -> bool;" in trait
     pair = (rtx / "pair.rs").read_text()
     assert "backend.uses_fp8_input() == ranks[0].uses_fp8_input()" in pair
-    glm = ROOT / "rust/crates/cuteafd-daemon/src/families/glm5"
+    glm = ROOT / "rust/crates/cuteafd-family-glm5/src/families/glm5"
     tp2 = (glm / "engine/tp2.rs").read_text()
     assert tp2.count("if pair.uses_fp8_input()") == 2
     assert "self.ffn(" not in tp2
@@ -168,7 +168,7 @@ def test_local_tp2_input_contract_is_independent_of_partial_dtype():
 
 
 def test_native_layer_remote_fixture_matches_serving_two_plane_norm():
-    golden = (ROOT / "rust/crates/cuteafd-daemon/src/families/glm5/engine/exlr8/golden.rs").read_text()
+    golden = (ROOT / "rust/crates/cuteafd-family-glm5/src/families/glm5/engine/exlr8/golden.rs").read_text()
     fixture = golden.split("fn native_layer3_same_quant()", 1)[1].split("fn native_prefill_lanes_byte_exact()", 1)[0]
     assert "peer_add_bf16" not in fixture  # The native helper rejects aliased output.
     assert '(engine.recv(0, slot(3, true, 0))?, 2)' in fixture

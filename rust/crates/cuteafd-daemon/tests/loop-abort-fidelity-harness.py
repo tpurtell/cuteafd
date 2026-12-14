@@ -394,10 +394,10 @@ def run_registered(cache: pathlib.Path, output: pathlib.Path) -> int:
         print(config, json.dumps(metrics, sort_keys=True), flush=True)
         configs.append(dict(config=config, revision=revision,
                             windows_sha256=hashlib.sha256(path.read_bytes()).hexdigest(), **metrics))
-    fixture = root / "rust/crates/cuteafd-daemon/src/shared/repeat_guard_fixture.json"
+    fixture = root / "rust/crates/cuteafd-daemon-shared/src/shared/repeat_guard_fixture.json"
     if run_fixture(fixture):
         return 1
-    detector = root / "rust/crates/cuteafd-daemon/src/shared/repeat_guard.rs"
+    detector = root / "rust/crates/cuteafd-daemon-shared/src/shared/repeat_guard.rs"
     evidence = {
         "schema": "cuteafd.loop_abort.fidelity_evidence/2",
         "generated": datetime.datetime.now(datetime.timezone.utc).isoformat(),

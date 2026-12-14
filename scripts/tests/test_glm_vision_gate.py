@@ -124,7 +124,7 @@ def test_glm_memory_diagnostics_do_not_change_cuda_state():
                       "cudaMemPoolTrimTo", "cudaMalloc", "cudaFree"):
         assert forbidden not in query
     assert "serde_json::Value::Null" in query
-    serving = (ROOT / "rust/crates/cuteafd-daemon/src/families/glm5_flash/serve.rs").read_text()
+    serving = (ROOT / "rust/crates/cuteafd-family-glm5-flash/src/families/glm5_flash/serve.rs").read_text()
     idle = serving.split("fn publish(", 1)[1].split("fn schedule(", 1)[0]
     assert idle.index("if active == 0 && prefilling == 0") < idle.index("current_cuda_memory_snapshot()")
     assert '"first_prefill_boundaries"' in idle
@@ -161,13 +161,14 @@ def test_generic_linear_blas_remains_outside_serving():
     # A serving caller needs pre-Ready preparation and named pool/scratch owners.
     forbidden = (".linear_bf16(", "cuteafd_cuda_linear_bf16", "cuteafd_cuda_mla_scalar_qa_batched_norm_candidate_async",
                  "cuteafd_cuda_dspark_terminal_greedy_bf16_async")
-    for path in (ROOT / "rust/crates/cuteafd-daemon/src").rglob("*.rs"):
+    from daemon_sources import daemon_rs_files
+    for path in daemon_rs_files(ROOT):
         source = path.read_text()
         assert not any(symbol in source for symbol in forbidden), str(path.relative_to(ROOT))
 
 
 def test_glmf_blas_owners_follow_resolved_head_not_checkpoint_dtype():
-    module = (ROOT / "rust/crates/cuteafd-daemon/src/families/glm5_flash/mod.rs").read_text()
+    module = (ROOT / "rust/crates/cuteafd-family-glm5-flash/src/families/glm5_flash/mod.rs").read_text()
     runtime = module.split("blas_head: args.resolved_target_head().blas_head(", 1)[1].split("representation, resident", 1)[0]
     assert '!self.native && (core.get_weight("lm_head").is_none() && !core.native.contains_key("lm_head"))' in runtime
     assert "representation.head == head::GlmfHeadFormat::Bf16" in runtime
@@ -176,7 +177,7 @@ def test_glmf_blas_owners_follow_resolved_head_not_checkpoint_dtype():
     selection = layout.split("blas_head:", 1)[1].split("resident, workspace", 1)[0]
     assert 'exlr8.is_some() || core.get_weight("lm_head").is_some()' in selection
     assert "representation.head != resident::GlmfHeadFormat::Bf16" in selection
-    engine = (ROOT / "rust/crates/cuteafd-daemon/src/families/glm5_flash/engine.rs").read_text()
+    engine = (ROOT / "rust/crates/cuteafd-family-glm5-flash/src/families/glm5_flash/engine.rs").read_text()
     assert "native_head: head.bf16().is_none()" in engine
     assert "head: if shape.lead && !self.native_head" in engine
     draft = engine.split("pub fn draft_head(", 1)[1].split("/// Launches", 1)[0]
@@ -186,7 +187,7 @@ def test_glmf_blas_owners_follow_resolved_head_not_checkpoint_dtype():
 
 
 def test_glm_text_cold_replay_uses_serving_decode_not_eager_scoring():
-    source = (ROOT / "rust/crates/cuteafd-daemon/src/families/glm5_flash/serve.rs").read_text()
+    source = (ROOT / "rust/crates/cuteafd-family-glm5-flash/src/families/glm5_flash/serve.rs").read_text()
     replay = source.split("let logits = if cold_replay_decode(", 1)[1].split(
         "if end == p.tokens.len()", 1)[0]
     text, media = replay.split("if p.media.spans().is_empty()", 1)[1].split("} else {", 1)
@@ -195,18 +196,19 @@ def test_glm_text_cold_replay_uses_serving_decode_not_eager_scoring():
     assert "engine.verify_media_device(" in media
     assert "engine.prefill_draft_chunk(" in media
     assert "Some(&p.media), draft_end)" in media
-    prefill = (ROOT / "rust/crates/cuteafd-daemon/src/families/glm5_flash/engine.rs").read_text().split(
-        "pub(crate) fn prefill_draft_chunk(", 1)[1].split("/// Keep ordered", 1)[0]
+    prefill = (ROOT / "rust/crates/cuteafd-family-glm5-flash/src/families/glm5_flash/engine.rs").read_text().split(
+        "pub fn prefill_draft_chunk(", 1)[1].split("/// Keep ordered", 1)[0]
     assert "self.prefill_units_draft_end(" in prefill and "false, true, media" in prefill
-    engine = (ROOT / "rust/crates/cuteafd-daemon/src/families/glm5_flash/engine.rs").read_text()
+    engine = (ROOT / "rust/crates/cuteafd-family-glm5-flash/src/families/glm5_flash/engine.rs").read_text()
     scoring = engine.split("pub fn verify_media_device(", 1)[1].split("fn decode_step(", 1)[0]
     assert "let has_media = !media.spans().is_empty();" in scoring
     assert "has_media.then_some(media), has_media)" in scoring, "media teacher-forced scoring remains eager"
 
 
 def test_glm_serving_admits_and_precreates_all_reachable_workspaces():
-    root = ROOT / "rust/crates/cuteafd-daemon/src/families"
-    source = (root / "glm5_flash/engine.rs").read_text()
+    from daemon_sources import family_dir, shared_dir
+    glmf = family_dir(ROOT, "glm5_flash")
+    source = (glmf / "engine.rs").read_text()
     # Every workspace buffer comes from the loader's arithmetic, which the reserve charges: a lane's
     # own buffers over its GPU's shared temporaries.
     temporaries = source.split("fn temporaries(", 1)[1].split("fn lane(", 1)[0]
@@ -230,7 +232,7 @@ def test_glm_serving_admits_and_precreates_all_reachable_workspaces():
     solve = search.split("pub fn solve(", 1)[1]
     assert solve.index("recipe.prepare(&request)?") < solve.index("contract.add_driver_page_tables()")
     assert solve.index("contract.add_driver_page_tables()") < solve.index("apply_reserve_override(")
-    module = (root / "glm5_flash/mod.rs").read_text()
+    module = (glmf / "mod.rs").read_text()
     opening = module.split("pub fn with_engine", 1)[1]
     inventory = opening.index("self.admission_inventory(")
     allocation = opening.index("TokenEmbedding::load_with(")
@@ -245,10 +247,10 @@ def test_glm_serving_admits_and_precreates_all_reachable_workspaces():
     assert opening.index("engine.prepare_serving_workspaces()") < startup
     assert startup < opening.index("|| body(&engine)")
     assert "if args.serving_graph_policy.is_some()" in opening
-    drafter = (root / "../shared/speculation/dflash.rs").read_text()
-    prepare = drafter.split("pub(crate) fn prepare_workspace(", 1)[1].split("pub(crate) fn prime_remote(", 1)[0]
+    drafter = (shared_dir(ROOT) / "speculation/dflash.rs").read_text()
+    prepare = drafter.split("pub fn prepare_workspace(", 1)[1].split("pub fn prime_remote(", 1)[0]
     assert "self.prime_remote()" in prepare
-    prime, existing = drafter.split("pub(crate) fn prime_remote(", 1)[1].split("fn workspace(", 1)
+    prime, existing = drafter.split("pub fn prime_remote(", 1)[1].split("fn workspace(", 1)
     assert "self.workspace(self.max_sequences)" in prime
     assert "if self.startup_primed.get() { return Ok(()); }" in prime
     assert "self.prime_metadata()?" in prime
@@ -260,6 +262,6 @@ def test_glm_serving_admits_and_precreates_all_reachable_workspaces():
     assert prime.index("split.peer.prime_remote()") < prime.index("split.exchange.add(")
     assert prime.index("self.discard_context(slot)?") < prime.index("self.startup_primed.set(true)")
     assert "prepare_workspace()" not in existing
-    assert "prepare_workspace()" not in drafter.split("pub(crate) fn prepare_workspace(", 1)[0]
+    assert "prepare_workspace()" not in drafter.split("pub fn prepare_workspace(", 1)[0]
     assert 'if let Some(dspark::Drafter::RemoteDflash(draft))' in opening
     assert opening.index("draft.prime(&engine.embedding, engine.draft_head())?") < startup

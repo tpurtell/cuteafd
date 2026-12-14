@@ -2352,13 +2352,14 @@ mod tests {
 
         // Runtime identities (daemon): two cache backings per rank, one lane
         // backing, rope as separate cos/sin planes.
-        let prefix = include_str!("../../../../../cuteafd-daemon/src/families/ergo/prefix.rs");
-        let allocate = prefix.split("    pub(crate) fn allocate(").nth(1).unwrap().split("\n    }").next().unwrap();
+        let ergo_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cuteafd-family-ergo/src/families/ergo");
+        let prefix = std::fs::read_to_string(ergo_dir.join("prefix.rs")).unwrap();
+        let allocate = prefix.split("    pub fn allocate(").nth(1).unwrap().split("\n    }").next().unwrap();
         assert_eq!(allocate.matches("Allocation::new(").count(), 2);
         assert!(allocate.contains("ergo/kv-records") && allocate.contains("ergo/kv-rings"));
-        let storage = include_str!("../../../../../cuteafd-daemon/src/families/ergo/storage.rs");
+        let storage = std::fs::read_to_string(ergo_dir.join("storage.rs")).unwrap();
         assert_eq!(storage.matches("Tag::workspace(\"ergo/lane\")").count(), 1);
-        let serve = include_str!("../../../../../cuteafd-daemon/src/families/ergo/serve.rs");
+        let serve = std::fs::read_to_string(ergo_dir.join("serve.rs")).unwrap();
         let upload = serve.split("fn upload_rope<").nth(1).unwrap().split("\n}").next().unwrap();
         assert_eq!(upload.matches("Allocation::new(").count(), 2);
         assert!(upload.contains("Tag::weights(\"ergo/rotary\")"));

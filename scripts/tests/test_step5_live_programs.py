@@ -11,7 +11,7 @@ import pytest
 from test_glmf_wide_decode_export import ROOT, _Compilers, exporter  # noqa: F401 (fixture)
 
 AOT = ROOT / "python" / "tools" / "aot"
-STEP5_RUST = ROOT / "rust" / "crates" / "cuteafd-daemon" / "src" / "families" / "step5"
+STEP5_RUST = ROOT / "rust" / "crates" / "cuteafd-family-step5" / "src" / "families" / "step5"
 STEP5_MODULES = ("pointwise", "region_attention", "region_selection", "cache_transactions", "dsv4_ffn", "rope")
 
 

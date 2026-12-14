@@ -1574,9 +1574,9 @@ mod contract_tests {
             gqa_arena_requests}, draft_representation::GlmDraftCapacity};
         let target = MuseSparkConfig::from_hf(&crate::plan::testing::muse_spark_config()).unwrap();
         let configs = [
-            (include_str!("../../../../../cuteafd-daemon/src/families/muse_spark/fixtures/drafters/nvidia.json"),
+            (include_str!("../../../../../cuteafd-family-muse-spark/src/families/muse_spark/fixtures/drafters/nvidia.json"),
                 8_768_324_864u64, [4_993_452_544u64, 4_782_361_088]),
-            (include_str!("../../../../../cuteafd-daemon/src/families/muse_spark/fixtures/drafters/radixark.json"),
+            (include_str!("../../../../../cuteafd-family-muse-spark/src/families/muse_spark/fixtures/drafters/radixark.json"),
                 9_774_959_104, [5_496_769_024, 5_285_677_568]),
         ];
         for (raw, old_single, old_pair) in configs {
@@ -1613,7 +1613,7 @@ mod contract_tests {
             gqa_arena_requests}, draft_representation::GlmDraftCapacity};
         let cfg = MuseSparkConfig::from_hf(&crate::plan::testing::muse_spark_config()).unwrap();
         let config = serde_json::from_str(include_str!(
-            "../../../../../cuteafd-daemon/src/families/muse_spark/fixtures/drafters/nvidia.json")).unwrap();
+            "../../../../../cuteafd-family-muse-spark/src/families/muse_spark/fixtures/drafters/nvidia.json")).unwrap();
         let draft_cfg = GlmDflashConfig::from_value(&config).unwrap();
         let base = super::super::drafter_inventory(&cfg, &config, 16, 16, 202_112, 188,
             cuteafd_core::GqaPlaneKvLayout::Fp8).unwrap();

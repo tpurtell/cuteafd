@@ -2,16 +2,16 @@
 from pathlib import Path
 import re
 
+from daemon_sources import daemon_rs_files, family_dir, shared_dir
 from test_resolved_report_settings import production
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / "rust/crates/cuteafd-daemon/src"
-GRAPH = SOURCE / "shared/decode_graph"
+GRAPH = shared_dir(ROOT) / "decode_graph"
 
 
 def test_raw_cuda_graph_calls_stay_in_shared_cache_or_test_oracles():
     violations = []
-    for path in SOURCE.rglob("*.rs"):
+    for path in daemon_rs_files(ROOT):
         if path.is_relative_to(GRAPH) or path == GRAPH.with_suffix(".rs"):
             continue
         # These modules are included only behind cfg(test) in their parents.
@@ -44,7 +44,7 @@ def test_capture_funnel_requires_a_live_ticket():
 
 
 def test_sparse_inline_and_deferred_records_share_host_rollback():
-    family = SOURCE / "families/deepseek_v41"
+    family = family_dir(ROOT, "deepseek_v41")
     source = (family / "v41_sparse_attention.rs").read_text()
     # Both miss paths must enter the same transaction, never record directly.
     finish = source.split("pub async unsafe fn finish_prepare(", 1)[1].split("unsafe fn capture_plan(", 1)[0]
@@ -58,7 +58,7 @@ def test_sparse_inline_and_deferred_records_share_host_rollback():
 
 
 def test_dual_tail_rolls_back_before_rejected_record_eager_retry():
-    source = (SOURCE / "families/deepseek_v41/v41_sparse_attention/dual.rs").read_text()
+    source = (family_dir(ROOT, "deepseek_v41") / "v41_sparse_attention/dual.rs").read_text()
     tail = source.split("pub async unsafe fn complete_owned_tail(", 1)[1].split("pub unsafe fn enqueue_cached", 1)[0]
     assert tail.index("tail.restore_warmup()?") < tail.index("tail.checkpoint()")
     record = tail.split("let recorded =", 1)[1].split("let (graph,nodes,width,spans,inspection) = match recorded", 1)[0]

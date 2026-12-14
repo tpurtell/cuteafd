@@ -96,7 +96,7 @@ def test_block_fp8_head_keeps_exact_w8a16_wide_route():
     assert 'max_rows=4096' in source
     assert 'launch.gemm.key()' in source
     assert 'BlockFp8Projection' not in source
-    runtime = (ROOT / "rust/crates/cuteafd-daemon/src/families/glm5_flash/head.rs").read_text()
+    runtime = (ROOT / "rust/crates/cuteafd-family-glm5-flash/src/families/glm5_flash/head.rs").read_text()
     single = runtime.split('        if block {', 1)[1].split('        for (first, n)', 1)[0]
     assert 'Scalar::I32(rows as i32)' in single
     assert 'return Ok(());' in single
@@ -926,10 +926,11 @@ def test_shared_mla_drafter_requested_names_exist_in_family_catalog(exporter, na
                  for name in requested}
         assert names <= catalog, sorted(names - catalog)
         assert all(name.startswith(namespace + "_") for name in names)
-    daemon = ROOT / "rust/crates/cuteafd-daemon/src"
-    startup = (daemon / "families/kimi_k3/startup.rs").read_text()
-    admission = (daemon / "families/kimi_k3/admission.rs").read_text()
-    shared = (daemon / "shared/speculation/dflash.rs").read_text()
+    from daemon_sources import family_dir, shared_dir
+    kimi = family_dir(ROOT, "kimi_k3")
+    startup = (kimi / "startup.rs").read_text()
+    admission = (kimi / "admission.rs").read_text()
+    shared = (shared_dir(ROOT) / "speculation/dflash.rs").read_text()
     assert "MlaDraft::load_fp8_weights(programs, namespace, window, cache)" in startup
     assert "MlaDraft::load(programs, namespace, window, cache)" in startup
     assert f'load("{namespace}", MlaDraftWindow::Full)' in startup
@@ -942,7 +943,8 @@ def test_shared_mla_drafter_requested_names_exist_in_family_catalog(exporter, na
 @pytest.mark.parametrize("family", ["glm5", "glm5_flash"])
 def test_shared_gqa_drafter_requested_symbols_exist_in_native_catalog(family):
     # GQA uses the common native C ABI, not the family-prefixed AOT table.
-    shared = (ROOT / "rust/crates/cuteafd-daemon/src/shared/speculation/dflash.rs").read_text()
+    from daemon_sources import family_dir, shared_dir
+    shared = (shared_dir(ROOT) / "speculation/dflash.rs").read_text()
     requested = set(re.findall(r"\.((?:glm_dflash_)[a-z0-9_]+)\(", shared))
     assert requested
     ffi = (ROOT / "rust/crates/cuteafd-ffi/src/families/glm5/glm_dflash.rs").read_text()
@@ -959,7 +961,7 @@ def test_shared_gqa_drafter_requested_symbols_exist_in_native_catalog(family):
     cmake = (native / "CMakeLists.txt").read_text()
     common_sources = cmake.split("list(APPEND CUTEAFD_NATIVE_SOURCES\n", 1)[1].split(")", 1)[0]
     assert source in common_sources
-    adapter = ROOT / f"rust/crates/cuteafd-daemon/src/families/{family}"
+    adapter = family_dir(ROOT, family)
     assert any("DflashDrafter" in path.read_text() for path in adapter.glob("*.rs"))
 
 
@@ -1289,7 +1291,8 @@ def _rust_methods(source, names):
       "sparse_mla_prefill_m4096", "ffn_i{inter}_m4096", "router_scores", "add", "expert_input_quant"}),
 ])
 def test_packed_program_catalogue_and_explicit_inventory_stay_in_sync(family, methods, launches, inventory_names):
-    source = (ROOT / f"rust/crates/cuteafd-daemon/src/families/{family}/engine.rs").read_text()
+    from daemon_sources import family_dir
+    source = (family_dir(ROOT, family) / "engine.rs").read_text()
     selected = _rust_methods(source, methods)
     # Pin every literal program template in the audited packed launch helpers.
     # Dynamic KDA state variants are selected explicitly by the inventory too.
@@ -1323,12 +1326,12 @@ def test_packed_program_catalogue_and_explicit_inventory_stay_in_sync(family, me
     else:
         # Final mean/norm runs across the pack, unlike per-member mHC sites.
         assert 'add("head".into(), PackedRows)' in inventory
-        units = (ROOT / "rust/crates/cuteafd-daemon/src/families/glm5_flash/engine/units.rs").read_text()
+        units = (family_dir(ROOT, "glm5_flash") / "engine/units.rs").read_text()
         assert 'e.run("head"' in units
 
 
 def test_projection_norm_mode_does_not_change_moe_or_ml4():
-    source = (ROOT / "rust/crates/cuteafd-daemon/src/families/glm5/engine/native_dense.rs").read_text()
+    source = (ROOT / "rust/crates/cuteafd-family-glm5/src/families/glm5/engine/native_dense.rs").read_text()
     methods = _rust_methods(source, {"projection_norm", "ffn_norm"})
     projection = methods["projection_norm"]
     assert 'else if self.cfg.variant.is_glm()' in projection
@@ -1336,7 +1339,7 @@ def test_projection_norm_mode_does_not_change_moe_or_ml4():
     assert 'else { self.norm_full(rank, w, weight, 2, rows, first, second) }' in projection
     moe = methods["ffn_norm"].split("else {", 1)[1]
     assert "norm_head_split" not in moe and "self.norm_full(" in moe
-    mimo = (ROOT / "rust/crates/cuteafd-daemon/src/families/mimo_v2/engine.rs").read_text()
+    mimo = (ROOT / "rust/crates/cuteafd-family-mimo-v2/src/families/mimo_v2/engine.rs").read_text()
     norm = _rust_methods(mimo, {"norm_full"})["norm_full"]
     assert 'if deltas == 2 { "mimo_norm_head_split" } else { "mimo_norm" }' in norm
 
@@ -1540,10 +1543,10 @@ def test_expanded_channel_siblings_keep_explicit_contract_and_row128_fallback(ex
         # The new descriptor API arrives with the batched fork pin.
         if 'scale_granularity' in source:
             assert 'if scale_granularity == "channel" else {}' in source
-    weights = (ROOT / 'rust/crates/cuteafd-daemon/src/families/glm5_flash/weights.rs').read_text()
+    weights = (ROOT / 'rust/crates/cuteafd-family-glm5-flash/src/families/glm5_flash/weights.rs').read_text()
     assert 'kda_channel: self.kda_fp8 == super::fp8::KdaFp8::Channel' in weights
     assert 'kda_channel: false' in weights
-    engine = (ROOT / 'rust/crates/cuteafd-daemon/src/families/glm5_flash/engine.rs').read_text()
+    engine = (ROOT / 'rust/crates/cuteafd-family-glm5-flash/src/families/glm5_flash/engine.rs').read_text()
     assert 'layer.kda_channel && !self.precise_attention(layer)' in engine
 
 

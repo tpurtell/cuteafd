@@ -73,8 +73,8 @@ def test_v41_terminal_head_bound_is_derived_for_wide_lanes():
 
 
 def test_nvfp4_wave_capacity_metadata_is_format_specific():
-    local = (ROOT / "rust/crates/cuteafd-daemon/src/shared/experts/local.rs").read_text()
-    rank = (ROOT / "rust/crates/cuteafd-daemon/src/shared/experts/rtx/native.rs").read_text()
+    local = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/experts/local.rs").read_text()
+    rank = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/experts/rtx/native.rs").read_text()
     assert local.count("if nvfp4 { library.nvfp4_expert_exports(2)? }") == 2
     assert "if nvfp4 { Self::capacities(capacity)? }" not in local
     assert "if nvfp4 { library.nvfp4_expert_exports(3)? }" in rank

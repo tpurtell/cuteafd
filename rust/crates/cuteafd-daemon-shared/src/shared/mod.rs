@@ -1,0 +1,75 @@
+//! Code every family uses.
+
+pub use crate::BUILD_TOOLCHAIN;
+
+pub mod activation_trace;
+pub mod api;
+pub mod bench_seam;
+pub mod bms_kernels;
+pub mod bms_mla;
+pub mod bms_seal;
+#[cfg(any(test, feature = "test-support"))]
+pub mod bms_wave_e;
+pub mod console;
+pub mod checkpoint_read;
+pub mod cli;
+pub mod malloc_tune;
+pub mod context;
+pub mod constraints;
+pub mod decode_graph;
+pub mod dense_trellis;
+pub mod draft;
+pub mod experts;
+pub mod fault;
+pub mod fp8_linear;
+pub mod fp8_load_quant;
+pub mod fp8_quant;
+pub mod gpu_turn;
+pub mod golden_scores;
+pub mod golden_kv;
+pub mod host_cache_stats;
+pub mod host_heap;
+pub mod inventory;
+pub mod kv_reserve;
+pub mod l2_prefetch;
+pub mod launch_grid;
+pub mod mapped_table;
+pub mod token_table;
+pub mod memory;
+pub mod memory_report;
+pub mod packed_head;
+pub mod peer_probe;
+pub mod peer_split;
+pub mod phase_stats;
+pub mod stack_dump;
+pub mod placement;
+pub mod prefill_depth;
+pub mod prefill_pipeline;
+pub mod prefill_packing;
+pub mod prefill_share;
+pub mod prefix;
+pub mod probe;
+pub mod remote_arena_session;
+pub mod loop_abort;
+pub mod qwen;
+pub mod repeat_guard;
+pub mod rht128;
+pub mod rope;
+pub mod sampler;
+pub mod selection_dump;
+pub mod serve;
+#[cfg(any(test, feature = "test-support"))]
+pub mod source_paths;
+pub mod speculation;
+pub mod speculation_trace;
+pub mod token_io;
+pub mod spark_intake;
+pub mod spark_topology;
+pub mod spark_waves;
+pub mod wave_geometry;
+pub mod target_head;
+pub mod thermal;
+pub mod vision;
+
+pub mod native_attention;
+pub mod distributed_head;

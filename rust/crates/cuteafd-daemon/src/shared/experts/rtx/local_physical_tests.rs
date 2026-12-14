@@ -1,5 +1,5 @@
 //! Installed checkpoint/package allocations through the real serving constructors.
-use super::*;
+use crate::shared::experts::rtx::*;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::Category, ExpertGeometry};
 use cuteafd_loader::{families::glm5::GlmDsaConfig, placement::{families::glm5::{self,

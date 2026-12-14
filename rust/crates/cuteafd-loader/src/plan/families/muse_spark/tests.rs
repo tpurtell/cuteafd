@@ -198,7 +198,7 @@ fn check_selected_head_views(widths: &[Option<usize>]) {
     let cfg = MuseSparkConfig::from_hf(&testing::muse_spark_config()).unwrap();
     let drafter = tempfile::tempdir().unwrap();
     std::fs::write(drafter.path().join("config.json"),
-        include_str!("../../../../../cuteafd-daemon/src/families/muse_spark/fixtures/drafters/nvidia.json")).unwrap();
+        include_str!("../../../../../cuteafd-family-muse-spark/src/families/muse_spark/fixtures/drafters/nvidia.json")).unwrap();
     for &width in widths {
         let dir = tempfile::tempdir().unwrap();
         let (mut tensors, _) = testing::muse_spark_tensors(&all_layers());
@@ -934,7 +934,7 @@ fn drafter_admission_full_rank_and_refusal_matrix() {
 fn check_drafter_admission(full: bool) {
     let dir = snapshot(&all_layers());
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
-    let radixark = include_str!("../../../../../cuteafd-daemon/src/families/muse_spark/fixtures/drafters/radixark.json");
+    let radixark = include_str!("../../../../../cuteafd-family-muse-spark/src/families/muse_spark/fixtures/drafters/radixark.json");
     let drafter = tempfile::tempdir().unwrap();
     std::fs::write(drafter.path().join("config.json"), radixark).unwrap();
     let cfg = crate::families::muse_spark::MuseSparkConfig::from_hf(&testing::muse_spark_config()).unwrap();

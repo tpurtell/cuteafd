@@ -1,0 +1,462 @@
+//! The prefix cache's serving knobs and host tier setup, shared by every generic family
+//! (`cuteafd_engine::prefix` does the work; each family implements `PrefixFamily`).
+use anyhow::Result;
+use cuteafd_engine::prefix::{FamilyLayout, PointPolicy};
+use cuteafd_ffi::CuteafdDeviceBuffer;
+
+#[path = "prefix/budget.rs"]
+pub mod budget;
+pub use budget::HostBudget;
+pub mod cuda_copy;
+pub mod copy_stream;
+pub mod host_copy;
+pub mod remote_copy;
+pub use copy_stream::{PrefixCopies, Reader};
+pub use cuda_copy::CudaCopyEngine;
+pub use host_copy::{HostCopyEngine, HostTier, SparkKvTierSpec};
+
+/// The prefix cache's knobs.
+#[derive(Debug, Clone, clap::Args)]
+pub struct PrefixArgs {
+    /// Experimental MiMo DFlash context in positional prefix marks (default off; qualification: https://github.com/tpurtell/cuteafd/issues/41).
+    #[arg(long, env = "CUTEAFD_MIMO_PREFIX_DRAFT", default_value_t = false)]
+    pub mimo_prefix_draft: bool,
+    #[arg(skip)]
+    pub scoring_host_bytes: u64,
+    /// Device snapshots per bank; the host tier is limited only by --host-cache-bytes.
+    #[arg(long, env = "CUTEAFD_PREFIX_CACHE_ENTRIES", default_value_t = cuteafd_core::concurrency::AUTO_ENTRIES)]
+    pub prefix_cache_entries: usize,
+    /// Device mark budget in MiB. With host retention, two staging marks are reserved;
+    /// host-off retains the legacy entry/budget count with two per decoding sequence plus two.
+    #[arg(long, env = "CUTEAFD_PREFIX_CACHE_MARK_MIB", default_value_t = 2048)]
+    pub prefix_cache_mark_mib: usize,
+    /// Shortest prompt or turn worth a snapshot.
+    #[arg(long, default_value_t = 64)]
+    pub prefix_cache_min_tokens: usize,
+    /// Pinned retained-prefix memory: auto sizes full-context KV for concurrency + 4,
+    /// capped at min(32GiB, 25% of host RAM);
+    /// a byte count fixes the quota (e.g. 64GiB), and 0 disables the host tier.
+    #[arg(long, default_value_t = HostBudget::DEFAULT)]
+    pub host_cache_bytes: HostBudget,
+    /// Retained-prefix host tier placement (`auto`, `local`, or `spark`).
+    /// `auto` and `local` are accepted on every family (`auto` stays local until hardware G2-G6
+    /// qualification completes); `spark` attaches 2 MiB-striped Spark `remote-arena/kv` arenas via
+    /// GPUDirect RDMA and is supported for DeepSeek V4.1 only (rejected fail-closed elsewhere).
+    #[arg(long, env = "CUTEAFD_HOST_CACHE_PLACEMENT", value_enum, default_value_t = HostCachePlacementArg::Auto)]
+    pub host_cache_placement: HostCachePlacementArg,
+    /// KV tokens to keep free after host pressure eviction (0 disables batching).
+    #[arg(long, default_value_t = cuteafd_core::prefix::DEFAULT_HOST_CACHE_EVICT_TOKENS)]
+    pub host_cache_evict_tokens: u64,
+    /// RAM kept outside an automatic pinned prefix pool, at least 10% of total RAM.
+    #[arg(long, default_value_t = cuteafd_loader::placement::reserve::DEFAULT_HOST_FLOOR, value_parser = parse_bytes)]
+    pub host_cache_headroom_bytes: u64,
+    /// Shortest snapshot the host tier keeps. Families with positional marks clamp it to
+    /// --prefix-cache-min-tokens: with the host tier on, their marks are staged and live on the host.
+    #[arg(long, default_value_t = cuteafd_core::prefix::DEFAULT_HOST_CACHE_MIN_TOKENS)]
+    pub host_cache_min_tokens: u32,
+    /// Intermediate snapshot points (off by default; agentic sessions hit prompt-end and
+    /// turn-end snapshots): one every N prefilled tokens at a chunk end (0 = none, e.g. 8192).
+    #[arg(long, env = "CUTEAFD_PREFIX_POINT_GAP", default_value_t = 0)]
+    pub prefix_point_gap: usize,
+    /// Intermediate snapshot points at the last N message boundaries of the rendered prompt
+    /// (before the generation prompt, before the last message, ...; 0 = none, e.g. 2).
+    #[arg(long, env = "CUTEAFD_PREFIX_POINT_BOUNDARIES", default_value_t = 0)]
+    pub prefix_point_boundaries: usize,
+    /// Most intermediate points per prompt (the deepest are kept).
+    #[arg(long, env = "CUTEAFD_PREFIX_POINTS_PER_REQUEST", default_value_t = 4)]
+    pub prefix_points_per_request: usize,
+    /// Partial reuse: MiMo replays the SWA window before the aligned common prefix
+    /// (approximate); GLM 5.3 resumes at the last common page (exact: its pages are its whole
+    /// state). Off: exact snapshot frontiers only. GLM 5.3 Flash has none (recurrent state).
+    #[arg(long, env = "CUTEAFD_PREFIX_PARTIAL", value_enum, default_value_t = Toggle::Off)]
+    pub prefix_partial: Toggle,
+    /// Output limit and KV decode reservation (`--max-output-tokens`, `--kv-*`).
+    #[command(flatten)]
+    pub reserve: crate::shared::kv_reserve::ReserveArgs,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum HostCachePlacementArg {
+    #[default]
+    Auto,
+    Local,
+    Spark,
+}
+
+impl HostCachePlacementArg {
+    pub const fn into_mode(self) -> cuteafd_core::remote_arena::HostCachePlacementMode {
+        match self {
+            Self::Auto => cuteafd_core::remote_arena::HostCachePlacementMode::Auto,
+            Self::Local => cuteafd_core::remote_arena::HostCachePlacementMode::Local,
+            Self::Spark => cuteafd_core::remote_arena::HostCachePlacementMode::Spark,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Toggle {
+    On,
+    Off,
+}
+
+/// The device mark arena's knobs for `lanes` decoding sequences ([`PrefixArgs::mark_rule`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkRule {
+    pub lanes: usize,
+    pub entries: usize,
+    /// `--prefix-cache-mark-mib`, in bytes.
+    pub budget_bytes: u64,
+    pub host: bool,
+}
+
+impl MarkRule {
+    /// Slots of the arena for marks of `mark_bytes` (every rank's part): what the runtime
+    /// allocates (`MarkArena::slots_for`) and what its planner reserves
+    /// ([`cuteafd_core::prefix::mark_slots_with_host`]). The budget holds whole marks, so the count
+    /// depends on the exact mark bytes: size both sides from the same mark.
+    pub fn slots(self, mark_bytes: usize) -> usize {
+        cuteafd_core::prefix::mark_slots_with_host(self.lanes as u64, self.entries as u64, mark_bytes as u64,
+            self.budget_bytes, self.host) as usize
+    }
+}
+
+impl PrefixArgs {
+    pub fn resolve_entries(&mut self, concurrency: usize) {
+        if self.prefix_cache_entries == cuteafd_core::concurrency::AUTO_ENTRIES {
+            self.prefix_cache_entries = cuteafd_core::concurrency::prefix_entries(concurrency as u64) as usize;
+        }
+        cuteafd_bench::context::set_resolved("prefix-cache-entries", &self.prefix_cache_entries.to_string());
+    }
+
+    pub fn with_scoring(&self, rows: usize, lane_rows: usize, vocab: usize) -> Result<Self> {
+        let mut args = self.clone();
+        args.scoring_host_bytes = cuteafd_core::memory_layout::host_logits_bytes(rows as u64, lane_rows as u64, vocab as u64)
+            .ok_or_else(|| anyhow::anyhow!("host logits reservation overflow"))?;
+        Ok(args)
+    }
+
+    /// The device mark arena's knobs for `lanes` decoding sequences.
+    pub fn mark_rule(&self, lanes: usize) -> MarkRule {
+        MarkRule { lanes, entries: if self.prefix_cache_entries == cuteafd_core::concurrency::AUTO_ENTRIES { cuteafd_core::concurrency::prefix_entries(lanes as u64) as usize } else { self.prefix_cache_entries },
+            budget_bytes: (self.prefix_cache_mark_mib as u64).saturating_mul(1 << 20), host: self.host_cache_bytes.enabled() }
+    }
+
+    pub fn points(&self) -> PointPolicy {
+        PointPolicy { gap: self.prefix_point_gap, boundaries: self.prefix_point_boundaries,
+            per_request: self.prefix_points_per_request }
+    }
+
+    /// Carve embedding-cache bytes in addition to the usual host-prefix headroom.
+    pub fn with_media_headroom(&self, requested: Option<u64>) -> Result<(Self, usize)> {
+        self.media_headroom(requested, budget::host_memory()?)
+    }
+
+    pub fn media_headroom(&self, requested: Option<u64>, memory: budget::HostMemory) -> Result<(Self, usize)> {
+        let bytes = requested.unwrap_or((8u64 << 30).min(memory.total / 20));
+        let base = cuteafd_loader::placement::reserve::host(memory.total, self.host_cache_headroom_bytes);
+        let headroom = base.checked_add(bytes).ok_or_else(|| anyhow::anyhow!("media host headroom overflow"))?;
+        let fixed = match self.host_cache_bytes { HostBudget::Bytes(bytes) => bytes, HostBudget::Auto => 0 };
+        anyhow::ensure!(memory.available >= headroom.checked_add(fixed).ok_or_else(|| anyhow::anyhow!("media and prefix host quota overflow"))?,
+            "host RAM cannot admit embedding cache {bytes} bytes plus prefix quota {fixed} and headroom {base}");
+        let mut prefix = self.clone();
+        prefix.host_cache_headroom_bytes = headroom;
+        Ok((prefix, usize::try_from(bytes)?))
+    }
+
+    /// Resolve and admit a host quota when no other future host consumers need
+    /// joint admission. Call only when this family's copy engine restores every
+    /// rank exactly; these bytes are not active device KV capacity.
+    pub fn host_config(&self, layout: FamilyLayout, max_context: usize, concurrency: usize)
+        -> Result<Option<cuteafd_hostcache::config::Config>> {
+        let config = self.resolve_host_config(layout, max_context, concurrency)?;
+        if let Some(config) = &config {
+            budget::admit(config.bytes, self.scoring_host_bytes, self.host_cache_headroom_bytes)?;
+        }
+        Ok(config)
+    }
+
+    /// Resolve and validate the host quota without admission or allocation.
+    /// Pass the returned quota alongside every future table to one complete
+    /// `memory::budget::admit_host_memory` call, then retain this exact config.
+    pub fn resolve_host_config(&self, layout: FamilyLayout, max_context: usize, concurrency: usize)
+        -> Result<Option<cuteafd_hostcache::config::Config>> {
+        self.resolve_host_config_with(layout, max_context, concurrency, budget::host_memory)
+    }
+
+    /// Fail closed when `--host-cache-placement spark` / `CUTEAFD_HOST_CACHE_PLACEMENT=spark` is
+    /// passed to a family or helper that only wires coordinator-local pinned RAM.
+    pub fn reject_spark_placement(&self, context: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.host_cache_placement != HostCachePlacementArg::Spark,
+            "HOST_CACHE_PLACEMENT=spark (--host-cache-placement spark) is only supported for \
+             DeepSeek V4.1 ({context} supports auto or local only)"
+        );
+        Ok(())
+    }
+
+    /// [`Self::resolve_host_config`] over the host inventory `memory` reports (sampled only
+    /// for an automatic quota); tests pass a fixed one.
+    pub fn resolve_host_config_with(&self, layout: FamilyLayout, max_context: usize, concurrency: usize,
+        memory: impl FnOnce() -> Result<budget::HostMemory>) -> Result<Option<cuteafd_hostcache::config::Config>> {
+        self.reject_spark_placement("local-only retained-prefix host tier")?;
+        if self.prefix_cache_entries == 0 || !self.host_cache_bytes.enabled() {
+            return Ok(None);
+        }
+        let chunk = Self::host_chunk_bytes(layout);
+        let bytes = match self.host_cache_bytes {
+            HostBudget::Bytes(bytes) => bytes,
+            HostBudget::Auto => {
+                let memory = memory()?;
+                let required = budget::retained_bytes(layout, concurrency, max_context, chunk)?;
+                let bytes = budget::resolve_bytes(layout, None, concurrency, max_context, chunk, memory)?;
+                tracing::info!(required_bytes = required, resolved_bytes = bytes, available_bytes = memory.available,
+                    total_bytes = memory.total, headroom_bytes = self.host_cache_headroom_bytes,
+                    "automatic retained-prefix host budget (does not add active KV capacity)");
+                bytes
+            }
+        };
+        let config = self.host_config_for(layout, max_context, bytes)?;
+        let geometry = layout.host_geometry();
+        let conversations_max_context = geometry.conversations(bytes, max_context as u64, config.chunk_bytes);
+        let conversations_50k = geometry.conversations(bytes, 50_000, config.chunk_bytes);
+        tracing::info!(mark_bytes = layout.mark_bytes, host_bytes = bytes, conversations_max_context,
+            conversations_50k, "retained-prefix conversation capacity (two marks per conversation)");
+        if conversations_50k < concurrency as u64 + 4 {
+            tracing::warn!(conversations_50k, desired = concurrency + 4,
+                "host prefix quota holds fewer 50K conversations than concurrency plus four");
+        }
+        Ok(Some(config))
+    }
+
+    /// The host tier's configuration for a quota of `bytes` another admission already resolved
+    /// for a local-only family (rejects `--host-cache-placement spark` fail-closed).
+    pub fn host_config_for(&self, layout: FamilyLayout, max_context: usize, bytes: u64)
+        -> Result<cuteafd_hostcache::config::Config> {
+        self.host_config_for_placement(layout, max_context, bytes, false)
+    }
+
+    /// The host tier's configuration for a quota of `bytes` another admission already resolved
+    /// (V4.1 passes `allow_spark = true` when sizing `HOST_CACHE_PLACEMENT=spark` jointly with its
+    /// other owners): these flags' limits and the layout's chunk and eviction geometry.
+    pub fn host_config_for_placement(
+        &self,
+        layout: FamilyLayout,
+        max_context: usize,
+        bytes: u64,
+        allow_spark: bool,
+    ) -> Result<cuteafd_hostcache::config::Config> {
+        if !allow_spark {
+            self.reject_spark_placement("local-only retained-prefix host tier")?;
+        }
+        anyhow::ensure!(bytes > 0,
+            "host prefix quota resolves to zero; provide a positive quota or disable it explicitly for device retention");
+        let config = cuteafd_hostcache::config::Config {
+            bytes,
+            eviction_headroom: budget::eviction_headroom(layout, self.host_cache_evict_tokens)?,
+            chunk_bytes: Self::host_chunk_bytes(layout).min(bytes),
+            min_tokens: self.host_cache_min_tokens,
+            max_tokens: u32::try_from(max_context)?,
+            ..Default::default()
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// The host tier's pinned allocation granularity for `layout`.
+    pub fn host_chunk_bytes(layout: FamilyLayout) -> u64 {
+        layout.host_geometry().chunk_bytes()
+    }
+}
+
+/// Explicit added-token message boundaries from the checkpoint's native tokenizer.
+pub fn marker_ids(snapshot: &std::path::Path, markers: &[&str]) -> Result<Vec<u32>> {
+    Ok(cuteafd_loader::cached_tokenizer(snapshot)?.added_token_ids(markers))
+}
+
+/// Positions of any of `markers` in `tokens` (message boundaries, in order).
+pub fn boundaries(tokens: &[u32], markers: &[u32]) -> Vec<usize> {
+    tokens.iter().enumerate().filter(|(_, t)| markers.contains(t)).map(|(i, _)| i).collect()
+}
+
+/// `123`, `512MiB`, `64GiB`, `1.5GB`.
+pub fn parse_bytes(text: &str) -> std::result::Result<u64, String> {
+    let text = text.trim();
+    let split = text.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let scale: f64 = match unit {
+        "" | "B" => 1.0,
+        "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "KiB" => 1024.0,
+        "MiB" => 1024.0 * 1024.0,
+        "GiB" => 1024.0 * 1024.0 * 1024.0,
+        other => return Err(format!("unknown byte unit {other:?}")),
+    };
+    let value: f64 = number.parse().map_err(|e| format!("{text:?}: {e}"))?;
+    if !value.is_finite() || value < 0.0 || value * scale >= u64::MAX as f64 {
+        return Err(format!("{text:?} is not a finite nonnegative byte count that fits u64"));
+    }
+    Ok((value * scale) as u64)
+}
+
+/// A byte range inside `buffer` (bounds-checked; pointer arithmetic only).
+pub fn view(buffer: CuteafdDeviceBuffer, offset: usize, bytes: usize) -> Result<CuteafdDeviceBuffer> {
+    anyhow::ensure!(offset.checked_add(bytes).is_some_and(|end| end <= buffer.bytes),
+        "view {offset}+{bytes} past a {}-byte buffer", buffer.bytes);
+    Ok(CuteafdDeviceBuffer { ptr: buffer.ptr.cast::<u8>().wrapping_add(offset).cast(), bytes, ..buffer })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        prefix: PrefixArgs,
+    }
+
+    #[test]
+    fn runtime_mark_rule_matches_shared_planner_and_arena_with_or_without_host() {
+        for host in ["0", "auto", "32GiB"] {
+            for entries in [0, 1, 20] {
+                let cli = Cli::parse_from(["serve", "--host-cache-bytes", host,
+                    "--prefix-cache-entries", &entries.to_string()]);
+                for lanes in [1, 16, 64] {
+                    // Paged MLA (no positional mark), dense/recurrent state, and SWA marks.
+                    for bytes in [0, 37_500_000, 147_619_840, 256 << 20] {
+                        let rule = cli.prefix.mark_rule(lanes);
+                        let planned = cuteafd_core::prefix::mark_slots_with_host(lanes as u64, entries,
+                            bytes as u64, rule.budget_bytes, host != "0") as usize;
+                        let arena = cuteafd_engine::prefix::MarkArena::slots_for(lanes, entries as usize, bytes,
+                            rule.budget_bytes as usize, host != "0");
+                        assert_eq!((rule.slots(bytes), arena), (planned, planned));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn media_quota_is_carved_before_auto_prefix_sizing() {
+        let prefix = Cli::parse_from(["serve", "--host-cache-bytes", "auto"]).prefix;
+        let memory = budget::HostMemory { total: 100 << 30, available: 80 << 30 };
+        let (carved, bytes) = prefix.media_headroom(None, memory).unwrap();
+        assert_eq!(bytes, 5usize << 30);
+        assert_eq!(carved.host_cache_headroom_bytes, 15 << 30);
+        assert_eq!(prefix.host_cache_headroom_bytes, 8 << 30);
+        assert_eq!(carved.host_cache_bytes, HostBudget::Auto);
+        let fixed = Cli::parse_from(["serve", "--host-cache-bytes", "64GiB"]).prefix;
+        assert!(fixed.media_headroom(Some(8 << 30), memory).is_err());
+        let (carved, _) = prefix.media_headroom(Some(8 << 30), memory).unwrap();
+        assert_eq!(carved.host_cache_headroom_bytes, 18 << 30);
+        assert!(prefix.media_headroom(Some(u64::MAX), memory).is_err());
+    }
+
+
+    #[test]
+    fn prefix_knobs_default_on_with_the_automatic_host_tier() {
+        let mut cli = Cli::parse_from(["serve"]);
+        cli.prefix.resolve_entries(16);
+        assert_eq!((cli.prefix.prefix_cache_entries, cli.prefix.host_cache_bytes), (20, HostBudget::Auto));
+        assert_eq!(cli.prefix.host_cache_evict_tokens, 16 * 1024);
+        assert_eq!(Cli::parse_from(["serve", "--host-cache-evict-tokens", "0"]).prefix.host_cache_evict_tokens, 0);
+        assert_eq!(cli.prefix.prefix_partial, Toggle::Off);
+        assert_eq!(cli.prefix.points(), PointPolicy { gap: 0, boundaries: 0, per_request: 4 });
+        let cli = Cli::parse_from(["serve", "--prefix-partial", "on", "--prefix-point-gap", "8192",
+            "--prefix-point-boundaries", "2"]);
+        assert_eq!(cli.prefix.points(), PointPolicy { gap: 8192, boundaries: 2, per_request: 4 });
+        assert_eq!(cli.prefix.prefix_partial, Toggle::On);
+        let cli = Cli::parse_from(["serve", "--prefix-cache-entries", "0", "--host-cache-bytes", "64GiB"]);
+        assert_eq!((cli.prefix.prefix_cache_entries, cli.prefix.host_cache_bytes), (0, HostBudget::Bytes(64 << 30)));
+        assert_eq!(parse_bytes("512MiB"), Ok(512 << 20));
+        assert_eq!(parse_bytes("1.5GB"), Ok(1_500_000_000));
+        assert_eq!(parse_bytes("123"), Ok(123));
+        assert!(parse_bytes("12 parsecs").is_err() && parse_bytes("-1").is_err());
+        assert!(parse_bytes("NaN").is_err() && parse_bytes("inf").is_err());
+    }
+
+    #[test]
+    fn resolve_host_config_defers_admission_but_still_validates_geometry() {
+        let prefix = Cli::parse_from(["serve", "--host-cache-bytes", "1MiB"]).prefix;
+        let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 64, pages: 1024, page_bytes: 65536, mark_bytes: 4096,
+            draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT,
+            mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
+        let mut impossible = prefix.clone();
+        impossible.scoring_host_bytes = u64::MAX;
+        let config = impossible.resolve_host_config(layout, 32768, 1).unwrap().unwrap();
+        assert_eq!((config.bytes, config.max_tokens), (1 << 20, 32768));
+        assert!(impossible.host_config(layout, 32768, 1).is_err());
+        let admitted = prefix.host_config(layout, 32768, 1).unwrap().unwrap();
+        assert_eq!(config, admitted);
+        assert!(impossible.resolve_host_config(layout, 0, 1).is_err());
+        impossible.prefix_cache_entries = 0;
+        assert!(impossible.resolve_host_config(layout, 0, 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn auto_parses_and_disabled_retention_does_not_resolve_or_allocate() {
+        let cli = Cli::try_parse_from(["serve", "--host-cache-bytes", "auto", "--prefix-cache-entries", "0"])
+            .unwrap();
+        assert_eq!(cli.prefix.host_cache_bytes, HostBudget::Auto);
+        let invalid = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 0, pages: 0, page_bytes: 0, mark_bytes: 0,
+            draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
+        assert!(cli.prefix.host_config(invalid, 0, 1).unwrap().is_none());
+        let cli = Cli::parse_from(["serve", "--host-cache-bytes", "1MiB", "--host-cache-headroom-bytes", "0"]);
+        let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 64, pages: 1024, page_bytes: 65536, mark_bytes: 4096,
+            draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
+        let config = cli.prefix.host_config(layout, 32768, 1).unwrap().unwrap();
+        assert_eq!((config.bytes, config.max_tokens), (1 << 20, 32768));
+    }
+
+    /// Review #1298 I4: `--host-cache-placement spark` MUST fail closed in local-only `PrefixArgs`
+    /// helpers (`resolve_host_config`, `host_config`, `host_config_for`) — even when
+    /// `host_cache_bytes=0` or `prefix_cache_entries=0` — while `host_config_for_placement(..., true)`
+    /// (V4.1) accepts it cleanly.
+    #[test]
+    fn spark_host_cache_placement_fails_closed_for_local_only_helpers() {
+        let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+            page_rows: 64,
+            pages: 1024,
+            page_bytes: 65536,
+            mark_bytes: 4096,
+            draft_bytes: 0,
+            rule: cuteafd_core::prefix::ReuseRule::EXACT,
+            mark_store: Default::default(),
+            page_owners: Default::default(),
+            draft_page_bytes: 0,
+        };
+        for argv in [
+            vec!["serve", "--host-cache-placement", "spark", "--host-cache-bytes", "1MiB"],
+            vec!["serve", "--host-cache-placement", "spark", "--host-cache-bytes", "0"],
+            vec!["serve", "--host-cache-placement", "spark", "--prefix-cache-entries", "0"],
+        ] {
+            let cli = Cli::parse_from(argv);
+            let err = cli.prefix.resolve_host_config(layout, 32768, 1).unwrap_err();
+            assert!(err.to_string().contains("only supported for DeepSeek V4.1"), "{err:#}");
+            let err = cli.prefix.host_config(layout, 32768, 1).unwrap_err();
+            assert!(err.to_string().contains("only supported for DeepSeek V4.1"), "{err:#}");
+            let err = cli.prefix.host_config_for(layout, 32768, 1 << 20).unwrap_err();
+            assert!(err.to_string().contains("only supported for DeepSeek V4.1"), "{err:#}");
+            // V4.1 Spark-capable path succeeds!
+            let ok = cli
+                .prefix
+                .host_config_for_placement(layout, 32768, 1 << 20, true)
+                .unwrap();
+            assert_eq!(ok.bytes, 1 << 20);
+        }
+        for mode in ["auto", "local"] {
+            let cli = Cli::parse_from([
+                "serve",
+                "--host-cache-placement",
+                mode,
+                "--host-cache-bytes",
+                "1MiB",
+            ]);
+            assert!(cli.prefix.resolve_host_config(layout, 32768, 1).unwrap().is_some());
+            assert!(cli.prefix.host_config_for(layout, 32768, 1 << 20).is_ok());
+        }
+    }
+}

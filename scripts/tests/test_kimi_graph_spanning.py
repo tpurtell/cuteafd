@@ -3,7 +3,7 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-FAMILY = ROOT / "rust/crates/cuteafd-daemon/src/families/kimi_k3"
+FAMILY = ROOT / "rust/crates/cuteafd-family-kimi-k3/src/families/kimi_k3"
 
 
 def test_kimi_site_flags_match_checked_in_classification():
@@ -33,12 +33,12 @@ def test_kimi_peer_publication_and_waits_stay_outside_local_steps():
     begin = layers.split('fn begin_ffn(&mut self, layer:', 1)[1].split('fn finish_ffn(', 1)[0]
     assert begin.index('for local in self.local.iter_mut() { local.ffn') < begin.index('self.publish_ffn(')
     spark = (FAMILY / "spark.rs").read_text()
-    begin = spark.split('pub(crate) fn begin(', 1)[1].split('pub(crate) fn has_link(', 1)[0]
+    begin = spark.split('pub fn begin(', 1)[1].split('pub fn has_link(', 1)[0]
     assert 'exchange.send(' in begin
     assert '.ffn(' not in begin
     assert 'exchange.land(' not in begin
     device = (FAMILY / "device.rs").read_text()
-    context = device.split('fn context_step(', 1)[1].split('pub(crate) fn context_decode(', 1)[0]
+    context = device.split('fn context_step(', 1)[1].split('pub fn context_decode(', 1)[0]
     assert 'crate::shared::peer_split::attention::context_decode(' in context
 
 

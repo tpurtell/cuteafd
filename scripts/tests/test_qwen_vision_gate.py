@@ -20,22 +20,22 @@ def module(path, name):
 
 
 def test_history_policy_removes_unused_route_geometry_probes():
-    daemon = ROOT / "rust/crates/cuteafd-daemon/src"
+    from daemon_sources import family_dir, shared_dir
     for family in ("glm5_flash", "qwen4"):
-        source = (daemon / "families" / family / "engine.rs").read_text()
+        source = (family_dir(ROOT, family) / "engine.rs").read_text()
         assert "fn draft_geometry(" not in source
         assert "RouteProbe" not in source
-    policy = (daemon / "shared/draft/history.rs").read_text()
+    policy = (shared_dir(ROOT) / "draft/history.rs").read_text()
     assert "DraftHistory::new(spec, length.control())" in policy
     assert "self.history.settle_with_padding(&ids, rows, bucket)" in policy
     # Removing route probes does not move admitted EXL3 onboarding.
-    glm = (daemon / "families/glm5_flash/mod.rs").read_text()
+    glm = (family_dir(ROOT, "glm5_flash") / "mod.rs").read_text()
     assert glm.index("local.ensure(local_layers[0], stream)?;") < glm.index("engine.install_local(local_layers, experts)?;")
 
 
 def test_qwen_bucket_projection_registry_matches_pinned_fork():
     fork = ROOT / "third_party/sparkinfer/b12x"
-    engine = (ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4/engine.rs").read_text()
+    engine = (ROOT / "rust/crates/cuteafd-family-qwen4/src/families/qwen4/engine.rs").read_text()
     def rust(name):
         return int(re.search(rf"const {name}: usize = (\d+);", engine).group(1))
     skinny = ast.parse((fork / "gemm/bf16_gemv/_skinny.py").read_text())
@@ -104,7 +104,7 @@ def test_qwen_bucket_projection_registry_matches_pinned_fork():
         assert contract in qwen
     assert "QWEN_PLAIN_BUCKETS" not in engine and "QWEN_SPEC_BUCKETS" not in engine
     assert "pad_decode_tables" not in engine
-    assert int(re.search(r"pub\(crate\) const FP8_HEAD_ROWS: usize = (\d+);", engine).group(1)) == rust("FP8_PROJECTION_SKINNY_ROWS")
+    assert int(re.search(r"pub(?:\(crate\))? const FP8_HEAD_ROWS: usize = (\d+);", engine).group(1)) == rust("FP8_PROJECTION_SKINNY_ROWS")
     assert "cap = FP8_DECODE_ROWS if max_rows is None else int(max_rows)" in qwen
     assert "_HeadFp8(vocab, h, max_rows=cap)" in qwen
     tables = {node.targets[0].id: ast.literal_eval(node.value) for node in skinny.body
@@ -212,7 +212,7 @@ def test_qwen_diagnostic_fixture_geometry(tokens):
 
 
 def test_qwen_cold_replay_echo_has_validated_prefill_decode_execution():
-    serve = (ROOT / "rust/crates/cuteafd-daemon/src/shared/qwen/scheduler.rs").read_text()
+    serve = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/qwen/scheduler.rs").read_text()
     api = (ROOT / "rust/crates/cuteafd-api/src/openai/probe.rs").read_text()
     assert serve.index("probe.spec.validate_cold_steps(") < serve.index('probe::admitted(&job.probe, geometry.family,')
     assert "probe.spec.cold_steps.iter().map(|step| step.end).collect(), points: Vec::new()" in serve
@@ -224,14 +224,14 @@ def test_qwen_cold_replay_echo_has_validated_prefill_decode_execution():
 
 
 def test_qwen_unit_table_uploads_are_reserved_at_full_extent_before_startup_body():
-    root = ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4"
+    root = ROOT / "rust/crates/cuteafd-family-qwen4/src/families/qwen4"
     engine = (root / "engine.rs").read_text()
     family = (root / "mod.rs").read_text()
     startup = family[family.index("pub fn with_engine<T>"):family.index("    fn local_mtp_experts<'s>")]
     assert startup.index("engine.admit_host_memory(args)?;") < startup.index("engine.prepare_prefill_units()?")
     assert startup.index("engine.prepare_prefill_units()?") < startup.index("let result = body(&engine);")
 
-    prepare = engine[engine.index("    pub(crate) fn prepare_prefill_units("):engine.index("    /// Retain every admitted serving workspace")]
+    prepare = engine[engine.index("    pub fn prepare_prefill_units("):engine.index("    /// Retain every admitted serving workspace")]
     assert "let Some(shape) = self.prefill_shape else { return Ok(()) };" in prepare
     assert "self.workspace_rows(shape.unit_rows as usize, false," in prepare
     assert "shape.slot_rows() as usize" in prepare
@@ -247,13 +247,13 @@ def test_qwen_unit_table_uploads_are_reserved_at_full_extent_before_startup_body
 
 
 def test_qwen_serving_prepares_every_blas_workspace_and_freezes_creation_before_ready():
-    root = ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4"
+    root = ROOT / "rust/crates/cuteafd-family-qwen4/src/families/qwen4"
     engine = (root / "engine.rs").read_text()
     serve = (root / "serve.rs").read_text()
     assert serve.index("engine.prepare_serving_workspaces()?") < serve.index("engine.warm_decode_graphs(")
     assert serve.index("engine.warm_decode_graphs(") < serve.index("scheduler::schedule(")
     assert serve.index("scheduler::schedule(") < serve.index("ready.send(Ok(")
-    prepare = engine.split("pub(crate) fn prepare_serving_workspaces(", 1)[1].split("fn allow_workspace_creation(", 1)[0]
+    prepare = engine.split("pub fn prepare_serving_workspaces(", 1)[1].split("fn allow_workspace_creation(", 1)[0]
     for required in ("self.prepare_prefill_units()?", "for owner in 0..self.gdn_banks.len()",
                      "for decode in [false, true]", "self.on_owner(owner, ||",
                      "self.workspace_slot(owner, decode)?", "self.workspace(rows, decode, logits)?"):
@@ -295,9 +295,9 @@ def test_qwen_serving_prepares_every_blas_workspace_and_freezes_creation_before_
 
 
 def test_packed_qwen_metadata_is_uploaded_once_and_only_viewed_inside_layers():
-    root = ROOT / "rust/crates/cuteafd-daemon/src/families"
-    moe = (root / "qwen4/engine.rs").read_text()
-    packed = moe[moe.index("    pub(crate) fn prefill_packed("):moe.index("    pub(crate) fn mtp_prefill_rows(")]
+    from daemon_sources import family_dir
+    moe = (family_dir(ROOT, "qwen4") / "engine.rs").read_text()
+    packed = moe[moe.index("    pub fn prefill_packed("):moe.index("    pub fn mtp_prefill_rows(")]
     # Each attention owner (one, or two for a 2-RTX MoE pack, #340 D) uploads the pack's
     # step tables and its leased decode page/pool tables exactly once, before the units run.
     run = packed.index("run_prefill_units(&mut hooks, &[unit], 1)?")
@@ -316,8 +316,8 @@ def test_packed_qwen_metadata_is_uploaded_once_and_only_viewed_inside_layers():
     assert "engine.packed_full(w, index, layer, n, table, view)?" in hooks
     assert "w.table_view.set(None)" in hooks
     assert "local_seq_first" in moe and "seq_first\", w.first_table()" in moe
-    dense = (root / "qwen3_5/engine.rs").read_text()
-    packed = dense[dense.index("    pub(crate) fn prefill_packed("):dense.index("    pub(crate) fn packed_head(")]
+    dense = (family_dir(ROOT, "qwen3_5") / "engine.rs").read_text()
+    packed = dense[dense.index("    pub fn prefill_packed("):dense.index("    pub fn packed_head(")]
     assert packed.count("self.row_tables(&all)?;") == 1
     layers = packed[packed.index("for (index, layer)"):]
     assert "row_tables(" not in layers
@@ -326,7 +326,7 @@ def test_packed_qwen_metadata_is_uploaded_once_and_only_viewed_inside_layers():
 
 
 def test_qwen_joint_host_admission_precedes_lazy_allocations_on_every_layout():
-    root = ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4"
+    root = ROOT / "rust/crates/cuteafd-family-qwen4/src/families/qwen4"
     engine = (root / "engine.rs").read_text()
     family = (root / "mod.rs").read_text()
     single, moe = family.split("fn with_engine_media<T>", 1)[1].split("fn with_moe_engine_media<T>", 1)
@@ -375,14 +375,14 @@ def test_qwen_joint_host_admission_precedes_lazy_allocations_on_every_layout():
 
 
 def test_qwen_graph_stats_are_collected_on_request_not_every_update():
-    serve = (ROOT / "rust/crates/cuteafd-daemon/src/shared/qwen/scheduler.rs").read_text()
-    family = (ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4/serve.rs").read_text()
+    serve = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/qwen/scheduler.rs").read_text()
+    family = (ROOT / "rust/crates/cuteafd-family-qwen4/src/families/qwen4/serve.rs").read_text()
     startup = family[family.index("let result = opened.with_engine"):family.index("fn prefix_cache")]
     assert "scheduler::schedule(&Qwen4Backend" in startup
     assert "graph_capture_stats" not in startup
-    publish = serve[serve.index("fn publish<E:"):serve.index("pub(crate) const MESSAGE_STARTS")]
+    publish = serve[serve.index("fn publish<E:"):serve.index("pub const MESSAGE_STARTS")]
     assert "graph_capture_stats" not in publish
-    api = (ROOT / "rust/crates/cuteafd-daemon/src/shared/api.rs").read_text()
+    api = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/api.rs").read_text()
     assert "profile.stats_diagnostics = Some(collect_stats)" in api
     diagnostics = api[api.index("fn collect_stats("):].split("\n}", 1)[0]
     assert "crate::shared::probe::graph_capture_stats(stats)" in diagnostics
@@ -392,43 +392,43 @@ def test_qwen_graph_stats_are_collected_on_request_not_every_update():
 
 
 def test_qwen_verify_histogram_uses_existing_timer_and_executed_rows():
-    serve = (ROOT / "rust/crates/cuteafd-daemon/src/shared/qwen/scheduler.rs").read_text()
-    family = (ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4/serve.rs").read_text()
+    serve = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/qwen/scheduler.rs").read_text()
+    family = (ROOT / "rust/crates/cuteafd-family-qwen4/src/families/qwen4/serve.rs").read_text()
     timer = serve[serve.index("    let elapsed = timer.elapsed().as_secs_f64();"):]
     assert timer.index("lane.stats.record(tokens.len(), engine.verify_bucket_rows(tokens.len(), spec)") < timer.index("policy.observe_timed(&outcomes,")
     assert '"verify": verify.snapshot()' in serve
     assert serve.count("&cache, media, preparer, &lane.stats,\n") == 2
-    engine = (ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4/engine.rs").read_text()
+    engine = (ROOT / "rust/crates/cuteafd-family-qwen4/src/families/qwen4/engine.rs").read_text()
     assert "self.engine.last_verify_rows(rows, speculative)" in family
     assert "fn verify_explore_bucket(" not in family
     assert '"by_real_rows"' in serve and '"by_bucket"' in serve
 
-    engine = (ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4/engine.rs").read_text()
+    engine = (ROOT / "rust/crates/cuteafd-family-qwen4/src/families/qwen4/engine.rs").read_text()
     verify = engine.split("    fn verify_step(", 1)[1].split("\n    fn ", 1)[0]
     assert verify.index("self.last_verify.clear()") < verify.index("?")
     assert verify.index("tables.pad_decode(") < verify.index("self.step(&tables") < verify.index("self.last_verify.completed(rows, &tables)")
 
 
 def test_shared_copy_extensions_precede_grammar_and_exact_verify_width():
-    serve = (ROOT / "rust/crates/cuteafd-daemon/src/shared/qwen/scheduler.rs").read_text()
-    engine = (ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4/engine.rs").read_text()
+    serve = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/qwen/scheduler.rs").read_text()
+    engine = (ROOT / "rust/crates/cuteafd-family-qwen4/src/families/qwen4/engine.rs").read_text()
     trim = serve[serve.index("    let sequences: Vec<Vec<u32>>"):serve.index("    let starts: Vec<usize>")]
     assert trim.index("state.truncate_proposal") < trim.index("let spec = sequences.iter().any")
     assert "Drafts::Copy" not in serve
     copy = serve.index("policy.shape_with_padding(&mut shaped, geometry.decode_rows")
     assert copy < serve.index("let sequences: Vec<Vec<u32>>")
-    policy = (ROOT / "rust/crates/cuteafd-daemon/src/shared/draft/history.rs").read_text()
+    policy = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/draft/history.rs").read_text()
     assert policy.index("copy::continuation(") < policy.index("self.history.settle_with_padding(&ids, rows, bucket)")
     assert "copy_verify_row_limit" not in engine and "copy_row_limit" not in engine
-    gate = engine[engine.index("pub fn check_decode_graphs("):engine.index("pub(crate) fn verify_attention_trace(")]
+    gate = engine[engine.index("pub fn check_decode_graphs("):engine.index("pub fn verify_attention_trace(")]
     assert "self.verify_device_ungraphed" in gate and "self.verify_device(" in gate
     assert "snapshot(&buffers)? == eager_state" in gate
 
 
 def test_qwen_graph_cache_precedes_ready_and_diagnostics_bypass_capture():
-    serve = (ROOT / "rust/crates/cuteafd-daemon/src/shared/qwen/scheduler.rs").read_text()
-    engine = (ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4/engine.rs").read_text()
-    family = (ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4/serve.rs").read_text()
+    serve = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/qwen/scheduler.rs").read_text()
+    engine = (ROOT / "rust/crates/cuteafd-family-qwen4/src/families/qwen4/engine.rs").read_text()
+    family = (ROOT / "rust/crates/cuteafd-family-qwen4/src/families/qwen4/serve.rs").read_text()
     startup = family[family.index("let result = opened.with_engine"):family.index("fn prefix_cache")]
     assert "scheduler::schedule(&Qwen4Backend" in startup
     assert startup.index("engine.warm_decode_graphs(") < startup.index("ready.send(Ok(")
@@ -469,7 +469,7 @@ def test_qwen_graph_cache_precedes_ready_and_diagnostics_bypass_capture():
 
 
 def test_qwen_lazy_init_seeds_observer_without_startup_prewarm():
-    engine = (ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4/engine.rs").read_text()
+    engine = (ROOT / "rust/crates/cuteafd-family-qwen4/src/families/qwen4/engine.rs").read_text()
 
     def check(source):
         start = source.index("\n    pub fn warm_decode_graphs(")
@@ -526,7 +526,7 @@ def test_qwen_interpolation_is_multiply_then_divide_not_ratio():
 
 
 def test_qwen_dead_pool_map_and_route_staging_are_not_retained():
-    root = ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4"
+    root = ROOT / "rust/crates/cuteafd-family-qwen4/src/families/qwen4"
     engine = (root / "engine.rs").read_text()
     admission = (root / "admission.rs").read_text()
     prefix = (root / "prefix.rs").read_text()

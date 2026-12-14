@@ -1,67 +1,72 @@
-//! Code every family uses.
+//! Re-exports `cuteafd-daemon-shared::shared` under `crate::shared`, and hosts
+//! the small set of cross-layer tests that span both `shared` and concrete
+//! families or `Cli` under their exact original module paths.
+pub(crate) use cuteafd_daemon_shared::shared::*;
 
-pub(crate) mod activation_trace;
-pub(crate) mod api;
-pub(crate) mod bms_kernels;
-pub(crate) mod bms_seal;
 #[cfg(test)]
-pub(crate) mod bms_wave_e;
-pub(crate) mod console;
-pub(crate) mod checkpoint_read;
-pub(crate) mod malloc_tune;
-pub(crate) mod context;
-pub(crate) mod constraints;
-pub(crate) mod decode_graph;
-pub(crate) mod dense_trellis;
-pub(crate) mod draft;
-pub(crate) mod experts;
-pub(crate) mod fault;
-pub(crate) mod fp8_linear;
-pub(crate) mod fp8_load_quant;
-pub(crate) mod gpu_turn;
-pub(crate) mod golden_scores;
-pub(crate) mod golden_kv;
-pub(crate) mod host_cache_stats;
-pub(crate) mod host_heap;
-pub(crate) mod inventory;
-pub(crate) mod kv_reserve;
-pub(crate) mod l2_prefetch;
-pub(crate) mod launch_grid;
-pub(crate) mod mapped_table;
-pub(crate) mod token_table;
-pub(crate) mod memory;
-pub(crate) mod memory_report;
-pub(crate) mod packed_head;
-pub(crate) mod peer_probe;
-pub(crate) mod peer_split;
-pub(crate) mod phase_stats;
-pub(crate) mod stack_dump;
-pub(crate) mod placement;
-pub(crate) mod prefill_depth;
-pub(crate) mod prefill_pipeline;
-pub(crate) mod prefill_packing;
-pub(crate) mod prefill_share;
-pub(crate) mod prefix;
-pub(crate) mod probe;
-pub(crate) mod remote_arena_session;
-pub(crate) mod loop_abort;
-pub(crate) mod qwen;
-pub(crate) mod repeat_guard;
-pub(crate) mod rht128;
-pub(crate) mod rope;
-pub(crate) mod sampler;
-pub(crate) mod selection_dump;
-pub(crate) mod serve;
-pub(crate) mod speculation;
-pub(crate) mod speculation_trace;
-pub(crate) mod token_io;
-pub(crate) mod spark_intake;
-pub(crate) mod spark_topology;
-pub(crate) mod spark_waves;
-pub(crate) mod wave_geometry;
-pub(crate) mod target_head;
-pub(crate) mod thermal;
-pub(crate) mod vision;
+pub(crate) mod api {
+    pub(crate) use cuteafd_daemon_shared::shared::api::*;
+    mod tests;
+}
 
-pub(crate) mod native_attention;
-pub(crate) mod distributed_head;
+#[cfg(test)]
+pub(crate) mod draft {
+    pub(crate) use cuteafd_daemon_shared::shared::draft::*;
+    pub(crate) mod length {
+        pub(crate) use cuteafd_daemon_shared::shared::draft::length::*;
+        mod tests;
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod experts {
+    pub(crate) use cuteafd_daemon_shared::shared::experts::*;
+    pub(crate) mod fp8 {
+        pub(crate) use cuteafd_daemon_shared::shared::experts::fp8::*;
+        mod tests;
+    }
+    pub(crate) mod rtx {
+        pub(crate) use cuteafd_daemon_shared::shared::experts::rtx::*;
+        mod local_physical_tests;
+        pub(crate) mod dense {
+            pub(crate) use cuteafd_daemon_shared::shared::experts::rtx::dense::*;
+            mod tests;
+        }
+        pub(crate) mod push {
+            pub(crate) use cuteafd_daemon_shared::shared::experts::rtx::push::*;
+            mod tests;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod prefix {
+    pub(crate) use cuteafd_daemon_shared::shared::prefix::*;
+    mod tests;
+    pub(crate) mod remote_copy {
+        pub(crate) use cuteafd_daemon_shared::shared::prefix::remote_copy::*;
+        mod tests;
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod probe {
+    pub(crate) use cuteafd_daemon_shared::shared::probe::*;
+    mod tests;
+}
+
+#[cfg(test)]
+pub(crate) mod spark_topology {
+    pub(crate) use cuteafd_daemon_shared::shared::spark_topology::*;
+    mod tests;
+}
+
+#[cfg(test)]
+pub(crate) mod speculation {
+    pub(crate) use cuteafd_daemon_shared::shared::speculation::*;
+    pub(crate) mod dflash {
+        pub(crate) use cuteafd_daemon_shared::shared::speculation::dflash::*;
+        mod physical_tests;
+    }
+    mod recurrent_oracle;
+}

@@ -193,24 +193,12 @@ pub(crate) fn run(args: BenchArgs) -> Result<()> {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("no placement executor registered for {family}")]
-struct MissingPlacementExecutor {
-    family: String,
-}
-
-fn placement_executor(family: &str) -> std::result::Result<cuteafd_loader::placement::ExecutorModes, MissingPlacementExecutor> {
-    cuteafd_loader::placement::families::executor(family)
-        .ok_or_else(|| MissingPlacementExecutor { family: family.to_owned() })
-}
-
-/// Serve commands and their family ids.
-fn family_of(command: &str) -> Option<&'static str> {
-    // Hidden compatibility alias; canonical `serve-lfm3` resolves via `FAMILIES`.
-    if command == "lfm3-serve" { return Some("lfm3"); }
-    if command == "serve-ernie55f" { return Some("ernie55_flash"); }
-    crate::commands::family::FAMILIES.iter().find(|(_, serve, _)| *serve == command).map(|(id, _, _)| *id)
-}
+use crate::shared::bench_seam::{
+    core_view, derived_argument, family_of, placement_executor, reply_settings,
+    serve_context_for_definition, transform_setting, DERIVED_ARGUMENTS,
+};
+#[cfg(test)]
+pub(crate) use crate::shared::bench_seam::{assert_resolved_seam, fixture_prefix};
 
 /// Records a serve command's resolved options (value, default, source) for
 /// the benchmark; other commands record nothing.
@@ -229,173 +217,21 @@ pub(crate) fn capture(matches: &ArgMatches, memory: crate::cli::MemoryArgs, grap
     Ok(())
 }
 
-/// The reply transform rides every record beside the reply formats (`off` by default).
-fn transform_setting(context: &mut cuteafd_bench::context::ServerContext,
-    transform: cuteafd_core::spark_reply::SparkReplyTransform) {
-    context.settings.retain(|setting| setting.name != "spark-reply-transform");
-    context.settings.push(Setting { name: "spark-reply-transform".into(), value: Some(transform.to_string()),
-        default: Some("off".into()), source: "resolved".into() });
-}
-
-fn reply_settings(context: &mut cuteafd_bench::context::ServerContext,
-    formats: cuteafd_core::spark_reply::SparkReplyFormats) -> (String, String) {
-    let partial = context.command == "serve-muse";
-    let native_ernie = context.command == "serve-ernie55f";
-    let (prefill, decode) = if native_ernie { ("fp32".to_owned(), "fp32".to_owned()) }
-        else { (formats.prefill(partial).to_string(), formats.decode().to_string()) };
-    for (name, value, default) in [
-        ("spark-prefill-reply-format", prefill.clone(), if native_ernie { "fp32".to_owned() } else { cuteafd_core::spark_reply::SparkReplyFormats::default().prefill(partial).to_string() }),
-        ("spark-decode-reply-format", decode.clone(), if native_ernie { "fp32" } else { "bf16" }.to_owned()),
-        ("spark-prefill-reply-format-explicit", formats.prefill.is_some().to_string(), "false".to_owned()),
-        ("spark-decode-reply-format-explicit", formats.decode.is_some().to_string(), "false".to_owned()),
-    ] {
-        context.settings.retain(|setting| setting.name != name);
-        context.settings.push(Setting { name: name.into(), value: Some(value), default: Some(default), source: "resolved".into() });
-    }
-    (prefill, decode)
-}
-
-/// Startup-derived argument definitions. This typed registry is shared by
-/// capture and the rewrite inventory gate; adding a normalizer requires an entry.
-#[derive(Clone, Copy)]
-struct DerivedArguments { family: Option<&'static str>, names: &'static [&'static str] }
-const DERIVED_ARGUMENTS: &[DerivedArguments] = &[
-    DerivedArguments { family: None, names: &["max-context-tokens", "pool-tokens", "kv-format", "prefill-rows", "prefill-waves",
-        "prefill-span-rows", "prefill-units", "rtx-expert-layers", "onboard", "attention-placement",
-        "attention-plan-rows", "decode-rows", "prefix-cache-entries", "spark-prefill-reply-format", "spark-decode-reply-format"] },
-    DerivedArguments { family: Some("glm5"), names: &["max-sequences", "draft-context-slots", "prefix-mark-slots", "draft-fp8",
-        "decode-graphs"] },
-    DerivedArguments { family: Some("glm5_flash"), names: &["max-sequences", "slots", "draft-sequences", "draft-context-slots",
-        "index-cache", "prefix-marks", "split-device", "draft-fp8", "kda-output-shard", "kda-prefill-expanded", "kda-fp32-partials", "fp8-head",
-        "kda-fp8", "kda-nvfp4-gate", "fp8-prefill", "decode-graphs"] },
-    DerivedArguments { family: Some("mimo_v2"), names: &["max-sequences", "rings", "draft-sequences", "draft-context-slots",
-        "http-queue-depth", "split-device", "embedding-placement", "fp8-head", "fp8-o-proj", "draft-fp8", "draft-representation"] },
-    DerivedArguments { family: Some("qwen4"), names: &["slots", "mtp", "decode-graph-buckets"] },
-    DerivedArguments { family: Some("inkling2"), names: &["decode-graph-buckets"] },
-    DerivedArguments { family: Some("inkling2_mini"), names: &["decode-graph-buckets"] },
-    DerivedArguments { family: Some("hy4_flash"), names: &["dfly2", "tp2-dflash"] },
-    DerivedArguments { family: Some("hy4"), names: &["dfly2", "tp2-dflash"] },
-    DerivedArguments { family: Some("deepseek_v41"), names: &["prefill-batch-tokens", "prefill-reserve-rows", "decode-lanes", "max-context-tokens", "embedding-placement", "kv-pool-size", "engram-placement"] },
-];
-fn derived_argument(family: &str, name: &str) -> bool {
-    DERIVED_ARGUMENTS.iter().any(|rule| rule.family.is_none_or(|id| id == family) && rule.names.contains(&name))
-}
-
 /// The serve command's resolved settings, without publishing them. Tests read
 /// this directly: `capture` stores one process-wide context, so a test that
 /// called it would replace whatever another test was asserting.
 fn serve_context(matches: &ArgMatches, memory: Option<crate::cli::MemoryArgs>)
     -> Result<Option<cuteafd_bench::context::ServerContext>> {
     let Some((name, sub)) = matches.subcommand() else { return Ok(None) };
-    let Some(family) = family_of(name) else { return Ok(None) };
     let command = crate::cli::Cli::command();
     let Some(definition) = command.find_subcommand(name) else { return Ok(None) };
-    let mut settings: Vec<Setting> = Vec::new();
-    let mut snapshot = None;
-    let mut derived = Vec::new();
-    for arg in definition.get_arguments() {
-        let id = arg.get_id().as_str();
-        if matches!(id, "help" | "version" | "gpu_memory_cap" | "spark_memory_cap" | "gpu_reserve" | "spark_reserve"
-            | "family_reserve" | "memory_padding" | "graph_node_padding" | "kv_target_tokens" | "kv_min_tokens" | "kv_max_tokens") {
-            continue;
-        }
-        let value = sub.get_raw(id).map(|values| values.map(|v| v.to_string_lossy().into_owned())
-            .collect::<Vec<_>>().join(","));
-        let source = match sub.value_source(id) {
-            Some(clap::parser::ValueSource::CommandLine) => "cli",
-            Some(clap::parser::ValueSource::EnvVariable) => "env",
-            Some(clap::parser::ValueSource::DefaultValue) => "default",
-            _ => "unset",
-        };
-        let name = arg.get_long().map(str::to_string).unwrap_or_else(|| id.replace('_', "-"));
-        if derived_argument(family, &name) { derived.push(name.clone()); }
-        if value.is_none() && source == "unset" && !derived_argument(family, &name) { continue; }
-        let mut defaults: Vec<String> = arg.get_default_values().iter().map(|v| v.to_string_lossy().into_owned())
-            .collect();
-        if defaults.is_empty() {
-            // Flags default through their action.
-            match arg.get_action() {
-                clap::ArgAction::SetTrue => defaults.push("false".into()),
-                clap::ArgAction::SetFalse => defaults.push("true".into()),
-                _ => {}
-            }
-        }
-        let name = arg.get_long().map(str::to_string).unwrap_or_else(|| id.replace('_', "-"));
-        // KV cache options record their canonical spelling (`fp8:bf16` is `fp8`, `i8:i8` is `i8`).
-        let value = value.map(|value| cuteafd_core::canonical_kv_value(&name, &value).unwrap_or(value));
-        if name == "snapshot" {
-            snapshot = value.as_ref().map(PathBuf::from);
-        }
-        settings.push(Setting { name, value, default: (!defaults.is_empty()).then(|| defaults.join(",")),
-            source: source.to_string() });
-    }
-    // Global options are not in the unbuilt family definition. Pass the
-    // resolved memory policy explicitly so generic serve's reparse retains it too.
-    if let Some(memory) = memory {
-        if let Some(value) = memory.graph_node_padding {
-            settings.push(Setting { name: "graph-node-padding".into(), value: Some(value.to_string()), default: None, source: "cli".into() });
-        }
-        for (name, value) in [("gpu-memory-cap", memory.gpu_memory_cap), ("spark-memory-cap", memory.spark_memory_cap),
-            ("gpu-reserve", memory.gpu_reserve), ("spark-reserve", memory.spark_reserve),
-            ("family-reserve", memory.family_reserve), ("memory-padding", memory.memory_padding), ("kv-target-tokens", memory.kv_target_tokens),
-            ("kv-min-tokens", memory.kv_min_tokens), ("kv-max-tokens", memory.kv_max_tokens)] {
-            if let Some(value) = value {
-                settings.push(Setting { name: name.into(), value: Some(value.to_string()), default: None, source: "cli".into() });
-            }
-        }
-    }
-    // The parsed flag already applies CUTEAFD_ATTENTION_PLACEMENT (cli over env over
-    // default). Report that resolution once; the launch spelling is the same option.
-    let requested = sub.try_get_one::<String>("attention_placement").ok().flatten().map(String::as_str)
-        .map(str::to_owned)
-        .or_else(|| std::env::var("CUTEAFD_ATTENTION_PLACEMENT").ok())
-        .unwrap_or_else(|| "auto".into());
-    // Reject an unrunnable placement before loading CUDA or starting workers.
-    let mode = core_view(family, sub, &requested)?;
-    let default = placement_executor(family)?.attention_default();
-    settings.retain(|setting| setting.name != "attention-placement");
-    settings.push(Setting { name: "attention-placement".into(), value: Some(mode.to_string()),
-        default: Some(default.to_string()), source: "resolved".into() });
-    settings.push(Setting { name: "per-layer-timing".into(),
-        value: Some(if crate::shared::draft::timing_profile() { "on (perturbing)" } else { "off" }.into()),
-        default: None, source: "resolved".into() });
-    settings.extend(cuteafd_bench::context::env_settings().into_iter()
-        .filter(|setting| setting.name != "CUTEAFD_ATTENTION_PLACEMENT"));
-    let mut context = cuteafd_bench::context::ServerContext { command: name.to_string(),
-        snapshot, settings, ..Default::default() };
-    for name in derived { context.require_resolved(&name); }
-    Ok(Some(context))
-}
-
-/// The attention placement `requested` resolves to for a serve command: two coordinator GPUs
-/// are generic serve's `--rtx-gpus 2` or a family's `--split-device`.
-fn core_view(family: &str, sub: &ArgMatches, requested: &str)
-    -> Result<cuteafd_loader::placement::AttentionPlacement> {
-    let requested = cuteafd_loader::placement::attention::parse(requested).map_err(anyhow::Error::msg)?;
-    let executor = placement_executor(family)?;
-    let peer = sub.try_get_one::<u32>("rtx_gpus").ok().flatten().is_some_and(|&gpus| gpus == 2)
-        || sub.try_get_one::<i32>("split_device").ok().flatten().is_some();
-    let ranks = if peer { 2 } else { 1 };
-    if family == "ernie55_flash" {
-        return cuteafd_loader::families::ernie55_flash::fit::resolve_attention(requested, ranks);
-    }
-    Ok(executor.check_attention(requested, ranks, peer)?)
-}
-
-#[cfg(test)]
-pub(crate) fn fixture_prefix() -> crate::shared::prefix::PrefixArgs {
-    use clap::Parser;
-    #[derive(Parser)]
-    struct Cli { #[command(flatten)] prefix: crate::shared::prefix::PrefixArgs }
-    Cli::try_parse_from(["fixture"]).unwrap().prefix
+    serve_context_for_definition(name, definition, sub, memory)
 }
 
 #[cfg(test)]
 pub(crate) fn assert_resolved_family_seam<T>(family: &str, later: &[&str],
     seam: impl FnOnce() -> Result<T>) -> Result<T> {
     let mut context = if family.starts_with("serve-") {
-        // Hidden qualification commands need not enter the public family or
-        // executor registries before their hardware gates pass.
         let mut command = crate::cli::Cli::command();
         let definition = command.find_subcommand_mut(family).context("hidden serve command missing")?;
         let _ = definition.try_get_matches_from_mut([family, "--snapshot", "/fixture", "--native-lib", "/native"])?;
@@ -416,7 +252,6 @@ pub(crate) fn assert_resolved_family_seam<T>(family: &str, later: &[&str],
     };
     reply_settings(&mut context, Default::default());
     let (result, facts) = cuteafd_bench::context::capture_resolved(seam);
-    // A refused admission has no effective serving configuration to report.
     let result = result?;
     facts.apply(&mut context);
     let missing = context.validate_resolved().err().unwrap_or_default()
@@ -427,19 +262,6 @@ pub(crate) fn assert_resolved_family_seam<T>(family: &str, later: &[&str],
     context.derived.retain(|name| !later.contains(name));
     assert_eq!(context.validate_resolved(), Ok(()), "{family}: missing CPU runtime facts");
     Ok(result)
-}
-
-#[cfg(test)]
-pub(crate) fn assert_resolved_seam<T>(family: &str, names: &[&str], seam: impl FnOnce() -> T) -> T {
-    let (result, facts) = cuteafd_bench::context::capture_resolved(seam);
-    let mut context = cuteafd_bench::context::ServerContext::default();
-    for name in names {
-        assert!(derived_argument(family, name), "{family}/{name} must be marked derived");
-        context.require_resolved(name);
-    }
-    facts.apply(&mut context);
-    assert_eq!(context.validate_resolved(), Ok(()), "{family}: {facts:?}");
-    result
 }
 
 #[cfg(test)]
@@ -529,8 +351,8 @@ mod tests {
         }
         assert!(checked.contains(&"minimax_m3") && checked.contains(&"mimo_v2") && checked.contains(&"kimi_k3"), "{checked:?}");
         // Families amend the captured context; replacing it drops every recorded option.
-        let families = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/families");
-        let mut stack = vec![families];
+        let mut stack: Vec<std::path::PathBuf> = crate::shared::source_paths::all_family_src_dirs()
+            .into_iter().map(|(_, dir)| dir).collect();
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -674,7 +496,7 @@ mod tests {
             "cuteafd", "serve-glm", "--snapshot", "/s", "--native-lib", "/l",
         ]).unwrap();
         let error = core_view("unregistered", matches.subcommand().unwrap().1, "auto").unwrap_err();
-        assert!(error.downcast_ref::<MissingPlacementExecutor>().is_some());
+        assert!(error.downcast_ref::<crate::shared::bench_seam::MissingPlacementExecutor>().is_some());
     }
 
     #[test]

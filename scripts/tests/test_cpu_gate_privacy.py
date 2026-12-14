@@ -1250,7 +1250,11 @@ def test_rust_tests_start_launchers_only_through_the_helpers():
     names = (ROOT / PROCESS_HELPERS).read_text().split('LIVE_ROOT_SETTINGS: [&str; 6] = [', 1)[1].split('];', 1)[0]
     assert tuple(name.strip().strip('"') for name in names.replace('\n', ' ').split(',')) == LIVE_ROOT_SETTINGS
     budget = (ROOT / 'rust/crates/cuteafd-daemon/tests/budget_cli.rs').read_text()
-    topology = (ROOT / 'rust/crates/cuteafd-daemon/src/shared/spark_topology.rs').read_text()
+    topology = (
+        (ROOT / 'rust/crates/cuteafd-daemon-shared/src/shared/spark_topology.rs').read_text()
+        + '\n'
+        + (ROOT / 'rust/crates/cuteafd-daemon/src/shared/spark_topology/tests.rs').read_text()
+    )
     testing = (ROOT / 'rust/crates/cuteafd-loader/src/plan/testing.rs').read_text()
     # Every process of these tests starts through test_process(); every one that imports the launch helper
     # also gets a private HOME and TMPDIR.

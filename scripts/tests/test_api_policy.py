@@ -157,10 +157,10 @@ if release_console_supported test-image "${{BINARY:-}}"; then printf supported; 
 
 
 def test_every_serve_path_uses_explicit_keyed_policy():
-    families = ROOT / "rust/crates/cuteafd-daemon/src/families"
-    paths = [families / family / "serve.rs" for family in
+    from daemon_sources import family_dir
+    paths = [family_dir(ROOT, family) / "serve.rs" for family in
              ("glm5", "glm5_flash", "mimo_v2", "qwen4", "deepseek_v4")]
-    paths.append(families / "deepseek_v41/v41_native_serve.rs")
+    paths.append(family_dir(ROOT, "deepseek_v41") / "v41_native_serve.rs")
     for path in paths:
         source = path.read_text()
         assert "args.api.load()?" in source, path

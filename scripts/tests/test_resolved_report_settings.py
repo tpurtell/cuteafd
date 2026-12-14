@@ -2,6 +2,8 @@
 from pathlib import Path
 import re
 
+from daemon_sources import all_family_dirs, daemon_rs_files, family_dir, shared_dir
+
 ROOT = Path(__file__).resolve().parents[2]
 DAEMON = ROOT / 'rust/crates/cuteafd-daemon/src'
 
@@ -45,10 +47,10 @@ def argument_fields(source):
 
 
 def registry():
-    source = (DAEMON / 'commands/bench.rs').read_text()
+    source = (shared_dir(ROOT) / 'bench_seam.rs').read_text()
     block = source.split('const DERIVED_ARGUMENTS:', 1)[1].split('\n];', 1)[0]
     rules = {}
-    for family, names in re.findall(r'family: (None|Some\("[^"]+"\)), names: &\[(.*?)\]', block, re.S):
+    for family, names in re.findall(r'family:\s*(None|Some\("[^"]+"\)),\s*names:\s*&\[(.*?)\]', block, re.S):
         rules[None if family == 'None' else family.split('"')[1]] = set(re.findall(r'"([^"]+)"', names))
     assert rules and None in rules
     return rules
@@ -73,10 +75,10 @@ def test_match_arm_guards_are_not_rewrites():
 def test_every_rewritten_serve_argument_is_marked_derived():
     rules = registry()
     common = {}
-    for path in (DAEMON / 'shared').rglob('*.rs'):
+    for path in shared_dir(ROOT).rglob('*.rs'):
         common.update(argument_fields(production(path.read_text())[0]))
     missing = []
-    for directory in sorted((DAEMON / 'families').iterdir()):
+    for directory in all_family_dirs(ROOT):
         if not directory.is_dir():
             continue
         sources = {path: production(path.read_text()) for path in directory.rglob('*.rs')}
@@ -117,7 +119,7 @@ fn later() { args.max_context = 512; }'''
 
 def test_registry_names_have_runtime_publication_and_family_seam_coverage():
     rules = registry()
-    sources = [production(path.read_text())[0] for path in DAEMON.rglob('*.rs')]
+    sources = [production(path.read_text())[0] for path in daemon_rs_files(ROOT)]
     sources.append((ROOT / 'rust/crates/cuteafd-bench/src/context.rs').read_text())
     # Publication records may be emitted centrally (KV, placement, prefix and prefill).
     published = set()
@@ -125,13 +127,13 @@ def test_registry_names_have_runtime_publication_and_family_seam_coverage():
         published.update(re.findall(r'(?:set_resolved|\.value)\(\s*"([^"]+)"', source))
         # Compact loops publish one (name, value) record per element.
         for loop in re.finditer(r'for \(name, value(?:, default)?\) in \[([\s\S]*?)\]\s*\{', source):
-            published.update(re.findall(r'\("([^"]+)"\s*,', loop[1]))
+            published.update(re.findall(r'\(\s*"([^"]+)"\s*,', loop[1]))
     # Native flag records are collected by native::resolved_settings before publication.
-    native = (DAEMON / 'families/glm5_flash/native.rs').read_text()
+    native = (family_dir(ROOT, 'glm5_flash') / 'native.rs').read_text()
     published.update(re.findall(r'\("([^"]+)"\s*,', native))
     missing = set.union(*rules.values()) - published
     assert not missing, f'derived settings without runtime publication: {sorted(missing)}'
-    for directory in (DAEMON / 'families').iterdir():
+    for directory in all_family_dirs(ROOT):
         if directory.is_dir() and (directory / 'serve.rs').exists() or directory.name == 'deepseek_v41':
             source = '\n'.join(path.read_text() for path in directory.rglob('*.rs'))
             assert 'assert_resolved_family_seam(' in source, f'{directory.name}: exercise a CPU startup seam'

@@ -12,7 +12,7 @@ import pytest
 from test_glmf_wide_decode_export import ROOT, _Compilers, exporter  # noqa: F401 (fixture)
 
 AOT = ROOT / "python" / "tools" / "aot"
-MUSE_RUST = ROOT / "rust" / "crates" / "cuteafd-daemon" / "src" / "families" / "muse_spark"
+MUSE_RUST = ROOT / "rust" / "crates" / "cuteafd-family-muse-spark" / "src" / "families" / "muse_spark"
 MUSE_MODULES = ("muse", "_muse_attention", "muse_tp", "rope", "pointwise")
 NORMS = ("embed_norm", "input_norm", "pre_ffn_norm", "pre_expert_norm", "post_attn_norm", "post_ffn_norm",
          "final_norm")

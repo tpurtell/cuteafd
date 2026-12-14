@@ -2,7 +2,7 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-FAMILY = ROOT/'rust/crates/cuteafd-daemon/src/families/inkling2'
+FAMILY = ROOT/'rust/crates/cuteafd-family-inkling2/src/families/inkling2'
 
 
 def test_native_golden_uses_shared_executor_and_native_expert_dispatch():
@@ -13,7 +13,7 @@ def test_native_golden_uses_shared_executor_and_native_expert_dispatch():
     layer = (FAMILY/'layers.rs').read_text()
     assert 'experts: &dyn Dispatcher' in layer
     assert 'DraftProjections::load_with_output' in layer
-    attention = layer.split("pub(crate) fn attention<'a>(")[1].split('/// Complete layer')[0]
+    attention = layer.split("pub fn attention<'a>(")[1].split('/// Complete layer')[0]
     assert 'cuda_stream_synchronize' not in attention and '.drain(' not in attention
     golden = (FAMILY/'golden.rs').read_text()
     assert 'super::prefill::layer(' in golden

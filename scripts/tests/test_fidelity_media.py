@@ -12,6 +12,7 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "python/reference"))
+from daemon_sources import family_dir, shared_dir
 from fidelity_media import publish_immutable, read_fixture, require_media_flag, validate_media, write_features
 
 
@@ -25,9 +26,9 @@ def load_script(name):
 
 @pytest.mark.parametrize("family", ["mimo_v2", "glm5_flash", "qwen4"])
 def test_scoring_launch_admission_precedes_media_work(family):
-    adapter = (ROOT / "rust/crates/cuteafd-daemon/src/families" / family / "serve.rs").read_text()
+    adapter = (family_dir(ROOT, family) / "serve.rs").read_text()
     if family == "qwen4":
-        source = (ROOT / "rust/crates/cuteafd-daemon/src/shared/qwen/scheduler.rs").read_text()
+        source = (shared_dir(ROOT) / "qwen/scheduler.rs").read_text()
         assert "super::media::prepare(" in adapter
         assert "super::media::probe_features(" in adapter
         operations = ("engine.prepare(", "engine.probe_features(")

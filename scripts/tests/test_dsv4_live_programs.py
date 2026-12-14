@@ -12,7 +12,7 @@ import pytest
 from test_glmf_wide_decode_export import ROOT, _Compilers, exporter  # noqa: F401 (fixture)
 
 AOT = ROOT / "python" / "tools" / "aot"
-RUNTIME = ROOT / "rust/crates/cuteafd-daemon/src/families/deepseek_v4/live_rows.rs"
+RUNTIME = ROOT / "rust/crates/cuteafd-family-deepseek-v4/src/families/deepseek_v4/live_rows.rs"
 V4 = types.SimpleNamespace(name="flash", heads=64, o_groups=8, moe_inter=2048, index_topk=512, hidden=4096)
 V4_HALF = types.SimpleNamespace(name="flash_tp2", heads=32, o_groups=4, moe_inter=1024, index_topk=512, hidden=4096)
 DSV4_MODULES = ("dsv4_compressor", "dsv4_ffn", "weights", "dsv4_indexer", "dsv4_producer", "dsv4_sparse_mla", "dsv4_wo")
@@ -87,7 +87,7 @@ def test_twins_cover_exactly_the_decode_segment_programs(dsv4):
 def test_runtime_lists_the_same_segment_programs(dsv4):
     """live_rows.rs `live_program_bases` names the stems this exporter twins."""
     source = RUNTIME.read_text()
-    bases = source.split("pub(crate) fn live_program_bases(", 1)[1].split("\n}\n", 1)[0]
+    bases = source.split("pub fn live_program_bases(", 1)[1].split("\n}\n", 1)[0]
     for stem in ("mhc_pre", "mhc_post", "router_scores", "expert_input_quant", "mhc_post_pre", "producer",
                  "index_producer", "wo", "shared_ffn", "index_topk_decode", "compressor_", "sparse_mla_decode_",
                  "scored_index_topk_decode", "dsa_candidate_merge", "lse_combine2"):

@@ -16,7 +16,7 @@ mod commands;
 mod families;
 mod shared;
 #[cfg(test)]
-mod test_support;
+pub(crate) use cuteafd_daemon_shared::test_support;
 use cli::{Cli, Commands};
 use commands::bench_rdma::run_bench_rdma;
 use commands::bench_rdma_ring::run_bench_rdma_ring;
@@ -673,6 +673,7 @@ fn main() -> Result<()> {
     tracing::info!("{malloc}");
     // Opt-in only (CUTEAFD_DIAG_STACK_ON_TIMEOUT=1): its handler is installed before any worker thread.
     shared::stack_dump::install();
+    shared::vision::worker::register_v41_vision_worker(families::deepseek_v41::v41_vision_encoder::start_worker);
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let result = shared::memory_report::finish(runtime.block_on(run()));
     shared::decode_graph::device::shutdown_traces();

@@ -55,7 +55,7 @@ def test_ledger_entries_require_plain_tags():
         signature = ffi.split(f"fn {function}(", 1)[1].split(")", 1)[0]
         assert re.search(r"\btag:\s*memory_ledger::Tag\b", signature)
     for relative in ("memory.rs", "memory/device.rs"):
-        source = (ROOT / "rust/crates/cuteafd-daemon/src/shared" / relative).read_text()
+        source = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared" / relative).read_text()
         assert not re.search(r"fn\s+(?:untagged|named)\s*\(", source)
 
 
@@ -64,7 +64,7 @@ def test_scope_strings_never_classify_owned_memory():
     assert "def category(scope" not in audit
     assert 'dev["by_kind"]' in audit
     for relative in (
-        "cuteafd-daemon/src/shared/memory/budget.rs",
+        "cuteafd-daemon-shared/src/shared/memory/budget.rs",
         "cuteafd-ffi/src/memory_ledger/fault.rs",
     ):
         source = (ROOT / "rust/crates" / relative).read_text()
@@ -72,21 +72,21 @@ def test_scope_strings_never_classify_owned_memory():
 
 
 def test_projection_scratch_keeps_the_callers_target_or_drafter_tag():
-    daemon = ROOT / "rust/crates/cuteafd-daemon/src"
-    source = (daemon / "shared/dense_trellis.rs").read_text()
-    allocate = source.split("fn allocate<'a>", 1)[1].split("pub(crate) fn", 1)[0]
+    from daemon_sources import family_dir, shared_dir
+    source = (shared_dir(ROOT) / "dense_trellis.rs").read_text()
+    allocate = source.split("fn allocate<'a>", 1)[1].split("pub fn", 1)[0]
     assert "tag:Tag" in allocate.replace(" ", "")
     assert "Tag::workspace(" not in allocate
-    head = source.split("impl<'a> CoreHead<'a>", 1)[1].split("pub(crate) fn launch", 1)[0]
+    head = source.split("impl<'a> CoreHead<'a>", 1)[1].split("pub fn launch", 1)[0]
     assert "tag: Tag" in head
     assert "layout.allocate(device, tag)" in head
-    for family, relative in (("glm", "glm5/engine.rs"), ("glmf", "glm5_flash/engine/core.rs")):
-        caller = (daemon / "families" / relative).read_text()
+    for family, crate_family, relative in (("glm", "glm5", "engine.rs"), ("glmf", "glm5_flash", "engine/core.rs")):
+        caller = (family_dir(ROOT, crate_family) / relative).read_text()
         assert f'Tag::workspace("{family}/target-head-projection")' in caller
         assert f'Tag::drafter_workspace("{family}/draft-head-projection")' in caller
-    draft = (daemon / "families/kimi_k3/draft.rs").read_text()
+    draft = (family_dir(ROOT, "kimi_k3") / "draft.rs").read_text()
     assert 'Tag::drafter_workspace("kimi/draft-head-projection")' in draft
-    mtp = (daemon / "families/step5/mtp.rs").read_text()
+    mtp = (family_dir(ROOT, "step5") / "mtp.rs").read_text()
     assert 'Tag::drafter_workspace("step5/mtp-projection")' in mtp
 
 

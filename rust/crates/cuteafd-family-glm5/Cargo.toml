@@ -1,0 +1,43 @@
+[package]
+name = "cuteafd-family-glm5"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bincode.workspace = true
+bytes.workspace = true
+clap.workspace = true
+cuteafd-api = { path = "../cuteafd-api" }
+cuteafd-bench = { path = "../cuteafd-bench" }
+cuteafd-usage = { path = "../cuteafd-usage" }
+cuteafd-core = { path = "../cuteafd-core" }
+cuteafd-daemon-shared = { path = "../cuteafd-daemon-shared" }
+cuteafd-ffi = { path = "../cuteafd-ffi" }
+cuteafd-hostcache = { path = "../cuteafd-hostcache" }
+cuteafd-engine = { path = "../cuteafd-engine" }
+cuteafd-loader = { path = "../cuteafd-loader" }
+cuteafd-transport = { path = "../cuteafd-transport" }
+io-uring.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url = "=2.5.8"
+
+[dev-dependencies]
+async-stream.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+cuteafd-bench = { path = "../cuteafd-bench", features = ["test-support"] }
+cuteafd-daemon-shared = { path = "../cuteafd-daemon-shared", features = ["test-support"] }
+cuteafd-loader = { path = "../cuteafd-loader", features = ["test-support"] }
+cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
+cuteafd-transport = { path = "../cuteafd-transport", features = ["test-support"] }
+tempfile.workspace = true
+tower.workspace = true

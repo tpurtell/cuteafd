@@ -1277,7 +1277,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
         # DFlash2 drafter's header-exact config (the same fixture the loader
         # test uses) at the revision the shipped config names.
         _snapshot(hf, "nvidia/Muse-Spark-Open-816B-A42B-DFlash2",
-                  json.loads((ROOT / "rust/crates/cuteafd-daemon/src/families/muse_spark/fixtures"
+                  json.loads((ROOT / "rust/crates/cuteafd-family-muse-spark/src/families/muse_spark/fixtures"
                               "/drafters/nvidia.json").read_text()),
                   "22e2669e4c60689f9bff0749a34d9d8e59ce7cd6")
     if model == "Qwen/Qwen4-35B-A3B-FP8" and not (hf / "hub/models--RadixArk--Qwen4-35B-A3B-Dflash2").exists():

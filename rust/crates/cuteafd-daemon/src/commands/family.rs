@@ -10,28 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// Family id, its serve command and its golden comparison (if any).
-pub(crate) const FAMILIES: &[(&str, &str, Option<&str>)] = &[
-    ("deepseek_v41", "serve-native", Some("v41-golden")),
-    ("deepseek_v4", "serve-dsv4", Some("dsv4-golden")),
-    ("glm5", "serve-glm", Some("glm-golden")),
-    ("glm5_flash", "serve-glmf", Some("glmf-golden")),
-    ("mimo_v2", "serve-mimo", Some("mimo-golden")),
-    ("qwen4", "serve-qwen4", Some("qwen4-golden")),
-    ("qwen4_moe", "serve-qwen4", Some("qwen4-golden")),
-    ("qwen3_5", "serve-qwen35", Some("qwen35-golden")),
-    ("kimi_k3", "serve-kimi", Some("kimi-golden")),
-    ("step5", "serve-step5", Some("step5-golden")),
-    ("muse_spark", "serve-muse", Some("muse-golden")),
-    ("minimax_m3", "serve-minimax", Some("minimax-golden")),
-    ("inkling2", "serve-inkling2", Some("inkling2-golden")),
-    ("inkling2_mini", "serve-inkling2-mini", Some("inkling2-mini-golden")),
-    ("hy4_flash", "serve-hy4f", Some("hy4f-golden")),
-    ("hy4", "serve-hy4", Some("hy4-golden")),
-    ("ernie55_flash", "serve-ernie55f", None),
-    ("ergo", "serve-ergo", Some("ergo-golden")),
-    ("ling3", "serve-ling3", Some("ling3-golden")),
-    ("lfm3", "serve-lfm3", Some("lfm3-golden")),
-];
+pub(crate) use crate::shared::bench_seam::FAMILIES;
 
 #[derive(Debug, clap::Args)]
 #[command(disable_help_flag = true)]

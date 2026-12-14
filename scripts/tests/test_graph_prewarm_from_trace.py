@@ -702,7 +702,7 @@ def test_odd_half_table_width_is_refused():
 @pytest.mark.parametrize("family", ["glm5", "mistral_large4"])
 def test_generator_prefix_matches_shared_engine_graph_site(family):
     import re
-    engine = SCRIPT.parents[2] / "rust/crates/cuteafd-daemon/src/families/glm5/engine.rs"
+    engine = SCRIPT.parents[2] / "rust/crates/cuteafd-family-glm5/src/families/glm5/engine.rs"
     sites = re.findall(r'name:\s*"([^"]+)"', engine.read_text())
     assert "glm5.decode_local" in sites
     assert all(site.startswith(MODULE.SITE_PREFIX[family]) for site in sites)
@@ -2078,14 +2078,14 @@ def test_launcher_passes_one_typed_decode_graphs_flag_to_plan_and_serve():
 
 def test_dense_qwen_engine_graph_lifetime_reconciliation_contract():
     root = SCRIPT.parents[2]
-    engine = (root / "rust/crates/cuteafd-daemon/src/families/qwen3_5/engine.rs").read_text()
-    graph = (root / "rust/crates/cuteafd-daemon/src/families/qwen3_5/graphs.rs").read_text()
-    scheduler = (root / "rust/crates/cuteafd-daemon/src/shared/qwen/scheduler.rs").read_text()
+    engine = (root / "rust/crates/cuteafd-family-qwen3-5/src/families/qwen3_5/engine.rs").read_text()
+    graph = (root / "rust/crates/cuteafd-family-qwen3-5/src/families/qwen3_5/graphs.rs").read_text()
+    scheduler = (root / "rust/crates/cuteafd-daemon-shared/src/shared/qwen/scheduler.rs").read_text()
     assert engine.index("stream: Stream") < engine.index("graphs: graphs::Graphs") < engine.index("weights: DenseWeights")
     assert '"memory_reconciliation_provenance"' in engine
     assert '"devices": std::iter::once(device.id).chain(peer_programs.map(|(device, _)| device.id))' in engine
     assert 'fatal_drain(self.drain(), "dense Qwen execution owners")' in engine
-    dual = (root / "rust/crates/cuteafd-daemon/src/families/qwen3_5/dual.rs").read_text()
+    dual = (root / "rust/crates/cuteafd-family-qwen3-5/src/families/qwen3_5/dual.rs").read_text()
     assert dual.index("pub stream: Stream") < dual.index("pub graphs: graphs::Graphs")
     assert 'self.owner_stream(rank)' in graph and 'peer.graphs' in graph
     assert "cycles.begin_persistent(" in graph
@@ -2102,13 +2102,13 @@ def test_dense_qwen_engine_graph_lifetime_reconciliation_contract():
     assert graph.index("let (_, warm_digest) = score(true)?") < graph.index("let before = replay_hits()")
     assert graph.index("let before = replay_hits()") < graph.index("let (on, on_digest) = score(true)?")
     assert "after > before" in graph
-    golden = (root / "rust/crates/cuteafd-daemon/src/families/qwen3_5/mod.rs").read_text()
+    golden = (root / "rust/crates/cuteafd-family-qwen3-5/src/families/qwen3_5/mod.rs").read_text()
     assert "published_reference(golden, cfg.hidden, cfg.vocab)?" in golden
     assert 'let consumer = crate::shared::probe::CallbackRows::new(' in golden
     assert 'reference.row(if reference_rows == tokens.len() { position } else { index })?' in golden
     assert 'saved.write_all(&value.to_le_bytes())?' in golden
     assert "external top-1024 quality is qualified separately" in golden
-    verify = (root / "rust/crates/cuteafd-daemon/src/families/qwen3_5/verify.rs").read_text()
+    verify = (root / "rust/crates/cuteafd-family-qwen3-5/src/families/qwen3_5/verify.rs").read_text()
     assert "if self.graphs.enabled && plan.stride > 0" in verify
     admission = (root / "rust/crates/cuteafd-loader/src/placement/families/qwen3_5/admission.rs").read_text()
     assert 'id: "rtx0".into()' in admission
@@ -2139,7 +2139,7 @@ def test_dense_qwen_trimmed_trace_reproduces_checked_in_bytes():
 
 
 def test_dense_qwen_diagnostic_verify_bypasses_capture_and_replay():
-    root = SCRIPT.parents[2] / "rust/crates/cuteafd-daemon/src/families/qwen3_5"
+    root = SCRIPT.parents[2] / "rust/crates/cuteafd-family-qwen3-5/src/families/qwen3_5"
     graph = (root / "graphs.rs").read_text()
     serve = (root / "serve.rs").read_text()
     golden = (root / "mod.rs").read_text()
@@ -2259,9 +2259,10 @@ def test_capture_ticket_native_failures_always_report_backoff():
     """New V4.1 capture sites must not silently cancel OOM ghosts by Drop."""
     import re
 
-    families = SCRIPT.parents[2] / "rust/crates/cuteafd-daemon/src/families"
+    from daemon_sources import family_dir
+    repo = SCRIPT.parents[2]
     checked = 0
-    for path in (families / "deepseek_v41").rglob("*.rs"):
+    for path in family_dir(repo, "deepseek_v41").rglob("*.rs"):
         # Test modules may precede production impls (notably the router).
         source = re.sub(r"^#\[cfg\(test\)\]\s*mod \w+\s*\{.*?^\}", "",
                         path.read_text(), flags=re.MULTILINE | re.DOTALL)
@@ -2289,7 +2290,7 @@ def test_capture_ticket_native_failures_always_report_backoff():
         ("glm5", "engine.rs", "cache_ticket_failed"),
         ("glm5_flash", "engine.rs", "cache_ticket_failed"),
     ]:
-        source = (families / family / file).read_text()
+        source = (family_dir(repo, family) / file).read_text()
         warnings = [warning for warning in re.finditer(r'tracing::warn!\([^\n]*\);', source)
                     if "unavailable" in warning.group()
                     and ("eager" in warning.group() or "fallback" in warning.group())]

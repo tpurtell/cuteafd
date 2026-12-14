@@ -192,7 +192,7 @@ def test_strict_ready_rejects_invalid_tolerance(tmp_path, tolerance):
 
 
 def test_pool_following_v4_page_tables_are_views_of_the_planned_kv_arena(tmp_path):
-    engine = (Path(__file__).parents[2] / "rust/crates/cuteafd-daemon/src/families/deepseek_v4/engine.rs").read_text()
+    engine = (Path(__file__).parents[2] / "rust/crates/cuteafd-family-deepseek-v4/src/families/deepseek_v4/engine.rs").read_text()
     def enclosed(source, opening, closing):
         start = source.index(opening)
         depth = 0
@@ -229,8 +229,8 @@ def test_pool_following_v4_page_tables_are_views_of_the_planned_kv_arena(tmp_pat
 
 
 def test_v4_admits_tables_and_frozen_prefix_quota_before_first_reservation():
-    root = Path(__file__).parents[2] / "rust/crates/cuteafd-daemon/src/families/deepseek_v4"
-    startup = (root / "mod.rs").read_text().split("pub(crate) fn with_engine", 1)[1]
+    root = Path(__file__).parents[2] / "rust/crates/cuteafd-family-deepseek-v4/src/families/deepseek_v4"
+    startup = (root / "mod.rs").read_text().split("pub fn with_engine", 1)[1]
     # One contract admission prices every device and host owner (pinned tables,
     # the frozen prefix quota, logits, link storage) before the first upload.
     admit = startup.index("admission::admit(&facts)")
@@ -249,7 +249,7 @@ def test_v4_admits_tables_and_frozen_prefix_quota_before_first_reservation():
     admission = (root / "admission.rs").read_text()
     assert "admit_host_memory(" not in admission
     assert "PinnedTables" not in admission
-    host_config = admission.split("pub(crate) fn host_config(", 1)[1].split("\npub(crate) fn ", 1)[0]
+    host_config = admission.split("pub fn host_config(", 1)[1].split("\npub fn ", 1)[0]
     assert host_config.count("resolve_host_config(") == 1
     assert "HostBudget::Bytes(admitted.quota_bytes)" in host_config
     serve = (root / "serve.rs").read_text()
@@ -262,7 +262,7 @@ def test_v4_admits_tables_and_frozen_prefix_quota_before_first_reservation():
 
 
 def test_glmf_kda_only_pool_backing_has_a_prefix_kind():
-    source = (Path(__file__).parents[2] / "rust/crates/cuteafd-daemon/src/families/glm5_flash/engine.rs").read_text()
+    source = (Path(__file__).parents[2] / "rust/crates/cuteafd-family-glm5-flash/src/families/glm5_flash/engine.rs").read_text()
     allocation = source.split("let pool_mark_backing = if pool_mark_unit_bytes > 0 {", 1)[1].split("} else { None };", 1)[0]
     assert 'Tag::prefix("glmf/prefix-pool-marks")' in allocation
     assert 'pool_pages.checked_mul(pool_mark_unit_bytes)' in allocation
@@ -270,10 +270,10 @@ def test_glmf_kda_only_pool_backing_has_a_prefix_kind():
 
 
 def test_tp2_expert_loaders_scope_both_parent_and_parallel_rank_allocations():
-    root = Path(__file__).parents[2] / "rust/crates/cuteafd-daemon/src/shared/experts/rtx"
+    root = Path(__file__).parents[2] / "rust/crates/cuteafd-daemon-shared/src/shared/experts/rtx"
     for name in ["native.rs", "exl3.rs"]:
         source = (root / name).read_text()
-        parent = source.split("pub(crate) fn load_pair_weights(", 1)[1]
+        parent = source.split("pub fn load_pair_weights(", 1)[1]
         assert '"experts/TP2 expert layer halves {layers:?}"' in parent
         assert "layers.start, layers.end" not in parent
         assert 'scope_owned(&label)' in parent.split("synchronized_load::load_pair", 1)[0]
@@ -283,9 +283,9 @@ def test_tp2_expert_loaders_scope_both_parent_and_parallel_rank_allocations():
 
 
 def test_fp8_tp2_pair_scopes_its_bf16_output_with_the_expert_arena():
-    root = Path(__file__).parents[2] / "rust/crates/cuteafd-daemon/src/shared/experts/rtx"
+    root = Path(__file__).parents[2] / "rust/crates/cuteafd-daemon-shared/src/shared/experts/rtx"
     source = (root / "fp8moe.rs").read_text()
-    pair = source.split("pub(crate) fn load_pair(", 1)[1].split("fn log_pair_load", 1)[0]
+    pair = source.split("pub fn load_pair(", 1)[1].split("fn log_pair_load", 1)[0]
     scope = 'scope("experts/TP2 FP8 expert layer halves")'
     assert scope in pair.split("Fp8Experts::load_pair", 1)[0]
     assert pair.index(scope) < pair.index("Allocation::new(devices[rank], plans[rank].output_bytes,")
@@ -314,25 +314,28 @@ def test_typed_reports_use_kinds_not_scope_names():
 
 
 def test_kimi_reconciliation_uses_shared_ready_first_request_and_stats_paths():
-    root = Path(__file__).parents[2] / "rust/crates/cuteafd-daemon/src"
-    startup = (root / "families/kimi_k3/startup.rs").read_text()
+    from daemon_sources import family_dir, shared_dir
+    repo = Path(__file__).parents[2]
+    kimi = family_dir(repo, "kimi_k3")
+    shared = shared_dir(repo)
+    startup = (kimi / "startup.rs").read_text()
     assert '"memory_reconciliation_provenance"' in startup
     for field in ["source_commit", "native_sha256", "programs_sha256", "devices"]:
         assert f'"{field}"' in startup
     assert '"devices": inventory.gpus' in startup
     assert "hash(options.manifest)?" in startup
     for name in ["serve.rs", "golden.rs"]:
-        assert "manifest: &args.manifest" in (root / "families/kimi_k3" / name).read_text()
-    assert 'memory_report::log("ready")' in (root / "families/kimi_k3/serve.rs").read_text()
-    assert 'if stage == "ready" { reconcile::capture(&stage); }' in (root / "shared/memory_report.rs").read_text()
-    scheduler = (root / "shared/qwen/scheduler.rs").read_text()
+        assert "manifest: &args.manifest" in (kimi / name).read_text()
+    assert 'memory_report::log("ready")' in (kimi / "serve.rs").read_text()
+    assert 'if stage == "ready" { reconcile::capture(&stage); }' in (shared / "memory_report.rs").read_text()
+    scheduler = (shared / "qwen/scheduler.rs").read_text()
     hook = '''    if requests > 0 {
         static FIRST: std::sync::Once = std::sync::Once::new();
         crate::shared::probe::first_request(&FIRST, requests, || crate::shared::memory_report::reconcile::capture("first_request"));
     }'''
     assert hook in scheduler
     assert scheduler.count('reconcile::capture("first_request")') == 1
-    assert 'memory_reconciliation' in (root / "shared/probe.rs").read_text()
+    assert 'memory_reconciliation' in (shared / "probe.rs").read_text()
 
 
 def test_kind_category_mirrors_every_memory_kind():
@@ -342,8 +345,8 @@ def test_kind_category_mirrors_every_memory_kind():
 
 
 def test_kimi_startup_capture_window_excludes_eager_first_touch():
-    root = Path(__file__).parents[2] / "rust/crates/cuteafd-daemon/src/families/kimi_k3"
-    engine = (root / "engine.rs").read_text().split("pub(crate) fn warm_graphs(", 1)[1]
+    root = Path(__file__).parents[2] / "rust/crates/cuteafd-family-kimi-k3/src/families/kimi_k3"
+    engine = (root / "engine.rs").read_text().split("pub fn warm_graphs(", 1)[1]
     assert engine.index("restore_startup_kda()?") < engine.index("let before_capture =")
     assert engine.index("let before_capture =") < engine.index("observe_device(")
     assert engine.index("let mut controllers =") < engine.index("device_cache(")

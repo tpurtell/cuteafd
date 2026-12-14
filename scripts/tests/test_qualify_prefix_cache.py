@@ -159,30 +159,31 @@ def test_a_prefill_cancel_hangs_up_while_the_server_is_silent():
 
 
 def test_every_pooled_draft_family_overrides_live_binding_quarantine():
+    from daemon_sources import all_family_dirs, daemon_src_roots
     root = Path(__file__).resolve().parents[2]
-    families = root / "rust/crates/cuteafd-daemon/src/families"
     pooled = set()
     # A pooled drafter's family layout names nonzero full-context draft pages.
     pooled_layout = re.compile(r"draft_page_bytes(?::(?!\s*0\s*[,}])|\s*=\s*(?!0\s*;))")
-    for source in families.rglob("*.rs"):
-        text = source.read_text()
-        if "PrefixFamily" not in text:
-            continue
-        # Ignore test-only fixtures: inspect the production adapter before its first test module.
-        text = re.split(r"(?m)^#\[cfg\(test\)\]\nmod ", text, maxsplit=1)[0]
-        if not pooled_layout.search(text):
-            continue
-        pooled.add(source.relative_to(families).as_posix())
-        assert "fn quarantine_draft_pages(&self" in text, source
+    for fam_dir in all_family_dirs(root):
+        for source in fam_dir.rglob("*.rs"):
+            text = source.read_text()
+            if "PrefixFamily" not in text:
+                continue
+            # Ignore test-only fixtures: inspect the production adapter before its first test module.
+            text = re.split(r"(?m)^#\[cfg\(test\)\]\nmod ", text, maxsplit=1)[0]
+            if not pooled_layout.search(text):
+                continue
+            pooled.add(f"{fam_dir.name}/{source.relative_to(fam_dir).as_posix()}")
+            assert "fn quarantine_draft_pages(&self" in text, source
     assert pooled == {"glm5/prefix.rs", "kimi_k3/prefix.rs", "qwen3_5/prefix.rs", "inkling2/cache.rs", "inkling2_mini/cache.rs",
                       "ergo/prefix.rs", "ling3/prefix.rs"}
     # Fixed draft rings/arrays are not DraftPagePool owners. A new owner must extend this audit.
     owners = set()
-    daemon = root / "rust/crates/cuteafd-daemon/src"
-    for source in daemon.rglob("*.rs"):
-        text = source.read_text()
-        if re.search(r"(?m)^\s+(?:pub(?:\([^)]*\))?\s+)?pool:\s*(?:cuteafd_engine::prefix::)?DraftPagePool,", text):
-            owners.add(source.relative_to(daemon).as_posix())
+    for src_root in daemon_src_roots(root):
+        for source in src_root.rglob("*.rs"):
+            text = source.read_text()
+            if re.search(r"(?m)^\s+(?:pub(?:\([^)]*\))?\s+)?pool:\s*(?:cuteafd_engine::prefix::)?DraftPagePool,", text):
+                owners.add(source.relative_to(src_root).as_posix())
     assert owners == {"shared/speculation/dflash.rs", "shared/speculation/block_dspark.rs",
                       "shared/speculation/recurrent_cache.rs", "shared/speculation/nextn.rs",
                       "families/qwen3_5/mtp.rs"}

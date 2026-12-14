@@ -38,8 +38,8 @@ const ENTRY_POINTS: [(&str, &str, &str, usize); 16] = [
     ("cuteafd-core/src/coordinator_programs/launch.rs", "launch_manifest", "select_sparse_mla_manifest", 1),
     ("cuteafd-core/src/coordinator_programs/mla_record.rs", "", "select_mla_record_manifest", 1),
     ("cuteafd-daemon/src/commands/plan.rs", "check_record_programs", "from_manifest_bytes", 1),
-    ("cuteafd-daemon/src/families/glm5/mod.rs", "select_launch", "from_manifest_bytes", 1),
-    ("cuteafd-daemon/src/families/glm5_flash/mod.rs", "select_launch", "from_manifest_bytes", 1),
+    ("cuteafd-family-glm5/src/families/glm5/mod.rs", "select_launch", "from_manifest_bytes", 1),
+    ("cuteafd-family-glm5-flash/src/families/glm5_flash/mod.rs", "select_launch", "from_manifest_bytes", 1),
     ("cuteafd-ffi/src/shared/programs.rs", "for_launch", "with_mla_record", 1),
     ("cuteafd-ffi/src/shared/programs.rs", "for_launch", "with_sparse_mla_precision", 1),
     ("cuteafd-loader/src/plan/layout/glm5.rs", "select_launch", "from_planner_manifest", 1),
@@ -52,8 +52,8 @@ const METHODS: [(&str, &str, &str, usize); 2] = [
 ];
 /// Precision calls that have not moved to the entry points. When one moves, remove it here in the same commit.
 const PRECISION_CALLS: [(&str, &str, &str, usize); 4] = [
-    ("cuteafd-daemon/src/families/deepseek_v4/mod.rs", "load", "select_sparse_mla_manifest", 1),
-    ("cuteafd-daemon/src/families/deepseek_v4/mod.rs", "with_engine", "with_sparse_mla_precision", 1),
+    ("cuteafd-family-deepseek-v4/src/families/deepseek_v4/mod.rs", "load", "select_sparse_mla_manifest", 1),
+    ("cuteafd-family-deepseek-v4/src/families/deepseek_v4/mod.rs", "with_engine", "with_sparse_mla_precision", 1),
     ("cuteafd-loader/src/plan/layout.rs", "select_card_plans", "select_sparse_mla_manifest", 1),
     ("cuteafd-loader/src/plan/layout/glm5.rs", "native_layout_with_metadata", "select_sparse_mla_manifest", 1),
 ];

@@ -13,7 +13,7 @@ def _harness():
 
 def test_native_mimo_target_and_draft_heads_construct_no_generic_blas():
     root = Path(__file__).resolve().parents[2]
-    family = root / "rust/crates/cuteafd-daemon/src/families/mimo_v2"
+    family = root / "rust/crates/cuteafd-family-mimo-v2/src/families/mimo_v2"
     engine = (family / "engine.rs").read_text()
     slots = engine.split("let slot_heads = Rc::new(if ", 1)[1].split("let workspace = Workspace", 1)[0]
     guard, construct = slots.split("self.library.vocabulary_head_rows", 1)

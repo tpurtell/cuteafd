@@ -203,7 +203,7 @@ def test_checkpoint_window_reaches_every_block_attention_entrypoint():
         implementation = source.split(f"static int32_t {reader}(", 1)[1].split("\n}", 1)[0]
         args = implementation.split("return cuteafd::draft_attention::launch(", 1)[1]
         assert "max_keys, window, causal != 0" in " ".join(args.split())
-    runtime = (ROOT / "rust/crates/cuteafd-daemon/src/shared/speculation/block_dspark.rs").read_text()
+    runtime = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/speculation/block_dspark.rs").read_text()
     calls = runtime.split(".block_dspark_attention(")[1:] + runtime.split(".block_dspark_attention_paged(")[1:]
     assert len(calls) == 3  # TP2 partial, paged full, window ring
     for call in calls:
