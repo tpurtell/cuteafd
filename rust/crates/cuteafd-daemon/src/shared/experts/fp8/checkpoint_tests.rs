@@ -152,7 +152,7 @@ fn native_fp8_two_stream_slots_are_byte_exact_against_serial() -> Result<()> {
         slice: cuteafd_core::SparkSlice { unit_map: None, layer: 0, first: 0,
             width: info.slice as u32, stored_width: info.slice as u32,
             tiers: vec![], projection_counts: vec![] }, regions }],
-        module, bf16_module: None, tp: info.tp, rank: 0, weight_read_bytes: 1 });
+        module, bf16_module: None, tp: info.tp, rank: 0, weight_read_bytes: 1, explicit_capacity: None });
     let slots = [Fp8Experts::from_shared(&library, resident.clone(), capacity)?,
         Fp8Experts::from_shared(&library, resident.clone(), capacity)?];
     ensure!(slots[0].scratch.buffer.ptr != slots[1].scratch.buffer.ptr, "slots alias scratch");
@@ -389,7 +389,7 @@ fn nvfp4_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     let weights = Rc::new(Fp8Weights { layers: vec![Fp8Layer { layer: 3,
         slice: cuteafd_core::SparkSlice { unit_map: None, layer: 3, first: 0, width: info.slice as u32,
             stored_width: info.slice as u32, tiers: vec![], projection_counts: vec![] }, regions }],
-        module, bf16_module: None, tp: info.tp, rank: 0, weight_read_bytes: 1 });
+        module, bf16_module: None, tp: info.tp, rank: 0, weight_read_bytes: 1, explicit_capacity: None });
     // The serving unit (2752 rows), three buffered; one merged launch holds two units.
     let unit = 2752usize;
     let capacity = info.capacity_for(unit).context("package lacks a covering capacity")?;

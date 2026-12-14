@@ -74,10 +74,12 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     let attention = report.requested_attention;
     ensure!(attention.is_none_or(|a| a != AttentionPlacement::Context),
         "Ling-3.2-flash has no context-split MLA executor (two RTX split KDA heads and alternate whole MLA owners)");
-    // Two RTX always run KDA head-split with whole MLA layers alternating owners;
-    // an explicit Heads request would ask for an MLA split no executor provides.
+    // One RTX keeps whole-owned layers (`Heads`); two RTX always run KDA head-split with
+    // alternating whole MLA layers (`Layers`). Reject explicit mismatches instead of silently rewriting.
     ensure!(gpus == 1 || attention != Some(AttentionPlacement::Heads),
         "Ling-3.2-flash on two RTX places MLA in alternating whole layers; ATTENTION_PLACEMENT=heads is not an executor (leave it automatic or use layers)");
+    ensure!(gpus == 2 || attention != Some(AttentionPlacement::Layers),
+        "Ling-3.2-flash on one RTX keeps whole-owned layers; ATTENTION_PLACEMENT=layers requires two RTX coordinator GPUs (leave it automatic or use heads)");
     report.attention_placement = if gpus == 1 { AttentionPlacement::Heads } else { AttentionPlacement::Layers };
     if opts.inventory {
         return Ok(empty(vec!["Ling-3.2-flash inventory: run --layout for the joint owner solve".into()]));
@@ -187,17 +189,21 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     // A WIP launch runs the layouts `serve-ling3` binds owners for (its startup check refuses the rest).
     let package = report.experts.as_ref().map(|experts| experts.package.as_str());
     let supported_package = matches!(package, Some(super::PACKAGE_EXL3 | super::PACKAGE_FP8));
-    let max_decode_rows = if sparks == 0 {
-        cache::WIDE_DECODE_ROWS
+    // Coordinator decode programs are exported only at DECODE_ROWS 64 and 128 (`options::resolve`),
+    // distinct from the Spark class-bank export ceiling (`m80` EXL3 / `m64` FP8).
+    let sparks_serve = sparks > 0 && onboarded < inv.routed.len();
+    let coordinator_decode_shape_ok = matches!(decode_rows, cache::DECODE_ROWS | cache::WIDE_DECODE_ROWS);
+    let spark_decode_rows_ok = if !sparks_serve {
+        true
     } else if package == Some(super::PACKAGE_FP8) {
-        cuteafd_core::expert_geometry::LingFixed64::FP8_CAPACITY as u64
+        decode_rows <= cuteafd_core::expert_geometry::LingFixed64::FP8_CAPACITY as u64
     } else {
-        cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY as u64
+        decode_rows <= cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY as u64
     };
-    let routed_partition_ok = (sparks == 0 && onboarded == inv.routed.len())
-        || (sparks > 0 && onboarded < inv.routed.len());
+    let replies_ok = !sparks_serve || !settings.replies.can_compress();
+    let routed_partition_ok = (sparks == 0 && onboarded == inv.routed.len()) || sparks_serve;
     let served = matches!(gpus, 1 | 2) && routed_partition_ok && !settings.mtp && !settings.vision
-        && decode_rows <= max_decode_rows && !settings.replies.can_compress() && !settings.record.is_bms()
+        && coordinator_decode_shape_ok && spark_decode_rows_ok && replies_ok && !settings.record.is_bms()
         && supported_package;
     report.native_serving_admitted = report.sizing_admitted && served;
     let notes = vec![

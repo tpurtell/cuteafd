@@ -3,8 +3,8 @@ use crate::{CuteafdDeviceBuffer, NativeLibrary};
 use anyhow::{ensure, Context, Result};
 use std::ffi::c_void;
 
-type AddFn = unsafe extern "C" fn(*const u16, *const u16, *mut u16, usize, *mut c_void) -> i32;
-type AddLiveFn = unsafe extern "C" fn(*const u16, *const u16, *mut u16, u32, u32, *const u32, *mut c_void) -> i32;
+pub type AddFn = unsafe extern "C" fn(*const u16, *const u16, *mut u16, usize, *mut c_void) -> i32;
+pub type AddLiveFn = unsafe extern "C" fn(*const u16, *const u16, *mut u16, u32, u32, *const u32, *mut c_void) -> i32;
 pub struct Bf16Add<'a> { _library: &'a NativeLibrary, launch: AddFn, launch_live: Option<AddLiveFn> }
 impl NativeLibrary {
     pub fn bf16_add(&self) -> Result<Bf16Add<'_>> {
@@ -14,6 +14,18 @@ impl NativeLibrary {
     }
 }
 impl Bf16Add<'_> {
+    /// Unit-test hook to attach an instrumented live add spy without exporting
+    /// `cuteafd_add_tp2_shared_live_async` from the CPU lifetime fixture DSO.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_live_for_test(&mut self, launch_live: AddLiveFn) {
+        self.launch_live = Some(launch_live);
+    }
+
+    /// Unit-test hook to attach an instrumented exact-row BF16 add spy on CPU.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_launch_for_test(&mut self, launch: AddFn) {
+        self.launch = launch;
+    }
     /// # Safety
     /// Buffers must be live on the current stream device, with producers ordered
     /// before this operation. No conflicting aliases may access them until done.

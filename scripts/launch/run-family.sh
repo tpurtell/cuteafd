@@ -2906,6 +2906,8 @@ if [[ "$family" == lfm3 ]]; then
   [[ -z "$decode_lanes" || "$decode_lanes" == 1 ]] || release_die "LFM3 supports one decode lane"
 fi
 if [[ "$family" == ling3 ]]; then
+  [[ "$attention_placement" != layers || "$head_split" == 1 ]] ||
+    release_die "Ling ATTENTION_PLACEMENT=layers requires two RTX coordinator GPUs (use auto or heads on one RTX)"
   [[ -z "$decode_lanes" || "$decode_lanes" == 1 ]] || release_die "Ling supports one decode lane"
 fi
 if [[ "$family" == ergo ]]; then

@@ -597,8 +597,8 @@ fn step_workspace_budgets_the_widest_shared_or_dense_ffn() {
     }
 }
 
-/// R1 #4: two RTX always alternate whole MLA layers; an explicit Heads request
-/// is refused, while the automatic and Layers requests plan Layers.
+/// R1 #4 & #768 R1 #3: two RTX always alternate whole MLA layers (explicit Heads refused),
+/// while one RTX keeps whole-owned layers (explicit Layers refused rather than rewritten to Heads).
 #[test]
 fn explicit_heads_attention_on_two_rtx_is_refused() {
     let dir = tiny_snapshot(false);
@@ -614,10 +614,103 @@ fn explicit_heads_attention_on_two_rtx_is_refused() {
         assert!(report.fits, "{requested:?}: {:?}", report.hints);
         assert_eq!(report.attention_placement, crate::placement::AttentionPlacement::Layers);
     }
-    // One RTX keeps Heads.
+    // One RTX accepts automatic and explicit Heads, and fails closed on explicit Layers.
     let mut options = cluster(1, 2);
-    options.attention_placement = Some(crate::placement::AttentionPlacement::Heads);
-    assert!(input.plan(&options).unwrap().fits);
+    for requested in [None, Some(crate::placement::AttentionPlacement::Heads)] {
+        options.attention_placement = requested;
+        let report = input.plan(&options).unwrap();
+        assert!(report.fits, "{requested:?}: {:?}", report.hints);
+        assert_eq!(report.attention_placement, crate::placement::AttentionPlacement::Heads);
+    }
+    options.attention_placement = Some(crate::placement::AttentionPlacement::Layers);
+    let refused = input.plan(&options).unwrap();
+    assert!(!refused.fits && refused.hints.iter().any(|h| h.what.contains("layers") && h.what.contains("two")),
+        "{:?}", refused.hints);
+}
+
+/// #768 R1 #4: native serving admission distinguishes coordinator exported decode shapes (64/128)
+/// from Spark export ceilings (m80 EXL3 / m64 FP8) and applies compressed-reply restrictions only
+/// when Sparks actually serve.
+#[test]
+fn native_serving_admission_checks_coordinator_shapes_and_spark_only_replies() {
+    use cuteafd_core::spark_reply::{SparkReplyFormat, SparkReplyFormats};
+    let exl3_dir = tempfile::tempdir().unwrap();
+    let mut exl3_cfg = tiny_config();
+    exl3_cfg["quantization_config"] = json!({"quant_method": "exl3", "format": "exl3", "bits": 4, "codebook": "mul1",
+        "native_quantization_config": {"quant_method": "fp8", "activation_scheme": "dynamic",
+            "weight_block_size": [128, 128], "modules_to_not_convert": []}});
+    testing::write_snapshot(exl3_dir.path(), &exl3_cfg, &tiny_tensors(false, true), None);
+    let fp8_dir = tiny_snapshot(false);
+
+    let compressed_prefill = SparkReplyFormats { prefill: Some(SparkReplyFormat::Fp8), decode: None };
+    let compressed_decode = SparkReplyFormats { prefill: None, decode: Some(SparkReplyFormat::Nvfp4) };
+
+    for (label, path) in [("fp8", fp8_dir.path()), ("exl3", exl3_dir.path())] {
+        let input = PlanInput::open(path).unwrap();
+        let plan_report = |gpus: usize, sparks: usize, decode_rows: u32, concurrency: u64, replies: SparkReplyFormats| {
+            let mut options = cluster(gpus, sparks);
+            options.vision = crate::plan::MediaMode::Off;
+            options.decode_rows = Some(decode_rows);
+            let layout = options.layout.as_mut().unwrap();
+            layout.native_mtp_layers = 0;
+            layout.concurrency = concurrency;
+            layout.decode_rows = decode_rows;
+            layout.spark_reply_formats = replies;
+            layout.onboard = Some(if sparks == 0 {
+                crate::placement::OnboardSetting::All
+            } else {
+                crate::placement::OnboardSetting::Layers(0)
+            });
+            input.plan(&options).unwrap()
+        };
+
+        for gpus in [1usize, 2] {
+            // All-local (0 Sparks): compressed replies do not reject admission; 64 and 128 are exported,
+            // while non-exported shapes < 64 (32, 48) size but stay sizing-only and 65..127 (72, 80, 96) fail check_record.
+            for replies in [SparkReplyFormats::default(), compressed_prefill, compressed_decode] {
+                for (rows, conc) in [(64u32, 16u64), (128, 32)] {
+                    let report = plan_report(gpus, 0, rows, conc, replies);
+                    assert!(report.sizing_admitted && report.wip_launchable(),
+                        "{label} {gpus}xRTX local m{rows} {replies:?}: {:?}", report.hints);
+                }
+            }
+            for sub_export in [32u32, 48] {
+                let report = plan_report(gpus, 0, sub_export, 16, SparkReplyFormats::default());
+                assert!(report.sizing_admitted && !report.wip_launchable(),
+                    "{label} {gpus}xRTX local m{sub_export} is not an exported coordinator decode shape");
+            }
+            for mid_unexported in [72u32, 80, 96] {
+                let report = plan_report(gpus, 0, mid_unexported, 32, SparkReplyFormats::default());
+                assert!(!report.sizing_admitted && !report.wip_launchable(),
+                    "{label} {gpus}xRTX local m{mid_unexported} must be refused");
+            }
+
+            // Spark-served: compressed replies are rejected, only coordinator-exported 64 fits both
+            // coordinator and Spark contracts, non-exported shapes (<64 and 65..=80) are rejected,
+            // and wide 128 sizes but exceeds Spark export ceilings (m80 EXL3 / m64 FP8).
+            let spark64 = plan_report(gpus, 2, 64, 16, SparkReplyFormats::default());
+            assert!(spark64.sizing_admitted && spark64.wip_launchable(),
+                "{label} {gpus}xRTX spark m64: {:?}", spark64.hints);
+            for replies in [compressed_prefill, compressed_decode] {
+                let report = plan_report(gpus, 2, 64, 16, replies);
+                assert!(report.sizing_admitted && !report.wip_launchable(),
+                    "{label} {gpus}xRTX spark compressed {replies:?}: {:?}", report.hints);
+            }
+            for sub_export in [32u32, 48] {
+                let report = plan_report(gpus, 2, sub_export, 16, SparkReplyFormats::default());
+                assert!(report.sizing_admitted && !report.wip_launchable(),
+                    "{label} {gpus}xRTX spark m{sub_export} must not be native-serving-admitted");
+            }
+            for mid_unexported in [72u32, 80] {
+                let report = plan_report(gpus, 2, mid_unexported, 32, SparkReplyFormats::default());
+                assert!(!report.sizing_admitted && !report.wip_launchable(),
+                    "{label} {gpus}xRTX spark m{mid_unexported} must be refused");
+            }
+            let spark128 = plan_report(gpus, 2, 128, 32, SparkReplyFormats::default());
+            assert!(spark128.sizing_admitted && !spark128.wip_launchable(),
+                "{label} {gpus}xRTX spark m128 must exceed Spark export ceiling: {:?}", spark128.hints);
+        }
+    }
 }
 
 /// R1 #5: a capacity witness names only owners live in the failing phase, and

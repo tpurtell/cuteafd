@@ -515,7 +515,7 @@ pub fn solve(cfg: &Ling3Config, inv: &Inventory, s: &Settings, mut budgets: Vec<
         prefill: p::Pin::Exact(s.prefill),
         operation: p::Operation::Serving,
         resident_weight_limit: s.weight_limit,
-        spark_reply_formats: s.replies,
+        spark_reply_formats: if inv.sparks > 0 { s.replies } else { Default::default() },
     };
     let named = owner_names(&contract);
     p::solve_prepared(request, budgets.clone(), &Prepared(contract), &pool)

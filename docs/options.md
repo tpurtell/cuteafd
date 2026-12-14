@@ -1701,7 +1701,7 @@ family's planner and runtime policy):
 | Value | V4.1 | V4 | GLM 5.3 / ML4 | GLM Flash | MiMo | Qwen4 | Qwen dense | Kimi K3 | Step-5 | Muse | Inkling | Inkling Mini | Hy4-flash | Hy4 | MiniMax | ERNIE | Ergo | LFM3 | Ling |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `auto` (default) | ✓ layers¹ | ✓ context | ✓ context | ✓ context | ✓ heads | ✓ layers | ✓ layers² | ✓ context⁴ | ✓ layers | ✓ heads | ✓ heads | ✓ heads | ✓ context⁵ | ✓ context⁶ | ✓ heads | ✓ layers | ✓ heads | ✓ heads | ✓ layers⁷ |
-| `heads` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓⁴ | ✓ | ✓ | ✓ | ✓ | ✓⁵ | ✓⁶ | ✓ | ✗ | ✓ | ✓ | ✓⁷ |
+| `heads` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓⁴ | ✓ | ✓ | ✓ | ✓ | ✓⁵ | ✓⁶ | ✓ | ✗ | ✓ | ✓ | ✓ (one RTX)⁷ |
 | `context` | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✓⁴ | ✗ | ✗ | ✗ | ✗ | ✓⁵ | ✓⁶ | ✗ | ✓ (two RTX) | ✗ | ✗ | ✗ |
 | `layers` | ✗ | ✗ | ✓ (explicit; auto stays context)³ | ✓ (explicit; auto stays context) | ✗ | ✓ | ✓ (two RTX) | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (two RTX) | ✓ | ✗ | ✗ | ✓ (two RTX)⁷ |
 
@@ -1731,8 +1731,8 @@ all 78 layers on two GPUs and retains whole-owned layers on one; explicit
 `layers` refuses.
 ⁷ Ling `auto` retains whole-owned layers (`heads`) on one RTX and selects KDA
 head-split with alternating whole MLA layers (`layers`) on two RTX; explicit
-`heads` is accepted on one RTX and refused on two RTX, explicit `layers`
-selects two-RTX alternating MLA ownership, and `context` is refused.
+`heads` is accepted on one RTX and refused on two RTX, explicit `layers` is
+accepted on two RTX and refused on one RTX, and `context` is refused.
 
 Token embedding placement (`EMBEDDING`; `cuteafd plan --embedding-placement`):
 

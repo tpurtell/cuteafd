@@ -177,17 +177,23 @@ mod tests {
             format: Some(LingRoutedFormat::Exl3K45Mul1), replies: Default::default() };
         let single = resolve(&[], peers.len())?;
         let pair = resolve(&["--split-device", "1"], peers.len())?;
-        // 1x/2x RTX, EXL3 and official FP8, auto/0/N/all onboarding all pass check.
-        for resolved in [&single, &pair] {
+        let compressed = SparkReplyFormats { prefill: Some(SparkReplyFormat::Nvfp4), decode: None };
+        // 1x/2x RTX, EXL3 and official FP8, auto/all/0/N onboarding all pass check.
+        for (resolved, split_flags) in [(&single, &[][..]), (&pair, &["--split-device", "1"][..])] {
+            let mut local_flags = vec!["--decode-rows", "128", "--max-sequences", "32"];
+            local_flags.extend_from_slice(split_flags);
+            let local_wide = resolve(&local_flags, 0)?;
+            assert_eq!(local_wide.ranks(), resolved.ranks());
             for format in [LingRoutedFormat::Exl3K45Mul1, LingRoutedFormat::Fp8] {
-                for onboard in [OnboardSetting::Auto, OnboardSetting::Layers(0), OnboardSetting::Layers(8)] {
+                for onboard in [OnboardSetting::Auto, OnboardSetting::All, OnboardSetting::Layers(0), OnboardSetting::Layers(8)] {
                     check(resolved, &Layout { onboard, format: Some(format), ..wired })?;
                 }
-            }
-            // Zero Sparks with auto or all onboarding (including DECODE_ROWS=128) is allowed.
-            let local_wide = resolve(&["--decode-rows", "128", "--max-sequences", "32"], 0)?;
-            for onboard in [OnboardSetting::Auto, OnboardSetting::All, OnboardSetting::Layers(routed_layers)] {
-                check(&local_wide, &Layout { peers: &[], onboard, ..wired })?;
+                // Zero Sparks with auto or all onboarding (including DECODE_ROWS=128 and
+                // compressed reply env vars ignored when no Sparks serve) is allowed on TP1 and TP2.
+                for onboard in [OnboardSetting::Auto, OnboardSetting::All, OnboardSetting::Layers(routed_layers)] {
+                    check(&local_wide, &Layout { peers: &[], onboard, format: Some(format), ..wired })?;
+                    check(&local_wide, &Layout { peers: &[], onboard, format: Some(format), replies: compressed, ..wired })?;
+                }
             }
         }
         // Zero Sparks with explicit partial onboarding is refused.
@@ -202,7 +208,6 @@ mod tests {
         assert_eq!(check(&wide, &wired), Err(LayoutError::DecodeRows { requested: 128, max: 80 }));
         assert_eq!(check(&wide, &Layout { format: Some(LingRoutedFormat::Fp8), ..wired }),
             Err(LayoutError::DecodeRows { requested: 128, max: 64 }));
-        let compressed = SparkReplyFormats { prefill: Some(SparkReplyFormat::Nvfp4), decode: None };
         assert_eq!(check(&single, &Layout { replies: compressed, ..wired }), Err(LayoutError::Replies));
         // Console layout reports actual coordinator RTX count (1 vs 2) and peer count.
         let one = Cmd::try_parse_from(["ling3", "--snapshot", "fixture", "--native-lib", "fixture.so",

@@ -3643,8 +3643,22 @@ def test_ling_zero_spark_local_all_onboard_dispatches_without_workers(tmp_path):
     assert sum("cuteafd expertd-native" in line for line in lines) == 0
 
 
+@pytest.mark.parametrize("placement", ["auto", "heads"])
+def test_ling_one_rtx_accepts_auto_and_heads_attention(tmp_path, placement):
+    result = _ling_launch(tmp_path, f"RTX_GPUS=1\nATTENTION_PLACEMENT={placement}\n")
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert "--split-device" not in serve
+    assert "--rtx 1" in plan and f"--attention-placement {placement}" in plan
+
+
 @pytest.mark.parametrize("extra,message", [
     ("EXPERT_BACKEND=local\n", "conflicts with exact SPARK_COUNT"),
+    ("RTX_GPUS=1\nATTENTION_PLACEMENT=layers\n", "ATTENTION_PLACEMENT=layers requires two RTX coordinator GPUs"),
+    ("RTX_GPUS=2\nCOORDINATOR_SPLIT=off\nATTENTION_PLACEMENT=layers\n", "ATTENTION_PLACEMENT=layers requires two RTX coordinator GPUs"),
+    ("COORDINATOR_GPUS=0,1\nCOORDINATOR_SPLIT=off\nATTENTION_PLACEMENT=layers\n", "ATTENTION_PLACEMENT=layers requires two RTX coordinator GPUs"),
     ("RTX_GPUS=2\nATTENTION_PLACEMENT=heads\n", "ATTENTION_PLACEMENT=heads is unsupported"),
     ("ATTENTION_PLACEMENT=context\n", "context is not implemented"),
     ("RTX_EXPERT_LAYERS=bogus\n", "RTX_EXPERT_LAYERS"),
