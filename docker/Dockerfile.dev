@@ -59,6 +59,25 @@ RUN --mount=type=cache,target=/root/.cache/pip,id=cuteafd-pip-${TARGETARCH},shar
     uv pip install --system --break-system-packages --no-deps \
       "flashinfer-python==0.6.14"
 
+# NGC 26.05 amd64 ships mkl==2021.1.1 alongside intel-openmp==2021.4.0. In
+# libmkl_gnu_thread.so.1, mkl_vml_serv_LoadFunctions lazily populates VML
+# function pointers via dlsym without a lock, causing SIGSEGV at RIP=0x0 in
+# ~50% of fresh processes on the first multi-threaded torch.exp/torch.cos.
+# Pin 2021.4.0 on amd64 only: adds mkl_serv_lock synchronization, matches
+# intel-openmp==2021.4.0, and preserves the .so.1 SONAME (mkl>=2022 ships
+# .so.2 and breaks import torch). arm64/Spark images do not ship MKL.
+RUN --mount=type=cache,target=/root/.cache/uv,id=cuteafd-uv-${TARGETARCH},sharing=locked \
+    case "${TARGETARCH:-$(uname -m)}" in \
+      amd64|x86_64) \
+        uv pip install --system --break-system-packages --no-deps \
+          "mkl==2021.4.0" \
+          "mkl-devel==2021.4.0" \
+          "mkl-include==2021.4.0" && \
+        python3 -c 'import importlib.metadata as m, torch; assert all(m.version(p) == "2021.4.0" for p in ("mkl", "mkl-devel", "mkl-include"))' ;; \
+      arm64|aarch64) ;; \
+      *) printf 'unsupported architecture for MKL pin: %s\n' "${TARGETARCH:-$(uname -m)}" >&2; exit 1 ;; \
+    esac
+
 # Toolchain only: kernels and their lock come from the mounted checkout.
 RUN uv pip check
 
