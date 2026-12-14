@@ -2168,20 +2168,17 @@ if [[ "$family" == ernie55_flash && "$coordinator_gpu_count" == auto && "$explic
 fi
 release_resolve_coordinator_gpus "$explicit_coordinator_gpus" "$coordinator_gpu_count"
 # With the coordinator cards resolved: Qwen4 MoE's qualified layouts (one or two RTX coordinators, no Spark
-# experts) default to their fastest drafter by delivered tokens, the external DFlash2 (#551, #788; on 2 RTX it
-# drafts beside the head on the first card), across both non-BMS and BMS (`i4m`, `i8:i4m`, `i4mr`) KV caches.
-# Spark-expert layouts keep the planner's automatic choice (explicit SPECULATOR=dflash2 works there too).
+# experts, non-BMS KV cache) default to their fastest drafter by delivered tokens, the external DFlash2 (#551;
+# on 2 RTX it drafts beside the head on the first card). BMS (`i4m`, `i8:i4m`, `i4mr`) and Spark-expert
+# layouts keep the planner's automatic choice (`off`) pending hardware `spec == decode` lossless qualification
+# (#788); explicit SPECULATOR=dflash2 is accepted on 1..=2 RTX and 0..=8 Sparks across both non-BMS and BMS KV.
 # The count is the coordinators that serve: two resolved cards serve as two whole-layer owners unless
 # COORDINATOR_SPLIT=off keeps the first alone.
 qwen4_moe_coordinators=1
 [[ ${#RELEASE_COORDINATOR_GPU_INDICES[@]} -lt 2 || "$split" == off ]] || qwen4_moe_coordinators=2
-if [[ "$family" == qwen4_moe && "$speculator" == auto && "$ranks" == 0 ]]; then
+if [[ "$family" == qwen4_moe && "$speculator" == auto && "$ranks" == 0 && "$kv_cache" != *i4m* ]]; then
   speculator=dflash2
-  if [[ "$kv_cache" == *i4m* ]]; then
-    echo "note: Qwen4 MoE on $qwen4_moe_coordinators RTX with no Spark experts and BMS $kv_cache drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=off overrides it" >&2
-  else
-    echo "note: Qwen4 MoE on $qwen4_moe_coordinators RTX with no Spark experts drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it" >&2
-  fi
+  echo "note: Qwen4 MoE on $qwen4_moe_coordinators RTX with no Spark experts drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it" >&2
 fi
 # Check KEY=VALUE records this build may not serve with the launch plan's own Rust resolver
 # (the settings-only plan, the records in --config, --speculator off unless the caller sets

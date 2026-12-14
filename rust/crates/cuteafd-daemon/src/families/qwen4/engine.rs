@@ -186,6 +186,9 @@ pub(crate) struct HybridExperts<'a> {
 }
 impl HybridExperts<'_> {
     pub(crate) fn local_layer(&self, layer: usize) -> bool { self.local_layers.binary_search(&layer).is_ok() }
+    pub(super) fn spark_world_size(&self) -> usize {
+        self.transport.first().map_or(0, |link| link.borrow().world_size())
+    }
     fn with_peer<T>(&self, body: impl FnOnce(&crate::shared::peer_split::PeerExchange<'_>) -> Result<T>) -> Result<Option<T>> {
         match &self.local {
             Some(LocalRouted::Tp2(pair)) => body(&pair.borrow().exchange).map(Some),
@@ -2269,9 +2272,7 @@ impl<'a> Qwen4Engine<'a> {
     /// Connected Spark world size (`0` when running all-local without Spark links).
     pub(super) fn spark_world_size(&self) -> usize {
         match &self.experts {
-            Some(Experts::Hybrid(experts)) => {
-                experts.transport.first().map_or(0, |link| link.borrow().world_size())
-            }
+            Some(Experts::Hybrid(experts)) => experts.spark_world_size(),
             _ => 0,
         }
     }
@@ -2377,7 +2378,7 @@ impl<'a> Qwen4Engine<'a> {
             }
         }
         if self.kv_format == cuteafd_core::GqaRowServingLayout::I4mr {
-            let sparks = experts.transport.len();
+            let sparks = experts.spark_world_size();
             ensure!(
                 self.cfg.architecture == Qwen4Architecture::Moe
                     && cuteafd_loader::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
@@ -3422,8 +3423,12 @@ impl<'a> Qwen4Engine<'a> {
         let first_visit = prepared.map(|p| p.visit(0)).transpose()?;
         // Scope DFlash2 tap rows across both BMS split chunks so chunk 2 does not overwrite
         // chunk 1's tail rows in tap[0..] on a mid-page prefix-cache resume (#788).
-        let first_taps = self.dflash.get().is_some().then(|| {
-            *self.tap_spans.borrow_mut() = Some(unit_tap_span(t, &(0..lead)).into_iter().collect());
+        let (first_tap_spans, second_tap_spans) = match self.dflash.get().is_some().then(|| bms_split_tap_spans(t, lead)) {
+            Some([first, second]) => (Some(first), Some(second)),
+            None => (None, None),
+        };
+        let first_taps = first_tap_spans.map(|spans| {
+            *self.tap_spans.borrow_mut() = Some(spans);
             ClearTapSpans(&self.tap_spans)
         });
         let first = if on_layer.is_some() {
@@ -3455,8 +3460,8 @@ impl<'a> Qwen4Engine<'a> {
         let forced_second: CheckedForced<'_> = forced.map(|_| &forced_second_fn as &dyn Fn(usize) -> Result<Option<Vec<u8>>>);
         let second_logits_req = if scoring.is_some() || straddled_device { 0 } else { second_head };
         let second_visit = prepared.map(|p| p.visit(1)).transpose()?;
-        let second_taps = self.dflash.get().is_some().then(|| {
-            *self.tap_spans.borrow_mut() = Some(unit_tap_span(t, &(lead..t)).into_iter().collect());
+        let second_taps = second_tap_spans.map(|spans| {
+            *self.tap_spans.borrow_mut() = Some(spans);
             ClearTapSpans(&self.tap_spans)
         });
         let second = if let Some(user_hook) = on_layer.as_deref_mut() {
@@ -5665,6 +5670,16 @@ fn unit_tap_span(tokens: usize, rows: &std::ops::Range<usize>) -> Option<(usize,
     (first < rows.end).then(|| (first - rows.start, rows.end - first, first - tail))
 }
 
+/// Call-relative DFlash2 tap spans for the two chunks (`0..lead` and `lead..total`) of a
+/// BMS mid-page `prefill_device_split` call (#788). Each chunk gets its exact slice of the
+/// call's final `min(total, TAP_ROWS)` rows so chunk 2 never overwrites chunk 1's tap rows.
+fn bms_split_tap_spans(total: usize, lead: usize) -> [Vec<(usize, usize, usize)>; 2] {
+    [
+        unit_tap_span(total, &(0..lead)).into_iter().collect(),
+        unit_tap_span(total, &(lead..total)).into_iter().collect(),
+    ]
+}
+
 /// Ends a packed unit's tap spans however the unit returns.
 struct ClearTapSpans<'s>(&'s RefCell<Option<Vec<(usize, usize, usize)>>>);
 
@@ -7531,5 +7546,69 @@ mod verify_invariance_tests {
             assert_eq!(bms_split_head_rows(lead, 64, 1), (0, 1, 0));
             assert_eq!(bms_split_head_rows(lead, 100, 1), (0, 1, 0));
         }
+
+        // 4. DFlash2 tap-span split across chunk 1 (0..lead) and chunk 2 (lead..total) (#788):
+        //    simulate `tap_entry` writes and assert every call row in `[total - min(total, TAP_ROWS), total)`
+        //    lands in `tap[r - tail]` exactly once, with zero chunk-2 overwrites of chunk-1 rows.
+        let tap_rows = crate::shared::speculation::dflash::TAP_ROWS;
+        let check_split_taps = |total: usize, lead: usize| -> [Vec<(usize, usize, usize)>; 2] {
+            let [s1, s2] = bms_split_tap_spans(total, lead);
+            let tail_len = total.min(tap_rows);
+            let tail_start = total - tail_len;
+            let mut tap: Vec<Option<usize>> = vec![None; tap_rows];
+            let mut write_counts = vec![0usize; tap_rows];
+            for (chunk_start, chunk_len, spans) in [(0usize, lead, &s1), (lead, total - lead, &s2)] {
+                for &(first, count, to) in spans {
+                    assert!(first + count <= chunk_len,
+                        "total={total} lead={lead} chunk_start={chunk_start}: span ({first},{count},{to}) exceeds chunk_len={chunk_len}");
+                    for i in 0..count {
+                        let dst = to + i;
+                        assert_eq!(write_counts[dst], 0,
+                            "total={total} lead={lead}: tap slot {dst} overwritten (chunk_start={chunk_start})");
+                        tap[dst] = Some(chunk_start + first + i);
+                        write_counts[dst] += 1;
+                    }
+                }
+            }
+            for dst in 0..tail_len {
+                assert_eq!(tap[dst], Some(tail_start + dst),
+                    "total={total} lead={lead}: tap[{dst}] must hold call row {}", tail_start + dst);
+                assert_eq!(write_counts[dst], 1);
+            }
+            for dst in tail_len..tap_rows {
+                assert_eq!(tap[dst], None, "total={total} lead={lead}: out-of-tail tap[{dst}] must stay untouched");
+            }
+            [s1, s2]
+        };
+
+        // Mid-page resume at pos=50 with a 100-token prefill -> lead=14 (0..14), tail=86 (14..100).
+        // Old unspanned path overwrote tap[0..86] with chunk 2 (positions 64..150).
+        let [s1_resume, s2_resume] = check_split_taps(100, 14);
+        assert_eq!(s1_resume, vec![(0, 14, 0)]);
+        assert_eq!(s2_resume, vec![(0, 86, 14)]);
+
+        // Lead inside tail at t = TAP_ROWS (2048) and straddling tail at t = TAP_ROWS + 7 (2055).
+        assert_eq!(check_split_taps(tap_rows, 14), [vec![(0, 14, 0)], vec![(0, tap_rows - 14, 14)]]);
+        assert_eq!(check_split_taps(tap_rows + 7, 14), [vec![(7, 7, 0)], vec![(0, tap_rows - 7, 7)]]);
+
+        // Full 4096-row prefill after mid-page resume (lead completely outside the 2048-row tail).
+        for lead in [1usize, 14, 63] {
+            let [s1_full, s2_full] = check_split_taps(4096, lead);
+            assert!(s1_full.is_empty(), "lead={lead} outside tail must emit no chunk-1 tap span");
+            assert_eq!(s2_full, vec![(tap_rows - lead, tap_rows, 0)]);
+        }
+        // General straddling lead on a 4096-row call (lead > tail = 2048).
+        assert_eq!(check_split_taps(4096, tap_rows + 12), [vec![(tap_rows, 12, 0)], vec![(0, tap_rows - 12, 12)]]);
+
+        // Ensure `prefill_device_split` calls `bms_split_tap_spans` and scopes `tap_spans` with
+        // `ClearTapSpans` around BOTH `prefill_device_chunk` calls (so reverting either call site fails).
+        let split_fn = body.split_once("    fn prefill_device_split(").unwrap().1
+            .split_once("    fn prefill_device_chunk(").unwrap().0;
+        assert!(split_fn.contains("bms_split_tap_spans(t, lead)"),
+            "prefill_device_split must compute DFlash2 tap spans via bms_split_tap_spans");
+        assert_eq!(split_fn.matches("ClearTapSpans(&self.tap_spans)").count(), 2,
+            "prefill_device_split must scope tap_spans with ClearTapSpans around both chunks");
+        assert_eq!(split_fn.matches("*self.tap_spans.borrow_mut() = Some(").count(), 2,
+            "prefill_device_split must install tap_spans for both chunks");
     }
 }

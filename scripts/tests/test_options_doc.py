@@ -959,7 +959,8 @@ def test_qwen4_and_dense_qwen_bms_pages_are_opt_in_with_defaults_unchanged():
             assert res.returncode == 2, (family, rotated, res.stdout, res.stderr)
     prose = " ".join(DOC.read_text().split())
     assert "Qwen4 / Qwen4-MoE (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr` on 1–2× RTX, 0–8 Sparks Qwen4-MoE; below) and dense Qwen (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr` on 1× RTX Qwen3.8-27B and Qwen3.5-9B only; below)" in prose
-    assert "the `qwen4_moe` launcher additionally accepts opt-in rotated BMS `GQA_KV_CACHE=i4mr` across `1..=2` RTX and `0..=8` Sparks" in prose
+    assert "the `qwen4_moe` launcher additionally accepts opt-in rotated BMS `GQA_KV_CACHE=i4mr` across `1..=2` RTX and `0..=8` Sparks (`DECODE_ROWS <= 64`, `SPECULATOR=auto` resolving `off` or explicit `dflash2`/`off`, `DECODE_GRAPH_BUCKETS != on`)" in prose
+    assert "BMS (`i4m`, `i8:i4m`, `i4mr`) and Spark-expert layouts keep the planner's own `auto` (`off`) until hardware `spec == decode` lossless qualification passes, while explicit `SPECULATOR=dflash2` is accepted on 1×/2× RTX with `0..=8` Sparks across non-BMS and BMS KV caches" in prose
     assert "and the dense Qwen launcher additionally accepts opt-in rotated BMS `GQA_KV_CACHE=i4mr` for `1× RTX` Qwen3.8-27B and Qwen3.5-9B" in prose
     assert "Qwen4 / Qwen4-MoE BMS entries have no `*_live` twins, so `DECODE_GRAPH_BUCKETS=auto` keeps a BMS launch exact-row." in prose
     assert "BmsEngineNotWired" not in prose

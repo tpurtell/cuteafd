@@ -6122,6 +6122,43 @@ mod tests {
             resolve_speculator(&mut explicit, target.path(), "qwen4_moe", &Default::default()).unwrap();
             assert_eq!(explicit.speculator, "mtp", "explicit SPECULATOR=mtp is not layout-scoped");
         }
+        // #788: On BMS KV caches (i4m, i8:i4m, i4mr), SPECULATOR=auto must stay off (never MTP or
+        // DFlash2) pending GPU lossless qualification, while explicit SPECULATOR=dflash2 is accepted
+        // across 1..=2 RTX and 0..=8 Sparks and explicit SPECULATOR=mtp stays refused.
+        for kv in [
+            cuteafd_core::GqaRowServingLayout::I4m,
+            cuteafd_core::GqaRowServingLayout::I8I4m,
+            cuteafd_core::GqaRowServingLayout::I4mr,
+        ] {
+            for (rtx, ranks) in [(1, Some(0)), (2, Some(0)), (1, Some(1)), (2, Some(4))] {
+                let mut auto = args(target.path(), 0, false);
+                (auto.rtx, auto.spark_ranks, auto.available_sparks) = (rtx, ranks, ranks.unwrap_or(0));
+                auto.kv.qwen = kv;
+                auto.speculator = "auto".into();
+                resolve_speculator(&mut auto, target.path(), "qwen4_moe", &Default::default()).unwrap();
+                assert_eq!(auto.speculator, "off", "BMS auto must stay off: kv={kv:?} rtx={rtx} ranks={ranks:?}");
+                assert_eq!(auto.native_mtp_layers, 0);
+
+                let mut explicit_dflash = args(target.path(), 0, false);
+                (explicit_dflash.rtx, explicit_dflash.spark_ranks, explicit_dflash.available_sparks) =
+                    (rtx, ranks, ranks.unwrap_or(0));
+                explicit_dflash.kv.qwen = kv;
+                explicit_dflash.speculator = "dflash2".into();
+                resolve_speculator(&mut explicit_dflash, target.path(), "qwen4_moe", &Default::default()).unwrap();
+                assert_eq!(explicit_dflash.speculator, "dflash2", "explicit dflash2 on BMS must succeed: kv={kv:?} rtx={rtx}");
+                assert_eq!(explicit_dflash.native_mtp_layers, 0);
+
+                let mut explicit_mtp = args(target.path(), 0, false);
+                (explicit_mtp.rtx, explicit_mtp.spark_ranks, explicit_mtp.available_sparks) =
+                    (rtx, ranks, ranks.unwrap_or(0));
+                explicit_mtp.kv.qwen = kv;
+                explicit_mtp.speculator = "mtp".into();
+                assert!(
+                    resolve_speculator(&mut explicit_mtp, target.path(), "qwen4_moe", &Default::default()).is_err(),
+                    "explicit mtp on BMS must stay refused: kv={kv:?} rtx={rtx}",
+                );
+            }
+        }
     }
 
     #[test]
@@ -7925,11 +7962,14 @@ mod tests {
             assert!(has_typed, "{context}: expected NeedsBmsRollout, got {err:#}");
         };
 
-        // Positive (#493, #788): 1x/2x RTX, 0..=8 Sparks, DECODE_ROWS<=64, SPECULATOR=off|dflash2|auto across i4m, i8:i4m, i4mr.
+        // Positive (#493, #788): 1x/2x RTX, 0..=8 Sparks, DECODE_ROWS<=64, SPECULATOR=auto (resolves off) | off | dflash2 across i4m, i8:i4m, i4mr.
         for (label, extra, cfg) in [
             ("1xRTX i4mr off", &["--speculator", "off"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=0"][..]),
             ("1xRTX i4mr:i4mr dflash2", &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr:i4mr", "RTX_GPUS=1", "SPARK_COUNT=0", "DECODE_ROWS=64", "DECODE_GRAPH_BUCKETS=off"][..]),
             ("1xRTX i4mr auto", &["--speculator", "auto"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=0"][..]),
+            ("1xRTX i4m auto", &["--speculator", "auto"][..], &["GQA_KV_CACHE=i4m", "RTX_GPUS=1", "SPARK_COUNT=0"][..]),
+            ("1xRTX i8:i4m auto", &["--speculator", "auto"][..], &["GQA_KV_CACHE=i8:i4m", "RTX_GPUS=1", "SPARK_COUNT=0"][..]),
+            ("2xRTX i4mr auto", &["--speculator", "auto"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=2", "SPARK_COUNT=0"][..]),
             ("1xRTX i4mr vision spark", &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "VISION=spark"][..]),
             ("2xRTX cfg i4mr dflash2", &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=2", "SPARK_COUNT=0"][..]),
             ("2xRTX cli i4mr dflash2", &["--rtx", "2", "--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr"][..]),
@@ -8239,13 +8279,28 @@ mod tests {
         }
 
         // 4. Unverified families stay strictly fail-closed in default builds.
-        for family in ["qwen4", "qwen4_moe", "lfm3", "inkling2", "inkling2_mini", "muse_spark", "step5", "ergo"] {
+        for family in ["qwen4", "lfm3", "inkling2", "inkling2_mini", "muse_spark", "step5", "ergo"] {
             for rotated in ["i4mr", "i8:i4mr"] {
                 assert!(
                     resolved_kv(family, &[("GQA_KV_CACHE", rotated), ("RTX_GPUS", "1")]).is_err(),
                     "{family} {rotated} must stay fail-closed",
                 );
             }
+        }
+        // Qwen4 MoE publicly promotes uniform i4mr across 1..=2 RTX and 0..=8 Sparks (#493, #788),
+        // while keeping i8:i4mr and out-of-range coordinator/Spark counts fail-closed.
+        assert!(
+            resolved_kv("qwen4_moe", &[("GQA_KV_CACHE", "i8:i4mr"), ("RTX_GPUS", "1")]).is_err(),
+            "qwen4_moe i8:i4mr must stay fail-closed",
+        );
+        for (label, extra) in [
+            ("3x RTX qwen4_moe i4mr", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "3"), ("SPARK_COUNT", "0")][..]),
+            ("9-Spark qwen4_moe i4mr", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1"), ("SPARK_COUNT", "9")][..]),
+        ] {
+            assert!(
+                resolved_kv("qwen4_moe", extra).is_err(),
+                "{label} must stay fail-closed",
+            );
         }
         assert!(
             resolved_kv("qwen3_5", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "2")]).is_err(),

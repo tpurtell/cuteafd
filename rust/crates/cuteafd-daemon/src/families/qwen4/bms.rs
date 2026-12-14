@@ -823,6 +823,8 @@ mod tests {
         Ok(())
     }
 
+    /// Characterization test verifying the existing shared BMS page-clamp (`DraftLength::page_clamp`),
+    /// post-accept seal (`commit_seals`), and rejected-draft rollback machinery for Qwen4 MoE DFlash2 (#788).
     #[test]
     fn qwen4_moe_dflash2_bms_page_clamp_post_accept_seal_and_rejected_rollback() -> Result<()> {
         use crate::shared::bms_seal::{commit_seals, BmsSeal, FROM_STAGING};
@@ -896,6 +898,8 @@ mod tests {
         Ok(())
     }
 
+    /// Characterization test verifying the existing per-rank `rht128_table_plan` and
+    /// `rht128_prefix_digest` machinery keys rank-1 sign words by global HF `layer_idx` (#788).
     #[test]
     fn qwen4_moe_2rtx_i4mr_global_layer_idx_sign_words_match_1rtx_and_differ_from_rank0() -> Result<()> {
         use cuteafd_loader::families::qwen4::{rht128_prefix_digest, rht128_table_plan, Qwen4Attention};
