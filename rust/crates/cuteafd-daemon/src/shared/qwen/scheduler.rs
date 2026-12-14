@@ -2971,7 +2971,7 @@ mod probed_decode_tests {
         let dir = super::loop_abort_tests::byte_tokenizer();
         let mut queue = prefill_queue::<Placed, Draft>(DecodeShareArgs { decode_share: 0.2 })?;
         let mut receivers = Vec::new();
-        for (slot, (rows, chunks)) in [(132, vec![68, 132]); 4].into_iter().chain([(36, vec![36])]).enumerate() {
+        for (slot, (rows, chunks)) in std::iter::repeat_n((132, vec![68, 132]), 4).chain([(36, vec![36])]).enumerate() {
             let (active, rx) = request(&dir, slot as i32, None);
             // Slot 2's client is gone.
             if slot != 2 { receivers.push(rx); }
