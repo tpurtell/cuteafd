@@ -944,15 +944,23 @@ def test_ling_release_installed_coordinator(ling_release, ling3_env, tmp_path):
         symbols.update((entry, prefix + "cuda_init", prefix + "cuda_load_to_device"))
         programs.append(dict(family=family, name=name, entry=entry))
     assert {p["name"] for p in programs} == release.ling_coordinator_names()
+    from test_ling3_routed_decode_worklist import ling, sealed_banks
+
     manifest = tmp_path / "share/PROGRAMS.json"
     manifest.parent.mkdir()
     manifest.write_text(json.dumps(dict(schema=1, capability=[12, 0], programs=programs)))
+    nextn = ling.LingDecodeIdentity("fp8", "rtx", 1, 1280, "once0-v1")
+    ling.publish_kit("rtx", sealed_banks(manifest.parent, [nextn]), [nextn])
     wanted = release.requirements(ROOT, matrix, "ling3")
     release.check_inventory(tmp_path, "coordinator", wanted, symbols)
     with pytest.raises(ValueError, match="installed Ling symbols"):
         release.check_inventory(tmp_path, "coordinator", wanted, symbols - {programs[0]["entry"]})
     manifest.write_text(json.dumps(dict(schema=1, capability=[12, 0], programs=programs[:-1])))
     with pytest.raises(ValueError, match="missing Ling programs"):
+        release.check_inventory(tmp_path, "coordinator", wanted, symbols)
+    manifest.write_text(json.dumps(dict(schema=1, capability=[12, 0], programs=programs)))
+    (manifest.parent / "ling3/rtx/kit.json").write_text("{}")
+    with pytest.raises(ValueError, match="NextN kit"):
         release.check_inventory(tmp_path, "coordinator", wanted, symbols)
 
 

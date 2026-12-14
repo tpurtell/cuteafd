@@ -82,11 +82,11 @@ FP8_ATTENTION_SHAPES_BY_TP: dict[int, tuple[tuple[int, int, str], ...]] = {
         (4096, 8192, "bf16"),   # KDA o_proj & MLA/MTP dense
         (12288, 1536, "bf16"),  # MLA + MTP q_b (64 * 192)
         (8192, 4096, "bf16"),   # KDA q, k, v, f and g members (the KDA core reads each as [rows, 8192])
+        (64, 4096, "bf16"),     # MTP layer 72 g_proj (FP8 there, BF16 in the target MLA layers)
         (10240, 4096, "bf16"),  # dense FFN gate and up (layers 0-3)
         (4096, 10240, "bf16"),  # dense FFN down
         (1280, 4096, "bf16"),   # shared expert gate and up
         (4096, 1280, "bf16"),   # shared expert down
-        (64, 4096, "bf16"),     # MTP layer 72 g_proj (FP8 there, BF16 in the target MLA layers)
     ),
     2: (
         (2176, 4096, "bf16"),   # MLA + MTP fused qkv_a (whole owner or HeadSplit)

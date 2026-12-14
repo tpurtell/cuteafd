@@ -304,9 +304,11 @@ def test_wip_build_scope_carries_the_spark_world_and_every_stage_keeps_the_kit()
         assert worlds(*counts)["CUTEAFD_WIP_LING3_SPARK_WORLDS"] == "4"
     build = (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
     assert '[[ "$role" == expert ]] || ling3_spark_worlds=""' in build
+    assert 'elif [[ "$role" == coordinator && "$ling3_aot" == ON ]]; then ling3_banks=(--nextn); fi' in build
     assert "native_items+=(ling3)" in build and "find ling3 -type f" in build
     assert build.index("package-ling3-spark.py") < build.index("package-qwen4moe-program-kit.py")
-    assert "dir ling3" in (ROOT / "scripts/build/wip-native-store.sh").read_text()
+    store = (ROOT / "scripts/build/wip-native-store.sh").read_text()
+    assert "dir ling3" in store and "file ling3/rtx/kit.json" in store
     assert 'cp -a "$build_output/ling3" "$incoming/workspace/.cuteafd-wip/ling3"' in (
         ROOT / "scripts/build/finalize-wip-slot.sh").read_text()
     wip = (ROOT / "wip.sh").read_text()

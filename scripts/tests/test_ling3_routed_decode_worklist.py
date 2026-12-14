@@ -336,6 +336,34 @@ def test_publish_kit_refuses_missing_unlisted_or_substituted_inputs(tmp_path, ca
         ling.publish_kit("spark", root, listed)
     assert not (root / "spark").exists() or not any((root / "spark").iterdir())
 
+def _fixture_build(identity, work, root, links, revision, tree):
+    assert (revision, tree) == (REV, TREE)
+    payload, images = capture_fixture(work, identity, small_prefix=True)
+    plan = ling.prepare_link(payload, root, links)
+    install_linked(plan, images)
+    ling.seal_link_receipt(payload, root, links, plan)
+
+
+def test_nextn_kit_installs_one_rtx_bank_and_the_slot_check_verifies_it(tmp_path, monkeypatch):
+    package = _script("scripts/build/package-ling3-spark.py", "_ling_nextn_kit")
+    monkeypatch.setattr(package, "build_bank", _fixture_build)
+    monkeypatch.setattr(package, "link_args", lambda _: LINK_ARGS)
+    path = tmp_path / "PROGRAMS.json"
+    write_json(path, dict(schema=1, programs=[dict(family="ling3")]))
+    scopes = _script("scripts/lib/wip_aot_scopes.py", "_ling_nextn_scopes")
+    with pytest.raises(ValueError, match="NextN kit"):
+        scopes.check_programs("ling3", path)
+    package.package_nextn(path, tmp_path)
+    package.package_nextn(path, tmp_path)  # A rebuild replaces the kit.
+    kit = package.verify_nextn(path)
+    assert json.loads((tmp_path / "ling3/rtx/kit.json").read_text()) == kit
+    assert [(b["directory"], b["key"]["role"]) for b in kit["banks"]] == [("fp8-ling3/rtx/tp1-w1280-once0-v1", "rtx")]
+    scopes.check_programs("ling3", path)
+    (tmp_path / "ling3" / kit["banks"][0]["directory"] / "libcuteafd_fp8moe.so").write_bytes(b"altered")
+    with pytest.raises(ValueError, match="differ from"):
+        package.verify_nextn(path)
+
+
 def test_spark_union_installs_and_verifies_all_class_receipts(tmp_path, monkeypatch):
     spark = _script("scripts/build/package-ling3-spark.py", "_ling_spark_union")
     worlds = [2, 3, 4, 6]
@@ -343,14 +371,7 @@ def test_spark_union_installs_and_verifies_all_class_receipts(tmp_path, monkeypa
     original = dict(schema=1, capability=[12, 1], sparkinfer_revision=REV, programs=[dict(name="existing")])
     write_json(path, original)
 
-    def build(identity, work, root, links, revision, tree):
-        assert (revision, tree) == (REV, TREE)
-        payload, images = capture_fixture(work, identity, small_prefix=True)
-        plan = ling.prepare_link(payload, root, links)
-        install_linked(plan, images)
-        ling.seal_link_receipt(payload, root, links, plan)
-
-    monkeypatch.setattr(spark, "build_bank", build)
+    monkeypatch.setattr(spark, "build_bank", _fixture_build)
     monkeypatch.setattr(spark, "link_args", lambda _: LINK_ARGS)
     spark.package(path, worlds, tmp_path)
     union = json.loads(path.read_text())
