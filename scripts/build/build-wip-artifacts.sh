@@ -363,7 +363,7 @@ wip_native_key() {
       sha256sum <"$CUTEAFD_PMUL_AOT_DIR/manifest.json"
       (cd "$source_dir" && sha256sum scripts/build/kernel-records.py scripts/qualify/deepseek_v41/inspect-cute-object.py)
     fi
-    if [[ -n "$ling3_spark_worlds" ]]; then
+    if [[ -n "${ling3_spark_worlds:-}" ]]; then
       # Class captures use the comparison worker and kernel recorder, which
       # the normal native key excludes from unrelated family builds.
       (cd "$source_dir" && sha256sum scripts/build/{compare-sm-exports,kernel-records}.py scripts/qualify/deepseek_v41/inspect-cute-object.py)
