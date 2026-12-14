@@ -62,11 +62,13 @@ def package_tensors(tensors, scales):
 
 
 def package_record(record, scales):
-    """One package's record from an encode: for "plain", the record an encode without the refit writes."""
+    """One package's record from an encode: for "plain", the record an encode without the refit writes, held to the
+    same training-error contract (``_checked`` saw only the refitted error)."""
     if scales != "plain":
         return record
-    plain = {key: value for key, value in record.items() if key != "scale_refit"}
-    return plain | record["scale_refit"]["plain"]
+    plain = {key: value for key, value in record.items() if key != "scale_refit"} | record["scale_refit"]["plain"]
+    _check_training_error(plain["module"], plain["codebook"], plain["bits"], plain["hessian_weighted_relative_error"])
+    return plain
 
 
 class ForkCodec:
@@ -131,11 +133,14 @@ def _encode_width(name, weight, raw, device, codec, width):
     return _checked(name, weight, codec, width, packed, record)
 
 
+def _check_training_error(name, codebook, width, error):
+    if not math.isfinite(error) or error < 0 or (width == 6 and error > ERROR_BARS[6]):
+        raise ValueError(f"{name} {codebook} K{width} training error outside contract: {error}")
+
+
 def _checked(name, weight, codec, width, packed, record):
     """The training-error contract and the size record of one encoded projection."""
-    error = record["hessian_weighted_relative_error"]
-    if not math.isfinite(error) or error < 0 or (width == 6 and error > ERROR_BARS[6]):
-        raise ValueError(f"{name} {codec.name} K{width} training error outside contract: {error}")
+    _check_training_error(name, codec.name, width, record["hessian_weighted_relative_error"])
     size = sum(value.numel() * value.element_size() for key, value in packed.items()
                if not key.startswith(PLAIN_PREFIX))
     return packed, dict(record, module=name, bits=width, effective_bits_per_weight=8 * size / weight.numel())

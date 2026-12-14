@@ -608,10 +608,23 @@ def test_package_scales_must_match_the_encode():
         with pytest.raises(ValueError, match="do not match"):
             encode.package_tensors(value, scales)
     assert encode.package_tensors({"svh": tensors["svh"]}, None) == {"svh": tensors["svh"]}
-    record = {"hessian_weighted_relative_error": .9, "module": "m",
-              "scale_refit": {"status": "ok", "plain": {"hessian_weighted_relative_error": 1.0}}}
-    assert encode.package_record(record, "plain") == {"hessian_weighted_relative_error": 1.0, "module": "m"}
+    record = {"hessian_weighted_relative_error": .9e-3, "module": "m", "codebook": "mul1", "bits": 6,
+              "scale_refit": {"status": "ok", "plain": {"hessian_weighted_relative_error": 1e-3}}}
+    assert encode.package_record(record, "plain") == {"hessian_weighted_relative_error": 1e-3, "module": "m",
+                                                      "codebook": "mul1", "bits": 6}
     assert encode.package_record(record, "refit") is record and encode.package_record(record, None) is record
+
+
+@pytest.mark.parametrize("bits,error", [(6, encode.ERROR_BARS[6] * 1.01), (6, float("nan")), (4, -1e-9),
+                                        (4, float("inf"))])
+def test_the_package_without_the_refit_keeps_the_training_error_contract(bits, error):
+    """The refitted error passed ``_checked``; the plain one must pass the same check before its package is written,
+    as it would in a run with the refit off."""
+    record = {"hessian_weighted_relative_error": 1e-4, "module": "m", "codebook": "mul1", "bits": bits,
+              "scale_refit": {"status": "ok", "plain": {"hessian_weighted_relative_error": error}}}
+    assert encode.package_record(record, "refit") is record
+    with pytest.raises(ValueError, match="m mul1 K.* training error outside contract"):
+        encode.package_record(record, "plain")
 
 
 def test_packages_of_one_codebook_and_width_differ_in_their_scales():
