@@ -5,7 +5,7 @@ Goal (TJ, issue #948): before the loop abort is on by default, show the detector
 never fires on good output from the fidelity dataset.
 
 This is a faithful Python port of
-`rust/crates/cuteafd-daemon/src/shared/repeat_guard.rs` (rules R and F). It is
+`rust/crates/cuteafd-daemon-shared/src/shared/repeat_guard.rs` (rules R and F). It is
 NOT the shipped detector; it exists so the evidence run can be done without a
 GPU or a live engine. The port is validated against the crate's own fixture
 (`repeat_guard_fixture.json`) by `--fixture`.

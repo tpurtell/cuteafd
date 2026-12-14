@@ -104,4 +104,3 @@
     #[test] fn qwen35() { contract("serve-qwen35", 7); contract("serve-qwen35", 3); }
     #[test] fn qwen4() { contract("serve-qwen4", 3); }
     #[test] fn step5() { contract("serve-step5", 3); }
-

@@ -29,7 +29,7 @@ ORIGINAL_REPO_FILES = (
     "python/reference/families/deepseek_v41/golden.py", "rust/crates/cuteafd-bench/src/client.rs",
     "scripts/bench/make-fidelity-reference.py", "rust/crates/cuteafd-bench/src/reference.rs",
     "rust/crates/cuteafd-bench/src/panels/agentic.rs", "rust/crates/cuteafd-bench/src/panels/quality.rs",
-    "rust/crates/cuteafd-daemon/src/shared/probe.rs", "native/shared/cuda/norm.cu",
+    "rust/crates/cuteafd-daemon-shared/src/shared/probe.rs", "native/shared/cuda/norm.cu",
 )
 PLAN_SCHEMA = "cuteafd.qwen4_moe.wire-tool-free-precommit/1"
 CASE_IDS = tuple(f"{block}{i:02d}" for block, count in (("a", 26), ("b", 12), ("d", 6), ("e", 9))

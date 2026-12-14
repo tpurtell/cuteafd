@@ -112,7 +112,7 @@ pub use cuteafd_loader::placement::families::glm5::GlmContext;
 
 type Dev<'a> = DeviceAllocation<'a>;
 
-pub const PAGE_ROWS: usize = 64;
+pub const PAGE_ROWS: usize = crate::shared::bms_mla::PAGE_ROWS;
 
 /// Statuses follow the ids in a decode workspace's `select` buffer at a `decode_rows * 4` offset.
 fn select_status_offset(decode_rows: usize) -> usize { decode_rows * 4 }

@@ -725,7 +725,7 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
     })();
     tracing::debug!(sleeps = sleeps.0, slept_ms = sleeps.1 * 1e3, round_trip_us = pace.round_trip.map(|m| m * 1e6),
         staging_us = pace.staging.map(|m| m * 1e6), "Spark exchange worker pacing");
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     eprintln!("worker pacing: {} sleeps, {:.1} ms slept, round trip {:?} us, staging {:?} us", sleeps.0, sleeps.1 * 1e3,
         pace.round_trip.map(|m| (m * 1e6) as u64), pace.staging.map(|m| (m * 1e6) as u64));
     (result, highest)

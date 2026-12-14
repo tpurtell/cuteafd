@@ -129,3 +129,18 @@ def test_v2_trailing_context_marks_ctx_and_falls_back_when_renderer_rewrites_his
     assert counts["raw repository text (renderer rewrites the scored turn)"] > 0
     assert counts["native user turn"] == 0
     assert rewritten["recipe"]["version"]["sha256"] == native["recipe"]["version"]["sha256"]
+
+
+def test_repo_files_match_wire_free_recipe_and_exist_on_disk():
+    import sys
+    ref_dir = str(ROOT / "python/reference")
+    if ref_dir not in sys.path:
+        sys.path.insert(0, ref_dir)
+    from families.qwen4_moe import wire_free_recipe
+
+    assert tuple(builder.REPO_FILES) == wire_free_recipe.ORIGINAL_REPO_FILES
+    assert len(builder.REPO_FILES) == len(set(builder.REPO_FILES))
+    for path in builder.REPO_FILES:
+        resolved = (ROOT / path).resolve()
+        assert resolved.is_relative_to(ROOT.resolve()), f"REPO_FILES path escapes repo root: {path}"
+        assert resolved.is_file(), f"REPO_FILES entry missing on disk: {path}"

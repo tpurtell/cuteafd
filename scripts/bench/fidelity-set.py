@@ -36,7 +36,7 @@ REPO_FILES = ["rust/crates/cuteafd-api/src/openai/probe.rs", "scripts/bench/benc
               "python/reference/families/deepseek_v41/golden.py", "rust/crates/cuteafd-bench/src/client.rs",
               "scripts/bench/make-fidelity-reference.py", "rust/crates/cuteafd-bench/src/reference.rs",
               "rust/crates/cuteafd-bench/src/panels/agentic.rs", "rust/crates/cuteafd-bench/src/panels/quality.rs",
-              "rust/crates/cuteafd-daemon/src/shared/probe.rs", "native/shared/cuda/norm.cu"]
+              "rust/crates/cuteafd-daemon-shared/src/shared/probe.rs", "native/shared/cuda/norm.cu"]
 ADDED_TASKS = [
     "Add a focused regression test documenting the tie-breaking rule for negative half-cent scaling; use the tools to inspect and edit the fixture.",
     "Add a CSV regression test for an escaped quote in a description, and confirm the parser handles the case.",

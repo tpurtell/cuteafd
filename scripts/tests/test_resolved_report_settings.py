@@ -5,7 +5,6 @@ import re
 from daemon_sources import all_family_dirs, daemon_rs_files, family_dir, shared_dir
 
 ROOT = Path(__file__).resolve().parents[2]
-DAEMON = ROOT / 'rust/crates/cuteafd-daemon/src'
 
 
 def production(source):

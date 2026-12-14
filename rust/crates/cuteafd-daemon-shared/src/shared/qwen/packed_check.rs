@@ -220,7 +220,7 @@ pub fn reference<P: Placement, D: DraftState>(library: &NativeLibrary,
         let reference = control.record();
         let score = window.score(&record.rows);
         let baseline = window.score(&reference.rows);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(out) = std::env::var_os("CUTEAFD_FIXTURE_ROWS") {
             let out = std::path::PathBuf::from(out);
             std::fs::create_dir_all(&out)?;

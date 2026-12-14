@@ -386,7 +386,7 @@ fn receive_sets_rank<'a, D: PushDestination<Delivered = ()>>(
     if push::completed_with(stream, candidate.as_ref().map(|_| ()).map_err(|error| format!("{error:#}"))).context("coordinator push completion")? {
         let weights = candidate?;
         for ready in host_ready { ready.store(true, std::sync::atomic::Ordering::Release); }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             assert_eq!(reads.read_bytes(), 0, "coordinator rank {rank} receiver read the mount");
             eprintln!("coordinator rank {rank}: zero receiver-thread mount bytes");

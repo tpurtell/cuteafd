@@ -835,7 +835,7 @@ impl PushDestination for DenseArena<'_> {
             peak_staged_bytes = self.peak, peak_pinned_bytes = self.peak_held,
             peak_staged_mib = self.peak as f64 / (1u64 << 20) as f64,
             peak_pinned_mib = self.peak_held as f64 / (1u64 << 20) as f64, "coordinator dense rank delivered");
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         testing::PEAKS.with(|p| p.borrow_mut().push((self.peak, self.peak_held)));
         Ok(())
     }

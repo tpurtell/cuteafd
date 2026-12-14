@@ -20,7 +20,7 @@ pub fn configure(no_prewarm: bool, donor_always: bool, donor_cold_lag: u64) -> a
     Ok(())
 }
 pub fn prewarm_enabled() -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(enabled) = testing::PREWARM.with(std::cell::Cell::get) { return enabled; }
     !OPTIONS.get().copied().unwrap_or_default().no_prewarm
 }
@@ -392,9 +392,9 @@ fn publish_bucket_resolution_to(
 pub fn publish_bucket_resolution(decision: BucketResolution) {
     // Tests pass their own independent state to the same production publication
     // helper; ordinary unit-test resolver calls cannot leak global startup state.
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     publish_bucket_resolution_to(&BUCKET_RESOLUTION, decision);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     publish_bucket_resolution_to(&std::sync::Mutex::new(None), decision);
 }
 

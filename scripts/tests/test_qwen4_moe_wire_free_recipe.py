@@ -18,6 +18,8 @@ spec.loader.exec_module(builder)
 
 def test_exact_fixed_inventory_and_public_corpus():
     assert tuple(builder.REPO_FILES) == recipe.ORIGINAL_REPO_FILES
+    for path in builder.REPO_FILES:
+        assert (ROOT / path).is_file(), f"REPO_FILES entry missing on disk: {path}"
     assert len(recipe.CASE_IDS) == len(set(recipe.CASE_IDS)) == 53
     assert recipe.CASE_IDS[:26] == tuple(f"a{i:02d}" for i in range(26))
     assert recipe.CASE_IDS[26:38] == tuple(f"b{i:02d}" for i in range(12))

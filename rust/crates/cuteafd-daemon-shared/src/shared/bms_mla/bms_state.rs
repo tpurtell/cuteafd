@@ -239,7 +239,7 @@ impl<'a> GlmBms<'a> {
 /// `pages` running `unit` (absolute positions) of a call ending at `end`, from launch row 0.
 pub fn prefill_step(slot: usize, pages: &[u32], unit: Range<usize>, end: usize) -> Result<(Vec<i32>, PrefillSealer)> {
     let slots = staging_slots([(slot, unit.clone(), Some(end))])?;
-    let seals = launch_seals(&[Member { slot, pages, unit, end, first_row: 0 }], 64)?;
+    let seals = launch_seals(&[Member { slot, pages, unit, end, first_row: 0 }], super::PAGE_ROWS)?;
     Ok((slots, seals))
 }
 
