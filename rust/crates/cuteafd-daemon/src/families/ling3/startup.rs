@@ -416,6 +416,11 @@ mod tests {
         mixed[1] = 16;
         assert!(banks.installed_grouping(selection.clone(), 0, live, &mixed).is_err(), "banks group alike");
         assert!(banks.installed_grouping(selection.clone(), 0, live, &[]).is_err());
+        if compiled > 80 {
+            let wide_only = crate::shared::experts::exl3::worker::Exl3Banks::new(vec![compiled], 4,
+                &[vec![0, 2], vec![1], vec![3]])?;
+            assert!(wide_only.installed_grouping(selection.clone(), 0, live, &[64; 3]).is_err(), "m80 is missing");
+        }
         Ok(())
     }
 
@@ -451,7 +456,8 @@ mod tests {
             context_bytes: 674_496_512, module_bytes: 88_080_384, ..rtx6000() };
         let host = (256 * GIB, 200 * GIB);
         for graphs in ["false", "true"] {
-            let (args, resolved) = launch(&["--max-sequences", "4", "--decode-graphs", graphs], 4)?;
+            let (args, resolved) = launch(&["--max-sequences", "4", "--decode-graphs", graphs,
+                "--prefill-rows", "64"], 4)?;
             let mut prefix = args.engine.prefix.clone();
             prefix.resolve_entries(resolved.concurrency);
             let mut request = settings(&args, &resolved, PrefixOwners::resolve(&cfg, &resolved, &prefix, host.0)?);
