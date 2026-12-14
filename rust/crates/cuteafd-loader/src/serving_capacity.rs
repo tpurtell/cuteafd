@@ -941,7 +941,8 @@ pub fn qwen_cache_geometry_rows(
 }
 
 /// Qwen4 MoE cache geometry honoring `moe_plan::is_public_rht128_i4mr(rtx, sparks, kv_format)`.
-/// Keeps `i8:i4mr`, `2×RTX`, Spark topologies, native MTP, and `decode_rows > 64` fail-closed.
+/// Admits uniform `i4mr` on `1..=2` RTX and `0..=8` Sparks while keeping `i8:i4mr`, out-of-range
+/// topologies, native MTP, and `decode_rows > 64` fail-closed.
 pub fn qwen_cache_geometry_rows_for_moe_rht128(
     cfg: &Qwen4Config,
     layers: usize,

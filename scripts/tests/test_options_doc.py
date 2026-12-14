@@ -930,11 +930,11 @@ def test_mimo_and_minimax_bms_pages_are_opt_in_with_defaults_unchanged():
 
 
 def test_qwen4_and_dense_qwen_bms_pages_are_opt_in_with_defaults_unchanged():
-    """#412 & #493: Qwen4, Qwen4-MoE and dense Qwen accept unrotated BMS pages (`i4m`, `i8:i4m`) as
+    """#412, #493 & #788: Qwen4, Qwen4-MoE and dense Qwen accept unrotated BMS pages (`i4m`, `i8:i4m`) as
     opt-in `GQA_KV_CACHE` values; dense Qwen and Qwen4-MoE additionally accept opt-in rotated `i4mr`
-    (restricted to 1× RTX Qwen3.8-27B / Qwen3.5-9B and 1× RTX 0-Spark Qwen4-MoE by the Rust
-    resolver); defaults (`fp8`, `fp8`, `i8`), Qwen4 FlashNext rotated values (`i4mr`, `i8:i4mr`),
-    `i8:i4mr` on Qwen4-MoE / dense Qwen, and `DRAFT_KV_CACHE` stay unchanged."""
+    (1× RTX Qwen3.8-27B / Qwen3.5-9B and 1–2× RTX / 0–8 Sparks Qwen4-MoE); defaults (`fp8`, `fp8`, `i8`),
+    Qwen4 FlashNext rotated values (`i4mr`, `i8:i4mr`), `i8:i4mr` on Qwen4-MoE / dense Qwen, and
+    `DRAFT_KV_CACHE` stay unchanged."""
     assert kv_caches("qwen4") == {"GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4", "i4m", "i8:i4m"]}
     assert kv_caches("qwen4_moe") == {"GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4", "i4m", "i8:i4m", "i4mr"],
                                       "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
@@ -942,7 +942,7 @@ def test_qwen4_and_dense_qwen_bms_pages_are_opt_in_with_defaults_unchanged():
         "GQA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i4", "i4", "i4m", "i8:i4m", "i4mr"],
         "DRAFT_KV_CACHE": ["i8", "bf16", "fp8"],
     }
-    assert "`i4m`, `i8:i4m` (opt-in BMS pages); Qwen4 MoE: `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`, `i4m`, `i8:i4m`, `i4mr` (opt-in rotated BMS; 1× RTX, 0 Sparks only)" in KV_CACHES["GQA_KV_CACHE"]["Qwen4"]
+    assert "`i4m`, `i8:i4m` (opt-in BMS pages); Qwen4 MoE: `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`, `i4m`, `i8:i4m`, `i4mr` (opt-in rotated BMS; 1–2× RTX, 0–8 Sparks)" in KV_CACHES["GQA_KV_CACHE"]["Qwen4"]
     assert "`i4m`, `i8:i4m` (opt-in BMS pages), `i4mr` (opt-in rotated BMS; 1× RTX Qwen3.8-27B and Qwen3.5-9B only)" in KV_CACHES["GQA_KV_CACHE"]["Qwen dense"]
     # Dense Qwen and Qwen4 MoE accept uniform i4mr / i4mr:i4mr (canonicalizing to i4mr) and keep i8:i4mr refused.
     for family in ("qwen3_5", "qwen4_moe"):
@@ -958,8 +958,8 @@ def test_qwen4_and_dense_qwen_bms_pages_are_opt_in_with_defaults_unchanged():
             res = subprocess.run(["bash", "-c", BASH_PRELUDE + script, "_", rotated], cwd=ROOT, capture_output=True, text=True)
             assert res.returncode == 2, (family, rotated, res.stdout, res.stderr)
     prose = " ".join(DOC.read_text().split())
-    assert "Qwen4 / Qwen4-MoE (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr` on 1× RTX 0-Spark Qwen4-MoE only; below) and dense Qwen (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr` on 1× RTX Qwen3.8-27B and Qwen3.5-9B only; below)" in prose
-    assert "the `qwen4_moe` launcher additionally accepts opt-in rotated BMS `GQA_KV_CACHE=i4mr` for `1× RTX`, `0 Sparks`" in prose
+    assert "Qwen4 / Qwen4-MoE (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr` on 1–2× RTX, 0–8 Sparks Qwen4-MoE; below) and dense Qwen (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr` on 1× RTX Qwen3.8-27B and Qwen3.5-9B only; below)" in prose
+    assert "the `qwen4_moe` launcher additionally accepts opt-in rotated BMS `GQA_KV_CACHE=i4mr` across `1..=2` RTX and `0..=8` Sparks" in prose
     assert "and the dense Qwen launcher additionally accepts opt-in rotated BMS `GQA_KV_CACHE=i4mr` for `1× RTX` Qwen3.8-27B and Qwen3.5-9B" in prose
     assert "Qwen4 / Qwen4-MoE BMS entries have no `*_live` twins, so `DECODE_GRAPH_BUCKETS=auto` keeps a BMS launch exact-row." in prose
     assert "BmsEngineNotWired" not in prose

@@ -931,3 +931,70 @@ fn qwen4_moe_dflash_real_headers_fixed_budget() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn cache_geometry_admits_1_and_2rtx_bms_and_i4mr_and_refuses_mtp_and_i8_i4mr() {
+    use crate::serving_capacity::{CacheOptions, KvPlacement};
+    use cuteafd_core::GqaRowServingLayout;
+    let model = QWEN4_MOE.open(&checkpoint(official())).unwrap();
+    for kv in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m, GqaRowServingLayout::I4mr] {
+        let single = model
+            .cache_geometry(CacheOptions {
+                coordinator_ranks: 1,
+                native_mtp_layers: 0,
+                qwen_kv: kv,
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("1-RTX {kv:?} failed: {e}"))
+            .expect("1-RTX BMS geometry");
+        assert_eq!(single.ranks.len(), 1);
+        assert!(single.ranks[0].persistent_unit_bytes > 0 && single.ranks[0].retained_mark_bytes > 0);
+
+        let dual = model
+            .cache_geometry(CacheOptions {
+                coordinator_ranks: 2,
+                native_mtp_layers: 0,
+                qwen_kv: kv,
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("2-RTX {kv:?} failed: {e}"))
+            .expect("2-RTX BMS geometry");
+        assert_eq!(dual.ranks.len(), 2);
+        assert_eq!(dual.placement, KvPlacement::PartitionedLayers);
+        assert_eq!(
+            dual.ranks.iter().map(|r| r.persistent_unit_bytes).sum::<u64>(),
+            single.ranks[0].persistent_unit_bytes
+        );
+        assert_eq!(
+            dual.ranks.iter().map(|r| r.retained_mark_bytes).sum::<u64>(),
+            single.ranks[0].retained_mark_bytes
+        );
+
+        for ranks in [1usize, 2] {
+            assert!(
+                model
+                    .cache_geometry(CacheOptions {
+                        coordinator_ranks: ranks,
+                        native_mtp_layers: 1,
+                        qwen_kv: kv,
+                        ..Default::default()
+                    })
+                    .is_err(),
+                "ranks={ranks} {kv:?} must refuse native MTP"
+            );
+        }
+    }
+    for ranks in [1usize, 2] {
+        assert!(
+            model
+                .cache_geometry(CacheOptions {
+                    coordinator_ranks: ranks,
+                    native_mtp_layers: 0,
+                    qwen_kv: GqaRowServingLayout::I8I4mr,
+                    ..Default::default()
+                })
+                .is_err(),
+            "ranks={ranks} must refuse i8:i4mr"
+        );
+    }
+}

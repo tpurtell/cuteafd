@@ -115,8 +115,9 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     if args.qwen4_moe_prefix_draft {
         super::check_draft_target(cfg.architecture, &args.engine)?;
         anyhow::ensure!(cfg.architecture == Qwen4Architecture::Moe && args.engine.draft.is_some()
+            && args.engine.kv_format.bms_layout().is_none()
             && !args.engine.mtp_fp8_head && args.prefix.prefix_partial == Toggle::Off,
-            "--qwen4-moe-prefix-draft requires the Qwen4 MoE external DFlash2 exact-prefix route");
+            "--qwen4-moe-prefix-draft requires the Qwen4 MoE external DFlash2 non-BMS exact-prefix route");
     }
     let block_drafts = if let Some(snapshot) = &args.engine.draft {
         super::check_draft_target(cfg.architecture, &args.engine)?;
@@ -129,7 +130,8 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     } else { None };
     if args.engine.kv_format.bms_layout().is_some() {
         anyhow::ensure!(args.engine.mtp == 0,
-            "{family} BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off");
+            "{family} BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR={}",
+            if cfg.architecture == Qwen4Architecture::Moe { "dflash2 or off" } else { "off" });
     }
     cuteafd_core::concurrency::validate(family, args.max_sequences as u64)?;
     args.prefix.resolve_entries(args.max_sequences as usize);

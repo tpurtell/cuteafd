@@ -29,17 +29,21 @@ qualification evidence; compact core views are not a serving commitment.
   prefill.
 - KV precision: `GQA_KV_CACHE=fp8|bf16|i8|i8:i4|i4|i4m|i8:i4m|i4mr` (default
   `fp8`), forwarded as `--gqa-kv-cache`. Every layout admits with its own native
-  record programs and record bytes. Opt-in rotated BMS `i4mr` is restricted to
-  1× RTX, 0 Sparks, `SPECULATOR=off`, `DECODE_ROWS <= 64`, and
-  `DECODE_GRAPH_BUCKETS != on` (MC quants and compact views are accepted on
-  that layout, unmeasured). On `Qwen/Qwen4-35B-A3B-FP8` (`1× RTX`, `0 Sparks`,
+  record programs and record bytes. Opt-in BMS (`i4m`, `i8:i4m`, and rotated
+  `i4mr`) runs across `1..=2` RTX (`ATTENTION_PLACEMENT=layers`, using global HF
+  `layer_idx` RHT-128 sign tables totaling 5,120 B across 10 full-attention
+  layers) and `0..=8` Sparks with `SPECULATOR=auto|dflash2|off`,
+  `DECODE_ROWS <= 64`, and `DECODE_GRAPH_BUCKETS != on` (native MTP stays
+  refused on BMS per RFC #402 C2; `QWEN4_MOE_PREFIX_DRAFT=on` stays non-BMS; MC
+  quants and compact views are accepted, unmeasured). On
+  `Qwen/Qwen4-35B-A3B-FP8` (`1× RTX`, `0 Sparks`, `SPECULATOR=off`,
   qualification commit `f5af44a49d` / SparkInfer `eb9e8c7d`), Standard-v2
   generated-row fidelity passes strict tier for `fp8` (decode top-1 `0.9611` /
   KL `0.0141`, prefill `0.9613` / `0.0137`), `i4m` (decode `0.9553` / `0.0171`,
   prefill `0.9581` / `0.0159`), and `i4mr` (decode `0.9559` / `0.0168`, prefill
   `0.9603` / `0.0155`, passing paired non-inferiority vs `i4m`), with `1.4852×`
-  admitted KV pool headroom (`4.21M -> 6.25M` tokens); quiet-host `i4mr`-vs-`fp8`
-  speed is unmeasured (`#493`).
+  admitted KV pool headroom (`4.21M -> 6.25M` tokens); quiet-host `i4mr`-vs-`fp8`,
+  DFlash2 + BMS, 2× RTX, and Spark `i4mr` speed is unmeasured (`#493`, `#788`).
 - Native Qwen4 MoE chat/tokenizer protocol accepts thinking off, low, high
   and xhigh, with the matching output parser. Bench/probe family metadata
   is distinct from Flash Next.
@@ -85,27 +89,32 @@ is a separate wide-TP experiment, not a v9 card target. No
 configuration here bypasses the Planned runtime status or the normal
 readiness/placement checks.
 
-**External DFlash2 drafter (#551, the default on 1× RTX with no Spark
-experts):** unset or `SPECULATOR=auto` on that layout, or an explicit
-`SPECULATOR=dflash2`, serves `RadixArk/Qwen4-35B-A3B-Dflash2` (pinned revision
-`162f0a55c9d0649a91eaf7d4514df15f6c5c95c8`) beside the target instead of
-native MTP. Its body runs in the checkpoint's BF16 through seven
+**External DFlash2 drafter (#551, #788, the default on 1× and 2× RTX with no
+Spark experts across both non-BMS and BMS KV caches):** unset or
+`SPECULATOR=auto` on those layouts, or an explicit `SPECULATOR=dflash2` (also
+accepted with `1..=8` Sparks), serves `RadixArk/Qwen4-35B-A3B-Dflash2` (pinned
+revision `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8`) beside the target instead
+of native MTP. Its body runs in the checkpoint's BF16 through seven
 `draft_bf16` projection programs in the Qwen4 MoE coordinator program kit; a
 kit built before them refuses the launch by program name. The drafter reads
 the hidden state the next layer reads (its attention site's mix of the four
 hyper-connection streams) after target layers 19, 23, 27, 31 and 35: in a
 256-token replay that source accepted 4.74 of 7 drafts per block against
 3.35 for the mean of the four streams and under 1.8 for any single stream.
-It keeps a 2048-token
-FP8 context ring per sequence, and proposes seven tokens a block through
-the target's embedding and BF16 head; the target verifies every token. A
+It keeps its own independent 2048-token
+`DRAFT_KV_CACHE=fp8|bf16|i8` (default `fp8`) context ring per sequence, and
+proposes seven tokens a block (clamped to `63 - p mod 64` per verify round on
+BMS pages, with post-accept seal and rejected-draft rollback) through
+the target's embedding and BF16 head; the target verifies every token. On 2×
+RTX the drafter lives beside the head on rank 0, and rank 1 layers write their
+taps over peer access ordered by the exit hop. A
 restored prefix starts the drafter's context empty at the restored
 frontier unless the experimental `QWEN4_MOE_PREFIX_DRAFT=on` keeps its
-ring marks; that opt-in follows the resolved speculator, so it works with
-the default here and is refused wherever the launch does not resolve to
-DFlash2. The drafter is refused with 2× RTX, BMS KV, or native MTP in the same
-launch; `SPECULATOR=mtp` or `off` overrides the default, and 2× RTX,
-Spark-expert and BMS KV launches keep the planner's automatic choice.
+ring marks; that opt-in follows the resolved speculator and stays restricted to
+1× RTX non-BMS exact-prefix launches. Native MTP stays refused alongside
+DFlash2 and on BMS KV (RFC #402 C2); `SPECULATOR=mtp` (non-BMS) or `off`
+overrides the default, and Spark-expert launches keep the planner's automatic
+choice (`off`).
 Measured on 1× RTX PRO 6000 (three interleaved rounds, 2026-12-10, not a
 quiet-window qualification): a median 390.8 tok/s at C1 and 1392 at C8,
 against 241.4 and 1054 for native MTP and 149.4 and 758.9 with speculation

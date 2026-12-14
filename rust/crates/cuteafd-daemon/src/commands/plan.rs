@@ -1033,8 +1033,12 @@ fn effective_rtx_sparks(args: &PlanArgs, cfg: &std::collections::BTreeMap<String
     let effective_sparks = if args.explicit_settings.contains("spark_ranks") {
         args.spark_ranks.unwrap_or(0)
     } else {
+        let host_count = cfg.get("SPARK_HOSTS")
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| v.split(',').filter(|h| !h.trim().is_empty()).count());
         cfg.get("SPARK_COUNT").filter(|v| !v.is_empty() && *v != "auto")
             .and_then(|v| v.parse::<usize>().ok())
+            .or(host_count)
             .or(args.spark_ranks)
             .unwrap_or(0)
     };
@@ -1066,12 +1070,10 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             if keys.is_empty() { "none".to_string() } else { keys.join(", ") });
     }
     let (effective_rtx, effective_sparks) = effective_rtx_sparks(args, cfg);
-    let has_spark_hosts = cfg.get("SPARK_HOSTS").is_some_and(|v| !v.trim().is_empty());
     let dense_qwen_public_i4mr = family == "qwen3_5"
         && effective_rtx == 1
         && set.gqa == Some(cuteafd_core::GqaKvFormat::uniform(KvPrecision::I4mr));
     let qwen4_moe_public_i4mr = family == "qwen4_moe"
-        && !has_spark_hosts
         && cuteafd_loader::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
             effective_rtx,
             effective_sparks,
@@ -1599,16 +1601,14 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             anyhow::bail!("unsupported --decode-rows={rows} for qwen3_5 (supported up to 64)");
         }
     }
-    if family == "qwen4_moe" && args.kv.qwen == cuteafd_core::GqaRowServingLayout::I4mr {
-        let (effective_rtx, effective_sparks) = effective_rtx_sparks(&args, &cfg);
-        let has_sparks = effective_sparks > 0
-            || cfg.get("SPARK_HOSTS").is_some_and(|v| !v.trim().is_empty());
-        if has_sparks
-            || !cuteafd_loader::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
-                effective_rtx, 0, args.kv.qwen,
-            )
-        {
-            cuteafd_core::require_p3d_row_serving("qwen4_moe", args.kv.qwen, None)?;
+    if family == "qwen4_moe" && args.kv.qwen.bms_layout().is_some() {
+        if args.kv.qwen == cuteafd_core::GqaRowServingLayout::I4mr {
+            let (effective_rtx, effective_sparks) = effective_rtx_sparks(&args, &cfg);
+            if !cuteafd_loader::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
+                effective_rtx, effective_sparks, args.kv.qwen,
+            ) {
+                cuteafd_core::require_p3d_row_serving("qwen4_moe", args.kv.qwen, None)?;
+            }
         }
         if let Some(rows) = args.decode_rows.as_option().filter(|&rows| rows > 64) {
             anyhow::bail!("unsupported --decode-rows={rows} for qwen4_moe (supported up to 64)");
@@ -2231,6 +2231,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         // only for the single-MTP-layer checkpoints its planner and resident loader accept.
         "qwen4_moe" if !args.no_speculator && args.speculator == "auto"
             && cfg.get("SPECULATOR").is_none_or(|value| value == "auto")
+            && args.kv.qwen.bms_layout().is_none()
             && args.native_mtp_layers > 0 && qwen4_moe_mtp_layout_qualified(args)
             && qwen4_moe_auto_mtp(snapshot, args.attention.core_view)? => "mtp",
         "deepseek_v4" | "deepseek_v41" if args.native_mtp_layers > 0 => "dspark",
@@ -2296,14 +2297,10 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
             }
         }
     }
-    if family == "qwen4_moe" && args.kv.qwen == cuteafd_core::GqaRowServingLayout::I4mr {
+    if family == "qwen4_moe" && args.kv.qwen.bms_layout().is_some() {
         anyhow::ensure!(
             args.speculator != "mtp",
-            "Qwen4 MoE BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off"
-        );
-        anyhow::ensure!(
-            args.speculator != "dflash2",
-            "Qwen4 MoE BMS KV cache refuses external DFlash2; set SPECULATOR=off"
+            "Qwen4 MoE BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=dflash2 or off"
         );
     }
     if family == "qwen3_5" && args.speculator == "mtp" {
@@ -7803,23 +7800,23 @@ mod tests {
                 assert_needs_bms_rollout(err, &format!("{family} {rotated}"));
             }
         }
-        // #493: 1xRTX 0-Spark Qwen4-MoE promotes uniform i4mr publicly while keeping i8:i4mr,
-        // 2xRTX, and Spark topologies refused (note `resolved_kv` defaults to 6 Sparks unless
-        // `SPARK_COUNT=0` is set).
-        assert_eq!(
-            resolved_kv("qwen4_moe", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1"), ("SPARK_COUNT", "0")]).unwrap().qwen,
-            GqaRowServingLayout::I4mr,
-        );
-        assert_eq!(
-            resolved_kv("qwen4_moe", &[("GQA_KV_CACHE", "i4mr:i4mr"), ("RTX_GPUS", "1"), ("SPARK_COUNT", "0")]).unwrap().qwen,
-            GqaRowServingLayout::I4mr,
-        );
+        // #493, #788: Qwen4-MoE promotes uniform i4mr across 1..=2 RTX and 0..=8 Sparks while
+        // keeping i8:i4mr and out-of-range RTX/Spark counts fail-closed.
+        for (label, extra) in [
+            ("1xRTX 0-Spark i4mr", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1"), ("SPARK_COUNT", "0")][..]),
+            ("1xRTX 0-Spark i4mr:i4mr", &[("GQA_KV_CACHE", "i4mr:i4mr"), ("RTX_GPUS", "1"), ("SPARK_COUNT", "0")][..]),
+            ("2xRTX 0-Spark i4mr", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "2"), ("SPARK_COUNT", "0")][..]),
+            ("1xRTX default-6-sparks i4mr", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1")][..]),
+            ("1xRTX spark1 i4mr", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1"), ("SPARK_COUNT", "1")][..]),
+            ("2xRTX spark4 i4mr", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "2"), ("SPARK_COUNT", "4")][..]),
+            ("1xRTX spark_hosts i4mr", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1"), ("SPARK_HOSTS", "ostrich")][..]),
+        ] {
+            assert_eq!(resolved_kv("qwen4_moe", extra).unwrap().qwen, GqaRowServingLayout::I4mr, "{label}");
+        }
         for (label, extra) in [
             ("qwen4_moe i8:i4mr", &[("GQA_KV_CACHE", "i8:i4mr"), ("RTX_GPUS", "1"), ("SPARK_COUNT", "0")][..]),
-            ("qwen4_moe 2xRTX i4mr", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "2"), ("SPARK_COUNT", "0")][..]),
-            ("qwen4_moe default-6-sparks i4mr", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1")][..]),
-            ("qwen4_moe spark1 i4mr", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1"), ("SPARK_COUNT", "1")][..]),
-            ("qwen4_moe spark_hosts i4mr", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1"), ("SPARK_COUNT", "0"), ("SPARK_HOSTS", "ostrich")][..]),
+            ("qwen4_moe 3xRTX i4mr", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "3"), ("SPARK_COUNT", "0")][..]),
+            ("qwen4_moe 9-sparks i4mr", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1"), ("SPARK_COUNT", "9")][..]),
         ] {
             assert_needs_bms_rollout(resolved_kv("qwen4_moe", extra).unwrap_err(), label);
         }
@@ -7928,34 +7925,44 @@ mod tests {
             assert!(has_typed, "{context}: expected NeedsBmsRollout, got {err:#}");
         };
 
-        // Positive: 1xRTX 0-Spark qwen4_moe i4mr and i4mr:i4mr, DECODE_ROWS<=64, SPECULATOR=off (including VISION=spark, matching i4m).
-        run_settings_only(&["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=0"]).unwrap();
-        run_settings_only(
-            &["--speculator", "off"],
-            &["GQA_KV_CACHE=i4mr:i4mr", "RTX_GPUS=1", "SPARK_COUNT=0", "DECODE_ROWS=64", "DECODE_GRAPH_BUCKETS=off"],
-        ).unwrap();
-        run_settings_only(&["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "VISION=spark"]).unwrap();
-
-        // Negative: 2xRTX, Sparks, Spark hosts, and i8:i4mr fail closed.
+        // Positive (#493, #788): 1x/2x RTX, 0..=8 Sparks, DECODE_ROWS<=64, SPECULATOR=off|dflash2|auto across i4m, i8:i4m, i4mr.
         for (label, extra, cfg) in [
-            ("2xRTX cfg", &["--speculator", "off"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=2"][..]),
-            ("2xRTX cli", &["--rtx", "2", "--speculator", "off"][..], &["GQA_KV_CACHE=i4mr"][..]),
-            ("spark1 cfg", &["--speculator", "off"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=1"][..]),
-            ("spark_hosts cfg", &["--speculator", "off"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_HOSTS=ostrich"][..]),
+            ("1xRTX i4mr off", &["--speculator", "off"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=0"][..]),
+            ("1xRTX i4mr:i4mr dflash2", &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr:i4mr", "RTX_GPUS=1", "SPARK_COUNT=0", "DECODE_ROWS=64", "DECODE_GRAPH_BUCKETS=off"][..]),
+            ("1xRTX i4mr auto", &["--speculator", "auto"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=0"][..]),
+            ("1xRTX i4mr vision spark", &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "VISION=spark"][..]),
+            ("2xRTX cfg i4mr dflash2", &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=2", "SPARK_COUNT=0"][..]),
+            ("2xRTX cli i4mr dflash2", &["--rtx", "2", "--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr"][..]),
+            ("1xRTX spark1 i4mr dflash2", &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=1"][..]),
+            ("1xRTX spark_hosts i4mr dflash2", &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_HOSTS=ostrich"][..]),
+            ("2xRTX spark4 i4mr dflash2", &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=2", "SPARK_COUNT=4"][..]),
+            ("2xRTX i4m dflash2", &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4m", "RTX_GPUS=2", "SPARK_COUNT=0"][..]),
+            ("2xRTX i8:i4m dflash2", &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i8:i4m", "RTX_GPUS=2", "SPARK_COUNT=0"][..]),
+        ] {
+            run_settings_only(extra, cfg).unwrap_or_else(|e| panic!("{label}: {e:#}"));
+        }
+
+        // Negative: i8:i4mr, >2 RTX, and >8 Sparks fail closed with NeedsBmsRollout.
+        for (label, extra, cfg) in [
             ("i8:i4mr", &["--speculator", "off"][..], &["GQA_KV_CACHE=i8:i4mr", "RTX_GPUS=1"][..]),
+            ("3xRTX cfg", &["--speculator", "off"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=3"][..]),
+            ("3xRTX cli", &["--rtx", "3", "--speculator", "off"][..], &["GQA_KV_CACHE=i4mr"][..]),
+            ("spark9 cfg", &["--speculator", "off"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=9"][..]),
         ] {
             assert_needs_bms_rollout(run_settings_only(extra, cfg).unwrap_err(), label);
         }
 
-        // Negative: DECODE_ROWS > 64, DECODE_GRAPH_BUCKETS=on, native MTP, external DFlash2.
-        let wide = run_settings_only(&["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "DECODE_ROWS=128"]).unwrap_err();
-        assert!(format!("{wide:#}").contains("supported up to 64"), "{wide:#}");
-        let buckets = run_settings_only(&["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "DECODE_GRAPH_BUCKETS=on"]).unwrap_err();
-        assert!(format!("{buckets:#}").contains("Qwen4 BMS live decode is unqualified"), "{buckets:#}");
-        let mtp = run_settings_only(&["--speculator", "mtp"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1"]).unwrap_err();
-        assert!(format!("{mtp:#}").contains("refuses native MTP"), "{mtp:#}");
-        let dflash = run_settings_only(&["--speculator", "dflash2"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1"]).unwrap_err();
-        assert!(format!("{dflash:#}").contains("refuses external DFlash2"), "{dflash:#}");
+        // Negative: DECODE_ROWS > 64, DECODE_GRAPH_BUCKETS=on, native MTP, and warm prefix stay refused on all BMS layouts.
+        for kv in ["i4m", "i8:i4m", "i4mr"] {
+            let wide = run_settings_only(&["--speculator", "off"], &[&format!("GQA_KV_CACHE={kv}"), "RTX_GPUS=1", "DECODE_ROWS=128"]).unwrap_err();
+            assert!(format!("{wide:#}").contains("supported up to 64"), "{kv}: {wide:#}");
+            let buckets = run_settings_only(&["--speculator", "off"], &[&format!("GQA_KV_CACHE={kv}"), "RTX_GPUS=1", "DECODE_GRAPH_BUCKETS=on"]).unwrap_err();
+            assert!(format!("{buckets:#}").contains("Qwen4 BMS live decode is unqualified"), "{kv}: {buckets:#}");
+            let mtp = run_settings_only(&["--speculator", "mtp"], &[&format!("GQA_KV_CACHE={kv}"), "RTX_GPUS=1"]).unwrap_err();
+            assert!(format!("{mtp:#}").contains("refuses native MTP"), "{kv}: {mtp:#}");
+            let warm = run_settings_only(&["--speculator", "dflash2", "--qwen4-moe-prefix-draft"], &[&format!("GQA_KV_CACHE={kv}"), "RTX_GPUS=1"]).unwrap_err();
+            assert!(format!("{warm:#}").contains("non-BMS"), "{kv}: {warm:#}");
+        }
     }
 
     #[test]

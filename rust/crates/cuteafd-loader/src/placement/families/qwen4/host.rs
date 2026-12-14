@@ -339,7 +339,7 @@ pub fn prefix_geometry(cfg: &Qwen4Config, layers: usize, mtp: bool,
 }
 
 /// Header-only host prefix geometry allowing rotated BMS `i4mr` when the caller
-/// has already admitted the qualified 1-RTX 0-Spark Qwen4 MoE topology.
+/// has already admitted a qualified Qwen4 MoE topology (`is_public_rht128_i4mr`).
 pub fn prefix_geometry_for_moe_rht128(
     cfg: &Qwen4Config,
     layers: usize,

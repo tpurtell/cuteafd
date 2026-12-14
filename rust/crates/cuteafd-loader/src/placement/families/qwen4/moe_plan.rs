@@ -1219,16 +1219,16 @@ pub struct QwenMoe<'a> {
     compact: Option<CompactCore>,
 }
 
-/// True iff `(rtx, sparks, kv_format)` is in the publicly promoted `1×RTX` Qwen4 MoE
-/// rotated-BMS (`i4mr`) opt-in scope (#493): single RTX coordinator, zero Sparks, uniform
-/// `GQA_KV_CACHE=i4mr`. Every other tuple (`i8:i4mr`, `2×RTX`, Spark topologies, etc.)
-/// returns `false` and stays fail-closed (`NeedsBmsRollout`).
+/// True iff `(rtx, sparks, kv_format)` is in the publicly promoted Qwen4 MoE
+/// rotated-BMS (`i4mr`) opt-in scope (#493, #788): 1 or 2 RTX coordinators, 0..=8 Sparks,
+/// uniform `GQA_KV_CACHE=i4mr`. Every other tuple (`i8:i4mr`, `rtx == 0`, `rtx > 2`,
+/// `sparks > 8`, etc.) returns `false` and stays fail-closed (`NeedsBmsRollout`).
 pub fn is_public_rht128_i4mr(
     rtx: usize,
     sparks: usize,
     kv_format: GqaRowServingLayout,
 ) -> bool {
-    rtx == 1 && sparks == 0 && kv_format == GqaRowServingLayout::I4mr
+    (1..=2).contains(&rtx) && sparks <= 8 && kv_format == GqaRowServingLayout::I4mr
 }
 
 impl<'a> QwenMoe<'a> {
@@ -1247,8 +1247,8 @@ impl<'a> QwenMoe<'a> {
         Self::new_inner(model, shape, budgets, expert, core, pending_code, blas_head, allow_rotated_i4mr)
     }
 
-    /// Crate-private BMS candidate constructor admitting rotated `i4mr` across all layouts for
-    /// tests while public `new()` restricts `i4mr` to `1×RTX 0-Spark` (`is_public_rht128_i4mr`)
+    /// Crate-private BMS candidate constructor admitting rotated `i4mr` for tests while public
+    /// `new()` restricts `i4mr` to `1..=2` RTX and `0..=8` Sparks (`is_public_rht128_i4mr`)
     /// and keeps `i8:i4mr`, native MTP, `live_core`, and `decode_rows > 64` refused everywhere.
     #[cfg(test)]
     pub(crate) fn new_bms_candidate(
@@ -1327,7 +1327,7 @@ impl<'a> QwenMoe<'a> {
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
         if s.kv_format.bms_layout().is_some() {
-            ensure!(!s.mtp, "Qwen4 MoE BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off");
+            ensure!(!s.mtp, "Qwen4 MoE BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=dflash2 or off");
             ensure!(s.decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
                 "{}", cuteafd_core::BmsError::DecodeRows(s.decode_rows));
             crate::families::qwen4::require_bms_programs("qwen4_moe", "qwen4moe", s.kv_format, |name| core.contains(name))?;
@@ -1453,14 +1453,15 @@ impl<'a> QwenMoe<'a> {
             ensure!(!s.live_core, "Qwen4 MoE B15 live buckets require the measured target without an external drafter");
             self.graph_census = GraphReserveSource::Default;
         }
-        ensure!((1..=2).contains(&s.rtx) && !s.mtp && s.kv_format.bms_layout().is_none(),
-            "Qwen4 MoE DFlash2 needs one or two RTX coordinators without native MTP or BMS KV");
+        ensure!((1..=2).contains(&s.rtx) && !s.mtp,
+            "Qwen4 MoE DFlash2 needs one or two RTX coordinators without native MTP");
         ensure!(drafter.context_slots >= s.sequences as usize && drafter.sequences >= 1,
             "Qwen4 MoE DFlash2 context slots below the admitted sequences");
         if let Some((layout, marks)) = drafter.warm {
             // The exact warm ring stays on the sole coordinator mark owner (as `target_mark_stride`
-            // and the daemon require); only the cold drafter takes the 2 RTX head owner.
-            ensure!(s.rtx == 1, "Qwen4 MoE warm DFlash2 requires one RTX coordinator");
+            // and the daemon require); only the cold drafter takes the 2 RTX head owner or BMS KV.
+            ensure!(s.rtx == 1 && s.kv_format.bms_layout().is_none(),
+                "Qwen4 MoE warm DFlash2 requires one RTX coordinator without BMS KV");
             let target = prefix_geometry(&self.model.model.geometry, self.model.model.geometry.layers, false, s.kv_format)?;
             let combined = layout.host_geometry(target)?.mark_bytes;
             ensure!(marks.mark_bytes == combined && marks.slots == u64::from(s.retained_marks)
@@ -6661,33 +6662,74 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn qwen4_moe_rht128_i4mr_admits_1rtx_0spark_publicly_and_keeps_other_topologies_fail_closed_on_59_and_87_kits() -> Result<()> {
+    fn qwen4_moe_rht128_i4mr_admits_1_and_2rtx_sparks_and_dflash2_publicly_and_keeps_out_of_scope_fail_closed() -> Result<()> {
         let (_dir, expert, core, model) = fixture()?;
         let core_56 = core.with_bms_exports();
         let core_59 = core.with_bms_rht128_exports();
         let core_87 = core.with_live_and_bms_rht128_exports();
 
-        // 1. Public QwenMoe::new admits 1-RTX 0-Spark i4mr on 59/87 kits while keeping
-        //    i8:i4mr, 2-RTX i4mr, and Spark i4mr fail-closed (NeedsBmsRollout).
-        let s_pub_ok = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::I4mr);
-        let pub_solved = recipe(&model, &s_pub_ok, sampled_budgets(&s_pub_ok), &expert, &core_59)?.admit()?;
-        assert!(pub_solved.facts.allocations.iter().any(|a|
-            a.location == Location::coordinator(0)
-            && a.group == cuteafd_core::RHT128_SIGN_TABLES_OWNER
-            && a.bytes == 5_120
-        ), "public 1-RTX 0-Spark i4mr must charge exact 5,120 B rht128-sign-tables");
-        for bad in [
-            text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::I8I4mr),
-            text(2, 0, Some(40), false, 4096, 1, GqaRowServingLayout::I4mr),
-            text(1, 1, Some(40), false, 4096, 1, GqaRowServingLayout::I4mr),
-        ] {
-            let err = recipe(&model, &bad, sampled_budgets(&bad), &expert, &core_59).err()
-                .expect("public QwenMoe::new must refuse i8:i4mr, 2-RTX i4mr, and Spark i4mr");
-            assert!(err.to_string().contains("BMS page format"), "{bad:?}: {err:#}");
+        // 0. Public predicate matrix (#788): 1..=2 RTX and 0..=8 Sparks for uniform i4mr only.
+        for rtx in [1usize, 2] {
+            for sparks in [0usize, 1, 4, 8] {
+                assert!(is_public_rht128_i4mr(rtx, sparks, GqaRowServingLayout::I4mr), "rtx={rtx} sparks={sparks}");
+                assert!(!is_public_rht128_i4mr(rtx, sparks, GqaRowServingLayout::I8I4mr));
+                assert!(!is_public_rht128_i4mr(rtx, sparks, GqaRowServingLayout::I4m));
+            }
         }
+        assert!(!is_public_rht128_i4mr(0, 0, GqaRowServingLayout::I4mr));
+        assert!(!is_public_rht128_i4mr(3, 0, GqaRowServingLayout::I4mr));
+        assert!(!is_public_rht128_i4mr(1, 9, GqaRowServingLayout::I4mr));
+        assert!(!is_public_rht128_i4mr(2, 9, GqaRowServingLayout::I4mr));
+
+        // 1. Public QwenMoe::new admits 1-RTX, 2-RTX, and RTX+Sparks i4mr on 59/87 kits,
+        //    with and without external DFlash2, with exact per-rank 5,120 B rht128-sign-tables
+        //    and other_bytes == 0; i8:i4mr remains fail-closed (NeedsBmsRollout).
+        for (label, rtx, sparks, onboard) in [
+            ("1rtx-0spark", 1usize, 0usize, Some(40usize)),
+            ("2rtx-0spark", 2, 0, Some(40)),
+            ("1rtx-1spark", 1, 1, Some(0)),
+            ("2rtx-2spark", 2, 2, Some(20)),
+        ] {
+            for kv in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m, GqaRowServingLayout::I4mr] {
+                let shape = text(rtx, sparks, onboard, false, 4096, 1, kv);
+                let drafter = b15_test_drafter(&model, &shape)?;
+                for drafted in [false, true] {
+                    let mut plan = recipe(&model, &shape, sampled_budgets(&shape), &expert, &core_59)?;
+                    if drafted {
+                        plan = plan.with_drafter(drafter.clone())?;
+                    }
+                    let solved = plan.admit()?;
+                    let mut total_signs = 0u64;
+                    for rank in 0..rtx {
+                        let items = solved.items(Location::coordinator(rank as u8))?;
+                        if let Some(signs) = items.iter().find(|i| i.group == cuteafd_core::RHT128_SIGN_TABLES_OWNER) {
+                            total_signs += signs.bytes;
+                        }
+                        let bd = crate::placement::reserve::breakdown(
+                            format!("rtx{rank}"), cuteafd_core::memory_policy::DeviceKind::Gpu, 96 << 30, 0, &items,
+                        );
+                        assert_eq!(bd.other_bytes, 0, "{label} {kv:?} drafted={drafted} rtx{rank}");
+                    }
+                    let expected_signs = if kv == GqaRowServingLayout::I4mr { 5_120 } else { 0 };
+                    assert_eq!(total_signs, expected_signs, "{label} {kv:?} drafted={drafted}");
+                    let draft_items: Vec<_> = solved.facts.allocations.iter()
+                        .filter(|a| a.id.contains(".dflash2.")).collect();
+                    if drafted {
+                        assert!(!draft_items.is_empty(), "{label} {kv:?} missing dflash2 owners");
+                        assert!(draft_items.iter().all(|a| a.location == Location::coordinator(0)),
+                            "{label} {kv:?} dflash2 owners must stay on rtx0");
+                    } else {
+                        assert!(draft_items.is_empty(), "{label} {kv:?} unexpected dflash2 owners");
+                    }
+                }
+            }
+        }
+        let s_i8r = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::I8I4mr);
+        let pub_i8r_err = recipe(&model, &s_i8r, sampled_budgets(&s_i8r), &expert, &core_59).err()
+            .expect("public QwenMoe::new must refuse i8:i4mr");
+        assert!(pub_i8r_err.to_string().contains("BMS page format"), "{pub_i8r_err:#}");
 
         // 2. Private candidate refuses i8:i4mr, native MTP, live_core, and 56-kit missing the 3 i4mr exports.
-        let s_i8r = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::I8I4mr);
         let i8r_err = QwenMoe::new_bms_candidate(
             &model, &s_i8r, sampled_budgets(&s_i8r), &expert, &core_59, code(&s_i8r), BlasHead::TensorLt,
         ).err().expect("private candidate must still refuse i8:i4mr");
@@ -6698,7 +6740,7 @@ pub(crate) mod tests {
         let mtp_err = QwenMoe::new_bms_candidate(
             &model, &s_mtp, sampled_budgets(&s_mtp), &expert, &core_59, code(&s_mtp), BlasHead::TensorLt,
         ).err().expect("private candidate must refuse native MTP");
-        assert!(mtp_err.to_string().contains("SPECULATOR=off"), "mtp: {mtp_err:#}");
+        assert!(mtp_err.to_string().contains("refuses native MTP"), "mtp: {mtp_err:#}");
 
         let mut s_live = s1.clone();
         s_live.graphs = true;
@@ -6715,7 +6757,7 @@ pub(crate) mod tests {
             .unwrap_or_else(|| panic!("expected BmsKernelsNotExported, got {missing_err:#}"));
         assert_eq!((missing.family, missing.key, missing.choice), ("qwen4_moe", "GQA_KV_CACHE", "i4mr"));
 
-        // 3. 62-program and 91-program kits admit i4mr privately with exact 5,120 B RHT-128 sign tables,
+        // 3. 62-program and 91-program kits admit i4mr publicly with exact 5,120 B RHT-128 sign tables,
         //    other_bytes == 0, load-only pinned staging, and reused base i4m sealers.
         let want_i4mr = crate::families::qwen4::bms_programs("qwen4moe", GqaRowServingLayout::I4mr);
         assert_eq!(want_i4mr, vec![
@@ -6726,9 +6768,7 @@ pub(crate) mod tests {
             "qwen4moe_bms_seal_from_kv_i4m",
         ]);
         for kit_core in [&core_59, &core_87] {
-            let solved = QwenMoe::new_bms_candidate(
-                &model, &s1, sampled_budgets(&s1), &expert, kit_core, code(&s1), BlasHead::TensorLt,
-            )?.admit()?;
+            let solved = recipe(&model, &s1, sampled_budgets(&s1), &expert, kit_core)?.admit()?;
             let gpu0 = solved.items(Location::coordinator(0))?;
             let signs = gpu0.iter().find(|i| i.group == cuteafd_core::RHT128_SIGN_TABLES_OWNER)
                 .expect("1-RTX Qwen4-MoE i4mr must charge rht128-sign-tables");
@@ -6749,11 +6789,9 @@ pub(crate) mod tests {
             assert!(!selected.names.iter().any(|n| n.ends_with("_live")));
         }
 
-        // 4. 2-RTX Qwen4-MoE i4mr splits exact 5,120 B across ranks with other_bytes == 0.
+        // 4. 2-RTX Qwen4-MoE i4mr splits exact 5,120 B across ranks publicly with other_bytes == 0.
         let s2 = text(2, 0, Some(40), false, 4096, 1, GqaRowServingLayout::I4mr);
-        let solved2 = QwenMoe::new_bms_candidate(
-            &model, &s2, sampled_budgets(&s2), &expert, &core_59, code(&s2), BlasHead::TensorLt,
-        )?.admit()?;
+        let solved2 = recipe(&model, &s2, sampled_budgets(&s2), &expert, &core_59)?.admit()?;
         let mut total_signs = 0u64;
         for rank in 0u8..2 {
             let items = solved2.items(Location::coordinator(rank))?;
@@ -6767,7 +6805,27 @@ pub(crate) mod tests {
         }
         assert_eq!(total_signs, 5_120);
 
-        // 5. FP8 on 62/91 kits selects zero i4mr or bms programs and charges 0 B RHT-128.
+        // 5. Warm DFlash2 on BMS remains refused (warm ring requires non-BMS target KV).
+        let mut warm_drafter = b15_test_drafter(&model, &s1)?;
+        let parsed = crate::families::qwen4::draft_prefix::ParsedDrafter::from_value(
+            &serde_json::from_str(include_str!("../../../../tests/fixtures/qwen4_dflash2_config.json"))?,
+        )?;
+        let warm_layout = crate::families::qwen4::draft_prefix::WarmRingLayout::new(
+            parsed.config(), cuteafd_core::GqaPlaneKvLayout::Fp8,
+        )?;
+        let target_geom = prefix_geometry_for_moe_rht128(model.geometry(), model.geometry().layers, false, s1.kv_format, true)?;
+        let combined_bytes = warm_layout.host_geometry(target_geom)?.mark_bytes;
+        warm_drafter.warm = Some((warm_layout, crate::families::qwen4::draft_prefix::CombinedMarks {
+            mark_bytes: combined_bytes,
+            slots: u64::from(s1.retained_marks),
+            owner_bytes: combined_bytes * u64::from(s1.retained_marks),
+        }));
+        let warm_err = recipe(&model, &s1, sampled_budgets(&s1), &expert, &core_59)?
+            .with_drafter(warm_drafter).err()
+            .expect("warm DFlash2 must stay refused on BMS");
+        assert!(warm_err.to_string().contains("without BMS KV"), "{warm_err:#}");
+
+        // 6. FP8 on 62/91 kits selects zero i4mr or bms programs and charges 0 B RHT-128.
         let fp8 = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
         for kit_core in [&core_59, &core_87] {
             let solved_fp8 = recipe(&model, &fp8, sampled_budgets(&fp8), &expert, kit_core)?.admit()?;

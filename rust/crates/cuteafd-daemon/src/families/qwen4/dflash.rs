@@ -263,6 +263,19 @@ fn chunk_ready(seq: &mut MtpSeq, start: usize, next: Option<u32>) {
     block.anchor = next;
 }
 
+/// True iff the slot's current binding already eagerly committed `[end - rows, end)`
+/// (e.g., row-by-row or BMS-piece `score_rows` before `prefill_chunk`). Checking the
+/// binding-scoped `certified` interval on both warm and cold paths prevents a reused
+/// slot's stale `cold_end` from skipping a fresh `start == 0` commit AND prevents a
+/// multi-piece BMS `score_appended` at `start == 0` from overwriting earlier pieces with
+/// only the final piece's `tap[0..]` rows (#788).
+fn chunk_eagerly_committed(state: Option<SlotCommit>, end: usize, rows: usize) -> bool {
+    state
+        .and_then(|s| s.certified)
+        .filter(|interval| interval.bounds().end == end)
+        .is_some_and(|valid| valid.covers(end - rows, end))
+}
+
 /// After the prefill of `chunk` (tokens from position `start`), whose tail the
 /// engine tapped into tap rows `0..`: commits that tail as context. A chunk an
 /// eager append already committed row by row ([`score_rows`]) is left as it is.
@@ -273,12 +286,8 @@ pub(crate) fn prefill_chunk(engine: &Qwen4Engine<'_>, placement: &Qwen4Placement
     ensure!(!chunk.is_empty() && placement.len == end, "Qwen4 DFlash2 prefill differs from the committed target frontier");
     let slot = slot(placement)?;
     let rows = chunk.len().min(TAP_ROWS);
-    let eager = if draft.warm.is_some() {
-        draft.certified(slot, end).is_some_and(|valid| valid.covers(end - rows, end))
-    } else {
-        draft.committed.borrow().get(slot).map(|state| state.cold_end) == Some(end)
-    };
-    if !eager || start == 0 {
+    let eager = chunk_eagerly_committed(draft.committed.borrow().get(slot).copied(), end, rows);
+    if !eager {
         draft.commit(slot, 0, end - rows, rows)?;
     }
     chunk_ready(seq, start, next);
@@ -506,5 +515,29 @@ mod tests {
         seq.restored(40);
         chunk_ready(&mut seq, 40, Some(5));
         assert_eq!((seq.block.valid_from, seq.pending_rows()), (40, 1));
+    }
+
+    #[test]
+    fn bms_multi_piece_eager_append_at_start_zero_is_not_clobbered_by_prefill_chunk() -> Result<()> {
+        let mut state = SlotCommit::default();
+        // A prior request on the same slot ended at 80; fresh bind clears certified
+        // while leaving cold_end = 80, so a normal prefill at start=0 MUST commit.
+        state.update(0, 80, || Ok(()))?;
+        state.bind();
+        assert!(!chunk_eagerly_committed(Some(state), 80, 80),
+            "fresh bind must not skip prefill_chunk commit on stale cold_end");
+        // Multi-piece BMS score_appended starting at 0 (0..64, then 64..80) commits
+        // via score_rows; prefill_chunk must recognize it as already committed so it
+        // does not overwrite 0..80 from tap[0..80] (which only holds 64..80).
+        state.update(0, 64, || Ok(()))?;
+        state.update(64, 16, || Ok(()))?;
+        assert!(chunk_eagerly_committed(Some(state), 80, 80));
+        // A mid-page restore at 50 followed by BMS pieces 50..64 and 64..100 likewise.
+        state.restore_cold(50);
+        assert!(!chunk_eagerly_committed(Some(state), 100, 50));
+        state.update(50, 14, || Ok(()))?;
+        state.update(64, 36, || Ok(()))?;
+        assert!(chunk_eagerly_committed(Some(state), 100, 50));
+        Ok(())
     }
 }

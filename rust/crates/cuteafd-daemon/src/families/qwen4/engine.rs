@@ -1977,10 +1977,9 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     /// Private BMS candidate constructor admitting rotated `i4mr` across all layouts while public
-    /// [`Self::new_placed_with_decode_rows`] restricts `i4mr` to `1×RTX 0-Spark` Qwen4 MoE
-    /// (`is_public_rht128_i4mr`) and keeps FlashNext, `2×RTX`, Spark `i4mr`, `i8:i4mr`, native
-    /// MTP, and `decode_rows > 64` refused everywhere. Compiled only with
-    /// `--features bms-rht128-candidate`.
+    /// [`Self::new_placed_with_decode_rows`] enforces `is_public_rht128_i4mr` (`1..=2` RTX,
+    /// `0..=8` Sparks on Qwen4 MoE) and keeps FlashNext, `i8:i4mr`, native MTP, and
+    /// `decode_rows > 64` refused everywhere. Compiled only with `--features bms-rht128-candidate`.
     #[cfg(feature = "bms-rht128-candidate")]
     #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn new_bms_candidate_placed_with_decode_rows(library: &'a NativeLibrary, cfg: Qwen4Config, weights: Qwen4Weights<'a>,
@@ -2384,7 +2383,7 @@ impl<'a> Qwen4Engine<'a> {
                     && cuteafd_loader::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
                         self.gdn_banks.len(), sparks, self.kv_format,
                     ),
-                "Qwen4 MoE GQA_KV_CACHE=i4mr requires 1x RTX with local experts (0 Sparks)"
+                "Qwen4 MoE GQA_KV_CACHE=i4mr requires 1..=2 RTX coordinators and 0..=8 Sparks"
             );
         }
         if self.gdn_banks.len() == 2 {
@@ -3421,6 +3420,12 @@ impl<'a> Qwen4Engine<'a> {
         let forced_first: CheckedForced<'_> = forced.map(|_| &forced_first_fn as &dyn Fn(usize) -> Result<Option<Vec<u8>>>);
         let first_logits_req = if straddled_device { first_head } else { 0 };
         let first_visit = prepared.map(|p| p.visit(0)).transpose()?;
+        // Scope DFlash2 tap rows across both BMS split chunks so chunk 2 does not overwrite
+        // chunk 1's tail rows in tap[0..] on a mid-page prefix-cache resume (#788).
+        let first_taps = self.dflash.get().is_some().then(|| {
+            *self.tap_spans.borrow_mut() = Some(unit_tap_span(t, &(0..lead)).into_iter().collect());
+            ClearTapSpans(&self.tap_spans)
+        });
         let first = if on_layer.is_some() {
             let mut capture = |layer: usize, bytes: &[u8]| -> Result<()> {
                 if first_layers.len() <= layer {
@@ -3434,6 +3439,7 @@ impl<'a> Qwen4Engine<'a> {
         } else {
             self.prefill_device_chunk(placement, &tokens[..lead], call_end, &mut None, forced_first, first_logits_req, first_visit.as_ref())?
         };
+        drop(first_taps);
         if first.is_none() {
             return Ok(None);
         }
@@ -3449,6 +3455,10 @@ impl<'a> Qwen4Engine<'a> {
         let forced_second: CheckedForced<'_> = forced.map(|_| &forced_second_fn as &dyn Fn(usize) -> Result<Option<Vec<u8>>>);
         let second_logits_req = if scoring.is_some() || straddled_device { 0 } else { second_head };
         let second_visit = prepared.map(|p| p.visit(1)).transpose()?;
+        let second_taps = self.dflash.get().is_some().then(|| {
+            *self.tap_spans.borrow_mut() = Some(unit_tap_span(t, &(lead..t)).into_iter().collect());
+            ClearTapSpans(&self.tap_spans)
+        });
         let second = if let Some(user_hook) = on_layer.as_deref_mut() {
             let mut stitch = |layer: usize, second_bytes: &[u8]| -> Result<()> {
                 let mut combined = first_layers
@@ -3463,6 +3473,7 @@ impl<'a> Qwen4Engine<'a> {
         } else {
             self.prefill_device_chunk(placement, &tokens[lead..], call_end, &mut None, forced_second, second_logits_req, second_visit.as_ref())?
         };
+        drop(second_taps);
         if second.is_none() {
             return Ok(None);
         }
@@ -3702,9 +3713,9 @@ impl<'a> Qwen4Engine<'a> {
 
     /// Installs the external drafter once the target and its workspaces are resident.
     pub(super) fn install_dflash(&self, draft: super::dflash::Qwen4Dflash<'a>) -> Result<()> {
-        ensure!(self.weights.mtp.is_none() && self.bms.is_none()
+        ensure!(self.weights.mtp.is_none()
             && (self.gdn_banks.len() == 1 || self.gdn_banks.len() == 2 && self.hops.is_some()),
-            "Qwen4 DFlash2 needs one or two RTX coordinators without native MTP or BMS KV");
+            "Qwen4 DFlash2 needs one or two RTX coordinators without native MTP");
         ensure!(draft.tapped_layers().all(|layer| layer + 1 < self.weights.layers.len()
             && !self.cfg.ple_layers.contains(&(layer + 1))),
             "Qwen4 DFlash2 taps a layer whose successor is absent or adds its PLE in place");

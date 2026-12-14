@@ -822,4 +822,128 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn qwen4_moe_dflash2_bms_page_clamp_post_accept_seal_and_rejected_rollback() -> Result<()> {
+        use crate::shared::bms_seal::{commit_seals, BmsSeal, FROM_STAGING};
+        use crate::shared::draft::length::DraftLength;
+        use cuteafd_core::KV_BMS_SEAL_ROWS;
+
+        let dflash_depth = 7usize; // RadixArk/Qwen4-35B-A3B-Dflash2: block=8 => 7 draft tokens
+        let units: Vec<u32> = vec![10, 21, 32, 43];
+
+        // 1. Page-boundary draft clamp across positions 56..=68 and 120..=132:
+        //    no verify round (1 anchor + drafts) ever crosses a 64-token BMS page boundary.
+        for pos in (56..=68).chain(120..=132) {
+            let max_draft = DraftLength::page_clamp(true, pos);
+            let allowed = dflash_depth.min(max_draft);
+            let verify_end = pos + 1 + allowed;
+            assert_eq!(pos / KV_BMS_SEAL_ROWS, (verify_end - 1) / KV_BMS_SEAL_ROWS,
+                "pos={pos} allowed={allowed} verify_end={verify_end} crossed 64-token BMS page boundary");
+            if pos % KV_BMS_SEAL_ROWS == 63 {
+                assert_eq!(allowed, 0, "at pos={pos} (last row of page), 0 drafts allowed");
+            }
+        }
+
+        // 2. Rejected-draft rollback + post-accept seal ordering:
+        //    Start at pos=60 -> clamp allows 3 drafts (verify rows 60, 61, 62, 63).
+        //    Suppose only 2 rows are kept (anchor + 1 draft accepted; 2 drafts rejected).
+        //    Committed frontier advances 60 -> 62: ZERO seals emitted (rejected rows 62..64
+        //    must NOT trigger premature seal of page 0!).
+        let start = 60usize;
+        let allowed = dflash_depth.min(DraftLength::page_clamp(true, start));
+        assert_eq!(allowed, 3);
+        let kept_after_reject = 2usize;
+        let seals_rejected = commit_seals(0, &units, KV_BMS_SEAL_ROWS, start, start + kept_after_reject)?;
+        assert!(seals_rejected.is_empty(), "rejected drafts must not prematurely seal page 0: {seals_rejected:?}");
+
+        // Next round starts at pos=62 (overwriting rejected staging rows 62..64):
+        // clamp allows 1 draft (verify rows 62, 63). Both kept -> frontier 62 -> 64 -> seals page 0!
+        let next_start = start + kept_after_reject;
+        let next_allowed = dflash_depth.min(DraftLength::page_clamp(true, next_start));
+        assert_eq!(next_allowed, 1);
+        let seals_done = commit_seals(0, &units, KV_BMS_SEAL_ROWS, next_start, next_start + 2)?;
+        assert_eq!(seals_done, vec![BmsSeal { slot: 0, unit: units[0], row: 0, start: FROM_STAGING }]);
+
+        // 3. Multi-boundary parity: DFlash2 speculative sequence with mixed partial accepts
+        //    and rejections across positions 58..134 emits the EXACT same ordered page seals
+        //    as plain 1-token decode across 58..134.
+        let mut plain_seals = Vec::new();
+        for pos in 58..134 {
+            plain_seals.extend(commit_seals(0, &units, KV_BMS_SEAL_ROWS, pos, pos + 1)?);
+        }
+        let mut spec_seals = Vec::new();
+        let mut pos = 58usize;
+        let mut step = 0usize;
+        while pos < 134 {
+            let max_draft = dflash_depth.min(DraftLength::page_clamp(true, pos));
+            let verify_rows = (1 + max_draft).min(134 - pos);
+            // Vary accepted count across steps (partial accept / full reject / full accept).
+            let kept = match step % 3 {
+                0 => 1,
+                1 => verify_rows.min(3),
+                _ => verify_rows,
+            };
+            spec_seals.extend(commit_seals(0, &units, KV_BMS_SEAL_ROWS, pos, pos + kept)?);
+            pos += kept;
+            step += 1;
+        }
+        assert_eq!(spec_seals, plain_seals);
+        assert_eq!(spec_seals, vec![
+            BmsSeal { slot: 0, unit: units[0], row: 0, start: FROM_STAGING },
+            BmsSeal { slot: 0, unit: units[1], row: 0, start: FROM_STAGING },
+        ]);
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_moe_2rtx_i4mr_global_layer_idx_sign_words_match_1rtx_and_differ_from_rank0() -> Result<()> {
+        use cuteafd_loader::families::qwen4::{rht128_prefix_digest, rht128_table_plan, Qwen4Attention};
+
+        let hf = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
+        ))?;
+        let cfg = Qwen4Config::from_moe_hf(&hf)?;
+        let all0 = vec![0usize; cfg.layers];
+        // Balanced 2x RTX layers split (cut=20: rank 0 owns 0..20, rank 1 owns 20..40).
+        let dual: Vec<usize> = (0..cfg.layers).map(|l| usize::from(l >= cfg.layers / 2)).collect();
+        let single_plan = rht128_table_plan(&cfg, &all0, 0, GqaRowServingLayout::I4mr)?;
+        let r0_plan = rht128_table_plan(&cfg, &dual, 0, GqaRowServingLayout::I4mr)?;
+        let r1_plan = rht128_table_plan(&cfg, &dual, 1, GqaRowServingLayout::I4mr)?;
+
+        assert_eq!(single_plan.total_bytes(), 5_120);
+        assert_eq!((r0_plan.total_bytes(), r1_plan.total_bytes()), (2_560, 2_560));
+
+        let single_bytes = single_plan.materialize_host_bytes();
+        let r0_bytes = r0_plan.materialize_host_bytes();
+        let r1_bytes = r1_plan.materialize_host_bytes();
+        let full_layers: Vec<usize> = cfg.attention.iter().enumerate()
+            .filter_map(|(i, &kind)| (kind == Qwen4Attention::Full).then_some(i))
+            .collect();
+        assert_eq!(full_layers, vec![3, 7, 11, 15, 19, 23, 27, 31, 35, 39]);
+
+        // Every rank-1 full layer (23, 27, 31, 35, 39) uses its global HF layer_idx signs,
+        // matching 1x RTX bit-for-bit and differing from the corresponding rank-0 layer!
+        for (&r0_layer, &r1_layer) in full_layers[..5].iter().zip(&full_layers[5..]) {
+            let s1 = single_plan.layer_offsets(r1_layer)?;
+            let d1 = r1_plan.layer_offsets(r1_layer)?;
+            let d0 = r0_plan.layer_offsets(r0_layer)?;
+            // Foreign layers stay unrotated on the opposite rank.
+            assert!(r0_plan.layer_offsets(r1_layer)?.k_offset.is_none());
+            assert!(r1_plan.layer_offsets(r0_layer)?.k_offset.is_none());
+            let (sk, sv) = (s1.k_offset.unwrap(), s1.v_offset.unwrap());
+            let (dk, dv) = (d1.k_offset.unwrap(), d1.v_offset.unwrap());
+            let (rk, rv) = (d0.k_offset.unwrap(), d0.v_offset.unwrap());
+            assert_eq!(&r1_bytes[dk..dk + 32], &single_bytes[sk..sk + 32], "layer {r1_layer} K must match 1x RTX");
+            assert_eq!(&r1_bytes[dv..dv + 32], &single_bytes[sv..sv + 32], "layer {r1_layer} V must match 1x RTX");
+            assert_ne!(&r1_bytes[dk..dk + 32], &r0_bytes[rk..rk + 32], "layer {r1_layer} K must not alias rank-0 layer {r0_layer}");
+            assert_ne!(&r1_bytes[dv..dv + 32], &r0_bytes[rv..rv + 32], "layer {r1_layer} V must not alias rank-0 layer {r0_layer}");
+        }
+
+        // Prefix digests stay distinct between 1x RTX and 2x RTX i4mr.
+        let d_single = rht128_prefix_digest(&cfg, &all0, 1, GqaRowServingLayout::I4mr)?.unwrap();
+        let d_dual = rht128_prefix_digest(&cfg, &dual, 2, GqaRowServingLayout::I4mr)?.unwrap();
+        assert_ne!(d_single, d_dual);
+        Ok(())
+    }
 }

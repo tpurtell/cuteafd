@@ -1897,7 +1897,8 @@ if [[ -n "$p3_check_phase" ]]; then
     release_kv_cache p3_check_value "$key"
     p3_check_settings+=("$key=$p3_check_value")
     [[ "$p3_check_value" == "$default" ]] || p3_candidate=1
-    if [[ ( "$family" == qwen3_5 || "$family" == qwen4_moe ) && "$key" == GQA_KV_CACHE && "$p3_check_value" == i4mr ]]; then
+    if [[ ( "$family" == qwen3_5 && "$key" == GQA_KV_CACHE && "$p3_check_value" == i4mr ) \
+        || ( "$family" == qwen4_moe && "$key" == GQA_KV_CACHE && "$p3_check_value" == *i4m* ) ]]; then
       p3_check_rtx_needed=1
     fi
     if [[ "$family" == qwen3_5 && "$key" == DRAFT_KV_CACHE && "$(get SPECULATOR)" == mtp && "$p3_check_value" != bf16 ]]; then
@@ -1976,8 +1977,8 @@ if ((standalone_family)) && [[ -n "$wip_slot" ]]; then
 fi
 
 # GQA_KV_CACHE: fp8 (default), bf16, K1 integer records, opt-in unrotated BMS pages
-# (i4m, i8:i4m), or opt-in rotated BMS i4mr on 1x RTX 0-Spark Qwen4 MoE (qwen4 FlashNext,
-# 2x RTX, Sparks, and i8:i4mr stay refused).
+# (i4m, i8:i4m), or opt-in rotated BMS i4mr on Qwen4 MoE (1..=2 RTX, 0..=8 Sparks;
+# qwen4 FlashNext i4mr and i8:i4mr stay refused).
 if [[ "$family" == qwen4 || "$family" == qwen4_moe ]]; then
   release_kv_cache kv_cache GQA_KV_CACHE
 fi
@@ -2167,18 +2168,21 @@ if [[ "$family" == ernie55_flash && "$coordinator_gpu_count" == auto && "$explic
 fi
 release_resolve_coordinator_gpus "$explicit_coordinator_gpus" "$coordinator_gpu_count"
 # With the coordinator cards resolved: Qwen4 MoE's qualified layouts (one or two RTX coordinators, no Spark
-# experts) default to their fastest drafter by delivered tokens, the external DFlash2 (#551; on 2 RTX it
-# drafts beside the head on the first card). It takes no BMS KV pages, so BMS and Spark-expert layouts
-# keep the planner's automatic choice. The count is the coordinators that serve: two resolved
-# cards serve as two whole-layer owners unless COORDINATOR_SPLIT=off keeps the first alone.
+# experts) default to their fastest drafter by delivered tokens, the external DFlash2 (#551, #788; on 2 RTX it
+# drafts beside the head on the first card), across both non-BMS and BMS (`i4m`, `i8:i4m`, `i4mr`) KV caches.
+# Spark-expert layouts keep the planner's automatic choice (explicit SPECULATOR=dflash2 works there too).
+# The count is the coordinators that serve: two resolved cards serve as two whole-layer owners unless
+# COORDINATOR_SPLIT=off keeps the first alone.
 qwen4_moe_coordinators=1
 [[ ${#RELEASE_COORDINATOR_GPU_INDICES[@]} -lt 2 || "$split" == off ]] || qwen4_moe_coordinators=2
-if [[ "$family" == qwen4_moe && "$speculator" == auto && "$ranks" == 0 && "$kv_cache" != *i4m* ]]; then
+if [[ "$family" == qwen4_moe && "$speculator" == auto && "$ranks" == 0 ]]; then
   speculator=dflash2
-  echo "note: Qwen4 MoE on $qwen4_moe_coordinators RTX with no Spark experts drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it" >&2
+  if [[ "$kv_cache" == *i4m* ]]; then
+    echo "note: Qwen4 MoE on $qwen4_moe_coordinators RTX with no Spark experts and BMS $kv_cache drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=off overrides it" >&2
+  else
+    echo "note: Qwen4 MoE on $qwen4_moe_coordinators RTX with no Spark experts drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it" >&2
+  fi
 fi
-[[ "$family:$speculator" != qwen4_moe:dflash2 || "$kv_cache" != *i4m* ]] ||
-  release_die "SPECULATOR=dflash2 needs Qwen4 MoE without BMS GQA_KV_CACHE; use SPECULATOR=mtp or off"
 # Check KEY=VALUE records this build may not serve with the launch plan's own Rust resolver
 # (the settings-only plan, the records in --config, --speculator off unless the caller sets
 # RELEASE_KV_CHECK_SPECULATOR) now, before --restart stops any service; a refusal names the
@@ -2387,6 +2391,7 @@ if [[ "$family" == qwen4_moe ]]; then
     on)
       [[ "$speculator" == dflash2 ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires SPECULATOR=dflash2"
       [[ "$qwen4_moe_coordinators" == 1 ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires one RTX coordinator"
+      [[ "$kv_cache" != *i4m* ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires non-BMS GQA_KV_CACHE"
       family_args+=(--qwen4-moe-prefix-draft)
       ;;
     off) ;;

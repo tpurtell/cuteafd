@@ -312,12 +312,11 @@ pub(crate) struct GoldenArgs {
 }
 
 /// Every engine startup refuses an external drafter it would not load: `--draft` drafts for
-/// Qwen4 MoE on one or two RTX coordinators (beside the head on the first), instead of
-/// native MTP and without BMS KV pages.
+/// Qwen4 MoE on one or two RTX coordinators (beside the head on the first), with non-BMS or
+/// BMS (`i4m`, `i8:i4m`, `i4mr`) target KV, instead of native MTP.
 pub(super) fn check_draft_target(architecture: Qwen4Architecture, args: &EngineArgs) -> Result<()> {
-    ensure!(args.draft.is_none() || architecture == Qwen4Architecture::Moe && args.mtp == 0
-        && args.kv_format.bms_layout().is_none(),
-        "--draft (DFlash2) needs Qwen4 MoE without --mtp or BMS KV");
+    ensure!(args.draft.is_none() || architecture == Qwen4Architecture::Moe && args.mtp == 0,
+        "--draft (DFlash2) needs Qwen4 MoE without --mtp");
     Ok(())
 }
 
@@ -578,7 +577,7 @@ fn validate_moe_startup_args_for(
     if args.kv_format.bms_layout().is_some() {
         ensure!(args.decode_graph_buckets != crate::shared::decode_graph::DecodeGraphBuckets::On,
             "Qwen4 BMS live decode is unqualified");
-        ensure!(!mtp, "Qwen4 MoE BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off");
+        ensure!(!mtp, "Qwen4 MoE BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=dflash2 or off");
         ensure!(decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
             "{}", cuteafd_core::BmsError::DecodeRows(decode_rows));
     }
@@ -712,15 +711,23 @@ mod weight_representation_tests {
         assert!(check_draft_target(FlashNext, &plain).is_ok() && check_draft_target(Moe, &plain).is_ok());
         let draft = args(&["--draft", "/drafter"]).unwrap();
         assert!(check_draft_target(Moe, &draft).is_ok());
-        // Two RTX owners keep the drafter beside the head on the first (#551).
-        let dual = args(&["--draft", "/drafter", "--split-device", "1"]).unwrap();
-        assert!(check_draft_target(Moe, &dual).is_ok());
+        // Two RTX owners keep the drafter beside the head on the first (#551), and BMS KV
+        // (`i4m`, `i8:i4m`, `i4mr`) is accepted on 1x/2x RTX and RTX+Sparks (#788).
+        for extra in [
+            &["--split-device", "1"][..],
+            &["--gqa-kv-cache", "i4m"][..],
+            &["--gqa-kv-cache", "i8:i4m"][..],
+            &["--gqa-kv-cache", "i4mr"][..],
+            &["--split-device", "1", "--gqa-kv-cache", "i4mr"][..],
+            &["--peers", "10.0.0.1:9870", "--gqa-kv-cache", "i4mr"][..],
+        ] {
+            let ok = args(&[&["--draft", "/drafter"][..], extra].concat()).unwrap();
+            assert!(check_draft_target(Moe, &ok).is_ok(), "{extra:?}");
+        }
         // Flash Next has no external drafter path: golden and probe commands refuse it too.
         assert!(check_draft_target(FlashNext, &draft).unwrap_err().to_string().contains("--draft"));
-        for extra in [&["--mtp", "3"][..], &["--gqa-kv-cache", "i4m"]] {
-            let refused = args(&[&["--draft", "/drafter"][..], extra].concat()).unwrap();
-            assert!(check_draft_target(Moe, &refused).is_err(), "{extra:?}");
-        }
+        let refused = args(&["--draft", "/drafter", "--mtp", "3"]).unwrap();
+        assert!(check_draft_target(Moe, &refused).is_err());
     }
 
     #[test]
@@ -1287,6 +1294,29 @@ mod weight_representation_tests {
             assert_eq!(plan.shape.decode_rows, 64);
             assert_eq!(plan.decode_rows, 64);
         }
+        // #788: i4m, i8:i4m, and rotated i4mr startup validation across 1x/2x RTX + Sparks + DFlash2.
+        for (label, extra, mode, exp_rtx, exp_sparks) in [
+            ("1rtx-0spark-i4mr-dflash2", &["--local-experts", "--prefill-rows", "4096", "--draft", "/drafter"][..], MountMode::DirectMount, 1usize, 0usize),
+            ("2rtx-0spark-i4mr-dflash2", &["--local-experts", "--split-device", "1", "--prefill-rows", "4096", "--draft", "/drafter"][..], MountMode::DirectMount, 2, 0),
+            ("1rtx-1spark-i4mr-dflash2", &["--peers", "10.0.0.1:9870", "--prefill-rows", "128", "--draft", "/drafter"][..], MountMode::PushGroup, 1, 1),
+            ("2rtx-2spark-i4mr-dflash2", &["--split-device", "1", "--peers", "10.0.0.1:9870,10.0.0.2:9870", "--prefill-rows", "128", "--draft", "/drafter"][..], MountMode::PushGroup, 2, 2),
+        ] {
+            for kv in ["i4m", "i8:i4m", "i4mr"] {
+                let mut argv = extra.to_vec();
+                argv.extend(["--gqa-kv-cache", kv]);
+                let parsed = args(&argv)?;
+                check_draft_target(Qwen4Architecture::Moe, &parsed)?;
+                let plan = validate_moe_startup_args(&parsed, &cfg, mode)?;
+                assert_eq!((plan.shape.rtx, plan.shape.sparks, plan.decode_rows), (exp_rtx, exp_sparks, 64), "{label} {kv}");
+            }
+        }
+        // Native MTP, DECODE_GRAPH_BUCKETS=on, and >8 Sparks stay fail-closed on BMS.
+        let mtp_bms = args(&["--local-experts", "--gqa-kv-cache", "i4mr", "--mtp", "3"])?;
+        assert!(validate_moe_startup_args(&mtp_bms, &cfg, MountMode::DirectMount).unwrap_err().to_string().contains("refuses native MTP"));
+        let live_bms = args(&["--local-experts", "--gqa-kv-cache", "i4mr", "--decode-graph-buckets", "on"])?;
+        assert!(validate_moe_startup_args(&live_bms, &cfg, MountMode::DirectMount).unwrap_err().to_string().contains("live decode is unqualified"));
+        let nine_sparks = args(&["--peers", "10.0.0.1:9870,10.0.0.2:9870,10.0.0.3:9870,10.0.0.4:9870,10.0.0.5:9870,10.0.0.6:9870,10.0.0.7:9870,10.0.0.8:9870,10.0.0.9:9870", "--gqa-kv-cache", "i4mr"])?;
+        assert!(validate_moe_startup_args(&nine_sparks, &cfg, MountMode::PushGroup).is_err());
         for retired in [&["--qwen4-moe-receipts", "/tmp/witness.json"][..],
             &["--qwen4-moe-preweight-observation", "/tmp/observation.json"][..],
             &["--qwen4-moe-probe-workspaces"][..], &["--qwen4-moe-probe-full-loader"][..]] {
@@ -1332,8 +1362,8 @@ fn parse_qwen4_kv_layout(value: &str) -> std::result::Result<cuteafd_core::GqaRo
         let parsed = value.parse::<GqaKvFormat>().map_err(|e| e.to_string())?;
         if parsed == GqaKvFormat::uniform(KvPrecision::I4mr) {
             // Accepted syntactically here; `open()` and `validate_moe_startup_args_for()`
-            // enforce the 1x RTX, 0-Spark Qwen4 MoE opt-in boundary and refuse FlashNext,
-            // 2x RTX, and Spark topologies fail-closed.
+            // enforce `is_public_rht128_i4mr` (1..=2 RTX, 0..=8 Sparks on Qwen4 MoE) and
+            // refuse FlashNext and out-of-range topologies fail-closed.
             return Ok(GqaRowServingLayout::I4mr);
         }
     }
@@ -1355,7 +1385,9 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
         ensure!(args.decode_graph_buckets != crate::shared::decode_graph::DecodeGraphBuckets::On,
             "Qwen4 BMS live decode is unqualified");
         ensure!(args.mtp == 0,
-            "{} BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off", cfg.family_id());
+            "{} BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR={}",
+            cfg.family_id(),
+            if cfg.architecture == Qwen4Architecture::Moe { "dflash2 or off" } else { "off" });
         if let Some(rows) = args.decode_rows.as_option() {
             ensure!(usize::try_from(rows)? <= cuteafd_core::KV_BMS_SEAL_ROWS,
                 "{}", cuteafd_core::BmsError::DecodeRows(usize::try_from(rows)?));

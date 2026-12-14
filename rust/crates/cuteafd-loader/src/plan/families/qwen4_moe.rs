@@ -247,7 +247,9 @@ impl FamilyModel for Model {
     fn cache_geometry(&self, options: crate::serving_capacity::CacheOptions)
         -> Result<Option<crate::serving_capacity::FamilyCacheGeometry>, crate::serving_capacity::CacheGeometryError> {
         use crate::serving_capacity::{
-            qwen_cache_geometry_rows_for_moe_rht128, qwen_graphs::qwen_cache_geometry_placed_rows, CacheGeometryError,
+            qwen_cache_geometry_rows_for_moe_rht128,
+            qwen_graphs::{qwen_cache_geometry_placed_rows, qwen_cache_geometry_placed_rows_bms_candidate},
+            CacheGeometryError,
         };
         if !(1..=2).contains(&options.coordinator_ranks) || options.native_mtp_layers > 1 {
             return Err(CacheGeometryError::Unsupported {
@@ -272,7 +274,15 @@ impl FamilyModel for Model {
             let owners: Vec<_> = (0..self.cfg.layers)
                 .map(|layer| usize::from(layer >= illustrative_balanced_cut))
                 .collect();
-            qwen_cache_geometry_placed_rows(&self.cfg, &owners, mtp, options.qwen_kv, 64)
+            let allow_rotated = crate::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
+                2, 0, options.qwen_kv,
+            );
+            let geom = if allow_rotated {
+                qwen_cache_geometry_placed_rows_bms_candidate(&self.cfg, &owners, mtp, options.qwen_kv, 64)
+            } else {
+                qwen_cache_geometry_placed_rows(&self.cfg, &owners, mtp, options.qwen_kv, 64)
+            };
+            geom
                 .map_err(|_| CacheGeometryError::Unsupported {
                     family: "qwen4_moe",
                     what: "invalid Qwen4 MoE dual-rank cache geometry",
