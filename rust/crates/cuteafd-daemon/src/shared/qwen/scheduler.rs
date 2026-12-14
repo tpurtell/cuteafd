@@ -467,6 +467,20 @@ struct Prefill<'a, P, D> {
     ticket: console::Ticket,
 }
 
+impl<P, D> Prefill<'_, P, D> {
+    /// Prompt rows still to prefill (none for a whole-prompt hit). A prompt whose client
+    /// left counts none, so its next turn, which releases it, comes first.
+    fn remaining(&self) -> usize {
+        if self.job.events.is_closed() { 0 } else { self.tokens.len() - self.done }
+    }
+}
+
+/// The scheduler's prefill queue: fewest rows left first, so a burst of long prompts
+/// finishes one by one instead of all at its end (#790); chunks are cut as before.
+fn prefill_queue<'a, P, D>(share: DecodeShareArgs) -> Result<PrefillQueue<Prefill<'a, P, D>>> {
+    Ok(share.queue()?.shortest_first(Prefill::remaining))
+}
+
 impl<P: Placement, D> Prefill<'_, P, D> {
     fn commit_chunk(&mut self, end: usize, outcome: Result<()>) -> Result<()> {
         outcome?;
@@ -1165,7 +1179,7 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
             Some(Policy::new(length, width, engine.draft_head_kind()))
         } else { None };
         let trace = Trace::open()?;
-        let prefills = decode_share.queue::<Prefill<'_, B::Placement, B::Draft>>()?;
+        let prefills = prefill_queue::<B::Placement, B::Draft>(decode_share)?;
         Ok((family, cache, markers, grammars, tokenizer, selector, shared, trace, prefills))
     }, initialized)?;
     let mut free_slots: Vec<i32> = (0..geometry.slots as i32).rev().collect();
@@ -2945,6 +2959,52 @@ mod probed_decode_tests {
                 assert_eq!(cache.pool().free(), 2); // parked member and running sibling
             }
         }
+        Ok(())
+    }
+
+    /// #790: the scheduler's queue runs the prompt with the fewest rows left. A burst of four
+    /// two-chunk prompts finishes one prompt at a time (not every first chunk, then every second),
+    /// a one-chunk prompt that arrived last passes them, and a prompt whose client left goes first.
+    /// Every chunk keeps its planned rows.
+    #[test]
+    fn scheduler_prefills_fewest_rows_left_first_with_unchanged_chunks() -> Result<()> {
+        let dir = super::loop_abort_tests::byte_tokenizer();
+        let mut queue = prefill_queue::<Placed, Draft>(DecodeShareArgs { decode_share: 0.2 })?;
+        let mut receivers = Vec::new();
+        for (slot, (rows, chunks)) in [(132, vec![68, 132]); 4].into_iter().chain([(36, vec![36])]).enumerate() {
+            let (active, rx) = request(&dir, slot as i32, None);
+            // Slot 2's client is gone.
+            if slot != 2 { receivers.push(rx); }
+            let tokens = vec![1 + slot as u32; rows];
+            let placement = Placed { pages: vec![], len: 4, slot: slot as i32 };
+            let keys = MediaKeys::new(&tokens, VOCAB as u32, &[])?;
+            queue.push(Prefill { job: active.job, constraint: None, tokens, keys, done: 4, resume: 4,
+                plan: PointPlan { chunks, points: vec![] }, chunks: 0, failure: PrefillFailure::Local,
+                placement, capacity: active.capacity, lease: active.lease, seq: Draft,
+                logits: None, first: None, prompt_row: None, started: Instant::now(), ahead: None,
+                busy: 0.0, phases: [0.0; 2], id: slot as u64, ticket: active.ticket });
+        }
+        let mut ran = Vec::new();
+        let mut finished = Vec::new();
+        while !queue.is_empty() {
+            for (p, outcome) in round_packed(&mut queue, None, None, 8, false, &Default::default(), packed_chunk,
+                |_| [0; 2], |group| {
+                    assert_eq!(group.len(), 1, "no packed limits: every prompt runs alone");
+                    let p = &mut group[0];
+                    let end = p.plan.chunks[p.chunks];
+                    ran.push((p.id, p.done..end));
+                    p.done = end;
+                    p.chunks += 1;
+                    vec![Ok(if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More })]
+                }) {
+                outcome?;
+                finished.push(p.id);
+            }
+        }
+        assert_eq!(finished, [2, 4, 0, 1, 3]);
+        let mut expected = vec![(2, 4..68), (2, 68..132), (4, 4..36)];
+        for id in [0, 1, 3] { expected.extend([(id, 4..68), (id, 68..132)]); }
+        assert_eq!(ran, expected);
         Ok(())
     }
 

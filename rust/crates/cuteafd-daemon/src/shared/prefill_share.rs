@@ -16,6 +16,16 @@
 //! Share 0 is the previous rule: a round prefills every waiting prompt whole
 //! before the next step. What a chunk computes never changes: a prompt's
 //! chunks are cut at the same rows; only when other sequences step moves.
+//!
+//! Rotating every waiting prompt one chunk at a time is processor sharing: a
+//! burst of equal long prompts all finish near the end of the burst (sixteen
+//! 8.6K Ling prompts, #790: median first token 41.6 s of a 47 s burst). A
+//! queue built [`PrefillQueue::shortest_first`] orders instead: each step of
+//! a round runs the waiting prompt with the fewest rows left (ties to the
+//! oldest), which may be the prompt that just ran, so prompts finish one
+//! after another and short ones still pass long ones. The oldest waiting
+//! prompt still runs a chunk in every round, so no prompt starves behind a
+//! stream of shorter ones.
 //! After Hugh Madden's glm53f-afd decode share (MIT, v1.1.0 49392af).
 use anyhow::Result;
 use std::cell::{Cell, RefCell};
@@ -160,14 +170,25 @@ pub(crate) struct PrefillQueue<P> {
     owed: f64,
     last_round: f64,
     round_s: f64,
+    /// [`Self::shortest_first`]: a prompt's rows left to prefill; `None` rotates.
+    remaining: Option<fn(&P) -> usize>,
     /// Where this queue's rounds are counted.
     stats: &'static round_stats::RoundStats,
 }
 
 impl<P> PrefillQueue<P> {
     pub fn new(share: f64) -> Self {
-        Self { waiting: VecDeque::new(), share, owed: 0.0, last_round: 0.0, round_s: ROUND_S,
+        Self { waiting: VecDeque::new(), share, owed: 0.0, last_round: 0.0, round_s: ROUND_S, remaining: None,
             stats: &round_stats::GLOBAL }
+    }
+
+    /// Order rounds by rows left (`remaining`) instead of rotating: every step runs the
+    /// waiting prompt with the fewest rows left, ties to the oldest, and groups grow in that
+    /// order; once a round's time is spent the oldest prompt still runs if it has not.
+    /// Unfinished prompts keep their arrival order. Chunks are cut exactly as before.
+    pub fn shortest_first(mut self, remaining: fn(&P) -> usize) -> Self {
+        self.remaining = Some(remaining);
+        self
     }
 
     /// Count this queue's rounds in `stats` instead of the process counters.
@@ -241,6 +262,10 @@ impl<P> PrefillQueue<P> {
     }
 
     fn round_since(&mut self, started: Instant, excluded: &Cell<Duration>, mut chunk: impl FnMut(&mut P) -> Result<Chunk>) -> Vec<(P, Result<()>)> {
+        if let Some(remaining) = self.remaining {
+            return self.round_ordered(started, excluded, 1, remaining, |_, _| false,
+                |group| group.iter_mut().map(&mut chunk).collect());
+        }
         let whole = self.share == 0.0;
         let mut out = Vec::new();
         let mut ran = VecDeque::new();
@@ -274,6 +299,10 @@ impl<P> PrefillQueue<P> {
     pub fn round_pairs(&mut self, eligible: impl Fn(&P, &P) -> bool,
         mut chunk: impl FnMut(&mut [P]) -> [Result<Chunk>; 2]) -> Vec<(P, Result<()>)> {
         let started = Instant::now();
+        if let Some(remaining) = self.remaining {
+            return self.round_ordered(started, &Cell::default(), 2, remaining, |group, next| eligible(&group[0], next),
+                |group| chunk(group).into_iter().take(group.len()).collect());
+        }
         let whole = self.share == 0.0;
         let mut out = Vec::new();
         let mut ran = VecDeque::new();
@@ -339,6 +368,9 @@ impl<P> PrefillQueue<P> {
     fn round_groups_excluding(&mut self, most: usize, excluded: &Cell<Duration>, eligible: impl Fn(&[P], &P) -> bool,
         mut chunk: impl FnMut(&mut [P]) -> Vec<Result<Chunk>>) -> Vec<(P, Result<()>)> {
         let started = Instant::now();
+        if let Some(remaining) = self.remaining {
+            return self.round_ordered(started, excluded, most, remaining, eligible, chunk);
+        }
         let whole = self.share == 0.0;
         let mut out = Vec::new();
         let mut ran = VecDeque::new();
@@ -364,6 +396,53 @@ impl<P> PrefillQueue<P> {
         }
         let prompts = (out.len() + ran.len()) as u64;
         self.waiting.extend(ran);
+        self.last_round = started.elapsed().saturating_sub(excluded.get()).as_secs_f64();
+        self.stats.record_round(self.last_round, prompts);
+        out
+    }
+
+    /// A [`Self::shortest_first`] round. Each step's group starts with the prompt with the
+    /// fewest rows left (ties to the oldest) and grows in that order while `eligible`, never
+    /// past an ineligible prompt. Once the round's time is spent it starts no further group,
+    /// except one led by the oldest prompt if that has not run yet. Prompts sit in arrival
+    /// order in `pool`; one taken for a step returns to its own index unless it finished.
+    fn round_ordered(&mut self, started: Instant, excluded: &Cell<Duration>, most: usize,
+        remaining: fn(&P) -> usize, eligible: impl Fn(&[P], &P) -> bool,
+        mut chunk: impl FnMut(&mut [P]) -> Vec<Result<Chunk>>) -> Vec<(P, Result<()>)> {
+        let whole = self.share == 0.0;
+        let mut pool: Vec<Option<P>> = self.waiting.drain(..).map(Some).collect();
+        let mut ran = vec![false; pool.len()];
+        let mut out = Vec::new();
+        let mut steps = 0;
+        loop {
+            let mut order: Vec<usize> = (0..pool.len()).filter(|&i| pool[i].is_some()).collect();
+            if order.is_empty() { break; }
+            let spent = !whole && steps > 0
+                && started.elapsed().saturating_sub(excluded.get()).as_secs_f64() >= self.round_s;
+            // Index 0 is the oldest prompt of the round; it is gone only once it finished.
+            if spent && ran[0] { break; }
+            order.sort_by_key(|&i| remaining(pool[i].as_ref().expect("live prompt")));
+            let lead = if spent { 0 } else { order[0] };
+            let mut members = vec![lead];
+            let mut group = vec![pool[lead].take().expect("live prompt")];
+            for &next in order.iter().filter(|&&i| i != lead) {
+                if group.len() >= most || !eligible(&group, pool[next].as_ref().expect("live prompt")) { break; }
+                group.push(pool[next].take().expect("live prompt"));
+                members.push(next);
+            }
+            let mut outcomes = chunk(&mut group).into_iter();
+            for (index, prompt) in members.into_iter().zip(group) {
+                ran[index] = true;
+                match outcomes.next().unwrap_or_else(|| Err(anyhow::anyhow!("a prefill group gave no outcome"))) {
+                    Ok(Chunk::Done) => out.push((prompt, Ok(()))),
+                    Ok(Chunk::More) => pool[index] = Some(prompt),
+                    Err(error) => out.push((prompt, Err(error))),
+                }
+            }
+            steps += 1;
+        }
+        let prompts = (out.len() + (0..pool.len()).filter(|&i| ran[i] && pool[i].is_some()).count()) as u64;
+        self.waiting.extend(pool.into_iter().flatten());
         self.last_round = started.elapsed().saturating_sub(excluded.get()).as_secs_f64();
         self.stats.record_round(self.last_round, prompts);
         out
@@ -869,6 +948,114 @@ mod tests {
             }
             assert!(grouped.is_empty());
         }
+    }
+
+    fn left(p: &Prompt) -> usize { p.left }
+
+    /// The round each prompt finished in, running one-step rounds until the queue drains.
+    fn finish_rounds(mut queue: PrefillQueue<Prompt>) -> Vec<usize> {
+        let mut rounds = Vec::new();
+        let mut round = 0;
+        while !queue.is_empty() {
+            round += 1;
+            for id in run(&mut queue, &mut Vec::new(), 0) {
+                rounds.resize(rounds.len().max(id + 1), 0);
+                rounds[id] = round;
+            }
+        }
+        rounds
+    }
+
+    /// #790: sixteen equal two-chunk prompts at once. Rotating finishes every prompt in the
+    /// second half of the burst (median round 24.5 of 32); fewest-rows-left finishes them one
+    /// at a time (median 17), the oldest first, with the same 32 chunks.
+    #[test]
+    fn shortest_first_finishes_a_burst_one_prompt_at_a_time() {
+        let burst = |queue: PrefillQueue<Prompt>| {
+            let mut queue = queue.one_wave_rounds();
+            for id in 0..16 { queue.push(Prompt { id, left: 2 }); }
+            finish_rounds(queue)
+        };
+        assert_eq!(burst(PrefillQueue::new(0.2)), (17..33).collect::<Vec<_>>());
+        assert_eq!(burst(PrefillQueue::new(0.2).shortest_first(left)), (1..17).map(|k| 2 * k).collect::<Vec<_>>());
+    }
+
+    /// Short prompts pass a long one, but the oldest prompt still runs a chunk in every round,
+    /// even while new short prompts keep arriving, so it never starves.
+    #[test]
+    fn shortest_first_passes_long_prompts_and_the_oldest_runs_every_round() {
+        let mut queue = PrefillQueue::new(0.2).one_wave_rounds().shortest_first(left);
+        queue.push(Prompt { id: 0, left: 4 });
+        for id in 1..4 { queue.push(Prompt { id, left: 1 }); }
+        let mut logs = Vec::new();
+        let mut done = Vec::new();
+        for arriving in 10..14 {
+            let mut log = Vec::new();
+            done.extend(run(&mut queue, &mut log, 0));
+            logs.push(log);
+            queue.push(Prompt { id: arriving, left: 1 });
+        }
+        // In round 4 the long prompt's last chunk ties the new arrival and goes first as the older.
+        assert_eq!(logs, [vec![1, 0], vec![2, 0], vec![3, 0], vec![0]]);
+        assert_eq!(done, [1, 2, 3, 0]);
+        // Unfinished prompts keep their arrival order.
+        assert_eq!(queue.iter().map(|p| p.id).collect::<Vec<_>>(), [10, 11, 12, 13]);
+    }
+
+    /// Groups start with the fewest rows left and grow in that order; once the round's time is
+    /// spent, the oldest prompt leads one more group. Equal rows keep arrival order, so the
+    /// ineligible-member rule reads as before.
+    #[test]
+    fn shortest_first_groups_grow_in_row_order() {
+        let mut queue = PrefillQueue::new(0.2).one_wave_rounds().shortest_first(left);
+        for (id, left) in [3, 1, 2, 1].into_iter().enumerate() { queue.push(Prompt { id, left }); }
+        let mut log = Vec::new();
+        let finished = queue.round_groups(2, |_, _| true, |group| group_step(group, &mut log));
+        assert_eq!(log, [vec![1, 3], vec![0, 2]]);
+        assert_eq!(finished.into_iter().map(|(p, result)| { result.unwrap(); p.id }).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(queue.iter().map(|p| (p.id, p.left)).collect::<Vec<_>>(), [(0, 2), (2, 1)]);
+        let mut queue = PrefillQueue::new(0.2).shortest_first(left);
+        for id in 0..7 { queue.push(Prompt { id, left: 1 }); }
+        let mut log = Vec::new();
+        queue.round_groups(3, |group, next| next.id != 3 && group.iter().all(|p| p.id != 3),
+            |group| group_step(group, &mut log));
+        assert_eq!(log, [vec![0, 1, 2], vec![3], vec![4, 5, 6]]);
+        assert!(queue.is_empty());
+    }
+
+    /// Share 0 still prefills every waiting prompt whole in one round, shortest first.
+    #[test]
+    fn shortest_first_zero_share_prefills_whole_prompts_shortest_first() {
+        let mut queue = PrefillQueue::new(0.0).one_wave_rounds().shortest_first(left);
+        for (id, left) in [3, 1, 2].into_iter().enumerate() { queue.push(Prompt { id, left }); }
+        let mut log = Vec::new();
+        assert_eq!(run(&mut queue, &mut log, 0), [1, 2, 0]);
+        assert_eq!(log, [1, 2, 2, 0, 0, 0]);
+        assert!(queue.is_empty());
+    }
+
+    /// A prompt that runs several steps of one round counts once for it; a failed member
+    /// leaves the queue and a short outcome list fails the members it did not cover.
+    #[test]
+    fn shortest_first_counts_prompt_rounds_and_reports_failures() {
+        static STATS: round_stats::RoundStats = round_stats::RoundStats::new();
+        let mut queue = PrefillQueue::new(0.2).counted_by(&STATS).shortest_first(left);
+        queue.push(Prompt { id: 0, left: 3 });
+        queue.push(Prompt { id: 1, left: 4 });
+        let mut log = Vec::new();
+        assert_eq!(run(&mut queue, &mut log, 0), [0, 1]);
+        assert_eq!(log, [0, 0, 0, 1, 1, 1, 1]);
+        assert_eq!((STATS.rounds(), STATS.prompt_rounds()), (1, 2));
+        let mut queue = PrefillQueue::new(0.2).one_wave_rounds().shortest_first(left);
+        for id in 0..3 { queue.push(Prompt { id, left: 2 }); }
+        let finished = queue.round_groups(3, |_, _| true, |group| {
+            let mut out = group_step(group, &mut Vec::new());
+            out[1] = Err(anyhow::anyhow!("client cancelled"));
+            out.pop();
+            out
+        });
+        assert_eq!(finished.iter().map(|(p, r)| (p.id, r.is_ok())).collect::<Vec<_>>(), [(1, false), (2, false)]);
+        assert_eq!(queue.iter().map(|p| (p.id, p.left)).collect::<Vec<_>>(), [(0, 1)]);
     }
 
     #[test]
