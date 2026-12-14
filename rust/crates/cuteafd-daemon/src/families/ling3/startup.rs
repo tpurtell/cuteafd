@@ -427,10 +427,11 @@ mod tests {
             assert!(nextn.all().iter().take(2).all(|program| names.contains(program.name()) == (depth > 0)));
             let quota = |mtp| -> Result<_> {
                 let mut resolved = resolved.clone();
-                resolved.mtp = mtp;
+                // A full context reaches the automatic quota's cap either way.
+                (resolved.mtp, resolved.context) = (mtp, 65_536);
                 let mut prefix = args.engine.prefix.clone();
                 prefix.resolve_entries(resolved.concurrency);
-                Ok(PrefixOwners::resolve(&cfg, &resolved, &prefix, 4096 * GIB)?.host.context("host tier")?.0)
+                Ok(PrefixOwners::resolve(&cfg, &resolved, &prefix, 256 * GIB)?.host.context("host tier")?.0)
             };
             assert!(quota(3)? > quota(0)?, "the host tier holds the drafter's pages beside the target's");
         }
