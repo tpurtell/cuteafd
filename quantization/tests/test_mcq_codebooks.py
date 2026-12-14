@@ -6,11 +6,13 @@ and FITQ writes three complete MC packages, each exactly the package a single-co
 that codebook writes: byte for byte, except the metadata that names the recipe's codebook list
 (its provenance, and the manifest digests of those files), which is compared structurally.
 """
+import collections
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -47,6 +49,12 @@ TOOL_COMMIT = "c0ffee" + "0" * 34
 def test_package_names_put_the_codebook_where_exl3_was(repo, codebook, bits, mc, name):
     assert naming.package_name(repo, codebook, bits, mc=mc) == name
     assert naming.repo_id(repo, codebook, bits, mc=mc) == f"{naming.ORGANIZATION}/{name}" == f"wrldsuksgo2mars/{name}"
+
+
+@pytest.mark.parametrize("mc,name", [(True, "Qwen4-35B-A3B-FITQ-K2-REFIT-MC"), (False, "Qwen4-35B-A3B-FITQ-K2-REFIT")])
+def test_a_refitted_package_says_so_after_its_width(mc, name):
+    assert naming.package_name("Qwen/Qwen4-35B-A3B", "fitq", 2, mc=mc, refit=True) == name
+    assert naming.repo_id("Qwen/Qwen4-35B-A3B", "fitq", 2, mc=mc, refit=True) == f"wrldsuksgo2mars/{name}"
 
 
 @pytest.mark.parametrize("codebook", ["MCG", "mc-g", "", "mul 1", "mul1/x", "fitq."])
@@ -128,10 +136,11 @@ def test_the_recipe_lists_its_codebooks(snapshot, tmp_path):
 
 # One pass, three packages, through the CLI functions.
 
-def complete(base, snapshot, codebooks, workers):
+def complete(base, snapshot, codebooks, workers, refit_scales=0):
     """A complete run: (recipe, root, output parent, result, the tool record it ran under)."""
     root, output = base / "root", base / "output"
-    recipe = cli.Recipe.load(tiny.write_recipe(base / "recipe.toml", snapshot, output, codebooks=list(codebooks)))
+    recipe = cli.Recipe.load(tiny.write_recipe(base / "recipe.toml", snapshot, output, codebooks=list(codebooks),
+                                               refit_scales=refit_scales))
     with pytest.MonkeyPatch.context() as patch:
         # The container sees no Git metadata of a worktree: the run records the commit it is told.
         patch.setenv("MCQ_TOOL_COMMIT", TOOL_COMMIT)
@@ -519,3 +528,95 @@ def test_verify_takes_a_package_name_when_a_codebook_has_two(widths, monkeypatch
         assert [(row["module"].rsplit(".", 1)[1], row["bits"]) for row in report["golden_decode"]] == [
             ("q_proj", 8), ("q_proj", 6), ("gate_proj", bits)]
         assert json.loads((root / "packages" / name / "verification.json").read_text()) == report
+
+
+# The scale refit (#780): one pass writes every package without and with the refit, from the same encodes.
+
+REFIT = {codebook: f"glm5-flash-tiny-{codebook.upper()}-K4-REFIT-MC" for codebook in CODEBOOKS}
+SCALE = {"mcg": "svh", "mul1": "svh", "fitq": "fitq_srow"}       # what the stand-in's refit changes
+
+
+@pytest.fixture(scope="module")
+def refitted(snapshot, tmp_path_factory):
+    """The three codebooks with the refit on, beside the same pass with it off, and the encodes each made."""
+    runs = {}
+    for refit_scales in (0, 2):
+        before = collections.Counter(tiny.CALLS)
+        run = complete(tmp_path_factory.mktemp(f"refit{refit_scales}"), snapshot, CODEBOOKS, workers=2,
+                       refit_scales=refit_scales)
+        runs[refit_scales] = run, collections.Counter(tiny.CALLS) - before
+    return runs
+
+
+def test_the_recipe_writes_each_package_without_and_with_the_refit(snapshot, tmp_path):
+    path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebooks=["mcg", "fitq"],
+                             refit_scales=3)
+    recipe = cli.Recipe.load(path)
+    rows = cli.packages(recipe, sourcing.SnapshotSource(snapshot), tmp_path / "root")
+    assert [(row.codebook, row.name, row.refit, cli._output_key(recipe, row)) for row in rows] == [
+        ("mcg", NAMES["mcg"], False, "mcg"), ("mcg", REFIT["mcg"], True, "mcg-refit"),
+        ("fitq", NAMES["fitq"], False, "fitq"), ("fitq", REFIT["fitq"], True, "fitq-refit")]
+    assert recipe.identity()["refit_scales"] == 3
+    path.write_text(path.read_text().replace("refit_scales = 3\n", ""))
+    assert [row.refit for row in cli.packages(cli.Recipe.load(path), sourcing.SnapshotSource(snapshot),
+                                              tmp_path / "root")] == [False, False]
+
+
+def test_one_encode_writes_the_package_without_and_with_the_refit(refitted, snapshot):
+    (_, _, off_output, off_result, _), off_calls = refitted[0]
+    (_, root, output, result, _), calls = refitted[2]
+    assert list(result["packages"]) == [name for codebook in CODEBOOKS for name in (NAMES[codebook], REFIT[codebook])]
+    assert calls == off_calls and sum(calls.values()) > 0             # no encode twice
+    run = json.loads((root / "run.json").read_text())
+    for codebook in CODEBOOKS:
+        # Without the refit: the off pass's package, byte for byte (records included) outside the provenance.
+        plain, off = files(output / NAMES[codebook]), files(off_output / NAMES[codebook])
+        assert plain.keys() == off.keys()
+        differing = {name for name in plain if plain[name] != off[name]}
+        assert differing <= PROVENANCE_FILES and "per-module-errors.csv" not in differing
+        # With the refit: the same codes and every other byte; only the refitted scale tensors differ.
+        adapter, plan = plan_of(snapshot, codebook)
+        refit_dir, plain_dir = output / REFIT[codebook], output / NAMES[codebook]
+        moved = 0
+        for entry in plan.entries.values():
+            a, b = stored_bytes(plain_dir, plan, entry), stored_bytes(refit_dir, plan, entry)
+            module = entry.name.rsplit(".", 1)
+            if module[-1] == SCALE[codebook] and module[0] in plan.modules:
+                moved += a != b
+            else:
+                assert a == b, entry.name
+        assert moved
+        manifest = json.loads((refit_dir / "cuteafd-mc.json").read_text())
+        assert mc_package.mc_manifest.validate(manifest, refit_dir) == manifest
+        for directory, refit in ((plain_dir, False), (refit_dir, True)):
+            metadata = json.loads((directory / mc_package.mc_manifest.FILES["original"][2]).read_text())
+            assert metadata["meta"]["provenance"] == dict(run["provenance"], codebook=codebook, expert_bits=4,
+                                                          scale_refit=refit)
+        errors = [(refit_dir / "per-module-errors.csv").read_text(), plain[("per-module-errors.csv")].decode()]
+        assert errors[0] != errors[1]
+    keys = {key.split(":")[0] for path in (root / "journal/layers").iterdir()
+            for key in json.loads(path.read_text())["evidence"]["modules"]}
+    assert keys == {*CODEBOOKS, *(f"{codebook}-refit" for codebook in CODEBOOKS)}
+
+
+def test_package_scales_must_match_the_encode():
+    tensors = {"svh": torch.ones(2), "trellis": torch.zeros(2), "plain.svh": torch.zeros(2)}
+    assert encode.package_tensors(tensors, "refit").keys() == {"svh", "trellis"}
+    assert torch.equal(encode.package_tensors(tensors, "plain")["svh"], torch.zeros(2))
+    for value, scales in ((tensors, None), ({"svh": torch.ones(2)}, "plain"), ({"svh": torch.ones(2)}, "refit"),
+                          (tensors, "both")):
+        with pytest.raises(ValueError, match="do not match"):
+            encode.package_tensors(value, scales)
+    assert encode.package_tensors({"svh": tensors["svh"]}, None) == {"svh": tensors["svh"]}
+    record = {"hessian_weighted_relative_error": .9, "module": "m",
+              "scale_refit": {"status": "ok", "plain": {"hessian_weighted_relative_error": 1.0}}}
+    assert encode.package_record(record, "plain") == {"hessian_weighted_relative_error": 1.0, "module": "m"}
+    assert encode.package_record(record, "refit") is record and encode.package_record(record, None) is record
+
+
+def test_packages_of_one_codebook_and_width_differ_in_their_scales():
+    codec, sink = SimpleNamespace(name="mul1"), object()
+    for scales in ((None, None), ("refit", "refit"), (None, "plain")):
+        outputs = [calibrate.Output(codec, sink, name=f"p{index}", scales=value) for index, value in enumerate(scales)]
+        with pytest.raises(ValueError, match="differ in their scales"):
+            calibrate.CausalPass(None, None, None, outputs, contract=None, profile=None, device="cpu")

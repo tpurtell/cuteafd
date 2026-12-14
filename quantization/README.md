@@ -27,6 +27,10 @@ host_class = "rtx"   # maxq; "gb10" on kakapo and cassowary
 
 `core_widths = []` makes plain packages (routed experts in EXL3, the source's core byte for byte, no MC views).
 
+`refit_scales = N` (optional, off by default) refits the stored scales to the finished codes and writes each package
+twice from the same encodes: as an off run writes it, and as `<Model>-<CODEBOOK>-K<bits>-REFIT-MC` with the refitted
+scales. The codes are the same bytes in both.
+
 The pilot has its own recipe file, identical except `output = ".../<run>/pilot/output"`. `output` and `source` are locations and are not part of the numeric identity (`mcq/cli.py:71-74`).
 
 ## Commands

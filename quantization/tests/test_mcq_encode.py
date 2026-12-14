@@ -97,7 +97,7 @@ def test_the_scale_refit_reaches_the_fork_only_when_it_is_on(monkeypatch):
     seen = []
 
     def quantizer(items_or_weight, *args, **options):
-        seen.append(options.get("refit_scales"))
+        seen.append((options.get("refit_scales"), options.get("plain_scales")))
         result = {}, {"hessian_weighted_relative_error": 0.0}, {}
         return [result] if isinstance(items_or_weight, list) else result
     stub_fork(monkeypatch)
@@ -108,7 +108,7 @@ def test_the_scale_refit_reaches_the_fork_only_when_it_is_on(monkeypatch):
         codec = encode.ForkCodec("mul1", **options)
         codec.encode(torch.zeros(1), {}, 4, "cpu")
         codec.encode_many([(torch.zeros(1), {})], 4, "cpu")
-    assert seen == [None] * 4 + [4] * 2
+    assert seen == [(None, None)] * 4 + [(4, True)] * 2       # with the refit, the plain scales too
 
 
 def test_one_hessian_feeds_every_codebook_module_and_width(monkeypatch):

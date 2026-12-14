@@ -22,7 +22,8 @@ Quants are made by **MCQ** (`quantization/mcq/`), one streaming pipeline for eve
 
 ## 1. Recipe file
 
-One TOML file decides the output. It has exactly these keys; anything else is refused (`cli.py` `Recipe`).
+One TOML file decides the output. It has exactly these keys, plus the optional `refit_scales`; anything else is refused
+(`cli.py` `Recipe`).
 
 | Key | Meaning |
 |---|---|
@@ -33,6 +34,7 @@ One TOML file decides the output. It has exactly these keys; anything else is re
 | `core_widths` | `[8, 6]` for an MC package; `[]` for a plain package (below) |
 | `panel_revision` | The calibration panel revision; new quants use agentic-quant-panel-v3 `e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99` |
 | `output` | The directory that holds the packages, one per codebook, each named by `mcq/naming.py`: `<Model>-<CODEBOOK>-K<bits>-MC` (MC) or `<Model>-<CODEBOOK>-K<bits>` (plain), the same name as its Hub repository |
+| `refit_scales` | Optional, default 0 (off). Rounds of the fork's refit of the stored scales once the codes are fixed. When set, every package is written twice from the same encodes: without the refit (the package an off run writes, byte for byte outside its provenance) and with it, named `...-K<bits>-REFIT-MC`. Only the scale tensors differ |
 | `[numerics]` | `covariance` and `host_class` are required. `covariance = "fp32-products-k128-fp64-sum-fp32-storage-v1"`; `host_class` is `gb10` or `rtx` |
 
 The MC contract the recipe selects:

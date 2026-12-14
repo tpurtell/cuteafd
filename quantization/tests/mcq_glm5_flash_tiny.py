@@ -7,6 +7,7 @@ KDA convolution per q/k/v, and the mHC, recurrence and router-bias leaves stay
 FP32 as in the published checkpoint.
 """
 import argparse
+import collections
 import inspect
 import json
 import os
@@ -153,9 +154,15 @@ def prompts(counts=PROMPTS, seed=3):
 # A stand-in for the fork's quantizer in the EXL3 tensor geometry. The packed bytes depend on the
 # weight and on the raw Hessian, so a change in calibration rows, their order or count shows, and on
 # the codebook (``OFFSETS``). MCG and MUL1 store their multiplier; FITQ stores its width as its marker
-# and a per-row ``fitq_srow``, as the MC format defines them.
+# and a per-row ``fitq_srow``, as the MC format defines them. ``refit_scales`` changes only the scale tensor the
+# fork's refit changes (``svh``; FITQ ``fitq_srow``) and lowers the reported error; ``plain_scales`` also returns the
+# plain tensor and error fields, as the fork does. ``CALLS`` counts the encodes.
 
-def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook):
+CALLS = collections.Counter()
+
+
+def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, refit_scales=0, plain_scales=False):
+    CALLS[codebook, bits] += 1
     w = weight.float().cpu()
     outputs, inputs = w.shape
     stored, half = (outputs + 127) // 128 * 128, 2 ** (bits - 1)
@@ -177,12 +184,20 @@ def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook):
         packed["fitq_srow"][:outputs] = w.abs().mean(dim=1).to(torch.float16)
     else:
         packed[codebook] = torch.tensor(MULTIPLIERS[codebook], dtype=torch.uint32).view(torch.int32)
-    return packed, {"hessian_weighted_relative_error": 1e-4 / bits}, {"hessian_rows": raw["count"]}
+    metrics = {"hessian_weighted_relative_error": 1e-4 / bits}
+    if refit_scales:
+        scale = "fitq_srow" if codebook == "fitq" else "svh"
+        if plain_scales:
+            packed["plain." + scale] = packed[scale].clone()
+        packed[scale] = (packed[scale].float() * (1 + 1 / 64)).to(torch.float16)
+        metrics = {"hessian_weighted_relative_error": .9e-4 / bits,
+                   "scale_refit": {"iterations": refit_scales, "status": "ok", "plain": dict(metrics)}}
+    return packed, metrics, {"hessian_rows": raw["count"]}
 
 
-def quantize_projections(items, *, bits, seed, sigma, device, codebook, max_batch):
-    return [quantize_projection(weight, raw, bits=bits, seed=seed, sigma=sigma, device=device, codebook=codebook)
-            for weight, raw in items]
+def quantize_projections(items, *, bits, seed, sigma, device, codebook, max_batch, **options):
+    return [quantize_projection(weight, raw, bits=bits, seed=seed, sigma=sigma, device=device, codebook=codebook,
+                                **options) for weight, raw in items]
 
 
 def reconstruct(packed, shape, *, device="cpu", dtype=torch.bfloat16, codebook="mul1"):
@@ -235,12 +250,12 @@ MANIFEST = dict(dataset=dict(repo_id="wrldsuksgo2mars/agentic-quant-panel-v3", r
                 components=dict(agentic=dict(count=len(PROMPTS), tokens=sum(PROMPTS))))
 
 
-def write_recipe(path, snapshot, output, *, codebook="mul1", codebooks=None, minimum=64):
+def write_recipe(path, snapshot, output, *, codebook="mul1", codebooks=None, minimum=64, refit_scales=0):
     # A codebook name, or a {codebook, expert_bits} table (TOML inline table) for another expert width.
     codebooks = "[" + ", ".join(json.dumps(entry) if isinstance(entry, str) else
                                 f'{{codebook = "{entry["codebook"]}", expert_bits = {entry["expert_bits"]}}}'
                                 for entry in (codebooks or [codebook])) + "]"
-    path.write_text(f"""adapter = "glm5_flash"
+    path.write_text((f"refit_scales = {refit_scales}\n" if refit_scales else "") + f"""adapter = "glm5_flash"
 source = "{snapshot}"
 codebooks = {codebooks}
 expert_bits = 4

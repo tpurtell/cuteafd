@@ -45,16 +45,42 @@ class Codec(Protocol):
     def reconstruct(self, packed: dict[str, torch.Tensor], shape, device) -> torch.Tensor: ...
 
 
+# The fork's packed-result keys for the scales without the refit (``plain_scales``): ``plain.<tensor>``.
+PLAIN_PREFIX = "plain."
+SCALES = ("refit", "plain")
+
+
+def package_tensors(tensors, scales):
+    """One package's tensors from an encode. ``scales`` None: an encode without the refit, taken as it is; "refit"
+    or "plain": an encode that returned both, and the package with or without the refit (same codes, its own
+    scale tensors)."""
+    plain = {key[len(PLAIN_PREFIX):]: value for key, value in tensors.items() if key.startswith(PLAIN_PREFIX)}
+    stored = {key: value for key, value in tensors.items() if not key.startswith(PLAIN_PREFIX)}
+    if (scales is None) != (not plain) or scales not in (None, *SCALES):
+        raise ValueError(f"package scales {scales!r} do not match an encode with plain scales {sorted(plain)}")
+    return stored | plain if scales == "plain" else stored
+
+
+def package_record(record, scales):
+    """One package's record from an encode: for "plain", the record an encode without the refit writes."""
+    if scales != "plain":
+        return record
+    plain = {key: value for key, value in record.items() if key != "scale_refit"}
+    return plain | record["scale_refit"]["plain"]
+
+
 class ForkCodec:
     """Any registered EXL3 codebook (``mcg``, ``mul1``, ``fitq``) through the pinned fork.
 
     Nothing here names a particular codebook: the marker, the code name for a
-    width and any extra tensors come from the registry entry.
+    width and any extra tensors come from the registry entry. With ``refit_scales`` (rounds of the fork's scale
+    refit once the codes are fixed) every encode also returns the plain scales, so that one encode writes the package
+    with the refit and the one without it (``package_tensors``).
     """
 
     def __init__(self, name, *, seed=SEED, sigma=SIGMA, refit_scales=0):
         self.name, self.seed, self.sigma = name, seed, sigma
-        self.options = {"refit_scales": refit_scales} if refit_scales else {}
+        self.options = {"refit_scales": refit_scales, "plain_scales": True} if refit_scales else {}
         self.codebook = fork.codebook(name)
 
     def supports(self, bits):
@@ -110,7 +136,8 @@ def _checked(name, weight, codec, width, packed, record):
     error = record["hessian_weighted_relative_error"]
     if not math.isfinite(error) or error < 0 or (width == 6 and error > ERROR_BARS[6]):
         raise ValueError(f"{name} {codec.name} K{width} training error outside contract: {error}")
-    size = sum(value.numel() * value.element_size() for value in packed.values())
+    size = sum(value.numel() * value.element_size() for key, value in packed.items()
+               if not key.startswith(PLAIN_PREFIX))
     return packed, dict(record, module=name, bits=width, effective_bits_per_weight=8 * size / weight.numel())
 
 

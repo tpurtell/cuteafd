@@ -3,7 +3,8 @@
 The codebook takes the place of the old ``EXL3`` token: ``<Model>-<CODEBOOK>-K<bits>-MC`` for an MC
 package and ``<Model>-<CODEBOOK>-K<bits>`` for a plain one, for example
 ``Qwen4-35B-A3B-MCG-K4-MC``; a non-integer width is spelled with ``P`` (FITQ t2p5: ``-FITQ-K2P5-MC``).
-``<Model>`` is the source repository's name without a ``-BF16`` suffix.
+``<Model>`` is the source repository's name without a ``-BF16`` suffix. A package whose scales were refitted to its
+codes (#780, a pass with ``refit_scales``) adds ``-REFIT`` after the width: ``Qwen4-35B-A3B-FITQ-K2-REFIT-MC``.
 The same name is the package directory under the recipe's ``output`` and the repository under
 ``ORGANIZATION``.
 """
@@ -39,11 +40,12 @@ def width_tag(bits):
     return str(bits) if type(bits) is int else str(bits).replace(".", "p")
 
 
-def package_name(source_repo, codebook, expert_bits, *, mc):
+def package_name(source_repo, codebook, expert_bits, *, mc, refit=False):
     if not re.fullmatch(r"[a-z0-9]+", codebook) or not is_width(expert_bits):
         raise ValueError(f"invalid codebook {codebook!r} or expert width {expert_bits!r}")
-    return f"{model_name(source_repo)}-{codebook.upper()}-K{width_tag(expert_bits).upper()}" + ("-MC" if mc else "")
+    return (f"{model_name(source_repo)}-{codebook.upper()}-K{width_tag(expert_bits).upper()}"
+            + ("-REFIT" if refit else "") + ("-MC" if mc else ""))
 
 
-def repo_id(source_repo, codebook, expert_bits, *, mc):
-    return f"{ORGANIZATION}/{package_name(source_repo, codebook, expert_bits, mc=mc)}"
+def repo_id(source_repo, codebook, expert_bits, *, mc, refit=False):
+    return f"{ORGANIZATION}/{package_name(source_repo, codebook, expert_bits, mc=mc, refit=refit)}"

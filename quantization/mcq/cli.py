@@ -38,8 +38,9 @@ import hub_lfs
 from mc_postpublish import package_fence
 
 RECIPE_KEYS = ("adapter", "source", "codebooks", "expert_bits", "core_widths", "panel_revision", "numerics", "output")
-# Besides these a recipe may set ``refit_scales`` (#780, research; default 0): rounds of GPTQModel's refit of the
-# serialized scales once the codes are fixed. It is part of the identity only when it is on.
+# Besides these a recipe may set ``refit_scales`` (#780; default 0): rounds of the fork's refit of the stored scales
+# once the codes are fixed. When it is on, every package is written twice from the same encodes, without and with the
+# refit (``-REFIT``). It is part of the identity only when it is on.
 
 
 @dataclass(frozen=True)
@@ -111,12 +112,14 @@ def _variant(entry, bits):
 
 @dataclass(frozen=True)
 class Package:
-    """One package of a pass: its codebook, routed-expert width, name, directory and receipt root."""
+    """One package of a pass: its codebook, routed-expert width, name, directory and receipt root, and whether its
+    scales are the refitted ones (a pass with ``refit_scales`` writes each package both ways)."""
     codebook: str
     expert_bits: int
     name: str
     output: Path
     receipts: Path
+    refit: bool = False
 
     @property
     def repo(self):
@@ -124,12 +127,13 @@ class Package:
 
 
 def packages(recipe, source, root):
-    """The pass's packages, in recipe order."""
+    """The pass's packages, in recipe order: with ``refit_scales``, each without and then with the refit."""
     mc = bool(recipe.core_widths)
     rows = []
     for codebook, bits in recipe.variants():
-        name = naming.package_name(source.repo, codebook, bits, mc=mc)
-        rows.append(Package(codebook, bits, name, recipe.output / name, Path(root) / "packages" / name))
+        for refit in (False, True) if recipe.refit_scales else (False,):
+            name = naming.package_name(source.repo, codebook, bits, mc=mc, refit=refit)
+            rows.append(Package(codebook, bits, name, recipe.output / name, Path(root) / "packages" / name, refit))
     return rows
 
 
@@ -211,10 +215,11 @@ def _pilot(adapter_class, source, recipe, layers):
 
 def _output_key(recipe, package):
     """The package's key in the journal's per-unit evidence: its codebook, with the expert width
-    when that differs from the recipe's (two packages of one codebook)."""
-    if package.expert_bits == recipe.expert_bits:
-        return package.codebook
-    return f"{package.codebook}-k{naming.width_tag(package.expert_bits)}"
+    when that differs from the recipe's (two packages of one codebook), and ``-refit`` for refitted scales."""
+    key = package.codebook
+    if package.expert_bits != recipe.expert_bits:
+        key += f"-k{naming.width_tag(package.expert_bits)}"
+    return key + ("-refit" if package.refit else "")
 
 
 def _planned(adapter_class, source, recipe, adapter, units, bits):
@@ -440,7 +445,8 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, reply_r
     journal = journaling.Journal(root / "journal", recipe.output, identity, files)
     sinks = {row.name: writer.Writer(journal, plans[row.name], adapter, codecs[row.codebook].codebook,
                                      directory=row.name,
-                                     provenance=dict(provenance, codebook=row.codebook, expert_bits=row.expert_bits),
+                                     provenance=dict(provenance, codebook=row.codebook, expert_bits=row.expert_bits,
+                                                     **({"scale_refit": row.refit} if recipe.refit_scales else {})),
                                      reply_ref=reply)
              for row in rows}
     read_plan = [group for unit in adapter.units() if unit not in journal.sealed for group in adapter.read_plan(unit)]
@@ -462,7 +468,9 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, reply_r
             with source.open(read_plan, root / "prefetch", pin=profile.pin) as prefetcher:
                 calibrate.CausalPass(adapter, prefetcher, journal,
                                      [calibrate.Output(codecs[row.codebook], sinks[row.name],
-                                                       expert_bits=row.expert_bits, name=_output_key(recipe, row))
+                                                       expert_bits=row.expert_bits, name=_output_key(recipe, row),
+                                                       scales=(("refit" if row.refit else "plain")
+                                                               if recipe.refit_scales else None))
                                       for row in rows],
                                      contract=contract, profile=profile, device=device, workers=workers,
                                      witness=witness, hooks=dict(hooks or {}, seal=seal)).run()

@@ -607,11 +607,14 @@ class Sink(Protocol):
 class Output:
     """One package: its codebook's encoder, the sink that writes it, the routed-expert width (None:
     the adapter's) and its key in the unit evidence (None: the codebook's name). Packages of one
-    codebook share every core encode; only their experts differ."""
+    codebook share every core encode; only their experts differ. ``scales`` ("refit" or "plain") picks one
+    of the two packages an encode with the scale refit yields (``encode.package_tensors``); packages that differ only
+    there share every encode, the experts' too."""
     codec: Any
     sink: Sink
     expert_bits: int | None = None
     name: str | None = None
+    scales: str | None = None
 
     @property
     def key(self):
@@ -645,10 +648,19 @@ class CausalPass:
         names = [output.key for output in self.outputs]
         if len(set(names)) != len(names):
             raise ValueError(f"one output per key; name outputs that share a codebook: {names}")
-        # The core is encoded once per codebook; the routed experts once per output (its width).
+        # The core is encoded once per codebook; the routed experts once per codebook and width, so the packages
+        # with and without the scale refit read the same encode.
         self.codecs = tuple({output.codec.name: output.codec for output in self.outputs}.values())
+        first = {}
+        for output in self.outputs:
+            first.setdefault((output.codec.name, output.expert_bits), output)
+        self.encodes = {output.key: first[output.codec.name, output.expert_bits].key for output in self.outputs}
+        for key in set(self.encodes.values()):
+            group = sorted(str(output.scales) for output in self.outputs if self.encodes[output.key] == key)
+            if group not in (["None"], ["refit"], ["plain"], ["plain", "refit"]):
+                raise ValueError(f"packages of one codebook and width must differ in their scales: {group}")
         self.targets = tuple(encoding.ExpertTarget(output.key, output.codec, output.expert_bits)
-                             for output in self.outputs)
+                             for output in self.outputs if self.encodes[output.key] == output.key)
         self.contract, self.profile = contract, profile
         self.device = torch.device(device)
         self.workers = profile.workers if workers is None else workers
@@ -753,10 +765,14 @@ class CausalPass:
                 for name in modules:
                     for output in self.outputs:
                         result = encoded[output.codec.name][name]
+                        packed = {bits: encoding.package_tensors(tensors, output.scales)
+                                  for bits, tensors in result.packed.items()}
+                        metrics = {bits: encoding.package_record(record, output.scales)
+                                   for bits, record in result.metrics.items()}
                         self._record(evidence, output.key, name,
-                                     {f"k{bits}.{key}": value for bits, tensors in result.packed.items()
+                                     {f"k{bits}.{key}": value for bits, tensors in packed.items()
                                       for key, value in tensors.items()})
-                        output.sink.core(unit, name, result.packed, result.metrics)
+                        output.sink.core(unit, name, packed, metrics)
         combined = bank = None
         if core is not None and (spec is None or not core.parallel):
             commit_core()
@@ -789,13 +805,13 @@ class CausalPass:
 
             def commit(group, results):
                 for output in self.outputs:
-                    codebook = output.key
-                    packed = {math.name(expert, part): tensors
-                              for expert, (parts, _, _) in results for part, tensors in parts[codebook].items()}
+                    encoded = self.encodes[output.key]
+                    packed = {math.name(expert, part): encoding.package_tensors(tensors, output.scales)
+                              for expert, (parts, _, _) in results for part, tensors in parts[encoded].items()}
                     for name, tensors in packed.items():
-                        self._record(evidence, codebook, name, tensors)
-                    metrics = [dict(row, **receipts[expert]) for expert, (_, rows, _) in results
-                               for row in rows[codebook].values()]
+                        self._record(evidence, output.key, name, tensors)
+                    metrics = [dict(encoding.package_record(row, output.scales), **receipts[expert])
+                               for expert, (_, rows, _) in results for row in rows[encoded].values()]
                     output.sink.experts(unit, group, packed, metrics)
                 if self.witness:
                     for expert, (_, _, witnesses) in results:
