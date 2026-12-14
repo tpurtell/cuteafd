@@ -414,6 +414,29 @@ mod tests {
         Ok(())
     }
 
+    /// `--mtp` reaches the placement, the prefix pages and the program set; off asks for nothing.
+    #[test]
+    fn the_drafter_is_requested_only_with_mtp() -> Result<()> {
+        let cfg = super::super::options::tests::config();
+        let nextn = programs::mtp_programs(&cfg, 64)?;
+        for (flags, depth) in [(&[][..], 0), (&["--mtp", "3"], 3)] {
+            let (args, resolved) = launch(flags, 4)?;
+            assert_eq!(resolved.mtp, depth);
+            assert_eq!(settings(&args, &resolved, PrefixOwners { marks: 2, host: None }).mtp, depth > 0);
+            let names = program_names(&resolved, &cfg)?;
+            assert!(nextn.all().iter().take(2).all(|program| names.contains(program.name()) == (depth > 0)));
+            let chunk = |mtp| -> Result<_> {
+                let mut resolved = resolved.clone();
+                resolved.mtp = mtp;
+                let mut prefix = args.engine.prefix.clone();
+                prefix.resolve_entries(resolved.concurrency);
+                Ok(PrefixOwners::resolve(&cfg, &resolved, &prefix, 256 * GIB)?.host.context("host tier")?.1)
+            };
+            assert!(chunk(3)? > chunk(0)?, "a host chunk holds the drafter's page beside the target's");
+        }
+        Ok(())
+    }
+
     #[test]
     fn spark_executions_decode_on_m80_and_prefill_on_the_covering_export() -> Result<()> {
         for (unit, compiled) in [(64, 80), (128, 2752), (2752, 2752)] {
@@ -568,6 +591,72 @@ mod tests {
         assert_eq!(placed.onboard_layers, 0);
         assert_eq!(solved.served_context(), 262_144);
         assert_eq!(recipe::spark_link(&cfg, 4, &settings).map_err(|refusal| anyhow::anyhow!("{refusal}"))?.len(), 1);
+        Ok(())
+    }
+
+    /// With the drafter on, every owner its mount allocates has exactly the extent the solve
+    /// charged, and the solve charges no drafter owner the mount does not allocate.
+    #[test]
+    #[ignore = "needs CUTEAFD_LING3_K4_SNAPSHOT, the installed Ling-3.2-flash-EXL3-K4 package"]
+    fn installed_k4_drafter_owners_are_the_charged_ones() -> Result<()> {
+        use crate::shared::{experts::weight_layout, memory::{device::Allocation, weight_arena::DeviceWeightArena, Tag}};
+        use cuteafd_loader::formats::fp8_experts::Slicing;
+        let snapshot = std::env::var_os("CUTEAFD_LING3_K4_SNAPSHOT").context("CUTEAFD_LING3_K4_SNAPSHOT")?;
+        let input = PlanInput::open(std::path::Path::new(&snapshot))?;
+        let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
+        let solve = |flags: &[&str]| -> Result<_> {
+            let (args, resolved) = launch(flags, 4)?;
+            let mut prefix = args.engine.prefix.clone();
+            prefix.resolve_entries(resolved.concurrency);
+            let host = (256 * GIB, 200 * GIB);
+            let settings = settings(&args, &resolved, PrefixOwners::resolve(&cfg, &resolved, &prefix, host.0)?);
+            let (solved, _) = place(&cfg, &input, &settings, 4,
+                budgets(&rtx6000(), &[115 * GIB; 4], host, prefix.host_cache_headroom_bytes))?;
+            Ok((resolved, settings, solved))
+        };
+        let drafting = |id: &str| id.starts_with("ling3.mtp.") || id == "ling3.r0.kda.replay";
+        let charged = |solved: &p::ResolvedPlan| solved.facts.allocations.iter().filter(|a| drafting(&a.id) && a.bytes > 0)
+            .map(|a| (a.id.clone(), a.bytes)).collect::<std::collections::BTreeMap<_, _>>();
+        let (_, _, off) = solve(&[])?;
+        assert!(charged(&off).is_empty(), "{:?}", charged(&off));
+        let (mut resolved, settings, solved) = solve(&["--mtp", "3"])?;
+        resolved.context = usize::try_from(solved.served_context())?;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.extent_only(&library)?;
+        fixture.configure_memory(&library, 0, 95 << 30)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Rc::new(Stream::new(device)?);
+        let kda = StateLayout::new(&cfg, 1, resolved.kda_state, resolved.concurrency, usize::try_from(settings.marks)?,
+            resolved.decode_rows, true)?;
+        let pages = usize::try_from(solved.pool_tokens / cache::PAGE_ROWS)?;
+        let drafts = MtpPages::new(&cfg, resolved.record, pages, resolved.concurrency, resolved.context,
+            resolved.decode_rows, Rc::clone(&stream))?;
+        let step = super::super::workspace::Workspace::mtp(device, &cfg, resolved.context, resolved.decode_rows,
+            usize::try_from(resolved.prefill.unit_rows * resolved.prefill.waves)?)?;
+        let (_, layer) = super::super::weights::mtp_arena(&cfg, &super::super::weights::headers(input.checkpoint()), 1)?;
+        let experts = Fp8ExpertTensors::read_ling3_nextn(input.checkpoint())?;
+        let experts = weight_layout::layout(0, "fp8", cuteafd_loader::serving_capacity::fp8_expert_regions(
+            &experts.for_coordinator(), &[cfg.mtp_layer()], 1, 0, Slicing::Padded)?)?;
+        let mut real = std::collections::BTreeMap::from([
+            ("ling3.r0.kda.replay".to_owned(), kda.extents()?.replay as u64),
+            ("ling3.mtp.pages".to_owned(), drafts.owner().buffer.bytes as u64),
+            ("ling3.mtp.scratch".to_owned(), step.bytes() as u64)]);
+        for (id, layout) in [("ling3.mtp.weights", layer), ("ling3.mtp.experts", experts)] {
+            let arena = DeviceWeightArena::new(device, layout, super::super::weights::MTP_TAG)?;
+            real.insert(id.to_owned(), arena.allocation_buffer().bytes as u64);
+        }
+        // `with_runtime` refuses an expert package whose workspace is not these two.
+        let (scratch, output) = workspace::rtx_fp8_workspace(&cfg);
+        for (id, bytes) in [("ling3.mtp.experts.scratch", scratch), ("ling3.mtp.experts.output", output)] {
+            real.insert(id.to_owned(), Allocation::new(device, bytes as usize, Tag::workspace(id))?.buffer.bytes as u64);
+        }
+        let planned = charged(&solved);
+        eprintln!("drafter owners {real:?}; pool {} tokens, {} without it", solved.pool_tokens, off.pool_tokens);
+        let planned = planned.into_iter().filter(|(id, _)| !id.ends_with(".tail")).collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(planned, real);
+        assert!(solved.pool_tokens < off.pool_tokens);
         Ok(())
     }
 }

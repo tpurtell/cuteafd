@@ -357,9 +357,8 @@ impl<'a> LingMtp<'a> {
     pub(crate) fn new(programs: &'a Programs<'a>, cfg: &Ling3Config, decode: &programs::Phase, names: &MtpPrograms,
         weights: RankWeights<'a>, pages: Rc<MtpPages<'a>>, decode_rows: usize, capture_rows: usize, context: usize,
         rope_mscale: f32, inv_freq: &[u8]) -> Result<Self> {
-        let mut phase = decode.clone();
-        ensure!(phase.ffn_activation.len() == cfg.mtp_layer(), "Ling MTP layer follows every decoder layer");
-        phase.ffn_activation.push(names.shared_activation.clone());
+        ensure!(decode.ffn_activation.len() == cfg.mtp_layer(), "Ling MTP layer follows every decoder layer");
+        let phase = names.phase(decode);
         let kernels = Kernels::bind(programs, cfg, &phase, decode_rows, true, false, 1, true)?;
         let eh_proj = programs.program(names.eh_proj.name(), &["x", "w", "out"])?;
         let device = pages.stream().device;

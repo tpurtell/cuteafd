@@ -252,6 +252,14 @@ pub(crate) struct MtpPrograms {
 
 impl MtpPrograms {
     pub(crate) fn all(&self) -> [&Program; 3] { [&self.eh_proj, self.gate.program(), &self.shared_activation] }
+
+    /// The target's `decode` phase with layer 72's own gate and activation.
+    pub(crate) fn phase(&self, decode: &Phase) -> Phase {
+        let mut phase = decode.clone();
+        phase.mla_gate = self.gate.clone();
+        phase.ffn_activation.push(self.shared_activation.clone());
+        phase
+    }
 }
 
 pub(crate) fn mtp_programs(cfg: &Ling3Config, decode_rows: usize) -> Result<MtpPrograms, ProgramError> {
@@ -425,6 +433,13 @@ mod tests {
         let p = mtp_programs(&cfg(), 64)?;
         assert_eq!(p.gate, Gate::Fp8(Program("native_attention_n64_k4096_m64".into())));
         assert!(exporter_knows(p.gate.program().name()));
+        // The drafter's kernels bind layer 72's own FP8 gate, not the target's BF16 one.
+        let resolved = resolved(1, 64, MlaKvLayout::Fp8, KdaState::F32);
+        let decode = programs(&resolved, &cfg())?.decode;
+        let phase = p.phase(&decode);
+        assert_eq!((&phase.mla_gate, decode.mla_gate.program().name()), (&p.gate, "ling3_bf16_projection_k4096_n64"));
+        assert_eq!(phase.ffn_activation.len(), cfg().mtp_layer() + 1);
+        assert_eq!(phase.ffn_activation.last(), Some(&p.shared_activation));
         assert_eq!(p.eh_proj.name(), "ling3_bf16_projection_k8192_n4096");
         assert_eq!(p.shared_activation.name(), "ling3_swiglu_split_i1280");
         assert!(EXPORTED_FFN_GLUE.contains(&p.shared_activation.name()));

@@ -256,9 +256,11 @@ impl PrefixFamily for LingPrefix<'_> {
     }
     fn commit_point(&self, placement: &Placement) -> usize { placement.len }
     fn placement_slot(&self, placement: &Placement) -> Option<usize> { Some(placement.slot) }
-    /// A fresh placement's KDA slot starts from zero state on every rank.
+    /// A fresh placement's KDA slot starts from zero state on every rank, and its NextN slot
+    /// from an empty cache, whose growth the cache then reserves.
     fn bind(&self, placement: &mut Placement) -> Result<(), BoxError> {
         self.validate(placement, 0)?;
+        if let Some(mtp) = &self.mtp { mtp.reset(placement.slot)?; }
         for rank in 0..self.kda.len() {
             let regions = self.state_buffers(rank, placement.slot)?;
             let library = self.kda[rank].stream.device.library;
@@ -341,6 +343,16 @@ mod tests {
         let pages = include_str!("mtp.rs");
         let mtp_discard = pages.split("pub(crate) fn discard(&self, slot: usize)").nth(1).unwrap().lines().next().unwrap();
         assert!(mtp_discard.contains("self.cache.discard(slot)"), "the drained, quarantining discard: {mtp_discard}");
+    }
+
+    /// The cache reserves a cold request's NextN growth right after `bind`, so `bind` must have
+    /// given the slot its empty NextN cache.
+    #[test]
+    fn bind_starts_an_empty_nextn_cache() {
+        let source = include_str!("prefix.rs");
+        let bind = source.split("    fn bind(&self, placement: &mut Placement)").nth(1).unwrap()
+            .split("\n    }\n").next().unwrap();
+        assert!(bind.contains("mtp.reset(placement.slot)"), "{bind}");
     }
 
     fn layouts(cfg: &Ling3Config, ranks: usize, record: MlaKvLayout, state: KdaState, rows: usize)

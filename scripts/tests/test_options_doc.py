@@ -457,6 +457,10 @@ def test_optional_levers_are_default_off_and_documented():
                 assert lever["families"] == COLUMNS
                 assert "`DRAFT_POLICY=clamped`" in lever["enable"]
                 assert "clamped) draft_policy_args=(--draft-policy clamped) ;;" in (ROOT / "scripts/launch/run-family.sh").read_text()
+            elif key == "SPECULATOR":
+                assert default == "family default"
+                assert lever["families"] == ["Ling"]
+                assert "`SPECULATOR=mtp` (default `off`;" in lever["enable"]
             elif key == "DRAFT_CONTEXT_WINDOW":
                 assert default == "0"
                 assert lever["families"] == ["Kimi K3"]

@@ -89,6 +89,9 @@ impl<'a> Workspace<'a> {
         Ok(Self { owner, phase: Phase::Decode, rows, allocation, planes })
     }
 
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize { self.allocation.buffer.bytes }
+
     pub(crate) fn plane(&self, plane: &'static str) -> Result<Buffer> {
         Ok(*self.planes.get(plane).ok_or(WorkspaceError::Plane { owner: self.owner, plane })?)
     }

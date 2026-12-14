@@ -17,9 +17,9 @@ use cuteafd_engine::prefix::{After, BoxError, DraftPageAttachment, FamilyLayout,
 use cuteafd_hostcache::copy::{DeviceRange, StubCopyEngine};
 use std::collections::BTreeMap;
 
-const PAGES: usize = 1024;
+const PAGES: usize = 2048;
 const SLOTS: usize = 16;
-const MARKS: usize = 64;
+const MARKS: usize = 256;
 const NEW: usize = 90;
 const SHAPE: Shape = Shape { unit_rows: 64, waves: 3, context: 4096, slots: SLOTS, decode_rows: 64,
     host_prefix_bytes: 0, rope: None };
@@ -307,6 +307,7 @@ impl PrefixFamily for HostPrefix {
     fn placement_slot(&self, p: &Placement) -> Option<usize> { Some(p.slot) }
     fn bind(&self, p: &mut Placement) -> Result<(), BoxError> {
         self.banks.borrow_mut().slots[p.slot] = State::default();
+        if let Some(cache) = &self.drafter { cache.reset(p.slot)?; }
         p.len = 0;
         Ok(())
     }

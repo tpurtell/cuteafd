@@ -27,7 +27,7 @@ use cuteafd_loader::serving_capacity::WeightArenaLayout;
 use std::collections::BTreeMap;
 
 const TAG: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable> = ArenaTag::weights("ling3/target");
-const MTP_TAG: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable> = ArenaTag::drafter_weights("ling3/mtp");
+pub(super) const MTP_TAG: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable> = ArenaTag::drafter_weights("ling3/mtp");
 
 /// Header `(name, shape, bytes)` of every checkpoint tensor, in checkpoint order.
 pub(crate) fn headers(checkpoint: &Checkpoint) -> Vec<(String, Vec<usize>, u64)> {
@@ -40,6 +40,15 @@ pub(crate) fn arena(cfg: &Ling3Config, headers: &[(String, Vec<usize>, u64)], ra
     let regions = weights::target_regions(cfg, headers, rank, ranks)?;
     let layout = WeightArenaLayout::new(format!("ling3.r{rank}.weights"),
         regions.iter().map(|region| (region.name.clone(), region.bytes)))?;
+    Ok((regions, layout))
+}
+
+/// The NextN layer's regions and the arena layout the placement charged for them.
+pub(crate) fn mtp_arena(cfg: &Ling3Config, headers: &[(String, Vec<usize>, u64)], ranks: usize)
+    -> Result<(Vec<Region>, WeightArenaLayout)> {
+    let regions = weights::mtp_regions(cfg, headers, ranks)?;
+    ensure!(!regions.is_empty(), "Ling checkpoint has no NextN layer {}", cfg.mtp_layer());
+    let layout = WeightArenaLayout::new("ling3.mtp.weights", regions.iter().map(|r| (r.name.clone(), r.bytes)))?;
     Ok((regions, layout))
 }
 
@@ -133,9 +142,7 @@ impl<'a> RankWeights<'a> {
     /// source dtypes, fused like a target MLA layer, its own retired scope (`DraftLoad`).
     pub(crate) fn load_mtp(device: Device<'a>, checkpoint: &Checkpoint, cfg: &Ling3Config, ranks: usize)
         -> Result<Self> {
-        let regions = weights::mtp_regions(cfg, &headers(checkpoint), ranks)?;
-        ensure!(!regions.is_empty(), "Ling checkpoint has no NextN layer {}", cfg.mtp_layer());
-        let layout = WeightArenaLayout::new("ling3.mtp.weights", regions.iter().map(|r| (r.name.clone(), r.bytes)))?;
+        let (regions, layout) = mtp_arena(cfg, &headers(checkpoint), ranks)?;
         Self::mount(device, checkpoint, cfg, weights::head_rank(ranks), regions, layout, MTP_TAG)
     }
 
