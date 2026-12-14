@@ -425,14 +425,14 @@ mod tests {
             assert_eq!(settings(&args, &resolved, PrefixOwners { marks: 2, host: None }).mtp, depth > 0);
             let names = program_names(&resolved, &cfg)?;
             assert!(nextn.all().iter().take(2).all(|program| names.contains(program.name()) == (depth > 0)));
-            let chunk = |mtp| -> Result<_> {
+            let quota = |mtp| -> Result<_> {
                 let mut resolved = resolved.clone();
                 resolved.mtp = mtp;
                 let mut prefix = args.engine.prefix.clone();
                 prefix.resolve_entries(resolved.concurrency);
-                Ok(PrefixOwners::resolve(&cfg, &resolved, &prefix, 256 * GIB)?.host.context("host tier")?.1)
+                Ok(PrefixOwners::resolve(&cfg, &resolved, &prefix, 4096 * GIB)?.host.context("host tier")?.0)
             };
-            assert!(chunk(3)? > chunk(0)?, "a host chunk holds the drafter's page beside the target's");
+            assert!(quota(3)? > quota(0)?, "the host tier holds the drafter's pages beside the target's");
         }
         Ok(())
     }
@@ -641,7 +641,9 @@ mod tests {
             &experts.for_coordinator(), &[cfg.mtp_layer()], 1, 0, Slicing::Padded)?)?;
         let mut real = std::collections::BTreeMap::from([
             ("ling3.r0.kda.replay".to_owned(), kda.extents()?.replay as u64),
-            ("ling3.mtp.pages".to_owned(), drafts.owner().buffer.bytes as u64),
+            // A page pool is charged at the driver's granule; a fixed owner's remainder is its own charge.
+            ("ling3.mtp.pages".to_owned(), (drafts.owner().buffer.bytes as u64)
+                .next_multiple_of(p::SM120_ALLOCATION_GRANULARITY_BYTES)),
             ("ling3.mtp.scratch".to_owned(), step.bytes() as u64)]);
         // SAFETY: CPU fixture; nothing runs on the stream.
         unsafe { step.reserve_mtp_uploads(&library, stream.raw)? };

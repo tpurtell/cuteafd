@@ -47,7 +47,7 @@ pub(crate) fn arena(cfg: &Ling3Config, headers: &[(String, Vec<usize>, u64)], ra
 pub(crate) fn mtp_arena(cfg: &Ling3Config, headers: &[(String, Vec<usize>, u64)], ranks: usize)
     -> Result<(Vec<Region>, WeightArenaLayout)> {
     let regions = weights::mtp_regions(cfg, headers, ranks)?;
-    ensure!(!regions.is_empty(), "Ling checkpoint has no NextN layer {}", cfg.mtp_layer());
+    ensure!(!regions.is_empty(), super::mtp::MtpError::Absent(cfg.mtp_layer()));
     let layout = WeightArenaLayout::new("ling3.mtp.weights", regions.iter().map(|r| (r.name.clone(), r.bytes)))?;
     Ok((regions, layout))
 }
