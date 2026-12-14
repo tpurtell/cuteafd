@@ -15,7 +15,7 @@ use crate::shared::memory::{device::{Allocation, Device, DeviceOwner, Event}, re
     weight_arena::DeviceWeightArena, Tag};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::expert_geometry::LingFixed64;
-use cuteafd_ffi::fp8_moe::{fp8_slot_scratch_bytes, Fp8MoeInfo, Fp8MoeModule, FP8_MOE_POINTERS};
+use cuteafd_ffi::fp8_moe::{fp8_slot_scratch_bytes, Fp8MoeInfo, Fp8MoeMetadata, Fp8MoeModule, FP8_MOE_POINTERS};
 use cuteafd_loader::{families::ling3::routed::{LingRoutedFormat, LingRoutedRole},
     formats::fp8_experts::{Fp8ExpertTensors, Slicing}, plan::experts::LingRankBanks,
     serving_capacity::{fp8moe_tp2_workspace, WeightArenaLayout}};
@@ -102,9 +102,43 @@ pub(crate) fn plan(device: i32, tensors: &Fp8ExpertTensors, layers: &[usize], ba
         workspace_bytes, weight_read_bytes })
 }
 
+/// The owner's native code, mounted before the startup memory sample so that the sample holds
+/// it, and the layers it runs.
+pub(crate) struct LingWholeCode<'a> {
+    layers: Vec<usize>,
+    banks: Vec<usize>,
+    metadata: Vec<Fp8MoeMetadata>,
+    modules: DeviceOwner<'a, Vec<Fp8MoeModule>>,
+}
+
+impl<'a> LingWholeCode<'a> {
+    /// The rank's banks from its authenticated kit, checked against the bank table.
+    ///
+    /// # Safety
+    /// As [`Fp8Bank::open`]: the kit is bound to trusted release provenance.
+    pub(crate) unsafe fn load(device: Device<'a>, store: &LingBankStore, banks: &LingRankBanks) -> Result<Self> {
+        let (layers, selected) = bindings(banks)?;
+        // SAFETY: forwarded trusted-kit contract; opening creates no CUDA state.
+        let packages = banks.required().iter().map(|&key| unsafe { Fp8Bank::open(store.fp8(key)?) })
+            .collect::<Result<Vec<_>>>()?;
+        ling_banks::verify_fp8_banks(banks.required(),
+            &packages.iter().map(|package| &package.metadata().info).collect::<Vec<_>>(), LingRoutedRole::Rtx)?;
+        Self::mount(device, layers, selected, packages)
+    }
+
+    fn mount(device: Device<'a>, layers: Vec<usize>, banks: Vec<usize>, packages: Vec<Fp8Bank>) -> Result<Self> {
+        let metadata = packages.iter().map(|package| package.metadata().clone()).collect();
+        let modules = device.own(|| packages.into_iter().map(|package| {
+            // SAFETY: trusted bank code on this current device; the owner drains before drop.
+            unsafe { package.module() }
+        }).collect::<Result<Vec<_>>>())?;
+        Ok(Self { layers, banks, metadata, modules })
+    }
+}
+
 /// Exclusive to one serialized stream. Completion drains before any module,
-/// weight view, scratch or output retires. Ling engine startup (#506) constructs it.
-#[allow(dead_code)]
+/// weight view, scratch or output retires. Ling startup mounts it for the NextN
+/// layer's experts.
 pub(crate) struct LingWhole<'a> {
     completion: RankCompletion<Event<'a>>,
     device: Device<'a>,
@@ -118,38 +152,19 @@ pub(crate) struct LingWhole<'a> {
     output: Allocation<'a>,
 }
 
-#[allow(dead_code)]
 impl<'a> LingWhole<'a> {
-    /// The rank's banks from its authenticated kit, checked against the bank
-    /// table and every owned layer before any device allocation.
-    ///
-    /// # Safety
-    /// As [`Fp8Bank::open`]: the kit is bound to trusted release provenance.
-    pub(crate) unsafe fn load(device: Device<'a>, tensors: &Fp8ExpertTensors, store: &LingBankStore,
-        banks: &LingRankBanks, budget: usize) -> Result<Self> {
-        let (layers, selected) = bindings(banks)?;
-        let kit = banks.required().iter().map(|&key| store.fp8(key)).collect::<Result<Vec<_>>>()?;
-        // SAFETY: forwarded trusted-kit contract; opening creates no CUDA state.
-        let packages = kit.iter().map(|bank| unsafe { Fp8Bank::open(bank) }).collect::<Result<Vec<_>>>()?;
-        ling_banks::verify_fp8_banks(banks.required(),
-            &packages.iter().map(|package| &package.metadata().info).collect::<Vec<_>>(), LingRoutedRole::Rtx)?;
-        let tensors = tensors.for_coordinator();
-        let (_, slicing) = fp8::exact_layout(kit[0].directory(), &tensors, 1, 0);
-        Self::bind(device, &tensors, layers, selected, packages, slicing, budget)
+    /// Check every owned layer against its package, then mount the weights and workspace.
+    pub(crate) fn load(code: LingWholeCode<'a>, tensors: &Fp8ExpertTensors, budget: usize) -> Result<Self> {
+        Self::bind(code, &tensors.for_coordinator(), Slicing::Padded, budget)
     }
 
-    fn bind(device: Device<'a>, tensors: &Fp8ExpertTensors, layers: Vec<usize>, banks: Vec<usize>,
-        packages: Vec<Fp8Bank>, slicing: Slicing, budget: usize) -> Result<Self> {
-        let infos = packages.iter().map(|package| (&package.metadata().info,
-            package.metadata().scratch_layout().collect())).collect::<Vec<_>>();
+    fn bind(code: LingWholeCode<'a>, tensors: &Fp8ExpertTensors, slicing: Slicing, budget: usize) -> Result<Self> {
+        let LingWholeCode { layers, banks, metadata, modules } = code;
+        let device = modules.device;
+        let infos = metadata.iter().map(|package| (&package.info, package.scratch_layout().collect())).collect::<Vec<_>>();
         let plan = plan(device.id, tensors, &layers, &banks, &infos, slicing)?;
         crate::shared::experts::weight_layout::admit(&plan.arena, 0, plan.workspace_bytes, budget)?;
         let completion = RankCompletion::new(Event::new(device)?);
-        // Code before weights, as the module census orders it.
-        let modules = device.own(|| packages.into_iter().map(|package| {
-            // SAFETY: trusted bank code on this current device; the owner drains before drop.
-            unsafe { package.module() }
-        }).collect::<Result<Vec<_>>>())?;
         let weights = device.own(|| {
             let _memory_scope = cuteafd_ffi::memory_ledger::scope("experts/weights");
             let arena = DeviceWeightArena::new(device, plan.arena.clone(),
@@ -167,6 +182,7 @@ impl<'a> LingWhole<'a> {
     }
 
     /// The bank index `layer` selects.
+    #[cfg(test)]
     pub(crate) fn bank(&self, layer: usize) -> Result<usize> {
         Ok(self.banks[resident_index(&self.layers, layer)?])
     }
@@ -256,7 +272,6 @@ mod hw_tests;
 mod tests {
     use super::*;
     use crate::shared::experts::ling_banks::tests::all_layers;
-    use cuteafd_ffi::fp8_moe::Fp8MoeMetadata;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
     use cuteafd_loader::families::ling3::routed::LingRoutedClass;
 
@@ -325,7 +340,8 @@ mod tests {
         let before = fixture.owner.events()?.matches('D').count();
         // Each package serves only its own layer format; swapped banks allocate nothing.
         for banks in [vec![1, 0], vec![0, 0]] {
-            assert!(LingWhole::bind(device, &tensors, vec![1, 2], banks, fixture.banks()?, slicing, 1 << 30).is_err());
+            let code = LingWholeCode::mount(device, vec![1, 2], banks, fixture.banks()?)?;
+            assert!(LingWhole::bind(code, &tensors, slicing, 1 << 30).is_err());
         }
         assert_eq!(fixture.owner.events()?.matches('D').count(), before);
         let layouts = fixture.metadata.iter().map(|m| m.scratch_layout().collect::<Vec<_>>()).collect::<Vec<_>>();
@@ -339,7 +355,8 @@ mod tests {
             let error = plan(1, &tensors, &[1, 2], &banks, &packages, slicing).unwrap_err();
             assert_eq!(matches!(error.downcast_ref(), Some(LingWholeError::UnusedBank { .. })), unused, "{error:#}");
         }
-        let mut whole = LingWhole::bind(device, &tensors, vec![1, 2], vec![0, 1], fixture.banks()?, slicing, 1 << 30)?;
+        let code = LingWholeCode::mount(device, vec![1, 2], vec![0, 1], fixture.banks()?)?;
+        let mut whole = LingWhole::bind(code, &tensors, slicing, 1 << 30)?;
         assert_eq!(fixture.owner.events()?.matches('D').count() - before, 3, "arena, scratch and output once each");
         assert_eq!((whole.bank(1)?, whole.bank(2)?), (0, 1));
         assert!(whole.bank(0).is_err());

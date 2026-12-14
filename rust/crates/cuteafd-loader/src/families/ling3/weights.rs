@@ -185,14 +185,13 @@ pub struct RoutedLayer {
     pub spark: Vec<Packed>,
 }
 
-/// The routed-expert inventory for `world` Spark ranks, by routed layer (and
-/// the MTP layer's experts last when `mtp`), from the headers alone.
-pub fn routed_layers(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], world: usize, mtp: bool,
-    exl3: Option<&crate::V41Exl3Manifest>) -> Result<(Vec<RoutedLayer>, Option<RoutedLayer>)> {
+/// The target's routed-expert inventory for `world` Spark ranks, by routed layer, from the
+/// headers alone.
+pub fn routed_layers(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], world: usize,
+    exl3: Option<&crate::V41Exl3Manifest>) -> Result<Vec<RoutedLayer>> {
     let intermediate = cfg.moe_intermediate;
     let mut layers: Vec<RoutedLayer> = cfg.routed_layers().into_iter()
         .map(|layer| RoutedLayer { layer, spark: vec![Packed::default(); world], ..Default::default() }).collect();
-    let mut next = RoutedLayer { layer: cfg.mtp_layer(), spark: vec![Packed::default(); world], ..Default::default() };
     let shards = |layer: usize| -> Result<Vec<usize>> {
         (0..world).map(|rank| cuteafd_core::tp_units::LayerShard::new(intermediate, BLOCK, layer, world, rank)
             .map(|shard| shard.width).map_err(|error| anyhow::anyhow!("Ling {world}-rank expert slice: {error:?}"))).collect()
@@ -202,16 +201,13 @@ pub fn routed_layers(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], w
     let mut widths = std::collections::BTreeMap::new();
     let mut found = 0usize;
     for (name, shape, bytes) in tensors {
-        let (entry, layer) = match part(cfg, name) {
-            Some(Part::Routed { layer, .. }) => (&mut layers[layer - cfg.first_dense], layer),
-            Some(Part::MtpRouted { .. }) if mtp => (&mut next, cfg.mtp_layer()),
-            _ => continue,
-        };
+        let Some(Part::Routed { layer, .. }) = part(cfg, name) else { continue };
+        let entry = &mut layers[layer - cfg.first_dense];
         found += 1;
         entry.whole.push(*bytes);
         entry.halves.push(slice_bytes(name, shape, *bytes, intermediate, half)?);
-        // The K4 backbone packs by decoder tier. NextN retains its native FP8 slices.
-        if world > 0 && (exl3.is_none() || layer == cfg.mtp_layer()) {
+        // The K4 backbone packs by decoder tier.
+        if world > 0 && exl3.is_none() {
             let widths: &Vec<usize> = match widths.entry(layer) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => entry.insert(shards(layer)?),
@@ -229,7 +225,7 @@ pub fn routed_layers(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], w
         }
         ensure!(entry.whole.padded > 0, "Ling routed layer {} has no expert headers", entry.layer);
     }
-    Ok((layers, (mtp && next.whole.padded > 0).then_some(next)))
+    Ok(layers)
 }
 
 /// Exact coordinator target tensors on `rank` of `ranks`: `(name, bytes)` in
@@ -325,8 +321,8 @@ pub fn target_regions(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], 
 
 /// The native NextN arena (`ling3.mtp.weights`, whole on the head GPU), laid out exactly as
 /// a target MLA layer's: fused `qkv_a`, per-head `kv_b` split, and every other tensor in its
-/// own source dtype (BF16 `eh_proj` without a scale, BF16 norms, router and `g_proj`, FP8
-/// block projections). The MTP layer's attention runs the target's MLA programs verbatim.
+/// own source dtype (BF16 `eh_proj` without a scale, BF16 norms and router, FP8 block
+/// projections and `g_proj`). The MTP layer's attention runs the target's MLA programs verbatim.
 pub fn mtp_regions(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], ranks: usize) -> Result<Vec<Region>> {
     regions(cfg, tensors, head_rank(ranks), ranks, |part| part == Part::Mtp)
 }
@@ -557,7 +553,7 @@ mod tests {
         headers.extend(fp8(&format!("{a}.q_a_proj"), 1536, h));
         headers.extend(fp8(&format!("{a}.kv_a_proj_with_mqa"), 576, h));
         headers.extend(fp8(&format!("{a}.kv_b_proj"), 64 * 256, 512));
-        headers.push((format!("{a}.g_proj.weight"), vec![64, h], (64 * h * 2) as u64));
+        headers.extend(fp8(&format!("{a}.g_proj"), 64, h));
         headers.push((format!("{m}.mlp.gate.weight"), vec![512, h], (512 * h * 2) as u64));
         headers.extend(fp8(&format!("{m}.mlp.shared_experts.gate_proj"), 1280, h));
         headers.extend(fp8(&format!("{m}.mlp.experts.0.gate_proj"), 1280, h));
@@ -566,7 +562,10 @@ mod tests {
             let region = |name: &str| mtp.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("{name}"));
             assert_eq!(region(&qkv_a_name(&a)).bytes, 2176 * h);
             assert_eq!(region(&kv_b_name(&a)).bytes, kv_b_split_bytes(&cfg).iter().sum::<usize>());
-            // BF16 eh_proj lands whole without a scale; the router and g_proj stay BF16.
+            // BF16 eh_proj lands whole without a scale and the router stays BF16; g_proj is FP8
+            // with one partial scale block, unlike the target's BF16 g_proj.
+            assert_eq!(region(&format!("{a}.g_proj.weight")).bytes, 64 * h);
+            assert_eq!(region(&format!("{a}.g_proj.weight_scale_inv")).bytes, 32 * 4);
             let eh = region(&format!("{m}.eh_proj.weight"));
             assert_eq!((eh.bytes, &eh.fill), (h * 2 * h * 2,
                 &Fill::Tensor { name: format!("{m}.eh_proj.weight"), cut: Cut::Whole }));

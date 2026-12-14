@@ -99,6 +99,8 @@ pub(crate) enum ExecutionError {
     #[error("Ling MLA_KV_CACHE {0} (BMS) needs the BMS page writers (latent staging, open-write, seal) wired \
         into the MLA step, which the BMS stage of the engine adds")]
     BmsWriters(MlaKvLayout),
+    #[error(transparent)]
+    Mtp(#[from] mtp::MtpError),
     #[error("Ling speculative verify needs KDA replay records, which only an admitted drafter allocates \
         (native MTP, L10a)")]
     NoReplay,
@@ -107,6 +109,7 @@ pub(crate) enum ExecutionError {
 /// Refuse, before any owner is built, a launch this execution does not run yet.
 pub(crate) fn check_launch(resolved: &Resolved) -> Result<(), ExecutionError> {
     if resolved.record.is_bms() { return Err(ExecutionError::BmsWriters(resolved.record)); }
+    if resolved.mtp > 0 { mtp::check_launch(resolved.ranks(), resolved.record)?; }
     Ok(())
 }
 
@@ -490,14 +493,15 @@ impl<'a> LingExecution<'a> {
     }
 
     /// Mount the native NextN drafter over its arena and pages, on rank 0's lane stream with
-    /// the target's decode programs. Refused on a pair, for BMS records, and without the KDA
-    /// replay owners a speculative verify needs.
+    /// the target's decode programs. Refused on a pair, for BMS records, without the KDA replay
+    /// owners a speculative verify needs, and without its routed experts on this GPU.
     pub(crate) fn mount_mtp(&mut self, programs: &'a Programs<'a>, weights: RankWeights<'a>, pages: Rc<MtpPages<'a>>)
         -> Result<()> {
         let core = &self.core;
         mtp::check_launch(core.ranks.len(), core.resolved.record)?;
         ensure!(self.mtp.is_none(), "Ling NextN drafter mounted twice");
         ensure!(core.ranks.iter().all(|rank| rank.commit.is_some()), ExecutionError::NoReplay);
+        ensure!(self.experts.onboarded(core.cfg.mtp_layer()), super::experts::ExpertsError::Unowned(core.cfg.mtp_layer()));
         let rank = &core.ranks[0];
         ensure!(Rc::ptr_eq(pages.stream(), &rank.stream), "Ling NextN pages order on another stream than rank 0's lane");
         ensure!(pages.pages() == rank.mla.layout().pages(), "Ling NextN pool differs from the target's pages");
@@ -505,7 +509,7 @@ impl<'a> LingExecution<'a> {
         let names = programs::programs(&core.resolved, cfg)?;
         let capture = usize::try_from(core.resolved.prefill.unit_rows * core.resolved.prefill.waves)?;
         let inv_freq = le_bytes(&core.resolved.rope.inv_freq(cfg)?, f32::to_le_bytes);
-        self.mtp = Some(LingMtp::new(programs, cfg, &names.decode, &programs::mtp_programs(cfg)?, weights, pages,
+        self.mtp = Some(LingMtp::new(programs, cfg, &names.decode, &programs::mtp_programs(cfg, core.resolved.decode_rows)?, weights, pages,
             core.resolved.decode_rows, capture, core.resolved.context, core.resolved.rope.mscale()?, &inv_freq)?);
         Ok(())
     }
@@ -1036,7 +1040,7 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         Ok(())
     }
 
-    fn drafter(&self) -> usize { if self.mtp.is_some() { mtp::DRAFTS } else { 0 } }
+    fn drafter(&self) -> usize { if self.mtp.is_some() { self.core.resolved.mtp } else { 0 } }
 
     fn mtp_update(&mut self, source: Source, catchups: &[Catchup]) -> Result<()> {
         let mtp = self.mtp.as_ref().context("Ling has no admitted drafter")?;

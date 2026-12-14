@@ -36,7 +36,8 @@ fn ling_fp8_whole_owner_real_layers_match_oracle_and_are_batch_invariant() -> Re
     {
         let budget = library.cuda_allocatable_memory_info()?.0;
         // SAFETY: the kit is the operator-selected release share.
-        let mut whole = unsafe { LingWhole::load(device, tensors, &store, banks, budget)? };
+        let code = unsafe { LingWholeCode::load(device, &store, banks)? };
+        let mut whole = LingWhole::load(code, tensors, budget)?;
         ensure!(whole.layers() == ling_hw::LAYERS, "owner layers {:?}", whole.layers());
         let stream = Stream::new(device)?;
         let input = Allocation::new(device, ROWS * ROW_BYTES, Tag::workspace("test/ling-input"))?;

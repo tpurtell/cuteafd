@@ -58,6 +58,18 @@ pub(crate) struct Ffn {
     pub down: Program,
 }
 
+/// `g_proj` (one gate logit per MLA head) in its stored dtype: BF16 in the target's MLA
+/// layers, native FP8 in the NextN layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Gate {
+    Bf16(Program),
+    Fp8(Program),
+}
+
+impl Gate {
+    pub(crate) fn program(&self) -> &Program { match self { Self::Bf16(program) | Self::Fp8(program) => program } }
+}
+
 /// Every program of one phase at one row capacity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Phase {
@@ -78,8 +90,7 @@ pub(crate) struct Phase {
     /// Head-wise sigmoid gate fused into the FP8 `w_uv` up-projection.
     pub mla_gate_uv: Program,
     pub mla_o: Program,
-    /// BF16 `g_proj` (one gate logit per MLA head).
-    pub mla_gate: Program,
+    pub mla_gate: Gate,
     /// BF16 router weight -> F32 logits.
     pub router: Program,
     /// BMS latent writer, present for `i4m` records.
@@ -116,7 +127,7 @@ impl Phase {
     pub(crate) fn all(&self) -> impl Iterator<Item = &Program> {
         [&self.norm, &self.kda_core, &self.kda_member, &self.kda_o, &self.kda_beta, &self.mla_qkv_a, &self.mla_q_b,
             &self.mla_rank_norm_pack, &self.mla_q_absorb, &self.mla_attention, &self.mla_gate_uv, &self.mla_o,
-            &self.mla_gate, &self.router, &self.dense_ffn.gate_up, &self.dense_ffn.down, &self.shared_ffn.gate_up,
+            self.mla_gate.program(), &self.router, &self.dense_ffn.gate_up, &self.dense_ffn.down, &self.shared_ffn.gate_up,
             &self.shared_ffn.down].into_iter().chain(&self.mla_bms_latent).chain(&self.ffn_activation)
     }
 }
@@ -194,7 +205,7 @@ impl Names<'_> {
             mla_attention: Program(self.mla.dense_mla_program(attention, live)?),
             mla_gate_uv: Program(self.mla.output_uv_program(batched, live)?),
             mla_o: Program(fp8(MLA_HEADS * cfg.v_head_dim, hidden, capacity, ProjectionOutput::Bf16, live)),
-            mla_gate: Program(format!("{}_bf16_projection_k{hidden}_n{MLA_HEADS}{live_suffix}", FAMILIES[0])),
+            mla_gate: Gate::Bf16(Program(format!("{}_bf16_projection_k{hidden}_n{MLA_HEADS}{live_suffix}", FAMILIES[0]))),
             // Compensated FP32 logits: the plan records a layer-7 router near-tie.
             router: Program(format!("{}_bf16_projection_k{hidden}_n{}_f32_comp{live_suffix}", self.family, cfg.experts)),
             mla_bms_latent: self.mla.bms_latent_program(live).map(Program),
@@ -230,17 +241,23 @@ pub(crate) fn programs(resolved: &Resolved, cfg: &Ling3Config) -> Result<LingPro
 
 /// The native NextN programs beyond the target's decode phase it reuses verbatim (the MTP
 /// layer is a whole-head gated MLA layer with a shared expert, `LingMlaRole::MtpLayer72`):
-/// the BF16 `eh_proj` (`[2 x hidden] -> hidden`, no scale) and layer 72's shared-expert
-/// SwiGLU. One GPU only: the drafter's home is the head GPU of a one-GPU launch.
+/// the BF16 `eh_proj` (`[2 x hidden] -> hidden`, no scale), the native FP8 head gate and
+/// layer 72's shared-expert SwiGLU. One GPU only: the drafter's home is the head GPU of a one-GPU launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MtpPrograms {
     pub eh_proj: Program,
+    pub gate: Gate,
     pub shared_activation: Program,
 }
 
-pub(crate) fn mtp_programs(cfg: &Ling3Config) -> Result<MtpPrograms, ProgramError> {
+impl MtpPrograms {
+    pub(crate) fn all(&self) -> [&Program; 3] { [&self.eh_proj, self.gate.program(), &self.shared_activation] }
+}
+
+pub(crate) fn mtp_programs(cfg: &Ling3Config, decode_rows: usize) -> Result<MtpPrograms, ProgramError> {
     let hidden = cfg.hidden;
     Ok(MtpPrograms {
+        gate: Gate::Fp8(Program(fp8(hidden, MLA_HEADS, decode_rows, ProjectionOutput::Bf16, false))),
         eh_proj: Program(format!("{}_bf16_projection_k{}_n{hidden}", FAMILIES[0], 2 * hidden)),
         shared_activation: activation(cfg, FAMILIES[0], 1, cfg.mtp_layer(), false)?,
     })
@@ -255,9 +272,9 @@ mod tests {
 
     /// `FP8_ATTENTION_SHAPES_BY_TP` of `python/tools/aot/export_b12x_ling3_aot.py`, TP1 then TP2:
     /// (N, K, f32 output).
-    const EXPORTED_FP8: [(usize, usize, bool); 16] = [(2176, 4096, false), (4096, 8192, false), (12288, 1536, false),
+    const EXPORTED_FP8: [(usize, usize, bool); 17] = [(2176, 4096, false), (4096, 8192, false), (12288, 1536, false),
         (8192, 4096, false), (10240, 4096, false), (4096, 10240, false), (1280, 4096, false), (4096, 1280, false),
-        (2176, 4096, false), (4096, 4096, false), (4096, 4096, true), (6144, 1536, false), (5120, 4096, false),
+        (64, 4096, false), (2176, 4096, false), (4096, 4096, false), (4096, 4096, true), (6144, 1536, false), (5120, 4096, false),
         (4096, 5120, true), (640, 4096, false), (4096, 640, true)];
     /// `coordinator_ffn_programs` (both TP worlds): row-agnostic, with `_live` twins.
     const EXPORTED_FFN_GLUE: [&str; 12] = ["ling3_swiglu_split_i10240", "ling3_swiglu_split_i1280",
@@ -270,7 +287,7 @@ mod tests {
         Resolved { devices: (0..ranks as i32).collect(), decode_rows, concurrency: 16, record, kda_state: state,
             rope: Default::default(),
             context: 262_144, prefill: PrefillPlan { unit_rows: 4096, waves: 1, span_rows: 4096 },
-            decode_graphs: true, buckets: DecodeGraphBuckets::Auto }
+            decode_graphs: true, buckets: DecodeGraphBuckets::Auto, mtp: 0 }
     }
 
     fn cfg() -> Ling3Config { super::super::options::tests::config() }
@@ -311,7 +328,7 @@ mod tests {
         assert_eq!(d.mla_attention.name(), "ling3_dense_mla_decode_h64_fp8_m64");
         assert_eq!(d.mla_gate_uv.name(), "ling3_mla_gate_uv_fp8_h64_decode");
         assert_eq!(d.mla_o.name(), "native_attention_n4096_k8192_m64");
-        assert_eq!(d.mla_gate.name(), "ling3_bf16_projection_k4096_n64");
+        assert_eq!(d.mla_gate.program().name(), "ling3_bf16_projection_k4096_n64");
         assert!(d.mla_bms_latent.is_none() && p.bms.is_none());
         let live = p.live.as_ref().expect("bucketed graphs bind live twins");
         assert_eq!(live.kda_core.name(), "ling3_kda_core_m64_live");
@@ -354,7 +371,7 @@ mod tests {
         assert_eq!(d.mla_attention.name(), "ling3_dense_mla_decode_h64_i8_m128");
         assert_eq!(d.mla_q_b.name(), "native_attention_n12288_k1536_m128");
         assert_eq!(d.mla_o.name(), "native_attention_n4096_k8192_m128");
-        assert_eq!(d.mla_gate.name(), "ling3_bf16_projection_k4096_n64");
+        assert_eq!(d.mla_gate.program().name(), "ling3_bf16_projection_k4096_n64");
         assert_eq!(d.dense_ffn.gate_up.name(), "native_attention_n5120_k4096_m128");
         assert_eq!(d.dense_ffn.down.name(), "native_attention_n4096_k5120_m128_f32");
         assert_eq!(d.shared_ffn.gate_up.name(), "native_attention_n640_k4096_m128");
@@ -400,15 +417,20 @@ mod tests {
         Ok(())
     }
 
-    /// The NextN layer binds the exported BF16 eh_proj and the unclamped shared SwiGLU.
+    /// The NextN layer binds the exported BF16 eh_proj, the FP8 head gate and the unclamped
+    /// shared SwiGLU.
     #[test]
     fn mtp_programs_are_exported_names() -> anyhow::Result<()> {
-        let p = mtp_programs(&cfg())?;
+        assert_eq!(mtp_programs(&cfg(), 128)?.gate.program().name(), "native_attention_n64_k4096_m128");
+        let p = mtp_programs(&cfg(), 64)?;
+        assert_eq!(p.gate, Gate::Fp8(Program("native_attention_n64_k4096_m64".into())));
+        assert!(exporter_knows(p.gate.program().name()));
         assert_eq!(p.eh_proj.name(), "ling3_bf16_projection_k8192_n4096");
         assert_eq!(p.shared_activation.name(), "ling3_swiglu_split_i1280");
         assert!(EXPORTED_FFN_GLUE.contains(&p.shared_activation.name()));
         let exporter = include_str!("../../../../../../python/tools/aot/export_b12x_ling3_aot.py");
         assert!(exporter.contains("1: ((4096, 64), (8192, 4096)),"), "the exporter emits the eh_proj shape");
+        assert!(exporter.contains("(64, 4096, \"bf16\"),"), "the exporter emits the FP8 gate shape");
         Ok(())
     }
 

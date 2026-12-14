@@ -1,13 +1,15 @@
 //! Ling-3.2-flash serve startup: one measured admission, then the owners it charged.
 //!
 //! The wired layout is one RTX coordinator with every routed layer on Spark ranks holding the
-//! EXL3 K4 class banks, speculator off. [`check`] refuses every other layout by name before the
-//! native library loads; [`serve`] then runs the shared order: measure the coordinator with its
-//! programs loaded, solve placement, admit the Sparks, mount weights, state and pages, open the
-//! exchange and hand the execution to the shared scheduler.
-use super::{execution::{LingExecution, Mount}, experts::{RoutedExperts, SparkExperts, SPARK_ROWS}, options::Resolved,
-    programs, scheduler, serve::ServeArgs, state::{PageLayout, StateLayout}, weights::RankWeights};
+//! EXL3 K4 class banks. The native NextN drafter (`--mtp`) is whole on the coordinator, its FP8
+//! experts included. [`check`] refuses every other layout by name before the native library
+//! loads; [`serve`] then runs the shared order: measure the coordinator with its programs loaded,
+//! solve placement, admit the Sparks, mount weights, state and pages, open the exchange and hand
+//! the execution to the shared scheduler.
+use super::{execution::{LingExecution, Mount}, experts::{RoutedExperts, RtxExperts, SparkExperts, SPARK_ROWS},
+    mtp::MtpPages, options::Resolved, programs, scheduler, serve::ServeArgs, state::{PageLayout, StateLayout}, weights::RankWeights};
 use crate::shared::{
+    experts::{ling_banks::LingBankStore, rtx::{ling_whole::{LingWhole, LingWholeCode}, RtxExpertLayer}},
     inventory::{InventoryPhase, RuntimeInventory},
     memory::device::{Device, Stream},
     placement::{load_while_admitting, spark_rings, SparkAdmission},
@@ -20,9 +22,10 @@ use cuteafd_core::{memory_policy::MemoryPolicy, prefix::{mark_slots_with_host, H
     ExpertGeometry, SparkEndpoint, SparkIngress};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::{
-    families::ling3::{cache::{self, KdaLayout}, Ling3Config},
+    families::ling3::{cache::{self, KdaLayout}, routed::LingRoutedRole, workspace, Ling3Config},
+    formats::fp8_experts::Fp8ExpertTensors,
     placement::{self, families::ling3 as recipe, graph_reserve, planner as p, OnboardSetting, SparkWorkingSet},
-    plan::{families::ling3 as plan, PlanInput},
+    plan::{experts::ling_nextn_banks, families::ling3 as plan, PlanInput},
     OfficialV41Catalog,
 };
 use cuteafd_transport::{expert::{SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
@@ -94,7 +97,8 @@ impl PrefixOwners {
         let marks = mark_slots_with_host(slots, rule.entries as u64, slot_bytes, rule.budget_bytes, rule.host);
         let geometry = HostCacheGeometry { unit_rows: cache::PAGE_ROWS,
             page_bytes: cache::MlaPages::new(cfg, 0, 1, resolved.record).page_bytes(),
-            mark_bytes: slot_bytes, draft_bytes: 0, draft_page_bytes: 0 };
+            mark_bytes: slot_bytes, draft_bytes: 0,
+            draft_page_bytes: if resolved.mtp > 0 { cache::mtp_page_bytes(cfg, resolved.record) } else { 0 } };
         let explicit = match prefix.host_cache_bytes { HostBudget::Auto => None, HostBudget::Bytes(bytes) => Some(bytes) };
         let host = if rule.entries == 0 || !rule.host { None } else {
             let chunk = geometry.chunk_bytes();
@@ -107,7 +111,7 @@ impl PrefixOwners {
     }
 }
 
-/// The placement request: every routed layer on the Sparks, drafter and vision off.
+/// The placement request: every routed layer on the Sparks, the drafter as launched, vision off.
 fn settings(args: &ServeArgs, resolved: &Resolved, prefix: PrefixOwners) -> recipe::Settings {
     let context = resolved.context as u64;
     let pinned = args.engine.max_context.is_some_and(|tokens| tokens > 0);
@@ -117,7 +121,8 @@ fn settings(args: &ServeArgs, resolved: &Resolved, prefix: PrefixOwners) -> reci
         pool: args.pool_tokens, target: None, slots: resolved.concurrency as u64, marks: prefix.marks,
         decode_rows: resolved.decode_rows as u64,
         prefill: p::PrefillShape { rows: resolved.prefill.unit_rows, waves: resolved.prefill.waves },
-        record: resolved.record, state: resolved.kda_state, onboard: p::Pin::Exact(0), mtp: false, vision: false,
+        record: resolved.record, state: resolved.kda_state, onboard: p::Pin::Exact(0),
+        mtp: resolved.mtp > 0, vision: false,
         graphs: resolved.decode_graphs, host_prefix: prefix.host, replies: spark_reply::requested(),
         weight_limit: None, peer_diagnostics: cuteafd_loader::serving_capacity::peer_wait_diagnostics(),
     }
@@ -150,7 +155,7 @@ fn geometry(cfg: &Ling3Config, catalog: &OfficialV41Catalog) -> Result<ExpertGeo
 /// The one placement solve of a launch, and the executable placement it resolved.
 fn place(cfg: &Ling3Config, input: &PlanInput, settings: &recipe::Settings, sparks: usize, budgets: Vec<p::Budget>)
     -> Result<(p::ResolvedPlan, placement::Placement)> {
-    let facts = plan::header_inventory(cfg, input, false, 1, sparks)?;
+    let facts = plan::header_inventory(cfg, input, settings.mtp, 1, sparks)?;
     let refused = |refusal: p::Refusal| anyhow::anyhow!("Ling placement refused: {refusal}");
     let solved = recipe::solve(cfg, &facts, settings, budgets).map_err(refused)?;
     let placed = recipe::execution(cfg, &facts, settings, &solved).map_err(refused)?;
@@ -169,6 +174,14 @@ fn spark_request(cfg: &Ling3Config, geometry: cuteafd_core::ExpertGeometry, reso
     let working = SparkWorkingSet { rtx_layers: Vec::new(), spark_layers: cfg.routed_layers().into_iter().collect(),
         spark_ranks: sparks, prefill_lanes: 1 };
     Ok((model, working))
+}
+
+/// Every program the launch may bind, the drafter's included.
+fn program_names(resolved: &Resolved, cfg: &Ling3Config) -> Result<BTreeSet<String>> {
+    let target = programs::programs(resolved, cfg)?;
+    let nextn = (resolved.mtp > 0).then(|| programs::mtp_programs(cfg, resolved.decode_rows)).transpose()?;
+    Ok(target.all().into_iter().chain(nextn.iter().flat_map(|nextn| nextn.all()))
+        .map(|program| program.name().to_owned()).collect())
 }
 
 /// The checked checkpoint and launch settings shared by serving and golden runs.
@@ -206,8 +219,8 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
     let view = checkpoint.view.as_ref().context("Ling serve needs a selected checkpoint view")?;
     let catalog = input.expert_catalog()?;
     let geometry = geometry(cfg, catalog)?;
-    let names: BTreeSet<String> = programs::programs(&resolved, cfg)?.all().into_iter()
-        .map(|program| program.name().to_owned()).collect();
+    let names = program_names(&resolved, cfg)?;
+    let drafting = resolved.mtp > 0;
     let peers = args.peers.as_slice();
     cuteafd_core::set_expert_geometry(geometry).map_err(|previous|
         anyhow::anyhow!("Ling serving needs an isolated process: expert geometry already fixed to {previous:?}"))?;
@@ -224,9 +237,17 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
     let missing: Vec<&str> = names.iter().map(String::as_str)
         .filter(|name| !live.contains(name) && !programs.contains(name)).collect();
     ensure!(missing.is_empty(), "the installed package lacks {} Ling programs: {}", missing.len(), missing.join(", "));
+    let mut nextn_code = None;
     let inventory = RuntimeInventory::measure(&library, &physical, InventoryPhase::PreWeight, |_| {
         programs.load_matching(|name| names.contains(name))?;
-        library.v41_compact_reducer()?.require_plane_reduction(u32::try_from(peers.len())?)
+        library.v41_compact_reducer()?.require_plane_reduction(u32::try_from(peers.len())?)?;
+        if drafting {
+            let banks = ling_nextn_banks(cfg)?;
+            let store = LingBankStore::open(&args.manifest, LingRoutedRole::Rtx, &banks)?;
+            // SAFETY: the kit is the release share `--manifest` selects, as its programs are.
+            nextn_code = Some(unsafe { LingWholeCode::load(device, &store, &banks)? });
+        }
+        Ok(())
     })?;
 
     let host = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
@@ -239,8 +260,7 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
     resolved.context = usize::try_from(solved.served_context())?;
     cuteafd_bench::context::ResolvedSettings::placement(&placed)
         .value("max-context-tokens", resolved.context)
-        .value("prefix-cache-entries", prefix.prefix_cache_entries)
-        .value("draft-mode", "no speculation").publish();
+        .value("prefix-cache-entries", prefix.prefix_cache_entries).publish();
 
     let unit_rows = u32::try_from(resolved.prefill.unit_rows)?;
     let config = TcpTransportConfig::default();
@@ -254,10 +274,19 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
         .with_execution_owners(recipe::spark_execution_owners(&solved, peers.len(), placed.onboard_layers)?)?
         .start(peers)?;
     let weights = load_while_admitting(Some(pending), || RankWeights::load(device, checkpoint, cfg, 0, 1))?;
+    let nextn = nextn_code.map(|code| -> Result<_> {
+        let layer = RankWeights::load_mtp(device, checkpoint, cfg, 1)?;
+        let budget = device.run(|| library.cuda_allocatable_memory_info())?.0;
+        let experts = LingWhole::load(code, &Fp8ExpertTensors::read_ling3_nextn(checkpoint)?, budget)?;
+        let (scratch, output) = workspace::rtx_fp8_workspace(cfg);
+        ensure!(experts.workspace_bytes() as u64 == scratch + output, "Ling NextN expert package needs a {} B workspace, \
+            the placement charged {}", experts.workspace_bytes(), scratch + output);
+        Ok((layer, experts))
+    }).transpose()?;
 
     let stream = Rc::new(Stream::new(device)?);
     let kda = Rc::new(StateLayout::new(cfg, 1, resolved.kda_state, resolved.concurrency,
-        usize::try_from(settings.marks)?, resolved.decode_rows, false)?
+        usize::try_from(settings.marks)?, resolved.decode_rows, drafting)?
         .allocate(0, device, vec![Rc::clone(&stream)])?);
     let pages = usize::try_from(solved.pool_tokens / cache::PAGE_ROWS)?;
     let mla = Rc::new(PageLayout::new(cfg, 0, 1, resolved.record, pages)?.allocate(0, device)?);
@@ -275,12 +304,22 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
     let mount = Mount { programs: &programs, weights, kda: Rc::clone(&kda), mla: Rc::clone(&mla),
         stream: Rc::clone(&stream), graph_reserve: reserve };
     let selector_owners = solved.facts.allocations.iter().filter(|a| a.id.starts_with("selector.")).cloned().collect();
+    let (nextn, rtx) = match nextn {
+        Some((layer, experts)) => (Some(layer), Some(RtxExperts::new(Box::new(experts))?)),
+        None => (None, None),
+    };
     let mut execution = device.run(|| LingExecution::new(cfg, &resolved, vec![mount],
-        RoutedExperts { rtx: None, spark: Some(spark) }, selector_owners))?;
+        RoutedExperts { rtx, spark: Some(spark) }, selector_owners))?;
+    let mtp = nextn.map(|layer| -> Result<_> {
+        let drafts = Rc::new(MtpPages::new(cfg, resolved.record, pages, resolved.concurrency, resolved.context,
+            resolved.decode_rows, Rc::clone(&stream))?);
+        execution.mount_mtp(&programs, layer, Rc::clone(&drafts))?;
+        Ok(drafts)
+    }).transpose()?;
     crate::shared::memory_report::release_load_staging(&library)?;
     execution.prewarm_graphs()?;
     let owners = scheduler::Owners { kda: vec![kda], mla: vec![mla],
-        readers: vec![vec![Reader { device: device.id, stream: stream.raw }]], mtp: None };
+        readers: vec![vec![Reader { device: device.id, stream: stream.raw }]], mtp };
     let adapter = scheduler::Adapter::new(cfg, owners, execution, scheduler::Shape::new(&resolved, quota)?)?;
     library.cuda_set_device(device.id)?;
     run(Runtime { adapter: &adapter, resolved: &resolved, prefix: &prefix, onboard_layers: placed.onboard_layers,
@@ -293,8 +332,8 @@ pub(super) fn serve(request: Request<'_>, eos: Vec<u32>, receive: &mut tokio::sy
     stats: &Mutex<serde_json::Value>, initialized: impl FnOnce(&Resolved, usize) -> Result<()>) -> Result<()> {
     let args = request.args;
     with_runtime(request, |runtime| {
-        scheduler::schedule(runtime.adapter, &args.snapshot, receive, stats, runtime.resolved.concurrency, eos,
-            runtime.prefix, args.decode_share, args.loop_abort.config(), args.token_select, || {
+        scheduler::schedule(runtime.adapter, &args.snapshot, receive, stats, runtime.resolved.concurrency, args.engine.draft_length,
+            eos, runtime.prefix, args.decode_share, args.loop_abort.config(), args.token_select, || {
                 (runtime.check_usage)()?;
                 initialized(runtime.resolved, runtime.onboard_layers)
             })

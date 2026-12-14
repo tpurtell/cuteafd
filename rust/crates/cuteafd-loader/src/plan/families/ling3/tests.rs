@@ -50,7 +50,9 @@ fn tiny_tensors(mtp: bool, exl3: bool) -> Vec<testing::Tensor> {
             out.extend(fp8(&format!("{a}.kv_a_proj_with_mqa"), 576, h, None));
             out.extend(fp8(&format!("{a}.kv_b_proj"), heads * 256, 512, None));
             out.extend(fp8(&format!("{a}.dense"), h, heads * 128, None));
-            out.push(t(format!("{a}.g_proj.weight"), "BF16", &[heads, h]));
+            // The release keeps the target's head gates BF16 and the NextN layer's FP8.
+            if layer < 8 { out.push(t(format!("{a}.g_proj.weight"), "BF16", &[heads, h])); }
+            else { out.extend(fp8(&format!("{a}.g_proj"), heads, h, None)); }
             out.push(t(format!("{a}.q_a_layernorm.weight"), "BF16", &[128]));
             out.push(t(format!("{a}.kv_a_layernorm.weight"), "BF16", &[512]));
         }
@@ -505,7 +507,7 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
     assert_eq!((&spec["executable"], &spec["wip_launchable"]), (&json!(false), &json!(true)), "Planned: WIP launches only");
     // Layouts serve binds no owners for stay sizing-only.
     use crate::plan::MediaMode::{Auto, Off};
-    for (gpus, sparks, onboard, mtp, vision) in [(1, 4, 1, 0, Off), (1, 4, 0, 1, Off), (2, 4, 0, 0, Off), (1, 4, 0, 0, Auto)] {
+    for (gpus, sparks, onboard, mtp, vision) in [(1, 4, 1, 0, Off), (2, 4, 0, 1, Off), (2, 4, 0, 0, Off), (1, 4, 0, 0, Auto)] {
         let mut options = cluster(gpus, sparks);
         options.vision = vision;
         let layout = options.layout.as_mut().unwrap();

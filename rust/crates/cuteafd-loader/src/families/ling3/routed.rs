@@ -53,6 +53,14 @@ impl LingLayerSlice {
         Ok(Self { layer, world, rank, first: shard.first, width: shard.width, class })
     }
 
+    /// The NextN layer whole on the coordinator: its experts are FP8 whatever the backbone's format.
+    pub fn nextn(cfg: &Ling3Config) -> Result<Self> {
+        ensure!(matches!(cfg.activation(cfg.mtp_layer(), false, true), Some(FfnActivation::SiluFp32Once)),
+            "unsupported Ling NextN routed activation");
+        Ok(Self { layer: cfg.mtp_layer(), world: 1, rank: 0, first: 0, width: cfg.moe_intermediate,
+            class: LingRoutedClass::Once0 })
+    }
+
     pub fn range(self) -> std::ops::Range<usize> { self.first..self.first + self.width }
 }
 

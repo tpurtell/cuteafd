@@ -182,6 +182,18 @@ pub fn rtx_expert_bytes(cfg: &Ling3Config, rows: u64, width: u64) -> u64 {
     align(rows * cfg.topk as u64 * (2 * 2 * width + 4 * cfg.hidden as u64))
 }
 
+/// The FP8 class package's decode workspace at its 64-row brick: the program scratch (route
+/// metadata, pair tables, the BF16 rows, gate|up and the SwiGLU product) and one BF16 output.
+/// The coordinator checks both against its installed package before allocating.
+pub fn rtx_fp8_workspace(cfg: &Ling3Config) -> (u64, u64) {
+    let (rows, hidden, width) = (cuteafd_core::expert_geometry::LingFixed64::FP8_CAPACITY as u64, cfg.hidden as u64,
+        cfg.moe_intermediate as u64);
+    let pairs = rows * cfg.topk as u64;
+    let scratch = [(4 + 3 * cfg.experts as u64 + 1) * 4, pairs * 4, pairs * 4, pairs * hidden * 2, pairs * 2 * width * 2,
+        pairs * width * 2].iter().map(|bytes| bytes.next_multiple_of(1024)).sum();
+    (scratch, rows * hidden * 2)
+}
+
 /// SM121 K45 class-bank owner census. The coordinator has no worker DSOs.
 /// The worker independently sizes its authenticated manifests in Exl3Worker::plan_banks
 /// and SparkAdmission checks the retained device and pinned bytes separately.
@@ -283,6 +295,12 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// The scratch the exported `fp8-ling3/rtx/tp1-w1280-once0-v1` bridge reports at m64.
+    #[test]
+    fn fp8_workspace_matches_the_class_package() {
+        assert_eq!(rtx_fp8_workspace(&cfg()), (8_137_728, 64 * 4096 * 2));
     }
 
     #[test]

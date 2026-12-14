@@ -64,6 +64,7 @@ fn launch(args: &ServeArgs, cfg: &Ling3Config) -> Result<(options::Resolved, Pre
     let resolved = options::resolve(&args.engine, cfg, args.peers.len())?;
     execution::check_launch(&resolved)?;
     resolved.publish();
+    args.engine.draft_length.report_inactive(resolved.mtp > 0);
     let mut prefix = args.engine.prefix.clone();
     prefix.resolve_entries(resolved.concurrency);
     Ok((resolved, prefix))
@@ -98,7 +99,6 @@ fn console_layout(args: &ServeArgs, model: String, eos: Vec<u32>, cfg: &Ling3Con
     let routed = cfg.layers - cfg.first_dense;
     layout.hardware = console::hardware(ranks, args.peers.len(), onboard > 0);
     layout.split = (ranks == 2).then(|| "TP2 KDA head split, whole MLA layers".into());
-    // No speculator is mounted by the text scheduler.
     layout.extra = serde_json::json!({
         "routed_layers": routed, "rtx_resident_layers": onboard, "spark_routed_layers": routed - onboard,
         "kda_layers": cfg.kda_layers().len(), "mla_layers": cfg.mla_layers().len(),
@@ -108,9 +108,14 @@ fn console_layout(args: &ServeArgs, model: String, eos: Vec<u32>, cfg: &Ling3Con
     layout.lanes = 1;
     layout.concurrency = resolved.concurrency;
     layout.eos = eos;
-    layout.steps = vec![StepGroup::new("Decode step", "host clock", &[("round.cycle", "step", Color::Target),
-        ("verify", "verify", Color::Target), ("emit", "emit", Color::Accepted), ("commit", "commit", Color::Target)]),
-        StepGroup::admission(false)];
+    let mut step = vec![("round.cycle", "step", Color::Target), ("verify", "verify", Color::Target),
+        ("emit", "emit", Color::Accepted), ("commit", "commit", Color::Target)];
+    if resolved.mtp > 0 {
+        step.insert(1, ("draft", "draft (MTP)", Color::Accepted));
+        layout.speculator = Some(console::Speculator { name: "MTP".into(), positions: resolved.mtp,
+            policy: args.engine.draft_length.label(resolved.mtp) });
+    }
+    layout.steps = vec![StepGroup::new("Decode step", "host clock", &step), StepGroup::admission(false)];
     layout
 }
 
@@ -212,6 +217,9 @@ mod tests {
         assert_eq!(layout.hardware, "1×RTX + 2 Spark");
         assert!(layout.split.is_none() && layout.speculator.is_none());
         assert_eq!(layout.eos, [2, 3]);
+        resolved.mtp = 2;
+        let drafting = console_layout(&args, "Ling".into(), vec![2, 3], &cfg, &resolved, 0);
+        assert_eq!(drafting.speculator.map(|s| (s.name, s.positions)), Some(("MTP".into(), 2)));
         assert_eq!(layout.extra["max_context_tokens"], 8192);
         assert_eq!(layout.extra["spark_routed_layers"], cfg.routed_layers().len());
         assert_eq!(layout.extra["rtx_resident_layers"], 0);

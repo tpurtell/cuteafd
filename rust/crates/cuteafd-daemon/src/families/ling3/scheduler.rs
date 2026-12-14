@@ -553,6 +553,7 @@ pub(crate) fn schedule<'a, E: Execution<'a>>(
     receive: &mut tokio::sync::mpsc::Receiver<NativeRequest>,
     stats: &Mutex<serde_json::Value>,
     max_sequences: usize,
+    draft_length: crate::shared::draft::length::DraftLength,
     eos: Vec<u32>,
     prefix: &PrefixArgs,
     decode_share: crate::shared::prefill_share::DecodeShareArgs,
@@ -567,8 +568,7 @@ pub(crate) fn schedule<'a, E: Execution<'a>>(
         0 => common::Drafts::None,
         depth => common::Drafts::Neural { depth },
     };
-    common::schedule(adapter, snapshot, receive, stats, max_sequences, drafts,
-        crate::shared::draft::length::DraftLength::default(), eos, decode_share, prefix, loop_abort, select,
+    common::schedule(adapter, snapshot, receive, stats, max_sequences, drafts, draft_length, eos, decode_share, prefix, loop_abort, select,
         &mut media, None, initialized)
 }
 

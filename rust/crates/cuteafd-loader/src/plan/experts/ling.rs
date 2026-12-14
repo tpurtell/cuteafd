@@ -67,6 +67,16 @@ impl LingRankBanks {
     }
 }
 
+/// The coordinator's bank of the NextN layer, outside the target homes' partition.
+pub fn ling_nextn_banks(cfg: &Ling3Config) -> Result<LingRankBanks> {
+    let slice = LingLayerSlice::nextn(cfg)?;
+    let key = LingBankKey::new(slice, LingRoutedRole::Rtx, LingRoutedFormat::Fp8);
+    Ok(LingRankBanks {
+        layers: BTreeMap::from([(slice.layer, LingLayerBinding { slice, key, bank_index: 0 })]),
+        required: vec![key],
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LingLayerBankRecipe {
     rtx: Vec<LingRankBanks>,
@@ -209,6 +219,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn nextn_is_one_whole_fp8_bank_on_the_coordinator() {
+        let banks = ling_nextn_banks(&official()).unwrap();
+        assert_eq!(banks.layers().map(|(layer, _)| layer).collect::<Vec<_>>(), [72]);
+        assert_eq!(banks.required().iter().map(|key| key.directory()).collect::<Vec<_>>(),
+            ["fp8-ling3/rtx/tp1-w1280-once0-v1"]);
+        assert_eq!(banks.layer(72).unwrap().slice.range(), 0..1280);
     }
 
     #[test]

@@ -4,13 +4,13 @@
 //! the target's own head. `main` is the target's final-normed hidden (L1b-10).
 //!
 //! Independent owners, each in its source dtypes (never a blanket FP8): the
-//! `ling3.mtp.weights` arena (BF16 `eh_proj` without a scale, BF16 norms,
-//! router and head gate, FP8 block MLA and shared expert, fused exactly like a
+//! `ling3.mtp.weights` arena (BF16 `eh_proj` without a scale, BF16 norms and
+//! router, FP8 block MLA, head gate and shared expert, fused exactly like a
 //! target MLA layer), its own MLA records and pending-hidden sidecars in the
 //! `ling3.mtp.pages` draft pool, and the `ling3.mtp.scratch` step workspace.
-//! Its routed experts are layer 72 of the shared routed seam (FP8, Spark slices
-//! or whole on the head GPU). The block runs the target's own [`Layer`] code
-//! and programs verbatim (`LingMlaRole::MtpLayer72`).
+//! Its routed experts are layer 72 of the shared routed seam, FP8 and whole on
+//! the head GPU beside any backbone. The block runs the target's own [`Layer`]
+//! code (`LingMlaRole::MtpLayer72`) and, but for the FP8 gate, its programs.
 //!
 //! The cache protocol is the shared NextN one ([`nextn`]): accepted target rows
 //! update it canonically (records only: a catch-up row never needs its output);
@@ -23,9 +23,6 @@
 //! output (the features its head read), matching the final-normed target hidden
 //! the cache is built from; the feedback plane is the one acceptance knob L10b
 //! may revisit, and it never reaches the committed cache.
-//!
-//! Layer 72's routed experts use the shared routed seam (`RoutedExperts`); the
-//! serve binding (#505 Stage C) mounts its bank beside the target layers'.
 //!
 //! One coordinator GPU: on a pair the drafter's home is the head GPU while the
 //! embedding and the Spark link live on rank 0, which [`MtpError::Pair`] names.
@@ -41,7 +38,7 @@ use super::{
 };
 use crate::shared::{
     decode_graph::GraphGeometry,
-    memory::device::{copy_device_ordered, Allocation, Stream},
+    memory::device::{copy_device_ordered, copy_device_ordered_batch, Allocation, Stream},
     prefix::view,
     speculation::nextn::{Chain, Hidden, NextnCache, NextnPages, PageOrder, Row, Update},
     target_head::{self, TargetHead},
@@ -320,6 +317,27 @@ enum Input {
     Feedback(usize),
 }
 
+/// The launch rows' hidden inputs as copies `(first input, destination row, rows)`: adjacent
+/// rows of one plane move together, so a prefill block is one copy.
+fn gather(inputs: &[Input]) -> Vec<(Input, usize, usize)> {
+    let mut copies: Vec<(Input, usize, usize)> = Vec::new();
+    for (index, &input) in inputs.iter().enumerate() {
+        if let Some((first, _, count)) = copies.last_mut() {
+            let next = match *first {
+                Input::Source(n) => Some(Input::Source(n + *count)),
+                Input::Feedback(n) => Some(Input::Feedback(n + *count)),
+                Input::Sidecar(_) => None,
+            };
+            if next == Some(input) {
+                *count += 1;
+                continue;
+            }
+        }
+        copies.push((input, index, 1));
+    }
+    copies
+}
+
 /// The NextN executor on the head GPU.
 pub(crate) struct LingMtp<'a> {
     pub(crate) pages: Rc<MtpPages<'a>>,
@@ -382,19 +400,18 @@ impl<'a> LingMtp<'a> {
         }
         t.embedding.embed(&tables.tokens, self.ws.rows("tokens", 0, rows, 1, 4)?, 1,
             self.ws.rows("hidden", 0, rows, h, 2)?, stream)?;
-        let row = |buffer: Buffer, index: usize| view(buffer, index * h * 2, h * 2);
-        let (x, delta) = (self.ws.plane("x")?, self.ws.plane("delta")?);
-        for (index, input) in inputs.iter().enumerate() {
-            let from = match *input {
-                Input::Sidecar(page) => view(self.pages.sidecar(page as usize)?, 0, h * 2)?,
-                Input::Source(n) => row(source.context("Ling MTP target row without a source")?, n)?,
+        let (row, x, delta) = (h * 2, self.ws.plane("x")?, self.ws.plane("delta")?);
+        let copies = gather(inputs).into_iter().map(|(input, first, count)| {
+            let from = match input {
+                Input::Sidecar(page) => view(self.pages.sidecar(page as usize)?, 0, row)?,
+                Input::Source(n) => view(source.context("Ling MTP target row without a source")?, n * row, count * row)?,
                 // Read before this launch's norms rewrite `x`.
-                Input::Feedback(n) => row(x, n)?,
+                Input::Feedback(n) => view(x, n * row, count * row)?,
             };
-            // SAFETY: disjoint rows of live owners of this device, in stream order.
-            unsafe { copy_device_ordered(lib, row(delta, index)?, from, h * 2, stream)? };
-        }
-        Ok(())
+            Ok((view(delta, first * row, count * row)?, from, count * row))
+        }).collect::<Result<Vec<_>>>()?;
+        // SAFETY: disjoint rows of `delta` from live owners of this device, in stream order.
+        unsafe { copy_device_ordered_batch(lib, &copies, stream) }
     }
 
     /// `run` a section through the graph bank when a cycle is open, else eagerly.
@@ -495,19 +512,11 @@ impl<'a> LingMtp<'a> {
         let l = self.layer(t.library, rows, width)?;
         self.block_section(t, &l, rows, width)?;
         let (ids, weights) = l.routes()?;
-        if experts.onboarded(layer) {
-            let input = l.input()?;
-            // SAFETY: input, routes and the shared output were written on this stream; `x` is free
-            // as the F32 narrowing target once the owner read its rows (stream order).
-            unsafe { experts.local(l.library, &l.k.add, layer, rows, input, (ids, weights), l.shared_output()?,
-                l.delta()?, input, self.cfg.hidden, l.stream)? };
-        } else {
-            // SAFETY: the normalized rows and routes were written on this stream, which the staging
-            // copies follow; the landing reduces into this workspace's planes on the same stream.
-            let wave = unsafe { experts.send(layer, rows, cuteafd_transport::ExpertV2SourceKind::Decode, l.input()?,
-                (ids, weights), l.stream)? };
-            unsafe { experts.land(wave, l.shared_output()?, l.delta()?, l.stream)? };
-        }
+        let input = l.input()?;
+        // SAFETY: input, routes and the shared output were written on this stream; `x` is free
+        // as the F32 narrowing target once the owner read its rows (stream order).
+        unsafe { experts.local(l.library, &l.k.add, layer, rows, input, (ids, weights), l.shared_output()?,
+            l.delta()?, input, self.cfg.hidden, l.stream)? };
         self.tail_section(t, &l, rows)?;
         Ok(DeviceLogits { ptr: t.logits.ptr, rows, vocab: t.vocab, stride: t.vocab, stream: l.stream, greedy: None })
     }
@@ -544,12 +553,10 @@ impl<'a> LingMtp<'a> {
                 }
                 // The new pending hidden, after every record that read the old sidecar.
                 let h = self.cfg.hidden * 2;
-                for (u, first) in &planned {
-                    let from = view(plane, (first + u.pending.source) * h, h)?;
-                    // SAFETY: the source row and the slot's own sidecar, in stream order.
-                    unsafe { copy_device_ordered(t.library, self.pages.sidecar(u.pending.page as usize)?, from, h,
-                        self.pages.stream().raw)? };
-                }
+                let pending = planned.iter().map(|(u, first)| Ok((self.pages.sidecar(u.pending.page as usize)?,
+                    view(plane, (first + u.pending.source) * h, h)?, h))).collect::<Result<Vec<_>>>()?;
+                // SAFETY: source rows into each slot's own sidecar, in stream order.
+                unsafe { copy_device_ordered_batch(t.library, &pending, self.pages.stream().raw)? };
                 Ok(())
             })();
             let ok = result.is_ok();
@@ -634,6 +641,24 @@ mod tests {
         assert_eq!(encoded.clone().map(|(plane, _)| plane), ["mla.slots", "positions", "page_table", "seqlens", "cu_seqlens"]);
         assert_eq!(encoded[0].1[..8], (11i64 * 64 + 2).to_le_bytes());
         Ok(())
+    }
+
+    /// Every launch row keeps its own input; only adjacent rows of one plane share a copy.
+    #[test]
+    fn the_hidden_gather_copies_runs_and_moves_every_row_once() {
+        use Input::{Feedback, Sidecar, Source};
+        assert_eq!(gather(&(0..64).map(|n| Source(n + 128)).collect::<Vec<_>>()), [(Source(128), 0, 64)]);
+        // Two sequences: a pending sidecar then kept rows, the second from its own packed rows.
+        let inputs = [Sidecar(4), Source(0), Source(1), Sidecar(5), Sidecar(9), Source(4), Source(6), Feedback(7), Feedback(8)];
+        let copies = gather(&inputs);
+        assert_eq!(copies, [(Sidecar(4), 0, 1), (Source(0), 1, 2), (Sidecar(5), 3, 1), (Sidecar(9), 4, 1),
+            (Source(4), 5, 1), (Source(6), 6, 1), (Feedback(7), 7, 2)]);
+        let moved = copies.iter().flat_map(|&(first, row, count)| (0..count).map(move |n| (row + n, match first {
+            Source(at) => Source(at + n), Feedback(at) => Feedback(at + n), sidecar => sidecar }))).collect::<Vec<_>>();
+        assert_eq!(moved, inputs.iter().copied().enumerate().collect::<Vec<_>>());
+        // A chain that ended leaves a gap in the previous step's rows.
+        assert_eq!(gather(&[Feedback(0), Feedback(2)]), [(Feedback(0), 0, 1), (Feedback(2), 1, 1)]);
+        assert!(gather(&[]).is_empty());
     }
 
     /// Catch-ups pack into launches of at most the step capacity; long ones split in order.

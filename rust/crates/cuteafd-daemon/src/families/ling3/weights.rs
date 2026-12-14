@@ -64,6 +64,14 @@ pub(crate) struct KdaWeights {
     pub norm: Buffer,
 }
 
+/// `g_proj` `[heads, hidden]` as stored: BF16 in the target's MLA layers, native FP8 in the
+/// NextN layer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum GateWeights {
+    Bf16(Buffer),
+    Fp8(Fp8),
+}
+
 /// One whole-owned MLA layer's operands.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MlaWeights {
@@ -73,8 +81,7 @@ pub(crate) struct MlaWeights {
     pub q_b: Fp8,
     pub uk: Fp8,
     pub uv: Fp8,
-    /// BF16 `g_proj` `[heads, hidden]`.
-    pub gate: Buffer,
+    pub gate: GateWeights,
     pub dense: Fp8,
 }
 
@@ -213,7 +220,9 @@ impl<'a> RankWeights<'a> {
             q_b: self.fp8(&format!("{a}.q_b_proj"))?,
             uk: Fp8 { values: uk, scales: s_uk },
             uv: Fp8 { values: uv, scales: s_uv },
-            gate: self.get(&format!("{a}.g_proj.weight"))?,
+            gate: if self.views.contains_key(&format!("{a}.g_proj.weight_scale_inv")) {
+                GateWeights::Fp8(self.fp8(&format!("{a}.g_proj"))?)
+            } else { GateWeights::Bf16(self.get(&format!("{a}.g_proj.weight"))?) },
             dense: self.fp8(&format!("{a}.dense"))?,
         })
     }

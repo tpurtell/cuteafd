@@ -228,12 +228,15 @@ pub(crate) fn routed_catalog_contract(checkpoint: &Checkpoint)
                 "Ling NextN {name} must retain its BF16 shape {dims:?}");
         }
     }
-    // This is the gated transport shape only. No family-wide activation bank
-    // is selected here, and the native NextN owner remains separate.
-    let shape = crate::RoutedExpertShape { layers: cfg.layers, first_layer: cfg.first_dense,
+    Ok((routed_shape(cfg), backbone, model.mtp))
+}
+
+/// The gated transport shape only. No family-wide activation bank is selected
+/// here, and the native NextN owner remains separate.
+pub(crate) fn routed_shape(cfg: &Ling3Config) -> crate::RoutedExpertShape {
+    crate::RoutedExpertShape { layers: cfg.layers, first_layer: cfg.first_dense,
         experts: cfg.experts, topk: cfg.topk, hidden: cfg.hidden, intermediate: cfg.moe_intermediate,
-        draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::SiluUnclamped };
-    Ok((shape, backbone, model.mtp))
+        draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::SiluUnclamped }
 }
 
 /// The shared EXL3 manifest reader also sees the retained native core. Ling

@@ -66,6 +66,11 @@ pub(crate) struct Args {
     /// Zero-waste `*_live` bucketed decode/verify graphs (`auto`, `on`, or `off`).
     #[arg(long, value_enum, default_value = "auto")]
     pub decode_graph_buckets: DecodeGraphBuckets,
+    /// Native NextN (MTP) drafts per round; 0 serves without a speculator.
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=super::mtp::DRAFTS as i64))]
+    pub mtp: u8,
+    #[command(flatten)]
+    pub draft_length: crate::shared::draft::length::DraftLength,
     #[command(flatten)]
     pub prefix: PrefixArgs,
 }
@@ -121,6 +126,8 @@ pub(crate) struct Resolved {
     pub prefill: PrefillPlan,
     pub decode_graphs: bool,
     pub buckets: DecodeGraphBuckets,
+    /// Native NextN drafts per round (0: no drafter).
+    pub mtp: usize,
 }
 
 impl Resolved {
@@ -134,6 +141,7 @@ impl Resolved {
             .value("max-sequences", self.concurrency)
             .value("mla-kv-cache", self.record.label())
             .value("decode-graphs", self.decode_graphs)
+            .value("mtp", self.mtp)
             .publish();
     }
 
@@ -196,6 +204,7 @@ pub(crate) fn resolve(args: &Args, cfg: &Ling3Config, spark_ranks: usize) -> Res
         prefill,
         decode_graphs: args.decode_graphs,
         buckets: args.decode_graph_buckets,
+        mtp: usize::from(args.mtp),
     })
 }
 

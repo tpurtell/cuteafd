@@ -423,6 +423,15 @@ impl Fp8ExpertTensors {
         )
     }
 
+    /// The NextN layer's FP8 experts, which a Ling checkpoint keeps beside any backbone format.
+    pub fn read_ling3_nextn(checkpoint: &crate::plan::checkpoint::Checkpoint) -> Result<Self> {
+        let shape = crate::plan::families::ling3::routed_shape(
+            &crate::families::ling3::Ling3Config::from_hf(&checkpoint.config)?);
+        let tensors = Self::read_selected_with_checkpoint(&checkpoint.snapshot, shape,
+            Some(&std::collections::BTreeSet::from([shape.layers])), checkpoint.weight_map.clone(), checkpoint)?;
+        tensors.for_layer(shape.layers)
+    }
+
     /// Open only routed-expert shards for the selected `CheckpointView`, without
     /// opening or probing coordinator core shards.
     pub(crate) fn read_ergo_spark_view(

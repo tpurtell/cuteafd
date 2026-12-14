@@ -16,7 +16,7 @@
 //! `down_proj`) emits this rank's F32 partial; [`Local::ReduceDelta`] and
 //! [`Local::ReduceShared`] add both ranks' partials in rank order in F32 and
 //! round once to BF16, so both ranks hold the same bits.
-use super::{plan::Local, programs::Phase as Names, weights::{Fp8, FfnWeights, KdaWeights, MlaWeights, RankWeights,
+use super::{plan::Local, programs::{Gate, Phase as Names}, weights::{Fp8, FfnWeights, GateWeights, KdaWeights, MlaWeights, RankWeights,
     RouterWeights}, workspace::Workspace};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{
@@ -95,7 +95,8 @@ pub(crate) struct MlaKernels<'a> {
     pack: LingMlaRankNormPack<'a>,
     absorb: LingMlaQAbsorbFp8<'a>,
     pub attention: LingDenseMla<'a>,
-    gate: Program<'a>,
+    /// The BF16 head gate; `None` runs the native FP8 one of `projections`.
+    gate: Option<Program<'a>>,
     gate_uv: LingMlaGateUvFp8<'a>,
 }
 
@@ -147,7 +148,8 @@ impl<'a> Kernels<'a> {
     pub(crate) fn bind(programs: &'a Programs<'a>, cfg: &Ling3Config, names: &Names, capacity: usize, decode: bool,
         live: bool, ranks: usize, mla: bool) -> Result<Self> {
         ensure!(matches!(ranks, 1 | 2) && (!live || decode), "Ling binds one or two ranks; live twins are decode only");
-        let (whole, outputs) = projection_shapes(cfg, ranks, mla);
+        let (mut whole, outputs) = projection_shapes(cfg, ranks, mla);
+        if matches!(names.mla_gate, Gate::Fp8(_)) { whole.push((cfg.hidden, MLA_HEADS)); }
         let load = |shapes: &[(usize, usize)], output| -> Result<Fp8Projections<'a>> {
             let mut projections = if decode { Fp8Projections::load_decode_base_only(programs, shapes, capacity, output)? }
                 else { Fp8Projections::load_base_only(programs, shapes, capacity, output)? };
@@ -189,7 +191,10 @@ impl<'a> Kernels<'a> {
                 pack: LingMlaRankNormPack::bind(programs, names.mla_rank_norm_pack.name())?,
                 absorb: LingMlaQAbsorbFp8::bind(programs, names.mla_q_absorb.name())?,
                 attention: LingDenseMla::bind(programs, names.mla_attention.name())?,
-                gate: programs.program(names.mla_gate.name(), &pointers(PROJECTION))?,
+                gate: match &names.mla_gate {
+                    Gate::Bf16(program) => Some(programs.program(program.name(), &pointers(PROJECTION))?),
+                    Gate::Fp8(_) => None,
+                },
                 gate_uv: LingMlaGateUvFp8::bind(programs, names.mla_gate_uv.name())?,
             })
         }).transpose()?;
@@ -228,6 +233,9 @@ impl<'a> Kernels<'a> {
         if let Some(mla) = &self.mla {
             needs.push(("qkv_a".into(), mla.qkv_a.scratch_bytes()?));
             needs.push(("dense MLA".into(), mla.attention.layout.scratch));
+            if mla.gate.is_none() {
+                needs.push(("FP8 head gate".into(), self.projections.scratch_bytes(cfg.hidden, MLA_HEADS)?));
+            }
         }
         if !self.decode {
             needs.push(("chunked KDA core".into(), self.kda.layout.scratch));
@@ -574,7 +582,11 @@ impl Layer<'_, '_> {
                 k.attention.launch_live(attention, live, stream)?;
             }
         }
-        self.bf16_projection(&k.gate, x, gate, s[6])?;
+        match (&k.gate, gate) {
+            (Some(program), GateWeights::Bf16(weight)) => self.bf16_projection(program, x, weight, s[6])?,
+            (None, GateWeights::Fp8(weight)) => self.project(x, weight, s[6], cfg.hidden, MLA_HEADS)?,
+            _ => anyhow::bail!("Ling layer {layer} g_proj is stored in another dtype than its bound program reads"),
+        }
         let gate_uv = GateUvFp8Batch { rows, attn: v(4)?, w_uv: uv.values, s_uv: uv.scales, g_logits: v(6)?, out: v(7)? };
         unsafe {
             if live.is_null() { k.gate_uv.launch(gate_uv, stream)?; }

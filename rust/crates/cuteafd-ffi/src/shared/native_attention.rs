@@ -76,7 +76,7 @@ fn validate_at_capacity(spec: &ProgramSpec, k: usize, n: usize, capacity: usize,
         g["reduction"] == "canonical_fp8_gemv64_w8a16" && g["decode_rows"] == 64
     };
     require(spec.capacity_rows as usize == capacity && spec.name == name_scheduled(k, n, capacity, output, schedule)
-        && k > 0 && n > 0 && k % 128 == 0 && n % 128 == 0
+        && k > 0 && n > 0 && k % 128 == 0 && n % 64 == 0
         && spec.pointers.iter().map(String::as_str).eq(["x", "weight", "scales", "out", "scratch"])
         && spec.scalar_kinds == b"i"
         && spec.scratch.len() == 1 && spec.scratch.get("scratch").is_some_and(|&b| b >= 256)
@@ -277,7 +277,7 @@ impl<'a> Fp8Projections<'a> {
 
     /// # Safety
     /// All buffers are nonoverlapping device memory on `stream`'s device. Input
-    /// is BF16 [rows,K], weight is E4M3 [N,K], scales are F32 [N/128,K/128].
+    /// is BF16 [rows,K], weight is E4M3 [N,K], scales are F32 [ceil(N/128),K/128].
     /// Every owner survives the queued work; no allocation or resolution occurs here.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn launch(&self, x: *const c_void, weight: *const c_void, scales: *const c_void,

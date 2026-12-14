@@ -36,13 +36,18 @@ pub fn header_inventory(cfg: &Ling3Config, input: &PlanInput, mtp: bool, gpus: u
         weights::target_regions(cfg, &tensors, gpu, gpus)?.into_iter().map(|region| (region.name, region.bytes))))
         .collect::<Result<Vec<_>>>()?;
     let exl3 = if sparks > 0 { input.expert_catalog()?.exl3() } else { None };
-    let (routed, next) = weights::routed_layers(cfg, &tensors, sparks, mtp, exl3)?;
-    let mtp = match next {
-        // The runtime's own NextN arena (fused like a target MLA layer), whole on the head GPU.
-        Some(experts) => Some((WeightArenaLayout::new("ling3.mtp.weights", weights::mtp_regions(cfg, &tensors, gpus)?
-            .into_iter().map(|region| (region.name, region.bytes)))?, experts)),
-        None => None,
-    };
+    let routed = weights::routed_layers(cfg, &tensors, sparks, exl3)?;
+    // The runtime's own NextN arenas on the head GPU: the layer fused like a target MLA layer,
+    // and its experts' stacked FP8 planes.
+    let mtp = mtp.then(|| -> Result<_> {
+        use crate::formats::fp8_experts::{Fp8ExpertTensors, Slicing};
+        let layer = WeightArenaLayout::new("ling3.mtp.weights", weights::mtp_regions(cfg, &tensors, gpus)?
+            .into_iter().map(|region| (region.name, region.bytes)))?;
+        let experts = Fp8ExpertTensors::read_ling3_nextn(checkpoint)?.for_coordinator();
+        let experts = WeightArenaLayout::new("ling3.mtp.experts", crate::serving_capacity::fp8_expert_regions(&experts,
+            &[cfg.mtp_layer()], 1, 0, Slicing::Padded)?)?;
+        Ok((layer, experts))
+    }).transpose()?;
     let vision: Vec<(String, usize)> = tensors.iter()
         .filter(|(name, _, _)| weights::part(cfg, name) == Some(weights::Part::Vision))
         .map(|(name, _, bytes)| Ok((name.clone(), usize::try_from(*bytes)?))).collect::<Result<_>>()?;
@@ -183,7 +188,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     // A fit is a memory result; the descriptor stays Planned, so a release launch stays refused.
     report.sizing_admitted = report.fits && report.placement_supported;
     // A WIP launch runs the layouts `serve-ling3` binds owners for (its startup check refuses the rest).
-    let served = gpus == 1 && sparks > 0 && onboarded == 0 && !settings.mtp && !settings.vision
+    let served = gpus == 1 && sparks > 0 && onboarded == 0 && !settings.vision
         && decode_rows <= cache::DECODE_ROWS && !settings.replies.can_compress() && !settings.record.is_bms()
         && report.experts.as_ref().is_some_and(|experts| experts.package == super::PACKAGE_EXL3);
     report.native_serving_admitted = report.sizing_admitted && served;
@@ -199,7 +204,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
         "Provisional owners include step workspaces, default decode graphs, Spark execution outside K4 m80 and \
             vision scratch, until the ling3 programs publish their census (#503/#505/#506/#508/#510).".into(),
         if served { "serve-ling3 binds this layout for WIP launches; Ling-3.2-flash stays Planned until it is qualified (#506)." }
-            else { "Sizing only: serve-ling3 binds one RTX with every routed layer on EXL3 K4 Sparks, no MTP or vision (#506)." }.into(),
+            else { "Sizing only: serve-ling3 binds one RTX with every routed layer on EXL3 K4 Sparks, no vision (#506)." }.into(),
     ];
     Ok(MemoryLayout { devices, pool_tokens: plan.pool_tokens, waste: Vec::new(), notes })
 }

@@ -72,7 +72,8 @@ HEAD_AGNOSTIC_MLA_OPS = frozenset({
 
 # Ling-3.2-flash native block-128 E4M3 projection (N, K, output) shapes for KDA + MLA + MTP L72,
 # then the coordinator FFN projections (dense layers 0-3 SwiGLU 10240, shared expert SwiGLU 1280).
-# Every N and K is an exact multiple of 128 (qkv_a = concat(q_a [1536], pad64(kv_a [576])) = 2176).
+# Every K is a multiple of 128, and so is every N but the NextN gate, whose 64 rows share one
+# partial scale block (qkv_a = concat(q_a [1536], pad64(kv_a [576])) = 2176).
 # FFN shapes are appended after the attention shapes so earlier programs keep their order.
 # Dense and shared gate/up are separate launches of one shape (separate checkpoint tensors).
 FP8_ATTENTION_SHAPES_BY_TP: dict[int, tuple[tuple[int, int, str], ...]] = {
@@ -85,6 +86,7 @@ FP8_ATTENTION_SHAPES_BY_TP: dict[int, tuple[tuple[int, int, str], ...]] = {
         (4096, 10240, "bf16"),  # dense FFN down
         (1280, 4096, "bf16"),   # shared expert gate and up
         (4096, 1280, "bf16"),   # shared expert down
+        (64, 4096, "bf16"),     # MTP layer 72 g_proj (FP8 there, BF16 in the target MLA layers)
     ),
     2: (
         (2176, 4096, "bf16"),   # MLA + MTP fused qkv_a (whole owner or HeadSplit)
@@ -106,9 +108,9 @@ SWIGLU_LIMIT = 10.0
 DENSE_INTER = 10240
 SHARED_INTER = 1280
 
-# BF16 KDA b_proj and MLA/MTP g_proj share the exact same (K=4096, N=heads) shape.
+# BF16 KDA b_proj and target MLA g_proj share the exact same (K=4096, N=heads) shape.
 BF16_HEAD_PROJECTION_SHAPES_BY_TP: dict[int, tuple[tuple[int, int], ...]] = {
-    # (4096, 64): KDA b_proj / MLA and MTP g_proj; (8192, 4096): the MTP eh_proj, which the
+    # (4096, 64): KDA b_proj / target MLA g_proj; (8192, 4096): the MTP eh_proj, which the
     # release stores in BF16 without a scale (one whole owner on the head GPU, #508).
     1: ((4096, 64), (8192, 4096)),
     2: ((4096, 32),),
