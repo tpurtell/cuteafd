@@ -644,8 +644,11 @@ impl InstalledExpertGrouping {
                     && widest as usize >= self.capacity,
                     "EXL3 class bank exports {capacities:?} do not cover live capacity {}", self.capacity);
                 if let Some(model) = self.loaded.model() {
-                    ensure!(widest == model.compiled_capacity(),
-                        "installed EXL3 class banks differ from ModelAdmission compiled capacity");
+                    // A wide owner also runs the decode owners' program, which groups routes differently.
+                    let admitted = model.executions.owners().map(|owner| owner.compiled)
+                        .collect::<std::collections::BTreeSet<_>>();
+                    ensure!(capacities.iter().copied().eq(admitted.iter().copied()),
+                        "installed EXL3 class bank exports {capacities:?} differ from the admitted {admitted:?}");
                 }
                 capacities.iter().map(|&rows| rows as usize).collect()
             }
