@@ -14,6 +14,7 @@
 //! | `ling3.r{g}.peer.*` | each GPU of a pair | TP2 reduce exchange |
 //! | `ling3.head.logits`, `ling3.head.blas`, `selector.*` | head GPU | vocabulary at `DECODE_ROWS` |
 //! | `ling3.mtp.*` | head GPU | NextN arena, its own MLA pages, scratch, its FP8 routed experts |
+//! | `ling3.mtp.uploads.{plane}` | pinned host | NextN step uploads |
 //! | `ling3.r{g}.experts.{n}` | onboarding GPUs | header-exact routed layers `[..n]` (whole, or TP2 halves) |
 //! | `ling3.spark{r}.experts.{n}` | Spark ranks | header-exact LayerShard slices of layers `[n..]` |
 //! | `ling3.spark{r}.experts.{n}.execution`, `.staging` | Spark ranks | K4 class banks and pinned routes |
@@ -256,6 +257,11 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
         components.extend(fixed("ling3.mtp.scratch", location, workspace::mtp_bytes(cfg, s.decode_rows, rows * s.prefill.waves,
             s.context.maximum).map_err(refusal)?,
             draft, Category::Drafter, "MTP step workspace and prefill hidden capture", maximum));
+        // Each destination plane has its own pinned buffer and driver mapping.
+        for (plane, bytes) in workspace::mtp_uploads(cfg, s.decode_rows, s.context.maximum).map_err(refusal)? {
+            components.extend(fixed(format!("ling3.mtp.uploads.{plane}"), Location::PINNED, bytes, draft,
+                Category::Staging, "MTP ordered uploads", maximum));
+        }
         // BMS draft pages: the NextN layer stages and seals its own open pages, so it
         // carries a private BMS owner set (one MLA layer) beside the target layers'.
         if s.record.is_bms() {

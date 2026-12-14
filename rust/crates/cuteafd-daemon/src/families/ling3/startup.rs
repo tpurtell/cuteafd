@@ -643,6 +643,11 @@ mod tests {
             ("ling3.r0.kda.replay".to_owned(), kda.extents()?.replay as u64),
             ("ling3.mtp.pages".to_owned(), drafts.owner().buffer.bytes as u64),
             ("ling3.mtp.scratch".to_owned(), step.bytes() as u64)]);
+        // SAFETY: CPU fixture; nothing runs on the stream.
+        unsafe { step.reserve_mtp_uploads(&library, stream.raw)? };
+        for plane in workspace::MTP_UPLOADS {
+            real.insert(format!("ling3.mtp.uploads.{plane}"), step.plane(plane)?.bytes as u64);
+        }
         for (id, layout) in [("ling3.mtp.weights", layer), ("ling3.mtp.experts", experts)] {
             let arena = DeviceWeightArena::new(device, layout, super::super::weights::MTP_TAG)?;
             real.insert(id.to_owned(), arena.allocation().buffer.bytes as u64);

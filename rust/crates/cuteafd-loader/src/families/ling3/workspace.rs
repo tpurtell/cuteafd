@@ -242,10 +242,23 @@ pub fn spark_execution_bytes(cfg: &Ling3Config, unit_rows: u64, waves: u64, deco
 /// prefill call's final-normed hidden rows (`prefill_rows`, every wave), which the canonical
 /// catch-up reads in `DECODE_ROWS` blocks.
 pub fn mtp_bytes(cfg: &Ling3Config, decode_rows: u64, prefill_rows: u64, context: u64) -> Result<u64> {
-    let step = RankStep { cfg, kda: KdaLayout::new(cfg, 1, super::cache::KdaState::F32)?, ranks: 1, mla: true,
-        context, drafter: true };
     let capture = align(prefill_rows * cfg.hidden as u64 * 2);
-    step.decode_bytes(decode_rows)?.checked_add(capture).context("Ling MTP step owners overflow")
+    mtp_step(cfg, context)?.decode_bytes(decode_rows)?.checked_add(capture).context("Ling MTP step owners overflow")
+}
+
+fn mtp_step(cfg: &Ling3Config, context: u64) -> Result<RankStep<'_>> {
+    Ok(RankStep { cfg, kda: KdaLayout::new(cfg, 1, super::cache::KdaState::F32)?, ranks: 1, mla: true, context,
+        drafter: true })
+}
+
+/// The step planes the host writes for the NextN layer.
+pub const MTP_UPLOADS: [&str; 6] = ["tokens", "mla.slots", "positions", "page_table", "seqlens", "cu_seqlens"];
+
+/// The pinned staging of each [`MTP_UPLOADS`] plane (`ling3.mtp.uploads.{plane}`), whole extents.
+pub fn mtp_uploads(cfg: &Ling3Config, decode_rows: u64, context: u64) -> Result<Vec<(&'static str, u64)>> {
+    let planes = mtp_step(cfg, context)?.planes(Phase::Decode, decode_rows)?;
+    MTP_UPLOADS.into_iter().map(|name| Ok((name, planes.iter().find(|p| p.name == name)
+        .with_context(|| format!("Ling MTP upload plane {name} missing"))?.bytes))).collect()
 }
 
 #[cfg(test)]

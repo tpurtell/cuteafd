@@ -367,7 +367,7 @@ impl<'a> LingMtp<'a> {
         device.run(|| {
             device.library.copy_h2d(ws.plane("inv_freq")?, inv_freq)?;
             // SAFETY: the drafter's stream is live and idle on this device.
-            unsafe { ws.reserve_uploads(device.library, pages.stream().raw) }
+            unsafe { ws.reserve_mtp_uploads(device.library, pages.stream().raw) }
         })?;
         let nextn = weights.nextn(cfg)?;
         Ok(Self { pages, weights, nextn, kernels, eh_proj, ws, cfg: cfg.clone(), rope_mscale, context })
@@ -655,7 +655,9 @@ mod tests {
         assert!(Tables::build(&[(row(200, 0), &a)], 2048, 4096).is_err(), "a row past its pages");
         assert!(Tables::build(&[], 2048, 4096).is_err());
         let encoded = t.encoded();
-        assert_eq!(encoded.clone().map(|(plane, _)| plane), ["mla.slots", "positions", "page_table", "seqlens", "cu_seqlens"]);
+        // The tokens, then these: the planes the startup reserves and the placement charges.
+        assert_eq!(encoded.clone().map(|(plane, _)| plane),
+            cuteafd_loader::families::ling3::workspace::MTP_UPLOADS[1..]);
         assert_eq!(encoded[0].1[..8], (11i64 * 64 + 2).to_le_bytes());
         Ok(())
     }

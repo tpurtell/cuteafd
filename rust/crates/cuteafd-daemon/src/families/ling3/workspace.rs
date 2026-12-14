@@ -12,7 +12,7 @@ use super::state::owner;
 use crate::shared::memory::{device::{Allocation, Device}, Tag};
 use anyhow::{Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, NativeLibrary};
-use cuteafd_loader::families::ling3::{cache::{align, KdaLayout, KdaState}, workspace::{mtp_bytes, Phase, RankStep},
+use cuteafd_loader::families::ling3::{cache::{align, KdaLayout, KdaState}, workspace::{mtp_bytes, Phase, RankStep, MTP_UPLOADS},
     Ling3Config};
 use std::collections::BTreeMap;
 
@@ -105,6 +105,18 @@ impl<'a> Workspace<'a> {
         for plane in UPLOADS.iter().filter_map(|plane| self.planes.get(plane)) {
             // SAFETY: the plane is this allocation's; nothing is queued on it yet.
             unsafe { library.reserve_h2d_ordered(*plane, stream)? };
+        }
+        Ok(())
+    }
+
+    /// As [`Self::reserve_uploads`], for the planes the host writes in a NextN step.
+    ///
+    /// # Safety
+    /// As [`Self::reserve_uploads`].
+    pub(crate) unsafe fn reserve_mtp_uploads(&self, library: &NativeLibrary, stream: *mut std::ffi::c_void) -> Result<()> {
+        for plane in MTP_UPLOADS {
+            // SAFETY: the plane is this allocation's; nothing is queued on it yet.
+            unsafe { library.reserve_h2d_ordered(self.plane(plane)?, stream)? };
         }
         Ok(())
     }
