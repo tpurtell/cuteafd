@@ -1375,6 +1375,10 @@ def check_programs(family, path, role='coordinator', *,
     if family == 'ling3' and not any(isinstance(p, dict) and p.get('family') == 'ling3' for p in programs):
         raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks the Ling-3.2-flash programs; '
                          'enable CUTEAFD_WIP_LING3_AOT=ON and rebuild')
+    if family == 'ling3':
+        tool = Path(__file__).resolve().parents[1] / 'build/package-ling3-spark.py'
+        if subprocess.run([sys.executable, str(tool), '--verify', '--nextn', '--manifest', str(path)]).returncode:
+            raise ValueError(f'cannot seal coordinator slot for {family}: missing or invalid NextN kit beside {path}')
     if family == 'ergo':
         present = {p.get('family') for p in programs if isinstance(p, dict)}
         missing = {'ergo_attention', 'ergo_mxfp4', 'ergo_exl3', 'ergo_tp', 'dense_trellis_k6'} - present

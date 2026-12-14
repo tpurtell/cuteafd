@@ -487,7 +487,8 @@ def ling_coordinator_names():
         else:
             names.add(f'dense_mla_decode_h64_{tag}_m128')
     projections = ((2176, 4096), (4096, 8192), (12288, 1536), (8192, 4096),
-                   (10240, 4096), (4096, 10240), (1280, 4096), (4096, 1280))
+                   (10240, 4096), (4096, 10240), (1280, 4096), (4096, 1280),
+                   (64, 4096))
     return {f'ling3_{name}' for name in names} | {
         f'native_attention_n{n}_k{k}_m{rows}' for n, k in projections for rows in (64, 128, 4096)}
 
@@ -570,6 +571,8 @@ def check_inventory(root, role, wanted, symbols=None):
                             'PROGRAMS.json lacks the target-only ERNIE programs and dense scope')
                 if entry['family'] == 'ling3':
                     check_ling_coordinator(manifest, symbols)
+                    runpy.run_path(str(Path(__file__).with_name('package-ling3-spark.py')))['verify_nextn'](
+                        share / 'PROGRAMS.json')
                 if entry['family'] == 'lfm3':
                     require(scopes_module(Path(__file__).resolve().parents[2]).lfm3_manifest_ok(manifest),
                             'PROGRAMS.json lacks the fused SM120 LFM3 programs')

@@ -460,8 +460,9 @@ else
 fi
 # The class DSOs have a separate ABI. Bind them before consumers hash the union.
 rm -rf "${output_dir:?}/ling3"
-if [[ "$role" == expert && "$ling3_aot" == ON ]]; then
-  python3 "$source_dir/scripts/build/package-ling3-spark.py" --worlds 2,3,4,6 \
+if [[ "$ling3_aot" == ON ]]; then
+  if [[ "$role" == expert ]]; then ling3_banks=(--worlds 2,3,4,6); else ling3_banks=(--nextn); fi
+  python3 "$source_dir/scripts/build/package-ling3-spark.py" "${ling3_banks[@]}" \
     --build-dir "$build_root/native" --manifest "$output_dir/PROGRAMS.json"
 else
   mkdir "$output_dir/ling3"

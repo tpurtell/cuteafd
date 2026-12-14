@@ -118,6 +118,10 @@ ling3_spark_worlds="${CUTEAFD_WIP_LING3_SPARK_WORLDS:-}"
 [[ -z "$ling3_spark_worlds" || "$ling3_spark_worlds" =~ ^[1-8](,[1-8])*$ ]] ||
   { echo "invalid CUTEAFD_WIP_LING3_SPARK_WORLDS: $ling3_spark_worlds" >&2; exit 2; }
 [[ "$role" == expert ]] || ling3_spark_worlds=""
+# The Ling class banks this role packages: its Spark worlds, or the coordinator's NextN experts.
+ling3_banks=()
+if [[ -n "$ling3_spark_worlds" ]]; then ling3_banks=(--worlds "$ling3_spark_worlds")
+elif [[ "$role" == coordinator && "$ling3_aot" == ON ]]; then ling3_banks=(--nextn); fi
 # Ergo programs (wip_aot_scopes.py derives ON for Ergo configs): coordinator
 # exports attention/MXFP4/EXL3/TP/dense-core programs; Spark exports MXFP4/EXL3.
 ergo_aot="${CUTEAFD_WIP_ERGO_AOT:-OFF}"
@@ -256,7 +260,7 @@ native_store_root="${CUTEAFD_WIP_NATIVE_STORE:-$(dirname "$build_dir")/../cache/
 native_store_root="$(realpath -m "$native_store_root")"
 native_items=(libcuteafd_native.so lib-variants PROGRAMS.json V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json V41_EXPERT_WORKSPACES exl3 fp8)
 [[ "$qwen4_moe_aot" != ON ]] || native_items+=(qwen4moe)
-[[ -z "$ling3_spark_worlds" ]] || native_items+=(ling3)
+((${#ling3_banks[@]} == 0)) || native_items+=(ling3)
 source "$source_dir/scripts/build/wip-native-store.sh"
 wip_native_key() {
   {
@@ -278,7 +282,7 @@ wip_native_key() {
       sha256sum <"$CUTEAFD_PMUL_AOT_DIR/manifest.json"
       (cd "$source_dir" && sha256sum scripts/build/kernel-records.py scripts/qualify/deepseek_v41/inspect-cute-object.py)
     fi
-    if [[ -n "$ling3_spark_worlds" ]]; then
+    if ((${#ling3_banks[@]})); then
       # Class captures use the comparison worker and kernel recorder, which
       # the normal native key excludes from unrelated family builds.
       (cd "$source_dir" && sha256sum scripts/build/{compare-sm-exports,kernel-records}.py scripts/qualify/deepseek_v41/inspect-cute-object.py)
@@ -567,10 +571,10 @@ else
   printf '%s\n' '{"schema":1,"programs":[]}' >"$output_dir/PROGRAMS.json"
 fi
 # Finalize the union before other packages bind its digest.
-if [[ -n "$ling3_spark_worlds" ]]; then
+if ((${#ling3_banks[@]})); then
   ling3_mode=(--build-dir "$build_dir/native")
   ((${native_hit:-0} == 0)) || ling3_mode=(--verify)
-  python3 "$source_dir/scripts/build/package-ling3-spark.py" --worlds "$ling3_spark_worlds" \
+  python3 "$source_dir/scripts/build/package-ling3-spark.py" "${ling3_banks[@]}" \
     --manifest "$output_dir/PROGRAMS.json" "${ling3_mode[@]}"
 fi
 if [[ "${qwen4_moe_aot:-OFF}" == ON ]]; then
