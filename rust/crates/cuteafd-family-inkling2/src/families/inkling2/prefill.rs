@@ -403,8 +403,8 @@ impl PrefillHooks for Stateful<'_, '_> {
         let combined = if kind == ExpertV2SourceKind::Prefill {
             packed.as_ref().map_or_else(|| spark_waves::single_reply_eligible(rows, kind), |origins| origins.combined_reply_eligible())
         } else { spark_waves::single_reply_eligible(rows, kind) };
-        let plane = (kind == ExpertV2SourceKind::Prefill)
-            .then(|| owner.request_plane(dtype == cuteafd_transport::ExpertV2Dtype::Bf16))
+        let plane = (kind == ExpertV2SourceKind::Prefill && dtype != cuteafd_transport::ExpertV2Dtype::Bf16)
+            .then(|| owner.request_plane(false))
             .flatten();
         owner.stream.device.run(|| {
             let build = Box::new(move |routes, wire| {
@@ -419,10 +419,10 @@ impl PrefillHooks for Stateful<'_, '_> {
             if let Some(plane) = plane {
                 ensure!(plane.slice().ptr == input.ptr,
                     "Inkling request plane differs from its unit's input buffer");
-                // SAFETY: `plane` targets this prefill unit's dedicated `expert_wire` or
-                // `projection_input` slice; no other unit touches it before `land_experts`,
-                // `Execution` declares `link` before `requests`, and `terminate()` quiesces QPs
-                // before waits release or any unit buffer can be freed.
+                // SAFETY: `plane` targets this prefill unit's dedicated FP8 `expert_wire`
+                // slice; no other unit touches it before `land_experts`, `Execution` declares
+                // `link` before `requests`, and `terminate()` quiesces QPs before waits
+                // release or any unit buffer can be freed. BF16 `projection_input` stays staged.
                 unsafe { self.waves.send_from(rows, rows*self.cfg.hidden*2, staging,
                     [owner.buffer("route_ids")?, owner.buffer("route_weights")?], plane,
                     owner.stream.raw, combined, build) }

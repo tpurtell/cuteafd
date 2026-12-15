@@ -467,10 +467,10 @@ struct Workspace<'a> {
     route_ids: Buf<'a>,
     route_weights: Buf<'a>,
     wire: Buf<'a>,
-    /// Prefill slot's `wire` (FP8 K32) and `x` (BF16) as Spark request planes
-    /// (`None` on decode workspaces, peer rank, or odd non-page-aligned diagnostic units).
+    /// GLM 5.3 prefill slot's FP8 K32 `wire` as a Spark request plane
+    /// (`None` on decode workspaces, Mistral Large 4, peer rank, or odd non-page-aligned
+    /// diagnostic units; BF16 `x` requests remain host-staged).
     wire_request: Option<Rc<crate::shared::spark_waves::RequestPlane>>,
-    x_request: Option<Rc<crate::shared::spark_waves::RequestPlane>>,
     shared: Buf<'a>,
     /// Decode and the prefill slots each have an arena; weights remain shared per GPU.
     native_shared: Option<Rc<crate::shared::experts::exlr8::Exlr8Execution<'a>>>,
@@ -634,7 +634,7 @@ impl<'a> StepRows<'a> {
             positions: field(10)?, slots: field(11)?, page_table, cache_lengths: field(12)?,
             scratch: shared.scratch.clone(), topk_scratch: shared.topk_scratch.clone(), logits: self.logits.clone(),
             router_logits: field(13)?, route_ids: field(14)?, route_weights: field(15)?, wire: field(16)?,
-            wire_request: None, x_request: None,
+            wire_request: None,
             shared: field(17)?, native_shared: shared.native_shared.clone(), native_dense: shared.native_dense.clone(),
             payload: self.payload.as_ref().map(|payload| {
                 let row = payload.buffer.bytes / self.rows;
@@ -1695,7 +1695,7 @@ impl<'a> GlmEngine<'a> {
             .collect::<Result<Vec<_>>>()?;
         // Rows beyond a step's tables read the full top-k (as every decode row's lengths).
         let lengths = arenas[7].clone();
-        ensure!(widths[7].0 == "lengths" && widths[1].0 == "x" && widths[16].0 == "wire", "GLM step row order");
+        ensure!(widths[7].0 == "lengths" && widths[16].0 == "wire", "GLM step row order");
         let init: Vec<i32> = vec![self.cfg.index_topk as i32; rows];
         self.library.copy_h2d(lengths.buffer, bytes_of(&init))?;
         Ok(StepRows { rows, widths: widths.map(|(_, width)| width as usize), arenas,
@@ -1750,21 +1750,20 @@ impl<'a> GlmEngine<'a> {
                 let first = rows.start as usize;
                 let len_rows = (rows.end - rows.start) as usize;
                 let mut w = arenas.view(&shared, slot, first, len_rows, arenas.page_tables[slot].clone())?;
-                if rank == 0 {
-                    // SAFETY: each prefill slot owns a disjoint `[first, first + len_rows)`
-                    // slice of `arenas[1]` (`x`, BF16) and `arenas[16]` (`wire`, FP8 K32),
-                    // written on `self.stream` before `moe_wave` and rewritten only after
-                    // `land` queues `Landed` (on failure or cancellation, queue pairs quiesce
-                    // before waits release); `GlmEngine` enables terminal ownership on
-                    // `prefill_link`, declares `prefill_link` before `prefill_slots`, and
-                    // quiesces -> drains streams -> releases & takes `prefill_link` under
-                    // `fatal_drain` in `retire_tp2` and `GlmEngine::drop`.
-                    let make_plane = |index: usize, name: &str| -> Option<Rc<crate::shared::spark_waves::RequestPlane>> {
-                        let width = arenas.widths[index];
-                        if width == 0 { return None; }
-                        let region = arenas.arenas[index].buffer;
-                        let alloc = arenas.arenas[index]._owner.buffer;
-                        match unsafe {
+                if rank == 0 && self.cfg.variant.is_glm() {
+                    // SAFETY: each GLM 5.3 prefill slot owns a disjoint `[first, first + len_rows)`
+                    // slice of `arenas[16]` (`wire`, FP8 K32), written on `self.stream` before
+                    // `moe_wave` and rewritten only after `land` queues `Landed` (on failure or
+                    // cancellation, queue pairs quiesce before waits release); `GlmEngine` enables
+                    // terminal ownership on `prefill_link`, declares `prefill_link` before
+                    // `prefill_slots`, and quiesces -> drains streams -> releases & takes
+                    // `prefill_link` under `fatal_drain` in `retire_tp2` and `GlmEngine::drop`.
+                    // Mistral Large 4 and BF16 `x` requests stay host-staged.
+                    let width = arenas.widths[16];
+                    if width > 0 {
+                        let region = arenas.arenas[16].buffer;
+                        let alloc = arenas.arenas[16]._owner.buffer;
+                        w.wire_request = match unsafe {
                             crate::shared::spark_waves::RequestPlane::new_at(
                                 region, first * width, len_rows * width, alloc,
                             )
@@ -1772,14 +1771,12 @@ impl<'a> GlmEngine<'a> {
                             Ok(plane) => Some(Rc::new(plane)),
                             Err(error) => {
                                 if slot == 0 {
-                                    tracing::info!(plane = name, %error, "GLM prefill request plane fell back to staged");
+                                    tracing::info!(plane = "wire", %error, "GLM prefill request plane fell back to staged");
                                 }
                                 None
                             }
-                        }
-                    };
-                    w.x_request = make_plane(1, "x");
-                    w.wire_request = make_plane(16, "wire");
+                        };
+                    }
                 }
                 Ok(w)
             })
@@ -2985,8 +2982,10 @@ impl<'a> GlmEngine<'a> {
         self.shared_on_local(0, layer_index, w, layer, Scalar::I32(t as i32), cap)
     }
 
-    /// A prefill unit's wave on the link's transport worker: routes and expert
-    /// input rows copy into the wave slot's pinned staging on the stream, the
+    /// A prefill unit's wave on the link's transport worker: routes copy into
+    /// the wave slot's pinned staging on the stream, FP8 wire rows go straight
+    /// from the GPU `w.wire` request plane via `send_from` on GLM 5.3 (BF16
+    /// `w.x`, Mistral Large 4, and odd diagnostic units stage via `send`), the
     /// shared expert queues behind them (reading `w.x` only), and the worker
     /// builds and posts the request once the copies complete. This thread never
     /// waits for the GPU.
@@ -2996,7 +2995,8 @@ impl<'a> GlmEngine<'a> {
         let layout = crate::shared::experts::staging::RouteStaging::new(t, topk, if bf16 { h * 2 } else { h + h / 32 })?;
         self.route_sample(w, index, t, cap)?;
         let input = if bf16 { w.x.buffer } else { w.wire.buffer };
-        let request_plane = if bf16 { w.x_request.as_deref() } else { w.wire_request.as_deref() };
+        // Only GLM 5.3 FP8 wire planes send in place; BF16 `x` and Mistral Large 4 stay staged.
+        let request_plane = if bf16 { None } else { w.wire_request.as_deref() };
         let combined_reply = origins.as_ref().map_or_else(
             || crate::shared::spark_waves::single_reply_eligible(t, ExpertV2SourceKind::Prefill),
             crate::shared::prefill_pipeline::ReplyOrigins::combined_reply_eligible);
@@ -6304,57 +6304,125 @@ mod spark_link_teardown_tests {
 
         let moe_wave = engine.split("fn moe_wave(").nth(1).unwrap().split("fn wave_staging_bytes(").next().unwrap();
         assert!(moe_wave.contains("transport.send(") && moe_wave.contains("transport.send_from("));
+        assert!(moe_wave.contains("if bf16 { None } else { w.wire_request.as_deref() }"),
+            "BF16 wire requests must stay host-staged");
         let moe_exchange = engine.split("pub(super) fn moe_exchange(").nth(1).unwrap()
             .split("pub(super) fn moe_skip(").next().unwrap();
         assert!(!moe_exchange.contains("send_from("), "decode/serial moe_exchange must stay strictly staged");
     }
 
-    /// GLM 5.3 and Mistral Large 4 (`hidden = 6144`) prefill slot `x` (index 1)
-    /// and `wire` (index 16) planes are 4 KiB-exact across all standard serving
-    /// units and share ONE registered `RequestPlane` region across all slots;
-    /// odd diagnostic units that end mid-page fall back to staged (`Err` -> `None`).
+    /// Calls `GlmEngine::prefill_slots_here` directly on a fixture engine:
+    /// - GLM 5.3 rank 0 builds ONE shared `RequestPlane` region over `arenas[16]`
+    ///   (`wire`, FP8 K32) across every standard serving `(slots, unit)` pair with
+    ///   exact per-slot byte offsets and pointers matching `w.wire.buffer`;
+    /// - Odd diagnostic units (`unit = 300`) fall back to `None` (staged);
+    /// - Peer rank (`rank = 1`) keeps `wire_request == None`;
+    /// - Mistral Large 4 (`!cfg.variant.is_glm()`) stays strictly staged (`wire_request == None`).
     #[test]
-    fn prefill_slot_wire_and_x_planes_are_single_mr_and_page_contained() -> Result<()> {
-        let cfg = GlmDsaConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_config())?;
-        let widths = cuteafd_loader_glm5::placement::families::glm5::step_row_widths(&cfg, true, false, false);
-        assert_eq!(widths[1].0, "x");
+    fn prefill_slots_here_builds_single_mr_fp8_wire_planes_and_keeps_ml4_and_odd_staged() -> Result<()> {
+        use serde_json::json;
+        use crate::shared::memory::device::{Allocation, Device, Stream};
+        use crate::shared::token_io::{EmbedPlacement, EmbedSource, TokenEmbedding};
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 40)?;
+        fixture.immediate_copies(&library)?;
+        let mk_prog = |name: &str| json!({
+            "name": name,
+            "capacity_rows": 4096,
+            "pointers": [],
+            "scalars": [],
+            "scratch_bytes_at_capacity": {"scratch": 4096},
+            "geometry": {},
+        });
+        let entries: Vec<_> = [
+            "glm_index_producer_m4096", "glm_producer_m4096", "glm_sparse_mla_prefill_m4096",
+            "glm_o_m4096", "glm_ffn_i2048_m4096", "glm_ffn_i12288_m4096",
+            "glm_index_topk_prefill_m4096",
+            "ml4_sparse_mla_prefill_m4096", "ml4_sparse_mla_nope_prefill_m4096",
+            "ml4_index_topk_prefill_m4096",
+        ].into_iter().map(mk_prog).collect();
+        fixture.register_programs(&library, &entries)?;
+        let programs = library.programs()?.with_manifest_value(json!({"programs": entries}))?;
+        let device = Device { library: &library, id: 0 };
+
+        let build_engine = |cfg: GlmDsaConfig, unit: usize, slots: usize| -> Result<(GlmEngine<'_>, tempfile::NamedTempFile)> {
+            let glm_cfg = GlmDsaConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_config())?;
+            let table = tempfile::NamedTempFile::new()?;
+            table.as_file().set_len((cfg.hidden * 2) as u64)?;
+            let (embedding, ()) = TokenEmbedding::load(&library, EmbedSource {
+                path: table.path().to_owned(), offset: 0, vocab: 1, hidden: cfg.hidden,
+                snapshot: None, tensor_name: "embed".into(),
+            }, EmbedPlacement::Gpu, || Ok(()))?;
+            let weights = GlmWeights {
+                layers: Vec::new(),
+                norm: DeviceAllocation::from_allocation(Allocation::new(device, 256, crate::shared::memory::TEST)?),
+                head: super::super::weights::GlmHead::Bf16(
+                    DeviceAllocation::from_allocation(Allocation::new(device, 256, crate::shared::memory::TEST)?),
+                ),
+                rope_alpha: None,
+            };
+            let max_context = 64usize;
+            let cos_sin = DeviceAllocation::from_allocation(
+                Allocation::new(device, max_context * glm_cfg.qk_rope_head_dim * 4, crate::shared::memory::TEST)?,
+            );
+            let depth = crate::shared::prefill_depth::PrefillDepth { unit_rows: unit, waves: slots };
+            let mut engine = GlmEngine::new(&library, &programs, glm_cfg, weights, Rc::new(Stream::new(device)?),
+                max_context, unit, 4, embedding, depth, None, cos_sin)?;
+            engine.cfg = cfg;
+            Ok((engine, table))
+        };
+
+        let glm_cfg = GlmDsaConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_config())?;
+        let widths = cuteafd_loader_glm5::placement::families::glm5::step_row_widths(&glm_cfg, true, false, false);
         assert_eq!(widths[16].0, "wire");
-        let page = crate::shared::spark_waves::host_page_size()?;
-        let base = 64 * page;
+        let wire_width = widths[16].1 as usize;
+
         for slots in 1..=4usize {
             for unit in [64usize, 256, 2048, 2752, 4096] {
+                let (engine, _table) = build_engine(glm_cfg.clone(), unit, slots)?;
                 let reserve = cuteafd_loader_glm5::placement::families::glm5::prefill_span(unit as u64, slots as u64) as usize;
-                let views = cuteafd_loader_glm5::placement::families::glm5::slot_views(unit as u64, slots as u64);
+                let expected_views = cuteafd_loader_glm5::placement::families::glm5::slot_views(unit as u64, slots as u64);
+                let views = engine.prefill_slots_here(0)?;
                 assert_eq!(views.len(), slots);
-                for index in [1usize, 16usize] {
-                    let width = widths[index].1 as usize;
-                    let total = reserve * width;
-                    let alloc = cuteafd_ffi::CuteafdDeviceBuffer {
-                        ptr: base as *mut c_void, bytes: total, device_id: 0, flags: 0,
-                    };
-                    for (slot, rows) in views.iter().enumerate() {
-                        let first = rows.start as usize;
-                        let len = (rows.end - rows.start) as usize;
-                        // SAFETY: synthetic page-aligned address; only bounds and page checks run.
-                        let rp = unsafe {
-                            crate::shared::spark_waves::RequestPlane::new_at(alloc, first * width, len * width, alloc)?
-                        };
-                        assert_eq!(rp.region().ptr, alloc.ptr);
-                        assert_eq!(rp.region().bytes, total);
-                        assert_eq!(rp.offset(), first * width);
-                        assert_eq!(rp.slice().bytes, len * width);
-                        assert_eq!(slot, first / unit);
-                    }
+                let shared_ptr = views[0].wire_request.as_ref()
+                    .unwrap_or_else(|| panic!("GLM 5.3 {slots}x{unit} slot 0 must build FP8 wire RequestPlane"))
+                    .region().ptr;
+                for (slot, (view, rows)) in views.iter().zip(&expected_views).enumerate() {
+                    let first = rows.start as usize;
+                    let len = (rows.end - rows.start) as usize;
+                    let rp = view.wire_request.as_ref()
+                        .unwrap_or_else(|| panic!("GLM 5.3 {slots}x{unit} slot {slot} missing wire_request"));
+                    assert_eq!(rp.region().ptr, shared_ptr, "all slots must share one MR region");
+                    assert_eq!(rp.region().bytes, reserve * wire_width);
+                    assert_eq!(rp.offset(), first * wire_width);
+                    assert_eq!(rp.slice().ptr, view.wire.buffer.ptr);
+                    assert_eq!(rp.slice().bytes, len * wire_width);
                 }
             }
         }
-        // Odd diagnostic unit (`300 * 6336 % 4096 == 2560`) fails containment -> staged fallback.
-        let odd_bytes = 300 * widths[16].1 as usize;
-        assert_ne!(odd_bytes % 4096, 0);
-        let odd = cuteafd_ffi::CuteafdDeviceBuffer {
-            ptr: base as *mut c_void, bytes: odd_bytes, device_id: 0, flags: 0,
-        };
-        assert!(unsafe { crate::shared::spark_waves::RequestPlane::new_at(odd, 0, odd_bytes, odd) }.is_err());
+
+        // Peer rank (rank 1) keeps wire_request == None.
+        let (peer_engine, _table) = build_engine(glm_cfg.clone(), 2048, 2)?;
+        let peer_views = peer_engine.prefill_slots_here(1)?;
+        assert_eq!(peer_views.len(), 2);
+        assert!(peer_views.iter().all(|v| v.wire_request.is_none()));
+
+        // Odd diagnostic unit (`300 * 6336 % 4096 == 2560`) falls back cleanly to staged.
+        assert_ne!((300 * wire_width) % 4096, 0);
+        let (odd_engine, _table) = build_engine(glm_cfg, 300, 1)?;
+        let odd_views = odd_engine.prefill_slots_here(0)?;
+        assert_eq!(odd_views.len(), 1);
+        assert!(odd_views[0].wire_request.is_none());
+
+        // Mistral Large 4 (`!cfg.variant.is_glm()`) stays strictly host-staged on every slot.
+        let ml4_cfg = GlmDsaConfig::from_hf(&cuteafd_loader_placement::plan::testing::mistral_large4_config())?;
+        assert!(!ml4_cfg.variant.is_glm());
+        let (ml4_engine, _table) = build_engine(ml4_cfg, 2048, 2)?;
+        let ml4_views = ml4_engine.prefill_slots_here(0)?;
+        assert_eq!(ml4_views.len(), 2);
+        assert!(ml4_views.iter().all(|v| v.wire_request.is_none()));
         Ok(())
     }
 }

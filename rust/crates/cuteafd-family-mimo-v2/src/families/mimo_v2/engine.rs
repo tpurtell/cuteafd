@@ -376,12 +376,11 @@ struct Workspace<'a> {
     route_ids: Dev<'a>,
     route_weights: Dev<'a>,
     wire: Dev<'a>,
-    /// Prefill slot's `wire` (FP8 K32) and `x` (BF16) as Spark request planes
-    /// (`None` for decode workspaces, peer ranks, or odd non-page-aligned diagnostic units).
+    /// Prefill slot's FP8 K32 `wire` as a Spark request plane
+    /// (`None` for decode workspaces, peer ranks, or odd non-page-aligned diagnostic units;
+    /// BF16 `x` requests remain host-staged).
     wire_request: Option<Rc<crate::shared::spark_waves::RequestPlane>>,
-    x_request: Option<Rc<crate::shared::spark_waves::RequestPlane>>,
     slot_wire_planes: Rc<Vec<Option<Rc<crate::shared::spark_waves::RequestPlane>>>>,
-    slot_x_planes: Rc<Vec<Option<Rc<crate::shared::spark_waves::RequestPlane>>>>,
     /// Spark exchange: rank partial planes, a zero shared-expert plane (MiMo
     /// has none), and pinned staging for routes, wire rows and partials.
     zero_plane: Dev<'a>,
@@ -542,7 +541,6 @@ impl<'a> Workspace<'a> {
                 view.wire.buffer, hidden + hidden / 32)?.window(&window)?;
         }
         view.wire_request = self.slot_wire_planes.get(slot).and_then(Clone::clone);
-        view.x_request = self.slot_x_planes.get(slot).and_then(Clone::clone);
         // Each packed RoPE window uses unit-relative planar offsets. Query,
         // attention and native scratch are consumed on their writer stream
         // within one hook, so stream order guards their shared storage.
@@ -1533,20 +1531,16 @@ impl<'a> MimoEngine<'a> {
         } else { Vec::new() });
         let x = alloc("x", layout.x)?;
         let wire = alloc("wire", layout.wire)?;
-        // SAFETY: for prefill rank 0, each slot owns a disjoint slice of `wire` (FP8)
-        // and `x` (BF16) written on `self.stream` before `wave_send` and rewritten only
-        // after `wave_land` queues `Landed` (on failure or cancellation, queue pairs
-        // quiesce before waits release); `MimoEngine` declares `experts` before
-        // `workspace` so links release registrations after streams drain and before
-        // `x`/`wire` are freed.
-        let (slot_wire_planes, slot_x_planes) = if !decode && rank == 0 {
-            let wire_planes = if wire.buffer.bytes > 256 {
-                unsafe { prefill_slot_request_planes(wire.buffer, slot_count, t * (h + h / 32), "wire") }
-            } else { Vec::new() };
-            let x_planes = unsafe { prefill_slot_request_planes(x.buffer, slot_count, t * h * 2, "x") };
-            (Rc::new(wire_planes), Rc::new(x_planes))
+        // SAFETY: for prefill rank 0, each slot owns a disjoint slice of `wire` (FP8 K32)
+        // written on `self.stream` before `wave_send` and rewritten only after `wave_land`
+        // queues `Landed` (on failure or cancellation, queue pairs quiesce before waits
+        // release); `MimoEngine` declares `experts` before `workspace` so links release
+        // registrations after streams drain and before `wire` is freed. BF16 `x` requests
+        // stay host-staged.
+        let slot_wire_planes = if !decode && rank == 0 && wire.buffer.bytes > 256 {
+            Rc::new(unsafe { prefill_slot_request_planes(wire.buffer, slot_count, t * (h + h / 32), "wire") })
         } else {
-            (Rc::new(Vec::new()), Rc::new(Vec::new()))
+            Rc::new(Vec::new())
         };
         let workspace = Workspace {
             rows: t,
@@ -1577,9 +1571,7 @@ impl<'a> MimoEngine<'a> {
             route_weights: alloc("route_weights", layout.route_weights)?,
             wire,
             wire_request: slot_wire_planes.first().and_then(Clone::clone),
-            x_request: slot_x_planes.first().and_then(Clone::clone),
             slot_wire_planes,
-            slot_x_planes,
             zero_plane: {
                 let zero = alloc("zero_plane", layout.zero_plane)?;
                 self.library.cuda_zero_bytes(zero.buffer, zero.buffer.bytes)?;
@@ -3647,19 +3639,21 @@ impl<'a> MimoEngine<'a> {
         }
     }
 
-    /// A wave on the link's exchange: routes and expert input rows copy into
-    /// the wave slot's pinned staging on the stream, and the worker builds and
-    /// posts the request once they complete. This thread does not wait for
-    /// the GPU. Complete with [`Self::wave_land`].
+    /// A wave on the link's exchange: routes copy into the wave slot's pinned
+    /// staging on the stream; FP8 prefill wire rows go straight from the GPU
+    /// `w.wire` request plane via `send_from` when a plane is present, while
+    /// decode, BF16-wire, and odd diagnostic requests stage into pinned memory
+    /// via `send`. The worker builds and posts the request once the copies
+    /// complete without blocking this thread. Complete with [`Self::wave_land`].
     fn wave_send(&self, w: &Workspace<'_>, index: usize, t: usize, kind: ExpertV2SourceKind, bf16_input: bool,
         exchange: &mut crate::shared::spark_waves::Waves<'_>, origins: Option<crate::shared::prefill_pipeline::ReplyOrigins>) -> Result<crate::shared::spark_waves::WaveTicket> {
         let (h, topk) = (self.cfg.hidden, self.cfg.topk);
         let layout = crate::shared::experts::staging::RouteStaging::new(t, topk,
             if bf16_input { h * 2 } else { h + h / 32 })?;
         let input = if bf16_input { &w.x } else { &w.wire };
-        // Decode requests stay staged, whatever their row count.
-        let request_plane = if kind == ExpertV2SourceKind::Prefill {
-            if bf16_input { w.x_request.as_deref() } else { w.wire_request.as_deref() }
+        // Decode and BF16-wire requests stay staged, whatever their row count.
+        let request_plane = if kind == ExpertV2SourceKind::Prefill && !bf16_input {
+            w.wire_request.as_deref()
         } else {
             None
         };
@@ -3672,14 +3666,13 @@ impl<'a> MimoEngine<'a> {
             Ok(request)
         });
         // SAFETY: ids, weights and input rows hold this wave's `t` rows in
-        // stream order. For prefill waves sent via `send_from`, each in-flight
-        // unit owns a disjoint slot slice of `input._owner` (`w.x` or `w.wire`)
-        // and rewrites it only on `self.stream` behind this wave's `Landed`
-        // wait in `wave_land` (on failure or cancellation, queue pairs quiesce
-        // before waits release); `MimoEngine` declares `experts` before
-        // `workspace` so `SparkLink` destroys its QPs and dma-buf MRs before
-        // `workspace` frees `x`/`wire`, and failed `terminal_shutdown` retains
-        // the engine (`Retained`).
+        // stream order. For FP8 prefill waves sent via `send_from`, each in-flight
+        // unit owns a disjoint slot slice of `w.wire._owner` and rewrites it only
+        // on `self.stream` behind this wave's `Landed` wait in `wave_land` (on
+        // failure or cancellation, queue pairs quiesce before waits release);
+        // `MimoEngine` declares `experts` before `workspace` so `SparkLink`
+        // destroys its QPs and dma-buf MRs before `workspace` frees `wire`, and
+        // failed `terminal_shutdown` retains the engine (`Retained`).
         unsafe {
             match request_plane {
                 Some(plane) => {
@@ -3736,7 +3729,7 @@ unsafe fn record_mimo_routes(usage: Option<&cuteafd_ffi::expert_usage::ExpertUsa
 }
 
 /// Per-slot [`crate::shared::spark_waves::RequestPlane`]s over one whole
-/// `allocation` (`w.wire` or `w.x`).
+/// `allocation` (`w.wire`, FP8 K32).
 ///
 /// # Safety
 /// As [`crate::shared::spark_waves::RequestPlane::new_at`].
@@ -3746,7 +3739,13 @@ unsafe fn prefill_slot_request_planes(
     slot_bytes: usize,
     name: &str,
 ) -> Vec<Option<Rc<crate::shared::spark_waves::RequestPlane>>> {
-    if slots == 0 || slot_bytes == 0 || allocation.bytes != slots.saturating_mul(slot_bytes) {
+    if slots == 0 || slot_bytes == 0 {
+        return vec![None; slots];
+    }
+    let expected = slots.saturating_mul(slot_bytes);
+    if allocation.bytes != expected {
+        tracing::info!(plane = name, allocation_bytes = allocation.bytes, expected_bytes = expected,
+            slots, slot_bytes, "MiMo prefill request plane size mismatch; fell back to staged");
         return vec![None; slots];
     }
     (0..slots).map(|slot| {
@@ -4289,8 +4288,8 @@ mod tests {
             ids: alloc(slots * rows * 4)?, route_ids: alloc(slots * rows * topk * 4)?,
             route_weights: alloc(slots * rows * topk * 4)?,
             wire: alloc(slots * rows * (hidden + hidden / 32))?,
-            wire_request: None, x_request: None,
-            slot_wire_planes: Rc::new(Vec::new()), slot_x_planes: Rc::new(Vec::new()),
+            wire_request: None,
+            slot_wire_planes: Rc::new(Vec::new()),
             page_table: alloc(slots * 256)?, bms_slots: None, query: alloc(256)?, attn: alloc(256)?,
             kv_step: alloc(256)?, kv_wide: Rc::new(alloc(256)?), scratch: alloc(256)?,
             logits: alloc(slots * 256)?, router_logits: alloc(256)?, zero_plane: alloc(256)?,
@@ -4756,14 +4755,15 @@ mod bms_route_tests {
     }
 
     /// GPU-memory prefill ingress invariants for MiMo V2 (both V2 Flash and V2.6 Pro,
-    /// FP8 K32 `wire` and BF16 `x`):
+    /// FP8 K32 `wire` only; BF16 `x` stays host-staged):
     /// - Whole backing allocations cover host pages with unchanged `MimoWorkspaceLayout`
     ///   device byte counts;
     /// - Every prefill slot maps into ONE registered `RequestPlane` region at disjoint
     ///   byte offsets `slot * rows * stride`;
-    /// - Odd non-page-aligned diagnostic row counts fall back cleanly to `None` (staged);
+    /// - Odd non-page-aligned diagnostic row counts and size mismatches fall back cleanly
+    ///   to `None` (staged);
     /// - `prefill_schedule` never touches a slot while its Spark wave is in flight;
-    /// - `wave_send` routes prefill through `send_from` and keeps decode on `send`.
+    /// - `wave_send` routes FP8 prefill through `send_from` and keeps decode and BF16 on `send`.
     #[test]
     fn mimo_gpu_prefill_ingress_regions_drop_order_and_slot_safety() -> anyhow::Result<()> {
         use super::{prefill_slot_request_planes, ExpertInput};
@@ -4817,9 +4817,9 @@ mod bms_route_tests {
         for family in ["mimo", "mimof", "mimop"] {
             let cfg = make_cfg(family)?;
             let hidden = cfg.hidden;
-            for expert_input in [ExpertInput::Fp8, ExpertInput::Bf16, ExpertInput::Bf16Decode] {
-                let bf16 = expert_input.bf16(false);
-                let stride = if bf16 { hidden * 2 } else { hidden + hidden / 32 };
+            for expert_input in [ExpertInput::Fp8, ExpertInput::Bf16Decode] {
+                assert!(!expert_input.bf16(false));
+                let stride = hidden + hidden / 32;
                 for waves in 1..=4usize {
                     for rows in [64usize, 256, 2048, 2752, 4096] {
                         let layout = MimoWorkspaceLayout::new(&cfg, MimoWorkspaceOptions {
@@ -4831,7 +4831,7 @@ mod bms_route_tests {
                             prefill_output: MimoPrefillOutput::LastRow,
                             native_scratch_bytes: 256, head_workspace_bytes: 256,
                         })?;
-                        let plane_bytes = if bf16 { layout.x } else { layout.wire } as usize;
+                        let plane_bytes = layout.wire as usize;
                         assert_eq!(plane_bytes, waves * rows * stride);
                         let owner = DeviceAllocation::new(&library, plane_bytes, crate::shared::memory::TEST)?;
                         // SAFETY: test-only fixture allocation; no RDMA transfer is posted.
@@ -4839,7 +4839,7 @@ mod bms_route_tests {
                         assert_eq!(planes.len(), waves);
                         for (slot, plane) in planes.iter().enumerate() {
                             let plane = plane.as_ref().unwrap_or_else(|| {
-                                panic!("{family} hidden={hidden} bf16={bf16} {waves}x{rows} slot {slot} must be page-contained")
+                                panic!("{family} hidden={hidden} {waves}x{rows} slot {slot} must be page-contained")
                             });
                             assert_eq!(plane.region().ptr, owner.buffer.ptr);
                             assert_eq!(plane.region().bytes, plane_bytes);
@@ -4850,10 +4850,13 @@ mod bms_route_tests {
                 }
             }
         }
-        // Odd diagnostic row count whose standalone FP8 `wire` plane stops mid-page stays host-staged.
+        // Odd diagnostic row count and size mismatch fall back cleanly to staged (`None`).
         let odd_owner = DeviceAllocation::new(&library, 300 * 4224, crate::shared::memory::TEST)?;
         let odd_planes = unsafe { prefill_slot_request_planes(odd_owner.buffer, 1, 300 * 4224, "wire") };
         assert!(odd_planes[0].is_none());
+        let mismatch_planes = unsafe { prefill_slot_request_planes(odd_owner.buffer, 2, 300 * 4224, "wire") };
+        assert_eq!(mismatch_planes.len(), 2);
+        assert!(mismatch_planes.iter().all(Option::is_none));
 
         // Write-before-reply-landed safety across MiMo V2's 48 layers (layer 0 dense + MoE).
         for waves in 1..=4usize {
@@ -4893,9 +4896,9 @@ mod bms_route_tests {
 
         let source = include_str!("engine.rs");
         let send = &source[source.find("    fn wave_send(").unwrap()..source.find("    fn wave_land(").unwrap()];
-        assert!(send.contains("kind == ExpertV2SourceKind::Prefill"));
+        assert!(send.contains("kind == ExpertV2SourceKind::Prefill && !bf16_input"));
         assert!(send.contains("exchange.send_from("));
-        assert!(send.contains("exchange.send("), "decode and odd diagnostic units must stay staged");
+        assert!(send.contains("exchange.send("), "decode, BF16, and odd diagnostic units must stay staged");
         Ok(())
     }
 }

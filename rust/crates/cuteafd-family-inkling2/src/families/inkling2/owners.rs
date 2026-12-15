@@ -114,7 +114,6 @@ pub struct UnitOwner<'a> {
     pub layout: UnitLayout,
     buffers: BTreeMap<String, Allocation<'a>>,
     wire_request_plane: Option<crate::shared::spark_waves::RequestPlane>,
-    bf16_request_plane: Option<crate::shared::spark_waves::RequestPlane>,
     replay: std::cell::Cell<Option<(Buffer, usize)>>,
     decode_attention:bool,
     bms_unit: Option<(cuteafd_loader_inkling2::families::inkling2::bms_admission::UnitCandidate,usize)>,
@@ -319,9 +318,8 @@ impl<'a> UnitOwner<'a> {
             }
         };
         let wire_request_plane = make_plane("expert_wire");
-        let bf16_request_plane = make_plane("projection_input");
         let owner = Self {
-            stream, layout, buffers, wire_request_plane, bf16_request_plane,
+            stream, layout, buffers, wire_request_plane,
             replay: std::cell::Cell::new(None), decode_attention: decode,
             bms_unit:None, bms_launch:std::cell::RefCell::new(None),
             bms_ready:std::cell::Cell::new(false),
@@ -383,11 +381,11 @@ impl<'a> UnitOwner<'a> {
     pub fn buffer(&self, name: &str) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
         Ok(self.buffers.get(name).with_context(|| format!("Inkling unit lacks owner {name}"))?.buffer)
     }
-    /// Prefill GPU request plane for direct RDMA ingress (`#857`). Decode owners always return
-    /// `None` so decode/verify stay strictly staged.
+    /// Prefill FP8 GPU request plane (`expert_wire`) for direct RDMA ingress (`#857`).
+    /// Decode owners and BF16 (`projection_input`) requests always return `None` so they stay strictly staged.
     pub fn request_plane(&self, bf16: bool) -> Option<&crate::shared::spark_waves::RequestPlane> {
-        if self.decode_attention { return None; }
-        if bf16 { self.bf16_request_plane.as_ref() } else { self.wire_request_plane.as_ref() }
+        if self.decode_attention || bf16 { return None; }
+        self.wire_request_plane.as_ref()
     }
     pub fn zero(&self) -> Result<()> {
         self.stream.device.run(|| {
@@ -675,8 +673,7 @@ mod packed_tests {
         assert_eq!(wire_plane.slice().ptr, wire.ptr);
         assert_eq!(wire_plane.slice().bytes, wire.bytes);
         assert_eq!(wire_plane.offset(), 0);
-        let bf16_plane = unit.request_plane(true).context("BF16 projection_input plane expected")?;
-        assert_eq!(bf16_plane.slice().ptr, unit.buffer("projection_input")?.ptr);
+        assert!(unit.request_plane(true).is_none(), "BF16 projection_input requests must stay host-staged");
         // Inventory still emits distinct non-overlapping receipts matching exact admitted extents.
         let devices = cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&[0])?;
         let mut inventory = Inventory::new(devices, "retained",
