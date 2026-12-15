@@ -165,7 +165,7 @@ At the probe's 8,192 tokens all heads still fit one call, so its last row covers
 | `run.json` | The run result with its provenance (tool commit, codebook, recipe, `activations = "original"`) per package |
 | `packages/NAME/` | One package's receipts: `verification.json`, `publish/`, `publish-receipt.json`, `postpublish/` (the `--root` of `publish` and `postpublish-inputs`) |
 
-**Disk.** Admission before layer 0 checks the output plus the edge, the largest scratch and the prefetch window against free space. For GLM-5.3-Flash the edge alone is 112 GiB (two 56 GiB BF16 boundaries) and the full run peaks near 390 GiB with the 177 GiB package on the same disk.
+**Disk.** Admission before the probe and layer 0 checks the output plus the edge, the largest scratch and the prefetch window against free space. For GLM-5.3-Flash the edge alone is 112 GiB (two 56 GiB BF16 boundaries) and the full run peaks near 390 GiB with the 177 GiB package on the same disk.
 
 **Restart.** `run` does its work in a child process. When that process dies, it starts another, which goes on from the journal. Two attempts in a row that end on the same layer stop the run, out of memory or not, and the memory numbers of each are printed. What another attempt cannot change stops at once: a wrong recipe, a working set that does not fit, a refused probe, a held-out miss.
 

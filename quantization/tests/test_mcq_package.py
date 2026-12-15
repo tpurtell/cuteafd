@@ -711,8 +711,19 @@ def test_every_command_resolves_a_bare_cuda_to_an_indexed_device(tmp_path, monke
     monkeypatch.setattr(cli, "_run", lambda recipe, root, device, *rest: seen.append(device))
     monkeypatch.setattr(cli, "_verify", lambda recipe, root, device, *rest: seen.append(device))
     monkeypatch.setattr(probe, "run", lambda *args, device, **rest: seen.append(device))
-    adapter = SimpleNamespace(audit=dict, units=lambda: ["embed"], read_plan=lambda unit: [], prompts=[])
-    for name, value in (("_source", None), ("_pass", (None, None, [], {}, None, adapter)), ("_identity", {}),
+
+    class Adapter:
+        prompts, audit = [], dict
+
+        def __init__(self, source, prompts):
+            pass
+
+        def units(self):
+            return ["embed"]
+
+        def read_plan(self, unit):
+            return []
+    for name, value in (("_source", None), ("_pass", (None, None, [], {}, None, Adapter(None, []))), ("_identity", {}),
                         ("_options", {}), ("_admit_memory", None)):
         monkeypatch.setattr(cli, name, lambda *args, value=value, **options: value)
     monkeypatch.setattr(cli.profiles, "limit_gpu", lambda device, share: seen.append((str(device), share)))
@@ -744,8 +755,9 @@ def test_run_needs_an_admission_and_the_same_identity(reference, snapshot, tmp_p
     with pytest.raises(MemoryError, match="unified RAM cannot admit"):
         cli.run(recipe, root, device="cpu", budgets=dict(tiny.BUDGETS, mem_available=(10 << 30) + (1 << 20)))
     assert not (root / "probe.json").exists() and not (root / "probe").exists()      # refused before the probe allocates
-    with pytest.raises(OSError, match="cannot hold"):
+    with pytest.raises(sourcing.InsufficientDisk, match="cannot hold"):
         cli.run(recipe, root, device="cpu", budgets=dict(tiny.BUDGETS, disk_free=1 << 20))
+    assert not (root / "probe.json").exists()                                       # nor does the probe run before this
     assert not any(output.rglob("*.safetensors"))
     # A pilot over the leading layers: sealed units, no package, held-out bars only.
     root = tmp_path / "pilot"

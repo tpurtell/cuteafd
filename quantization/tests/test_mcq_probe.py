@@ -10,7 +10,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mcq_glm5_flash_tiny as tiny
-from mcq import calibrate, cli, encode, probe
+from mcq import calibrate, cli, encode, probe, source as sourcing
 
 
 @pytest.fixture
@@ -56,6 +56,23 @@ def test_a_working_set_that_cannot_fit_is_refused_before_anything_is_allocated(p
     monkeypatch.setattr(probe, "run", lambda *args, **options: pytest.fail("probed"))
     with pytest.raises(MemoryError, match="GPU memory share cannot admit .*input_bank"):
         cli.probe(recipe, root, device="cpu", budgets=dict(tiny.BUDGETS, device_cap=1 << 10))
+
+
+def test_the_probe_of_a_pilot_is_admitted_with_every_window_it_reads_through(prepared, monkeypatch):
+    """It reads a layer of every kind, also of those past the pilot's last unit."""
+    recipe, root = prepared
+    windows, admitted = [], []
+    create, admit = sourcing.Prefetcher.__init__, cli.profiles.admit
+
+    def opened(self, *args, **options):
+        create(self, *args, **options)
+        windows.append(self.ram_bytes)
+    monkeypatch.setattr(sourcing.Prefetcher, "__init__", opened)
+    monkeypatch.setattr(cli.profiles, "admit", lambda *args, host_owners, **options: (
+        admitted.append(host_owners["prefetch"]), admit(*args, host_owners=host_owners, **options))[1])
+    monkeypatch.setattr(calibrate.CausalPass, "run", lambda self: None)
+    cli.run(recipe, root, device="cpu", layers=1, budgets=tiny.BUDGETS)
+    assert len(admitted) == 2 and admitted[0] < admitted[1] and max(windows) <= admitted[1]       # the pilot's, the probe's
 
 
 def test_out_of_memory_names_the_step_and_leaves_no_receipt(prepared, monkeypatch):

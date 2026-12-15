@@ -66,6 +66,10 @@ class OversizedUnit(ValueError):
     """A read unit, or one tensor, does not fit the disk or RAM window."""
 
 
+class InsufficientDisk(OSError):
+    """The local disk cannot hold what a run or a prefetcher plans to write."""
+
+
 class LeaseError(RuntimeError):
     """A lease was released twice or used after its release."""
 
@@ -480,8 +484,8 @@ class Prefetcher:
                 stale.unlink()  # a killed run's look-ahead; the source is read again
             usage = os.statvfs(self.scratch)
             if usage.f_bavail * usage.f_frsize < self.disk_bytes:
-                raise OSError(f"{self.scratch} has {usage.f_bavail * usage.f_frsize} free bytes, "
-                              f"less than the {self.disk_bytes}-byte prefetch window")
+                raise InsufficientDisk(f"{self.scratch} has {usage.f_bavail * usage.f_frsize} free bytes, "
+                                       f"less than the {self.disk_bytes}-byte prefetch window")
         except BaseException:
             os.close(self._directory)
             raise

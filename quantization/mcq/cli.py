@@ -409,7 +409,10 @@ def _probe(recipe, root, device, workers, budgets, gpu_memory, source, rows, cod
     receipt = json.loads(path.read_text()) if path.exists() else {}
     if receipt.get("binding") == binding:
         return receipt
-    _admit_memory(adapter, adapter.read_plan(adapter.units()[-1]), profile, workers, device, budgets, held_out)
+    # The probe reads a layer of every kind, also where a pilot's adapter stops before it.
+    whole = type(adapter)(source, [], **_options(recipe))
+    read_plan = [group for unit in whole.units() for group in whole.read_plan(unit)]
+    _admit_memory(adapter, read_plan, profile, workers, device, budgets, held_out)
     return probing.run(type(adapter), source, adapter.prompts, root, outputs=_outputs(recipe, rows, codecs, {}),
                        contract=contract, profile=profile, device=device, workers=workers, held_out=held_out,
                        options=_options(recipe), binding=binding)
@@ -460,7 +463,7 @@ def _admit_memory(adapter, read_plan, profile, workers, device, budgets, held_ou
 
 
 def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, device, budgets, held_out):
-    """Fail closed before layer 0: the memory and the disk peak."""
+    """Fail closed before the probe and layer 0: the memory and the disk peak."""
     from . import source as sourcing
     memory = _admit_memory(adapter, read_plan, profile, workers, device, budgets, held_out)
     free_bytes = (budgets or {}).get("disk_free") or {str(path): shutil.disk_usage(path).free
@@ -473,7 +476,7 @@ def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, d
     for path, owners in disk.items():
         free = free_bytes[path] if isinstance(free_bytes, dict) else free_bytes
         if sum(owners.values()) > free:
-            raise OSError(f"{path} cannot hold {sum(owners.values())} bytes (free {free}): {owners}")
+            raise sourcing.InsufficientDisk(f"{path} cannot hold {sum(owners.values())} bytes (free {free}): {owners}")
     journal.event("admission", memory=memory, disk=disk)
 
 
@@ -578,9 +581,9 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
         if sums is not None:
             sums.check(journal)
         if read_plan:
-            _probe(recipe, root, device, workers, budgets, gpu_memory, source, rows, codecs, held_out, adapter)
             _admit(journal, adapter, list(plans.values()), read_plan, profile, workers, recipe, root, device,
                    budgets, held_out)
+            _probe(recipe, root, device, workers, budgets, gpu_memory, source, rows, codecs, held_out, adapter)
             watchdog = journaling.Watchdog(
                 journal, lambda progress: (journal.event("stall", **progress),
                                            print(f"mcq: no progress in {progress}", file=sys.stderr, flush=True)),
