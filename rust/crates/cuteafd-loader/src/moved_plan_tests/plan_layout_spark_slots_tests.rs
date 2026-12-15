@@ -873,17 +873,20 @@ mod tests {
         // (TP4 Exact scratch is -194_560 bytes vs K4/K6 across m256/m1024/m2048/m2752 because
         // SyAv uses tile_fc2=256 and half the private arrive-finalize counters), while missing
         // tiers, MCG/MUL1 K2/K3, and FITQ t2p5 fail closed.
-        use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q2K3, FITQ_Q3K2};
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q2K3, FITQ_Q3K2, FITQ_Q3K3};
         // The plain WS A16 buffers with a separate sum, as MCG/MUL1.
         const Q_EXACT: [(usize, u64); 3] = [(1, 198_682_692), (2, 164_866_116), (4, 147_957_828)];
+        const Q_INT8: [(usize, u64); 3] = [(1, 54_186_804), (2, 47_149_876), (4, 43_807_540)];
         for (bits, exact_by_world, a8_by_world) in [
             (2usize, [(1usize, 198_722_628u64), (2, 164_971_076), (4, 148_150_340)],
                 [(1usize, 54_186_804u64), (2, 47_149_876), (4, 43_807_540)]),
             (3usize, [(1, 198_722_628), (2, 164_971_076), (4, 148_150_340)],
                 [(1, 54_186_804), (2, 47_149_876), (4, 43_807_540)]),
-            // The FITQ Q pairs (#830): the standard packages ship no A8 programs, so the default
-            // int8 policy prices the A16 programs they run.
-            (FITQ_Q3K2, Q_EXACT, Q_EXACT),
+            // The FITQ Q pairs (#830). K2 and K3 share the k23q3 package, which ships A8 programs (the 4-Spark
+            // size is copied from K2/K3 SyAv and not checked against an export yet). The k23q2 package ships
+            // none, so the default int8 policy prices the A16 programs it runs.
+            (FITQ_Q3K2, Q_EXACT, Q_INT8),
+            (FITQ_Q3K3, Q_EXACT, Q_INT8),
             (FITQ_Q2K3, Q_EXACT, Q_EXACT),
         ] {
             let snap = tempfile::tempdir()?;

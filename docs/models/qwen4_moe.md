@@ -278,9 +278,14 @@ tiers [1032, 1033] (package `exl3-qwen4moe-k23q3-fitq`) or [1022, 1023]
 (`exl3-qwen4moe-k23q2-fitq`); Q beside any other code, or Q2 beside Q3, is refused. Both
 packages run on the RTX coordinators (cooperative A16 for decode and prefill) and on 1, 2 or 4
 Sparks (#830), where they take the FITQ SyAv K2/K3 recipe: cooperative decode and
-warp-specialized A16 prefill above 128 rows. They have no row-addressed segments. Their
-INT8 prefill siblings are built only with `package_exl3_aot.py build --fitq-q-a8` while their
-quality is being qualified, so `FITQ_PREFILL=int8` prefills A16 on a standard package. They need a
+warp-specialized prefill above 128 rows. They have no row-addressed segments. The k23q3 package
+ships the INT8 prefill siblings for every RTX and Spark layout, so `FITQ_PREFILL=int8` (default)
+runs FITQp K2/K3 routed prefill above 128 rows on them, and `FITQ_PREFILL=exact` keeps A16. Int8
+against exact on FITQp K2 and K3 (`k6-compact`, Standard-v2 generated rows, 2,752-row units): KL
+increase at most 0.0010 (upper 95% 0.0022) and top-1 loss at most 0.0020 on 1 RTX and on 1 RTX +
+1 Spark (#830). Int8 quality on 2 RTX and on 2 or 4 Sparks is not measured. The k23q2 package has no
+INT8 siblings and always prefills A16 (`package_exl3_aot.py build --fitq-q-a8` adds them for private
+qualification). Both need a
 SparkInfer pin that registers `FITQ_Q_WIDTHS`; the packager refuses older pins. Every FITQ code's `suh` may carry real input-channel scales
 (signs times per-channel magnitudes), which the kernels read as stored. FITQp gives each core
 matrix its own scales; a layer's routed experts share one gate / up vector (the RMS over every

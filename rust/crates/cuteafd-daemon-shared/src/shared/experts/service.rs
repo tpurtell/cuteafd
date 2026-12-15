@@ -1187,7 +1187,9 @@ mod tests {
             // The worker's image and the coordinator's: the coordinator's has no Spark package.
             let (programs, coordinator) = (root.path().join("PROGRAMS.json"), root.path().join("coordinator/PROGRAMS.json"));
             let row = census.iter().find(|row| row["package"] == format!("{package}/tp1-width512")).context("census row")?;
-            assert!(row.get("a8_manifests").is_none(), "{package} ships no int8 programs");
+            // The standard k23q3 package ships the int8 programs, k23q2 does not.
+            let ships = code == FITQ_Q3K3;
+            assert_eq!(row.get("a8_manifests").is_some(), ships, "{package}");
             let install = |manifest: &serde_json::Value, suffix: &str| -> Result<()> {
                 let capacity = manifest["capacity"].as_u64().context("capacity")?;
                 let directory = root.path().join(format!("exl3/{package}/tp1-rank0/m{capacity}{suffix}"));
@@ -1232,13 +1234,24 @@ mod tests {
             // Device bytes as the live GB10 receipts of the #830 step 1 cards.
             const A16: u64 = 224_254_704;
             const A8: u64 = 79_758_816;
-            for programs in [&programs, &coordinator] {
-                for policy in [Policy::Int8, Policy::Exact] { check(programs, policy, Policy::Exact, A16)?; }
+            // A worker package without int8 programs: a Spark package beside the plan's PROGRAMS.json decides
+            // over the census row, and a plan that chose int8 from the row is refused, never run at A16.
+            for programs in [&programs, &coordinator] { check(programs, Policy::Exact, Policy::Exact, A16)?; }
+            check(&programs, Policy::Int8, Policy::Exact, A16)?;
+            if ships {
+                let error = format!("{:#}", check(&coordinator, Policy::Int8, Policy::Int8, A8).unwrap_err());
+                assert!(error.contains("FITQ_PREFILL=exact"), "{error}");
+            } else {
+                check(&coordinator, Policy::Int8, Policy::Exact, A16)?;
             }
-            // A private `--fitq-q-a8` worker package (the Q programs' buffers are the plain pairs').
-            let a8 = census.iter().find(|row| row["package"] == "exl3-qwen4moe-k23-fitq/tp1-width512").context("a8 row")?;
+            // The int8 programs: k23q3's own, and a private `--fitq-q-a8` package's for k23q2 (the Q
+            // programs' buffers are the plain pairs').
+            let a8 = if ships { row } else {
+                census.iter().find(|row| row["package"] == "exl3-qwen4moe-k23-fitq/tp1-width512").context("a8 row")?
+            };
             for manifest in a8["a8_manifests"].as_array().context("a8_manifests")? { install(manifest, "-a8")?; }
-            check(&coordinator, Policy::Int8, Policy::Exact, A16)?;
+            let (mode, bytes) = if ships { (Policy::Int8, A8) } else { (Policy::Exact, A16) };
+            check(&coordinator, Policy::Int8, mode, bytes)?;
             check(&programs, Policy::Int8, Policy::Int8, A8)?;
             check(&programs, Policy::Exact, Policy::Exact, A16)?;
         }

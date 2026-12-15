@@ -379,6 +379,8 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 self.assertIn(f'--bits {bits}', command)
                 self.assertIn('--require-layout rtx-tp1,rtx-tp2', command)
                 self.assertEqual('--codebook' in command, bool(suffix))
+                # Only the Q3 pair ships the Q codes' INT8 prefill (#830).
+                self.assertEqual('--fitq-q-a8' in command, tag == '23q3', entry)
                 self.assertIn(f'exl3-qwen4moe-k{tag}{suffix}/manifest.json', rules)
         for invalid in ('qwen4moe:exl3-k45-fitq', 'qwen4moe:exl3-k34-fitq', 'glmf:exl3-k23-fitq'):
             with self.subTest(invalid=invalid):

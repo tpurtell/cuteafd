@@ -1860,8 +1860,8 @@ def build(args: argparse.Namespace) -> None:
         pinned_sparkinfer.require_routed_fitq_syav()
         pinned_sparkinfer.require_routed_fitq_t2p5()
     q = fitq_q(codebook, args.bits)
-    # Shipping siblings also enables them under the normal int8 policy. Keep Q
-    # packages exact until the private A8 path passes quality qualification.
+    # Shipping the siblings enables them under the default int8 policy. The build passes the
+    # option for the Q3 pair (exl3.cmake); the Q2 pair stays exact until its INT8 quality is measured.
     q_a8 = getattr(args, 'fitq_q_a8', False)
     if q_a8 and not q:
         raise ValueError('--fitq-q-a8 requires a FITQ Q pair')
@@ -2122,7 +2122,7 @@ def main() -> None:
                         help='Build Spark-role layouts for the SM120 coordinator GPU (loopback worker tests)')
     create.add_argument('--capacities', default='1,16,80,128,256,1024,2048,2752,4096')
     create.add_argument('--fitq-q-a8', action='store_true',
-                        help='include experimental FITQ Q INT8 prefill siblings for private qualification')
+                        help='include the INT8 prefill siblings of a FITQ Q pair (the k23q3 build passes it)')
     create.add_argument('--bits', type=int, nargs='+', default=[3, 4])
     create.add_argument('--codebook', choices=CODEBOOKS, default='mcg',
                         help='EXL3 routed-expert codebook (default: mcg)')

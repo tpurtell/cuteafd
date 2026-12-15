@@ -203,6 +203,11 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   if(NOT CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "")
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|codebook=${CUTEAFD_EXL3_CODEBOOK}")
   endif()
+  # The Q3 pair ships INT8 prefill (#830); the Q2 pair's INT8 quality is unmeasured, so it stays A16.
+  if(CUTEAFD_EXL3_FAMILY_TAG STREQUAL "23q3")
+    list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-q-a8)
+    string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|q-a8")
+  endif()
   file(GENERATE OUTPUT "${CUTEAFD_EXL3_CONFIG_STAMP}" CONTENT "${CUTEAFD_EXL3_CONFIG_KEY}\n")
   add_custom_command(
     OUTPUT "${CUTEAFD_EXL3_PACKAGE}/manifest.json"

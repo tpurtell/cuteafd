@@ -350,22 +350,16 @@ fn installed_spark_package_manifests_are_validated_fail_closed() -> anyhow::Resu
         testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", tiers);
         let k3_catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&CheckpointView::select(k3_dir.path(), CoreView::Original)?, crate::FAMILIES)?;
         let k3_root = manifest.parent().unwrap().join(format!("exl3/exl3-qwen4moe-{tag}-fitq/tp1-rank0"));
-        let k3_manifests = cuteafd_loader_plan::plan::layout::spark_slots::recorded_exl3_manifests(
-            "qwen4_moe",
-            cuteafd_core::ExpertGeometry::QWEN4_MOE,
-            512,
-            false,
-            cuteafd_loader_io::Exl3Codebook::Fitq,
-            Some(&tiers),
-            2752,
-            Policy::Int8,
-        )?;
-        for m in k3_manifests {
-            let cap = m["capacity"].as_u64().unwrap();
-            let is_a8 = m.get("activations").and_then(|v| v.as_str()) == Some("a8");
-            let cap_dir = k3_root.join(if is_a8 { format!("m{cap}-a8") } else { format!("m{cap}") });
-            std::fs::create_dir_all(&cap_dir)?;
-            std::fs::write(cap_dir.join("v41_exl3.json"), serde_json::to_vec(&m)?)?;
+        // As exported: every capacity in A16, and the A8 siblings of a package that ships them.
+        for policy in [Policy::Exact, Policy::Int8] {
+            for m in cuteafd_loader_plan::plan::layout::spark_slots::recorded_exl3_manifests("qwen4_moe",
+                cuteafd_core::ExpertGeometry::QWEN4_MOE, 512, false, cuteafd_loader_io::Exl3Codebook::Fitq, Some(&tiers),
+                2752, policy)? {
+                let is_a8 = m.get("activations").and_then(|v| v.as_str()) == Some("a8");
+                let cap_dir = k3_root.join(format!("m{}{}", m["capacity"], if is_a8 { "-a8" } else { "" }));
+                std::fs::create_dir_all(&cap_dir)?;
+                std::fs::write(cap_dir.join("v41_exl3.json"), serde_json::to_vec(&m)?)?;
+            }
         }
         let k3_valid = Exl3Experts::read(&k3_catalog, Some(&manifest), 40, 1, 2752, Policy::Int8)?
             .with_sparks(&k3_catalog, Some(&manifest), 1, 2752, 3, 64, MountMode::DirectMount, Policy::Int8)?;
@@ -374,15 +368,19 @@ fn installed_spark_package_manifests_are_validated_fail_closed() -> anyhow::Resu
         if tiers == [2, 3] {
             continue;
         }
-        // A standard Q package ships no A8 programs: int8 prices the A16 ones it runs (#830).
-        // A private `--fitq-q-a8` package does, and is priced by them.
+        // The standard k23q3 package ships A8 programs and int8 is priced by them. The k23q2 one ships none:
+        // int8 prices the A16 ones it runs, unless a private `--fitq-q-a8` package adds them (#830).
         let workspace = |policy| -> anyhow::Result<_> {
             Ok(Exl3Experts::read(&k3_catalog, Some(&manifest), 40, 1, 2752, policy)?
                 .with_sparks(&k3_catalog, Some(&manifest), 1, 2752, 3, 64, MountMode::DirectMount, policy)?
                 .spark.unwrap().ranks[0].workspace)
         };
         let exact = workspace(Policy::Exact)?;
-        assert_eq!(workspace(Policy::Int8)?, exact, "{tag}");
+        let ships = tiers == FITQ_Q3_TIERS;
+        assert_eq!(workspace(Policy::Int8)? != exact, ships, "{tag}");
+        if ships {
+            continue;
+        }
         for mut m in cuteafd_loader_plan::plan::layout::spark_slots::recorded_exl3_manifests("qwen4_moe",
             cuteafd_core::ExpertGeometry::QWEN4_MOE, 512, false, cuteafd_loader_io::Exl3Codebook::Fitq, Some(&[2, 3]), 2752,
             Policy::Int8)?.into_iter().filter(|m| m["activations"] == "a8") {
