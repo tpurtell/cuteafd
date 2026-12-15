@@ -82,38 +82,27 @@ def test_exporters_do_not_eagerly_import_dsa_topk_guard(module_path: str):
     assert res.returncode == 0, res.stdout + res.stderr
 
 
-def test_flag_constant_and_prefilter_match_dsa_topk_guard():
-    """Prefilters and CLI flag constants in all three exporters match _dsa_topk_guard verbatim."""
-    cases = [
-        # Non-DSA cases
-        ("qwen4_index_topk_m64", "index_topk", "qwen4", {"max_context": 262144}, None),
-        ("qwen4moe_index_topk_m64", "index_topk", "qwen4moe", {"max_rows": 64}, None),
-        ("dsv4f_mhc_pre", "mhc_pre", "dsv4f", {"max_rows": 64}, {"width": 4096}),
-        ("step5_attention_m64", "attention", "step5", {"max_rows": 64}, {"heads": 64}),
-        ("muse_ffn_m64", "ffn", "muse", {"max_rows": 64}, None),
-        ("hy4f_indexer_topk_expand", "indexer_topk_expand", "hy4f", {"max_rows": 4096}, None),
-        ("ernie55f_hca_m64", "hca", "ernie55f", {"max_rows": 64}, {"heads": 64}),
-        ("qwen4_index_topk_decode_m64", "index_topk", "qwen4", {"mode": "decode"}, None),
-        # Rogue paged_fused geometry must ALWAYS trigger even on non-DSA families/ops!
-        ("qwen4_index_topk_m64", "index_topk", "qwen4", None, {"route": "paged_fused"}),
-        ("ernie55f_hca_m64", "hca", "ernie55f", None, {"route": "paged_fused"}),
-        ("hy4f_indexer_topk_expand", "indexer_topk_expand", "hy4f", None, {"route": " paged_fused "}),
-        # DSA cases
-        ("dsv4f_index_topk_decode_m64", "index_topk", "dsv4f", {"mode": "decode", "max_pages": 1024}, None),
-        ("dsv4p_index_topk_prefill_m4096", "index_topk", "dsv4p", {"mode": "prefill", "max_pages": 1024}, None),
-        ("glm_scored_index_topk_decode_m64", "scored_index_topk", "glm", {"mode": "decode", "max_pages": 1024}, None),
-        ("glmf_index_topk_decode_m128", "index_topk", "glmf", {"max_pages": 256}, None),
-        ("ml4_index_topk_decode_m64_live", "index_topk", "ml4", {"mode": "decode"}, None),
-        ("kimik31_scored_index_topk_prefill_m4096", "scored_index_topk", "kimik31", {"mode": "prefill"}, None),
-        ("hy4_index_topk_decode", "index_topk_decode", "hy4", {"max_rows": 64}, None),
-        ("hy42_scored_index_topk_decode", "scored_index_topk_decode", "hy42", {"max_rows": 64}, None),
-        ("custom_index_topk_decode", "other", "other", None, None),
-        ("custom_scored_index_topk", "other", "other", None, None),
-        ("generic_topk", "index_topk", "custom", None, {"route": "paged_tiled"}),
-        ("generic_topk", "index_topk", "custom", None, {"topk": 2048}),
-    ]
+def test_single_source_dsa_topk_matcher_shared_by_guard_and_exporters():
+    """All three exporters and _dsa_topk_guard share one single-source classifier in _dsa_topk_match."""
+    # Verify zero duplicate matcher definitions remain in _dsa_topk_guard or any exporter.
+    for rel in (
+        "python/tools/lib/_dsa_topk_guard.py",
+        "python/tools/aot/export_b12x_dsv4_aot.py",
+        "python/tools/aot/export_b12x_hy4_aot.py",
+        "python/tools/aot/export_b12x_ernie55_aot.py",
+    ):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert "def _is_dsa_topk_candidate(" not in text, rel
+        assert "def is_dsa_index_topk_program(" not in text, rel
+
+    # Verify _dsa_topk_match.py is registered in placement-sources.json for all & v4.
+    placement_sources = json.loads((ROOT / "scripts/build/placement-sources.json").read_text(encoding="utf-8"))
+    for kind in ("all", "v4"):
+        assert "python/tools/lib/_dsa_topk_match.py" in placement_sources["compiled"][kind], kind
+
+    # Verify exact object identity of is_dsa_index_topk_program and ALLOW_NONDETERMINISTIC_FLAG.
     code = (
-        "import importlib.util, json, sys, types\n"
+        "import importlib.util, sys, types\n"
         f"sys.path[:0] = [{str(ROOT / 'python/tools/aot')!r}, {str(ROOT / 'python/tools/lib')!r}]\n"
         "pinned = types.ModuleType('_pinned_sparkinfer')\n"
         "pinned.REVISION = 'test-rev'\n"
@@ -124,18 +113,21 @@ def test_flag_constant_and_prefilter_match_dsa_topk_guard():
         "    mod = importlib.util.module_from_spec(spec)\n"
         "    spec.loader.exec_module(mod)\n"
         "    return mod\n"
+        "import _dsa_topk_match as match\n"
         f"guard = load('dsa_guard_ref', {str(ROOT / 'python/tools/lib/_dsa_topk_guard.py')!r})\n"
         f"dsv4 = load('dsv4_pf', {str(ROOT / 'python/tools/aot/export_b12x_dsv4_aot.py')!r})\n"
         f"hy4 = load('hy4_pf', {str(ROOT / 'python/tools/aot/export_b12x_hy4_aot.py')!r})\n"
         f"ernie = load('ernie_pf', {str(ROOT / 'python/tools/aot/export_b12x_ernie55_aot.py')!r})\n"
-        "assert dsv4.ALLOW_NONDETERMINISTIC_DSA_TOPK_FLAG == guard.ALLOW_NONDETERMINISTIC_FLAG\n"
-        "assert hy4.ALLOW_NONDETERMINISTIC_DSA_TOPK_FLAG == guard.ALLOW_NONDETERMINISTIC_FLAG\n"
-        f"cases = json.loads({json.dumps(cases)!r})\n"
-        "for stem, op, family, params, geometry in cases:\n"
-        "    expected = guard.is_dsa_index_topk_program(op=op, stem=stem, family=family, params=params, geometry=geometry)\n"
-        "    for name, mod in (('dsv4', dsv4), ('hy4', hy4), ('ernie', ernie)):\n"
-        "        actual = mod._is_dsa_topk_candidate(stem, op=op, family=family, params=params, geometry=geometry)\n"
-        "        assert actual == expected, (name, stem, op, family, params, geometry, actual, expected)\n"
+        "assert guard.is_dsa_index_topk_program is match.is_dsa_index_topk_program\n"
+        "assert dsv4.is_dsa_index_topk_program is match.is_dsa_index_topk_program\n"
+        "assert hy4.is_dsa_index_topk_program is match.is_dsa_index_topk_program\n"
+        "assert ernie.is_dsa_index_topk_program is match.is_dsa_index_topk_program\n"
+        "assert dsv4.ALLOW_NONDETERMINISTIC_DSA_TOPK_FLAG == match.ALLOW_NONDETERMINISTIC_FLAG\n"
+        "assert hy4.ALLOW_NONDETERMINISTIC_DSA_TOPK_FLAG == match.ALLOW_NONDETERMINISTIC_FLAG\n"
+        "assert guard.ALLOW_NONDETERMINISTIC_FLAG == match.ALLOW_NONDETERMINISTIC_FLAG\n"
+        "assert not hasattr(dsv4, '_is_dsa_topk_candidate')\n"
+        "assert not hasattr(hy4, '_is_dsa_topk_candidate')\n"
+        "assert not hasattr(ernie, '_is_dsa_topk_candidate')\n"
     )
     res = subprocess.run(
         [sys.executable, "-c", code],
@@ -167,6 +159,7 @@ def _build_fake_export_repo(tmp_path: Path) -> Path:
         "python/tools/lib/_export_jobs.py",
         "python/tools/lib/allocatable_memory.py",
         "python/tools/lib/_dsa_topk_guard.py",
+        "python/tools/lib/_dsa_topk_match.py",
         "scripts/build/export-cache.py",
         "python/tools/aot/export_b12x_dsv4_aot.py",
         "python/tools/aot/export_b12x_hy4_aot.py",
@@ -740,6 +733,140 @@ def test_ernie55_and_live_programs_do_not_import_guard_on_non_dsa_and_fail_close
     assert res_lp.returncode == 0, res_lp.stdout + res_lp.stderr
 
 
+def test_widening_dsa_topk_match_forces_miss_and_enforces_guard_while_guard_edit_keeps_non_dsa_hits(tmp_path: Path):
+    """Widening _dsa_topk_match.py to match a previously non-DSA op immediately invalidates
+    the warm command cache and forces the exporter to run _dsa_topk_guard (refusing missing route),
+    while editing _dsa_topk_guard.py alone still yields command + program HITs on non-DSA exports."""
+    src = _build_fake_export_repo(tmp_path)
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    store = tmp_path / "store"
+    out_dir = build_dir / "out_mhc"
+    guard_file = src / "python/tools/lib/_dsa_topk_guard.py"
+    match_file = src / "python/tools/lib/_dsa_topk_match.py"
+
+    # 1. Warm export of non-DSA op (mhc_pre).
+    stats1 = tmp_path / "stats1.jsonl"
+    res1 = _run_cached_export(
+        src, store, build_dir, out_dir,
+        "python/tools/aot/export_b12x_dsv4_aot.py",
+        ["--geometry", "flash", "--only", "mhc_pre"],
+        stats_path=stats1,
+    )
+    assert res1.returncode == 0, res1.stdout + res1.stderr
+    assert any(
+        "file|src:python/tools/lib/_dsa_topk_match.py" in checks
+        for checks in _all_recorded_checks(store)
+    )
+    for checks in _all_recorded_checks(store):
+        assert "file|src:python/tools/lib/_dsa_topk_guard.py" not in checks
+
+    # 2. Editing _dsa_topk_guard.py alone -> non-DSA export still gets invocation-cache HIT!
+    guard_file.write_text(guard_file.read_text(encoding="utf-8") + "\n# guard edit\n", encoding="utf-8")
+    shutil.rmtree(out_dir)
+    stats2 = tmp_path / "stats2.jsonl"
+    res2 = _run_cached_export(
+        src, store, build_dir, out_dir,
+        "python/tools/aot/export_b12x_dsv4_aot.py",
+        ["--geometry", "flash", "--only", "mhc_pre"],
+        stats_path=stats2,
+    )
+    assert res2.returncode == 0, res2.stdout + res2.stderr
+    assert any(e.get("event") == "hit" and e.get("layer") == "invocation" for e in _read_stats(stats2))
+
+    # 3. Widening _dsa_topk_match.py to treat 'mhc_pre' as a DSA top-k op ->
+    #    warm cache MUST miss at invocation layer and refuse missing geometry['route']!
+    old_text = match_file.read_text(encoding="utf-8")
+    widened = old_text.replace('"scored_index_topk",', '"scored_index_topk",\n        "mhc_pre",', 1)
+    assert widened != old_text
+    match_file.write_text(widened, encoding="utf-8")
+
+    shutil.rmtree(out_dir)
+    stats3 = tmp_path / "stats3.jsonl"
+    res3 = _run_cached_export(
+        src, store, build_dir, out_dir,
+        "python/tools/aot/export_b12x_dsv4_aot.py",
+        ["--geometry", "flash", "--only", "mhc_pre"],
+        stats_path=stats3,
+    )
+    assert res3.returncode != 0, "warm cache failed to miss and enforce guard after widening _dsa_topk_match.py!"
+    assert "geometry['route']" in (res3.stdout + res3.stderr) or "route" in (res3.stdout + res3.stderr)
+
+    # 4. Empty cache with widened _dsa_topk_match.py MUST also refuse!
+    empty_store = tmp_path / "empty_store"
+    out_empty = build_dir / "out_mhc_empty"
+    stats4 = tmp_path / "stats4.jsonl"
+    res4 = _run_cached_export(
+        src, empty_store, build_dir, out_empty,
+        "python/tools/aot/export_b12x_dsv4_aot.py",
+        ["--geometry", "flash", "--only", "mhc_pre"],
+        stats_path=stats4,
+    )
+    assert res4.returncode != 0, "empty cache failed to enforce guard after widening _dsa_topk_match.py!"
+    assert "route" in (res4.stdout + res4.stderr)
+
+
+def test_serial_path_allow_nondeterministic_dsa_topk_scope_enables_diagnostic_export(tmp_path: Path):
+    """Exercise export_b12x_dsv4_aot.py's serial compilation path (jobs=1) with
+    --allow-nondeterministic-dsa-topk: without the flag, paged_fused / B12X_DSA_TOPK_DETERMINISTIC=0
+    are refused; with the flag on an isolated --only diagnostic dir, nondet_ctx propagates into
+    guarded_dsa_topk_compile and succeeds."""
+    src = _build_fake_export_repo(tmp_path)
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    # Force dsv4_indexer to return arrival-order 'paged_fused'.
+    (src / "third_party/sparkinfer/b12x/integration/cuteafd/dsv4_indexer.py").write_text(
+        "from . import FakeProgram\n"
+        "def _resolve_topk_route(mode, scored_logical=False):\n"
+        "    return 'paged_fused'\n"
+        "def index_topk_route(g, *, max_rows, max_pages, mode='decode'):\n"
+        "    return 'paged_fused'\n"
+        "def compile_dsv4_index_topk_aot(g, **kw):\n"
+        "    return FakeProgram('dsv4_index_topk', {'route': 'paged_fused', 'minimum_sms': 64})\n",
+        encoding="utf-8",
+    )
+
+    env_base = _minimal_env({
+        "CUTEAFD_EXPORT_JOBS": "1",
+        "CUTEAFD_EXPORT_HOST_WORKERS": "1",
+        "B12X_DSA_TOPK_DETERMINISTIC": "0",
+    })
+
+    # 1. Serial path WITHOUT --allow-nondeterministic-dsa-topk must fail closed.
+    out_refused = build_dir / "serial_refused"
+    res_refused = subprocess.run(
+        [
+            sys.executable,
+            str(src / "python/tools/aot/export_b12x_dsv4_aot.py"),
+            "--output-dir", str(out_refused),
+            "--geometry", "flash",
+            "--only", "index_topk_decode_m64",
+        ],
+        capture_output=True, text=True, timeout=60, env=env_base,
+    )
+    assert res_refused.returncode != 0
+    assert "B12X_DSA_TOPK_DETERMINISTIC" in (res_refused.stdout + res_refused.stderr)
+
+    # 2. Serial path WITH --allow-nondeterministic-dsa-topk in isolated diagnostic dir must succeed!
+    #    If nondet_ctx were replaced by nullcontext() in the serial path, guarded_dsa_topk_compile
+    #    would still see _ALLOW_NONDETERMINISTIC=False and refuse both the env var and paged_fused.
+    out_diag = build_dir / "serial_diag"
+    res_allowed = subprocess.run(
+        [
+            sys.executable,
+            str(src / "python/tools/aot/export_b12x_dsv4_aot.py"),
+            "--output-dir", str(out_diag),
+            "--geometry", "flash",
+            "--only", "index_topk_decode_m64",
+            "--allow-nondeterministic-dsa-topk",
+        ],
+        capture_output=True, text=True, timeout=60, env=env_base,
+    )
+    assert res_allowed.returncode == 0, res_allowed.stdout + res_allowed.stderr
+    assert (out_diag / "dsv4f_index_topk_decode_m64.o").is_file()
+    assert (out_diag / "dsv4_programs.nondeterministic-diagnostic.json").is_file()
+
+
 # ---------------------------------------------------------------------------
 # 3. kernel-input-rules.json & kernel-records.py Stage-0 scoping
 # ---------------------------------------------------------------------------
@@ -764,6 +891,8 @@ def stage0_repo(tmp_path: Path, monkeypatch):
     (tmp_path / "python/tools/lib").mkdir(parents=True)
     guard = tmp_path / "python/tools/lib/_dsa_topk_guard.py"
     guard.write_text("GUARD_V = 1\n", encoding="utf-8")
+    matcher = tmp_path / "python/tools/lib/_dsa_topk_match.py"
+    matcher.write_text("MATCH_V = 1\n", encoding="utf-8")
     (tmp_path / "python/tools/lib/_pinned_sparkinfer.py").write_text("PIN = 1\n", encoding="utf-8")
     (tmp_path / "python/tools/aot").mkdir(parents=True)
     for exp in (
@@ -778,14 +907,16 @@ def stage0_repo(tmp_path: Path, monkeypatch):
         "export_b12x_vision_aot.py",
     ):
         (tmp_path / "python/tools/aot" / exp).write_text(f"# {exp}\n", encoding="utf-8")
-    return records, tmp_path, guard
+    return records, tmp_path, guard, matcher
 
 
 def test_kernel_input_rules_scopes_dsa_topk_guard_strictly_to_dsa_jobs(stage0_repo):
-    records, repo, guard = stage0_repo
+    records, repo, guard, matcher = stage0_repo
     rules = json.loads((ROOT / "scripts/build/kernel-input-rules.json").read_text())
     assert "python/tools/lib/_dsa_topk_guard.py" not in rules["global"]
+    assert "python/tools/lib/_dsa_topk_match.py" not in rules["global"]
 
+    table_exporters = {"export_b12x_dsv4_aot.py", "export_b12x_hy4_aot.py", "export_b12x_ernie55_aot.py"}
     non_dsa_payloads = [
         {"exporter": "package_exl3_aot.py", "args": ["--geometry", "glmf", "--bits", "3,4"], "sms": 188},
         {"exporter": "package_fp8_moe_aot.py", "args": ["--geometry", "glm"], "sms": 188},
@@ -813,7 +944,6 @@ def test_kernel_input_rules_scopes_dsa_topk_guard_strictly_to_dsa_jobs(stage0_re
         {"exporter": "export_b12x_dsv4_aot.py", "args": ["--geometry", "kimik31"], "sms": 188},
         {"exporter": "export_b12x_dsv4_aot.py", "args": ["--geometry", "hy4"], "sms": 188},
         {"exporter": "export_b12x_dsv4_aot.py", "args": ["--geometry", "hy42"], "sms": 188},
-        {"exporter": "export_b12x_dsv4_aot.py", "args": ["--geometry", "all"], "sms": 188},
         {"exporter": "export_b12x_dsv4_aot.py", "args": ["--geometry", "qwen4", "--allow-nondeterministic-dsa-topk"], "sms": 188},
         {"exporter": "export_b12x_hy4_aot.py", "args": ["--family", "hy4", "--group", "indexer"], "sms": 188},
         {"exporter": "export_b12x_hy4_aot.py", "args": ["--family=hy4", "--group=indexer"], "sms": 188},
@@ -824,6 +954,10 @@ def test_kernel_input_rules_scopes_dsa_topk_guard_strictly_to_dsa_jobs(stage0_re
     for payload in non_dsa_payloads:
         inputs = records.stage0_inputs(repo, payload, (12, 0))
         assert "python/tools/lib/_dsa_topk_guard.py" not in inputs["global_sources"], payload
+        if payload["exporter"] in table_exporters:
+            assert "python/tools/lib/_dsa_topk_match.py" in inputs["global_sources"], payload
+        else:
+            assert "python/tools/lib/_dsa_topk_match.py" not in inputs["global_sources"], payload
         exp_rel = f"python/tools/aot/{payload['exporter']}"
         non_dsa_priors.append((payload, {
             "stage0_inputs": inputs,
@@ -834,23 +968,31 @@ def test_kernel_input_rules_scopes_dsa_topk_guard_strictly_to_dsa_jobs(stage0_re
     for payload in dsa_payloads:
         inputs = records.stage0_inputs(repo, payload, (12, 0))
         assert "python/tools/lib/_dsa_topk_guard.py" in inputs["global_sources"], payload
+        assert "python/tools/lib/_dsa_topk_match.py" in inputs["global_sources"], payload
         exp_rel = f"python/tools/aot/{payload['exporter']}"
         dsa_priors.append((payload, {
             "stage0_inputs": inputs,
             "source_reads_sha256": {exp_rel: records.digest((repo / exp_rel).read_bytes())},
         }))
 
-    # Edit _dsa_topk_guard.py: ALL non-DSA jobs replay cleanly, ALL DSA jobs miss!
+    # 1. Edit _dsa_topk_guard.py: ALL non-DSA jobs replay cleanly, ALL DSA jobs miss!
     guard.write_text("GUARD_V = 2\n", encoding="utf-8")
     for payload, prior in non_dsa_priors:
         assert records.job_candidates(repo, prior, records.stage0_inputs(repo, payload, (12, 0))) == [], payload
     for payload, prior in dsa_priors:
         assert records.job_candidates(repo, prior, records.stage0_inputs(repo, payload, (12, 0))) == ["job-global-inputs"], payload
 
+    # 2. Edit _dsa_topk_match.py: ALL 3 table exporters miss cleanly, unrelated exporters still replay!
+    guard.write_text("GUARD_V = 1\n", encoding="utf-8")
+    matcher.write_text("MATCH_V = 2\n", encoding="utf-8")
+    for payload, prior in non_dsa_priors + dsa_priors:
+        expected = ["job-global-inputs"] if payload["exporter"] in table_exporters else []
+        assert records.job_candidates(repo, prior, records.stage0_inputs(repo, payload, (12, 0))) == expected, payload
+
 
 def test_placement_jobs_dsa_classification_is_exact(stage0_repo):
     """Every job in scripts/build/placement-jobs.json gets exact DSA vs non-DSA Stage-0 guard scoping."""
-    records, repo, guard = stage0_repo
+    records, repo, _guard, _matcher = stage0_repo
     jobs = json.loads((ROOT / "scripts/build/placement-jobs.json").read_text())
     expected_dsa = {
         ("all", "programs"),
@@ -870,22 +1012,208 @@ def test_placement_jobs_dsa_classification_is_exact(stage0_repo):
     assert observed_dsa == expected_dsa
 
 
-def test_kernel_input_rules_dsa_geometries_cover_all_dsv4_dsa_paths():
-    """Guard against drift: every DSA geometry in export_b12x_dsv4_aot.py must be in kernel-input-rules.json."""
+def test_kernel_input_rules_dsa_geometries_match_real_worklists():
+    """Real-worklist drift test across EVERY geometry in VALID_GEOMETRIES (context_split off/on,
+    live_rows=all), every (family, tp, group) of export_b12x_hy4_aot, and export_b12x_ernie55_aot:
+    derives the exact DSA sets directly from live worklists and asserts exact equality with
+    scripts/build/kernel-input-rules.json (no duplicate hand-written list!)."""
+    probe = f"""
+import collections, dataclasses, importlib.abc, importlib.machinery, json, sys, types
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path({str(ROOT)!r})
+torch_mod = types.ModuleType("torch")
+torch_mod.dtype = str
+for dt in ("bfloat16", "float16", "float32", "float64", "int32", "int64", "uint8", "uint32", "float8_e4m3fn"):
+    setattr(torch_mod, dt, dt)
+sys.modules["torch"] = torch_mod
+
+@dataclasses.dataclass(frozen=True)
+class _Geom:
+    name: str = "stub"
+    heads: int = 64
+    kv_heads: int = 8
+    o_groups: int = 16
+    moe_inter: int = 2048
+    dense_inter: int = 2048
+    hidden: int = 4096
+    index_topk: int = 2048
+    index_heads: int = 64
+    index_head_dim: int = 128
+    kda_heads: int = 32
+    kda_width: int = 2048
+    index_kpool: int = 4
+    q_lora_rank: int = 1536
+    kv_lora_rank: int = 512
+    latent_dim: int = 512
+    qk_nope_dim: int = 128
+    qk_rope_dim: int = 64
+    v_head_dim: int = 128
+    full_kv_heads: int = 8
+    swa_kv_heads: int = 8
+    routed_experts: int = 64
+    top_k: int = 8
+    swiglu_limit: float = 7.0
+    index_norm_eps: float = 1e-6
+    record_bytes: int = 656
+    page_rows: int = 64
+    kv_page_bytes: int = 41984
+    sparse_mla_row_chunk_size: int = 64
+    def kv_record_bytes(self, fmt="fp8"): return 128
+    def head_split(self, n=2): return self
+    def with_tp(self, tp=1): return self
+
+B12X_INIT = str((ROOT / "third_party/sparkinfer/b12x/__init__.py").resolve())
+_GEOM_MAP = collections.defaultdict(lambda: _Geom("default"))
+_GEOM_MAP.update({{"v41": _Geom("v41"), "dsv4f": _Geom("dsv4f")}})
+_GEOM_FIELDS = {{f.name for f in dataclasses.fields(_Geom)}}
+
+class _StubModule(types.ModuleType):
+    def __init__(self, name):
+        super().__init__(name)
+        self.__file__ = B12X_INIT
+        self.__path__ = [str(Path(B12X_INIT).parent)]
+        self.__package__ = name
+    def __call__(self, *a, **kw):
+        return collections.defaultdict(lambda: lambda *a, **kw: None)
+    def __iter__(self):
+        return iter(())
+    def __getattr__(self, attr):
+        if (attr.startswith("__") and attr.endswith("__")) or attr in ("RHT_BMS_KV_SUFFIXES", "BMS_KV_SUFFIXES", "gqa_bms_seal"):
+            raise AttributeError(attr)
+        if attr == "GQA_INT_FORMATS": return ("i8", "i8:i4", "i4")
+        if attr == "SWA_INT_FORMATS": return ("i8",)
+        if attr == "GEOMETRIES": return _GEOM_MAP
+        if attr in ("NORMS", "EXLR8_SHAPES", "SHAPES"): return ()
+        if attr in ("FLASH", "PRO", "GLM53", "GLM53_FLASH", "MIMO_V2_FLASH", "MIMO_V26_FLASH", "MIMO_V26_PRO",
+                    "QWEN35_9B", "QWEN38_27B", "QWEN38_FLASH_NEXT", "ML4", "ML4_TP2", "INKLING2_SMALL", "INKLING2_MINI"):
+            return _Geom(name=attr.lower())
+        if attr in ("rope_attention", "nope_attention", "mhc_geometry"):
+            return lambda g: g
+        if attr == "sparse_mla_partial_split_plan": return lambda *a, **kw: 4
+        if attr == "record_bytes": return lambda *a, **kw: 128
+        if attr == "kimi_context_heads_per_tile": return lambda *a, **kw: 8
+        if attr == "_use_fast_mla": return lambda *a, **kw: True
+        if attr in ("KimiDsaGeometry", "KimiMlaGeometry", "Hy4MlaGeometry", "KDAGeometry", "Ernie55Geometry", "Ling3Geometry", "MlaGeometry"):
+            def _mk_geom(*a, **kw):
+                filtered = {{k: v for k, v in kw.items() if k in _GEOM_FIELDS}}
+                filtered.setdefault("name", attr)
+                return _Geom(**filtered)
+            return _mk_geom
+        if attr.startswith("compile_"):
+            def _stub_compile(*a, kv_format="bf16", kv_cache="fp8", max_splits=1, split_chunk=512, **kw):
+                return None
+            _stub_compile.__name__ = attr
+            return _stub_compile
+        sub = _StubModule(f"{{self.__name__}}.{{attr}}")
+        setattr(self, attr, sub)
+        return sub
+
+class _B12xFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "b12x" or fullname.startswith("b12x."):
+            return importlib.machinery.ModuleSpec(fullname, self, is_package=True)
+        return None
+    def create_module(self, spec):
+        return _StubModule(spec.name)
+    def exec_module(self, module):
+        pass
+
+sys.meta_path.insert(0, _B12xFinder())
+sys.path[:0] = [str(ROOT / "python/tools/aot"), str(ROOT / "python/tools/lib")]
+pinned = types.ModuleType("_pinned_sparkinfer")
+pinned.REVISION = "drift-test"
+pinned.LOCK_DATA = {{"revision": "drift-test", "source_tree_sha256": "0" * 64}}
+sys.modules["_pinned_sparkinfer"] = pinned
+
+import _dsa_topk_match as matcher
+import export_b12x_dsv4_aot as dsv4
+import export_b12x_hy4_aot as hy4
+import export_b12x_ernie55_aot as ernie
+import export_b12x_kimi_split_aot as kimi_split
+kimi_split.check_stock_integer_rank_norm_abi = lambda *a, **kw: None
+
+props = SimpleNamespace(major=12, minor=0, multi_processor_count=188)
+dsv4_dsa = set()
+errors = []
+for geom in sorted(dsv4.VALID_GEOMETRIES):
+    argv = ["--output-dir", "/tmp/x", "--geometry", geom]
+    if geom == "exlr8":
+        argv += ["--exlr8-family", "glm,glmf"]
+    if geom == "exlr8_dense":
+        argv += ["--dense-trellis-families", "glm,glmf"]
+    for cs in ("off", "on"):
+        args = dsv4.parse_args(argv + ["--context-split", cs, "--live-rows", "all"])
+        try:
+            _, work = dsv4.build_worklist(args, props)
+        except BaseException as exc:
+            errors.append(f"dsv4 {{geom}} cs={{cs}}: {{type(exc).__name__}}: {{exc}}")
+            continue
+        for family, suffix, op, params, _ in work:
+            stem = dsv4.program_stem(family, suffix, op)
+            if matcher.is_dsa_index_topk_program(op=op, stem=stem, family=family, params=params):
+                dsv4_dsa.add(geom)
+
+hy4_dsa_families = set()
+hy4_dsa_groups = set()
+for family, builder_fn, groups in (
+    ("hy4f", hy4.builders, hy4.GROUPS),
+    ("hy4", hy4.hy4_builders, hy4.HY4_GROUPS),
+):
+    for tp in (1, 2):
+        tag = family if tp == 1 else f"{{family}}2"
+        for group in groups:
+            items = builder_fn(tp, group, decode_rows=64, max_rows=4096, max_context=262144)
+            for name in items:
+                if matcher.is_dsa_index_topk_program(op=name, stem=f"{{tag}}_{{name}}", family=tag):
+                    hy4_dsa_families.add(family)
+                    hy4_dsa_groups.add(group)
+
+ernie_dsa = []
+for suffix, op, params, _ in ernie.programs(4096, 1 << 20) + ernie.wide_decode_programs(128, 1 << 20):
+    if matcher.is_dsa_index_topk_program(op=op, stem=f"ernie55f_{{suffix}}", family="ernie55f", params=params):
+        ernie_dsa.append(suffix)
+for family, suffix, op, params, _ in ernie.mla_programs(4096, 1 << 20) + ernie.mla_wide_decode_programs(128, 1 << 20):
+    if matcher.is_dsa_index_topk_program(op=op, stem=f"{{family}}_{{suffix}}", family=family, params=params):
+        ernie_dsa.append(f"{{family}}_{{suffix}}")
+
+print(json.dumps({{
+    "valid_count": len(dsv4.VALID_GEOMETRIES),
+    "errors": errors,
+    "dsv4_dsa": sorted(dsv4_dsa),
+    "hy4_dsa_families": sorted(hy4_dsa_families),
+    "hy4_dsa_groups": sorted(hy4_dsa_groups),
+    "ernie_dsa": ernie_dsa,
+}}))
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True, text=True, timeout=60, env=_minimal_env(),
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    result = json.loads(res.stdout)
+    assert result["errors"] == [], f"failed to inspect all VALID_GEOMETRIES: {result['errors']}"
+    assert result["valid_count"] >= 50
+
     rules = json.loads((ROOT / "scripts/build/kernel-input-rules.json").read_text())
     dsv4_rule = next(
         rule for rule in rules["scoped"]
         if "export_b12x_dsv4_aot.py" in rule.get("exporters", ())
         and "python/tools/lib/_dsa_topk_guard.py" in rule.get("patterns", ())
     )
-    covered = set(dsv4_rule["geometries"])
-    # Every geometry in VALID_GEOMETRIES that calls _guarded_dsa_topk_compile or hy4_programs
-    required_dsa_geometries = {"flash", "pro", "glm", "glmf", "ml4", "kimik31", "hy4", "hy42"}
-    assert required_dsa_geometries <= covered
-    assert "all" in covered
-    # Spot-check non-DSA geometries stay excluded.
-    for non_dsa in ("qwen4", "qwen35", "qwen38", "step5", "muse", "inkling2", "ernie55f", "dense_trellis_k6", "ling3", "hy4f"):
-        assert non_dsa not in covered
+    hy4_rule = next(
+        rule for rule in rules["scoped"]
+        if "export_b12x_hy4_aot.py" in rule.get("exporters", ())
+        and "python/tools/lib/_dsa_topk_guard.py" in rule.get("patterns", ())
+    )
+    assert "all" not in dsv4_rule["geometries"]
+    assert set(dsv4_rule["geometries"]) == set(result["dsv4_dsa"]), (
+        f"kernel-input-rules.json dsv4 geometries {dsv4_rule['geometries']} drifted from real worklists {result['dsv4_dsa']}"
+    )
+    assert set(hy4_rule["families"]) == set(result["hy4_dsa_families"])
+    assert set(hy4_rule["groups"]) == set(result["hy4_dsa_groups"])
+    assert result["ernie_dsa"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -893,65 +1221,143 @@ def test_kernel_input_rules_dsa_geometries_cover_all_dsv4_dsa_paths():
 # ---------------------------------------------------------------------------
 
 
-def _write_fake_vision_header(path: Path, stem: str, *, attention_kind: str | None) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    symbol = "cuteafd_" + stem
-    if attention_kind == "legacy":
-        args = (
-            f"{symbol}_Kernel_Module_t *module, "
-            "void *q, void *k, void *v, void *o, void *lse, void *cu_q, void *cu_k, void *sink, "
-            "float scale, int32_t l2, cudaStream_t stream"
-        )
-    elif attention_kind == "varlen":
-        args = (
-            f"{symbol}_Kernel_Module_t *module, "
-            "void *q, void *k, void *v, void *o, void *lse, void *cu, "
-            "float scale, int32_t l2, cudaStream_t stream"
-        )
-    elif attention_kind == "dynamic":
-        args = (
-            f"{symbol}_Kernel_Module_t *module, "
-            "void *q, void *k, void *v, void *o, void *lse, void *cu, "
-            "int32_t rows, float scale, int32_t l2, cudaStream_t stream"
-        )
-    else:
-        args = (
-            f"{symbol}_Kernel_Module_t *module, "
-            "void *x, void *out, int32_t rows, cudaStream_t stream"
-        )
-    path.write_text(
-        f"void _mlir_{symbol}_cuda_init(void **args);\n"
-        f"void _mlir_{symbol}_cuda_load_to_device(void **args);\n"
-        f"void _mlir_{symbol}_entry(void **args, int32_t num_args);\n"
-        f"static inline int32_t cute_dsl_{symbol}_wrapper({args}) {{ return 0; }}\n",
-        encoding="utf-8",
-    )
-
-
 def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_registry_contract(tmp_path: Path):
-    """Real CMake configure of native/cmake/shared/vision_attention.cmake + real
-    vision-owner-registry.py execution:
-    - Each of kimi, minimax, hy4f, hy4 runs export_b12x_vision_aot.py ONCE (4 total, not 8).
+    """Real CMake configure + real Ninja build with stub exporter + real vision-owner-registry.py:
+    - Total vision exports = 14 (down from 18); each of kimi, minimax, hy4f, hy4 runs ONCE.
     - Zero pointwise_tower_* directories or invocations exist.
-    - Borrowed programs omit cleanly and resolve to their lender directories.
-    - vision_tower_programs.py is in DEPENDS of every tower command.
-    - CUTEAFD_VISION_OWNER_OBJECTS has zero duplicates and exact object coverage.
-    - vision-owner-registry.py succeeds and emits exact CUTEAFD_VISION_OWNER_ENTRIES.
+    - Exact 112 deduplicated objects in exact order, all emitted on disk by Ninja.
+    - vision-owner-registry.py runs as part of the Ninja build and emits valid vision_owner_entries.h.
+    - Second Ninja build is a 0-invocation no-op.
+    - Editing vision_tower_programs.py rebuilds ONLY the 4 generic tower exports.
     """
     if shutil.which("cmake") is None:
         pytest.skip("cmake not installed")
 
-    # Mirror minimal native/ layout so relative paths inside vision_attention.cmake resolve to the real repo!
+    # Mirror minimal native/ + python/tools/aot/ layout in tmp_path so we can run a stub
+    # exporter and safely edit vision_tower_programs.py without touching the real repo!
     cmake_src = tmp_path / "cmake_project"
-    cmake_src.mkdir()
-    build = tmp_path / "build"
-    # vision_attention.cmake references ${CMAKE_CURRENT_SOURCE_DIR}/../python/... and ../scripts/...
-    # Setting CMAKE_CURRENT_SOURCE_DIR to a subdir whose parent symlinks python/ and scripts/ matches native/.
     fake_native = cmake_src / "native"
-    fake_native.mkdir()
-    os.symlink(ROOT / "python", cmake_src / "python")
+    (fake_native / "cmake/shared").mkdir(parents=True)
+    (cmake_src / "python/tools/aot").mkdir(parents=True)
+    build = tmp_path / "build"
+    invocations_log = tmp_path / "vision_invocations.jsonl"
+
+    shutil.copy2(
+        ROOT / "native/cmake/shared/vision_attention.cmake",
+        fake_native / "cmake/shared/vision_attention.cmake",
+    )
+    temp_tower_inventory = cmake_src / "python/tools/aot/vision_tower_programs.py"
+    shutil.copy2(ROOT / "python/tools/aot/vision_tower_programs.py", temp_tower_inventory)
     os.symlink(ROOT / "scripts", cmake_src / "scripts")
     os.symlink(ROOT / "native/shared", fake_native / "shared")
+
+    # Passthrough wrapper for CUTEAFD_EXPORT_CACHE_COMMAND (--output ... -- <cmd...>).
+    passthrough = cmake_src / "passthrough.py"
+    passthrough.write_text(
+        "import subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        "sep = args.index('--')\n"
+        "raise SystemExit(subprocess.call(args[sep + 1:]))\n",
+        encoding="utf-8",
+    )
+
+    # Stub export_b12x_vision_aot.py: delegates --list-* queries to real inventory modules,
+    # logs every export invocation, and emits valid .o/.h/.json files matching CLI flags.
+    stub_exporter = cmake_src / "python/tools/aot/export_b12x_vision_aot.py"
+    stub_exporter.write_text(
+        "import argparse, json, subprocess, sys\n"
+        "from pathlib import Path\n"
+        f"REAL_EXPORTER = Path({str(ROOT / 'python/tools/aot/export_b12x_vision_aot.py')!r})\n"
+        f"LOG_PATH = Path({str(invocations_log)!r})\n"
+        "sys.path.insert(0, str(Path(__file__).resolve().parent))\n"
+        "import vision_tower_programs as vtp\n"
+        "def query_real(*flags):\n"
+        "    out = subprocess.check_output([sys.executable, str(REAL_EXPORTER), *flags], text=True).strip()\n"
+        "    return [item for item in out.split(';') if item]\n"
+        "def write_header(path: Path, stem: str, kind: str | None):\n"
+        "    sym = 'cuteafd_' + stem\n"
+        "    if kind == 'legacy':\n"
+        "        args = f'{sym}_Kernel_Module_t *module, void *q, void *k, void *v, void *o, void *lse, void *cu_q, void *cu_k, void *sink, float scale, int32_t l2, cudaStream_t stream'\n"
+        "    elif kind == 'varlen':\n"
+        "        args = f'{sym}_Kernel_Module_t *module, void *q, void *k, void *v, void *o, void *lse, void *cu, float scale, int32_t l2, cudaStream_t stream'\n"
+        "    elif kind == 'dynamic':\n"
+        "        args = f'{sym}_Kernel_Module_t *module, void *q, void *k, void *v, void *o, void *lse, void *cu, int32_t rows, float scale, int32_t l2, cudaStream_t stream'\n"
+        "    else:\n"
+        "        args = f'{sym}_Kernel_Module_t *module, void *x, void *out, int32_t rows, cudaStream_t stream'\n"
+        "    path.write_text(\n"
+        "        f'void _mlir_{sym}_cuda_init(void **args);\\n'\n"
+        "        f'void _mlir_{sym}_cuda_load_to_device(void **args);\\n'\n"
+        "        f'void _mlir_{sym}_entry(void **args, int32_t num_args);\\n'\n"
+        "        f'static inline int32_t cute_dsl_{sym}_wrapper({args}) {{ return 0; }}\\n',\n"
+        "        encoding='utf-8',\n"
+        "    )\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--list-transformer-programs', action='store_true')\n"
+        "p.add_argument('--list-perception-programs', action='store_true')\n"
+        "p.add_argument('--list-tower-programs', action='store_true')\n"
+        "p.add_argument('--output-dir', type=Path)\n"
+        "p.add_argument('--capability', type=int)\n"
+        "p.add_argument('--group', default=None)\n"
+        "p.add_argument('--head-dim', type=int, default=None)\n"
+        "p.add_argument('--hidden', type=int, default=None)\n"
+        "p.add_argument('--windowed', action='store_true')\n"
+        "p.add_argument('--learned-position', action='store_true')\n"
+        "p.add_argument('--with-transformer', action='store_true')\n"
+        "p.add_argument('--bf16-products', action='store_true')\n"
+        "p.add_argument('--bf16-before-gamma', action='store_true')\n"
+        "p.add_argument('--perception', default=None)\n"
+        "p.add_argument('--tower', default=None)\n"
+        "p.add_argument('--omit-program', action='append', default=[])\n"
+        "a = p.parse_args()\n"
+        "if a.list_transformer_programs:\n"
+        "    print(';'.join(query_real('--list-transformer-programs')))\n"
+        "    raise SystemExit(0)\n"
+        "if a.list_perception_programs:\n"
+        "    print(';'.join(query_real('--list-perception-programs', '--perception', a.perception)))\n"
+        "    raise SystemExit(0)\n"
+        "if a.list_tower_programs:\n"
+        "    print(';'.join(vtp.names(a.tower)))\n"
+        "    raise SystemExit(0)\n"
+        "with LOG_PATH.open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'argv': sys.argv[1:], 'group': a.group, 'tower': a.tower, 'output_dir': str(a.output_dir)}) + '\\n')\n"
+        "out = a.output_dir\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "omits = set(a.omit_program)\n"
+        "if a.group is None:\n"
+        "    for stem in ('vision_attention_d64', 'vision_attention_d72'):\n"
+        "        (out / f'{stem}.o').write_bytes(f'OBJ:{stem}'.encode())\n"
+        "        write_header(out / f'{stem}.h', stem, 'legacy')\n"
+        "        (out / f'{stem}.json').write_text('{}', encoding='utf-8')\n"
+        "elif a.group == 'attention':\n"
+        "    stem = f'vision_attention_d{a.head_dim}_{(\"windows\" if a.windowed else \"full\")}'\n"
+        "    (out / f'{stem}.o').write_bytes(f'OBJ:{stem}'.encode())\n"
+        "    write_header(out / f'{stem}.h', stem, 'varlen')\n"
+        "elif a.group == 'pointwise':\n"
+        "    if a.head_dim == 96:\n"
+        "        stems = ['vision_axial_rotary_d96_f32', 'vision_position_gather_h1536'] + (query_real('--list-transformer-programs') if a.with_transformer else [])\n"
+        "    elif a.head_dim == 128:\n"
+        "        stems = ['vision_axial_rotary_d128_bf16', 'vision_rms_bf16_gamma_h2048']\n"
+        "    else:\n"
+        "        raise SystemExit(f'unexpected pointwise head_dim={a.head_dim}')\n"
+        "    for stem in stems:\n"
+        "        if stem in omits: continue\n"
+        "        (out / f'{stem}.o').write_bytes(f'OBJ:{stem}'.encode())\n"
+        "        write_header(out / f'{stem}.h', stem, None)\n"
+        "elif a.group == 'perception':\n"
+        "    for stem in query_real('--list-perception-programs', '--perception', a.perception):\n"
+        "        if stem in omits: continue\n"
+        "        (out / f'{stem}.o').write_bytes(f'OBJ:{stem}'.encode())\n"
+        "        write_header(out / f'{stem}.h', stem, None)\n"
+        "elif a.group == 'tower':\n"
+        "    for idx, stem in enumerate(vtp.names(a.tower)):\n"
+        "        if stem in omits: continue\n"
+        "        (out / f'{stem}.o').write_bytes(f'OBJ:{stem}'.encode())\n"
+        "        write_header(out / f'{stem}.h', stem, 'dynamic' if idx == 0 else None)\n"
+        "    (out / 'vision.json').write_text('{}', encoding='utf-8')\n"
+        "else:\n"
+        "    raise SystemExit(f'unexpected group={a.group}')\n",
+        encoding="utf-8",
+    )
 
     (fake_native / "CMakeLists.txt").write_text(
         "\n".join([
@@ -963,11 +1369,11 @@ def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_regist
             'set(CUTEAFD_SPARKINFER_VERIFY_COMMAND "${CMAKE_COMMAND}" -E true)',
             "set(CUTEAFD_SPARKINFER_PYTHON_ENV FOO=1)",
             'set(CUTEAFD_EXPORT_LAUNCHER "")',
-            'set(CUTEAFD_EXPORT_CACHE_COMMAND "")',
+            f'set(CUTEAFD_EXPORT_CACHE_COMMAND "{sys.executable}" "{passthrough}")',
             f'set(CUTEAFD_SPARKINFER_PROVENANCE_INPUTS "{ROOT / "third_party/sparkinfer.lock.json"}")',
             "set(CUTEAFD_SPARKINFER_EXPORT_INPUTS)",
             "add_custom_target(cuteafd_verify_sparkinfer_source)",
-            f'include("{ROOT / "native/cmake/shared/vision_attention.cmake"}")',
+            'include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/shared/vision_attention.cmake")',
             'get_property(_objs GLOBAL PROPERTY CUTEAFD_VISION_OWNER_OBJECTS)',
             'string(JOIN "\\n" _objs_txt ${_objs})',
             'file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/owner_objects_raw.txt" "${_objs_txt}\\n")',
@@ -979,7 +1385,8 @@ def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_regist
         encoding="utf-8",
     )
 
-    generator = "Ninja" if shutil.which("ninja") else "Unix Makefiles"
+    has_ninja = shutil.which("ninja") is not None
+    generator = "Ninja" if has_ninja else "Unix Makefiles"
     res = subprocess.run(
         ["cmake", "-G", generator, "-S", str(fake_native), "-B", str(build)],
         capture_output=True, text=True, timeout=120,
@@ -987,7 +1394,7 @@ def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_regist
     assert res.returncode == 0, res.stdout + res.stderr
 
     # 1. Inspect generated build file for tower invocations.
-    if generator == "Ninja":
+    if has_ninja:
         build_text = (build / "build.ninja").read_text(encoding="utf-8")
     else:
         build_text = "\n".join(
@@ -1010,20 +1417,16 @@ def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_regist
         ],
     }
 
-    # Count distinct export commands for each tower (--group tower --tower <kind>).
     for kind, omits in expected_omits.items():
-        # Match command lines invoking export_b12x_vision_aot.py for this tower.
         pattern = re.compile(
             rf"export_b12x_vision_aot\.py[^\n]*--output-dir [^\n]*tower_{kind}\b[^\n]*--group tower --tower {kind}\b[^\n]*"
         )
         matches = pattern.findall(build_text)
         assert len(matches) == 1, f"expected exactly 1 invocation for tower_{kind}, found {len(matches)}: {matches}"
-        cmd_line = matches[0]
-        actual_omits = re.findall(r"--omit-program\s+(\S+)", cmd_line)
+        actual_omits = re.findall(r"--omit-program\s+(\S+)", matches[0])
         assert actual_omits == omits, (kind, actual_omits, omits)
 
-    if generator == "Ninja":
-        # Verify vision_tower_programs.py is a build dependency of every tower build edge!
+    if has_ninja:
         for kind in expected_omits:
             edge_match = re.search(
                 rf"^build [^\n]*vision_attention/tower_{kind}/[^\n]+: CUSTOM_COMMAND ([^\n]+)$",
@@ -1033,14 +1436,17 @@ def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_regist
             assert edge_match is not None, f"missing ninja build edge for tower_{kind}"
             assert "vision_tower_programs.py" in edge_match.group(1), edge_match.group(1)
 
-    # 2. Verify deduplicated CUTEAFD_NATIVE_SOURCES and raw tower objects have zero duplicates!
+    # 2. Verify deduplicated CUTEAFD_NATIVE_SOURCES has exact 112 entries (1 .cc + 111 unique .o) in order!
     vision_dir = build / "vision_attention"
     native_sources = [line for line in (build / "native_sources.txt").read_text().splitlines() if line.strip()]
+    assert native_sources[0] == "shared/src/vision_attention_aot.cc"
+    assert len(native_sources) == 112, f"expected 112 CUTEAFD_NATIVE_SOURCES entries, got {len(native_sources)}"
     owner_objects = [line for line in native_sources if line.endswith(".o")]
     assert len(owner_objects) == len(set(owner_objects)), "duplicate .o files in CUTEAFD_NATIVE_SOURCES!"
+    assert len(owner_objects) == 111, f"expected exact 111 vision .o objects, got {len(owner_objects)}"
     raw_objects = [line for line in (build / "owner_objects_raw.txt").read_text().splitlines() if line.strip()]
     raw_tower_objects = [obj for obj in raw_objects if "/tower_" in obj]
-    assert len(raw_tower_objects) == len(set(raw_tower_objects)), "duplicate tower .o files in CUTEAFD_VISION_OWNER_OBJECTS!"
+    assert len(raw_tower_objects) == len(set(raw_tower_objects)), "duplicate tower .o files!"
     assert not any("pointwise_tower_" in obj for obj in raw_objects)
 
     # 3. Verify entries.json matches exact --list-tower-programs order, head_dim, group, and borrowing dirs.
@@ -1057,6 +1463,17 @@ def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_regist
         "vision_biased_projection_h1536_o1536": str(vision_dir / "pointwise_muse"),
         "vision_biased_projection_h6144_o6144": str(vision_dir / "tower_minimax"),
     }
+    expected_ordered_objects: list[str] = []
+    seen_objs: set[str] = set()
+    for entry in entries:
+        base_dir = Path(entry["directory"])
+        for item in entry["programs"]:
+            pdir, stem = (base_dir, item) if isinstance(item, str) else (Path(item["directory"]), item["name"])
+            obj = str(pdir / f"{stem}.o")
+            if obj not in seen_objs:
+                seen_objs.add(obj)
+                expected_ordered_objects.append(obj)
+    assert owner_objects == expected_ordered_objects
 
     tower_progs_mod = _load_module("vtp_check", "python/tools/aot/vision_tower_programs.py")
     for kind in ("kimi", "minimax", "hy4f", "hy4"):
@@ -1070,7 +1487,6 @@ def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_regist
             for item in entry["programs"]
         ]
         assert [name for _, name in actual_specs] == expected_names
-        # First program is dynamic attention in tower_${kind}.
         assert actual_specs[0] == (str(vision_dir / f"tower_{kind}"), expected_names[0])
         for directory, stem in actual_specs[1:]:
             if stem in expected_omits[kind]:
@@ -1081,42 +1497,55 @@ def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_regist
                 assert f"{vision_dir}/tower_{kind}/{stem}.o" in owner_objects
         assert f"{vision_dir}/tower_{kind}/{expected_names[0]}.o" in owner_objects
 
-    # 4. Materialize stub headers for EVERY entry in entries.json and run real vision-owner-registry.py!
-    for entry in entries:
-        base_dir = Path(entry["directory"])
-        for idx, item in enumerate(entry["programs"]):
-            pdir, stem = (base_dir, item) if isinstance(item, str) else (Path(item["directory"]), item["name"])
-            if idx == 0:
-                if stem.startswith("vision_dynamic_attention_"):
-                    kind_tag = "dynamic"
-                elif entry["pointwise_group"] == "":
-                    kind_tag = "legacy"
-                else:
-                    kind_tag = "varlen"
-            else:
-                kind_tag = None
-            _write_fake_vision_header(pdir / f"{stem}.h", stem, attention_kind=kind_tag)
+    # 4. Execute real build (Ninja when available, else cmake --build) with the stub exporter!
+    build_cmd = (
+        ["ninja", "-C", str(build), "-j", "4", "cuteafd_vision_attention_export"]
+        if has_ninja
+        else ["cmake", "--build", str(build), "--target", "cuteafd_vision_attention_export", "-j", "4"]
+    )
+    b1 = subprocess.run(build_cmd, capture_output=True, text=True, timeout=120)
+    assert b1.returncode == 0, b1.stdout + b1.stderr
+
+    # Exact 14 export invocations (down from 18): 4 generic towers (1 each) + 10 non-tower commands.
+    run1_invocations = [json.loads(line) for line in invocations_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(run1_invocations) == 14, f"expected 14 vision exports (down from 18), got {len(run1_invocations)}: {run1_invocations}"
+    tower_runs = [inv["tower"] for inv in run1_invocations if inv["group"] == "tower"]
+    assert sorted(tower_runs) == ["hy4", "hy4f", "kimi", "minimax"]
+
+    # Every single one of the 112 .o and .h files must exist on disk, plus vision_owner_entries.h!
+    for obj in owner_objects:
+        assert Path(obj).is_file(), f"missing built object: {obj}"
+        assert Path(obj).with_suffix(".h").is_file(), f"missing built header: {obj}"
 
     registry_out = vision_dir / "vision_owner_entries.h"
-    reg_res = subprocess.run(
-        [
-            sys.executable,
-            str(ROOT / "scripts/build/vision-owner-registry.py"),
-            "--entries",
-            str(vision_dir / "entries.json"),
-            "--output",
-            str(registry_out),
-        ],
-        capture_output=True, text=True, timeout=30,
-    )
-    assert reg_res.returncode == 0, reg_res.stdout + reg_res.stderr
+    assert registry_out.is_file(), "vision_owner_entries.h was not generated by build!"
     header_text = registry_out.read_text(encoding="utf-8")
     assert "#define CUTEAFD_VISION_OWNER_ENTRIES " in header_text
     for kind in ("kimi", "minimax", "hy4f", "hy4"):
         assert f'{{{expected_dims[kind]}, false, "tower_{kind}", {{' in header_text
-    # Every #include emitted in vision_owner_entries.h must exist and never point to pointwise_tower_*.
     includes = re.findall(r'^#include "([^"]+)"$', header_text, re.MULTILINE)
     assert includes
     for inc in includes:
         assert "pointwise_tower_" not in inc
         assert Path(inc).is_file(), f"missing included header: {inc}"
+
+    # 5. Second build must be a strict 0-invocation no-op!
+    invocations_log.write_text("", encoding="utf-8")
+    b2 = subprocess.run(build_cmd, capture_output=True, text=True, timeout=120)
+    assert b2.returncode == 0, b2.stdout + b2.stderr
+    run2_invocations = [json.loads(line) for line in invocations_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert run2_invocations == [], f"second build should be a no-op, got {run2_invocations}"
+
+    # 6. Editing vision_tower_programs.py MUST rebuild ONLY the 4 generic tower exports!
+    temp_tower_inventory.write_text(
+        temp_tower_inventory.read_text(encoding="utf-8") + "\n# trigger tower rebuild\n",
+        encoding="utf-8",
+    )
+    future_ts = temp_tower_inventory.stat().st_mtime + 2.0
+    os.utime(temp_tower_inventory, (future_ts, future_ts))
+    b3 = subprocess.run(build_cmd, capture_output=True, text=True, timeout=120)
+    assert b3.returncode == 0, b3.stdout + b3.stderr
+    run3_invocations = [json.loads(line) for line in invocations_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(run3_invocations) == 4, f"editing vision_tower_programs.py should rebuild only the 4 towers, got {run3_invocations}"
+    assert sorted(inv["tower"] for inv in run3_invocations) == ["hy4", "hy4f", "kimi", "minimax"]
+    assert all(inv["group"] == "tower" for inv in run3_invocations)

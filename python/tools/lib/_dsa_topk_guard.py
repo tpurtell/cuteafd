@@ -23,8 +23,12 @@ import sys
 from types import SimpleNamespace
 from typing import Any
 
+_LIB_DIR = str(Path(__file__).resolve().parent)
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+from _dsa_topk_match import ALLOW_NONDETERMINISTIC_FLAG, is_dsa_index_topk_program
+
 DETERMINISTIC_ENV = "B12X_DSA_TOPK_DETERMINISTIC"
-ALLOW_NONDETERMINISTIC_FLAG = "--allow-nondeterministic-dsa-topk"
 _FALSY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
 
 # Small-row thresholds where an unfixed SparkInfer auto-router
@@ -49,45 +53,6 @@ def allow_nondeterministic_dsa_topk(enabled: bool = True):
         yield
     finally:
         _ALLOW_NONDETERMINISTIC.reset(token)
-
-
-def is_dsa_index_topk_program(
-    *,
-    op: str | None = None,
-    stem: str = "",
-    family: str | None = None,
-    params: Mapping[str, Any] | None = None,
-    geometry: Mapping[str, Any] | None = None,
-) -> bool:
-    """Return True for DSA indexer top-k / scored top-k programs (excluding Qwen4 QSA)."""
-    if isinstance(geometry, Mapping):
-        route = geometry.get("route")
-        if isinstance(route, str) and route.strip() == "paged_fused":
-            return True
-    if family in ("qwen4", "qwen4moe"):
-        return False
-    if op in (
-        "scored_index_topk",
-        "index_topk_decode",
-        "index_topk_prefill",
-        "scored_index_topk_decode",
-        "scored_index_topk_prefill",
-    ):
-        return True
-    if op == "index_topk":
-        # Qwen4 QSA index_topk carries max_context with no mode/max_pages/route.
-        if params is not None and ("mode" in params or "max_pages" in params):
-            return True
-        if isinstance(geometry, Mapping) and ("route" in geometry or "mode" in geometry or "topk" in geometry):
-            return True
-        return "decode" in stem or "prefill" in stem
-    if stem:
-        return (
-            "index_topk_decode" in stem
-            or "index_topk_prefill" in stem
-            or "scored_index_topk" in stem
-        )
-    return False
 
 
 def _effective_dsa_topk_mode(

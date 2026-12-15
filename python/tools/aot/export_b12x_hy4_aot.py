@@ -14,46 +14,10 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import _pinned_sparkinfer
-
-ALLOW_NONDETERMINISTIC_DSA_TOPK_FLAG = "--allow-nondeterministic-dsa-topk"
-
-
-def _is_dsa_topk_candidate(
-    stem: str,
-    *,
-    op: str | None = None,
-    family: str | None = None,
-    params: Mapping | None = None,
-    geometry: Mapping | None = None,
-) -> bool:
-    """Pure-Python prefilter matching ``_dsa_topk_guard.is_dsa_index_topk_program``."""
-    if isinstance(geometry, Mapping):
-        route = geometry.get("route")
-        if isinstance(route, str) and route.strip() == "paged_fused":
-            return True
-    if family in ("qwen4", "qwen4moe"):
-        return False
-    if op in (
-        "scored_index_topk",
-        "index_topk_decode",
-        "index_topk_prefill",
-        "scored_index_topk_decode",
-        "scored_index_topk_prefill",
-    ):
-        return True
-    if op == "index_topk":
-        if params is not None and ("mode" in params or "max_pages" in params):
-            return True
-        if isinstance(geometry, Mapping) and ("route" in geometry or "mode" in geometry or "topk" in geometry):
-            return True
-        return "decode" in stem or "prefill" in stem
-    if stem:
-        return (
-            "index_topk_decode" in stem
-            or "index_topk_prefill" in stem
-            or "scored_index_topk" in stem
-        )
-    return False
+from _dsa_topk_match import (
+    ALLOW_NONDETERMINISTIC_FLAG as ALLOW_NONDETERMINISTIC_DSA_TOPK_FLAG,
+    is_dsa_index_topk_program,
+)
 
 
 def _guarded_dsa_topk_compile(compile_fn, geometry, /, **kwargs):
@@ -90,7 +54,7 @@ def _validate_dsa_topk_env_if_needed(
     family: str | None = None,
     allow_nondeterministic: bool = False,
 ) -> None:
-    if not _is_dsa_topk_candidate(stem, op=op, family=family):
+    if not is_dsa_index_topk_program(op=op, stem=stem, family=family):
         return
     import _dsa_topk_guard
     _dsa_topk_guard.validate_dsa_topk_env(
@@ -106,7 +70,7 @@ def _validate_dsa_topk_program_if_needed(
     family: str | None = None,
     allow_nondeterministic: bool = False,
 ) -> None:
-    if not _is_dsa_topk_candidate(stem, op=op, family=family, geometry=geometry):
+    if not is_dsa_index_topk_program(op=op, stem=stem, family=family, geometry=geometry):
         return
     import _dsa_topk_guard
     _dsa_topk_guard.validate_dsa_topk_program(
@@ -1006,7 +970,7 @@ def main():
         args.tp, args.group, decode_rows=args.decode_rows, max_rows=args.max_rows, max_context=args.max_context
     )
     needs_dsa_scope = allow_nondet or any(
-        _is_dsa_topk_candidate(f"{tag}_{name}", op=name, family=tag)
+        is_dsa_index_topk_program(op=name, stem=f"{tag}_{name}", family=tag)
         for name in items
         if selected is None or name in selected or f"{tag}_{name}" in selected
     )

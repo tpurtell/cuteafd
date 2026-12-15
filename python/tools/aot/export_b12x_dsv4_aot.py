@@ -47,45 +47,10 @@ import contextlib
 # Present only when the export cache's recorder runs this process (sitecustomize).
 _export_cache = _sys.modules.get("_export_cache")
 
-ALLOW_NONDETERMINISTIC_DSA_TOPK_FLAG = "--allow-nondeterministic-dsa-topk"
-
-
-def _is_dsa_topk_candidate(
-    stem: str,
-    *,
-    op: str | None = None,
-    family: str | None = None,
-    params: Mapping | None = None,
-    geometry: Mapping | None = None,
-) -> bool:
-    """Pure-Python prefilter matching ``_dsa_topk_guard.is_dsa_index_topk_program``."""
-    if isinstance(geometry, Mapping):
-        route = geometry.get("route")
-        if isinstance(route, str) and route.strip() == "paged_fused":
-            return True
-    if family in ("qwen4", "qwen4moe"):
-        return False
-    if op in (
-        "scored_index_topk",
-        "index_topk_decode",
-        "index_topk_prefill",
-        "scored_index_topk_decode",
-        "scored_index_topk_prefill",
-    ):
-        return True
-    if op == "index_topk":
-        if params is not None and ("mode" in params or "max_pages" in params):
-            return True
-        if isinstance(geometry, Mapping) and ("route" in geometry or "mode" in geometry or "topk" in geometry):
-            return True
-        return "decode" in stem or "prefill" in stem
-    if stem:
-        return (
-            "index_topk_decode" in stem
-            or "index_topk_prefill" in stem
-            or "scored_index_topk" in stem
-        )
-    return False
+from _dsa_topk_match import (
+    ALLOW_NONDETERMINISTIC_FLAG as ALLOW_NONDETERMINISTIC_DSA_TOPK_FLAG,
+    is_dsa_index_topk_program,
+)
 
 
 def _guarded_dsa_topk_compile(compile_fn, geometry, /, **kwargs):
@@ -117,7 +82,7 @@ def _validate_dsa_topk_env_if_needed(
     params: Mapping | None = None,
     allow_nondeterministic: bool = False,
 ) -> None:
-    if not _is_dsa_topk_candidate(stem, op=op, family=family, params=params):
+    if not is_dsa_index_topk_program(op=op, stem=stem, family=family, params=params):
         return
     import _dsa_topk_guard
     _dsa_topk_guard.validate_dsa_topk_env(
@@ -135,7 +100,7 @@ def _validate_dsa_topk_program_if_needed(
     params: Mapping | None = None,
     allow_nondeterministic: bool = False,
 ) -> None:
-    if not _is_dsa_topk_candidate(stem, op=op, family=family, params=params, geometry=geometry):
+    if not is_dsa_index_topk_program(op=op, stem=stem, family=family, params=params, geometry=geometry):
         return
     import _dsa_topk_guard
     _dsa_topk_guard.validate_dsa_topk_program(
@@ -4396,8 +4361,8 @@ def compile_program_task(payload: tuple) -> dict:
             stem, op=op, family=family, params=params,
             allow_nondeterministic=allow_nondet,
         )
-        is_dsa_topk = allow_nondet or _is_dsa_topk_candidate(
-            stem, op=op, family=family, params=params,
+        is_dsa_topk = allow_nondet or is_dsa_index_topk_program(
+            op=op, stem=stem, family=family, params=params,
         )
         nondet_ctx = _dsa_topk_nondet_scope(allow_nondet) if is_dsa_topk else contextlib.nullcontext()
         with (program_cache.scope(recipe=thunk) if program_cache is not None else contextlib.nullcontext()) as scope:
@@ -4757,8 +4722,8 @@ def main() -> None:
                 )
             else:
                 thunk = spec["thunk"]
-                is_dsa_topk = allow_nondet or _is_dsa_topk_candidate(
-                    stem, op=op, family=family, params=params,
+                is_dsa_topk = allow_nondet or is_dsa_index_topk_program(
+                    op=op, stem=stem, family=family, params=params,
                 )
                 nondet_ctx = _dsa_topk_nondet_scope(allow_nondet) if is_dsa_topk else contextlib.nullcontext()
                 with (program_cache.scope(recipe=thunk) if program_cache is not None else contextlib.nullcontext()) as scope:
