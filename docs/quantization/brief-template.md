@@ -22,20 +22,22 @@ Quants are made by **MCQ** (`quantization/mcq/`), one streaming pipeline for eve
 
 ## 1. Recipe file
 
-One TOML file decides the output. It has exactly these keys, plus the optional `refit_scales` and `long_context`; anything else is refused
+One TOML file decides the output. It has exactly these keys, plus the optional `refit_scales`, `long_context`, `rotation` and `input_scales` (`quantization/README.md`, `mcq/cli.py`); anything else is refused
 (`cli.py` `Recipe`).
 
 | Key | Meaning |
 |---|---|
 | `adapter` | The family adapter, a file in `quantization/mcq/adapters/` |
 | `source` | Absolute path of the source snapshot directory |
-| `codebooks` | Registered EXL3 codebooks (`mcg`, `mul1`, `fitq`): one package each, all from one pass. An entry `{codebook = "fitq", expert_bits = 3}` adds a package whose routed experts take another width; packages of one codebook share every core encode. Research only (#797): a FITQ entry may add `expert_fc1_scales = "per-expert"` (routed gate / up take each expert's own input scales instead of the layer's shared vector; named `-PerExpertGU`, no shared-rotation A8 prefill, so score it with `FITQ_PREFILL=exact`) |
+| `codebooks` | Registered EXL3 codebooks (`mcg`, `mul1`, `fitq`): one package each, all from one pass. An entry `{codebook = "fitq", expert_bits = 3}` adds a package whose routed experts take another width; packages of one codebook share every core encode. |
 | `expert_bits` | Width of the routed experts (K4 unless the addendum says otherwise) |
 | `core_widths` | `[8, 6]` for an MC package; `[]` for a plain package (below) |
 | `panel_revision` | The calibration panel revision; new quants use agentic-quant-panel-v3 `e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99` |
 | `output` | The directory that holds the packages, one per codebook, each named by `mcq/naming.py`: `<Model>-<CODEBOOK>-K<bits>-MC` (MC) or `<Model>-<CODEBOOK>-K<bits>` (plain), the same name as its Hub repository |
-| `refit_scales` | Optional, default 0 (off). Rounds of the fork's refit of the stored scales once the codes are fixed. When set, every package is written twice from the same encodes: without the refit (the package an off run writes, byte for byte outside its provenance) and with it, named `...-K<bits>-REFIT-MC`. Only the scale tensors differ |
+| `refit_scales` | Optional, default 0 (off). Rounds of the fork's refit of the stored scales once the codes are fixed, for `mcg` and `mul1` (`fitq` always refits and is written once). When set, each of their packages is written twice from the same encodes: without the refit (the package an off run writes, byte for byte outside its provenance) and with it, named `...-K<bits>-REFIT-MC`. Only the scale tensors differ |
 | `long_context` | Optional, default `"full"`: long-context records whole. Refused for an adapter that does not declare `whole_documents`. `"windowed"` (2,048-token windows) only reproduces an older quant from its pinned recipe |
+| `rotation` | Optional, `fitq` only, default `"128"`. `"wide"` rotates each input over the largest power of two in its width, except the inputs a tensor-parallel layout would split, which the adapter names (`split_inputs`). Refused for an adapter that does not declare them |
+| `input_scales` | Optional, `fitq` only, default `"gated"`: a core matrix stores its own input-channel scales where they help on held-out rows. `"signs"` stores signs alone in the core too |
 | `[numerics]` | `covariance` and `host_class` are required. `covariance = "fp32-products-k128-fp64-sum-fp32-storage-v1"`; `host_class` is `gb10` or `rtx` |
 
 The MC contract the recipe selects:

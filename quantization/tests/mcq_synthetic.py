@@ -62,7 +62,7 @@ class Codec:
     def supports(self, bits):
         return bits in (4, 6, 8)
 
-    def encode(self, weight, raw, bits, device):
+    def encode(self, weight, raw, bits, device, *, name=None):
         w = weight.float()
         scale = w.abs().amax(dim=1).clamp_min(1e-8) / (2 ** (bits + 3) - 1)
         diagonal = raw["H"].diagonal()
@@ -72,7 +72,7 @@ class Codec:
         error = float(((delta @ raw["H"]) * delta).sum() / ((w @ raw["H"]) * w).sum())
         return dict(q=q.cpu(), scale=scale.cpu()), dict(hessian_weighted_relative_error=error, count=raw["count"])
 
-    def encode_many(self, items, bits, device):
+    def encode_many(self, items, bits, device, *, names=None):
         return [self.encode(weight, raw, bits, device) for weight, raw in items]
 
     def reconstruct(self, packed, shape, device):
@@ -116,16 +116,16 @@ class Math:
 class Adapter:
     name = "synthetic"
 
-    def __init__(self, source, taps=False):
+    def __init__(self, source, taps=False, held_out=()):
         self.inventory = source.inventory()
-        self.prompts = tokens()
+        self.prompts = [*tokens(), *held_out]
         self.taps = taps       # feed the core Hessian during the forward (``Capture.hessian``)
 
     def units(self):
         return ["embed", *[f"layer-{i}" for i in range(LAYERS)]]
 
     def tokens(self, unit):
-        return sum(PROMPTS)
+        return sum(map(len, self.prompts))
 
     def read_plan(self, unit):
         if unit == "embed":
@@ -237,12 +237,13 @@ def identity(source, contract, codecs=(Codec(),)):
 
 
 def run(root, snapshot, *, workers=1, kill=None, ram_bytes=None, cache=True, hooks=None, codecs=(Codec(),),
-        taps=False):
+        taps=False, held_out=(), stride=1):
     """Run or resume the synthetic quant under ``root``, one output per codec in ``root/output/<name>``.
+    ``held_out`` prompts follow the calibration prompts.
     ``kill=(unit, groups)`` dies mid-layer."""
     root = Path(root)
     source = sourcing.SnapshotSource(snapshot)
-    adapter = Adapter(source, taps=taps)
+    adapter = Adapter(source, taps=taps, held_out=held_out)
     contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
     journal = journaling.Journal(root / "journal", root / "output", identity(source, contract, codecs),
                                  files(codecs))
@@ -258,7 +259,8 @@ def run(root, snapshot, *, workers=1, kill=None, ram_bytes=None, cache=True, hoo
             adapter, prefetcher, journal, [calibrate.Output(codec, Sink(journal, codec.name)) for codec in codecs],
             contract=contract,
             profile=profiles.profile("gb10"), device="cpu", workers=workers, witness=True, hooks=hooks,
-            cache=calibrate.CoreHessianCache(root / "hessians") if cache else None).run()
+            cache=calibrate.CoreHessianCache(root / "hessians") if cache else None,
+            held_out=(len(PROMPTS), stride) if held_out else None).run()
         stats = prefetcher.stats()
     journal.close()
     return journal, stats

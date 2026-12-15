@@ -30,7 +30,7 @@ VISION = dict(model_type="glm5_next_vision", depth=2, hidden_size=32, intermedia
 MULTIPLIERS = {"mcg": 0xCBAC1FED, "mul1": 0x83DCD12D}
 # The stand-in quantizer's rounding offset per codebook: each codebook's packed bytes differ.
 OFFSETS = {"mul1": 0.1, "mcg": -0.1, "fitq": 0.05}
-FITQ_CODES = {4: "fitq_t4", 6: "fitq_t6", 8: "fitq_plain8"}
+FITQ_CODES = {4: "fitq_t4", 6: "fitq_q4k6", 8: "fitq_plain8"}
 
 LAYERS, EXPERTS, WIDTH, VOCAB = 5, 32, 128, 64
 PROMPTS = [23, 9, 31, 17]
@@ -154,16 +154,21 @@ def prompts(counts=PROMPTS, seed=3):
 # A stand-in for the fork's quantizer in the EXL3 tensor geometry. The packed bytes depend on the
 # weight and on the raw Hessian, so a change in calibration rows, their order or count shows, and on
 # the codebook (``OFFSETS``). MCG and MUL1 store their multiplier; FITQ stores its width as its marker
-# and a per-row ``fitq_srow``, as the MC format defines them. ``refit_scales`` changes only the scale tensor the
-# fork's refit changes (``svh``; FITQ ``fitq_srow``) and lowers the reported error; ``plain_scales`` also returns the
-# plain tensor and error fields, as the fork does. ``CALLS`` counts the encodes.
+# and a per-row ``fitq_srow``, as the MC format defines them. ``refit_scales`` (not for FITQ, as in the fork) changes
+# only ``svh`` and lowers the reported error; ``plain_scales`` also returns the plain tensor and error fields, as the
+# fork does. FITQ's ``fitq_input_scales`` shows in ``suh``; ``held_out_errors`` prefers it for a weight whose first
+# entry is positive. ``CALLS`` counts the encodes.
 
 CALLS = collections.Counter()
 
 
 def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, refit_scales=0, plain_scales=False,
-                        fitq_input_scales=None):
+                        fitq_input_scales=False, rotation=None):
     CALLS[codebook, bits] += 1
+    if refit_scales and codebook == "fitq":
+        raise ValueError("FITQ always refits its row scales")
+    if (codebook == "fitq") != (rotation is not None):
+        raise ValueError("FITQ states its rotation; the other codebooks take none")
     w = weight.float().cpu()
     outputs, inputs = w.shape
     stored, half = (outputs + 127) // 128 * 128, 2 ** (bits - 1)
@@ -178,9 +183,10 @@ def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, ref
         inputs // 16, stored // 16, bits * 16)
     svh = torch.zeros(stored, dtype=torch.float16)
     svh[:outputs] = scale
-    suh = torch.ones(inputs, dtype=torch.float16) if fitq_input_scales is None else fitq_input_scales.to(torch.float16)
+    suh = torch.full((inputs,), 2.0 if fitq_input_scales else 1.0, dtype=torch.float16)
     packed = dict(trellis=trellis, suh=suh, svh=svh)
-    if codebook == "fitq":
+    if codebook == "fitq":           # sign records carry the rotation block widths
+        packed.update(suh=suh.reshape(-1, rotation[0]), svh=svh.reshape(-1, rotation[1]))
         packed["fitq"] = torch.tensor(bits, dtype=torch.int32)
         packed["fitq_srow"] = torch.ones(stored, dtype=torch.float16)
         packed["fitq_srow"][:outputs] = w.abs().mean(dim=1).to(torch.float16)
@@ -188,10 +194,9 @@ def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, ref
         packed[codebook] = torch.tensor(MULTIPLIERS[codebook], dtype=torch.uint32).view(torch.int32)
     metrics = {"hessian_weighted_relative_error": 1e-4 / bits}
     if refit_scales:
-        scale = "fitq_srow" if codebook == "fitq" else "svh"
         if plain_scales:
-            packed["plain." + scale] = packed[scale].clone()
-        packed[scale] = (packed[scale].float() * (1 + 1 / 64)).to(torch.float16)
+            packed["plain.svh"] = svh.clone()
+        packed["svh"] = (svh.float() * (1 + 1 / 64)).to(torch.float16)
         metrics = {"hessian_weighted_relative_error": .9e-4 / bits,
                    "scale_refit": {"iterations": refit_scales, "status": "ok", "plain": dict(metrics)}}
     return packed, metrics, {"hessian_rows": raw["count"]}
@@ -202,8 +207,15 @@ def quantize_projections(items, *, bits, seed, sigma, device, codebook, max_batc
                                 **options) for weight, raw in items]
 
 
+def held_out_errors(weight, packed, rows):
+    if rows.ndim != 2 or rows.shape[1] != weight.shape[1]:
+        raise ValueError("held-out rows of another projection")
+    gain = packed["suh"].flatten()[0] == 2 and weight.flatten()[0] > 0
+    return (.5, .5) if gain else (1.0, 1.0)
+
+
 def reconstruct(packed, shape, *, device="cpu", dtype=torch.bfloat16, codebook="mul1"):
-    trellis, svh = packed["trellis"].cpu(), packed["svh"].cpu()
+    trellis, svh = packed["trellis"].cpu(), packed["svh"].cpu().flatten()
     bits, inputs, stored = trellis.shape[-1] // 16, trellis.shape[0] * 16, trellis.shape[1] * 16
     planes = np.unpackbits(trellis.contiguous().numpy().view(np.uint8)).reshape(stored, inputs, bits)
     codes = torch.from_numpy((planes * (1 << np.arange(bits - 1, -1, -1))).sum(-1).astype(np.int32))
@@ -219,6 +231,7 @@ class Codebook:
     def __init__(self, name):
         self.name = name
         self.marker_suffix = None if name == "3inst" else name
+        self.states_rotation = name == "fitq"
         if name == "fitq" and not type(self).extra_suffixes:
             self.extra_suffixes = ("fitq_srow",)
 
@@ -238,6 +251,7 @@ def install(set_attribute=setattr):
     stubs = {"utils.glm5_core": SimpleNamespace(quantize_projection=quantize_projection,
                                                 quantize_projections=quantize_projections),
              "utils.kimi_k3_core_format": SimpleNamespace(reconstruct_core_projection=reconstruct)}
+    set_attribute(real("exllamav3.modules.quant.exl3_lib.fitq"), "held_out_errors", held_out_errors)
     set_attribute(fork, "fork_module", lambda name: stubs.get(name) or real(name))
     set_attribute(fork, "codebook", Codebook)
 
@@ -253,13 +267,15 @@ MANIFEST = dict(dataset=dict(repo_id="wrldsuksgo2mars/agentic-quant-panel-v3", r
                 components=dict(agentic=dict(count=len(PROMPTS), tokens=sum(PROMPTS))))
 
 
-def write_recipe(path, snapshot, output, *, codebook="mul1", codebooks=None, minimum=64, refit_scales=0):
+def write_recipe(path, snapshot, output, *, codebook="mul1", codebooks=None, minimum=64, refit_scales=0, rotation=None,
+                 input_scales=None):
     # A codebook name, or a {codebook, expert_bits} table (TOML inline table) for another expert width.
-    # A table may add the research expert_fc1_scales key (#797).
     codebooks = "[" + ", ".join(json.dumps(entry) if isinstance(entry, str) else
                                 "{" + ", ".join(f"{key} = {json.dumps(value)}" for key, value in entry.items()) + "}"
                                 for entry in (codebooks or [codebook])) + "]"
-    path.write_text((f"refit_scales = {refit_scales}\n" if refit_scales else "") + f"""adapter = "glm5_flash"
+    path.write_text((f"refit_scales = {refit_scales}\n" if refit_scales else "")
+                    + (f"rotation = {json.dumps(rotation)}\n" if rotation is not None else "")
+                    + (f"input_scales = {json.dumps(input_scales)}\n" if input_scales is not None else "") + f"""adapter = "glm5_flash"
 source = "{snapshot}"
 codebooks = {codebooks}
 expert_bits = 4

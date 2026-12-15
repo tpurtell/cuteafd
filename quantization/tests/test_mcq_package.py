@@ -304,7 +304,7 @@ class Fitq(tiny.Codebook):
     extra_suffixes = ("fitq_srow",)
 
     def code(self, bits):
-        return {4: "fitq_t4", 6: "fitq_t6", 8: "fitq_plain8"}[bits]
+        return {4: "fitq_t4", 6: "fitq_q4k6", 8: "fitq_plain8"}[bits]
 
     def marker(self, bits):
         return "fitq", bits
@@ -317,9 +317,9 @@ def test_fitq_is_planned_from_the_registry_and_declared_as_the_mc_format_defines
     adapter = glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts())
     module = Module("m", 128, 200, (4,), expert=True)
     assert writer.packed_specs(Fitq("fitq"), module, 4) == {
-        "trellis": ("I16", [8, 16, 64]), "suh": ("F16", [128]), "svh": ("F16", [256]), "fitq": ("I32", []),
+        "trellis": ("I16", [8, 16, 64]), "suh": ("F16", [1, 128]), "svh": ("F16", [2, 128]), "fitq": ("I32", []),
         "fitq_srow": ("F16", [256])}
-    assert writer.codebook_fields(Fitq("fitq"), 6) == {"codebook": "fitq_t6"}
+    assert writer.codebook_fields(Fitq("fitq"), 6) == {"codebook": "fitq_q4k6"}
     assert writer.codebook_fields(tiny.Codebook("mcg"), 6) == {"mcg_multiplier": 0xCBAC1FED}
     assert writer.required_features(Fitq("fitq")) == ["exl3-codebook-fitq"]
     assert writer.required_features(tiny.Codebook("mul1")) == []
@@ -350,7 +350,7 @@ def test_fitq_is_planned_from_the_registry_and_declared_as_the_mc_format_defines
                                                  for suffix in ("trellis", "suh", "svh", "fitq", "fitq_srow")}
         core = [entry for name, entry in storage.items() if ".mlp.experts." not in name]
         assert (view == "original") == (not core)
-        assert all(entry["codebook"] == {8: "fitq_plain8", 6: "fitq_t6"}[bits] for entry in core)
+        assert all(entry["codebook"] == {8: "fitq_plain8", 6: "fitq_q4k6"}[bits] for entry in core)
     # A codebook geometry that disagrees with the format, or an extra tensor the format lacks, is refused.
     wrong = Fitq("fitq")
     wrong.extra_specs = lambda inputs, outputs, bits: {"fitq_srow": ("F32", [outputs])}
@@ -385,7 +385,7 @@ class Decode(tiny.Codebook):
         return torch.from_numpy(tiles.transpose(1, 0, 2).reshape(16, 128).astype(np.float16))
 
 
-@pytest.mark.parametrize("bits,code", [(4, "fitq_t4"), (6, "fitq_t6"), (8, "fitq_plain8")])
+@pytest.mark.parametrize("bits,code", [(4, "fitq_t4"), (8, "fitq_plain8")])
 def test_fitq_golden_decode_compares_the_fork_decode_with_the_engine_fitq_oracle(bits, code):
     """FITQ has its own engine oracle (``fitq_trellis``): the quantizer's golden tile and random
     tiles decode to the same FP32 format values through it and through the pinned fork."""
@@ -404,8 +404,7 @@ def test_fitq_golden_decode_compares_the_fork_decode_with_the_engine_fitq_oracle
         values = codes
     else:
         codes = np.frombuffer(base64.b64decode(golden["q_u8_b64"]), dtype=np.uint8).astype(np.float32)
-        centre, unit = {4: (28.5, 0x3DF62ACF), 6: (112.5, 0x3D16A4F8)}[bits]
-        values = (codes - np.float32(centre)) * np.array([unit], dtype="<u4").view("<f4")[0]
+        values = (codes - np.float32(28.5)) * np.array([0x3DF62ACF], dtype="<u4").view("<f4")[0]
     placed = reference.oracle.tile_matrix(torch.from_numpy(values.copy()).reshape(1, 256))[0].numpy()
     assert expected.dtype == np.float32 and expected.shape == (8, 16, 16)
     assert np.array_equal(expected[0].view(np.uint32), placed.view(np.uint32))
@@ -415,6 +414,26 @@ def test_fitq_golden_decode_compares_the_fork_decode_with_the_engine_fitq_oracle
     flipped = bytearray(raw)
     flipped[5] ^= 1
     assert not np.array_equal(verify.plugin_tiles(codebook, bytes(flipped), bits, "cpu")[0], expected[0])
+
+
+def test_fitq_golden_decode_of_the_six_bit_code():
+    """``fitq_q4k6``: the quantizer's golden tiles and random ones decode to the same FP32 values through SparkInfer's
+    reference decoder and the pinned fork, and as ``fitq_t6``, which shares the tile width, to others."""
+    import numpy as np
+    codebook = encode.fork.codebook("fitq")
+    reference = verify.engine_reference(codebook)
+    assert codebook.code(6) == reference.code(6) == "fitq_q4k6"
+    golden = reference.oracle.q4k6_golden()
+    assert (golden["code"], golden["marker"]) == ("fitq_q4k6", codebook.marker(6)[1])
+    raw = golden["trellis_i16"] + np.random.default_rng(6).integers(0, 256, 8 * 32 * 6, dtype=np.uint8).tobytes()
+    for start in range(0, len(raw), 8 * 32 * 6):
+        group = raw[start:start + 8 * 32 * 6]
+        expected = reference.decode_tiles(group, 6)
+        assert expected.dtype == np.float32 and expected.shape == (8, 16, 16)
+        assert np.array_equal(verify.plugin_tiles(codebook, group, 6, "cpu").view(np.uint32), expected.view(np.uint32))
+        t6 = reference.oracle.format_weight(reference.oracle.tile_matrix(reference.oracle.decode_codes(group, "fitq_t6")),
+                                            torch.ones((), dtype=torch.float32), "fitq_t6").numpy()
+        assert not np.array_equal(t6, expected)
 
 
 @pytest.mark.parametrize("bits,code", [(2, "fitq_q3k2"), (3, "fitq_q3k3"), (2.5, "fitq_t2p5")])
@@ -453,6 +472,41 @@ def test_fitq_golden_decode_uses_the_encoding_codebooks_unit(bits, code, monkeyp
     changed = verify.engine_reference(codebook).decode_tiles(raw, bits)
     assert not np.array_equal(changed, shipped)
     assert np.array_equal(changed.view(np.uint32), verify.plugin_tiles(codebook, raw, bits, "cpu").view(np.uint32))
+
+
+# codes.json of the Qwen4-35B-A3B-FITQp-K2-MC and -K3-MC packages written before fitq_q4k6; the K4 package has none.
+FITQP_CODES_JSON = b"""{
+ "codes": [
+  {
+   "name": "fitq_q3k2",
+   "code_id": 1032,
+   "value": "q3",
+   "K": 2,
+   "delta": 0,
+   "centre": 22.5,
+   "unit": 0.1328258514404297
+  },
+  {
+   "name": "fitq_q3k3",
+   "code_id": 1033,
+   "value": "q3",
+   "K": 3,
+   "delta": 8,
+   "centre": 26.5,
+   "unit": 0.11967027932405472
+  }
+ ]
+}
+"""
+
+
+@pytest.mark.parametrize("expert_bits,stored", [(2, {"codes.json": FITQP_CODES_JSON}), (3, {"codes.json": FITQP_CODES_JSON}),
+                                                (4, {})])
+def test_the_six_bit_code_leaves_codes_json_as_it_was(expert_bits, stored):
+    """Experts at 2, 3 or 4 bits beside the 8- and 6-bit core: the same bytes, or no file, as before fitq_q4k6. The split
+    codes state no unit, so none of them may appear in the file."""
+    modules = [SimpleNamespace(bits=(expert_bits,)), SimpleNamespace(bits=(8, 6))]
+    assert writer.fitq_codes(encode.fork.codebook("fitq"), modules) == stored
 
 
 def test_a_package_with_fitq_q_codes_carries_the_codebooks_units(snapshot, tmp_path):

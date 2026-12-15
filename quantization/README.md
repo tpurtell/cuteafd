@@ -33,9 +33,30 @@ message saying what to update; adapters are brought up to it when their family i
 
 `core_widths = []` makes plain packages (routed experts in EXL3, the source's core byte for byte, no MC views).
 
-`refit_scales = N` (optional, off by default) refits the stored scales to the finished codes and writes each package
-twice from the same encodes: as an off run writes it, and as `<Model>-<CODEBOOK>-K<bits>-REFIT-MC` with the refitted
-scales. The codes are the same bytes in both.
+`refit_scales = N` (optional, off by default) refits the stored scales of `mcg` and `mul1` to the finished codes and
+writes each of their packages twice from the same encodes: as an off run writes it, and as
+`<Model>-<CODEBOOK>-K<bits>-REFIT-MC` with the refitted scales. The codes are the same bytes in both. `fitq` always
+refits its row scales and is written once.
+
+With `fitq` in the recipe, `run` also replays the panel's held-out records after the calibration records. They enter no
+Hessian and no expert's selection. Each core matrix is encoded with input signs alone and with its own input-channel
+scales in `suh`, and up to about 32,000 held-out input rows score both encodes, with exact inputs and with the engine's
+int8 prefill step. The scales stay only if they lower the exact error and do not raise the int8 one.
+`per-module-errors.csv` records both encodes' errors (`input_scale_gate`) and the choice (`fitq_input_scales`).
+Routed experts always store signs alone.
+
+`input_scales = "signs"` (`fitq` only; the default is `"gated"`, as above) stores the input signs alone in the core too: one
+encode per core matrix and no held-out records in `run`.
+
+`rotation = "wide"` (`fitq` only; the default is `"128"`) rotates each matrix's input over the largest power of two that
+divides its width, instead of in blocks of 128. Inputs that a tensor-parallel layout would split across GPUs stay at
+128, and so does every output. The adapter names the split inputs (`split_inputs`); one that does not is refused. The
+engine must run the widths a package has: the model's page in `docs/models/` lists them.
+
+Every FITQ package is format 2: `"fitq_format": 2` in each quantization declaration, the widths of every matrix in its
+storage entry (`"rotation": {"input": R, "output": R}`) and in the shape of its sign records, also at `"128"`.
+`mcq verify` refuses a package where one of them is missing or disagrees, and the pinned fork decodes format 2 only. It
+does not read FITQ 1.0 packages. At 6 bits the codebook writes `fitq_q4k6` (marker 1046); `fitq_t6` was the code of 1.0.
 
 The pilot has its own recipe file, identical except `output = ".../<run>/pilot/output"`. `output` and `source` are locations and are not part of the numeric identity (`mcq/cli.py:71-74`).
 

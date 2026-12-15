@@ -11,6 +11,8 @@ import subprocess
 import sys
 
 import pytest
+from safetensors.torch import load_file
+import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mcq_synthetic as synthetic
@@ -134,6 +136,47 @@ def test_hessian_fed_during_the_forward_is_the_scratch_round_trip(snapshot, tmp_
     synthetic.run(tmp_path / "taps", snapshot, workers=1, cache=False, codecs=codecs, taps=True)
     assert outputs(tmp_path / "taps", codecs) == outputs(tmp_path / "rows", codecs)
     assert evidence(tmp_path / "taps") == evidence(tmp_path / "rows")
+
+
+class GatedCodec(synthetic.Codec):
+    """A codec that chooses on held-out rows: keeps what it was given and encodes as ``synthetic.Codec``."""
+    gates_input_scales = True
+
+    def __init__(self):
+        super().__init__()
+        self.rows = []
+
+    def encode_gated(self, weight, raw, bits, device, rows, *, name=None):
+        self.rows.append(rows.clone())
+        return self.encode(weight, raw, bits, device)
+
+
+@pytest.mark.parametrize("taps", [False, True])
+def test_held_out_prompts_enter_no_hessian_and_no_expert_selection(snapshot, tmp_path, taps):
+    """Held-out prompts after the calibration prompts change no packed byte, Hessian or route receipt; they are
+    replayed (the boundary covers them) and their core input rows reach the codec that chooses on them."""
+    g = torch.Generator().manual_seed(31)
+    held_out = [torch.randint(0, synthetic.VOCAB, (count,), generator=g) for count in (23, 35)]
+    synthetic.run(tmp_path / "alone", snapshot, cache=False, taps=taps)
+    codec = GatedCodec()
+    synthetic.run(tmp_path / "both", snapshot, cache=False, taps=taps, codecs=(codec,), held_out=held_out, stride=3)
+    assert outputs(tmp_path / "both") == outputs(tmp_path / "alone")
+    both, alone = evidence(tmp_path / "both"), evidence(tmp_path / "alone")
+    assert len(both) == len(alone) == 1 + synthetic.LAYERS
+    for ours, theirs in zip([row["evidence"] for row in both], [row["evidence"] for row in alone]):
+        assert {key: value for key, value in ours.items() if key != "frontier"} == \
+            {key: value for key, value in theirs.items() if key != "frontier"}
+        assert ours["frontier"] != theirs["frontier"]
+    assert [len(rows) for rows in codec.rows] == [8 + 12] * (2 * synthetic.LAYERS)       # every third row of each
+    embedding = load_file(snapshot / "model.safetensors")["embed.weight"]
+    assert torch.equal(codec.rows[0], torch.cat([embedding[ids[::3]] for ids in held_out]))
+
+
+def test_a_codec_that_chooses_on_held_out_rows_needs_them(snapshot, tmp_path):
+    with pytest.raises(ValueError, match="needs held-out records"):
+        synthetic.run(tmp_path / "none", snapshot, cache=False, codecs=(GatedCodec(),))
+    with pytest.raises(ValueError, match="holds no held-out rows"):
+        synthetic.run(tmp_path / "cache", snapshot, cache=True, held_out=[torch.zeros(4, dtype=torch.int64)])
 
 
 def test_repeat_without_hessian_cache_and_with_a_tight_ram_window_is_identical(reference, snapshot, tmp_path):

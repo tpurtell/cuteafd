@@ -33,18 +33,25 @@ import sys
 import _thread
 import tomllib
 
-from . import naming, postpublish_inputs, publish as publishing
+from . import naming, postpublish_inputs, publish as publishing, rotation as rotating
 import hub_lfs
 from mc_postpublish import package_fence
 
 RECIPE_KEYS = ("adapter", "source", "codebooks", "expert_bits", "core_widths", "panel_revision", "numerics", "output")
 # Besides these a recipe may set ``refit_scales`` (#780; default 0): rounds of the fork's refit of the stored scales
 # once the codes are fixed. When it is on, every package is written twice from the same encodes, without and with the
-# refit (``-REFIT``). It is part of the identity only when it is on.
+# refit (``-REFIT``); FITQ always refits and is written once. It is part of the identity only when it is on.
 # It may also set ``long_context``: ``full`` (the default) calibrates on whole long documents, which the adapter must
 # declare it computes (``Adapter.whole_documents``); ``windowed`` (2,048-token windows) only reproduces an older quant
 # from its pinned recipe.
+# And ``rotation`` (#843): ``"128"`` (the default) or ``"wide"``, the Hadamard block widths of a codebook that states its
+# rotation per matrix (FITQ; ``rotation.py``). ``"wide"`` is part of the identity; a codebook whose layout implies
+# 128 x 128 (MCG, MUL1) cannot take it.
+# And ``input_scales``, for FITQ alone: ``"gated"`` (the default) lets each core matrix keep its own input-channel scales in
+# ``suh`` where held-out rows show a gain (``encode.ForkCodec.encode_gated``); ``"signs"`` stores the input signs alone in
+# every matrix, replays no held-out records and is part of the identity.
 LONG_CONTEXT = ("full", "windowed")
+INPUT_SCALES = ("gated", "signs")
 
 
 @dataclass(frozen=True)
@@ -59,6 +66,8 @@ class Recipe:
     output: Path
     refit_scales: int = 0
     long_context: str = "full"
+    rotation: str = "128"
+    input_scales: str = "gated"
 
     @classmethod
     def load(cls, path):
@@ -70,6 +79,12 @@ class Recipe:
         long_context = document.pop("long_context", "full")
         if long_context not in LONG_CONTEXT:
             raise ValueError(f"long_context is one of {', '.join(LONG_CONTEXT)}")
+        rotation = document.pop("rotation", "128")
+        if rotation not in rotating.MODES:
+            raise ValueError(f"rotation is one of {', '.join(rotating.MODES)}")
+        input_scales = document.pop("input_scales", "gated")
+        if input_scales not in INPUT_SCALES:
+            raise ValueError(f"input_scales is one of {', '.join(INPUT_SCALES)}")
         if tuple(sorted(document)) != tuple(sorted(RECIPE_KEYS)):
             raise ValueError(f"a recipe has exactly these keys: {', '.join(RECIPE_KEYS)}; "
                              f"got {', '.join(sorted(document))}")
@@ -78,18 +93,12 @@ class Recipe:
         # An entry is a codebook name (routed experts at ``expert_bits``) or a table
         # {codebook = NAME, expert_bits = K} for a package whose experts take another width.
         # A width is an integer or a non-integer rate with whole int16 tiles (FITQ t2p5: 2.5).
-        # Research only (#797): a FITQ table may add expert_fc1_scales = "per-expert", giving each
-        # routed expert's gate / up its own input scales instead of the layer's shared vector
-        # (such a package has no shared-rotation A8 prefill).
         valid = isinstance(codebooks, list) and bool(codebooks) and all(
             (isinstance(entry, str) and entry) or (
-                isinstance(entry, dict)
-                and {"codebook", "expert_bits"} <= entry.keys() <= {"codebook", "expert_bits", "expert_fc1_scales"}
-                and isinstance(entry["codebook"], str) and entry["codebook"] and naming.is_width(entry["expert_bits"])
-                and entry.get("expert_fc1_scales", "per-expert") == "per-expert"
-                and ("expert_fc1_scales" not in entry or entry["codebook"] == "fitq"))
+                isinstance(entry, dict) and entry.keys() == {"codebook", "expert_bits"}
+                and isinstance(entry["codebook"], str) and entry["codebook"] and naming.is_width(entry["expert_bits"]))
             for entry in codebooks)
-        variants = [(*_variant(entry, bits), _fc1_scales(entry)) for entry in codebooks] if valid else []
+        variants = [_variant(entry, bits) for entry in codebooks] if valid else []
         if (not isinstance(widths, list) or any(type(width) is not int for width in widths)
                 or len(set(widths)) != len(widths) or not naming.is_width(bits)
                 or not valid or len(set(variants)) != len(variants)
@@ -102,7 +111,7 @@ class Recipe:
         return cls(document["adapter"], Path(document["source"]),
                    tuple(entry if isinstance(entry, str) else dict(entry) for entry in codebooks), bits, tuple(widths),
                    document["panel_revision"], dict(numerics), Path(document["output"]),
-                   refit, long_context)
+                   refit, long_context, rotation, input_scales)
 
     def contract(self):
         from .calibrate import NumericContract
@@ -118,35 +127,33 @@ class Recipe:
         return dict(adapter=self.adapter, codebooks=list(self.codebooks), expert_bits=self.expert_bits,
                     core_widths=list(self.core_widths), panel_revision=self.panel_revision, activations=ACTIVATIONS,
                     long_context=self.long_context,
-                    **({"refit_scales": self.refit_scales} if self.refit_scales else {}))
+                    **({"refit_scales": self.refit_scales} if self.refit_scales else {}),
+                    **({"rotation": self.rotation} if self.rotation != "128" else {}),
+                    **({"input_scales": self.input_scales} if self.input_scales != "gated" else {}))
 
 
 def _variant(entry, bits):
     return (entry, bits) if isinstance(entry, str) else (entry["codebook"], entry["expert_bits"])
 
 
-def _fc1_scales(entry):
-    """An entry's routed gate / up input scales: ``shared`` (one vector per layer) or the research
-    ``per-expert``."""
-    return "shared" if isinstance(entry, str) else entry.get("expert_fc1_scales", "shared")
-
-
 @dataclass(frozen=True)
 class Package:
-    """One package of a pass: its codebook, routed-expert width, name, directory and receipt root, whether its
-    scales are the refitted ones (a pass with ``refit_scales`` writes each package both ways), and its routed
-    gate / up input scales (``shared``, or the research ``per-expert``)."""
+    """One package of a pass: its codebook, routed-expert width, name, directory and receipt root, whether it is
+    the refitted one of a pair (``refit_scales``; None for a package that has no pair), its rotation policy
+    and whether its core matrices may keep their own input scales."""
     codebook: str
     expert_bits: int
     name: str
     output: Path
     receipts: Path
-    refit: bool = False
-    fc1_scales: str = "shared"
+    refit: bool | None = None
+    rotation: rotating.Rotation = rotating.NARROW
+    input_scales: str = "gated"
 
     def codec(self, refit_scales=0):
         from . import encode
-        return encode.ForkCodec(self.codebook, refit_scales=refit_scales, expert_fc1_scales=self.fc1_scales)
+        return encode.ForkCodec(self.codebook, refit_scales=0 if self.refit is None else refit_scales,
+                                rotation=self.rotation, input_scales=self.input_scales)
 
     @property
     def repo(self):
@@ -154,15 +161,23 @@ class Package:
 
 
 def packages(recipe, source, root):
-    """The pass's packages, in recipe order: with ``refit_scales``, each without and then with the refit."""
+    """The pass's packages, in recipe order: with ``refit_scales``, each without and then with the refit, except of a
+    codebook that always refits."""
+    from . import adapters, encode, fork
     mc = bool(recipe.core_widths)
+    policy = rotating.for_recipe(recipe.rotation, adapters.load(recipe.adapter))
     rows = []
-    for entry, (codebook, bits) in zip(recipe.codebooks, recipe.variants(), strict=True):
-        fc1 = _fc1_scales(entry)
-        for refit in (False, True) if recipe.refit_scales else (False,):
-            name = naming.package_name(source.repo, codebook, bits, mc=mc, refit=refit, fc1_scales=fc1)
+    for codebook, bits in recipe.variants():
+        if policy != rotating.NARROW and not fork.codebook(codebook).states_rotation:
+            raise ValueError(f"rotation = \"{recipe.rotation}\" needs a codebook that states its rotation; "
+                             f"{codebook} implies 128 x 128")
+        if recipe.input_scales != "gated" and codebook != "fitq":
+            raise ValueError(f"input_scales = \"{recipe.input_scales}\" is for fitq; {codebook} has no input scales")
+        paired = recipe.refit_scales and not encode.always_refits(codebook)
+        for refit in (False, True) if paired else (None,):
+            name = naming.package_name(source.repo, codebook, bits, mc=mc, refit=bool(refit))
             rows.append(Package(codebook, bits, name, recipe.output / name, Path(root) / "packages" / name, refit,
-                                fc1))
+                                policy, recipe.input_scales))
     return rows
 
 
@@ -258,13 +273,11 @@ def _pilot(adapter_class, source, recipe, layers):
 
 def _output_key(recipe, package):
     """The package's key in the journal's per-unit evidence: its codebook, with the expert width
-    when that differs from the recipe's (two packages of one codebook), ``-per-expert-gu`` for the research
-    per-expert gate / up input scales, and ``-refit`` for refitted scales."""
+    when that differs from the recipe's (two packages of one codebook), and ``-refit`` for the refitted one of a
+    pair."""
     key = package.codebook
     if package.expert_bits != recipe.expert_bits:
         key += f"-k{naming.width_tag(package.expert_bits)}"
-    if package.fc1_scales == "per-expert":
-        key += "-per-expert-gu"
     return key + ("-refit" if package.refit else "")
 
 
@@ -277,9 +290,10 @@ def _planned(adapter_class, source, recipe, adapter, units, bits):
 
 
 def _plan(recipe, adapter, codebook):
-    """The file plan; a plain package exactly when the recipe asks for one."""
+    """The file plan at the recipe's rotation; a plain package exactly when the recipe asks for one."""
     from . import writer
-    plan = writer.Plan(adapter, codebook)
+    rotation = rotating.for_recipe(recipe.rotation, type(adapter)) if codebook.states_rotation else rotating.NARROW
+    plan = writer.Plan(adapter, codebook, rotation=rotation)
     if plan.plain != (not recipe.core_widths):
         raise ValueError(f"core widths {list(recipe.core_widths)} but the adapter plans "
                          f"{'no' if plan.plain else 'a'} quantized core")
@@ -381,7 +395,27 @@ def preflight(recipe, root, *, device, layers=None):
                             scope=_pilot(adapter_class, source, recipe, layers), **_options(recipe))
 
 
-def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, device, budgets):
+def _held_out(codecs, recipe, root, calibration):
+    """The panel's held-out records and ``CausalPass``'s ``held_out`` for a pass with a codebook that chooses its core
+    input scales, else none."""
+    from . import calibrate, encode
+    if not recipe.core_widths or not any(map(encode.gates_input_scales, codecs)):
+        return [], None
+    records, _ = _records(root, recipe, "heldout")
+    tokens = sum(len(row["input_ids"]) for row in records)
+    return records, (len(calibration), -(-tokens // calibrate.HELD_OUT_ROWS))
+
+
+def _held_out_bytes(adapter, held_out):
+    """The kept rows of a unit's core captures, at most one set per core projection."""
+    if held_out is None:
+        return 0
+    from .calibrate import HELD_OUT_ROWS
+    return HELD_OUT_ROWS * 4 * max(sum(module.in_features for module in adapter.modules(unit) if not module.expert)
+                                   for unit in adapter.units())
+
+
+def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, device, budgets, held_out):
     """Fail closed before layer 0: named memory owners and the disk peak. Budgets are injectable."""
     import torch
     from . import profiles, source as sourcing
@@ -395,7 +429,8 @@ def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, d
         budgets["disk_free"] = {str(path): shutil.disk_usage(path).free for path in (root, recipe.output)}
     # Host owners: the prefetch RAM window and what the adapter keeps on the host (e.g. gathered table rows).
     host = dict(working.get("host") or {}, **(dict(prefetch=sourcing.default_ram_window(read_plan)) if read_plan else {}))
-    memory = profiles.admit(profile, device_owners=working["device"], host_owners=host,
+    owners = dict(working["device"], held_out_rows=_held_out_bytes(adapter, held_out))
+    memory = profiles.admit(profile, device_owners=owners, host_owners=host,
                             mem_available=budgets["mem_available"],
                             container_remaining=budgets.get("container_remaining"),
                             device_free=budgets.get("device_free"))
@@ -466,18 +501,19 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, reply_r
     adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
     records, manifest = _records(root, recipe, "calibration")
     scope = _pilot(adapter_class, source, recipe, layers)
-    adapter = adapter_class(source, [torch.tensor(row["input_ids"]) for row in records], units=scope,
+    rows = packages(recipe, source, root)
+    # One codec per codebook: the packages with and without the refit share it.
+    codecs = {row.codebook: row.codec(recipe.refit_scales) for row in rows}
+    extra, held_out = _held_out(codecs.values(), recipe, root, records)
+    adapter = adapter_class(source, [torch.tensor(row["input_ids"]) for row in (*records, *extra)], units=scope,
                             **_options(recipe))
     _require_preflight(root, journaling.digest(_identity(recipe, root, source, adapter)), adapter.preflight_units(),
                        adapter.units())
     adapter.audit()
     contract = recipe.contract()
     profile = profiles.profile(contract.host_class)
-    rows = packages(recipe, source, root)
-    # One codec per codebook and routed gate / up scales: the packages with and without the refit share it.
-    codecs = {(row.codebook, row.fc1_scales): row.codec(recipe.refit_scales) for row in rows}
     plans = {row.name: _plan(recipe, _planned(adapter_class, source, recipe, adapter, scope, row.expert_bits),
-                             codecs[row.codebook, row.fc1_scales].codebook) for row in rows}
+                             codecs[row.codebook].codebook) for row in rows}
     reply = None
     if adapter.complete and not plans[rows[0].name].plain:
         reply = _reply_ref(adapter_class, source, records, manifest, root, device=device, store=reply_ref_store)
@@ -491,17 +527,13 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, reply_r
     files = [f"{row.name}/{filename}" for row in rows for filename in plans[row.name].files]
     journal = journaling.Journal(root / "journal", recipe.output, identity, files)
     sinks = {row.name: writer.Writer(journal, plans[row.name], adapter,
-                                     codecs[row.codebook, row.fc1_scales].codebook,
-                                     directory=row.name,
+                                     codecs[row.codebook].codebook, directory=row.name,
                                      provenance=dict(provenance, codebook=row.codebook, expert_bits=row.expert_bits,
-                                                     **({"scale_refit": row.refit} if recipe.refit_scales else {}),
-                                                     **({"expert_fc1_scales": row.fc1_scales}
-                                                        if row.fc1_scales != "shared" else {})),
+                                                     **({} if row.refit is None else {"scale_refit": row.refit})),
                                      reply_ref=reply)
              for row in rows}
-    input_scales = any(codecs[row.codebook, row.fc1_scales].shares_input_scales for row in rows)
     read_plan = [group for unit in adapter.units() if unit not in journal.sealed
-                 for group in calibrate.read_plan(adapter, unit, input_scales=input_scales)]
+                 for group in adapter.read_plan(unit)]
     workers = profile.workers if workers is None else workers
     watchdog = None
 
@@ -512,20 +544,19 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, reply_r
     try:
         if read_plan:
             _admit(journal, adapter, list(plans.values()), read_plan, profile, workers, recipe, root, device,
-                   budgets)
+                   budgets, held_out)
             watchdog = journaling.Watchdog(
                 journal, lambda progress: (journal.event("stall", **progress),
                                            print(f"mcq: no progress in {progress}", file=sys.stderr, flush=True)),
                 lambda progress: (journal.event("stop", **progress), _thread.interrupt_main()))
             with source.open(read_plan, root / "prefetch", pin=profile.pin) as prefetcher:
                 calibrate.CausalPass(adapter, prefetcher, journal,
-                                     [calibrate.Output(codecs[row.codebook, row.fc1_scales], sinks[row.name],
+                                     [calibrate.Output(codecs[row.codebook], sinks[row.name],
                                                        expert_bits=row.expert_bits, name=_output_key(recipe, row),
-                                                       scales=(("refit" if row.refit else "plain")
-                                                               if recipe.refit_scales else None))
+                                                       scales={None: None, False: "plain", True: "refit"}[row.refit])
                                       for row in rows],
                                      contract=contract, profile=profile, device=device, workers=workers,
-                                     witness=witness, hooks=dict(hooks or {}, seal=seal)).run()
+                                     witness=witness, hooks=dict(hooks or {}, seal=seal), held_out=held_out).run()
         result = dict(status="pilot", units=journal.sealed, output=str(recipe.output),
                       packages={row.name: dict(codebook=row.codebook, expert_bits=row.expert_bits,
                                                output=str(row.output)) for row in rows})

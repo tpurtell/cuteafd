@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 import os
 from pathlib import Path
 import queue
@@ -93,6 +93,29 @@ def raw_hessian(accumulator, identity_rows=0):
     if identity_rows:
         raw.diagonal().add_(identity_rows)
     return dict(H=raw, count=accumulator.count + identity_rows, identity_rows=identity_rows, finalized=False)
+
+
+HELD_OUT_ROWS = 32768    # held-out input rows kept per core capture
+
+
+class HeldOutRows:
+    """A covariance accumulator for the first ``records`` records of a capture. Of the records after them it keeps
+    every ``stride``-th input row instead, for ``Codec.encode_gated``: the Hessian never sees a held-out record."""
+
+    def __init__(self, accumulator, records, stride):
+        self.accumulator, self.records, self.stride, self.kept = accumulator, records, stride, []
+
+    def add(self, rows):
+        if self.records:
+            self.records -= 1
+            self.accumulator.add(rows)
+        else:
+            self.kept.append(rows.reshape(-1, rows.shape[-1])[::self.stride].clone())
+
+    def rows(self):
+        if self.records or not self.kept:
+            raise ValueError("the capture ended before its held-out records")
+        return torch.cat(self.kept)
 
 
 def hessian_witness(raw):
@@ -196,7 +219,8 @@ class ExpertBank:
 
     Low-row recovery is generic in ``top_k``: natural routes in corpus order,
     then candidates of rank k+1..2k (rank-major, then corpus row) up to the
-    deficit, then identity rows up to ``minimum`` effective rows.
+    deficit, then identity rows up to ``minimum`` effective rows. With ``calibration_batches`` the
+    later batches are held out: ``selection`` never returns their rows, only ``natural`` (the replay) does.
     """
 
     @staticmethod
@@ -207,7 +231,7 @@ class ExpertBank:
 
     @torch.inference_mode()
     def __init__(self, batches, *, tokens, width, experts, top_k, device, input_dtype=torch.float32,
-                 minimum=MINIMUM_EXPERT_ROWS):
+                 minimum=MINIMUM_EXPERT_ROWS, calibration_batches=None):
         if tokens <= 0 or width <= 0 or top_k <= 0 or experts < 2 * top_k:
             raise ValueError("invalid expert bank dimensions")
         if input_dtype not in (torch.bfloat16, torch.float32):
@@ -219,8 +243,10 @@ class ExpertBank:
         near_gamma = torch.empty_like(gamma)
         # The value checks of every batch reduce into one device flag, read once after the last batch.
         valid = torch.ones((), dtype=torch.bool, device=device)
-        offset = 0
-        for hidden, native, scales, candidates, recovery_scales in batches:
+        offset, calibration = 0, tokens
+        for index, (hidden, native, scales, candidates, recovery_scales) in enumerate(batches):
+            if index == calibration_batches:
+                calibration = offset
             if input_dtype == torch.bfloat16 and hidden.dtype != torch.bfloat16:
                 raise ValueError("native BF16 expert bank cannot narrow higher precision activations")
             n = len(hidden)
@@ -249,22 +275,30 @@ class ExpertBank:
             raise ValueError("invalid expert input, route IDs or coefficients")
         if offset != tokens:
             raise ValueError("incomplete routed layer")
-        self.native, counts = _group(ids, gamma, experts)
+        self.native, _ = _group(ids, gamma, experts)
+        # Natural rows ascend within an expert, so its calibration rows lead its natural ones.
+        counts = torch.bincount(ids[:calibration].reshape(-1), minlength=experts)
         del ids, gamma
-        self.recovery, _ = _group(near, near_gamma, experts, deficits=(minimum - counts).clamp(min=0))
+        self.recovery, _ = _group(near[:calibration], near_gamma[:calibration], experts,
+                                  deficits=(minimum - counts).clamp(min=0))
+        self.calibrated = counts.tolist()
         self.experts, self.top_k, self.minimum = experts, top_k, minimum
 
     def selection(self, expert):
         """(rows, gamma, natural row count, identity rows) in the pinned row order."""
         if not 0 <= expert < self.experts:
             raise IndexError("expert outside layer")
-        n, r = self.native.part(expert), self.recovery.part(expert)
+        n, r = self._calibration_part(expert), self.recovery.part(expert)
         rows, gamma = self.native.rows[n], self.native.gamma[n]
         natural = len(rows)
         if r.stop != r.start:
             rows = torch.cat((rows, self.recovery.rows[r]))
             gamma = torch.cat((gamma, self.recovery.gamma[r]))
         return rows, gamma, natural, max(0, self.minimum - len(rows))
+
+    def _calibration_part(self, expert):
+        start = self.native.bounds[expert]
+        return slice(start, start + self.calibrated[expert])
 
     def natural(self, expert):
         part = self.native.part(expert)
@@ -298,7 +332,7 @@ class ExpertBank:
             tensor.cpu().numpy() for tensor in (n.rows, n.gamma, r.rows, r.gamma, r.ranks)]
         first_rank = self.top_k + 1
         for expert in range(self.experts):
-            first, extra = n.part(expert), r.part(expert)
+            first, extra = self._calibration_part(expert), r.part(expert)
             fields = natural[first], scales[first], near[extra], near_scales[extra], ranks[extra]
             digest = xxhash.xxh3_128()
             for value in fields:
@@ -631,20 +665,6 @@ def h2d_event(device):
     return event
 
 
-def read_plan(adapter, unit, *, input_scales=False):
-    """The unit's reads in take order. With ``input_scales`` (an output stores a layer's routed experts with one
-    shared input-scale vector per stage) every expert group is read twice: once, before the first group's encode,
-    for the vectors (``scales`` units), then as usual. Both reads go through the prefetcher, so the plan and the
-    pass must agree on this flag."""
-    plan = adapter.read_plan(unit)
-    if not input_scales:
-        return plan
-    groups = [read for read in plan[1:] if not read.native]
-    first = next((index for index, read in enumerate(plan) if index and not read.native), len(plan))
-    copies = [replace(read, id=read.id + "/scales", keep_original=False, scales=True) for read in groups]
-    return [*plan[:first], *copies, *plan[first:]]
-
-
 class CausalPass:
     """One unit at a time: core captures, routes, expert groups, replay, next edge, seal.
 
@@ -653,23 +673,26 @@ class CausalPass:
     the source forward. No encode feeds back into the pass, so one pass calibrates every output:
     each Hessian is accumulated once and encoded once per codebook. With no outputs the pass is
     the source forward alone (the preflight): no Hessian is accumulated and nothing is encoded.
+
+    ``held_out`` (``(calibration records, row stride)``) marks the adapter's records after the first ones as held out:
+    they are replayed, but enter no Hessian and no expert's selection, and every stride-th of their core input rows
+    goes to the codecs that choose their core input scales there (``encode.gates_input_scales``).
     """
 
     def __init__(self, adapter, prefetcher, journal, outputs, *, contract, profile, device,
-                 workers=None, cache=None, witness=False, hooks=None):
+                 workers=None, cache=None, witness=False, hooks=None, held_out=None):
         self.adapter, self.prefetcher, self.journal = adapter, prefetcher, journal
         self.outputs = tuple(outputs)
         names = [output.key for output in self.outputs]
         if len(set(names)) != len(names):
             raise ValueError(f"one output per key; name outputs that share a codebook: {names}")
-        # The core is encoded once per codebook (its projections take their own input scales in every package); the
-        # routed experts once per codebook, width and routed gate / up input scales (the research per-expert
-        # package encodes its own experts), so the packages with and without the scale refit read the same encode.
+        # The core is encoded once per codebook, the routed experts once per codebook and width, so the packages with
+        # and without the scale refit read the same encode.
         self.codecs = tuple({output.codec.name: output.codec for output in self.outputs}.values())
         first = {}
 
         def experts(output):
-            return output.codec.name, output.expert_bits, getattr(output.codec, "expert_fc1_scales", "shared")
+            return output.codec.name, output.expert_bits
         for output in self.outputs:
             first.setdefault(experts(output), output)
         self.encodes = {output.key: first[experts(output)].key for output in self.outputs}
@@ -679,7 +702,11 @@ class CausalPass:
                 raise ValueError(f"packages of one codebook and width must differ in their scales: {group}")
         self.targets = tuple(encoding.ExpertTarget(output.key, output.codec, output.expert_bits)
                              for output in self.outputs if self.encodes[output.key] == output.key)
-        self.input_scales = any(getattr(output.codec, "shares_input_scales", False) for output in self.outputs)
+        if held_out is None and any(map(encoding.gates_input_scales, self.codecs)):
+            raise ValueError("a codebook that chooses its core input scales needs held-out records")
+        if held_out is not None and cache is not None:
+            raise ValueError("the Hessian cache holds no held-out rows")
+        self.held_out = held_out
         self.contract, self.profile = contract, profile
         self.device = torch.device(device)
         self.workers = profile.workers if workers is None else workers
@@ -692,6 +719,10 @@ class CausalPass:
         """Return the core fit's cached buffers to the device before the routed phase."""
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
+
+    def _accumulator(self, width):
+        accumulator = self.contract.accumulator(width, self.device)
+        return accumulator if self.held_out is None else HeldOutRows(accumulator, *self.held_out)
 
     def _hook(self, name, **fields):
         if name in self.hooks:
@@ -708,27 +739,6 @@ class CausalPass:
         finally:
             sys.setswitchinterval(interval)
 
-    def _expert_input_scales(self, reads, spec, math):
-        """The layer's shared gate / up input-scale vector (``encode.SHARED_SCALE_STAGES``), from a first read of
-        every expert group. Down projections take each expert's own scales when they are encoded."""
-        groups = [range(start, min(start + spec.group_size, spec.count)) for start in range(0, spec.count, spec.group_size)]
-        if len(groups) != len(reads):
-            raise ValueError("the read plan has a different number of expert groups than the layer")
-
-        def weights():
-            for read, experts in zip(reads, groups):
-                lease = self.prefetcher.take(read.id)
-                try:
-                    for expert in experts:
-                        native = math.weights(lease.tensors, expert)
-                        for stage, parts in enumerate(spec.stages):
-                            if stage in encoding.SHARED_SCALE_STAGES:
-                                for part in parts:
-                                    yield stage, native[part].to(self.device)
-                finally:
-                    lease.release(after=h2d_event(self.device))
-        return encoding.expert_input_scales(weights())
-
     def _record(self, evidence, codec, name, tensors):
         evidence["modules"][f"{codec}:{name}"] = self.journal.packed(f"{codec}:{name}", tensors)
 
@@ -736,16 +746,14 @@ class CausalPass:
     def unit(self, unit):
         journal, adapter = self.journal, self.adapter
         timing = journal.begin_unit_timing()
-        plan = read_plan(adapter, unit, input_scales=self.input_scales)
+        plan = adapter.read_plan(unit)
         natives = [read for read in plan[1:] if read.native]
-        scale_reads = [read for read in plan[1:] if read.scales]
-        groups = [read for read in plan[1:] if not read.native and not read.scales]
+        groups = [read for read in plan[1:] if not read.native]
         evidence = dict(hessians={}, modules={}, prefetch={})
         context = UnitContext(unit, self.device,
                               (lambda *keys, start=0: journal.edge().records(*keys, start=start, device=self.device)),
                               lambda name: journal.scratch(unit, name),
-                              hessian=((lambda width: self.contract.accumulator(width, self.device))
-                                       if self.outputs else None))
+                              hessian=self._accumulator if self.outputs else None)
         timing.mark("prepare_ns")
         journal.progress(phase="core", unit=unit, groups_done=0, groups=len(groups))
         timing.mark("core_progress_ns")
@@ -764,11 +772,6 @@ class CausalPass:
                 output.sink.original(unit, lease)
             adapter.gather(module, lease.tensors, context)
             lease.release(after=h2d_event(self.device))
-        input_scales = None
-        if scale_reads:
-            input_scales = self._expert_input_scales(scale_reads, adapter.expert_groups(unit),
-                                                     adapter.expert_math(module, context))
-            evidence["input_scales"] = {str(stage): tensor_digest(vector) for stage, vector in input_scales.items()}
         timing.mark("load_ns")
         captures = []
         for capture in adapter.stages(module, context):
@@ -778,12 +781,15 @@ class CausalPass:
             width = next(iter(capture.modules.values())).shape[1]
             key = journal.upstream_key("+".join(names))
             raw = self.cache.get(key, width, self.device) if self.cache else None
+            rows = None
             if raw is None:
                 accumulator = capture.hessian
                 if accumulator is None:
-                    accumulator = self.contract.accumulator(width, self.device)
-                    for rows in capture.rows():
-                        accumulator.add(rows)
+                    accumulator = self._accumulator(width)
+                    for record in capture.rows():
+                        accumulator.add(record)
+                if self.held_out is not None:
+                    rows, accumulator = accumulator.rows(), accumulator.accumulator
                 raw = raw_hessian(accumulator)
                 del accumulator
                 if self.cache:
@@ -792,8 +798,8 @@ class CausalPass:
                 raise ValueError("core projections cannot use expert recovery rows")
             if self.witness:
                 evidence["hessians"]["+".join(names)] = hessian_witness(raw)
-            captures.append((capture.modules, raw, tuple(capture.widths)))
-            del capture, raw
+            captures.append((capture.modules, raw, tuple(capture.widths), rows))
+            del capture, raw, rows
         timing.mark("capture_ns")
         spec = adapter.expert_groups(unit)
         routed = None if spec is None else dict(tokens=adapter.tokens(unit), width=spec.width, top_k=spec.top_k,
@@ -832,7 +838,8 @@ class CausalPass:
                 if core is None:
                     self._release_cached()
                 bank = ExpertBank(adapter.routes(module, context), experts=spec.count, device=self.device,
-                                  minimum=self.contract.min_expert_rows if self.outputs else 0, **routed)
+                                  minimum=self.contract.min_expert_rows if self.outputs else 0,
+                                  calibration_batches=None if self.held_out is None else self.held_out[0], **routed)
             timing.mark("routes_ns")
             if core is not None:
                 commit_core()
@@ -878,7 +885,7 @@ class CausalPass:
             encoding.fit_groups(bank, spec, math, groups, self.prefetcher, codecs=self.targets,
                                 contract=self.contract, workers=self.workers, commit=commit, reducer=reducer,
                                 witness=self.witness, device=self.device,
-                                progress=progress, original=original, input_scales=input_scales)
+                                progress=progress, original=original)
             journal.progress(phase="replay")
             combined = reducer.finish()
         edge = journal.next_edge(unit)

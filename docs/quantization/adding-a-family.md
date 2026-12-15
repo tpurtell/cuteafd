@@ -36,6 +36,7 @@ Each method's contract is its docstring in `_template.py`. The calibration types
 - [ ] Thinking mode and template date are in `chat`, as values the checkpoint's template accepts.
 - [ ] Drafter units (MTP and similar) are in `units()` after the head and are calibrated from the target's hidden states (the head passes them on); their native envelope is listed. Their routed experts are `Module(..., expert=True, drafter=True)` and their stacked source tensors take the `drafter` role: per-expert EXL3 in the compact views, and `original` keeps the BF16 copy byte for byte (ask #250).
 - [ ] Whole documents: the adapter computes attention over whole records in query blocks with the vendor's own selection (indexer/top-k, sliding windows), its memory bounded, and sets `whole_documents = True`. Until then a recipe in the default `long_context = "full"` mode is refused. The pilot reaches the first long-attention layer.
+- [ ] `split_inputs` names the matrices whose input a tensor-parallel layout would split across GPUs, as patterns (`()` for none), also where the engine offers no such layout yet. A recipe with `rotation = "wide"` is refused without it.
 - [ ] `probes` returns real held-out tails that reach every code path, including one longer than the attention selection's cutoff.
 - [ ] `preflight_units` reaches every block kind, the head and any drafter unit.
 - [ ] `exact(unit)` is True wherever the calibration path can equal the vendor forward bit for bit; the routed sum is the usual exception and is held to `reference_bar`.

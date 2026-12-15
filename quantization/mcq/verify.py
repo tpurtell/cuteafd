@@ -11,9 +11,11 @@
   header and index against the plan, every module in every view (the bundled
   drafter, its routed experts included, native in ``original`` and packed in the
   compact views), codebook
-  markers, and the shared native and ``original`` core bytes against the source (a
-  converted native tensor against its conversion of the source, an extra tensor
-  against the adapter's).
+  markers, the rotation record of every module of a codebook that states its
+  rotation (each view's storage map against the plan and the sign records' shapes;
+  a record without it is refused), and the shared native and ``original`` core bytes
+  against the source (a converted native tensor against its conversion of the
+  source, an extra tensor against the adapter's).
 - ``golden_decode``: sampled real tiles decoded by the codebook plugin against
   the engine's independent decode reference, bit for bit.
 - ``loader_views``: ``cuteafd plan --require-ready`` with the real loader on all
@@ -39,7 +41,8 @@ import torch
 from . import calibrate, encode, journal as journaling, plain
 from .fork import REPOSITORY, fork_module
 from .journal import tensor_bytes
-from .writer import (FITQ_CODES, MANIFEST, adapter_extras, adapter_stored, file_layout, fitq_codes, package as mc_package,
+from .writer import (FITQ_CODES, MANIFEST, adapter_extras, adapter_stored, file_layout, fitq_codes, format_fields,
+                     package as mc_package,
                      packed_kind, packed_specs, required_features, storage_entry)
 
 SAMPLE_BYTES = 1 << 20
@@ -78,7 +81,8 @@ class Package:
 
     def packed(self, codebook, module, bits):
         kind = packed_kind(module, bits)
-        return {suffix: self.read(kind, f"{module.name}.{suffix}") for suffix in packed_specs(codebook, module, bits)}
+        return {suffix: self.read(kind, f"{module.name}.{suffix}")
+                for suffix in packed_specs(codebook, module, bits, self.plan.rotation)}
 
     def close(self):
         for fd in self._fds.values():
@@ -262,13 +266,15 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
                 if view == "original" and not module.expert:
                     names, absent = [module.source], []
                 else:
-                    packed = [f"{module.name}.{suffix}" for suffix in packed_specs(codebook, module, width)]
+                    packed = [f"{module.name}.{suffix}" for suffix in packed_specs(codebook, module, width,
+                                                                                   plan.rotation)]
                     names, absent = (([], packed) if module.drafter and view == "original" else
                                      (packed, [module.source]))
                 if not set(names) <= weights.keys() or weights.keys() & set(absent):
                     raise ValueError(f"{view} does not hold {module.name} as planned")
         _markers(plan, codebook, reader)
         _fitq_codes(output, plan, codebook)
+        _rotation_records(output, plan, codebook)
         stored, extras = adapter_stored(adapter), {}
         for unit in plan.units:
             extras.update(adapter_extras(adapter)(unit))
@@ -304,6 +310,54 @@ def _fitq_codes(output, plan, codebook):
                          else f"{FITQ_CODES} in a package without FITQ Q codes")
 
 
+def rotation_records(storage, plan, codebook, modules):
+    """Every planned module's rotation record in one storage map (``tensor_storage``), for a codebook that states its
+    rotation: the record names the widths (``{"input": R_in, "output": R_out}``, refused when missing), they are the
+    plan's, and the record's sign tensors carry them as their row length."""
+    if not codebook.states_rotation:
+        return
+    for module, bits in modules:
+        entry = storage.get(module.name)
+        if not isinstance(entry, dict):
+            raise ValueError(f"{module.name} has no tensor-storage record")
+        stated = entry.get("rotation")
+        if (not isinstance(stated, dict) or set(stated) != {"input", "output"}
+                or any(type(value) is not int for value in stated.values())):
+            raise ValueError(f"{module.name}: the storage record states no rotation ({stated!r}); no width is implied")
+        widths = plan.rotation.module(module)
+        if (stated["input"], stated["output"]) != widths:
+            raise ValueError(f"{module.name}: the storage record's rotation {stated} differs from the plan's {widths}")
+        tensors = entry.get("stored_tensors", {})
+        for suffix, width in (("suh", widths[0]), ("svh", widths[1])):
+            shape = tensors.get(f"{module.name}.{suffix}", {}).get("shape")
+            if not isinstance(shape, list) or len(shape) != 2 or shape[1] != width:
+                raise ValueError(f"{module.name}.{suffix} {shape} does not carry the {width}-wide rotation block")
+
+
+def _format_field(codebook, config, quantize, what):
+    """``fitq_format`` in the quantize file and in every declaration of the config, exactly as the codebook asks for it:
+    the loader tells a package with rotation records from one without by this field alone."""
+    expected = format_fields(codebook).get("fitq_format")
+    nested = (config.get("text_config") or {}).get("quantization_config")
+    for declaration in (quantize, config["quantization_config"], *([] if nested is None else [nested])):
+        stated = declaration.get("fitq_format")
+        if type(stated) is not type(expected) or stated != expected:
+            raise ValueError(f"{what} declares fitq_format {stated!r}, not {expected!r}")
+
+
+def _rotation_records(output, plan, codebook):
+    """``_format_field`` of every view, and ``rotation_records`` of its storage map: routed experts in every view, the
+    core and a drafter's experts in the compact views (``original`` keeps them native)."""
+    for view in plan.views:
+        _, config, quantize, bits = mc_package.mc_manifest.FILES[view]
+        document = json.loads((output / quantize).read_text())
+        _format_field(codebook, json.loads((output / config).read_text()), document, f"{view} view")
+        storage = document["tensor_storage"]
+        rotation_records(storage, plan, codebook,
+                         [(module, module.bits[0] if module.expert else bits) for module in plan.modules.values()
+                          if view != "original" or (module.expert and not module.drafter)])
+
+
 def _markers(plan, codebook, reader):
     for module in plan.modules.values():
         for bits in module.bits:
@@ -332,8 +386,10 @@ def plain_package(adapter, plan, codebook, output):
     if discovered.storage.keys() != plan.modules.keys():
         raise ValueError("the storage map differs from the planned modules")
     # Every emitted record against the plan's own module and width, not the package's metadata.
+    _format_field(codebook, json.loads((output / plain.PLAIN_CONFIG).read_text()), discovered.quantize, "plain package")
+    rotation_records(discovered.storage, plan, codebook, [(module, module.bits[0]) for module in plan.modules.values()])
     for name, module in plan.modules.items():
-        expected = plain.loader_view(storage_entry(codebook, module, module.bits[0]))
+        expected = plain.loader_view(storage_entry(codebook, module, module.bits[0], plan.rotation))
         if plain.loader_view(discovered.storage[name]) != expected:
             raise ValueError(f"{name}: the emitted storage record differs from the planned {expected}")
     retained = discovered.quantize.get("retained_native_tensors")
@@ -351,7 +407,8 @@ def plain_package(adapter, plan, codebook, output):
     return dict(kind="plain", layout=layout, discovered=discovered.summary(), modules=len(plan.modules),
                 weight_files=len(plan.files), source=plain.compare_source(discovered, adapter.source),
                 writer=plain.writer_agreement(discovered, adapter.document, codebook,
-                                              lambda config: adapter.view_config("plain", config, plain.PLAIN_INDEX)))
+                                              lambda config: adapter.view_config("plain", config, plain.PLAIN_INDEX),
+                                              rotation=plan.rotation))
 
 
 def _reference_module(name):

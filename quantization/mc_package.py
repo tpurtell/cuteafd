@@ -48,6 +48,12 @@ EXTRA_TENSOR_SPECS = {
 }
 
 
+# A FITQ package whose matrices state their rotation declares ``"fitq_format": 2`` beside ``"codebook": "fitq"`` in every
+# quantization declaration: each FITQ storage entry has a ``rotation`` record and block-shaped sign records. A package
+# without the field is format 1: flat sign records, no rotation records, 128 x 128 throughout.
+FITQ_FORMAT = 2
+
+
 def gptqmodel_mc_view(config, metadata, *, bits, core_bits=None, module_include, codebook="mcg"):
     """Package MC storage using GPTQModel's declaration and provenance schema."""
     config, metadata = deepcopy(config), deepcopy(metadata)
@@ -58,10 +64,12 @@ def gptqmodel_mc_view(config, metadata, *, bits, core_bits=None, module_include,
         raise ValueError('unknown GPTQModel MC codebook')
     # FITQ markers hold each module's code id, so FITQ declares no multiplier;
     # each FITQ storage entry names its code (FITQp writes fitq_q3k2, fitq_t2p5,
-    # fitq_q3k3, fitq_t4, fitq_t6, fitq_plain8), and ``bits`` may be the non-integer
+    # fitq_q3k3, fitq_t4, fitq_q4k6, fitq_plain8), and ``bits`` may be the non-integer
     # t2p5 rate 2.5.
     if codebook == 'fitq':
         declaration.update(codebook=codebook)
+        if 'fitq_format' in previous:
+            declaration['fitq_format'] = previous['fitq_format']
     elif codebook != 'mcg':
         declaration.update(codebook=codebook, codebook_multiplier=CODEBOOK_MULTIPLIERS[codebook])
     if core_bits is not None:

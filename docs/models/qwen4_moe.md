@@ -287,16 +287,15 @@ increase at most 0.0010 (upper 95% 0.0022) and top-1 loss at most 0.0020 on 1 RT
 INT8 siblings and always prefills A16 (`package_exl3_aot.py build --fitq-q-a8` adds them for private
 qualification). Both need a
 SparkInfer pin that registers `FITQ_Q_WIDTHS`; the packager refuses older pins. Every FITQ code's `suh` may carry real input-channel scales
-(signs times per-channel magnitudes), which the kernels read as stored. FITQp gives each core
-matrix its own scales; a layer's routed experts share one gate / up vector (the RMS over every
-expert's gate and up weights, which A8 prefill's shared FC1 rotation requires and checks at
-bind), and each routed down projection takes its own scales from its own weights (Ask #264).
-The loader places each expert's down `suh` in its own row of the `intermediate_rotations`
-table, and the routed kernels apply it per expert. A research MCQ option
-(`expert_fc1_scales = "per-expert"`, packages named `-PerExpertGU`) gives each expert's gate and
-up their own scales too; the loader keeps each expert's gate / up `suh` row and the A16 kernels
-apply it, while shared-rotation A8 prefill refuses such a checkpoint at bind and names
-`FITQ_PREFILL=exact`.
+(signs times per-channel magnitudes), which the kernels read as stored. MCQ writes signs alone for
+every routed expert, the same ones for a whole layer, so A8 prefill's shared FC1 rotation always
+applies. A core matrix stores its own scales only where they help on held-out text: they must
+lower the output error with exact inputs and must not raise it with the int8 prefill step
+(`quantization/README.md`). Older FITQp checkpoints with one shared gate / up vector per layer and
+each expert's own down scales, or the research `-PerExpertGU` ones with each expert's own gate and
+up scales, still load: the loader places each expert's `suh` in its own row of the rotation tables,
+the A16 kernels apply it per expert, and shared-rotation A8 prefill refuses per-expert gate / up
+scales at bind and names `FITQ_PREFILL=exact`.
 
 Uniform MCG or MUL1 K3 checkpoints run on the K2/K3 package's K3 tier
 (`exl3-qwen4moe-k23`, `exl3-qwen4moe-k23-mul1`): the expert catalog prefers the [2, 3]

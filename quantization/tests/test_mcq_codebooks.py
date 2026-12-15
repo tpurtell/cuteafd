@@ -7,6 +7,7 @@ that codebook writes: byte for byte, except the metadata that names the recipe's
 (its provenance, and the manifest digests of those files), which is compared structurally.
 """
 import collections
+import csv
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -53,13 +55,10 @@ def test_package_names_put_the_codebook_where_exl3_was(repo, codebook, bits, mc,
     assert naming.repo_id(repo, codebook, bits, mc=mc) == f"{naming.ORGANIZATION}/{name}" == f"wrldsuksgo2mars/{name}"
 
 
-@pytest.mark.parametrize("mc,name", [(True, "Qwen4-35B-A3B-FITQp-K2-REFIT-MC"), (False, "Qwen4-35B-A3B-FITQp-K2-REFIT")])
+@pytest.mark.parametrize("mc,name", [(True, "Qwen4-35B-A3B-MUL1-K2-REFIT-MC"), (False, "Qwen4-35B-A3B-MUL1-K2-REFIT")])
 def test_a_refitted_package_says_so_after_its_width(mc, name):
-    assert naming.package_name("Qwen/Qwen4-35B-A3B", "fitq", 2, mc=mc, refit=True) == name
-    assert naming.repo_id("Qwen/Qwen4-35B-A3B", "fitq", 2, mc=mc, refit=True) == f"wrldsuksgo2mars/{name}"
-    # The research per-expert gate / up package spells its scales first, then the refit.
-    assert naming.package_name("Qwen/Qwen4-35B-A3B", "fitq", 2, mc=mc, refit=True, fc1_scales="per-expert") == \
-        name.replace("-K2-REFIT", "-K2-PerExpertGU-REFIT")
+    assert naming.package_name("Qwen/Qwen4-35B-A3B", "mul1", 2, mc=mc, refit=True) == name
+    assert naming.repo_id("Qwen/Qwen4-35B-A3B", "mul1", 2, mc=mc, refit=True) == f"wrldsuksgo2mars/{name}"
 
 
 @pytest.mark.parametrize("codebook", ["MCG", "mc-g", "", "mul 1", "mul1/x", "fitq."])
@@ -89,7 +88,7 @@ def test_package_names_refuse_a_codebook_that_is_not_text(codebook):
 
 @pytest.mark.parametrize("bits", [0, -4, True, 4.0, "4", None])
 def test_package_names_refuse_an_invalid_expert_width(bits):
-    with pytest.raises(ValueError, match="invalid codebook .*, expert width .* or fc1 scales"):
+    with pytest.raises(ValueError, match="invalid codebook .* or expert width"):
         naming.package_name("org/Model", "mcg", bits, mc=True)
 
 
@@ -141,11 +140,11 @@ def test_the_recipe_lists_its_codebooks(snapshot, tmp_path):
 
 # One pass, three packages, through the CLI functions.
 
-def complete(base, snapshot, codebooks, workers, refit_scales=0):
+def complete(base, snapshot, codebooks, workers, refit_scales=0, input_scales=None):
     """A complete run: (recipe, root, output parent, result, the tool record it ran under)."""
     root, output = base / "root", base / "output"
     recipe = cli.Recipe.load(tiny.write_recipe(base / "recipe.toml", snapshot, output, codebooks=list(codebooks),
-                                               refit_scales=refit_scales))
+                                               refit_scales=refit_scales, input_scales=input_scales))
     with pytest.MonkeyPatch.context() as patch:
         # The container sees no Git metadata of a worktree: the run records the commit it is told.
         patch.setenv("MCQ_TOOL_COMMIT", TOOL_COMMIT)
@@ -310,6 +309,77 @@ def normalized(document, *, files=()):
     return document
 
 
+def test_the_fitq_core_keeps_input_scales_per_matrix_and_routed_experts_store_signs(triple, snapshot):
+    """The run takes the panel's held-out records for the gate: each core projection stores its own scales where the
+    held-out errors favour them (the stand-in's rule), signs elsewhere; routed experts always store signs."""
+    _, root, output, _, _ = triple
+    adapter, plan = plan_of(snapshot, "fitq")
+    units = {module.name: unit for unit in adapter.units() for module in adapter.modules(unit)}
+    with (output / NAMES["fitq"] / "per-module-errors.csv").open(newline="") as file:
+        gates = {(row["module"], int(row["bits"])): row["input_scale_gate"] for row in csv.DictReader(file)}
+    kept = collections.Counter()
+    for entry in plan.entries.values():
+        module, suffix = entry.name.rsplit(".", 1)
+        if suffix != "suh" or module not in plan.modules:
+            continue
+        values = np.frombuffer(stored_bytes(output / NAMES["fitq"], plan, entry), dtype="<f2")
+        expert = plan.modules[module].expert
+        kept[expert, float(values[0])] += 1
+        assert (values == values[0]).all()
+        for bits in plan.modules[module].bits:
+            assert bool(gates[module, bits]) is not expert
+            if not expert:
+                gate = json.loads(gates[module, bits])
+                # The drafter pairs each position with the next token: one row fewer per prompt.
+                shifted = sum(tiny.PROMPTS) - adapter.tokens(units[module])
+                assert shifted in (0, len(tiny.PROMPTS))
+                assert gate["rows"] == sum(tiny.HELDOUT) - (len(tiny.HELDOUT) if shifted else 0)
+                assert (gate["own"]["exact"] < 1) == (values[0] == 2)
+    assert kept[False, 2.0] and kept[False, 1.0] and kept[True, 1.0] and not kept[True, 2.0]
+
+
+def test_the_recipe_names_signs_only_in_its_identity_and_takes_it_for_fitq_alone(tmp_path, snapshot):
+    path = tmp_path / "recipe.toml"
+
+    def load(**options):
+        return cli.Recipe.load(tiny.write_recipe(path, snapshot, tmp_path / "output", **options))
+    gated = load(codebook="fitq")
+    assert gated.input_scales == "gated" and "input_scales" not in gated.identity()
+    assert load(codebook="fitq", input_scales="gated").identity() == gated.identity()
+    signs = load(codebook="fitq", input_scales="signs")
+    assert signs.identity() == dict(gated.identity(), input_scales="signs")
+    source = sourcing.SnapshotSource(snapshot)
+    assert [cli.packages(recipe, source, tmp_path)[0].codec().gates_input_scales for recipe in (gated, signs)] == [True, False]
+    with pytest.raises(ValueError, match="input_scales is one of"):
+        load(codebook="fitq", input_scales="own")
+    with pytest.raises(ValueError, match="mul1 has no input scales"):
+        cli.packages(load(codebooks=["fitq", "mul1"], input_scales="signs"), source, tmp_path)
+
+
+def test_a_signs_only_pass_stores_signs_everywhere_and_encodes_the_core_once(snapshot, singles, tmp_path):
+    """No held-out record is replayed, the Hessians are the gated pass's, and only the core ``suh`` differ."""
+    before = collections.Counter(tiny.CALLS)
+    _, root, output, _, _ = complete(tmp_path, snapshot, ("fitq",), workers=1, input_scales="signs")
+    calls = collections.Counter(tiny.CALLS) - before
+    _, gated_root, gated_output, _, _ = singles["fitq"]
+    _, plan = plan_of(snapshot, "fitq")
+    core = [module for module in plan.modules.values() if not module.expert]
+    assert [calls["fitq", bits] for bits in (8, 6)] == [sum(bits in module.bits for module in core) for bits in (8, 6)]
+    changed = set()
+    for entry in plan.entries.values():
+        ours, theirs = (stored_bytes(base / NAMES["fitq"], plan, entry) for base in (output, gated_output))
+        if entry.name.endswith(".suh"):
+            assert (np.frombuffer(ours, dtype="<f2") == 1).all(), entry.name
+        if ours != theirs:
+            changed.add(entry.name)
+    assert changed and all(name.endswith(".suh") and not plan.modules[name[:-4]].expert for name in changed)
+    with (output / NAMES["fitq"] / "per-module-errors.csv").open(newline="") as file:
+        assert not any(row.get("input_scale_gate") for row in csv.DictReader(file))
+    for path in sorted((root / "journal/layers").iterdir()):
+        ours, theirs = (json.loads((base / "journal/layers" / path.name).read_text())["evidence"] for base in (root, gated_root))
+        assert all(ours.get(key) == theirs.get(key) for key in ("hessians", "routes", "route_rows"))
+
+
 def test_each_package_is_what_a_single_codebook_run_writes(triple, singles):
     _, triple_root, output, _, _ = triple
     joint = {path.stem: json.loads(path.read_text()) for path in (triple_root / "journal/layers").iterdir()}
@@ -332,11 +402,12 @@ def test_each_package_is_what_a_single_codebook_run_writes(triple, singles):
                 assert single["meta"]["provenance"] == dict(single_provenance, codebook=codebook, expert_bits=4)
                 assert both["meta"]["provenance"] == dict(joint_provenance, codebook=codebook, expert_bits=4)
             assert normalized(single, files=differing) == normalized(both, files=differing), name
-        # One calibration: the same Hessians, routes and boundaries; this codebook's encodes alone.
+        # One calibration: the same Hessians and routes; this codebook's encodes alone. The boundaries agree where
+        # both runs replay the held-out records, which only a FITQ run does.
         for path in sorted((root / "journal/layers").iterdir()):
             layer = json.loads(path.read_text())["evidence"]
             other = joint[path.stem]["evidence"]
-            for key in ("hessians", "frontier", "routes", "route_rows"):
+            for key in ("hessians", "routes", "route_rows", *(["frontier"] if codebook == "fitq" else [])):
                 assert layer.get(key) == other.get(key), (path.stem, key)
             assert layer["modules"] == {key: value for key, value in other["modules"].items()
                                         if key.startswith(codebook + ":")}
@@ -474,39 +545,6 @@ def test_a_recipe_entry_may_name_its_own_expert_width(snapshot, tmp_path):
             cli.Recipe.load(path)
 
 
-def test_a_fitq_entry_may_give_routed_gate_and_up_per_expert_input_scales(snapshot, tmp_path, monkeypatch):
-    """Research only (#797): a FITQ table may set expert_fc1_scales = "per-expert". The package is a separate one
-    (its own name and evidence key, so it sits beside the standard package of the same width), and its codec takes
-    no shared gate / up vector, so each expert's gate and up store their own scales. Any other codebook or value
-    is refused; the standard entry stays shared."""
-    entries = ["fitq", {"codebook": "fitq", "expert_bits": 4, "expert_fc1_scales": "per-expert"}]
-    path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebooks=entries)
-    recipe = cli.Recipe.load(path)
-    assert recipe.variants() == [("fitq", 4), ("fitq", 4)]
-    rows = cli.packages(recipe, sourcing.SnapshotSource(snapshot), tmp_path / "root")
-    assert [row.fc1_scales for row in rows] == ["shared", "per-expert"]
-    assert rows[1].name == NAMES["fitq"].replace("-K4-MC", "-K4-PerExpertGU-MC") != rows[0].name
-    assert [cli._output_key(recipe, row) for row in rows] == ["fitq", "fitq-per-expert-gu"]
-    assert naming.package_name("Qwen/Qwen4-35B-A3B", "fitq", 2, mc=True, fc1_scales="per-expert") == \
-        "Qwen4-35B-A3B-FITQp-K2-PerExpertGU-MC"
-    with pytest.raises(ValueError):
-        naming.package_name("Qwen/Qwen4-35B-A3B", "fitq", 2, mc=True, fc1_scales="per-layer")
-    shared, research = (row.codec() for row in rows)
-    assert shared.shares_input_scales and not research.shares_input_scales
-    assert research.name == shared.name == "fitq"          # one core encode serves both packages
-    with pytest.raises(ValueError, match="takes expert_fc1_scales 'shared', not"):
-        encode.ForkCodec("mul1", expert_fc1_scales="per-expert")
-    text = path.read_text()
-    line = 'expert_fc1_scales = "per-expert"'
-    for replacement in ('expert_fc1_scales = "shared"', 'expert_fc1_scales = "per-layer"', 'expert_fc1_scales = true'):
-        path.write_text(text.replace(line, replacement))
-        with pytest.raises(ValueError, match="invalid recipe field types"):
-            cli.Recipe.load(path)
-    path.write_text(text.replace('codebook = "fitq", expert_bits = 4', 'codebook = "mul1", expert_bits = 4'))
-    with pytest.raises(ValueError, match="invalid recipe field types"):
-        cli.Recipe.load(path)
-
-
 @pytest.fixture(scope="module")
 def widths(snapshot, tmp_path_factory):
     return complete(tmp_path_factory.mktemp("widths"), snapshot, WIDTHS, workers=2)
@@ -568,10 +606,10 @@ def test_verify_takes_a_package_name_when_a_codebook_has_two(widths, monkeypatch
         assert json.loads((root / "packages" / name / "verification.json").read_text()) == report
 
 
-# The scale refit (#780): one pass writes every package without and with the refit, from the same encodes.
+# The scale refit (#780): one pass writes every MCG and MUL1 package without and with the refit, from the same encodes,
+# and the FITQ package, whose encode always refits, once.
 
-REFIT = {codebook: NAMES[codebook].replace("-K4-MC", "-K4-REFIT-MC") for codebook in CODEBOOKS}
-SCALE = {"mcg": "svh", "mul1": "svh", "fitq": "fitq_srow"}       # what the stand-in's refit changes
+REFIT = {codebook: NAMES[codebook].replace("-K4-MC", "-K4-REFIT-MC") for codebook in ("mcg", "mul1")}
 
 
 @pytest.fixture(scope="module")
@@ -593,17 +631,18 @@ def test_the_recipe_writes_each_package_without_and_with_the_refit(snapshot, tmp
     rows = cli.packages(recipe, sourcing.SnapshotSource(snapshot), tmp_path / "root")
     assert [(row.codebook, row.name, row.refit, cli._output_key(recipe, row)) for row in rows] == [
         ("mcg", NAMES["mcg"], False, "mcg"), ("mcg", REFIT["mcg"], True, "mcg-refit"),
-        ("fitq", NAMES["fitq"], False, "fitq"), ("fitq", REFIT["fitq"], True, "fitq-refit")]
+        ("fitq", NAMES["fitq"], None, "fitq")]
     assert recipe.identity()["refit_scales"] == 3
     path.write_text(path.read_text().replace("refit_scales = 3\n", ""))
     assert [row.refit for row in cli.packages(cli.Recipe.load(path), sourcing.SnapshotSource(snapshot),
-                                              tmp_path / "root")] == [False, False]
+                                              tmp_path / "root")] == [None, None]
 
 
 def test_one_encode_writes_the_package_without_and_with_the_refit(refitted, snapshot):
     (_, _, off_output, off_result, _), off_calls = refitted[0]
     (_, root, output, result, _), calls = refitted[2]
-    assert list(result["packages"]) == [name for codebook in CODEBOOKS for name in (NAMES[codebook], REFIT[codebook])]
+    assert list(result["packages"]) == [name for codebook in CODEBOOKS
+                                        for name in (NAMES[codebook], REFIT.get(codebook)) if name]
     assert calls == off_calls and sum(calls.values()) > 0             # no encode twice
     run = json.loads((root / "run.json").read_text())
     for codebook in CODEBOOKS:
@@ -612,6 +651,10 @@ def test_one_encode_writes_the_package_without_and_with_the_refit(refitted, snap
         assert plain.keys() == off.keys()
         differing = {name for name in plain if plain[name] != off[name]}
         assert differing <= PROVENANCE_FILES and "per-module-errors.csv" not in differing
+        if codebook not in REFIT:
+            metadata = json.loads((output / NAMES[codebook] / mc_package.mc_manifest.FILES["original"][2]).read_text())
+            assert metadata["meta"]["provenance"] == dict(run["provenance"], codebook=codebook, expert_bits=4)
+            continue
         # With the refit: the same codes and every other byte; only the refitted scale tensors differ.
         adapter, plan = plan_of(snapshot, codebook)
         refit_dir, plain_dir = output / REFIT[codebook], output / NAMES[codebook]
@@ -619,7 +662,7 @@ def test_one_encode_writes_the_package_without_and_with_the_refit(refitted, snap
         for entry in plan.entries.values():
             a, b = stored_bytes(plain_dir, plan, entry), stored_bytes(refit_dir, plan, entry)
             module = entry.name.rsplit(".", 1)
-            if module[-1] == SCALE[codebook] and module[0] in plan.modules:
+            if module[-1] == "svh" and module[0] in plan.modules:
                 moved += a != b
             else:
                 assert a == b, entry.name
@@ -634,7 +677,7 @@ def test_one_encode_writes_the_package_without_and_with_the_refit(refitted, snap
         assert errors[0] != errors[1]
     keys = {key.split(":")[0] for path in (root / "journal/layers").iterdir()
             for key in json.loads(path.read_text())["evidence"]["modules"]}
-    assert keys == {*CODEBOOKS, *(f"{codebook}-refit" for codebook in CODEBOOKS)}
+    assert keys == {*CODEBOOKS, *(f"{codebook}-refit" for codebook in REFIT)}
 
 
 def test_package_scales_must_match_the_encode():
@@ -671,22 +714,3 @@ def test_packages_of_one_codebook_and_width_differ_in_their_scales():
         outputs = [calibrate.Output(codec, sink, name=f"p{index}", scales=value) for index, value in enumerate(scales)]
         with pytest.raises(ValueError, match="differ in their scales"):
             calibrate.CausalPass(None, None, None, outputs, contract=None, profile=None, device="cpu")
-
-
-def test_the_research_package_encodes_its_own_experts_and_shares_them_with_its_refit(snapshot, tmp_path):
-    """FITQp with the research per-expert gate / up scales beside the standard package, the refit on: four packages
-    from one pass. The plain and refitted packages of one kind share every encode, so they store the same routed
-    gate / up suh; the research package's experts are their own encode (no shared vector), so its routed gate / up
-    suh differ from the standard package's."""
-    entries = ["fitq", {"codebook": "fitq", "expert_bits": 4, "expert_fc1_scales": "per-expert"}]
-    _, _, output, result, _ = complete(tmp_path, snapshot, entries, workers=2, refit_scales=2)
-    research = NAMES["fitq"].replace("-K4-MC", "-K4-PerExpertGU-MC")
-    names = [NAMES["fitq"], REFIT["fitq"], research, research.replace("-K4-PerExpertGU-MC", "-K4-PerExpertGU-REFIT-MC")]
-    assert list(result["packages"]) == names
-    _, plan = plan_of(snapshot, "fitq")
-    entries = [entry for entry in plan.entries.values()
-               if entry.name.endswith((".gate_proj.suh", ".up_proj.suh")) and ".experts." in entry.name]
-    assert entries
-    for entry in entries:
-        shared, shared_refit, own, own_refit = (stored_bytes(output / name, plan, entry) for name in names)
-        assert shared == shared_refit and own == own_refit and shared != own, entry.name

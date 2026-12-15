@@ -239,6 +239,7 @@ class Adapter:
     original_core_dtype = ORIGINAL_CORE_DTYPE
     reference_bar = REFERENCE_BAR
     whole_documents = False             # windowed calibration only (see _template.Adapter.whole_documents)
+    split_inputs = None                 # undeclared: FITQ rotation stays 128 (see _template.Adapter.split_inputs)
     numerics = ops.Numerics()
     """The L1b-frozen switches of the calibration forward; part of the numeric identity."""
     candidate_gamma_contract = grouped.CANDIDATE_GAMMA_CONTRACT

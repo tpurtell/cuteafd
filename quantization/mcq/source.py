@@ -150,14 +150,12 @@ class Extent:
 class ReadUnit:
     """What one ``take`` loads into RAM: one layer's core, one small group of experts, or (``native``)
     a part of a native table too large for the core unit: written as it is and shown to the
-    adapter's ``gather``. A ``scales`` unit reads an expert group a first time, before its encode,
-    for the layer's shared input scales (``calibrate.read_plan``)."""
+    adapter's ``gather``."""
     id: str
     extents: tuple[Extent, ...]
     layer: str = ""
     native: bool = False
     keep_original: bool = False  # Copy this expert group into original before fitting it.
-    scales: bool = False         # A second read of an expert group, for the layer's input scales only.
 
     @property
     def nbytes(self):

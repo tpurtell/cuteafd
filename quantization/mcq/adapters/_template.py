@@ -75,6 +75,10 @@ class Adapter:
     records in query blocks with the vendor's own selection (indexer/top-k, sliding windows), memory bounded; a pilot
     through the first long-attention layer and a preflight probe past the selection cutoff have run. A recipe in
     ``long_context = "full"`` mode (the default) is refused until it is set."""
+    split_inputs = None
+    """Name patterns (``re.fullmatch``) of the matrices whose input an engine layout splits across GPUs (tensor
+    parallel): those keep the 128 rotation under ``rotation = "wide"`` (#843, ``rotation.py``). ``()`` declares none;
+    None (undeclared) refuses ``"wide"``."""
     numeric_files = (__file__,)
     """Hashed into the numeric identity: this file and every vendor source file whose arithmetic
     the adapter executes (the imported model implementation), as paths."""

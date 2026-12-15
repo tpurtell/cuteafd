@@ -37,6 +37,7 @@ import shlex
 import subprocess
 
 from . import source as sourcing
+from . import rotation as rotating
 from .adapters import Module
 from .writer import (DTYPE_CODES, PLAIN_CONFIG, PLAIN_INDEX, PLAIN_QUANTIZE, PLAIN_STORAGE, file_layout,
                      package as mc_package, plain_metadata, storage_entry)
@@ -48,7 +49,7 @@ MC_FILES = (file_layout.MC_MANIFEST, *(index for view, index in file_layout.INDE
 COMPARE_BYTES = 8 << 20
 # What the loader reads from a storage record, and from each declaration.
 STORAGE_KEYS = ("quant_format", "bits_per_weight", "in_features", "out_features", "stored_out_features",
-                "mcg_multiplier", "mul1_multiplier", "codebook")
+                "mcg_multiplier", "mul1_multiplier", "codebook", "rotation")
 QUANTIZE_KEYS = ("method", "codebook", "out_scales", "group_size", "desc_act", "lm_head")
 OPTIONAL_KEYS = ("codebook_multiplier", "sym")
 
@@ -206,7 +207,7 @@ def loader_view(entry):
     return view
 
 
-def writer_agreement(discovered, document, codebook, view_config=lambda config: config):
+def writer_agreement(discovered, document, codebook, view_config=lambda config: config, *, rotation=rotating.NARROW):
     """The plain writer's metadata for the discovered inventory against the package's own.
 
     ``document`` is the source ``config.json``; ``codebook`` the registry
@@ -220,7 +221,7 @@ def writer_agreement(discovered, document, codebook, view_config=lambda config: 
     for name, entry in discovered.storage.items():
         module = Module(name, entry["in_features"], entry["out_features"], (entry["bits_per_weight"],), expert=True)
         modules[name] = module
-        storage[name] = storage_entry(codebook, module, entry["bits_per_weight"])
+        storage[name] = storage_entry(codebook, module, entry["bits_per_weight"], rotation)
         if loader_view(storage[name]) != loader_view(entry):
             raise ValueError(f"{name}: the writer's storage record {loader_view(storage[name])} differs from "
                              f"the package's {loader_view(entry)}")
