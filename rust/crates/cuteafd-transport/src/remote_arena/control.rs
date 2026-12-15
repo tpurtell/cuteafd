@@ -245,6 +245,9 @@ pub enum RemoteArenaControlResponse {
         /// The rank's reply-ref table digest; present exactly for `owner == ReplyRef`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_ref_digest: Option<TableDigest>,
+        /// Responder's effective RDMA port rate (`min(link_gbps, pcie_gbps)`) in Mb/s, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port_rate_mbps: Option<u64>,
     },
     Refused {
         worker_session_id: u64,
@@ -509,6 +512,8 @@ pub struct ResponderEndpoint<R: ArenaRegistrar> {
     pub rdma_port: u32,
     pub gid_index: u32,
     pub caps: CuteafdRemoteArenaCaps,
+    /// Effective RDMA port rate (`min(link_gbps, pcie_gbps)`) in Mb/s, when known.
+    pub port_rate_mbps: Option<u64>,
 }
 
 /// Spark-side verbs & THP driver abstraction (real `NativeLibrary` or deterministic mock fabric).
@@ -596,7 +601,7 @@ impl Drop for NativeResponderQpSet {
 /// Production Spark responder driver backed by `libcuteafd_native` and Linux 2 MiB THP.
 pub struct NativeRemoteArenaResponderDriver {
     library: Arc<NativeLibrary>,
-    ctx: Mutex<Option<Arc<NativeArenaContext>>>,
+    ctx: Mutex<Option<(Arc<NativeArenaContext>, Option<u64>)>>,
 }
 
 impl NativeRemoteArenaResponderDriver {
@@ -607,25 +612,30 @@ impl NativeRemoteArenaResponderDriver {
         }
     }
 
-    fn resolve_selection(stream: &TcpStream) -> Result<RdmaSelection, RemoteArenaError> {
+    fn resolve_selection(stream: &TcpStream) -> Result<(RdmaSelection, Option<u64>), RemoteArenaError> {
         let report = fabric::discover()
             .map_err(|e| RemoteArenaError::Backend(format!("RDMA fabric discovery failed: {e:#}")))?;
-        fabric::select_rdma_for_stream(&report.ports, stream).map_err(|e| {
+        let selection = fabric::select_rdma_for_stream(&report.ports, stream).map_err(|e| {
             RemoteArenaError::Backend(format!(
                 "RDMA route selection for RemoteArena responder stream failed: {e:#}"
             ))
-        })
+        })?;
+        let port_rate_mbps = fabric::effective_port_mbps(&report.ports, &selection);
+        Ok((selection, port_rate_mbps))
     }
 
-    fn get_or_open_context(&self, stream: &TcpStream) -> Result<Arc<NativeArenaContext>, RemoteArenaError> {
+    fn get_or_open_context(
+        &self,
+        stream: &TcpStream,
+    ) -> Result<(Arc<NativeArenaContext>, Option<u64>), RemoteArenaError> {
         let mut guard = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard.as_ref() {
-            return Ok(Arc::clone(existing));
+        if let Some((existing, rate)) = guard.as_ref() {
+            return Ok((Arc::clone(existing), *rate));
         }
-        let selection = Self::resolve_selection(stream)?;
+        let (selection, port_rate_mbps) = Self::resolve_selection(stream)?;
         let opened = NativeArenaContext::open(Arc::clone(&self.library), selection)?;
-        *guard = Some(Arc::clone(&opened));
-        Ok(opened)
+        *guard = Some((Arc::clone(&opened), port_rate_mbps));
+        Ok((opened, port_rate_mbps))
     }
 }
 
@@ -641,7 +651,7 @@ impl RemoteArenaResponderDriver for NativeRemoteArenaResponderDriver {
         &self,
         stream: &TcpStream,
     ) -> Result<ResponderEndpoint<Self::Registrar>, RemoteArenaError> {
-        let ctx = self.get_or_open_context(stream)?;
+        let (ctx, port_rate_mbps) = self.get_or_open_context(stream)?;
         let sel = ctx.selection().clone();
         let caps = ctx.caps();
         let registrar = Arc::new(NativeArenaRegistrar::from_context(ctx));
@@ -651,6 +661,7 @@ impl RemoteArenaResponderDriver for NativeRemoteArenaResponderDriver {
             rdma_port: sel.port,
             gid_index: sel.gid_index,
             caps,
+            port_rate_mbps,
         })
     }
 
@@ -1387,6 +1398,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             negotiated_depth: depth,
             qp_sets: ready_qps,
             reply_ref_digest,
+            port_rate_mbps: endpoint.port_rate_mbps.filter(|&mbps| mbps > 0),
         };
         if let Err(err) = write_len_frame(stream, &ready) {
             // Destroy staged QPs FIRST, then abort arena cleanly (restoring prepopulated THP for Engram).
@@ -2090,6 +2102,8 @@ pub struct AttachedKvRank<B: RemoteArenaBackend> {
     pub gid_index: u32,
     pub mtu: u32,
     pub negotiated_depth: u32,
+    /// Responder's effective RDMA port rate (`min(link_gbps, pcie_gbps)`) in Mb/s, when reported.
+    pub port_rate_mbps: Option<u64>,
     pub engine: RemoteArenaEngine<B>,
 }
 
@@ -2716,6 +2730,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 negotiated_depth,
                 qp_sets,
                 reply_ref_digest,
+                port_rate_mbps,
                 ..
             } => {
                 if worker_session_id != peer.worker_session_id {
@@ -2791,6 +2806,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                     negotiated_depth,
                     remote_qps: qp_sets,
                     reply_ref_digest,
+                    port_rate_mbps: port_rate_mbps.filter(|&mbps| mbps > 0),
                     kv_backend,
                     decode_backend: dec_backend,
                     prefill_backend: pre_backend,
@@ -2832,6 +2848,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 gid_index: c.gid_index,
                 mtu: c.mtu,
                 negotiated_depth: c.negotiated_depth,
+                port_rate_mbps: c.port_rate_mbps,
                 engine: c.engine,
             })
             .collect())
@@ -2955,6 +2972,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 mtu: entry.mtu,
                 negotiated_depth: entry.negotiated_depth,
                 reply_ref_digest: entry.reply_ref_digest,
+                port_rate_mbps: entry.port_rate_mbps,
                 engine,
             });
         }
@@ -3225,6 +3243,7 @@ struct StagedStartRank<B> {
     negotiated_depth: u32,
     remote_qps: ReadyQpSets,
     reply_ref_digest: Option<TableDigest>,
+    port_rate_mbps: Option<u64>,
     kv_backend: Option<B>,
     decode_backend: Option<B>,
     prefill_backend: Option<B>,
@@ -3286,6 +3305,7 @@ struct CommittedStartRank<B: RemoteArenaBackend> {
     mtu: u32,
     negotiated_depth: u32,
     reply_ref_digest: Option<TableDigest>,
+    port_rate_mbps: Option<u64>,
     engine: RemoteArenaEngine<B>,
 }
 
@@ -3423,6 +3443,8 @@ pub mod test_fabric {
         recycled_responder_rkeys: Vec<u32>,
         responder_deregister_count: usize,
         live_responder_qp_sets: usize,
+        /// Optional simulated effective port rate (Mb/s) per responder rank for pacing tests.
+        responder_port_rate_mbps: HashMap<usize, u64>,
     }
 
     /// Shared in-memory mock RDMA fabric executing real byte-level RDMA READ/WRITE between live
@@ -3469,6 +3491,20 @@ pub mod test_fabric {
         /// Makes every responder `open_for_stream` fail while set.
         pub fn set_refuse_responder_open(&self, refuse: bool) {
             self.refuse_responder_open.store(refuse, Ordering::Relaxed);
+        }
+
+        /// Sets the simulated effective RDMA port rate (Mb/s) reported by responder `rank`
+        /// in `RemoteArenaReady`.
+        pub fn set_responder_port_rate_mbps(&self, rank: usize, mbps: Option<u64>) {
+            let mut tables = self.tables.lock().unwrap();
+            match mbps {
+                Some(v) => {
+                    tables.responder_port_rate_mbps.insert(rank, v);
+                }
+                None => {
+                    tables.responder_port_rate_mbps.remove(&rank);
+                }
+            }
         }
 
         /// Applies `fault` to the READs of the first rank whose rkey a READ names from now on.
@@ -3691,6 +3727,14 @@ pub mod test_fabric {
             if self.fabric.refuse_responder_open.load(Ordering::Relaxed) {
                 return Err(RemoteArenaError::Backend("mock responder open refused".into()));
             }
+            let port_rate_mbps = self
+                .fabric
+                .tables
+                .lock()
+                .unwrap()
+                .responder_port_rate_mbps
+                .get(&self.rank)
+                .copied();
             Ok(ResponderEndpoint {
                 registrar: Arc::new(MockResponderRegistrar {
                     fabric: Arc::clone(&self.fabric),
@@ -3700,6 +3744,7 @@ pub mod test_fabric {
                 rdma_port: 1,
                 gid_index: 3,
                 caps: MockControlFabric::mock_caps(),
+                port_rate_mbps,
             })
         }
 
@@ -5098,6 +5143,7 @@ mod tests {
                                     ..Default::default()
                                 },
                                 reply_ref_digest: None,
+                                port_rate_mbps: None,
                             },
                         );
                         // Read Commit and reply Error!
@@ -5885,6 +5931,7 @@ mod tests {
                                         ..Default::default()
                                     },
                                     reply_ref_digest: None,
+                                    port_rate_mbps: None,
                                 },
                             );
                             let _: Result<RemoteArenaControlRequest, _> = read_len_frame(&mut stream);
@@ -5942,6 +5989,7 @@ mod tests {
                                         ..Default::default()
                                     },
                                     reply_ref_digest: None,
+                                    port_rate_mbps: None,
                                 },
                             );
                             if matches!(
@@ -6584,5 +6632,48 @@ mod tests {
             Err(RemoteArenaControlError::ReplyRefDigest { rank: 0, .. })
         ));
         assert_eq!(unregistered_thp_bytes(), 0);
+    }
+
+    #[test]
+    fn attach_kv_round_trips_responder_port_rate_mbps_and_normalizes_zero_to_none() {
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        fabric.set_responder_port_rate_mbps(0, Some(100_000));
+        fabric.set_responder_port_rate_mbps(1, Some(0));
+        fabric.set_responder_port_rate_mbps(2, None);
+
+        let servers: Vec<_> = (0..3usize)
+            .map(|rank| {
+                let host = Arc::new(SparkRemoteArenaHost::new(
+                    rank,
+                    9500 + rank as u64,
+                    fabric.responder_driver(rank, false),
+                    None,
+                ));
+                LoopbackSparkControlServer::spawn(host)
+            })
+            .collect();
+        let peers: Vec<_> = servers
+            .iter()
+            .enumerate()
+            .map(|(rank, srv)| SparkControlPeer {
+                rank,
+                addr: srv.addr,
+                worker_session_id: 9500 + rank as u64,
+            })
+            .collect();
+
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let attached = client
+            .attach_kv(&peers, REMOTE_ARENA_THP_BYTES, EngineConfig::default())
+            .expect("attach_kv should succeed");
+        assert_eq!(attached[0].port_rate_mbps, Some(100_000));
+        assert_eq!(attached[1].port_rate_mbps, None);
+        assert_eq!(attached[2].port_rate_mbps, None);
+        drop(attached);
+        client
+            .release_owner_with_deadline(&peers, RemoteArenaOwner::Kv, "done", POST_COMMIT_RELEASE_DEADLINE)
+            .unwrap();
+        drop(servers);
     }
 }

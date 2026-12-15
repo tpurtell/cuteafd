@@ -99,6 +99,13 @@ pub fn resolve_coordinator_rdma_selection(peers: &[SocketAddr]) -> Result<RdmaSe
     })
 }
 
+/// Effective data rate (`min(link_gbps, pcie_gbps)`) in Mb/s for the coordinator's selected
+/// RDMA endpoint, or `None` if fabric sysfs metadata is unavailable or non-positive.
+pub fn coordinator_rdma_port_rate_mbps(selection: &RdmaSelection) -> Option<u64> {
+    let report = fabric::discover().ok()?;
+    fabric::effective_port_mbps(&report.ports, selection)
+}
+
 /// Collects authenticated [`SparkControlPeer`] records for every Spark peer in rank order from the
 /// active `worker_selection` peer seal table, failing closed if any rank lacks a sealed session ID.
 pub fn collect_peer_control_peers(peers: &[SocketAddr]) -> Result<Vec<SparkControlPeer>> {

@@ -21,6 +21,7 @@ pub mod g0;
 pub mod lifecycle;
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock;
+pub mod pacer;
 pub mod window;
 
 pub use cuteafd_core::remote_arena::{
@@ -75,6 +76,11 @@ pub use lifecycle::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use mock::{MockArenaRegistrar, MockFault, MockLocalMemory, MockRemoteArenaBackend};
+pub use pacer::{
+    read_sysfs_port_counters, PortPressureSample, SharedPortMonitor, SharedPortObservation,
+    SharedPortPacerConfig, SharedPortPressure, SharedPortPressureTracker, SharedPortState,
+    SysfsPortCounters,
+};
 pub use window::{
     drain_marker_wr_id, pack_wr_id, parse_drain_marker_wr_id, unpack_wr_id, CreditWindow,
     ErrorCqeOutcome, PostedWr, RetiredWr, TransferId, OP24_MAX, SEQ40_MAX,

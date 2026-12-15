@@ -143,6 +143,7 @@ pub struct MockRemoteArenaBackend {
     pub destroyed: bool,
     fail_destroy_set: bool,
     pub posted_local_regions: Vec<(RemoteArenaOpcode, u32)>,
+    rdma_port: Option<(String, u32)>,
 }
 
 impl MockRemoteArenaBackend {
@@ -178,6 +179,7 @@ impl MockRemoteArenaBackend {
             destroyed: false,
             fail_destroy_set: false,
             posted_local_regions: Vec::new(),
+            rdma_port: None,
         }
     }
 
@@ -213,7 +215,12 @@ impl MockRemoteArenaBackend {
             destroyed: false,
             fail_destroy_set: false,
             posted_local_regions: Vec::new(),
+            rdma_port: None,
         }
+    }
+
+    pub fn set_rdma_port(&mut self, device: impl Into<String>, port: u32) {
+        self.rdma_port = Some((device.into(), port));
     }
 
     pub fn remote_rkey(&self) -> u32 {
@@ -357,6 +364,12 @@ impl RemoteArenaBackend for MockRemoteArenaBackend {
 
     fn max_msg_sz(&self) -> u32 {
         self.max_msg_sz
+    }
+
+    fn rdma_port(&self) -> Option<(&str, u32)> {
+        self.rdma_port
+            .as_ref()
+            .map(|(device, port)| (device.as_str(), *port))
     }
 
     fn post(
@@ -2122,5 +2135,75 @@ VmFlags: rd wr mr mw me ac sd hg\n",
                 assert!(line.contains(token), "missing {token:?} in {line:?}");
             }
         }
+    }
+
+    #[test]
+    fn remote_arena_engine_accounts_own_port_write_and_read_posted_vs_completed_bytes() {
+        let dev = format!("mock-ra-own-{}", std::process::id());
+        let mut backend = MockRemoteArenaBackend::new(2, 16, 65_536, 65_536);
+        backend.auto_execute_on_post = false;
+        backend.set_rdma_port(dev.clone(), 1);
+        let rkey = backend.remote_rkey();
+        let mut engine = RemoteArenaEngine::with_failure_sink(
+            backend,
+            EngineConfig::default(),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+
+        let before = crate::traffic::local_port_own_bytes(&dev, 1);
+        assert_eq!(before, crate::traffic::LocalPortOwnBytes::default());
+
+        // Write posts immediately increment tx_bytes only.
+        let write_id = engine
+            .submit(
+                RemoteArenaOpcode::Write,
+                vec![TransferOp {
+                    local_region: 0,
+                    local_offset: 0,
+                    remote_offset: 0,
+                    rkey,
+                    bytes: 4096,
+                }],
+                None,
+            )
+            .unwrap();
+        let after_write_post = crate::traffic::local_port_own_bytes(&dev, 1);
+        assert_eq!(after_write_post.tx_bytes, 4096);
+        assert_eq!(after_write_post.rx_posted_bytes, 0);
+        assert_eq!(after_write_post.rx_completed_bytes, 0);
+
+        for qp in 0..engine.backend().num_qps() {
+            engine.backend_mut().complete_qp(qp, false);
+        }
+        assert!(engine.completed(write_id).unwrap());
+
+        // Read posts increment rx_posted_bytes before CQE retirement, and rx_completed_bytes after.
+        let read_id = engine
+            .submit(
+                RemoteArenaOpcode::Read,
+                vec![TransferOp {
+                    local_region: 0,
+                    local_offset: 4096,
+                    remote_offset: 0,
+                    rkey,
+                    bytes: 8192,
+                }],
+                None,
+            )
+            .unwrap();
+        let after_read_post = crate::traffic::local_port_own_bytes(&dev, 1);
+        assert_eq!(after_read_post.tx_bytes, 4096);
+        assert_eq!(after_read_post.rx_posted_bytes, 8192);
+        assert_eq!(after_read_post.rx_completed_bytes, 0);
+
+        for qp in 0..engine.backend().num_qps() {
+            engine.backend_mut().complete_qp(qp, false);
+        }
+        assert!(engine.completed(read_id).unwrap());
+        let after_read_done = crate::traffic::local_port_own_bytes(&dev, 1);
+        assert_eq!(after_read_done.tx_bytes, 4096);
+        assert_eq!(after_read_done.rx_posted_bytes, 8192);
+        assert_eq!(after_read_done.rx_completed_bytes, 8192);
     }
 }

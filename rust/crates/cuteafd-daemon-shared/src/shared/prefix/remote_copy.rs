@@ -26,7 +26,7 @@ use cuteafd_hostcache::copy::{CopyEngine, DeviceRange, Event, Stream};
 use cuteafd_hostcache::pool::{HostChunk, HostRange, PinnedMemory};
 use cuteafd_transport::remote_arena::{
     NativeArenaContext, NativeRemoteArenaBackend, RemoteArenaBackend, RemoteArenaEngine,
-    TransferId, TransferOp,
+    SharedPortMonitor, SharedPortPressure, SharedPortState, TransferId, TransferOp,
 };
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -63,16 +63,16 @@ pub struct ReadPacingConfig {
     pub max_read_chunk_bytes: usize,
 }
 
-/// Default completion-driven RDMA_READ pacing policy (measured on `raptor` 400 GbE coordinator
-/// with 100 GbE Sparks in #835):
-/// - `max_concurrent_read_ranks = 3`: caps concurrent 100 GbE Spark fan-in to 300 GbE, staying
-///   below `raptor`'s 400 GbE pause watermark **on an otherwise idle port** (concurrent
-///   shared-port or active-decode traffic is unmeasured and tracked in #852; `1x4` and `2x4` are
-///   unmeasured, and `3` is tuned for a 400 GbE coordinator with 100 GbE Sparks). In the live
-///   `1x6` sweep, 3 ranks at 4, 6, and 8 MiB all produced 0 pauses and 0 stalls, whereas 4 and 6
-///   ranks at 6 MiB stalled (`r4-b6m`: 1,306 pauses, 85 ms max; `r6-b6m`: 1,826 pauses, 130 ms
-///   max) and 2 ranks capped throughput at 21.8 GB/s; only the rank bound was shown to separate
-///   clean from stalled runs.
+/// Default completion-driven RDMA_READ pacing policy (fallback when link rates are unknown;
+/// live clusters derive `max_concurrent_read_ranks` via [`derive_idle_read_pacing`] and adapt to
+/// shared-port ingress via [`effective_read_pacing`], #835 / #852):
+/// - `max_concurrent_read_ranks = 3`: caps concurrent 100 GbE Spark fan-in to 300 GbE (75% of a
+///   400 GbE coordinator port), staying below `raptor`'s pause watermark on a dedicated port across
+///   `1×4`, `2×4`, `1×6`, and `2×6` (idle and same-server concurrent decode/prefill). In the live
+///   `1×6` sweep (#835), 3 ranks at 4, 6, and 8 MiB all produced 0 pauses and 0 stalls, whereas 4
+///   and 6 ranks at 6 MiB stalled (`r4-b6m`: 1,306 pauses, 85 ms max; `r6-b6m`: 1,826 pauses,
+///   130 ms max) and 2 ranks capped throughput at 21.8 GB/s; when co-tenant traffic shares the
+///   same coordinator port, [`effective_read_pacing`] dynamically paces reads down.
 /// - `max_inflight_read_bytes = 4 MiB`: lowest tested in-flight read byte cap at 3 ranks (4, 6,
 ///   and 8 MiB all achieved 0 pauses/0 stalls and 28.4–29.7 GB/s median on an idle port, with
 ///   4 MiB showing the tightest p95 in the `1x6` sweep).
@@ -88,6 +88,105 @@ pub const DEFAULT_READ_PACING: ReadPacingConfig = ReadPacingConfig {
     max_concurrent_read_ranks: 3,
     max_read_chunk_bytes: 512 * 1024,
 };
+
+/// Target aggregate Spark RDMA_READ ingress ceiling as a rational fraction (`3/4 = 75%`) of the
+/// coordinator's effective RDMA port rate on an otherwise idle port.
+///
+/// Matches #835's measured clean/stalled cliff on a 400 GbE coordinator with 100 GbE Sparks:
+/// `3 × 100 Gb/s = 300 Gb/s (75%)` ran clean (`0` pauses, `0` stalls), whereas `4 × 100 Gb/s =
+/// 400 Gb/s (100%)` triggered PFC pauses and adaptive retransmits (`r4-b6m`: 1,306 pauses,
+/// 85 ms max).
+const IDLE_READ_INGRESS_UTIL_NUM: u128 = 3;
+const IDLE_READ_INGRESS_UTIL_DEN: u128 = 4;
+
+/// Derives an idle-port [`ReadPacingConfig`] from the coordinator's effective RDMA port rate
+/// (`local_port_mbps`) and the participating Spark ranks' reported effective RDMA port rates
+/// (`peer_port_mbps`), keeping worst-case concurrent Spark ingress at or below 75% of coordinator
+/// RX capacity (`floor(local_mbps * 3 / (max_peer_mbps * 4)).max(1)`).
+///
+/// Falls back to [`DEFAULT_READ_PACING`] whenever the coordinator rate is unknown/zero, the peer
+/// list is empty, or any participating peer did not report a positive rate.
+pub fn derive_idle_read_pacing(
+    local_port_mbps: Option<u64>,
+    peer_port_mbps: &[Option<u64>],
+) -> ReadPacingConfig {
+    let Some(local_mbps) = local_port_mbps.filter(|&mbps| mbps > 0) else {
+        return DEFAULT_READ_PACING;
+    };
+    if peer_port_mbps.is_empty() {
+        return DEFAULT_READ_PACING;
+    }
+    let mut max_peer_mbps = 0u64;
+    for &rate in peer_port_mbps {
+        let Some(peer_mbps) = rate.filter(|&mbps| mbps > 0) else {
+            return DEFAULT_READ_PACING;
+        };
+        max_peer_mbps = max_peer_mbps.max(peer_mbps);
+    }
+    let numerator = u128::from(local_mbps).saturating_mul(IDLE_READ_INGRESS_UTIL_NUM);
+    let denominator = u128::from(max_peer_mbps).saturating_mul(IDLE_READ_INGRESS_UTIL_DEN);
+    let derived_ranks = (numerator / denominator)
+        .max(1)
+        .min(usize::MAX as u128) as usize;
+    ReadPacingConfig {
+        max_concurrent_read_ranks: derived_ranks,
+        ..DEFAULT_READ_PACING
+    }
+}
+
+/// Minimum WR chunk size (128 KiB, ~10 µs on 100 GbE) used when slicing RDMA_READs under
+/// shared-port contention so cross-root-complex GPUDirect P2P bursts stay below NIC PFC watermarks.
+const SHARED_PORT_READ_CHUNK_BYTES: usize = 128 * 1024;
+
+/// Adjusts an idle-port [`ReadPacingConfig`] for live shared-port fabric pressure (#852).
+///
+/// - [`SharedPortState::Dedicated`]: returns `idle` unchanged (full idle-port concurrency,
+///   in-flight window, and 512 KiB WR chunks).
+/// - [`SharedPortState::SharedActive`]: caps concurrent reading ranks to
+///   `(idle.max_concurrent_read_ranks / 3).max(1)` (`1` rank on a 400 GbE / 100 GbE cluster),
+///   WR slice size to `min(idle.max_read_chunk_bytes, 128 KiB)` (~10 µs wire bursts instead of
+///   41 µs 512 KiB bursts), and in-flight READ bytes to `2 * shared_chunk * shared_ranks`
+///   (`256 KiB` for 1 rank, clamped to `idle.max_inflight_read_bytes`).
+/// - [`SharedPortState::Congested`]: caps concurrent reading ranks to `1`, WR slice size to
+///   `min(idle.max_read_chunk_bytes, 128 KiB)`, and in-flight READ bytes to `1 * shared_chunk`
+///   (`128 KiB` serialized, clamped to `idle.max_inflight_read_bytes`) while hardware
+///   `roce_adp_retrans` is active.
+///
+/// If pressure escalates mid-restore after larger `512 KiB` WRs were already queued,
+/// `pump_paced_reads` issues any single oversized op strictly alone when `total_inflight == 0`
+/// without needing to re-split queued ops.
+pub fn effective_read_pacing(
+    idle: ReadPacingConfig,
+    pressure: SharedPortState,
+) -> ReadPacingConfig {
+    let idle_chunk = idle.max_read_chunk_bytes.max(1);
+    let idle_inflight = idle.max_inflight_read_bytes.max(1);
+    let shared_chunk = idle_chunk.min(SHARED_PORT_READ_CHUNK_BYTES).min(idle_inflight);
+    match pressure {
+        SharedPortState::Dedicated => ReadPacingConfig {
+            max_inflight_read_bytes: idle_inflight,
+            max_concurrent_read_ranks: idle.max_concurrent_read_ranks.max(1),
+            max_read_chunk_bytes: idle_chunk,
+        },
+        SharedPortState::SharedActive => {
+            let shared_ranks = (idle.max_concurrent_read_ranks / 3).max(1);
+            let shared_inflight = shared_chunk
+                .saturating_mul(2)
+                .saturating_mul(shared_ranks)
+                .min(idle_inflight);
+            ReadPacingConfig {
+                max_inflight_read_bytes: shared_inflight,
+                max_concurrent_read_ranks: shared_ranks,
+                max_read_chunk_bytes: shared_chunk,
+            }
+        }
+        SharedPortState::Congested => ReadPacingConfig {
+            max_inflight_read_bytes: shared_chunk,
+            max_concurrent_read_ranks: 1,
+            max_read_chunk_bytes: shared_chunk,
+        },
+    }
+}
 
 /// Validates the coordinator host's kernel page size against [`REMOTE_ARENA_DMABUF_ALIGN`] (4 KiB).
 ///
@@ -222,6 +321,10 @@ pub struct RemoteArenaCopyEngine<'a, B: RemoteArenaBackend = NativeRemoteArenaBa
     stream_last_seq: [u64; 2],
     stream_transfers: [VecDeque<PendingTransfer>; 2],
     read_pacing: ReadPacingConfig,
+    /// Optional lock-free shared-port pressure handle read via one relaxed atomic load per pump.
+    port_pressure: Option<Arc<SharedPortPressure>>,
+    /// Optional RAII background sysfs monitor updating `port_pressure`; stopped on drop.
+    port_monitor: Option<SharedPortMonitor>,
     /// Paced RDMA_READ queues indexed `[dev_slot][rank_idx]` so multi-GPU restores drain one
     /// destination GPU at a time without cross-root-complex P2P write contention.
     queued_read_ops: Vec<Vec<VecDeque<QueuedReadOp>>>,
@@ -462,6 +565,8 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             stream_last_seq: [0; 2],
             stream_transfers: [VecDeque::new(), VecDeque::new()],
             read_pacing: DEFAULT_READ_PACING,
+            port_pressure: None,
+            port_monitor: None,
             queued_read_ops: (0..num_dev_slots)
                 .map(|_| (0..num_ranks).map(|_| VecDeque::new()).collect())
                 .collect(),
@@ -510,6 +615,36 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
         self.read_pacing
     }
 
+    /// Current shared-port pressure state observed for this engine's coordinator RDMA port.
+    pub fn shared_port_state(&self) -> SharedPortState {
+        self.port_pressure
+            .as_ref()
+            .map_or(SharedPortState::Dedicated, |pressure| pressure.state())
+    }
+
+    /// Effective RDMA_READ pacing after applying live shared-port pressure to `read_pacing()`.
+    pub fn effective_read_pacing(&self) -> ReadPacingConfig {
+        effective_read_pacing(self.read_pacing, self.shared_port_state())
+    }
+
+    /// True when an off-path shared-port pressure handle or monitor is attached.
+    pub fn has_port_pressure_monitor(&self) -> bool {
+        self.port_monitor.is_some()
+    }
+
+    /// Attaches an externally driven [`SharedPortPressure`] handle (used in deterministic tests).
+    pub fn set_port_pressure(&mut self, pressure: Arc<SharedPortPressure>) {
+        self.port_monitor = None;
+        self.port_pressure = Some(pressure);
+    }
+
+    /// Attaches an RAII [`SharedPortMonitor`] whose background thread updates live read pacing
+    /// and stops cleanly when this engine drops.
+    pub fn attach_port_monitor(&mut self, monitor: SharedPortMonitor) {
+        self.port_pressure = Some(monitor.pressure());
+        self.port_monitor = Some(monitor);
+    }
+
     /// Total RDMA_READ bytes currently outstanding across all Spark ranks (posted in SQs or
     /// queued in per-rank engine `pending_ops`).
     pub fn outstanding_read_bytes(&self) -> usize {
@@ -537,7 +672,7 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             .map(|slot| self.read_device_ids[slot])
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    /// Replaces the engine's RDMA_READ pacing policy, failing closed if any bound is zero.
     pub fn set_read_pacing(&mut self, config: ReadPacingConfig) -> Result<()> {
         ensure!(
             config.max_inflight_read_bytes > 0
@@ -667,10 +802,11 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             return Ok(());
         }
 
+        let effective_pacing = self.effective_read_pacing();
         let slice_max_bytes = if d2h {
             max_msg_bytes
         } else {
-            max_msg_bytes.min(self.read_pacing.max_read_chunk_bytes.max(1))
+            max_msg_bytes.min(effective_pacing.max_read_chunk_bytes.max(1))
         };
 
         for &(reg_idx, host_piece, dev_piece) in &self.routed {
@@ -769,6 +905,7 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
                 }
             }
 
+            let effective_pacing = self.effective_read_pacing();
             let direct_dev_slot = if !multi_dev
                 && self.queued_read_count[0] == 0
                 && self.queued_read_count[1] == 0
@@ -794,8 +931,8 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
                             union_ranks += 1;
                         }
                     }
-                    total_bytes <= self.read_pacing.max_inflight_read_bytes
-                        && union_ranks <= self.read_pacing.max_concurrent_read_ranks
+                    total_bytes <= effective_pacing.max_inflight_read_bytes
+                        && union_ranks <= effective_pacing.max_concurrent_read_ranks
                 })
             } else {
                 None
@@ -879,9 +1016,9 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             }
             return Ok(0);
         }
-        let max_bytes = self.read_pacing.max_inflight_read_bytes.max(1);
-        let max_ranks = self
-            .read_pacing
+        let effective_pacing = self.effective_read_pacing();
+        let max_bytes = effective_pacing.max_inflight_read_bytes.max(1);
+        let max_ranks = effective_pacing
             .max_concurrent_read_ranks
             .max(1)
             .min(num_ranks);
@@ -950,6 +1087,13 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
                 } else if has_work {
                     idle_with_work += 1;
                 }
+            }
+
+            if active_ranks > max_ranks {
+                // Pacing tightened mid-restore (shared-port contention detected while more than
+                // `max_ranks` ranks were already in flight): let excess active ranks drain down
+                // to `<= max_ranks` before issuing additional refills.
+                break;
             }
 
             let idle_slots = max_ranks.saturating_sub(active_ranks);
@@ -1397,6 +1541,8 @@ impl<B: RemoteArenaBackend> Drop for RemoteArenaCopyEngine<'_, B> {
             TerminalState::Quiescent { .. } => true,
             TerminalState::Unproven { .. } => false,
         };
+        // Stop the off-path shared-port monitor before tearing down QPs/MRs (no DMA dependency).
+        drop(self.port_monitor.take());
         if !quiescent {
             std::mem::forget(std::mem::take(&mut self.owners));
             std::mem::forget(std::mem::take(&mut self.retained));
@@ -3384,6 +3530,428 @@ pub mod tests {
                 "queued stripes for ranks 3..5 must remain untouched after unproven drop"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn derive_idle_read_pacing_tracks_port_rate_ratios_and_safe_fallbacks() {
+        // Raptor (400G) + 100G Sparks across 3/4/6-rank clusters -> 3 concurrent ranks (300G <= 75% of 400G).
+        for n_ranks in [3usize, 4, 6] {
+            let peers = vec![Some(100_000); n_ranks];
+            let cfg = derive_idle_read_pacing(Some(400_000), &peers);
+            assert_eq!(cfg.max_concurrent_read_ranks, 3, "n_ranks={n_ranks}");
+            assert_eq!(cfg.max_inflight_read_bytes, DEFAULT_READ_PACING.max_inflight_read_bytes);
+            assert_eq!(cfg.max_read_chunk_bytes, DEFAULT_READ_PACING.max_read_chunk_bytes);
+        }
+
+        // 400G coordinator + 200G Sparks PCIe Gen5 x4 bound (126.031 Gb/s) -> 2 ranks (252G <= 300G).
+        assert_eq!(
+            derive_idle_read_pacing(Some(400_000), &[Some(126_031); 6]).max_concurrent_read_ranks,
+            2
+        );
+        // 400G coordinator + 200G peers -> 1 rank (200G <= 300G, avoids 2x200G=400G saturation).
+        assert_eq!(
+            derive_idle_read_pacing(Some(400_000), &[Some(200_000); 4]).max_concurrent_read_ranks,
+            1
+        );
+        // 200G coordinator + 100G Sparks -> 1 rank (100G <= 150G, avoids 2x100G=200G saturation).
+        assert_eq!(
+            derive_idle_read_pacing(Some(200_000), &[Some(100_000); 4]).max_concurrent_read_ranks,
+            1
+        );
+        // 200G coordinator + 50G peers -> 3 ranks (150G == 75% of 200G).
+        assert_eq!(
+            derive_idle_read_pacing(Some(200_000), &[Some(50_000); 6]).max_concurrent_read_ranks,
+            3
+        );
+        // 800G coordinator + 100G Sparks -> 6 ranks (600G == 75% of 800G).
+        assert_eq!(
+            derive_idle_read_pacing(Some(800_000), &[Some(100_000); 6]).max_concurrent_read_ranks,
+            6
+        );
+        // Equal or slower coordinator always allows at least 1 rank to make progress.
+        assert_eq!(
+            derive_idle_read_pacing(Some(100_000), &[Some(100_000); 4]).max_concurrent_read_ranks,
+            1
+        );
+        assert_eq!(
+            derive_idle_read_pacing(Some(100_000), &[Some(400_000); 2]).max_concurrent_read_ranks,
+            1
+        );
+        // Heterogeneous peers use the fastest peer's egress rate conservatively.
+        assert_eq!(
+            derive_idle_read_pacing(
+                Some(400_000),
+                &[Some(100_000), Some(100_000), Some(200_000), Some(100_000)]
+            )
+            .max_concurrent_read_ranks,
+            1
+        );
+
+        // Missing, zero, empty, or partial peer rates fall back cleanly to DEFAULT_READ_PACING.
+        assert_eq!(derive_idle_read_pacing(None, &[Some(100_000); 4]), DEFAULT_READ_PACING);
+        assert_eq!(derive_idle_read_pacing(Some(0), &[Some(100_000); 4]), DEFAULT_READ_PACING);
+        assert_eq!(derive_idle_read_pacing(Some(400_000), &[]), DEFAULT_READ_PACING);
+        assert_eq!(
+            derive_idle_read_pacing(Some(400_000), &[Some(100_000), None, Some(100_000)]),
+            DEFAULT_READ_PACING
+        );
+        assert_eq!(
+            derive_idle_read_pacing(Some(400_000), &[Some(100_000), Some(0)]),
+            DEFAULT_READ_PACING
+        );
+    }
+
+    #[test]
+    fn effective_read_pacing_scales_dedicated_shared_and_congested_tiers() {
+        // 400G coordinator + 100G Sparks (idle = 3 ranks, 4 MiB inflight, 512 KiB chunks).
+        assert_eq!(
+            effective_read_pacing(DEFAULT_READ_PACING, SharedPortState::Dedicated),
+            DEFAULT_READ_PACING
+        );
+        assert_eq!(
+            effective_read_pacing(DEFAULT_READ_PACING, SharedPortState::SharedActive),
+            ReadPacingConfig {
+                max_inflight_read_bytes: 256 * 1024,
+                max_concurrent_read_ranks: 1,
+                max_read_chunk_bytes: 128 * 1024,
+            }
+        );
+        assert_eq!(
+            effective_read_pacing(DEFAULT_READ_PACING, SharedPortState::Congested),
+            ReadPacingConfig {
+                max_inflight_read_bytes: 128 * 1024,
+                max_concurrent_read_ranks: 1,
+                max_read_chunk_bytes: 128 * 1024,
+            }
+        );
+
+        // 800G coordinator + 100G Sparks (idle = 6 ranks, 4 MiB inflight, 512 KiB chunks).
+        let idle_800g = derive_idle_read_pacing(Some(800_000), &[Some(100_000); 6]);
+        assert_eq!(idle_800g.max_concurrent_read_ranks, 6);
+        assert_eq!(
+            effective_read_pacing(idle_800g, SharedPortState::SharedActive),
+            ReadPacingConfig {
+                max_inflight_read_bytes: 512 * 1024,
+                max_concurrent_read_ranks: 2,
+                max_read_chunk_bytes: 128 * 1024,
+            }
+        );
+        assert_eq!(
+            effective_read_pacing(idle_800g, SharedPortState::Congested),
+            ReadPacingConfig {
+                max_inflight_read_bytes: 128 * 1024,
+                max_concurrent_read_ranks: 1,
+                max_read_chunk_bytes: 128 * 1024,
+            }
+        );
+
+        // Never exceeds idle_inflight or idle_chunk even on smaller custom configs.
+        let tiny = ReadPacingConfig {
+            max_inflight_read_bytes: 64 * 1024,
+            max_concurrent_read_ranks: 1,
+            max_read_chunk_bytes: 64 * 1024,
+        };
+        assert_eq!(effective_read_pacing(tiny, SharedPortState::SharedActive), tiny);
+        assert_eq!(effective_read_pacing(tiny, SharedPortState::Congested), tiny);
+    }
+
+    #[test]
+    fn shared_port_pressure_throttles_fast_path_mid_restore_and_recovers_byte_exact() -> Result<()> {
+        let total_bytes = 6 * REMOTE_ARENA_STRIPE_BYTES; // 12 MiB across 6 ranks (1 stripe/rank)
+        let (mut copy, shared, _failures) = make_mock_cluster_with_retained(
+            6,
+            2 * REMOTE_ARENA_STRIPE_BYTES,
+            &[(0x1000_0000, total_bytes, 0, false)],
+            vec![],
+            vec![],
+            None,
+        )?;
+        let chunk = copy.allocate_chunk(total_bytes)?;
+        let pattern: Vec<u8> = (0..total_bytes).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
+        shared.write(0, 0, &pattern);
+
+        // Store full 12 MiB to Spark ranks first.
+        copy.d2h(
+            Stream::Store,
+            DeviceRange { addr: 0x1000_0000, bytes: total_bytes },
+            HostRange { chunk: chunk.id, offset: 0, bytes: total_bytes },
+        )?;
+        copy.release_barrier(Stream::Store)?;
+
+        // Pause backend auto-execution so we can observe exact in-flight rank & byte envelopes.
+        for r in 0..6 {
+            copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
+        }
+        let pressure = Arc::new(SharedPortPressure::new(SharedPortState::SharedActive));
+        copy.set_port_pressure(Arc::clone(&pressure));
+        assert_eq!(copy.shared_port_state(), SharedPortState::SharedActive);
+
+        let complete_rank = |copy: &mut RemoteArenaCopyEngine<'_, MockRemoteArenaBackend>, r: usize| {
+            let nq = copy.rank_engine(r).backend().num_qps();
+            for qp in 0..nq {
+                copy.rank_engine_mut(r).backend_mut().complete_qp(qp, false);
+            }
+        };
+
+        // 1) Fast-path bypass check: a 3 MiB multi-rank restore would fit under Dedicated (3 ranks,
+        //    4 MiB), but under SharedActive (1 rank, 256 KiB inflight, 128 KiB chunks) MUST enter
+        //    the paced queue at <= 1 rank / <= 256 KiB.
+        shared.write(0, 0, &vec![0u8; total_bytes]);
+        copy.h2d(
+            Stream::Restore,
+            HostRange { chunk: chunk.id, offset: 0, bytes: 3 * 1024 * 1024 },
+            DeviceRange { addr: 0x1000_0000, bytes: 3 * 1024 * 1024 },
+        )?;
+        assert_eq!(copy.active_read_ranks(), 1);
+        assert!(copy.outstanding_read_bytes() <= 256 * 1024);
+        assert!(copy.queued_read_ops_len() > 0);
+        let ev1 = copy.record(Stream::Restore)?;
+        while !copy.completed(ev1)? {
+            assert!(copy.active_read_ranks() <= 1);
+            assert!(copy.outstanding_read_bytes() <= 256 * 1024);
+            for r in 0..6 {
+                complete_rank(&mut copy, r);
+            }
+        }
+        assert_eq!(shared.read(0, 0, 3 * 1024 * 1024), pattern[..3 * 1024 * 1024]);
+
+        // 2) Mid-restore dynamic tightening: start Dedicated (3 active ranks, 4 MiB in flight,
+        //    512 KiB queued chunks), then flip to Congested (1 rank, 128 KiB cap) mid-flight and
+        //    confirm excess ranks drain down cleanly to <= 1 rank (issuing already-queued 512 KiB
+        //    ops strictly one at a time via the oversized-alone path) and complete byte-exact!
+        pressure.set(SharedPortState::Dedicated);
+        shared.write(0, 0, &vec![0u8; total_bytes]);
+        copy.h2d(
+            Stream::Restore,
+            HostRange { chunk: chunk.id, offset: 0, bytes: total_bytes },
+            DeviceRange { addr: 0x1000_0000, bytes: total_bytes },
+        )?;
+        assert_eq!(copy.active_read_ranks(), 3);
+        assert!(copy.outstanding_read_bytes() <= 4 * 1024 * 1024);
+        let ev2 = copy.record(Stream::Restore)?;
+
+        // Flip to Congested mid-restore, then retire active ranks one at a time to confirm
+        // excess active ranks drain down to <= 1 WITHOUT refilling while active_ranks > 1.
+        pressure.set(SharedPortState::Congested);
+        let active_initial: Vec<usize> = (0..6)
+            .filter(|&r| copy.rank_engine(r).outstanding_read_bytes() > 0)
+            .collect();
+        assert_eq!(active_initial.len(), 3);
+        complete_rank(&mut copy, active_initial[0]);
+        assert!(!copy.completed(ev2)?);
+        assert_eq!(
+            copy.active_read_ranks(),
+            2,
+            "excess active ranks must drain from 3 -> 2 without refilling"
+        );
+        complete_rank(&mut copy, active_initial[1]);
+        assert!(!copy.completed(ev2)?);
+        assert_eq!(
+            copy.active_read_ranks(),
+            1,
+            "excess active ranks must drain from 2 -> 1 without exceeding Congested cap"
+        );
+        complete_rank(&mut copy, active_initial[2]);
+        let mut saw_congested_refill = false;
+        while !copy.completed(ev2)? {
+            assert!(
+                copy.active_read_ranks() <= 1,
+                "active ranks {} exceeded Congested cap 1",
+                copy.active_read_ranks()
+            );
+            assert!(
+                copy.outstanding_read_bytes() <= 512 * 1024,
+                "inflight bytes {} exceeded Congested cap 512 KiB",
+                copy.outstanding_read_bytes()
+            );
+            if copy.active_read_ranks() == 1 {
+                saw_congested_refill = true;
+            }
+            for r in 0..6 {
+                complete_rank(&mut copy, r);
+            }
+        }
+        assert!(saw_congested_refill);
+        assert_eq!(shared.read(0, 0, total_bytes), pattern);
+
+        // 3) Recovery back to Dedicated restores full 3-rank concurrency immediately.
+        pressure.set(SharedPortState::Dedicated);
+        copy.h2d(
+            Stream::Restore,
+            HostRange { chunk: chunk.id, offset: 0, bytes: total_bytes },
+            DeviceRange { addr: 0x1000_0000, bytes: total_bytes },
+        )?;
+        assert_eq!(copy.active_read_ranks(), 3);
+        let ev3 = copy.record(Stream::Restore)?;
+        while !copy.completed(ev3)? {
+            for r in 0..6 {
+                complete_rank(&mut copy, r);
+            }
+        }
+        assert_eq!(shared.read(0, 0, total_bytes), pattern);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_port_throttled_restore_fails_closed_on_lost_spark_without_refill() -> Result<()> {
+        let total_bytes = 6 * REMOTE_ARENA_STRIPE_BYTES; // 12 MiB across 6 ranks
+        let read_posts = |c: &RemoteArenaCopyEngine<'_, MockRemoteArenaBackend>| -> Vec<usize> {
+            (0..6)
+                .map(|r| {
+                    c.rank_engine(r)
+                        .backend()
+                        .posted_local_regions
+                        .iter()
+                        .filter(|&&(op, _)| op == RemoteArenaOpcode::Read)
+                        .count()
+                })
+                .collect()
+        };
+
+        // Case 1: Restore starts throttled under SharedActive (1 rank, 256 KiB inflight, 128 KiB
+        // chunks), escalates to Congested, and the active Spark rank fails with an RDMA error CQE.
+        {
+            let (mut copy, shared, _failures) = make_mock_cluster_with_retained(
+                6,
+                2 * REMOTE_ARENA_STRIPE_BYTES,
+                &[(0x1000_0000, total_bytes, 0, false)],
+                vec![],
+                vec![],
+                None,
+            )?;
+            let chunk = copy.allocate_chunk(total_bytes)?;
+            let pattern: Vec<u8> = (0..total_bytes).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+            shared.write(0, 0, &pattern);
+            copy.d2h(
+                Stream::Store,
+                DeviceRange { addr: 0x1000_0000, bytes: total_bytes },
+                HostRange { chunk: chunk.id, offset: 0, bytes: total_bytes },
+            )?;
+            copy.release_barrier(Stream::Store)?;
+
+            for r in 0..6 {
+                copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
+            }
+            for qp_idx in 0..copy.rank_engine(0).backend().num_qps() {
+                copy.rank_engine_mut(0)
+                    .backend_mut()
+                    .push_fault(MockFault::MidChainError {
+                        qp_idx,
+                        fail_index: 0,
+                        status: 12,
+                        garbage_opcode: 0xdead_beef,
+                    });
+            }
+            let pressure = Arc::new(SharedPortPressure::new(SharedPortState::SharedActive));
+            copy.set_port_pressure(Arc::clone(&pressure));
+
+            copy.h2d(
+                Stream::Restore,
+                HostRange { chunk: chunk.id, offset: 0, bytes: total_bytes },
+                DeviceRange { addr: 0x1000_0000, bytes: total_bytes },
+            )?;
+            let ev = copy.record(Stream::Restore)?;
+            assert_eq!(copy.active_read_ranks(), 1);
+            assert!(copy.outstanding_read_bytes() <= 256 * 1024);
+            assert!(copy.queued_read_ops_len() > 0);
+            let posts_before = read_posts(&copy);
+            assert!(posts_before[0] > 0);
+            assert_eq!(&posts_before[1..6], &[0, 0, 0, 0, 0]);
+
+            // Escalate to Congested and poll rank 0's error CQE (lost Spark) mid-restore.
+            pressure.set(SharedPortState::Congested);
+            assert!(copy.completed(ev).is_err(), "lost Spark while throttled must fail closed");
+            assert!(copy.is_terminal());
+            assert!(copy.is_drain_quiescent());
+            assert_eq!(copy.active_read_ranks(), 0);
+            assert_eq!(copy.queued_read_ops_len(), 0);
+            assert_eq!(copy.active_read_device_id(), None);
+            assert_eq!(
+                read_posts(&copy),
+                posts_before,
+                "queued ops on idle ranks must never be posted after error while throttled"
+            );
+            for r in 0..6 {
+                assert!(copy.rank_engine(r).is_terminal());
+                assert!(copy.rank_engine(r).backend().destroyed);
+            }
+            assert!(
+                copy.h2d(
+                    Stream::Restore,
+                    HostRange { chunk: chunk.id, offset: 0, bytes: 4096 },
+                    DeviceRange { addr: 0x1000_0000, bytes: 4096 },
+                )
+                .is_err()
+            );
+        }
+
+        // Case 2: Restore starts Dedicated (3 active ranks), tightens mid-flight to Congested so
+        // excess ranks are draining, and a draining rank fails while rank 0 succeeds.
+        {
+            let (mut copy, shared, _failures) = make_mock_cluster_with_retained(
+                6,
+                2 * REMOTE_ARENA_STRIPE_BYTES,
+                &[(0x1000_0000, total_bytes, 0, false)],
+                vec![],
+                vec![],
+                None,
+            )?;
+            let chunk = copy.allocate_chunk(total_bytes)?;
+            let pattern: Vec<u8> = (0..total_bytes).map(|i| ((i * 19 + 5) & 0xff) as u8).collect();
+            shared.write(0, 0, &pattern);
+            copy.d2h(
+                Stream::Store,
+                DeviceRange { addr: 0x1000_0000, bytes: total_bytes },
+                HostRange { chunk: chunk.id, offset: 0, bytes: total_bytes },
+            )?;
+            copy.release_barrier(Stream::Store)?;
+
+            for r in 0..6 {
+                copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
+            }
+            for qp_idx in 0..copy.rank_engine(1).backend().num_qps() {
+                copy.rank_engine_mut(1)
+                    .backend_mut()
+                    .push_fault(MockFault::MidChainError {
+                        qp_idx,
+                        fail_index: 0,
+                        status: 12,
+                        garbage_opcode: 0xdead_beef,
+                    });
+            }
+            let pressure = Arc::new(SharedPortPressure::new(SharedPortState::Dedicated));
+            copy.set_port_pressure(Arc::clone(&pressure));
+
+            copy.h2d(
+                Stream::Restore,
+                HostRange { chunk: chunk.id, offset: 0, bytes: total_bytes },
+                DeviceRange { addr: 0x1000_0000, bytes: total_bytes },
+            )?;
+            let ev = copy.record(Stream::Restore)?;
+            assert_eq!(copy.active_read_ranks(), 3);
+            let posts_before = read_posts(&copy);
+            assert_eq!(&posts_before[3..6], &[0, 0, 0]);
+
+            pressure.set(SharedPortState::Congested);
+            for qp in 0..copy.rank_engine(0).backend().num_qps() {
+                copy.rank_engine_mut(0).backend_mut().complete_qp(qp, false);
+            }
+            assert!(
+                copy.completed(ev).is_err(),
+                "error on draining rank during mid-restore throttle must fail closed"
+            );
+            assert!(copy.is_terminal());
+            assert!(copy.is_drain_quiescent());
+            assert_eq!(copy.active_read_ranks(), 0);
+            assert_eq!(copy.queued_read_ops_len(), 0);
+            assert_eq!(read_posts(&copy), posts_before);
+            for r in 0..6 {
+                assert!(copy.rank_engine(r).is_terminal());
+                assert!(copy.rank_engine(r).backend().destroyed);
+            }
+        }
+
         Ok(())
     }
 

@@ -105,6 +105,11 @@ pub trait RemoteArenaBackend: Send {
 
     /// Destroys only this QP set (QPs + CQ); retains all MRs on parent context.
     fn destroy_set(&mut self) -> Result<(), RemoteArenaError>;
+
+    /// Optional coordinator RDMA `(device, port)` identity for per-port own-traffic accounting.
+    fn rdma_port(&self) -> Option<(&str, u32)> {
+        None
+    }
 }
 
 /// Production [`RemoteArenaBackend`] backed by `libcuteafd_native` Appendix A FFI.
@@ -210,6 +215,12 @@ impl RemoteArenaBackend for NativeRemoteArenaBackend {
 
     fn max_msg_sz(&self) -> u32 {
         self.max_msg_sz
+    }
+
+    fn rdma_port(&self) -> Option<(&str, u32)> {
+        self._ctx_guard
+            .as_ref()
+            .map(|ctx| (ctx.selection().device.as_str(), ctx.selection().port))
     }
 
     fn post(
@@ -319,6 +330,8 @@ pub struct RemoteArenaEngine<B: RemoteArenaBackend> {
     transfers: HashMap<TransferId, InFlightTransfer>,
     /// Transfers that were still in-flight when `fail_and_drain` ran; entries are retired on query.
     failed_transfers: HashSet<TransferId>,
+    /// Optional per-`(device, port)` byte counter for shared-port foreign-traffic attribution.
+    port_traffic: Option<Arc<crate::traffic::RemoteArenaPortCounter>>,
 }
 
 impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
@@ -334,6 +347,9 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         let qp_nums = backend.qp_nums();
         let window_per_qp = backend.window_per_qp();
         let window = CreditWindow::new(&qp_nums, window_per_qp)?;
+        let port_traffic = backend
+            .rdma_port()
+            .map(|(device, port)| crate::traffic::register_remote_arena_port(device, port));
         Ok(Self {
             backend,
             window,
@@ -347,6 +363,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
             pending_read_bytes: 0,
             transfers: HashMap::new(),
             failed_transfers: HashSet::new(),
+            port_traffic,
         })
     }
 
@@ -628,6 +645,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
 
                 match self.backend.post(qp_idx, head_opcode, &raw_ops) {
                     Ok(posted) if posted as usize == chain_len => {
+                        self.record_posted_port_bytes(head_opcode, &posted_meta);
                         if let Err(err) = self.window.record_posted(qp_idx, &posted_meta) {
                             return Err(self.fail_and_drain(err.to_string()));
                         }
@@ -638,6 +656,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
                         // Defensive: backend returned Ok with posted < requested; treat identically
                         // to partial post failure (record prefix 0..posted, drain, fail closed).
                         let prefix = (posted as usize).min(chain_len);
+                        self.record_posted_port_bytes(head_opcode, &posted_meta[..prefix]);
                         let _ = self.window.record_posted(qp_idx, &posted_meta[..prefix]);
                         let detail = format!(
                             "short post on qp {qp_idx}: posted {prefix}/{chain_len}"
@@ -654,6 +673,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
                         // RFC B3: record exact 0..posted prefix that entered SQ, then #408 drain!
                         let prefix = (post_err.posted as usize).min(chain_len);
                         if prefix > 0 {
+                            self.record_posted_port_bytes(head_opcode, &posted_meta[..prefix]);
                             let _ = self.window.record_posted(qp_idx, &posted_meta[..prefix]);
                         }
                         let err = RemoteArenaError::PostFailed {
@@ -972,7 +992,32 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         }
     }
 
+    fn record_posted_port_bytes(&self, opcode: RemoteArenaOpcode, posted: &[PostedWr]) {
+        let Some(counter) = self.port_traffic.as_ref() else {
+            return;
+        };
+        let bytes = posted
+            .iter()
+            .fold(0u64, |acc, wr| acc.saturating_add(u64::from(wr.bytes)));
+        if bytes == 0 {
+            return;
+        }
+        match opcode {
+            RemoteArenaOpcode::Read => counter.read_posted(bytes),
+            RemoteArenaOpcode::Write => counter.write_posted(bytes),
+        }
+    }
+
     fn apply_retired_success(&mut self, retired: &[RetiredWr]) {
+        if let Some(counter) = self.port_traffic.as_ref() {
+            let read_bytes = retired
+                .iter()
+                .filter(|wr| wr.opcode == RemoteArenaOpcode::Read)
+                .fold(0u64, |acc, wr| acc.saturating_add(u64::from(wr.bytes)));
+            if read_bytes > 0 {
+                counter.read_completed(read_bytes);
+            }
+        }
         for wr in retired {
             let finished = if let Some(inflight) = self.transfers.get_mut(&wr.transfer_id) {
                 inflight.remaining_wrs = inflight.remaining_wrs.saturating_sub(1);

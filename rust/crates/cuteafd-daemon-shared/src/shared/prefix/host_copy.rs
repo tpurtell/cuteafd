@@ -8,10 +8,12 @@
 use crate::shared::memory::device::Allocation;
 use crate::shared::prefix::cuda_copy::{CudaCopyEngine, Regions, SnapshotOwner, StagedChunks};
 use crate::shared::prefix::remote_copy::{
-    validate_dmabuf_export_buffer, RemoteArenaCopyEngine, RemoteRankEndpoint,
+    derive_idle_read_pacing, validate_dmabuf_export_buffer, RemoteArenaCopyEngine,
+    RemoteRankEndpoint,
 };
 use crate::shared::remote_arena_session::{
-    collect_peer_control_peers, preflight_spark_kv_rdma_and_gpu_landing,
+    collect_peer_control_peers, coordinator_rdma_port_rate_mbps,
+    preflight_spark_kv_rdma_and_gpu_landing,
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::remote_arena::{
@@ -23,7 +25,8 @@ use cuteafd_hostcache::pool::{HostChunk, HostRange, PinnedMemory};
 use cuteafd_transport::remote_arena::{
     EngineConfig, NativeArenaContext, NativeRemoteArenaBackend, NativeRemoteArenaInitiatorDriver,
     RemoteArenaBackend, RemoteArenaClusterClient, RemoteArenaControlError,
-    RemoteArenaInitiatorDriver, SparkControlPeer, POST_COMMIT_RELEASE_DEADLINE,
+    RemoteArenaInitiatorDriver, SharedPortMonitor, SharedPortPacerConfig, SparkControlPeer,
+    POST_COMMIT_RELEASE_DEADLINE,
 };
 use std::net::SocketAddr;
 use std::rc::Rc;
@@ -322,6 +325,7 @@ fn attach_spark_kv_outcome<'a, D>(
     client: &RemoteArenaClusterClient<D>,
     control_peers: &[SparkControlPeer],
     per_rank_arena_bytes: usize,
+    local_port_mbps: Option<u64>,
     assemble: impl FnOnce(
         Vec<RemoteRankEndpoint<D::Backend>>,
     ) -> Result<RemoteArenaCopyEngine<'a, D::Backend>>,
@@ -392,6 +396,14 @@ where
     };
 
     let rank_count = attached.len();
+    let peer_port_mbps: Vec<Option<u64>> = attached.iter().map(|r| r.port_rate_mbps).collect();
+    let max_peer_port_mbps = peer_port_mbps
+        .iter()
+        .copied()
+        .flatten()
+        .filter(|&mbps| mbps > 0)
+        .max();
+    let derived_pacing = derive_idle_read_pacing(local_port_mbps, &peer_port_mbps);
     let ranks: Vec<RemoteRankEndpoint<D::Backend>> = attached
         .into_iter()
         .map(|r| RemoteRankEndpoint {
@@ -401,7 +413,10 @@ where
             arena_bytes: r.arena_bytes,
         })
         .collect();
-    match assemble(ranks) {
+    match assemble(ranks).and_then(|mut remote| {
+        remote.set_read_pacing(derived_pacing)?;
+        Ok(remote)
+    }) {
         Ok(mut remote) => {
             remote.set_telemetry_guard(
                 crate::shared::memory_report::reconcile::record_spark_remote_arena(
@@ -414,10 +429,13 @@ where
                 ranks = rank_count,
                 per_rank_arena_bytes,
                 cluster_bytes = per_rank_arena_bytes.saturating_mul(rank_count),
+                local_port_mbps = ?local_port_mbps,
+                max_peer_port_mbps = ?max_peer_port_mbps,
                 max_inflight_write_bytes = ?EngineConfig::default().max_inflight_write_bytes,
                 max_inflight_read_bytes = read_pacing.max_inflight_read_bytes,
                 max_concurrent_read_ranks = read_pacing.max_concurrent_read_ranks,
                 max_read_chunk_bytes = read_pacing.max_read_chunk_bytes,
+                shared_port_monitor = remote.has_port_pressure_monitor(),
                 use_ro1_write_source = REMOTE_ARENA_USE_RO1_WRITE_SOURCE,
                 "HOST_CACHE_PLACEMENT=spark attached RemoteArenaCopyEngine"
             );
@@ -569,6 +587,9 @@ impl HostTier {
                 None => NativeArenaContext::open(spec.library, rdma)
                     .context("opening coordinator RemoteArena RDMA context for HostTier")?,
             };
+            let local_port_mbps = coordinator_rdma_port_rate_mbps(ctx.selection());
+            let rdma_device = ctx.selection().device.clone();
+            let rdma_port = ctx.selection().port;
 
             // Pre-register every coordinator GPU dma-buf MR BEFORE committing Spark KV arenas
             // so a local registration error never leaves Spark arenas pinned. If `attach_kv`
@@ -582,10 +603,10 @@ impl HostTier {
             )?;
             let driver = Arc::new(NativeRemoteArenaInitiatorDriver::new(ctx));
             let client = RemoteArenaClusterClient::new(driver).with_timeout(spec.timeout);
-            Ok((control_peers, client, prereg))
+            Ok((control_peers, client, prereg, local_port_mbps, rdma_device, rdma_port))
         })();
 
-        let (control_peers, client, prereg) = match prep {
+        let (control_peers, client, prereg, local_port_mbps, rdma_device, rdma_port) = match prep {
             Ok(ready) => ready,
             Err(err) => {
                 return SparkKvAttachOutcome::DeclinedAndReleased {
@@ -596,9 +617,23 @@ impl HostTier {
             }
         };
 
-        attach_spark_kv_outcome(&client, &control_peers, spec.per_rank_arena_bytes, |ranks| {
-            RemoteArenaCopyEngine::from_preregistered_native(prereg, ranks)
-        })
+        attach_spark_kv_outcome(
+            &client,
+            &control_peers,
+            spec.per_rank_arena_bytes,
+            local_port_mbps,
+            |ranks| {
+                let mut remote = RemoteArenaCopyEngine::from_preregistered_native(prereg, ranks)?;
+                if let Some(monitor) = SharedPortMonitor::start_sysfs(
+                    &rdma_device,
+                    rdma_port,
+                    SharedPortPacerConfig::default(),
+                ) {
+                    remote.attach_port_monitor(monitor);
+                }
+                Ok(remote)
+            },
+        )
     }
 
     /// Testable fail-closed Spark KV tier builder parameterized over an injectable landing probe
@@ -725,7 +760,7 @@ impl HostTier {
             };
         }
         let client = RemoteArenaClusterClient::new(driver);
-        attach_spark_kv_outcome(&client, control_peers, per_rank_arena_bytes, |mut ranks| {
+        attach_spark_kv_outcome(&client, control_peers, per_rank_arena_bytes, None, |mut ranks| {
             post_attach_check(&mut ranks)?;
             RemoteArenaCopyEngine::from_registered(device_regions, Vec::new(), Vec::new(), ranks)
         })
@@ -1255,5 +1290,111 @@ mod tests {
 
         drop(s0);
         drop(s1_refuse);
+    }
+
+    #[test]
+    fn host_tier_spark_derives_read_pacing_from_coordinator_and_responder_port_rates() {
+        let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
+        let fabric = MockControlFabric::new();
+        let initiator = fabric.initiator_driver();
+        let mut backing = vec![0u8; 4 << 20];
+        let base_ptr = backing.as_mut_ptr() as usize;
+        let aligned = (base_ptr + REMOTE_ARENA_DMABUF_ALIGN - 1) & !(REMOTE_ARENA_DMABUF_ALIGN - 1);
+        let region_bytes = 2 << 20;
+        let mr = unsafe {
+            fabric.register_local_raw(
+                aligned as *mut std::ffi::c_void,
+                region_bytes,
+                RemoteArenaAccess::COORDINATOR_LANDING,
+            )
+        };
+        let dev_region = RegisteredDeviceRegion {
+            buffer: CuteafdDeviceBuffer {
+                ptr: aligned as *mut std::ffi::c_void,
+                bytes: region_bytes,
+                device_id: 0,
+                flags: 0,
+            },
+            read_landing_region: mr.region,
+            write_source_region: mr.region,
+        };
+
+        // 4 ranks advertising 100 Gb/s each -> 200G coordinator derives 1 rank; 400G derives 3;
+        // missing local or peer rate falls back to DEFAULT_READ_PACING (3).
+        let mut servers = Vec::new();
+        let mut peers = Vec::new();
+        for rank in 0..4usize {
+            fabric.set_responder_port_rate_mbps(rank, Some(100_000));
+            let host = Arc::new(SparkRemoteArenaHost::new(
+                rank,
+                7400 + rank as u64,
+                fabric.responder_driver(rank, false),
+                None,
+            ));
+            let srv = LoopbackSparkControlServer::spawn_serial(host);
+            peers.push(SparkControlPeer {
+                rank,
+                addr: srv.addr,
+                worker_session_id: 7400 + rank as u64,
+            });
+            servers.push(srv);
+        }
+        let client = RemoteArenaClusterClient::new(Arc::clone(&initiator));
+
+        // 200 Gb/s coordinator + 4x 100 Gb/s Sparks -> 1 concurrent reading rank.
+        let engine_200g = match attach_spark_kv_outcome(
+            &client,
+            &peers,
+            REMOTE_ARENA_THP_BYTES,
+            Some(200_000),
+            |ranks| RemoteArenaCopyEngine::from_registered(vec![dev_region], Vec::new(), Vec::new(), ranks),
+        ) {
+            SparkKvAttachOutcome::Attached(engine) => engine,
+            SparkKvAttachOutcome::DeclinedAndReleased { reason } => panic!("unexpected decline: {reason}"),
+            SparkKvAttachOutcome::Fatal(err) => panic!("unexpected fatal: {err:#}"),
+        };
+        assert_eq!(engine_200g.read_pacing().max_concurrent_read_ranks, 1);
+        drop(engine_200g);
+        client
+            .release_owner_with_deadline(&peers, RemoteArenaOwner::Kv, "reset", POST_COMMIT_RELEASE_DEADLINE)
+            .unwrap();
+
+        // 400 Gb/s coordinator + 4x 100 Gb/s Sparks -> 3 concurrent reading ranks.
+        let engine_400g = match attach_spark_kv_outcome(
+            &client,
+            &peers,
+            REMOTE_ARENA_THP_BYTES,
+            Some(400_000),
+            |ranks| RemoteArenaCopyEngine::from_registered(vec![dev_region], Vec::new(), Vec::new(), ranks),
+        ) {
+            SparkKvAttachOutcome::Attached(engine) => engine,
+            SparkKvAttachOutcome::DeclinedAndReleased { reason } => panic!("unexpected decline: {reason}"),
+            SparkKvAttachOutcome::Fatal(err) => panic!("unexpected fatal: {err:#}"),
+        };
+        assert_eq!(engine_400g.read_pacing().max_concurrent_read_ranks, 3);
+        drop(engine_400g);
+        client
+            .release_owner_with_deadline(&peers, RemoteArenaOwner::Kv, "reset", POST_COMMIT_RELEASE_DEADLINE)
+            .unwrap();
+
+        // Rank 2 drops its rate report -> falls back cleanly to DEFAULT_READ_PACING (3).
+        fabric.set_responder_port_rate_mbps(2, None);
+        let engine_partial = match attach_spark_kv_outcome(
+            &client,
+            &peers,
+            REMOTE_ARENA_THP_BYTES,
+            Some(200_000),
+            |ranks| RemoteArenaCopyEngine::from_registered(vec![dev_region], Vec::new(), Vec::new(), ranks),
+        ) {
+            SparkKvAttachOutcome::Attached(engine) => engine,
+            SparkKvAttachOutcome::DeclinedAndReleased { reason } => panic!("unexpected decline: {reason}"),
+            SparkKvAttachOutcome::Fatal(err) => panic!("unexpected fatal: {err:#}"),
+        };
+        assert_eq!(
+            engine_partial.read_pacing(),
+            crate::shared::prefix::remote_copy::DEFAULT_READ_PACING
+        );
+        drop(engine_partial);
+        drop(servers);
     }
 }

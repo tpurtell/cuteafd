@@ -115,6 +115,33 @@ pub fn select_rdma_address(ports: &[RdmaPort], address: std::net::IpAddr,
         device_hint: device_override.map(|d| format!(" on overridden device {d}")).unwrap_or_default() })
 }
 
+/// Effective data rate (`min(link_gbps, pcie_gbps)`) in Mb/s for the selected active
+/// `(device, port)`, or `None` if no matching active port has a positive finite link rate.
+pub fn effective_port_mbps(ports: &[RdmaPort], selection: &RdmaSelection) -> Option<u64> {
+    let port = ports
+        .iter()
+        .find(|p| p.active && p.device == selection.device && p.port == selection.port)?;
+    if !port.link_gbps.is_finite() || port.link_gbps <= 0.0 {
+        return None;
+    }
+    let gbps = match port.pci.as_ref().map(PciLink::gbps) {
+        Some(pci_gbps) if pci_gbps.is_finite() && pci_gbps > 0.0 => port.link_gbps.min(pci_gbps),
+        _ => port.link_gbps,
+    };
+    gbps_to_mbps(gbps)
+}
+
+fn gbps_to_mbps(gbps: f64) -> Option<u64> {
+    if !gbps.is_finite() || gbps <= 0.0 {
+        return None;
+    }
+    let mbps = (gbps * 1000.0).round();
+    if !mbps.is_finite() || mbps < 1.0 || mbps > u64::MAX as f64 {
+        return None;
+    }
+    Some(mbps as u64)
+}
+
 /// The device, port and source GID a QP on `stream`'s link binds: the RoCE v2
 /// GID of the control connection's own local address.
 pub fn select_rdma_for_stream(ports: &[RdmaPort], stream: &std::net::TcpStream) -> Result<RdmaSelection> {
@@ -497,6 +524,49 @@ mod tests {
         let plan = plan_rails(&[port("rocep1", 200.0, [10, 55, 0, 1], 4), port("roceP2", 200.0, [10, 55, 1, 1], 4)]);
         assert_eq!((plan.rails.len(), plan.use_rails), (2, 2), "{}", plan.reason);
         assert!(plan.rails[0].effective_gbps < 130.0);
+    }
+
+    #[test]
+    fn effective_port_mbps_resolves_link_pcie_and_inactive_cases() {
+        let mut p_coord = port("mlx5_0", 400.0, [10, 55, 0, 22], 16);
+        let p_spark_100 = port("rocep1s0f0", 100.0, [10, 55, 0, 1], 4);
+        let p_spark_200 = port("rocep1s0f1", 200.0, [10, 55, 1, 1], 4);
+        let ports = [p_coord.clone(), p_spark_100, p_spark_200];
+
+        assert_eq!(
+            effective_port_mbps(&ports, &RdmaSelection { device: "mlx5_0".into(), port: 1, gid_index: 3 }),
+            Some(400_000)
+        );
+        assert_eq!(
+            effective_port_mbps(&ports, &RdmaSelection { device: "rocep1s0f0".into(), port: 1, gid_index: 3 }),
+            Some(100_000)
+        );
+        // PCIe Gen5 x4 effective rate: 32.0 * 4 * 128 / 130 = 126.030769... Gb/s -> 126_031 Mb/s.
+        assert_eq!(
+            effective_port_mbps(&ports, &RdmaSelection { device: "rocep1s0f1".into(), port: 1, gid_index: 3 }),
+            Some(126_031)
+        );
+        assert_eq!(
+            effective_port_mbps(&ports, &RdmaSelection { device: "mlx5_0".into(), port: 2, gid_index: 3 }),
+            None
+        );
+
+        p_coord.active = false;
+        assert_eq!(
+            effective_port_mbps(&[p_coord.clone()], &RdmaSelection { device: "mlx5_0".into(), port: 1, gid_index: 3 }),
+            None
+        );
+        p_coord.active = true;
+        p_coord.link_gbps = 0.0;
+        assert_eq!(
+            effective_port_mbps(&[p_coord.clone()], &RdmaSelection { device: "mlx5_0".into(), port: 1, gid_index: 3 }),
+            None
+        );
+        p_coord.link_gbps = f64::NAN;
+        assert_eq!(
+            effective_port_mbps(&[p_coord], &RdmaSelection { device: "mlx5_0".into(), port: 1, gid_index: 3 }),
+            None
+        );
     }
 
     #[test]
