@@ -22,20 +22,31 @@ fn physical_records_preserve_independent_full_and_sliding_choices() -> Result<()
 }
 
 #[test]
-fn bms_full_pages_remain_fail_closed_before_family_rollout() -> Result<()> {
+fn bms_full_pages_resolve_unrotated_and_keep_rotated_fail_closed() -> Result<()> {
     let cfg = Config::parse(&synthetic_checkpoint())?;
     assert_eq!(cache::KvFormats::default().full, GqaRowServingLayout::Fp8);
     for &layout in GqaRowServingLayout::BMS {
-        assert!(matches!(
-            cache::KvFormats::resolve(Some(layout.format()), None),
-            Err(cuteafd_core::KvFormatError::NeedsBmsRollout { .. })
-        ));
-        // The public field also permits direct construction. Never let callers
-        // size BMS storage as a headerless K1 row pool.
         let mut formats = cache::KvFormats::default();
         formats.full = layout;
-        for ranks in [1, 2] {
-            assert!(cfg.cache_geometry(formats, ranks, 64).is_err());
+        if layout.bms_layout().is_some_and(|bms| bms.rotated()) {
+            assert!(matches!(
+                cache::KvFormats::resolve(Some(layout.format()), None),
+                Err(cuteafd_core::KvFormatError::NeedsBmsRollout { .. })
+            ));
+            for ranks in [1, 2] {
+                assert!(cfg.cache_geometry(formats, ranks, 64).is_err());
+            }
+        } else {
+            let resolved = cache::KvFormats::resolve(Some(layout.format()), None)?;
+            assert_eq!(resolved.full, layout);
+            for ranks in [1, 2] {
+                let geom = cfg.cache_geometry(resolved, ranks, 64)?;
+                let plan = cfg.bms_full_plan(layout, ranks, 1, 1)?;
+                assert_eq!(geom.ranks[0].persistent_unit_bytes, plan.page_bytes as u64);
+                let base_geom = cfg.cache_geometry(cache::KvFormats::default(), ranks, 64)?;
+                let (_, expected_mark) = plan.mark_extent(base_geom.ranks[0].retained_mark_bytes as usize)?;
+                assert_eq!(geom.ranks[0].retained_mark_bytes, expected_mark as u64);
+            }
         }
     }
     Ok(())
@@ -867,8 +878,10 @@ fn bms_candidate_admission_reconciles_actual_k1_owner_replacements() -> Result<(
             assert_eq!(host.len(), 2);
             assert!(host.iter().all(|a| a.location == p::Location::PINNED && a.bytes == chunk));
             assert!(candidate.host_prefix_owners(0)?.is_empty());
-            // Explicit candidate never changes serving refusal at placement.
-            assert!(cfg.cache_geometry(formats, world, shape.rows as u64).is_err());
+            // Public cache geometry now matches the admitted BMS full page & mark extents.
+            let bms_geom = cfg.cache_geometry(formats, world, shape.rows as u64)?;
+            assert_eq!(bms_geom.ranks[0].persistent_unit_bytes, candidate.ranks[0].full.page_bytes as u64);
+            assert_eq!(bms_geom.ranks[0].retained_mark_bytes, candidate.ranks[0].mark_bytes as u64);
         }
     }
     Ok(())
@@ -902,14 +915,12 @@ fn bms_postpin_candidate_inventory_and_solver() -> Result<()> {
         for full in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m] {
             let mut formats = cache::KvFormats::default();
             formats.full = full;
-            let inv = super::programs::inventory_bms_candidate(&native, world, formats)?;
+            let inv = super::programs::inventory(&native, world, formats)?;
             let names = cuteafd_core::bms_seal_names(&format!("lfm3_tp{world}"), full.program_suffix());
             assert!(names.iter().all(|name| inv.programs.names.contains(name)));
-            // Public selection remains refused even with the complete native AOT table.
-            assert!(super::programs::inventory(&native, world, formats).is_err());
             let mut bad = native.clone();
             bad["programs"].as_array_mut().unwrap().retain(|p| p["name"] != names[1]);
-            assert!(super::programs::inventory_bms_candidate(&bad, world, formats).is_err());
+            assert!(super::programs::inventory(&bad, world, formats).is_err());
             let scratch = inv.scratch_bytes;
             let candidate = CandidateAdmission::new(&cfg, formats, world, shape, scratch)?;
             let graphs = (0..world).map(graph_reserve::disabled).collect::<Vec<_>>();
@@ -929,13 +940,12 @@ fn bms_postpin_candidate_inventory_and_solver() -> Result<()> {
                 v
             };
             MemoryPolicy::default().scoped(|| -> Result<()> {
-                let plan = lfm3_placement::solve_bms_candidate(
-                    &checkpoint, settings(), budgets(30 << 30), scratch, shape.decode_rows)?;
+                let plan = lfm3_placement::solve(
+                    &checkpoint, settings(), budgets(30 << 30), scratch)?;
                 assert_eq!(plan.pool_tokens as usize, shape.pages * 64);
                 for r in &candidate.ranks {
                     r.verify_plan(&plan.facts.allocations)?;
                 }
-                assert!(lfm3_placement::solve(&checkpoint, settings(), budgets(30 << 30), scratch).is_err());
                 assert!(lfm3_placement::solve_bms_candidate(
                     &checkpoint, settings(), budgets(256 << 20), scratch, shape.decode_rows).is_err());
                 Ok(())

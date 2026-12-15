@@ -20,8 +20,12 @@ Options and limits: [options](../options.md).
 
 ## KV formats
 
-Full attention takes `GQA_KV_CACHE=fp8` (default), `bf16`, `i8`, `i8:i4` or
-`i4`. The sliding window takes `SWA_KV_CACHE=fp8` (default), `bf16` or `i8`.
+Full attention takes `GQA_KV_CACHE=fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`,
+or opt-in 64-token unrotated BMS pages `i8:i4m` (`53,312` B/page on TP1,
+`27,200` B/page per GPU on TP2) and `i4m` (`38,016` B/page on TP1, `19,584`
+B/page per GPU on TP2; `DECODE_ROWS <= 64`, `DECODE_GRAPH_BUCKETS != on`,
+rotated `i4mr`/`i8:i4mr` remain refused). The sliding window takes
+`SWA_KV_CACHE=fp8` (default), `bf16` or `i8` (`i4`/`i4m`/`i4mr` refused).
 `ATTENTION_PRECISION` accepts only `bf16`: there is no FP8 attention tier.
 
 ## Quality semantics
@@ -31,23 +35,34 @@ checkpoint's FFNs run calibrated ModelOpt W4A4, so absolute BF16-teacher
 fidelity is reported as Info (`calibrated W4A4`) on cards and is not a
 pass/fail gate. This applies to every KV pair: even `bf16`/`bf16` KV misses
 the default `confident_top1 >= 0.98` tripwire, so the raw fidelity verdict
-fails all five pairs.
+fails every pair.
 
 1× RTX PRO 6000, full tier, 64 windows, 23,303 generated rows (decode path):
 
-| GQA / SWA KV | Top-1 | Top-3 | Confident top-1 | KL |
-| --- | ---: | ---: | ---: | ---: |
-| `fp8` / `fp8` (default) | 93.26% | 99.44% | 97.47% | 0.04648 |
-| `bf16` / `bf16` | 93.14% | 99.46% | 97.36% | 0.04418 |
-| `i8` / `i8` | 93.24% | 99.49% | 97.60% | 0.04373 |
-| `i8:i4` / `i8` | 93.16% | 99.39% | 97.37% | 0.04714 |
-| `i4` / `i8` | 92.78% | 99.39% | 97.15% | 0.04970 |
+| GQA / SWA KV | Top-1 | Top-3 | Confident top-1 | KL | Admitted 1× RTX pool |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `fp8` / `fp8` (default) | 93.26% | 99.44% | 97.47% | 0.04648 | 15,525,696 (1.000×) |
+| `bf16` / `bf16` | 93.14% | 99.46% | 97.36% | 0.04418 | — |
+| `i8` / `i8` | 93.24% | 99.49% | 97.60% | 0.04373 | — |
+| `i8:i4` / `i8` | 93.16% | 99.39% | 97.37% | 0.04714 | — |
+| `i8:i4m` / `fp8` (BMS) | 93.28% | 99.45% | 97.46% | 0.04569 | 19,682,496 (1.268×) |
+| `i4m` / `fp8` (BMS) | 92.90% | 99.42% | 97.33% | 0.04824 | 27,603,072 (1.778×) |
+| `i4` / `i8` | 92.78% | 99.39% | 97.15% | 0.04970 | — |
+| `i4` / `fp8` (K1) | 92.93% | 99.39% | 97.24% | 0.05056 | — |
 
 The NVFP4 precision tier sets top-1 at 0.93 or higher and KL at 0.05 or lower.
-`fp8`, `i8` and `i8:i4` full-attention KV match the `bf16` control. `i4`/`i8`
-is 0.36 points below `bf16`/`bf16` and falls under the 0.93 top-1 tier, so
-cards keep the `fp8`/`fp8` default and treat `i4` as a capacity option with a
-measured quality cost. The 2-RTX (TP2) layout has no fidelity measurement yet.
+`fp8`, `i8`, `i8:i4` and BMS `i8:i4m` full-attention KV match or beat the
+`bf16` control (`i8:i4m` beats `fp8` on decode KL `−0.00079`, u95 `+0.00074`,
+and top-1 `+0.026 pp`, clearing 0.005 paired non-inferiority on both decode and
+prefill while expanding the 1× RTX pool `1.268×`). BMS `i4m` expands the pool
+`1.778×`, clears 0.005 paired KL non-inferiority vs `fp8` on both decode
+(`+0.00176`, u95 `+0.00354`) and prefill (`+0.00175`, u95 `+0.00329`, top-1
+`93.08%`), and strictly beats K1 `i4`/`fp8` on decode KL (`−0.00232`, u95
+`−0.00074 < 0`, cutting KL loss vs `fp8` by 56.9%) and prefill top-1 (`+0.43
+pp`) and KL (`−0.00165`, u95 `−0.00034 < 0`), while decode top-1 (`92.90%`)
+sits 0.10 points under the 0.93 bar; cards keep the `fp8`/`fp8` default and
+treat `i8:i4m`/`i4m`/`i4` as opt-in capacity options. The 2-RTX (TP2) layout
+has no fidelity measurement yet.
 
 ## Speculation and Gate 4 exemption
 

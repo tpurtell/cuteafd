@@ -81,23 +81,34 @@ impl CacheLayout {
         let ring =
             cuteafd_core::prefix::swa_ring(cfg.sliding_window as u64, step as u64, PAGE_ROWS)
                 .context("LFM3 ring overflow")?;
-        let (mut page_pool, mut active, mut mark_bytes) = (0, 0, 0);
+        let (mut page_pool, mut active, mut base_mark_bytes) = (0, 0, 0);
         let mut fingerprint = vec![
             PAGE_ROWS,
             cfg.conv_width as u64,
             cfg.sliding_window as u64,
             cfg.hidden_size as u64,
         ];
+        let bms_full = formats
+            .full
+            .bms_layout()
+            .is_some()
+            .then(|| cfg.bms_full_plan(formats.full, ranks, slots, 1))
+            .transpose()?;
         for kind in &cfg.layer_types {
             layers.push(match kind {
                 Layer::FullAttention => {
                     fingerprint.push(0);
-                    Plane::Paged {
-                        record: full,
-                        start: reserve(
+                    let start = if bms_full.is_some() {
+                        0
+                    } else {
+                        reserve(
                             &mut page_pool,
                             size(pages, size(PAGE_ROWS as usize, full)?)?,
-                        )?,
+                        )?
+                    };
+                    Plane::Paged {
+                        record: full,
+                        start,
                     }
                 }
                 Layer::SlidingAttention => {
@@ -108,7 +119,7 @@ impl CacheLayout {
                             &mut active,
                             size(slots, size(usize::try_from(ring.rows)?, sliding)?)?,
                         )?,
-                        mark: reserve(&mut mark_bytes, size(cfg.sliding_window, sliding)?)?,
+                        mark: reserve(&mut base_mark_bytes, size(cfg.sliding_window, sliding)?)?,
                     }
                 }
                 Layer::Conv => {
@@ -116,20 +127,45 @@ impl CacheLayout {
                     Plane::Conv {
                         bytes: conv,
                         start: reserve(&mut active, size(slots, conv)?)?,
-                        mark: reserve(&mut mark_bytes, conv)?,
+                        mark: reserve(&mut base_mark_bytes, conv)?,
                     }
                 }
             });
         }
+        let (page_bytes, mark_bytes, bms) = if let Some(bms_full) = bms_full {
+            let plan = StoragePlan::new(
+                bms_full,
+                &cfg.layer_types,
+                pages,
+                step,
+                base_mark_bytes,
+            )?;
+            for (index, plane) in layers.iter_mut().enumerate() {
+                if let Plane::Paged { start, record } = plane {
+                    ensure!(
+                        *record == bms_full.layout.page.record,
+                        "LFM3 BMS record mismatch"
+                    );
+                    *start = plan.layer_pool(index)?.start;
+                }
+            }
+            (bms_full.page_bytes, plan.mark_bytes, Some(plan))
+        } else {
+            (page_pool / pages, base_mark_bytes, None)
+        };
         let rank = &expected.ranks[0];
         ensure!(
-            page_pool / pages == usize::try_from(rank.persistent_unit_bytes)?
+            page_bytes == usize::try_from(rank.persistent_unit_bytes)?
                 && active / slots == usize::try_from(rank.active_state_per_sequence_bytes)?
                 && mark_bytes == usize::try_from(rank.retained_mark_bytes)?,
             "LFM3 device planes disagree with cache admission"
         );
         let identity = PrefixIdentity::new(
-            "lfm3_gqa_shortconv_v1",
+            if bms.is_some() {
+                "lfm3_gqa_shortconv_bms_v1"
+            } else {
+                "lfm3_gqa_shortconv_v1"
+            },
             KvRecords::gqa_serving_rows(formats.full, kv_heads, cfg.head_dim),
         )
         .with_swa(KvRecords::gqa_serving_rows(
@@ -146,13 +182,13 @@ impl CacheLayout {
         Ok(Self {
             layers,
             ring,
-            page_bytes: page_pool / pages,
+            page_bytes,
             active,
             mark_bytes,
             identity,
             pages,
             slots,
-            bms: None,
+            bms,
         })
     }
 
@@ -639,15 +675,18 @@ mod tests {
                         .iter()
                         .all(|(_, saved)| saved.end <= owner.base_mark_bytes));
                 }
-                assert!(CacheLayout::new(
+                let public = CacheLayout::new(
                     &cfg,
                     formats,
                     world,
                     shape.rows,
                     shape.pages,
-                    shape.slots
-                )
-                .is_err());
+                    shape.slots,
+                )?;
+                assert_eq!(public.page_bytes, admission.ranks[0].full.page_bytes);
+                assert_eq!(public.mark_bytes, admission.ranks[0].mark_bytes);
+                assert_eq!(public.identity, admission.identity);
+                assert!(public.bms.is_some());
             }
         }
         Ok(())

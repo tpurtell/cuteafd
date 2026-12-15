@@ -75,7 +75,8 @@ pub fn solve(
     budgets: Vec<p::Budget>,
     scratch: usize,
 ) -> Result<p::ResolvedPlan> {
-    solve_inner(checkpoint, s, budgets, scratch, None)
+    let bms_decode_rows = s.formats.full.bms_layout().is_some().then_some(s.head_rows);
+    solve_inner(checkpoint, s, budgets, scratch, bms_decode_rows)
 }
 
 /// Private eager candidate admission, not selectable from the public
@@ -122,8 +123,8 @@ fn solve_inner(
         }, scratch,
     )).transpose()?;
     let (page_bytes, mark_bytes, active) = if let Some(c) = &candidate {
-        if let Some((_, chunk)) = s.host_prefix {
-            ensure!(chunk == c.host_geometry.chunk_bytes(),
+        if let Some((quota, chunk)) = s.host_prefix {
+            ensure!(chunk == c.host_geometry.chunk_bytes().min(quota),
                 "LFM3 BMS host-prefix chunk differs from candidate page and mark geometry");
         }
         (c.ranks[0].full.page_bytes, c.ranks[0].mark_bytes, c.ranks[0].active)

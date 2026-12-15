@@ -44,7 +44,7 @@ impl Lfm3KvFormats {
         let defaults = Self::default();
         Ok(Self {
             full: full
-                .map(GqaRowServingLayout::resolve)
+                .map(GqaRowServingLayout::resolve_unrotated_bms)
                 .transpose()?
                 .unwrap_or(defaults.full),
             sliding: sliding

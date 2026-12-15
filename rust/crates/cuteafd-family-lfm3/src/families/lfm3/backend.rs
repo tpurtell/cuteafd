@@ -8,6 +8,7 @@ use super::{
 };
 use crate::shared::{
     bms_kernels::SealPrograms,
+    bms_seal::{BmsPageSealer, BmsSeal, SealSite},
     decode_graph::device::Cycle,
     prefill_packing::{Limits, MemberOutcome, PackingMode},
     prefill_pipeline::UnitSegment,
@@ -126,6 +127,16 @@ pub struct Runtime<'a> {
     profile: RefCell<[f64; 2]>,
     packing: PackingMode,
 }
+impl BmsPageSealer for Runtime<'_> {
+    fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
+        ensure!(
+            site == SealSite::Commit,
+            "LFM3 public sealer accepts only commit"
+        );
+        self.engine.seal_commit(seals)
+    }
+}
+
 impl<'a> Runtime<'a> {
     pub fn new(
         engine: Engine<'a>,
@@ -135,8 +146,9 @@ impl<'a> Runtime<'a> {
         packing: PackingMode,
     ) -> Result<Self> {
         ensure!(
-            engine.ranks.iter().all(|r| r.programs.bms_full.is_none()),
-            "LFM3 BMS candidate does not implement public scheduler Backend"
+            !engine.bms() || decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
+            "BMS KV pages need DECODE_ROWS of at most {} (got {decode_rows})",
+            cuteafd_core::KV_BMS_SEAL_ROWS
         );
         ensure!(
             decode_rows > 0
@@ -201,6 +213,16 @@ impl<'a> Runtime<'a> {
         pool: &RefPagePool,
         cycle: Option<Cycle>,
     ) -> Result<Option<DeviceLogits>> {
+        if self.engine.bms() {
+            for (p, tokens) in members.iter() {
+                ensure!(
+                    !tokens.is_empty()
+                        && p.len / cuteafd_core::KV_BMS_SEAL_ROWS
+                            == (p.len + tokens.len() - 1) / cuteafd_core::KV_BMS_SEAL_ROWS,
+                    "LFM3 BMS decode append must not straddle an open 64-token page"
+                );
+            }
+        }
         let raw_count: usize = members.iter().map(|(_, i)| i.len()).sum();
         let padded_rows = if cycle.is_some() {
             self.verify_bucket_rows(raw_count, false)
@@ -237,6 +259,91 @@ impl<'a> Runtime<'a> {
             p.len += tokens.len()
         }
         Ok(Some(logits))
+    }
+
+    fn prefill_with(
+        &self,
+        p: &mut Placement,
+        tokens: &[u32],
+        logit_rows: usize,
+        scoring: Option<probe::ScoringRows<'_>>,
+        pool: &RefPagePool,
+    ) -> Result<Option<probe::ScoreLogits>> {
+        ensure!(
+            !tokens.is_empty() && logit_rows <= tokens.len(),
+            "invalid LFM3 prefill logit range"
+        );
+        let unit_rows = self.engine.ranks[0].work.capacity;
+        let units = crate::shared::bms_seal::call_units(
+            self.engine.bms(),
+            p.len,
+            tokens.len(),
+            unit_rows,
+            1,
+            1,
+        )?;
+        let call_end = p
+            .len
+            .checked_add(tokens.len())
+            .context("LFM3 prefill call_end overflow")?;
+        let head_first = tokens.len() - logit_rows;
+        let last_index = units.len() - 1;
+        let mut device_logits = None;
+        for (index, unit) in units.into_iter().enumerate() {
+            let first = unit.rows.start;
+            let end = unit.rows.end;
+            let chunk = &tokens[first..end];
+            let (live, segments, tables, padded_tokens) =
+                self.packed(&[(p, chunk)], Some(pool), false, chunk.len(), None)?;
+            if self.engine.bms() {
+                let prepared = PreparedStep::prefill(
+                    &tables,
+                    &segments,
+                    |_| {
+                        Ok(Address {
+                            slot: p.slot,
+                            pages: &p.pages,
+                        })
+                    },
+                    |_| Ok(call_end),
+                )?;
+                self.engine
+                    .forward_bms_prefill(&prepared, &padded_tokens, &segments)?;
+            } else {
+                self.engine
+                    .forward(&tables, &padded_tokens, &segments)?;
+            }
+            p.len += live;
+            if let Some(scoring) = scoring {
+                let first_scored = first.max(head_first);
+                if first_scored < end {
+                    let count = end - first_scored;
+                    let base = first_scored - first;
+                    let unit_scoring = probe::ScoringRows {
+                        consumer: scoring.consumer,
+                        position: scoring.position + (first_scored - head_first),
+                    };
+                    for span in probe::head_spans(count, self.engine.ranks[0].work.head_rows)? {
+                        let logits = self.head(base + span.start..base + span.end, live)?;
+                        unit_scoring.record(self.library(), span.start, &logits)?;
+                    }
+                }
+            } else if index == last_index && logit_rows > 0 {
+                ensure!(
+                    logit_rows <= live,
+                    "LFM3 split prefill logit_rows ({logit_rows}) exceed final unit ({live})"
+                );
+                device_logits = Some(self.head(live - logit_rows..live, live)?);
+            }
+        }
+        if logit_rows == 0 {
+            return Ok(None);
+        }
+        if scoring.is_some() {
+            Ok(Some(probe::ScoreLogits::Recorded))
+        } else {
+            Ok(device_logits.map(probe::ScoreLogits::Device))
+        }
     }
 }
 
@@ -499,13 +606,22 @@ impl<'a> Backend<'a> for Runtime<'a> {
                 HostCopyEngine::registered_owned(self.library(), owners).map(|copy| (config, copy))
             })
             .transpose()?;
+        let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
         let conf = PrefixConfig {
             entries: args.prefix_cache_entries,
             mark_slots: self.engine.ranks[0].cache.mark_slots,
             keep_logits: true,
             min_tokens: args.prefix_cache_min_tokens,
         };
-        Ok((family, PrefixCache::new(layout, conf, host)?))
+        let cache = PrefixCache::new(layout.clone(), conf, host)?;
+        cuteafd_bench::context::set_kv(
+            (layout.pages * layout.page_rows) as u64,
+            Some((layout.pages * layout.page_rows) as u64),
+            layout.pages as u64,
+            &family.record_format().to_string(),
+            host_bytes,
+        );
+        Ok((family, cache))
     }
     fn prepare(
         &self,
@@ -560,19 +676,11 @@ impl<'a> Backend<'a> for Runtime<'a> {
         logit_rows: usize,
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
-        ensure!(
-            logit_rows <= tokens.len(),
-            "invalid LFM3 prefill logit range"
-        );
-        let (n, segments, tables, padded_tokens) =
-            self.packed(&[(p, tokens)], Some(pool), false, tokens.len(), None)?;
-        self.engine
-            .forward(&tables, &padded_tokens, &segments)?;
-        let logits = (logit_rows > 0)
-            .then(|| self.head(n - logit_rows..n, n))
-            .transpose()?;
-        p.len += n;
-        Ok(logits)
+        match self.prefill_with(p, tokens, logit_rows, None, pool)? {
+            Some(probe::ScoreLogits::Device(logits)) => Ok(Some(logits)),
+            None => Ok(None),
+            Some(_) => unreachable!("ordinary LFM3 prefill returns device logits"),
+        }
     }
     fn streamed_prefill_scoring(&self) -> bool {
         true
@@ -587,28 +695,16 @@ impl<'a> Backend<'a> for Runtime<'a> {
         probe: &probe::ProbeRef,
         pool: &RefPagePool,
     ) -> Result<Option<probe::ScoreLogits>> {
-        ensure!(
-            logit_rows <= tokens.len(),
-            "invalid LFM3 scored prefill range"
-        );
-        let (live, segments, tables, padded_tokens) =
-            self.packed(&[(p, tokens)], Some(pool), false, tokens.len(), None)?;
-        self.engine
-            .forward(&tables, &padded_tokens, &segments)?;
-        p.len += live;
-        if logit_rows == 0 {
-            return Ok(None);
-        }
-        let first = live - logit_rows;
-        let scoring = probe::ScoringRows {
-            consumer: probe,
-            position,
-        };
-        for span in probe::head_spans(logit_rows, self.engine.ranks[0].work.head_rows)? {
-            let logits = self.head(first + span.start..first + span.end, live)?;
-            scoring.record(self.library(), span.start, &logits)?;
-        }
-        Ok(Some(probe::ScoreLogits::Recorded))
+        self.prefill_with(
+            p,
+            tokens,
+            logit_rows,
+            (logit_rows > 0).then_some(probe::ScoringRows {
+                consumer: probe,
+                position,
+            }),
+            pool,
+        )
     }
 
     /// LFM3 attests no packed-route cap: `exact` prefills each request alone.
@@ -616,6 +712,9 @@ impl<'a> Backend<'a> for Runtime<'a> {
         Ok(self.packing.unattested_route_cap())
     }
     fn packed_limits(&self) -> Option<Limits> {
+        if self.engine.bms() {
+            return None;
+        }
         let s = self.geometry();
         Some(Limits {
             rows: s.prefill_rows,
@@ -704,6 +803,9 @@ impl<'a> Backend<'a> for Runtime<'a> {
         _: &mut TokenSelector<'_>,
     ) -> Result<Vec<Vec<u32>>> {
         bail!("the LFM3 target checkpoint contains no neural drafter")
+    }
+    fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> {
+        self.engine.bms().then_some(self as &dyn BmsPageSealer)
     }
     /// Decode commits in `verify`; there is no proposal to roll back or replay.
     fn accept(

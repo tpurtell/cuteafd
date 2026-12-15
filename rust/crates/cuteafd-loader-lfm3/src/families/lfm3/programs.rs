@@ -229,11 +229,13 @@ impl<K> RankPrograms<K> {
         capacity: usize,
         bind: impl FnMut(Contract) -> Result<K>,
     ) -> Result<Self> {
-        ensure!(
-            formats.full.bms_layout().is_none(),
-            "LFM3 BMS requires the qualified private writer, reader and sealer path (#413)"
-        );
-        Self::resolve_inner(world, formats, capacity, None, bind)
+        let bms = formats
+            .full
+            .bms_layout()
+            .is_some()
+            .then(|| BmsFullLayout::new(formats.full, world))
+            .transpose()?;
+        Self::resolve_inner(world, formats, capacity, bms, bind)
     }
 
     fn resolve_bms_candidate(
@@ -469,11 +471,11 @@ impl<'a> RankPrograms<Twin<'a>> {
         rows: usize,
         max_context: usize,
     ) -> Result<(Self, usize)> {
-        ensure!(
-            formats.full.bms_layout().is_none(),
-            "LFM3 BMS public program binding is disabled"
-        );
-        Self::load_inner(programs, world, formats, rows, max_context, false)
+        let bms = formats.full.bms_layout().is_some();
+        if bms {
+            BmsFullLayout::new(formats.full, world)?;
+        }
+        Self::load_inner(programs, world, formats, rows, max_context, bms)
     }
 
     /// Candidate-only exact forward binder. No public serving entry calls it;
@@ -594,7 +596,7 @@ pub struct Inventory {
 
 /// Offline selection uses the same pointer, scalar, capacity and scratch checks as the device binder.
 pub fn inventory(manifest: &Value, world: usize, formats: KvFormats) -> Result<Inventory> {
-    inventory_inner(manifest, world, formats, false)
+    inventory_inner(manifest, world, formats, formats.full.bms_layout().is_some())
 }
 
 /// CPU-only inventory for the private eager BMS candidate. Unlike the
@@ -1173,7 +1175,10 @@ pub mod tests {
             old.pointers.truncate(10);
             old.scalar_kinds = b"i".to_vec();
             assert!(writer.validate(&old, 512).is_err());
-            assert!(RankPrograms::<()>::resolve(world, formats, 512, |_| Ok(())).is_err());
+            let public_rank = RankPrograms::resolve(world, formats, 512, Ok)?;
+            assert_eq!(public_rank.bms_full, rank.bms_full);
+            assert_eq!(public_rank.global.qkvg_post.pointers, writer.pointers);
+            assert_eq!(public_rank.global.qkvg_post.scalars, writer.scalars);
         }
         Ok(())
     }
@@ -1185,9 +1190,16 @@ pub mod tests {
             let mut formats = KvFormats::default();
             formats.full = full;
             for ranks in [1, 2] {
-                assert!(RankPrograms::<()>::resolve(ranks, formats, 64, |_| {
-                    panic!("attempted to bind a pre-BMS program")
-                }).is_err());
+                if full.bms_layout().is_some_and(|bms| bms.rotated()) {
+                    assert!(RankPrograms::<()>::resolve(ranks, formats, 64, |_| {
+                        panic!("attempted to bind a rotated BMS program")
+                    }).is_err());
+                } else {
+                    let resolved = RankPrograms::resolve(ranks, formats, 64, Ok).unwrap();
+                    assert!(resolved.bms_full.is_some());
+                    assert_eq!(resolved.global.qkvg_post.pointers.len(), 13);
+                    assert_eq!(resolved.global.qkvg_post.scalars, b"ill");
+                }
             }
         }
     }
@@ -1219,7 +1231,7 @@ pub mod tests {
             .context("missing program table")?;
         let mut covered = HashSet::new();
         for world in [1, 2] {
-            for full in ["bf16", "fp8", "i8", "i8:i4", "i4"] {
+            for full in ["bf16", "fp8", "i8", "i8:i4", "i4", "i8:i4m", "i4m"] {
                 for window in [KvPrecision::Bf16, KvPrecision::Fp8, KvPrecision::I8] {
                     let formats =
                         KvFormats::resolve(Some(full.parse::<GqaKvFormat>()?), Some(window))?;

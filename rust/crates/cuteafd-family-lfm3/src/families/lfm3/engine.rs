@@ -15,7 +15,7 @@ use super::{
 use crate::shared::prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit, UnitSegment};
 use crate::shared::{
     bms_kernels::{bind_seals, PreparedProgramSealer, SealOwner, SealPrograms},
-    bms_seal::BmsPageSealer,
+    bms_seal::{BmsPageSealer, BmsSeal},
     decode_graph::{self, census::LaunchCoverage, device::Cycle},
     memory::{
         device::{Allocation, Device, Stream},
@@ -178,6 +178,7 @@ pub struct Engine<'a> {
     // exchange, stream, or buffer retirement.
     terminal: Cell<TerminalState>,
     graphs: Option<Graphs<'a>>,
+    sealer: Option<PreparedProgramSealer<'a>>,
     exchange: Option<PeerExchange<'a>>,
     reduce_slots: ReduceSlots,
     gathered: Option<Allocation<'a>>,
@@ -266,8 +267,17 @@ impl<'a> Engine<'a> {
             matches!(world, 1 | 2) && (world == 1 || devices[0] != devices[1]),
             "LFM3 requires one or two distinct RTX devices"
         );
-        ensure!(formats.full.bms_layout().is_none(),
-            "LFM3 BMS private startup owners require the qualified native AOT role and complete lifecycle (#413)");
+        let is_bms = formats.full.bms_layout().is_some();
+        ensure!(
+            !live || !is_bms,
+            "LFM3 BMS does not support zero-waste live decode graph buckets"
+        );
+        ensure!(
+            !is_bms || cap.head_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
+            "BMS KV pages need DECODE_ROWS of at most {} (got {})",
+            cuteafd_core::KV_BMS_SEAL_ROWS,
+            cap.head_rows
+        );
         let library = programs.library();
         let cfg = Config::parse(checkpoint)?;
         ensure!(
@@ -302,6 +312,7 @@ impl<'a> Engine<'a> {
             );
         }
         let mut ranks = Vec::with_capacity(world);
+        let mut rank_sealers = Vec::with_capacity(if is_bms { world } else { 0 });
         for (index, &id) in devices.iter().enumerate() {
             let device = Device { library, id };
             let (kernels, scratch) = device.run(|| {
@@ -326,6 +337,13 @@ impl<'a> Engine<'a> {
                 formats,
                 scratch,
             )?;
+            if let Some(plan) = &cache.layout.bms {
+                let seal_programs = plan.bind_seals(device, programs, formats.full, world)?;
+                // SAFETY: engine owns rank allocations/streams and its terminal path drains
+                // before their retirement.
+                let rank_sealer = unsafe { cache.rank_sealer(&stream, seal_programs)? };
+                rank_sealers.push(rank_sealer);
+            }
             let rank = Rank {
                 stream,
                 cache,
@@ -338,7 +356,21 @@ impl<'a> Engine<'a> {
             rank.initialize_rope(&cfg)?;
             ranks.push(rank);
         }
-        Self::finish_open(ranks, cap, live)
+        let sealer = if is_bms {
+            let prepared = PreparedProgramSealer::new(rank_sealers)?;
+            let mut mirrors = Vec::with_capacity(ranks.len() * 2);
+            for rank in &ranks {
+                mirrors.extend(rank.cache.seal_mirror_backings(&rank.stream)?);
+            }
+            super::storage::validate_seal_backings(
+                &mirrors,
+                &cuteafd_ffi::memory_ledger::allocations(),
+            )?;
+            Some(prepared)
+        } else {
+            None
+        };
+        Self::finish_open(ranks, cap, live, sealer)
     }
 
     /// Private eager rank construction after actual BMS modules have been
@@ -514,10 +546,15 @@ impl<'a> Engine<'a> {
                 "LFM3 private BMS TP2 requires native P2P"
             );
         }
-        Self::finish_open(ranks, cap, false)
+        Self::finish_open(ranks, cap, false, None)
     }
 
-    fn finish_open(ranks: Vec<Rank<'a>>, cap: &Capacity, live: bool) -> Result<Self> {
+    fn finish_open(
+        ranks: Vec<Rank<'a>>,
+        cap: &Capacity,
+        live: bool,
+        sealer: Option<PreparedProgramSealer<'a>>,
+    ) -> Result<Self> {
         cap.rows
             .checked_mul(4096)
             .context("LFM3 receive extent overflow")?;
@@ -557,6 +594,7 @@ impl<'a> Engine<'a> {
         Ok(Self {
             terminal: Cell::new(TerminalState::Active),
             graphs: None,
+            sealer,
             exchange,
             reduce_slots: ReduceSlots::default(),
             gathered,
@@ -698,14 +736,14 @@ impl<'a> Engine<'a> {
         live_rows::step_rows(rows, decode_rows, self.live)
     }
 
+    pub fn bms(&self) -> bool {
+        self.sealer.is_some()
+    }
+
     pub fn enable_graphs(
         &mut self,
         policy: &[cuteafd_loader_placement::placement::graph_reserve::Resolved],
     ) -> Result<()> {
-        ensure!(
-            self.ranks.iter().all(|r| r.programs.bms_full.is_none()),
-            "LFM3 BMS candidate is ungraphed only"
-        );
         self.graphs = Graphs::new(&self.ranks, policy)?;
         Ok(())
     }
@@ -905,6 +943,9 @@ impl<'a> Engine<'a> {
             let _live = live_rows::upload_then_scope(live, || {
                 for r in &self.ranks {
                     r.work.upload(&r.stream, tables, tokens)?;
+                    if r.work.bms_staging_slots.is_some() {
+                        r.work.upload_bms_slots(&r.stream, &tables.state_slots, r.cache.layout.slots)?;
+                    }
                     if let Some(header) = &header {
                         r.work.upload_header(&r.stream, header)?;
                     }
@@ -1020,10 +1061,12 @@ impl<'a> Engine<'a> {
 
     /// The upload refuses more rows than the admitted unit `capacity`.
     fn forward_inner(&self, tables: &Tables, tokens: &[u32], segments: &[UnitSegment]) -> Result<()> {
-        ensure!(
-            self.ranks.iter().all(|r| r.programs.bms_full.is_none()),
-            "LFM3 BMS requires explicit candidate eager runner"
-        );
+        if self.ranks.iter().any(|r| r.programs.bms_full.is_some()) {
+            ensure!(
+                tables.decode,
+                "LFM3 BMS prefill must run through forward_bms_prefill with its prepared sealer"
+            );
+        }
         let layers = self.ranks[0].weights.blocks.len();
         ensure!(
             tokens.len() == tables.positions.len() && !tokens.is_empty(),
@@ -1031,10 +1074,117 @@ impl<'a> Engine<'a> {
         );
         for r in &self.ranks {
             r.work.upload(&r.stream, tables, tokens)?;
+            if r.work.bms_staging_slots.is_some() {
+                r.work.upload_bms_slots(&r.stream, &tables.state_slots, r.cache.layout.slots)?;
+            }
         }
         let unit = step_unit(segments, tokens.len(), layers);
         // Only `verify_and_head_with` graphs, and only a whole decode step.
         self.run_single_unit(tables, &unit, false)
+    }
+
+    /// One eager BMS prefill unit with its prepared per-layer before/after page seals.
+    pub(super) fn forward_bms_prefill(
+        &self,
+        prepared: &PreparedStep<'_>,
+        tokens: &[u32],
+        segments: &[UnitSegment],
+    ) -> Result<()> {
+        let sealer = self
+            .sealer
+            .as_ref()
+            .context("LFM3 BMS prefill requires a bound sealer")?;
+        let prefill_seals = prepared
+            .prefill_seals()
+            .context("LFM3 BMS prefill missing prefill seal plan")?;
+        let tables = prepared.tables();
+        let rows = tables.positions.len();
+        let layers = self.ranks[0].weights.blocks.len();
+        ensure!(
+            rows > 0 && rows == tokens.len() && layers > 0,
+            "LFM3 BMS prefill token/table length mismatch"
+        );
+        for rank in &self.ranks {
+            rank.work.validate_bms_uploads(
+                &rank.stream,
+                tables,
+                tokens,
+                prepared.staging_slots(),
+                rank.cache.layout.slots,
+            )?;
+        }
+        let plan = sealer.plan_prefill(&[prefill_seals])?;
+        let _step = self
+            .graph_coverage
+            .step("prefill", segments.len().max(1), rows);
+        self.execute(|| {
+            let scope = sealer.issue(plan)?;
+            let members = (0..self.ranks.len())
+                .map(|rank| scope.rank_member(rank, 0))
+                .collect::<Result<Vec<_>>>()?;
+            for rank in &self.ranks {
+                rank.work.upload(&rank.stream, tables, tokens)?;
+                rank.work.upload_bms_slots(
+                    &rank.stream,
+                    prepared.staging_slots(),
+                    rank.cache.layout.slots,
+                )?;
+            }
+            for rank in &self.ranks {
+                rank.embed(
+                    rows,
+                    if self.exchange.is_some() {
+                        rank.work.delta
+                    } else {
+                        rank.work.hidden
+                    },
+                )?;
+            }
+            self.reduce(rows, true)?;
+            let sum = |rank: &Rank<'_>| {
+                if self.exchange.is_some() {
+                    rank.work.norm
+                } else {
+                    rank.work.delta
+                }
+            };
+            for layer in 0..layers {
+                for (index, rank) in self.ranks.iter().enumerate() {
+                    rank.operator_partial_bms(
+                        layer,
+                        tables,
+                        (layer > 0).then_some(sum(rank)),
+                        prepared,
+                        &members[index],
+                    )?;
+                }
+                self.reduce(rows, false)?;
+                for rank in &self.ranks {
+                    rank.ffn_partial(layer, rows, sum(rank))?;
+                }
+                self.reduce(rows, false)?;
+            }
+            for rank in &self.ranks {
+                rank.finish_block(layers - 1, rows, sum(rank))?;
+            }
+            drop(members);
+            scope.finish()?;
+            Ok(())
+        })
+    }
+
+    /// Seal every BMS page completed by a committed decode/score step.
+    pub fn seal_commit(&self, seals: &[BmsSeal]) -> Result<()> {
+        let sealer = self
+            .sealer
+            .as_ref()
+            .context("LFM3 BMS commit without bound sealer")?;
+        let plan = sealer.plan_commit(seals)?;
+        self.execute(|| {
+            let scope = sealer.issue(plan)?;
+            scope.seal_commit()?;
+            scope.finish()
+        })
     }
 
     fn run_single_unit(&self, tables: &Tables, unit: &Unit, defer_last_finish: bool) -> Result<()> {

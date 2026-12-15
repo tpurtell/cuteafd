@@ -168,6 +168,17 @@ impl Args {
         self.prefix.resolve_entries(self.max_sequences);
         let prefill = self.prefill()?;
         let decode_rows = self.resolved_decode_rows(devices.len())?;
+        if formats.full.bms_layout().is_some() {
+            ensure!(
+                decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
+                "BMS KV pages need DECODE_ROWS of at most {} (got {decode_rows})",
+                cuteafd_core::KV_BMS_SEAL_ROWS
+            );
+            ensure!(
+                self.decode_graph_buckets != crate::shared::decode_graph::DecodeGraphBuckets::On,
+                "LFM3 BMS does not support --decode-graph-buckets=on (no *_live BMS twins)"
+            );
+        }
         cuteafd_bench::context::ResolvedSettings::prefill(prefill)
             .value("decode-rows", decode_rows)
             .value("decode-graphs", self.decode_graphs)
@@ -443,7 +454,7 @@ pub async fn run(mut args: Args) -> Result<()> {
                 &library,
                 &devices,
                 InventoryPhase::PreWeight,
-                |_id| {
+                |id| {
                     let (rank, bytes) = programs::RankPrograms::load(
                         &programs,
                         devices.len(),
@@ -453,6 +464,25 @@ pub async fn run(mut args: Args) -> Result<()> {
                     )?;
                     if probe_live {
                         rank.bind_live(&programs, devices.len(), formats)?;
+                    }
+                    if let Some(layout) = formats.full.bms_layout() {
+                        let device = crate::shared::memory::device::Device {
+                            library: &library,
+                            id,
+                        };
+                        let owner = crate::shared::bms_kernels::SealOwner::Rows {
+                            layout,
+                            kv_heads: 4 / devices.len(),
+                            k_dim: 128,
+                            v_dim: 128,
+                        };
+                        let _seals = crate::shared::bms_kernels::bind_seals(
+                            device,
+                            &programs,
+                            &format!("lfm3_tp{}", devices.len()),
+                            formats.full.program_suffix(),
+                            owner,
+                        )?;
                     }
                     scratch = scratch.max(bytes);
                     if devices.len() == 2 {
@@ -753,6 +783,22 @@ mod tests {
         // Captured: parallel tests read the process-wide resolved settings.
         cuteafd_bench::context::capture_resolved(|| exact.validate_cpu()).0?;
         assert_eq!(exact.prefill_packing.unattested_route_cap(), Some(0));
+        // Opt-in unrotated BMS formats resolve cleanly; rotated and live-bucketed BMS fail closed.
+        for bms in ["i4m", "i8:i4m"] {
+            let mut bms_args = parse(&["--gqa-kv-cache", bms])?;
+            let (_, bms_formats, _, bms_decode, _) =
+                cuteafd_bench::context::capture_resolved(|| bms_args.validate_cpu()).0?;
+            assert_eq!(bms_formats.full.label(), bms);
+            assert_eq!(bms_decode, 64);
+            let mut live_bms = parse(&["--gqa-kv-cache", bms, "--decode-graph-buckets", "on"])?;
+            assert!(live_bms.validate_cpu().is_err(), "{bms} live buckets must fail closed");
+            let mut wide_bms = parse(&["--gqa-kv-cache", bms, "--decode-rows", "128"])?;
+            assert!(wide_bms.validate_cpu().is_err(), "{bms} decode_rows=128 must fail closed");
+        }
+        for bad_bms in ["i4mr", "i8:i4mr"] {
+            let mut bad_args = parse(&["--gqa-kv-cache", bad_bms])?;
+            assert!(bad_args.validate_cpu().is_err(), "{bad_bms} must fail closed");
+        }
         Ok(())
     }
 

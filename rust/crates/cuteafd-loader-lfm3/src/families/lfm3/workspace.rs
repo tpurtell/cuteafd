@@ -37,8 +37,12 @@ pub fn workspace_layout(
     formats: KvFormats,
     scratch: usize,
 ) -> Result<WeightArenaLayout> {
+    let bms = formats.full.bms_layout().is_some();
+    if bms {
+        cuteafd_ffi::lfm3::BmsFullLayout::new(formats.full, ranks)?;
+    }
     workspace_layout_inner(
-        rank, ranks, rows, context, head_rows, formats, scratch, false,
+        rank, ranks, rows, context, head_rows, formats, scratch, bms,
     )
 }
 

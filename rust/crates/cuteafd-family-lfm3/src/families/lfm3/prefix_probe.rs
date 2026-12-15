@@ -1,10 +1,12 @@
 //! Hardware qualification on checkpoint token IDs, including the production COW tail and retained marks.
 use super::{
     batch::{Placement as Address, Tables},
+    bms::PreparedStep,
     engine::Engine,
     prefix::{Placement, Prefix},
 };
 use crate::shared::{
+    bms_seal::{append_pieces, call_units, commit_seals},
     decode_graph::device::{self, Cycle},
     prefill_pipeline::UnitSegment,
 };
@@ -23,9 +25,45 @@ fn append_with_decode(
     tokens: &[u32],
     decode: bool,
 ) -> Result<()> {
-    let (unit, tables, end) = build_unit(engine, p, tokens, decode)?;
-    engine.forward(&tables, tokens, std::slice::from_ref(&unit))?;
-    p.len = end;
+    if !engine.bms() {
+        let (unit, tables, end) = build_unit(engine, p, tokens, decode)?;
+        engine.forward(&tables, tokens, std::slice::from_ref(&unit))?;
+        p.len = end;
+        return Ok(());
+    }
+    if decode {
+        let start = p.len;
+        for piece in append_pieces(start..start + tokens.len(), true) {
+            let slice = &tokens[piece.start - start..piece.end - start];
+            let (unit, tables, end) = build_unit(engine, p, slice, true)?;
+            engine.forward(&tables, slice, std::slice::from_ref(&unit))?;
+            p.len = end;
+            let seals = commit_seals(i32::try_from(p.slot)?, &p.pages, 64, piece.start, end)?;
+            if !seals.is_empty() {
+                engine.seal_commit(&seals)?;
+            }
+        }
+        return Ok(());
+    }
+    let unit_rows = engine.ranks[0].work.capacity;
+    let call_end = p.len + tokens.len();
+    for u in call_units(true, p.len, tokens.len(), unit_rows, 1, 1)? {
+        let slice = &tokens[u.rows.start..u.rows.end];
+        let (unit, tables, end) = build_unit(engine, p, slice, false)?;
+        let prepared = PreparedStep::prefill(
+            &tables,
+            std::slice::from_ref(&unit),
+            |_| {
+                Ok(Address {
+                    pages: &p.pages,
+                    slot: p.slot,
+                })
+            },
+            |_| Ok(call_end),
+        )?;
+        engine.forward_bms_prefill(&prepared, slice, std::slice::from_ref(&unit))?;
+        p.len = end;
+    }
     Ok(())
 }
 
@@ -165,6 +203,7 @@ pub(super) fn check(
         }
         if verify {
             let (unit, tables, end) = build_unit(engine, &restored, input, true)?;
+            let before = restored.len;
             let logits = engine.verify_and_head(
                 &tables,
                 input,
@@ -177,6 +216,12 @@ pub(super) fn check(
                 input.len(),
             )?;
             restored.len = end;
+            if engine.bms() {
+                let seals = commit_seals(i32::try_from(restored.slot)?, &restored.pages, 64, before, end)?;
+                if !seals.is_empty() {
+                    engine.seal_commit(&seals)?;
+                }
+            }
             let resumed = bytes(engine, 0, logits)?;
             // A real multi-row verify/head must reproduce every singleton
             // vocabulary row from the same restored continuation, not just

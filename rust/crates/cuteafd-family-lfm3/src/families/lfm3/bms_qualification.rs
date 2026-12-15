@@ -232,22 +232,11 @@ impl Fixtures {
     }
 
     fn inventory(&self, world: usize, full: &str) -> Result<(KvFormats, programs::Inventory)> {
-        // Deliberately bypass only the private parser. Public resolve must
-        // continue rejecting these BMS formats.
-        ensure!(
-            KvFormats::resolve(Some(full.parse()?), None).is_err(),
-            "unexpected public BMS option activation"
-        );
-        let mut formats = KvFormats::default();
-        formats.full = cuteafd_core::GqaRowServingLayout::parse_unrotated_bms(full)?;
-        let inv = programs::inventory_bms_candidate(&self.manifest, world, formats)?;
+        let formats = KvFormats::resolve(Some(full.parse()?), None)?;
+        let inv = programs::inventory(&self.manifest, world, formats)?;
         ensure!(
             inv.rows >= ROWS && inv.head_rows >= HEADS,
             "role lacks probe capacity"
-        );
-        ensure!(
-            programs::inventory(&self.manifest, world, formats).is_err(),
-            "unexpected public BMS enable"
         );
         Ok((formats, inv))
     }

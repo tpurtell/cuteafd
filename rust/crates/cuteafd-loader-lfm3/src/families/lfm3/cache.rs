@@ -2,7 +2,7 @@
 use super::{Config, Layer};
 use cuteafd_loader_placement::{serving_capacity::CacheGeometryError, serving_capacity::FamilyCacheGeometry, serving_capacity::KvPlacement, serving_capacity::RankCacheGeometry};
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{BmsStaging, GqaKvFormat, GqaRowServingLayout, KvPrecision, PhysicalKvLayout};
+use cuteafd_core::{BmsStaging, GqaRowServingLayout};
 use cuteafd_ffi::lfm3::BmsFullLayout;
 
 pub const PAGE_ROWS: u64 = 64;
@@ -73,10 +73,10 @@ impl Config {
                 what: "requires one or two RTX ranks with balanced heads and channels",
             });
         }
-        if formats.full.bms_layout().is_some() {
+        if formats.full.bms_layout().is_some_and(|bms| bms.rotated()) {
             return Err(CacheGeometryError::Unsupported {
                 family: "lfm3",
-                what: "BMS pages require a page-strided writer, sealer and prefix staging (#413)",
+                what: "rotated BMS layouts (i4mr / i8:i4mr) are unsupported for LFM3",
             });
         }
         let overflow = || CacheGeometryError::Overflow("LFM3 cache bytes");
@@ -93,9 +93,6 @@ impl Config {
             .and_then(|n| n.checked_mul((self.hidden_size / ranks) as u64))
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(overflow)?;
-        let full = count(Layer::FullAttention)
-            .checked_mul(row(formats.full))
-            .ok_or_else(overflow)?;
         let sliding = count(Layer::SlidingAttention)
             .checked_mul(row(formats.sliding()))
             .ok_or_else(overflow)?;
@@ -107,10 +104,32 @@ impl Config {
                 .and_then(|v| v.checked_add(conv))
                 .ok_or_else(overflow)
         };
+        let (persistent_unit_bytes, retained_mark_bytes) = if formats.full.bms_layout().is_some() {
+            let bms_plan = self
+                .bms_full_plan(formats.full, ranks, 1, 1)
+                .map_err(|_| CacheGeometryError::Unsupported {
+                    family: "lfm3",
+                    what: "unsupported LFM3 BMS full-attention head geometry",
+                })?;
+            let base_mark = usize::try_from(ring_and_conv(ring.window)?).map_err(|_| overflow())?;
+            let (_, mark_bytes) = bms_plan.mark_extent(base_mark).map_err(|_| overflow())?;
+            (
+                u64::try_from(bms_plan.page_bytes).map_err(|_| overflow())?,
+                u64::try_from(mark_bytes).map_err(|_| overflow())?,
+            )
+        } else {
+            let full = count(Layer::FullAttention)
+                .checked_mul(row(formats.full))
+                .ok_or_else(overflow)?;
+            (
+                full.checked_mul(PAGE_ROWS).ok_or_else(overflow)?,
+                ring_and_conv(ring.window)?,
+            )
+        };
         let rank = RankCacheGeometry {
-            persistent_unit_bytes: full.checked_mul(PAGE_ROWS).ok_or_else(overflow)?,
+            persistent_unit_bytes,
             active_state_per_sequence_bytes: ring_and_conv(ring.rows)?,
-            retained_mark_bytes: ring_and_conv(ring.window)?,
+            retained_mark_bytes,
             ..Default::default()
         };
         Ok(FamilyCacheGeometry {

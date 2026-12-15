@@ -367,11 +367,28 @@ impl<'a> Rank<'a> {
         tables: &Tables,
         prev_ffn_sum: Option<B>,
     ) -> Result<()> {
-        ensure!(
-            self.programs.bms_full.is_none() && self.cache.layout.bms.is_none(),
-            "LFM3 BMS requires the explicit ungraphed prepared step"
-        );
+        if self.programs.bms_full.is_some() || self.cache.layout.bms.is_some() {
+            ensure!(
+                self.programs.bms_full.is_some() && self.cache.layout.bms.is_some(),
+                "LFM3 BMS program and cache layout mismatch"
+            );
+            ensure!(
+                tables.decode,
+                "LFM3 BMS prefill must run through operator_partial_bms with its prepared sealer"
+            );
+        }
         self.operator_partial_inner(index, tables, prev_ffn_sum, None)
+    }
+
+    pub(super) fn operator_partial_bms(
+        &self,
+        index: usize,
+        tables: &Tables,
+        prev_ffn_sum: Option<B>,
+        step: &PreparedStep<'_>,
+        sealer: &dyn BmsPageSealer,
+    ) -> Result<()> {
+        self.operator_partial_inner(index, tables, prev_ffn_sum, Some((step, Some(sealer))))
     }
 
     fn operator_partial_inner(
@@ -487,7 +504,7 @@ impl<'a> Rank<'a> {
                         cache,
                         w.gate,
                     ];
-                    if let Some((step, sealer)) = bms {
+                    if self.programs.bms_full.is_some() {
                         let plan = self
                             .cache
                             .layout
@@ -510,17 +527,29 @@ impl<'a> Rank<'a> {
                         let staging_slots = w
                             .bms_staging_slots
                             .context("missing LFM3 BMS stage slots")?;
+                        let is_prefill = bms.is_some_and(|(step, _)| step.is_prefill());
+                        ensure!(
+                            is_prefill || tables.decode,
+                            "LFM3 BMS non-decode launch requires prepared prefill sealer"
+                        );
                         let mut operands = base.to_vec();
                         operands.extend([staging, staging_slots, storage.launch_rows.buffer]);
                         let mut scalars = vec![count];
                         scalars.extend(bms_kernels::writer_scalars(
                             plan.staging(),
-                            step.is_prefill(),
+                            is_prefill,
                         )?);
                         self.launch(&att.qkvg_post, &operands, &scalars)?;
                         // Only the prefill interior seals run here. Both sealer and writer
                         // are on this rank's stream before any split attention reads.
-                        if step.is_prefill() { step.before_attention(sealer.context("missing prepared LFM3 prefill sealer")?, index)?; }
+                        if let Some((step, sealer)) = bms {
+                            if step.is_prefill() {
+                                step.before_attention(
+                                    sealer.context("missing prepared LFM3 prefill sealer")?,
+                                    index,
+                                )?;
+                            }
+                        }
                     } else {
                         self.launch(&att.qkvg_post, &base, &[count])?;
                     }

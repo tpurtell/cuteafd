@@ -497,6 +497,12 @@ def test_optional_levers_are_default_off_and_documented():
                 assert "`GQA_KV_CACHE=i8:i4mr`" in lever["enable"]
                 assert "default `i8` unchanged" in lever["enable"]
                 assert kv_caches("mimo_v2")[key] == ["i8", "bf16", "fp8", "i8:i4", "i4", "i4m", "i8:i4m", "i8:i4mr"]
+            elif key == "GQA_KV_CACHE" and lever["families"] == ["LFM3"]:
+                # LFM3 defaults to fp8/fp8; #413 unlocks opt-in unrotated BMS i8:i4m and i4m on full layers.
+                assert default == "family default"
+                assert "`GQA_KV_CACHE=i8:i4m` or `i4m`" in lever["enable"]
+                assert "default `fp8` unchanged" in lever["enable"]
+                assert kv_caches("lfm3")[key] == ["fp8", "bf16", "i8", "i8:i4", "i4", "i4m", "i8:i4m"]
             elif key in ("MLA_KV_CACHE", "SWA_KV_CACHE") and lever["families"] == ["Hy4-flash"]:
                 # Hy4-flash defaults to i8/i8; opt-in integer MLA records pair with SWA i8.
                 assert default == "family default"
@@ -927,10 +933,33 @@ def test_mimo_and_minimax_bms_pages_are_opt_in_with_defaults_unchanged():
             res = subprocess.run(["bash", "-c", BASH_PRELUDE + script, "_", bad], cwd=ROOT, capture_output=True, text=True)
             assert res.returncode == 2, (family, bad, res.stdout, res.stderr)
     prose = " ".join(DOC.read_text().split())
-    assert "except Muse, Inkling Mini and Step-5 (`GQA_KV_CACHE=i4m`, `i8:i4m`; see family constraints), MiMo (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus V-only rotated `i8:i4mr`; `i4mr` stays refused for 192-dim keys), MiniMax (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr`; `i8:i4mr` stays refused)" in prose
+    assert "except Muse, Inkling Mini, Step-5 and LFM3 (`GQA_KV_CACHE=i4m`, `i8:i4m`; see family constraints), MiMo (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus V-only rotated `i8:i4mr`; `i4mr` stays refused for 192-dim keys), MiniMax (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr`; `i8:i4mr` stays refused)" in prose
     assert "The MiMo launcher accepts `GQA_KV_CACHE=i4m`, `i8:i4m`, and opt-in V-only rotated `i8:i4mr`" in prose
     assert "and the MiniMax launcher accepts `GQA_KV_CACHE=i4m`, `i8:i4m`, and opt-in rotated `i4mr`" in prose
     assert "so `DECODE_GRAPH_BUCKETS=auto` keeps a BMS launch exact-row" in prose
+
+
+def test_lfm3_bms_pages_are_opt_in_with_defaults_unchanged():
+    """#413: LFM3 accepts opt-in unrotated BMS pages (`i4m`, `i8:i4m`) on full-attention layers;
+    defaults (`fp8`/`fp8`), rotated values (`i4mr`, `i8:i4mr`), and `SWA_KV_CACHE` stay unchanged."""
+    assert kv_caches("lfm3") == {
+        "GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4", "i4m", "i8:i4m"],
+        "SWA_KV_CACHE": ["fp8", "bf16", "i8"],
+    }
+    assert KV_CACHES["GQA_KV_CACHE"]["LFM3"].endswith("`i4m`, `i8:i4m` (opt-in BMS pages)")
+    for value, expected in (("i4m", "i4m"), ("i4m:i4m", "i4m"), ("i8:i4m", "i8:i4m")):
+        script = ('family=lfm3; checkpoint_family=lfm3; declare -A cfg=([GQA_KV_CACHE]="$1"); '
+                  'get() { printf %s "${cfg[$1]:-${2:-}}"; }; release_kv_cache selected GQA_KV_CACHE; printf %s "$selected"')
+        res = subprocess.run(["bash", "-c", BASH_PRELUDE + script, "_", value], cwd=ROOT, capture_output=True, text=True)
+        assert res.returncode == 0 and res.stdout == expected, (value, res.stdout, res.stderr)
+    for key, bad in (("GQA_KV_CACHE", "i4mr"), ("GQA_KV_CACHE", "i8:i4mr"), ("SWA_KV_CACHE", "i4"), ("SWA_KV_CACHE", "i4m")):
+        script = (f'family=lfm3; checkpoint_family=lfm3; declare -A cfg=([{key}]="$1"); '
+                  'get() { printf %s "${cfg[$1]:-${2:-}}"; }; '
+                  f'release_kv_cache selected {key}')
+        res = subprocess.run(["bash", "-c", BASH_PRELUDE + script, "_", bad], cwd=ROOT, capture_output=True, text=True)
+        assert res.returncode == 2, (key, bad, res.stdout, res.stderr)
+    prose = " ".join(DOC.read_text().split())
+    assert "LFM3 `GQA_KV_CACHE=i4m` and `i8:i4m` (opt-in; default `fp8` unchanged; rotated `i4mr`/`i8:i4mr` remain refused)" in prose
 
 
 def test_qwen4_and_dense_qwen_bms_pages_are_opt_in_with_defaults_unchanged():
