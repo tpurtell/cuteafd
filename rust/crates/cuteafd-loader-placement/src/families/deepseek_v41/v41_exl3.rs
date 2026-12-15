@@ -714,10 +714,14 @@ enum TierScope {
 }
 
 /// Refuses a routed input rotation the model's family does not run ([`cuteafd_core::ExpertGeometry::wide_routed_inputs`]).
-fn check_routed_input(name: &str, rotation: usize, geometry: Option<&cuteafd_core::ExpertGeometry>) -> Result<()> {
-    let wide = geometry.map_or(&[][..], |geometry| geometry.wide_routed_inputs());
-    ensure!(rotation == 128 || wide.contains(&rotation), "projection {name} states a {rotation}-wide input rotation; \
-        the routed experts of {} run {}", geometry.and_then(|geometry| geometry.family()).unwrap_or("this model"),
+/// Every model runs 128; a wider one needs the `geometry` that names the family, so the refusal states why there is none.
+fn check_routed_input(name: &str, rotation: usize, geometry: &Result<cuteafd_core::ExpertGeometry>) -> Result<()> {
+    if rotation == 128 { return Ok(()); }
+    let geometry = geometry.as_ref().map_err(|error| anyhow::anyhow!("projection {name} states a {rotation}-wide input rotation; \
+        the geometry that names the model's widths is unknown: {error:#}"))?;
+    let wide = geometry.wide_routed_inputs();
+    ensure!(wide.contains(&rotation), "projection {name} states a {rotation}-wide input rotation; \
+        the routed experts of {} run {}", geometry.family().unwrap_or("this model"),
         if wide.is_empty() { "128 only".to_owned() } else { format!("128 and {wide:?}") });
     Ok(())
 }
@@ -792,7 +796,7 @@ fn build_deepseek_v4_manifest(
         (stages, experts)
     };
     let (hidden, intermediate) = (backbone.hidden, backbone.intermediate);
-    let geometry = backbone.geometry().ok();
+    let geometry = backbone.geometry();
     let mut projections = BTreeMap::new();
     let mut target = BTreeMap::new();
     let mut draft_projections = BTreeMap::new();
@@ -852,7 +856,7 @@ fn build_deepseek_v4_manifest(
                         "projection {name} states a {}-wide input rotation; the down kernels rotate in 128",
                         module.rotation()[0]
                     );
-                    check_routed_input(&name, module.rotation()[0], geometry.as_ref())?;
+                    check_routed_input(&name, module.rotation()[0], &geometry)?;
                     let projection = V41Exl3Projection {
                         input_rotation: module.rotation()[0],
                         name: name.clone(),
@@ -1394,15 +1398,39 @@ mod tests {
                 assert!(width.is_power_of_two() && width > 128 && family.hidden as usize % width == 0, "{family:?}");
             }
         }
-        check_routed_input("m.up_proj", 2048, Some(&G::QWEN4_MOE)).unwrap();
-        for (family, _) in G::FAMILIES { check_routed_input("m.up_proj", 128, Some(&family)).unwrap(); }
-        check_routed_input("m.up_proj", 128, None).unwrap();
-        for (width, family, reason) in [(1024, Some(G::QWEN4_MOE), "qwen4moe run 128 and [2048]"), (2048, Some(G::GLM5_FLASH), "glmf run 128 and [4096]"),
-            (4096, Some(G::MIMO_V26_PRO), "mimop run 128 only"), (2048, Some(G::HY4_FLASH), "hy4f run 128 only"),
-            (2048, None, "this model run 128 only")] {
-            let error = check_routed_input("m.up_proj", width, family.as_ref()).unwrap_err().to_string();
+        check_routed_input("m.up_proj", 2048, &Ok(G::QWEN4_MOE)).unwrap();
+        for (family, _) in G::FAMILIES { check_routed_input("m.up_proj", 128, &Ok(family)).unwrap(); }
+        let unnamed = G { hidden: 2176, ..G::QWEN4_MOE };
+        for (width, family, reason) in [(1024, G::QWEN4_MOE, "qwen4moe run 128 and [2048]"), (2048, G::GLM5_FLASH, "glmf run 128 and [4096]"),
+            (4096, G::MIMO_V26_PRO, "mimop run 128 only"), (2048, G::HY4_FLASH, "hy4f run 128 only"), (2048, unnamed, "this model run 128 only")] {
+            let error = check_routed_input("m.up_proj", width, &Ok(family)).unwrap_err().to_string();
             assert!(error.contains("m.up_proj") && error.contains(reason), "{error}");
         }
+    }
+
+    /// A wide input of a model whose extents give no geometry is refused with the geometry's own error; the same
+    /// model in 128 still reads, since only a wide input asks for the family.
+    #[test]
+    fn a_wide_routed_input_without_a_geometry_is_refused_with_its_error() {
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION};
+        let config = serde_json::json!({"quantization_config": {"quant_method": "exl3", "version": "0.0.43", "bits": 4,
+            "head_bits": 16, "codebook": "fitq", "scope": "routed_experts_only", (FITQ_FORMAT_KEY): FITQ_FORMAT_ROTATION}});
+        let (_, _, shape, headers) = deepseek_v4_publication_with(|_| 4, &[1]);
+        let overflow = cuteafd_loader_io::RoutedExpertShape { topk: 1 << 32, ..shape };
+        let read = |shape, width: usize| {
+            let mut headers = fitq_headers(&headers);
+            for header in &mut headers {
+                let Some((stem, suffix @ ("suh" | "svh"))) = header.name.rsplit_once('.') else { continue };
+                let rotation = if suffix == "svh" || stem.ends_with("down_proj") { 128 } else { width };
+                header.shape = vec![header.shape[0] / rotation, rotation];
+            }
+            read_publication(&config, &[], shape, &headers, &[4, 6]).map_err(|error| format!("{error:#}"))
+        };
+        read(overflow, 128).unwrap();
+        let error = read(overflow, 256).unwrap_err();
+        assert!(error.contains("256-wide input rotation") && error.contains("routed expert extent overflow"), "{error}");
+        let error = read(shape, 256).unwrap_err();
+        assert!(error.contains("256-wide input rotation") && error.contains("this model run 128 only"), "{error}");
     }
 
     /// FITQ routed experts load their row scales and always resolve the (4,6)
