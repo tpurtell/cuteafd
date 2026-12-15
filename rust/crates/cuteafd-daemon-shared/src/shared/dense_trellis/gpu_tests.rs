@@ -3,7 +3,7 @@
 //! The expected rows come from a decoder that shares no code with the engine or the quantizer.
 use super::*;
 use crate::shared::{checkpoint_read::read_tensor, experts::rtx::dense::DenseLoad, memory::{LoadStream, TEST}};
-use cuteafd_loader_placement::{formats::trellis_core::{read_projections, CoreContract, CoreSplit}, 
+use cuteafd_loader_placement::{formats::trellis_core::{read_projections, CoreContract, CoreSplit},
     plan::checkpoint::{Checkpoint, CheckpointView, CoreView}};
 
 /// Relative L2 bars: three BF16 roundings (input, rotated input, output), and INT8 steps per (row, K128).

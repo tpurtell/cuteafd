@@ -125,10 +125,10 @@ pub struct InputMix {
 }
 
 impl InputMix {
-    pub const PROGRAM_PREFIX: &'static str = "expert_reply_exl3_input_mix_h";
+    pub const PROGRAM_PREFIX: &'static str = cuteafd_loader_placement::INPUT_MIX_PREFIX;
 
     /// The exported program that applies it to rows of `hidden` values.
-    fn program(hidden: usize, rotation: usize) -> String { format!("{}{hidden}_r{rotation}", Self::PROGRAM_PREFIX) }
+    fn program(hidden: usize, rotation: usize) -> String { cuteafd_loader_placement::input_mix_program(hidden, rotation) }
 }
 
 enum ArenaOwner<'a> {
@@ -760,16 +760,17 @@ impl<'a> Exl3Weights<'a> {
     pub fn prepare_wide_input(&self, library: &NativeLibrary, hidden: usize) -> Result<()> {
         let Some(InputMix { signs, .. }) = self.input_mix() else { return Ok(()) };
         if self.wide_input_ready.get().is_some() { return Ok(()); }
-        ensure!(self.read_uniform_suh(library, hidden)?, "layer {:?}: a wide input rotation needs one sign vector for \
-            gate and up, but up row 0 differs from gate row 0", self.layout.layer);
+        ensure!(hidden > 0 && signs.bytes == hidden * 2, "layer {:?}: {} bytes of mix signs for {hidden} inputs",
+            self.layout.layer, signs.bytes);
+        let [gate, up] = self.read_suh_tables(library)?;
+        let mut mix = vec![0u8; hidden * 2];
+        library.copy_d2h_quiescent(&mut mix, signs)?;
+        let mix = mix.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>();
+        for (name, rows) in [("gate_suh", gate), ("up_suh", up)] {
+            check_wide_signs(name, &rows, &mix).with_context(|| format!("layer {:?}", self.layout.layer))?;
+        }
         for name in ["gate_suh", "up_suh"] {
             let table = self.buffer(name)?;
-            if name == "gate_suh" {
-                let (mut row, mut mix) = (vec![0u8; hidden * 2], vec![0u8; hidden * 2]);
-                library.copy_d2h_quiescent(&mut row, CuteafdDeviceBuffer { bytes: hidden * 2, ..table })?;
-                library.copy_d2h_quiescent(&mut mix, CuteafdDeviceBuffer { bytes: hidden * 2, ..signs })?;
-                ensure!(row == mix, "layer {:?}: the mix signs differ from the gate table", self.layout.layer);
-            }
             // FP16 1.0 in every row of every tier's copy.
             library.copy_h2d(table, &0x3c00u16.to_le_bytes().repeat(table.bytes / 2))?;
         }
@@ -778,21 +779,51 @@ impl<'a> Exl3Weights<'a> {
     }
 
     fn read_uniform_suh(&self, library: &NativeLibrary, hidden: usize) -> Result<bool> {
+        let [gate, up] = self.read_suh_tables(library)?;
+        fitq_ws_a8::uniform_suh(&gate, &up, hidden).with_context(|| format!("layer {:?}", self.layout.layer))
+    }
+
+    /// The resident gate and up sign tables, `[experts, hidden]` FP16 bits each.
+    fn read_suh_tables(&self, library: &NativeLibrary) -> Result<[Vec<u16>; 2]> {
         library.cuda_device_synchronize()?;
         let read = |name: &str| -> Result<Vec<u16>> {
             let spec = self.layout.buffers.iter().find(|buffer| buffer.name == name)
-                .with_context(|| format!("FITQ WS A8 shared rotation needs a resident {name}"))?;
+                .with_context(|| format!("layer {:?} has no resident {name}", self.layout.layer))?;
             let mut host = vec![0u8; spec.bytes];
             if spec.bytes > 0 { library.copy_d2h_quiescent(&mut host, self.buffer(name)?)?; }
             Ok(host.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
         };
-        fitq_ws_a8::uniform_suh(&read("gate_suh")?, &read("up_suh")?, hidden)
-            .with_context(|| format!("layer {:?}", self.layout.layer))
+        Ok([read("gate_suh")?, read("up_suh")?])
     }
+}
+
+/// A wide layer's mix applies one sign vector for all experts: every row of the sign table `name` must equal it.
+fn check_wide_signs(name: &str, rows: &[u16], mix: &[u16]) -> Result<()> {
+    ensure!(!mix.is_empty() && !rows.is_empty() && rows.len() % mix.len() == 0,
+        "a wide input rotation needs rows of {} signs, but {name} holds {}", mix.len(), rows.len());
+    if let Some(row) = rows.chunks_exact(mix.len()).position(|row| row != mix) {
+        anyhow::bail!("a wide input rotation needs one sign vector for every expert's gate and up inputs, \
+            but {name} row {row} differs from the layer's mix signs");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    /// Every expert's gate and up signs must be the layer's one mix vector; the error names the table and row.
+    #[test]
+    fn wide_signs_must_be_one_vector_for_every_expert() {
+        let mix = [0x3c00u16, 0xbc00, 0x3c00, 0x3c00];
+        super::check_wide_signs("gate_suh", &mix.repeat(3), &mix).unwrap();
+        let mut rows = mix.repeat(3);
+        rows[9] ^= 0x8000;
+        for (rows, mix, reason) in [(&rows[..], &mix[..], "up_suh row 2 differs"), (&rows[..7], &mix[..], "up_suh holds 7"),
+            (&[][..], &mix[..], "up_suh holds 0"), (&rows[..], &[][..], "rows of 0 signs")] {
+            let error = super::check_wide_signs("up_suh", rows, mix).unwrap_err().to_string();
+            assert!(error.contains(reason) && !error.contains("A8") && !error.contains("FITQ_PREFILL"), "{error}");
+        }
+    }
+
     #[test]
     fn arena_mount_exl3_views_preserve_all_tensor_destinations() -> Result<()> {
         use crate::shared::memory::device::Device;
