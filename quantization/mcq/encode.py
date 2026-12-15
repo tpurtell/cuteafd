@@ -535,6 +535,18 @@ def replay_expert(bank, expert, weights, *, math, buffers, workspace, means=None
         yield math.down(activation, weights, workspace)
 
 
+def group_bytes(width, intermediate, *, workers, group_size, chunk_rows):
+    """Device bytes of ``fit_groups`` on ``workers`` slots by owner, for an adapter's ``working_set``: BF16 experts of
+    three parts, the batched encode. Per slot two groups' source weights, two stages' Hessians (one encoding, one
+    capturing) and one lockstep encode: at most 16 matrices' rotated weight, reconstruction and product cache, Hessian and
+    factor. The committer's replay has gather buffers of its own."""
+    chunk = chunk_rows * (width * (4 + 2 + 2 + 2) + intermediate * (4 + 2 + 2 + 4))
+    batch = 16 * (3 * 4 * width * intermediate + 2 * 4 * width * width)
+    return dict(weights=2 * workers * group_size * 3 * width * intermediate * 2,
+                hessians=2 * workers * group_size * width * width * 4,
+                workspace=(workers + 1) * chunk + workers * batch)
+
+
 def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers, commit, reducer, device,
                witness=False, progress=None, stop=None, original=None, means=None, beside=None):
     """Fit expert groups on ``workers`` slot threads; commit and replay them strictly in order.

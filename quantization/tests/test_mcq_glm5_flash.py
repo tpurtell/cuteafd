@@ -1,6 +1,7 @@
 """The GLM Flash adapter on a small snapshot with the real config shape (CPU)."""
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -203,7 +204,6 @@ def test_sparse_attention_in_query_blocks_is_the_vendor_one_call_attention(snaps
     """A whole document's queries run in blocks through the vendor's cache: every pool the indexer may choose has the
     same score as in one call over the record, so the same pools are chosen. Only pools that tie at the cut (the
     vendor's relu makes exact zeros) may differ: ``topk`` promises no order for them."""
-    from types import SimpleNamespace
     source = sourcing.SnapshotSource(snapshot)
     adapter = glm5_flash.Adapter(source, [])
     generator = torch.Generator().manual_seed(861)
@@ -406,3 +406,11 @@ def test_the_dsa_witness_joins_consecutive_windows_of_one_heldout_record():
     assert glm5_flash._joined_windows(records[:3], 2052) is None
     skipped = [window("lc-c", 0, 0, 2048), window("lc-c", 2, 4096, 2048)]
     assert glm5_flash._joined_windows(skipped, 2052) is None
+
+
+def test_the_calculated_working_set_covers_the_measured_peak():
+    """GLM-5.3-Flash on an RTX PRO 6000 (#853): 1,842,467 rows, 4 workers, 74,887,126,528 bytes allocated."""
+    layer = SimpleNamespace(tokens=lambda unit: 1_842_467, width=4096,
+                                  config=dict(hc_mult=4, moe_intermediate_size=2048))
+    calculated = sum(glm5_flash.Adapter.working_set(layer, 4)["device"].values())
+    assert 1 <= calculated / 74_887_126_528 < 1.1

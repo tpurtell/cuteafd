@@ -128,6 +128,60 @@ else:
             assert qwen4_moe._block_masks(builder)(config, selected[:, :block], short[:, None], block) is not None
             assert blocked.shape == short.shape and seen[-1] == (8, block, block)
 
+    def test_the_heads_per_call_follow_from_the_record_length_alone(adapter, monkeypatch):
+        """On CUDA the split of a call reaches the encoded bytes: it is the same on every host, card and --gpu-share."""
+        pinned = {2049: 63, 8192: 16, 8193: 15, 12288: 10, 16385: 7, 32633: 4, 36000: 3, 41483: 3, 65536: 2, 65537: 1, 1 << 20: 1}
+        assert {length: qwen4_moe._heads_per_call(length) for length in pinned} == pinned
+        assert (qwen4_moe.QUERY_BLOCK, qwen4_moe.ATTENTION_BYTES) == (2048, 1 << 30)
+        for module, names in ((torch.cuda, ("mem_get_info", "memory_reserved", "memory_allocated", "get_device_properties")),
+                              (profiles, ("gpu_cap", "gpu_usage", "mem_available", "container_remaining"))):
+            for name in names:
+                monkeypatch.setattr(module, name, lambda *args, _name=name, **options: pytest.fail(f"asked {_name}"))
+        _, modeling = qwen4_moe._vendor()
+        eager, seen = modeling.eager_attention_forward.vendor, []
+
+        def recorded(module, query, key, value, *args, **kwargs):
+            seen.append((query.shape[1], query.shape[2]))
+            return eager(module, query, key, value, *args, **kwargs)
+        config = copy.deepcopy(adapter.config)
+        config.hidden_size, config.num_attention_heads, config.num_key_value_heads, config.head_dim = 256, 16, 2, 16
+        monkeypatch.setattr(modeling, "eager_attention_forward",
+                            qwen4_moe._query_blocks(recorded, modeling.build_attention_mask_from_topk.vendor))
+        with torch.device("meta"), torch.inference_mode():
+            attention = modeling.Qwen4MoeTextAttention(config, 3).to(torch.bfloat16)
+            for length, calls in ((8192, [16]), (8193, [8, 8]), (16385, [7, 1] * 2), (32633, [4] * 4), (41483, [3, 3, 2] * 2)):
+                seen.clear()
+                turn = torch.empty(1, length, config.head_dim, dtype=torch.bfloat16)
+                attention(torch.empty(1, length, 256, dtype=torch.bfloat16), (turn, turn),
+                          torch.empty(1, length + 1, dtype=torch.int64))
+                blocks = [min(2048, length - start) for start in range(0, length, 2048)]
+                assert seen == [(heads, rows) for rows in blocks for heads in calls], length
+
+    def test_a_journal_of_another_attention_split_is_not_resumed(snapshot, tmp_path, monkeypatch):
+        root, output = tmp_path / "run", tmp_path / "output"
+        root.mkdir()
+        tiny.prepare(root, monkeypatch.setattr)
+        recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, output))
+        run = lambda: cli.run(recipe, root, device="cpu", workers=1, layers=1, budgets=tiny.glm_tiny.BUDGETS)
+        assert run()["status"] == "pilot"
+        text, line = Path(qwen4_moe.__file__).read_text(), "ATTENTION_BYTES = 1 << 30"
+        assert text.count(line) == 1
+        other = tmp_path / "qwen4_moe.py"
+        other.write_text(text.replace(line, "ATTENTION_BYTES = 1 << 40"))
+        files = qwen4_moe.Adapter.numeric_files.fget
+        with monkeypatch.context() as patch:
+            patch.setattr(qwen4_moe.Adapter, "numeric_files", property(lambda self: (str(other), *files(self)[1:])))
+            with pytest.raises(journaling.IdentityMismatch):
+                run()
+        assert run()["status"] == "pilot"
+
+    def test_the_calculated_working_set_covers_the_measured_peak():
+        """Qwen4-35B-A3B on an RTX PRO 6000 (#853): 1,898,800 rows, 4 workers, 29,157,890,560 bytes allocated."""
+        layer = SimpleNamespace(tokens=lambda unit: 1_898_800, width=2048, ple=None, config=SimpleNamespace(
+            moe_intermediate_size=512, hc_count=4, num_experts_per_tok=8, ngram_size=3, heads_per_ngram=8))
+        calculated = sum(qwen4_moe.Adapter.working_set(layer, 4)["device"].values())
+        assert 1 <= calculated / 29_157_890_560 < 1.1
+
     # 1. What the checkpoint holds.
     def test_units_modules_and_the_core_keep_list_follow_the_engine_contract(adapter):
         assert load("qwen4_moe") is qwen4_moe.Adapter

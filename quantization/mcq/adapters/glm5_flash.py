@@ -25,7 +25,7 @@ from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
 
-from .. import calibrate, kda, source as sourcing
+from .. import calibrate, encode, kda, source as sourcing
 from ..fork import REPOSITORY, fork_module
 from . import Module
 
@@ -401,15 +401,10 @@ class Adapter:
         tokens, width, streams = self.tokens("embed"), self.width, self.config["hc_mult"]
         intermediate = self.config["moe_intermediate_size"]
         edge = tokens * streams * width * 2
-        chunk = CHUNK_ROWS * (width * (4 + 2 + 2 + 2) + intermediate * (4 + 2 + 2 + 4))
-        # One lockstep encode: at most 16 matrices' rotated weight, reconstruction and product cache, Hessian and factor.
-        batch = 16 * (3 * 4 * width * intermediate + 2 * 4 * width * width)
         device = dict(input_bank=tokens * width * 2, output_sum=tokens * width * 4,
                       routes=tokens * 2 * 8 * (4 + 8 + 8 + 8 + 4 + 4),
-                      # per worker two groups' source weights and two stages' Hessians (``encode.fit_groups``)
-                      weights=2 * workers * GROUP_SIZE * 3 * width * intermediate * 2,
-                      hessians=2 * workers * GROUP_SIZE * width * width * 4,
-                      workspace=(workers + 1) * chunk + workers * batch)
+                      **encode.group_bytes(width, intermediate, workers=workers, group_size=GROUP_SIZE,
+                                           chunk_rows=CHUNK_ROWS))
         # The attention output and the MLP input of every record; the core Hessians are fed during the forward.
         disk = dict(edge=2 * edge, scratch=2 * tokens * width * 2)
         return dict(device=device, disk=disk)

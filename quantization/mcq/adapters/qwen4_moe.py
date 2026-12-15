@@ -45,7 +45,7 @@ from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
 
-from .. import calibrate, source as sourcing
+from .. import calibrate, encode, source as sourcing
 from ..fork import REPOSITORY
 from . import Module, Stored
 
@@ -764,15 +764,13 @@ class Adapter:
         # The pass keeps the routed phase's inputs (attention output, MoE input); its core Hessians are fed
         # during the forward.
         scratch = tokens * 2 * 2 * width
-        chunk = CHUNK_ROWS * (width * (4 + 2 + 2 + 2) + intermediate * (4 + 2 + 2 + 4))
-        trellis = 2 * 4 * width * intermediate + 4 * 8 * width * width
         device = dict(input_bank=tokens * width * 2, output_sum=tokens * width * 4,
                       routes=tokens * 2 * c.num_experts_per_tok * (4 + 8 + 8 + 8 + 4 + 4),
                       # each record's routes from its recording forward (int64 ids, FP32 weights, int32
                       # candidates, FP32 candidate weights), held until the bank takes them
                       recorded_routes=tokens * c.num_experts_per_tok * (8 + 4 + 4 + 4),
-                      weights=workers * GROUP_SIZE * 3 * width * intermediate * 2,
-                      hessians=workers * width * width * 16, workspace=(workers + 1) * chunk + workers * trellis)
+                      **encode.group_bytes(width, intermediate, workers=workers, group_size=GROUP_SIZE,
+                                           chunk_rows=CHUNK_ROWS))
         heads = (c.ngram_size - 1) * c.heads_per_ngram
         host = {} if self.ple is None else dict(
             ple_rows=tokens * heads * (c.ple_embed_dim // heads * 2 + 2 * 8))
