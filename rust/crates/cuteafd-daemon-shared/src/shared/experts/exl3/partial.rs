@@ -649,21 +649,30 @@ mod tests {
 
     /// Sum process-wide ledger rows stamped with this test's thread-local `owner`,
     /// asserting every allocation under that owner carries an `experts/workspace/partial_*`
-    /// scope and that no unexpected spaces or sibling-test allocations leak in.
-    fn owned_partial_bytes(owner: &str, space: cuteafd_ffi::memory_ledger::Space, device: i32) -> usize {
+    /// scope and resides strictly in `(Space::Device, 0)` or `(Space::Pinned, -1)` so no
+    /// stray allocation on another device or in another space can escape exact-byte checks.
+    fn owned_partial_bytes(owner: &str) -> (usize, usize) {
+        use cuteafd_ffi::memory_ledger::Space;
         let rows: Vec<_> = cuteafd_ffi::memory_ledger::snapshot()
             .rows
             .into_iter()
             .filter(|row| row.key.owner == Some(owner))
             .collect();
-        assert!(
-            rows.iter().all(|row| row.key.scope.starts_with("experts/workspace/partial_")),
-            "unexpected partial epilogue scope under {owner}: {rows:?}"
-        );
-        rows.into_iter()
-            .filter(|row| row.key.space == space && row.key.device == device)
-            .map(|row| row.bytes)
-            .sum()
+        let (mut device, mut pinned) = (0usize, 0usize);
+        for row in &rows {
+            assert!(
+                row.key.scope.starts_with("experts/workspace/partial_"),
+                "unexpected partial epilogue scope under {owner}: {rows:?}"
+            );
+            match (row.key.space, row.key.device) {
+                (Space::Device, 0) => device += row.bytes,
+                (Space::Pinned, -1) => pinned += row.bytes,
+                other => panic!(
+                    "unexpected partial epilogue space/device {other:?} under {owner}: {rows:?}"
+                ),
+            }
+        }
+        (device, pinned)
     }
 
     #[test]
@@ -720,8 +729,7 @@ mod tests {
         // The backend's charge: device maps once, pinned maps per queued unit
         // (the workspace sum multiplies the per-unit pinned term by the units).
         let per_unit = muse_staging_bytes(16, 1)?;
-        assert_eq!(owned_partial_bytes(OWNER, cuteafd_ffi::memory_ledger::Space::Device, 0), per_unit);
-        assert_eq!(owned_partial_bytes(OWNER, cuteafd_ffi::memory_ledger::Space::Pinned, -1), 2 * per_unit);
+        assert_eq!(owned_partial_bytes(OWNER), (per_unit, 2 * per_unit));
         let tag = |name| crate::shared::memory::Tag::workspace(name);
         let (rows, topk, width) = (7usize, 8usize, 4096usize);
         let fc2 = crate::shared::memory::DeviceAllocation::new(&library, rows * topk * width * 2, tag("test/fc2"))?;
@@ -896,8 +904,7 @@ mod tests {
         let charged = planned.map(|owners| owners.q(2)).transpose()?.unwrap_or_default();
         let measured = table.as_ref().map_or(0, |table| table.device.raw_buffer().bytes);
         assert_eq!(charged, measured as u64);
-        assert_eq!(owned_partial_bytes(OWNER, cuteafd_ffi::memory_ledger::Space::Device, 0), 0);
-        assert_eq!(owned_partial_bytes(OWNER, cuteafd_ffi::memory_ledger::Space::Pinned, -1), 0);
+        assert_eq!(owned_partial_bytes(OWNER), (0, 0));
         let mut epilogue = {
             let _owner = cuteafd_ffi::memory_ledger::owner(OWNER);
             PartialEpilogue::load_ergo(&library, &programs, 16, 3, prefill_reply, table.as_ref())?
@@ -907,8 +914,7 @@ mod tests {
             assert!(epilogue.validate_layers(&[5, 3]).is_err());
             assert!(epilogue.validate_layers(&[3]).is_err());
         }
-        let used_dev = owned_partial_bytes(OWNER, cuteafd_ffi::memory_ledger::Space::Device, 0);
-        let used_pin = owned_partial_bytes(OWNER, cuteafd_ffi::memory_ledger::Space::Pinned, -1);
+        let (used_dev, used_pin) = owned_partial_bytes(OWNER);
         let owners = ErgoPartialOwners::new(16, 3)?;
         assert_eq!(used_dev as u64, owners.device_bytes()?);
         assert_eq!(used_pin as u64, owners.pinned_bytes_total()?);
