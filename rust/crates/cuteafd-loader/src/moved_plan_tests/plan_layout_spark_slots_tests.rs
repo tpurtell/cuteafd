@@ -882,9 +882,8 @@ mod tests {
                 [(1usize, 54_186_804u64), (2, 47_149_876), (4, 43_807_540)]),
             (3usize, [(1, 198_722_628), (2, 164_971_076), (4, 148_150_340)],
                 [(1, 54_186_804), (2, 47_149_876), (4, 43_807_540)]),
-            // The FITQ Q pairs (#830). K2 and K3 share the k23q3 package, which ships A8 programs (the 4-Spark
-            // size is copied from K2/K3 SyAv and not checked against an export yet). The k23q2 package ships
-            // none, so the default int8 policy prices the A16 programs it runs.
+            // The FITQ Q pairs (#830). K2 and K3 share the k23q3 package, which ships A8 programs. The k23q2
+            // package ships none, so the default int8 policy prices the A16 programs it runs.
             (FITQ_Q3K2, Q_EXACT, Q_INT8),
             (FITQ_Q3K3, Q_EXACT, Q_INT8),
             (FITQ_Q2K3, Q_EXACT, Q_EXACT),
