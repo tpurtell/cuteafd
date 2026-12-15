@@ -23,10 +23,16 @@ qualification evidence; compact core views are not a serving commitment.
   one retained decode slot (64 rows), one prefill wave, distinct retained
   decode and prefill workspaces. Compiled capacities are 64, 128 and 4096
   rows; available capacity is not a qualified configuration. Prefill on
-  `m4096` uses chunked tensor-core GDN (`chunked_min_rows = 64`), so exact
-  prefix-cache restores remain byte-identical at a fixed split point while
-  logits can differ across unaligned prompt split points versus straight
-  prefill.
+  `m4096` runs the GDN recurrence in 16-token tiles for units of more than 64
+  rows (`chunked_min_rows = 64`) and token by token for units of 64 rows or
+  fewer, and the two round differently. A prefix-cache restore is byte-identical
+  to the saved state, but the logits after it can differ from those of an
+  uncached prefill, which splits the prompt elsewhere. GDN output and state
+  are bit-identical to an unsplit prefill only when every split is on a
+  multiple of 16 tokens and has more than 64 rows on both sides; a tail of 64
+  rows or fewer differs even after an aligned split (#849). `PREFILL_ROWS`
+  moves the splits, so fidelity and A/B cards that are compared must use the
+  same value.
 - KV precision: `GQA_KV_CACHE=fp8|bf16|i8|i8:i4|i4|i4m|i8:i4m|i4mr` (default
   `fp8`), forwarded as `--gqa-kv-cache`. Every layout admits with its own native
   record programs and record bytes. Opt-in BMS (`i4m`, `i8:i4m`, and rotated
