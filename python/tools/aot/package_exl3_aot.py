@@ -1103,7 +1103,7 @@ def fitq_ws_a8_export(role: str, profile: str, codebook: str, compact: bool, opt
     if (role not in FITQ_WS_A8_ROLES or codebook != 'fitq' or compact
             or not options.get('warp_specialized')):
         return False
-    return _pinned_sparkinfer_module().supports_routed_fitq_ws_a8()
+    return _sparkinfer_capabilities_module().supports_routed_fitq_ws_a8()
 
 
 # RTX layouts whose prefill exports read one SUH for every expert and decode each
@@ -1136,7 +1136,7 @@ def fitq_ws_a8_options(role: str, options: dict, *, geometry: str | None = None,
     if (role == 'coordinator' and (geometry, width) in FITQ_WS_A8_RTX_BROADCAST
             and tuple(sorted(bits)) == (4, 6) and capacity >= 1024):
         a8.update(broadcast_suh=True, ws_dynamic_tiles=True)
-    if role == 'spark' and _pinned_sparkinfer_module().supports_routed_fitq_ws_a8_shared_rotation():
+    if role == 'spark' and _sparkinfer_capabilities_module().supports_routed_fitq_ws_a8_shared_rotation():
         a8.update(shared_fc1_rotation=True, ws_dynamic_tiles=True)
     return a8
 
@@ -1394,6 +1394,11 @@ def export_objects(meta: dict) -> tuple[str, ...]:
 def _pinned_sparkinfer_module():
     import _pinned_sparkinfer
     return _pinned_sparkinfer
+
+
+def _sparkinfer_capabilities_module():
+    import _sparkinfer_capabilities
+    return _sparkinfer_capabilities
 
 
 def init_variant_worker():
@@ -1764,7 +1769,7 @@ def fitq_segment_export_options(geometry: str, width: int, *, compact: bool = Fa
     """
     if (compact
             or (bits is not None and (fitq_syav('fitq', bits) or fitq_t2p5('fitq', bits) or fitq_q('fitq', bits)))
-            or not _pinned_sparkinfer_module().supports_routed_fitq_segments()):
+            or not _sparkinfer_capabilities_module().supports_routed_fitq_segments()):
         return None
     options = dict(hidden=GEOMETRIES[geometry][0], warp_specialized=True, row_addresses=True,
                    route_block=ws_route_block(geometry, 'spark', width, FITQ_SEGMENT_UNIT_ROWS),
@@ -1844,21 +1849,26 @@ def build(args: argparse.Namespace) -> None:
     tiles = tile_overrides(getattr(args, 'tile', []), capacities, args.role, geometry)
     # Import the source-pinned compiler only for builds, never package checks.
     pinned_sparkinfer = _pinned_sparkinfer_module()
-    if codebook == 'mul1' and hasattr(pinned_sparkinfer, 'require_routed_mul1'):
-        pinned_sparkinfer.require_routed_mul1()
+    if codebook == 'mul1':
+        caps = _sparkinfer_capabilities_module()
+        if hasattr(caps, 'require_routed_mul1'):
+            caps.require_routed_mul1()
     if codebook == 'fitq':
-        pinned_sparkinfer.require_routed_fitq()
+        caps = _sparkinfer_capabilities_module()
+        caps.require_routed_fitq()
     if fitq_syav(codebook, args.bits):
-        pinned_sparkinfer.require_routed_fitq_syav()
+        caps = _sparkinfer_capabilities_module()
+        caps.require_routed_fitq_syav()
         # The SyAv WS A16 and WS A8 kernels serve only the capacities that export warp-specialized
         # (prefill) variants; a decode-only build runs the cooperative kernel alone (review #2396).
         if any(warp_specialized(geometry, args.role, width, capacity)
                for _, width, *_ in profiles for capacity in capacities):
-            pinned_sparkinfer.require_routed_fitq_syav_prefill()
+            caps.require_routed_fitq_syav_prefill()
     t2p5 = fitq_t2p5(codebook, args.bits)
     if t2p5:
-        pinned_sparkinfer.require_routed_fitq_syav()
-        pinned_sparkinfer.require_routed_fitq_t2p5()
+        caps = _sparkinfer_capabilities_module()
+        caps.require_routed_fitq_syav()
+        caps.require_routed_fitq_t2p5()
     q = fitq_q(codebook, args.bits)
     # Shipping siblings also enables them under the normal int8 policy. Keep Q
     # packages exact until the private A8 path passes quality qualification.
@@ -1866,12 +1876,13 @@ def build(args: argparse.Namespace) -> None:
     if q_a8 and not q:
         raise ValueError('--fitq-q-a8 requires a FITQ Q pair')
     if q:
-        pinned_sparkinfer.require_routed_fitq_q()
+        caps = _sparkinfer_capabilities_module()
+        caps.require_routed_fitq_q()
         if q_a8 and any(capacity > 128 for capacity in capacities):
             if args.role == 'spark':
-                pinned_sparkinfer.require_routed_fitq_q_spark_a8()
+                caps.require_routed_fitq_q_spark_a8()
             else:
-                pinned_sparkinfer.require_routed_fitq_q_a8()
+                caps.require_routed_fitq_q_a8()
     # Only the coordinator's exact Q programs use the cooperative route-block policy.
     cooperative_only = fitq_cooperative_only(codebook, args.bits, args.role)
     # --loopback: Spark layouts compiled for SM120, for worker tests on raptor;

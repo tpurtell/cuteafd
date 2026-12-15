@@ -27,10 +27,10 @@ class FitqQExportTests(unittest.TestCase):
     def test_q_prefill_refuses_unsafe_rotations_targets_and_miscompiled_decoders(self):
         # Exercise export() itself. Stop at the compiler boundary without a GPU or AOT build.
         tool = exporter()
-        tool._pinned_sparkinfer = Mock()
         props = SimpleNamespace(major=12, minor=0, multi_processor_count=1, shared_memory_per_block_optin=1)
         compile_core = Mock()
         modules = {
+            '_sparkinfer_capabilities': Mock(),
             'torch': SimpleNamespace(cuda=SimpleNamespace(get_device_properties=lambda _: props), int32='int32'),
             'b12x.moe._shared.kernels.w4a16.host': SimpleNamespace(route_pack_capacity=lambda *a, **kw: (0, a[0])),
             'b12x.moe._shared.kernels.w4a16.mixed_trellis': SimpleNamespace(

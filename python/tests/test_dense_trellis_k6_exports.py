@@ -474,12 +474,15 @@ def _glmf_build(monkeypatch):
 
 def _fitq_exporter(monkeypatch, supported, fused=False, a8=False):
     pinned = ModuleType("_pinned_sparkinfer")
-    pinned.supports_dense_fitq = lambda: supported
-    pinned.supports_fused_fitq = lambda: fused
-    pinned.supports_fitq_a8 = lambda: a8
+    caps = ModuleType("_sparkinfer_capabilities")
+    caps.supports_dense_fitq = lambda: supported
+    caps.supports_fused_fitq = lambda: fused
+    caps.supports_fitq_a8 = lambda: a8
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
     monkeypatch.setattr(sys, "path", list(sys.path))
     module = runpy.run_path(str(EXPORTER))
+    module["row_policies"].__globals__["_sparkinfer_capabilities_module"] = lambda caps=caps: caps
     fake = ModuleType("b12x.integration.cuteafd.trellis_linear")
     fake.compile_trellis_linear_aot = lambda **params: params
     fake.compile_trellis_linear_fused_aot = lambda **params: params

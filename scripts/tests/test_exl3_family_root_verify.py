@@ -452,11 +452,11 @@ def test_mul1_fails_early_on_older_sparkinfer_pin_while_default_mcg_is_unaffecte
         aot_dir = str(REPO / "python" / "tools" / "aot")
         monkeypatch.syspath_prepend(lib_dir)
         monkeypatch.syspath_prepend(aot_dir)
-        for mod in ("_pinned_sparkinfer", "export_b12x_exl3_aot", "package_exl3_aot"):
+        for mod in ("_pinned_sparkinfer", "_sparkinfer_capabilities", "export_b12x_exl3_aot", "package_exl3_aot"):
             sys.modules.pop(mod, None)
 
-        import _pinned_sparkinfer
-        if _pinned_sparkinfer.supports_routed_mul1():
+        import _sparkinfer_capabilities
+        if _sparkinfer_capabilities.supports_routed_mul1():
             pytest.skip("current SparkInfer pin already provides routed MUL1")
 
         exporter = importlib.import_module("export_b12x_exl3_aot")
@@ -542,7 +542,8 @@ def test_fitq_syav_prefill_probe_needs_ws_a16_and_fused_ws_a8_support(tmp_path, 
 
     monkeypatch.syspath_prepend(str(REPO / "python" / "tools" / "lib"))
     sys.modules.pop("_pinned_sparkinfer", None)
-    import _pinned_sparkinfer as pinned
+    sys.modules.pop("_sparkinfer_capabilities", None)
+    import _sparkinfer_capabilities as caps
 
     kernels = Path("b12x/moe/_shared/kernels/w4a16")
     markers = {
@@ -560,13 +561,13 @@ def test_fitq_syav_prefill_probe_needs_ws_a16_and_fused_ws_a8_support(tmp_path, 
         return root
 
     complete = tree("complete")
-    assert pinned.supports_routed_fitq_syav_prefill(complete)
-    pinned.require_routed_fitq_syav_prefill(complete, "fixture")
+    assert caps.supports_routed_fitq_syav_prefill(complete)
+    caps.require_routed_fitq_syav_prefill(complete, "fixture")
     for path in markers:
         partial = tree(path.stem, skip=path)
-        assert not pinned.supports_routed_fitq_syav_prefill(partial), path
+        assert not caps.supports_routed_fitq_syav_prefill(partial), path
         with pytest.raises(ValueError, match="warp-specialized and A8 prefill requires a newer SparkInfer pin"):
-            pinned.require_routed_fitq_syav_prefill(partial, "fixture")
+            caps.require_routed_fitq_syav_prefill(partial, "fixture")
 
 
 def test_fitq_q_probe_needs_the_registered_q_widths(tmp_path, monkeypatch):
@@ -577,7 +578,8 @@ def test_fitq_q_probe_needs_the_registered_q_widths(tmp_path, monkeypatch):
 
     monkeypatch.syspath_prepend(str(REPO / "python" / "tools" / "lib"))
     sys.modules.pop("_pinned_sparkinfer", None)
-    import _pinned_sparkinfer as pinned
+    sys.modules.pop("_sparkinfer_capabilities", None)
+    import _sparkinfer_capabilities as caps
 
     def tree(name, text):
         root = tmp_path / name
@@ -587,31 +589,31 @@ def test_fitq_q_probe_needs_the_registered_q_widths(tmp_path, monkeypatch):
         return root
 
     registered = tree("registered", 'FITQ_CODES = {}\nFITQ_Q_WIDTHS = {1032: "fitq_q3k2"}\n')
-    assert pinned.supports_routed_fitq_q(registered)
-    pinned.require_routed_fitq_q(registered, "fixture")
+    assert caps.supports_routed_fitq_q(registered)
+    caps.require_routed_fitq_q(registered, "fixture")
     # A cooperative decoder alone cannot export the Q INT8 siblings.
     with pytest.raises(ValueError, match="SM120 Q kernels"):
-        pinned.require_routed_fitq_q_a8(registered, "fixture")
-    pinned.require_routed_fitq_q_a8()
+        caps.require_routed_fitq_q_a8(registered, "fixture")
+    caps.require_routed_fitq_q_a8()
     for name, text in (("absent", "FITQ_CODES = {}\n"), ("commented", "# FITQ_Q_WIDTHS = {}\n"),
                        ("indented", "if True:\n    FITQ_Q_WIDTHS = {}\n")):
         unregistered = tree(name, text)
-        assert not pinned.supports_routed_fitq_q(unregistered), name
+        assert not caps.supports_routed_fitq_q(unregistered), name
         with pytest.raises(ValueError, match=r"FITQ Q codes .*require a newer SparkInfer pin \(current revision fixture"):
-            pinned.require_routed_fitq_q(unregistered, "fixture")
-    assert not pinned.supports_routed_fitq_q(tmp_path / "missing")
-    assert pinned.supports_routed_fitq_q()
+            caps.require_routed_fitq_q(unregistered, "fixture")
+    assert not caps.supports_routed_fitq_q(tmp_path / "missing")
+    assert caps.supports_routed_fitq_q()
 
     # #830: Spark Q packages also need the general WS A8 kernel that decodes each tier by its code.
     kernel = registered / "b12x" / "moe" / "_shared" / "kernels" / "w4a16" / "fitq_ws_a8.py"
     kernel.parent.mkdir(parents=True)
     kernel.write_text("kind = FITQ_T2 if bits == 2 else FITQ_T3\n", encoding="utf-8")
-    assert not pinned.supports_routed_fitq_q_spark_a8(registered)
+    assert not caps.supports_routed_fitq_q_spark_a8(registered)
     with pytest.raises(ValueError, match=r"FITQ Q Spark packages require a newer SparkInfer pin \(current revision fixture"):
-        pinned.require_routed_fitq_q_spark_a8(registered, "fixture")
+        caps.require_routed_fitq_q_spark_a8(registered, "fixture")
     kernel.write_text("import struct\n\n\ndef fitq_ws_a8_code(code, bits):\n    return code\n", encoding="utf-8")
-    assert pinned.supports_routed_fitq_q_spark_a8(registered)
-    assert pinned.supports_routed_fitq_q_spark_a8()
+    assert caps.supports_routed_fitq_q_spark_a8(registered)
+    assert caps.supports_routed_fitq_q_spark_a8()
 
 
 def test_fitq_t2p5_probe_needs_the_registered_t2p5_code(tmp_path, monkeypatch):
@@ -622,7 +624,9 @@ def test_fitq_t2p5_probe_needs_the_registered_t2p5_code(tmp_path, monkeypatch):
 
     monkeypatch.syspath_prepend(str(REPO / "python" / "tools" / "lib"))
     sys.modules.pop("_pinned_sparkinfer", None)
+    sys.modules.pop("_sparkinfer_capabilities", None)
     import _pinned_sparkinfer as pinned
+    import _sparkinfer_capabilities as caps
 
     def tree(name, text):
         root = tmp_path / name
@@ -632,21 +636,21 @@ def test_fitq_t2p5_probe_needs_the_registered_t2p5_code(tmp_path, monkeypatch):
         return root
 
     registered = tree("registered", 'FITQ_T3 = "fitq_t3"\n    FITQ_T2P5 = "fitq_t2p5"  \nFITQ_T4 = "fitq_t4"\n')
-    assert pinned.supports_routed_fitq_t2p5(registered)
-    pinned.require_routed_fitq_t2p5(registered, "fixture")
+    assert caps.supports_routed_fitq_t2p5(registered)
+    caps.require_routed_fitq_t2p5(registered, "fixture")
     for name, text in (("absent", 'FITQ_T3 = "fitq_t3"\n'), ("commented", '# FITQ_T2P5 = "fitq_t2p5"\n'),
                        ("quoted", "FITQ_T2P5 = 'fitq_t2p5'\n"), ("other", 'FITQ_T2P5 = "fitq_t25"\n')):
         unregistered = tree(name, text)
-        assert not pinned.supports_routed_fitq_t2p5(unregistered), name
+        assert not caps.supports_routed_fitq_t2p5(unregistered), name
         with pytest.raises(ValueError, match=r"FITQ t2p5 .*requires a newer SparkInfer pin \(current revision fixture"):
-            pinned.require_routed_fitq_t2p5(unregistered, "fixture")
-    assert not pinned.supports_routed_fitq_t2p5(tmp_path / "missing")
+            caps.require_routed_fitq_t2p5(unregistered, "fixture")
+    assert not caps.supports_routed_fitq_t2p5(tmp_path / "missing")
     # The pinned tree: refused with the pin message until it registers t2p5.
     pinned_fitq = pinned.SOURCE / "b12x" / "gemm" / "trellis_linear" / "_fitq.py"
     if pinned_fitq.is_file():
         registers = any(line.strip() == 'FITQ_T2P5 = "fitq_t2p5"'
                         for line in pinned_fitq.read_text(encoding="utf-8").splitlines())
-        assert pinned.supports_routed_fitq_t2p5() == registers
+        assert caps.supports_routed_fitq_t2p5() == registers
         if not registers:
             with pytest.raises(ValueError, match="requires a newer SparkInfer pin"):
-                pinned.require_routed_fitq_t2p5()
+                caps.require_routed_fitq_t2p5()

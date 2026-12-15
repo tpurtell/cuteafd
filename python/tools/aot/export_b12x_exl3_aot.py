@@ -364,10 +364,13 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     # warp-specialized packed-route prefill exports only; decode stays A16.
     if activations not in ("a16", "a8"):
         raise ValueError("EXL3 activations must be a16 or a8")
+    caps = None
+    if activations == "a8" or shared_fc1_rotation or codebook in ("mul1", "fitq"):
+        import _sparkinfer_capabilities as caps
     if activations == "a8":
         if codebook != "fitq" or not warp_specialized or routing == "direct" or wire_input:
             raise ValueError("EXL3 A8 activations require a FITQ warp-specialized packed-route BF16-input export")
-        _pinned_sparkinfer.require_routed_fitq_ws_a8()
+        caps.require_routed_fitq_ws_a8()
     # Shared FC1 rotation (#622): one SUH for every expert and both FC1 projections
     # (as MC-FITQ checkpoints ship it), so each token is quantized once into one INT8
     # row, bit-identical to the in-tile producer. The worker binds it only over a
@@ -375,13 +378,13 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     if shared_fc1_rotation:
         if activations != "a8":
             raise ValueError("the shared FC1 rotation is a FITQ WS A8 export option")
-        _pinned_sparkinfer.require_routed_fitq_ws_a8_shared_rotation()
+        caps.require_routed_fitq_ws_a8_shared_rotation()
     # Broadcast SUH (#750): the same checkpoint contract, but each projection keeps
     # its own INT8 row per token (the SM120 producer), rotated with row 0 of its table.
     if broadcast_suh and activations != "a8":
         raise ValueError("the broadcast SUH is a FITQ WS A8 export option")
-    if codebook == "mul1" and hasattr(_pinned_sparkinfer, "require_routed_mul1"):
-        _pinned_sparkinfer.require_routed_mul1()
+    if codebook == "mul1" and hasattr(caps, "require_routed_mul1"):
+        caps.require_routed_mul1()
     # MC-FITQ routed experts: K4 (t4) and K6 (t6) tiers, the SyAv K2 (t2) and K3 (t3)
     # tiers (#619), or the SyAv t2p5 (width key 25) and t3 tiers in that order (#631),
     # whose per-output fitq_srow tables bind to the tiers' global-scale slots, over
@@ -390,22 +393,22 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     t2p5 = codebook == "fitq" and list(bits) == FITQ_SYAV_T2P5_BITS
     fitq_q = codebook == "fitq" and list(bits) in FITQ_Q_BITS
     if codebook == "fitq":
-        _pinned_sparkinfer.require_routed_fitq()
+        caps.require_routed_fitq()
         if (sorted(bits) not in ([4, 6], [2, 3]) and not t2p5 and not fitq_q) or compact_weights or wire_input:
             raise ValueError("FITQ routed experts export K4/K6, K2/K3, t2p5/K3 (bits 25 3) or Q (bits 1032 1033, "
                              "1022 1023) tiers over resident BF16-input weights (no compact or wire-input form)")
         if fitq_q:
-            _pinned_sparkinfer.require_routed_fitq_q()
+            caps.require_routed_fitq_q()
             if row_addresses:
                 raise ValueError("FITQ Q tiers have no row-address (merged-wave) form")
             if activations == "a8" and shared_fc1_rotation:
-                _pinned_sparkinfer.require_routed_fitq_q_spark_a8()
+                caps.require_routed_fitq_q_spark_a8()
                 if (capacity <= 128 or output_dtype != "bf16" or route_block != 64
                         or activation != "silu" or swiglu_limit is not None):
                     raise ValueError("FITQ Q WS A8 with one shared FC1 row requires BF16 SiLU Spark prefill "
                                      "with route block 64")
             elif activations == "a8":
-                _pinned_sparkinfer.require_routed_fitq_q_a8()
+                caps.require_routed_fitq_q_a8()
                 if not broadcast_suh:
                     raise ValueError("FITQ Q WS A8 requires one SUH for every expert (no PerExpertGU)")
                 if (capacity <= 128 or output_dtype != "fp32" or route_block != 64
@@ -414,19 +417,19 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         if sorted(bits) == [2, 3]:
             if row_addresses:
                 raise ValueError("FITQ SyAv (K2/K3) tiers have no row-address (merged-wave) form")
-            _pinned_sparkinfer.require_routed_fitq_syav()
+            caps.require_routed_fitq_syav()
             if warp_specialized:
-                _pinned_sparkinfer.require_routed_fitq_syav_prefill()
+                caps.require_routed_fitq_syav_prefill()
         if t2p5:
-            _pinned_sparkinfer.require_routed_fitq_syav()
-            _pinned_sparkinfer.require_routed_fitq_t2p5()
+            caps.require_routed_fitq_syav()
+            caps.require_routed_fitq_t2p5()
             if warp_specialized or activations != "a16" or row_addresses:
                 raise ValueError("FITQ t2p5 routed experts export the cooperative A16 kernel only "
                                  "(no warp-specialized, A8 or row-address form)")
         # Merged waves (#659): the worker decodes each member's FP8 K32 rows to BF16
         # with its singleton decoder, so the row-address program reads BF16 rows.
         if row_addresses:
-            _pinned_sparkinfer.require_routed_fitq_segments()
+            caps.require_routed_fitq_segments()
     # Row-addressed replies: BF16 sums, or native FP32 sums (ERNIE) from BF16
     # ingress; the top-k sum writes either precision through the row addresses.
     if row_addresses and (not warp_specialized or capacity != 8192 or routing == 'direct'

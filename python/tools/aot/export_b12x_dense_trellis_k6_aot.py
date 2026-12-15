@@ -350,18 +350,23 @@ def shared_codebooks(families):
     return result
 
 
+def _sparkinfer_capabilities_module():
+    import _sparkinfer_capabilities
+    return _sparkinfer_capabilities
+
+
 def _fitq_dense():
-    probe = getattr(_pinned_sparkinfer, "supports_dense_fitq", None)
+    probe = getattr(_sparkinfer_capabilities_module(), "supports_dense_fitq", None)
     return bool(probe and probe())
 
 
 def _fitq_fused():
-    probe = getattr(_pinned_sparkinfer, "supports_fused_fitq", None)
+    probe = getattr(_sparkinfer_capabilities_module(), "supports_fused_fitq", None)
     return bool(probe and probe())
 
 
 def _fitq_a8():
-    probe = getattr(_pinned_sparkinfer, "supports_fitq_a8", None)
+    probe = getattr(_sparkinfer_capabilities_module(), "supports_fitq_a8", None)
     return bool(probe and probe())
 
 
@@ -373,9 +378,12 @@ FITQ_A8_MAX_ROWS = 4096
 
 def _a8_books(name, bits, shared=None):
     """FITQ codebooks of `name` at `bits` with A8 prefill programs (never the LM head)."""
-    if not _fitq_a8() or name.endswith("_lm_head"):
+    if name.endswith("_lm_head"):
         return ()
-    return tuple(book for book in _codebooks(name, bits, shared) if book.startswith("fitq"))
+    books = tuple(book for book in _codebooks(name, bits, shared) if book.startswith("fitq"))
+    if not books or not _fitq_a8():
+        return ()
+    return books
 
 
 def _a8_policy(name, book, bits, shared=None):
@@ -579,14 +587,15 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
 
 def fitq_a8_programs(shapes, shared=None):
     """The fused H128 + A8 prefill program `_a8_policy` names for each FITQ projection."""
-    if not _fitq_a8():
+    pairs = [(item, _a8_books(item[0], _bits(item), shared)) for item in shapes]
+    if not any(books for _, books in pairs):
         return []
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_h128_a8_aot
     result = []
-    for item in shapes:
+    for item, books in pairs:
         name, k, n, side = item[:4]
         bits = _bits(item)
-        for book in _a8_books(name, bits, shared):
+        for book in books:
             params = dict(input_features=k, output_features=n, bits=bits, codebook=book,
                           sharded_side=side, max_rows=FITQ_A8_MAX_ROWS, input_dtype="bf16")
             result.append((_a8_policy(name, book, bits, shared)["a8_program"], "trellis_linear_fitq_h128_a8", params,

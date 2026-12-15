@@ -229,11 +229,11 @@ def test_fused_k8_shapes_export_output_only_live_egress(trellis, shared):
 def test_fitq_trellis_cores_get_live_twins_unless_a_fused_k8_program_decodes_them(trellis, shared, monkeypatch):
     """Mirror of SparkInfer's live_rows_unsupported: FITQ codes have unfused live twins; a K8
     plain8 shape whose fused K8 program is exported decodes through the fused live program."""
-    pinned = types.ModuleType("_pinned_sparkinfer")
-    pinned.supports_dense_fitq = lambda: True
+    caps = types.ModuleType("_sparkinfer_capabilities")
+    caps.supports_dense_fitq = lambda: True
     for fused in (False, True):
-        pinned.supports_fused_fitq = lambda fused=fused: fused
-        monkeypatch.setattr(trellis, "_pinned_sparkinfer", pinned)
+        caps.supports_fused_fitq = lambda fused=fused: fused
+        monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
         work = [("dense_trellis_k6", *item) for item in trellis.programs(families=("glmf",), input_dtype="bf16")]
         fitq = [entry for entry in work if entry[2] == "trellis_linear" and entry[3]["codebook"].startswith("fitq")]
         assert {entry[3]["codebook"] for entry in fitq} == {"fitq_t6", "fitq_plain8"}

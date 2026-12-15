@@ -1,0 +1,441 @@
+"""Regression tests for splitting SparkInfer capability probes out of _pinned_sparkinfer.py (#865).
+
+Proves:
+1. Importing ``_pinned_sparkinfer`` never imports ``_sparkinfer_capabilities`` and exposes no
+   family-specific ``supports_*`` / ``require_*`` probes.
+2. Editing ``_sparkinfer_capabilities.py`` yields an invocation-cache HIT for non-EXL3 exporters
+   that import ``_pinned_sparkinfer.py`` solely for pinned-tree bootstrap and provenance.
+3. Editing ``_sparkinfer_capabilities.py`` yields a sound invocation-cache MISS
+   (``miss_reason=check-changed``, ``first_diff=file|src:python/tools/lib/_sparkinfer_capabilities.py``)
+   for EXL3/FITQ exporters that import ``_sparkinfer_capabilities.py``.
+4. Non-FITQ dense-trellis families skip importing ``_sparkinfer_capabilities``, while FITQ families
+   consult it.
+5. Placement-source, native-key, cache-plumbing, and kernel-input-rule contracts stay sound.
+6. All 24 moved capability probes behave identically against synthetic trees and the pinned tree.
+"""
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from types import ModuleType
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
+
+ROOT = Path(__file__).resolve().parents[2]
+
+MOVED_PROBES = (
+    "supports_routed_mul1",
+    "require_routed_mul1",
+    "supports_dense_fitq",
+    "supports_fused_fitq",
+    "supports_fitq_a8",
+    "supports_routed_fitq",
+    "require_routed_fitq",
+    "supports_routed_fitq_ws_a8",
+    "require_routed_fitq_ws_a8",
+    "supports_routed_fitq_ws_a8_shared_rotation",
+    "require_routed_fitq_ws_a8_shared_rotation",
+    "supports_routed_fitq_syav",
+    "require_routed_fitq_syav",
+    "supports_routed_fitq_syav_prefill",
+    "require_routed_fitq_syav_prefill",
+    "supports_routed_fitq_segments",
+    "require_routed_fitq_segments",
+    "supports_routed_fitq_t2p5",
+    "require_routed_fitq_t2p5",
+    "supports_routed_fitq_q",
+    "require_routed_fitq_q",
+    "require_routed_fitq_q_a8",
+    "supports_routed_fitq_q_spark_a8",
+    "require_routed_fitq_q_spark_a8",
+)
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _make_verified_repo(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    """Create a minimal synthetic repo using the real export-cache, verifier, and bootstrap files."""
+    source = tmp_path / "source"
+    for rel in (
+        "scripts/build/export-cache.py",
+        "scripts/build/verify-sparkinfer-source.py",
+        "scripts/build/kernel-records.py",
+        "python/tools/lib/_export_cache.py",
+        "python/tools/lib/export_cache_site/sitecustomize.py",
+        "python/tools/lib/_pinned_sparkinfer.py",
+        "python/tools/lib/_sparkinfer_capabilities.py",
+    ):
+        dst = source / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / rel, dst)
+
+    spark = source / "third_party/sparkinfer"
+    (spark / "b12x/_lib").mkdir(parents=True)
+    (spark / "LICENSE").write_text("Apache-2.0 fixture\n", encoding="utf-8")
+    (spark / "pyproject.toml").write_text(
+        '[project]\nname = "b12x"\nversion = "1.1.0"\n',
+        encoding="utf-8",
+    )
+    (spark / "b12x/__init__.py").write_text('__version__ = "1.1.0"\n', encoding="utf-8")
+    (spark / "b12x/_lib/__init__.py").write_text("", encoding="utf-8")
+    (spark / "b12x/_lib/aot_host.py").write_text(
+        "def pin_aot_host_target():\n    return None\n",
+        encoding="utf-8",
+    )
+    # Provide minimal files probed by routed/dense FITQ capabilities.
+    fitq_dir = spark / "b12x/gemm/trellis_linear"
+    fitq_dir.mkdir(parents=True)
+    (fitq_dir / "_fitq.py").write_text(
+        'FITQ_T2P5 = "fitq_t2p5"\n'
+        "def fitq_syav_windows_to_half2x4():\n    pass\n"
+        "def fitq_syav_windows_to_s8x4x2():\n    pass\n",
+        encoding="utf-8",
+    )
+    mixed_dir = spark / "b12x/moe/_shared/kernels/w4a16"
+    mixed_dir.mkdir(parents=True)
+    (spark / "b12x/moe/_shared/trellis_codebooks.py").write_text(
+        'MUL1 = "mul1"\nCODEBOOKS = ("mcg", "mul1", "fitq")\nFITQ_Q_WIDTHS = {1032: "fitq_q3k2"}\n',
+        encoding="utf-8",
+    )
+    (mixed_dir / "mixed_trellis.py").write_text(
+        "MUL1 = 'mul1'\n"
+        "def fitq_row_scale_table():\n    pass\n"
+        "class FitqWsA8ScratchContract:\n    pass\n"
+        "ws_shared_fc1_rotation: bool = False\n"
+        "fitq_ws_a8_fc2_split_rows: int = 0\n"
+        "class FitqMixedTrellisSM120SyAvWSA8Kernel:\n    pass\n",
+        encoding="utf-8",
+    )
+    (mixed_dir / "mixed_trellis_ws.py").write_text("def _ws_kloop_step_syav():\n    pass\n", encoding="utf-8")
+    (mixed_dir / "fitq_ws_a8.py").write_text(
+        "def _ws_kloop_syav_a8():\n    pass\n\ndef fitq_ws_a8_code(code, bits):\n    return code\n",
+        encoding="utf-8",
+    )
+    (mixed_dir / "fitq_ws_a8_syav_sm120.py").write_text("fitq_q_to_s8x4x2()\n", encoding="utf-8")
+    (mixed_dir / "fitq_sm120_a8_coop.py").write_text("fitq_q_to_s8x4x2()\n", encoding="utf-8")
+    cuteafd_dir = spark / "b12x/integration/cuteafd"
+    cuteafd_dir.mkdir(parents=True)
+    (cuteafd_dir / "trellis_linear.py").write_text(
+        'FITQ_PLAIN8 = "fitq_plain8"\ndef compile_trellis_linear_h128_a8_aot():\n    pass\n',
+        encoding="utf-8",
+    )
+
+    verifier = _load_module("verify_sparkinfer_865", source / "scripts/build/verify-sparkinfer-source.py")
+    (source / "third_party/sparkinfer.lock.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "repository": "https://github.com/tpurtell/sparkinfer-cuteafd",
+                "revision": "1" * 40,
+                "source_tree_sha256": verifier.source_tree_sha256(spark),
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    build = tmp_path / "build"
+    build.mkdir()
+    store = tmp_path / "store"
+    stats = tmp_path / "stats.jsonl"
+    return source, build, store, stats
+
+
+def _run_cached(source: Path, build: Path, store: Path, stats: Path, script: str, *args: str):
+    env = {
+        key: value
+        for key, value in minimal_env().items()
+        if not key.startswith(("CUTEAFD_", "B12X_", "TRITON_", "CUTE_", "CUTLASS_", "NVCC_", "PTXAS_"))
+    }
+    env.pop("PYTHONPATH", None)
+    env.update({
+        "CUTEAFD_EXPORT_CACHE": str(store),
+        "CUTEAFD_EXPORT_IMAGE_ID": "sha256:" + "0" * 64,
+        "CUTEAFD_EXPORT_CACHE_STATS": str(stats),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    })
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(source / "scripts/build/export-cache.py"),
+            "run",
+            "--build-dir",
+            str(build),
+            "--",
+            sys.executable,
+            str(source / script),
+            *args,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    events = re.findall(r"^export cache ([a-z-]+): layer=invocation (.*)$", result.stdout, re.M)
+    assert events, result.stdout + result.stderr
+    kind, detail = events[-1]
+    fields = dict(tok.split("=", 1) for tok in detail.split() if "=" in tok)
+    return result, kind, fields
+
+
+def _stored_checks(store: Path) -> set[str]:
+    checks: set[str] = set()
+    for path in (store / "identities").rglob("*.json"):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        checks.update(data.get("checks", {}).keys())
+    return checks
+
+
+def test_pinned_sparkinfer_does_not_import_or_export_capability_probes(tmp_path: Path) -> None:
+    source, _, _, _ = _make_verified_repo(tmp_path)
+    pinned_src = (ROOT / "python/tools/lib/_pinned_sparkinfer.py").read_text(encoding="utf-8")
+    tree = ast.parse(pinned_src, filename="_pinned_sparkinfer.py")
+    imported = {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    } | {
+        node.module
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module
+    }
+    assert "_sparkinfer_capabilities" not in imported
+
+    env = minimal_env()
+    env["PYTHONPATH"] = os.fspath(source / "python/tools/lib")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import json, sys, _pinned_sparkinfer as p; "
+                "bad = sorted(k for k in dir(p) if k.startswith(('supports_', 'require_'))); "
+                "print(json.dumps({'caps_loaded': '_sparkinfer_capabilities' in sys.modules, "
+                "'bad_attrs': bad, 'revision': p.REVISION}))"
+            ),
+        ],
+        cwd=source,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert probe.returncode == 0, probe.stderr
+    payload = json.loads(probe.stdout)
+    assert payload["caps_loaded"] is False
+    assert payload["bad_attrs"] == []
+    assert payload["revision"] == "1" * 40
+
+
+def test_non_exl3_exporter_invocation_cache_hits_across_capability_probe_edits(tmp_path: Path) -> None:
+    source, build, store, stats = _make_verified_repo(tmp_path)
+    exporter = source / "python/tools/aot/export_vision_fixture.py"
+    exporter.parent.mkdir(parents=True, exist_ok=True)
+    exporter.write_text(
+        "import argparse, json, sys\n"
+        "from pathlib import Path\n"
+        "from types import SimpleNamespace\n"
+        "sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))\n"
+        "import _pinned_sparkinfer\n"
+        "assert '_sparkinfer_capabilities' not in sys.modules\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--output-dir', type=Path, required=True)\n"
+        "args = p.parse_args()\n"
+        "args.output_dir.mkdir(parents=True, exist_ok=True)\n"
+        "manifest = {\n"
+        "    'revision': _pinned_sparkinfer.REVISION,\n"
+        "    'version': _pinned_sparkinfer.VERSION,\n"
+        "    'target': _pinned_sparkinfer.export_target(SimpleNamespace(major=12, minor=0)),\n"
+        "}\n"
+        "(args.output_dir / 'vision.json').write_text(json.dumps(manifest))\n",
+        encoding="utf-8",
+    )
+    out = build / "vision_out"
+
+    _, ev1, _ = _run_cached(source, build, store, stats, "python/tools/aot/export_vision_fixture.py", "--output-dir", str(out))
+    assert ev1 == "miss"
+    checks = _stored_checks(store)
+    assert "file|src:python/tools/lib/_pinned_sparkinfer.py" in checks
+    assert "file|src:python/tools/lib/_sparkinfer_capabilities.py" not in checks
+    original = (out / "vision.json").read_text(encoding="utf-8")
+
+    # Simulate an EXL3/FITQ PR adding a brand-new capability probe to _sparkinfer_capabilities.py.
+    caps_file = source / "python/tools/lib/_sparkinfer_capabilities.py"
+    caps_file.write_text(
+        caps_file.read_text(encoding="utf-8")
+        + "\ndef supports_future_exl3_probe(source=None) -> bool:\n    return True\n",
+        encoding="utf-8",
+    )
+
+    shutil.rmtree(out)
+    _, ev2, _ = _run_cached(source, build, store, stats, "python/tools/aot/export_vision_fixture.py", "--output-dir", str(out))
+    assert ev2 == "hit", "non-EXL3 exporter must hit invocation cache when _sparkinfer_capabilities.py changes"
+    assert (out / "vision.json").read_text(encoding="utf-8") == original
+
+
+def test_exl3_fitq_exporter_invocation_cache_misses_when_capability_probe_changes(tmp_path: Path) -> None:
+    source, build, store, stats = _make_verified_repo(tmp_path)
+    exporter = source / "python/tools/aot/export_fitq_fixture.py"
+    exporter.parent.mkdir(parents=True, exist_ok=True)
+    exporter.write_text(
+        "import argparse, json, sys\n"
+        "from pathlib import Path\n"
+        "sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))\n"
+        "import _pinned_sparkinfer\n"
+        "import _sparkinfer_capabilities\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--output-dir', type=Path, required=True)\n"
+        "args = p.parse_args()\n"
+        "args.output_dir.mkdir(parents=True, exist_ok=True)\n"
+        "payload = {\n"
+        "    'revision': _pinned_sparkinfer.REVISION,\n"
+        "    'routed_fitq': _sparkinfer_capabilities.supports_routed_fitq(),\n"
+        "    'dense_fitq': _sparkinfer_capabilities.supports_dense_fitq(),\n"
+        "}\n"
+        "(args.output_dir / 'fitq.json').write_text(json.dumps(payload))\n",
+        encoding="utf-8",
+    )
+    out = build / "fitq_out"
+
+    _, ev1, _ = _run_cached(source, build, store, stats, "python/tools/aot/export_fitq_fixture.py", "--output-dir", str(out))
+    assert ev1 == "miss"
+    checks = _stored_checks(store)
+    assert "file|src:python/tools/lib/_sparkinfer_capabilities.py" in checks
+
+    # Unchanged tree hits cleanly.
+    shutil.rmtree(out)
+    _, ev2, _ = _run_cached(source, build, store, stats, "python/tools/aot/export_fitq_fixture.py", "--output-dir", str(out))
+    assert ev2 == "hit"
+
+    # Mutating _sparkinfer_capabilities.py MUST invalidate the EXL3/FITQ exporter's invocation cache.
+    caps_file = source / "python/tools/lib/_sparkinfer_capabilities.py"
+    caps_file.write_text(
+        caps_file.read_text(encoding="utf-8") + "\n# capability probe edit\n",
+        encoding="utf-8",
+    )
+    shutil.rmtree(out)
+    _, ev3, fields3 = _run_cached(source, build, store, stats, "python/tools/aot/export_fitq_fixture.py", "--output-dir", str(out))
+    assert ev3 == "miss"
+    assert fields3.get("miss_reason") == "check-changed", fields3
+    assert fields3.get("first_diff") == "file|src:python/tools/lib/_sparkinfer_capabilities.py", fields3
+
+
+def test_dense_trellis_non_fitq_families_do_not_import_capabilities(monkeypatch: pytest.MonkeyPatch) -> None:
+    before = set(sys.modules)
+    try:
+        monkeypatch.setattr(sys, "path", [str(ROOT / "python/tools/aot"), str(ROOT / "python/tools/lib"), *sys.path])
+        monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", ModuleType("_pinned_sparkinfer"))
+        sys.modules.pop("_sparkinfer_capabilities", None)
+        sys.modules.pop("export_b12x_dense_trellis_k6_aot", None)
+
+        fake_lin = ModuleType("b12x.integration.cuteafd.trellis_linear")
+        fake_lin.compile_trellis_linear_aot = lambda **params: params
+        fake_lin.compile_trellis_linear_fused_aot = lambda **params: params
+        fake_lin.compile_trellis_linear_static_aot = lambda **params: params
+        fake_lin.compile_trellis_linear_h128_a8_aot = lambda **params: params
+        monkeypatch.setitem(sys.modules, fake_lin.__name__, fake_lin)
+        fake_xf = ModuleType("b12x.integration.cuteafd.trellis_transform")
+        fake_xf.compile_trellis_input_aot = lambda **params: params
+        fake_xf.compile_trellis_output_aot = lambda **params: params
+        monkeypatch.setitem(sys.modules, fake_xf.__name__, fake_xf)
+
+        import export_b12x_dense_trellis_k6_aot as dense
+
+        non_fitq = ("hy4", "hy4f", "ernie55f", "kimik3", "glm", "muse", "step5", "ml4", "inkling2", "ergo")
+        assert dense.row_policies(non_fitq)
+        assert dense.programs(families=non_fitq, input_dtype="bf16")
+        assert "_sparkinfer_capabilities" not in sys.modules
+
+        # FITQ families DO consult _sparkinfer_capabilities.
+        seen: list[str] = []
+        caps = ModuleType("_sparkinfer_capabilities")
+        caps.supports_dense_fitq = lambda: (seen.append("dense") or True)
+        caps.supports_fused_fitq = lambda: (seen.append("fused") or True)
+        caps.supports_fitq_a8 = lambda: (seen.append("a8") or True)
+        monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
+        assert dense.row_policies(("glmf",))
+        assert {"dense", "fused", "a8"} <= set(seen)
+    finally:
+        for mod in set(sys.modules) - before:
+            sys.modules.pop(mod, None)
+
+
+def test_capabilities_soundness_across_cache_plumbing_placement_and_native_keys() -> None:
+    export_cache = _load_module("export_cache_check_865", ROOT / "python/tools/lib/_export_cache.py")
+    assert "src:python/tools/lib/_pinned_sparkinfer.py" in export_cache.CACHE_PLUMBING
+    assert "src:python/tools/lib/_sparkinfer_capabilities.py" not in export_cache.CACHE_PLUMBING
+
+    placement = json.loads((ROOT / "scripts/build/placement-sources.json").read_text(encoding="utf-8"))
+    for kind in ("all", "v4"):
+        assert "python/tools/lib/_sparkinfer_capabilities.py" in placement["compiled"][kind], kind
+
+    native_keys = _load_module("native_key_files_check_865", ROOT / "scripts/build/native-key-files.py")
+    keyed = set(native_keys.keyed_files(ROOT))
+    assert "python/tools/lib/_sparkinfer_capabilities.py" in keyed
+
+    rules = json.loads((ROOT / "scripts/build/kernel-input-rules.json").read_text(encoding="utf-8"))
+    assert "python/tools/lib/_sparkinfer_capabilities.py" not in rules["global"]
+
+
+def test_moved_capability_probes_parity_and_missing_tree_refusal(tmp_path: Path) -> None:
+    source, _, _, _ = _make_verified_repo(tmp_path)
+    env = minimal_env()
+    env["PYTHONPATH"] = os.fspath(source / "python/tools/lib")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    missing = tmp_path / "empty_sparkinfer"
+    missing.mkdir()
+    script = (
+        "import json, pathlib, _sparkinfer_capabilities as caps\n"
+        f"expected = {MOVED_PROBES!r}\n"
+        "missing_names = [n for n in expected if not callable(getattr(caps, n, None))]\n"
+        "pos = {n: getattr(caps, n)() for n in expected if n.startswith('supports_')}\n"
+        "for n in expected:\n"
+        "    if n.startswith('require_'):\n"
+        "        getattr(caps, n)()\n"
+        f"empty = pathlib.Path({str(missing)!r})\n"
+        "neg = {n: getattr(caps, n)(empty) for n in expected if n.startswith('supports_')}\n"
+        "req_errors = {}\n"
+        "for n in expected:\n"
+        "    if n.startswith('require_'):\n"
+        "        try:\n"
+        "            getattr(caps, n)(empty, 'fixture-rev')\n"
+        "        except ValueError as exc:\n"
+        "            req_errors[n] = str(exc)\n"
+        "print(json.dumps({'missing_names': missing_names, 'pos': pos, 'neg': neg, 'req_errors': req_errors}))\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=source,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["missing_names"] == []
+    assert all(out["pos"].values()), out["pos"]
+    assert not any(out["neg"].values()), out["neg"]
+    expected_reqs = {n for n in MOVED_PROBES if n.startswith("require_")}
+    assert set(out["req_errors"]) == expected_reqs
+    for name, msg in out["req_errors"].items():
+        assert "fixture-rev" in msg, (name, msg)

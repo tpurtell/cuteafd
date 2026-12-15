@@ -224,6 +224,7 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
       "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/build/spark-package-ranges.json"
       "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/lib/spark_packages.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/lib/_export_jobs.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/lib/_sparkinfer_capabilities.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_exl3_aot.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_exl3_routes_aot.py"
       ${CUTEAFD_SPARKINFER_PROVENANCE_INPUTS} ${CUTEAFD_SPARKINFER_EXPORT_INPUTS}

@@ -209,7 +209,7 @@ def test_pinned_offline_target_attributes_and_export_exception_preservation(tmp_
     assert any("fixture cleanup failed" in note for note in original.__notes__)
 
 
-def test_b13_fitq_a8_and_ling_a16_validation_are_disjoint(tmp_path):
+def test_b13_fitq_a8_and_ling_a16_validation_are_disjoint(tmp_path, monkeypatch):
     """Exercise merged exporter options up to (never through) native setup."""
     import types
 
@@ -229,13 +229,19 @@ def test_b13_fitq_a8_and_ling_a16_validation_are_disjoint(tmp_path):
             assert (key, value) == ("B12X_COMPILE_DISK_CACHE", "0")
             raise BeforeNativeSetup
 
+    monkeypatch.setitem(
+        sys.modules,
+        "_sparkinfer_capabilities",
+        types.SimpleNamespace(
+            require_routed_mul1=lambda: called.append("mul1"),
+            require_routed_fitq=lambda: called.append("fitq"),
+            require_routed_fitq_ws_a8=lambda: called.append("fitq-a8"),
+        ),
+    )
     namespace = {
         "Path": Path,
         "os": types.SimpleNamespace(environ=StopAtNativeSetup()),
-        "_pinned_sparkinfer": types.SimpleNamespace(
-            require_routed_mul1=lambda: called.append("mul1"),
-            require_routed_fitq=lambda: called.append("fitq"),
-            require_routed_fitq_ws_a8=lambda: called.append("fitq-a8")),
+        "_pinned_sparkinfer": types.SimpleNamespace(),
     }
     exec(compile(ast.Module(body=[*constants, node], type_ignores=[]), str(path), "exec"), namespace)
     export = namespace["export"]

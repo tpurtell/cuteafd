@@ -158,21 +158,23 @@ class PackageProfileTests(unittest.TestCase):
         args.runtime.write_bytes(b'runtime fixture')
         pinned = ModuleType('_pinned_sparkinfer')
         pinned.REVISION = 'fixture-revision'
-        pinned.require_routed_fitq = Mock()
-        pinned.require_routed_fitq_syav = Mock()
-        pinned.require_routed_fitq_syav_prefill = Mock()
+        caps = ModuleType('_sparkinfer_capabilities')
+        caps.require_routed_fitq = Mock()
+        caps.require_routed_fitq_syav = Mock()
+        caps.require_routed_fitq_syav_prefill = Mock()
         # `t2p5_pin=False`: a pin without the FITQ t2p5 code (#631; the real probe is
         # scripts/tests/test_exl3_family_root_verify.py), refused with its message.
-        pinned.require_routed_fitq_t2p5 = Mock(side_effect=None if t2p5_pin else ValueError(
+        caps.require_routed_fitq_t2p5 = Mock(side_effect=None if t2p5_pin else ValueError(
             'EXL3 routed-expert FITQ t2p5 (2.5 bpw SyAv, tiers 25/3) requires a newer SparkInfer pin '
             '(current revision fixture-revision has no FITQ_T2P5 code)'))
-        pinned.require_routed_fitq_q = Mock()
-        pinned.require_routed_fitq_q_a8 = Mock()
-        pinned.require_routed_fitq_q_spark_a8 = Mock()
+        caps.require_routed_fitq_q = Mock()
+        caps.require_routed_fitq_q_a8 = Mock()
+        caps.require_routed_fitq_q_spark_a8 = Mock()
         self.pinned = pinned
-        pinned.supports_routed_fitq_ws_a8 = Mock(return_value=True)
-        pinned.supports_routed_fitq_ws_a8_shared_rotation = Mock(return_value=True)
-        pinned.supports_routed_fitq_segments = Mock(return_value=True)
+        self.caps = caps
+        caps.supports_routed_fitq_ws_a8 = Mock(return_value=True)
+        caps.supports_routed_fitq_ws_a8_shared_rotation = Mock(return_value=True)
+        caps.supports_routed_fitq_segments = Mock(return_value=True)
         exporter = ModuleType('export_b12x_exl3_aot')
         torch = ModuleType('torch')
         compute = [12, 1 if role == 'spark' and not loopback else 0]
@@ -318,7 +320,8 @@ class PackageProfileTests(unittest.TestCase):
         aot_target = ModuleType('b12x._lib.aot_target')
         aot_target.describe_target = Mock(return_value=SimpleNamespace(capability=tuple(compute)))
         with patch.object(package, 'segment_export_options', side_effect=segment_policy), \
-                patch.dict(sys.modules, {'_pinned_sparkinfer': pinned, '_export_jobs': jobs,
+                patch.dict(sys.modules, {'_pinned_sparkinfer': pinned, '_sparkinfer_capabilities': caps,
+                                     '_export_jobs': jobs,
                                      'export_b12x_exl3_aot': exporter, 'torch': torch,
                                      'b12x._lib.aot_target': aot_target}), \
                 patch.object(package, 'compile_variants', side_effect=compile_inline), \
@@ -2020,8 +2023,8 @@ class PackageProfileTests(unittest.TestCase):
                     self.assertEqual(call.kwargs, {**twin.kwargs, 'activations': 'a8', 'shared_fc1_rotation': True})
             self.assertEqual(package.verify(out)['codebook'], 'fitq')
         for supported in (True, False):
-            pinned = SimpleNamespace(supports_routed_fitq_segments=lambda: supported)
-            with patch.object(package, '_pinned_sparkinfer_module', return_value=pinned):
+            caps = SimpleNamespace(supports_routed_fitq_segments=lambda: supported)
+            with patch.object(package, '_sparkinfer_capabilities_module', return_value=caps):
                 self.assertIsNone(package.segment_export_options('glmf', 'coordinator', 2048, codebook='fitq'))
                 self.assertIsNone(package.fitq_segment_export_options('glmf', 1024, compact=True))
                 options = package.segment_export_options('glmf', 'spark', 1024, codebook='fitq')
@@ -2160,19 +2163,19 @@ class PackageProfileTests(unittest.TestCase):
         # SyAv decode (#619) and its WS / WS A8 prefill (#629) each need the pinned kernels.
         with tempfile.TemporaryDirectory() as root:
             self.build_fixture(Path(root), 'coordinator', (2, 3), geometry='qwen4moe', capacities=(1, 256), codebook='fitq')
-            self.pinned.require_routed_fitq_syav.assert_called_once_with()
-            self.pinned.require_routed_fitq_syav_prefill.assert_called_once_with()
+            self.caps.require_routed_fitq_syav.assert_called_once_with()
+            self.caps.require_routed_fitq_syav_prefill.assert_called_once_with()
         with tempfile.TemporaryDirectory() as root:
             self.build_fixture(Path(root), 'coordinator', (4, 6), geometry='qwen4moe', capacities=(1,), codebook='fitq')
-            self.pinned.require_routed_fitq_syav.assert_not_called()
-            self.pinned.require_routed_fitq_syav_prefill.assert_not_called()
+            self.caps.require_routed_fitq_syav.assert_not_called()
+            self.caps.require_routed_fitq_syav_prefill.assert_not_called()
         # A decode-only SyAv build (no warp-specialized capacity) needs only the decode kernels.
         with tempfile.TemporaryDirectory() as root:
             _, manifest, calls, _ = self.build_fixture(Path(root), 'coordinator', (2, 3), geometry='qwen4moe',
                                                        capacities=(1, 16), codebook='fitq')
             self.assertFalse(any(c.kwargs.get('warp_specialized') for c in calls))
-            self.pinned.require_routed_fitq_syav.assert_called_once_with()
-            self.pinned.require_routed_fitq_syav_prefill.assert_not_called()
+            self.caps.require_routed_fitq_syav.assert_called_once_with()
+            self.caps.require_routed_fitq_syav_prefill.assert_not_called()
 
     def test_qwen4moe_k2p53_fitq_packages_are_cooperative_a16_only(self):
         # #631: FITQ t2p5/t3 (bits [25, 3], tag 2p53) runs the cooperative kernel only: no WS
@@ -2197,9 +2200,9 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertFalse([v for v in manifest['variants'] if v.get('activations') == 'a8'
                                   or v['directory'].endswith('-a8')])
                 self.assertEqual({v['capacity']: v.get('route_block', 8) for v in manifest['variants']}, blocks)
-                self.pinned.require_routed_fitq_t2p5.assert_called_once_with()
-                self.pinned.require_routed_fitq_syav.assert_called_once_with()
-                self.pinned.require_routed_fitq_syav_prefill.assert_not_called()
+                self.caps.require_routed_fitq_t2p5.assert_called_once_with()
+                self.caps.require_routed_fitq_syav.assert_called_once_with()
+                self.caps.require_routed_fitq_syav_prefill.assert_not_called()
                 self.assertEqual(package.verify(out)['codebook'], 'fitq')
                 # A t2p5 export claiming WS or A8 is refused on verify. Re-sign the record: the
                 # refusal is semantic, not by checksum.
@@ -2226,7 +2229,7 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertEqual({v['directory'] for v in manifest['variants']},
                                  {f'rtx-tp{tp}/m{m}' for tp in (1, 2) for m in (128, 256, 4096)})
                 self.assertFalse(any(call.kwargs.get('warp_specialized') for call in calls))
-                self.pinned.require_routed_fitq_q_a8.assert_not_called()
+                self.caps.require_routed_fitq_q_a8.assert_not_called()
                 package.verify(out)
 
     def test_qwen4moe_fitq_q_packages_add_only_coordinator_ws_a8_prefill(self):
@@ -2248,16 +2251,16 @@ class PackageProfileTests(unittest.TestCase):
                 a8 = {v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'}
                 expected = {f'{layout}/m{c}-a8' for layout in ('rtx-tp1', 'rtx-tp2') for c in capacities if c > 128}
                 self.assertEqual(a8, expected)
-                self.pinned.require_routed_fitq_q_a8.assert_called_once_with()
+                self.caps.require_routed_fitq_q_a8.assert_called_once_with()
                 for directory in a8:
                     meta = json.loads((out / directory / 'v41_exl3.json').read_text())
                     self.assertTrue(meta['warp_specialized'] and meta['ws_dynamic_tiles'])
                     self.assertTrue(meta['fitq_ws_a8']['broadcast_suh'])
                     self.assertEqual(meta['route_block'], 64)
-                self.pinned.require_routed_fitq_q.assert_called_once_with()
-                self.pinned.require_routed_fitq_q_spark_a8.assert_not_called()
-                self.pinned.require_routed_fitq_syav.assert_not_called()
-                self.pinned.require_routed_fitq_t2p5.assert_not_called()
+                self.caps.require_routed_fitq_q.assert_called_once_with()
+                self.caps.require_routed_fitq_q_spark_a8.assert_not_called()
+                self.caps.require_routed_fitq_syav.assert_not_called()
+                self.caps.require_routed_fitq_t2p5.assert_not_called()
                 self.assertEqual(package.verify(out)['codebook'], 'fitq')
                 variant = next(v for v in manifest['variants'] if v['capacity'] == 1024)
                 meta_path = out / variant['directory'] / 'v41_exl3.json'
@@ -2278,7 +2281,7 @@ class PackageProfileTests(unittest.TestCase):
         # Other FITQ packages never ask for the Q codes.
         with tempfile.TemporaryDirectory() as root:
             self.build_fixture(Path(root), 'coordinator', (2, 3), geometry='qwen4moe', capacities=(1,), codebook='fitq')
-            self.pinned.require_routed_fitq_q.assert_not_called()
+            self.caps.require_routed_fitq_q.assert_not_called()
 
     def test_fitq_q_ws_a8_refuses_mismatched_siblings_and_wrong_rotation(self):
         with tempfile.TemporaryDirectory() as root:
@@ -2326,18 +2329,18 @@ class PackageProfileTests(unittest.TestCase):
             return ({d for d in layouts if not d.endswith('-a8')},
                     [c for c in calls if json.loads(c[-1]).get('activations') != 'a8'])
         syav = recipe((2, 3))
-        self.pinned.require_routed_fitq_q_spark_a8.assert_not_called()
+        self.caps.require_routed_fitq_q_spark_a8.assert_not_called()
         self.assertEqual(syav[0] - exact(*syav)[0], {f'tp{w}-rank{r}/m{c}-a8' for w in (1, 2, 4) for r in range(w)
                                                      for c in (256, 1024, 2048, 2752, 4096)})
         for bits in ((1032, 1033), (1022, 1023)):
             with self.subTest(bits=bits):
                 self.assertEqual(recipe(bits), exact(*syav))
-                self.pinned.require_routed_fitq_q.assert_called_once_with()
-                self.pinned.require_routed_fitq_q_spark_a8.assert_not_called()
+                self.caps.require_routed_fitq_q.assert_called_once_with()
+                self.caps.require_routed_fitq_q_spark_a8.assert_not_called()
                 self.assertEqual(recipe(bits, fitq_q_a8=True), syav)
-                self.pinned.require_routed_fitq_q_spark_a8.assert_called_once_with()
-                self.pinned.require_routed_fitq_q_a8.assert_not_called()
-                self.pinned.require_routed_fitq_syav.assert_not_called()
+                self.caps.require_routed_fitq_q_spark_a8.assert_called_once_with()
+                self.caps.require_routed_fitq_q_a8.assert_not_called()
+                self.caps.require_routed_fitq_syav.assert_not_called()
 
     def test_fitq_q_spark_ws_a8_refuses_the_coordinator_form(self):
         with tempfile.TemporaryDirectory() as root:
@@ -2372,7 +2375,7 @@ class PackageProfileTests(unittest.TestCase):
         # Other FITQ packages never ask for it.
         with tempfile.TemporaryDirectory() as root:
             self.build_fixture(Path(root), 'coordinator', (2, 3), geometry='qwen4moe', capacities=(1,), codebook='fitq')
-            self.pinned.require_routed_fitq_t2p5.assert_not_called()
+            self.caps.require_routed_fitq_t2p5.assert_not_called()
 
     def test_qwen4moe_spark_packages_cover_every_world_and_fitq_drops_the_uneven_one(self):
         # Compact Spark segments exist only for a family's measured Spark worlds (a7d12cc624);
@@ -2418,10 +2421,10 @@ class PackageProfileTests(unittest.TestCase):
         # even when the pinned SparkInfer supports routed FITQ segments for K4/K6, building
         # a Spark package for SyAv/t2p5 must never schedule m8192-segments*.
         even = ('tp1-width512', 'tp2-width256', 'tp4-width128')
-        pinned = SimpleNamespace(supports_routed_fitq_segments=lambda: True)
+        caps = SimpleNamespace(supports_routed_fitq_segments=lambda: True)
         for bits in ((2, 3), (25, 3)):
             with self.subTest(bits=bits), tempfile.TemporaryDirectory() as root:
-                with patch.object(package, '_pinned_sparkinfer_module', return_value=pinned):
+                with patch.object(package, '_sparkinfer_capabilities_module', return_value=caps):
                     self.assertIsNone(package.segment_export_options(
                         'qwen4moe', 'spark', 512, world=1, codebook='fitq', bits=bits))
                     self.assertIsNone(package.fitq_segment_export_options('qwen4moe', 512, bits=bits))
@@ -2431,7 +2434,7 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertFalse(any(c.kwargs.get('row_addresses') for c in calls))
                 self.assertFalse(any(v.get('row_addresses') for v in manifest['variants']))
                 self.assertEqual(package.verify(out)['codebook'], 'fitq')
-        with patch.object(package, '_pinned_sparkinfer_module', return_value=pinned):
+        with patch.object(package, '_sparkinfer_capabilities_module', return_value=caps):
             self.assertIsNotNone(package.segment_export_options(
                 'qwen4moe', 'spark', 512, world=1, codebook='fitq', bits=(4, 6)))
 

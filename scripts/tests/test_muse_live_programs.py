@@ -187,12 +187,13 @@ def test_fused_k8_live_twins_match_the_muse_fused_row_policies(muse, monkeypatch
     live, _ = muse
     for name in ("trellis_linear", "trellis_transform"):
         monkeypatch.setitem(sys.modules, f"b12x.integration.cuteafd.{name}", _Compilers(f"b12x.integration.cuteafd.{name}"))
-    pinned = types.SimpleNamespace(
-        REVISION="test",
+    pinned = types.SimpleNamespace(REVISION="test")
+    caps = types.SimpleNamespace(
         supports_dense_fitq=lambda: fitq,
         supports_fused_fitq=lambda: fitq,
     )
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
     monkeypatch.delitem(sys.modules, "export_b12x_dense_trellis_k6_aot", raising=False)
     import export_b12x_dense_trellis_k6_aot as dense_aot
     expected = {}

@@ -134,10 +134,12 @@ def _isolated_aot_env(monkeypatch, *, dense_fitq: bool, fused_fitq: bool, fitq_a
     monkeypatch.setattr(sys, "path", [str(AOT), *sys.path])
     pinned = types.ModuleType("_pinned_sparkinfer")
     pinned.REVISION = "test"
-    pinned.supports_dense_fitq = lambda: dense_fitq
-    pinned.supports_fused_fitq = lambda: fused_fitq
-    pinned.supports_fitq_a8 = lambda: fitq_a8
+    caps = types.ModuleType("_sparkinfer_capabilities")
+    caps.supports_dense_fitq = lambda: dense_fitq
+    caps.supports_fused_fitq = lambda: fused_fitq
+    caps.supports_fitq_a8 = lambda: fitq_a8
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
 
     torch = types.ModuleType("torch")
     torch.bfloat16, torch.float32, torch.uint32, torch.uint8 = "bf16", "f32", "u32", "u8"
