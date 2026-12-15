@@ -157,6 +157,7 @@ class Adapter:
     chat = CHAT
     original_core_dtype = ORIGINAL_CORE_DTYPE
     reference_bar = REFERENCE_BAR
+    whole_documents = False             # windowed calibration only (see _template.Adapter.whole_documents)
 
     @property
     def numeric_files(self):

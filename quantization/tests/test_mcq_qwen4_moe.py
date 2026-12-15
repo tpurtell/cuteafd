@@ -79,6 +79,29 @@ else:
             save_file(tensors(load_file(str(shard))), str(shard))
         return copied
 
+    def test_attention_runs_long_prompts_in_query_blocks(adapter):
+        """A whole long document never builds a [heads, T, T] weight tensor: the vendor attention sees at most
+        QUERY_BLOCK queries at once, and the result equals one call over every query."""
+        _, modeling = qwen4_moe._vendor()
+        blocked = modeling.eager_attention_forward
+        vendor = blocked.vendor
+        seen = []
+
+        def spy(module, query, *args, **kwargs):
+            seen.append(query.shape[2])
+            return vendor(module, query, *args, **kwargs)
+        heads, tokens, dim = 2, 2 * qwen4_moe.QUERY_BLOCK + 37, 8
+        module = SimpleNamespace(num_key_value_groups=1, training=False)
+        generator = torch.Generator().manual_seed(836)
+        query, key, value = (torch.randn(1, heads, tokens, dim, generator=generator) for _ in range(3))
+        mask = torch.full((tokens, tokens), float("-inf")).triu(1)[None, None]
+        expected, _ = vendor(module, query, key, value, mask, 0.125)
+        output, weights = qwen4_moe._query_blocks(spy)(module, query, key, value, mask, 0.125)
+        assert seen == [qwen4_moe.QUERY_BLOCK, qwen4_moe.QUERY_BLOCK, 37] and weights is None
+        torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-6)
+        short = query[:, :, :100], key[:, :, :100], value[:, :, :100], mask[:, :, :100, :100]
+        assert torch.equal(blocked(module, *short, 0.125)[0], vendor(module, *short, 0.125)[0])
+
     # 1. What the checkpoint holds.
     def test_units_modules_and_the_core_keep_list_follow_the_engine_contract(adapter):
         assert load("qwen4_moe") is qwen4_moe.Adapter

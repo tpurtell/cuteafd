@@ -116,6 +116,30 @@ def _masking():
     return masking_utils
 
 
+QUERY_BLOCK = 2048
+
+
+def _query_blocks(eager):
+    """The vendor's eager attention, run QUERY_BLOCK queries at a time: each block is the vendor function on its
+    queries and their mask rows against every key, so no [heads, T, T] weight tensor is built for a whole document
+    (32K tokens: 4 GiB per head). A prompt of at most QUERY_BLOCK tokens is one call, unchanged."""
+    def attention(module, query, key, value, attention_mask, scaling, dropout=0.0, **kwargs):
+        if query.shape[2] <= QUERY_BLOCK:
+            return eager(module, query, key, value, attention_mask, scaling, dropout, **kwargs)
+        parts = [eager(module, query[:, :, start:start + QUERY_BLOCK], key, value,
+                       None if attention_mask is None else attention_mask[:, :, start:start + QUERY_BLOCK],
+                       scaling, dropout, **kwargs)[0] for start in range(0, query.shape[2], QUERY_BLOCK)]
+        return torch.cat(parts, dim=1), None
+    attention.vendor = eager
+    return attention
+
+
+def _blocked_attention(modeling):
+    """Route the vendor's eager attention through query blocks, once per process."""
+    if not hasattr(modeling.eager_attention_forward, "vendor"):
+        modeling.eager_attention_forward = _query_blocks(modeling.eager_attention_forward)
+
+
 # The vendor Gated DeltaNet functions whose implementation Transformers picks at import: the installed
 # package (FLA, causal-conv1d) on CUDA, else its PyTorch reference.
 GDN_FUNCTIONS = ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule", "causal_conv1d_fn",
@@ -356,6 +380,8 @@ class Adapter:
     standard_tokenizer = STANDARD_TOKENIZER
     original_core_dtype = ORIGINAL_CORE_DTYPE
     reference_bar = REFERENCE_BAR
+    # Whole documents: the indexer's top-2,048 selection over whole records, attention in query blocks (#836).
+    whole_documents = True
 
     @staticmethod
     def tokenizer(snapshot):
@@ -404,7 +430,8 @@ class Adapter:
                 "Qwen4MoeForConditionalGeneration"] or document.get("quantization_config")
                 or document["text_config"].get("quantization_config")):
             raise ValueError("expected a native BF16 Qwen4MoeForConditionalGeneration checkpoint")
-        configuration, _ = _vendor()
+        configuration, modeling = _vendor()
+        _blocked_attention(modeling)
         self.vendor_config = configuration.Qwen4MoeConfig.from_dict(document)
         c = self.config = self.vendor_config.text_config
         c._attn_implementation, c._experts_implementation = "eager", "eager"

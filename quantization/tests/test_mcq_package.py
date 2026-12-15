@@ -620,7 +620,7 @@ def test_recipe_is_exactly_the_documented_fields(snapshot, tmp_path):
     path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output")
     recipe = cli.Recipe.load(path)
     assert recipe.identity() == dict(adapter="glm5_flash", codebooks=["mul1"], expert_bits=4, core_widths=[8, 6],
-                                     panel_revision=tiny.PANEL, activations="original")
+                                     panel_revision=tiny.PANEL, activations="original", long_context="full")
     assert recipe.contract().covariance == "fp32-products-k128-fp64-sum-fp32-storage-v1"
     text = path.read_text()
     for change, message in (('workers = 4\n' + text, "exactly these keys"),
@@ -802,3 +802,44 @@ def test_the_longest_pilot_stops_before_the_last_decoder_layer(snapshot):
     assert units == ["embed", *[f"layer-{i:02d}" for i in range(tiny.LAYERS - 1)]]
     assert not glm5_flash.Adapter(source, [], units=units).complete
     assert cli._pilot(glm5_flash.Adapter, source, recipe, None) is None
+
+
+@pytest.mark.parametrize("mode", ["windowed", "full"])
+def test_the_corpus_renders_long_documents_the_way_the_recipe_asks(tmp_path, monkeypatch, mode):
+    """Whole documents by default, through an adapter that declares it computes them (Qwen4, #836); windows only for
+    a pinned older recipe. The run reads the prepared corpus in the same mode, or the loader refuses it."""
+    import panel_corpus
+    from mcq import adapters
+
+    family = type("Family", (), {"chat": {}, "whole_documents": True})
+    seen = []
+    monkeypatch.setattr(adapters, "load", lambda name: family)
+    monkeypatch.setattr(cli, "_source", lambda recipe: SimpleNamespace(snapshot=tmp_path, repo="org/model",
+                                                                       revision="0" * 40))
+    monkeypatch.setattr(panel_corpus, "prepare_panel_corpus", lambda *args, **options: (
+        seen.append(("prepare", options["long_context_mode"])), dict(dataset={}, components={}))[1])
+    monkeypatch.setattr(panel_corpus, "panel_pin", lambda revision: SimpleNamespace(revision="r", repo_id="d"))
+    monkeypatch.setattr(panel_corpus, "load_token_records", lambda corpus, split, **options: (
+        seen.append(("load", options["long_context_mode"])), [])[1])
+    recipe = SimpleNamespace(adapter="family", panel_revision="r", long_context=mode)
+    cli.corpus(recipe, tmp_path, tmp_path / "panel")
+    (tmp_path / "corpus").mkdir()
+    (tmp_path / "corpus" / "manifest.json").write_text(json.dumps(dict(dataset=dict(revision="r", repo_id="d"))))
+    cli._records(tmp_path, recipe, "calibration")
+    assert seen == [("prepare", mode), ("load", mode)]
+
+
+def test_whole_documents_need_an_adapter_that_declares_them(tmp_path):
+    """A recipe in full mode (the default) with an adapter that has not declared whole-document calibration is
+    refused, naming the adapter; windowed mode still reads it."""
+    recipe = tmp_path / "recipe.toml"
+    tiny.write_recipe(recipe, tmp_path, tmp_path / "out")
+    loaded = cli.Recipe.load(recipe)
+    assert loaded.long_context == "full" and loaded.identity()["long_context"] == "full"
+    with pytest.raises(ValueError, match="adapter glm5_flash does not declare whole-document calibration"):
+        cli.long_context_mode(loaded, glm5_flash.Adapter)
+    from dataclasses import replace
+    assert cli.long_context_mode(replace(loaded, long_context="windowed"), glm5_flash.Adapter) == "windowed"
+    recipe.write_text('long_context = "whole"\n' + recipe.read_text())
+    with pytest.raises(ValueError, match="long_context is one of full, windowed"):
+        cli.Recipe.load(recipe)

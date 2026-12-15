@@ -216,7 +216,7 @@ strictly discovery/view metadata); it lives in each view's `quantize_config*.jso
 under `provenance` (`dataset`: `{repo_id, revision, sha256sums_sha256}`,
 `components`: per-component `{count, tokens, input_ids_sha256, token_stream_sha256}`
 over `agentic`, `exl3_standard`, and `long_context`, with `long_context` also
-recording `mode` and `window_tokens` for weight quants' 2,048-token windows, plus
+recording `mode` (`full`, whole documents; `windowed` for older quants, with `window_tokens`), plus
 `corpus_manifest_sha256`)
 and in the model card's recipe table. Single source of truth for the panel pin is
 `quantization/panel_corpus.py`: new quants calibrate on

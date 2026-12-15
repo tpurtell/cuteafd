@@ -41,6 +41,10 @@ RECIPE_KEYS = ("adapter", "source", "codebooks", "expert_bits", "core_widths", "
 # Besides these a recipe may set ``refit_scales`` (#780; default 0): rounds of the fork's refit of the stored scales
 # once the codes are fixed. When it is on, every package is written twice from the same encodes, without and with the
 # refit (``-REFIT``). It is part of the identity only when it is on.
+# It may also set ``long_context``: ``full`` (the default) calibrates on whole long documents, which the adapter must
+# declare it computes (``Adapter.whole_documents``); ``windowed`` (2,048-token windows) only reproduces an older quant
+# from its pinned recipe.
+LONG_CONTEXT = ("full", "windowed")
 
 
 @dataclass(frozen=True)
@@ -54,6 +58,7 @@ class Recipe:
     numerics: dict
     output: Path
     refit_scales: int = 0
+    long_context: str = "full"
 
     @classmethod
     def load(cls, path):
@@ -62,6 +67,9 @@ class Recipe:
         refit = document.pop("refit_scales", 0)
         if type(refit) is not int or refit < 0:
             raise ValueError("refit_scales is a number of rounds, 0 or more")
+        long_context = document.pop("long_context", "full")
+        if long_context not in LONG_CONTEXT:
+            raise ValueError(f"long_context is one of {', '.join(LONG_CONTEXT)}")
         if tuple(sorted(document)) != tuple(sorted(RECIPE_KEYS)):
             raise ValueError(f"a recipe has exactly these keys: {', '.join(RECIPE_KEYS)}; "
                              f"got {', '.join(sorted(document))}")
@@ -94,7 +102,7 @@ class Recipe:
         return cls(document["adapter"], Path(document["source"]),
                    tuple(entry if isinstance(entry, str) else dict(entry) for entry in codebooks), bits, tuple(widths),
                    document["panel_revision"], dict(numerics), Path(document["output"]),
-                   refit)
+                   refit, long_context)
 
     def contract(self):
         from .calibrate import NumericContract
@@ -109,6 +117,7 @@ class Recipe:
         from .calibrate import ACTIVATIONS
         return dict(adapter=self.adapter, codebooks=list(self.codebooks), expert_bits=self.expert_bits,
                     core_widths=list(self.core_widths), panel_revision=self.panel_revision, activations=ACTIVATIONS,
+                    long_context=self.long_context,
                     **({"refit_scales": self.refit_scales} if self.refit_scales else {}))
 
 
@@ -204,8 +213,21 @@ def _source(recipe):
     return sourcing.SnapshotSource(recipe.source.resolve(strict=True))
 
 
+def long_context_mode(recipe, adapter_class):
+    """How the panel's long documents are rendered: the recipe's ``long_context``. Whole documents only through an
+    adapter that declares it computes them as the engine does (``Adapter.whole_documents``)."""
+    if recipe.long_context == "full" and not getattr(adapter_class, "whole_documents", False):
+        raise ValueError(
+            f"adapter {recipe.adapter} does not declare whole-document calibration: compute attention over whole "
+            f"records in query blocks with the family's own selection (indexer/top-k, sliding windows), memory "
+            f"bounded, pilot through the first long-attention layer, a preflight probe past the selection cutoff, "
+            f"then set whole_documents = True (docs/quantization/adding-a-family.md)")
+    return recipe.long_context
+
+
 def _records(root, recipe, split):
     """A prepared panel split, in corpus order, pinned to the recipe's panel revision."""
+    from . import adapters
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import panel_corpus
     corpus = Path(root) / "corpus"
@@ -213,7 +235,8 @@ def _records(root, recipe, split):
     pin = panel_corpus.panel_pin(recipe.panel_revision)
     if manifest["dataset"].get("revision") != pin.revision or manifest["dataset"].get("repo_id") != pin.repo_id:
         raise ValueError("the prepared corpus was rendered from a different panel revision")
-    return panel_corpus.load_token_records(corpus, split, full=True), manifest
+    return panel_corpus.load_token_records(corpus, split, full=True,
+                                           long_context_mode=long_context_mode(recipe, adapters.load(recipe.adapter))), manifest
 
 
 def _options(recipe, expert_bits=None):
@@ -304,7 +327,7 @@ def corpus(recipe, root, panel):
                                                standard_tokenizer=getattr(adapter, "standard_tokenizer", None))
     manifest = panel_corpus.prepare_panel_corpus(
         source.snapshot, panel, Path(root) / "corpus", source_repo=source.repo, source_revision=source.revision,
-        chat_kwargs=adapter.chat, panel_revision=recipe.panel_revision, full=True, long_context_mode="windowed",
+        chat_kwargs=adapter.chat, panel_revision=recipe.panel_revision, full=True, long_context_mode=long_context_mode(recipe, adapter),
         heldout_length_witness=getattr(adapter, "heldout_length_witness", None), **tokenizer)
     return dict(dataset=manifest["dataset"], components=manifest["components"])
 

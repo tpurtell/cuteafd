@@ -22,7 +22,7 @@ Quants are made by **MCQ** (`quantization/mcq/`), one streaming pipeline for eve
 
 ## 1. Recipe file
 
-One TOML file decides the output. It has exactly these keys, plus the optional `refit_scales`; anything else is refused
+One TOML file decides the output. It has exactly these keys, plus the optional `refit_scales` and `long_context`; anything else is refused
 (`cli.py` `Recipe`).
 
 | Key | Meaning |
@@ -35,6 +35,7 @@ One TOML file decides the output. It has exactly these keys, plus the optional `
 | `panel_revision` | The calibration panel revision; new quants use agentic-quant-panel-v3 `e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99` |
 | `output` | The directory that holds the packages, one per codebook, each named by `mcq/naming.py`: `<Model>-<CODEBOOK>-K<bits>-MC` (MC) or `<Model>-<CODEBOOK>-K<bits>` (plain), the same name as its Hub repository |
 | `refit_scales` | Optional, default 0 (off). Rounds of the fork's refit of the stored scales once the codes are fixed. When set, every package is written twice from the same encodes: without the refit (the package an off run writes, byte for byte outside its provenance) and with it, named `...-K<bits>-REFIT-MC`. Only the scale tensors differ |
+| `long_context` | Optional, default `"full"`: long-context records whole. Refused for an adapter that does not declare `whole_documents`. `"windowed"` (2,048-token windows) only reproduces an older quant from its pinned recipe |
 | `[numerics]` | `covariance` and `host_class` are required. `covariance = "fp32-products-k128-fp64-sum-fp32-storage-v1"`; `host_class` is `gb10` or `rtx` |
 
 The MC contract the recipe selects:
@@ -53,7 +54,7 @@ A brief does not restate these. Each is enforced by code and by the MCQ test sui
 |---|---|---|
 | Streaming | Weights are read once as byte extents; the next layer is prefetched to local disk under a disk cap and a RAM cap; no source file is mapped; experts come into memory a group at a time | `source.py` |
 | Calibration order | One causal pass over the original model's activations: every capture's rows, expert stage and next boundary come from the source weights; no K8 or encoded forward feeds back. Each Hessian is accumulated once and encoded once per codebook [1] | `calibrate.py`, `encode.py` |
-| Corpus | The pinned panel, all three components, rendered with the checkpoint's own tokenizer and template; long-context records as 2,048-token windows; held-out never enters calibration | `panel_corpus.py`, `cli.py corpus` |
+| Corpus | The pinned panel, all three components, rendered with the checkpoint's own tokenizer and template; long-context records whole, not in 2,048-token windows, through an adapter that declares it (`whole_documents`); held-out never enters calibration | `panel_corpus.py`, `cli.py corpus` |
 | Low-row recovery | Every routed expert reaches 1,024 effective rows: natural rows, then rank k+1..2k candidates with renormalized gamma, then the identity deficit on the raw XᵀX. Per-expert provenance is recorded [2] | `calibrate.py` `ExpertBank`, `grouped.py` |
 | Numerics | The covariance contract, row order, sum order and math flags are pinned recipe fields inside the numeric identity; TF32 off and refused if the environment overrides it [3]; non-finite values and a K6 training error above 1e-3 stop the run | `calibrate.py` `NumericContract`, `encode.py` |
 | Routed outputs | Summed on the device in ascending expert order (FP32); unsummed per-expert outputs are never stored [4] | `calibrate.py` `_Reducer` |

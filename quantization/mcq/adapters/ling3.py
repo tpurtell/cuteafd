@@ -238,6 +238,7 @@ class Adapter:
     chat = CHAT
     original_core_dtype = ORIGINAL_CORE_DTYPE
     reference_bar = REFERENCE_BAR
+    whole_documents = False             # windowed calibration only (see _template.Adapter.whole_documents)
     numerics = ops.Numerics()
     """The L1b-frozen switches of the calibration forward; part of the numeric identity."""
     candidate_gamma_contract = grouped.CANDIDATE_GAMMA_CONTRACT

@@ -19,11 +19,17 @@ expert_bits = 4
 core_widths = [8, 6]
 panel_revision = "e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99"
 output = "/home/tj/Developer/cuteafd/peerswarm.state/work/scratch/<run>/full/output"
+long_context = "full"   # the default; whole long documents
 
 [numerics]
 covariance = "fp32-products-k128-fp64-sum-fp32-storage-v1"
 host_class = "rtx"   # maxq; "gb10" on kakapo and cassowary
 ```
+
+`long_context = "full"` (the default) renders the panel's long-context records whole, and the run computes attention over
+whole records as the engine does. An adapter that does not declare `whole_documents` is refused in this mode, with a
+message saying what to update; adapters are brought up to it when their family is next quantized.
+`long_context = "windowed"` (2,048-token windows) only reproduces an older quant from its pinned recipe.
 
 `core_widths = []` makes plain packages (routed experts in EXL3, the source's core byte for byte, no MC views).
 
@@ -133,6 +139,10 @@ Once per brief, on a host with network: the revision is on the pinned origin's m
 
 - **Jobs.** `peerswarm job run --name <slug> --peer <peer> --item <N> --host kakapo --locks kakapo --exclusive --max-run <s> -- scripts/build/cuteafd-dev.sh expert -- <command>` on a GB10 host; `--host maxq --sync --locks maxq` with the `dev` role on maxq. Wait with `peerswarm job wait`. A job queued behind another GPU run needs a lock wait longer than the default 7,200 s.
 - **Container.** Mount SparkNest (`HF_HOME=/mnt/sparknest/hf-home`), set `CUTEAFD_DEV_CONTAINER_HOME` to a directory under the run's scratch, and put `third_party/transformers/src` on `PYTHONPATH`. Set `NVIDIA_TF32_OVERRIDE=0` and `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0`; the run refuses the latter set to 1.
+- **GPU memory on maxq.** Cap each GPU process with `torch.cuda.set_per_process_memory_fraction`, for example from a
+  driver that sets it before running `quantization.mcq`. Under WSL the CUDA caching allocator gets no out-of-memory
+  error at the card's limit and grows into shared system memory, where the work slows to a crawl or fails with
+  "device not ready" (#836).
 - **Fork extension.** The pinned fork builds its CUDA extension on first use; give it a build directory with `GPTQMODEL_EXLLAMAV3_BUILD_ROOT`. On maxq set `TORCH_CUDA_ARCH_LIST=12.0`.
 - **`pypcre` and `logbar`.** The fork's extension loader imports them and the dev images do not carry them. Until they do, install the pinned pair once into a directory under the run's scratch and add it to `PYTHONPATH`:
   `python3 -m pip install --no-deps --target <scratch>/pylib 'pypcre==0.6.6' 'logbar==0.4.16'`

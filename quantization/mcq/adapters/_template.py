@@ -70,6 +70,11 @@ class Adapter:
     """How the panel is rendered: the family's thinking mode and template date go here."""
     original_core_dtype = "BF16"          # the manifest's ``original_core_dtype``
     reference_bar = 1e-4                  # NMSE allowed where ``exact(unit)`` is False
+    whole_documents = False
+    """True once the adapter calibrates on whole long documents as the engine computes them: attention over whole
+    records in query blocks with the vendor's own selection (indexer/top-k, sliding windows), memory bounded; a pilot
+    through the first long-attention layer and a preflight probe past the selection cutoff have run. A recipe in
+    ``long_context = "full"`` mode (the default) is refused until it is set."""
     numeric_files = (__file__,)
     """Hashed into the numeric identity: this file and every vendor source file whose arithmetic
     the adapter executes (the imported model implementation), as paths."""
