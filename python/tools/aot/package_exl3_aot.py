@@ -1494,31 +1494,33 @@ def _cuda_include_tree_digest(cuda_include: str, _ec) -> str | None:
 
 
 def _exl3_link_identity(args, _ec) -> dict:
-    cxx_raw = str(args.cxx)
-    cxx_found = shutil.which(cxx_raw) if cxx_raw and not os.path.exists(cxx_raw) else cxx_raw
-    cxx = _ec.resolve_compiler_shim(cxx_found or cxx_raw) or _resolved_link_input(cxx_found or cxx_raw)
-    runtime = _resolved_link_input(getattr(args, 'runtime', ''))
-    runtime_dir = _resolved_link_input(Path(args.runtime).parent) if getattr(args, 'runtime', None) else ''
-    cuda_include = _resolved_link_input(getattr(args, 'cuda_include', ''))
-    cuda_libdir = _resolved_link_input(getattr(args, 'cuda_libdir', ''))
-    cuda_driver = _resolved_link_input(getattr(args, 'cuda_driver', ''))
-    cudart_path, cudart_sha256 = _resolve_library_in_dir(cuda_libdir, 'cudart', _ec)
-    dsl_rt_path, dsl_rt_sha256 = _resolve_library_in_dir(runtime_dir, 'cute_dsl_runtime', _ec)
-    return {
-        'cxx': cxx,
-        'cxx_sha256': _link_file_digest(cxx, _ec),
-        'runtime': runtime,
-        'runtime_sha256': _link_file_digest(runtime, _ec),
-        'cute_dsl_runtime': dsl_rt_path,
-        'cute_dsl_runtime_sha256': dsl_rt_sha256,
-        'cuda_include': cuda_include,
-        'cuda_include_tree_sha256': _cuda_include_tree_digest(cuda_include, _ec),
-        'cuda_libdir': cuda_libdir,
-        'cudart': cudart_path,
-        'cudart_sha256': cudart_sha256,
-        'cuda_driver': cuda_driver,
-        'cuda_driver_sha256': _link_file_digest(cuda_driver, _ec),
-    }
+    with _ec.paused():
+        cxx_raw = str(args.cxx)
+        has_sep = bool(cxx_raw) and (os.sep in cxx_raw or (os.altsep is not None and os.altsep in cxx_raw))
+        cxx_found = cxx_raw if has_sep else shutil.which(cxx_raw)
+        cxx = _ec.resolve_compiler_shim(cxx_found or cxx_raw) or _resolved_link_input(cxx_found or cxx_raw)
+        runtime = _resolved_link_input(getattr(args, 'runtime', ''))
+        runtime_dir = _resolved_link_input(Path(args.runtime).parent) if getattr(args, 'runtime', None) else ''
+        cuda_include = _resolved_link_input(getattr(args, 'cuda_include', ''))
+        cuda_libdir = _resolved_link_input(getattr(args, 'cuda_libdir', ''))
+        cuda_driver = _resolved_link_input(getattr(args, 'cuda_driver', ''))
+        cudart_path, cudart_sha256 = _resolve_library_in_dir(cuda_libdir, 'cudart', _ec)
+        dsl_rt_path, dsl_rt_sha256 = _resolve_library_in_dir(runtime_dir, 'cute_dsl_runtime', _ec)
+        return {
+            'cxx': cxx,
+            'cxx_sha256': _link_file_digest(cxx, _ec),
+            'runtime': runtime,
+            'runtime_sha256': _link_file_digest(runtime, _ec),
+            'cute_dsl_runtime': dsl_rt_path,
+            'cute_dsl_runtime_sha256': dsl_rt_sha256,
+            'cuda_include': cuda_include,
+            'cuda_include_tree_sha256': _cuda_include_tree_digest(cuda_include, _ec),
+            'cuda_libdir': cuda_libdir,
+            'cudart': cudart_path,
+            'cudart_sha256': cudart_sha256,
+            'cuda_driver': cuda_driver,
+            'cuda_driver_sha256': _link_file_digest(cuda_driver, _ec),
+        }
 
 
 def _exl3_variant_cache_identity(args, target_compute, width, experts, capacity, topk, dtype, run_options, _ec,

@@ -1638,4 +1638,251 @@ def test_standalone_program_cache_skips_pep562_module_getattr(tmp_path, monkeypa
     pc.close()
 
 
+def test_exl3_compiler_cache_shim_cacheable_and_sound_across_parent_and_spawn_workers(tmp_path):
+    """#862: package_exl3_aot._exl3_link_identity + spawn workers with compiler-cache/bin shims.
 
+    Proves:
+    1. A kache compiler shim outside build_dir (wip/compiler-cache/bin/<hash>/c++ vs wip/native)
+       is cacheable (populates + hits) and shares entries with plain --cxx and other shim dirs.
+    2. A shim placed inside build_dir does not leak stat|build: checks into the cache key.
+    3. Pin-bump runs that hit 100% in ProgramCache (0 workers spawned) remain invocation-cacheable
+       and preserve compiler-binary checks inherited from ProgramCache.
+    4. In-place mutation of the wrapped compiler, repointing the shim, or tampering with the shim
+       (extra flags / preamble) invalidates cleanly or fails closed (never serves a stale hit).
+    """
+    import shlex
+
+    source = tmp_path / "source"
+    _copy_cache_plumbing(source)
+    (source / "third_party/sparkinfer/b12x/_lib").mkdir(parents=True)
+    (source / "third_party/sparkinfer/b12x/__init__.py").write_text("")
+    (source / "third_party/sparkinfer/b12x/_lib/__init__.py").write_text("")
+    (source / "third_party/sparkinfer.lock.json").write_text(
+        json.dumps({"revision": "1" * 40, "source_tree_sha256": "a" * 64})
+    )
+    (source / "python/tools/aot").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "python/tools/aot/package_exl3_aot.py", source / "python/tools/aot/package_exl3_aot.py")
+
+    def write_exec(path: Path, text: str) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(0o755)
+        return path
+
+    launcher = write_exec(source / "scripts/build/compiler-cache.sh", "#!/bin/sh\nexec \"$@\"\n")
+    fake_cxx_body = (
+        "#!/bin/sh\n"
+        "tag={tag}\n"
+        "out=\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n"
+        "  shift\n"
+        "done\n"
+        "printf 'linked:%s' \"$tag\" > \"$out\"\n"
+    )
+    cxx_v1 = write_exec(source / "tools/cxx_v1/g++", fake_cxx_body.format(tag="v1"))
+    cxx_v2 = write_exec(source / "tools/cxx_v2/g++", fake_cxx_body.format(tag="v2"))
+
+    def make_shim(shim_dir: Path, compiler: Path) -> Path:
+        return write_exec(
+            shim_dir / "c++",
+            f"#!/bin/sh\nexec {shlex.quote(str(launcher))} {shlex.quote(str(compiler))} \"$@\"\n",
+        )
+
+    # Fake toolchain files in /usr-like dir inside source so _exl3_link_identity exercises real hashing
+    # while staying within recorded roots.
+    rt_dir = source / "tools/fake_cuda"
+    rt_dir.mkdir(parents=True, exist_ok=True)
+    fake_rt = rt_dir / "libcute_dsl_runtime.so"
+    fake_rt.write_bytes(b"rt-v1")
+    fake_drv = rt_dir / "libcuda.so"
+    fake_drv.write_bytes(b"drv-v1")
+    fake_inc = rt_dir / "include"
+    fake_inc.mkdir()
+    (fake_inc / "cuda_runtime.h").write_text("#define CUDART 1\n")
+
+    exporter = source / "python/tools/aot/export_exl3_shim_probe.py"
+    exporter.write_text('''
+import argparse, contextlib, json, multiprocessing, os, subprocess, sys
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+os.chdir(ROOT)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import package_exl3_aot as exl3
+
+
+def _compile_and_link(cxx: str, raw: Path) -> None:
+    (raw / "bridge.cc").write_text("int x = 1;\\n")
+    subprocess.run([cxx, "-shared", "-fPIC", str(raw / "bridge.cc"), "-o", str(raw / "libcuteafd_exl3.so")], check=True)
+
+
+def _worker_compile(payload):
+    args, raw_str = payload
+    raw = Path(raw_str)
+    raw.mkdir(parents=True, exist_ok=True)
+    ec = sys.modules.get("_export_cache")
+    wcache = ec.standalone_program_cache(args.build_dir) if ec else None
+    try:
+        with (wcache.scope(recipe=_compile_and_link) if wcache is not None else contextlib.nullcontext()) as scope:
+            _compile_and_link(args.cxx, raw)
+        if wcache is not None:
+            cache_id = exl3._exl3_variant_cache_identity(args, (12, 0), 256, 64, 1, 8, "bf16", {}, ec)
+            wcache.store_program(cache_id, scope, ["libcuteafd_exl3.so"], {"ok": True}, output_dir=raw)
+            worker_uncacheable = wcache.uncacheable
+        else:
+            worker_uncacheable = 0
+    finally:
+        if wcache is not None:
+            wcache.close()
+    return (raw / "libcuteafd_exl3.so").read_text(), worker_uncacheable
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--build-dir", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--cxx", required=True)
+    p.add_argument("--runtime", type=Path, required=True)
+    p.add_argument("--cuda-include", type=Path, required=True)
+    p.add_argument("--cuda-libdir", type=Path, required=True)
+    p.add_argument("--cuda-driver", type=Path, required=True)
+    p.add_argument("--bits", type=int, nargs="+", default=[4, 5])
+    args = p.parse_args()
+    args.build_dir.mkdir(parents=True, exist_ok=True)
+    args.output.mkdir(parents=True, exist_ok=True)
+
+    lock = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text())
+    ec = sys.modules.get("_export_cache")
+    pc = ec.standalone_program_cache(args.build_dir) if ec else None
+    link_id = exl3._exl3_link_identity(args, ec) if pc is not None else None
+    raw = args.build_dir / "variant"
+    raw.mkdir(parents=True, exist_ok=True)
+    try:
+        cache_id = (
+            exl3._exl3_variant_cache_identity(args, (12, 0), 256, 64, 1, 8, "bf16", {}, ec, link_identity=link_id)
+            if pc is not None else None
+        )
+        reused = pc.lookup(cache_id, output_dir=raw) if pc is not None else None
+        spawned = False
+        worker_uncacheable = 0
+        if reused is None:
+            spawned = True
+            ctx = multiprocessing.get_context("spawn")
+            with ProcessPoolExecutor(max_workers=1, mp_context=ctx) as pool:
+                payload, worker_uncacheable = pool.submit(_worker_compile, (args, str(raw))).result()
+            if pc is not None:
+                pc.misses += 1
+        else:
+            payload = (raw / "libcuteafd_exl3.so").read_text()
+    finally:
+        if pc is not None:
+            pc.report()
+            pc.close()
+
+    (args.output / "libcuteafd_exl3.so").write_text(payload)
+    (args.output / "manifest.json").write_text(json.dumps({
+        "rev": lock["revision"], "spawned": spawned, "payload": payload, "worker_uncacheable": worker_uncacheable,
+    }))
+
+
+if __name__ == "__main__":
+    main()
+''')
+
+    wip = tmp_path / "wip"
+    build = wip / "native"
+    build.mkdir(parents=True)
+    store = tmp_path / "store"
+    stats = tmp_path / "stats.jsonl"
+
+    def run_exl3(cxx_arg: str, shim_dir: Path | None):
+        out = build / "pkg"
+        work_build = build / "exl3_exports"
+        for d in (out, work_build):
+            if d.exists():
+                shutil.rmtree(d)
+        env = {"CUTEAFD_KACHE_SHIM_DIR": str(shim_dir)} if shim_dir is not None else {}
+        res, (ev, detail), prog = _run_cached(
+            source, build, store, stats,
+            "python/tools/aot/export_exl3_shim_probe.py",
+            "--build-dir", str(work_build),
+            "--output", str(out),
+            "--cxx", cxx_arg,
+            "--runtime", str(fake_rt),
+            "--cuda-include", str(fake_inc),
+            "--cuda-libdir", str(rt_dir),
+            "--cuda-driver", str(fake_drv),
+            env=env,
+        )
+        return ev, detail, prog, json.loads((out / "manifest.json").read_text())
+
+    # 1. Cold run with sibling compiler-cache/bin/<hash>/c++ (production WIP layout) -> cacheable!
+    shim_coord_dir = wip / "compiler-cache/bin/c593622f25622ecc"
+    shim_coord = make_shim(shim_coord_dir, cxx_v1)
+    ev, det, prog, manifest = run_exl3(str(shim_coord), shim_coord_dir)
+    assert ev == "miss", det
+    assert _parse_kv(prog)["misses"] == "1" and _parse_kv(prog)["uncacheable"] == "0"
+    assert manifest == {"rev": "1" * 40, "spawned": True, "payload": "linked:v1", "worker_uncacheable": 0}
+
+    # 2. Repeat with same shim -> invocation HIT!
+    ev, det, prog, manifest = run_exl3(str(shim_coord), shim_coord_dir)
+    assert ev == "hit", det
+    assert prog == ""
+    assert manifest["payload"] == "linked:v1"
+
+    # 3. Different shim dir, shim inside build_dir, and plain --cxx ALL share the invocation entry!
+    shim_expert_dir = wip / "compiler-cache/bin/ec23928a1d9017d3"
+    shim_expert = make_shim(shim_expert_dir, cxx_v1)
+    ev, det, _, _ = run_exl3(str(shim_expert), shim_expert_dir)
+    assert ev == "hit", det
+
+    shim_in_build_dir = build / "compiler-cache/bin/aaaa111122223333"
+    shim_in_build = make_shim(shim_in_build_dir, cxx_v1)
+    ev, det, _, _ = run_exl3(str(shim_in_build), shim_in_build_dir)
+    assert ev == "hit", det
+
+    ev, det, _, _ = run_exl3(str(cxx_v1), None)
+    assert ev == "hit", det
+
+    # 4. Pin bump: invocation misses, parent hits 100% in ProgramCache (0 workers) with kache shim,
+    #    and STILL produces a cacheable invocation entry (no read:/.../compiler-cache/bin/.../c++)!
+    (source / "third_party/sparkinfer.lock.json").write_text(
+        json.dumps({"revision": "2" * 40, "source_tree_sha256": "b" * 64})
+    )
+    ev, det, prog, manifest = run_exl3(str(shim_in_build), shim_in_build_dir)
+    assert ev == "miss", det
+    assert _parse_kv(prog)["hits"] == "1" and _parse_kv(prog)["misses"] == "0"
+    assert manifest == {"rev": "2" * 40, "spawned": False, "payload": "linked:v1", "worker_uncacheable": 0}
+
+    # Even after removing the in-build shim, plain --cxx hits the entry recorded under shim_in_build!
+    shutil.rmtree(build / "compiler-cache")
+    ev, det, _, manifest = run_exl3(str(cxx_v1), None)
+    assert ev == "hit" and manifest["rev"] == "2" * 40, det
+
+    # 5. Soundness: in-place compiler mutation invalidates BOTH invocation (even after 0-worker hit!) and ProgramCache!
+    write_exec(cxx_v1, fake_cxx_body.format(tag="v1-mut"))
+    ev, det, prog, manifest = run_exl3(str(shim_coord), shim_coord_dir)
+    assert ev == "miss" and "file|src:tools/cxx_v1/g++" in det, det
+    assert _parse_kv(prog)["hits"] == "0" and _parse_kv(prog)["misses"] == "1"
+    assert manifest == {"rev": "2" * 40, "spawned": True, "payload": "linked:v1-mut", "worker_uncacheable": 0}
+
+    # 6. Soundness: repointing shim to a different compiler invalidates both layers!
+    shim_v2_dir = wip / "compiler-cache/bin/5555666677778888"
+    shim_v2 = make_shim(shim_v2_dir, cxx_v2)
+    ev, det, prog, manifest = run_exl3(str(shim_v2), shim_v2_dir)
+    assert ev == "miss", det
+    assert _parse_kv(prog)["hits"] == "0" and _parse_kv(prog)["misses"] == "1"
+    assert manifest == {"rev": "2" * 40, "spawned": True, "payload": "linked:v2", "worker_uncacheable": 0}
+
+    # 7. Soundness: tampered shim (extra flag or preamble) never hits clean v2 entry and fails closed at both layers!
+    for tampered in (
+        f"#!/bin/sh\nexec {shlex.quote(str(launcher))} {shlex.quote(str(cxx_v2))} -O0 \"$@\"\n",
+        f"#!/bin/sh\nexport POISON=1\nexec {shlex.quote(str(launcher))} {shlex.quote(str(cxx_v2))} \"$@\"\n",
+    ):
+        write_exec(shim_v2, tampered)
+        ev, det, prog, manifest = run_exl3(str(shim_v2), shim_v2_dir)
+        assert ev == "uncacheable", det
+        assert _parse_kv(prog)["hits"] == "0", prog
+        assert manifest["spawned"] is True and manifest["worker_uncacheable"] == 1, manifest

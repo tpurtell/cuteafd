@@ -21,6 +21,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,20 +34,28 @@ import _export_cache as cache  # noqa: E402
 BOOTSTRAP = ROOT / "python/tools/lib/export_cache_site"
 
 
+def _normalize_cxx(value: str) -> str:
+    has_sep = bool(value) and (os.sep in value or (os.altsep is not None and os.altsep in value))
+    found = value if has_sep else shutil.which(value)
+    candidate = found or value
+    target = cache.resolve_compiler_shim(candidate)
+    if target is not None:
+        return target
+    return os.path.realpath(candidate) if candidate and os.path.exists(candidate) else value
+
+
 def normalized(argument: str, roots: cache.Roots, *, previous: str = "") -> str:
     # A kache compiler shim lives in a per-build directory outside roots.build;
-    # resolve it (and plain --cxx symlinks) to the real compiler executable so
-    # release, WIP and plain builds share one invocation key.
+    # resolve it (and plain --cxx symlinks/names) to the real compiler executable
+    # so release, WIP and plain builds share one invocation key.
     if argument.startswith("--cxx="):
-        value = argument[len("--cxx="):]
-        target = cache.resolve_compiler_shim(value) or (os.path.realpath(value) if os.path.exists(value) else value)
-        argument = "--cxx=" + target
+        argument = "--cxx=" + _normalize_cxx(argument[len("--cxx="):])
+    elif previous == "--cxx":
+        argument = _normalize_cxx(argument)
     else:
         target = cache.resolve_compiler_shim(argument)
         if target is not None:
             argument = target
-        elif previous == "--cxx" and os.path.exists(argument):
-            argument = os.path.realpath(argument)
     for path, label in ((roots.build, "<build>"), (roots.sparkinfer, "<sparkinfer>"), (roots.source, "<source>")):
         if path is not None:
             argument = argument.replace(str(path), label)

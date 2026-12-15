@@ -28,6 +28,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import sys
@@ -146,25 +147,38 @@ def static_environment(environ=os.environ) -> dict:
 
 def resolve_compiler_shim(path: str) -> str | None:
     """If path is a kache compiler shim (compiler-cache.sh), return its wrapped compiler path."""
-    shim_dir = os.environ.get("CUTEAFD_KACHE_SHIM_DIR")
-    if not shim_dir or not path:
+    if not path:
         return None
-    try:
-        resolved = os.path.realpath(path)
-        shim_root = os.path.realpath(shim_dir)
-    except (TypeError, ValueError, OSError):
-        return None
-    if os.path.dirname(resolved) != shim_root or os.path.basename(resolved) not in ("cc", "c++"):
-        return None
-    try:
-        import shlex
-        for line in Path(resolved).read_text().splitlines():
-            if line.startswith("exec "):
-                parts = shlex.split(line)
-                if len(parts) >= 3 and parts[1].endswith("compiler-cache.sh"):
-                    return os.path.realpath(parts[2])
-    except (OSError, ValueError):
-        return None
+    with paused():
+        shim_dir = os.environ.get("CUTEAFD_KACHE_SHIM_DIR")
+        if not shim_dir:
+            return None
+        try:
+            resolved = os.path.realpath(path)
+            shim_root = os.path.realpath(shim_dir)
+        except (TypeError, ValueError, OSError):
+            return None
+        if os.path.dirname(resolved) != shim_root or os.path.basename(resolved) not in ("cc", "c++"):
+            return None
+        try:
+            lines = Path(resolved).read_text().splitlines()
+            if len(lines) == 2 and lines[0] == "#!/bin/sh" and lines[1].startswith("exec ") and lines[1].endswith(' "$@"'):
+                parts = shlex.split(lines[1])
+                if (
+                    len(parts) == 4
+                    and parts[0] == "exec"
+                    and os.path.isabs(parts[1])
+                    and os.path.basename(parts[1]) == "compiler-cache.sh"
+                    and os.path.isfile(parts[1])
+                    and os.path.isabs(parts[2])
+                    and os.path.isfile(parts[2])
+                    and parts[3] == "$@"
+                ):
+                    target = os.path.realpath(parts[2])
+                    if os.path.dirname(target) != shim_root:
+                        return target
+        except (OSError, ValueError):
+            return None
     return None
 
 
@@ -817,7 +831,26 @@ class Recorder:
         if program not in COMPILERS:
             self.unknown.add("spawn:" + program)
             return
+        self._note_compiler_executable(executable, argv, environment)
         self._scan_compiler(program, argv[1:])
+
+    def _note_compiler_executable(self, executable, argv, environment=None) -> None:
+        raw = os.fsdecode(executable) if executable else (argv[0] if argv else "")
+        if not raw:
+            return
+        if os.sep in raw or (os.altsep and os.altsep in raw):
+            resolved = raw
+        else:
+            if environment is not None:
+                raw_path = environment.get("PATH", environment.get(b"PATH"))
+                search_path = os.fsdecode(raw_path) if raw_path is not None else os.defpath
+            else:
+                search_path = None
+            resolved = shutil.which(raw, path=search_path)
+        if not resolved or not os.path.exists(resolved):
+            return
+        target = resolve_compiler_shim(resolved)
+        self.note_read(target or resolved)
 
     def _scan_compiler(self, program, argv) -> None:
         index = 0

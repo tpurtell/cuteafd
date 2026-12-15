@@ -260,3 +260,218 @@ def test_program_cache_lookup_validates_metadata_before_restoring_blobs(monkeypa
             if tool is not None:
                 sys.monitoring.set_events(tool, 0)
                 sys.monitoring.free_tool_id(tool)
+
+
+def _write_exec(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o755)
+    return path
+
+
+def _make_kache_shim(shim_dir: Path, name: str, launcher: Path, compiler: Path) -> Path:
+    import shlex
+    text = f"#!/bin/sh\nexec {shlex.quote(str(launcher))} {shlex.quote(str(compiler))} \"$@\"\n"
+    return _write_exec(shim_dir / name, text)
+
+
+def test_resolve_compiler_shim_strict_contract_and_paused_read(tmp_path, monkeypatch):
+    lib_dir = str(ROOT / "python/tools/lib")
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    import _export_cache as cache
+
+    launcher = _write_exec(tmp_path / "repo/scripts/build/compiler-cache.sh", "#!/bin/sh\nexec \"$@\"\n")
+    real_cxx = _write_exec(tmp_path / "toolchain/g++-real", "#!/bin/sh\nexit 0\n")
+    real_cc = _write_exec(tmp_path / "toolchain/gcc-real", "#!/bin/sh\nexit 0\n")
+    shim_dir = tmp_path / "wip/compiler-cache/bin/c593622f25622ecc"
+    shim_cxx = _make_kache_shim(shim_dir, "c++", launcher, real_cxx)
+    shim_cc = _make_kache_shim(shim_dir, "cc", launcher, real_cc)
+    monkeypatch.setenv("CUTEAFD_KACHE_SHIM_DIR", str(shim_dir))
+
+    # Active recorder with audit hook must stay completely clean when resolving a valid shim.
+    build = tmp_path / "wip/native"
+    build.mkdir(parents=True)
+    recorder = cache.Recorder(cache.Roots(tmp_path / "repo", build))
+    recorder.active = True
+    monkeypatch.setattr(cache, "ACTIVE", recorder)
+    seen_reads: list[str] = []
+    orig_note_read = recorder.note_read
+
+    def spy_note_read(path):
+        seen_reads.append(str(path))
+        return orig_note_read(path)
+
+    monkeypatch.setattr(recorder, "note_read", spy_note_read)
+    assert cache.resolve_compiler_shim(str(shim_cxx)) == str(real_cxx.resolve())
+    assert cache.resolve_compiler_shim(str(shim_cc)) == str(real_cc.resolve())
+    assert not seen_reads and not recorder.unknown and not recorder.checks and not recorder.temp_read
+
+    # Reject tampered/non-passthrough shims fail-closed.
+    bad_cases = [
+        ("injected_flag", f"#!/bin/sh\nexec '{launcher}' '{real_cxx}' -O0 \"$@\"\n"),
+        ("preamble_env", f"#!/bin/sh\nexport CXXFLAGS=-O0\nexec '{launcher}' '{real_cxx}' \"$@\"\n"),
+        ("wrong_launcher", f"#!/bin/sh\nexec '{real_cc}' '{real_cxx}' \"$@\"\n"),
+        ("missing_launcher", f"#!/bin/sh\nexec '{tmp_path / 'missing/compiler-cache.sh'}' '{real_cxx}' \"$@\"\n"),
+        ("missing_target", f"#!/bin/sh\nexec '{launcher}' '{tmp_path / 'missing/g++'}' \"$@\"\n"),
+        ("relative_target", f"#!/bin/sh\nexec '{launcher}' g++ \"$@\"\n"),
+        ("missing_args", f"#!/bin/sh\nexec '{launcher}' '{real_cxx}'\n"),
+        ("self_loop", f"#!/bin/sh\nexec '{launcher}' '{shim_cxx}' \"$@\"\n"),
+    ]
+    for label, content in bad_cases:
+        _write_exec(shim_cxx, content)
+        assert cache.resolve_compiler_shim(str(shim_cxx)) is None, label
+
+    # Non-cc/c++ basename and mismatched/unset CUTEAFD_KACHE_SHIM_DIR must also return None.
+    _make_kache_shim(shim_dir, "c++", launcher, real_cxx)
+    other_name = _make_kache_shim(shim_dir, "g++", launcher, real_cxx)
+    assert cache.resolve_compiler_shim(str(other_name)) is None
+    monkeypatch.setenv("CUTEAFD_KACHE_SHIM_DIR", str(tmp_path / "other-shim-dir"))
+    assert cache.resolve_compiler_shim(str(shim_cxx)) is None
+    monkeypatch.delenv("CUTEAFD_KACHE_SHIM_DIR")
+    assert cache.resolve_compiler_shim(str(shim_cxx)) is None
+
+
+def test_compiler_shim_invocation_cache_hit_sharing_and_invalidation(tmp_path):
+    """Compiler shims outside build_dir are cacheable, share keys with plain --cxx, and fail closed on tampering."""
+    source = tmp_path / "source"
+    for name in (
+        "scripts/build/export-cache.py",
+        "python/tools/lib/_export_cache.py",
+        "python/tools/lib/export_cache_site/sitecustomize.py",
+    ):
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / name, source / name)
+    launcher = _write_exec(source / "scripts/build/compiler-cache.sh", "#!/bin/sh\nexec \"$@\"\n")
+
+    fake_cxx_body = (
+        "#!/bin/sh\n"
+        "tag={tag}\n"
+        "out=\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n"
+        "  shift\n"
+        "done\n"
+        "printf '%s' \"$tag\" > \"$out\"\n"
+    )
+    cxx_v1 = _write_exec(source / "tools/fake_cxx_v1/g++", fake_cxx_body.format(tag="v1"))
+    cxx_v2 = _write_exec(source / "tools/fake_cxx_v2/g++", fake_cxx_body.format(tag="v2"))
+    foreign_cxx = _write_exec(tmp_path / "foreign_bin/g++", fake_cxx_body.format(tag="foreign"))
+
+    exporter = source / "python/tools/aot/export_link.py"
+    exporter.parent.mkdir(parents=True, exist_ok=True)
+    exporter.write_text(
+        "import argparse, subprocess\n"
+        "from pathlib import Path\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--output-dir', type=Path, required=True)\n"
+        "p.add_argument('--cxx', required=True)\n"
+        "a = p.parse_args()\n"
+        "a.output_dir.mkdir(parents=True, exist_ok=True)\n"
+        "src = a.output_dir / 'bridge.cc'\n"
+        "src.write_text('extern \"C\" int ok() { return 1; }\\n')\n"
+        "subprocess.run([a.cxx, '-shared', '-fPIC', str(src), '-o', str(a.output_dir / 'libout.so')], check=True)\n"
+    )
+
+    wip = tmp_path / "wip"
+    build = wip / "native"
+    build.mkdir(parents=True)
+    store = tmp_path / "store"
+    stats = tmp_path / "stats.jsonl"
+
+    def run_link(cxx_arg: str, shim_dir: Path | None = None, *, extra_path: str | None = None):
+        env = {
+            key: value
+            for key, value in minimal_env().items()
+            if not key.startswith(("CUTEAFD_", "B12X_", "TRITON_", "CUTE_"))
+        }
+        if extra_path:
+            env["PATH"] = extra_path + os.pathsep + env.get("PATH", "")
+        env.update({
+            "CUTEAFD_EXPORT_CACHE": str(store),
+            "CUTEAFD_EXPORT_IMAGE_ID": "sha256:" + "0" * 64,
+            "CUTEAFD_EXPORT_CACHE_STATS": str(stats),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        })
+        if shim_dir is not None:
+            env["CUTEAFD_KACHE_SHIM_DIR"] = str(shim_dir)
+        out = build / "out"
+        if out.exists():
+            shutil.rmtree(out)
+        res = subprocess.run(
+            [
+                sys.executable, str(source / "scripts/build/export-cache.py"),
+                "run", "--build-dir", str(build), "--",
+                sys.executable, str(exporter), "--output-dir", str(out), "--cxx", cxx_arg,
+            ],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        events = re.findall(r"^export cache ([a-z-]+): (.*)$", res.stdout, re.M)
+        return events[-1], (out / "libout.so").read_bytes()
+
+    shim_a_dir = wip / "compiler-cache/bin/c593622f25622ecc"
+    shim_a = _make_kache_shim(shim_a_dir, "c++", launcher, cxx_v1)
+    shim_b_dir = wip / "compiler-cache/bin/ec23928a1d9017d3"
+    shim_b = _make_kache_shim(shim_b_dir, "c++", launcher, cxx_v1)
+
+    # 1. Cold populate via kache shim A -> cacheable miss, then hit on repeat.
+    (ev, detail), data = run_link(str(shim_a), shim_a_dir)
+    assert ev == "miss", detail
+    assert data == b"v1"
+    (ev, detail), data = run_link(str(shim_a), shim_a_dir)
+    assert ev == "hit", detail
+    assert data == b"v1"
+
+    # 2. Different shim dir wrapping same compiler AND plain --cxx share the cached entry.
+    (ev, detail), data = run_link(str(shim_b), shim_b_dir)
+    assert ev == "hit" and data == b"v1", detail
+    (ev, detail), data = run_link(str(cxx_v1), None)
+    assert ev == "hit" and data == b"v1", detail
+
+    # 3. In-place mutation of wrapped compiler invalidates cleanly.
+    _write_exec(cxx_v1, fake_cxx_body.format(tag="v1-mut"))
+    (ev, detail), data = run_link(str(shim_a), shim_a_dir)
+    assert ev == "miss" and "file|src:tools/fake_cxx_v1/g++" in detail, detail
+    assert data == b"v1-mut"
+    (ev, detail), data = run_link(str(shim_a), shim_a_dir)
+    assert ev == "hit" and data == b"v1-mut", detail
+
+    # 4. Repointing shim to a different compiler invalidates cleanly.
+    shim_c_dir = wip / "compiler-cache/bin/1111222233334444"
+    shim_c = _make_kache_shim(shim_c_dir, "c++", launcher, cxx_v2)
+    (ev, detail), data = run_link(str(shim_c), shim_c_dir)
+    assert ev == "miss" and data == b"v2", detail
+    (ev, detail), data = run_link(str(shim_c), shim_c_dir)
+    assert ev == "hit" and data == b"v2", detail
+
+    # 5. Tampered shim (injected flag / preamble) must miss and fail closed (uncacheable).
+    _write_exec(shim_c, f"#!/bin/sh\nexec '{launcher}' '{cxx_v2}' -DPOISON=1 \"$@\"\n")
+    (ev, detail), _ = run_link(str(shim_c), shim_c_dir)
+    assert ev == "uncacheable", detail
+    _write_exec(shim_c, f"#!/bin/sh\nexport POISON=1\nexec '{launcher}' '{cxx_v2}' \"$@\"\n")
+    (ev, detail), _ = run_link(str(shim_c), shim_c_dir)
+    assert ev == "uncacheable", detail
+
+    # 6. Valid shim invoked without CUTEAFD_KACHE_SHIM_DIR or wrapping a foreign compiler fails closed.
+    _make_kache_shim(shim_c_dir, "c++", launcher, cxx_v2)
+    (ev, detail), _ = run_link(str(shim_c), None)
+    assert ev == "uncacheable", detail
+    shim_foreign_dir = wip / "compiler-cache/bin/ffffffff00000000"
+    shim_foreign = _make_kache_shim(shim_foreign_dir, "c++", launcher, foreign_cxx)
+    (ev, detail), data = run_link(str(shim_foreign), shim_foreign_dir)
+    assert ev == "uncacheable" and data == b"foreign", detail
+
+    # 7. Real system c++ (under /usr toolchain) through kache shim shares entry with plain /usr/bin/c++ and bare 'c++'.
+    real_sys_cxx = shutil.which("c++")
+    if real_sys_cxx and os.path.realpath(real_sys_cxx).startswith("/usr/"):
+        sys_shim_dir = wip / "compiler-cache/bin/9999888877776666"
+        sys_shim = _make_kache_shim(sys_shim_dir, "c++", launcher, Path(real_sys_cxx).resolve())
+        (ev, detail), _ = run_link(str(sys_shim), sys_shim_dir)
+        assert ev == "miss", detail
+        (ev, detail), _ = run_link(str(sys_shim), sys_shim_dir)
+        assert ev == "hit", detail
+        (ev, detail), _ = run_link(real_sys_cxx, None)
+        assert ev == "hit", detail
+        (ev, detail), _ = run_link("c++", None)
+        assert ev == "hit", detail
