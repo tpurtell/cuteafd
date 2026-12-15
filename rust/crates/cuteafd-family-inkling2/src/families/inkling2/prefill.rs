@@ -403,20 +403,36 @@ impl PrefillHooks for Stateful<'_, '_> {
         let combined = if kind == ExpertV2SourceKind::Prefill {
             packed.as_ref().map_or_else(|| spark_waves::single_reply_eligible(rows, kind), |origins| origins.combined_reply_eligible())
         } else { spark_waves::single_reply_eligible(rows, kind) };
+        let plane = (kind == ExpertV2SourceKind::Prefill)
+            .then(|| owner.request_plane(dtype == cuteafd_transport::ExpertV2Dtype::Bf16))
+            .flatten();
         owner.stream.device.run(|| {
-            // SAFETY: admitted unit owns routes/wire and the issuing stream;
-            // shared SM staging finishes before the same unit reuses them.
-            unsafe { self.waves.send(rows, rows*self.cfg.hidden*2, staging,
-                [owner.buffer("route_ids")?, owner.buffer("route_weights")?, input],
-                owner.stream.raw, combined, Box::new(move |routes, wire| {
-                    let mut request = request(identity, version, layer, source, start, rows, dtype, routes, wire)?;
-                    if let Some(packed) = packed { packed.apply(&mut request)?; }
-                    ensure!(origins.len() == request.rows.len(), "Inkling Spark origin count differs");
-                    for (row, &(source, position)) in request.rows.iter_mut().zip(&origins) {
-                        row.source_request_id = source; row.token_position = position; row.source_kind = kind;
-                    }
-                    Ok(request)
-                })) }
+            let build = Box::new(move |routes, wire| {
+                let mut request = request(identity, version, layer, source, start, rows, dtype, routes, wire)?;
+                if let Some(packed) = packed { packed.apply(&mut request)?; }
+                ensure!(origins.len() == request.rows.len(), "Inkling Spark origin count differs");
+                for (row, &(source, position)) in request.rows.iter_mut().zip(&origins) {
+                    row.source_request_id = source; row.token_position = position; row.source_kind = kind;
+                }
+                Ok(request)
+            });
+            if let Some(plane) = plane {
+                ensure!(plane.slice().ptr == input.ptr,
+                    "Inkling request plane differs from its unit's input buffer");
+                // SAFETY: `plane` targets this prefill unit's dedicated `expert_wire` or
+                // `projection_input` slice; no other unit touches it before `land_experts`,
+                // `Execution` declares `link` before `requests`, and `terminate()` quiesces QPs
+                // before waits release or any unit buffer can be freed.
+                unsafe { self.waves.send_from(rows, rows*self.cfg.hidden*2, staging,
+                    [owner.buffer("route_ids")?, owner.buffer("route_weights")?], plane,
+                    owner.stream.raw, combined, build) }
+            } else {
+                // SAFETY: admitted unit owns routes/wire and the issuing stream;
+                // shared SM staging finishes before the same unit reuses them.
+                unsafe { self.waves.send(rows, rows*self.cfg.hidden*2, staging,
+                    [owner.buffer("route_ids")?, owner.buffer("route_weights")?, input],
+                    owner.stream.raw, combined, build) }
+            }
         })
     }
     fn land_experts(&mut self, layer: usize, unit: &Unit, ticket: Self::Ticket) -> Result<()> {

@@ -113,6 +113,8 @@ pub struct UnitOwner<'a> {
     pub stream: Rc<Stream<'a>>,
     pub layout: UnitLayout,
     buffers: BTreeMap<String, Allocation<'a>>,
+    wire_request_plane: Option<crate::shared::spark_waves::RequestPlane>,
+    bf16_request_plane: Option<crate::shared::spark_waves::RequestPlane>,
     replay: std::cell::Cell<Option<(Buffer, usize)>>,
     decode_attention:bool,
     bms_unit: Option<(cuteafd_loader_inkling2::families::inkling2::bms_admission::UnitCandidate,usize)>,
@@ -262,20 +264,75 @@ impl<'a> UnitOwner<'a> {
     /// Caller admits each named physical request and its allocation tail first.
     pub fn new(stream: Rc<Stream<'a>>, layout: UnitLayout) -> Result<Self> {
         ensure!(layout.kv_format.bms_layout().is_none(),"inkling2 BMS requires private candidate unit constructor");
-        Self::allocate(stream,layout)
+        Self::allocate(stream,layout,false)
     }
-    fn allocate(stream:Rc<Stream<'a>>,layout:UnitLayout)->Result<Self> {
-        let buffers = layout.buffers.iter().map(|(name, bytes)| Ok((name.clone(),
-            Allocation::new(stream.device, *bytes, Tag::workspace("inkling2/unit"))?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        let owner = Self { stream, layout, buffers, replay: std::cell::Cell::new(None), decode_attention:false,bms_unit:None,bms_launch:std::cell::RefCell::new(None),bms_ready:std::cell::Cell::new(false) };
+    pub fn new_decode(stream: Rc<Stream<'a>>, layout: UnitLayout) -> Result<Self> {
+        ensure!(layout.kv_format.bms_layout().is_none(),"inkling2 BMS requires private candidate unit constructor");
+        Self::allocate(stream,layout,true)
+    }
+    fn allocate(stream:Rc<Stream<'a>>,layout:UnitLayout,decode:bool)->Result<Self> {
+        let mut buffers = BTreeMap::new();
+        // Pair `expert_wire` ahead of `expert_output` in one backing on prefill units
+        // (`!decode`) whose wire plane meets the 1 MiB in-place threshold so odd-KiB wire
+        // tails (e.g. unit=2752 -> 3072 mod 4096) are strictly contained inside one
+        // physical allocation for host-page RDMA registration (`#857`). Both planes exceed
+        // SM120's 1 MiB independent-block threshold whenever `wire >= IN_PLACE_MIN_BYTES`,
+        // so `round_2MiB(wire + output) <= round_2MiB(wire) + round_2MiB(output)` (never
+        // exceeding planned backing), while decode and sub-1-MiB diagnostic units stay unpaired.
+        let pair_wire = !decode
+            && layout.buffers.get("expert_wire").is_some_and(|&bytes| {
+                bytes >= crate::shared::spark_waves::IN_PLACE_MIN_BYTES && bytes % 256 == 0
+            })
+            && layout.buffers.contains_key("expert_output");
+        if pair_wire {
+            let wire_bytes = layout.buffers["expert_wire"];
+            let output_bytes = layout.buffers["expert_output"];
+            let total = wire_bytes.checked_add(output_bytes)
+                .context("Inkling unit wire/output pair overflow")?;
+            let pair = Rc::new(Allocation::new(stream.device, total, Tag::workspace("inkling2/unit"))?);
+            buffers.insert("expert_wire".into(), Allocation::view(&pair, 0, wire_bytes)?);
+            buffers.insert("expert_output".into(), Allocation::view(&pair, wire_bytes, output_bytes)?);
+        }
+        for (name, &bytes) in &layout.buffers {
+            if pair_wire && matches!(name.as_str(), "expert_wire" | "expert_output") { continue; }
+            buffers.insert(name.clone(), Allocation::new(stream.device, bytes, Tag::workspace("inkling2/unit"))?);
+        }
+        let make_plane = |name: &str| {
+            if decode { return None; }
+            let owner = buffers.get(name)?;
+            if owner.buffer.bytes < crate::shared::spark_waves::IN_PLACE_MIN_BYTES {
+                return None;
+            }
+            // SAFETY: `Execution` declares `link` ahead of `requests`, enables terminal QP
+            // ownership on `link`, and `Execution::terminate` quiesces QPs, drains streams and
+            // copies, and releases `link` under `fatal_drain` before any unit buffer can be freed.
+            match unsafe {
+                crate::shared::spark_waves::RequestPlane::new_at(
+                    owner.buffer, 0, owner.buffer.bytes, owner.backing_buffer(),
+                )
+            } {
+                Ok(plane) => Some(plane),
+                Err(error) => {
+                    tracing::info!(plane = name, %error, "Inkling prefill request plane fell back to staged");
+                    None
+                }
+            }
+        };
+        let wire_request_plane = make_plane("expert_wire");
+        let bf16_request_plane = make_plane("projection_input");
+        let owner = Self {
+            stream, layout, buffers, wire_request_plane, bf16_request_plane,
+            replay: std::cell::Cell::new(None), decode_attention: decode,
+            bms_unit:None, bms_launch:std::cell::RefCell::new(None),
+            bms_ready:std::cell::Cell::new(false),
+        };
         owner.zero()?;
         Ok(owner)
     }
     pub fn new_bms_candidate(stream:Rc<Stream<'a>>,cfg:&cuteafd_loader_inkling2::families::inkling2::Inkling2Config,
         rank:&cuteafd_loader_inkling2::families::inkling2::bms_admission::RankCandidate,decode:bool)->Result<Self> {
         let layout=rank.small_unit_layout(cfg,decode)?;
-        let mut owner=Self::allocate(stream,layout)?;
+        let mut owner=Self::allocate(stream,layout,decode)?;
         owner.decode_attention=decode;
         let plan=if decode {&rank.decode} else {&rank.prefill};
         let expected=rank.owner(&plan.backing)?;
@@ -325,6 +382,12 @@ impl<'a> UnitOwner<'a> {
 
     pub fn buffer(&self, name: &str) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
         Ok(self.buffers.get(name).with_context(|| format!("Inkling unit lacks owner {name}"))?.buffer)
+    }
+    /// Prefill GPU request plane for direct RDMA ingress (`#857`). Decode owners always return
+    /// `None` so decode/verify stay strictly staged.
+    pub fn request_plane(&self, bf16: bool) -> Option<&crate::shared::spark_waves::RequestPlane> {
+        if self.decode_attention { return None; }
+        if bf16 { self.bf16_request_plane.as_ref() } else { self.wire_request_plane.as_ref() }
     }
     pub fn zero(&self) -> Result<()> {
         self.stream.device.run(|| {
@@ -464,8 +527,7 @@ impl<'a> RequestOwners<'a> {
         }
         // Every extent was checked before the first allocation.
         let cache = Rc::new(super::cache::CacheBank::new(vec![stream.clone()], cache_layout, mark_slots)?);
-        let mut decode = UnitOwner::new(stream.clone(), decode_layout)?;
-        decode.decode_attention=true;
+        let decode = UnitOwner::new_decode(stream.clone(), decode_layout)?;
         let prefill = (0..inputs.prefill.waves).map(|_| UnitOwner::new(stream.clone(), prefill_layout.clone()))
             .collect::<Result<Vec<_>>>()?;
         let decode_uploads = decode.uploads(cfg, sequences.min(decode.layout.rows))?;
@@ -582,6 +644,79 @@ mod packed_tests {
         assert_eq!(tiles.chunks_exact(4).map(|bytes|i32::from_le_bytes(bytes.try_into().unwrap())).collect::<Vec<_>>(),[0,1,2,3]);
         let packed=PackedLayerUnit{unit:&unit,cache:&cache,layer:1,members:&members,uploads:std::cell::RefCell::new(&mut uploads)};
         assert!(packed.decode_attention());
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_prefill_ingress_pairs_prefill_wire_before_output_skips_decode_and_drops_link_first() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.configure_device_flags(&library, 0)?;
+        let device = crate::shared::memory::device::Device { library: &library, id: 0 };
+        let stream = Rc::new(Stream::new(device)?);
+        let mut cfg = Inkling2Config::from_hf(&serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/src/families/inkling2/fixtures/config.json"))?)?;
+        cfg.layers = 2;
+        cfg.local = vec![true, false];
+        // Unit=2752 has the 1 KiB tail landmine (2752 * 4752 = 13,077,504 = 3072 mod 4096);
+        // pairing expert_wire ahead of expert_output on prefill units resolves it with
+        // <= planned backing, preserves exact separate inventory receipts, and keeps decode unpaired.
+        let layout = UnitLayout::serving_format(&cfg, 2752, 2752,
+            cuteafd_loader_inkling2::families::inkling2::DEFAULT_KV, 2)?;
+        assert_eq!(layout.buffers["expert_wire"] % 4096, 3072);
+        let mut unit = UnitOwner::new(stream.clone(), layout.clone())?;
+        let wire = unit.buffer("expert_wire")?;
+        let output = unit.buffer("expert_output")?;
+        assert_eq!(wire.bytes, layout.buffers["expert_wire"]);
+        assert_eq!(output.bytes, layout.buffers["expert_output"]);
+        assert_eq!(output.ptr as usize, wire.ptr as usize + wire.bytes);
+        let wire_plane = unit.request_plane(false).context("paired FP8 expert_wire plane expected")?;
+        assert_eq!(wire_plane.slice().ptr, wire.ptr);
+        assert_eq!(wire_plane.slice().bytes, wire.bytes);
+        assert_eq!(wire_plane.offset(), 0);
+        let bf16_plane = unit.request_plane(true).context("BF16 projection_input plane expected")?;
+        assert_eq!(bf16_plane.slice().ptr, unit.buffer("projection_input")?.ptr);
+        // Inventory still emits distinct non-overlapping receipts matching exact admitted extents.
+        let devices = cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&[0])?;
+        let mut inventory = Inventory::new(devices, "retained",
+            cuteafd_loader_placement::placement::planner::Lifetime::TARGET,
+            cuteafd_core::memory_layout::Category::Workspace, "Inkling unit test");
+        unit.inventory(&mut inventory, "inkling2.unit.0.0")?;
+        let mut census = crate::shared::memory::receipts::Census::default();
+        census.owners(inventory.receipts);
+        census.normalize(cuteafd_loader_placement::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
+        let by_id = |suffix: &str| census.receipts.iter().find(|r| r.allocation.id.ends_with(suffix)).unwrap();
+        assert_eq!(by_id(".expert_wire").allocation.bytes, layout.buffers["expert_wire"] as u64);
+        assert_eq!(by_id(".expert_output").allocation.bytes, layout.buffers["expert_output"] as u64);
+        assert!(by_id(".expert_wire").allocation.view.is_none());
+        assert!(by_id(".expert_output").allocation.view.is_none());
+        // Decode owners (including --decode-rows 96 in the 76..113 sub-MiB range) stay unpaired and staged.
+        let decode_layout = UnitLayout::serving_format(&cfg, 96, 256,
+            cuteafd_loader_inkling2::families::inkling2::DEFAULT_KV, 2)?;
+        assert!(decode_layout.buffers["expert_wire"] < crate::shared::spark_waves::IN_PLACE_MIN_BYTES);
+        let decode_unit = UnitOwner::new_decode(stream.clone(), decode_layout)?;
+        assert!(decode_unit.decode_attention);
+        assert_ne!(
+            decode_unit.buffer("expert_output")?.ptr as usize,
+            decode_unit.buffer("expert_wire")?.ptr as usize + decode_unit.buffer("expert_wire")?.bytes,
+            "decode owners must not pair expert_wire and expert_output"
+        );
+        assert!(decode_unit.request_plane(false).is_none());
+        assert!(decode_unit.request_plane(true).is_none());
+        // Flipping decode_attention suppresses request planes even on a prefill owner.
+        unit.decode_attention = true;
+        assert!(unit.request_plane(false).is_none());
+        assert!(unit.request_plane(true).is_none());
+        // Verify Execution drops link before requests and prefill gates send_from on Prefill with ptr check.
+        let engine = include_str!("engine.rs").split("#[cfg(test)]").next().unwrap();
+        let exec = engine.split("pub struct Execution").nth(1).unwrap().split('}').next().unwrap();
+        assert!(exec.find("pub link:").unwrap() < exec.find("pub requests:").unwrap());
+        let prefill = include_str!("prefill.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(prefill.contains("kind == ExpertV2SourceKind::Prefill"));
+        assert!(prefill.contains("plane.slice().ptr == input.ptr"));
+        assert!(prefill.contains("self.waves.send_from("));
+        assert!(prefill.contains("self.waves.send("));
         Ok(())
     }
 }

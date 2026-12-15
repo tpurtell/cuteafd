@@ -254,7 +254,7 @@ until the first one's land is queued. The family's part is the contract of
 `RequestPlane::new_at`: one writer stream, no write between a wave's send and
 its land (on error or cancellation, queue pairs quiesce before waits release),
 and link registrations released after streams drain before freeing the backing
-allocation. Ergo, GLM Flash, DeepSeek V4.1, and Muse Spark use it.
+allocation. Ergo, GLM Flash, DeepSeek V4.1, Muse Spark, GLM 5.3, MiMo V2, and Inkling 2 use it.
 
 ### Never block the issuing thread
 
