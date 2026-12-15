@@ -308,7 +308,7 @@ def _identity(recipe, root, source, adapter, **scope):
     return journaling.numeric_identity(
         source=source.identity(), corpus=journaling.file_digest(Path(root) / "corpus/manifest.json"),
         recipe=dict(recipe.identity(), pins=adapter.pins(), **scope), fork_pin=fork.pin(),
-        numeric_files=[calibrate.__file__, encode.__file__, *adapter.numeric_files],
+        numeric_files=[calibrate.__file__, encode.__file__, rotating.__file__, *adapter.numeric_files],
         contract=recipe.contract().identity())
 
 

@@ -819,6 +819,7 @@ def test_a_probe_receipt_binds_recipe_contract_pins_corpus_code_and_card(referen
             (glm5_flash.Adapter, "pins", lambda self: dict(transformers=dict(revision="other"))),
             (journaling, "file_digest",
              lambda path: "0" * 32 if Path(path).name == "modeling_glm5_next.py" else digest(path)),
+            (journaling, "file_digest", lambda path: "0" * 32 if Path(path).name == "rotation.py" else digest(path)),
             (cli.profiles, "limit_gpu", lambda device, share: dict(cap_bytes=1))):
         with monkeypatch.context() as patch:
             patch.setattr(target, name, value)
@@ -834,7 +835,33 @@ def test_a_probe_receipt_binds_recipe_contract_pins_corpus_code_and_card(referen
     # The pins are in the journal identity too: a resume across a Transformers change is refused.
     identity = json.loads((root / "journal/identity.json").read_text())["identity"]
     assert identity["recipe"]["pins"] == glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), []).pins()
-    assert {"glm5_flash.py", "modeling_glm5_next.py", "configuration_glm5_next.py"} <= identity["numeric_files"].keys()
+    assert {"rotation.py", "glm5_flash.py", "modeling_glm5_next.py",
+            "configuration_glm5_next.py"} <= identity["numeric_files"].keys()
+
+
+def test_a_journal_of_other_rotation_rules_is_not_resumed(reference, snapshot, tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    tiny.prepare(root, monkeypatch.setattr)
+    recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output"))
+    run = lambda: cli.run(recipe, root, device="cpu", layers=1, budgets=tiny.BUDGETS)
+    create = journaling.numeric_identity
+    # A journal from before ``rotation.py`` was a numeric file, then one made with another ``rotation.py``.
+    with monkeypatch.context() as patch:
+        patch.setattr(journaling, "numeric_identity", lambda *, numeric_files, **rest: create(
+            numeric_files=[path for path in numeric_files if Path(path).name != "rotation.py"], **rest))
+        assert run()["status"] == "pilot"
+    with pytest.raises(journaling.IdentityMismatch, match="a resume needs the same identity"):
+        run()
+    other = tmp_path / "other/rotation.py"
+    other.parent.mkdir()
+    other.write_text(Path(cli.rotating.__file__).read_text().replace("MAX = 4096", "MAX = 2048"))
+    shutil.rmtree(root / "journal")
+    shutil.rmtree(tmp_path / "output")
+    with monkeypatch.context() as patch:
+        patch.setattr(cli.rotating, "__file__", str(other))
+        assert run()["status"] == "pilot"
+    with pytest.raises(journaling.IdentityMismatch, match="a resume needs the same identity"):
+        run()
 
 
 def cli_fork():
