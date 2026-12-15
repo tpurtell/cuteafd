@@ -167,7 +167,7 @@ At the probe's 8,192 tokens all heads still fit one call, so its last row covers
 
 **Disk.** Admission before the probe and layer 0 checks the output plus the edge, the largest scratch and the prefetch window against free space. For GLM-5.3-Flash the edge alone is 112 GiB (two 56 GiB BF16 boundaries) and the full run peaks near 390 GiB with the 177 GiB package on the same disk.
 
-**Restart.** `run` does its work in a child process. When that process dies, it starts another, which goes on from the journal. Two attempts in a row that end on the same layer stop the run, out of memory or not, and the memory numbers of each are printed. What another attempt cannot change stops at once: a wrong recipe, a working set that does not fit, a refused probe, a held-out miss.
+**Restart.** `run` does its work in a child process. When that process dies, it starts another, which goes on from the journal. Two attempts in a row that end on the same layer stop the run, out of memory or not, and the memory numbers of each are printed. What another attempt cannot change stops at once: a wrong recipe, a working set or a package that does not fit, a refused probe, a held-out miss, a run root of another identity, damaged journal bytes.
 
 **Resume.** Repeat the same `run` command. A crash loses at most the open layer: every output file is truncated to its committed length, the last sealed segment is checked with XXH3, and the open layer is recomputed from the edge. A run root whose identity (source, corpus, recipe, contract, fork pin, numeric files) no longer matches refuses to resume; that needs a new run root, not an override.
 

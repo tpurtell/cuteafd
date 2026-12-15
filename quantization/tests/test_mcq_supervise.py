@@ -17,7 +17,7 @@ CHILD = textwrap.dedent("""
     from pathlib import Path
     sys.path.insert(0, sys.argv[1])
     import torch
-    from mcq import profiles, supervise
+    from mcq import journal, profiles, source, supervise
     root = Path(sys.argv[2])
     sealed, ending = json.loads((root / "plan.json").read_text())[int(os.environ[supervise.ATTEMPT]) - 1]
     (root / "journal").mkdir(exist_ok=True)
@@ -30,6 +30,14 @@ CHILD = textwrap.dedent("""
             raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 3.00 GiB")
         if ending == "refuse":
             raise ValueError("a held-out miss")
+        if ending == "identity":
+            raise journal.IdentityMismatch("another numeric identity")
+        if ending == "corrupt":
+            raise journal.JournalCorrupt("committed bytes differ")
+        if ending == "disk":
+            raise source.InsufficientDisk("the disk cannot hold the package")
+        if ending == "read":
+            raise OSError("a failed read")
         if ending == "crash":
             raise RuntimeError("a lost device")
         if ending == "wait":
@@ -60,10 +68,55 @@ def test_out_of_memory_twice_on_one_layer_stops_with_the_numbers(tmp_path, capfd
     assert printed.count("mcq: out of GPU memory on layer-07: not on a GPU; CUDA out of memory. Tried to allocate 3.00 GiB") == 2
 
 
-def test_a_refusal_is_not_tried_again(tmp_path, capfd):
-    code, attempts, _ = play(tmp_path, (3, "refuse"), (4, None))
+@pytest.mark.parametrize("ending,message", [
+    ("refuse", "a held-out miss"), ("identity", "IdentityMismatch: another numeric identity"),
+    ("corrupt", "JournalCorrupt: committed bytes differ"), ("disk", "InsufficientDisk: the disk cannot hold the package")])
+def test_a_refusal_is_not_tried_again(tmp_path, capfd, ending, message):
+    code, attempts, _ = play(tmp_path, (3, ending), (4, None))
     assert code == supervise.REFUSED and attempts == [(supervise.REFUSED, 3)]
-    assert "a held-out miss" in capfd.readouterr().err
+    assert message in capfd.readouterr().err
+
+
+def test_another_input_error_is_tried_again(tmp_path):
+    code, attempts, _ = play(tmp_path, (3, "read"), (4, None))
+    assert code == 0 and attempts == [(1, 3)]
+
+
+@pytest.mark.parametrize("attempt", [1, 2])
+@pytest.mark.parametrize("moment", ["starting", "started"])
+def test_a_signal_around_the_start_of_a_child_reaches_that_child_once(tmp_path, monkeypatch, attempt, moment):
+    """``starting``: the child runs, but the supervisor does not hold it yet. ``started``: it does."""
+    children = []
+
+    class Child:
+        def __init__(self, command, env):
+            self.number, self.signals = len(children) + 1, []
+            children.append(self)
+            if (self.number, moment) == (attempt, "starting"):
+                signal.raise_signal(signal.SIGTERM)
+
+        def send_signal(self, number):
+            self.signals.append(number)
+
+        def wait(self):
+            if (self.number, moment) == (attempt, "started"):
+                signal.raise_signal(signal.SIGTERM)
+            (tmp_path / "journal").mkdir(exist_ok=True)
+            (tmp_path / "journal/frontier.json").write_text(json.dumps(dict(units=["unit"] * self.number)))
+            return -self.signals[0] if self.signals else 1
+    monkeypatch.setattr(supervise.subprocess, "Popen", Child)
+    # Past the second child the run would go on: a missed signal shows as a third one, not as a hang.
+    before = signal.getsignal(signal.SIGTERM)
+    assert supervise.run([], tmp_path) == 128 + signal.SIGTERM
+    assert [child.signals for child in children] == [[]] * (attempt - 1) + [[signal.SIGTERM]]
+    assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_a_signal_between_two_attempts_starts_no_other(tmp_path, monkeypatch):
+    log = supervise._log
+    monkeypatch.setattr(supervise, "_log", lambda root, **row: (log(root, **row), signal.raise_signal(signal.SIGTERM)))
+    code, attempts, _ = play(tmp_path, (3, "crash"), (4, None))
+    assert code == 128 + signal.SIGTERM and attempts == [(1, 3)]
 
 
 def test_a_signal_to_the_tool_reaches_the_child_and_ends_the_run(tmp_path):

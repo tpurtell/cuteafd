@@ -2,9 +2,9 @@
 
 An attempt that dies is followed by another, which goes on from the journal, as long as the run keeps sealing layers: the
 second attempt in a row that ends on the same layer stops the run. Out of memory is one such death; its numbers are kept in
-``ROOT/attempts.jsonl`` and printed at the stop. A refusal (``ValueError``, ``MemoryError`` from admission or the probe: a wrong recipe,
-a held-out miss, a working set that does not fit) would come out the same again and stops the run at once, as does a
-signal to this process, which is handed to the child.
+``ROOT/attempts.jsonl`` and printed at the stop. A refusal (a wrong recipe, a held-out miss, a working set or a package
+that does not fit, a journal of another identity or with damaged bytes) would come out the same again and stops the run at
+once, as does a signal to this process, which is handed to the child.
 """
 from __future__ import annotations
 
@@ -50,25 +50,27 @@ def _position(root):
 def report(root, device):
     """In the child: out of memory is logged with its numbers, a refusal exits with ``REFUSED``."""
     import torch
-    from . import profiles
+    from . import journal, profiles, source
     try:
         yield
     except torch.OutOfMemoryError as error:
         _log(root, event="out of memory", unit=_position(root)[1], memory=profiles.gpu_usage(device),
              error=str(error).splitlines()[0])
         raise
-    except (ValueError, MemoryError):
+    except (ValueError, MemoryError, source.InsufficientDisk, journal.IdentityMismatch, journal.JournalCorrupt):
         traceback.print_exc()
         raise SystemExit(REFUSED)
 
 
 def run(arguments, root, *, command=(sys.executable, "-m", "quantization.mcq")):
     """Run ``arguments`` in child processes until one succeeds or the run stops; returns the exit code."""
-    root, child, stopped, attempt, last = Path(root), None, [], 0, None
+    root, child, stopped, unsent, attempt, last = Path(root), None, [], [], 0, None
 
     def forward(number, frame):
         stopped.append(number)
-        if child is not None:
+        if child is None:
+            unsent.append(number)
+        else:
             child.send_signal(number)
     previous = {number: signal.signal(number, forward) for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
     started = time.time()
@@ -76,7 +78,10 @@ def run(arguments, root, *, command=(sys.executable, "-m", "quantization.mcq")):
         while not stopped:
             attempt += 1
             child = subprocess.Popen([*command, *map(str, arguments)], env={**os.environ, ATTEMPT: str(attempt)})
+            while unsent:               # signals that arrived while the child was being started
+                child.send_signal(unsent.pop(0))
             code = child.wait()
+            child = None
             if code == 0:
                 return 0
             sealed, unit = _position(root)
