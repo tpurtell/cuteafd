@@ -107,8 +107,17 @@ fields. Metadata that changes how weights are read must be named in the optional
 top-level `required_features` array of strings (omitted means empty); an engine
 refuses a checkpoint requiring a feature it does not support. Defined features
 (`cuteafd-loader` `plan/checkpoint/`): `exl3-codebook-fitq` (MC-FITQ packages:
-FITQ markers hold each module's width and every module stores a `fitq_srow` row
+FITQ markers hold each module's code id (its width, or 1000 + 10v + K where two codes
+share a width, named in the storage map) and every module stores a `fitq_srow` row
 scale) and `exlr8-pmul1x-f16-k1p5` (EXLR8 pmul routed-expert codec). Breaking changes to known fields require a schema bump.
+
+A FITQ package whose matrices state their rotation widths declares `"fitq_format": 2` in
+`quantization_config` and in each view's quantization metadata; the two must agree. It stores every
+`suh` as `[K / R, R]` and `svh` as `[N / R, R]`, with R a power of two from 128 to 4096 (outputs: 128),
+and repeats the widths in the matrix's `tensor_storage` entry as
+`"rotation": {"input": R, "output": 128}`. Without the key the package is format 1.0: flat sign
+vectors and 128-wide blocks. An engine refuses other values and packages that mix both layouts. Which
+widths a model runs is on its model page.
 
 The optional top-level `exl3_codebook` object records the uniform EXL3
 codebook used by a direct MC package. Its fields are `name` and `multiplier`.

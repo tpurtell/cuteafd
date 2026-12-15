@@ -302,6 +302,35 @@ Uniform MCG or MUL1 K3 checkpoints run on the K2/K3 package's K3 tier
 (`exl3-qwen4moe-k23`, `exl3-qwen4moe-k23-mul1`): the expert catalog prefers the [2, 3]
 tier pair, so K2 is unchanged and K4 still resolves [4, 5]. RTX-only, like MCG/MUL1 K2.
 
+The K6 core of a FITQ package holds one of two 6-bit codes: `fitq_t6`, or `fitq_q4k6`, which the
+quantizer writes for new packages. Both have the same 96 x int16 tile, so the storage map names the
+code and the loader checks it against the `.fitq` marker (6 or 1046). Each code has its own dense
+programs (decode, A16 and INT8 prefill); `fitq_q4k6` needs a SparkInfer pin that registers
+`FITQ_Q4K6`. Its step is a kernel constant, not an entry of `codes.json`. A core that mixes the two
+codes, or an installed build without the programs of the stored one, is refused by name. Routed
+experts in `fitq_q4k6` are refused: no routed package decodes it yet.
+
+FITQ packages may rotate a matrix's input in blocks wider than 128 (#843). Such a package states
+`"fitq_format": 2`; a package without the key is format 1.0, rotates in 128 everywhere and loads as
+before. Any other value is refused. In format 2 every matrix states its own widths: `suh` is stored as
+`[K / R, R]`, `svh` as `[N / 128, 128]`, and the storage map repeats both as `rotation`. Qwen4 MoE runs
+2048-wide inputs, the whole hidden state in one block, for `qkv`, `z`, `q`, `k`, `v`, `index_qk`, the
+shared and routed gate / up and the LM head. Their other inputs (`o_proj`, `out_proj`, `down_proj`) and
+all outputs rotate in 128. A width without an installed program is refused by name.
+
+- Core: only the input step differs. The wide programs (`trellis_input_k2048_r2048_bf16`, and the fused
+  K8 and INT8 prefill programs named `..._r2048_...`) stand beside the 128-wide ones and share their
+  core and output programs.
+- Routed experts: the owner of a layer, an RTX or a Spark, mixes the layer's rows once with
+  `expert_reply_exl3_input_mix_h2048_r2048`, then runs the unchanged expert kernels. The expert packages
+  are the same for both formats.
+- Matrices that read the same rows with equal stored signs (`qkv` and `z`; `q`, `k`, `v` and `index_qk`;
+  the shared gate and up) rotate them once in the split decode chain, in either format. Fused K8 and INT8
+  prefill programs rotate inside the launch and do not share.
+
+Nothing here has an option. Each launch logs one line, `Qwen4 trellis input rotations`, with the widths in
+use, the number of wide core matrices, the routed layers with a mix, and whether the rotation is shared.
+
 `#630` verified SM121 bitwise kernels and packager exports for the K2/K3 packages,
 and `#726` wired `qwen4moe:exl3-k23-fitq` into the planner (`plan/experts.rs`),
 SM121 Spark slot census (`spark_slot_census.json`), and WIP build scope
