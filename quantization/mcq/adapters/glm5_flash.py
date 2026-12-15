@@ -96,6 +96,18 @@ class _LeaseSource(flash.GlmFlashBF16Source):
         pass
 
 
+class _Rows(torch.nn.Module):
+    """Stands in for a projection whose rows over the whole record are known: each call returns the next query block's."""
+
+    def __init__(self, projection, x):
+        super().__init__()
+        self.weight, self.rows, self.start = projection.weight, projection(x), 0
+
+    def forward(self, hidden):
+        start, self.start = self.start, self.start + hidden.shape[1]
+        return self.rows[:, start:self.start]
+
+
 def _o_input(block, x, position_ids):
     """The rows that enter ``o_proj`` for one record's normalized attention input ``x``: the vendor's own attention,
     stopped there.
@@ -104,20 +116,31 @@ def _o_input(block, x, position_ids):
     QUERY_BLOCK queries at a time through the vendor's own cache, as its chunked prefill does: each block's queries see
     every earlier key and the indexer pools of the whole prefix, so the selection is the vendor's over the whole
     record, and no [queries, heads, pools] score tensor or [queries, keys] mask is built for a whole document (36K
-    tokens: 43 GB of scores). A record of at most QUERY_BLOCK tokens is one vendor call."""
+    tokens: 43 GB of scores). The BF16 projections of ``x`` run once over the whole record: the product's kernel, and
+    with it the rounding, depends on the number of rows, and at 2,048 rows the indexer's 32-wide head weights are five
+    times less precise. A record of at most QUERY_BLOCK tokens is one vendor call."""
     attention, length = block.self_attn, x.shape[1]
     context = flash.prepare_context(x, position_ids=position_ids)
     if block.block_type == KDA or length <= QUERY_BLOCK:
         return flash.capture_linear_input(attention.o_proj, flash.attention_forward, block, x, context)
-    if attention.indexer is None or QUERY_BLOCK % attention.indexer.index_kpool:
+    indexer = attention.indexer
+    if indexer is None or QUERY_BLOCK % indexer.index_kpool:
         raise ValueError("query blocks need a layer with its own indexer and whole pools per block")
     from transformers.cache_utils import DynamicCache
     cache, rows = DynamicCache(config=attention.config), []
-    for start in range(0, length, QUERY_BLOCK):
-        part = slice(start, start + QUERY_BLOCK)
-        rows.append(flash.capture_linear_input(
-            attention.o_proj, attention, x[:, part], attention_mask=context["attention_mask"][:, part],
-            past_key_values=cache))
+    projections = [(owner, name, getattr(owner, name)) for owner, name in (
+        (attention, "q_a_proj"), (attention, "kv_a_proj_with_mqa"), (indexer, "wk"), (indexer, "weights_proj"))]
+    try:
+        for owner, name, projection in projections:
+            setattr(owner, name, _Rows(projection, x))
+        for start in range(0, length, QUERY_BLOCK):
+            part = slice(start, start + QUERY_BLOCK)
+            rows.append(flash.capture_linear_input(
+                attention.o_proj, attention, x[:, part], attention_mask=context["attention_mask"][:, part],
+                past_key_values=cache))
+    finally:
+        for owner, name, projection in projections:
+            setattr(owner, name, projection)
     return torch.cat(rows, dim=1)
 
 

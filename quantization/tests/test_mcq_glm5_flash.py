@@ -237,7 +237,12 @@ def test_sparse_attention_in_query_blocks_is_the_vendor_one_call_attention(snaps
         for length in (61, 64, 33):                             # with and without an incomplete last pool
             x = torch.randn(1, length, tiny.WIDTH, generator=generator).to(torch.bfloat16)
             expected, whole, _ = attention(block, x, length)
+            seen, kept = [], block.self_attn.indexer.weights_proj
+            hook = kept.register_forward_hook(lambda _, args, output: seen.append(args[0].shape[1]))
             rows, blocked, sizes = attention(block, x, 16)
+            hook.remove()
+            # The record's own projections run once over all of it, and the block is whole again afterwards.
+            assert seen == [length] and block.self_attn.indexer.weights_proj is kept
             assert sizes == [16] * (length // 16) + [length % 16] * bool(length % 16)
             same = []
             for (scores, k, chosen), (other, other_k, other_chosen) in zip(whole, blocked, strict=True):
