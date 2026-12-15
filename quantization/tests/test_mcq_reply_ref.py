@@ -249,6 +249,15 @@ def test_a_resume_refuses_sums_that_differ_from_the_sealed_layer(tmp_path, snaps
         synthetic.run(tmp_path, snapshot, reply_ref=True)
 
 
+@pytest.mark.parametrize("mode", ["full", "windowed"])
+def test_the_stand_alone_pass_reads_long_documents_as_the_corpus_holds_them(tmp_path, monkeypatch, mode):
+    import panel_corpus
+    (tmp_path / "manifest.json").write_text(json.dumps(dict(contract=dict(long_context_mode=mode))))
+    monkeypatch.setattr(panel_corpus, "load_token_records", lambda *args, **options: options)
+    options, manifest = reply_ref._corpus_records(tmp_path)
+    assert options == dict(full=True, long_context_mode=mode) and manifest["contract"]["long_context_mode"] == mode
+
+
 def test_down_input_mean_accumulates_in_f64():
     accumulator = calibrate.DownInputMean(3, 4, "cpu")
     rows = torch.full((5, 4), 1 + 2 ** -7, dtype=torch.bfloat16)

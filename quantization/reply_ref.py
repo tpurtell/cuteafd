@@ -377,11 +377,14 @@ def decoder_units(adapter, layers=None):
 def _corpus_records(corpus):
     import panel_corpus
     manifest = json.loads((Path(corpus) / "manifest.json").read_text())
-    return panel_corpus.load_token_records(corpus, "calibration", full=True), manifest
+    return panel_corpus.load_token_records(
+        corpus, "calibration", full=True,
+        long_context_mode=manifest["contract"].get("long_context_mode", "windowed")), manifest
 
 
 def corpus(family, source_path, panel, root):
-    """Render the pinned panel with the source checkpoint's own tokenizer into ``ROOT/corpus``."""
+    """Render the pinned panel with the source checkpoint's own tokenizer into ``ROOT/corpus``: long documents whole
+    where the family calibrates on them, as its encode does. ``run`` takes an encode's ``RUN_ROOT/corpus`` as well."""
     import panel_corpus
     adapter_class = family_adapter(family)
     source = sourcing.SnapshotSource(Path(source_path).resolve(strict=True))
@@ -389,7 +392,7 @@ def corpus(family, source_path, panel, root):
     manifest = panel_corpus.prepare_panel_corpus(
         source.snapshot, panel, Path(root) / "corpus", source_repo=source.repo, source_revision=source.revision,
         chat_kwargs=adapter_class.chat, panel_revision=panel_corpus.V3_PANEL.revision, full=True,
-        long_context_mode="windowed",
+        long_context_mode="full" if getattr(adapter_class, "whole_documents", False) else "windowed",
         heldout_length_witness=getattr(adapter_class, "heldout_length_witness", None), **extra)
     return dict(dataset=manifest["dataset"], components=manifest["components"])
 
