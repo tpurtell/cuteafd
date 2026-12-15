@@ -156,6 +156,18 @@ impl Fixture {
         Ok(())
     }
 
+    /// The `(capacity, rows)` arguments passed to the most recent `cuteafd_fp8moe_launch`.
+    pub fn last_fp8_launch(&self, library: &NativeLibrary) -> Result<(u32, i32)> {
+        let (mut capacity, mut rows) = (0u32, 0i32);
+        // SAFETY: this CPU-only fixture export writes two live stack scalars synchronously.
+        unsafe {
+            let read: Symbol<unsafe extern "C" fn(*mut u32, *mut i32)> =
+                library.lib.get(b"fixture_last_fp8_launch")?;
+            read(&mut capacity, &mut rows);
+        }
+        Ok((capacity, rows))
+    }
+
     pub fn load(&self) -> Result<NativeLibrary> {
         // SAFETY: this test just compiled the fixture with the native ABI.
         let library = unsafe { NativeLibrary::load(&self.module)? };

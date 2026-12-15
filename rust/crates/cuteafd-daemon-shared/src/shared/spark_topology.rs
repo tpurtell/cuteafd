@@ -60,15 +60,22 @@ pub fn require_wire(world: SparkWorld, catalog: &OfficialV41Catalog) -> Result<(
 }
 
 /// Each rank's Ling class banks when `tp` Sparks host `layers`; `None` for every
-/// other checkpoint. Only the EXL3 K4 quant has a Spark backend: official FP8
-/// Ling experts stay refused by the generic package recipe.
+/// other checkpoint. Supports both EXL3 K4 and official FP8 checkpoints and any
+/// valid routed-layer suffix (including when RTX onboarding hosts a prefix).
 pub fn ling_spark_banks(catalog: &OfficialV41Catalog, tp: usize, layers: &[usize])
     -> Result<Option<Vec<cuteafd_loader_ling3::plan::experts::ling::LingRankBanks>>> {
-    use cuteafd_loader_ling3::{families::ling3::routed::LingRoutedFormat, families::ling3::routed::LingRoutedRole, plan::experts::ling::ling_bank_recipe_meta, plan::experts::ling::LingHome};
-    let Some(cfg) = catalog.exl3().and_then(|manifest| manifest.ling3()) else { return Ok(None) };
-    let recipe = ling_bank_recipe_meta(cfg, LingRoutedFormat::Exl3K45Mul1, LingHome::default(),
-        LingHome { world: tp, layers })?;
-    Ok(Some(recipe.ranks(LingRoutedRole::Spark).to_vec()))
+    use cuteafd_loader_ling3::{
+        families::ling3::routed::{LingRoutedFormat, LingRoutedRole},
+        plan::experts::ling::ling_rank_banks_meta,
+    };
+    let (cfg, format) = if let Some(cfg) = catalog.exl3().and_then(|manifest| manifest.ling3()) {
+        (cfg, LingRoutedFormat::Exl3K45Mul1)
+    } else if let Some(cfg) = catalog.fp8().and_then(|tensors| tensors.ling3()) {
+        (cfg, LingRoutedFormat::Fp8)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(ling_rank_banks_meta(cfg, LingRoutedRole::Spark, format, tp, layers)?))
 }
 
 pub fn require_world(world: SparkWorld, catalog: &OfficialV41Catalog, layers: &[usize]) -> Result<()> {
@@ -786,5 +793,107 @@ pub mod tests {
         }
         for count in [0, cuteafd_core::MAX_SPARK_WORLD + 1] { assert!(world(count).is_err()); }
         assert_eq!(world(6).unwrap().topology().executor_ids(), [27, 28, 29, 30, 31, 32]);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn ling_fp8_spark_banks_admit_full_and_partial_suffix_across_worlds() -> Result<()> {
+        use cuteafd_loader_ling3::families::ling3::{
+            routed::{LingRoutedClass, LingRoutedFormat, LingRoutedRole},
+            Ling3Attention, Ling3Config,
+        };
+        use cuteafd_loader_plan::plan::testing::{fp8, t, write_snapshot};
+        let mut config: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../cuteafd-loader/src/families/ling3/fixtures/config.json"
+        )))?;
+        config.as_object_mut().unwrap().remove("vision_config");
+        config.as_object_mut().unwrap().remove("quantization_config");
+        let text = &mut config["text_config"];
+        for (k, v) in [
+            ("num_hidden_layers", serde_json::json!(4)),
+            ("first_k_dense_replace", serde_json::json!(1)),
+            ("layer_group_size", serde_json::json!(4)),
+            ("expert_swiglu_limit_list", serde_json::json!([0, 0, 0, 10.0])),
+            ("share_expert_swiglu_limit_list", serde_json::json!([0, 0, 0, 10.0])),
+        ] {
+            text[k] = v;
+        }
+        let cfg = Ling3Config::from_hf(&config)?;
+        let (h, heads, v) = (cfg.hidden, cfg.heads, cfg.vocab);
+        let mut tensors = vec![
+            t("model.word_embeddings.weight", "BF16", &[v, h]),
+            t("lm_head.weight", "BF16", &[v, h]),
+            t("model.norm.weight", "BF16", &[h]),
+        ];
+        for layer in 0..cfg.layers {
+            let b = format!("model.layers.{layer}");
+            for norm in ["input_layernorm", "post_attention_layernorm"] {
+                tensors.push(t(format!("{b}.{norm}.weight"), "BF16", &[h]));
+            }
+            let a = format!("{b}.attention");
+            if cfg.attention[layer] == Ling3Attention::Kda {
+                let d = cfg.kda_width();
+                for proj in ["q_proj", "k_proj", "v_proj", "f_proj", "g_proj"] {
+                    tensors.extend(fp8(&format!("{a}.{proj}"), d, h, None));
+                }
+                tensors.push(t(format!("{a}.b_proj.weight"), "BF16", &[heads, h]));
+                tensors.extend(fp8(&format!("{a}.o_proj"), h, d, None));
+                for conv in ["q_conv1d", "k_conv1d", "v_conv1d"] {
+                    tensors.push(t(format!("{a}.{conv}.weight"), "BF16", &[d, 1, cfg.conv_kernel]));
+                }
+                tensors.push(t(format!("{a}.A_log"), "F32", &[heads]));
+                tensors.push(t(format!("{a}.dt_bias"), "F32", &[d]));
+                tensors.push(t(format!("{a}.o_norm.weight"), "BF16", &[cfg.kda_head_dim]));
+            } else {
+                tensors.extend(fp8(&format!("{a}.q_a_proj"), cfg.q_lora_rank, h, None));
+                tensors.extend(fp8(&format!("{a}.q_b_proj"), heads * cfg.q_head_dim(), cfg.q_lora_rank, None));
+                tensors.extend(fp8(&format!("{a}.kv_a_proj_with_mqa"), cfg.kv_lora_rank + cfg.qk_rope_dim, h, None));
+                tensors.extend(fp8(&format!("{a}.kv_b_proj"), heads * (cfg.qk_nope_dim + cfg.v_head_dim), cfg.kv_lora_rank, None));
+                tensors.extend(fp8(&format!("{a}.dense"), h, heads * cfg.v_head_dim, None));
+                tensors.push(t(format!("{a}.g_proj.weight"), "BF16", &[heads, h]));
+                tensors.push(t(format!("{a}.q_a_layernorm.weight"), "BF16", &[cfg.q_lora_rank]));
+                tensors.push(t(format!("{a}.kv_a_layernorm.weight"), "BF16", &[cfg.kv_lora_rank]));
+            }
+            let m = format!("{b}.mlp");
+            let push_ffn = |out: &mut Vec<_>, p: String, i: usize| {
+                out.extend(fp8(&format!("{p}.gate_proj"), i, h, None));
+                out.extend(fp8(&format!("{p}.up_proj"), i, h, None));
+                out.extend(fp8(&format!("{p}.down_proj"), h, i, None));
+            };
+            if !cfg.is_moe(layer) {
+                push_ffn(&mut tensors, m, cfg.dense_intermediate);
+                continue;
+            }
+            tensors.push(t(format!("{m}.gate.weight"), "BF16", &[cfg.experts, h]));
+            tensors.push(t(format!("{m}.gate.expert_bias"), "F32", &[cfg.experts]));
+            push_ffn(&mut tensors, format!("{m}.shared_experts"), cfg.shared_intermediate);
+            for expert in 0..cfg.experts {
+                push_ffn(&mut tensors, format!("{m}.experts.{expert}"), cfg.moe_intermediate);
+            }
+        }
+        let root = tempfile::tempdir()?;
+        write_snapshot(root.path(), &config, &tensors, None);
+        let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+        assert!(catalog.fp8().and_then(|f| f.ling3()).is_some());
+        let routed = cfg.routed_layers();
+        for ranks in [1, 2, 4, 6, 8] {
+            let full = ling_spark_banks(&catalog, ranks, &routed)?.expect("Ling FP8 Spark banks");
+            assert_eq!(full.len(), ranks);
+            assert!(full.iter().all(|rank| rank.required().iter().all(|k| {
+                k.role() == LingRoutedRole::Spark && k.format() == LingRoutedFormat::Fp8 && k.world() == ranks
+            })));
+            // Layer 1, 2 are Once0; layer 3 is Post10.
+            assert_eq!(full[0].layer(1).unwrap().key.class(), LingRoutedClass::Once0);
+            assert_eq!(full[0].layer(3).unwrap().key.class(), LingRoutedClass::Post10);
+            // Partial routed suffix when RTX onboarding hosts layer 1.
+            let suffix = ling_spark_banks(&catalog, ranks, &routed[1..])?.expect("partial suffix");
+            assert_eq!(suffix[0].layers().count(), routed.len() - 1);
+            super::require_world(SparkWorld::canonical(ranks)?, &catalog, &routed[1..])?;
+        }
+        // Empty layer list or non-routed dense layer 0 is refused.
+        assert!(ling_spark_banks(&catalog, 2, &[]).is_err());
+        assert!(ling_spark_banks(&catalog, 2, &[0, 1]).is_err());
+        Ok(())
     }
 }

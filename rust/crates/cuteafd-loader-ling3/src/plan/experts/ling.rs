@@ -101,6 +101,76 @@ pub fn checkpoint_ling_bank_recipe(
     ling_bank_recipe(&cfg, format, rtx, spark)
 }
 
+/// Per-rank bank tables for one home (`role`) hosting a strictly increasing subset
+/// of target routed layers (`layers`), without requiring the other home's layer set.
+/// Used by Spark workers hosting the non-onboarded suffix (or all routed layers).
+pub fn ling_rank_banks(
+    cfg: &Ling3Config,
+    role: LingRoutedRole,
+    format: LingRoutedFormat,
+    world: usize,
+    layers: &[usize],
+) -> Result<Vec<LingRankBanks>> {
+    ling_rank_banks_meta(&cfg.routed_meta(), role, format, world, layers)
+}
+
+/// [`ling_rank_banks`] over pre-extracted [`cuteafd_loader_placement::family_options::LingRoutedMeta`].
+pub fn ling_rank_banks_meta(
+    cfg: &cuteafd_loader_placement::family_options::LingRoutedMeta,
+    role: LingRoutedRole,
+    format: LingRoutedFormat,
+    world: usize,
+    layers: &[usize],
+) -> Result<Vec<LingRankBanks>> {
+    ensure!(
+        (cfg.hidden, cfg.experts, cfg.topk, cfg.moe_intermediate) == (4096, 512, 8, 1280),
+        "Ling packages require hidden=4096 experts=512 topk=8 moe_intermediate=1280"
+    );
+    let max_world = match role {
+        LingRoutedRole::Rtx => 2,
+        LingRoutedRole::Spark => 8,
+    };
+    ensure!(
+        world <= max_world && (world == 0) == layers.is_empty(),
+        "invalid Ling {role:?} world or empty assignment"
+    );
+    ensure!(
+        layers.windows(2).all(|pair| pair[0] < pair[1]),
+        "Ling {role:?} layers must be strictly increasing"
+    );
+    for &layer in layers {
+        ensure!(
+            cfg.is_moe(layer) && layer < cfg.layers,
+            "Ling {role:?} layer {layer} is not a target routed layer"
+        );
+    }
+    (0..world)
+        .map(|rank| {
+            let mut bound = BTreeMap::new();
+            let mut required = Vec::new();
+            for &layer in layers {
+                let slice = LingLayerSlice::from_meta(cfg, layer, world, rank)?;
+                let key = LingBankKey::new(slice, role, format);
+                required.push(key);
+                bound.insert(
+                    layer,
+                    LingLayerBinding {
+                        slice,
+                        key,
+                        bank_index: 0,
+                    },
+                );
+            }
+            required.sort_unstable();
+            required.dedup();
+            for binding in bound.values_mut() {
+                binding.bank_index = required.binary_search(&binding.key).expect("collected layer key");
+            }
+            Ok(LingRankBanks { layers: bound, required })
+        })
+        .collect()
+}
+
 /// [`checkpoint_ling_bank_recipe`] over an already parsed config.
 pub fn ling_bank_recipe(
     cfg: &Ling3Config,
@@ -117,20 +187,8 @@ pub fn ling_bank_recipe_meta(
     rtx: LingHome<'_>,
     spark: LingHome<'_>,
 ) -> Result<LingLayerBankRecipe> {
-    ensure!(
-        (cfg.hidden, cfg.experts, cfg.topk, cfg.moe_intermediate) == (4096, 512, 8, 1280),
-        "Ling packages require hidden=4096 experts=512 topk=8 moe_intermediate=1280"
-    );
-    for (home, role, max_world) in [(rtx, LingRoutedRole::Rtx, 2), (spark, LingRoutedRole::Spark, 8)] {
-        ensure!(
-            home.world <= max_world && (home.world == 0) == home.layers.is_empty(),
-            "invalid Ling {role:?} world or empty assignment"
-        );
-        ensure!(
-            home.layers.windows(2).all(|pair| pair[0] < pair[1]),
-            "Ling {role:?} layers must be strictly increasing"
-        );
-    }
+    let rtx_ranks = ling_rank_banks_meta(cfg, LingRoutedRole::Rtx, format, rtx.world, rtx.layers)?;
+    let spark_ranks = ling_rank_banks_meta(cfg, LingRoutedRole::Spark, format, spark.world, spark.layers)?;
     // Preserve duplicates so an overlap cannot mask a missing layer.
     let mut assigned = [rtx.layers, spark.layers].concat();
     assigned.sort_unstable();
@@ -138,37 +196,9 @@ pub fn ling_bank_recipe_meta(
         assigned == cfg.routed_layers(),
         "Ling homes must partition routed target layers"
     );
-
-    let ranks = |home: LingHome<'_>, role| {
-        (0..home.world)
-            .map(|rank| {
-                let mut layers = BTreeMap::new();
-                let mut required = Vec::new();
-                for &layer in home.layers {
-                    let slice = LingLayerSlice::from_meta(cfg, layer, home.world, rank)?;
-                    let key = LingBankKey::new(slice, role, format);
-                    required.push(key);
-                    layers.insert(
-                        layer,
-                        LingLayerBinding {
-                            slice,
-                            key,
-                            bank_index: 0,
-                        },
-                    );
-                }
-                required.sort_unstable();
-                required.dedup();
-                for binding in layers.values_mut() {
-                    binding.bank_index = required.binary_search(&binding.key).expect("collected layer key");
-                }
-                Ok(LingRankBanks { layers, required })
-            })
-            .collect::<Result<Vec<_>>>()
-    };
     Ok(LingLayerBankRecipe {
-        rtx: ranks(rtx, LingRoutedRole::Rtx)?,
-        spark: ranks(spark, LingRoutedRole::Spark)?,
+        rtx: rtx_ranks,
+        spark: spark_ranks,
     })
 }
 

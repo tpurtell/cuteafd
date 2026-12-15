@@ -344,24 +344,27 @@ def _fixture_build(identity, work, root, links, revision, tree):
     ling.seal_link_receipt(payload, root, links, plan)
 
 
-def test_nextn_kit_installs_one_rtx_bank_and_the_slot_check_verifies_it(tmp_path, monkeypatch):
-    package = _script("scripts/build/package-ling3-spark.py", "_ling_nextn_kit")
+def test_rtx_kit_installs_all_rtx_banks_and_the_slot_check_verifies_it(tmp_path, monkeypatch):
+    package = _script("scripts/build/package-ling3-spark.py", "_ling_rtx_kit")
     monkeypatch.setattr(package, "build_bank", _fixture_build)
     monkeypatch.setattr(package, "link_args", lambda _: LINK_ARGS)
     path = tmp_path / "PROGRAMS.json"
-    write_json(path, dict(schema=1, programs=[dict(family="ling3")]))
-    scopes = _script("scripts/lib/wip_aot_scopes.py", "_ling_nextn_scopes")
-    with pytest.raises(ValueError, match="NextN kit"):
+    write_json(path, dict(schema=1, programs=[dict(family="ling3"), dict(family="ling32")]))
+    scopes = _script("scripts/lib/wip_aot_scopes.py", "_ling_rtx_scopes")
+    with pytest.raises(ValueError, match="RTX kit"):
         scopes.check_programs("ling3", path)
-    package.package_nextn(path, tmp_path)
-    package.package_nextn(path, tmp_path)  # A rebuild replaces the kit.
-    kit = package.verify_nextn(path)
+    package.package_rtx(path, tmp_path)
+    package.package_rtx(path, tmp_path)  # A rebuild replaces the kit.
+    kit = package.verify_rtx(path)
     assert json.loads((tmp_path / "ling3/rtx/kit.json").read_text()) == kit
-    assert [(b["directory"], b["key"]["role"]) for b in kit["banks"]] == [("fp8-ling3/rtx/tp1-w1280-once0-v1", "rtx")]
+    expected_dirs = sorted(b.artifact_directory for b in package.rtx_banks())
+    assert len(expected_dirs) == 8
+    assert [(b["directory"], b["key"]["role"]) for b in kit["banks"]] == [(d, "rtx") for d in expected_dirs]
     scopes.check_programs("ling3", path)
-    (tmp_path / "ling3" / kit["banks"][0]["directory"] / "libcuteafd_fp8moe.so").write_bytes(b"altered")
+    fp8_bank = next(b for b in kit["banks"] if b["key"]["format"] == "fp8")
+    (tmp_path / "ling3" / fp8_bank["directory"] / "libcuteafd_fp8moe.so").write_bytes(b"altered")
     with pytest.raises(ValueError, match="differ from"):
-        package.verify_nextn(path)
+        package.verify_rtx(path)
 
 
 def test_spark_union_installs_and_verifies_all_class_receipts(tmp_path, monkeypatch):
@@ -378,18 +381,19 @@ def test_spark_union_installs_and_verifies_all_class_receipts(tmp_path, monkeypa
     kit = spark.verify(path, worlds)
     assert union == dict(original, ling3_spark=kit)
     assert not (tmp_path / "ling3/spark/kit.json").exists()
-    assert len(kit["banks"]) == 28
+    assert len(kit["banks"]) == 42
     for world, widths in {2: [640], 3: [384, 512], 4: [256, 384], 6: [128, 256]}.items():
         for width in widths:
             for cls in ling.CLASSES:
-                key = dict(role="spark", format="exl3-k45-mul1", world=world, width=width, activation_class=cls)
-                programs = {b["identity"]["capacity"]: b for b in kit["banks"] if b["key"] == key}
-                assert set(programs) == {80, 2752}
-                for capacity, bank in programs.items():
-                    identity = ling.LingDecodeIdentity(**key, prefill=capacity == 2752)
-                    assert bank["native_words"] == identity.native_words()
-                    assert bank["identity"] == identity.identity()
-                    assert bank["directory"] == identity.artifact_directory
+                for fmt, capacities in (("exl3-k45-mul1", {80, 2752}), ("fp8", {64})):
+                    key = dict(role="spark", format=fmt, world=world, width=width, activation_class=cls)
+                    programs = {b["identity"]["capacity"]: b for b in kit["banks"] if b["key"] == key}
+                    assert set(programs) == capacities
+                    for capacity, bank in programs.items():
+                        identity = ling.LingDecodeIdentity(**key, prefill=capacity == 2752)
+                        assert bank["native_words"] == identity.native_words()
+                        assert bank["identity"] == identity.identity()
+                        assert bank["directory"] == identity.artifact_directory
     subprocess.run([sys.executable, str(ROOT / "scripts/build/package-ling3-spark.py"),
                     "--verify", "--manifest", str(path), "--worlds", "2,3,4,6"], check=True)
     scopes = _script("scripts/lib/wip_aot_scopes.py", "_ling_wip_scopes")

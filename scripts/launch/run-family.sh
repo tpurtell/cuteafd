@@ -1796,11 +1796,9 @@ if [[ "$family" == ling3 ]]; then
   attention_precision_args=()
   [[ "$(get PREFIX_PARTIAL off)" == off ]] || release_die "Ling requires exact prefix frontiers (PREFIX_PARTIAL=off)"
   [[ "$(get PREFILL_WAVES 1)" =~ ^[1-3]$ ]] || release_die "Ling PREFILL_WAVES must be 1 to 3"
-  # Serve binds every routed layer on the Sparks; the plan gets the same pin.
-  case "$(get RTX_EXPERT_LAYERS auto)" in
-    auto|0) cfg[RTX_EXPERT_LAYERS]=0 ;;
-    *) release_die "Ling serves every routed layer from the Sparks (RTX_EXPERT_LAYERS=auto or 0)" ;;
-  esac
+  ling_local_layers="$(get RTX_EXPERT_LAYERS auto)"
+  [[ "$ling_local_layers" == auto || "$ling_local_layers" == all || "$ling_local_layers" =~ ^[0-9]+$ ]] ||
+    release_die "Ling RTX_EXPERT_LAYERS is auto, all or a fixed routed-layer count, not $ling_local_layers"
 fi
 if [[ "$family" == qwen4_moe ]]; then
   case "$audio" in
@@ -1874,7 +1872,7 @@ if [[ "$family" == ergo ]]; then
   count_explicit=1
 fi
 if [[ "$family" == ling3 ]]; then
-  [[ "$backend" != local && "$ranks" =~ ^[1-8]$ ]] || release_die "Ling needs 1–8 Spark ranks for its routed experts"
+  [[ "$ranks" =~ ^[0-8]$ ]] || release_die "Ling supports 0–8 Spark ranks"
   count_explicit=1
 fi
 if [[ "$family" == qwen4_moe ]]; then
@@ -2109,44 +2107,10 @@ fi
 if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
 if [[ "$family" == inkling2_mini && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dflash2; fi
 if [[ "$family" == lfm3 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
-# Ling-3.2-flash drafts with its bundled native NextN layer by default when layer-N eh_proj weights exist (#516);
-# explicit SPECULATOR=off serves without it.
-if [[ "$family" == ling3 && ( -z "$speculator" || "$speculator" == auto ) ]]; then
-  speculator=off
-  if python3 -c '
-import json, os, struct, sys
-snap, cfg_name = sys.argv[1], sys.argv[2]
-cfg = json.load(open(os.path.join(snap, cfg_name)))
-layers = (cfg.get("text_config") or cfg).get("num_hidden_layers")
-if type(layers) is not int or layers <= 0:
-    sys.exit(1)
-target = f"model.layers.{layers}.eh_proj.weight"
-idx = os.path.join(snap, "model.safetensors.index.json")
-if os.path.isfile(idx):
-    wm = json.load(open(idx)).get("weight_map") or {}
-    sys.exit(0 if target in wm else 1)
-for name in sorted(os.listdir(snap)):
-    if not name.endswith(".safetensors"):
-        continue
-    path = os.path.join(snap, name)
-    if not os.path.isfile(path):
-        continue
-    with open(path, "rb") as f:
-        raw = f.read(8)
-        if len(raw) != 8:
-            continue
-        n = struct.unpack("<Q", raw)[0]
-        if n > (64 << 20):
-            continue
-        hdr = json.loads(f.read(n))
-    if target in hdr:
-        sys.exit(0)
-sys.exit(1)
-' "$snapshot" "$selected_config"; then
-    speculator=mtp
-    echo "note: Ling drafts with native MTP (default depth 3); SPECULATOR=off disables it" >&2
-  fi
-fi
+# Ling-3.2-flash resolves SPECULATOR=auto after coordinator GPUs are known:
+# 1 RTX defaults to native MTP when layer-N eh_proj weights exist (#516);
+# 2 RTX defaults to off (NextN MTP is single-GPU only; explicit SPECULATOR=mtp refuses).
+if [[ "$family" == ling3 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=auto; fi
 # Qwen resolves auto in the planner: dense Qwen4 after expert admission, Qwen4 MoE to
 # native MTP on qualified non-BMS FP8 layouts unless the launcher selects DFlash2 below.
 if [[ ( "$family" == qwen4 || "$family" == qwen4_moe ) && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=auto; fi
@@ -2213,7 +2177,7 @@ case "$family:$speculator" in
   qwen4:mtp|qwen4:auto|qwen4_moe:mtp|qwen4_moe:auto|qwen4_moe:dflash2) ;;
   glm5:dspark) [[ "$checkpoint_family" == mistral_large4 ]] ||
     { echo "SPECULATOR=dspark does not apply to $family" >&2; exit 2; } ;; # The MTP layer's experts stay local even with Spark backbone experts.
-  *:off|ergo:dspark|qwen3_5:dspark|qwen3_5:mtp|ling3:mtp|glm5:dflash2|glm5_flash:dflash2|glm5_flash:dspark|mimo_v2:dflash2|mimo_v2:mtp|kimi_k3:dflash2|kimi_k3:dspark|step5:mtp|muse_spark:dflash2|deepseek_v4:dspark) ;;
+  *:off|ergo:dspark|qwen3_5:dspark|qwen3_5:mtp|ling3:auto|ling3:mtp|glm5:dflash2|glm5_flash:dflash2|glm5_flash:dspark|mimo_v2:dflash2|mimo_v2:mtp|kimi_k3:dflash2|kimi_k3:dspark|step5:mtp|muse_spark:dflash2|deepseek_v4:dspark) ;;
   *) echo "SPECULATOR=$speculator does not apply to $family" >&2; exit 2 ;;
 esac
 draft_args=()
@@ -2261,6 +2225,44 @@ if [[ "$family" == qwen4_moe && "$speculator" == auto && "$ranks" == 0 ]]; then
     echo "note: Qwen4 MoE on $qwen4_moe_coordinators RTX with no Spark experts and BMS $kv_cache drafts with DFlash2 ($qwen4_bms_drafter); SPECULATOR=off overrides it" >&2
   else
     echo "note: Qwen4 MoE on $qwen4_moe_coordinators RTX with no Spark experts drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it" >&2
+  fi
+fi
+ling3_coordinators=1
+[[ ${#RELEASE_COORDINATOR_GPU_INDICES[@]} -lt 2 || "$split" == off ]] || ling3_coordinators=2
+if [[ "$family" == ling3 && "$speculator" == auto ]]; then
+  speculator=off
+  if ((ling3_coordinators == 1)) && python3 -c '
+import json, os, struct, sys
+snap, cfg_name = sys.argv[1], sys.argv[2]
+cfg = json.load(open(os.path.join(snap, cfg_name)))
+layers = (cfg.get("text_config") or cfg).get("num_hidden_layers")
+if type(layers) is not int or layers <= 0:
+    sys.exit(1)
+target = f"model.layers.{layers}.eh_proj.weight"
+idx = os.path.join(snap, "model.safetensors.index.json")
+if os.path.isfile(idx):
+    wm = json.load(open(idx)).get("weight_map") or {}
+    sys.exit(0 if target in wm else 1)
+for name in sorted(os.listdir(snap)):
+    if not name.endswith(".safetensors"):
+        continue
+    path = os.path.join(snap, name)
+    if not os.path.isfile(path):
+        continue
+    with open(path, "rb") as f:
+        raw = f.read(8)
+        if len(raw) != 8:
+            continue
+        n = struct.unpack("<Q", raw)[0]
+        if n > (64 << 20):
+            continue
+        hdr = json.loads(f.read(n))
+    if target in hdr:
+        sys.exit(0)
+sys.exit(1)
+' "$snapshot" "$selected_config"; then
+    speculator=mtp
+    echo "note: Ling drafts with native MTP (default depth 3); SPECULATOR=off disables it" >&2
   fi
 fi
 # Check KEY=VALUE records this build may not serve with the launch plan's own Rust resolver
@@ -2791,7 +2793,7 @@ if [[ $family == ergo ]]; then
 fi
 if [[ $family == ling3 ]]; then
   release_kv_cache ling_kv MLA_KV_CACHE
-  family_args+=(--mla-kv-cache "$ling_kv" --rtx-expert-layers "$(get RTX_EXPERT_LAYERS)" --prefix-partial off)
+  family_args+=(--mla-kv-cache "$ling_kv" --rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)" --prefix-partial off)
 fi
 if [[ $family == minimax_m3 ]]; then
   release_kv_cache minimax_kv GQA_KV_CACHE
@@ -2945,7 +2947,7 @@ fi
 split_hint=""
 split_opt_in=""
 case "$family:$model_type" in
-  deepseek_v4:*|glm5:*|glm5_flash:*|mimo_v2:mimo_v2|mimo_v2:mimo_v2_flash|kimi_k3:*|step5:*|muse_spark:*|minimax_m3:*|inkling2:*|hy4_flash:*|hy4:*|ernie55_flash:*|lfm3:*|ergo:*) ;;
+  deepseek_v4:*|glm5:*|glm5_flash:*|mimo_v2:mimo_v2|mimo_v2:mimo_v2_flash|kimi_k3:*|step5:*|muse_spark:*|minimax_m3:*|inkling2:*|hy4_flash:*|hy4:*|ernie55_flash:*|lfm3:*|ergo:*|ling3:*) ;;
   qwen4:*|qwen4_moe:*|qwen3_5:*) ;; # Shared admission selects contiguous whole-layer owners.
   mimo_v2:*) split_hint="add MiMo head-split attention/projection kernels for $model_type" ;;
   *) split_hint="add coordinator head-split kernels for $model_type" ;;
@@ -2971,6 +2973,10 @@ if [[ -n "$second" && "$split" != off ]]; then
       [[ "$attention_placement" != heads ]] || release_die "Qwen dual owns whole layers; head-split attention is not implemented"
       attention_placement=layers
     fi
+    if [[ "$family" == ling3 ]]; then
+      [[ "$attention_placement" != heads ]] || release_die "Ling on two RTX places MLA in alternating whole layers; ATTENTION_PLACEMENT=heads is unsupported (leave auto or use layers)"
+      attention_placement=layers
+    fi
     coordinator_uuids=("${RELEASE_COORDINATOR_GPU_UUIDS[@]:0:2}")
     head_split=1
     family_args+=(--device 0 --split-device 1)
@@ -2989,7 +2995,10 @@ if [[ "$family" == lfm3 ]]; then
   [[ -z "$decode_lanes" || "$decode_lanes" == 1 ]] || release_die "LFM3 supports one decode lane"
 fi
 if [[ "$family" == ling3 ]]; then
-  ((explicit_split == 0 && head_split == 0)) || release_die "Ling serves from one coordinator GPU (RTX_GPUS=1)"
+  [[ "$attention_placement" != layers || "$head_split" == 1 ]] ||
+    release_die "Ling ATTENTION_PLACEMENT=layers requires two RTX coordinator GPUs (use auto or heads on one RTX)"
+  [[ "$speculator" != mtp || "$head_split" == 0 ]] ||
+    release_die "Ling native MTP requires one coordinator GPU (set SPECULATOR=off on two RTX)"
   [[ "$speculator" != mtp || "$(get SPECULATOR_DEPTH "$mtp_depth")" =~ ^[1-3]$ ]] || release_die "Ling SPECULATOR_DEPTH must be 1 to 3"
   [[ -z "$decode_lanes" || "$decode_lanes" == 1 ]] || release_die "Ling supports one decode lane"
 fi

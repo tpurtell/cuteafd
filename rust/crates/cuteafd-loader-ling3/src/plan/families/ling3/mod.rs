@@ -24,7 +24,7 @@ pub mod tests;
 pub struct Ling3;
 pub static LING3: Ling3 = Ling3;
 
-pub const PACKAGE_FP8: &str = "ling3:fp8";
+pub const PACKAGE_FP8: &str = cuteafd_loader_placement::placement::shared_helpers::LING3_FP8_PACKAGE;
 pub const PACKAGE_EXL3: &str = cuteafd_loader_placement::placement::shared_helpers::LING3_EXL3_PACKAGE;
 
 /// How one logical weight is stored.
@@ -340,22 +340,42 @@ fn spec(cfg: &Ling3Config, mtp: bool, vision: bool, checkpoint: &Checkpoint) -> 
 /// Prefill units the Ling executor keeps in flight (the shared depth; four is refused).
 pub const MAX_PREFILL_WAVES: u64 = 3;
 
-/// The executor's prefill capacities with `spark_ranks` expert ranks: the Spark class banks' one wide
-/// program bounds the unit (its time follows the live rows, so no narrower one exists, #755); without
-/// Sparks the family's shared limits apply.
-pub fn prefill_limits(spark_ranks: usize) -> PrefillLimits {
+/// The executor's prefill capacities with `spark_ranks` expert ranks: EXL3 Spark class banks ship
+/// a wide m2752 program (its time follows live rows, #755), while official FP8 Spark class banks
+/// ship fixed m64 (`LingFixed64::FP8_CAPACITY`); without Sparks the family's shared limits apply.
+pub fn prefill_limits_for(spark_ranks: usize, fp8: bool) -> PrefillLimits {
     let shared = PrefillLimits { max_waves: MAX_PREFILL_WAVES, ..Family::prefill_limits(&LING3) };
     if spark_ranks == 0 { return shared; }
+    if fp8 {
+        const FP8_CAP: u32 = cuteafd_core::expert_geometry::LingFixed64::FP8_CAPACITY as u32;
+        return PrefillLimits { max_unit_rows: FP8_CAP.into(), capacities: &[FP8_CAP], ..shared };
+    }
     PrefillLimits { max_unit_rows: SPARK_PREFILL_CAPACITY.into(), capacities: &[SPARK_PREFILL_CAPACITY], ..shared }
 }
 
-/// The Spark workers' typed executions: decode runs the fixed m80 export, prefill units the m80 or
-/// wide export that covers them.
+/// The executor's prefill capacities for EXL3 Spark class banks (m2752 wide unit, #755), or shared
+/// limits when `spark_ranks == 0`.
+pub fn prefill_limits(spark_ranks: usize) -> PrefillLimits {
+    prefill_limits_for(spark_ranks, false)
+}
+
+/// The Spark workers' typed executions for EXL3 K4 class banks: decode runs the fixed m80 export,
+/// prefill units the m80 or wide m2752 export that covers them.
 pub fn spark_executions(decode_rows: u32, unit_rows: u64, waves: u64)
     -> Result<cuteafd_core::spark_executions::SparkExecutions> {
     let decode = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY as u32;
     ensure!(decode_rows <= decode, "Ling Spark banks decode at most {decode} rows, not {decode_rows}");
     cuteafd_loader_plan::plan::spark_executions::admit_family("ling3", &[decode, SPARK_PREFILL_CAPACITY], Some(decode_rows),
+        unit_rows, waves)
+}
+
+/// The Spark workers' typed executions for official FP8 class banks: decode and every prefill unit
+/// run the fixed m64 export (`LingFixed64::FP8_CAPACITY = 64`).
+pub fn spark_executions_fp8(decode_rows: u32, unit_rows: u64, waves: u64)
+    -> Result<cuteafd_core::spark_executions::SparkExecutions> {
+    let export = cuteafd_core::expert_geometry::LingFixed64::FP8_CAPACITY as u32;
+    ensure!(decode_rows <= export, "Ling FP8 Spark banks decode at most {export} rows, not {decode_rows}");
+    cuteafd_loader_plan::plan::spark_executions::admit_family("ling3", &[export], Some(decode_rows),
         unit_rows, waves)
 }
 

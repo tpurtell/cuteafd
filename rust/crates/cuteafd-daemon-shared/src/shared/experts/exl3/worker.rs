@@ -696,7 +696,7 @@ impl<'a> Exl3Worker<'a> {
     /// manifest with every shared buffer at its widest bank's bytes. A rank whose
     /// rotated windows have two widths (TP4: 256 and 384) sizes its FC1 planes by
     /// the wider; names, dtypes, aliases and zeroing must agree across banks.
-    fn bank_workspace(manifests: &[serde_json::Value]) -> Result<serde_json::Value> {
+    pub(crate) fn bank_workspace(manifests: &[serde_json::Value]) -> Result<serde_json::Value> {
         const LAYOUT: [&str; 3] = ["dtype", "allocation", "zero_on_create"];
         let mut shared = manifests.first().context("Ling EXL3 worker has no banks")?.clone();
         for manifest in &manifests[1..] {

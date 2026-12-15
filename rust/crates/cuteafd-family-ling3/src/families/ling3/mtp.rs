@@ -515,7 +515,7 @@ impl<'a> LingMtp<'a> {
         let input = l.input()?;
         // SAFETY: input, routes and the shared output were written on this stream; `x` is free
         // as the F32 narrowing target once the owner read its rows (stream order).
-        unsafe { experts.local(l.library, &l.k.add, layer, rows, input, (ids, weights), l.shared_output()?,
+        unsafe { experts.local(0, l.library, &l.k.add, layer, rows, input, (ids, weights), Some(l.shared_output()?),
             l.delta()?, input, self.cfg.hidden, l.stream)? };
         self.tail_section(t, &l, rows)?;
         Ok(DeviceLogits { ptr: t.logits.ptr, rows, vocab: t.vocab, stride: t.vocab, stream: l.stream, greedy: None })

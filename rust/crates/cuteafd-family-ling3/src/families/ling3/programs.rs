@@ -120,6 +120,8 @@ pub struct LingPrograms {
     pub prefill: Phase,
     /// Verify-by-replay commit at `DECODE_ROWS`.
     pub kda_commit: Program,
+    /// BF16 -> FP8-K32 wire-row quantizer for official FP8 Spark ingress (`{ling3,ling32}_expert_input_quant`).
+    pub expert_input_quant: Program,
     pub bms: Option<BmsWriters>,
 }
 
@@ -137,7 +139,7 @@ impl LingPrograms {
     pub fn all(&self) -> std::collections::BTreeSet<&Program> {
         let bms = self.bms.iter().flat_map(|w| [&w.open_write, &w.seal, &w.seal_from]);
         self.decode.all().chain(self.live.iter().flat_map(Phase::all)).chain(self.prefill.all())
-            .chain([&self.kda_commit]).chain(bms).collect()
+            .chain([&self.kda_commit, &self.expert_input_quant]).chain(bms).collect()
     }
 }
 
@@ -234,6 +236,7 @@ pub fn programs(resolved: &Resolved, cfg: &Ling3Config) -> Result<LingPrograms, 
         prefill: names.phase(MAX_PREFILL_ROWS, false, false)?,
         kda_commit: Program(ProjectedKdaCommit::ling3_program_name(names.kda_heads, decode_rows,
             names.state)?),
+        expert_input_quant: Program(format!("{family}_expert_input_quant")),
         bms,
     })
 }
@@ -313,7 +316,8 @@ mod tests {
         }
         if EXPORTED_FFN_GLUE.contains(&base) { return true; }
         ["ling3_kda_core_m", "ling32_kda_core_m", "ling3_kda_commit_m", "ling32_kda_commit_m", "ling3_mla_",
-            "ling3_dense_mla_", "ling3_bf16_projection_k4096_n64", "ling32_bf16_projection_k4096_n32"]
+            "ling3_dense_mla_", "ling3_bf16_projection_k4096_n64", "ling32_bf16_projection_k4096_n32",
+            "ling3_expert_input_quant", "ling32_expert_input_quant"]
             .iter().any(|stem| base.starts_with(stem))
     }
 
@@ -324,6 +328,7 @@ mod tests {
         let d = &p.decode;
         assert_eq!(d.kda_core.name(), "ling3_kda_core_m64");
         assert_eq!(p.kda_commit.name(), "ling3_kda_commit_m64");
+        assert_eq!(p.expert_input_quant.name(), "ling3_expert_input_quant");
         assert_eq!(d.kda_member.name(), "native_attention_n8192_k4096_m64");
         assert_eq!(d.norm.name(), "ling3_rmsnorm_h4096");
         assert_eq!(d.router.name(), "ling3_bf16_projection_k4096_n512_f32_comp");
@@ -369,6 +374,7 @@ mod tests {
         let d = &p.decode;
         assert_eq!(d.kda_core.name(), "ling32_kda_core_m128_bf16");
         assert_eq!(p.kda_commit.name(), "ling32_kda_commit_m128_bf16");
+        assert_eq!(p.expert_input_quant.name(), "ling32_expert_input_quant");
         assert_eq!(p.prefill.kda_core.name(), "ling32_kda_core_m4096_bf16");
         assert_eq!(d.kda_member.name(), "native_attention_n4096_k4096_m128");
         assert_eq!(d.router.name(), "ling32_bf16_projection_k4096_n512_f32_comp");

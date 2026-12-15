@@ -216,7 +216,8 @@ fn settings(cfg: &Ling3Config, slots: u64, marks: u64, decode_rows: u64, record:
         device_sampling: true,
         decode_rows, prefill: p::PrefillShape { rows: 1024, waves: 2 }, record, state: KdaState::F32,
         onboard: p::Pin::Auto, mtp: true, vision: false, graphs: true, host_prefix: None,
-        replies: Default::default(), weight_limit: None, peer_diagnostics: false }
+        replies: Default::default(), spark_ingress: cuteafd_core::SparkIngress::Bf16,
+        weight_limit: None, peer_diagnostics: false }
 }
 
 fn budgets(gpus: usize, sparks: usize, spark_bytes: u64) -> Vec<p::Budget> {
@@ -530,9 +531,25 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
     assert_eq!(spec["artifact_requirements"]["spark_packages"], json!({}));
     assert_eq!(spec["spark_roles"][0]["layers"].as_array().unwrap().len(), 68);
     assert_eq!((&spec["executable"], &spec["wip_launchable"]), (&json!(false), &json!(true)), "Planned: WIP launches only");
-    // Layouts serve binds no owners for stay sizing-only.
+    // Layouts served by #768 + #508: 1 or 2 RTX, RTX onboarding (including TP2 and 1-RTX MTP), and official FP8.
     use cuteafd_loader_plan::{plan::MediaMode::Auto, plan::MediaMode::Off};
-    for (gpus, sparks, onboard, mtp, vision) in [(1, 4, 1, 0, Off), (2, 4, 0, 1, Off), (2, 4, 0, 0, Off), (1, 4, 0, 0, Auto)] {
+    for (gpus, sparks, onboard, mtp) in [(1, 4, 1, 0), (1, 4, 1, 1), (2, 4, 0, 0), (2, 4, 2, 0)] {
+        let mut options = cluster(gpus, sparks);
+        options.vision = Off;
+        let layout = options.layout.as_mut().unwrap();
+        (layout.native_mtp_layers, layout.onboard) = (mtp, Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(onboard)));
+        let report = input.plan(&options).unwrap();
+        assert!(report.sizing_admitted && report.wip_launchable(),
+            "{gpus} RTX + {sparks} Sparks onboard {onboard} mtp {mtp}: {:?}", report.hints);
+        assert_eq!(report.onboard_layers, Some(onboard));
+        assert_eq!(report.attention_placement, if gpus == 1 {
+            cuteafd_loader_placement::placement::AttentionPlacement::Heads
+        } else {
+            cuteafd_loader_placement::placement::AttentionPlacement::Layers
+        });
+    }
+    // Layouts serve binds no owners for (2-RTX MTP, vision) stay sizing-only.
+    for (gpus, sparks, onboard, mtp, vision) in [(2, 4, 0, 1, Off), (1, 4, 0, 0, Auto)] {
         let mut options = cluster(gpus, sparks);
         options.vision = vision;
         let layout = options.layout.as_mut().unwrap();
@@ -564,11 +581,28 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
     for record in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
         assert!(!launchable(SparkReplyFormats::default(), record), "{record:?}");
     }
-    // The official FP8 experts have no Spark backend.
+    // Official FP8 class banks are admitted in deployment alongside EXL3 K4; unknown packages stay refused.
     served.experts.as_mut().unwrap().package = super::PACKAGE_FP8.into();
+    let fp8_spec = serde_json::to_value(
+        cuteafd_loader_plan::plan::deployment::DeploymentSpec::from_report(&served, &deployment).unwrap()
+    ).unwrap();
+    assert_eq!(fp8_spec["spark_expert_world"], 4);
+    assert_eq!(fp8_spec["artifact_requirements"]["spark_packages"], json!({}));
+    served.experts.as_mut().unwrap().package = "ling3:unknown".into();
     let refusal = cuteafd_loader_plan::plan::deployment::DeploymentSpec::from_report(&served, &deployment).err().unwrap();
     assert_eq!(refusal.downcast_ref::<cuteafd_loader_placement::plan::experts_core::SparkRecipeRefusal>(),
-        Some(&cuteafd_loader_placement::plan::experts_core::SparkRecipeRefusal::UnknownPackage(super::PACKAGE_FP8.into())));
+        Some(&cuteafd_loader_placement::plan::experts_core::SparkRecipeRefusal::UnknownPackage("ling3:unknown".into())));
+    // Official FP8 inventory on 2x RTX + 8 Sparks admits with auto onboarding and Layers attention.
+    let mut fp8_opts = cluster(2, 8);
+    fp8_opts.vision = Off;
+    let fp8_layout = fp8_opts.layout.as_mut().unwrap();
+    fp8_layout.native_mtp_layers = 0;
+    fp8_layout.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Auto);
+    let fp8_report = source.plan(&fp8_opts).unwrap();
+    assert!(fp8_report.fits && fp8_report.sizing_admitted && fp8_report.wip_launchable(),
+        "FP8 2xRTX + 8 Sparks: {:?}", fp8_report.hints);
+    assert_eq!(fp8_report.attention_placement, cuteafd_loader_placement::placement::AttentionPlacement::Layers);
+    assert!(fp8_report.onboard_layers.unwrap_or(0) > 0, "auto onboarding places routed layers on 2x RTX");
 }
 
 // Review #1483 R1 findings, one named test each.
@@ -627,8 +661,8 @@ fn step_workspace_budgets_the_widest_shared_or_dense_ffn() {
     }
 }
 
-/// R1 #4: two RTX always alternate whole MLA layers; an explicit Heads request
-/// is refused, while the automatic and Layers requests plan Layers.
+/// R1 #4 & #768 R1 #3: two RTX always alternate whole MLA layers (explicit Heads refused),
+/// while one RTX keeps whole-owned layers (explicit Layers refused rather than rewritten to Heads).
 #[test]
 fn explicit_heads_attention_on_two_rtx_is_refused() {
     let dir = tiny_snapshot(false);
@@ -644,10 +678,103 @@ fn explicit_heads_attention_on_two_rtx_is_refused() {
         assert!(report.fits, "{requested:?}: {:?}", report.hints);
         assert_eq!(report.attention_placement, cuteafd_loader_placement::placement::AttentionPlacement::Layers);
     }
-    // One RTX keeps Heads.
+    // One RTX accepts automatic and explicit Heads, and fails closed on explicit Layers.
     let mut options = cluster(1, 2);
-    options.attention_placement = Some(cuteafd_loader_placement::placement::AttentionPlacement::Heads);
-    assert!(input.plan(&options).unwrap().fits);
+    for requested in [None, Some(cuteafd_loader_placement::placement::AttentionPlacement::Heads)] {
+        options.attention_placement = requested;
+        let report = input.plan(&options).unwrap();
+        assert!(report.fits, "{requested:?}: {:?}", report.hints);
+        assert_eq!(report.attention_placement, cuteafd_loader_placement::placement::AttentionPlacement::Heads);
+    }
+    options.attention_placement = Some(cuteafd_loader_placement::placement::AttentionPlacement::Layers);
+    let refused = input.plan(&options).unwrap();
+    assert!(!refused.fits && refused.hints.iter().any(|h| h.what.contains("layers") && h.what.contains("two")),
+        "{:?}", refused.hints);
+}
+
+/// #768 R1 #4: native serving admission distinguishes coordinator exported decode shapes (64/128)
+/// from Spark export ceilings (m80 EXL3 / m64 FP8) and applies compressed-reply restrictions only
+/// when Sparks actually serve.
+#[test]
+fn native_serving_admission_checks_coordinator_shapes_and_spark_only_replies() {
+    use cuteafd_core::spark_reply::{SparkReplyFormat, SparkReplyFormats};
+    let exl3_dir = tempfile::tempdir().unwrap();
+    let mut exl3_cfg = tiny_config();
+    exl3_cfg["quantization_config"] = json!({"quant_method": "exl3", "format": "exl3", "bits": 4, "codebook": "mul1",
+        "native_quantization_config": {"quant_method": "fp8", "activation_scheme": "dynamic",
+            "weight_block_size": [128, 128], "modules_to_not_convert": []}});
+    testing::write_snapshot(exl3_dir.path(), &exl3_cfg, &tiny_tensors(false, true), None);
+    let fp8_dir = tiny_snapshot(false);
+
+    let compressed_prefill = SparkReplyFormats { prefill: Some(SparkReplyFormat::Fp8), decode: None };
+    let compressed_decode = SparkReplyFormats { prefill: None, decode: Some(SparkReplyFormat::Nvfp4) };
+
+    for (label, path) in [("fp8", fp8_dir.path()), ("exl3", exl3_dir.path())] {
+        let input = PlanInput::open_with_families(path, crate::FAMILIES).unwrap();
+        let plan_report = |gpus: usize, sparks: usize, decode_rows: u32, concurrency: u64, replies: SparkReplyFormats| {
+            let mut options = cluster(gpus, sparks);
+            options.vision = cuteafd_loader_plan::plan::MediaMode::Off;
+            options.decode_rows = Some(decode_rows);
+            let layout = options.layout.as_mut().unwrap();
+            layout.native_mtp_layers = 0;
+            layout.concurrency = concurrency;
+            layout.decode_rows = decode_rows;
+            layout.spark_reply_formats = replies;
+            layout.onboard = Some(if sparks == 0 {
+                cuteafd_loader_placement::placement::OnboardSetting::All
+            } else {
+                cuteafd_loader_placement::placement::OnboardSetting::Layers(0)
+            });
+            input.plan(&options).unwrap()
+        };
+
+        for gpus in [1usize, 2] {
+            // All-local (0 Sparks): compressed replies do not reject admission; 64 and 128 are exported,
+            // while non-exported shapes < 64 (32, 48) size but stay sizing-only and 65..127 (72, 80, 96) fail check_record.
+            for replies in [SparkReplyFormats::default(), compressed_prefill, compressed_decode] {
+                for (rows, conc) in [(64u32, 16u64), (128, 32)] {
+                    let report = plan_report(gpus, 0, rows, conc, replies);
+                    assert!(report.sizing_admitted && report.wip_launchable(),
+                        "{label} {gpus}xRTX local m{rows} {replies:?}: {:?}", report.hints);
+                }
+            }
+            for sub_export in [32u32, 48] {
+                let report = plan_report(gpus, 0, sub_export, 16, SparkReplyFormats::default());
+                assert!(report.sizing_admitted && !report.wip_launchable(),
+                    "{label} {gpus}xRTX local m{sub_export} is not an exported coordinator decode shape");
+            }
+            for mid_unexported in [72u32, 80, 96] {
+                let report = plan_report(gpus, 0, mid_unexported, 32, SparkReplyFormats::default());
+                assert!(!report.sizing_admitted && !report.wip_launchable(),
+                    "{label} {gpus}xRTX local m{mid_unexported} must be refused");
+            }
+
+            // Spark-served: compressed replies are rejected, only coordinator-exported 64 fits both
+            // coordinator and Spark contracts, non-exported shapes (<64 and 65..=80) are rejected,
+            // and wide 128 sizes but exceeds Spark export ceilings (m80 EXL3 / m64 FP8).
+            let spark64 = plan_report(gpus, 2, 64, 16, SparkReplyFormats::default());
+            assert!(spark64.sizing_admitted && spark64.wip_launchable(),
+                "{label} {gpus}xRTX spark m64: {:?}", spark64.hints);
+            for replies in [compressed_prefill, compressed_decode] {
+                let report = plan_report(gpus, 2, 64, 16, replies);
+                assert!(report.sizing_admitted && !report.wip_launchable(),
+                    "{label} {gpus}xRTX spark compressed {replies:?}: {:?}", report.hints);
+            }
+            for sub_export in [32u32, 48] {
+                let report = plan_report(gpus, 2, sub_export, 16, SparkReplyFormats::default());
+                assert!(report.sizing_admitted && !report.wip_launchable(),
+                    "{label} {gpus}xRTX spark m{sub_export} must not be native-serving-admitted");
+            }
+            for mid_unexported in [72u32, 80] {
+                let report = plan_report(gpus, 2, mid_unexported, 32, SparkReplyFormats::default());
+                assert!(!report.sizing_admitted && !report.wip_launchable(),
+                    "{label} {gpus}xRTX spark m{mid_unexported} must be refused");
+            }
+            let spark128 = plan_report(gpus, 2, 128, 32, SparkReplyFormats::default());
+            assert!(spark128.sizing_admitted && !spark128.wip_launchable(),
+                "{label} {gpus}xRTX spark m128 must exceed Spark export ceiling: {:?}", spark128.hints);
+        }
+    }
 }
 
 /// R1 #5: a capacity witness names only owners live in the failing phase, and
@@ -913,7 +1040,8 @@ fn ling3_reserve_overrides_keep_physical_allowances_and_drop_provisional_spark_r
         decode_rows: 64, prefill: p::PrefillShape { rows: 256, waves: 1 },
         record: cuteafd_core::MlaKvLayout::Bf16, state: KdaState::F32, onboard: p::Pin::Exact(0),
         mtp: true, vision: false, graphs: true, host_prefix: None,
-        replies: Default::default(), weight_limit: None, peer_diagnostics: false,
+        replies: Default::default(), spark_ingress: cuteafd_core::SparkIngress::Bf16,
+        weight_limit: None, peer_diagnostics: false,
     };
     let baseline = recipe::solve(model.cfg(), &inv, &settings, budgets(1, 2, 110 * GIB)).unwrap();
     assert!(baseline.facts.allowances.iter().any(|a|
@@ -972,5 +1100,36 @@ fn worker_transport_matches_admission_once_per_rank() {
                 assert_eq!(plan.facts.allocations.iter().filter(|a| a.id.starts_with(&prefix)).count(), 4);
             }
         }
+    }
+}
+
+#[test]
+fn tp2_stream_slabs_charge_peer_abort_stream_on_both_coordinator_gpus() {
+    let dir = tiny_snapshot(false);
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let c = cfg();
+    // Exact live stream counts per GPU across 1x/2x RTX, 0/4 Sparks, host prefix off/on.
+    assert_eq!(recipe::live_streams(1, 0, 4, true), 6);
+    assert_eq!(recipe::live_streams(1, 0, 4, false), 4);
+    assert_eq!(recipe::live_streams(1, 0, 0, true), 5);
+    assert_eq!(recipe::live_streams(2, 0, 4, true), 7);
+    assert_eq!(recipe::live_streams(2, 1, 4, true), 6);
+    assert_eq!(recipe::live_streams(2, 0, 4, false), 5);
+    assert_eq!(recipe::live_streams(2, 1, 4, false), 4);
+    assert_eq!(recipe::live_streams(2, 0, 0, true), 6);
+    assert_eq!(recipe::live_streams(2, 1, 0, true), 6);
+    // In 2x RTX + 4 Sparks + host prefix, GPU 1 crosses the 5 -> 6 stream slab boundary (4 MiB).
+    let inv = header_inventory(&c, &input, false, 2, 4).unwrap();
+    let mut s = settings(&c, 16, 4, 64, cuteafd_core::MlaKvLayout::Fp8);
+    s.host_prefix = Some((64 << 20, 16 << 20));
+    let contract = recipe::contract(&c, &inv, &s, 1024).unwrap();
+    for (gpu, expected_streams, expected_mib) in [(0usize, 7u64, 4u64), (1, 6, 4)] {
+        let allowance = contract.components.iter().find_map(|component| match &component.kind {
+            p::ComponentKind::PhysicalAllowance(a) if a.location == p::Location::coordinator(gpu as u8)
+                && a.source.starts_with("ling3/driver-stream-slabs/") => Some(a),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing stream-slab allowance for gpu {gpu}"));
+        assert!(allowance.source.contains(&format!("({expected_streams} live streams)")), "{}", allowance.source);
+        assert_eq!(allowance.bytes, expected_mib << 20, "gpu {gpu}");
     }
 }

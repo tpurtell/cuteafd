@@ -77,6 +77,8 @@ pub struct Settings {
     /// Host-tier prefix quota and chunk.
     pub host_prefix: Option<(u64, u64)>,
     pub replies: cuteafd_core::spark_reply::SparkReplyFormats,
+    /// Wire ingress for Spark-hosted routed layers (`Bf16` for EXL3 K4, `Fp8K32` for official FP8).
+    pub spark_ingress: cuteafd_core::SparkIngress,
     pub weight_limit: Option<placement::ResidentWeights>,
     pub peer_diagnostics: bool,
 }
@@ -110,6 +112,14 @@ pub fn page_bytes(cfg: &Ling3Config, s: &Settings, gpu: usize, gpus: usize) -> u
     let mla = MlaPages::new(cfg, gpu, gpus, s.record);
     let mtp = if s.mtp && gpu == head_rank(gpus) { cache::mtp_page_bytes(cfg, s.record) } else { 0 };
     mla.page_bytes() + mtp
+}
+
+/// Peak live CUDA streams per coordinator GPU: compute lane, KDA zeroing,
+/// PrefixCopies, plus PeerExchange abort publisher on a pair, Spark intake
+/// on GPU 0 when Sparks serve, and HostCopyEngine store/restore on every GPU
+/// when host prefix offload is active.
+pub fn live_streams(gpus: usize, gpu: usize, sparks: usize, host_prefix: bool) -> u64 {
+    3 + u64::from(gpus == 2) + u64::from(gpu == 0 && sparks > 0) + 2 * u64::from(host_prefix)
 }
 
 /// Coordinator and Spark components, variables and requirements of one request.
@@ -191,9 +201,11 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             components.push(Component::allocation(Allocation::buffer(&id, location, bytes, live, Category::Kv,
                 "MLA records"), mla_curve(bytes, mla.layers, maximum), false, maximum));
         }
-        // Compute, KDA zeroing and PrefixCopies live even without retention. One
-        // Spark intake on GPU 0 and the host store/restore pair are conditional.
-        let streams = 3 + u64::from(gpu == 0 && inv.sparks > 0) + 2 * u64::from(s.host_prefix.is_some());
+        // Compute, KDA zeroing and PrefixCopies live even without retention.
+        // PeerExchange adds one abort publisher stream per GPU on a pair;
+        // Spark intake adds one on GPU 0 when Sparks serve; host prefix adds
+        // its store/restore pair on every GPU.
+        let streams = live_streams(gpus, gpu, inv.sparks, s.host_prefix.is_some());
         let slabs = p::cuda_stream_slab_bytes(streams)?;
         components.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(slabs, maximum),
             kind: ComponentKind::PhysicalAllowance(p::Allowance { location, bytes: slabs,
@@ -528,7 +540,7 @@ pub(crate) fn worker_transport(working: &placement::SparkWorkingSet, rank: usize
         ("expert-row-indices", io.row_indices), ("endpoint-response-prefixes", io.endpoint_staging)])
 }
 
-/// The Spark endpoint on GPU 0 at the admitted unit (BF16 ingress).
+/// The Spark endpoint on GPU 0 at the admitted unit (`Bf16` for EXL3, `Fp8K32` for official FP8).
 pub fn spark_link(cfg: &Ling3Config, ranks: usize, s: &Settings) -> Result<Vec<placement::PreparedSparkLink>, Refusal> {
     use placement::{PreparedSparkLink, SparkEndpointOwners, SparkIntakeCandidates};
     let geometry = geometry(cfg);
@@ -537,7 +549,7 @@ pub fn spark_link(cfg: &Ling3Config, ranks: usize, s: &Settings) -> Result<Vec<p
     Ok(vec![PreparedSparkLink::endpoint("ling3.spark", 0, SparkEndpointOwners { ranks, geometry,
         endpoint: cuteafd_core::SparkEndpoint { ring_depth: None,
             capacity: u32::try_from(s.prefill.rows).map_err(|_| Refusal::Overflow("ling3 transport rows"))?,
-            ingress: cuteafd_core::SparkIngress::Bf16, partial_reply_bytes: None },
+            ingress: s.spark_ingress, partial_reply_bytes: None },
         rings },
         usize::try_from(s.prefill.waves).map_err(|_| Refusal::Overflow("ling3 transport waves"))?,
         true, true, SparkIntakeCandidates::Probed, s.replies.prefill(false), Lifetime::TARGET)?])
@@ -571,7 +583,7 @@ pub fn solve(cfg: &Ling3Config, inv: &Inventory, s: &Settings, mut budgets: Vec<
         prefill: p::Pin::Exact(s.prefill),
         operation: p::Operation::Serving,
         resident_weight_limit: s.weight_limit,
-        spark_reply_formats: s.replies,
+        spark_reply_formats: if inv.sparks > 0 { s.replies } else { Default::default() },
     };
     let named = owner_names(&contract);
     p::solve_prepared(request, budgets.clone(), &Prepared(contract), &pool)

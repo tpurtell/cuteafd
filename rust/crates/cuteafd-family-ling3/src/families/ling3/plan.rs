@@ -30,6 +30,12 @@
 //!   post-attention BF16 residual to the peer's attention slot; the peer
 //!   adopts it.
 //! * Dense FFN (neuron-split): as KDA, on the FFN slot.
+//! * Local MoE (RTX-onboarded): both ranks compute their TP2 shared-expert F32
+//!   partial (rank 1 pushes to rank 0's FFN slot; rank 0 reduces the shared
+//!   expert and signals rank 1) and their TP2 routed-expert BF16 partial; rank 1
+//!   pushes its routed partial to rank 0's FFN slot; rank 0 reduces both routed
+//!   partials with the shared output (`ReduceLocalFfn`) and pushes the BF16 FFN
+//!   delta back; rank 1 adds it from the slot.
 //! * Spark MoE: rank 1 pushes its shared-expert F32 partial to rank 0, which
 //!   holds the Spark link; rank 0 reduces the shared expert, lands the wave
 //!   and pushes the BF16 FFN delta back; rank 1 adds it from the slot.
@@ -49,9 +55,6 @@ use std::{collections::HashMap, ops::Range};
 pub enum PlanError {
     #[error("Ling runs on one or two coordinator GPUs, not {0}")]
     Ranks(usize),
-    #[error("Ling on two coordinator GPUs cannot run layer {0}'s RTX-onboarded routed experts: the pair's \
-        routed owners (shared rtx::pair binding, #505) are not bound; keep the routed experts on the Sparks")]
-    PairOnboarding(usize),
     #[error("Ling step plan deadlocks: rank 0 blocked at {0:?}, rank 1 blocked at {1:?}")]
     Deadlock(Option<usize>, Option<usize>),
     #[error("Ling {0:?} hook of layer {1} does not queue every peer wait after its push")]
@@ -104,6 +107,8 @@ pub enum Local {
     Shared,
     /// The shared expert's output from both ranks' partials (FFN slot), on rank 0.
     ReduceShared,
+    /// `delta = bf16(bf16(rank 0 routed + rank 1 routed) + shared)` (rank 1 routed in FFN slot), on rank 0.
+    ReduceLocalFfn,
     Router,
     ResidualFfn,
     /// `hidden = update + delta`, the delta read from the FFN slot rank 0 pushed.
@@ -115,7 +120,7 @@ impl Local {
     /// The receive slot this launch reads.
     pub fn reads(self) -> Option<Slot> {
         match self {
-            Self::AdoptHidden | Self::ReduceShared | Self::ResidualFfnPeer => Some(Slot::Ffn),
+            Self::AdoptHidden | Self::ReduceShared | Self::ReduceLocalFfn | Self::ResidualFfnPeer => Some(Slot::Ffn),
             Self::AdoptUpdate => Some(Slot::Attention),
             Self::ReduceDelta(slot) => Some(slot),
             _ => None,
@@ -225,8 +230,21 @@ impl Plan {
                     }
                 }
                 Ffn::Local => {
-                    if pair { return Err(PlanError::PairOnboarding(layer)); }
-                    put(0, layer, Phase::Ffn, &[L(Router), L(Shared), J(LocalExperts), L(ResidualFfn)]);
+                    if pair {
+                        put(0, layer, Phase::Ffn, &[
+                            L(Shared), J(Wait(Slot::Ffn)), L(ReduceShared), J(Signal(Slot::Ffn)),
+                            L(Router), J(LocalExperts), J(Wait(Slot::Ffn)), L(ReduceLocalFfn),
+                            J(Push(Slot::Ffn, Payload::Delta)), L(ResidualFfn),
+                        ]);
+                        put(1, layer, Phase::Ffn, &[
+                            L(Shared), J(Push(Slot::Ffn, Payload::Partial)),
+                            L(Router), J(LocalExperts),
+                            J(Wait(Slot::Ffn)), J(Push(Slot::Ffn, Payload::Delta)),
+                            J(Wait(Slot::Ffn)), L(ResidualFfnPeer),
+                        ]);
+                    } else {
+                        put(0, layer, Phase::Ffn, &[L(Router), L(Shared), J(LocalExperts), L(ResidualFfn)]);
+                    }
                 }
                 Ffn::Spark => {
                     put(0, layer, Phase::Send, &[L(Router), J(SparkSend), L(Shared)]);
@@ -458,10 +476,17 @@ mod tests {
         // Only rank 0 touches the Spark link; the head rank norms.
         assert!(plan.ranks[1].iter().all(|entry| !matches!(entry.op, Op::Join(Join::SparkSend | Join::SparkLand))));
         assert_eq!((locals(&plan, 0, cfg.layers), locals(&plan, 1, cfg.layers)), (vec![], vec![NormFinal]));
-        // RTX-onboarded routed experts on a pair need #505's pair owners.
-        let error = Plan::build(&cfg, 2, |layer| if layer < cfg.first_dense { Ffn::Dense } else { Ffn::Local }).unwrap_err();
-        assert_eq!(error, PlanError::PairOnboarding(cfg.first_dense));
-        assert!(error.to_string().contains("#505"));
+        // RTX-onboarded routed experts on a pair: both ranks compute TP2 shared + routed,
+        // rank 0 reduces shared then routed+shared and returns delta to rank 1.
+        let local_plan = Plan::build(&cfg, 2, |layer| if layer < cfg.first_dense { Ffn::Dense } else { Ffn::Local }).unwrap();
+        assert_eq!(locals(&local_plan, 0, 8), [NormIn, Kda, ReduceDelta(Slot::Attention), ResidualAttn, NormPost,
+            Shared, ReduceShared, Router, ReduceLocalFfn, ResidualFfn]);
+        assert_eq!(locals(&local_plan, 1, 8), [NormIn, Kda, ReduceDelta(Slot::Attention), ResidualAttn, NormPost,
+            Shared, Router, ResidualFfnPeer]);
+        assert_eq!(local_plan.ranks[0].iter().filter(|e| e.op == Op::Join(Join::LocalExperts)).count(),
+            cfg.layers - cfg.first_dense);
+        assert_eq!(local_plan.ranks[1].iter().filter(|e| e.op == Op::Join(Join::LocalExperts)).count(),
+            cfg.layers - cfg.first_dense);
         assert_eq!(Plan::build(&cfg, 3, spark(&cfg)).unwrap_err(), PlanError::Ranks(3));
     }
 
@@ -506,29 +531,38 @@ mod tests {
     #[test]
     fn the_pair_schedule_never_deadlocks() {
         let cfg = config();
-        let plan = Plan::build(&cfg, 2, spark(&cfg)).unwrap();
-        let mut decode = Schedule::default();
-        for _ in 0..3 {
-            record(&mut decode, &plan, &plan.step, 0);
-            decode.end_request();
-        }
-        check(&decode).unwrap();
-        assert!(decode.streams.iter().all(|stream| !stream.is_empty()));
-        for lanes in [1usize, 2, 4] {
-            let mut prefill = Schedule::default();
-            for lane in 0..lanes { record(&mut prefill, &plan, plan.hook(0, Phase::Entry), lane); }
-            for layer in 0..cfg.layers {
-                for lane in 0..lanes {
-                    record(&mut prefill, &plan, plan.hook(layer, Phase::Attention), lane);
-                    record(&mut prefill, &plan, plan.hook(layer, Phase::Ffn), lane);
-                    record(&mut prefill, &plan, plan.hook(layer, Phase::Send), lane);
-                }
-                // Lands in reverse: the order of landings is the pipeline's, not the plan's.
-                for lane in (0..lanes).rev() { record(&mut prefill, &plan, plan.hook(layer, Phase::Land), lane); }
+        // Cover all-Spark, all-local (0 Sparks), and mixed onboarding transitions across
+        // KDA and both alternating MLA owners (layers 7, 8, 15, 16, 63, 64, 71).
+        for onboard in [0usize, 1, 4, 12, 60, 68] {
+            let cut = cfg.first_dense + onboard;
+            let plan = Plan::build(&cfg, 2, |layer| {
+                if layer < cfg.first_dense { Ffn::Dense }
+                else if layer < cut { Ffn::Local }
+                else { Ffn::Spark }
+            }).unwrap();
+            let mut decode = Schedule::default();
+            for _ in 0..3 {
+                record(&mut decode, &plan, &plan.step, 0);
+                decode.end_request();
             }
-            for lane in 0..lanes { record(&mut prefill, &plan, plan.hook(cfg.layers, Phase::Exit), lane); }
-            prefill.end_request();
-            check(&prefill).unwrap();
+            check(&decode).unwrap();
+            assert!(decode.streams.iter().all(|stream| !stream.is_empty()));
+            for lanes in [1usize, 2, 4] {
+                let mut prefill = Schedule::default();
+                for lane in 0..lanes { record(&mut prefill, &plan, plan.hook(0, Phase::Entry), lane); }
+                for layer in 0..cfg.layers {
+                    for lane in 0..lanes {
+                        record(&mut prefill, &plan, plan.hook(layer, Phase::Attention), lane);
+                        record(&mut prefill, &plan, plan.hook(layer, Phase::Ffn), lane);
+                        record(&mut prefill, &plan, plan.hook(layer, Phase::Send), lane);
+                    }
+                    // Lands in reverse: the order of landings is the pipeline's, not the plan's.
+                    for lane in (0..lanes).rev() { record(&mut prefill, &plan, plan.hook(layer, Phase::Land), lane); }
+                }
+                for lane in 0..lanes { record(&mut prefill, &plan, plan.hook(cfg.layers, Phase::Exit), lane); }
+                prefill.end_request();
+                check(&prefill).unwrap();
+            }
         }
     }
 

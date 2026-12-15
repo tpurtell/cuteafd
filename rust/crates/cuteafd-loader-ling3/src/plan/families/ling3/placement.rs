@@ -82,15 +82,18 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     let attention = report.requested_attention;
     ensure!(attention.is_none_or(|a| a != AttentionPlacement::Context),
         "Ling-3.2-flash has no context-split MLA executor (two RTX split KDA heads and alternate whole MLA owners)");
-    // Two RTX always run KDA head-split with whole MLA layers alternating owners;
-    // an explicit Heads request would ask for an MLA split no executor provides.
+    // One RTX keeps whole-owned layers (`Heads`); two RTX always run KDA head-split with
+    // alternating whole MLA layers (`Layers`). Reject explicit mismatches instead of silently rewriting.
     ensure!(gpus == 1 || attention != Some(AttentionPlacement::Heads),
         "Ling-3.2-flash on two RTX places MLA in alternating whole layers; ATTENTION_PLACEMENT=heads is not an executor (leave it automatic or use layers)");
+    ensure!(gpus == 2 || attention != Some(AttentionPlacement::Layers),
+        "Ling-3.2-flash on one RTX keeps whole-owned layers; ATTENTION_PLACEMENT=layers requires two RTX coordinator GPUs (leave it automatic or use heads)");
     report.attention_placement = if gpus == 1 { AttentionPlacement::Heads } else { AttentionPlacement::Layers };
     if opts.inventory {
         return Ok(empty(vec!["Ling-3.2-flash inventory: run --layout for the joint owner solve".into()]));
     }
-    let limits = super::prefill_limits(sparks);
+    let is_fp8 = report.experts.as_ref().is_some_and(|experts| experts.package == super::PACKAGE_FP8);
+    let limits = super::prefill_limits_for(sparks, is_fp8);
     let prefill = cuteafd_loader_plan::plan::layout::resolve_prefill(input, report, opts, sparks, limits)?;
     report.prefill_reserve_rows = Some(prefill.span_rows);
     let shape = p::PrefillShape { rows: prefill.unit_rows, waves: prefill.waves };
@@ -137,12 +140,17 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
         Some(placement::Onboard::Layers(count)) => p::Pin::Exact(count as u64),
         _ => p::Pin::Auto,
     };
+    let spark_ingress = if is_fp8 {
+        cuteafd_core::SparkIngress::Fp8K32
+    } else {
+        cuteafd_core::SparkIngress::Bf16
+    };
     let settings = recipe::Settings {
         device_sampling: true,
         context: p::Context::resolve(context, (opts.context_tokens > 0).then_some(context)),
         pool: opts.pool_tokens, target: opts.target_pool_tokens, slots, marks, decode_rows, prefill: shape,
         record: opts.mla_kv, state, onboard, mtp, vision: report.vision != cuteafd_loader_plan::plan::MediaMode::Off,
-        graphs: opts.decode_graphs, host_prefix, replies: opts.spark_reply_formats,
+        graphs: opts.decode_graphs, host_prefix, replies: opts.spark_reply_formats, spark_ingress,
         weight_limit: (opts.weight_budget_bytes > 0).then_some(placement::ResidentWeights(opts.weight_budget_bytes)),
         peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
     };
@@ -189,9 +197,25 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     // A fit is a memory result; the descriptor stays Planned, so a release launch stays refused.
     report.sizing_admitted = report.fits && report.placement_supported;
     // A WIP launch runs the layouts `serve-ling3` binds owners for (its startup check refuses the rest).
-    let served = gpus == 1 && sparks > 0 && onboarded == 0 && !settings.vision
-        && decode_rows <= cache::DECODE_ROWS && !settings.replies.can_compress() && !settings.record.is_bms()
-        && report.experts.as_ref().is_some_and(|experts| experts.package == super::PACKAGE_EXL3);
+    let package = report.experts.as_ref().map(|experts| experts.package.as_str());
+    let supported_package = matches!(package, Some(super::PACKAGE_EXL3 | super::PACKAGE_FP8));
+    // Coordinator decode programs are exported only at DECODE_ROWS 64 and 128 (`options::resolve`),
+    // distinct from the Spark class-bank export ceiling (`m80` EXL3 / `m64` FP8).
+    let sparks_serve = sparks > 0 && onboarded < inv.routed.len();
+    let coordinator_decode_shape_ok = matches!(decode_rows, cache::DECODE_ROWS | cache::WIDE_DECODE_ROWS);
+    let spark_decode_rows_ok = if !sparks_serve {
+        true
+    } else if package == Some(super::PACKAGE_FP8) {
+        decode_rows <= cuteafd_core::expert_geometry::LingFixed64::FP8_CAPACITY as u64
+    } else {
+        decode_rows <= cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY as u64
+    };
+    let replies_ok = !sparks_serve || !settings.replies.can_compress();
+    let routed_partition_ok = (sparks == 0 && onboarded == inv.routed.len()) || sparks_serve;
+    let mtp_ok = gpus == 1 || !settings.mtp;
+    let served = matches!(gpus, 1 | 2) && routed_partition_ok && mtp_ok && !settings.vision
+        && coordinator_decode_shape_ok && spark_decode_rows_ok && replies_ok && !settings.record.is_bms()
+        && supported_package;
     report.native_serving_admitted = report.sizing_admitted && served;
     let notes = vec![
         format!("Ling-3.2-flash shared contract (#502 L6): {gpus} RTX ({}), {sparks} Spark ranks; pool {} tokens; \
@@ -205,7 +229,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
         "Provisional owners include step workspaces, default decode graphs, Spark execution outside K4 m80 and \
             vision scratch, until the ling3 programs publish their census (#503/#505/#506/#508/#510).".into(),
         if served { "serve-ling3 binds this layout for WIP launches; Ling-3.2-flash stays Planned until it is qualified (#506)." }
-            else { "Sizing only: serve-ling3 binds one RTX with every routed layer on EXL3 K4 Sparks, no vision (#506)." }.into(),
+            else { "Sizing only: serve-ling3 binds 1–2 RTX with EXL3 K4 or official FP8 experts (RTX onboarding + 0–8 Sparks; NextN MTP on 1 RTX), no vision, BMS or compressed replies (#506/#508/#768)." }.into(),
     ];
     Ok(MemoryLayout { devices, pool_tokens: plan.pool_tokens, waste: Vec::new(), notes })
 }

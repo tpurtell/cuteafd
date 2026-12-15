@@ -918,7 +918,7 @@ def test_ling_release_scope_and_placement(ling_release, tmp_path):
     assert "ling3" not in json.dumps(jobs["v4"])
     payload = json.loads(matrix.read_text())
     candidate = tmp_path / "matrix.json"
-    for world in (2, 3, 4, 6, 5):
+    for world in (0, 2, 3, 4, 6, 5):
         payload["entries"][0]["set"]["SPARK_COUNT"] = str(world)
         candidate.write_text(json.dumps(payload))
         if world == 5:
@@ -926,16 +926,25 @@ def test_ling_release_scope_and_placement(ling_release, tmp_path):
                 release.requirements(ROOT, candidate, "ling3")
             continue
         entry, = release.requirements(ROOT, candidate, "ling3")
-        assert entry["spark_tp"] == world
+        assert entry["spark_tp"] == (world or 1)
         assert entry["programs"] == ["ling3", "native_attention"]
         assert entry["ling_spark_contract"] == release.ling_spark_contract(ROOT)
+    payload["entries"][0]["set"].update(RTX_GPUS="2", SPARK_COUNT="4")
+    candidate.write_text(json.dumps(payload))
+    entry_2x, = release.requirements(ROOT, candidate, "ling3")
+    assert entry_2x["dual"] is True
+    assert entry_2x["programs"] == ["ling3", "ling32", "native_attention"]
 
 
 def test_ling_release_installed_coordinator(ling_release, ling3_env, tmp_path):
     release, matrix = ling_release
     exporter, _, _ = ling3_env
-    work = exporter.programs()
-    exporter.append_ling3_native_fp8_projections(work, compile_fp8=lambda: None)
+    work_tp1 = exporter.programs(tp=1)
+    exporter.append_ling3_native_fp8_projections(work_tp1, tps=(1,), compile_fp8=lambda: None)
+    assert {f"{family}_{suffix}" for family, suffix, *_ in work_tp1} == release.ling_coordinator_names()
+
+    work = exporter.programs(tp=1) + exporter.programs(tp=2, include_shared_mla=False)
+    exporter.append_ling3_native_fp8_projections(work, tps=(1, 2), compile_fp8=lambda: None)
     symbols, programs = set(), []
     for family, suffix, *_ in work:
         name = f"{family}_{suffix}"
@@ -943,24 +952,27 @@ def test_ling_release_installed_coordinator(ling_release, ling3_env, tmp_path):
         entry = prefix + "_mlir_ciface_cutlass"
         symbols.update((entry, prefix + "cuda_init", prefix + "cuda_load_to_device"))
         programs.append(dict(family=family, name=name, entry=entry))
-    assert {p["name"] for p in programs} == release.ling_coordinator_names()
-    from test_ling3_routed_decode_worklist import ling, sealed_banks
+    assert {p["name"] for p in programs} == release.ling_coordinator_names(dual=True)
+    from test_ling3_routed_decode_worklist import _script, ling, sealed_banks
 
     manifest = tmp_path / "share/PROGRAMS.json"
     manifest.parent.mkdir()
     manifest.write_text(json.dumps(dict(schema=1, capability=[12, 0], programs=programs)))
-    nextn = ling.LingDecodeIdentity("fp8", "rtx", 1, 1280, "once0-v1")
-    ling.publish_kit("rtx", sealed_banks(manifest.parent, [nextn]), [nextn])
+    spark = _script("scripts/build/package-ling3-spark.py", "_ling_rtx_release")
+    rtx = spark.rtx_banks()
+    ling.publish_kit("rtx", sealed_banks(manifest.parent, rtx), rtx)
     wanted = release.requirements(ROOT, matrix, "ling3")
     release.check_inventory(tmp_path, "coordinator", wanted, symbols)
+    wanted_2x = [dict(wanted[0], dual=True, programs=["ling3", "ling32", "native_attention"])]
+    release.check_inventory(tmp_path, "coordinator", wanted_2x, symbols)
     with pytest.raises(ValueError, match="installed Ling symbols"):
         release.check_inventory(tmp_path, "coordinator", wanted, symbols - {programs[0]["entry"]})
     manifest.write_text(json.dumps(dict(schema=1, capability=[12, 0], programs=programs[:-1])))
     with pytest.raises(ValueError, match="missing Ling programs"):
-        release.check_inventory(tmp_path, "coordinator", wanted, symbols)
+        release.check_inventory(tmp_path, "coordinator", wanted_2x, symbols)
     manifest.write_text(json.dumps(dict(schema=1, capability=[12, 0], programs=programs)))
     (manifest.parent / "ling3/rtx/kit.json").write_text("{}")
-    with pytest.raises(ValueError, match="NextN kit"):
+    with pytest.raises(ValueError, match="RTX kit"):
         release.check_inventory(tmp_path, "coordinator", wanted, symbols)
 
 
@@ -976,14 +988,17 @@ def test_ling_release_installed_spark(ling_release, tmp_path, monkeypatch):
     root = sealed_banks(manifest.parent, banks)
     kit = spark.bank_index(root, banks, REV, TREE)
     entries = kit["banks"]
-    assert len(entries) == 28
+    assert len(entries) == 42
     union = dict(schema=1, programs=[], capability=[12, 1], sparkinfer_revision=REV, ling3_spark=kit)
     manifest.write_text(json.dumps(union))
     assert spark.verify(manifest, worlds) == kit
-    symbols = {"cuteafd_exl3_" + name for name in (
+    exl3_symbols = {"cuteafd_exl3_" + name for name in (
         "class_info_v1", "info", "create", "core", "sum", "destroy",
         "routes_create", "routes_launch", "routes_destroy")}
-    monkeypatch.setattr(release, "library_symbols", lambda path: symbols)
+    fp8_symbols = {"cuteafd_fp8moe_" + name for name in (
+        "info", "scratch_bytes", "create", "launch", "destroy")}
+    monkeypatch.setattr(release, "library_symbols",
+                        lambda path: fp8_symbols if path.name == "libcuteafd_fp8moe.so" else exl3_symbols)
     release.check_inventory(tmp_path, "expert", wanted, set())
     for world in (2, 3, 4, 6):
         kit["banks"] = [entry for entry in entries if entry["key"]["world"] != world]
@@ -998,10 +1013,14 @@ def test_ling_release_installed_spark(ling_release, tmp_path, monkeypatch):
         release.check_inventory(tmp_path, "expert", wanted, set())
     first["files"], second["files"] = second["files"], first["files"]
     manifest.write_text(json.dumps(union))
-    symbols.remove("cuteafd_exl3_class_info_v1")
+    exl3_symbols.remove("cuteafd_exl3_class_info_v1")
     with pytest.raises(ValueError, match="missing Ling Spark symbols"):
         release.check_inventory(tmp_path, "expert", wanted, set())
-    symbols.add("cuteafd_exl3_class_info_v1")
+    exl3_symbols.add("cuteafd_exl3_class_info_v1")
+    fp8_symbols.remove("cuteafd_fp8moe_launch")
+    with pytest.raises(ValueError, match="missing Ling Spark symbols"):
+        release.check_inventory(tmp_path, "expert", wanted, set())
+    fp8_symbols.add("cuteafd_fp8moe_launch")
     (root / entries[0]["directory"] / "libcuteafd_exl3.so").unlink()
     with pytest.raises(ValueError, match="missing or corrupt"):
         release.check_inventory(tmp_path, "expert", wanted, set())

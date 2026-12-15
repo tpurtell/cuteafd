@@ -39,8 +39,7 @@
 //! the embedding and the Spark link, the last rank the head. Each prefill wave
 //! slot and the decode step have their own lane of receive slots.
 //!
-//! Refused with a typed error: BMS MLA records (the BMS page writers) and, on
-//! a pair, RTX-onboarded routed experts ([`PlanError::PairOnboarding`]).
+//! Refused with a typed error: BMS MLA records (the BMS page writers).
 //!
 //! # Native NextN
 //!
@@ -780,11 +779,12 @@ impl<'a> Core<'a> {
             Join::SparkSend => {
                 ensure!(wave.is_none(), "Ling layer {layer} sends over a Spark wave still out");
                 // SAFETY: the normalized rows and routes were written on this stream, which the
-                // staging copies follow; the workspace outlives the wave.
+                // quantizer and staging copies follow; `delta` is free before `SparkLand` and the
+                // workspace outlives the wave.
                 *wave = Some(device.run(|| unsafe {
                     let (ids, weights) = l.routes()?;
                     experts.send(layer, scope.live, scope.kind, live(l.input())?, (live(Ok(ids))?, live(Ok(weights))?),
-                        l.stream)
+                        live(l.delta())?, l.stream)
                 })?);
                 Ok(())
             }
@@ -797,10 +797,11 @@ impl<'a> Core<'a> {
             Join::LocalExperts => device.run(|| {
                 let (ids, weights) = l.routes()?;
                 let input = live(l.input())?;
-                // SAFETY: input, routes and the shared output were written on this stream; `x` is
-                // free as the F32 narrowing target once the owner read its rows (stream order).
-                unsafe { experts.local(l.library, &l.k.add, layer, scope.live, input, (live(Ok(ids))?, live(Ok(weights))?),
-                    live(l.shared_output())?, live(l.delta())?, input, l.cfg.hidden, l.stream) }
+                let shared = (self.ranks.len() == 1).then(|| live(l.shared_output())).transpose()?;
+                // SAFETY: input, routes and (on TP1) the shared output were written on this stream;
+                // `x` is free as the F32 narrowing target once the owner read its rows (stream order).
+                unsafe { experts.local(rank, l.library, &l.k.add, layer, scope.live, input,
+                    (live(Ok(ids))?, live(Ok(weights))?), shared, live(l.delta())?, input, l.cfg.hidden, l.stream) }
             }),
         }
     }

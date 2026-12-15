@@ -117,7 +117,9 @@ impl<'a> Fp8Worker<'a> {
     }
 
     pub fn prepare_waves(&mut self, extent: cuteafd_core::OwnerExtent) -> Result<()> {
-        if super::segment_rows(&self.experts.module, extent).is_none() { return Ok(()) }
+        if self.experts.explicit_capacity().is_some() || super::segment_rows(&self.experts.module, extent).is_none() {
+            return Ok(());
+        }
         let info = self.experts.module.info();
         let row = input_row_bytes(info);
         let offset = if self.experts.bf16_module.is_some() { self.capacity * info.hidden * 2 } else { 0 };
@@ -216,14 +218,18 @@ impl<'a> Fp8Worker<'a> {
         let geometry = cuteafd_core::expert_geometry();
         let (hidden, topk, capacity) = (geometry.hidden as usize, geometry.topk as usize, capacity as usize);
         validate_worker_layers(&experts.layers.iter().map(|layer| layer.layer).collect::<Vec<_>>())?;
-        ensure!(experts.module.info().capacity_for(capacity).is_some(), "FP8 package lacks capacity {capacity}");
+        match experts.explicit_capacity() {
+            Some(explicit) => experts.module.info().validate_launch_capacity(explicit, capacity)
+                .with_context(|| format!("FP8 package explicit capacity {explicit} does not cover worker capacity {capacity}"))?,
+            None => ensure!(experts.module.info().capacity_for(capacity).is_some(), "FP8 package lacks capacity {capacity}"),
+        }
         ensure!(experts.wire_input() || experts.module.info().weights.requires_bf16_input(),
             "Spark workers need a wire-input package, or native BF16/NVFP4-input weights");
         let experts = match scratch {
             Some(scratch) => Fp8Experts::from_scratch(experts, capacity, scratch)?,
             None => Fp8Experts::from_shared(library, experts, capacity)?,
         };
-        let input_bytes = match extent.filter(|&e| super::segment_rows(&experts.module, e).is_some()) {
+        let input_bytes = match extent.filter(|&e| experts.explicit_capacity().is_none() && super::segment_rows(&experts.module, e).is_some()) {
             Some(extent) => cuteafd_core::spark_executions::segment_input_bytes(capacity as u32,
                 extent.staged_rows().context("segmented owner has no staged rows")?,
                 input_row_bytes(experts.module.info()).try_into()?,
@@ -526,7 +532,7 @@ mod tests {
                         slice: cuteafd_core::SparkSlice { unit_map: None, layer: 3, first: 0,
                             width: 128, stored_width: 128, tiers: vec![], projection_counts: vec![] },
                         regions: vec![Some(resident.into())] }],
-                    module, bf16_module, tp: 2, rank: 0, weight_read_bytes: 256,
+                    module, bf16_module, tp: 2, rank: 0, weight_read_bytes: 256, explicit_capacity: None,
                 });
                 let scratch = match (wire, capacity) { (true, 1) => 2048, (true, _) => 8192,
                     (false, 1) => 1024, (false, _) => 4096 };
@@ -611,7 +617,7 @@ mod tests {
                 slice: cuteafd_core::SparkSlice { unit_map: None, layer: 3, first: 0,
                     width: 128, stored_width: 128, tiers: vec![], projection_counts: vec![] },
                 regions: vec![None, None, None, None, None, None] }],
-            module, bf16_module: None, tp: 2, rank: 0, weight_read_bytes: 256,
+            module, bf16_module: None, tp: 2, rank: 0, weight_read_bytes: 256, explicit_capacity: None,
         });
         for (format, flag) in [EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32,
             EXPERT_PROTOCOL_V2_FLAG_RESPONSE_NVFP4_E2M1_FP8_E4M3].into_iter().enumerate() {
@@ -744,7 +750,7 @@ mod tests {
                 width: 128, stored_width: 128, tiers: vec![], projection_counts: vec![] },
             regions: vec![None, None, None, None, None, None] }).collect();
         let weights = Rc::new(Fp8Weights { layers, module, bf16_module,
-            tp: 2, rank: 0, weight_read_bytes: 256 });
+            tp: 2, rank: 0, weight_read_bytes: 256, explicit_capacity: None });
         let extent = cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill,
             capacity: 4096, compiled: 4096, staging_rows: 769, buffered_units: 3 };
         let scratch = Rc::new(DeviceAllocation::new(&library, weights.owner_scratch_bytes(extent)?, crate::shared::memory::TEST)?);
@@ -1019,6 +1025,7 @@ mod tests {
             tp: 4,
             rank: 0,
             weight_read_bytes: 256,
+            explicit_capacity: None,
         });
 
         let extent = cuteafd_core::OwnerExtent {

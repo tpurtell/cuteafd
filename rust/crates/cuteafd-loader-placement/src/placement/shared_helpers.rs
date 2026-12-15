@@ -15,6 +15,8 @@ pub const GLM_WIDE_DECODE_ROWS: u64 = 128;
 pub const QWEN4_MOE_FP8_PACKAGE: &str = "qwen4moe:fp8";
 /// Ling-3.2-flash EXL3 K4 routed experts, served from the Spark class banks.
 pub const LING3_EXL3_PACKAGE: &str = "ling3:exl3-k4";
+/// Ling-3.2-flash official FP8 routed experts, served from the Spark class banks.
+pub const LING3_FP8_PACKAGE: &str = "ling3:fp8";
 
 /// HOST and PINNED are one physical capacity, even when retention uses ordinary RAM.
 pub fn host_budget(total: u64, available: u64) -> Budget {

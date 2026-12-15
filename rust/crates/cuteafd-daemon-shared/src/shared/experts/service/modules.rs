@@ -4,7 +4,7 @@ use super::*;
 use crate::shared::experts::{
     exl3::{execution::{Exl3Epilogue, Exl3InputFormat, Exl3Modules}, worker::Exl3Worker},
     fp8::{self, Fp8Modules},
-    ling_banks::LingBankStore,
+    ling_banks::{self, Fp8Bank, LingBankStore},
 };
 use cuteafd_loader_ling3::{families::ling3::routed::LingRoutedRole, plan::experts::ling::LingRankBanks};
 
@@ -56,6 +56,89 @@ pub(super) struct Fp8Group {
 }
 
 impl Fp8Group {
+    /// Authenticated Ling FP8 Spark class banks: one `Fp8Group` per required
+    /// `(world, width, activation_class)` bank, verified through the sealed
+    /// role kit (`PROGRAMS.json` `ling3_spark`) before any module or weight loads.
+    fn plan_ling_spark(
+        catalog: &OfficialV41Catalog,
+        config: &NativeExpertServiceConfig,
+        banks: LingRankBanks,
+    ) -> Result<Vec<Self>> {
+        ensure!(config.fp8_package.is_none(), "Ling FP8 Spark experts load from the role kit beside PROGRAMS.json, not --fp8-package");
+        ensure!(!cuteafd_core::spark_reply::requested().can_compress(), "Ling Spark class banks reply BF16 sums only");
+        let manifest = config.library.parent().context("native library directory")?.join("../share/PROGRAMS.json");
+        let store = LingBankStore::open(&manifest, LingRoutedRole::Spark, &banks)?;
+        let kit = banks.required().iter().map(|&key| store.fp8(key)).collect::<Result<Vec<_>>>()?;
+        let directories = kit.iter().map(|bank| bank.directory().to_path_buf()).collect::<Vec<_>>();
+        // SAFETY: authenticated kit images; opening reads static ABI without CUDA state.
+        let packages = kit.iter().map(|bank| unsafe { Fp8Bank::open(bank) }).collect::<Result<Vec<_>>>()?;
+        Self::build_ling_spark_groups(catalog, config, &banks, directories, packages)
+    }
+
+    fn build_ling_spark_groups(
+        catalog: &OfficialV41Catalog,
+        config: &NativeExpertServiceConfig,
+        banks: &LingRankBanks,
+        directories: Vec<std::path::PathBuf>,
+        packages: Vec<Fp8Bank>,
+    ) -> Result<Vec<Self>> {
+        use cuteafd_core::expert_geometry::LingFixed64;
+        use cuteafd_loader_placement::formats::fp8_experts::Slicing;
+        let tensors = catalog.fp8().context("Ling FP8 Spark worker requires FP8 expert tensors")?;
+        config.spark_world()?;
+        let brick = LingFixed64::FP8_CAPACITY;
+        let capacity = config.capacity as usize;
+        ensure!(
+            (1..=brick).contains(&capacity),
+            "Ling FP8 Spark class banks serve at most {brick} rows, got {capacity}",
+        );
+        ling_banks::verify_fp8_banks(
+            banks.required(),
+            &packages.iter().map(|package| &package.metadata().info).collect::<Vec<_>>(),
+            LingRoutedRole::Spark,
+        )?;
+        let mut by_bank: Vec<Vec<usize>> = vec![Vec::new(); banks.required().len()];
+        for (layer, binding) in banks.layers() {
+            ensure!(
+                binding.slice.world == config.world && binding.slice.rank == config.rank,
+                "Ling FP8 Spark bank slice {:?} differs from TP{} rank {}",
+                binding.slice, config.world, config.rank
+            );
+            by_bank[binding.bank_index].push(layer);
+        }
+        let slicing = Slicing::Blocks(128);
+        let mut groups = Vec::with_capacity(packages.len());
+        for (((&key, directory), package), layers) in banks.required().iter().zip(directories).zip(packages).zip(by_bank) {
+            ensure!(!layers.is_empty(), "unused Ling FP8 Spark class bank {key:?}");
+            let info = &package.metadata().info;
+            ensure!(
+                info.wire_input && !info.nvfp4_input && info.validate_launch_capacity(brick, capacity).is_ok(),
+                "Ling FP8 Spark bank {key:?} lacks the fixed m{brick} FP8-K32 wire-input brick",
+            );
+            let group_tensors = tensors.for_layer(layers[0])?;
+            fp8::validate_checkpoint_contract(info, &group_tensors, &layers, config.world, config.rank, slicing)
+                .with_context(|| format!("Ling FP8 Spark bank {key:?}"))?;
+            // Carry the explicit fixed m64 brick capacity into scratch sizing and worker dispatch
+            // so `SiluFp32Once` (`Once0`) and `Post10` both launch the m64 brick with matching scratch.
+            let scratch = cuteafd_ffi::fp8_moe::fp8_slot_scratch_bytes(package.metadata().scratch_layout(), brick)?;
+            let io = super::backend::native_slot_io_bytes(info, false, capacity)?;
+            // SAFETY: authenticated bank code loaded on the current worker device.
+            let module = unsafe { package.module()? };
+            groups.push(Self {
+                tensors: group_tensors,
+                layers,
+                directory: directory.clone(),
+                bf16_directory: None,
+                slicing,
+                scratch,
+                io,
+                modules: Some(Fp8Modules::from_sealed(&directory, module, Some(brick))),
+            });
+        }
+        tracing::info!(rank = config.rank, banks = ?banks.required(), brick, "Ling FP8 Spark class banks warmed");
+        Ok(groups)
+    }
+
     fn plan(catalog: &OfficialV41Catalog, config: &NativeExpertServiceConfig) -> Result<Vec<Self>> {
         Self::plan_for_family(catalog, config, cuteafd_core::expert_geometry().family())
     }
@@ -214,7 +297,10 @@ impl<'a> WarmModules<'a> {
         if let Some(banks) = crate::shared::spark_topology::ling_spark_banks(catalog, config.world,
             &config.resident_layers(catalog.routed_experts().layers)?)? {
             let banks = banks.into_iter().nth(config.rank).context("Ling bank table has no such rank")?;
-            return Ok(Self::LingExl3(LingModules::load(library, config, banks)?));
+            if catalog.exl3().is_some() {
+                return Ok(Self::LingExl3(LingModules::load(library, config, banks)?));
+            }
+            return Ok(Self::Fp8(Some(Fp8Group::plan_ling_spark(catalog, config, banks)?)));
         }
         let partial_replies = Exl3Epilogue::for_catalog(catalog) == Exl3Epilogue::PartialReplies;
         if partial_replies {
@@ -514,6 +600,360 @@ mod tests {
         // Direct fallback into Fp8Group::plan without `ergo` recipe suffix must fail cleanly.
         config.fp8_package = Some(sandbox.path().join("missing/fp8-ergo/tp4"));
         assert!(super::Fp8Group::plan(&catalog, &config).is_err());
+        Ok(())
+    }
+
+    /// #768 R1 #5 regression: Ling FP8 Spark `Once0` (`SiluFp32Once`) and `Post10` banks must carry
+    /// the explicit `m64` brick capacity into scratch sizing and worker dispatch (`launch_capacity`),
+    /// so short waves (`rows < 64`, e.g. 1 or 8) succeed on `Once0` with `m64`-sized scratch instead
+    /// of failing in `Fp8MoeModule::launch`'s implicit nearest-capacity selector.
+    #[test]
+    fn ling_fp8_spark_once0_short_wave_dispatches_explicit_m64_brick_and_scratch() -> anyhow::Result<()> {
+        use crate::shared::{
+            experts::{
+                execution::HostExpertExchange,
+                fp8::{worker::Fp8Worker, Fp8Experts, Fp8Layer, Fp8Modules, Fp8Weights},
+                ling_banks::Fp8Bank,
+            },
+            memory::{DeviceAllocation, HostAllocation},
+        };
+        use anyhow::Context as _;
+        use cuteafd_core::expert_geometry::LingFixed64;
+        use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, CuteafdDeviceBuffer};
+        use cuteafd_loader_ling3::families::ling3::{Ling3Attention, Ling3Config};
+        use cuteafd_loader_plan::plan::testing::{fp8, t, write_snapshot};
+        use cuteafd_transport::{
+            expert::{BackboneRequest, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
+            ExpertProtocolV2Request, ExpertProtocolV2RequestView, ExpertProtocolV2RouteEntry,
+            ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind,
+            ProtocolV2RequestDevicePayload, EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN,
+        };
+        use std::rc::Rc;
+
+        const CHILD: &str = "CUTEAFD_TEST_LING_FP8_SPARK_ONCE0";
+        if std::env::var_os(CHILD).is_none() {
+            let test_name = format!(
+                "{}::ling_fp8_spark_once0_short_wave_dispatches_explicit_m64_brick_and_scratch",
+                module_path!().split_once("::").expect("crate-qualified module path").1
+            );
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(CHILD, "1")
+                .env_remove("CUTEAFD_SPARK_REPLY_FORMAT")
+                .env_remove("CUTEAFD_SPARK_PREFILL_REPLY_FORMAT")
+                .env_remove("CUTEAFD_SPARK_DECODE_REPLY_FORMAT")
+                .output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "Ling FP8 Once0 child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let geometry = cuteafd_core::ExpertGeometry::ling3("once0-v1").map_err(anyhow::Error::msg)?;
+        cuteafd_core::set_expert_geometry(geometry)
+            .map_err(|prev| anyhow::anyhow!("Ling FP8 Spark test requires clean geometry, found {prev:?}"))?;
+
+        // Build a 4-layer official-geometry Ling FP8 snapshot: layers 1 & 2 Once0, layer 3 Post10.
+        let mut cfg_json: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../cuteafd-loader/src/families/ling3/fixtures/config.json"
+        )))?;
+        cfg_json.as_object_mut().unwrap().remove("vision_config");
+        cfg_json.as_object_mut().unwrap().remove("quantization_config");
+        let text = &mut cfg_json["text_config"];
+        for (k, v) in [
+            ("num_hidden_layers", serde_json::json!(4)),
+            ("first_k_dense_replace", serde_json::json!(1)),
+            ("layer_group_size", serde_json::json!(4)),
+            ("expert_swiglu_limit_list", serde_json::json!([0, 0, 0, 10.0])),
+            ("share_expert_swiglu_limit_list", serde_json::json!([0, 0, 0, 10.0])),
+        ] {
+            text[k] = v;
+        }
+        let cfg = Ling3Config::from_hf(&cfg_json)?;
+        let (h, heads, v) = (cfg.hidden, cfg.heads, cfg.vocab);
+        let mut tensors = vec![
+            t("model.word_embeddings.weight", "BF16", &[v, h]),
+            t("lm_head.weight", "BF16", &[v, h]),
+            t("model.norm.weight", "BF16", &[h]),
+        ];
+        for layer in 0..cfg.layers {
+            let b = format!("model.layers.{layer}");
+            for norm in ["input_layernorm", "post_attention_layernorm"] {
+                tensors.push(t(format!("{b}.{norm}.weight"), "BF16", &[h]));
+            }
+            let a = format!("{b}.attention");
+            if cfg.attention[layer] == Ling3Attention::Kda {
+                let d = cfg.kda_width();
+                for proj in ["q_proj", "k_proj", "v_proj", "f_proj", "g_proj"] {
+                    tensors.extend(fp8(&format!("{a}.{proj}"), d, h, None));
+                }
+                tensors.push(t(format!("{a}.b_proj.weight"), "BF16", &[heads, h]));
+                tensors.extend(fp8(&format!("{a}.o_proj"), h, d, None));
+                for conv in ["q_conv1d", "k_conv1d", "v_conv1d"] {
+                    tensors.push(t(format!("{a}.{conv}.weight"), "BF16", &[d, 1, cfg.conv_kernel]));
+                }
+                tensors.push(t(format!("{a}.A_log"), "F32", &[heads]));
+                tensors.push(t(format!("{a}.dt_bias"), "F32", &[d]));
+                tensors.push(t(format!("{a}.o_norm.weight"), "BF16", &[cfg.kda_head_dim]));
+            } else {
+                tensors.extend(fp8(&format!("{a}.q_a_proj"), cfg.q_lora_rank, h, None));
+                tensors.extend(fp8(&format!("{a}.q_b_proj"), heads * cfg.q_head_dim(), cfg.q_lora_rank, None));
+                tensors.extend(fp8(&format!("{a}.kv_a_proj_with_mqa"), cfg.kv_lora_rank + cfg.qk_rope_dim, h, None));
+                tensors.extend(fp8(&format!("{a}.kv_b_proj"), heads * (cfg.qk_nope_dim + cfg.v_head_dim), cfg.kv_lora_rank, None));
+                tensors.extend(fp8(&format!("{a}.dense"), h, heads * cfg.v_head_dim, None));
+                tensors.push(t(format!("{a}.g_proj.weight"), "BF16", &[heads, h]));
+                tensors.push(t(format!("{a}.q_a_layernorm.weight"), "BF16", &[cfg.q_lora_rank]));
+                tensors.push(t(format!("{a}.kv_a_layernorm.weight"), "BF16", &[cfg.kv_lora_rank]));
+            }
+            let m = format!("{b}.mlp");
+            let push_ffn = |out: &mut Vec<_>, p: String, i: usize| {
+                out.extend(fp8(&format!("{p}.gate_proj"), i, h, None));
+                out.extend(fp8(&format!("{p}.up_proj"), i, h, None));
+                out.extend(fp8(&format!("{p}.down_proj"), h, i, None));
+            };
+            if !cfg.is_moe(layer) {
+                push_ffn(&mut tensors, m, cfg.dense_intermediate);
+                continue;
+            }
+            tensors.push(t(format!("{m}.gate.weight"), "BF16", &[cfg.experts, h]));
+            tensors.push(t(format!("{m}.gate.expert_bias"), "F32", &[cfg.experts]));
+            push_ffn(&mut tensors, format!("{m}.shared_experts"), cfg.shared_intermediate);
+            for expert in 0..cfg.experts {
+                push_ffn(&mut tensors, format!("{m}.experts.{expert}"), cfg.moe_intermediate);
+            }
+        }
+
+        const BRICK: usize = LingFixed64::FP8_CAPACITY;
+        const ONCE0_SCRATCH_M16: u64 = 1024;
+        const ONCE0_SCRATCH_M64: u64 = 16384;
+        const POST10_SCRATCH_M16: u64 = 1024;
+        const POST10_SCRATCH_M64: u64 = 24576;
+
+        let once0_fixture = Fixture::build_for_tests()?;
+        let once0_lib = once0_fixture.load()?;
+        once0_fixture.quiet_events(&once0_lib, true)?;
+        once0_lib.cuda_set_device(0)?;
+        once0_fixture.configure_memory(&once0_lib, 0, 1 << 30)?;
+        once0_fixture.queued_experts(&once0_lib)?;
+
+        let post10_fixture = Fixture::build_for_tests()?;
+        let post10_lib = post10_fixture.load()?;
+        post10_fixture.quiet_events(&post10_lib, true)?;
+        post10_lib.cuda_set_device(0)?;
+        post10_fixture.configure_memory(&post10_lib, 0, 1 << 30)?;
+        post10_fixture.queued_experts(&post10_lib)?;
+
+        let sandbox = tempfile::tempdir_in(once0_fixture.directory())?;
+        let snapshot = sandbox.path().join("ling3-fp8");
+        write_snapshot(&snapshot, &cfg_json, &tensors, None);
+        let catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
+        let banks = crate::shared::spark_topology::ling_spark_banks(&catalog, 2, &[1, 2, 3])?
+            .context("Ling FP8 Spark banks")?;
+        let rank0_banks = &banks[0];
+
+        // Directory names match `LingBankKey::directory()` (`tp2-w640-*`) so slicing resolves `Blocks(128)`.
+        let once0_dir = sandbox.path().join("fp8-ling3/spark/tp2-w640-once0");
+        let post10_dir = sandbox.path().join("fp8-ling3/spark/tp2-w640-post10");
+        std::fs::create_dir_all(&once0_dir)?;
+        std::fs::create_dir_all(&post10_dir)?;
+        std::fs::hard_link(once0_fixture.module_path(), once0_dir.join("libcuteafd_fp8moe.so"))?;
+        std::fs::hard_link(post10_fixture.module_path(), post10_dir.join("libcuteafd_fp8moe.so"))?;
+
+        // ABI7 | format=1 (Fp8) | activation=6 (SiluFp32Once, limit 0) / activation=2 (SiluPostClampFp32Product, limit 10)
+        // | projection=1 (Bf16) | wire_input=7 (FP8-K32) | capacities=[16, 64]
+        let once0_words = [
+            7 | (1 << 8) | (6 << 16) | (1 << 24),
+            geometry.hidden, 640, geometry.experts, geometry.topk, geometry.intermediate,
+            2, 7, 0, 2, 16, BRICK as u32, 0, 0, 0, 0, 0, 0, 1.0f32.to_bits(), 0,
+        ];
+        let post10_words = [
+            7 | (1 << 8) | (2 << 16) | (1 << 24),
+            geometry.hidden, 640, geometry.experts, geometry.topk, geometry.intermediate,
+            2, 7, 10.0f32.to_bits(), 2, 16, BRICK as u32, 0, 0, 0, 0, 0, 0, 1.0f32.to_bits(), 0,
+        ];
+        once0_fixture.configure_fp8(&once0_lib, &once0_words, &[ONCE0_SCRATCH_M16, ONCE0_SCRATCH_M64, 0, 0, 0, 0, 0, 0])?;
+        post10_fixture.configure_fp8(&post10_lib, &post10_words, &[POST10_SCRATCH_M16, POST10_SCRATCH_M64, 0, 0, 0, 0, 0, 0])?;
+
+        // Plan with a small worker capacity (16 < 64): scratch MUST still be sized for the explicit m64 brick!
+        let mut config = crate::shared::experts::service::NativeExpertServiceConfig {
+            attention: Default::default(),
+            library: once0_fixture.module_path().to_path_buf(),
+            exl3_aot_dir: None,
+            exl3_schedule: Default::default(),
+            fitq_prefill: Default::default(),
+            fp8_package: None,
+            snapshot,
+            exlr8_manifest: None,
+            exlr8_prefill_activations: Default::default(),
+            rank: 0,
+            world: 2,
+            model_admission: None,
+            selected_layers: Some(vec![1, 2, 3]),
+            capacity: 16,
+            device_budget: 1 << 40,
+            max_frame_bytes: 64 << 20,
+            rdma_endpoints: 1,
+            declared_world: crate::shared::spark_topology::world(2)?,
+            native_spark_roles: crate::shared::experts::service::NativeSparkRoles::None,
+            bf16_ingress: false,
+            ergo_replies: None,
+            encoder: None,
+            audio_encoder: None,
+        };
+
+        // SAFETY: CPU fixture DSOs implement the static FP8 package ABI.
+        let packages = vec![unsafe { Fp8Bank::directory(&once0_dir)? }, unsafe { Fp8Bank::directory(&post10_dir)? }];
+        let mut groups = super::Fp8Group::build_ling_spark_groups(
+            &catalog, &config, rank0_banks, vec![once0_dir.clone(), post10_dir.clone()], packages,
+        )?;
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].layers, vec![1, 2]);
+        assert_eq!(groups[1].layers, vec![3]);
+        assert_eq!(groups[0].scratch, ONCE0_SCRATCH_M64 as usize, "Once0 group scratch must use m64 brick, not m16");
+        assert_eq!(groups[1].scratch, POST10_SCRATCH_M64 as usize, "Post10 group scratch must use m64 brick, not m16");
+        assert_eq!(groups[0].modules.as_ref().unwrap().explicit_capacity(), Some(BRICK));
+        assert_eq!(groups[1].modules.as_ref().unwrap().explicit_capacity(), Some(BRICK));
+        assert_eq!(groups[0].modules.as_ref().unwrap().workspace_bytes(16)?.0, ONCE0_SCRATCH_M64 as usize);
+        assert_eq!(groups[1].modules.as_ref().unwrap().workspace_bytes(16)?.0, POST10_SCRATCH_M64 as usize);
+
+        let build_layer = |layer: usize| Fp8Layer::empty_for_test(layer, 640);
+        let dispatch_and_check = |fixture: &Fixture, lib: &cuteafd_ffi::NativeLibrary, worker: &mut Fp8Worker<'_>,
+                                  layer: usize, rows: u32, salt: u8| -> anyhow::Result<()> {
+            let hidden = geometry.hidden as usize;
+            let topk = geometry.topk as usize;
+            let prefix = EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN;
+            let ids: Vec<u32> = (0..rows as usize * topk).map(|i| ((i * 11 + salt as usize) % geometry.experts as usize) as u32).collect();
+            let mut owned = ExpertProtocolV2Request::new(
+                100 + rows as u64 + u64::from(salt), 1, layer as u32, geometry.hidden,
+                ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+                (0..rows).map(|row| ExpertProtocolV2RowDescriptor {
+                    row_id: row as u64, source_kind: ExpertV2SourceKind::Decode, source_request_id: 1,
+                    token_position: row as u64, route_offset: row * geometry.topk, route_count: geometry.topk,
+                }).collect(),
+                ids.iter().enumerate().map(|(route, &expert_id)| ExpertProtocolV2RouteEntry {
+                    row_index: (route / topk) as u32, expert_id, gate_weight: 2.0,
+                }).collect(),
+                vec![salt; rows as usize * (hidden + hidden / 32)],
+            )?;
+            owned.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+            let encoded = owned.encode()?;
+            let mut frame = HostAllocation::new(lib, encoded.len(), crate::shared::memory::TEST)?;
+            frame.bytes_mut().copy_from_slice(&encoded);
+            let mut reply = HostAllocation::new(lib, prefix + rows as usize * hidden * 2, crate::shared::memory::TEST)?;
+            reply.bytes_mut().fill(0xa5);
+            let request = BackboneRequest::parse(frame.bytes(), BRICK as u32)?;
+            let view = ExpertProtocolV2RequestView::parse(frame.bytes())?;
+            let alias = lib.cuda_host_buffer_device_alias(frame.buffer)?;
+            let mapped = ProtocolV2RequestDevicePayload {
+                hidden_payload: CuteafdDeviceBuffer {
+                    ptr: view.hidden_payload().as_ptr().cast_mut().cast(),
+                    bytes: view.hidden_payload().len(), ..alias
+                },
+                execution_lane: 0,
+                response_slot: Some(lib.cuda_host_buffer_device_alias(reply.buffer)?),
+            };
+            let mut exchange = HostExpertExchange::new(BRICK as u32)?;
+            // SAFETY: frame and reply allocations outlive the synchronous execution inside execute_mapped_payload.
+            let resp = unsafe { worker.execute_mapped_payload(&request, worker.executor_id(), &mut exchange, mapped)? };
+            anyhow::ensure!(resp.is_some(), "expected mapped response for layer {layer} rows {rows}");
+            assert_eq!(fixture.last_fp8_launch(lib)?, (BRICK as u32, rows as i32),
+                "layer {layer} rows={rows} must dispatch explicit m{BRICK} brick");
+            let expected: Vec<u8> = (0..rows as usize).flat_map(|row| {
+                let value = u16::from(salt) + ids[row * topk..(row + 1) * topk].iter()
+                    .map(|&id| ((id as usize + 1) * 2) as u16).sum::<u16>();
+                std::iter::repeat_n(value.to_le_bytes(), hidden).flatten()
+            }).collect();
+            assert_eq!(&reply.bytes()[prefix..prefix + expected.len()], expected.as_slice(),
+                "layer {layer} rows={rows} reply bytes mismatch");
+            Ok(())
+        };
+
+        // 1. Prepare Once0 weights through the production path (capacity=16 < 64) and verify scratch sizing + dispatch.
+        let mut once0_group = groups.remove(0);
+        let mut once0_weights = Fp8Weights::prepare_with_modules(
+            &once0_lib, &once0_group.tensors, &once0_group.directory, None,
+            &once0_group.layers, 2, 0, 16, usize::MAX, once0_group.modules.take(),
+        )?;
+        assert_eq!(once0_weights.explicit_capacity(), Some(BRICK));
+        assert_eq!(once0_weights.slot_scratch_bytes(16)?, ONCE0_SCRATCH_M64 as usize);
+        once0_weights.layers = vec![build_layer(1), build_layer(2)];
+        let once0_weights = Rc::new(once0_weights);
+        // Undersized m16 scratch must be rejected before dispatch.
+        let small_scratch = Rc::new(DeviceAllocation::new(&once0_lib, ONCE0_SCRATCH_M16 as usize, crate::shared::memory::TEST)?);
+        assert!(Fp8Experts::from_scratch(once0_weights.clone(), 16, small_scratch).is_err());
+
+        let extent16 = cuteafd_core::OwnerExtent {
+            owner: cuteafd_core::ExecutionOwner::Decode(0), capacity: 16, compiled: BRICK as u32, staging_rows: 16, buffered_units: 1,
+        };
+        let once0_scratch = Rc::new(DeviceAllocation::new(&once0_lib, once0_weights.owner_scratch_bytes(extent16)?, crate::shared::memory::TEST)?);
+        assert_eq!(once0_scratch.buffer.bytes, ONCE0_SCRATCH_M64 as usize);
+        let mut once0_worker = Fp8Worker::with_extent(&once0_lib, once0_weights, 16, Some(once0_scratch), Some(extent16))?;
+        once0_worker.bind_layer(0)?;
+        for (rows, salt) in [(1u32, 9u8), (8, 13), (16, 17)] {
+            dispatch_and_check(&once0_fixture, &once0_lib, &mut once0_worker, 1, rows, salt)?;
+        }
+        drop(once0_worker);
+
+        // 2. Also exercise Post10 on short waves (< 64) and confirm it dispatches the explicit m64 brick too.
+        let mut post10_group = groups.remove(0);
+        let mut post10_weights = Fp8Weights::prepare_with_modules(
+            &post10_lib, &post10_group.tensors, &post10_group.directory, None,
+            &post10_group.layers, 2, 0, 16, usize::MAX, post10_group.modules.take(),
+        )?;
+        assert_eq!(post10_weights.slot_scratch_bytes(16)?, POST10_SCRATCH_M64 as usize);
+        post10_weights.layers = vec![build_layer(3)];
+        let post10_weights = Rc::new(post10_weights);
+        let post10_scratch = Rc::new(DeviceAllocation::new(&post10_lib, post10_weights.owner_scratch_bytes(extent16)?, crate::shared::memory::TEST)?);
+        assert_eq!(post10_scratch.buffer.bytes, POST10_SCRATCH_M64 as usize);
+        let mut post10_worker = Fp8Worker::with_extent(&post10_lib, post10_weights, 16, Some(post10_scratch), Some(extent16))?;
+        post10_worker.bind_layer(0)?;
+        for (rows, salt) in [(1u32, 21u8), (8, 25)] {
+            dispatch_and_check(&post10_fixture, &post10_lib, &mut post10_worker, 3, rows, salt)?;
+        }
+        drop(post10_worker);
+
+        // 3. Full m64 capacity worker dispatching both short (rows=1, 8) and full (rows=64) Once0 waves.
+        config.capacity = BRICK as u32;
+        // SAFETY: CPU fixture DSOs implement the static FP8 package ABI.
+        let packages64 = vec![unsafe { Fp8Bank::directory(&once0_dir)? }, unsafe { Fp8Bank::directory(&post10_dir)? }];
+        let mut groups64 = super::Fp8Group::build_ling_spark_groups(
+            &catalog, &config, rank0_banks, vec![once0_dir.clone(), post10_dir], packages64,
+        )?;
+        let mut g0 = groups64.remove(0);
+        let mut w64 = Fp8Weights::prepare_with_modules(
+            &once0_lib, &g0.tensors, &g0.directory, None, &g0.layers, 2, 0, BRICK, usize::MAX, g0.modules.take(),
+        )?;
+        w64.layers = vec![build_layer(1), build_layer(2)];
+        let w64 = Rc::new(w64);
+        let extent64 = cuteafd_core::OwnerExtent {
+            owner: cuteafd_core::ExecutionOwner::Prefill, capacity: BRICK as u32, compiled: BRICK as u32, staging_rows: BRICK as u32, buffered_units: 1,
+        };
+        let s64 = Rc::new(DeviceAllocation::new(&once0_lib, w64.owner_scratch_bytes(extent64)?, crate::shared::memory::TEST)?);
+        let mut worker64 = Fp8Worker::with_extent(&once0_lib, w64, BRICK as u32, Some(s64), Some(extent64))?;
+        worker64.bind_layer(0)?;
+        for (rows, salt) in [(1u32, 31u8), (8, 37), (64, 41)] {
+            dispatch_and_check(&once0_fixture, &once0_lib, &mut worker64, 1, rows, salt)?;
+        }
+        drop(worker64);
+
+        // 4. Negative control: the same Once0 module WITHOUT explicit_capacity fails in implicit dispatch.
+        // SAFETY: CPU fixture DSO configured above.
+        let implicit_mod = unsafe { Fp8Bank::directory(&once0_dir)?.module()? };
+        let mut implicit_weights = Fp8Weights::prepare_with_modules(
+            &once0_lib, &g0.tensors, &once0_dir, None, &[1], 2, 0, BRICK, usize::MAX,
+            Some(Fp8Modules::from_sealed(&once0_dir, implicit_mod, None)),
+        )?;
+        implicit_weights.layers = vec![build_layer(1)];
+        let mut implicit_worker = Fp8Worker::new(&once0_lib, Rc::new(implicit_weights), BRICK as u32)?;
+        implicit_worker.bind_layer(0)?;
+        let err = dispatch_and_check(&once0_fixture, &once0_lib, &mut implicit_worker, 1, 8, 55)
+            .err().context("implicit Once0 dispatch must fail closed")?;
+        assert!(err.to_string().contains("FP32-once FP8 requires an explicit qualified capacity"), "{err:#}");
         Ok(())
     }
 

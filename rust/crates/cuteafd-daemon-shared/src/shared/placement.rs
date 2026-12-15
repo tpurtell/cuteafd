@@ -132,11 +132,18 @@ impl SparkAdmission {
             // Ergo workers admit the source-locked native registry (see
             // service::validate_topology), not the generic package table,
             // which does not carry Ergo. Expect what the workers load.
-            // Ling ranks hold class banks over each layer's own slice: the
-            // residency layout alone describes them.
-            let recipe = if crate::shared::spark_topology::ling_spark_banks(catalog, tp, &working.spark_layers)?.is_some() {
-                ensure!(model.endpoints.iter().all(|endpoint| endpoint.ingress == cuteafd_core::SparkIngress::Bf16),
-                    "Ling Spark class banks require BF16 endpoints");
+            // Ling ranks hold class banks over each layer's own slice: EXL3 K4
+            // uses BF16 endpoints and official FP8 uses FP8-K32 wire endpoints
+            // with whole 128-row exact LayerShard blocks.
+            let ling_banks = crate::shared::spark_topology::ling_spark_banks(catalog, tp, &working.spark_layers)?;
+            let recipe = if ling_banks.is_some() {
+                if catalog.exl3().is_some() {
+                    ensure!(model.endpoints.iter().all(|endpoint| endpoint.ingress == cuteafd_core::SparkIngress::Bf16),
+                        "Ling EXL3 Spark class banks require BF16 endpoints");
+                } else {
+                    ensure!(model.endpoints.iter().all(|endpoint| endpoint.ingress == cuteafd_core::SparkIngress::Fp8K32),
+                        "Ling FP8 Spark class banks require FP8 K32 endpoints");
+                }
                 None
             } else if geometry.family() == Some("ergo") {
                 Some(cuteafd_loader::plan::experts::checkpoint_ergo_native_recipe(&headers, tp, &working.spark_layers)?)
@@ -149,7 +156,12 @@ impl SparkAdmission {
                 let layout = if catalog.exl3().is_some() {
                     SparkResidentLayout::Exl3 { world: tp, rank: shard }
                 } else if catalog.fp8().is_some() {
-                    SparkResidentLayout::Fp8 { world: tp, rank: shard, slicing: recipe()?.slicing }
+                    let slicing = if ling_banks.is_some() {
+                        cuteafd_loader_placement::formats::fp8_experts::Slicing::Blocks(128)
+                    } else {
+                        recipe()?.slicing
+                    };
+                    SparkResidentLayout::Fp8 { world: tp, rank: shard, slicing }
                 } else if catalog.nvfp4().is_some() {
                     SparkResidentLayout::Nvfp4 { world: tp, rank: shard,
                         stored_width: *recipe()?.widths.get(shard).context("Spark recipe has no rank width")? }

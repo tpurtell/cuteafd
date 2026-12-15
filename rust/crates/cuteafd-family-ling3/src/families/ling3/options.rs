@@ -8,7 +8,7 @@
 use crate::shared::{decode_graph::DecodeGraphBuckets, prefix::{PrefixArgs, Toggle}};
 use super::rope::{Rope, Yarn};
 use cuteafd_core::MlaKvLayout;
-use cuteafd_loader_ling3::{families::ling3::cache, families::ling3::cache::KdaState, families::ling3::Ling3Config, plan::families::ling3::prefill_limits, plan::families::ling3::LING3};
+use cuteafd_loader_ling3::{families::ling3::cache, families::ling3::cache::KdaState, families::ling3::Ling3Config, plan::families::ling3::prefill_limits_for, plan::families::ling3::LING3};
 use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillError, serving_capacity::prefill_waves::PrefillOverrides, serving_capacity::prefill_waves::PrefillPlan};
 use cuteafd_loader_plan::{plan::decode_rows, plan::decode_rows::DecodeRowsRequest, plan::decode_rows::DecodeRowsSetting, plan::PlanError};
 
@@ -149,8 +149,15 @@ impl Resolved {
     }
 }
 
-/// Resolve `args` against the checkpoint for `spark_ranks` Spark expert ranks.
+/// Resolve `args` against the checkpoint for `spark_ranks` Spark expert ranks (EXL3 class banks).
 pub fn resolve(args: &Args, cfg: &Ling3Config, spark_ranks: usize) -> Result<Resolved, OptionError> {
+    resolve_for(args, cfg, spark_ranks, false)
+}
+
+/// Resolve `args` against the checkpoint for `spark_ranks` Spark expert ranks and expert format
+/// (`fp8_spark = true` bounds Spark prefill units to the fixed m64 FP8 class bank; `false` uses
+/// EXL3's wide m2752 class bank).
+pub fn resolve_for(args: &Args, cfg: &Ling3Config, spark_ranks: usize, fp8_spark: bool) -> Result<Resolved, OptionError> {
     let mut devices = vec![args.device];
     if let Some(split) = args.split_device {
         if split == args.device { return Err(OptionError::SplitDevice(split)); }
@@ -185,7 +192,7 @@ pub fn resolve(args: &Args, cfg: &Ling3Config, spark_ranks: usize) -> Result<Res
     };
     rope.mscale().map_err(OptionError::RopeMscale)?;
     if args.prefix.prefix_partial == Toggle::On { return Err(OptionError::PartialPrefix); }
-    let prefill = prefill_shape(spark_ranks, prefill_limits(spark_ranks), PrefillOverrides {
+    let prefill = prefill_shape(spark_ranks, prefill_limits_for(spark_ranks, fp8_spark), PrefillOverrides {
         unit_rows: args.prefill_rows.map(|rows| rows as u64),
         waves: args.prefill_waves.map(u64::from),
         span_rows: None,
@@ -310,6 +317,10 @@ pub(super) mod tests {
     fn prefill_shape_follows_the_shared_policy_with_three_waves_at_most() {
         let r = resolve(&args(&[]), &config(), 6).unwrap();
         assert_eq!((r.prefill.waves, r.prefill.unit_rows, r.prefill.span_rows), (3, 2752, 8256));
+        let fp8 = resolve_for(&args(&[]), &config(), 6, true).unwrap();
+        assert_eq!((fp8.prefill.waves, fp8.prefill.unit_rows, fp8.prefill.span_rows), (3, 64, 192));
+        assert!(matches!(resolve_for(&args(&["--prefill-rows", "128", "--prefill-waves", "1"]), &config(), 6, true),
+            Err(OptionError::Prefill(_))));
         let pinned = resolve(&args(&["--prefill-rows", "64", "--prefill-waves", "2"]), &config(), 6).unwrap();
         assert_eq!((pinned.prefill.waves, pinned.prefill.unit_rows, pinned.prefill.span_rows), (2, 64, 128));
         for rows in ["2816", "4096", "1000"] {
@@ -319,7 +330,8 @@ pub(super) mod tests {
         let local = resolved(&["--prefill-rows", "1024", "--prefill-waves", "2"]).unwrap();
         assert_eq!((local.prefill.waves, local.prefill.unit_rows), (2, 1024));
         assert!(Cli::try_parse_from(["ling3", "--prefill-waves", "4"]).is_err());
-        assert_eq!((prefill_limits(0).max_waves, prefill_limits(4).max_waves), (3, 3));
+        assert_eq!((prefill_limits_for(0, false).max_waves, prefill_limits_for(4, false).max_waves,
+            prefill_limits_for(4, true).max_waves), (3, 3, 3));
     }
 
     #[test]

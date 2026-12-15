@@ -1,13 +1,11 @@
-//! One-RTX Ling FP8 routed experts across the 63/64 activation boundary: every
-//! owned layer resident in one packed arena, one package per class bank
-//! (once0 below the boundary, post10 from it) selected per absolute layer
-//! through the rank's bank table, one scratch sized for the larger package and
-//! one BF16 output. Every launch is the explicit 64-row FP8 brick
-//! (`LingFixed64::FP8_CAPACITY`) with the live rows as its argument, so the
-//! arithmetic never depends on the batch; callers split wider batches.
-//!
-//! The single-class [`super::whole::Whole`] owner and its constructors are
-//! unchanged; TP2 (`fp8moe.rs`) and paired onboarding stay closed for Ling.
+//! RTX Ling FP8 routed experts across the 63/64 activation boundary (one-RTX
+//! whole TP1 layers or two-RTX TP2 halves): every owned layer resident in one
+//! packed arena, one package per class bank (once0 below the boundary, post10
+//! from it) selected per absolute layer through the rank's bank table, one
+//! scratch sized for the larger package and one BF16 output. Every launch is
+//! the explicit 64-row FP8 brick (`LingFixed64::FP8_CAPACITY`) with the live
+//! rows as its argument, so the arithmetic never depends on the batch; callers
+//! split wider batches.
 use super::native::RankCompletion;
 use super::{resident_index, ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard};
 use crate::shared::experts::{fp8::{self, Fp8Layer}, ling_banks::{self, Fp8Bank, LingBankStore}};
@@ -29,8 +27,8 @@ pub enum LingWholeError {
     Rows(usize),
     #[error("Ling FP8 whole owner reads BF16 rows")]
     Input,
-    #[error("Ling one-RTX owner holds whole TP1 layers; layer {layer} is bound to {detail}")]
-    Binding { layer: usize, detail: String },
+    #[error("Ling RTX FP8 owner holds TP{world} rank {rank} layers; layer {layer} is bound to {detail}")]
+    Binding { layer: usize, world: usize, rank: usize, detail: String },
     #[error("Ling FP8 bank {bank} serves no owned layer or a layer names a missing bank")]
     UnusedBank { bank: usize },
     #[error("Ling FP8 package lacks the explicit {ROWS}-row BF16-input brick: {0}")]
@@ -50,33 +48,42 @@ pub struct LingWholePlan {
     pub weight_read_bytes: usize,
 }
 
-/// Owned layers and the bank each selects. A one-RTX owner holds whole TP1
-/// layers of the RTX role in the FP8 format, each at its recorded bank index.
-pub fn bindings(banks: &LingRankBanks) -> Result<(Vec<usize>, Vec<usize>)> {
+/// Owned layers and the bank each selects for RTX TP`world` rank `rank` (`world` 1 or 2).
+pub fn bindings_for(banks: &LingRankBanks, world: usize, rank: usize) -> Result<(Vec<usize>, Vec<usize>)> {
+    ensure!(matches!(world, 1 | 2) && rank < world,
+        "Ling RTX FP8 owner requires TP1 or TP2 and rank < world, got TP{world} rank {rank}");
     let mut layers = Vec::new();
     let mut selected = Vec::new();
     for (layer, binding) in banks.layers() {
         let (slice, key) = (binding.slice, binding.key);
+        let width = slice.class.expert_geometry().intermediate as usize / world;
+        let first = rank * width;
         ensure!(slice.layer == layer && (slice.world, slice.rank, slice.first, slice.width)
-                == (1, 0, 0, slice.class.expert_geometry().intermediate as usize)
+                == (world, rank, first, width)
             && (key.role(), key.format(), key.world(), key.width(), key.class())
-                == (LingRoutedRole::Rtx, LingRoutedFormat::Fp8, 1, slice.width, slice.class)
+                == (LingRoutedRole::Rtx, LingRoutedFormat::Fp8, world, slice.width, slice.class)
             && banks.required().get(binding.bank_index) == Some(&key),
-            LingWholeError::Binding { layer, detail: format!("{binding:?}") });
+            LingWholeError::Binding { layer, world, rank, detail: format!("{binding:?}") });
         layers.push(layer);
         selected.push(binding.bank_index);
     }
-    ensure!(!layers.is_empty(), "Ling one-RTX owner has no routed layers");
+    ensure!(!layers.is_empty(), "Ling RTX FP8 owner has no routed layers");
     Ok((layers, selected))
 }
 
-/// Check every bank's package against its layers and the explicit brick, and
-/// size the shared owners: one arena for all layers, the larger package
-/// scratch once, one BF16 output.
-pub fn plan(device: i32, tensors: &Fp8ExpertTensors, layers: &[usize], banks: &[usize],
-    packages: &[(&Fp8MoeInfo, Vec<(usize, usize)>)], slicing: Slicing) -> Result<LingWholePlan> {
+/// Owned layers and the bank each selects for a one-RTX whole TP1 owner.
+pub fn bindings(banks: &LingRankBanks) -> Result<(Vec<usize>, Vec<usize>)> {
+    bindings_for(banks, 1, 0)
+}
+
+/// Check every bank's package against its layers and the explicit brick for TP`world` rank `rank`,
+/// and size the shared owners: one arena for all layers, the larger package scratch once, one BF16 output.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_for(device: i32, tensors: &Fp8ExpertTensors, layers: &[usize], banks: &[usize],
+    packages: &[(&Fp8MoeInfo, Vec<(usize, usize)>)], world: usize, rank: usize, slicing: Slicing) -> Result<LingWholePlan> {
+    ensure!(matches!(world, 1 | 2) && rank < world, "Ling RTX FP8 owner requires TP1 or TP2");
     ensure!(!layers.is_empty() && layers.windows(2).all(|pair| pair[0] < pair[1]) && banks.len() == layers.len(),
-        "Ling whole layers must be sorted, unique and each bound to one bank");
+        "Ling RTX layers must be sorted, unique and each bound to one bank");
     if let Some(bank) = (0..packages.len()).find(|bank| !banks.contains(bank))
         .or_else(|| banks.iter().copied().find(|&bank| bank >= packages.len())) {
         anyhow::bail!(LingWholeError::UnusedBank { bank });
@@ -87,23 +94,32 @@ pub fn plan(device: i32, tensors: &Fp8ExpertTensors, layers: &[usize], banks: &[
             .collect::<Vec<_>>();
         ensure!(!info.wire_input && !info.nvfp4_input && info.validate_launch_capacity(ROWS, 1).is_ok(),
             LingWholeError::Brick(format!("{info:?}")));
-        fp8::validate_checkpoint_contract(info, tensors, &members, 1, 0, slicing)
+        fp8::validate_checkpoint_contract(info, tensors, &members, world, rank, slicing)
             .with_context(|| format!("Ling FP8 bank {bank}"))?;
         scratch = scratch.max(fp8_slot_scratch_bytes(layout.iter().copied(), ROWS)?);
     }
-    let hidden = packages.first().context("Ling whole owner has no packages")?.0.hidden;
+    let hidden = packages.first().context("Ling RTX FP8 owner has no packages")?.0.hidden;
     let (scratch_bytes, output_bytes, workspace_bytes) = fp8moe_tp2_workspace(scratch, hidden, ROWS)?;
     let arena = crate::shared::experts::weight_layout::layout(device, "fp8",
-        cuteafd_loader_placement::serving_capacity::fp8_expert_regions(tensors, layers, 1, 0, slicing)?)?;
+        cuteafd_loader_placement::serving_capacity::fp8_expert_regions(tensors, layers, world, rank, slicing)?)?;
     let weight_read_bytes = layers.iter().map(|&layer| tensors.for_layer_metadata(layer)?
-        .weight_read_bytes_with(1, 0, slicing)).collect::<Result<Vec<_>>>()?.into_iter().max().unwrap_or(0);
+        .weight_read_bytes_with(world, rank, slicing)).collect::<Result<Vec<_>>>()?.into_iter().max().unwrap_or(0);
     Ok(LingWholePlan { layers: layers.to_vec(), banks: banks.to_vec(), arena, scratch_bytes, output_bytes,
         workspace_bytes, weight_read_bytes })
+}
+
+/// One-RTX whole TP1 wrapper around [`plan_for`].
+pub fn plan(device: i32, tensors: &Fp8ExpertTensors, layers: &[usize], banks: &[usize],
+    packages: &[(&Fp8MoeInfo, Vec<(usize, usize)>)], slicing: Slicing) -> Result<LingWholePlan> {
+    plan_for(device, tensors, layers, banks, packages, 1, 0, slicing)
 }
 
 /// The owner's native code, mounted before the startup memory sample so that the sample holds
 /// it, and the layers it runs.
 pub struct LingWholeCode<'a> {
+    world: usize,
+    rank: usize,
+    directory: Option<std::path::PathBuf>,
     layers: Vec<usize>,
     banks: Vec<usize>,
     metadata: Vec<Fp8MoeMetadata>,
@@ -111,36 +127,54 @@ pub struct LingWholeCode<'a> {
 }
 
 impl<'a> LingWholeCode<'a> {
-    /// The rank's banks from its authenticated kit, checked against the bank table.
+    /// Load one-RTX whole TP1 banks from the authenticated role kit.
     ///
     /// # Safety
     /// As [`Fp8Bank::open`]: the kit is bound to trusted release provenance.
     pub unsafe fn load(device: Device<'a>, store: &LingBankStore, banks: &LingRankBanks) -> Result<Self> {
-        let (layers, selected) = bindings(banks)?;
-        // SAFETY: forwarded trusted-kit contract; opening creates no CUDA state.
-        let packages = banks.required().iter().map(|&key| unsafe { Fp8Bank::open(store.fp8(key)?) })
-            .collect::<Result<Vec<_>>>()?;
-        ling_banks::verify_fp8_banks(banks.required(),
-            &packages.iter().map(|package| &package.metadata().info).collect::<Vec<_>>(), LingRoutedRole::Rtx)?;
-        Self::mount(device, layers, selected, packages)
+        // SAFETY: forwarded trusted-kit contract.
+        unsafe { Self::load_rank(device, store, banks, 1, 0) }
     }
 
+    /// Load TP`world` rank `rank` (`world` 1 or 2) RTX FP8 class banks from the authenticated kit.
+    ///
+    /// # Safety
+    /// As [`Fp8Bank::open`]: the kit is bound to trusted release provenance.
+    pub unsafe fn load_rank(device: Device<'a>, store: &LingBankStore, banks: &LingRankBanks,
+        world: usize, rank: usize) -> Result<Self> {
+        let (layers, selected) = bindings_for(banks, world, rank)?;
+        let kit = banks.required().iter().map(|&key| store.fp8(key)).collect::<Result<Vec<_>>>()?;
+        // SAFETY: forwarded trusted-kit contract; opening creates no CUDA state.
+        let packages = kit.iter().map(|bank| unsafe { Fp8Bank::open(bank) }).collect::<Result<Vec<_>>>()?;
+        ling_banks::verify_fp8_banks(banks.required(),
+            &packages.iter().map(|package| &package.metadata().info).collect::<Vec<_>>(), LingRoutedRole::Rtx)?;
+        let directory = kit.first().map(|bank| bank.directory().to_path_buf());
+        Self::mount_rank(device, world, rank, directory, layers, selected, packages)
+    }
+
+    #[cfg(test)]
     fn mount(device: Device<'a>, layers: Vec<usize>, banks: Vec<usize>, packages: Vec<Fp8Bank>) -> Result<Self> {
+        Self::mount_rank(device, 1, 0, None, layers, banks, packages)
+    }
+
+    fn mount_rank(device: Device<'a>, world: usize, rank: usize, directory: Option<std::path::PathBuf>,
+        layers: Vec<usize>, banks: Vec<usize>, packages: Vec<Fp8Bank>) -> Result<Self> {
         let metadata = packages.iter().map(|package| package.metadata().clone()).collect();
         let modules = device.own(|| packages.into_iter().map(|package| {
             // SAFETY: trusted bank code on this current device; the owner drains before drop.
             unsafe { package.module() }
         }).collect::<Result<Vec<_>>>())?;
-        Ok(Self { layers, banks, metadata, modules })
+        Ok(Self { world, rank, directory, layers, banks, metadata, modules })
     }
 }
 
 /// Exclusive to one serialized stream. Completion drains before any module,
-/// weight view, scratch or output retires. Ling startup mounts it for the NextN
-/// layer's experts.
+/// weight view, scratch or output retires.
 pub struct LingWhole<'a> {
     completion: RankCompletion<Event<'a>>,
     device: Device<'a>,
+    world: usize,
+    rank: usize,
     layers: Vec<usize>,
     banks: Vec<usize>,
     workspace_bytes: usize,
@@ -154,29 +188,51 @@ pub struct LingWhole<'a> {
 impl<'a> LingWhole<'a> {
     /// Check every owned layer against its package, then mount the weights and workspace.
     pub fn load(code: LingWholeCode<'a>, tensors: &Fp8ExpertTensors, budget: usize) -> Result<Self> {
-        Self::bind(code, &tensors.for_coordinator(), Slicing::Padded, budget)
+        let tensors = tensors.for_coordinator();
+        let slicing = match &code.directory {
+            Some(dir) if code.world > 1 => fp8::exact_layout(dir, &tensors, code.world, code.rank).1,
+            _ => Slicing::Padded,
+        };
+        Self::bind(code, &tensors, slicing, budget)
+    }
+
+    /// Load TP`world` rank `rank` (`world` 1 or 2) RTX FP8 class banks from the authenticated role kit,
+    /// checked against the bank table and every owned layer before any device allocation.
+    ///
+    /// # Safety
+    /// As [`Fp8Bank::open`]: the kit is bound to trusted release provenance.
+    pub unsafe fn load_rank(device: Device<'a>, tensors: &Fp8ExpertTensors, store: &LingBankStore,
+        banks: &LingRankBanks, world: usize, rank: usize, budget: usize) -> Result<Self> {
+        // SAFETY: forwarded trusted-kit contract.
+        let code = unsafe { LingWholeCode::load_rank(device, store, banks, world, rank)? };
+        let tensors = tensors.for_coordinator();
+        let slicing = match &code.directory {
+            Some(dir) => fp8::exact_layout(dir, &tensors, world, rank).1,
+            None => Slicing::Padded,
+        };
+        Self::bind(code, &tensors, slicing, budget)
     }
 
     fn bind(code: LingWholeCode<'a>, tensors: &Fp8ExpertTensors, slicing: Slicing, budget: usize) -> Result<Self> {
-        let LingWholeCode { layers, banks, metadata, modules } = code;
+        let LingWholeCode { world, rank, directory: _, layers, banks, metadata, modules } = code;
         let device = modules.device;
         let infos = metadata.iter().map(|package| (&package.info, package.scratch_layout().collect())).collect::<Vec<_>>();
-        let plan = plan(device.id, tensors, &layers, &banks, &infos, slicing)?;
+        let plan = plan_for(device.id, tensors, &layers, &banks, &infos, world, rank, slicing)?;
         crate::shared::experts::weight_layout::admit(&plan.arena, 0, plan.workspace_bytes, budget)?;
         let completion = RankCompletion::new(Event::new(device)?);
         let weights = device.own(|| {
             let _memory_scope = cuteafd_ffi::memory_ledger::scope("experts/weights");
             let arena = DeviceWeightArena::new(device, plan.arena.clone(),
                 cuteafd_core::memory_layout::ArenaTag::experts("experts/rtx-onboard"))?;
-            crate::shared::experts::load_in_rank_order(&plan.layers, 0, |_, layer| {
-                Fp8Layer::load_into(device.library, &tensors.for_layer(layer)?, layer, 1, 0, slicing, &arena)
+            crate::shared::experts::load_in_rank_order(&plan.layers, rank, |_, layer| {
+                Fp8Layer::load_into(device.library, &tensors.for_layer(layer)?, layer, world, rank, slicing, &arena)
             })
         })?;
         ensure!(weights.iter().map(Fp8Layer::resident_bytes).sum::<usize>() == plan.arena.payload_bytes(),
-            "Ling whole resident weights disagree with the admitted arena");
+            "Ling RTX FP8 resident weights disagree with the admitted arena");
         let scratch = Allocation::new(device, plan.scratch_bytes, Tag::workspace("experts/workspace/native_scratch"))?;
         let output = Allocation::new(device, plan.output_bytes, Tag::workspace("experts/whole-output"))?;
-        Ok(Self { completion, device, layers: plan.layers, banks: plan.banks, workspace_bytes: plan.workspace_bytes,
+        Ok(Self { completion, device, world, rank, layers: plan.layers, banks: plan.banks, workspace_bytes: plan.workspace_bytes,
             weight_read_bytes: plan.weight_read_bytes, modules, weights, scratch, output })
     }
 
@@ -220,7 +276,9 @@ impl RtxExpertLayer for LingWhole<'_> {
         self.scratch.inventory(inventory, &format!("{name}.scratch"))?;
         self.output.inventory(inventory, &format!("{name}.output"))
     }
-    fn shard(&self) -> RtxShard { RtxShard::Whole }
+    fn shard(&self) -> RtxShard {
+        if self.world == 1 { RtxShard::Whole } else { RtxShard::Tp2 { rank: self.rank as u8 } }
+    }
     fn partial(&self) -> PartialDtype { PartialDtype::Bf16 }
     fn uses_fp8_input(&self) -> bool { false }
     fn layers(&self) -> &[usize] { &self.layers }
@@ -283,9 +341,15 @@ mod tests {
         for layer in [4, 62, 63] { assert_eq!(class(layer), LingRoutedClass::Once0, "{layer}"); }
         for layer in [64, 65, 71] { assert_eq!(class(layer), LingRoutedClass::Post10, "{layer}"); }
         assert!(layers.binary_search(&72).is_err(), "MTP has its own owner");
-        // A TP2 half (width 640) is never a whole-layer bank.
-        let error = bindings(&all_layers(LingRoutedRole::Rtx, LingRoutedFormat::Fp8, 2)).unwrap_err();
+        // A TP2 half (width 640) is never a whole-layer bank, but binds cleanly via bindings_for(2, rank).
+        let tp2_r0 = all_layers(LingRoutedRole::Rtx, LingRoutedFormat::Fp8, 2);
+        let error = bindings(&tp2_r0).unwrap_err();
         assert!(matches!(error.downcast_ref(), Some(LingWholeError::Binding { .. })), "{error:#}");
+        let (tp2_layers, tp2_selected) = bindings_for(&tp2_r0, 2, 0)?;
+        assert_eq!(tp2_layers, layers);
+        assert_eq!(tp2_selected, selected);
+        // Rank mismatch on TP2 fails closed.
+        assert!(bindings_for(&tp2_r0, 2, 1).is_err());
         // Neither another role nor another format binds here.
         assert!(bindings(&all_layers(LingRoutedRole::Spark, LingRoutedFormat::Fp8, 1)).is_err());
         assert!(bindings(&all_layers(LingRoutedRole::Rtx, LingRoutedFormat::Exl3K45Mul1, 1)).is_err());

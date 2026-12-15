@@ -26,6 +26,7 @@ pub mod exlr8;
 pub mod pmul1x;
 pub mod fp8moe;
 pub mod landed;
+pub mod ling_exl3;
 pub mod ling_whole;
 pub mod native;
 pub mod pair;

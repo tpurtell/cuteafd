@@ -471,6 +471,53 @@ pub fn fp8_routed_activations(checkpoint: &super::Checkpoint) -> anyhow::Result<
     }
 }
 
+/// Minimal Ling-3.2-flash routed geometry metadata derived purely from `config.json`,
+/// matching `Ling3Config::routed_meta()` without depending on Layer-2 `cuteafd-loader-ling3`.
+pub fn ling3_routed_meta(config: &Value) -> anyhow::Result<Option<crate::family_options::LingRoutedMeta>> {
+    use anyhow::{ensure, Context};
+    use cuteafd_core::FfnActivation;
+    if detect_family_id(config) != Some("ling3") {
+        return Ok(None);
+    }
+    let text = config.get("text_config").filter(|v| v.is_object()).unwrap_or(config);
+    let field = |name: &str| {
+        text.get(name)
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .with_context(|| format!("Ling-3.2-flash lacks {name}"))
+    };
+    let layers = field("num_hidden_layers")?;
+    let first_dense = text.get("first_k_dense_replace").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let hidden = field("hidden_size")?;
+    let moe_intermediate = field("moe_intermediate_size")?;
+    let experts = field("num_experts")?;
+    let topk = field("num_experts_per_tok")?;
+    let routed = text["expert_swiglu_limit_list"]
+        .as_array()
+        .context("Ling-3.2-flash lacks expert_swiglu_limit_list")?;
+    ensure!(routed.len() == layers, "Ling-3.2-flash expert_swiglu_limit_list length mismatch");
+    let layer_activations = (0..layers)
+        .map(|layer| {
+            if layer < first_dense {
+                FfnActivation::SiluFp32Once
+            } else if let Some(limit) = routed[layer].as_f64().filter(|&v| v > 0.0).map(|v| v as f32) {
+                FfnActivation::SiluPostClampFp32Product { limit }
+            } else {
+                FfnActivation::SiluFp32Once
+            }
+        })
+        .collect();
+    Ok(Some(crate::family_options::LingRoutedMeta {
+        layers,
+        first_dense,
+        hidden,
+        moe_intermediate,
+        experts,
+        topk,
+        layer_activations,
+    }))
+}
+
 /// External-drafter GLMs never own the original view's native MTP core.
 pub fn is_unused_glm_mtp_tensor(config: &Value, name: &str) -> bool {
     if !matches!(

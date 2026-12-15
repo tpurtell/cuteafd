@@ -353,6 +353,7 @@ fn spark_union_resolves_every_rank_and_activation_class() {
         let ranks = recipe.ranks(Spark);
         let widest = ranks.iter().flat_map(|r| r.required()).map(|key| key.width()).max().unwrap();
         assert_eq!(spark_package_recipe(PACKAGE_EXL3, 1280, world), Ok(SparkPackageRecipe::LingBanks { widest }));
+        assert_eq!(spark_package_recipe(PACKAGE_FP8, 1280, world), Ok(SparkPackageRecipe::LingBanks { widest }));
         for rank in ranks { keys.extend(rank.required()); }
         recipes.push(recipe);
     }
@@ -364,9 +365,11 @@ fn spark_union_resolves_every_rank_and_activation_class() {
             for &key in rank.required() { assert_eq!(kit.bank(key).unwrap().key(), key); }
         }
     }
-    assert!(spark_package_recipe(PACKAGE_FP8, 1280, 4).is_err());
+    assert!(spark_package_recipe("ling3:unknown", 1280, 4).is_err());
     assert!(spark_package_recipe(PACKAGE_EXL3, 512, 4).is_err());
+    assert!(spark_package_recipe(PACKAGE_FP8, 512, 4).is_err());
     assert!(spark_package_recipe(PACKAGE_EXL3, 1280, 9).is_err());
+    assert!(spark_package_recipe(PACKAGE_FP8, 1280, 9).is_err());
     fs::write(&manifest, bytes(&json!({"schema": 1, "programs": []}))).unwrap();
     assert!(LingKit::open(&manifest, Spark, &Fixture::new(Exl3K45Mul1, Spark, 2).recipe.ranks(Spark)[0]).is_err());
 }

@@ -36,7 +36,6 @@ pub struct LingBankStore {
     kit: LingKit,
 }
 
-#[allow(dead_code)]
 impl LingBankStore {
     /// Open the role kit beside `manifest` (`PROGRAMS.json`) for one rank's
     /// bank table; only the banks it requires are authenticated.
@@ -172,9 +171,14 @@ pub fn verify_fp8_banks(required: &[LingBankKey], infos: &[&Fp8MoeInfo], role: L
     Ok(())
 }
 
-/// The bank an installed EXL3 program implements, from its manifest.
+/// The bank an installed EXL3 program implements for `role`, from its manifest.
 /// `world` comes from the installed layout: EXL3 manifests record width only.
-pub fn exl3_bank_key(manifest: &serde_json::Value, world: usize, capacity: usize) -> Result<LingBankKey> {
+pub fn exl3_bank_key_for_role(
+    manifest: &serde_json::Value,
+    role: LingRoutedRole,
+    world: usize,
+    capacity: usize,
+) -> Result<LingBankKey> {
     let activation = manifest.get("activation").and_then(|value| value.as_str());
     let limit = manifest.get("swiglu_limit").and_then(|value| value.as_f64());
     let class = match (activation, limit) {
@@ -186,7 +190,8 @@ pub fn exl3_bank_key(manifest: &serde_json::Value, world: usize, capacity: usize
     let field = |name: &str| manifest.get(name).and_then(|value| value.as_u64()).map(|value| value as usize);
     let expected = class.expert_geometry();
     let decode = capacity == cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY;
-    let prefill = capacity == cuteafd_loader_ling3::families::ling3::kit::SPARK_PREFILL_CAPACITY as usize;
+    let prefill = role == LingRoutedRole::Spark
+        && capacity == cuteafd_loader_ling3::families::ling3::kit::SPARK_PREFILL_CAPACITY as usize;
     let geometry = (field("hidden"), field("experts"), field("top_k"), field("capacity"));
     ensure!(geometry == (Some(expected.hidden as usize), Some(expected.experts as usize),
             Some(expected.topk as usize), Some(capacity))
@@ -198,7 +203,12 @@ pub fn exl3_bank_key(manifest: &serde_json::Value, world: usize, capacity: usize
         LingBankError::Geometry { format: LingRoutedFormat::Exl3K45Mul1,
             detail: format!("{geometry:?} (m{capacity} BF16 export required)") });
     let width = field("intermediate").context("Ling EXL3 export lacks its width")?;
-    LingBankKey::from_parts(LingRoutedRole::Spark, LingRoutedFormat::Exl3K45Mul1, world, width, class)
+    LingBankKey::from_parts(role, LingRoutedFormat::Exl3K45Mul1, world, width, class)
+}
+
+/// The Spark bank an installed EXL3 program implements, from its manifest.
+pub fn exl3_bank_key(manifest: &serde_json::Value, world: usize, capacity: usize) -> Result<LingBankKey> {
+    exl3_bank_key_for_role(manifest, LingRoutedRole::Spark, world, capacity)
 }
 
 #[cfg(test)]

@@ -117,9 +117,9 @@ fn traffic_contract(contract: cuteafd_ffi::fp8_moe::Fp8MoeTrafficContract)
         Ffi::ConservativeRouteUpperBound => Wire::ConservativeRouteUpperBound }
 }
 
-fn installed_variants(module: &Fp8MoeModule)
+fn installed_variants_for(module: &Fp8MoeModule, capacities: &[usize])
     -> Result<Vec<cuteafd_transport::worker_selection::InstalledExpertVariant>> {
-    module.info().capacities.iter().map(|&capacity| {
+    capacities.iter().map(|&capacity| {
         let (_, contract) = module.weight_read_group_for_capacity(capacity, 0)?;
         cuteafd_transport::worker_selection::InstalledExpertVariant::from_piecewise_queries(
             capacity, traffic_contract(contract), |rows| {
@@ -128,6 +128,11 @@ fn installed_variants(module: &Fp8MoeModule)
                 Ok(group)
             })?.with_arithmetic_routes(|rows| module.arithmetic_route_for_capacity(capacity, rows))
     }).collect()
+}
+
+fn installed_variants(module: &Fp8MoeModule)
+    -> Result<Vec<cuteafd_transport::worker_selection::InstalledExpertVariant>> {
+    installed_variants_for(module, &module.info().capacities)
 }
 
 /// Parallel readers per layer load.
@@ -438,6 +443,23 @@ impl<'a> Fp8Layer<'a> {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn empty_for_test(layer: usize, width: u32) -> Self {
+        Self {
+            layer,
+            slice: cuteafd_core::SparkSlice {
+                unit_map: None,
+                layer: layer as u32,
+                first: 0,
+                width,
+                stored_width: width,
+                tiers: Vec::new(),
+                projection_counts: Vec::new(),
+            },
+            regions: vec![None, None, None, None, None, None],
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_test_up_down(
         layer: usize,
         width: u32,
@@ -479,24 +501,47 @@ pub struct Fp8Modules {
     bf16_directory: Option<PathBuf>,
     module: Fp8MoeModule,
     bf16: Option<Fp8MoeModule>,
+    /// True when `module` came from an authenticated role kit (e.g., Ling FP8
+    /// Spark class banks), so `prepare_with_modules` checks `module.info()`
+    /// directly without re-opening `directory` unsealed.
+    sealed: bool,
+    /// Fixed compiled brick capacity dispatched via `launch_capacity` with
+    /// scratch sized for that brick (e.g. Ling FP8 Spark `m64` class banks).
+    explicit_capacity: Option<usize>,
 }
 impl Fp8Modules {
+    pub fn from_sealed(directory: &Path, module: Fp8MoeModule, explicit_capacity: Option<usize>) -> Self {
+        Self { directory: directory.into(), bf16_directory: None, module, bf16: None, sealed: true, explicit_capacity }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn explicit_capacity(&self) -> Option<usize> { self.explicit_capacity }
+
     pub fn segment_pinned_bytes(&self, extent: cuteafd_core::OwnerExtent) -> Result<usize> {
+        if self.explicit_capacity.is_some() { return Ok(0); }
         Ok(if segment_rows(&self.module, extent).is_some() { extent.staging_rows as usize * 16 } else { 0 })
     }
 
     pub fn owner_workspace_bytes(&self, extent: cuteafd_core::OwnerExtent) -> Result<(usize, usize)> {
         let (mut scratch, mut io) = self.workspace_bytes(extent.capacity as usize)?;
-        if let Some(rows) = segment_rows(&self.module, extent) {
-            scratch = scratch.max(self.module.segment_scratch_bytes(rows)?);
-            io += worker::Fp8Worker::segment_io_bytes(&self.module, extent, self.bf16.is_some())?;
+        if self.explicit_capacity.is_none() {
+            if let Some(rows) = segment_rows(&self.module, extent) {
+                scratch = scratch.max(self.module.segment_scratch_bytes(rows)?);
+                io += worker::Fp8Worker::segment_io_bytes(&self.module, extent, self.bf16.is_some())?;
+            }
         }
         Ok((scratch, io))
     }
 
     pub fn workspace_bytes(&self, capacity: usize) -> Result<(usize, usize)> {
         use cuteafd_ffi::fp8_moe::fp8_slot_scratch_bytes;
-        let mut scratch = fp8_slot_scratch_bytes(self.module.scratch_layout(), capacity)?;
+        let mut scratch = match self.explicit_capacity {
+            Some(explicit) => {
+                self.module.info().validate_launch_capacity(explicit, capacity)?;
+                fp8_slot_scratch_bytes(self.module.scratch_layout(), explicit)?
+            }
+            None => fp8_slot_scratch_bytes(self.module.scratch_layout(), capacity)?,
+        };
         if let Some(module) = &self.bf16 {
             scratch = scratch.max(fp8_slot_scratch_bytes(module.scratch_layout(), capacity)?);
         }
@@ -510,7 +555,7 @@ impl Fp8Modules {
         // SAFETY: the sibling has the same trusted-package/current-device contract.
         let bf16 = bf16_directory.map(|path| unsafe { load_module(path, policy) }).transpose()?;
         Ok(Self { directory: directory.into(), bf16_directory: bf16_directory.map(Path::to_owned),
-            module, bf16 })
+            module, bf16, sealed: false, explicit_capacity: None })
     }
 }
 
@@ -525,14 +570,22 @@ pub struct Fp8Weights<'a> {
     pub tp: usize,
     pub rank: usize,
     weight_read_bytes: usize,
+    /// Fixed compiled brick capacity dispatched via `launch_capacity`, when set.
+    explicit_capacity: Option<usize>,
 }
 
 impl<'a> Fp8Weights<'a> {
+    pub fn explicit_capacity(&self) -> Option<usize> { self.explicit_capacity }
+
     pub fn packed_row_cap(&self, bf16: bool, rows: usize) -> Result<usize> {
-        let module = if bf16 && self.wire_input() {
-            self.bf16_module.as_ref().context("no BF16-input FP8 expert package is loaded")?
-        } else { &self.module };
-        Ok(installed_variants(module)?.iter().filter_map(|v| v.packed_row_cap()).min()
+        let (module, explicit) = if bf16 && self.wire_input() {
+            (self.bf16_module.as_ref().context("no BF16-input FP8 expert package is loaded")?, None)
+        } else { (&self.module, self.explicit_capacity) };
+        let variants = match explicit {
+            Some(capacity) => installed_variants_for(module, &[capacity])?,
+            None => installed_variants(module)?,
+        };
+        Ok(variants.iter().filter_map(|v| v.packed_row_cap()).min()
             .unwrap_or(rows).min(rows))
     }
 
@@ -642,9 +695,12 @@ impl<'a> Fp8Weights<'a> {
         for &layer in layers {
             tensors.validate_layer(layer)?;
         }
-        package_metadata(directory, tensors, layers, tp, rank, slicing)?;
-        if let Some(directory) = bf16_directory {
+        let is_sealed = modules.as_ref().is_some_and(|m| m.sealed);
+        if !is_sealed {
             package_metadata(directory, tensors, layers, tp, rank, slicing)?;
+            if let Some(directory) = bf16_directory {
+                package_metadata(directory, tensors, layers, tp, rank, slicing)?;
+            }
         }
         let modules = match modules {
             Some(modules) => modules,
@@ -652,12 +708,20 @@ impl<'a> Fp8Weights<'a> {
         };
         ensure!(modules.directory == directory && modules.bf16_directory.as_deref() == bf16_directory,
             "FP8 warmed package path mismatch");
-        let Fp8Modules { module, bf16, .. } = modules;
+        let Fp8Modules { module, bf16, explicit_capacity, .. } = modules;
         let info = module.info().clone();
         let shape = tensors.shape();
         validate_checkpoint_contract(&info, tensors, layers, tp, rank, slicing)?;
-        let top = info.capacity_for(capacity)
-            .with_context(|| format!("FP8 package has no capacity for {capacity} rows"))?;
+        let top = match explicit_capacity {
+            Some(explicit) => {
+                ensure!(bf16.is_none(), "explicit-capacity FP8 package does not support a BF16 sibling");
+                info.validate_launch_capacity(explicit, capacity)
+                    .with_context(|| format!("FP8 package explicit capacity {explicit} does not cover {capacity} rows"))?;
+                explicit
+            }
+            None => info.capacity_for(capacity)
+                .with_context(|| format!("FP8 package has no capacity for {capacity} rows"))?,
+        };
         module.scratch_bytes(top)?;
         let bf16_module = bf16.map(|bf16| {
             let top = validate_bf16_package(&info, bf16.info(), capacity)
@@ -676,10 +740,10 @@ impl<'a> Fp8Weights<'a> {
             == layer_bytes.checked_add(replicated_reads),
             "FP8 layer read extent disagrees with expert payload and replicated globals");
         let resident_bytes = resident_admission(layer_bytes, layers.len(), budget)?;
-        tracing::info!(resident_bytes, budget, bf16_package = ?bf16_directory,
+        tracing::info!(resident_bytes, budget, bf16_package = ?bf16_directory, ?explicit_capacity,
             "FP8 resident expert allocation admitted");
         Ok(Self { layers: Vec::with_capacity(layers.len()),
-            bf16_module, module, tp, rank, weight_read_bytes })
+            bf16_module, module, tp, rank, weight_read_bytes, explicit_capacity })
     }
 
     /// Bounded P4 double banks: each checkpoint projection is read once, then
@@ -880,15 +944,23 @@ impl<'a> Fp8Weights<'a> {
 
     pub fn owner_scratch_bytes(&self, extent: cuteafd_core::OwnerExtent) -> Result<usize> {
         let mut scratch = self.slot_scratch_bytes(extent.capacity as usize)?;
-        if let Some(rows) = segment_rows(&self.module, extent) {
-            scratch = scratch.max(self.module.segment_scratch_bytes(rows)?);
+        if self.explicit_capacity.is_none() {
+            if let Some(rows) = segment_rows(&self.module, extent) {
+                scratch = scratch.max(self.module.segment_scratch_bytes(rows)?);
+            }
         }
         Ok(scratch)
     }
 
     pub fn slot_scratch_bytes(&self, capacity: usize) -> Result<usize> {
         use cuteafd_ffi::fp8_moe::fp8_slot_scratch_bytes;
-        let primary = fp8_slot_scratch_bytes(self.module.scratch_layout(), capacity)?;
+        let primary = match self.explicit_capacity {
+            Some(explicit) => {
+                self.module.info().validate_launch_capacity(explicit, capacity)?;
+                fp8_slot_scratch_bytes(self.module.scratch_layout(), explicit)?
+            }
+            None => fp8_slot_scratch_bytes(self.module.scratch_layout(), capacity)?,
+        };
         Ok(primary.max(self.bf16_module.as_ref().map(|module|
             fp8_slot_scratch_bytes(module.scratch_layout(), capacity)).transpose()?.unwrap_or(0)))
     }
@@ -900,10 +972,13 @@ impl<'a> Fp8Weights<'a> {
 
     pub fn weight_read_group(&self, rows: usize, bf16: bool)
         -> Result<(usize, cuteafd_transport::worker_selection::ExpertTrafficContract)> {
-        let module = if bf16 && self.wire_input() {
-            self.bf16_module.as_ref().context("no BF16-input FP8 expert package is loaded")?
-        } else { &self.module };
-        let (group, contract) = module.weight_read_group(rows)?;
+        let (module, explicit) = if bf16 && self.wire_input() {
+            (self.bf16_module.as_ref().context("no BF16-input FP8 expert package is loaded")?, None)
+        } else { (&self.module, self.explicit_capacity) };
+        let (group, contract) = match explicit {
+            Some(capacity) => module.weight_read_group_for_capacity(capacity, rows)?,
+            None => module.weight_read_group(rows)?,
+        };
         Ok((group, traffic_contract(contract)))
     }
 
@@ -913,8 +988,12 @@ impl<'a> Fp8Weights<'a> {
     pub fn installed_grouping(&self, loaded: cuteafd_transport::worker_selection::WorkerSelection,
         rank: usize, capacity: usize) -> Result<cuteafd_transport::worker_selection::InstalledExpertGrouping> {
         use cuteafd_transport::worker_selection::{ExpertGroupingSelector, InstalledExpertGrouping};
+        let variants = match self.explicit_capacity {
+            Some(explicit) => installed_variants_for(&self.module, &[explicit])?,
+            None => installed_variants(&self.module)?,
+        };
         let report = InstalledExpertGrouping::new(loaded, rank, capacity, ExpertGroupingSelector::Fp8Nearest,
-            installed_variants(&self.module)?)?.with_weight_read_bytes(self.weight_read_bytes)?;
+            variants)?.with_weight_read_bytes(self.weight_read_bytes)?;
         match &self.bf16_module {
             Some(module) => report.with_bf16_variants(installed_variants(module)?),
             None => Ok(report),
@@ -930,7 +1009,15 @@ impl<'a> Fp8Weights<'a> {
         let pointers: [*mut c_void; FP8_MOE_POINTERS] =
             [input, ids, weights, w1, s1, w3, s3, w2, s2, out, scratch.ptr];
         // SAFETY: the execution owner retains private scratch and the caller retains I/O/stream.
-        unsafe { module.launch(&pointers, rows, stream) }
+        match self.explicit_capacity {
+            Some(capacity) => {
+                let needed = cuteafd_ffi::fp8_moe::fp8_slot_scratch_bytes(module.scratch_layout(), capacity)?;
+                ensure!(scratch.bytes >= needed,
+                    "FP8 explicit capacity {capacity} needs {needed} B scratch, got {} B", scratch.bytes);
+                unsafe { module.launch_capacity(&pointers, capacity, rows, stream) }
+            }
+            None => unsafe { module.launch(&pointers, rows, stream) },
+        }
     }
 }
 
@@ -1048,6 +1135,7 @@ impl<'a, W: std::borrow::Borrow<Fp8Weights<'a>>> Fp8Experts<'a, W> {
     /// live on the owner stream until the grouped completion fences.
     pub unsafe fn run_segments(&self, index: usize, rows: usize, pointers: [*mut c_void; 4],
         stream: *mut c_void) -> Result<()> {
+        ensure!(self.explicit_capacity.is_none(), "explicit-capacity FP8 packages do not support segmented launches");
         ensure!(self.scratch.buffer.bytes >= self.module.segment_scratch_bytes(rows.try_into()?)?,
             "segmented launch exceeds admitted scratch");
         let [input, ids, weights, output] = pointers;
@@ -1063,6 +1151,7 @@ impl<'a, W: std::borrow::Borrow<Fp8Weights<'a>>> Fp8Experts<'a, W> {
     pub unsafe fn run_reply(&self, reply: &super::reply::Fp8Reply<'_>, index: usize,
         rows: usize, pointers: [cuteafd_ffi::CuteafdDeviceBuffer; 4], bf16: bool, segmented: bool,
         dtype: cuteafd_transport::ExpertV2Dtype, stream: *mut c_void) -> Result<()> {
+        ensure!(self.explicit_capacity.is_none(), "explicit-capacity FP8 packages reply BF16 sums only");
         let module = if bf16 && self.wire_input() {
             self.bf16_module.as_ref().context("missing BF16-input reply package")?
         } else { &self.module };

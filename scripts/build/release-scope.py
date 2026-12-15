@@ -261,7 +261,7 @@ def ling_spark_contract(repo):
     lock = read_json(repo / 'third_party/sparkinfer.lock.json')
     banks = [ling['kit_entry'](bank, dict.fromkeys(ling['bank_files'](bank)))
              for bank in ling['worklist']() if bank.role == 'spark'
-             and bank.format == 'exl3-k45-mul1' and bank.world in LING_WORLDS]
+             and bank.format in ling['FORMATS'] and bank.world in LING_WORLDS]
     kit = ling['kit_document']('spark', lock['revision'], lock['source_tree_sha256'], banks)
     return ling['kit_digest'](kit)
 
@@ -323,9 +323,10 @@ def requirements(repo, matrix, scope):
         elif family == 'lfm3':
             programs = {'lfm3'}
         elif family == 'ling3':
-            require(values.get('RTX_GPUS', '1') == '1' and count in LING_WORLDS,
-                    f'Ling release requires one RTX and Spark TP in {LING_WORLDS}')
-            programs = {'ling3', 'native_attention'}
+            rtx_gpus = values.get('RTX_GPUS', '1')
+            require(rtx_gpus in ('1', '2', 'auto') and (count == 0 or count in LING_WORLDS),
+                    f'Ling release requires 1 or 2 RTX and Spark TP 0 or in {LING_WORLDS}')
+            programs = {'ling3', 'native_attention'} | ({'ling32'} if dual else set())
         elif family == 'ergo':
             programs = {'ergo_attention', 'ergo_mxfp4', 'ergo_exl3', 'ergo_tp', 'dense_trellis_k6'}
         elif family == 'muse_spark':
@@ -468,41 +469,61 @@ def _qwen4_moe_manifest_ok(manifest, role_key, contract):
     return core_seen == expected_core and routed_seen == set(expected_routed)
 
 
-def ling_coordinator_names():
-    # Exact-row TP1 floor. Optional live twins may coexist with these entries.
+def ling_coordinator_names(*, dual=False):
+    # Exact-row TP1 (and optional TP2 `ling32`) floor. Optional live twins may coexist with these entries.
     names = {'mla_bms_latent', 'expert_input_quant', 'rmsnorm_h4096', 'post_silu_split_w1280_c10',
              'swiglu_split_i10240', 'swiglu_split_i1280', 'bf16_projection_k8192_n4096',
              'bf16_projection_k4096_n64', 'bf16_projection_k4096_n512_f32',
              'bf16_projection_k4096_n512_f32_comp'}
-    names.update(f'kda_{op}_m{rows}{state}' for state in ('', '_bf16')
-                 for op in ('core', 'commit') for rows in (64, 128, 4096)
-                 if op != 'commit' or rows != 4096)
-    names.update(f'mla_{op}_fp8_h64_{mode}' for op in ('q_absorb', 'uv', 'gate_uv')
-                 for mode in ('decode', 'prefill'))
+    kda = {f'kda_{op}_m{rows}{state}' for state in ('', '_bf16')
+           for op in ('core', 'commit') for rows in (64, 128, 4096)
+           if op != 'commit' or rows != 4096}
+    names.update(kda)
+    heads_list = (64, 32) if dual else (64,)
+    for heads in heads_list:
+        names.update(f'mla_{op}_fp8_h{heads}_{mode}' for op in ('q_absorb', 'uv', 'gate_uv')
+                     for mode in ('decode', 'prefill'))
     for tag in ('bf16', 'fp8', 'i8', 'i8_i8', 'i4', 'i4_i8', 'i4m', 'i4m_i8'):
-        names.update((f'mla_rank_norm_pack_{tag}', f'dense_mla_decode_h64_{tag}_m64',
-                      f'dense_mla_extend_h64_{tag}_m4096'))
+        names.add(f'mla_rank_norm_pack_{tag}')
+        for heads in heads_list:
+            names.update((f'dense_mla_decode_h{heads}_{tag}_m64',
+                          f'dense_mla_extend_h{heads}_{tag}_m4096'))
+            if not tag.startswith('i4m'):
+                names.add(f'dense_mla_decode_h{heads}_{tag}_m128')
         if tag.startswith('i4m'):
             names.update(f'mla_bms_{op}_{tag}' for op in ('open_write', 'seal', 'seal_from'))
-        else:
-            names.add(f'dense_mla_decode_h64_{tag}_m128')
-    projections = ((2176, 4096), (4096, 8192), (12288, 1536), (8192, 4096),
-                   (10240, 4096), (4096, 10240), (1280, 4096), (4096, 1280),
-                   (64, 4096))
-    return {f'ling3_{name}' for name in names} | {
-        f'native_attention_n{n}_k{k}_m{rows}' for n, k in projections for rows in (64, 128, 4096)}
+    projections = [(2176, 4096, ''), (4096, 8192, ''), (12288, 1536, ''), (8192, 4096, ''),
+                   (10240, 4096, ''), (4096, 10240, ''), (1280, 4096, ''), (4096, 1280, ''),
+                   (64, 4096, '')]
+    result = {f'ling3_{name}' for name in names}
+    if dual:
+        tp2_names = {'expert_input_quant', 'rmsnorm_h4096', 'post_silu_split_w640_c10',
+                     'swiglu_split_i5120', 'swiglu_split_i640', 'bf16_projection_k4096_n32',
+                     'bf16_projection_k4096_n512_f32', 'bf16_projection_k4096_n512_f32_comp'} | kda
+        result.update(f'ling32_{name}' for name in tp2_names)
+        projections.extend([(4096, 4096, ''), (4096, 4096, '_f32'), (6144, 1536, ''),
+                            (5120, 4096, ''), (4096, 5120, '_f32'),
+                            (640, 4096, ''), (4096, 640, '_f32')])
+    result.update(
+        f'native_attention_n{n}_k{k}_m{rows}{suffix}'
+        for n, k, suffix in projections for rows in (64, 128, 4096)
+    )
+    return result
 
 
-def check_ling_coordinator(manifest, symbols):
+def check_ling_coordinator(manifest, symbols, *, dual=False):
     require(manifest.get('schema') == 1 and manifest.get('capability') == [12, 0],
             'expected SM120 Ling coordinator')
-    missing = ling_coordinator_names()
+    missing = ling_coordinator_names(dual=dual)
+    ling_families = {'ling3', 'ling32'} if dual else {'ling3'}
     for program in manifest['programs']:
         name = program['name']
-        if name not in missing and program.get('family') != 'ling3':
+        if name not in missing and program.get('family') not in ling_families:
             continue
-        require(program['family'] == ('ling3' if name.startswith('ling3_') else 'native_attention'),
-                f'wrong family for {name}')
+        expected_family = ('ling32' if name.startswith('ling32_')
+                           else 'ling3' if name.startswith('ling3_')
+                           else 'native_attention')
+        require(program['family'] == expected_family, f'wrong family for {name}')
         missing.discard(name)
         plans = program.get('card_plans', [program])
         require(plans, f'empty card plans for {name}')
@@ -539,12 +560,18 @@ def check_ling_spark(share, contract):
                 and receipt.get('fork_revision') == kit['fork_revision']
                 and receipt.get('source_tree_sha256') == kit['source_tree_sha256'],
                 f'wrong Ling Spark class receipt in {directory}')
-        for library, suffixes in (
-            ('libcuteafd_exl3.so', ('class_info_v1', 'info', 'create', 'core', 'sum', 'destroy')),
-            ('routes/libv41_exl3_routes.so', ('routes_create', 'routes_launch', 'routes_destroy')),
-        ):
+        if bank['key']['format'] == 'exl3-k45-mul1':
+            required_libs = (
+                ('libcuteafd_exl3.so', 'cuteafd_exl3_', ('class_info_v1', 'info', 'create', 'core', 'sum', 'destroy')),
+                ('routes/libv41_exl3_routes.so', 'cuteafd_exl3_', ('routes_create', 'routes_launch', 'routes_destroy')),
+            )
+        else:
+            required_libs = (
+                ('libcuteafd_fp8moe.so', 'cuteafd_fp8moe_', ('info', 'scratch_bytes', 'create', 'launch', 'destroy')),
+            )
+        for library, prefix, suffixes in required_libs:
             symbols = library_symbols(directory / library)
-            require(all('cuteafd_exl3_' + suffix in symbols for suffix in suffixes),
+            require(all(prefix + suffix in symbols for suffix in suffixes),
                     f'missing Ling Spark symbols in {directory / library}')
 
 
@@ -570,8 +597,8 @@ def check_inventory(root, role, wanted, symbols=None):
                     require(scopes_module(Path(__file__).resolve().parents[2]).ernie55_target_manifest_ok(manifest),
                             'PROGRAMS.json lacks the target-only ERNIE programs and dense scope')
                 if entry['family'] == 'ling3':
-                    check_ling_coordinator(manifest, symbols)
-                    runpy.run_path(str(Path(__file__).with_name('package-ling3-spark.py')))['verify_nextn'](
+                    check_ling_coordinator(manifest, symbols, dual=entry['dual'])
+                    runpy.run_path(str(Path(__file__).with_name('package-ling3-spark.py')))['verify_rtx'](
                         share / 'PROGRAMS.json')
                 if entry['family'] == 'lfm3':
                     require(scopes_module(Path(__file__).resolve().parents[2]).lfm3_manifest_ok(manifest),

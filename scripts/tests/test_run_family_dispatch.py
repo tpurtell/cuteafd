@@ -3647,20 +3647,22 @@ def _ling_launch(tmp_path, extra="", *, mtp_weights="index"):
     )
 
 
-def test_ling_dispatches_with_every_routed_layer_on_the_sparks(tmp_path):
+def test_ling_dispatches_with_auto_onboarding_and_sparks(tmp_path):
     result = _ling_launch(tmp_path, "PREFILL_ROWS=64\nPREFILL_WAVES=3\n")
     assert result.returncode == 0, result.stderr
     lines = result.stderr.splitlines()
     serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
     plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
-    for flag, value in {"--mla-kv-cache": "fp8", "--rtx-expert-layers": "0", "--prefill-rows": "64", "--prefill-waves": "3"}.items():
+    for flag, value in {"--mla-kv-cache": "fp8", "--prefill-rows": "64", "--prefill-waves": "3"}.items():
         assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value, flag
+    assert _kv_flag(serve, "--rtx-expert-layers") == "auto"
+    assert "--rtx-expert-layers" not in plan
     assert "--speculator mtp" in plan and "--spark-ranks 4" in plan and "--rtx 1" in plan
     assert _kv_flag(serve, "--mtp") == _kv_flag(plan, "--native-mtp-layers") == "3"
     assert "note: Ling drafts with native MTP (default depth 3); SPECULATOR=off disables it" in result.stderr
     assert _kv_flag(serve, "--peers").count(",") == 3
     assert "--decode-graphs true" in serve and "--prefix-partial off" in serve
-    # serve-ling3 has no such options.
+    # serve-ling3 has no such options on 1 RTX.
     for flag in ("--embedding-placement", "--attention-precision", "--core-view", "--split-device", "--prefill-packing"):
         assert flag not in serve, flag
     assert sum("cuteafd expertd-native" in line for line in lines) == 4
@@ -3668,13 +3670,13 @@ def test_ling_dispatches_with_every_routed_layer_on_the_sparks(tmp_path):
 
 def test_ling_launch_overrides_forward_to_plan_and_serve(tmp_path):
     result = _ling_launch(tmp_path, "SPECULATOR=off\nMLA_KV_CACHE=i8:i8\nPREFIX_CACHE_MARK_MIB=256\nDECODE_GRAPH_BUCKETS=on\n"
-                          "ATTENTION_PRECISION=bf16\nRTX_EXPERT_LAYERS=0\nGPU_GRAPH_RESERVE=512MiB\nDRAFT_POLICY=off\nDRAFT_LENGTH=2\n")
+                          "ATTENTION_PRECISION=bf16\nRTX_EXPERT_LAYERS=12\nGPU_GRAPH_RESERVE=512MiB\nDRAFT_POLICY=off\nDRAFT_LENGTH=2\n")
     assert result.returncode == 0, result.stderr
     lines = result.stderr.splitlines()
     serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
     plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
     for token in ("--mla-kv-cache i8:i8", "--prefix-cache-mark-mib 256", "--decode-graph-buckets on",
-                  "CUTEAFD_GPU_GRAPH_RESERVE=512MiB"):
+                  "--rtx-expert-layers 12", "CUTEAFD_GPU_GRAPH_RESERVE=512MiB"):
         assert token in serve and token in plan, token
     assert "--speculator off" in plan and _kv_flag(plan, "--native-mtp-layers") == "0"
     assert "--draft-policy off" in serve and "--draft-length 2" in serve and "--mtp" not in serve
@@ -3687,6 +3689,9 @@ def test_ling_launch_overrides_forward_to_plan_and_serve(tmp_path):
     ("index", "SPECULATOR_DEPTH=2\n", "mtp", "2"),
     ("index", "SPECULATOR=mtp\nSPECULATOR_DEPTH=2\n", "mtp", "2"),
     ("index", "SPECULATOR=off\n", "off", "0"),
+    ("index", "RTX_GPUS=2\n", "off", "0"),
+    ("index", "RTX_GPUS=2\nSPECULATOR=auto\n", "off", "0"),
+    ("index", "RTX_GPUS=2\nCOORDINATOR_SPLIT=off\n", "mtp", "3"),
     ("none", "", "off", "0"),
     ("none", "SPECULATOR=auto\n", "off", "0"),
     (None, "", "off", "0"),
@@ -3705,12 +3710,53 @@ def test_ling_native_mtp_default_and_overrides_reach_plan_and_serve(tmp_path, mt
         assert "--mtp" not in serve
 
 
+@pytest.mark.parametrize("placement", ["auto", "layers"])
+def test_ling_two_rtx_tp2_uses_layers_attention_and_split_device(tmp_path, placement):
+    result = _ling_launch(tmp_path, f"RTX_GPUS=2\nATTENTION_PLACEMENT={placement}\nRTX_EXPERT_LAYERS=auto\n")
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert "--device 0 --split-device 1" in serve
+    assert "--rtx 2" in plan and "--attention-placement layers" in plan
+    assert "--rtx-expert-layers auto" in serve and "--rtx-expert-layers" not in plan
+    assert "CUTEAFD_ATTENTION_PLACEMENT=layers" in serve
+    assert "--speculator off" in plan and "--mtp" not in serve
+
+
+def test_ling_zero_spark_local_all_onboard_dispatches_without_workers(tmp_path):
+    result = _ling_launch(tmp_path, "RTX_GPUS=2\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nRTX_EXPERT_LAYERS=all\n")
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert "--device 0 --split-device 1" in serve
+    assert "--peers" not in serve
+    assert "--rtx-expert-layers all" in serve and "--rtx-expert-layers all" in plan
+    assert "--spark-ranks 0" in plan and "--rtx 2" in plan
+    assert sum("cuteafd expertd-native" in line for line in lines) == 0
+
+
+@pytest.mark.parametrize("placement", ["auto", "heads"])
+def test_ling_one_rtx_accepts_auto_and_heads_attention(tmp_path, placement):
+    result = _ling_launch(tmp_path, f"RTX_GPUS=1\nATTENTION_PLACEMENT={placement}\n")
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert "--split-device" not in serve
+    assert "--rtx 1" in plan and f"--attention-placement {placement}" in plan
+
+
 @pytest.mark.parametrize("extra,message", [
-    ("SPARK_COUNT=0\n", "Ling needs 1–8 Spark ranks"),
     ("EXPERT_BACKEND=local\n", "conflicts with exact SPARK_COUNT"),
-    ("RTX_GPUS=2\n", "Ling serves from one coordinator GPU"),
-    ("RTX_EXPERT_LAYERS=4\n", "Ling serves every routed layer from the Sparks"),
-    ("ATTENTION_PLACEMENT=context\n", "Ling serves from one RTX with heads attention"),
+    ("RTX_GPUS=1\nATTENTION_PLACEMENT=layers\n", "ATTENTION_PLACEMENT=layers requires two RTX coordinator GPUs"),
+    ("RTX_GPUS=2\nCOORDINATOR_SPLIT=off\nATTENTION_PLACEMENT=layers\n", "ATTENTION_PLACEMENT=layers requires two RTX coordinator GPUs"),
+    ("COORDINATOR_GPUS=0,1\nCOORDINATOR_SPLIT=off\nATTENTION_PLACEMENT=layers\n", "ATTENTION_PLACEMENT=layers requires two RTX coordinator GPUs"),
+    ("RTX_GPUS=2\nATTENTION_PLACEMENT=heads\n", "ATTENTION_PLACEMENT=heads is unsupported"),
+    ("RTX_GPUS=2\nSPECULATOR=mtp\n", "Ling native MTP requires one coordinator GPU"),
+    ("ATTENTION_PLACEMENT=context\n", "context is not implemented"),
+    ("RTX_EXPERT_LAYERS=bogus\n", "RTX_EXPERT_LAYERS"),
     ("ATTENTION_PRECISION=fp8\n", "Ling has no FP8 attention tier"),
     ("MLA_KV_CACHE=i4m\n", "is not a ling3 KV cache format"),
     ("GQA_KV_CACHE=fp8\n", "GQA_KV_CACHE does not apply to ling3"),

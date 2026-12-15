@@ -344,10 +344,14 @@ impl<'a> Weights<'a> {
                 let capacity = config.capacity as usize;
                 let scratch_bytes = experts.iter().map(|group| group.owner_scratch_bytes(extent))
                     .collect::<Result<Vec<_>>>()?.into_iter().max().context("FP8 owner has no packages")?;
-                let workspace = experts.iter().try_fold(scratch_bytes, |total, group|
+                let workspace = experts.iter().try_fold(scratch_bytes, |total, group| {
+                    let segment_io = if group.explicit_capacity().is_some() { 0 } else {
+                        Fp8Worker::segment_io_bytes(&group.module, extent, group.bf16_module.is_some())?
+                    };
                     total.checked_add(Fp8Worker::io_bytes(group.module.info(), group.bf16_module.is_some(), capacity)?
-                        + Fp8Worker::segment_io_bytes(&group.module, extent, group.bf16_module.is_some())?)
-                        .context("expert group workspace overflow"))?;
+                        + segment_io)
+                        .context("expert group workspace overflow")
+                })?;
                 ensure!(workspace <= remaining, "expert worker workspace exceeds the device budget");
                 let scratch = Rc::new(crate::shared::memory::DeviceAllocation::new(library,
                     scratch_bytes, crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/native_scratch"))?);

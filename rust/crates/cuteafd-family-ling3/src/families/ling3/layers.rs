@@ -293,6 +293,61 @@ pub struct Layer<'s, 'a> {
     pub peer: Option<PeerView>,
 }
 
+/// BF16 elementwise add: exact `rows * hidden` when `live` is null, live-row guarded otherwise.
+fn add_bf16(add: &cuteafd_ffi::Bf16Add<'_>, a: Buffer, b: Buffer, out: Buffer, rows: usize, hidden: usize,
+    live: *const u32, stream: *mut c_void) -> Result<()> {
+    // SAFETY: three disjoint `[rows, hidden]` planes ordered on this stream.
+    unsafe {
+        if live.is_null() { add.launch(a, b, out, rows * hidden, stream) }
+        else { add.launch_live(a, b, out, rows, hidden, live, stream) }
+    }
+}
+
+/// Copy the peer's landed BF16 rows in `recv` into `ws`'s `plane`: live rows only
+/// in bucketed decode (`copy_rows_live_async`), and SM-ordered on decode-sized payloads.
+#[allow(clippy::too_many_arguments)]
+fn adopt_plane(library: &NativeLibrary, ws: &Workspace<'_>, hidden: usize, rows: usize, live: *const u32,
+    stream: *mut c_void, recv: Buffer, plane: &'static str) -> Result<()> {
+    let dst = ws.rows(plane, 0, rows, hidden, 2)?;
+    let src = crate::shared::prefix::view(recv, 0, dst.bytes)?;
+    // SAFETY: the rows landed before this stream's matching wait; the receive slot and the
+    // plane are disjoint owners of this rank's device, ordered on its stream, and a non-null
+    // live step header lives on this device for every replay of its capture.
+    unsafe {
+        crate::shared::memory::device::copy_device_rows_ordered(
+            library, dst, src, hidden * 2, rows, live, stream,
+        )
+    }
+}
+
+/// Rank-0 local FFN reduction: `(delta + peer.ffn) -> x`, then `(x + shared_output) -> delta`,
+/// updating only live rows when `live` is non-null.
+#[allow(clippy::too_many_arguments)]
+fn reduce_local_ffn(cfg: &Ling3Config, ranks: usize, ws: &Workspace<'_>, peer: PeerView,
+    add: &cuteafd_ffi::Bf16Add<'_>, rows: usize, live: *const u32, stream: *mut c_void) -> Result<()> {
+    ensure!(peer.rank == 0, "Ling ReduceLocalFfn runs on rank 0");
+    let h = cfg.hidden;
+    let routed_peer = crate::shared::prefix::view(peer.ffn, 0, rows * h * 2)?;
+    let delta = ws.rows("delta", 0, rows, h, 2)?;
+    let scratch = ws.rows("x", 0, rows, h, 2)?;
+    let stage = ws.stage(rows, &ffn_stage(cfg, ranks))?;
+    let shared = crate::shared::prefix::view(stage[SHARED], 0, rows * h * 2)?;
+    add_bf16(add, delta, routed_peer, scratch, rows, h, live, stream)?;
+    add_bf16(add, scratch, shared, delta, rows, h, live, stream)
+}
+
+/// Rank-1 FFN residual from peer's landed delta: `(update + peer.ffn) -> hidden`,
+/// updating only live rows when `live` is non-null.
+#[allow(clippy::too_many_arguments)]
+fn residual_ffn_peer(cfg: &Ling3Config, ws: &Workspace<'_>, peer: PeerView,
+    add: &cuteafd_ffi::Bf16Add<'_>, rows: usize, live: *const u32, stream: *mut c_void) -> Result<()> {
+    let h = cfg.hidden;
+    let delta = crate::shared::prefix::view(peer.ffn, 0, rows * h * 2)?;
+    let update = ws.rows("update", 0, rows, h, 2)?;
+    let hidden = ws.rows("hidden", 0, rows, h, 2)?;
+    add_bf16(add, update, delta, hidden, rows, h, live, stream)
+}
+
 impl<'a> Layer<'_, 'a> {
     fn plane(&self, name: &'static str, width: usize, element: usize) -> Result<Buffer> {
         self.ws.rows(name, 0, self.rows, width, element)
@@ -359,12 +414,7 @@ impl<'a> Layer<'_, 'a> {
     }
 
     fn add(&self, a: Buffer, b: Buffer, out: Buffer) -> Result<()> {
-        let h = self.cfg.hidden;
-        // SAFETY: three disjoint `[rows, hidden]` planes ordered on this stream.
-        unsafe {
-            if self.live.is_null() { self.k.add.launch(a, b, out, self.rows * h, self.stream) }
-            else { self.k.add.launch_live(a, b, out, self.rows, h, self.live, self.stream) }
-        }
+        add_bf16(&self.k.add, a, b, out, self.rows, self.cfg.hidden, self.live, self.stream)
     }
 
     /// The dense FFN or shared expert of `layer` at this rank's `width` neurons into `out`
@@ -424,13 +474,10 @@ impl<'a> Layer<'_, 'a> {
         }
     }
 
-    /// Copy the peer's landed BF16 rows in `recv` into this rank's `plane`.
+    /// Copy the peer's landed BF16 rows in `recv` into this rank's `plane`: live rows only
+    /// in bucketed decode (`copy_rows_live_async`), and SM-ordered on decode-sized payloads.
     fn adopt(&self, recv: Buffer, plane: &'static str) -> Result<()> {
-        let dst = self.hidden(plane)?;
-        let src = crate::shared::prefix::view(recv, 0, dst.bytes)?;
-        // SAFETY: the rows landed before this stream's matching wait; the receive slot and the
-        // plane are disjoint owners of this rank's device, ordered on its stream.
-        unsafe { self.library.copy_d2d_async(dst, src, dst.bytes, self.stream) }
+        adopt_plane(self.library, self.ws, self.cfg.hidden, self.rows, self.live, self.stream, recv, plane)
     }
 }
 
@@ -453,12 +500,12 @@ impl Layer<'_, '_> {
             Local::Dense => self.dense(layer),
             Local::Shared => self.shared(layer),
             Local::ReduceShared => self.reduce(self.peer()?.ffn, self.shared_output()?),
+            Local::ReduceLocalFfn => reduce_local_ffn(self.cfg, self.k.ranks, self.ws, self.peer()?, &self.k.add,
+                self.rows, self.live, self.stream),
             Local::Router => self.router(layer),
             Local::ResidualFfn => self.residual(true),
-            Local::ResidualFfnPeer => {
-                let delta = crate::shared::prefix::view(self.peer()?.ffn, 0, self.rows * self.cfg.hidden * 2)?;
-                self.add(self.hidden("update")?, delta, self.hidden("hidden")?)
-            }
+            Local::ResidualFfnPeer => residual_ffn_peer(self.cfg, self.ws, self.peer()?, &self.k.add,
+                self.rows, self.live, self.stream),
             Local::NormFinal => self.norm(Norm::Final),
         }
     }
@@ -656,5 +703,346 @@ mod tests {
         assert_eq!(whole, [(4096, 4096), (4096, 640), (4096, 5120), (1536, 12288), (8192, 4096)]);
         // A rank that owns no MLA layer binds no MLA projection.
         assert!(!projection_shapes(&cfg, 2, false).0.contains(&(1536, 12288)));
+    }
+
+    fn bf16_to_f32(bits: u16) -> f32 { f32::from_bits(u32::from(bits) << 16) }
+
+    fn f32_to_bf16_rn(value: f32) -> u16 {
+        let bits = value.to_bits();
+        if (bits & 0x7fff_ffff) > 0x7f80_0000 { return ((bits >> 16) | 0x0040) as u16; }
+        let lsb = (bits >> 16) & 1;
+        (bits.wrapping_add(0x7fff + lsb) >> 16) as u16
+    }
+
+    fn bf16_add_rn(a: u16, b: u16) -> u16 { f32_to_bf16_rn(bf16_to_f32(a) + bf16_to_f32(b)) }
+
+    fn encode_bf16(values: &[u16]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(values.len() * 2);
+        for &v in values { bytes.extend_from_slice(&v.to_le_bytes()); }
+        bytes
+    }
+
+    fn decode_bf16(bytes: &[u8]) -> Vec<u16> {
+        bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+    }
+
+    /// Deterministic non-zero BF16 pattern with distinct per-row and per-column values
+    /// (including non-zero values in padded tail rows so accidental full-bucket writes corrupt sentinels).
+    fn row_pattern(rows: usize, hidden: usize, salt: u32) -> Vec<u16> {
+        (0..rows).flat_map(|row| (0..hidden).map(move |col| {
+            let signed = ((row as u32 * 31 + col as u32 * 7 + salt) % 29) as i32 - 14;
+            let value = if signed == 0 { 0.5f32 } else { signed as f32 * 0.25 };
+            f32_to_bf16_rn(value)
+        })).collect()
+    }
+
+    fn sentinel_pattern(rows: usize, hidden: usize, base: u16) -> Vec<u16> {
+        (0..rows).flat_map(|row| (0..hidden).map(move |col| {
+            base ^ ((row as u16) << 8) ^ (col as u16 & 0x00ff)
+        })).collect()
+    }
+
+    fn assert_live_and_sentinel(actual: &[u16], expected_live: &[u16], sentinel: &[u16], live: usize, hidden: usize,
+        label: &str) {
+        let split = live * hidden;
+        assert_eq!(&actual[..split], &expected_live[..split], "{label}: live rows 0..{live} mismatch");
+        assert_eq!(&actual[split..], &sentinel[split..], "{label}: padded tail rows {live}.. corrupted");
+    }
+
+    /// TP2 peer adoption (`AdoptHidden` / `AdoptUpdate`) and peer FFN reductions must never copy
+    /// or overwrite padded bucket tails: verify both production dispatch wiring and real live-row
+    /// execution with sentinel-filled padded tails on CPU across varying live counts on one rung.
+    #[test]
+    fn tp2_adoption_and_local_ffn_reduction_honor_live_rows_contract() -> Result<()> {
+        use crate::shared::memory::{device::{Allocation, Device, Stream}, Tag};
+        use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, DecodeStepHeader};
+        use cuteafd_loader_ling3::families::ling3::{cache::{KdaLayout, KdaState}, workspace::{Phase, RankStep}};
+        use std::cell::RefCell;
+
+        // 1. Verify `Layer::run` routes every TP2 adoption and FFN reduction op through the shared helpers.
+        let source = include_str!("layers.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let run = source.split("pub fn run(&self,").nth(1).unwrap().split("\n    pub fn norm(").next().unwrap();
+        assert!(run.contains("Local::AdoptHidden => self.adopt(self.peer()?.ffn, \"hidden\")"));
+        assert!(run.contains("Local::AdoptUpdate => self.adopt(self.peer()?.attention, \"update\")"));
+        assert!(run.contains("Local::ReduceLocalFfn => reduce_local_ffn("));
+        assert!(run.contains("Local::ResidualFfnPeer => residual_ffn_peer("));
+
+        // 2. Execute the exact production helpers (`adopt_plane`, `reduce_local_ffn`, `residual_ffn_peer`)
+        //    on a real Ling TP2 decode `Workspace` + CPU fixture (`cuteafd_peer_copy_rows_live_async` +
+        //    instrumented live BF16 add) across non-monotonic live counts on one fixed bucket rung.
+        thread_local! {
+            static LIVE_ADD_CALLS: RefCell<Vec<(u32, u32, usize)>> = const { RefCell::new(Vec::new()) };
+            static EXACT_ADD_CALLS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        }
+        unsafe extern "C" fn spy_bf16_add_live(a: *const u16, b: *const u16, out: *mut u16, rows: u32, hidden: u32,
+            live_rows_ptr: *const u32, _stream: *mut c_void) -> i32 {
+            LIVE_ADD_CALLS.with(|calls| calls.borrow_mut().push((rows, hidden, live_rows_ptr as usize)));
+            if live_rows_ptr.is_null() { return 1; }
+            let live = unsafe { *live_rows_ptr }.min(rows) as usize;
+            let count = live * hidden as usize;
+            for i in 0..count {
+                unsafe { *out.add(i) = bf16_add_rn(*a.add(i), *b.add(i)); }
+            }
+            0
+        }
+        unsafe extern "C" fn spy_bf16_add_exact(a: *const u16, b: *const u16, out: *mut u16, count: usize,
+            _stream: *mut c_void) -> i32 {
+            EXACT_ADD_CALLS.with(|calls| calls.borrow_mut().push(count));
+            for i in 0..count {
+                unsafe { *out.add(i) = bf16_add_rn(*a.add(i), *b.add(i)); }
+            }
+            0
+        }
+
+        const RUNG: usize = 8;
+        let cfg = super::super::options::tests::config();
+        let h = cfg.hidden;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 64 << 30)?;
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let step = RankStep { cfg: &cfg, kda: KdaLayout::new(&cfg, 2, KdaState::F32)?, ranks: 2, mla: true,
+            context: 262_144, drafter: false };
+        let ws = Workspace::allocate(device, 0, "decode", &step, Phase::Decode, 64)?;
+        // SAFETY: test-owned workspace and stream on the CPU fixture.
+        unsafe { ws.reserve_uploads(&library, stream.raw)? };
+        let peer_attn = Allocation::new(device, RUNG * h * 2, Tag::workspace("test/ling-peer-attn"))?;
+        let peer_ffn = Allocation::new(device, RUNG * h * 2, Tag::workspace("test/ling-peer-ffn"))?;
+        let peer0 = PeerView { rank: 0, attention: peer_attn.buffer, ffn: peer_ffn.buffer };
+        let peer1 = PeerView { rank: 1, attention: peer_attn.buffer, ffn: peer_ffn.buffer };
+        let mut add = library.bf16_add()?;
+        add.with_live_for_test(spy_bf16_add_live);
+        add.with_launch_for_test(spy_bf16_add_exact);
+
+        let header_ptr = ws.plane("step_header")?.ptr.cast_const().cast::<u32>();
+        let stage = ws.stage(RUNG, &ffn_stage(&cfg, 2))?;
+        let shared_buf = crate::shared::prefix::view(stage[SHARED], 0, RUNG * h * 2)?;
+
+        // Rank-1 ReduceLocalFfn must fail closed.
+        assert!(reduce_local_ffn(&cfg, 2, &ws, peer1, &add, RUNG, header_ptr, stream.raw).is_err());
+
+        for (step_idx, live) in [1usize, 3, 5, 8, 2].into_iter().enumerate() {
+            let salt = (step_idx as u32 + 1) * 101;
+            let src_ffn = row_pattern(RUNG, h, salt);
+            let src_attn = row_pattern(RUNG, h, salt + 17);
+            let init_delta = row_pattern(RUNG, h, salt + 37);
+            let shared_vals = row_pattern(RUNG, h, salt + 59);
+            let init_update = row_pattern(RUNG, h, salt + 83);
+            let sent_hidden = sentinel_pattern(RUNG, h, 0xbee1);
+            let sent_update = sentinel_pattern(RUNG, h, 0xbee2);
+            let sent_x = sentinel_pattern(RUNG, h, 0xbee3);
+            let sent_delta = sentinel_pattern(RUNG, h, 0xbee4);
+
+            // Rank-0 step: AdoptHidden, AdoptUpdate, ReduceLocalFfn (delta + peer.ffn -> x; x + shared -> delta).
+            let mut delta_input = init_delta.clone();
+            delta_input[live * h..].copy_from_slice(&sent_delta[live * h..]);
+            library.copy_h2d(peer_ffn.buffer, &encode_bf16(&src_ffn))?;
+            library.copy_h2d(peer_attn.buffer, &encode_bf16(&src_attn))?;
+            library.copy_h2d(ws.rows("hidden", 0, RUNG, h, 2)?, &encode_bf16(&sent_hidden))?;
+            library.copy_h2d(ws.rows("update", 0, RUNG, h, 2)?, &encode_bf16(&sent_update))?;
+            library.copy_h2d(ws.rows("x", 0, RUNG, h, 2)?, &encode_bf16(&sent_x))?;
+            library.copy_h2d(ws.rows("delta", 0, RUNG, h, 2)?, &encode_bf16(&delta_input))?;
+            library.copy_h2d(shared_buf, &encode_bf16(&shared_vals))?;
+
+            let header = DecodeStepHeader::new(live, RUNG, false)?;
+            // SAFETY: reserved step_header plane on the test stream.
+            unsafe { ws.upload(&library, "step_header", header.as_bytes(), stream.raw)? };
+
+            LIVE_ADD_CALLS.with(|calls| calls.borrow_mut().clear());
+            EXACT_ADD_CALLS.with(|calls| calls.borrow_mut().clear());
+            adopt_plane(&library, &ws, h, RUNG, header_ptr, stream.raw, peer0.ffn, "hidden")?;
+            adopt_plane(&library, &ws, h, RUNG, header_ptr, stream.raw, peer0.attention, "update")?;
+            reduce_local_ffn(&cfg, 2, &ws, peer0, &add, RUNG, header_ptr, stream.raw)?;
+
+            let live_calls = LIVE_ADD_CALLS.with(|calls| calls.borrow().clone());
+            assert_eq!(live_calls, vec![(RUNG as u32, h as u32, header_ptr as usize); 2],
+                "ReduceLocalFfn live={live} must dispatch both BF16 adds with rung and step_header");
+            assert!(EXACT_ADD_CALLS.with(|calls| calls.borrow().is_empty()));
+
+            let read_plane = |name: &'static str| -> Result<Vec<u16>> {
+                let mut bytes = vec![0u8; RUNG * h * 2];
+                library.copy_d2h_quiescent(&mut bytes, ws.rows(name, 0, RUNG, h, 2)?)?;
+                Ok(decode_bf16(&bytes))
+            };
+            let exp_x: Vec<u16> = init_delta.iter().zip(&src_ffn).map(|(&a, &b)| bf16_add_rn(a, b)).collect();
+            let exp_delta: Vec<u16> = exp_x.iter().zip(&shared_vals).map(|(&a, &b)| bf16_add_rn(a, b)).collect();
+            assert_live_and_sentinel(&read_plane("hidden")?, &src_ffn, &sent_hidden, live, h, "AdoptHidden");
+            assert_live_and_sentinel(&read_plane("update")?, &src_attn, &sent_update, live, h, "AdoptUpdate");
+            assert_live_and_sentinel(&read_plane("x")?, &exp_x, &sent_x, live, h, "ReduceLocalFfn(x)");
+            assert_live_and_sentinel(&read_plane("delta")?, &exp_delta, &sent_delta, live, h, "ReduceLocalFfn(delta)");
+
+            // Rank-1 step: ResidualFfnPeer (update + peer.ffn -> hidden).
+            library.copy_h2d(ws.rows("update", 0, RUNG, h, 2)?, &encode_bf16(&init_update))?;
+            library.copy_h2d(ws.rows("hidden", 0, RUNG, h, 2)?, &encode_bf16(&sent_hidden))?;
+            LIVE_ADD_CALLS.with(|calls| calls.borrow_mut().clear());
+            residual_ffn_peer(&cfg, &ws, peer1, &add, RUNG, header_ptr, stream.raw)?;
+            assert_eq!(LIVE_ADD_CALLS.with(|calls| calls.borrow().clone()),
+                vec![(RUNG as u32, h as u32, header_ptr as usize)],
+                "ResidualFfnPeer live={live} must dispatch live BF16 add");
+            let exp_hidden: Vec<u16> = init_update.iter().zip(&src_ffn).map(|(&a, &b)| bf16_add_rn(a, b)).collect();
+            assert_live_and_sentinel(&read_plane("hidden")?, &exp_hidden, &sent_hidden, live, h, "ResidualFfnPeer");
+        }
+
+        // Exact-row mode (null live pointer) updates every row in the rung.
+        let src_exact = row_pattern(RUNG, h, 777);
+        let upd_exact = row_pattern(RUNG, h, 888);
+        library.copy_h2d(peer_ffn.buffer, &encode_bf16(&src_exact))?;
+        library.copy_h2d(ws.rows("update", 0, RUNG, h, 2)?, &encode_bf16(&upd_exact))?;
+        library.copy_h2d(ws.rows("hidden", 0, RUNG, h, 2)?, &encode_bf16(&sentinel_pattern(RUNG, h, 0xcafe)))?;
+        EXACT_ADD_CALLS.with(|calls| calls.borrow_mut().clear());
+        residual_ffn_peer(&cfg, &ws, peer1, &add, RUNG, std::ptr::null(), stream.raw)?;
+        assert_eq!(EXACT_ADD_CALLS.with(|calls| calls.borrow().clone()), vec![RUNG * h]);
+        let mut bytes = vec![0u8; RUNG * h * 2];
+        library.copy_d2h_quiescent(&mut bytes, ws.rows("hidden", 0, RUNG, h, 2)?)?;
+        let exp_exact: Vec<u16> = upd_exact.iter().zip(&src_exact).map(|(&a, &b)| bf16_add_rn(a, b)).collect();
+        assert_eq!(decode_bf16(&bytes), exp_exact, "exact-row ResidualFfnPeer must update all rung rows");
+
+        fixture.finish_ordered_uploads(&library)
+    }
+
+    /// Genuine CUDA-graph bucket-replay regression for TP2 adoption (`AdoptHidden`, `AdoptUpdate`)
+    /// and local FFN reductions (`ReduceLocalFfn`, `ResidualFfnPeer`): captures fixed-rung bucket
+    /// graphs once against `step_header` (`live_rows_ptr`), replays the SAME captured graphs across
+    /// multiple live row counts, and verifies both exact live BF16 outputs and bitwise preservation
+    /// of sentinel-filled padded tails.
+    #[test]
+    #[ignore = "requires CUTEAFD_NATIVE_LIB and CUDA (optional CUTEAFD_LING_DEVICE)"]
+    fn tp2_bucketed_decode_replay_preserves_live_ffn_and_sentinel_tails_on_gpu() -> Result<()> {
+        use crate::shared::memory::{device::{Allocation, Device, Stream}, Tag};
+        use cuteafd_ffi::DecodeStepHeader;
+        use cuteafd_loader_ling3::families::ling3::{cache::{KdaLayout, KdaState}, workspace::{Phase, RankStep}};
+
+        struct GraphExec<'a> {
+            library: &'a NativeLibrary,
+            stream: &'a Stream<'a>,
+            raw: *mut c_void,
+        }
+        impl Drop for GraphExec<'_> {
+            fn drop(&mut self) {
+                let _ = self.stream.drain();
+                if !self.raw.is_null() {
+                    // SAFETY: stream drained above; handle came from cuda_graph_end_capture_for_test.
+                    let _ = unsafe { self.library.cuda_graph_exec_destroy(self.raw) };
+                }
+            }
+        }
+
+        const RUNG: usize = 8;
+        let native_lib = std::env::var("CUTEAFD_NATIVE_LIB").context("CUTEAFD_NATIVE_LIB is required")?;
+        let device_id: i32 = std::env::var("CUTEAFD_LING_DEVICE").ok().map(|v| v.parse()).transpose()?.unwrap_or(0);
+        // SAFETY: operator-selected native library outlives every CUDA owner below.
+        let library = unsafe { NativeLibrary::load(&native_lib)? };
+        library.cuda_set_device(device_id)?;
+        let device = Device { library: &library, id: device_id };
+        let stream = Stream::new(device)?;
+        let cfg = super::super::options::tests::config();
+        let h = cfg.hidden;
+        let step = RankStep { cfg: &cfg, kda: KdaLayout::new(&cfg, 2, KdaState::F32)?, ranks: 2, mla: true,
+            context: 262_144, drafter: false };
+        let ws = Workspace::allocate(device, 0, "decode", &step, Phase::Decode, 64)?;
+        // SAFETY: workspace and stream belong to `device_id`.
+        unsafe { ws.reserve_uploads(&library, stream.raw)? };
+        let peer_attn = Allocation::new(device, RUNG * h * 2, Tag::workspace("test/ling-gpu-peer-attn"))?;
+        let peer_ffn = Allocation::new(device, RUNG * h * 2, Tag::workspace("test/ling-gpu-peer-ffn"))?;
+        let peer0 = PeerView { rank: 0, attention: peer_attn.buffer, ffn: peer_ffn.buffer };
+        let peer1 = PeerView { rank: 1, attention: peer_attn.buffer, ffn: peer_ffn.buffer };
+        let add = library.bf16_add()?;
+        let header_ptr = ws.plane("step_header")?.ptr.cast_const().cast::<u32>();
+        let stage = ws.stage(RUNG, &ffn_stage(&cfg, 2))?;
+        let shared_buf = crate::shared::prefix::view(stage[SHARED], 0, RUNG * h * 2)?;
+
+        // Prime step_header before capture so any lazy driver init runs cleanly.
+        let init_header = DecodeStepHeader::new(RUNG, RUNG, false)?;
+        // SAFETY: reserved upload on idle test stream.
+        unsafe { ws.upload(&library, "step_header", init_header.as_bytes(), stream.raw)? };
+        stream.drain()?;
+
+        // Capture Graph 1 (rank 0): AdoptHidden + AdoptUpdate + ReduceLocalFfn at fixed bucket RUNG.
+        let rank0_graph = {
+            // SAFETY: stream is idle and exclusively owned by this test during capture.
+            unsafe { library.cuda_graph_begin_capture(stream.raw)? };
+            let captured = adopt_plane(&library, &ws, h, RUNG, header_ptr, stream.raw, peer0.ffn, "hidden")
+                .and_then(|()| adopt_plane(&library, &ws, h, RUNG, header_ptr, stream.raw, peer0.attention, "update"))
+                .and_then(|()| reduce_local_ffn(&cfg, 2, &ws, peer0, &add, RUNG, header_ptr, stream.raw));
+            // SAFETY: ends the capture started immediately above.
+            let raw = unsafe { library.cuda_graph_end_capture_for_test(stream.raw) };
+            captured?;
+            GraphExec { library: &library, stream: &stream, raw: raw? }
+        };
+
+        // Capture Graph 2 (rank 1): ResidualFfnPeer at the same fixed bucket RUNG.
+        let rank1_graph = {
+            // SAFETY: stream is idle and exclusively owned by this test during capture.
+            unsafe { library.cuda_graph_begin_capture(stream.raw)? };
+            let captured = residual_ffn_peer(&cfg, &ws, peer1, &add, RUNG, header_ptr, stream.raw);
+            // SAFETY: ends the capture started immediately above.
+            let raw = unsafe { library.cuda_graph_end_capture_for_test(stream.raw) };
+            captured?;
+            GraphExec { library: &library, stream: &stream, raw: raw? }
+        };
+
+        let read_plane = |name: &'static str| -> Result<Vec<u16>> {
+            let mut bytes = vec![0u8; RUNG * h * 2];
+            stream.copy_d2h(&mut bytes, ws.rows(name, 0, RUNG, h, 2)?)?;
+            Ok(decode_bf16(&bytes))
+        };
+
+        // Replay BOTH captured bucket graphs across varying live row counts, changing only step_header.
+        for (step_idx, live) in [1usize, 3, 5, 8, 2].into_iter().enumerate() {
+            let salt = (step_idx as u32 + 1) * 131;
+            let src_ffn = row_pattern(RUNG, h, salt);
+            let src_attn = row_pattern(RUNG, h, salt + 19);
+            let init_delta = row_pattern(RUNG, h, salt + 41);
+            let shared_vals = row_pattern(RUNG, h, salt + 67);
+            let init_update = row_pattern(RUNG, h, salt + 97);
+            let sent_hidden = sentinel_pattern(RUNG, h, 0xdead);
+            let sent_update = sentinel_pattern(RUNG, h, 0xbeef);
+            let sent_x = sentinel_pattern(RUNG, h, 0xcafe);
+            let sent_delta = sentinel_pattern(RUNG, h, 0xa55a);
+
+            // Replay Graph 1 (rank 0).
+            stream.drain()?;
+            let mut delta_input = init_delta.clone();
+            delta_input[live * h..].copy_from_slice(&sent_delta[live * h..]);
+            library.copy_h2d(peer_ffn.buffer, &encode_bf16(&src_ffn))?;
+            library.copy_h2d(peer_attn.buffer, &encode_bf16(&src_attn))?;
+            library.copy_h2d(ws.rows("hidden", 0, RUNG, h, 2)?, &encode_bf16(&sent_hidden))?;
+            library.copy_h2d(ws.rows("update", 0, RUNG, h, 2)?, &encode_bf16(&sent_update))?;
+            library.copy_h2d(ws.rows("x", 0, RUNG, h, 2)?, &encode_bf16(&sent_x))?;
+            library.copy_h2d(ws.rows("delta", 0, RUNG, h, 2)?, &encode_bf16(&delta_input))?;
+            library.copy_h2d(shared_buf, &encode_bf16(&shared_vals))?;
+            let header = DecodeStepHeader::new(live, RUNG, false)?;
+            // SAFETY: reserved step_header upload precedes the graph replay on the same stream.
+            unsafe {
+                ws.upload(&library, "step_header", header.as_bytes(), stream.raw)?;
+                library.cuda_graph_launch(rank0_graph.raw, stream.raw)?;
+            }
+            stream.drain()?;
+
+            let exp_x: Vec<u16> = init_delta.iter().zip(&src_ffn).map(|(&a, &b)| bf16_add_rn(a, b)).collect();
+            let exp_delta: Vec<u16> = exp_x.iter().zip(&shared_vals).map(|(&a, &b)| bf16_add_rn(a, b)).collect();
+            assert_live_and_sentinel(&read_plane("hidden")?, &src_ffn, &sent_hidden, live, h, "GPU AdoptHidden");
+            assert_live_and_sentinel(&read_plane("update")?, &src_attn, &sent_update, live, h, "GPU AdoptUpdate");
+            assert_live_and_sentinel(&read_plane("x")?, &exp_x, &sent_x, live, h, "GPU ReduceLocalFfn(x)");
+            assert_live_and_sentinel(&read_plane("delta")?, &exp_delta, &sent_delta, live, h, "GPU ReduceLocalFfn(delta)");
+
+            // Replay Graph 2 (rank 1): ResidualFfnPeer on the same step_header live count.
+            library.copy_h2d(ws.rows("update", 0, RUNG, h, 2)?, &encode_bf16(&init_update))?;
+            library.copy_h2d(ws.rows("hidden", 0, RUNG, h, 2)?, &encode_bf16(&sent_hidden))?;
+            // SAFETY: operands are uploaded above and step_header already holds `live`.
+            unsafe { library.cuda_graph_launch(rank1_graph.raw, stream.raw)?; }
+            stream.drain()?;
+
+            let exp_hidden: Vec<u16> = init_update.iter().zip(&src_ffn).map(|(&a, &b)| bf16_add_rn(a, b)).collect();
+            assert_live_and_sentinel(&read_plane("hidden")?, &exp_hidden, &sent_hidden, live, h, "GPU ResidualFfnPeer");
+        }
+
+        drop(rank1_graph);
+        drop(rank0_graph);
+        stream.destroy()?;
+        Ok(())
     }
 }

@@ -274,19 +274,34 @@ def _script(path, name):
 
 
 def test_spark_kit_builds_every_bank_its_world_can_hold():
-    """A slot's kit covers each whole-block width of the world in both classes, and only the
-    Spark EXL3 format; the widths are LayerShard's floor and ceiling of ten 128-row blocks."""
+    """Spark kits cover every whole-block width of the world in both EXL3 (m80+m2752) and FP8 (m64)
+    formats; RTX kits cover both TP1 (w1280) and TP2 (w640) across EXL3 and FP8."""
     kit = _script("scripts/build/package-ling3-spark.py", "_ling3_decode_kit")
     for world, widths in {1: [1280], 2: [640], 3: [384, 512], 4: [256, 384], 5: [256], 6: [128, 256], 8: [128, 256]}.items():
         banks = kit.spark_banks([world])
-        assert [(b.width, b.activation_class, b.capacity) for b in banks] == [
-            (w, c, rows) for w in widths for c in ling.CLASSES for rows in (80, 2752)]
-        assert all((b.format, b.role, b.world) == ("exl3-k45-mul1", "spark", world) for b in banks)
+        expected = [
+            (fmt, w, c, rows)
+            for fmt in ling.FORMATS
+            for w in widths
+            for c in ling.CLASSES
+            for rows in ((80, 2752) if fmt == "exl3-k45-mul1" else (64,))
+        ]
+        assert [(b.format, b.width, b.activation_class, b.capacity) for b in banks] == expected
+        assert all((b.role, b.world) == ("spark", world) for b in banks)
     with pytest.raises(ValueError):
         kit.spark_banks([2, 9])
+    rtx = kit.rtx_banks()
+    expected_rtx = [
+        (fmt, world, width, cls)
+        for fmt in ling.FORMATS
+        for world, width in ((1, 1280), (2, 640))
+        for cls in ling.CLASSES
+    ]
+    assert [(b.format, b.world, b.width, b.activation_class) for b in rtx] == expected_rtx
+    assert all(b.role == "rtx" for b in rtx)
 
 
-def test_wip_build_scope_carries_the_spark_world_and_every_stage_keeps_the_kit():
+def test_wip_build_scope_carries_the_spark_world_and_every_stage_keeps_the_kit(tmp_path):
     sys.path.insert(0, str(ROOT / "scripts/lib"))
     import wip_aot_scopes
     card = dict(family="ling3", name="", config=None)
@@ -304,7 +319,7 @@ def test_wip_build_scope_carries_the_spark_world_and_every_stage_keeps_the_kit()
         assert worlds(*counts)["CUTEAFD_WIP_LING3_SPARK_WORLDS"] == "4"
     build = (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
     assert '[[ "$role" == expert ]] || ling3_spark_worlds=""' in build
-    assert 'elif [[ "$role" == coordinator && "$ling3_aot" == ON ]]; then ling3_banks=(--nextn); fi' in build
+    assert 'elif [[ "$role" == coordinator && "$ling3_aot" == ON ]]; then ling3_banks=(--rtx); fi' in build
     assert "native_items+=(ling3)" in build and "find ling3 -type f" in build
     assert build.index("package-ling3-spark.py") < build.index("package-qwen4moe-program-kit.py")
     store = (ROOT / "scripts/build/wip-native-store.sh").read_text()
@@ -314,6 +329,29 @@ def test_wip_build_scope_carries_the_spark_world_and_every_stage_keeps_the_kit()
     wip = (ROOT / "wip.sh").read_text()
     assert "-e 'CUTEAFD_WIP_LING3_SPARK_WORLDS=$CUTEAFD_WIP_LING3_SPARK_WORLDS'" in wip
     assert "printf 'CUTEAFD_WIP_LING3_SPARK_WORLDS=%s" in wip
+    # CMake, release-scope, and coordinator manifest seal require both ling3 (TP1) and ling32 (TP2).
+    cmake = (ROOT / "native/cmake/shared/dsv4_programs.cmake").read_text()
+    assert 'string(APPEND CUTEAFD_PROGRAM_GEOMETRY ",ling3,ling32")' in cmake
+    release_scope = _script("scripts/build/release-scope.py", "_ling3_release_scope")
+    matrix = tmp_path / "matrix.json"
+    cfg_1x = tmp_path / "ling3-1x.config"
+    cfg_2x = tmp_path / "ling3-2x.config"
+    cfg_1x.write_text("MODEL_ID=wrldsuksgo2mars/Ling-3.2-flash-EXL3-K4\nRTX_GPUS=1\nSPARK_COUNT=4\n")
+    cfg_2x.write_text("MODEL_ID=wrldsuksgo2mars/Ling-3.2-flash-EXL3-K4\nRTX_GPUS=2\nSPARK_COUNT=4\n")
+    matrix.write_text(json.dumps({"entries": [
+        {"name": "ling3-1x", "family": "ling3", "config": str(cfg_1x), "status": "current"},
+        {"name": "ling3-2x", "family": "ling3", "config": str(cfg_2x), "status": "current"},
+    ]}))
+    reqs = {r["name"]: set(r["programs"]) for r in release_scope.requirements(ROOT, matrix, "all")}
+    assert reqs["ling3-1x"] == {"ling3", "native_attention"}
+    assert reqs["ling3-2x"] == {"ling3", "ling32", "native_attention"}
+    manifest = tmp_path / "PROGRAMS.json"
+    manifest.write_text(json.dumps({"programs": [{"family": "ling3"}]}))
+    with pytest.raises(ValueError, match="ling32"):
+        wip_aot_scopes.check_programs("ling3", manifest)
+    manifest.write_text(json.dumps({"programs": [{"family": "ling3"}, {"family": "ling32"}]}))
+    with pytest.raises(ValueError, match="RTX kit"):
+        wip_aot_scopes.check_programs("ling3", manifest)
 
 
 def test_the_launch_family_table_names_ling():

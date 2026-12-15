@@ -11,9 +11,10 @@ pub(super) use crate::shared::memory_report::ready::{check_usage, selector_ready
 
 /// Both samples use these same admitted owner breakdowns. Reject missing or
 /// unclassified rows before loading weights.
-fn check_owners(inputs: &Value, sparks: usize) -> Result<()> {
-    for id in
-        std::iter::once("rtx0".to_owned()).chain((0..sparks).map(|rank| format!("spark{rank}")))
+fn check_owners(inputs: &Value, ranks: usize, sparks: usize) -> Result<()> {
+    for id in (0..ranks)
+        .map(|rank| format!("rtx{rank}"))
+        .chain((0..sparks).map(|rank| format!("spark{rank}")))
     {
         let other = &inputs[format!("device.{id}")]["other_bytes"];
         ensure!(
@@ -24,6 +25,7 @@ fn check_owners(inputs: &Value, sparks: usize) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn publish_inputs(
     args: &ServeArgs,
     native: &Path,
@@ -32,25 +34,34 @@ pub(super) fn publish_inputs(
     resolved: &Resolved,
     working: &SparkWorkingSet,
     quota: u64,
-    policy: graph_reserve::Resolved,
+    reserves: &[graph_reserve::Resolved],
 ) -> Result<()> {
     use cuteafd_ffi::memory_ledger::fault;
-    let [gpu] = inventory.gpus.as_slice() else {
-        anyhow::bail!("Ling requires a single preweight GPU sample")
-    };
+    let ranks = resolved.ranks();
     ensure!(
-        resolved.devices == [gpu.device]
-            && sampled_baseline::charged_once(
-                solved,
-                Location::coordinator(0),
-                gpu.total_bytes,
-                gpu.free_bytes
-            ),
-        "Ling preweight sample differs from allocating plan"
+        matches!(ranks, 1 | 2)
+            && inventory.gpus.len() == ranks
+            && reserves.len() == ranks,
+        "Ling preweight sample count ({}) or graph reserve count ({}) differs from launch ranks ({ranks})",
+        inventory.gpus.len(),
+        reserves.len()
     );
+    for (rank, gpu) in inventory.gpus.iter().enumerate() {
+        ensure!(
+            resolved.devices[rank] == gpu.device
+                && sampled_baseline::charged_once(
+                    solved,
+                    Location::coordinator(rank as u8),
+                    gpu.total_bytes,
+                    gpu.free_bytes
+                ),
+            "Ling rank {rank} preweight sample differs from allocating plan"
+        );
+    }
     reserve::log_plan(solved, "ling3");
-    check_owners(&fault::inputs(), working.spark_ranks)?;
-    inventory.record("ling3", &[gpu.free_bytes]);
+    check_owners(&fault::inputs(), ranks, working.spark_ranks)?;
+    let frees: Vec<u64> = inventory.gpus.iter().map(|gpu| gpu.free_bytes).collect();
+    inventory.record("ling3", &frees);
     fault::set_inputs(inputs(
         args,
         native,
@@ -59,11 +70,12 @@ pub(super) fn publish_inputs(
         resolved,
         working,
         quota,
-        policy,
+        reserves,
     )?);
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inputs(
     args: &ServeArgs,
     native: &Path,
@@ -72,7 +84,7 @@ fn inputs(
     resolved: &Resolved,
     working: &SparkWorkingSet,
     quota: u64,
-    policy: graph_reserve::Resolved,
+    reserves: &[graph_reserve::Resolved],
 ) -> Result<Value> {
     let prefill = resolved.prefill;
     Ok(json!({
@@ -81,14 +93,14 @@ fn inputs(
             "source_commit": cuteafd_core::build_identity().commit(), "source_dirty": cuteafd_core::build_identity().dirty(),
             "toolchain": crate::shared::BUILD_TOOLCHAIN, "native_sha256": hash_file(native)?,
             "programs_sha256": hash_file(&args.manifest)?,
-            "layout": format!("snapshot/{}; ranks/1; sparks/{}; C{}; pool/{}", args.snapshot.display(),
-                working.spark_ranks, resolved.concurrency, pool_tokens),
+            "layout": format!("snapshot/{}; ranks/{}; sparks/{}; C{}; pool/{}", args.snapshot.display(),
+                resolved.ranks(), working.spark_ranks, resolved.concurrency, pool_tokens),
             "devices": inventory.gpus, "device_sample_phase": "after native preload before weight allocation",
             "spark_world": working.spark_ranks, "onboard_layers": working.rtx_layers.len(), "spark_layers": working.spark_layers,
             "prefill": {"unit_rows": prefill.unit_rows, "waves": prefill.waves, "span_rows": prefill.span_rows},
             "decode_rows": resolved.decode_rows, "context_tokens": resolved.context, "pool_tokens": pool_tokens,
             "host_cache_bytes": quota,
-            "graph_basis": {"basis": "bytes", "enabled": resolved.decode_graphs, "reserve_policy": [policy]}
+            "graph_basis": {"basis": "bytes", "enabled": resolved.decode_graphs, "reserve_policy": reserves}
         }
     }))
 }
@@ -153,7 +165,7 @@ mod tests {
             &options,
             &working,
             0,
-            graph_reserve::disabled(0),
+            &[graph_reserve::disabled(0)],
         )?;
         for (id, kind) in [
             ("rtx0", DeviceKind::Gpu),
@@ -162,7 +174,7 @@ mod tests {
         ] {
             published[format!("device.{id}")] = json!(reserve::breakdown(id, kind, 1000, 0, &[]));
         }
-        check_owners(&published, 2)?;
+        check_owners(&published, 1, 2)?;
         let mut snapshot = json!({});
         for stage in ["ready", "first_request"] {
             capture_and_qualify_with(
@@ -191,9 +203,35 @@ mod tests {
             assert_eq!(provenance["graph_basis"]["enabled"], false);
             assert_eq!(provenance["native_sha256"].as_str().unwrap().len(), 64);
         }
-        assert!(check_owners(&published, 3).is_err());
+        assert!(check_owners(&published, 1, 3).is_err());
+        assert!(check_owners(&published, 2, 2).is_err());
         published["device.spark1"]["other_bytes"] = json!(1);
-        assert!(check_owners(&published, 2).is_err());
+        assert!(check_owners(&published, 1, 2).is_err());
+        // TP2 with zero Sparks records both coordinator ranks and zero Spark ranks.
+        let mut tp2_args = Command::try_parse_from([
+            "ling3", "--snapshot", "fixture", "--native-lib", "fixture.so",
+            "--device", "0", "--split-device", "1", "--decode-graphs", "false",
+        ])?.args;
+        tp2_args.manifest = file.path().to_owned();
+        let tp2_options = super::super::options::resolve(
+            &tp2_args.engine, &super::super::options::tests::config(), 0,
+        )?;
+        let tp2_inventory = RuntimeInventory {
+            gpus: vec![
+                cuteafd_core::RuntimeSample { device: 0, total_bytes: 1000, free_bytes: 900, context_bytes: 70,
+                    module_bytes: 30, sms: 188, arch: "sm_120".into(), driver: "test".into() },
+                cuteafd_core::RuntimeSample { device: 1, total_bytes: 1000, free_bytes: 900, context_bytes: 70,
+                    module_bytes: 30, sms: 188, arch: "sm_120".into(), driver: "test".into() },
+            ],
+        };
+        let tp2_working = SparkWorkingSet { rtx_layers: (4..72).collect(), spark_layers: vec![], spark_ranks: 0, prefill_lanes: 1 };
+        let mut tp2_pub = inputs(&tp2_args, file.path(), &tp2_inventory, 524288, &tp2_options, &tp2_working, 0,
+            &[graph_reserve::disabled(0), graph_reserve::disabled(1)])?;
+        for id in ["rtx0", "rtx1"] {
+            tp2_pub[format!("device.{id}")] = json!(reserve::breakdown(id, DeviceKind::Gpu, 1000, 0, &[]));
+        }
+        check_owners(&tp2_pub, 2, 0)?;
+        assert!(tp2_pub["memory_reconciliation_provenance"]["layout"].as_str().unwrap().contains("ranks/2; sparks/0"));
         Ok(())
     }
 }

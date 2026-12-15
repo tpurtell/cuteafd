@@ -1,16 +1,29 @@
 //! Ling-3.2-flash serve startup: one measured admission, then the owners it charged.
 //!
-//! The wired layout is one RTX coordinator with every routed layer on Spark ranks holding the
-//! EXL3 K4 class banks. The native NextN drafter (`--mtp`) is whole on the coordinator, its FP8
-//! experts included. [`check`] refuses every other layout by name before the native library
-//! loads; [`serve`] then runs the shared order: measure the coordinator with its programs loaded,
-//! solve placement, admit the Sparks, mount weights, state and pages, open the exchange and hand
-//! the execution to the shared scheduler.
-use super::{execution::{LingExecution, Mount}, experts::{RoutedExperts, RtxExperts, SparkExperts, SPARK_ROWS},
-    mtp::MtpPages, options::Resolved, programs, scheduler, serve::ServeArgs, state::{PageLayout, StateLayout}, weights::RankWeights};
+//! Supports 1 or 2 RTX coordinator GPUs (TP1 whole or TP2 KDA head-split +
+//! alternating whole MLA layers), automatic or explicit RTX expert onboarding
+//! (FP8 and EXL3 K4 MUL1, TP1 whole and TP2 halves), native NextN MTP on 1 RTX,
+//! and 0–8 Spark ranks hosting EXL3 K4 (BF16 ingress, m80 decode / m2752 prefill)
+//! or official FP8 (FP8-K32 wire ingress, m64) class banks. [`check`] refuses
+//! unsupported layouts by name before the native library loads; [`serve`] then
+//! runs the shared order: measure the coordinator GPUs with their programs
+//! loaded, solve placement, admit the Sparks, mount target and onboarded expert
+//! weights, state and pages, open the exchange and hand the execution to the
+//! shared scheduler.
+use super::{
+    execution::{LingExecution, Mount},
+    experts::{RoutedExperts, RtxExperts, SparkExperts, WireQuantizer, SPARK_FP8_ROWS, SPARK_ROWS},
+    mtp::MtpPages,
+    options::Resolved,
+    programs, scheduler, serve::ServeArgs, state::{PageLayout, StateLayout}, weights::RankWeights,
+};
 use crate::shared::{
-    experts::{ling_banks::LingBankStore, rtx::{ling_whole::{LingWhole, LingWholeCode}, RtxExpertLayer}},
+    experts::{
+        ling_banks::LingBankStore,
+        rtx::{ling_exl3::LingExl3, ling_whole::{LingWhole, LingWholeCode}, RtxExpertLayer},
+    },
     inventory::{InventoryPhase, RuntimeInventory},
+    launch_grid::Fp8QuantizeGrid,
     memory::device::{Device, Stream},
     placement::{load_while_admitting, spark_rings, SparkAdmission},
     prefix::{budget::HostBudget, PrefixArgs, Reader},
@@ -21,7 +34,15 @@ use cuteafd_api::openai::NativeRequest;
 use cuteafd_core::{memory_policy::MemoryPolicy, prefix::{mark_slots_with_host, HostCacheGeometry}, spark_reply,
     ExpertGeometry, SparkEndpoint, SparkIngress};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader_ling3::{families::ling3::cache, families::ling3::cache::KdaLayout, families::ling3::routed::LingRoutedRole, families::ling3::workspace, families::ling3::Ling3Config, placement::families::ling3 as recipe, plan::experts::ling::ling_nextn_banks, plan::families::ling3 as plan};
+use cuteafd_loader_ling3::{
+    families::ling3::{
+        cache::{self, KdaLayout},
+        routed::{LingRoutedFormat, LingRoutedRole},
+        workspace, Ling3Config,
+    },
+    placement::families::ling3 as recipe,
+    plan::{experts::ling::{ling_bank_recipe, ling_nextn_banks, LingHome}, families::ling3 as plan},
+};
 use cuteafd_loader_placement::{placement, placement::graph_reserve, placement::planner as p, placement::OnboardSetting, placement::SparkWorkingSet, OfficialV41Catalog};
 use cuteafd_loader_plan::plan::PlanInput;
 use cuteafd_transport::{expert::{SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
@@ -31,24 +52,38 @@ use std::{collections::BTreeSet, rc::Rc, sync::{Arc, Mutex}};
 /// The first and only placement version of a launch: Ling never moves an expert while serving.
 const PLACEMENT_VERSION: u64 = 1;
 
+/// Detect the Ling routed-expert format from the checkpoint catalog.
+pub(super) fn routed_format(catalog: &OfficialV41Catalog) -> Option<LingRoutedFormat> {
+    if catalog.exl3().is_some_and(|manifest| manifest.ling3().is_some()) {
+        Some(LingRoutedFormat::Exl3K45Mul1)
+    } else if catalog.fp8().is_some_and(|tensors| tensors.ling3().is_some()) {
+        Some(LingRoutedFormat::Fp8)
+    } else {
+        None
+    }
+}
+
+/// Wire ingress and fixed class-bank decode row ceiling for Spark-hosted routed layers.
+fn spark_format_contract(format: LingRoutedFormat) -> (SparkIngress, ExpertV2Dtype, usize) {
+    match format {
+        LingRoutedFormat::Exl3K45Mul1 => (SparkIngress::Bf16, ExpertV2Dtype::Bf16, SPARK_ROWS),
+        LingRoutedFormat::Fp8 => (SparkIngress::Fp8K32, ExpertV2Dtype::Fp8E4m3Ue8m0K32, SPARK_FP8_ROWS),
+    }
+}
+
 /// A layout whose owners are not bound yet, refused before any device use.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LayoutError {
-    #[error("Ling serves on one RTX coordinator: the two-GPU programs are not exported or qualified (drop --split-device)")]
+    #[error("Ling serves on one or two RTX coordinator GPUs")]
     SplitDevice,
-    #[error("Ling serves with its routed experts on Sparks: --peers is empty, and the RTX expert owners are not bound \
-        to serve")]
+    #[error("Ling without Spark --peers requires onboarding all routed layers onto RTX (--rtx-expert-layers auto or all)")]
     NoSparks,
     #[error("--peers names one Spark endpoint twice")]
     RepeatedPeer,
-    #[error("Ling keeps every routed layer on the Sparks: --rtx-expert-layers {0} needs the RTX expert owners, which \
-        serve does not bind (use auto or 0)")]
-    Onboarding(OnboardSetting),
-    #[error("Ling Spark experts need the EXL3 K4 checkpoint; the Spark worker has no backend for the official FP8 \
-        experts")]
+    #[error("Ling routed experts require an EXL3 K4 MUL1 or official FP8 Ling-3.2-flash checkpoint")]
     Experts,
-    #[error("Ling Spark class banks run at most {SPARK_ROWS} rows: --decode-rows {0} is refused with Spark experts")]
-    DecodeRows(usize),
+    #[error("Ling Spark class banks run at most {max} rows: --decode-rows {requested} is refused with Spark experts")]
+    DecodeRows { requested: usize, max: usize },
     #[error("Ling Spark class banks reply BF16 sums only: compressed Spark reply formats are refused")]
     Replies,
 }
@@ -58,20 +93,24 @@ pub enum LayoutError {
 pub(super) struct Layout<'a> {
     pub peers: &'a [std::net::SocketAddr],
     pub onboard: OnboardSetting,
-    pub exl3: bool,
+    pub routed_layers: usize,
+    pub format: Option<LingRoutedFormat>,
     pub replies: spark_reply::SparkReplyFormats,
 }
 
 /// Refuse every layout [`serve`] does not build.
 pub(super) fn check(resolved: &Resolved, layout: &Layout<'_>) -> Result<(), LayoutError> {
-    if resolved.ranks() != 1 { return Err(LayoutError::SplitDevice); }
-    if layout.peers.is_empty() { return Err(LayoutError::NoSparks); }
+    if !matches!(resolved.ranks(), 1 | 2) { return Err(LayoutError::SplitDevice); }
+    let Some(format) = layout.format else { return Err(LayoutError::Experts); };
     if layout.peers.iter().collect::<BTreeSet<_>>().len() != layout.peers.len() { return Err(LayoutError::RepeatedPeer); }
-    if !matches!(layout.onboard, OnboardSetting::Auto | OnboardSetting::Layers(0)) {
-        return Err(LayoutError::Onboarding(layout.onboard));
+    if layout.peers.is_empty() {
+        if matches!(layout.onboard, OnboardSetting::Layers(n) if n < layout.routed_layers) {
+            return Err(LayoutError::NoSparks);
+        }
+        return Ok(());
     }
-    if !layout.exl3 { return Err(LayoutError::Experts); }
-    if resolved.decode_rows > SPARK_ROWS { return Err(LayoutError::DecodeRows(resolved.decode_rows)); }
+    let (_, _, max) = spark_format_contract(format);
+    if resolved.decode_rows > max { return Err(LayoutError::DecodeRows { requested: resolved.decode_rows, max }); }
     if layout.replies.can_compress() { return Err(LayoutError::Replies); }
     Ok(())
 }
@@ -87,12 +126,13 @@ struct PrefixOwners {
 
 impl PrefixOwners {
     fn resolve(cfg: &Ling3Config, resolved: &Resolved, prefix: &PrefixArgs, host_total: u64) -> Result<Self> {
+        let ranks = resolved.ranks();
         let slots = resolved.concurrency as u64;
-        let slot_bytes = KdaLayout::new(cfg, 1, resolved.kda_state)?.slot_bytes()?;
+        let slot_bytes = KdaLayout::new(cfg, ranks, resolved.kda_state)?.slot_bytes()? * ranks as u64;
         let rule = prefix.mark_rule(resolved.concurrency);
         let marks = mark_slots_with_host(slots, rule.entries as u64, slot_bytes, rule.budget_bytes, rule.host);
-        let geometry = HostCacheGeometry { unit_rows: cache::PAGE_ROWS,
-            page_bytes: cache::MlaPages::new(cfg, 0, 1, resolved.record).page_bytes(),
+        let page_bytes = (0..ranks).map(|gpu| cache::MlaPages::new(cfg, gpu, ranks, resolved.record).page_bytes()).sum();
+        let geometry = HostCacheGeometry { unit_rows: cache::PAGE_ROWS, page_bytes,
             mark_bytes: slot_bytes, draft_bytes: 0,
             draft_page_bytes: if resolved.mtp > 0 { cache::mtp_page_bytes(cfg, resolved.record) } else { 0 } };
         let explicit = match prefix.host_cache_bytes { HostBudget::Auto => None, HostBudget::Bytes(bytes) => Some(bytes) };
@@ -107,31 +147,53 @@ impl PrefixOwners {
     }
 }
 
-/// The placement request: every routed layer on the Sparks, the drafter as launched, vision off.
-fn settings(args: &ServeArgs, resolved: &Resolved, prefix: PrefixOwners) -> recipe::Settings {
+/// Resolve the launch's onboarding pin for the shared placement solver.
+fn onboard_pin(setting: OnboardSetting, routed_layers: usize) -> p::Pin<u64> {
+    match setting {
+        OnboardSetting::Auto => p::Pin::Auto,
+        OnboardSetting::All => p::Pin::Exact(routed_layers as u64),
+        OnboardSetting::Layers(count) => p::Pin::Exact(count as u64),
+    }
+}
+
+/// The placement request: resolved onboarding pin, Spark wire ingress, drafter as launched, vision off.
+fn settings(
+    args: &ServeArgs,
+    cfg: &Ling3Config,
+    resolved: &Resolved,
+    prefix: PrefixOwners,
+    format: LingRoutedFormat,
+) -> recipe::Settings {
     let context = resolved.context as u64;
     let pinned = args.engine.max_context.is_some_and(|tokens| tokens > 0);
+    let (spark_ingress, _, _) = spark_format_contract(format);
     recipe::Settings {
         device_sampling: args.token_select == crate::shared::token_io::SelectPlacement::Device,
         context: p::Context::resolve(context, pinned.then_some(context)),
         pool: args.pool_tokens, target: None, slots: resolved.concurrency as u64, marks: prefix.marks,
         decode_rows: resolved.decode_rows as u64,
         prefill: p::PrefillShape { rows: resolved.prefill.unit_rows, waves: resolved.prefill.waves },
-        record: resolved.record, state: resolved.kda_state, onboard: p::Pin::Exact(0),
+        record: resolved.record, state: resolved.kda_state,
+        onboard: onboard_pin(args.rtx_expert_layers, cfg.routed_layers().len()),
         mtp: resolved.mtp > 0, vision: false,
         graphs: resolved.decode_graphs, host_prefix: prefix.host, replies: spark_reply::requested(),
+        spark_ingress,
         weight_limit: None, peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
     }
 }
 
-/// The coordinator's measured budget, one per Spark rank, then the host's.
-fn budgets(gpu: &cuteafd_core::RuntimeSample, sparks: &[u64], host: (u64, u64), headroom: u64) -> Vec<p::Budget> {
+/// The coordinator GPUs' measured budgets, one per Spark rank, then the host's.
+fn budgets(gpus: &[cuteafd_core::RuntimeSample], sparks: &[u64], host: (u64, u64), headroom: u64) -> Vec<p::Budget> {
     let (total, available) = host;
-    let mut budgets = vec![p::Budget { id: "rtx0".into(), locations: vec![p::Location::coordinator(0)],
-        physical_bytes: gpu.total_bytes, logical_bytes: MemoryPolicy::current().gpu_cap_bytes(gpu.total_bytes),
+    let mut budgets: Vec<p::Budget> = gpus.iter().enumerate().map(|(rank, gpu)| p::Budget {
+        id: format!("rtx{rank}"),
+        locations: vec![p::Location::coordinator(rank as u8)],
+        physical_bytes: gpu.total_bytes,
+        logical_bytes: MemoryPolicy::current().gpu_cap_bytes(gpu.total_bytes),
         headroom: placement::reserve::gpu("ling3"),
         baseline: p::Baseline::Sampled { free: gpu.free_bytes, phase: p::Phase::Load,
-            source: "Ling pre-weight CUDA sample with its programs loaded".into() } }];
+            source: "Ling pre-weight CUDA sample with its programs loaded".into() },
+    }).collect();
     budgets.extend(sparks.iter().enumerate().map(|(rank, &bytes)| recipe::spark_budget(rank as u8, bytes)));
     budgets.push(p::Budget { id: "host".into(), locations: vec![p::Location::HOST, p::Location::PINNED],
         physical_bytes: total, logical_bytes: total, headroom: placement::reserve::host(total, headroom),
@@ -149,25 +211,41 @@ fn geometry(cfg: &Ling3Config, catalog: &OfficialV41Catalog) -> Result<ExpertGeo
 }
 
 /// The one placement solve of a launch, and the executable placement it resolved.
-fn place(cfg: &Ling3Config, input: &PlanInput, settings: &recipe::Settings, sparks: usize, budgets: Vec<p::Budget>)
-    -> Result<(p::ResolvedPlan, placement::Placement)> {
-    let facts = plan::header_inventory(cfg, input, settings.mtp, 1, sparks)?;
+fn place(
+    cfg: &Ling3Config,
+    input: &PlanInput,
+    settings: &recipe::Settings,
+    ranks: usize,
+    sparks: usize,
+    budgets: Vec<p::Budget>,
+) -> Result<(p::ResolvedPlan, placement::Placement)> {
+    let facts = plan::header_inventory(cfg, input, settings.mtp, ranks, sparks)?;
     let refused = |refusal: p::Refusal| anyhow::anyhow!("Ling placement refused: {refusal}");
     let solved = recipe::solve(cfg, &facts, settings, budgets).map_err(refused)?;
     let placed = recipe::execution(cfg, &facts, settings, &solved).map_err(refused)?;
-    ensure!(placed.onboard_layers == 0, "Ling placement onboarded {} routed layers", placed.onboard_layers);
     Ok((solved, placed))
 }
 
-/// What every Spark rank is asked to run and hold: BF16 endpoints on the class banks, all routed layers.
-fn spark_request(cfg: &Ling3Config, geometry: cuteafd_core::ExpertGeometry, resolved: &Resolved, sparks: usize,
-    max_frame_bytes: usize) -> Result<(ModelAdmission, SparkWorkingSet)> {
+/// What every Spark rank is asked to run and hold: class-bank endpoints for the non-onboarded suffix.
+fn spark_request(
+    geometry: cuteafd_core::ExpertGeometry,
+    resolved: &Resolved,
+    format: LingRoutedFormat,
+    rtx_layers: &[usize],
+    spark_layers: &[usize],
+    sparks: usize,
+    max_frame_bytes: usize,
+) -> Result<(ModelAdmission, SparkWorkingSet)> {
+    let (ingress, _, _) = spark_format_contract(format);
     let endpoint = SparkEndpoint { ring_depth: None, capacity: u32::try_from(resolved.prefill.unit_rows)?,
-        ingress: SparkIngress::Bf16, partial_reply_bytes: None };
-    let executions = plan::spark_executions(u32::try_from(resolved.decode_rows)?, resolved.prefill.unit_rows,
-        resolved.prefill.waves)?;
+        ingress, partial_reply_bytes: None };
+    let decode = u32::try_from(resolved.decode_rows)?;
+    let executions = match format {
+        LingRoutedFormat::Exl3K45Mul1 => plan::spark_executions(decode, resolved.prefill.unit_rows, resolved.prefill.waves)?,
+        LingRoutedFormat::Fp8 => plan::spark_executions_fp8(decode, resolved.prefill.unit_rows, resolved.prefill.waves)?,
+    };
     let model = ModelAdmission::for_clients(geometry, endpoint, spark_rings(max_frame_bytes)?, 1, executions)?;
-    let working = SparkWorkingSet { rtx_layers: Vec::new(), spark_layers: cfg.routed_layers().into_iter().collect(),
+    let working = SparkWorkingSet { rtx_layers: rtx_layers.to_vec(), spark_layers: spark_layers.to_vec(),
         spark_ranks: sparks, prefill_lanes: 1 };
     Ok((model, working))
 }
@@ -214,10 +292,13 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
     let checkpoint = input.checkpoint();
     let view = checkpoint.view.as_ref().context("Ling serve needs a selected checkpoint view")?;
     let catalog = input.expert_catalog()?;
+    let format = routed_format(catalog).ok_or(LayoutError::Experts)?;
     let geometry = geometry(cfg, catalog)?;
+    let ling_programs = programs::programs(&resolved, cfg)?;
     let names = program_names(&resolved, cfg)?;
     let drafting = resolved.mtp > 0;
     let peers = args.peers.as_slice();
+    let ranks = resolved.ranks();
     cuteafd_core::set_expert_geometry(geometry).map_err(|previous|
         anyhow::anyhow!("Ling serving needs an isolated process: expert geometry already fixed to {previous:?}"))?;
 
@@ -226,98 +307,191 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
     let library = Arc::new(unsafe { NativeLibrary::load_for_experts(&args.native_lib, geometry)? });
     let physical = resolved.devices.clone();
     for &id in &physical { check_device(&library.cuda_device_info(id)?)?; }
-    let device = Device { library: &library, id: physical[0] };
-    let programs = device.run(|| library.programs()?.with_manifest(&args.manifest))?;
+    let devices: Vec<Device<'_>> = physical.iter().map(|&id| Device { library: &library, id }).collect();
+    let programs: Vec<cuteafd_ffi::programs::Programs<'_>> = devices.iter()
+        .map(|device| device.run(|| library.programs()?.with_manifest(&args.manifest)))
+        .collect::<Result<Vec<_>>>()?;
     // The `*_live` twins are optional (`LingExecution::new` reports them when buckets are asked for).
     let live: BTreeSet<&str> = names.iter().map(String::as_str).filter(|name| name.ends_with("_live")).collect();
-    let missing: Vec<&str> = names.iter().map(String::as_str)
-        .filter(|name| !live.contains(name) && !programs.contains(name)).collect();
-    ensure!(missing.is_empty(), "the installed package lacks {} Ling programs: {}", missing.len(), missing.join(", "));
+    for (rank, table) in programs.iter().enumerate() {
+        let missing: Vec<&str> = names.iter().map(String::as_str)
+            .filter(|name| !live.contains(name) && !table.contains(name)).collect();
+        ensure!(missing.is_empty(),
+            "the installed package lacks {} Ling programs on rank {rank}: {}", missing.len(), missing.join(", "));
+    }
     let mut nextn_code = None;
-    let inventory = RuntimeInventory::measure(&library, &physical, InventoryPhase::PreWeight, |_| {
-        programs.load_matching(|name| names.contains(name))?;
-        library.v41_compact_reducer()?.require_plane_reduction(u32::try_from(peers.len())?)?;
-        if drafting {
+    let inventory = RuntimeInventory::measure(&library, &physical, InventoryPhase::PreWeight, |device_id| {
+        let rank = physical.iter().position(|&id| id == device_id)
+            .with_context(|| format!("Ling inventory device {device_id} not in launch devices {physical:?}"))?;
+        programs[rank].load_matching(|name| names.contains(name))?;
+        if rank == 0 && !peers.is_empty() {
+            library.v41_compact_reducer()?.require_plane_reduction(u32::try_from(peers.len())?)?;
+        }
+        if rank == 0 && drafting {
             let banks = ling_nextn_banks(cfg)?;
             let store = LingBankStore::open(&args.manifest, LingRoutedRole::Rtx, &banks)?;
             // SAFETY: the kit is the release share `--manifest` selects, as its programs are.
-            nextn_code = Some(unsafe { LingWholeCode::load(device, &store, &banks)? });
+            nextn_code = Some(unsafe { LingWholeCode::load(devices[0], &store, &banks)? });
         }
         Ok(())
     })?;
 
     let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
-    let settings = settings(args, &resolved, PrefixOwners::resolve(cfg, &resolved, &prefix, host.0)?);
-    let spark_bytes = cuteafd_loader_placement::serving_capacity::spark_memory::runtime_bytes(
-        &peers.iter().map(ToString::to_string).collect::<Vec<_>>())?;
-    ensure!(spark_bytes.len() == peers.len(), "Ling Spark budgets cover {} of {} ranks", spark_bytes.len(), peers.len());
-    let (solved, placed) = place(cfg, input, &settings, peers.len(),
-        budgets(&inventory.gpus[0], &spark_bytes, host, prefix.host_cache_headroom_bytes))?;
+    let settings = settings(args, cfg, &resolved, PrefixOwners::resolve(cfg, &resolved, &prefix, host.0)?, format);
+    let spark_bytes = if peers.is_empty() {
+        Vec::new()
+    } else {
+        let bytes = cuteafd_loader_placement::serving_capacity::spark_memory::runtime_bytes(
+            &peers.iter().map(ToString::to_string).collect::<Vec<_>>())?;
+        ensure!(bytes.len() == peers.len(), "Ling Spark budgets cover {} of {} ranks", bytes.len(), peers.len());
+        bytes
+    };
+    let (solved, placed) = place(cfg, input, &settings, ranks, peers.len(),
+        budgets(&inventory.gpus, &spark_bytes, host, prefix.host_cache_headroom_bytes))?;
     resolved.context = usize::try_from(solved.served_context())?;
     cuteafd_bench::context::ResolvedSettings::placement(&placed)
         .value("max-context-tokens", resolved.context)
         .value("prefix-cache-entries", prefix.prefix_cache_entries).publish();
 
+    let routed = cfg.routed_layers();
+    let rtx_layers = &routed[..placed.onboard_layers];
+    let spark_layers = &routed[placed.onboard_layers..];
+    ensure!(spark_layers.is_empty() == peers.is_empty(),
+        "Ling placement resolved {} Spark layers with {} Spark peers", spark_layers.len(), peers.len());
+
     let unit_rows = u32::try_from(resolved.prefill.unit_rows)?;
     let config = TcpTransportConfig::default();
-    let (model, working) = spark_request(cfg, geometry, &resolved, peers.len(), config.max_frame_bytes)?;
-    let reserve = if resolved.decode_graphs {
-        graph_reserve::current_envelope_bytes(0, recipe::PROVISIONAL_GRAPHS[0])?
-    } else { graph_reserve::disabled(0) };
+    let working = SparkWorkingSet { rtx_layers: rtx_layers.to_vec(), spark_layers: spark_layers.to_vec(),
+        spark_ranks: peers.len(), prefill_lanes: 1 };
+    let reserves: Vec<graph_reserve::Resolved> = (0..ranks).map(|rank| {
+        if resolved.decode_graphs {
+            graph_reserve::current_envelope_bytes(rank, recipe::PROVISIONAL_GRAPHS[ranks - 1])
+        } else {
+            Ok(graph_reserve::disabled(rank))
+        }
+    }).collect::<std::result::Result<Vec<_>, _>>()?;
     let quota = settings.host_prefix.map_or(0, |(quota, _)| quota);
-    super::ready::publish_inputs(args, library.loaded_path(), &inventory, &solved, &resolved, &working, quota, reserve)?;
-    let pending = SparkAdmission::plan_view(view, geometry, Some(catalog), &working, peers.len(), model, None)?
-        .with_execution_owners(recipe::spark_execution_owners(&solved, peers.len(), placed.onboard_layers)?)?
-        .start(peers)?;
-    let weights = load_while_admitting(Some(pending), || RankWeights::load(device, checkpoint, cfg, 0, 1))?;
+    super::ready::publish_inputs(args, library.loaded_path(), &inventory, &solved, &resolved, &working, quota, &reserves)?;
+    let pending = if spark_layers.is_empty() {
+        None
+    } else {
+        let (model, working) = spark_request(geometry, &resolved, format, rtx_layers, spark_layers,
+            peers.len(), config.max_frame_bytes)?;
+        let admission = SparkAdmission::plan_view(view, geometry, Some(catalog), &working, peers.len(), model, None)?;
+        let admission = if format == LingRoutedFormat::Exl3K45Mul1 {
+            admission.with_execution_owners(recipe::spark_execution_owners(&solved, peers.len(), placed.onboard_layers)?)?
+        } else {
+            admission
+        };
+        Some(admission.start(peers)?)
+    };
+    let rank_weights = load_while_admitting(pending, || {
+        devices.iter().enumerate()
+            .map(|(rank, &device)| RankWeights::load(device, checkpoint, cfg, rank, ranks))
+            .collect::<Result<Vec<_>>>()
+    })?;
+
+    let mut rtx = Vec::new();
+    if !rtx_layers.is_empty() {
+        let recipe = ling_bank_recipe(
+            cfg,
+            format,
+            LingHome { world: ranks, layers: rtx_layers },
+            LingHome { world: peers.len(), layers: spark_layers },
+        )?;
+        let rtx_banks = recipe.ranks(LingRoutedRole::Rtx);
+        for (rank, &device) in devices.iter().enumerate() {
+            let store = LingBankStore::open(&args.manifest, LingRoutedRole::Rtx, &rtx_banks[rank])?;
+            let budget = device.run(|| library.cuda_allocatable_memory_info())?.0;
+            let owner: Box<dyn RtxExpertLayer + '_> = match format {
+                LingRoutedFormat::Fp8 => {
+                    let tensors = catalog.fp8().context("Ling FP8 RTX onboarding requires FP8 tensors")?;
+                    // SAFETY: authenticated kit banks beside PROGRAMS.json.
+                    Box::new(unsafe { LingWhole::load_rank(device, tensors, &store, &rtx_banks[rank], ranks, rank, budget)? })
+                }
+                LingRoutedFormat::Exl3K45Mul1 => {
+                    // SAFETY: authenticated kit banks beside PROGRAMS.json.
+                    Box::new(unsafe { LingExl3::load_rank(device, catalog, &store, &rtx_banks[rank], ranks, rank, budget)? })
+                }
+            };
+            rtx.push(RtxExperts::new(owner)?);
+        }
+    }
+
+    let device0 = devices[0];
     let nextn = nextn_code.map(|code| -> Result<_> {
-        let layer = RankWeights::load_mtp(device, checkpoint, cfg, 1)?;
-        let budget = device.run(|| library.cuda_allocatable_memory_info())?.0;
+        let layer = RankWeights::load_mtp(device0, checkpoint, cfg, 1)?;
+        let budget = device0.run(|| library.cuda_allocatable_memory_info())?.0;
         let experts = LingWhole::load(code, &plan::read_nextn_experts(checkpoint)?, budget)?;
         let (scratch, output) = workspace::rtx_fp8_workspace(cfg);
         ensure!(experts.workspace_bytes() as u64 == scratch + output, "Ling NextN expert package needs a {} B workspace, \
             the placement charged {}", experts.workspace_bytes(), scratch + output);
-        Ok((layer, experts))
+        Ok((layer, RtxExperts::new(Box::new(experts))?))
     }).transpose()?;
 
-    let stream = Rc::new(Stream::new(device)?);
-    let kda = Rc::new(StateLayout::new(cfg, 1, resolved.kda_state, resolved.concurrency,
-        usize::try_from(settings.marks)?, resolved.decode_rows, drafting)?
-        .allocate(0, device, vec![Rc::clone(&stream)])?);
     let pages = usize::try_from(solved.pool_tokens / cache::PAGE_ROWS)?;
-    let mla = Rc::new(PageLayout::new(cfg, 0, 1, resolved.record, pages)?.allocate(0, device)?);
+    let mut streams = Vec::with_capacity(ranks);
+    let mut kdas = Vec::with_capacity(ranks);
+    let mut mlas = Vec::with_capacity(ranks);
+    let mut mounts = Vec::with_capacity(ranks);
+    let mut readers = Vec::with_capacity(ranks);
+    for (rank, ((&device, weights), reserve)) in devices.iter().zip(rank_weights).zip(reserves).enumerate() {
+        let stream = Rc::new(Stream::new(device)?);
+        let kda = Rc::new(StateLayout::new(cfg, ranks, resolved.kda_state, resolved.concurrency,
+            usize::try_from(settings.marks)?, resolved.decode_rows, drafting)?
+            .allocate(rank, device, vec![Rc::clone(&stream)])?);
+        let mla = Rc::new(PageLayout::new(cfg, rank, ranks, resolved.record, pages)?.allocate(rank, device)?);
+        mounts.push(Mount { programs: &programs[rank], weights, kda: Rc::clone(&kda), mla: Rc::clone(&mla),
+            stream: Rc::clone(&stream), graph_reserve: reserve });
+        readers.push(vec![Reader { device: device.id, stream: stream.raw }]);
+        streams.push(stream);
+        kdas.push(kda);
+        mlas.push(mla);
+    }
 
-    let layout = recipe::spark_link(cfg, peers.len(), &settings)
-        .map_err(|refusal| anyhow::anyhow!("Ling Spark link: {refusal}"))?.into_iter().next()
-        .context("Ling placement has no Spark link")?;
-    let mut link = device.run(|| SparkLink::prepared(&library, SparkWorld::canonical(peers.len())?, peers, config, layout))?;
-    link.enable_terminal_ownership(Arc::clone(&library))?;
-    let mut shape = SparkSessionShape::for_geometry(unit_rows, geometry, ExpertV2Dtype::Bf16)?;
-    shape.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
-    device.run(|| link.bootstrap(&shape))?;
-    let spark = SparkExperts::new(link, SparkIngress::Bf16, PLACEMENT_VERSION, cfg.hidden, cfg.topk, cfg.experts)?;
+    let spark = if spark_layers.is_empty() {
+        None
+    } else {
+        let (ingress, dtype, _) = spark_format_contract(format);
+        let layout = recipe::spark_link(cfg, peers.len(), &settings)
+            .map_err(|refusal| anyhow::anyhow!("Ling Spark link: {refusal}"))?.into_iter().next()
+            .context("Ling placement has no Spark link")?;
+        let mut link = device0.run(|| SparkLink::prepared(&library, SparkWorld::canonical(peers.len())?, peers, config, layout))?;
+        link.enable_terminal_ownership(Arc::clone(&library))?;
+        let mut shape = SparkSessionShape::for_geometry(unit_rows, geometry, dtype)?;
+        shape.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+        device0.run(|| link.bootstrap(&shape))?;
+        let quant = if ingress == SparkIngress::Fp8K32 {
+            let program = programs[0].program(ling_programs.expert_input_quant.name(), &WireQuantizer::POINTERS)?;
+            let grid = Fp8QuantizeGrid::new(device0.run(|| library.sm_count())?, None)?;
+            Some(WireQuantizer { program, grid })
+        } else {
+            None
+        };
+        Some(SparkExperts::new(link, ingress, quant, PLACEMENT_VERSION, cfg.hidden, cfg.topk, cfg.experts)?)
+    };
 
-    let mount = Mount { programs: &programs, weights, kda: Rc::clone(&kda), mla: Rc::clone(&mla),
-        stream: Rc::clone(&stream), graph_reserve: reserve };
     let selector_owners = solved.facts.allocations.iter().filter(|a| a.id.starts_with("selector.")).cloned().collect();
-    let (nextn, rtx) = match nextn {
-        Some((layer, experts)) => (Some(layer), Some(RtxExperts::new(Box::new(experts))?)),
+    let (nextn_layer, nextn_experts) = match nextn {
+        Some((layer, experts)) => (Some(layer), Some(experts)),
         None => (None, None),
     };
-    let mut execution = device.run(|| LingExecution::new(cfg, &resolved, vec![mount],
-        RoutedExperts { rtx, spark: Some(spark) }, selector_owners))?;
-    let mtp = nextn.map(|layer| -> Result<_> {
+    let mut execution = device0.run(|| LingExecution::new(cfg, &resolved, mounts,
+        RoutedExperts { rtx, nextn: nextn_experts, spark }, selector_owners))?;
+    let mtp = nextn_layer.map(|layer| -> Result<_> {
         let drafts = Rc::new(MtpPages::new(cfg, resolved.record, pages, resolved.concurrency, resolved.context,
-            resolved.decode_rows, Rc::clone(&stream))?);
-        execution.mount_mtp(&programs, layer, Rc::clone(&drafts))?;
+            resolved.decode_rows, Rc::clone(&streams[0]))?);
+        execution.mount_mtp(&programs[0], layer, Rc::clone(&drafts))?;
         Ok(drafts)
     }).transpose()?;
     crate::shared::memory_report::release_load_staging(&library)?;
     execution.prewarm_graphs()?;
-    let owners = scheduler::Owners { kda: vec![kda], mla: vec![mla],
-        readers: vec![vec![Reader { device: device.id, stream: stream.raw }]], mtp };
+    let owners = scheduler::Owners { kda: kdas, mla: mlas, readers, mtp };
     let adapter = scheduler::Adapter::new(cfg, owners, execution, scheduler::Shape::new(&resolved, quota)?)?;
-    library.cuda_set_device(device.id)?;
+    // The shared TokenSelector allocates on the calling thread's device and reads logits from the head rank.
+    let head = *devices.last().context("Ling head device")?;
+    library.cuda_set_device(head.id)?;
+    let _keep_streams = streams;
     run(Runtime { adapter: &adapter, resolved: &resolved, prefix: &prefix, onboard_layers: placed.onboard_layers,
         check_usage: &|| super::ready::check_usage(&library, &physical, &solved) })
 }
@@ -356,8 +530,8 @@ mod tests {
         Ok((args, resolved))
     }
 
-    fn rtx6000() -> cuteafd_core::RuntimeSample {
-        cuteafd_core::RuntimeSample { device: 0, total_bytes: 95 * GIB, free_bytes: 94 * GIB, context_bytes: GIB / 2,
+    fn rtx6000(device: i32) -> cuteafd_core::RuntimeSample {
+        cuteafd_core::RuntimeSample { device, total_bytes: 95 * GIB, free_bytes: 94 * GIB, context_bytes: GIB / 2,
             module_bytes: GIB / 2, sms: 188, arch: "sm_120".into(), driver: "test".into() }
     }
 
@@ -381,33 +555,66 @@ mod tests {
     #[test]
     fn prefix_owners_follow_the_shared_mark_and_host_rules() -> Result<()> {
         let cfg = super::super::options::tests::config();
-        let (args, resolved) = launch(&[], 4)?;
-        let mut prefix = args.engine.prefix.clone();
-        prefix.resolve_entries(resolved.concurrency);
-        let tiered = PrefixOwners::resolve(&cfg, &resolved, &prefix, 256 * GIB)?;
-        assert_eq!(tiered.marks, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
-        let (quota, chunk) = tiered.host.expect("the host tier is on by default");
-        assert!(chunk > 0 && quota >= chunk && quota % chunk == 0);
-        prefix.host_cache_bytes = HostBudget::Bytes(0);
-        let device_only = PrefixOwners::resolve(&cfg, &resolved, &prefix, 256 * GIB)?;
-        assert!(device_only.host.is_none() && device_only.marks > 0);
-        prefix.prefix_cache_entries = 0;
-        assert_eq!(PrefixOwners::resolve(&cfg, &resolved, &prefix, 256 * GIB)?, PrefixOwners { marks: 0, host: None });
+        for flags in [&[][..], &["--split-device", "1"][..]] {
+            let (args, resolved) = launch(flags, 4)?;
+            let mut prefix = args.engine.prefix.clone();
+            prefix.resolve_entries(resolved.concurrency);
+            let tiered = PrefixOwners::resolve(&cfg, &resolved, &prefix, 256 * GIB)?;
+            assert_eq!(tiered.marks, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
+            let (quota, chunk) = tiered.host.expect("the host tier is on by default");
+            assert!(chunk > 0 && quota >= chunk && quota % chunk == 0);
+            prefix.host_cache_bytes = HostBudget::Bytes(0);
+            let device_only = PrefixOwners::resolve(&cfg, &resolved, &prefix, 256 * GIB)?;
+            assert!(device_only.host.is_none() && device_only.marks > 0);
+            prefix.prefix_cache_entries = 0;
+            assert_eq!(PrefixOwners::resolve(&cfg, &resolved, &prefix, 256 * GIB)?, PrefixOwners { marks: 0, host: None });
+        }
+        // TP1 and TP2 sum to the exact same cluster-wide mark and page bytes.
+        let (a1, r1) = launch(&[], 4)?;
+        let (a2, r2) = launch(&["--split-device", "1"], 4)?;
+        let (mut p1, mut p2) = (a1.engine.prefix.clone(), a2.engine.prefix.clone());
+        p1.resolve_entries(r1.concurrency);
+        p2.resolve_entries(r2.concurrency);
+        assert_eq!(PrefixOwners::resolve(&cfg, &r1, &p1, 256 * GIB)?, PrefixOwners::resolve(&cfg, &r2, &p2, 256 * GIB)?);
         Ok(())
     }
 
     #[test]
-    fn the_placement_request_keeps_every_routed_layer_on_the_sparks() -> Result<()> {
+    fn the_placement_request_honors_onboard_setting_and_format_ingress() -> Result<()> {
+        let cfg = super::super::options::tests::config();
         let (args, resolved) = launch(&[], 4)?;
-        let request = settings(&args, &resolved, PrefixOwners { marks: 2, host: None });
-        assert_eq!(request.onboard, p::Pin::Exact(0));
-        assert!(!request.mtp && !request.vision && request.graphs);
-        assert_eq!((request.prefill.rows, request.prefill.waves, request.decode_rows), (2752, 3, 64));
-        assert_eq!(request.context.pin, p::Pin::Auto, "an unset context follows the pool");
-        let (args, resolved) = launch(&["--max-context-tokens", "8192"], 4)?;
-        let request = settings(&args, &resolved, PrefixOwners { marks: 2, host: None });
-        assert_eq!(request.context.pin, p::Pin::Exact(8192));
+        let exl3 = settings(&args, &cfg, &resolved, PrefixOwners { marks: 2, host: None }, LingRoutedFormat::Exl3K45Mul1);
+        assert_eq!(exl3.onboard, p::Pin::Auto);
+        assert_eq!(exl3.spark_ingress, SparkIngress::Bf16);
+        assert!(!exl3.mtp && !exl3.vision && exl3.graphs);
+        assert_eq!((exl3.prefill.rows, exl3.prefill.waves, exl3.decode_rows), (2752, 3, 64));
+        assert_eq!(exl3.context.pin, p::Pin::Auto, "an unset context follows the pool");
+
+        let fp8_resolved = super::super::options::resolve_for(&args.engine, &cfg, 4, true)?;
+        let fp8 = settings(&args, &cfg, &fp8_resolved, PrefixOwners { marks: 2, host: None }, LingRoutedFormat::Fp8);
+        assert_eq!(fp8.spark_ingress, SparkIngress::Fp8K32);
+        assert_eq!((fp8.prefill.rows, fp8.prefill.waves, fp8.decode_rows), (64, 3, 64));
+
+        let (args, resolved) = launch(&["--rtx-expert-layers", "12", "--max-context-tokens", "8192"], 4)?;
+        let pinned = settings(&args, &cfg, &resolved, PrefixOwners { marks: 2, host: None }, LingRoutedFormat::Exl3K45Mul1);
+        assert_eq!(pinned.onboard, p::Pin::Exact(12));
+        assert_eq!(pinned.context.pin, p::Pin::Exact(8192));
+
+        let (args, resolved) = launch(&["--rtx-expert-layers", "all"], 0)?;
+        let all = settings(&args, &cfg, &resolved, PrefixOwners { marks: 2, host: None }, LingRoutedFormat::Exl3K45Mul1);
+        assert_eq!(all.onboard, p::Pin::Exact(cfg.routed_layers().len() as u64));
         Ok(())
+    }
+
+    #[test]
+    fn budgets_cover_both_coordinator_gpus_for_tp2() {
+        let single = budgets(&[rtx6000(0)], &[115 * GIB; 4], (256 * GIB, 200 * GIB), 16 * GIB);
+        assert_eq!(single.len(), 1 + 4 + 1);
+        assert_eq!(single[0].id, "rtx0");
+        let pair = budgets(&[rtx6000(0), rtx6000(1)], &[115 * GIB; 4], (256 * GIB, 200 * GIB), 16 * GIB);
+        assert_eq!(pair.len(), 2 + 4 + 1);
+        assert_eq!((pair[0].id.as_str(), pair[1].id.as_str()), ("rtx0", "rtx1"));
+        assert_eq!(pair[1].locations, vec![p::Location::coordinator(1)]);
     }
 
     /// `--mtp` reaches the placement, the prefix pages and the program set; off asks for nothing.
@@ -418,7 +625,8 @@ mod tests {
         for (flags, depth) in [(&[][..], 0), (&["--mtp", "3"], 3)] {
             let (args, resolved) = launch(flags, 4)?;
             assert_eq!(resolved.mtp, depth);
-            assert_eq!(settings(&args, &resolved, PrefixOwners { marks: 2, host: None }).mtp, depth > 0);
+            assert_eq!(settings(&args, &cfg, &resolved, PrefixOwners { marks: 2, host: None },
+                LingRoutedFormat::Exl3K45Mul1).mtp, depth > 0);
             let names = program_names(&resolved, &cfg)?;
             assert!(nextn.all().iter().take(2).all(|program| names.contains(program.name()) == (depth > 0)));
             let quota = |mtp| -> Result<_> {
@@ -443,6 +651,11 @@ mod tests {
         }
         assert!(plan::spark_executions(64, 2816, 3).is_err());
         assert!(plan::spark_executions(128, 2752, 3).is_err(), "no wider decode export exists");
+        let fp8 = plan::spark_executions_fp8(64, 64, 3)?;
+        assert!(fp8.decode.iter().all(|lane| (lane.capacity, lane.compiled_capacity) == (64, 64)));
+        assert_eq!((fp8.prefill.capacity, fp8.prefill.compiled_capacity), (64, 64));
+        assert!(plan::spark_executions_fp8(80, 64, 3).is_err());
+        assert!(plan::spark_executions_fp8(64, 128, 3).is_err());
         Ok(())
     }
 
@@ -495,10 +708,18 @@ mod tests {
         // The rings follow the unit: 16 slots of one request or reply.
         for (flags, rings) in [(&["--prefill-rows", "64"][..], 134_217_728), (&[], 363_823_104)] {
             let (_, resolved) = launch(flags, 4)?;
-            let (model, _) = spark_request(&cfg, geometry, &resolved, 4, TcpTransportConfig::default().max_frame_bytes)?;
+            let (model, _) = spark_request(geometry, &resolved, LingRoutedFormat::Exl3K45Mul1, &[], &layers, 4,
+                TcpTransportConfig::default().max_frame_bytes)?;
             assert_eq!(model.ring_bytes(geometry)?, rings, "{flags:?}");
             handshake(&WorkerSelection::new(identity.clone(), &layers)?.with_model(model)?, 4, &layers)?;
         }
+        // Official FP8 Spark request selects FP8-K32 wire ingress and fixed m64 export.
+        let (_, fp8_args_resolved) = launch(&["--prefill-rows", "64"], 4)?;
+        let (fp8_model, fp8_working) = spark_request(geometry, &fp8_args_resolved, LingRoutedFormat::Fp8,
+            &layers[..8], &layers[8..], 4, TcpTransportConfig::default().max_frame_bytes)?;
+        assert_eq!(fp8_model.endpoints[0].ingress, SparkIngress::Fp8K32);
+        assert_eq!(fp8_model.compiled_capacity(), SPARK_FP8_ROWS as u32);
+        assert_eq!((fp8_working.rtx_layers.len(), fp8_working.spark_layers.len()), (8, 60));
         Ok(())
     }
 
@@ -512,17 +733,18 @@ mod tests {
         let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(std::path::Path::new(&snapshot), cuteafd_loader_ling3::FAMILIES)?;
         let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
         let sample = cuteafd_core::RuntimeSample { total_bytes: 101_973_491_712, free_bytes: 101_298_995_200,
-            context_bytes: 674_496_512, module_bytes: 88_080_384, ..rtx6000() };
+            context_bytes: 674_496_512, module_bytes: 88_080_384, ..rtx6000(0) };
         let host = (256 * GIB, 200 * GIB);
         for graphs in ["false", "true"] {
             let (args, resolved) = launch(&["--max-sequences", "4", "--decode-graphs", graphs,
-                "--prefill-rows", "64"], 4)?;
+                "--prefill-rows", "64", "--rtx-expert-layers", "0"], 4)?;
             let mut prefix = args.engine.prefix.clone();
             prefix.resolve_entries(resolved.concurrency);
-            let mut request = settings(&args, &resolved, PrefixOwners::resolve(&cfg, &resolved, &prefix, host.0)?);
+            let mut request = settings(&args, &cfg, &resolved, PrefixOwners::resolve(&cfg, &resolved, &prefix, host.0)?,
+                LingRoutedFormat::Exl3K45Mul1);
             request.pool = Some(13_011_264);
-            let (plan, _) = place(&cfg, &input, &request, 4,
-                budgets(&sample, &[115 * GIB; 4], host, prefix.host_cache_headroom_bytes))?;
+            let (plan, _) = place(&cfg, &input, &request, 1, 4,
+                budgets(&[sample.clone()], &[115 * GIB; 4], host, prefix.host_cache_headroom_bytes))?;
             assert_eq!(plan.pool_tokens, 13_011_264);
             let charge = |source: &str| plan.facts.allowances.iter().filter(|a|
                 a.location == p::Location::coordinator(0) && a.source.starts_with(source)
@@ -547,16 +769,18 @@ mod tests {
         let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(std::path::Path::new(&snapshot), cuteafd_loader_ling3::FAMILIES)?;
         let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
         let catalog = input.expert_catalog()?;
-        assert!(catalog.exl3().is_some_and(|manifest| manifest.ling3().is_some()));
+        assert_eq!(routed_format(catalog), Some(LingRoutedFormat::Exl3K45Mul1));
         let expert_geometry = geometry(&cfg, catalog)?;
         let layers = cfg.routed_layers();
         let banks = crate::shared::spark_topology::ling_spark_banks(catalog, 4, &layers)?.context("Ling class banks")?;
         assert_eq!(banks.len(), 4);
         assert!(banks.iter().all(|rank| rank.required().len() == 4), "every rank holds both widths in both classes");
-        assert!(crate::shared::spark_topology::ling_spark_banks(catalog, 4, &layers[1..]).is_err(), "a routed layer without a home");
-        let (args, resolved) = launch(&[], 4)?;
+        let suffix_banks = crate::shared::spark_topology::ling_spark_banks(catalog, 4, &layers[1..])?.context("suffix")?;
+        assert_eq!(suffix_banks[0].layers().count(), layers.len() - 1);
+        let (args, resolved) = launch(&["--rtx-expert-layers", "0"], 4)?;
         // Admission expects of each rank exactly the layers and bytes its worker loads.
-        let (model, working) = spark_request(&cfg, expert_geometry, &resolved, 4, TcpTransportConfig::default().max_frame_bytes)?;
+        let (model, working) = spark_request(expert_geometry, &resolved, LingRoutedFormat::Exl3K45Mul1, &[], &layers, 4,
+            TcpTransportConfig::default().max_frame_bytes)?;
         let admission = SparkAdmission::plan_original_for_test(std::path::Path::new(&snapshot), expert_geometry,
             Some(catalog), &working, 4, model)?;
         let manifest = catalog.exl3().context("EXL3 manifest")?;
@@ -572,9 +796,10 @@ mod tests {
         let mut prefix = args.engine.prefix.clone();
         prefix.resolve_entries(resolved.concurrency);
         let host = (256 * GIB, 200 * GIB);
-        let settings = settings(&args, &resolved, PrefixOwners::resolve(&cfg, &resolved, &prefix, host.0)?);
-        let (solved, placed) = place(&cfg, &input, &settings, 4,
-            budgets(&rtx6000(), &[115 * GIB; 4], host, prefix.host_cache_headroom_bytes))?;
+        let settings = settings(&args, &cfg, &resolved, PrefixOwners::resolve(&cfg, &resolved, &prefix, host.0)?,
+            LingRoutedFormat::Exl3K45Mul1);
+        let (solved, placed) = place(&cfg, &input, &settings, 1, 4,
+            budgets(&[rtx6000(0)], &[115 * GIB; 4], host, prefix.host_cache_headroom_bytes))?;
         let owners = recipe::spark_execution_owners(&solved, 4, 0)?;
         for (assignment, owner) in admission.assignments_for_test().iter().zip(&owners) {
             let id = format!("ling3.spark{}.experts.0", assignment.rank);
@@ -606,9 +831,10 @@ mod tests {
             let mut prefix = args.engine.prefix.clone();
             prefix.resolve_entries(resolved.concurrency);
             let host = (256 * GIB, 200 * GIB);
-            let settings = settings(&args, &resolved, PrefixOwners::resolve(&cfg, &resolved, &prefix, host.0)?);
-            let (solved, _) = place(&cfg, &input, &settings, 4,
-                budgets(&rtx6000(), &[115 * GIB; 4], host, prefix.host_cache_headroom_bytes))?;
+            let settings = settings(&args, &cfg, &resolved, PrefixOwners::resolve(&cfg, &resolved, &prefix, host.0)?,
+                LingRoutedFormat::Exl3K45Mul1);
+            let (solved, _) = place(&cfg, &input, &settings, 1, 4,
+                budgets(&[rtx6000(0)], &[115 * GIB; 4], host, prefix.host_cache_headroom_bytes))?;
             Ok((resolved, settings, solved))
         };
         let drafting = |id: &str| id.starts_with("ling3.mtp.") || id == "ling3.r0.kda.replay";

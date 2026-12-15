@@ -34,7 +34,7 @@ pub struct ServeArgs {
     /// KV pool tokens; unset admits the shared pool target.
     #[arg(long)]
     pub pool_tokens: Option<u64>,
-    /// RTX expert layers: auto or 0 (every routed layer stays on the Sparks).
+    /// RTX expert layers: auto (default-on), all, or a fixed routed-layer count (0 keeps all on Sparks).
     #[arg(long, default_value = "auto")]
     pub rtx_expert_layers: OnboardSetting,
     #[arg(long, default_value = "127.0.0.1:8000")]
@@ -62,8 +62,8 @@ pub fn model_profile(snapshot: &Path, model: String)
 }
 
 /// Every launch-time decision and refusal, published to the run report; pure CPU.
-fn launch(args: &ServeArgs, cfg: &Ling3Config) -> Result<(options::Resolved, PrefixArgs)> {
-    let resolved = options::resolve(&args.engine, cfg, args.peers.len())?;
+fn launch_for(args: &ServeArgs, cfg: &Ling3Config, fp8_spark: bool) -> Result<(options::Resolved, PrefixArgs)> {
+    let resolved = options::resolve_for(&args.engine, cfg, args.peers.len(), fp8_spark)?;
     execution::check_launch(&resolved)?;
     resolved.publish();
     args.engine.draft_length.report_inactive(resolved.mtp > 0);
@@ -74,9 +74,11 @@ fn launch(args: &ServeArgs, cfg: &Ling3Config) -> Result<(options::Resolved, Pre
 
 /// Check the launch for serving and golden runs before loading the native library.
 pub(super) fn checked(args: &ServeArgs, input: &PlanInput, cfg: &Ling3Config) -> Result<(options::Resolved, PrefixArgs)> {
-    let (resolved, prefix) = launch(args, cfg)?;
+    let format = startup::routed_format(input.expert_catalog()?);
+    let fp8_spark = format == Some(cuteafd_loader_ling3::families::ling3::routed::LingRoutedFormat::Fp8);
+    let (resolved, prefix) = launch_for(args, cfg, fp8_spark)?;
     startup::check(&resolved, &startup::Layout { peers: &args.peers, onboard: args.rtx_expert_layers,
-        exl3: input.expert_catalog()?.exl3().is_some_and(|manifest| manifest.ling3().is_some()),
+        routed_layers: cfg.routed_layers().len(), format,
         replies: cuteafd_core::spark_reply::requested() })?;
     Ok((resolved, prefix))
 }
@@ -232,29 +234,62 @@ mod tests {
     fn unwired_layouts_are_refused_by_name_before_startup() -> Result<()> {
         use super::startup::{check, Layout, LayoutError};
         use cuteafd_core::spark_reply::{SparkReplyFormat, SparkReplyFormats};
+        use cuteafd_loader_ling3::families::ling3::routed::LingRoutedFormat;
         let cfg = options::tests::config();
+        let routed_layers = cfg.routed_layers().len();
         let peers: Vec<SocketAddr> = (1..=4).map(|rank| SocketAddr::from(([192, 0, 2, rank], 19441))).collect();
-        let resolve = |flags: &[&str]| -> Result<options::Resolved> {
+        let resolve = |flags: &[&str], sparks: usize| -> Result<options::Resolved> {
             let base = ["ling3", "--snapshot", "fixture", "--native-lib", "fixture.so"];
             let cmd = Cmd::try_parse_from(base.iter().chain(flags))?;
-            Ok(options::resolve(&cmd.args.engine, &cfg, peers.len())?)
+            Ok(options::resolve(&cmd.args.engine, &cfg, sparks)?)
         };
-        let wired = Layout { peers: &peers, onboard: OnboardSetting::Auto, exl3: true, replies: Default::default() };
-        let single = resolve(&[])?;
-        check(&single, &wired)?;
-        check(&single, &Layout { onboard: OnboardSetting::Layers(0), ..wired })?;
-        assert_eq!(check(&resolve(&["--split-device", "1"])?, &wired), Err(LayoutError::SplitDevice));
-        assert_eq!(check(&single, &Layout { peers: &[], ..wired }), Err(LayoutError::NoSparks));
+        let wired = Layout { peers: &peers, onboard: OnboardSetting::Auto, routed_layers,
+            format: Some(LingRoutedFormat::Exl3K45Mul1), replies: Default::default() };
+        let single = resolve(&[], peers.len())?;
+        let pair = resolve(&["--split-device", "1"], peers.len())?;
+        let compressed = SparkReplyFormats { prefill: Some(SparkReplyFormat::Nvfp4), decode: None };
+        // 1x/2x RTX, EXL3 and official FP8, auto/all/0/N onboarding all pass check.
+        for (resolved, split_flags) in [(&single, &[][..]), (&pair, &["--split-device", "1"][..])] {
+            let mut local_flags = vec!["--decode-rows", "128", "--max-sequences", "32"];
+            local_flags.extend_from_slice(split_flags);
+            let local_wide = resolve(&local_flags, 0)?;
+            assert_eq!(local_wide.ranks(), resolved.ranks());
+            for format in [LingRoutedFormat::Exl3K45Mul1, LingRoutedFormat::Fp8] {
+                for onboard in [OnboardSetting::Auto, OnboardSetting::All, OnboardSetting::Layers(0), OnboardSetting::Layers(8)] {
+                    check(resolved, &Layout { onboard, format: Some(format), ..wired })?;
+                }
+                // Zero Sparks with auto or all onboarding (including DECODE_ROWS=128 and
+                // compressed reply env vars ignored when no Sparks serve) is allowed on TP1 and TP2.
+                for onboard in [OnboardSetting::Auto, OnboardSetting::All, OnboardSetting::Layers(routed_layers)] {
+                    check(&local_wide, &Layout { peers: &[], onboard, format: Some(format), ..wired })?;
+                    check(&local_wide, &Layout { peers: &[], onboard, format: Some(format), replies: compressed, ..wired })?;
+                }
+            }
+        }
+        // Zero Sparks with explicit partial onboarding is refused.
+        assert_eq!(check(&single, &Layout { peers: &[], onboard: OnboardSetting::Layers(0), ..wired }),
+            Err(LayoutError::NoSparks));
+        assert_eq!(check(&single, &Layout { peers: &[], onboard: OnboardSetting::Layers(routed_layers - 1), ..wired }),
+            Err(LayoutError::NoSparks));
         let repeated = [peers[0], peers[1], peers[0]];
         assert_eq!(check(&single, &Layout { peers: &repeated, ..wired }), Err(LayoutError::RepeatedPeer));
-        for onboard in [OnboardSetting::All, OnboardSetting::Layers(1)] {
-            assert_eq!(check(&single, &Layout { onboard, ..wired }), Err(LayoutError::Onboarding(onboard)));
-        }
-        assert_eq!(check(&single, &Layout { exl3: false, ..wired }), Err(LayoutError::Experts));
-        let wide = resolve(&["--decode-rows", "128", "--max-sequences", "32"])?;
-        assert_eq!(check(&wide, &wired), Err(LayoutError::DecodeRows(128)));
-        let compressed = SparkReplyFormats { prefill: Some(SparkReplyFormat::Nvfp4), decode: None };
+        assert_eq!(check(&single, &Layout { format: None, ..wired }), Err(LayoutError::Experts));
+        let wide = resolve(&["--decode-rows", "128", "--max-sequences", "32"], peers.len())?;
+        assert_eq!(check(&wide, &wired), Err(LayoutError::DecodeRows { requested: 128, max: 80 }));
+        assert_eq!(check(&wide, &Layout { format: Some(LingRoutedFormat::Fp8), ..wired }),
+            Err(LayoutError::DecodeRows { requested: 128, max: 64 }));
         assert_eq!(check(&single, &Layout { replies: compressed, ..wired }), Err(LayoutError::Replies));
+        // Console layout reports actual coordinator RTX count (1 vs 2) and peer count.
+        let one = Cmd::try_parse_from(["ling3", "--snapshot", "fixture", "--native-lib", "fixture.so",
+            "--peers", "192.0.2.1:19441,192.0.2.2:19441"])?.args;
+        let r1 = options::resolve(&one.engine, &cfg, one.peers.len())?;
+        assert_eq!(console_layout(&one, "ling".into(), vec![], &cfg, &r1, 0).hardware,
+            crate::shared::console::hardware(1, 2, false));
+        let two = Cmd::try_parse_from(["ling3", "--snapshot", "fixture", "--native-lib", "fixture.so",
+            "--split-device", "1", "--peers", "192.0.2.1:19441,192.0.2.2:19441"])?.args;
+        let r2 = options::resolve(&two.engine, &cfg, two.peers.len())?;
+        assert_eq!(console_layout(&two, "ling".into(), vec![], &cfg, &r2, 4).hardware,
+            crate::shared::console::hardware(2, 2, true));
         Ok(())
     }
 
@@ -262,7 +297,7 @@ mod tests {
     fn every_launch_refusal_runs_before_the_native_library_loads() {
         let source = include_str!("serve.rs").split("\n#[cfg(test)]").next().unwrap();
         let checked = source.split_once("fn checked(").unwrap().1.split_once("\n}\n").unwrap().0;
-        assert!(checked.find("launch(args").unwrap() < checked.find("startup::check(").unwrap());
+        assert!(checked.find("launch_for(args").unwrap() < checked.find("startup::check(").unwrap());
         let start = source.split_once("fn start(").unwrap().1.split_once("\n}\n").unwrap().0;
         let at = |needle: &str| start.find(needle).unwrap_or_else(|| panic!("start lacks {needle}"));
         assert!(at("checked(args, input, &cfg)") < at("startup::serve("));
@@ -287,7 +322,7 @@ mod tests {
         let cfg = options::tests::config();
         // Placement publishes the pool and the RTX expert layers once the routed owners load.
         let (resolved, prefix) = crate::commands::bench::assert_resolved_family_seam("serve-ling3",
-            &["pool-tokens", "rtx-expert-layers"], || launch(&cmd.args, &cfg))?;
+            &["pool-tokens", "rtx-expert-layers"], || launch_for(&cmd.args, &cfg, false))?;
         assert_eq!((resolved.decode_rows, resolved.concurrency, resolved.context), (64, 16, 262_144));
         assert_eq!(prefix.prefix_cache_entries, cuteafd_core::concurrency::prefix_entries(16) as usize);
         Ok(())

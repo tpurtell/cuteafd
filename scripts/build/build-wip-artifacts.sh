@@ -118,10 +118,10 @@ ling3_spark_worlds="${CUTEAFD_WIP_LING3_SPARK_WORLDS:-}"
 [[ -z "$ling3_spark_worlds" || "$ling3_spark_worlds" =~ ^[1-8](,[1-8])*$ ]] ||
   { echo "invalid CUTEAFD_WIP_LING3_SPARK_WORLDS: $ling3_spark_worlds" >&2; exit 2; }
 [[ "$role" == expert ]] || ling3_spark_worlds=""
-# The Ling class banks this role packages: its Spark worlds, or the coordinator's NextN experts.
+# The Ling class banks this role packages: its Spark worlds, or the coordinator's RTX onboarding + NextN experts.
 ling3_banks=()
 if [[ -n "$ling3_spark_worlds" ]]; then ling3_banks=(--worlds "$ling3_spark_worlds")
-elif [[ "$role" == coordinator && "$ling3_aot" == ON ]]; then ling3_banks=(--nextn); fi
+elif [[ "$role" == coordinator && "$ling3_aot" == ON ]]; then ling3_banks=(--rtx); fi
 # Ergo programs (wip_aot_scopes.py derives ON for Ergo configs): coordinator
 # exports attention/MXFP4/EXL3/TP/dense-core programs; Spark exports MXFP4/EXL3.
 ergo_aot="${CUTEAFD_WIP_ERGO_AOT:-OFF}"
