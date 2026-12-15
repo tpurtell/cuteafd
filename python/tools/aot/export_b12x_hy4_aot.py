@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
+import contextlib
 from functools import partial
 import hashlib
 import json
@@ -11,8 +13,147 @@ import sys
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-import _dsa_topk_guard
 import _pinned_sparkinfer
+
+ALLOW_NONDETERMINISTIC_DSA_TOPK_FLAG = "--allow-nondeterministic-dsa-topk"
+
+
+def _is_dsa_topk_candidate(
+    stem: str,
+    *,
+    op: str | None = None,
+    family: str | None = None,
+    params: Mapping | None = None,
+    geometry: Mapping | None = None,
+) -> bool:
+    """Pure-Python prefilter matching ``_dsa_topk_guard.is_dsa_index_topk_program``."""
+    if isinstance(geometry, Mapping):
+        route = geometry.get("route")
+        if isinstance(route, str) and route.strip() == "paged_fused":
+            return True
+    if family in ("qwen4", "qwen4moe"):
+        return False
+    if op in (
+        "scored_index_topk",
+        "index_topk_decode",
+        "index_topk_prefill",
+        "scored_index_topk_decode",
+        "scored_index_topk_prefill",
+    ):
+        return True
+    if op == "index_topk":
+        if params is not None and ("mode" in params or "max_pages" in params):
+            return True
+        if isinstance(geometry, Mapping) and ("route" in geometry or "mode" in geometry or "topk" in geometry):
+            return True
+        return "decode" in stem or "prefill" in stem
+    if stem:
+        return (
+            "index_topk_decode" in stem
+            or "index_topk_prefill" in stem
+            or "scored_index_topk" in stem
+        )
+    return False
+
+
+def _guarded_dsa_topk_compile(compile_fn, geometry, /, **kwargs):
+    """Lazy-import ``_dsa_topk_guard`` strictly on DSA top-k compilation paths."""
+    import _dsa_topk_guard
+    return _dsa_topk_guard.guarded_dsa_topk_compile(compile_fn, geometry, **kwargs)
+
+
+def _dsa_topk_nondet_scope(enabled: bool):
+    import _dsa_topk_guard
+    return _dsa_topk_guard.allow_nondeterministic_dsa_topk(enabled)
+
+
+def _validate_nondeterministic_dsa_topk_output_dir(
+    output_dir: Path,
+    *,
+    only: str | None,
+    shipping_files: tuple[str, ...],
+    diagnostic_manifest: str,
+) -> None:
+    import _dsa_topk_guard
+    _dsa_topk_guard.validate_nondeterministic_output_dir(
+        output_dir,
+        only=only,
+        shipping_files=shipping_files,
+        diagnostic_manifest=diagnostic_manifest,
+    )
+
+
+def _validate_dsa_topk_env_if_needed(
+    stem: str,
+    *,
+    op: str | None = None,
+    family: str | None = None,
+    allow_nondeterministic: bool = False,
+) -> None:
+    if not _is_dsa_topk_candidate(stem, op=op, family=family):
+        return
+    import _dsa_topk_guard
+    _dsa_topk_guard.validate_dsa_topk_env(
+        stem, op=op, family=family, allow_nondeterministic=allow_nondeterministic,
+    )
+
+
+def _validate_dsa_topk_program_if_needed(
+    stem: str,
+    geometry: Mapping | None = None,
+    *,
+    op: str | None = None,
+    family: str | None = None,
+    allow_nondeterministic: bool = False,
+) -> None:
+    if not _is_dsa_topk_candidate(stem, op=op, family=family, geometry=geometry):
+        return
+    import _dsa_topk_guard
+    _dsa_topk_guard.validate_dsa_topk_program(
+        stem, geometry, op=op, family=family, allow_nondeterministic=allow_nondeterministic,
+    )
+
+
+def _hy4_wide_geometry(kv_cache: str, heads: int, window: int | None, dims: tuple[tuple[str, object], ...]):
+    from b12x.integration.cuteafd.hy4_mla import Hy4MlaGeometry
+    return Hy4MlaGeometry(heads=heads, window_size=window, kv_cache=kv_cache, **dict(dims))
+
+
+def _hy4_wide_swa_decode(tp: int, r: int, dims: tuple[tuple[str, object], ...], kv_cache: str):
+    from b12x.integration.cuteafd.hy4_mla import compile_hy4_mla_attention_aot
+    return compile_hy4_mla_attention_aot(
+        _hy4_wide_geometry(kv_cache, 64 // tp, 512, dims),
+        max_rows=r, max_context=512, mode="decode", page_size=64,
+    )
+
+
+def _hy4_wide_sink_gate_uv(dims: tuple[tuple[str, object], ...], heads: int, window: int | None):
+    return compile_hy4_mla_sink_gate_uv_m128_aot(_hy4_wide_geometry("bf16", heads, window, dims))
+
+
+def _hy4_wide_index_topk(r: int, pages: int):
+    from b12x.integration.cuteafd import GLM53, glm_indexer as glm_idx
+    return _guarded_dsa_topk_compile(
+        glm_idx.compile_glm_index_topk_aot,
+        GLM53,
+        stem=f"index_topk_decode_m{r}",
+        max_rows=r,
+        max_pages=pages,
+        mode="decode",
+    )
+
+
+def _hy4_wide_scored_topk(r: int, pages: int):
+    from b12x.integration.cuteafd import GLM53, context_split as cs
+    return _guarded_dsa_topk_compile(
+        cs.compile_scored_index_topk_aot,
+        GLM53,
+        stem=f"scored_index_topk_decode_m{r}",
+        scored_logical=True,
+        max_rows=r,
+        max_pages=pages,
+        mode="decode",
+    )
 
 
 GROUPS = ("ihc", "engram", "attention", "indexer", "pointwise", "projections", "draft")
@@ -604,7 +745,7 @@ def hy4_builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 
 
         entries = {
             "index_post": lambda **options: idx.compile_hy4_index_post_aot(idx.HY4_INDEXER, **options),
-            "index_topk_decode": lambda **options: _dsa_topk_guard.guarded_dsa_topk_compile(
+            "index_topk_decode": lambda **options: _guarded_dsa_topk_compile(
                 glm_idx.compile_glm_index_topk_aot,
                 GLM53,
                 stem="index_topk_decode",
@@ -613,7 +754,7 @@ def hy4_builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 
                 mode="decode",
                 **options,
             ),
-            "index_topk_prefill": lambda: _dsa_topk_guard.guarded_dsa_topk_compile(
+            "index_topk_prefill": lambda: _guarded_dsa_topk_compile(
                 glm_idx.compile_glm_index_topk_aot,
                 GLM53,
                 stem="index_topk_prefill",
@@ -626,7 +767,7 @@ def hy4_builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 
             from b12x.integration.cuteafd import context_split as cs
 
             entries.update({
-                "scored_index_topk_decode": lambda **options: _dsa_topk_guard.guarded_dsa_topk_compile(
+                "scored_index_topk_decode": lambda **options: _guarded_dsa_topk_compile(
                     cs.compile_scored_index_topk_aot,
                     GLM53,
                     stem="scored_index_topk_decode",
@@ -636,7 +777,7 @@ def hy4_builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 
                     mode="decode",
                     **options,
                 ),
-                "scored_index_topk_prefill": lambda: _dsa_topk_guard.guarded_dsa_topk_compile(
+                "scored_index_topk_prefill": lambda: _guarded_dsa_topk_compile(
                     cs.compile_scored_index_topk_aot,
                     GLM53,
                     stem="scored_index_topk_prefill",
@@ -776,68 +917,33 @@ def wide_decode_programs(family: str, tp: int, decode_rows: int, wide_rows: int,
 
     flash = family == "hy4f"
     dsa_heads = (32 if flash else 64) // tp
-    dims = {} if flash else {"q_lora_rank": 2048, "norm_eps": 1e-6}
+    dims = () if flash else (("q_lora_rank", 2048), ("norm_eps", 1e-6))
     pages = (max_context + 63) // 64
-
-    def geometry(kv_cache, heads=dsa_heads, window=None):
-        from b12x.integration.cuteafd.hy4_mla import Hy4MlaGeometry
-        return Hy4MlaGeometry(heads=heads, window_size=window, kv_cache=kv_cache, **dims)
-
-    def swa_decode(kv_cache):
-        from b12x.integration.cuteafd.hy4_mla import compile_hy4_mla_attention_aot
-        return compile_hy4_mla_attention_aot(
-            geometry(kv_cache, heads=64 // tp, window=512),
-            max_rows=r, max_context=512, mode="decode", page_size=64,
-        )
-
-    def sink_gate_uv(heads, window):
-        return compile_hy4_mla_sink_gate_uv_m128_aot(geometry("bf16", heads=heads, window=window))
 
     experts, hidden = (512, 3072) if flash else (256, 6144)
     out = [
         (f"router_m{r}", "router", {"max_rows": r, "skinny_max_rows": r},
          partial(compile_hy4_router_scores_aot, experts=experts, hidden=hidden, max_skinny_rows=r)),
         (f"mla_sink_gate_uv_dsa_m{r}", "mla_sink_gate_uv_dsa", {"max_rows": r},
-         partial(sink_gate_uv, dsa_heads, None)),
+         partial(_hy4_wide_sink_gate_uv, dims, dsa_heads, None)),
     ]
     if flash:
         out.append((f"mla_sink_gate_uv_swa_m{r}", "mla_sink_gate_uv_swa", {"max_rows": r},
-                    partial(sink_gate_uv, 64 // tp, 512)))
+                    partial(_hy4_wide_sink_gate_uv, dims, 64 // tp, 512)))
         for kv_cache, tag in (("bf16", "bf16"), ("fp8", "fp8")):
             out.append((f"mla_swa_decode_{tag}_m{r}", f"mla_swa_decode_{tag}", {"max_rows": r},
-                        partial(swa_decode, kv_cache)))
+                        partial(_hy4_wide_swa_decode, tp, r, dims, kv_cache)))
         for kv_cache in dict.fromkeys("i8:i8" if kv.endswith(":i8") else "i8:bf16" for kv, _ in records):
             tag = "i8_i8" if kv_cache == "i8:i8" else "i8"
             out.append((f"mla_swa_decode_{tag}_m{r}", f"mla_swa_decode_{tag}",
                         {"max_rows": r, "kv_cache": kv_cache},
-                        partial(swa_decode, kv_cache)))
+                        partial(_hy4_wide_swa_decode, tp, r, dims, kv_cache)))
     else:
-        def index_topk():
-            from b12x.integration.cuteafd import GLM53, glm_indexer as glm_idx
-            return _dsa_topk_guard.guarded_dsa_topk_compile(
-                glm_idx.compile_glm_index_topk_aot,
-                GLM53,
-                stem=f"index_topk_decode_m{r}",
-                max_rows=r,
-                max_pages=pages,
-                mode="decode",
-            )
-
-        out.append((f"index_topk_decode_m{r}", "index_topk_decode", {"max_rows": r}, index_topk))
+        out.append((f"index_topk_decode_m{r}", "index_topk_decode", {"max_rows": r},
+                    partial(_hy4_wide_index_topk, r, pages)))
         if tp == 2:
-            def scored_topk():
-                from b12x.integration.cuteafd import GLM53, context_split as cs
-                return _dsa_topk_guard.guarded_dsa_topk_compile(
-                    cs.compile_scored_index_topk_aot,
-                    GLM53,
-                    stem=f"scored_index_topk_decode_m{r}",
-                    scored_logical=True,
-                    max_rows=r,
-                    max_pages=pages,
-                    mode="decode",
-                )
-
-            out.append((f"scored_index_topk_decode_m{r}", "scored_index_topk_decode", {"max_rows": r}, scored_topk))
+            out.append((f"scored_index_topk_decode_m{r}", "scored_index_topk_decode", {"max_rows": r},
+                        partial(_hy4_wide_scored_topk, r, pages)))
     return out
 
 
@@ -852,7 +958,7 @@ def main():
     parser.add_argument("--max-context", type=int, default=262144)
     parser.add_argument("--only", help="comma-separated program names within --group (diagnostics)")
     parser.add_argument(
-        _dsa_topk_guard.ALLOW_NONDETERMINISTIC_FLAG,
+        ALLOW_NONDETERMINISTIC_DSA_TOPK_FLAG,
         action="store_true",
         help="allow non-deterministic arrival-order DSA index_topk / paged_fused exports for non-shipping --only diagnostic A/B runs (#564)",
     )
@@ -873,7 +979,7 @@ def main():
                 for grp in GROUPS
             ),
         )
-        _dsa_topk_guard.validate_nondeterministic_output_dir(
+        _validate_nondeterministic_dsa_topk_output_dir(
             destination,
             only=args.only,
             shipping_files=shipping_files,
@@ -896,14 +1002,21 @@ def main():
     manifest.unlink(missing_ok=True)
     records = []
     builder_fn = hy4_builders if args.family == "hy4" else builders
-    with _dsa_topk_guard.allow_nondeterministic_dsa_topk(allow_nondet):
-        for name, build in builder_fn(
-            args.tp, args.group, decode_rows=args.decode_rows, max_rows=args.max_rows, max_context=args.max_context
-        ).items():
+    items = builder_fn(
+        args.tp, args.group, decode_rows=args.decode_rows, max_rows=args.max_rows, max_context=args.max_context
+    )
+    needs_dsa_scope = allow_nondet or any(
+        _is_dsa_topk_candidate(f"{tag}_{name}", op=name, family=tag)
+        for name in items
+        if selected is None or name in selected or f"{tag}_{name}" in selected
+    )
+    nondet_ctx = _dsa_topk_nondet_scope(allow_nondet) if needs_dsa_scope else contextlib.nullcontext()
+    with nondet_ctx:
+        for name, build in items.items():
             label = f"{tag}_{name}"
             if selected is not None and name not in selected and label not in selected:
                 continue
-            _dsa_topk_guard.validate_dsa_topk_env(
+            _validate_dsa_topk_env_if_needed(
                 label,
                 op=name,
                 family=tag,
@@ -911,7 +1024,7 @@ def main():
             )
             with exportable_compilation():
                 program = build()
-            _dsa_topk_guard.validate_dsa_topk_program(
+            _validate_dsa_topk_program_if_needed(
                 label,
                 getattr(program, "geometry", None),
                 op=name,

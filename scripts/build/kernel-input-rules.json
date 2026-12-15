@@ -2,5 +2,26 @@
   "schema": 1,
   "ignore": ["**/tests/**", "**/test_*.py", "**/docs/**", "**/benchmarks/**", "**/bench/**", "**/README*", "**/*.md", "**/__pycache__/**", "**/*.pyc", "scripts/build/kernel-records.py", "scripts/build/compare-sm-exports.py", "scripts/build/export-placement-inputs.py"],
   "global_ignore": [],
-  "global": ["third_party/sparkinfer/b12x/_lib/**", "third_party/sparkinfer/b12x/__init__.py", "python/tools/lib/_pinned_sparkinfer.py", "python/tools/lib/_dsa_topk_guard.py", "python/tools/lib/v41_capacities.py", "scripts/build/mxfp4-layouts.json", "scripts/build/spark-package-ranges.json"]
+  "global": ["third_party/sparkinfer/b12x/_lib/**", "third_party/sparkinfer/b12x/__init__.py", "python/tools/lib/_pinned_sparkinfer.py", "python/tools/lib/v41_capacities.py", "scripts/build/mxfp4-layouts.json", "scripts/build/spark-package-ranges.json"],
+  "scoped": [
+    {
+      "exporters": ["export_b12x_dsv4_aot.py"],
+      "geometry_flag": "--geometry",
+      "default_geometries": ["flash"],
+      "geometries": ["all", "flash", "pro", "glm", "glmf", "ml4", "kimik31", "hy4", "hy42"],
+      "always_if_args": ["--allow-nondeterministic-dsa-topk"],
+      "patterns": ["python/tools/lib/_dsa_topk_guard.py"]
+    },
+    {
+      "exporters": ["export_b12x_hy4_aot.py"],
+      "family_flag": "--family",
+      "default_family": "hy4f",
+      "families": ["hy4"],
+      "group_flag": "--group",
+      "default_group": "ihc",
+      "groups": ["indexer"],
+      "always_if_args": ["--allow-nondeterministic-dsa-topk"],
+      "patterns": ["python/tools/lib/_dsa_topk_guard.py"]
+    }
+  ]
 }

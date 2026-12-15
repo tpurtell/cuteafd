@@ -36,6 +36,12 @@ def _bootstrap_pinned_sparkinfer() -> None:
     import _pinned_sparkinfer  # noqa: F401
 
 
+def _guarded_dsa_topk_compile(compile_fn, geometry, /, **kwargs):
+    """Lazy-import ``_dsa_topk_guard`` strictly on DSA top-k compilation paths."""
+    import _dsa_topk_guard
+    return _dsa_topk_guard.guarded_dsa_topk_compile(compile_fn, geometry, **kwargs)
+
+
 def family_geometries():
     """Program family -> b12x geometry (``*2``: one GPU's head-split share, as the exporter)."""
     import dataclasses
@@ -98,9 +104,8 @@ def live_compile(op: str, params: dict, g, decode_rows: int):
                            live_rows=True)
         return partial(comp.compile_dsv4_compressor_continuation_aot, g, ratio=params["ratio"], live_rows=True)
     if op == "index_topk" and params.get("mode") == "decode" and decode:
-        import _dsa_topk_guard
         return partial(
-            _dsa_topk_guard.guarded_dsa_topk_compile,
+            _guarded_dsa_topk_compile,
             idx.compile_dsv4_index_topk_aot,
             g,
             stem=f"index_topk_decode_m{rows}_live",
@@ -118,9 +123,8 @@ def live_compile(op: str, params: dict, g, decode_rows: int):
                        indexed_width=params["indexed_width"], indexed_page_rows=params["indexed_page_rows"],
                        precision=precision, live_rows=True)
     if op == "scored_index_topk" and params.get("mode") == "decode" and decode:
-        import _dsa_topk_guard
         return partial(
-            _dsa_topk_guard.guarded_dsa_topk_compile,
+            _guarded_dsa_topk_compile,
             split.compile_scored_index_topk_aot,
             g,
             stem=f"scored_index_topk_decode_m{rows}_live",

@@ -22,6 +22,12 @@ def _bootstrap_pinned_sparkinfer() -> None:
         sys.path.insert(0, tools_lib)
     import _pinned_sparkinfer  # noqa: F401
 
+
+def _guarded_dsa_topk_compile(compile_fn, geometry, /, **kwargs):
+    """Lazy-import ``_dsa_topk_guard`` strictly on DSA top-k compilation paths."""
+    import _dsa_topk_guard
+    return _dsa_topk_guard.guarded_dsa_topk_compile(compile_fn, geometry, **kwargs)
+
 GLM_LIVE_DECODE_ROWS = 64
 
 
@@ -58,7 +64,6 @@ def glm_live_decode_programs(
     """
     r = _require_glm_decode_rows(decode_rows)
     _bootstrap_pinned_sparkinfer()
-    import _dsa_topk_guard
     from b12x.integration.cuteafd import glm_attention as attn
     from b12x.integration.cuteafd import glm_ffn as ffn
     from b12x.integration.cuteafd import glm_indexer as idx
@@ -110,7 +115,7 @@ def glm_live_decode_programs(
     out += [
         (f"index_topk_decode_m{r}_live", "index_topk",
          {"mode": "decode", "max_rows": r, "max_pages": index_pages, "live_rows": True},
-         lambda r=r: _dsa_topk_guard.guarded_dsa_topk_compile(
+         lambda r=r: _guarded_dsa_topk_compile(
              idx.compile_glm_index_topk_aot,
              g,
              stem=f"index_topk_decode_m{r}_live",
@@ -239,7 +244,6 @@ def glm_context_split_live_programs(
     """Zero-waste ``*_live`` context-split GLM 5.3 decode programs (#310 / #347)."""
     r = _require_glm_decode_rows(decode_rows)
     _bootstrap_pinned_sparkinfer()
-    import _dsa_topk_guard
     from b12x.integration.cuteafd import context_split as split
 
     pages = -(-int(max_context) // int(page_rows))
@@ -247,7 +251,7 @@ def glm_context_split_live_programs(
     out = [
         (f"scored_index_topk_decode_m{r}_live", "scored_index_topk",
          {"max_rows": r, "max_pages": pages, "mode": "decode", "live_rows": True},
-         lambda r=r: _dsa_topk_guard.guarded_dsa_topk_compile(
+         lambda r=r: _guarded_dsa_topk_compile(
              split.compile_scored_index_topk_aot,
              g,
              stem=f"scored_index_topk_decode_m{r}_live",
@@ -329,7 +333,6 @@ def glm_wide_live_decode_programs(
     if r != _shared.WIDE_DECODE_ROWS:
         raise ValueError(f"GLM wide live decode expects {_shared.WIDE_DECODE_ROWS} rows, got {r}")
     _bootstrap_pinned_sparkinfer()
-    import _dsa_topk_guard
     from b12x.integration.cuteafd import glm_attention as attn
     from b12x.integration.cuteafd import glm_ffn as ffn
     from b12x.integration.cuteafd import glm_indexer as idx
@@ -375,7 +378,7 @@ def glm_wide_live_decode_programs(
     out += [
         (f"index_topk_decode_m{r}_live", "index_topk",
          {"mode": "decode", "max_rows": r, "max_pages": index_pages, "live_rows": True},
-         lambda: _dsa_topk_guard.guarded_dsa_topk_compile(
+         lambda: _guarded_dsa_topk_compile(
              idx.compile_glm_index_topk_aot,
              g,
              stem=f"index_topk_decode_m{r}_live",
@@ -490,7 +493,6 @@ def glm_context_split_wide_live_programs(
         return []
     r = int(wide_rows)
     _bootstrap_pinned_sparkinfer()
-    import _dsa_topk_guard
     from b12x.integration.cuteafd import context_split as split
 
     pages = -(-int(max_context) // int(page_rows))
@@ -498,7 +500,7 @@ def glm_context_split_wide_live_programs(
     out = [
         (f"scored_index_topk_decode_m{r}_live", "scored_index_topk",
          {"max_rows": r, "max_pages": pages, "mode": "decode", "live_rows": True},
-         lambda: _dsa_topk_guard.guarded_dsa_topk_compile(
+         lambda: _guarded_dsa_topk_compile(
              split.compile_scored_index_topk_aot,
              g,
              stem=f"scored_index_topk_decode_m{r}_live",

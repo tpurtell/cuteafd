@@ -171,6 +171,58 @@ def compiler_identity(root, payload, capability):
             "exporter_sha256": digest(exporter.read_bytes())}
 
 
+def _flag_values(args, flag: str) -> list[str]:
+    values = []
+    index = 0
+    while index < len(args):
+        token = str(args[index])
+        if token == flag and index + 1 < len(args):
+            values.append(str(args[index + 1]))
+            index += 2
+            continue
+        if token.startswith(flag + "="):
+            values.append(token.split("=", 1)[1])
+        index += 1
+    return values
+
+
+def _scoped_rule_matches(rule: dict, payload: dict) -> bool:
+    exporters = rule.get("exporters")
+    if exporters is not None and payload.get("exporter") not in exporters:
+        return False
+    args = [str(item) for item in payload.get("args", ())]
+    always_args = rule.get("always_if_args", ())
+    if any(arg == flag or arg.startswith(flag + "=") for flag in always_args for arg in args):
+        return True
+    if "geometry_flag" in rule:
+        raw = _flag_values(args, rule["geometry_flag"])
+        if raw:
+            geometries = [part.strip() for part in raw[-1].split(",") if part.strip()]
+        else:
+            geometries = list(rule.get("default_geometries", ()))
+        if not any(geom in rule.get("geometries", ()) for geom in geometries):
+            return False
+    if "family_flag" in rule:
+        raw = _flag_values(args, rule["family_flag"])
+        family = raw[-1].strip() if raw else rule.get("default_family")
+        if family not in rule.get("families", ()):
+            return False
+    if "group_flag" in rule:
+        raw = _flag_values(args, rule["group_flag"])
+        group = raw[-1].strip() if raw else rule.get("default_group")
+        if group not in rule.get("groups", ()):
+            return False
+    return True
+
+
+def _active_global_patterns(rules: dict, payload: dict) -> list[str]:
+    patterns = list(rules.get("global", ()))
+    for rule in rules.get("scoped", ()):
+        if _scoped_rule_matches(rule, payload):
+            patterns.extend(rule.get("patterns", ()))
+    return patterns
+
+
 def stage0_inputs(root, payload, capability):
     identity = compiler_identity(root, payload, capability)
     if identity is None:
@@ -178,6 +230,7 @@ def stage0_inputs(root, payload, capability):
     root = Path(root)
     rules_path = root / "scripts/build/kernel-input-rules.json"
     rules = json.loads(rules_path.read_text())
+    patterns = _active_global_patterns(rules, payload)
     # Orchestration exclusions affect only globals; executed helpers still enter recorded reads.
     hashes = {}
     for directory in ("third_party/sparkinfer/b12x", "python/tools", "scripts/build", "docker"):
@@ -185,7 +238,7 @@ def stage0_inputs(root, payload, capability):
             relative = path.relative_to(root).as_posix()
             if not path.is_file() or any(fnmatch.fnmatch(relative, pattern) for pattern in rules["ignore"]):
                 continue
-            if (any(fnmatch.fnmatch(relative, pattern) for pattern in rules["global"])
+            if (any(fnmatch.fnmatch(relative, pattern) for pattern in patterns)
                     and not any(fnmatch.fnmatch(relative, pattern) for pattern in rules.get("global_ignore", []))):
                 hashes[relative] = digest(path.read_bytes())
     return json.loads(json.dumps({"identity": identity, "global_sources": hashes,

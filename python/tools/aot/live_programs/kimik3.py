@@ -41,6 +41,12 @@ def _bootstrap_pinned_sparkinfer() -> None:
     import _pinned_sparkinfer  # noqa: F401
 
 
+def _guarded_dsa_topk_compile(compile_fn, geometry, /, **kwargs):
+    """Lazy-import ``_dsa_topk_guard`` strictly on DSA top-k compilation paths."""
+    import _dsa_topk_guard
+    return _dsa_topk_guard.guarded_dsa_topk_compile(compile_fn, geometry, **kwargs)
+
+
 def _kimi_int_records(kv_caches) -> list[tuple[str, str]]:
     """Return requested K2 integer MLA records as ``(canonical_kv_cache, rust_tag)``."""
     out: list[tuple[str, str]] = []
@@ -381,7 +387,6 @@ def kimik31_live_decode_programs(
 ):
     """Zero-waste ``*_live`` decode/verify programs for Kimi K3.1 (``kimik31_*_live``)."""
     _bootstrap_pinned_sparkinfer()
-    import _dsa_topk_guard
     from b12x.integration.cuteafd import context_split, glmf, kimi_dsa, kimi_mla
 
     index = kimi_dsa.KimiDsaGeometry()
@@ -391,7 +396,7 @@ def kimik31_live_decode_programs(
     ]
 
     def selector(compile_topk, params, *, stem):
-        program = _dsa_topk_guard.guarded_dsa_topk_compile(
+        program = _guarded_dsa_topk_compile(
             compile_topk,
             index,
             stem=stem,

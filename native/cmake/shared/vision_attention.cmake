@@ -14,9 +14,17 @@ set(CUTEAFD_VISION_ATTENTION_OUTPUTS)
 # command (legacy keeps its byte-identical two-object command below). Without it,
 # ARGS exports the supplied PROGRAMS as one group in an isolated directory.
 function(cuteafd_vision_owner_entry name)
-  cmake_parse_arguments(E "WINDOWED" "HEAD_DIM;POINTWISE_GROUP;DIRECTORY" "PROGRAMS;ARGS;POINTWISE_PROGRAMS;POINTWISE_ARGS;BORROW_POINTWISE_GROUP;BORROW_POINTWISE_PROGRAMS" ${ARGN})
+  cmake_parse_arguments(E "WINDOWED;SINGLE_EXPORT" "HEAD_DIM;POINTWISE_GROUP;DIRECTORY" "PROGRAMS;ARGS;POINTWISE_PROGRAMS;POINTWISE_ARGS;BORROW_POINTWISE_GROUP;BORROW_POINTWISE_PROGRAMS;EXTRA_DEPENDS" ${ARGN})
   if(NOT E_HEAD_DIM OR NOT E_PROGRAMS OR E_UNPARSED_ARGUMENTS)
     message(FATAL_ERROR "Incomplete vision owner entry ${name}")
+  endif()
+  if(E_SINGLE_EXPORT)
+    if(E_DIRECTORY OR E_POINTWISE_ARGS OR NOT E_ARGS OR NOT E_POINTWISE_GROUP OR NOT E_POINTWISE_PROGRAMS)
+      message(FATAL_ERROR "Invalid SINGLE_EXPORT vision owner entry ${name}")
+    endif()
+    if(NOT E_POINTWISE_GROUP MATCHES "^[A-Za-z0-9_]+$")
+      message(FATAL_ERROR "Invalid vision pointwise group ${E_POINTWISE_GROUP}")
+    endif()
   endif()
   if(E_DIRECTORY)
     set(directory "${E_DIRECTORY}")
@@ -31,16 +39,20 @@ function(cuteafd_vision_owner_entry name)
     endforeach()
     set_source_files_properties("${directory}/${stem}.o" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
     set_property(GLOBAL APPEND PROPERTY CUTEAFD_VISION_OWNER_OBJECTS "${directory}/${stem}.o")
+    if(E_SINGLE_EXPORT)
+      set_property(GLOBAL PROPERTY "CUTEAFD_VISION_PROGRAM_DIR_${stem}" "${directory}")
+    endif()
     string(JSON size LENGTH "${programs}")
     string(JSON programs SET "${programs}" ${size} "\"${stem}\"")
   endforeach()
-  if(NOT E_DIRECTORY)
+  if(NOT E_DIRECTORY AND NOT E_SINGLE_EXPORT)
     add_custom_command(OUTPUT ${outputs}
       COMMAND ${CUTEAFD_SPARKINFER_VERIFY_COMMAND}
       COMMAND "${CMAKE_COMMAND}" -E env ${CUTEAFD_SPARKINFER_PYTHON_ENV}
         ${CUTEAFD_EXPORT_LAUNCHER} "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_vision_aot.py"
         --output-dir "${directory}" --capability ${CUTEAFD_VISION_CAPABILITY} ${E_ARGS}
       DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_vision_aot.py"
+        ${E_EXTRA_DEPENDS}
         ${CUTEAFD_SPARKINFER_PROVENANCE_INPUTS} ${CUTEAFD_SPARKINFER_EXPORT_INPUTS}
       COMMENT "Exporting vision owner ${name}" VERBATIM)
   endif()
@@ -50,15 +62,21 @@ function(cuteafd_vision_owner_entry name)
     set(windowed false)
   endif()
   if(E_POINTWISE_PROGRAMS)
-    if(NOT E_POINTWISE_GROUP OR NOT E_POINTWISE_ARGS)
-      message(FATAL_ERROR "Vision pointwise entry ${name} needs group and exporter arguments")
+    if(E_SINGLE_EXPORT)
+      set(pointwise_directory "${directory}")
+      set(pointwise_outputs)
+      set(pointwise_export_args ${E_ARGS})
+    else()
+      if(NOT E_POINTWISE_GROUP OR NOT E_POINTWISE_ARGS)
+        message(FATAL_ERROR "Vision pointwise entry ${name} needs group and exporter arguments")
+      endif()
+      if(NOT E_POINTWISE_GROUP MATCHES "^[A-Za-z0-9_]+$")
+        message(FATAL_ERROR "Invalid vision pointwise group ${E_POINTWISE_GROUP}")
+      endif()
+      set(pointwise_directory "${CUTEAFD_VISION_ATTENTION_DIR}/pointwise_${E_POINTWISE_GROUP}")
+      set(pointwise_outputs)
+      set(pointwise_export_args ${E_POINTWISE_ARGS})
     endif()
-    if(NOT E_POINTWISE_GROUP MATCHES "^[A-Za-z0-9_]+$")
-      message(FATAL_ERROR "Invalid vision pointwise group ${E_POINTWISE_GROUP}")
-    endif()
-    set(pointwise_directory "${CUTEAFD_VISION_ATTENTION_DIR}/pointwise_${E_POINTWISE_GROUP}")
-    set(pointwise_outputs)
-    set(pointwise_export_args ${E_POINTWISE_ARGS})
     foreach(stem IN LISTS E_BORROW_POINTWISE_PROGRAMS)
       if(NOT stem IN_LIST E_POINTWISE_PROGRAMS)
         message(FATAL_ERROR "Borrowed vision program ${stem} missing from owner inventory")
@@ -103,18 +121,36 @@ function(cuteafd_vision_owner_entry name)
     if(existing_signature AND NOT existing_signature STREQUAL pointwise_signature)
       message(FATAL_ERROR "Conflicting vision pointwise group ${E_POINTWISE_GROUP}")
     endif()
-    if(NOT existing_signature)
+    if(E_SINGLE_EXPORT)
+      if(existing_signature)
+        message(FATAL_ERROR "Duplicate SINGLE_EXPORT vision pointwise group ${E_POINTWISE_GROUP}")
+      endif()
       set_property(GLOBAL PROPERTY "CUTEAFD_VISION_POINTWISE_${E_POINTWISE_GROUP}" "${pointwise_signature}")
-      add_custom_command(OUTPUT ${pointwise_outputs}
-      COMMAND ${CUTEAFD_SPARKINFER_VERIFY_COMMAND}
-      COMMAND "${CMAKE_COMMAND}" -E env ${CUTEAFD_SPARKINFER_PYTHON_ENV}
-        ${CUTEAFD_EXPORT_LAUNCHER} "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_vision_aot.py"
-        --output-dir "${pointwise_directory}" --capability ${CUTEAFD_VISION_CAPABILITY} ${pointwise_export_args}
-      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_vision_aot.py"
-        ${CUTEAFD_SPARKINFER_PROVENANCE_INPUTS} ${CUTEAFD_SPARKINFER_EXPORT_INPUTS}
-      COMMENT "Exporting vision owner ${name} pointwise group" VERBATIM)
+      list(APPEND outputs ${pointwise_outputs})
+      add_custom_command(OUTPUT ${outputs}
+        COMMAND ${CUTEAFD_SPARKINFER_VERIFY_COMMAND}
+        COMMAND "${CMAKE_COMMAND}" -E env ${CUTEAFD_SPARKINFER_PYTHON_ENV}
+          ${CUTEAFD_EXPORT_LAUNCHER} "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_vision_aot.py"
+          --output-dir "${directory}" --capability ${CUTEAFD_VISION_CAPABILITY} ${pointwise_export_args}
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_vision_aot.py"
+          ${E_EXTRA_DEPENDS}
+          ${CUTEAFD_SPARKINFER_PROVENANCE_INPUTS} ${CUTEAFD_SPARKINFER_EXPORT_INPUTS}
+        COMMENT "Exporting vision owner ${name}" VERBATIM)
+    else()
+      if(NOT existing_signature)
+        set_property(GLOBAL PROPERTY "CUTEAFD_VISION_POINTWISE_${E_POINTWISE_GROUP}" "${pointwise_signature}")
+        add_custom_command(OUTPUT ${pointwise_outputs}
+        COMMAND ${CUTEAFD_SPARKINFER_VERIFY_COMMAND}
+        COMMAND "${CMAKE_COMMAND}" -E env ${CUTEAFD_SPARKINFER_PYTHON_ENV}
+          ${CUTEAFD_EXPORT_LAUNCHER} "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_vision_aot.py"
+          --output-dir "${pointwise_directory}" --capability ${CUTEAFD_VISION_CAPABILITY} ${pointwise_export_args}
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_vision_aot.py"
+          ${E_EXTRA_DEPENDS}
+          ${CUTEAFD_SPARKINFER_PROVENANCE_INPUTS} ${CUTEAFD_SPARKINFER_EXPORT_INPUTS}
+        COMMENT "Exporting vision owner ${name} pointwise group" VERBATIM)
+      endif()
+      list(APPEND outputs ${pointwise_outputs})
     endif()
-    list(APPEND outputs ${pointwise_outputs})
   endif()
   set(entry "{\"head_dim\":${E_HEAD_DIM},\"windowed\":${windowed},\"pointwise_group\":\"${E_POINTWISE_GROUP}\",\"directory\":\"${directory}\",\"programs\":${programs}}")
   set_property(GLOBAL APPEND PROPERTY CUTEAFD_VISION_OWNER_ENTRIES "${entry}")
@@ -240,15 +276,11 @@ foreach(kind kimi minimax hy4f hy4)
       vision_biased_projection_h1536_o1536
       vision_biased_projection_h6144_o6144)
   endif()
-  set(attention_args --group tower --tower ${kind})
-  foreach(stem IN LISTS tower_programs)
-    list(APPEND attention_args --omit-program ${stem})
-  endforeach()
-  cuteafd_vision_owner_entry(tower_${kind} HEAD_DIM ${dim}
-    PROGRAMS ${first_program} ARGS ${attention_args}
+  cuteafd_vision_owner_entry(tower_${kind} SINGLE_EXPORT HEAD_DIM ${dim}
+    PROGRAMS ${first_program} ARGS --group tower --tower ${kind}
     POINTWISE_GROUP tower_${kind} POINTWISE_PROGRAMS ${tower_programs}
     BORROW_POINTWISE_GROUP ${borrow_groups} BORROW_POINTWISE_PROGRAMS ${borrowed_programs}
-    POINTWISE_ARGS --group tower --tower ${kind} --omit-program ${first_program})
+    EXTRA_DEPENDS "${tower_inventory}")
 endforeach()
 get_property(owner_outputs GLOBAL PROPERTY CUTEAFD_VISION_OWNER_OUTPUTS)
 list(APPEND CUTEAFD_VISION_ATTENTION_OUTPUTS ${owner_outputs})

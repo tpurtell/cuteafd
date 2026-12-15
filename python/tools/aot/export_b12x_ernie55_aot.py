@@ -9,10 +9,61 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-import _dsa_topk_guard
 import _pinned_sparkinfer
 
 WIDE_DECODE_ROWS = 128
+
+
+def _is_dsa_topk_candidate(
+    stem: str,
+    *,
+    op: str | None = None,
+    family: str | None = None,
+    params: Mapping | None = None,
+    geometry: Mapping | None = None,
+) -> bool:
+    """Pure-Python prefilter matching ``_dsa_topk_guard.is_dsa_index_topk_program``."""
+    if isinstance(geometry, Mapping):
+        route = geometry.get("route")
+        if isinstance(route, str) and route.strip() == "paged_fused":
+            return True
+    if family in ("qwen4", "qwen4moe"):
+        return False
+    if op in (
+        "scored_index_topk",
+        "index_topk_decode",
+        "index_topk_prefill",
+        "scored_index_topk_decode",
+        "scored_index_topk_prefill",
+    ):
+        return True
+    if op == "index_topk":
+        if params is not None and ("mode" in params or "max_pages" in params):
+            return True
+        if isinstance(geometry, Mapping) and ("route" in geometry or "mode" in geometry or "topk" in geometry):
+            return True
+        return "decode" in stem or "prefill" in stem
+    if stem:
+        return (
+            "index_topk_decode" in stem
+            or "index_topk_prefill" in stem
+            or "scored_index_topk" in stem
+        )
+    return False
+
+
+def _validate_dsa_topk_program_if_needed(
+    stem: str,
+    geometry: Mapping | None = None,
+    *,
+    op: str | None = None,
+    family: str | None = None,
+    params: Mapping | None = None,
+) -> None:
+    if not _is_dsa_topk_candidate(stem, op=op, family=family, params=params, geometry=geometry):
+        return
+    import _dsa_topk_guard
+    _dsa_topk_guard.validate_dsa_topk_program(stem, geometry, op=op, family=family, params=params)
 
 
 def compile_ernie55_hca_m128_aot(*, heads: int = 64):
@@ -566,7 +617,7 @@ def main():
             geometry = dict(raw_geometry) if isinstance(raw_geometry, Mapping) else None
             if geometry is not None:
                 validate_table_residency(label, geometry)
-            _dsa_topk_guard.validate_dsa_topk_program(label, geometry, op=op, family=family, params=params)
+            _validate_dsa_topk_program_if_needed(label, geometry, op=op, family=family, params=params)
             if geometry is None:
                 geometry = dict(program.geometry)
             program.export_to_c(str(output), label, "cuteafd_" + label)
