@@ -1779,12 +1779,12 @@ mod prefill_plan_tests {
         (dir, manifest, manifest_json)
     }
 
-    /// Only a FITQ checkpoint's Spark selection names a routed prefill (#830): the official FP8 and the
-    /// MCG launches keep the wire bytes they had before the field existed.
+    /// The launch's own Spark admission (#830): a FITQ checkpoint's selection names the routed prefill the
+    /// launch asks for, and the official FP8 and the MCG ones never carry the field.
     #[test]
     fn only_a_fitq_checkpoint_seals_a_routed_prefill() -> Result<()> {
         use anyhow::Context as _;
-        use cuteafd_loader_placement::{placement::SparkWorkingSet, plan::fitq_prefill::Policy};
+        use cuteafd_loader_placement::{placement::SparkWorkingSet, plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy}};
         use cuteafd_transport::worker_selection::{ModelAdmission, WorkerSelection};
         for codebook in [None, Some("mcg"), Some("fitq")] {
             let mut cfg = testing::glm5_flash_config(2);
@@ -1810,27 +1810,25 @@ mod prefill_plan_tests {
             }
             let dir = tempfile::tempdir()?;
             testing::write_snapshot(dir.path(), &cfg, &tensors, None);
-            let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(
-                dir.path(), cuteafd_loader_glm5_flash::FAMILIES)?;
+            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+            let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
+                &view, cuteafd_loader_glm5_flash::FAMILIES)?;
             assert_eq!(catalog.exl3().map(|exl3| exl3.codebook().marker()), codebook);
-            let admission = || -> Result<_> {
-                crate::shared::placement::SparkAdmission::plan_original_for_test(dir.path(),
-                    cuteafd_core::ExpertGeometry::GLM5_FLASH, Some(&catalog), &SparkWorkingSet::default(), 2,
-                    ModelAdmission::new(vec![cuteafd_core::SparkEndpoint { ring_depth: None, capacity: 2048,
-                        ingress: cuteafd_core::SparkIngress::Fp8K32, partial_reply_bytes: None }],
-                        crate::shared::placement::spark_rings(64 << 20)?,
-                        cuteafd_loader_plan::plan::spark_executions::admit_family("glm5_flash",
-                            &cuteafd_core::EXL3_CAPACITIES, None, 2048, 4)?)?)
-            };
-            let unsealed = serde_json::to_string(admission()?.selection_for_test())?;
-            assert!(!unsealed.contains("fitq_prefill"), "{codebook:?}");
             for mode in [Policy::Int8, Policy::Exact] {
-                let sealed = serde_json::to_string(admission()?.with_fitq_prefill(Some(&catalog), mode).selection_for_test())?;
-                if codebook == Some("fitq") {
-                    assert_eq!(serde_json::from_str::<WorkerSelection>(&sealed)?.fitq_prefill(), Some(mode));
-                } else {
-                    assert_eq!(sealed, unsealed, "{codebook:?} {mode}");
-                }
+                let snapshot = dir.path().to_str().context("snapshot path")?;
+                let args = Parse::try_parse_from(["test", "--snapshot", snapshot, "--native-lib", "/native",
+                    "--fitq-prefill", &mode.to_string()])?.engine;
+                let model = ModelAdmission::new(vec![cuteafd_core::SparkEndpoint { ring_depth: None, capacity: 2048,
+                    ingress: cuteafd_core::SparkIngress::Fp8K32, partial_reply_bytes: None }],
+                    crate::shared::placement::spark_rings(64 << 20)?,
+                    cuteafd_loader_plan::plan::spark_executions::admit_family("glm5_flash",
+                        &cuteafd_core::EXL3_CAPACITIES, None, 2048, 4)?)?;
+                let admission = super::plan_spark_admission(&args, &view, cuteafd_core::ExpertGeometry::GLM5_FLASH, &catalog,
+                    &SparkWorkingSet::default(), 2, model)?;
+                let wire = serde_json::to_string(admission.selection_for_test())?;
+                let fitq = codebook == Some("fitq");
+                assert_eq!(wire.contains("fitq_prefill"), fitq, "{codebook:?} {mode}");
+                assert_eq!(serde_json::from_str::<WorkerSelection>(&wire)?.fitq_prefill(), fitq.then_some(mode), "{codebook:?}");
             }
         }
         Ok(())
@@ -2625,6 +2623,16 @@ fn admitted_expert_layers(cfg: &GlmNextConfig, assignments: &[cuteafd_loader_pla
         (!skip && !cfg.dense[layer] && assigned.experts == home).then_some(layer)).collect::<Vec<_>>();
     validate_expert_layers(cfg, assignments.len(), &selected)?;
     Ok(selected)
+}
+
+/// The launch's Spark admission: every rank's planned weights, and for a FITQ checkpoint the routed
+/// prefill this launch asks for (`FITQ_PREFILL`), which the workers then run (#830).
+fn plan_spark_admission(args: &EngineArgs, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+    geometry: cuteafd_core::ExpertGeometry, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    working: &cuteafd_loader_placement::placement::SparkWorkingSet, world: usize,
+    model: cuteafd_transport::worker_selection::ModelAdmission) -> Result<crate::shared::placement::SparkAdmission> {
+    Ok(crate::shared::placement::SparkAdmission::plan_view(view, geometry, Some(catalog), working, world, model,
+        args.exlr8_manifest.as_deref())?.with_fitq_prefill(Some(catalog), args.fitq_prefill))
 }
 
 /// FITQ routed prefill activations of the whole-layer (1-RTX and onboarded) EXL3 package:
@@ -3655,10 +3663,7 @@ impl Opened {
             let model = cuteafd_transport::worker_selection::ModelAdmission::new(
                 vec![cuteafd_core::SparkEndpoint { ring_depth: None, capacity, ingress, partial_reply_bytes: None }],
                 crate::shared::placement::spark_rings(64 << 20)?, executions)?;
-            let source_view = &self.expert_view;
-            let admission = crate::shared::placement::SparkAdmission::plan_view(&source_view, geometry, self.experts.as_ref(),
-                &working, peers.len(), model, args.exlr8_manifest.as_deref())?
-                .with_fitq_prefill(self.experts.as_ref(), args.fitq_prefill);
+            let admission = plan_spark_admission(args, &self.expert_view, geometry, catalog, &working, peers.len(), model)?;
             let native_ranks = if native_admission.is_some() {
                 push_policy.plan(|| {
                     ensure!(admission.coordinator_pushes(), "native Flash Spark admission did not select required push");
