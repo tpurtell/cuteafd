@@ -1703,13 +1703,15 @@ pub(super) fn adopt_measured_pool(
         let tracked = direct.checked_add(ledger.total(Space::Managed, device) as u64)
             .context("V4.1 tracked bytes overflow")?;
         let rounding = ledger.granularity.get(&(Space::Device, device)).copied().unwrap_or_default();
-        let arenas = admitted.solved.facts.allocation_granularity.iter()
-            .filter(|a| a.location == planner::Location::coordinator(gpu as u8))
+        let facts = &admitted.solved.facts;
+        let arenas = facts.allocation_granularity.iter()
+            .filter(|a| a.location == planner::Location::coordinator(gpu as u8)
+                && a.lifetime.contains(planner::Phase::Ready, facts.phase_order))
             .try_fold(0u64, |sum, a| -> Result<u64> {
                 sum.checked_add(a.bytes()?).context("V4.1 arena backing overflow")
             })?;
         let backing = backing::additional(rounding, arenas, &[])?;
-        let named = untracked_ready_owners(&admitted.solved.facts, gpu as u8)?;
+        let named = untracked_ready_owners(facts, gpu as u8)?;
         let unattributed = used
             .saturating_sub(tracked)
             .saturating_sub(named)

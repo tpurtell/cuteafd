@@ -542,18 +542,20 @@ pub fn adopt_prefix_mapping(facts: &mut Facts, payload: u64, charges: &[u64]) ->
         return Err(invalid("V4.1 prefix mapping differs from admitted slabs"));
     }
     let id = slab.id.clone();
-    let lifetime = slab.lifetime;
+    let slab_lifetime = slab.lifetime;
     let tables = facts.driver_page_tables.iter().filter(|m| m.backing == id).collect::<Vec<_>>();
     if tables.len() != charges.len() || !(0..charges.len()).all(|gpu| tables.iter().any(|table|
         table.location == Location::coordinator(gpu as u8) && table.mapped_bytes == payload
-        && table.lifetime == lifetime && table.model == DriverPageTableModel::Sm120Portable)) {
+        && table.lifetime == slab_lifetime && table.model == DriverPageTableModel::Sm120Portable)) {
         return Err(invalid("V4.1 prefix mapping rank or extent mismatch"));
     }
+    // Slabs are staged after Load. Splitting a shared page-table block
+    // can increase the charge, but cannot change the completed Load peak.
     facts.driver_page_tables.retain(|m| m.backing != id);
     for (gpu, &charge) in charges.iter().enumerate() {
         if charge == 0 { continue; }
         facts.allocations.push(Allocation::buffer(format!("v41.prefix.mapping.{gpu}"),
-            Location::coordinator(gpu as u8), charge, lifetime, Category::Runtime, PREFIX_MAPPING));
+            Location::coordinator(gpu as u8), charge, Lifetime::TARGET, Category::Runtime, PREFIX_MAPPING));
     }
     Ok(())
 }
@@ -4080,6 +4082,46 @@ mod measured_adoption_tests {
         assert_eq!(untracked_ready_owners(&f, 0).unwrap(), mapping + (2 << 20));
         assert_eq!(untracked_ready_owners(&f, 1).unwrap(), 2 << 20);
         assert!(adopt_prefix_mapping(&mut f, prefix, &[mapping, 0]).is_err());
+    }
+
+    #[test]
+    fn pinned_prefix_mapping_straddle_shrinks_kv_without_reopening_load() {
+        // Both Load (4 MiB weights + 10 MiB staging) and the solved target
+        // (4 MiB weights + 10 KV pages) leave exactly one 2 MiB table block.
+        let (mut p, owners, unit) = plan(10, 16 << 20);
+        let gpu = Location::coordinator(0);
+        p.facts.allocations.push(Allocation::buffer("upload", gpu, 10 * unit,
+            Lifetime { first: Phase::Load, last: Phase::Load }, Category::Workspace, "upload"));
+        let payload = 256 * unit;
+        p.budgets.push(Budget {
+            id: "host".into(), locations: vec![Location::PINNED],
+            physical_bytes: 2 * payload, logical_bytes: 2 * payload,
+            ..p.budgets[0].clone()
+        });
+        for (id, category, group) in [("slabs", Category::Prefix, "host prefix cache"),
+            ("other", Category::Workspace, "staging")] {
+            p.facts.allocations.push(Allocation::buffer(id, Location::PINNED, payload,
+                Lifetime::RESIDENT, category, group));
+            p.facts.driver_page_tables.push(DriverPageTable { model: DriverPageTableModel::Sm120Portable,
+                location: gpu, lifetime: Lifetime::RESIDENT, backing: id.into(), mapped_bytes: payload });
+        }
+        assert_eq!(p.facts.table_bytes_at(gpu, Phase::Load).unwrap(), 2 * unit);
+        assert_eq!(refit_pool(&mut p, &owners, 0, |_, _, _| Ok(())).unwrap().pages, 10);
+
+        // Still validate the original table against its backing's lifetime.
+        p.facts.driver_page_tables[0].lifetime = Lifetime::TARGET;
+        assert!(adopt_prefix_mapping(&mut p.facts, payload, &[2 * unit]).is_err());
+        p.facts.driver_page_tables[0].lifetime = Lifetime::RESIDENT;
+        adopt_prefix_mapping(&mut p.facts, payload, &[2 * unit]).unwrap();
+        assert!(matches!(evaluate(&p.facts, &p.budgets),
+            Err(Refusal::Capacity { phase: Phase::PostTargetKv, required, available, .. })
+                if required == 18 * unit && available == 16 * unit));
+        let chosen = refit_pool(&mut p, &owners, 0, |_, _, _| Ok(())).unwrap();
+        assert_eq!(chosen.pages, 8);
+        for phase in [Phase::Load, Phase::PostTargetKv, Phase::Ready, Phase::Growth] {
+            let row = p.phases.iter().find(|r| r.budget == "gpu" && r.phase == phase).unwrap();
+            assert_eq!(row.owned + row.opaque, 16 * unit);
+        }
     }
 
     #[test]

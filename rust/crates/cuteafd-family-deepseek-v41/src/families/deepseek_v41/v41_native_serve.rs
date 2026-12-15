@@ -947,6 +947,7 @@ fn worker(
         tracing::info!(layers=local_layers, elapsed_ms=local_started.elapsed().as_millis(),
             "local RTX experts ready");
     }
+    admission::startup_phase(&lib, "v41/local-experts", device_total)?;
     let (context, staged_prefix) = admission::adopt_measured_pool(&lib, &args, &mut pool, draft.is_some())?;
     args.max_context_tokens = context;
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
@@ -1008,7 +1009,6 @@ fn worker(
     }
     let (free, total) = lib.cuda_memory_info()?;
     let occupied = total - free;
-    admission::startup_phase(&lib, "v41/local-experts", device_total)?;
     crate::shared::memory_report::release_load_staging(&lib)?;
     tracing::info!(rtx_layers=local_layers, first_remote_dispatch_layer=local_layers,
         remote_dispatch_layers=40-local_layers, spark_world=expert_world,
